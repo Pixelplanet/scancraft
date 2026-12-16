@@ -32,7 +32,8 @@
 //!   `shotdistance:<path>` waits for live distance samples and saves a screenshot of the Scan stage;
 //!   `cameraview:<ir|depth|color>` switches the Camera View tab;
 //!   `candidates[:<on|off>]` shows / hides the grey marker candidate circles in the Camera View
-//!   (Display options > Show marker candidates; off by default; this run only, not saved);
+//!   (Display options > Show marker candidates; off by default; sets the saved preference like the
+//!   checkbox, so end a scripted run with `candidates:off` if it uses your own settings);
 //!   `tracking:<lost|slow|ok|clear>` overrides the live tracking state for screenshots;
 //!   `turntable:<nosupport|clear>` overrides the turntable support banner for screenshots.
 //!   real scanners: `discover`, `connect[:<text>]` (the first discovered device whose model name or
@@ -706,7 +707,8 @@ impl Script {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
                 self.waiting_for_shot = Some(arg.to_string());
             }
-            // Display options > Show marker candidates (the grey circles), for this run only:
+            // Display options > Show marker candidates (the grey circles); the preference itself, so a later
+            // save in the same run keeps it:
             // `candidates` or `candidates:on` shows them, `candidates:off` hides them again.
             "candidates" => app.prefs.show_marker_candidates = !matches!(arg, "off" | "0" | "false"),
             "cameraview" => {

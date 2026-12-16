@@ -1474,12 +1474,12 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         }
         TrackingMode::Feature => None,
         // Marker tracking; Global Marker runs the step `options.global_markers` names.
-        TrackingMode::Marker => Some(Box::new(turntable_split(seeded(scancraft_markers::MarkerTracker::new(marker_config(config.light, config.object, options.marker_line_pieces)), &options.marker_seed), config))),
+        TrackingMode::Marker => Some(Box::new(turntable_split(seeded(scancraft_markers::MarkerTracker::new(marker_config(config.light, config.object, marker_line_pieces_effective(config, options.marker_line_pieces))), &options.marker_seed), config))),
         TrackingMode::GlobalMarker => Some(Box::new(turntable_split(
             match &options.global_markers {
-                GlobalMarkerStep::Build => seeded(scancraft_markers::GlobalMarkerSession::phase1(marker_config(config.light, config.object, options.marker_line_pieces)), &options.marker_seed),
-                GlobalMarkerStep::CaptureMap => scancraft_markers::GlobalMarkerSession::phase1(marker_config(config.light, config.object, options.marker_line_pieces)),
-                GlobalMarkerStep::Track(map) => scancraft_markers::GlobalMarkerSession::phase2_with(marker_config(config.light, config.object, options.marker_line_pieces), map.clone()),
+                GlobalMarkerStep::Build => seeded(scancraft_markers::GlobalMarkerSession::phase1(marker_config(config.light, config.object, marker_line_pieces_effective(config, options.marker_line_pieces))), &options.marker_seed),
+                GlobalMarkerStep::CaptureMap => scancraft_markers::GlobalMarkerSession::phase1(marker_config(config.light, config.object, marker_line_pieces_effective(config, options.marker_line_pieces))),
+                GlobalMarkerStep::Track(map) => scancraft_markers::GlobalMarkerSession::phase2_with(marker_config(config.light, config.object, marker_line_pieces_effective(config, options.marker_line_pieces)), map.clone()),
             },
             config,
         ))),

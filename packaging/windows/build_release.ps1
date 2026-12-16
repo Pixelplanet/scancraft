@@ -127,7 +127,7 @@ Copy-Item (Join-Path $repo 'crates/scancraft-ui/assets/fonts/OFL-IBMPlexSans.txt
     (Join-Path $repo 'crates/scancraft-ui/assets/fonts/OFL-IBMPlexMono.txt') $licenses
 Push-Location $repo
 try {
-    $metadata = cargo metadata --format-version 1 --locked --manifest-path apps/scancraft/Cargo.toml | ConvertFrom-Json
+    $metadata = cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc --manifest-path apps/scancraft/Cargo.toml | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed while locating bundled font licences' }
 } finally { Pop-Location }
 $epaintPackage = $metadata.packages | Where-Object { $_.name -eq 'epaint_default_fonts' -and $_.version -eq '0.36.2' } | Select-Object -First 1

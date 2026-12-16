@@ -70,6 +70,37 @@ jobs:
           if (-not (Test-Path $iscc)) { throw "Inno Setup not found at $iscc" }
           "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
+      - name: Cache licence tools (cargo-about 0.6.6, cargo-deny 0.18.4)
+        id: licence-tools
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo-licence-tools
+          key: licence-tools-${{ runner.os }}-cargo-about-0.6.6-cargo-deny-0.18.4
+
+      - name: Install licence tools (pinned)
+        shell: pwsh
+        run: |
+          $root = Join-Path $HOME '.cargo-licence-tools'
+          if ('${{ steps.licence-tools.outputs.cache-hit }}' -ne 'true') {
+            cargo install cargo-about --locked --version 0.6.6 --root $root
+            if ($LASTEXITCODE -ne 0) { throw 'cargo install cargo-about 0.6.6 failed' }
+            cargo install cargo-deny --locked --version 0.18.4 --root $root
+            if ($LASTEXITCODE -ne 0) { throw 'cargo install cargo-deny 0.18.4 failed' }
+          }
+          Join-Path $root 'bin' | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Licence check (cargo deny on the shipped executables)
+        shell: pwsh
+        run: |
+          cargo about --version
+          cargo deny --version
+          $manifests = @('apps/scancraft/Cargo.toml', 'crates/scancraft-driver-revopoint/Cargo.toml', 'crates/scancraft-align/Cargo.toml')
+          if (Test-Path crates/scancraft-mesh/examples/solid_ply.rs) { $manifests += 'crates/scancraft-mesh/Cargo.toml' }
+          foreach ($m in $manifests) {
+            cargo deny --manifest-path $m check licenses --exclude-dev
+            if ($LASTEXITCODE -ne 0) { throw "cargo deny licence check failed for $m" }
+          }
+
       - name: Tests
         shell: pwsh
         run: cargo test --release --workspace --locked --lib --bins --tests --no-fail-fast

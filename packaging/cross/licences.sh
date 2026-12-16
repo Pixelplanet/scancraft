@@ -7,7 +7,7 @@ scancraft_require_about() {
         echo 'cargo-about is required; install it with: cargo install cargo-about --locked --version 0.6.6' >&2
         return 1
     }
-    if ! cargo about --version | rg -q '0\.6\.6'; then
+    if ! cargo about --version | grep -q '0\.6\.6'; then
         echo 'cargo-about 0.6.6 is required; install it with: cargo install cargo-about --locked --version 0.6.6' >&2
         return 1
     fi
@@ -17,7 +17,7 @@ scancraft_check_licenses() {
         echo 'cargo-deny is required; install it with: cargo install cargo-deny --locked --version 0.18.4' >&2
         return 1
     }
-    if ! cargo deny --version | rg -q '0\.18\.4'; then
+    if ! cargo deny --version | grep -q '0\.18\.4'; then
         echo 'cargo-deny 0.18.4 is required; install it with: cargo install cargo-deny --locked --version 0.18.4' >&2
         return 1
     fi

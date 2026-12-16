@@ -75,7 +75,7 @@ applies to these portions with the upstream copyright line given below.
   `assets/icons/ui/design/svg/{model,flat,workspace}` (MIT OR Apache-2.0). `model/pause.svg` and
   `model/stop_capture.svg` were drawn for ScanCraft after SolidCraft's `play.svg`, using the same
   palette roles.
-- `crates/scancraft-ui/assets/fonts/` — IBM Plex Sans (variable) and IBM Plex Mono, SIL Open Font Licence 1.1 (`OFL-IBMPlexSans.txt`, `OFL-IBMPlexMono.txt`), as bundled by SolidCraft. The app also embeds egui default fallback fonts: Hack and Noto Emoji (OFL-1.1), Ubuntu Light (Ubuntu Font Licence 1.0), and emoji-icon-font (MIT). Their licence files ship under `licenses/` in release packages.
+- `crates/scancraft-ui/assets/fonts/` — IBM Plex Sans (variable) and IBM Plex Mono, SIL Open Font Licence 1.1 (`OFL-IBMPlexSans.txt`, `OFL-IBMPlexMono.txt`), as bundled by SolidCraft. The app also embeds egui default fallback fonts: Hack (MIT, with Bitstream Vera / DejaVu parts; `Hack-Regular.txt`), Noto Emoji (OFL-1.1), Ubuntu Light (Ubuntu Font Licence 1.0) and emoji-icon-font (MIT). Their licence files ship under `licenses/` in release packages.
 
 ## Release notices
 
