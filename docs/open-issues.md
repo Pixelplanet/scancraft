@@ -933,7 +933,11 @@ Status 2026-12-03 after [UI round](reports/2026-12-01-ui-round.md),
     later if the window state gets saved).
   - The Camera View width is not saved between sessions (2026-12-10 Camera View change).
 - **Open, from the user's Cross Lines + Marker scan 2026-12-15 (for the Scan stage UI rework):**
-  - The camera view constantly shows grey circles: blobs the marker detector finds in the image
+  - **Done 2026-12-16** ([`2026-12-16-marker-candidates-ui.md`](reports/2026-12-16-marker-candidates-ui.md)):
+    the grey circles are hidden by default; **Display options > Show marker candidates** (saved in
+    `settings.json`, `--auto` step `candidates[:on|off]`) draws them again. Drawing only: the
+    legend's "N seen", status lines and capture files are unchanged. The original report:
+    The camera view constantly shows grey circles: blobs the marker detector finds in the image
     but that never become markers (`OverlayKind::Detected`, drawn as grey outlines by
     `ui_viewport.rs::paint_marker_dots`). On a sprayed part with the laser lines they are mostly
     not markers at all, so to the user they are only noise. Show only what tracking uses

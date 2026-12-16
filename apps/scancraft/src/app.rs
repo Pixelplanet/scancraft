@@ -1474,6 +1474,15 @@ impl ScanCraftApp {
         }
     }
 
+    /// Display options > Show marker candidates: draw the grey circles of dots the detector saw
+    /// but tracking does not use (off by default); kept for the next start.
+    pub fn set_show_marker_candidates(&mut self, on: bool) {
+        if self.prefs.show_marker_candidates != on {
+            self.prefs.show_marker_candidates = on;
+            self.save_prefs();
+        }
+    }
+
     /// A message over the view for a few seconds.
     pub fn show_toast(&mut self, message: impl Into<String>) {
         self.toast = Some((message.into(), Instant::now()));
@@ -7027,6 +7036,22 @@ mod tests {
             walk(&clipped.shape, &t, &mut rects);
         }
         rects
+    }
+
+    #[test]
+    fn display_options_marker_candidates_switch_is_kept_for_the_next_start() {
+        let dir = std::env::temp_dir().join(format!("scancraft-candidates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+        let mut app = app();
+        app.prefs_path = Some(path.clone());
+        assert!(!app.prefs.show_marker_candidates, "off by default");
+        app.set_show_marker_candidates(true);
+        assert!(app.prefs.show_marker_candidates);
+        assert!(crate::storage::Prefs::load(&path).show_marker_candidates, "saved");
+        app.set_show_marker_candidates(false);
+        assert!(!crate::storage::Prefs::load(&path).show_marker_candidates);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn marker_overlay(n: usize) -> scancraft_pipeline::ImageOverlay {
