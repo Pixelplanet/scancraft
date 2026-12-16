@@ -1468,3 +1468,30 @@ nothing and the owner aligned the passes by hand-made offset clouds.
 
 All four need the commands to exist as undoable app commands first (`ai-agent-tools.md` §1.2);
 items 3 and 4 are useful without any AI.
+
+### 4.15 Ideas from the Sirgio Datum study (owner agreed, 2026-12-16) — planned, start 2026-12-17
+
+Source: `docs/reports/2026-12-16-sirgio-datum-study.md` (branch `agent/j-20261216-081703-ae98`).
+Sirgio Datum is GPL-3.0 (except its MIT `capture/`): implement every item from our own design,
+never copy or translate their code. The owner sees the most gain in item 1.
+1. **GPU TSDF fusion as an optional backend** (high value, high effort): a dense truncated
+   signed-distance volume integrated on the GPU (wgpu, any Vulkan / DX12 GPU incl. the Radeon 890M
+   iGPU), with a plain CPU implementation as the reference the GPU result is tested against;
+   explicit handling of unknown space (no false inner shell); memory budget reported (dense volumes
+   grow fast: ~2.4 GB at 600^3); used for fast preview / offline fusion and as a second opinion next
+   to the surfel model, not as a replacement of keyframes / multi-pass. Touches
+   `crates/scancraft-slam` (fusion), `scancraft-pipeline`, `scancraft-mesh`, `docs/architecture/scan-sessions.md`.
+   Measure on the shared Revo sets and the owner's recordings: surface distance, coverage, holes,
+   time per frame, memory.
+2. **Truth-based quality metrics** (high value, medium effort): pose error on synthetic sequences,
+   surface distance / roughness, observed coverage, hole area, false geometry and failure /
+   ambiguity rate as standard outputs of the eval tools (`scancraft-synth`, `scancraft-align/tests`,
+   `tools/eval`), not only frame counts and RMSE.
+3. **POP 4 exposure study** (medium value, needs the scanner): valid depth and saturation per
+   material (white spray, black, shiny metal) over exposure / gain, settings recorded per frame;
+   whether bracketed exposures could fill dark and bright areas without motion artefacts.
+4. **Flip / near-tie regression set for alignment** (medium value): cases where two placements fit
+   almost equally and one conflicts with observed free space; the result must be "ask the user"
+   when the margin is weak (related: §2.10 scraper flip, §4.14).
+5. Later, only with demand: a guided inspection / repair workflow (measurements, primitive fits,
+   parametric parts) and a read-only phone status view of a running scan.
