@@ -571,8 +571,10 @@ impl eframe::App for ScanCraft {
         ui_shell::app_bar(&mut self.app, ui);
         ui_shell::status_bar(&mut self.app, ui);
         ui_viewport::central(&mut self.app, ui);
-        if self.app.needs_repaint() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        // A scripted run (`--auto`) counts frames: it draws at the animation rate.
+        let scripted = self.script.as_ref().is_some_and(|s| s.active());
+        if let Some(after) = self.app.repaint_after().map(|a| if scripted { a.min(app::ANIMATION_FRAME) } else { a }).or(scripted.then_some(app::ANIMATION_FRAME)) {
+            ctx.request_repaint_after(after);
         }
     }
 
@@ -683,6 +685,7 @@ fn main() -> eframe::Result<()> {
             let mock_modes = (cli.mock_modes.as_deref() == Some("pop4"))
                 .then(scancraft_driver_revopoint::modes::pop4_modes);
             let mut app = ScanCraftApp::new(rt, cli.start.clone(), mock_modes);
+            app.repaint = Some(cc.egui_ctx.clone());
             app.search_on_start(&cli.start);
             let prefs_path = storage::Prefs::default_path();
             app.prefs = storage::Prefs::load(&prefs_path);

@@ -76,6 +76,38 @@ pub enum InsetView {
     Color,
 }
 
+/// The repaint timer of animations and busy states (about 60 Hz).
+pub const ANIMATION_FRAME: Duration = Duration::from_millis(16);
+/// The slowest the window redraws while a capture or preview streams: updates wake it sooner,
+/// this only catches what has no wake (a stream that ended, elapsed-time counters).
+pub const STREAM_WATCHDOG: Duration = Duration::from_millis(250);
+
+/// The camera views the Camera View card shows this frame (set by the card, read before the next
+/// frame's textures are uploaded: only these are uploaded). All three until a card was drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeedSet {
+    pub ir: bool,
+    pub depth: bool,
+    pub color: bool,
+}
+
+impl FeedSet {
+    pub const ALL: FeedSet = FeedSet { ir: true, depth: true, color: true };
+    pub const NONE: FeedSet = FeedSet { ir: false, depth: false, color: false };
+
+    pub fn of(views: &[InsetView]) -> Self {
+        FeedSet { ir: views.contains(&InsetView::Ir), depth: views.contains(&InsetView::Depth), color: views.contains(&InsetView::Color) }
+    }
+
+    pub fn has(self, v: InsetView) -> bool {
+        match v {
+            InsetView::Ir => self.ir,
+            InsetView::Depth => self.depth,
+            InsetView::Color => self.color,
+        }
+    }
+}
+
 /// Frames per second over a short window.
 #[derive(Default)]
 pub struct FpsMeter {
@@ -734,6 +766,24 @@ pub struct ScanCraftApp {
     pub color_texture: Option<TextureHandle>,
     pub ai_mask_texture: Option<TextureHandle>,
     pub inset_view: InsetView,
+    /// The user (or a script) chose the primary feed: the setup's own default (Colour when the
+    /// setup tracks or records with colour, else IR) no longer replaces it this session.
+    pub inset_view_manual: bool,
+    /// The setup the primary feed's default was last taken for (`None` before the first frame).
+    pub(crate) inset_auto_colour: Option<bool>,
+    /// Capture Focus: the second feed the user chose (`None`: the first view that has a picture)
+    /// and whether they turned it off.
+    pub inset_secondary: Option<InsetView>,
+    pub inset_secondary_off: bool,
+    /// Capture Focus: the Browser is peeked open as an overlay.
+    pub browser_peek: bool,
+    /// The camera views drawn by the last Camera View card.
+    pub feeds_shown: std::cell::Cell<FeedSet>,
+    /// The newest picture of each feed that was not uploaded because no card showed it; uploaded
+    /// when one does.
+    pending_feed_images: [Option<egui::ColorImage>; 3],
+    /// Wakes the window when a worker's update arrives (set by the window; `None` in tests).
+    pub repaint: Option<egui::Context>,
     pub show_inset: bool,
     pub distance_mm: Option<f32>,
     pub(crate) distance_histogram: Option<crate::distance_histogram::DistanceHistogram>,
@@ -992,6 +1042,10 @@ pub struct ScanCraftApp {
     pub inset_controls_h: f32,
     /// Where the camera view was drawn last frame (the browser makes room for it).
     pub inset_rect: Option<egui::Rect>,
+    /// Where the parts of the Camera View card were drawn in the last frame (layout tests).
+    pub(crate) inset_layout: Option<crate::ui_viewport::InsetLayout>,
+    /// The alert banner and border drawn in the last frame (`ui_viewport`), for the layout tests.
+    pub(crate) viewport_alert: Option<crate::ui_viewport::ViewportAlert>,
     /// The part of the 3D viewport the cards leave free, as the last frame measured it: the
     /// scene is centred in it and Fit / Home frame the geometry inside it (`central`).
     pub free_view: scancraft_render::FreeView,
@@ -1148,6 +1202,14 @@ impl ScanCraftApp {
             color_texture: None,
             ai_mask_texture: None,
             inset_view: InsetView::Ir,
+            inset_view_manual: false,
+            inset_auto_colour: None,
+            inset_secondary: None,
+            inset_secondary_off: false,
+            browser_peek: false,
+            feeds_shown: std::cell::Cell::new(FeedSet::ALL),
+            pending_feed_images: [None, None, None],
+            repaint: None,
             show_inset: true,
             distance_mm: None,
             distance_histogram: None,
@@ -1276,6 +1338,8 @@ impl ScanCraftApp {
             inset_wanted: None,
             inset_controls_h: 0.0,
             inset_rect: None,
+            inset_layout: None,
+            viewport_alert: None,
             free_view: scancraft_render::FreeView::default(),
             record_simulator: false,
             reserved_pass: None,
@@ -2764,7 +2828,7 @@ impl ScanCraftApp {
                     }
                     self.previewing = true;
                     self.step_choice = None;
-                    let (tx, urx) = mpsc::channel(4);
+                    let (tx, urx) = self.update_channel();
                     self.updates = Some(urx);
                     self.fps.clear();
                     self.rt.spawn(worker::preview_worker(rx, tx, Arc::clone(&self.live_ai)));
@@ -2913,7 +2977,7 @@ impl ScanCraftApp {
                         write_capture_files(capture.clone(), id, false);
                     }
                     self.capture_files_written = Some(Instant::now());
-                    let (tx, urx) = mpsc::channel(4);
+                    let (tx, urx) = self.update_channel();
                     self.updates = Some(urx);
                     self.fps.clear();
                     let mut markers = self.marker_plan(id, &scan_config);
@@ -3095,9 +3159,90 @@ impl ScanCraftApp {
         }
     }
 
-    pub fn poll_updates(&mut self, ctx: &egui::Context) {
+    /// The channel a worker reports its frames through. With a window to wake (`repaint`) the
+    /// updates pass a small forwarder that requests a repaint as each one arrives, so a capture
+    /// draws when there is something new instead of on a timer ([`repaint_after`](Self::repaint_after)).
+    fn update_channel(&self) -> (mpsc::Sender<ScanUpdate>, mpsc::Receiver<ScanUpdate>) {
+        let Some(ctx) = self.repaint.clone() else { return mpsc::channel(4) };
+        let (tx, mut raw) = mpsc::channel::<ScanUpdate>(4);
+        let (forward, rx) = mpsc::channel::<ScanUpdate>(4);
+        self.rt.spawn(async move {
+            while let Some(update) = raw.recv().await {
+                // Wake the window first: when its queue is full the send waits for the window to
+                // take an update, so the wake must not depend on the send.
+                ctx.request_repaint();
+                if forward.send(update).await.is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+            }
+            // The worker ended: the next frame notices (a disconnected channel is the end).
+            ctx.request_repaint();
+        });
+        (tx, rx)
+    }
+
+    /// The size of the newest picture of a feed, uploaded or still waiting to be (`None` before
+    /// the first one). The card decides what to show from this, so a feed that is not shown yet
+    /// (and so not uploaded) can still be offered.
+    pub fn feed_size(&self, view: InsetView) -> Option<[usize; 2]> {
+        let slot = match view {
+            InsetView::Ir => 0,
+            InsetView::Depth => 1,
+            InsetView::Color => 2,
+        };
+        self.pending_feed_images[slot].as_ref().map(|i| i.size).or_else(|| {
+            let t = match view {
+                InsetView::Ir => &self.ir_texture,
+                InsetView::Depth => &self.depth_texture,
+                InsetView::Color => &self.color_texture,
+            };
+            t.as_ref().map(|t| t.size())
+        })
+    }
+
+    /// Uploads the newest picture of every feed the Camera View shows (`feeds_shown`), whether it
+    /// arrived now or earlier; the others wait as pending (one picture each, never uploaded
+    /// unless a card shows them).
+    fn upload_feed_textures(&mut self, ctx: &egui::Context) {
+        let shown = self.feeds_shown.get();
+        for (slot, view, name) in [(0, InsetView::Ir, "ir_preview"), (1, InsetView::Depth, "depth_preview"), (2, InsetView::Color, "color_preview")] {
+            if !shown.has(view) {
+                continue;
+            }
+            let Some(img) = self.pending_feed_images[slot].take() else { continue };
+            let texture = match view {
+                InsetView::Ir => &mut self.ir_texture,
+                InsetView::Depth => &mut self.depth_texture,
+                InsetView::Color => &mut self.color_texture,
+            };
+            match texture {
+                Some(t) => t.set(img, TextureOptions::LINEAR),
+                None => *texture = Some(ctx.load_texture(name, img, TextureOptions::LINEAR)),
+            }
+        }
+    }
+
+    /// How long until the window must draw again, if it must: `None` when nothing moves.
+    /// Animations and busy states keep the 60 Hz timer; a running capture or preview is drawn when
+    /// its updates arrive (they wake the window) and otherwise only by the slow watchdog, which
+    /// catches a stream that ended, the elapsed-time counters and toasts. A frame that took new
+    /// updates needs nothing more: it drew them.
+    pub fn repaint_after(&self) -> Option<Duration> {
+        if self.passes.iter().any(|p| p.layer.pending_colour.is_some()) || self.stream_start.is_some() || self.preview_starting || self.connecting || self.discovering || self.busy.is_some() || self.view_follow.easing() {
+            return Some(ANIMATION_FRAME);
+        }
+        if self.capture != Capture::Idle || self.previewing {
+            return Some(STREAM_WATCHDOG);
+        }
+        None
+    }
+
+    /// Takes what the workers reported; whether any update arrived.
+    pub fn poll_updates(&mut self, ctx: &egui::Context) -> bool {
         self.watch_recording();
-        let Some(rx) = self.updates.as_mut() else { return };
+        self.upload_feed_textures(ctx);
+        let Some(rx) = self.updates.as_mut() else { return false };
         let mut updates = Vec::new();
         let ended = loop {
             match rx.try_recv() {
@@ -3111,8 +3256,9 @@ impl ScanCraftApp {
             // closed (the driver gave up on a stream with no packet for 30 s, or the stream task
             // failed). A capture has `ScanWorkerEnded` for this; the preview is handled here.
             self.preview_ended();
-            return;
+            return false;
         }
+        let fresh = !updates.is_empty();
         for u in updates {
             self.fps.tick();
             self.distance_mm = u.distance_mm;
@@ -3120,23 +3266,15 @@ impl ScanCraftApp {
             self.distance_histogram = crate::distance_histogram::DistanceHistogram::new(
                 &u.distance_samples_mm, u.distance_window_mm.unwrap_or((self.settings.min_mm, self.settings.max_mm)),
             );
+            // The newest picture of each feed; only the feeds a card shows are uploaded (below).
             if let Some(img) = u.ir_image {
-                match &mut self.ir_texture {
-                    Some(t) => t.set(img, TextureOptions::LINEAR),
-                    None => self.ir_texture = Some(ctx.load_texture("ir_preview", img, TextureOptions::LINEAR)),
-                }
+                self.pending_feed_images[0] = Some(img);
             }
             if let Some(img) = u.depth_image {
-                match &mut self.depth_texture {
-                    Some(t) => t.set(img, TextureOptions::LINEAR),
-                    None => self.depth_texture = Some(ctx.load_texture("depth_preview", img, TextureOptions::LINEAR)),
-                }
+                self.pending_feed_images[1] = Some(img);
             }
             if let Some(img) = u.color_image {
-                match &mut self.color_texture {
-                    Some(t) => t.set(img, TextureOptions::LINEAR),
-                    None => self.color_texture = Some(ctx.load_texture("color_preview", img, TextureOptions::LINEAR)),
-                }
+                self.pending_feed_images[2] = Some(img);
             }
             if let Some(img) = u.ai_mask_overlay {
                 let [w, h] = img.size;
@@ -3217,6 +3355,8 @@ impl ScanCraftApp {
             // (robustly, eased, never once the user has moved the view: `app_view.rs`).
             self.auto_frame(Instant::now());
         }
+        self.upload_feed_textures(ctx);
+        fresh
     }
 
     // ------------------------------------------------------------------ geometry
@@ -5585,9 +5725,6 @@ impl ScanCraftApp {
     }
 
     /// Keep the frame loop running while something is live.
-    pub fn needs_repaint(&self) -> bool {
-        self.passes.iter().any(|p| p.layer.pending_colour.is_some()) || self.stream_start.is_some() || self.capture != Capture::Idle || self.previewing || self.preview_starting || self.connecting || self.discovering || self.busy.is_some() || self.view_follow.easing()
-    }
 
     /// Hardware safety: stop the device on exit, bounded so a wedged device cannot hang exit.
     pub fn shutdown(&mut self) {
@@ -6823,10 +6960,11 @@ mod tests {
         let ctx = egui::Context::default();
         scancraft_ui::fonts::install(&ctx);
         let t = scancraft_ui::Tokens::get();
-        // The settings column of the Camera View at its default width (image + gauge less margins).
-        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(306.0, 2000.0))), ..Default::default() };
+        // The settings column of the Camera View: its width less the block's inner margins.
+        let column = crate::ui_viewport::SIDE_SETTINGS_W - 8.0;
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(column, 2000.0))), ..Default::default() };
         let out = crate::test_frame::run_ui(&ctx, input, |ui| {
-            ui.set_width(306.0);
+            ui.set_width(column);
             scancraft_ui::kit::scope(ui, |ui| crate::ui_panels::camera_controls(&mut app, ui));
         });
         let mut widths: Vec<f32> = Vec::new();
@@ -6845,6 +6983,7 @@ mod tests {
         for w in &widths {
             assert!((w - first).abs() < 0.5, "one track length for the card's sliders: {widths:?}");
         }
+        assert!(first >= 55.0, "the narrower settings column keeps every slider comfortably draggable: {widths:?}");
     }
 
     // ------------------------------------------------------------ the Camera View card
@@ -6897,6 +7036,7 @@ mod tests {
     #[test]
     fn camera_view_settings_sit_right_of_the_image_and_the_legend_below_it() {
         let (mut app, ctx) = camera_view_app();
+        app.stage = Stage::Scan;
         app.previewing = true;
         app.overlay = Some(marker_overlay(12));
         let mut last = None;
@@ -6908,12 +7048,13 @@ mod tests {
         assert!(tracks.len() >= 4, "exposure, gain, near and far: {tracks:?}");
         for r in &tracks {
             // Owner, 2026-12-12: the settings are a column to the right of the image (and its
-            // distance gauge), inside the card, level with the image.
-            assert!(r.left() >= l.image.right() + 20.0, "a slider right of the image and its gauge: {r:?} vs image {:?}", l.image);
+            // distance strip), inside the card, level with the image.
+            assert!(r.left() >= l.histogram.right() + 6.0, "a slider right of the image and the slim histogram: {r:?} vs histogram {:?}", l.histogram);
             assert!(r.top() >= l.card.top() && r.bottom() <= l.card.bottom(), "inside the card: {r:?} vs {:?}", l.card);
             assert!(r.right() <= l.card.right(), "inside the card: {r:?} vs {:?}", l.card);
         }
-        assert!(l.settings.left() >= l.image.right() + 20.0 && l.settings.right() <= l.card.right() + 0.5, "settings {:?} beside image {:?}", l.settings, l.image);
+        assert!(l.settings.left() >= l.histogram.right() + 6.0 && l.settings.right() <= l.card.right() + 0.5, "settings {:?} beside histogram {:?}", l.settings, l.histogram);
+        assert!(l.histogram.left() >= l.image.right() + 3.0, "the histogram is beside the image, not in it: {:?} {:?}", l.histogram, l.image);
         assert!(l.settings.top() < l.image.bottom() && l.settings.bottom() > l.image.top(), "settings level with the image: {:?} {:?}", l.settings, l.image);
         let legend = l.legend.expect("a legend with markers");
         assert!(legend.row.top() >= l.image.bottom() - 0.5 && legend.row.bottom() <= l.card.bottom() + 0.5, "legend under the image: {:?}", legend.row);
@@ -6926,7 +7067,9 @@ mod tests {
     #[test]
     fn camera_view_stacks_its_settings_above_the_image_in_a_narrow_window() {
         let (mut app, ctx) = camera_view_app();
+        app.stage = Stage::Scan;
         app.previewing = true;
+        app.ir_texture = Some(ctx.load_texture("test camera", egui::ColorImage::filled([80, 64], egui::Color32::WHITE), TextureOptions::LINEAR));
         app.overlay = Some(marker_overlay(12));
         let mut last = None;
         for _ in 0..3 {
@@ -6940,12 +7083,19 @@ mod tests {
             assert!(r.left() >= l.card.left() && r.right() <= l.card.right(), "inside the card: {r:?} vs {:?}", l.card);
         }
         assert!(l.card.width() <= 340.0, "one narrow column: {:?}", l.card);
+        // The slim histogram sits beside the image and does not crush it below the minimum.
+        let fitted = l.fitted.expect("the live image");
+        assert!(fitted.width() >= 220.0, "the image keeps its width beside the histogram: {fitted:?}");
+        assert!(l.histogram.left() >= l.image.right() + 3.0 && l.histogram.width() <= 64.0, "{:?} beside {:?}", l.histogram, l.image);
         app.previewing = false;
     }
 
     #[test]
     fn camera_view_default_footprint_is_wide_and_short() {
         let (mut app, ctx) = camera_view_app();
+        app.stage = Stage::Scan;
+        app.previewing = true;
+        app.ir_texture = Some(ctx.load_texture("test camera", egui::ColorImage::filled([80, 64], egui::Color32::WHITE), TextureOptions::LINEAR));
         let content_h = 860.0;
         let mut l = None;
         for _ in 0..3 {
@@ -6956,6 +7106,10 @@ mod tests {
         assert!((l.image.width() / l.image.height() - 1.25).abs() < 0.01, "5:4 image: {:?}", l.image);
         assert!(l.card.width() <= 0.4 * 1600.0, "no more than 40 % of the window's width: {:?}", l.card);
         assert!(l.card.height() <= 300.0, "short: {:?}", l.card);
+        // The histogram no longer shrinks the image: the live image fills its whole slot.
+        assert!(l.fitted.unwrap().width() >= crate::ui_viewport::INSET_DEFAULT_W - 1.0, "the image keeps its full width: {:?}", l.fitted);
+        // Wide card at 1440 x 900: at most 600 pt (the settings column is narrower than it was).
+        assert!(l.card.width() <= 600.0, "{:?}", l.card);
         // The stacked card of the same window (the layout before 2026-12-12) was far taller.
         let (mut stacked, ctx) = camera_view_app();
         let mut st = None;
@@ -6967,8 +7121,8 @@ mod tests {
     }
 
     #[test]
-    fn camera_view_histogram_shares_the_image_slot() {
-        for view_width in [900.0, 1600.0] {
+    fn camera_view_histogram_sits_beside_full_image() {
+        for view_width in [900.0, 1100.0, 1600.0] {
             let (mut app, ctx) = camera_view_app();
             app.stage = Stage::Scan;
             app.previewing = true;
@@ -6981,11 +7135,18 @@ mod tests {
             camera_view_frame(&mut app, &ctx, Vec::new(), view_width, 860.0);
             let (layout, output) = camera_view_frame(&mut app, &ctx, Vec::new(), view_width, 860.0);
             let fitted = layout.fitted.expect("the live image");
-            assert!(fitted.right() < layout.image.right(), "the texture leaves room within the image slot");
+            assert!(layout.histogram.left() >= layout.image.right() + 3.0, "{view_width}: the histogram is outside the image slot: {:?} vs {:?}", layout.histogram, layout.image);
+            assert!(layout.histogram.width() <= 64.0, "{view_width}: slim: {:?}", layout.histogram);
+            assert!((fitted.width() - layout.image.width()).abs() < 1.0, "{view_width}: the 5:4 image fills its slot: {fitted:?} vs {:?}", layout.image);
             assert!((fitted.width() / fitted.height() - 1.25).abs() < 0.01);
+            assert!(layout.card.contains_rect(layout.histogram), "{view_width}: inside the card");
+            // Near the top, far at the bottom, both fully inside the strip (no clipping).
             let texts = shape_texts(&output);
-            assert!(texts.iter().any(|text| text == "Too near 33%"));
-            assert!(texts.iter().any(|text| text == "Too far 33%"));
+            assert!(texts.iter().any(|text| text == "\u{2191} 33%"), "{texts:?}");
+            assert!(texts.iter().any(|text| text == "\u{2193} 33%"), "{texts:?}");
+            assert!(!texts.iter().any(|text| text == "Too near 33%"), "the words are in the tooltip, not in the bar");
+            let tip = app.distance_histogram.as_ref().unwrap().tooltip();
+            assert!(tip.contains("Nearer than 250 mm: 33%") && tip.contains("Excellent 290") && tip.contains("Farther than 500 mm: 33%"), "{tip}");
         }
     }
 
@@ -6999,6 +7160,14 @@ mod tests {
         let (big, out) = camera_view_frame(&mut app, &ctx, Vec::new(), 1900.0, 1400.0);
         assert!(slider_tracks(&out).len() >= 4, "exposure, gain, near and far at the largest size");
         assert!(big.settings.left() >= big.image.right());
+        // On the Scan stage the slim histogram sits between the image and the settings.
+        app.stage = Stage::Scan;
+        let (scan, _) = camera_view_frame(&mut app, &ctx, Vec::new(), 1900.0, 1400.0);
+        assert!(scan.settings.left() >= scan.histogram.right(), "{:?} {:?}", scan.settings, scan.histogram);
+        assert!(scan.histogram.left() >= scan.image.right() + 3.0);
+        app.stage = Stage::Connect;
+        let (connect, _) = camera_view_frame(&mut app, &ctx, Vec::new(), 1900.0, 1400.0);
+        assert!(connect.settings.left() >= connect.image.right() + 26.0, "Connect keeps the plain gauge: {:?} {:?}", connect.settings, connect.image);
         app.inset_width = 100.0;
         camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, 860.0);
         assert_eq!(app.inset_width, crate::ui_viewport::INSET_MIN_W);
@@ -7062,7 +7231,7 @@ mod tests {
         // size comes from the window and its settings only; the pass list is what is left above it.
         // The last size is about the 1100x680 window's room under the app bar, ribbon and status bar:
         // there the smallest image and all its settings leave the list its hard minimum (120 pt).
-        for (w, h, floor) in [(1440.0, 900.0, crate::ui_viewport::LIST_FLOOR_H), (1280.0, 720.0, crate::ui_viewport::LIST_FLOOR_H), (1100.0, 680.0, crate::ui_viewport::LIST_FLOOR_H), (1100.0, 620.0, 120.0)] {
+        for (w, h, floor) in [(1440.0, 900.0, crate::ui_viewport::LIST_FLOOR_H), (1280.0, 720.0, crate::ui_viewport::LIST_FLOOR_H), (1100.0, 680.0, crate::ui_viewport::LIST_FLOOR_H), (1100.0, 620.0, 120.0), (900.0, 640.0, 120.0)] {
             let mut cameras = Vec::new();
             for n in [0_u32, 2, 20] {
                 let (mut app, ctx) = camera_view_app();
@@ -7078,6 +7247,7 @@ mod tests {
                 let list = area_rect(&ctx, "browser_card").expect("the pass list");
                 assert!(list.bottom() <= cam.top() + 0.5, "{n} passes at {w}x{h}: the list {list:?} stays above the camera {cam:?}");
                 assert!((list.left() - cam.left()).abs() < 0.5, "one column, one left edge: {list:?} {cam:?}");
+                assert!(cam.top() - list.top() >= 120.0 + scancraft_ui::kit::SHELL_GAP - 0.5, "{n} passes at {w}x{h}: the list keeps its 120 pt floor above the camera: {list:?} {cam:?}");
                 if n == 20 {
                     assert!(list.height() >= floor - 0.5, "{w}x{h}, 20 passes: the list keeps rows: {list:?}");
                 }
@@ -7112,8 +7282,12 @@ mod tests {
             assert!(content.contains_rect(cam), "{w}x{h}: the card {cam:?} stays in the window");
             assert!(list.bottom() <= cam.top() + 0.5 && list.height() >= 120.0 - 0.5, "{w}x{h}: the list {list:?} above the camera {cam:?}");
             // Every row of the card is inside it: draw it again and read the settings block.
-            let l = camera_view_frame(&mut app, &ctx, Vec::new(), w, h - 130.0).0;
+            let (l, out) = camera_view_frame(&mut app, &ctx, Vec::new(), w, h - 130.0);
             assert!(l.settings.left() >= l.image.right() && l.settings.right() <= l.card.right() + 0.5 && l.settings.bottom() <= l.card.bottom() + 0.5, "{w}x{h}: settings {:?} in card {:?}", l.settings, l.card);
+            // The narrower settings column still gives every laser slider a track to drag.
+            let tracks = slider_tracks(&out);
+            assert!(tracks.len() >= 5, "{w}x{h}: exposure, gain, laser rows, near and far: {tracks:?}");
+            assert!(tracks.iter().all(|r| r.width() >= 55.0), "{w}x{h}: every track at least 55 pt: {tracks:?}");
         }
     }
 
@@ -7180,6 +7354,626 @@ mod tests {
         orbited.orbit(0.7, 0.25);
         let (px2, _) = crate::ui_viewport::project(&orbited.view_projection(), rect, orbited.target).unwrap();
         assert!((px - px2).length() < 0.5, "orbiting turns about the target, which stays at {px:?} (now {px2:?})");
+    }
+
+    // ------------------------------------------------------------ the viewport alert
+
+    fn tracking_status(state: scancraft_slam::TrackingState) -> scancraft_slam::TrackingStatus {
+        scancraft_slam::TrackingStatus {
+            state,
+            current_pose: Default::default(),
+            inliers: 0,
+            rmse_mm: 0.0,
+            total_points_fused: 0,
+            visibility_conflict: 0.0,
+            keyframe: None,
+            relocalized: false,
+            pose_without_points: false,
+            laser_calibrating: false,
+            laser_faint: false,
+            laser_progress: None,
+            room_light: false,
+            too_fast_to_fuse: false,
+            locating: false,
+        }
+    }
+
+    /// A few frames of the viewport of a `w` x `h` window: the app bar (34 pt) and the status bar
+    /// (24 pt) take their share of the height, as in the real window.
+    fn alert_frames(app: &mut ScanCraftApp, ctx: &egui::Context, w: f32, h: f32) {
+        for _ in 0..4 {
+            central_frame(app, ctx, w, h - 58.0);
+        }
+    }
+
+    fn capturing_app() -> (ScanCraftApp, egui::Context) {
+        let (mut app, ctx) = camera_view_app();
+        app.stage = Stage::Scan;
+        app.show_inset = true;
+        app.capture = Capture::Running;
+        (app, ctx)
+    }
+
+    #[test]
+    fn tracking_lost_is_a_red_banner_and_border_over_the_free_part_of_the_3d_view() {
+        use scancraft_slam::TrackingState;
+        for (w, h) in [(1440.0, 900.0), (1100.0, 680.0), (900.0, 640.0)] {
+            let (mut app, ctx) = capturing_app();
+            app.tracking = Some(tracking_status(TrackingState::Lost));
+            alert_frames(&mut app, &ctx, w, h);
+            let a = app.viewport_alert.clone().unwrap_or_else(|| panic!("{w}x{h}: an alert"));
+            assert_eq!(a.level, scancraft_ui::kit::AlertLevel::Error);
+            assert!(a.text.starts_with("Tracking lost"), "{}", a.text);
+            let view = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h - 58.0));
+            let cam = app.inset_rect.expect("the Camera View");
+            // The border is the free part of the 3D view: right of the left column, inside the view.
+            assert!(a.border.left() >= cam.right() && view.contains_rect(a.border), "{w}x{h}: border {:?} camera {cam:?}", a.border);
+            // The banner: centred on the free part, in it, a banner's height, clear of the triad.
+            assert!(a.border.contains_rect(a.rect), "{w}x{h}: banner {:?} in {:?}", a.rect, a.border);
+            assert!((a.rect.center().x - a.border.center().x).abs() < 1.0, "{w}x{h}: centred on the free view: {:?} {:?}", a.rect, a.border);
+            assert!(a.rect.height() >= scancraft_ui::kit::VIEWPORT_ALERT_H - 0.5);
+            let triad_left = w - scancraft_ui::kit::SHELL_GAP - 2.0 * 44.0 - 8.0;
+            assert!(a.rect.right() <= triad_left, "{w}x{h}: the banner stops short of the triad ({triad_left}): {:?}", a.rect);
+            // Under the ribbon, not over it.
+            assert!(a.rect.top() >= 34.0 + 7.0 + 117.0 - 60.0, "{:?}", a.rect);
+        }
+    }
+
+    #[test]
+    fn slow_down_and_no_table_are_amber_and_the_priority_is_lost_then_slow_then_turntable() {
+        use scancraft_slam::TrackingState;
+        let alert = |state: Option<TrackingState>, table: bool| {
+            let (mut app, ctx) = capturing_app();
+            app.tracking = state.map(tracking_status);
+            app.turntable_state = table.then_some(scancraft_pipeline::TurntableState::NoSupport);
+            alert_frames(&mut app, &ctx, 1440.0, 900.0);
+            app.viewport_alert.clone().map(|a| (a.level, a.text))
+        };
+        let (level, text) = alert(Some(TrackingState::Slow), false).expect("slow down");
+        assert_eq!(level, scancraft_ui::kit::AlertLevel::Warning);
+        assert!(text.starts_with("Slow down"), "{text}");
+        let (level, text) = alert(Some(TrackingState::Tracking), true).expect("no table");
+        assert_eq!(level, scancraft_ui::kit::AlertLevel::Warning);
+        assert_eq!(text, crate::model::TURNTABLE_NO_SUPPORT);
+        // Lost beats a missing table, and slow does too.
+        let (level, text) = alert(Some(TrackingState::Lost), true).unwrap();
+        assert_eq!((level, text.starts_with("Tracking lost")), (scancraft_ui::kit::AlertLevel::Error, true));
+        let (_, text) = alert(Some(TrackingState::Slow), true).unwrap();
+        assert!(text.starts_with("Slow down"), "{text}");
+        // A healthy recording leaves the viewport clean: the dock and the status bar say it.
+        assert_eq!(alert(Some(TrackingState::Tracking), false), None);
+        assert_eq!(alert(None, false), None);
+    }
+
+    #[test]
+    fn passive_states_keep_the_quiet_pill_and_no_banner_or_border() {
+        let t = scancraft_ui::Tokens::get();
+        let (mut app, ctx) = capturing_app();
+        app.capture = Capture::Paused;
+        app.tracking = Some(tracking_status(scancraft_slam::TrackingState::Lost));
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert!(app.viewport_alert.is_none(), "a paused capture raises no alert");
+        assert!(matches!(crate::ui_viewport::viewport_notice(&app, &t), Some(crate::ui_viewport::Notice::Pill(_, text)) if text == "Paused"));
+        app.capture = Capture::Idle;
+        app.previewing = true;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert!(app.viewport_alert.is_none());
+        assert!(matches!(crate::ui_viewport::viewport_notice(&app, &t), Some(crate::ui_viewport::Notice::Pill(_, text)) if text == "Live preview"));
+        app.previewing = false;
+    }
+
+    #[test]
+    fn a_toast_sits_under_the_alert_banner() {
+        let (mut app, ctx) = capturing_app();
+        app.tracking = Some(tracking_status(scancraft_slam::TrackingState::Lost));
+        app.show_toast("Scanner button Play pressed".to_owned());
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        let banner = app.viewport_alert.clone().expect("the banner").rect;
+        let toast = area_rect(&ctx, "toast").expect("the toast");
+        assert!(toast.top() >= banner.bottom(), "toast {toast:?} under banner {banner:?}");
+    }
+
+    // ------------------------------------------------------------ Capture Focus
+
+    fn texture(ctx: &egui::Context, name: &str, w: usize, h: usize) -> egui::TextureHandle {
+        ctx.load_texture(name, egui::ColorImage::filled([w, h], egui::Color32::from_gray(120)), TextureOptions::LINEAR)
+    }
+
+    /// The Scan stage with an RGB scanner, an IR picture and a colour picture of `colour` size.
+    fn focus_app(colour: [usize; 2]) -> (ScanCraftApp, egui::Context) {
+        let (mut app, ctx) = camera_view_app();
+        app.stage = Stage::Scan;
+        app.show_inset = true;
+        app.connection.as_mut().unwrap().capabilities.has_rgb_camera = true;
+        app.ir_texture = Some(texture(&ctx, "focus ir", 640, 512));
+        app.color_texture = Some(texture(&ctx, "focus colour", colour[0], colour[1]));
+        app.depth_texture = Some(texture(&ctx, "focus depth", 640, 512));
+        app.previewing = true;
+        (app, ctx)
+    }
+
+    fn layout_of(app: &ScanCraftApp) -> crate::ui_viewport::InsetLayout {
+        app.inset_layout.expect("the Camera View was drawn")
+    }
+
+    #[test]
+    fn the_camera_image_grows_while_capturing_and_matches_the_proposal_sizes() {
+        // (window, idle image, capturing image) in points; the 5:4 colour of the simulator.
+        for (w, h, idle_w, focus) in [(1440.0, 900.0, 288.0, (320.0, 256.0)), (1280.0, 720.0, 288.0, (320.0, 256.0)), (1100.0, 680.0, 240.0, (264.0, 211.0)), (900.0, 640.0, 220.0, (232.0, 186.0))] {
+            let (mut app, ctx) = focus_app([640, 512]);
+            app.inset_view = InsetView::Color;
+            app.inset_view_manual = true;
+            alert_frames(&mut app, &ctx, w, h);
+            let idle = layout_of(&app);
+            let idle_fit = idle.fitted.expect("the idle image");
+            assert!(!idle.focus && idle_fit.width() >= idle_w - 3.0, "{w}x{h}: idle image {idle_fit:?}");
+            app.previewing = false;
+            app.capture = Capture::Running;
+            alert_frames(&mut app, &ctx, w, h);
+            let l = layout_of(&app);
+            assert!(l.focus, "{w}x{h}: Capture Focus on the Scan stage while capturing");
+            let fit = l.fitted.expect("the primary image");
+            assert!((fit.width() - focus.0).abs() <= 3.0 && (fit.height() - focus.1).abs() <= 3.0, "{w}x{h}: primary {:?} should be about {focus:?}", fit.size());
+            assert!(fit.width() >= idle_fit.width() - 1.0, "{w}x{h}: capturing never shrinks the image: {fit:?} vs idle {idle_fit:?}");
+            // The slim histogram runs the card's full height, outside the images.
+            assert!(l.histogram.left() >= l.image.right() + 3.0 && l.histogram.width() <= 64.0, "{w}x{h}: {:?}", l.histogram);
+            assert!((l.histogram.height() - (l.card.height() - 2.0 * (scancraft_ui::kit::CARD_INSET + 1.0))).abs() < 4.0, "{w}x{h}: histogram {:?} card {:?}", l.histogram, l.card);
+            if w == 1440.0 {
+                assert!(l.card.width() <= 410.0, "card incl. histogram: {:?}", l.card);
+                assert!(app.free_view.half.x >= 0.68, "the 3D view is wider while capturing: {:?}", app.free_view);
+                assert!(l.card.width() <= 0.3 * w, "at least 70 % of the window stays free");
+            }
+            // Nothing climbs over the chip.
+            let chip = area_rect(&ctx, "browser_chip").expect("the Browser chip");
+            assert!(l.card.top() >= chip.bottom(), "{w}x{h}: card {:?} under chip {chip:?}", l.card);
+        }
+    }
+
+    #[test]
+    fn a_16_9_colour_feed_is_letterboxed_exactly_idle_and_capturing() {
+        let (mut app, ctx) = focus_app([1280, 720]);
+        app.inset_view = InsetView::Color;
+        app.inset_view_manual = true;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        let l = layout_of(&app);
+        let fit = l.fitted.expect("the idle colour image");
+        assert!((fit.width() / fit.height() - 16.0 / 9.0).abs() < 0.01, "{fit:?}");
+        assert!((fit.width() - l.image.width()).abs() < 1.0 && l.image.contains_rect(fit.shrink(0.5)), "fills the slot's width, centred: {fit:?} in {:?}", l.image);
+        assert!((fit.center() - l.image.center()).length() < 1.0);
+        app.previewing = false;
+        app.capture = Capture::Running;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        let l = layout_of(&app);
+        let fit = l.fitted.expect("the capture colour image");
+        // 320 x 180 in a slot that is as high as the picture: no dead bars.
+        assert!((fit.width() - 320.0).abs() <= 3.0 && (fit.height() - 180.0).abs() <= 3.0, "{fit:?}");
+        assert!((l.image.height() - fit.height()).abs() < 1.5, "the slot follows the picture: {:?} {fit:?}", l.image);
+    }
+
+    #[test]
+    fn the_second_feed_needs_a_tall_window_and_can_be_turned_off() {
+        for (w, h, dual) in [(1440.0, 900.0, true), (1280.0, 800.0, true), (1280.0, 720.0, false), (1100.0, 680.0, false)] {
+            let (mut app, ctx) = focus_app([640, 512]);
+            app.inset_view = InsetView::Color;
+            app.inset_view_manual = true;
+            app.previewing = false;
+            app.capture = Capture::Running;
+            alert_frames(&mut app, &ctx, w, h);
+            let l = layout_of(&app);
+            assert_eq!(l.secondary_fitted.is_some(), dual, "{w}x{h}: a second feed only in a window of 800 pt or more");
+            if dual {
+                // IR beside the colour: both pictures, the second a compact strip under the first.
+                let s = l.secondary;
+                assert!(s.top() >= l.image.bottom() && (s.width() - l.image.width()).abs() < 0.5, "{s:?} {:?}", l.image);
+                assert!(s.height() <= 0.5625 * s.width() + 1.0, "{s:?}");
+                assert!(l.card.contains_rect(s), "{w}x{h}");
+                assert!(l.settings.top() >= s.bottom(), "the settings are under both feeds");
+                // Off: the second feed's room goes (the card is shorter); the primary never shrinks
+                // (it may take some of that room back where the window was tight).
+                let before = l.card.height();
+                app.inset_secondary_off = true;
+                alert_frames(&mut app, &ctx, w, h);
+                let off = layout_of(&app);
+                assert!(off.secondary_fitted.is_none() && off.card.height() < before - 100.0, "{:?} vs {before}", off.card);
+                assert!(off.fitted.unwrap().width() >= l.fitted.unwrap().width() - 1.0, "{:?} vs {:?}", off.fitted, l.fitted);
+            } else {
+                // One image with the switch (IR | Depth | Colour) above it.
+                assert!(l.secondary == egui::Rect::NOTHING);
+            }
+        }
+    }
+
+    #[test]
+    fn the_primary_feed_follows_the_setup_until_the_user_chooses() {
+        use scancraft_driver::{LightSource, TrackingMode};
+        let primary = |light: LightSource, tracking: TrackingMode, colour: bool| {
+            let (mut app, ctx) = focus_app([640, 512]);
+            app.scan_config.light = light;
+            app.scan_config.tracking = tracking;
+            app.scan_config.color_texture = colour;
+            alert_frames(&mut app, &ctx, 1440.0, 900.0);
+            app.inset_view
+        };
+        // Colour when the setup tracks or records with colour.
+        assert_eq!(primary(LightSource::HybridHd, TrackingMode::Color, false), InsetView::Color);
+        assert_eq!(primary(LightSource::FullFieldHd, TrackingMode::Feature, true), InsetView::Color);
+        // IR in depth-only, laser and marker modes.
+        assert_eq!(primary(LightSource::FullFieldHd, TrackingMode::Feature, false), InsetView::Ir);
+        assert_eq!(primary(LightSource::CrossLines, TrackingMode::Marker, false), InsetView::Ir);
+        assert_eq!(primary(LightSource::FullFieldHd, TrackingMode::Marker, false), InsetView::Ir);
+        // A scanner without a colour camera never shows colour.
+        let (mut app, ctx) = focus_app([640, 512]);
+        app.connection.as_mut().unwrap().capabilities.has_rgb_camera = false;
+        app.scan_config.tracking = TrackingMode::Color;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert_eq!(app.inset_view, InsetView::Ir);
+        // The setup's change moves the default, a manual switch is remembered for the session.
+        let (mut app, ctx) = focus_app([640, 512]);
+        app.scan_config.tracking = TrackingMode::Color;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert_eq!(app.inset_view, InsetView::Color);
+        app.scan_config.tracking = TrackingMode::Feature;
+        app.scan_config.color_texture = false;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert_eq!(app.inset_view, InsetView::Ir, "the default follows the setup");
+        // Clicking the switch (IR | Depth | Colour) is the user's choice.
+        let layout = layout_of(&app);
+        let seg_colour = egui::pos2(layout.card.left() + 4.0 + 164.0 * 0.83, layout.card.top() + 4.0 + 13.0);
+        let _ = seg_colour;
+        app.inset_view = InsetView::Color;
+        app.inset_view_manual = true;
+        app.scan_config.tracking = TrackingMode::Feature;
+        app.scan_config.color_texture = true;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        app.scan_config.color_texture = false;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert_eq!(app.inset_view, InsetView::Color, "a manual choice stays");
+    }
+
+    #[test]
+    fn clicking_the_view_switch_is_a_manual_choice() {
+        let (mut app, ctx) = focus_app([640, 512]);
+        app.scan_config.color_texture = false;
+        app.scan_config.tracking = scancraft_driver::TrackingMode::Feature;
+        app.capture = Capture::Running;
+        app.previewing = false;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert!(!app.inset_view_manual && app.inset_view == InsetView::Ir);
+        let l = layout_of(&app);
+        // The "Colour" segment is the right third of the switch in the card's header.
+        let at = egui::pos2(l.image.right() - 28.0, l.card.top() + 4.0 + 13.0);
+        let click = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let input = |events: Vec<egui::Event>| egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 842.0))), events, ..Default::default() };
+        let _ = crate::test_frame::run_ui(&ctx, input(vec![egui::Event::PointerMoved(at), click(true)]), |ui| crate::ui_viewport::central(&mut app, ui));
+        let _ = crate::test_frame::run_ui(&ctx, input(vec![click(false)]), |ui| crate::ui_viewport::central(&mut app, ui));
+        assert_eq!(app.inset_view, InsetView::Color);
+        assert!(app.inset_view_manual, "the choice is the user's");
+    }
+
+    fn area_shown(ctx: &egui::Context, name: &str) -> bool {
+        ctx.memory(|m| m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, egui::Id::new(name))))
+    }
+
+    #[test]
+    fn the_browser_is_a_chip_while_capturing_and_comes_back_on_stop() {
+        for n in [0_u32, 2, 20] {
+            let (mut app, ctx) = focus_app([640, 512]);
+            for id in 1..=n {
+                add_pass(&mut app, id, AlignState::Unaligned);
+            }
+            app.previewing = false;
+            alert_frames(&mut app, &ctx, 1440.0, 900.0);
+            assert!(area_shown(&ctx, "browser_card") && !area_shown(&ctx, "browser_chip"), "{n} passes idle: the list");
+            let idle_list = area_rect(&ctx, "browser_card").unwrap();
+            // Start: the list is one line of at most 34 pt, whatever the pass count.
+            app.capture = Capture::Starting;
+            alert_frames(&mut app, &ctx, 1440.0, 900.0);
+            app.capture = Capture::Running;
+            alert_frames(&mut app, &ctx, 1440.0, 900.0);
+            assert!(area_shown(&ctx, "browser_chip") && !area_shown(&ctx, "browser_card"), "{n} passes capturing: the chip");
+            let chip = area_rect(&ctx, "browser_chip").unwrap();
+            assert!(chip.height() <= 34.0 && chip.height() >= 28.0, "{n}: {chip:?}");
+            assert!((chip.left() - idle_list.left()).abs() < 0.5 && (chip.top() - idle_list.top()).abs() < 0.5, "top left where the list was");
+            let cam = layout_of(&app).card;
+            // Paused, the same; Stopping too.
+            app.capture = Capture::Paused;
+            alert_frames(&mut app, &ctx, 1440.0, 900.0);
+            assert!(area_shown(&ctx, "browser_chip") && !area_shown(&ctx, "browser_card"));
+            assert_eq!(layout_of(&app).card, cam, "{n} passes: the cameras do not depend on the pass count or the pause");
+            // Stop: the full list again.
+            app.capture = Capture::Idle;
+            alert_frames(&mut app, &ctx, 1440.0, 900.0);
+            assert!(area_shown(&ctx, "browser_card") && !area_shown(&ctx, "browser_chip"), "{n} passes after Stop: the list is back");
+        }
+    }
+
+    #[test]
+    fn peek_opens_the_list_over_the_3d_view_without_resizing_the_cameras() {
+        let (mut app, ctx) = focus_app([640, 512]);
+        for id in 1..=3 {
+            add_pass(&mut app, id, AlignState::Unaligned);
+        }
+        app.previewing = false;
+        app.capture = Capture::Running;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        let before = layout_of(&app);
+        let free_before = app.free_view;
+        // A click on the chip's Peek button opens it.
+        let chip = area_rect(&ctx, "browser_chip").unwrap();
+        let at = egui::pos2(chip.right() - 5.0 - 26.0, chip.center().y);
+        let click = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let input = |events: Vec<egui::Event>| egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 842.0))), events, ..Default::default() };
+        let _ = crate::test_frame::run_ui(&ctx, input(vec![egui::Event::PointerMoved(at), click(true)]), |ui| crate::ui_viewport::central(&mut app, ui));
+        let _ = crate::test_frame::run_ui(&ctx, input(vec![click(false)]), |ui| crate::ui_viewport::central(&mut app, ui));
+        assert!(app.browser_peek, "the Peek button toggles it");
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        let list = area_rect(&ctx, "browser_card").expect("the overlay list");
+        assert!(area_shown(&ctx, "browser_card"));
+        let after = layout_of(&app);
+        assert_eq!(after.card, before.card, "the cameras keep their size and place");
+        assert_eq!(after.fitted, before.fitted);
+        assert!(!list.intersects(after.card), "the overlay sits beside the cameras: {list:?} vs {:?}", after.card);
+        assert!(list.left() >= after.card.right(), "over the 3D view");
+        assert_eq!(app.free_view, free_before, "the 3D view is not re-centred by the overlay");
+        // Also while paused; and it closes with the capture.
+        app.capture = Capture::Paused;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert!(app.browser_peek && area_shown(&ctx, "browser_card"));
+        app.capture = Capture::Idle;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert!(!app.browser_peek && !area_shown(&ctx, "browser_chip"), "Stop closes the peek");
+    }
+
+    #[test]
+    fn peek_and_the_inspector_never_cover_each_other_while_capturing() {
+        for (w, h) in [(1440.0, 900.0), (1280.0, 720.0), (1100.0, 680.0)] {
+            let (mut app, ctx) = focus_app([640, 512]);
+            for id in 1..=3 {
+                add_pass(&mut app, id, AlignState::Unaligned);
+            }
+            app.previewing = false;
+            app.selection = Some(Node::Pass(2));
+            app.inspector_open = true;
+            app.capture = Capture::Running;
+            alert_frames(&mut app, &ctx, w, h);
+            let inspector = area_rect(&ctx, "inspector_card").expect("the inspector stays open when a capture starts");
+            let cam = layout_of(&app).card;
+            assert!(inspector.left() >= cam.right(), "{w}x{h}: the inspector sits right of the cameras: {inspector:?} {cam:?}");
+            // Peek opens the pass list: the inspector moves right of it instead of lying under it.
+            app.browser_peek = true;
+            alert_frames(&mut app, &ctx, w, h);
+            let list = area_rect(&ctx, "browser_card").expect("the overlay list");
+            let inspector = area_rect(&ctx, "inspector_card").expect("the inspector");
+            assert!(!list.intersects(inspector), "{w}x{h}: the Peek list {list:?} and the inspector {inspector:?} must not overlap");
+            assert!(inspector.left() >= list.right(), "{w}x{h}: the inspector is right of the list");
+            assert_eq!(layout_of(&app).card, cam, "{w}x{h}: the cameras do not move");
+            // Closing Peek brings the inspector back next to the cameras.
+            app.browser_peek = false;
+            alert_frames(&mut app, &ctx, w, h);
+            assert!(area_rect(&ctx, "inspector_card").unwrap().left() < list.right() + 1.0 && area_rect(&ctx, "inspector_card").unwrap().left() >= cam.right());
+        }
+    }
+
+    #[test]
+    fn the_marker_legend_stays_while_capturing_whichever_feed_is_primary() {
+        use crate::app::InsetView::{Color, Ir};
+        // 1440x900 shows both feeds; 900x640 and 1100x680 only the primary.
+        for (w, h) in [(1440.0, 900.0), (1100.0, 680.0), (900.0, 640.0)] {
+            for primary in [Color, Ir] {
+                let (mut app, ctx) = focus_app([640, 512]);
+                app.inset_view = primary;
+                app.inset_view_manual = true;
+                app.scan_config.tracking = scancraft_driver::TrackingMode::Marker;
+                app.overlay = Some(marker_overlay(12));
+                app.previewing = false;
+                app.capture = Capture::Running;
+                alert_frames(&mut app, &ctx, w, h);
+                let l = layout_of(&app);
+                assert!(l.focus);
+                let legend = l.legend.unwrap_or_else(|| panic!("{w}x{h} {primary:?}: the legend is drawn while capturing"));
+                // Under the IR picture where one is shown, else under the primary one.
+                let ir_slot = if primary == Ir { l.image } else if l.secondary != egui::Rect::NOTHING { l.secondary } else { l.image };
+                assert!(legend.row.top() >= ir_slot.bottom() - 0.5, "{w}x{h} {primary:?}: legend {:?} under {ir_slot:?}", legend.row);
+                if primary == Color && l.secondary != egui::Rect::NOTHING {
+                    assert!(legend.row.top() < l.settings.top() + 0.5 && legend.row.top() >= l.secondary.bottom() - 0.5, "{w}x{h}: under the IR second feed");
+                }
+                assert!(legend.row.right() <= l.card.right() + 0.5 && l.card.contains_rect(legend.row), "{w}x{h} {primary:?}: legend inside the card");
+                assert!(legend.row.bottom() <= l.settings.top() + 0.5, "{w}x{h} {primary:?}: legend above the settings");
+                assert!(legend.ink_right <= legend.row.right(), "{w}x{h} {primary:?}: legend text fits");
+                assert!(l.card.bottom() <= h - 58.0 + 0.5, "{w}x{h} {primary:?}: the card still fits the window: {:?}", l.card);
+            }
+        }
+    }
+
+    #[test]
+    fn capture_focus_locks_the_depth_window_to_one_line_and_keeps_the_laser_rows() {
+        for (w, h) in [(1440.0, 900.0), (1100.0, 680.0), (900.0, 640.0)] {
+            let (mut app, ctx) = focus_app([640, 512]);
+            app.scan_config.light = scancraft_driver::LightSource::CrossLines;
+            app.scan_config.tracking = scancraft_driver::TrackingMode::Marker;
+            assert!(!app.laser_settings().is_empty());
+            app.previewing = false;
+            app.capture = Capture::Running;
+            let (l, out) = camera_view_frame(&mut app, &ctx, Vec::new(), w, h - 196.0);
+            let (l2, out2) = camera_view_frame(&mut app, &ctx, Vec::new(), w, h - 196.0);
+            let _ = (l, out);
+            let l = l2;
+            assert!(l.focus);
+            let tracks = slider_tracks(&out2);
+            // Exposure, gain and the laser rows stay live sliders; Near and Far are one line.
+            assert!(tracks.len() >= 3 && tracks.len() <= 4, "{w}x{h}: {tracks:?}");
+            let line = l.depth_line.expect("the locked depth window as one line");
+            assert!(shape_texts(&out2).iter().any(|t| t.starts_with("Depth window: ") && t.contains(" mm (locked during capture)")));
+            for r in &tracks {
+                assert!(r.top() >= l.image.bottom() && r.bottom() <= line.top() + 0.5, "{w}x{h}: sliders sit below the camera image(s) and above the depth line: {r:?}");
+                assert!(l.card.contains_rect(*r) && r.width() >= 55.0, "{w}x{h}: inside the card, a draggable track: {r:?}");
+            }
+            assert!(l.card.contains_rect(l.settings) && l.settings.bottom() <= l.card.bottom() + 0.5, "{w}x{h}: all rows in the card: {:?} {:?}", l.settings, l.card);
+        }
+    }
+
+    // ------------------------------------------------------------ repaint policy
+
+    #[test]
+    fn a_streaming_frame_without_new_data_asks_for_no_quick_repaint() {
+        let (mut app, _ctx) = camera_view_app();
+        let ctx = egui::Context::default();
+        // What the simulator's connect left running is over.
+        app.stream_start = None;
+        app.preview_starting = false;
+        app.connecting = false;
+        app.discovering = false;
+        app.busy = None;
+        app.previewing = false;
+        app.view_follow = Default::default();
+        assert_eq!(app.repaint_after(), None, "an idle app draws nothing by itself");
+        // A running capture with an empty update channel: nothing new, nothing animating.
+        let (_tx, rx) = mpsc::channel::<ScanUpdate>(4);
+        app.updates = Some(rx);
+        app.capture = Capture::Running;
+        assert!(!app.poll_updates(&ctx), "no new data");
+        let after = app.repaint_after().expect("the watchdog");
+        assert!(after >= STREAM_WATCHDOG && after >= Duration::from_millis(250), "no 60 Hz polling while a 10-14 fps stream streams: {after:?}");
+        // A preview likewise.
+        app.capture = Capture::Idle;
+        app.previewing = true;
+        assert!(app.repaint_after().unwrap() >= STREAM_WATCHDOG);
+        app.previewing = false;
+        // Animations and busy states keep the frame timer.
+        app.capture = Capture::Running;
+        app.busy = Some("Merging".into());
+        assert_eq!(app.repaint_after(), Some(ANIMATION_FRAME));
+        app.busy = None;
+        app.connecting = true;
+        assert_eq!(app.repaint_after(), Some(ANIMATION_FRAME));
+        app.connecting = false;
+        app.capture = Capture::Idle;
+        assert_eq!(app.repaint_after(), None);
+    }
+
+    #[test]
+    fn an_arriving_update_wakes_the_window_and_nothing_else_does() {
+        let (mut app, _ctx) = camera_view_app();
+        let ctx = egui::Context::default();
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = wakes.clone();
+        ctx.set_request_repaint_callback(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        app.repaint = Some(ctx.clone());
+        let (tx, rx) = app.update_channel();
+        app.updates = Some(rx);
+        app.capture = Capture::Running;
+        settle(&app);
+        let before = wakes.load(Ordering::SeqCst);
+        settle(&app);
+        assert_eq!(wakes.load(Ordering::SeqCst), before, "no update, no wake");
+        tx.try_send(scan_update(Vec::new())).unwrap();
+        settle(&app);
+        assert!(wakes.load(Ordering::SeqCst) > before, "the update asked for a repaint");
+        assert!(app.poll_updates(&ctx), "and is delivered in order");
+        // Without a window to wake the channel is the plain one.
+        app.repaint = None;
+        let (tx, mut rx) = app.update_channel();
+        tx.try_send(scan_update(Vec::new())).unwrap();
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn only_the_feeds_a_card_shows_are_uploaded() {
+        let (mut app, _ctx) = camera_view_app();
+        let ctx = egui::Context::default();
+        let image = |w: usize| egui::ColorImage::filled([w, 8], egui::Color32::GRAY);
+        let (tx, rx) = mpsc::channel(4);
+        app.updates = Some(rx);
+        app.capture = Capture::Running;
+        app.ir_texture = None;
+        app.depth_texture = None;
+        app.color_texture = None;
+        let all_three = || {
+            let mut u = scan_update(Vec::new());
+            u.ir_image = Some(image(4));
+            u.depth_image = Some(image(6));
+            u.color_image = Some(image(8));
+            u
+        };
+        // Only Colour is on screen: the IR and depth pictures are not uploaded.
+        app.feeds_shown.set(FeedSet::of(&[InsetView::Color]));
+        tx.try_send(all_three()).unwrap();
+        assert!(app.poll_updates(&ctx));
+        assert!(app.color_texture.is_some() && app.ir_texture.is_none() && app.depth_texture.is_none());
+        assert_eq!(app.color_texture.as_ref().unwrap().size(), [8, 8]);
+        // Only the newest of several waiting updates is kept.
+        let mut newer = scan_update(Vec::new());
+        newer.ir_image = Some(image(5));
+        tx.try_send(all_three()).unwrap();
+        tx.try_send(newer).unwrap();
+        app.poll_updates(&ctx);
+        assert!(app.ir_texture.is_none());
+        // The IR feed is shown now: the newest IR picture is uploaded at once, no new frame needed.
+        app.feeds_shown.set(FeedSet::of(&[InsetView::Color, InsetView::Ir]));
+        app.poll_updates(&ctx);
+        assert_eq!(app.ir_texture.as_ref().map(|t| t.size()), Some([5, 8]));
+        assert!(app.depth_texture.is_none(), "depth was never shown");
+        // No card at all: nothing is uploaded.
+        app.feeds_shown.set(FeedSet::NONE);
+        let before = app.color_texture.as_ref().unwrap().size();
+        let mut u = scan_update(Vec::new());
+        u.color_image = Some(image(12));
+        tx.try_send(u).unwrap();
+        app.poll_updates(&ctx);
+        assert_eq!(app.color_texture.as_ref().unwrap().size(), before);
+    }
+
+    #[test]
+    fn a_feed_not_shown_yet_is_still_offered_as_the_second_view() {
+        // Only the primary is uploaded: the IR picture waits as pending, and that is enough for the
+        // card to show it as the second view (which then gets it uploaded).
+        let (mut app, ctx) = camera_view_app();
+        app.stage = Stage::Scan;
+        app.show_inset = true;
+        app.connection.as_mut().unwrap().capabilities.has_rgb_camera = true;
+        app.inset_view = InsetView::Color;
+        app.inset_view_manual = true;
+        app.ir_texture = None;
+        app.depth_texture = None;
+        app.color_texture = None;
+        app.capture = Capture::Running;
+        let (tx, rx) = mpsc::channel(4);
+        app.updates = Some(rx);
+        let mut u = scan_update(Vec::new());
+        u.ir_image = Some(egui::ColorImage::filled([640, 512], egui::Color32::GRAY));
+        u.color_image = Some(egui::ColorImage::filled([640, 512], egui::Color32::GRAY));
+        // The first card drawn is the primary alone, as in the first frame of a capture.
+        app.feeds_shown.set(FeedSet::of(&[InsetView::Color]));
+        tx.try_send(u).unwrap();
+        app.poll_updates(&ctx);
+        assert!(app.ir_texture.is_none() && app.feed_size(InsetView::Ir) == Some([640, 512]));
+        for _ in 0..3 {
+            central_frame(&mut app, &ctx, 1440.0, 900.0);
+            app.poll_updates(&ctx);
+        }
+        assert!(layout_of(&app).secondary_fitted.is_some(), "IR appears as the second view");
+        assert!(app.ir_texture.is_some(), "and is uploaded once shown");
+    }
+
+    #[test]
+    fn the_card_reports_which_feeds_it_draws() {
+        let (mut app, ctx) = focus_app([640, 512]);
+        app.inset_view = InsetView::Color;
+        app.inset_view_manual = true;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert_eq!(app.feeds_shown.get(), FeedSet::of(&[InsetView::Color]), "idle: one feed");
+        app.previewing = false;
+        app.capture = Capture::Running;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert_eq!(app.feeds_shown.get(), FeedSet::of(&[InsetView::Color, InsetView::Ir]), "Capture Focus: colour and IR");
+        app.inset_secondary_off = true;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert_eq!(app.feeds_shown.get(), FeedSet::of(&[InsetView::Color]), "the second feed off: no IR upload");
+        app.show_inset = false;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert_eq!(app.feeds_shown.get(), FeedSet::NONE);
     }
 
     #[test]
@@ -12421,13 +13215,13 @@ mod tests {
         let shown = camera_control_texts(&mut app);
         assert!(shown.iter().any(|t| t == "Laser") && shown.iter().filter(|t| *t == "Preset").count() == 2, "{shown:?}");
         assert_eq!(crate::ui_panels::laser_summary(&app).as_deref(), Some("preset"));
-        // A laser power (the simulator) next to exposure and gain: its row is "Laser power" and
+        // A laser power (the simulator) next to exposure and gain: its row is "Power" and
         // all the card's sliders keep one track length.
         let (mut app, _) = capturing_with(CameraControl::Live);
         app.capture = Capture::Idle;
         app.scan_config.light = LightSource::CrossLines;
         let shown = camera_control_texts(&mut app);
-        assert!(shown.iter().any(|t| t == "Laser power"), "{shown:?}");
+        assert!(shown.iter().any(|t| t == "Power"), "{shown:?}");
         assert_eq!(crate::ui_panels::laser_summary(&app).as_deref(), Some("power 5"));
         let (_, tracks) = camera_controls_frame(&mut app);
         assert_eq!(tracks.len(), 5, "exposure, gain, laser power, near, far: {tracks:?}");

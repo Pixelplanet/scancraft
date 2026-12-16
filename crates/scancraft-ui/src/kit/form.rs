@@ -58,6 +58,28 @@ pub fn row_with_response<R>(ui: &mut Ui, text: &str, control: impl FnOnce(&mut U
     sized_row_with_response(ui, text, Tokens::get().control_height, control)
 }
 
+/// Label column floor of [`compact`] rows.
+const COMPACT_LABEL_WIDTH: f32 = 54.0;
+
+fn compact_id() -> egui::Id {
+    egui::Id::new("kit_compact_rows")
+}
+
+fn is_compact(ui: &Ui) -> bool {
+    ui.data(|d| d.get_temp::<bool>(compact_id())).unwrap_or(false)
+}
+
+/// Rows and sliders drawn inside `add` take less room: a 54 pt label column instead of 70 and a
+/// value box sized for four digits and a unit, so a slider keeps a usable track in a narrow card
+/// (the Camera View's settings column).
+pub fn compact<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let before = is_compact(ui);
+    ui.data_mut(|d| d.insert_temp(compact_id(), true));
+    let out = add(ui);
+    ui.data_mut(|d| d.insert_temp(compact_id(), before));
+    out
+}
+
 /// The label column's width for `text` in a row `width` wide: 70 pt, or wider for a longer label,
 /// at most 45 % of the row; 0 without a label.
 fn label_column(ui: &Ui, text: &str, width: f32) -> f32 {
@@ -65,8 +87,9 @@ fn label_column(ui: &Ui, text: &str, width: f32) -> f32 {
     if text.is_empty() {
         return 0.0;
     }
+    let floor = if is_compact(ui) { COMPACT_LABEL_WIDTH } else { t.form_label_width };
     let natural = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(t.font_label), t.dialog_label).size().x.ceil();
-    natural.max(t.form_label_width).min(width * 0.45)
+    natural.max(floor).min(width * 0.45)
 }
 
 fn sized_row_with_response<R>(ui: &mut Ui, text: &str, height: f32, control: impl FnOnce(&mut Ui) -> R) -> (R, Response) {
@@ -273,7 +296,8 @@ pub fn checkbox(ui: &mut Ui, label: &str, value: &mut bool) -> Response {
 fn slider_editor_width(ui: &Ui, text_width: f32) -> f32 {
     let t = Tokens::get();
     let font = egui::TextStyle::Monospace.resolve(ui.style());
-    let sample = ui.painter().layout_no_wrap("0000.00 mm".to_string(), font, t.form_ink).size().x.ceil();
+    let sample_text = if is_compact(ui) { "00.00 ms" } else { "0000.00 mm" };
+    let sample = ui.painter().layout_no_wrap(sample_text.to_string(), font, t.form_ink).size().x.ceil();
     (sample.max(text_width) + ui.spacing().button_padding.x * 2.0).max(ui.spacing().interact_size.x)
 }
 
