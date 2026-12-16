@@ -21,12 +21,14 @@
 mod control;
 pub mod frames;
 pub mod hid;
+pub mod identify;
 pub(crate) mod shell;
 #[cfg(windows)]
 pub mod windows;
 
 pub use control::{live_exposure_switch, UsbControl};
 pub use frames::{depth_frame_from_uvc, uvc_format, uvc_y16_size, UvcFormat};
+pub use identify::{classify, UsbIdentity};
 pub use shell::UsbShell;
 
 use std::io;

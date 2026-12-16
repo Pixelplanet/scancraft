@@ -43,8 +43,7 @@ fn check() -> Result<(), String> {
     use std::time::{Duration, Instant};
     let link = windows::open(None).map_err(|e| format!("open the scanner over USB: {e}"))?;
     let Some(hid) = link.hid.clone() else {
-        // Open it again for the reason (with one scanner plugged in, the only POP 4 HID interface).
-        let why = windows::HidCommands::open(None).err().map_or("it opened on the second try".to_string(), |e| e.to_string());
+        let why = link.hid_error.as_deref().unwrap_or("unknown reason");
         return Err(format!("the HID interface could not be opened: {why}"));
     };
     println!("HID interface open, output report {} bytes", hid.report_len);

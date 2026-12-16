@@ -1062,6 +1062,12 @@ steps `4fa5cfa`.
   VCSEL over USB (~2.3 fps in another layout, not enabled), the extension unit that dies until a
   power cycle after some laser starts (`0x800703E3`, cause open, capture note §6), a flat-target
   check, and the transport shown in the app's device list (not looked at in a window).
+- **POP 4 USB identity guard (`2207:110C` shared with MetroX, 2026-12-16) — unit-tested and
+  Windows cross-compile checked; real check on Windows with a POP 4 is pending (owner runs it
+  locally).** `src/usb/identify.rs` decides `2207:110C` identity from read-only `MI_00` `Y16 `
+  frame sizes and rejects known non-POP 4 XU selector 6 firmware majors (`v2.x` MetroX) before
+  `list()` returns them or `open()` opens HID / writes any XU selector / sends shell commands;
+  report [2026-12-16-pop4-identity-guard.md](reports/2026-12-16-pop4-identity-guard.md).
 - **Laser modes over USB (2026-12-05, branch `agent/usb-laser`, capture note
   `2026-12-04-usb-modes.md` §6-8):** Cross Lines + Marker tracks on a static scene (fill LED 120,
   markers found between the lines). Single Line: the line shows only at fill LED 38 (now fixed
