@@ -17,6 +17,9 @@ mkdir -p "$OUT"
 . "$HOME/.cargo/env" 2>/dev/null || true
 export CARGO_TARGET_DIR="$TARGET_DIR"
 cd "$repo"
+. "$here/licences.sh"
+scancraft_require_about
+scancraft_check_licenses
 t0=$(date +%s)
 cargo build --release -p scancraft -j"$(nproc)"
 t1=$(date +%s)
@@ -30,6 +33,7 @@ install -m 0644 packaging/icons/linux/scancraft.desktop "$stage/share/applicatio
 install -m 0644 packaging/icons/linux/scancraft-mime.xml "$stage/share/mime/packages/"
 cp -r packaging/icons/linux/hicolor "$stage/share/icons/"
 install -m 0644 LICENSE-MIT LICENSE-APACHE apps/scancraft/ATTRIBUTION.md "$stage/"
+scancraft_generate_notices x86_64-unknown-linux-gnu "$stage"
 printf '%s\n%s\n' "$version" "$(date +%Y-%m-%d)" > "$stage/VERSION.txt"
 tar -C "$OUT" -czf "$OUT/$name.tar.gz" "$name"
 (cd "$OUT" && sha256sum "$name.tar.gz")
