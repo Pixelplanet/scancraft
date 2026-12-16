@@ -942,7 +942,7 @@ Status 2026-12-03 after [UI round](reports/2026-12-01-ui-round.md),
     rework. Related: false marker-map entries on the part in the same scan (diagnosis running
     2026-12-15).
 
-### 3.6 False marker-map entries from laser lines on the part (user scan 2026-12-15) - open
+### 3.6 False marker-map entries from laser lines on the part (user scan 2026-12-15) - detector fix implemented, local recording check pending
 
 Cross Lines + Marker, Dark preset, a sprayed thin metal shell with **no markers on the part** (all
 on blocks around it). The bottom passes' maps still held 26 / 13 entries on the part (the top
@@ -961,13 +961,40 @@ branch `agent/marker-diag`, not pushed):
   along the surface (part surface accuracy unchanged); the other pass 5 frames. Not the cause of
   that pass's lost frames (few real markers in view) and not the cause of the project's
   alignment failure (thin wall, open-issues 4.14 / thin-wall report).
-- **Fix candidates (measured on 9 recordings):** promote a newcomer only when both Cross Lines
-  line families saw it (26 -> 5 and 13 -> 3, no real marker lost, but delays real markers when
-  the tracker sees one family for many frames, up to 329 frames on one recording, and misses
-  laser arcs seen by both families); better a detector rule against short line pieces on relief
-  (rim, glue and arcs together) plus a brightness/size check per preset; Make Solid must not
-  flatten glue mistaken for a marker site. The grey "seen" circles in the camera view (3.5) are
-  largely these blobs.
+- **Fix implemented (2026-12-16, branch `agent/j-20261216-145835-7bbc`, [report](reports/2026-12-16-marker-line-pieces.md)):**
+  - Detector-level **short line-piece rule** (`DetectorConfig::{reject_line_pieces, on_line_peak_margin}`,
+    `crates/scancraft-markers/src/detect.rs`): probes 12 px outward from each candidate's ellipse
+    rim in the original image (following gentle curvature for laser arcs, staying strictly outside
+    the candidate's own ellipse) and checks `remove_thin_lines`'s `lines` mask near the border. A
+    candidate attached to a continuing narrow laser ridge (or overlapping `lines`) is rejected
+    unless it exceeds that line's local peak by `on_line_peak_margin` (or is saturated `>= 220` and
+    at least `1.9×` wider than a single crossing line).
+  - Per-preset **image laser-line brightness plausibility** (`DetectorConfig::{line_peak_margin,
+    line_peak_ceiling}`): measures the 75th-percentile ridge intensity of `lines` in the same image
+    and requires `peak >= (line_level + line_peak_margin).min(line_peak_ceiling)`, rejecting
+    disconnected laser-lit blobs (offset glue-lump segments, standalone arcs) while capping below
+    real sticker brightness so bright reflections never drop real stickers. Wired per mode/preset
+    in `MarkerTrackerConfig` and `scancraft_pipeline::marker_config` (`CrossLines + Dark`: margins
+    45/50, cap 150; `CrossLines + General/Reflective`: 35/20, cap 60; `CrossLines + Outdoor` and
+    `SingleLine`: continuation rule on, image-wide floor off; non-laser rectified modes: all off,
+    all new `DetectorConfig` fields `#[serde(default)]`).
+  - Runtime A/B switch **`SCANCRAFT_MARKER_LINE_PIECES=keep`** disables both rules without
+    rebuilding.
+  - Synthetic detector and 16-frame raw stereo Cross Lines + Dark tracker tests prove rim steps,
+    offset glue-lump segments and curved arcs are rejected while every real sticker (3-6 mm,
+    162-255, crossed, edge, 60°/75° foreshortened) is kept with `<= 0.05 px` (0.000 px) centre
+    shift; on the 16-frame synthetic pass false map entries drop `11 -> 7` (4 false -> 0),
+    detections `178/173 -> 112/112`, pose max error `0.274 -> 0.035 mm`.
+- **To check locally by the owner on the 9 private recordings (default vs `SCANCRAFT_MARKER_LINE_PIECES=keep`):**
+  - Confirm the sprayed-shell bottom passes' false map entries (`26 / 13`) and wrong-pose frames
+    (`~97 / 5`) drop as expected (rim comb, glue lumps, curved arcs; check whether the one flat
+    lighter patch remains).
+  - Confirm across all 9 recordings (Dark, General, Single Line) that **no real marker is lost or
+    delayed** (unlike the two-family promotion candidate, which delayed markers up to 329 frames),
+    and check whether `General` preset's conservative `line_peak_ceiling = 60` is safe on any older
+    fill-LED-60 recordings.
+  - Still open: Make Solid must not flatten real glue geometry if any non-line patch still enters
+    a map; grey detected-only preview circles (§3.5).
 
 ## 4. Planned for later
 
