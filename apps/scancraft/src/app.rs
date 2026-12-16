@@ -9438,7 +9438,7 @@ mod tests {
     #[test]
     fn a_clear_result_has_no_ambiguity_flag_and_keeps_good() {
         let q = Quality { overlap: 0.4, rmse_mm: 0.3, visibility_conflict: 0.01, inliers: 5000, slide_mm: 2.0, ..Quality::NONE };
-        let check = |ambiguity| AlignCheck { reverse: q, agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, consistent: false, runs: 3, agreeing: 3, object_only: true, ambiguity };
+        let check = |ambiguity| AlignCheck { reverse: q, agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, consistent: false, runs: 3, agreeing: 3, object_only: true, ambiguity, through_wall: None };
         assert_eq!(alignment::checked_verdict(&q, Some(&check(None))), Verdict::Good);
         let rival = crate::model::AlignAmbiguity { ratio: 0.87, rival: Alignment { transform: Transform::default(), quality: q }, agreement: scancraft_align::Agreement { rotation_deg: 180.0, offset_mm: 40.0 } };
         assert_eq!(alignment::checked_verdict(&q, Some(&check(Some(rival)))), Verdict::Fair);
@@ -9459,7 +9459,7 @@ mod tests {
             .enumerate()
             .map(|(i, t)| AlignOption {
                 alignment: Alignment { transform: *t, quality: q(0.3 + 0.1 * i as f32) },
-                check: AlignCheck { reverse: q(0.3), agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, consistent: false, runs: 6, agreeing: 6 - 2 * i, object_only: true, ambiguity: Some(amb) },
+                check: AlignCheck { reverse: q(0.3), agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, consistent: false, runs: 6, agreeing: 6 - 2 * i, object_only: true, ambiguity: Some(amb), through_wall: None },
                 score_ratio: 1.0 - 0.1 * i as f32,
                 symmetry: (i > 0).then_some(scancraft_align::Symmetry::SecondAxis),
             })
@@ -9616,6 +9616,7 @@ mod tests {
             measured_pose: pose,
             rival: rival.map(|relative| alignment::Rival { relative, ratio: 0.9, chosen: false }),
             weak: None,
+            through_wall: None,
         };
         alignment::AlignAllOutcome {
             placements: vec![
@@ -9749,7 +9750,7 @@ mod tests {
         propose(&mut app, ambiguous_outcome());
         app.accept_poses();
         let state = pass_state(&app, 2);
-        assert_eq!(state.doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.98), alternative: false }), "{state:?}");
+        assert_eq!(state.doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.98), alternative: false, weak_wall: false }), "{state:?}");
         assert_eq!(state.verdict(), Some(Verdict::Fair), "a Good fit placed through an ambiguous pair is Uncertain");
         assert!(state.label().contains("ambiguous"), "{}", state.label());
         assert_ne!(dot(&app, 2), t.agent_ok, "not the green of a confident placement");
@@ -9768,7 +9769,7 @@ mod tests {
         app.redo();
         assert!(pass_state(&app, 2).doubt().is_some());
         app.move_project_frame(rt(glam::Quat::from_rotation_z(0.3), Vec3::new(5.0, 0.0, 0.0)), "Move");
-        assert_eq!(pass_state(&app, 2).doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.98), alternative: false }));
+        assert_eq!(pass_state(&app, 2).doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.98), alternative: false, weak_wall: false }));
     }
 
     #[test]
@@ -9796,7 +9797,7 @@ mod tests {
         app.accept_poses();
         let state = pass_state(&app, 2);
         assert!(matches!(state, AlignState::Aligned { quality: None, .. }), "nothing measured it there: {state:?}");
-        assert_eq!(state.doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.98), alternative: true }));
+        assert_eq!(state.doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.98), alternative: true, weak_wall: false }));
         assert_eq!(state.verdict(), Some(Verdict::Fair), "an explicit Uncertain, not no verdict");
         assert!(state.label().contains("alternative placement"), "{}", state.label());
         assert!(!state.label_without_doubt().contains("alternative"), "Selected pass says it once, on the doubt's own line: {}", state.label_without_doubt());
@@ -9827,8 +9828,8 @@ mod tests {
         propose(&mut app, o);
         app.switch_align_all_placement(2);
         app.accept_poses();
-        assert_eq!(pass_state(&app, 2).doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.75), alternative: true }));
-        assert_eq!(pass_state(&app, 3).doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.75), alternative: true }), "the alternative that moved it, not the 85 % pair");
+        assert_eq!(pass_state(&app, 2).doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.75), alternative: true, weak_wall: false }));
+        assert_eq!(pass_state(&app, 3).doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.75), alternative: true, weak_wall: false }), "the alternative that moved it, not the 85 % pair");
     }
 
     #[test]
@@ -9869,7 +9870,7 @@ mod tests {
         // The best, with a rival at 90 %.
         app.accept_preview();
         let state = pass_state(&app, 2);
-        assert_eq!(state.doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.9), alternative: false }), "{state:?}");
+        assert_eq!(state.doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.9), alternative: false, weak_wall: false }), "{state:?}");
         assert_eq!(state.verdict(), Some(Verdict::Fair));
         assert_ne!(dot(&app, 2), t.agent_ok);
         assert_eq!(app.tone, Tone::Warning, "{}", app.status);
@@ -9887,12 +9888,163 @@ mod tests {
         assert!(app.status.contains("alternative placement (80 % of the best), not a confident result · check it before Merge"), "{}", app.status);
     }
 
+    fn wall(supporting: usize, fraction: f32) -> scancraft_align::ThroughWall {
+        scancraft_align::ThroughWall { thickness_mm: 3.7, spread_mm: 0.1, fraction, reverse_fraction: fraction, supporting, tried: 3 }
+    }
+
+    /// An Align Pass preview of pass 2 found through a 3.7 mm wall.
+    fn through_wall_preview(app: &mut ScanCraftApp, wall: scancraft_align::ThroughWall, quality: Quality) {
+        let fit = Alignment { transform: rt(glam::Quat::IDENTITY, Vec3::new(1.0, 0.0, 0.0)), quality };
+        let check = AlignCheck { reverse: quality, agreement: None, consistency: scancraft_align::Consistency::BothDirections, reverse_check: None, consistent: true, runs: 6, agreeing: 2, object_only: true, ambiguity: None, through_wall: Some(wall) };
+        app.align_preview = None;
+        app.show_preview(2, AlignMethod::Auto, fit, Some(check), Vec::new(), "found through the wall".into());
+    }
+
+    /// Align Pass and a pass found through a thin wall: a well-supported placement is a confident
+    /// one that says so (the thickness is kept with the pass); a weak one stays a guess.
+    #[test]
+    fn align_pass_through_a_wall_says_so_and_a_weak_one_stays_a_guess() {
+        let t = scancraft_ui::Tokens::get();
+        // Found with two of three thicknesses, the wall paired over the whole pass, a Good fit.
+        let (mut app, _) = app_with_placements();
+        through_wall_preview(&mut app, wall(2, 0.99), good_fit());
+        app.accept_preview();
+        let state = pass_state(&app, 2);
+        assert_eq!(state.wall().map(|w| w.thickness_mm), Some(3.7), "{state:?}");
+        assert_eq!(state.doubt(), None, "{state:?}");
+        assert_eq!(state.verdict(), Some(Verdict::Good));
+        assert_eq!(dot(&app, 2), t.agent_ok);
+        assert_eq!(app.tone, Tone::Success, "{}", app.status);
+        assert!(app.status.starts_with("Aligned Scan 2 as the other side of a 3.7 mm wall"), "{}", app.status);
+        // Found at one thickness only: a guess, in the warning colour, never Good.
+        let (mut app, _) = app_with_placements();
+        through_wall_preview(&mut app, wall(1, 0.99), good_fit());
+        app.accept_preview();
+        let state = pass_state(&app, 2);
+        assert_eq!(state.wall().map(|w| w.thickness_mm), Some(3.7));
+        let doubt = state.doubt().expect("a weak wall is a guess");
+        assert!(doubt.weak_wall && !doubt.alternative && doubt.ratio.is_none(), "{doubt:?}");
+        assert_eq!(doubt.label(), "weak match through a wall");
+        assert_eq!(state.verdict(), Some(Verdict::Fair));
+        assert_ne!(dot(&app, 2), t.agent_ok);
+        assert_eq!(app.tone, Tone::Warning, "{}", app.status);
+        assert!(app.status.contains("through a wall on weak evidence") || app.status.contains("as the other side of a wall on weak evidence"), "{}", app.status);
+        // Little of the passes paired: also a guess.
+        let (mut app, _) = app_with_placements();
+        through_wall_preview(&mut app, wall(3, 0.3), good_fit());
+        app.accept_preview();
+        assert!(pass_state(&app, 2).doubt().is_some_and(|d| d.weak_wall));
+        // A fit that is not Good: also a guess.
+        let (mut app, _) = app_with_placements();
+        let fair = Quality { rmse_mm: 1.2, ..good_fit() };
+        through_wall_preview(&mut app, wall(3, 0.99), fair);
+        app.accept_preview();
+        assert!(pass_state(&app, 2).doubt().is_some_and(|d| d.weak_wall));
+        // A later Align Pass that is not through a wall clears it.
+        let fit = Alignment { transform: rt(glam::Quat::IDENTITY, Vec3::new(2.0, 0.0, 0.0)), quality: good_fit() };
+        app.show_preview(2, AlignMethod::PointPairs, fit, None, Vec::new(), "placed".into());
+        app.accept_preview();
+        assert_eq!((pass_state(&app, 2).doubt(), pass_state(&app, 2).wall()), (None, None));
+    }
+
+    /// Align All: a pass placed through a wall keeps the thickness, a weak one is a guess, and the
+    /// status names the wall.
+    #[test]
+    fn align_all_through_a_wall_keeps_the_thickness_and_a_weak_one_stays_a_guess() {
+        let through = |id: u32, w: scancraft_align::ThroughWall| {
+            let mut o = ambiguous_outcome();
+            for p in &mut o.placements {
+                p.ambiguity = None;
+                p.rival = None;
+                if p.id == id {
+                    p.through_wall = Some(w);
+                }
+            }
+            o
+        };
+        let mut app = app_for_outcome();
+        propose(&mut app, through(2, wall(3, 0.98)));
+        app.accept_poses();
+        assert_eq!(pass_state(&app, 2).wall().map(|w| w.thickness_mm), Some(3.7));
+        assert_eq!(pass_state(&app, 2).doubt(), None);
+        assert_eq!(pass_state(&app, 3).wall(), None);
+        let mut app = app_for_outcome();
+        propose(&mut app, through(2, wall(1, 0.98)));
+        app.accept_poses();
+        let doubt = pass_state(&app, 2).doubt().expect("weak");
+        assert!(doubt.weak_wall && doubt.ratio.is_none());
+        assert_eq!(pass_state(&app, 2).verdict(), Some(Verdict::Fair));
+        assert_eq!(app.tone, Tone::Warning, "{}", app.status);
+        assert!(app.status.contains("Pass 2, Pass 3 are placed through a wall on weak evidence"), "{}", app.status);
+        assert!(!app.status.contains("another placement fits almost as well"), "{}", app.status);
+        // Pass 3 hangs from pass 2: its absolute place rests on the weak wall edge above it.
+        assert!(pass_state(&app, 3).doubt().is_some_and(|d| d.weak_wall), "a pass below a weak wall placement is a guess too");
+        assert_eq!(pass_state(&app, 3).wall(), None, "its own pair is no wall");
+        assert_eq!(pass_state(&app, 4).doubt(), None, "pass 4 hangs from the reference");
+    }
+
+    /// A pass below a solid wall placement stays confident; one below a weak one inherits the guess
+    /// (and the doubt is not shown for the reference's other branch).
+    #[test]
+    fn align_all_a_pass_below_a_weak_wall_is_a_guess_and_one_below_a_solid_wall_is_not() {
+        let with_wall = |w: scancraft_align::ThroughWall| {
+            let mut o = ambiguous_outcome();
+            for p in &mut o.placements {
+                p.ambiguity = None;
+                p.rival = None;
+                if p.id == 2 {
+                    p.through_wall = Some(w);
+                }
+            }
+            o
+        };
+        let mut app = app_for_outcome();
+        propose(&mut app, with_wall(wall(3, 0.98)));
+        app.accept_poses();
+        assert_eq!((pass_state(&app, 2).doubt(), pass_state(&app, 3).doubt()), (None, None));
+        let mut app = app_for_outcome();
+        propose(&mut app, with_wall(wall(1, 0.98)));
+        app.accept_poses();
+        assert!(pass_state(&app, 3).doubt().is_some_and(|d| d.weak_wall));
+        assert!(app.status.contains("Pass 3"), "the status names the dependent pass: {}", app.status);
+    }
+
+    /// Switching a pass to its rival placement drops the wall: the rival is an ordinary pose, so
+    /// the saved wall (the best pose's thickness) would be wrong for it.
+    #[test]
+    fn align_all_a_pass_switched_to_its_rival_is_not_saved_as_placed_through_a_wall() {
+        let mut o = outcome_with_a_rival();
+        for p in &mut o.placements {
+            if p.pose.is_some() && !p.reference {
+                p.quality = Some(good_fit());
+            }
+            if p.id == 2 {
+                p.through_wall = Some(wall(3, 0.98));
+            }
+        }
+        assert!(o.switch(2).is_some());
+        let mut app = app_for_outcome();
+        propose(&mut app, o);
+        app.accept_poses();
+        assert_eq!(pass_state(&app, 2).wall(), None, "the rival is no wall placement");
+        assert!(pass_state(&app, 2).doubt().is_some_and(|d| d.alternative && !d.weak_wall));
+        // Switched back it is the wall placement again.
+        let mut o = outcome_with_a_rival();
+        o.placements[1].through_wall = Some(wall(3, 0.98));
+        o.placements[1].quality = Some(good_fit());
+        assert!(o.switch(2).is_some() && o.switch(2).is_some());
+        let mut app = app_for_outcome();
+        propose(&mut app, o);
+        app.accept_poses();
+        assert_eq!(pass_state(&app, 2).wall().map(|w| w.thickness_mm), Some(3.7));
+    }
+
     #[test]
     fn point_pairs_a_clear_align_pass_result_and_make_reference_decide_a_doubtful_placement_and_refine_keeps_it() {
         let ambiguous = |app: &mut ScanCraftApp| {
-            let doubt = Some(crate::project::PlacementDoubt { ratio: Some(0.95), alternative: false });
+            let doubt = Some(crate::project::PlacementDoubt { ratio: Some(0.95), alternative: false, weak_wall: false });
             if let Some(p) = app.passes.iter_mut().find(|p| p.id == 2) {
-                p.meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(good_fit()), doubt, check: None };
+                p.meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(good_fit()), doubt, check: None, wall: None };
             }
         };
         let fit = Alignment { transform: rt(glam::Quat::IDENTITY, Vec3::new(1.0, 0.0, 0.0)), quality: good_fit() };
@@ -9908,7 +10060,7 @@ mod tests {
         assert_eq!(app.tone, Tone::Success, "{}", app.status);
         // Align Pass with a clear best.
         ambiguous(&mut app);
-        let clear = AlignCheck { reverse: good_fit(), agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, consistent: false, runs: 6, agreeing: 6, object_only: true, ambiguity: None };
+        let clear = AlignCheck { reverse: good_fit(), agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, consistent: false, runs: 6, agreeing: 6, object_only: true, ambiguity: None, through_wall: None };
         app.show_preview(2, AlignMethod::Auto, fit, Some(clear), Vec::new(), "found".into());
         app.accept_preview();
         assert_eq!(pass_state(&app, 2).doubt(), None);
@@ -9939,7 +10091,7 @@ mod tests {
         let (mut app, _) = app_with_placements();
         app.align_preview = None;
         let weak = Quality { weak: true, ..good_fit() };
-        app.passes.iter_mut().find(|p| p.id == 2).unwrap().meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(weak), doubt: None, check: None };
+        app.passes.iter_mut().find(|p| p.id == 2).unwrap().meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(weak), doubt: None, check: None, wall: None };
         assert_eq!(pass_state(&app, 2).verdict(), Some(Verdict::Fair), "the aligner's flag keeps it off Good");
         assert_eq!(dot(&app, 2), scancraft_ui::Tokens::get().warning, "the dot is a warning, not the green of a confident placement");
         // Refine All re-measures the pass's pairs; the weakness is the aligner's, not a pair number.
@@ -10057,6 +10209,7 @@ mod tests {
             agreeing: 6,
             object_only: true,
             ambiguity: None,
+            through_wall: None,
         }
     }
 
@@ -10432,7 +10585,7 @@ mod tests {
                 (p.pose, p.measured_pose, p.parent, p.rival) = (None, None, None, None);
             }
         }
-        o.edges = vec![alignment::EdgeReport { from: 2, to: 1, kind: alignment::EdgeKind::Rejected("poor fit".into()), quality: None, verdict: None, agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, ambiguity: None }];
+        o.edges = vec![alignment::EdgeReport { from: 2, to: 1, kind: alignment::EdgeKind::Rejected("poor fit".into()), quality: None, verdict: None, agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, ambiguity: None, through_wall: None }];
         app.show_align_all(o);
         assert!(app.poses_preview.is_some(), "the report with the rejected pairs stays up");
         assert_eq!(app.stage, Stage::Align);
@@ -17857,6 +18010,7 @@ mod tests {
             consistency: scancraft_align::Consistency::NotChecked,
             reverse_check: None,
             ambiguity: None,
+            through_wall: None,
         }];
         propose(&mut app, o);
         let ctx = egui::Context::default();

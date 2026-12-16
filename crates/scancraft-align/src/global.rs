@@ -15,6 +15,7 @@ use crate::features::{correspondences, fpfh};
 use crate::outline::{outline_match, OutlineConfig, OutlineMatch};
 use crate::quality::{dominant_direction, evaluate_sampled, fine_match_both, FineMatch, QualityConfig};
 use crate::symmetry::{alternates, Symmetry};
+use crate::thin_wall::{self, ThinWallConfig, ThroughWall};
 use crate::{rigid, Agreement, AlignError, Alignment, Oriented, PassCloud, Quality, Verdict};
 
 #[derive(Debug, Clone)]
@@ -152,11 +153,14 @@ pub struct RobustConfig {
     /// A distinct placement scoring at least this fraction of the best one's makes the result
     /// ambiguous.
     pub ambiguity_ratio: f32,
+    /// When the ordinary search finds no Good, consistent placement, also try the passes as the
+    /// two faces of a thin wall that share no surface ([`crate::thin_wall`]). `None`: never.
+    pub thin_wall: Option<ThinWallConfig>,
 }
 
 impl Default for RobustConfig {
     fn default() -> Self {
-        RobustConfig { global: GlobalConfig::default(), voxel_factors: vec![0.65, 1.0, 1.5], both_directions: true, max_rotation_deg: 3.0, max_offset_mm: 5.0, symmetry: true, ambiguity_ratio: 0.7 }
+        RobustConfig { global: GlobalConfig::default(), voxel_factors: vec![0.65, 1.0, 1.5], both_directions: true, max_rotation_deg: 3.0, max_offset_mm: 5.0, symmetry: true, ambiguity_ratio: 0.7, thin_wall: Some(ThinWallConfig::default()) }
     }
 }
 
@@ -191,9 +195,22 @@ pub struct Candidate {
     /// (some result pairs them as a 1-6 mm wall over a good part of the pass), where a placement
     /// can fold one measured face onto the other and miss the holes and slots both faces show.
     pub outline: Option<OutlineMatch>,
+    /// Found by moving the source inwards by the wall thickness ([`crate::thin_wall`]): the two
+    /// passes see the two faces of a thin wall and share no surface. The placement puts the real
+    /// faces this far apart.
+    pub through_wall: Option<ThroughWall>,
 }
 
 impl Candidate {
+    /// The same result with every fine match judged at `tolerance_mm` (see [`FineMatch::at`]).
+    pub fn at_tolerance(mut self, tolerance_mm: f32) -> Candidate {
+        self.fine = self.fine.at(tolerance_mm);
+        self.reverse_fine = self.reverse_fine.at(tolerance_mm);
+        self.fine_grazing = self.fine_grazing.at(tolerance_mm);
+        self.reverse_fine_grazing = self.reverse_fine_grazing.at(tolerance_mm);
+        self
+    }
+
     /// Ranking score: geometric mean of the forward and reverse scores, so a fit that only looks
     /// right from one side ranks low, times the [`FineMatch::factor`] of both sides: a placement
     /// that overlaps more but disagrees with the other pass in the fine detail (the stickers of one
@@ -282,6 +299,23 @@ pub struct RobustAlignment {
     /// result is then a guess between them, however good it looks. `None`: the best result is
     /// clearly better than every placement of a different pose, or symmetry was not probed.
     pub ambiguity: Option<Ambiguity>,
+    /// What the thin-wall search did ([`crate::thin_wall`]); `None` when it was not run (disabled,
+    /// or the ordinary placement was settled).
+    pub wall_search: Option<WallSearch>,
+}
+
+/// What one thin-wall search found and how much of it was refined: a diagnostic of the cost
+/// (the refinement is the expensive step) and of the evidence.
+#[derive(Debug, Clone, Default)]
+pub struct WallSearch {
+    /// The poses the coarse search found for the offset source (every thickness and direction).
+    pub poses: Vec<crate::thin_wall::WallPose>,
+    /// Those of them that pair as two faces of a wall over enough of both passes.
+    pub walls: usize,
+    /// Distinct poses among them (one per pose and direction): each is refined once.
+    pub distinct: usize,
+    /// How many were refined (`profile_thickness` and the slide).
+    pub polished: usize,
 }
 
 /// The strongest rival of the best result.
@@ -459,7 +493,9 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
             }
         })
         .collect();
-    if found.is_empty() {
+    // Nothing found by the ordinary search does not end it when the passes may be the two faces of
+    // a wall: they then share no surface for the feature search to find.
+    if found.is_empty() && config.thin_wall.is_none() {
         return Err(first_error.unwrap_or(AlignError::NotFound));
     }
 
@@ -470,37 +506,32 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
     let qconfig = QualityConfig::for_sample(grid.max(1.0));
     // The direction each pass mostly faces: walls seen at a grazing angle scatter more.
     let (src_view, tgt_view) = (dominant_direction(&src), dominant_direction(&tgt));
-    let mut candidates: Vec<Candidate> = found
-        .par_iter()
-        .map(|&(voxel_mm, reversed, transform)| {
-            let forward = evaluate_sampled(&src, &tgt, &tgt_index, source, target, &transform, qconfig);
-            let reverse = evaluate_sampled(&tgt, &src, &src_index, target, source, &transform.inverse(), qconfig);
-            let (fine, fine_grazing) = fine_match_both(&src, &tgt, &tgt_index, &transform, qconfig.gate_mm, tgt_view);
-            let (reverse_fine, reverse_fine_grazing) = fine_match_both(&tgt, &src, &src_index, &transform.inverse(), qconfig.gate_mm, src_view);
-            Candidate { alignment: Alignment { transform, quality: forward }, reverse, voxel_mm, reversed, fine, reverse_fine, fine_grazing, reverse_fine_grazing, symmetry: None, outline: None }
-        })
-        .collect();
+    let make_candidate = |transform: Transform, voxel_mm: f32, reversed: bool| -> Candidate {
+        let forward = evaluate_sampled(&src, &tgt, &tgt_index, source, target, &transform, qconfig);
+        let reverse = evaluate_sampled(&tgt, &src, &src_index, target, source, &transform.inverse(), qconfig);
+        let (fine, fine_grazing) = fine_match_both(&src, &tgt, &tgt_index, &transform, qconfig.gate_mm, tgt_view);
+        let (reverse_fine, reverse_fine_grazing) = fine_match_both(&tgt, &src, &src_index, &transform.inverse(), qconfig.gate_mm, src_view);
+        Candidate { alignment: Alignment { transform, quality: forward }, reverse, voxel_mm, reversed, fine, reverse_fine, fine_grazing, reverse_fine_grazing, symmetry: None, outline: None, through_wall: None }
+    };
+    let mut candidates: Vec<Candidate> = found.par_iter().map(|&(voxel_mm, reversed, transform)| make_candidate(transform, voxel_mm, reversed)).collect();
     // One fine tolerance for all results of this pair (placements that fit worse than the best
     // one show it as conflicts instead of widening their own tolerance), set by the feature
     // results alone so that a lucky alternative over a thin strip cannot tighten it for the rest;
     // then the ranking.
     let tolerance = FineMatch::shared_tolerance(candidates.iter().map(|c| &c.fine));
-    let settle = |c: &mut Vec<Candidate>| {
+    let settle = |c: &mut Vec<Candidate>, tolerance: f32| {
         for k in c.iter_mut() {
-            k.fine = k.fine.at(tolerance);
-            k.reverse_fine = k.reverse_fine.at(tolerance);
-            k.fine_grazing = k.fine_grazing.at(tolerance);
-            k.reverse_fine_grazing = k.reverse_fine_grazing.at(tolerance);
+            *k = k.at_tolerance(tolerance);
         }
         c.sort_by(|a, b| (b.verdict() != Verdict::Poor).cmp(&(a.verdict() != Verdict::Poor)).then(b.score().total_cmp(&a.score())));
     };
-    settle(&mut candidates);
+    settle(&mut candidates, tolerance);
 
     // The best result's symmetric alternatives, refined and scored like any other result.
     // Only a result that could be one of several is worth probing: a pass lying (almost) wholly on
     // the other, one that leaves fine disagreement, a flat overlap that lets it slide, or one that is
     // not clearly Good. A clean partial overlap with every feature run agreeing is not.
-    let suspicious = {
+    let suspicious = !candidates.is_empty() && {
         let best = &candidates[0];
         let q = &best.alignment.quality;
         best.fine.conflict >= 0.015 || q.overlap >= 0.9 || q.sliding() || best.verdict() != Verdict::Good || candidates.iter().filter(|c| Agreement::between(&best.alignment.transform, &c.alignment.transform, &crate::probe(&src, 500)).within(config.max_rotation_deg, config.max_offset_mm)).count() * 2 < candidates.len()
@@ -544,7 +575,7 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
             let reverse = evaluate_sampled(&tgt, &src, &src_index, target, source, &transform.inverse(), qconfig);
             let (fine, fine_grazing) = fine_match_both(&src, &tgt, &tgt_index, &transform, qconfig.gate_mm, tgt_view);
             let (reverse_fine, reverse_fine_grazing) = fine_match_both(&tgt, &src, &src_index, &transform.inverse(), qconfig.gate_mm, src_view);
-            Candidate { alignment: Alignment { transform, quality: forward }, reverse, voxel_mm: grid, reversed, fine, reverse_fine, fine_grazing, reverse_fine_grazing, symmetry: Some(what), outline: None }
+            Candidate { alignment: Alignment { transform, quality: forward }, reverse, voxel_mm: grid, reversed, fine, reverse_fine, fine_grazing, reverse_fine_grazing, symmetry: Some(what), outline: None, through_wall: None }
         };
         // Alternatives that contradict the data are of no interest.
         let forward: Vec<Candidate> = refined.par_iter().map(|&(t, what)| evaluate(t, what, false)).filter(|c| c.verdict() != Verdict::Poor).collect();
@@ -569,7 +600,7 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
             });
         let extra: Vec<Candidate> = forward.into_iter().chain(twins).collect();
         candidates.extend(extra);
-        settle(&mut candidates);
+        settle(&mut candidates, tolerance);
     }
 
     // Through-openings. When some result pairs the two passes as the two faces of a thin wall, the
@@ -577,12 +608,13 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
     // other shows it: the overlap is nearly perfect, yet a through-slot or a screw hole of one
     // face lands on solid surface of the other. Measure that for every result and prefer a
     // placement that does show the wall and keeps the openings agreeing over one that does not.
+    let finish = |mut candidates: Vec<Candidate>| -> RobustAlignment {
     let two_sided = candidates.iter().any(|c| c.alignment.quality.wall().is_some_and(|w| w.fraction >= 0.3));
     if two_sided {
         let outline = OutlineConfig::default();
         // The full clouds, not the ICP's thinned grids: at this raster a thinned cloud has holes
         // of its own, which would read as openings the other pass lacks.
-        candidates.par_iter_mut().for_each(|c| {
+        candidates.par_iter_mut().filter(|c| c.outline.is_none()).for_each(|c| {
             c.outline = Some(outline_match(&source.points, &target.points, &c.alignment.transform, &outline));
         });
         if let Some(i) = better_through_wall(&candidates).or_else(|| better_shared_openings(&candidates, &source.points, &target.points)) {
@@ -667,7 +699,170 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
         reverse_check
     );
     let (alternatives, candidates): (Vec<Candidate>, Vec<Candidate>) = candidates.into_iter().partition(|c| c.symmetry.is_some());
-    Ok(RobustAlignment { best, candidates, alternatives, agreement, consistency, reverse_check, consistent, agreeing, ambiguity })
+    RobustAlignment { best, candidates, alternatives, agreement, consistency, reverse_check, consistent, agreeing, ambiguity, wall_search: None }
+    };
+
+    let ordinary = (!candidates.is_empty()).then(|| finish(candidates.clone()));
+    let Some(wall_config) = &config.thin_wall else {
+        return ordinary.ok_or_else(|| first_error.unwrap_or(AlignError::NotFound));
+    };
+    // The ordinary placement is Good, found the same way from both sides and explains most of the
+    // moving pass: nothing to look for. (Two bent flanks that lie on each other's planes are also
+    // Good and consistent, over a third of the pass; a wall placement explains all of it.)
+    let settled = ordinary.as_ref().is_some_and(|o| o.verdict() == Verdict::Good && o.consistent);
+    if let Some(o) = &ordinary {
+        if settled && o.best.alignment.quality.contact() >= wall_config.settled_contact {
+            return Ok(ordinary.expect("checked"));
+        }
+    }
+    let ordinary_score = ordinary.as_ref().map_or(0.0, |o| o.best.score());
+    // The tolerance of the walls' fine match: the ordinary results', else their own.
+    let no_ordinary = candidates.is_empty();
+    let wall_tolerance = move |walls: &[Candidate]| if no_ordinary { FineMatch::shared_tolerance(walls.iter().map(|c| &c.fine)) } else { tolerance };
+
+    // Thin-wall hypotheses: the passes may be the two faces of a wall and share no surface.
+    let wall_poses = thin_wall::find_poses(source, target, base, &config.global, config.both_directions, wall_config);
+    let wall_probe = crate::probe(&src, 1000);
+    let mut walls: Vec<Candidate> = wall_poses
+        .par_iter()
+        .map(|w| (w, make_candidate(w.transform, w.voxel_mm, w.reversed)))
+        .filter_map(|(w, mut c)| {
+            let (forward, reverse) = (c.alignment.quality.wall()?, c.reverse.wall()?);
+            if forward.fraction < wall_config.min_wall_fraction || reverse.fraction < wall_config.min_wall_fraction {
+                return None;
+            }
+            let supporting = thin_wall::supporters(&w.transform, &wall_poses, &wall_probe, wall_config);
+            c.through_wall = Some(ThroughWall { thickness_mm: forward.thickness_mm(), spread_mm: forward.iqr_mm, fraction: forward.fraction, reverse_fraction: reverse.fraction, supporting, tried: wall_config.thicknesses_mm.len() });
+            Some(c)
+        })
+        .collect();
+    let tol = wall_tolerance(&walls);
+    for c in walls.iter_mut() {
+        *c = c.at_tolerance(tol);
+    }
+    walls.sort_by(|a, b| b.score().total_cmp(&a.score()));
+    log::debug!("thin wall: {} poses, {} walls, best {:?}", wall_poses.len(), walls.len(), walls.first().map(|c| (c.score(), c.through_wall)));
+    let mut search = WallSearch { poses: wall_poses.clone(), walls: walls.len(), ..WallSearch::default() };
+    // The refinement is the expensive step: the thicknesses find one pose several times (the pose
+    // and the thickness trade off by a few millimetres along a fold, so the copies are not
+    // identical), and the refinement fits the thickness itself, so it ends at the same place from
+    // any of them. Poses that agree (the supporters' limits) are one hypothesis, refined once
+    // from the best of its copies.
+    let walls = distinct_poses(walls, |c| (c.reversed, c.alignment.transform), &wall_probe, wall_config.agree_rotation_deg, wall_config.agree_offset_mm);
+    search.distinct = walls.len();
+    // Refine each with the thickness estimated together with the pose, then let the outlines place
+    // it along any fold it can slide along. Poses that only differed in where they stopped sliding
+    // end up as one.
+    let polish = |c: &Candidate| -> Option<Candidate> {
+        let tw = c.through_wall.expect("set above");
+        let again = |pose: Transform, c: &Candidate| -> Option<Candidate> {
+            let mut next = make_candidate(pose, c.voxel_mm, c.reversed).at_tolerance(tol);
+            let (f, r) = (next.alignment.quality.wall()?, next.reverse.wall()?);
+            // Still a wall over enough of both passes: a refinement that sinks into the other face
+            // or slides off the overlap does not stay on the list.
+            if f.fraction < wall_config.min_wall_fraction || r.fraction < wall_config.min_wall_fraction {
+                return None;
+            }
+            next.through_wall = Some(ThroughWall { thickness_mm: f.thickness_mm(), spread_mm: f.iqr_mm, fraction: f.fraction, reverse_fraction: r.fraction, ..tw });
+            (next.score() >= 0.98 * c.score()).then_some(next)
+        };
+        let mut best = *c;
+        let (pose, fitted_mm, _) = thin_wall::profile_thickness(source, target, best.alignment.transform, tw.thickness_mm, wall_config.range_mm);
+        if let Some(next) = again(pose, &best) {
+            best = next;
+        }
+        // Sliding along a fold leaves the wall as thick as it was; a slide that changes the thickness
+        // by more is the pose drifting along the surface normal, which the data does not pin.
+        if let Some(next) = again(thin_wall::settle_slide(source, target, best.alignment.transform, 8.0), &best).filter(|next| {
+            let (a, b) = (best.through_wall.map_or(0.0, |w| w.thickness_mm), next.through_wall.map_or(0.0, |w| w.thickness_mm));
+            (a - b).abs() <= 0.6
+        }) {
+            best = next;
+        }
+        // Two independent measures of the thickness have to agree: the one the pose was fitted
+        // with and the median gap of the paired faces at the end. Where they differ (the pose drifted
+        // along the surface normal) the data does not pin this placement.
+        let measured_mm = best.through_wall.map_or(0.0, |w| w.thickness_mm);
+        if (measured_mm - fitted_mm).abs() > 0.6 {
+            return None;
+        }
+        // The thicknesses that found this pose are counted at the pose it ended at (a slide of
+        // millimetres may have left the ones that found the start behind).
+        let supporting = thin_wall::supporters(&best.alignment.transform, &wall_poses, &wall_probe, wall_config);
+        best.through_wall = best.through_wall.map(|w| ThroughWall { supporting, ..w });
+        Some(best)
+    };
+    let mut polished: Vec<Candidate> = Vec::new();
+    for c in walls.iter().take(wall_config.polish) {
+        search.polished += 1;
+        let Some(c) = polish(c) else { continue };
+        polished.push(c);
+    }
+    // One result per pose and direction: the two directions finding the same pose is the evidence
+    // that it is right. (Refinement can bring two starts to one pose.)
+    let mut polished = distinct_poses(polished, |c| (c.reversed, c.alignment.transform), &wall_probe, 1.5, 2.0);
+    // The others slid along the same fold to somewhere else: not rivals of the polished best. What
+    // stays of its family is the best itself and the closest result of the other direction (the
+    // evidence that both directions find it). Placements beyond `polish` were never refined and
+    // are not offered.
+    polished.sort_by(|a, b| b.score().total_cmp(&a.score()));
+    if let Some(best) = polished.first().copied() {
+        let from_best = |c: &Candidate| Agreement::between(&best.alignment.transform, &c.alignment.transform, &wall_probe);
+        let family = |c: &Candidate| from_best(c).within(6.0, 10.0);
+        let twin = polished.iter().enumerate().filter(|(_, c)| c.reversed != best.reversed && family(c)).min_by(|a, b| from_best(a.1).offset_mm.total_cmp(&from_best(b.1).offset_mm)).map(|(k, _)| k);
+        polished = polished.into_iter().enumerate().filter(|(k, c)| *k == 0 || Some(*k) == twin || !family(c)).map(|(_, c)| c).collect();
+    }
+    let mut walls = polished;
+    walls.sort_by(|a, b| b.score().total_cmp(&a.score()));
+    let floor = wall_config.clearly_better * ordinary_score.max(1e-3);
+    // A placement through a wall is only offered when it is Good (an Uncertain one would replace a
+    // correct but weak overlap, as on a same-side pair with a regular hole pattern) over enough of
+    // both passes; against a Good, consistent ordinary placement it also has to cover most of both.
+    walls.retain(|c| {
+        let tw = c.through_wall.expect("set above");
+        let covered = tw.fraction.min(tw.reverse_fraction);
+        let strong = !settled || covered >= wall_config.settled_contact;
+        c.verdict() == Verdict::Good && c.score() >= floor && covered >= wall_config.min_wall_fraction && strong
+    });
+    if walls.is_empty() {
+        return match ordinary {
+            Some(mut o) => {
+                o.wall_search = Some(search);
+                Ok(o)
+            }
+            None => Err(first_error.unwrap_or(AlignError::NotFound)),
+        };
+    }
+    let tol = wall_tolerance(&walls);
+    candidates.extend(walls);
+    settle(&mut candidates, tol);
+    let mut result = finish(candidates);
+    result.wall_search = Some(search);
+    match ordinary {
+        _ if result.best.through_wall.is_some() => Ok(result),
+        Some(mut o) => {
+            o.wall_search = result.wall_search.take();
+            Ok(o)
+        }
+        None => Err(first_error.unwrap_or(AlignError::NotFound)),
+    }
+}
+
+/// `items` with one of every pose and direction kept (the first, so sort best first): a later item
+/// of the same direction within `rotation_deg` and `offset_mm` of a kept pose is dropped.
+fn distinct_poses<T>(items: Vec<T>, key: impl Fn(&T) -> (bool, Transform), probe: &[Vec3], rotation_deg: f32, offset_mm: f32) -> Vec<T> {
+    let mut kept: Vec<(bool, Transform)> = Vec::new();
+    items
+        .into_iter()
+        .filter(|item| {
+            let (reversed, pose) = key(item);
+            if kept.iter().any(|(r, k)| *r == reversed && Agreement::between(k, &pose, probe).within(rotation_deg, offset_mm)) {
+                return false;
+            }
+            kept.push((reversed, pose));
+            true
+        })
+        .collect()
 }
 
 /// RANSAC over feature correspondences; returns the best distinct hypotheses, best first.
@@ -748,6 +943,7 @@ mod tests {
             reverse_fine_grazing: fine(grazing),
             symmetry: None,
             outline: None,
+            through_wall: None,
         }
     }
 

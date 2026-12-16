@@ -40,6 +40,26 @@ pub(crate) fn align_dot_tip(state: AlignState) -> &'static str {
 const WEAK_TIP: &str = "The pass meets the other passes only in a narrow band (a rim), and the same surfaces fit as well millimetres along it: the overlap does not say where the pass belongs. \
                         Align All re-fitted it against the other passes and never shows it as Good. Check it in the view before Merge; if it is wrong, Point Pairs places it by hand.";
 
+/// "Placed as the other side of a 3.7 mm wall": the line for a pass found through a wall.
+pub(crate) fn through_wall_line(w: &scancraft_align::ThroughWall) -> String {
+    format!("Placed as the other side of a {:.1} mm wall", w.thickness_mm)
+}
+
+/// The tooltip of that line: what it means and how well it is established.
+pub(crate) fn through_wall_tip(w: &scancraft_align::ThroughWall) -> String {
+    format!(
+        "The two passes share no surface: one shows one face of a thin wall, the other the opposite face. The search moved the pass in by the wall thickness to find where the faces fit, then fitted the real surfaces. \
+         The wall measures {:.2} mm (spread {:.2} mm) and {:.0} % of the pass has the other face behind it ({:.0} % the other way round); {} of {} thicknesses tried found this placement. \
+         The rim of a thin wall is barely scanned, so check the result in the view; Point Pairs places the pass by hand.",
+        w.thickness_mm,
+        w.spread_mm,
+        w.fraction * 100.0,
+        w.reverse_fraction * 100.0,
+        w.supporting,
+        w.tried
+    )
+}
+
 fn verdict_colour(v: scancraft_align::Verdict, t: &Tokens) -> egui::Color32 {
     match v {
         scancraft_align::Verdict::Good => t.agent_ok,
@@ -52,6 +72,8 @@ fn verdict_colour(v: scancraft_align::Verdict, t: &Tokens) -> egui::Color32 {
 fn doubt_tip(d: crate::project::PlacementDoubt) -> String {
     let what = if d.alternative {
         "An alternative to the best placement was accepted for this pass (or for a pass it was placed through): a guess, however well it fits."
+    } else if d.weak_wall {
+        "The pass was placed as the other side of a thin wall it shares no surface with, but on weak evidence: few of the wall thicknesses tried found this placement, or little of the passes lies on either side of the wall, or the fit is not Good."
     } else {
         "The part looks the same from more than one side (a plate, a box, a repeated pattern): another placement fits almost as well, so this one is a guess."
     };
@@ -1850,6 +1872,9 @@ pub(crate) fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                         let tip = ambiguity_tip(app, &a, step.as_deref());
                         ui.scope(|ui| kit::status_line(ui, &format!("Ambiguous · another placement fits almost as well ({:.0} %)", a.ratio * 100.0), t.warning)).response.on_hover_text(tip);
                     }
+                    if let Some(w) = p.through_wall {
+                        ui.scope(|ui| kit::status_line(ui, &through_wall_line(&w), t.text)).response.on_hover_text(through_wall_tip(&w));
+                    }
                     if let Some(mm) = p.weak {
                         ui.scope(|ui| kit::status_line(ui, &format!("Weakly held · a rim-only overlap lets it slide; re-fitted {mm:.1} mm against the other passes"), t.warning)).response.on_hover_text(WEAK_TIP);
                     }
@@ -1888,6 +1913,9 @@ pub(crate) fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                         EdgeKind::Rejected(reason) => (format!("{pair}: rejected, {reason}"), t.error),
                     };
                     kit::status_line(ui, &text, colour);
+                    if let Some(w) = e.through_wall {
+                        indented(ui, |ui| ui.scope(|ui| kit::status_line(ui, &through_wall_line(&w), t.text)).response.on_hover_text(through_wall_tip(&w)));
+                    }
                     if let Some(a) = e.ambiguity {
                         let step = rival_owner(o, a.pair).map(|q| format!("under {}", pass_name(app, q.id)));
                         let tip = ambiguity_tip(app, &a, step.as_deref());
@@ -1976,19 +2004,25 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             let both = both_ways_text(&c);
             kit::row(ui, "Both ways", |ui| kit::value_text(ui, &both, !c.consistent));
             let symmetry = (preview.placements.len() > 1).then(|| preview.placements[preview.shown.min(preview.placements.len() - 1)].symmetry).flatten();
-            if symmetry.is_some() {
+            if let Some(w) = c.through_wall {
+                // The feature runs found nothing to agree with: the wall search did.
+                kit::row(ui, "Found by", |ui| kit::value_text(ui, "Through the wall", false)).on_hover_text(through_wall_tip(&w));
+            } else if symmetry.is_some() {
                 // Feature runs do not produce this placement, so "0 of 6 agree" would read as a failure.
                 kit::row(ui, "Found by", |ui| kit::value_text(ui, "Symmetry search", false)).on_hover_text(format!(
                     "This placement comes from the symmetry search, not from the feature runs ({} of {} runs agree with it): {}.",
                     c.agreeing,
                     c.runs,
-                    alignment::placement_how(symmetry)
+                    alignment::placement_how(symmetry, None)
                 ));
             } else {
                 kit::row(ui, "Runs", |ui| kit::value_text(ui, &format!("{} of {} agree", c.agreeing, c.runs), true));
             }
             if c.reverse.contradicted() {
                 kit::status_line(ui, "Seen from the other pass this fit contradicts what was measured.", t.error);
+            }
+            if let Some(w) = c.through_wall {
+                ui.scope(|ui| kit::status_line(ui, &through_wall_line(&w), t.text)).response.on_hover_text(through_wall_tip(&w));
             }
             if let Some(a) = c.ambiguity {
                 // The headline says what is wrong; the tooltip what to do about it.
@@ -2010,7 +2044,7 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             let shown = &preview.placements[preview.shown.min(preview.placements.len() - 1)];
             let n = preview.placements.len();
             let which = if preview.shown == 0 { format!("{} of {n} · best", preview.shown + 1) } else { format!("{} of {n} · {:.0} %", preview.shown + 1, shown.score_ratio * 100.0) };
-            kit::row(ui, "Placement", |ui| kit::value_text(ui, &which, false)).on_hover_text(format!("{}: {}. The percentage is its score over the best placement's; an alternative is never shown as Good.", if preview.shown == 0 { "Best placement" } else { "Alternative placement" }, alignment::placement_how(shown.symmetry)));
+            kit::row(ui, "Placement", |ui| kit::value_text(ui, &which, false)).on_hover_text(format!("{}: {}. The percentage is its score over the best placement's; an alternative is never shown as Good.", if preview.shown == 0 { "Best placement" } else { "Alternative placement" }, alignment::placement_how(shown.symmetry, shown.check.through_wall.as_ref())));
             step = kit::wide_button(ui, "Next Placement", Button::Normal, true).on_hover_text("Show the next placement the search found; after the last the best one is shown again. Accept takes the one shown.").clicked();
         }
         ui.add_space(t.space_4);
@@ -2127,6 +2161,9 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             }
             if p.meta.alignment.quality().is_some_and(|q| q.weak) {
                 ui.scope(|ui| kit::status_line(ui, "Weakly held · the overlap does not pin this pass; it is never shown as Good", t.warning)).response.on_hover_text(WEAK_TIP);
+            }
+            if let Some(w) = p.meta.alignment.wall() {
+                ui.scope(|ui| kit::status_line(ui, &through_wall_line(&w), t.text)).response.on_hover_text(through_wall_tip(&w));
             }
             if let Some(d) = p.meta.alignment.doubt() {
                 ui.scope(|ui| kit::status_line(ui, &d.headline(), t.warning)).response.on_hover_text(doubt_tip(d));
@@ -2405,6 +2442,7 @@ mod tests {
             agreeing: 6,
             object_only: true,
             ambiguity: None,
+            through_wall: None,
         }
     }
 
@@ -2428,7 +2466,7 @@ mod tests {
     }
 
     fn edge(kind: EdgeKind, agreement: Option<Agreement>, consistency: Consistency, reverse_check: Option<Agreement>) -> alignment::EdgeReport {
-        alignment::EdgeReport { from: 1, to: 2, kind, quality: None, verdict: None, agreement, consistency, reverse_check, ambiguity: None }
+        alignment::EdgeReport { from: 1, to: 2, kind, quality: None, verdict: None, agreement, consistency, reverse_check, ambiguity: None, through_wall: None }
     }
 
     #[test]

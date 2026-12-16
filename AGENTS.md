@@ -918,3 +918,17 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
 - 2026-12-13 (agent/codex-feedback-1212) Second review covers raised platters, centring after
   a delayed fix and retaining requested motion on new passes. See the round 2 section of
   docs/reports/2026-12-12-codex-feedback.md for the 125 mm platter measurements.
+- 2026-12-15 (agent pool, branch `agent/j-20261215-205250-306a`) — **Align the two faces of a thin
+  wall that share no surface** (`docs/reports/2026-12-15-thin-wall-align.md`): `align_robust` tries
+  the source moved inwards by the wall thickness (`scancraft-align/src/thin_wall.rs`) when the
+  ordinary search is not Good, consistent and covering; the result is marked through the wall with
+  its thickness. Synthetic V fold / dome sheets (2, 3.7, 6 mm) within 0.1 deg / 0.35 mm; the real
+  Revo S2 -> S1 (Poor before) is placed through a 2.84 mm wall; shell synth scenes 2 of 15 passes
+  fixed; real-data and synth results otherwise unchanged. Align All prefers overlaps and makes
+  through-wall edges close loops within 1 deg / 0.5 mm. App: "Placed as the other side of a X mm
+  wall", weak ones a guess. Owner's own passes not tried. Tool ideas in open-issues §4.14.
+- 2026-12-16 (agent pool, branch `agent/j-20261215-205250-306a`, review fixes) — Review of the thin-wall
+  alignment fixed (report §7): the wall path also runs when the ordinary search finds nothing, poses
+  that agree are refined once, Align All searches for walls only between groups of passes the
+  settled edges leave apart, loops through a wall tree edge use the tight limits, a weak wall's
+  doubt is inherited by the passes below it, a pass at its rival is not saved as placed through a wall.

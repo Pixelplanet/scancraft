@@ -113,6 +113,16 @@ Fixed phrases for why something is disabled:
   shows in full), so the two are never read as a contradiction. The installer's checkbox is the
   consent; the app starts the same verified download on its next start and shows the licence
   notices in the AI dialog.
+- A pass placed against passes it shares no surface with (the two faces of a thin wall) says so
+  where its result is shown (Align card, Align All pass and pair rows, the selected pass): the
+  row "Found by: Through the wall" and the line "Placed as the other side of a 3.7 mm wall" (one
+  decimal, never "found through the wall" in the line, which is the preview status's own
+  wording: "Aligned Scan 2 as the other side of a 3.7 mm wall"). Its tooltip gives the measured
+  thickness and spread, the share of the pass paired, and how many of the thicknesses tried found
+  it. A weak one (found at one thickness only, under half of a pass paired, or not a Good fit)
+  is a guess, never Good: "weak match through a wall" is its label, "Weak match through a wall ·
+  not a confident result" its headline, and the status line says "placed through a wall on weak
+  evidence · check it before Merge".
 - Fill Holes names its holes by their size in the card, "Hole 4 · 31 mm rim · 5.0 mm across"
   (rim = boundary length, across = diameter), and its note says how to choose: "Click a hole in
   the view (or its row) to fill it or keep it open."

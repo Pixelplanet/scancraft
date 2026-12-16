@@ -19,6 +19,9 @@ Everything here is a proposal. Nothing in this note is implemented except where 
 - **63 tools** in six safety classes: Inspect (12, read-only), Judge (7, read-only), Act (39,
   changing or file), Scanner (5, approval only), plus the driver's root shell and friends, which
   are never exposed.
+- **Proposed 2026-12-15, not counted above:** section 2.5 lists the owner's requests as tool ideas
+  (an AI alignment fallback, manual align tools, AI point placement with synthetic, undoable,
+  measurement-excluded points, point cloud repair tools).
 - **Measured use cases** (section 4, commit named per number): an agent loop that only reads tool
   output (no ground truth) fixed 2 of the 6 alignments the default gets wrong, but broke 2 that
   the default gets right and worsened 1 — a wall-only judge is unsafe without a fine-detail
@@ -208,6 +211,28 @@ bound on what a model with eyes would do.
 
 Not exposed as commands (Refused): capture/raw-recording start, `SCANCRAFT_RECORD_DIR`, AI-pack
 download/install, preferences, crash reports, and everything that reaches the driver's root shell.
+
+### 2.5 Proposed 2026-12-15 (owner requests, not built)
+
+Owner's words, shortened (`docs/open-issues.md` §4.14): *the AI should align the passes itself
+when the built-in alignment fails; it should be able to place points where a cloud has gaps; the
+user should have the same help by hand.* These are proposals; nothing here exists.
+
+| Tool | Parameters | Effect | Safety class and rule |
+| --- | --- | --- | --- |
+| `align.fallback` | `{pass, budget?}` | A recipe, not a new algorithm: when `align.auto` returns Poor / unconfirmed / ambiguous, the agent looks (`view.render`, `view.section`, `align.compare`), proposes placements (`align.place`, `align.flip`, `align.wall_pair`, `align.pairs`), and checks each with `align.report` (overlap, wall thickness and spread, outline check, both directions, rivals). It ends with a preview the user accepts; it never accepts for them. | **Change**, one undo step per message. A placement the agent chose is stored as a `PlacementDoubt` (never Good) until the user accepts it. |
+| `align.place` | `{pass, rotation:[x,y,z,w]\|euler, translation}` | Place a pass at a given pose (the manual tool of §4.14 item 3), preview first. | **Change**; refused on the reference pass. |
+| `align.flip` | `{pass, axis:[x,y,z], point?, refine=true}` | Turn a pass by 180° about an axis, then refine (the request of `open-issues.md` §2.10). | **Change**. |
+| `align.wall_pair` | `{pass, other, thickness_mm?:[min,max]}` | "These two passes are the two sides of a wall": run the thin-wall search (`scancraft_align::thin_wall`) with the user's thickness range, skipping the automatic gate; the result says "through a wall" with the measured thickness. | **Change**; the result is a guess (`PlacementDoubt`) when weak. |
+| `points.add` | `{pass, points:[{position:[x,y,z], normal:[x,y,z]}], reason}` | Place points at given coordinates with normals to fill a gap. Each point carries a **synthetic** flag saved with the pass; they are drawn in their own colour. | **Change**, undoable. Synthetic points are **excluded from every measurement** (alignment quality, wall thickness, deviation, the mesh report) and from meshing **unless the user accepts them** (`points.accept_synthetic`, **Ask**); `points.remove_synthetic` removes them. A cap on the count per call and per pass. |
+| `points.accept_synthetic` / `points.remove_synthetic` | `{pass, ids?}` | Take the synthetic points into the data / remove them. | accept: **Ask**; remove: **Change**. |
+| `repair.*` (select, delete, move along normal, flatten to a fitted surface, fill a gap, mark keep / ignore) | per tool | The user's point cloud repair tools of §4.14 item 4, exposed to the agent as ordinary Clean tools. | **Change**, one undo step. |
+
+The agent's alignment fallback depends on the Judge tools of section 2.2 (`align.compare`,
+`view.render`): without them it can only read numbers, and section 4.1 measured that a wall-only
+judge is unsafe without the fine-detail check. The thin-wall search of 2026-12-15 gives the
+fallback a real candidate generator for the case it could not place before (two passes on the two
+faces of a thin wall that share no surface).
 
 ### 2.4 Scanner — approval only
 

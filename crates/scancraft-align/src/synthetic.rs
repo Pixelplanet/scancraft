@@ -2,7 +2,7 @@
 //! object (a block with a dome, a peg, a tab and a twisted lug), scanner views around it, and
 //! passes made of what those views see (occlusion and back faces removed, depth noise added).
 
-use glam::{Mat3, Quat, Vec3};
+use glam::{Mat3, Quat, Vec2, Vec3};
 use scancraft_core::Transform;
 
 use crate::cloud::{downsample, Rng};
@@ -275,6 +275,93 @@ pub fn cover_passes(wall_mm: f32) -> (Vec<PassCloud>, Vec<Transform>) {
         p.support = Some(crate::Plane::through(pose.transform_point3(Vec3::new(0.0, 0.0, COVER_AXES_POS.z)), Vec3::Z));
     }
     (passes, poses)
+}
+
+/// The shape of a [`thin_sheet`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SheetKind {
+    /// A sheet folded into a shallow roof along y: flanks 25 and 20 degrees from flat, a rounded
+    /// crease (radius about 20 mm) 30 mm off centre, about 190 x 165 mm with one corner cut off.
+    VFold,
+    /// A shallow curved shell (a paraboloid with two radii of curvature and a twist), about
+    /// 190 x 170 mm with one corner cut off.
+    Dome,
+}
+
+/// A thin bent sheet with no rim, as (top face, bottom face), `wall_mm` thick measured along the
+/// normal, sampled about `spacing` apart. Normals point away from the sheet on both faces (up on
+/// the top, down on the bottom); neither face has the 3-4 mm edge. Part frame: the sheet spans x
+/// and y, the top face is above the bottom face.
+pub fn thin_sheet(kind: SheetKind, wall_mm: f32, spacing: f32) -> (Vec<Oriented>, Vec<Oriented>) {
+    // Height and its gradient over (x, y).
+    let height = |x: f32, y: f32| -> (f32, Vec2) {
+        match kind {
+            SheetKind::VFold => {
+                let (k1, k2, c) = (25f32.to_radians().tan(), 20f32.to_radians().tan(), 8.0f32);
+                // The crease is off centre, so that the sheet is not its own half turn.
+                let x = x + 30.0;
+                let root = (x * x + c * c).sqrt();
+                let z = -((k1 + k2) / 2.0 * root + (k1 - k2) / 2.0 * x);
+                (z, Vec2::new(-((k1 + k2) / 2.0 * x / root + (k1 - k2) / 2.0), 0.0))
+            }
+            SheetKind::Dome => {
+                let (rx, ry, tw) = (210.0f32, 320.0f32, 520.0f32);
+                // The cubic terms keep the shell from being its own half turn.
+                let (cx, cy) = (1.0 / 2.0e5, 1.0 / 3.0e5);
+                let z = -(x * x / (2.0 * rx) + y * y / (2.0 * ry) + x * y / tw + x * x * x * cx + x * y * y * cy);
+                (z, Vec2::new(-(x / rx + y / tw + 3.0 * x * x * cx + y * y * cy), -(y / ry + x / tw + 2.0 * x * y * cy)))
+            }
+        }
+    };
+    let (hx, hy) = match kind {
+        SheetKind::VFold => (95.0f32, 82.0f32),
+        SheetKind::Dome => (95.0, 85.0),
+    };
+    // Rounded rectangle with one corner cut off.
+    let inside = |x: f32, y: f32| -> bool {
+        let r = 14.0f32;
+        let (qx, qy) = ((x.abs() - (hx - r)).max(0.0), (y.abs() - (hy - r)).max(0.0));
+        qx * qx + qy * qy <= r * r && !(x > 55.0 && y > 50.0 && (x - 55.0) + (y - 50.0) > 20.0)
+    };
+    let (mut top, mut bottom) = (Vec::new(), Vec::new());
+    let (nx, ny) = ((2.0 * hx / spacing) as i32, (2.0 * hy / spacing) as i32);
+    // A slightly irregular grid, so that the two faces do not sample the same lattice.
+    let mut rng = Rng::new(0x5ee7 ^ wall_mm.to_bits() as u64);
+    for i in 0..=nx {
+        for j in 0..=ny {
+            let x = -hx + spacing * (i as f32 + 0.3 * (rng.unit() - 0.5));
+            let y = -hy + spacing * (j as f32 + 0.3 * (rng.unit() - 0.5));
+            if !inside(x, y) {
+                continue;
+            }
+            let (z, g) = height(x, y);
+            let n = Vec3::new(-g.x, -g.y, 1.0).normalize();
+            let p = Vec3::new(x, y, z);
+            top.push((p, n));
+            bottom.push((p - n * wall_mm, -n));
+        }
+    }
+    (top, bottom)
+}
+
+/// The two passes of a [`thin_sheet`]: the top pass sees the top face only (pass frame = part
+/// frame), the bottom pass the bottom face only, with the sheet turned over and moved. Noise
+/// `noise_mm` along the lines of sight, normals off by about `normal_deg` like a depth-image normal.
+/// Returns (top pass, bottom pass, bottom pose = pass <- part).
+pub fn thin_sheet_passes(kind: SheetKind, wall_mm: f32, noise_mm: f32, normal_deg: f32, seed: u64) -> (PassCloud, PassCloud, Transform) {
+    let (top, bottom) = thin_sheet(kind, wall_mm, 0.7);
+    let pose = rigid(Quat::from_rotation_x(std::f32::consts::PI) * Quat::from_rotation_z(0.9), Vec3::new(120.0, -60.0, 40.0));
+    let aim = |p: &Transform| ring(p.transform_point3(Vec3::new(0.0, 0.0, -wall_mm)), 1.1, 0.0, 5.9, 8, 340.0);
+    let mut a = pass(&top, &Transform::default(), &aim(&Transform::default()), noise_mm, 0.8, seed);
+    let mut b = pass(&bottom, &pose, &aim(&pose), noise_mm, 0.8, seed + 1);
+    let mut rng = Rng::new(seed + 2);
+    for cloud in [&mut a, &mut b] {
+        for (_, n) in cloud.points.iter_mut() {
+            let tilt = Vec3::new(rng.normal(), rng.normal(), rng.normal()) * normal_deg.to_radians();
+            *n = (*n + tilt).normalize();
+        }
+    }
+    (a, b, pose)
 }
 
 /// Distance from `p` to the object's surface (for measuring merged results).
