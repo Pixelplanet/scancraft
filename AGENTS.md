@@ -932,3 +932,11 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   that agree are refined once, Align All searches for walls only between groups of passes the
   settled edges leave apart, loops through a wall tree edge use the tight limits, a weak wall's
   doubt is inherited by the passes below it, a pass at its rival is not saved as placed through a wall.
+- 2026-12-16 (agent pool, branch `agent/j-20261215-205250-306a`, second review round) — Thin-wall
+  search only on a sign of a wall (`thin_wall::wanted`: no Good + consistent result, or both passes
+  sheet-like, or a candidate pairing them as two faces): a Good partial overlap of an ordinary part no
+  longer pays for it (dense case 11 s -> 7 s). `align_robust` split into `align_ordinary` /
+  `align_walls`; Align All reuses its first-phase results, searches at most 4 pairs per group pair, 2 in
+  parallel. Loop rejection blames the wall edge; Align All card uses `shown_wall()`; inherited weak
+  walls worded as "hangs on". Wall band 0.8-8 mm changes 0 of 476 ordinary qualities. Two tests made
+  to fail on the old code. Timings and numbers: report §8.

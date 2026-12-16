@@ -22,7 +22,7 @@ By hand it works: move the bottom points inwards along their normals by the thic
 | Where | What |
 | --- | --- |
 | `crates/scancraft-align/src/thin_wall.rs` (new) | `ThinWallConfig`, `ThroughWall` (thickness, spread, both pairing fractions, how many of the thicknesses tried found it, `solid()`), `offset_inwards` (`p - n t`, normals flipped: the pose found for the offset cloud is also the pose of the real source), `find_poses` (feature + RANSAC + ICP per thickness 2 / 4 / 6.5 mm and per direction), `supporters`, `profile_thickness`, `settle_slide` |
-| `src/global.rs` `align_robust` (from the `let ordinary = finish(...)` line, about 680) | the ordinary result is computed as before; the wall path runs only when it is **not** Good, consistent and covering at least 0.6 of the pass, and its result replaces the ordinary one only when it is Good, scores at least 1.5 times the ordinary best, pairs at least 0.2 of both passes (and at least 0.6 when the ordinary result was Good and consistent); `RobustConfig::thin_wall: Option<ThinWallConfig>` (`None` switches it off) and `Candidate::through_wall` |
+| `src/global.rs` `align_robust` (from the `let ordinary = finish(...)` line, about 680) | the ordinary result is computed as before; the wall path runs only when the ordinary result is **not** Good and consistent, or is but covers less than 0.6 of the pass *and* there is a sign of a thin wall (both passes sheet-like, or a result pairing them as two faces; section 8), and its result replaces the ordinary one only when it is Good, scores at least 1.5 times the ordinary best, pairs at least 0.2 of both passes (and at least 0.6 when the ordinary result was Good and consistent); `RobustConfig::thin_wall: Option<ThinWallConfig>` (`None` switches it off) and `Candidate::through_wall` |
 | `src/quality.rs` | `match_surfaces` extracted; `weakest_motion` (the way a bent sheet slides along itself) and `contact_fraction`; `Shell::is_wall` takes 0.8-8 mm (`WALL_MIN_MM` / `WALL_MAX_MM`; it was 1-6 and refused a 6 mm wall that measures 6.1) |
 | `src/graph.rs` | `GraphEdge::through_wall`; in the tree an overlap outranks a through-wall edge (`priority`); a loop with a through-wall edge on it (closing or in the tree) has to close within 1 deg / 0.5 mm (`max_wall_cycle_*`, the ordinary limits are 3 deg / 5 mm); `measure_edges` runs the wall search only between groups of passes the settled ordinary edges leave apart (section 7) |
 | `src/synthetic.rs` | `thin_sheet`, `thin_sheet_passes` (V fold with a rounded crease and a curved shell, any wall thickness, top face only / bottom face only, noise along the line of sight and normals about 4 deg off as in `scancraft-synth`) |
@@ -230,3 +230,67 @@ refinement count), `turned_over_plate` 2; 0 failed. `-p scancraft-synth`: 34 pas
 `align_two_face --ignored` passes. App (`--skip discovery`): 633 passed in the full run, which had 6
 timeouts of simulator capture tests ("scanner stopped sending frames"), all six pass when re-run
 alone; none touches alignment.
+
+## 8. Second review round (wall search only on evidence, shared ordinary results)
+
+A second independent check found the thin-wall work sound but too eager and too repetitive. All
+seven points held; fixed as follows.
+
+| # | Point | Fix | Test |
+| --- | --- | --- | --- |
+| 1 (high) | The wall search ran for every Good, consistent result over less than 0.6 of the pass, i.e. for ordinary partial overlaps (a turntable pass 40 % over the last) | `thin_wall::wanted`: the search runs when the ordinary result is not Good and consistent (as before), or is but covers < 0.6 **and** shows a sign of a thin wall: both passes sheet-like (`sheet_likeness` <= 0.3: V fold 0.20, dome 0.16, the Revo shell passes 0.36-0.48, solid test part 0.55-0.63) or one ordinary result pairs the passes as two faces of a wall over >= 0.15 of both. Not usable: "the passes face opposite ways", because each pass is in its own frame (V fold: dominant-direction dot +0.74 although one is the top and one the bottom) | `tests/thin_wall.rs::a_good_partial_overlap_of_an_ordinary_part_does_not_run_the_wall_search`, `a_good_partial_overlap_of_two_sheets_still_runs_the_wall_search`, `thin_wall::tests::sheets_are_flat_and_solids_are_not`; the sheets of the first-round tests (2 / 3.7 / 6 mm, Good over 0.4-0.5) are still placed |
+| 2 (medium) | Align All phase 2 repeated the ordinary search; sequential over every pair between two groups | `align_robust` is split into `align_ordinary` and `align_walls` (continues from the ordinary result: candidates, outline checks and fine matches are reused). `measure_edges` keeps phase 1's results, plans the pairs (`wall_search_groups`: only edges whose ordinary result leaves room for a wall do not connect), orders them by likeness in size, takes at most `GraphConfig::max_wall_pairs` (4) per pair of groups, runs `wall_batch` (2) at a time in parallel and stops after a batch with a Good, consistent edge | `tests/thin_wall.rs::align_all_runs_the_wall_search_for_one_batch_of_cross_pairs` (two tops + two bottoms: one batch, only cross pairs, connected; `max_wall_pairs: 1, wall_batch: 1` searches exactly one), `graph::tests::the_wall_search_is_planned_only_for_pairs_between_groups_of_passes` |
+| 3 (low) | A loop with a through-wall tree edge that closes by the ordinary limits and fails only the tight ones could drop the exact ordinary closing edge | the blame for such a loop falls on its through-wall edges alone | `graph::tests::a_loop_through_a_wall_tree_edge_closes_within_the_tight_limits` (now: the wall edge is rejected, the exact edge stays, pass 1 lands where the exact edges put it) |
+| 4 (low) | The Align All card read `p.through_wall` | `ui_panels::placement_wall_line` uses `Placement::shown_wall()` | `app::tests::the_align_all_card_names_a_wall_only_while_the_placement_through_it_is_shown` |
+| 5 (low) | A pass that only hangs on a weak wall said "placed through a wall on weak evidence" | label, headline, tip and status say "hangs on a pass placed through a wall on weak evidence" (`PlacementDoubt::label_for` / `headline_for`; the pass's own `wall` decides) | app tests `align_all_a_pass_below_a_weak_wall...`, `align_all_through_a_wall_keeps_the_thickness...` |
+| 6 (low) | `Shell::is_wall` widened from 1-6 to 0.8-8 mm for every evaluation | kept (the 6 mm sheets measure 6.1 mm and need it) and **measured**: over every quality (both directions) of every ordinary candidate of the pairs below, how many shells are a wall in the wide band and not in the old one: **0 of 476** (367 with a shell) | `tests/wall_band.rs` (ignored; 5 synthetic sheets, 4 real Revo pairs, 17 `scancraft-synth` scenes with `SYNTH=<dir>`; 3 flat-plate scenes gave no ordinary result and are not counted) |
+| 7 (low) | Two tests could not fail on the old code | `only_refined_wall_placements_are_offered` now compares the offered placements with the refined ones (`WallSearch::refined`; with the old re-adding of unrefined placements restored it fails on Dome 2 mm); `the_supporters_are_counted_at_the_final_pose` uses the probe of the code (`WallSearch::probe`) and tight agreement limits (0.2 deg / 0.5 mm), where the old count (taken at the coarse pose, at least 1) is 1 and the new one 0 on the dome | `tests/thin_wall.rs` |
+
+### Timing (6-core pool machine, wall clock, one run each, nothing else running)
+
+"before" is the previous commit (`ce63c17`), "after" this one; `tests/wall_timing.rs` (ignored)
+runs the same cases in both trees (it only uses API both have). Without = `thin_wall: None`.
+
+| Case (wall-clock, with wall search \| `thin_wall: None`) | before (`ce63c17`) | after |
+| --- | --- | --- |
+| Align Pass, solid part, partial overlap (Good, 0.56 of the pass), 4 k pts | 1 \| 0 s | 1 \| 0 s |
+| Align Pass, dense solid partial overlap (contact 0.59), 21 k pts | **11 \| 7 s** | **7 \| 7 s** |
+| Align All, turntable 5 passes 40 deg apart (partial overlaps), 4 k pts | 3 \| 3 s | 3 \| 3 s |
+| Align All, turntable 4 passes 80 deg apart | 2 \| 2 s | 2 \| 2 s |
+| Align All, dense turntable 5 passes 40 deg apart, 21 k pts | 49 \| 48 s | 48 \| 48 s |
+| Align Pass, V fold 2 mm (placed through the wall in both) | 24 \| 13 s | 22 \| 12 s |
+| Align Pass, V fold 3.7 mm | 24 \| 11 s | 26 \| 10 s |
+| Align Pass, V fold 6 mm | 43 \| 14 s | 33 \| 12 s |
+| Align Pass, dome 3.7 mm | 24 \| 11 s | 23 \| 11 s |
+| Align All, V fold, 2 tops + 2 bottoms (1 wall edge) | 75 \| 48 s | 72 \| 48 s |
+| Align Pass, real S2 -> S1 (Good through a 2.84 mm wall; Poor without) | 90 \| 58 s | 88 \| 57 s |
+| Align Pass, real S3 -> S1 | 12 \| 11 s | 12 \| 12 s |
+| Align Pass, real S3 -> S2 | 11 \| 11 s | 11 \| 11 s |
+| Align All, real S1, S2, S3 | 79 \| 86 s | 73 \| 87 s |
+
+All results are unchanged between before and after (same verdicts, wall true only for the
+sheets and S2 -> S1). Single runs, so differences of 2-3 s are noise (the 43 s of V fold 6 mm is
+probably one such run); the clear change is the dense partial overlap (+4 s before, +0 s now).
+The synthetic passes have 4-21 k points, the real ones about 60 k.
+
+Reading: where the wall search is needed (sheets, the real S2 -> S1) the time is about the same
+(the saving from reusing the ordinary result is the ordinary search's share of the second run:
+a few seconds on the sheets, nothing visible on the real pair, whose Poor ordinary result needs
+the longer search anyway); where it is not needed (a Good, consistent partial overlap of an
+ordinary part) the "after" time equals the time without the wall search, and the "before" time
+had the full search added (here +4 s on 22 k-point passes; the search grows with the point count,
+60 k-point passes took 55-120 s in the first round). Align All on the real scans did not use the
+wall search before either (S3 settles both other pairs); on a turntable project it costs nothing.
+
+### Verification
+
+- `cargo test --release --no-fail-fast -p scancraft-align -p scancraft-synth -- --include-ignored
+  --skip wall_timing` with `SCANCRAFT_ALIGN_DATA` on the fetched `revo-shell-v1` and `SYNTH` on
+  generated scenes: lib 95 passed; `real_data` 7 passed (577 s); `real_data_trim` 1; `real_data_wall`
+  1 (S2 -> S1 still through the wall); `symmetric_plate` 3; `thin_wall` 11; `turned_over_plate` 2;
+  `wall_band` 1 (0 differences); `align_two_face` 1; scancraft-synth 35 passed, 1 failed:
+  `known_failure_strays_are_dropped`, an `#[ignore]`d documented known failure that only ran
+  because of `--include-ignored` (unrelated, unchanged).
+- `cargo test --release --no-fail-fast -p scancraft --bin scancraft -- --skip discovery`: 639
+  passed, 1 failed (`a_new_pass_hides_the_earlier_ones_but_continuing_does_not`, a capture test
+  that times out under load; passes alone in 1.9 s).
