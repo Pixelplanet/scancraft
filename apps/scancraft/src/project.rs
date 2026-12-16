@@ -91,8 +91,16 @@ pub struct PlacementDoubt {
 impl PlacementDoubt {
     /// A few words for the alignment label.
     pub fn label(self) -> &'static str {
+        self.label_for(true)
+    }
+
+    /// [`label`](Self::label) for a pass that is (`own_wall`) or is not itself placed through a
+    /// wall: one that is not has the doubt of a pass it hangs from.
+    pub fn label_for(self, own_wall: bool) -> &'static str {
         if self.alternative {
             "alternative placement"
+        } else if self.weak_wall && !own_wall {
+            "hangs on a weak wall placement"
         } else if self.weak_wall {
             "weak match through a wall"
         } else {
@@ -102,9 +110,16 @@ impl PlacementDoubt {
 
     /// The headline of the "Ambiguous" line.
     pub fn headline(self) -> String {
+        self.headline_for(true)
+    }
+
+    /// [`headline`](Self::headline) for a pass that is (`own_wall`) or is not itself placed through a wall.
+    pub fn headline_for(self, own_wall: bool) -> String {
         let pct = |r: f32| format!(" ({:.0} %)", r * 100.0);
         if self.alternative {
             format!("Alternative placement{} · not a confident result", self.ratio.map(|r| format!(" ({:.0} % of the best)", r * 100.0)).unwrap_or_default())
+        } else if self.weak_wall && !own_wall {
+            "Hangs on a pass placed through a wall on weak evidence · not a confident result".to_string()
         } else if self.weak_wall {
             "Weak match through a wall · not a confident result".to_string()
         } else {
@@ -193,7 +208,7 @@ impl AlignState {
     pub fn label(self) -> String {
         match self {
             AlignState::Reference => "Reference".into(),
-            AlignState::Aligned { method, doubt: Some(d), .. } => format!("Aligned · {} · {}", method.label().to_lowercase(), d.label()),
+            AlignState::Aligned { method, doubt: Some(d), wall, .. } => format!("Aligned · {} · {}", method.label().to_lowercase(), d.label_for(wall.is_some())),
             AlignState::Aligned { method, .. } => format!("Aligned · {}", method.label().to_lowercase()),
             AlignState::Unaligned => "Not aligned".into(),
         }

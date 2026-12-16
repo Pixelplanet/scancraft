@@ -61,7 +61,7 @@ use scancraft_core::Transform;
 
 pub use datum::{datum_frame, AxisDatum, DatumError, DatumFrame, Datums, PlaneDatum, WorldAxis, WorldPlane};
 pub use fit::{Fit, FitConfig, Primitive, Surface};
-pub use global::{align_global, align_robust, Ambiguity, Candidate, Consistency, GlobalConfig, RobustAlignment, RobustConfig, WallSearch};
+pub use global::{align_global, align_ordinary, align_robust, align_walls, Ambiguity, Candidate, Consistency, GlobalConfig, RobustAlignment, RobustConfig, WallSearch};
 pub use graph::{align_all, ComposedEdge, CycleCheck, EdgeState, GraphConfig, GraphEdge, GraphResult, PathAmbiguity, Rejection};
 pub use markers::{align_markers, Marker, MarkerAlignment, MarkerPlacement};
 pub use merge::{merge, MergeConfig, MergeInput, MergeResult};

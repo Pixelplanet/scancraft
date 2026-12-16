@@ -11,7 +11,7 @@
 
 use glam::Vec3;
 use scancraft_align::synthetic::{thin_sheet_passes, SheetKind};
-use scancraft_align::{align_robust, PassCloud, RobustConfig, ThinWallConfig, Verdict};
+use scancraft_align::{align_ordinary, align_robust, PassCloud, RobustConfig, ThinWallConfig, Verdict};
 use scancraft_core::Transform;
 
 /// (rotation error in degrees, RMS displacement over the pass in mm) against the truth.
@@ -128,31 +128,93 @@ fn a_wall_pair_is_placed_when_the_ordinary_search_finds_nothing() {
     }
 }
 
-/// Only refined placements are offered: with a single refinement the result list holds nothing
-/// beyond the family of the one that was refined.
+/// Only refined placements are offered: every wall placement in the result is one the refinement
+/// produced and kept (with a single refinement, the others of the coarse search are dropped, not
+/// listed unrefined as rivals).
 #[test]
 fn only_refined_wall_placements_are_offered() {
-    let (top, bottom, _) = thin_sheet_passes(SheetKind::VFold, 3.7, 0.06, 4.0, 11);
-    let config = RobustConfig { thin_wall: Some(ThinWallConfig { polish: 1, ..ThinWallConfig::default() }), ..RobustConfig::default() };
-    let r = align_robust(&bottom, &top, &config).expect("aligned");
-    let probe: Vec<Vec3> = scancraft_align::probe(&bottom.points, 1000);
-    let best = r.best.alignment.transform;
-    for c in r.candidates.iter().chain(&r.alternatives).filter(|c| c.through_wall.is_some()) {
-        let a = scancraft_align::Agreement::between(&best, &c.alignment.transform, &probe);
-        assert!(a.within(6.0, 10.0), "an unrefined wall placement {a:?} away is offered");
+    for (kind, wall, seed) in [(SheetKind::VFold, 3.7, 11), (SheetKind::Dome, 3.7, 12), (SheetKind::Dome, 2.0, 12)] {
+        let (top, bottom, _) = thin_sheet_passes(kind, wall, 0.06, 4.0, seed);
+        let config = RobustConfig { thin_wall: Some(ThinWallConfig { polish: 1, ..ThinWallConfig::default() }), ..RobustConfig::default() };
+        let r = align_robust(&bottom, &top, &config).expect("aligned");
+        let search = r.wall_search.as_ref().expect("the wall search ran");
+        let offered: Vec<&scancraft_align::Candidate> = r.candidates.iter().chain(&r.alternatives).filter(|c| c.through_wall.is_some()).collect();
+        eprintln!("{kind:?} {wall}: {} refined, {} wall placements offered, {} coarse poses", search.refined.len(), offered.len(), search.poses.len());
+        assert!(search.polished <= 1);
+        for c in offered {
+            assert!(search.refined.contains(&c.alignment.transform), "{kind:?} {wall}: an unrefined wall placement is offered");
+        }
     }
 }
 
 /// The thicknesses that "support" a placement are counted at the pose it ended at, after the
-/// refinement and the slide, not at the coarse pose it started from.
+/// refinement and the slide, on the probe the search used, not at the coarse pose it started from.
+/// With the agreement limits tight (0.2 deg / 0.5 mm) a refined pose agrees with none of the coarse
+/// poses it grew from: the old count (taken at the coarse pose, so at least 1) differs from the new.
 #[test]
 fn the_supporters_are_counted_at_the_final_pose() {
-    let (top, bottom, _) = thin_sheet_passes(SheetKind::Dome, 3.7, 0.06, 4.0, 12);
-    let config = RobustConfig::default();
-    let r = align_robust(&bottom, &top, &config).expect("aligned");
-    let search = r.wall_search.as_ref().expect("the wall search ran");
-    let tw = r.best.through_wall.expect("through the wall");
-    let probe: Vec<Vec3> = scancraft_align::probe(&bottom.points, 1000);
-    let recount = scancraft_align::thin_wall::supporters(&r.best.alignment.transform, &search.poses, &probe, &ThinWallConfig::default());
-    assert_eq!(tw.supporting, recount);
+    let tight = ThinWallConfig { agree_rotation_deg: 0.2, agree_offset_mm: 0.5, ..ThinWallConfig::default() };
+    let mut differs = 0;
+    for (kind, wall, seed) in [(SheetKind::Dome, 3.7, 12), (SheetKind::VFold, 3.7, 11)] {
+        let (top, bottom, _) = thin_sheet_passes(kind, wall, 0.06, 4.0, seed);
+        let config = RobustConfig { thin_wall: Some(tight.clone()), ..RobustConfig::default() };
+        let r = align_robust(&bottom, &top, &config).expect("aligned");
+        let search = r.wall_search.as_ref().expect("the wall search ran");
+        let tw = r.best.through_wall.expect("through the wall");
+        let recount = scancraft_align::thin_wall::supporters(&r.best.alignment.transform, &search.poses, &search.probe, &tight);
+        let at_start = search.poses.iter().map(|p| scancraft_align::thin_wall::supporters(&p.transform, &search.poses, &search.probe, &tight)).min().unwrap_or(0);
+        eprintln!("{kind:?} {wall}: supporting {} (recount {recount}), at a coarse pose {at_start}", tw.supporting);
+        assert_eq!(tw.supporting, recount, "{kind:?} {wall}");
+        if recount != at_start {
+            differs += 1;
+        }
+    }
+    assert!(differs > 0, "premise: the final pose is counted differently from a coarse pose on some sheet");
+}
+
+/// Two passes of an ordinary (solid) part, each seen from one side, overlapping by about half:
+/// Good and consistent over less than the 0.6 of the pass that settles a pair, which used to start
+/// the wall search (1-2 minutes on real passes) for the same result.
+fn partial_overlap_of_a_solid_part() -> (PassCloud, PassCloud) {
+    use glam::Quat;
+    use scancraft_align::synthetic::{object, pass, ring};
+    let part = object(3.0);
+    let views = |pose: &Transform| {
+        let target = pose.transform_point3(Vec3::ZERO);
+        let mut v = ring(target, 0.8, 0.0, 1.2, 6, 340.0);
+        v.extend(ring(target, 0.3, 0.0, 1.2, 6, 340.0));
+        v
+    };
+    let (a_pose, b_pose) = (Transform::default(), scancraft_align::rigid(Quat::from_rotation_z(2.0), Vec3::ZERO));
+    (pass(&part, &b_pose, &views(&b_pose), 0.08, 1.5, 6), pass(&part, &a_pose, &views(&a_pose), 0.08, 1.5, 5))
+}
+
+/// The wall search only runs where there is a reason: a Good, consistent partial overlap of an
+/// ordinary part shows no sign of a thin wall (the passes are not sheet-like, no result pairs
+/// them as two faces) and gets the ordinary result as it is, at the ordinary cost.
+#[test]
+fn a_good_partial_overlap_of_an_ordinary_part_does_not_run_the_wall_search() {
+    let (moving, reference) = partial_overlap_of_a_solid_part();
+    let ordinary = align_ordinary(&moving, &reference, &RobustConfig::default()).expect("aligned");
+    let contact = ordinary.best.alignment.quality.contact();
+    assert!(ordinary.verdict() == Verdict::Good && ordinary.consistent && contact < ThinWallConfig::default().settled_contact, "premise: {:?} consistent {} contact {contact:.2}", ordinary.verdict(), ordinary.consistent);
+    assert!(scancraft_align::thin_wall::sheet_likeness(&moving.points) > ThinWallConfig::default().sheet_likeness_max, "premise: a solid part");
+    let start = std::time::Instant::now();
+    let r = align_robust(&moving, &reference, &RobustConfig::default()).expect("aligned");
+    eprintln!("partial overlap {contact:.2}: {:.1} s, wall search ran: {}", start.elapsed().as_secs_f32(), r.wall_search.is_some());
+    assert!(r.wall_search.is_none(), "the wall search ran for an ordinary partial overlap");
+    assert!(r.best.through_wall.is_none());
+    assert_eq!(r.transform(), ordinary.transform());
+}
+
+/// ...while the same low coverage on two sheets (a thin part has two faces) does look: the sheet
+/// of the tests above (Good and consistent over 0.4 of the pass at 6 mm) is placed through its wall.
+#[test]
+fn a_good_partial_overlap_of_two_sheets_still_runs_the_wall_search() {
+    let (top, bottom, _) = thin_sheet_passes(SheetKind::VFold, 6.0, 0.06, 4.0, 11);
+    let ordinary = align_ordinary(&bottom, &top, &RobustConfig::default()).expect("aligned");
+    assert!(ordinary.verdict() == Verdict::Good && ordinary.best.alignment.quality.contact() < 0.6, "premise: a Good ordinary result over little of the pass, {:?}", ordinary.best.alignment.quality);
+    let r = align_robust(&bottom, &top, &RobustConfig::default()).expect("aligned");
+    assert!(r.wall_search.is_some(), "no wall search for two sheets");
+    assert!(r.best.through_wall.is_some());
 }
