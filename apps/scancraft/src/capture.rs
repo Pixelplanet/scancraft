@@ -88,6 +88,92 @@ pub struct CaptureLog {
     pub drops: Option<Arc<scancraft_driver::FrameDropCounters>>,
     /// When the running session started (host clock), for row and event times.
     session_start: Option<Instant>,
+    /// App tests can hold a processed frame immediately before its tracking row is appended.
+    #[cfg(test)]
+    pub(crate) test_frame_log_barrier: Option<Arc<TestFrameLogBarrier>>,
+}
+
+/// Deterministically pauses the scan worker after tracking and before it publishes a frame row.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct TestFrameLogBarrier {
+    state: std::sync::Mutex<(bool, bool)>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl TestFrameLogBarrier {
+    pub(crate) fn release_on_drop(self: &Arc<Self>) -> TestFrameLogBarrierGuard {
+        TestFrameLogBarrierGuard(self.clone())
+    }
+
+    pub(crate) fn pause_once(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.0 {
+            return;
+        }
+        state.0 = true;
+        self.changed.notify_all();
+        while !state.1 {
+            state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    pub(crate) fn wait_until_paused(&self, limit: std::time::Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !state.0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            let (next, timed_out) = self.changed.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner());
+            state = next;
+            if timed_out.timed_out() && !state.0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn release(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.1 = true;
+        self.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestFrameLogBarrierGuard(Arc<TestFrameLogBarrier>);
+
+#[cfg(test)]
+impl Drop for TestFrameLogBarrierGuard {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+#[cfg(test)]
+mod test_frame_log_barrier_tests {
+    use super::TestFrameLogBarrier;
+    use std::{sync::Arc, time::Duration};
+
+    #[test]
+    fn release_guard_unblocks_a_paused_worker_when_scope_unwinds() {
+        let barrier = Arc::new(TestFrameLogBarrier::default());
+        let worker_barrier = barrier.clone();
+        let worker = std::thread::spawn(move || worker_barrier.pause_once());
+        assert!(barrier.wait_until_paused(Duration::from_secs(2)));
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe({
+            let barrier = barrier.clone();
+            move || {
+                let _guard = barrier.release_on_drop();
+                panic!("simulate a test assertion failure while paused");
+            }
+        }));
+        assert!(panic.is_err());
+        worker.join().expect("the barrier guard releases the paused worker");
+    }
 }
 
 /// What a new capture session starts with.
@@ -449,6 +535,8 @@ pub fn read(dir: &Path, id: u32) -> Option<CaptureLog> {
         record_root: None,
         drops: None,
         session_start: None,
+        #[cfg(test)]
+        test_frame_log_barrier: None,
     })
 }
 

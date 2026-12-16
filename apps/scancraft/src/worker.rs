@@ -1233,6 +1233,10 @@ fn log_frame(
     host_ms: u64,
     proc_ms: f32,
 ) {
+    #[cfg(test)]
+    if let Some(barrier) = capture.lock().ok().and_then(|log| log.test_frame_log_barrier.clone()) {
+        barrier.pause_once();
+    }
     let Ok(mut log) = capture.lock() else { return };
     let pose = status.map_or(*current_pose, |s| s.current_pose);
     let row = scancraft_io::capture::TrackRow {
