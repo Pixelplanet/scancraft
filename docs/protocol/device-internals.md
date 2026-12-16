@@ -43,6 +43,15 @@ Processes: `/tmp/zxmain` (streams, CGI back end), `lighttpd`, `rkaiq_3A_server`,
 on port 22), `wpa_supplicant`. Listening: 80, 22, 8871. Port 9999 (IMU) is **not** open on v5.3.99.
 A load average around 10 is normal for it.
 
+**USB identity guard (`2207:110C` is shared):** Other Revopoint cameras (confirmed for the MetroX)
+share USB VID/PID `2207:110C`, `MI_00`, the UVC extension-unit GUID and HID `MI_04`, but do not
+run this POP 4 shell / `zx_cmd.cgi` / `rk_preisp` stack. Before opening HID, writing any XU
+selector or sending any shell / register command over USB, the driver (`usb::identify`) verifies
+the `MI_00` native `Y16 ` frame sizes (`640x512`, `640x1024`, `640x2560`, `1920x512`, optionally
+`2560x1024`; MetroX offers `800x600` / `1600x1200`) and corroborates read-only XU selector 6
+(`v5.x` vs MetroX `v2.x`). Unknown or conflicting evidence is refused; see
+`docs/architecture/usb-transport.md` §1.
+
 ## 2. The DSP log
 
 The image DSP (Rockchip RK1608, driver `rk1608 spi1.0`) logs every message it receives and what

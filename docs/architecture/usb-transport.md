@@ -100,6 +100,25 @@ selector 7 is its route for cameras without HID support. The driver now does the
 wedged the extension unit about one run in four over selector 7 ran 12 of 12 clean over HID.
 Evidence and results: `docs/protocol/captures/2026-12-07-usb-hid-commands.md`.
 
+### Telling a POP 4 apart from other `2207:110C` cameras (2026-12-16)
+USB VID/PID `2207:110C`, the product string `REVO_PRODUCT`, depth on `MI_00`, the extension-unit
+GUID and a HID interface on `MI_04` are **not** unique to the POP 4: the Revopoint MetroX shares
+all of them. Sending POP 4 shell commands, file-channel writes or `rk_preisp` register writes to
+another camera can wedge or damage it.
+
+`src/usb/identify.rs` (`classify`, `list_pop4`, `open_pop4`) therefore gates every USB path:
+- **Primary signal:** `MI_00` native `Y16 ` frame sizes (`MF_MT_FRAME_SIZE`). The POP 4 offers
+  `640x512`, `640x1024`, `640x2560`, `1920x512` (and `2560x1024` on firmware `v5.3.99`); the MetroX
+  offers `800x600`, `1600x1200`, etc. (disjoint sets).
+- **Corroborating signal:** read-only XU selector 6 firmware string (`v5.x` on POP 4 vs `v2.x` on
+  MetroX). Unknown or conflicting evidence is always treated as **not a POP 4**.
+- `list()` runs only read-only Media Foundation enumeration (no HID, no XU, no shell) and omits
+  non-POP 4 `2207:110C` cameras with one `info` log line so other drivers can claim them.
+- `open()` re-checks Y16 sizes first (before touching XU or HID) and then read-only XU selector 6
+  (before opening HID or returning a handle); an explicit serial or saved transport cannot bypass
+  the check. `HidCommands::open` is private to `windows.rs`, and `examples/usb_probe.rs` applies
+  the same check before any XU write.
+
 ### Revo Scan [C from earlier analysis, `docs/protocol/overview.md`]
 Revo Scan 6 drives USB on Windows through Media Foundation (`sensor-windows.cpp`) and reads XU
 data with `KsProperty` (`getXuData`), on the inbox drivers. So Windows exposes everything the
@@ -216,6 +235,9 @@ never persistently (nothing written under `/data`).
 - The scanner safety rules in `docs/HANDOFF.md` §3 apply unchanged: one client (Revo Scan
   closed, ScanCraft disconnected; the probe takes `scanner_lock`), never kill a streaming process,
   end streams by closing the reader.
+- Never send POP 4 shell, HID, file-channel or `rk_preisp` commands to a `2207:110C` camera
+  without verifying its `MI_00` `Y16 ` frame sizes and read-only XU selector 6 firmware string
+  (`src/usb/identify.rs`); VID/PID alone also matches the Revopoint MetroX.
 - Never SET XU selectors 4 or 5 (nor 17, the serial); no write through the file channel.
 - HID: only Revo's `TRANS_CMD` command reports (no response flag, at most 60 characters, one at a
   time); nothing else is written to the HID interface and nothing is read from it (no probing).
