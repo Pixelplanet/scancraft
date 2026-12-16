@@ -7,15 +7,18 @@
 //! reports or XU selector 7), file-channel writes (XU selector 1) or `rk_preisp` register writes
 //! to another `2207:110C` camera can wedge or damage it.
 //!
-//! Identification relies on two read-only signals, with unknown or conflicting evidence always
-//! treated as **not a POP 4**:
-//! 1. **Primary** — the `Y16 ` native frame sizes offered by the `MI_00` streaming interface
+//! Identification is decided by the `MI_00` `Y16 ` native frame sizes, with read-only XU selector
+//! 6 acting as a conflict guard against other known `2207:110C` products:
+//! 1. **Deciding signal** — the `Y16 ` native frame sizes offered by the `MI_00` streaming interface
 //!    (`MF_MT_FRAME_SIZE` in Media Foundation). POP 4 offers `640x512`, `640x1024`, `640x2560`,
 //!    `1920x512`, and (since firmware `v5.3.99`) `2560x1024`. MetroX offers `800x600`, `1600x1200`,
-//!    etc. The sets are disjoint.
-//! 2. **Corroborating** — the read-only UVC extension-unit selector 6 firmware string (`v5.x` on
-//!    POP 4, `v2.x` on MetroX). Queried only during [`open_pop4`], never during [`list_pop4`], and
-//!    never allowed to override missing or non-POP 4 Y16 sizes.
+//!    etc. The sets are disjoint. Missing, incomplete, foreign, or mixed Y16 sizes are never POP 4.
+//! 2. **Conflict check** — the read-only UVC extension-unit selector 6 firmware string, queried
+//!    only during [`open_pop4`] (never during [`list_pop4`]). If its major version belongs to a
+//!    known non-POP 4 Revopoint product ([`NON_POP4_FIRMWARE_MAJORS`], currently `v2.x` for
+//!    MetroX), [`classify`] refuses as [`UsbIdentity::NotPop4`]. Future or unseen majors (e.g.
+//!    `v6.x`), empty, or unreadable selector-6 strings do not lock out a POP 4 whose Y16 sizes
+//!    match; a non-`v5` major is logged once at `info`.
 
 use std::io;
 
@@ -47,15 +50,26 @@ pub const POP4_KNOWN_Y16_SIZES: [(u32, u32); 5] = [
     (2560, 1024),
 ];
 
+/// Firmware major version confirmed on the Revopoint POP 4 (`v5.x`, e.g. `v5.3.99.20261010`).
+pub const POP4_KNOWN_FIRMWARE_MAJOR: u32 = 5;
+
+/// Firmware major versions known to belong to non-POP 4 `2207:110C` Revopoint scanners.
+/// Seeing one of these in read-only XU selector 6 conflicts with POP 4 Y16 sizes and causes
+/// [`classify`] to return [`UsbIdentity::NotPop4`].
+///
+/// - `2`: Revopoint MetroX (`v2.2.02.20260512|v101.8.8.0506`, only non-POP 4 major known today).
+pub const NON_POP4_FIRMWARE_MAJORS: &[u32] = &[2];
+
 /// Classification of a `2207:110C` USB camera from read-only descriptors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsbIdentity {
     /// Confirmed Revopoint POP 4.
     Pop4,
-    /// Confirmed not a POP 4 (non-POP 4 / MetroX Y16 sizes, mixed sizes, or non-`v5.x` firmware).
+    /// Confirmed not a POP 4 (non-POP 4 / MetroX Y16 sizes, mixed sizes, or a firmware major in
+    /// [`NON_POP4_FIRMWARE_MAJORS`]).
     NotPop4,
-    /// Insufficient evidence (no Y16 sizes, incomplete subset of POP 4 sizes, or unreadable
-    /// firmware when corroboration was requested). Callers treat this as not a POP 4.
+    /// Insufficient evidence (no Y16 sizes or an incomplete subset of POP 4 sizes). Callers treat
+    /// this as not a POP 4.
     Unknown,
 }
 
@@ -75,32 +89,53 @@ pub fn normalize_sizes(sizes: &[(u32, u32)]) -> Vec<(u32, u32)> {
     out
 }
 
-/// Checks a read-only XU selector 6 firmware string (`"<firmware>|<algo>"` or `"<firmware>"`).
+/// Extracts the leading major version number from a read-only XU selector 6 firmware string
+/// (`"v5.3.99.20261010|v102.0.4.0930"` -> `Some(5)`, `"v2.2.02.20260512|..."` -> `Some(2)`).
 ///
-/// - `Some(true)`  — starts with `v5.<digit>` (case-insensitive `v`), matching POP 4 firmware.
-/// - `Some(false)` — non-empty string that does not match `v5.<digit>` (e.g. MetroX `v2.x`).
-/// - `None`        — empty or whitespace-only (unreadable / missing).
-pub fn check_pop4_firmware(fw: &str) -> Option<bool> {
+/// Requires a `v`/`V` prefix, one or more ASCII digits for the major version, a `.`, and at least
+/// one ASCII digit for the minor version (so `"v2."`, `"garbage"`, `""`, and `"|v102.0"` return
+/// `None`).
+pub fn parse_firmware_major(fw: &str) -> Option<u32> {
     let main = fw.split('|').next().unwrap_or("").trim();
-    if main.is_empty() {
+    let rest = main.strip_prefix('v').or_else(|| main.strip_prefix('V'))?;
+    let (major_str, tail) = rest.split_once('.')?;
+    if major_str.is_empty()
+        || !major_str.bytes().all(|b| b.is_ascii_digit())
+        || !tail.as_bytes().first().is_some_and(u8::is_ascii_digit)
+    {
         return None;
     }
-    let Some(rest) = main.strip_prefix('v').or_else(|| main.strip_prefix('V')) else {
-        return Some(false);
-    };
-    Some(rest.strip_prefix("5.").is_some_and(|tail| tail.as_bytes().first().is_some_and(u8::is_ascii_digit)))
+    major_str.parse::<u32>().ok()
 }
 
-/// Classifies a `2207:110C` camera from its `MI_00` `Y16 ` native frame sizes (primary) and an
-/// optional read-only XU selector 6 firmware string (corroborating).
+/// Returns `true` when `fw` parses to a major version listed in [`NON_POP4_FIRMWARE_MAJORS`]
+/// (e.g. MetroX `v2.<digit>`).
+pub fn is_known_non_pop4_firmware(fw: &str) -> bool {
+    parse_firmware_major(fw).is_some_and(|m| NON_POP4_FIRMWARE_MAJORS.contains(&m))
+}
+
+/// One-line `info` message when a camera with POP 4 Y16 sizes reports a parsed firmware major
+/// other than [`POP4_KNOWN_FIRMWARE_MAJOR`] (and not in [`NON_POP4_FIRMWARE_MAJORS`]). Contains no
+/// serial.
+pub fn unseen_firmware_major_log(fw: &str) -> Option<String> {
+    let major = parse_firmware_major(fw)?;
+    (major != POP4_KNOWN_FIRMWARE_MAJOR && !NON_POP4_FIRMWARE_MAJORS.contains(&major))
+        .then(|| format!("POP 4 frame sizes with firmware major v{major}, not seen before; continuing"))
+}
+
+/// Classifies a `2207:110C` camera from its `MI_00` `Y16 ` native frame sizes (deciding) and an
+/// optional read-only XU selector 6 firmware string (conflict guard).
 ///
-/// Rules (fail-closed: unknown or conflicting evidence is never [`UsbIdentity::Pop4`]):
-/// - Any Y16 size outside [`POP4_KNOWN_Y16_SIZES`] -> [`UsbIdentity::NotPop4`].
-/// - Any non-empty firmware string that does not match `v5.<digit>` -> [`UsbIdentity::NotPop4`].
-/// - All [`POP4_REQUIRED_Y16_SIZES`] present (and no foreign sizes) with either `firmware == None`
-///   (enumeration path) or `v5.<digit>` firmware -> [`UsbIdentity::Pop4`].
-/// - Empty / incomplete Y16 sizes, or unreadable empty firmware when `firmware == Some(_)` ->
-///   [`UsbIdentity::Unknown`].
+/// Rules:
+/// - **Y16 frame sizes decide.** Any Y16 size outside [`POP4_KNOWN_Y16_SIZES`] ->
+///   [`UsbIdentity::NotPop4`]; empty or incomplete subset -> [`UsbIdentity::Unknown`] (or
+///   [`UsbIdentity::NotPop4`] if firmware matches [`NON_POP4_FIRMWARE_MAJORS`]). Firmware never
+///   overrides non-matching, empty, mixed, or incomplete Y16 sizes.
+/// - When all [`POP4_REQUIRED_Y16_SIZES`] are present and no foreign size is offered:
+///   - A firmware string whose major is in [`NON_POP4_FIRMWARE_MAJORS`] (e.g. MetroX `v2.<digit>`)
+///     conflicts with POP 4 sizes -> [`UsbIdentity::NotPop4`].
+///   - Otherwise (`None`, `v5.x`, future/unseen major such as `v6.x`, empty, or unreadable) ->
+///     [`UsbIdentity::Pop4`].
 pub fn classify(y16_sizes: &[(u32, u32)], firmware: Option<&str>) -> UsbIdentity {
     let sizes = normalize_sizes(y16_sizes);
     let size_verdict = if sizes.is_empty() {
@@ -113,11 +148,23 @@ pub fn classify(y16_sizes: &[(u32, u32)], firmware: Option<&str>) -> UsbIdentity
         UsbIdentity::Unknown
     };
 
-    match (size_verdict, firmware.map(check_pop4_firmware)) {
-        (UsbIdentity::NotPop4, _) | (_, Some(Some(false))) => UsbIdentity::NotPop4,
-        (UsbIdentity::Pop4, None | Some(Some(true))) => UsbIdentity::Pop4,
-        (UsbIdentity::Pop4, Some(None)) => UsbIdentity::Unknown,
-        (UsbIdentity::Unknown, None | Some(Some(true)) | Some(None)) => UsbIdentity::Unknown,
+    let known_other_fw = firmware.is_some_and(is_known_non_pop4_firmware);
+    match size_verdict {
+        UsbIdentity::NotPop4 => UsbIdentity::NotPop4,
+        UsbIdentity::Pop4 => {
+            if known_other_fw {
+                UsbIdentity::NotPop4
+            } else {
+                UsbIdentity::Pop4
+            }
+        }
+        UsbIdentity::Unknown => {
+            if known_other_fw {
+                UsbIdentity::NotPop4
+            } else {
+                UsbIdentity::Unknown
+            }
+        }
     }
 }
 
@@ -197,7 +244,9 @@ pub struct OpenedPop4<B: UsbBackend> {
 ///    `activate_depth`).
 /// 2. Primary Y16 classification — reject non-POP 4 before touching XU or HID.
 /// 3. Read-only XU selector 6 firmware read (`open_xu_and_read_firmware`) — no XU writes.
-/// 4. Corroborating classification — reject conflicting/unreadable firmware before HID.
+/// 4. Conflict check — reject known non-POP 4 firmware majors ([`NON_POP4_FIRMWARE_MAJORS`], e.g.
+///    MetroX `v2.x`) before HID; unseen majors (e.g. `v6.x`), empty or unreadable strings continue
+///    as POP 4.
 /// 5. Open HID (`open_hid`) — only for a confirmed POP 4.
 pub trait UsbBackend {
     type Handle;
@@ -299,7 +348,7 @@ pub fn open_pop4<B: UsbBackend>(backend: &B, serial: Option<&str>) -> io::Result
             continue;
         }
 
-        // Gate 2: corroborating check on read-only XU selector 6 firmware BEFORE HID.
+        // Gate 2: read-only XU selector 6 conflict check BEFORE HID.
         let (xu, firmware) = match backend.open_xu_and_read_firmware(&activated) {
             Ok(v) => v,
             Err(e) => {
@@ -319,8 +368,11 @@ pub fn open_pop4<B: UsbBackend>(backend: &B, serial: Option<&str>) -> io::Result
             }
             continue;
         }
+        if let Some(msg) = unseen_firmware_major_log(&firmware) {
+            log::info!("{msg}");
+        }
 
-        // Only now — after BOTH Y16 sizes and XU 6 firmware confirm POP 4 — open HID.
+        // Only now — after Y16 sizes and the read-only XU 6 conflict check pass — open HID.
         let (hid, hid_error) = backend.open_hid(composite_id.as_deref(), sole_device);
         return Ok(OpenedPop4 {
             depth_link,
@@ -432,18 +484,42 @@ mod tests {
     }
 
     #[test]
-    fn firmware_corroboration_rejects_conflicting_or_unreadable_firmware() {
+    fn firmware_gate_refuses_known_non_pop4_majors_and_allows_future_or_unreadable_firmware() {
+        // Known non-POP 4 firmware major (MetroX v2.x) conflicts with POP 4 sizes -> NotPop4.
         assert_eq!(classify(&POP4_V5399_SIZES, Some(METROX_FW)), UsbIdentity::NotPop4);
         assert_eq!(classify(&POP4_V5399_SIZES, Some("v2.0.0")), UsbIdentity::NotPop4);
-        assert_eq!(classify(&POP4_V5399_SIZES, Some("v3.1.2|v100.0")), UsbIdentity::NotPop4);
-        assert_eq!(classify(&POP4_V5399_SIZES, Some("v50.1.0")), UsbIdentity::NotPop4);
-        assert_eq!(classify(&POP4_V5399_SIZES, Some("v5.")), UsbIdentity::NotPop4);
-        assert_eq!(classify(&POP4_V5399_SIZES, Some("not-a-version")), UsbIdentity::NotPop4);
-        // Unreadable / empty firmware when corroboration was requested fails closed (Unknown, not Pop4).
-        assert_eq!(classify(&POP4_V5399_SIZES, Some("")), UsbIdentity::Unknown);
-        assert_eq!(classify(&POP4_V5399_SIZES, Some("   ")), UsbIdentity::Unknown);
-        assert_eq!(classify(&POP4_V5399_SIZES, Some("|v102.0.4.0930")), UsbIdentity::Unknown);
-        assert!(!classify(&POP4_V5399_SIZES, Some("")).is_pop4());
+        assert_eq!(classify(&POP4_V5399_SIZES, Some("V2.9.1|v101.0")), UsbIdentity::NotPop4);
+
+        // Future / unseen majors, empty, or unreadable firmware do not lock out a POP 4 whose Y16
+        // sizes match.
+        for allowed_fw in [
+            "v6.1.0.20270101|v103.0.0.0101",
+            "v6.0",
+            "v3.1.2|v100.0",
+            "v20.1.0",
+            "v50.1.0",
+            "v2.",
+            "not-a-version",
+            "",
+            "   ",
+            "|v102.0.4.0930",
+        ] {
+            assert_eq!(classify(&POP4_V5399_SIZES, Some(allowed_fw)), UsbIdentity::Pop4, "fw={allowed_fw:?}");
+        }
+
+        // Info-log message for unseen firmware majors (not v5, not in NON_POP4_FIRMWARE_MAJORS).
+        assert_eq!(
+            unseen_firmware_major_log("v6.1.0.20270101|v103.0.0.0101").as_deref(),
+            Some("POP 4 frame sizes with firmware major v6, not seen before; continuing")
+        );
+        assert_eq!(
+            unseen_firmware_major_log("v20.1.0").as_deref(),
+            Some("POP 4 frame sizes with firmware major v20, not seen before; continuing")
+        );
+        assert_eq!(unseen_firmware_major_log(POP4_FW), None);
+        assert_eq!(unseen_firmware_major_log(METROX_FW), None);
+        assert_eq!(unseen_firmware_major_log(""), None);
+        assert_eq!(unseen_firmware_major_log("not-a-version"), None);
     }
 
     #[test]
@@ -657,8 +733,8 @@ mod tests {
     }
 
     #[test]
-    fn open_refuses_conflicting_or_unreadable_firmware_before_opening_hid() {
-        for bad_fw in [METROX_FW, "", "v3.0.0"] {
+    fn open_refuses_known_non_pop4_firmware_before_opening_hid() {
+        for bad_fw in [METROX_FW, "v2.0.0"] {
             let cam = FakeCamera {
                 firmware: Ok(bad_fw.to_string()),
                 ..FakeCamera::pop4(r"\\?\usb#vid_2207&pid_110c&mi_00#a", Some("D00000000B0S00E1B"))
@@ -676,6 +752,33 @@ mod tests {
             assert_eq!(cam.xu.xu_writes(), 0, "no XU writes on conflicting firmware");
             assert_eq!(cam.xu.shell_blocks(), 0, "no XU shell writes on conflicting firmware");
             assert_eq!(cam.xu.hid_reports(), 0, "no HID writes on conflicting firmware");
+        }
+    }
+
+    #[test]
+    fn open_accepts_pop4_with_future_empty_or_unreadable_firmware() {
+        for fw in ["v6.1.0.20270101|v103.0.0.0101", "", "not-a-version"] {
+            let pop4 = FakeCamera {
+                firmware: Ok(fw.to_string()),
+                ..FakeCamera::pop4(r"\\?\usb#vid_2207&pid_110c&mi_00#a", Some("D00000000B0S00E1B"))
+            };
+            let backend = FakeBackend::new(vec![pop4.clone()]);
+
+            let opened = open_pop4(&backend, None).unwrap_or_else(|e| panic!("fw={fw:?} must be accepted: {e}"));
+            assert_eq!(opened.firmware, fw);
+            assert!(opened.hid.is_some());
+            assert_eq!(
+                backend.calls(),
+                vec![
+                    Call::Activate(pop4.depth_link.clone()),
+                    Call::OpenXuReadFw(pop4.depth_link.clone()),
+                    Call::OpenHid { composite: pop4.composite_id.clone(), sole_device: true },
+                ],
+                "order must still be: MF Y16 -> read-only XU 6 -> HID (fw={fw:?})"
+            );
+            assert_eq!(pop4.xu.xu_writes(), 0);
+            assert_eq!(pop4.xu.shell_blocks(), 0);
+            assert_eq!(pop4.xu.hid_reports(), 0);
         }
     }
 

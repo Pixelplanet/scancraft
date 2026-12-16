@@ -46,11 +46,13 @@ A load average around 10 is normal for it.
 **USB identity guard (`2207:110C` is shared):** Other Revopoint cameras (confirmed for the MetroX)
 share USB VID/PID `2207:110C`, `MI_00`, the UVC extension-unit GUID and HID `MI_04`, but do not
 run this POP 4 shell / `zx_cmd.cgi` / `rk_preisp` stack. Before opening HID, writing any XU
-selector or sending any shell / register command over USB, the driver (`usb::identify`) verifies
+selector or sending any shell / register command over USB, the driver (`usb::identify`) decides by
 the `MI_00` native `Y16 ` frame sizes (`640x512`, `640x1024`, `640x2560`, `1920x512`, optionally
-`2560x1024`; MetroX offers `800x600` / `1600x1200`) and corroborates read-only XU selector 6
-(`v5.x` vs MetroX `v2.x`). Unknown or conflicting evidence is refused; see
-`docs/architecture/usb-transport.md` §1.
+`2560x1024`; MetroX offers `800x600` / `1600x1200`) and checks read-only XU selector 6 against
+known non-POP 4 firmware majors (`NON_POP4_FIRMWARE_MAJORS`, currently `v2.x` for MetroX). Missing,
+incomplete, foreign or mixed Y16 sizes and known non-POP 4 firmware majors are refused; POP 4 Y16
+sizes with future/unseen majors (e.g. `v6.x`, logged once at `info`), empty or unreadable selector
+6 continue as POP 4. See `docs/architecture/usb-transport.md` §1.
 
 ## 2. The DSP log
 

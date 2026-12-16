@@ -107,11 +107,15 @@ all of them. Sending POP 4 shell commands, file-channel writes or `rk_preisp` re
 another camera can wedge or damage it.
 
 `src/usb/identify.rs` (`classify`, `list_pop4`, `open_pop4`) therefore gates every USB path:
-- **Primary signal:** `MI_00` native `Y16 ` frame sizes (`MF_MT_FRAME_SIZE`). The POP 4 offers
+- **Deciding signal:** `MI_00` native `Y16 ` frame sizes (`MF_MT_FRAME_SIZE`). The POP 4 offers
   `640x512`, `640x1024`, `640x2560`, `1920x512` (and `2560x1024` on firmware `v5.3.99`); the MetroX
-  offers `800x600`, `1600x1200`, etc. (disjoint sets).
-- **Corroborating signal:** read-only XU selector 6 firmware string (`v5.x` on POP 4 vs `v2.x` on
-  MetroX). Unknown or conflicting evidence is always treated as **not a POP 4**.
+  offers `800x600`, `1600x1200`, etc. (disjoint sets). Empty, incomplete, mixed or foreign Y16
+  sizes are never POP 4, regardless of firmware.
+- **Conflict guard (read-only XU selector 6):** queried only during `open()`. If the firmware major
+  belongs to a known non-POP 4 `2207:110C` product (`NON_POP4_FIRMWARE_MAJORS`, currently `v2.x`
+  for MetroX), `classify` refuses as `NotPop4` before HID is opened. POP 4 Y16 sizes with `v5.x`,
+  a future/unseen major (e.g. `v6.x`, logged once at `info`), empty or unreadable selector 6
+  continue as `Pop4`, so a future POP 4 firmware update never locks out USB.
 - `list()` runs only read-only Media Foundation enumeration (no HID, no XU, no shell) and omits
   non-POP 4 `2207:110C` cameras with one `info` log line so other drivers can claim them.
 - `open()` re-checks Y16 sizes first (before touching XU or HID) and then read-only XU selector 6
