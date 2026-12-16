@@ -22,13 +22,15 @@ struct State {
     read_error: bool,
     /// Blocks written to the shell selector (7).
     shell_blocks: usize,
+    /// Total `XuChannel::set` calls across every selector (1, 7, etc.).
+    xu_writes: usize,
     /// Commands that came as HID `TRANS_CMD` reports ([`FakeHid`]).
     hid_reports: usize,
 }
 
 impl FakeXu {
     pub(crate) fn new() -> Self {
-        Self { state: Arc::new(Mutex::new(State { fs: HashMap::new(), answers: HashMap::new(), open: None, read_error: false, shell_blocks: 0, hid_reports: 0 })) }
+        Self { state: Arc::new(Mutex::new(State { fs: HashMap::new(), answers: HashMap::new(), open: None, read_error: false, shell_blocks: 0, xu_writes: 0, hid_reports: 0 })) }
     }
 
     pub(crate) fn set_answer(&self, query: &str, answer: &str) {
@@ -50,6 +52,11 @@ impl FakeXu {
     /// How many blocks were written to the shell selector so far.
     pub(crate) fn shell_blocks(&self) -> usize {
         self.state.lock().unwrap().shell_blocks
+    }
+
+    /// How many `XuChannel::set` calls (any selector) occurred so far.
+    pub(crate) fn xu_writes(&self) -> usize {
+        self.state.lock().unwrap().xu_writes
     }
 
     /// How many commands came as HID reports so far.
@@ -91,6 +98,7 @@ impl XuChannel for FakeXu {
 
     fn set(&self, selector: u32, data: &[u8]) -> io::Result<()> {
         let mut st = self.state.lock().unwrap();
+        st.xu_writes += 1;
         match selector {
             7 => {
                 st.shell_blocks += 1;
