@@ -21,11 +21,15 @@ scancraft_check_licenses() {
         echo 'cargo-deny 0.18.4 is required; install it with: cargo install cargo-deny --locked --version 0.18.4' >&2
         return 1
     fi
-    local manifest
-    for manifest in apps/scancraft/Cargo.toml crates/scancraft-driver-revopoint/Cargo.toml \
-        crates/scancraft-align/Cargo.toml crates/scancraft-mesh/Cargo.toml; do
-        cargo deny --manifest-path "$manifest" check licenses --exclude-dev
-    done
+    local manifest repo
+    repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+    (
+        cd "$repo"
+        for manifest in apps/scancraft/Cargo.toml crates/scancraft-driver-revopoint/Cargo.toml \
+            crates/scancraft-align/Cargo.toml crates/scancraft-mesh/Cargo.toml; do
+            cargo deny --manifest-path "$manifest" check licenses --exclude-dev
+        done
+    )
 }
 
 scancraft_generate_notices() {

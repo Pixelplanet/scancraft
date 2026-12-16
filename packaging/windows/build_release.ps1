@@ -112,10 +112,10 @@ try {
         foreach ($manifest in $manifests) {
             $packageName = [IO.Path]::GetFileName((Split-Path (Join-Path $repo $manifest) -Parent))
             $fragment = Join-Path $tempNotices ($packageName + '.html')
-            cargo about generate --manifest-path $manifest --locked --fail about.hbs -o $fragment
+            cargo about generate --manifest-path $manifest --target x86_64-pc-windows-msvc --locked --fail about.hbs -o $fragment
             if ($LASTEXITCODE -ne 0) { throw "cargo about licence generation failed for $manifest" }
             $html += "<h2>$manifest</h2>"
-            $html += Get-Content $fragment -Raw
+            $html += Get-Content $fragment -Raw -Encoding UTF8
         }
     } finally { Pop-Location }
     $html += '</body></html>'
@@ -125,10 +125,19 @@ $licenses = Join-Path $stage 'licenses'
 New-Item -ItemType Directory -Force $licenses | Out-Null
 Copy-Item (Join-Path $repo 'crates/scancraft-ui/assets/fonts/OFL-IBMPlexSans.txt'),
     (Join-Path $repo 'crates/scancraft-ui/assets/fonts/OFL-IBMPlexMono.txt') $licenses
-$epaint = Get-ChildItem (Join-Path $env:USERPROFILE '.cargo/registry/src/*/epaint_default_fonts-0.36.2/fonts') -ErrorAction SilentlyContinue | Select-Object -First 1
-if (-not $epaint) { throw 'epaint_default_fonts 0.36.2 source missing; run cargo fetch first' }
-Copy-Item (Join-Path $epaint.FullName 'OFL.txt'), (Join-Path $epaint.FullName 'UFL.txt'),
-    (Join-Path $epaint.FullName 'Hack-Regular.txt'), (Join-Path $epaint.FullName 'emoji-icon-font-mit-license.txt') $licenses
+Push-Location $repo
+try {
+    $metadata = cargo metadata --format-version 1 --locked --manifest-path apps/scancraft/Cargo.toml | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed while locating bundled font licences' }
+} finally { Pop-Location }
+$epaintPackage = $metadata.packages | Where-Object { $_.name -eq 'epaint_default_fonts' -and $_.version -eq '0.36.2' } | Select-Object -First 1
+if (-not $epaintPackage) { throw 'epaint_default_fonts 0.36.2 source missing; run cargo fetch first' }
+$epaintFonts = Join-Path (Split-Path $epaintPackage.manifest_path -Parent) 'fonts'
+foreach ($fontLicense in 'OFL.txt', 'UFL.txt', 'Hack-Regular.txt', 'emoji-icon-font-mit-license.txt') {
+    $fontLicensePath = Join-Path $epaintFonts $fontLicense
+    if (-not (Test-Path $fontLicensePath)) { throw "Bundled font licence missing: $fontLicensePath" }
+    Copy-Item $fontLicensePath $licenses
+}
 ((Get-Content (Join-Path $here 'README.txt') -Raw).Replace('@VERSION@', $version).Replace('@DATE@', $date) -replace "`r?`n", "`r`n") |
     Set-Content (Join-Path $stage 'README.txt') -Encoding utf8
 Set-Content (Join-Path $stage 'VERSION.txt') "$version`n$date" -Encoding ascii

@@ -1,19 +1,24 @@
 # Release 0.4.0 licence packaging and checks
 
-This change generates third-party licence notices during release staging, includes the licence files for embedded fonts, and checks licences before release builds. The notice roots are the `scancraft` app and the packages that provide `mode_check`, `live_scan`, `stream_probe`, `merge_ply`, and the optional `solid_ply` tool. Other workspace crates, including `scancraft-splat`, are not graph roots. `cargo-deny --exclude-dev` prevents tests and unrelated dev dependencies from affecting executable-package checks. The allow-list rejects copyleft or unknown licences; `self_cell` is explicitly selected under Apache-2.0.
-
-Windows release output is MSVC-only because the release does not package MinGW runtime notices. The optional AI models and runtime remain opt-in downloads and are described in `apps/scancraft/ATTRIBUTION.md`.
+Release staging now generates `THIRD-PARTY-LICENSES.html` per shipped executable package and places embedded font notices in `licenses/`. The graph roots are the app plus the packages for `mode_check`, `live_scan`, `stream_probe`, `merge_ply`, and `solid_ply`. `scancraft-splat` is not a root and does not affect the checks. `cargo-deny --exclude-dev` skips dev-only dependencies. `self_cell` is explicitly used under Apache-2.0; GPL, LGPL, AGPL, and unlisted licences are denied. Public Windows releases require MSVC because GNU runtime notices are not staged.
 
 ## Verification
 
-- `cargo deny check licenses` is run separately for each shipped executable package; initial checks passed with cargo-deny 0.18.4.
-- `cargo about` 0.6.6 generates a combined HTML notice file from per-package dependency graphs. Direct requests to `clearlydefined.io` were blocked in this sandbox; cargo-about reports that warning and uses packaged local licence metadata. Generation is strict (`--fail`).
-- Linux and Windows cross-release builds are running in external `/tmp` output and target directories. Package contents and representative crate coverage will be recorded here when they finish.
+- `cargo deny` 0.18.4 returned `licenses ok` for the app and each shipped tool package. It reports an unmatched `self_cell` exception for three tool package roots where `self_cell` is absent; the app root uses the exception and passes. `cargo-about` is pinned to 0.6.6 and runs with `--fail`.
+- `build_linux_tarball.sh` completed. The archive includes the app, `ATTRIBUTION.md`, `LICENSE-MIT`, `LICENSE-APACHE`, generated notices, desktop files, and `licenses/` with IBM Plex Sans/Mono, OFL, UFL, Hack, and emoji-icon-font texts. Linux notices cover `zstd-sys`, `ring`, `webpki-roots`, `tiny-skia`, and `foldhash`.
+- `build_windows.sh` completed for `x86_64-pc-windows-msvc` with SDK 10.0.26100 and CRT 14.44.17.14. Both the zip and Inno Setup installer were produced. PE checks passed, including the static CRT, GUI subsystem, icons, and embedded commit hash. The Windows notices cover `zstd-sys`, `ring`, `webpki-roots`, `tiny-skia`, `foldhash`, and `clipboard-win`; all six font licence files are present in the zip and installer staging tree.
+- Checked the published `scancraft-ai-sam21-tiny-512-mem2-fp16.tar.gz` archive from `/tmp`: its SHA-256 matches the pinned manifest and it contains `LICENSE` and `NOTICE`. The archive was removed after inspection.
+- Cargo-about requests to `clearlydefined.io` failed in this sandbox and produced warnings; strict generation still succeeded using local crate licence metadata.
 
-Linux package check: `build_linux_tarball.sh` completed successfully. The tarball contains `ATTRIBUTION.md`, `LICENSE-MIT`, `LICENSE-APACHE`, `THIRD-PARTY-LICENSES.html`, `licenses/` with IBM Plex Sans/Mono, OFL, UFL, Hack, and emoji-icon-font licence texts, plus the app and desktop integration files. Its generated notices contain `zstd-sys`, `ring`, `webpki-roots`, `tiny-skia`, and `foldhash`. `clipboard-win` is Windows-only and is expected in the Windows target notice file, not the Linux tarball.
+The binaries and output packages are under `/tmp/scancraft-target-*` and `/tmp/scancraft-release-*`, not in the repository. No program behavior changed.
 
-The Windows MSVC cross-build is in progress. Push currently fails because GitHub refuses workflow-file updates with the available token (`workflow` scope is missing); no PR was opened.
+## Push status
 
-AI model archive audit: downloaded the published `scancraft-ai-sam21-tiny-512-mem2-fp16.tar.gz` to `/tmp`, verified SHA-256 `a44af851d4386ad1e66db64c10209583f09e571358eeae4e849f350d0a91aec3` against the pinned manifest, and confirmed the archive contains both `LICENSE` and `NOTICE`. The temporary archive was removed.
+The release implementation and CI check are committed on `agent/j-20261216-153633-56cd`; no PR was opened.
 
-Windows MSVC app and all five shipped tool executables compiled successfully with the pinned SDK 10.0.26100 / CRT 14.44.17.14. The generated `THIRD-PARTY-LICENSES.html` in the Windows zip contains every requested representative crate: `zstd-sys`, `ring`, `webpki-roots`, `tiny-skia`, `foldhash`, and `clipboard-win`. All six IBM Plex / epaint font licence files are also present. The first PE check compared the binary's embedded Git commit with a commit amended after compilation, so I am rebuilding from the final commit before the final package verification. The zip is staged; Inno Setup packaging remains to be rerun after that rebuild.
+## Review
+
+- The Windows workflow in the tree installs pinned `cargo-about` and `cargo-deny` and runs the licence checks before tests. This review claim was stale; the workflow change is present.
+- Fixed the Windows release script to read the epaint font licence files from the locked package source reported by `cargo metadata`, use Windows-target dependency notices, and decode generated HTML as UTF-8.
+- Fixed `scancraft_check_licenses` so its manifest paths resolve from the repository regardless of the caller's working directory.
+- Verification: Windows PowerShell is unavailable in this sandbox, so the Windows script edits were reviewed statically. `scancraft_check_licenses` passed from `/tmp` for all four release roots. `cargo about generate` completed for the app's `x86_64-pc-windows-msvc` target with `--fail`; ClearlyDefined requests were unavailable, so local licence metadata was used.
