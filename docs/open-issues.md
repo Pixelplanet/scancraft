@@ -942,7 +942,7 @@ Status 2026-12-03 after [UI round](reports/2026-12-01-ui-round.md),
     rework. Related: false marker-map entries on the part in the same scan (diagnosis running
     2026-12-15).
 
-### 3.6 False marker-map entries from laser lines on the part (user scan 2026-12-15) - open
+### 3.6 False marker-map entries from laser lines on the part (user scan 2026-12-15) - detector fix implemented, local recording check pending
 
 Cross Lines + Marker, Dark preset, a sprayed thin metal shell with **no markers on the part** (all
 on blocks around it). The bottom passes' maps still held 26 / 13 entries on the part (the top
@@ -961,13 +961,47 @@ branch `agent/marker-diag`, not pushed):
   along the surface (part surface accuracy unchanged); the other pass 5 frames. Not the cause of
   that pass's lost frames (few real markers in view) and not the cause of the project's
   alignment failure (thin wall, open-issues 4.14 / thin-wall report).
-- **Fix candidates (measured on 9 recordings):** promote a newcomer only when both Cross Lines
-  line families saw it (26 -> 5 and 13 -> 3, no real marker lost, but delays real markers when
-  the tracker sees one family for many frames, up to 329 frames on one recording, and misses
-  laser arcs seen by both families); better a detector rule against short line pieces on relief
-  (rim, glue and arcs together) plus a brightness/size check per preset; Make Solid must not
-  flatten glue mistaken for a marker site. The grey "seen" circles in the camera view (3.5) are
-  largely these blobs.
+- **Fix implemented (2026-12-16, [report](reports/2026-12-16-marker-line-pieces.md), first build
+  `agent/j-20261216-145835-7bbc`, review round `agent/j-20261216-161942-bc6a`):** rules in the
+  marker detector (`crates/scancraft-markers/src/detect.rs`), **on only for Cross Lines + Dark**
+  (`MarkerTrackerConfig::cross_lines_dark()`, where they were diagnosed). General / Reflective /
+  Outdoor / Single Line / Parallel Lines and every rectified mode detect exactly as before (pinned
+  by `tests/line_pieces_off_pinned.rs` against the detector of commit `99cef95`).
+  - **Line-piece continuation rule (A):** a candidate whose bright region continues outward as a
+    narrow laser ridge (or lies on a found line) is rejected unless it is `on_line_peak_margin`
+    (45) above that line, or saturated and wide.
+  - **Image line level rule (B):** peak >= `min(line level + line_peak_margin (50), line_peak_ceiling (150))`.
+  - **Round-with-dark-ring rescue (never rejects):** a candidate the rules above reject is kept
+    when it is round (minor/major >= 0.7), has a dark ring all round and is >= 1.3x the local line
+    level. All margins are `DetectorConfig` / `MarkerTrackerConfig::raw_*` fields; the numbers are
+    the owner's to tune (below).
+  - **Versioned:** optional pass field `marker_line_pieces` (new Cross Lines + Dark passes have it;
+    older passes do not and continue, rebuild and replay with the old detector), per session in
+    `capture.json` (`settings.marker_line_pieces`: enabled, every parameter, the environment value).
+    `--replay-pass` uses the session's own setting.
+  - **A/B switch `SCANCRAFT_MARKER_LINE_PIECES`** (read once per process): `keep` = rules off for
+    everything, `on` = rules on for Cross Lines + Dark passes captured without them (old
+    recordings), unset = the pass's own setting.
+  - Synthetic tests: rim steps, glue-lump segments and curved arcs rejected; real stickers (3-6 mm,
+    162-255, crossed, at the edge, 60/75 degrees) kept at the same centre; small (1.5-2 mm), blurred
+    and dim (120-165) stickers with soft halos next to lines of 85-160, crossed and not
+    (`small_dim_round_stickers_are_kept_next_to_lines_crossed_or_not`). Limits and numbers in the
+    report (a sticker under ~1.3x the lines cannot be told from a line piece; 1.5-2 mm stickers
+    with a line through them are weak in the old detector too).
+- **To check locally by the owner on the 9 private recordings:** run
+  `cargo run --release -p scancraft --example marker_line_pieces_replay -- <pass dir> --csv out.csv`
+  (per frame: the line level, accepted markers with peak / size / roundness / ring, candidates each
+  rule rejected, round-rule rescues and the old detections the new rules lost) and
+  `marker_map_replay` for the map entries.
+  - The false map entries `26 / 13` and wrong-pose frames `~97 / 5` should drop; check the flat
+    lighter patch.
+  - **No real marker lost or delayed**: look at the `LOST` lines and at the lowest accepted peaks;
+    take the margins from the measured line levels (the summary prints their distribution) and tune
+    with `--line-margin`, `--ceiling`, `--on-line-margin`, `--round-ratio`, `--roundness`, `--ring`.
+  - Whether the General / Single Line recordings need rules of their own (none now) is open until
+    a measured General recording exists.
+  - Still open: Make Solid must not flatten real glue geometry if any non-line patch still enters
+    a map; grey detected-only preview circles (§3.5).
 
 ## 4. Planned for later
 

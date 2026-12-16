@@ -56,8 +56,9 @@ fn main() {
     // (a) the old rule (a marker joins the map on its first sighting), (b) the current default
     // or SIGHTINGS from the environment.
     let sightings: u32 = std::env::var("SIGHTINGS").ok().and_then(|s| s.parse().ok()).unwrap_or(scancraft_markers::NEW_MARKER_SIGHTINGS);
-    let mut a = scancraft_markers::MarkerTracker::new(scancraft_markers::MarkerTrackerConfig { new_marker_sightings: 1, ..Default::default() });
-    let mut b = scancraft_markers::MarkerTracker::new(scancraft_markers::MarkerTrackerConfig { new_marker_sightings: sightings, ..Default::default() });
+    let base = scancraft_pipeline::marker_config(config.light, config.object, scancraft_pipeline::marker_line_pieces_effective(&config, scancraft_pipeline::marker_line_pieces_recorded(&rec["captures"][0]["settings"])));
+    let mut a = scancraft_markers::MarkerTracker::new(scancraft_markers::MarkerTrackerConfig { new_marker_sightings: 1, ..base.clone() });
+    let mut b = scancraft_markers::MarkerTracker::new(scancraft_markers::MarkerTrackerConfig { new_marker_sightings: sightings, ..base });
     let mut b_pose = Transform::default();
     let (mut plane0, mut seen, mut shown): (Option<(Vec3, f32)>, usize, usize) = (None, 0, 0);
     let (mut idx, mut fixed_a, mut fixed_b, mut prior_a) = (0usize, 0usize, 0usize, 0usize);

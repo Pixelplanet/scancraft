@@ -60,10 +60,7 @@ fn main() {
     let files: Vec<(String, Vec<u8>)> = names.iter().filter_map(|n| std::fs::read(pass.join("calibration").join(n)).ok().map(|b| (n.clone(), b))).collect();
     let config: scancraft_driver::ScanConfig = serde_json::from_value(rec["scan_config"].clone()).unwrap();
     let cal = Arc::new(scancraft_driver_revopoint::offline::calibration_from_files(&files).unwrap());
-    let mut mc = match config.light {
-        scancraft_driver::LightSource::SingleLine => scancraft_markers::MarkerTrackerConfig::single_line(),
-        _ => scancraft_markers::MarkerTrackerConfig::default(),
-    };
+    let mut mc = scancraft_pipeline::marker_config(config.light, config.object, scancraft_pipeline::marker_line_pieces_effective(&config, scancraft_pipeline::marker_line_pieces_recorded(&rec["captures"][0]["settings"])));
     mc.record_observations = true;
     let mut tracker = scancraft_markers::MarkerTracker::new(mc);
     let mut last = scancraft_core::Transform::default();

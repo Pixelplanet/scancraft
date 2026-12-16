@@ -299,6 +299,14 @@ pub(crate) fn session_spans(record: &scancraft_io::capture::CaptureRecord, pass_
     main.into_iter().zip(rgb).collect()
 }
 
+/// Whether a recorded session ran the marker detector's line-piece rules: its session settings say
+/// (`marker_line_pieces.enabled`, `scancraft_pipeline::marker_line_pieces_record`); a session
+/// recorded before the rules has no key and replays without them, so its recorded poses are
+/// reproduced. The pipeline then applies `SCANCRAFT_MARKER_LINE_PIECES` over this.
+pub(crate) fn session_line_pieces(segment: Option<&scancraft_io::capture::CaptureSegment>) -> bool {
+    segment.is_some_and(|s| scancraft_pipeline::marker_line_pieces_recorded(&s.settings))
+}
+
 /// Where a replayed session's laser planes come from: the ones the live session started with
 /// (kept with the pass's calibration files), else calibrated online like the live run did. Never
 /// the plane cache of the computer replaying, which may hold other planes or none.
@@ -461,6 +469,9 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
             global_markers,
             marker_seed,
             transport: device.as_ref().map(|d| d.active_transport.clone()),
+            // The session's own setting (the rules it ran with); a record from before the rules
+            // has none and replays without them. SCANCRAFT_MARKER_LINE_PIECES overrides it.
+            marker_line_pieces: session_line_pieces(s),
             ..Default::default()
         };
         if let Some(tune) = tuning.pipeline {
@@ -1036,6 +1047,26 @@ mod tests {
         assert_eq!(session_spans(&old, &dir)[0].0, Some((dir.join("raw.bin"), 0, 1000)));
         assert_eq!(session_spans(&old, &dir)[1].0, None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_session_replays_with_the_line_piece_rules_it_ran_with_and_an_old_one_without() {
+        use scancraft_driver::{LightSource, ObjectType, ScanConfig, TrackingMode};
+        use scancraft_io::capture::CaptureSegment;
+        let dark = ScanConfig { light: LightSource::CrossLines, object: ObjectType::Dark, tracking: TrackingMode::Marker, ..ScanConfig::default() };
+        // Written by a session that ran with the rules, with them off, and by an older build.
+        let record = |requested: bool| CaptureSegment { settings: serde_json::json!({ "min_mm": 150.0, "marker_line_pieces": scancraft_pipeline::marker_line_pieces_record(&dark, requested) }), ..Default::default() };
+        let old = CaptureSegment { settings: serde_json::json!({ "min_mm": 150.0, "max_mm": 450.0 }), ..Default::default() };
+        if scancraft_markers::line_pieces_env() == scancraft_markers::LinePiecesEnv::Unset {
+            assert!(session_line_pieces(Some(&record(true))));
+            assert!(!session_line_pieces(Some(&record(false))));
+        }
+        assert!(!session_line_pieces(Some(&old)), "no key: captured before the rules");
+        assert!(!session_line_pieces(None));
+        // What the replay then runs: the old pass gets the detector of before the rules.
+        let tracker = |segment: &CaptureSegment| scancraft_pipeline::marker_config(dark.light, dark.object, session_line_pieces(Some(segment)));
+        assert_eq!(tracker(&old), scancraft_markers::MarkerTrackerConfig::cross_lines_dark().without_line_pieces());
+        assert!(!tracker(&old).line_pieces_on());
     }
 
     #[test]

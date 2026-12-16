@@ -51,6 +51,87 @@ pub struct DetectorConfig {
     /// markers need it (`MarkerTrackerConfig::single_line`).
     #[serde(default)]
     pub smooth_px: usize,
+    /// Reject short laser-line pieces (only active when `suppress_lines_px > 0` and
+    /// `SCANCRAFT_MARKER_LINE_PIECES` is not `keep`): drops candidates whose bright region
+    /// continues outward as a narrow laser line on one or both sides, or that lie on a line found
+    /// by [`remove_thin_lines`], unless the candidate is brighter than that line by
+    /// [`on_line_peak_margin`](Self::on_line_peak_margin) (or saturated and clearly wider than a
+    /// single crossing line). Catches widened pieces on rim steps, curved laser arcs and line
+    /// crossings below `CROSSING_MIN_PEAK`.
+    #[serde(default)]
+    pub reject_line_pieces: bool,
+    /// Grey levels by which a candidate attached to a laser line must exceed that line's local
+    /// brightness to be kept as a real marker crossed by a line (when
+    /// [`reject_line_pieces`](Self::reject_line_pieces) is true).
+    #[serde(default)]
+    pub on_line_peak_margin: f32,
+    /// Minimum grey-level margin by which a candidate's peak must exceed the laser line level
+    /// measured in the same image (`0.0` = off; only active when `suppress_lines_px > 0` and
+    /// `SCANCRAFT_MARKER_LINE_PIECES` is not `keep`). Rejects disconnected laser-lit blobs such as
+    /// offset segments on glue lumps and standalone curved arcs when real stickers are brighter
+    /// than the diffuse laser lines (e.g. Cross Lines + Dark: stickers 162–255 vs rim/lump pieces
+    /// 56–111). Capped by [`line_peak_ceiling`](Self::line_peak_ceiling).
+    #[serde(default)]
+    pub line_peak_margin: f32,
+    /// Upper cap on the image-wide peak requirement `(laser_line_level + line_peak_margin).min(cap)`
+    /// (`0.0` = uncapped). Keeps real stickers when bright reflections push the image's laser line
+    /// level towards saturation.
+    #[serde(default)]
+    pub line_peak_ceiling: f32,
+    /// Keep a round candidate with a dark ring all round that is at least this many times the
+    /// local laser line level (largest of the continuing line arms' peak, the lines under the
+    /// candidate and the image's line level, all measured in the original; the candidate's peak is
+    /// the larger of its own and the brightest line-filled pixel inside it, see `rule_peak`), whatever the other line-piece rules say (`0.0` = off; only active
+    /// with the other rules). The rules above are blind to shape and take a dim or small sticker
+    /// for a line piece when its peak is under `line level + margin`; a round blob well above the
+    /// lines is not a piece of a line. 1.3 is the number the owner's brief gave, not one measured
+    /// against line levels (the diagnosis gives false pieces of 56-111 and stickers of 162-255,
+    /// not the lines beside them); the owner tunes it on private recordings with
+    /// `examples/marker_line_pieces_replay`.
+    #[serde(default)]
+    pub round_keep_ratio: f32,
+    /// Smallest minor/major semi-axis ratio of a candidate kept by
+    /// [`round_keep_ratio`](Self::round_keep_ratio). A widened line piece is stretched along its
+    /// line (rim steps 1.5 x 1.1 mm = 0.73 in the synthetic sets); a sticker seen at less than
+    /// ~45 degrees is rounder than this. More oblique stickers are not rescued by this rule (they
+    /// go through the ordinary rules).
+    #[serde(default = "default_round_keep_min_roundness")]
+    pub round_keep_min_roundness: f32,
+    /// A sample on the ring round a [`round_keep_ratio`](Self::round_keep_ratio) candidate
+    /// counts as dark when it is under `background + level * contrast` of the candidate (the
+    /// region's own threshold is 0.5). Samples sit 2.5 px (+ half the blur) outside the moment
+    /// ellipse, 72 round it; one bright sample fails the ring (another blob, a line piece
+    /// continuing); samples outside the image are skipped (at least 3/4 must be inside).
+    #[serde(default = "default_round_keep_ring_level")]
+    pub round_keep_ring_level: f32,
+    /// Peak above which a sticker crossed by a bright laser line cannot exceed that line by
+    /// [`on_line_peak_margin`](Self::on_line_peak_margin) (both clip near 255): such a candidate
+    /// with at most two arms is still kept when wide enough
+    /// ([`saturated_width_ratio`](Self::saturated_width_ratio)). 220: the image sensor's clip is 255
+    /// and a line of 220+ is saturated across its middle.
+    #[serde(default = "default_saturated_min_peak")]
+    pub saturated_min_peak: f32,
+    /// Smallest ratio of a saturated crossed candidate's minor diameter to the crossing line's
+    /// width to count as a sticker and not a widened line piece (1.9: a sticker is about twice a
+    /// line's 3-5 px FWHM across).
+    #[serde(default = "default_saturated_width_ratio")]
+    pub saturated_width_ratio: f32,
+}
+
+fn default_round_keep_min_roundness() -> f32 {
+    0.7
+}
+
+fn default_round_keep_ring_level() -> f32 {
+    0.4
+}
+
+fn default_saturated_min_peak() -> f32 {
+    220.0
+}
+
+fn default_saturated_width_ratio() -> f32 {
+    1.9
 }
 
 impl Default for DetectorConfig {
@@ -68,8 +149,126 @@ impl Default for DetectorConfig {
             max_bright_ring: 0.04,
             suppress_lines_px: 0,
             smooth_px: 0,
+            reject_line_pieces: false,
+            on_line_peak_margin: 0.0,
+            line_peak_margin: 0.0,
+            line_peak_ceiling: 0.0,
+            round_keep_ratio: 0.0,
+            round_keep_min_roundness: default_round_keep_min_roundness(),
+            round_keep_ring_level: default_round_keep_ring_level(),
+            saturated_min_peak: default_saturated_min_peak(),
+            saturated_width_ratio: default_saturated_width_ratio(),
         }
     }
+}
+
+/// Environment variable for A/B checks of the short laser-line-piece rules on recorded passes
+/// (read once per process): `keep` turns the rules off wherever they would run (also for passes
+/// captured with them), `on` turns them on for passes captured without them (old recordings; a
+/// pass's own setting decides otherwise, see `scancraft_pipeline::marker_line_pieces_effective`).
+pub const LINE_PIECES_ENV: &str = "SCANCRAFT_MARKER_LINE_PIECES";
+
+/// What `SCANCRAFT_MARKER_LINE_PIECES` asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinePiecesEnv {
+    /// Not set (or an unknown value): the pass's own setting decides.
+    Unset,
+    /// `keep`: the rules are off.
+    Keep,
+    /// `on`: the rules are on where a preset has them.
+    On,
+}
+
+impl LinePiecesEnv {
+    /// Parses a value of the variable (case-insensitive, trimmed).
+    pub fn parse(value: Option<&str>) -> Self {
+        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("keep") => Self::Keep,
+            Some("on") => Self::On,
+            _ => Self::Unset,
+        }
+    }
+    /// The override this asks for: `Some(false)` rules off, `Some(true)` on, `None` none.
+    pub fn forced(self) -> Option<bool> {
+        match self {
+            Self::Unset => None,
+            Self::Keep => Some(false),
+            Self::On => Some(true),
+        }
+    }
+}
+
+/// The environment's setting, read once per process (the detector asks twice per frame).
+pub fn line_pieces_env() -> LinePiecesEnv {
+    static ENV: std::sync::OnceLock<LinePiecesEnv> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| LinePiecesEnv::parse(std::env::var(LINE_PIECES_ENV).ok().as_deref()))
+}
+
+/// The raw value of the variable as read at the first use (for the capture record), if set.
+pub fn line_pieces_env_value() -> Option<String> {
+    static VALUE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    VALUE.get_or_init(|| std::env::var(LINE_PIECES_ENV).ok()).clone()
+}
+
+/// True when `SCANCRAFT_MARKER_LINE_PIECES=keep` is set in the environment.
+pub fn keep_line_pieces_switch() -> bool {
+    line_pieces_env() == LinePiecesEnv::Keep
+}
+
+/// The rule that rejected a candidate (for [`DetectionTrace`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RejectRule {
+    /// The old rule: a saturated region where three or more line arms meet (a line crossing).
+    OldCrossing,
+    /// New rule B: the peak is under the image's laser line level + `line_peak_margin` (capped).
+    LineLevel,
+    /// New rule A, one or two line arms continue from the candidate and it is not clearly
+    /// brighter than them.
+    LineArms,
+    /// New rule A, three or more arms (a crossing of lines) and not clearly brighter and wider.
+    LineCrossing,
+    /// New rule A, the candidate lies on a found line (no arm traced, e.g. at the image border)
+    /// and is not clearly brighter than it.
+    OnLine,
+}
+
+impl RejectRule {
+    /// Short name for tables.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::OldCrossing => "old-crossing",
+            Self::LineLevel => "line-level",
+            Self::LineArms => "line-arms",
+            Self::LineCrossing => "line-crossing",
+            Self::OnLine => "on-line",
+        }
+    }
+}
+
+/// A candidate the detector measured and did not keep.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RejectedCandidate {
+    pub marker: Marker2D,
+    pub rule: RejectRule,
+    /// Found on the line-filled image (markers too small or oblique for the opening) and not on
+    /// the opened one.
+    pub filled_pass: bool,
+}
+
+/// What [`detect_markers_traced`] saw besides the markers it returns.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DetectionTrace {
+    /// The image's laser line level (75th percentile of the line ridges), when measured.
+    pub line_level: Option<f32>,
+    /// Number of line ridge pixels the level came from is not kept; the lines found are counted:
+    pub line_pixels: usize,
+    /// Candidates a rule rejected (including the old crossing rule).
+    pub rejected: Vec<RejectedCandidate>,
+    /// Candidates a rule would have rejected and the round-with-dark-ring rule kept, with the
+    /// rule (they are in the returned markers too).
+    pub rescued: Vec<RejectedCandidate>,
+    /// Ring darkness check result for every returned marker, in the order returned.
+    pub ring_dark: Vec<bool>,
 }
 
 /// One detected dot, in pixel coordinates of the image it was found in (pixel centres at
@@ -313,24 +512,62 @@ pub fn remove_thin_lines(img: &[u8], w: usize, h: usize, r: usize) -> LineRemova
     LineRemoval { cleaned, filled, lines: line }
 }
 
+/// Two detector settings on one image (for measurements on recordings,
+/// `examples/marker_line_pieces_replay`): what the old (rules off) and the new settings find, the
+/// new settings' trace, and the old detections the new settings lost (no new detection within
+/// 2 px). Does not look at the environment switch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RuleComparison {
+    pub old: Vec<Marker2D>,
+    pub new: Vec<Marker2D>,
+    pub trace: DetectionTrace,
+    pub lost: Vec<Marker2D>,
+}
+
+/// [`RuleComparison`] of `old` and `new` on `image`.
+pub fn compare_rules(image: &RgbImage, old: &DetectorConfig, new: &DetectorConfig) -> RuleComparison {
+    let old_found = detect_markers_inner(image, old, false, None);
+    let mut trace = DetectionTrace::default();
+    let new_found = detect_markers_inner(image, new, false, Some(&mut trace));
+    let lost = old_found.iter().filter(|o| !new_found.iter().any(|n| (n.x - o.x).hypot(n.y - o.y) < 2.0)).copied().collect();
+    RuleComparison { old: old_found, new: new_found, trace, lost }
+}
+
 /// Detects marker dots in an 8-bit single-channel image.
 pub fn detect_markers(image: &RgbImage, config: &DetectorConfig) -> Vec<Marker2D> {
+    detect_markers_inner(image, config, keep_line_pieces_switch(), None)
+}
+
+/// [`detect_markers`] that also reports what the line-piece rules did (for measurements on
+/// recorded passes; `marker_line_pieces_replay`). Honours `SCANCRAFT_MARKER_LINE_PIECES=keep`.
+pub fn detect_markers_traced(image: &RgbImage, config: &DetectorConfig) -> (Vec<Marker2D>, DetectionTrace) {
+    let mut trace = DetectionTrace::default();
+    let found = detect_markers_inner(image, config, keep_line_pieces_switch(), Some(&mut trace));
+    (found, trace)
+}
+
+fn detect_markers_inner(image: &RgbImage, config: &DetectorConfig, keep_line_pieces: bool, mut trace: Option<&mut DetectionTrace>) -> Vec<Marker2D> {
     if image.channels != 1 || image.data.len() < (image.width * image.height) as usize {
         return Vec::new();
     }
     let (w, h) = (image.width as usize, image.height as usize);
+    let orig = &image.data[..w * h];
     // The blur comes after the line removal: blurred, a laser line is too wide for the opening.
     let smooth = |img: &[u8]| box_blur(img, w, h, config.smooth_px);
     if config.suppress_lines_px == 0 {
-        let img = &image.data[..w * h];
-        if config.smooth_px > 0 {
-            let img = smooth(img);
-            return detect_in(&img, &box_mean(&img, w, h, config.background_radius), w, h, config);
+        let found = if config.smooth_px > 0 {
+            let img = smooth(orig);
+            detect_in(&img, &box_mean(&img, w, h, config.background_radius), w, h, config)
+        } else {
+            detect_in(orig, &box_mean(orig, w, h, config.background_radius), w, h, config)
+        };
+        if let Some(t) = trace {
+            t.ring_dark = vec![true; found.len()];
         }
-        return detect_in(img, &box_mean(img, w, h, config.background_radius), w, h, config);
+        return found;
     }
     let _s = scancraft_core::prof::span("det.remove_thin_lines");
-    let mut removal = remove_thin_lines(&image.data[..w * h], w, h, config.suppress_lines_px);
+    let mut removal = remove_thin_lines(orig, w, h, config.suppress_lines_px);
     drop(_s);
     let _s = scancraft_core::prof::span("det.smooth");
     if config.smooth_px > 0 {
@@ -344,13 +581,57 @@ pub fn detect_markers(image: &RgbImage, config: &DetectorConfig) -> Vec<Marker2D
     let mean = box_mean(&removal.cleaned, w, h, config.background_radius);
     drop(_s);
     let lines = &removal.lines;
+    let apply_line_rules = !keep_line_pieces && (config.reject_line_pieces || config.line_peak_margin > 0.0);
+    let measured_level = if trace.is_some() || (apply_line_rules && (config.line_peak_margin > 0.0 || config.round_keep_ratio > 0.0)) {
+        laser_line_level(orig, lines, w, h)
+    } else {
+        None
+    };
+    let line_level = if apply_line_rules { measured_level } else { None };
+    if let Some(t) = trace.as_deref_mut() {
+        t.line_level = measured_level;
+        t.line_pixels = lines.iter().filter(|&&l| l).count();
+    }
+    let verdict = |c: &Measured, img: &[u8]| -> Verdict {
+        if apply_line_rules {
+            laser_verdict(c, img, &removal.filled, orig, lines, w, h, config, line_level)
+        } else {
+            Verdict::Keep
+        }
+    };
     let _s = scancraft_core::prof::span("det.detect_in_cleaned");
     // A saturated region the opening kept where three or more line arms meet is a crossing of
     // lines (their union holds the opening's square), not a marker; a marker crossed by one line
     // has two arms. (Lines crossing at a shallow angle overlap over a strip with two arms and
     // are not caught; the POP 4 shows one fan of parallel lines per camera image.)
-    let mut kept: Vec<Marker2D> =
-        detect_in(&removal.cleaned, &mean, w, h, config).into_iter().filter(|m| m.peak < CROSSING_MIN_PEAK || line_arms(lines, w, h, m) < 3).collect();
+    let mut kept: Vec<Marker2D> = Vec::new();
+    let mut kept_ring: Vec<bool> = Vec::new();
+    for c in detect_in_measured(&removal.cleaned, &mean, w, h, config) {
+        if c.marker.peak >= CROSSING_MIN_PEAK && line_arms(lines, w, h, &c.marker) >= 3 {
+            if let Some(t) = trace.as_deref_mut() {
+                t.rejected.push(RejectedCandidate { marker: c.marker, rule: RejectRule::OldCrossing, filled_pass: false });
+            }
+            continue;
+        }
+        match verdict(&c, &removal.cleaned) {
+            Verdict::Keep => {}
+            Verdict::Rescued(rule) => {
+                if let Some(t) = trace.as_deref_mut() {
+                    t.rescued.push(RejectedCandidate { marker: c.marker, rule, filled_pass: false });
+                }
+            }
+            Verdict::Reject(rule) => {
+                if let Some(t) = trace.as_deref_mut() {
+                    t.rejected.push(RejectedCandidate { marker: c.marker, rule, filled_pass: false });
+                }
+                continue;
+            }
+        }
+        if trace.is_some() {
+            kept_ring.push(dark_ring_all_round(&removal.cleaned, w, h, &c, config));
+        }
+        kept.push(c.marker);
+    }
     // Markers too small or too oblique for the opening, found on the line-filled original: ones
     // it removed are added, ones it cut down to a small piece of their middle (the original shows
     // a clearly larger region at the same place) replace that piece. Smaller regions inside a
@@ -361,19 +642,54 @@ pub fn detect_markers(image: &RgbImage, config: &DetectorConfig) -> Vec<Marker2D
     let primary = kept.len();
     drop(_s);
     let _s = scancraft_core::prof::span("det.detect_in_filled");
-    for m in detect_in(&removal.filled, &mean, w, h, config) {
+    for c in detect_in_measured(&removal.filled, &mean, w, h, config) {
+        let m = c.marker;
         let near = (0..primary).find(|&i| (kept[i].x - m.x).hypot(kept[i].y - m.y) <= kept[i].major.max(m.major).max(1.5));
+        let judge = |trace: &mut Option<&mut DetectionTrace>| -> bool {
+            match verdict(&c, &removal.filled) {
+                Verdict::Keep => true,
+                Verdict::Rescued(rule) => {
+                    if let Some(t) = trace.as_deref_mut() {
+                        t.rescued.push(RejectedCandidate { marker: m, rule, filled_pass: true });
+                    }
+                    true
+                }
+                Verdict::Reject(rule) => {
+                    if let Some(t) = trace.as_deref_mut() {
+                        t.rejected.push(RejectedCandidate { marker: m, rule, filled_pass: true });
+                    }
+                    false
+                }
+            }
+        };
         match near {
-            Some(i) if m.area > 1.2 * kept[i].area => kept[i] = m,
+            Some(i) if m.area > 1.2 * kept[i].area => {
+                // A larger "filled" region at the place of a smaller piece found above replaces
+                // it without being judged again: the piece passed the rules, so the object is a
+                // marker, and the larger region only gives its true extent, peak and centre (the
+                // rules would judge it on its own shape: an oblique sticker the opening cut down
+                // to a round piece is not round, and keeping the cut-down piece reports a peak
+                // of 45 for a sticker of 130).
+                kept[i] = m;
+                if trace.is_some() {
+                    kept_ring[i] = dark_ring_all_round(&removal.filled, w, h, &c, config);
+                }
+            }
             Some(_) => {}
             None => {
                 let (cx, cy) = ((m.x.round() as usize).min(w - 1), (m.y.round() as usize).min(h - 1));
                 let on_plateau = removal.cleaned[cy * w + cx] as f32 - mean[cy * w + cx] >= config.min_contrast;
-                if !on_plateau && !touches(lines, &removal.filled, w, h, &m) {
+                if !on_plateau && !touches(lines, &removal.filled, w, h, &m) && judge(&mut trace) {
                     kept.push(m);
+                    if trace.is_some() {
+                        kept_ring.push(dark_ring_all_round(&removal.filled, w, h, &c, config));
+                    }
                 }
             }
         }
+    }
+    if let Some(t) = trace {
+        t.ring_dark = kept_ring;
     }
     kept
 }
@@ -381,6 +697,452 @@ pub fn detect_markers(image: &RgbImage, config: &DetectorConfig) -> Vec<Marker2D
 /// Peak (in the opened image) from which a marker with three or more line arms around it is taken
 /// for a crossing of lines.
 const CROSSING_MIN_PEAK: f32 = 200.0;
+
+/// One measured candidate together with its moment-ellipse orientation (used internally by the
+/// laser-line continuation check without changing [`Marker2D`]).
+struct Measured {
+    marker: Marker2D,
+    /// Orientation of the major axis, radians from +x towards +y.
+    angle: f32,
+}
+
+/// 75th percentile intensity of the centreline (ridge) pixels of the laser lines found by
+/// [`remove_thin_lines`]. A line pixel counts as a ridge pixel when it is a local maximum across
+/// the row or column (`>=` both neighbours and strictly `>` at least one), so the estimate tracks
+/// the lines' peak brightness independently of their width (flat or Gaussian) and stays
+/// insensitive to specular tails. Returns `None` when fewer than 30 ridge pixels exist (e.g.
+/// lasers off).
+fn laser_line_level(orig: &[u8], lines: &[bool], w: usize, h: usize) -> Option<f32> {
+    const MIN_RIDGE_PIXELS: u32 = 30;
+    if w < 3 || h < 3 {
+        return None;
+    }
+    let mut hist = [0u32; 256];
+    let mut count = 0u32;
+    for y in 1..h - 1 {
+        let row = y * w;
+        for x in 1..w - 1 {
+            let i = row + x;
+            if !lines[i] {
+                continue;
+            }
+            let v = orig[i];
+            let (l, r) = (orig[i - 1], orig[i + 1]);
+            let h_peak = v >= l && v >= r && (v > l || v > r);
+            let (u, d) = (orig[i - w], orig[i + w]);
+            let v_peak = v >= u && v >= d && (v > u || v > d);
+            if h_peak || v_peak {
+                hist[v as usize] += 1;
+                count += 1;
+            }
+        }
+    }
+    if count < MIN_RIDGE_PIXELS {
+        return None;
+    }
+    let target = (count * 3).div_ceil(4);
+    let mut acc = 0u32;
+    for (v, &c) in hist.iter().enumerate() {
+        acc += c;
+        if acc >= target {
+            return Some(v as f32);
+        }
+    }
+    Some(255.0)
+}
+
+#[derive(Clone, Copy)]
+struct ContinuingArm {
+    peak: f32,
+    width: f32,
+}
+
+/// Finds distinct laser-line arms continuing outward from a candidate's rim in the original image.
+///
+/// Steps outward for 12 px beyond the candidate's ellipse boundary along 72 evenly spaced angles,
+/// steering gently along the local bright ridge (so curved laser arcs are followed too) and
+/// checking that the bright ridge is narrow across its tangent (laser-line width, not a bright
+/// surface or neighbouring marker). A dark gap between the rim and a parallel laser line beside
+/// the sticker fails at the rim check and yields no arm.
+fn continuing_line_arms(orig: &[u8], lines: &[bool], w: usize, h: usize, cand: &Measured, config: &DetectorConfig) -> Vec<ContinuingArm> {
+    const SAMPLES: usize = 72;
+    const TRACE_STEPS: usize = 12;
+    const MIN_VALID_STEPS: usize = 8;
+    const MAX_GAP_STEPS: usize = 1;
+
+    let m = &cand.marker;
+    let bg = (m.peak - m.contrast).max(0.0);
+    let arm_min_contrast = (0.30 * m.contrast).max(config.min_contrast);
+    let max_half_width = (config.suppress_lines_px + 2).max(4);
+    let a = m.major.max(1.0);
+    let b = m.minor.max(1.0);
+    let (sin_a, cos_a) = cand.angle.sin_cos();
+    let pad = 0.5 + 0.5 * config.smooth_px as f32;
+    let (ea, eb) = (a + pad, b + pad);
+    let inside_ellipse = |x: f32, y: f32| -> bool {
+        let (dx, dy) = (x - m.x, y - m.y);
+        let (u, v) = (cos_a * dx + sin_a * dy, -sin_a * dx + cos_a * dy);
+        (u / ea).powi(2) + (v / eb).powi(2) <= 1.0
+    };
+    let (wi, hi) = (w as i32, h as i32);
+
+    let sample_at = |x: f32, y: f32| -> Option<(usize, u8)> {
+        let (xi, yi) = (x.round() as i32, y.round() as i32);
+        if xi < 0 || yi < 0 || xi >= wi || yi >= hi {
+            return None;
+        }
+        let idx = yi as usize * w + xi as usize;
+        Some((idx, orig[idx]))
+    };
+
+    let near_line_mask = |idx: usize| -> bool {
+        if lines[idx] {
+            return true;
+        }
+        let (x, y) = (idx % w, idx / w);
+        (x > 0 && lines[idx - 1]) || (x + 1 < w && lines[idx + 1]) || (y > 0 && lines[idx - w]) || (y + 1 < h && lines[idx + w])
+    };
+
+    let mut rays: [Option<(usize, ContinuingArm)>; SAMPLES] = [None; SAMPLES];
+    for (k, slot) in rays.iter_mut().enumerate() {
+        let theta = k as f32 / SAMPLES as f32 * std::f32::consts::TAU;
+        let (ds, dc) = (theta - cand.angle).sin_cos();
+        let r0 = (a * b) / (b * dc).hypot(a * ds).max(1e-6);
+        let dir = (theta.cos(), theta.sin());
+
+        // Quick rim check: the continuing line must attach immediately outside the rim so an
+        // unrelated parallel laser line several pixels beside a real sticker never triggers.
+        let r_start = r0 + 1.0 + 0.5 * config.smooth_px as f32;
+        let mut attached = false;
+        for dr in [0.0f32, 1.0] {
+            let (rx, ry) = (m.x + (r_start + dr) * dir.0, m.y + (r_start + dr) * dir.1);
+            if inside_ellipse(rx, ry) {
+                continue;
+            }
+            if let Some((idx, v)) = sample_at(rx, ry) {
+                let on_mask = near_line_mask(idx);
+                let thresh = if on_mask { config.min_contrast } else { arm_min_contrast };
+                if (v as f32 - bg) >= thresh {
+                    attached = true;
+                    break;
+                }
+            }
+        }
+        if !attached {
+            continue;
+        }
+
+        let (mut px, mut py) = (m.x + r_start * dir.0, m.y + r_start * dir.1);
+        let (mut tx, mut ty) = dir;
+        let mut valid = 0usize;
+        let mut consec_miss = 0usize;
+        let mut peaks = [0f32; TRACE_STEPS];
+        let mut widths = [0f32; TRACE_STEPS];
+
+        for step in 0..TRACE_STEPS {
+            let (qx, qy) = if step == 0 { (px, py) } else { (px + tx, py + ty) };
+            let (nx, ny) = (-ty, tx);
+            let mut best: Option<(f32, f32, usize, u8, f32)> = None;
+            for d in [-1.5f32, -0.75, 0.0, 0.75, 1.5] {
+                let (cx, cy) = (qx + d * nx, qy + d * ny);
+                if inside_ellipse(cx, cy) {
+                    continue;
+                }
+                let Some((idx, v)) = sample_at(cx, cy) else { continue };
+                let better = match best {
+                    None => true,
+                    Some((_, _, _, bv, bd)) => v > bv || (v == bv && d.abs() < bd),
+                };
+                if better {
+                    best = Some((cx, cy, idx, v, d.abs()));
+                }
+            }
+            let Some((bx, by, bidx, bv, _)) = best else { break };
+            let on_mask = near_line_mask(bidx);
+            let thresh = if on_mask { config.min_contrast } else { arm_min_contrast };
+            if (bv as f32 - bg) < thresh {
+                consec_miss += 1;
+                if consec_miss > MAX_GAP_STEPS {
+                    break;
+                }
+                (px, py) = (qx, qy);
+                continue;
+            }
+
+            // Transverse width across the ridge: a laser line drops below half height within
+            // `max_half_width` pixels on both sides (unlike a bright background or nearby marker).
+            let half = bg + 0.5 * (bv as f32 - bg);
+            let scan_side = |sign: f32| -> (usize, bool) {
+                for s in 1..=(max_half_width + 1) {
+                    match sample_at(bx + sign * s as f32 * nx, by + sign * s as f32 * ny) {
+                        None => return (s - 1, false),
+                        Some((_, v)) if (v as f32) < half => return (s - 1, true),
+                        Some(_) => {}
+                    }
+                }
+                (max_half_width + 1, false)
+            };
+            let (hw_pos, drop_pos) = scan_side(1.0);
+            let (hw_neg, drop_neg) = scan_side(-1.0);
+            let narrow = (drop_pos && drop_neg && hw_pos <= max_half_width && hw_neg <= max_half_width)
+                || (on_mask && ((drop_pos && hw_pos <= max_half_width) || (drop_neg && hw_neg <= max_half_width)));
+            if !narrow {
+                consec_miss += 1;
+                if consec_miss > MAX_GAP_STEPS {
+                    break;
+                }
+                (px, py) = (qx, qy);
+                continue;
+            }
+
+            consec_miss = 0;
+            peaks[valid] = bv as f32;
+            widths[valid] = (1 + hw_pos.min(max_half_width) + hw_neg.min(max_half_width)) as f32;
+            valid += 1;
+
+            if step > 0 {
+                let (dx, dy) = (bx - px, by - py);
+                let len = dx.hypot(dy);
+                if len > 0.25 {
+                    let (ntx, nty) = (0.7 * tx + 0.3 * (dx / len), 0.7 * ty + 0.3 * (dy / len));
+                    let nlen = ntx.hypot(nty);
+                    if nlen > 1e-6 {
+                        let (ux, uy) = (ntx / nlen, nty / nlen);
+                        // Stay within 60° of the initial outward direction so we follow smooth
+                        // laser arcs without curling back around the candidate's rim.
+                        if ux * dir.0 + uy * dir.1 > 0.5 {
+                            (tx, ty) = (ux, uy);
+                        }
+                    }
+                }
+            }
+            (px, py) = (bx, by);
+        }
+
+        if valid >= MIN_VALID_STEPS {
+            peaks[..valid].sort_by(|x, y| x.total_cmp(y));
+            widths[..valid].sort_by(|x, y| x.total_cmp(y));
+            *slot = Some((valid, ContinuingArm { peak: peaks[valid / 2], width: widths[valid / 2] }));
+        }
+    }
+
+    // Cluster contiguous qualifying angles around the circle into distinct arms.
+    let mut arms = Vec::new();
+    let mut visited = [false; SAMPLES];
+    for start in 0..SAMPLES {
+        if rays[start].is_none() || visited[start] {
+            continue;
+        }
+        // Only start a cluster at a rising edge (or at 0 if every angle qualified).
+        if rays[(start + SAMPLES - 1) % SAMPLES].is_some() && start > 0 {
+            continue;
+        }
+        let mut best: Option<(usize, ContinuingArm)> = None;
+        let mut idx = start;
+        while !visited[idx] {
+            let Some((steps, arm)) = rays[idx] else { break };
+            visited[idx] = true;
+            if best.is_none_or(|(bs, ba)| steps > bs || (steps == bs && arm.peak > ba.peak)) {
+                best = Some((steps, arm));
+            }
+            idx = (idx + 1) % SAMPLES;
+        }
+        if let Some((_, arm)) = best {
+            arms.push(arm);
+        }
+    }
+    arms
+}
+
+/// Checks whether a candidate overlaps or immediately borders a line found by [`remove_thin_lines`]
+/// (fallback for candidates right at the image border where an arm is truncated before 8 px).
+/// Returns the 75th-percentile original intensity of the local line pixels when at least 3 line
+/// pixels fall inside the candidate's ellipse expanded by 2.5 px.
+fn local_masked_line_peak(orig: &[u8], lines: &[bool], w: usize, h: usize, cand: &Measured) -> Option<f32> {
+    let m = &cand.marker;
+    let a = m.major.max(1.0) + 2.5;
+    let b = m.minor.max(1.0) + 2.5;
+    let r = a.ceil() as i32;
+    let (cx, cy) = (m.x.round() as i32, m.y.round() as i32);
+    let (s, c) = cand.angle.sin_cos();
+    let mut hits = 0usize;
+    for y in (cy - r).max(0)..=(cy + r).min(h as i32 - 1) {
+        for x in (cx - r).max(0)..=(cx + r).min(w as i32 - 1) {
+            if !lines[y as usize * w + x as usize] {
+                continue;
+            }
+            let (dx, dy) = (x as f32 - m.x, y as f32 - m.y);
+            let (u, v) = (c * dx + s * dy, -s * dx + c * dy);
+            if (u / a).powi(2) + (v / b).powi(2) <= 1.0 {
+                hits += 1;
+            }
+        }
+    }
+    if hits < 3 {
+        return None;
+    }
+    let sample_r = (m.major + 8.0).ceil() as i32;
+    let mut vals = Vec::new();
+    for y in (cy - sample_r).max(0)..=(cy + sample_r).min(h as i32 - 1) {
+        for x in (cx - sample_r).max(0)..=(cx + sample_r).min(w as i32 - 1) {
+            let idx = y as usize * w + x as usize;
+            if lines[idx] && (x as f32 - m.x).hypot(y as f32 - m.y) <= m.major + 8.0 {
+                vals.push(orig[idx]);
+            }
+        }
+    }
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_unstable();
+    Some(vals[(vals.len() * 3) / 4] as f32)
+}
+
+/// What the line-piece rules say about one candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Keep,
+    /// A rule would reject it, but it is round with a dark ring all round and far above the
+    /// local line level ([`DetectorConfig::round_keep_ratio`]).
+    Rescued(RejectRule),
+    Reject(RejectRule),
+}
+
+/// Applies the laser-mode plausibility rules to one detected candidate (`img`: the image it was
+/// measured on, the opened one or the line-filled one).
+///
+/// 1. **Image-wide brightness plausibility** (`line_peak_margin > 0`): when laser lines are present
+///    in the frame, the candidate's peak must exceed `laser_line_level + line_peak_margin` (capped
+///    by `line_peak_ceiling`). Rejects disconnected laser-lit blobs (offset segments on glue lumps,
+///    standalone curved arcs) without touching real retro-reflective stickers.
+/// 2. **Short line-piece continuation / on-line rule** (`reject_line_pieces`): rejects candidates
+///    whose bright region continues outward as a narrow laser line (or that overlap `lines` near
+///    the image border) unless they are at least `on_line_peak_margin` brighter than that line (or
+///    saturated and clearly wider than a single crossing line, with at most two arms).
+/// 3. **Round with a dark ring** (`round_keep_ratio > 0`): a candidate the rules above reject is
+///    kept when it is round, has a dark ring all round and its peak is at least `round_keep_ratio`
+///    times the local line level. This never rejects anything.
+#[allow(clippy::too_many_arguments)]
+fn laser_verdict(cand: &Measured, img: &[u8], filled: &[u8], orig: &[u8], lines: &[bool], w: usize, h: usize, config: &DetectorConfig, line_level: Option<f32>) -> Verdict {
+    let m = &Marker2D { peak: rule_peak(cand, filled, w, h), ..cand.marker };
+    let mut reference: Option<f32> = line_level;
+    let mut rejected: Option<RejectRule> = None;
+    if config.line_peak_margin > 0.0 {
+        if let Some(level) = line_level {
+            let mut required = level + config.line_peak_margin;
+            if config.line_peak_ceiling > 0.0 {
+                required = required.min(config.line_peak_ceiling);
+            }
+            if m.peak < required {
+                rejected = Some(RejectRule::LineLevel);
+            }
+        }
+    }
+    if config.reject_line_pieces && (rejected.is_none() || config.round_keep_ratio > 0.0) {
+        let arms = continuing_line_arms(orig, lines, w, h, cand, config);
+        if !arms.is_empty() {
+            let arm_peak = arms.iter().map(|a| a.peak).fold(0.0f32, f32::max);
+            reference = Some(reference.map_or(arm_peak, |r| r.max(arm_peak)));
+            if rejected.is_none() {
+                let arm_width = arms.iter().map(|a| a.width).sum::<f32>() / arms.len() as f32;
+                let clearly_brighter = m.peak >= arm_peak + config.on_line_peak_margin;
+                let wide_enough = 2.0 * m.minor >= config.saturated_width_ratio * arm_width;
+                if arms.len() >= 3 {
+                    // Line crossing (3+ arms): reject unless it is both far brighter and clearly
+                    // wider than the crossing lines (a real sticker that happens to sit on a
+                    // crossing of two diffuse lines).
+                    if !(clearly_brighter && wide_enough) {
+                        rejected = Some(RejectRule::LineCrossing);
+                    }
+                } else {
+                    let saturated_wide = m.peak >= config.saturated_min_peak && wide_enough;
+                    if !(clearly_brighter || saturated_wide) {
+                        rejected = Some(RejectRule::LineArms);
+                    }
+                }
+            }
+        } else if let Some(local_peak) = local_masked_line_peak(orig, lines, w, h, cand) {
+            reference = Some(reference.map_or(local_peak, |r| r.max(local_peak)));
+            if rejected.is_none() {
+                let clearly_brighter = m.peak >= local_peak + config.on_line_peak_margin;
+                let nominal_width = (config.suppress_lines_px as f32 + 1.5).max(3.5);
+                let saturated_wide = m.peak >= config.saturated_min_peak
+                    && line_arms(lines, w, h, m) < 3
+                    && 2.0 * m.minor >= config.saturated_width_ratio * nominal_width;
+                if !(clearly_brighter || saturated_wide) {
+                    rejected = Some(RejectRule::OnLine);
+                }
+            }
+        }
+    }
+    let Some(rule) = rejected else { return Verdict::Keep };
+    if config.round_keep_ratio > 0.0 {
+        if let Some(level) = reference {
+            if m.peak >= config.round_keep_ratio * level
+                && m.minor >= config.round_keep_min_roundness * m.major
+                && dark_ring_all_round(img, w, h, cand, config)
+            {
+                return Verdict::Rescued(rule);
+            }
+        }
+    }
+    Verdict::Reject(rule)
+}
+
+/// The peak the line-piece rules compare with the laser line levels: the larger of the
+/// candidate's own peak and the brightest pixel of the line-filled image inside its moment
+/// ellipse. The candidate's own peak is measured on the opened image, which understates a small
+/// sticker: one about as wide as the opening (1.5-1.6 mm at 300 mm = 8 px against the 7 px
+/// square) is eroded (a disc of grey 220 and 8 px diameter measured ~100 and was rejected by the
+/// line level); the line-filled image keeps it whole and has the laser lines removed. (The
+/// original image is not used: a line piece on a bright line would take the line's peak.) A
+/// sticker with a line through its middle still loses the core under the line in both images:
+/// 1.5-2 mm stickers crossed by a line stay at the grey the old detector measured.
+fn rule_peak(cand: &Measured, orig: &[u8], w: usize, h: usize) -> f32 {
+    let m = &cand.marker;
+    let (a, b) = (m.major.max(1.0), m.minor.max(1.0));
+    let (sin_a, cos_a) = cand.angle.sin_cos();
+    let r = a.ceil() as i32 + 1;
+    let (cx, cy) = (m.x.round() as i32, m.y.round() as i32);
+    let mut peak = m.peak;
+    for y in (cy - r).max(0)..=(cy + r).min(h as i32 - 1) {
+        for x in (cx - r).max(0)..=(cx + r).min(w as i32 - 1) {
+            let (dx, dy) = (x as f32 - m.x, y as f32 - m.y);
+            let (u, v) = (cos_a * dx + sin_a * dy, -sin_a * dx + cos_a * dy);
+            if (u / a).powi(2) + (v / b).powi(2) <= 1.0 {
+                peak = peak.max(orig[y as usize * w + x as usize] as f32);
+            }
+        }
+    }
+    peak
+}
+
+/// Whether the ring just outside the candidate's moment ellipse is dark all round: 72 samples
+/// 2.5 px (+ half the blur) beyond the ellipse, each under
+/// `background + round_keep_ring_level * contrast`. Samples outside the image are skipped (a
+/// marker at the image border keeps its ring if at least 3/4 of it is inside).
+fn dark_ring_all_round(img: &[u8], w: usize, h: usize, cand: &Measured, config: &DetectorConfig) -> bool {
+    const SAMPLES: usize = 72;
+    let m = &cand.marker;
+    let limit = (m.peak - m.contrast) + config.round_keep_ring_level * m.contrast;
+    let gap = 2.5 + 0.5 * config.smooth_px as f32;
+    let (a, b) = (m.major.max(1.0) + gap, m.minor.max(1.0) + gap);
+    let (sin_a, cos_a) = cand.angle.sin_cos();
+    let (mut inside, mut dark) = (0usize, 0usize);
+    for k in 0..SAMPLES {
+        let t = k as f32 / SAMPLES as f32 * std::f32::consts::TAU;
+        let (u, v) = (a * t.cos(), b * t.sin());
+        let (x, y) = ((m.x + cos_a * u - sin_a * v).round(), (m.y + sin_a * u + cos_a * v).round());
+        if x < 0.0 || y < 0.0 || x as usize >= w || y as usize >= h {
+            continue;
+        }
+        inside += 1;
+        if (img[y as usize * w + x as usize] as f32) < limit {
+            dark += 1;
+        }
+    }
+    inside * 4 >= SAMPLES * 3 && dark == inside
+}
 
 /// Number of separate runs of line pixels on a circle just outside the marker.
 fn line_arms(lines: &[bool], w: usize, h: usize, m: &Marker2D) -> usize {
@@ -415,7 +1177,10 @@ fn touches(lines: &[bool], img: &[u8], w: usize, h: usize, m: &Marker2D) -> bool
 
 /// [`detect_markers`] on one prepared image with its local mean ([`box_mean`]).
 fn detect_in(img: &[u8], mean: &[f32], w: usize, h: usize, config: &DetectorConfig) -> Vec<Marker2D> {
+    detect_in_measured(img, mean, w, h, config).into_iter().map(|c| c.marker).collect()
+}
 
+fn detect_in_measured(img: &[u8], mean: &[f32], w: usize, h: usize, config: &DetectorConfig) -> Vec<Measured> {
     let candidate: Vec<bool> = img
         .iter()
         .zip(mean)
@@ -464,10 +1229,10 @@ fn detect_in(img: &[u8], mean: &[f32], w: usize, h: usize, config: &DetectorConf
         }
     }
     // Two candidate components can describe the same dot (e.g. a saturated core split by noise).
-    markers.sort_by(|a, b| b.area.total_cmp(&a.area));
-    let mut kept: Vec<Marker2D> = Vec::with_capacity(markers.len());
+    markers.sort_by(|a, b| b.marker.area.total_cmp(&a.marker.area));
+    let mut kept: Vec<Measured> = Vec::with_capacity(markers.len());
     for m in markers {
-        if kept.iter().all(|k| (k.x - m.x).hypot(k.y - m.y) > k.major.max(1.5)) {
+        if kept.iter().all(|k| (k.marker.x - m.marker.x).hypot(k.marker.y - m.marker.y) > k.marker.major.max(1.5)) {
             kept.push(m);
         }
     }
@@ -475,7 +1240,7 @@ fn detect_in(img: &[u8], mean: &[f32], w: usize, h: usize, config: &DetectorConf
 }
 
 /// Re-segments a candidate component at half height and applies the shape tests.
-fn measure(img: &[u8], w: usize, h: usize, bbox: (usize, usize, usize, usize), c: &DetectorConfig) -> Option<Marker2D> {
+fn measure(img: &[u8], w: usize, h: usize, bbox: (usize, usize, usize, usize), c: &DetectorConfig) -> Option<Measured> {
     let (bx0, by0, bx1, by1) = bbox;
     // Search window: the candidate box plus a margin for the half-height region and the ring.
     let margin = c.ring_px + 3 + (bx1 - bx0).max(by1 - by0) / 2;
@@ -608,14 +1373,18 @@ fn measure(img: &[u8], w: usize, h: usize, bbox: (usize, usize, usize, usize), c
         return None;
     }
     let _ = wh;
-    Some(Marker2D {
-        x: (swx / sw) as f32,
-        y: (swy / sw) as f32,
-        area: n as f32,
-        major: major as f32,
-        minor: minor as f32,
-        peak: peak as f32,
-        contrast,
+    let angle = (0.5 * (2.0 * cxy).atan2(cxx - cyy)) as f32;
+    Some(Measured {
+        marker: Marker2D {
+            x: (swx / sw) as f32,
+            y: (swy / sw) as f32,
+            area: n as f32,
+            major: major as f32,
+            minor: minor as f32,
+            peak: peak as f32,
+            contrast,
+        },
+        angle,
     })
 }
 
@@ -928,7 +1697,7 @@ pub(crate) mod tests {
         let raw = raw_pair_limits();
         let plain = detect_markers(&img, &raw);
         assert!(plain.len() < centres.len(), "found without the blur: {plain:?}");
-        let found = detect_markers(&img, &DetectorConfig { smooth_px: 2, ..raw });
+        let found = detect_markers(&img, &DetectorConfig { smooth_px: 2, reject_line_pieces: true, on_line_peak_margin: 35.0, ..raw });
         assert_eq!(found.len(), centres.len(), "{found:?}");
         for &(x, y) in &centres {
             let m = nearest(&found, x, y).unwrap();
@@ -1193,5 +1962,578 @@ pub(crate) mod tests {
         let found = detect_markers(&img, &DetectorConfig::default());
         assert_eq!(found.len(), 1, "{found:?}");
         assert!((found[0].x - 80.25).abs() < 0.2 && (found[0].y - 60.75).abs() < 0.2, "{found:?}");
+    }
+
+    /// Detector config matching `MarkerTrackerConfig::cross_lines_dark()` at 1280×1024 POP 4 blue
+    /// resolution (`scale = 2.0`, 1 mm ≈ 4.94 px at 300 mm).
+    fn cross_lines_dark_1280() -> DetectorConfig {
+        DetectorConfig {
+            min_peak: 25,
+            min_contrast: 15.0,
+            background_radius: 40,
+            min_area: 24,
+            max_area: 12000,
+            max_elongation: 5.0,
+            max_bright_ring: 0.1,
+            suppress_lines_px: 3,
+            smooth_px: 0,
+            reject_line_pieces: true,
+            on_line_peak_margin: 45.0,
+            line_peak_margin: 50.0,
+            line_peak_ceiling: 150.0,
+            round_keep_ratio: 1.3,
+            ..DetectorConfig::default()
+        }
+    }
+
+    /// The same detector with every line-piece rule off (what the code did before them, and what
+    /// General / Reflective / Outdoor / Single Line / Parallel Lines still do).
+    fn rules_off(cfg: &DetectorConfig) -> DetectorConfig {
+        DetectorConfig {
+            reject_line_pieces: false,
+            on_line_peak_margin: 0.0,
+            line_peak_margin: 0.0,
+            line_peak_ceiling: 0.0,
+            round_keep_ratio: 0.0,
+            ..cfg.clone()
+        }
+    }
+
+    /// Draws a Gaussian-profile laser line (`peak` grey on the existing background, `sigma` px)
+    /// between `(x0, y0)` and `(x1, y1)`, taking the max with existing pixels so crossing lines
+    /// reflect a realistic diffuse surface without unphysical double-bright spots.
+    pub fn draw_gaussian_segment(img: &mut RgbImage, x0: f32, y0: f32, x1: f32, y1: f32, sigma: f32, peak: f32) {
+        let (w, h) = (img.width as i32, img.height as i32);
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let len2 = dx * dx + dy * dy;
+        if len2 < 1e-6 {
+            return;
+        }
+        let pad = (sigma * 3.5).ceil() as i32 + 1;
+        let min_x = (x0.min(x1).floor() as i32 - pad).max(0);
+        let max_x = (x0.max(x1).ceil() as i32 + pad).min(w - 1);
+        let min_y = (y0.min(y1).floor() as i32 - pad).max(0);
+        let max_y = (y0.max(y1).ceil() as i32 + pad).min(h - 1);
+        let inv2s2 = 1.0 / (2.0 * sigma * sigma);
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
+                let t = (((x as f32 - x0) * dx + (y as f32 - y0) * dy) / len2).clamp(0.0, 1.0);
+                let (px, py) = (x0 + t * dx, y0 + t * dy);
+                let d2 = (x as f32 - px).powi(2) + (y as f32 - py).powi(2);
+                let i = (y * w + x) as usize;
+                let bg = img.data[i] as f32;
+                let val = 16.0 + (peak - 16.0) * (-d2 * inv2s2).exp();
+                img.data[i] = bg.max(val).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    /// Draws a Gaussian laser line spanning the image through `(x, y)` at `angle` rad.
+    pub fn draw_gaussian_line(img: &mut RgbImage, x: f32, y: f32, angle: f32, sigma: f32, peak: f32) {
+        let diag = (img.width as f32).hypot(img.height as f32);
+        let (s, c) = angle.sin_cos();
+        draw_gaussian_segment(img, x - diag * c, y - diag * s, x + diag * c, y + diag * s, sigma, peak);
+    }
+
+    /// Draws a bright ellipse blended with `max` (used for laser-lit widened pieces on steps/lumps
+    /// so the piece merges naturally with the laser line at `level` grey).
+    pub fn draw_ellipse_max(img: &mut RgbImage, cx: f32, cy: f32, a: f32, b: f32, angle: f32, level: f32) {
+        let mut tmp = blank(img.width, img.height, 16);
+        draw_ellipse(&mut tmp, cx, cy, a, b, angle, level);
+        for (dst, &src) in img.data.iter_mut().zip(&tmp.data) {
+            *dst = (*dst).max(src);
+        }
+    }
+
+    /// Draws a Gaussian-profile curved laser arc (centre `(cx, cy)`, radius `r`, angles `a0..a1`).
+    pub fn draw_gaussian_arc(img: &mut RgbImage, cx: f32, cy: f32, radius: f32, a0: f32, a1: f32, sigma: f32, peak: f32) {
+        let steps = ((radius * (a1 - a0).abs()) as usize).max(16);
+        for k in 0..steps {
+            let t0 = a0 + (a1 - a0) * (k as f32 / steps as f32);
+            let t1 = a0 + (a1 - a0) * ((k + 1) as f32 / steps as f32);
+            draw_gaussian_segment(
+                img,
+                cx + radius * t0.cos(),
+                cy + radius * t0.sin(),
+                cx + radius * t1.cos(),
+                cy + radius * t1.sin(),
+                sigma,
+                peak,
+            );
+        }
+    }
+
+    /// Draws two crossing families of realistic Gaussian laser lines across `img`.
+    fn draw_crossing_families(img: &mut RgbImage, peak_a: f32, peak_b: f32, sigma: f32) {
+        let h = img.height as f32;
+        for k in 0..10 {
+            let x = 80.0 + k as f32 * 125.0;
+            draw_gaussian_line(img, x, h * 0.5, 1.15, sigma, peak_a);
+            draw_gaussian_line(img, x + 45.0, h * 0.5, std::f32::consts::PI - 1.15, sigma, peak_b);
+        }
+    }
+
+    #[test]
+    fn rejects_widened_laser_line_pieces_at_rim_steps() {
+        // Two crossing laser line families (peak 85/92 on bg 16, sigma 1.4 -> ~3.3 px FWHM) plus
+        // a comb of widened pieces along a ~1 mm rolled rim step (2.0-3.6 mm = 10-18 px across at
+        // 300 mm, peaks 60-110). Both two-sided continuations and one-sided shell-edge pieces, plus
+        // a dimmer line below LINE_MIN_EXCESS so `lines` does not contain it.
+        let mut img = blank(1280, 1024, 16);
+        draw_crossing_families(&mut img, 85.0, 92.0, 1.4);
+
+        // Two-sided widened pieces sitting right on laser lines (peaks 60, 82, 98, 110; 2-3.6 mm).
+        let steps = [
+            (220.0f32, 300.0f32, 5.5f32, 4.8f32, 60.0f32),
+            (460.0, 315.0, 7.0, 5.5, 82.0),
+            (710.0, 330.0, 8.5, 6.0, 98.0),
+            (960.0, 345.0, 9.0, 7.0, 110.0),
+        ];
+        for &(x, y, a, b, peak) in &steps {
+            draw_gaussian_line(&mut img, x, y, 1.15, 1.4, peak.min(95.0));
+            draw_ellipse_max(&mut img, x, y, a, b, 0.1, peak);
+        }
+
+        // One-sided rim edge piece: laser line enters from above and stops at the shell rim.
+        draw_gaussian_segment(&mut img, 350.0, 520.0, 390.0, 680.0, 1.4, 88.0);
+        draw_ellipse_max(&mut img, 390.0, 680.0, 7.5, 5.5, 0.3, 96.0);
+
+        // Dim laser line (peak 44 on bg 16 -> excess 28 <= LINE_MIN_EXCESS 30, so not in `lines`)
+        // with a widened piece at a step (peak 72): caught by the raw-image profile continuation.
+        draw_gaussian_segment(&mut img, 820.0, 620.0, 860.0, 780.0, 1.4, 44.0);
+        draw_ellipse_max(&mut img, 840.0, 700.0, 7.0, 5.5, 0.2, 72.0);
+
+        let cfg = cross_lines_dark_1280();
+        let before = detect_markers_inner(&img, &cfg, true, None);
+        assert!(before.len() >= steps.len(), "pre-change detector should emit false rim blobs: {before:?}");
+
+        // Rule A alone (line continuation, with image-wide margin disabled) rejects every piece.
+        let rule_a_only = DetectorConfig { line_peak_margin: 0.0, line_peak_ceiling: 0.0, ..cfg.clone() };
+        let after_a = detect_markers_inner(&img, &rule_a_only, false, None);
+        assert!(after_a.is_empty(), "Rule A alone should reject all rim step pieces: {after_a:?}");
+
+        // Full Dark preset rejects every piece.
+        let after = detect_markers_inner(&img, &cfg, false, None);
+        assert!(after.is_empty(), "full rule should reject all rim step pieces: {after:?}");
+    }
+
+    #[test]
+    fn rejects_offset_line_segment_on_glue_lump() {
+        // Two crossing laser line families (peak 88/94 on bg 16). One line breaks at a 3-4 mm glue
+        // lump and leaves a completely disconnected parallax-offset segment (5-6.5 mm = 24-32 px
+        // across at 300 mm, peak 80-110).
+        let mut img = blank(1280, 1024, 16);
+        draw_crossing_families(&mut img, 88.0, 94.0, 1.4);
+
+        // Base line broken around y = 500, with an offset bright lump segment 14 px to the right.
+        draw_gaussian_segment(&mut img, 540.0, 200.0, 540.0, 465.0, 1.4, 92.0);
+        draw_gaussian_segment(&mut img, 540.0, 535.0, 540.0, 820.0, 1.4, 92.0);
+        draw_ellipse_max(&mut img, 554.0, 500.0, 14.0, 6.5, 1.5, 96.0);
+        // Second smaller lump (5 mm, peak 108) offset beside another line.
+        draw_ellipse_max(&mut img, 820.0, 440.0, 12.0, 6.0, 1.2, 108.0);
+
+        let cfg = cross_lines_dark_1280();
+        let before = detect_markers_inner(&img, &cfg, true, None);
+        assert!(before.len() >= 2, "pre-change detector should detect the glue-lump segments: {before:?}");
+
+        let after = detect_markers_inner(&img, &cfg, false, None);
+        assert!(after.is_empty(), "glue-lump segments must be rejected: {after:?}");
+    }
+
+    #[test]
+    fn rejects_curved_laser_arcs_on_relief() {
+        // Two crossing laser line families + curved laser arcs on curved relief (peaks 68-105):
+        // one wide curved apex continuing along the arc on both sides, and one detached relief arc.
+        let mut img = blank(1280, 1024, 16);
+        draw_crossing_families(&mut img, 84.0, 90.0, 1.4);
+
+        // Curved laser line bending around a boss with a widened apex (peak 98).
+        draw_gaussian_arc(&mut img, 420.0, 480.0, 45.0, -1.2, 1.2, 1.6, 86.0);
+        draw_ellipse_max(&mut img, 465.0, 480.0, 8.0, 5.5, 1.57, 98.0);
+
+        // Standalone thick curved laser arc (peak 92) on a curved rib.
+        draw_gaussian_arc(&mut img, 850.0, 600.0, 28.0, -0.45, 0.45, 3.2, 92.0);
+
+        let cfg = cross_lines_dark_1280();
+        let before = detect_markers_inner(&img, &cfg, true, None);
+        assert!(!before.is_empty(), "pre-change detector should emit false curved-arc blobs: {before:?}");
+
+        let after = detect_markers_inner(&img, &cfg, false, None);
+        assert!(after.is_empty(), "curved laser arcs must be rejected: {after:?}");
+    }
+
+    #[test]
+    fn keeps_all_real_stickers_with_unchanged_centres_among_crossing_lines_and_false_pieces() {
+        // Realistic 1280x1024 Cross Lines + Dark scene at ~300 mm (1 mm ≈ 4.94 px):
+        // - two crossing laser line families (peaks 82 / 94, sigma 1.4);
+        // - false rim step pieces (peaks 68, 95, 110; 2-3.6 mm), a glue-lump segment (peak 102),
+        //   and a curved relief arc (peak 92);
+        // - real stickers (peaks 162-255, 3-6 mm): frontal, crossed by a laser line (on-centre and
+        //   off-centre), near the image edge, and foreshortened 60° (aspect 2:1).
+        let mut img = blank(1280, 1024, 16);
+        draw_crossing_families(&mut img, 82.0, 94.0, 1.4);
+
+        // False pieces (must all be rejected).
+        draw_gaussian_line(&mut img, 300.0, 240.0, 1.15, 1.4, 86.0);
+        draw_ellipse_max(&mut img, 300.0, 240.0, 6.0, 5.0, 0.0, 68.0);
+        draw_gaussian_line(&mut img, 600.0, 260.0, 1.15, 1.4, 92.0);
+        draw_ellipse_max(&mut img, 600.0, 260.0, 8.5, 6.0, 0.2, 110.0);
+        draw_ellipse_max(&mut img, 450.0, 720.0, 13.0, 6.5, 1.3, 102.0); // glue lump
+        draw_gaussian_arc(&mut img, 760.0, 740.0, 42.0, -1.1, 1.1, 1.5, 86.0);
+        draw_ellipse_max(&mut img, 802.0, 740.0, 7.5, 5.5, 1.57, 92.0); // curved arc apex
+
+        // Real stickers: (cx, cy, a, b, angle, peak, crossed_by_line).
+        let stickers: [(f32, f32, f32, f32, f32, f32, Option<(f32, f32)>); 10] = [
+            // 6 mm frontal, saturated
+            (180.4, 180.6, 15.0, 15.0, 0.0, 255.0, None),
+            // 3 mm frontal, lower end of Dark sticker brightness
+            (380.3, 160.7, 7.5, 7.5, 0.0, 165.0, None),
+            // 6 mm crossed on-centre by a diffuse laser line (peak 185 vs line 98)
+            (540.6, 420.2, 15.0, 14.0, 0.2, 185.0, Some((0.0, 98.0))),
+            // 3 mm crossed on-centre by a diffuse laser line (peak 162 vs line 105)
+            (720.2, 460.8, 7.5, 7.5, 0.0, 162.0, Some((0.0, 105.0))),
+            // 6 mm crossed off-centre by a laser line (peak 240 vs line 100)
+            (920.5, 480.4, 15.0, 13.5, -0.3, 240.0, Some((4.0, 100.0))),
+            // 6 mm near the left image edge
+            (24.3, 520.6, 14.0, 14.0, 0.0, 195.0, None),
+            // 3 mm near the bottom image edge
+            (640.7, 1004.2, 7.5, 7.5, 0.0, 175.0, None),
+            // 6 mm foreshortened 60° (aspect 2:1)
+            (1080.4, 240.3, 15.0, 7.5, 0.4, 180.0, None),
+            // 3 mm foreshortened 60° (aspect 2:1)
+            (1140.6, 820.2, 7.5, 3.75, 0.9, 170.0, None),
+            // Very oblique ~75° sticker (aspect 4:1, 20x5 px): verifies rays stay outside the ellipse
+            (220.4, 840.7, 20.0, 5.0, 0.25, 185.0, None),
+        ];
+        for &(x, y, a, b, ang, peak, cross) in &stickers {
+            // Clear a local dark surround before placing each sticker (and its single crossing
+            // line, when tested) so random grid intersections from the two background families do
+            // not accidentally put a 4-arm line crossing directly on a saturated sticker.
+            draw_ellipse(&mut img, x, y, a + 10.0, b + 10.0, ang, 16.0);
+            draw_ellipse(&mut img, x, y, a, b, ang, peak);
+            if let Some((off, lpeak)) = cross {
+                draw_gaussian_line(&mut img, x + off, y, 1.15, 1.4, lpeak);
+            }
+        }
+
+        let cfg = cross_lines_dark_1280();
+        let before = detect_markers_inner(&img, &cfg, true, None);
+        let after = detect_markers_inner(&img, &cfg, false, None);
+
+        assert!(before.len() > stickers.len(), "pre-change detector should include false pieces: {} vs {}", before.len(), stickers.len());
+        assert_eq!(after.len(), stickers.len(), "expected only the {} real stickers, got {after:?}", stickers.len());
+
+        for &(x, y, _, _, _, peak, _) in &stickers {
+            let b = nearest(&before, x, y).unwrap_or_else(|| panic!("before missed sticker ({x}, {y}) peak {peak}"));
+            let a = nearest(&after, x, y).unwrap_or_else(|| panic!("after missed sticker ({x}, {y}) peak {peak}"));
+            assert!((a.x - x).hypot(a.y - y) < 0.6, "sticker ({x}, {y}) off truth: {a:?}");
+            let shift = (a.x - b.x).hypot(a.y - b.y);
+            assert!(shift <= 0.05, "sticker ({x}, {y}) centre shifted by {shift:.4} px (before {b:?}, after {a:?})");
+        }
+    }
+
+    #[test]
+    fn keeps_real_stickers_when_laser_lines_saturate_on_bright_surfaces() {
+        // Saturated 250 laser lines on a bright surface: the ceiling (150) keeps a 162 Dark
+        // sticker, and the saturated-wide check keeps a 250 sticker crossed by a 250 line, while
+        // still rejecting a dim 95 rim piece.
+        let mut img = blank(1280, 1024, 16);
+        draw_crossing_families(&mut img, 250.0, 245.0, 1.4);
+
+        // Dim widened rim piece on a saturated line: rejected.
+        draw_gaussian_line(&mut img, 300.0, 400.0, 1.15, 1.4, 250.0);
+        draw_ellipse_max(&mut img, 300.0, 400.0, 8.0, 6.0, 0.2, 95.0);
+
+        // Uncrossed Dark sticker at lower brightness limit (162).
+        draw_ellipse(&mut img, 640.0, 300.0, 26.0, 26.0, 0.0, 16.0);
+        draw_ellipse(&mut img, 640.3, 300.4, 12.0, 12.0, 0.0, 162.0);
+
+        // Saturated 6 mm sticker (250) crossed by a saturated 250 laser line.
+        draw_ellipse(&mut img, 900.0, 600.0, 28.0, 28.0, 0.0, 16.0);
+        draw_ellipse(&mut img, 900.5, 600.2, 15.0, 14.0, 0.1, 250.0);
+        draw_gaussian_line(&mut img, 902.0, 600.0, 1.15, 1.4, 250.0);
+
+        let cfg = cross_lines_dark_1280();
+        let before = detect_markers_inner(&img, &cfg, true, None);
+        let after = detect_markers_inner(&img, &cfg, false, None);
+        assert!(before.len() >= 3, "pre-change should include the 95 rim piece: {before:?}");
+        assert_eq!(after.len(), 2, "must keep both real stickers and drop the rim piece: {after:?}");
+        for &(x, y) in &[(640.3f32, 300.4f32), (900.5, 600.2)] {
+            let a = nearest(&after, x, y).unwrap();
+            let b = nearest(&before, x, y).unwrap();
+            assert!((a.x - b.x).hypot(a.y - b.y) <= 0.05);
+        }
+    }
+
+    #[test]
+    fn runtime_switch_values_parse_and_serde_defaults_stay_off() {
+        assert_eq!(LinePiecesEnv::parse(Some("keep")), LinePiecesEnv::Keep);
+        assert_eq!(LinePiecesEnv::parse(Some(" KEEP ")), LinePiecesEnv::Keep);
+        assert_eq!(LinePiecesEnv::parse(Some("On")), LinePiecesEnv::On);
+        for other in [None, Some(""), Some("reject"), Some("0"), Some("off")] {
+            assert_eq!(LinePiecesEnv::parse(other), LinePiecesEnv::Unset, "{other:?}");
+        }
+        assert_eq!((LinePiecesEnv::Keep.forced(), LinePiecesEnv::On.forced(), LinePiecesEnv::Unset.forced()), (Some(false), Some(true), None));
+
+        // Legacy JSON without the new fields deserializes cleanly with all line-piece rules off.
+        let legacy = r#"{
+            "min_peak": 60,
+            "min_contrast": 35.0,
+            "background_radius": 20,
+            "level": 0.5,
+            "min_area": 6,
+            "max_area": 3000,
+            "max_elongation": 3.0,
+            "min_fill": 0.7,
+            "ring_px": 3,
+            "max_bright_ring": 0.04
+        }"#;
+        let parsed: DetectorConfig = serde_json::from_str(legacy).expect("legacy DetectorConfig JSON");
+        assert_eq!(parsed, DetectorConfig::default());
+        assert!(!parsed.reject_line_pieces);
+        assert_eq!((parsed.on_line_peak_margin, parsed.line_peak_margin, parsed.line_peak_ceiling, parsed.round_keep_ratio), (0.0, 0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn keep_switch_restores_the_rules_off_detections() {
+        // The switch argument of `detect_markers_inner` (what `keep` sets) gives exactly the
+        // detections of a config with the rules off, which keeps the false piece.
+        let mut img = blank(640, 512, 16);
+        draw_gaussian_line(&mut img, 200.0, 256.0, 1.15, 1.4, 88.0);
+        draw_ellipse_max(&mut img, 200.0, 256.0, 7.0, 5.5, 0.1, 92.0);
+        let cfg = DetectorConfig { min_peak: 25, min_contrast: 15.0, max_bright_ring: 0.1, max_elongation: 5.0, suppress_lines_px: 3, ..cross_lines_dark_1280() };
+        let kept_switch = detect_markers_inner(&img, &cfg, true, None);
+        assert_eq!(kept_switch, detect_markers_inner(&img, &rules_off(&cfg), false, None));
+        assert!(!kept_switch.is_empty(), "keep switch should leave the false piece");
+        assert!(detect_markers_inner(&img, &cfg, false, None).is_empty(), "rules on should drop it");
+    }
+
+    /// A sticker of radius `r` px and drawn grey `peak` on a dark surround, softened by a box
+    /// blur of half size 1 (a small or far sticker is blurred: its measured peak is lower than
+    /// the grey it was drawn with) and an optional soft halo (`halo`: grey of a skirt 2.5 px
+    /// wide at the rim and a fainter one 5 px wide), composed with `max`.
+    fn draw_soft_sticker(img: &mut RgbImage, x: f32, y: f32, r: f32, peak: f32, blur: bool, halo: Option<f32>) {
+        let mut tmp = blank(img.width, img.height, 16);
+        if let Some(level) = halo {
+            draw_ellipse(&mut tmp, x, y, r + 5.0, r + 5.0, 0.0, 16.0 + 0.5 * (level - 16.0));
+            draw_ellipse(&mut tmp, x, y, r + 2.5, r + 2.5, 0.0, level);
+        }
+        draw_ellipse(&mut tmp, x, y, r, r, 0.0, peak);
+        if blur {
+            tmp.data = box_blur(&tmp.data, tmp.width as usize, tmp.height as usize, 1);
+        }
+        // Clear the surround first (the stickers sit on a dark metal patch), then add.
+        draw_ellipse(img, x, y, r + 9.0, r + 9.0, 0.0, 16.0);
+        for (dst, &src) in img.data.iter_mut().zip(&tmp.data) {
+            *dst = (*dst).max(src);
+        }
+    }
+
+    /// Detections of `cfg` with the rules on and the rules off, and what the rules on did.
+    fn on_off(img: &RgbImage, cfg: &DetectorConfig) -> (Vec<Marker2D>, Vec<Marker2D>, DetectionTrace) {
+        let mut trace = DetectionTrace::default();
+        let on = detect_markers_inner(img, cfg, false, Some(&mut trace));
+        let off = detect_markers_inner(img, &rules_off(cfg), false, None);
+        (on, off, trace)
+    }
+
+    #[test]
+    fn small_dim_round_stickers_are_kept_next_to_lines_crossed_or_not() {
+        // 1.5 mm, 2 mm and 3 mm stickers (r = 3.7 / 4.9 / 7.4 px at 4.94 px/mm), sharp and blurred,
+        // drawn at 120-255, next to laser lines of 85-160: whatever the old detector found and the
+        // sticker is at least 1.35x the lines (the round-with-dark-ring rule's 1.3 with a margin),
+        // the new rules keep, at the same centre.
+        let cfg = cross_lines_dark_1280();
+        let (mut cases, mut needed_the_rule, mut lost_without, mut limit_cases) = (0, 0, 0, Vec::new());
+        for &r in &[3.7f32, 4.9, 7.4] {
+            for &blur in &[false, true] {
+                for &peak in &[120.0f32, 165.0, 255.0] {
+                    for &line in &[85.0f32, 100.0, 130.0, 160.0] {
+                        for &crossed in &[false, true] {
+                            let mut img = blank(1280, 1024, 16);
+                            draw_crossing_families(&mut img, line, line, 1.4);
+                            draw_soft_sticker(&mut img, 640.3, 512.4, r, peak, blur, None);
+                            if crossed {
+                                draw_gaussian_line(&mut img, 640.3, 512.4, 1.15, 1.4, line);
+                            }
+                            let (on, off, trace) = on_off(&img, &cfg);
+                            let found = nearest(&off, 640.3, 512.4);
+                            let Some(old) = found else { continue };
+                            let new = nearest(&on, 640.3, 512.4);
+                            // The grey the sticker really has after the blur.
+                            let mut solo = blank(1280, 1024, 16);
+                            draw_soft_sticker(&mut solo, 640.3, 512.4, r, peak, blur, None);
+                            let true_peak = *solo.data.iter().max().unwrap() as f32;
+                            let ratio = true_peak / line;
+                            cases += 1;
+                            // A 1.5-2 mm sticker with a line through it loses the core under the
+                            // line (old detector: a piece of grey 40-70): no guarantee for it.
+                            if ratio >= 1.35 && !(crossed && r < 6.0) {
+                                let new = new.unwrap_or_else(|| panic!("lost: r={r} blur={blur} peak={peak} line={line} crossed={crossed} (old {old:?}, rejected {:?})", trace.rejected));
+                                assert!((new.x - old.x).hypot(new.y - old.y) <= 0.05, "centre moved: r={r} blur={blur} peak={peak} line={line} {old:?} -> {new:?}");
+                                assert_eq!(on.len(), off.len(), "extra detections: {on:?}");
+                                needed_the_rule += trace.rescued.len();
+                                // Without the round-with-dark-ring rule the same scene loses it
+                                // (the test bites).
+                                if !trace.rescued.is_empty() {
+                                    let no_rescue = DetectorConfig { round_keep_ratio: 0.0, ..cfg.clone() };
+                                    lost_without += usize::from(nearest(&detect_markers_inner(&img, &no_rescue, false, None), 640.3, 512.4).is_none_or(|m| (m.x - old.x).hypot(m.y - old.y) > 0.5));
+                                }
+                            } else if new.is_none() {
+                                limit_cases.push((r, blur, peak, line, crossed, ratio));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("{cases} cases, {needed_the_rule} kept by the round rule, {lost_without} lost without it, {} dim cases outside the guarantee (peak under ~1.35x the lines)", limit_cases.len());
+        assert!(cases > 100 && needed_the_rule >= 6, "{cases} cases, {needed_the_rule} rescues");
+        assert!(lost_without >= 6, "without the round rule only {lost_without} stickers were lost");
+    }
+
+    #[test]
+    fn a_soft_halo_round_a_sticker_does_not_make_it_a_line_piece() {
+        // Uncrossed and crossed stickers with a soft halo (rim skirt at 35 % of the contrast, and
+        // a fainter one beyond): kept at the old centre.
+        let cfg = cross_lines_dark_1280();
+        for &(r, peak, line, crossed) in &[(7.4f32, 200.0f32, 90.0f32, false), (7.4, 200.0, 90.0, true), (4.9, 150.0, 85.0, false), (7.4, 255.0, 120.0, true)] {
+            let mut img = blank(1280, 1024, 16);
+            draw_crossing_families(&mut img, line, line, 1.4);
+            draw_soft_sticker(&mut img, 640.3, 512.4, r, peak, false, Some(16.0 + 0.3 * (peak - 16.0)));
+            if crossed {
+                draw_gaussian_line(&mut img, 640.3, 512.4, 1.15, 1.4, line);
+            }
+            let (on, off, trace) = on_off(&img, &cfg);
+            let old = nearest(&off, 640.3, 512.4).unwrap_or_else(|| panic!("old detector misses r={r} peak={peak}"));
+            let new = nearest(&on, 640.3, 512.4).unwrap_or_else(|| panic!("halo sticker lost: r={r} peak={peak} line={line} crossed={crossed}: {:?}", trace.rejected));
+            assert!((new.x - old.x).hypot(new.y - old.y) <= 0.05, "{old:?} -> {new:?}");
+            assert_eq!(on.len(), off.len());
+        }
+    }
+
+    #[test]
+    fn rule_b_alone_drops_an_isolated_lump_and_keeps_a_bright_sticker() {
+        // Only the image-wide brightness rule (no line-piece continuation rule, no round rule):
+        // a disconnected lump of 96 over lines of 88 goes, stickers of 200 stay.
+        let mut img = blank(1280, 1024, 16);
+        draw_crossing_families(&mut img, 88.0, 94.0, 1.4);
+        draw_ellipse_max(&mut img, 554.0, 500.0, 14.0, 6.5, 1.5, 96.0);
+        draw_soft_sticker(&mut img, 900.3, 300.2, 7.4, 200.0, false, None);
+        let rule_b = DetectorConfig { reject_line_pieces: false, on_line_peak_margin: 0.0, round_keep_ratio: 0.0, ..cross_lines_dark_1280() };
+        let off = detect_markers_inner(&img, &rules_off(&rule_b), false, None);
+        let on = detect_markers_inner(&img, &rule_b, false, None);
+        let at = |found: &[Marker2D], x: f32, y: f32| found.iter().any(|m| (m.x - x).hypot(m.y - y) < 25.0);
+        assert!(at(&off, 554.0, 500.0), "the old detector sees the lump: {off:?}");
+        assert!(!at(&on, 554.0, 500.0), "rule B alone drops the lump: {on:?}");
+        let (a, b) = (nearest(&on, 900.3, 300.2).unwrap(), nearest(&off, 900.3, 300.2).unwrap());
+        assert!((a.x - b.x).hypot(a.y - b.y) <= 0.05);
+        // The same rule B with the round rule: the lump is not round enough (14 x 6.5) and stays out.
+        let with_round = DetectorConfig { round_keep_ratio: 1.3, ..rule_b };
+        assert!(!at(&detect_markers_inner(&img, &with_round, false, None), 554.0, 500.0));
+    }
+
+    #[test]
+    fn a_small_round_sticker_found_only_on_the_filled_image_is_kept_by_the_round_rule() {
+        // A 1.2 mm sticker (r = 3 px) is smaller than the opening: only the line-filled pass sees
+        // it ("added" branch). Grey 120 over lines of 85 is under rule B's 135; the round rule
+        // keeps it; over lines of 140 (ratio 0.86) nothing can.
+        let cfg = cross_lines_dark_1280();
+        let mut img = blank(1280, 1024, 16);
+        draw_crossing_families(&mut img, 85.0, 85.0, 1.4);
+        draw_soft_sticker(&mut img, 640.3, 512.4, 3.0, 120.0, false, None);
+        let (on, off, trace) = on_off(&img, &cfg);
+        assert_eq!(off.len(), 1, "{off:?}");
+        assert_eq!(on, off);
+        assert!(trace.rescued.iter().any(|r| r.filled_pass), "found on the filled image: {trace:?}");
+        let no_round = DetectorConfig { round_keep_ratio: 0.0, ..cfg };
+        assert!(detect_markers_inner(&img, &no_round, false, None).is_empty(), "without the round rule it is dropped");
+    }
+
+    #[test]
+    fn an_oblique_sticker_cut_down_by_the_opening_is_replaced_by_its_full_region() {
+        // An oblique sticker (14 x 3.9 px semi-axes at 28 degrees, grey 130) the opening cuts
+        // down to a round piece. The piece is kept (round, ring dark, 1.4x the lines); the larger
+        // region of the filled image replaces it although it is not round: same detection as the
+        // old detector (area 83, peak 130), not the piece (area 49, peak 45).
+        let cfg = cross_lines_dark_1280();
+        let mut img = blank(1280, 1024, 16);
+        draw_crossing_families(&mut img, 90.0, 90.0, 1.4);
+        draw_ellipse(&mut img, 640.0, 512.0, 24.0, 14.0, 0.5, 16.0);
+        draw_ellipse(&mut img, 640.0, 512.0, 7.0, 3.9, 0.5, 130.0);
+        let (on, off, trace) = on_off(&img, &cfg);
+        assert_eq!(off.len(), 1, "{off:?}");
+        assert_eq!(on, off, "replacement is not judged again; trace {trace:?}");
+        assert!(on[0].peak >= 120.0 && on[0].area > 70.0, "{:?}", on[0]);
+    }
+
+    #[test]
+    fn the_rule_comparison_names_the_old_detections_the_new_rules_lost() {
+        let mut img = blank(1280, 1024, 16);
+        draw_crossing_families(&mut img, 88.0, 94.0, 1.4);
+        draw_ellipse_max(&mut img, 554.0, 500.0, 14.0, 6.5, 1.5, 96.0);
+        draw_soft_sticker(&mut img, 900.3, 300.2, 7.4, 200.0, false, None);
+        draw_soft_sticker(&mut img, 300.3, 700.2, 4.9, 125.0, true, None);
+        let cmp = compare_rules(&img, &rules_off(&cross_lines_dark_1280()), &cross_lines_dark_1280());
+        assert_eq!(cmp.old.len(), 3, "{:?}", cmp.old);
+        assert_eq!(cmp.new.len(), 2, "{:?}", cmp.new);
+        assert_eq!(cmp.lost.len(), 1);
+        assert!((cmp.lost[0].x - 554.0).abs() < 20.0, "the lump is what is lost: {:?}", cmp.lost);
+        assert!(cmp.trace.rejected.iter().any(|r| r.rule == RejectRule::LineLevel));
+        assert_eq!(cmp.trace.ring_dark, vec![true, true]);
+    }
+
+    #[test]
+    fn the_trace_lists_rejected_candidates_with_their_rule() {
+        let mut img = blank(1280, 1024, 16);
+        draw_crossing_families(&mut img, 88.0, 94.0, 1.4);
+        draw_ellipse_max(&mut img, 554.0, 500.0, 14.0, 6.5, 1.5, 96.0);
+        draw_soft_sticker(&mut img, 900.3, 300.2, 7.4, 200.0, false, None);
+        let (on, _, trace) = on_off(&img, &cfg_dark());
+        assert_eq!(on.len(), 1);
+        assert_eq!(trace.ring_dark, vec![true]);
+        assert!(trace.line_level.is_some_and(|l| (80.0..=100.0).contains(&l)), "{:?}", trace.line_level);
+        assert!(trace.rejected.iter().any(|r| (r.marker.x - 554.0).abs() < 20.0 && r.rule == RejectRule::LineLevel), "{:?}", trace.rejected);
+    }
+
+    fn cfg_dark() -> DetectorConfig {
+        cross_lines_dark_1280()
+    }
+
+    /// The environment path: `detect_markers` reads `SCANCRAFT_MARKER_LINE_PIECES` once per
+    /// process, so it cannot be flipped in a test; this one runs in a child process of the test
+    /// binary (see `environment_keep_switches_the_rules_off_in_detect_markers`).
+    #[test]
+    #[ignore = "run by environment_keep_switches_the_rules_off_in_detect_markers in a child process"]
+    fn env_switch_child() {
+        let mut img = blank(640, 512, 16);
+        draw_gaussian_line(&mut img, 200.0, 256.0, 1.15, 1.4, 88.0);
+        draw_ellipse_max(&mut img, 200.0, 256.0, 7.0, 5.5, 0.1, 92.0);
+        let cfg = DetectorConfig { min_peak: 25, min_contrast: 15.0, max_bright_ring: 0.1, max_elongation: 5.0, suppress_lines_px: 3, ..cross_lines_dark_1280() };
+        let expect_keep = std::env::var(LINE_PIECES_ENV).is_ok_and(|v| v.eq_ignore_ascii_case("keep"));
+        assert_eq!(keep_line_pieces_switch(), expect_keep);
+        let found = detect_markers(&img, &cfg);
+        assert_eq!(found.is_empty(), !expect_keep, "detect_markers with the variable {:?}: {found:?}", std::env::var(LINE_PIECES_ENV));
+        let (traced, _) = detect_markers_traced(&img, &cfg);
+        assert_eq!(traced, found);
+    }
+
+    #[test]
+    fn environment_keep_switches_the_rules_off_in_detect_markers() {
+        let exe = std::env::current_exe().unwrap();
+        let run = |value: Option<&str>| {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", "detect::tests::env_switch_child", "--ignored", "--test-threads=1"]).env_remove(LINE_PIECES_ENV);
+            if let Some(v) = value {
+                cmd.env(LINE_PIECES_ENV, v);
+            }
+            let out = cmd.output().expect("run the test binary");
+            let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && text.contains("1 passed"), "child with {value:?} failed:\n{text}");
+        };
+        run(None);
+        run(Some("keep"));
+        run(Some("KEEP"));
+        run(Some("on"));
     }
 }

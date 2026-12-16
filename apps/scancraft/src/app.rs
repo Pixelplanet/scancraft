@@ -2764,6 +2764,7 @@ impl ScanCraftApp {
             laser_metro: None,
             live_mask_off: None,
             transport: self.connection.as_ref().map(|c| c.info.active_transport.clone()),
+            marker_line_pieces: false,
         }
     }
 
@@ -2972,6 +2973,10 @@ impl ScanCraftApp {
                     self.live_color_frame_index = None;
                     // The capture record of the pass: one session per capture.
                     // A marker map capture keeps no pass and no capture record (only the map).
+                    // The line-piece rules of the marker detector are the pass's own setting: a new
+                    // pass has them (Cross Lines + Dark), a pass from before them keeps detecting as
+                    // it did. A marker map capture has no pass of its own: the rules of a new pass.
+                    config.marker_line_pieces = self.passes.iter().find(|p| p.id == id).map_or_else(|| scancraft_pipeline::marker_line_pieces_default(&scan_config), |p| p.meta.marker_line_pieces);
                     let session = if self.marker_maps.capturing() { None } else { self.begin_capture_record(id, &scan_config, &config, &start, verb == "Continuing") };
                     self.active_segment = session.as_ref().map(|(_, seg)| *seg);
                     // The recording describes itself from the start (calibration, stream layout,
@@ -5903,6 +5908,9 @@ impl ScanCraftApp {
             "point_budget": self.settings.point_budget,
             "live_ai_segment": live_ai_setting,
             "live_mask_off": worker.live_mask_off.as_deref().filter(|_| live_ai_setting),
+            // The marker detector's line-piece rules: whether they ran, their numbers and the
+            // value of SCANCRAFT_MARKER_LINE_PIECES. A replay of this session reads `enabled`.
+            "marker_line_pieces": scancraft_pipeline::marker_line_pieces_record(scan_config, worker.marker_line_pieces),
         });
         let pass = self.passes.iter_mut().find(|p| p.id == id)?;
         let tracker = format!("{:?}", project::tracker_config(scan_config, pass.meta.device.as_ref(), pass.meta.dense_marker_fusion));
