@@ -331,7 +331,7 @@ Summary lines of the final runs are in §6.6.
 
 ### 6.4 After screenshots
 
-`after-01` … `after-15` in this folder: idle, Hybrid HD + Color capturing, tracking lost and turntable no table at 1440×900 (01–04), 1280×720 (05–08) and 1100×680 (09–12); 13 narrow capturing and 14 narrow idle at 900×640; 15 Peek open while capturing at 1440×900. Generated on Linux (Xvfb, software GL) with `scancraft --mock --mock-modes pop4 --open <demo project> --auto "size:W,H,…"`. All were looked at: no overlap, clipping or unreadable text. The simulator pass shows no points under software GL, so the 3D view is empty, as in the `current-*` set.
+`after-01` … `after-15` in this folder: idle, Hybrid HD + Color capturing, tracking lost and turntable no table at 1440×900 (01–04), 1280×720 (05–08) and 1100×680 (09–12); 13 narrow capturing and 14 narrow idle at 900×640; 15 Peek open while capturing at 1440×900; 16–20 from the review rounds (marker capture with the legend at 1440×900 and 1100×680, Peek and the inspector open while capturing at 1440×900 and 1280×720, the inspector open while capturing at 1100×680). Generated on Linux (Xvfb, software GL) with `scancraft --mock --mock-modes pop4 --open <demo project> --auto "size:W,H,…"`. All were looked at: no overlap, clipping or unreadable text. The simulator pass shows no points under software GL, so the 3D view is empty, as in the `current-*` set.
 
 ### 6.5 Differences from the mockups, and why
 
@@ -388,3 +388,27 @@ rerun of those four together: 3 passed, 1 failed (the reopened-pass test); that 
 
 The failures are capture / replay tests ("the scanner stopped sending frames") of the load-flaky kind described above, none touches the Camera View. Both new tests pass in the full run.
 
+#### Second review round
+
+- **Inspector height in Capture Focus (medium), fixed.** The inspector was given the pass list's 120 pt minimum because the camera card is wider than the Browser column (`inspector_bottom = browser_bottom`). In Capture Focus nothing sits above it, so it now runs down to the navigation bar's pill like the Peek list (`ui_viewport.rs:472`); the navigation bar's rectangle is kept in `ScanCraftApp::nav_rect` (`ui_viewport.rs:346`, `app.rs:781`) so the test can check against it. `peek_and_the_inspector_never_cover_each_other_while_capturing` now asserts, at 1440×900 / 1280×720 / 1100×680: inspector height at least 300 / 200 / 180 pt, right of the cameras and the chip, clear of the navigation bar, list and inspector disjoint and ordered cameras | list | inspector with Peek open, the cameras unmoved, and after Peek closes the inspector has exactly the rectangle it had before (the old closing check held for almost any layout). It failed before: inspector `[408,131]-[688,251]`, 120 pt high. Screenshots `after-18` (1440×900, Peek open), `after-19` (1280×720, Peek open), `after-20` (1100×680, no Peek).
+- **Forwarder queue (low), fixed.** `app.rs:3171` `update_channel`: the forwarder now holds no update; it reserves the one place in the window's queue (capacity 1) before it takes the next update from the worker's channel (capacity 4). The worker's `ui.capacity() > 0` test therefore turns false when the window takes nothing, as before (at most 4 queued for the worker plus 1 for the window, instead of 4 + 4 + 1 in flight), and each update still wakes the window. Test `the_wake_forwarder_keeps_the_workers_backpressure`: 20 sends without polling, at most 5 accepted and `capacity() == 0`; one poll gives room again. Before: 9 accepted.
+- **Stale feed picture when idle (low), fixed.** `app.rs:3207` `upload_pending`, `app.rs:3243` in `repaint_after`: while a feed the card shows still has a picture waiting for its texture upload, one more frame is requested (`ANIMATION_FRAME`), so a feed switch or the first frame of a newly shown feed with no stream running does not wait for the next mouse move. Test `a_feed_switch_with_a_waiting_picture_draws_once_more_while_idle` (quiet before, one frame after the switch, quiet after the upload).
+- **"Power" label (low), glossary changed.** The code says "Power" in every layout (`ui_panels.rs:2379`); the 54 pt label column would shorten the slider track for "Laser power" (tracks must stay ≥ 55 pt, tested). The glossary (`ui-wording.md`, *Camera View*) now says the same: **Laser** the exposure in ms, **Power** the level in every layout, hover "Laser power (1-10)".
+- **Test tidy (low).** `the_primary_feed_follows_the_setup_until_the_user_chooses` (`app.rs:7601`): the unused `seg_colour` is gone and the manual choice now comes from a real click on the Colour segment of the switch.
+- **Red patch at the bottom left of `after-16` (the first version).** Not pinned to a cause, and probably not UI: it lay under the camera card (so in the 3D view's layer), was filled with scene colour and sat on the red world X axis. It did not return in 11 later runs of the same script (two retakes, four more runs, the new set), and the new `after-16` has only the thin axis line. The point sprites have a constant pixel size (`scene.wgsl`), so a close point cannot blow up. Treated as a software-GL rendering fluke of the 3D view; if it shows on a real GPU it is a renderer question, not a layout one.
+
+Test runs after this round (release, same sandbox):
+
+```
+cargo test --release --no-fail-fast -p scancraft-ui
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+
+cargo test --release --no-fail-fast -p scancraft --bin scancraft -- --skip discovery
+run 1: test result: FAILED. 651 passed; 4 failed; 28 ignored; 0 measured; 2 filtered out; finished in 268.27s
+       (mock_capture_with_color_populates_rgb_keyframes_by_default, raw_recording_can_be_turned_off_and_the_simulator_is_not_recorded_by_default,
+        review_no_reprojection_on_ui, scanner_button_play_starts_and_stops_a_capture; the four rerun together: 9 passed, 0 failed)
+run 2 (--test-threads=3): test result: FAILED. 653 passed; 2 failed; 28 ignored; 0 measured; 2 filtered out; finished in 315.34s
+       (a_stop_keeps_the_frame_the_worker_had_queued_in_the_capture_files, review_continued_colour_preserves_each_image_and_pose; each run alone 3 of 3: ok)
+```
+
+The failures are the simulator capture / recording tests that time out under load ("the scanner stopped sending frames"), a different set each run, as in §6.6 and on the base commit; they do not use the window's update forwarder (`repaint` is unset in them). New tests of this round: `peek_and_the_inspector_never_cover_each_other_while_capturing` (rewritten), `the_wake_forwarder_keeps_the_workers_backpressure`, `a_feed_switch_with_a_waiting_picture_draws_once_more_while_idle`; the first two failed before the fixes (checked by reverting the fixes), the third was written with its fix.

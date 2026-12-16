@@ -777,6 +777,8 @@ pub struct ScanCraftApp {
     pub inset_secondary_off: bool,
     /// Capture Focus: the Browser is peeked open as an overlay.
     pub browser_peek: bool,
+    /// Where the navigation bar was drawn last frame (layout tests keep the cards clear of it).
+    pub nav_rect: egui::Rect,
     /// The camera views drawn by the last Camera View card.
     pub feeds_shown: std::cell::Cell<FeedSet>,
     /// The newest picture of each feed that was not uploaded because no card showed it; uploaded
@@ -1207,6 +1209,7 @@ impl ScanCraftApp {
             inset_secondary: None,
             inset_secondary_off: false,
             browser_peek: false,
+            nav_rect: egui::Rect::NOTHING,
             feeds_shown: std::cell::Cell::new(FeedSet::ALL),
             pending_feed_images: [None, None, None],
             repaint: None,
@@ -3162,18 +3165,17 @@ impl ScanCraftApp {
     /// The channel a worker reports its frames through. With a window to wake (`repaint`) the
     /// updates pass a small forwarder that requests a repaint as each one arrives, so a capture
     /// draws when there is something new instead of on a timer ([`repaint_after`](Self::repaint_after)).
+    /// The forwarder holds no update of its own: it reserves a place in the window's queue (one
+    /// update deep) before it takes the next from the worker's channel, so the worker's channel
+    /// fills, and the worker stops building previews, when the window takes nothing.
     fn update_channel(&self) -> (mpsc::Sender<ScanUpdate>, mpsc::Receiver<ScanUpdate>) {
         let Some(ctx) = self.repaint.clone() else { return mpsc::channel(4) };
         let (tx, mut raw) = mpsc::channel::<ScanUpdate>(4);
-        let (forward, rx) = mpsc::channel::<ScanUpdate>(4);
+        let (forward, rx) = mpsc::channel::<ScanUpdate>(1);
         self.rt.spawn(async move {
-            while let Some(update) = raw.recv().await {
-                // Wake the window first: when its queue is full the send waits for the window to
-                // take an update, so the wake must not depend on the send.
-                ctx.request_repaint();
-                if forward.send(update).await.is_err() {
-                    break;
-                }
+            while let Ok(place) = forward.reserve().await {
+                let Some(update) = raw.recv().await else { break };
+                place.send(update);
                 ctx.request_repaint();
             }
             // The worker ended: the next frame notices (a disconnected channel is the end).
@@ -3199,6 +3201,12 @@ impl ScanCraftApp {
             };
             t.as_ref().map(|t| t.size())
         })
+    }
+
+    /// Whether a feed the Camera View shows has a picture that is not uploaded yet.
+    fn upload_pending(&self) -> bool {
+        let shown = self.feeds_shown.get();
+        [(0, InsetView::Ir), (1, InsetView::Depth), (2, InsetView::Color)].into_iter().any(|(slot, view)| shown.has(view) && self.pending_feed_images[slot].is_some())
     }
 
     /// Uploads the newest picture of every feed the Camera View shows (`feeds_shown`), whether it
@@ -3229,6 +3237,12 @@ impl ScanCraftApp {
     /// catches a stream that ended, the elapsed-time counters and toasts. A frame that took new
     /// updates needs nothing more: it drew them.
     pub fn repaint_after(&self) -> Option<Duration> {
+        // A feed the card shows has a picture waiting to be uploaded (a feed switch with no stream
+        // running, or the first frame of a feed that was not shown): one more frame uploads it,
+        // and nothing else would draw before the next input.
+        if self.upload_pending() {
+            return Some(ANIMATION_FRAME);
+        }
         if self.passes.iter().any(|p| p.layer.pending_colour.is_some()) || self.stream_start.is_some() || self.preview_starting || self.connecting || self.discovering || self.busy.is_some() || self.view_follow.easing() {
             return Some(ANIMATION_FRAME);
         }
@@ -7617,11 +7631,15 @@ mod tests {
         alert_frames(&mut app, &ctx, 1440.0, 900.0);
         assert_eq!(app.inset_view, InsetView::Ir, "the default follows the setup");
         // Clicking the switch (IR | Depth | Colour) is the user's choice.
+        assert!(!app.inset_view_manual);
         let layout = layout_of(&app);
-        let seg_colour = egui::pos2(layout.card.left() + 4.0 + 164.0 * 0.83, layout.card.top() + 4.0 + 13.0);
-        let _ = seg_colour;
-        app.inset_view = InsetView::Color;
-        app.inset_view_manual = true;
+        // Side by side the switch ends at the histogram's right edge; "Colour" is its right third.
+        let at = egui::pos2(layout.histogram.right() - 28.0, layout.card.top() + 4.0 + 13.0);
+        let click = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let input = |events: Vec<egui::Event>| egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 842.0))), events, ..Default::default() };
+        let _ = crate::test_frame::run_ui(&ctx, input(vec![egui::Event::PointerMoved(at), click(true)]), |ui| crate::ui_viewport::central(&mut app, ui));
+        let _ = crate::test_frame::run_ui(&ctx, input(vec![click(false)]), |ui| crate::ui_viewport::central(&mut app, ui));
+        assert!(app.inset_view_manual && app.inset_view == InsetView::Color, "the click is the user's choice");
         app.scan_config.tracking = TrackingMode::Feature;
         app.scan_config.color_texture = true;
         alert_frames(&mut app, &ctx, 1440.0, 900.0);
@@ -7726,7 +7744,7 @@ mod tests {
 
     #[test]
     fn peek_and_the_inspector_never_cover_each_other_while_capturing() {
-        for (w, h) in [(1440.0, 900.0), (1280.0, 720.0), (1100.0, 680.0)] {
+        for (w, h, min_h) in [(1440.0, 900.0, 300.0), (1280.0, 720.0, 200.0), (1100.0, 680.0, 180.0)] {
             let (mut app, ctx) = focus_app([640, 512]);
             for id in 1..=3 {
                 add_pass(&mut app, id, AlignState::Unaligned);
@@ -7738,19 +7756,25 @@ mod tests {
             alert_frames(&mut app, &ctx, w, h);
             let inspector = area_rect(&ctx, "inspector_card").expect("the inspector stays open when a capture starts");
             let cam = layout_of(&app).card;
+            let chip = area_rect(&ctx, "browser_chip").unwrap();
             assert!(inspector.left() >= cam.right(), "{w}x{h}: the inspector sits right of the cameras: {inspector:?} {cam:?}");
+            assert!(inspector.left() >= chip.right() && !inspector.intersects(app.nav_rect), "{w}x{h}: clear of the chip and the navigation bar: {inspector:?} {:?}", app.nav_rect);
+            assert!(inspector.height() >= min_h, "{w}x{h}: the inspector has its height, not the 120 pt of the pass list: {inspector:?}");
+            assert!(inspector.bottom() <= app.nav_rect.top(), "{w}x{h}: it ends above the navigation bar");
             // Peek opens the pass list: the inspector moves right of it instead of lying under it.
             app.browser_peek = true;
             alert_frames(&mut app, &ctx, w, h);
             let list = area_rect(&ctx, "browser_card").expect("the overlay list");
-            let inspector = area_rect(&ctx, "inspector_card").expect("the inspector");
-            assert!(!list.intersects(inspector), "{w}x{h}: the Peek list {list:?} and the inspector {inspector:?} must not overlap");
-            assert!(inspector.left() >= list.right(), "{w}x{h}: the inspector is right of the list");
+            let inspector_peek = area_rect(&ctx, "inspector_card").expect("the inspector");
+            assert!(!list.intersects(inspector_peek), "{w}x{h}: the Peek list {list:?} and the inspector {inspector_peek:?} must not overlap");
+            assert!(list.left() >= cam.right() && inspector_peek.left() >= list.right(), "{w}x{h}: cameras, list, inspector from left to right");
+            assert!(inspector_peek.height() >= min_h && !inspector_peek.intersects(app.nav_rect) && !list.intersects(app.nav_rect), "{w}x{h}: tall enough, clear of the navigation bar");
             assert_eq!(layout_of(&app).card, cam, "{w}x{h}: the cameras do not move");
-            // Closing Peek brings the inspector back next to the cameras.
+            // Closing Peek brings the inspector back to where it was with no Peek.
             app.browser_peek = false;
             alert_frames(&mut app, &ctx, w, h);
-            assert!(area_rect(&ctx, "inspector_card").unwrap().left() < list.right() + 1.0 && area_rect(&ctx, "inspector_card").unwrap().left() >= cam.right());
+            assert_eq!(area_rect(&ctx, "inspector_card").unwrap(), inspector, "{w}x{h}: the same place and size as before Peek");
+            assert!(area_rect(&ctx, "browser_card").is_none() || !area_shown(&ctx, "browser_card"), "{w}x{h}: the list is gone");
         }
     }
 
@@ -7880,6 +7904,32 @@ mod tests {
     }
 
     #[test]
+    fn the_wake_forwarder_keeps_the_workers_backpressure() {
+        // The worker skips building previews while its channel is full (`capacity() == 0`). With a
+        // forwarder in the way that must still happen when the window does not take updates: the
+        // queue the worker sees may not hide a second queue behind it.
+        let (mut app, _ctx) = camera_view_app();
+        let ctx = egui::Context::default();
+        app.repaint = Some(ctx.clone());
+        let (tx, rx) = app.update_channel();
+        app.updates = Some(rx);
+        app.capture = Capture::Running;
+        let mut accepted = 0;
+        for _ in 0..20 {
+            if tx.try_send(scan_update(Vec::new())).is_ok() {
+                accepted += 1;
+            }
+            settle(&app);
+        }
+        assert_eq!(tx.capacity(), 0, "the worker sees a full channel when the window takes nothing");
+        assert!(accepted <= 5, "no more than the old queue (4) plus the one update waiting for the window: {accepted}");
+        // The window taking one update lets exactly one more in, and the worker's view follows.
+        assert!(app.poll_updates(&ctx));
+        settle(&app);
+        assert!(tx.capacity() > 0, "the worker sees room again after the window took one");
+    }
+
+    #[test]
     fn only_the_feeds_a_card_shows_are_uploaded() {
         let (mut app, _ctx) = camera_view_app();
         let ctx = egui::Context::default();
@@ -7923,6 +7973,39 @@ mod tests {
         tx.try_send(u).unwrap();
         app.poll_updates(&ctx);
         assert_eq!(app.color_texture.as_ref().unwrap().size(), before);
+    }
+
+    #[test]
+    fn a_feed_switch_with_a_waiting_picture_draws_once_more_while_idle() {
+        let (mut app, _ctx) = camera_view_app();
+        let ctx = egui::Context::default();
+        app.stream_start = None;
+        app.preview_starting = false;
+        app.connecting = false;
+        app.discovering = false;
+        app.busy = None;
+        app.previewing = false;
+        app.capture = Capture::Idle;
+        app.view_follow = Default::default();
+        let (tx, rx) = mpsc::channel(4);
+        app.updates = Some(rx);
+        app.ir_texture = None;
+        app.color_texture = None;
+        // A frame arrives while only IR is on screen: the colour picture waits.
+        app.feeds_shown.set(FeedSet::of(&[InsetView::Ir]));
+        let mut u = scan_update(Vec::new());
+        u.ir_image = Some(egui::ColorImage::filled([4, 4], egui::Color32::GRAY));
+        u.color_image = Some(egui::ColorImage::filled([8, 8], egui::Color32::GRAY));
+        tx.try_send(u).unwrap();
+        app.poll_updates(&ctx);
+        assert_eq!(app.repaint_after(), None, "nothing shown is waiting: an idle app draws nothing by itself");
+        // The stream is over and the user switches the card to Colour: the frame that switches has
+        // already uploaded, so it asks for one more.
+        app.feeds_shown.set(FeedSet::of(&[InsetView::Color]));
+        assert_eq!(app.repaint_after(), Some(ANIMATION_FRAME), "the waiting colour picture needs one more frame");
+        app.poll_updates(&ctx);
+        assert_eq!(app.color_texture.as_ref().map(|t| t.size()), Some([8, 8]));
+        assert_eq!(app.repaint_after(), None, "uploaded: quiet again");
     }
 
     #[test]
