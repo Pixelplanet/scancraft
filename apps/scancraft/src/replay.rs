@@ -1227,10 +1227,19 @@ enum FrameExpectation {
     Accepted,
 }
 
-/// Parses the expectations text: one `<device_ms> not_fused` or `<device_ms> accepted` per line,
-/// blank lines and `#` comments allowed.
+/// One frame the owner judged: its device time, and the capture segment (session) when the
+/// device time alone is not unique (a continued or re-started pass restarts the device clock).
 #[cfg(test)]
-fn parse_tracking_expectations(text: &str) -> Result<Vec<(u64, FrameExpectation)>, String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrameKey {
+    segment: Option<u32>,
+    device_ms: u64,
+}
+
+/// Parses the expectations text: one `<device_ms> not_fused` or `<device_ms> accepted` per line
+/// (`<segment>:<device_ms>` to name the capture segment), blank lines and `#` comments allowed.
+#[cfg(test)]
+fn parse_tracking_expectations(text: &str) -> Result<Vec<(FrameKey, FrameExpectation)>, String> {
     let mut out = Vec::new();
     for (n, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").trim();
@@ -1241,7 +1250,11 @@ fn parse_tracking_expectations(text: &str) -> Result<Vec<(u64, FrameExpectation)
         let (Some(ms), Some(what), None) = (parts.next(), parts.next(), parts.next()) else {
             return Err(format!("line {}: expected `<device_ms> not_fused|accepted`, got `{line}`", n + 1));
         };
-        let ms = ms.parse::<u64>().map_err(|_| format!("line {}: `{ms}` is not a device time in ms", n + 1))?;
+        let (segment, ms_text) = match ms.split_once(':') {
+            Some((seg, rest)) => (Some(seg.parse::<u32>().map_err(|_| format!("line {}: `{seg}` is not a segment number", n + 1))?), rest),
+            None => (None, ms),
+        };
+        let ms = FrameKey { segment, device_ms: ms_text.parse::<u64>().map_err(|_| format!("line {}: `{ms_text}` is not a device time in ms", n + 1))? };
         let what = match what {
             "not_fused" => FrameExpectation::NotFused,
             "accepted" => FrameExpectation::Accepted,
@@ -1258,13 +1271,20 @@ fn parse_tracking_expectations(text: &str) -> Result<Vec<(u64, FrameExpectation)
 fn check_tracking_expectations(
     rows: &[scancraft_io::capture::TrackRow],
     merged: &std::collections::HashSet<(u32, u64)>,
-    expectations: &[(u64, FrameExpectation)],
+    expectations: &[(FrameKey, FrameExpectation)],
 ) -> Vec<String> {
     let mut problems = Vec::new();
-    for &(ms, what) in expectations {
-        let hits: Vec<_> = rows.iter().filter(|r| r.device_ms == ms).collect();
+    for &(key, what) in expectations {
+        let ms = key.device_ms;
+        let hits: Vec<_> = rows.iter().filter(|r| r.device_ms == ms && key.segment.is_none_or(|s| s == r.segment)).collect();
         if hits.is_empty() {
-            problems.push(format!("{ms}: no replayed frame has this device time"));
+            problems.push(format!("{ms}: no replayed frame has this device time{}", key.segment.map_or(String::new(), |s| format!(" in segment {s}"))));
+        }
+        // A device time that more than one frame (of different segments) has is no single frame:
+        // the expectation must name its segment, or it would be checked against the wrong one.
+        if key.segment.is_none() && hits.iter().any(|r| r.segment != hits[0].segment) {
+            problems.push(format!("{ms}: more than one segment has a frame at this device time, name it as `<segment>:{ms}`"));
+            continue;
         }
         for row in hits {
             let fused = row.keyframe.is_some() || merged.contains(&(row.segment, row.frame));
@@ -1279,12 +1299,115 @@ fn check_tracking_expectations(
     problems
 }
 
+/// Longest device time credited to the step ceiling: a gap beyond it is a loss (and a
+/// re-location), not a stretch of motion.
+#[cfg(test)]
+const CEILING_CREDIT_MS: u64 = 1000;
+
 /// The ceiling for the step between two fused frames, fixed here and not read from the tracker:
-/// 80 mm and 30 degrees for every started 100 ms of device time between them.
+/// 20 mm and 10 degrees plus 400 mm/s and 200 degrees/s of the device time between them, the time
+/// credited up to one second (real handheld motion stays well inside; 20 mm of margin for the
+/// frame spacing and pose noise). So a 474 mm wrong re-location 600 ms after the last fused frame
+/// (ceiling 260 mm) is caught, where 80 mm per started 100 ms let it through.
 #[cfg(test)]
 fn fused_step_ceiling(dt_ms: u64) -> (f32, f32) {
-    let blocks = dt_ms.div_ceil(100).max(1) as f32;
-    (80.0 * blocks, 30.0 * blocks)
+    let seconds = dt_ms.min(CEILING_CREDIT_MS) as f32 / 1000.0;
+    (20.0 + 400.0 * seconds, 10.0 + 200.0 * seconds)
+}
+
+/// What is wrong with fusing `pose` at `ms` after a fused frame at `previous` (`None` when fine).
+/// Within [`CEILING_CREDIT_MS`] the ceiling holds whatever happened in between. After a longer gap
+/// the scanner may have been carried anywhere: the step then needs a confirmed re-location since
+/// the earlier fused frame (`relocated`), and none at all is a problem beyond the ceiling.
+#[cfg(test)]
+fn fused_step_problem(previous: (u64, &scancraft_core::Transform), ms: u64, pose: &scancraft_core::Transform, relocated: bool) -> Option<String> {
+    let dt = ms.saturating_sub(previous.0);
+    let (max_mm, max_deg) = fused_step_ceiling(dt);
+    let mm = previous.1.translation.distance(pose.translation);
+    let deg = previous.1.rotation.angle_between(pose.rotation).to_degrees();
+    if mm <= max_mm && deg <= max_deg {
+        return None;
+    }
+    if dt > CEILING_CREDIT_MS && relocated {
+        return None;
+    }
+    let why = if dt > CEILING_CREDIT_MS { "after a long gap without a confirmed re-location" } else { "within one second" };
+    Some(format!(
+        "{ms}: fused {mm:.0} mm / {deg:.0} deg from the fused frame at {}, {why} (ceiling {max_mm:.0} mm / {max_deg:.0} deg)",
+        previous.0
+    ))
+}
+
+/// The counts and problems of the recorded-tracking audit.
+#[cfg(test)]
+#[derive(Default, Debug)]
+struct TrackingAudit {
+    accepted: usize,
+    refused: usize,
+    fused: usize,
+    problems: Vec<String>,
+}
+
+/// Checks a replay's rows against what the registration gates promise, independently of the
+/// tracker's constants where it can: fusion only at a placed, confirmed pose with the support
+/// limit met, no unconfirmed jump, and [`fused_step_problem`] between fused frames.
+/// `registration_audit` is (support limit, confirmed re-location) per row.
+#[cfg(test)]
+fn audit_tracking(
+    rows: &[scancraft_io::capture::TrackRow],
+    registration_audit: &[(usize, bool)],
+    merged_frames: &std::collections::HashSet<(u32, u64)>,
+) -> TrackingAudit {
+    let mut audit = TrackingAudit::default();
+    let mut previous_accepted: Option<(u64, scancraft_core::Transform)> = None;
+    let mut previous_fused: Option<(u64, scancraft_core::Transform)> = None;
+    let mut relocated_since_fusion = false;
+    let mut previous_segment = None;
+    for (row, &(limit, confirmed)) in rows.iter().zip(registration_audit) {
+        if previous_segment != Some(row.segment) {
+            previous_segment = Some(row.segment);
+            previous_accepted = None;
+            previous_fused = None;
+            relocated_since_fusion = false;
+        }
+        let placed = matches!(row.state.as_str(), "tracking" | "slow");
+        let merged = row.keyframe.is_some() || merged_frames.contains(&(row.segment, row.frame));
+        if merged && !(placed && !row.relocalized) {
+            audit.problems.push(format!("{}: fusion at an unconfirmed pose", row.device_ms));
+        }
+        if !placed {
+            audit.refused += 1;
+            continue;
+        }
+        audit.accepted += 1;
+        relocated_since_fusion |= confirmed;
+        let pose = scancraft_core::Transform::from_rotation_translation(glam::Quat::from_array(row.rotation), glam::Vec3::from_array(row.translation));
+        let check_step = |problems: &mut Vec<String>, previous: Option<(u64, scancraft_core::Transform)>, allowed: bool| {
+            if let Some((ms, previous_pose)) = previous {
+                if row.device_ms.checked_sub(ms).is_some_and(|dt| dt <= scancraft_slam::MAX_QUICK_STEP_MS)
+                    && !allowed
+                    && scancraft_slam::large_pose_step(&previous_pose, &pose)
+                {
+                    problems.push(format!("{}: unconfirmed pose jump from {ms}", row.device_ms));
+                }
+            }
+        };
+        check_step(&mut audit.problems, previous_accepted, confirmed);
+        previous_accepted = Some((row.device_ms, pose));
+        if merged {
+            audit.fused += 1;
+            if row.inliers < limit as u64 {
+                audit.problems.push(format!("{}: fused with {} inliers, required {limit}", row.device_ms, row.inliers));
+            }
+            check_step(&mut audit.problems, previous_fused, relocated_since_fusion);
+            if let Some((ms, previous_pose)) = previous_fused {
+                audit.problems.extend(fused_step_problem((ms, &previous_pose), row.device_ms, &pose, relocated_since_fusion));
+            }
+            previous_fused = Some((row.device_ms, pose));
+            relocated_since_fusion = false;
+        }
+    }
+    audit
 }
 
 #[test]
@@ -1314,62 +1437,9 @@ fn recorded_tracking_respects_registration_gates() {
     assert_eq!(replay.missing, 0, "frames from the live log missing in replay");
     assert!(!replay.rows.is_empty(), "replay produced no tracking rows");
     assert_eq!(replay.rows.len(), replay.registration_audit.len());
-    let mut previous_accepted = None;
-    let mut previous_fused = None;
-    let mut relocated_since_fusion = false;
-    let mut accepted = 0;
-    let mut refused = 0;
-    let mut fused = 0;
-    let mut previous_segment = None;
-    for (row, &(limit, confirmed)) in replay.rows.iter().zip(&replay.registration_audit) {
-        if previous_segment != Some(row.segment) {
-            previous_segment = Some(row.segment);
-            previous_accepted = None;
-            previous_fused = None;
-            relocated_since_fusion = false;
-        }
-        let placed = matches!(row.state.as_str(), "tracking" | "slow");
-        let merged = row.keyframe.is_some() || replay.merged_frames.contains(&(row.segment, row.frame));
-        if merged {
-            assert!(placed && !row.relocalized, "{}: fusion at an unconfirmed pose", row.device_ms);
-        }
-        if !placed {
-            refused += 1;
-            continue;
-        }
-        accepted += 1;
-        relocated_since_fusion |= confirmed;
-        let pose = scancraft_core::Transform::from_rotation_translation(
-            glam::Quat::from_array(row.rotation),
-            glam::Vec3::from_array(row.translation),
-        );
-        let check_step = |previous: Option<(u64, scancraft_core::Transform)>, allowed: bool| {
-            if let Some((ms, previous_pose)) = previous {
-                if row.device_ms.checked_sub(ms).is_some_and(|dt| dt <= scancraft_slam::MAX_QUICK_STEP_MS) {
-                    assert!(allowed || !scancraft_slam::large_pose_step(&previous_pose, &pose),
-                        "{}: unconfirmed pose jump from {ms}", row.device_ms);
-                }
-            }
-        };
-        check_step(previous_accepted, confirmed);
-        previous_accepted = Some((row.device_ms, pose));
-        if merged {
-            fused += 1;
-            assert!(row.inliers >= limit as u64, "{}: fused with {} inliers, required {limit}", row.device_ms, row.inliers);
-            check_step(previous_fused, relocated_since_fusion);
-            // Independent of the tracker's own limits and constants: no step between two fused
-            // frames beyond the fixed ceiling, relocation or not.
-            if let Some((ms, previous_pose)) = previous_fused {
-                let (max_mm, max_deg) = fused_step_ceiling(row.device_ms.saturating_sub(ms));
-                let mm = previous_pose.translation.distance(pose.translation);
-                let deg = previous_pose.rotation.angle_between(pose.rotation).to_degrees();
-                assert!(mm <= max_mm && deg <= max_deg,
-                    "{}: fused {mm:.0} mm / {deg:.0} deg from the fused frame at {ms} (ceiling {max_mm:.0} mm / {max_deg:.0} deg)", row.device_ms);
-            }
-            previous_fused = Some((row.device_ms, pose));
-            relocated_since_fusion = false;
-        }
-    }
+    let audit = audit_tracking(&replay.rows, &replay.registration_audit, &replay.merged_frames);
+    assert!(audit.problems.is_empty(), "the registration audit found:\n{}", audit.problems.join("\n"));
+    let TrackingAudit { accepted, refused, fused, .. } = audit;
     let problems = check_tracking_expectations(&replay.rows, &replay.merged_frames, &expectations);
     assert!(problems.is_empty(), "expectations from {:?} not met:\n{}", expect_path, problems.join("\n"));
     let points = replay.tracker.fused_points().len();
@@ -1389,15 +1459,24 @@ mod expectation_tests {
         }
     }
 
+    fn key(segment: Option<u32>, device_ms: u64) -> FrameKey {
+        FrameKey { segment, device_ms }
+    }
+
     #[test]
     fn the_expectations_file_is_parsed_with_comments_and_refuses_nonsense() {
-        let text = "# the live collapse\n1070214 not_fused\n\n1076248 accepted  # re-lock\n";
+        let text = "# the live collapse\n1070214 not_fused\n\n1076248 accepted  # re-lock\n1:5000 not_fused\n";
         assert_eq!(
             parse_tracking_expectations(text).unwrap(),
-            vec![(1070214, FrameExpectation::NotFused), (1076248, FrameExpectation::Accepted)]
+            vec![
+                (key(None, 1070214), FrameExpectation::NotFused),
+                (key(None, 1076248), FrameExpectation::Accepted),
+                (key(Some(1), 5000), FrameExpectation::NotFused)
+            ]
         );
         assert!(parse_tracking_expectations("1070214 fused").is_err());
         assert!(parse_tracking_expectations("abc accepted").is_err());
+        assert!(parse_tracking_expectations("x:100 accepted").is_err());
         assert!(parse_tracking_expectations("1070214").is_err());
         assert!(parse_tracking_expectations("1070214 accepted extra").is_err());
     }
@@ -1410,21 +1489,121 @@ mod expectation_tests {
             row(3, 1200, "tracking", false, None),
         ];
         let merged = std::collections::HashSet::from([(0u32, 3u64)]);
-        let ok = [(1100, FrameExpectation::NotFused), (1000, FrameExpectation::Accepted), (1200, FrameExpectation::Accepted)];
+        let ok = [(key(None, 1100), FrameExpectation::NotFused), (key(None, 1000), FrameExpectation::Accepted), (key(None, 1200), FrameExpectation::Accepted)];
         assert_eq!(check_tracking_expectations(&rows, &merged, &ok), Vec::<String>::new());
         // A keyframe on the row and a merge noted for the frame both count as fused.
-        assert_eq!(check_tracking_expectations(&rows, &merged, &[(1000, FrameExpectation::NotFused)]).len(), 1);
-        assert_eq!(check_tracking_expectations(&rows, &merged, &[(1200, FrameExpectation::NotFused)]).len(), 1);
+        assert_eq!(check_tracking_expectations(&rows, &merged, &[(key(None, 1000), FrameExpectation::NotFused)]).len(), 1);
+        assert_eq!(check_tracking_expectations(&rows, &merged, &[(key(None, 1200), FrameExpectation::NotFused)]).len(), 1);
         // A tentative re-lock (lost + relocalized) is not accepted; an unknown time is an error.
-        assert_eq!(check_tracking_expectations(&rows, &merged, &[(1100, FrameExpectation::Accepted)]).len(), 1);
-        assert_eq!(check_tracking_expectations(&rows, &merged, &[(1111, FrameExpectation::NotFused)]).len(), 1);
+        assert_eq!(check_tracking_expectations(&rows, &merged, &[(key(None, 1100), FrameExpectation::Accepted)]).len(), 1);
+        assert_eq!(check_tracking_expectations(&rows, &merged, &[(key(None, 1111), FrameExpectation::NotFused)]).len(), 1);
     }
 
     #[test]
-    fn the_fused_step_ceiling_is_fixed_per_started_100_ms() {
-        assert_eq!(fused_step_ceiling(0), (80.0, 30.0));
-        assert_eq!(fused_step_ceiling(100), (80.0, 30.0));
-        assert_eq!(fused_step_ceiling(101), (160.0, 60.0));
-        assert_eq!(fused_step_ceiling(1000), (800.0, 300.0));
+    fn an_expectation_is_matched_in_its_own_segment_and_a_shared_device_time_must_name_one() {
+        // A continued pass restarts the device clock: 1000 ms exists in both segments; only the
+        // second one's frame was fused.
+        let mut second = row(7, 1000, "tracking", false, Some(9));
+        second.segment = 1;
+        let rows = vec![row(1, 1000, "lost", false, None), second];
+        let merged = std::collections::HashSet::new();
+        // Named: the first segment's frame was not fused, the second's was.
+        assert!(check_tracking_expectations(&rows, &merged, &[(key(Some(0), 1000), FrameExpectation::NotFused)]).is_empty());
+        assert_eq!(check_tracking_expectations(&rows, &merged, &[(key(Some(1), 1000), FrameExpectation::NotFused)]).len(), 1);
+        assert_eq!(check_tracking_expectations(&rows, &merged, &[(key(Some(2), 1000), FrameExpectation::NotFused)]).len(), 1, "no such segment");
+        // Not named: ambiguous, whatever the answer would have been (it used to pass or fail by
+        // whichever segment a frame belonged to).
+        let problems = check_tracking_expectations(&rows, &merged, &[(key(None, 1000), FrameExpectation::NotFused)]);
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("name it as `<segment>:1000`"), "{problems:?}");
+    }
+
+    fn fused_row(frame: u64, device_ms: u64, x: f32) -> TrackRow {
+        let mut r = row(frame, device_ms, "tracking", false, Some(frame));
+        r.translation = [x, 0.0, 0.0];
+        r.inliers = 1000;
+        r
+    }
+
+    #[test]
+    fn the_fused_step_ceiling_is_a_speed_with_a_capped_credit() {
+        assert_eq!(fused_step_ceiling(0), (20.0, 10.0));
+        let (mm, deg) = fused_step_ceiling(50);
+        assert!((mm - 40.0).abs() < 1e-3 && (deg - 20.0).abs() < 1e-3);
+        let (mm, deg) = fused_step_ceiling(600);
+        assert!((mm - 260.0).abs() < 1e-3 && (deg - 130.0).abs() < 1e-3);
+        assert_eq!(fused_step_ceiling(1000), fused_step_ceiling(60_000), "a long gap earns no more room");
+    }
+
+    /// The 2026-12-15 live failure's step: a wrong re-location 474 mm away, fused 600 ms after the
+    /// last fused frame. The old ceiling (80 mm per started 100 ms = 480 mm) let it pass.
+    #[test]
+    fn a_474_mm_step_600_ms_after_the_last_fused_frame_is_caught() {
+        let rows = vec![fused_row(1, 1000, 0.0), fused_row(2, 1600, 474.0)];
+        let audit = [(300, false), (300, false)];
+        let merged = std::collections::HashSet::new();
+        let result = audit_tracking(&rows, &audit, &merged);
+        assert_eq!(result.fused, 2);
+        assert!(result.problems.iter().any(|p| p.contains("within one second") && p.contains("474 mm")), "{:?}", result.problems);
+        // The same step with the frames 50 ms apart is caught as well, a normal sweep is not.
+        let quick = vec![fused_row(1, 1000, 0.0), fused_row(2, 1050, 60.0)];
+        assert!(!audit_tracking(&quick, &audit, &merged).problems.is_empty());
+        let sweep: Vec<TrackRow> = (0..40).map(|i| fused_row(i + 1, 1000 + 80 * i, 24.0 * i as f32)).collect();
+        let sweep_audit = vec![(300, false); sweep.len()];
+        assert_eq!(audit_tracking(&sweep, &sweep_audit, &merged).problems, Vec::<String>::new(), "300 mm/s every frame");
+    }
+
+    #[test]
+    fn after_a_long_gap_only_a_confirmed_relocation_may_move_the_fused_pose() {
+        let rows = vec![fused_row(1, 1000, 0.0), fused_row(2, 9000, 474.0)];
+        let merged = std::collections::HashSet::new();
+        let without = audit_tracking(&rows, &[(300, false), (300, false)], &merged);
+        assert!(without.problems.iter().any(|p| p.contains("long gap")), "{:?}", without.problems);
+        let with = audit_tracking(&rows, &[(300, false), (300, true)], &merged);
+        assert_eq!(with.problems, Vec::<String>::new());
+        // A short gap earns nothing from a re-location: within a second the ceiling holds.
+        let short = vec![fused_row(1, 1000, 0.0), fused_row(2, 1600, 474.0)];
+        assert!(!audit_tracking(&short, &[(300, false), (300, true)], &merged).problems.is_empty());
+    }
+
+    /// The synthetic sequences: simulator handheld sweeps through the real pipeline and tracker,
+    /// every frame fused. The ceiling must not flag any of them, and the margin is printed
+    /// (`--nocapture`): the largest step over its ceiling.
+    #[test]
+    fn simulator_sweeps_stay_inside_the_fused_step_ceiling() {
+        use scancraft_driver::mock::{MockDevice, MockMotion};
+        use scancraft_driver::{LightSource, ScanConfig, TrackingMode, TurntableMode};
+        let config = ScanConfig {
+            light: LightSource::FullFieldHd,
+            tracking: TrackingMode::Feature,
+            turntable_mode: TurntableMode::HandheldFreeform,
+            ..ScanConfig::default()
+        };
+        for (orbit_step_rad, period_ms) in [(0.015f32, 50u64), (0.04, 50), (0.025, 80)] {
+            let motion = MockMotion { orbit_step_rad, period_ms, ..MockMotion::default() };
+            let mut pipeline = scancraft_pipeline::pipeline_for(&config, 150.0, 450.0).expect("pipeline");
+            let mut tracker = scancraft_slam::Tracker::with_config(scancraft_slam::TrackerConfig { fusion_voxel_mm: 0.8, ..Default::default() });
+            let mut rows = Vec::new();
+            for i in 1..=24u64 {
+                let frame = MockDevice::scan_frame(&config, &motion, i);
+                let status = pipeline.process(&frame, &mut tracker).expect("geometry");
+                let mut r = row(i, frame.timestamp_ms, if status.state == scancraft_slam::TrackingState::Lost { "lost" } else { "tracking" }, status.relocalized, status.keyframe);
+                r.rotation = status.current_pose.rotation.to_array();
+                r.translation = status.current_pose.translation.to_array();
+                r.inliers = status.inliers as u64;
+                rows.push(r);
+            }
+            let fused_all: std::collections::HashSet<(u32, u64)> = rows.iter().map(|r| (0, r.frame)).collect();
+            let audit = vec![(0usize, false); rows.len()];
+            let result = audit_tracking(&rows, &audit, &fused_all);
+            let mut worst = 0.0f32;
+            for pair in rows.windows(2) {
+                let mm = glam::Vec3::from(pair[0].translation).distance(glam::Vec3::from(pair[1].translation));
+                worst = worst.max(mm / fused_step_ceiling(pair[1].device_ms - pair[0].device_ms).0);
+            }
+            println!("orbit {orbit_step_rad} rad / {period_ms} ms: {} frames fused, largest step {:.0} % of its ceiling", result.fused, worst * 100.0);
+            assert!(result.fused > 20, "{orbit_step_rad}: {} fused", result.fused);
+            assert_eq!(result.problems, Vec::<String>::new(), "{orbit_step_rad}");
+        }
     }
 }

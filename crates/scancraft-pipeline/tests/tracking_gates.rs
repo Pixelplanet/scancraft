@@ -153,6 +153,12 @@ fn color_sweep_sliding_off_object_stops_fusing_and_storing_keyframes() {
 }
 
 fn check_sparse_distant_relocation_refused_and_genuine_relock_accepted(tracking: TrackingMode) {
+    check_sparse_distant_relocation_after_lost_frames(tracking, 3);
+}
+
+/// `lost` frames of a flat wall (the relative support limit expires after 12), then the sparse
+/// distant views, then the genuine return.
+fn check_sparse_distant_relocation_after_lost_frames(tracking: TrackingMode, lost: u64) {
     let config = handheld_config(tracking);
     let motion = MockMotion {
         orbit_step_rad: 0.025,
@@ -176,7 +182,7 @@ fn check_sparse_distant_relocation_refused_and_genuine_relock_accepted(tracking:
 
     // Lose tracking on a flat wall so tracker is Lost at the far end of the orbit.
     // Use 3 lost frames so the next frame sits on `lost_frames % 3 == 0` (relocalisation attempt).
-    for k in 0..3u64 {
+    for k in 0..lost {
         let mut lost_frame = MockDevice::scan_frame(&config, &motion, 31 + k);
         flat_wall_depth(&mut lost_frame, 4300);
         let status = pipeline.process(&lost_frame, &mut tracker).expect("lost status");
@@ -191,8 +197,8 @@ fn check_sparse_distant_relocation_refused_and_genuine_relock_accepted(tracking:
     let kf_before = tracker.keyframes().len();
     for (offset, src_idx) in [(0u64, 1u64), (1u64, 2u64)] {
         let mut sparse = MockDevice::scan_frame(&config, &motion, src_idx);
-        sparse.frame_index = 34 + offset;
-        sparse.timestamp_ms = (34 + offset) * motion.period_ms;
+        sparse.frame_index = 31 + lost + offset;
+        sparse.timestamp_ms = (31 + lost + offset) * motion.period_ms;
         sparse.color = None;
         keep_center_patch(&mut sparse, 36, 36);
         let status = pipeline.process(&sparse, &mut tracker).expect("sparse distant status");
@@ -206,7 +212,7 @@ fn check_sparse_distant_relocation_refused_and_genuine_relock_accepted(tracking:
     assert!(tracker.take_frame_fusion().is_empty(), "{tracking:?}: sparse distant frames fused points");
 
     // Advance lost count to the next relocalisation slot (`lost_frames % 3 == 0`).
-    let mut next_idx = 36u64;
+    let mut next_idx = 33 + lost;
     while tracker.lost_frames() % 3 != 0 {
         let mut lost_frame = MockDevice::scan_frame(&config, &motion, next_idx);
         flat_wall_depth(&mut lost_frame, 4300);
@@ -235,6 +241,22 @@ fn check_sparse_distant_relocation_refused_and_genuine_relock_accepted(tracking:
     let pos_err = s2.current_pose.translation.distance(poses[1].translation);
     let rot_err = s2.current_pose.rotation.angle_between(poses[1].rotation).to_degrees();
     assert!(pos_err < 1.5 && rot_err < 0.6, "{tracking:?} relock pose mismatch: {pos_err:.2} mm / {rot_err:.2} deg");
+}
+
+/// The relative limit has expired after a long lost streak; a re-location far away with the
+/// support of the live failure (73 inliers) must still be refused and the genuine return accepted.
+#[test]
+fn feature_sparse_distant_relocation_is_refused_after_long_lost_streaks() {
+    for lost in [12, 60] {
+        check_sparse_distant_relocation_after_lost_frames(TrackingMode::Feature, lost);
+    }
+}
+
+#[test]
+fn color_sparse_distant_relocation_is_refused_after_long_lost_streaks() {
+    for lost in [30] {
+        check_sparse_distant_relocation_after_lost_frames(TrackingMode::Color, lost);
+    }
 }
 
 #[test]

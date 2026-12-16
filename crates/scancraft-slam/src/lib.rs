@@ -26,6 +26,14 @@ use scancraft_core::{BackProjection, DepthMap, EdgeFilter, ImuSample, PinholeInt
 pub use surface::{SurfaceFilter, SurfaceModel, SurfaceUpdate, View, VIEW_ROTATION_MM_PER_RAD};
 pub use voxel_map::{Surfel, VoxelMap};
 
+/// How much of the relative support limit applies ([`Tracker::relative_limit_state`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelativeLimit {
+    Active,
+    Lowered,
+    Dropped,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackingState {
     Idle,
@@ -486,11 +494,23 @@ pub const MAX_QUICK_STEP_DEG: f32 = 25.0;
 /// (the scanner may have been covered or paused), so no step limit applies.
 pub const STALE_POSE_MS: u64 = 1000;
 /// Frames or device time a tracker may be lost before the relative support limit (35 % of the
-/// recent median) is dropped and only the absolute floor and the stricter re-lock gates remain.
+/// recent median) is lowered to [`LAPSED_LIMIT_SHARE`] of it: a closer, smaller view of the scene
+/// may come back, a sliver of the part seen from somewhere else may not.
 const RELATIVE_LIMIT_EXPIRY_FRAMES: usize = 12;
 const RELATIVE_LIMIT_EXPIRY_MS: u64 = 2000;
+/// Share (percent) of the recent median the lowered limit asks. The live failure's frames had
+/// 56-123 registration inliers against a baseline of ~564-1700 (3-22 %); a real closer view of
+/// the same part keeps clearly more.
+const LAPSED_LIMIT_SHARE: usize = 15;
+/// After this many lost frames or this much device time without an accepted frame (a long pause)
+/// the lowered limit is dropped too and only the absolute floor remains: the scanner may have been
+/// carried anywhere, and the lock-out must not be for ever.
+const LAPSED_LIMIT_FRAMES: usize = 150;
+const LAPSED_LIMIT_MS: u64 = 10_000;
 /// A pose that only RGB features support must have this many times the support limit.
 const COLOUR_ALONE_FACTOR: usize = 2;
+/// Share (percent) of the last settled support a re-location far from the last accepted pose needs.
+const SUPPORT_REFERENCE_SHARE: usize = 35;
 
 /// The step (mm, degrees) that counts as a jump between two accepted poses `dt_ms` of device time
 /// apart: the quick-step limits up to [`MAX_QUICK_STEP_MS`], growing in proportion beyond it, and
@@ -619,6 +639,13 @@ pub struct Tracker {
     /// model as "no motion". `None` (the default) leaves fixed poses ungated, as before.
     fixed_conflict_limit: Option<f32>,
     support_history: std::collections::VecDeque<usize>,
+    /// Median support of the last settled baseline (the history once it held
+    /// [`MIN_SUPPORT_HISTORY`] frames), kept while the relative limit has expired or the history
+    /// restarted: a re-location far from where the scanner was lost must still reach
+    /// [`SUPPORT_REFERENCE_SHARE`] of it ([`Self::reference_limit`]). Replaced once a new baseline
+    /// has settled, cleared with the history when the registered domain really changes
+    /// ([`Self::clear_support`]).
+    support_reference: Option<usize>,
     registration_limit: usize,
     frame_time_ms: Option<u64>,
     fusion_frame: Option<u64>,
@@ -629,6 +656,13 @@ pub struct Tracker {
     /// The relative support limit had expired when the frame being registered started: whatever
     /// it accepts is the new baseline (the old frames' support says nothing about this view).
     limit_was_expired: bool,
+    /// A marker (fixed) pose refused as a jump away from the last accepted one, with the device
+    /// time of its frame: the next pose that agrees with it is taken, so one fast move (or a bad
+    /// accepted pose the markers then correct) costs a frame, not [`STALE_POSE_MS`].
+    refused_fixed_jump: Option<(u64, Transform)>,
+    /// While locating: the first fixed pose, which the next one must agree with before it ends
+    /// locating (there is no earlier pose to judge a first one against).
+    locate_fixed: Option<(u64, Transform)>,
 }
 
 impl Default for Tracker {
@@ -671,6 +705,7 @@ impl Tracker {
             locate_attempts: 0,
             fixed_conflict_limit: None,
             support_history: Default::default(),
+            support_reference: None,
             registration_limit: 0,
             frame_time_ms: None,
             fusion_frame: None,
@@ -679,6 +714,8 @@ impl Tracker {
             colour_pose: false,
             confirmed_relocation: false,
             limit_was_expired: false,
+            refused_fixed_jump: None,
+            locate_fixed: None,
         }
     }
 
@@ -721,7 +758,8 @@ impl Tracker {
         }
         self.seed = Some(Seed { points, views: views.to_vec() });
         self.seed_state = SeedState::Pending { attempts: 0 };
-        self.support_history.clear();
+        self.locate_fixed = None;
+        self.clear_support();
         self.last_accepted = None;
         self.state = TrackingState::Lost;
         true
@@ -773,10 +811,11 @@ impl Tracker {
         self.locating = true;
         self.locate_candidate = None;
         self.locate_origin = None;
+        self.locate_fixed = None;
         self.locate_attempts = 0;
         // The view the scanner finds itself in now need not look like the ones before: no relative
         // support limit from the earlier session (the absolute floor and the locating gates stay).
-        self.support_history.clear();
+        self.clear_support();
         self.last_accepted = None;
         self.unconfirmed = None;
         self.velocity = Transform::default();
@@ -846,7 +885,26 @@ impl Tracker {
     /// changes size (e.g. switching from whole-scene tracking to an object mask or turntable crop).
     /// The absolute support floor still applies on every frame while the new baseline forms.
     pub fn reset_support_history(&mut self) {
+        self.clear_support();
+    }
+
+    /// Forgets the support baseline, the reference of the far re-location rule and a pending low
+    /// support re-location: the registered domain changed (a new session, a seed, a rebuild, the
+    /// mask basis), so what the earlier frames gave says nothing about this view.
+    fn clear_support(&mut self) {
         self.support_history.clear();
+        self.support_reference = None;
+    }
+
+    /// Fewest registration surfels a re-location far from the last accepted pose needs: the
+    /// relative share of the last settled baseline, which never expires with a lost streak (the
+    /// relative limit on the frame itself does, see [`Self::relative_limit_expired`]). A frame that
+    /// can only give less is not a re-location at all: it may show a degenerate view as well as a
+    /// real, smaller one, and a wrong far pose must never be fused. Ways back: the view near where
+    /// the scanner was lost (the absolute floor only), more of the scene in view, or a new
+    /// session / seed / mask basis ([`Self::clear_support`]).
+    fn reference_limit(&self) -> usize {
+        self.support_reference.map_or(0, |median| (median * SUPPORT_REFERENCE_SHARE).div_ceil(100))
     }
 
     /// The geometric support gate used for this frame. The first view uses its occupied
@@ -865,7 +923,9 @@ impl Tracker {
     /// most of the image and cannot give more than the part they leave. The share, not the pixel
     /// count, so the floor does not depend on the sensor's resolution (never above 300, never
     /// below [`MIN_ALIGN_SURFELS`]). The relative part is 35 % of the median of the recent accepted
-    /// frames; it expires while the tracker is lost ([`Self::relative_limit_expired`]).
+    /// frames; while the tracker is lost it is lowered to 15 % and, much later, dropped
+    /// ([`Self::relative_limit_state`]). Far re-locations keep their own limit
+    /// ([`Self::reference_limit`]).
     fn minimum_support(&self, depth: Option<&DepthMap>) -> usize {
         let absolute = depth.map_or(MIN_ALIGN_SURFELS, |d| {
             let valid = d.data.iter().filter(|&&v| v != 0).count();
@@ -876,9 +936,14 @@ impl Tracker {
         for (out, &n) in history.iter_mut().zip(&self.support_history) {
             *out = n;
         }
-        let relative = if count >= MIN_SUPPORT_HISTORY && !self.relative_limit_expired() {
+        let relative = if count >= MIN_SUPPORT_HISTORY {
+            let share = match self.relative_limit_state() {
+                RelativeLimit::Active => SUPPORT_REFERENCE_SHARE,
+                RelativeLimit::Lowered => LAPSED_LIMIT_SHARE,
+                RelativeLimit::Dropped => 0,
+            };
             let median = *history[..count].select_nth_unstable(count / 2).1;
-            (median * 35).div_ceil(100)
+            (median * share).div_ceil(100)
         } else {
             0
         };
@@ -891,11 +956,22 @@ impl Tracker {
     /// also covers a pause or a stall). The relative support limit then no longer applies; the
     /// absolute floor and the stricter re-lock and confirmation gates still do.
     fn relative_limit_expired(&self) -> bool {
-        let stale = self
-            .last_accepted
-            .zip(self.frame_time_ms)
-            .is_some_and(|((ms, _), now)| now.saturating_sub(ms) >= RELATIVE_LIMIT_EXPIRY_MS);
-        stale || (self.state == TrackingState::Lost && self.lost_frames >= RELATIVE_LIMIT_EXPIRY_FRAMES)
+        self.relative_limit_state() != RelativeLimit::Active
+    }
+
+    /// How much of the relative limit applies now: all of it, [`LAPSED_LIMIT_SHARE`] of the median
+    /// after [`RELATIVE_LIMIT_EXPIRY_FRAMES`] lost frames or [`RELATIVE_LIMIT_EXPIRY_MS`] without
+    /// an accepted frame, none after [`LAPSED_LIMIT_FRAMES`] / [`LAPSED_LIMIT_MS`].
+    fn relative_limit_state(&self) -> RelativeLimit {
+        let since = self.last_accepted.zip(self.frame_time_ms).map(|((ms, _), now)| now.saturating_sub(ms));
+        let lost = if self.state == TrackingState::Lost { self.lost_frames } else { 0 };
+        if lost >= LAPSED_LIMIT_FRAMES || since.is_some_and(|d| d >= LAPSED_LIMIT_MS) {
+            RelativeLimit::Dropped
+        } else if lost >= RELATIVE_LIMIT_EXPIRY_FRAMES || since.is_some_and(|d| d >= RELATIVE_LIMIT_EXPIRY_MS) {
+            RelativeLimit::Lowered
+        } else {
+            RelativeLimit::Active
+        }
     }
 
     fn record_acceptance(&mut self, support: Option<usize>) {
@@ -907,7 +983,13 @@ impl Tracker {
                 self.support_history.pop_front();
             }
             self.support_history.push_back(inliers);
+            if self.support_history.len() >= MIN_SUPPORT_HISTORY {
+                let mut sorted: Vec<usize> = self.support_history.iter().copied().collect();
+                let mid = sorted.len() / 2;
+                self.support_reference = Some(*sorted.select_nth_unstable(mid).1);
+            }
         }
+        self.refused_fixed_jump = None;
         if let Some(ms) = self.frame_time_ms {
             self.last_accepted = Some((ms, self.current_pose));
         }
@@ -921,6 +1003,14 @@ impl Tracker {
             previous.translation.distance(pose.translation) > max_mm
                 || previous.rotation.angle_between(pose.rotation).to_degrees() > max_deg
         })
+    }
+
+    /// Whether a fixed (marker) pose agrees with an `earlier` one `(device ms, pose)` within the
+    /// speed limit for the device time between them ([`quick_step_limits`]).
+    fn fixed_pose_agrees(&self, earlier: Option<(u64, Transform)>, pose: &Transform) -> bool {
+        let (Some((ms, previous)), Some(now)) = (earlier, self.frame_time_ms) else { return false };
+        let Some((max_mm, max_deg)) = now.checked_sub(ms).and_then(quick_step_limits) else { return false };
+        previous.translation.distance(pose.translation) <= max_mm && previous.rotation.angle_between(pose.rotation).to_degrees() <= max_deg
     }
 
     /// Whether a fit that stayed near the last pose is about as good as one that jumped away
@@ -1024,7 +1114,7 @@ impl Tracker {
     /// model with [`fused_points`](Self::fused_points) (or use [`take_update`](Self::take_update)).
     fn rebuild(&mut self) {
         self.registration_model.clear();
-        self.support_history.clear();
+        self.clear_support();
         self.last_accepted = None;
         if let Some(seed) = self.seed.take() {
             for &(p, n) in &seed.points {
@@ -1369,6 +1459,15 @@ impl Tracker {
         // A fixed pose while locating is the lock: the caller hands over only fixed poses in this
         // tracker's frame (a seeded or stored marker map, a dot tracker located in the model).
         if !self.colour_pose && matches!(self.hint, Some(PoseHint { kind: HintKind::Fixed, .. })) && self.is_locating() {
+            let pose = self.hint.map(|h| h.pose).unwrap_or_default();
+            // The first pose has no earlier one to be judged against (`begin_locating` and
+            // `seed_model` forget it): the next must agree with it before anything is placed.
+            // Without a device clock there is nothing to agree over, as before.
+            let earlier = self.locate_fixed.take();
+            if self.frame_time_ms.is_some() && !self.fixed_pose_agrees(earlier, &pose) {
+                self.locate_fixed = self.frame_time_ms.map(|ms| (ms, pose));
+                return self.lost_while_locating(0, f32::INFINITY, 0.0);
+            }
             self.end_locating();
         }
 
@@ -1395,8 +1494,9 @@ impl Tracker {
                 return self.skip_frame_as_lost();
             }
             if self.is_locating() {
-                // Too sparse to locate: still locating (a candidate waiting for confirmation stays).
-                return self.lost_while_locating(0, f32::INFINITY, 0.0);
+                // Too sparse to locate: still locating (a candidate waiting for confirmation stays),
+                // and one more attempt a pending seed gives up on.
+                return self.refuse_sparse_frame();
             }
             if fixed && self.registration_model.is_empty() {
                 // Placed, but nothing to start the model with: waiting for points, not for a pose
@@ -1424,7 +1524,7 @@ impl Tracker {
         }
 
         if self.registration_model.is_empty() {
-            self.support_history.clear();
+            self.clear_support();
             return self.start_world(&oriented, &source, depth);
         }
 
@@ -1509,6 +1609,9 @@ impl Tracker {
         // Most inliers of a fit from a start without colour that passed the geometry gates but was
         // not taken (it disagreed with the colour pose, or was a jump).
         let mut independent_best = 0usize;
+        // A far re-location needs the share of the last settled support ([`Self::reference_limit`]),
+        // however long the tracker has been lost.
+        let reference_limit = self.reference_limit();
         // The pending re-location rests on the colour estimate alone: every start derived from its
         // pose (the pose itself, the IMU or velocity step from it) only repeats it.
         let confirming_colour = confirming && self.unconfirmed_by_colour;
@@ -1571,7 +1674,9 @@ impl Tracker {
                 && colour_ok
                 && self.imu_consistent(&r.pose)
             {
-                if colour_start {
+                if r.inliers < reference_limit {
+                    // Too little support for a far re-location.
+                } else if colour_start {
                     colour_candidates.push((r, c, true));
                 } else if jump_candidate.as_ref().is_none_or(|(b, _)| r.inliers > b.inliers) {
                     jump_candidate = Some((r, c));
@@ -1582,14 +1687,17 @@ impl Tracker {
         // Re-location is only tried from a settled state, not to confirm a previous re-location.
         // Re-locating tries several keyframes (each a full alignment) and can take longer than a
         // frame interval; while lost, try it on every third frame only so the app keeps up.
-        // A colour-only candidate is never judged against an unmeasured independent fit: when one
-        // exists the starts without colour run on this frame whatever its turn, and the
-        // confirmation of a colour-only re-location has them run as well.
-        let relocate_now = self.state != TrackingState::Lost || self.lost_frames % 3 == 0 || !colour_candidates.is_empty() || confirming_colour;
+        // A colour-only candidate is never judged against an unmeasured independent fit: it is
+        // taken only on a frame where the starts without colour ran (`relocation_ran`, so on the
+        // same cadence as any re-location, not on every lost frame), and the confirmation of a
+        // colour-only re-location has them run on its one frame.
+        let relocate_now = self.state != TrackingState::Lost || self.lost_frames % 3 == 0 || confirming_colour;
+        let mut relocation_ran = false;
         if accepted.is_none() && (self.unconfirmed.is_none() || confirming_colour) {
             if let Some((r, c)) = jump_candidate {
                 accepted = Some((r, c, true));
             } else if relocate_now {
+                relocation_ran = true;
                 let guesses = colour_hint
                     .map(|h| (h.pose, false, true))
                     .into_iter()
@@ -1604,7 +1712,13 @@ impl Tracker {
                         && r.rmse_mm <= self.config.max_rmse_mm
                         && c <= relock_conflict
                         && rotation_ok;
-                    if geo_ok && colour_start {
+                    // Far from the last accepted pose the support must reach the reference limit.
+                    let far = self.last_accepted.is_none_or(|(_, p)| large_pose_step(&p, &r.pose));
+                    let low = !confirming_colour && far && r.inliers < reference_limit;
+                    if geo_ok && low {
+                        // Refused: the frame can show a degenerate view (a wall, a sliver) as well
+                        // as a real, smaller one, and a far wrong pose must never be fused.
+                    } else if geo_ok && colour_start {
                         if self.colour_consistent(&r.pose) {
                             colour_candidates.push((r, c, !confirming_colour));
                         }
@@ -1624,7 +1738,7 @@ impl Tracker {
             }
         }
         let mut accepted_by_colour = false;
-        if accepted.is_none() {
+        if accepted.is_none() && (relocation_ran || (self.unconfirmed.is_some() && !confirming_colour)) {
             // The colour-only candidate with the most support, if it clears the bar.
             let wanted_relock = self.unconfirmed.is_none();
             let candidate = colour_candidates.into_iter().filter(|&(.., relock)| relock == wanted_relock).max_by_key(|(r, ..)| r.inliers);
@@ -1709,7 +1823,13 @@ impl Tracker {
         let Some(PoseHint { pose, .. }) = self.hint else { return self.status(0, 0.0, 0.0, None, false) };
         let _s = scancraft_core::prof::span("slam.apply_fixed_pose");
         if !self.recovery_only && self.quick_jump(&pose) {
-            return self.reject_registration(0, f32::INFINITY, 0.0);
+            // Markers that agree with each other beat the last pose: a fast move, or an accepted
+            // pose that was wrong, costs the one frame that disagreed and not a second of them.
+            let earlier = self.refused_fixed_jump.take();
+            if !self.fixed_pose_agrees(earlier, &pose) {
+                self.refused_fixed_jump = self.frame_time_ms.map(|ms| (ms, pose));
+                return self.reject_registration(0, f32::INFINITY, 0.0);
+            }
         }
         let conflict = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&pose, d, k));
         // Dense marker-placed depth: a pose that sees through the model is followed, not fused.
@@ -1805,6 +1925,7 @@ impl Tracker {
     /// Ends locating (a fixed pose in this tracker's frame arrived): a pending seed is registered.
     fn end_locating(&mut self) {
         self.locating = false;
+        self.locate_fixed = None;
         self.locate_candidate = None;
         self.locate_origin = None;
         if matches!(self.seed_state, SeedState::Pending { .. }) && self.keyframes.iter().all(|k| k.discarded) {
@@ -3916,7 +4037,10 @@ mod tests {
         tracker.set_frame_context(31, last_ms + RELATIVE_LIMIT_EXPIRY_MS - 10, false);
         assert!(tracker.minimum_support(None) > 400, "not yet");
         tracker.set_frame_context(32, last_ms + RELATIVE_LIMIT_EXPIRY_MS + 10, false);
-        assert_eq!(tracker.minimum_support(None), MIN_ALIGN_SURFELS, "two seconds without an accepted frame: only the absolute floor");
+        let lowered = tracker.minimum_support(None);
+        assert!((150..400).contains(&lowered), "two seconds without an accepted frame: 15 % of the median, not 35 %: {lowered}");
+        tracker.set_frame_context(33, last_ms + LAPSED_LIMIT_MS + 10, false);
+        assert_eq!(tracker.minimum_support(None), MIN_ALIGN_SURFELS, "ten seconds: only the absolute floor");
     }
 
     #[test]
@@ -3967,6 +4091,27 @@ mod tests {
         assert!(tracker.locate_candidate.is_some(), "the candidate survives a sparse frame");
         let locked = tracker.register_frame(&observe(&scene, &pose_at(29), 402));
         assert!(!locked.locating && locked.state != TrackingState::Lost, "the next full frame confirms: {locked:?}");
+    }
+
+    #[test]
+    fn a_seed_is_given_up_on_frames_below_the_alignment_minimum_too() {
+        let scene = scene();
+        let (points, views) = earlier_pass(&scene, &Transform::default());
+        let mut tracker = Tracker::with_config(TrackerConfig { seed_max_frames: 2, ..TrackerConfig::default() });
+        assert!(tracker.seed_model(&points, &views));
+        // Fewer than MIN_ALIGN_SURFELS registration surfels: before, such a frame never counted as
+        // an attempt, so the seed stayed pending for ever.
+        let sliver = crop(&observe(&scene, &pose_at(3), 5), 1.5);
+        let n = VoxelMap::from_points(2.5, sliver.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal)))).surfels().len();
+        assert!(n < MIN_ALIGN_SURFELS, "{n} surfels");
+        for i in 0..2 {
+            let status = tracker.register_frame(&sliver);
+            assert!(i == 1 || status.state == TrackingState::Lost, "{status:?}");
+            if i == 1 {
+                assert_eq!(status.state, TrackingState::Idle, "the seed is given up: {status:?}");
+            }
+        }
+        assert!(!tracker.is_locating() && !tracker.has_model());
     }
 
     #[test]
@@ -4325,5 +4470,226 @@ mod tests {
         let status = tracker.register_with(&observe(&scene, &truth, 78), None, Some(hint));
         assert_eq!(status.state, TrackingState::Tracking, "{status:?}");
         assert!((status.current_pose.translation - truth.translation).length() < 1.0, "{status:?}");
+    }
+
+    /// A tracker that followed `scene_wide` along x (4 mm a frame, 40 frames), then lost `lost`
+    /// frames at the far end.
+    fn wide_pass_then_lost(lost: u64) -> Tracker {
+        let scene = scene_wide();
+        let mut tracker = Tracker::new();
+        for k in 0..40u64 {
+            context(&mut tracker, k, false);
+            assert_ne!(tracker.register_frame(&observe(&scene, &at_x(k as f32 * 4.0), k as u32 + 1)).state, TrackingState::Lost);
+        }
+        for k in 0..lost {
+            context(&mut tracker, 40 + k, false);
+            tracker.skip_frame_as_lost();
+        }
+        tracker
+    }
+
+    /// The owner's live failure: support collapsing while lost, then a 73-inlier re-location far
+    /// away. The relative limit expires after a lost streak, but a re-location far from the last
+    /// accepted pose must still reach the share of the last settled support.
+    #[test]
+    fn a_sparse_far_relocation_is_refused_however_long_the_tracker_was_lost() {
+        let scene = scene_wide();
+        for lost in [3u64, 12, 30, 60] {
+            let mut tracker = wide_pass_then_lost(lost);
+            let (keyframes, fused) = (tracker.keyframes().len(), tracker.fused_points().len());
+            // Not where the model reaches from the last pose: only a stored view can place it.
+            tracker.current_pose.translation += Vec3::new(0.0, 0.0, 400.0);
+            for i in 0..2u64 {
+                context(&mut tracker, 40 + lost + i, false);
+                let sparse = crop(&observe(&scene, &at_x(4.0 + 4.0 * i as f32), 99 + i as u32), 12.0);
+                let status = tracker.register_frame(&sparse);
+                assert_eq!(status.state, TrackingState::Lost, "{lost} lost frames, sparse frame {i}: {status:?}");
+                assert!(!status.relocalized && !tracker.has_unconfirmed(), "{lost} lost frames, sparse frame {i}: {status:?}");
+                assert!(status.keyframe.is_none(), "{lost} lost frames, sparse frame {i}: {status:?}");
+            }
+            tracker.flush();
+            assert_eq!((tracker.keyframes().len(), tracker.fused_points().len()), (keyframes, fused), "{lost} lost frames");
+        }
+    }
+
+    /// The same sparse view seen where the tracker thinks it is (a start from the last pose fits
+    /// it): after the relative limit expired, 15 % of the median is still asked, so a sliver
+    /// of the part does not take the pose; a closer view that keeps more does, and a very long
+    /// loss lets go of the share altogether.
+    #[test]
+    fn a_sparse_view_near_the_last_pose_needs_the_lowered_share_until_the_loss_is_very_long() {
+        let scene = scene_wide();
+        let near = at_x(39.0 * 4.0);
+        for lost in [12u64, 30, 60] {
+            let mut tracker = wide_pass_then_lost(lost);
+            assert!(tracker.minimum_support(None) > 250 && tracker.minimum_support(None) < 400, "{lost}: lowered to 15 %");
+            context(&mut tracker, 40 + lost, false);
+            let sliver = tracker.register_frame(&crop(&observe(&scene, &near, 99), 12.0));
+            assert_eq!(sliver.state, TrackingState::Lost, "{lost} lost frames: {sliver:?}");
+            assert!(sliver.keyframe.is_none() && !sliver.relocalized, "{lost} lost frames: {sliver:?}");
+            context(&mut tracker, 41 + lost, false);
+            let closer = tracker.register_frame(&crop(&observe(&scene, &near, 100), 20.0));
+            assert_ne!(closer.state, TrackingState::Lost, "{lost} lost frames: {closer:?}");
+        }
+        let mut tracker = wide_pass_then_lost(LAPSED_LIMIT_FRAMES as u64);
+        assert_eq!(tracker.minimum_support(None), MIN_ALIGN_SURFELS);
+        context(&mut tracker, 400, false);
+        let sliver = tracker.register_frame(&crop(&observe(&scene, &near, 101), 12.0));
+        assert_ne!(sliver.state, TrackingState::Lost, "a very long loss: {sliver:?}");
+    }
+
+    /// The control: the same far re-location with the whole view is a genuine re-lock, at any length
+    /// of lost streak.
+    #[test]
+    fn a_full_far_relocation_is_accepted_after_a_long_lost_streak() {
+        let scene = scene_wide();
+        for lost in [12u64, 30, 60] {
+            let mut tracker = wide_pass_then_lost(lost);
+            tracker.current_pose.translation += Vec3::new(0.0, 0.0, 400.0);
+            context(&mut tracker, 40 + lost, false);
+            let first = tracker.register_frame(&observe(&scene, &at_x(4.0), 99));
+            assert!(first.relocalized && tracker.has_unconfirmed(), "{lost} lost frames: {first:?}");
+            context(&mut tracker, 41 + lost, false);
+            let second = tracker.register_frame(&observe(&scene, &at_x(8.0), 100));
+            assert_eq!(second.state, TrackingState::Tracking, "{lost} lost frames: {second:?}");
+            assert!((second.current_pose.translation - at_x(8.0).translation).length() < 1.0, "{second:?}");
+        }
+    }
+
+    /// The way back from a smaller view of the scene: near where the scanner was lost the absolute
+    /// floor is all it needs (the old baseline then restarts), and once the new baseline has
+    /// settled a far re-location is measured against it, not against the old one.
+    #[test]
+    fn the_far_reference_follows_a_real_change_of_view() {
+        let scene = scene_wide();
+        let mut tracker = wide_pass_then_lost(30);
+        let old = tracker.support_reference.expect("a settled baseline");
+        let near = at_x(39.0 * 4.0);
+        for i in 0..12u64 {
+            context(&mut tracker, 80 + i, false);
+            let status = tracker.register_frame(&crop(&observe(&scene, &near, 300 + i as u32), 18.0));
+            if i > 2 {
+                assert_ne!(status.state, TrackingState::Lost, "small view {i}: {status:?}");
+            }
+        }
+        let new = tracker.support_reference.expect("a new baseline");
+        assert!(new * 3 < old, "reference {old} -> {new}");
+        // Lost again, then a view of the same small size far away: it reaches the new reference.
+        for k in 0..3u64 {
+            context(&mut tracker, 100 + k, false);
+            tracker.skip_frame_as_lost();
+        }
+        tracker.current_pose.translation += Vec3::new(0.0, 0.0, 400.0);
+        context(&mut tracker, 104, false);
+        let status = tracker.register_frame(&crop(&observe(&scene, &at_x(4.0), 400), 18.0));
+        assert!(status.relocalized, "{status:?}");
+        // An explicit new session forgets the reference altogether.
+        let mut fresh = wide_pass_then_lost(30);
+        assert!(fresh.begin_locating());
+        assert_eq!(fresh.reference_limit(), 0);
+        fresh.reset_support_history();
+        assert_eq!(fresh.reference_limit(), 0);
+    }
+
+    /// The re-location (a full alignment per stored view) runs on every third lost frame, also for
+    /// a colour pose that fits: it is judged against the starts without colour on those frames,
+    /// not forced on every lost frame (2026-12-16: it used to run each time a colour fit passed).
+    #[test]
+    fn a_strong_colour_pose_is_taken_only_on_the_relocation_cadence() {
+        let scene = scene_wide();
+        for lost in 3..=8u64 {
+            let mut tracker = Tracker::new();
+            for k in 0..40u64 {
+                context(&mut tracker, k, true);
+                tracker.register_frame(&observe(&scene, &at_x(k as f32 * 4.0), k as u32 + 1));
+            }
+            for k in 0..lost {
+                context(&mut tracker, 40 + k, true);
+                tracker.skip_frame_as_lost();
+            }
+            tracker.current_pose.translation += Vec3::new(0.0, 0.0, 400.0);
+            for kf in &mut tracker.keyframes {
+                kf.keyframe = false;
+            }
+            let colour = Some(PoseHint { pose: at_x(4.0), kind: HintKind::Fixed });
+            context(&mut tracker, 60, true);
+            let status = tracker.register_with(&observe(&scene, &at_x(4.0), 98), None, colour);
+            assert_eq!(status.relocalized, lost % 3 == 0, "{lost} lost frames: {status:?}");
+        }
+    }
+
+    /// A tracker following `scene_wide` by fixed (marker) poses, 4 mm a frame, 50 ms apart.
+    fn marker_pass(frames: u64) -> (Tracker, PointCloud) {
+        let scene = scene_wide();
+        let mut tracker = Tracker::new();
+        for k in 0..frames {
+            context(&mut tracker, k, false);
+            let hint = Some(PoseHint { pose: at_x(k as f32 * 4.0), kind: HintKind::Fixed });
+            assert_ne!(tracker.register_with(&observe(&scene, &at_x(k as f32 * 4.0), k as u32 + 1), None, hint).state, TrackingState::Lost);
+        }
+        (tracker, observe(&scene, &at_x(0.0), 500))
+    }
+
+    fn marker_frame(tracker: &mut Tracker, k: u64, x: f32) -> TrackingStatus {
+        let scene = scene_wide();
+        context(tracker, k, false);
+        tracker.register_with(&observe(&scene, &at_x(x), 600 + k as u32), None, Some(PoseHint { pose: at_x(x), kind: HintKind::Fixed }))
+    }
+
+    /// A marker pose that jumps beyond the speed limit is refused once; the next marker pose that
+    /// agrees with it is taken (the scanner really moved fast, or the pose before was the wrong
+    /// one): it used to cost every frame for up to a second.
+    #[test]
+    fn markers_that_agree_with_each_other_end_a_jump_refusal_after_one_frame() {
+        let (mut tracker, _) = marker_pass(30);
+        let from = 29.0 * 4.0;
+        let kf = tracker.keyframes().len();
+        let first = marker_frame(&mut tracker, 30, from + 100.0);
+        assert_eq!(first.state, TrackingState::Lost, "a 100 mm step in 50 ms is refused: {first:?}");
+        assert!(first.keyframe.is_none() && tracker.keyframes().len() == kf);
+        let second = marker_frame(&mut tracker, 31, from + 104.0);
+        assert_ne!(second.state, TrackingState::Lost, "the second pose agrees with the first: {second:?}");
+        assert!((second.current_pose.translation.x - (from + 104.0)).abs() < 1e-3);
+        // Moving on from there is tracking again.
+        let third = marker_frame(&mut tracker, 32, from + 108.0);
+        assert_ne!(third.state, TrackingState::Lost, "{third:?}");
+    }
+
+    /// The guard stays: a lone wrong pose is refused, and the poses that follow it back where the
+    /// scanner is are taken at once; two poses that do not agree with each other never lock.
+    #[test]
+    fn a_lone_wrong_marker_pose_is_refused_and_two_that_disagree_do_not_agree() {
+        let (mut tracker, _) = marker_pass(30);
+        let from = 29.0 * 4.0;
+        assert_eq!(marker_frame(&mut tracker, 30, from + 300.0).state, TrackingState::Lost);
+        let back = marker_frame(&mut tracker, 31, from + 4.0);
+        assert_ne!(back.state, TrackingState::Lost, "back near the last pose: {back:?}");
+        assert!((back.current_pose.translation.x - (from + 4.0)).abs() < 1e-3);
+        // Two refused poses that are not near each other: both refused.
+        let (mut tracker, _) = marker_pass(30);
+        assert_eq!(marker_frame(&mut tracker, 30, from + 300.0).state, TrackingState::Lost);
+        assert_eq!(marker_frame(&mut tracker, 31, from - 200.0).state, TrackingState::Lost);
+        // And one that jumps again after a long gap is not "agreeing" with a stale refusal.
+        let late = marker_frame(&mut tracker, 31 + 40, from + 300.0);
+        assert_ne!(late.state, TrackingState::Lost, "after the stale time no step limit: {late:?}");
+    }
+
+    /// A tracker that begins locating has no earlier pose to judge the first marker pose against:
+    /// a wild first pose does not place anything, a second that agrees with it does.
+    #[test]
+    fn locating_with_marker_poses_needs_two_that_agree() {
+        let scene = scene_wide();
+        let (mut tracker, _) = marker_pass(30);
+        assert!(tracker.begin_locating());
+        let kf = tracker.keyframes().len();
+        let first = marker_frame(&mut tracker, 30, 700.0);
+        assert!(first.locating && first.state == TrackingState::Lost && first.keyframe.is_none(), "{first:?}");
+        // The scanner is really at 120: the wild pose is not agreed with.
+        let second = marker_frame(&mut tracker, 31, 120.0);
+        assert!(second.locating && second.keyframe.is_none(), "{second:?}");
+        let third = marker_frame(&mut tracker, 32, 124.0);
+        assert!(!third.locating && third.state != TrackingState::Lost, "two agreeing poses place the frame: {third:?}");
+        assert_eq!(tracker.keyframes().len(), kf + 1);
+        let _ = scene;
     }
 }
