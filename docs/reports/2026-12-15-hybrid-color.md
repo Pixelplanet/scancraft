@@ -634,13 +634,13 @@ still pass).
 | --- | --- | --- | --- | --- |
 | 1 | Locating never ends with deferred marker depth | Held | `crates/scancraft-pipeline/src/lib.rs:1164` and `:1183`: the early return on `Lost` is taken only when the tracker was not locating before the call (the locating no-op is not a refusal); the frame waits in `pending` and the next marker pose ends locating (`Tracker::register`). | `depth_timing::tests::a_locating_tracker_is_placed_by_the_first_marker_pose_with_deferred_depth` (Full-field Marker, `DepthTiming::pop4_usb`, `begin_locating`, then marker poses: locating ends, keyframes appear) |
 | 2 | Absolute floor on cropped / masked depth | Held | `crates/scancraft-slam/src/lib.rs:865` `minimum_support`: 300 × the share of valid depth pixels, clamped to `[MIN_ALIGN_SURFELS, 300]`; the relative rule is kept. A full frame still asks 300 (the live collapse case: a full depth image, 56–123 inliers, stays refused). | `tests::a_small_part_in_a_masked_depth_map_starts_the_model_and_is_tracked` (a ~30 mm patch of 51–299 registration surfels in a 60 × 60 px valid patch of a 640 × 512 map: starts and tracks six frames), `tracking_gates::feature_small_masked_part_starts_the_model_and_tracks` (MockDevice 72 × 72 px patch: starts, 10 frames tracked, keyframes stored, limit < 300) |
-| 3 | The relative limit never recovers | Held | `lib.rs:889` `relative_limit_expired` (lost ≥ 12 frames, or ≥ 2000 ms of device time since the last accepted frame, which also covers a pause); `lib.rs:761` `begin_locating` and `:705` `seed_model` clear `support_history`; `:897` `record_acceptance` restarts the baseline when the limit had expired; `apps/scancraft/src/worker.rs:895` / `:1307` `basis_changed` resets it on every change of what is registered (cut depth ↔ whole depth, from `None` too, held frames change nothing), the replay does the same (`replay.rs:614`). | `tests::the_relative_support_limit_expires_while_lost`, `…_by_device_time_too`, `after_a_pause_a_smaller_view_starts_a_new_support_baseline`, `locating_and_seeding_start_the_support_history_afresh`, `worker::tests::the_support_baseline_restarts_on_every_change_of_what_is_registered` |
+| 3 | The relative limit never recovers | Held (the expiry itself changed in fix round 2 below) | `lib.rs:889` `relative_limit_expired` (lost ≥ 12 frames, or ≥ 2000 ms of device time since the last accepted frame, which also covers a pause); `lib.rs:761` `begin_locating` and `:705` `seed_model` clear `support_history`; `:897` `record_acceptance` restarts the baseline when the limit had expired; `apps/scancraft/src/worker.rs:895` / `:1307` `basis_changed` resets it on every change of what is registered (cut depth ↔ whole depth, from `None` too, held frames change nothing), the replay does the same (`replay.rs:614`). | `tests::the_relative_support_limit_expires_while_lost`, `…_by_device_time_too`, `after_a_pause_a_smaller_view_starts_a_new_support_baseline`, `locating_and_seeding_start_the_support_history_afresh`, `worker::tests::the_support_baseline_restarts_on_every_change_of_what_is_registered` |
 | 4 | Pose-jump guard | Held | `lib.rs:1499` ff.: a geometrically good guess that jumps is remembered (`jump_fit`), the remaining guesses are still tried and the first non-jumping good fit is taken. A near fit that is clearly worse than the jump's fit (< 90 % of its inliers or rougher than 2 × its RMSE + 0.1 mm — a partial minimum the frame slid into) is not accepted: the jump goes to re-location and confirmation as before (`lib.rs:926` `comparable_to_jump`). Without a good alternative nothing changed. `lib.rs:498` `quick_step_limits`: 60 mm / 25° up to 200 ms, proportional to the elapsed device time up to `STALE_POSE_MS` = 1000 ms, no limit beyond (a stale pose is no evidence; markers refused for ever otherwise); `lib.rs:817` `set_frame_context` drops the last pose when the device clock goes back. | `tests::a_wrong_far_hint_does_not_stop_the_other_starts_from_tracking_the_frame` (periodic scene, hint one period behind), `a_jump_after_a_long_gap_is_still_caught_by_the_speed_limit` (156 mm in 400 ms refused, 100 mm in 400 ms tracked, stale gap and clock reset tracked), `the_step_limits_grow_with_the_elapsed_device_time`; the Color simulator jump test `fast_pose_jump_is_refused_on_its_first_frame_in_simulator` would have failed with a plain "continue" (the current-pose fit slid to a 5598-inlier partial minimum 24 mm from the real pose) and now passes through the comparison |
 | 5 | Colour consistency | Held | `lib.rs:932` `colour_consistent` vetoes only a `Fixed` colour pose, never a `Prior`; colour-started fits (the fit scored at the colour pose and the ICP started from it) can no longer confirm or re-lock on their own agreement with the hint: they are collected as `colour_candidates` and accepted only with ≥ 2 × the support limit and ≥ 1.5 × the best fit from a start without colour that passed the geometry but disagreed (`lib.rs:942` `colour_alone_accepted`, loop `:1497`–`:1610`). A fit from a non-colour start that agrees is accepted directly as before. The seeded start does not count a colour hint as an independent start. | `tests::a_weak_colour_prior_does_not_block_a_clear_geometric_relock`, `a_colour_pose_cannot_relock_on_its_own_agreement_with_itself` (flat model, wrong colour pose), `a_colour_pose_with_clearly_more_support_than_anything_else_may_relock` (control); `tracking_gates::color_relocation_is_refused_when_rgb_pose_contradicts_geometry` still passes |
 | 6 | Floor scales with the pixel count | Held | Folded into 2: the share of valid pixels, not the count, capped at 300. | `tests::the_absolute_support_floor_follows_the_valid_depth_share_not_the_pixel_count` (1280 × 1024 full: 300, not 1200) |
 | 7 | Sparse frame while locating restarts the two-frame lock | Held | `lib.rs:1336` `refuse_sparse_frame` and the sparse path use `lost_while_locating` again; `reject_registration` (`:1317`) no longer clears `locate_candidate` / `locate_origin`. | `tests::a_sparse_frame_while_locating_keeps_the_candidate_waiting_for_confirmation` |
 | 8 | An abandoned seed reports Lost | Held | `lib.rs:1336`: a seed given up on a sparse frame leaves the tracker `Idle` with no model and no lost frame counted. | `tests::a_seed_given_up_on_a_sparse_frame_leaves_the_tracker_idle_not_lost` |
-| 9 | The replay audit trusts the tracker's own limits | Held | `apps/scancraft/src/replay.rs:1292` `recorded_tracking_respects_registration_gates`: optional expectations (`SCANCRAFT_TRACKING_EXPECT` = file, else `tracking_expect.txt` in the pass folder; lines `<device_ms> not_fused` / `<device_ms> accepted`, `#` comments; a time no replayed frame has is an error) and a fixed ceiling of 80 mm / 30° per started 100 ms between any two fused frames (`fused_step_ceiling`), both independent of `registration_limit()` and the jump constants. | `replay::expectation_tests::*` (parser, a fused / refused / tentative / unknown frame is caught, the ceiling) |
+| 9 | The replay audit trusts the tracker's own limits | Held | `apps/scancraft/src/replay.rs:1292` `recorded_tracking_respects_registration_gates`: optional expectations (`SCANCRAFT_TRACKING_EXPECT` = file, else `tracking_expect.txt` in the pass folder; lines `<device_ms> not_fused` / `<device_ms> accepted`, `#` comments; a time no replayed frame has is an error) and a fixed ceiling between any two fused frames (`fused_step_ceiling`; 80 mm / 30° per started 100 ms here, replaced in fix round 2 below), both independent of `registration_limit()` and the jump constants. | `replay::expectation_tests::*` (parser, a fused / refused / tentative / unknown frame is caught, the ceiling) |
 
 The owner's run on the recording (no recording here, so not run in this job):
 
@@ -714,3 +714,126 @@ passed (86 + 5 new), `scancraft-pipeline` lib 85, `tracking_gates` 7, `turntable
 `app.rs` simulator / UI waits), all three pass when rerun alone (2.8 s). The live case (collapse
 inliers ≤ 298, the 73-inlier far re-location refused, the 1663-inlier re-lock accepted) is covered by
 the unchanged `tracking_gates` tests. Not run: the ignored recorded-tracking audit (no recording).
+
+## Fix round 2 (2026-12-16): the support protections weakened at once
+
+An independent check found that after round 1 a long lost streak lowered both support protections
+together: the absolute floor scales with the valid depth share (down to 50) and the relative 35 %
+limit expired after 12 lost frames, so with 12 or more lost / sparse frames first the 73-inlier
+distant re-location of the live failure was accepted (and fused) again. Round 1's
+`*_sparse_distant_relocation_refused_and_genuine_relock_accepted` passed only because it loses just
+3 frames. Reproduced here (new tests below, all fail on `900624d`): a sparse view of an earlier pose
+after 12 lost frames was not even a re-location, it was taken as `Tracking` at the *last* pose
+(169 registration inliers, the central patch of the object fits the model wherever the tracker
+thinks it is) and fused as a keyframe.
+
+### 1. Support after a long lost streak (`crates/scancraft-slam/src/lib.rs`)
+
+Three rules, chosen so that "no 300 floor on masked depth" and "recovery after a real change of view"
+both keep working:
+
+| Rule | Where | What |
+| --- | --- | --- |
+| Far re-locations keep the pre-loss reference | `support_reference` (field), `reference_limit` `:906`, `SUPPORT_REFERENCE_SHARE` `:513`, loop `:1677`, re-location block `:1717` | The median of the last settled baseline (history >= 8 frames) is kept while the history restarts after an expiry. A re-location (a `large_lost_step` fit, or a keyframe start) whose pose is farther than the speed limit from the last accepted pose needs 35 % of it, however long the tracker was lost. Below that it is refused outright (not even tentative): such a frame can show a degenerate view as well as a real, smaller one, and a wrong far pose must never be fused. Replaced by the new baseline once that has 8 frames; cleared with the history by `clear_support` (`seed_model`, `begin_locating`, `rebuild`, `start_world`, `reset_support_history` = every mask-basis change). |
+| The relative limit is lowered, not dropped | `relative_limit_state` `:965`, `LAPSED_LIMIT_SHARE` `:504`, `LAPSED_LIMIT_FRAMES` / `_MS` `:508-509`, `minimum_support` `:929` | After 12 lost frames or 2 s the limit is 15 % of the median (was: 0, so only the floor of 50). Only after 150 lost frames or 10 s without an accepted frame (a long pause, the scanner carried away) is it dropped. The live frames had 56-123 inliers against a baseline of ~564-1700 (3-22 %); a real closer view keeps clearly more (first round's ~23 % case still recovers). |
+| A colour re-location is taken on the cadence | `relocate_now` `:1694`, `relocation_ran` `:1700` | Round 1 made the full re-location run on every lost frame whenever a Fixed colour fit passed the gates. Now the colour candidate is only judged on the frames where the independent starts ran (every third lost frame, as for any re-location; the confirmation of a colour-only re-location still forces them on its one frame). |
+
+Why not "tentative, confirmed by the next frame": the two sparse frames of the test (consecutive
+views of one place) agree with each other, so a confirmation by agreement would fuse them; a held
+sparse view of one place is exactly the failure. Ways back from a view with less than the share:
+the view near where the scanner was lost (15 % rule, then floor), more of the scene in view, a new
+session / seed / mask basis, or 10 s without an accepted frame.
+
+Tests (all fail on `900624d`, except the two controls):
+`a_sparse_far_relocation_is_refused_however_long_the_tracker_was_lost` (3, 12, 30, 60 lost frames:
+refused, nothing fused, no keyframe), `a_sparse_view_near_the_last_pose_needs_the_lowered_share_until_the_loss_is_very_long`
+(12/30/60: sliver refused, closer view taken; 150 frames: sliver taken),
+`the_far_reference_follows_a_real_change_of_view` (new baseline, then a far re-location of that
+size is taken; `begin_locating` / `reset_support_history` forget the reference),
+`the_relative_support_limit_expires_by_device_time_too` (adapted: 15 % at 2 s, floor at 10 s);
+controls: `a_full_far_relocation_is_accepted_after_a_long_lost_streak` (12/30/60, genuine re-lock
+accepted and confirmed), the first round's masked-part tests. Pipeline (simulator,
+`crates/scancraft-pipeline/tests/tracking_gates.rs`):
+`feature_sparse_distant_relocation_is_refused_after_long_lost_streaks` (12 and 60 lost wall frames)
+and `color_..._after_long_lost_streaks` (30): the same orbit, sparse distant views and genuine
+return as before, parametrised by the lost streak.
+
+### 2. Replay audit (`apps/scancraft/src/replay.rs`)
+
+* `fused_step_ceiling` (`:1313`) is a speed: 20 mm / 10 deg plus 400 mm/s / 200 deg/s of the device time
+  between two fused frames, the time credited up to 1 s. The 474 mm step 600 ms after the last
+  fused frame (ceiling 260 mm) is caught; the old ceiling (80 mm per started 100 ms = 480 mm) passed
+  it. After a gap longer than 1 s (`fused_step_problem` `:1323`) a step beyond the 1 s ceiling needs
+  a confirmed re-location since the last fused frame. The audit loop is `audit_tracking` (`:1356`,
+  returns the problems, so it can be tested).
+* Expectations name the segment: `<segment>:<device_ms> not_fused|accepted` (`FrameKey` `:1234`); a bare
+  `<device_ms>` that frames of more than one segment have is an error ("name it as ..."), not
+  matched against whichever segment.
+* Synthetic check, `simulator_sweeps_stay_inside_the_fused_step_ceiling` (handheld orbits through the
+  real pipeline and tracker, 24 frames fused each): the largest step is 10 % (0.015 rad / 50 ms),
+  26 % (0.04 rad / 50 ms, about 2.5 times the default speed) and 13 % (0.025 rad / 80 ms) of its ceiling;
+  a 300 mm/s sweep with a frame every 80 ms passes in a unit test.
+* Tests: `a_474_mm_step_600_ms_after_the_last_fused_frame_is_caught`,
+  `after_a_long_gap_only_a_confirmed_relocation_may_move_the_fused_pose`,
+  `the_fused_step_ceiling_is_a_speed_with_a_capped_credit`,
+  `an_expectation_is_matched_in_its_own_segment_and_a_shared_device_time_must_name_one`.
+
+### 3. L1 and L2
+
+* **L1** `lib.rs:1499`: a frame below `MIN_ALIGN_SURFELS` while locating goes through
+  `refuse_sparse_frame`, so a pending seed counts it as an attempt and is given up (`Idle`, no model).
+  Test `a_seed_is_given_up_on_frames_below_the_alignment_minimum_too` (fails on `900624d`).
+* **L2** `lib.rs:1466` `locate_fixed`, `fixed_pose_agrees` `:1010`: while locating, the first marker (fixed)
+  pose places nothing (the frame stays `Lost`, locating, nothing fused); the next pose within the speed
+  limit of it (for the device time between them) ends locating. No device clock (the
+  seeded laser test, `set_frame_context` never called) locks at once as before. Test
+  `locating_with_marker_poses_needs_two_that_agree` (a wild first pose at 700 mm, then the real pose,
+  then a pose that agrees with it) fails on `900624d`. Cost: one marker frame (its depth, in the
+  deferred-depth path) is not fused when a pass starts locating.
+
+### 4. Marker jump guard
+
+`apply_fixed_pose` (`lib.rs:1828`, `refused_fixed_jump`): a marker pose that jumps beyond the speed limit
+is still refused, but the next marker pose that agrees with it (within the speed limit for the time
+between the two) is taken. A real fast move, or a bad accepted pose that the markers then correct,
+now costs one frame instead of up to `STALE_POSE_MS` (1 s) of Lost, unfused frames. The window is
+the markers' own agreement (the marker tracker only hands over `Fixed` poses that passed its rms and
+inlier gates), not a time. Tests: `markers_that_agree_with_each_other_end_a_jump_refusal_after_one_frame`
+(100 mm in 50 ms refused, the next pose taken; fails on `900624d`),
+`a_lone_wrong_marker_pose_is_refused_and_two_that_disagree_do_not_agree` (control: guard stays).
+
+### 5. Re-location cost
+
+Measured on a flat 300 x 110 mm model (1900 surfels a frame, 40 keyframes, 6 usable for re-location),
+30 lost frames in Color mode, each with a strong colour pose that passes the gates and an independent start
+that disagrees (so the frame stays lost), `Tracker::register_with` per frame, release build:
+
+| | mean | frames without / with re-location |
+| --- | --- | --- |
+| before (`900624d`, re-location on every such frame) | 211 ms | all ~200 ms |
+| after (cadence) | 87 ms | 46-50 ms / 160-175 ms every third |
+
+Test `a_strong_colour_pose_is_taken_only_on_the_relocation_cadence` (3..8 lost frames: re-located
+only when `lost % 3 == 0`; fails on `900624d`).
+
+### Verification
+
+```
+cargo test --release --no-fail-fast -p scancraft-slam -p scancraft-pipeline -p scancraft-color -p scancraft-driver -- --skip discovery
+  scancraft-slam (lib)       test result: ok. 100 passed; 0 failed        (was 91)
+  scancraft-pipeline (lib)   test result: ok. 85 passed; 0 failed; 2 ignored
+  tracking_gates             test result: ok. 9 passed; 0 failed          (was 7; 139 s)
+  turntable_table_markers    test result: ok. 10 passed; mock_turntable ok. 16 passed; global_marker_map ok. 2 passed
+  scancraft-color 9, scancraft-driver 61: ok
+cargo test --release --no-fail-fast -p scancraft --bin scancraft -- --skip discovery
+  test result: FAILED. 638 passed; 3 failed; 28 ignored   (3 simulator capture timeouts, see below)
+cargo test --release -p scancraft --bin scancraft -- expectation_tests
+  test result: ok. 7 passed
+```
+
+The 3 app failures are `pump` timeouts of the simulator capture (`timed out waiting for frames to be
+tracked: Capture ended: the scanner stopped sending frames`); a different set of three fails on each
+full run (before this round: 3, 1 and 3 failures, also with `--test-threads=4`), and each passes
+alone. `a_pass_recorded_but_never_saved_keeps_its_id_and_its_recording_after_a_crash` failed once in
+three single runs, then passed 18 of 18 on this head; the base commit `900624d` passed 8 of 8. Not
+shown to be caused by this round, not fixed either.

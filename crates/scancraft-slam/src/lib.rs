@@ -4678,7 +4678,6 @@ mod tests {
     /// a wild first pose does not place anything, a second that agrees with it does.
     #[test]
     fn locating_with_marker_poses_needs_two_that_agree() {
-        let scene = scene_wide();
         let (mut tracker, _) = marker_pass(30);
         assert!(tracker.begin_locating());
         let kf = tracker.keyframes().len();
@@ -4690,6 +4689,5 @@ mod tests {
         let third = marker_frame(&mut tracker, 32, 124.0);
         assert!(!third.locating && third.state != TrackingState::Lost, "two agreeing poses place the frame: {third:?}");
         assert_eq!(tracker.keyframes().len(), kf + 1);
-        let _ = scene;
     }
 }
