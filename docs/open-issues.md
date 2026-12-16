@@ -942,6 +942,33 @@ Status 2026-12-03 after [UI round](reports/2026-12-01-ui-round.md),
     rework. Related: false marker-map entries on the part in the same scan (diagnosis running
     2026-12-15).
 
+### 3.6 False marker-map entries from laser lines on the part (user scan 2026-12-15) - open
+
+Cross Lines + Marker, Dark preset, a sprayed thin metal shell with **no markers on the part** (all
+on blocks around it). The bottom passes' maps still held 26 / 13 entries on the part (the top
+pass none). Diagnosed locally on the private recording (tools and images outside the repo,
+branch `agent/marker-diag`, not pushed):
+- **Rim row (most entries):** every laser line crossing the ~1 mm step along the part's rolled
+  rim leaves a short, widened line piece (peak 56-111 vs 162-255 for real stickers, 2-3.6 mm).
+  It survives `remove_thin_lines` (`scancraft-markers/src/detect.rs`: too short for a line, too
+  wide for the 7x7 opening), triangulates onto the real surface and is promoted after 5 sightings.
+  One blob per line, so a comb along the edge that slides 1.4-2.8 mm per frame with the scanner;
+  map entries stay >= `merge_mm` (5 mm) apart and differ between passes. Not spray gaps.
+- **Glue lumps (owner's glue, real geometry):** the line segment on top of a 3-4 mm lump, offset
+  from the base line, is taken for a 5-7 mm marker.
+- One flat lighter patch (thin spray, residue or a glue film: open).
+- **Impact:** about 97 frames of one pass placed 4 mm (median, up to 21 mm) wrong, mostly sliding
+  along the surface (part surface accuracy unchanged); the other pass 5 frames. Not the cause of
+  that pass's lost frames (few real markers in view) and not the cause of the project's
+  alignment failure (thin wall, open-issues 4.14 / thin-wall report).
+- **Fix candidates (measured on 9 recordings):** promote a newcomer only when both Cross Lines
+  line families saw it (26 -> 5 and 13 -> 3, no real marker lost, but delays real markers when
+  the tracker sees one family for many frames, up to 329 frames on one recording, and misses
+  laser arcs seen by both families); better a detector rule against short line pieces on relief
+  (rim, glue and arcs together) plus a brightness/size check per preset; Make Solid must not
+  flatten glue mistaken for a marker site. The grey "seen" circles in the camera view (3.5) are
+  largely these blobs.
+
 ## 4. Planned for later
 
 ### 4.1 A real project file that opens with a double-click (user, 2026-11-26) — done (steps 1 and 2)
