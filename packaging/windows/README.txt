@@ -86,4 +86,4 @@ TOOLS (command line, folder "tools")
       per-scan colours and an alignment report.
   Let the scanner tools finish by themselves; do not press Ctrl-C while they stream.
 
-Licence: MIT or Apache-2.0 (LICENSE-MIT, LICENSE-APACHE). Third-party notices: ATTRIBUTION.md.
+Licence: MIT or Apache-2.0 (LICENSE-MIT, LICENSE-APACHE). Third-party notices: ATTRIBUTION.md and THIRD-PARTY-LICENSES.html; embedded font licence texts are in licenses/.

@@ -30,6 +30,28 @@ function Resolve-Absolute([string]$path) {
 $Out = Resolve-Absolute $Out
 $TargetDir = Resolve-Absolute $TargetDir
 $here = $PSScriptRoot
+$aboutVersion = '0.6.6'
+$denyVersion = '0.18.4'
+if (-not (Get-Command cargo-deny -ErrorAction SilentlyContinue)) {
+    throw "cargo-deny is required; install it with: cargo install cargo-deny --locked --version $denyVersion"
+}
+if (-not (Get-Command cargo-about -ErrorAction SilentlyContinue)) {
+    throw "cargo-about is required; install it with: cargo install cargo-about --locked --version $aboutVersion"
+}
+if ((cargo deny --version) -notmatch [regex]::Escape($denyVersion)) { throw "cargo-deny $denyVersion is required" }
+if ((cargo about --version) -notmatch [regex]::Escape($aboutVersion)) { throw "cargo-about $aboutVersion is required" }
+$manifests = @('apps/scancraft/Cargo.toml', 'crates/scancraft-driver-revopoint/Cargo.toml',
+    'crates/scancraft-align/Cargo.toml')
+if (Test-Path (Join-Path $repo 'crates/scancraft-mesh/examples/solid_ply.rs')) {
+    $manifests += 'crates/scancraft-mesh/Cargo.toml'
+}
+Push-Location $repo
+try {
+    foreach ($manifest in $manifests) {
+        cargo deny --manifest-path $manifest check licenses --exclude-dev
+        if ($LASTEXITCODE -ne 0) { throw "cargo deny licence check failed for $manifest" }
+    }
+} finally { Pop-Location }
 
 $version = (Select-String -Path (Join-Path $repo 'Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"' |
     Select-Object -First 1).Matches[0].Groups[1].Value
@@ -78,6 +100,35 @@ foreach ($ico in 'scancraft-record', 'scancraft-mock', 'scancraft-project', 'sca
 }
 Copy-Item (Join-Path $repo 'apps\scancraft\ATTRIBUTION.md') $stage
 Copy-Item (Join-Path $repo 'LICENSE-MIT'), (Join-Path $repo 'LICENSE-APACHE') $stage
+$notices = Join-Path $stage 'THIRD-PARTY-LICENSES.html'
+$html = @('<!doctype html><html><head><meta charset="utf-8"><title>ScanCraft third-party licences</title>',
+    '<style>body{font:16px sans-serif;max-width:1000px;margin:2em auto;padding:0 1em}pre{white-space:pre-wrap}section{border-top:1px solid #888;padding:1em 0}</style></head><body>',
+    '<h1>Third-party licences</h1><p>Dependencies of each shipped executable package.</p>')
+$tempNotices = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+New-Item -ItemType Directory $tempNotices | Out-Null
+try {
+    Push-Location $repo
+    try {
+        foreach ($manifest in $manifests) {
+            $packageName = [IO.Path]::GetFileName((Split-Path (Join-Path $repo $manifest) -Parent))
+            $fragment = Join-Path $tempNotices ($packageName + '.html')
+            cargo about generate --manifest-path $manifest --locked --fail about.hbs -o $fragment
+            if ($LASTEXITCODE -ne 0) { throw "cargo about licence generation failed for $manifest" }
+            $html += "<h2>$manifest</h2>"
+            $html += Get-Content $fragment -Raw
+        }
+    } finally { Pop-Location }
+    $html += '</body></html>'
+    Set-Content $notices ($html -join "`n") -Encoding utf8
+} finally { Remove-Item $tempNotices -Recurse -Force }
+$licenses = Join-Path $stage 'licenses'
+New-Item -ItemType Directory -Force $licenses | Out-Null
+Copy-Item (Join-Path $repo 'crates/scancraft-ui/assets/fonts/OFL-IBMPlexSans.txt'),
+    (Join-Path $repo 'crates/scancraft-ui/assets/fonts/OFL-IBMPlexMono.txt') $licenses
+$epaint = Get-ChildItem (Join-Path $env:USERPROFILE '.cargo/registry/src/*/epaint_default_fonts-0.36.2/fonts') -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $epaint) { throw 'epaint_default_fonts 0.36.2 source missing; run cargo fetch first' }
+Copy-Item (Join-Path $epaint.FullName 'OFL.txt'), (Join-Path $epaint.FullName 'UFL.txt'),
+    (Join-Path $epaint.FullName 'Hack-Regular.txt'), (Join-Path $epaint.FullName 'emoji-icon-font-mit-license.txt') $licenses
 ((Get-Content (Join-Path $here 'README.txt') -Raw).Replace('@VERSION@', $version).Replace('@DATE@', $date) -replace "`r?`n", "`r`n") |
     Set-Content (Join-Path $stage 'README.txt') -Encoding utf8
 Set-Content (Join-Path $stage 'VERSION.txt') "$version`n$date" -Encoding ascii

@@ -4,7 +4,7 @@
 machine (the agent pool), without a Windows runner:
 
 1. `scancraft.exe` and the tools in the script's `$tools` list, cross-compiled for
-   `x86_64-pc-windows-msvc` (the default, `cargo-xwin`) or `x86_64-pc-windows-gnu` (`TARGET=gnu`),
+   `x86_64-pc-windows-msvc` (`cargo-xwin`; required for public release packages),
    with the static C runtime (`-C target-feature=+crt-static`), like the Windows script.
 2. The portable zip `scancraft-<version>-windows-x64.zip`, same layout as `build_release.ps1`.
 3. The Inno Setup installer `ScanCraft-Setup-<version>.exe`, compiled from
@@ -28,8 +28,8 @@ someone else. It only downloads them when the caller says so:
 SCANCRAFT_ACCEPT_MSVC_LICENSE=1 packaging/cross/build_windows.sh
 ```
 
-Without that variable the script says it is falling back and builds the GNU target (mingw-w64),
-which needs no Microsoft files. `TARGET=gnu` asks for GNU on purpose. The SDK/CRT stay in
+Without that variable the release build stops before downloading the SDK or CRT. The GNU target
+is not supported for public release packages because its runtime notices are not staged. The SDK/CRT stay in
 `$CACHE/xwin` (631 MB), so later runs download nothing.
 
 The SDK and CRT are requested by exact version (`XWIN_SDK_VERSION=10.0.26100`,
@@ -43,7 +43,7 @@ versions of the cached payloads afterwards and refuses a cache filled with other
 | --- | --- | --- |
 | Rust `rust-toolchain.toml` (1.99.1) | `.agent-pool/setup.sh` | the script adds the target triple |
 | clang / lld / llvm (MSVC) | `sudo apt-get install -y clang lld llvm` | `cargo-xwin` compiles C with `clang-cl`, links with `lld-link`; `winresource` makes the icon with `llvm-rc` |
-| mingw-w64 (GNU target) | `sudo apt-get install -y mingw-w64 binutils-mingw-w64` | only for `TARGET=gnu` |
+| GNU target | Not supported for public release packaging | Its runtime licence notices are not staged. |
 | Python 3, curl, sha256sum, binutils `strings` | base image | download checks, zip (`python3 -m zipfile`), PE checks |
 | Xvfb | `sudo apt-get install -y xvfb` | Inno Setup's installer exits silently without a display; the script starts its own. The Wine prefix itself needs no display |
 | libfontconfig1 (+ libfreetype6) | `sudo apt-get install -y libfontconfig1` | **Wine crashes at start without it** and floods the machine with `explorer.exe` processes (see "If Wine misbehaves"); `setup_wine.sh` checks for it first |
@@ -160,9 +160,6 @@ packaging/cross/setup_wine.sh
 # everything, MSVC (cold: see timings below; warm ~1-2 min)
 SCANCRAFT_ACCEPT_MSVC_LICENSE=1 packaging/cross/build_windows.sh
 
-# GNU target (no Microsoft files)
-TARGET=gnu packaging/cross/build_windows.sh
-
 # only the zip (no Wine needed)
 SKIP_INSTALLER=1 packaging/cross/build_windows.sh
 
@@ -181,7 +178,7 @@ cargo test --release --workspace -j"$(nproc)"
 ```
 
 Environment: `OUT`, `TARGET_DIR` (default `~/target`, keep it between runs), `CACHE` (default
-`~/.cache/scancraft-windows`), `TARGET` (`msvc`/`gnu`), `SCANCRAFT_ACCEPT_MSVC_LICENSE`, `ISCC`,
+`~/.cache/scancraft-windows`), `TARGET` (`msvc` only for releases), `SCANCRAFT_ACCEPT_MSVC_LICENSE`, `ISCC`,
 `WINE`, `WINEPREFIX`, `WINE_MODE` (`auto`/`native`/`docker`), `WINE_IMAGE`, `INNO_VERSION`,
 `CARGO_XWIN_VERSION`, `XWIN_VERSION`, `XWIN_SDK_VERSION`, `XWIN_CRT_VERSION`, `XWIN_CACHE_DIR`,
 `DRY_RUN`, `TAG`, `SKIP_BUILD`, `SKIP_INSTALLER`. `dev_release.sh` refuses `SKIP_BUILD` and

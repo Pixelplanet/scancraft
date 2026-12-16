@@ -4,8 +4,7 @@
 # installer compiled by ISCC.exe under Wine. Same outputs as the GitHub workflow, minus the
 # unit-test run (run `cargo test --release --workspace` separately).
 #
-#   SCANCRAFT_ACCEPT_MSVC_LICENSE=1 packaging/cross/build_windows.sh   # MSVC target (default)
-#   TARGET=gnu packaging/cross/build_windows.sh                        # mingw target
+#   SCANCRAFT_ACCEPT_MSVC_LICENSE=1 packaging/cross/build_windows.sh   # required MSVC release
 #   OUT=/data/dist packaging/cross/build_windows.sh                    # other output folder
 #   SKIP_BUILD=1 packaging/cross/build_windows.sh                      # package what was built
 #   ISCC=/path/to/ISCC.exe packaging/cross/build_windows.sh            # own Inno Setup 6
@@ -13,8 +12,8 @@
 #
 # The MSVC target uses Microsoft's Windows SDK and MSVC C runtime, which cargo-xwin downloads
 # from Microsoft under Microsoft's licence (https://go.microsoft.com/fwlink/?LinkId=2086102).
-# The script only does that when the caller accepts the licence with
-# SCANCRAFT_ACCEPT_MSVC_LICENSE=1; otherwise it says so and builds the GNU target instead.
+# The release script runs only when the caller accepts the licence with
+# SCANCRAFT_ACCEPT_MSVC_LICENSE=1. GNU is intentionally not a release target.
 #
 # Steps are timed (see $OUT/timings.txt). Read packaging/cross/README.md first: prerequisites,
 # what each step needs, cache tips.
@@ -60,19 +59,16 @@ step() { # step <name> <command...>: runs it and records the wall time
 
 need() { command -v "$1" >/dev/null 2>&1 || { echo "missing tool: $1 ($2)" >&2; exit 1; }; }
 
-# Which target: MSVC unless asked for GNU or the Microsoft licence is not accepted.
+# Public release packages require MSVC; GNU runtime notices are not included.
 pick_target() {
-    if [ "$TARGET" = gnu ]; then echo gnu; return; fi
-    if [ "$TARGET" != msvc ]; then echo "TARGET must be msvc or gnu (got '$TARGET')" >&2; exit 2; fi
+    if [ "$TARGET" != msvc ]; then echo "public release builds require TARGET=msvc (got '$TARGET')" >&2; exit 2; fi
     if [ "${SCANCRAFT_ACCEPT_MSVC_LICENSE:-}" != 1 ]; then
         cat >&2 <<'EOF'
 build_windows.sh: not building for MSVC, because the MSVC target downloads Microsoft's Windows
 SDK and C runtime from Microsoft under Microsoft's licence and nobody accepted it.
-Set SCANCRAFT_ACCEPT_MSVC_LICENSE=1 to accept it (https://go.microsoft.com/fwlink/?LinkId=2086102),
-or build the GNU target on purpose with TARGET=gnu. Falling back to the GNU target now.
+Set SCANCRAFT_ACCEPT_MSVC_LICENSE=1 to accept it (https://go.microsoft.com/fwlink/?LinkId=2086102).
 EOF
-        echo gnu
-        return
+        exit 2
     fi
     echo msvc
 }
@@ -214,6 +210,7 @@ stage_zip() {
     done
     cp "$repo/apps/scancraft/ATTRIBUTION.md" "$stage/"
     cp "$repo/LICENSE-MIT" "$repo/LICENSE-APACHE" "$stage/"
+    (cd "$repo" && scancraft_generate_notices "$TRIPLE" "$stage")
     sed -e "s/@VERSION@/$version/g" -e "s/@DATE@/$date/g" "$repo/packaging/windows/README.txt" \
         | sed 's/\r*$/\r/' > "$stage/README.txt"
     printf '%s\n%s\n' "$version" "$date" > "$stage/VERSION.txt"
@@ -479,6 +476,10 @@ if sizes != want_sizes:
 PY
 }
 
+. "$HOME/.cargo/env" 2>/dev/null || true
+. "$here/licences.sh"
+scancraft_require_about
+scancraft_check_licenses
 prereqs
 # Before the long steps (SDK download, cross build): a host that cannot run Wine would build for
 # ten minutes and then find that the installer cannot be made.

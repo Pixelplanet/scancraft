@@ -1,0 +1,8 @@
+{{#each licenses}}
+<section class="license">
+  <h2 id="{{id}}">{{name}}</h2>
+  <p>Used by:</p>
+  <ul>{{#each used_by}}<li>{{crate.name}} {{crate.version}}</li>{{/each}}</ul>
+  <pre>{{text}}</pre>
+</section>
+{{/each}}
