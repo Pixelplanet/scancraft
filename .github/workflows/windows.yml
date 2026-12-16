@@ -72,7 +72,7 @@ jobs:
 
       - name: Tests
         shell: pwsh
-        run: cargo test --release --workspace --locked --lib --bins --tests
+        run: cargo test --release --workspace --locked --lib --bins --tests --no-fail-fast
 
       - name: Release build (zip + installer)
         shell: pwsh
