@@ -1234,7 +1234,7 @@ steps `4fa5cfa`.
     joined trace 139 points (63 + 64 on the two levels), median step 0.245 mm, 2 ramped points;
     without joining one half is kept (69 points). Steger 1.5/1.5, 1.5/1.0 and 1.0/1.0 all ramp
     the jog over 1.3 rows, centre noise 0.011 / 0.013 / 0.018 px, so the default stays 1.5/1.5.
-    **To check on the user's PC:** replay the Single Line pass with `laser_frame_stats`
+    **To check on the user's PC:** replay the Single Line pass with the app example `laser_pass_stats` (named `laser_frame_stats` until 2026-12-16)
     (`RAW_PLY=1`): G depth and edge width in `raw_world.ply` and `surface.ply`, chains dropped
     per frame (`ambiguous_chains`), and that a short-trace pass now fuses.
   - **2026-12-10, checked on the user's recordings (local replay, data outside the repo):**

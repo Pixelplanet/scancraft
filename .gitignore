@@ -32,3 +32,12 @@ Projects/
 
 # Output of packaging/cross/ builds run with OUT=$PWD/dist (zip, installer, tarball, diag logs)
 /dist/
+
+# Private scanner data that must never be published (factory calibration holds the serial;
+# raw scans and captures may hold serials, Wi-Fi names and personal objects)
+/revo-calib/
+/Scans/
+*.mkf
+metroExtra.bin
+*.pcap
+*.pcapng

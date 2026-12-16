@@ -54,7 +54,7 @@ fn windows_resource() {
     res.set("ProductName", "ScanCraft");
     res.set("FileDescription", "ScanCraft");
     res.set("CompanyName", "ScanCraft contributors");
-    res.set("LegalCopyright", "MIT or Apache-2.0");
+    res.set("LegalCopyright", "Copyright (c) 2026 ScanCraft contributors. MIT or Apache-2.0");
     if let Err(e) = res.compile() {
         println!("cargo:warning=scancraft.exe is built without its icon: {e}");
     }

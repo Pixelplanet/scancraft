@@ -22,13 +22,32 @@ concurrency:
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 150
+    timeout-minutes: 240
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '3'   # thin LTO + one codegen unit: over 3 GB per rustc
     steps:
       - uses: actions/checkout@v4
+
+      - name: Tag matches the version and has release notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          if ("v$v" -ne '${{ github.ref_name }}') { throw "tag ${{ github.ref_name }} does not match Cargo.toml version $v" }
+          if (-not (Test-Path "docs/releases/v$v.md")) { throw "docs/releases/v$v.md (release notes) is missing" }
+          if (Select-String -Path "docs/releases/v$v.md" -Pattern 'DRAFT|\[check\]|Pending merge' -Quiet) { throw "docs/releases/v$v.md still has draft marks" }
+
+      - name: Media Foundation (Windows Server images lack it; the app and driver import mf.dll)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "$env:SystemRoot\System32\mf.dll")) {
+            Install-WindowsFeature Server-Media-Foundation | Format-Table -AutoSize
+          }
+          foreach ($dll in 'mf.dll', 'mfplat.dll', 'mfreadwrite.dll') {
+            if (-not (Test-Path "$env:SystemRoot\System32\$dll")) { throw "$dll still missing" }
+          }
 
       - name: Rust toolchain (rust-toolchain.toml)
         shell: pwsh
@@ -53,7 +72,7 @@ jobs:
 
       - name: Tests
         shell: pwsh
-        run: cargo test --release --workspace
+        run: cargo test --release --workspace --locked --lib --bins --tests
 
       - name: Release build (zip + installer)
         shell: pwsh
@@ -78,4 +97,5 @@ jobs:
           files: |
             dist/*.zip
             dist/*.exe
-          prerelease: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          body_path: docs/releases/${{ github.ref_name }}.md

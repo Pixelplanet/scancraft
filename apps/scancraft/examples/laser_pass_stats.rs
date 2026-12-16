@@ -4,7 +4,7 @@
 //! spread of what the tracker fuses. Writes `frames.csv` and `fused_by_frame.ply` (points
 //! coloured by frame index) to the output folder.
 //!
-//! `cargo run --release -p scancraft --example laser_frame_stats -- <pass dir> <out dir> [--online]`
+//! `cargo run --release -p scancraft --example laser_pass_stats -- <pass dir> <out dir> [--online]`
 //!   `--online` calibrates the laser planes from the recording instead of using the planes the
 //!   session started with.
 

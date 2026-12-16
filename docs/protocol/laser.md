@@ -254,7 +254,7 @@ from the chosen line's prediction are not fused, the analogue of the plane path'
 The parsed model travels in `PipelineOptions::laser_metro`; the live app parses it from the
 calibration the driver reports at scan start, and the replay tools from the recording's
 `camparam_blue/metroExtra.bin` (kept in `pass-<id>/calibration/`).
-`apps/scancraft/examples/laser_frame_stats` replays a pass in any mode. Synthetic tests (model
+`apps/scancraft/examples/laser_pass_stats` replays a pass in any mode. Synthetic tests (model
 lines from known planes, a wrong pairing, a duplicated line, a line outside the model, and the
 unchanged plane result): `crates/scancraft-laser/tests/metro_pairing.rs`. This replaces the idea
 of feeding `MetroModel::planes()` into the plane path: those flattened planes differ from the
