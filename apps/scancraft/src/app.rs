@@ -2845,6 +2845,10 @@ impl ScanCraftApp {
             self.refresh_pending_final(None);
         }
         while let Ok(event) = self.dev_rx.try_recv() {
+            // The start tasks and the driver send their notes before the event that ends the
+            // start (PreviewStarted, ...): take the ones that came in since, so a start's steps
+            // are complete when it ends (they went missing on a slow runner).
+            self.poll_stream_notes();
             match event {
                 DeviceEvent::DiscoveryFinished(devices) => {
                     self.discovering = false;
@@ -5598,6 +5602,14 @@ impl ScanCraftApp {
         } else {
             self.import_scan(path);
         }
+        // Windows asked to close: the note names this import now, not only at the next frame's
+        // settle (a small import can end in the frame it started in, and the note then still
+        // said "the queued work" after everything was done).
+        if self.session_note.is_some() {
+            if let Some(busy) = self.busy.clone() {
+                self.session_note = Some(self.session_note_for(&busy));
+            }
+        }
     }
 
     pub fn poll_jobs(&mut self) {
@@ -6889,7 +6901,12 @@ mod tests {
         // Every line of the batch tells the user to wait (the result of a, the label of b, b's
         // result), and the last one names only b.
         assert!(lines.iter().all(|l| l.contains("Windows asked to close ScanCraft")), "{lines:#?}");
-        assert!(lines.iter().any(|l| l.starts_with("Importing b.ply… · Windows asked to close ScanCraft · quit when importing b.ply is done")), "{lines:#?}");
+        // b's own line, when a frame shows it (a small import can start and end in one frame on a
+        // loaded runner), names b; the last line below names b either way.
+        assert!(
+            lines.iter().filter(|l| l.starts_with("Importing b.ply")).all(|l| l.starts_with("Importing b.ply… · Windows asked to close ScanCraft · quit when importing b.ply is done")),
+            "{lines:#?}"
+        );
         let last = lines.last().unwrap();
         assert!(!last.starts_with("Importing") && last.ends_with("quit when importing b.ply is done"), "{lines:#?}");
         assert_eq!(app.tone, Tone::Warning);

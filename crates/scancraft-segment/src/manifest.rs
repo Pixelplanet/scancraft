@@ -485,7 +485,14 @@ mod tests {
 
         let mut tampered = b"scancraft-sam21".to_vec();
         tampered[0] ^= 0xff;
+        let before = std::fs::metadata(&p).unwrap().modified().unwrap();
         std::fs::write(&p, &tampered).unwrap();
+        // Same length: on a fast disk the rewrite can keep the old timestamp, and the
+        // (len, mtime) cache would answer for the old content (seen on GitHub's runner). A
+        // tampered model file has a new timestamp; give this one a clearly different one.
+        let file = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        file.set_modified(before + std::time::Duration::from_secs(2)).unwrap();
+        drop(file);
         let err = verify_sha256(&p, &digest).unwrap_err();
         assert!(matches!(err, SegmentError::HashMismatch { .. }), "{err:?}");
         let _ = std::fs::remove_file(&p);
