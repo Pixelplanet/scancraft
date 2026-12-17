@@ -1963,15 +1963,15 @@ mod tests {
     }
 
     #[test]
-    fn a_new_pass_has_the_line_piece_rules_only_for_cross_lines_dark() {
+    fn a_new_pass_has_the_line_piece_rules_off_by_default() {
         use scancraft_driver::{LightSource, ObjectType, ScanConfig, TrackingMode};
-        // Without SCANCRAFT_MARKER_LINE_PIECES=keep in the environment of the test run.
+        // Without SCANCRAFT_MARKER_LINE_PIECES in the environment of the test run: off by default
+        // since 2026-12-17 (they lost stickers crossed by a laser line on a recorded top pass).
         if scancraft_markers::line_pieces_env() != scancraft_markers::LinePiecesEnv::Unset {
             return;
         }
         let cfg = |light, object| ScanConfig { light, object, tracking: TrackingMode::Marker, ..ScanConfig::default() };
-        assert!(PassMeta::new(cfg(LightSource::CrossLines, ObjectType::Dark), None, PassStart::Moved).marker_line_pieces);
-        for (light, object) in [(LightSource::CrossLines, ObjectType::General), (LightSource::CrossLines, ObjectType::Outdoor), (LightSource::SingleLine, ObjectType::Dark), (LightSource::ParallelLines, ObjectType::Dark), (LightSource::FullFieldHd, ObjectType::Dark)] {
+        for (light, object) in [(LightSource::CrossLines, ObjectType::Dark), (LightSource::CrossLines, ObjectType::General), (LightSource::CrossLines, ObjectType::Outdoor), (LightSource::SingleLine, ObjectType::Dark), (LightSource::ParallelLines, ObjectType::Dark), (LightSource::FullFieldHd, ObjectType::Dark)] {
             assert!(!PassMeta::new(cfg(light, object), None, PassStart::Moved).marker_line_pieces, "{light:?} {object:?}");
         }
         assert!(!PassMeta::imported("x.ply".into()).marker_line_pieces);

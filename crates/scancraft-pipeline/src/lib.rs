@@ -1558,11 +1558,15 @@ pub fn marker_line_pieces_apply(light: LightSource, object: scancraft_driver::Ob
     light == LightSource::CrossLines && object == scancraft_driver::ObjectType::Dark
 }
 
-/// Whether a new pass of `config` is captured with the line-piece rules: they exist for it and
-/// `SCANCRAFT_MARKER_LINE_PIECES=keep` is not set. The value for the optional pass field
-/// `marker_line_pieces`.
+/// Whether a new pass of `config` is captured with the line-piece rules: only when they exist for
+/// it and `SCANCRAFT_MARKER_LINE_PIECES=on` is set. Off by default since 2026-12-17: replayed on
+/// the owner's Dark recordings, the rules fixed the pass with false rim / glue entries (frames more
+/// than 2 mm off the cleaned reference 115 -> 10) but dropped bright round stickers crossed by a
+/// laser line on the top pass (`line-crossing` / `line-arms`: 7 -> 32 frames more than 2 mm off, up
+/// to 17 mm), so the margins need another round before they can be on. The value for the optional
+/// pass field `marker_line_pieces`.
 pub fn marker_line_pieces_default(config: &ScanConfig) -> bool {
-    marker_line_pieces_apply(config.light, config.object) && scancraft_markers::line_pieces_env() != scancraft_markers::LinePiecesEnv::Keep
+    marker_line_pieces_apply(config.light, config.object) && scancraft_markers::line_pieces_env() == scancraft_markers::LinePiecesEnv::On
 }
 
 /// Whether a pipeline of `config` runs with the rules, given what the pass asks for
@@ -1622,7 +1626,7 @@ mod tests {
         let general = ScanConfig { object: ObjectType::General, ..dark.clone() };
         // Without the environment variable (these tests run with it unset).
         if scancraft_markers::line_pieces_env() == scancraft_markers::LinePiecesEnv::Unset {
-            assert!(super::marker_line_pieces_default(&dark));
+            assert!(!super::marker_line_pieces_default(&dark), "off by default until the margins keep crossed stickers");
             assert!(!super::marker_line_pieces_default(&general));
             assert!(super::marker_line_pieces_effective(&dark, true) && !super::marker_line_pieces_effective(&dark, false));
             assert!(!super::marker_line_pieces_effective(&general, true), "the rules exist for Dark only");

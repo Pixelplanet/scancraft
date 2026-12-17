@@ -946,7 +946,17 @@ Status 2026-12-03 after [UI round](reports/2026-12-01-ui-round.md),
     rework. Related: false marker-map entries on the part in the same scan (diagnosis running
     2026-12-15).
 
-### 3.6 False marker-map entries from laser lines on the part (user scan 2026-12-15) - detector fix implemented, local recording check pending
+### 3.6 False marker-map entries from laser lines on the part (user scan 2026-12-15) - detector fix implemented, off by default (2026-12-17)
+
+**2026-12-17 local check on the private recordings (outputs outside the repo,
+`scancraft-eval/release-0.4/`):** replays with the rules off and on, compared with the diagnosis's
+reference run that drops every on-part detection: bottom pass 5 frames > 2 mm off 115 -> 10 (the
+fix works); bottom pass 6 7 -> 6 (no change); **top pass 3 7 -> 32, up to 17 mm** (worse). The top
+pass has no on-part entries to remove, but the rules reject 1205 bright (peak >= 150) round
+(>= 0.75) candidates there, mostly `line-crossing` / `line-arms`: real stickers crossed by a laser
+line. So `marker_line_pieces_default` is false until the crossing rules keep a round sticker under
+a line; `SCANCRAFT_MARKER_LINE_PIECES=on` turns them on for new passes. Next: make `line-crossing` /
+`line-arms` spare candidates that are round and bright apart from the line, rerun the three passes.
 
 Cross Lines + Marker, Dark preset, a sprayed thin metal shell with **no markers on the part** (all
 on blocks around it). The bottom passes' maps still held 26 / 13 entries on the part (the top
