@@ -1,4 +1,4 @@
-# Open issues and requested features (2026-11-24, refreshed 2026-12-04)
+# Open issues and requested features (2026-11-24, top list refreshed 2026-12-17)
 
 Started after merging branch `feature/clean-per-pass-meshing` into `main` (commit 3151b3d).
 The numbering is kept so links from other notes still work. Each item says whether it is open,
@@ -9,10 +9,40 @@ Section 1 is a code review, section 2 mesher / Clean / alignment measurements, s
 user found in the app, section 4 planned features. Line numbers in the oldest text refer to commit
 3151b3d and are historical.
 
-**2026-12-06:** [STATUS.md](STATUS.md) is the current one-page summary (done / open, grouped by
-what the work needs). The list below is from 2026-12-04; item 8 (USB) has moved on, see §4.3.
+**2026-12-17:** [STATUS.md](STATUS.md) is the one-page summary (done / open, grouped by what the
+work needs). The list directly below is the state for release 0.4.0; the 2026-12-04 list after it
+is kept for its details, with items 1 and 8 superseded.
 
-## State on 2026-12-04 (ten open items, most user impact first)
+## State on 2026-12-17 (release 0.4.0 head, most user impact first)
+
+1. **Moving-scanner tests are still the main gap** ([HANDOFF](HANDOFF.md) §5,
+   [scan-modes.md](architecture/scan-modes.md) §3 "With a moving scanner"). Done: Full-field HD +
+   Marker (USB hand-held on v5.3.99, 2026-12-11), Full-field HD + Feature (Wi-Fi, old v5.3.94
+   only), Cross Lines + Marker (six-pass scan 2026-12-12) and Hybrid HD + Color and + Feature
+   (hand-held over USB 2026-12-15, before the tracking gates: Color lost tracking, Feature judged
+   not good with two stream stalls of about 3 s; not retested,
+   [report](reports/2026-12-15-hybrid-color.md)). Not scanned moving: VCSEL Rapid, Single Line,
+   Cross Lines + Color, Full-field + Color, Full-field + Feature on v5.3.99.
+2. **Live checks of what is only simulated or replayed:** the Global Marker workflow
+   (simulator and one offline replay), turntable scanning with markers on turntable and table
+   ([report](reports/2026-12-12-turntable-markers.md) §6), the factory laser model (no
+   calibration; replays only, `docs/protocol/laser.md` §4), the POP 4 USB identity check
+   ([report](reports/2026-12-16-pop4-identity-guard.md): unit-tested, not run on Windows with a
+   real POP 4), plug / unplug over USB, Apply + restart in Scanner Wi-Fi (§4.3, §4.8).
+3. **Marker line-piece rules are off by default** (§3.6): on the top pass they dropped real
+   stickers crossed by a laser line (7 -> 32 frames over 2 mm, up to 17 mm). Next: spare round,
+   bright candidates, rerun the three passes.
+4. **Release 0.4.0 is a draft** ([notes](releases/v0.4.0.md), [steps](releases/CHECKLIST.md)):
+   the `[check]` marks need the owner's tests; after the release the old workflow artifacts with
+   the GPL-derived decoder are deleted and §4.13 closed.
+5. **Alignment help when automatic alignment fails** (§4.14, planned): the thin-wall path
+   ([report](reports/2026-12-15-thin-wall-align.md)) is merged; AI alignment, AI point placement
+   and manual tools are not built.
+6. **Items 2-7 and 9-10 of the 2026-12-04 list below are unchanged** (Make Solid rim handles and
+   screw holes, laser-lattice suppression, trimmed-rim and turned-over plates, isolation on plates,
+   live AI mask on a POP 4 and in the host-depth modes, AI agent catalogue, installer paths).
+
+## State on 2026-12-04 (ten open items, most user impact first; items 1 and 8 superseded above)
 
 1. **Moving-scanner tests are still the main gap** ([HANDOFF](HANDOFF.md) §5): only Full-field HD
    with Feature/Marker tracking was tried handheld, on the older firmware v5.3.94. VCSEL, Hybrid,
@@ -1480,6 +1510,11 @@ tags stay (they only mark source commits). Still on GitHub: the workflow artifac
 2026-12-01..03 runs on `main` and `dev` (`scancraft-windows-*`, built from the old decoder;
 they expire after 90 days unless deleted). The next release, from `main` with the new decoder,
 replaces them.
+
+**Open (2026-12-17):** release 0.4.0 (draft notes `releases/v0.4.0.md`, steps
+`releases/CHECKLIST.md`) is the release that replaces them. When it is published, add its commit
+here, delete the old `scancraft-windows-*` artifacts with the owner's OK
+(`gh api -X DELETE repos/Pixelplanet/scancraft/actions/artifacts/<id>`) and close this item.
 
 ### 4.14 Help for when automatic alignment and cleanup fail (owner, 2026-12-15) — planned, not started
 

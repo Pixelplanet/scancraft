@@ -1,7 +1,7 @@
-# ScanCraft status: what is done, what is open (2026-12-06)
+# ScanCraft status: what is done, what is open (2026-12-17, release 0.4.0)
 
-One page to plan from. It summarises the state of `dev` at `7d77127` (2026-12-06), area by area,
-then lists the open work grouped by what it needs. Every line points to the document that has the
+One page to plan from. It summarises the state of `agent/release-prep` at `41584a3` (2026-12-17,
+the head for release 0.4.0), area by area, then lists the open work grouped by what it needs. Every line points to the document that has the
 evidence; where this page and an older note disagree, check the dated report it names.
 
 Sources: [HANDOFF.md](HANDOFF.md), [open-issues.md](open-issues.md),
@@ -10,12 +10,21 @@ Sources: [HANDOFF.md](HANDOFF.md), [open-issues.md](open-issues.md),
 [protocol/captures/2026-12-04-usb-modes.md](protocol/captures/2026-12-04-usb-modes.md) and the
 reports in [reports/](reports/).
 
-**Branches.** Everything finished is merged into `dev`; no `agent/*` branch has unmerged work
-(2026-12-06). `main` is 132 commits behind `dev` (its head is from 2026-12-03); moving `dev` to `main` needs a test build and the user's OK (AGENTS.md).
+**Branches.** The release head is `agent/release-prep` (built on the integration branch
+`agent/integ-1216`); it is 541 commits ahead of `main` (head from 2026-12-03). Moving it to `main`
+and tagging `v0.4.0` needs the owner's tests and OK ([releases/CHECKLIST.md](releases/CHECKLIST.md),
+[releases/v0.4.0.md](releases/v0.4.0.md), a draft with `[check]` marks).
 
-**Tests.** Workspace 1107 passed, 0 failed, 28 ignored (2026-12-06, Windows, release). The ignored
-tests need data or hardware: the real-scan alignment tests (`real_data`, `real_data_trim`, all
-pass on `revo-shell-v1`), live SAM 2.1, synthetic-scene sweeps.
+**Tests.** Last full workspace count: 1107 passed, 0 failed, 28 ignored (2026-12-06, Windows,
+release). On the release branch only parts were run, on the preview-race fix just before the merge
+(`92a592c`, without the line-piece default change `7df9b72`): app 681 passed, 0 failed, 28
+ignored, `scancraft-driver` 63, `scancraft-driver-revopoint` 189 passed, 2 ignored (Linux,
+[preview-capture-race](reports/2026-12-16-preview-capture-race.md)); simulator timing tests can
+time out under heavy load, and one turntable test also timed out when run alone
+([capture-stop-flake](reports/2026-12-16-capture-stop-flake.md)).
+The release gate runs the whole workspace on Windows (checklist item 3). The ignored tests need
+data or hardware: the real-scan alignment tests (`real_data`, `real_data_trim`, all pass on
+`revo-shell-v1`), live SAM 2.1, synthetic-scene sweeps.
 
 ## 1. Done, by area
 
@@ -28,8 +37,10 @@ pass on `revo-shell-v1`), live SAM 2.1, synthetic-scene sweeps.
   v5.3.99: Full-field HD (Feature, Marker, Global Marker, Color), VCSEL Rapid and Hybrid HD
   (Feature, Color), Cross Lines (Marker, Global Marker, Color), Single Line (Marker, Global
   Marker). Exposure and gain work. [scan-modes.md](architecture/scan-modes.md) §3.
-- Host-side depth: coarse-to-fine stereo (VCSEL ~10 fps, Hybrid ~8 fps), laser-line
-  triangulation with planes calibrated once per scanner (17 of 30 cross planes so far).
+- Host-side depth: coarse-to-fine stereo (VCSEL ~10 fps, Hybrid ~12 fps over Wi-Fi on the
+  2026-12-07 run), laser-line triangulation. Cross Lines pairs its lines through the scanner's
+  factory model `metroExtra.bin` (decoded 2026-12-10, default since 2026-12-09, no calibration;
+  replays only); without it the full cross fan is calibrated from markers (2026-12-08).
 
 ### 1.2 Scanner driver: POP 4 over USB (Windows, inbox drivers)
 
@@ -47,14 +58,19 @@ pass on `revo-shell-v1`), live SAM 2.1, synthetic-scene sweeps.
 
   | Mode over USB | State |
   | --- | --- |
-  | Full-field HD + Feature / Marker / Color | works, 12.2-14.6 fps (Wi-Fi 6.5) |
-  | Hybrid HD + Feature / Color | works, ~10.6 fps (Wi-Fi ~8) |
+  | Full-field HD + Feature / Marker / Color | works, 12.2-14.6 fps (Wi-Fi on v5.3.99: 12.5-14.0) |
+  | Hybrid HD + Feature / Color | works, ~10.6 fps processed (Wi-Fi ~11-12 on the 2026-12-07 run) |
   | Colour (RGB camera) | works next to a depth stream, pairs like Wi-Fi |
   | Cross Lines + Marker / Global Marker | offered; app runs on a rotating turntable 98-99 % tracked, poses follow the rotation. Those runs checked tracking only: the line geometry was wrong (collapsed plane cache) until the 2026-12-08 fix, which gives a median 0.21 mm from Revo's cloud on a replayed handheld scan ([report](reports/2026-12-08-laser-planes-usb.md)); live check open |
   | Single Line + Marker / Global Marker | offered; app runs on a rotating turntable 97-98 % tracked |
   | Cross Lines + Color | offered; captures, Stop / Continue and saves at ~14 fps; tracking of a moving object not tested (the turntable test tracks the static desk) |
   | VCSEL Rapid | runs (stereo geometry in every frame) but ~1.9 fps, device-limited; not offered |
 
+- **In the app (2026-12-17):** Find Scanners lists the POP 4 on USB, every mode except VCSEL Rapid
+  is offered. A `2207:110C` camera is opened only after the POP 4 identity check (the MetroX shares
+  the ID; [report](reports/2026-12-16-pop4-identity-guard.md), not yet run with a real POP 4).
+  Full-field HD + Marker over USB was scanned hand-held on 2026-12-11
+  ([report](reports/2026-12-11-ff-marker-quality.md)).
 - **Wi-Fi unchanged (2026-12-07, cable unplugged):** every Wi-Fi mode streams with geometry on
   this branch, frame rates as on 2026-11-10, all 14 Full-field health checks after VCSEL /
   Hybrid / laser runs passed. Cross Lines has line geometry in only ~20 % of frames on the
@@ -62,8 +78,8 @@ pass on `revo-shell-v1`), live SAM 2.1, synthetic-scene sweeps.
   [scan-modes.md](architecture/scan-modes.md) "Wi-Fi regression check".
 - **Replays** of the USB app runs give the live poses exactly for marker and Feature tracking,
   after a fix: a continued pass lost the laser planes its first session started with
-  (`capture.rs`; not USB-specific). Colour-tracked passes cannot replay exactly (pairing not
-  logged). HID note §8.
+  (`capture.rs`; not USB-specific). Colour-tracked passes replay exactly since the colour pairing is
+  logged (2026-12-07, [color-replay](reports/2026-12-07-color-replay.md)). HID note §8.
 - The phase 3 review's 3 medium findings and most low ones are fixed (reopen pause, stable
   connect order, `connect:<text>`, disconnect + quit waits, stop waits for the reader, a silent
   or unplugged source ends the stream after 30 s and the app says so, script read-back before
@@ -84,11 +100,27 @@ pass on `revo-shell-v1`), live SAM 2.1, synthetic-scene sweeps.
   (serial blanked); `--replay-pass` reproduces the live poses to < 0.0001 mm; crash leftovers are
   offered at the next start. [open-issues.md](open-issues.md) §4.2,
   [scan-sessions.md](architecture/scan-sessions.md) §8.
-- Raw recordings are compressed (branch `agent/j-20261210-153546-9e81`, not merged yet): chunked
+- Raw recordings are compressed (merged; the branch was `agent/j-20261210-153546-9e81`): chunked
   file, zstd level 1 only where smaller, 2-4 worker threads, old plain files still read. Measured
   on synthetic laser frames only (ratio 2.5-5, 2 threads >= 580 MB/s in); **open:** a real 100 fps
-  laser scan to see the real ratio and that no record is dropped, an MSVC build with `zstd-sys`.
+  laser scan to see the real ratio and that no record is dropped (the MSVC build with `zstd-sys` is
+  done, [release-licences](reports/2026-12-16-release-licences.md)).
   [scan-sessions.md](architecture/scan-sessions.md) §8 "Compressed raw recordings".
+
+### 1.3a Turntable, Global Marker, thin walls (2026-12-09..16)
+
+- **Motion: Handheld / Turntable / Auto**; markers on the turntable and on the table are split into
+  two rigid sets; the laser crop never cuts part surface; Feature and Color follow the object.
+  Simulator and replays, one six-pass real scan; live check open.
+  [scan-modes.md](architecture/scan-modes.md) §4a.
+- **Global Marker workflow** (Capture Marker Map, Import Revo Markers, track against a map): simulator
+  and one offline replay, no live test. [report](reports/2026-12-09-global-marker-workflow.md).
+- **Thin-wall alignment** places the two faces of a wall that share no surface; weak ones stay a
+  guess. [report](reports/2026-12-15-thin-wall-align.md).
+- **Tracking gates** (support floor, 60 mm / 25° in 200 ms jump limit, re-lock confirmed by a second
+  frame) after the hand-held Hybrid HD tests of 2026-12-15 (Color lost tracking, Feature judged not
+  good); not retested live.
+  [report](reports/2026-12-15-hybrid-color.md).
 
 ### 1.5 Projects and files
 
@@ -144,10 +176,12 @@ started.
 
 ### A. Needs the scanner (field tests and device work)
 
-1. **Scans with a moving scanner**: the main gap. Only Full-field HD + Feature/Marker was ever
-   tried handheld, on the old firmware. Order in [HANDOFF.md](HANDOFF.md) §5: Full-field HD,
-   then VCSEL / Hybrid, then Cross / Single Line + Marker, then Color tracking; over Wi-Fi and USB.
-   Needs B1 first for analysing the recordings.
+1. **Scans with a moving scanner**: the main gap. Tried: Full-field HD + Marker (USB hand-held on
+   v5.3.99, 2026-12-11), Full-field HD + Feature (Wi-Fi, old v5.3.94 only), Cross Lines + Marker
+   (2026-12-12), Hybrid HD + Color and + Feature (hand-held over USB 2026-12-15, before the
+   tracking gates: Color lost tracking, Feature not good; not retested). Not tried: VCSEL Rapid,
+   Single Line, Cross Lines + Color, Full-field + Color, Full-field + Feature on v5.3.99, Global
+   Marker with a real map. Order in [HANDOFF.md](HANDOFF.md) §5.
 2. **USB robustness:** plug / unplug while the app runs (the 30 s give-up path is untested live);
    the extension-unit wedge after laser starts has not recurred since the commands moved to HID
    (2026-12-07), but ~30 clean starts are not proof; USB restart works since 2026-12-06
@@ -157,11 +191,12 @@ started.
    Hybrid) with a moving scanner; a faster VCSEL format; Hybrid after a VCSEL run (the projector
    type, HID note §6); a flat-target accuracy check; the transport shown in the device list in a
    window.
-4. **Laser lines:** marker passes calibrate the full cross fan from marker-verified pairings since
-   2026-12-08 ([report](reports/2026-12-08-laser-planes-usb.md)); live check open, Cross Lines +
-   Color (no markers) still uses the older calibration; decoding `metroExtra.bin`
-   ([protocol/laser.md](protocol/laser.md) §4) would remove calibration; Cross Lines + Color's dot pose is in the red-rectified frame and
-   the lines in the blue one, which must be converted for a moving scan (capture note §6).
+4. **Laser lines:** the factory model pairs the lines without calibration (default since
+   2026-12-09, replays only; a live pass must show points from the first frame and no
+   "Calibrating" message); marker passes calibrate the full cross fan when the model is missing
+   ([report](reports/2026-12-08-laser-planes-usb.md)); Cross Lines + Color's dot pose is in the
+   red-rectified frame and the lines in the blue one, which must be converted for a moving scan
+   (capture note §6).
 5. **Single Line + Marker map drift** with only 5-6 markers (up to 2.6 mm on `default120`).
 6. **IMU** is off on firmware v5.3.99; tracking has no motion prior.
 7. **Presets** Face, Shiny, Outdoor untested.
@@ -169,11 +204,17 @@ started.
    `live_mask.bin` replay, and `--auto` simulator run done 2026-12-06; POP 4 + host-depth modes open;
    the scene/object tracking choice is measured on simulator truth masks only, 2026-12-07).
 
+9. **Live checks of 0.4.0 features built offline:** the Global Marker workflow, turntable
+   scanning with markers on turntable and table, the POP 4 USB identity check, Apply + restart in
+   Scanner Wi-Fi, Windows 10 (only Windows 11 was used). [releases/v0.4.0.md](releases/v0.4.0.md)
+   marks them `[check]`.
+
 ### B. Code work that needs no scanner
 
-1. **Replay of every mode through the pipeline:** `pipeline_replay` covers Full-field only;
-   VCSEL, Hybrid and laser recordings cannot yet be replayed through the app pipeline
-   ([HANDOFF.md](HANDOFF.md) §6). Prerequisite for A1.
+1. **Replay of every mode:** done in the app: `scancraft --replay-pass` replays laser, Hybrid and
+   the other modes (a Cross Lines pass replayed 1,123 of 1,123 states,
+   [codex-feedback](reports/2026-12-12-codex-feedback.md) §1); only the `pipeline_replay` example is
+   Full-field only. Color-tracked passes replay with their logged colour pairing (2026-12-07).
 2. **USB code items:** an automated test of the USB stream lifecycle; the laser-mode tracker shows
    "Tracking" when no fixed pose comes; the remaining low review findings
    ([phase 3 review](reports/2026-12-03-usb-phase3-review.md)).
@@ -209,7 +250,5 @@ started.
 ### D. Planned, not started
 
 1. **Mesh edit tools / brush-painted areas before Make Solid** (waits for the user's go). §4.7.
-2. **Global Marker two-step workflow** (scan the marker frame, then the object) and a marker
-   library; only the first phase runs. [scan-modes.md](architecture/scan-modes.md) §4.
-3. **Auto Turntable** (Bluetooth) light source.
-4. **A second scanner driver** using the bring-up guide.
+2. **Auto Turntable** (Bluetooth) light source.
+3. **A second scanner driver** using the bring-up guide.

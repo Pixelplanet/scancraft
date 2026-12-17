@@ -81,7 +81,7 @@ pub fn describe(m: &ModeSupport) -> ModeInfo {
                 detail: "High".into(),
                 detail_level: 3,
                 distance_mm: Some(full_field_range),
-                status: "Works end to end over Wi-Fi and USB. The only mode scanned handheld (Feature and Marker tracking, scanner version 5.3.94).".into(),
+                status: "Works end to end over Wi-Fi and USB. Scanned handheld with Marker tracking (USB, scanner version 5.3.99) and with Feature tracking (Wi-Fi, older scanner version 5.3.94).".into(),
                 source: format!("{MODES_DOC} §2, §3"),
                 ..Default::default()
             },
@@ -115,7 +115,7 @@ pub fn describe(m: &ModeSupport) -> ModeInfo {
                 detail: "High".into(),
                 detail_level: 3,
                 distance_mm: Some(crate::streams::hybrid::WINDOW_MM),
-                status: "Works over Wi-Fi (about 8 fps) and USB (10-12 fps) on static scenes. Face not verified.".into(),
+                status: "Works over Wi-Fi (about 11-12 fps) and USB (about 10 fps) on static scenes. One handheld test over USB (2026-12-15) was not good; not retested. Face not verified.".into(),
                 source: format!("{MODES_DOC} §2, §3"),
                 badge: badge_untested(),
                 ..Default::default()
@@ -173,7 +173,7 @@ pub fn describe(m: &ModeSupport) -> ModeInfo {
                 use_for: "Objects with shape: figurines, tools, car parts, rocks. No preparation.".into(),
                 needs: "Visible shape detail; move the scanner slowly.".into(),
                 avoid_when: "Flat plates, plain cylinders and revolving bodies (the frames look alike and tracking slides); large smooth surfaces.".into(),
-                status: "Full-field HD, VCSEL Rapid and Hybrid HD run on static scenes. Handheld: Full-field HD only, scanner version 5.3.94. VCSEL Rapid and Hybrid HD handheld untested.".into(),
+                status: "Full-field HD, VCSEL Rapid and Hybrid HD run on static scenes. Handheld: Full-field HD only on scanner version 5.3.94 (Wi-Fi); Hybrid HD once over USB (2026-12-15), not good, not retested. VCSEL Rapid handheld untested.".into(),
                 source: format!("{MODES_DOC} §3"),
                 badge: Some(ModeBadge::new("Start here", BadgeKind::Good)),
                 ..Default::default()
@@ -185,7 +185,7 @@ pub fn describe(m: &ModeSupport) -> ModeInfo {
                 use_for: "Mechanical parts, flat plates, cubes, cylinders. Required for the laser lines.".into(),
                 needs: "Round marker stickers on or around the object (on a mat or blocks if you cannot mark the part); a few always in view.".into(),
                 avoid_when: "Parts you must not stick on and cannot stand on a marked mat; very small parts.".into(),
-                status: "Works with Full-field HD (everyday objects only), Cross Lines and Single Line on static scenes and a rotating turntable. Full-field HD handheld on scanner version 5.3.94; laser lines handheld untested.".into(),
+                status: "Works with Full-field HD (everyday objects only), Cross Lines and Single Line on static scenes and a rotating turntable. Full-field HD handheld (USB, scanner version 5.3.99); Cross Lines handheld in one six-pass scan; Single Line handheld untested.".into(),
                 source: format!("{MODES_DOC} §3"),
                 ..Default::default()
             },
@@ -208,7 +208,7 @@ pub fn describe(m: &ModeSupport) -> ModeInfo {
                 use_for: "Objects with clear patterns or colours (printed, painted, textured), where shape alone is not enough.".into(),
                 needs: "The colour camera; a patterned surface and steady light.".into(),
                 avoid_when: "Plain or one-colour objects; dark rooms.".into(),
-                status: "Works on static scenes. Cross Lines with Color on a rotating turntable tracked the static desk, not the object. A moving scanner is untested.".into(),
+                status: "Works on static scenes. Cross Lines with Color on a rotating turntable tracked the static desk, not the object. Hybrid HD with Color was tried handheld over USB (2026-12-15): tracking broke down, not retested. Other combinations with a moving scanner are untested.".into(),
                 source: format!("{MODES_DOC} §3, §4"),
                 badge: badge_untested(),
                 ..Default::default()
@@ -384,7 +384,7 @@ mod tests {
             assert!(!t.speed.contains("fps") && !t.status.contains("fps"), "{l:?}: {t:?}");
             assert_eq!(t.badge.as_ref().map(|b| b.text.as_str()), Some("Handheld untested"));
         }
-        // Full-field HD is the one mode that was scanned handheld.
+        // Full-field HD is the mode that was scanned handheld first.
         assert!(info.light(LightSource::FullFieldHd).unwrap().badge.is_none());
         assert_eq!(info.tracking(TrackingMode::GlobalMarker).unwrap().badge.as_ref().unwrap().text, "Simulator only");
     }
