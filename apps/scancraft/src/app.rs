@@ -712,6 +712,10 @@ pub struct ScanCraftApp {
     /// The start requests so far: an early-stopped start does not stop the stream of a capture
     /// that was started after it (a newer request has the device).
     scan_serial: Arc<std::sync::atomic::AtomicU64>,
+    /// Preview stop requests not yet carried out while holding the device lock. Capture startup
+    /// adopts a queued stop so its task cannot close the capture after it starts.
+    preview_stop_generation: Arc<std::sync::atomic::AtomicU64>,
+    preview_stop_completed: Arc<std::sync::atomic::AtomicU64>,
     /// Tests: delays the start task before it takes the device lock, so a test can press Stop
     /// while the start is still waiting (the stop reaches the scanner first).
     #[cfg(test)]
@@ -1179,6 +1183,8 @@ impl ScanCraftApp {
             pending_final: Default::default(),
             scan_stop_early: None,
             scan_serial: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            preview_stop_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            preview_stop_completed: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
             start_delay: None,
             #[cfg(test)]
@@ -1925,6 +1931,10 @@ impl ScanCraftApp {
         if !self.stop_preview_state() {
             return;
         }
+        let generation = self.preview_stop_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let scan_serial = Arc::clone(&self.scan_serial);
+        let requested_scan_serial = scan_serial.load(Ordering::SeqCst);
+        let completed = Arc::clone(&self.preview_stop_completed);
         if let Some(conn) = &self.connection {
             let device = conn.device.clone();
             #[cfg(test)]
@@ -1937,7 +1947,15 @@ impl ScanCraftApp {
                 let asked = std::time::Instant::now();
                 let mut dev = device.lock().await;
                 let locked = asked.elapsed();
+                // A capture requested while this stop waited takes ownership of all pending
+                // preview stops and performs one before opening its stream.
+                if scan_serial.load(Ordering::SeqCst) != requested_scan_serial
+                    || completed.load(Ordering::SeqCst) >= generation
+                {
+                    return;
+                }
                 let _ = dev.stop_preview().await;
+                completed.fetch_max(generation, Ordering::SeqCst);
                 log::info!("live preview: stopped {} ms after the stop was asked (waited {} ms for the scanner)", asked.elapsed().as_millis(), locked.as_millis());
             });
         }
@@ -2461,6 +2479,8 @@ impl ScanCraftApp {
         let serial = self.scan_serial.fetch_add(1, Ordering::SeqCst) + 1;
         let serials = Arc::clone(&self.scan_serial);
         let stop_preview_first = preview_was_on;
+        let preview_stop_generation = Arc::clone(&self.preview_stop_generation);
+        let preview_stop_completed = Arc::clone(&self.preview_stop_completed);
         #[cfg(test)]
         let start_delay = self.start_delay;
         self.rt.spawn(async move {
@@ -2472,10 +2492,13 @@ impl ScanCraftApp {
             let mut dev = device.lock().await;
             let locked_at = std::time::Instant::now();
             let _ = notes.send(StreamNote::Locked { token, waited: asked.elapsed() });
-            // End the old preview and open the capture while holding the same device lock.
-            // A separately spawned stop_preview could otherwise close this new stream.
-            if stop_preview_first {
+            // End an active preview or adopt any queued preview stop before opening the
+            // capture. This lock hold orders the stop before `start_scan`.
+            let pending_preview_stop = preview_stop_generation.load(Ordering::SeqCst);
+            let completed_preview_stop = preview_stop_completed.load(Ordering::SeqCst);
+            if stop_preview_first || pending_preview_stop > completed_preview_stop {
                 let _ = dev.stop_preview().await;
+                preview_stop_completed.fetch_max(pending_preview_stop, Ordering::SeqCst);
             }
             let mut target = target;
             if let Some(t) = target.clone() {
@@ -15794,11 +15817,69 @@ mod tests {
         pump(app, Duration::from_secs(60), "the simulator", &|a| a.connection.is_some());
     }
 
+    fn simulator_with_stream_stopping_preview(app: &mut ScanCraftApp) -> Arc<std::sync::atomic::AtomicUsize> {
+        let transport = DeviceTransport::Virtual { name: "stop-preview-race".into() };
+        let stops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let device = StopEverythingOnPreviewStop {
+            inner: scancraft_driver::MockDevice::new(transport),
+            stops: Arc::clone(&stops),
+        };
+        app.connect_device(Box::new(device), "mock");
+        pump(app, Duration::from_secs(60), "the scanner", &|a| a.connection.is_some());
+        stops
+    }
+
     /// A simulator whose preview stream ends by itself after a few frames (as the Wi-Fi
     /// watchdog ends one with no packet for 30 s) and that counts the stops it is sent.
     struct EndingPreview {
         inner: scancraft_driver::MockDevice,
         stops: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    /// POP 4-like stop semantics: stop_preview shuts down whichever stream is open, including a
+    /// scan. The mock itself intentionally keeps preview and scan flags separate.
+    struct StopEverythingOnPreviewStop {
+        inner: scancraft_driver::MockDevice,
+        stops: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl scancraft_driver::ScannerDevice for StopEverythingOnPreviewStop {
+        fn info(&self) -> &scancraft_driver::DeviceInfo {
+            self.inner.info()
+        }
+        fn capabilities(&self) -> &scancraft_driver::ScannerCapabilities {
+            self.inner.capabilities()
+        }
+        async fn start_preview(&mut self) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::PreviewFrame>, scancraft_driver::DriverError> {
+            self.inner.start_preview().await
+        }
+        async fn stop_preview(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.stop_preview().await?;
+            self.inner.stop_scan().await
+        }
+        async fn start_scan(&mut self, config: &ScanConfig) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::SensorFrame>, scancraft_driver::DriverError> {
+            self.inner.start_scan(config).await
+        }
+        async fn pause_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.pause_scan().await
+        }
+        async fn resume_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.resume_scan().await
+        }
+        async fn stop_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.stop_scan().await
+        }
+        fn imu_stream(&mut self) -> Option<tokio::sync::broadcast::Receiver<scancraft_core::ImuSample>> {
+            self.inner.imu_stream()
+        }
+        async fn set_parameter(&mut self, parameter: scancraft_driver::DeviceParam) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.set_parameter(parameter).await
+        }
+        async fn disconnect(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.disconnect().await
+        }
     }
 
     #[async_trait::async_trait]
@@ -18217,7 +18298,7 @@ mod tests {
     #[test]
     fn starting_from_preview_never_runs_a_late_preview_stop_over_the_capture() {
         let mut app = app();
-        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 20, ..Default::default() });
+        let stops = simulator_with_stream_stopping_preview(&mut app);
         app.start_preview();
         pump(&mut app, Duration::from_secs(60), "the live preview", &|a| a.previewing);
         // On the old two-task path, delay the independent stop until after start_scan has taken
@@ -18226,13 +18307,39 @@ mod tests {
         app.start_scan();
         pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running);
         let id = app.active_pass.unwrap();
-        pump(&mut app, Duration::from_secs(60), "capture frames after the delayed stop window", &|a| logged(a, id) >= 3);
+        let rows_at_start = logged(&app, id);
         let settle = Instant::now();
         while settle.elapsed() < Duration::from_millis(500) {
             app.poll_device_events();
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(app.capture, Capture::Running, "a preview stop must not end the capture: {}", app.status);
+        assert!(logged(&app, id) > rows_at_start, "the capture delivered no frames: {}", app.status);
+        assert_eq!(stops.load(Ordering::SeqCst), 1, "the start task stopped the preview exactly once");
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+    }
+
+    #[test]
+    fn a_queued_preview_stop_is_adopted_before_capture_and_its_late_task_skips() {
+        let mut app = app();
+        let stops = simulator_with_stream_stopping_preview(&mut app);
+        app.start_preview();
+        pump(&mut app, Duration::from_secs(60), "the live preview", &|a| a.previewing);
+        app.preview_stop_delay = Some(Duration::from_millis(300));
+        app.stop_preview();
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running);
+        let id = app.active_pass.unwrap();
+        let rows_at_start = logged(&app, id);
+        let settle = Instant::now();
+        while settle.elapsed() < Duration::from_millis(500) {
+            app.poll_device_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.capture, Capture::Running, "a queued preview stop ended the capture: {}", app.status);
+        assert!(logged(&app, id) > rows_at_start, "the capture delivered no frames: {}", app.status);
+        assert_eq!(stops.load(Ordering::SeqCst), 1, "capture startup performed the pending stop and the late task skipped");
         app.stop_scan();
         pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
     }

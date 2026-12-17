@@ -11,7 +11,7 @@ use scancraft_core::{
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::{interval, Duration};
 
 /// How far the simulated scanner orbits the desk scene per frame (0.7°: a full turn in ~45 s at
@@ -95,6 +95,7 @@ pub struct MockDevice {
     capabilities: ScannerCapabilities,
     streaming: Arc<AtomicBool>,
     preview_streaming: Arc<AtomicBool>,
+    scan_stop: Option<watch::Sender<bool>>,
     paused: Arc<AtomicBool>,
     imu_tx: broadcast::Sender<ImuSample>,
     /// Where the next scan is recorded (`set_recording`), and what the running one records to.
@@ -1025,6 +1026,7 @@ impl MockDevice {
             },
             streaming: Arc::new(AtomicBool::new(false)),
             preview_streaming: Arc::new(AtomicBool::new(false)),
+            scan_stop: None,
             paused: Arc::new(AtomicBool::new(false)),
             imu_tx,
             recording: None,
@@ -1577,6 +1579,11 @@ impl ScannerDevice for MockDevice {
         let streaming = Arc::new(AtomicBool::new(true));
         // A new scan ends the previous one's frame loop.
         std::mem::replace(&mut self.streaming, streaming.clone()).store(false, Ordering::SeqCst);
+        if let Some(stop) = self.scan_stop.take() {
+            stop.send_replace(true);
+        }
+        let (scan_stop, mut stop_rx) = watch::channel(false);
+        self.scan_stop = Some(scan_stop);
         self.preview_streaming.store(false, Ordering::SeqCst);
         if let Some(probe) = &self.stream_probe {
             probe.store(true, Ordering::SeqCst);
@@ -1630,12 +1637,9 @@ impl ScannerDevice for MockDevice {
                     raw_frame.color = None;
                 }
                 tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => break,
                     result = tx.send(raw_frame) => if result.is_err() { break; },
-                    _ = async {
-                        while streaming.load(Ordering::Relaxed) {
-                            tokio::time::sleep(Duration::from_millis(5)).await;
-                        }
-                    } => break,
                 }
             }
             // The recorders close here: the writer threads flush in the background.
@@ -1658,6 +1662,9 @@ impl ScannerDevice for MockDevice {
     async fn stop_scan(&mut self) -> Result<(), DriverError> {
         self.progress.report(crate::events::StartStage::Stopping);
         self.streaming.store(false, Ordering::SeqCst);
+        if let Some(stop) = &self.scan_stop {
+            stop.send_replace(true);
+        }
         if let Some(probe) = &self.stream_probe {
             probe.store(false, Ordering::SeqCst);
         }
@@ -1713,6 +1720,9 @@ impl ScannerDevice for MockDevice {
 
     async fn disconnect(&mut self) -> Result<(), DriverError> {
         self.streaming.store(false, Ordering::SeqCst);
+        if let Some(stop) = &self.scan_stop {
+            stop.send_replace(true);
+        }
         if let Some(probe) = &self.stream_probe {
             probe.store(false, Ordering::SeqCst);
         }
