@@ -2122,13 +2122,14 @@ mod finish_tests {
         depth.pairings_saved = 14;
         depth.planes = Some(LaserPlaneSet { planes: Vec::new() });
         // A refinement that is still running when the pass ends: it takes 100 ms and knows 6 + 6
-        // lines, more than the empty set in use.
+        // lines, more than the empty set in use. The clock starts before the spawn, so a slow
+        // test thread cannot eat into the 100 ms the helper sleeps.
+        let started = Instant::now();
         let handle = std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(100));
             six_and_six()
         });
         depth.markers.job = Some((handle, [7, 7]));
-        let started = Instant::now();
         depth.finish();
         assert!(started.elapsed() >= Duration::from_millis(80), "the pass end waited for the refinement");
         let set = depth.planes.as_ref().expect("planes");

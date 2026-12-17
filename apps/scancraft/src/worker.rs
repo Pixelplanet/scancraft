@@ -1635,13 +1635,41 @@ mod tests {
         }
     }
 
+    /// A preparer whose frame 0 waits (up to 60 s) until `all` frames have started; the other
+    /// frames return at once. `saw_all` says whether frame 0 saw them all before it returned.
+    struct Gated {
+        all: usize,
+        started: Arc<(Mutex<usize>, std::sync::Condvar)>,
+        saw_all: Arc<AtomicBool>,
+    }
+    impl scancraft_pipeline::FramePreparer for Gated {
+        fn prepare(&self, frame: &SensorFrame) -> Option<scancraft_pipeline::PreparedFrame> {
+            let (count, changed) = &*self.started;
+            let mut n = count.lock().unwrap();
+            *n += 1;
+            changed.notify_all();
+            if frame.frame_index == 0 {
+                let (n, _) = changed.wait_timeout_while(n, std::time::Duration::from_secs(60), |n| *n < self.all).unwrap();
+                self.saw_all.store(*n >= self.all, Ordering::SeqCst);
+            }
+            None
+        }
+    }
+
     /// A feed over a pool of `workers` slow preparers, woken the way the app's is, and a capture
     /// record to count arrivals in.
     fn slow_feed(ms: u64, workers: usize, window: usize) -> (FrameFeed, Arc<Mutex<Vec<(u64, std::time::Instant)>>>, (crate::capture::SharedCapture, usize)) {
         let starts = Arc::new(Mutex::new(Vec::new()));
+        let (feed, capture) = feed_over(Box::new(Slow { ms, starts: Arc::clone(&starts) }), workers, window);
+        (feed, starts, capture)
+    }
+
+    /// A feed over a pool of `workers` running `preparer`, woken the way the app's is, and a
+    /// capture record to count arrivals in.
+    fn feed_over(preparer: Box<dyn scancraft_pipeline::FramePreparer>, workers: usize, window: usize) -> (FrameFeed, (crate::capture::SharedCapture, usize)) {
         let ready = Arc::new(tokio::sync::Notify::new());
         let wake = Arc::clone(&ready);
-        let pool = scancraft_pipeline::ParallelFrames::with_wakeup(Box::new(Slow { ms, starts: Arc::clone(&starts) }), workers, window, "test-feed", Some(Arc::new(move || wake.notify_one())));
+        let pool = scancraft_pipeline::ParallelFrames::with_wakeup(preparer, workers, window, "test-feed", Some(Arc::new(move || wake.notify_one())));
         let capture = crate::capture::CaptureLog::shared();
         capture.lock().unwrap().begin(crate::capture::SessionStart {
             scan_config: &scancraft_driver::ScanConfig::default(),
@@ -1657,7 +1685,7 @@ mod tests {
             live_ai: false,
             not_recorded: Some("test".into()),
         });
-        (FrameFeed::new(Some(pool), Some(ready)), starts, (capture, 0))
+        (FrameFeed::new(Some(pool), Some(ready)), (capture, 0))
     }
 
     /// Sends `n` frames, one every `every_ms`, then ends the stream.
@@ -1689,20 +1717,22 @@ mod tests {
     #[test]
     fn a_device_frame_goes_to_an_idle_worker_while_an_earlier_frame_is_still_prepared() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let (mut feed, starts, capture) = slow_feed(300, 4, 6);
+        // Frame 0's preparation only ends once frames 1-3 have started too (or after 60 s).
+        let started = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+        let saw_all = Arc::new(AtomicBool::new(false));
+        let gated = Gated { all: 4, started: Arc::clone(&started), saw_all: Arc::clone(&saw_all) };
+        let (mut feed, capture) = feed_over(Box::new(gated), 4, 6);
         let mut frames = send_paced(&rt, 4, 15);
         let begun = std::time::Instant::now();
         let first = rt.block_on(feed.next(&mut frames, Some(&capture))).expect("frame 0");
         assert_eq!(first.frame.frame_index, 0);
         let done_after = begun.elapsed();
-        // Frames 1-3 arrived 15, 30 and 45 ms in; each must have been handed to a worker then, not
-        // when frame 0 came back 300 ms in (the feed used to wait for frame 0 in the pool).
-        let starts = starts.lock().unwrap().clone();
-        assert_eq!(starts.len(), 4, "{starts:?}: all four started within the first frame's time");
-        for (index, at) in &starts {
-            let late = at.duration_since(begun);
-            assert!(late < done_after - std::time::Duration::from_millis(150), "frame {index} started {late:?} in, frame 0 was back after {done_after:?}");
-        }
+        // Frames 1-3 arrived while frame 0 was still prepared; each must have been handed to a
+        // worker then, not when frame 0 came back (the feed used to wait for frame 0 in the pool,
+        // and then frame 0 waits the full 60 s and sees one start).
+        let n = *started.0.lock().unwrap();
+        assert!(saw_all.load(Ordering::SeqCst), "{n} started before frame 0 was back after {done_after:?}: all four must start within the first frame's time");
+        assert_eq!(n, 4, "all four started within the first frame's time");
     }
 
     #[test]
@@ -1721,8 +1751,11 @@ mod tests {
     #[test]
     fn frames_dropped_for_newer_ones_are_counted_once_when_the_workers_cannot_keep_up() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        // One worker, 40 ms a frame, a window of two, a frame every 5 ms: most are dropped.
-        let (mut feed, _, capture) = slow_feed(40, 1, 2);
+        // One worker, 150 ms a frame, a window of two, a frame every 5 ms: most are dropped. The
+        // worker is that slow because a tokio sleep on Windows lasts a whole timer tick (15.6 ms,
+        // more on a loaded machine), so the frames may come about 30 ms apart; 150 ms still leaves
+        // the worker far behind.
+        let (mut feed, _, capture) = slow_feed(150, 1, 2);
         let mut frames = send_paced(&rt, 60, 5);
         let (seen, received, (arrived, skipped)) = drain_feed(&rt, &mut feed, &mut frames, &capture);
         assert_eq!(arrived, 60, "every arrival is counted");

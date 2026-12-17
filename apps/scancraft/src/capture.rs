@@ -163,7 +163,7 @@ mod test_frame_log_barrier_tests {
         let barrier = Arc::new(TestFrameLogBarrier::default());
         let worker_barrier = barrier.clone();
         let worker = std::thread::spawn(move || worker_barrier.pause_once());
-        assert!(barrier.wait_until_paused(Duration::from_secs(2)));
+        assert!(barrier.wait_until_paused(Duration::from_secs(60)), "the worker did not reach the barrier");
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe({
             let barrier = barrier.clone();
             move || {

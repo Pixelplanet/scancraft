@@ -6466,7 +6466,8 @@ mod tests {
         a.search_on_start(&StartConnection::None);
         assert!(a.discovering);
         let start = Instant::now();
-        while a.discovering && start.elapsed() < Duration::from_secs(5) {
+        while a.discovering {
+            assert!(start.elapsed() < Duration::from_secs(60), "the discovery never finished");
             a.poll_device_events();
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -6604,8 +6605,25 @@ mod tests {
         (app, sent)
     }
 
+    /// A fixed wait: only for checks that nothing (more) is sent. A write the test expects is
+    /// waited for with [`sent_until`].
     fn settle(app: &ScanCraftApp) {
         app.rt.block_on(async { tokio::time::sleep(Duration::from_millis(200)).await });
+    }
+
+    /// Waits (at most 60 s) until what the [`ParamLog`] was sent satisfies `done`. The send task
+    /// runs on the app's runtime workers, so a plain sleep between the checks is enough.
+    fn sent_until(sent: &Arc<std::sync::Mutex<Vec<scancraft_driver::DeviceParam>>>, what: &str, done: impl Fn(&[scancraft_driver::DeviceParam]) -> bool) {
+        let t0 = Instant::now();
+        while !done(&sent.lock().unwrap()) {
+            assert!(t0.elapsed() < Duration::from_secs(60), "waited for {what}: {:?}", sent.lock().unwrap());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// The newest exposure in `sent`.
+    fn last_exposure(sent: &[scancraft_driver::DeviceParam]) -> Option<u32> {
+        sent.iter().rev().find_map(|p| if let scancraft_driver::DeviceParam::DepthExposure(us) = p { Some(*us) } else { None })
     }
 
     #[test]
@@ -6626,21 +6644,47 @@ mod tests {
     #[test]
     fn a_dragged_slider_sends_few_ordered_writes_ending_with_the_newest_value() {
         use scancraft_driver::DeviceParam;
+        use crate::param_sender::MIN_INTERVAL;
         let (mut app, sent) = capturing_with(scancraft_driver::CameraControl::Live);
         let start = Instant::now();
+        // When each exposure had been pushed.
+        let mut pushed_at = Vec::new();
         for i in 0..60u32 {
             app.change_camera(DeviceParam::DepthExposure(3000 + i * 35));
+            pushed_at.push(start.elapsed());
             if i == 0 {
                 app.change_camera(DeviceParam::DepthGain(2));
             }
             std::thread::sleep(Duration::from_millis(16));
         }
         let dragged = start.elapsed();
-        app.rt.block_on(async { tokio::time::sleep(crate::param_sender::MIN_INTERVAL * 2).await });
+        let newest = 3000 + 59 * 35;
+        // The newest value goes once its interval is over (waited for: a loaded runner wakes the
+        // send task late), and nothing follows it.
+        sent_until(&sent, "the newest exposure", |s| last_exposure(s) == Some(newest));
+        app.rt.block_on(async { tokio::time::sleep(MIN_INTERVAL * 2).await });
         let got = sent.lock().unwrap().clone();
         let exposures: Vec<u32> = got.iter().filter_map(|p| if let DeviceParam::DepthExposure(us) = p { Some(*us) } else { None }).collect();
-        assert!(exposures.first().is_some_and(|&us| us < 3000 + 10 * 35), "the first change goes (almost) at once: {got:?}");
-        assert_eq!(exposures.last(), Some(&(3000 + 59 * 35)), "the newest value last: {got:?}");
+        // The first change goes at once. The value written first was taken before the next push
+        // replaced it, so it went by the time of that push. A loaded runner can hold the send task
+        // back for as long as the interval, so a late first write is timed again on a lone change,
+        // up to five times: a sender that holds the first value back is late every time.
+        let first = *exposures.first().expect("an exposure was sent");
+        let first_by = pushed_at.get((first - 3000) as usize / 35 + 1).copied().unwrap_or(dragged);
+        let mut quickest = first_by;
+        for _ in 0..5 {
+            if quickest < MIN_INTERVAL {
+                break;
+            }
+            let (mut again, again_sent) = capturing_with(scancraft_driver::CameraControl::Live);
+            let asked = Instant::now();
+            again.change_camera(DeviceParam::DepthExposure(3000));
+            sent_until(&again_sent, "a lone exposure write", |s| !s.is_empty());
+            quickest = quickest.min(asked.elapsed());
+        }
+        println!("first exposure written by {first_by:?} into the drag; quickest first write {quickest:?}");
+        assert!(quickest < MIN_INTERVAL, "the first change goes at once, not after the interval ({quickest:?}): {got:?}");
+        assert_eq!(exposures.last(), Some(&newest), "the newest value last: {got:?}");
         assert!(exposures.windows(2).all(|w| w[0] < w[1]), "in order: {exposures:?}");
         let most = (dragged.as_millis() / crate::param_sender::MIN_INTERVAL.as_millis()) as usize + 2;
         assert!(exposures.len() <= most, "{} writes for a {dragged:?} drag (at most {most}): {exposures:?}", exposures.len());
@@ -6657,10 +6701,17 @@ mod tests {
         use scancraft_driver::DeviceParam;
         let (mut app, sent) = capturing_with(scancraft_driver::CameraControl::Live);
         app.change_camera(DeviceParam::DepthExposure(4000));
-        settle(&app);
-        // Within the interval: this one waits.
+        sent_until(&sent, "the first write", |s| !s.is_empty());
+        // Within the interval: this one waits. The scanner is held from before the push until
+        // after the stop, so a runner slow enough to let the interval run out first does not
+        // change that: a value already taken for sending then waits for the scanner, and Stop
+        // drops it just the same.
+        let device = app.connection.as_ref().unwrap().device.clone();
+        let held = app.rt.block_on(device.lock());
         app.change_camera(DeviceParam::DepthExposure(4500));
         app.stop_scan();
+        drop(held);
+        // Nothing follows.
         app.rt.block_on(async { tokio::time::sleep(crate::param_sender::MIN_INTERVAL * 2).await });
         let got = sent.lock().unwrap().clone();
         assert_eq!(got.len(), 1, "only the value sent during the capture: {got:?}");
@@ -6674,7 +6725,7 @@ mod tests {
         use scancraft_driver::DeviceParam;
         let (mut app, sent) = capturing_with(scancraft_driver::CameraControl::Live);
         app.change_camera(DeviceParam::DepthExposure(8000));
-        settle(&app);
+        sent_until(&sent, "the exposure write", |s| !s.is_empty());
         assert_eq!(sent.lock().unwrap().len(), 1);
         assert!(matches!(sent.lock().unwrap()[0], DeviceParam::DepthExposure(8000)));
         // Nothing is sent while idle: the start takes the value.
@@ -6759,7 +6810,11 @@ mod tests {
     fn finished_disconnect_handles_are_dropped_when_a_new_one_is_added() {
         let mut app = app();
         let h = app.rt.spawn(async {});
-        app.rt.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
+        let t0 = Instant::now();
+        while !h.is_finished() {
+            assert!(t0.elapsed() < Duration::from_secs(60), "the empty task never ran");
+            std::thread::sleep(Duration::from_millis(2));
+        }
         app.disconnecting.push(h);
         let device = Arc::new(tokio::sync::Mutex::new(Box::new(scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "m".into() })) as Box<dyn scancraft_driver::ScannerDevice>));
         let (info, capabilities) = {
@@ -8009,7 +8064,12 @@ mod tests {
         settle(&app);
         assert_eq!(wakes.load(Ordering::SeqCst), before, "no update, no wake");
         tx.try_send(scan_update(Vec::new())).unwrap();
-        settle(&app);
+        // The forwarder hands the update on, then asks for the repaint.
+        let t0 = Instant::now();
+        while wakes.load(Ordering::SeqCst) <= before {
+            assert!(t0.elapsed() < Duration::from_secs(60), "the update never asked for a repaint");
+            std::thread::sleep(Duration::from_millis(2));
+        }
         assert!(wakes.load(Ordering::SeqCst) > before, "the update asked for a repaint");
         assert!(app.poll_updates(&ctx), "and is delivered in order");
         // Without a window to wake the channel is the plain one.
@@ -8030,18 +8090,39 @@ mod tests {
         let (tx, rx) = app.update_channel();
         app.updates = Some(rx);
         app.capture = Capture::Running;
+        // Filled until the old queue (4) and the one update waiting for the window are taken (the
+        // forwarder moves one on when it gets to it, which a loaded runner may delay).
         let mut accepted = 0;
-        for _ in 0..20 {
+        let t0 = Instant::now();
+        while accepted < 5 {
+            assert!(t0.elapsed() < Duration::from_secs(60), "the forwarder never moved an update on: {accepted} accepted");
+            if tx.try_send(scan_update(Vec::new())).is_ok() {
+                accepted += 1;
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        // Then nothing more gets in, however long the window takes nothing.
+        for _ in 0..3 {
+            settle(&app);
             if tx.try_send(scan_update(Vec::new())).is_ok() {
                 accepted += 1;
             }
-            settle(&app);
         }
         assert_eq!(tx.capacity(), 0, "the worker sees a full channel when the window takes nothing");
         assert!(accepted <= 5, "no more than the old queue (4) plus the one update waiting for the window: {accepted}");
         // The window taking one update lets exactly one more in, and the worker's view follows.
-        assert!(app.poll_updates(&ctx));
-        settle(&app);
+        // (The forwarder hands the one it took on right after taking it; waited for all the same.)
+        let t0 = Instant::now();
+        while !app.poll_updates(&ctx) {
+            assert!(t0.elapsed() < Duration::from_secs(60), "no update reached the window");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let t0 = Instant::now();
+        while tx.capacity() == 0 {
+            assert!(t0.elapsed() < Duration::from_secs(60), "the worker never saw room after the window took one");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(tx.capacity() > 0, "the worker sees room again after the window took one");
     }
 
@@ -13209,6 +13290,10 @@ mod tests {
         // At most one unknown toast a second.
         app.key_toast_at = None;
         app.on_scanner_key(button(0x5A, true, 2000));
+        // The second is measured on the host clock: moved an hour on, so a test thread held back
+        // here for a second still finds the next key inside it.
+        let at = app.key_toast_at.expect("the unknown key starts the one-second window");
+        app.key_toast_at = Some(at + Duration::from_secs(3600));
         app.show_toast("before");
         app.on_scanner_key(button(0x5B, true, 2100));
         assert_eq!(toast_text(&app), "before");
@@ -13300,8 +13385,7 @@ mod tests {
         assert_eq!(toast_text(&app), format!("Scanner button M · +/− now change: Exposure ({:.2} ms)", app.scan_config.depth_exposure_us as f32 / 1000.0));
         app.on_scanner_key(button(M_KEY, true, 1_300));
         assert_eq!(app.step_target(), Some(StepTarget::Gain), "wrapped round");
-        settle(&app);
-        assert!(sent.lock().unwrap().iter().any(|p| matches!(p, scancraft_driver::DeviceParam::DepthGain(3))));
+        sent_until(&sent, "the gain write", |s| s.iter().any(|p| matches!(p, scancraft_driver::DeviceParam::DepthGain(3))));
         // Three settings (simulator in a laser mode): laser power first, then round.
         app.scan_config.light = LightSource::CrossLines;
         app.step_choice = None;
@@ -13395,7 +13479,7 @@ mod tests {
         assert_eq!(app.step_value_text(crate::scanner_buttons::StepTarget::LaserExposure), "automatic", "the scanner adjusts it until the user does");
         app.on_scanner_key(button(PLUS, true, 1_000));
         assert_eq!(toast_text(&app), "Scanner button +: Laser exposure 1.20 ms");
-        settle(&app);
+        sent_until(&sent, "the laser exposure write", |s| !s.is_empty());
         assert!(matches!(sent.lock().unwrap()[..], [DeviceParam::LaserExposure(1200)]), "{:?}", sent.lock().unwrap());
         app.capture = Capture::Idle;
         app.on_scanner_key(button(MINUS, true, 2_000));
@@ -13478,6 +13562,10 @@ mod tests {
     fn scanner_button_play_starts_and_stops_a_capture() {
         let (mut app, keys) = previewing_with_buttons();
         app.setup_seen = true;
+        // The start task waits a second before it takes the scanner: the simulator's start is
+        // so quick that a test thread held back in the poll that handles Play would otherwise
+        // see the capture already running.
+        app.start_delay = Some(Duration::from_secs(1));
         keys.send(button(PLAY, true, 10_000)).unwrap();
         pump_until(&mut app, "the start", &|a| a.capture != Capture::Idle);
         assert_eq!(app.capture, Capture::Starting);
@@ -13573,7 +13661,7 @@ mod tests {
         app.on_scanner_key(button(MINUS, true, 1_400));
         assert_eq!(app.scan_config.depth_exposure_us, 2000);
         assert_eq!(toast_text(&app), "Scanner button −: Exposure 2.00 ms");
-        app.rt.block_on(async { tokio::time::sleep(crate::param_sender::MIN_INTERVAL * 2).await });
+        sent_until(&sent, "the newest exposure", |s| last_exposure(s) == Some(2000));
         // Coalesced as the slider's (`param_sender.rs`): in order, quick presses may merge, the
         // newest value goes last.
         let got: Vec<u32> = sent.lock().unwrap().iter().filter_map(|p| if let DeviceParam::DepthExposure(us) = p { Some(*us) } else { None }).collect();
@@ -14116,9 +14204,10 @@ mod tests {
         assert_eq!(ai.pending_reprompt, Some(1));
         // Background decoding completes cleanly when drained.
         let t0 = Instant::now();
-        while ai.decoded_count() < ai.keyframe_count() && t0.elapsed() < Duration::from_secs(5) {
+        while ai.decoded_count() < ai.keyframe_count() {
+            assert!(t0.elapsed() < Duration::from_secs(60), "keyframes not decoded: {} of {}", ai.decoded_count(), ai.keyframe_count());
             let _ = ai.drain_decoded();
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(ai.decoded_count(), ai.keyframe_count());
     }
@@ -15956,17 +16045,21 @@ mod tests {
         let stops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let inner = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() });
         app.connect_device(Box::new(EndingPreview { inner, stops: stops.clone() }), "mock");
-        pump(&mut app, Duration::from_secs(60), "the preview after connecting", &|a| a.previewing);
-        pump(&mut app, Duration::from_secs(60), "the end of the preview", &|a| !a.previewing);
+        // Waited for by its end, not by `previewing` first: its three frames can be processed and
+        // the end seen in the same poll that starts it, so `previewing` need never show.
+        pump(&mut app, Duration::from_secs(60), "the preview to start and end", &|a| a.status.contains("Live preview ended") && !a.previewing && !a.preview_starting);
         assert!(app.status.contains("Live preview ended"), "{}", app.status);
         assert!(app.updates.is_none() && !app.preview_starting && app.capture == Capture::Idle);
         let t0 = Instant::now();
         while stops.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-            assert!(t0.elapsed() < Duration::from_secs(30), "the scanner was never told to stop");
+            assert!(t0.elapsed() < Duration::from_secs(60), "the scanner was never told to stop");
             std::thread::sleep(Duration::from_millis(5));
         }
+        // Started again: running, or (the same race as above) already ended again, which only a
+        // started preview can.
+        app.status.clear();
         app.start_preview();
-        pump(&mut app, Duration::from_secs(60), "Live Preview again", &|a| a.previewing);
+        pump(&mut app, Duration::from_secs(60), "Live Preview again", &|a| a.previewing || a.status.contains("Live preview ended"));
     }
 
     fn capture_of(app: &ScanCraftApp, id: u32) -> crate::capture::SharedCapture {
@@ -17914,6 +18007,9 @@ mod tests {
         pump(&mut app, Duration::from_secs(120), "the hint to aim at the scanned markers", &|a| a.status.contains("has not found its place yet"));
         assert!(app.status.contains("start a new pass"), "{}", app.status);
         assert_eq!(app.tracking.as_ref().map(|t| t.locating), Some(true));
+        // The hint comes after a time, not after a number of frames: a loaded runner may have
+        // processed fewer than the ten the log is checked for below.
+        pump(&mut app, Duration::from_secs(120), "ten locating frames", &|a| capture_of(a, id).lock().unwrap().rows.iter().filter(|r| r.segment == 1).count() >= 10);
         app.stop_scan();
         pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
         settle_capture(&mut app, id);
@@ -18663,8 +18759,9 @@ mod tests {
         settle_capture(&mut app, id);
         // The scanner is told to stop too: a session that only closed on the host side must not
         // stay open on the device (one client at a time).
+        // (Waited for without polling the app: the status checked below stays the end's.)
         let t0 = Instant::now();
-        while streaming.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(10) {
+        while streaming.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(60) {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!streaming.load(Ordering::SeqCst), "the scanner was left streaming after its stream died");
@@ -18975,8 +19072,10 @@ mod tests {
         let centre = Vec3::new(400.0, -150.0, 30.0);
         feed(&mut app, &tx, cube_points(1000, centre, 40.0));
         assert!(app.view_follow.easing(), "the first points start a reframe");
-        // Half way the camera is between the old view and the new one: no jump.
-        app.step_view_ease(Instant::now() + view_ops_ease() / 2);
+        // Half way the camera is between the old view and the new one: no jump. (Half way by the
+        // ease's own start: a test thread held back for half the ease must not find it ended.)
+        let start = app.view_follow.ease_start().expect("an ease");
+        app.step_view_ease(start + view_ops_ease() / 2);
         let mid = app.camera.target;
         assert!(mid.distance(before.target) > 5.0 && mid.distance(centre) > 5.0, "eased, not jumped: {mid:?}");
         settle_view(&mut app);
@@ -20077,7 +20176,9 @@ mod tests {
         let passes = app.passes.len();
         app.capture_marker_map();
         pump(&mut app, Duration::from_secs(60), "the map capture to start", &|a| a.capture == Capture::Running);
-        std::thread::sleep(Duration::from_millis(600));
+        // The map exists once the worker has processed a frame (a fixed wait missed that on a
+        // loaded runner, and the stop then had no map to show).
+        pump(&mut app, Duration::from_secs(120), "a map frame with markers", &|a| a.marker_maps.captured_frames() >= 1);
         app.stop_scan();
         pump(&mut app, Duration::from_secs(60), "the map capture to stop", &|a| a.capture == Capture::Idle);
         assert_eq!(app.passes.len(), passes, "a map capture adds no pass");

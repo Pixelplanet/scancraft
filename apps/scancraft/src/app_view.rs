@@ -59,6 +59,12 @@ impl ViewFollow {
     pub(crate) fn easing(&self) -> bool {
         self.ease.is_some()
     }
+
+    /// Tests: when the running reframe started, so a test can step it by its own clock.
+    #[cfg(test)]
+    pub(crate) fn ease_start(&self) -> Option<Instant> {
+        self.ease.map(|e| e.start)
+    }
 }
 
 /// The box holding the bulk of `points`: per axis from the 5th to the 95th percentile, grown by

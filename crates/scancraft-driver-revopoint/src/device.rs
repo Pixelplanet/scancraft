@@ -1524,8 +1524,8 @@ pR: !!opencv-matrix
         assert!(started.is_err(), "the trigger mode was refused, so the scan must fail");
         // The stream is ended (not left recording into a pass the app does not have), the
         // scanner is let go, and the recording is closed.
-        assert!(wait_for(Duration::from_secs(5), || media.load(Ordering::SeqCst) == 0).await, "the media stream is still open");
-        assert!(wait_for(Duration::from_secs(5), || stats.finished.load(Ordering::SeqCst)).await, "the raw recording is still being written");
+        assert!(wait_for(Duration::from_secs(60), || media.load(Ordering::SeqCst) == 0).await, "the media stream is still open");
+        assert!(wait_for(Duration::from_secs(60), || stats.finished.load(Ordering::SeqCst)).await, "the raw recording is still being written");
         assert!(dev.lock.is_none(), "the scanner lock is still held");
         let size = std::fs::metadata(dir.join("raw.bin")).map(|m| m.len()).unwrap_or(0);
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1540,7 +1540,7 @@ pR: !!opencv-matrix
         let (addr, media, log) = fake_scanner_logged(None).await;
         let mut dev = RevopointDevice::new_wifi(&addr, "D00000000B0S00E1B".into()).await.expect("the fake scanner connects");
         let _first = dev.start_preview().await.expect("the fake scanner streams");
-        assert!(wait_for(Duration::from_secs(5), || media.load(Ordering::SeqCst) == 1).await, "the preview stream did not open");
+        assert!(wait_for(Duration::from_secs(60), || media.load(Ordering::SeqCst) == 1).await, "the preview stream did not open");
         log.lock().unwrap().clear();
         let _second = dev.start_scan(&ScanConfig::default()).await.expect("the fake scanner streams");
         let queries = log.lock().unwrap().clone();
@@ -1590,7 +1590,7 @@ pR: !!opencv-matrix
             let config = ScanConfig { light, tracking, color_texture, ..Default::default() };
             let _frames = dev.start_scan(&config).await.expect("the fake scanner streams");
             let expected_streams = if tracking == TrackingMode::Color || color_texture { 2 } else { 1 };
-            assert!(wait_for(Duration::from_secs(5), || media.load(Ordering::SeqCst) == expected_streams).await);
+            assert!(wait_for(Duration::from_secs(60), || media.load(Ordering::SeqCst) == expected_streams).await);
             let start = log.lock().unwrap().clone();
             dev.stop_scan().await.unwrap();
 
@@ -1626,7 +1626,7 @@ pR: !!opencv-matrix
                 assert!(q.contains(reg) && *readers == expected_streams, "{stop:?}");
             }
             assert!(stop.len() >= 5, "{stop:?}");
-            assert!(wait_for(Duration::from_secs(5), || media.load(Ordering::SeqCst) == 0).await);
+            assert!(wait_for(Duration::from_secs(60), || media.load(Ordering::SeqCst) == 0).await);
         }
     }
 
@@ -1638,7 +1638,7 @@ pR: !!opencv-matrix
         dev.ctl = Control::with_transport(LoggedControl { queries: log.clone(), safe: false, live_camera: false }, "test");
         let sync = Arc::new(crate::color_stream::ColorSync::default());
         let release_rgb = async {
-            assert!(wait_for(Duration::from_secs(2), || media.load(Ordering::SeqCst) == 1).await);
+            assert!(wait_for(Duration::from_secs(60), || media.load(Ordering::SeqCst) == 1).await);
             tokio::time::sleep(Duration::from_millis(40)).await;
             assert!(!log.lock().unwrap().iter().any(|q| q.contains("0xb03") || q.contains("0x481")));
             sync.push(scancraft_core::ColorFrame {
@@ -1675,11 +1675,11 @@ pR: !!opencv-matrix
             log.lock().unwrap().clear();
             let config = ScanConfig { light, tracking: TrackingMode::Color, ..Default::default() };
             let _frames = dev.start_scan(&config).await.unwrap();
-            assert!(wait_for(Duration::from_secs(5), || media.load(Ordering::SeqCst) == 2).await);
+            assert!(wait_for(Duration::from_secs(60), || media.load(Ordering::SeqCst) == 2).await);
             let queries = log.lock().unwrap().clone();
             dev.stop_scan().await.unwrap();
             assert!(!queries.iter().any(|q| q.contains("0xb03%201") || q.contains("0xb02%200") || q.contains("0xb12%20255") || q.contains("0x481")), "{light:?}: {queries:?}");
-            assert!(wait_for(Duration::from_secs(5), || media.load(Ordering::SeqCst) == 0).await);
+            assert!(wait_for(Duration::from_secs(60), || media.load(Ordering::SeqCst) == 0).await);
         }
     }
 

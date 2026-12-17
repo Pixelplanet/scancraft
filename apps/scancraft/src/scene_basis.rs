@@ -87,12 +87,27 @@ pub struct SceneDetector {
     retry_from: u64,
     min_mm: f32,
     max_mm: f32,
+    /// Frames whose depth was sampled (tests count these instead of timing `observe`).
+    #[cfg(test)]
+    sampled: u32,
 }
 
 impl SceneDetector {
     /// Starts on `start`: the scan settings say whether the object moves (a turntable mode).
     pub fn new(start: TrackBasis, min_mm: f32, max_mm: f32) -> Self {
-        Self { basis: start, score: 0, reference: None, reference_frame: 0, retry_from: 0, compared: 0, last_compare: None, min_mm, max_mm }
+        Self {
+            basis: start,
+            score: 0,
+            reference: None,
+            reference_frame: 0,
+            retry_from: 0,
+            compared: 0,
+            last_compare: None,
+            min_mm,
+            max_mm,
+            #[cfg(test)]
+            sampled: 0,
+        }
     }
 
     pub fn basis(&self) -> TrackBasis {
@@ -151,6 +166,10 @@ impl SceneDetector {
         }
         if frame_index < self.retry_from && self.reference.is_none() {
             return self.basis;
+        }
+        #[cfg(test)]
+        {
+            self.sampled += 1;
         }
         let (scene_pts, object_pts) = (self.sample(scene), self.sample(object));
         if object_pts.len() < MIN_OBJECT_POINTS || scene_pts.len() < MIN_OBJECT_POINTS {
@@ -341,7 +360,7 @@ mod tests {
     fn the_frames_between_two_comparisons_are_not_sampled() {
         let scene = handheld(0.012, 14);
         let mut d = SceneDetector::new(TrackBasis::Scene, 150.0, 600.0);
-        let mut ms = Vec::new();
+        let (mut ms, mut sampled) = (Vec::new(), Vec::new());
         for f in &scene.frames {
             let depth = f.depth.as_ref().unwrap();
             let cam = f.color.as_ref().unwrap().camera.as_deref().unwrap();
@@ -351,12 +370,13 @@ mod tests {
             let t = std::time::Instant::now();
             d.observe(f.frame_index, depth, Some(&cut));
             ms.push(t.elapsed().as_secs_f32() * 1000.0);
+            sampled.push(d.sampled);
         }
         // Frame 0 sets the reference, frames 1-4 only count, frame 5 compares and sets the next
-        // reference, 6-9 count: the counting frames cost next to nothing against the others.
-        let work = [ms[0], ms[5], ms[10]].iter().sum::<f32>() / 3.0;
-        let idle = [1, 2, 3, 4, 6, 7, 8, 9, 11, 12, 13].iter().map(|&i| ms[i]).fold(0.0, f32::max);
-        assert!(idle * 20.0 < work, "idle {idle} ms against {work} ms: {ms:?}");
+        // reference, 6-9 count: only frames 0, 5 and 10 sample their depth. Counted, not timed
+        // (one preemption of an idle frame on a loaded machine outlasts the work); the times are
+        // only printed.
+        assert_eq!(sampled, [1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 3], "ms per frame: {ms:?}");
     }
 
     #[test]
@@ -398,16 +418,16 @@ mod tests {
         let whole = scene.frames[0].depth.as_ref().unwrap();
         let mut empty = whole.clone();
         empty.data.iter_mut().for_each(|v| *v = 0);
-        let mut ms = Vec::new();
+        let (mut ms, mut sampled) = (Vec::new(), Vec::new());
         for i in 0..8usize {
             let t = std::time::Instant::now();
             d.observe(i as u64 + 1, scene.frames[i].depth.as_ref().unwrap(), Some(&empty));
             ms.push(t.elapsed().as_secs_f32() * 1000.0);
+            sampled.push(d.sampled);
         }
-        // Frame 1 is sampled and fails; frames 2-5 wait; frame 6 tries again.
-        let work = (ms[0] + ms[5]) / 2.0;
-        let idle = ms[1..5].iter().cloned().fold(0.0, f32::max);
-        assert!(idle * 20.0 < work, "idle {idle} ms against {work} ms: {ms:?}");
+        // Frame 1 is sampled and fails; frames 2-5 wait; frame 6 tries again (and fails, so 7 and 8
+        // wait). Counted, not timed; the times are only printed.
+        assert_eq!(sampled, [1, 1, 1, 1, 1, 2, 2, 2], "ms per frame: {ms:?}");
     }
 
     #[test]

@@ -643,6 +643,16 @@ mod tests {
         (port, seen)
     }
 
+    /// The HTTP control for [`fake_scanner`]: the real [`crate::control::HttpControl`] with a
+    /// 60 s request limit. The fake runs a real `sh` per query before it answers; on a loaded test
+    /// machine that can outlast the normal 3 s limit, and the retry would then run a command twice
+    /// (the staged run is not idempotent: the backup would get the new text).
+    fn patient_control(port: u16) -> Control {
+        let ip = format!("127.0.0.1:{port}");
+        let http = crate::control::HttpControl::with_timeout(&ip, std::time::Duration::from_secs(60)).unwrap();
+        Control::with_transport(http, &ip)
+    }
+
     /// Review #1: a whole write over the HTTP (Wi-Fi) path, through reqwest, into a CGI that
     /// decodes only `%20`, `%3E` and `%5C`. Failed with the quoted `printf '...'` pieces.
     #[tokio::test]
@@ -659,7 +669,7 @@ mod tests {
         let path = format!("{dir_s}/hostapd.conf");
         std::fs::write(&path, AP).unwrap();
         let (port, seen) = fake_scanner(sh);
-        let ctl = Control::new(&format!("127.0.0.1:{port}")).unwrap();
+        let ctl = patient_control(port);
         let text = set_access_point_password(AP, "a'b\"c d=e%27f\\g$h#i");
         write_file(&ctl, &path, &text).await.unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
@@ -785,7 +795,7 @@ mod tests {
         let path = format!("{dir_s}/wpa_supplicant.conf");
         std::fs::write(&path, STA).unwrap();
         let (port, seen) = fake_scanner(sh);
-        let ctl = Control::new(&format!("127.0.0.1:{port}")).unwrap();
+        let ctl = patient_control(port);
         ctl.start_transcript();
         let text = station_config(true, SECRET_SSID, SECRET_PW);
         write_file(&ctl, &path, &text).await.unwrap();

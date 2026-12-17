@@ -26,6 +26,12 @@ pub const HEIGHT: u32 = 1024;
 const MAX_PACKET_LEN: usize = 4 * 1024 * 1024;
 /// Revo pairs depth and RGB frames whose timestamps differ by at most this (ms).
 pub const MATCH_TOLERANCE_MS: u64 = 15;
+/// How long Hybrid startup over USB waits for the first RGB frame. Tests that hand the frame in
+/// from a fake stream wait longer, so a loaded test machine does not fail them.
+#[cfg(not(test))]
+const FIRST_FRAME_WAIT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const FIRST_FRAME_WAIT: Duration = Duration::from_secs(60);
 
 /// Splits the RGB stream body into packets. Feed it bytes as they arrive.
 #[derive(Default)]
@@ -123,7 +129,7 @@ impl ColorSync {
 
     /// Wait for a decoded RGB frame without blocking either stream reader.
     pub(crate) async fn wait_first_frame(&self) -> Result<(), DriverError> {
-        tokio::time::timeout(Duration::from_secs(5), self.first_frame.notified()).await
+        tokio::time::timeout(FIRST_FRAME_WAIT, self.first_frame.notified()).await
             .map_err(|_| DriverError::Protocol("no RGB frame arrived during Hybrid startup".into()))
     }
 
@@ -304,9 +310,12 @@ mod tests {
         sync.push(frame(5116));
         assert_eq!(sync.take_match(5000, Duration::ZERO).map(|f| f.timestamp_ms), Some(5002));
         // No colour frame for this depth frame, and a later one already arrived: no waiting.
+        // A wait would last the full 30 s (the stream is live), so 10 s only rules that out.
         let t = Instant::now();
-        assert!(sync.take_match(5060, Duration::from_secs(1)).is_none());
-        assert!(t.elapsed() < Duration::from_millis(100));
+        assert!(sync.take_match(5060, Duration::from_secs(30)).is_none());
+        let took = t.elapsed();
+        println!("take_match without a partner returned after {took:?}");
+        assert!(took < Duration::from_secs(10), "{took:?}");
         assert_eq!(sync.take_match(5114, Duration::ZERO).map(|f| f.timestamp_ms), Some(5116));
     }
 
@@ -319,7 +328,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(30));
             pusher.push(frame(201));
         });
-        assert_eq!(sync.take_match(200, Duration::from_millis(500)).map(|f| f.timestamp_ms), Some(201));
+        // Returns as soon as frame 201 is pushed; the long limit is only for a loaded machine.
+        assert_eq!(sync.take_match(200, Duration::from_secs(60)).map(|f| f.timestamp_ms), Some(201));
         handle.join().unwrap();
     }
 }

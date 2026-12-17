@@ -1324,6 +1324,17 @@ mod tests {
         }
     }
 
+    /// For runs that must pass: the waits for a frame, an operation and a close get a generous
+    /// limit, since they return as soon as the condition is met and a loaded machine can take
+    /// seconds for one simulator render. The pause windows stay as they are: there silence is
+    /// the expected result, so a longer window would only cost time.
+    fn patient(mut options: ConformanceOptions) -> ConformanceOptions {
+        options.frame_timeout = Duration::from_secs(60);
+        options.operation_timeout = Duration::from_secs(60);
+        options.close_timeout = Duration::from_secs(60);
+        options
+    }
+
     fn outcome<'a>(report: &'a ConformanceReport, name: &str) -> &'a CheckResult {
         report
             .check(name)
@@ -1332,7 +1343,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_simulator_passes_the_conformance_kit() {
-        let report = connect_and_run(&MockDriver::new(), &virtual_transport(), &ConformanceOptions::default()).await;
+        let report = connect_and_run(&MockDriver::new(), &virtual_transport(), &patient(ConformanceOptions::default())).await;
         assert!(report.is_ok(), "{report}");
         // Every check must have run: the simulator offers modes, a parameter it can reject and a
         // recordable stream, so none is allowed to be skipped.
@@ -1343,7 +1354,7 @@ mod tests {
 
     #[tokio::test]
     async fn skipped_checks_are_reported_and_do_not_run() {
-        let mut options = fast_options();
+        let mut options = patient(fast_options());
         options.skip_checks = vec!["stop_during_start".to_string(), "pause_resume".to_string()];
         let report = run_device(&mut MockDevice::new(virtual_transport()), &options).await;
         for name in ["stop_during_start", "pause_resume"] {
@@ -1357,7 +1368,7 @@ mod tests {
     /// emitter switching, no stop before the first frame, no disconnect while streaming.
     #[tokio::test]
     async fn the_gentle_preset_leaves_out_the_risky_checks() {
-        let report = connect_and_run(&MockDriver::new(), &virtual_transport(), &ConformanceOptions::gentle()).await;
+        let report = connect_and_run(&MockDriver::new(), &virtual_transport(), &patient(ConformanceOptions::gentle())).await;
         assert!(report.is_ok(), "{report}");
         for name in ["pause_resume", "stop_during_start", "recording", "disconnect_after_errors"] {
             assert_eq!(outcome(&report, name).outcome, CheckOutcome::Skipped, "{report}");
@@ -1477,7 +1488,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_pause_that_keeps_sending_is_caught() {
-        let report = run_device(&mut FlawedDevice::new(Flaw::PauseIgnored), &fast_options()).await;
+        // The ignored pause sends its next frame within one render, so the quiet window returns
+        // at once; it is long only so that a slow render on a loaded machine still lands in it.
+        let mut options = fast_options();
+        options.pause_quiet = Duration::from_secs(60);
+        let report = run_device(&mut FlawedDevice::new(Flaw::PauseIgnored), &options).await;
         assert_eq!(outcome(&report, "pause_resume").outcome, CheckOutcome::Fail, "{report}");
         assert!(outcome(&report, "pause_resume").detail.contains("must stop sending"), "{report}");
     }

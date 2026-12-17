@@ -1611,7 +1611,13 @@ impl ScannerDevice for MockDevice {
             let first = orbit.as_ref().map_or(0, |o| o.load(Ordering::SeqCst));
             let mut frame_idx = first;
             while streaming.load(Ordering::Relaxed) {
-                ticker.tick().await;
+                // A stop is seen at once, also between frames and during a render: the frame
+                // channel closes then, as a stopped device's stream does, whatever the load.
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => break,
+                    _ = ticker.tick() => {}
+                }
                 frame_idx += 1;
                 if let Some(o) = &orbit {
                     o.store(frame_idx, Ordering::SeqCst);
@@ -1625,7 +1631,20 @@ impl ScannerDevice for MockDevice {
                     continue;
                 }
                 let cfg = config.clone();
-                let Ok(raw_frame) = tokio::task::spawn_blocking(move || Self::scan_frame(&cfg, &motion, frame_idx)).await else { break };
+                // A render left behind by a stop finishes on the blocking pool and is dropped.
+                let raw_frame = tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => break,
+                    result = tokio::task::spawn_blocking(move || Self::scan_frame(&cfg, &motion, frame_idx)) => match result {
+                        Ok(frame) => frame,
+                        Err(_) => break,
+                    },
+                };
+                // A pause or stop that came during the render: that frame is not sent or recorded
+                // either (a stop ends the loop at its condition).
+                if paused.load(Ordering::Relaxed) || !streaming.load(Ordering::Relaxed) {
+                    continue;
+                }
                 if let Some(rec) = &main {
                     rec.push(encode_main_record(&raw_frame));
                 }
@@ -1765,10 +1784,12 @@ mod stream_lifecycle_tests {
         let _preview = device.start_preview().await.unwrap();
         let mut frames = device.start_scan(&ScanConfig::default()).await.unwrap();
         device.stop_preview().await.unwrap();
-        let frame = tokio::time::timeout(Duration::from_secs(3), frames.recv()).await.unwrap();
+        // Generous limits: both waits return as soon as the frame or the close arrives, and a
+        // loaded machine can take seconds for one render.
+        let frame = tokio::time::timeout(Duration::from_secs(60), frames.recv()).await.unwrap();
         assert!(frame.is_some(), "a late preview stop must leave the capture stream open");
         device.stop_scan().await.unwrap();
-        assert!(tokio::time::timeout(Duration::from_secs(1), frames.recv()).await.unwrap().is_none());
+        assert!(tokio::time::timeout(Duration::from_secs(60), frames.recv()).await.unwrap().is_none());
     }
 }
 

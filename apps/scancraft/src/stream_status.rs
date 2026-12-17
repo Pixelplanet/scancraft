@@ -250,7 +250,10 @@ mod tests {
         assert!(!s.on_stage(&StartStage::Ready), "the app's event ends the start");
         assert!(!s.on_stage(&StartStage::Stopping));
         assert_eq!(s.steps, vec![STEP_STOPPING_PREVIEW, STEP_STARTING, "Switching the scanner to Cross Lines (the scanner reloads, about 6 s)"]);
-        assert_eq!(s.line(), "Starting the capture · Switching the scanner to Cross Lines (the scanner reloads, about 6 s)…");
+        // The step line, without the seconds: `line` adds " · 1 s" once a whole second has passed
+        // since the click, which a stalled test machine can reach.
+        assert_eq!(s.step_line(), "Starting the capture · Switching the scanner to Cross Lines (the scanner reloads, about 6 s)…");
+        assert!(s.line().starts_with(&s.step_line()), "{}", s.line());
     }
 
     #[test]

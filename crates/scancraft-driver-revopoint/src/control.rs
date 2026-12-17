@@ -77,6 +77,15 @@ impl HttpControl {
             .map_err(|e| DriverError::Other(e.to_string()))?;
         Ok(Self { http, endpoints: RevopointCgiEndpoints::new(ip) })
     }
+
+    /// The same transport with a longer request limit, for tests whose fake scanner runs a real
+    /// shell per query: on a loaded machine that can outlast the 3 s limit, and the retry would
+    /// then run a command twice.
+    #[cfg(test)]
+    pub(crate) fn with_timeout(ip: &str, timeout: Duration) -> Result<Self, DriverError> {
+        let http = reqwest::Client::builder().timeout(timeout).build().map_err(|e| DriverError::Other(e.to_string()))?;
+        Ok(Self { http, endpoints: RevopointCgiEndpoints::new(ip) })
+    }
 }
 
 impl HttpControl {
