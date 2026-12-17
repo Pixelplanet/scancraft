@@ -1181,6 +1181,7 @@ impl ScanCraftApp {
             scan_serial: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
             start_delay: None,
+            #[cfg(test)]
             preview_stop_delay: None,
             #[cfg(test)]
             test_stop_capture_write: None,
