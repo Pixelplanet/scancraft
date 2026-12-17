@@ -16,10 +16,12 @@ and tagging `v0.4.0` needs the owner's tests and OK ([releases/CHECKLIST.md](rel
 [releases/v0.4.0.md](releases/v0.4.0.md), a draft with `[check]` marks).
 
 **Tests.** Last full workspace count: 1107 passed, 0 failed, 28 ignored (2026-12-06, Windows,
-release). On the release head only parts were run: app 681 passed, 0 failed, 28 ignored,
-`scancraft-driver` 63, `scancraft-driver-revopoint` 189 passed, 2 ignored (Linux,
+release). On the release branch only parts were run, on the preview-race fix just before the merge
+(`92a592c`, without the line-piece default change `7df9b72`): app 681 passed, 0 failed, 28
+ignored, `scancraft-driver` 63, `scancraft-driver-revopoint` 189 passed, 2 ignored (Linux,
 [preview-capture-race](reports/2026-12-16-preview-capture-race.md)); simulator timing tests can
-time out under heavy load and pass alone ([capture-stop-flake](reports/2026-12-16-capture-stop-flake.md)).
+time out under heavy load, and one turntable test also timed out when run alone
+([capture-stop-flake](reports/2026-12-16-capture-stop-flake.md)).
 The release gate runs the whole workspace on Windows (checklist item 3). The ignored tests need
 data or hardware: the real-scan alignment tests (`real_data`, `real_data_trim`, all pass on
 `revo-shell-v1`), live SAM 2.1, synthetic-scene sweeps.
@@ -56,8 +58,8 @@ data or hardware: the real-scan alignment tests (`real_data`, `real_data_trim`, 
 
   | Mode over USB | State |
   | --- | --- |
-  | Full-field HD + Feature / Marker / Color | works, 12.2-14.6 fps (Wi-Fi 6.5) |
-  | Hybrid HD + Feature / Color | works, ~10.6 fps (Wi-Fi ~8) |
+  | Full-field HD + Feature / Marker / Color | works, 12.2-14.6 fps (Wi-Fi on v5.3.99: 12.5-14.0) |
+  | Hybrid HD + Feature / Color | works, ~10.6 fps processed (Wi-Fi ~11-12 on the 2026-12-07 run) |
   | Colour (RGB camera) | works next to a depth stream, pairs like Wi-Fi |
   | Cross Lines + Marker / Global Marker | offered; app runs on a rotating turntable 98-99 % tracked, poses follow the rotation. Those runs checked tracking only: the line geometry was wrong (collapsed plane cache) until the 2026-12-08 fix, which gives a median 0.21 mm from Revo's cloud on a replayed handheld scan ([report](reports/2026-12-08-laser-planes-usb.md)); live check open |
   | Single Line + Marker / Global Marker | offered; app runs on a rotating turntable 97-98 % tracked |
@@ -76,8 +78,8 @@ data or hardware: the real-scan alignment tests (`real_data`, `real_data_trim`, 
   [scan-modes.md](architecture/scan-modes.md) "Wi-Fi regression check".
 - **Replays** of the USB app runs give the live poses exactly for marker and Feature tracking,
   after a fix: a continued pass lost the laser planes its first session started with
-  (`capture.rs`; not USB-specific). Colour-tracked passes cannot replay exactly (pairing not
-  logged). HID note §8.
+  (`capture.rs`; not USB-specific). Colour-tracked passes replay exactly since the colour pairing is
+  logged (2026-12-07, [color-replay](reports/2026-12-07-color-replay.md)). HID note §8.
 - The phase 3 review's 3 medium findings and most low ones are fixed (reopen pause, stable
   connect order, `connect:<text>`, disconnect + quit waits, stop waits for the reader, a silent
   or unplugged source ends the stream after 30 s and the app says so, script read-back before
@@ -101,7 +103,8 @@ data or hardware: the real-scan alignment tests (`real_data`, `real_data_trim`, 
 - Raw recordings are compressed (merged; the branch was `agent/j-20261210-153546-9e81`): chunked
   file, zstd level 1 only where smaller, 2-4 worker threads, old plain files still read. Measured
   on synthetic laser frames only (ratio 2.5-5, 2 threads >= 580 MB/s in); **open:** a real 100 fps
-  laser scan to see the real ratio and that no record is dropped, an MSVC build with `zstd-sys`.
+  laser scan to see the real ratio and that no record is dropped (the MSVC build with `zstd-sys` is
+  done, [release-licences](reports/2026-12-16-release-licences.md)).
   [scan-sessions.md](architecture/scan-sessions.md) §8 "Compressed raw recordings".
 
 ### 1.3a Turntable, Global Marker, thin walls (2026-12-09..16)
@@ -115,7 +118,8 @@ data or hardware: the real-scan alignment tests (`real_data`, `real_data_trim`, 
 - **Thin-wall alignment** places the two faces of a wall that share no surface; weak ones stay a
   guess. [report](reports/2026-12-15-thin-wall-align.md).
 - **Tracking gates** (support floor, 60 mm / 25° in 200 ms jump limit, re-lock confirmed by a second
-  frame) after the hand-held Hybrid HD + Color test of 2026-12-15 lost tracking; not retested live.
+  frame) after the hand-held Hybrid HD tests of 2026-12-15 (Color lost tracking, Feature judged not
+  good); not retested live.
   [report](reports/2026-12-15-hybrid-color.md).
 
 ### 1.5 Projects and files
@@ -172,10 +176,12 @@ started.
 
 ### A. Needs the scanner (field tests and device work)
 
-1. **Scans with a moving scanner**: the main gap. Tried: Full-field HD + Feature / Marker (USB
-   hand-held on v5.3.99, 2026-12-11), Cross Lines + Marker (2026-12-12), Hybrid HD + Color
-   (2026-12-15, tracking broke down, gates added, not retested). Not tried: VCSEL Rapid, Single
-   Line, Cross Lines + Color, Full-field + Color. Order in [HANDOFF.md](HANDOFF.md) §5.
+1. **Scans with a moving scanner**: the main gap. Tried: Full-field HD + Marker (USB hand-held on
+   v5.3.99, 2026-12-11), Full-field HD + Feature (Wi-Fi, old v5.3.94 only), Cross Lines + Marker
+   (2026-12-12), Hybrid HD + Color and + Feature (hand-held over USB 2026-12-15, before the
+   tracking gates: Color lost tracking, Feature not good; not retested). Not tried: VCSEL Rapid,
+   Single Line, Cross Lines + Color, Full-field + Color, Full-field + Feature on v5.3.99, Global
+   Marker with a real map. Order in [HANDOFF.md](HANDOFF.md) §5.
 2. **USB robustness:** plug / unplug while the app runs (the 30 s give-up path is untested live);
    the extension-unit wedge after laser starts has not recurred since the commands moved to HID
    (2026-12-07), but ~30 clean starts are not proof; USB restart works since 2026-12-06
@@ -208,7 +214,7 @@ started.
 1. **Replay of every mode:** done in the app: `scancraft --replay-pass` replays laser, Hybrid and
    the other modes (a Cross Lines pass replayed 1,123 of 1,123 states,
    [codex-feedback](reports/2026-12-12-codex-feedback.md) §1); only the `pipeline_replay` example is
-   Full-field only, and Color-tracked passes cannot replay exactly (pairing not logged).
+   Full-field only. Color-tracked passes replay with their logged colour pairing (2026-12-07).
 2. **USB code items:** an automated test of the USB stream lifecycle; the laser-mode tracker shows
    "Tracking" when no fixed pose comes; the remaining low review findings
    ([phase 3 review](reports/2026-12-03-usb-phase3-review.md)).

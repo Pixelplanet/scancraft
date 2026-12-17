@@ -17,10 +17,12 @@ is kept for its details, with items 1 and 8 superseded.
 
 1. **Moving-scanner tests are still the main gap** ([HANDOFF](HANDOFF.md) §5,
    [scan-modes.md](architecture/scan-modes.md) §3 "With a moving scanner"). Done: Full-field HD +
-   Feature / Marker (USB hand-held on v5.3.99, 2026-12-11), Cross Lines + Marker (six-pass scan
-   2026-12-12) and Hybrid HD + Color (2026-12-15: tracking broke down, gates added, not retested,
+   Marker (USB hand-held on v5.3.99, 2026-12-11), Full-field HD + Feature (Wi-Fi, old v5.3.94
+   only), Cross Lines + Marker (six-pass scan 2026-12-12) and Hybrid HD + Color and + Feature
+   (hand-held over USB 2026-12-15, before the tracking gates: Color lost tracking, Feature judged
+   not good with two stream stalls of about 3 s; not retested,
    [report](reports/2026-12-15-hybrid-color.md)). Not scanned moving: VCSEL Rapid, Single Line,
-   Cross Lines + Color, Full-field + Color.
+   Cross Lines + Color, Full-field + Color, Full-field + Feature on v5.3.99.
 2. **Live checks of what is only simulated or replayed:** the Global Marker workflow
    (simulator and one offline replay), turntable scanning with markers on turntable and table
    ([report](reports/2026-12-12-turntable-markers.md) §6), the factory laser model (no
@@ -36,9 +38,9 @@ is kept for its details, with items 1 and 8 superseded.
 5. **Alignment help when automatic alignment fails** (§4.14, planned): the thin-wall path
    ([report](reports/2026-12-15-thin-wall-align.md)) is merged; AI alignment, AI point placement
    and manual tools are not built.
-6. **Items 2-6 and 9-10 of the 2026-12-04 list below are unchanged** (Make Solid rim handles and
+6. **Items 2-7 and 9-10 of the 2026-12-04 list below are unchanged** (Make Solid rim handles and
    screw holes, laser-lattice suppression, trimmed-rim and turned-over plates, isolation on plates,
-   AI agent catalogue, installer paths).
+   live AI mask on a POP 4 and in the host-depth modes, AI agent catalogue, installer paths).
 
 ## State on 2026-12-04 (ten open items, most user impact first; items 1 and 8 superseded above)
 

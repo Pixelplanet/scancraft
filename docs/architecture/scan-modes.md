@@ -84,7 +84,7 @@ Normal / Dark / Face; lines Normal / Dark / Shiny / Outdoor.
 | Full-field + Feature, Normal | 12.8 fps | 31.8 % | 97k | 0 | |
 | Full-field + Feature, Dark | 12.2 fps | 34.6 % | 104k | 0 | |
 | Full-field + Marker | 12.6 fps | 31.8 % | 97k | 0 | every second frame repeats the IR pair and is skipped |
-| Full-field + Global Marker | 12.8 fps | 31.8 % | 97k | 0 | two-step workflow built 2026-12-09, simulator only (§4 item 5) |
+| Full-field + Global Marker | 12.8 fps | 31.8 % | 97k | 0 | two-step workflow built 2026-12-09: simulator and one offline replay of a USB pass, no live test (§4 item 5, §3 "Over USB") |
 | Full-field + Color | 13.6 fps | 31.8 % | 97k | 0 | colour image on 35 of 40 frames |
 | VCSEL + Feature, Normal | ~10 fps | 38.5 % | 126k | 0 | 24 ms stereo per frame since the coarse-to-fine matcher |
 | VCSEL + Feature, Dark | stereo-limited | 42.9 % | 140k | 0 | first frames before the setup are dark |
@@ -101,11 +101,12 @@ turning, from the dated reports:
 
 | Combination | Moving-scanner result |
 | --- | --- |
-| Full-field HD + Feature | hand-held over Wi-Fi on firmware v5.3.94 (2026-11); not repeated on v5.3.99 |
-| Full-field HD + Marker | Wi-Fi on v5.3.94, and **USB hand-held on v5.3.99, 2026-12-11** ([report](../reports/2026-12-11-ff-marker-quality.md): median 0.32 mm from a laser reference after the timing fix) |
+| Full-field HD + Feature | hand-held over Wi-Fi on the older firmware v5.3.94 (2026-11) only; **not** scanned moving on v5.3.99 or over USB |
+| Full-field HD + Marker | **USB hand-held on v5.3.99, 2026-12-11** ([report](../reports/2026-12-11-ff-marker-quality.md): median 0.32 mm from a laser reference after the timing fix) |
 | Cross Lines + Marker | six-pass real scan 2026-12-12, hand-held and on a turntable ([report](../reports/2026-12-12-codex-feedback.md)); fixes since are checked by replays |
 | Hybrid HD + Color | hand-held over USB 2026-12-15: tracking broke down partway; gates added since, **not retested** ([report](../reports/2026-12-15-hybrid-color.md), "Live test 2026-12-15"); turntable passes of Hybrid were recorded the same day |
-| all others (VCSEL Rapid, Hybrid + Feature, Single Line, Cross Lines + Color, Full-field + Color, Global Marker with a real map) | not scanned with a moving scanner; "Handheld untested" in Scan Setup |
+| Hybrid HD + Feature | hand-held over USB 2026-12-15 (one pass, before the tracking gates): judged not good by the owner, the stream stalled twice for about 3 s; **not retested** |
+| all others (VCSEL Rapid, Single Line, Cross Lines + Color, Full-field + Color, Global Marker with a real map) | not scanned with a moving scanner; "Handheld untested" in Scan Setup |
 
 ### Wi-Fi regression check (2026-12-07, branch `agent/usb-modes`, USB cable unplugged)
 
@@ -187,8 +188,8 @@ laser stream wedged the scanner, §6). Not measured over USB: Dark / Reflective 
 of the laser modes, Full-field and Hybrid Dark / Face, Color / Feature tracking with a moving
 scanner (the turntable runs move only the object).
 
-Not yet verified with a moving scanner: VCSEL, Single Line, Cross Lines + Color and Full-field +
-Color (see "With a moving scanner" above); the Face / Outdoor presets are untested.
+Not yet verified with a moving scanner: VCSEL, Single Line, Cross Lines + Color, Full-field +
+Color and Full-field + Feature on v5.3.99 (see "With a moving scanner" above); the Face / Outdoor presets are untested.
 
 ## 4. What is still open
 
@@ -213,13 +214,14 @@ Color (see "With a moving scanner" above); the Face / Outdoor presets are untest
    waiting frame, whose colour partner was already gone; it now hands over the newest.
 4. **IMU.** Off on firmware v5.3.99 (the scanner reports status 0, also to Revo Scan). Tracking
    works without it but loses the motion prior.
-5. ~~**Global Marker workflow**~~ built 2026-12-09 (simulator only, no scanner test yet):
+5. ~~**Global Marker workflow**~~ built 2026-12-09 (simulator and one offline replay of a recorded USB pass on 2026-12-11, no live scanner test yet):
    Capture Marker Map / Import Revo Markers… keep a marker map in the user's library; Global
    Marker captures track against the chosen map and share its frame without Align
    (`docs/reports/2026-12-09-global-marker-workflow.md`). The **Auto Turntable** light source is
    not built.
-6. **Handheld tests** of VCSEL, Single Line, Cross Lines + Color and Full-field + Color; Hybrid
-   HD + Color needs a retest after the 2026-12-15 tracking gates (§3 "With a moving scanner").
+6. **Handheld tests** of VCSEL, Single Line, Cross Lines + Color, Full-field + Color and
+   Full-field + Feature on v5.3.99; Hybrid HD + Feature and + Color need a retest after the
+   2026-12-15 tracking gates (§3 "With a moving scanner").
 
 The scanner's **+ / −** buttons step the setting **M** chose, by default what captures the points
 (the laser exposure `0xb08` in the laser modes: live on Wi-Fi except Cross Lines + Color, at the next start over USB; the
@@ -242,9 +244,10 @@ decides (Auto). Source: [turntable-markers](../reports/2026-12-12-turntable-mark
 - **Marker and Global Marker with stickers on the turntable and on the table** keep two rigid
   sets: a static scene map (the table's stickers, drawn as blue squares in the Camera View) and
   the object's map. Geometry only seeds the split; motion over a long baseline decides
-  (`scancraft-markers/src/split.rs`). Simulator, 13 or 26 table stickers: every turntable marker
-  case 0.22-0.49° / 1.4-3.3 mm, map 15 object + 1 table marker (before: stuck 160-176° off in
-  the laser modes). A hand-held orbit over a still marker set never suggests Turntable.
+  (`scancraft-markers/src/split.rs`). Simulator, 0-26 table stickers, scanner on a tripod or held:
+  every turntable marker case 0.16-0.62° / 0.9-3.3 mm from the truth with no bad frames, maps of
+  8-15 turntable markers and at most 2 others (before: stuck up to 176° off with table stickers,
+  in Full-field and in the Cross Lines stand-in). A hand-held orbit over a still marker set never suggests Turntable.
 - **Auto** on a marker mode: repeated two-group evidence rolls the current capture back and
   continues as Turntable (the switch time is saved with the pass).
 - **Laser crop** on a turntable follows the part and never cuts part surface; some table or

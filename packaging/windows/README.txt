@@ -24,7 +24,9 @@ STARTING
   scancraft.exe                     Start, then Connect > Find Scanners. A POP 4 on USB
                                     (Windows) is found directly; over Wi-Fi scanner and PC
                                     must be on the same network. Over USB every mode except
-                                    VCSEL Rapid is offered.
+                                    VCSEL Rapid is offered. (The check that tells a POP 4
+                                    from a MetroX has not yet been run with a real POP 4: if a
+                                    USB scanner is not listed, connect over Wi-Fi and report it.)
   scancraft.exe --connect <ip>      Connect to a scanner at a known address.
   scancraft.exe --mock              Built-in simulated scanner (no hardware needed).
   scancraft.exe <project>           Open a project file (.scancraft), bundle
@@ -46,7 +48,8 @@ STARTING
 RAW RECORDINGS
   Every scan with a real scanner is recorded into the project (pass-<n>\raw.bin,
   raw_rgb.bin, with capture.json, tracking.csv and the calibration), about 6-8 MB
-  per second. Switch: "Record raw streams of real scanners" in the Save Project
+  per second over Wi-Fi, more over USB (larger frames, more of them; the recording is
+  compressed). Switch: "Record raw streams of real scanners" in the Save Project
   card. It needs 2 GB free to start and stops below 1 GB (scanning goes on).
 
 BEFORE SCANNING WITH A REVOPOINT POP 4
@@ -56,17 +59,18 @@ BEFORE SCANNING WITH A REVOPOINT POP 4
     is restarted.
   - Over USB: do not unplug the cable during a scan; end it with Stop first.
   - Laser modes (Cross Lines, Single Line): the scanner's own laser model is read at
-    connect and points appear from the first frame. Only when the scanner does not give it,
-    ScanCraft measures the laser geometry from the markers while you sweep slowly over them
+    connect, so points should appear from the first frame (checked on recorded passes; a
+    live check is still open). Only when the scanner does not give it, ScanCraft measures the laser geometry from the markers while you sweep slowly over them
     (the pill says "Calibrating the laser lines") and keeps it.
 
 NEW IN 0.4
   - USB on Windows (Windows' own drivers): Full-field HD, Hybrid HD, Cross Lines and Single
     Line, with colour; VCSEL Rapid is not offered over USB.
   - Turntable scanning (Motion: Handheld / Turntable / Auto), with markers on the turntable
-    and on the table around it.
-  - Global Marker workflow: Capture Marker Map, or Import Revo Markers; later passes track
-    against the map and need no Align.
+    and on the table around it (simulator and replays; live check open).
+  - Global Marker workflow (simulator and an offline replay only, not yet tried live):
+    Capture Marker Map, or Import Revo Markers; later passes track against the map and
+    need no Align.
   - The scanner's own buttons: Play (start / stop a capture), + / - and M (which setting
     + / - change).
   - Raw recordings are compressed while you scan; older recordings still open.
@@ -85,18 +89,24 @@ MERGING SCANS
 STATUS
   Work in progress (0.4.0). Every POP 4 scan mode starts, streams and tracks a static scene
   over Wi-Fi, and every mode except VCSEL Rapid also over USB on Windows (firmware
-  v5.3.99). Real moving scans so far: Full-field HD with Feature or Marker tracking
-  (hand-held), Cross Lines + Marker (hand-held and on a turntable) and Hybrid HD + Color
-  (hand-held; tracking broke down in the first test and was tightened, not retested). The
-  other combinations are marked "Handheld untested" in Scan Setup. Turntable scanning with
-  markers on the turntable and the table is new in 0.4.0. Details:
+  v5.3.99). Real moving scans so far: Full-field HD + Marker
+  (hand-held, USB, v5.3.99), Full-field HD + Feature (hand-held, Wi-Fi, older firmware
+  v5.3.94), Cross Lines + Marker (hand-held and on a turntable) and Hybrid HD + Feature /
+  Color (hand-held, USB; the Feature pass was not good and tracking broke down in the Color
+  pass, both before the tracking was tightened, not retested). Scan Setup marks VCSEL Rapid,
+  Hybrid HD, Cross Lines, Single Line and Color tracking "Handheld untested" and Global
+  Marker "Simulator only". Turntable scanning with markers on the turntable and the table
+  is new in 0.4.0 (simulator and replays; live check open). Details:
   docs/architecture/scan-modes.md, docs/architecture/merge-and-ai.md and
   docs/HANDOFF.md in the repository.
 
 TOOLS (command line, folder "tools")
   mode_check.exe <ip|usb> <light> <tracking> <object> [frames] [color]
       Runs one mode through the same code as the app and reports frames, geometry and
-      tracking. light: fullfield | vcsel | hybrid | cross | single
+      tracking. Unlike the app it also starts modes that are not offered (for example
+      VCSEL Rapid over USB); such runs are for tests only and can leave the scanner needing
+      a restart. Add the word color as the sixth argument to stream the colour camera too.
+      light: fullfield | vcsel | hybrid | cross | single
       tracking: feature | marker | global | color     object: general | dark | ...
       Example: mode_check.exe 192.168.1.50 vcsel feature general 60
       Example over USB: mode_check.exe usb fullfield feature general 60

@@ -8,17 +8,20 @@ of hardware we own, for interoperability.
 
 Status: work in progress (0.4.0). Every POP 4 scan mode starts, streams and tracks a static scene
 over Wi-Fi, and every mode except VCSEL Rapid also over USB on Windows. Real moving scans so far:
-Full-field HD with Feature or Marker tracking (hand-held), Cross Lines + Marker (hand-held and on a
-turntable) and Hybrid HD + Color (hand-held, tracking broke down in the first test and was
-tightened, not retested); the other combinations are marked "Handheld untested" in Scan Setup.
-Turntable scanning with markers on the turntable and on the table is new in 0.4.0. See
+Full-field HD + Marker (hand-held over USB, firmware v5.3.99), Full-field HD + Feature (hand-held
+over Wi-Fi on the older firmware v5.3.94), Cross Lines + Marker (hand-held and on a turntable) and
+Hybrid HD + Feature / Color (hand-held over USB; the Feature pass was not good and tracking broke
+down in the Color pass, both before the tracking was tightened, not retested). Scan Setup marks
+VCSEL Rapid, Hybrid HD, Cross Lines, Single Line and Color tracking "Handheld untested" and Global
+Marker "Simulator only". Turntable scanning with markers on the turntable and on the table is new
+in 0.4.0 (tested on the simulator and on replays; a live check is open). See
 [docs/architecture/scan-modes.md](docs/architecture/scan-modes.md).
 
 ## What it does
 
 - **Scan:** a POP 4 over Wi-Fi or USB, hand-held or on a turntable (Motion: Handheld / Turntable /
   Auto), with Feature, Marker, Global Marker (a marker map captured once, or imported from Revo
-  Scan) or Color tracking. Every scan of a real scanner records its raw streams into the project
+  Scan; so far tested on the simulator and on a replay only) or Color tracking. Every scan of a real scanner records its raw streams into the project
   and can be replayed without the scanner.
 - **Clean:** Plane Cut (the table), Isolate Object, Remove Strays / Outliers, Crop Box, and AI
   Segment (SAM 2.1 on your own PC, an optional download of about 600 MB).
@@ -44,7 +47,9 @@ Turntable scanning with markers on the turntable and on the table is new in 0.4.
 
 - `scancraft.exe` — start, then *Connect → Find Scanners*: it lists a POP 4 on USB (Windows) and
   on the same network as the PC (Wi-Fi). Over USB every mode except VCSEL Rapid is offered. Only
-  the POP 4 is supported; another Revopoint camera on the same USB ID (MetroX) is not listed.
+  the POP 4 is supported; another Revopoint camera on the same USB ID (MetroX) is not listed (the
+  check that tells the two apart has not yet been run with a real POP 4: if a USB scanner is not
+  listed, connect over Wi-Fi and report it).
 - Double-click a project file (`<name>.scancraft`, in the project folder) or a bundle
   (`<name>.scancraftz`, the whole project in one file) — the installer registers both. While
   ScanCraft runs, it opens as a new tab there; a second app is never started (only one program may
@@ -58,7 +63,7 @@ Turntable scanning with markers on the turntable and on the table is new in 0.4.
 - `scancraft.exe --mock` — a built-in simulated scanner, to try the app without hardware.
 - `ScanCraft (record).bat` (Start menu: *ScanCraft (record raw streams)*) — as the first, and the
   raw stream of every scan whose project does not record it itself is written to
-  `%LOCALAPPDATA%\ScanCraft\recordings` for later analysis (large: up to several MB per second).
+  `%LOCALAPPDATA%\ScanCraft\recordings` for later analysis (large: several MB per second over Wi-Fi, more over USB).
   Set `SCANCRAFT_RECORD_DIR` to record elsewhere.
 - The command-line modes (`--replay-pass`, `--demo-project`) print into the terminal they were
   started from, although the program opens no console window of its own. Its log is in
