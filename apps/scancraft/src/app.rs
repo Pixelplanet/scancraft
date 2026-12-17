@@ -19511,6 +19511,11 @@ mod tests {
     fn the_live_ai_mask_card_is_open_with_the_models_installed_and_offers_reset_and_the_gestures() {
         let mut app = app();
         simulator(&mut app, scancraft_driver::mock::MockMotion::default());
+        // Connecting starts the live preview on its own; this test begins with no stream running
+        // (under load the preview was sometimes already up when the card was first drawn).
+        pump_until(&mut app, "the preview started on connect", &|a| a.previewing || (!a.preview_starting && a.connection.is_some()));
+        app.stop_preview();
+        pump_until(&mut app, "the preview to stop", &|a| !a.previewing && !a.preview_starting);
         app.stage = Stage::Scan;
         app.ai_status = ai_ready();
         let ctx = egui::Context::default();
@@ -19543,6 +19548,10 @@ mod tests {
         app.live_ai.publish_for_test(crate::live_ai::LivePhase::Tracking);
         assert_eq!(app.live_ai_message(), None);
         assert!(live_ai_texts(&mut app, &ctx).contains("Locked · capturing the object only"));
+        // Switched on while the stream runs, before the worker answered: not "Locked".
+        app.live_ai.publish_for_test(crate::live_ai::LivePhase::Off);
+        let text = live_ai_texts(&mut app, &ctx);
+        assert!(text.contains("Starting the AI mask") && !text.contains("Locked"), "{text}");
         // Off: no message, whatever the last phase was.
         app.settings.live_ai_segment = false;
         app.sync_live_ai_setting();

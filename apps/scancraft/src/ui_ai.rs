@@ -533,6 +533,9 @@ pub fn scan_live_ai_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                         kit::status_line(ui, &m, t.warning);
                     }
                 }
+                // Switched on during a running stream: the worker has not answered yet, so nothing
+                // is locked (only `Tracking` means locked).
+                None if matches!(hud.phase, crate::live_ai::LivePhase::Off) => kit::status_line(ui, "Starting the AI mask…", t.agent_busy),
                 None => kit::status_line(ui, "Locked · capturing the object only", t.agent_ok),
             };
         } else {
