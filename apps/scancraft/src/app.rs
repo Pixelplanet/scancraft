@@ -716,6 +716,9 @@ pub struct ScanCraftApp {
     /// while the start is still waiting (the stop reaches the scanner first).
     #[cfg(test)]
     start_delay: Option<Duration>,
+    /// Tests: holds a separately requested preview stop until after a capture can start.
+    #[cfg(test)]
+    preview_stop_delay: Option<Duration>,
     /// Tests can join the asynchronous stop snapshot instead of racing its 30 s writer flush.
     #[cfg(test)]
     test_stop_capture_write: Option<std::thread::JoinHandle<()>>,
@@ -1178,6 +1181,7 @@ impl ScanCraftApp {
             scan_serial: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
             start_delay: None,
+            preview_stop_delay: None,
             #[cfg(test)]
             test_stop_capture_write: None,
             discovered: Vec::new(),
@@ -1846,11 +1850,18 @@ impl ScanCraftApp {
             self.ai_engine.warm_up_live();
         }
         let device = conn.device.clone();
+        // A preview requested before a capture must not open after that capture. The task can
+        // be waiting for the device lock while the user starts a scan.
+        let scan_serial = Arc::clone(&self.scan_serial);
+        let preview_serial = scan_serial.load(Ordering::SeqCst);
         let tx = self.dev_tx.clone();
         self.rt.spawn(async move {
             let asked = std::time::Instant::now();
             let mut dev = device.lock().await;
             let _ = notes.send(StreamNote::Locked { token, waited: asked.elapsed() });
+            if scan_serial.load(Ordering::SeqCst) != preview_serial {
+                return;
+            }
             match dev.start_preview().await {
                 Ok(rx) => {
                     let _ = tx.send(DeviceEvent::PreviewStarted(rx)).await;
@@ -1895,9 +1906,9 @@ impl ScanCraftApp {
         }
     }
 
-    pub fn stop_preview(&mut self) {
+    fn stop_preview_state(&mut self) -> bool {
         if !self.previewing && !self.preview_starting {
-            return;
+            return false;
         }
         log::info!("live preview: stop asked (it was {})", if self.previewing { "running" } else { "starting" });
         self.end_stream(|op| *op == StreamOp::Preview, "live preview start given up");
@@ -1906,9 +1917,22 @@ impl ScanCraftApp {
         self.updates = None;
         self.live_color_frame_index = None;
         self.fps.clear();
+        true
+    }
+
+    pub fn stop_preview(&mut self) {
+        if !self.stop_preview_state() {
+            return;
+        }
         if let Some(conn) = &self.connection {
             let device = conn.device.clone();
+            #[cfg(test)]
+            let stop_delay = self.preview_stop_delay;
             self.rt.spawn(async move {
+                #[cfg(test)]
+                if let Some(delay) = stop_delay {
+                    tokio::time::sleep(delay).await;
+                }
                 let asked = std::time::Instant::now();
                 let mut dev = device.lock().await;
                 let locked = asked.elapsed();
@@ -2392,7 +2416,7 @@ impl ScanCraftApp {
             None => StreamOp::Capture,
         };
         log::info!("click: {} ({} · {} tracking · {}; live preview {})", op.heading(), config.light.label(), config.tracking.label(), config.object.label(), if preview_was_on { "on" } else { "off" });
-        self.stop_preview();
+        self.stop_preview_state();
         self.capture = Capture::Starting;
         self.capture_mode = Some((config.light, config.tracking));
         self.last_capture = None;
@@ -2435,6 +2459,7 @@ impl ScanCraftApp {
         // the start task's "no newer start since" test is `load() == serial`).
         let serial = self.scan_serial.fetch_add(1, Ordering::SeqCst) + 1;
         let serials = Arc::clone(&self.scan_serial);
+        let stop_preview_first = preview_was_on;
         #[cfg(test)]
         let start_delay = self.start_delay;
         self.rt.spawn(async move {
@@ -2446,6 +2471,11 @@ impl ScanCraftApp {
             let mut dev = device.lock().await;
             let locked_at = std::time::Instant::now();
             let _ = notes.send(StreamNote::Locked { token, waited: asked.elapsed() });
+            // End the old preview and open the capture while holding the same device lock.
+            // A separately spawned stop_preview could otherwise close this new stream.
+            if stop_preview_first {
+                let _ = dev.stop_preview().await;
+            }
             let mut target = target;
             if let Some(t) = target.clone() {
                 if !dev.set_recording(Some(t)) {
@@ -18181,6 +18211,29 @@ mod tests {
         let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 5);
         assert!(logged(&app, id) >= 5, "{}", app.status);
         assert_eq!(app.capture, Capture::Idle);
+    }
+
+    #[test]
+    fn starting_from_preview_never_runs_a_late_preview_stop_over_the_capture() {
+        let mut app = app();
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 20, ..Default::default() });
+        app.start_preview();
+        pump(&mut app, Duration::from_secs(60), "the live preview", &|a| a.previewing);
+        // On the old two-task path, delay the independent stop until after start_scan has taken
+        // the lock. It then stops that new capture and its worker reports StreamEnded.
+        app.preview_stop_delay = Some(Duration::from_millis(300));
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running);
+        let id = app.active_pass.unwrap();
+        pump(&mut app, Duration::from_secs(60), "capture frames after the delayed stop window", &|a| logged(a, id) >= 3);
+        let settle = Instant::now();
+        while settle.elapsed() < Duration::from_millis(500) {
+            app.poll_device_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.capture, Capture::Running, "a preview stop must not end the capture: {}", app.status);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
     }
 
     #[test]

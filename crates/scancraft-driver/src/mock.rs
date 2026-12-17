@@ -94,6 +94,7 @@ pub struct MockDevice {
     info: DeviceInfo,
     capabilities: ScannerCapabilities,
     streaming: Arc<AtomicBool>,
+    preview_streaming: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     imu_tx: broadcast::Sender<ImuSample>,
     /// Where the next scan is recorded (`set_recording`), and what the running one records to.
@@ -1023,6 +1024,7 @@ impl MockDevice {
                 },
             },
             streaming: Arc::new(AtomicBool::new(false)),
+            preview_streaming: Arc::new(AtomicBool::new(false)),
             paused: Arc::new(AtomicBool::new(false)),
             imu_tx,
             recording: None,
@@ -1509,7 +1511,7 @@ impl ScannerDevice for MockDevice {
         self.progress.report(crate::events::StartStage::WaitingForFirstFrame);
         self.progress.report(crate::events::StartStage::Ready);
         let (tx, rx) = mpsc::channel(16);
-        let streaming = self.streaming.clone();
+        let streaming = Arc::clone(&self.preview_streaming);
         streaming.store(true, Ordering::SeqCst);
 
         tokio::spawn(async move {
@@ -1547,7 +1549,7 @@ impl ScannerDevice for MockDevice {
     }
 
     async fn stop_preview(&mut self) -> Result<(), DriverError> {
-        self.streaming.store(false, Ordering::SeqCst);
+        self.preview_streaming.store(false, Ordering::SeqCst);
         Ok(())
     }
 
@@ -1575,6 +1577,7 @@ impl ScannerDevice for MockDevice {
         let streaming = Arc::new(AtomicBool::new(true));
         // A new scan ends the previous one's frame loop.
         std::mem::replace(&mut self.streaming, streaming.clone()).store(false, Ordering::SeqCst);
+        self.preview_streaming.store(false, Ordering::SeqCst);
         if let Some(probe) = &self.stream_probe {
             probe.store(true, Ordering::SeqCst);
         }
@@ -1626,8 +1629,13 @@ impl ScannerDevice for MockDevice {
                 if motion.late_color_every.is_some_and(|n| n > 0 && frame_idx % n == 0) {
                     raw_frame.color = None;
                 }
-                if tx.send(raw_frame).await.is_err() {
-                    break;
+                tokio::select! {
+                    result = tx.send(raw_frame) => if result.is_err() { break; },
+                    _ = async {
+                        while streaming.load(Ordering::Relaxed) {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    } => break,
                 }
             }
             // The recorders close here: the writer threads flush in the background.
@@ -1733,6 +1741,24 @@ impl ScannerDevice for MockDevice {
             calibration: vec![(MOCK_CALIBRATION_FILE.to_string(), calibration)],
             files: self.recording_files.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod stream_lifecycle_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_late_preview_stop_does_not_stop_the_capture_stream() {
+        let transport = DeviceTransport::Virtual { name: "stream-lifecycle".into() };
+        let mut device = MockDevice::new(transport);
+        let _preview = device.start_preview().await.unwrap();
+        let mut frames = device.start_scan(&ScanConfig::default()).await.unwrap();
+        device.stop_preview().await.unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(3), frames.recv()).await.unwrap();
+        assert!(frame.is_some(), "a late preview stop must leave the capture stream open");
+        device.stop_scan().await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(1), frames.recv()).await.unwrap().is_none());
     }
 }
 
