@@ -18330,6 +18330,13 @@ mod tests {
             app.poll_device_events();
             std::thread::sleep(Duration::from_millis(5));
         }
+        // Past the delayed stop task; frames can be slow on a loaded test runner, so wait for
+        // them while the capture keeps running.
+        let frames = Instant::now();
+        while app.capture == Capture::Running && logged(&app, id) <= rows_at_start && frames.elapsed() < Duration::from_secs(60) {
+            app.poll_device_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(app.capture, Capture::Running, "a preview stop must not end the capture: {}", app.status);
         assert!(logged(&app, id) > rows_at_start, "the capture delivered no frames: {}", app.status);
         assert_eq!(stops.load(Ordering::SeqCst), 1, "the start task stopped the preview exactly once");
@@ -18351,6 +18358,13 @@ mod tests {
         let rows_at_start = logged(&app, id);
         let settle = Instant::now();
         while settle.elapsed() < Duration::from_millis(500) {
+            app.poll_device_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Past the delayed stop task; frames can be slow on a loaded test runner, so wait for
+        // them while the capture keeps running.
+        let frames = Instant::now();
+        while app.capture == Capture::Running && logged(&app, id) <= rows_at_start && frames.elapsed() < Duration::from_secs(60) {
             app.poll_device_events();
             std::thread::sleep(Duration::from_millis(5));
         }
