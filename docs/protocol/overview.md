@@ -105,6 +105,6 @@ When connected via Wi-Fi (AP mode `192.168.179.1` or client mode DHCP) or Ethern
 
 ## 4. Detailed Specification Documents
 
-- [framing.md](file:///c:/Projects/3D%20Scanner/docs/protocol/framing.md) — Packet layout, 24-byte header, XOR checksum, QuickLZ Level 1 layout.
-- [commands.md](file:///c:/Projects/3D%20Scanner/docs/protocol/commands.md) — HTTP CGI command endpoints, responses, calibration files, and IMU telemetry stream.
-- [reconstruction.md](file:///c:/Projects/3D%20Scanner/docs/protocol/reconstruction.md) — Optical coordinate systems, depth scaling ($0.01\text{ mm}$), 3D point back-projection math, and RGB alignment pipeline.
+- [framing.md](framing.md) — Packet layout, 24-byte header, XOR checksum, QuickLZ Level 1 layout.
+- [commands.md](commands.md) — HTTP CGI command endpoints, responses, calibration files, and IMU telemetry stream.
+- [reconstruction.md](reconstruction.md) — Optical coordinate systems, depth scaling ($0.01\text{ mm}$), 3D point back-projection math, and RGB alignment pipeline.

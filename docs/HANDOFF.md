@@ -1,4 +1,4 @@
-# Handover (2026-11-17, updated 2026-12-04)
+# Handover (2026-11-17, updated 2026-12-17)
 
 For whoever continues this work, in particular on a machine other than the one it was developed
 on. Read this, then [architecture/scan-modes.md](architecture/scan-modes.md) (what works) and
@@ -9,6 +9,47 @@ The public repository starts from one squashed commit; the commit-by-commit hist
 2026-11-17 exists only on the original development PC.
 
 ## 1. Where things stand
+
+**2026-12-17 (release 0.4.0, branch `agent/release-prep`, built on `agent/integ-1216`):** the draft
+notes are `releases/v0.4.0.md`, the steps to publish `releases/CHECKLIST.md`. What was added since
+the 2026-12-11 block below (each bullet names its report in `reports/`):
+
+- **USB on Windows is in the app**: Find Scanners lists the POP 4 on USB, every mode except VCSEL
+  Rapid is offered, shell commands go over HID (2026-12-07), the scanner's own network settings can
+  be changed from the Connect stage (2026-12-06, `protocol/wifi-modes.md` §3). Since 2026-12-16
+  a `2207:110C` camera is opened only after the POP 4 identity check (Y16 frame sizes, then the
+  firmware major version), because the Revopoint MetroX shares that USB ID
+  (`2026-12-16-pop4-identity-guard.md`; unit-tested, **not yet run on Windows with a real POP 4**).
+- **QuickLZ decoder replaced** (2026-12-12, MIT/Apache-derived; the old releases were deleted,
+  open-issues 4.13). Release builds carry the licence files and generated notices, and refuse a
+  GPL / LGPL / AGPL dependency (`2026-12-16-release-licences.md`).
+- **Turntable scanning with markers on the turntable and on the table**, Motion Handheld /
+  Turntable / Auto (`2026-12-12-turntable-markers.md`, `2026-12-14-turntable-crop-keep-part.md`,
+  `-feature-color.md`, `-fix2.md`), and the fixes after the six-pass scan of 2026-12-12
+  (`2026-12-12-codex-feedback.md`): marker laser crops follow the part, Auto switches to
+  Turntable on repeated two-group evidence.
+- **Laser lines**: the scanner's factory model `metroExtra.bin` is decoded and pairs the lines by
+  default, with no calibration (2026-12-09/10, `2026-12-10-metroextra-decode.md`; replays only).
+  Laser frames are processed on several cores (`2026-12-10-parallel-frames.md`,
+  `2026-12-10-serial-step.md`) and raw recordings are compressed while scanning
+  (`2026-12-10-compressed-recordings.md`).
+- **Full-field HD + Marker accuracy** over USB (`2026-12-11-ff-marker-quality.md`) and the
+  **Global Marker workflow** (Capture Marker Map, Import Revo Markers, track against a map,
+  `2026-12-09-global-marker-workflow.md`; simulator and one offline replay, no live test).
+- **Hybrid HD + Color**: working window 200-600 mm, white LED fill, and tracking gates after the
+  owner's hand-held test of 2026-12-15 lost tracking (support floor, 60 mm / 25° in 200 ms jump
+  limit, re-lock confirmed by a second frame) (`2026-12-15-hybrid-color.md`; no live retest).
+- **Alignment of the two faces of a thin wall** (`2026-12-15-thin-wall-align.md`).
+- **Capture fixes of 2026-12-16**: a preview stop could close the new capture's stream
+  (`2026-12-16-preview-capture-race.md`), a test race in the capture-stop CSV
+  (`2026-12-16-capture-stop-flake.md`). Marker line-piece rules exist but are **off by default**
+  (they dropped real stickers crossed by a laser line, `2026-12-16-marker-line-pieces.md`,
+  open-issues 3.6); grey marker candidates are hidden in the Camera View, Display options shows
+  them again (`2026-12-16-marker-candidates-ui.md`).
+- **Builds without Windows**: Linux and Windows (MSVC) cross builds in the pool and
+  `packaging/cross/dev_release.sh` for dev builds (`packaging/cross/README.md`,
+  `2026-12-03-msvc-cross-build.md`, `2026-12-04-cross-build-wine.md`).
+- Open before the tag: the live checks listed in `releases/v0.4.0.md` (marked **[check]**).
 
 **2026-12-11 (branch `agent/buttons`):** the scanner's buttons act while a stream runs: **Play**
 starts a capture from the live preview (as Start Capture, or says why not) and stops a running
@@ -278,9 +319,12 @@ finished in `scancraft-mesh`) and the AI segmentation work in the order of merge
 - The POP 4 driver (`crates/scancraft-driver-revopoint`) starts, streams and stops every scan
   mode the scanner has, on **firmware v5.3.99.20261010**. All light source / tracking
   combinations of the POP 4 produce geometry and track a **static** scene without losing frames.
-- **Not tested: a moving scanner**, except Full-field HD with Feature and Marker tracking, and
-  that was on the older firmware v5.3.94. This is the most important open work and the reason
-  for the next test session.
+- **Moving scanner:** tried with Full-field HD + Feature / Marker (Wi-Fi on v5.3.94; USB hand-held
+  on v5.3.99, 2026-12-11), Cross Lines + Marker (six-pass scan, 2026-12-12) and Hybrid HD + Color
+  (hand-held over USB, 2026-12-15, tracking broke down; gates added, not retested; Hybrid
+  turntable passes were recorded too, `reports/2026-12-15-hybrid-color.md`). **Still untested with
+  a moving scanner:** VCSEL Rapid, Single Line, Cross Lines + Color, Full-field + Color. This
+  remains the most important open work.
 - The scanner's IMU is off on firmware v5.3.99 (it reports status 0 to Revo Scan as well), so
   tracking runs without a motion prior. Earlier handheld results had the IMU.
 
@@ -440,24 +484,26 @@ planes recorded with the pass (or calibrate online as the live run did), never t
 the PC replaying. A staging folder left by a crash (`<work root>\captures\<pid>-<ms>`, offered at
 the next start) replays too: pass the folder.
 
-## 5. Next: tests with a moving scanner
+## 5. Next: moving-scanner tests still open
 
-In this order (most likely to work first). For each: markers in view where the mode needs them,
-slow steady motion around a matte object at 25–35 cm, recording on.
+Done so far (see §1): Full-field HD + Feature / Marker, Cross Lines + Marker, Hybrid HD + Color
+(first test failed, gates added). Still to run, most likely to work first. For each: markers in
+view where the mode needs them, slow steady motion around a matte object at 25-35 cm, recording on.
 
-1. **Full-field HD + Feature**, then **+ Marker**: the baseline; confirms the new firmware and the
-   rewritten start sequence did not change handheld behaviour. Now ~13 fps instead of 6.5, no IMU.
-2. **VCSEL Rapid + Feature** (~10 fps) and **Hybrid HD + Feature** (~8 fps). Expect tracking to
+1. **Hybrid HD + Color and + Feature** again with the 2026-12-15 gates and the 200-600 mm window.
+2. **Full-field HD + Color** (Feature and Marker are done).
+3. **VCSEL Rapid + Feature** over Wi-Fi (~10 fps; not offered over USB). Expect tracking to
    need slower motion than Full-field; Revo Scan struggles at these rates too.
-3. **Cross Lines + Marker**, **Single Line + Marker**: pose comes from the markers alone, so at
-   least 4–5 must be visible in both cameras all the time.
-4. **Color tracking** (Full-field, then Cross Lines): needs a textured object; the white LED is
-   not switched on by the driver.
+4. **Single Line + Marker** (pose from the markers alone: at least 4-5 visible in both cameras
+   all the time) and **Cross Lines + Color** (needs a textured object).
 
 What to look at when it goes wrong: the app's status pill (Tracking / Slow down / Tracking lost),
-the frame rates in the status bar, and for marker modes the marker overlay (green = used).
-A recording plus the mode and what was done is enough to analyse afterwards — but note the gap
-in the next section: only Full-field recordings can be replayed through the pipeline today.
+the frame rates in the status bar, and for marker modes the marker overlay (green = used; the grey
+candidates are hidden unless Display options > Show marker candidates is on). Color tracking
+switches the white LED fill on (`0xb03 1`, `0xb02 0`, `0xb12 255`, `crates/scancraft-driver-revopoint/src/color_stream.rs`). A recording
+plus the mode and what was done is enough to analyse afterwards: `scancraft --replay-pass
+<project> <id>` replays every mode through the app pipeline (colour pairing is not logged, so
+Color-tracked passes do not replay exactly).
 
 **USB** runs every POP 4 mode the app offers over Wi-Fi except VCSEL (device-limited to ~1.9 fps
 over USB): Full-field HD, Hybrid HD, Cross Lines + Marker / Global Marker / Color and Single Line
@@ -480,26 +526,33 @@ unplug while the app runs ([architecture/usb-transport.md](architecture/usb-tran
   compile-checked or tested headless only. The icon wiring was built and checked on Windows by
   the icon job;
   [ai-entry open points](reports/2026-12-02-ai-entry.md).
-- **Replay tools cover Full-field only.** `pipeline_replay` cannot yet decode VCSEL, Hybrid or
-  laser recordings through the app pipeline (the per-mode evals only compute depth). Extending it
-  to build the mode's `ModeStream` offline is the first thing to do before analysing handheld
-  recordings of those modes.
-- **Laser plane calibration is partial and scene-dependent.** The set made on the original PC had
-  17 of the projector's 30 cross-line planes; lines without a plane produce no points. A flat
-  matte scene at 25–30 cm gives a better set. Decoding the factory model in
-  `/data/camparam_blue/metroExtra.bin` (laser.md §4, not solved) would remove the calibration.
-  The app does not yet tell the user that calibration is running or was refused; it shows no points.
+- **Replay:** `scancraft --replay-pass <project> <id>` replays every mode through the app pipeline
+  (a Cross Lines pass replayed 1,123 of 1,123 states, `reports/2026-12-12-codex-feedback.md` §1);
+  the `pipeline_replay` example is Full-field only. Color-tracked passes cannot replay exactly
+  (the colour pairing is not logged).
+- **Laser lines pair through the scanner's factory model** (`metroExtra.bin`, decoded 2026-12-10;
+  `PairingMode::Metro`, the default since 2026-12-09 when the scanner gives the model, so no
+  calibration is needed; checked on replays, not yet live). Without the model, marker passes
+  calibrate the full cross fan from marker-verified pairings (2026-12-08,
+  `reports/2026-12-08-laser-planes-usb.md`) and the app shows "Calibrating the laser lines". The
+  model agrees with the 48-plane set to 0.24° / 0.22 mm
+  (`reports/2026-12-10-metroextra-decode.md`). `SCANCRAFT_LASER_PAIRING=planes|metro|metro+planes`
+  chooses the pairing for tests.
 - **Cross Lines + Color** keeps a second, dense model inside its pose estimator
   (`pipeline/src/dots.rs`); memory on long scans is untested.
 - **Global Marker**: the two-step workflow (Capture Marker Map or Import Revo Markers…, then
   captures that track against the chosen map and share its frame) is built and tested on the
-  simulator only (2026-12-09, `docs/reports/2026-12-09-global-marker-workflow.md`); a POP 4 test
-  is next. **Auto Turntable** (Bluetooth) is not built.
+  simulator and on one offline replay of a USB pass (2026-12-09,
+  `docs/reports/2026-12-09-global-marker-workflow.md`); a POP 4 test is next. **Auto Turntable**
+  (Bluetooth) is not built; ScanCraft's own turntable motion (Motion: Turntable / Auto) is.
 - **Exposure and gain** work in Full-field HD since the register fix and the sliders are enabled
   again (`manual_exposure: true`); the app UI around them was last checked while they were hidden.
 - **Presets other than Normal and Dark** (Face, Shiny, Outdoor) are untested.
 - **USB** (Windows only): every mode except VCSEL is offered (see §5); plug / unplug while the app
-  runs, a flat-target check and Color / Feature tracking with a moving scanner are untested. After
+  runs and a flat-target check are untested; Full-field + Color and Cross Lines + Color have not been
+  scanned with a moving scanner (Hybrid HD + Color has, 2026-12-15, tracking broke down and was
+  tightened). Since 2026-12-16 a `2207:110C` camera is opened only after the POP 4 identity check
+  (`reports/2026-12-16-pop4-identity-guard.md`; not yet run with a real POP 4). After
   a VCSEL run Full-field had no depth until `0x3001 6` selected its projector type again (sent by
   the Full-field and marker setups since 2026-12-07); Hybrid after VCSEL is not checked. Revo's
   stop sends a `stream_notify_param` we do not send (format unknown):

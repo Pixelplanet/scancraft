@@ -86,4 +86,4 @@ Port 9999 streams continuous 60-byte telemetry packets over a raw TCP socket at 
 
 ## 4. Binary Data Channel (Port 8871)
 
-Managed by `DeviceDataComTcp::start(host, 8871)` and parsed by `cs::DeviceDataPacketParser`. Employs the `0xAA55AA55` framing layer documented in [framing.md](file:///c:/Projects/3D%20Scanner/docs/protocol/framing.md).
+Managed by `DeviceDataComTcp::start(host, 8871)` and parsed by `cs::DeviceDataPacketParser`. Employs the `0xAA55AA55` framing layer documented in [framing.md](framing.md).
