@@ -653,6 +653,7 @@ pub struct Tracker {
     last_accepted: Option<(u64, Transform)>,
     colour_pose: bool,
     confirmed_relocation: bool,
+    recovery_log: Option<String>,
     /// The relative support limit had expired when the frame being registered started: whatever
     /// it accepts is the new baseline (the old frames' support says nothing about this view).
     limit_was_expired: bool,
@@ -713,6 +714,7 @@ impl Tracker {
             last_accepted: None,
             colour_pose: false,
             confirmed_relocation: false,
+            recovery_log: None,
             limit_was_expired: false,
             refused_fixed_jump: None,
             locate_fixed: None,
@@ -867,6 +869,7 @@ impl Tracker {
         self.fusion_frame = self.report_fusion_frames.then_some(frame_index);
         self.colour_pose = colour_pose;
         self.registration_limit = 0;
+        self.recovery_log = None;
         self.confirmed_relocation = false;
     }
 
@@ -1440,7 +1443,13 @@ impl Tracker {
         self.reject_registration(0, f32::INFINITY, 0.0)
     }
 
+    /// Diagnostic for the current frame only. Replay has no application logger.
+    pub fn recovery_log(&self) -> Option<&str> {
+        self.recovery_log.as_deref()
+    }
+
     fn register(&mut self, frame: &PointCloud, depth: Option<(&DepthMap, PinholeIntrinsics)>) -> TrackingStatus {
+        self.recovery_log = None;
         let _reg = scancraft_core::prof::span("slam.register");
         self.registration_limit = 0;
         self.limit_was_expired = self.relative_limit_expired();
@@ -1565,20 +1574,20 @@ impl Tracker {
         };
         // Starting poses, best first, each with whether it starts at a strong colour pose.
         let colour_hint = self.hint.filter(|h| self.colour_pose && h.kind == HintKind::Fixed);
-        let mut guesses: Vec<(Transform, bool)> = Vec::with_capacity(4);
+        let mut guesses: Vec<(Transform, bool, &str)> = Vec::with_capacity(4);
         if let Some(hint) = self.hint {
-            guesses.push((hint.pose, colour_hint.is_some()));
+            guesses.push((hint.pose, colour_hint.is_some(), "hint"));
         }
         if let Some(delta) = self.imu_rotation_since_pose() {
             let pivot = source.iter().map(|(p, _)| *p).sum::<Vec3>() / source.len() as f32;
             let rotation = (self.current_pose.rotation * delta).normalize();
             let translation = self.current_pose.transform_point3(pivot) - rotation * pivot;
-            guesses.push((Transform { rotation, translation, scale: Vec3::ONE }, false));
+            guesses.push((Transform { rotation, translation, scale: Vec3::ONE }, false, "imu"));
         }
         if self.state != TrackingState::Lost {
-            guesses.push((compose(&self.velocity, &self.current_pose), false));
+            guesses.push((compose(&self.velocity, &self.current_pose), false, "velocity"));
         }
-        guesses.push((self.current_pose, false));
+        guesses.push((self.current_pose, false, "current"));
 
         let mut best: Option<(point_to_plane::AlignResult, f32)> = None;
         let mut keep_best = |r: point_to_plane::AlignResult, c: f32| {
@@ -1586,7 +1595,7 @@ impl Tracker {
                 best = Some((r, c));
             }
         };
-        let mut accepted: Option<(point_to_plane::AlignResult, f32, bool)> = None;
+        let mut accepted: Option<(point_to_plane::AlignResult, f32, bool, &str)> = None;
         let confirming = self.unconfirmed.is_some();
         let relock_ratio = self.config.relocalize_min_inlier_ratio.max(self.config.min_inlier_ratio);
         let relock_conflict = self.config.relocalize_max_visibility_conflict.min(self.config.max_visibility_conflict);
@@ -1597,15 +1606,15 @@ impl Tracker {
         };
         // A strong RGB pose can preserve tangential motion ICP cannot see. Score it at that
         // pose before falling back to ICP, which may use the same estimate as a starting guess.
-        let fixed_fit = colour_hint.map(|h| (align(&source, &target, h.pose, &self.config.gates_mm, 0), true));
-        let mut jump_candidate: Option<(point_to_plane::AlignResult, f32)> = None;
+        let fixed_fit = colour_hint.map(|h| (align(&source, &target, h.pose, &self.config.gates_mm, 0), true, "fixed"));
+        let mut jump_candidate: Option<(point_to_plane::AlignResult, f32, &str)> = None;
         // Support (inliers, RMSE) of the best fit that passed the geometry gates but jumped.
         // The last field: the fit started at a strong colour pose (separate evidence).
         let mut jump_fit: Option<(usize, f32, bool)> = None;
         // Fits that only the colour estimate vouches for (started or scored at it) and that would
         // confirm or re-lock: taken only with clearly more support than any fit from a start
         // without colour (`colour_alone_accepted`), never because they agree with themselves.
-        let mut colour_candidates: Vec<(point_to_plane::AlignResult, f32, bool)> = Vec::new();
+        let mut colour_candidates: Vec<(point_to_plane::AlignResult, f32, bool, &str)> = Vec::new();
         // Most inliers of a fit from a start without colour that passed the geometry gates but was
         // not taken (it disagreed with the colour pose, or was a jump).
         let mut independent_best = 0usize;
@@ -1617,8 +1626,8 @@ impl Tracker {
         let confirming_colour = confirming && self.unconfirmed_by_colour;
         let fits = fixed_fit
             .into_iter()
-            .chain(guesses.into_iter().map(|(g, colour)| (align(&source, &target, g, &self.config.gates_mm, iterations), colour)));
-        for (r, colour_start) in fits {
+            .chain(guesses.into_iter().map(|(g, colour, start)| (align(&source, &target, g, &self.config.gates_mm, iterations), colour, start)));
+        for (r, colour_start, start) in fits {
             let c = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&r.pose, d, k));
             let quick_jump = self.quick_jump(&r.pose);
             let large_lost_step = self.state == TrackingState::Lost && self.last_accepted.is_some_and(|(_, p)| large_pose_step(&p, &r.pose));
@@ -1635,7 +1644,7 @@ impl Tracker {
                 && self.imu_consistent(&r.pose);
             if geo_ok && motion_ok {
                 if (colour_start || confirming_colour) && confirming {
-                    colour_candidates.push((r, c, false));
+                    colour_candidates.push((r, c, false, start));
                 } else if jump_fit.is_some_and(|(inliers, rmse, strong)| strong || !self.comparable_to_jump(&r, inliers, rmse)) {
                     // A fit that stayed near the last pose, next to a jump that carried separate
                     // evidence (a strong colour pose), or that fell short of the jump's fit (a
@@ -1649,7 +1658,7 @@ impl Tracker {
                     keep_best(r, c);
                     continue;
                 } else {
-                    accepted = Some((r, c, false));
+                    accepted = Some((r, c, false, start));
                     break;
                 }
             } else if geo_ok && !colour_start {
@@ -1677,9 +1686,9 @@ impl Tracker {
                 if r.inliers < reference_limit {
                     // Too little support for a far re-location.
                 } else if colour_start {
-                    colour_candidates.push((r, c, true));
-                } else if jump_candidate.as_ref().is_none_or(|(b, _)| r.inliers > b.inliers) {
-                    jump_candidate = Some((r, c));
+                    colour_candidates.push((r, c, true, start));
+                } else if jump_candidate.as_ref().is_none_or(|(b, ..)| r.inliers > b.inliers) {
+                    jump_candidate = Some((r, c, start));
                 }
             }
             keep_best(r, c);
@@ -1694,8 +1703,8 @@ impl Tracker {
         let relocate_now = self.state != TrackingState::Lost || self.lost_frames % 3 == 0 || confirming_colour;
         let mut relocation_ran = false;
         if accepted.is_none() && (self.unconfirmed.is_none() || confirming_colour) {
-            if let Some((r, c)) = jump_candidate {
-                accepted = Some((r, c, true));
+            if let Some((r, c, start)) = jump_candidate {
+                accepted = Some((r, c, true, start));
             } else if relocate_now {
                 relocation_ran = true;
                 let guesses = colour_hint
@@ -1703,6 +1712,7 @@ impl Tracker {
                     .into_iter()
                     .chain(self.relocalization_guesses(&source).into_iter().map(|(g, imu)| (g, imu, false)));
                 for (guess, imu_predicted, colour_start) in guesses {
+                    let start = if colour_start { "colour" } else if imu_predicted { "keyframe+imu" } else { "keyframe" };
                     let r = align(&source, &target, guess, &self.config.gates_mm, iterations);
                     let c = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&r.pose, d, k));
                     let rotation_ok = !imu_predicted
@@ -1720,15 +1730,15 @@ impl Tracker {
                         // as a real, smaller one, and a far wrong pose must never be fused.
                     } else if geo_ok && colour_start {
                         if self.colour_consistent(&r.pose) {
-                            colour_candidates.push((r, c, !confirming_colour));
+                            colour_candidates.push((r, c, !confirming_colour, start));
                         }
                     } else if geo_ok && confirming_colour && self.colour_consistent(&r.pose) && self.confirms(&r.pose, &self.current_pose) {
                         // A start from a stored keyframe, independent of the colour pose, lands
                         // where the colour re-location is: that confirms it.
-                        accepted = Some((r, c, false));
+                        accepted = Some((r, c, false, start));
                         break;
                     } else if geo_ok && !confirming_colour && self.colour_consistent(&r.pose) {
-                        accepted = Some((r, c, true));
+                        accepted = Some((r, c, true, start));
                         break;
                     } else if geo_ok {
                         independent_best = independent_best.max(r.inliers);
@@ -1741,18 +1751,36 @@ impl Tracker {
         if accepted.is_none() && (relocation_ran || (self.unconfirmed.is_some() && !confirming_colour)) {
             // The colour-only candidate with the most support, if it clears the bar.
             let wanted_relock = self.unconfirmed.is_none();
-            let candidate = colour_candidates.into_iter().filter(|&(.., relock)| relock == wanted_relock).max_by_key(|(r, ..)| r.inliers);
-            if let Some((r, c, relock)) = candidate.filter(|(r, ..)| self.colour_alone_accepted(r.inliers, independent_best)) {
-                accepted = Some((r, c, relock));
+            let candidate = colour_candidates.into_iter().filter(|&(_, _, relock, _)| relock == wanted_relock).max_by_key(|(r, ..)| r.inliers);
+            if let Some((r, c, relock, start)) = candidate.filter(|(r, ..)| self.colour_alone_accepted(r.inliers, independent_best)) {
+                accepted = Some((r, c, relock, start));
                 accepted_by_colour = true;
             }
         }
 
-        let Some((result, conflict, relocalized)) = accepted else {
+        let Some((result, conflict, relocalized, start)) = accepted else {
             let (inliers, rmse, conflict) = best.map_or((0, f32::INFINITY, 0.0), |(r, c)| (r.inliers, r.rmse_mm, c));
             return self.reject_registration(inliers, rmse, conflict);
         };
 
+        if relocalized || confirming || self.lost_frames != 0 {
+            let path = if relocalized { "relocation" } else if confirming { "confirmation" } else { "direct" };
+            let step = match self.last_accepted.zip(self.frame_time_ms) {
+                Some(((then, pose), now)) => format!(
+                    "{}ms {:.2}mm {:.2}deg",
+                    now.saturating_sub(then),
+                    pose.translation.distance(result.pose.translation),
+                    pose.rotation.angle_between(result.pose.rotation).to_degrees(),
+                ),
+                None => "unknown".to_owned(),
+            };
+            let line = format!(
+                "recovery time={:?} path={path} start={start} support={} floor={} reference={reference_limit} ratio={:.3} conflict={conflict:.3} step={step}",
+                self.frame_time_ms, result.inliers, self.registration_limit, result.inlier_ratio,
+            );
+            log::info!("{line}");
+            self.recovery_log = Some(line);
+        }
         if relocalized {
             // Take the pose, but fuse nothing until the next frame confirms it.
             self.unconfirmed = Some((self.current_pose, self.imu_at_pose));

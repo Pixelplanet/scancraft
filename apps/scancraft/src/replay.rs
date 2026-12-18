@@ -649,6 +649,9 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
                 merged_frames.retain(|&(s, _)| s != seg as u32);
             }
             let _ = tracker.take_new_points();
+            if let Some(line) = tracker.recovery_log() {
+                eprintln!("{line}");
+            }
             #[cfg(test)]
             registration_audit.push(status.as_ref().map_or((0, false), |_| (tracker.registration_limit(), tracker.confirmed_relocation())));
             let pose = status.as_ref().map_or(tracker.current_pose, |s| s.current_pose);
