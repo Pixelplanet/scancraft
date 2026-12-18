@@ -1441,6 +1441,56 @@ fn audit_tracking(
     audit
 }
 
+#[cfg(test)]
+fn load_tracking_expectations(
+    pass: &std::path::Path,
+    requested: Option<&std::path::Path>,
+) -> Result<Vec<(FrameKey, FrameExpectation)>, String> {
+    let read = |p: &std::path::Path| std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
+    let mut found = None;
+    for name in ["tracking-expect.txt", "tracking_expect.txt"] {
+        let path = pass.join(name);
+        if path.try_exists().map_err(|e| format!("{}: {e}", path.display()))? {
+            let text = read(&path)?;
+            if found.as_ref().is_some_and(|previous| previous != &text) {
+                return Err("tracking-expect.txt and tracking_expect.txt disagree".into());
+            }
+            found = Some(text);
+        }
+    }
+    if let Some(path) = requested {
+        found = Some(read(path)?);
+    }
+    let Some(text) = found else { return Ok(Vec::new()) };
+    let entries = parse_tracking_expectations(&text)?;
+    if entries.is_empty() {
+        return Err("empty tracking expectations file".into());
+    }
+    Ok(entries)
+}
+
+#[test]
+fn tracking_expectation_files_are_unambiguous() {
+    let dir = std::env::temp_dir().join(format!("scancraft-expected-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let a = dir.join("tracking-expect.txt");
+    let b = dir.join("tracking_expect.txt");
+    let load = || load_tracking_expectations(&dir, None);
+    assert!(load().unwrap().is_empty());
+    assert!(load_tracking_expectations(&dir, Some(&a)).is_err());
+    std::fs::write(&a, "1 accepted").unwrap();
+    assert_eq!(load().unwrap().len(), 1);
+    assert!(load_tracking_expectations(&dir, Some(&b)).is_err());
+    std::fs::write(&b, "1 accepted").unwrap();
+    assert_eq!(load().unwrap().len(), 1);
+    std::fs::write(&a, "1 not_fused").unwrap();
+    assert!(load_tracking_expectations(&dir, Some(&a)).is_err());
+    std::fs::remove_file(a).unwrap();
+    assert_eq!(load().unwrap().len(), 1);
+    std::fs::remove_file(b).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
 #[test]
 #[ignore = "set SCANCRAFT_TRACKING_PASS to the recorded pass-N folder"]
 fn recorded_tracking_respects_registration_gates() {
@@ -1451,19 +1501,8 @@ fn recorded_tracking_respects_registration_gates() {
     let pass = std::path::PathBuf::from(pass).canonicalize().expect("recorded pass folder");
     let id = pass.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("pass-"))
         .and_then(|n| n.parse().ok()).expect("expected the recording's pass-N folder");
-    // Single frames the owner of the recording judged: `SCANCRAFT_TRACKING_EXPECT` names the file,
-    // else `tracking_expect.txt` in the pass folder when there is one.
-    let expect_path = std::env::var_os("SCANCRAFT_TRACKING_EXPECT").map(std::path::PathBuf::from).or_else(|| {
-        let beside = pass.join("tracking_expect.txt");
-        beside.is_file().then_some(beside)
-    });
-    let expectations = match &expect_path {
-        Some(path) => {
-            let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
-            parse_tracking_expectations(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
-        }
-        None => Vec::new(),
-    };
+    let requested = std::env::var_os("SCANCRAFT_TRACKING_EXPECT").map(std::path::PathBuf::from);
+    let expectations = load_tracking_expectations(&pass, requested.as_deref()).unwrap();
     let replay = replay_pass(pass.parent().expect("project folder"), id, ReplayFrames::Logged).expect("replay recorded pass");
     assert_eq!(replay.missing, 0, "frames from the live log missing in replay");
     assert!(!replay.rows.is_empty(), "replay produced no tracking rows");
@@ -1472,7 +1511,8 @@ fn recorded_tracking_respects_registration_gates() {
     assert!(audit.problems.is_empty(), "the registration audit found:\n{}", audit.problems.join("\n"));
     let TrackingAudit { accepted, refused, fused, .. } = audit;
     let problems = check_tracking_expectations(&replay.rows, &replay.merged_frames, &expectations);
-    assert!(problems.is_empty(), "expectations from {:?} not met:\n{}", expect_path, problems.join("\n"));
+    println!("{} expectations checked", expectations.len());
+    assert!(problems.is_empty(), "expectations not met:\n{}", problems.join("\n"));
     let points = replay.tracker.fused_points().len();
     println!("{accepted} accepted, {refused} refused, {fused} fused frames, {points} total points, {} expectations met", expectations.len());
     assert!(fused > 0 && points > 0, "replay did not produce a model");
