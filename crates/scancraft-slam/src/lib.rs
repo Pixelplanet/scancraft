@@ -1717,6 +1717,12 @@ impl Tracker {
                     let c = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&r.pose, d, k));
                     let rotation_ok = !imu_predicted
                         || r.pose.rotation.angle_between(guess.rotation) <= self.config.relocalize_max_rotation_error_rad;
+                    // A stored view can explain the geometry while being unreachable in time.
+                    // Exclude that start before it can win or become a tentative colour fit.
+                    if self.quick_jump(&r.pose) {
+                        keep_best(r, c);
+                        continue;
+                    }
                     let geo_ok = r.inliers >= self.registration_limit
                         && r.inlier_ratio >= relock_ratio
                         && r.rmse_mm <= self.config.max_rmse_mm
@@ -4221,6 +4227,7 @@ mod tests {
         let kf = tracker.keyframes().len();
         tracker.set_frame_context(99, last_ms + 400, false);
         let status = tracker.register_with(&observe(&scene, &at_x(0.0), 5), None, hint(0.0));
+        assert!(!status.relocalized && !tracker.has_unconfirmed(), "stored start bypassed the speed limit: {status:?}");
         assert_eq!(status.state, TrackingState::Lost, "{status:?}");
         assert!(status.keyframe.is_none() && tracker.keyframes().len() == kf);
         // The same step at a speed inside the limit (100 mm in 400 ms) is tracked.
