@@ -1254,6 +1254,10 @@ fn replay_local_recording() {
 enum FrameExpectation {
     /// The frame must not have been fused (stored as a keyframe or merged).
     NotFused,
+    /// Tentative and accepted poses must stay near the trusted live pose.
+    NearLive,
+    /// Only constrain the pose if geometry was stored or merged.
+    FusedNearLive,
     /// The tracker must have placed the frame (state tracking or slow, not a tentative re-lock).
     Accepted,
 }
@@ -1279,7 +1283,7 @@ fn parse_tracking_expectations(text: &str) -> Result<Vec<(FrameKey, FrameExpecta
         }
         let mut parts = line.split_whitespace();
         let (Some(ms), Some(what), None) = (parts.next(), parts.next(), parts.next()) else {
-            return Err(format!("line {}: expected `<device_ms> not_fused|accepted`, got `{line}`", n + 1));
+            return Err(format!("line {}: expected `<device_ms> not_fused|accepted|near_live|fused_near_live`, got `{line}`", n + 1));
         };
         let (segment, ms_text) = match ms.split_once(':') {
             Some((seg, rest)) => (Some(seg.parse::<u32>().map_err(|_| format!("line {}: `{seg}` is not a segment number", n + 1))?), rest),
@@ -1288,8 +1292,10 @@ fn parse_tracking_expectations(text: &str) -> Result<Vec<(FrameKey, FrameExpecta
         let ms = FrameKey { segment, device_ms: ms_text.parse::<u64>().map_err(|_| format!("line {}: `{ms_text}` is not a device time in ms", n + 1))? };
         let what = match what {
             "not_fused" => FrameExpectation::NotFused,
+            "near_live" => FrameExpectation::NearLive,
+            "fused_near_live" => FrameExpectation::FusedNearLive,
             "accepted" => FrameExpectation::Accepted,
-            other => return Err(format!("line {}: unknown expectation `{other}` (not_fused or accepted)", n + 1)),
+            other => return Err(format!("line {}: unknown expectation `{other}` (not_fused, accepted, near_live or fused_near_live)", n + 1)),
         };
         out.push((ms, what));
     }
@@ -1302,6 +1308,7 @@ fn parse_tracking_expectations(text: &str) -> Result<Vec<(FrameKey, FrameExpecta
 fn check_tracking_expectations(
     rows: &[scancraft_io::capture::TrackRow],
     merged: &std::collections::HashSet<(u32, u64)>,
+    live: &[scancraft_io::capture::TrackRow],
     expectations: &[(FrameKey, FrameExpectation)],
 ) -> Vec<String> {
     let mut problems = Vec::new();
@@ -1321,6 +1328,21 @@ fn check_tracking_expectations(
             let fused = row.keyframe.is_some() || merged.contains(&(row.segment, row.frame));
             let placed = matches!(row.state.as_str(), "tracking" | "slow") && !row.relocalized;
             match what {
+                FrameExpectation::NearLive | FrameExpectation::FusedNearLive
+                    if fused || (what == FrameExpectation::NearLive && (placed || row.relocalized)) =>
+                {
+                    let references: Vec<_> = live.iter().filter(|r| r.segment == row.segment && r.device_ms == ms).collect();
+                    let [reference] = references.as_slice() else {
+                        problems.push(format!("{ms}: need exactly one live reference pose"));
+                        continue;
+                    };
+                    let mm = glam::Vec3::from(reference.translation).distance(row.translation.into());
+                    let deg = glam::Quat::from_array(reference.rotation).angle_between(glam::Quat::from_array(row.rotation)).to_degrees();
+                    // Audit tolerance independent of the runtime gates.
+                    if !matches!(reference.state.as_str(), "tracking" | "slow") || !(mm <= 25.0 && deg <= 8.6) {
+                        problems.push(format!("{ms}: outside trusted live pose ({mm:.1} mm, {deg:.1} deg, fused={fused})"));
+                    }
+                }
                 FrameExpectation::NotFused if fused => problems.push(format!("{ms}: expected not fused, but it was fused (state {})", row.state)),
                 FrameExpectation::Accepted if !placed => problems.push(format!("{ms}: expected accepted, but the state is {} (relocalized {})", row.state, row.relocalized)),
                 _ => {}
@@ -1510,7 +1532,8 @@ fn recorded_tracking_respects_registration_gates() {
     let audit = audit_tracking(&replay.rows, &replay.registration_audit, &replay.merged_frames);
     assert!(audit.problems.is_empty(), "the registration audit found:\n{}", audit.problems.join("\n"));
     let TrackingAudit { accepted, refused, fused, .. } = audit;
-    let problems = check_tracking_expectations(&replay.rows, &replay.merged_frames, &expectations);
+    let live = scancraft_io::capture::read_tracking_log(&pass.join("tracking.csv")).unwrap();
+    let problems = check_tracking_expectations(&replay.rows, &replay.merged_frames, &live, &expectations);
     println!("{} expectations checked", expectations.len());
     assert!(problems.is_empty(), "expectations not met:\n{}", problems.join("\n"));
     let points = replay.tracker.fused_points().len();
@@ -1532,6 +1555,21 @@ mod expectation_tests {
 
     fn key(segment: Option<u32>, device_ms: u64) -> FrameKey {
         FrameKey { segment, device_ms }
+    }
+
+    #[test]
+    fn live_pose_expectations_distinguish_tentative_and_fused() {
+        let reference = row(0, 100, "tracking", false, None);
+        let mut candidate = row(0, 100, "lost", true, None);
+        candidate.translation[0] = 100.0;
+        let check = |r: TrackRow, rule| {
+            check_tracking_expectations(&[r], &Default::default(), std::slice::from_ref(&reference), &[(key(None, 100), rule)]).is_empty()
+        };
+        assert!(!check(candidate.clone(), FrameExpectation::NearLive));
+        assert!(check(candidate.clone(), FrameExpectation::FusedNearLive));
+        candidate.keyframe = Some(3);
+        assert!(!check(candidate, FrameExpectation::FusedNearLive));
+        assert!(check(reference.clone(), FrameExpectation::NearLive));
     }
 
     #[test]
@@ -1561,13 +1599,13 @@ mod expectation_tests {
         ];
         let merged = std::collections::HashSet::from([(0u32, 3u64)]);
         let ok = [(key(None, 1100), FrameExpectation::NotFused), (key(None, 1000), FrameExpectation::Accepted), (key(None, 1200), FrameExpectation::Accepted)];
-        assert_eq!(check_tracking_expectations(&rows, &merged, &ok), Vec::<String>::new());
+        assert_eq!(check_tracking_expectations(&rows, &merged, &[], &ok), Vec::<String>::new());
         // A keyframe on the row and a merge noted for the frame both count as fused.
-        assert_eq!(check_tracking_expectations(&rows, &merged, &[(key(None, 1000), FrameExpectation::NotFused)]).len(), 1);
-        assert_eq!(check_tracking_expectations(&rows, &merged, &[(key(None, 1200), FrameExpectation::NotFused)]).len(), 1);
+        assert_eq!(check_tracking_expectations(&rows, &merged, &[], &[(key(None, 1000), FrameExpectation::NotFused)]).len(), 1);
+        assert_eq!(check_tracking_expectations(&rows, &merged, &[], &[(key(None, 1200), FrameExpectation::NotFused)]).len(), 1);
         // A tentative re-lock (lost + relocalized) is not accepted; an unknown time is an error.
-        assert_eq!(check_tracking_expectations(&rows, &merged, &[(key(None, 1100), FrameExpectation::Accepted)]).len(), 1);
-        assert_eq!(check_tracking_expectations(&rows, &merged, &[(key(None, 1111), FrameExpectation::NotFused)]).len(), 1);
+        assert_eq!(check_tracking_expectations(&rows, &merged, &[], &[(key(None, 1100), FrameExpectation::Accepted)]).len(), 1);
+        assert_eq!(check_tracking_expectations(&rows, &merged, &[], &[(key(None, 1111), FrameExpectation::NotFused)]).len(), 1);
     }
 
     #[test]
@@ -1579,12 +1617,12 @@ mod expectation_tests {
         let rows = vec![row(1, 1000, "lost", false, None), second];
         let merged = std::collections::HashSet::new();
         // Named: the first segment's frame was not fused, the second's was.
-        assert!(check_tracking_expectations(&rows, &merged, &[(key(Some(0), 1000), FrameExpectation::NotFused)]).is_empty());
-        assert_eq!(check_tracking_expectations(&rows, &merged, &[(key(Some(1), 1000), FrameExpectation::NotFused)]).len(), 1);
-        assert_eq!(check_tracking_expectations(&rows, &merged, &[(key(Some(2), 1000), FrameExpectation::NotFused)]).len(), 1, "no such segment");
+        assert!(check_tracking_expectations(&rows, &merged, &[], &[(key(Some(0), 1000), FrameExpectation::NotFused)]).is_empty());
+        assert_eq!(check_tracking_expectations(&rows, &merged, &[], &[(key(Some(1), 1000), FrameExpectation::NotFused)]).len(), 1);
+        assert_eq!(check_tracking_expectations(&rows, &merged, &[], &[(key(Some(2), 1000), FrameExpectation::NotFused)]).len(), 1, "no such segment");
         // Not named: ambiguous, whatever the answer would have been (it used to pass or fail by
         // whichever segment a frame belonged to).
-        let problems = check_tracking_expectations(&rows, &merged, &[(key(None, 1000), FrameExpectation::NotFused)]);
+        let problems = check_tracking_expectations(&rows, &merged, &[], &[(key(None, 1000), FrameExpectation::NotFused)]);
         assert_eq!(problems.len(), 1);
         assert!(problems[0].contains("name it as `<segment>:1000`"), "{problems:?}");
     }
