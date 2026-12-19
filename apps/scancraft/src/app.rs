@@ -20196,13 +20196,17 @@ mod tests {
 
     #[test]
     fn the_pass_strip_does_not_follow_a_tab_switch_or_a_cleared_session() {
-        let mut app = pop4_app();
-        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 3);
+        let mut app = app();
+        // Three logged frames can still leave an empty pass, discarded on stop.
+        // Use the same nonempty pass id in both projects to exercise strip ownership.
+        let id = 1;
+        add_pass(&mut app, id, AlignState::Reference);
         app.last_capture = Some(LastCapture { pass: Some(id), map: None });
         assert!(app.strip_pass().is_some());
         // Another project with a pass of the same id must not show the strip of the first one.
         app.new_tab();
         assert_eq!(app.tabs.len(), 2, "{}", app.status);
+        add_pass(&mut app, id, AlignState::Reference);
         assert!(app.last_capture.is_none() && app.strip_pass().is_none(), "the strip belongs to the project it was captured in");
         app.switch_tab(0);
         assert!(app.last_capture.is_none());
