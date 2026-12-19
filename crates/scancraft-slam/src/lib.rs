@@ -1603,7 +1603,10 @@ impl Tracker {
         let confirming = self.unconfirmed.is_some();
         let relock_ratio = self.config.relocalize_min_inlier_ratio.max(self.config.min_inlier_ratio);
         let relock_conflict = self.config.relocalize_max_visibility_conflict.min(self.config.max_visibility_conflict);
-        let (ratio, conflict) = if confirming {
+        let returning = self.lost_frames > 0;
+        let stale_return = returning && (self.relative_limit_expired()
+            || self.last_accepted.zip(self.frame_time_ms).is_some_and(|((ms, _), now)| now.saturating_sub(ms) > STALE_POSE_MS));
+        let (ratio, conflict) = if confirming || returning {
             (relock_ratio, relock_conflict)
         } else {
             (self.config.min_inlier_ratio, self.config.max_visibility_conflict)
@@ -1639,7 +1642,7 @@ impl Tracker {
             let motion_ok = if confirming {
                 self.confirms(&r.pose, &self.current_pose) && colour_ok
             } else {
-                !quick_jump && !large_lost_step
+                !quick_jump && !large_lost_step && !stale_return && (!returning || colour_ok)
             };
             let geo_ok = r.inliers >= self.registration_limit
                 && r.inlier_ratio >= ratio
@@ -1679,7 +1682,7 @@ impl Tracker {
                 keep_best(r, c);
                 continue;
             }
-            if !confirming && large_lost_step && !quick_jump
+            if !confirming && (large_lost_step || stale_return) && !quick_jump
                 && r.inliers >= self.registration_limit
                 && r.inlier_ratio >= relock_ratio
                 && r.rmse_mm <= self.config.max_rmse_mm
@@ -1687,7 +1690,7 @@ impl Tracker {
                 && colour_ok
                 && self.imu_consistent(&r.pose)
             {
-                if r.inliers < reference_limit {
+                if large_lost_step && r.inliers < reference_limit {
                     // Too little support for a far re-location.
                 } else if colour_start {
                     colour_candidates.push((r, c, true, start));
@@ -2937,6 +2940,22 @@ mod tests {
     }
 
     #[test]
+    fn stale_near_return_requires_a_second_view() {
+        let scene = scene();
+        let mut tracker = Tracker::new();
+        tracker.set_frame_context(1, 1000, false);
+        tracker.register_frame(&observe(&scene, &pose_at(0), 1));
+        tracker.skip_frame_as_lost();
+        tracker.set_frame_context(2, 2010, false);
+        let back = tracker.register_frame(&observe(&scene, &pose_at(1), 2));
+        assert!(back.relocalized && back.keyframe.is_none());
+        tracker.set_frame_context(3, 2060, false);
+        let next = tracker.register_frame(&observe(&scene, &pose_at(2), 3));
+        assert_ne!(next.state, TrackingState::Lost);
+        assert!(tracker.confirmed_relocation());
+    }
+
+    #[test]
     fn direct_recovery_does_not_extrapolate_the_whole_jump() {
         let scene = scene();
         for (delivery_gap, fixed) in [(true, false), (false, false), (true, true), (false, true)] {
@@ -3086,9 +3105,6 @@ mod tests {
         assert!(ungated.keyframe.is_some() && ungated_kf == 2, "without the gate the same fixed pose is stored");
     }
 
-    /// M2 (slam side): a re-location leaves the tracker unconfirmed (pose taken, nothing
-    /// fused, lost count not reset) until the next frame confirms it; the pipeline reads
-    /// exactly that state to crop the confirming frame at the re-located pose.
     #[test]
     fn confirmation_needs_more_than_its_own_marginal_fit() {
         assert!(!decisive_recovery(948, 937, 0));
@@ -3096,6 +3112,9 @@ mod tests {
         assert!(decisive_recovery(1500, 300, 1000));
     }
 
+    /// M2 (slam side): a re-location leaves the tracker unconfirmed (pose taken, nothing
+    /// fused, lost count not reset) until the next frame confirms it; the pipeline reads
+    /// exactly that state to crop the confirming frame at the re-located pose.
     #[test]
     fn a_relocation_is_exposed_as_unconfirmed_until_confirmed() {
         let scene = scene();
