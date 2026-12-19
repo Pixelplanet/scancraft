@@ -511,12 +511,15 @@ const LAPSED_LIMIT_MS: u64 = 10_000;
 const COLOUR_ALONE_FACTOR: usize = 2;
 
 fn strong_return(inliers: usize, ratio: f32, reference: usize) -> bool {
-    inliers >= reference.saturating_mul(2) && ratio >= 0.75
+    (inliers >= reference.saturating_mul(2) && ratio >= 0.75)
+        || (inliers >= reference && ratio >= 0.90)
 }
 
 #[test]
 fn distant_return_needs_both_model_and_frame_support() {
-    assert!(!strong_return(1500, 0.95, 900));
+    assert!(!strong_return(1500, 0.85, 900));
+    assert!(strong_return(1500, 0.95, 900));
+    assert!(!strong_return(800, 0.95, 900));
     assert!(!strong_return(2000, 0.7, 900));
     assert!(strong_return(1800, 0.8, 900));
 }
