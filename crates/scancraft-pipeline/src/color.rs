@@ -38,7 +38,7 @@ pub struct ColourEstimatorStats {
 /// cannot seed ICP into the slide. The bounds are tight on purpose: measured on the
 /// simulator's vase, a 3 deg bound admitted the sliding poses (2.7 deg / 15 mm), this one
 /// keeps geometry's accuracy (0.6 deg / 2.5 mm) while still handing consistent weak poses
-/// over. A strong pose is handed over as fixed ungated (below).
+/// over. Fixed poses must pass the same gate.
 const TURNTABLE_MAX_ROT_DEV_DEG: f32 = 1.0;
 /// On the first accepted step after a start/reset only (`allow_first_step`, still carrying
 /// no step), a colour step about the axis may be this far from the prediction — otherwise
@@ -131,33 +131,28 @@ impl PoseEstimator for ColorPoseEstimator {
             }
             (d, _) => d,
         };
-        let pose = self.tracker.estimate(color, depth, last_pose)?;
+        let pose = self.tracker.estimate_masked(color, depth, last_pose, self.volume.is_some())?;
         let s = self.tracker.last_stats;
         log::trace!("colour tracking: {s:?}");
         self.stats.estimates += 1;
         self.stats.last_inliers = s.inliers;
         self.stats.max_inliers = self.stats.max_inliers.max(s.inliers);
-        let kind = if s.inliers >= self.fixed_min_inliers && s.rms_px <= self.fixed_max_rms_px { HintKind::Fixed } else { HintKind::Prior };
-        // Turntable: a weak pose is handed over as a prior only inside the gate around the
-        // prediction (`turntable_colour_gate`). Ungated, weak poses on the simulator slid
-        // tangentially (~1 deg/frame once a revolving surface's features match shading
-        // edges instead of material points) and seeded ICP into the same slide — measured
-        // 2.7 deg / 15 mm against 0.5 deg / 2 mm for geometry alone; blanket withholding
-        // instead threw colour away exactly where geometry is blind (a rotationally
-        // symmetric but textured part: ICP cannot see the turn, a gated colour step can
-        // carry it, and the tracker keeps the prior because point-to-plane ICP has no
-        // gradient against it). Strong poses are handed over as fixed ungated. The colour
-        // tracker is unaffected internally: its estimate succeeded, so `observe` still
-        // keyframes this frame at the tracker's pose and the next estimate matches against
-        // correctly placed points.
-        if kind == HintKind::Prior {
-            if let Some((region, predicted)) = &self.volume {
-                if !turntable_colour_gate(&pose, predicted, last_pose, region, self.first_step) {
-                    self.stats.withheld += 1;
-                    log::debug!("colour tracking (turntable): weak pose withheld by gate, {s:?}");
-                    return None;
-                }
+        // A zero-iteration pose needs independent depth agreement too.
+        let kind = if s.inliers >= self.fixed_min_inliers && s.rms_px <= self.fixed_max_rms_px
+            && depth_supported(s.depth_inliers, s.inliers, self.tracker.config.min_inliers)
+        {
+            HintKind::Fixed
+        } else {
+            HintKind::Prior
+        };
+        if let Some((region, predicted)) = &self.volume {
+            if !turntable_colour_gate(&pose, predicted, last_pose, region, self.first_step) {
+                self.stats.withheld += 1;
+                self.tracker.reject();
+                return None;
             }
+        }
+        if kind == HintKind::Prior {
             self.stats.handed_prior += 1;
         } else {
             self.stats.handed_fixed += 1;
@@ -184,14 +179,26 @@ impl PoseEstimator for ColorPoseEstimator {
     }
 
     fn restart(&mut self) {
+        self.tracker.reset();
         self.first_step = true;
     }
+}
+
+fn depth_supported(depth: usize, total: usize, minimum: usize) -> bool {
+    depth >= minimum && depth * 2 >= total
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use glam::{Quat, Vec3};
+
+    #[test]
+    fn fixed_requires_current_depth_consensus() {
+        assert!(!depth_supported(49, 100, 20));
+        assert!(!depth_supported(19, 20, 20));
+        assert!(depth_supported(50, 100, 20));
+    }
 
     fn region() -> crate::TurntableRegion {
         crate::TurntableRegion { normal: Vec3::Z, offset: 0.0, center: Vec3::ZERO, radius_mm: 100.0, height_mm: 100.0, plane_margin_mm: 3.0 }

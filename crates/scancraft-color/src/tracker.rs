@@ -72,6 +72,8 @@ impl Default for ColorTrackerConfig {
 /// Diagnostics of the last [`ColorTracker::estimate`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ColorTrackStats {
+    /// Reprojection inliers also supported by current 3D measurements.
+    pub depth_inliers: usize,
     pub features: usize,
     /// Features with a 3D point from depth.
     pub features_with_depth: usize,
@@ -103,7 +105,7 @@ pub struct ColorTracker {
     keyframes: VecDeque<TrackKeyframe>,
     pending: Option<Observation>,
     /// Whether the pending frame's pose came from colour (only those may become keyframes).
-    pending_tracked: bool,
+    proposal: Option<Transform>,
     /// Consecutive frames without a colour pose.
     failures: usize,
     pub last_stats: ColorTrackStats,
@@ -146,7 +148,7 @@ fn spatial_support(points: &[Vec2]) -> bool {
 
 impl ColorTracker {
     pub fn new(config: ColorTrackerConfig) -> Self {
-        Self { config, keyframes: VecDeque::new(), pending: None, pending_tracked: false, failures: 0, last_stats: ColorTrackStats::default() }
+        Self { config, keyframes: VecDeque::new(), pending: None, proposal: None, failures: 0, last_stats: ColorTrackStats::default() }
     }
 
     pub fn keyframe_count(&self) -> usize {
@@ -175,6 +177,11 @@ impl ColorTracker {
     /// used to pick the refinement's start if RANSAC has too few 3D-3D matches. The frame is kept
     /// so [`accept`](Self::accept) can turn it into a keyframe.
     pub fn estimate(&mut self, color: &ColorFrame, depth: Option<&DepthMap>, predicted: &Transform) -> Option<Transform> {
+        self.estimate_masked(color, depth, predicted, false)
+    }
+
+    /// With a cropped capture volume, a query without depth may belong to the desk.
+    pub fn estimate_masked(&mut self, color: &ColorFrame, depth: Option<&DepthMap>, predicted: &Transform, require_depth: bool) -> Option<Transform> {
         let camera = color.camera.as_deref()?;
         let camera = if (camera.width, camera.height) == (color.image.width, color.image.height) {
             camera.clone()
@@ -194,7 +201,7 @@ impl ColorTracker {
         let mut best: Vec<Option<(u32, Vec3)>> = vec![None; obs.features.len()];
         for kf in self.keyframes.iter().rev().take(self.config.match_keyframes) {
             for (qi, ti, d) in match_features(&obs.features, &kf.features, self.config.max_hamming, self.config.ratio, |_, _| true) {
-                if best[qi].is_none_or(|(old, _)| d < old) {
+                if (!require_depth || obs.points[qi].is_some()) && best[qi].is_none_or(|(old, _)| d < old) {
                     best[qi] = Some((d, kf.world[ti]));
                 }
             }
@@ -212,7 +219,7 @@ impl ColorTracker {
 
         let pose = self.solve(&corrs, &camera, predicted, &mut stats);
         self.last_stats = stats;
-        self.pending_tracked = pose.is_some();
+        self.proposal = pose;
         self.failures = if pose.is_some() { 0 } else { self.failures + 1 };
         pose
     }
@@ -239,6 +246,9 @@ impl ColorTracker {
         let mut sum_sq = 0.0;
         for c in corrs {
             if let Some(r) = reprojection(camera, &pose, c).filter(|r| r.length() < px_tol) {
+                if c.sensor.is_some_and(|s| (pose.rotation * s + pose.translation).distance(c.world) <= self.config.inlier_mm) {
+                    stats.depth_inliers += 1;
+                }
                 locations.push(c.norm);
                 sum_sq += r.length_squared();
             }
@@ -255,14 +265,21 @@ impl ColorTracker {
     /// The frame becomes a tracking keyframe if it sees new ground.
     pub fn accept(&mut self, pose: &Transform) {
         let Some(obs) = self.pending.take() else { return };
+        if let Some(q) = self.proposal {
+            if q.translation.distance(pose.translation) > self.config.inlier_mm
+                || q.rotation.angle_between(pose.rotation) > 2f32.to_radians()
+            {
+                return;
+            }
+        }
         // A frame placed without colour (geometry only) would anchor future colour poses to a
         // pose colour never confirmed: on a plane that is exactly the drift colour should fix.
         // Allowed only to start, or to restart after colour has failed for a while.
         let restart = self.keyframes.is_empty() || self.failures >= self.config.restart_after_failures;
-        if !self.pending_tracked && !restart {
+        if self.proposal.is_none() && !restart {
             return;
         }
-        if restart && !self.pending_tracked {
+        if restart && self.proposal.is_none() {
             self.keyframes.clear();
         }
         let far_from_all = self.keyframes.iter().all(|k| {
@@ -290,6 +307,9 @@ impl ColorTracker {
 
     pub fn reset(&mut self) {
         self.keyframes.clear();
+        self.proposal = None;
+        self.failures = 0;
+        self.last_stats = ColorTrackStats::default();
         self.pending = None;
     }
 }
