@@ -604,6 +604,7 @@ pub struct Tracker {
     /// The pending re-location was taken on the strength of the colour estimate alone (read only
     /// while `unconfirmed` is set): its confirmation then needs separate evidence too.
     unconfirmed_by_colour: bool,
+    tentative_keyframe: Option<u64>,
     /// Pose hint for the frame being registered (set by `register_with`).
     hint: Option<PoseHint>,
     /// Model of earlier passes this pass registers into (see [`seed_model`](Self::seed_model)).
@@ -696,6 +697,7 @@ impl Tracker {
             next_keyframe_id: 0,
             unconfirmed: None,
             unconfirmed_by_colour: false,
+            tentative_keyframe: None,
             hint: None,
             seed: None,
             seed_state: SeedState::None,
@@ -1709,16 +1711,17 @@ impl Tracker {
         // colour-only re-location has them run on its one frame.
         let relocate_now = self.state != TrackingState::Lost || self.lost_frames % 3 == 0 || confirming_colour;
         let mut relocation_ran = false;
+        let mut seed_id = None;
         if accepted.is_none() && (self.unconfirmed.is_none() || confirming_colour) {
             if let Some((r, c, start)) = jump_candidate {
                 accepted = Some((r, c, true, start));
             } else if relocate_now {
                 relocation_ran = true;
                 let guesses = colour_hint
-                    .map(|h| (h.pose, false, true))
+                    .map(|h| (h.pose, false, true, None))
                     .into_iter()
-                    .chain(self.relocalization_guesses(&source).into_iter().map(|(g, imu)| (g, imu, false)));
-                for (guess, imu_predicted, colour_start) in guesses {
+                    .chain(self.relocalization_guesses(&source).into_iter().map(|(g, imu, id)| (g, imu, false, Some(id))));
+                for (guess, imu_predicted, colour_start, id) in guesses {
                     let start = if colour_start { "colour" } else if imu_predicted { "keyframe+imu" } else { "keyframe" };
                     let r = align(&source, &target, guess, &self.config.gates_mm, iterations);
                     let c = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&r.pose, d, k));
@@ -1751,6 +1754,7 @@ impl Tracker {
                         accepted = Some((r, c, false, start));
                         break;
                     } else if geo_ok && !confirming_colour && self.colour_consistent(&r.pose) {
+                        seed_id = id;
                         accepted = Some((r, c, true, start));
                         break;
                     } else if geo_ok {
@@ -1787,8 +1791,25 @@ impl Tracker {
             // Without agreement, require at least 50% more support than the best
             // competing fit AND the frame floor. Never let a weak near tie win.
             let competitor = independent_best.max(if credible { near.inliers } else { 0 });
-            if !agrees && !decisive_recovery(result.inliers, self.registration_limit, competitor) {
-                return self.reject_registration(result.inliers, result.rmse_mm, conflict);
+            let far = large_pose_step(&before, &result.pose);
+            let floor = if far { reference_limit.max(self.registration_limit) } else { self.registration_limit };
+            let margin = decisive_recovery(result.inliers, floor, competitor);
+            if !agrees && !margin {
+                // A close return can look quite different after occlusion. Require
+                // agreement from another stored view, never the seed used to relock.
+                let supported = result.inliers >= floor && self.relocalization_guesses(&source).into_iter().any(|(guess, imu, id)| {
+                    if Some(id) == self.tentative_keyframe {
+                        return false;
+                    }
+                    let fit = align(&source, &target, guess, &self.config.gates_mm, iterations);
+                    fit.inliers >= floor && fit.inlier_ratio >= relock_ratio && fit.rmse_mm <= self.config.max_rmse_mm
+                        && (!imu || fit.pose.rotation.angle_between(guess.rotation) <= self.config.relocalize_max_rotation_error_rad)
+                        && self.confirms(&fit.pose, &result.pose) && self.colour_consistent(&fit.pose)
+                        && depth.is_none_or(|(d, k)| self.visibility_conflict(&fit.pose, d, k) <= relock_conflict)
+                });
+                if !supported {
+                    return self.reject_registration(result.inliers, result.rmse_mm, conflict);
+                }
             }
         }
 
@@ -1813,6 +1834,7 @@ impl Tracker {
         if relocalized {
             // Take the pose, but fuse nothing until the next frame confirms it.
             self.unconfirmed = Some((self.current_pose, self.imu_at_pose));
+            self.tentative_keyframe = seed_id;
             self.unconfirmed_by_colour = accepted_by_colour;
             self.current_pose = result.pose;
             self.imu_at_pose = self.latest_imu.map(|s| s.orientation.normalize());
@@ -2214,7 +2236,7 @@ impl Tracker {
     /// Starting poses for re-locating against stored keyframes: those viewing from a similar
     /// direction (by IMU orientation; without an IMU, a spread of keyframes), each seeded by
     /// matching the frame's centroid to the keyframe's.
-    fn relocalization_guesses(&self, source: &[(Vec3, Vec3)]) -> Vec<(Transform, bool)> {
+    fn relocalization_guesses(&self, source: &[(Vec3, Vec3)]) -> Vec<(Transform, bool, u64)> {
         let centroid = source.iter().map(|(p, _)| *p).sum::<Vec3>() / source.len() as f32;
         // Re-location goes by keyframes only: a pose-led pass stores every frame, and hundreds
         // of fused-only frames a few millimetres apart would be near-duplicates of each other.
@@ -2262,7 +2284,7 @@ impl Tracker {
                     _ => (kf.pose.rotation, false),
                 };
                 let translation = kf.pose.transform_point3(kf.centroid) - rotation * centroid;
-                (Transform { rotation, translation, scale: Vec3::ONE }, imu_predicted)
+                (Transform { rotation, translation, scale: Vec3::ONE }, imu_predicted, kf.id)
             })
             .collect()
     }
@@ -3254,7 +3276,7 @@ mod tests {
             .map(|s| (s.position, s.normal))
             .collect();
         let guesses = tracker.relocalization_guesses(&source);
-        let best = guesses.iter().map(|(g, _)| (g.translation - pose_at(1).translation).length()).fold(f32::MAX, f32::min);
+        let best = guesses.iter().map(|(g, ..)| (g.translation - pose_at(1).translation).length()).fold(f32::MAX, f32::min);
         assert!(best < 20.0, "closest relocalization guess is {best:.1} mm off (first ICP gate is 30 mm)");
 
         let status = tracker.register_frame(&back);
