@@ -164,6 +164,8 @@ pub struct AppBuild {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FrameCounts {
+    /// Complete packets vetoed for insufficient projector signal.
+    pub weak_signal: u64,
     /// Frames the scanner delivered to the app.
     pub received: u64,
     /// Frames skipped because a newer one was waiting (the app always works on the newest).
@@ -372,6 +374,7 @@ impl CaptureRecord {
             let f = &c.frames;
             t.received += f.received;
             t.skipped_for_newer += f.skipped_for_newer;
+            t.weak_signal += f.weak_signal;
             t.device_unsent += f.device_unsent;
             t.latest_replaced += f.latest_replaced;
             t.packet_replaced += f.packet_replaced;

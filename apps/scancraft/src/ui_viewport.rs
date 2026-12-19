@@ -514,6 +514,7 @@ pub(crate) fn viewport_notice(app: &ScanCraftApp, t: &Tokens) -> Option<Notice> 
     let ai_pill = app.live_ai_message();
     match (&app.busy, app.capture) {
         (Some(b), _) => Some(Notice::Pill(t.agent_busy, format!("{b}…"))),
+        (None, Capture::Running) if app.weak_signal() => Some(Notice::Alert(AlertLevel::Warning, "Weak projector signal".into())),
         (None, Capture::Running) if app.relocated_at.is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1500)) => Some(Notice::Pill(t.agent_busy, "Re-locating…".to_string())),
         (None, Capture::Running) if ai_pill.is_some() => ai_pill.map(|m| Notice::Alert(AlertLevel::Warning, m)),
         (None, Capture::Running) => match marker_groups_pill(app.overlay.as_ref(), app.tracking.as_ref(), &app.scan_config, true)

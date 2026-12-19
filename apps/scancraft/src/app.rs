@@ -1042,6 +1042,7 @@ pub struct ScanCraftApp {
     pub overlay: Option<scancraft_pipeline::ImageOverlay>,
     /// Frame rates reported by the scan worker while capturing.
     pub rates: Option<FrameRates>,
+    signal: Option<std::sync::Arc<scancraft_driver::FrameDropCounters>>,
     /// Width of the camera view's image, points (the user resizes it; kept for the session,
     /// clamped to the camera view's range every frame).
     pub inset_width: f32,
@@ -1353,6 +1354,7 @@ impl ScanCraftApp {
             locate_by_markers: false,
             overlay: None,
             rates: None,
+            signal: None,
             inset_width: crate::ui_viewport::INSET_DEFAULT_W,
             inset_wanted: None,
             inset_controls_h: 0.0,
@@ -2919,6 +2921,7 @@ impl ScanCraftApp {
                     self.say(Tone::Error, format!("Preview failed: {e}"));
                 }
                 DeviceEvent::ScanStarted(rx, scan_config, start) => {
+                    self.signal = start.drops.clone();
                     if self.capture != Capture::Starting {
                         continue;
                     }
@@ -5972,6 +5975,10 @@ const LOCATING_HINT_AFTER: std::time::Duration = std::time::Duration::from_secs(
 impl ScanCraftApp {
     /// Starts the capture record session of pass `id` (see `crate::capture`) and returns what the
     /// scan worker logs into.
+    pub(crate) fn weak_signal(&self) -> bool {
+        self.capture == Capture::Running && self.signal.as_ref().is_some_and(|s| s.snapshot().weak_streak >= 4)
+    }
+
     fn begin_capture_record(&mut self, id: u32, scan_config: &ScanConfig, worker: &WorkerConfig, start: &crate::model::CaptureStart, continued: bool) -> Option<(crate::capture::SharedCapture, usize)> {
         let (device, capabilities) = match &self.connection {
             Some(c) => (Some(c.info.clone()), Some(c.capabilities.clone())),

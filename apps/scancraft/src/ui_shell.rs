@@ -509,6 +509,7 @@ pub fn status_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
     // Honest rates: frames arriving from the scanner, and (in marker modes) frames that carried
     // a new marker observation, which the POP 4 sends only on every other packet.
     let (fps, fps_tip) = match (live, app.rates, app.fps.fps()) {
+        _ if app.weak_signal() => ("— fps".to_string(), "Waiting for usable stripes".to_string()),
         (true, Some(rates), _) if rates.incoming > 0.0 => match rates.marker {
             Some(m) => (
                 format!("{:.0} fps in · {:.0} marker updates/s", rates.incoming, m),
@@ -526,6 +527,7 @@ pub fn status_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         _ => ("— fps".to_string(), "No frames are arriving".to_string()),
     };
     let (dot, tracking) = match (&app.tracking, app.capture) {
+        _ if app.weak_signal() => (t.warning, "Weak projector signal".to_string()),
         (Some(s), Capture::Running | Capture::Paused) => match s.state {
             scancraft_slam::TrackingState::Idle | scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow if s.laser_calibrating && s.laser_faint => {
                 (t.error, crate::ui_viewport::with_calibration_progress("Laser lines too faint to calibrate", Some(s)))

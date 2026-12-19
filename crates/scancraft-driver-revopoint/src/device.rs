@@ -539,10 +539,17 @@ impl RevopointDevice {
         self.frame_drops.reset();
         let (frame_slot, frame_rx) = latest_slot_counted::<DecodedFrame>(Some(Arc::clone(&self.frame_drops)));
         let frame_tx = FrameSender::new(frame_slot, Some(keys), Some(Arc::clone(&self.frame_drops)));
+        let signal = Arc::clone(&self.frame_drops);
         std::thread::spawn(move || {
             let mut index = 0u64;
             while let Some(decoded) = frame_rx.take() {
-                let Some(frame) = decode_mode.blocking_lock().to_sensor_frame(decoded, index + 1) else { continue };
+                // For complete Hybrid packets the only veto is fringe modulation.
+                let stripes = light == LightSource::HybridHd && decoded.extra_planes.len() == 8;
+                let frame = decode_mode.blocking_lock().to_sensor_frame(decoded, index + 1);
+                if stripes {
+                    signal.observe_signal(frame.is_some());
+                }
+                let Some(frame) = frame else { continue };
                 index += 1;
                 if !on_frame(frame) {
                     break;
