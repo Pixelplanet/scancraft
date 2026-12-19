@@ -155,9 +155,18 @@ impl ColorTracker {
         self.keyframes.len()
     }
 
-    fn observe(&self, color: &ColorFrame, camera: &ColorCamera, depth: Option<&DepthMap>) -> Observation {
+    fn observe(&self, color: &ColorFrame, camera: &ColorCamera, depth: Option<&DepthMap>, cropped: bool) -> Observation {
         let gray = downsample2(&to_gray(&color.image));
-        let features = detect(&gray, &self.config.features);
+        // Cropping removes background queries. Seek more distinct features
+        // on the remaining surface without lowering the vote floor.
+        let mut detector = self.config.features.clone();
+        if cropped {
+            detector.max_features = detector.max_features.saturating_mul(2);
+            if self.last_stats.inliers < self.config.keyframe_min_inliers && !self.keyframes.is_empty() {
+                detector.fast_threshold = (detector.fast_threshold / 2).max(1);
+            }
+        }
+        let features = detect(&gray, &detector);
         // Half-resolution pixel x covers full-resolution pixels 2x and 2x + 1.
         let pixels: Vec<Vec2> = features.iter().map(|f| f.pos * 2.0 + Vec2::splat(0.5)).collect();
         let points = match depth {
@@ -188,7 +197,7 @@ impl ColorTracker {
         } else {
             camera.scaled(color.image.width, color.image.height)
         };
-        let obs = self.observe(color, &camera, depth);
+        let obs = self.observe(color, &camera, depth, require_depth);
         let mut stats = ColorTrackStats {
             features: obs.features.len(),
             features_with_depth: obs.points.iter().flatten().count(),

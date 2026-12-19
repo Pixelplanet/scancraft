@@ -146,7 +146,18 @@ impl PoseEstimator for ColorPoseEstimator {
             HintKind::Prior
         };
         if let Some((region, predicted)) = &self.volume {
-            if !turntable_colour_gate(&pose, predicted, last_pose, region, self.first_step) {
+            // Strong depth-supported poses can teach spin even where
+            // geometry alone predicts no motion. Bound both the rotation
+            // and movement of the platter centre in camera coordinates.
+            let fixed_ok = kind == HintKind::Fixed
+                && pose.rotation.angle_between(predicted.rotation).to_degrees() <= TURNTABLE_FIRST_ROT_DEV_DEG
+                && pose.inverse().transform_point3(region.center).distance(predicted.inverse().transform_point3(region.center)) <= TURNTABLE_MAX_TRANS_DEV_MM
+                && {
+                    let step = crate::compose(&pose, &last_pose.inverse());
+                    let (axis, angle) = step.rotation.to_axis_angle();
+                    angle.to_degrees() < TURNTABLE_AXIS_MIN_STEP_DEG || axis.dot(region.normal).abs() >= TURNTABLE_AXIS_MIN_COS
+                };
+            if !fixed_ok && !turntable_colour_gate(&pose, predicted, last_pose, region, self.first_step) {
                 self.stats.withheld += 1;
                 self.tracker.reject();
                 return None;
