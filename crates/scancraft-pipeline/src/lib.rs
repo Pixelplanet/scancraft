@@ -741,6 +741,8 @@ impl DepthSource for StereoMatchDepth {
 }
 
 pub struct PassPipeline {
+    /// Time spent estimating a colour pose for this frame, in milliseconds.
+    pub color_estimate_ms: Option<f32>,
     pub depth: Box<dyn DepthSource>,
     pub pose: Option<Box<dyn PoseEstimator>>,
     /// Colour recording (colour passes and Color tracking): RGB keyframes + vertex colours.
@@ -944,6 +946,7 @@ impl PassPipeline {
         fuse_depth: Option<&DepthMap>,
         prepared: Option<PreparedFrame>,
     ) -> Option<TrackingStatus> {
+        self.color_estimate_ms = None;
         let _run = scancraft_core::prof::span("pl.run");
         if let Some(auto) = &mut self.auto {
             auto.start.get_or_insert_with(|| tracker.keyframes().len());
@@ -1027,7 +1030,10 @@ impl PassPipeline {
             p.set_turntable_region(region.as_ref());
             p.set_turntable_volume(self.depth.turntable_object_volume());
             let pose_prepared = prepared.as_mut().and_then(|pf| pf.pose.take());
-            p.estimate_prepared(frame, &geometry, &tracker.current_pose, pose_prepared)
+            let start = p.is_colour().then(std::time::Instant::now);
+            let result = p.estimate_prepared(frame, &geometry, &tracker.current_pose, pose_prepared);
+            self.color_estimate_ms = start.map(|t| t.elapsed().as_secs_f32() * 1000.0);
+            result
         });
         if fuse && !withheld && self.resolve_motion(tracker, frame.timestamp_ms) {
             return None;
@@ -1505,6 +1511,7 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
             seed: options.marker_seed.clone(),
         }));
     Ok(PassPipeline {
+        color_estimate_ms: None,
         auto,
         depth,
         pose,

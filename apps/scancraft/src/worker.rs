@@ -724,10 +724,16 @@ pub async fn scan_worker_in(
         processed.tick(std::time::Instant::now());
         let ui_has_room = ui.capacity() > 0;
         // Sample before a live mask can replace the device's depth image.
+        let mut range_stereo_ms = None;
         let mut distance_samples_mm = if ui_has_room {
             match &frame.depth {
                 Some(depth) => depth.distance_samples_mm(),
-                None => range_stereo.as_mut().and_then(|stereo| range_stereo_depth(&frame, stereo))
+                None => range_stereo.as_mut().and_then(|stereo| {
+                    let start = std::time::Instant::now();
+                    let depth = range_stereo_depth(&frame, stereo);
+                    range_stereo_ms = Some(start.elapsed().as_secs_f32() * 1000.0);
+                    depth
+                })
                     .map_or_else(Vec::new, |depth| depth.distance_samples_mm()),
             }
         } else {
@@ -1028,7 +1034,8 @@ pub async fn scan_worker_in(
                 tracking = Some(status);
             }
             if let Some((c, seg)) = capture.as_ref() {
-                log_frame(c, *seg, &frame, tracking.as_ref(), &tracker.take_frame_fusion(), &tracker.current_pose, host_ms.unwrap_or(0), proc_ms);
+                log_frame(c, *seg, &frame, tracking.as_ref(), &tracker.take_frame_fusion(), &tracker.current_pose, host_ms.unwrap_or(0), proc_ms,
+                    if map_capture { None } else { pipeline.color_estimate_ms }, range_stereo_ms);
             }
             // Marker-placed depth fused one frame late: its keyframe goes on its own frame's row.
             carried_keyframes.extend(log_late_keyframes(&mut pipeline, &tracker, capture.as_ref()));
@@ -1232,6 +1239,8 @@ fn log_frame(
     current_pose: &scancraft_core::Transform,
     host_ms: u64,
     proc_ms: f32,
+    color_estimate_ms: Option<f32>,
+    range_stereo_ms: Option<f32>,
 ) {
     #[cfg(test)]
     if let Some(barrier) = capture.lock().ok().and_then(|log| log.test_frame_log_barrier.clone()) {
@@ -1256,6 +1265,8 @@ fn log_frame(
         translation: pose.translation.to_array(),
         imu: frame.imu.map(|i| i.orientation.to_array()),
         proc_ms,
+        color_estimate_ms,
+        range_stereo_ms,
         color: scancraft_io::capture::ColorPairing::of(frame.color.as_ref().map(|c| c.timestamp_ms)),
     };
     log.rows.push(row);
