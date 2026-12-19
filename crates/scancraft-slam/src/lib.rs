@@ -4802,9 +4802,17 @@ mod tests {
         let mut tracker = wide_pass_then_lost(30);
         let old = tracker.support_reference.expect("a settled baseline");
         let near = at_x(39.0 * 4.0);
-        for i in 0..12u64 {
+        // The first observation is tentative. It takes twelve accepted
+        // samples after that to replace the settled reference.
+        for i in 0..13u64 {
             context(&mut tracker, 80 + i, false);
             let status = tracker.register_frame(&crop(&observe(&scene, &near, 300 + i as u32), 18.0));
+            if i == 0 {
+                assert!(status.relocalized && status.keyframe.is_none());
+            }
+            if i == 11 {
+                assert_eq!(tracker.support_reference, Some(old));
+            }
             if i > 2 {
                 assert_ne!(status.state, TrackingState::Lost, "small view {i}: {status:?}");
             }
