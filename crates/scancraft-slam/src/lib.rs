@@ -4727,13 +4727,21 @@ mod tests {
             assert!(sliver.keyframe.is_none() && !sliver.relocalized, "{lost} lost frames: {sliver:?}");
             context(&mut tracker, 41 + lost, false);
             let closer = tracker.register_frame(&crop(&observe(&scene, &near, 100), 20.0));
-            assert_ne!(closer.state, TrackingState::Lost, "{lost} lost frames: {closer:?}");
+            assert!(closer.relocalized && tracker.has_unconfirmed() && closer.keyframe.is_none());
+            context(&mut tracker, 42 + lost, false);
+            let confirmed = tracker.register_frame(&crop(&observe(&scene, &near, 101), 20.0));
+            assert_ne!(confirmed.state, TrackingState::Lost, "{confirmed:?}");
+            assert!(confirmed.current_pose.translation.distance(near.translation) < 1.0);
         }
         let mut tracker = wide_pass_then_lost(LAPSED_LIMIT_FRAMES as u64);
         assert_eq!(tracker.minimum_support(None), MIN_ALIGN_SURFELS);
         context(&mut tracker, 400, false);
         let sliver = tracker.register_frame(&crop(&observe(&scene, &near, 101), 12.0));
-        assert_ne!(sliver.state, TrackingState::Lost, "a very long loss: {sliver:?}");
+        assert!(sliver.relocalized && tracker.has_unconfirmed() && sliver.keyframe.is_none());
+        context(&mut tracker, 401, false);
+        let confirmed = tracker.register_frame(&crop(&observe(&scene, &near, 102), 12.0));
+        assert_ne!(confirmed.state, TrackingState::Lost, "{confirmed:?}");
+        assert!(confirmed.current_pose.translation.distance(near.translation) < 1.0);
     }
 
     /// The control: the same far re-location with the whole view is a genuine re-lock, at any length
