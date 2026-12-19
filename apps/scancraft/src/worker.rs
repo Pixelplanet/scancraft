@@ -2680,6 +2680,7 @@ mod tests {
             let mut full_depth = full.process(&frame).and_then(|g| g.depth).map_or_else(Vec::new, |depth| {
                 depth.data.into_iter().filter(|&p| p > 0).map(|p| f32::from(p) * depth.scale_mm).collect()
             });
+            println!("device {} full_valid {}", frame.timestamp_ms, full_depth.len());
             println!("frame {} valid {} median {:?} mm near {:?} far {:?} full median {:?} mm diagnostic {:.2} ms",
                 frame.frame_index, samples.len(), median(&mut samples), near, far, median(&mut full_depth), ms);
             count += 1;
