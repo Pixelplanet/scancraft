@@ -7334,8 +7334,8 @@ mod tests {
             assert!(layout.card.contains_rect(layout.histogram), "{view_width}: inside the card");
             // Near the top, far at the bottom, both fully inside the strip (no clipping).
             let texts = shape_texts(&output);
-            assert!(texts.iter().any(|text| text == "\u{2191} 33%"), "{texts:?}");
-            assert!(texts.iter().any(|text| text == "\u{2193} 33%"), "{texts:?}");
+            assert_eq!(texts.iter().any(|text| text == "\u{2191} 33%"), layout.histogram.width() >= crate::distance_histogram::NARROW_WIDTH, "{texts:?}");
+            assert_eq!(texts.iter().any(|text| text == "\u{2193} 33%"), layout.histogram.width() >= crate::distance_histogram::NARROW_WIDTH, "{texts:?}");
             assert!(!texts.iter().any(|text| text == "Too near 33%"), "the words are in the tooltip, not in the bar");
             let tip = app.distance_histogram.as_ref().unwrap().tooltip();
             assert!(tip.contains("Nearer than 250 mm: 33%") && tip.contains("Excellent 290") && tip.contains("Farther than 500 mm: 33%"), "{tip}");
