@@ -66,15 +66,23 @@ const BROWSER_HARD_FLOOR_H: f32 = 120.0;
 /// Narrowest window (view width) that has the room for the side-by-side card as a fallback.
 const SIDE_FALLBACK_MIN_VIEW_W: f32 = 800.0;
 
-/// Width of the distance strip right of the camera image: the slim histogram on the Scan stage
-/// (52 pt in the stacked card), the plain gauge elsewhere.
+/// Preserve the camera's 220 x 176 pt floor before spending space on numeric labels.
+fn scan_strip(image_w: f32, full: f32) -> f32 {
+    if image_w < 280.0 { 14.0 } else { full }
+}
+
+#[test]
+fn narrow_camera_folds_the_scale() {
+    assert_eq!(scan_strip(INSET_MIN_W, 52.0), 14.0);
+    assert_eq!(focus_strip_w(900.0), 14.0);
+    assert_eq!(focus_strip_w(1200.0), 60.0);
+}
+
 pub(crate) fn distance_strip_w(app: &ScanCraftApp, side: bool) -> f32 {
     if app.stage != crate::model::Stage::Scan {
         GAUGE_W
-    } else if side {
-        crate::distance_histogram::WIDTH
     } else {
-        crate::distance_histogram::NARROW_WIDTH
+        scan_strip(app.inset_width, if side { crate::distance_histogram::WIDTH } else { crate::distance_histogram::NARROW_WIDTH })
     }
 }
 
@@ -1341,7 +1349,11 @@ pub(crate) fn inset_size_limits(app: &ScanCraftApp, view_w: f32, content_h: f32)
     let controls_h = if app.inset_controls_h > 0.0 { app.inset_controls_h } else { INSET_CONTROLS_H_GUESS };
     let budget_h = (content_h - LIST_FLOOR_H - kit::SHELL_GAP).max(0.0);
     let side = inset_layout_side(app, view_w, content_h);
-    let strip_w = distance_strip_w(app, side);
+    // Base fitting on the space available, independent of last frame's drag width.
+    let strip_w = if app.stage == crate::model::Stage::Scan {
+        let room = view_w * SIDE_MAX_SHARE - 4.0 - SIDE_GAP - SIDE_SETTINGS_W - 2.0 * kit::CARD_INSET;
+        if side && room < 280.0 + crate::distance_histogram::WIDTH { 14.0 } else { crate::distance_histogram::WIDTH }
+    } else { GAUGE_W };
     if side {
         // Image and distance strip at the left, the settings at the right: the card is as high as
         // the taller column. The image column is header + image + legend; the settings column is
@@ -1459,13 +1471,13 @@ pub(crate) fn focus_image_w(view_w: f32) -> f32 {
 
 /// The slim histogram's width in the Capture Focus card.
 pub(crate) fn focus_strip_w(view_w: f32) -> f32 {
-    if view_w >= 1200.0 {
+    scan_strip(focus_image_w(view_w), if view_w >= 1200.0 {
         crate::distance_histogram::FOCUS_WIDTH
     } else if view_w >= SIDE_BY_SIDE_MIN_VIEW_W {
         crate::distance_histogram::WIDTH
     } else {
         crate::distance_histogram::NARROW_WIDTH
-    }
+    })
 }
 
 /// The texture of a camera view, as the card shows it (the live AI mask over colour).
@@ -1530,21 +1542,22 @@ pub(crate) fn focus_geometry(app: &ScanCraftApp, view_w: f32, view_h: f32, conte
     let fixed = 2.0 * kit::CARD_INSET + INSET_HEADER_H + 4.0 + legend_h + controls_h + 2.0;
     let primary = primary_view(app);
     let natural_p = image_w / feed_aspect(app, primary);
-    let natural_p = natural_p.clamp(PRIMARY_MIN_RATIO * image_w, 0.8 * image_w);
+    let min_primary = (PRIMARY_MIN_RATIO * image_w).max(INSET_MIN_W * 0.8);
+    let natural_p = natural_p.clamp(min_primary, 0.8 * image_w);
     let second = secondary_view(app).filter(|v| view_h >= DUAL_FEED_MIN_VIEW_H && app.feed_size(*v).is_some());
     if let Some(v) = second {
         let natural_s = (image_w / feed_aspect(app, v)).clamp(0.4 * image_w, SECONDARY_MAX_RATIO * image_w);
         // The legend belongs under the IR picture: under a second IR feed it takes the place of
         // the 2 pt gap after it and the primary keeps a 4 pt gap of its own.
         let budget = avail - fixed - SECONDARY_HEADER_H - 4.0 - if legend_under_second(app, primary, Some(v)) { 2.0 } else { 0.0 };
-        let h_s = natural_s.min(budget - PRIMARY_MIN_RATIO * image_w).max(0.0);
+        let h_s = natural_s.min(budget - min_primary).max(0.0);
         if h_s >= 0.3 * image_w {
             let h_p = natural_p.min(budget - h_s);
-            return Some(FocusGeom { image_w, strip_w, primary_h: h_p.max(PRIMARY_MIN_RATIO * image_w), secondary: Some((v, h_s)) });
+            return Some(FocusGeom { image_w, strip_w, primary_h: h_p.max(min_primary), secondary: Some((v, h_s)) });
         }
     }
     let budget = avail - fixed;
-    Some(FocusGeom { image_w, strip_w, primary_h: natural_p.min(budget).max(PRIMARY_MIN_RATIO * image_w), secondary: None })
+    Some(FocusGeom { image_w, strip_w, primary_h: natural_p.min(budget).max(min_primary), secondary: None })
 }
 
 /// Whether the marker legend goes under the second feed: it sits under the IR picture, which is

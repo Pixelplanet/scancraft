@@ -112,20 +112,23 @@ pub(crate) fn show(ui: &mut Ui, rect: Rect, hist: &DistanceHistogram) -> Respons
     let painter = ui.painter_at(rect);
     let response = ui.interact(rect, ui.id().with("distance_histogram"), Sense::hover());
     let font = egui::FontId::proportional(10.0);
-    let chart = Rect::from_min_max(pos2(rect.left() + TICK_W, rect.top() + HEAD_H), pos2(rect.right() - 2.0, rect.bottom() - HEAD_H));
+    let compact = rect.width() < NARROW_WIDTH;
+    let chart = if compact { rect } else { Rect::from_min_max(pos2(rect.left() + TICK_W, rect.top() + HEAD_H), pos2(rect.right() - 2.0, rect.bottom() - HEAD_H)) };
     let min = hist.edges[0];
     let span = hist.edges[5] - min;
     let y = |mm| chart.top() + (mm - min) / span * chart.height();
     let colors = [t.warning, t.form_success, t.form_success, t.text_dim, t.warning];
     let peak = hist.bins.iter().copied().max().unwrap_or(0).max(1) as f32;
-    match hist.readouts() {
-        Some([near, far]) => {
-            for (text, count, at, align) in [(near, hist.near, rect.top() + HEAD_H * 0.5, Align2::CENTER_CENTER), (far, hist.far, rect.bottom() - HEAD_H * 0.5, Align2::CENTER_CENTER)] {
-                painter.text(pos2(chart.center().x, at), align, text, font.clone(), if count > 0 { t.warning } else { t.text_dim });
+    if !compact {
+        match hist.readouts() {
+            Some([near, far]) => {
+                for (text, count, at, align) in [(near, hist.near, rect.top() + HEAD_H * 0.5, Align2::CENTER_CENTER), (far, hist.far, rect.bottom() - HEAD_H * 0.5, Align2::CENTER_CENTER)] {
+                    painter.text(pos2(chart.center().x, at), align, text, font.clone(), if count > 0 { t.warning } else { t.text_dim });
+                }
             }
-        }
-        None => {
-            painter.text(pos2(chart.center().x, rect.top() + HEAD_H * 0.5), Align2::CENTER_CENTER, "mm", font.clone(), t.text_dim);
+            None => {
+                painter.text(pos2(chart.center().x, rect.top() + HEAD_H * 0.5), Align2::CENTER_CENTER, "mm", font.clone(), t.text_dim);
+            }
         }
     }
     for (band, edges) in hist.edges.windows(2).enumerate() {
@@ -142,6 +145,7 @@ pub(crate) fn show(ui: &mut Ui, rect: Rect, hist: &DistanceHistogram) -> Respons
         let width = chart.width() * count as f32 / peak;
         painter.rect_filled(Rect::from_min_size(pos2(chart.left(), top), egui::vec2(width, bin_h)), 0.0, t.text_dim.gamma_multiply(0.55));
     }
+    if compact { return response.on_hover_text(hist.tooltip()); }
     for &edge in &hist.edges {
         painter.text(pos2(chart.left() - 3.0, y(edge)), Align2::RIGHT_CENTER, format!("{edge:.0}"), font.clone(), t.text_dim);
     }
