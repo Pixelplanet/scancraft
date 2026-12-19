@@ -1924,8 +1924,12 @@ impl Tracker {
         }
         // Dense depth: only keyframes are fused. Pose-led (laser lines): every tracked frame is,
         // because each frame shows a new line on the surface; keyframes stay on their old gate.
-        let is_keyframe = !self.track_only && self.is_new_keyframe();
-        let stored = (!self.track_only && (is_keyframe || self.pose_led))
+        // A marginal re-lock can restore tracking while its small overlap
+        // is still unsafe to use as an anchor. Keep the model unchanged
+        // until a view reaches the support of the settled reference.
+        let hold = !self.pose_led && self.weak_origin.is_some() && result.inliers < reference_limit;
+        let is_keyframe = !self.track_only && !hold && self.is_new_keyframe();
+        let stored = (!self.track_only && !hold && (is_keyframe || self.pose_led))
             .then(|| self.store_frame(&oriented, &source, result.rmse_mm, conflict, depth.map(|(d, _)| d), is_keyframe));
         self.status(result.inliers, result.rmse_mm, conflict, stored.filter(|_| is_keyframe), false)
     }
