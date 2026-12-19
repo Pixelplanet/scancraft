@@ -124,6 +124,26 @@ struct Corr {
     world: Vec3,
 }
 
+// Require angular support in two directions. A single line of print can
+// cover a wide bounding box but leave rotation about that line ambiguous.
+fn spatial_support(points: &[Vec2]) -> bool {
+    if points.len() < 3 {
+        return false;
+    }
+    let count = points.len() as f32;
+    let centre = points.iter().copied().sum::<Vec2>() / count;
+    let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
+    for p in points {
+        let d = *p - centre;
+        xx += d.x * d.x;
+        xy += d.x * d.y;
+        yy += d.y * d.y;
+    }
+    // Smaller covariance eigenvalue, in normalized image coordinates.
+    let minor = (xx + yy - (xx - yy).hypot(2.0 * xy)) / (2.0 * count);
+    minor >= 0.02_f32.powi(2)
+}
+
 impl ColorTracker {
     pub fn new(config: ColorTrackerConfig) -> Self {
         Self { config, keyframes: VecDeque::new(), pending: None, pending_tracked: false, failures: 0, last_stats: ColorTrackStats::default() }
@@ -169,14 +189,23 @@ impl ColorTracker {
             ..Default::default()
         };
 
-        let mut corrs = Vec::new();
+        // A feature matched to the same landmark in three views still gives one
+        // observation. Prefer the lowest descriptor distance, newest view on ties.
+        let mut best: Vec<Option<(u32, Vec3)>> = vec![None; obs.features.len()];
         for kf in self.keyframes.iter().rev().take(self.config.match_keyframes) {
-            for (qi, ti, _) in match_features(&obs.features, &kf.features, self.config.max_hamming, self.config.ratio, |_, _| true) {
-                let k = camera.intrinsics;
-                let px = obs.pixels[qi];
-                let (x, y) = camera.undistort((px.x - k.cx) / k.fx, (px.y - k.cy) / k.fy);
-                corrs.push(Corr { norm: Vec2::new(x, y), sensor: obs.points[qi], world: kf.world[ti] });
+            for (qi, ti, d) in match_features(&obs.features, &kf.features, self.config.max_hamming, self.config.ratio, |_, _| true) {
+                if best[qi].is_none_or(|(old, _)| d < old) {
+                    best[qi] = Some((d, kf.world[ti]));
+                }
             }
+        }
+        let k = camera.intrinsics;
+        let mut corrs = Vec::new();
+        for (qi, hit) in best.into_iter().enumerate() {
+            let Some((_, world)) = hit else { continue };
+            let px = obs.pixels[qi];
+            let (x, y) = camera.undistort((px.x - k.cx) / k.fx, (px.y - k.cy) / k.fy);
+            corrs.push(Corr { norm: Vec2::new(x, y), sensor: obs.points[qi], world });
         }
         stats.matches = corrs.len();
         self.pending = Some(obs);
@@ -206,10 +235,19 @@ impl ColorTracker {
             }
             pose = refine_pnp(camera, pose, &inliers, gate * 0.5);
         }
-        let errors: Vec<f32> = corrs.iter().filter_map(|c| reprojection(camera, &pose, c)).map(|r| r.length()).filter(|&e| e < px_tol).collect();
-        stats.inliers = errors.len();
-        stats.rms_px = if errors.is_empty() { 0.0 } else { (errors.iter().map(|e| e * e).sum::<f32>() / errors.len() as f32).sqrt() * f };
-        let ok = stats.inliers >= self.config.min_inliers && stats.inliers as f32 >= self.config.min_inlier_ratio * corrs.len() as f32;
+        let mut locations = Vec::new();
+        let mut sum_sq = 0.0;
+        for c in corrs {
+            if let Some(r) = reprojection(camera, &pose, c).filter(|r| r.length() < px_tol) {
+                locations.push(c.norm);
+                sum_sq += r.length_squared();
+            }
+        }
+        stats.inliers = locations.len();
+        stats.rms_px = (sum_sq / stats.inliers.max(1) as f32).sqrt() * f;
+        let ok = stats.inliers >= self.config.min_inliers
+            && stats.inliers as f32 >= self.config.min_inlier_ratio * corrs.len() as f32
+            && spatial_support(&locations);
         ok.then_some(pose)
     }
 
@@ -443,6 +481,27 @@ mod tests {
         let err_r = est.rotation.angle_between(truth.rotation).to_degrees();
         assert!(err_t < 0.5 && err_r < 0.2, "error {err_t:.3} mm / {err_r:.3} deg, {s:?}");
         assert!(s.inliers > 100, "{s:?}");
+    }
+
+    #[test]
+    fn duplicated_references_do_not_multiply_support() {
+        let cam = camera();
+        let texture = crate::features::blob_texture(900, 700, 3);
+        let mut tracker = ColorTracker::default();
+        let pose = Transform::default();
+        let (image, depth) = render_plane(&pose, &texture, &cam);
+        tracker.estimate(&image, Some(&depth), &pose);
+        tracker.accept(&pose);
+        tracker.estimate(&image, Some(&depth), &pose).unwrap();
+        let first = tracker.last_stats;
+        for _ in 0..2 {
+            tracker.keyframes.push_back(tracker.keyframes[0].clone());
+        }
+        tracker.estimate(&image, Some(&depth), &pose).unwrap();
+        assert_eq!(tracker.last_stats.matches, first.matches);
+        assert_eq!(tracker.last_stats.inliers, first.inliers);
+        assert!(!spatial_support(&[Vec2::ZERO, Vec2::ONE, Vec2::splat(0.5)]));
+        assert!(spatial_support(&[Vec2::ZERO, Vec2::X, Vec2::Y]));
     }
 
     #[test]
