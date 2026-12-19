@@ -3,7 +3,7 @@ use crate::types::{
     ScannerCapabilities,
 };
 use async_trait::async_trait;
-use scancraft_core::{ImuSample, PreviewFrame, SensorFrame};
+use scancraft_core::{ImuSample, PreviewFrame};
 use tokio::sync::{broadcast, mpsc};
 
 /// Top-level factory and discovery interface for a scanner family
@@ -51,7 +51,7 @@ pub trait ScannerDevice: Send + Sync {
     async fn stop_preview(&mut self) -> Result<(), DriverError>;
 
     /// Start full scanning capture session with projector / lasers enabled
-    async fn start_scan(&mut self, config: &ScanConfig) -> Result<mpsc::Receiver<SensorFrame>, DriverError>;
+    async fn start_scan(&mut self, config: &ScanConfig) -> Result<crate::ScanFrames, DriverError>;
 
     /// Pause active scanning
     async fn pause_scan(&mut self) -> Result<(), DriverError>;

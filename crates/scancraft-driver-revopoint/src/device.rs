@@ -886,7 +886,7 @@ impl ScannerDevice for RevopointDevice {
         Ok(())
     }
 
-    async fn start_scan(&mut self, config: &ScanConfig) -> Result<mpsc::Receiver<SensorFrame>, DriverError> {
+    async fn start_scan(&mut self, config: &ScanConfig) -> Result<scancraft_driver::ScanFrames, DriverError> {
         // The capability table decides (over USB `pop4_modes_usb`, which the USB transport's
         // stream check follows too); `SCANCRAFT_EXPERIMENTAL_MODES` starts modes marked
         // NotImplemented.
@@ -955,26 +955,17 @@ impl ScannerDevice for RevopointDevice {
             None => (open_recording_named(""), wants_color.then(|| open_recording_named("_rgb")).flatten()),
         };
         self.recording_files = main_rec.iter().chain(rgb_rec.iter()).map(|r| r.path().to_path_buf()).collect();
-        let (tx, rx) = mpsc::channel(4);
+        let (send, rx) = scancraft_driver::latest_frames(Arc::clone(&self.frame_drops));
         let mut imu_rx = self.imu_tx.subscribe();
         self.stream_light = config.light;
         self.stream_tracking = Some(config.tracking);
         self.laser_exposure = mode.laser_exposure();
-        let drops = Arc::clone(&self.frame_drops);
         self.start_stream(mode, config.light, setup_fill, main_rec, move |mut frame| {
             frame.imu = frame.imu.or_else(|| latest(&mut imu_rx));
             if let Some(sync) = &frame_sync {
                 frame.color = sync.take_match(frame.timestamp_ms, Duration::from_millis(120));
             }
-            match tx.try_send(frame) {
-                Ok(()) => true,
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    // The app's queue was full: this frame is lost, not merely skipped.
-                    drops.count_unsent();
-                    true
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => false,
-            }
+            send(frame)
         })
         .await?;
         if let Some(sync) = color_sync {

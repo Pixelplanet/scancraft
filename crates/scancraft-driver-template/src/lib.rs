@@ -286,7 +286,7 @@ impl ScannerDevice for TemplateDevice {
     /// Phase 3: set up the scan on the device (send the vendor's start sequence for this mode),
     /// start streaming and return the receiver. Refuse modes the capabilities do not declare
     /// available: the app checks `can_scan` before calling, but the driver must not trust that.
-    async fn start_scan(&mut self, config: &ScanConfig) -> Result<mpsc::Receiver<SensorFrame>, DriverError> {
+    async fn start_scan(&mut self, config: &ScanConfig) -> Result<scancraft_driver::ScanFrames, DriverError> {
         if !self.capabilities.modes.can_scan(config.light, config.tracking, config.object) {
             return Err(DriverError::InvalidParameter(format!(
                 "{} + {} + {} is not available on this device",
@@ -351,7 +351,7 @@ impl ScannerDevice for TemplateDevice {
             }
             // Dropping `recorder` lets its writer thread flush the queue in the background.
         });
-        Ok(receiver)
+        Ok(receiver.into())
     }
 
     /// Phase 3: the device stops sending. The streaming task notices the flag within one frame

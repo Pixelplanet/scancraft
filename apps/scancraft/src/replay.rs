@@ -82,7 +82,7 @@ impl ScannerDevice for ReplayDevice {
         Ok(())
     }
 
-    async fn start_scan(&mut self, _config: &ScanConfig) -> Result<mpsc::Receiver<SensorFrame>, DriverError> {
+    async fn start_scan(&mut self, _config: &ScanConfig) -> Result<scancraft_driver::ScanFrames, DriverError> {
         let data = std::fs::read(&self.recording)?;
         let mut stream = MarkerStream::new(ObjectType::General, self.calibration.clone())?;
         let (tx, rx) = mpsc::channel(8);
@@ -115,7 +115,7 @@ impl ScannerDevice for ReplayDevice {
             }
             log::info!("replay finished after {index} frames");
         });
-        Ok(rx)
+        Ok(rx.into())
     }
 
     async fn pause_scan(&mut self) -> Result<(), DriverError> {

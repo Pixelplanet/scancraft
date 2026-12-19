@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use eframe::egui::ColorImage;
-use scancraft_core::{BoundingBox, Mesh, Point3D, PointCloud, SensorFrame};
+use scancraft_core::{BoundingBox, Mesh, Point3D, PointCloud};
 use scancraft_driver::{DeviceInfo, DiscoveredDevice, ScanConfig, ScannerCapabilities, ScannerDevice};
 use scancraft_mesh::MeshAnalysis;
 use scancraft_render::{GpuMesh, GpuPoint};
@@ -663,7 +663,7 @@ pub enum DeviceEvent {
     ConnectFailed(String),
     PreviewStarted(mpsc::Receiver<scancraft_core::PreviewFrame>),
     PreviewFailed(String),
-    ScanStarted(mpsc::Receiver<SensorFrame>, ScanConfig, Box<CaptureStart>),
+    ScanStarted(scancraft_driver::ScanFrames, ScanConfig, Box<CaptureStart>),
     ScanFailed(String),
     ScanStopped,
     /// The pass's scan worker of capture session `segment` has ended (after logging every frame

@@ -446,7 +446,7 @@ impl FrameFeed {
     /// the pool for that frame left the other workers idle until it was back, and the frames that
     /// arrived meanwhile were submitted late, in a batch, or dropped). A frame is dropped for a
     /// newer one only when the pool's window is full, i.e. the workers cannot keep up.
-    async fn next(&mut self, frames: &mut mpsc::Receiver<SensorFrame>, capture: Option<&(crate::capture::SharedCapture, usize)>) -> Option<FeedFrame> {
+    async fn next(&mut self, frames: &mut scancraft_driver::ScanFrames, capture: Option<&(crate::capture::SharedCapture, usize)>) -> Option<FeedFrame> {
         if self.pool.is_none() {
             // Sequential: always work on the newest frame.
             let mut frame = match self.stash.take() {
@@ -574,7 +574,7 @@ fn frame_pool(pipeline: &scancraft_pipeline::PassPipeline, ready: &Arc<tokio::sy
 
 #[cfg_attr(not(test), allow(dead_code))] // the app starts passes with scan_worker_in; tests and benches use this
 pub async fn scan_worker(
-    frames: mpsc::Receiver<SensorFrame>,
+    frames: impl Into<scancraft_driver::ScanFrames>,
     ui: mpsc::Sender<ScanUpdate>,
     config: WorkerConfig,
     scan_config: scancraft_driver::ScanConfig,
@@ -592,7 +592,7 @@ pub async fn scan_worker(
 /// reports the basis it settled on in [`ScanUpdate::track_basis`], to be kept with the pass.
 #[allow(clippy::too_many_arguments)]
 pub async fn scan_worker_in(
-    mut frames: mpsc::Receiver<SensorFrame>,
+    frames: impl Into<scancraft_driver::ScanFrames>,
     ui: mpsc::Sender<ScanUpdate>,
     config: WorkerConfig,
     scan_config: scancraft_driver::ScanConfig,
@@ -603,6 +603,7 @@ pub async fn scan_worker_in(
     model_basis: Option<TrackBasis>,
     markers: MarkerPlan,
 ) -> WorkerEndReason {
+    let mut frames = frames.into();
     // The scan mode decides how frames become geometry and poses (docs/architecture/scan-sessions.md).
     // A marker map capture (Global Marker step 1) only follows the markers: no surface.
     let map_capture = markers.step == scancraft_pipeline::GlobalMarkerStep::CaptureMap && scan_config.tracking == scancraft_driver::TrackingMode::GlobalMarker;
@@ -1560,7 +1561,7 @@ mod tests {
         }
     }
 
-    fn feed_frames(n: u64) -> mpsc::Receiver<SensorFrame> {
+    fn feed_frames(n: u64) -> scancraft_driver::ScanFrames {
         let (tx, rx) = mpsc::channel(32);
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
@@ -1569,7 +1570,59 @@ mod tests {
             }
         });
         drop(tx);
-        rx
+        rx.into()
+    }
+
+    #[test]
+    #[ignore = "set SCANCRAFT_HISTOGRAM_PASS to an offline Hybrid pass"]
+    fn recorded_frame_age_after_search() {
+        use scancraft_driver_revopoint::offline;
+        use std::time::{Duration, Instant};
+        let pass = std::path::PathBuf::from(std::env::var_os("SCANCRAFT_HISTOGRAM_PASS").unwrap());
+        let files = scancraft_io::capture::read_calibration(&pass.join("calibration"), &["camparam.yaml".into()]);
+        let calibration = Arc::new(offline::calibration_from_files(&files).unwrap());
+        let path = pass.join("raw.bin");
+        let raw = scancraft_driver::recording::open_span(&path, 0, std::fs::metadata(&path).unwrap().len()).unwrap();
+        let config = scancraft_driver::ScanConfig {
+            light: scancraft_driver::LightSource::HybridHd,
+            tracking: scancraft_driver::TrackingMode::Feature,
+            ..Default::default()
+        };
+        let mut clip = Vec::<SensorFrame>::new();
+        offline::decode_recording(&config, calibration, raw, None::<std::io::Empty>, |frame| {
+            let time = frame.timestamp_ms;
+            clip.push(frame);
+            time < clip[0].timestamp_ms + 2000
+        }).unwrap();
+        let base = clip[0].timestamp_ms;
+        assert!(clip.last().unwrap().timestamp_ms >= base + 2000);
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        for delay in [750, 1450, 1900] {
+            let drops = Arc::new(scancraft_driver::FrameDropCounters::default());
+            let (send, mut latest) = scancraft_driver::latest_frames(drops.clone());
+            let (old, fifo) = mpsc::channel(4);
+            let mut buffered = scancraft_driver::ScanFrames::from(fifo);
+            let mut feed = FrameFeed::new(None, None);
+            let mut baseline = FrameFeed::new(None, None);
+            let start = Instant::now();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    for f in &clip {
+                        let due = Duration::from_millis(f.timestamp_ms - base);
+                        std::thread::sleep(due.saturating_sub(start.elapsed()));
+                        let _ = old.try_send(f.clone());
+                        assert!(send(f.clone()));
+                    }
+                });
+                std::thread::sleep(Duration::from_millis(delay));
+                let now = start.elapsed().as_millis() as u64;
+                let fresh = rt.block_on(feed.next(&mut latest, None)).unwrap().frame.timestamp_ms - base;
+                let stale = rt.block_on(baseline.next(&mut buffered, None)).unwrap().frame.timestamp_ms - base;
+                println!("delay {delay} age {} -> {} ms, {} evictions", now.saturating_sub(stale), now.saturating_sub(fresh), drops.snapshot().device_unsent);
+                assert!(fresh > stale && drops.snapshot().device_unsent > 0);
+                assert!(now.saturating_sub(fresh) < 150);
+            });
+        }
     }
 
     #[test]
@@ -1605,7 +1658,8 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         // One worker, window one: frame 0 is in flight, frames 1-4 find the window full.
         let (mut feed, starts, capture) = slow_feed(80, 1, 1);
-        let (tx, mut frames) = mpsc::channel(16);
+        let (tx, frames) = mpsc::channel(16);
+        let mut frames = scancraft_driver::ScanFrames::from(frames);
         tx.try_send(SensorFrame::new(0, 0)).unwrap();
         let first = rt.block_on(async {
             // Frame 0 goes to the worker; frames 1-4 arrive while it is busy.
@@ -1700,7 +1754,7 @@ mod tests {
     }
 
     /// Sends `n` frames, one every `every_ms`, then ends the stream.
-    fn send_paced(rt: &tokio::runtime::Runtime, n: u64, every_ms: u64) -> mpsc::Receiver<SensorFrame> {
+    fn send_paced(rt: &tokio::runtime::Runtime, n: u64, every_ms: u64) -> scancraft_driver::ScanFrames {
         let (tx, rx) = mpsc::channel(64);
         rt.spawn(async move {
             for i in 0..n {
@@ -1710,12 +1764,12 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(every_ms)).await;
             }
         });
-        rx
+        rx.into()
     }
 
     /// Takes frames from the feed until the stream ends: the frame indices in order, the sum of
     /// `received`, and the capture record's counts.
-    fn drain_feed(rt: &tokio::runtime::Runtime, feed: &mut FrameFeed, frames: &mut mpsc::Receiver<SensorFrame>, capture: &(crate::capture::SharedCapture, usize)) -> (Vec<u64>, u64, (u64, u64)) {
+    fn drain_feed(rt: &tokio::runtime::Runtime, feed: &mut FrameFeed, frames: &mut scancraft_driver::ScanFrames, capture: &(crate::capture::SharedCapture, usize)) -> (Vec<u64>, u64, (u64, u64)) {
         let (mut seen, mut received) = (Vec::new(), 0);
         while let Some(f) = rt.block_on(feed.next(frames, Some(capture))) {
             received += f.received;
@@ -1781,7 +1835,8 @@ mod tests {
     fn frames_in_flight_when_the_device_ends_are_all_returned() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (mut feed, _, capture) = slow_feed(60, 3, 6);
-        let (tx, mut frames) = mpsc::channel(8);
+        let (tx, frames) = mpsc::channel(8);
+        let mut frames = scancraft_driver::ScanFrames::from(frames);
         for i in 0..5 {
             tx.try_send(SensorFrame::new(i, i)).unwrap();
         }

@@ -1555,7 +1555,7 @@ impl ScannerDevice for MockDevice {
         Ok(())
     }
 
-    async fn start_scan(&mut self, config: &ScanConfig) -> Result<mpsc::Receiver<SensorFrame>, DriverError> {
+    async fn start_scan(&mut self, config: &ScanConfig) -> Result<crate::ScanFrames, DriverError> {
         // Capabilities are a promise (conformance check "declared_modes"): a mode that is not
         // declared available must fail here instead of sending frames the app cannot interpret.
         let modes = &self.capabilities.modes;
@@ -1665,7 +1665,7 @@ impl ScannerDevice for MockDevice {
         });
 
         self.progress.report(crate::events::StartStage::Ready);
-        Ok(rx)
+        Ok(rx.into())
     }
 
     async fn pause_scan(&mut self) -> Result<(), DriverError> {

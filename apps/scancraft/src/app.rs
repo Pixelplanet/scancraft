@@ -6526,7 +6526,7 @@ mod tests {
         async fn stop_preview(&mut self) -> Result<(), scancraft_driver::DriverError> {
             self.inner.stop_preview().await
         }
-        async fn start_scan(&mut self, c: &ScanConfig) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::SensorFrame>, scancraft_driver::DriverError> {
+        async fn start_scan(&mut self, c: &ScanConfig) -> Result<scancraft_driver::ScanFrames, scancraft_driver::DriverError> {
             self.inner.start_scan(c).await
         }
         async fn pause_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
@@ -6572,7 +6572,7 @@ mod tests {
         async fn stop_preview(&mut self) -> Result<(), scancraft_driver::DriverError> {
             self.inner.stop_preview().await
         }
-        async fn start_scan(&mut self, c: &ScanConfig) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::SensorFrame>, scancraft_driver::DriverError> {
+        async fn start_scan(&mut self, c: &ScanConfig) -> Result<scancraft_driver::ScanFrames, scancraft_driver::DriverError> {
             self.inner.start_scan(c).await
         }
         async fn pause_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
@@ -13962,7 +13962,7 @@ mod tests {
         async fn stop_preview(&mut self) -> Result<(), scancraft_driver::DriverError> {
             Ok(())
         }
-        async fn start_scan(&mut self, _: &ScanConfig) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::SensorFrame>, scancraft_driver::DriverError> {
+        async fn start_scan(&mut self, _: &ScanConfig) -> Result<scancraft_driver::ScanFrames, scancraft_driver::DriverError> {
             unimplemented!()
         }
         async fn pause_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
@@ -15972,7 +15972,7 @@ mod tests {
             self.inner.stop_preview().await?;
             self.inner.stop_scan().await
         }
-        async fn start_scan(&mut self, config: &ScanConfig) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::SensorFrame>, scancraft_driver::DriverError> {
+        async fn start_scan(&mut self, config: &ScanConfig) -> Result<scancraft_driver::ScanFrames, scancraft_driver::DriverError> {
             self.inner.start_scan(config).await
         }
         async fn pause_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
@@ -16020,7 +16020,7 @@ mod tests {
             self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.inner.stop_preview().await
         }
-        async fn start_scan(&mut self, c: &ScanConfig) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::SensorFrame>, scancraft_driver::DriverError> {
+        async fn start_scan(&mut self, c: &ScanConfig) -> Result<scancraft_driver::ScanFrames, scancraft_driver::DriverError> {
             self.inner.start_scan(c).await
         }
         async fn pause_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
