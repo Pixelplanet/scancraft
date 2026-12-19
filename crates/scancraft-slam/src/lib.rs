@@ -523,6 +523,10 @@ pub fn quick_step_limits(dt_ms: u64) -> Option<(f32, f32)> {
     Some((MAX_QUICK_STEP_MM * scale, MAX_QUICK_STEP_DEG * scale))
 }
 
+fn decisive_recovery(support: usize, floor: usize, competitor: usize) -> bool {
+    2 * support >= 3 * floor.max(competitor).max(1)
+}
+
 /// A large change in sensor origin or orientation between two poses.
 pub fn large_pose_step(previous: &Transform, next: &Transform) -> bool {
     previous.translation.distance(next.translation) > MAX_QUICK_STEP_MM
@@ -1768,6 +1772,22 @@ impl Tracker {
             let (inliers, rmse, conflict) = best.map_or((0, f32::INFINITY, 0.0), |(r, c)| (r.inliers, r.rmse_mm, c));
             return self.reject_registration(inliers, rmse, conflict);
         };
+
+        // The fit seeded by a tentative pose can reproduce the same false minimum.
+        // Challenge it from the saved pre-loss pose, even without colour or an IMU.
+        if let Some((before, _)) = self.unconfirmed {
+            let near = align(&source, &target, before, &self.config.gates_mm, iterations);
+            let near_conflict = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&near.pose, d, k));
+            let credible = near.rmse_mm <= self.config.max_rmse_mm && near_conflict <= relock_conflict
+                && near.inlier_ratio >= relock_ratio && self.imu_consistent(&near.pose);
+            let agrees = credible && near.inliers >= self.registration_limit && self.confirms(&near.pose, &result.pose);
+            // Without agreement, require at least 50% more support than the best
+            // competing fit AND the frame floor. Never let a weak near tie win.
+            let competitor = independent_best.max(if credible { near.inliers } else { 0 });
+            if !agrees && !decisive_recovery(result.inliers, self.registration_limit, competitor) {
+                return self.reject_registration(result.inliers, result.rmse_mm, conflict);
+            }
+        }
 
         if relocalized || confirming || self.lost_frames != 0 {
             let path = if relocalized { "relocation" } else if confirming { "confirmation" } else { "direct" };
@@ -3069,6 +3089,13 @@ mod tests {
     /// M2 (slam side): a re-location leaves the tracker unconfirmed (pose taken, nothing
     /// fused, lost count not reset) until the next frame confirms it; the pipeline reads
     /// exactly that state to crop the confirming frame at the re-located pose.
+    #[test]
+    fn confirmation_needs_more_than_its_own_marginal_fit() {
+        assert!(!decisive_recovery(948, 937, 0));
+        assert!(!decisive_recovery(1100, 300, 1000));
+        assert!(decisive_recovery(1500, 300, 1000));
+    }
+
     #[test]
     fn a_relocation_is_exposed_as_unconfirmed_until_confirmed() {
         let scene = scene();
