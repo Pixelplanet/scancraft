@@ -615,6 +615,7 @@ pub struct Tracker {
     /// The pending re-location was taken on the strength of the colour estimate alone (read only
     /// while `unconfirmed` is set): its confirmation then needs separate evidence too.
     unconfirmed_by_colour: bool,
+    tentative_ms: Option<u64>,
     tentative_keyframe: Option<u64>,
     /// Pose hint for the frame being registered (set by `register_with`).
     hint: Option<PoseHint>,
@@ -712,6 +713,7 @@ impl Tracker {
             next_keyframe_id: 0,
             unconfirmed: None,
             unconfirmed_by_colour: false,
+            tentative_ms: None,
             tentative_keyframe: None,
             hint: None,
             seed: None,
@@ -1663,7 +1665,7 @@ impl Tracker {
             let large_lost_step = self.state == TrackingState::Lost && self.last_accepted.is_some_and(|(_, p)| large_pose_step(&p, &r.pose));
             let colour_ok = self.colour_consistent(&r.pose);
             let motion_ok = if confirming {
-                self.confirms(&r.pose, &self.current_pose) && colour_ok
+                self.follows_tentative(&r.pose) && colour_ok
             } else {
                 !quick_jump && !large_lost_step && !stale_return && (!returning || colour_ok)
             };
@@ -1769,7 +1771,7 @@ impl Tracker {
                         if self.colour_consistent(&r.pose) {
                             colour_candidates.push((r, c, !confirming_colour, start));
                         }
-                    } else if geo_ok && confirming_colour && self.colour_consistent(&r.pose) && self.confirms(&r.pose, &self.current_pose) {
+                    } else if geo_ok && confirming_colour && self.colour_consistent(&r.pose) && self.follows_tentative(&r.pose) {
                         // A start from a stored keyframe, independent of the colour pose, lands
                         // where the colour re-location is: that confirms it.
                         accepted = Some((r, c, false, start));
@@ -1888,6 +1890,7 @@ impl Tracker {
         if relocalized {
             // Take the pose, but fuse nothing until the next frame confirms it.
             self.unconfirmed = Some((self.current_pose, self.imu_at_pose));
+            self.tentative_ms = self.frame_time_ms;
             self.tentative_keyframe = seed_id;
             self.unconfirmed_by_colour = accepted_by_colour;
             self.current_pose = result.pose;
@@ -2118,6 +2121,17 @@ impl Tracker {
             return true;
         }
         false
+    }
+
+    // Only the two successive observations have a time interval. Never
+    // expand the same-frame colour gate or the independent fit tolerance.
+    fn follows_tentative(&self, pose: &Transform) -> bool {
+        let dt = self.frame_time_ms.zip(self.tentative_ms)
+            .map_or(0, |(now, then)| now.saturating_sub(then));
+        let scale = (dt as f32 / 100.0).clamp(1.0, 2.0);
+        let step = compose(pose, &self.current_pose.inverse());
+        step.translation.length() <= scale * self.config.slow_translation_mm
+            && step.rotation.angle_between(Quat::IDENTITY) <= scale * self.config.slow_rotation_rad
     }
 
     fn confirms(&self, pose: &Transform, candidate: &Transform) -> bool {
@@ -4917,4 +4931,17 @@ fn accumulating_motion_after_a_weak_return_needs_clean_visibility() {
     assert!(t.slide_risk(&Transform::default(), 0.0));
     t.frame_time_ms = Some(900);
     assert!(!t.slide_risk(&Transform::default(), 0.0));
+}
+
+#[test]
+fn confirmation_scales_only_with_time_since_the_candidate() {
+    let mut t = Tracker::new();
+    let pose = Transform::from_translation(Vec3::X * (1.5 * t.config.slow_translation_mm));
+    t.tentative_ms = Some(2000);
+    for dt in [0, 47, 94, 100, 189, 5000] {
+        t.frame_time_ms = Some(2000 + dt);
+        assert_eq!(t.follows_tentative(&pose), dt >= 150);
+        assert!(!t.confirms(&pose, &t.current_pose));
+        assert!(!t.follows_tentative(&Transform::from_translation(pose.translation * 2.0)));
+    }
 }
