@@ -509,6 +509,17 @@ const LAPSED_LIMIT_FRAMES: usize = 150;
 const LAPSED_LIMIT_MS: u64 = 10_000;
 /// A pose that only RGB features support must have this many times the support limit.
 const COLOUR_ALONE_FACTOR: usize = 2;
+
+fn strong_return(inliers: usize, ratio: f32, reference: usize) -> bool {
+    inliers >= reference.saturating_mul(2) && ratio >= 0.75
+}
+
+#[test]
+fn distant_return_needs_both_model_and_frame_support() {
+    assert!(!strong_return(1500, 0.95, 900));
+    assert!(!strong_return(2000, 0.7, 900));
+    assert!(strong_return(1800, 0.8, 900));
+}
 /// Share (percent) of the last settled support a re-location far from the last accepted pose needs.
 const SUPPORT_REFERENCE_SHARE: usize = 35;
 
@@ -1787,24 +1798,37 @@ impl Tracker {
             let near_conflict = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&near.pose, d, k));
             let credible = near.rmse_mm <= self.config.max_rmse_mm && near_conflict <= relock_conflict
                 && near.inlier_ratio >= relock_ratio && self.imu_consistent(&near.pose);
-            let agrees = credible && near.inliers >= self.registration_limit && self.confirms(&near.pose, &result.pose);
+            let agrees = credible && near.inliers >= self.registration_limit && self.same_fit(&near.pose, &result.pose);
             // Without agreement, require at least 50% more support than the best
             // competing fit AND the frame floor. Never let a weak near tie win.
             let competitor = independent_best.max(if credible { near.inliers } else { 0 });
             let far = large_pose_step(&before, &result.pose);
             let floor = if far { reference_limit.max(self.registration_limit) } else { self.registration_limit };
+            // After a long gap, multiple stored starts can land on the same
+            // repeated surface. Require a clear majority of the old model's
+            // usual support and of this frame before accepting that jump.
+            if far && !agrees && !strong_return(result.inliers, result.inlier_ratio, reference_limit) {
+                return self.reject_registration(result.inliers, result.rmse_mm, conflict);
+            }
             let margin = decisive_recovery(result.inliers, floor, competitor);
             if !agrees && !margin {
                 // A close return can look quite different after occlusion. Require
                 // agreement from another stored view, never the seed used to relock.
-                let supported = result.inliers >= floor && self.relocalization_guesses(&source).into_iter().any(|(guess, imu, id)| {
+                // For short displacements also try recent absolute camera poses:
+                // centroid shifts bias the ordinary guesses when most of the
+                // image disappears during an occlusion.
+                let recent = self.keyframes.iter().rev()
+                    .filter(|k| !far && !k.discarded && k.keyframe)
+                    .take(self.config.relocalize_candidates)
+                    .map(|k| (k.pose, false, k.id));
+                let supported = result.inliers >= floor && recent.chain(self.relocalization_guesses(&source)).any(|(guess, imu, id)| {
                     if Some(id) == self.tentative_keyframe {
                         return false;
                     }
                     let fit = align(&source, &target, guess, &self.config.gates_mm, iterations);
                     fit.inliers >= floor && fit.inlier_ratio >= relock_ratio && fit.rmse_mm <= self.config.max_rmse_mm
                         && (!imu || fit.pose.rotation.angle_between(guess.rotation) <= self.config.relocalize_max_rotation_error_rad)
-                        && self.confirms(&fit.pose, &result.pose) && self.colour_consistent(&fit.pose)
+                        && self.same_fit(&fit.pose, &result.pose) && self.colour_consistent(&fit.pose)
                         && depth.is_none_or(|(d, k)| self.visibility_conflict(&fit.pose, d, k) <= relock_conflict)
                 });
                 if !supported {
@@ -2021,6 +2045,13 @@ impl Tracker {
 
     /// Whether a located pose agrees with the one the frame before was located at (within one
     /// frame's motion at the speed that still counts as tracked).
+    // Same-frame starts must agree at the camera centre. Comparing the
+    // composed transform here would depend on the choice of world origin.
+    fn same_fit(&self, a: &Transform, b: &Transform) -> bool {
+        a.translation.distance(b.translation) <= self.config.slow_translation_mm
+            && a.rotation.angle_between(b.rotation) <= self.config.slow_rotation_rad
+    }
+
     fn confirms(&self, pose: &Transform, candidate: &Transform) -> bool {
         let step = compose(pose, &candidate.inverse());
         step.translation.length() <= self.config.slow_translation_mm && step.rotation.angle_between(Quat::IDENTITY) <= self.config.slow_rotation_rad
