@@ -1361,6 +1361,11 @@ pub(crate) fn inset_size_limits(app: &ScanCraftApp, view_w: f32, content_h: f32)
         let room_w = view_w * SIDE_MAX_SHARE - strip_w - 4.0 - SIDE_GAP - SIDE_SETTINGS_W - 2.0 * kit::CARD_INSET;
         let fixed_h = INSET_HEADER_H + 2.0 + 4.0 + MARKER_LEGEND_H + 2.0 * kit::CARD_INSET;
         let fit = ((budget_h - fixed_h) / 0.8).min(room_w).min(INSET_MAX_W);
+        // The extra space won by folding labels must not let idle grow
+        // past the capture column or hide the labels on alternating frames.
+        let fit = if app.stage == crate::model::Stage::Scan && strip_w < crate::distance_histogram::NARROW_WIDTH {
+            fit.min(focus_image_w(view_w))
+        } else { fit };
         return fit.max(INSET_MIN_W);
     }
     let room_w = view_w - 4.0 * kit::SHELL_GAP - strip_w - 4.0 - 4.0 * kit::CARD_INSET;
