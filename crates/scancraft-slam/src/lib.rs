@@ -1831,7 +1831,24 @@ impl Tracker {
                     .filter(|k| !far && !k.discarded && k.keyframe)
                     .take(self.config.relocalize_candidates)
                     .map(|k| (k.pose, false, k.id));
-                let supported = result.inliers >= floor && recent.chain(self.relocalization_guesses(&source)).any(|(guess, imu, id)| {
+                // Ordinary retrieval deliberately skips adjacent views. For a
+                // short return, challenge it from the skipped views too, centring
+                // each start on its own observed patch rather than the tentative pose.
+                let centroid = source.iter().map(|(p, _)| *p).sum::<Vec3>() / source.len() as f32;
+                let adjacent = self.keyframes.iter().rev()
+                    .filter(|k| !far && !k.discarded && k.keyframe)
+                    .filter(|k| self.tentative_keyframe.is_some_and(|id| id.abs_diff(k.id) <= 4))
+                    .map(|k| {
+                        let translation = k.pose.transform_point3(k.centroid) - k.pose.rotation * centroid;
+                        (Transform { translation, ..k.pose }, false, k.id)
+                    });
+                let orbit = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z]
+                    .into_iter().take(if far { 0 } else { 6 }).map(|axis| {
+                        let rotation = before.rotation * Quat::from_axis_angle(axis, self.config.slow_rotation_rad);
+                        let translation = before.transform_point3(centroid) - rotation * centroid;
+                        (Transform { rotation, translation, scale: Vec3::ONE }, false, u64::MAX)
+                    });
+                let supported = result.inliers >= floor && recent.chain(adjacent).chain(orbit).chain(self.relocalization_guesses(&source)).any(|(guess, imu, id)| {
                     if Some(id) == self.tentative_keyframe {
                         return false;
                     }
