@@ -667,6 +667,10 @@ pub struct Tracker {
     fusion_frame: Option<u64>,
     report_fusion_frames: bool,
     last_accepted: Option<(u64, Transform)>,
+    // While rebuilding the support history after a marginal re-lock, a series
+    // of individually plausible steps can walk off the observed surface.
+    weak_origin: Option<Transform>,
+    slide_hold_ms: Option<u64>,
     colour_pose: bool,
     confirmed_relocation: bool,
     recovery_log: Option<String>,
@@ -729,6 +733,8 @@ impl Tracker {
             fusion_frame: None,
             report_fusion_frames: false,
             last_accepted: None,
+            weak_origin: None,
+            slide_hold_ms: None,
             colour_pose: false,
             confirmed_relocation: false,
             recovery_log: None,
@@ -880,6 +886,8 @@ impl Tracker {
         // A device clock that went back (a new session, a reconnect) makes the last accepted pose
         // and the lost-since time meaningless.
         if self.last_accepted.is_some_and(|(ms, _)| device_ms < ms) {
+            self.weak_origin = None;
+            self.slide_hold_ms = None;
             self.last_accepted = None;
         }
         self.frame_time_ms = Some(device_ms);
@@ -912,6 +920,8 @@ impl Tracker {
     /// support re-location: the registered domain changed (a new session, a seed, a rebuild, the
     /// mask basis), so what the earlier frames gave says nothing about this view.
     fn clear_support(&mut self) {
+        self.weak_origin = None;
+        self.slide_hold_ms = None;
         self.support_history.clear();
         self.support_reference = None;
     }
@@ -1837,6 +1847,9 @@ impl Tracker {
             }
         }
 
+        if !self.pose_led && depth.is_some() && self.slide_risk(&result.pose, conflict) {
+            return self.reject_registration(result.inliers, result.rmse_mm, conflict);
+        }
         if relocalized || confirming || self.lost_frames != 0 {
             let path = if relocalized { "relocation" } else if confirming { "confirmation" } else { "direct" };
             let step = match self.last_accepted.zip(self.frame_time_ms) {
@@ -1885,7 +1898,13 @@ impl Tracker {
         } else {
             TrackingState::Tracking
         };
+        if confirming {
+            self.weak_origin = (result.inliers < reference_limit).then_some(result.pose);
+        }
         self.record_acceptance(Some(result.inliers));
+        if self.support_history.len() >= SUPPORT_HISTORY {
+            self.weak_origin = None;
+        }
         // Dense depth: only keyframes are fused. Pose-led (laser lines): every tracked frame is,
         // because each frame shows a new line on the surface; keyframes stay on their old gate.
         let is_keyframe = !self.track_only && self.is_new_keyframe();
@@ -2050,6 +2069,34 @@ impl Tracker {
     fn same_fit(&self, a: &Transform, b: &Transform) -> bool {
         a.translation.distance(b.translation) <= self.config.slow_translation_mm
             && a.rotation.angle_between(b.rotation) <= self.config.slow_rotation_rad
+    }
+
+    // A weak re-lock is not a settled reference. Watch the whole excursion
+    // for a rising visibility conflict, even if each step stayed under Slow.
+    // After a refusal, don't immediately seed another return in the same run.
+    fn slide_risk(&mut self, pose: &Transform, conflict: f32) -> bool {
+        let Some(now) = self.frame_time_ms else { return false };
+        if let Some(start) = self.slide_hold_ms {
+            if now >= start && now - start < 500 {
+                return true;
+            }
+            self.slide_hold_ms = None;
+        }
+        let drift = self.weak_origin.is_some_and(|p| {
+            p.translation.distance(pose.translation) > MAX_QUICK_STEP_MM
+                && p.rotation.angle_between(pose.rotation) > self.config.slow_rotation_rad
+                && conflict >= self.config.max_visibility_conflict * 0.1
+        });
+        let fast_turn = self.last_accepted.is_some_and(|(t, p)| {
+            now.saturating_sub(t) <= 150 && p.rotation.angle_between(pose.rotation) > self.config.slow_rotation_rad
+                && conflict >= self.config.max_visibility_conflict * 0.4
+        });
+        if drift || fast_turn {
+            self.weak_origin = None;
+            self.slide_hold_ms = Some(now);
+            return true;
+        }
+        false
     }
 
     fn confirms(&self, pose: &Transform, candidate: &Transform) -> bool {
@@ -4824,4 +4871,21 @@ mod tests {
         assert!(!third.locating && third.state != TrackingState::Lost, "two agreeing poses place the frame: {third:?}");
         assert_eq!(tracker.keyframes().len(), kf + 1);
     }
+}
+
+#[test]
+fn accumulating_motion_after_a_weak_return_needs_clean_visibility() {
+    let mut t = Tracker::new();
+    t.weak_origin = Some(Transform::default());
+    for i in 1..=4 {
+        t.frame_time_ms = Some(i * 90);
+        let pose = Transform::from_rotation_translation(Quat::from_rotation_y(0.06 * i as f32), Vec3::X * (18.0 * i as f32));
+        assert!(!t.slide_risk(&pose, 0.0));
+        assert_eq!(t.slide_risk(&pose, 0.055), i == 4);
+        t.last_accepted = Some((i * 90, pose));
+    }
+    t.frame_time_ms = Some(650);
+    assert!(t.slide_risk(&Transform::default(), 0.0));
+    t.frame_time_ms = Some(900);
+    assert!(!t.slide_risk(&Transform::default(), 0.0));
 }
