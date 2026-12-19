@@ -264,3 +264,112 @@ These are proposed live tests. The release gates still need scanner validation. 
 3. With the scanner fixed, record one indexed revolution in each mode, starting and ending at the same mark. Pause at quarter turns, first with a plain background, then a textured one. Include a pass with no visible support. Check that the part rotates in the estimated trajectory, each face remains present and static edges do not masquerade as part detail.
 4. For timing, alternate three matched starts per configuration, cold and warm. Record click, preview close, SET attempts, first raw frame, first usable depth, first paired RGB, ready and stop completion. Change one command option at a time. Include a short view of a low-contrast surface, then return to the print. Compare raw cadence and usable-frame counts.
 5. For each change repeat all 13 offline runs and the L3 audit. On synthetic truth count every fused pose outside tolerance and separately report the worst error. On real scans align once using the reserved landmarks, measure signed outer-face bias, p95 absolute point-to-reference distance, reference-to-scan coverage at 0.5 and 1 mm and missing edge area. Inspect suspected returns against original images. Reject any known wrong fusion or crop-induced part loss. Only then compare lost duration, throughput, latency and responsiveness.
+
+## Tracking follow-up on da421f5
+
+This supersedes the interpretation of returns and timing above. All runs used local recordings or fixtures. No scanner, discovery, GUI or installer was involved.
+
+### Baseline corrections and independent checks
+
+* H 449718 (121.5 mm after 94 ms) and 450048 (150.2 mm after 424 ms) were tentative keyframe relocations. The second confirmed at 450142 from its own start. Three additions in the offset frame totalled 6,716 points. The keyframe path lacked the speed limit. Direct returns such as F 551096 and L3 1074833 were a separate risk.
+* The independent gate trace attributes 49 of 57 extra L3 losses to the support floor before fitting. At 1076530 the fit had 1,153 inliers against 1,164 required, with 0.99 ratio and zero conflict. Only nine observations had set the new floor. F 534362 followed a tentative pose by 189 ms.
+* `color_ms` is the device clock of the paired RGB frame. The 72–82 ms figure was total processing time. Use the earlier isolated Hybrid stereo profile for speed planning. Concurrent replay wall times here are unsuitable for speed comparisons.
+* The original three L3 checks passed with the explicit path. An automatic search for only the underscore name could silently check zero rows. The test now accepts either spelling, rejects conflicting files and missing explicit files, and reports how many checks ran.
+* **L3 image check.** I matched mutual SIFT features in the recorded RGB images, retained a coherent patch by homography RANSAC and checked calibrated viewing rays over the working depth interval. For 1067527 to 1067951, 124 coherent correspondences gave median minimum discrepancies of 92.36 px and 14.26 mm in replay versus 23.18 px and 3.41 mm live. The first step alone had 155 matches and 44.12 versus 5.36 px. This supports rejecting the slide, even though neither trajectory is ground truth. The five stored frames contributed 18,909 points. Private assertions now forbid fusion at all five times, in addition to the three original checks.
+* **H image check.** The private audit forbids accepting either early jump and fusing the jumped pose at 450142, relative to the live trajectory (25 mm, 8.6°). Passing those three checks alone was insufficient. The first speed guard delayed a bad return to 450284. Subsequent versions still found distant fits, including 454904, about 238 mm and 68° from live in the colour-gate run. The stricter distant-return test delayed confirmation to 461128. At that time the estimate still differs from live, but 27 coherent matches against 433688 gave median minimum ray gaps of 0.93 mm for replay and 8.43 mm live. At 470132 versus 433453, 222 matches gave 0.48 versus 5.92 mm. Those checks favour the later replay return. They do not prove every intervening pose.
+* **Later L3 disagreement.** At 1076530–1077615 the replay still differs from live by about 20°. I selected earlier tracked keyframes near each trajectory, removed duplicate pairs and excluded live losses. With at least 20 coherent matches, 27 of 29 sampled pairs had a lower median minimum ray gap in the new replay. For 1069176 to 1076530 it was 0.56 versus 5.30 mm across 175 matches. Two pairs ending at 1077615 favoured live, including 1059466 with 34 matches at 2.92 versus 0.96 mm. These comparisons share views and support local consistency. Absolute accuracy remains unverified.
+
+### What changed
+
+The measurements are cumulative in commit order. The feedback work ran alongside the work on returns. Logged selection by device time intentionally omits newly recoverable packets that had no live tracking row.
+
+* 1–3 add expectation handling, live-relative pose assertions and recovery diagnostics. The latter record path, start, support, current and reference limits, conflict and step since the last accepted pose.
+* 4 applies the recent-pose speed check to keyframe candidates. The trace at this step confirms all three required returns at L2 754280, L3 1066772 and F 536624. 5 challenges confirmation from the saved pose and asks for a support margin. 6 uses re-lock gates after loss and mandatory confirmation when stale or the floor has fallen. 6a tries another keyframe and preserves the settled support requirement for large jumps.
+* 7 counts each current query feature once and requires two-dimensional spread. 7a requires measured depth agreement for Fixed, gates turntable proposals of both strengths, excludes unsupported desk queries and prevents a disagreeing pose from anchoring the colour map. 8 uses the same normal compatibility in scoring as in fitting, including zero iterations.
+* 13 counts complete Hybrid packets refused for low modulation, saves counts per segment and shows “Weak projector signal” after four consecutive vetoes, with stale fps hidden. 14 folds narrow histograms to a 14 pt strip with detail on hover and keeps the primary camera at least 220 × 176 pt. 14a bounds idle width so capture cannot shrink the camera. 15 appends optional `color_estimate_ms` and `range_stereo_ms` to the tracking log. The latter is live preview work outside `proc_ms`.
+* 13a preserves the cold-start veto and checks small patches in both views when the global mean fails after warm-up. All 140 previously dropped F packets produced depth in a separate full Hybrid decode. In the first gap, 65 frames contained 11,725–24,013 valid depth pixels (median 17,254). In the second, 75 contained 8,942–25,089 (median 22,616). Depth availability alone does not establish a safe pose. No decoded frame survived from the 5,378 dark L2 packets after 758334.
+* 8a tightened distant returns and tried unshifted recent views. 9 checks accumulated rotation and translation from a weak return during support rebuilding, plus visibility conflict. A refusal holds off new returns for 500 ms. 9a also challenges from adjacent views and small orbits around the pre-loss view. It brought confirmation back to 1066772 but left 1076248 tentative. 9b allows tracking while withholding map updates below the reference after a marginal return. This restored acceptance at 1076248 and kept the five slide frames out.
+* 10 scales only the tentative-to-confirming motion allowance with device time, from 1× at 100 ms or less to a ceiling of 2× at 200 ms. The colour and independent same-frame gates keep their original bounds. **Timing alone did not recover F 534362** after 8a. At this point 536624 still confirmed. Step 10a allows a distant fit with at least 90% frame overlap to use the settled reference instead of twice that reference. It still faces the independent challenge. F then confirmed at 534362 with 2,483 inliers, 0.929 ratio, zero conflict and a reference of 1,432. It was already tracking at 536624. The normal check alone in step 8 had also enabled the early return, before the stronger distant-return test.
+* 11 keeps the lower share and the previous settled reference until 12 accepted observations have rebuilt the support history. Earlier changes had already recovered L3 1076530. The nine-sample regression test isolates the history change.
+* 12 uses a single replaceable POP 4 frame slot. A displaced frame increments `device_unsent`. Buffered replay and simulator sources keep FIFO behaviour. Driver implementers now return `ScanFrames` from `start_scan`. Existing Tokio receivers convert with `.into()`. The recorded cadence test feeds the same decoded Hybrid frames through the previous four-slot queue and the new receiver, then reads each via the sequential worker after a simulated search.
+* 7b is the turntable regression fix after the first complete test run. A one-degree gate on all proposals let geometry lose the spin of a textured surface of revolution. A Fixed pose can now also pass with at most 2.5° deviation, at most 6 mm of displacement of the platter centre in camera coordinates and a compatible turn axis. The cropped detector can collect twice as many candidates and lowers the corner threshold if the previous frame had few inliers. Unique votes, depth and spread still apply. The half-turn fixture went from 32.05° maximum error to 6.12°, 181 tracked, no static table points in 62,715. The fast sway had 29 colour proposals handed over, 121 tracked, 1.54° and 9.18 mm maximum errors. This is a gate correction. Separating moving part and background remains open.
+
+**Paced test.** On the first two seconds of F, replayed at recorded device intervals through the sequential feed, the first frame after each injected pause had the following age in ms. The old queue also drained to its newest available frame.
+
+| Pause | Old | Latest | Replaced |
+|---:|---:|---:|---:|
+| 750 | 490 | 17 | 13 |
+| 1450 | 1190 | 9 | 28 |
+| 1900 | 1640 | 35 | 37 |
+
+These are single offline runs with predecoded frames. They isolate the hand-off and exclude transport, decoding and any work already in a parallel preparation pool.
+
+### Remaining losses and interpretation
+
+The policy trades coverage for fewer suspect placements. H loses 100 consecutive frames at 449624–461033 before the image-supported return. F regains 534362 but stays lost for 200 frames from 548928 to the end. The old direct return at 551096 had only about 46% support by ratio. It fails the stricter return gate and no substitute confirms. L3 refuses seven frames starting at 1067621, loses 62 at 1069695–1075870 and finishes with 81 losses from 1078180. Its 1066772 confirmation restores tracking without adding points until overlap recovers. The last two long losses account for much of the reduction in coverage. These are substantial regressions in completeness. The private checks do not establish that all refused frames were wrong. Keep the branch under review pending real scans.
+
+The explicit L3 audit checks three cases at step 1 and eight from step 2. Steps 2 through 8a in the table still fail the five slide checks. Step 7 also misses 1076248, restored at 7a. Step 9 passes all eight. Steps 9a and 14a keep the slide out but miss the required acceptance at 1076248. Step 9b restores it. H fails the three early checks in 2–3 and passes from 4 on. The delayed H returns discussed above illustrate the limits of these counts.
+
+### Logged release replays
+
+I checked the ordered device timestamps for all 7,084 logged frames in each of 25 rounds, including the baseline (325 pass replays). The final H and L3 audits passed 3/3 and 8/8 respectively. Each cell gives **lost frames / fused cloud points / suspect frames fused**. The last count covers the explicit H and L3 cases, including the slide, evaluated retrospectively on the baseline and step 1. A dash means no labelled bad pose for that pass. An exclamation mark also indicates at least one distant H acceptance. These labels cannot certify the rest of the trajectory. Identical results across all 13 passes share a row. The sparse-return test update changed no replay code.
+
+| Step | H | F | L1 | L2 | L3 |
+|---|---:|---:|---:|---:|---:|
+| baseline, 1, 2, 3 | 11/413643/1! | 57/709496/– | 0/55599/– | 45/195481/– | 106/373447/5 |
+| 4 | 13/409970/0 | 57/709496/– | 0/55599/– | 45/195481/– | 106/373447/5 |
+| 5 | 23/396063/0 | 57/709496/– | 0/55599/– | 45/195481/– | 107/321494/5 |
+| 6 | 23/396063/0 | 232/642304/– | 0/55599/– | 45/195481/– | 129/243114/5 |
+| 6a | 91/260689/0 | 232/642304/– | 0/55599/– | 45/195481/– | 129/243114/5 |
+| 7 | 84/251972/0 | 232/642304/– | 0/55599/– | 45/188865/– | 165/185269/5 |
+| 7a | 71/294476/0 | 232/642304/– | 0/55599/– | 45/191769/– | 130/252290/5 |
+| 8, 13, 14, 15, 13a | 83/246976/0 | 205/682541/– | 0/55599/– | 45/191769/– | 130/252290/5 |
+| 8a | 104/204255/0 | 233/655529/– | 0/55599/– | 45/191769/– | 183/144456/5 |
+| 9 | 104/204255/0 | 233/655529/– | 0/55599/– | 45/191769/– | 190/122701/0 |
+| 9a, 14a | 104/204255/0 | 233/655529/– | 0/55599/– | 45/191769/– | 212/116897/0 |
+| 9b, 10 | 104/204255/0 | 233/655529/– | 0/55599/– | 45/191769/– | 186/127217/0 |
+| 10a, 11, 12, 7b | 104/204255/0 | 205/682541/– | 0/55599/– | 45/191769/– | 186/127217/0 |
+
+| Step | T1 | T2 | T3 | T4 | T5 |
+|---|---:|---:|---:|---:|---:|
+| baseline, 1, 2, 3 | 0/141897/– | 0/112383/– | 0/26994/– | 0/35202/– | 0/89309/– |
+| 4 | 0/141897/– | 0/112383/– | 0/26994/– | 0/35202/– | 0/89309/– |
+| 5 | 0/141897/– | 0/112383/– | 0/26994/– | 0/35202/– | 0/89309/– |
+| 6 | 0/141897/– | 0/112383/– | 0/26994/– | 0/35202/– | 0/89309/– |
+| 6a | 0/141897/– | 0/112383/– | 0/26994/– | 0/35202/– | 0/89309/– |
+| 7 | 0/147596/– | 0/110156/– | 0/27337/– | 0/40832/– | 0/94831/– |
+| 7a | 0/147596/– | 0/110156/– | 0/27337/– | 0/40832/– | 0/94831/– |
+| 8, 13, 14, 15, 13a | 0/147596/– | 0/110156/– | 0/27337/– | 0/40832/– | 0/94831/– |
+| 8a | 0/147596/– | 0/110156/– | 0/27337/– | 0/40832/– | 0/94831/– |
+| 9 | 0/147596/– | 0/110156/– | 0/27337/– | 0/40832/– | 0/94831/– |
+| 9a, 14a | 0/147596/– | 0/110156/– | 0/27337/– | 0/40832/– | 0/94831/– |
+| 9b, 10 | 0/147596/– | 0/110156/– | 0/27337/– | 0/40832/– | 0/94831/– |
+| 10a, 11, 12, 7b | 0/147596/– | 0/110156/– | 0/27337/– | 0/40832/– | 0/94831/– |
+
+| Step | X | S | V |
+|---|---:|---:|---:|
+| baseline, 1, 2, 3 | 0/8062/– | 0/2044/– | 0/3110/– |
+| 4 | 0/8062/– | 0/2044/– | 0/3110/– |
+| 5 | 0/8062/– | 0/2044/– | 0/3110/– |
+| 6 | 0/8062/– | 0/2044/– | 0/3110/– |
+| 6a | 0/8062/– | 0/2044/– | 0/3110/– |
+| 7 | 0/8062/– | 0/2044/– | 0/3110/– |
+| 7a | 0/8062/– | 0/2044/– | 0/3110/– |
+| 8, 13, 14, 15, 13a | 0/8062/– | 0/2044/– | 0/3110/– |
+| 8a | 0/8062/– | 0/2044/– | 0/3110/– |
+| 9 | 0/8062/– | 0/2044/– | 0/3110/– |
+| 9a, 14a | 0/8062/– | 0/2044/– | 0/3110/– |
+| 9b, 10 | 0/8062/– | 0/2044/– | 0/3110/– |
+| 10a, 11, 12, 7b | 0/8062/– | 0/2044/– | 0/3110/– |
+
+### Release verification
+
+Across the eight affected packages, 1,281 tests passed, 35 were ignored and 5 were filtered out with `--skip discovery`. This total uses the full app rerun (683 passed) in place of its first run. The workspace release check for all targets finished without warnings. The private replays, audits and paced delivery check ran separately. No live UI or scanner measurements were made.
+
+The first app run after 7b failed the tab ownership test intermittently. A three-frame mock capture could end without leaving a pass. The fixture now puts a nonempty pass with the same ID in both tabs. It passed 25 isolated repeats and the full rerun. The simulated distant-return test allows 1.1 seconds to travel over 150 mm back to the start, because its former 350 ms return violates the new speed limit. Both tentative and confirmed states are still required. The compact histogram test now expects labels only at expanded width. These fixture changes do not affect replay behaviour.
+
+### Owner test before Stage 4
+
+1. Follow [HANDOFF section 3](../HANDOFF.md) with one client and enough space for local recording. Use USB, Hybrid HD, General, AI off and steady lighting. Record a stationary printed box for 15 seconds. Check camera visibility and the folded distance strip in a small window. Briefly aim at a low-contrast surface and note any weak-signal indication and whether it clears.
+2. Mark the starting face. Make three 30-second handheld orbits each with Color on the printed box and Feature on an asymmetric tool or shoe. Include the table on one run and exclude it on another. Briefly obscure the part, show a different face, then return to the mark. Note frame IDs at loss, tracking recovery, first new geometry and any doubled edges.
+3. Stop normally and wait for readers to close between runs. Never kill a streaming process. Make a separate laser and marker reference. Compare edges, dimensions and missing surfaces near the returns. Keep recordings private. Review any misplaced fusion and prolonged refusals before deciding on Stage 4.
