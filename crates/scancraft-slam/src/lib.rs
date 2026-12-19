@@ -659,6 +659,7 @@ pub struct Tracker {
     /// model as "no motion". `None` (the default) leaves fixed poses ungated, as before.
     fixed_conflict_limit: Option<f32>,
     support_history: std::collections::VecDeque<usize>,
+    rebuilding_support: bool,
     /// Median support of the last settled baseline (the history once it held
     /// [`MIN_SUPPORT_HISTORY`] frames), kept while the relative limit has expired or the history
     /// restarted: a re-location far from where the scanner was lost must still reach
@@ -732,6 +733,7 @@ impl Tracker {
             locate_attempts: 0,
             fixed_conflict_limit: None,
             support_history: Default::default(),
+            rebuilding_support: false,
             support_reference: None,
             registration_limit: 0,
             frame_time_ms: None,
@@ -925,6 +927,7 @@ impl Tracker {
     /// support re-location: the registered domain changed (a new session, a seed, a rebuild, the
     /// mask basis), so what the earlier frames gave says nothing about this view.
     fn clear_support(&mut self) {
+        self.rebuilding_support = false;
         self.weak_origin = None;
         self.slide_hold_ms = None;
         self.support_history.clear();
@@ -973,6 +976,7 @@ impl Tracker {
         }
         let relative = if count >= MIN_SUPPORT_HISTORY {
             let share = match self.relative_limit_state() {
+                RelativeLimit::Active if self.rebuilding_support => LAPSED_LIMIT_SHARE,
                 RelativeLimit::Active => SUPPORT_REFERENCE_SHARE,
                 RelativeLimit::Lowered => LAPSED_LIMIT_SHARE,
                 RelativeLimit::Dropped => 0,
@@ -1012,13 +1016,19 @@ impl Tracker {
     fn record_acceptance(&mut self, support: Option<usize>) {
         if std::mem::take(&mut self.limit_was_expired) {
             self.support_history.clear();
+            self.rebuilding_support = true;
         }
         if let Some(inliers) = support {
             if self.support_history.len() == SUPPORT_HISTORY {
                 self.support_history.pop_front();
             }
             self.support_history.push_back(inliers);
-            if self.support_history.len() >= MIN_SUPPORT_HISTORY {
+            // Don't replace a settled reference with the first few views
+            // after occlusion. Keep the lowered share until 12 observations.
+            if self.support_history.len() >= 12 {
+                self.rebuilding_support = false;
+            }
+            if self.support_history.len() >= MIN_SUPPORT_HISTORY && !self.rebuilding_support {
                 let mut sorted: Vec<usize> = self.support_history.iter().copied().collect();
                 let mid = sorted.len() / 2;
                 self.support_reference = Some(*sorted.select_nth_unstable(mid).1);
@@ -4947,4 +4957,17 @@ fn confirmation_scales_only_with_time_since_the_candidate() {
         assert!(!t.confirms(&pose, &t.current_pose));
         assert!(!t.follows_tentative(&Transform::from_translation(pose.translation * 2.0)));
     }
+}
+
+#[test]
+fn nine_samples_cannot_replace_the_settled_support_after_a_gap() {
+    let mut t = Tracker::new();
+    t.support_reference = Some(2000);
+    t.limit_was_expired = true;
+    for _ in 0..9 { t.record_acceptance(Some(3300)); }
+    assert!(t.rebuilding_support);
+    assert_eq!(t.support_reference, Some(2000));
+    for _ in 0..3 { t.record_acceptance(Some(3300)); }
+    assert!(!t.rebuilding_support);
+    assert_eq!(t.support_reference, Some(3300));
 }
