@@ -310,6 +310,8 @@ pub struct TurntableFilter {
     /// Only Hybrid with the normal near range has been validated for
     /// separating a distant layer without a visible support plane.
     split_distant_layer: bool,
+    registration_limit_mm: Option<f32>,
+    registration_subsets: usize,
     uncropped: bool,
     retry_frames: usize,
     retry_start_rotation: Option<glam::Quat>,
@@ -395,6 +397,8 @@ impl TurntableFilter {
             pooled_frames: 0,
             require_support: false,
             split_distant_layer: false,
+            registration_limit_mm: None,
+            registration_subsets: 0,
             uncropped: false,
             retry_frames: 0,
             retry_start_rotation: None,
@@ -431,10 +435,6 @@ impl TurntableFilter {
         // A tightened near window may remove most of the rotating part
         // before we even see it. Splitting on the remainder is unstable.
         self.split_distant_layer = near_mm <= 200.0;
-    }
-
-    fn without_support(&self, geometry: FrameGeometry) -> FrameGeometry {
-        if self.split_distant_layer { separate_background(geometry) } else { geometry }
     }
 
     pub fn defer_lines(&mut self) {
@@ -732,6 +732,32 @@ impl DepthSource for TurntableFilter {
 
     fn sensor_static(&self) -> bool {
         true
+    }
+
+    fn registration_subsets(&self) -> usize { self.registration_subsets }
+
+    fn registration_view(&mut self, g: &mut FrameGeometry) -> Option<PointCloud> {
+        if !self.uncropped || self.region.is_some() {
+            return None;
+        }
+        // Choose once on the first usable unsupported view. Do not switch
+        // layers as their relative sample counts change during rotation.
+        if self.split_distant_layer && g.cloud.len() >= 1000 {
+            self.split_distant_layer = false;
+            self.registration_limit_mm = registration_limit(&g.cloud);
+        }
+        let limit = self.registration_limit_mm?;
+        let points: Vec<_> = g.cloud.points.iter().filter(|p| p.position[1] < limit).copied().collect();
+        if points.len() == g.cloud.len() { return None; }
+        self.registration_subsets += 1;
+        let full = std::mem::replace(&mut g.cloud, PointCloud::from_points(points));
+        if let Some(d) = &mut g.depth {
+            for pixel in &mut d.data {
+                if *pixel as f32 * d.scale_mm >= limit { *pixel = 0; }
+            }
+            g.depth_cropped = true;
+        }
+        Some(full)
     }
 
     fn turntable_state(&self) -> Option<TurntableState> {
@@ -1178,11 +1204,11 @@ impl TurntableFilter {
         let retrying = self.uncropped;
         if retrying {
             if self.retry_stopped {
-                return Some(self.without_support(geometry));
+                return Some(geometry);
             }
             self.retry_frames += 1;
             if self.retry_frames < 5 {
-                return Some(self.without_support(geometry));
+                return Some(geometry);
             }
             self.retry_frames = 0;
         }
@@ -1232,7 +1258,7 @@ impl TurntableFilter {
                     if !retrying {
                         log::warn!("turntable: no support plane, checking for a separated background");
                     }
-                    return Some(self.without_support(geometry));
+                    return Some(geometry);
                 }
                 None => {
                     log::warn!("turntable: no table plane with an object on it found yet");
@@ -1274,15 +1300,12 @@ impl TurntableFilter {
     }
 }
 
-/// On a dark platter there may be no plane to fit. A remote wall can then
-/// outvote the moving surface in both ICP and colour. Only split at a wide
-/// empty interval between substantial depth layers. Recompute it each frame
-/// so the boundary follows the observed part rather than a fixed radius.
-fn separate_background(mut g: FrameGeometry) -> FrameGeometry {
-    let n = g.cloud.len();
-    if n < 1000 { return g; }
+/// A remote wall can dominate colour and ICP. Bias registration only:
+/// the complete surface is retained for every accepted keyframe.
+fn registration_limit(cloud: &PointCloud) -> Option<f32> {
+    let n = cloud.len();
     let mut bins = [0usize; 256];
-    for p in &g.cloud.points {
+    for p in &cloud.points {
         let i = (p.position[1] / 5.0) as usize;
         if let Some(b) = bins.get_mut(i) { *b += 1; }
     }
@@ -1295,21 +1318,12 @@ fn separate_background(mut g: FrameGeometry) -> FrameGeometry {
         let rear_min = if i >= last + 30 { 500 } else { n / 5 };
         if i >= last + 15 && front >= (n / 10).max(500) && n - front >= rear_min {
             // Leave room for sparse samples near the rear face.
-            let limit = (i - 3) as f32 * 5.0;
-            g.cloud.points.retain(|p| p.position[1] < limit);
-            g.cloud.recompute_bbox();
-            if let Some(d) = &mut g.depth {
-                for pixel in &mut d.data {
-                    if *pixel as f32 * d.scale_mm >= limit { *pixel = 0; }
-                }
-                g.depth_cropped = true;
-            }
-            break;
+            return Some((i - 3) as f32 * 5.0);
         }
         front += count;
         last = i;
     }
-    g
+    None
 }
 
 /// Angular coverage (degrees, 0..=360) of `points` around `center` in the plane with this
@@ -2645,6 +2659,52 @@ mod tests {
         opaque_object_has_visible_support(true);
     }
 
+    fn unsupported_layers(front: usize, rear: usize) -> FrameGeometry {
+        let config = TurntableConfig { init_frames: 1, ..Default::default() };
+        let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(200., 600.)), config).require_visible_support();
+        filter.hybrid_background(200.);
+        let mut points = vec![scancraft_core::Point3D::new([0., 240., 0.]); front];
+        points.extend(vec![scancraft_core::Point3D::new([0., 410., 0.]); rear]);
+        let depth = scancraft_core::DepthMap::new(2, 1, 1., vec![240, 410]);
+        filter.filter_geometry(FrameGeometry { cloud: PointCloud::from_points(points), depth: Some(depth), depth_cropped: false }).unwrap()
+    }
+
+    #[test]
+    fn flange_behind_cap_survives_for_fusion() {
+        let g = unsupported_layers(6000, 1800);
+        assert_eq!(g.cloud.len(), 7800);
+        assert_eq!(g.depth.unwrap().data, [240, 410]);
+    }
+
+    #[test]
+    fn foreground_card_cannot_erase_the_part() {
+        let g = unsupported_layers(2000, 8000);
+        assert_eq!(g.cloud.points.iter().filter(|p| p.position[1] == 410.).count(), 8000);
+    }
+
+    #[test]
+    fn registration_subset_still_fuses_both_layers_of_the_keyframe() {
+        let config = TurntableConfig { init_frames: 1, ..Default::default() };
+        let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(200., 600.)), config).require_visible_support();
+        filter.hybrid_background(200.);
+        let mut pipeline = crate::pipeline_with(&Default::default(), 200., 600., &Default::default()).unwrap();
+        pipeline.depth = Box::new(filter);
+        let mut tracker = Tracker::new();
+        // Two vertical surfaces separated by 170 mm. A foreground card
+        // covers 2,000 pixels, leaving 8,000 visible on the rear surface.
+        let mut frame = SensorFrame::new(1, 66);
+        let pixels = (0..10000).map(|i| if i % 100 < 20 { 240 } else { 410 }).collect();
+        frame.depth = Some(DepthMap::new(100, 100, 1., pixels).with_intrinsics(
+            PinholeIntrinsics { fx: 160., fy: 160., cx: 50., cy: 50. },
+        ));
+        assert!(pipeline.process(&frame, &mut tracker).unwrap().keyframe.is_some());
+        tracker.flush();
+        let cloud = tracker.fused_points();
+        assert!(cloud.iter().any(|p| p.position[1] > 400.));
+        assert!(cloud.iter().any(|p| p.position[1] < 250.));
+        assert_eq!(pipeline.depth.registration_subsets(), 1);
+    }
+
     #[test]
     fn separated_background_does_not_anchor_an_unsupported_turntable() {
         let config = TurntableConfig { init_frames: 1, ..Default::default() };
@@ -2659,23 +2719,30 @@ mod tests {
         }
         let cloud = PointCloud::from_points(points);
         filter.hybrid_background(250.);
-        assert_eq!(filter.without_support(FrameGeometry { cloud: cloud.clone(), ..Default::default() }).cloud.len(), cloud.len());
+        assert!(!filter.split_distant_layer);
         filter.hybrid_background(200.);
         for _ in 0..8 {
             let depth = scancraft_core::DepthMap::new(4, 1, 0.1, vec![2500, 2800, 4500, 4900]);
-            let g = filter.filter_geometry(FrameGeometry { cloud: cloud.clone(), depth: Some(depth), depth_cropped: false }).unwrap();
+            let mut g = filter.filter_geometry(FrameGeometry { cloud: cloud.clone(), depth: Some(depth), depth_cropped: false }).unwrap();
+            assert_eq!(filter.registration_view(&mut g).unwrap().len(), 8000);
             assert_eq!(g.depth.unwrap().data, vec![2500, 2800, 0, 0]);
             assert_eq!(g.cloud.len(), 4000);
             assert!(g.cloud.points.iter().all(|p| p.position[1] <= 280.));
         }
+        // The rear layer now has too few samples to trigger a fresh
+        // split. Registration keeps its established boundary anyway.
+        let mut g = FrameGeometry { cloud: cloud.clone(), ..Default::default() };
+        g.cloud.points.truncate(4100);
+        assert!(registration_limit(&g.cloud).is_none());
+        assert_eq!(filter.registration_view(&mut g).unwrap().len(), 4100);
+        assert_eq!(g.cloud.len(), 4000);
     }
 
     #[test]
     fn a_dense_front_face_cannot_hide_a_distinct_remote_wall() {
         let mut points = vec![scancraft_core::Point3D::new([0., 240., 0.]); 6000];
         points.extend(vec![scancraft_core::Point3D::new([0., 450., 0.]); 800]);
-        let g = separate_background(FrameGeometry { cloud: PointCloud::from_points(points), ..Default::default() });
-        assert_eq!(g.cloud.len(), 6000);
+        assert_eq!(registration_limit(&PointCloud::from_points(points)), Some(435.));
     }
 
     #[test]
@@ -2684,8 +2751,7 @@ mod tests {
         for i in 0..4000 {
             points.push(scancraft_core::Point3D::new([0., 300. + (i % 230) as f32, 0.]));
         }
-        let g = separate_background(FrameGeometry { cloud: PointCloud::from_points(points), ..Default::default() });
-        assert_eq!(g.cloud.len(), 4040);
+        assert_eq!(registration_limit(&PointCloud::from_points(points)), None);
     }
 
     #[test]

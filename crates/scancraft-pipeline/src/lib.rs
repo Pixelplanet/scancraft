@@ -125,6 +125,13 @@ pub trait DepthSource: Send {
     fn turntable_state(&self) -> Option<TurntableState> {
         None
     }
+    /// Count of frames using a registration subset for replay diagnostics.
+    fn registration_subsets(&self) -> usize { 0 }
+    /// Optionally restrict registration only, returning the original cloud for fusion.
+    /// A depth gap alone cannot identify which surfaces belong to the part.
+    fn registration_view(&mut self, _geometry: &mut FrameGeometry) -> Option<PointCloud> {
+        None
+    }
     /// Turntable capture: the capture volume, once it was found (for the capture record).
     fn turntable_region(&self) -> Option<TurntableRegion> {
         None
@@ -896,7 +903,7 @@ impl PassPipeline {
     /// ([`FramePreparer`]). Identical results: the sequential stage sees the frames in arrival
     /// order and keeps every piece of state.
     pub fn process_prepared(&mut self, frame: &SensorFrame, prepared: PreparedFrame, tracker: &mut Tracker) -> Option<TrackingStatus> {
-        self.run_with(frame, tracker, true, None, Some(prepared))
+        self.run_with(frame, tracker, true, None, Some(prepared), false)
     }
 
     /// Whether [`process_split`](Self::process_split) can fuse something other than what it tracks
@@ -931,11 +938,17 @@ impl PassPipeline {
             cut.depth = Some(fuse_depth.clone());
             return self.run(&cut, tracker, true);
         }
-        self.run_with(frame, tracker, true, Some(fuse_depth), None)
+        self.run_with(frame, tracker, true, Some(fuse_depth), None, false)
     }
 
     fn run(&mut self, frame: &SensorFrame, tracker: &mut Tracker, fuse: bool) -> Option<TrackingStatus> {
-        self.run_with(frame, tracker, fuse, None, None)
+        self.run_with(frame, tracker, fuse, None, None, false)
+    }
+
+    /// The coarse foreground appears too near. Let this very frame establish
+    /// support before deciding whether to follow the pose without fusion.
+    pub fn process_near(&mut self, frame: &SensorFrame, tracker: &mut Tracker, prepared: Option<PreparedFrame>, cut: Option<&DepthMap>) -> Option<TrackingStatus> {
+        self.run_with(frame, tracker, true, cut, prepared, true)
     }
 
     fn run_with(
@@ -945,6 +958,7 @@ impl PassPipeline {
         fuse: bool,
         fuse_depth: Option<&DepthMap>,
         prepared: Option<PreparedFrame>,
+        near: bool,
     ) -> Option<TrackingStatus> {
         self.color_estimate_ms = None;
         let _run = scancraft_core::prof::span("pl.run");
@@ -1024,6 +1038,8 @@ impl PassPipeline {
             None if pose_led && self.pose.is_some() => FrameGeometry::default(),
             None => return None,
         };
+        let fuse = fuse && !(near && self.turntable_state() == Some(TurntableState::NoSupport));
+        let full_cloud = self.depth.registration_view(&mut geometry);
         let _s = scancraft_core::prof::span("pl.pose");
         let region = self.depth.turntable_region();
         let hint = self.pose.as_mut().filter(|_| !withheld).and_then(|p| {
@@ -1107,6 +1123,8 @@ impl PassPipeline {
             tracker.register_pose_led(&geometry.cloud, geometry.depth.as_ref(), hint, fuse)
         } else if let Some(cloud) = fuse.then(|| fuse_depth.and_then(|d| self.depth.cloud_of_depth(d))).flatten() {
             tracker.register_with_fusion(&geometry.cloud, geometry.depth.as_ref(), hint, &cloud)
+        } else if let Some(full) = full_cloud.as_ref().filter(|_| fuse) {
+            tracker.register_with_fusion(&geometry.cloud, geometry.depth.as_ref(), hint, full)
         } else if carries_backfill {
             for &point in &geometry.cloud.points {
                 backfill.push(point);
