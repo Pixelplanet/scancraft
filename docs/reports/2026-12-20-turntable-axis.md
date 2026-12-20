@@ -189,10 +189,12 @@ test result: ok. 1 passed; 0 failed
 ```
 
 Against the branch's numbers on the same scene (case a): 54 850 / 69 984 fused points, **0** desk
-points, pose error < 1°, vase median 0.05 / 0.65 mm. The base fuses ~19–25× more points (the static
-desk into the cloud — Color also 7 043 of them off the true plane, i.e. genuinely smeared), mis-reads
-the turn by 6–61°, and its vase surface is 2–18× further from the truth. This is the owner's
-scenery smear and Color under-read, reproduced on the simulator.
+points, pose error < 1°, vase median 0.05 / 0.65 mm. The base fuses ~19–20× more points (the static
+desk into the cloud — Color also 7 043 of them off the true plane, i.e. genuinely smeared) and
+mis-reads the turn by 6–61°. Feature's vase surface lands 18× further from the truth (0.90 mm
+against 0.05 mm); Color's median is similar (0.66 against 0.65 mm) — its failure shows in the pose
+error, the point-count explosion and the off-plane smear instead. This is the owner's scenery smear
+and Color under-read, reproduced on the simulator.
 
 ## 4. Unchanged behaviour elsewhere
 
