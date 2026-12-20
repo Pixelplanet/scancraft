@@ -82,6 +82,10 @@ pub struct TrackingStatus {
     /// The tracker is still finding its place in a model it holds or was seeded with
     /// ([`Tracker::is_locating`]): nothing is fused until it has.
     pub locating: bool,
+    /// The frame was refused because its pose fell off the one-angle turntable axis beyond the
+    /// model's tolerances ([`TurnAxisModel::max_off_axis_deg`]/[`TurnAxisModel::max_off_axis_mm`]).
+    /// Set only on that refusal; the pipeline counts consecutive ones to drop a wrong axis fit.
+    pub axis_refused: bool,
 }
 
 /// A pose for the next frame from another source (marker or colour tracking).
@@ -185,6 +189,23 @@ impl Keyframe {
     /// fusion did).
     pub fn has_view(&self) -> bool {
         self.view.is_some()
+    }
+
+    /// Drops the stored points whose world position at this keyframe's pose fails `keep` (the
+    /// turntable axis crop), from `points` and `registration` alike, and drops the free-space
+    /// view. Done once when the capture volume is derived ([`Tracker::rebuild_cropped`]): the
+    /// deferred keyframes of an unsupported pass hold their full view, and unless the crop is
+    /// applied to the stored frames themselves, every later rebuild without it — a discard, a
+    /// project reopen through [`Tracker::from_keyframes`] — fuses the scenery back at the
+    /// object pose. The view goes with them: a pre-crop frame never carved a fused surface
+    /// live (nothing was fused before the volume existed), so its free space must not carve a
+    /// rebuild either.
+    fn crop_to(&mut self, keep: &dyn Fn(Vec3) -> bool) {
+        let pose = self.pose;
+        let inside = |p: &PackedPoint| keep(pose.transform_point3(Vec3::from(p.p)));
+        self.points.retain(inside);
+        self.registration.retain(inside);
+        self.view = None;
     }
 
     /// Coarse-cell width active when the frame was captured, if known.
@@ -1358,14 +1379,19 @@ impl Tracker {
     /// Rebuilds both models from the kept keyframes, keeping only points whose world position
     /// satisfies `keep` (the turntable axis crop): scenery placed before the capture volume was
     /// known is removed from the fused surface, the registration model and the visibility
-    /// check's input alike. Unlike [`rebuild`](Self::rebuild) the current tracking state (pose,
-    /// velocity, lost frames, a pending confirmation) is preserved: the object's pose does not
-    /// change, only what the model contains. Free-space views are not re-applied (see
+    /// check's input alike. The stored keyframes are cropped to `keep` as well (see
+    /// [`Keyframe::crop_to`]), so every later rebuild — a discard, a project reopen — re-fuses
+    /// only what the crop keeps. Unlike [`rebuild`](Self::rebuild) the current tracking state
+    /// (pose, velocity, lost frames, a pending confirmation) is preserved: the object's pose does
+    /// not change, only what the model contains. Free-space views are not re-applied (see
     /// [`rebuild_jobs`](Self::rebuild_jobs)); frames fused from now on carve with their cropped
     /// depth.
     pub fn rebuild_cropped(&mut self, keep: &dyn Fn(Vec3) -> bool) {
         self.fused.flush();
         let _ = self.fused.take_new();
+        for kf in self.keyframes.iter_mut() {
+            kf.crop_to(keep);
+        }
         let jobs = self.rebuild_jobs(Some(keep));
         self.swap_models(&jobs);
     }
@@ -1386,6 +1412,14 @@ impl Tracker {
         const CLOSURE_AGREE_DEG: f32 = 1.5;
         const CLOSURE_MAX_CORRECTION_DEG: f32 = 30.0;
         const CANDIDATE_WINDOW_DEG: f32 = 25.0;
+        // Only on a frame that was actually placed. On a lost frame `current_pose` is the stale
+        // last pose, and aligning this frame's cloud against it reads the staleness as a
+        // misclosure: every candidate sees the same shift, so the agreement check passes and the
+        // wrong correction is applied to every keyframe. A tentative re-location (`unconfirmed`)
+        // is not placed either.
+        if !matches!(self.state, TrackingState::Tracking | TrackingState::Slow) || self.unconfirmed.is_some() {
+            return None;
+        }
         // Unwrapped on-axis angles of the keyframes and the current pose, in storage order.
         let mut angles: Vec<f32> = Vec::with_capacity(self.keyframes.len() + 1);
         let mut prev = 0.0f32;
@@ -1951,6 +1985,9 @@ impl Tracker {
             }
         };
         let mut accepted: Option<(point_to_plane::AlignResult, f32, bool, &str)> = None;
+        // Set when a geometrically good fit was skipped only because the one-angle model would
+        // refuse it: the frame then counts as an axis refusal for the pipeline's refit counter.
+        let mut axis_filtered = false;
         let confirming = self.unconfirmed.is_some();
         let relock_ratio = self.config.relocalize_min_inlier_ratio.max(self.config.min_inlier_ratio);
         let relock_conflict = self.config.relocalize_max_visibility_conflict.min(self.config.max_visibility_conflict);
@@ -2000,6 +2037,15 @@ impl Tracker {
                 && r.rmse_mm <= self.config.max_rmse_mm
                 && c <= conflict
                 && self.imu_consistent(&r.pose);
+            // One-angle turntable model: a fit the model would refuse anyway (off the axis, or a
+            // recovery far from the predicted angle) is skipped here so the remaining starts are
+            // still tried — refusing it after the fact would lose the frame although another
+            // start (the axis prediction) fits.
+            if geo_ok && !self.axis_consistent(&r.pose, confirming || self.lost_frames != 0) {
+                axis_filtered = true;
+                keep_best(r, c);
+                continue;
+            }
             if geo_ok && motion_ok {
                 if (colour_start || confirming_colour) && confirming {
                     colour_candidates.push((r, c, false, start));
@@ -2087,6 +2133,14 @@ impl Tracker {
                         && r.rmse_mm <= self.config.max_rmse_mm
                         && c <= relock_conflict
                         && rotation_ok;
+                    // One-angle turntable model: skip a start the model would refuse anyway, so
+                    // the loop goes on to the next keyframe instead of breaking on a pose that
+                    // the axis check would then refuse (the correct candidate never tried).
+                    if geo_ok && !self.axis_consistent(&r.pose, true) {
+                        axis_filtered = true;
+                        keep_best(r, c);
+                        continue;
+                    }
                     // Far from the last accepted pose the support must reach the reference limit.
                     let far = self.last_accepted.is_none_or(|(_, p)| large_pose_step(&p, &r.pose));
                     let low = !confirming_colour && far && r.inliers < reference_limit;
@@ -2126,7 +2180,11 @@ impl Tracker {
 
         let Some((mut result, conflict, relocalized, start)) = accepted else {
             let (inliers, rmse, conflict) = best.map_or((0, f32::INFINITY, 0.0), |(r, c)| (r.inliers, r.rmse_mm, c));
-            return self.reject_registration(inliers, rmse, conflict);
+            let mut status = self.reject_registration(inliers, rmse, conflict);
+            if axis_filtered {
+                status.axis_refused = true;
+            }
+            return status;
         };
 
         // The fit seeded by a tentative pose can reproduce the same false minimum.
@@ -2213,11 +2271,37 @@ impl Tracker {
             let (rot_deg, trans_mm) = m.axis.off_axis(&result.pose, &m.reference);
             if rot_deg > m.max_off_axis_deg || trans_mm > m.max_off_axis_mm {
                 log::info!("pose refused time={:?}: off the turntable axis ({rot_deg:.2} deg, {trans_mm:.2} mm)", self.frame_time_ms);
-                return self.reject_registration(result.inliers, result.rmse_mm, conflict);
+                let mut status = self.reject_registration(result.inliers, result.rmse_mm, conflict);
+                status.axis_refused = true;
+                return status;
             }
             // Within tolerance: fuse at the pose projected onto the axis, so the off-axis part
-            // (a wandering screw axis) never reaches the model.
-            result.pose = m.axis.project(&result.pose, &m.reference);
+            // (a wandering screw axis) never reaches the model. The projection moves the pose by
+            // up to the tolerances, so the support is re-checked AT the projected pose (scored,
+            // not re-aligned): if the data no longer backs the pose there, the frame is refused
+            // rather than fused millimetres from where it actually matched.
+            let projected = m.axis.project(&result.pose, &m.reference);
+            let at_projected = align(&source, &target, projected, &self.config.gates_mm, 0);
+            let projected_conflict = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&projected, d, k));
+            let conflict_limit = if confirming || returning {
+                relock_conflict
+            } else {
+                self.config.max_visibility_conflict
+            };
+            if at_projected.inliers < self.registration_limit
+                || at_projected.inlier_ratio < ratio
+                || at_projected.rmse_mm > self.config.max_rmse_mm
+                || projected_conflict > conflict_limit
+            {
+                log::info!(
+                    "pose refused time={:?}: projected onto the turntable axis the support degrades ({} inliers, ratio {:.3}, rmse {:.2} mm, conflict {:.3})",
+                    self.frame_time_ms, at_projected.inliers, at_projected.inlier_ratio, at_projected.rmse_mm, projected_conflict
+                );
+                let mut status = self.reject_registration(result.inliers, result.rmse_mm, conflict);
+                status.axis_refused = true;
+                return status;
+            }
+            result.pose = projected;
         }
         if relocalized || confirming || self.lost_frames != 0 {
             let path = if relocalized { "relocation" } else if confirming { "confirmation" } else { "direct" };
@@ -2752,6 +2836,23 @@ impl Tracker {
             .collect()
     }
 
+    /// Whether a pose is consistent with the one-angle turntable model ([`TurnAxisModel`]): on
+    /// the axis within its tolerances and — for a recovery — near the predicted angle. Without
+    /// a model (every other pass) every pose is consistent. Used to skip candidate starts the
+    /// model would refuse anyway, so the remaining starts are still tried instead of the frame
+    /// being lost after the fact.
+    fn axis_consistent(&self, pose: &Transform, recovery: bool) -> bool {
+        let Some(m) = &self.turn_axis_model else { return true };
+        let (rot_deg, trans_mm) = m.axis.off_axis(pose, &m.reference);
+        if rot_deg > m.max_off_axis_deg || trans_mm > m.max_off_axis_mm {
+            return false;
+        }
+        if recovery && m.axis.signed_angle(pose, &m.predicted).to_degrees().abs() > m.max_recovery_step_deg {
+            return false;
+        }
+        true
+    }
+
     /// Rejects alignments whose rotation since the last accepted frame grossly contradicts the
     /// IMU. Tolerant on purpose: the IMU sample is not taken at the exact exposure time.
     fn imu_consistent(&self, pose: &Transform) -> bool {
@@ -2955,6 +3056,7 @@ impl Tracker {
             room_light: false,
             too_fast_to_fuse: false,
             locating: self.is_locating(),
+            axis_refused: false,
         }
     }
 
