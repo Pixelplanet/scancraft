@@ -526,7 +526,6 @@ pub(crate) fn viewport_notice(app: &ScanCraftApp, t: &Tokens) -> Option<Notice> 
         (None, Capture::Idle) if app.previewing && app.scan_config.light == scancraft_driver::LightSource::HybridHd
             && app.distance_mm.is_none() && app.distance_histogram.as_ref().is_some_and(|h| h.has_samples()) =>
             Some(Notice::Alert(AlertLevel::Warning, "No centre depth · Range may show the background".into())),
-        (None, Capture::Running) if app.hybrid_too_near() => Some(Notice::Alert(AlertLevel::Warning, "Move back · Object too close to scan".into())),
         (None, Capture::Running) if app.relocated_at.is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1500)) => Some(Notice::Pill(t.agent_busy, "Re-locating…".to_string())),
         (None, Capture::Running) if ai_pill.is_some() => ai_pill.map(|m| Notice::Alert(AlertLevel::Warning, m)),
         (None, Capture::Running) => match marker_groups_pill(app.overlay.as_ref(), app.tracking.as_ref(), &app.scan_config, true)
@@ -536,6 +535,7 @@ pub(crate) fn viewport_notice(app: &ScanCraftApp, t: &Tokens) -> Option<Notice> 
         {
             Some((Tone::Error, text)) => Some(Notice::Alert(AlertLevel::Error, with_calibration_progress(text, app.tracking.as_ref()))),
             Some((_, text)) => Some(Notice::Alert(AlertLevel::Warning, with_calibration_progress(text, app.tracking.as_ref()))),
+            None if app.hybrid_too_near() => Some(Notice::Alert(AlertLevel::Warning, "Move back · Object too close to scan".into())),
             None if app.stage == crate::model::Stage::Scan && app.turntable_state == Some(scancraft_pipeline::TurntableState::NoSupport) => {
                 Some(Notice::Alert(AlertLevel::Warning, crate::model::TURNTABLE_NO_SUPPORT.to_owned()))
             }
@@ -1564,7 +1564,7 @@ pub(crate) fn focus_geometry(app: &ScanCraftApp, view_w: f32, content_h: f32) ->
             return Some(FocusGeom { image_w, strip_w, primary_h: h_p.max(min_primary), secondary: Some((v, h_s)) });
         }
     }
-    let budget = avail - fixed;
+    let budget = avail - fixed - if second.is_some() { 20.0 } else { 0.0 };
     Some(FocusGeom { image_w, strip_w, primary_h: natural_p.min(budget).max(min_primary), secondary: None })
 }
 
@@ -1764,7 +1764,7 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
                         let drawn = draw_feed(app, ui, slot, primary, live, "camera_image");
                         (fitted, caption, live_action) = (drawn.fitted, drawn.caption, drawn.live_action);
                         if f.secondary.is_none() && secondary_view(app).is_some() {
-                            let banner = Rect::from_min_size(slot.min, vec2(slot.width(), 20.0));
+                            let (banner, _) = ui.allocate_exact_size(vec2(slot.width(), 20.0), Sense::hover());
                             ui.painter().rect_filled(banner, t.radius_sm, t.control_fill);
                             ui.painter().text(banner.center(), egui::Align2::CENTER_CENTER, "Second view needs more height", fonts::medium(t.font_label), t.text);
                         }

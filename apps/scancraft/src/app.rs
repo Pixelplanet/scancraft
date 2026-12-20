@@ -5979,7 +5979,7 @@ const LOCATING_HINT_AFTER: std::time::Duration = std::time::Duration::from_secs(
 impl ScanCraftApp {
     pub(crate) fn hybrid_too_near(&self) -> bool {
         self.capture == Capture::Running && self.scan_config.light == scancraft_driver::LightSource::HybridHd
-            && (self.near_hold || self.distance_histogram.as_ref().is_some_and(|h| h.foreground_too_near()))
+            && self.near_hold
     }
 
     pub(crate) fn weak_signal(&self) -> bool {
@@ -7769,6 +7769,19 @@ mod tests {
     }
 
     #[test]
+    fn hybrid_notice_respects_actual_hold_and_tracking_loss() {
+        let (mut app, _) = focus_app([1280, 1024]);
+        app.scan_config.light = scancraft_driver::LightSource::HybridHd;
+        app.capture = Capture::Running;
+        app.distance_histogram = crate::distance_histogram::DistanceHistogram::new(&[220.; 60], (250., 600.));
+        assert!(!app.hybrid_too_near());
+        app.near_hold = true;
+        app.tracking = Some(tracking_status(scancraft_slam::TrackingState::Lost));
+        assert!(matches!(crate::ui_viewport::viewport_notice(&app, &scancraft_ui::Tokens::get()),
+            Some(crate::ui_viewport::Notice::Alert(_, text)) if text.contains("Tracking lost")));
+    }
+
+    #[test]
     fn hybrid_warns_when_the_foreground_is_inside_the_near_limit() {
         let (mut app, _) = focus_app([1280, 1024]);
         app.scan_config.light = scancraft_driver::LightSource::HybridHd;
@@ -7781,6 +7794,7 @@ mod tests {
         app.previewing = false;
         app.capture = Capture::Running;
         for (samples, expected) in [(vec![160.; 150], true), (vec![310.; 150], false), (vec![160.; 8], false)] {
+            app.near_hold = crate::distance_histogram::NearHold::default().update(&samples, 200., 600.);
             app.distance_histogram = crate::distance_histogram::DistanceHistogram::new(&samples, (200., 600.));
             assert_eq!(matches!(crate::ui_viewport::viewport_notice(&app, &t),
                 Some(crate::ui_viewport::Notice::Alert(_, text)) if text.contains("Move back")), expected);
@@ -7809,7 +7823,7 @@ mod tests {
 
     #[test]
     fn the_second_feed_uses_available_space_and_can_be_turned_off() {
-        for (w, h, dual) in [(1440.0, 900.0, true), (1280.0, 800.0, true), (1280.0, 720.0, true), (1100.0, 680.0, true)] {
+        for (w, h, dual) in [(1440.0, 900.0, true), (1280.0, 800.0, true), (1280.0, 720.0, true), (1100.0, 680.0, true), (1100.0, 480.0, false)] {
             let (mut app, ctx) = focus_app([640, 512]);
             app.inset_view = InsetView::Color;
             app.inset_view_manual = true;
@@ -7836,6 +7850,7 @@ mod tests {
             } else {
                 // One image with the switch (IR | Depth | Colour) above it.
                 assert!(l.secondary == egui::Rect::NOTHING);
+                assert!(l.settings.top() >= l.image.bottom() + 20., "reserve the note below the image");
             }
         }
     }
