@@ -36,7 +36,10 @@ impl NearHold {
         let near = min.min(200.0) - 10.0;
         if let Some(h) = DistanceHistogram::new(samples, (near, max)) {
             if h.valid >= 20 {
-                self.0 = h.foreground_too_near();
+                // Enter at 75 % near, release below 60 %: a share that wavers around one
+                // threshold as the part turns (or with stereo noise) does not switch fusion on
+                // and off frame by frame. 50 % still releases at once.
+                self.0 = if self.0 { h.near * 5 >= h.valid * 3 } else { h.foreground_too_near() };
             }
         }
         self.0
@@ -188,6 +191,18 @@ pub(crate) fn show(ui: &mut Ui, rect: Rect, hist: &DistanceHistogram) -> Respons
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_near_share_wavering_around_the_entry_threshold_does_not_flicker() {
+        // Near shares of 74-78 % (a box turning close to the scanner): one hold, kept.
+        let frame = |near: usize| [vec![160.; near], vec![350.; 100 - near]].concat();
+        let mut hold = NearHold::default();
+        let states: Vec<bool> = [74, 77, 73, 78, 72, 76, 65].into_iter().map(|n| hold.update(&frame(n), 200., 600.)).collect();
+        assert_eq!(states, [false, true, true, true, true, true, true]);
+        // Below 60 % it releases, and 74 % does not take it back.
+        assert!(!hold.update(&frame(59), 200., 600.));
+        assert!(!hold.update(&frame(74), 200., 600.));
+    }
 
     #[test]
     fn half_near_releases_hold() {

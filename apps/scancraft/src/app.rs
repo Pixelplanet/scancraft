@@ -7775,10 +7775,24 @@ mod tests {
         app.capture = Capture::Running;
         app.distance_histogram = crate::distance_histogram::DistanceHistogram::new(&[220.; 60], (250., 600.));
         assert!(!app.hybrid_too_near());
-        app.near_hold = true;
+        let t = scancraft_ui::Tokens::get();
+        let notice = |app: &ScanCraftApp| match crate::ui_viewport::viewport_notice(app, &t) {
+            Some(crate::ui_viewport::Notice::Alert(_, text)) => text,
+            other => panic!("an alert: {other:?}"),
+        };
+        // Lost without a hold: the tracking message.
         app.tracking = Some(tracking_status(scancraft_slam::TrackingState::Lost));
-        assert!(matches!(crate::ui_viewport::viewport_notice(&app, &scancraft_ui::Tokens::get()),
-            Some(crate::ui_viewport::Notice::Alert(_, text)) if text.contains("Tracking lost")));
+        assert!(notice(&app).contains("Tracking lost"));
+        // A real hold makes its frames lost: the user is told to move back, here and in the status bar.
+        app.near_hold = true;
+        assert!(notice(&app).contains("Move back"), "{}", notice(&app));
+        assert!(crate::ui_shell::status_tracking_text_for_test(&app).contains("Move back"));
+        // What the live AI mask needs from the user still comes first.
+        app.ai_status = ai_ready();
+        app.settings.live_ai_segment = true;
+        app.sync_live_ai_setting();
+        app.live_ai.publish_for_test(crate::live_ai::LivePhase::Lost);
+        assert_eq!(notice(&app), "Mask lost · click the object again");
     }
 
     #[test]
@@ -7823,7 +7837,7 @@ mod tests {
 
     #[test]
     fn the_second_feed_uses_available_space_and_can_be_turned_off() {
-        for (w, h, dual) in [(1440.0, 900.0, true), (1280.0, 800.0, true), (1280.0, 720.0, true), (1100.0, 680.0, true), (1100.0, 480.0, false)] {
+        for (w, h, dual) in [(1440.0, 900.0, true), (1280.0, 800.0, true), (1280.0, 720.0, true), (1100.0, 680.0, true), (1100.0, 480.0, false), (1100.0, 420.0, false), (1000.0, 380.0, false)] {
             let (mut app, ctx) = focus_app([640, 512]);
             app.inset_view = InsetView::Color;
             app.inset_view_manual = true;
@@ -7850,9 +7864,33 @@ mod tests {
             } else {
                 // One image with the switch (IR | Depth | Colour) above it.
                 assert!(l.secondary == egui::Rect::NOTHING);
-                assert!(l.settings.top() >= l.image.bottom() + 20., "reserve the note below the image");
+                // The note's row comes out of the picture's room: it never makes the card taller
+                // than the view, and where there is no room for it there is no note.
+                let noted = l.settings.top() >= l.image.bottom() + 20.;
+                let view_h = h - 58.0;
+                app.inset_secondary_off = true;
+                alert_frames(&mut app, &ctx, w, h);
+                let off = layout_of(&app);
+                if noted {
+                    assert!(l.card.bottom() <= view_h + 0.5, "{w}x{h}: the note fits in the view: {:?}", l.card);
+                } else {
+                    assert!(l.card.height() <= off.card.height() + 0.5, "{w}x{h}: no note, no extra height: {:?} vs {:?}", l.card, off.card);
+                }
             }
         }
+        // Between "the second feed fits" and "the picture is at its minimum" the note is shown,
+        // in its own row under the picture, and the card still fits the view.
+        let noted_at: Vec<f32> = (0..24).map(|i| 460.0 + 10.0 * i as f32).filter(|&h| {
+            let (mut app, ctx) = focus_app([640, 512]);
+            app.inset_view = InsetView::Color;
+            app.inset_view_manual = true;
+            app.previewing = false;
+            app.capture = Capture::Running;
+            alert_frames(&mut app, &ctx, 1100.0, h);
+            let l = layout_of(&app);
+            l.secondary_fitted.is_none() && l.settings.top() >= l.image.bottom() + 20. && l.card.bottom() <= h - 58.0 + 0.5
+        }).collect();
+        assert!(!noted_at.is_empty(), "some window height between the two shows the note");
     }
 
     #[test]

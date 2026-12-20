@@ -528,6 +528,9 @@ pub(crate) fn viewport_notice(app: &ScanCraftApp, t: &Tokens) -> Option<Notice> 
             Some(Notice::Alert(AlertLevel::Warning, "No centre depth · Range may show the background".into())),
         (None, Capture::Running) if app.relocated_at.is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1500)) => Some(Notice::Pill(t.agent_busy, "Re-locating…".to_string())),
         (None, Capture::Running) if ai_pill.is_some() => ai_pill.map(|m| Notice::Alert(AlertLevel::Warning, m)),
+        // A real near hold is the cause of what tracking shows meanwhile (its frames without
+        // geometry count as lost): the fix is to move back, not to aim at the scanned area.
+        (None, Capture::Running) if app.hybrid_too_near() => Some(Notice::Alert(AlertLevel::Warning, "Move back · Object too close to scan".into())),
         (None, Capture::Running) => match marker_groups_pill(app.overlay.as_ref(), app.tracking.as_ref(), &app.scan_config, true)
             .map(|m| (Tone::Warning, m))
             .or_else(|| tracking_pill_locating(app.tracking.as_ref(), &app.scan_config, app.locate_by_markers))
@@ -535,7 +538,6 @@ pub(crate) fn viewport_notice(app: &ScanCraftApp, t: &Tokens) -> Option<Notice> 
         {
             Some((Tone::Error, text)) => Some(Notice::Alert(AlertLevel::Error, with_calibration_progress(text, app.tracking.as_ref()))),
             Some((_, text)) => Some(Notice::Alert(AlertLevel::Warning, with_calibration_progress(text, app.tracking.as_ref()))),
-            None if app.hybrid_too_near() => Some(Notice::Alert(AlertLevel::Warning, "Move back · Object too close to scan".into())),
             None if app.stage == crate::model::Stage::Scan && app.turntable_state == Some(scancraft_pipeline::TurntableState::NoSupport) => {
                 Some(Notice::Alert(AlertLevel::Warning, crate::model::TURNTABLE_NO_SUPPORT.to_owned()))
             }
@@ -1455,6 +1457,9 @@ pub(crate) struct FocusGeom {
     pub primary_h: f32,
     /// The second feed and its slot height.
     pub secondary: Option<(crate::app::InsetView, f32)>,
+    /// The "Second view needs more height" row under the primary: only when a second view is
+    /// wanted, did not fit, and the row fits without pushing the card past its room.
+    pub height_note: bool,
 }
 
 /// Capture Focus applies on the Scan stage while a capture runs (Starting to Stopping, paused
@@ -1561,11 +1566,14 @@ pub(crate) fn focus_geometry(app: &ScanCraftApp, view_w: f32, content_h: f32) ->
         let h_s = natural_s.min((budget - natural_p).max(min_strip)).min(budget - min_primary);
         if h_s >= min_strip {
             let h_p = natural_p.min(budget - h_s);
-            return Some(FocusGeom { image_w, strip_w, primary_h: h_p.max(min_primary), secondary: Some((v, h_s)) });
+            return Some(FocusGeom { image_w, strip_w, primary_h: h_p.max(min_primary), secondary: Some((v, h_s)), height_note: false });
         }
     }
-    let budget = avail - fixed - if second.is_some() { 20.0 } else { 0.0 };
-    Some(FocusGeom { image_w, strip_w, primary_h: natural_p.min(budget).max(min_primary), secondary: None })
+    // The note's 20 pt row comes out of the picture's room, never on top of a picture already at
+    // its minimum (the card would grow past the view).
+    let height_note = second.is_some() && avail - fixed - 20.0 >= min_primary;
+    let budget = avail - fixed - if height_note { 20.0 } else { 0.0 };
+    Some(FocusGeom { image_w, strip_w, primary_h: natural_p.min(budget).max(min_primary), secondary: None, height_note })
 }
 
 /// Whether the marker legend goes under the second feed: it sits under the IR picture, which is
@@ -1763,7 +1771,7 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
                         image = slot;
                         let drawn = draw_feed(app, ui, slot, primary, live, "camera_image");
                         (fitted, caption, live_action) = (drawn.fitted, drawn.caption, drawn.live_action);
-                        if f.secondary.is_none() && secondary_view(app).is_some() {
+                        if f.height_note {
                             let (banner, _) = ui.allocate_exact_size(vec2(slot.width(), 20.0), Sense::hover());
                             ui.painter().rect_filled(banner, t.radius_sm, t.control_fill);
                             ui.painter().text(banner.center(), egui::Align2::CENTER_CENTER, "Second view needs more height", fonts::medium(t.font_label), t.text);

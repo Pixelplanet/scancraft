@@ -392,7 +392,7 @@ Tracking counts cover processed frames. The driver also replaced waiting frames 
 
 **Range.** Sample medians on B were about 160 mm in wide-range stereo and 356 mm in the capture depth. Projected cloud points covered the background. An experimental 120–320 mm replay found part geometry at about 145–200 mm but lost 140 frames. The idle camera uses Full-field depth, which can omit everything nearer than its preset. It now warns when there is off-centre depth but none at the centre. In the original 50ae61d build, Hybrid skipped the entire frame, including tracking and fusion, when at least 20 range samples are valid and at least 75% fall more than 10 mm inside the nearer of 200 mm and the configured minimum. Sparse updates could not restart fusion. The warning also covered a dominant foreground outside the selected window. That build replayed A and B with zero points, all 554 frames marked without geometry. The review below supersedes this behaviour.
 
-**Tracking.** No pass found a reliable support plane. With the new distance C had dense layers separated by about 100 mm in depth. In Hybrid Feature or Color turntable mode with the normal near range, the fallback tests each frame for a wide gap between substantial layers, retaining a margin behind the near layer. It masks the cloud and depth consistently. On the same C frames it tracked 225/225 with 45,758 points. For nine overlapping image pairs roughly four seconds apart, mutual SIFT matches on the box filtered by homography gave a median of the pairwise median minimum calibrated ray gaps of 6.74 mm originally and 0.24 mm after separation. Robust fits to the two main side faces gave 89.2° on D, 89.8° on E and 89.5° on G. The nominal shape is a sanity check. Neither the speed nor dimensions were independently measured.
+**Tracking.** No pass found a reliable support plane. With the new distance C had dense layers separated by about 100 mm in depth. In Hybrid Feature or Color turntable mode with the normal near range, the fallback tests each frame for a wide gap between substantial layers, retaining a margin behind the near layer. It masks the cloud and depth consistently. On the same C frames it tracked 225/225 with 45,758 points. For nine overlapping image pairs roughly four seconds apart, mutual SIFT matches on the box filtered by homography gave a median of the pairwise median minimum calibrated ray gaps of 6.74 mm originally and 0.24 mm after separation. Robust fits to the two main side faces gave 89.2° on D, 89.8° on E and 89.5° on G. The nominal shape is a sanity check. Neither the speed nor dimensions were independently measured. *(Superseded: 068d495 replaced this per-frame mask with a registration boundary fixed from the first view and fuses the whole view; see "Live turntable review fixes" and "Second review of the fix round" below.)*
 
 **Display.** The 800 pt cutoff predated the earlier review. A selected feed with no image could hide the second row, and Hybrid had no device depth for the Depth view. The camera now falls back to a ready feed without forgetting the selection, fits the second strip to available space and explains insufficient height. The Depth image reuses the coarse range map for display only. Headless checks cover all primary feeds at 1280×720, 1440×912, 1440×960 and 1920×1080. The owner's exact window was not visually inspected.
 
@@ -468,3 +468,37 @@ The first 13 rows use the historical settings. A–G are the live box recordings
 **Verification.** Release tests for the app, pipeline and I/O crates passed with 912 passed, 33 ignored and two filtered out by `--skip discovery`. The workspace release check for all targets completed without warnings. The private replays and labelled audits ran separately.
 
 **Next live check.** Use Hybrid HD, Normal, Color and explicit Continuous motion. Check a full turn for doubled edges and memory use, then use a steeper angle for the lid. Check one handheld Color orbit for continuous updates and false near holds. The UI tests were headless.
+
+## Second review of the fix round, 2026-12-20
+
+Four reviewers with an adversarial verifier each checked 50ae61d..068d495. Fixed here (branch
+`agent/tracking-appfix`, app only):
+
+- **Flaky end-to-end hold test.** Fusion merges in the background, so the points of unheld frame 2
+  arrived with held frame 3 on a slower or loaded machine (failed 3 of 3 runs on the owner's PC).
+  The test now waits for each frame's merge (`Tracker::flush`) and counts its points for it.
+- **Hold flicker.** Entry stays at 75 % near, release is now below 60 %, so a share wavering around
+  75 % as the part turns holds once instead of switching fusion on and off per frame.
+- **Move back hidden by Tracking lost.** The hold's own frames without geometry count as lost, so
+  the alert the hold exists for was never shown. A real hold now comes before every tracking
+  message in the viewport and the status bar (the live-mask instructions, Re-locating and Weak
+  projector signal stay first); test covers hold + Lost, the status bar and the live-mask prompt.
+- **Card taller than the view.** The "Second view needs more height" row is reserved only when it
+  fits without pushing the picture below its minimum; in shorter windows there is no note.
+
+Open, sent to an agent-pool flow (`crates/scancraft-pipeline`, `crates/scancraft-slam`):
+
+- Fusing the whole view on an unsupported turntable puts the static wall and desk into the cloud at
+  the object pose, smeared into arcs (G: 46,019 -> 1,716,806 points). That breaks "scenery only in
+  its proper position". Free-space carving cannot remove it, because the carving view is built from
+  the registration-cropped depth.
+- A static foreground of 500 points or more in front of the part becomes the only registration
+  input. The boundary is fixed from one frame and never re-armed. The first keyframe's spacing comes
+  from the whole cloud.
+- The task: choose the layers by motion with the turntable.
+
+Still open:
+- On an eligible pass the hold is still decided from the coarse range stereo alone.
+- Held frames with geometry track on the static background, so after a long hold the pose can be
+  stale by the platter's rotation.
+

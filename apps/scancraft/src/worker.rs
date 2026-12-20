@@ -2868,7 +2868,17 @@ mod tests {
             send.blocking_send(frame).unwrap();
             let update = updates.blocking_recv().unwrap();
             assert_eq!(update.near_hold, near, "frame {i}, {:?}", update.turntable_state);
-            if near { assert!(update.new_points.is_empty()); }
+            // Fusion merges in the background, so a frame's points can arrive with the next
+            // update (on a loaded or slower machine the unheld frame 2's points came with held
+            // frame 3). Wait for this frame's merge and count its points for it.
+            let late = {
+                let mut t = tracker.lock().unwrap();
+                t.flush();
+                t.take_new_points()
+            };
+            if near {
+                assert!(update.new_points.is_empty() && late.is_empty(), "frame {i} is held but fused {} + {} points", update.new_points.len(), late.len());
+            }
         }
         drop(send);
         rt.block_on(task).unwrap();

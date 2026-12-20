@@ -495,6 +495,37 @@ fn busy_with_note(app: &ScanCraftApp) -> bool {
     app.busy.as_ref().is_some_and(|b| app.carried_note.is_some() || app.session_note.as_ref().is_some_and(|n| &n.operation == b))
 }
 
+/// The status bar's tracking item: its dot colour and text.
+fn tracking_status_line(app: &ScanCraftApp, t: &Tokens) -> (egui::Color32, String) {
+    match (&app.tracking, app.capture) {
+        _ if app.weak_signal() => (t.warning, "Weak projector signal".to_string()),
+        // As in the viewport: a real near hold outranks what tracking shows (its frames count as lost).
+        _ if app.hybrid_too_near() => (t.warning, "Too close · Move back".to_string()),
+        (Some(s), Capture::Running | Capture::Paused) => match s.state {
+            scancraft_slam::TrackingState::Idle | scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow if s.laser_calibrating && s.laser_faint => {
+                (t.error, crate::ui_viewport::with_calibration_progress("Laser lines too faint to calibrate", Some(s)))
+            }
+            scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow if s.laser_calibrating => (t.warning, crate::ui_viewport::with_calibration_progress("Calibrating the laser lines", Some(s))),
+            scancraft_slam::TrackingState::Idle | scancraft_slam::TrackingState::Slow if s.too_fast_to_fuse => (t.warning, "Tracking (too fast to add points)".to_string()),
+            scancraft_slam::TrackingState::Slow => (t.warning, "Tracking (slow down)".to_string()),
+            scancraft_slam::TrackingState::Tracking if crate::ui_viewport::room_light_hint(s, &app.scan_config) => (t.warning, "Tracking (too much room light)".to_string()),
+            scancraft_slam::TrackingState::Tracking => (t.agent_ok, "Tracking".to_string()),
+            scancraft_slam::TrackingState::Lost => (t.error, "Tracking lost".to_string()),
+            // Laser modes wait for their first pose (markers, the dot pattern) and say for what.
+            scancraft_slam::TrackingState::Idle => match crate::ui_viewport::waiting_for(&app.scan_config, s.pose_without_points, s.laser_calibrating) {
+                Some(what) => (t.warning, crate::ui_viewport::with_calibration_progress(what, Some(s))),
+                None => (t.text_dim, "Tracking idle".to_string()),
+            },
+        },
+        _ => (t.text_dim.gamma_multiply(0.6), "Tracking —".to_string()),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn status_tracking_text_for_test(app: &ScanCraftApp) -> String {
+    tracking_status_line(app, &Tokens::get()).1
+}
+
 pub fn status_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
     let t = Tokens::get();
     // What the bar shows, gathered before it is created: its height depends on the message.
@@ -526,27 +557,7 @@ pub fn status_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         (true, _, Some(f)) => (format!("{f:.0} fps"), "Frames shown per second".to_string()),
         _ => ("— fps".to_string(), "No frames are arriving".to_string()),
     };
-    let (dot, tracking) = match (&app.tracking, app.capture) {
-        _ if app.weak_signal() => (t.warning, "Weak projector signal".to_string()),
-        (status, _) if app.hybrid_too_near() && !status.as_ref().is_some_and(|s| s.state == scancraft_slam::TrackingState::Lost) => (t.warning, "Too close · Move back".to_string()),
-        (Some(s), Capture::Running | Capture::Paused) => match s.state {
-            scancraft_slam::TrackingState::Idle | scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow if s.laser_calibrating && s.laser_faint => {
-                (t.error, crate::ui_viewport::with_calibration_progress("Laser lines too faint to calibrate", Some(s)))
-            }
-            scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow if s.laser_calibrating => (t.warning, crate::ui_viewport::with_calibration_progress("Calibrating the laser lines", Some(s))),
-            scancraft_slam::TrackingState::Idle | scancraft_slam::TrackingState::Slow if s.too_fast_to_fuse => (t.warning, "Tracking (too fast to add points)".to_string()),
-            scancraft_slam::TrackingState::Slow => (t.warning, "Tracking (slow down)".to_string()),
-            scancraft_slam::TrackingState::Tracking if crate::ui_viewport::room_light_hint(s, &app.scan_config) => (t.warning, "Tracking (too much room light)".to_string()),
-            scancraft_slam::TrackingState::Tracking => (t.agent_ok, "Tracking".to_string()),
-            scancraft_slam::TrackingState::Lost => (t.error, "Tracking lost".to_string()),
-            // Laser modes wait for their first pose (markers, the dot pattern) and say for what.
-            scancraft_slam::TrackingState::Idle => match crate::ui_viewport::waiting_for(&app.scan_config, s.pose_without_points, s.laser_calibrating) {
-                Some(what) => (t.warning, crate::ui_viewport::with_calibration_progress(what, Some(s))),
-                None => (t.text_dim, "Tracking idle".to_string()),
-            },
-        },
-        _ => (t.text_dim.gamma_multiply(0.6), "Tracking —".to_string()),
-    };
+    let (dot, tracking) = tracking_status_line(app, &t);
     let tone = if busy_with_note(app) { Tone::Warning } else { app.tone };
     let colour = match tone {
         Tone::Normal => t.text,
