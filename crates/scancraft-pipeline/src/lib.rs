@@ -1464,6 +1464,9 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
             let mut filter = TurntableFilter::new(depth, turntable);
             if automatic_support {
                 filter = filter.require_visible_support();
+                if config.light == LightSource::HybridHd {
+                    filter.hybrid_background(min_mm);
+                }
             } else if filter.pose_led() {
                 filter.defer_lines();
             }

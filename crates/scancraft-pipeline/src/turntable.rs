@@ -307,7 +307,9 @@ pub struct TurntableFilter {
     pooled_frames: usize,
     /// Feature/Color passes need a visible support surface before discarding points.
     require_support: bool,
-    /// Handheld geometry is passed through while support is unconfirmed.
+    /// Only Hybrid with the normal near range has been validated for
+    /// separating a distant layer without a visible support plane.
+    split_distant_layer: bool,
     uncropped: bool,
     retry_frames: usize,
     retry_start_rotation: Option<glam::Quat>,
@@ -392,6 +394,7 @@ impl TurntableFilter {
             pool: Vec::new(),
             pooled_frames: 0,
             require_support: false,
+            split_distant_layer: false,
             uncropped: false,
             retry_frames: 0,
             retry_start_rotation: None,
@@ -422,6 +425,16 @@ impl TurntableFilter {
     pub(crate) fn require_visible_support(mut self) -> Self {
         self.require_support = true;
         self
+    }
+
+    pub(crate) fn hybrid_background(&mut self, near_mm: f32) {
+        // A tightened near window may remove most of the rotating part
+        // before we even see it. Splitting on the remainder is unstable.
+        self.split_distant_layer = near_mm <= 200.0;
+    }
+
+    fn without_support(&self, geometry: FrameGeometry) -> FrameGeometry {
+        if self.split_distant_layer { separate_background(geometry) } else { geometry }
     }
 
     pub fn defer_lines(&mut self) {
@@ -1165,11 +1178,11 @@ impl TurntableFilter {
         let retrying = self.uncropped;
         if retrying {
             if self.retry_stopped {
-                return Some(geometry);
+                return Some(self.without_support(geometry));
             }
             self.retry_frames += 1;
             if self.retry_frames < 5 {
-                return Some(geometry);
+                return Some(self.without_support(geometry));
             }
             self.retry_frames = 0;
         }
@@ -1217,9 +1230,9 @@ impl TurntableFilter {
                 None if self.require_support => {
                     self.uncropped = true;
                     if !retrying {
-                        log::warn!("turntable: no confident table or platter under the object; capturing without a turntable crop");
+                        log::warn!("turntable: no support plane, checking for a separated background");
                     }
-                    return Some(geometry);
+                    return Some(self.without_support(geometry));
                 }
                 None => {
                     log::warn!("turntable: no table plane with an object on it found yet");
@@ -1259,6 +1272,44 @@ impl TurntableFilter {
         };
         Some(FrameGeometry { cloud, depth, depth_cropped })
     }
+}
+
+/// On a dark platter there may be no plane to fit. A remote wall can then
+/// outvote the moving surface in both ICP and colour. Only split at a wide
+/// empty interval between substantial depth layers. Recompute it each frame
+/// so the boundary follows the observed part rather than a fixed radius.
+fn separate_background(mut g: FrameGeometry) -> FrameGeometry {
+    let n = g.cloud.len();
+    if n < 1000 { return g; }
+    let mut bins = [0usize; 256];
+    for p in &g.cloud.points {
+        let i = (p.position[1] / 5.0) as usize;
+        if let Some(b) = bins.get_mut(i) { *b += 1; }
+    }
+    let mut front = 0;
+    let mut last = 0;
+    for (i, &count) in bins.iter().enumerate() {
+        if count < 5 { continue; }
+        // A broadside face can have tens of thousands of samples. A wall
+        // far behind it can still anchor tracking even below 20% of the cloud.
+        let rear_min = if i >= last + 30 { 500 } else { n / 5 };
+        if i >= last + 15 && front >= (n / 10).max(500) && n - front >= rear_min {
+            // Leave room for sparse samples near the rear face.
+            let limit = (i - 3) as f32 * 5.0;
+            g.cloud.points.retain(|p| p.position[1] < limit);
+            g.cloud.recompute_bbox();
+            if let Some(d) = &mut g.depth {
+                for pixel in &mut d.data {
+                    if *pixel as f32 * d.scale_mm >= limit { *pixel = 0; }
+                }
+                g.depth_cropped = true;
+            }
+            break;
+        }
+        front += count;
+        last = i;
+    }
+    g
 }
 
 /// Angular coverage (degrees, 0..=360) of `points` around `center` in the plane with this
@@ -2592,6 +2643,49 @@ mod tests {
     #[test]
     fn visible_support_around_a_wide_opaque_cylinder() {
         opaque_object_has_visible_support(true);
+    }
+
+    #[test]
+    fn separated_background_does_not_anchor_an_unsupported_turntable() {
+        let config = TurntableConfig { init_frames: 1, ..Default::default() };
+        let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), config).require_visible_support();
+        let mut points = Vec::new();
+        for y in [250., 280., 450., 490.] {
+            for x in 0..50 {
+                for z in 0..40 {
+                    points.push(scancraft_core::Point3D::new([x as f32, y, z as f32]));
+                }
+            }
+        }
+        let cloud = PointCloud::from_points(points);
+        filter.hybrid_background(250.);
+        assert_eq!(filter.without_support(FrameGeometry { cloud: cloud.clone(), ..Default::default() }).cloud.len(), cloud.len());
+        filter.hybrid_background(200.);
+        for _ in 0..8 {
+            let depth = scancraft_core::DepthMap::new(4, 1, 0.1, vec![2500, 2800, 4500, 4900]);
+            let g = filter.filter_geometry(FrameGeometry { cloud: cloud.clone(), depth: Some(depth), depth_cropped: false }).unwrap();
+            assert_eq!(g.depth.unwrap().data, vec![2500, 2800, 0, 0]);
+            assert_eq!(g.cloud.len(), 4000);
+            assert!(g.cloud.points.iter().all(|p| p.position[1] <= 280.));
+        }
+    }
+
+    #[test]
+    fn a_dense_front_face_cannot_hide_a_distinct_remote_wall() {
+        let mut points = vec![scancraft_core::Point3D::new([0., 240., 0.]); 6000];
+        points.extend(vec![scancraft_core::Point3D::new([0., 450., 0.]); 800]);
+        let g = separate_background(FrameGeometry { cloud: PointCloud::from_points(points), ..Default::default() });
+        assert_eq!(g.cloud.len(), 6000);
+    }
+
+    #[test]
+    fn continuous_depth_and_small_foreground_clutter_do_not_cut_the_part() {
+        let mut points = vec![scancraft_core::Point3D::new([0., 180., 0.]); 40];
+        for i in 0..4000 {
+            points.push(scancraft_core::Point3D::new([0., 300. + (i % 230) as f32, 0.]));
+        }
+        let g = separate_background(FrameGeometry { cloud: PointCloud::from_points(points), ..Default::default() });
+        assert_eq!(g.cloud.len(), 4040);
     }
 
     #[test]
