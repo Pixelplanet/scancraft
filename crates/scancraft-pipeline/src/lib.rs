@@ -1000,6 +1000,19 @@ impl PassPipeline {
         if self.axis_mode.is_some() {
             let model = if axis_active { self.axis_mode.as_ref().unwrap().model_for(frame.timestamp_ms) } else { None };
             tracker.set_turn_axis_model(model);
+        } else {
+            // The mode was abandoned mid-pass (no separable support): do not leave a stale
+            // one-angle model on the tracker.
+            tracker.set_turn_axis_model(None);
+        }
+        // Bounded patience (review finding H2): with no split of any kind the safe start would
+        // fuse nothing forever and say nothing. Give up on the mode, fuse what it stored like
+        // the base would, and continue the pass without it.
+        if axis_active && self.axis_mode.as_ref().is_some_and(|m| m.should_abandon()) {
+            log::warn!("turntable axis: no separable support after {} frames; continuing the pass without the axis mode", crate::turntable_axis::ABANDON_FRAMES);
+            self.axis_mode = None;
+            tracker.set_turn_axis_model(None);
+            tracker.rebuild();
         }
         // The turntable filter crops with the predicted pose (object frame); while the tracker
         // locates in an existing model that pose is not in the model's frame yet.
@@ -1074,17 +1087,19 @@ impl PassPipeline {
         if axis_active && fuse {
             if let Some(mode) = self.axis_mode.as_mut() {
                 if mode.defers_fusion() {
-                    axis_store = Some(match &full_cloud {
+                    let full = match &full_cloud {
                         Some(full) => full.clone(),
                         None => geometry.cloud.clone(),
-                    });
+                    };
                     // The near-layer split is chosen once from the full cloud (kept for the
                     // keyframes) and reused by the volume derivation; a source that did not
                     // split its own registration view (all but Hybrid HD) gets it applied here.
-                    mode.observe_near_limit(axis_store.as_ref().expect("axis store set"));
+                    // Without a depth gap it falls back to rejecting static scenery by motion.
+                    mode.observe_near_limit(&full);
                     if full_cloud.is_none() {
                         mode.split_near_layer(&mut geometry);
                     }
+                    axis_store = Some(full);
                     // While deferred, the store replaces the full cloud: nothing is fused.
                     full_cloud = None;
                 }

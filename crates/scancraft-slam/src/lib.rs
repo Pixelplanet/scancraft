@@ -1516,7 +1516,8 @@ impl Tracker {
     /// Re-fuses all kept keyframes at their stored poses. Pending new points are dropped and
     /// [`model_revision`](Self::model_revision) increases; callers should replace their copy of the
     /// model with [`fused_points`](Self::fused_points) (or use [`take_update`](Self::take_update)).
-    fn rebuild(&mut self) {
+    /// Public for the pipeline's axis-mode abandon path (continue the pass without the mode).
+    pub fn rebuild(&mut self) {
         self.clear_support();
         self.last_accepted = None;
         let jobs = self.rebuild_jobs(None);

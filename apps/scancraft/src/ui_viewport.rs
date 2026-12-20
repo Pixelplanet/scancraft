@@ -2334,6 +2334,7 @@ mod tests {
             room_light: false,
             too_fast_to_fuse: false,
             locating: false,
+            axis_refused: false,
         };
         let overlay = |sets: Option<MarkerSets>, two_groups| ImageOverlay { width: 640, height: 512, points: Vec::new(), map: Vec::new(), stale: false, sets, two_groups };
         let turntable = ScanConfig { tracking: TrackingMode::Marker, turntable_mode: TurntableMode::TurntableContinuous, ..ScanConfig::default() };
@@ -2382,6 +2383,7 @@ mod tests {
             room_light: false,
             too_fast_to_fuse: false,
             locating: true,
+            axis_refused: false,
         };
         let cross_marker = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker, ..ScanConfig::default() };
         let full = ScanConfig::default();
@@ -2416,6 +2418,7 @@ mod tests {
             room_light: false,
             too_fast_to_fuse: false,
             locating: false,
+            axis_refused: false,
         };
         let pill = |state, config: &ScanConfig| tracking_pill(Some(&st(state)), config);
         let cross_marker = mode(LightSource::CrossLines, TrackingMode::Marker);
@@ -2457,6 +2460,7 @@ mod tests {
             room_light: false,
             too_fast_to_fuse: false,
             locating: false,
+            axis_refused: false,
         };
         for tracking in [TrackingMode::Marker, TrackingMode::GlobalMarker, TrackingMode::Color] {
             let config = ScanConfig { light: LightSource::CrossLines, tracking, ..ScanConfig::default() };
@@ -2487,6 +2491,7 @@ mod tests {
             room_light: false,
             too_fast_to_fuse: false,
             locating: false,
+            axis_refused: false,
         };
         let marker = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker, ..ScanConfig::default() };
         let color = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Color, ..ScanConfig::default() };
@@ -2535,6 +2540,7 @@ mod tests {
             room_light,
             too_fast_to_fuse,
             locating: false,
+            axis_refused: false,
         };
         for tracking in [TrackingMode::Marker, TrackingMode::Feature] {
             // The General preset's camera, where the room-light test was measured.

@@ -24,6 +24,11 @@ use crate::FrameGeometry;
 /// along the fitted direction (a stationary platter's pose jitter cancels out and never
 /// reaches this, where a sum of unsigned pair angles would accumulate it into a bogus fit).
 pub const MIN_TURN_DEG: f32 = 30.0;
+/// Frames in `Collecting` with no split at all (neither a depth gap nor separable motion)
+/// before the mode gives up and the pass continues without it, with a log line instead of
+/// silence.
+pub(crate) const ABANDON_FRAMES: usize = 90;
+
 /// Least consecutive pose pairs in the fit.
 pub const MIN_PAIRS: usize = 6;
 /// A screw pair spans at least this much turn (deg): below it the pair's screw direction is
@@ -551,6 +556,8 @@ pub struct AxisMode {
     near_split_tried: bool,
     /// Consecutive frames the tracker refused as off the fitted axis ([`MAX_AXIS_REFUSALS`]).
     axis_refusals: usize,
+    /// Deferred frames seen in `Collecting` without any split (for [`ABANDON_FRAMES`]).
+    collecting_frames: usize,
 }
 
 impl AxisMode {
@@ -571,6 +578,7 @@ impl AxisMode {
             near_limit_mm: None,
             near_split_tried: false,
             axis_refusals: 0,
+            collecting_frames: 0,
         }
     }
 
@@ -747,6 +755,20 @@ impl AxisMode {
             self.near_split_tried = true;
             self.near_limit_mm = crate::turntable::registration_limit(full);
         }
+        // Count deferred frames without any split: with no depth gap behind the near layer
+        // (a wall right behind the platter) the safe start cannot separate the turning
+        // assembly from the scenery, and [`should_abandon`](Self::should_abandon) eventually
+        // gives up on the mode instead of fusing nothing forever (review finding H2).
+        if self.near_limit_mm.is_none() && self.phase == AxisPhase::Collecting && full.len() >= 1000 {
+            self.collecting_frames += 1;
+        }
+    }
+
+    /// No split has engaged after [`ABANDON_FRAMES`] deferred frames: the mode cannot start
+    /// here (a wall right behind the platter leaves no depth gap), and the pass should
+    /// continue without it rather than fuse nothing forever, silently (review finding H2).
+    pub fn should_abandon(&self) -> bool {
+        self.phase == AxisPhase::Collecting && self.near_limit_mm.is_none() && self.collecting_frames >= ABANDON_FRAMES
     }
 
     /// The safe start's registration view for a depth source that did not split its own

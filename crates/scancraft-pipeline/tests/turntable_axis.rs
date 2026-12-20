@@ -744,3 +744,35 @@ fn axis_mode_drops_a_fit_that_keeps_refusing_the_motion() {
     }
     assert!(refitted, "no refit after the drop");
 }
+
+/// Review finding H2: a static wall right behind the platter leaves no depth gap, so the
+/// near-layer split finds nothing and — before the fix — the safe start deferred fusion
+/// forever: the phase stayed `Collecting`, nothing fused and nothing said so. The mode now
+/// gives up after `ABANDON_FRAMES` split-less frames (with a log line), rebuilds the model
+/// from what it stored and lets the pass continue without it, like the base would.
+///
+/// Making the mode actually WORK through a wall (rejecting the static scenery by its motion
+/// over a few frames) was attempted with two mask designs (sensor-voxel motion and per-pixel
+/// depth change) and did not hold up: the moving set is edge-dominated and starves
+/// registration, and a fixed mask goes stale as the object turns. That remains a follow-up;
+/// this test pins the graceful fallback instead of silent zero fusion.
+#[test]
+fn static_wall_behind_the_platter_abandons_the_mode_instead_of_fusing_nothing() {
+    let config = nosupport_config(TrackingMode::Feature);
+    let motion = MockMotion { static_wall: true, ..nosupport_motion(1.5) };
+    let mut pipeline = scancraft_pipeline::pipeline_for(&config, 150.0, 700.0).unwrap();
+    let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, imu_to_sensor: Some(Quat::IDENTITY), ..TrackerConfig::default() });
+    let mut abandoned_at: Option<u64> = None;
+    for i in 1..=200u64 {
+        let mut frame = MockDevice::scan_frame(&config, &motion, i);
+        add_depth_noise(&mut frame, i);
+        let _ = pipeline.process(&frame, &mut tracker);
+        if abandoned_at.is_none() && pipeline.axis_mode().is_none() {
+            abandoned_at = Some(i);
+        }
+    }
+    let abandoned = abandoned_at.expect("the mode never gave up: the pass fuses nothing forever, silently");
+    println!("wall scene: mode abandoned at frame {abandoned}, fused {} points afterwards", tracker.fused_points().len());
+    assert!(abandoned <= 120, "abandoned only at frame {abandoned}");
+    assert!(tracker.fused_points().len() > 10_000, "only {} points fused after the abandon (the pass still produces nothing)", tracker.fused_points().len());
+}
