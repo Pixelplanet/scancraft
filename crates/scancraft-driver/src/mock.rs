@@ -260,6 +260,8 @@ struct SceneState {
     /// Turntable angle about the world z axis, radians.
     angle: f32,
     static_table: bool,
+    /// The static wall behind the turntable ([`MockMotion::static_wall`]).
+    static_wall: bool,
     /// Marker stickers on the static table top too: the first this many of
     /// [`MOCK_TABLE_MARKERS`].
     table_markers: usize,
@@ -651,7 +653,7 @@ fn trace_scene_at(orig: Vec3, dir: Vec3, scene: &SceneState) -> Option<RayHit> {
         }
     }
     // A static wall behind the turntable (in range of the depth window above the objects).
-    if scene.static_table && dir.y > 1e-6 {
+    if scene.static_table && scene.static_wall && dir.y > 1e-6 {
         let t = (STATIC_WALL_Y - orig.y) / dir.y;
         let pos = orig + dir * t;
         if t > 1e-3 && pos.x.abs() < 400.0 && (-scene.platter_height_mm..400.0).contains(&pos.z) && best.is_none_or(|b| t < b.t) {
@@ -910,6 +912,15 @@ pub struct MockMotion {
     /// other objects) carrying a material texture that turns with it, so only colour
     /// features can see its turn. Default false (the usual three-object scene).
     pub smooth_textured_vase: bool,
+    /// Tests: a fixed camera elevation for the turntable view instead of [`TURNTABLE_ELEVATION_DEG`]
+    /// (a steep view the support-plane search refuses, so the pass runs without support).
+    pub view_elevation_deg: Option<f32>,
+    /// Tests: added to the turntable scene's angle (with `turntable_step_rad` 0, a stopped
+    /// platter; with a nonzero offset per segment, a stop and restart stitched from segments).
+    pub angle_offset_rad: f32,
+    /// Tests: the static wall behind the turntable scene is omitted (the table stays), so a
+    /// steep view sees only the turning assembly and the table below it. Default true.
+    pub static_wall: bool,
 }
 
 /// A held scanner's motion in a turntable pass: smooth swings of the view direction about the
@@ -949,7 +960,7 @@ impl MockSway {
 impl Default for MockMotion {
     fn default() -> Self {
         // A manual turntable turned by hand: ~18 degrees a second (a turn in 20 s) at 15 fps.
-        Self { orbit_step_rad: ORBIT_STEP_RAD, turntable_step_rad: 1.2f32.to_radians(), period_ms: 66, disturb_frames: None, late_color_every: None, hand_turn: None, table_markers: 0, platter_height_mm: 8., turn_every: 0, sway: None, smooth_textured_vase: false }
+        Self { orbit_step_rad: ORBIT_STEP_RAD, turntable_step_rad: 1.2f32.to_radians(), period_ms: 66, disturb_frames: None, late_color_every: None, hand_turn: None, table_markers: 0, platter_height_mm: 8., turn_every: 0, sway: None, smooth_textured_vase: false, view_elevation_deg: None, angle_offset_rad: 0.0, static_wall: true }
     }
 }
 
@@ -1208,7 +1219,7 @@ impl MockDevice {
                 Some((from, to)) => {
                     // Every frame after the first is a step of the scanner or, in the window, of the hand.
                     let turned = (2..=frame_index).filter(|f| (from..=to).contains(f)).count() as f32;
-                    let scene = SceneState { angle: turned * motion.turntable_step_rad, static_table: true, table_markers: motion.table_markers, platter_height_mm: motion.platter_height_mm, smooth_textured_vase: motion.smooth_textured_vase };
+                    let scene = SceneState { angle: turned * motion.turntable_step_rad, static_table: true, static_wall: motion.static_wall, table_markers: motion.table_markers, platter_height_mm: motion.platter_height_mm, smooth_textured_vase: motion.smooth_textured_vase };
                     (CameraRig::new(640, 512, (step - turned) * motion.orbit_step_rad), scene, false)
                 }
                 None => (CameraRig::new(640, 512, step * motion.orbit_step_rad), SceneState::default(), false),
@@ -1216,8 +1227,12 @@ impl MockDevice {
         } else {
             let every = motion.turn_every.max(1) as f32;
             let turned = (step / every).floor() * every;
-            let scene = SceneState { angle: turned * motion.turntable_step_rad, static_table: true, table_markers: motion.table_markers, platter_height_mm: motion.platter_height_mm, smooth_textured_vase: motion.smooth_textured_vase };
-            let (yaw, elevation, distance) = motion.sway.map_or((0.0, TURNTABLE_ELEVATION_DEG, TURNTABLE_DISTANCE_MM), |s| s.view(step));
+            let scene = SceneState { angle: turned * motion.turntable_step_rad + motion.angle_offset_rad, static_table: true, static_wall: motion.static_wall, table_markers: motion.table_markers, platter_height_mm: motion.platter_height_mm, smooth_textured_vase: motion.smooth_textured_vase };
+            let base_elevation = motion.view_elevation_deg.unwrap_or(TURNTABLE_ELEVATION_DEG);
+            let (yaw, elevation, distance) = motion.sway.map_or((0.0, base_elevation, TURNTABLE_DISTANCE_MM), |s| {
+                let (y, e, d) = s.view(step);
+                (y, e + base_elevation - TURNTABLE_ELEVATION_DEG, d)
+            });
             (CameraRig::looking(640, 512, yaw, elevation, distance), scene, true)
         };
         if motion.disturb_frames.is_some_and(|(a, b)| (a..=b).contains(&frame_index)) {

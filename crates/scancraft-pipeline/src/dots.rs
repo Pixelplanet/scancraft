@@ -178,7 +178,7 @@ impl DotsPose {
         let pose: Option<Box<dyn PoseEstimator>> = if color { Some(Box::new(crate::color::ColorPoseEstimator::new(min_mm, max_mm))) } else { None };
         let min_points = Arc::new(AtomicUsize::new(MIN_DOT_POINTS_TO_START));
         let (depth, volume) = DotsDepth::gated(min_mm, max_mm, min_points.clone());
-        Self { inner: PassPipeline { color_estimate_ms: None, depth: Box::new(depth), pose, color: None, auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(), distance_samples_mm: None }, tracker: Tracker::new(), min_points, last_state: None, sensor_region: None, inner_region: None, region_seen: false, volume }
+        Self { inner: PassPipeline { color_estimate_ms: None, depth: Box::new(depth), pose, color: None, auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(), distance_samples_mm: None, axis_mode: None }, tracker: Tracker::new(), min_points, last_state: None, sensor_region: None, inner_region: None, region_seen: false, volume }
     }
 }
 
@@ -366,7 +366,7 @@ mod tests {
         let mut dots = DotsPose::new(200.0, 600.0, true);
         dots.inner.depth = Box::new(DensePatch);
         dots.inner.pose = Some(Box::new(TruePose));
-        let mut p = PassPipeline { color_estimate_ms: None, depth: Box::new(Lines), pose: Some(Box::new(dots)), color: Some(scancraft_color::ColorRecorder::default()), auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(), distance_samples_mm: None };
+        let mut p = PassPipeline { color_estimate_ms: None, depth: Box::new(Lines), pose: Some(Box::new(dots)), color: Some(scancraft_color::ColorRecorder::default()), auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(), distance_samples_mm: None, axis_mode: None };
         let mut tracker = Tracker::new();
         let mut worst = 0.0f32;
         for i in 1..=8u64 {

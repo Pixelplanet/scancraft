@@ -1,0 +1,568 @@
+//! Unsupported turntable passes (`NoSupport`): the platter axis fitted from motion, the crop to
+//! the volume that turns about it, the one-angle motion model and loop closure
+//! (docs/reports/2026-12-20-turntable-axis.md).
+//!
+//! End to end through `Pipeline` and `Tracker` on the simulator's turntable scene seen from a
+//! steep view (65 deg elevation) that the support-plane search refuses, so the pass runs in
+//! `NoSupport`: a fixed scanner, a turning platter with the vase / canister / block on it, and a
+//! static desk ring around it. Depth noise grows with distance (0.2 mm at 300 mm, 1 mm at
+//! 700 mm). The true pose is never fed to the code under test; assertions are against the
+//! simulator's truth.
+//!
+//! `cargo test --release -p scancraft-pipeline --test turntable_axis -- --nocapture`
+
+use glam::{Quat, Vec3};
+use scancraft_core::Transform;
+use scancraft_driver::mock::{MockDevice, MockMotion};
+use scancraft_driver::{ScanConfig, TrackingMode, TurntableMode};
+use scancraft_pipeline::{AxisPhase, TurntableState};
+use scancraft_slam::{Tracker, TrackerConfig, TrackingState};
+
+fn compose(a: &Transform, b: &Transform) -> Transform {
+    Transform::from_rotation_translation((a.rotation * b.rotation).normalize(), a.rotation * b.translation + a.translation)
+}
+
+/// The view the support search refuses: a steep 65 deg elevation (the table normal's component
+/// along the sensor's up axis is cos(65 deg) = 0.42 < 0.5, so no support plane qualifies) over a
+/// platter floating `platter_height_mm` above the static table, with no wall behind. The table
+/// stays in the depth window (150-700 mm): behind a clear depth gap, so the near-layer split
+/// can separate the turning assembly from it — and without the crop it would smear.
+const STEEP_ELEVATION_DEG: f32 = 65.0;
+const PLATTER_HEIGHT_MM: f32 = 220.0;
+
+fn nosupport_motion(step_deg: f32) -> MockMotion {
+    MockMotion {
+        turntable_step_rad: step_deg.to_radians(),
+        platter_height_mm: PLATTER_HEIGHT_MM,
+        view_elevation_deg: Some(STEEP_ELEVATION_DEG),
+        static_wall: false,
+        ..MockMotion::default()
+    }
+}
+
+fn nosupport_config(tracking: TrackingMode) -> ScanConfig {
+    ScanConfig {
+        turntable_mode: TurntableMode::TurntableContinuous,
+        tracking,
+        color_texture: false,
+        ..ScanConfig::default()
+    }
+}
+
+/// Adds deterministic depth noise that grows with distance (0.2 mm at 300 mm, 1 mm at 700 mm)
+/// to a frame's depth image, quantised to the depth scale. Never touches poses.
+fn add_depth_noise(frame: &mut scancraft_core::SensorFrame, frame_index: u64) {
+    let Some(depth) = frame.depth.as_mut() else { return };
+    let scale = depth.scale_mm;
+    for (i, raw) in depth.data.iter_mut().enumerate() {
+        if *raw == 0 {
+            continue;
+        }
+        let z = *raw as f32 * scale;
+        let sigma = (0.2 + (z - 300.0).max(0.0) * (0.8 / 400.0)).min(1.0);
+        // Deterministic hash noise in [-1, 1].
+        let h = (i as u64).wrapping_mul(2654435761).wrapping_add(frame_index.wrapping_mul(40503));
+        let n = ((h >> 16) & 0xffff) as f32 / 32768.0 - 1.0;
+        let noisy = z + n * sigma;
+        *raw = (noisy / scale).round().clamp(1.0, 60000.0) as u16;
+    }
+}
+
+struct Run {
+    tracked: usize,
+    lost: usize,
+    /// Frames until the axis was accepted (0-based frame index), and until cropping started.
+    axis_frame: Option<u64>,
+    crop_frame: Option<u64>,
+    closures: usize,
+    /// Pose error (relative to the first tracked frame) after cropping started: max and final.
+    max_rot_err_deg: f32,
+    max_trans_err_mm: f32,
+    final_rot_err_deg: f32,
+    /// Pose error over every accepted frame once the axis was known (a symmetric re-lock would
+    /// show up here), and the first frame after a gap that was accepted again.
+    max_rot_after_axis_deg: f32,
+    resumed_at: Option<u64>,
+    /// Fused points in the turntable frame.
+    points: Vec<Vec3>,
+    fit: Option<scancraft_pipeline::AxisFit>,
+    volume: Option<scancraft_pipeline::AxisVolume>,
+    /// (truth axis point, truth axis dir) in the tracker's world frame.
+    truth_axis: (Vec3, Vec3),
+}
+
+fn run(tracking: TrackingMode, frames: u64, motion: MockMotion, gap: Option<(u64, u64)>) -> Run {
+    let config = nosupport_config(tracking);
+    let mut pipeline = scancraft_pipeline::pipeline_for(&config, 150.0, 700.0).unwrap();
+    let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, imu_to_sensor: Some(Quat::IDENTITY), ..TrackerConfig::default() });
+    let (mut tracked, mut lost) = (0usize, 0usize);
+    let mut first: Option<(Transform, Transform)> = None;
+    let (mut axis_frame, mut crop_frame) = (None, None);
+    let (mut max_rot, mut max_trans, mut final_rot) = (0.0f32, 0.0f32, 0.0f32);
+    let (mut max_rot_axis, mut resumed_at) = (0.0f32, None);
+    let (mut in_gap, mut awaiting_resume) = (false, false);
+    let mut saw_nosupport = false;
+    for i in 1..=frames {
+        let mut frame = MockDevice::scan_frame(&config, &motion, i);
+        add_depth_noise(&mut frame, i);
+        // A gap: the depth arrives empty (the stream dropped out), so the pipeline has no
+        // geometry and the tracker is not fed — the frames after it must re-lock on their own.
+        let gap_now = gap.is_some_and(|(a, b)| (a..=b).contains(&i));
+        if gap_now {
+            if let Some(d) = frame.depth.as_mut() {
+                for px in d.data.iter_mut() {
+                    *px = 0;
+                }
+            }
+        }
+        if in_gap && !gap_now {
+            awaiting_resume = true;
+        }
+        in_gap = gap_now;
+        let Some(status) = pipeline.process(&frame, &mut tracker) else { continue };
+        if awaiting_resume && status.state != TrackingState::Lost {
+            resumed_at = Some(i);
+            awaiting_resume = false;
+        }
+        if pipeline.turntable_state() == Some(TurntableState::NoSupport) {
+            saw_nosupport = true;
+        }
+        let mode = pipeline.axis_mode().expect("axis mode on an eligible pass");
+        if axis_frame.is_none() && mode.fit().is_some() {
+            axis_frame = Some(i);
+        }
+        if crop_frame.is_none() && mode.phase() == AxisPhase::Cropping {
+            crop_frame = Some(i);
+        }
+        if status.state == TrackingState::Lost {
+            lost += 1;
+            continue;
+        }
+        tracked += 1;
+        let truth = MockDevice::scan_truth(&config, &motion, i);
+        let (t0, p0) = *first.get_or_insert((truth, status.current_pose));
+        let want = compose(&t0.inverse(), &truth);
+        let got = compose(&p0.inverse(), &status.current_pose);
+        let err = want.rotation.angle_between(got.rotation).to_degrees();
+        if crop_frame.is_some() {
+            max_rot = max_rot.max(err);
+            max_trans = max_trans.max((want.translation - got.translation).length());
+        }
+        if axis_frame.is_some() {
+            max_rot_axis = max_rot_axis.max(err);
+        }
+        final_rot = err;
+    }
+    assert!(saw_nosupport, "the steep view must really run in NoSupport");
+    let (t0, p0) = first.expect("tracking started");
+    let to_turntable = compose(&t0, &p0.inverse());
+    // The simulator's platter axis (turntable frame: the z axis through the origin) in the
+    // tracker's world frame.
+    let inv = to_turntable.inverse();
+    let truth_axis = (inv.transform_point3(Vec3::ZERO), (inv.rotation * Vec3::Z).normalize());
+    let points = tracker.fused_points().iter().map(|p| to_turntable.transform_point3(Vec3::from(p.position))).collect();
+    let mode = pipeline.axis_mode().unwrap();
+    Run {
+        tracked,
+        lost,
+        axis_frame,
+        crop_frame,
+        closures: mode.closures(),
+        max_rot_err_deg: max_rot,
+        max_trans_err_mm: max_trans,
+        final_rot_err_deg: final_rot,
+        max_rot_after_axis_deg: max_rot_axis,
+        resumed_at,
+        points,
+        fit: mode.fit(),
+        volume: mode.volume(),
+        truth_axis,
+    }
+}
+
+/// Distance between two (nearly parallel) lines given a point and a unit direction each.
+fn line_distance(p0: Vec3, d0: Vec3, p1: Vec3, d1: Vec3) -> f32 {
+    let n = d0.cross(d1);
+    if n.length_squared() < 1e-12 {
+        // Parallel: perpendicular distance between the lines.
+        let d = p1 - p0;
+        return (d - d0 * d.dot(d0)).length();
+    }
+    ((p1 - p0).dot(n.normalize())).abs()
+}
+
+/// The static desk of the turntable scene (turntable frame): below the platter (its bottom is
+/// at z = -8, the desk 220 mm below that). Points of the turning assembly itself — platter top
+/// and rim, the objects — are at their true position and legitimate.
+fn on_static_desk(p: Vec3) -> bool {
+    p.z < -12.0
+}
+
+/// The simulator's vase radius at height `z` and angle `angle` (turntable frame; `mock.rs`).
+fn vase_radius(z: f32, angle: f32) -> f32 {
+    let dz = z - 55.0;
+    let contour = 32.0 + 9.0 * (dz * 0.055).cos() - (dz * 0.015).powi(2) * 8.0;
+    (contour + 2.5 * (6.0 * angle).sin()).max(14.0)
+}
+
+#[test]
+fn no_support_pass_fits_the_axis_crops_the_desk_and_fuses_the_object() {
+    for tracking in [TrackingMode::Feature, TrackingMode::Color] {
+        let motion = nosupport_motion(1.5);
+        let frames = 150u64; // 225 deg of turn
+        let r = run(tracking, frames, motion, None);
+        println!(
+            "{tracking:?}: {} tracked, {} lost; axis at frame {:?}, cropping at {:?}; fit {:?}; volume {:?}",
+            r.tracked, r.lost, r.axis_frame, r.crop_frame, r.fit, r.volume
+        );
+        // The axis was fitted from motion and the volume derived from the keyframes. The
+        // fitted direction's sign is arbitrary (a rotation about +d by -a is the same motion),
+        // so the direction is compared up to sign; the position is a line distance.
+        let fit = r.fit.expect("the axis is fitted from the accepted poses");
+        let dir_err = fit.axis.dir.angle_between(r.truth_axis.1).to_degrees().min(fit.axis.dir.angle_between(-r.truth_axis.1).to_degrees());
+        let pos_err = line_distance(fit.axis.point, fit.axis.dir, r.truth_axis.0, r.truth_axis.1);
+        println!("{tracking:?}: axis error {:.3} deg, {:.2} mm; residual {:.2} mm, spread {:.2} deg, turn {:.0} deg over {} pairs", dir_err, pos_err, fit.residual_mm, fit.spread_deg, fit.turn_deg, fit.pairs);
+        assert!(dir_err < 1.0, "{tracking:?}: axis direction off by {dir_err:.2} deg");
+        assert!(pos_err < 2.0, "{tracking:?}: axis position off by {pos_err:.2} mm");
+        let volume = r.volume.expect("the capture volume is derived from the keyframes");
+        println!("{tracking:?}: volume radius {:.0} mm, bottom {:.0} mm, top {:.0} mm", volume.radius_mm, volume.bottom_mm, volume.top_mm);
+        // Poses after cropping started follow the true turn.
+        assert!(r.max_rot_err_deg < 1.0, "{tracking:?}: pose error {:.2} deg after cropping", r.max_rot_err_deg);
+        assert!(r.max_trans_err_mm < 3.0, "{tracking:?}: pose translation error {:.2} mm after cropping", r.max_trans_err_mm);
+        assert!(r.final_rot_err_deg < 1.0, "{tracking:?}: final pose error {:.2} deg", r.final_rot_err_deg);
+        // No scenery smear: nothing of the static desk ring in the fused cloud.
+        let desk = r.points.iter().filter(|p| on_static_desk(**p)).count();
+        println!("{tracking:?}: {} fused points, {desk} on the static desk", r.points.len());
+        assert!(r.points.len() > 5_000, "{tracking:?}: {} fused points", r.points.len());
+        assert_eq!(desk, 0, "{tracking:?}: {desk} fused points lie on the static desk");
+        // The object surface is fused where it truly is: the vase side on its true profile.
+        // (r < 38 keeps the filter clear of the block's nearest corner at r ~ 40 and the
+        // canister's at r ~ 46; the vase's widest bulge beyond 38 is simply not checked.)
+        let mut off: Vec<f32> = r
+            .points
+            .iter()
+            .filter(|p| (20.0..100.0).contains(&p.z) && (p.x * p.x + p.y * p.y).sqrt() < 38.0)
+            .map(|p| ((p.x * p.x + p.y * p.y).sqrt() - vase_radius(p.z, p.y.atan2(p.x))).abs())
+            .collect();
+        off.sort_by(f32::total_cmp);
+        assert!(off.len() > 500, "{tracking:?}: {} vase points", off.len());
+        let (median, p95) = (off[off.len() / 2], off[off.len() * 95 / 100]);
+        println!("{tracking:?}: vase side {} points, distance to truth median {median:.2} mm, 95 % {p95:.2} mm", off.len());
+        // Feature poses are near-exact in the simulator; Color's estimator is noisier (its axis
+        // fit spread is ~1 deg against Feature's 0.07), which shows as ~0.5-1 mm of surface
+        // noise — noise, not smear: 95 % of the surface stays within 2 mm of the truth.
+        let median_limit = if tracking == TrackingMode::Feature { 0.5 } else { 1.0 };
+        assert!(median < median_limit && p95 < 2.0, "{tracking:?}: smeared vase, median {median:.2} mm, p95 {p95:.2} mm");
+    }
+}
+
+#[test]
+fn supported_handheld_and_marker_passes_never_enter_the_axis_mode() {
+    // Supported turntable (the default scene: platter on the table, wall behind, 30 deg view):
+    // the support plane is found, the state is Cropped, and the axis mode must stay inert —
+    // no fit, no volume, and fusion from the first frames (nothing deferred).
+    let config = ScanConfig {
+        turntable_mode: TurntableMode::TurntableContinuous,
+        tracking: TrackingMode::Feature,
+        color_texture: false,
+        ..ScanConfig::default()
+    };
+    let motion = MockMotion { turntable_step_rad: 1.5f32.to_radians(), ..MockMotion::default() };
+    let mut pipeline = scancraft_pipeline::pipeline_for(&config, 150.0, 450.0).unwrap();
+    let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, imu_to_sensor: Some(Quat::IDENTITY), ..TrackerConfig::default() });
+    let mut saw_cropped = false;
+    let mut fused_early = 0usize;
+    for i in 1..=40u64 {
+        let frame = MockDevice::scan_frame(&config, &motion, i);
+        let Some(status) = pipeline.process(&frame, &mut tracker) else { continue };
+        assert_ne!(status.state, TrackingState::Lost, "supported pass lost frame {i}");
+        saw_cropped |= pipeline.turntable_state() == Some(TurntableState::Cropped);
+        if i <= 5 {
+            fused_early = fused_early.max(status.total_points_fused);
+        }
+        let mode = pipeline.axis_mode().expect("eligible config carries the mode");
+        assert_eq!(mode.phase(), AxisPhase::Collecting, "frame {i}: axis mode advanced on a supported pass");
+        assert!(mode.fit().is_none() && mode.volume().is_none(), "frame {i}: axis mode fitted on a supported pass");
+    }
+    assert!(saw_cropped, "the default scene must find its support plane");
+    assert!(fused_early > 0, "a supported pass must fuse from the first frames (nothing deferred)");
+
+    // Handheld and marker/laser passes are not eligible at all.
+    for (mode, tracking, light) in [
+        (TurntableMode::HandheldFreeform, TrackingMode::Feature, scancraft_driver::LightSource::FullFieldHd),
+        (TurntableMode::TurntableContinuous, TrackingMode::Marker, scancraft_driver::LightSource::FullFieldHd),
+        (TurntableMode::TurntableContinuous, TrackingMode::Color, scancraft_driver::LightSource::CrossLines),
+    ] {
+        let config = ScanConfig { turntable_mode: mode, tracking, light, color_texture: false, ..ScanConfig::default() };
+        let Ok(pipeline) = scancraft_pipeline::pipeline_for(&config, 150.0, 450.0) else { continue };
+        assert!(pipeline.axis_mode().is_none(), "{mode:?}/{tracking:?}/{light:?} must not carry the axis mode");
+    }
+}
+
+/// Case (c): a 2 s dropout mid-pass, then return — the pass re-locks on the axis prediction, not
+/// on a symmetric view, and no accepted pose ever jumps.
+#[test]
+fn dropout_and_return_relocks_on_the_axis_without_a_symmetric_jump() {
+    let motion = nosupport_motion(1.5);
+    let r = run(TrackingMode::Feature, 150, motion, Some((60, 89)));
+    println!(
+        "dropout: {} tracked, {} lost, resumed at {:?}, max pose error after axis {:.2} deg, final {:.2} deg",
+        r.tracked, r.lost, r.resumed_at, r.max_rot_after_axis_deg, r.final_rot_err_deg
+    );
+    assert!(r.resumed_at.is_some(), "the pass must resume after the dropout");
+    let resumed = r.resumed_at.unwrap();
+    assert!(resumed <= 93, "re-lock took until frame {resumed}");
+    assert!(r.max_rot_after_axis_deg < 1.0, "pose error {:.2} deg after the axis was known (a symmetric re-lock would show ~180)", r.max_rot_after_axis_deg);
+    assert!(r.final_rot_err_deg < 1.0, "final pose error {:.2} deg", r.final_rot_err_deg);
+    let desk = r.points.iter().filter(|p| on_static_desk(**p)).count();
+    assert_eq!(desk, 0, "{desk} fused points on the static desk");
+}
+
+/// Case (d): a slow platter (0.3 deg/frame), a fast one (1 deg/frame), and a 2 s stop with a
+/// restart stitched from motion segments.
+#[test]
+fn slow_fast_and_stop_restart_passes_track_the_turn() {
+    // Slow: 0.3 deg/frame over 240 frames = 72 deg — enough to fit the axis (30 deg) and derive
+    // the volume (60 deg span).
+    let slow = run(TrackingMode::Feature, 240, nosupport_motion(0.3), None);
+    println!("slow: {} tracked, {} lost, axis at {:?}, crop at {:?}, max err {:.2} deg", slow.tracked, slow.lost, slow.axis_frame, slow.crop_frame, slow.max_rot_err_deg);
+    assert!(slow.fit.is_some(), "slow pass: axis never fitted");
+    assert!(slow.crop_frame.is_some(), "slow pass: volume never derived");
+    assert!(slow.max_rot_err_deg < 1.0, "slow pass: pose error {:.2} deg", slow.max_rot_err_deg);
+    assert_eq!(slow.points.iter().filter(|p| on_static_desk(**p)).count(), 0, "slow pass: desk points fused");
+
+    // Fast: 1 deg/frame.
+    let fast = run(TrackingMode::Feature, 150, nosupport_motion(1.0), None);
+    println!("fast: {} tracked, {} lost, axis at {:?}, crop at {:?}, max err {:.2} deg", fast.tracked, fast.lost, fast.axis_frame, fast.crop_frame, fast.max_rot_err_deg);
+    assert!(fast.fit.is_some() && fast.crop_frame.is_some(), "fast pass: axis/volume missing");
+    assert!(fast.max_rot_err_deg < 1.0, "fast pass: pose error {:.2} deg", fast.max_rot_err_deg);
+    assert_eq!(fast.points.iter().filter(|p| on_static_desk(**p)).count(), 0, "fast pass: desk points fused");
+
+    // Stop and restart: 1.5 deg/frame for 60 frames, standstill for 30 (2 s), then 1.5 deg/frame
+    // again, stitched with angle_offset_rad so the scene angle is continuous.
+    let config = nosupport_config(TrackingMode::Feature);
+    let mut pipeline = scancraft_pipeline::pipeline_for(&config, 150.0, 700.0).unwrap();
+    let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, imu_to_sensor: Some(Quat::IDENTITY), ..TrackerConfig::default() });
+    let step = 1.5f32.to_radians();
+    let mut first: Option<(Transform, Transform)> = None;
+    let (mut max_err, mut stop_err, mut final_err) = (0.0f32, 0.0f32, 0.0f32);
+    let (mut tracked, mut lost) = (0usize, 0usize);
+    for i in 1..=150u64 {
+        let motion = if i <= 60 {
+            MockMotion { turntable_step_rad: step, platter_height_mm: PLATTER_HEIGHT_MM, view_elevation_deg: Some(STEEP_ELEVATION_DEG), static_wall: false, ..MockMotion::default() }
+        } else if i <= 90 {
+            // Standstill: step 0, the offset holds the scene at frame 60's angle, (60-1)*step.
+            MockMotion { turntable_step_rad: 0.0, angle_offset_rad: 59.0 * step, platter_height_mm: PLATTER_HEIGHT_MM, view_elevation_deg: Some(STEEP_ELEVATION_DEG), static_wall: false, ..MockMotion::default() }
+        } else {
+            // Restart: angle(i) = (i-1)*step + offset continues from the held 59*step.
+            MockMotion { turntable_step_rad: step, angle_offset_rad: -30.0 * step, platter_height_mm: PLATTER_HEIGHT_MM, view_elevation_deg: Some(STEEP_ELEVATION_DEG), static_wall: false, ..MockMotion::default() }
+        };
+        let mut frame = MockDevice::scan_frame(&config, &motion, i);
+        add_depth_noise(&mut frame, i);
+        let Some(status) = pipeline.process(&frame, &mut tracker) else { continue };
+        if status.state == TrackingState::Lost {
+            lost += 1;
+            continue;
+        }
+        tracked += 1;
+        let truth = MockDevice::scan_truth(&config, &motion, i);
+        let (t0, p0) = *first.get_or_insert((truth, status.current_pose));
+        let err = compose(&t0.inverse(), &truth).rotation.angle_between(compose(&p0.inverse(), &status.current_pose).rotation).to_degrees();
+        if i > 90 {
+            max_err = max_err.max(err);
+            final_err = err;
+        } else if (61..=90).contains(&i) {
+            stop_err = stop_err.max(err);
+        }
+    }
+    println!("stop/restart: {tracked} tracked, {lost} lost, stop err {stop_err:.2} deg, restart max err {max_err:.2} deg, final {final_err:.2} deg");
+    assert!(tracked > 120, "stop/restart: only {tracked} frames tracked");
+    assert!(stop_err < 1.0, "stop/restart: pose moved {stop_err:.2} deg during the standstill");
+    assert!(max_err < 1.0, "stop/restart: pose error {:.2} deg after the restart", max_err);
+    assert!(final_err < 1.0, "stop/restart: final pose error {:.2} deg", final_err);
+}
+
+/// Which of the truth samples the simulator's own camera sees WELL in the pass: project each
+/// sample into every third rendered depth map and compare the measured depth at its own pixel
+/// with the sample's depth along the optical axis (+Y in the sensor frame, the mock's depth
+/// convention: its rays are (dx, 1, dz), so t is the y-depth). A sample counts as seen only when
+/// the match is tight (1.5 mm) in at least two sampled frames — a patch visible for one grazing
+/// instant at the silhouette curve yields a pixel or two that no pipeline can be asked to fuse,
+/// and a surface the camera never sees (the canister's axis-facing side, hidden behind the vase
+/// whenever it faces the camera) cannot be fused by any pipeline at all. Both are excluded from
+/// the coverage assert explicitly, not silently passed over.
+fn visibility(config: &ScanConfig, motion: &MockMotion, frames: u64, samples: &[Vec3]) -> Vec<Vec<u64>> {
+    let mut seen: Vec<Vec<u64>> = vec![Vec::new(); samples.len()];
+    for i in (1..=frames).step_by(3) {
+        if seen.iter().all(|s| !s.is_empty()) {
+            break;
+        }
+        let inv = MockDevice::scan_truth(config, motion, i).inverse();
+        let frame = MockDevice::scan_frame(config, motion, i);
+        let Some(depth) = frame.depth else { continue };
+        let Some(k) = depth.intrinsics else { continue };
+        for (s, q) in samples.iter().enumerate() {
+            if seen[s].len() >= 2 {
+                continue;
+            }
+            let p = inv.transform_point3(*q);
+            if p.y <= 1.0 {
+                continue;
+            }
+            let (u, v) = ((k.fx * p.x / p.y + k.cx).round() as i32, (k.cy - k.fy * p.z / p.y).round() as i32);
+            if u < 0 || v < 0 || u >= depth.width as i32 || v >= depth.height as i32 {
+                continue;
+            }
+            let raw = depth.data[(v as u32 * depth.width + u as u32) as usize];
+            if raw == 0 {
+                continue;
+            }
+            if ((raw as f32 * depth.scale_mm) - p.y).abs() < 1.5 {
+                seen[s].push(i);
+            }
+        }
+    }
+    seen
+}
+
+/// Case (b): the round canister off centre and the box are fused where they truly are, and the
+/// poses stay within half a degree of the true angle. Coverage is judged only on truth samples
+/// the simulator's camera actually sees (see `visibility`).
+#[test]
+fn round_object_off_centre_and_box_are_covered_within_half_a_degree() {
+    let config = nosupport_config(TrackingMode::Feature);
+    let motion = nosupport_motion(1.5);
+    let frames = 150u64;
+    let r = run(TrackingMode::Feature, frames, motion, None);
+    println!("coverage: max pose err {:.2} deg, final {:.2} deg, {} fused points", r.max_rot_err_deg, r.final_rot_err_deg, r.points.len());
+    assert!(r.max_rot_err_deg < 0.5, "pose error {:.2} deg after cropping", r.max_rot_err_deg);
+    assert!(r.final_rot_err_deg < 0.5, "final pose error {:.2} deg", r.final_rot_err_deg);
+    let pts = &r.points;
+    let nearest = |q: Vec3| pts.iter().map(|p| (*p - q).length()).fold(f32::INFINITY, f32::min);
+
+    // Truth samples on the canister side (centre (66,14), r 21, z 0..76) and the block top face
+    // (centre (-62,-14,48), half extents 18x15, yaw 22 deg).
+    let mut samples: Vec<(&str, Vec3)> = Vec::new();
+    for zi in [20.0f32, 45.0, 70.0] {
+        for a in 0..24 {
+            let ang = a as f32 * 15.0f32.to_radians();
+            samples.push(("canister", Vec3::new(66.0 + 21.0 * ang.cos(), 14.0 + 21.0 * ang.sin(), zi)));
+        }
+    }
+    let (sn, cs) = (22.0f32.to_radians().sin(), 22.0f32.to_radians().cos());
+    for u in [-15.0f32, -7.5, 0.0, 7.5, 15.0] {
+        for v in [-12.0f32, -6.0, 0.0, 6.0, 12.0] {
+            samples.push(("block-top", Vec3::new(-62.0 + cs * u - sn * v, -14.0 + sn * u + cs * v, 48.0)));
+        }
+    }
+    let qs: Vec<Vec3> = samples.iter().map(|(_, q)| *q).collect();
+    let seen = visibility(&config, &motion, frames, &qs);
+    let (mut vis, mut hit) = (0usize, 0usize);
+    let (mut top_vis, mut top_hit) = (0usize, 0usize);
+    let mut never = 0usize;
+    for ((name, q), s) in samples.iter().zip(seen.iter()) {
+        if s.len() < 2 {
+            never += 1;
+            println!("  not well visible ({} frames): {name} at ({:.1}, {:.1}, {:.1})", s.len(), q.x, q.y, q.z);
+            continue;
+        }
+        vis += 1;
+        let d = nearest(*q);
+        if d < 2.0 {
+            hit += 1;
+        } else {
+            println!("  MISSING: {name} at ({:.1}, {:.1}, {:.1}) nearest {d:.2} mm, seen in frames {:?}", q.x, q.y, q.z, s);
+        }
+        if *name == "block-top" {
+            top_vis += 1;
+            top_hit += (d < 2.0) as usize;
+        }
+    }
+    println!("coverage: {vis}/{}({never} not well visible) truth samples seen by the camera, {hit} of the visible within 2 mm of a fused point", samples.len());
+    assert!(vis * 10 >= samples.len() * 6, "only {vis}/{} samples visible — the scene must show the objects", samples.len());
+    // The flat top is seen at good incidence (25 deg from its normal at this elevation): every
+    // visible sample of it must be fused. The round side is seen at >= 65 deg incidence everywhere
+    // at this elevation and its silhouette arcs miss by 2-5 mm — 90 % of the visible side must be
+    // fused, and the misses are printed above rather than hidden.
+    assert_eq!(top_hit, top_vis, "block top coverage {top_hit}/{top_vis} of the visible samples within 2 mm");
+    assert!(top_vis >= 15, "only {top_vis} block-top samples visible");
+    assert!(hit * 10 >= vis * 9, "coverage {hit}/{vis} of the visible truth samples within 2 mm");
+    assert_eq!(pts.iter().filter(|p| on_static_desk(**p)).count(), 0, "desk points fused");
+}
+
+/// Case (e): two full revolutions — the loop closure fires and the second turn lands on the
+/// first (no drift accumulates into the fused surface).
+#[test]
+fn two_revolutions_close_the_loop_and_land_on_the_first_turn() {
+    let r = run(TrackingMode::Feature, 500, nosupport_motion(1.5), None);
+    println!(
+        "two turns: {} tracked, {} lost, closures {}, crop at {:?}, max err {:.2} deg, final {:.2} deg",
+        r.tracked, r.lost, r.closures, r.crop_frame, r.max_rot_err_deg, r.final_rot_err_deg
+    );
+    assert!(r.closures >= 1, "no loop closure fired over two revolutions");
+    assert!(r.final_rot_err_deg < 0.5, "final pose error {:.2} deg after two turns", r.final_rot_err_deg);
+    assert!(r.max_rot_err_deg < 1.0, "pose error {:.2} deg", r.max_rot_err_deg);
+    assert_eq!(r.points.iter().filter(|p| on_static_desk(**p)).count(), 0, "desk points fused");
+    // The second revolution must land on the first: the vase side is still on its true profile.
+    let mut off: Vec<f32> = r
+        .points
+        .iter()
+        .filter(|p| (20.0..100.0).contains(&p.z) && (p.x * p.x + p.y * p.y).sqrt() < 38.0)
+        .map(|p| ((p.x * p.x + p.y * p.y).sqrt() - vase_radius(p.z, p.y.atan2(p.x))).abs())
+        .collect();
+    off.sort_by(f32::total_cmp);
+    let median = off[off.len() / 2];
+    println!("two turns: vase side {} points, median distance to truth {median:.2} mm", off.len());
+    assert!(median < 0.5, "vase smeared over two turns: median {median:.2} mm");
+}
+
+/// Case (f) cost: milliseconds per frame of `Pipeline::process` (registration, tracking, fusion —
+/// the tracker is passed in) at live size: 640x512 depth with ~150-250k measured points per
+/// cloud. The simulator's raycast render is NOT counted (it is not part of the live pipeline).
+/// Prints median / p95 / max; the max is the one-time model rebuild at the frame the volume is
+/// derived. No tight assert — this test reports the cost, and fails only on a pathological
+/// regression (> 250 ms median).
+#[test]
+fn axis_mode_cost_per_frame_at_live_size() {
+    for tracking in [TrackingMode::Feature, TrackingMode::Color] {
+        let config = nosupport_config(tracking);
+        let motion = nosupport_motion(1.5);
+        let mut pipeline = scancraft_pipeline::pipeline_for(&config, 150.0, 700.0).unwrap();
+        let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, imu_to_sensor: Some(Quat::IDENTITY), ..TrackerConfig::default() });
+        let mut times: Vec<f64> = Vec::new();
+        let mut clouds: Vec<usize> = Vec::new();
+        let mut rebuild_ms = 0.0f64;
+        let mut cropped = false;
+        for i in 1..=90u64 {
+            let mut frame = MockDevice::scan_frame(&config, &motion, i);
+            add_depth_noise(&mut frame, i);
+            let cloud = frame.depth.as_ref().map_or(0, |d| d.data.iter().filter(|&&v| v > 0).count());
+            let t0 = std::time::Instant::now();
+            let status = pipeline.process(&frame, &mut tracker);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if status.is_none() {
+                continue;
+            }
+            if !cropped && pipeline.axis_mode().is_some_and(|m| m.phase() == AxisPhase::Cropping) {
+                cropped = true;
+                rebuild_ms = ms;
+            } else if cropped {
+                times.push(ms);
+                clouds.push(cloud);
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        clouds.sort_unstable();
+        let median = times[times.len() / 2];
+        let p95 = times[times.len() * 95 / 100];
+        let max = times[times.len() - 1];
+        println!(
+            "{tracking:?}: {} timed frames after cropping, clouds {}..{}k points (median {}k), process median {median:.1} ms, p95 {p95:.1} ms, max {max:.1} ms; one-time rebuild at derivation {rebuild_ms:.1} ms",
+            times.len(),
+            clouds[0] / 1000,
+            clouds[clouds.len() - 1] / 1000,
+            clouds[clouds.len() / 2] / 1000
+        );
+        assert!(median < 250.0, "{tracking:?}: pathological per-frame cost {median:.1} ms");
+    }
+}

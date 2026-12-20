@@ -14,14 +14,17 @@ pub mod hybrid;
 pub mod parallel;
 pub mod room_light;
 pub mod turntable;
+pub mod turntable_axis;
 
 pub use depth_timing::{marker_depth_defaults, DepthTiming, MarkerDepthChoice};
 pub use parallel::{ParallelFrames, PreparedInput};
 
+use glam::Vec3;
 use scancraft_core::{BackProjection, DepthMap, EdgeFilter, Point3D, PointCloud, SensorFrame, Transform};
 use scancraft_driver::{LightSource, ScanConfig, TrackingMode, TurntableMode};
 use scancraft_slam::{HintKind, PoseHint, Tracker, TrackingState, TrackingStatus};
 pub use turntable::{TurntableConfig, TurntableFilter, TurntableRegion, TurntableState};
+pub use turntable_axis::{AxisFit, AxisMode, AxisPhase, AxisVolume};
 
 fn sample_point_distances(cloud: &PointCloud) -> Vec<f32> {
     let step = cloud.len().div_ceil(1024).max(1);
@@ -776,6 +779,11 @@ pub struct PassPipeline {
     /// ([`take_deferred_keyframes`](Self::take_deferred_keyframes)).
     deferred_keyframes: Vec<(u64, u64)>,
     distance_samples_mm: Option<Vec<f32>>,
+    /// Unsupported turntable passes (Feature/Color tracking, dense depth, no support plane
+    /// found): the platter axis fitted from motion, the one-angle model, the crop to the volume
+    /// that turns about it and loop closure ([`turntable_axis`]). `None` on every other pass,
+    /// which then behaves exactly as before.
+    axis_mode: Option<turntable_axis::AxisMode>,
 }
 
 struct AutoMotion {
@@ -985,6 +993,14 @@ impl PassPipeline {
             return None;
         }
         let pose_led = self.depth.pose_led();
+        // Unsupported turntable axis mode ([`turntable_axis`]): while the pass is really
+        // without support, the one-angle model predicts this frame's pose and enforces the
+        // axis on every accepted pose. Every other pass leaves the tracker untouched.
+        let axis_active = self.axis_mode.is_some() && !pose_led && self.turntable_state() == Some(TurntableState::NoSupport);
+        if self.axis_mode.is_some() {
+            let model = if axis_active { self.axis_mode.as_ref().unwrap().model_for(frame.timestamp_ms) } else { None };
+            tracker.set_turn_axis_model(model);
+        }
         // The turntable filter crops with the predicted pose (object frame); while the tracker
         // locates in an existing model that pose is not in the model's frame yet.
         self.depth.set_tracker_lost(tracker.lost_frames());
@@ -1039,7 +1055,41 @@ impl PassPipeline {
             None => return None,
         };
         let fuse = fuse && !(near && self.turntable_state() == Some(TurntableState::NoSupport));
-        let full_cloud = self.depth.registration_view(&mut geometry);
+        // Re-decide after the depth source ran: on the first frame the support search decides
+        // inside `process`, so the state checked above is still `Pending` and an unsupported
+        // pass would otherwise fuse its first full view before the safe start engages. (A pass
+        // that turns out supported keeps the base behaviour: its state is `Cropped` here.)
+        let axis_active = self.axis_mode.is_some() && !pose_led && self.turntable_state() == Some(TurntableState::NoSupport);
+        let mut full_cloud = self.depth.registration_view(&mut geometry);
+        // Axis mode: crop the frame to the volume about the fitted axis (a generous provisional
+        // cylinder until the volume is derived), and — before the volume exists — keep the
+        // frame's full cloud in the keyframes while nothing is fused (the safe start: scenery
+        // must never be fused at the object pose; stored sensor-frame points can be re-placed
+        // under the crop once the axis is known). The axis crop replaces the registration-only
+        // near-layer split.
+        let mut axis_store: Option<PointCloud> = None;
+        if axis_active {
+            if let Some(mode) = self.axis_mode.as_mut() {
+                if mode.defers_fusion() {
+                    axis_store = Some(match &full_cloud {
+                        Some(full) => full.clone(),
+                        None => geometry.cloud.clone(),
+                    });
+                    // The near-layer split is chosen once from the full cloud (kept for the
+                    // keyframes) and reused by the volume derivation; a source that did not
+                    // split its own registration view (all but Hybrid HD) gets it applied here.
+                    mode.observe_near_limit(axis_store.as_ref().expect("axis store set"));
+                    if full_cloud.is_none() {
+                        mode.split_near_layer(&mut geometry);
+                    }
+                }
+                if let Some(volume) = mode.crop_volume() {
+                    let pose = tracker.predicted_pose();
+                    turntable_axis::crop_to_axis_volume(&mut geometry, &volume, &pose);
+                }
+                full_cloud = None;
+            }
+        }
         let _s = scancraft_core::prof::span("pl.pose");
         let region = self.depth.turntable_region();
         let hint = self.pose.as_mut().filter(|_| !withheld).and_then(|p| {
@@ -1114,7 +1164,26 @@ impl PassPipeline {
         let carries_backfill = !backfill.is_empty();
         let colour_pose = !pose_led && self.pose.as_ref().is_some_and(|p| p.is_colour() && !p.pose_required());
         tracker.set_frame_context(frame.frame_index, frame.timestamp_ms, colour_pose);
-        let status = if deferred_fixed {
+        // The closure alignment's sample (the cropped cloud), captured before the registration
+        // call because some branches move `geometry`.
+        let axis_closure_sample: Option<Vec<(Vec3, Vec3)>> = if axis_active && self.axis_mode.as_ref().unwrap().closure_pending() {
+            Some(
+                geometry
+                    .cloud
+                    .points
+                    .iter()
+                    .map(|p| (Vec3::from(p.position), Vec3::from(p.normal)))
+                    .filter(|(_, n)| n.length_squared() > 0.5)
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let status = if let Some(store) = axis_store.take() {
+            // Axis mode safe start: align the (cropped) frame, fuse nothing, keep the full
+            // cloud in the keyframes for the rebuild once the volume is derived.
+            tracker.register_turntable_deferred(&geometry.cloud, geometry.depth.as_ref(), hint, &store)
+        } else if deferred_fixed {
             self.register_deferred(frame, geometry, hint.expect("a fixed hint"), tracker)
         } else if waits_for_map {
             tracker.skip_frame_as_lost()
@@ -1168,6 +1237,35 @@ impl PassPipeline {
             // frame's (`SensorFrame::dots_to_ir`).
             let pose = frame.dots_to_ir.map_or(status.current_pose, |t| compose(&status.current_pose, &t));
             c.observe(frame, &pose);
+        }
+        // Axis mode: feed the accepted pose to the estimator; once the stored keyframes span
+        // enough turn, derive the capture volume and rebuild the model from them with the crop
+        // (scenery placed before the axis was known must not remain); close the loop after each
+        // full revolution.
+        if axis_active {
+            if matches!(status.state, TrackingState::Tracking | TrackingState::Slow) {
+                self.axis_mode.as_mut().unwrap().observe(frame.timestamp_ms, status.current_pose);
+            }
+            let derived = self.axis_mode.as_mut().unwrap().try_derive_volume(tracker.keyframes());
+            if let Some(volume) = derived {
+                tracker.rebuild_cropped(&move |w: Vec3| volume.contains(w));
+                log::info!(
+                    "turntable axis: volume derived (radius {:.0} mm, bottom {:.0} mm, top {:.0} mm); model rebuilt from {} keyframes with the crop",
+                    volume.radius_mm,
+                    volume.bottom_mm,
+                    volume.top_mm,
+                    tracker.keyframes().len()
+                );
+            }
+            if let Some(sample) = axis_closure_sample {
+                if self.axis_mode.as_mut().unwrap().closure_due() {
+                    let mode = self.axis_mode.as_ref().unwrap();
+                    let (axis, reference, volume) = (mode.fit().unwrap().axis, mode.reference(), mode.volume().unwrap());
+                    if let Some(correction) = tracker.turntable_loop_closure(&axis, &reference, &sample, Some(&move |w: Vec3| volume.contains(w))) {
+                        self.axis_mode.as_mut().unwrap().applied_closure(correction);
+                    }
+                }
+            }
         }
         Some(status)
     }
@@ -1331,6 +1429,13 @@ impl PassPipeline {
     /// for handheld passes).
     pub fn turntable_state(&self) -> Option<TurntableState> {
         self.depth.turntable_state()
+    }
+
+    /// The unsupported-turntable axis mode of this pass, if the pass is eligible
+    /// ([`axis_mode_eligible`]); its phase says whether the axis is fitted and the crop is in
+    /// force. `None` on every other pass.
+    pub fn axis_mode(&self) -> Option<&turntable_axis::AxisMode> {
+        self.axis_mode.as_ref()
     }
 
     pub fn turntable_region(&self) -> Option<TurntableRegion> {
@@ -1550,7 +1655,18 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         previous_fixed: None,
         deferred_keyframes: Vec::new(),
         distance_samples_mm: None,
+        axis_mode: axis_mode_eligible(config).then(turntable_axis::AxisMode::new),
     })
+}
+
+/// Whether a pass runs the unsupported-turntable axis mode ([`turntable_axis`]): a turntable
+/// pass with Feature or Color tracking and a dense depth source. Marker and laser (pose-led)
+/// paths and handheld passes never do, so they behave exactly as before; the mode only acts
+/// once the turntable filter reports `NoSupport`.
+fn axis_mode_eligible(config: &ScanConfig) -> bool {
+    config.turntable_mode.is_turntable()
+        && matches!(config.tracking, TrackingMode::Feature | TrackingMode::Color)
+        && matches!(config.light, LightSource::FullFieldHd | LightSource::HybridHd | LightSource::VcselRapid)
 }
 
 /// Turntable passes: the marker tracker keeps the static table's markers out of the object's pose

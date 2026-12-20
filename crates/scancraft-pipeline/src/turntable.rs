@@ -1302,7 +1302,10 @@ impl TurntableFilter {
 
 /// A remote wall can dominate colour and ICP. Bias registration only:
 /// the complete surface is retained for every accepted keyframe.
-fn registration_limit(cloud: &PointCloud) -> Option<f32> {
+///
+/// Also used by the unsupported-turntable axis mode ([`crate::turntable_axis`]) for depth
+/// sources that do not split their registration view themselves (everything but Hybrid HD).
+pub(crate) fn registration_limit(cloud: &PointCloud) -> Option<f32> {
     let n = cloud.len();
     let mut bins = [0usize; 256];
     for p in &cloud.points {
@@ -3445,6 +3448,7 @@ mod tests {
             pose_leads: false,
             timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(),
             distance_samples_mm: None,
+            axis_mode: None,
         };
         let mut tracker = Tracker::new();
         let mut first: Option<(usize, Transform)> = None;
@@ -3467,7 +3471,7 @@ mod tests {
 
     #[test]
     fn without_turntable_mode_the_background_wins() {
-        let mut pipeline = crate::PassPipeline { color_estimate_ms: None, depth: Box::new(OnDeviceDepth::new(150.0, 600.0)), pose: None, color: None, auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(), distance_samples_mm: None };
+        let mut pipeline = crate::PassPipeline { color_estimate_ms: None, depth: Box::new(OnDeviceDepth::new(150.0, 600.0)), pose: None, color: None, auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(), distance_samples_mm: None, axis_mode: None };
         let mut tracker = Tracker::new();
         let mut poses = Vec::new();
         for i in 0..12usize {
@@ -3527,6 +3531,7 @@ mod tests {
             pose_leads: false,
             timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(),
             distance_samples_mm: None,
+            axis_mode: None,
         };
         let mut tracker = Tracker::new();
         let mut lost = 0;
