@@ -7743,8 +7743,46 @@ mod tests {
     }
 
     #[test]
-    fn the_second_feed_needs_a_tall_window_and_can_be_turned_off() {
-        for (w, h, dual) in [(1440.0, 900.0, true), (1280.0, 800.0, true), (1280.0, 720.0, false), (1100.0, 680.0, false)] {
+    fn hybrid_second_view_falls_back_while_the_chosen_depth_is_missing() {
+        let (mut app, ctx) = focus_app([1280,720]);
+        app.inset_secondary = Some(InsetView::Depth);
+        app.depth_texture = None;
+        app.previewing = false;
+        app.capture = Capture::Running;
+        app.inset_view_manual = true;
+        for primary in [InsetView::Ir, InsetView::Color] {
+            app.inset_view = primary;
+            alert_frames(&mut app, &ctx, 1440., 912.);
+            assert!(layout_of(&app).secondary_fitted.is_some());
+            assert_eq!(app.inset_secondary, Some(InsetView::Depth));
+        }
+        app.depth_texture = Some(texture(&ctx, "returned", 640, 512));
+        assert_eq!(crate::ui_viewport::secondary_view(&app), Some(InsetView::Depth));
+    }
+
+    #[test]
+    fn hybrid_second_view_for_each_primary() {
+        use InsetView::{Ir, Color, Depth};
+        for (w,h) in [(1280.,720.),(1440.,912.),(1440.,960.),(1920.,1080.)] {
+            for primary in [Ir,Depth,Color] {
+                let (mut app, ctx) = focus_app([1280,720]);
+                app.scan_config.light = scancraft_driver::LightSource::HybridHd;
+                app.scan_config.tracking = scancraft_driver::TrackingMode::Color;
+                app.inset_view = primary;
+                app.inset_view_manual = true;
+                app.previewing = false;
+                app.capture = Capture::Running;
+                alert_frames(&mut app, &ctx, w, h);
+                let l = layout_of(&app);
+                assert!(l.secondary_fitted.is_some(), "{w}x{h} {primary:?} {:?}",l.card);
+                assert!(l.secondary.top() >= l.image.bottom() && l.settings.top() >= l.secondary.bottom() && l.card.contains_rect(l.secondary));
+            }
+        }
+    }
+
+    #[test]
+    fn the_second_feed_uses_available_space_and_can_be_turned_off() {
+        for (w, h, dual) in [(1440.0, 900.0, true), (1280.0, 800.0, true), (1280.0, 720.0, true), (1100.0, 680.0, true)] {
             let (mut app, ctx) = focus_app([640, 512]);
             app.inset_view = InsetView::Color;
             app.inset_view_manual = true;
@@ -7752,7 +7790,7 @@ mod tests {
             app.capture = Capture::Running;
             alert_frames(&mut app, &ctx, w, h);
             let l = layout_of(&app);
-            assert_eq!(l.secondary_fitted.is_some(), dual, "{w}x{h}: a second feed only in a window of 800 pt or more");
+            assert_eq!(l.secondary_fitted.is_some(), dual, "{w}x{h}: a second feed fits");
             if dual {
                 // IR beside the colour: both pictures, the second a compact strip under the first.
                 let s = l.secondary;
@@ -7766,7 +7804,7 @@ mod tests {
                 app.inset_secondary_off = true;
                 alert_frames(&mut app, &ctx, w, h);
                 let off = layout_of(&app);
-                assert!(off.secondary_fitted.is_none() && off.card.height() < before - 100.0, "{:?} vs {before}", off.card);
+                assert!(off.secondary_fitted.is_none() && off.card.height() < before, "{:?} vs {before}", off.card);
                 assert!(off.fitted.unwrap().width() >= l.fitted.unwrap().width() - 1.0, "{:?} vs {:?}", off.fitted, l.fitted);
             } else {
                 // One image with the switch (IR | Depth | Colour) above it.
