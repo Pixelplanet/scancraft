@@ -523,6 +523,10 @@ pub(crate) fn viewport_notice(app: &ScanCraftApp, t: &Tokens) -> Option<Notice> 
     match (&app.busy, app.capture) {
         (Some(b), _) => Some(Notice::Pill(t.agent_busy, format!("{b}…"))),
         (None, Capture::Running) if app.weak_signal() => Some(Notice::Alert(AlertLevel::Warning, "Weak projector signal".into())),
+        (None, Capture::Idle) if app.previewing && app.scan_config.light == scancraft_driver::LightSource::HybridHd
+            && app.distance_mm.is_none() && app.distance_histogram.as_ref().is_some_and(|h| h.has_samples()) =>
+            Some(Notice::Alert(AlertLevel::Warning, "No centre depth · Range may show the background".into())),
+        (None, Capture::Running) if app.hybrid_too_near() => Some(Notice::Alert(AlertLevel::Warning, "Move back · Object too close to scan".into())),
         (None, Capture::Running) if app.relocated_at.is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1500)) => Some(Notice::Pill(t.agent_busy, "Re-locating…".to_string())),
         (None, Capture::Running) if ai_pill.is_some() => ai_pill.map(|m| Notice::Alert(AlertLevel::Warning, m)),
         (None, Capture::Running) => match marker_groups_pill(app.overlay.as_ref(), app.tracking.as_ref(), &app.scan_config, true)

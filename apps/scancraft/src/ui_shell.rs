@@ -528,6 +528,7 @@ pub fn status_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
     };
     let (dot, tracking) = match (&app.tracking, app.capture) {
         _ if app.weak_signal() => (t.warning, "Weak projector signal".to_string()),
+        _ if app.hybrid_too_near() => (t.warning, "Too close · Move back".to_string()),
         (Some(s), Capture::Running | Capture::Paused) => match s.state {
             scancraft_slam::TrackingState::Idle | scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow if s.laser_calibrating && s.laser_faint => {
                 (t.error, crate::ui_viewport::with_calibration_progress("Laser lines too faint to calibrate", Some(s)))

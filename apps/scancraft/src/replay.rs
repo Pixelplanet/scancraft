@@ -481,6 +481,9 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
             config.turntable_mode = scancraft_driver::TurntableMode::Auto;
         }
         let mut pipeline = scancraft_pipeline::pipeline_with(&config, min_mm, max_mm, &options)?;
+        let mut near_hold = crate::distance_histogram::NearHold::default();
+        let mut range = (config.light == scancraft_driver::LightSource::HybridHd)
+            .then(|| scancraft_stereo::StereoDepth::new(scancraft_stereo::StereoDepthConfig::new(130.0, 1000.0)));
         if let Some(ms) = s.and_then(|s| s.settings.get("auto_turntable_ms")).and_then(serde_json::Value::as_u64) {
             pipeline.replay_turntable_at(ms);
         }
@@ -632,7 +635,12 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
             }
             let started = std::time::Instant::now();
             let was_volume = pipeline.selects_volume();
+            let too_near = range.as_mut().is_some_and(|stereo| {
+                let samples = crate::worker::range_stereo_depth(&frame, stereo).map_or_else(Vec::new, |d| d.distance_samples_mm());
+                near_hold.update(&samples, min_mm, max_mm)
+            });
             let status = match fuse_depth.as_ref() {
+                _ if too_near => None,
                 Some(cut) => pipeline.process_split(&frame, cut, &mut tracker),
                 None => pipeline.process(&frame, &mut tracker),
             };

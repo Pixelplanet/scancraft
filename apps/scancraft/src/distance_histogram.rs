@@ -16,6 +16,28 @@ pub(crate) struct DistanceHistogram {
     valid: usize,
 }
 
+/// Loss of stereo matches is not evidence that the object moved back.
+/// Keep the hold until a substantial in-range patch is visible again.
+#[derive(Default)]
+pub(crate) struct NearHold(pub(crate) bool);
+
+impl NearHold {
+    pub(crate) fn update(&mut self, samples: &[f32], min: f32, max: f32) -> bool {
+        // The user can set a tighter depth window. A foreground straddling
+        // that window may still have usable geometry. Only block clearly
+        // inside Hybrid's physical near limit, allowing for coarse stereo noise.
+        let near = min.min(200.0) - 10.0;
+        if let Some(h) = DistanceHistogram::new(samples, (near, max)) {
+            if h.foreground_too_near() {
+                self.0 = true;
+            } else if h.valid - h.near - h.far >= 20 && h.near * 4 < h.valid {
+                self.0 = false;
+            }
+        }
+        self.0
+    }
+}
+
 fn band_edges(min: f32, max: f32) -> [f32; 6] {
     if (min, max) == (200.0, 600.0) {
         return [200.0, 250.0, 350.0, 400.0, 500.0, 600.0];
@@ -47,6 +69,12 @@ impl DistanceHistogram {
             }
         }
         Some(hist)
+    }
+
+    /// Many independent samples must agree before withholding geometry.
+    /// A sparse return or a part straddling the near limit is inconclusive.
+    pub(crate) fn foreground_too_near(&self) -> bool {
+        self.valid >= 20 && self.near * 4 >= self.valid * 3
     }
 
     pub(crate) fn has_samples(&self) -> bool {
@@ -155,6 +183,16 @@ pub(crate) fn show(ui: &mut Ui, rect: Rect, hist: &DistanceHistogram) -> Respons
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_range_updates_cannot_restart_background_fusion() {
+        let mut hold = NearHold::default();
+        assert!(!hold.update(&[240.; 160], 250., 500.));
+        assert!(!hold.update(&[198.; 160], 200., 600.));
+        for (samples, expected) in [(vec![160.; 100],true), (vec![], true), (vec![350.; 5],true), (vec![280.; 50],false)] {
+            assert_eq!(hold.update(&samples, 200., 600.), expected);
+        }
+    }
 
     #[test]
     fn distance_bands_follow_the_scanning_window() {

@@ -798,6 +798,7 @@ pub struct ScanCraftApp {
     pub repaint: Option<egui::Context>,
     pub show_inset: bool,
     pub distance_mm: Option<f32>,
+    near_hold: bool,
     pub(crate) distance_histogram: Option<crate::distance_histogram::DistanceHistogram>,
     pub(crate) turntable_state: Option<scancraft_pipeline::TurntableState>,
     pub tracking: Option<TrackingStatus>,
@@ -1232,6 +1233,7 @@ impl ScanCraftApp {
             repaint: None,
             show_inset: true,
             distance_mm: None,
+            near_hold: false,
             distance_histogram: None,
             turntable_state: None,
             tracking: None,
@@ -2399,6 +2401,7 @@ impl ScanCraftApp {
     }
 
     fn begin_capture(&mut self) {
+        self.near_hold = false;
         if self.connection.is_none() {
             self.say(Tone::Warning, "Connect a scanner first");
             return;
@@ -3356,6 +3359,7 @@ impl ScanCraftApp {
         for u in updates {
             self.fps.tick();
             self.distance_mm = u.distance_mm;
+            self.near_hold = u.near_hold;
             self.turntable_state = u.turntable_state;
             self.distance_histogram = crate::distance_histogram::DistanceHistogram::new(
                 &u.distance_samples_mm, u.distance_window_mm.unwrap_or((self.settings.min_mm, self.settings.max_mm)),
@@ -5973,12 +5977,16 @@ pub(crate) fn remove_staging(dir: Option<std::path::PathBuf>) {
 const LOCATING_HINT_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl ScanCraftApp {
-    /// Starts the capture record session of pass `id` (see `crate::capture`) and returns what the
-    /// scan worker logs into.
+    pub(crate) fn hybrid_too_near(&self) -> bool {
+        self.capture == Capture::Running && self.scan_config.light == scancraft_driver::LightSource::HybridHd
+            && (self.near_hold || self.distance_histogram.as_ref().is_some_and(|h| h.foreground_too_near()))
+    }
+
     pub(crate) fn weak_signal(&self) -> bool {
         self.capture == Capture::Running && self.signal.as_ref().is_some_and(|s| s.snapshot().weak_streak >= 4)
     }
 
+    /// Starts the capture record session for the scan worker.
     fn begin_capture_record(&mut self, id: u32, scan_config: &ScanConfig, worker: &WorkerConfig, start: &crate::model::CaptureStart, continued: bool) -> Option<(crate::capture::SharedCapture, usize)> {
         let (device, capabilities) = match &self.connection {
             Some(c) => (Some(c.info.clone()), Some(c.capabilities.clone())),
@@ -7758,6 +7766,25 @@ mod tests {
         }
         app.depth_texture = Some(texture(&ctx, "returned", 640, 512));
         assert_eq!(crate::ui_viewport::secondary_view(&app), Some(InsetView::Depth));
+    }
+
+    #[test]
+    fn hybrid_warns_when_the_foreground_is_inside_the_near_limit() {
+        let (mut app, _) = focus_app([1280, 1024]);
+        app.scan_config.light = scancraft_driver::LightSource::HybridHd;
+        let t = scancraft_ui::Tokens::get();
+        app.capture = Capture::Idle;
+        app.previewing = true;
+        app.distance_histogram = crate::distance_histogram::DistanceHistogram::new(&[350.; 60], (200., 600.));
+        assert!(matches!(crate::ui_viewport::viewport_notice(&app, &t),
+            Some(crate::ui_viewport::Notice::Alert(_, text)) if text.contains("background")));
+        app.previewing = false;
+        app.capture = Capture::Running;
+        for (samples, expected) in [(vec![160.; 150], true), (vec![310.; 150], false), (vec![160.; 8], false)] {
+            app.distance_histogram = crate::distance_histogram::DistanceHistogram::new(&samples, (200., 600.));
+            assert_eq!(matches!(crate::ui_viewport::viewport_notice(&app, &t),
+                Some(crate::ui_viewport::Notice::Alert(_, text)) if text.contains("Move back")), expected);
+        }
     }
 
     #[test]
@@ -19138,6 +19165,7 @@ mod tests {
             color_image: None,
             distance_mm: None,
             distance_samples_mm: Vec::new(),
+            near_hold: false,
             distance_window_mm: None,
             turntable_state: None,
             tracking: None,

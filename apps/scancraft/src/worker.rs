@@ -312,7 +312,7 @@ pub fn depth_preview(depth: &DepthMap, min_mm: f32, max_mm: f32, max_w: usize) -
 
 /// A small, independent stereo image for the range display. Its wider search can see beyond
 /// the capture limits without changing the full-resolution stereo or its fusion window.
-fn range_stereo_depth(frame: &SensorFrame, stereo: &mut scancraft_stereo::StereoDepth) -> Option<DepthMap> {
+pub(crate) fn range_stereo_depth(frame: &SensorFrame, stereo: &mut scancraft_stereo::StereoDepth) -> Option<DepthMap> {
     let ir = frame.ir.as_ref().filter(|ir| ir.rectified)?;
     let source = ir.rig.as_ref()?;
     let step = source.width.div_ceil(128).max(1);
@@ -707,6 +707,7 @@ pub async fn scan_worker_in(
     // work while the mask is on).
     let ready = Arc::new(tokio::sync::Notify::new());
     let mut feed = FrameFeed::new((!map_capture && (!live_ai.is_enabled() || mask_off.is_some())).then(|| frame_pool(&pipeline, &ready)).flatten(), Some(ready));
+    let mut near_hold = crate::distance_histogram::NearHold::default();
     let mut range_stereo = matches!(scan_config.light, scancraft_driver::LightSource::HybridHd | scancraft_driver::LightSource::VcselRapid)
         .then(|| scancraft_stereo::StereoDepth::new(scancraft_stereo::StereoDepthConfig::new(130.0, 1000.0)));
     if matches!(scan_config.light, scancraft_driver::LightSource::CrossLines | scancraft_driver::LightSource::SingleLine) {
@@ -732,16 +733,22 @@ pub async fn scan_worker_in(
         let ui_has_room = ui.capacity() > 0;
         // Sample before a live mask can replace the device's depth image.
         let mut range_stereo_ms = None;
-        let mut distance_samples_mm = if ui_has_room {
+        let mut range_image = None;
+        // Hybrid can return a perfectly stable background when the foreground
+        // is entirely inside the near limit. This decision cannot depend on UI load.
+        let hybrid = scan_config.light == scancraft_driver::LightSource::HybridHd;
+        let mut distance_samples_mm = if ui_has_room || hybrid {
             match &frame.depth {
                 Some(depth) => depth.distance_samples_mm(),
-                None => range_stereo.as_mut().and_then(|stereo| {
-                    let start = std::time::Instant::now();
-                    let depth = range_stereo_depth(&frame, stereo);
-                    range_stereo_ms = Some(start.elapsed().as_secs_f32() * 1000.0);
-                    depth
-                })
-                    .map_or_else(Vec::new, |depth| depth.distance_samples_mm()),
+                None => {
+                    range_image = range_stereo.as_mut().and_then(|stereo| {
+                        let start = std::time::Instant::now();
+                        let depth = range_stereo_depth(&frame, stereo);
+                        range_stereo_ms = Some(start.elapsed().as_secs_f32() * 1000.0);
+                        depth
+                    });
+                    range_image.as_ref().map_or_else(Vec::new, |depth| depth.distance_samples_mm())
+                }
             }
         } else {
             Vec::new()
@@ -919,7 +926,9 @@ pub async fn scan_worker_in(
         // Previews are for the interface, which takes one update in a few at 100 fps: while its
         // queue is full this frame's update is dropped (its points are carried on), and so would be
         // the images. Not making them then saves several milliseconds a frame.
-        let (depth_image, distance) = match frame.depth.as_ref() {
+        // Host stereo has no device depth. Reuse its diagnostic map for
+        // display only. Fusion still uses the full-resolution pipeline.
+        let (depth_image, distance) = match frame.depth.as_ref().or(range_image.as_ref()) {
             Some(d) if ui_has_room => {
                 let (img, dist) = depth_preview(d, config.min_mm, config.max_mm, 320);
                 (Some(img), dist)
@@ -986,7 +995,10 @@ pub async fn scan_worker_in(
         } else if !paused.load(Ordering::Relaxed) && !hold_for_ai {
             let Ok(mut tracker) = tracker.lock() else { break WorkerEndReason::Failed };
             let t0 = std::time::Instant::now();
-            let status = if map_capture {
+            let too_near = hybrid && near_hold.update(&distance_samples_mm, config.min_mm, config.max_mm);
+            let status = if too_near {
+                None
+            } else if map_capture {
                 pipeline.markers_only(&frame, &mut tracker)
             } else {
                 match fuse_depth.as_ref() {
@@ -1126,6 +1138,7 @@ pub async fn scan_worker_in(
             color_image,
             distance_mm: distance,
             distance_samples_mm,
+            near_hold: near_hold.0,
             distance_window_mm: Some((config.min_mm, config.max_mm)),
             turntable_state,
             tracking,
@@ -1517,6 +1530,7 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
             color_image,
             distance_mm: frame.average_distance_mm,
             distance_samples_mm: frame.distance_samples_mm,
+            near_hold: false,
             distance_window_mm: None,
             turntable_state: None,
             tracking: None,
@@ -2002,7 +2016,7 @@ mod tests {
         assert_eq!(last.turntable_state, Some(scancraft_pipeline::TurntableState::Cropped));
         let capture = capture.lock().unwrap();
         let events = &capture.record.captures[0].events;
-        assert_eq!(events.iter().filter(|e| e.what == "Turntable: no table found, keeping the whole view").count(), 1);
+        assert_eq!(events.iter().filter(|e| e.what == crate::model::TURNTABLE_NO_SUPPORT).count(), 1);
         assert!(events.iter().any(|e| e.what == "Turntable: found support, cropping subsequent frames"));
     }
 
@@ -2750,8 +2764,7 @@ mod tests {
         assert!(count > 0, "the pass had no decoded Hybrid frames");
     }
 
-    #[test]
-    fn stereo_distance_preview_measures_outside_the_capture_window() {
+    fn stereo_sample_frame(disparity: usize) -> SensorFrame {
         use scancraft_core::{IrImages, PinholeIntrinsics, StereoRig};
         let (width, height) = (640, 160);
         let rig = Arc::new(StereoRig {
@@ -2768,16 +2781,31 @@ mod tests {
             rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
             (rng >> 24) as u8
         }).collect() };
+        let mut right = left.clone();
+        for (out, input) in right.data.chunks_mut(width as usize).zip(left.data.chunks(width as usize)) {
+            let overlap = input.len() - disparity;
+            out[..overlap].copy_from_slice(&input[disparity..]);
+            out[overlap..].fill(0);
+        }
+        let mut frame = SensorFrame::new(0, 0);
+        frame.ir = Some(IrImages { left: left.clone(), right: Some(right), rectified: true, rig: Some(rig.clone()) });
+        frame
+    }
+
+    #[test]
+    fn hybrid_depth_view_uses_stereo_even_without_device_depth() {
+        let config = scancraft_driver::ScanConfig { light: scancraft_driver::LightSource::HybridHd, ..Default::default() };
+        let mut h = Harness::with_config(FakeBackend::new(OBJECT), false, config);
+        let frame = stereo_sample_frame(150);
+        let update = h.feed_with(|f| *f = frame);
+        assert!(update.depth_image.is_some());
+    }
+
+    #[test]
+    fn stereo_distance_preview_measures_outside_the_capture_window() {
         let mut stereo = scancraft_stereo::StereoDepth::new(scancraft_stereo::StereoDepthConfig::new(130.0, 1000.0));
         for (z, disparity) in [(240.0, 150usize), (600.0, 0)] {
-            let mut right = left.clone();
-            for (out, input) in right.data.chunks_mut(width as usize).zip(left.data.chunks(width as usize)) {
-                let overlap = input.len() - disparity;
-                out[..overlap].copy_from_slice(&input[disparity..]);
-                out[overlap..].fill(0);
-            }
-            let mut frame = SensorFrame::new(0, 0);
-            frame.ir = Some(IrImages { left: left.clone(), right: Some(right), rectified: true, rig: Some(rig.clone()) });
+            let frame = stereo_sample_frame(disparity);
             let samples = range_stereo_depth(&frame, &mut stereo).unwrap().distance_samples_mm();
             assert!(samples.len() > 200, "{z}: {} valid samples", samples.len());
             assert!(samples.iter().filter(|&&sample| (sample - z).abs() < 15.0).count() * 10 > samples.len() * 9,

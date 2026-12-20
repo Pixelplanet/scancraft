@@ -701,6 +701,7 @@ pub struct ScanUpdate {
     pub color_image: Option<ColorImage>,
     pub distance_mm: Option<f32>,
     pub distance_samples_mm: Vec<f32>,
+    pub near_hold: bool,
     pub distance_window_mm: Option<(f32, f32)>,
     pub turntable_state: Option<scancraft_pipeline::TurntableState>,
     pub tracking: Option<TrackingStatus>,
@@ -1280,4 +1281,4 @@ mod tests {
     }
 }
 
-pub(crate) const TURNTABLE_NO_SUPPORT: &str = "Turntable: no table found, keeping the whole view";
+pub(crate) const TURNTABLE_NO_SUPPORT: &str = "Turntable · No support plane found";
