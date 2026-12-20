@@ -713,6 +713,12 @@ pub async fn scan_worker_in(
         pipeline.enable_distance_samples();
     }
     let reason = loop {
+        // Let the other tasks of this runtime thread run once per frame. When processing is
+        // slower than the scanner, a frame is always waiting (the latest-frame slot, a prepared
+        // frame from the pool), so `feed.next` never has to wait, and the window's forwarder,
+        // woken by the last update into this thread's LIFO slot that no other thread takes,
+        // never ran until the capture ended (dev build 2026-12-20a: nothing shown in a 38 s pass).
+        tokio::task::yield_now().await;
         let waited = scancraft_core::prof::span("worker.wait_for_frame");
         let Some(FeedFrame { mut frame, prepared, host_ms, received }) = feed.next(&mut frames, capture.as_ref()).await else {
             break WorkerEndReason::StreamEnded;

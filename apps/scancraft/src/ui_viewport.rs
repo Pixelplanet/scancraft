@@ -1638,7 +1638,7 @@ fn draw_distance_strip(app: &ScanCraftApp, ui: &mut egui::Ui, strip: Rect, live:
 
 /// The IR / Depth / Colour switch in `seg`; a click is the user's choice and is kept.
 fn view_switch(app: &mut ScanCraftApp, ui: &mut egui::Ui, seg: Rect, has_depth: bool, has_rgb: bool) {
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(seg));
+    let mut child = ui.new_child(egui::UiBuilder::new().id_salt("camera_view_switch").max_rect(seg));
     child.spacing_mut().interact_size.y = seg.height();
     let mut index = match app.inset_view {
         crate::app::InsetView::Ir => 0,
@@ -1678,7 +1678,9 @@ fn secondary_header(app: &mut ScanCraftApp, ui: &mut egui::Ui, row: Rect, shown:
     let reasons = vec![None; labels.len()];
     let seg_w = 54.0 * labels.len() as f32;
     let seg = Rect::from_min_max(pos2(row.right() - seg_w, row.top() + 1.0), pos2(row.right(), row.bottom() - 1.0));
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(seg));
+    // Its own id: a child `Ui` without a salt gets `parent.with("child")`, the same as the
+    // Camera row's, and the segments of both rows then shared hover and tooltips.
+    let mut child = ui.new_child(egui::UiBuilder::new().id_salt("second_view_switch").max_rect(seg));
     child.spacing_mut().interact_size.y = seg.height();
     let mut index = candidates.iter().position(|v| *v == shown).unwrap_or(0);
     kit::form::scope(&mut child, |ui| {

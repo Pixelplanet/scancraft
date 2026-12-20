@@ -323,8 +323,8 @@ pub struct FrameDropCounters {
 pub struct FrameDrops {
     pub weak_signal: u64,
     pub weak_streak: u64,
-    /// Frames the driver's scan channel could not hand over because the app's queue was full
-    /// (the scan was not keeping up; the frame is lost, not merely skipped).
+    /// Frames handed to the app's latest-frame slot that a newer frame replaced before the scan
+    /// worker took them (`latest_frames`: the scan was not keeping up, and works on the newest).
     pub device_unsent: u64,
     /// Decoded frames replaced in the newest-frame slot before the frame thread took them (only
     /// the newest frame is turned into a sensor frame; an older one is dropped here).
@@ -358,7 +358,7 @@ impl FrameDropCounters {
         self.packet_replaced.store(0, Relaxed);
     }
 
-    /// One frame could not be sent to the app (queue full).
+    /// A frame waiting for the scan worker was replaced by a newer one (`latest_frames`).
     pub fn count_unsent(&self) {
         self.device_unsent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }

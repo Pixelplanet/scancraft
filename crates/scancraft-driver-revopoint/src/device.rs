@@ -60,8 +60,9 @@ pub struct RevopointDevice {
     /// A laser exposure set while no laser stream ran, or during a USB stream (not sent then):
     /// used by the next laser start that brings none of its own.
     held_laser_exposure: Option<u32>,
-    /// Frames lost inside the driver before the app's scan worker (queue full, newest-frame
-    /// slot replaced), reset at each stream start and written to the capture record.
+    /// Frames lost inside the driver before the app's scan worker (replaced in the decoder's or
+    /// the scan worker's newest-frame slot), reset at each stream start and written to the
+    /// capture record.
     frame_drops: Arc<scancraft_driver::FrameDropCounters>,
     /// Where the stages of connects, starts and stops go (`set_progress`); they are logged too.
     progress: Progress,

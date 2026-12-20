@@ -345,7 +345,7 @@ impl CaptureLog {
         }
         if d.device_unsent + d.latest_replaced + d.packet_replaced > 0 {
             log::warn!(
-                "frames dropped in the driver: {} not handed to the app (queue full), {} replaced in the newest-frame slot before they were processed, {} packets replaced before they were decoded",
+                "frames dropped in the driver: {} replaced by a newer frame before the scan worker took them, {} replaced in the newest-frame slot before they were processed, {} packets replaced before they were decoded",
                 d.device_unsent,
                 d.latest_replaced,
                 d.packet_replaced

@@ -170,7 +170,8 @@ pub struct FrameCounts {
     pub received: u64,
     /// Frames skipped because a newer one was waiting (the app always works on the newest).
     pub skipped_for_newer: u64,
-    /// Frames the driver could not hand to the app because its queue was full (lost).
+    /// Frames a newer one replaced in the driver's hand-over slot before the scan worker took
+    /// them (older records: frames lost to a full queue).
     pub device_unsent: u64,
     /// Decoded frames replaced in the driver's newest-frame slot before they were taken (lost).
     pub latest_replaced: u64,

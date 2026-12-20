@@ -8087,6 +8087,61 @@ mod tests {
     }
 
     #[test]
+    fn a_capture_whose_frames_are_always_ready_still_reaches_the_window() {
+        // Live POP 4 captures hand frames over in a latest-frame slot (`ScanFrames::Latest`).
+        // When processing is slower than the scanner, a frame is always waiting, so the worker's
+        // `recv` never had to wait. The forwarder it wakes with each update sat in the worker
+        // thread's LIFO slot, which no other runtime thread takes, and the window got nothing
+        // until the capture ended (dev build 2026-12-20a: 4 updates in a 38 s pass).
+        let (mut app, _ctx) = camera_view_app();
+        let ctx = egui::Context::default();
+        app.repaint = Some(ctx.clone());
+        let (tx, rx) = app.update_channel();
+        app.updates = Some(rx);
+        app.capture = Capture::Running;
+        let drops = Arc::new(scancraft_driver::FrameDropCounters::default());
+        let (send, frames) = scancraft_driver::latest_frames(drops);
+        let config = app.worker_config(0.5);
+        let tracker = worker::new_tracker(&config);
+        app.rt.spawn(worker::scan_worker(
+            frames, tx, config, ScanConfig::default(), tracker, Arc::new(AtomicBool::new(false)),
+            Arc::clone(&app.live_ai), None, worker::MarkerPlan::default(),
+        ));
+        // The scanner: a new simulator frame (which takes the worker real time) always waiting,
+        // until the test ends.
+        let scan = ScanConfig::default();
+        let motion = scancraft_driver::mock::MockMotion::default();
+        let shots: Vec<_> = (1..=6).map(|i| scancraft_driver::MockDevice::scan_frame(&scan, &motion, i)).collect();
+        let stop = Arc::new(AtomicBool::new(false));
+        let producer = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut i = 1u64;
+                loop {
+                    let mut frame = shots[(i as usize - 1) % shots.len()].clone();
+                    (frame.frame_index, frame.timestamp_ms) = (i, i * 47);
+                    if stop.load(Ordering::SeqCst) || !send(frame) {
+                        break;
+                    }
+                    i += 1;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
+        };
+        let mut delivered = 0;
+        let t0 = Instant::now();
+        while delivered < 10 && t0.elapsed() < Duration::from_secs(30) {
+            if app.poll_updates(&ctx) {
+                delivered += 1;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        stop.store(true, Ordering::SeqCst);
+        producer.join().unwrap();
+        assert!(delivered >= 10, "the window took {delivered} updates in 30 s while frames kept coming");
+    }
+
+    #[test]
     fn the_wake_forwarder_keeps_the_workers_backpressure() {
         // The worker skips building previews while its channel is full (`capacity() == 0`). With a
         // forwarder in the way that must still happen when the window does not take updates: the
@@ -8242,6 +8297,30 @@ mod tests {
         }
         assert!(layout_of(&app).secondary_fitted.is_some(), "IR appears as the second view");
         assert!(app.ir_texture.is_some(), "and is uploaded once shown");
+    }
+
+    #[test]
+    fn the_camera_and_second_view_switches_are_separate_widgets() {
+        // Both rows had the same child-`Ui` id, so "IR" and "Depth" of the Second view row were
+        // the Camera row's widgets too: hovering one lit both and showed two tooltips.
+        let (mut app, ctx) = focus_app([640, 512]);
+        app.previewing = false;
+        app.capture = Capture::Running;
+        app.inset_view = InsetView::Color;
+        app.inset_view_manual = true;
+        ctx.enable_accesskit();
+        let (w, h) = (1440.0, 900.0);
+        let mut out = None;
+        for _ in 0..4 {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h))), ..Default::default() };
+            out = Some(crate::test_frame::run_ui(&ctx, input, |ui| crate::ui_viewport::central(&mut app, ui)));
+        }
+        assert!(layout_of(&app).secondary_fitted.is_some(), "the second view is shown");
+        let update = out.unwrap().platform_output.accesskit_update.expect("AccessKit is on");
+        for label in ["IR", "Depth"] {
+            let ids: std::collections::BTreeSet<_> = update.nodes.iter().filter(|(_, n)| n.label() == Some(label)).map(|(id, _)| *id).collect();
+            assert_eq!(ids.len(), 2, "{label}: one button in the Camera row and one in Second view, each its own widget: {ids:?}");
+        }
     }
 
     #[test]

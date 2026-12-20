@@ -92,8 +92,8 @@ pub trait ScannerDevice: Send + Sync {
         None
     }
 
-    /// Frames this driver dropped before the app's scan worker saw them (queue full, newest-frame
-    /// slot replaced), for the capture record. `None` when the driver cannot say (the simulator,
+    /// Frames this driver dropped before the app's scan worker saw them (replaced in a
+    /// newest-frame slot), for the capture record. `None` when the driver cannot say (the simulator,
     /// a replay).
     fn frame_drops(&self) -> Option<std::sync::Arc<crate::types::FrameDropCounters>> {
         None
