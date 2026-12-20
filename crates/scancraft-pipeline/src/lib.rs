@@ -1068,7 +1068,10 @@ impl PassPipeline {
         // under the crop once the axis is known). The axis crop replaces the registration-only
         // near-layer split.
         let mut axis_store: Option<PointCloud> = None;
-        if axis_active {
+        // Only frames the base path would fuse are deferred: a near-held (or otherwise
+        // unfusable) frame keeps its base path — track only, nothing stored — so a held
+        // frame's cloud can never reach the keyframes the rebuild later fuses.
+        if axis_active && fuse {
             if let Some(mode) = self.axis_mode.as_mut() {
                 if mode.defers_fusion() {
                     axis_store = Some(match &full_cloud {

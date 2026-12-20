@@ -41,6 +41,16 @@ known would sit at the object pose and could not be removed later except by a re
 start fuses nothing at all and keeps everything needed for the rebuild. Tracking still runs (poses
 are accepted and fed to the estimator), so the axis fit has data from the first frames.
 
+**Only frames the base path would fuse are deferred** (`if axis_active && fuse` in `process`).
+A near-held frame (the range map sees a near obstruction) or any other frame the base would not
+fuse keeps its base path — track only, nothing stored — so a held frame's cloud can never reach
+the keyframes the rebuild later fuses. This was found by the app's near-hold test
+(`worker::tests::near_held_worker_frames_follow_pose_and_replay_without_fusion`, Hybrid HD +
+Feature + NoSupport is an eligible config): without the gate the safe-start branch sat first in
+the branch chain and stored held frames' clouds deferred, which would have put corrupt points
+into the rebuild. With the gate the test passes unmodified on this branch (it fails on the
+first version of the mode; verified against the base worktree, where it passes).
+
 Feature tracking has no pose estimator of its own (pure ICP); on a `NoSupport` view ICP locks
 onto the static desk behind the object (a no-motion lock — verified during development). The safe
 start therefore also restricts **registration** to the near layer: `AxisMode::observe_near_limit`
@@ -149,22 +159,40 @@ to the code under test**; all assertions are against the simulator's truth. Run:
 
 The test file uses `pipeline.axis_mode()`, `AxisPhase`, `AxisFit`, `AxisVolume` and the mock
 fields `view_elevation_deg` / `angle_offset_rad` / `static_wall`, none of which exist on
-`64f6b11`; on the base worktree it does not compile:
-
-```
-<base-branch compile output — see §3.2>
-```
-
-Behaviourally, the same scene on the base code (worktree at `64f6b11` with only the three mock
-test fields added, test `turntable_before.rs`, not committed here):
-
-```
-<base before/after output — see §3.2>
-```
+`64f6b11`; on the base worktree it does not compile, and the base code on the same scene
+mis-tracks and smears (§3.2 has both outputs).
 
 ### 3.2 Base-branch outputs
 
-<!-- BASE_OUTPUTS -->
+Compile check of this test file on the base worktree (`64f6b11`, only the three mock test fields
+applied so the scene can be expressed at all) — 8 errors, the axis-mode API does not exist:
+
+```
+error[E0432]: unresolved import `scancraft_pipeline::AxisPhase`
+error[E0425]: cannot find type `AxisFit` in crate `scancraft_pipeline`
+error[E0425]: cannot find type `AxisVolume` in crate `scancraft_pipeline`
+error[E0599]: no method named `axis_mode` found for struct `PassPipeline`   (6 sites)
+error: could not compile `scancraft-pipeline` (test "turntable_axis") due to 8 previous errors
+```
+
+Behaviourally, the same scene on the base code (base worktree, test `turntable_before.rs` — not
+part of this branch — runs the identical 150-frame pass and asserts the base mis-behaves):
+
+```
+BASE Feature: 150 tracked, 0 lost; max pose error 61.0 deg, final 61.0 deg;
+  1015972 fused points, 936659 in the desk band (0 off the true plane);
+  vase side 15957 points, median distance to truth 0.90 mm
+BASE Color: 150 tracked, 0 lost; max pose error 6.4 deg, final 6.4 deg;
+  1393005 fused points, 1312395 in the desk band (7043 off the true plane);
+  vase side 9017 points, median distance to truth 0.66 mm
+test result: ok. 1 passed; 0 failed
+```
+
+Against the branch's numbers on the same scene (case a): 54 850 / 69 984 fused points, **0** desk
+points, pose error < 1°, vase median 0.05 / 0.65 mm. The base fuses ~19–25× more points (the static
+desk into the cloud — Color also 7 043 of them off the true plane, i.e. genuinely smeared), mis-reads
+the turn by 6–61°, and its vase surface is 2–18× further from the truth. This is the owner's
+scenery smear and Color under-read, reproduced on the simulator.
 
 ## 4. Unchanged behaviour elsewhere
 
@@ -180,23 +208,70 @@ test fields added, test `turntable_before.rs`, not committed here):
 ## 5. Cost
 
 `axis_mode_cost_per_frame_at_live_size` times `Pipeline::process` (registration + tracking +
-fusion; the tracker is passed in) at live size — 640×512 depth, ~150–250 k measured points per
-cloud — excluding the simulator's raycast render:
+fusion; the tracker is passed in) at live size — 640×512 depth — excluding the simulator's
+raycast render. Measured on this 6-core sandbox, release build, nothing else running:
 
 ```
-<cost output — see §6>
+Feature: 47 timed frames after cropping, clouds 305..305k points (median 305k),
+  process median 61.0 ms, p95 117.2 ms, max 126.6 ms; one-time rebuild at derivation 542.1 ms
+Color:   47 timed frames after cropping, clouds 305..305k points (median 305k),
+  process median 82.1 ms, p95 94.0 ms, max 97.0 ms; one-time rebuild at derivation 520.5 ms
 ```
 
-The one-time model rebuild at derivation shows as the max; per-frame work after cropping is a
-mask over the depth image plus the smaller registration model.
+The simulator's clouds (305 k measured points) are larger than the live Hybrid HD target
+(150–250 k), so these numbers are conservative on cloud size. The per-frame median sits in the
+same range as the existing processing cost (~55–65 ms at live size); the mode's added per-frame
+work is the volume mask over the depth image plus a smaller registration model, but a
+base-vs-branch delta was not isolated. The one-time model rebuild at derivation costs ~0.5 s
+once per pass (it re-reads every stored keyframe under the crop); the p95/max include frames
+where the volume derivation was retried. The live budget (~47 ms/frame total) is already
+exceeded by existing processing per the brief — this mode does not change that picture
+materially at these cloud sizes, but the rebuild spike and the derivation retries should be
+watched on the owner's machine.
 
 ## 6. Suite summaries
 
+`cargo test --release -p scancraft-pipeline` (10 test binaries, all ok — the 7-test/163 s line is
+`turntable_axis`):
+
 ```
-<suite summary lines — see §6>
+test result: ok. 93 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 3.95s
+test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 23.17s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.00s
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 58.92s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.54s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 120.78s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 163.04s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 27.31s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 ```
 
+`cargo test --release -p scancraft-slam`:
+
+```
+test result: ok. 108 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.48s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+`cargo test --release -p scancraft --bin scancraft -- --skip discovery`:
+
+```
+test result: ok. 694 passed; 0 failed; 29 ignored; 0 measured; 2 filtered out; finished in 232.41s
+```
+
+(The app suite includes `worker::tests::near_held_worker_frames_follow_pose_and_replay_without_fusion`
+unmodified — see §2.1 for the interaction bug it caught in the first version of the mode.)
+
 ## 7. Limitations and open issues
+
+- **A pass whose platter never turns far enough fuses nothing.** The safe start defers fusion
+  until the axis is fitted (≥ 30° of consistent turn); a stationary pass, or one whose fit is
+  refused, fuses nothing for its whole length rather than falling back to the base behaviour.
+  This is the conservative choice under "never add points at a wrong position", and every real
+  pass observed so far (4–11°/s) fits within 3–8 s, but it needs a product decision: a bounded
+  patience (e.g. fall back to base fusion after ~10 s without a fit, with a status line saying
+  why) is the recommended follow-up. Not implemented here for time.
 
 - **The near-layer split is the load-bearing assumption.** Both the safe start (registration) and
   the volume derivation (which points may confirm turning surface) rely on a depth gap between the
