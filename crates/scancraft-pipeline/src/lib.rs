@@ -1094,6 +1094,9 @@ impl PassPipeline {
         // from the static background cannot enter the model as "no motion".
         let gate = self.depth.turntable_object_volume().is_some() && self.pose.as_ref().is_some_and(|p| p.is_colour());
         tracker.set_fixed_conflict_gate(gate);
+        // The object on a turntable turns slowly about one axis: a recovery that turns faster
+        // (a re-location onto a symmetric view) is refused.
+        tracker.set_turntable_turn_limit(self.turntable_state().is_some());
         let recovery_only = recovery_only || self.depth.turntable_recovery_only();
         let fuse = fuse && !recovery_only;
         let deferred_fixed = defer && fixed && !waits_for_map && fuse;

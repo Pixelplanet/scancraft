@@ -481,6 +481,13 @@ const MAX_COARSE_VOXELS: i32 = 64;
 const SEED_VIEWS: u32 = 1000;
 /// Fewest registration surfels a frame needs to be aligned by ICP.
 const MIN_ALIGN_SURFELS: usize = 50;
+/// Turntable turn limit ([`Tracker::set_turntable_turn_limit`]): how far back the platter's turn
+/// rate is measured, the rate assumed before a second of it is known, the least rate allowed, and
+/// the slack on top (pose noise, a turn that sped up).
+const TURN_WINDOW_MS: u64 = 3000;
+const TURN_DEFAULT_RATE_DEG_S: f32 = 10.0;
+const TURN_MIN_RATE_DEG_S: f32 = 3.0;
+const TURN_SLACK_DEG: f32 = 15.0;
 const SUPPORT_HISTORY: usize = 20;
 const MIN_SUPPORT_HISTORY: usize = 8;
 const NATIVE_DEPTH_INLIERS: usize = 300;
@@ -658,6 +665,10 @@ pub struct Tracker {
     /// fused: a strong colour pose taken from the static background must never enter the
     /// model as "no motion". `None` (the default) leaves fixed poses ungated, as before.
     fixed_conflict_limit: Option<f32>,
+    /// Turntable passes ([`set_turntable_turn_limit`](Self::set_turntable_turn_limit)): the
+    /// rotations of the frames accepted in the last [`TURN_WINDOW_MS`], to refuse a recovery that
+    /// turns faster than the platter can. `None` (handheld) leaves recoveries unlimited.
+    turn_history: Option<std::collections::VecDeque<(u64, Quat)>>,
     support_history: std::collections::VecDeque<usize>,
     rebuilding_support: bool,
     /// Median support of the last settled baseline (the history once it held
@@ -732,6 +743,7 @@ impl Tracker {
             locate_origin: None,
             locate_attempts: 0,
             fixed_conflict_limit: None,
+            turn_history: None,
             support_history: Default::default(),
             rebuilding_support: false,
             support_reference: None,
@@ -888,6 +900,32 @@ impl Tracker {
         self.fixed_conflict_limit = on.then_some(self.config.max_visibility_conflict);
     }
 
+    /// Turntable passes: after a loss, a recovered pose may have turned from the last accepted
+    /// one only as far as the platter can turn in the time between (twice the rate measured over
+    /// the last accepted frames, at least [`TURN_MIN_RATE_DEG_S`], plus [`TURN_SLACK_DEG`]). A
+    /// re-location onto a symmetric view (a box half a turn on) is refused and the frame stays
+    /// lost. The pipeline sets this per frame; handheld passes leave it off.
+    pub fn set_turntable_turn_limit(&mut self, on: bool) {
+        match (on, self.turn_history.is_some()) {
+            (true, false) => self.turn_history = Some(Default::default()),
+            (false, true) => self.turn_history = None,
+            _ => {}
+        }
+    }
+
+    /// Whether the turntable turn limit refuses `pose` as the recovered pose of this frame.
+    fn turn_limit_refuses(&self, pose: &Transform) -> bool {
+        let (Some(history), Some(((then, last), now))) = (&self.turn_history, self.last_accepted.zip(self.frame_time_ms)) else {
+            return false;
+        };
+        let rate = match (history.front(), history.back()) {
+            (Some(&(t0, q0)), Some(&(t1, q1))) if t1 >= t0 + 1000 => q0.angle_between(q1).to_degrees() / ((t1 - t0) as f32 / 1000.0),
+            _ => TURN_DEFAULT_RATE_DEG_S,
+        };
+        let allowed = (2.0 * rate).max(TURN_MIN_RATE_DEG_S) * now.saturating_sub(then) as f32 / 1000.0 + TURN_SLACK_DEG;
+        last.rotation.angle_between(pose.rotation).to_degrees() > allowed
+    }
+
     /// Device time and pose source of the frame about to be registered.
     pub fn set_frame_context(&mut self, frame_index: u64, device_ms: u64, colour_pose: bool) {
         // A device clock that went back (a new session, a reconnect) makes the last accepted pose
@@ -1037,6 +1075,10 @@ impl Tracker {
         self.refused_fixed_jump = None;
         if let Some(ms) = self.frame_time_ms {
             self.last_accepted = Some((ms, self.current_pose));
+            if let Some(history) = &mut self.turn_history {
+                history.retain(|&(t, _)| t <= ms && ms - t <= TURN_WINDOW_MS);
+                history.push_back((ms, self.current_pose.rotation));
+            }
         }
     }
 
@@ -1880,6 +1922,10 @@ impl Tracker {
         }
 
         if !self.pose_led && depth.is_some() && self.slide_risk(&result.pose, conflict) {
+            return self.reject_registration(result.inliers, result.rmse_mm, conflict);
+        }
+        if (relocalized || confirming || self.lost_frames != 0) && self.turn_limit_refuses(&result.pose) {
+            log::info!("recovery refused time={:?}: turns faster than the turntable", self.frame_time_ms);
             return self.reject_registration(result.inliers, result.rmse_mm, conflict);
         }
         if relocalized || confirming || self.lost_frames != 0 {
@@ -2727,6 +2773,33 @@ mod tests {
             }
         }
         cloud
+    }
+
+    #[test]
+    fn a_turntable_recovery_cannot_turn_faster_than_the_platter() {
+        // A box on a turntable at 4.4 deg/s (the owner's live pass): after a one-second loss the
+        // re-location jumped 173 deg onto the box's symmetric view.
+        let at = |deg: f32| Transform { rotation: Quat::from_rotation_z(deg.to_radians()), ..Transform::default() };
+        let mut t = Tracker::new();
+        t.set_turntable_turn_limit(true);
+        for i in 0..30u64 {
+            t.frame_time_ms = Some(i * 100);
+            t.current_pose = at(4.4 * i as f32 / 10.0);
+            t.record_acceptance(None);
+        }
+        let last = 4.4 * 2.9;
+        t.frame_time_ms = Some(3900);
+        assert!(!t.turn_limit_refuses(&at(last + 4.4)), "the platter's own turn is allowed");
+        assert!(!t.turn_limit_refuses(&at(last - 10.0)), "noise and a slower turn are allowed");
+        assert!(t.turn_limit_refuses(&at(last + 173.0)), "half a turn in a second is refused");
+        assert!(t.turn_limit_refuses(&at(last - 40.0)));
+        // A long loss allows more, but never the symmetric view of a slow turn.
+        t.frame_time_ms = Some(2900 + 15_000);
+        assert!(!t.turn_limit_refuses(&at(last + 66.0)));
+        assert!(t.turn_limit_refuses(&at(last + 180.0)));
+        // Handheld passes are not limited.
+        t.set_turntable_turn_limit(false);
+        assert!(!t.turn_limit_refuses(&at(last + 173.0)));
     }
 
     #[test]
