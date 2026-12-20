@@ -1085,12 +1085,23 @@ impl PassPipeline {
                     if full_cloud.is_none() {
                         mode.split_near_layer(&mut geometry);
                     }
+                    // While deferred, the store replaces the full cloud: nothing is fused.
+                    full_cloud = None;
                 }
                 if let Some(volume) = mode.crop_volume() {
                     let pose = tracker.predicted_pose();
                     turntable_axis::crop_to_axis_volume(&mut geometry, &volume, &pose);
+                    // Once cropping, the source's full cloud is fused as well (the base fuses it
+                    // through `register_with_fusion`), cropped to the volume: fusing only the
+                    // registration view would cost part surface lying beyond the near-layer
+                    // split the source chose on its first frame.
+                    if let Some(full) = full_cloud.as_mut() {
+                        turntable_axis::crop_cloud_to_axis_volume(full, &volume, &pose);
+                    }
+                } else {
+                    // Axis known but no volume yet: nothing is fused from the full cloud.
+                    full_cloud = None;
                 }
-                full_cloud = None;
             }
         }
         let _s = scancraft_core::prof::span("pl.pose");
@@ -1246,6 +1257,11 @@ impl PassPipeline {
         // (scenery placed before the axis was known must not remain); close the loop after each
         // full revolution.
         if axis_active {
+            if status.axis_refused {
+                // A frame the one-angle model refused: enough in a row drops a wrong fit and
+                // restarts collection (only before anything was fused; see AxisMode).
+                self.axis_mode.as_mut().unwrap().observe_axis_refusal();
+            }
             if matches!(status.state, TrackingState::Tracking | TrackingState::Slow) {
                 self.axis_mode.as_mut().unwrap().observe(frame.timestamp_ms, status.current_pose);
             }
@@ -1261,7 +1277,12 @@ impl PassPipeline {
                 );
             }
             if let Some(sample) = axis_closure_sample {
-                if self.axis_mode.as_mut().unwrap().closure_due() {
+                // Only on a frame that was actually placed: on a lost frame `current_pose` is
+                // the stale last pose, and aligning this frame's cloud against it would read
+                // the staleness as a misclosure and rotate every keyframe by it. A lost frame
+                // does not mark the attempt, so the closure fires on the next placed frame.
+                let placed = matches!(status.state, TrackingState::Tracking | TrackingState::Slow);
+                if placed && self.axis_mode.as_mut().unwrap().closure_due() {
                     let mode = self.axis_mode.as_ref().unwrap();
                     let (axis, reference, volume) = (mode.fit().unwrap().axis, mode.reference(), mode.volume().unwrap());
                     if let Some(correction) = tracker.turntable_loop_closure(&axis, &reference, &sample, Some(&move |w: Vec3| volume.contains(w))) {

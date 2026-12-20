@@ -50,21 +50,34 @@ fn nosupport_config(tracking: TrackingMode) -> ScanConfig {
 }
 
 /// Adds deterministic depth noise that grows with distance (0.2 mm at 300 mm, 1 mm at 700 mm)
-/// to a frame's depth image, quantised to the depth scale. Never touches poses.
+/// to a frame's depth image, quantised to the depth scale. Never touches poses. The hash mixes
+/// the pixel index and the frame index thoroughly: a weak mix (the frame term carrying into the
+/// used bits only every ~1.6 frames) freezes the noise per pixel, so static scenery sees the
+/// identical error in every frame and the tracker's pose noise stays far below real temporal
+/// noise — which hid the axis estimator's noise sensitivity (review finding H3/M5).
 fn add_depth_noise(frame: &mut scancraft_core::SensorFrame, frame_index: u64) {
+    add_depth_noise_scaled(frame, frame_index, 1.0);
+}
+
+/// [`add_depth_noise`] with the sigma multiplied by `scale` (a frame that must fail
+/// registration while still carrying alignable geometry).
+fn add_depth_noise_scaled(frame: &mut scancraft_core::SensorFrame, frame_index: u64, scale: f32) {
     let Some(depth) = frame.depth.as_mut() else { return };
-    let scale = depth.scale_mm;
+    let scale_mm = depth.scale_mm;
     for (i, raw) in depth.data.iter_mut().enumerate() {
         if *raw == 0 {
             continue;
         }
-        let z = *raw as f32 * scale;
-        let sigma = (0.2 + (z - 300.0).max(0.0) * (0.8 / 400.0)).min(1.0);
-        // Deterministic hash noise in [-1, 1].
-        let h = (i as u64).wrapping_mul(2654435761).wrapping_add(frame_index.wrapping_mul(40503));
+        let z = *raw as f32 * scale_mm;
+        let sigma = (0.2 + (z - 300.0).max(0.0) * (0.8 / 400.0)).min(1.0) * scale;
+        // Deterministic hash noise in [-1, 1], well mixed over pixel and frame.
+        let mut h = (i as u64).wrapping_mul(2654435761).wrapping_add(frame_index.wrapping_mul(2246822519));
+        h ^= h >> 13;
+        h = h.wrapping_mul(0x5bd1e995);
+        h ^= h >> 15;
         let n = ((h >> 16) & 0xffff) as f32 / 32768.0 - 1.0;
         let noisy = z + n * sigma;
-        *raw = (noisy / scale).round().clamp(1.0, 60000.0) as u16;
+        *raw = (noisy / scale_mm).round().clamp(1.0, 60000.0) as u16;
     }
 }
 
@@ -568,4 +581,166 @@ fn axis_mode_cost_per_frame_at_live_size() {
         );
         assert!(median < 250.0, "{tracking:?}: pathological per-frame cost {median:.1} ms");
     }
+}
+
+/// Review finding H1: once the capture volume is derived, the crop must live in the STORED
+/// keyframes, not only in the live model — otherwise every rebuild without it (a project
+/// reopen through `Tracker::from_keyframes`, a discard, a restore) fuses the deferred
+/// keyframes' full clouds and the scenery comes back at the object pose.
+#[test]
+fn rebuilds_after_the_crop_keep_the_scenery_out() {
+    let config = nosupport_config(TrackingMode::Feature);
+    let motion = nosupport_motion(1.5);
+    let mut pipeline = scancraft_pipeline::pipeline_for(&config, 150.0, 700.0).unwrap();
+    let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, imu_to_sensor: Some(Quat::IDENTITY), ..TrackerConfig::default() });
+    let mut first: Option<(Transform, Transform)> = None;
+    for i in 1..=150u64 {
+        let mut frame = MockDevice::scan_frame(&config, &motion, i);
+        add_depth_noise(&mut frame, i);
+        let Some(status) = pipeline.process(&frame, &mut tracker) else { continue };
+        if status.state == TrackingState::Lost {
+            continue;
+        }
+        let truth = MockDevice::scan_truth(&config, &motion, i);
+        first.get_or_insert((truth, status.current_pose));
+    }
+    assert_eq!(pipeline.axis_mode().unwrap().phase(), AxisPhase::Cropping, "the pass must reach Cropping");
+    let (t0, p0) = first.expect("tracking started");
+    let to_turntable = compose(&t0, &p0.inverse());
+    let desk_count = |t: &Tracker| {
+        t.fused_points()
+            .iter()
+            .filter(|p| to_turntable.transform_point3(Vec3::from(p.position)).z < -12.0)
+            .count()
+    };
+    let live = tracker.fused_points().len();
+    assert_eq!(desk_count(&tracker), 0, "live model has desk points");
+
+    // A project reopen rebuilds the model from the saved keyframes with no crop in hand.
+    let cfg = TrackerConfig { fusion_voxel_mm: 0.8, imu_to_sensor: Some(Quat::IDENTITY), ..TrackerConfig::default() };
+    let reopened = Tracker::from_keyframes(cfg, tracker.keyframes().to_vec());
+    let reopened_points = reopened.fused_points().len();
+    let reopened_desk = desk_count(&reopened);
+    println!("reopen: live {live} points, reopened {reopened_points} points, {reopened_desk} on the desk");
+    assert_eq!(reopened_desk, 0, "reopened model has {reopened_desk} desk points (the crop was not stored)");
+    assert!(reopened_points * 100 >= live * 85 && reopened_points * 100 <= live * 115, "reopened model {reopened_points} vs live {live} points");
+
+    // A discard and a restore rebuild the same way.
+    let last_id = tracker.keyframes().last().unwrap().id;
+    tracker.discard_from(last_id);
+    let discarded_desk = desk_count(&tracker);
+    println!("discard_from(last): {} points, {discarded_desk} on the desk", tracker.fused_points().len());
+    assert_eq!(discarded_desk, 0, "discard rebuild has {discarded_desk} desk points");
+    tracker.set_discarded(last_id, false);
+    let restored_desk = desk_count(&tracker);
+    println!("restore: {} points, {restored_desk} on the desk", tracker.fused_points().len());
+    assert_eq!(restored_desk, 0, "restore rebuild has {restored_desk} desk points");
+}
+
+/// Small deterministic RNG for the synthetic estimator inputs (no external crates).
+struct Lcg(u64);
+
+impl Lcg {
+    /// Uniform in [-1, 1).
+    fn next_f32(&mut self) -> f32 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((self.0 >> 33) as f32) / ((1u64 << 31) as f32) - 1.0
+    }
+}
+
+/// A pose with independent noise: rotation RMS `rot_deg` about a random axis (uniform
+/// [-sqrt(3), sqrt(3)] x rho has RMS rho), translation RMS `trans_mm` in a random direction.
+fn noisy_pose(rng: &mut Lcg, base: &Transform, rot_deg: f32, trans_mm: f32) -> Transform {
+    let v = Vec3::new(rng.next_f32(), rng.next_f32(), rng.next_f32());
+    let q = if v.length_squared() > 1e-6 {
+        Quat::from_axis_angle(v.normalize(), rot_deg.to_radians() * 1.7320508 * rng.next_f32())
+    } else {
+        Quat::IDENTITY
+    };
+    let t = Vec3::new(rng.next_f32(), rng.next_f32(), rng.next_f32()) * (trans_mm * 1.7320508);
+    compose(&Transform::from_rotation_translation(q, t), base)
+}
+
+/// Review finding H3: the axis estimator must fit under realistic per-frame pose noise. At the
+/// owner's slow platter (~0.27 deg/frame) a consecutive pose pair carries ~0.3 deg of signal
+/// against the noise, so the screw direction of a consecutive pair is noise; the estimator must
+/// use wider baselines. Synthetic input: exact rotation about a known axis plus independent
+/// per-frame pose noise (rotation RMS rho, translation RMS coupled at a 450 mm lever arm).
+#[test]
+fn axis_estimator_fits_under_realistic_pose_noise() {
+    let axis = scancraft_slam::TurnAxis { point: Vec3::new(300.0, -200.0, 0.0), dir: Vec3::Z };
+    for (rho, max_frames, max_pos_mm) in [(0.02f32, 200u64, 1.0f32), (0.05, 250, 1.5), (0.1, 400, 2.5)] {
+        let mut rng = Lcg(0x12345678);
+        let mut est = scancraft_pipeline::turntable_axis::AxisEstimator::new();
+        let mut fit_at = None;
+        for i in 0..max_frames {
+            // Translation noise coupled to the rotation noise at a 450 mm lever arm, plus 0.05 mm.
+            let trans = rho * (std::f32::consts::PI / 180.0) * 450.0 + 0.05;
+            let pose = noisy_pose(&mut rng, &axis.rotation_about(i as f32 * 0.27f32.to_radians()), rho, trans);
+            if est.observe(i * 66, pose).is_some() {
+                fit_at = Some(i);
+                break;
+            }
+        }
+        let fit = est.fit().unwrap_or_else(|| panic!("rho {rho}: no fit within {max_frames} frames (67 deg of turn)"));
+        let dir_err = fit.axis.dir.angle_between(Vec3::Z).to_degrees().min(fit.axis.dir.angle_between(-Vec3::Z).to_degrees());
+        let pos_err = line_distance(fit.axis.point, fit.axis.dir, axis.point, axis.dir);
+        println!("rho {rho}: fit at frame {:?} ({:.0} deg of turn), dir err {dir_err:.3} deg, pos err {pos_err:.2} mm, residual {:.2} mm, spread {:.2} deg, {} pairs", fit_at, fit.turn_deg, fit.residual_mm, fit.spread_deg, fit.pairs);
+        assert!(dir_err < 1.0, "rho {rho}: axis direction off by {dir_err:.2} deg");
+        assert!(pos_err < max_pos_mm, "rho {rho}: axis position off by {pos_err:.2} mm");
+    }
+}
+
+/// Review finding M2: a STATIONARY platter's pose jitter must never produce an axis fit. The old
+/// gate summed the unsigned pair angles, so anisotropic jitter (mostly about one axis) accumulated
+/// into a bogus accepted fit; the signed turn along the fitted direction cancels instead.
+#[test]
+fn axis_estimator_refuses_a_stationary_platter() {
+    let mut rng = Lcg(0xdeadbeef);
+    let mut est = scancraft_pipeline::turntable_axis::AxisEstimator::new();
+    for i in 0..2000u64 {
+        // Anisotropic jitter: rotation RMS 0.15 deg about z, 0.02 deg about x/y, 0.1 mm translation.
+        let q = Quat::from_axis_angle(Vec3::Z, 0.15f32.to_radians() * 1.7320508 * rng.next_f32())
+            * Quat::from_axis_angle(Vec3::X, 0.02f32.to_radians() * 1.7320508 * rng.next_f32())
+            * Quat::from_axis_angle(Vec3::Y, 0.02f32.to_radians() * 1.7320508 * rng.next_f32());
+        let t = Vec3::new(rng.next_f32(), rng.next_f32(), rng.next_f32()) * (0.1 * 1.7320508);
+        let pose = Transform::from_rotation_translation(q, t);
+        if est.observe(i * 66, pose).is_some() {
+            panic!("stationary platter: bogus axis accepted at frame {i}: {:?}", est.fit());
+        }
+    }
+}
+
+/// Review finding M2 (frozen fit): a fit that keeps refusing the motion it was fitted from is
+/// dropped and collection restarts — but only while nothing has been fused yet.
+#[test]
+fn axis_mode_drops_a_fit_that_keeps_refusing_the_motion() {
+    use scancraft_pipeline::turntable_axis::MAX_AXIS_REFUSALS;
+    let axis = scancraft_slam::TurnAxis { point: Vec3::new(300.0, -200.0, 0.0), dir: Vec3::Z };
+    let mut mode = scancraft_pipeline::turntable_axis::AxisMode::new();
+    let mut fitted = false;
+    for i in 0..200u64 {
+        if mode.observe(i * 66, axis.rotation_about(i as f32 * 0.5f32.to_radians())) {
+            fitted = true;
+            break;
+        }
+    }
+    assert!(fitted, "no fit from clean synthetic turning poses");
+    assert_eq!(mode.phase(), AxisPhase::AxisKnown);
+    for n in 1..MAX_AXIS_REFUSALS {
+        assert!(!mode.observe_axis_refusal(), "fit dropped early at refusal {n}");
+        assert!(mode.fit().is_some(), "fit gone before the refusal limit");
+    }
+    assert!(mode.observe_axis_refusal(), "fit not dropped at the refusal limit");
+    assert!(mode.fit().is_none(), "fit still present after the drop");
+    assert_eq!(mode.phase(), AxisPhase::Collecting, "phase after the drop");
+    // Collection restarts: a fresh fit can be accepted again from new poses.
+    let mut refitted = false;
+    for i in 200..400u64 {
+        if mode.observe(i * 66, axis.rotation_about(i as f32 * 0.5f32.to_radians())) {
+            refitted = true;
+            break;
+        }
+    }
+    assert!(refitted, "no refit after the drop");
 }

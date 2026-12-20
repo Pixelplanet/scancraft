@@ -20,17 +20,39 @@ use crate::FrameGeometry;
 
 /// Least total turn the axis fit spans before it is accepted (deg). A longer window averages
 /// the per-frame pose noise down: the fit's error becomes a systematic surface offset once
-/// poses are projected onto the axis, so it is worth waiting for.
+/// poses are projected onto the axis, so it is worth waiting for. Measured as the SIGNED turn
+/// along the fitted direction (a stationary platter's pose jitter cancels out and never
+/// reaches this, where a sum of unsigned pair angles would accumulate it into a bogus fit).
 pub const MIN_TURN_DEG: f32 = 30.0;
 /// Least consecutive pose pairs in the fit.
 pub const MIN_PAIRS: usize = 6;
+/// A screw pair spans at least this much turn (deg): below it the pair's screw direction is
+/// dominated by per-frame pose noise, not by the platter's motion. At the owner's slow platter
+/// (~0.27 deg/frame) a consecutive pair carries ~0.3 deg of signal against ~0.1 deg of pose
+/// noise, which perturbs its screw direction by ~20 deg; a 5 deg baseline brings the
+/// perturbation to ~1.6 deg, inside the fit's gates. Each pose is paired with the earliest
+/// later pose this far away, so the baseline grows with the platter's speed instead of being
+/// fixed at one frame.
+pub const MIN_PAIR_DEG: f32 = 5.0;
+/// A screw pair spans at most this much turn (deg).
+pub const MAX_PAIR_DEG: f32 = 20.0;
+/// How many poses ahead the pair search looks for its baseline (bounds the search cost on a
+/// stationary pass, where no pair ever reaches [`MIN_PAIR_DEG`]).
+const MAX_PAIR_LOOKAHEAD: usize = 150;
 /// A fit whose screw-axis residuals exceed this (mm RMS) is refused; collection continues.
 pub const MAX_FIT_RESIDUAL_MM: f32 = 3.0;
 /// A fit whose per-pair screw directions spread more than this (deg) about the mean is refused.
 pub const MAX_FIT_SPREAD_DEG: f32 = 2.0;
 /// The two halves of the fit window must agree within this (deg / mm), else the fit is refused.
+/// The mm bound is twice the one-angle model's off-axis tolerance ([`OFF_AXIS_MM`]): two halves
+/// this far apart put the combined fit within about the tolerance of both, so a accepted fit
+/// cannot sit further off than the model refuses poses for.
 pub const MAX_HALF_DISAGREE_DEG: f32 = 1.5;
-pub const MAX_HALF_DISAGREE_MM: f32 = 8.0;
+pub const MAX_HALF_DISAGREE_MM: f32 = 6.0;
+/// Consecutive frames the tracker refuses as off the fitted axis before the fit is dropped and
+/// collection restarts (only while nothing has been fused yet; see
+/// [`AxisMode::observe_axis_refusal`]).
+pub const MAX_AXIS_REFUSALS: usize = 8;
 /// Keyframes must span at least this much turn before the capture volume is derived from them.
 pub const VOLUME_MIN_SPAN_DEG: f32 = 60.0;
 /// One-angle model tolerances: an accepted pose off the axis by more than this is refused
@@ -244,34 +266,66 @@ impl AxisEstimator {
         if poses.len() < MIN_PAIRS + 1 {
             return None;
         }
+        // Screw pairs over an adaptive baseline: each pose is paired with the earliest later
+        // pose at least MIN_PAIR_DEG away (at most MAX_PAIR_DEG), and the next pair starts where
+        // this one ended (non-overlapping, so the pairs' noise is independent). A fixed
+        // one-frame baseline would let per-frame pose noise dominate the screw direction on a
+        // slow platter and the fit would never pass its gates.
         let mut pairs: Vec<ScrewPair> = Vec::new();
-        for w in poses.windows(2) {
-            let ((t0, p0), (t1, p1)) = (&w[0], &w[1]);
-            if *t1 <= *t0 {
-                continue;
+        let mut i = 0;
+        while i + 1 < poses.len() {
+            let (t0, p0) = &poses[i];
+            let mut next = None;
+            let lookahead = (i + MAX_PAIR_LOOKAHEAD).min(poses.len());
+            for j in i + 1..lookahead {
+                let (t1, p1) = &poses[j];
+                if *t1 <= *t0 {
+                    continue;
+                }
+                let d = compose(p1, &p0.inverse());
+                let q = if d.rotation.w < 0.0 { -d.rotation } else { d.rotation };
+                let v = Vec3::new(q.x, q.y, q.z);
+                let vlen = v.length();
+                if vlen < 1e-6 {
+                    continue;
+                }
+                let angle = 2.0 * vlen.atan2(q.w);
+                let deg = angle.to_degrees();
+                if deg > MAX_PAIR_DEG {
+                    break;
+                }
+                if deg >= MIN_PAIR_DEG {
+                    next = Some((j, d, v / vlen, angle));
+                    break;
+                }
             }
-            let d = compose(p1, &p0.inverse());
-            let q = if d.rotation.w < 0.0 { -d.rotation } else { d.rotation };
-            let v = Vec3::new(q.x, q.y, q.z);
-            let vlen = v.length();
-            if vlen < 1e-6 {
-                continue;
+            match next {
+                Some((j, d, axis, angle)) => {
+                    pairs.push(ScrewPair { rotation: d.rotation, translation: d.translation, axis, angle });
+                    i = j;
+                }
+                None => i += 1,
             }
-            let angle = 2.0 * vlen.atan2(q.w);
-            let deg = angle.to_degrees();
-            if !(0.02..=20.0).contains(&deg) {
-                continue;
-            }
-            pairs.push(ScrewPair { rotation: d.rotation, translation: d.translation, axis: v / vlen, angle });
         }
         if pairs.len() < MIN_PAIRS {
             return None;
         }
-        let turn_deg: f32 = pairs.iter().map(|p| p.angle.to_degrees()).sum();
+        let (dir, point, residual_mm, spread_deg) = fit_axis(&pairs)?;
+        // The turn the fit spans: the SIGNED sum of the pair angles along the fitted direction,
+        // over the pairs that pass the same 3 deg outlier gate fit_axis applies. A turning
+        // platter accumulates it linearly; a stationary one's pose jitter cancels (random
+        // signs), so jitter alone can never reach MIN_TURN_DEG and produce a bogus axis.
+        let turn_deg: f32 = pairs
+            .iter()
+            .filter(|p| {
+                let a = if p.axis.dot(dir) < 0.0 { -p.axis } else { p.axis };
+                a.angle_between(dir).to_degrees() <= 3.0
+            })
+            .map(|p| p.angle.to_degrees() * if p.axis.dot(dir) < 0.0 { -1.0 } else { 1.0 })
+            .sum();
         if turn_deg < MIN_TURN_DEG {
             return None;
         }
-        let (dir, point, residual_mm, spread_deg) = fit_axis(&pairs)?;
         if residual_mm > MAX_FIT_RESIDUAL_MM || spread_deg > MAX_FIT_SPREAD_DEG {
             return None;
         }
@@ -495,6 +549,8 @@ pub struct AxisMode {
     /// cannot anchor the tracker at a wrong pose.
     near_limit_mm: Option<f32>,
     near_split_tried: bool,
+    /// Consecutive frames the tracker refused as off the fitted axis ([`MAX_AXIS_REFUSALS`]).
+    axis_refusals: usize,
 }
 
 impl AxisMode {
@@ -514,6 +570,7 @@ impl AxisMode {
             last_closure_angle: 0.0,
             near_limit_mm: None,
             near_split_tried: false,
+            axis_refusals: 0,
         }
     }
 
@@ -546,6 +603,7 @@ impl AxisMode {
     /// Feeds one accepted pose (tracker world <- sensor) with its device time. Returns true
     /// when the axis was accepted on this call.
     pub fn observe(&mut self, ts_ms: u64, pose: Transform) -> bool {
+        self.axis_refusals = 0;
         let accepted_now = self.fit.is_none() && self.estimator.observe(ts_ms, pose).is_some();
         if let Some(fit) = self.estimator.fit() {
             if self.fit.is_none() {
@@ -608,6 +666,34 @@ impl AxisMode {
             }
         }
         accepted_now
+    }
+
+    /// Feeds one frame the tracker refused as off the fitted axis. After [`MAX_AXIS_REFUSALS`]
+    /// consecutive refusals the fit is dropped and collection restarts from the next accepted
+    /// pose — but only while the volume is not derived yet (phase `AxisKnown`): a fit that
+    /// refuses the motion it was fitted from is wrong, and keeping it would refuse the whole
+    /// pass. Once cropping has started the fit is never dropped — the crop is in force and
+    /// off-axis frames are lost, never fused at a wrong pose. Returns true when the fit was
+    /// dropped on this call.
+    pub fn observe_axis_refusal(&mut self) -> bool {
+        if self.fit.is_none() {
+            return false;
+        }
+        self.axis_refusals += 1;
+        if self.axis_refusals < MAX_AXIS_REFUSALS || self.phase != AxisPhase::AxisKnown {
+            return false;
+        }
+        log::info!(
+            "turntable axis: fit dropped after {} consecutive off-axis refusals; collecting again",
+            self.axis_refusals
+        );
+        self.fit = None;
+        self.estimator = AxisEstimator::new();
+        self.phase = AxisPhase::Collecting;
+        self.axis_refusals = 0;
+        self.recent.clear();
+        self.rate_rad_s = 0.0;
+        true
     }
 
     /// The one-angle model for the frame at `ts_ms`: the predicted pose (the reference rotated
@@ -744,10 +830,15 @@ impl Default for AxisMode {
 
 /// Crops a frame's cloud and depth to the axis volume at `pose` (world <- sensor).
 pub fn crop_to_axis_volume(geometry: &mut FrameGeometry, volume: &AxisVolume, pose: &Transform) {
-    geometry.cloud.points.retain(|p| volume.contains(pose.transform_point3(Vec3::from(p.position))));
+    crop_cloud_to_axis_volume(&mut geometry.cloud, volume, pose);
     if let Some(d) = &geometry.depth {
         let masked = mask_depth_to_axis_volume(d, volume, pose);
         geometry.depth = Some(masked);
         geometry.depth_cropped = true;
     }
+}
+
+/// Crops a bare cloud to the axis volume at `pose` (world <- sensor).
+pub fn crop_cloud_to_axis_volume(cloud: &mut PointCloud, volume: &AxisVolume, pose: &Transform) {
+    cloud.points.retain(|p| volume.contains(pose.transform_point3(Vec3::from(p.position))));
 }
