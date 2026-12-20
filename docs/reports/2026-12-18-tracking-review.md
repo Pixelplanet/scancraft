@@ -390,7 +390,7 @@ This session tested the rotating box first. The handheld plan above remains open
 
 Tracking counts cover processed frames. The driver also replaced waiting frames and some runs shared the CPU with offline tests. These totals do not measure throughput. Inspection used orthographic projections of logged-frame replay clouds, with identical poses and tracking states to the corresponding live code. Counts above are the capture record totals. Some replay exports had fewer points, including 104,634 for C versus 106,525 in the record.
 
-**Range.** Sample medians on B were about 160 mm in wide-range stereo and 356 mm in the capture depth. Projected cloud points covered the background. An experimental 120–320 mm replay found part geometry at about 145–200 mm but lost 140 frames. The idle camera uses Full-field depth, which can omit everything nearer than its preset. It now warns when there is off-centre depth but none at the centre. During capture, Hybrid withholds geometry when at least 20 range samples are valid and at least 75% fall more than 10 mm inside the nearer of 200 mm and the configured minimum. Sparse updates cannot restart fusion. The warning also covers a dominant foreground outside the selected window. A and B now replay with zero points, all 554 frames marked without geometry.
+**Range.** Sample medians on B were about 160 mm in wide-range stereo and 356 mm in the capture depth. Projected cloud points covered the background. An experimental 120–320 mm replay found part geometry at about 145–200 mm but lost 140 frames. The idle camera uses Full-field depth, which can omit everything nearer than its preset. It now warns when there is off-centre depth but none at the centre. In the original 50ae61d build, Hybrid skipped the entire frame, including tracking and fusion, when at least 20 range samples are valid and at least 75% fall more than 10 mm inside the nearer of 200 mm and the configured minimum. Sparse updates could not restart fusion. The warning also covered a dominant foreground outside the selected window. That build replayed A and B with zero points, all 554 frames marked without geometry. The review below supersedes this behaviour.
 
 **Tracking.** No pass found a reliable support plane. With the new distance C had dense layers separated by about 100 mm in depth. In Hybrid Feature or Color turntable mode with the normal near range, the fallback tests each frame for a wide gap between substantial layers, retaining a margin behind the near layer. It masks the cloud and depth consistently. On the same C frames it tracked 225/225 with 45,758 points. For nine overlapping image pairs roughly four seconds apart, mutual SIFT matches on the box filtered by homography gave a median of the pairwise median minimum calibrated ray gaps of 6.74 mm originally and 0.24 mm after separation. Robust fits to the two main side faces gave 89.2° on D, 89.8° on E and 89.5° on G. The nominal shape is a sanity check. Neither the speed nor dimensions were independently measured.
 
@@ -411,3 +411,60 @@ Tracking counts cover processed frames. The driver also replaced waiting frames 
 **Limits and next check.** The lid was already largely absent from first-frame depth. Try a steeper viewing angle for that face. The heuristic cannot identify a moving object when foreground and background touch, or guarantee preservation of disconnected surfaces separated by a large empty interval. These tests covered partial revolutions and a fixed scanner. Handheld orbits, a laser reference and a full revolution are still open. Use Continuous explicitly for this setup. Default non-marker tracking assumes a stationary scene.
 
 The app and pipeline release suites passed with discovery excluded. After narrowing the background rule I repeated the affected pipeline unit suite (90 passed), 11 focused app checks, the applicable replays and the release workspace check for all targets (no warnings). Tests caught the hidden second row at 720 pt, missing host depth image, absent range warning and distant layer in the unsupported cloud before their respective fixes. The 800-point synthetic wall test also failed before the dense-face correction. No installer was built.
+
+## Live turntable review fixes
+
+This round used the saved frames offline. No scanner connection or new live pass was needed.
+
+1. **Near hold.** Only explicit Hybrid HD Feature or Color turntable passes without support can hold. The current frame can establish support before the decision. With at least 20 samples, both entry and release use the same 75% threshold. A 50% share releases immediately. Sparse updates retain the previous decision. Held geometry goes through pose tracking without fusion. A held frame with no geometry causes a lost step if a model exists, so recovery cannot use stale velocity.
+2. **Part preservation.** On an unsupported turntable, the first usable view fixes the registration boundary for the pass. A gap can restrict pose estimation only. The original points, including any rear flange, go to fusion on accepted keyframes. An established support region bypasses this fallback. The choice is stable but does not measure motion independently. A stationary foreground can still mislead the pose estimate. The two-layer tests include a cap with 1,800 rear samples and a card with 2,000 front samples. A separate pipeline test checks both layers in the fused keyframe.
+3. **Short window.** The height message has a separate row below the picture. The 1100×480 case checks space between the picture and settings when the second feed does not fit.
+4. **Recording.** The tracking log marks near holds as `near_held`. Each capture segment records their device timestamps in `near_held_ms`. Replay follows those decisions and adds no holds to older scans. The worker test records two holds, a release, another hold with tracking inliers and a second release. It compares replay states, poses and fused point counts. Old passes A and B therefore reproduce the too-close scene, including unwanted geometry. They do not measure the new live hold.
+5. **Cost.** Measured from the original live `range_stereo_ms` values on every processed frame. Median / 90th percentile in ms were D 2.48 / 2.92 (277), E 3.56 / 4.27 (184) and G 2.88 / 3.34 (224). Only eligible, unsupported or pending passes require the range computation with a full UI queue. Replay no longer runs range stereo.
+6. **Warning priority.** The move-back message requires an actual hold. Tracking loss and live mask instructions take precedence. Tightening the depth window alone cannot raise it.
+7. **Glossary.** Updated the support, distance and second-view messages in [UI wording](../architecture/ui-wording.md).
+8. **Evidence.** Corrected the description of the old whole-frame skip above. The subset column counts frames where the fixed boundary actually removed samples from registration. No samples were removed from fusion by this rule.
+
+### Replay results after review
+
+The first 13 rows use the historical settings. A–G are the live box recordings. The five extra wide rows repeat T1–T5 at 200–600 mm instead of 250–500 mm. All recordings predate the new hold log, so every row has zero recorded holds. Points are replay exports including scenery.
+
+| Pass | Processed | Lost | No geometry | Idle | Registration subset | Points |
+|---|---:|---:|---:|---:|---:|---:|
+| T1 | 914 | 0 | 0 | 0 | 0 | 147,596 |
+| T2 | 413 | 0 | 0 | 0 | 0 | 110,156 |
+| T3 | 624 | 0 | 0 | 0 | 0 | 27,337 |
+| T4 | 451 | 0 | 0 | 0 | 0 | 40,832 |
+| T5 | 673 | 0 | 0 | 0 | 0 | 94,831 |
+| H | 391 | 104 | 0 | 0 | 0 | 204,255 |
+| F handheld | 701 | 205 | 0 | 0 | 0 | 682,541 |
+| L1 | 2,170 | 0 | 0 | 0 | 0 | 55,599 |
+| L2 | 163 | 45 | 10 | 0 | 0 | 191,769 |
+| L3 | 327 | 186 | 0 | 0 | 0 | 127,217 |
+| X | 120 | 0 | 0 | 1 | 0 | 8,062 |
+| S | 117 | 0 | 0 | 1 | 0 | 2,044 |
+| V | 20 | 0 | 0 | 0 | 0 | 3,110 |
+| A | 276 | 0 | 0 | 0 | 0 | 82,842 |
+| B | 278 | 0 | 0 | 0 | 0 | 155,701 |
+| C | 225 | 0 | 0 | 0 | 225 | 1,638,139 |
+| D | 277 | 0 | 0 | 0 | 277 | 1,791,266 |
+| E | 184 | 0 | 0 | 0 | 184 | 1,659,800 |
+| F Dark | 82 | 0 | 0 | 0 | 82 | 1,354,079 |
+| G | 224 | 0 | 0 | 0 | 224 | 1,716,806 |
+| T1 wide | 914 | 0 | 0 | 0 | 914 | 1,472,470 |
+| T2 wide | 413 | 0 | 0 | 0 | 413 | 677,910 |
+| T3 wide | 624 | 0 | 0 | 0 | 624 | 579,763 |
+| T4 wide | 451 | 0 | 0 | 0 | 451 | 306,848 |
+| T5 wide | 673 | 0 | 0 | 0 | 673 | 2,598,619 |
+
+**Coverage and poses.** All 25 runs matched their reference timestamp sequences. L1 returned from 34,375 to 55,599 points with all 2,170 frames tracked and 12 keyframes. The three H and eight L3 labelled pose checks passed. T1–T5 retained the earlier poses at each corresponding range. The historical handheld losses remain substantial. These checks cover known failures and cannot establish absolute pose accuracy.
+
+**Box faces.** D, E and G matched the live poses and tracking states on every frame. In an inspection volume around the box (x −40 to 140, y 225 to 415, z −90 to 50 mm in the initial sensor frame), projections still showed single corners. Robust fits to the main side faces gave 89.2°, 89.8° and 89.6° respectively. The inspection volume was applied only to measure the exported cloud. C and F Dark changed from 8 and 45 live losses to zero in replay, with face angles of 89.5° and 89.3°. Their trajectories changed, so the counts alone do not validate them.
+
+**Cleanup cost.** The extra points are mostly static scenery traced through the changing pose. G grew from 46,019 to 1,716,806 points. All prior D and E export points still had an exact position match. For G the 99th percentile nearest distance was zero and the maximum was 0.90 mm. Expect more memory use and more cleanup. The sparse lid and incomplete revolution remain open.
+
+**Regression checks.** Both part-preservation fixtures failed on 50ae61d. Five app checks also failed there and passed after the fixes, covering the handheld depth disagreement, 50% release, worker and replay, alert priority and short-window layout. The full pipeline test also verified that a registration subset preserves both surfaces through fusion.
+
+**Verification.** Release tests for the app, pipeline and I/O crates passed with 912 passed, 33 ignored and two filtered out by `--skip discovery`. The workspace release check for all targets completed without warnings. The private replays and labelled audits ran separately.
+
+**Next live check.** Use Hybrid HD, Normal, Color and explicit Continuous motion. Check a full turn for doubled edges and memory use, then use a steeper angle for the lid. Check one handheld Color orbit for continuous updates and false near holds. The UI tests were headless.
