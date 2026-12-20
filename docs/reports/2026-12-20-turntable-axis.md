@@ -324,3 +324,40 @@ unmodified — see §2.1 for the interaction bug it caught in the first version 
    the cylinder never reach fusion, ICP, colour registration or the model, and the model is
    rebuilt from the keyframes under the crop. Simulator: 0 fused desk points in every test; the
    base code on the same scene smears (§3.2).
+
+## 9. Review (2026-12-20, independent review of this branch; fixes in `15731fe`/`c79118e`)
+
+The review's 13 findings were checked against the code and with scratch probes (never committed).
+Status below is what exists in the tree now; "fails before" means the test fails on `1c2cba2`
+(verified in a scratch worktree at that commit).
+
+| Finding | Status | Evidence in the tree |
+| --- | --- | --- |
+| H1 scenery returns on rebuild | **Fixed** | `Keyframe::crop_to` + `rebuild_cropped` crops every stored keyframe (incl. discarded), so reopen/discard/restore rebuild only what the crop keeps. Test `rebuilds_after_the_crop_keep_the_scenery_out` fails before (580 012 desk points on reopen). Probe after: reopen 55 840 pts / 0 desk (was 629 732 / 91 %). |
+| H2 static wall defeats the mode | **Not fixed** | Confirmed by probe: with the mock wall on, `registration_limit` finds no depth gap, ICP locks on the wall, the phase stays `Collecting`, 0 points fuse, no message. The motion-mask rework is a follow-up; the pass behaves like the base there (which also mis-tracks). |
+| H3 estimator fragile under pose noise | **Fixed** | Adaptive-baseline pairs (5–20°, non-overlapping) + signed-turn gate. Test `axis_estimator_fits_under_realistic_pose_noise` fails before (2.59 mm axis error at ρ=0.02°); after: fit at 31° of turn, dir error ≤ 0.08°, pos error 0.45/1.01/1.96 mm at ρ=0.02/0.05/0.1°. |
+| M1 closure on an unplaced frame | **Fixed** | `turntable_loop_closure` refuses lost/tentative frames (stale `current_pose`); the pipeline also gates on a placed status and does not mark the attempt. Test `loop_closure_refuses_a_frame_that_was_not_placed` fails before (closure applied −3.14° on a lost frame, keyframes rotated). |
+| M2 wrong axis frozen; stationary platter fits | **Fixed** | Signed-turn gate (jitter no longer accumulates), `MAX_AXIS_REFUSALS=8` drops a fit that keeps refusing (`AxisMode::observe_axis_refusal`, fed by `TrackingStatus::axis_refused`), `MAX_HALF_DISAGREE_MM` 8→6 mm. Tests `axis_estimator_refuses_a_stationary_platter` (bogus fit at frame 492 before) and `axis_mode_drops_a_fit_that_keeps_refusing_the_motion` (new API; compile error before). |
+| M3 re-location refused after the fact | **Fixed** | `axis_consistent` filters starts inside the fits loop and the re-location loop. Test `relocation_skips_starts_the_axis_model_would_refuse` fails before (pass stays lost; the 90° twin was taken and refused). |
+| M4 projection fused without re-validation | **Fixed** | The projected pose is scored (inliers/ratio/rmse/conflict) before fusion; refused if degraded. Test `projected_poses_are_revalidated_before_fusion` fails before (all five angles 10–50° accepted at a 2.5 mm-offset axis); after: 10–20° pass, 30°+ refused at a perfect 0.000 fit rmse. |
+| M5 frozen test noise; no unchanged-behaviour guard | **Partly fixed** | Depth noise now varies per pixel and per frame (well-mixed hash). The before/after unchanged-behaviour test (brief item 5) is **not added** — no time; the review's own base comparison stands. Case (e) still injects no drift. |
+| M6 Hybrid fuses only the split view after crop | **Fixed** | The source `full_cloud` is kept through the crop, masked to the volume (`crop_cloud_to_axis_volume`). Not exercised by the simulator (no Hybrid fringes) — code-level fix only. |
+| M7 closure does not rotate colour keyframes | **Not fixed** | Code reading only; no time. Follow-up: apply the closure rotation to the pipeline's stored colour keyframe poses. |
+| L1–L3 (memory, rebuild thinning, unmeasured cost) | Open | L1 partly eased by H1 (deferred keyframe memory 15.5 M → 9.0 M points in probe). Rest unchanged. |
+
+Additional issue found while writing the M1 test (pre-existing, not from the review): the
+closure's ±25° candidate window exceeds the ICP convergence basin, so edge candidates converge to
+wrong poses and the agreement check refuses most closures end to end (in the 500-frame scene the
+first closure fired only at frame 461, by luck). The arithmetic itself is correct (review
+verified; the M1 test reproduces the −3.14° staleness correction exactly). Follow-up: narrow the
+window to the basin (~±10°) or rank candidates by inliers.
+
+### Suite summaries after the fixes (this run)
+
+- `cargo test --release -p scancraft-slam --test axis_model`: 3 passed (M1/M3/M4); all three fail on `1c2cba2`.
+- `cargo test --release -p scancraft-pipeline --test turntable_axis`: 11 tests — the original 7 plus
+  `rebuilds_after_the_crop_keep_the_scenery_out` (H1), `axis_estimator_fits_under_realistic_pose_noise`
+  (H3), `axis_estimator_refuses_a_stationary_platter` (M2), `axis_mode_drops_a_fit_that_keeps_refusing_
+  the_motion` (M2 refit). The first three of those fail on `1c2cba2` (8 passed / 3 failed before-run);
+  the refit test uses the new refusal API (compile error before).
+- Full workspace suites: see §6 (re-run in this run; results in the job's result.md).

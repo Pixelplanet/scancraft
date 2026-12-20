@@ -5,13 +5,9 @@
 //! Synthetic scenes only; the true pose is never fed to the tracker — it is used solely to
 //! build the frames and to assert against. Run: cargo test --release -p scancraft-slam --test axis_model
 
-use glam::{Quat, Vec3};
+use glam::Vec3;
 use scancraft_core::{Point3D, PointCloud, Transform};
 use scancraft_slam::{Keyframe, KeyframeData, Tracker, TrackerConfig, TrackingState, TurnAxis, TurnAxisModel};
-
-fn compose(a: &Transform, b: &Transform) -> Transform {
-    Transform::from_rotation_translation((a.rotation * b.rotation).normalize(), a.rotation * b.translation + a.translation)
-}
 
 /// Surface points of a box (centre, half extents) with outward normals, world frame.
 fn box_points(center: Vec3, half: Vec3, per_face: usize) -> Vec<(Vec3, Vec3)> {
