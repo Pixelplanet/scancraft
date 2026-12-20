@@ -17,21 +17,26 @@ pub(crate) struct DistanceHistogram {
 }
 
 /// Loss of stereo matches is not evidence that the object moved back.
-/// Keep the hold until a substantial in-range patch is visible again.
+/// Retain the last decision only while there are too few samples to vote.
 #[derive(Default)]
 pub(crate) struct NearHold(pub(crate) bool);
 
 impl NearHold {
+    pub(crate) fn eligible(config: &scancraft_driver::ScanConfig) -> bool {
+        use scancraft_driver::{LightSource, TrackingMode};
+        config.light == LightSource::HybridHd
+            && matches!(config.tracking, TrackingMode::Color | TrackingMode::Feature)
+            && config.turntable_mode.is_turntable()
+    }
+
     pub(crate) fn update(&mut self, samples: &[f32], min: f32, max: f32) -> bool {
         // The user can set a tighter depth window. A foreground straddling
         // that window may still have usable geometry. Only block clearly
         // inside Hybrid's physical near limit, allowing for coarse stereo noise.
         let near = min.min(200.0) - 10.0;
         if let Some(h) = DistanceHistogram::new(samples, (near, max)) {
-            if h.foreground_too_near() {
-                self.0 = true;
-            } else if h.valid - h.near - h.far >= 20 && h.near * 4 < h.valid {
-                self.0 = false;
+            if h.valid >= 20 {
+                self.0 = h.foreground_too_near();
             }
         }
         self.0
@@ -183,6 +188,12 @@ pub(crate) fn show(ui: &mut Ui, rect: Rect, hist: &DistanceHistogram) -> Respons
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_near_releases_hold() {
+        let mut hold = NearHold(true);
+        assert!(!hold.update(&[[160.; 50], [350.; 50]].concat(), 200., 600.));
+    }
 
     #[test]
     fn sparse_range_updates_cannot_restart_background_fusion() {

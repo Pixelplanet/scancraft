@@ -304,6 +304,10 @@ pub struct CaptureSegment {
     /// or null for none)`, so a replay pairs them as the live run did ([`ColorPairing`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub track_only_color: Vec<(u64, Option<u64>)>,
+    /// Device times tracked without fusion because of the Hybrid near limit.
+    /// Missing on older captures, which replay without a retroactive hold.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub near_held_ms: Vec<u64>,
     /// Live AI masking that the scan's own frames turned off for the rest of the session (no
     /// colour or depth image arrived from its start): the device frame index from which every
     /// frame was processed unmasked. Held frames before it have gate records; later ones none.
@@ -461,7 +465,7 @@ pub struct TrackRow {
     pub host_ms: u64,
     /// "tracking", "slow", "lost", "idle", "locating" (lost while the session still looks for
     /// its place in the model, [`CaptureSegment::locating`]) or "no_geometry" (nothing usable: no
-    /// pose).
+    /// pose), or "near_held" (pose followed without fusion).
     pub state: String,
     pub relocalized: bool,
     pub inliers: u64,

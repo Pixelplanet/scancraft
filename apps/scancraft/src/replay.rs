@@ -481,9 +481,7 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
             config.turntable_mode = scancraft_driver::TurntableMode::Auto;
         }
         let mut pipeline = scancraft_pipeline::pipeline_with(&config, min_mm, max_mm, &options)?;
-        let mut near_hold = crate::distance_histogram::NearHold::default();
-        let mut range = (config.light == scancraft_driver::LightSource::HybridHd)
-            .then(|| scancraft_stereo::StereoDepth::new(scancraft_stereo::StereoDepthConfig::new(130.0, 1000.0)));
+        let held: std::collections::HashSet<_> = s.into_iter().flat_map(|s| s.near_held_ms.iter().copied()).collect();
         if let Some(ms) = s.and_then(|s| s.settings.get("auto_turntable_ms")).and_then(serde_json::Value::as_u64) {
             pipeline.replay_turntable_at(ms);
         }
@@ -635,12 +633,9 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
             }
             let started = std::time::Instant::now();
             let was_volume = pipeline.selects_volume();
-            let too_near = range.as_mut().is_some_and(|stereo| {
-                let samples = crate::worker::range_stereo_depth(&frame, stereo).map_or_else(Vec::new, |d| d.distance_samples_mm());
-                near_hold.update(&samples, min_mm, max_mm)
-            });
+            let too_near = held.contains(&frame.timestamp_ms);
             let status = match fuse_depth.as_ref() {
-                _ if too_near => None,
+                _ if too_near => Some(pipeline.track_only(&frame, &mut tracker).unwrap_or_else(|| tracker.skip_frame_as_lost())),
                 Some(cut) => pipeline.process_split(&frame, cut, &mut tracker),
                 None => pipeline.process(&frame, &mut tracker),
             };
@@ -681,7 +676,7 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
                 frame: frame.frame_index,
                 device_ms: frame.timestamp_ms,
                 host_ms: t0.elapsed().as_millis() as u64,
-                state: status.as_ref().map_or("no_geometry", crate::capture::status_name).to_string(),
+                state: if too_near { "near_held" } else { status.as_ref().map_or("no_geometry", crate::capture::status_name) }.to_string(),
                 relocalized: status.as_ref().is_some_and(|s| s.relocalized),
                 inliers: status.as_ref().map_or(0, |s| s.inliers as u64),
                 rmse_mm: status.as_ref().map_or(0.0, |s| s.rmse_mm),
@@ -734,6 +729,7 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
         merged_frames.extend(completed.iter().map(|&(frame, _)| (seg as u32, frame)));
         crate::capture::put_frame_fusion(&mut rows, seg as u32, &completed);
         let _ = tracker.take_new_points();
+        if pipeline.depth.registration_subsets() > 0 { eprintln!("Registration subsets: {}", pipeline.depth.registration_subsets()); }
         pipeline.finish();
         if let Some((map, _)) = pipeline.marker_handles() {
             previous_map = Some(map.lock().unwrap_or_else(|e| e.into_inner()).clone());
@@ -864,7 +860,7 @@ pub fn replay_pass_cli(project: &std::path::Path, id: u32, all: bool, out: Optio
     };
     let count = |s: &str| r.rows.iter().filter(|row| row.state == s).count();
     println!(
-        "pass {id}: {} frames decoded, {} processed ({} tracking, {} slow, {} lost, {} locating, {} without geometry), {} keyframes, {} points, {:.1} s",
+        "pass {id}: {} frames decoded, {} processed ({} tracking, {} slow, {} lost, {} locating, {} without geometry, {} near held), {} keyframes, {} points, {:.1} s",
         r.decoded,
         r.rows.len(),
         count("tracking"),
@@ -872,6 +868,7 @@ pub fn replay_pass_cli(project: &std::path::Path, id: u32, all: bool, out: Optio
         count("lost"),
         count("locating"),
         count("no_geometry"),
+        count("near_held"),
         r.tracker.keyframes().len(),
         r.tracker.fused_points().len(),
         t0.elapsed().as_secs_f32()
