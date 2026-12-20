@@ -24,6 +24,7 @@ mod app;
 mod app_clean;
 mod cli;
 mod dev;
+mod distance_histogram;
 mod file_picker;
 mod imports;
 mod isolation;
@@ -34,24 +35,33 @@ mod live_ai_bench;
 mod live_ai_truth;
 mod logfile;
 mod model;
+mod param_sender;
 mod plane_cut;
 mod removal;
 mod project;
 mod replay;
+#[cfg(test)]
+mod ff_vs_laser;
 mod scan_modes;
 mod scene_basis;
+mod scanner_buttons;
 mod scanner_wifi;
 mod session_close;
 mod single_instance;
 mod storage;
+mod stream_status;
 mod ui_ai;
+mod ui_dock;
 mod ui_history;
 mod ui_marker_maps;
 mod ui_orient;
 mod ui_panels;
+mod ui_setup;
 mod ui_shell;
 mod ui_viewport;
 mod worker;
+#[cfg(test)]
+mod worker_speed;
 
 use std::sync::Arc;
 
@@ -238,6 +248,17 @@ struct ScanCraft {
     close_when_idle: bool,
     /// The connection the session-end scanner stop is set for (its device's address, 0: none).
     scanner_stop_for: usize,
+    /// The quit's slow part (scanner stop, working folders) while the "Closing" window shows.
+    quitting: Option<Quitting>,
+    /// That part is done: the next close request closes the window.
+    shut_down: bool,
+}
+
+/// What quitting is doing in the background ([`app::ScanCraftApp::begin_shutdown`]).
+struct Quitting {
+    task: tokio::task::JoinHandle<()>,
+    step: Arc<std::sync::Mutex<&'static str>>,
+    started: std::time::Instant,
 }
 
 /// What a request to close the window (the title bar's ×, Alt+F4, or the WM_CLOSE the Restart
@@ -283,9 +304,10 @@ impl ScanCraft {
     /// normal stop, then the close comes back here (`close_when_idle`) and checks again; unsaved
     /// changes get the Save / Discard / Cancel question. A quit the user confirmed goes ahead
     /// (it is never confirmed while a capture runs: `quit_without_saving`).
-    fn close_flow(&mut self, ctx: &egui::Context, from_window: bool) {
+    /// Returns whether the close goes ahead now.
+    fn close_flow(&mut self, ctx: &egui::Context, from_window: bool) -> bool {
         if self.app.quit_confirmed {
-            return;
+            return true;
         }
         let action = close_action(self.app.any_dirty(), self.app.capture, !from_window);
         if from_window && action != CloseAction::Close {
@@ -298,7 +320,52 @@ impl ScanCraft {
                 self.close_when_idle = true;
             }
             CloseAction::Close if !from_window => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-            CloseAction::Close => {}
+            CloseAction::Close => return true,
+        }
+        false
+    }
+
+    /// A close that goes ahead first stops the scanner and removes the working folders in the
+    /// background, with a window saying so (it took seconds with no sign of life); the window
+    /// closes when that is done, or after the bounded wait.
+    fn begin_quit(&mut self, ctx: &egui::Context) {
+        if self.quitting.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            return;
+        }
+        let step = Arc::new(std::sync::Mutex::new("Closing"));
+        match self.app.begin_shutdown(step.clone()) {
+            Some(task) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.app.quit_confirmed = true;
+                self.quitting = Some(Quitting { task, step, started: std::time::Instant::now() });
+            }
+            None => self.shut_down = true,
+        }
+    }
+
+    /// The "Closing ScanCraft" window while the quit's background part runs; closes the window
+    /// once it has ended.
+    fn quitting_window(&mut self, ctx: &egui::Context) {
+        let Some(q) = &self.quitting else { return };
+        let done = q.task.is_finished() || q.started.elapsed() > app::SHUTDOWN_WAIT + app::REMOVE_WAIT;
+        let step = *q.step.lock().unwrap();
+        let t = scancraft_ui::theme::Tokens::get();
+        egui::Modal::new(egui::Id::new("quitting_modal")).frame(egui::Frame::NONE.fill(t.dialog_bg).corner_radius(t.radius_xl).inner_margin(egui::Margin::same(t.space_12 as i8))).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(t.font_body * 1.6));
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new("Closing ScanCraft").size(t.font_body * 1.15).strong().color(t.form_ink));
+                    ui.label(egui::RichText::new(format!("{step}…")).size(t.font_body).color(t.form_ink));
+                });
+            });
+        });
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        if done {
+            self.quitting = None;
+            self.shut_down = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
@@ -313,7 +380,9 @@ impl ScanCraft {
         }
         match response {
             session_close::Response::Quit => self.app.quit_without_saving(),
-            session_close::Response::CloseFlow => self.close_flow(ctx, false),
+            session_close::Response::CloseFlow => {
+                let _ = self.close_flow(ctx, false);
+            }
             session_close::Response::TellOperationRuns => self.app.tell_close_waits_for_operation(),
             session_close::Response::TellCaptureRuns => self.app.say(app::Tone::Warning, "Windows asked to close ScanCraft · stop the capture and save first"),
         }
@@ -334,7 +403,13 @@ impl ScanCraft {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let app = &mut self.app;
-        if ctx.egui_wants_keyboard_input() {
+        if app.pass_rename.is_some() || ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        if !app.setup_open && ctx.input(|i| i.key_pressed(egui::Key::F2)) {
+            if let Some(crate::model::Node::Pass(id)) = app.selection {
+                app.begin_pass_rename(id);
+            }
             return;
         }
         let (undo, redo, space, fit, esc) = ctx.input(|i| {
@@ -353,11 +428,18 @@ impl ScanCraft {
         if redo {
             app.redo();
         }
+        // The Scan Setup dialog is a modal: Space never starts a capture behind it.
+        if space && app.setup_open {
+            return;
+        }
+        if space && app.connection.is_none() {
+            app.say(app::Tone::Warning, "Connect a scanner first");
+        }
         if space && app.connection.is_some() {
             match app.capture {
                 Capture::Idle => {
                     app.stage = Stage::Scan;
-                    app.start_scan();
+                    app.start_scan_from_ui();
                 }
                 Capture::Running | Capture::Paused | Capture::Starting => app.stop_scan(),
                 Capture::Stopping => {}
@@ -369,6 +451,12 @@ impl ScanCraft {
         if esc {
             if app.display_menu {
                 app.display_menu = false;
+            } else if app.tool.is_none() && app.inspector_open {
+                app.inspector_open = false;
+            } else if app.tool.is_none() && app.stage == Stage::Scan && (app.ai_mask_open || ui_panels::scan_strip_visible(app)) {
+                ui_panels::close_scan_card(app);
+            } else if app.tool.is_none() && app.stage == Stage::Connect && app.scanner_card_open {
+                app.scanner_card_open = false;
             } else {
                 app.close_tool();
             }
@@ -428,6 +516,7 @@ impl eframe::App for ScanCraft {
         self.app.poll_jobs();
         self.app.poll_device_events();
         self.app.poll_updates(&ctx);
+        self.app.step_view_ease(std::time::Instant::now());
         if let Some(script) = self.script.as_mut().filter(|s| s.active()) {
             script.tick(&mut self.app, &ctx);
         }
@@ -445,13 +534,14 @@ impl eframe::App for ScanCraft {
             self.respond_to_session_end(&ctx, session_close::EndKind::CloseApp, true);
         }
         if self.session_close.take_close_asked() {
-            self.close_flow(&ctx, false);
+            let _ = self.close_flow(&ctx, false);
         }
         // Quitting with unsaved projects asks first; closing during a capture ends it through the
         // normal stop path, never by dropping the stream.
-        if ctx.input(|i| i.viewport().close_requested()) {
-            self.close_flow(&ctx, true);
+        if ctx.input(|i| i.viewport().close_requested()) && !self.shut_down && self.close_flow(&ctx, true) {
+            self.begin_quit(&ctx);
         }
+        self.quitting_window(&ctx);
         crate::ui_ai::ai_pack_modal(&mut self.app, &ctx);
         ui_shell::recovery_prompt(&mut self.app, &ctx);
         ui_shell::orphan_captures_prompt(&mut self.app, &ctx);
@@ -460,6 +550,8 @@ impl eframe::App for ScanCraft {
         ui_marker_maps::delete_prompt(&mut self.app, &ctx);
         ui_shell::close_prompt(&mut self.app, &ctx);
         ui_panels::save_project_modal(&mut self.app, &ctx);
+        ui_panels::rename_pass_modal(&mut self.app, &ctx);
+        ui_setup::scan_setup_modal(&mut self.app, &ctx);
         // Save All on quit has saved everything: close, once a capture (if any) has ended through
         // its normal stop.
         if std::mem::take(&mut self.app.close_window) {
@@ -479,8 +571,10 @@ impl eframe::App for ScanCraft {
         ui_shell::app_bar(&mut self.app, ui);
         ui_shell::status_bar(&mut self.app, ui);
         ui_viewport::central(&mut self.app, ui);
-        if self.app.needs_repaint() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        // A scripted run (`--auto`) counts frames: it draws at the animation rate.
+        let scripted = self.script.as_ref().is_some_and(|s| s.active());
+        if let Some(after) = self.app.repaint_after().map(|a| if scripted { a.min(app::ANIMATION_FRAME) } else { a }).or(scripted.then_some(app::ANIMATION_FRAME)) {
+            ctx.request_repaint_after(after);
         }
     }
 
@@ -496,6 +590,12 @@ impl eframe::App for ScanCraft {
         }
         // The quit stops the scanner itself; the session-end stop lets go of the device.
         self.session_close.set_scanner_stop(None);
+        // A quit whose background part is still running (the window was closed another way)
+        // gets the rest of its bounded wait.
+        if let Some(q) = self.quitting.take() {
+            let left = (app::SHUTDOWN_WAIT + app::REMOVE_WAIT).saturating_sub(q.started.elapsed());
+            let _ = self.app.rt.block_on(async { tokio::time::timeout(left, q.task).await });
+        }
         self.app.shutdown();
     }
 }
@@ -585,6 +685,8 @@ fn main() -> eframe::Result<()> {
             let mock_modes = (cli.mock_modes.as_deref() == Some("pop4"))
                 .then(scancraft_driver_revopoint::modes::pop4_modes);
             let mut app = ScanCraftApp::new(rt, cli.start.clone(), mock_modes);
+            app.repaint = Some(cc.egui_ctx.clone());
+            app.search_on_start(&cli.start);
             let prefs_path = storage::Prefs::default_path();
             app.prefs = storage::Prefs::load(&prefs_path);
             app.prefs_path = Some(prefs_path);
@@ -607,7 +709,7 @@ fn main() -> eframe::Result<()> {
             // else goes through the normal close flow first.
             let session = session_close::SessionClose::new();
             session_close::install(&cc, session.clone());
-            Ok(Box::new(ScanCraft { app, script, handovers, closing, session_close: session, close_when_idle: false, scanner_stop_for: 0 }))
+            Ok(Box::new(ScanCraft { app, script, handovers, closing, session_close: session, close_when_idle: false, scanner_stop_for: 0, quitting: None, shut_down: false }))
         }),
     );
     // A window that cannot start (no graphics adapter, a driver error) must not end silently:

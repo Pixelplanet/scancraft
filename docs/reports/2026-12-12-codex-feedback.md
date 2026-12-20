@@ -1,0 +1,467 @@
+# Feedback from the six-pass scan, 2026-12-12
+
+Baseline c641585. All recording measurements use a private copy and the logged frames.
+Frame numbers refer to the live CSV unless stated otherwise. Replay matches by device
+timestamp because the raw recording includes skipped frames. Counts in the tracking
+log are running voxels, distinct from the final exported surface after filtering.
+
+## 1. Cross Lines stopped adding points
+
+Pass 4 replay matched all 1,123 states and poses (maximum translation and rotation
+differences both zero to three decimal places). Frame 500 was the last with new
+points. The model stayed at 11,043 through frame 1127 while the pose translation
+at frames 566 and 1127 changed from z = 56.66 to 160.29 mm. Of the 627 remaining
+frames, 607 still reported tracking with zero inliers.
+
+Temporary counters either side of TurntableFilter showed 1,094 crops. The final
+494 were all empty despite means of 1,837 and 1,859 input points in the last
+200- and 94-frame blocks. The fitted normal (0.269, -0.928, 0.258) even fell
+below the configured 0.3 up preference. The plane search can return a nonpreferred
+face. The resulting cylinder had radius 58.9 and height 29.3 mm. All 19 saved
+object markers were below that plane. Fixed marker poses still update on empty
+frames. The laser path already stores eligible frames between keyframes.
+
+Marker-led laser fusion now cuts after the marker fit. See Review fixes for the
+subsequent change to non-fixed poses and lower support detection. A consensus plane from
+at least four stationary stickers can replace a contradictory face for fusion
+without feeding it back into marker classification. Keep explicit dimensions.
+The regression places the part beyond a falsely fitted vertical face and checks
+that table points remain excluded.
+
+After the first correction, pass 4 finished at 116,049 points with one lost frame. The last
+row added 43 voxels (115,978 running total). Against live, median pose change was
+0 mm, maximum 4.290 mm / 0.981 degrees, with 15 changed states. A table plane is
+a lower bound. Check for inclusion of the rotating support on the actual part.
+
+## 2. Simultaneous scanner motion and rotation
+
+In pass 6 the first stripes produced a 79.6 mm radius and 82.5 mm ceiling.
+Crops 600–799 retained a mean 295 of 2,223 points and 74 were empty. Pass 5
+had a 56.2 mm radius and 72.3 mm ceiling. It also lost 173 frames and saved
+only five map markers. A crop in the table frame can miss a part rotating
+off-centre and can lag a moving scanner as stationary stickers leave the view.
+
+The marker laser path now anchors the crop at the first fixed pose and transforms
+points with the current object pose. This includes seeded maps. Partial stripes
+get a second margin on the unseen side and an automatic height at least as large
+as the configured maximum radius. User dimensions still win. The regression
+moves both the sensor and platter with a nonidentity starting pose.
+
+Slow turning has a separate failure mode. Updating an ambiguous map pulls moving
+stickers toward the table fit before groups separate. With five moving and eight
+stationary stickers at 0.06 degrees/frame the old code had 1.103 degrees maximum
+error in the final 50 frames. Keep the ambiguous baseline and require one degree
+of relative angular travel on a recurring weak group instead of five consecutive
+fits. Three common marker IDs establish continuity across short gaps. The test
+now passes below one degree. A 180-frame handheld orbit over a static set never
+suggests Turntable. The existing per-marker displacement vote in split.rs already
+measures motion from the first sighting. The consecutive-fit gate was in tracker.rs.
+
+### Replay with Motion as captured
+
+The three columns within each comparison follow baseline, first round
+(52bac4b) and reviewed code (50600dc). Dashes indicate unreported values.
+
+| Pass | Baseline points | First points | Reviewed points | Lost | Tracking with zero inliers |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | - | - | 117,252 | - / - / 52 | - / - / 20 |
+| 2 | - | - | 263,663 | - / - / 8 | - / - / 2 |
+| 3 | - | - | 56,459 | - / - / 2 | - / - / 0 |
+| 4 | 11,043 | 116,080 | 116,041 | 13 / 0 / 0 | 623 / 0 / 0 |
+| 5 | 67,361 | 95,748 | 95,297 | 173 / 20 / 25 | 0 / 0 / 0 |
+| 6 | 82,271 | 143,146 | 188,593 | 27 / 1 / 1 | 172 / 150 / 1 |
+
+Passes 1-3 matched the live poses and states on all comparable frames.
+For passes 4-6 median translation differences against live were 5.027,
+226.603 and 2.274 mm. Pass 5 followed a different trajectory.
+
+Cropping before registration changes both the ICP input and the resulting
+voxel sampling. Pass 4 lost 39 points (0.03%) with unchanged states and
+still added 36 voxels on the last row. Pass 5 lost 451 points (0.47%).
+On the five additional lost rows (132, 134, 136, 578 and 580), inlier
+counts fell from 143, 327, 343, 47 and 51 to 135, 129, 138, 0 and 0.
+None was previously a keyframe. Keeping the crop avoids relying on
+out-of-volume stripes for registration. The lower support correction
+described below recovered substantial coverage on pass 6.
+
+For an independent check, register passes 4 and 5 separately to pass 6
+(proper principal-axis starts, 40 iterations of point ICP trimmed at 78%,
+every 95th source and 10th target, then measure all points).
+
+| Median nearest distance (mm) | First | Reviewed |
+| --- | ---: | ---: |
+| 4 to 6 | 0.61 | 0.67 |
+| 6 to 4 | 0.88 | 1.28 |
+| 5 to 6 | 0.31 | 0.30 |
+| 6 to 5 | 0.49 | 0.60 |
+
+The target itself changed by 45,447 points. Reverse distances now include
+more of pass 6, including surfaces with weak overlap. The changed target
+also changes the fitted transform. The larger reverse errors may reflect
+extra coverage, unwanted support or pose error. There is no ground truth
+to separate these effects. Check the back, base and double surfaces at both
+speeds before judging the gain from point counts.
+
+## 3. Colour after Stop and reopen
+
+Pass 2 has 90 saved calibrated views and the manifest references them. A grey
+surface.ply alongside this recording is unused. project::load only takes that
+file for an imported pass. The worker colours live increments, then Stop
+(take_tracker_state) and project::rebuild replace them with tracker geometry.
+The default Lit shader also replaces vertex RGB with the body colour.
+
+Reproject the saved views in pass coordinates before project placement, including
+rebuilds and clean/reset. One visible RGB pass defaults to Scanner colour
+once the background projection completes, except during capture and Clean previews. A
+manual shading choice and the Align comparison colours still take priority.
+Projection adds work when a layer is rebuilt. The simulator stop/save/reopen/
+selection test passes. The ignored stored_colour_project test on the copied
+project found 31,546 of 263,663 points with |red − blue| above 40. Check the
+single visible pass after reopening, then switch to Shaded and back.
+
+## 4. Browser and Rename Pass
+
+The Browser stays 248 pt wide. The free view and navigation bar both
+clear the wider of the Browser and camera preview. The inspector stays
+above a wider preview. The 1440 × 900 layout test checks the actual Browser
+rectangle, the wider preview and the free-view centre.
+
+The pass row previously folded on double-click. Use its arrow to fold. The row
+now opens Rename Pass on double-click, the context menu offers it, and F2 acts
+on a selected pass. Trim input and reject empty or case-insensitive duplicate
+names. New captures avoid exact name collisions. Use existing snapshot and
+project name fields. The validation/undo/redo/save regression passed. Check
+keyboard focus, Cancel, and long labels interactively.
+
+## 5. Connect
+
+The ribbon had a second simulator route and startup with no destination left
+the list empty until Find Scanners. Remove the Simulator group and launch
+the existing asynchronous discovery from desktop startup. Explicit CLI
+destinations retain their previous behavior. The mock-only registry test
+observes discovery in flight and one simulator after completion, with no
+connection attempt and no simulator shortcut. Verify on startup with a real
+device that it appears and stays disconnected until Connect.
+
+## First-round verification for items 1–5
+
+Release tests for scancraft, scancraft-pipeline and scancraft-markers passed
+(619 including app end-to-end, 45 including pipeline integrations, 69 marker
+tests). The additional private project colour check passed separately. The
+release workspace check with all targets finished without warnings. No live
+scanner session or interactive GUI run. Replaying a recording for measurement
+does not overwrite or repair an existing saved pass.
+
+## 6. Auto implementation design (follow-up, before implementation)
+
+Use the discard option. Start with the normal handheld path and observe calibrated
+marker constellations. Require repeated evidence of two independent fits moving
+relative to one another. On confirmation, roll back only the current capture
+to its starting keyframe count. Drop provisional colour, pending depth, overlay
+and marker observations, preserve the calibration, prior sessions and any
+original seed or fixed map, then start the normal turntable filter and splitter.
+Keep the switch one-way. No raw recording or parallel fusion required. Save
+the decision with the session, keep the old tracking rows for diagnostics,
+and use the resolved motion for continuing the pass. Manual selections bypass
+detection. No Bluetooth turntable commands.
+
+
+### Detection and evidence
+
+Handheld tracking can lock onto stationary stickers while the part turns.
+Scan Setup now defaults to Auto for Marker and Global Marker. Manual Handheld,
+Turntable and Step bypass detection. Every fourth fresh IR pair is sampled
+against up to two views of at most 24 stickers. Both rigid fits need at least
+four matches. Three observations must agree on at least three stickers per
+group with at least 3 mm of relative displacement and 1–120 degrees of
+relative rotation. A matching reference stays available for slow starts.
+The switch drops the deciding frame and the provisional model. The next
+frame enters turntable processing. The segment records the device timestamp
+for replay. Continue uses Turntable once detection has succeeded.
+
+Offline replay on a private copy with Motion changed to Auto gave these
+results. Frame numbers refer to the live log, matched by device time.
+
+| Pass | Switch frame | Elapsed ms | Lost first / reviewed | Points first / reviewed |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | none | - | 52 / 52 | 117,252 / 117,252 |
+| 2 | none | - | 8 / 8 | 263,663 / 263,663 |
+| 3 | 41 | 1,144 | 20 / 15 | 44,938 / 68,228 |
+| 4 | 41 | 1,122 | 4 / 4 | 131,059 / 130,939 |
+| 5 | 41 | 1,127 | 8 / 4 | 97,801 / 120,470 |
+| 6 | 26 | 588 | 0 / 0 | 100,955 / 165,873 |
+
+Switch timing was unchanged. Passes 1 and 2 stayed handheld. Pass 4
+retained 120 fewer points (0.09%) with identical tracking states after
+the crop and fit changes. The switch discards provisional geometry and
+starts a new trajectory, so point totals can differ from manual Turntable
+even with fewer lost frames. On pass 6 Auto retained 22,720 fewer points
+than manual. Tracking rows with zero inliers fell from 7 to 0 on Auto
+pass 5 and from 148 to 0 on Auto pass 6.
+
+### Regression checks
+
+The delayed-motion test holds still for 180 frames and then turns at 0.01
+degrees per frame with a moving sensor. Initially the noisy combined fit
+expired the baseline before separate fits emerged. Retaining correspondences
+through that interval while rejecting noisy votes produced a switch at
+frame index 604 (4.24 degrees). Tests also cover replay at a saved boundary,
+the recording-disabled worker, prior-session rollback, Global Marker map
+handles, UI replacement and manual overrides.
+
+The generic driver queue test failed repeatedly because generating test data
+between pushes let the writer drain the queue. Prepare the same 16 MiB burst
+before timing the pushes. Assertions and production recording code are unchanged.
+
+First-round release run across scancraft, scancraft-driver, scancraft-markers,
+scancraft-pipeline and scancraft-slam passed (869 passed, 29 ignored).
+The release workspace check with all targets completed without warnings.
+
+### Scanner checks
+
+Start still with four or more irregularly placed stickers visible on each
+of the platter and stationary table. Turn slowly, then repeat at speed.
+Expect one restart and no stationary points carried over. Stop, reopen and
+continue the pass, checking colour, alignment and the base. Also try a
+handheld orbit over a static part. Use Turntable explicitly when only the
+part has stickers or the two groups are seldom visible together. A late
+switch discards more work. Live hardware and the interactive UI remain
+untested.
+
+## Review fixes
+
+All ten high and medium findings were confirmed. Each regression failed on the
+pre-fix logic. For F7 the original comparison was extracted into a function
+to feed it inconsistent rigid fits directly.
+
+| Finding | Change and regression |
+| --- | --- |
+| colour-1 | Continue restarted recorder ids. Assign ids on append and name JPEGs by manifest index. The test captures twice, saves, loads, compares each JPEG and pose and checks the rebuilt colours against both sessions. For duplicate legacy filenames, warn in the log and keep only the last pose. Overwritten JPEGs cannot be restored. |
+| F1 | The deferred laser filter exposed all stripes to registration on Prior and missing poses. Use the object crop on a fixed fit and the original motion-compensated volume otherwise. Without a region there are no stripes to register. Both hints are tested with a dense cross outside the volume. |
+| F2 | Ambiguous split fits froze both the baseline and observation counts. Count each sighting without moving the baseline. A one-layer Global Marker capture now survives phase-one refinement and pruning. |
+| rename-not-dirty | Rename advances the edit generation. The history and save test starts clean and checks the dirty flag. |
+| free-view-ignores-wide-preview | The free rectangle now clears both left cards. The fit and picking test checks the wider Camera View edge. |
+| colour-2 | Three synchronous projections occurred in the Stop and Clean test. Queue pass-local projection off the UI thread, defer until worker drain and publish only to the requesting layer. Batch four views at a time in recording order and rebuild colour passes sequentially on open. The regression counts projection calls on the caller thread and checks the eventual colour. The private colour check still found 31,546 chromatic points. |
+| colour-3 | Default shading stays lit for removal and isolation previews. The regression opens an Outliers proposal over a colour pass. Explicit shading choices still win. |
+| F7 | Two unrelated fits sharing three ids could relabel the platter. Require three low-error fits, refresh ids, check axis, direction and rate and retain the one-degree travel threshold. Alternating axes fail confirmation. The slow-turn regression still passes. |
+| auto-switch-after-stop-wipes-session | The worker can drain frames after Stop. Check the update channel at the decision boundary. The test closes it immediately before the same frame that switches a control run and checks the model survives. An empty late refresh also loses reference and merge eligibility. |
+| auto-unresolved-continue-mixes-frames | Resolve unswitched Auto to Handheld on Stop and when continuing older passes. The simulator captures and continues and checks session agreement. |
+
+### Why the fallback crop matters
+
+Skipping all non-fixed laser frames prevented raw scene fusion but left only one
+stored frame and zero final points on captured pass 5. The first fallback,
+using only the original table-relative volume, recovered 54,000 points.
+Even using the last object angle and allowing the extra stripe margin left
+only the round end. The longest principal-axis spans (1st to 99th
+percentile) were 70 and 65 mm on passes 5 and 6, versus 105 mm on each in
+the first round. This was visible in the point plots despite high point counts.
+
+Offline inspection of the marker positions explained why. At processed frame
+10 on pass 5, ten of sixteen scene stickers supported a plane about 64 mm
+below the depth cylinder centre, tilted about 28 degrees from the depth
+plane. At frame 20 on pass 6 all thirteen scene stickers agreed on a plane
+about 52 mm lower, nearly parallel to the depth plane. Neither met the old
+30-degree gate. This is measured evidence of the parallel-face case discussed
+under F5, even though the original angle-only correction did not promise to
+handle it.
+
+Use the scene stickers even between fixed fits. In addition to the tilted
+plane check, accept a lower support if a strict majority of at least six
+stickers agree, none is more than 2 mm below it, and the original centre is
+over 10 mm above it. Both paths check lateral span. Retain the last fixed
+platter angle relative to the table and compensate scanner motion during
+marker gaps. Before the first fix the fallback uses the table frame. The
+crop stays separate from marker classification. A regression covers a
+parallel face and a contradictory lower sticker.
+
+### Lower-severity findings
+
+| Finding | Disposition |
+| --- | --- |
+| startup-discovery-overwrites-status | Startup searches quietly. A completion only replaces the search message, and the reported count excludes the simulator. The startup test preserves an error. |
+| recording-pill-uses-id | Use the Browser pass name, including renames and collision suffixes. |
+| colour-4 | Deferred. An edited surface can be downsampled or otherwise replaced. Preserving occlusion after removal needs the original surface as an additional projection input or a reliable correspondence to it. Check hidden edges after isolating an object. |
+| colour-5 | Deferred. Frame indices can repeat on Continue and RGB views need not coincide with a stored depth keyframe. Filtering by index alone can discard good views from another session. Add session and pose provenance before excluding discarded spans. |
+| colour-6 | Automatic scanner colour only applies while idle, after projection completes. |
+| F3 | Reject a proposed sticker plane unless its inliers span at least 10 mm transverse to a long chord. A near-collinear row is covered. |
+| F4 | Retain rotating platter stripes by design. Clean can remove the support. |
+| F6 | Deferred. Delayed first fixed poses can offset an off-axis crop. A pose at region estimation is not guaranteed. Recovering a reliable rotation axis needs additional motion history. Avoid tight manual radii in that case. |
+| F8 | Exercise the production deferred filter in non-Auto laser integration scenes too. |
+| mixed-settings-after-switch | Store the resolved motion, normalise earlier Auto segments for comparison and suppress a card mismatch due solely to Auto. |
+| rollback-start-captured-late | Snapshot the keyframe count before processing even a withheld frame. |
+| two-groups-hint-lost-in-auto | Keep the two-group hint until the split is active. |
+| record-keyframe-count-not-rolled-back | Clear the session keyframe count with the provisional ids and point count. |
+| replay-no-switch-not-recorded | New Auto sessions record the request in settings and default to resolved Handheld. Only a saved switch time reenables the probe path at that boundary. Legacy raw Auto inputs without a decision can still be evaluated. |
+| rollback-rebuild-stall-on-continue | Normal Continue now always uses a resolved mode. No earlier-session rebuild is triggered by Auto in this path. Direct pipeline callers explicitly supplying Auto with old keyframes still pay for synchronous rollback. |
+| template-driver-refuses-auto | The template checks explicit turntable modes only. Host Auto needs no accessory. |
+
+### Review verification
+
+Release tests for scancraft (628 including end-to-end), scancraft-color
+(9), scancraft-driver-template (5), scancraft-markers (72) and
+scancraft-pipeline (50 including integrations) passed. Total 764 passed,
+30 ignored. A queued-frame Stop test failed once under load, then passed
+alone and in the full rerun. `cargo check --release --workspace --all-targets`
+finished without warnings. All twelve private offline replays completed.
+No hardware discovery test, live capture or interactive GUI run.
+
+## Review fixes, round 2
+
+The three columns called first, second and current below refer to 52bac4b,
+6ad8907 and the December 13 follow-up. Earlier sections describe the code
+and measurements at those revisions. This section supersedes the earlier
+F6 deferral and F8 test coverage.
+
+### Findings
+
+| ID | Change and evidence |
+| --- | --- |
+| N1 | For nearly parallel support, project the base onto the lower plane, preserve the radius and add the gap to the height. The usual lateral stripe margin is independent of the correction. A majority of at least three moving markers within 1 mm of the original plane vetoes lowering. The test originally got a 250 mm radius instead of 80 mm. Only the tilted correction with two-thirds agreement resets both dimensions to the configured maximum. |
+| F6 | Transform the moving map into the anchored crop frame, then project its centroid onto the chosen plane. Keep this centre through marker gaps. If a remote cluster pulls the centroid more than a crop diameter from a marker, use a strict local majority of at least three for centring only. A delayed, rotated seed with a 50 mm manual radius previously retained +49 and +55 mm. It now retains -49 and +49 mm, including in the subsequent fallback. Before any map pose exists only the initial table-frame estimate is available. |
+| F8 | Assert nonempty fusion and zero off-platter share on the rotating laser runs. Add a 30 mm raised platter with at least six stationary stickers and run both estimated and known top planes. |
+| N2 | Both New Pass actions and their availability check use the card's motion. Only Continue adopts a pass's resolution. An unswitched simulator capture reproduced Handheld instead of Auto before this fix. |
+| N3 | Retain hidden layers by pending pass id. If a late Auto rollback empties a provisional pass, restore the hidden layers and drop the pass unless it has raw data. |
+| N4 | The diagnostic turntable block starts null for Auto. The switch and subsequent region update both use continuous turntable motion. |
+| N5 | Compare the card with the effective Continue mode even for a legacy unswitched Auto pass. |
+| N6 | Weak and absent poses use the estimated ceiling including any support gap. Keep the lateral allowance for one-sided stripes. A regression rejects an overhead point before the first fix. |
+| N7 | Store withheld sightings separately by marker id. They still count for pruning. After 200 held observations the first updated position gets half the weight. |
+| N8 | Keep lit shading during worker drain as well as projection. |
+| N9 | Block point export and reconstruction while input pass colours are pending. A visible merged cloud remains independently usable. |
+| N10 | Use bit 58 for a ready colour upload, separate from the Clean preview key. |
+| N11 | Reserve space for the pending colour copy in history, then count the actual shared ready block once it exists. |
+| N12 | After publishing the new manifest, remove obsolete numeric recorder JPEGs only. Update the format notes. The save regression preserves an unrelated image. |
+
+### Static scenery checks
+
+The original simulator runs fused 8.65% off the platter in continuous
+motion, 7.02% in steps and 10.46% in the new raised scene. With just the
+parallel-plane fix, the raised scene still had 9.41%. The two simulated
+stripes had produced a tilted plane and the wide fallback reached the
+static wall. When at least six moving markers form a credible coplanar
+rim, fit a circle in the support plane and reject geometry farther than
+30 mm outside it. Reject narrow arcs and inconsistent radii. A manual
+radius takes priority. This geometric test cannot distinguish every hand
+or other stationary object inside the volume. The continuous, stepped,
+Auto and both raised laser runs now have zero off-platter points by the
+simulator's check (below -3 mm or beyond 107 mm on the 105 mm disc).
+
+A trial with a 3 mm top-plane tolerance mistook five stickers on an
+inclined face for a horizontal platter in captured pass 5. Only two
+were within the plane fitter's 1 mm tolerance. The trial left 60,526
+points spanning 68.9 by 68.3 by 17.6 mm. It was rejected.
+
+A second trial preserved the same radius even on this 28-degree face,
+giving 79,196 points and a long span of 97.6 mm. Near the edge, 3,004
+previous points had no neighbour within 2 mm. Above 15 degrees, where the
+table evidence supports lowering but falls short of a full wall correction,
+account for the sideways projection of the estimated cylinder. Its far
+edge projects to height times sine plus radius times cosine. Preserve the
+larger of that distance and the original radius within the configured
+maximum. Explicit radii remain unchanged. The final captured pass 5 has
+a 105.0 mm long span. Of 95,297 previous points only 116 lack a neighbour
+within 2 mm, including 98 more than 10 mm away. The median distance to
+the new surface is 0.12 mm. Much of the point count change is sampling
+density, although this does not prove complete coverage.
+
+### Private recording comparison
+
+Use the logged frames for both motion choices and measure final filtered
+PLY vertices. For each cloud centre the coordinates, compute principal
+axes by SVD, then subtract the 1st percentile from the 99th on each axis
+in descending variance order. The three spans are in millimetres. They
+describe the robust extent of the scan, including any rotating support.
+No manual segmentation or post-replay clipping was used.
+
+The platter diameter supplied by the operator was 125 mm. The radial
+threshold is therefore 62.5 + 30 = 92.5 mm. A one-sided map of visible
+stickers biases the centroid, so use an independent rotation-axis estimate
+for measurement. With `SCANCRAFT_REPLAY_TABLE=1` on the ignored
+`replay_local_recording` test, pair each tracking keyframe's sensor-to-object
+pose with the sensor-to-table transform at the same device time. Fit the
+stationary sticker plane with a 1 mm consensus threshold and least-squares
+refinement. Use the fourth sampled layout with at least six scene markers
+(or the last available if fewer). For each paired frame compose the table
+pose with the inverse object pose. Fit one point in object coordinates
+that maps to a common point on that plane over the turn, using a robust
+soft-L1 loss with a 1 mm scale. For transforms agreeing within 3 mm,
+take the component medians of the plane transformed into object coordinates
+and normalise the normal. Use this same plane and axis for all three
+rounds within each motion choice. The starting poses agree across rounds.
+
+Below counts negative signed heights, outside counts radial distances
+above 92.5 mm, and either counts their union. These are geometric flags.
+Small negative heights are sensitive to plane error. Static objects inside
+the cylinder can escape both checks.
+
+| Motion | Pass | Round | Points | Lost | Principal spans (mm) | Below | Outside | Either |
+| --- | ---: | --- | ---: | ---: | --- | ---: | ---: | ---: |
+| Captured | 4 | First | 116,080 | 0 | 110.3 / 70.7 / 63.1 | 0 | 0 | 0 |
+| Captured | 4 | Second | 116,041 | 0 | 110.3 / 70.7 / 63.1 | 0 | 0 | 0 |
+| Captured | 4 | Current | 116,080 | 0 | 110.3 / 70.7 / 63.1 | 0 | 0 | 0 |
+| Captured | 5 | First | 95,748 | 20 | 105.2 / 85.9 / 79.5 | 77 | 93 | 170 |
+| Captured | 5 | Second | 95,297 | 25 | 105.2 / 85.7 / 77.9 | 0 | 98 | 98 |
+| Captured | 5 | Current | 86,078 | 25 | 105.0 / 85.4 / 77.6 | 0 | 0 | 0 |
+| Captured | 6 | First | 143,146 | 1 | 105.4 / 66.6 / 62.1 | 4 | 3 | 7 |
+| Captured | 6 | Second | 188,593 | 1 | 108.3 / 68.7 / 61.8 | 0 | 37 | 37 |
+| Captured | 6 | Current | 196,395 | 1 | 108.6 / 67.9 / 62.3 | 0 | 0 | 0 |
+| Auto | 4 | First | 131,059 | 4 | 111.0 / 70.5 / 63.3 | 0 | 2 | 2 |
+| Auto | 4 | Second | 130,939 | 4 | 111.1 / 70.5 / 63.2 | 0 | 0 | 0 |
+| Auto | 4 | Current | 130,939 | 4 | 111.1 / 70.5 / 63.2 | 0 | 0 | 0 |
+| Auto | 5 | First | 97,801 | 8 | 104.4 / 69.7 / 76.9 | 177 | 15 | 184 |
+| Auto | 5 | Second | 120,470 | 4 | 105.6 / 76.4 / 66.5 | 0 | 56 | 56 |
+| Auto | 5 | Current | 119,659 | 4 | 105.5 / 72.6 / 65.9 | 0 | 0 | 0 |
+| Auto | 6 | First | 100,955 | 0 | 102.7 / 65.8 / 62.5 | 0 | 18 | 18 |
+| Auto | 6 | Second | 165,873 | 0 | 107.9 / 68.5 / 63.0 | 0 | 102 | 102 |
+| Auto | 6 | Current | 162,090 | 0 | 107.7 / 68.5 / 62.8 | 0 | 0 | 0 |
+
+Pass 6 gained 7,802 points in captured motion while removing both
+geometric warning signs. The closest point was 34.2 mm above the table
+and the largest radius was 63.6 mm. The median distance from the new
+surface to the previous one was 0.13 mm. Only five new points were
+farther than 5 mm from it. Auto pass 6 retained 3,783 fewer points,
+with 34.6 mm minimum clearance and 63.2 mm maximum radius. Both sets
+remain well inside the 92.5 mm limit. These measurements support the
+coverage gain without proving the identity of every point.
+
+Auto pass 5 lost 811 points compared with round two. Of the earlier
+points, 152 were farther than 2 mm from the new scan and 56 were farther
+than 10 mm. Cropping changes the ICP input, trajectory and voxel sampling.
+The spans and distances give a better indication of the effect than the
+point count alone.
+
+### Other passes and checks
+
+| Pass | Captured points | Captured lost | Auto points | Auto lost | Auto switch frame |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 117,252 | 52 | 117,252 | 52 | None |
+| 2 | 263,663 | 8 | 263,663 | 8 | None |
+| 3 | 56,459 | 2 | 68,241 | 15 | 41 |
+
+Auto switched on frames 41, 41 and 26 for passes 4, 5 and 6 respectively.
+In Auto pass 3, two markers more than 300 mm from the main group pulled
+the centroid away from the part in an intermediate build. Restricting
+the centre vote to the supported group recovered the long span from
+98.3 to 103.3 mm. The three current spans of 103.3, 65.5 and 56.5 mm
+match the second round. The extra check on this pass flagged one point
+about 0.1 mm below the fitted plane in both rounds, within fit uncertainty.
+
+On hardware repeat a low, slow sweep across the base and a faster orbit
+on the raised platter. Look for an intact far edge, rings from the housing
+and a ghost of the backdrop. Start a seeded or continued marker pass away
+from its last pose with a manual radius. Also stop just as Auto switches,
+then try both New Pass actions after an unswitched pass. Check that the
+card stays on Auto and Continue still uses the stored resolution. After
+a colour edit, verify that point export waits, then inspect the saved PLY.
+
+### Final verification
+
+At 966db7d the release suites passed for scancraft, scancraft-driver,
+scancraft-io, scancraft-markers and scancraft-pipeline (899 passed,
+31 ignored, zero failures). An earlier overlapping build encountered
+a Windows linker lock on the running integration test. The complete
+rerun passed. `cargo check --release --workspace --all-targets` finished
+without warnings. All twelve private replays passed separately and all
+18 comparison rows were checked against the measurements. The device
+discovery test was excluded. Live hardware and the interactive UI remain
+untested.

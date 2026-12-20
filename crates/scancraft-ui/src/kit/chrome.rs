@@ -259,6 +259,98 @@ pub fn viewport_status(painter: &Painter, center_bottom: Pos2, dot: Option<Color
     rect
 }
 
+/// How urgent a viewport alert is: red (the capture adds nothing now) or amber (do something
+/// soon).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlertLevel {
+    Error,
+    Warning,
+}
+
+impl AlertLevel {
+    /// The level's colour (banner fill, border, dot).
+    pub fn colour(self) -> Color32 {
+        let t = Tokens::get();
+        match self {
+            AlertLevel::Error => t.error,
+            AlertLevel::Warning => t.warning,
+        }
+    }
+
+    /// The banner's fill: amber as it is (dark text), red darkened so white text reads well.
+    fn fill(self) -> Color32 {
+        match self {
+            AlertLevel::Error => self.colour().lerp_to_gamma(Color32::BLACK, 0.38),
+            AlertLevel::Warning => self.colour(),
+        }
+    }
+
+    /// Text colour readable on [`AlertLevel::fill`].
+    fn ink(self) -> Color32 {
+        match self {
+            AlertLevel::Error => Color32::WHITE,
+            AlertLevel::Warning => Color32::from_rgb(28, 20, 0),
+        }
+    }
+}
+
+/// Height of a one-line [`viewport_alert`].
+pub const VIEWPORT_ALERT_H: f32 = 34.0;
+
+/// The banner over the top centre of the 3D view for what the user must act on now (tracking
+/// lost, slow down, no turntable found): a solid red or amber fill, a dot and the message, which
+/// wraps at `max_width` and then grows downwards. Returns its rectangle.
+pub fn viewport_alert(painter: &Painter, centre_top: Pos2, max_width: f32, level: AlertLevel, text: &str) -> Rect {
+    let t = Tokens::get();
+    let pad = t.space_12;
+    let dot_w = t.space_8 + t.space_6;
+    let wrap = (max_width - dot_w - 2.0 * pad).max(120.0);
+    let galley = painter.layout(text.to_string(), fonts::semibold(t.font_body), level.ink(), wrap);
+    let size = vec2(galley.size().x + dot_w + 2.0 * pad, VIEWPORT_ALERT_H.max(galley.size().y + 2.0 * t.space_8));
+    let rect = Rect::from_min_size(pos2(centre_top.x - size.x / 2.0, centre_top.y), size);
+    painter.rect(rect, t.radius_xl, level.fill(), egui::Stroke::new(1.5, level.colour()), egui::StrokeKind::Inside);
+    painter.circle_filled(pos2(rect.left() + pad + t.space_4, rect.center().y), t.space_4, level.ink());
+    painter.galley(pos2(rect.left() + pad + dot_w, rect.center().y - galley.size().y / 2.0), galley, level.ink());
+    rect
+}
+
+/// The thin frame round the 3D view that goes with a [`viewport_alert`]: 3 pt, one steady colour
+/// (it never flashes), inside `rect`.
+pub fn viewport_border(painter: &Painter, rect: Rect, level: AlertLevel) -> Rect {
+    painter.rect_stroke(rect, 4, egui::Stroke::new(VIEWPORT_BORDER_W, level.colour().gamma_multiply(0.9)), egui::StrokeKind::Inside);
+    rect
+}
+
+/// Width of the [`viewport_border`] stroke.
+pub const VIEWPORT_BORDER_W: f32 = 3.0;
+
+/// [`viewport_status`] for something the user waits for: a turning arc in place of the dot
+/// ("Starting the capture · Opening the camera stream… · 3 s"). `time` is the frame time in
+/// seconds (`ctx.input(|i| i.time)`); the caller keeps repainting while it shows.
+/// The text wraps to stay within `max_width` (a long step or pass name must not run under the
+/// cards); the pill then grows upwards.
+pub fn viewport_progress(painter: &Painter, center_bottom: Pos2, color: Color32, text: &str, time: f64, max_width: f32) -> Rect {
+    let t = Tokens::get();
+    let spin_w = t.space_12 + t.space_6;
+    let wrap = (max_width - spin_w - 2.0 * t.space_12).max(120.0);
+    let galley = painter.layout(text.to_string(), fonts::medium(t.font_body), t.text, wrap);
+    let size = vec2(galley.size().x + spin_w + 2.0 * t.space_12, t.control_height.max(galley.size().y + 2.0 * t.space_6));
+    let rect = Rect::from_min_size(pos2(center_bottom.x - size.x / 2.0, center_bottom.y - size.y), size);
+    paint_frame(painter, Surface::ViewportStatus, rect);
+    let center = pos2(rect.left() + t.space_12 + t.space_6, rect.center().y);
+    let radius = t.space_6;
+    let start = (time * 4.0) as f32;
+    let points: Vec<Pos2> = (0..=24)
+        .map(|i| {
+            let a = start + i as f32 / 24.0 * std::f32::consts::TAU * 0.75;
+            center + vec2(a.cos(), a.sin()) * radius
+        })
+        .collect();
+    painter.add(egui::Shape::line(points, egui::Stroke::new(2.0, color)));
+    painter.galley(pos2(rect.left() + t.space_12 + spin_w, rect.center().y - galley.size().y / 2.0), galley, t.text);
+    rect
+}
+
 /// Status bar item helper: a dot (optional), a label, right-aligned against `right`; returns the
 /// item's left edge. A rule separates it from the item on its right (`status_bar::paint`).
 pub fn status_item(painter: &Painter, bar: Rect, right: f32, dot: Option<Color32>, text: &str, color: Color32, rule: bool) -> f32 {

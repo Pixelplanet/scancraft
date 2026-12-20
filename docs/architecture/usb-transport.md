@@ -100,6 +100,29 @@ selector 7 is its route for cameras without HID support. The driver now does the
 wedged the extension unit about one run in four over selector 7 ran 12 of 12 clean over HID.
 Evidence and results: `docs/protocol/captures/2026-12-07-usb-hid-commands.md`.
 
+### Telling a POP 4 apart from other `2207:110C` cameras (2026-12-16)
+USB VID/PID `2207:110C`, the product string `REVO_PRODUCT`, depth on `MI_00`, the extension-unit
+GUID and a HID interface on `MI_04` are **not** unique to the POP 4: the Revopoint MetroX shares
+all of them. Sending POP 4 shell commands, file-channel writes or `rk_preisp` register writes to
+another camera can wedge or damage it.
+
+`src/usb/identify.rs` (`classify`, `list_pop4`, `open_pop4`) therefore gates every USB path:
+- **Deciding signal:** `MI_00` native `Y16 ` frame sizes (`MF_MT_FRAME_SIZE`). The POP 4 offers
+  `640x512`, `640x1024`, `640x2560`, `1920x512` (and `2560x1024` on firmware `v5.3.99`); the MetroX
+  offers `800x600`, `1600x1200`, etc. (disjoint sets). Empty, incomplete, mixed or foreign Y16
+  sizes are never POP 4, regardless of firmware.
+- **Conflict guard (read-only XU selector 6):** queried only during `open()`. If the firmware major
+  belongs to a known non-POP 4 `2207:110C` product (`NON_POP4_FIRMWARE_MAJORS`, currently `v2.x`
+  for MetroX), `classify` refuses as `NotPop4` before HID is opened. POP 4 Y16 sizes with `v5.x`,
+  a future/unseen major (e.g. `v6.x`, logged once at `info`), empty or unreadable selector 6
+  continue as `Pop4`, so a future POP 4 firmware update never locks out USB.
+- `list()` runs only read-only Media Foundation enumeration (no HID, no XU, no shell) and omits
+  non-POP 4 `2207:110C` cameras with one `info` log line so other drivers can claim them.
+- `open()` re-checks Y16 sizes first (before touching XU or HID) and then read-only XU selector 6
+  (before opening HID or returning a handle); an explicit serial or saved transport cannot bypass
+  the check. `HidCommands::open` is private to `windows.rs`, and `examples/usb_probe.rs` applies
+  the same check before any XU write.
+
 ### Revo Scan [C from earlier analysis, `docs/protocol/overview.md`]
 Revo Scan 6 drives USB on Windows through Media Foundation (`sensor-windows.cpp`) and reads XU
 data with `KsProperty` (`getXuData`), on the inbox drivers. So Windows exposes everything the
@@ -216,6 +239,9 @@ never persistently (nothing written under `/data`).
 - The scanner safety rules in `docs/HANDOFF.md` §3 apply unchanged: one client (Revo Scan
   closed, ScanCraft disconnected; the probe takes `scanner_lock`), never kill a streaming process,
   end streams by closing the reader.
+- Never send POP 4 shell, HID, file-channel or `rk_preisp` commands to a `2207:110C` camera
+  without verifying its `MI_00` `Y16 ` frame sizes and read-only XU selector 6 firmware string
+  (`src/usb/identify.rs`); VID/PID alone also matches the Revopoint MetroX.
 - Never SET XU selectors 4 or 5 (nor 17, the serial); no write through the file channel.
 - HID: only Revo's `TRANS_CMD` command reports (no response flag, at most 60 characters, one at a
   time); nothing else is written to the HID interface and nothing is read from it (no probing).
@@ -239,3 +265,56 @@ Still open:
 - Can the RGB and depth cameras stream at the same time? The scanner needs USB 3.1 or later
   (user, 2026-12-01; here on a USB4 port) and offers formats beyond USB 2.0's bandwidth, so it
   should.
+
+## 7. Session switches, timing logs and start stages (2026-12-11)
+
+For the test session of `eval/2026-12-11-research/session-plan.md` (outside the repo), driver side.
+Defaults are unchanged; both switches are off unless set in the app's environment.
+
+| Switch | Plan item | Effect |
+| --- | --- | --- |
+| `SCANCRAFT_USB_FIRST_FRAME_WAIT=<s>` | P4 | Until the first frame of a stream start the USB reader neither stops nor reopens a silent camera (default: reopen after 8 s); after `<s>` (at most 60) without a frame it opens the camera exactly once more and holds that source too until the start has given up (no second stop and reopen before the stop sequence); a source that opens after the deadline still gets 8 s. The start waits `max(20, <s> + 10)` s for the first frame (from the trigger mode); the reader gives up after `max(30, max(20, <s> + 10) + 8)` s. After the first frame the default watchdog applies. `usb/mod.rs::first_frame_wait`, `usb/windows.rs::Session` |
+| `SCANCRAFT_LASER_RESTORE_RATE=1` | P5 | The stop sequence of a Cross Lines / Single Line stream sends `0x910` with the link's default laser frame time (USB 33000 µs) after `0x483` and the emitters and before `close_stream_all`. `device.rs::stop_extras` |
+
+Logs added (P2): the `0x910` of every laser start and where it came from
+(`laser frame time 0x910 33000 µs (USB default)` / `set by SCANCRAFT_LASER_FRAME_US`); the
+`get_IMUStatus` time and reply or error at connect; the laser gain-map download error (it was
+dropped silently); per USB stream start the time from the first open to the first frame, from the
+source's open to it, the source number and the watchdog stops before it; `MFCreateDeviceSource`
+and source reader + `SetCurrentMediaType` times (info on a reopen, debug otherwise); every HID
+`WriteFile` and extension-unit GET / SET time at debug level, as a warning above 1 s; the time
+from the trigger mode to the first frame. Button field: `docs/protocol/frame-header.md` §4.
+
+Start stages (`scancraft_driver::StartStage`, logged as `start stage: ...` and handed to the
+sink the app gives with `ScannerDriver::connect_with_progress` or `ScannerDevice::set_progress`),
+in the order `device.rs` runs them: connect: Connecting (USB / Wi-Fi), ReadingCalibration,
+CheckingImu, Connected; start: StoppingPreviousStream (only when one runs), SwitchingMode (with
+`reload` when the stream format differs from the one this connection selected last: the DSP
+reloads, ~6 s over USB), OpeningStream, WaitingForFirstFrame, ReopeningStream (a reopen before the
+first frame), SettingUp ("the lasers", "the projector", ...), StartingColor, Ready; stop: Stopping,
+Stopped. `StartStage::text()` is the user's status line.
+
+App side (`apps/scancraft/src/stream_status.rs`, `app.rs`):
+
+- **`SCANCRAFT_NO_AUTO_PREVIEW=1`** (P3, off unless 1 / true / yes / on): after a capture stops
+  the app does not start the live preview on its own (the Full-field preview round trip, two DSP
+  reloads, before the next Continue). Connecting still starts the preview; Live Preview still works.
+- **Timing logs** (P2, app half), each with the ms since the click: `click: Starting the capture
+  (<mode> · <tracking> · <object>; live preview on|off)` / `click: Continuing <pass>` / `click: Stop
+  Capture`, `<op>: got the scanner N ms after the click (waited M ms for it)` (the start task holds
+  the device lock), every step shown to the user (`<op>: <step> (N ms after the click)`),
+  `start_scan returned after N ms with the scanner`, `<op>: capture running (first frame in) N ms
+  after the click`; the live preview's start / stop asks and `live preview: stopped N ms after the
+  stop was asked (waited M ms for the scanner)`.
+- **Status while a stream starts:** the driver's stages go through the progress sink to a channel;
+  the view shows the current step with a spinner and the seconds since the click
+  (`kit::viewport_progress`): "Starting the capture · Switching the scanner to Cross Lines (the
+  scanner reloads, about 6 s)… · 4 s". Before the start task holds the scanner the app's own step
+  shows ("Stopping the preview" when a preview ran, else "Waiting until the scanner is free"),
+  then "Starting the scanner"; driver stages reported before that belong to the operation still
+  running and are not shown.
+- **Scanner buttons:** each `ScannerKey` is logged (`scanner button: Play down (code 0x72, field
+  .., key time .. ms, device .. ms)`). Since 2026-12-11 a press acts (`scanner_buttons.rs`): Play
+  starts / stops a capture, + / − step the chosen setting (exposure, gain or laser exposure; over
+  USB never sent during a stream, applied at the next start), M picks the setting;
+  `docs/protocol/frame-header.md` §4.

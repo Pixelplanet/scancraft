@@ -649,16 +649,19 @@ mod tests {
         (app, changes)
     }
 
-    /// Runs the device tasks until the Wi-Fi form is no longer busy.
+    /// Runs the device tasks until the Wi-Fi form is no longer busy (up to 60 s: a loaded test
+    /// machine can be slow to run the task, a fast one returns at once). `busy` is set before the
+    /// task starts, so this never returns before it.
     fn settle(app: &mut ScanCraftApp) {
-        for _ in 0..200 {
+        let t0 = std::time::Instant::now();
+        loop {
             app.poll_device_events();
             if !app.scanner_wifi.busy {
                 return;
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            assert!(t0.elapsed() < std::time::Duration::from_secs(60), "the Wi-Fi task did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        panic!("the Wi-Fi task did not finish");
     }
 
     fn wifi_link() -> scancraft_driver::DeviceTransport {

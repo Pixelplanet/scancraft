@@ -68,7 +68,7 @@ What the app does with an imported file (`apps/scancraft/src/imports.rs`, `scanc
 4. Reads `marker_framework.mkf` from the same folder, if present, as the pass's marker map
    (Revopoint's format; only useful if the export came with it). A broken marker file only warns.
 5. Makes the file one *pass*. Several exported files become several passes you can align: Align
-   All for a moving scanner, Same Position for a turntable scan, or Point Pairs / datums for
+   All for a moving scanner, Align Pass for a turntable scan, or Point Pairs / datums for
    scans without overlap.
 
 How to find the export that works best:
@@ -110,7 +110,7 @@ Read these files before writing code — they are short and are the real specifi
 - `crates/scancraft-driver/src/modes.rs` — the scan / tracking / object vocabulary
 - `crates/scancraft-core/src/frame.rs` — `DepthMap`, `PinholeIntrinsics`, `SensorFrame`, `PreviewFrame`, colour, IR, stereo
 - `crates/scancraft-core/src/imu.rs` — `ImuSample`
-- `crates/scancraft-driver/src/recording.rs` — `RecordingTarget`, `RawRecorder`, `RecordingInfo`
+- `crates/scancraft-driver/src/recording/mod.rs` — `RecordingTarget`, `RawRecorder`, `RecordingInfo`
 - `crates/scancraft-pipeline/src/lib.rs` — `pipeline_for`, `DepthSource`, `PassPipeline`
 - `crates/scancraft-slam/src/` — the tracker that consumes the points
 
@@ -182,8 +182,16 @@ pub struct ScannerCapabilities {
     pub supported_transports: Vec<String>, // "WiFi", "USB", "Virtual", ...
     pub modes: ModeSupport,
     pub manual_exposure: bool,             // do DepthExposure / DepthGain change the images?
+    pub color_off: Vec<(LightSource, TrackingMode, String)>, // modes that stream no colour, and why
 }
 ```
+
+`color_off` lists the light × tracking pairs whose scan sends no colour frames on the current
+link even with `color_texture` (the POP 4 over USB with Cross Lines or Single Line, unless
+Color tracking), with the reason the app shows. The app reads it before Start (`scan_color_refusal`): with the
+live AI mask on, such a pass is captured unmasked instead of waiting for a colour view. Keep it
+in step with what `start_scan` really streams; a missing entry makes a masked pass hold its first
+frames for about 6 s before it goes on unmasked. The conformance kit does not check it yet.
 
 `ModeSupport` maps the vendor's modes onto ScanCraft's vocabulary (Revo's values are the
 discriminants, but any vendor can use them):
@@ -204,6 +212,18 @@ Each entry carries an `Availability`:
 
 `combinations` lists valid `(light, tracking, object)` triples; leave it empty when every
 combination of the listed available modes is valid.
+
+**Texts for the Scan Setup dialog (optional).** `ModeSupport::info` is a `ModeInfo`: per light
+source, tracking mode and object preset a `ModeText` (a title the dialog shows, what it is for,
+what it needs, when to avoid it, speed and detail levels 0-5, the working distance in mm, a
+one-line status, the source document, and an optional badge such as "Handheld untested"), plus an
+optional `RecommendedSetup` the dialog offers as a start. Leave it `ModeInfo::default()` and the
+dialog builds from `ModeSupport` alone, with the library's generic names; a driver that fills it
+gets the tiles' texts and tooltips. Rules: name only options the table offers (the conformance kit
+checks it, and that a recommended start is startable), keep vendor wire words out of user texts, give
+no speed or accuracy number you did not measure (the POP 4 laser modes print none), and derive
+"needs" from `combinations` rather than writing it twice. The POP 4's texts are
+`crates/scancraft-driver-revopoint/src/mode_texts.rs` (`describe`).
 
 **Honesty rule:** never declare `Available` for something that does not work, never fake data, and
 return `DriverError::InvalidParameter` for a `set_parameter` the device cannot honour. The
@@ -339,7 +359,7 @@ that works.
 ### 3.8 Recording and replay
 
 A real driver should record what it receives so a pass can be decoded and processed again offline
-(`--replay-pass`). The contract is in `crates/scancraft-driver/src/recording.rs`:
+(`--replay-pass`). The contract is in `crates/scancraft-driver/src/recording/mod.rs`:
 
 - `set_recording(Some(target))` is called before `start_scan`; the target names `pass-<id>/raw.bin`
   and `raw_rgb.bin` (or the tool's `SCANCRAFT_RECORD_DIR` files). Return `false` only if the
@@ -347,6 +367,11 @@ A real driver should record what it receives so a pass can be decoded and proces
 - In `start_scan`, open a `RawRecorder` for the target and `push` each record. It writes on a
   background thread and drops records when the disk cannot keep up; it never slows the stream.
   Push the **bytes the device sent** if you can; re-encoding a decoded frame is second best.
+  The recorder compresses each record (zstd, only when it shrinks) into a chunked file, so
+  **read your recording back through `scancraft_driver::recording::container::RecordReader`** (or
+  `recording::{open_span, open_file, read_file}`), never as raw file bytes; it also reads files
+  written before the compression. A record is one `push`: keep it a unit your decoder can parse
+  from the plain stream. `scan-sessions.md` §8 has the format.
 - `recording_info(config)` describes the stream layout, the setup commands and the calibration
   files, and lists the files written. The app saves it as `capture.json` beside the recording.
 - Replaying a pass needs a decoder for your `stream.format` in

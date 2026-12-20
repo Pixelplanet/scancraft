@@ -141,7 +141,8 @@ pub const BLUE_FILES: [&str; 4] = [
 pub struct BlueCalibration {
     pub stereo: StereoCalibration,
     pub rectification: StereoRectification,
-    /// Raw `metroExtra.bin` (laser line models; layout in `docs/protocol/laser.md`).
+    /// Raw `metroExtra.bin` (the factory laser-line UV-to-UV model; parsed by
+    /// `scancraft_laser::metro::MetroModel`, layout in `docs/protocol/laser.md` §4).
     pub metro_extra: Vec<u8>,
 }
 

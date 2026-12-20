@@ -104,6 +104,25 @@ pub struct ScannerCapabilities {
     /// [`CameraControl::Live`]; read it with [`ScannerCapabilities::camera_control`].
     #[serde(default)]
     pub camera_control: Vec<(crate::modes::LightSource, CameraControl)>,
+    /// Light source + tracking pairs that scan without colour frames on this link although the
+    /// device has a colour camera, each with the reason in the user's words (to follow a "·",
+    /// e.g. "Cross Lines + Marker over USB sends no colour"). Read it with
+    /// [`ScannerCapabilities::scan_color_refusal`]; the app decides before a scan starts whether
+    /// anything that needs colour (the live AI mask) can work, instead of waiting for frames.
+    #[serde(default)]
+    pub color_off: Vec<(crate::modes::LightSource, crate::modes::TrackingMode, String)>,
+    /// The laser settings each laser light source offers with each tracking mode on this link
+    /// (the stream may differ by tracking: the POP 4's Cross Lines + Color runs the lines + dots
+    /// stream), with when a change takes effect (a [`CameraControl::Preset`] entry is shown
+    /// read-only with its reason). A pair not listed has no laser setting. Read it with
+    /// [`ScannerCapabilities::laser_settings`].
+    #[serde(default)]
+    pub laser_settings: Vec<(crate::modes::LightSource, crate::modes::TrackingMode, LaserSetting, CameraControl)>,
+    /// Light source + tracking pairs whose stream adjusts the laser exposure itself during a
+    /// scan until a value is set (`ScanConfig::laser_exposure_us`, `DeviceParam::LaserExposure`).
+    /// Read it with [`ScannerCapabilities::laser_exposure_automatic`].
+    #[serde(default)]
+    pub laser_exposure_auto: Vec<(crate::modes::LightSource, crate::modes::TrackingMode)>,
 }
 
 impl ScannerCapabilities {
@@ -111,6 +130,48 @@ impl ScannerCapabilities {
     pub fn camera_control(&self, light: crate::modes::LightSource) -> CameraControl {
         self.camera_control.iter().find(|(l, _)| *l == light).map_or(CameraControl::Live, |(_, c)| c.clone())
     }
+
+    /// The laser settings `light` with `tracking` offers on this link, in the order the app
+    /// shows them.
+    pub fn laser_settings(&self, light: crate::modes::LightSource, tracking: crate::modes::TrackingMode) -> Vec<(LaserSetting, CameraControl)> {
+        self.laser_settings.iter().filter(|(l, t, _, _)| *l == light && *t == tracking).map(|(_, _, s, c)| (*s, c.clone())).collect()
+    }
+
+    /// Whether a scan in `light` with `tracking` adjusts the laser exposure itself while no value
+    /// is set (`laser_exposure_auto`).
+    pub fn laser_exposure_automatic(&self, light: crate::modes::LightSource, tracking: crate::modes::TrackingMode) -> bool {
+        self.laser_exposure_auto.contains(&(light, tracking))
+    }
+
+    /// Why `light` with `tracking` scans without colour frames on this link (`color_off`), if it does.
+    pub fn color_off_reason(&self, light: crate::modes::LightSource, tracking: crate::modes::TrackingMode) -> Option<&str> {
+        self.color_off.iter().find(|(l, t, _)| *l == light && *t == tracking).map(|(_, _, why)| why.as_str())
+    }
+
+    /// `None` when a scan with `config` delivers colour frames (`SensorFrame::color`), else why
+    /// not, in the user's words (to follow a "·").
+    pub fn scan_color_refusal(&self, config: &ScanConfig) -> Option<String> {
+        if !self.has_rgb_camera {
+            return Some("this scanner has no colour camera".to_string());
+        }
+        if let Some(why) = self.color_off_reason(config.light, config.tracking) {
+            return Some(why.to_string());
+        }
+        if !(config.color_texture || config.tracking == crate::modes::TrackingMode::Color) {
+            return Some("colour is off for this scan".to_string());
+        }
+        None
+    }
+}
+
+/// A laser setting a driver offers ([`ScannerCapabilities::laser_settings`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LaserSetting {
+    /// `DeviceParam::LaserPower` / `ScanConfig::laser_power`, 1..=10.
+    Power,
+    /// `DeviceParam::LaserExposure` / `ScanConfig::laser_exposure_us`: how long the lasers are lit
+    /// per frame, µs, within `min_us..=max_us`.
+    Exposure { min_us: u32, max_us: u32 },
 }
 
 /// When `DeviceParam::DepthExposure` / `DepthGain` take effect.
@@ -132,14 +193,21 @@ pub enum TurntableMode {
     TurntableContinuous,
     TurntableStep,
     HandheldFreeform,
+    /// Start handheld and discard provisional fusion if independent marker motion is confirmed.
+    Auto,
 }
 
 impl TurntableMode {
+    pub fn is_turntable(self) -> bool {
+        matches!(self, Self::TurntableContinuous | Self::TurntableStep)
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             TurntableMode::TurntableContinuous => "Turntable (Continuous 360°)",
             TurntableMode::TurntableStep => "Turntable (Step-by-Step)",
             TurntableMode::HandheldFreeform => "Handheld (Freeform)",
+            TurntableMode::Auto => "Auto",
         }
     }
 }
@@ -192,6 +260,11 @@ pub struct ScanConfig {
     /// The user changed exposure/gain from the object preset: drivers use `depth_exposure_us`
     /// and `depth_gain` at stream start instead of the preset values.
     pub camera_override: bool,
+    /// The user's laser exposure (µs) for the laser-line modes, where the driver offers
+    /// [`LaserSetting::Exposure`]. `None`: the mode's preset start value, adjusted automatically
+    /// where the mode does that; a value: this one, not adjusted.
+    #[serde(default)]
+    pub laser_exposure_us: Option<u32>,
 }
 
 impl Default for ScanConfig {
@@ -212,6 +285,7 @@ impl Default for ScanConfig {
             rgb_exposure_us: Some(15000),
             rgb_gain: Some(1),
             camera_override: false,
+            laser_exposure_us: None,
         }
     }
 }
@@ -222,9 +296,71 @@ pub enum DeviceParam {
     DepthExposure(u32),
     DepthGain(u8),
     LaserPower(u8),
+    /// Laser exposure, µs ([`LaserSetting::Exposure`]).
+    LaserExposure(u32),
     LaserMode(String),
     RgbExposure(u32),
     RgbGain(u8),
     TurntableSpeed(u8),
     TurntableRotationAngle(f32),
+}
+
+/// Frames a driver lost before they reached the app's scan worker. The app writes a snapshot
+/// into the capture record (`capture.json`, `frames`) and its log, so a pass that looks sparse
+/// says whether the scanner delivered fewer frames or the host dropped them.
+#[derive(Debug, Default)]
+pub struct FrameDropCounters {
+    device_unsent: std::sync::atomic::AtomicU64,
+    latest_replaced: std::sync::atomic::AtomicU64,
+    packet_replaced: std::sync::atomic::AtomicU64,
+}
+
+/// A [`FrameDropCounters`] reading.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FrameDrops {
+    /// Frames the driver's scan channel could not hand over because the app's queue was full
+    /// (the scan was not keeping up; the frame is lost, not merely skipped).
+    pub device_unsent: u64,
+    /// Decoded frames replaced in the newest-frame slot before the frame thread took them (only
+    /// the newest frame is turned into a sensor frame; an older one is dropped here).
+    pub latest_replaced: u64,
+    /// Received packets replaced in the packet slot before the decode thread took them (links
+    /// that decode on a thread of their own after the read, POP 4 over Wi-Fi; 0 elsewhere). Such
+    /// a packet is in the raw recording but was never decoded.
+    pub packet_replaced: u64,
+}
+
+impl FrameDropCounters {
+    /// Zeroes every counter (a new stream start starts a new session).
+    pub fn reset(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.device_unsent.store(0, Relaxed);
+        self.latest_replaced.store(0, Relaxed);
+        self.packet_replaced.store(0, Relaxed);
+    }
+
+    /// One frame could not be sent to the app (queue full).
+    pub fn count_unsent(&self) {
+        self.device_unsent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// One decoded frame was replaced in the newest-frame slot.
+    pub fn count_latest_replaced(&self) {
+        self.latest_replaced.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// One received packet was replaced before it was decoded.
+    pub fn count_packet_replaced(&self) {
+        self.packet_replaced.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> FrameDrops {
+        use std::sync::atomic::Ordering::Relaxed;
+        FrameDrops {
+            device_unsent: self.device_unsent.load(Relaxed),
+            latest_replaced: self.latest_replaced.load(Relaxed),
+            packet_replaced: self.packet_replaced.load(Relaxed),
+        }
+    }
 }

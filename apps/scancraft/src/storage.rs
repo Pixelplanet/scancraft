@@ -244,6 +244,12 @@ pub struct Prefs {
     /// offline. On by default; several MB per second.
     #[serde(default = "yes")]
     pub record_raw: bool,
+    /// Camera View, IR picture: also draw the grey circles for dots the marker detector saw but
+    /// tracking does not use (`OverlayKind::Detected`). A diagnostics switch, off by default: on a
+    /// sprayed part with laser lines they are mostly line pieces and glints, which to the user
+    /// are noise. Only the drawing depends on it (counts, legend, capture files do not).
+    #[serde(default)]
+    pub show_marker_candidates: bool,
     /// Settings of later versions, kept as they are.
     #[serde(flatten)]
     pub other: serde_json::Map<String, serde_json::Value>,
@@ -251,7 +257,7 @@ pub struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { work_root: None, past_work_roots: Vec::new(), bundle_contents: BundleContents::default(), record_raw: true, other: Default::default() }
+        Prefs { work_root: None, past_work_roots: Vec::new(), bundle_contents: BundleContents::default(), record_raw: true, show_marker_candidates: false, other: Default::default() }
     }
 }
 
@@ -336,6 +342,21 @@ mod tests {
         std::fs::write(&path, b"{ broken").unwrap();
         assert_eq!(Prefs::load(&path), Prefs::default());
         assert_eq!(Prefs { work_root: Some(PathBuf::new()), ..Prefs::default() }.work_root(), workdir::default_root());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_marker_candidates_switch_is_kept_and_off_in_older_settings_files() {
+        let dir = temp("candidates");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, br#"{"record_raw":false}"#).unwrap();
+        assert!(!Prefs::load(&path).show_marker_candidates, "a settings file from before the switch: off");
+        let mut prefs = Prefs::load(&path);
+        prefs.show_marker_candidates = true;
+        prefs.save(&path).unwrap();
+        let back = Prefs::load(&path);
+        assert!(back.show_marker_candidates && !back.record_raw, "the switch is saved with the other settings");
+        assert!(!back.other.contains_key("show_marker_candidates"), "a known field, not one of a later version");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

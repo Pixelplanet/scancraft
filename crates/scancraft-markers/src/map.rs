@@ -48,6 +48,9 @@ pub struct MarkerMap {
     pub markers: Vec<MapMarker>,
     #[serde(default)]
     next_id: u32,
+    /// Sightings held out of the running mean during a possible split.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    held: std::collections::BTreeMap<u32, u32>,
 }
 
 fn format_version() -> u32 {
@@ -59,7 +62,7 @@ pub type SharedMarkerMap = Arc<Mutex<MarkerMap>>;
 
 impl MarkerMap {
     pub fn new() -> Self {
-        Self { version: format_version(), markers: Vec::new(), next_id: 0 }
+        Self { version: format_version(), markers: Vec::new(), next_id: 0, held: Default::default() }
     }
 
     pub fn len(&self) -> usize {
@@ -86,11 +89,19 @@ impl MarkerMap {
         id
     }
 
+    pub(crate) fn hold_position(&mut self, index: usize) {
+        let marker = &mut self.markers[index];
+        if marker.observations < u32::MAX {
+            marker.observations += 1;
+            *self.held.entry(marker.id).or_default() += 1;
+        }
+    }
+
     /// Folds a new observation into marker `index` (running mean, capped weight so a long pass
     /// still follows slow corrections).
     pub fn observe(&mut self, index: usize, position: Vec3, diameter_mm: f32) {
         let m = &mut self.markers[index];
-        let n = m.observations.min(50) as f32;
+        let n = m.observations.saturating_sub(self.held.get(&m.id).copied().unwrap_or(0)).min(50) as f32;
         m.position = ((m.pos() * n + position) / (n + 1.0)).to_array();
         m.diameter_mm = (m.diameter_mm * n + diameter_mm) / (n + 1.0);
         m.observations += 1;
@@ -187,6 +198,17 @@ mod tests {
     use super::*;
     use crate::constellation::tests::{constellation, pose};
     use crate::constellation::rotation_delta;
+
+    #[test]
+    fn held_sightings_count_for_pruning_only() {
+        let mut map = MarkerMap::new();
+        map.add(Vec3::ZERO, 6.);
+        for _ in 0..200 { map.hold_position(0); }
+        map.prune(100);
+        map.observe(0, Vec3::X, 6.);
+        assert_eq!(map.markers[0].observations, 202);
+        assert_eq!(map.markers[0].pos(), Vec3::X * 0.5);
+    }
 
     #[test]
     fn json_round_trip_keeps_ids_and_tags() {

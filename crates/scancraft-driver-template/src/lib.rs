@@ -28,7 +28,7 @@ use scancraft_core::{DepthMap, PinholeIntrinsics, PreviewFrame, RgbImage, Sensor
 use scancraft_driver::{
     Availability, DeviceInfo, DeviceParam, DeviceTransport, DiscoveredDevice, DriverError,
     LightSource, ModeSupport, ObjectType, RawRecorder, RecordingInfo, RecordingTarget, ScanConfig,
-    ScannerCapabilities, ScannerDevice, ScannerDriver, TrackingMode, TurntableMode,
+    ScannerCapabilities, ScannerDevice, ScannerDriver, TrackingMode,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -139,6 +139,11 @@ impl TemplateDevice {
             supported_transports,
             manual_exposure: false,
             camera_control: Vec::new(),
+            // Modes that scan without colour frames although the device has a colour camera.
+            color_off: Vec::new(),
+            // Laser settings per laser light source (power, exposure) and when they apply.
+            laser_settings: Vec::new(),
+            laser_exposure_auto: Vec::new(),
             modes: ModeSupport {
                 // Real drivers map their vendor modes onto this vocabulary (see
                 // `scancraft_driver::modes`). `Availability::Available` means "this build can
@@ -154,6 +159,16 @@ impl TemplateDevice {
                 ],
                 object_types: vec![(ObjectType::General, Availability::Available)],
                 combinations: Vec::new(),
+                // Optional texts for the Scan Setup dialog: what each option is for. Leave a
+                // mode out and the dialog shows its name only. Every number or claim needs a
+                // source (`ModeText::source`); see docs/guides/adding-a-scanner.md.
+                info: scancraft_driver::ModeInfo {
+                    lights: vec![(
+                        LightSource::FullFieldHd,
+                        scancraft_driver::ModeText { use_for: "Replace with what this mode is for.".to_string(), ..Default::default() },
+                    )],
+                    ..Default::default()
+                },
             },
         };
         Self {
@@ -243,13 +258,14 @@ impl ScannerDevice for TemplateDevice {
                     let index = counter.fetch_add(1, Ordering::Relaxed) + 1;
                     (index, index * PERIOD_MS)
                 };
-                let (_, ir) = render_frame(index);
+                let (depth, ir) = render_frame(index);
                 let frame = PreviewFrame {
                     frame_index: index,
                     timestamp_ms,
                     ir_image: Some(ir),
                     rgb_image: None,
                     average_distance_mm: Some(PLANE_MM),
+                    distance_samples_mm: depth.distance_samples_mm(),
                     imu: None,
                 };
                 if sender.send(frame).await.is_err() {
@@ -279,7 +295,7 @@ impl ScannerDevice for TemplateDevice {
                 config.object.label()
             )));
         }
-        if config.turntable_mode != TurntableMode::HandheldFreeform && !self.capabilities.has_hardware_turntable_control {
+        if config.turntable_mode.is_turntable() && !self.capabilities.has_hardware_turntable_control {
             return Err(DriverError::InvalidParameter("this device has no turntable".to_string()));
         }
         // Take the recording target. A real driver writes the bytes it receives; here the frames
@@ -378,7 +394,7 @@ impl ScannerDevice for TemplateDevice {
             DeviceParam::RgbExposure(_) | DeviceParam::RgbGain(_) => Err(DriverError::InvalidParameter(
                 "this device has no RGB camera".to_string(),
             )),
-            DeviceParam::LaserPower(_) | DeviceParam::LaserMode(_) => Err(DriverError::InvalidParameter(
+            DeviceParam::LaserPower(_) | DeviceParam::LaserExposure(_) | DeviceParam::LaserMode(_) => Err(DriverError::InvalidParameter(
                 "this device has no lasers".to_string(),
             )),
             DeviceParam::TurntableSpeed(_) | DeviceParam::TurntableRotationAngle(_) => {

@@ -84,8 +84,96 @@ pub struct CaptureLog {
     /// raw streams into: its capture files are written there too, at the start, while
     /// recording and at the end, so a recording describes itself even after a crash.
     pub record_root: Option<PathBuf>,
+    /// The driver's dropped-frame counters of the running session (set when the session begins).
+    pub drops: Option<Arc<scancraft_driver::FrameDropCounters>>,
     /// When the running session started (host clock), for row and event times.
     session_start: Option<Instant>,
+    /// App tests can hold a processed frame immediately before its tracking row is appended.
+    #[cfg(test)]
+    pub(crate) test_frame_log_barrier: Option<Arc<TestFrameLogBarrier>>,
+}
+
+/// Deterministically pauses the scan worker after tracking and before it publishes a frame row.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct TestFrameLogBarrier {
+    state: std::sync::Mutex<(bool, bool)>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl TestFrameLogBarrier {
+    pub(crate) fn release_on_drop(self: &Arc<Self>) -> TestFrameLogBarrierGuard {
+        TestFrameLogBarrierGuard(self.clone())
+    }
+
+    pub(crate) fn pause_once(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.0 {
+            return;
+        }
+        state.0 = true;
+        self.changed.notify_all();
+        while !state.1 {
+            state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    pub(crate) fn wait_until_paused(&self, limit: std::time::Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !state.0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            let (next, timed_out) = self.changed.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner());
+            state = next;
+            if timed_out.timed_out() && !state.0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn release(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.1 = true;
+        self.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestFrameLogBarrierGuard(Arc<TestFrameLogBarrier>);
+
+#[cfg(test)]
+impl Drop for TestFrameLogBarrierGuard {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+#[cfg(test)]
+mod test_frame_log_barrier_tests {
+    use super::TestFrameLogBarrier;
+    use std::{sync::Arc, time::Duration};
+
+    #[test]
+    fn release_guard_unblocks_a_paused_worker_when_scope_unwinds() {
+        let barrier = Arc::new(TestFrameLogBarrier::default());
+        let worker_barrier = barrier.clone();
+        let worker = std::thread::spawn(move || worker_barrier.pause_once());
+        assert!(barrier.wait_until_paused(Duration::from_secs(60)), "the worker did not reach the barrier");
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe({
+            let barrier = barrier.clone();
+            move || {
+                let _guard = barrier.release_on_drop();
+                panic!("simulate a test assertion failure while paused");
+            }
+        }));
+        assert!(panic.is_err());
+        worker.join().expect("the barrier guard releases the paused worker");
+    }
 }
 
 /// What a new capture session starts with.
@@ -127,15 +215,22 @@ impl CaptureLog {
         if let Some(name) = crate::logfile::path().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string())) {
             r.app_log = Some(name);
         }
-        let config_json = serde_json::to_value(s.scan_config).unwrap_or_default();
+        let mut config_json = serde_json::to_value(s.scan_config).unwrap_or_default();
+        // Pin a no-switch decision even for replay with extra frames. Store the
+        // resolved mode in the old schema and keep the request in session settings.
+        let mut settings = s.settings;
+        if s.scan_config.turntable_mode == scancraft_driver::TurntableMode::Auto {
+            config_json["turntable_mode"] = "HandheldFreeform".into();
+            settings["auto_motion"] = true.into();
+        }
         if first {
             r.scan_config = config_json.clone();
             r.device = s.device.map(|d| serde_json::to_value(sanitized_device(d)).unwrap_or_default()).unwrap_or_default();
             r.capabilities = s.capabilities.map(|c| serde_json::to_value(c).unwrap_or_default()).unwrap_or_default();
-            r.settings = s.settings.clone();
+            r.settings = settings.clone();
             r.tracker = s.tracker;
             r.tracking_log = Some("tracking.csv".into());
-            r.turntable = turntable_json(s.scan_config, None);
+            r.turntable = if s.scan_config.turntable_mode == scancraft_driver::TurntableMode::Auto { serde_json::Value::Null } else { turntable_json(s.scan_config, None) };
         }
         if let Some(info) = s.info {
             // The device's files are merged in, not swapped in: earlier sessions' own files
@@ -176,7 +271,7 @@ impl CaptureLog {
             stream: s.info.map(|i| i.stream.clone()).unwrap_or_default(),
             recorded: Some(main_file.is_some()),
             rgb_recorded: Some(rgb_file.is_some()),
-            settings: s.settings,
+            settings,
             ..Default::default()
         };
         // The first recorded file is the pass's; a session in another file names its own.
@@ -237,6 +332,26 @@ impl CaptureLog {
         self.refresh();
     }
 
+    /// Copies the driver's dropped-frame counters into the session's frame counts and the log.
+    /// Called once when the scan worker ends: a new stream start resets the counters, and the
+    /// worker's own newest-frame skips are already counted as `skipped_for_newer`.
+    pub fn record_driver_drops(&mut self, segment: usize) {
+        let Some(d) = self.drops.as_ref().map(|c| c.snapshot()) else { return };
+        if let Some(s) = self.record.captures.get_mut(segment) {
+            s.frames.device_unsent = d.device_unsent;
+            s.frames.latest_replaced = d.latest_replaced;
+            s.frames.packet_replaced = d.packet_replaced;
+        }
+        if d.device_unsent + d.latest_replaced + d.packet_replaced > 0 {
+            log::warn!(
+                "frames dropped in the driver: {} not handed to the app (queue full), {} replaced in the newest-frame slot before they were processed, {} packets replaced before they were decoded",
+                d.device_unsent,
+                d.latest_replaced,
+                d.packet_replaced
+            );
+        }
+    }
+
     /// Laser lines: where session `segment`'s planes came from; the planes it started with are
     /// kept as a calibration file (`laser_planes-<segment>.json`), so a replay uses the same
     /// ones whatever the plane cache of the computer holds.
@@ -248,6 +363,7 @@ impl CaptureLog {
             O::Env(_) => "env",
             O::Cache(_) => "cache",
             O::Online => "online",
+            O::Model => "model",
         };
         let file = start.and_then(|p| serde_json::to_vec_pretty(p).ok()).map(|bytes| {
             let name = format!("laser_planes-{segment}.json");
@@ -265,7 +381,11 @@ impl CaptureLog {
 
     /// The turntable capture volume, once the pipeline found it.
     pub fn set_turntable_region(&mut self, config: &ScanConfig, region: Option<scancraft_pipeline::TurntableRegion>) {
-        self.record.turntable = turntable_json(config, region);
+        let mut resolved = config.clone();
+        if resolved.turntable_mode == scancraft_driver::TurntableMode::Auto {
+            resolved.turntable_mode = scancraft_driver::TurntableMode::TurntableContinuous;
+        }
+        self.record.turntable = turntable_json(&resolved, region);
     }
 
     /// Copies the live recording counters into the record.
@@ -368,7 +488,6 @@ fn turntable_json(config: &ScanConfig, region: Option<scancraft_pipeline::Turnta
 /// Writes a pass's capture files into the project folder `dir`.
 pub fn write(dir: &Path, id: u32, log: &mut CaptureLog) -> Result<(), String> {
     log.refresh();
-    files::write_capture(&dir.join(files::capture_path(id)), &log.record).map_err(|e| e.to_string())?;
     files::write_tracking_log(&dir.join(files::tracking_log_path(id)), &log.rows).map_err(|e| e.to_string())?;
     if !log.live_masks.is_empty() {
         scancraft_io::live_mask::write_live_masks(&dir.join(scancraft_io::project::live_mask_path(id)), &log.live_masks)
@@ -377,6 +496,9 @@ pub fn write(dir: &Path, id: u32, log: &mut CaptureLog) -> Result<(), String> {
     if !log.calibration.is_empty() {
         files::write_calibration(&dir.join(files::calibration_dir(id)), &log.calibration).map_err(|e| e.to_string())?;
     }
+    // Readers use the capture record's end time to detect the stop snapshot.
+    // Publish it after the corresponding tracking log and other capture files.
+    files::write_capture(&dir.join(files::capture_path(id)), &log.record).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -411,11 +533,49 @@ pub fn read(dir: &Path, id: u32) -> Option<CaptureLog> {
         live: Vec::new(),
         live_masks,
         record_root: None,
+        drops: None,
         session_start: None,
+        #[cfg(test)]
+        test_frame_log_barrier: None,
     })
 }
 
+/// Credits each completed background merge to the row for its input frame. Repeated IR pairs
+/// can place intervening depth frames that have no tracking row, but still count in the session.
+pub fn put_frame_fusion(rows: &mut [scancraft_io::capture::TrackRow], segment: u32, counts: &[(u64, usize)]) -> u64 {
+    for &(frame, count) in counts {
+        if let Some(row) = rows.iter_mut().rev().take_while(|r| r.segment == segment).find(|r| r.frame == frame) {
+            row.new_points += count as u64;
+        }
+    }
+    counts.iter().map(|&(_, count)| count as u64).sum()
+}
+
+/// Puts keyframes made after their frame's row was written (`PassPipeline::take_deferred_keyframes`:
+/// marker-placed depth fused when the next marker pose came) on that frame's row of `segment`;
+/// returns how many rows got one. Rows are searched from the end (the frame is recent).
+pub fn put_late_keyframes(rows: &mut [TrackRow], segment: u32, keyframes: &[(u64, u64)]) -> u64 {
+    let mut put = 0;
+    for &(frame, id) in keyframes {
+        if let Some(row) = rows.iter_mut().rev().take_while(|r| r.segment == segment).find(|r| r.frame == frame) {
+            row.keyframe = Some(id);
+            put += 1;
+        }
+    }
+    put
+}
+
 /// The state name of a tracking status in the tracking log.
+/// The tracking-log state of a frame: [`state_name`], or `locating` for a frame that is lost
+/// because the session is still finding its place in the model (Continue Pass; old Same Position records).
+pub fn status_name(status: &scancraft_slam::TrackingStatus) -> &'static str {
+    if status.locating && matches!(status.state, scancraft_slam::TrackingState::Lost | scancraft_slam::TrackingState::Idle) {
+        "locating"
+    } else {
+        state_name(status.state)
+    }
+}
+
 pub fn state_name(state: scancraft_slam::TrackingState) -> &'static str {
     match state {
         scancraft_slam::TrackingState::Idle => "idle",
@@ -448,6 +608,27 @@ mod sanitize_tests {
         assert!(!json.contains(serial), "{json}");
         let DeviceTransport::Usb { serial: Some(s), .. } = &d.active_transport else { panic!("transport changed") };
         assert_eq!(s, &d.serial_number);
+    }
+
+    #[test]
+    fn frames_the_driver_dropped_reach_the_capture_record() {
+        let counters = Arc::new(scancraft_driver::FrameDropCounters::default());
+        counters.count_unsent();
+        counters.count_latest_replaced();
+        counters.count_latest_replaced();
+        counters.count_packet_replaced();
+        let mut log = CaptureLog::default();
+        log.record.captures.push(Default::default());
+        log.drops = Some(counters);
+        log.record_driver_drops(0);
+        let f = &log.record.captures[0].frames;
+        assert_eq!((f.device_unsent, f.latest_replaced, f.packet_replaced), (1, 2, 1));
+        // A session without a driver counter (simulator, replay) writes nothing.
+        let mut plain = CaptureLog::default();
+        plain.record.captures.push(Default::default());
+        plain.record_driver_drops(0);
+        let f = &plain.record.captures[0].frames;
+        assert_eq!((f.device_unsent, f.latest_replaced), (0, 0));
     }
 
     #[test]

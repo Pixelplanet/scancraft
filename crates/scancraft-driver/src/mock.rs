@@ -11,7 +11,7 @@ use scancraft_core::{
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::{interval, Duration};
 
 /// How far the simulated scanner orbits the desk scene per frame (0.7°: a full turn in ~45 s at
@@ -74,12 +74,28 @@ impl ScannerDriver for MockDriver {
             None => device,
         }))
     }
+
+    /// The simulator's connect has two stages (nothing to read from a device).
+    async fn connect_with_progress(
+        &self,
+        transport: &DeviceTransport,
+        progress: Option<crate::events::ProgressSink>,
+    ) -> Result<Box<dyn ScannerDevice>, DriverError> {
+        let report = crate::events::Progress::new(progress.clone());
+        report.report(crate::events::StartStage::Connecting { link: "a simulated link".into() });
+        let mut device = self.connect(transport).await?;
+        device.set_progress(progress);
+        report.report(crate::events::StartStage::Connected);
+        Ok(device)
+    }
 }
 
 pub struct MockDevice {
     info: DeviceInfo,
     capabilities: ScannerCapabilities,
     streaming: Arc<AtomicBool>,
+    preview_streaming: Arc<AtomicBool>,
+    scan_stop: Option<watch::Sender<bool>>,
     paused: Arc<AtomicBool>,
     imu_tx: broadcast::Sender<ImuSample>,
     /// Where the next scan is recorded (`set_recording`), and what the running one records to.
@@ -94,6 +110,10 @@ pub struct MockDevice {
     /// Tests: the last frame index sent, carried into the next scan stream
     /// (`with_continuing_orbit`).
     orbit_frames: Option<Arc<std::sync::atomic::AtomicU64>>,
+    /// Where the stages of stream starts go (`set_progress`).
+    progress: crate::events::Progress,
+    /// Tests: the scanner buttons, when a test asked for them (`with_keys`); the simulator has none.
+    keys: Option<broadcast::Sender<crate::events::ScannerKey>>,
 }
 
 /// One rendered synthetic multi-object view from [`MockDevice::render_synthetic_frame`].
@@ -113,6 +133,8 @@ enum SceneMaterial {
     Block,
     /// The static table the turntable stands on (turntable scene only).
     Table,
+    /// The static table's top with marker stickers on it ([`MockMotion::table_markers`]).
+    MarkedTable,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -238,6 +260,14 @@ struct SceneState {
     /// Turntable angle about the world z axis, radians.
     angle: f32,
     static_table: bool,
+    /// Marker stickers on the static table top too: the first this many of
+    /// [`MOCK_TABLE_MARKERS`].
+    table_markers: usize,
+    platter_height_mm: f32,
+    /// Only a rotationally symmetric vase (no flutes, no canister/block) with a material
+    /// texture that turns with it: geometry cannot see its turn about the axis, colour can
+    /// ([`MockMotion::smooth_textured_vase`]).
+    smooth_textured_vase: bool,
 }
 
 impl SceneState {
@@ -284,6 +314,66 @@ pub const MOCK_MARKERS: [[f32; 2]; 16] = [
 const MARKER_DOT_MM: f32 = 3.0;
 const MARKER_RING_MM: f32 = 4.5;
 
+/// Marker stickers on the static table around the turntable (world frame, on the table top at
+/// z = -8 mm by default), placed only with [`MockMotion::table_markers`] (the first that many): beside and
+/// behind the turntable, where the fixed turntable view sees the table (the near side is cut off
+/// by the image's lower edge). They do not turn with the object: a second rigid marker set in
+/// view. The first 13 are a sparse ring ([`MOCK_TABLE_MARKERS_SPARSE`], about 4-6 in view, fewer
+/// than the turntable's 8-12), all 26 a dense one (more in view than on the turntable).
+pub const MOCK_TABLE_MARKERS_SPARSE: usize = 13;
+pub const MOCK_TABLE_MARKERS: [[f32; 2]; 26] = [
+    [-150.0, -60.0],
+    [-128.0, -20.0],
+    [-141.0, 35.0],
+    [-121.0, 80.0],
+    [-95.0, 130.0],
+    [-40.0, 145.0],
+    [10.0, 128.0],
+    [55.0, 148.0],
+    [100.0, 125.0],
+    [131.0, 70.0],
+    [146.0, 10.0],
+    [122.0, -45.0],
+    [151.0, -86.0],
+    [-182.0, 95.0],
+    [-150.0, 110.0],
+    [-135.0, 150.0],
+    [-68.0, 118.0],
+    [-15.0, 150.0],
+    [30.0, 112.0],
+    [78.0, 140.0],
+    [125.0, 150.0],
+    [165.0, 110.0],
+    [160.0, 40.0],
+    [118.0, 15.0],
+    [175.0, -40.0],
+    [-170.0, 0.0],
+];
+
+/// Like [`marker_at`] for the first `n` of the static table's stickers (`p`: world frame, on the
+/// table top).
+fn table_marker_at(p: Vec3, n: usize) -> i8 {
+    for m in MOCK_TABLE_MARKERS.iter().take(n) {
+        let d2 = (p.x - m[0]).powi(2) + (p.y - m[1]).powi(2);
+        if d2 <= MARKER_DOT_MM * MARKER_DOT_MM {
+            return 1;
+        }
+        if d2 <= MARKER_RING_MM * MARKER_RING_MM {
+            return -1;
+        }
+    }
+    0
+}
+
+/// The sticker (1 dot, -1 ring, 0 none) at a hit, on the turntable or on a marked table.
+fn sticker_at(h: &RayHit, scene: &SceneState) -> i8 {
+    match h.material {
+        SceneMaterial::Turntable => marker_at(h.pos),
+        SceneMaterial::MarkedTable => table_marker_at(h.pos, scene.table_markers),
+        _ => 0,
+    }
+}
+
 /// 0 outside every sticker, 1 on a white dot, -1 on its black ring (`p`: turntable frame).
 fn marker_at(p: Vec3) -> i8 {
     if p.z < -0.5 {
@@ -302,25 +392,25 @@ fn marker_at(p: Vec3) -> i8 {
 }
 
 #[inline]
-fn vase_radius(z: f32, angle: f32) -> f32 {
+fn vase_radius(z: f32, angle: f32, smooth: bool) -> f32 {
     let dz = z - 55.0;
     let contour = 32.0 + 9.0 * (dz * 0.055).cos() - (dz * 0.015).powi(2) * 8.0;
-    let flutes = 2.5 * (6.0 * angle).sin();
+    let flutes = if smooth { 0.0 } else { 2.5 * (6.0 * angle).sin() };
     (contour + flutes).max(14.0)
 }
 
 #[inline]
-fn vase_sdf_eval(p: Vec3) -> f32 {
+fn vase_sdf_eval(p: Vec3, smooth: bool) -> f32 {
     let angle = p.y.atan2(p.x);
     let r = (p.x * p.x + p.y * p.y).sqrt();
-    r - vase_radius(p.z, angle)
+    r - vase_radius(p.z, angle, smooth)
 }
 
-fn vase_normal(p: Vec3) -> Vec3 {
+fn vase_normal(p: Vec3, smooth: bool) -> Vec3 {
     let eps = 0.25f32;
-    let gx = vase_sdf_eval(p + Vec3::X * eps) - vase_sdf_eval(p - Vec3::X * eps);
-    let gy = vase_sdf_eval(p + Vec3::Y * eps) - vase_sdf_eval(p - Vec3::Y * eps);
-    let gz = vase_sdf_eval(p + Vec3::Z * eps) - vase_sdf_eval(p - Vec3::Z * eps);
+    let gx = vase_sdf_eval(p + Vec3::X * eps, smooth) - vase_sdf_eval(p - Vec3::X * eps, smooth);
+    let gy = vase_sdf_eval(p + Vec3::Y * eps, smooth) - vase_sdf_eval(p - Vec3::Y * eps, smooth);
+    let gz = vase_sdf_eval(p + Vec3::Z * eps, smooth) - vase_sdf_eval(p - Vec3::Z * eps, smooth);
     Vec3::new(gx, gy, gz).normalize_or_zero()
 }
 
@@ -377,7 +467,7 @@ fn intersect_cylinder_finite(
     best
 }
 
-fn intersect_vase(orig: Vec3, dir: Vec3) -> Option<RayHit> {
+fn intersect_vase(orig: Vec3, dir: Vec3, smooth: bool) -> Option<RayHit> {
     const MAX_R: f32 = 46.0;
     const Z_MAX: f32 = 115.0;
 
@@ -421,7 +511,7 @@ fn intersect_vase(orig: Vec3, dir: Vec3) -> Option<RayHit> {
         let t_top = (Z_MAX - orig.z) / dir.z;
         if t_top >= t_enter - 1e-3 && t_top <= t_exit + 1e-3 {
             let p_top = orig + dir * t_top;
-            if vase_sdf_eval(p_top) <= 0.0 {
+            if vase_sdf_eval(p_top, smooth) <= 0.0 {
                 return Some(RayHit {
                     t: t_top,
                     pos: p_top,
@@ -435,20 +525,20 @@ fn intersect_vase(orig: Vec3, dir: Vec3) -> Option<RayHit> {
     const STEPS: usize = 16;
     let dt = (t_exit - t_enter) / STEPS as f32;
     let mut prev_t = t_enter;
-    let mut prev_f = vase_sdf_eval(orig + dir * prev_t);
+    let mut prev_f = vase_sdf_eval(orig + dir * prev_t, smooth);
     if prev_f <= 0.0 {
         let pos = orig + dir * prev_t;
-        return Some(RayHit { t: prev_t, pos, normal: vase_normal(pos), material: SceneMaterial::Vase });
+        return Some(RayHit { t: prev_t, pos, normal: vase_normal(pos, smooth), material: SceneMaterial::Vase });
     }
 
     for step in 1..=STEPS {
         let curr_t = t_enter + dt * step as f32;
-        let curr_f = vase_sdf_eval(orig + dir * curr_t);
+        let curr_f = vase_sdf_eval(orig + dir * curr_t, smooth);
         if curr_f <= 0.0 {
             let (mut lo, mut hi) = (prev_t, curr_t);
             for _ in 0..5 {
                 let mid = 0.5 * (lo + hi);
-                if vase_sdf_eval(orig + dir * mid) <= 0.0 {
+                if vase_sdf_eval(orig + dir * mid, smooth) <= 0.0 {
                     hi = mid;
                 } else {
                     lo = mid;
@@ -459,7 +549,7 @@ fn intersect_vase(orig: Vec3, dir: Vec3) -> Option<RayHit> {
             return Some(RayHit {
                 t,
                 pos,
-                normal: vase_normal(pos),
+                normal: vase_normal(pos, smooth),
                 material: SceneMaterial::Vase,
             });
         }
@@ -539,9 +629,11 @@ fn trace_scene_at(orig: Vec3, dir: Vec3, scene: &SceneState) -> Option<RayHit> {
     let mut best: Option<RayHit> = None;
     let candidates = [
         intersect_cylinder_finite(o, d, 0.0, 0.0, 105.0, -8.0, 0.0, SceneMaterial::Turntable),
-        intersect_vase(o, d),
-        intersect_cylinder_finite(o, d, 66.0, 14.0, 21.0, 0.0, 76.0, SceneMaterial::Canister),
-        intersect_block(o, d),
+        intersect_vase(o, d, scene.smooth_textured_vase),
+        // The smooth scene has the vase alone: the canister and block would give geometry
+        // their absolute angle as they turn.
+        if scene.smooth_textured_vase { None } else { intersect_cylinder_finite(o, d, 66.0, 14.0, 21.0, 0.0, 76.0, SceneMaterial::Canister) },
+        if scene.smooth_textured_vase { None } else { intersect_block(o, d) },
     ];
     for hit in candidates.into_iter().flatten() {
         if best.is_none_or(|b| hit.t < b.t) {
@@ -551,17 +643,18 @@ fn trace_scene_at(orig: Vec3, dir: Vec3, scene: &SceneState) -> Option<RayHit> {
     // (The ray parameter is the same in both frames: the rotation keeps lengths.)
     let mut best = best.map(|h| RayHit { normal: scene.to_world(h.normal), ..h });
     if scene.static_table && dir.z < -1e-6 {
-        let t = (-8.0 - orig.z) / dir.z;
+        let t = (-scene.platter_height_mm - orig.z) / dir.z;
         let pos = orig + dir * t;
         if t > 1e-3 && pos.x.abs() < 400.0 && pos.y.abs() < 400.0 && best.is_none_or(|b| t < b.t) {
-            best = Some(RayHit { t, pos, normal: Vec3::Z, material: SceneMaterial::Table });
+            let material = if scene.table_markers > 0 { SceneMaterial::MarkedTable } else { SceneMaterial::Table };
+            best = Some(RayHit { t, pos, normal: Vec3::Z, material });
         }
     }
     // A static wall behind the turntable (in range of the depth window above the objects).
     if scene.static_table && dir.y > 1e-6 {
         let t = (STATIC_WALL_Y - orig.y) / dir.y;
         let pos = orig + dir * t;
-        if t > 1e-3 && pos.x.abs() < 400.0 && (-8.0..400.0).contains(&pos.z) && best.is_none_or(|b| t < b.t) {
+        if t > 1e-3 && pos.x.abs() < 400.0 && (-scene.platter_height_mm..400.0).contains(&pos.z) && best.is_none_or(|b| t < b.t) {
             best = Some(RayHit { t, pos, normal: -Vec3::Y, material: SceneMaterial::Table });
         }
     }
@@ -571,7 +664,7 @@ fn trace_scene_at(orig: Vec3, dir: Vec3, scene: &SceneState) -> Option<RayHit> {
 /// The static wall of the turntable scene: the plane y = 160 mm (world) behind the turntable.
 const STATIC_WALL_Y: f32 = 160.0;
 
-fn shade_rgb(hit: Option<RayHit>, y: u32, height: u32) -> [u8; 3] {
+fn shade_rgb(hit: Option<RayHit>, y: u32, height: u32, scene: &SceneState) -> [u8; 3] {
     let Some(h) = hit else {
         // Cool grey-blue studio backdrop gradient (B > R).
         let t = y as f32 / height.max(1) as f32;
@@ -607,7 +700,29 @@ fn shade_rgb(hit: Option<RayHit>, y: u32, height: u32) -> [u8; 3] {
         }
         SceneMaterial::Vase => {
             let glaze = (h.pos.z * 0.14).sin() * 0.5 + 0.5;
-            Vec3::new(196.0 + 28.0 * glaze, 92.0 + 24.0 * (1.0 - glaze), 60.0 + 16.0 * glaze)
+            let mut base = Vec3::new(196.0 + 28.0 * glaze, 92.0 + 24.0 * (1.0 - glaze), 60.0 + 16.0 * glaze);
+            if scene.smooth_textured_vase {
+                // Material texture in the turntable frame (`h.pos`): dark speckle dots on a
+                // 7 mm (arc × height) grid, centres jittered per cell by hash. The dots turn
+                // with the part — they are what colour features can track the turn by when
+                // the surface itself is rotationally symmetric.
+                let angle = h.pos.y.atan2(h.pos.x);
+                let u = angle * 38.0;
+                let cell_u = (u / 7.0).floor() as i64;
+                let cell_z = (h.pos.z / 7.0).floor() as i64;
+                let mut hash = (cell_u as u64).wrapping_mul(0x9E37_79B9) ^ (cell_z as u64).wrapping_mul(0x85EB_CA6B);
+                hash ^= hash >> 13;
+                hash = hash.wrapping_mul(0xC2B2_AE35);
+                hash ^= hash >> 16;
+                if hash % 4 != 0 {
+                    let cu = cell_u as f32 * 7.0 + ((hash % 1000) as f32 / 1000.0) * 7.0;
+                    let cz = cell_z as f32 * 7.0 + (((hash / 1000) % 1000) as f32 / 1000.0) * 7.0;
+                    if (u - cu).powi(2) + (h.pos.z - cz).powi(2) < 2.4f32.powi(2) {
+                        base *= 0.22;
+                    }
+                }
+            }
+            base
         }
         SceneMaterial::Canister => {
             if n.z > 0.8 {
@@ -617,14 +732,14 @@ fn shade_rgb(hit: Option<RayHit>, y: u32, height: u32) -> [u8; 3] {
             }
         }
         SceneMaterial::Block => Vec3::new(68.0, 174.0, 98.0),
-        SceneMaterial::Table => {
+        SceneMaterial::Table | SceneMaterial::MarkedTable => {
             let grain = ((h.pos.x * 0.07).sin() * (h.pos.y * 0.05).cos()) * 0.06 + 1.0;
             Vec3::new(120.0, 96.0, 74.0) * grain
         }
     };
-    let base = match (h.material, marker_at(h.pos)) {
-        (SceneMaterial::Turntable, 1) => Vec3::splat(235.0),
-        (SceneMaterial::Turntable, -1) => Vec3::splat(14.0),
+    let base = match sticker_at(&h, scene) {
+        1 => Vec3::splat(235.0),
+        -1 => Vec3::splat(14.0),
         _ => base,
     };
 
@@ -636,23 +751,24 @@ fn shade_rgb(hit: Option<RayHit>, y: u32, height: u32) -> [u8; 3] {
     ]
 }
 
-fn shade_ir(hit: Option<RayHit>) -> u8 {
+fn shade_ir(hit: Option<RayHit>, scene: &SceneState) -> u8 {
     let Some(h) = hit else {
         return 16;
     };
     let n = h.normal.normalize_or_zero();
     let key = n.dot(Vec3::new(0.30, -0.78, 0.55).normalize()).max(0.0);
+    match sticker_at(&h, scene) {
+        // Retro-reflective dot (bright whatever the light) in a black ring.
+        1 => return 250,
+        -1 => return 12,
+        _ => {}
+    }
     let albedo = match h.material {
-        SceneMaterial::Turntable => match marker_at(h.pos) {
-            // Retro-reflective dot (bright whatever the light) in a black ring.
-            1 => return 250,
-            -1 => return 12,
-            _ => 145.0,
-        },
+        SceneMaterial::Turntable => 145.0,
         SceneMaterial::Vase => 195.0,
         SceneMaterial::Canister => 165.0,
         SceneMaterial::Block => 175.0,
-        SceneMaterial::Table => 120.0,
+        SceneMaterial::Table | SceneMaterial::MarkedTable => 120.0,
     };
     (albedo * (0.30 + 0.70 * key)).clamp(24.0, 255.0) as u8
 }
@@ -660,19 +776,20 @@ fn shade_ir(hit: Option<RayHit>) -> u8 {
 /// IR grey level of pixel (x, y), with marker stickers anti-aliased (3 x 3 samples) so their
 /// centres are found with sub-pixel accuracy.
 fn ir_pixel(rig: &CameraRig, origin: Vec3, x: u32, y: u32, cx_offset: f32, scene: &SceneState, hit: Option<RayHit>) -> u8 {
-    let near_marker = hit.is_some_and(|h| {
-        h.material == SceneMaterial::Turntable
-            && h.pos.z > -0.5
-            && MOCK_MARKERS.iter().any(|m| (h.pos.x - m[0]).powi(2) + (h.pos.y - m[1]).powi(2) < (MARKER_RING_MM + 2.0).powi(2))
+    let near = |list: &[[f32; 2]], p: Vec3| list.iter().any(|m| (p.x - m[0]).powi(2) + (p.y - m[1]).powi(2) < (MARKER_RING_MM + 2.0).powi(2));
+    let near_marker = hit.is_some_and(|h| match h.material {
+        SceneMaterial::Turntable => h.pos.z > -0.5 && near(&MOCK_MARKERS, h.pos),
+        SceneMaterial::MarkedTable => near(&MOCK_TABLE_MARKERS[..scene.table_markers.min(MOCK_TABLE_MARKERS.len())], h.pos),
+        _ => false,
     });
     if !near_marker {
-        return shade_ir(hit);
+        return shade_ir(hit, scene);
     }
     let mut sum = 0u32;
     for sy in [-1.0f32 / 3.0, 0.0, 1.0 / 3.0] {
         for sx in [-1.0f32 / 3.0, 0.0, 1.0 / 3.0] {
             let dir = rig.ray_dir_f(x as f32 + sx, y as f32 + sy, cx_offset);
-            sum += shade_ir(trace_scene_at(origin, dir, scene)) as u32;
+            sum += shade_ir(trace_scene_at(origin, dir, scene), scene) as u32;
         }
     }
     (sum / 9) as u8
@@ -698,7 +815,7 @@ impl MockObject {
             SceneMaterial::Vase => Self::Vase,
             SceneMaterial::Canister => Self::Canister,
             SceneMaterial::Block => Self::Block,
-            SceneMaterial::Table => Self::Table,
+            SceneMaterial::Table | SceneMaterial::MarkedTable => Self::Table,
         }
     }
 
@@ -775,12 +892,64 @@ pub struct MockMotion {
     /// orbits as usual. The scene has the static table and wall of the turntable scenes, so there
     /// is a background that does not move with the object.
     pub hand_turn: Option<(u64, u64)>,
+    /// Turntable scenes (turntable passes, and handheld passes with `hand_turn`): marker stickers
+    /// on the static table too, the first this many of [`MOCK_TABLE_MARKERS`] (13: a sparse ring,
+    /// 26: a dense one), a second rigid marker set that does not turn with the object. 0 (none)
+    /// by default.
+    pub table_markers: usize,
+    /// Distance from the static table to the platter top.
+    pub platter_height_mm: f32,
+    /// Turntable passes turned in steps (`TurntableMode::TurntableStep` used as meant): the
+    /// turntable stands still and every this many frames jumps by that many
+    /// `turntable_step_rad` at once. 0 or 1: it turns a little every frame (default).
+    pub turn_every: u64,
+    /// Turntable passes: the scanner is held instead of standing on a tripod and sways while the
+    /// turntable turns ([`MockSway`]). `None`: the scanner stands still (default).
+    pub sway: Option<MockSway>,
+    /// Tests: the turntable scene is a single rotationally symmetric vase (no flutes, no
+    /// other objects) carrying a material texture that turns with it, so only colour
+    /// features can see its turn. Default false (the usual three-object scene).
+    pub smooth_textured_vase: bool,
+}
+
+/// A held scanner's motion in a turntable pass: smooth swings of the view direction about the
+/// turntable's centre (yaw and elevation) and of the distance, each a sine over its own period.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MockSway {
+    /// Yaw swing about the turntable axis, degrees either side of the start view.
+    pub yaw_deg: f32,
+    /// Elevation swing, degrees either side of the turntable view's elevation.
+    pub elevation_deg: f32,
+    /// Distance swing, mm either side of the turntable view's distance.
+    pub distance_mm: f32,
+    /// Frames per yaw swing (elevation and distance use 1.7x and 2.3x this period).
+    pub period_frames: f32,
+}
+
+impl Default for MockSway {
+    fn default() -> Self {
+        // A hand drifting about 1 degree a frame at most.
+        Self { yaw_deg: 15.0, elevation_deg: 6.0, distance_mm: 20.0, period_frames: 90.0 }
+    }
+}
+
+impl MockSway {
+    /// (yaw rad, elevation deg, distance mm) of the held scanner at `step` frames after the first.
+    fn view(&self, step: f32) -> (f32, f32, f32) {
+        let tau = std::f32::consts::TAU;
+        let p = self.period_frames.max(1.0);
+        (
+            (self.yaw_deg * (tau * step / p).sin()).to_radians(),
+            TURNTABLE_ELEVATION_DEG + self.elevation_deg * (tau * step / (1.7 * p)).sin(),
+            TURNTABLE_DISTANCE_MM + self.distance_mm * (tau * step / (2.3 * p)).sin(),
+        )
+    }
 }
 
 impl Default for MockMotion {
     fn default() -> Self {
         // A manual turntable turned by hand: ~18 degrees a second (a turn in 20 s) at 15 fps.
-        Self { orbit_step_rad: ORBIT_STEP_RAD, turntable_step_rad: 1.2f32.to_radians(), period_ms: 66, disturb_frames: None, late_color_every: None, hand_turn: None }
+        Self { orbit_step_rad: ORBIT_STEP_RAD, turntable_step_rad: 1.2f32.to_radians(), period_ms: 66, disturb_frames: None, late_color_every: None, hand_turn: None, table_markers: 0, platter_height_mm: 8., turn_every: 0, sway: None, smooth_textured_vase: false }
     }
 }
 
@@ -834,6 +1003,13 @@ impl MockDevice {
                 supported_transports: vec!["Virtual".to_string()],
                 manual_exposure: true,
                 camera_control: Vec::new(),
+                color_off: Vec::new(),
+                // The simulator takes a laser power in the laser modes (when a test offers them).
+                laser_settings: [crate::modes::LightSource::CrossLines, crate::modes::LightSource::SingleLine]
+                    .into_iter()
+                    .flat_map(|l| crate::modes::TrackingMode::ALL.map(|t| (l, t, crate::LaserSetting::Power, crate::CameraControl::Live)))
+                    .collect(),
+                laser_exposure_auto: Vec::new(),
                 modes: crate::modes::ModeSupport {
                     light_sources: vec![(crate::modes::LightSource::FullFieldHd, crate::modes::Availability::Available)],
                     // Marker and Global Marker tracking: the stickers on the turntable, seen by a
@@ -845,9 +1021,12 @@ impl MockDevice {
                     ],
                     object_types: vec![(crate::modes::ObjectType::General, crate::modes::Availability::Available)],
                     combinations: Vec::new(),
+                    info: Default::default(),
                 },
             },
             streaming: Arc::new(AtomicBool::new(false)),
+            preview_streaming: Arc::new(AtomicBool::new(false)),
+            scan_stop: None,
             paused: Arc::new(AtomicBool::new(false)),
             imu_tx,
             recording: None,
@@ -856,6 +1035,8 @@ impl MockDevice {
             fail_after_frames: None,
             stream_probe: None,
             orbit_frames: None,
+            progress: crate::events::Progress::default(),
+            keys: None,
         }
     }
 
@@ -869,6 +1050,13 @@ impl MockDevice {
     /// development override; the conformance kit keeps the honest default).
     pub fn with_mode_support(mut self, modes: crate::modes::ModeSupport) -> Self {
         self.capabilities.modes = modes;
+        self
+    }
+
+    /// Tests: `light` with `tracking` scans without colour frames, as some modes do on some links
+    /// (`ScannerCapabilities::color_off`), with `why` as the reason the device gives.
+    pub fn with_color_off(mut self, light: crate::modes::LightSource, tracking: crate::modes::TrackingMode, why: &str) -> Self {
+        self.capabilities.color_off.push((light, tracking, why.to_string()));
         self
     }
 
@@ -888,6 +1076,14 @@ impl MockDevice {
         self
     }
 
+    /// Tests: [`with_continuing_orbit`](Self::with_continuing_orbit) with the frame counter held
+    /// by the test, which can move it between captures (the scanner put down and picked up
+    /// somewhere else on its orbit).
+    pub fn with_orbit_counter(mut self, counter: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        self.orbit_frames = Some(counter);
+        self
+    }
+
     /// Tests: `probe` is set while a scan stream is open: `start_scan` sets it and `stop_scan` /
     /// `disconnect` clear it. A stream that ends by itself (frame limit) does not clear it —
     /// the probe reports what the device was told, not whether frames still arrive. It is how a
@@ -896,6 +1092,14 @@ impl MockDevice {
     pub fn with_stream_probe(mut self, probe: Arc<AtomicBool>) -> Self {
         self.stream_probe = Some(probe);
         self
+    }
+
+    /// Tests: gives the simulator scanner buttons. A key sent on the returned sender reaches every
+    /// [`ScannerDevice::key_events`] receiver, as a press in a real scanner's frames does.
+    pub fn with_keys(mut self) -> (Self, broadcast::Sender<crate::events::ScannerKey>) {
+        let (tx, _) = broadcast::channel(16);
+        self.keys = Some(tx.clone());
+        (self, tx)
     }
 
     fn render_depth_ir(rig: &CameraRig) -> (DepthMap, RgbImage) {
@@ -952,7 +1156,7 @@ impl MockDevice {
             for x in 0..w {
                 let dir = rig.ray_dir(x, y);
                 let hit = trace_scene_at(orig, dir, scene);
-                let px = shade_rgb(hit, y, h);
+                let px = shade_rgb(hit, y, h, scene);
                 let off = ((y * w + x) * 3) as usize;
                 rgb_data[off] = px[0];
                 rgb_data[off + 1] = px[1];
@@ -999,19 +1203,22 @@ impl MockDevice {
     /// turntable from a fixed place, with the turntable turning and a static table around it.
     fn scan_view(config: &ScanConfig, motion: &MockMotion, frame_index: u64) -> (CameraRig, SceneState, bool) {
         let step = frame_index.saturating_sub(1) as f32;
-        let (mut rig, scene, turntable) = if config.turntable_mode == crate::types::TurntableMode::HandheldFreeform {
+        let (mut rig, scene, turntable) = if !config.turntable_mode.is_turntable() {
             match motion.hand_turn {
                 Some((from, to)) => {
                     // Every frame after the first is a step of the scanner or, in the window, of the hand.
                     let turned = (2..=frame_index).filter(|f| (from..=to).contains(f)).count() as f32;
-                    let scene = SceneState { angle: turned * motion.turntable_step_rad, static_table: true };
+                    let scene = SceneState { angle: turned * motion.turntable_step_rad, static_table: true, table_markers: motion.table_markers, platter_height_mm: motion.platter_height_mm, smooth_textured_vase: motion.smooth_textured_vase };
                     (CameraRig::new(640, 512, (step - turned) * motion.orbit_step_rad), scene, false)
                 }
                 None => (CameraRig::new(640, 512, step * motion.orbit_step_rad), SceneState::default(), false),
             }
         } else {
-            let scene = SceneState { angle: step * motion.turntable_step_rad, static_table: true };
-            (CameraRig::looking(640, 512, 0.0, TURNTABLE_ELEVATION_DEG, TURNTABLE_DISTANCE_MM), scene, true)
+            let every = motion.turn_every.max(1) as f32;
+            let turned = (step / every).floor() * every;
+            let scene = SceneState { angle: turned * motion.turntable_step_rad, static_table: true, table_markers: motion.table_markers, platter_height_mm: motion.platter_height_mm, smooth_textured_vase: motion.smooth_textured_vase };
+            let (yaw, elevation, distance) = motion.sway.map_or((0.0, TURNTABLE_ELEVATION_DEG, TURNTABLE_DISTANCE_MM), |s| s.view(step));
+            (CameraRig::looking(640, 512, yaw, elevation, distance), scene, true)
         };
         if motion.disturb_frames.is_some_and(|(a, b)| (a..=b).contains(&frame_index)) {
             rig.sensor_pose.translation.x += 90.0;
@@ -1036,8 +1243,13 @@ impl MockDevice {
         let emit_color = config.color_texture || config.tracking == crate::modes::TrackingMode::Color;
         let (depth, ir, right) = Self::render_depth_ir_at(&rig, &scene, stereo);
         let color = emit_color.then(|| Self::render_color_at(&rig, &scene, ts));
-        // The IMU measures the scanner: it turns with an orbit and stands still on a turntable.
-        let (rate, yaw) = if turntable { (0.0, 0.0) } else { (motion.orbit_step_rad * 1000.0 / motion.period_ms as f32, step_angle(frame_index, motion.orbit_step_rad)) };
+        // The IMU measures the scanner: it turns with an orbit and stands still on a turntable
+        // (unless held: `MockMotion::sway`).
+        let (rate, yaw) = if let (true, Some(sway)) = (turntable, motion.sway) {
+            let step = frame_index.saturating_sub(1) as f32;
+            let (y0, y1) = (sway.view(step).0, sway.view(step + 1.0).0);
+            ((y1 - y0) * 1000.0 / motion.period_ms as f32, y0)
+        } else if turntable { (0.0, 0.0) } else { (motion.orbit_step_rad * 1000.0 / motion.period_ms as f32, step_angle(frame_index, motion.orbit_step_rad)) };
         let imu_sample = ImuSample {
             timestamp_ms: ts,
             orientation: rig.sensor_pose.rotation,
@@ -1250,6 +1462,11 @@ pub fn decode_recording_paired(
     mut each: impl FnMut(SensorFrame) -> bool,
 ) -> Result<usize, String> {
     let cal: MockCalibration = serde_json::from_slice(calibration).map_err(|e| format!("{MOCK_CALIBRATION_FILE}: {e}"))?;
+    // A compressed recording (`recording::container`) is unpacked first; a plain one is used as it is.
+    let main = crate::recording::container::unpack(main).map_err(|e| format!("the main recording: {e}"))?;
+    let main: &[u8] = main.as_ref();
+    let rgb = rgb.map(crate::recording::container::unpack).transpose().map_err(|e| format!("the colour recording: {e}"))?;
+    let rgb: Option<&[u8]> = rgb.as_deref();
     let colours: std::collections::HashMap<u64, &[u8]> = rgb
         .map(|b| Records { bytes: b, at: 0, magic: RGB_MAGIC }.filter_map(|p| Some((u64::from_le_bytes(p.get(1..9)?.try_into().ok()?), p))).collect())
         .unwrap_or_default();
@@ -1291,8 +1508,12 @@ impl ScannerDevice for MockDevice {
     }
 
     async fn start_preview(&mut self) -> Result<mpsc::Receiver<PreviewFrame>, DriverError> {
+        // A real scanner's preview start goes through the same stages as a scan's.
+        self.progress.report(crate::events::StartStage::OpeningStream);
+        self.progress.report(crate::events::StartStage::WaitingForFirstFrame);
+        self.progress.report(crate::events::StartStage::Ready);
         let (tx, rx) = mpsc::channel(16);
-        let streaming = self.streaming.clone();
+        let streaming = Arc::clone(&self.preview_streaming);
         streaming.store(true, Ordering::SeqCst);
 
         tokio::spawn(async move {
@@ -1312,6 +1533,7 @@ impl ScannerDevice for MockDevice {
                     ir_image: Some(frame.ir),
                     rgb_image: Some(frame.color.image),
                     average_distance_mm: Some(265.0),
+                    distance_samples_mm: frame.depth.distance_samples_mm(),
                     imu: Some(ImuSample {
                         timestamp_ms: ts,
                         orientation: frame.sensor_pose.rotation,
@@ -1329,7 +1551,7 @@ impl ScannerDevice for MockDevice {
     }
 
     async fn stop_preview(&mut self) -> Result<(), DriverError> {
-        self.streaming.store(false, Ordering::SeqCst);
+        self.preview_streaming.store(false, Ordering::SeqCst);
         Ok(())
     }
 
@@ -1345,16 +1567,34 @@ impl ScannerDevice for MockDevice {
                 config.object.label()
             )));
         }
+        use crate::events::StartStage;
+        // The stages a real scanner's start goes through, without its waits.
+        if self.streaming.load(Ordering::SeqCst) {
+            self.progress.report(StartStage::StoppingPreviousStream);
+        }
+        self.progress.report(StartStage::SwitchingMode { mode: config.light.label().to_string(), reload: false });
+        self.progress.report(StartStage::OpeningStream);
+        self.progress.report(StartStage::WaitingForFirstFrame);
         let (tx, rx) = mpsc::channel(16);
         let streaming = Arc::new(AtomicBool::new(true));
         // A new scan ends the previous one's frame loop.
         std::mem::replace(&mut self.streaming, streaming.clone()).store(false, Ordering::SeqCst);
+        if let Some(stop) = self.scan_stop.take() {
+            stop.send_replace(true);
+        }
+        let (scan_stop, mut stop_rx) = watch::channel(false);
+        self.scan_stop = Some(scan_stop);
+        self.preview_streaming.store(false, Ordering::SeqCst);
         if let Some(probe) = &self.stream_probe {
             probe.store(true, Ordering::SeqCst);
         }
         let paused = self.paused.clone();
         paused.store(false, Ordering::SeqCst);
-        let config = config.clone();
+        let mut config = config.clone();
+        // A mode the capabilities list as scanning without colour sends none, as a real driver does.
+        if self.capabilities.color_off_reason(config.light, config.tracking).is_some() {
+            config.color_texture = false;
+        }
         let motion = self.motion;
         let fail_after = self.fail_after_frames;
         let emit_color = config.color_texture || config.tracking == crate::modes::TrackingMode::Color;
@@ -1371,7 +1611,13 @@ impl ScannerDevice for MockDevice {
             let first = orbit.as_ref().map_or(0, |o| o.load(Ordering::SeqCst));
             let mut frame_idx = first;
             while streaming.load(Ordering::Relaxed) {
-                ticker.tick().await;
+                // A stop is seen at once, also between frames and during a render: the frame
+                // channel closes then, as a stopped device's stream does, whatever the load.
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => break,
+                    _ = ticker.tick() => {}
+                }
                 frame_idx += 1;
                 if let Some(o) = &orbit {
                     o.store(frame_idx, Ordering::SeqCst);
@@ -1385,7 +1631,20 @@ impl ScannerDevice for MockDevice {
                     continue;
                 }
                 let cfg = config.clone();
-                let Ok(raw_frame) = tokio::task::spawn_blocking(move || Self::scan_frame(&cfg, &motion, frame_idx)).await else { break };
+                // A render left behind by a stop finishes on the blocking pool and is dropped.
+                let raw_frame = tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => break,
+                    result = tokio::task::spawn_blocking(move || Self::scan_frame(&cfg, &motion, frame_idx)) => match result {
+                        Ok(frame) => frame,
+                        Err(_) => break,
+                    },
+                };
+                // A pause or stop that came during the render: that frame is not sent or recorded
+                // either (a stop ends the loop at its condition).
+                if paused.load(Ordering::Relaxed) || !streaming.load(Ordering::Relaxed) {
+                    continue;
+                }
                 if let Some(rec) = &main {
                     rec.push(encode_main_record(&raw_frame));
                 }
@@ -1396,13 +1655,16 @@ impl ScannerDevice for MockDevice {
                 if motion.late_color_every.is_some_and(|n| n > 0 && frame_idx % n == 0) {
                     raw_frame.color = None;
                 }
-                if tx.send(raw_frame).await.is_err() {
-                    break;
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => break,
+                    result = tx.send(raw_frame) => if result.is_err() { break; },
                 }
             }
             // The recorders close here: the writer threads flush in the background.
         });
 
+        self.progress.report(crate::events::StartStage::Ready);
         Ok(rx)
     }
 
@@ -1417,11 +1679,24 @@ impl ScannerDevice for MockDevice {
     }
 
     async fn stop_scan(&mut self) -> Result<(), DriverError> {
+        self.progress.report(crate::events::StartStage::Stopping);
         self.streaming.store(false, Ordering::SeqCst);
+        if let Some(stop) = &self.scan_stop {
+            stop.send_replace(true);
+        }
         if let Some(probe) = &self.stream_probe {
             probe.store(false, Ordering::SeqCst);
         }
+        self.progress.report(crate::events::StartStage::Stopped);
         Ok(())
+    }
+
+    fn set_progress(&mut self, progress: Option<crate::events::ProgressSink>) {
+        self.progress = crate::events::Progress::new(progress);
+    }
+
+    fn key_events(&self) -> Option<broadcast::Receiver<crate::events::ScannerKey>> {
+        self.keys.as_ref().map(|k| k.subscribe())
     }
 
     fn imu_stream(&mut self) -> Option<broadcast::Receiver<ImuSample>> {
@@ -1451,6 +1726,7 @@ impl ScannerDevice for MockDevice {
                     Ok(())
                 }
             }
+            DeviceParam::LaserExposure(_) => unsupported("laser exposure"),
             DeviceParam::LaserMode(mode) => {
                 if caps.supported_laser_modes.iter().any(|m| m == mode) {
                     Ok(())
@@ -1463,6 +1739,9 @@ impl ScannerDevice for MockDevice {
 
     async fn disconnect(&mut self) -> Result<(), DriverError> {
         self.streaming.store(false, Ordering::SeqCst);
+        if let Some(stop) = &self.scan_stop {
+            stop.send_replace(true);
+        }
         if let Some(probe) = &self.stream_probe {
             probe.store(false, Ordering::SeqCst);
         }
@@ -1483,14 +1762,34 @@ impl ScannerDevice for MockDevice {
                 "rgb": "records 'SCMC' u32 length, payload: version u8, timestamp ms u64, width u32, height u32, channels u8, pixels",
                 "width": 640,
                 "height": 512,
-                "turntable": config.turntable_mode != crate::types::TurntableMode::HandheldFreeform,
+                "turntable": config.turntable_mode.is_turntable(),
                 "stereo_ir": matches!(config.tracking, crate::modes::TrackingMode::Marker | crate::modes::TrackingMode::GlobalMarker),
-                "motion": { "orbit_step_rad": self.motion.orbit_step_rad, "turntable_step_rad": self.motion.turntable_step_rad, "period_ms": self.motion.period_ms },
+                "motion": { "orbit_step_rad": self.motion.orbit_step_rad, "turntable_step_rad": self.motion.turntable_step_rad, "period_ms": self.motion.period_ms, "table_markers": self.motion.table_markers, "turn_every": self.motion.turn_every, "sway": self.motion.sway.is_some() },
                 "commands": [],
             }),
             calibration: vec![(MOCK_CALIBRATION_FILE.to_string(), calibration)],
             files: self.recording_files.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod stream_lifecycle_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_late_preview_stop_does_not_stop_the_capture_stream() {
+        let transport = DeviceTransport::Virtual { name: "stream-lifecycle".into() };
+        let mut device = MockDevice::new(transport);
+        let _preview = device.start_preview().await.unwrap();
+        let mut frames = device.start_scan(&ScanConfig::default()).await.unwrap();
+        device.stop_preview().await.unwrap();
+        // Generous limits: both waits return as soon as the frame or the close arrives, and a
+        // loaded machine can take seconds for one render.
+        let frame = tokio::time::timeout(Duration::from_secs(60), frames.recv()).await.unwrap();
+        assert!(frame.is_some(), "a late preview stop must leave the capture stream open");
+        device.stop_scan().await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(60), frames.recv()).await.unwrap().is_none());
     }
 }
 
@@ -1587,6 +1886,98 @@ mod mode_table_tests {
         assert!(frames.recv().await.is_some(), "an overridden mode still streams frames");
         device.stop_scan().await.unwrap();
     }
+
+    /// A mode listed in `color_off` is answered as colourless before the start, and its stream
+    /// then carries no colour, though colour was asked for: the answer and the stream agree.
+    #[tokio::test]
+    async fn a_mode_listed_without_colour_streams_none_and_says_why() {
+        use crate::modes::TrackingMode;
+        let transport = DeviceTransport::Virtual { name: "colour-off".into() };
+        let config = ScanConfig { color_texture: true, ..ScanConfig::default() };
+        let plain = MockDevice::new(transport.clone());
+        assert_eq!(plain.capabilities().scan_color_refusal(&config), None);
+        assert_eq!(
+            plain.capabilities().scan_color_refusal(&ScanConfig { color_texture: false, ..config.clone() }).as_deref(),
+            Some("colour is off for this scan")
+        );
+        let no_rgb = ScannerCapabilities::default();
+        assert_eq!(no_rgb.scan_color_refusal(&config).as_deref(), Some("this scanner has no colour camera"));
+
+        let mut device = MockDevice::new(transport).with_color_off(LightSource::FullFieldHd, TrackingMode::Feature, "Full-field HD over this link sends no colour");
+        assert_eq!(device.capabilities().scan_color_refusal(&config).as_deref(), Some("Full-field HD over this link sends no colour"));
+        // Other pairs are not affected.
+        assert_eq!(device.capabilities().color_off_reason(LightSource::FullFieldHd, TrackingMode::Marker), None);
+        let mut frames = device.start_scan(&config).await.unwrap();
+        for _ in 0..3 {
+            let f = frames.recv().await.expect("frames");
+            assert!(f.depth.is_some() && f.color.is_none(), "frame {} carries colour", f.frame_index);
+        }
+        device.stop_scan().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+    use crate::events::{ProgressSink, StartStage};
+
+    fn collector() -> (ProgressSink, Arc<std::sync::Mutex<Vec<StartStage>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s = seen.clone();
+        (Arc::new(move |stage: &StartStage| s.lock().unwrap().push(stage.clone())), seen)
+    }
+
+    /// The simulator reports a connect's and a start's stages in a real scanner's order, ending in
+    /// `Connected` / `Ready`, and a start while it streams begins by stopping that stream.
+    #[tokio::test]
+    async fn the_simulator_reports_connect_and_start_stages_in_order() {
+        let (sink, seen) = collector();
+        let transport = DeviceTransport::Virtual { name: "progress".into() };
+        let mut device = MockDriver::new().connect_with_progress(&transport, Some(sink)).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![StartStage::Connecting { link: "a simulated link".into() }, StartStage::Connected]);
+        seen.lock().unwrap().clear();
+
+        let config = ScanConfig::default();
+        let mut frames = device.start_scan(&config).await.unwrap();
+        let mode = config.light.label().to_string();
+        let first = vec![
+            StartStage::SwitchingMode { mode: mode.clone(), reload: false },
+            StartStage::OpeningStream,
+            StartStage::WaitingForFirstFrame,
+            StartStage::Ready,
+        ];
+        assert_eq!(*seen.lock().unwrap(), first);
+        assert!(frames.recv().await.is_some());
+        seen.lock().unwrap().clear();
+
+        let _again = device.start_scan(&config).await.unwrap();
+        let stages = seen.lock().unwrap().clone();
+        assert_eq!(stages.first(), Some(&StartStage::StoppingPreviousStream), "{stages:?}");
+        assert_eq!(stages.last(), Some(&StartStage::Ready));
+        seen.lock().unwrap().clear();
+        device.stop_scan().await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![StartStage::Stopping, StartStage::Stopped]);
+
+        // `None` stops the reporting.
+        device.set_progress(None);
+        seen.lock().unwrap().clear();
+        let _frames = device.start_scan(&config).await.unwrap();
+        assert!(seen.lock().unwrap().is_empty());
+        device.stop_scan().await.unwrap();
+    }
+
+    /// The simulator has no buttons: no key channel.
+    #[test]
+    fn the_simulator_reports_no_keys() {
+        let device = MockDevice::new(DeviceTransport::Virtual { name: "keys".into() });
+        assert!(device.key_events().is_none());
+        // Tests can give it buttons.
+        let (device, keys) = MockDevice::new(DeviceTransport::Virtual { name: "keys".into() }).with_keys();
+        let mut rx = device.key_events().expect("key channel");
+        let key = crate::events::ScannerKey { code: 0x72, raw: [0x72, 0, 0, 0, 0, 0, 0, 0], device_ms: 1 };
+        keys.send(key).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), key);
+    }
 }
 
 #[cfg(test)]
@@ -1617,6 +2008,44 @@ mod recording_tests {
         assert_eq!(run(&|_| ColorPick::Rule), [Some(t(0)), Some(t(1)), Some(t(2))], "no log: the same time stamp");
         let logged = |ts: u64| if ts == t(0) { ColorPick::NoColor } else if ts == t(1) { ColorPick::Frame(t(0)) } else { ColorPick::Rule };
         assert_eq!(run(&logged), [None, Some(t(0)), Some(t(2))], "none, an older colour frame, the rule");
+    }
+
+    #[test]
+    fn a_compressed_recording_decodes_like_a_plain_one() {
+        use crate::recording::{wait_finished, RawRecorder, RecordStats};
+        let config = ScanConfig { color_texture: true, ..ScanConfig::default() };
+        let motion = MockMotion::default();
+        let frames: Vec<_> = (1..=4).map(|i| MockDevice::scan_frame(&config, &motion, i)).collect();
+        let cal = serde_json::to_vec(&MockDevice::calibration()).unwrap();
+        let dir = std::env::temp_dir().join(format!("scancraft-mock-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (main_path, rgb_path) = (dir.join("raw.bin"), dir.join("raw_rgb.bin"));
+        let (ms, rs) = (RecordStats::new(), RecordStats::new());
+        let (m, r) = (RawRecorder::open(&main_path, false, ms.clone(), 64 << 20).unwrap(), RawRecorder::open(&rgb_path, false, rs.clone(), 64 << 20).unwrap());
+        for f in &frames {
+            m.push(encode_main_record(f));
+            r.push(encode_rgb_record(f.color.as_ref().unwrap()));
+        }
+        drop((m, r));
+        assert!(wait_finished(&[ms.clone(), rs.clone()], std::time::Duration::from_secs(30)));
+        let (main, rgb) = (std::fs::read(&main_path).unwrap(), std::fs::read(&rgb_path).unwrap());
+        assert_eq!(&main[..8], &crate::recording::container::MAGIC, "the simulator's recording is the compressed form");
+        let plain_main: Vec<u8> = frames.iter().flat_map(encode_main_record).collect();
+        let plain_rgb: Vec<u8> = frames.iter().flat_map(|f| encode_rgb_record(f.color.as_ref().unwrap())).collect();
+        let run = |main: &[u8], rgb: &[u8]| {
+            let mut got = Vec::new();
+            decode_recording(&cal, main, Some(rgb), |f| {
+                got.push((f.frame_index, f.depth.map(|d| d.data), f.color.map(|c| c.image.data)));
+                true
+            })
+            .unwrap();
+            got
+        };
+        let (packed, plain) = (run(&main, &rgb), run(&plain_main, &plain_rgb));
+        assert_eq!(plain.len(), 4);
+        assert!(packed == plain, "the same frames, bit for bit");
+        assert!((main.len() as u64) < ms.snapshot().bytes_in.unwrap(), "the simulator's depth records compress");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1672,6 +2101,43 @@ mod recording_tests {
         let hand = MockDevice::scan_frame(&ScanConfig::default(), &motion, 31);
         assert!(hand.imu.unwrap().angular_velocity.z > 0.0);
         assert!(hand.ir.as_ref().unwrap().right.is_none(), "an IR pair only for marker tracking");
+    }
+
+    #[test]
+    fn table_markers_stay_on_the_static_table_and_a_held_scanner_moves() {
+        let config = ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, ..ScanConfig::default() };
+        let plain = MockMotion::default();
+        let marked = MockMotion { table_markers: MOCK_TABLE_MARKERS.len(), ..plain };
+        let bright = |f: &SensorFrame| f.ir.as_ref().unwrap().left.data.iter().filter(|&&v| v >= 240).count();
+        let (a, b) = (MockDevice::scan_frame(&config, &plain, 1), MockDevice::scan_frame(&config, &marked, 1));
+        // Same depth (stickers are flat), more bright sticker pixels, all of them on the table.
+        assert_eq!(a.depth.as_ref().unwrap().data, b.depth.as_ref().unwrap().data);
+        assert!(bright(&b) > bright(&a) + 100, "{} vs {} sticker pixels", bright(&b), bright(&a));
+        // The table stickers do not turn: 30 frames later the same table pixels are bright.
+        let later = MockDevice::scan_frame(&config, &marked, 31);
+        let objects = MockDevice::scan_object_image(&config, &marked, 1);
+        let on_table = |f: &SensorFrame| {
+            let ir = &f.ir.as_ref().unwrap().left;
+            (0..ir.data.len()).filter(|&i| ir.data[i] >= 240 && objects.at(i as u32 % ir.width, i as u32 / ir.width) == Some(MockObject::Table)).collect::<Vec<_>>()
+        };
+        let (first, last) = (on_table(&b), on_table(&later));
+        assert!(first.len() > 100, "{} table sticker pixels", first.len());
+        let kept = first.iter().filter(|i| last.contains(i)).count();
+        // (Some are hidden by the objects, which turned in front of them.)
+        assert!(kept * 10 >= first.len() * 7, "{kept} of {} table sticker pixels stayed", first.len());
+        // Off by default: the existing scenes are unchanged.
+        assert_eq!(plain.table_markers, 0);
+        assert!(plain.sway.is_none() && plain.turn_every == 0);
+        // A held scanner moves and the IMU says so; the truth follows it.
+        let held = MockMotion { sway: Some(MockSway::default()), ..plain };
+        let (h1, h10) = (MockDevice::scan_frame(&config, &held, 1), MockDevice::scan_frame(&config, &held, 10));
+        assert_ne!(h1.imu.unwrap().orientation, h10.imu.unwrap().orientation);
+        let (t1, t10) = (MockDevice::scan_truth(&config, &held, 1), MockDevice::scan_truth(&config, &plain, 1));
+        assert!(t1.translation.distance(t10.translation) < 1e-3, "the sway starts at the tripod view");
+        // Turned in steps: still between the steps, then a jump.
+        let steps = MockMotion { turn_every: 8, ..plain };
+        let angle = |i| MockDevice::scan_truth(&config, &steps, i).rotation.angle_between(MockDevice::scan_truth(&config, &steps, 1).rotation).to_degrees();
+        assert!(angle(8) < 1e-3 && (angle(9) - 8.0 * plain.turntable_step_rad.to_degrees()).abs() < 1e-3, "{} {}", angle(8), angle(9));
     }
 
     #[test]

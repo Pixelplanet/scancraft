@@ -454,6 +454,44 @@ async fn check_capabilities(device: &mut dyn ScannerDevice, _options: &Conforman
         bad.push("Feature tracking is available but supports_feature_tracking is false".into());
     }
 
+    // Texts for the Scan Setup dialog are optional. When a driver gives some: they name listed
+    // options only, the "use for" line is never empty, and the recommended start can be started.
+    let texts = &caps.modes.info;
+    for (light, t) in &texts.lights {
+        if !caps.modes.light_sources.iter().any(|(x, _)| x == light) {
+            bad.push(format!("mode text for unlisted light source {}", light.label()));
+        } else if t.use_for.trim().is_empty() {
+            bad.push(format!("the text of light source {} has no use_for line", light.label()));
+        }
+    }
+    for (tracking, t) in &texts.tracking {
+        if !caps.modes.tracking_modes.iter().any(|(x, _)| x == tracking) {
+            bad.push(format!("mode text for unlisted tracking mode {}", tracking.label()));
+        } else if t.use_for.trim().is_empty() {
+            bad.push(format!("the text of tracking mode {} has no use_for line", tracking.label()));
+        }
+    }
+    for (object, t) in &texts.objects {
+        if !caps.modes.object_types.iter().any(|(x, _)| x == object) {
+            bad.push(format!("mode text for unlisted object preset {}", object.label()));
+        } else if t.use_for.trim().is_empty() {
+            bad.push(format!("the text of object preset {} has no use_for line", object.label()));
+        }
+    }
+    // A text that states a status, a speed or a distance names the document it comes from.
+    let texts_all = texts.lights.iter().map(|(l, t)| (l.label().to_string(), t)).chain(texts.tracking.iter().map(|(x, t)| (x.label().to_string(), t))).chain(texts.objects.iter().map(|(o, t)| (o.label().to_string(), t)));
+    for (name, t) in texts_all {
+        let claims = !t.status.trim().is_empty() || !t.speed.trim().is_empty() || t.distance_mm.is_some();
+        if claims && t.source.trim().is_empty() {
+            bad.push(format!("the text of {name} states a status, speed or distance but names no source"));
+        }
+    }
+    if let Some(r) = &texts.recommended {
+        if !caps.modes.can_scan(r.light, r.tracking, r.object) {
+            bad.push(format!("the recommended start ({} / {} / {}) cannot be started", r.light.label(), r.tracking.label(), r.object.label()));
+        }
+    }
+
     if bad.is_empty() {
         Step::Pass(format!(
             "{} light source(s), {} tracking mode(s), {} object preset(s); transports {:?}",
@@ -1072,6 +1110,9 @@ async fn check_set_parameter(device: &mut dyn ScannerDevice, options: &Conforman
             DeviceParam::LaserMode("scancraft-conformance-unknown".into()),
         ));
     }
+    if !caps.laser_settings.iter().any(|(_, _, s, _)| matches!(s, crate::LaserSetting::Exposure { .. })) {
+        unsupported.push(("LaserExposure without a laser exposure setting".into(), DeviceParam::LaserExposure(1000)));
+    }
     unsupported.extend(options.extra_unsupported_params.iter().cloned());
     if unsupported.is_empty() {
         return Step::Skip("the device declares no unsupported parameter to try".into());
@@ -1164,7 +1205,9 @@ async fn check_recording(device: &mut dyn ScannerDevice, options: &ConformanceOp
         bad.push("the recording writer did not finish after stop_scan".into());
     }
     let bytes = stats.bytes_written.load(Ordering::Relaxed);
-    if bytes == 0 {
+    // File bytes alone say nothing: a recorder that was opened writes no bytes until a record
+    // arrives, but a header-only file must never count as a recording either.
+    if stats.records_written.load(Ordering::Relaxed) == 0 {
         bad.push("the recording is empty".into());
     }
     let info = device.recording_info(&config);
@@ -1281,6 +1324,17 @@ mod tests {
         }
     }
 
+    /// For runs that must pass: the waits for a frame, an operation and a close get a generous
+    /// limit, since they return as soon as the condition is met and a loaded machine can take
+    /// seconds for one simulator render. The pause windows stay as they are: there silence is
+    /// the expected result, so a longer window would only cost time.
+    fn patient(mut options: ConformanceOptions) -> ConformanceOptions {
+        options.frame_timeout = Duration::from_secs(60);
+        options.operation_timeout = Duration::from_secs(60);
+        options.close_timeout = Duration::from_secs(60);
+        options
+    }
+
     fn outcome<'a>(report: &'a ConformanceReport, name: &str) -> &'a CheckResult {
         report
             .check(name)
@@ -1289,7 +1343,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_simulator_passes_the_conformance_kit() {
-        let report = connect_and_run(&MockDriver::new(), &virtual_transport(), &ConformanceOptions::default()).await;
+        let report = connect_and_run(&MockDriver::new(), &virtual_transport(), &patient(ConformanceOptions::default())).await;
         assert!(report.is_ok(), "{report}");
         // Every check must have run: the simulator offers modes, a parameter it can reject and a
         // recordable stream, so none is allowed to be skipped.
@@ -1300,7 +1354,7 @@ mod tests {
 
     #[tokio::test]
     async fn skipped_checks_are_reported_and_do_not_run() {
-        let mut options = fast_options();
+        let mut options = patient(fast_options());
         options.skip_checks = vec!["stop_during_start".to_string(), "pause_resume".to_string()];
         let report = run_device(&mut MockDevice::new(virtual_transport()), &options).await;
         for name in ["stop_during_start", "pause_resume"] {
@@ -1314,7 +1368,7 @@ mod tests {
     /// emitter switching, no stop before the first frame, no disconnect while streaming.
     #[tokio::test]
     async fn the_gentle_preset_leaves_out_the_risky_checks() {
-        let report = connect_and_run(&MockDriver::new(), &virtual_transport(), &ConformanceOptions::gentle()).await;
+        let report = connect_and_run(&MockDriver::new(), &virtual_transport(), &patient(ConformanceOptions::gentle())).await;
         assert!(report.is_ok(), "{report}");
         for name in ["pause_resume", "stop_during_start", "recording", "disconnect_after_errors"] {
             assert_eq!(outcome(&report, name).outcome, CheckOutcome::Skipped, "{report}");
@@ -1391,6 +1445,13 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_mode_text_with_a_status_but_no_source_is_caught() {
+        let mut device = FlawedDevice::new(Flaw::StatusWithoutSource);
+        let step = check_capabilities(&mut device, &fast_options()).await;
+        assert!(matches!(&step, Step::Fail(m) if m.contains("names no source")), "{step:?}");
+    }
+
+    #[tokio::test]
     async fn a_preview_that_does_not_stop_is_caught() {
         let report = run_device(&mut FlawedDevice::new(Flaw::PreviewStopIgnored), &fast_options()).await;
         assert_eq!(outcome(&report, "preview_start_stop").outcome, CheckOutcome::Fail, "{report}");
@@ -1427,7 +1488,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_pause_that_keeps_sending_is_caught() {
-        let report = run_device(&mut FlawedDevice::new(Flaw::PauseIgnored), &fast_options()).await;
+        // The ignored pause sends its next frame within one render, so the quiet window returns
+        // at once; it is long only so that a slow render on a loaded machine still lands in it.
+        let mut options = fast_options();
+        options.pause_quiet = Duration::from_secs(60);
+        let report = run_device(&mut FlawedDevice::new(Flaw::PauseIgnored), &options).await;
         assert_eq!(outcome(&report, "pause_resume").outcome, CheckOutcome::Fail, "{report}");
         assert!(outcome(&report, "pause_resume").detail.contains("must stop sending"), "{report}");
     }
@@ -1452,6 +1517,16 @@ mod tests {
         let report = run_device(&mut FlawedDevice::new(Flaw::RecordingLost), &options).await;
         assert_eq!(outcome(&report, "recording").outcome, CheckOutcome::Fail, "{report}");
         assert!(outcome(&report, "recording").detail.contains("recording"), "{report}");
+    }
+
+    /// An opened recorder that never gets a record writes nothing: no bytes, and the check says so.
+    #[tokio::test]
+    async fn an_open_but_silent_recorder_is_caught() {
+        let mut options = fast_options();
+        options.check_recording = true;
+        let report = run_device(&mut FlawedDevice::new(Flaw::RecordingSilent), &options).await;
+        assert_eq!(outcome(&report, "recording").outcome, CheckOutcome::Fail, "{report}");
+        assert!(outcome(&report, "recording").detail.contains("the recording is empty"), "{report}");
     }
 
     #[tokio::test]
@@ -1482,6 +1557,7 @@ mod tests {
         VirtualTransportName,
         ImuChannelWhileOff,
         AdvertiseVcsel,
+        StatusWithoutSource,
         PreviewStopIgnored,
         DepthDoubleScale,
         DepthNoIntrinsics,
@@ -1491,6 +1567,8 @@ mod tests {
         StopIgnored,
         ParameterAlwaysOk,
         RecordingLost,
+        /// Opens the recorder but never pushes a record.
+        RecordingSilent,
         DisconnectIgnored,
     }
 
@@ -1500,6 +1578,8 @@ mod tests {
         flaw: Flaw,
         info: DeviceInfo,
         capabilities: ScannerCapabilities,
+        /// The recorder `Flaw::RecordingSilent` opens and never feeds.
+        silent: Option<crate::recording::RawRecorder>,
     }
 
     impl FlawedDevice {
@@ -1515,13 +1595,17 @@ mod tests {
                 Flaw::NoTransports => capabilities.supported_transports.clear(),
                 Flaw::VirtualTransportName => capabilities.supported_transports = vec!["Recording".to_string()],
                 Flaw::ImuChannelWhileOff => capabilities.has_imu = false,
+                Flaw::StatusWithoutSource => capabilities.modes.info.lights.push((
+                    LightSource::FullFieldHd,
+                    crate::mode_info::ModeText { use_for: "x".into(), status: "Works".into(), ..Default::default() },
+                )),
                 Flaw::AdvertiseVcsel => capabilities
                     .modes
                     .light_sources
                     .push((LightSource::VcselRapid, Availability::Available)),
                 _ => {}
             }
-            Self { inner, flaw, info, capabilities }
+            Self { inner, flaw, info, capabilities, silent: None }
         }
     }
 
@@ -1633,6 +1717,17 @@ mod tests {
         fn set_recording(&mut self, target: Option<RecordingTarget>) -> bool {
             if self.flaw == Flaw::RecordingLost {
                 target.is_some()
+            } else if self.flaw == Flaw::RecordingSilent {
+                match target {
+                    Some(t) => {
+                        self.silent = crate::recording::RawRecorder::open(&t.main, t.append, t.main_stats.clone(), t.queue_bytes).ok();
+                        self.silent.is_some()
+                    }
+                    None => {
+                        self.silent = None;
+                        true
+                    }
+                }
             } else {
                 self.inner.set_recording(target)
             }

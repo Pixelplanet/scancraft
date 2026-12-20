@@ -7,6 +7,7 @@ use scancraft_ui::{Tokens, fonts};
 use crate::app::{Capture, ClosePrompt, ScanCraftApp, Tone};
 use crate::file_picker::PickPurpose;
 use crate::model::{ExportFormat, Node, Stage, Tool, thousands};
+use crate::project::AlignState;
 
 /// The application bar along the top of the window (`toolbar::app_bar`).
 pub fn app_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
@@ -530,8 +531,10 @@ pub fn status_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
                 (t.error, crate::ui_viewport::with_calibration_progress("Laser lines too faint to calibrate", Some(s)))
             }
             scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow if s.laser_calibrating => (t.warning, crate::ui_viewport::with_calibration_progress("Calibrating the laser lines", Some(s))),
-            scancraft_slam::TrackingState::Tracking => (t.agent_ok, "Tracking".to_string()),
+            scancraft_slam::TrackingState::Idle | scancraft_slam::TrackingState::Slow if s.too_fast_to_fuse => (t.warning, "Tracking (too fast to add points)".to_string()),
             scancraft_slam::TrackingState::Slow => (t.warning, "Tracking (slow down)".to_string()),
+            scancraft_slam::TrackingState::Tracking if crate::ui_viewport::room_light_hint(s, &app.scan_config) => (t.warning, "Tracking (too much room light)".to_string()),
+            scancraft_slam::TrackingState::Tracking => (t.agent_ok, "Tracking".to_string()),
             scancraft_slam::TrackingState::Lost => (t.error, "Tracking lost".to_string()),
             // Laser modes wait for their first pose (markers, the dot pattern) and say for what.
             scancraft_slam::TrackingState::Idle => match crate::ui_viewport::waiting_for(&app.scan_config, s.pose_without_points, s.laser_calibrating) {
@@ -599,12 +602,58 @@ pub fn workspace_card(app: &mut ScanCraftApp, ui: &mut egui::Ui, rect: Rect) {
 /// A ribbon command: `blocked` is why it cannot run right now (None = it can); a disabled
 /// button's tooltip is that reason, so a disabled button can never be left unexplained.
 fn rb(id: &'static str, icon: &'static str, label: &'static str, blocked: Option<&'static str>, pressed: bool, tip: &'static str) -> RibbonButton<'static> {
-    RibbonButton { id, icon, label, enabled: blocked.is_none(), pressed, tip: blocked.unwrap_or(tip) }
+    RibbonButton { id, icon, label, enabled: blocked.is_none(), pressed, tip: blocked.unwrap_or(tip), primary: false }
+}
+
+/// Marks the button with `id` as the stage's next step (an accent outline while it can run).
+fn mark_primary(groups: &mut [RibbonGroup<'static>], id: &str) {
+    for b in groups.iter_mut().flat_map(|g| g.buttons.iter_mut()) {
+        if b.id == id {
+            b.primary = true;
+        }
+    }
+}
+
+/// The stage's next step, as the ribbon marks it: Find Scanners / Connect, Start, Align All (then
+/// Merge), Plane Cut, Reconstruct (Make Solid when a solid is the working choice), the chosen
+/// export format. `None` where the next step is not a button of the ribbon.
+pub(crate) fn primary_id(app: &ScanCraftApp) -> Option<&'static str> {
+    match app.stage {
+        Stage::Connect if app.connection.is_some() => None,
+        Stage::Connect => Some(if app.discovered.is_empty() { "discover" } else { "connect" }),
+        Stage::Scan => Some("start"),
+        Stage::Align => {
+            let unaligned = app.passes.iter().any(|p| p.meta.alignment == AlignState::Unaligned);
+            if app.passes.len() >= 2 && unaligned {
+                Some("align_all")
+            } else if app.merged.is_none() {
+                Some("merge")
+            } else {
+                None
+            }
+        }
+        Stage::Clean => Some("plane"),
+        Stage::Mesh => Some("reconstruct"),
+        Stage::Export => Some(match app.settings.export_format {
+            ExportFormat::PlyCloud => "export_ply_cloud",
+            ExportFormat::PlyMesh => "export_ply_mesh",
+            ExportFormat::ObjMesh => "export_obj",
+            ExportFormat::StlMesh => "export_stl",
+        }),
+    }
 }
 
 /// The button groups of the current stage's ribbon, split out of [`ribbon`] so the disabled-tip
 /// rule stays structural (`rb`): enabled == `blocked.is_none()` and the tip is the reason.
 pub(crate) fn ribbon_groups(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
+    let mut groups = ribbon_groups_plain(app);
+    if let Some(id) = primary_id(app) {
+        mark_primary(&mut groups, id);
+    }
+    groups
+}
+
+fn ribbon_groups_plain(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
     let connected = app.connection.is_some();
     let idle = app.capture == Capture::Idle;
     let tool = app.tool;
@@ -650,22 +699,19 @@ pub(crate) fn ribbon_groups(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
                     rb("disconnect", "cut", "Disconnect", (!connected).then_some("Connect a scanner first"), false, "Stop streaming and release the scanner"),
                 ],
             },
-            RibbonGroup {
-                label: "Simulator",
-                buttons: vec![rb(
-                    "mock",
-                    "box",
-                    "Simulated Scanner",
-                    if connected { Some("Disconnect first") } else if app.connecting { Some("Connecting…") } else { None },
-                    false,
-                    "Connect the built-in simulator: synthetic depth and IR frames for trying the workflow",
-                )],
-            },
         ],
         Stage::Scan => vec![
             RibbonGroup {
                 label: "Capture",
                 buttons: vec![
+                    rb(
+                        "setup",
+                        "list",
+                        "Scan Setup",
+                        if !idle { Some("Stop the capture first") } else { None },
+                        app.setup_open,
+                        "Choose how the next pass is captured: tracking, scan mode, what you scan, detail and motion",
+                    ),
                     rb(
                         "start",
                         "play",
@@ -714,10 +760,18 @@ pub(crate) fn ribbon_groups(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
                     rb(
                         "inset",
                         "inspect",
-                        "Camera Inset",
+                        "Camera View",
                         (!connected).then_some("Connect a scanner first"),
                         app.show_inset,
-                        "Show the camera image over the view while live",
+                        "Show the camera image and its settings in the left column (on the Connect and Scan stages)",
+                    ),
+                    rb(
+                        "ai_mask",
+                        "filter",
+                        "AI Mask",
+                        None,
+                        app.ai_mask_open || app.settings.live_ai_segment,
+                        "Live AI mask (experimental): capture only the object you click in the colour view; the AI models are installed from here",
                     ),
                 ],
             },
@@ -775,7 +829,6 @@ pub(crate) fn ribbon_groups(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
                             picking,
                             "Click three or more matching points on the model and the pass, side by side",
                         ),
-                        rb("align_markers", "snap", "Markers", Some("No markers on the object were recorded in these passes"), false, ""),
                     ],
                 },
                 RibbonGroup {
@@ -797,7 +850,6 @@ pub(crate) fn ribbon_groups(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
                     label: "Inspect",
                     buttons: vec![
                         rb("colour_passes", "inspect", "Pass Colours", None, app.colour_passes, "Show each pass in its own colour on this tab"),
-                        rb("deviation", "zebra", "Deviation", Some("Not available yet: pass-to-pass deviation map"), false, ""),
                     ],
                 },
             ]
@@ -919,7 +971,8 @@ pub fn ribbon(app: &mut ScanCraftApp, ui: &mut egui::Ui, rect: Rect) {
     let tabs: Vec<&str> = Stage::ALL.iter().map(|s| s.label()).collect();
     let mut active = app.stage.index();
     let groups = ribbon_groups(app);
-    let clicked = kit::ribbon_card(ui, rect, &tabs, &mut active, &groups).map(str::to_string);
+    let mut dock = |ui: &mut egui::Ui, room: Rect| crate::ui_dock::dock(app, ui, room);
+    let clicked = kit::ribbon_card_with_dock(ui, rect, &tabs, &mut active, &groups, crate::ui_dock::DOCK_MIN_WIDTH, Some(&mut dock)).map(str::to_string);
     if active != app.stage.index() {
         app.stage = Stage::ALL[active];
         if app.tool.is_some_and(|t| t.stage() != app.stage && !t.is_file()) {
@@ -932,8 +985,8 @@ pub fn ribbon(app: &mut ScanCraftApp, ui: &mut egui::Ui, rect: Rect) {
         "connect" => app.connect_discovered(),
         "ip" => app.open_tool(Tool::ConnectIp),
         "disconnect" => app.disconnect(),
-        "mock" => app.connect_mock(),
-        "start" => app.start_scan(),
+        "setup" => app.open_setup(),
+        "start" => app.start_scan_from_ui(),
         "pause" => app.toggle_pause(),
         "stop" => app.stop_scan(),
         "preview" => {
@@ -944,6 +997,7 @@ pub fn ribbon(app: &mut ScanCraftApp, ui: &mut egui::Ui, rect: Rect) {
             }
         }
         "inset" => app.show_inset = !app.show_inset,
+        "ai_mask" => app.ai_mask_open = !app.ai_mask_open,
         "clear" => app.clear_session(),
         "import_scan" => app.pick(&ui.ctx().clone(), PickPurpose::ImportScans),
         "add_project" => app.pick(&ui.ctx().clone(), PickPurpose::AddProjects),

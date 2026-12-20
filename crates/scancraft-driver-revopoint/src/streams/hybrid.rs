@@ -13,7 +13,7 @@ use crate::control::Control;
 use crate::media::{DecodedFrame, FrameLayout};
 use async_trait::async_trait;
 use scancraft_core::{FringeImages, IrImages, RgbImage, SensorFrame};
-use scancraft_driver::{DriverError, ObjectType};
+use scancraft_driver::{DriverError, ObjectType, TrackingMode};
 use std::sync::Arc;
 
 pub const WIDTH: u32 = 640;
@@ -21,6 +21,8 @@ pub const HEIGHT: u32 = 512;
 pub const OUTPUT_FMT: u32 = 5;
 pub const DISPLAY_TYPE: u32 = 10;
 pub const MEDIA_QUERY: &str = "camera_id=33&type_id=21";
+/// Revo Scan 6 sends this search window at every Hybrid HD start (USB SDK log, 2026-12-15).
+pub const WINDOW_MM: (u32, u32) = (200, 600);
 
 /// Device settings Revo applies for Hybrid HD per object preset (`deviceScanParam.json`,
 /// model `0E1`, `accuracymode`; see `docs/protocol/modes.md` section 5).
@@ -35,7 +37,7 @@ pub struct HybridPreset {
 }
 
 pub fn preset(object: ObjectType) -> Option<HybridPreset> {
-    let p = |exposure_us, gain| HybridPreset { exposure_us, gain, z_range_mm: (250, 500) };
+    let p = |exposure_us, gain| HybridPreset { exposure_us, gain, z_range_mm: WINDOW_MM };
     match object {
         ObjectType::General => Some(p(3000, 1)),
         ObjectType::Dark => Some(p(5400, 4)),
@@ -44,23 +46,81 @@ pub fn preset(object: ObjectType) -> Option<HybridPreset> {
     }
 }
 
-/// Revo Scan's Hybrid HD register sequence, as logged for this POP 4 on 2026-06-19 14:55:14..27
-/// (`sdk.log_back`): trigger mode, depth window, `0x48d 80`, gain, frame time 7000 µs, exposure,
-/// speckle-stripe projector luminance `0xb1b 65` (`getSpeckleStripeLaserLuminance(POP4)`),
-/// `0xb1c 18000`, `0xb04 1`. Revo Scan 6 (capture 2026-11-01 19:34:13) also sends auto exposure
-/// `0x488 0`, `0xb11 11000` and white LED off `0xb03 0`, which are included here.
+/// The measured Hybrid start, with transport-specific illumination and timing.
+pub fn wifi_sequence(p: &HybridPreset) -> Vec<String> {
+    measured_sequence(p, false, false)
+}
+
+fn measured_sequence(p: &HybridPreset, usb: bool, color: bool) -> Vec<String> {
+    let mut messages = vec![
+        format!("0x707 {} {}", p.z_range_mm.0, p.z_range_mm.1),
+        "0x48d 80".into(),
+        "0x488 0".into(),
+        format!("0x911 {}", p.exposure_us),
+        format!("0x903 {:#x}", p.gain as u32 * 0x10),
+        "0xb1b 65".into(),
+        if usb { "0xb11 11000".into() } else { "0xb11 6000".into() },
+        "0x910 7000".into(),
+        "0xb1c 18000".into(),
+    ];
+    if color {
+        messages.extend(crate::color_stream::WHITE_FILL.map(String::from));
+    } else {
+        messages.push("0xb03 0".into());
+    }
+    messages.push("0xb04 1".into());
+    messages
+}
+
+/// Test switch `SCANCRAFT_USB_HYBRID_REVO=1`: over USB, start Hybrid Feature with Revo's USB sequence
+/// ([`usb_sequence`]) instead of the Wi-Fi one. Off until a live check over USB (report
+/// `docs/reports/2026-12-11-usb-missing-modes.md`, item 4).
+pub fn usb_revo_switch() -> bool {
+    std::env::var_os("SCANCRAFT_USB_HYBRID_REVO").is_some_and(|v| v == "1")
+}
+
+/// Sets up a Hybrid Feature stream, including the USB test switch used by the capture tools.
 pub async fn configure_device(ctl: &Control, p: &HybridPreset) -> Result<(), DriverError> {
-    ctl.preisp(&format!("0x707 {} {}", p.z_range_mm.0, p.z_range_mm.1)).await?;
-    ctl.preisp("0x48d 80").await?;
-    ctl.preisp("0x488 0").await?;
-    ctl.preisp(&format!("0x911 {}", p.exposure_us)).await?;
-    ctl.preisp(&format!("0x903 {:#x}", p.gain as u32 * 0x10)).await?;
-    ctl.preisp("0xb1b 65").await?;
-    ctl.preisp("0xb11 6000").await?;
-    ctl.preisp("0x910 7000").await?;
-    ctl.preisp("0xb1c 18000").await?;
-    ctl.preisp("0xb03 0").await?;
-    ctl.preisp("0xb04 1").await
+    configure_tracking(ctl, p, TrackingMode::Feature).await
+}
+
+async fn configure_tracking(ctl: &Control, p: &HybridPreset, tracking: TrackingMode) -> Result<(), DriverError> {
+    let usb = !ctl.safe_during_stream();
+    let color = tracking == TrackingMode::Color;
+    let messages = if usb && color {
+        revo_sequence(p, tracking)
+    } else if usb && usb_revo_switch() {
+        usb_sequence(p)
+    } else {
+        measured_sequence(p, usb, color)
+    };
+    for m in messages {
+        ctl.preisp(&m).await?;
+    }
+    Ok(())
+}
+
+/// Revo Scan 6 Hybrid Feature start over USB HID (SDK log 2026-12-08 18:35:46..48).
+/// The optional Feature sequence follows the log, which omits General gain.
+pub fn usb_sequence(p: &HybridPreset) -> Vec<String> {
+    revo_sequence(p, TrackingMode::Feature)
+}
+
+/// Revo's projector setup and repeated exposure writes (USB SDK logs 2026-12-08 and 2026-12-15).
+/// The device session handles RGB illumination and the scan trigger after the projector setup.
+fn revo_sequence(p: &HybridPreset, tracking: TrackingMode) -> Vec<String> {
+    let color = tracking == TrackingMode::Color;
+    let mut m = vec![format!("0x707 {} {}", p.z_range_mm.0, p.z_range_mm.1), "0x48d 80".into(), "0x488 0".into(), format!("0x911 {}", p.exposure_us)];
+    if color || p.gain > 1 {
+        m.push(format!("0x903 {:#x}", p.gain as u32 * 0x10));
+    }
+    m.extend(["0xb1b 65", if color { "0xb11 6000" } else { "0xb11 11000" }, "0x910 7000"].map(String::from));
+    m.push(format!("0x911 {}", p.exposure_us));
+    m.extend(["0xb1b 65", "0xb1c 18000", "0xb04 1"].map(String::from));
+    if !color {
+        m.extend(["0xb03 0", "0xb04 1"].map(String::from));
+    }
+    m
 }
 
 /// Mean fringe modulation below which the stripe projector is considered off. The stream
@@ -69,6 +129,7 @@ const MIN_FRINGE_MODULATION: f32 = 3.0;
 
 pub struct Hybrid {
     preset: HybridPreset,
+    tracking: TrackingMode,
     calibration: Arc<DeviceCalibration>,
     maps: Arc<RectifyMaps>,
 }
@@ -83,7 +144,12 @@ impl Hybrid {
         let maps = calibration
             .red_rectify_maps(WIDTH, HEIGHT)
             .ok_or_else(|| DriverError::Protocol("camparam.yaml lacks the raw camera model needed for Hybrid HD".into()))?;
-        Ok(Self { preset, calibration, maps })
+        Ok(Self { preset, tracking: TrackingMode::Feature, calibration, maps })
+    }
+
+    pub(crate) fn with_tracking(mut self, tracking: TrackingMode) -> Self {
+        self.tracking = tracking;
+        self
     }
 
     pub fn preset(&self) -> HybridPreset {
@@ -105,7 +171,7 @@ impl ModeStream for Hybrid {
     }
 
     async fn configure(&self, ctl: &Control) -> Result<(), DriverError> {
-        configure_device(ctl, &self.preset).await
+        configure_tracking(ctl, &self.preset, self.tracking).await
     }
 
     fn to_sensor_frame(&mut self, decoded: DecodedFrame, frame_index: u64) -> Option<SensorFrame> {
@@ -138,4 +204,59 @@ fn fringe_modulation(images: &[RgbImage]) -> f32 {
         n += 1;
     }
     sum / n.max(1) as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::streams::test_link::logged;
+
+    fn strs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn color_projector_setup_is_link_specific_and_resets_general_gain() {
+        let general = preset(ObjectType::General).unwrap();
+        let dark = preset(ObjectType::Dark).unwrap();
+        for (usb, expected) in [
+            (false, strs(&["0x707 200 600", "0x48d 80", "0x488 0", "0x911 3000", "0x903 0x10", "0xb1b 65", "0xb11 6000", "0x910 7000", "0xb1c 18000", "0xb03 1", "0xb02 0", "0xb12 255", "0xb04 1"])),
+            (true, strs(&["0x707 200 600", "0x48d 80", "0x488 0", "0x911 3000", "0x903 0x10", "0xb1b 65", "0xb11 6000", "0x910 7000", "0x911 3000", "0xb1b 65", "0xb1c 18000", "0xb04 1"])),
+        ] {
+            let (ctl, log) = logged(usb);
+            configure_tracking(&ctl, &dark, TrackingMode::Color).await.unwrap();
+            assert!(log.lock().unwrap().iter().any(|q| q == "0x903 0x40"));
+            log.lock().unwrap().clear();
+            configure_tracking(&ctl, &general, TrackingMode::Color).await.unwrap();
+            assert_eq!(*log.lock().unwrap(), expected, "USB {usb}");
+        }
+    }
+
+    /// Revo's USB Hybrid start (behind `SCANCRAFT_USB_HYBRID_REVO`) and the measured one, which
+    /// both links send by default.
+    #[tokio::test]
+    async fn revos_usb_hybrid_start_and_the_default_one() {
+        let general = preset(ObjectType::General).unwrap();
+        assert_eq!(
+            usb_sequence(&general),
+            strs(&["0x707 200 600", "0x48d 80", "0x488 0", "0x911 3000", "0xb1b 65", "0xb11 11000", "0x910 7000", "0x911 3000", "0xb1b 65", "0xb1c 18000", "0xb04 1", "0xb03 0", "0xb04 1"])
+        );
+        let measured = strs(&["0x707 200 600", "0x48d 80", "0x488 0", "0x911 3000", "0x903 0x10", "0xb1b 65", "0xb11 6000", "0x910 7000", "0xb1c 18000", "0xb03 0", "0xb04 1"]);
+        assert_eq!(wifi_sequence(&general), measured);
+        if !usb_revo_switch() {
+            for usb in [false, true] {
+                let (ctl, log) = logged(usb);
+                configure_device(&ctl, &general).await.unwrap();
+                let mut expected = measured.clone();
+                if usb { expected[6] = "0xb11 11000".into(); }
+                assert_eq!(*log.lock().unwrap(), expected, "usb {usb}: the default Feature start");
+            }
+        }
+        // Dark keeps its gain over USB, and every preset's exposure fits the 7 ms frame time.
+        let dark = usb_sequence(&preset(ObjectType::Dark).unwrap());
+        assert!(dark.contains(&"0x903 0x40".to_string()) && dark.contains(&"0x911 5400".to_string()), "{dark:?}");
+        for object in [ObjectType::General, ObjectType::Dark, ObjectType::Face] {
+            assert!(preset(object).unwrap().exposure_us < 7000, "{object:?}");
+        }
+    }
 }

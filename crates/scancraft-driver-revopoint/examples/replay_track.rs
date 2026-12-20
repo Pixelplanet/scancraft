@@ -12,7 +12,7 @@ use std::time::Instant;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let capture = std::fs::read(&args[1]).expect("capture");
+    let capture = scancraft_driver::recording::read_file(&args[1]).expect("capture");
     let yaml = std::fs::read_to_string(&args[2]).expect("camparam.yaml");
     let intrinsics = StereoCalibration::parse(&yaml).expect("calibration").depth_intrinsics(640, 512);
 

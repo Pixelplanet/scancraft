@@ -119,3 +119,56 @@ mod tests {
         assert!(plausible_depth_plane(&DepthMap::new(64, 48, 0.01, real)));
     }
 }
+
+#[cfg(test)]
+mod setup_tests {
+    use super::*;
+    use crate::streams::test_link::{calibration, logged};
+
+    async fn sent(object: ObjectType, usb: bool) -> Vec<String> {
+        let (ctl, log) = logged(usb);
+        FullField::new(object, calibration()).unwrap().configure(&ctl).await.unwrap();
+        let v = log.lock().unwrap().clone();
+        v
+    }
+
+    /// The exact Full-field setup per preset, on both links: projector type first, the preset's
+    /// exposure / gain / threshold / multi-frame fusion (`0xa04 1` only for Dark), the projector
+    /// gate last. Over USB the same messages go as one HID block each (`UsbControl::preisp_direct`).
+    #[tokio::test]
+    async fn dark_and_face_presets_send_their_values_in_revos_order() {
+        let expect = |exposure: u32, gain: &str, threshold: u32, fusion: u8| -> Vec<String> {
+            [
+                "0x3001 6".to_string(),
+                "0x488 0".into(),
+                "0xb11 11000".into(),
+                format!("0x911 {exposure}"),
+                format!("0x903 {gain}"),
+                "0xb07 0".into(),
+                "0x910 7000".into(),
+                "0x707 250 500".into(),
+                format!("0x705 {threshold}"),
+                format!("0xa04 {fusion}"),
+                "0xb03 0".into(),
+                "0xb04 1".into(),
+            ]
+            .to_vec()
+        };
+        for usb in [false, true] {
+            assert_eq!(sent(ObjectType::Dark, usb).await, expect(5400, "0x40", 5, 1), "Dark, usb {usb}");
+            assert_eq!(sent(ObjectType::Face, usb).await, expect(4600, "0x20", 5, 0), "Face, usb {usb}");
+            let general = sent(ObjectType::General, usb).await;
+            assert!(general.contains(&"0xa04 0".to_string()) && general.contains(&"0x911 3000".to_string()), "{general:?}");
+        }
+    }
+
+    /// Every Full-field message fits one USB command block (the shell's length and character
+    /// guard), so none falls back to a CGI round trip during the setup.
+    #[test]
+    fn every_full_field_message_fits_one_usb_block() {
+        for m in ["0x707 250 500", "0xb11 11000", "0x911 42000", "0x903 0xa0", "0xa04 1", "0x3001 6"] {
+            let cmd = format!("echo s {m} > /dev/rk_preisp");
+            assert!(cmd.len() < crate::usb::shell::BLOCK, "{cmd}");
+        }
+    }
+}

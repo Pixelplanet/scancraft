@@ -107,6 +107,17 @@ impl StoredMarkerMap {
         self.map.len() >= MIN_MAP_MARKERS
     }
 
+    /// A captured map whose refinement says its markers did not all keep still relative to each
+    /// other: most of them were seen only once (`pruned`), or the observations were far from the
+    /// map before refining. Measured on the simulator (2026-12-12): maps that mixed the markers
+    /// of a turning turntable with the table's pruned 49 of 61, 36 of 67 and 7 of 12 markers with
+    /// 1.06-1.28 mm before refining, while a right map pruned 1 of 16 at 0.40 mm. The refined RMS
+    /// says nothing here (0.02-0.05 mm on the wrong maps: refinement fits what it keeps).
+    pub fn doubtful(report: &RefineReport, kept: usize) -> bool {
+        let total = kept + report.pruned;
+        report.rms_before_mm > 0.9 || (total >= 8 && report.pruned * 10 > total * 4)
+    }
+
     /// The file name of this map in a library or project folder.
     pub fn file_name(&self) -> String {
         format!("{}{STORED_MAP_SUFFIX}", self.id)

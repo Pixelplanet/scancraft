@@ -2,6 +2,7 @@ use scancraft_driver::ScannerDriver;
 use scancraft_driver_revopoint::RevopointDriver;
 
 #[tokio::test]
+#[ignore = "talks to the LAN and USB; run by hand with a scanner present"]
 async fn test_revopoint_discovery() {
     let driver = RevopointDriver;
     let devices = driver.discover().await.expect("Discovery execution should succeed");

@@ -21,6 +21,10 @@ use crate::{compose, Oriented, PassCloud, Plane, View};
 /// [`Quality::slide_mm`] above this counts as sliding.
 pub const SLIDE_LIMIT_MM: f32 = 10.0;
 
+/// Thinnest and thickest wall [`Shell::is_wall`] accepts, mm.
+pub const WALL_MIN_MM: f32 = 0.8;
+pub const WALL_MAX_MM: f32 = 8.0;
+
 /// The residual rise that defines [`Quality::slide_mm`], mm RMS.
 const SLIDE_RISE_MM: f64 = 0.5;
 
@@ -84,11 +88,11 @@ impl Shell {
         -self.offset_mm
     }
 
-    /// The pairs describe one wall: a narrow peak of 1..6 mm behind the target, with (almost)
+    /// The pairs describe one wall: a narrow peak of [`WALL_MIN_MM`]..[`WALL_MAX_MM`] behind the target, with (almost)
     /// nothing poking through.
     pub fn is_wall(&self) -> bool {
         let t = self.thickness_mm();
-        self.significant() && (1.0..=6.0).contains(&t) && self.iqr_mm <= (0.3 * t).max(0.6) && self.piercing < 0.01
+        self.significant() && (WALL_MIN_MM..=WALL_MAX_MM).contains(&t) && self.iqr_mm <= (0.3 * t).max(0.6) && self.piercing < 0.01
     }
 }
 
@@ -235,14 +239,12 @@ enum Match {
     Opposite(f32),
 }
 
-/// [`evaluate`] on already subsampled surfaces (`index` over `tgt`); `source` and `target` give
-/// the views and support planes.
-pub fn evaluate_sampled(src: &[Oriented], tgt: &[Oriented], index: &Index, source: &PassCloud, target: &PassCloud, transform: &Transform, config: QualityConfig) -> Quality {
+/// The moved source samples that meet the target: (moved point, target normal, match).
+fn match_surfaces(src: &[Oriented], tgt: &[Oriented], index: &Index, transform: &Transform, config: &QualityConfig) -> Vec<(Vec3, Vec3, Match)> {
     let m = transform.to_mat4();
     let gate_sq = config.gate_mm * config.gate_mm;
     let reach_sq = gate_sq + config.shell_range_mm * config.shell_range_mm;
-    // (moved point, target normal, match) per source sample.
-    let matches: Vec<(Vec3, Vec3, Match)> = src
+    src
         .par_iter()
         .filter_map(|&(p, n)| {
             let pw = m.transform_point3(p);
@@ -273,7 +275,14 @@ pub fn evaluate_sampled(src: &[Oriented], tgt: &[Oriented], index: &Index, sourc
                 .min_by(|a, b| a.0.total_cmp(&b.0))
                 .map(|(_, nt, offset)| (pw, nt, Match::Opposite(offset)))
         })
-        .collect();
+        .collect()
+}
+
+/// [`evaluate`] on already subsampled surfaces (`index` over `tgt`); `source` and `target` give
+/// the views and support planes.
+pub fn evaluate_sampled(src: &[Oriented], tgt: &[Oriented], index: &Index, source: &PassCloud, target: &PassCloud, transform: &Transform, config: QualityConfig) -> Quality {
+    let m = transform.to_mat4();
+    let matches = match_surfaces(src, tgt, index, transform, &config);
     let (mut inliers, mut sq) = (0usize, 0.0f64);
     let mut offsets = Vec::new();
     for (_, _, k) in &matches {
@@ -306,6 +315,45 @@ pub fn evaluate_sampled(src: &[Oriented], tgt: &[Oriented], index: &Index, sourc
         slide_mm,
         weak: false,
     }
+}
+
+/// The motion that changes the fit least ([`Quality::slide_mm`]), and the share of the moved
+/// source that has a partner across the wall.
+pub(crate) struct WeakMotion {
+    /// Centre the rotations turn about, and the RMS radius that turns a rotation into millimetres.
+    pub centre: glam::DVec3,
+    pub radius: f64,
+    /// Unit vector (rotation x radius, translation), mm.
+    pub twist: [f64; 6],
+}
+
+/// The weakest motion of the fit of `transform`, `None` with too few matched pairs.
+pub(crate) fn weakest_motion(src: &[Oriented], tgt: &[Oriented], index: &Index, transform: &Transform, config: &QualityConfig) -> Option<WeakMotion> {
+    let matches = match_surfaces(src, tgt, index, transform, config);
+    if matches.len() < 12 {
+        return None;
+    }
+    let n = matches.len() as f64;
+    let c = matches.iter().map(|m| m.0.as_dvec3()).sum::<glam::DVec3>() / n;
+    let radius = (matches.iter().map(|m| (m.0.as_dvec3() - c).length_squared()).sum::<f64>() / n).sqrt().max(1e-6);
+    let mut h = [[0.0f64; 6]; 6];
+    for (p, nt, _) in &matches {
+        let nt = nt.as_dvec3();
+        let r = (p.as_dvec3() - c).cross(nt) / radius;
+        let j = [r.x, r.y, r.z, nt.x, nt.y, nt.z];
+        for a in 0..6 {
+            for b in 0..6 {
+                h[a][b] += j[a] * j[b] / n;
+            }
+        }
+    }
+    let (_, vectors) = crate::eigen::jacobi(h);
+    Some(WeakMotion { centre: c, radius, twist: std::array::from_fn(|k| vectors[k][0]) })
+}
+
+/// Share of the moved source samples that have a partner (same side or across the wall).
+pub(crate) fn contact_fraction(src: &[Oriented], tgt: &[Oriented], index: &Index, transform: &Transform, config: &QualityConfig) -> f32 {
+    match_surfaces(src, tgt, index, transform, config).len() as f32 / src.len().max(1) as f32
 }
 
 /// How finely the moved source agrees with the target where both are measured.

@@ -429,7 +429,7 @@ mod tests {
     }
 
     fn recv(rx: &mpsc::Receiver<Handover>) -> Handover {
-        rx.recv_timeout(Duration::from_secs(5)).expect("the running app got the request")
+        rx.recv_timeout(Duration::from_secs(60)).expect("the running app got the request")
     }
 
     #[test]
@@ -471,7 +471,9 @@ mod tests {
         let gone = dir.join("gone.scancraft");
         let t0 = Instant::now();
         assert!(matches!(start(&dir, Some(&gone), &["--mock".to_string()]), Start::Refused(why) if why.contains("no such file")));
-        assert!(t0.elapsed() < Duration::from_secs(2), "no retrying a definite refusal");
+        // Retrying would take until HANDOVER_WAIT (15 s); half of it leaves room for a loaded
+        // test machine.
+        assert!(t0.elapsed() < HANDOVER_WAIT / 2, "no retrying a definite refusal: {:?}", t0.elapsed());
         assert!(matches!(recv(&primary.requests), Handover::Refused { path, .. } if path == gone.display().to_string()));
         // Without the token nothing is accepted, and nothing reaches the app.
         let info: Info = serde_json::from_slice(&std::fs::read(dir.join(INFO_FILE)).unwrap()).unwrap();

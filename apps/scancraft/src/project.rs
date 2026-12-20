@@ -9,7 +9,7 @@ use scancraft_align::{PassCloud, Quality, View};
 use scancraft_core::{Mesh, Point3D, PointCloud, Transform};
 use scancraft_driver::{DeviceInfo, LightSource, ScanConfig};
 use scancraft_io::project::{self as files, AlignmentRecord, KeyframeRecord, MarkerRecord, OutputRecord, PassRecord, ProjectFile};
-use scancraft_slam::{Keyframe, KeyframeData, SeedView, Tracker, TrackerConfig};
+use scancraft_slam::{Keyframe, KeyframeData, NoiseConfig, SurfaceFilter, Tracker, TrackerConfig, POSE_LED_MIN_VIEW_SPREAD_MM};
 
 use crate::model::{AlignCheck, KeyframeInfo, SharedTracker};
 
@@ -82,19 +82,46 @@ pub struct PlacementDoubt {
     pub ratio: Option<f32>,
     /// An alternative to the best placement was accepted.
     pub alternative: bool,
+    /// The placement was found through a wall (the two passes are the two faces of a thin wall
+    /// and share no surface) on weak evidence: few of the thicknesses tried found it, or the wall
+    /// pairs cover little of the passes.
+    pub weak_wall: bool,
 }
 
 impl PlacementDoubt {
     /// A few words for the alignment label.
     pub fn label(self) -> &'static str {
-        if self.alternative { "alternative placement" } else { "ambiguous" }
+        self.label_for(true)
+    }
+
+    /// [`label`](Self::label) for a pass that is (`own_wall`) or is not itself placed through a
+    /// wall: one that is not has the doubt of a pass it hangs from.
+    pub fn label_for(self, own_wall: bool) -> &'static str {
+        if self.alternative {
+            "alternative placement"
+        } else if self.weak_wall && !own_wall {
+            "hangs on a weak wall placement"
+        } else if self.weak_wall {
+            "weak match through a wall"
+        } else {
+            "ambiguous"
+        }
     }
 
     /// The headline of the "Ambiguous" line.
     pub fn headline(self) -> String {
+        self.headline_for(true)
+    }
+
+    /// [`headline`](Self::headline) for a pass that is (`own_wall`) or is not itself placed through a wall.
+    pub fn headline_for(self, own_wall: bool) -> String {
         let pct = |r: f32| format!(" ({:.0} %)", r * 100.0);
         if self.alternative {
             format!("Alternative placement{} · not a confident result", self.ratio.map(|r| format!(" ({:.0} % of the best)", r * 100.0)).unwrap_or_default())
+        } else if self.weak_wall && !own_wall {
+            "Hangs on a pass placed through a wall on weak evidence · not a confident result".to_string()
+        } else if self.weak_wall {
+            "Weak match through a wall · not a confident result".to_string()
         } else {
             format!("Ambiguous · another placement fits almost as well{}", self.ratio.map(pct).unwrap_or_default())
         }
@@ -108,11 +135,12 @@ pub enum AlignState {
     /// `doubt`: the accepted placement is a guess ([`PlacementDoubt`]); `None` for a confident one.
     /// `check`: how the direction check ("Both ways") came out, kept with the accepted pose so
     /// the card still says it after Accept and after reopening the project.
-    Aligned { method: AlignMethod, quality: Option<Quality>, doubt: Option<PlacementDoubt>, check: Option<AlignCheck> },
+    ///
+    /// `wall`: the pass was placed as the other face of a thin wall that shares no surface with
+    /// the pass it hangs from, with the measured thickness ([`scancraft_align::ThroughWall`]).
+    Aligned { method: AlignMethod, quality: Option<Quality>, doubt: Option<PlacementDoubt>, check: Option<AlignCheck>, wall: Option<scancraft_align::ThroughWall> },
     /// In its own frame; needs aligning.
     Unaligned,
-    /// A same-position pass still locating itself in the project model while capturing.
-    Locating,
 }
 
 impl AlignState {
@@ -123,13 +151,21 @@ impl AlignState {
 
     /// Placed with nothing in doubt.
     pub fn aligned(method: AlignMethod, quality: Option<Quality>) -> Self {
-        AlignState::Aligned { method, quality, doubt: None, check: None }
+        AlignState::Aligned { method, quality, doubt: None, check: None, wall: None }
     }
 
     /// The doubt over an aligned pass's placement.
     pub fn doubt(self) -> Option<PlacementDoubt> {
         match self {
             AlignState::Aligned { doubt, .. } => doubt,
+            _ => None,
+        }
+    }
+
+    /// The wall the pass was placed through, if it was.
+    pub fn wall(self) -> Option<scancraft_align::ThroughWall> {
+        match self {
+            AlignState::Aligned { wall, .. } => wall,
             _ => None,
         }
     }
@@ -164,7 +200,7 @@ impl AlignState {
     /// [`label`](Self::label) without the doubt's words, where the doubt has a line of its own.
     pub fn label_without_doubt(self) -> String {
         match self {
-            AlignState::Aligned { method, quality, doubt: Some(_), check } => AlignState::Aligned { method, quality, doubt: None, check }.label(),
+            AlignState::Aligned { method, quality, doubt: Some(_), check, wall } => AlignState::Aligned { method, quality, doubt: None, check, wall }.label(),
             other => other.label(),
         }
     }
@@ -172,10 +208,9 @@ impl AlignState {
     pub fn label(self) -> String {
         match self {
             AlignState::Reference => "Reference".into(),
-            AlignState::Aligned { method, doubt: Some(d), .. } => format!("Aligned · {} · {}", method.label().to_lowercase(), d.label()),
+            AlignState::Aligned { method, doubt: Some(d), wall, .. } => format!("Aligned · {} · {}", method.label().to_lowercase(), d.label_for(wall.is_some())),
             AlignState::Aligned { method, .. } => format!("Aligned · {}", method.label().to_lowercase()),
             AlignState::Unaligned => "Not aligned".into(),
-            AlignState::Locating => "Locating in the project…".into(),
         }
     }
 }
@@ -260,6 +295,20 @@ pub struct PassMeta {
     /// the map's frame). Saved with the pass as `pass-<id>/marker_map.json`, so the project
     /// keeps the map even when the library loses it.
     pub marker_map: Option<Arc<scancraft_markers::StoredMarkerMap>>,
+    /// The pass's tracker fuses by the Full-field HD + Marker rules
+    /// (`scancraft_slam::DenseMarkerFusion`): set for such passes when they are made, and saved
+    /// as the optional pass field `dense_marker_fusion`. A pass from before the rules has none and
+    /// is rebuilt (and continued) with the plain fusion it was captured with: rebuilt with the
+    /// rules, its keyframes (stored every few mm) would lose the surface fewer than three of them
+    /// saw ([`tracker_config`]).
+    pub dense_marker_fusion: bool,
+    /// The pass's marker detector runs the short laser-line-piece rules
+    /// (`scancraft_markers::MarkerTrackerConfig::cross_lines_dark`, Cross Lines + Dark): set for
+    /// such passes when they are made, saved as the optional pass field `marker_line_pieces` and
+    /// recorded per capture session in `capture.json`. A pass from before the rules has none
+    /// and keeps detecting (when continued, rebuilt or replayed) as it did, so its recorded poses
+    /// are reproduced. `SCANCRAFT_MARKER_LINE_PIECES=keep` makes a new pass start without them.
+    pub marker_line_pieces: bool,
 }
 
 impl PassMeta {
@@ -285,7 +334,6 @@ impl PassMeta {
     pub fn new(scan_config: ScanConfig, device: Option<DeviceInfo>, start: PassStart) -> Self {
         PassMeta {
             weight: default_weight(scan_config.light),
-            scan_config,
             device,
             transform: Transform::default(),
             alignment: AlignState::Unaligned,
@@ -298,12 +346,15 @@ impl PassMeta {
             object_set: false,
             track_basis: None,
             marker_map: None,
+            dense_marker_fusion: scancraft_pipeline::marker_depth_defaults(&scan_config, None).1.is_some(),
+            marker_line_pieces: scancraft_pipeline::marker_line_pieces_default(&scan_config),
+            scan_config,
         }
     }
 
     /// A pass read from the scan file `source` (unaligned, default merge weight).
     pub fn imported(source: String) -> Self {
-        PassMeta { raw_recording: None, origin: PassOrigin::File { source }, ..PassMeta::new(ScanConfig::default(), None, PassStart::Moved) }
+        PassMeta { raw_recording: None, origin: PassOrigin::File { source }, dense_marker_fusion: false, marker_line_pieces: false, ..PassMeta::new(ScanConfig::default(), None, PassStart::Moved) }
     }
 }
 
@@ -388,12 +439,32 @@ pub fn default_weight(light: LightSource) -> f32 {
 }
 
 /// The tracker settings of a pass captured with `scan_config` on `device`.
-pub fn tracker_config(scan_config: &ScanConfig, device: Option<&DeviceInfo>) -> TrackerConfig {
-    TrackerConfig {
+pub fn tracker_config(scan_config: &ScanConfig, device: Option<&DeviceInfo>, dense_marker_fusion: bool) -> TrackerConfig {
+    // Pose-led (laser-line) passes output only surface confirmed from spread-out scanner
+    // positions; a rebuilt tracker (an opened or replayed pass) must start with the same rule.
+    // Live passes set it at their first pose-led frame (`Tracker::register_pose_led`).
+    let pose_led = matches!(scan_config.light, LightSource::CrossLines | LightSource::SingleLine);
+    let mut config = TrackerConfig {
         fusion_voxel_mm: scan_config.accuracy.point_pitch_mm(),
         imu_to_sensor: device.and_then(|d| d.imu_to_sensor).map(Quat::from_array),
+        noise: NoiseConfig {
+            surface: SurfaceFilter {
+                min_view_spread_mm: if pose_led { POSE_LED_MIN_VIEW_SPREAD_MM } else { 0.0 },
+                ..SurfaceFilter::default()
+            },
+            ..NoiseConfig::default()
+        },
         ..TrackerConfig::default()
+    };
+    // Full-field HD placed by markers fuses by its own rules; the live pipeline hands them over
+    // at its first frame (`Tracker::use_dense_marker_fusion`), a rebuilt tracker starts with them
+    // when the pass was fused with them ([`PassMeta::dense_marker_fusion`]). A pass from before
+    // the rules keeps its plain fusion, also when it is continued (the pipeline leaves a tracker
+    // that has a model without the rules as it is).
+    if let Some(rules) = scancraft_pipeline::marker_depth_defaults(scan_config, device.map(|d| &d.active_transport)).1.filter(|_| dense_marker_fusion) {
+        rules.apply(&mut config);
     }
+    config
 }
 
 /// Name, place on disk and save state of the open project.
@@ -431,6 +502,18 @@ fn is_identity(t: &Transform) -> bool {
     t.translation.length_squared() < 1e-12 && t.rotation.angle_between(Quat::IDENTITY) < 1e-7
 }
 
+#[cfg(test)]
+thread_local! { pub static COLOUR_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// Reconstruct display colours from the calibrated views before placement.
+pub fn display_points(mut points: Vec<Point3D>, rgb: &[scancraft_color::RgbKeyframe], t: &Transform) -> Vec<Point3D> {
+    #[cfg(test)]
+    if !rgb.is_empty() { COLOUR_CALLS.with(|n| n.set(n.get() + 1)); }
+    // RGB camera poses are pass-local, even after the pass is aligned.
+    scancraft_color::colorize_points(&mut points, rgb, &Default::default());
+    place(points, t)
+}
+
 /// Points of a pass's own frame placed in the project frame.
 pub fn place(points: Vec<Point3D>, t: &Transform) -> Vec<Point3D> {
     if is_identity(t) {
@@ -451,7 +534,7 @@ pub fn place(points: Vec<Point3D>, t: &Transform) -> Vec<Point3D> {
 /// kept keyframes as views (for the visibility check).
 pub fn pass_cloud(tracker: &Tracker) -> PassCloud {
     let points = tracker.fused_surfels().iter().map(|s| (s.position, s.normal.normalize_or_zero())).collect();
-    let kept: Vec<&Keyframe> = tracker.keyframes().iter().filter(|k| !k.discarded).collect();
+    let kept: Vec<&Keyframe> = tracker.keyframes().iter().filter(|k| !k.discarded && k.is_keyframe()).collect();
     let stride = (kept.len() / 32).max(1);
     let views = kept
         .iter()
@@ -554,24 +637,6 @@ impl PassSource {
     }
 }
 
-/// The model of placed passes as a seed for a same-position pass: surface points and keyframe
-/// views, in the project frame.
-pub fn seed_from(passes: &[(Transform, &Tracker)]) -> (Vec<(Vec3, Vec3)>, Vec<SeedView>) {
-    let mut points = Vec::new();
-    let mut views = Vec::new();
-    for (t, tracker) in passes {
-        let m = t.to_mat4();
-        points.extend(tracker.fused_surfels().iter().map(|s| (m.transform_point3(s.position), t.rotation * s.normal)));
-        views.extend(seed_views(t, tracker));
-    }
-    (points, views)
-}
-
-/// A pass's kept keyframes as seed views in the project frame.
-pub fn seed_views(t: &Transform, tracker: &Tracker) -> Vec<SeedView> {
-    tracker.keyframes().iter().filter(|k| !k.discarded).map(|k| SeedView { pose: scancraft_align::compose(t, &k.pose), imu: k.imu(), centroid: k.centroid() }).collect()
-}
-
 // ---------------------------------------------------------------------- persistence
 
 /// One pass as saved or loaded.
@@ -622,6 +687,7 @@ fn to_record(k: &KeyframeData) -> KeyframeRecord {
         visibility_conflict: k.visibility_conflict,
         new_points: k.new_points as u64,
         discarded: k.discarded,
+        keyframe: k.keyframe,
         imu: k.imu.map(|q| q.to_array()),
         centroid: k.centroid.to_array(),
         points: k.points.clone(),
@@ -636,6 +702,7 @@ fn from_record(r: KeyframeRecord) -> KeyframeData {
         visibility_conflict: r.visibility_conflict,
         new_points: r.new_points as usize,
         discarded: r.discarded,
+        keyframe: r.keyframe,
         imu: r.imu.map(Quat::from_array),
         centroid: Vec3::from(r.centroid),
         points: r.points,
@@ -701,7 +768,7 @@ fn alignment_record(a: AlignState) -> AlignmentRecord {
             }
             r
         }
-        AlignState::Unaligned | AlignState::Locating => AlignmentRecord { status: "unaligned".into(), ..Default::default() },
+        AlignState::Unaligned => AlignmentRecord { status: "unaligned".into(), ..Default::default() },
     }
 }
 
@@ -801,8 +868,9 @@ fn write_rgb_keyframes(dir: &Path, id: u32, kfs: &[scancraft_color::RgbKeyframe]
     }
     std::fs::create_dir_all(&rgb_dir).map_err(|e| e.to_string())?;
     let mut entries = Vec::with_capacity(kfs.len());
-    for kf in kfs {
-        let jpeg_file = format!("kf-{:06}.jpg", kf.id);
+    // Recorder ids restart at zero on Continue. The manifest index is pass-wide.
+    for (index, kf) in kfs.iter().enumerate() {
+        let jpeg_file = format!("view-{index:06}.jpg");
         std::fs::write(rgb_dir.join(&jpeg_file), &*kf.jpeg).map_err(|e| e.to_string())?;
         entries.push(RgbKeyframeManifestEntry {
             id: kf.id,
@@ -818,7 +886,19 @@ fn write_rgb_keyframes(dir: &Path, id: u32, kfs: &[scancraft_color::RgbKeyframe]
         });
     }
     let json = serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join(rgb_manifest_rel(id)), json).map_err(|e| e.to_string())
+    std::fs::write(dir.join(rgb_manifest_rel(id)), json).map_err(|e| e.to_string())?;
+    // Only retire recorder-owned names after the replacement manifest exists.
+    let active: std::collections::HashSet<_> = entries.iter().map(|e| e.jpeg_file.as_str()).collect();
+    for file in std::fs::read_dir(&rgb_dir).map_err(|e| e.to_string())? {
+        let file = file.map_err(|e| e.to_string())?;
+        let name = file.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let number = name.strip_prefix("kf-").or_else(|| name.strip_prefix("view-")).and_then(|s| s.strip_suffix(".jpg"));
+        if number.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) && !active.contains(name) {
+            std::fs::remove_file(file.path()).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 fn read_rgb_keyframes(dir: &Path, manifest_rel: &str) -> Result<Vec<scancraft_color::RgbKeyframe>, String> {
@@ -827,7 +907,14 @@ fn read_rgb_keyframes(dir: &Path, manifest_rel: &str) -> Result<Vec<scancraft_co
     let json = std::fs::read_to_string(&manifest_path).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
     let entries: Vec<RgbKeyframeManifestEntry> = serde_json::from_str(&json).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
     let mut out = Vec::with_capacity(entries.len());
-    for e in entries {
+    // A previous writer reused filenames. Only the last pose can belong
+    // to the JPEG left on disk. Keep the geometry usable without ghost views.
+    let mut seen = std::collections::HashSet::new();
+    for e in entries.into_iter().rev() {
+        if !seen.insert(e.jpeg_file.clone()) {
+            log::warn!("Duplicate RGB file in a continued pass. Skipping an overwritten view.");
+            continue;
+        }
         // (Inside the pass's colour folder, as the manifest itself.)
         let jpeg_path = files::resolve(rgb_dir, &e.jpeg_file).map_err(|e| e.to_string())?;
         let jpeg = std::fs::read(&jpeg_path).map_err(|err| format!("{}: {err}", jpeg_path.display()))?;
@@ -844,6 +931,7 @@ fn read_rgb_keyframes(dir: &Path, manifest_rel: &str) -> Result<Vec<scancraft_co
             depth_frame_index: e.depth_frame_index,
         });
     }
+    out.reverse();
     Ok(out)
 }
 
@@ -955,6 +1043,17 @@ pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path
                 let mut other = object_set_fields(p.meta.object_set, p.edit.as_deref(), &whole_pass_basis(p.frames, p.keyframes.iter().filter(|k| !k.discarded).count(), p.surface.as_ref().map_or(0, |s| s.points.len())));
                 other.insert(PLACEMENT_DOUBT_FIELD.to_string(), placement_doubt_value(p.meta.alignment, &p.meta.transform));
                 other.insert(ALIGN_CHECK_FIELD.to_string(), align_check_value(p.meta.alignment, &p.meta.transform));
+                other.insert(THROUGH_WALL_FIELD.to_string(), through_wall_value(p.meta.alignment, &p.meta.transform));
+                if p.meta.dense_marker_fusion {
+                    other.insert(DENSE_MARKER_FUSION_FIELD.to_string(), serde_json::Value::Bool(true));
+                } else {
+                    other.remove(DENSE_MARKER_FUSION_FIELD);
+                }
+                if p.meta.marker_line_pieces {
+                    other.insert(MARKER_LINE_PIECES_FIELD.to_string(), serde_json::Value::Bool(true));
+                } else {
+                    other.remove(MARKER_LINE_PIECES_FIELD);
+                }
                 match p.meta.track_basis.and_then(track_basis_name) {
                     Some(name) => {
                         other.insert(TRACK_BASIS_FIELD.to_string(), serde_json::Value::String(name.into()));
@@ -1103,6 +1202,8 @@ pub fn load(path: &Path) -> Result<StoredProject, String> {
                 // surface) stays set while the pass has none: it cannot have been cleaned by a
                 // version that does not know the flag.
                 track_basis: record.other.get(TRACK_BASIS_FIELD).and_then(|v| v.as_str()).and_then(track_basis_from_name),
+                dense_marker_fusion: record.other.get(DENSE_MARKER_FUSION_FIELD).and_then(|v| v.as_bool()).unwrap_or(false),
+                marker_line_pieces: record.other.get(MARKER_LINE_PIECES_FIELD).and_then(|v| v.as_bool()).unwrap_or(false),
                 object_set: record.other.get(OBJECT_SET_FIELD).and_then(|v| v.as_bool()).unwrap_or(false)
                     && match edit.as_deref() {
                         Some(e) => record.other.get(OBJECT_SET_SURFACE_FIELD).and_then(|v| v.as_str()) == Some(surface_fingerprint(e).as_str()),
@@ -1186,6 +1287,21 @@ pub const OBJECT_SET_SURFACE_FIELD: &str = "object_set_surface";
 /// a project file carries a field the new record lacks over from the old file
 /// (`carry_unknown_fields`), which would bring back a doubt the user has since resolved.
 pub const PLACEMENT_DOUBT_FIELD: &str = "placement_doubt";
+
+/// The pass field that keeps the wall a pass was placed through ([`AlignState::wall`]):
+/// `{"thickness_mm", "spread_mm", "fraction", "reverse_fraction", "supporting", "tried", "pose":
+/// [...]}` or `null`. Written also as `null` (see [`PLACEMENT_DOUBT_FIELD`]); read only while the
+/// pass is still at the pose it was saved with.
+pub const THROUGH_WALL_FIELD: &str = "through_wall";
+
+/// The pass field that says the pass was fused by the Full-field HD + Marker rules
+/// ([`PassMeta::dense_marker_fusion`]): `true`. Optional; passes from before the rules have none.
+pub const DENSE_MARKER_FUSION_FIELD: &str = "dense_marker_fusion";
+
+/// Project file field of a pass whose marker detector runs the short laser-line-piece rules
+/// ([`PassMeta::marker_line_pieces`]): `true`. Optional; passes from before the rules have none and
+/// are rebuilt, continued and replayed without them.
+pub const MARKER_LINE_PIECES_FIELD: &str = "marker_line_pieces";
 
 /// The pass field that holds what the live mask's tracker model was made on
 /// ([`PassMeta::track_basis`]): `"scene"` or `"object"`. Optional; older files have none.
@@ -1307,6 +1423,8 @@ fn align_check_from(record: &PassRecord) -> Option<AlignCheck> {
         object_only: c.get("object_only")?.as_bool()?,
         // Not shown after Accept: the pass's own doubt line carries an ambiguity then.
         ambiguity: None,
+        // The pass's own `through_wall` field says it (read with the doubt).
+        through_wall: None,
     })
 }
 
@@ -1314,7 +1432,33 @@ fn align_check_from(record: &PassRecord) -> Option<AlignCheck> {
 fn placement_doubt_value(alignment: AlignState, pose: &Transform) -> serde_json::Value {
     let Some(d) = alignment.doubt() else { return serde_json::Value::Null };
     let (t, q) = (pose.translation, pose.rotation);
-    serde_json::json!({ "ratio": d.ratio, "alternative": d.alternative, "pose": [t.x, t.y, t.z, q.x, q.y, q.z, q.w] })
+    serde_json::json!({ "ratio": d.ratio, "alternative": d.alternative, "weak_wall": d.weak_wall, "pose": [t.x, t.y, t.z, q.x, q.y, q.z, q.w] })
+}
+
+/// The pass field for the wall `alignment` was found through, at `pose` ([`THROUGH_WALL_FIELD`]).
+fn through_wall_value(alignment: AlignState, pose: &Transform) -> serde_json::Value {
+    let Some(w) = alignment.wall() else { return serde_json::Value::Null };
+    let (t, q) = (pose.translation, pose.rotation);
+    serde_json::json!({
+        "thickness_mm": w.thickness_mm,
+        "spread_mm": w.spread_mm,
+        "fraction": w.fraction,
+        "reverse_fraction": w.reverse_fraction,
+        "supporting": w.supporting,
+        "tried": w.tried,
+        "pose": [t.x, t.y, t.z, q.x, q.y, q.z, q.w],
+    })
+}
+
+/// [`through_wall_value`] back.
+fn through_wall_from(record: &PassRecord) -> Option<scancraft_align::ThroughWall> {
+    let v = record.other.get(THROUGH_WALL_FIELD)?;
+    if !saved_at_the_pose(v, record) {
+        return None;
+    }
+    let f = |key: &str| v.get(key).and_then(|x| x.as_f64()).map(|x| x as f32);
+    let n = |key: &str| v.get(key).and_then(|x| x.as_u64()).map(|x| x as usize);
+    Some(scancraft_align::ThroughWall { thickness_mm: f("thickness_mm")?, spread_mm: f("spread_mm")?, fraction: f("fraction")?, reverse_fraction: f("reverse_fraction")?, supporting: n("supporting")?, tried: n("tried")? })
 }
 
 /// `state` with the doubt saved in `record`. An older version keeps the field as it is when it
@@ -1322,14 +1466,15 @@ fn placement_doubt_value(alignment: AlignState, pose: &Transform) -> serde_json:
 /// saved with; anything else (no field, `null`, a broken one) reads as a confident placement.
 fn with_doubt(state: AlignState, record: &PassRecord) -> AlignState {
     let AlignState::Aligned { method, quality, .. } = state else { return state };
+    let wall = through_wall_from(record);
     let doubt = record.other.get(PLACEMENT_DOUBT_FIELD).and_then(|v| {
         if !saved_at_the_pose(v, record) {
             return None;
         }
-        Some(PlacementDoubt { ratio: v.get("ratio").and_then(|r| r.as_f64()).map(|r| r as f32), alternative: v.get("alternative").and_then(|a| a.as_bool()).unwrap_or(false) })
+        Some(PlacementDoubt { ratio: v.get("ratio").and_then(|r| r.as_f64()).map(|r| r as f32), alternative: v.get("alternative").and_then(|a| a.as_bool()).unwrap_or(false), weak_wall: v.get("weak_wall").and_then(|a| a.as_bool()).unwrap_or(false) })
     });
     let check = align_check_from(record);
-    AlignState::Aligned { method, quality, doubt, check }
+    AlignState::Aligned { method, quality, doubt, check, wall }
 }
 
 /// The fingerprint of a cleaned surface's positions, as saved with `object_set`.
@@ -1390,7 +1535,7 @@ pub struct LoadedPass {
 /// Rebuilds a stored pass's tracker (the expensive part of opening a project). An imported pass
 /// gets an empty tracker and its fixed surface.
 pub fn rebuild(mut stored: StoredPass) -> LoadedPass {
-    let config = tracker_config(&stored.meta.scan_config, stored.meta.device.as_ref());
+    let config = tracker_config(&stored.meta.scan_config, stored.meta.device.as_ref(), stored.meta.dense_marker_fusion);
     let kfs = std::mem::take(&mut stored.keyframes).into_iter().map(Keyframe::from_data).collect();
     let tracker = Tracker::from_keyframes(config, kfs);
     let own = match (&stored.edit, &stored.surface) {
@@ -1398,8 +1543,10 @@ pub fn rebuild(mut stored: StoredPass) -> LoadedPass {
         (None, Some(surface)) => surface.points.clone(),
         (None, None) => tracker.fused_points(),
     };
-    let points = place(own, &stored.meta.transform);
-    let keyframes = tracker.keyframes().iter().map(KeyframeInfo::of).collect();
+    let points = display_points(own, &stored.rgb_keyframes, &stored.meta.transform);
+    // The browser's frame list shows keyframes; a pose-led pass also stores every fused frame
+    // (its points are needed for the rebuild) and those are not listed.
+    let keyframes = KeyframeInfo::list(&tracker);
     LoadedPass { stored, tracker, points, keyframes }
 }
 
@@ -1409,7 +1556,56 @@ mod tests {
     use scancraft_align::synthetic;
     use scancraft_core::PointCloud;
 
+    #[test]
+    fn a_full_field_marker_pass_tracker_starts_with_the_dense_marker_rules_and_others_do_not() {
+        use scancraft_driver::TrackingMode;
+        for tracking in [TrackingMode::Marker, TrackingMode::GlobalMarker] {
+            let config = ScanConfig { light: LightSource::FullFieldHd, tracking, ..ScanConfig::default() };
+            let t = tracker_config(&config, None, true);
+            assert_eq!(t.dense_marker, Some(scancraft_slam::DenseMarkerFusion::default()), "{tracking:?}");
+            assert_eq!(t.noise.surface.min_observations, scancraft_slam::DenseMarkerFusion::default().min_observations);
+            assert_eq!(t.noise.carve_margin_mm, scancraft_slam::DenseMarkerFusion::default().carve_margin_mm);
+        }
+        // A pass fused before the rules (no flag) is rebuilt, and so continued, with its plain fusion.
+        let ff_marker = ScanConfig { light: LightSource::FullFieldHd, tracking: TrackingMode::Marker, ..ScanConfig::default() };
+        let old = tracker_config(&ff_marker, None, false);
+        assert_eq!(old.dense_marker, None);
+        assert_eq!(old.noise.surface.min_observations, 0);
+        assert!(PassMeta::new(ff_marker.clone(), None, PassStart::Moved).dense_marker_fusion, "a new pass is fused with the rules");
+        assert!(!PassMeta::new(ScanConfig { tracking: TrackingMode::Feature, ..ff_marker }, None, PassStart::Moved).dense_marker_fusion);
+        // Feature tracking (ICP) and laser lines (pose-led) keep their fusion exactly.
+        for (light, tracking) in [
+            (LightSource::FullFieldHd, TrackingMode::Feature),
+            (LightSource::CrossLines, TrackingMode::Marker),
+            (LightSource::SingleLine, TrackingMode::Marker),
+            (LightSource::VcselRapid, TrackingMode::Feature),
+        ] {
+            let config = ScanConfig { light, tracking, ..ScanConfig::default() };
+            let t = tracker_config(&config, None, true);
+            assert_eq!(t.dense_marker, None, "{light:?} + {tracking:?}");
+            assert_eq!(t.noise.carve_margin_mm, NoiseConfig::default().carve_margin_mm);
+            assert_eq!(t.noise.surface.merge_along_normal_mm, 0.0);
+            assert_eq!(t.noise.surface.min_observations, 0);
+        }
+    }
+
     /// A tracker fed with synthetic views of the test object.
+    #[test]
+    fn a_laser_pass_tracker_starts_with_the_pose_spread_output_rule() {
+        for light in [LightSource::CrossLines, LightSource::SingleLine] {
+            let config = ScanConfig { light, ..ScanConfig::default() };
+            assert_eq!(
+                tracker_config(&config, None, true).noise.surface.min_view_spread_mm,
+                POSE_LED_MIN_VIEW_SPREAD_MM,
+                "{light:?} is pose-led"
+            );
+        }
+        for light in [LightSource::FullFieldHd, LightSource::VcselRapid, LightSource::HybridHd] {
+            let config = ScanConfig { light, ..ScanConfig::default() };
+            assert_eq!(tracker_config(&config, None, true).noise.surface.min_view_spread_mm, 0.0, "{light:?} is dense depth");
+        }
+    }
+
     fn tracker_for(views: &[Transform]) -> Tracker {
         let obj = synthetic::object(1.0);
         let mut rng = scancraft_align::cloud::Rng::new(1);
@@ -1474,30 +1670,6 @@ mod tests {
         let expected = place(tracker.fused_points(), &aligned.transform);
         assert!((Vec3::from(rebuilt.points[0].position) - Vec3::from(expected[0].position)).length() < 1e-3);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn seed_lets_a_same_position_pass_register_into_the_project_frame() {
-        let views = synthetic::ring(Vec3::ZERO, 0.6, 0.0, 0.6, 13, 260.0);
-        let earlier = tracker_for(&views);
-        // The earlier pass sits in the project frame at some transform.
-        let t = scancraft_align::rigid(Quat::from_rotation_z(0.4), Vec3::new(25.0, -10.0, 5.0));
-        let (points, seeds) = seed_from(&[(t, &earlier)]);
-        let mut next = Tracker::new();
-        assert!(next.seed_model(&points, &seeds));
-        let obj = synthetic::object(1.0);
-        let mut rng = scancraft_align::cloud::Rng::new(9);
-        let view = views[5];
-        let seen = synthetic::observe(&obj, &view, 0.1, &mut rng);
-        let cloud = PointCloud::from_points(seen.iter().map(|(p, n)| Point3D::new(p.to_array()).with_normal(n.to_array())).collect());
-        let status = next.register_frame(&cloud);
-        assert_eq!(next.seed_state(), scancraft_slam::SeedState::Registered);
-        // The earlier tracker's world is its first view's sensor frame; the project frame is
-        // that world moved by `t`.
-        let truth = scancraft_align::compose(&t, &scancraft_align::compose(&views[0].inverse(), &view));
-        let err = (status.current_pose.translation - truth.translation).length();
-        // The earlier pass itself tracked to ~0.5 mm (scanner pose, 260 mm from the object).
-        assert!(err < 2.0, "pose error {err:.3} mm");
     }
 
     /// A small coloured patch with normals, as an imported scan.
@@ -1607,16 +1779,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The wall a pass was found through, and the doubt of a weak match, are saved with the pass
+    /// and count only while it is at the pose they were saved with.
+    #[test]
+    fn a_through_wall_placement_round_trips_and_only_counts_at_the_pose_it_was_saved_with() {
+        let dir = std::env::temp_dir().join(format!("scancraft-app-wall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut reference = PassMeta::imported("a.ply".into());
+        reference.alignment = AlignState::Reference;
+        let wall = scancraft_align::ThroughWall { thickness_mm: 3.7, spread_mm: 0.12, fraction: 0.97, reverse_fraction: 0.93, supporting: 2, tried: 3 };
+        let weak = PlacementDoubt { ratio: None, alternative: false, weak_wall: true };
+        let mut through = PassMeta::imported("b.ply".into());
+        through.transform = Transform { rotation: Quat::from_rotation_x(3.0), translation: Vec3::new(10.0, 20.0, -5.0), scale: Vec3::ONE };
+        through.alignment = AlignState::Aligned { method: AlignMethod::Auto, quality: None, doubt: Some(weak), check: None, wall: Some(wall) };
+        let s = surface();
+        let pass = |id: u32, meta: PassMeta| StoredPass { id, name: format!("p{id}"), frames: 0, visible: true, meta, keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() };
+        let project = StoredProject {
+            name: "Wall".into(),
+            reference: Some(1),
+            next_pass_id: 3,
+            passes: vec![pass(1, reference), pass(2, through)],
+            merged: None,
+            merged_table_cut: None,
+            cleaned: None,
+            mesh: None,
+            settings: serde_json::json!({}),
+            notes: String::new(),
+        };
+        save(&dir, &project).unwrap();
+        let loaded = load(&dir).unwrap();
+        let state = loaded.passes[1].meta.alignment;
+        assert_eq!(state.wall(), Some(wall), "{state:?}");
+        assert_eq!(state.doubt(), Some(weak), "{state:?}");
+        assert_eq!(state.doubt().map(|d| d.headline()), Some("Weak match through a wall · not a confident result".to_string()));
+        // Moved since (an older version re-aligned the pass): neither counts.
+        let file = files::locate(&dir).unwrap().file;
+        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        json["passes"][1]["transform"]["translation"][0] = serde_json::json!(55.0);
+        std::fs::write(&file, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+        let moved = load(&dir).unwrap().passes[1].meta.alignment;
+        assert_eq!((moved.wall(), moved.doubt()), (None, None), "{moved:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_placement_doubt_round_trips_and_only_counts_at_the_pose_it_was_saved_with() {
         let dir = std::env::temp_dir().join(format!("scancraft-app-doubt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut reference = PassMeta::imported("a.ply".into());
         reference.alignment = AlignState::Reference;
-        let doubt = PlacementDoubt { ratio: Some(0.84), alternative: true };
+        let doubt = PlacementDoubt { ratio: Some(0.84), alternative: true, weak_wall: false };
         let mut guess = PassMeta::imported("b.ply".into());
         guess.transform = Transform { rotation: Quat::from_rotation_z(2.0), translation: Vec3::new(12.5, -30.25, 4.0), scale: Vec3::ONE };
-        guess.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: None, doubt: Some(doubt), check: None };
+        guess.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: None, doubt: Some(doubt), check: None, wall: None };
         let mut sure = PassMeta::imported("c.ply".into());
         sure.alignment = AlignState::aligned(AlignMethod::Auto, None);
         let s = surface();
@@ -1673,6 +1888,93 @@ mod tests {
         assert!(json["passes"][1][PLACEMENT_DOUBT_FIELD].is_null(), "{}", json["passes"][1]);
         assert_eq!(load(&dir).unwrap().passes[1].meta.alignment.doubt(), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_dense_marker_fusion_flag_is_saved_and_old_files_have_none() {
+        let dir = std::env::temp_dir().join(format!("scancraft-app-dense-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = surface();
+        let pass = |id: u32, flag: bool| {
+            let mut meta = PassMeta::imported(format!("{id}.ply"));
+            meta.dense_marker_fusion = flag;
+            StoredPass { id, name: format!("p{id}"), frames: 0, visible: true, meta, keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() }
+        };
+        let project = StoredProject {
+            name: "Dense".into(),
+            reference: Some(1),
+            next_pass_id: 3,
+            passes: vec![pass(1, true), pass(2, false)],
+            merged: None,
+            merged_table_cut: None,
+            cleaned: None,
+            mesh: None,
+            settings: serde_json::json!({}),
+            notes: String::new(),
+        };
+        save(&dir, &project).unwrap();
+        let flags: Vec<_> = load(&dir).unwrap().passes.iter().map(|p| p.meta.dense_marker_fusion).collect();
+        assert_eq!(flags, vec![true, false]);
+        let file = files::locate(&dir).unwrap().file;
+        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(json["passes"][1].get(DENSE_MARKER_FUSION_FIELD).is_none(), "written only when set");
+        for p in json["passes"].as_array_mut().unwrap() {
+            p.as_object_mut().unwrap().remove(DENSE_MARKER_FUSION_FIELD);
+        }
+        std::fs::write(&file, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+        assert!(load(&dir).unwrap().passes.iter().all(|p| !p.meta.dense_marker_fusion), "an older file: plain fusion");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_marker_line_pieces_flag_is_saved_and_old_files_have_none() {
+        let dir = std::env::temp_dir().join(format!("scancraft-app-line-pieces-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = surface();
+        let pass = |id: u32, flag: bool| {
+            let mut meta = PassMeta::imported(format!("{id}.ply"));
+            meta.marker_line_pieces = flag;
+            StoredPass { id, name: format!("p{id}"), frames: 0, visible: true, meta, keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() }
+        };
+        let project = StoredProject {
+            name: "LinePieces".into(),
+            reference: Some(1),
+            next_pass_id: 3,
+            passes: vec![pass(1, true), pass(2, false)],
+            merged: None,
+            merged_table_cut: None,
+            cleaned: None,
+            mesh: None,
+            settings: serde_json::json!({}),
+            notes: String::new(),
+        };
+        save(&dir, &project).unwrap();
+        let flags: Vec<_> = load(&dir).unwrap().passes.iter().map(|p| p.meta.marker_line_pieces).collect();
+        assert_eq!(flags, vec![true, false]);
+        let file = files::locate(&dir).unwrap().file;
+        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(json["passes"][1].get(MARKER_LINE_PIECES_FIELD).is_none(), "written only when set");
+        for p in json["passes"].as_array_mut().unwrap() {
+            p.as_object_mut().unwrap().remove(MARKER_LINE_PIECES_FIELD);
+        }
+        std::fs::write(&file, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+        assert!(load(&dir).unwrap().passes.iter().all(|p| !p.meta.marker_line_pieces), "an older file: the old detector");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_pass_has_the_line_piece_rules_off_by_default() {
+        use scancraft_driver::{LightSource, ObjectType, ScanConfig, TrackingMode};
+        // Without SCANCRAFT_MARKER_LINE_PIECES in the environment of the test run: off by default
+        // since 2026-12-17 (they lost stickers crossed by a laser line on a recorded top pass).
+        if scancraft_markers::line_pieces_env() != scancraft_markers::LinePiecesEnv::Unset {
+            return;
+        }
+        let cfg = |light, object| ScanConfig { light, object, tracking: TrackingMode::Marker, ..ScanConfig::default() };
+        for (light, object) in [(LightSource::CrossLines, ObjectType::Dark), (LightSource::CrossLines, ObjectType::General), (LightSource::CrossLines, ObjectType::Outdoor), (LightSource::SingleLine, ObjectType::Dark), (LightSource::ParallelLines, ObjectType::Dark), (LightSource::FullFieldHd, ObjectType::Dark)] {
+            assert!(!PassMeta::new(cfg(light, object), None, PassStart::Moved).marker_line_pieces, "{light:?} {object:?}");
+        }
+        assert!(!PassMeta::imported("x.ply".into()).marker_line_pieces);
     }
 
     #[test]
@@ -1967,6 +2269,14 @@ mod tests {
         };
         save(&dir, &project).unwrap();
         assert!(dir.join(rgb_manifest_rel(1)).is_file());
+        let rgb = dir.join(rgb_dir_rel(1));
+        for file in ["kf-000003.jpg", "view-000002.jpg", "reference.jpg"] {
+            std::fs::write(rgb.join(file), b"unused").unwrap();
+        }
+        save(&dir, &project).unwrap();
+        assert!(!rgb.join("kf-000003.jpg").exists());
+        assert!(!rgb.join("view-000002.jpg").exists());
+        assert!(rgb.join("reference.jpg").exists());
         let loaded = load(&dir).unwrap();
         assert_eq!(loaded.passes[0].rgb_keyframes.len(), 1);
         let back = &loaded.passes[0].rgb_keyframes[0];

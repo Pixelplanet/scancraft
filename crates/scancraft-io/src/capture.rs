@@ -168,6 +168,13 @@ pub struct FrameCounts {
     pub received: u64,
     /// Frames skipped because a newer one was waiting (the app always works on the newest).
     pub skipped_for_newer: u64,
+    /// Frames the driver could not hand to the app because its queue was full (lost).
+    pub device_unsent: u64,
+    /// Decoded frames replaced in the driver's newest-frame slot before they were taken (lost).
+    pub latest_replaced: u64,
+    /// Received packets replaced before the driver decoded them (POP 4 over Wi-Fi; lost, but in
+    /// the raw recording).
+    pub packet_replaced: u64,
     /// Frames received while paused (shown, not tracked).
     pub paused: u64,
     /// Frames held back from fusion by the live AI mask (no object locked, object lost, ...).
@@ -294,6 +301,23 @@ pub struct CaptureSegment {
     /// or null for none)`, so a replay pairs them as the live run did ([`ColorPairing`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub track_only_color: Vec<(u64, Option<u64>)>,
+    /// Live AI masking that the scan's own frames turned off for the rest of the session (no
+    /// colour or depth image arrived from its start): the device frame index from which every
+    /// frame was processed unmasked. Held frames before it have gate records; later ones none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_mask_off_from: Option<u64>,
+    /// The session first located the scanner in the model it continues (Continue Pass) or in
+    /// the placed passes (Same Position) and fused nothing before: its rows say `locating` until
+    /// then, and `located_frame` is the device frame of the lock (`None`: it never located, so
+    /// the session added nothing).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub locating: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub located_frame: Option<u64>,
+    /// The marker map the session's marker tracker was seeded with to locate against, in the
+    /// tracker's frame: x, y, z and diameter, mm. A replay seeds its marker tracker the same.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub seed_markers: Vec<[f32; 4]>,
     #[serde(flatten)]
     pub other: serde_json::Map<String, serde_json::Value>,
 }
@@ -348,6 +372,9 @@ impl CaptureRecord {
             let f = &c.frames;
             t.received += f.received;
             t.skipped_for_newer += f.skipped_for_newer;
+            t.device_unsent += f.device_unsent;
+            t.latest_replaced += f.latest_replaced;
+            t.packet_replaced += f.packet_replaced;
             t.paused += f.paused;
             t.ai_held += f.ai_held;
             t.processed += f.processed;
@@ -428,7 +455,9 @@ pub struct TrackRow {
     pub device_ms: u64,
     /// When the app received it, ms since the session started.
     pub host_ms: u64,
-    /// "tracking", "slow", "lost", "idle", or "no_geometry" (nothing usable: no pose).
+    /// "tracking", "slow", "lost", "idle", "locating" (lost while the session still looks for
+    /// its place in the model, [`CaptureSegment::locating`]) or "no_geometry" (nothing usable: no
+    /// pose).
     pub state: String,
     pub relocalized: bool,
     pub inliers: u64,

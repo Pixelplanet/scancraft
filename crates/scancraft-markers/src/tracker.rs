@@ -4,6 +4,7 @@
 use crate::constellation::{compose, drop_worst_pair, register_global, register_near, register_near_min, rotation_delta, scale_step, MatchConfig, RigidMatch};
 use crate::detect::{detect_markers, DetectorConfig};
 use crate::map::{MarkerMap, SharedMarkerMap};
+use crate::split::{CarrierRegion, Label, SceneSplit, SplitReport, Zone};
 use crate::stereo::{match_stereo, offset_from_samples, right_cx_offset_samples, Marker3D, StereoConfig, StereoGeometry};
 use glam::Vec3;
 use scancraft_core::{SensorFrame, Transform};
@@ -113,6 +114,30 @@ pub struct MarkerTrackerConfig {
     /// [`DetectorConfig::smooth_px`] for raw pairs (0 here; 2 in [`MarkerTrackerConfig::single_line`]).
     #[serde(default)]
     pub raw_smooth_px: usize,
+    /// [`DetectorConfig::reject_line_pieces`] for raw laser pairs. Off unless a preset turns it
+    /// on ([`MarkerTrackerConfig::cross_lines_dark`]): the rules were diagnosed on Cross Lines +
+    /// Dark only. All the `raw_*` line-piece fields below are off (0) by default and the detector
+    /// then behaves exactly as before them.
+    #[serde(default)]
+    pub raw_reject_line_pieces: bool,
+    /// [`DetectorConfig::on_line_peak_margin`] for raw laser pairs.
+    #[serde(default)]
+    pub raw_on_line_peak_margin: f32,
+    /// [`DetectorConfig::line_peak_margin`] for raw laser pairs.
+    #[serde(default)]
+    pub raw_line_peak_margin: f32,
+    /// [`DetectorConfig::line_peak_ceiling`] for raw laser pairs.
+    #[serde(default)]
+    pub raw_line_peak_ceiling: f32,
+    /// [`DetectorConfig::round_keep_ratio`] for raw laser pairs.
+    #[serde(default)]
+    pub raw_round_keep_ratio: f32,
+    /// [`DetectorConfig::round_keep_min_roundness`] for raw laser pairs.
+    #[serde(default = "default_raw_round_keep_min_roundness")]
+    pub raw_round_keep_min_roundness: f32,
+    /// [`DetectorConfig::round_keep_ring_level`] for raw laser pairs.
+    #[serde(default = "default_raw_round_keep_ring_level")]
+    pub raw_round_keep_ring_level: f32,
 }
 
 fn default_raw_line_suppress_px() -> usize {
@@ -178,6 +203,10 @@ fn default_new_marker_gap_frames() -> u64 {
 /// Default of [`MarkerTrackerConfig::new_marker_sightings`].
 pub const NEW_MARKER_SIGHTINGS: u32 = 5;
 
+/// Observations a seeded marker counts as ([`MarkerTracker::seed_map`]): the weight cap of
+/// `MarkerMap::observe`, so the markers the pass already had move only slowly.
+pub const SEED_OBSERVATIONS: u32 = 50;
+
 impl MarkerTrackerConfig {
     /// Single Line + Marker: the IR fill LED must stay at 38 (the line goes dark above), so the
     /// markers are dim, and the right camera sees oblique ones at about half the left brightness
@@ -189,8 +218,121 @@ impl MarkerTrackerConfig {
     /// (was: 2 markers in 3D, Idle). Not for Cross Lines: there the same limits let in false
     /// markers and wrong poses.
     pub fn single_line() -> Self {
-        Self { raw_min_contrast: 10.0, raw_smooth_px: 2, fixed_max_rms_mm: 0.3, ..Self::default() }
+        Self {
+            raw_min_contrast: 10.0,
+            raw_smooth_px: 2,
+            fixed_max_rms_mm: 0.3,
+            ..Self::default()
+        }
     }
+
+    /// Cross Lines + Marker, Dark preset (gain 3, 1900 µs laser / 1000 µs camera exposure,
+    /// fill LED >= 120): retro-reflective stickers measure 162–255 grey while widened laser-line
+    /// pieces on steps, glue lumps and curved relief measure 56–111 (`docs/open-issues.md` §3.6).
+    /// The rules (all of them are `raw_*` fields with the values below):
+    /// - a candidate must sit 50 grey above the image's laser line level, capped at 150 so a
+    ///   bright image never asks more than the dimmest real sticker (162) minus 12 (rule B);
+    /// - a candidate with a line arm must be 45 grey above the arm (rule A; 162 on a 111 line);
+    /// - a round candidate with a dark ring all round that is 1.3x the local line level is kept
+    ///   whatever the rules above say, so a small or dim sticker (peak 120–160) over lines of
+    ///   85–100 is not lost to the absolute ceiling.
+    ///
+    /// The numbers come from the diagnosed recordings' summary (false pieces 56–111, stickers
+    /// 162–255), not from line levels measured on each recording: the owner tunes them with
+    /// `marker_line_pieces_replay` on the private recordings.
+    pub fn cross_lines_dark() -> Self {
+        Self {
+            raw_reject_line_pieces: true,
+            raw_on_line_peak_margin: 45.0,
+            raw_line_peak_margin: 50.0,
+            raw_line_peak_ceiling: 150.0,
+            raw_round_keep_ratio: 1.3,
+            ..Self::default()
+        }
+    }
+
+    /// The detector settings this configuration gives an image `width` px wide (`raw`: a raw
+    /// laser pair, which gets the `raw_*` limits). The tracker's own detection and the replay
+    /// tools (`marker_line_pieces_replay`) use this one function.
+    pub fn detector_for(&self, width: u32, raw: bool) -> DetectorConfig {
+        // The detector's size limits are for the 640-wide images; scale them with the image.
+        let scale = (width as f32 / 640.0).max(1.0);
+        let mut detector = if scale > 1.0 {
+            let mut d = self.detector.clone();
+            d.min_area = (d.min_area as f32 * scale * scale) as usize;
+            d.max_area = (d.max_area as f32 * scale * scale) as usize;
+            d.background_radius = (d.background_radius as f32 * scale) as usize;
+            d
+        } else {
+            self.detector.clone()
+        };
+        if raw {
+            if detector.suppress_lines_px == 0 {
+                detector.suppress_lines_px = self.raw_line_suppress_px;
+            }
+            detector.min_peak = detector.min_peak.min(self.raw_min_peak);
+            detector.min_contrast = detector.min_contrast.min(self.raw_min_contrast);
+            detector.max_elongation = detector.max_elongation.max(self.raw_max_elongation);
+            detector.max_bright_ring = detector.max_bright_ring.max(self.raw_max_bright_ring);
+            detector.smooth_px = detector.smooth_px.max(self.raw_smooth_px);
+            detector.reject_line_pieces |= self.raw_reject_line_pieces;
+            if detector.on_line_peak_margin == 0.0 {
+                detector.on_line_peak_margin = self.raw_on_line_peak_margin;
+            }
+            if detector.line_peak_margin == 0.0 {
+                detector.line_peak_margin = self.raw_line_peak_margin;
+            }
+            if detector.line_peak_ceiling == 0.0 {
+                detector.line_peak_ceiling = self.raw_line_peak_ceiling;
+            }
+            if detector.round_keep_ratio == 0.0 && self.raw_round_keep_ratio > 0.0 {
+                detector.round_keep_ratio = self.raw_round_keep_ratio;
+                detector.round_keep_min_roundness = self.raw_round_keep_min_roundness;
+                detector.round_keep_ring_level = self.raw_round_keep_ring_level;
+            }
+        }
+        detector
+    }
+
+    /// This configuration with the line-piece rules off (what passes captured before them, and
+    /// every preset but Cross Lines + Dark, run with).
+    pub fn without_line_pieces(self) -> Self {
+        Self {
+            raw_reject_line_pieces: false,
+            raw_on_line_peak_margin: 0.0,
+            raw_line_peak_margin: 0.0,
+            raw_line_peak_ceiling: 0.0,
+            raw_round_keep_ratio: 0.0,
+            ..self
+        }
+    }
+
+    /// Whether any line-piece rule is on.
+    pub fn line_pieces_on(&self) -> bool {
+        self.raw_reject_line_pieces || self.raw_line_peak_margin > 0.0 || self.raw_round_keep_ratio > 0.0
+    }
+
+    /// The line-piece parameters as the capture record keeps them (`capture.json`).
+    pub fn line_pieces_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "enabled": self.line_pieces_on(),
+            "reject_line_pieces": self.raw_reject_line_pieces,
+            "on_line_peak_margin": self.raw_on_line_peak_margin,
+            "line_peak_margin": self.raw_line_peak_margin,
+            "line_peak_ceiling": self.raw_line_peak_ceiling,
+            "round_keep_ratio": self.raw_round_keep_ratio,
+            "round_keep_min_roundness": self.raw_round_keep_min_roundness,
+            "round_keep_ring_level": self.raw_round_keep_ring_level,
+        })
+    }
+}
+
+fn default_raw_round_keep_min_roundness() -> f32 {
+    0.7
+}
+
+fn default_raw_round_keep_ring_level() -> f32 {
+    0.4
 }
 
 fn default_raw_max_bright_ring() -> f32 {
@@ -227,6 +369,13 @@ impl Default for MarkerTrackerConfig {
             raw_max_depth_mm: default_raw_max_depth_mm(),
             raw_max_diameter_mm: default_raw_max_diameter_mm(),
             raw_smooth_px: 0,
+            raw_reject_line_pieces: false,
+            raw_on_line_peak_margin: 0.0,
+            raw_line_peak_margin: 0.0,
+            raw_line_peak_ceiling: 0.0,
+            raw_round_keep_ratio: 0.0,
+            raw_round_keep_min_roundness: default_raw_round_keep_min_roundness(),
+            raw_round_keep_ring_level: default_raw_round_keep_ring_level(),
         }
     }
 }
@@ -266,6 +415,12 @@ pub struct FrameReport {
     /// repeats the IR planes on every other packet while the depth is new); no hint is given
     /// because the markers belong to an earlier instant than the depth.
     pub stale_ir: bool,
+    /// Turntable passes ([`MarkerTracker::enable_turntable_split`]): the static table's markers
+    /// and the turntable's in this frame.
+    pub split: Option<SplitReport>,
+    /// Handheld passes: in several recent frames the markers moved as two rigid groups (a
+    /// turntable turning while Motion is Handheld): the app suggests Motion: Turntable.
+    pub two_sets: bool,
 }
 
 /// One dot detected in the left IR image, and what became of it in this frame.
@@ -280,6 +435,9 @@ pub struct DotState {
     pub triangulated: bool,
     /// An inlier of the pose this frame handed to the tracker.
     pub tracking: bool,
+    /// A marker of the static scene (on the table under a turntable): recognised, kept out of
+    /// the object's pose and map.
+    pub fixed: bool,
 }
 
 /// The markers of the last frame as the user should see them: every dot of the left IR image,
@@ -343,6 +501,11 @@ pub struct MarkerTracker {
     unverified: Option<(Vec<u32>, u32)>,
     /// Markers seen but not yet in the map (`MarkerTrackerConfig::new_marker_sightings`).
     newcomers: Vec<Newcomer>,
+    /// The map was seeded with markers captured earlier in the same set-up (Continue Pass, a
+    /// Same Position pass; [`MarkerTracker::seed_map`]): until the first pose on the track the
+    /// scanner is located against it ([`MarkerTracker::located`]), never assumed to be where the
+    /// slam tracker's last pose says.
+    seeded: bool,
     observations: SharedObservations,
     last_markers: Vec<Marker3D>,
     last_ir_fingerprint: Option<u64>,
@@ -350,6 +513,66 @@ pub struct MarkerTracker {
     state: MarkerFrameState,
     /// For each marker of `last_markers`, its dot in `state.dots`.
     marker_dots: Vec<Option<usize>>,
+    /// Turntable passes: the static table's markers ([`SceneSplit`]).
+    split: Option<SceneSplit>,
+    /// One bit per recent frame that showed a second rigid marker group (`FrameReport::two_sets`).
+    two_set_bits: u32,
+    /// Last weak secondary fit, identified by stable map ids and the relative rotation
+    /// between the two fits. A brief occlusion need not erase a slow turn.
+    weak_turn: Option<WeakTurn>,
+    /// Turntable passes: frames the first map waited for enough markers in the zones it may take.
+    first_frame_waits: u32,
+}
+
+/// Angular travel between independent fits of the same weak marker group.
+const WEAK_TURN_DEG: f32 = 1.0;
+
+#[derive(Clone, Debug)]
+struct WeakTurn {
+    frame: u64,
+    ids: Vec<u32>,
+    first: Vec3,
+    last: Vec3,
+    samples: u32,
+}
+
+// The two poses share their original map frame. For a real turn the relative
+// rotations have a common axis, even as the sensor moves. Allow sub-degree noise
+// and short gaps, but restart on a different group, reversal or implausible jump.
+fn weak_fit(history: &mut Option<WeakTurn>, frame: u64, ids: Vec<u32>, relative: glam::Quat) -> bool {
+    let v = relative.to_scaled_axis() * (180.0 / std::f32::consts::PI);
+    if let Some(h) = history {
+        let gap = frame.saturating_sub(h.frame);
+        let axis = h.first.normalize_or_zero();
+        let same = ids.iter().filter(|id| h.ids.contains(id)).count() >= 3;
+        let aligned = axis.dot(v) > 0. && axis.cross(v).length() <= 0.8 + v.length() * 0.12;
+        if same && (1..=30).contains(&gap) && aligned && v.distance(h.last) <= 3. * gap as f32 + 0.8
+            && axis.dot(v - h.last) >= -0.5 {
+            h.frame = frame;
+            h.ids = ids;
+            h.last = v;
+            h.samples += 1;
+            return h.samples >= 3 && axis.dot(v - h.first) >= WEAK_TURN_DEG;
+        }
+    }
+    *history = Some(WeakTurn { frame, ids, first: v, last: v, samples: 1 });
+    false
+}
+
+/// Frames the first map of a turntable pass waits for `fixed_min_inliers` markers on the
+/// turntable (or its rim) before it takes every marker not known to be the table's.
+pub const FIRST_FRAME_WAIT: u32 = crate::split::REGION_WAIT_FRAMES;
+
+/// Whether the two-set check ([`second_set`]) runs this frame: every frame of a turntable pass
+/// that builds its map (its result moves markers between the maps); every fourth frame of a
+/// handheld pass (a hint only). Never in a turntable pass on a stored map (Global Marker step 2):
+/// nothing there uses the result, and the search costs a global registration.
+fn two_set_check_due(splits: bool, mode: MapMode, frames_seen: u64) -> bool {
+    if splits {
+        mode == MapMode::Build
+    } else {
+        frames_seen.is_multiple_of(4)
+    }
 }
 
 /// A marker seen in frames that grow the map but not yet added to it: mean world position and
@@ -373,13 +596,168 @@ struct Newcomer {
 /// it lands somewhere else in the world.
 const NEWCOMER_MIN_SHIFT_MM: f32 = 1.0;
 
-fn ir_fingerprint(ir: &scancraft_core::IrImages) -> u64 {
-    let mut h = 0xcbf29ce484222325u64;
-    for &v in ir.left.data.iter().step_by(3).chain(ir.right.iter().flat_map(|r| r.data.iter().step_by(3))) {
-        h ^= v as u64;
-        h = h.wrapping_mul(0x100000001b3);
+/// A fingerprint of an IR pair, to tell a repeated pair from a new one: every third byte of both
+/// images, hashed in eight independent lanes (one dependent multiply per byte, as a single FNV
+/// chain, took ~1 ms on a 1280x1024 pair, twice per frame; the lanes run at the multiplier's
+/// throughput instead of its latency). Only compared with other fingerprints of the same run.
+pub fn ir_fingerprint(ir: &scancraft_core::IrImages) -> u64 {
+    const PRIME: u64 = 0x100000001b3;
+    const LANES: usize = 8;
+    let mut lanes = [0xcbf29ce484222325u64; LANES];
+    let mut tail = 0u64;
+    for data in std::iter::once(&ir.left.data).chain(ir.right.iter().map(|r| &r.data)) {
+        // 24 bytes per step: bytes 0, 3, 6, ... 21 go to lanes 0..8.
+        let mut blocks = data.chunks_exact(3 * LANES);
+        for block in &mut blocks {
+            for (i, lane) in lanes.iter_mut().enumerate() {
+                *lane = (*lane ^ block[3 * i] as u64).wrapping_mul(PRIME);
+            }
+        }
+        for &v in blocks.remainder().iter().step_by(3) {
+            tail = (tail ^ v as u64).wrapping_mul(PRIME);
+        }
+        // The two images stay distinguishable from each other (swapping them changes the hash).
+        tail = (tail ^ 0x9e3779b97f4a7c15).wrapping_mul(PRIME);
+    }
+    let mut h = tail;
+    for lane in lanes {
+        h = (h ^ lane).wrapping_mul(PRIME);
+        h ^= h >> 29;
     }
     h
+}
+
+/// What marker detection found in one frame, before the tracker's pose logic sees it.
+#[derive(Debug, Clone)]
+pub struct FrameDetection {
+    /// Markers triangulated in this frame (sensor frame).
+    pub markers: Vec<Marker3D>,
+    /// Dots found in the left image as delivered (raw coordinates for raw pairs).
+    pub dots: Vec<DotState>,
+    /// For each marker in `markers`, its dot in `dots`.
+    pub marker_dots: Vec<Option<usize>>,
+    pub detected_left: usize,
+    pub detected_right: usize,
+    pub image_size: (u32, u32),
+    /// The right principal-point correction the geometry used, px.
+    pub right_cx_offset: f32,
+    /// [`ir_fingerprint`] of the frame's IR pair, so the sequential stage need not hash the images
+    /// again (it asks whether the pair repeats the previous one).
+    pub fingerprint: u64,
+}
+
+/// Finds one frame's markers without the tracker's state, so a worker thread can do it while
+/// the tracker's pose logic stays sequential (`MarkerTracker::estimate_detected`). Holds a
+/// copy of the tracker's configuration and its principal-point correction, if already known;
+/// otherwise the correction is derived from the rig, and `detect` returns `None` while it would
+/// have to be estimated from on-device depth (that estimate is stateful).
+#[derive(Debug, Clone)]
+pub struct MarkerDetection {
+    config: MarkerTrackerConfig,
+    right_cx_offset: Option<f32>,
+}
+
+impl MarkerDetection {
+    pub fn new(config: MarkerTrackerConfig, right_cx_offset: Option<f32>) -> Self {
+        Self { config, right_cx_offset }
+    }
+
+    /// `None` without a usable IR pair, or while the right principal point offset is unknown.
+    pub fn detect(&self, frame: &SensorFrame) -> Option<FrameDetection> {
+        self.detect_with(frame, false)
+    }
+
+    /// [`detect`](Self::detect); `split_sides` runs the two images on two threads (the tracker
+    /// does; a frame pool preparing several frames at once should not, the pool fills the cores).
+    pub fn detect_with(&self, frame: &SensorFrame, split_sides: bool) -> Option<FrameDetection> {
+        let ir = frame.ir.as_ref()?;
+        ir.right.as_ref()?;
+        let rig = ir.rig.as_ref()?;
+        let raw_cameras = match (ir.rectified, rig.rectification.as_ref()) {
+            (true, _) => None,
+            (false, Some(r)) => Some(r),
+            (false, None) => return None,
+        };
+        let offset = self
+            .right_cx_offset
+            .or_else(|| raw_cameras.map(|r| r.right_cx as f32 - rig.intrinsics.cx))
+            .or((rig.disparity_offset_px != 0.0).then_some(rig.disparity_offset_px))?;
+        run_detection(frame, ir, rig, raw_cameras, offset, &self.config, split_sides)
+    }
+}
+
+/// Detection and stereo for one frame with explicit settings (no tracker state).
+fn run_detection(
+    frame: &SensorFrame,
+    ir: &scancraft_core::IrImages,
+    rig: &scancraft_core::StereoRig,
+    raw_cameras: Option<&scancraft_core::stereo::StereoRectification>,
+    right_cx_offset: f32,
+    config: &MarkerTrackerConfig,
+    split_sides: bool,
+) -> Option<FrameDetection> {
+    let right = ir.right.as_ref()?;
+    let geo = StereoGeometry::from_rig(rig, right_cx_offset);
+    let detector = config.detector_for(ir.left.width, raw_cameras.is_some());
+    // Left and right in parallel by default: on the 1280x1024 laser pairs each takes ~10 ms.
+    let detect_both = |detector: &DetectorConfig| -> (Vec<crate::detect::Marker2D>, Vec<crate::detect::Marker2D>) {
+        if split_sides {
+            std::thread::scope(|scope| {
+                let other = scope.spawn(|| detect_markers(right, detector));
+                let left = detect_markers(&ir.left, detector);
+                (left, other.join().expect("marker detection thread"))
+            })
+        } else {
+            (detect_markers(&ir.left, detector), detect_markers(right, detector))
+        }
+    };
+    let _s = scancraft_core::prof::span("prep.markers.detect");
+    let (raw_left, mut right_dots) = detect_both(&detector);
+    drop(_s);
+    let mut left = raw_left.clone();
+    if let Some(r) = raw_cameras {
+        for (dots, camera) in [(&mut left, &r.left), (&mut right_dots, &r.right)] {
+            for d in dots.iter_mut() {
+                let (u, v) = camera.rectify(d.x as f64, d.y as f64);
+                (d.x, d.y) = (u as f32, v as f32);
+            }
+        }
+    }
+    let stereo = match raw_cameras {
+        Some(_) => StereoConfig {
+            max_area_ratio: config.stereo.max_area_ratio.max(config.raw_max_area_ratio),
+            max_depth_mm: config.stereo.max_depth_mm.min(config.raw_max_depth_mm),
+            max_diameter_mm: config.stereo.max_diameter_mm.min(config.raw_max_diameter_mm),
+            ..config.stereo.clone()
+        },
+        None => config.stereo.clone(),
+    };
+    let markers = match_stereo(&left, &right_dots, &geo, &stereo, frame.depth.as_ref());
+    let mut dots: Vec<DotState> =
+        raw_left.iter().map(|d| DotState { x: d.x, y: d.y, radius: d.major.max(d.minor), triangulated: false, tracking: false, fixed: false }).collect();
+    let marker_dots = markers
+        .iter()
+        .map(|m| {
+            let i = left.iter().position(|d| (d.x - m.left.x).abs() < 1e-3 && (d.y - m.left.y).abs() < 1e-3);
+            if let Some(i) = i {
+                dots[i].triangulated = true;
+            }
+            i
+        })
+        .collect();
+    Some(FrameDetection {
+        markers,
+        dots,
+        marker_dots,
+        detected_left: left.len(),
+        detected_right: right_dots.len(),
+        image_size: (ir.left.width, ir.left.height),
+        right_cx_offset,
+        fingerprint: {
+            let _s = scancraft_core::prof::span("prep.markers.fingerprint");
+            ir_fingerprint(ir)
+        },
+    })
 }
 
 impl MarkerTracker {
@@ -410,13 +788,129 @@ impl MarkerTracker {
             off_track_frames: 0,
             unverified: None,
             newcomers: Vec::new(),
+            seeded: false,
             observations: Arc::new(Mutex::new(Vec::new())),
             last_markers: Vec::new(),
             last_ir_fingerprint: None,
             report: FrameReport::default(),
             state: MarkerFrameState::default(),
             marker_dots: Vec::new(),
+            split: None,
+            two_set_bits: 0,
+            weak_turn: None,
+            first_frame_waits: 0,
         }
+    }
+
+    /// Turntable passes: markers on the static table around the turntable are told apart from the
+    /// turntable's and kept out of the object's pose and map ([`crate::split`]).
+    pub fn enable_turntable_split(&mut self) {
+        if self.split.is_none() {
+            self.split = Some(SceneSplit::new());
+        }
+    }
+
+    /// Discard this session's provisional map while retaining the handles held by
+    /// the Global Marker recorder, the stereo offset and any original map.
+    pub fn restart_on_turntable(&mut self, seed: Option<MarkerMap>) {
+        let mut next = Self::with_map(self.config.clone(), MarkerMap::new(), self.mode);
+        next.right_cx_offset = self.right_cx_offset;
+        next.map = self.map.clone();
+        next.observations = self.observations.clone();
+        next.observations.lock().unwrap().clear();
+        if self.mode == MapMode::Build {
+            *next.map.lock().unwrap() = MarkerMap::new();
+            if let Some(map) = seed.filter(|m| !m.is_empty()) {
+                next.seed_map(map);
+            }
+        }
+        next.enable_turntable_split();
+        *self = next;
+    }
+
+    /// True in a turntable pass ([`enable_turntable_split`](Self::enable_turntable_split)).
+    pub fn splits_scene(&self) -> bool {
+        self.split.is_some()
+    }
+
+    /// The turntable region the depth found (sensor frame of the depth source); labels markers by
+    /// where they lie until their motion says more. Ignored outside turntable passes.
+    pub fn set_turntable_region(&mut self, region: Option<CarrierRegion>) {
+        if let Some(split) = self.split.as_mut() {
+            split.set_region(region);
+        }
+    }
+
+    /// Turntable passes: sensor_start <- sensor_now, measured by the static table's markers
+    /// (about identity on a tripod), from the first frame it was measured on; `None` before.
+    pub fn scene_motion(&self) -> Option<Transform> {
+        self.split.as_ref().and_then(|s| s.scene_motion())
+    }
+
+    /// The static scene's markers (table frame = the sensor frame of the pass's first frame).
+    pub fn scene_markers(&self) -> Vec<Vec3> {
+        self.split.as_ref().map(|s| s.scene_positions()).unwrap_or_default()
+    }
+
+    /// Starts a growing map (Marker tracking, Global Marker without a stored map) from markers
+    /// the same set-up was captured with: the pass's own map when a pass is continued, the
+    /// placed passes' markers in the project frame for a Same Position pass. `map` is in the frame
+    /// the slam tracker works in (pass frame, or project frame for a seeded tracker).
+    ///
+    /// The scanner has been put down and picked up since: until the first pose on the track the
+    /// last slam pose is no guess at all. The first frames are matched against the whole map
+    /// (`register_global`) and a pose is `Fixed` only when it is strong (at least
+    /// `reloc_min_inliers` markers, `reloc_min_fraction` of those seen) or was confirmed over
+    /// `reloc_confirm_frames` frames in a row, as any relocalisation; nothing is anchored at the
+    /// last pose. A fresh map's first frame used to define the map at that last pose, so a
+    /// continued pass fused its first frames where the previous session had ended (2026-12-10,
+    /// Cross Lines + Marker over USB, ten minutes and a moved scanner later). Once located the
+    /// map grows as usual; the seeded markers carry [`SEED_OBSERVATIONS`] observations so new
+    /// sightings refine them only slowly. A fixed map (Global Marker step 2) is left alone.
+    pub fn seed_map(&mut self, mut map: MarkerMap) {
+        if self.mode != MapMode::Build {
+            return;
+        }
+        for m in &mut map.markers {
+            m.observations = m.observations.max(SEED_OBSERVATIONS);
+        }
+        map.continue_ids();
+        *self.map.lock().unwrap_or_else(|e| e.into_inner()) = map;
+        self.seeded = true;
+        self.pending = None;
+        self.track = [None, None];
+        self.candidate = None;
+    }
+
+    /// True if the map was seeded ([`seed_map`](Self::seed_map)).
+    pub fn is_seeded(&self) -> bool {
+        self.seeded
+    }
+
+    /// False while a seeded map has not given a pose on the track yet: its poses are then
+    /// relocalisations that must be strong or confirmed to be `Fixed`.
+    pub fn located(&self) -> bool {
+        !self.seeded || self.track[0].is_some()
+    }
+
+    /// Starts an unseeded growing map over once the slam tracker has located itself without
+    /// this tracker (Continue Pass or Same Position with too few markers to seed a map, dense
+    /// depth): whatever was anchored at a stale pose is dropped, and the next frame's markers are
+    /// placed only once that frame's pose is known (as on the second frame of a pass), never at
+    /// the previous frame's pose.
+    pub fn restart_map(&mut self) {
+        if self.mode != MapMode::Build || self.seeded {
+            return;
+        }
+        *self.map.lock().unwrap_or_else(|e| e.into_inner()) = MarkerMap::new();
+        self.frames_seen = 1;
+        self.pending = None;
+        self.previous_pose = None;
+        self.track = [None, None];
+        self.candidate = None;
+        self.off_track_frames = 0;
+        self.unverified = None;
+        self.newcomers.clear();
     }
 
     /// Handle to the live map (keep it before boxing the tracker into a pipeline).
@@ -449,6 +943,12 @@ impl MarkerTracker {
         frame.ir.as_ref().is_some_and(|ir| self.last_ir_fingerprint == Some(ir_fingerprint(ir)))
     }
 
+    /// [`is_repeated_ir`](Self::is_repeated_ir) for a frame whose pair was fingerprinted already
+    /// ([`FrameDetection::fingerprint`]).
+    pub fn is_repeated_fingerprint(&self, fingerprint: u64) -> bool {
+        self.last_ir_fingerprint == Some(fingerprint)
+    }
+
     pub fn frame_state(&self) -> &MarkerFrameState {
         &self.state
     }
@@ -473,7 +973,7 @@ impl MarkerTracker {
     /// Detection + stereo for one frame, in the sensor frame. `None` if the frame has no IR pair.
     pub fn detect(&mut self, frame: &SensorFrame) -> Option<Vec<Marker3D>> {
         let ir = frame.ir.as_ref()?;
-        let right = ir.right.as_ref()?;
+        ir.right.as_ref()?;
         let rig = ir.rig.as_ref()?;
         // Raw (unrectified) pairs, as the laser-line modes deliver them, need the raw camera
         // models: dots are found in the raw images and only their centres are rectified.
@@ -508,71 +1008,23 @@ impl MarkerTracker {
                 self.offset_attempts = u32::MAX;
             }
         }
-        let geo = StereoGeometry::from_rig(rig, self.right_cx_offset.unwrap_or(0.0));
-        // The detector's size limits are for the 640-wide images; scale them with the image.
-        let scale = (ir.left.width as f32 / 640.0).max(1.0);
-        let detector = if scale > 1.0 {
-            let mut d = self.config.detector.clone();
-            d.min_area = (d.min_area as f32 * scale * scale) as usize;
-            d.max_area = (d.max_area as f32 * scale * scale) as usize;
-            d.background_radius = (d.background_radius as f32 * scale) as usize;
-            d
-        } else {
-            self.config.detector.clone()
+        let detection = run_detection(frame, ir, rig, raw_cameras, self.right_cx_offset.unwrap_or(0.0), &self.config, true)?;
+        Some(self.apply_detection(detection))
+    }
+
+    /// Applies a [`FrameDetection`] (made here, or by a [`MarkerDetection`] snapshot on a worker
+    /// thread): sets the report and the overlay state and returns the markers.
+    fn apply_detection(&mut self, detection: FrameDetection) -> Vec<Marker3D> {
+        self.report = FrameReport {
+            detected_left: detection.detected_left,
+            detected_right: detection.detected_right,
+            triangulated: detection.markers.len(),
+            ..Default::default()
         };
-        let mut detector = detector;
-        if raw_cameras.is_some() {
-            if detector.suppress_lines_px == 0 {
-                detector.suppress_lines_px = self.config.raw_line_suppress_px;
-            }
-            detector.min_peak = detector.min_peak.min(self.config.raw_min_peak);
-            detector.min_contrast = detector.min_contrast.min(self.config.raw_min_contrast);
-            detector.max_elongation = detector.max_elongation.max(self.config.raw_max_elongation);
-            detector.max_bright_ring = detector.max_bright_ring.max(self.config.raw_max_bright_ring);
-            detector.smooth_px = detector.smooth_px.max(self.config.raw_smooth_px);
-        }
-        // Left and right in parallel: on the 1280x1024 laser pairs each takes ~10 ms.
-        let (raw_left, mut right) = std::thread::scope(|scope| {
-            let other = scope.spawn(|| detect_markers(right, &detector));
-            let left = detect_markers(&ir.left, &detector);
-            (left, other.join().expect("marker detection thread"))
-        });
-        let mut left = raw_left.clone();
-        if let Some(r) = raw_cameras {
-            for (dots, camera) in [(&mut left, &r.left), (&mut right, &r.right)] {
-                for d in dots.iter_mut() {
-                    let (u, v) = camera.rectify(d.x as f64, d.y as f64);
-                    (d.x, d.y) = (u as f32, v as f32);
-                }
-            }
-        }
-        let stereo = match raw_cameras {
-            Some(_) => StereoConfig {
-                max_area_ratio: self.config.stereo.max_area_ratio.max(self.config.raw_max_area_ratio),
-                max_depth_mm: self.config.stereo.max_depth_mm.min(self.config.raw_max_depth_mm),
-                max_diameter_mm: self.config.stereo.max_diameter_mm.min(self.config.raw_max_diameter_mm),
-                ..self.config.stereo.clone()
-            },
-            None => self.config.stereo.clone(),
-        };
-        let markers = match_stereo(&left, &right, &geo, &stereo, frame.depth.as_ref());
-        self.report = FrameReport { detected_left: left.len(), detected_right: right.len(), triangulated: markers.len(), ..Default::default() };
-        // Which left dot each triangulated marker came from (its left centre is that dot's).
-        // Drawn over the left image as delivered (raw coordinates for raw pairs).
-        let mut dots: Vec<DotState> = raw_left.iter().map(|d| DotState { x: d.x, y: d.y, radius: d.major.max(d.minor), triangulated: false, tracking: false }).collect();
-        self.marker_dots = markers
-            .iter()
-            .map(|m| {
-                let i = left.iter().position(|d| (d.x - m.left.x).abs() < 1e-3 && (d.y - m.left.y).abs() < 1e-3);
-                if let Some(i) = i {
-                    dots[i].triangulated = true;
-                }
-                i
-            })
-            .collect();
-        self.state = MarkerFrameState { image_size: (ir.left.width, ir.left.height), dots, matched_map: Vec::new(), stale: false };
-        self.last_markers = markers.clone();
-        Some(markers)
+        self.marker_dots = detection.marker_dots;
+        self.state = MarkerFrameState { image_size: detection.image_size, dots: detection.dots, matched_map: Vec::new(), stale: false };
+        self.last_markers = detection.markers.clone();
+        detection.markers
     }
 
     /// Pose hint for this frame. `last_pose` is the tracker's latest accepted pose
@@ -580,13 +1032,113 @@ impl MarkerTracker {
     pub fn estimate(&mut self, frame: &SensorFrame, last_pose: &Transform) -> Option<PoseHint> {
         let fp = ir_fingerprint(frame.ir.as_ref()?);
         if self.last_ir_fingerprint.replace(fp) == Some(fp) {
-            self.report = FrameReport { stale_ir: true, map_size: self.map.lock().unwrap().len(), ..Default::default() };
+            self.report = FrameReport {
+                stale_ir: true,
+                map_size: self.map.lock().unwrap().len(),
+                split: self.split.as_ref().map(|s| *s.report()),
+                two_sets: self.report.two_sets,
+                ..Default::default()
+            };
             // The same image as last frame: same dots, but they observe nothing new.
             self.state.stale = true;
             self.last_markers.clear();
             return None;
         }
         let markers = self.detect(frame)?;
+        self.estimate_markers(frame, markers, last_pose)
+    }
+
+    /// [`estimate`](Self::estimate) with the frame's dots already found ([`MarkerDetection`] on
+    /// a worker thread). The result is identical: the detection reads the tracker's
+    /// configuration and the rig, never its pose state.
+    pub fn estimate_detected(&mut self, frame: &SensorFrame, detection: FrameDetection, last_pose: &Transform) -> Option<PoseHint> {
+        frame.ir.as_ref()?;
+        let fp = detection.fingerprint;
+        if self.last_ir_fingerprint.replace(fp) == Some(fp) {
+            self.report = FrameReport {
+                stale_ir: true,
+                map_size: self.map.lock().unwrap().len(),
+                split: self.split.as_ref().map(|s| *s.report()),
+                two_sets: self.report.two_sets,
+                ..Default::default()
+            };
+            self.state.stale = true;
+            self.last_markers.clear();
+            return None;
+        }
+        let _s = scancraft_core::prof::span("markers.apply_detection");
+        let markers = self.apply_detection(detection);
+        drop(_s);
+        let _s = scancraft_core::prof::span("markers.estimate_markers");
+        self.estimate_markers(frame, markers, last_pose)
+    }
+
+    /// The pose logic after a frame's markers are known.
+    fn estimate_markers(&mut self, frame: &SensorFrame, markers: Vec<Marker3D>, last_pose: &Transform) -> Option<PoseHint> {
+        // Turntable passes: the static table's markers come out first; what is left is the
+        // object's (and markers not decided yet), each with where it lies (`zones`).
+        let (markers, mut zones) = match self.split.as_mut() {
+            Some(split) => {
+                let positions: Vec<Vec3> = markers.iter().map(|m| m.position).collect();
+                if split.wait_for_region(&positions) {
+                    self.report.split = Some(*split.report());
+                    return None;
+                }
+                // The object's last pose places the markers in its world, where the turntable's
+                // top stays put; not before a seeded or stored map has located the scanner.
+                let located = self.track[0].is_some() || (self.mode == MapMode::Build && !self.seeded);
+                let all_zones = split.separate(&positions, &self.config.matching, self.frames_seen + 1, located.then_some(last_pose));
+                self.report.split = Some(*split.report());
+                let (mut kept, mut kept_dots, mut kept_zones) = (Vec::new(), Vec::new(), Vec::new());
+                for (i, (m, z)) in markers.into_iter().zip(all_zones).enumerate() {
+                    let dot = self.marker_dots.get(i).copied().flatten();
+                    if z == Zone::Static {
+                        if let Some(d) = dot {
+                            self.state.dots[d].fixed = true;
+                        }
+                    } else {
+                        kept.push(m);
+                        kept_dots.push(dot);
+                        kept_zones.push(z);
+                    }
+                }
+                self.marker_dots = kept_dots;
+                (kept, Some(kept_zones))
+            }
+            None => (markers, None),
+        };
+        // The first frame of a turntable pass maps only what lies on the turntable: the markers
+        // inside the object's cylinder (or with no region, all but the table's), and the rim's
+        // too when those are fewer than a pose needs (the cylinder is the object's, a small
+        // object on a big turntable leaves most of its stickers outside). With fewer still it
+        // waits for a better frame (nothing is defined yet), at most `FIRST_FRAME_WAIT` frames,
+        // then takes every marker not known to be the table's: motion and the two-set guard
+        // sort them out later. (Before the 2026-12-12 review it waited for good: a pass with
+        // exactly three stickers inside the cylinder never started.)
+        let mut markers = markers;
+        let fresh = self.frames_seen == 0 && self.mode == MapMode::Build && !self.seeded && self.map.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        let mut first_keep: Option<Vec<bool>> = None;
+        if let (Some(z), true) = (zones.as_ref(), fresh) {
+            let min = self.config.fixed_min_inliers;
+            let tiers: [fn(&Zone) -> bool; 3] = [
+                |z| matches!(z, Zone::Object | Zone::Unknown),
+                |z| matches!(z, Zone::Object | Zone::Unknown | Zone::Rim),
+                |z| *z != Zone::Static,
+            ];
+            let usable = |tier: fn(&Zone) -> bool| z.iter().filter(|z| tier(z)).count();
+            let tier = if usable(tiers[0]) >= min {
+                tiers[0]
+            } else if usable(tiers[1]) >= min {
+                tiers[1]
+            } else if self.first_frame_waits >= FIRST_FRAME_WAIT && usable(tiers[2]) >= min {
+                log::info!("marker tracking: too few markers on the turntable for the first map; taking all but the table's");
+                tiers[2]
+            } else {
+                self.first_frame_waits += 1;
+                return None;
+            };
+            first_keep = Some(z.iter().map(tier).collect());
+        }
         self.frames_seen += 1;
         let mut map = self.map.lock().unwrap();
         self.report.map_size = map.len();
@@ -604,8 +1156,10 @@ impl MarkerTracker {
         if markers.len() < 3 {
             return None;
         }
+        // A seeded map before its first pose on the track: the slam tracker's pose is stale.
+        let seeking = self.seeded && self.track[0].is_none();
         if map.is_empty() {
-            if self.mode == MapMode::Fixed {
+            if self.mode == MapMode::Fixed || self.seeded {
                 return None;
             }
             // A map seeded from fewer markers than a fixed pose needs can never give one, and in
@@ -617,6 +1171,17 @@ impl MarkerTracker {
             }
             if self.frames_seen == 1 {
                 // First frame of the pass: it defines the world frame together with the tracker.
+                // (A turntable pass maps only the markers on the turntable; the undecided ones
+                // join once their motion says so.)
+                if let Some(keep) = first_keep.as_ref() {
+                    let mut k = keep.iter();
+                    markers.retain(|_| *k.next().unwrap());
+                    let mut k = keep.iter();
+                    self.marker_dots.retain(|_| *k.next().unwrap());
+                    if let Some(split) = self.split.as_mut() {
+                        split.note_object_pose(last_pose);
+                    }
+                }
                 let obs: Vec<(u32, Vec3)> =
                     markers.iter().map(|m| (map.add(last_pose.transform_point3(m.position), m.diameter_mm), m.position)).collect();
                 if self.config.record_observations {
@@ -665,7 +1230,8 @@ impl MarkerTracker {
         // Nearby solutions first (the slam guess, this tracker's own prediction, the last slam
         // pose), the global search only when none fits: a stale slam guess must not hand the
         // choice to the global search while the right pose is next to the own prediction.
-        let near = |g: &Transform| register_near(&positions, &world, &self.config.matching, g);
+        // A seeded map that has not located the scanner yet searches the whole map only.
+        let near = |g: &Transform| if seeking { None } else { register_near(&positions, &world, &self.config.matching, g) };
         let nearby = near(&guess).or_else(|| own.as_ref().and_then(|(p, _)| near(p))).or_else(|| near(last_pose));
         let found_nearby = nearby.is_some();
         let m: RigidMatch = nearby.or_else(|| register_global(&positions, &world, &self.config.matching))?;
@@ -676,14 +1242,93 @@ impl MarkerTracker {
             Some(trim) if found_nearby && m.rms_mm > self.config.fixed_max_rms_mm && trim.inliers() >= self.config.fixed_min_inliers && trim.rms_mm <= self.config.fixed_max_rms_mm => trim,
             _ => m,
         };
+        // Two rigid marker groups in the map: in a turntable pass the one whose pose keeps the
+        // object still on the table is the table's (mapped by a wrong seed, or without a turntable
+        // region); its markers move to the scene map and the other group carries the pose. In a
+        // handheld pass it is only noted (`FrameReport::two_sets`).
+        let good = |r: &RigidMatch| r.inliers() >= self.config.fixed_min_inliers && r.rms_mm <= self.config.fixed_max_rms_mm;
+        let check_two_sets = good(&m) && !seeking && two_set_check_due(self.split.is_some(), self.mode, self.frames_seen);
+        let second = if check_two_sets {
+            // A turntable pass's map is the turntable's stickers (tens): searched whole. A
+            // handheld map can hold hundreds, and there the check is only a hint for a turntable
+            // left on Handheld (a small map): bounded, see `TwoSetLimits`.
+            let limits = if self.split.is_some() { TwoSetLimits::TURNTABLE } else { TwoSetLimits::HINT };
+            second_set(&positions, &world, &m, &self.config, limits)
+        } else {
+            None
+        };
+        let mut m = m;
+        let mut positions = positions;
+        match (self.split.as_mut(), second.clone()) {
+            (Some(split), Some(b)) if self.mode == MapMode::Build => {
+                let (a_still, b_still) = (split.keeps_table_still(&m.transform, 2.0, 0.7), split.keeps_table_still(&b.transform, 2.0, 0.7));
+                // (static group, its pose, the other group's pose)
+                // Compare rotations in the two maps. Sensor rotation cancels, including
+                // for a handheld scanner. A single chance fit cannot confirm a weak group.
+                let carrying_is_table = matches!((a_still, b_still), (Some(true), Some(false)));
+                let mut turned = false;
+                if carrying_is_table && b.inliers() < self.config.reloc_min_inliers {
+                    let ids: Vec<u32> = b.pairs.iter().map(|&(_, t)| map.markers[t].id).collect();
+                    let relative = (b.transform.rotation * m.transform.rotation.conjugate()).normalize();
+                    turned = weak_fit(&mut self.weak_turn, self.frames_seen, ids, relative);
+                } else {
+                    self.weak_turn = None;
+                }
+                let static_group = match (a_still, b_still) {
+                    (Some(true), Some(false)) if b.inliers() >= self.config.reloc_min_inliers || turned => {
+                        self.weak_turn = None;
+                        Some((m.clone(), b.transform))
+                    }
+                    (Some(false), Some(true)) => Some((b.clone(), m.transform)),
+                    _ => None,
+                };
+                if let Some((group, other_pose)) = static_group {
+                    let to_table = compose(&split.pose(), &group.transform.inverse());
+                    let ids: Vec<u32> = group.pairs.iter().map(|&(_, t)| map.markers[t].id).collect();
+                    let scene: Vec<Vec3> = group.pairs.iter().map(|&(_, t)| to_table.transform_point3(map.markers[t].pos())).collect();
+                    split.add_scene(&scene, self.config.merge_mm);
+                    split.count_relabelled(ids.len());
+                    map.markers.retain(|mm| !ids.contains(&mm.id));
+                    log::info!("marker tracking: {} map markers moved with the table, not the turntable: now table markers", ids.len());
+                    // This frame's markers of that group are the table's too.
+                    let drop: Vec<bool> = (0..markers.len()).map(|s| group.pairs.iter().any(|&(gs, _)| gs == s)).collect();
+                    for (s, d) in drop.iter().enumerate() {
+                        if let (true, Some(dot)) = (*d, self.marker_dots.get(s).copied().flatten()) {
+                            self.state.dots[dot].fixed = true;
+                        }
+                    }
+                    let mut k = drop.iter();
+                    markers.retain(|_| !*k.next().unwrap());
+                    let mut k = drop.iter();
+                    self.marker_dots.retain(|_| !*k.next().unwrap());
+                    if let Some(z) = zones.as_mut() {
+                        let mut k = drop.iter();
+                        z.retain(|_| !*k.next().unwrap());
+                    }
+                    positions = markers.iter().map(|mk| mk.position).collect();
+                    let world = map.positions();
+                    m = register_near_min(&positions, &world, &self.config.matching, &other_pose, 3, self.config.matching.guess_gate_mm)?;
+                }
+            }
+            _ => {}
+        }
+        if self.split.is_none() {
+            if check_two_sets {
+                self.two_set_bits = (self.two_set_bits << 1) | second.is_some() as u32;
+            }
+            // Three of the last eight checks (one every fourth frame).
+            self.report.two_sets = (self.two_set_bits & 0xff).count_ones() >= 3;
+        }
+        let world = map.positions();
         self.report.inliers = m.inliers();
         self.report.rms_mm = m.rms_mm;
         let off = |g: &Transform, frames: u64| {
             m.transform.translation.distance(g.translation) > self.config.matching.guess_gate_mm * frames as f32
                 || rotation_delta(&m.transform, g).to_degrees() > self.config.reloc_max_turn_deg * frames as f32
         };
-        let beyond = !locating && off(&guess, 1) && own.as_ref().is_none_or(|(p, frames)| off(p, *frames));
-        let one_frame_near = !off(&guess, 1) || own.as_ref().is_some_and(|(p, frames)| *frames == 1 && !off(p, 1));
+        // Seeking: every pose is a relocalisation (strong or confirmed to be fixed).
+        let beyond = seeking || (!locating && off(&guess, 1) && own.as_ref().is_none_or(|(p, frames)| off(p, *frames)));
+        let one_frame_near = !seeking && (!off(&guess, 1) || own.as_ref().is_some_and(|(p, frames)| *frames == 1 && !off(p, 1)));
         // Within the gates only because frames without a pose widened them.
         let widened = !locating && !beyond && !one_frame_near;
         // Close to the one-frame prediction: only such a prior may anchor the track or grow the map.
@@ -700,7 +1345,9 @@ impl MarkerTracker {
         // itself from a stale prediction, when the markers move less than the scanner.)
         // A pose accepted only through widened gates is checked the same way, and if contradicted
         // it is far (a short dropout on a static scanner must not let a wrong match in).
-        let contested = (beyond || widened)
+        // (Not while seeking: the guesses are stale, a fit next to them says nothing.)
+        let contested = !seeking
+            && (beyond || widened)
             && [Some(guess), own.map(|(p, _)| p), Some(*last_pose)].iter().flatten().any(|g| {
                 // Half the guess gate: with the full one a false dot can pair with a map marker
                 // next to it and spoil the three-marker fit.
@@ -758,6 +1405,33 @@ impl MarkerTracker {
                 }
             }
         }
+        // Turntable passes: which unmapped markers may join the object's map. A fixed pose lets the
+        // split follow them in both frames (object, table); motion decides, the turntable's
+        // geometry decides while motion has not (`crate::split`). Markers found to stand still
+        // on the table are dropped from the map where they had been mapped by mistake.
+        let mut purge: Vec<Vec3> = Vec::new();
+        let allowed: Vec<bool> = match (self.split.as_mut(), zones.as_ref()) {
+            (Some(split), Some(z)) => {
+                let seeded_zone = |z: Zone| matches!(z, Zone::Object | Zone::Unknown);
+                let mut allowed: Vec<bool> = z.iter().map(|z| seeded_zone(*z)).collect();
+                if kind == HintKind::Fixed && !far {
+                    split.note_object_pose(&m.transform);
+                    let unmatched: Vec<usize> = (0..markers.len()).filter(|s| !m.pairs.iter().any(|&(ps, _)| ps == *s)).collect();
+                    let sensor: Vec<Vec3> = unmatched.iter().map(|&s| markers[s].position).collect();
+                    let (labels, statics) = split.classify(&sensor, &m.transform, self.frames_seen);
+                    purge = statics;
+                    for (k, &s) in unmatched.iter().enumerate() {
+                        allowed[s] = match labels[k] {
+                            Some(Label::Object) => true,
+                            Some(Label::Static) => false,
+                            None => seeded_zone(z[s]),
+                        };
+                    }
+                }
+                allowed
+            }
+            _ => vec![true; markers.len()],
+        };
         let grows = self.unverified.is_none()
             && ((kind == HintKind::Fixed && (!far || strong)) || (m.rms_mm <= self.config.grow_max_rms_mm && close));
         if grows {
@@ -767,7 +1441,13 @@ impl MarkerTracker {
             for &(s, t) in &m.pairs {
                 matched[s] = true;
                 obs.push((ids[t], markers[s].position));
-                if self.mode == MapMode::Build {
+                // A mixed map must retain a baseline for slow motion. Averaging the
+                // turning stickers into a still table fit erases part of their travel.
+                let ambiguous = self.split.as_ref().is_some_and(|split| !split.report().region && split.report().relabelled == 0);
+                if self.mode == MapMode::Build && ambiguous {
+                    // Preserve the baseline, but phase-one pruning still needs the sightings.
+                    map.hold_position(t);
+                } else if self.mode == MapMode::Build {
                     map.observe(t, m.transform.transform_point3(markers[s].position), markers[s].diameter_mm);
                 }
             }
@@ -776,7 +1456,7 @@ impl MarkerTracker {
                 let gap = self.config.new_marker_gap_frames.max(1);
                 self.newcomers.retain(|n| frame_no - n.last_frame <= gap);
                 let need = self.config.new_marker_sightings.max(1);
-                for (s, mk) in markers.iter().enumerate().filter(|(s, _)| !matched[*s]) {
+                for (s, mk) in markers.iter().enumerate().filter(|(s, _)| !matched[*s] && allowed[*s]) {
                     let w = m.transform.transform_point3(mk.position);
                     if map.markers.iter().any(|e| e.pos().distance(w) <= self.config.merge_mm) {
                         continue;
@@ -844,9 +1524,152 @@ impl MarkerTracker {
             }
             self.report.map_size = map.len();
         }
+        if self.mode == MapMode::Build && !purge.is_empty() {
+            let matched: Vec<u32> = m.pairs.iter().map(|&(_, t)| map_ids[t]).collect();
+            let before = map.len();
+            map.markers.retain(|mm| matched.contains(&mm.id) || !purge.iter().any(|w| w.distance(mm.pos()) <= self.config.merge_mm));
+            let dropped = before - map.len();
+            if dropped > 0 {
+                log::info!("marker tracking: {dropped} map markers stand still on the table: dropped from the turntable's map");
+                if let Some(split) = self.split.as_mut() {
+                    split.count_relabelled(dropped);
+                }
+            }
+            self.report.map_size = map.len();
+        }
+        if let Some(split) = self.split.as_ref() {
+            self.report.split = Some(*split.report());
+        }
         drop(map);
         self.mark_tracking(&m.pairs, &map_ids);
         Some(PoseHint { pose: m.transform, kind })
+    }
+}
+
+/// Bounds of the two-set search ([`second_set`]): it registers the unmatched markers globally
+/// against the unmatched map markers, which costs about sources² x targets. Measured (release,
+/// 2026-12-12, `two_set_search_cost`) with sources that have no partner: 299 targets with 6 / 10
+/// / 20 sources 2.6 / 8.5 / 50 ms (the unbounded search before the review, every fourth handheld
+/// frame); 120 targets with 12 / 20 sources 1.6 / 3.8 ms; 60 targets with 6 sources 0.1 ms.
+#[derive(Debug, Clone, Copy)]
+struct TwoSetLimits {
+    max_targets: usize,
+    max_sources: usize,
+}
+
+impl TwoSetLimits {
+    /// Turntable passes building their map, every frame: the map is the turntable's stickers
+    /// (15-30 in the simulator, 0.1 ms).
+    const TURNTABLE: Self = Self { max_targets: 150, max_sources: 16 };
+    /// Handheld passes (a hint every fourth frame): a turntable left on Handheld has a small map;
+    /// a large handheld map is not searched, and a frame with many new markers uses 12 of them.
+    const HINT: Self = Self { max_targets: 120, max_sources: 12 };
+}
+
+/// A second rigid group among the markers the fit `m` left unmatched, against the map markers it
+/// did not use: at least `fixed_min_inliers` (4) of them, fitting as well as a fixed pose, at a
+/// pose clearly apart from `m`'s. Pairs index `positions` and `world`.
+fn second_set(positions: &[Vec3], world: &[Vec3], m: &RigidMatch, config: &MarkerTrackerConfig, limits: TwoSetLimits) -> Option<RigidMatch> {
+    let min = config.fixed_min_inliers.max(4);
+    let src_idx: Vec<usize> = (0..positions.len()).filter(|s| !m.pairs.iter().any(|&(ps, _)| ps == *s)).take(limits.max_sources).collect();
+    if src_idx.len() < min {
+        return None;
+    }
+    let tgt_idx: Vec<usize> = (0..world.len()).filter(|t| !m.pairs.iter().any(|&(_, pt)| pt == *t)).collect();
+    if tgt_idx.len() < min || tgt_idx.len() > limits.max_targets {
+        return None;
+    }
+    let src: Vec<Vec3> = src_idx.iter().map(|&i| positions[i]).collect();
+    let tgt: Vec<Vec3> = tgt_idx.iter().map(|&i| world[i]).collect();
+    let b = register_global(&src, &tgt, &config.matching)?;
+    if b.inliers() < min || b.rms_mm > config.fixed_max_rms_mm {
+        return None;
+    }
+    if b.transform.translation.distance(m.transform.translation) < 3.0 && rotation_delta(&b.transform, &m.transform).to_degrees() < 1.0 {
+        return None;
+    }
+    Some(RigidMatch { transform: b.transform, pairs: b.pairs.iter().map(|&(s, t)| (src_idx[s], tgt_idx[t])).collect(), rms_mm: b.rms_mm })
+}
+
+/// Auto motion compares raw observations against fixed references, independent of
+/// the growing (or stored) marker map. A reference never averages away a slow turn.
+#[derive(Default)]
+pub struct MotionProbe {
+    frames: u64,
+    references: Vec<MotionReference>,
+}
+
+struct MotionReference {
+    points: Vec<Vec3>,
+    groups: [Vec<usize>; 2],
+    last: u64,
+    aligned: u64,
+    votes: u8,
+}
+
+impl MotionProbe {
+    /// Called once per fresh IR pair. Bound both the search and history. Keep two
+    /// overlapping baselines so a moving scanner can acquire a different view.
+    pub fn observe(&mut self, tracker: &MarkerTracker) -> bool {
+        if tracker.report.stale_ir {
+            return false;
+        }
+        self.frames += 1;
+        if tracker.last_markers.len() < 8 || (self.frames % 4 != 1 && !self.references.is_empty()) {
+            return false;
+        }
+        let points: Vec<_> = tracker.last_markers.iter().take(24).map(|p| p.position).collect();
+        for r in &mut self.references {
+            if r.confirm(&points, &tracker.config, self.frames) {
+                return true;
+            }
+        }
+        if self.references.is_empty() || self.frames % 80 == 1 || self.references.last().is_some_and(|r| points.len() >= r.points.len() + 4) {
+            if self.references.len() == 2 {
+                // Keep a long baseline as long as it still matches. A slow platter
+                // can take longer than either refresh interval to travel 3 mm.
+                let keep_first = self.frames - self.references[0].aligned <= 24;
+                self.references.remove(usize::from(keep_first));
+            }
+            self.references.push(MotionReference { points, groups: Default::default(), last: 0, aligned: self.frames, votes: 0 });
+        }
+        false
+    }
+}
+
+impl MotionReference {
+    fn confirm(&mut self, points: &[Vec3], config: &MarkerTrackerConfig, frame: u64) -> bool {
+        let Some(a) = register_global(points, &self.points, &config.matching) else { return false };
+        if a.inliers() < config.fixed_min_inliers.max(4) {
+            return false;
+        }
+        // A mixed fit gets noisy before the groups separate. Keep its baseline
+        // while correspondences exist, but never count that fit as evidence.
+        self.aligned = frame;
+        if a.rms_mm > config.fixed_max_rms_mm {
+            return false;
+        }
+        let Some(b) = second_set(points, &self.points, &a, config, TwoSetLimits::TURNTABLE) else { return false };
+        // Require motion at the stickers themselves. Rotation noise about a distant
+        // origin can give a large translation even in a completely rigid scene.
+        let angle = rotation_delta(&a.transform, &b.transform).to_degrees();
+        if !(1.0..=120.0).contains(&angle) {
+            return false;
+        }
+        let ids = |fit: &RigidMatch| fit.pairs.iter().filter_map(|&(s, t)| {
+            let p = points[s];
+            (a.transform.transform_point3(p).distance(b.transform.transform_point3(p)) >= crate::split::DECIDE_BASELINE_MM).then_some(t)
+        }).collect::<Vec<_>>();
+        let groups = [ids(&a), ids(&b)];
+        if groups.iter().any(|g| g.len() < 3) {
+            return false;
+        }
+        // Either group can win the larger fit as the scanner moves.
+        let same = (0..2).any(|swap| (0..2).all(|i| groups[i].iter().filter(|id| self.groups[i ^ swap].contains(id)).count() >= 3));
+        self.votes = if same && frame - self.last <= 24 { self.votes.saturating_add(1) } else { 1 };
+        self.groups = groups;
+        self.last = frame;
+        self.votes >= 3
     }
 }
 
@@ -889,6 +1712,64 @@ pub(crate) mod tests {
         let mut f = SensorFrame::new(index, index * 150);
         f.ir = Some(IrImages { left: l, right: Some(r), rectified: true, rig: Some(rig) });
         f
+    }
+
+    #[test]
+    fn the_ir_fingerprint_tells_a_repeated_pair_from_a_new_one() {
+        let world: Vec<Vec3> = constellation(7, 20);
+        let a = render(&world, &pose(0.0, 0.0, 0.0, Vec3::ZERO), 0);
+        let same = render(&world, &pose(0.0, 0.0, 0.0, Vec3::ZERO), 1);
+        let moved = render(&world, &pose(0.0, 0.0, 0.05, Vec3::new(4.0, 0.0, 0.0)), 2);
+        let (fa, fs, fm) = (ir_fingerprint(a.ir.as_ref().unwrap()), ir_fingerprint(same.ir.as_ref().unwrap()), ir_fingerprint(moved.ir.as_ref().unwrap()));
+        assert_eq!(fa, fs, "the same pair, whatever the frame index");
+        assert_ne!(fa, fm, "a pair that moved");
+        // One sampled byte (every third) in the right image only; and the two images swapped.
+        let mut changed = a.clone();
+        changed.ir.as_mut().unwrap().right.as_mut().unwrap().data[3 * 1000] ^= 0x40;
+        assert_ne!(fa, ir_fingerprint(changed.ir.as_ref().unwrap()));
+        let mut swapped = a.clone();
+        let ir = swapped.ir.as_mut().unwrap();
+        let right = ir.right.take().unwrap();
+        ir.right = Some(std::mem::replace(&mut ir.left, right));
+        assert_ne!(fa, ir_fingerprint(swapped.ir.as_ref().unwrap()), "left and right are not interchangeable");
+        // Images whose length is no multiple of the lane block still hash every third byte.
+        let mut odd = a.clone();
+        let ir = odd.ir.as_mut().unwrap();
+        ir.left.data.truncate(ir.left.data.len() - 5);
+        let n = ir.left.data.len();
+        let before = ir_fingerprint(ir);
+        ir.left.data[n - 1 - (n - 1) % 3] ^= 1;
+        assert_ne!(before, ir_fingerprint(ir), "the tail is hashed");
+    }
+
+    #[test]
+    fn a_repeated_pair_is_skipped_the_same_way_with_the_detection_made_ahead() {
+        let world: Vec<Vec3> = constellation(11, 24);
+        let cfg = MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..Default::default() };
+        let mut ahead = MarkerTracker::new(cfg.clone());
+        let mut alone = MarkerTracker::new(cfg.clone());
+        let detect = MarkerDetection::new(cfg, Some(OFFSET));
+        let mut last = Transform::default();
+        // The view a frame shows: its own step, or (a repeat) the previous frame's.
+        let view = |step: u64| pose(0.0, 0.0, 0.02 * step as f32, Vec3::new(2.0 * step as f32, 0.0, 0.0));
+        let mut shown = 0u64;
+        for (i, repeat) in [(0u64, false), (1, false), (2, true), (3, false), (4, true), (5, true)] {
+            if !repeat {
+                shown = i;
+            }
+            let frame = render(&world, &view(shown), i);
+            let detection = detect.detect(&frame).expect("a detection");
+            assert_eq!(detection.fingerprint, ir_fingerprint(frame.ir.as_ref().unwrap()));
+            assert_eq!(ahead.is_repeated_fingerprint(detection.fingerprint), alone.is_repeated_ir(&frame), "frame {i}: asked before the frame is estimated");
+            let a = ahead.estimate_detected(&frame, detection, &last);
+            let b = alone.estimate(&frame, &last);
+            assert_eq!(a.map(|h| (h.pose, h.kind)), b.map(|h| (h.pose, h.kind)), "frame {i}");
+            assert_eq!(ahead.report().stale_ir, alone.report().stale_ir, "frame {i}");
+            assert_eq!(ahead.report().stale_ir, repeat && i > 0, "frame {i}: a repeat is stale");
+            if let Some(h) = a {
+                last = h.pose;
+            }
+        }
     }
 
     #[test]
@@ -1483,11 +2364,52 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn only_cross_lines_dark_gives_a_raw_pair_the_line_piece_rules() {
+        // The detector settings a 1280-wide raw pair gets: no rule for the default (General,
+        // Reflective, Outdoor, Parallel Lines) and Single Line configurations, all of them for
+        // Cross Lines + Dark; the rectified images never.
+        let off = |d: &crate::detect::DetectorConfig| {
+            !d.reject_line_pieces && (d.on_line_peak_margin, d.line_peak_margin, d.line_peak_ceiling, d.round_keep_ratio) == (0.0, 0.0, 0.0, 0.0)
+        };
+        for (name, cfg) in [("default", MarkerTrackerConfig::default()), ("single_line", MarkerTrackerConfig::single_line())] {
+            assert!(off(&cfg.detector_for(1280, true)), "{name}");
+            assert!(off(&cfg.detector_for(640, true)), "{name}");
+        }
+        let dark = MarkerTrackerConfig::cross_lines_dark();
+        let d = dark.detector_for(1280, true);
+        assert!(d.reject_line_pieces && d.on_line_peak_margin == 45.0 && d.line_peak_margin == 50.0 && d.line_peak_ceiling == 150.0 && d.round_keep_ratio == 1.3);
+        assert!(off(&dark.detector_for(1280, false)), "rectified images are untouched");
+        // Everything but the rule fields is the same as for the default configuration.
+        let plain = MarkerTrackerConfig::default().detector_for(1280, true);
+        assert_eq!(crate::detect::DetectorConfig { reject_line_pieces: false, on_line_peak_margin: 0.0, line_peak_margin: 0.0, line_peak_ceiling: 0.0, round_keep_ratio: 0.0, ..d }, plain);
+        // A configuration saved before the rules existed reads with them off.
+        let mut json = serde_json::to_value(MarkerTrackerConfig::default()).unwrap();
+        for k in ["raw_reject_line_pieces", "raw_on_line_peak_margin", "raw_line_peak_margin", "raw_line_peak_ceiling", "raw_round_keep_ratio", "raw_round_keep_min_roundness", "raw_round_keep_ring_level"] {
+            json.as_object_mut().unwrap().remove(k);
+        }
+        let old: MarkerTrackerConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(old, MarkerTrackerConfig::default());
+        assert!(!old.line_pieces_on());
+        // The record keeps every parameter.
+        let rec = dark.line_pieces_json();
+        assert_eq!(rec["enabled"], true);
+        assert_eq!((rec["line_peak_margin"].as_f64(), rec["round_keep_ratio"].as_f64()), (Some(50.0), Some(1.3f32 as f64)));
+        assert_eq!(MarkerTrackerConfig::default().line_pieces_json()["enabled"], false);
+    }
+
+    #[test]
     fn single_line_config_lowers_the_contrast_and_blurs_raw_pairs_only() {
         let c = MarkerTrackerConfig::single_line();
         assert!(c.raw_min_contrast < MarkerTrackerConfig::default().raw_min_contrast);
         assert_eq!((c.raw_smooth_px, MarkerTrackerConfig::default().raw_smooth_px), (2, 0));
+        assert_eq!((c.raw_line_peak_margin, c.raw_line_peak_ceiling), (0.0, 0.0), "dim Single Line markers must not require peak > laser line");
         assert_eq!(c.detector, MarkerTrackerConfig::default().detector, "lit (rectified) images unchanged");
+        assert!(!c.line_pieces_on(), "Single Line keeps the old detector");
+        assert!(!MarkerTrackerConfig::default().line_pieces_on(), "General / Reflective / Outdoor / Parallel Lines keep the old detector");
+        let dark = MarkerTrackerConfig::cross_lines_dark();
+        assert!(dark.raw_reject_line_pieces && dark.raw_line_peak_margin > 0.0 && dark.raw_line_peak_ceiling > 0.0 && dark.raw_round_keep_ratio > 0.0);
+        assert_eq!(dark.clone().without_line_pieces(), MarkerTrackerConfig::default());
+        assert_eq!(dark.detector, MarkerTrackerConfig::default().detector, "non-laser rectified images unchanged");
     }
 
     #[test]
@@ -1532,5 +2454,498 @@ pub(crate) mod tests {
         assert_eq!(hint.kind, HintKind::Fixed);
         assert!(hint.pose.translation.distance(truth.translation) < 0.5);
         assert_eq!(tracker.map().lock().unwrap().len(), 20, "fixed map does not grow");
+    }
+
+    /// A continued pass: the map of the first session, the scanner put down and picked up again
+    /// 100 mm and 30 deg away from where that session ended.
+    #[test]
+    fn a_seeded_map_locates_a_moved_scanner_and_never_anchors_at_the_last_pose() {
+        let world: Vec<Vec3> = constellation(42, 40).into_iter().map(|p| Vec3::new(p.x * 1.5, p.y, p.z)).collect();
+        let cfg = MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..Default::default() };
+        let mut seed = MarkerMap::new();
+        for p in world.iter().filter(|p| p.x < 30.0) {
+            seed.add(*p, 6.0);
+        }
+        let seeded = seed.len();
+        let mut tracker = MarkerTracker::new(cfg);
+        tracker.seed_map(seed);
+        assert!(tracker.is_seeded() && !tracker.located());
+        // Where the first session ended: the slam tracker's pose when the continued one starts.
+        let stale = pose(0.0, 0.0, -0.52, Vec3::new(-70.0, -60.0, 10.0));
+        let mut last = stale;
+        let mut fixed_at = None;
+        for i in 0..30u64 {
+            let t = i as f32 * 0.04;
+            let truth = pose(0.05 * t.sin(), 0.0, 0.25 * t, Vec3::new(30.0 * t, 8.0 * t, 3.0 * t.sin()));
+            let hint = tracker.estimate(&render(&world, &truth, i), &last);
+            if let Some(h) = hint.filter(|h| h.kind == HintKind::Fixed) {
+                fixed_at.get_or_insert(i);
+                assert!(h.pose.translation.distance(truth.translation) < 0.8, "frame {i}: a fixed pose off the truth: {:?}", h.pose);
+                assert!(rotation_delta(&h.pose, &truth) < 0.006, "frame {i}");
+                last = h.pose;
+            }
+            assert_ne!(hint.map(|h| h.pose), Some(stale), "frame {i}: nothing is anchored at the stale pose");
+        }
+        let fixed_at = fixed_at.expect("located");
+        assert!(fixed_at < reloc_frames(&tracker.config), "located within the confirmation frames: {fixed_at}");
+        assert!(tracker.located());
+        let map = tracker.map();
+        let map = map.lock().unwrap();
+        assert!(map.len() > seeded, "markers first seen in this session join the map once located: {} of {seeded}", map.len());
+        // The seeded markers stay where they were.
+        for m in map.markers.iter().take(seeded) {
+            let truth = world.iter().map(|w| w.distance(m.pos())).fold(f32::INFINITY, f32::min);
+            assert!(truth < 0.5, "seeded marker {} moved {truth:.2} mm", m.id);
+        }
+    }
+
+    fn reloc_frames(c: &MarkerTrackerConfig) -> u64 {
+        c.reloc_confirm_frames as u64 + 1
+    }
+
+    #[test]
+    fn a_seeded_map_that_does_not_match_gives_no_fixed_pose() {
+        // The markers of another set-up: nothing in view fits the seed.
+        let world = constellation(8, 20);
+        let other: Vec<Vec3> = constellation(99, 20).into_iter().map(|p| p + Vec3::new(400.0, 0.0, 0.0)).collect();
+        let mut seed = MarkerMap::new();
+        for p in &other {
+            seed.add(*p, 6.0);
+        }
+        let mut tracker = MarkerTracker::new(MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..Default::default() });
+        tracker.seed_map(seed);
+        let mut last = Transform::default();
+        for i in 0..10u64 {
+            let truth = pose(0.0, 0.0, 0.02 * i as f32, Vec3::new(2.0 * i as f32, 0.0, 0.0));
+            let hint = tracker.estimate(&render(&world, &truth, i), &last);
+            assert!(hint.is_none_or(|h| h.kind != HintKind::Fixed), "frame {i}: {:?}", tracker.report());
+            last = truth;
+        }
+        assert!(!tracker.located());
+        assert_eq!(tracker.map().lock().unwrap().len(), 20, "an unlocated seeded map does not grow");
+    }
+
+    #[test]
+    fn a_restarted_map_places_the_next_markers_at_their_own_frame_pose() {
+        let world = constellation(8, 20);
+        let mut tracker = MarkerTracker::new(MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..Default::default() });
+        // Anchored at a stale pose first.
+        let stale = pose(0.0, 0.0, 0.4, Vec3::new(50.0, 0.0, 0.0));
+        assert!(tracker.estimate(&render(&world, &Transform::default(), 0), &stale).is_some());
+        tracker.restart_map();
+        assert!(tracker.map().lock().unwrap().is_empty());
+        let at = pose(0.0, 0.0, 0.05, Vec3::new(5.0, 0.0, 0.0));
+        assert!(tracker.estimate(&render(&world, &at, 1), &stale).is_none(), "waits for the frame's own pose");
+        // The slam tracker placed frame 1 at `at`; frame 2 is a little further.
+        let next = pose(0.0, 0.0, 0.06, Vec3::new(6.0, 0.0, 0.0));
+        let hint = tracker.estimate(&render(&world, &next, 2), &at).expect("pose");
+        assert_eq!(hint.kind, HintKind::Fixed);
+        assert!(hint.pose.translation.distance(next.translation) < 0.5, "{:?}", hint.pose);
+    }
+
+    // --- Turntable passes with two marker sets (review of 2026-12-12) ---
+
+    /// The turntable axis in the sensor frame: the scene faces the sensor (planes y = const),
+    /// the axis runs along Y through x = 60, z = 0.
+    const AXIS: Vec3 = Vec3::new(60.0, 0.0, 0.0);
+
+    /// `n` points on the plane `y` between `r_min` and `r_max` from the axis, inside the IR view
+    /// and at least 15 mm from each other and from `others`.
+    fn ring(seed: u64, n: usize, y: f32, r_min: f32, r_max: f32, others: &[Vec3]) -> Vec<Vec3> {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let mut pts: Vec<Vec3> = Vec::new();
+        let mut tries = 0;
+        while pts.len() < n {
+            tries += 1;
+            assert!(tries < 100_000, "no room for {n} points");
+            let (a, r) = (next() * std::f32::consts::TAU, r_min + next() * (r_max - r_min));
+            let p = Vec3::new(AXIS.x + r * a.cos(), y, r * a.sin());
+            let visible = p.x / y > -0.2 && p.x / y < 0.58 && -p.z / y > -0.3 && -p.z / y < 0.32;
+            if visible && pts.iter().chain(others).all(|q| q.distance(p) > 15.0) {
+                pts.push(p);
+            }
+        }
+        pts
+    }
+
+    /// The turntable turned by `deg` about the axis: sensor <- turntable (world at frame 0).
+    fn turned(deg: f32) -> Transform {
+        let r = glam::Quat::from_rotation_y(deg.to_radians());
+        Transform::from_rotation_translation(r, AXIS - r * AXIS)
+    }
+
+    struct TurntableStep {
+        hint: Option<PoseHint>,
+        /// The true object pose (world <- sensor).
+        truth: Transform,
+    }
+
+    /// Runs a still sensor over a turntable turning `deg_per_frame`: `turning` (turntable frame =
+    /// sensor frame of frame 0) and `fixed` markers (the table). `region`: the depth's turntable
+    /// region and the frame from which on it is known.
+    fn turntable_run(tracker: &mut MarkerTracker, turning: &[Vec3], fixed: &[Vec3], frames: u64, deg_per_frame: f32, region: Option<(CarrierRegion, u64)>) -> Vec<TurntableStep> {
+        let mut last = Transform::default();
+        (0..frames)
+            .map(|k| {
+                let t = turned(deg_per_frame * k as f32);
+                let sensor: Vec<Vec3> = turning.iter().map(|p| t.transform_point3(*p)).chain(fixed.iter().copied()).collect();
+                let frame = render(&sensor, &Transform::default(), k);
+                tracker.set_turntable_region(region.filter(|(_, from)| k >= *from).map(|(r, _)| r));
+                let hint = tracker.estimate(&frame, &last);
+                if let Some(h) = hint {
+                    last = h.pose;
+                }
+                // `TRACE=1 cargo test ... -- --nocapture` prints every frame.
+                if std::env::var("TRACE").is_ok() {
+                    let r = tracker.report();
+                    let e = hint.map(|h| (rotation_delta(&h.pose, &t.inverse()).to_degrees(), h.pose.translation.distance(t.inverse().translation)));
+                    eprintln!("{k}: {:?} err {e:?} inl {} map {} split {:?}", hint.map(|h| h.kind), r.inliers, r.map_size, r.split);
+                }
+                TurntableStep { hint, truth: t.inverse() }
+            })
+            .collect()
+    }
+
+    fn split_tracker() -> MarkerTracker {
+        let mut tracker = MarkerTracker::new(MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..Default::default() });
+        tracker.enable_turntable_split();
+        tracker
+    }
+
+    /// Largest error of the fixed poses of `steps` against the truth (degrees, mm) and how many.
+    /// The world is the sensor frame of the frame that started the map (`origin`, the truth's
+    /// pose there).
+    fn fixed_errors(steps: &[TurntableStep], origin: &Transform) -> (f32, f32, usize) {
+        let mut out = (0.0f32, 0.0f32, 0);
+        for s in steps {
+            if let Some(h) = s.hint.filter(|h| h.kind == HintKind::Fixed) {
+                let want = compose(&origin.inverse(), &s.truth);
+                out.0 = out.0.max(rotation_delta(&h.pose, &want).to_degrees());
+                out.1 = out.1.max(h.pose.translation.distance(want.translation));
+                out.2 += 1;
+            }
+        }
+        out
+    }
+
+    /// The truth at the first frame with a hint (where the map started).
+    fn origin(steps: &[TurntableStep]) -> Transform {
+        steps.iter().find(|s| s.hint.is_some()).expect("a hint").truth
+    }
+
+    #[test]
+    fn stickers_on_a_box_top_do_not_turn_the_turntables_markers_into_table_markers() {
+        // A box top with 5 stickers 50 mm above a turntable with 6 (no table stickers): the
+        // markers' two layers take the box top for the turntable top in the first frames, the
+        // depth's region (the real top, y = 300) comes from frame 3 on, as the turntable filter
+        // gives it. Before the review the 6 turntable stickers stayed table markers for good
+        // (scene map, never the object's) and the scene pose followed the turntable.
+        let turntable = ring(3, 6, 300.0, 35.0, 85.0, &[]);
+        let box_top = ring(4, 5, 250.0, 0.0, 40.0, &turntable);
+        let turning: Vec<Vec3> = box_top.iter().chain(&turntable).copied().collect();
+        let depth = CarrierRegion { normal: -Vec3::Y, offset: -300.0, center: Vec3::new(AXIS.x, 300.0, 0.0), radius_mm: 110.0, height_mm: 90.0, plane_tol_mm: 3.0 };
+        let mut tracker = split_tracker();
+        let steps = turntable_run(&mut tracker, &turning, &[], 45, 2.0, Some((depth, 3)));
+        assert!(steps[0].hint.is_some(), "the box top's stickers start the map at once");
+        let (deg, mm, fixed) = fixed_errors(&steps, &origin(&steps));
+        assert!(fixed >= 40 && deg < 0.5 && mm < 2.0, "{fixed} fixed, {deg:.2} deg / {mm:.2} mm");
+        assert!(tracker.scene_markers().is_empty(), "no turntable sticker in the table's map: {:?}", tracker.scene_markers());
+        assert!(tracker.scene_motion().is_none(), "no scene pose following the turntable");
+        let map = tracker.map().lock().unwrap().positions();
+        let on_turntable = turntable.iter().filter(|p| map.iter().any(|q| q.distance(**p) < 2.0)).count();
+        assert!(on_turntable >= 5, "the turntable's stickers joined the object's map ({on_turntable} of 6, map {})", map.len());
+    }
+
+    #[test]
+    fn a_small_object_with_three_stickers_in_its_cylinder_starts_on_the_rim_markers() {
+        // The depth's capture cylinder (the object's, radius 40 mm) holds 3 turntable stickers,
+        // 4 more sit near the rim, 6 on the table 10 mm lower. Before the review every frame
+        // waited for a fourth marker in the cylinder and the pass never started.
+        let inside = ring(7, 3, 300.0, 5.0, 35.0, &[]);
+        let rim = ring(8, 4, 300.0, 60.0, 90.0, &inside);
+        let table = ring(9, 6, 310.0, 100.0, 125.0, &[inside.clone(), rim.clone()].concat());
+        let region = CarrierRegion { normal: -Vec3::Y, offset: -300.0, center: Vec3::new(AXIS.x, 300.0, 0.0), radius_mm: 40.0, height_mm: 80.0, plane_tol_mm: 3.0 };
+        let turning: Vec<Vec3> = inside.iter().chain(&rim).copied().collect();
+        let mut tracker = split_tracker();
+        let steps = turntable_run(&mut tracker, &turning, &table, 30, 2.0, Some((region, 0)));
+        assert!(steps[0].hint.is_some_and(|h| h.kind == HintKind::Fixed), "the first frame starts the map");
+        let (deg, mm, fixed) = fixed_errors(&steps, &origin(&steps));
+        assert!(fixed >= 28 && deg < 0.5 && mm < 2.0, "{fixed} fixed, {deg:.2} deg / {mm:.2} mm");
+        let map = tracker.map().lock().unwrap().positions();
+        assert!(map.iter().all(|q| turning.iter().any(|p| p.distance(*q) < 2.0)), "only turntable stickers in the map: {map:?}");
+        assert!(tracker.scene_markers().len() >= 5, "the table's stickers are the scene: {}", tracker.scene_markers().len());
+    }
+
+    #[test]
+    fn without_a_region_a_weak_turntable_group_takes_the_pose_back_from_more_table_markers() {
+        // A turntable as thin as a sticker (one marker layer: no region), 5 stickers on it and 8
+        // on the table around it. The first map holds both; the near fit follows the table (no
+        // motion). Before the review only a turntable group of 6 or more moved the table's
+        // markers out, so this pass stayed at "no motion".
+        let turntable = ring(11, 5, 300.0, 35.0, 85.0, &[]);
+        let table = ring(12, 8, 300.0, 100.0, 130.0, &turntable);
+        let mut tracker = split_tracker();
+        let steps = turntable_run(&mut tracker, &turntable, &table, 50, 2.0, None);
+        // From frame 25 on (after the streak and the relabelling) the pose follows the turn.
+        let (deg, mm, fixed) = fixed_errors(&steps[25..], &origin(&steps));
+        assert!(fixed >= 20 && deg < 0.5 && mm < 2.0, "{fixed} fixed from frame 25, {deg:.2} deg / {mm:.2} mm");
+        assert!(tracker.report().split.is_some_and(|r| r.relabelled >= 6), "{:?}", tracker.report().split);
+        let map = tracker.map().lock().unwrap().positions();
+        assert!(map.iter().all(|q| turntable.iter().any(|p| p.distance(*q) < 2.0)), "only turntable stickers left in the map: {} markers", map.len());
+    }
+
+    #[test]
+    fn review_weak_matches_need_consistent_rotation() {
+        let mut history = None;
+        for (i, axis) in [Vec3::Y, Vec3::X, Vec3::Z, Vec3::X].into_iter().enumerate() {
+            let q = glam::Quat::from_axis_angle(axis, (4.0 + i as f32).to_radians());
+            assert!(!weak_fit(&mut history, i as u64, vec![1,2,3,4], q), "chance fit {i}");
+        }
+    }
+
+    #[test]
+    fn review_one_marker_layer_survives_global_phase_one() {
+        let mut t = crate::GlobalMarkerSession::phase1(MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..Default::default() });
+        t.enable_turntable_split();
+        let dots = ring(11, 9, 300.0, 35.0, 85.0, &[]);
+        turntable_run(&mut t, &dots, &[], 20, 0.3, None);
+        let map = t.map();
+        let ids: Vec<_> = map.lock().unwrap().markers.iter().map(|m| m.id).collect();
+        assert!(ids.len() >= 6);
+        let (stored, _) = crate::StoredMarkerMap::captured("single layer", &map, &t.observations());
+        assert!(ids.iter().all(|id| stored.map.markers.iter().any(|m| m.id == *id && m.observations >= 2)));
+    }
+
+    #[test]
+    fn a_slow_turn_separates_even_with_only_five_turning_stickers() {
+        let moving = ring(11, 5, 300.0, 35.0, 85.0, &[]);
+        let fixed = ring(12, 8, 300.0, 100.0, 130.0, &moving);
+        let mut tracker = split_tracker();
+        let steps = turntable_run(&mut tracker, &moving, &fixed, 200, 0.06, None);
+        let (deg, _, n) = fixed_errors(&steps[150..], &origin(&steps));
+        assert!(n >= 40 && deg < 1., "{n} fixed, {deg} degrees");
+    }
+
+    #[test]
+    fn auto_detects_a_late_slow_turn_without_a_rate_threshold() {
+        let moving = ring(11, 5, 300.0, 35.0, 85.0, &[]);
+        let fixed = ring(12, 8, 300.0, 100.0, 130.0, &moving);
+        let mut tracker = MarkerTracker::new(MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..Default::default() });
+        let mut probe = MotionProbe::default();
+        for k in 0..800u64 {
+            let turn = turned(k.saturating_sub(180) as f32 * 0.01);
+            let world: Vec<_> = moving.iter().map(|p| turn.transform_point3(*p)).chain(fixed.iter().copied()).collect();
+            let frame = render(&world, &turned(k as f32 * 0.018), k);
+            tracker.estimate(&frame, &Transform::default());
+            if probe.observe(&tracker) {
+                assert!(k > 180);
+                return;
+            }
+        }
+        panic!("no switch after six degrees");
+    }
+
+    #[test]
+    fn a_handheld_orbit_of_static_stickers_never_suggests_a_turntable() {
+        let scene = ring(12, 16, 300.0, 35.0, 125.0, &[]);
+        let mut tracker = MarkerTracker::new(MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..Default::default() });
+        let mut last = Transform::default();
+        let mut probe = MotionProbe::default();
+        for k in 0..180 {
+            let frame = render(&scene, &turned(k as f32 * 0.2), k);
+            if let Some(h) = tracker.estimate(&frame, &last) {
+                last = h.pose;
+            }
+            assert!(!tracker.report().two_sets, "false motion at {k}");
+            assert!(!probe.observe(&tracker), "false Auto switch at {k}");
+        }
+    }
+
+    #[test]
+    fn the_two_set_search_runs_only_where_its_result_is_used() {
+        assert!(two_set_check_due(true, MapMode::Build, 7), "turntable pass building its map: every frame");
+        assert!(!two_set_check_due(true, MapMode::Fixed, 8), "turntable pass on a stored map (GM step 2): never");
+        assert!(two_set_check_due(false, MapMode::Build, 8) && !two_set_check_due(false, MapMode::Build, 9), "handheld: every fourth frame");
+        assert!(two_set_check_due(false, MapMode::Fixed, 8), "handheld GM step 2: the hint, every fourth frame");
+    }
+
+    #[test]
+    fn cross_lines_dark_rejects_rim_comb_and_glue_lump_while_tracking_real_markers() {
+        use crate::detect::tests::{draw_ellipse_max, draw_gaussian_arc, draw_gaussian_line};
+        use scancraft_core::{RawCamera, StereoRectification};
+
+        // POP 4 blue calibration geometry at 1280x1024 (raw pair triggers the laser-mode rules).
+        const W: u32 = 1280;
+        const H: u32 = 1024;
+        const FX: f64 = 1482.669;
+        const CX_L: f64 = 340.440;
+        const CX_R: f64 = 950.008;
+        const CY: f64 = 485.670;
+        const BASELINE: f32 = 118.63;
+        let raw_cam = |cx: f64| RawCamera {
+            fx: FX,
+            fy: FX,
+            cx,
+            cy: CY,
+            distortion: [0.0; 5],
+            raw_to_rectified: [FX, 0.0, cx, 0.0, FX, CY, 0.0, 0.0, 1.0],
+        };
+        let rig = Arc::new(StereoRig {
+            width: W,
+            height: H,
+            intrinsics: PinholeIntrinsics { fx: FX as f32, fy: FX as f32, cx: CX_L as f32, cy: CY as f32 },
+            baseline_mm: BASELINE,
+            disparity_offset_px: 0.0,
+            calibration_set: "blue".into(),
+            rectification: Some(StereoRectification { left: raw_cam(CX_L), right: raw_cam(CX_R), right_cx: CX_R }),
+        });
+        let geo = StereoGeometry::from_rig(&rig, (CX_R - CX_L) as f32);
+
+        // 7 real stickers on marker blocks around the sprayed part (4×6 mm + 3×3 mm, peaks 175-250).
+        let real_stickers: [(Vec3, f32, f32); 7] = [
+            (Vec3::new(5.0, 290.0, 58.0), 3.0, 250.0),
+            (Vec3::new(65.0, 295.0, 62.0), 3.0, 225.0),
+            (Vec3::new(125.0, 305.0, 50.0), 3.0, 190.0),
+            (Vec3::new(10.0, 300.0, -52.0), 3.0, 240.0),
+            (Vec3::new(72.0, 292.0, -56.0), 1.5, 210.0),
+            (Vec3::new(130.0, 310.0, -44.0), 1.5, 175.0),
+            (Vec3::new(145.0, 298.0, 6.0), 1.5, 235.0),
+        ];
+
+        // False 3D laser-line sites on the marker-free part:
+        // - two widened rim-step pieces (2.8 mm, 3.2 mm; peaks 82, 104),
+        // - one offset glue-lump segment (5.5 mm; peak 96),
+        // - one curved relief arc apex (3.0 mm; peak 88).
+        let false_sites: [(Vec3, f32, f32, f32, bool); 4] = [
+            (Vec3::new(36.0, 285.0, 14.0), 1.5, 1.1, 82.0, true),   // rim step 1 (on line)
+            (Vec3::new(74.0, 286.0, 18.0), 1.7, 1.2, 104.0, true),  // rim step 2 (on line)
+            (Vec3::new(98.0, 282.0, -10.0), 2.8, 1.3, 96.0, false), // disconnected glue lump
+            (Vec3::new(50.0, 288.0, -18.0), 1.6, 1.1, 88.0, true),  // curved relief arc apex
+        ];
+
+        let mut frames = Vec::new();
+        let mut truths = Vec::new();
+        for i in 0..16u64 {
+            let t = i as f32;
+            let truth = pose(0.0, 0.0, 0.008 * t, Vec3::new(2.2 * t, 0.5 * (t * 0.4).sin(), 1.1 * (t * 0.3).sin()));
+            let inv = truth.inverse();
+            let (mut l, mut r) = (blank(W, H, 16), blank(W, H, 16));
+            let line_angle = if i % 2 == 0 { 1.18f32 } else { std::f32::consts::PI - 1.18 };
+            // Background fan of parallel laser lines of the active Cross Lines family.
+            for img in [&mut l, &mut r] {
+                for k in 0..11 {
+                    draw_gaussian_line(img, 90.0 + k as f32 * 115.0 + (i as f32 * 3.0) % 40.0, 512.0, line_angle, 1.4, 88.0);
+                }
+            }
+            // Project false laser-line pieces onto the sprayed part.
+            for &(p, ra_mm, rb_mm, peak, on_line) in &false_sites {
+                let s = inv.transform_point3(p);
+                let Some((pl, pr)) = geo.project(s) else { continue };
+                let (ra, rb) = (ra_mm * geo.fx / s.y, rb_mm * geo.fx / s.y);
+                for (img, pt) in [(&mut l, pl), (&mut r, pr)] {
+                    if on_line {
+                        if (peak - 88.0).abs() < 1.0 {
+                            draw_gaussian_arc(img, pt.x - 40.0, pt.y, 40.0, -1.0, 1.0, 1.5, 86.0);
+                        } else {
+                            draw_gaussian_line(img, pt.x, pt.y, line_angle, 1.4, 88.0);
+                        }
+                    }
+                    draw_ellipse_max(img, pt.x, pt.y, ra, rb, 0.2, peak);
+                }
+            }
+            // Project real retro-reflective stickers (clear a dark ring around uncrossed stickers,
+            // leave sticker 2 crossed by a laser line to verify crossed real stickers stay tracked).
+            for (idx, &(p, rad_mm, peak)) in real_stickers.iter().enumerate() {
+                let s = inv.transform_point3(p);
+                let Some((pl, pr)) = geo.project(s) else { continue };
+                let rad = rad_mm * geo.fx / s.y;
+                for (img, pt) in [(&mut l, pl), (&mut r, pr)] {
+                    draw_ellipse(img, pt.x, pt.y, rad + 9.0, rad + 9.0, 0.0, 16.0);
+                    draw_ellipse(img, pt.x, pt.y, rad, rad, 0.0, peak);
+                    if idx == 2 {
+                        draw_gaussian_line(img, pt.x, pt.y, line_angle, 1.4, 92.0);
+                    }
+                }
+            }
+            let mut f = SensorFrame::new(i, i * 33);
+            f.ir = Some(IrImages { left: l, right: Some(r), rectified: false, rig: Some(rig.clone()) });
+            frames.push(f);
+            truths.push(truth);
+        }
+
+        let run = |cfg: MarkerTrackerConfig| {
+            let mut tracker = MarkerTracker::new(cfg);
+            let mut last = Transform::default();
+            let (mut det_l, mut det_r, mut tri, mut fixed) = (0usize, 0usize, 0usize, 0usize);
+            let mut max_err = 0.0f32;
+            for (f, truth) in frames.iter().zip(&truths) {
+                let hint = tracker.estimate(f, &last);
+                let r = tracker.report();
+                det_l += r.detected_left;
+                det_r += r.detected_right;
+                tri += r.triangulated;
+                if let Some(h) = hint.filter(|h| h.kind == HintKind::Fixed) {
+                    fixed += 1;
+                    max_err = max_err.max(h.pose.translation.distance(truth.translation));
+                    last = h.pose;
+                }
+            }
+            let map = tracker.map().lock().unwrap().clone();
+            (det_l, det_r, tri, fixed, max_err, map)
+        };
+
+        let old_cfg = MarkerTrackerConfig::cross_lines_dark().without_line_pieces();
+        let (bl, br, bt, bf, _berr, bmap) = run(old_cfg);
+        let (al, ar, at, af, aerr, amap) = run(MarkerTrackerConfig::cross_lines_dark());
+
+        eprintln!(
+            "cross_lines_dark synthetic 16f: BEFORE det L={bl} R={br} tri={bt} map={} fixed={bf} | AFTER det L={al} R={ar} tri={at} map={} fixed={af} max_err={aerr:.3} mm",
+            bmap.len(),
+            amap.len()
+        );
+
+        // Pre-change baseline fails: false rim/lump/arc blobs are detected, triangulated and added to the map.
+        assert!(bmap.len() > real_stickers.len(), "expected false map entries before the fix, got {}", bmap.len());
+        assert!(bt > at, "expected fewer triangulations after dropping false pieces: before {bt} vs after {at}");
+
+        // After fix: zero false map entries, all 7 real stickers mapped, every frame tracked cleanly.
+        assert_eq!(amap.len(), real_stickers.len(), "map must contain only the {} real stickers: {:?}", real_stickers.len(), amap.markers);
+        for m in &amap.markers {
+            let best = real_stickers.iter().map(|(p, _, _)| p.distance(m.pos())).fold(f32::MAX, f32::min);
+            assert!(best < 0.8, "map marker {:?} is {best:.2} mm from any real sticker", m);
+        }
+        assert_eq!(af, frames.len(), "every frame should track with a fixed pose without delay");
+        assert_eq!(al, real_stickers.len() * frames.len(), "exact real-sticker left detections");
+        assert_eq!(ar, real_stickers.len() * frames.len(), "exact real-sticker right detections");
+        assert_eq!(at, real_stickers.len() * frames.len(), "exact real-sticker triangulations");
+        assert!(aerr < 0.5, "pose error {aerr:.3} mm");
+    }
+
+    /// Cost of the two-set search on large maps (`TwoSetLimits`).
+    /// `cargo test --release -p scancraft-markers two_set_search_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn two_set_search_cost() {
+        use std::time::Instant;
+        let cfg = MarkerTrackerConfig::default();
+        for limits in [TwoSetLimits::TURNTABLE, TwoSetLimits::HINT] {
+            for &(n_map, n_src) in &[(60usize, 6usize), (120, 12), (120, 20), (299, 6), (299, 10), (299, 20)] {
+                let world: Vec<Vec3> = constellation(5, n_map).into_iter().map(|p| Vec3::new(p.x * 4.0, p.y, p.z * 4.0)).collect();
+                // The fit used one map marker; the other markers of the frame are new dots with no
+                // partner (no early exit).
+                let m = RigidMatch { transform: Transform::default(), pairs: vec![(0, 0)], rms_mm: 0.1 };
+                let mut positions = vec![world[0]];
+                positions.extend(constellation(77, n_src).into_iter().map(|p| p + Vec3::new(900.0, 0.0, 0.0)));
+                let t0 = Instant::now();
+                for _ in 0..5 {
+                    let _ = second_set(&positions, &world, &m, &cfg, limits);
+                }
+                eprintln!("{limits:?}: map {n_map}, {n_src} unmatched: {:.2} ms", t0.elapsed().as_secs_f64() * 200.0);
+            }
+        }
     }
 }

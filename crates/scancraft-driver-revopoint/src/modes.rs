@@ -66,7 +66,7 @@ pub fn pop4_modes() -> ModeSupport {
         combinations.push((CrossLines, Color, object));
     }
 
-    ModeSupport {
+    let mut modes = ModeSupport {
         light_sources: vec![
             (FullFieldHd, Availability::Available),
             (VcselRapid, Availability::Available),
@@ -89,7 +89,9 @@ pub fn pop4_modes() -> ModeSupport {
             (General, Availability::Available),
             (Dark, Availability::Available),
             (Face, Availability::Available),
-            (Reflective, later("Only with the blue laser lines")),
+            // Shiny / Metallic is offered with the blue laser lines only: that is a rule of the
+            // combination table below (requirements F10), not a missing preset.
+            (Reflective, Availability::Available),
             (Outdoor, Availability::Available),
             (Head, Availability::Unsupported),
             (Body, Availability::Unsupported),
@@ -97,7 +99,10 @@ pub fn pop4_modes() -> ModeSupport {
             (Large, Availability::Unsupported),
         ],
         combinations,
-    }
+        info: Default::default(),
+    };
+    modes.info = crate::mode_texts::describe(&modes);
+    modes
 }
 
 /// Light sources the USB link carries (the stream decodes, measured with `mode_check`) that are
@@ -236,6 +241,19 @@ mod tests {
         assert!(!m.is_valid_combination(LightSource::CrossLines, TrackingMode::Feature, ObjectType::General));
         assert!(m.is_valid_combination(LightSource::CrossLines, TrackingMode::Marker, ObjectType::Reflective));
         assert_eq!(m.light(LightSource::ParallelLines), Availability::Unsupported);
+        // Shiny / Metallic is a rule of the combination table: it starts with the laser lines
+        // (Marker, Global Marker, Color for Cross Lines) and not with the other scan modes.
+        for tracking in [TrackingMode::Marker, TrackingMode::GlobalMarker] {
+            assert!(m.can_scan(LightSource::CrossLines, tracking, ObjectType::Reflective));
+            assert!(m.can_scan(LightSource::SingleLine, tracking, ObjectType::Reflective));
+        }
+        assert!(m.can_scan(LightSource::CrossLines, TrackingMode::Color, ObjectType::Reflective));
+        assert!(!m.can_scan(LightSource::SingleLine, TrackingMode::Color, ObjectType::Reflective));
+        for light in [LightSource::FullFieldHd, LightSource::VcselRapid, LightSource::HybridHd] {
+            for tracking in TrackingMode::ALL {
+                assert!(!m.can_scan(light, tracking, ObjectType::Reflective), "{light:?} {tracking:?}");
+            }
+        }
         // VCSEL Rapid: General/Dark/Face/Outdoor (Outdoor only with VCSEL), host stereo on the
         // 640x1024 slot pair (vcsel.md).
         for object in [ObjectType::General, ObjectType::Dark, ObjectType::Face, ObjectType::Outdoor] {

@@ -24,7 +24,7 @@ fn main() {
         eprintln!("usage: desk_depth_check <vcsel raw.bin> <camparam.yaml> <nx,ny,nz,offset>...");
         std::process::exit(2);
     }
-    let capture = std::fs::read(&args[1]).expect("recording");
+    let capture = scancraft_driver::recording::read_file(&args[1]).expect("recording");
     let yaml = std::fs::read_to_string(&args[2]).expect("camparam.yaml");
     // Planes to judge: the first is the laser reference plane, more can follow (alternatives).
     let planes: Vec<(Vec3, f32)> = args[3..]

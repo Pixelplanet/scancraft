@@ -25,6 +25,6 @@ impl DepthSource for HybridStereoDepth {
         let (right, rig) = (ir.right.as_ref()?, ir.rig.as_ref()?);
         let depth = hybrid_depth(&ir.left, right, frame.fringes.as_ref(), rig, &self.params);
         let cloud = depth.to_point_cloud(self.params.min_mm, self.params.max_mm);
-        (!cloud.is_empty()).then(|| FrameGeometry { cloud, depth: Some(depth) })
+        (!cloud.is_empty()).then(|| FrameGeometry { cloud, depth: Some(depth), depth_cropped: false })
     }
 }

@@ -63,7 +63,7 @@ fn main() {
         eprintln!("usage: vcsel_replay <rec.bin> <camparam.yaml> [frames]");
         std::process::exit(2);
     }
-    let capture = std::fs::read(&args[1]).expect("recording");
+    let capture = scancraft_driver::recording::read_file(&args[1]).expect("recording");
     let yaml = std::fs::read_to_string(&args[2]).expect("camparam.yaml");
     let limit: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
     let calibration = Arc::new(DeviceCalibration::new(StereoCalibration::parse(&yaml).expect("calibration")));

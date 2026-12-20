@@ -45,13 +45,16 @@ pub struct LinesWithDots {
     calibration: Arc<DeviceCalibration>,
     /// Red (dots) -> blue (lines) frame, see [`DeviceCalibration::red_to_blue`].
     red_to_blue: Option<scancraft_core::Transform>,
+    /// The laser exposure sent as `0xb08` (the preset's or the user's; no automatic one here).
+    exposure: super::laser::LaserExposure,
 }
 
 impl LinesWithDots {
     /// The stream layout of this mode (what [`super::layout_for`] reports for it).
     pub const LAYOUT: FrameLayout = FrameLayout::DotsAndLines;
 
-    pub fn new(object: ObjectType, calibration: Arc<DeviceCalibration>) -> Result<Self, DriverError> {
+    /// `user_exposure_us`: the user's laser exposure (`ScanConfig::laser_exposure_us`).
+    pub fn new(object: ObjectType, calibration: Arc<DeviceCalibration>, user_exposure_us: Option<u32>) -> Result<Self, DriverError> {
         let preset = laser_preset(LinePattern::Cross, object)
             .ok_or_else(|| DriverError::InvalidParameter(format!("{} is not available with Cross Lines", object.label())))?;
         let line_rig = calibration
@@ -64,7 +67,8 @@ impl LinesWithDots {
         if red_to_blue.is_none() {
             log::warn!("Cross Lines + Color: no red-to-blue camera transform (raw camera models missing); the lines take the dot pose as is");
         }
-        Ok(Self { preset, line_rig, calibration, red_to_blue })
+        let exposure = super::laser::LaserExposure::for_lines(preset.laser_exposure_us, user_exposure_us);
+        Ok(Self { preset, line_rig, calibration, red_to_blue, exposure })
     }
 }
 
@@ -85,6 +89,10 @@ impl ModeStream for LinesWithDots {
     /// The DSP sets projector type 14 (`ZX_MULTI_CROSS_LINE_ADD_SPECKLE`) itself for this format;
     /// Revo sends it again. `0xb1b` = dot-projector level, `0x48d 255 1` = line level,
     /// `0xb08` = laser exposure, `0xb1c` = minimum trigger interval.
+    fn setup_label(&self) -> &'static str {
+        "the lasers and the dot projector"
+    }
+
     async fn configure(&self, ctl: &Control) -> Result<(), DriverError> {
         let p = &self.preset;
         ctl.preisp("0x707 200 600").await?;
@@ -93,13 +101,25 @@ impl ModeStream for LinesWithDots {
         ctl.preisp(&format!("0x903 {:#x}", p.gain as u32 * 0x10)).await?;
         ctl.preisp("0xb11 6000").await?;
         ctl.preisp("0xb01 0").await?;
-        ctl.preisp(&format!("0x910 {}", frame_us(ctl.safe_during_stream()))).await?;
+        let us = frame_us(ctl.safe_during_stream());
+        log::info!(
+            "laser frame time 0x910 {us} µs ({})",
+            super::laser::frame_us_source(super::laser::env_u32("SCANCRAFT_LASER_FRAME_US").is_some(), ctl.safe_during_stream())
+        );
+        ctl.preisp(&format!("0x910 {us}")).await?;
         ctl.preisp("0x911 300").await?;
         ctl.preisp("0xb1b 170").await?;
         ctl.preisp("0x48d 255 1").await?;
-        ctl.preisp(&format!("0xb08 {}", p.laser_exposure_us)).await?;
+        ctl.preisp(&format!("0xb08 {}", self.exposure.us())).await?;
         ctl.preisp("0xb1c 50000").await?;
         ctl.preisp("0xb04 1").await
+    }
+
+    /// None: a `DeviceParam::LaserExposure` during this stream is kept for the next start, never
+    /// sent into it (a runtime `0xb08` in the lines + dots stream was never seen from Revo [I];
+    /// confirmed only for the plain laser stream, laser.md §3 [C]).
+    fn laser_exposure(&self) -> Option<super::laser::LaserExposure> {
+        None
     }
 
     fn to_sensor_frame(&mut self, decoded: DecodedFrame, frame_index: u64) -> Option<SensorFrame> {

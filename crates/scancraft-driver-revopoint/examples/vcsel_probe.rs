@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let capture = std::fs::read(&args[1]).expect("capture");
+    let capture = scancraft_driver::recording::read_file(&args[1]).expect("capture");
     let out = PathBuf::from(args.get(2).map(String::as_str).unwrap_or("."));
     let pick: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(5);
     std::fs::create_dir_all(&out).unwrap();

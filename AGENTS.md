@@ -840,3 +840,103 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   live AI mask (test), a marker check that drops stored planes marks them online, and
   `laser_cross_classify CALIBRATE_TO` calibrates like the app. Workspace tests pass (app 491); the
   scraper replay is unchanged (median 0.21 mm from Revo's cloud). Live scanner checks still open.
+- 2026-12-10 (agent pool, branch `agent/j-20261210-153546-9e81`) — **Compressed raw recordings**
+  (`scan-sessions.md` §8): a USB laser scan at 104 fps wrote ~280 MB/s and a laptop SSD dropped 92
+  records. `RawRecorder` now compresses each record with zstd level 1 on 2-4 worker threads (only
+  when smaller; order kept) into a chunked file (8-byte header, 10-byte chunk headers); readers
+  (`recording::{open_span, open_file, read_file}`, `container::RecordReader`, `decode_recording*`,
+  the replay) take old plain files too, appending keeps a file's form, new optional counters
+  `bytes_in`, `records_compressed`, `compression_ratio`, `container` in capture.json. Synthetic laser
+  frames: ratio 2.5-5, 2 threads >= 580 MB/s in. Real sensor ratio and an MSVC build not checked.
+- 2026-12-11 (branch `agent/ff-marker`) — **Full-field HD + Marker quality** (user: "very bad"
+  against a laser pass of the same scene; `docs/reports/2026-12-11-ff-marker-quality.md`). Depth
+  is ~16 ms later than the IR pair whose marker pose places it: over USB each frame now waits for
+  the next marker pose and is fused at the interpolated pose (`scancraft-pipeline/src/depth_timing.rs`),
+  frames whose surface moves above 200 mm/s (sliding or turning) are not fused and the state says
+  Slow above 80 mm/s. Marker-placed dense
+  depth fuses by `scancraft_slam::DenseMarkerFusion` (merge along the normal, 3 observations,
+  1 mm carve, conflict gate). Replay of the private recordings: median to the laser surface
+  0.915 -> 0.324 mm, within 0.5 mm 31 -> 63 %, patch std 0.365/0.335 -> 0.256/0.208 mm (target 0.18 needs the
+  pose refinement, kept off); laser, Feature and VCSEL replays unchanged. Review fixes (report §7):
+  speed gates by surface speed, pass flag `dense_marker_fusion` (0.3.0 passes keep their fusion),
+  waiting frame fused at Pause, late keyframes on their own tracking.csv rows.
+- 2026-12-12 (branch `agent/qlz-replace`) — **QuickLZ decoder replaced for licence reasons.** The old
+  `crates/scancraft-driver-revopoint/src/quicklz.rs` turned out to be a close translation of the
+  GPL QuickLZ 1.5.0 C decoder, which cannot stay in this MIT/Apache project. It is superseded by a
+  slice-based level-1 decoder derived from the MIT/Apache `quicklz` crate 0.3.1 (ReSpeak/quicklz,
+  Flakebi; `apps/scancraft/ATTRIBUTION.md`), same public API; the old file stays in git history
+  only (`d742048`, `783bcf2`). The crate is now a dev-dependency (reference coder for the tests).
+  Stored blocks are accepted whatever their level bits (USB recorder flags `0x02`), compressed
+  level 3 is refused, corrupt or truncated blocks return an error. New tests: differential against
+  the crate (every length 0-1999 plus 4 KiB, 64 KiB and 700 KiB in five data flavours, also every
+  prefix), stored `0x02`, level 3, every truncation, random byte flips. Depth frame
+  (`tests/fixtures/pop4_depth_frame.bin`, 655 360 B out, `bench_depth_frame`): 1.5-2.0 ms per frame
+  depending on machine load (old decoder 1.8 ms, crate 2.7-3.6 ms in the same runs); prefix of
+  128 B 0.3 µs. `docs/protocol/framing.md` §5.1 corrected (short header: one byte per size).
+  Review fixes: the two recorded POP 4 frames (the scanner's own encoder) are now checked byte for
+  byte against the crate and a pinned SHA-256; compressed blocks with streaming-buffer bits (flags
+  bits 4-5) are refused; `copy_buffer_bytes` checked against a byte loop for distances 1-20; the
+  "Stream Mode" claim in framing.md / developer_handoff.md corrected (each packet is a
+  self-contained block). Tests: `cargo test --release -p scancraft-driver-revopoint --lib -- --skip
+  discovery`, **and the quicklz tests also without `--release`**
+  (`cargo test -p scancraft-driver-revopoint --lib quicklz`; only there do overflows panic).
+  Published builds up to 0.3.0 contain the old decoder: the user decides what to do with them
+  (`docs/open-issues.md` 4.13).
+- 2026-12-12 (branch `agent/turntable-markers`) — **Turntable passes with markers on the
+  turntable and on the table** (`docs/reports/2026-12-12-turntable-markers.md`). The marker tracker
+  built one map, so table stickers mixed in: laser modes stuck (176° off), a Global Marker map
+  captured on the turntable held 1 turntable + 11 table markers, 16° steps stuck. Now turntable
+  Marker / Global Marker passes split the markers (`scancraft-markers/src/split.rs`): a static
+  scene map fitted first, geometry seeds (depth region or two marker layers, judged in the
+  object's world), motion over a long baseline decides, a two-set guard; the depth crop follows
+  the table markers once a held scanner moved; `markers_only` runs the region stage;
+  `StoredMarkerMap::doubtful`. Simulator: every turntable marker case 0.22-0.49° / 1.4-3.3 mm with
+  13 or 26 table stickers, map 15+1; handheld numbers unchanged (it only warns about two groups).
+  App: table markers as blue squares, four pills. No scanner used; live plan in the report §6.
+  Review fixes (report §7):
+  - a depth region replaces a region taken from marker layers and sends layer-seeded "table"
+    markers on the turntable top back to the object (box-top stickers); still a limit in laser
+    modes;
+  - the first map takes rim markers (or after 12 frames all but the table's) instead of waiting
+    for good;
+  - a weak turntable group (4-5 markers, same markers 5 checks in a row) takes the pose back;
+  - the scene pose is applied however small, with no scene growth or votes while it is stale and
+    a global re-locate for a moved scanner (held-13-s8 table 5.8 → 0.0 %);
+  - the two-set search is skipped on stored maps and bounded for the handheld hint (was up to
+    50 ms).
+- 2026-12-12 (agent/codex-feedback-1212) — Marker laser crops follow the part and check the
+  support plane against stationary markers. Slow weak groups use angular travel. Restored RGB
+  on pass rebuild, separated Browser width, added Rename Pass and startup discovery. Offline
+  replay, tests and remaining live checks in docs/reports/2026-12-12-codex-feedback.md.
+- 2026-12-12 (agent/codex-feedback-1212) — Auto motion defaults on marker modes. Repeated
+  two-group evidence rolls back the current capture and switches to Turntable. Saved switch
+  timing, simulator tests and six offline replays documented in the feedback report above.
+
+- 2026-12-12 (agent/codex-feedback-1212) Reviewed continued colour capture, Auto Stop and Continue,
+  marker map pruning and laser crops. See docs/reports/2026-12-12-codex-feedback.md for both
+  six-pass replays, outstanding low findings and live scanner checks.
+- 2026-12-13 (agent/codex-feedback-1212) Second review covers raised platters, centring after
+  a delayed fix and retaining requested motion on new passes. See the round 2 section of
+  docs/reports/2026-12-12-codex-feedback.md for the 125 mm platter measurements.
+- 2026-12-15 (agent pool, branch `agent/j-20261215-205250-306a`) — **Align the two faces of a thin
+  wall that share no surface** (`docs/reports/2026-12-15-thin-wall-align.md`): `align_robust` tries
+  the source moved inwards by the wall thickness (`scancraft-align/src/thin_wall.rs`) when the
+  ordinary search is not Good, consistent and covering; the result is marked through the wall with
+  its thickness. Synthetic V fold / dome sheets (2, 3.7, 6 mm) within 0.1 deg / 0.35 mm; the real
+  Revo S2 -> S1 (Poor before) is placed through a 2.84 mm wall; shell synth scenes 2 of 15 passes
+  fixed; real-data and synth results otherwise unchanged. Align All prefers overlaps and makes
+  through-wall edges close loops within 1 deg / 0.5 mm. App: "Placed as the other side of a X mm
+  wall", weak ones a guess. Owner's own passes not tried. Tool ideas in open-issues §4.14.
+- 2026-12-16 (agent pool, branch `agent/j-20261215-205250-306a`, review fixes) — Review of the thin-wall
+  alignment fixed (report §7): the wall path also runs when the ordinary search finds nothing, poses
+  that agree are refined once, Align All searches for walls only between groups of passes the
+  settled edges leave apart, loops through a wall tree edge use the tight limits, a weak wall's
+  doubt is inherited by the passes below it, a pass at its rival is not saved as placed through a wall.
+- 2026-12-16 (agent pool, branch `agent/j-20261215-205250-306a`, second review round) — Thin-wall
+  search only on a sign of a wall (`thin_wall::wanted`: no Good + consistent result, or both passes
+  sheet-like, or a candidate pairing them as two faces): a Good partial overlap of an ordinary part no
+  longer pays for it (dense case 11 s -> 7 s). `align_robust` split into `align_ordinary` /
+  `align_walls`; Align All reuses its first-phase results, searches at most 4 pairs per group pair, 2 in
+  parallel. Loop rejection blames the wall edge; Align All card uses `shown_wall()`; inherited weak
+  walls worded as "hangs on". Wall band 0.8-8 mm changes 0 of 476 ordinary qualities. Two tests made
+  to fail on the old code. Timings and numbers: report §8.

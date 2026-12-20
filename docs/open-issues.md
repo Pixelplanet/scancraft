@@ -1,4 +1,4 @@
-# Open issues and requested features (2026-11-24, refreshed 2026-12-04)
+# Open issues and requested features (2026-11-24, top list refreshed 2026-12-17)
 
 Started after merging branch `feature/clean-per-pass-meshing` into `main` (commit 3151b3d).
 The numbering is kept so links from other notes still work. Each item says whether it is open,
@@ -9,10 +9,40 @@ Section 1 is a code review, section 2 mesher / Clean / alignment measurements, s
 user found in the app, section 4 planned features. Line numbers in the oldest text refer to commit
 3151b3d and are historical.
 
-**2026-12-06:** [STATUS.md](STATUS.md) is the current one-page summary (done / open, grouped by
-what the work needs). The list below is from 2026-12-04; item 8 (USB) has moved on, see §4.3.
+**2026-12-17:** [STATUS.md](STATUS.md) is the one-page summary (done / open, grouped by what the
+work needs). The list directly below is the state for release 0.4.0; the 2026-12-04 list after it
+is kept for its details, with items 1 and 8 superseded.
 
-## State on 2026-12-04 (ten open items, most user impact first)
+## State on 2026-12-17 (release 0.4.0 head, most user impact first)
+
+1. **Moving-scanner tests are still the main gap** ([HANDOFF](HANDOFF.md) §5,
+   [scan-modes.md](architecture/scan-modes.md) §3 "With a moving scanner"). Done: Full-field HD +
+   Marker (USB hand-held on v5.3.99, 2026-12-11), Full-field HD + Feature (Wi-Fi, old v5.3.94
+   only), Cross Lines + Marker (six-pass scan 2026-12-12) and Hybrid HD + Color and + Feature
+   (hand-held over USB 2026-12-15, before the tracking gates: Color lost tracking, Feature judged
+   not good with two stream stalls of about 3 s; not retested,
+   [report](reports/2026-12-15-hybrid-color.md)). Not scanned moving: VCSEL Rapid, Single Line,
+   Cross Lines + Color, Full-field + Color, Full-field + Feature on v5.3.99.
+2. **Live checks of what is only simulated or replayed:** the Global Marker workflow
+   (simulator and one offline replay), turntable scanning with markers on turntable and table
+   ([report](reports/2026-12-12-turntable-markers.md) §6), the factory laser model (no
+   calibration; replays only, `docs/protocol/laser.md` §4), the POP 4 USB identity check
+   ([report](reports/2026-12-16-pop4-identity-guard.md): unit-tested, not run on Windows with a
+   real POP 4), plug / unplug over USB, Apply + restart in Scanner Wi-Fi (§4.3, §4.8).
+3. **Marker line-piece rules are off by default** (§3.6): on the top pass they dropped real
+   stickers crossed by a laser line (7 -> 32 frames over 2 mm, up to 17 mm). Next: spare round,
+   bright candidates, rerun the three passes.
+4. **Release 0.4.0 is a draft** ([notes](releases/v0.4.0.md), [steps](releases/CHECKLIST.md)):
+   the `[check]` marks need the owner's tests; after the release the old workflow artifacts with
+   the GPL-derived decoder are deleted and §4.13 closed.
+5. **Alignment help when automatic alignment fails** (§4.14, planned): the thin-wall path
+   ([report](reports/2026-12-15-thin-wall-align.md)) is merged; AI alignment, AI point placement
+   and manual tools are not built.
+6. **Items 2-7 and 9-10 of the 2026-12-04 list below are unchanged** (Make Solid rim handles and
+   screw holes, laser-lattice suppression, trimmed-rim and turned-over plates, isolation on plates,
+   live AI mask on a POP 4 and in the host-depth modes, AI agent catalogue, installer paths).
+
+## State on 2026-12-04 (ten open items, most user impact first; items 1 and 8 superseded above)
 
 1. **Moving-scanner tests are still the main gap** ([HANDOFF](HANDOFF.md) §5): only Full-field HD
    with Feature/Marker tracking was tried handheld, on the older firmware v5.3.94. VCSEL, Hybrid,
@@ -90,7 +120,7 @@ both and Undo restores them; Reset Cleaning keeps a hidden pass hidden. Tests:
 
 ### 1.2 A cleaned pass is ignored when the next pass starts at "Same Position" (medium)
 
-**Done 2026-11-25.** `seed_tracker` has an `Edited` arm (the cleaned surface as points, the kept
+**Done 2026-11-25; moot since 2026-12-12** (the Same Position start was removed from the app: every new pass is a fresh scan, see `docs/reports/main-layout/proposal.md` §13). `seed_tracker` had an `Edited` arm (the cleaned surface as points, the kept
 keyframes as views); a failed seed now says the pass starts unaligned. Test
 `a_cleaned_pass_seeds_a_same_position_pass`.
 
@@ -858,6 +888,9 @@ style tests once it is understood.
 **Requested with it (user): a manual Flip tool** on the Align stage that turns a pass by 180°
 about a chosen axis (and lets alignment refine from there), for exactly this case.
 
+See also §4.14 (2026-12-15): the same request, with manual placement, a "two sides of a wall" pair
+tool, point picking and an AI fallback, grouped as help for when automatic alignment fails.
+
 ## 3. Found by the user in the app
 
 ### 3.1 New Project throws away the open project without asking
@@ -923,6 +956,96 @@ Status 2026-12-03 after [UI round](reports/2026-12-01-ui-round.md),
   - Exact reopen of scanned passes (`views.bin` persists quantised `FreeSpaceView`, registration sample and adapted `coarse_voxels`; live fusion fuses quantised surfels; `ObjectMask` v4 keys captured passes by keyframe identity with nearest-neighbour label transfer and key-checked `Object` row). Older projects without `views.bin` still open and rebuild cleanly. Both reopen/continue tests pass 20/20 under concurrent workspace load (`< 0.05 mm` and `reloaded_fused == live_fused`).
   - Verified all remaining UI round 4 / §3.5 items in Windows `--auto` windows (`revo-shell-v1` 3-pass Align All `"composed via ..."`, `Plane Cut` at `1600x1000` & `1280x720`, History, bundle tab, Selected pass rows, and Radeon 890M GPU frame times for `Remove Outliers`: `17.68 ms/f` / `56.6 fps` on 683k points).
   - Fixed the Plane Cut `"Deletes"` row to use growing `kit::status_row`, renamed the capture-details `"Captured with"` row to `"Software"`, and let tabs expand beyond `220 pt` into free strip room (`tab_widths` in `ui_shell.rs`, verified on `"Shell part outside long bundle name"` without ellipsis).
+- **Open, from the user's test day 2026-12-10 (for the next batch of changes):**
+  - The Inno Setup installer window opens behind other windows; the user has to bring it to the
+    front by hand.
+  - ScanCraft opens in a normal window; it should start maximised (keep a size the user chose
+    later if the window state gets saved).
+  - The Camera View width is not saved between sessions (2026-12-10 Camera View change).
+- **Open, from the user's Cross Lines + Marker scan 2026-12-15 (for the Scan stage UI rework):**
+  - **Done 2026-12-16** ([`2026-12-16-marker-candidates-ui.md`](reports/2026-12-16-marker-candidates-ui.md)):
+    the grey circles are hidden by default; **Display options > Show marker candidates** (saved in
+    `settings.json`, `--auto` step `candidates[:on|off]`) draws them again. Drawing only: the
+    legend's "N seen", status lines and capture files are unchanged. The original report:
+    The camera view constantly shows grey circles: blobs the marker detector finds in the image
+    but that never become markers (`OverlayKind::Detected`, drawn as grey outlines by
+    `ui_viewport.rs::paint_marker_dots`). On a sprayed part with the laser lines they are mostly
+    not markers at all, so to the user they are only noise. Show only what tracking uses
+    (green) and, if useful, triangulated markers (amber); drop the detected-only circles from the
+    preview, or keep them behind a diagnostics switch. Not urgent; do it with the Scan stage UI
+    rework. Related: false marker-map entries on the part in the same scan (diagnosis running
+    2026-12-15).
+
+### 3.6 False marker-map entries from laser lines on the part (user scan 2026-12-15) - detector fix implemented, off by default (2026-12-17)
+
+**2026-12-17 local check on the private recordings (outputs outside the repo,
+`scancraft-eval/release-0.4/`):** replays with the rules off and on, compared with the diagnosis's
+reference run that drops every on-part detection: bottom pass 5 frames > 2 mm off 115 -> 10 (the
+fix works); bottom pass 6 7 -> 6 (no change); **top pass 3 7 -> 32, up to 17 mm** (worse). The top
+pass has no on-part entries to remove, but the rules reject 1205 bright (peak >= 150) round
+(>= 0.75) candidates there, mostly `line-crossing` / `line-arms`: real stickers crossed by a laser
+line. So `marker_line_pieces_default` is false until the crossing rules keep a round sticker under
+a line; `SCANCRAFT_MARKER_LINE_PIECES=on` turns them on for new passes. Next: make `line-crossing` /
+`line-arms` spare candidates that are round and bright apart from the line, rerun the three passes.
+
+Cross Lines + Marker, Dark preset, a sprayed thin metal shell with **no markers on the part** (all
+on blocks around it). The bottom passes' maps still held 26 / 13 entries on the part (the top
+pass none). Diagnosed locally on the private recording (tools and images outside the repo,
+branch `agent/marker-diag`, not pushed):
+- **Rim row (most entries):** every laser line crossing the ~1 mm step along the part's rolled
+  rim leaves a short, widened line piece (peak 56-111 vs 162-255 for real stickers, 2-3.6 mm).
+  It survives `remove_thin_lines` (`scancraft-markers/src/detect.rs`: too short for a line, too
+  wide for the 7x7 opening), triangulates onto the real surface and is promoted after 5 sightings.
+  One blob per line, so a comb along the edge that slides 1.4-2.8 mm per frame with the scanner;
+  map entries stay >= `merge_mm` (5 mm) apart and differ between passes. Not spray gaps.
+- **Glue lumps (owner's glue, real geometry):** the line segment on top of a 3-4 mm lump, offset
+  from the base line, is taken for a 5-7 mm marker.
+- One flat lighter patch (thin spray, residue or a glue film: open).
+- **Impact:** about 97 frames of one pass placed 4 mm (median, up to 21 mm) wrong, mostly sliding
+  along the surface (part surface accuracy unchanged); the other pass 5 frames. Not the cause of
+  that pass's lost frames (few real markers in view) and not the cause of the project's
+  alignment failure (thin wall, open-issues 4.14 / thin-wall report).
+- **Fix implemented (2026-12-16, [report](reports/2026-12-16-marker-line-pieces.md), first build
+  `agent/j-20261216-145835-7bbc`, review round `agent/j-20261216-161942-bc6a`):** rules in the
+  marker detector (`crates/scancraft-markers/src/detect.rs`), **on only for Cross Lines + Dark**
+  (`MarkerTrackerConfig::cross_lines_dark()`, where they were diagnosed). General / Reflective /
+  Outdoor / Single Line / Parallel Lines and every rectified mode detect exactly as before (pinned
+  by `tests/line_pieces_off_pinned.rs` against the detector of commit `99cef95`).
+  - **Line-piece continuation rule (A):** a candidate whose bright region continues outward as a
+    narrow laser ridge (or lies on a found line) is rejected unless it is `on_line_peak_margin`
+    (45) above that line, or saturated and wide.
+  - **Image line level rule (B):** peak >= `min(line level + line_peak_margin (50), line_peak_ceiling (150))`.
+  - **Round-with-dark-ring rescue (never rejects):** a candidate the rules above reject is kept
+    when it is round (minor/major >= 0.7), has a dark ring all round and is >= 1.3x the local line
+    level. All margins are `DetectorConfig` / `MarkerTrackerConfig::raw_*` fields; the numbers are
+    the owner's to tune (below).
+  - **Versioned:** optional pass field `marker_line_pieces` (new Cross Lines + Dark passes have it;
+    older passes do not and continue, rebuild and replay with the old detector), per session in
+    `capture.json` (`settings.marker_line_pieces`: enabled, every parameter, the environment value).
+    `--replay-pass` uses the session's own setting.
+  - **A/B switch `SCANCRAFT_MARKER_LINE_PIECES`** (read once per process): `keep` = rules off for
+    everything, `on` = rules on for Cross Lines + Dark passes captured without them (old
+    recordings), unset = the pass's own setting.
+  - Synthetic tests: rim steps, glue-lump segments and curved arcs rejected; real stickers (3-6 mm,
+    162-255, crossed, at the edge, 60/75 degrees) kept at the same centre; small (1.5-2 mm), blurred
+    and dim (120-165) stickers with soft halos next to lines of 85-160, crossed and not
+    (`small_dim_round_stickers_are_kept_next_to_lines_crossed_or_not`). Limits and numbers in the
+    report (a sticker under ~1.3x the lines cannot be told from a line piece; 1.5-2 mm stickers
+    with a line through them are weak in the old detector too).
+- **To check locally by the owner on the 9 private recordings:** run
+  `cargo run --release -p scancraft --example marker_line_pieces_replay -- <pass dir> --csv out.csv`
+  (per frame: the line level, accepted markers with peak / size / roundness / ring, candidates each
+  rule rejected, round-rule rescues and the old detections the new rules lost) and
+  `marker_map_replay` for the map entries.
+  - The false map entries `26 / 13` and wrong-pose frames `~97 / 5` should drop; check the flat
+    lighter patch.
+  - **No real marker lost or delayed**: look at the `LOST` lines and at the lowest accepted peaks;
+    take the margins from the measured line levels (the summary prints their distribution) and tune
+    with `--line-margin`, `--ceiling`, `--on-line-margin`, `--round-ratio`, `--roundness`, `--ring`.
+  - Whether the General / Single Line recordings need rules of their own (none now) is open until
+    a measured General recording exists.
+  - Still open: Make Solid must not flatten real glue geometry if any non-line patch still enters
+    a map; grey detected-only preview circles (§3.5).
 
 ## 4. Planned for later
 
@@ -1017,6 +1140,12 @@ steps `4fa5cfa`.
   VCSEL over USB (~2.3 fps in another layout, not enabled), the extension unit that dies until a
   power cycle after some laser starts (`0x800703E3`, cause open, capture note §6), a flat-target
   check, and the transport shown in the app's device list (not looked at in a window).
+- **POP 4 USB identity guard (`2207:110C` shared with MetroX, 2026-12-16) — unit-tested and
+  Windows cross-compile checked; real check on Windows with a POP 4 is pending (owner runs it
+  locally).** `src/usb/identify.rs` decides `2207:110C` identity from read-only `MI_00` `Y16 `
+  frame sizes and rejects known non-POP 4 XU selector 6 firmware majors (`v2.x` MetroX) before
+  `list()` returns them or `open()` opens HID / writes any XU selector / sends shell commands;
+  report [2026-12-16-pop4-identity-guard.md](reports/2026-12-16-pop4-identity-guard.md).
 - **Laser modes over USB (2026-12-05, branch `agent/usb-laser`, capture note
   `2026-12-04-usb-modes.md` §6-8):** Cross Lines + Marker tracks on a static scene (fill LED 120,
   markers found between the lines). Single Line: the line shows only at fill LED 38 (now fixed
@@ -1094,6 +1223,44 @@ steps `4fa5cfa`.
     table, seen 10-29 times each (the markers seen 30 times or more are all on it): very probably
     a block of markers placed by a wrong pose after a tracking loss. Open, together with the Dark
     preset check.
+  - *Third live check (user, 2026-12-09):* the calibration finished, but slowly, the percentage
+    fell from over 90 % to about 80 % several times, and the scan is full of strays. The stored set
+    had 9 + 8 planes (from 181 + 272 pairings; the scraper scan's 4 300 give 23 + 25): the one
+    refinement of that time waited 1 500 frames and then stored what it had for good. A line
+    whose plane is missing takes a partner that fits another plane, and the same wrong pairing
+    repeats over several frames, so the strays come in sheets that the surface filter keeps.
+    Single-frame points in passes 3/4 of that session: stored set 14.5 %, a 27 + 45 set from all of
+    pass 2's markers 10-11 %. Now (branch `agent/laser-planes-keep`): the marker-verified pairings
+    are kept per scanner beside the plane cache (`laser_pairings_cross_<key>.json`,
+    `scancraft_laser::pairings`, 24 points per line); a set is refined every 100 more pairings per
+    family, also in later marker passes, and is final at 800 per family (then only loaded); a
+    stored set without the pairings file counts as unfinished. The shown percentage never goes
+    back (the first attempt fills 90 %, lines needed after a refused attempt the rest up to 99 %).
+    Open: strays from wrong pairings while the set is still unfinished (a cross-frame check, a
+    wrong pairing repeats consistently); the stray tool `cloud_vs_reference` (branch
+    `agent/stray-metric`) needs a reference scan of the same object.
+    - *Fix (2026-12-09, branch `agent/j-20261209-193750-8db5`):* the fusion output of a pose-led
+      (laser-line) pass now needs **each surfel's own** observations spread out by at least 4 mm
+      (`SurfaceFilter::min_view_spread_mm`, `scancraft_slam::POSE_LED_MIN_VIEW_SPREAD_MM`), in
+      addition to confidence/support. The spread is the farthest scanner position from the first
+      one plus `VIEW_ROTATION_MM_PER_RAD` (300 mm) times the largest viewing-direction change, so
+      rotation counts too. Per surfel, not per neighbourhood: real surface next to a wrong-pairing
+      sheet no longer vouches for it (the first per-neighbourhood version removed only ~1 % of the
+      output; the live check measured 98 416 -> 97 263 and 92 366 -> 90 907 points). A scanner held
+      still adds nothing however many frames it repeats. Dense depth sources (Full-field HD,
+      VCSEL, Hybrid) keep exactly the old output (the rule is off for them, tested). Also, ending a
+      pass writes the marker-verified pairings collected since the last save
+      (`PAIRINGS_SAVE_EVERY` was the only writer, so a pass that collected fewer lost them); a
+      refinement still running is waited for (up to 10 s) and applied, else the stored set stays
+      not final and the next pass refines it. Real-data re-measurement on the recordings open.
+  - *Factory laser model (2026-12-09, later):* `metroExtra.bin` (written to the scanner by Revo's
+    one-time glass-plate calibration) is decoded (`scancraft_laser::metro`, laser.md §4) and pairs
+    the lines directly (`PairingMode::Metro`, now the default when the scanner gives the model; no
+    marker calibration needed). With the per-surfel view-spread output rule, replays of the two
+    passes of 2026-12-09 evening: model pairing one consistent surface (79 024 / 77 363 points),
+    the best plane set (48 planes) 76 870 / 63 767 points with a shifted second copy of the inner
+    ring in the late frames; before both changes 98 416 / 92 366 points with stray lines all round
+    (single-frame points 6.8 % / 5.7 %, now 0.5 %). Not yet tried live.
   - *Setup could not close ScanCraft* while its Save question was open: the question stayed
     behind Setup. A refused close request now brings the window to the front (restore, a
     topmost toggle, focus, taskbar flash: `main.rs::come_forward`). Not yet tried with Setup.
@@ -1101,6 +1268,79 @@ steps `4fa5cfa`.
     "device not connected"; Disconnect and Connect in the app brought it back. **User request:**
     a lost or hung USB connection must recover by itself (reconnect without manual steps).
     Not started.
+  - *Every laser frame fused, and no calibration in factory-model mode (2026-12-09, branch
+    `agent/j-20261209-215813-663d`).* Live: Single Line processed 2 046 frames in 86 s but only
+    631 added points (Cross Lines 1 144 of 2 011); the tracker fused keyframes only (3 mm / 2°
+    gate), and a laser frame shows a new line, so every skipped frame lost a line. Now pose-led
+    passes fuse and store **every** tracked frame; keyframes stay the 3 mm / 2° subset and are
+    still what re-location, seed views and a reopened project's views use. The fused non-keyframe
+    frames are saved in `keyframes.bin` (new flag bit, old readers see them as keyframes) and
+    rebuilt on open, so a reopened pass has the same model. Dense depth modes are unchanged
+    (tested). Measured tracking + fusion: 0.47 ms per frame (600 points, fusion flushed), so the
+    2046-frame pass adds about one second in total. In `PairingMode::Metro` the stored-set check,
+    the "calibrating it again" path and every plane/pairings write are skipped; frames give points
+    from the first one. Single Line uses the model's single-line record (`MetroModel::single_plane`)
+    for its plane when the model has it, with the calibrated plane as the fallback. Tests:
+    `pose_led_passes_store_every_fused_frame_but_only_keyframes_on_the_gate`,
+    `dense_depth_passes_still_store_keyframes_only`,
+    `a_pose_led_frame_fuses_well_inside_a_frame_interval`, and
+    `metro_no_calibration::metro_mode_needs_no_calibration_and_writes_nothing` (synthetic lines).
+    **To check on the user's PC:** replay a Single Line and a Cross Lines pass and compare frames
+    that add points and points per second (before: about 31 % and 57 %), and a live Metro pass:
+    the first frame must give points, and no "Calibrating" message may appear.
+    Memory: a long laser pass now stores its whole cloud in the project's keyframes file (about
+    16 bytes per point; 2 000 frames of 500 points is ~16 MB per pass) and for very long passes the
+    stored-frame list grows on the tracking thread — watch it on an hour-long scan.
+
+  - *Small relief edges on laser lines (2026-12-10, branch `agent/j-20261210-125247-9161`).*
+    Single Line was losing the fine detail it should give. Found and fixed: a split right line
+    gave a left chain two partners on the *same* plane and the chain was dropped
+    (`ambiguous_chains`); a candidate only partly on its light plane was rejected whole; the
+    candidate's middle-row probe failed when the break fell on the middle row (so the pair was
+    dropped); Single Line normals could come from the light sheet; pose-led frames under 10
+    registration voxels
+    were not fused, and every frame was thinned to 0.3 mm cubes in the sensor frame. Now:
+    collinear right-chain halves are joined (gap <= 8 rows, continuation within 2 px of the
+    chain's slope), same-plane alternatives keep the better half, >= 35 % of a candidate on the
+    plane keeps the in-plane part (only that band is kept), the middle-row probe looks up to 8
+    rows past a break, a joined break wider than 3 rows is no longer bridged by `Chain::u_at`,
+    normals
+    are grouped per light line and a PCA normal within 25 deg of the sheet is vetoed, a trace
+    >= 10 mm (5 mm at first, see below) with a marker pose is fused, laser frames keep their samples, and the driver's lost
+    frames (full app queue, replaced newest-frame slot) are written to `capture.json`
+    (`frames.device_unsent`, `frames.latest_replaced`) and the log. Synthetic 0.25 mm step:
+    joined trace 139 points (63 + 64 on the two levels), median step 0.245 mm, 2 ramped points;
+    without joining one half is kept (69 points). Steger 1.5/1.5, 1.5/1.0 and 1.0/1.0 all ramp
+    the jog over 1.3 rows, centre noise 0.011 / 0.013 / 0.018 px, so the default stays 1.5/1.5.
+    **To check on the user's PC:** replay the Single Line pass with the app example `laser_pass_stats` (named `laser_frame_stats` until 2026-12-16)
+    (`RAW_PLY=1`): G depth and edge width in `raw_world.ply` and `surface.ply`, chains dropped
+    per frame (`ambiguous_chains`), and that a short-trace pass now fuses.
+  - **2026-12-10, checked on the user's recordings (local replay, data outside the repo):**
+    - The G logo on the part's foot is sunk 0.16-0.17 mm. It is in every frame's raw points and
+      in the fused surfels with that depth; the edge is ~1 mm wide already in the raw points.
+      Reconstruct at 0.7 mm / 4 smoothing steps widened it to 1.6-1.8 mm; High Detail laser
+      passes now start at 0.35 mm / 2 steps (`mesh_detail_defaults`).
+    - **Detail limit = marker pose jitter.** On the plain foot one frame's line points scatter
+      0.016 mm about their own fit, but whole frames sit 0.07 mm (Single Line), 0.09 mm (Cross
+      Lines, 28 fps) and 0.15 mm (Cross Lines, 79 fps with `SCANCRAFT_LASER_FRAME_US=11000`)
+      apart. Not related to scanner speed; consecutive frames jump 0.055 mm (white noise), a
+      little less with more markers in view. Next: smooth the pose over neighbouring frames
+      and/or refine each frame's pose against the model.
+    - Frame rate over USB: 0x910 16000 gave ~55 fps, 11000 ~75 fps sent / 64 processed, no
+      wedge. Revo uses 7000 (~104 fps).
+    - The short-trace rule at 5 mm raised loose pieces in the output from 1.6 % to 4.0 % on the
+      79 fps pass; 10 mm keeps it at 1.6 %. Diagnostic switches for replays:
+      `SCANCRAFT_LASER_MIN_TRACE_MM`, `SCANCRAFT_LASER_THIN=1`, `SCANCRAFT_LASER_PARTIAL`,
+      `SCANCRAFT_LASER_JOIN=0`.
+
+  - **Serial step at 100 fps (2026-12-10, branch `agent/j-20261210-153552-b636`).** The user's
+    104 fps Cross Lines + Marker scan was processed at 58 % because the sequential part took
+    9.6 ms a frame. Now 0.19 ms median in the pipeline and 0.56 ms for the whole worker loop on the
+    recorded pass; the frame pool (~55 ms a frame of marker detection and line extraction, ~5.5
+    cores at 100 fps) is the limit. Report with the per-stage table and what is open:
+    [reports/2026-12-10-serial-step.md](reports/2026-12-10-serial-step.md). **To check on the
+    user's PC:** a 100 fps scan, then `frames.skipped_for_newer` in `capture.json` and the
+    `incoming` / `processed` rates in the Scan card.
 
 ### 4.4 AI agent tool catalogue (MCP) (2026-12-02) — design, not built
 
@@ -1221,3 +1461,126 @@ placement without Align. Report: `docs/reports/2026-12-09-global-marker-workflow
   loop-closing merge of near-duplicate markers before refining;
 - Revo's Global Markers Library entries (format unknown, the library on this PC is empty); export
   to Revo; renaming a library map.
+
+### 4.11 Every scan mode done, then fine-tuned; test objects per tracking mode (user, 2026-12-12) — planned
+
+The user's order: handheld scanning works (many tests with Full-field HD and the lasers + Marker
+over USB). Next, turntable scanning with markers on the turntable **and** on the table it stands on
+(two marker groups: the table's group gives the scanner's motion, the turntable's group the
+object's; either or both may move, as long as each group has enough markers; branch
+`agent/turntable-markers`). Then the remaining USB modes (live plan in
+`docs/reports/2026-12-11-usb-missing-modes.md`), so that every mode works and can be fine-tuned.
+Turning the object by hand with Feature / Color tracking plus AI segmentation comes after that.
+
+Test objects to settle (proposal, to be agreed with the user):
+- **Feature tracking:** objects with lots of distinct 3D shape and no symmetry, 10-30 cm: a shoe, a
+  figurine or toy, a gnarled piece of wood or a rock, a crumpled-paper object, a power tool. Hard
+  cases on purpose: a plain bowl or cylinder (should fail or warn), a flat plate (slides).
+- **Color tracking:** objects whose shape alone is ambiguous but whose surface carries a busy
+  print: a printed cereal box, a book with a cover, a mug or bottle with a label, a printed
+  cylinder; hard cases: a single-colour box (should fail or warn), a glossy print (reflections).
+- One object for both, scanned with every mode, as the shared reference (a laser + marker scan as
+  ground truth, as done for the Google device on 2026-12-11).
+
+### 4.12 Reuse across scanners: what is generic and what is POP-4-specific (user, 2026-12-12) — planned, after 4.11
+
+Once every POP 4 mode works, go through the findings and code (tracking, fusion, depth timing,
+marker grouping, room-light hint, scanner buttons, start/stop sequences, safety rules, the
+evaluation tools) and sort them into: generic logic every scanner with the same hardware gets
+(marker tracking, feature/colour tracking, fusion, turntable, AI segmentation, evaluation), and
+scanner-specific facts a driver supplies (streams and their timing, depth-to-IR lag, exposure
+ranges and steps, button codes, presets, which modes exist on which link). The aim: a new scanner
+needs only its driver and a capability description, not a second copy of the tracking and
+scanning logic. Inputs: `docs/guides/adding-a-scanner.md`, the conformance kit, the
+`scancraft-driver` capability types. Output: a list of what moves behind the driver interface and
+what stays generic, then the refactor.
+
+### 4.13 Published builds that contain the old GPL-derived QuickLZ decoder (2026-12-12) — releases deleted
+
+Until branch `agent/qlz-replace`, `crates/scancraft-driver-revopoint/src/quicklz.rs` was a close
+translation of the GPL QuickLZ 1.5.0 C decoder, linked into every build under an MIT/Apache-only
+notice. Published assets built with it: `v0.1.0-2026-11-17` (`scancraft-0.1.0-windows-x64.zip`),
+`v0.2.0` (`scancraft-0.2.0-windows-x64.zip`, `ScanCraft-Setup-0.2.0.exe`),
+`test-0.3.0-2026-12-01` (`scancraft-0.3.0-windows-x64.zip`, `ScanCraft-Setup-0.3.0.exe`) and the
+draft `build-fffda02` (Windows zip and setup, `scancraft-0.3.0-linux-x64.tar.gz`), plus any local
+dev builds.
+
+**Done 2026-12-12 (user decision):** the four releases and their assets were deleted; their git
+tags stay (they only mark source commits). Still on GitHub: the workflow artifacts of the
+2026-12-01..03 runs on `main` and `dev` (`scancraft-windows-*`, built from the old decoder;
+they expire after 90 days unless deleted). The next release, from `main` with the new decoder,
+replaces them.
+
+**Open (2026-12-17):** release 0.4.0 (draft notes `releases/v0.4.0.md`, steps
+`releases/CHECKLIST.md`) is the release that replaces them. When it is published, add its commit
+here, delete the old `scancraft-windows-*` artifacts with the owner's OK
+(`gh api -X DELETE repos/Pixelplanet/scancraft/actions/artifacts/<id>`) and close this item.
+
+### 4.14 Help for when automatic alignment and cleanup fail (owner, 2026-12-15) — planned, not started
+
+The owner's words, shortened: *"when alignment does not work I want an AI to do it; when cleanup or
+meshing does not work I want tools to fix the points myself."* Four requests, none built. They
+come from the thin bent shell scanned from the top and the bottom (§2.8 / the thin-wall
+alignment, [report](reports/2026-12-15-thin-wall-align.md)), where the built-in alignment found
+nothing and the owner aligned the passes by hand-made offset clouds.
+
+1. **AI alignment fallback.** When the built-in alignment fails (Poor, unconfirmed, ambiguous, or
+   no placement), the AI agent aligns the passes itself: it looks at the passes (renders, sections,
+   offset maps), proposes placements, and checks each with the measures the library already has
+   (`align.report`, `align.compare`, wall thickness, outline check, both directions). It may call
+   `align.pairs` / the manual tools of item 3. Needs the Judge tools of
+   `docs/architecture/ai-agent-tools.md` §2.2 and a safety rule that an agent placement is never
+   shown as Good: it stays a `PlacementDoubt` until the user accepts.
+2. **AI point placement.** A tool for the agent to place points at given coordinates (with
+   normals) to fill gaps in a point cloud. Placed points are marked **synthetic** (a per-point
+   flag saved with the pass), the placement is one undo step, they are drawn in their own colour,
+   and they are **excluded from measurements** (alignment quality, wall thickness, surface
+   deviation, the mesh report) unless the user accepts them. Meshing may use them only after
+   acceptance. Design in `ai-agent-tools.md` §2.5 (`points.add`).
+   *Review of the thin-wall alignment (report §7):* Align All now looks for a through-wall edge only
+   between groups of passes the ordinary edges leave apart, so a two-face project with several
+   passes per face searches about one pair per pair of groups; an edge between passes that are
+   connected anyway is not looked for. The "two sides of a wall" request below is still the way to
+   force it for one pair.
+3. **User alignment tools for when automatic alignment fails.** Manual placement (move / rotate
+   handles, numeric entry), **flip by 180° about a chosen axis** (the request already in §2.10,
+   with ICP refinement from there), **"these are two sides of a wall"** (the user tells the
+   aligner the pass is the other face: it runs the thin-wall search with the thickness range the
+   user gives or the wall pairs they pick, instead of the automatic gate), and point pairs
+   (exists: Point Pairs; make it work between passes with no shared surface by letting the user
+   pick the same feature on the two faces, e.g. a marker block).
+4. **User point cloud repair tools for when automatic cleanup or meshing fails.** Select (brush,
+   box, lasso, connected piece) and then delete, move along the normal, flatten to a fitted plane
+   or cylinder, smooth, fill a selected gap with a fitted patch, and mark a region "keep" or
+   "ignore" for the mesher. Related: §4.7 (brush-painted areas before Make Solid), which is the
+   mesh-side half of the same idea.
+
+All four need the commands to exist as undoable app commands first (`ai-agent-tools.md` §1.2);
+items 3 and 4 are useful without any AI.
+
+### 4.15 Ideas from the Sirgio Datum study (owner agreed, 2026-12-16) — planned, start 2026-12-17
+
+Source: `docs/reports/2026-12-16-sirgio-datum-study.md` (branch `agent/j-20261216-081703-ae98`).
+Sirgio Datum is GPL-3.0 (except its MIT `capture/`): implement every item from our own design,
+never copy or translate their code. The owner sees the most gain in item 1.
+1. **GPU TSDF fusion as an optional backend** (high value, high effort): a dense truncated
+   signed-distance volume integrated on the GPU (wgpu, any Vulkan / DX12 GPU incl. the Radeon 890M
+   iGPU), with a plain CPU implementation as the reference the GPU result is tested against;
+   explicit handling of unknown space (no false inner shell); memory budget reported (dense volumes
+   grow fast: ~2.4 GB at 600^3); used for fast preview / offline fusion and as a second opinion next
+   to the surfel model, not as a replacement of keyframes / multi-pass. Touches
+   `crates/scancraft-slam` (fusion), `scancraft-pipeline`, `scancraft-mesh`, `docs/architecture/scan-sessions.md`.
+   Measure on the shared Revo sets and the owner's recordings: surface distance, coverage, holes,
+   time per frame, memory.
+2. **Truth-based quality metrics** (high value, medium effort): pose error on synthetic sequences,
+   surface distance / roughness, observed coverage, hole area, false geometry and failure /
+   ambiguity rate as standard outputs of the eval tools (`scancraft-synth`, `scancraft-align/tests`,
+   `tools/eval`), not only frame counts and RMSE.
+3. **POP 4 exposure study** (medium value, needs the scanner): valid depth and saturation per
+   material (white spray, black, shiny metal) over exposure / gain, settings recorded per frame;
+   whether bracketed exposures could fill dark and bright areas without motion artefacts.
+4. **Flip / near-tie regression set for alignment** (medium value): cases where two placements fit
+   almost equally and one conflicts with observed free space; the result must be "ask the user"
+   when the margin is weak (related: §2.10 scraper flip, §4.14).
+5. Later, only with demand: a guided inspection / repair workflow (measurements, primitive fits,
+   parametric parts) and a read-only phone status view of a running scan.

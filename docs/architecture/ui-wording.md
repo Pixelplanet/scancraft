@@ -9,7 +9,7 @@ Rules for every text and action button in the app (`apps/scancraft`). The shared
 | --- | --- | --- |
 | A card or modal that asks for a decision (tool cards, alignment proposals, close / quit) | `kit::dialog_footer` (cards), `kit::confirm_modal` (modals) | Primary action at the bottom right, Cancel directly to its left, a destructive action apart at the left |
 | The same decision inside a panel body | `kit::action_row` | Same order as the footer |
-| A command on a stage panel that starts something (Start Capture, Align All, Export) | `kit::wide_button` | Full width, one per row; primary style for the next step |
+| A command on a stage panel that starts something (Align All, Export; Start is the ribbon's primary button) | `kit::wide_button` | Full width, one per row; primary style for the next step |
 | Destructive command (Delete Pass, Discard Changes) | `Button::Danger` | Red ink and border; last in its group, apart from the others |
 | Context menu | `kit::menu_item` | Destructive entries last, after a separator; a disabled entry says why on hover |
 
@@ -30,7 +30,7 @@ A disabled button, ribbon button or menu entry always says why in its tooltip.
 | --- | --- | --- |
 | **Pass** | One item under "Scan passes" in the browser: one continuous capture, or one imported scan file. Tools, alignment and Merge work on passes. | "scan" for the same thing |
 | **Scan** | The activity and the Scan stage; the scanner; a scan *file* from outside ("Import Scan… adds a scan file as a new pass"). | |
-| **Capture** | Recording frames into a pass: Start Capture, Stop Capture, "Stop the capture first". | "scanning", "recording" |
+| **Capture** | Recording frames into a pass: the ribbon's **Start** / **Stop**, "Stop the capture first". | "scanning", "recording" |
 | **Frame** | One stored keyframe of a pass. | |
 | **Merged model** | The point cloud Merge makes from the included passes. | "merge result", "project model" (that is what a pass is aligned onto) |
 | **Mesh** | The triangle surface from Reconstruct or Make Solid. | "model", "surface" as a noun for the result |
@@ -45,7 +45,19 @@ A disabled button, ribbon button or menu entry always says why in its tooltip.
 | **Fill / Keep open** (holes) | Choosing hole by hole whether a hole is closed: Fill Holes' rows and a click on a hole's outline pick Fill or Keep open ("Fill all", "Keep all"); Make Solid's **Keep open** marks a place where an opening must stay (the card lists them as "Opening 3 · 2.6 mm radius"). | "select", "deselect", "patch" for the choice |
 | **Opening** | A hole through the part that stays open, including the one a kept-open mark cuts. Its size is a radius ("Opening 2 · 2.6 mm radius"). | "bore" in the interface |
 | **Marker map** (Global Marker) | The markers around a work area, captured on their own (**Capture Marker Map**, Global Marker step 1) or imported from Revo Scan (**Import Revo Markers…**), refined and kept in the user's marker map library. Global Marker captures **track against** the chosen map, so their passes share its frame ("aligned by Marker map"). | "marker frame" (a frame is a keyframe), "global marker file", "record" |
+| **Camera View** | The card at the bottom of the left column (under the pass list) on the Connect and Scan stages, and on any stage while a capture runs, once a scanner is connected: the IR / Depth / Colour image with the Scan stage's distance histogram or the Connect stage's distance gauge and, **to the right of the image** (2026-12-12; stacked above it in windows under 1000 pt wide), its settings (exposure, gain, the laser while lasers capture — **Laser** is the laser exposure in ms, **Power** the laser power level, the row's label in every layout (the 54 pt label column leaves the slider track its width; the hover text says "Laser power (1-10)") —, depth range; always shown, no fold since 2026-12-11; the row the scanner's + / − change has a highlight with an accent bar) and the marker legend under the image. The card is wide and short, so the pass list above it keeps its height. **Capture Focus** (2026-12-15): while a capture runs on the Scan stage the card is one tall column under a one-line **Browser** chip: the large primary image (Colour when the setup tracks or records with colour, else IR; a manual choice is kept), in a window 800 pt tall or more a **second view** (IR / Depth / Off), the settings under the pictures with the depth window as one locked line ("Depth window: … mm (locked during capture)"), the marker legend under the IR picture and the slim histogram along the right edge. **Peek** on the chip opens the pass list over the 3D view, right of the cameras (the inspector moves right of it) and closes with the capture. The ribbon's **Camera View** button (Scan stage) shows and hides it; in notes it is "the Camera View". | "camera inset", "camera preview" in the interface |
+| **Marker candidates** | Dots the marker detector saw in the IR image but tracking does not use (the grey circles, "N seen" in the legend). Hidden in the Camera View by default (green = tracking, amber = in 3D but unused); **Display options > Show marker candidates** draws them for diagnosis. Drawing only: counts, status lines and capture files do not change. | "detected markers", "blobs" |
 | **Tunnel** (Make Solid) | A handle through the solid where the scan has no data, which the program cannot tell from an opening of the part. The checkbox "Close tunnels where the scan has no data" closes them; what is left is counted as "tunnels or openings". | "through-hole", "real hole", "handle" in the interface |
+| **Scan Setup** | The modal dialog (the ribbon button **Scan Setup**; no button on a card) where the capture settings are chosen: **Scan mode** (primary), **Tracking**, **What you scan**, **Motion**, and **More settings** (folded: Detail, Record colour, Density). The ribbon's **context dock** keeps a **summary** of the setup ("Cross Lines · Marker tracking · Shiny / metal · 0.3 mm · handheld"). | "Scan Settings", "Scan modes" for the whole dialog, "mode" for the dialog |
+| **Tracking** | How the scanner's position is followed: Feature, Marker, Global Marker, Color. | "tracking mode" in titles |
+| **Scan mode** | The light the scanner scans with (Full-field HD, Cross Lines, VCSEL Rapid, ...), previously "Light source". | "light source", "mode" alone |
+| **What you scan** | The object preset: **Everyday object**, **Dark / black**, **Shiny / metal**, **Face**, **Outdoor** (the driver gives the names; the saved values are still General / Dark / Reflective / Face / Outdoor). | "Normal", "Reflective", "Surface" in the interface |
+| **More settings** | The collapsible fine-tuning drawer at the bottom of Scan Setup: Detail (point pitch), **Record colour**, and Density. Its closed bar shows a labelled summary ("Detail 0.5 mm · Colour on · Density 2.0 M pts"). Record colour is greyed with the driver's reason when the link sends no colour for the mode (and the summary then says the live AI mask is off). **Motion** (Handheld / Turntable, cont. / Turntable, step) stays inline above it. | "Texture", "Extras" |
+| **Turntable support** | During capture, “Turntable: no table found, keeping the whole view” reports that the crop is waiting for a visible table or platter. Tracking warnings keep priority. | |
+| **Pass strip** | The strip in the **Pass finished** card (right-hand card slot of the Scan stage) after a capture: **Continue This Pass**, **New Pass, Same Settings**, **New Pass, Other Settings…**. Continue runs on the pass's own settings (scan mode, tracking, object, colour, motion, detail); it says so when the card shows others. | "Resume", "Add to Pass" |
+| **Starting / preparing the scanner** | What the view shows while a stream starts (connect, live preview, capture, Continue): a spinner, the operation, the step the scanner is at and the seconds since the click, "Starting the capture · Switching the scanner to Cross Lines (the scanner reloads, about 6 s)… · 4 s", "Continuing Scan 2 · Stopping the preview…", "Starting the live preview · Waiting for the first frame…", "Reading the scanner's calibration…". Operations: **Connecting**, **Starting the live preview**, **Starting the capture**, **Continuing <pass>**. The app's own steps: **Stopping the preview**, **Waiting until the scanner is free**, **Starting the scanner**; the driver's: **Switching the scanner to <scan mode>** (with "(the scanner reloads, about 6 s)" when the stream format changes) or **Preparing the scanner for <scan mode>**, **Opening the camera stream**, **Waiting for the first frame**, **Setting up the lasers / the projector**, **Starting the colour camera**. | "Waiting for stream", "Loading" |
+| **Scanner button** | A press of one of the scanner's own buttons: **Play**, **+**, **−**, **M** (`apps/scancraft/src/scanner_buttons.rs`). Each action says itself in a toast that starts with "Scanner button": "Scanner button: Play · starting the capture" / "· stopping the capture", "Scanner button: Play ignored: the capture is still starting", "Scanner button: Play starts nothing: <the Scan card's reason>", "Scanner button +: Exposure 4.00 ms" (with "· applies when the next scan starts" over USB, "· applies when the capture starts" during the preview, ", the highest" / ", the lowest" at the ends), "Scanner button +: Laser exposure 1.20 ms", "Scanner button +: Gain 3", "Scanner button − does nothing in this mode: <why>", "Scanner button M · +/− now change: Laser exposure (0.95 ms)" (with "· the only setting in this mode" when there is one; "(automatic)" while the scanner still adjusts it: only where the stream has an automatic laser exposure, not in Cross Lines + Color), "Scanner button M: + / − change nothing in this mode: <why>", "Scanner button: unknown (no action yet)". After a laser, VCSEL or Hybrid capture over Wi-Fi (no preview on its own, so no button reaches the app): "Live preview stays off over Wi-Fi after this capture · click Live Preview: the scanner's Play button works only while it runs". Never over a toast that offers a choice (the action still happens); the key code only in the log. | "key" in the interface |
+| **Notice** (Scan Setup) | One line after a choice moved other choices to a combination the scanner can scan: "Scan mode changed to Cross Lines and tracking to Marker: Shiny / metal does not go with Full-field HD and Feature tracking." The first sentence names what changed, the second why. | |
 
 | Verb | Use for | Examples |
 | --- | --- | --- |
@@ -102,6 +114,16 @@ Fixed phrases for why something is disabled:
   shows in full), so the two are never read as a contradiction. The installer's checkbox is the
   consent; the app starts the same verified download on its next start and shows the licence
   notices in the AI dialog.
+- A pass placed against passes it shares no surface with (the two faces of a thin wall) says so
+  where its result is shown (Align card, Align All pass and pair rows, the selected pass): the
+  row "Found by: Through the wall" and the line "Placed as the other side of a 3.7 mm wall" (one
+  decimal, never "found through the wall" in the line, which is the preview status's own
+  wording: "Aligned Scan 2 as the other side of a 3.7 mm wall"). Its tooltip gives the measured
+  thickness and spread, the share of the pass paired, and how many of the thicknesses tried found
+  it. A weak one (found at one thickness only, under half of a pass paired, or not a Good fit)
+  is a guess, never Good: "weak match through a wall" is its label, "Weak match through a wall ·
+  not a confident result" its headline, and the status line says "placed through a wall on weak
+  evidence · check it before Merge".
 - Fill Holes names its holes by their size in the card, "Hole 4 · 31 mm rim · 5.0 mm across"
   (rim = boundary length, across = diameter), and its note says how to choose: "Click a hole in
   the view (or its row) to fill it or keep it open."
@@ -118,3 +140,18 @@ Fixed phrases for why something is disabled:
   its full label). With it on: "2 tunnels closed · Undo if one was an opening", "6 tunnels closed,
   4 tunnels or openings left · Undo if one was an opening", "no tunnel could be closed · 6 tunnels
   or openings left". Nothing when there is no tunnel.
+
+## 4. Window layout words (2026-12-11)
+
+| Word | Meaning | Not |
+| --- | --- | --- |
+| **Dock** (context dock) | The free right end of the ribbon card: the stage's state in two or three lines (Scan: setup summary, depth / recording line, the reason Start is blocked or "Next: …"; Align: reference and aligned count, guess warning, **Settings**; Clean: works on, the automatic-object **Accept / Keep Whole Pass**; Mesh: mesh facts, **Offsets**; Export: source and file; Connect: scanner facts, **Scanner details…**). Reasons and warnings wrap; the setup line is cut with an ellipsis and complete in its tooltip. | "sidebar", "properties" in the interface |
+| **Tool card** | The card at the top right while a tool, an alignment proposal, **Pass finished** / **AI Mask** (Scan) or the scanner list / details (Connect) has something to show. Nothing is on the right otherwise. | "properties", "settings panel" |
+| **Inspector** | The card next to the left column for the selected pass, the merged model or a keyframe: **Details…** in the browser's context menu, a keyframe row, or automatically on the Align stage for a pass with a problem. | "Selected pass card in the sidebar" |
+| **Next step** | The ribbon button with an accent outline: the stage's next action (Find Scanners / Connect, Start, Align All then Merge, Plane Cut, Reconstruct, the chosen export format). | "default button" |
+
+### 1.x Removed words (2026-12-12)
+
+| Removed | Why |
+| --- | --- |
+| **Next pass**, **Object moved**, **Same position** (dock, Scan card, Scan Setup, `--auto` `same` / `moved` steps) | Every new pass is a completely fresh scan: its own frame, placed afterwards on the Align stage. Only **Continue Pass** assumes the object has not moved, and says so. The dock says "placed afterwards on the Align tab" once passes are placed; the notes and toasts say "start a new pass" where they used to say "Object moved". |

@@ -20,6 +20,19 @@ pub trait ScannerDriver: Send + Sync {
 
     /// Connect to a specific device via selected transport (Wi-Fi or USB)
     async fn connect(&self, transport: &DeviceTransport) -> Result<Box<dyn ScannerDevice>, DriverError>;
+
+    /// [`Self::connect`] that reports its stages ([`crate::events::StartStage`]) to `progress`
+    /// while it runs; the device keeps the sink for its stream starts too. The default connects
+    /// without reporting and then hands the sink to the device.
+    async fn connect_with_progress(
+        &self,
+        transport: &DeviceTransport,
+        progress: Option<crate::events::ProgressSink>,
+    ) -> Result<Box<dyn ScannerDevice>, DriverError> {
+        let mut device = self.connect(transport).await?;
+        device.set_progress(progress);
+        Ok(device)
+    }
 }
 
 /// Active connection instance to a physical or virtual 3D scanner
@@ -58,6 +71,13 @@ pub trait ScannerDevice: Send + Sync {
     /// Gracefully disconnect and release device handles
     async fn disconnect(&mut self) -> Result<(), DriverError>;
 
+    /// The laser exposure (µs) the running scan holds now, where the stream adjusts it itself
+    /// ([`crate::ScannerCapabilities::laser_exposure_auto`]): the app shows it and steps from it.
+    /// `None` without such a stream. Must not block or talk to the device.
+    fn laser_exposure_now(&self) -> Option<u32> {
+        None
+    }
+
     /// Records the raw stream(s) of the next `start_scan` into `target` (taken by that call;
     /// `None` cancels). Returns `false` if this device has no stream to record. Recording must
     /// never slow the stream down: see [`crate::recording`].
@@ -69,6 +89,13 @@ pub trait ScannerDevice: Send + Sync {
     /// device was sent, the calibration files needed to decode a recording offline and the files
     /// being recorded. `None` when the device has nothing to say.
     fn recording_info(&self, _config: &ScanConfig) -> Option<crate::recording::RecordingInfo> {
+        None
+    }
+
+    /// Frames this driver dropped before the app's scan worker saw them (queue full, newest-frame
+    /// slot replaced), for the capture record. `None` when the driver cannot say (the simulator,
+    /// a replay).
+    fn frame_drops(&self) -> Option<std::sync::Arc<crate::types::FrameDropCounters>> {
         None
     }
 
@@ -91,5 +118,17 @@ pub trait ScannerDevice: Send + Sync {
     /// the scanner again (on the network its settings name).
     async fn restart(&mut self) -> Result<(), DriverError> {
         Err(DriverError::InvalidParameter("this scanner cannot be restarted from here".into()))
+    }
+
+    /// Where the stages of later stream starts and stops go ([`crate::events::StartStage`]), so
+    /// the app can say what the scanner is doing while the user waits; `None` stops reporting.
+    /// The default reports nothing.
+    fn set_progress(&mut self, _progress: Option<crate::events::ProgressSink>) {}
+
+    /// Presses of the scanner's own buttons during a stream ([`crate::events::ScannerKey`]),
+    /// `None` when this device cannot report them. Information only: the driver does nothing on
+    /// a press.
+    fn key_events(&self) -> Option<broadcast::Receiver<crate::events::ScannerKey>> {
+        None
     }
 }

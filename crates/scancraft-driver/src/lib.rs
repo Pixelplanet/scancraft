@@ -1,5 +1,7 @@
 pub mod conformance;
+pub mod events;
 pub mod mock;
+pub mod mode_info;
 pub mod modes;
 pub mod network;
 pub mod recording;
@@ -7,15 +9,17 @@ pub mod registry;
 pub mod traits;
 pub mod types;
 
+pub use events::{button_for_code, Progress, ProgressSink, ScannerButton, ScannerKey, StartStage};
 pub use mock::{MockDevice, MockDriver, SyntheticFrame};
 pub use network::{check_ssid, check_wifi_password, AccessPointSettings, NetworkChange, NetworkSettings, Secret, StationSettings};
+pub use mode_info::{BadgeKind, ModeBadge, ModeInfo, ModeText, RecommendedSetup};
 pub use modes::{Availability, LightSource, ModeSupport, ObjectType, TrackingMode};
 pub use recording::{RawRecorder, RecordSnapshot, RecordStats, RecordingInfo, RecordingTarget};
 pub use registry::DriverRegistry;
 pub use traits::{ScannerDevice, ScannerDriver};
 pub use types::{
-    AccuracyPreset, CameraControl, DeviceInfo, DeviceParam, DeviceTransport, DiscoveredDevice, DriverError,
-    ScanConfig, ScannerCapabilities, TurntableMode,
+    AccuracyPreset, CameraControl, DeviceInfo, DeviceParam, LaserSetting, DeviceTransport, DiscoveredDevice, DriverError,
+    FrameDropCounters, FrameDrops, ScanConfig, ScannerCapabilities, TurntableMode,
 };
 
 /// Which colour frame a replay gives a depth frame (a recording holds both streams; live, a

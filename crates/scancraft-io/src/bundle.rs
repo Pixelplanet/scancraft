@@ -838,6 +838,7 @@ pub(crate) mod tests {
             visibility_conflict: 0.01,
             new_points: n as u64,
             discarded: false,
+            keyframe: true,
             imu: None,
             centroid: [0.0, 0.0, 300.0],
             points: (0..n).map(|i| ([i as f32, 1.0, 2.0], [0, 0, 127])).collect(),

@@ -157,9 +157,81 @@ pub fn link(points: &[LinePoint], width: usize, height: usize, camera: Option<&R
     chains
 }
 
+/// Joins chains that are collinear continuations of one line split by a short break (a relief
+/// edge, a shadow, a few rows Steger rejects): the second chain starts within `max_gap_rows` rows
+/// of the first one's end and its first sample lies within `max_offset_px` of where the first
+/// chain's direction predicts it. The slopes must agree to within `max_slope_diff`. Returns the
+/// joined chains and how many joins were made.
+///
+/// Without this, a split right line gives one left chain two partners (the two halves), which the
+/// pairing then drops as ambiguous — exactly at relief edges, where the line breaks. The pairing
+/// of a joined chain also uses one straight direction instead of `Chain::u_at`'s linear bridge
+/// across the gap (which flattens a jog).
+pub fn join_collinear(chains: Vec<Chain>, max_gap_rows: f32, max_offset_px: f32, max_slope_diff: f32) -> (Vec<Chain>, usize) {
+    let mut chains = chains;
+    chains.sort_by(|a, b| a.points[0].1.total_cmp(&b.points[0].1));
+    let mut out: Vec<Chain> = Vec::with_capacity(chains.len());
+    let mut joined = 0usize;
+    for c in chains {
+        // Any earlier chain can end at this one's start (a longer parallel line may lie between
+        // them in start order); the closest end wins.
+        let mut best: Option<(usize, f32)> = None;
+        for (idx, prev) in out.iter().enumerate() {
+            let n = prev.points.len();
+            if n < 2 {
+                continue;
+            }
+            let (u0, v0) = prev.points[n - 1];
+            let gap = c.points[0].1 - v0;
+            if gap <= 0.0 || gap > max_gap_rows {
+                continue;
+            }
+            // The chain's overall direction, not its last two samples: near the break Steger's
+            // end effects make the last pair noisy (a 0.9-row pair gave 2.3 instead of 1.48 and
+            // refused an 8 px continuation that lies 1.5 px off the slope).
+            let predicted = u0 + prev.slope * gap;
+            let slope_ok = (c.slope - prev.slope).abs() <= max_slope_diff;
+            if slope_ok && (c.points[0].0 - predicted).abs() <= max_offset_px && best.is_none_or(|(_, g)| gap < g) {
+                best = Some((idx, gap));
+            }
+        }
+        if let Some((idx, _)) = best {
+            let prev = &mut out[idx];
+            prev.points.extend(c.points);
+            prev.raw.extend(c.raw);
+            let (first, last) = (prev.points[0], prev.points[prev.points.len() - 1]);
+            prev.slope = (last.0 - first.0) / (last.1 - first.1).max(1e-3);
+            joined += 1;
+        } else {
+            out.push(c);
+        }
+    }
+    (out, joined)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joins_a_collinear_split_but_not_a_parallel_neighbour() {
+        // One line split into two stretches with a 2-row gap, and a parallel line 20 px away.
+        let mut pts = line(20.0, 0.8, 0, 30);
+        pts.extend(line(20.0, 0.8, 32, 64));
+        pts.extend(line(40.0, 0.8, 0, 64));
+        let chains = link(&pts, 128, 80, None, 1.6, 10);
+        assert_eq!(chains.len(), 3);
+        let (joined, n) = join_collinear(chains, 4.0, 2.0, 0.2);
+        assert_eq!(n, 1, "the split stretch is joined");
+        assert_eq!(joined.len(), 2, "the parallel line stays separate");
+        let long = joined.iter().max_by_key(|c| c.points.len()).unwrap();
+        assert!(long.v_range().1 - long.v_range().0 > 60.0);
+        // A jog of more than `max_offset_px` is a different line, not a break.
+        let a = Chain { points: vec![(20.0, 0.0), (28.0, 10.0)], slope: 0.8, raw: Vec::new() };
+        let b = Chain { points: vec![(34.0, 12.0), (40.0, 20.0)], slope: 0.8, raw: Vec::new() };
+        let (kept, n) = join_collinear(vec![a, b], 4.0, 2.0, 0.2);
+        assert_eq!((kept.len(), n), (2, 0));
+    }
 
     fn line(u0: f32, slope: f32, v0: usize, v1: usize) -> Vec<LinePoint> {
         let n = (1.0 + slope * slope).sqrt();

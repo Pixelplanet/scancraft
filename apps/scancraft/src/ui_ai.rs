@@ -474,9 +474,9 @@ pub fn ai_segment_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 /// needs a click before anything is captured.
 pub fn scan_live_ai_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
-    // Open when the models are installed, and while a mask is left on without them (its way out).
-    let open = app.ai_status.ready || app.settings.live_ai_segment;
-    kit::section(ui, "live_ai", "AI Mask (Experimental)", open, |ui| {
+    // The card holds nothing else of the AI mask, so its section is always open (without the
+    // models it is the way to install them, or to turn a mask left on off).
+    kit::section(ui, "live_ai", "AI Mask (Experimental)", true, |ui| {
         if !app.ai_status.ready {
             kit::note(ui, &format!("The AI models are not installed. {PURPOSE_SENTENCE} {DOWNLOAD_SENTENCE}"));
             // A mask left on cannot run without the models, and every frame is held then: the
@@ -499,7 +499,7 @@ pub fn scan_live_ai_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         // frame with no way back.
         let toggle = ui.add_enabled(has_rgb || enabled, egui::Checkbox::new(&mut enabled, "Capture only the locked object"));
         let toggle = if has_rgb || enabled {
-            toggle.on_hover_text("Cuts every depth frame to the object you click in the colour view. Nothing is captured until the object is locked, or while it is lost.")
+            toggle.on_hover_text("Cuts every depth frame to the object you click in the colour view. Nothing is captured until the object is locked, or while it is lost. Works in passes with colour and the scanner's own depth image (Full-field HD); other passes are captured whole.")
         } else if app.connection.is_none() {
             toggle.on_disabled_hover_text("Connect a scanner with a colour camera to use the AI mask")
         } else {
@@ -515,9 +515,13 @@ pub fn scan_live_ai_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         }
         let hud = app.live_ai.hud();
         let warming = app.ai_engine.is_live_warming_up();
-        if !has_rgb {
-            let why = if app.connection.is_none() { "No scanner with a colour camera is connected" } else { "This scanner has no colour camera" };
-            kit::status_line(ui, &format!("{why}, so nothing is captured. Untick the box to capture everything."), t.warning);
+        let capturing = matches!(app.capture, Capture::Running | Capture::Paused);
+        let pass_off = capturing && matches!(hud.phase, crate::live_ai::LivePhase::PassOff(_));
+        if app.connection.is_none() {
+            kit::status_line(ui, "No scanner with a colour camera is connected, so nothing is captured. Untick the box to capture everything.", t.warning);
+        } else if !has_rgb {
+            // Such a scan is captured whole (`live_ai::mask_off_reason`): nothing is held.
+            kit::status_line(ui, "This scanner has no colour camera, so the live mask is off · every surface is captured", t.warning);
         } else if warming && !app.live_stream_running() {
             kit::status_line(ui, "Warming up AI mask…", t.agent_busy);
         } else if app.live_stream_running() {
@@ -529,10 +533,25 @@ pub fn scan_live_ai_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                         kit::status_line(ui, &m, t.warning);
                     }
                 }
+                // Switched on during a running stream: the worker has not answered yet, so nothing
+                // is locked (only `Tracking` means locked).
+                None if matches!(hud.phase, crate::live_ai::LivePhase::Off) => kit::status_line(ui, "Starting the AI mask…", t.agent_busy),
                 None => kit::status_line(ui, "Locked · capturing the object only", t.agent_ok),
             };
         } else {
             kit::status_line(ui, "Start Live Preview, then click the object to lock it", t.text_dim);
+        }
+        if has_rgb {
+            if pass_off {
+                if app.live_ai.holds_lock() {
+                    kit::note(ui, "The locked object is kept for the next pass that can use the mask.");
+                } else {
+                    kit::note(ui, "No object is locked: click it in the colour view before a pass that can use the mask.");
+                }
+            } else if let Some(why) = (!capturing).then(|| app.live_mask_off_reason()).flatten() {
+                // Said before Start: the chosen mode cannot be masked, so its pass is captured whole.
+                kit::status_line(ui, &format!("Live mask off for the next pass · {why}"), t.warning);
+            }
         }
         if let Some(iou) = hud.iou {
             kit::row(ui, "SAM 2.1", |ui| {

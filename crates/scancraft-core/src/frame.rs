@@ -92,6 +92,24 @@ impl DepthMap {
         self
     }
 
+    /// Bounded, uniformly spaced valid depth samples for live distance telemetry.
+    pub fn distance_samples_mm(&self) -> Vec<f32> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let (cols, rows) = (w.min(32), h.min(32));
+        let mut samples = Vec::with_capacity(cols * rows);
+        for row in 0..rows {
+            let y = (2 * row + 1) * h / (2 * rows);
+            for col in 0..cols {
+                let x = (2 * col + 1) * w / (2 * cols);
+                let mm = self.data.get(y * w + x).map(|&raw| f32::from(raw) * self.scale_mm);
+                if let Some(mm) = mm.filter(|mm| mm.is_finite() && *mm > 0.0) {
+                    samples.push(mm);
+                }
+            }
+        }
+        samples
+    }
+
     pub fn valid_pixel_count(&self) -> usize {
         self.data.iter().filter(|&&d| d != 0).count()
     }
@@ -238,6 +256,8 @@ pub struct PreviewFrame {
     pub ir_image: Option<RgbImage>,
     pub rgb_image: Option<RgbImage>,
     pub average_distance_mm: Option<f32>,
+    #[serde(default)]
+    pub distance_samples_mm: Vec<f32>,
     pub imu: Option<ImuSample>,
 }
 

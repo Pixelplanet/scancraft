@@ -37,16 +37,24 @@ impl ScannerDriver for RevopointDriver {
     }
 
     async fn connect(&self, transport: &DeviceTransport) -> Result<Box<dyn ScannerDevice>, DriverError> {
+        self.connect_with_progress(transport, None).await
+    }
+
+    async fn connect_with_progress(
+        &self,
+        transport: &DeviceTransport,
+        progress: Option<scancraft_driver::ProgressSink>,
+    ) -> Result<Box<dyn ScannerDevice>, DriverError> {
         match transport {
             DeviceTransport::WiFi { ip, .. } => {
                 let sn = crate::control::Control::new(ip)?.cgi("get_sn").await?;
 
-                let dev = RevopointDevice::new_wifi(ip, sn.trim().to_string()).await?;
+                let dev = RevopointDevice::new_wifi_with(ip, sn.trim().to_string(), progress).await?;
                 Ok(Box::new(dev))
             }
             #[cfg(windows)]
             DeviceTransport::Usb { vid: crate::usb::windows::VID, pid: crate::usb::windows::PID, serial, .. } => {
-                Ok(Box::new(RevopointDevice::new_usb(serial.clone()).await?))
+                Ok(Box::new(RevopointDevice::new_usb_with(serial.clone(), progress).await?))
             }
             DeviceTransport::Usb { vid, pid, .. } => Err(DriverError::Other(if cfg!(windows) {
                 format!("USB device {vid:04X}:{pid:04X}: only the POP 4 (2207:110C) works over USB so far; connect over Wi-Fi")
@@ -69,8 +77,36 @@ fn model_name(serial: &str) -> &'static str {
     }
 }
 
-/// POP 4s on USB (Windows: Media Foundation cameras with VID 2207 / PID 110C). Listing opens no
-/// camera; a failure only logs, so Wi-Fi discovery still runs.
+/// Converts verified USB POP 4 discoveries into [`DiscoveredDevice`] entries.
+#[cfg(any(windows, test))]
+fn discovered_from_usb(found: Vec<crate::usb::identify::ListedPop4>) -> Vec<DiscoveredDevice> {
+    use crate::usb::identify::{REVOPOINT_PID, REVOPOINT_VID};
+    found
+        .into_iter()
+        .map(|s| {
+            let transport = DeviceTransport::Usb {
+                vid: REVOPOINT_VID,
+                pid: REVOPOINT_PID,
+                serial: s.serial.clone(),
+                control_interface: 0,
+                stream_endpoint: 0,
+            };
+            let serial = s.serial.unwrap_or_default();
+            DiscoveredDevice {
+                driver_id: "revopoint".to_string(),
+                // `list_pop4` already verified this 2207:110C camera as a POP 4 via its Y16 depth sizes.
+                model_name: "Revopoint POP 4".to_string(),
+                serial_number: serial,
+                available_transports: vec![transport.clone()],
+                selected_transport: transport,
+            }
+        })
+        .collect()
+}
+
+/// POP 4s on USB (Windows: Media Foundation `2207:110C` cameras whose Y16 depth formats match the
+/// POP 4, checked read-only with no HID, XU writes, or shell). Other `2207:110C` cameras (such as
+/// the MetroX) are left for other drivers; a failure only logs, so Wi-Fi discovery still runs.
 #[cfg(windows)]
 async fn usb_devices() -> Vec<DiscoveredDevice> {
     use crate::usb::windows as usbwin;
@@ -85,24 +121,28 @@ async fn usb_devices() -> Vec<DiscoveredDevice> {
             return Vec::new();
         }
     };
-    found
-        .into_iter()
-        .map(|s| {
-            let transport = DeviceTransport::Usb { vid: usbwin::VID, pid: usbwin::PID, serial: s.serial.clone(), control_interface: 0, stream_endpoint: 0 };
-            let serial = s.serial.unwrap_or_default();
-            DiscoveredDevice {
-                driver_id: "revopoint".to_string(),
-                // The USB product id is the POP 4's; the serial confirms it when Windows reports one.
-                model_name: if serial.is_empty() { "Revopoint POP 4" } else { model_name(&serial) }.to_string(),
-                serial_number: serial,
-                available_transports: vec![transport.clone()],
-                selected_transport: transport,
-            }
-        })
-        .collect()
+    discovered_from_usb(found)
 }
 
 #[cfg(not(windows))]
 async fn usb_devices() -> Vec<DiscoveredDevice> {
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::usb::identify::ListedPop4;
+
+    #[test]
+    fn discovered_from_usb_builds_pop4_entries() {
+        let entries = discovered_from_usb(vec![
+            ListedPop4 { serial: Some("D00000000B0S00E1B".into()), depth_link: "link-1".into() },
+            ListedPop4 { serial: None, depth_link: "link-2".into() },
+        ]);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].model_name, "Revopoint POP 4");
+        assert_eq!(entries[1].model_name, "Revopoint POP 4");
+        assert_eq!(entries[1].serial_number, "");
+    }
 }

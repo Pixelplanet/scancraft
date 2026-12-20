@@ -6923,7 +6923,7 @@ dependencies = [
 
 [[package]]
 name = "scancraft"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "eframe",
@@ -6950,6 +6950,7 @@ dependencies = [
  "scancraft-render",
  "scancraft-segment",
  "scancraft-slam",
+ "scancraft-stereo",
  "scancraft-synth",
  "scancraft-ui",
  "serde",
@@ -6962,7 +6963,7 @@ dependencies = [
 
 [[package]]
 name = "scancraft-align"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "env_logger",
  "glam 0.29.3",
@@ -6980,7 +6981,7 @@ dependencies = [
 
 [[package]]
 name = "scancraft-color"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glam 0.29.3",
  "image",
@@ -6994,7 +6995,7 @@ dependencies = [
 
 [[package]]
 name = "scancraft-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytemuck",
  "glam 0.29.3",
@@ -7006,7 +7007,7 @@ dependencies = [
 
 [[package]]
 name = "scancraft-driver"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -7017,6 +7018,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "zstd 0.14.5",
 ]
 
 [[package]]
@@ -7036,7 +7038,7 @@ dependencies = [
 
 [[package]]
 name = "scancraft-driver-revopoint"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "byteorder",
@@ -7058,6 +7060,7 @@ dependencies = [
  "scancraft-stereo",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
  "windows",
@@ -7067,7 +7070,7 @@ dependencies = [
 
 [[package]]
 name = "scancraft-driver-template"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "scancraft-core",
@@ -7078,7 +7081,7 @@ dependencies = [
 
 [[package]]
 name = "scancraft-fusion"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glam 0.29.3",
  "kdtree",
@@ -7092,7 +7095,7 @@ dependencies = [
 
 [[package]]
 name = "scancraft-hybrid"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rayon",
  "scancraft-core",
@@ -7101,7 +7104,7 @@ dependencies = [
 
 [[package]]
 name = "scancraft-io"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "byteorder",
  "crc32fast",
@@ -7120,7 +7123,7 @@ dependencies = [
 
 [[package]]
 name = "scancraft-laser"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glam 0.29.3",
  "log",
@@ -7131,7 +7134,7 @@ dependencies = [
 
 [[package]]
 name = "scancraft-markers"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "env_logger",
  "glam 0.29.3",
@@ -7147,7 +7150,7 @@ dependencies = [
 
 [[package]]
 name = "scancraft-mesh"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glam 0.29.3",
  "image",
@@ -7164,7 +7167,7 @@ dependencies = [
 
 [[package]]
 name = "scancraft-pipeline"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glam 0.29.3",
  "log",
@@ -7177,11 +7180,12 @@ dependencies = [
  "scancraft-markers",
  "scancraft-slam",
  "scancraft-stereo",
+ "serde_json",
 ]
 
 [[package]]
 name = "scancraft-render"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytemuck",
  "egui",
@@ -7196,7 +7200,7 @@ dependencies = [
 
 [[package]]
 name = "scancraft-segment"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -7217,7 +7221,7 @@ dependencies = [
 
 [[package]]
 name = "scancraft-slam"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glam 0.29.3",
  "kdtree",
@@ -7230,7 +7234,7 @@ dependencies = [
 
 [[package]]
 name = "scancraft-splat"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "brush-dataset",
  "brush-render",
@@ -7256,7 +7260,7 @@ dependencies = [
 
 [[package]]
 name = "scancraft-stereo"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "env_logger",
  "log",
@@ -7266,7 +7270,7 @@ dependencies = [
 
 [[package]]
 name = "scancraft-synth"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glam 0.29.3",
  "rayon",
@@ -7281,7 +7285,7 @@ dependencies = [
 
 [[package]]
 name = "scancraft-ui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "egui",
  "glam 0.29.3",
@@ -9675,7 +9679,7 @@ dependencies = [
  "pbkdf2",
  "sha1",
  "time",
- "zstd",
+ "zstd 0.11.2+zstd.1.5.2",
 ]
 
 [[package]]
@@ -9696,7 +9700,16 @@ version = "0.11.2+zstd.1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20cc960326ece64f010d2d2107537f26dc589a6573a316bd5b1dba685fa5fde4"
 dependencies = [
- "zstd-safe",
+ "zstd-safe 5.0.2+zstd.1.5.2",
+]
+
+[[package]]
+name = "zstd"
+version = "0.14.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "465cb081cac3a28a84ef547702dba1fe0f4a9f22e4e57a0b675ceee028c2af80"
+dependencies = [
+ "zstd-safe 8.4.0",
 ]
 
 [[package]]
@@ -9710,10 +9723,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "zstd-sys"
-version = "2.1.2+zstd.1.5.7"
+name = "zstd-safe"
+version = "8.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "481ada9c543b2323cbb7bbdbb5249177fbf0188ed959ed2c15e4b22421c84ed3"
+checksum = "9b09bddd92c53b91833f4df03e0ea07e02d8367cfcd15a3b9acda94fc273f793"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.0+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
 dependencies = [
  "cc",
  "pkg-config",

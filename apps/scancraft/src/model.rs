@@ -8,7 +8,7 @@ use scancraft_core::{BoundingBox, Mesh, Point3D, PointCloud, SensorFrame};
 use scancraft_driver::{DeviceInfo, DiscoveredDevice, ScanConfig, ScannerCapabilities, ScannerDevice};
 use scancraft_mesh::MeshAnalysis;
 use scancraft_render::{GpuMesh, GpuPoint};
-use scancraft_slam::{SeedState, TrackingStatus};
+use scancraft_slam::TrackingStatus;
 use tokio::sync::mpsc;
 
 use crate::alignment::{AlignAllOutcome, RefineOutcome};
@@ -201,6 +201,10 @@ pub enum CleanTarget {
 /// undo snapshots keep every layer that did not change without copying it.
 #[derive(Clone)]
 pub struct CloudLayer {
+    // Layer-local completion follows snapshots and tabs. Replacing the layer
+    // automatically invalidates stale work, even if a pass id is reused.
+    pub pending_colour: Option<Arc<std::sync::OnceLock<CloudLayer>>>,
+    pub colour_upload: bool,
     pub cloud: Arc<PointCloud>,
     pub gpu: Arc<Vec<GpuPoint>>,
     pub generation: u64,
@@ -210,10 +214,53 @@ pub struct CloudLayer {
 impl CloudLayer {
     pub fn new(cloud: PointCloud, generation: u64) -> Self {
         let gpu = Arc::new(scancraft_render::gpu_points(&cloud));
-        CloudLayer { cloud: Arc::new(cloud), gpu, generation, visible: true }
+        CloudLayer { cloud: Arc::new(cloud), gpu, generation, visible: true, pending_colour: None, colour_upload: false }
+    }
+
+    pub fn from_capture(points: Vec<Point3D>, rgb: &[scancraft_color::RgbKeyframe], pose: scancraft_core::Transform, generation: u64) -> Self {
+        if rgb.is_empty() || points.is_empty() {
+            return Self::new(PointCloud::from_points(crate::project::place(points, &pose)), generation);
+        }
+        let mut layer = Self::new(PointCloud::from_points(crate::project::place(points.clone(), &pose)), generation);
+        let slot = Arc::new(std::sync::OnceLock::new());
+        let target = Arc::downgrade(&slot);
+        layer.pending_colour = Some(slot);
+        let views = rgb.to_vec();
+        // One projection job at a time across passes. Rayon handles the views
+        // inside each batch. No tracker or UI lock is held during projection.
+        type Job = Box<dyn FnOnce() + Send>;
+        static QUEUE: std::sync::LazyLock<std::sync::mpsc::Sender<Job>> = std::sync::LazyLock::new(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Job>();
+            std::thread::spawn(move || {
+                for job in rx { job(); }
+            });
+            tx
+        });
+        let job = move || {
+            if target.strong_count() == 0 { return; }
+            let coloured = crate::project::display_points(points, &views, &pose);
+            if let Some(slot) = target.upgrade() {
+                let mut ready = CloudLayer::new(PointCloud::from_points(coloured), generation);
+                ready.colour_upload = true;
+                let _ = slot.set(ready);
+            }
+        };
+        if QUEUE.send(Box::new(job)).is_err() {
+            layer.pending_colour = None;
+        }
+        layer
+    }
+
+    pub fn poll_colour(&mut self) {
+        if let Some(ready) = self.pending_colour.as_ref().and_then(|slot| slot.get()) {
+            let visible = self.visible;
+            *self = ready.clone();
+            self.visible = visible;
+        }
     }
 
     pub fn append(&mut self, points: Vec<Point3D>) {
+        self.pending_colour = None;
         // Copies only if an undo snapshot still shares the points.
         let gpu = Arc::make_mut(&mut self.gpu);
         let cloud = Arc::make_mut(&mut self.cloud);
@@ -246,11 +293,28 @@ pub struct KeyframeInfo {
     pub new_points: usize,
     pub points: usize,
     pub discarded: bool,
+    /// Also a keyframe (re-location, seed views). A pose-led (laser-line) pass stores every fused
+    /// frame so a rebuild keeps its points, but the browser lists the keyframes only.
+    pub keyframe: bool,
 }
 
 impl KeyframeInfo {
     pub fn of(k: &scancraft_slam::Keyframe) -> Self {
-        KeyframeInfo { id: k.id, rmse_mm: k.rmse_mm, visibility_conflict: k.visibility_conflict, new_points: k.new_points, points: k.point_count(), discarded: k.discarded }
+        KeyframeInfo {
+            id: k.id,
+            rmse_mm: k.rmse_mm,
+            visibility_conflict: k.visibility_conflict,
+            new_points: k.new_points,
+            points: k.point_count(),
+            discarded: k.discarded,
+            keyframe: k.is_keyframe(),
+        }
+    }
+
+    /// Every stored frame the tracker keeps, with its keyframe flag (undo history restores the
+    /// discarded state of all of them; the browser shows the keyframes).
+    pub fn list(tracker: &scancraft_slam::Tracker) -> Vec<Self> {
+        tracker.keyframes().iter().map(Self::of).collect()
     }
 
     /// How well the frame fitted, from its alignment error and how much known surface it saw
@@ -327,8 +391,14 @@ impl ScanPass {
         self.is_cleaned() || self.meta.object_set
     }
 
-    pub fn kept_frames(&self) -> usize {
-        self.keyframes.iter().filter(|k| !k.discarded).count()
+    /// The frames the browser's frame list shows: keyframes only.
+    pub fn shown_frames(&self) -> impl Iterator<Item = &KeyframeInfo> {
+        self.keyframes.iter().filter(|k| k.keyframe)
+    }
+
+    /// Kept keyframes (pose-led passes also store fused non-keyframe frames, not listed).
+    pub fn kept_keyframes(&self) -> usize {
+        self.shown_frames().filter(|k| !k.discarded).count()
     }
 
     /// A fixed surface (an imported scan) rather than a tracked capture.
@@ -617,14 +687,22 @@ pub struct CaptureStart {
     pub pass_dir: Option<std::path::PathBuf>,
     /// Why the raw streams are not recorded, when they are not (said to the user).
     pub not_recorded: Option<String>,
+    /// The driver's dropped-frame counters of this session (queue full, newest-frame slot
+    /// replaced), written into the capture record at the worker's end.
+    pub drops: Option<std::sync::Arc<scancraft_driver::FrameDropCounters>>,
 }
 
 /// One processed frame from the scan worker.
 pub struct ScanUpdate {
+    /// Discard this session's provisional handheld layer before applying the deltas.
+    pub auto_turntable: bool,
     pub ir_image: Option<ColorImage>,
     pub depth_image: Option<ColorImage>,
     pub color_image: Option<ColorImage>,
     pub distance_mm: Option<f32>,
+    pub distance_samples_mm: Vec<f32>,
+    pub distance_window_mm: Option<(f32, f32)>,
+    pub turntable_state: Option<scancraft_pipeline::TurntableState>,
     pub tracking: Option<TrackingStatus>,
     pub new_points: Vec<Point3D>,
     /// Keyframes stored since the last update the interface received.
@@ -637,8 +715,6 @@ pub struct ScanUpdate {
     pub ai_status: Option<(f32, String)>,
     /// Device index of `color_image` / `ai_mask_overlay`, so clicks map back to that frame.
     pub color_frame_index: Option<u64>,
-    /// For a pass started inside the project model: whether it has located itself yet.
-    pub seed: Option<SeedState>,
     /// Markers (or other features) of this frame, for the camera view and the 3D view.
     pub overlay: Option<scancraft_pipeline::ImageOverlay>,
     /// How many frames arrive and how many carry new information, per second.
@@ -685,6 +761,9 @@ pub struct AlignCheck {
     /// Another placement that fits almost as well as the best one: then this one is a guess
     /// between them, however good it looks (the same value on every [`AlignOption`] of a result).
     pub ambiguity: Option<AlignAmbiguity>,
+    /// The placement was found through a wall: the two passes are the two faces of a thin wall and
+    /// share no surface (`scancraft_align::thin_wall`).
+    pub through_wall: Option<scancraft_align::ThroughWall>,
 }
 
 /// Two checks are the same when what the card shows agrees ([`scancraft_align::Alignment`] has
@@ -704,6 +783,7 @@ impl PartialEq for AlignCheck {
             && self.runs == other.runs
             && self.agreeing == other.agreeing
             && self.object_only == other.object_only
+            && self.through_wall == other.through_wall
             && ambiguity(self.ambiguity, other.ambiguity)
     }
 }
@@ -865,6 +945,14 @@ impl Snapshot {
         let mut out = Vec::new();
         for p in &self.passes {
             out.push((Arc::as_ptr(&p.layer.cloud) as usize, p.layer.bytes()));
+            if let Some(slot) = &p.layer.pending_colour {
+                // Reserve the second layer while the worker is still projecting.
+                if let Some(ready) = slot.get() {
+                    out.push((Arc::as_ptr(&ready.cloud) as usize, ready.bytes()));
+                } else {
+                    out.push((Arc::as_ptr(slot) as usize, p.layer.bytes()));
+                }
+            }
             if let Some(e) = &p.edit {
                 out.push((Arc::as_ptr(e) as usize, e.len() * std::mem::size_of::<Point3D>()));
             }
@@ -1191,3 +1279,5 @@ mod tests {
         assert_eq!(layer.gpu.len(), 1);
     }
 }
+
+pub(crate) const TURNTABLE_NO_SUPPORT: &str = "Turntable: no table found, keeping the whole view";

@@ -8,7 +8,7 @@
 
 use glam::{Quat, Vec3};
 use scancraft_core::Transform;
-use scancraft_driver::mock::{MockDevice, MockMotion};
+use scancraft_driver::mock::{MockDevice, MockMotion, MockSway};
 use scancraft_driver::{ScanConfig, TrackingMode, TurntableMode};
 use scancraft_slam::{Tracker, TrackerConfig, TrackingState};
 
@@ -22,31 +22,56 @@ struct Run {
     skipped: usize,
     max_rot_err_deg: f32,
     max_trans_err_mm: f32,
+    /// Max error excluding frames where the truth itself jumped >2 deg since the previous
+    /// frame (Step mode's jump frames, whose ICP transient is the tracker's, not the crop's).
+    settled_rot_err_deg: f32,
+    settled_trans_err_mm: f32,
+    final_rot_err_deg: f32,
+    final_trans_err_mm: f32,
     final_turn_deg: f32,
     points: Vec<Vec3>,
     region_radius: f32,
+    colour: Option<scancraft_pipeline::color::ColourEstimatorStats>,
+    region: Option<scancraft_pipeline::TurntableRegion>,
 }
 
 /// One turntable pass of `frames` frames; errors are of the tracker's relative pose against the
 /// simulator's ground truth (sensor in the turntable frame) from the first tracked frame on.
 fn run(tracking: TrackingMode, frames: u64, motion: MockMotion) -> Run {
-    let config = ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, tracking, color_texture: false, ..ScanConfig::default() };
+    run_mode(tracking, frames, motion, TurntableMode::TurntableContinuous)
+}
+
+fn run_mode(tracking: TrackingMode, frames: u64, motion: MockMotion, turntable_mode: TurntableMode) -> Run {
+    run_blank(tracking, frames, motion, turntable_mode, None)
+}
+
+fn run_blank(tracking: TrackingMode, frames: u64, motion: MockMotion, turntable_mode: TurntableMode, blank: Option<(u64, u64)>) -> Run {
+    let config = ScanConfig { turntable_mode, tracking, color_texture: false, ..ScanConfig::default() };
     let mut pipeline = scancraft_pipeline::pipeline_for(&config, 150.0, 450.0).unwrap();
-    assert!(pipeline.depth.sensor_static(), "turntable capture keeps the IMU out of tracking");
     // The simulator's IMU reports the scanner's orientation in the world (identity mounting): a
     // prior from it would hold the pose still while the object turns.
     let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, imu_to_sensor: Some(Quat::IDENTITY), ..TrackerConfig::default() });
     let (mut tracked, mut lost, mut skipped) = (0, 0, 0);
     let mut first: Option<(Transform, Transform)> = None;
     let (mut max_rot, mut max_trans) = (0.0f32, 0.0f32);
+    let (mut settled_rot, mut settled_trans) = (0.0f32, 0.0f32);
+    let mut prev_want: Option<Transform> = None;
+    let mut recovering = 0usize;
     let mut last = Transform::default();
+    let (mut final_rot, mut final_trans) = (0.0f32, 0.0f32);
+    let mut bad_fused = Vec::new();
+    let mut first_fused_after_gap = None;
     for i in 1..=frames {
+        if blank.is_some_and(|(a, b)| (a..=b).contains(&i)) {
+            continue; // dropped frames never reach the pipeline
+        }
         let frame = MockDevice::scan_frame(&config, &motion, i);
         assert!(frame.imu.is_some());
         let Some(status) = pipeline.process(&frame, &mut tracker) else {
             skipped += 1;
             continue;
         };
+        assert!(pipeline.depth.sensor_static(), "a confirmed turntable crop keeps the IMU out of tracking");
         if status.state == TrackingState::Lost {
             lost += 1;
             continue;
@@ -59,7 +84,31 @@ fn run(tracking: TrackingMode, frames: u64, motion: MockMotion) -> Run {
         let got = compose(&p0.inverse(), &status.current_pose);
         max_rot = max_rot.max(want.rotation.angle_between(got.rotation).to_degrees());
         max_trans = max_trans.max((want.translation - got.translation).length());
+        let jumped = prev_want.as_ref().is_some_and(|p| compose(&p.inverse(), &want).rotation.angle_between(Quat::IDENTITY).to_degrees() > 2.0);
+        if jumped {
+            recovering = 3; // the jump frame and the two recovery frames after it
+        }
+        if !jumped && recovering == 0 {
+            settled_rot = settled_rot.max(want.rotation.angle_between(got.rotation).to_degrees());
+            settled_trans = settled_trans.max((want.translation - got.translation).length());
+        }
+        recovering = recovering.saturating_sub(1);
+        prev_want = Some(want);
+        final_rot = want.rotation.angle_between(got.rotation).to_degrees();
+        final_trans = (want.translation - got.translation).length();
+        if blank.is_some() && status.keyframe.is_some() {
+            if final_rot >= 2.5 || final_trans >= 8.0 {
+                bad_fused.push((i, final_rot, final_trans));
+            }
+            if blank.is_some_and(|(_, end)| i > end) {
+                first_fused_after_gap.get_or_insert(i);
+            }
+        }
         last = got;
+    }
+    assert!(bad_fused.is_empty(), "fused frames exceed 2.5 deg / 8 mm: {bad_fused:?}");
+    if let Some((_, end)) = blank {
+        assert_eq!(first_fused_after_gap, Some(end + 2), "fusion resumes on the next good frame");
     }
     // Fused points in the turntable frame.
     let (t0, p0) = first.expect("tracking started");
@@ -67,7 +116,9 @@ fn run(tracking: TrackingMode, frames: u64, motion: MockMotion) -> Run {
     let points = tracker.fused_points().iter().map(|p| to_turntable.transform_point3(Vec3::from(p.position))).collect();
     let final_turn_deg = last.rotation.angle_between(Quat::IDENTITY).to_degrees();
     let region_radius = pipeline.turntable_region().map_or(0.0, |r| r.radius_mm);
-    Run { tracked, lost, skipped, max_rot_err_deg: max_rot, max_trans_err_mm: max_trans, final_turn_deg, points, region_radius }
+    let colour = pipeline.colour_estimator_stats();
+    let region = pipeline.turntable_region();
+    Run { tracked, lost, skipped, max_rot_err_deg: max_rot, max_trans_err_mm: max_trans, settled_rot_err_deg: settled_rot, settled_trans_err_mm: settled_trans, final_rot_err_deg: final_rot, final_trans_err_mm: final_trans, final_turn_deg, points, region_radius, colour, region }
 }
 
 /// The simulator's vase radius at height `z` and angle `angle` (turntable frame; `mock.rs`).
@@ -130,6 +181,288 @@ fn a_full_turn_is_tracked_and_fused_with_feature_tracking() {
     check("feature", &r, frames, &motion);
 }
 
+/// Azimuthal coverage of the vase side: share of 5-degree azimuth bins (over the full turn)
+/// that have a fused point. Needs a point in most bins all round.
+fn vase_coverage(r: &Run) -> f32 {
+    let mut bins = [false; 72];
+    for p in &r.points {
+        if (15.0..105.0).contains(&p.z) && (p.x * p.x + p.y * p.y).sqrt() < 47.0 && !near_other_object(*p) {
+            let a = p.y.atan2(p.x).to_degrees().rem_euclid(360.0);
+            bins[(a / 5.0) as usize % 72] = true;
+        }
+    }
+    bins.iter().filter(|b| **b).count() as f32 / 72.0
+}
+
+fn check_coverage(name: &str, r: &Run) {
+    let cov = vase_coverage(r);
+    println!("{name}: vase azimuthal coverage {:.1} %", cov * 100.0);
+    assert!(cov > 0.85, "{name}: vase coverage {cov:.2}");
+}
+
+/// Case (b): the turntable turns AND the scanner is held and sways (no markers). Feature
+/// tracking must still follow the object, not the static desk/wall.
+#[test]
+fn feature_tracking_follows_the_object_with_a_held_scanner() {
+    let motion = MockMotion { turntable_step_rad: 2.0f32.to_radians(), sway: Some(MockSway::default()), ..MockMotion::default() };
+    let frames = 181;
+    let r = run(TrackingMode::Feature, frames, motion);
+    check("feature+held", &r, frames, &motion);
+    check_coverage("feature+held", &r);
+}
+
+/// Case (a): fixed scanner, turning turntable, Color tracking. Colour features must come
+/// from the object, not the static desk that fills most of the image.
+#[test]
+fn color_tracking_follows_the_object_with_a_fixed_scanner() {
+    let motion = MockMotion { turntable_step_rad: 2.0f32.to_radians(), ..MockMotion::default() };
+    let frames = 181;
+    let r = run(TrackingMode::Color, frames, motion);
+    check("color", &r, frames, &motion);
+    check_coverage("color", &r);
+}
+
+/// Case (b) with Color tracking: held, swaying scanner and turning turntable.
+#[test]
+fn color_tracking_follows_the_object_with_a_held_scanner() {
+    let motion = MockMotion { turntable_step_rad: 2.0f32.to_radians(), sway: Some(MockSway::default()), ..MockMotion::default() };
+    let frames = 181;
+    let r = run(TrackingMode::Color, frames, motion);
+    check("color+held", &r, frames, &motion);
+    check_coverage("color+held", &r);
+}
+
+/// Fast sway (about 4 deg of yaw a frame at peak, plus the turntable turn): the reviewer's
+/// stress case, where the generous crop radius swept the static wall into the volume and
+/// ICP lagged until it diverged (lost from frame 63, fused at wrong poses). With the
+/// disc-tight radius the wall stays out and the pass tracks throughout; the transient
+/// translation error peaks higher than the gentle tests' bound, so recovery asserts use
+/// their own limits plus a settled final pose and no static table fused.
+fn fast_sway() -> MockMotion {
+    MockMotion { turntable_step_rad: 2.0f32.to_radians(), sway: Some(MockSway { yaw_deg: 30.0, elevation_deg: 10.0, distance_mm: 40.0, period_frames: 45.0 }), ..MockMotion::default() }
+}
+
+fn check_recovery(name: &str, r: &Run, frames: u64, max_rot_deg: f32, max_trans_mm: f32) {
+    println!("{name}: {} tracked, {} lost, {} without geometry; pose error max {:.2} deg / {:.2} mm, final {:.2} deg / {:.2} mm; {} points", r.tracked, r.lost, r.skipped, r.max_rot_err_deg, r.max_trans_err_mm, r.final_rot_err_deg, r.final_trans_err_mm, r.points.len());
+    assert!(r.skipped <= 3, "{name}: only the table-finding frames carry no geometry ({})", r.skipped);
+    assert!(r.lost * 20 <= frames as usize, "{name}: {} of {frames} frames lost", r.lost);
+    assert!(r.max_rot_err_deg < max_rot_deg, "{name}: rotation error {:.2} deg", r.max_rot_err_deg);
+    assert!(r.max_trans_err_mm < max_trans_mm, "{name}: translation error {:.2} mm", r.max_trans_err_mm);
+    assert!(r.final_rot_err_deg < 2.5 && r.final_trans_err_mm < 8.0, "{name}: final pose error {:.2} deg / {:.2} mm", r.final_rot_err_deg, r.final_trans_err_mm);
+    let table = r.points.iter().filter(|p| on_static_table(**p)).count();
+    assert!(table * 200 < r.points.len(), "{name}: {table} of {} fused points lie on the static table", r.points.len());
+    assert!(r.points.len() > 20_000, "{name}: {} points", r.points.len());
+}
+
+#[test]
+fn feature_tracking_recovers_from_a_fast_sway() {
+    let frames = 121;
+    let r = run(TrackingMode::Feature, frames, fast_sway());
+    check_recovery("feature+fast-sway", &r, frames, 2.5, 12.0);
+}
+
+#[test]
+fn color_tracking_recovers_from_a_fast_sway() {
+    let frames = 121;
+    let r = run(TrackingMode::Color, frames, fast_sway());
+    check_recovery("color+fast-sway", &r, frames, 2.5, 12.0);
+    let colour = r.colour.expect("colour estimator stats");
+    println!("color+fast-sway colour stats: {colour:?}");
+    assert!(colour.handed_prior + colour.handed_fixed > 20, "colour poses were handed to the tracker: {colour:?}");
+}
+
+/// Nine dropped frames mid-pass (the scanner delivers nothing — a lost stretch, not a
+/// disturbance): the first frame back is placed from the velocity guess nine steps stale,
+/// and the pass must settle straight back onto true poses with nothing lost for good and
+/// no static table fused. (Pre-fix, the generous crop radius made this diverge for good;
+/// the base commit failed it too — the wall band in the crop poisoned re-location.)
+#[test]
+fn feature_tracking_recovers_from_a_blanked_stretch() {
+    let motion = MockMotion { turntable_step_rad: 2.0f32.to_radians(), sway: Some(MockSway::default()), ..MockMotion::default() };
+    let frames = 121;
+    let r = run_blank(TrackingMode::Feature, frames, motion, TurntableMode::TurntableContinuous, Some((60, 68)));
+    check_recovery("feature+blanked", &r, frames, 10.0, 45.0);
+}
+
+#[test]
+fn color_tracking_recovers_from_a_blanked_stretch() {
+    let motion = MockMotion { turntable_step_rad: 2.0f32.to_radians(), sway: Some(MockSway::default()), ..MockMotion::default() };
+    let frames = 100;
+    let r = run_blank(TrackingMode::Color, frames, motion, TurntableMode::TurntableContinuous, Some((60, 68)));
+    check_recovery("color+blanked", &r, frames, 10.0, 45.0);
+    let colour = r.colour.unwrap();
+    assert!(colour.handed_fixed + colour.handed_prior > 10, "{colour:?}");
+}
+
+/// Step mode: the turntable stands still and jumps 2.5 degrees every 5 frames. Rotation about
+/// the platter axis leaves the capture cylinder unchanged, so the object-frame crop needs no
+/// prediction to be exact in that direction. The jump frames themselves carry the ICP
+/// transient of a 2.5-degree guess error; the settled
+/// frames between jumps must be at true poses with nothing lost and no table fused.
+#[test]
+fn feature_tracking_follows_a_stepping_turntable() {
+    let motion = MockMotion { turntable_step_rad: 0.5f32.to_radians(), turn_every: 5, ..MockMotion::default() };
+    let frames = 181;
+    let r = run_mode(TrackingMode::Feature, frames, motion, TurntableMode::TurntableStep);
+    println!("feature+step: {} tracked, {} lost, settled error {:.2} deg / {:.2} mm, {} points", r.tracked, r.lost, r.settled_rot_err_deg, r.settled_trans_err_mm, r.points.len());
+    assert!(r.skipped <= 3, "only the table-finding frames carry no geometry ({})", r.skipped);
+    assert!(r.lost * 20 <= frames as usize, "{} of {frames} frames lost", r.lost);
+    assert!(r.settled_rot_err_deg < 2.5, "settled rotation error {:.2} deg", r.settled_rot_err_deg);
+    assert!(r.settled_trans_err_mm < 8.0, "settled translation error {:.2} mm", r.settled_trans_err_mm);
+    let table = r.points.iter().filter(|p| on_static_table(**p)).count();
+    assert!(table * 200 < r.points.len(), "{table} of {} fused points lie on the static table", r.points.len());
+}
+
+/// The case colour tracking exists for: a rotationally symmetric part (no flutes, nothing
+/// else on the turntable) whose material texture turns with it. Geometry cannot see the turn
+/// about the axis; colour poses must carry it, and the stats must show they were handed over.
+/// The colour pass's pose drifts slowly (measured ~6 deg over a half turn: PnP against
+/// keyframes anchored at accepted poses has no absolute spin reference either), so the bound
+/// is the carry itself — under 10 deg where the same scene under Feature tracking ends up
+/// tens of degrees out — plus no lost frames and no static table fused.
+#[test]
+fn color_tracking_carries_a_symmetric_textured_object() {
+    let motion = MockMotion { turntable_step_rad: 1.0f32.to_radians(), smooth_textured_vase: true, ..MockMotion::default() };
+    let frames = 181;
+    let r = run(TrackingMode::Color, frames, motion);
+    println!("smooth: {} tracked, {} lost, error {:.2} deg / {:.2} mm (final {:.2}/{:.2}), colour {:?}, region {:?}", r.tracked, r.lost, r.max_rot_err_deg, r.max_trans_err_mm, r.final_rot_err_deg, r.final_trans_err_mm, r.colour, r.region);
+    assert!(r.skipped <= 3, "only the table-finding frames carry no geometry ({})", r.skipped);
+    assert!(r.lost * 20 <= frames as usize, "{} of {frames} frames lost", r.lost);
+    assert!(r.max_rot_err_deg < 10.0, "rotation error {:.2} deg", r.max_rot_err_deg);
+    assert!(r.max_trans_err_mm < 60.0, "translation error {:.2} mm", r.max_trans_err_mm);
+    let table = r.points.iter().filter(|p| on_static_table(**p)).count();
+    println!("smooth: {table} of {} fused points on the static table", r.points.len());
+    assert!(table * 200 < r.points.len(), "{table} of {} fused points lie on the static table", r.points.len());
+    let colour = r.colour.expect("colour estimator stats");
+    assert!(colour.estimates >= 80, "colour produced poses: {colour:?}");
+    assert!(colour.handed_prior + colour.handed_fixed >= 80, "colour poses carried the pass: {colour:?}");
+    // The same scene with Feature tracking: geometry is blind to the turn, so the pose
+    // ends up far from the truth — that is what colour carried it past.
+    let f = run(TrackingMode::Feature, frames, motion);
+    println!("smooth+feature: {} tracked, {} lost, final error {:.2} deg / {:.2} mm", f.tracked, f.lost, f.final_rot_err_deg, f.final_trans_err_mm);
+    assert!(f.final_rot_err_deg > 45.0, "geometry alone must lose the turn (final {:.2} deg)", f.final_rot_err_deg);
+}
+
+/// L1/M2: for 36 frames the depth image is present but unusable (a flat plane at
+/// 400 mm filling the window: plenty of points inside the crop, nothing the tracker
+/// can align), so it reports Lost and `lost_frames` passes 30 — the widening and
+/// dead-reckoning path. When real frames return, recovery must re-locate, confirm
+/// and fuse only cropped frames. The fused model is snapshotted a few tracked
+/// frames after recovery (later keyframes carve a polluted model clean again, so
+/// an end-of-pass check would miss an uncropped confirming frame): settled pose
+/// error within the usual limits and no static table in the model at the snapshot.
+/// Returns (max lost_frames, lost statuses, settled rotation/translation error,
+/// snapshot (fused table, model table, fused total)).
+fn run_lost_stretch(motion: MockMotion, settle_frames: usize) -> (usize, usize, f32, f32, (usize, usize, usize)) {
+    let stretch_start = 30u64;
+    let stretch_end = stretch_start + 36;
+    let config = ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, tracking: TrackingMode::Feature, color_texture: false, ..ScanConfig::default() };
+    let mut pipeline = scancraft_pipeline::pipeline_for(&config, 150.0, 450.0).unwrap();
+    let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, imu_to_sensor: Some(Quat::IDENTITY), ..TrackerConfig::default() });
+    let mut first_pair = None;
+    let mut max_lost = 0usize;
+    let mut lost_statuses = 0usize;
+    let (mut pose_rot, mut pose_trans) = (0.0f32, 0.0f32);
+    let mut recovered = 0usize;
+    let mut snapshot: Option<(usize, usize, usize)> = None;
+    for i in 1..=120u64 {
+        let mut frame = MockDevice::scan_frame(&config, &motion, i);
+        if (stretch_start + 1..=stretch_end).contains(&i) {
+            // Depth present but unusable: a flat plane filling the image at 400 mm. The
+            // crop keeps a dense disc of plane points, but no pose aligns a plane disc to
+            // the object model (inlier ratio and visibility conflict both refuse it), so
+            // the tracker reports Lost.
+            let d = frame.depth.as_mut().unwrap();
+            for px in d.data.iter_mut() {
+                *px = 4000;
+            }
+        }
+        let Some(status) = pipeline.process(&frame, &mut tracker) else { continue };
+        max_lost = max_lost.max(tracker.lost_frames());
+        if status.state == TrackingState::Lost {
+            lost_statuses += 1;
+            continue;
+        }
+        let truth = MockDevice::scan_truth(&config, &motion, i);
+        let (t0, p0) = *first_pair.get_or_insert((truth, status.current_pose));
+        let want = compose(&t0.inverse(), &truth);
+        let got = compose(&p0.inverse(), &status.current_pose);
+        pose_rot = want.rotation.angle_between(got.rotation).to_degrees();
+        pose_trans = (want.translation - got.translation).length();
+        if i > stretch_end {
+            if status.keyframe.is_some() {
+                assert!(pose_rot < 2.5 && pose_trans < 8.0,
+                    "fused recovery frame {i}: {pose_rot:.2} deg / {pose_trans:.2} mm");
+            }
+            recovered += 1;
+            if recovered == settle_frames {
+                // Wait until the background fusion merges land (the fused count stops
+                // changing), then snapshot the model as it stands. Condition-based,
+                // not a fixed sleep (review L9, run 2).
+                let mut last_len = usize::MAX;
+                let mut stable = 0;
+                for _ in 0..100 {
+                    let len = tracker.fused_points().len();
+                    if len == last_len && len > 0 {
+                        stable += 1;
+                        if stable >= 3 {
+                            break;
+                        }
+                    } else {
+                        stable = 0;
+                        last_len = len;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                let to_turntable = compose(&t0, &p0.inverse());
+                let points: Vec<Vec3> = tracker.fused_points().iter().map(|p| to_turntable.transform_point3(Vec3::from(p.position))).collect();
+                let model: Vec<Vec3> = tracker.model_points().iter().map(|(p, _)| to_turntable.transform_point3(*p)).collect();
+                snapshot = Some((
+                    points.iter().filter(|p| on_static_table(**p)).count(),
+                    model.iter().filter(|p| on_static_table(**p)).count(),
+                    points.len(),
+                ));
+                break;
+            }
+        }
+    }
+    println!("lost-stretch: max lost_frames {max_lost}, lost statuses {lost_statuses}, pose {pose_rot:.2} deg / {pose_trans:.2} mm, snapshot (fused table, model table, fused) {snapshot:?}");
+    (max_lost, lost_statuses, pose_rot, pose_trans, snapshot.expect("recovered and snapshotted"))
+}
+
+fn check_lost_stretch(name: &str, r: (usize, usize, f32, f32, (usize, usize, usize))) {
+    let (max_lost, lost_statuses, pose_rot, pose_trans, (fused_table, model_table, fused_total)) = r;
+    assert!(max_lost >= 30, "{name}: the lost path past 30 frames must be reached, got {max_lost}");
+    assert!(lost_statuses >= 30, "{name}: tracker reported Lost for the stretch: {lost_statuses}");
+    assert!(pose_rot < 2.5 && pose_trans < 8.0, "{name}: settled pose error {pose_rot:.2} deg / {pose_trans:.2} mm");
+    assert!(fused_total > 5_000, "{name}: recovered pass fused the object: {fused_total}");
+    assert!(fused_table < 20 && model_table < 20, "{name}: uncropped confirming frame fused the static scene: fused {fused_table}, model {model_table} of {fused_total}");
+}
+
+#[test]
+fn feature_tracking_recovers_from_a_lost_stretch_with_depth_present() {
+    // Fixed scanner at 0.5 deg/frame: dead reckoning is then the exact turntable
+    // rotation, and re-location seeds (keyframes up to the stretch) land within a few
+    // degrees of the truth — inside the correct flute basin (the vase flutes repeat
+    // every 60 deg, so a seed >30 deg out can lock a period off).
+    let motion = MockMotion { turntable_step_rad: 0.5f32.to_radians(), ..MockMotion::default() };
+    check_lost_stretch("lost-stretch", run_lost_stretch(motion, 8));
+}
+
+/// Review M4 (run 2): the same long loss with a moving (swaying, held) scanner —
+/// dead reckoning is no longer exact, so the late-loss crop must widen with the
+/// reckoned step instead of tightening to a fixed +30 mm, and recovery must still
+/// re-locate and fuse only cropped frames.
+#[test]
+fn feature_tracking_recovers_from_a_lost_stretch_with_a_moving_scanner() {
+    // A scanner orbiting at a constant ~0.3 deg/frame (sway period stretched so the
+    // sine is effectively linear over the pass, amplitude in degrees = velocity x
+    // period / 360): dead reckoning of the crop is then exact for the orbit, but
+    // only if the crop follows the reckoned pose and widens with the step.
+    let motion = MockMotion { turntable_step_rad: 0.5f32.to_radians(), sway: Some(MockSway { yaw_deg: 172.0, elevation_deg: 0.0, distance_mm: 0.0, period_frames: 3600.0 }), ..MockMotion::default() };
+    check_lost_stretch("moving-lost-stretch", run_lost_stretch(motion, 12));
+}
+
 #[test]
 fn a_full_turn_is_tracked_and_fused_with_markers_on_the_turntable() {
     let motion = MockMotion { turntable_step_rad: 2.0f32.to_radians(), ..MockMotion::default() };
@@ -184,5 +517,55 @@ fn the_full_field_depth_window_and_larger_steps_measure_the_turn() {
         let truth = (last.0 - i0) as f32 * deg;
         println!("step {deg} voxel {voxel}: turned {turned:.2} of {truth:.2}");
         assert!((turned - truth).abs() < 1.0, "turned {turned:.2} of {truth:.2} deg");
+    }
+}
+
+#[test]
+fn table_free_feature_and_color_follow_the_same_poses_as_handheld() {
+    use scancraft_core::{ImuSample, SensorFrame};
+
+    let frames: Vec<_> = (0..12).map(|i| {
+        let ts = i * 66;
+        let mut view = MockDevice::render_synthetic_frame(320, 256, i as f32 * 0.02, ts);
+        // Keep the simulated objects and remove the table and platter from the depth view.
+        let k = view.depth.intrinsics.unwrap();
+        for (i, raw) in view.depth.data.iter_mut().enumerate() {
+            let z = f32::from(*raw) * view.depth.scale_mm;
+            let (x, y) = (i as u32 % view.depth.width, i as u32 / view.depth.width);
+            let sensor = Vec3::new((x as f32 - k.cx) / k.fx, 1.0, -(y as f32 - k.cy) / k.fy) * z;
+            if view.sensor_pose.transform_point3(sensor).z < 3.0 {
+                *raw = 0;
+            }
+        }
+        let mut frame = SensorFrame::new(i, ts);
+        frame.depth = Some(view.depth);
+        frame.color = Some(view.color);
+        frame.imu = Some(ImuSample { timestamp_ms: ts, orientation: view.sensor_pose.rotation, ..Default::default() });
+        frame
+    }).collect();
+    for tracking in [TrackingMode::Feature, TrackingMode::Color] {
+        let config = ScanConfig { tracking, ..ScanConfig::default() };
+        let mut handheld = scancraft_pipeline::pipeline_for(&config, 150.0, 600.0).unwrap();
+        let config = ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, ..config };
+        let mut turntable = scancraft_pipeline::pipeline_for(&config, 150.0, 600.0).unwrap();
+        // Match the POP 4 firmware, which supplies no active IMU prior.
+        let tracker = Tracker::new;
+        let (mut h, mut t) = (tracker(), tracker());
+        let preparer = turntable.preparer(false).expect("on-device depth preparer");
+        let mut tracked = 0;
+        for frame in &frames {
+            let expected = handheld.process(frame, &mut h).expect("handheld frame");
+            let prepared = preparer.prepare(frame).expect("prepared depth");
+            let actual = turntable.process_prepared(frame, prepared, &mut t).expect("turntable fallback from the first frame");
+            assert!(turntable.turntable_region().is_none(), "{tracking:?}, frame {}", frame.frame_index);
+            assert!(!turntable.selects_volume());
+            assert_eq!(actual.state, expected.state, "{tracking:?}, frame {}", frame.frame_index);
+            assert_eq!(actual.keyframe, expected.keyframe);
+            assert!(actual.current_pose.rotation.abs_diff_eq(expected.current_pose.rotation, 1e-6));
+            assert!(actual.current_pose.translation.abs_diff_eq(expected.current_pose.translation, 1e-5));
+            tracked += usize::from(actual.state != TrackingState::Lost);
+        }
+        assert!(tracked >= 8, "{tracking:?}: {tracked} tracked frames");
+        assert!(h.current_pose.translation.length() > 2.0, "{tracking:?}: expected scanner motion");
     }
 }

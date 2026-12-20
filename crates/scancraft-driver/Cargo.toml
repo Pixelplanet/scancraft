@@ -15,3 +15,5 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 log.workspace = true
+# Compressed raw recordings (`recording/container.rs`). zstd level 1: see docs/architecture/scan-sessions.md §8.
+zstd = { version = "0.14", default-features = false }

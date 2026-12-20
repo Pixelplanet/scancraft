@@ -16,4 +16,5 @@ scancraft-stereo.workspace = true
 scancraft-hybrid.workspace = true
 scancraft-fusion.workspace = true
 glam.workspace = true
+serde_json.workspace = true
 log.workspace = true

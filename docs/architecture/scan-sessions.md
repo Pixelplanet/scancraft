@@ -17,20 +17,48 @@ Status: adopted 2026-11-01 after review. This is the model the scan-mode work bu
 
 1. **One pass = one scan mode.** Changing light source, tracking mode, object preset or colour on/off ends the pass. Reasons: the device needs ~2 s to switch stream formats; modes differ in resolution, noise, calibration set (laser modes use the *blue* calibration, the others *red*), and tracking method (laser lines cannot track by geometry on the POP 4). Revo Scan also fixes the mode per scan.
 2. **Exposure, gain, depth window** may change inside a pass (they don't change what the data is).
-   **Pause / continue** keeps the pass (same mode, same tracker); continuing after Stop is allowed as
-   long as the object has not moved relative to whatever the tracker locks onto.
-3. **A new pass starts in one of two ways:**
-   - **Object moved** (flipped, repositioned): the pass gets its own frame; it is *unaligned* until the user aligns it.
-   - **Same position** (object untouched): the new pass starts already registered to the project
-     frame. This is how a user "switches mode" for a detail without an alignment step. How it
-     registers depends on the new pass's tracking mode:
-     - geometry (Feature) with dense depth: re-locate against the project model;
-     - Marker / Global Marker: match observed markers against the project's marker map;
-     - laser lines are too sparse for geometric re-location and need markers;
-     - if registration does not succeed within a few seconds the pass falls back to *unaligned* and
-       is aligned afterwards like any other.
+   **Pause / continue** keeps the pass (same mode, same tracker). **Continue Pass** after Stop is
+   only for an object that has not moved (if it moved, start a new pass): the
+   capture first *locates* the scanner on the pass's data (its markers in Marker modes, its
+   surface in Feature / Color, confirmed by a second fit from an independent start) and fuses
+   nothing until it has; it never carries on from the last pose.
+3. **A new pass is always a fresh scan** (product owner, 2026-12-12; before, the Scan dock offered
+   *Object moved* / *Same position*). It gets its own frame and is *unaligned* until the user
+   places it on the Align stage (or, with Global Marker on a stored map, is in that map's frame).
+   Nothing is located on the earlier passes and the question "was the object moved?" is gone.
+   Only Continue Pass (rule 2) assumes the object has not moved. The old "Same position" start
+   (seeded tracker, the `Locating` alignment state, the set-up's markers) was removed from the
+   app; a project saved with `start: "same_position"` or alignment method `same_position` still
+   opens (the start is kept as `PassStart::SamePosition` and written back on save, but nothing
+   acts on it; the alignment method is shown as before), and the replay still understands
+   recordings of seeded sessions.
 4. **Alignment happens between passes, never inside one.** Inside a pass, tracking (+ keyframe discard) is responsible for consistency.
 5. **Outputs never destroy inputs.** Merge, mesh, texture and splat are derived; passes, keyframes and alignments stay editable.
+
+### 2.1 Scan Setup, the pass strip and Continue (2026-12-10)
+
+The settings of a capture are chosen in the **Scan Setup** dialog (ribbon Capture > Scan Setup, or
+Scan Setup… / Change Setup… in the Scan card); the card only shows their summary.
+
+- **Fixed per pass** (rule 1): scan mode, tracking, object preset, colour, motion and detail
+  (point pitch). **Adjustable inside a pass** (rule 2): exposure, gain, depth window, laser settings
+  (laser exposure / power), density.
+- **Continue This Pass** (strip, browser, pass card) always runs on the *pass's own* fixed fields
+  (`continued_config`), combined with the card's adjustable ones. It never mixes modes into a
+  pass. If the card shows other settings, the strip says so and offers **New Pass, Other Settings…**.
+  It is refused, with the reason, for an imported or cleaned pass, another scanner (serial; the
+  model for a reopened project, whose serial is blanked), a capture or job running, no scanner, or
+  a pass mode the connected scanner cannot start now (`continue_refusal`).
+- A pass captured before this rule can hold sessions of different settings: the pass card shows
+  **Mixed settings** (`mixed_segments` over the capture record) and its tooltip lists them.
+- **New Pass, Same Settings** starts a pass from the last pass's setup (user decision Q3);
+  **New Pass, Other Settings…** opens the dialog.
+- **First capture** of a session with no pass and no setup shown yet opens Scan Setup first (R15a),
+  also for `Space`; later starts go straight to capture. Without a scanner Start says "Connect a
+  scanner first".
+- **Global Marker**: a start without a chosen map builds one while capturing; the dialog footer and
+  the start message say so ("No map chosen: builds one while capturing"). A map capture adds no pass:
+  the strip shows the map (markers, refine RMS) with **Scan the Object** / **Capture Again**.
 
 ## 3. Alignment workflow (Align stage)
 
@@ -81,6 +109,17 @@ project                       passes, alignments, outputs
 ```
 
 - Each light source is a **depth source** module; each tracking mode a **tracker** behind one trait. A pass instantiates the pair its mode requires. New vendors add drivers; new modes add a depth source or tracker without touching the others.
+- **Per-frame parallelism (2026-12-10):** the stateless, expensive parts of a frame (laser-line
+  extraction in both images, marker detection, dense-depth back-projection) run on a small worker
+  pool ahead of the sequential stage (`scancraft_pipeline::ParallelFrames`,
+  `DepthSource::preparer` / `PoseEstimator::preparer`). Pairing, pose solving, tracking and fusion
+  stay on one thread and see frames in arrival order, so results are identical to a sequential
+  run. The live worker drops the oldest waiting frames when the window is full (newest-frame
+  policy). Design, numbers and limits: `docs/reports/2026-12-10-parallel-frames.md`.
+  The serial step itself is short (0.2 ms for Cross Lines + Marker, the whole worker loop 0.5 ms
+  instead of 8-9 ms): the fingerprint of the IR pair and the Metro pairing run in the preparers, the
+  feed hands each device frame to a worker as it arrives, previews are only made while the UI queue
+  has room (`docs/reports/2026-12-10-serial-step.md`).
 - Driver work per mode: device setup sequence, stream format, decoding into `SensorFrame`. Host work: the depth source / tracker.
 - **Raw recordings** are kept per pass (`pass-<id>/raw.bin`, section 8) so a pass can be re-processed with improved algorithms; `SCANCRAFT_RECORD_DIR` still records elsewhere when the project's recording is off.
 
@@ -101,7 +140,14 @@ drops pixels with a depth step > 1.5 mm + 0.4 % of depth per pixel within 2 px, 
 holes (used by `OnDeviceDepth` and `Tracker::register_depth`). The fused model
 (`scancraft_slam::SurfaceModel`) keeps per surfel `Σ|cos view angle|` and the normal agreement;
 confidence = their product. A surfel is output if confidence >= 2.5 or the summed confidence of its
-3 x 3 x 3 coarse cells (4 point spacings wide) is >= 24. Each keyframe stores a 1/4-resolution
+3 x 3 x 3 coarse cells (4 point spacings wide) is >= 24. Pose-led passes (laser lines) additionally
+require the surfel's **own** observations to be spread out by at least 4 mm
+(`SurfaceFilter::min_view_spread_mm`): the farthest scanner position from the first one plus 300 mm
+times the largest viewing-direction change (`VIEW_ROTATION_MM_PER_RAD`). A wrong line pairing makes a
+dense sheet from one viewpoint that the support rule alone would keep, while a real surface stays put
+in the world as the scanner moves; the spread is per surfel, so real surface next to a sheet does
+not vouch for it. Dense depth sources (Full-field HD, VCSEL, Hybrid) leave the rule off and keep
+their output unchanged. Each keyframe stores a 1/4-resolution
 conservative free-space view (`FreeSpaceView`, 40 KB) and carves both the fused and the registration
 model; rebuilds replay the same carving. Outputs can now shrink: `Tracker::model_revision()` /
 `take_update()` (Append | Replace) / `SurfaceModel::withdrawn_pending()` tell consumers when to
@@ -171,7 +217,9 @@ Project folder (form A): `<name>.scancraft`, the project file (JSON: passes, mod
 
 ```text
 pass-<id>/raw.bin          main wire stream (POP 4: the media packets as received, framing
-                           u32 0x11223344, u32 length, packet; simulator: its own records)
+                           u32 0x11223344, u32 length, packet; simulator: its own records);
+                           since 2026-12-10 a chunked, compressed file, see below (older
+                           plain files read as before)
 pass-<id>/raw_rgb.bin      colour wire stream (POP 4: JPEG + u32 time stamp per packet)
 pass-<id>/capture.json     capture record: app (version, git commit, dirty, profile, target),
                            device (vendor, model, firmware, transport kind, resolutions, IMU
@@ -224,7 +272,7 @@ for it and the interface does not stay "capturing". A Stop pressed while a captu
 starting also stops the stream that start opens: the stop task can reach the device before the
 start task, and one `ScanStopped` follows either way.
 
-The raw files are recorded while scanning (writer thread, queue bounded at 192 MB; a full queue
+The raw files are recorded while scanning (compression threads and one writer thread, queue bounded at 192 MB of input; a full queue
 drops records and counts them, it never blocks the stream: HANDOFF §3). They go into the project
 folder, a bundle's working folder, or for a project not saved yet a staging folder under the
 working-folder root that the first save moves into the project. They belong to the bundle item
@@ -235,6 +283,115 @@ processing parameters, the processing history (the steps of each session, oldest
 build that saved it. Every addition is optional: older projects open as before, and the previous
 build opens these projects (it keeps `notes` as an unknown field and ignores the new files; it
 does not copy them when saving elsewhere). Replay: HANDOFF §4 "Replaying a pass".
+
+### Compressed raw recordings (2026-12-10)
+
+**Why.** A POP 4 laser scan over USB runs at about 104 fps (device frame time 7000 µs) and each
+frame is a YUY2 1280x1024 image of 2.6 MB: the raw recording came to about 280 MB/s, 13.4 GB in
+48 s, and a laptop SSD dropped 92 of 5189 records. A laser frame is almost black (a few thin
+bright lines, marker dots, sensor noise), so it compresses well.
+
+**What is written.** `RawRecorder` (`crates/scancraft-driver/src/recording/`) compresses each
+record with zstd level 1 on worker threads (default: half the logical processors, 2 to 4;
+`SCANCRAFT_RECORD_THREADS=<n>`), puts the results back in order and writes them on the one writer
+thread. The stream thread only queues a record, as before. A record is stored compressed **only
+when that is smaller**; Wi-Fi QuickLZ / JPEG packets and the MJPG colour stream are stored as they
+are (10 bytes of chunk header each, no compression time on the reading side). A new file is:
+
+```text
+8 bytes   8E 'S' 'C' 'R' 'A' 'W' 'Z' 01        file header (last byte: container version)
+then one chunk per pushed record:
+  u8   codec        0 = stored (payload is the record), 1 = zstd
+  u8   flags        0
+  u32  payload_len  little endian
+  u32  record_len   the record's length once decoded
+  ..   payload
+```
+
+The first byte is not ASCII and no wire stream starts with it (POP 4 packets start `44 33 22 11`),
+so a reader tells the forms apart from the first 8 bytes. `SCANCRAFT_RECORD_COMPRESS=0` writes the
+old plain form again. The code is `recording/container.rs`.
+
+**Reading.** `container::RecordReader` (any `Read`) gives the plain byte stream of the driver's
+records for both forms, bit-identical to what was pushed; a chunked file whose last chunk was cut
+off (a crash) reads up to the last whole chunk; a damaged chunk header or a newer container version
+is an error. `recording::open_span(path, start, len)` / `open_file` / `read_file` open a file or a
+session's part of it. The replay (`apps/scancraft/src/replay.rs`), `offline::decode_recording*` (so
+every analysis tool that passes a file or slice) and the simulator's decoder
+(`mock::decode_recording`) all go through it, so old recordings on users' disks keep replaying.
+Tools that read a recording as bytes use `recording::read_file`.
+
+**Appending (a continued pass).** The form of an existing file is kept: a chunked file continues
+with chunks (a half-written last chunk from a crash is cut off first, a warning in the log); a
+plain file gets plain bytes again, never a header in the middle. A new or empty file is chunked; the file header is written with the first record, so a recording that never got a record is an empty file (0 bytes, `records_written` 0). A record over 1 GiB (the chunk limit) is dropped and counted.
+Session byte ranges in `capture.json` stay file offsets: `start_offset` is the file size when the
+session began and `start_offset + bytes_written` where it ended (a new file's 8 header bytes are
+part of its first session), so a session's span starts and ends on a chunk boundary and the replay
+needs no change in how it finds it.
+
+**Counters.** `bytes_written` is, as before, the bytes written to the file (now compressed, headers
+included: that is what the Save card shows as the recording's size and what the spans use). New
+optional fields in `RecordStats` / the capture record's `recording` block: `bytes_in` (record
+bytes of the written records), `records_compressed`, `compression_ratio` (`bytes_in /
+bytes_written`) and `container` (`"chunked-1"` or `"plain"`). `bytes_dropped` and
+`max_queued_bytes` count input (record) bytes, and the queue limit (192 MB) is on input bytes
+that were pushed and not yet written, so a slow disk still drops records instead of blocking, but
+only after the compression has had its say. Records written before this change have none of the
+new fields and read as plain.
+
+**Codec choice.** Measured here (6 logical processors, one thread, in memory, 12 synthetic
+2.6 MB frames per row; `lz4_flex` 0.14 and `zstd` 0.14 from a scratch crate, not in the repo):
+
+| frames | lz4_flex ratio | lz4 compress / decompress MB/s | zstd 1 ratio | zstd 1 compress / decompress MB/s |
+| --- | ---: | ---: | ---: | ---: |
+| laser, noise 0.7 | 2.32 | 470 / 1550 | 5.03 | 425 / 892 |
+| laser, noise 1.5 | 2.08 | 635 / 1980 | 3.96 | 294 / 1126 |
+| laser, noise 3 | 1.90 | 467 / 1830 | 2.97 | 285 / 1206 |
+| all noise | 1.00 | 1590 / 4390 | 1.00 | 1980 / 4840 |
+| bright full-field-like | 1.00 | 1350 / 4470 | 1.41 | 924 / 1258 |
+
+lz4 is a plain LZ coder: it cannot use the sensor noise's skewed byte distribution, which is
+most of what is left in a dark frame, so it stops near 2x where zstd's entropy stage gets 3-5x.
+At the same CPU per byte that is half the disk traffic, which is the point (the disk is the
+bottleneck). zstd (C library, builds with `cc`; the workspace already builds `libsqlite3-sys` the
+same way for Windows, and it built on Linux here; **not built on MSVC in this sandbox**) was
+chosen over the pure-Rust `lz4_flex`; the codec byte of a chunk leaves room for another codec.
+
+**Throughput of the recorder** (`cargo run --release -p scancraft-driver --example record_compress
+-- <folder> [frames]`, 60 frames per run, flat out, written to a tmpfs-like folder with a final
+`sync_data`, so the disk was not the limit; MB/s is record bytes per second in):
+
+| frames | ratio | 1 thread | 2 threads | 3 threads | 4 threads | 6 threads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| laser, noise 0.7 | 5.01 | 475 | 925 | 1179 | 1503 | 1809 |
+| laser, noise 1.5 | 3.94 | 441 | 772 | 1107 | 1509 | 1609 |
+| laser, noise 3 | 2.96 | 327 | 580 | 886 | 1043 | 1201 |
+| laser, noise 6 | 2.50 | 338 | 595 | 776 | 953 | 990 |
+| all noise (worst case) | 1.00 | 1133 | 1105 | 1229 | 1215 | 1133 |
+| bright full-field-like | 1.41 | 901 | 1416 | 1771 | 1384 | 1389 |
+
+Paced like the USB laser scan (104 frames/s = 273 MB/s of input for 10 s, default threads = 3 on
+this machine, same example):
+
+| frames | compression | records dropped | most queued | ratio | MB/s written |
+| --- | --- | ---: | ---: | ---: | ---: |
+| laser, noise 1.5 | off | 0 | 3 MB | 1.00 | 257 |
+| laser, noise 1.5 | zstd | 0 | 10 MB | 3.94 | 67 |
+| laser, noise 6 | off | 0 | 13 MB | 1.00 | 257 |
+| laser, noise 6 | zstd | 0 | 16 MB | 2.50 | 105 |
+
+(The drive here keeps up with 257 MB/s, so the "off" rows show no drops either; on the user's
+laptop SSD they did. What the table shows is that compression keeps up with the stream and
+writes 2.4-4x less.)
+
+So 2 threads reach 400 MB/s of input on every laser-like case and 280 MB/s (the 104 fps stream)
+needs a bit under one core at noise 1.5; the written rate at that stream is then about 70 MB/s
+(ratio 4) instead of 280 MB/s. The noise level of the real sensor decides the ratio and is the
+unknown: the synthetic frames are a model (`recording/synth.rs`), not a capture, so check
+`compression_ratio` in the next real recording's `capture.json`. Decompression is 700-1000 MB/s
+per thread, so a replay is not slowed noticeably. Compression threads compete with the tracker for
+processors on a laptop; the default of 2-4 keeps that to what the stream needs (idle threads cost
+nothing).
 
 Bundle (form B): `<name>.scancraftz`, a plain ZIP64 of the same layout, entries stored, the project file first and a manifest (`scancraft-bundle.json`: contents, size and SHA-256 per entry) last. Which items go in is a setting (`scancraft_io::bundle::BundleContents`, table in [open-issues.md](../open-issues.md) 4.1). A bundle is opened into a working folder (`scancraft_io::workdir`, a temporary form A under a configurable root) and saved back with unchanged entries copied raw from the old bundle. Lock files (`.scancraft.lock` in a project folder, `<bundle>.lock` beside a bundle) keep two apps from saving over each other. Code: `crates/scancraft-io/src/{project,bundle,workdir,lock,fsutil}.rs`.
 

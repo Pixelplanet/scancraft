@@ -29,6 +29,13 @@
 //!   (moves one face as its handle does), `resetcleaning` (the shown passes), `strays` (Remove
 //!   Strays on the shown passes, in one step), `keepwhole:<pass id>` (Keep Whole Pass of an
 //!   automatic isolation that is not sure);
+//!   `shotdistance:<path>` waits for live distance samples and saves a screenshot of the Scan stage;
+//!   `cameraview:<ir|depth|color>` switches the Camera View tab;
+//!   `candidates[:<on|off>]` shows / hides the grey marker candidate circles in the Camera View
+//!   (Display options > Show marker candidates; off by default; sets the saved preference like the
+//!   checkbox, so end a scripted run with `candidates:off` if it uses your own settings);
+//!   `tracking:<lost|slow|ok|clear>` overrides the live tracking state for screenshots;
+//!   `turntable:<nosupport|clear>` overrides the turntable support banner for screenshots.
 //!   real scanners: `discover`, `connect[:<text>]` (the first discovered device whose model name or
 //!   transport description contains the text, case-insensitive, e.g. `connect:usb`,
 //!   `connect:simulat`; without text the selected one, real scanners are listed before the
@@ -45,7 +52,17 @@
 //!   (the next map's name), `markermap:capture` (Capture Marker Map; `stop` ends it, refines and
 //!   saves), `markermap:use:<n|none>` (the map to track against: n-th in the list, from 1),
 //!   `markermap:import:<mkf file>` (Import Revo Markers), `markermap:delete` (asks to delete the
-//!   chosen map), `markermap:reload` (reads the library folder again).
+//!   chosen map), `markermap:reload` (reads the library folder again);
+//!   Layout cards: `inspector[:off]` (the selected pass's inspector), `aimask[:off]` (the Scan
+//!   stage's AI Mask card), `scannerdetails[:off]` (the Connect stage's scanner card);
+//!   Scan Setup (`ui_setup.rs`): `scansetup` (opens the dialog), `closesetup`, `setupscroll:<px>`,
+//!   `setuptile:<tracking|light|object>:<name>` (as a click on the tile: the choice is reconciled
+//!   and the notice shown; a greyed tile is refused), `setupfix:<row>:<name>` (the same through the
+//!   fix a greyed tile offers), `setupdetail:<0.3|0.5|1.0>`, `setupmotion:<handheld|turntable|step>`,
+//!   `setupcolour:<on|off>`, `setupreset` (the notice's Reset), `setupstart` (the dialog's Start
+//!   Capture), `space` (the Space key: the first capture opens the setup), `strip:<continue|same|other>`
+//!   (the Scan card's pass strip buttons). `mode:<light>,<tracking>,<object>` still sets the three
+//!   choices as they are.
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -60,6 +77,7 @@ use scancraft_slam::{KeyframeData, VoxelMap};
 
 use crate::app::{Capture, ClosePrompt, ScanCraftApp};
 use crate::model::{Node, Stage, Tool};
+use crate::scan_modes::Choice;
 use crate::project::{self, AlignState, PassMeta, PassStart, StoredPass, StoredProject};
 
 fn demo_rgb_keyframes(object_pose: &Transform, views: &[Transform]) -> Vec<RgbKeyframe> {
@@ -119,7 +137,7 @@ fn keyframes(object_pose: &Transform, views: &[Transform], seed: u64) -> Vec<Key
             let q = |v: f32| (v.clamp(-1.0, 1.0) * 127.0).round() as i8;
             let points: Vec<([f32; 3], [i8; 3])> = thinned.surfels().iter().map(|s| { let n = s.normal.normalize_or_zero(); (s.position.to_array(), [q(n.x), q(n.y), q(n.z)]) }).collect();
             let centroid = thinned.surfels().iter().map(|s| s.position).sum::<Vec3>() / thinned.len().max(1) as f32;
-            KeyframeData { id: i as u64, pose: *pose, rmse_mm: 0.15, visibility_conflict: 0.01, new_points: points.len(), discarded: false, imu: None, centroid, points, view: None, registration: Vec::new(), coarse_voxels: None }
+            KeyframeData { id: i as u64, pose: *pose, rmse_mm: 0.15, visibility_conflict: 0.01, new_points: points.len(), discarded: false, keyframe: true, imu: None, centroid, points, view: None, registration: Vec::new(), coarse_voxels: None }
         })
         .collect()
 }
@@ -158,6 +176,9 @@ pub struct Script {
     waiting_for_shot: Option<String>,
     /// Pointer events still to inject, one per frame (`drag`).
     pub pending_input: VecDeque<egui::Event>,
+    /// Script-only overrides applied after `poll_updates` for deterministic UI screenshots.
+    tracking_override: Option<scancraft_slam::TrackingState>,
+    turntable_override: Option<scancraft_pipeline::TurntableState>,
 }
 
 impl Script {
@@ -198,7 +219,7 @@ impl Script {
                 _ => list.push(part),
             }
         }
-        Script { steps: list.into(), cooldown: 60, waiting_for_shot: None, pending_input: VecDeque::new() }
+        Script { steps: list.into(), cooldown: 60, waiting_for_shot: None, pending_input: VecDeque::new(), tracking_override: None, turntable_override: None }
     }
 
     pub fn active(&self) -> bool {
@@ -226,7 +247,38 @@ impl Script {
         self.pending_input.push_back(button(false));
     }
 
+    fn apply_overrides(&self, app: &mut ScanCraftApp) {
+        if let Some(state) = self.tracking_override {
+            match app.tracking.as_mut() {
+                Some(status) => status.state = state,
+                None => {
+                    app.tracking = Some(scancraft_slam::TrackingStatus {
+                        state,
+                        current_pose: Default::default(),
+                        inliers: 0,
+                        rmse_mm: 0.0,
+                        total_points_fused: 0,
+                        visibility_conflict: 0.0,
+                        keyframe: None,
+                        relocalized: false,
+                        pose_without_points: false,
+                        laser_calibrating: false,
+                        laser_faint: false,
+                        laser_progress: None,
+                        room_light: false,
+                        too_fast_to_fuse: false,
+                        locating: false,
+                    });
+                }
+            }
+        }
+        if let Some(state) = self.turntable_override {
+            app.turntable_state = Some(state);
+        }
+    }
+
     pub fn tick(&mut self, app: &mut ScanCraftApp, ctx: &egui::Context) {
+        self.apply_overrides(app);
         if let Some(path) = &self.waiting_for_shot {
             let shot = ctx.input(|i| {
                 i.raw.events.iter().find_map(|e| match e {
@@ -552,6 +604,66 @@ impl Script {
                 app.set_mode_choice(choice);
                 eprintln!("auto: mode {:?} {:?} {:?}", choice.light, choice.tracking, choice.object);
             }
+            // The Scan Setup dialog (`ui_setup.rs`): `scansetup` opens it, `closesetup` closes it,
+            // `setuptile:<tracking|light|object>:<name>` picks a tile as a click does (a greyed
+            // tile does nothing), `setupfix:<tracking|light|object>:<name>` takes the fix a greyed
+            // tile offers, `setupdetail:<0.3|0.5|1.0>`, `setupmotion:<handheld|turntable|step>`,
+            // `setupcolour:<on|off>`, `setupreset` (the notice's Reset), `setupstart` (the
+            // dialog's Start Capture), `space` (what Space does), and the pass strip:
+            // `strip:<continue|same|other>`.
+            "scansetup" => {
+                app.stage = Stage::Scan;
+                app.open_setup();
+            }
+            "closesetup" => app.close_setup(),
+            "setupscroll" => app.setup_scroll = arg.parse().ok(),
+            "setuptile" | "setupfix" => {
+                let (field, name) = arg.split_once(':').unwrap_or((arg, ""));
+                if let Err(e) = setup_tile(app, cmd == "setupfix", field, name) {
+                    eprintln!("auto: {cmd}: {e}");
+                }
+            }
+            "setupdetail" => {
+                use scancraft_driver::AccuracyPreset::*;
+                match arg {
+                    "0.3" => app.scan_config.accuracy = HighDetail,
+                    "0.5" => app.scan_config.accuracy = Standard,
+                    "1.0" | "1" => app.scan_config.accuracy = FastPreview,
+                    other => eprintln!("auto: setupdetail {other}?"),
+                }
+            }
+            "setupmotion" => {
+                use scancraft_driver::TurntableMode::*;
+                match arg {
+                    "auto" => app.set_motion(Auto),
+                    "handheld" => app.set_motion(HandheldFreeform),
+                    "turntable" | "continuous" => app.set_motion(TurntableContinuous),
+                    "step" => app.set_motion(TurntableStep),
+                    other => eprintln!("auto: setupmotion {other}?"),
+                }
+            }
+            "setupcolour" | "setupcolor" => app.set_record_colour(arg == "on"),
+            "setupmore" => app.setup_more_open = arg == "open" || arg == "on",
+            "setupdetails" => app.setup_details_open = arg == "open" || arg == "on",
+            "setupreset" => {
+                app.reset_to_preset();
+                app.setup_notice = None;
+            }
+            "setupstart" => {
+                app.close_setup();
+                app.stage = Stage::Scan;
+                app.start_scan();
+            }
+            "space" => {
+                app.stage = Stage::Scan;
+                app.start_scan_from_ui();
+            }
+            "strip" => match arg {
+                "continue" => app.continue_last(),
+                "same" => app.new_pass_same_settings(),
+                "other" => app.new_pass_other_settings(),
+                other => eprintln!("auto: strip {other}?"),
+            },
             // Real scanners (hardware checks): search, connect to the first one found (a USB
             // scanner is listed before Wi-Fi), preview on / off, disconnect.
             "discover" => app.discover(),
@@ -564,8 +676,6 @@ impl Script {
                 app.scanner_wifi.open_request = true;
                 app.read_scanner_wifi();
             }
-            "same" => app.next_start = PassStart::SamePosition,
-            "moved" => app.next_start = PassStart::Moved,
             "save" => app.save_project(std::path::PathBuf::from(arg)),
             "import" => app.import_scan(std::path::PathBuf::from(arg)),
             "addproject" => app.add_project(std::path::PathBuf::from(arg)),
@@ -593,9 +703,55 @@ impl Script {
                     self.pending_input.push_back(egui::Event::PointerMoved(egui::pos2(x, y)));
                 }
             }
-            "shot" => {
+            "shot" | "shotdistance" => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
                 self.waiting_for_shot = Some(arg.to_string());
+            }
+            // Display options > Show marker candidates (the grey circles); the preference itself, so a later
+            // save in the same run keeps it:
+            // `candidates` or `candidates:on` shows them, `candidates:off` hides them again.
+            "candidates" => app.prefs.show_marker_candidates = !matches!(arg, "off" | "0" | "false"),
+            "cameraview" => {
+                app.inset_view_manual = true;
+                match arg.to_ascii_lowercase().as_str() {
+                    "ir" => app.inset_view = crate::app::InsetView::Ir,
+                    "depth" => app.inset_view = crate::app::InsetView::Depth,
+                    "color" | "colour" => app.inset_view = crate::app::InsetView::Color,
+                    other => eprintln!("auto: cameraview {other}?"),
+                }
+            }
+            // Capture Focus: `peek` opens the Browser overlay over the 3D view, `peek:off` closes it.
+            "peek" => app.browser_peek = arg != "off",
+            // Capture Focus: the second feed, `second:ir|depth|colour|off`.
+            "second" => match arg.to_ascii_lowercase().as_str() {
+                "off" => app.inset_secondary_off = true,
+                "ir" | "depth" | "color" | "colour" => {
+                    app.inset_secondary_off = false;
+                    app.inset_secondary = Some(match arg.to_ascii_lowercase().as_str() {
+                        "ir" => crate::app::InsetView::Ir,
+                        "depth" => crate::app::InsetView::Depth,
+                        _ => crate::app::InsetView::Color,
+                    });
+                }
+                other => eprintln!("auto: second {other}?"),
+            },
+            "tracking" => {
+                match arg.to_ascii_lowercase().as_str() {
+                    "lost" => self.tracking_override = Some(scancraft_slam::TrackingState::Lost),
+                    "slow" => self.tracking_override = Some(scancraft_slam::TrackingState::Slow),
+                    "ok" | "tracking" => self.tracking_override = Some(scancraft_slam::TrackingState::Tracking),
+                    "clear" | "off" | "none" => self.tracking_override = None,
+                    other => eprintln!("auto: tracking {other}?"),
+                }
+                self.apply_overrides(app);
+            }
+            "turntable" => {
+                match arg.to_ascii_lowercase().as_str() {
+                    "nosupport" | "notable" => self.turntable_override = Some(scancraft_pipeline::TurntableState::NoSupport),
+                    "clear" | "off" | "none" => self.turntable_override = None,
+                    other => eprintln!("auto: turntable {other}?"),
+                }
+                self.apply_overrides(app);
             }
             "newtab" => app.new_tab(),
             "open" => app.open_project(std::path::PathBuf::from(arg)),
@@ -606,6 +762,11 @@ impl Script {
                 }
             }
             "history" => app.show_history = !app.show_history,
+            // The inspector card for the selected pass / Merged model / frame (`inspector:off`
+            // closes it); the Scan stage's AI Mask card; the Connect stage's scanner details.
+            "inspector" => app.inspector_open = arg != "off",
+            "aimask" => app.ai_mask_open = arg != "off",
+            "scannerdetails" => app.scanner_card_open = arg != "off",
             "undo" => app.undo(),
             "removeplane" => {
                 app.stage = Stage::Clean;
@@ -719,15 +880,48 @@ impl Script {
     }
 }
 
+/// `setuptile` / `setupfix`: pick the option of the Scan Setup named `name` (an enum name, any
+/// case) in row `field`, as a click on its tile does. A greyed tile is refused unless `fix`
+/// (the "→ Switch ..." link of the tile), which needs the tile to offer one.
+fn setup_tile(app: &mut ScanCraftApp, fix: bool, field: &str, name: &str) -> Result<(), String> {
+    use crate::scan_modes::{self, Field};
+    fn find<T: Copy + std::fmt::Debug>(list: &[crate::scan_modes::OptionState<T>], name: &str) -> Option<crate::scan_modes::OptionState<T>> {
+        list.iter().find(|o| format!("{:?}", o.value).eq_ignore_ascii_case(name.trim())).cloned()
+    }
+    let c = app.mode_choice();
+    let opts = scan_modes::options_scan_first(app.modes(), c);
+    let (f, next, ok) = match field {
+        "tracking" => {
+            let o = find(&opts.tracking, name).ok_or("no such tracking mode here")?;
+            (Field::Tracking, Choice { tracking: o.value, ..c }, o.enabled() || (fix && o.fix.is_some()))
+        }
+        "light" | "scan" => {
+            let o = find(&opts.lights, name).ok_or("no such scan mode here")?;
+            (Field::Light, Choice { light: o.value, ..c }, o.enabled() || (fix && o.fix.is_some()))
+        }
+        "object" => {
+            let o = find(&opts.objects, name).ok_or("no such object preset here")?;
+            (Field::Object, Choice { object: o.value, ..c }, o.enabled() || (fix && o.fix.is_some()))
+        }
+        other => return Err(format!("unknown row {other}")),
+    };
+    if !ok {
+        return Err(format!("{name} is greyed out{}", if fix { " and offers no fix" } else { "" }));
+    }
+    app.choose_mode(f, next);
+    Ok(())
+}
+
 /// Whether the next script step must wait: input pending, a job, a proposal, a capture (only
-/// `wait` / `shot` / `stop` / `drag` / live mask actions run then), or discovery / connect /
+/// `wait` / `shot` / `stop` / `drag` / live mask actions and opening / closing the Scan Setup run then), or discovery / connect /
 /// preview start.
 fn step_gate_holds(app: &mut ScanCraftApp, input_pending: bool, capturing: bool, next: &str) -> bool {
     input_pending
         || app.busy.is_some()
         || app.proposal_pending()
         || app.device_op_pending()
-        || (capturing && !matches!(next, "wait" | "shot" | "stop" | "drag" | "liveai" | "liveclick" | "liveexclude" | "livebox" | "livereset"))
+        || (next == "shotdistance" && (!(app.previewing || capturing) || !app.distance_histogram.as_ref().is_some_and(|h| h.has_samples())))
+        || (capturing && !matches!(next, "wait" | "shot" | "shotdistance" | "stop" | "drag" | "liveai" | "liveclick" | "liveexclude" | "livebox" | "livereset" | "scansetup" | "closesetup" | "setupscroll" | "hover" | "cameraview" | "candidates" | "tracking" | "turntable" | "peek" | "second"))
 }
 
 #[cfg(test)]
@@ -772,5 +966,30 @@ mod tests {
         }
         assert!(!app.settings.live_ai_segment);
         assert!(!app.live_ai.is_enabled());
+    }
+
+    #[test]
+    fn scan_state_screenshot_steps_work_during_capture() {
+        let mut app = crate::app::ScanCraftApp::new(std::sync::Arc::new(tokio::runtime::Runtime::new().unwrap()), crate::app::StartConnection::None, None);
+        for step in ["cameraview", "candidates", "tracking", "turntable", "peek", "second"] {
+            assert!(!super::step_gate_holds(&mut app, false, true, step), "{step} should run during capture");
+        }
+        let ctx = eframe::egui::Context::default();
+        let mut script = Script::new("cameraview:color,candidates,tracking:lost,turntable:nosupport,peek,second:off");
+        while script.active() {
+            script.cooldown = 0;
+            script.tick(&mut app, &ctx);
+        }
+        assert_eq!(app.inset_view, crate::app::InsetView::Color);
+        assert_eq!(app.tracking.as_ref().map(|s| s.state), Some(scancraft_slam::TrackingState::Lost));
+        assert_eq!(app.turntable_state, Some(scancraft_pipeline::TurntableState::NoSupport));
+        assert!(app.browser_peek && app.inset_secondary_off && app.inset_view_manual);
+        assert!(app.prefs.show_marker_candidates, "candidates (no argument) shows the grey circles");
+        let mut script = Script::new("candidates:off");
+        while script.active() {
+            script.cooldown = 0;
+            script.tick(&mut app, &ctx);
+        }
+        assert!(!app.prefs.show_marker_candidates);
     }
 }

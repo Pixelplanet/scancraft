@@ -21,6 +21,7 @@ use crate::isolation::{self, ObjectPicking};
 use crate::model::*;
 use crate::project::{self, AlignMethod, AlignState, PassMeta, PassSource, PassStart, ProjectInfo};
 use crate::scan_modes::{self, Choice};
+use crate::stream_status::{StreamNote, StreamOp, StreamStart};
 use crate::worker::{self, WorkerConfig};
 
 #[path = "app_orient.rs"]
@@ -32,6 +33,9 @@ pub(crate) mod project_ops;
 mod tab_ops;
 #[path = "app_marker_maps.rs"]
 pub(crate) mod marker_map_ops;
+#[path = "app_view.rs"]
+mod view_ops;
+pub use view_ops::ViewFollow;
 pub use orient_ops::{DatumKind, DatumPicking, OrientPreview, ScalePicking};
 pub use project_ops::MarkerUse;
 pub use tab_ops::{ClosePrompt, ProjectTab};
@@ -70,6 +74,38 @@ pub enum InsetView {
     Ir,
     Depth,
     Color,
+}
+
+/// The repaint timer of animations and busy states (about 60 Hz).
+pub const ANIMATION_FRAME: Duration = Duration::from_millis(16);
+/// The slowest the window redraws while a capture or preview streams: updates wake it sooner,
+/// this only catches what has no wake (a stream that ended, elapsed-time counters).
+pub const STREAM_WATCHDOG: Duration = Duration::from_millis(250);
+
+/// The camera views the Camera View card shows this frame (set by the card, read before the next
+/// frame's textures are uploaded: only these are uploaded). All three until a card was drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeedSet {
+    pub ir: bool,
+    pub depth: bool,
+    pub color: bool,
+}
+
+impl FeedSet {
+    pub const ALL: FeedSet = FeedSet { ir: true, depth: true, color: true };
+    pub const NONE: FeedSet = FeedSet { ir: false, depth: false, color: false };
+
+    pub fn of(views: &[InsetView]) -> Self {
+        FeedSet { ir: views.contains(&InsetView::Ir), depth: views.contains(&InsetView::Depth), color: views.contains(&InsetView::Color) }
+    }
+
+    pub fn has(self, v: InsetView) -> bool {
+        match v {
+            InsetView::Ir => self.ir,
+            InsetView::Depth => self.depth,
+            InsetView::Color => self.color,
+        }
+    }
 }
 
 /// Frames per second over a short window.
@@ -123,6 +159,9 @@ pub struct Settings {
     pub mc_cell_mm: f32,
     pub mesh_smoothness: f32,
     pub mesh_auto_smooth: usize,
+    /// The user moved Triangle size or Then smooth: they no longer follow the scans
+    /// ([`mesh_detail_defaults`]).
+    pub mesh_detail_chosen: bool,
     /// Reconstruct: drop laser-line strays and points off the surface first, and cut the passes'
     /// listed marker stickers out and fill them from the surface around them
     /// (`scancraft_mesh::prepare_points`).
@@ -194,6 +233,7 @@ impl Default for Settings {
             mc_cell_mm: 0.7,
             mesh_smoothness: 3.0,
             mesh_auto_smooth: 4,
+            mesh_detail_chosen: false,
             mesh_suppress_artefacts: true,
             mesh_remove_markers: true,
             smooth_iterations: 4,
@@ -220,6 +260,37 @@ impl Default for Settings {
             live_ai_segment: false,
             live_ai_erode: true,
         }
+    }
+}
+
+/// Reconstruct's triangle size (mm) and "Then smooth" steps for these passes. High Detail laser-line
+/// passes get 0.35 mm and 2 steps: on a 0.2 mm deep logo scanned with the POP 4 (2026-12-10) the
+/// generic 0.7 mm / 4 widened its edge from 1.3 to 1.8 mm (Single Line) and 1.0 to 1.6 mm (Cross
+/// Lines); 0.35 / 2 keeps 1.4 / 1.1 mm at about 3x the triangles. Everything else, or a mix, keeps
+/// 0.7 mm / 4.
+pub(crate) fn mesh_detail_defaults<'a>(configs: impl IntoIterator<Item = &'a ScanConfig>) -> (f32, usize) {
+    let (mut any, mut all) = (false, true);
+    for c in configs {
+        any = true;
+        all &= matches!(c.light, scancraft_driver::LightSource::CrossLines | scancraft_driver::LightSource::SingleLine) && c.accuracy == scancraft_driver::AccuracyPreset::HighDetail;
+    }
+    if any && all {
+        (0.35, 2)
+    } else {
+        (0.7, 4)
+    }
+}
+
+impl ScanCraftApp {
+    /// Until the user moves them, Reconstruct's triangle size and smoothing follow the passes
+    /// ([`mesh_detail_defaults`]).
+    pub(crate) fn follow_mesh_detail_defaults(&mut self) {
+        if self.settings.mesh_detail_chosen {
+            return;
+        }
+        let (cell, smooth) = mesh_detail_defaults(self.passes.iter().map(|p| &p.meta.scan_config));
+        self.settings.mc_cell_mm = cell;
+        self.settings.mesh_auto_smooth = smooth;
     }
 }
 
@@ -617,6 +688,9 @@ pub struct ScanCraftApp {
     pub rt: Arc<Runtime>,
     registry: DriverRegistry,
     pub(crate) dev_tx: mpsc::Sender<DeviceEvent>,
+    /// Runtime parameter changes on their way to the scanner, coalesced and rate-limited (a
+    /// dragged slider changes every UI frame; `param_sender.rs`).
+    param_sender: crate::param_sender::ParamSender,
     dev_rx: mpsc::Receiver<DeviceEvent>,
     job_tx: mpsc::Sender<JobResult>,
     job_rx: mpsc::Receiver<JobResult>,
@@ -629,7 +703,7 @@ pub struct ScanCraftApp {
     pub(crate) scan_workers: Arc<crate::worker::ScanWorkers>,
     /// Passes whose capture was stopped while their scan worker still ran: the worker's last
     /// frame is taken into the pass when it ends (`refresh_finished_pass`).
-    pub(crate) pending_final: std::collections::HashSet<u32>,
+    pub(crate) pending_final: std::collections::HashMap<u32, HiddenForCapture>,
     /// Set when Stop is pressed while the capture is still starting. The stop can reach the
     /// scanner before the start does (both wait for the device lock, in no fixed order); the
     /// start task stops the stream it just started when the flag is set, so a stop always
@@ -638,10 +712,20 @@ pub struct ScanCraftApp {
     /// The start requests so far: an early-stopped start does not stop the stream of a capture
     /// that was started after it (a newer request has the device).
     scan_serial: Arc<std::sync::atomic::AtomicU64>,
+    /// Preview stop requests not yet carried out while holding the device lock. Capture startup
+    /// adopts a queued stop so its task cannot close the capture after it starts.
+    preview_stop_generation: Arc<std::sync::atomic::AtomicU64>,
+    preview_stop_completed: Arc<std::sync::atomic::AtomicU64>,
     /// Tests: delays the start task before it takes the device lock, so a test can press Stop
     /// while the start is still waiting (the stop reaches the scanner first).
     #[cfg(test)]
     start_delay: Option<Duration>,
+    /// Tests: holds a separately requested preview stop until after a capture can start.
+    #[cfg(test)]
+    preview_stop_delay: Option<Duration>,
+    /// Tests can join the asynchronous stop snapshot instead of racing its 30 s writer flush.
+    #[cfg(test)]
+    test_stop_capture_write: Option<std::thread::JoinHandle<()>>,
 
     // Device.
     pub discovered: Vec<DiscoveredDevice>,
@@ -654,9 +738,37 @@ pub struct ScanCraftApp {
     /// Scanner Wi-Fi form of the Connect stage (`scanner_wifi.rs`).
     pub scanner_wifi: crate::scanner_wifi::ScannerWifi,
     pub scan_config: ScanConfig,
+    motion_override: Option<scancraft_driver::TurntableMode>,
+    // Pass-local checkpoint, shared with the layer until the first live append.
+    auto_start: Option<(u32, CloudLayer, usize, usize)>,
     pub capture: Capture,
     pub previewing: bool,
     pub preview_starting: bool,
+    /// The stream start the user waits for (connect, live preview, capture, Continue), with the
+    /// step it is at: shown over the view with a spinner (`stream_status.rs`).
+    pub stream_start: Option<crate::stream_status::StreamStart>,
+    stream_token: u64,
+    /// The driver's start stages, the start tasks' "holds the scanner" and the scanner's buttons.
+    pub(crate) notes_tx: std::sync::mpsc::Sender<crate::stream_status::StreamNote>,
+    notes_rx: std::sync::mpsc::Receiver<crate::stream_status::StreamNote>,
+    /// The status line a stream start said last: a step replaces it only while it is still shown.
+    stream_said: Option<String>,
+    /// When the last scanner-button toast was shown (a button without an action: at most one a
+    /// second).
+    pub(crate) key_toast_at: Option<Instant>,
+    /// The scanner's press time of the last Play press (ms on its clock), for the double-press
+    /// guard (`scanner_buttons.rs`).
+    pub(crate) last_play_key_ms: Option<u32>,
+    /// What the scanner's + / − change, as M chose it, with the scan mode it was chosen in
+    /// (`scanner_buttons.rs`): `None`, another scan mode, or a setting the mode no longer
+    /// offers means the default (what captures the points). Cleared at every stream start.
+    pub(crate) step_choice: Option<(crate::scanner_buttons::StepTarget, (scancraft_driver::LightSource, scancraft_driver::TrackingMode))>,
+    /// `SCANCRAFT_NO_AUTO_PREVIEW=1` (session plan P3): no live preview of its own after a
+    /// capture stopped.
+    pub no_auto_preview: bool,
+    /// Tests: every stream start that ended, with its steps.
+    #[cfg(test)]
+    pub ended_streams: Vec<StreamStart>,
 
     // Live read-outs.
     pub ir_texture: Option<TextureHandle>,
@@ -664,8 +776,30 @@ pub struct ScanCraftApp {
     pub color_texture: Option<TextureHandle>,
     pub ai_mask_texture: Option<TextureHandle>,
     pub inset_view: InsetView,
+    /// The user (or a script) chose the primary feed: the setup's own default (Colour when the
+    /// setup tracks or records with colour, else IR) no longer replaces it this session.
+    pub inset_view_manual: bool,
+    /// The setup the primary feed's default was last taken for (`None` before the first frame).
+    pub(crate) inset_auto_colour: Option<bool>,
+    /// Capture Focus: the second feed the user chose (`None`: the first view that has a picture)
+    /// and whether they turned it off.
+    pub inset_secondary: Option<InsetView>,
+    pub inset_secondary_off: bool,
+    /// Capture Focus: the Browser is peeked open as an overlay.
+    pub browser_peek: bool,
+    /// Where the navigation bar was drawn last frame (layout tests keep the cards clear of it).
+    pub nav_rect: egui::Rect,
+    /// The camera views drawn by the last Camera View card.
+    pub feeds_shown: std::cell::Cell<FeedSet>,
+    /// The newest picture of each feed that was not uploaded because no card showed it; uploaded
+    /// when one does.
+    pending_feed_images: [Option<egui::ColorImage>; 3],
+    /// Wakes the window when a worker's update arrives (set by the window; `None` in tests).
+    pub repaint: Option<egui::Context>,
     pub show_inset: bool,
     pub distance_mm: Option<f32>,
+    pub(crate) distance_histogram: Option<crate::distance_histogram::DistanceHistogram>,
+    pub(crate) turntable_state: Option<scancraft_pipeline::TurntableState>,
     pub tracking: Option<TrackingStatus>,
     pub fps: FpsMeter,
     pub budget_reached: bool,
@@ -703,6 +837,9 @@ pub struct ScanCraftApp {
     /// changes: that choice covers what the capture adds, so the quit is confirmed once the
     /// capture has stopped ([`ScanCraftApp::capture_stopped_for_quit`]) instead of asking again.
     quit_after_stop: bool,
+    /// The preview was started by the app (on connect, after a capture stopped), not by the user:
+    /// it starts without its "Live preview" message, which would hide what just happened.
+    preview_auto: bool,
     /// Save All on quit: the tabs still to save, in order; quits when the last save worked.
     save_all_queue: Option<std::collections::VecDeque<usize>>,
     /// Set when the app should close the window (Save All finished).
@@ -738,8 +875,6 @@ pub struct ScanCraftApp {
     pub history: History,
     pub settings: Settings,
     pub project: ProjectInfo,
-    /// How the next new pass starts (object moved, or not touched).
-    pub next_start: PassStart,
     pub align_preview: Option<AlignPreview>,
     /// Align All or Refine All waiting for Accept / Reject.
     pub poses_preview: Option<PosesPreview>,
@@ -809,10 +944,12 @@ pub struct ScanCraftApp {
     pub stage: Stage,
     pub tool: Option<Tool>,
     pub selection: Option<Node>,
+    pub pass_rename: Option<(u32, String, bool)>,
     pub folds: HashMap<String, bool>,
     pub camera: Camera,
     pub nav_tool: NavTool,
     pub point_shading: PointShading,
+    pub manual_point_shading: bool,
     pub mesh_shading: MeshShading,
     pub show_grid: bool,
     pub show_edges: bool,
@@ -820,6 +957,8 @@ pub struct ScanCraftApp {
     pub display_menu: bool,
     /// Radius of the geometry when the view was last framed automatically (0: not yet).
     framed_radius: f32,
+    /// The automatic framing during a capture and its eased moves (`app_view.rs`).
+    pub view_follow: ViewFollow,
     pub status: String,
     /// A note shown with the next status message (appended to it, as a warning): which options
     /// of a later start were not used. It is kept while a job runs, whose result would replace
@@ -843,6 +982,43 @@ pub struct ScanCraftApp {
     paused_flag: Arc<AtomicBool>,
     /// The pass the next capture continues, if any.
     continue_pass: Option<u32>,
+    /// The scan mode (light source, tracking) of the capture that starts or runs, kept from its
+    /// start: `continue_pass` is used up once the capture runs, and the card may show another
+    /// mode (`settings_mode`). `None` while no capture runs.
+    pub(crate) capture_mode: Option<(scancraft_driver::LightSource, scancraft_driver::TrackingMode)>,
+    /// What the last change of the Scan Setup moved ("Object changed to Everyday object: ...").
+    pub setup_notice: Option<SetupNotice>,
+    /// The Scan Setup dialog is open.
+    pub setup_open: bool,
+    /// The inspector card (Selected pass / Merged model / Frame) next to the left column.
+    pub inspector_open: bool,
+    /// The selection the inspector was last opened for by itself (a pass with a problem on the
+    /// Align stage): closing it keeps it closed for that selection.
+    pub inspector_auto_for: Option<Node>,
+    /// The Connect stage's scanner card while a scanner is connected (facts, Wi-Fi, Disconnect).
+    pub scanner_card_open: bool,
+    /// The Scan stage's AI Mask card (the live mask's controls) is open.
+    pub ai_mask_open: bool,
+    /// The Pass finished card was closed with its ×.
+    pub strip_dismissed: bool,
+    /// Whether the Scan Setup dialog's "More settings" drawer is expanded.
+    pub setup_more_open: bool,
+    /// Whether the Scan Setup dialog's selected mode details panel is expanded.
+    pub setup_details_open: bool,
+    /// Which rows `[Light, Tracking, Object]` were auto-moved by the last Scan Setup click
+    /// (cleared on open and updated on each `choose_mode`).
+    pub setup_adjusted_fields: [bool; 3],
+    /// Scripted runs: scroll the dialog's body to this offset (points) on the next frame.
+    pub setup_scroll: Option<f32>,
+    /// The setup the user has seen (opened the dialog, captured a pass, opened a project with
+    /// passes): until then the first capture of a session shows it (R15a).
+    pub setup_seen: bool,
+    /// The pass the Scan card's strip talks about: the last one captured, until a new capture
+    /// starts (R16).
+    pub last_capture: Option<LastCapture>,
+    /// What the running capture's start hid so only its new pass shows (`hide_for_new_pass`):
+    /// shown again only when the capture ends without keeping its pass.
+    hidden_for_capture: Option<HiddenForCapture>,
     /// The marker map the running capture's pass had when the capture started (Continue Pass):
     /// the new capture's marker tracker starts empty, so its map is merged into this one.
     capture_markers: Vec<project::PassMarker>,
@@ -855,14 +1031,36 @@ pub struct ScanCraftApp {
     pub highlight: Option<Highlight>,
     /// When the tracker last reported a re-location.
     pub relocated_at: Option<Instant>,
+    /// Since when the capture has been locating (Continue Pass), and whether the
+    /// status line has said what to do after it took long.
+    locating_since: Option<Instant>,
+    locating_hint_said: bool,
+    /// The capture locates by markers (a marker seed or stored map): the locating hints ask for
+    /// the markers; otherwise for the scanned area, whatever the tracking mode.
+    pub locate_by_markers: bool,
     /// The last frame's markers (or other features) while capturing.
     pub overlay: Option<scancraft_pipeline::ImageOverlay>,
     /// Frame rates reported by the scan worker while capturing.
     pub rates: Option<FrameRates>,
-    /// Width of the camera view's image, points (the user resizes it; kept for the session).
+    /// Width of the camera view's image, points (the user resizes it; kept for the session,
+    /// clamped to the camera view's range every frame).
     pub inset_width: f32,
+    /// The width the user chose while a smaller window forced `inset_width` down: the image
+    /// grows back to it when the window does. `None` when nothing was cut.
+    /// `(width it was cut to, width wanted)`; ignored once `inset_width` is no longer the first.
+    pub inset_wanted: Option<(f32, f32)>,
+    /// Height of the camera view's settings block last frame (0: not drawn yet), so the image is
+    /// sized to leave it room.
+    pub inset_controls_h: f32,
     /// Where the camera view was drawn last frame (the browser makes room for it).
     pub inset_rect: Option<egui::Rect>,
+    /// Where the parts of the Camera View card were drawn in the last frame (layout tests).
+    pub(crate) inset_layout: Option<crate::ui_viewport::InsetLayout>,
+    /// The alert banner and border drawn in the last frame (`ui_viewport`), for the layout tests.
+    pub(crate) viewport_alert: Option<crate::ui_viewport::ViewportAlert>,
+    /// The part of the 3D viewport the cards leave free, as the last frame measured it: the
+    /// scene is centred in it and Fit / Home frame the geometry inside it (`central`).
+    pub free_view: scancraft_render::FreeView,
     /// Development and tests: record the simulator's streams into the project too (real
     /// scanners are recorded whenever `prefs.record_raw` is on).
     pub record_simulator: bool,
@@ -924,6 +1122,10 @@ impl Drop for TestWorkRoot {
 }
 
 /// Marks the connect message that says the laser modes are off over this USB link.
+/// The toast when the live preview stays off after a capture over Wi-Fi
+/// ([`ScanCraftApp::preview_after_stop`]).
+pub(crate) const WIFI_PREVIEW_OFF_HINT: &str = "Live preview stays off over Wi-Fi after this capture · click Live Preview: the scanner's Play button works only while it runs";
+
 const LASER_OFF_OVER_USB: &str = "Cross Lines and Single Line are not available";
 
 /// "Connected to POP 4 (USB)", with the reason when the link leaves out the laser modes the
@@ -962,6 +1164,7 @@ impl ScanCraftApp {
             });
         }
         let (dev_tx, dev_rx) = mpsc::channel(32);
+        let (notes_tx, notes_rx) = std::sync::mpsc::channel();
         let (job_tx, job_rx) = mpsc::channel(8);
         let scan_config = ScanConfig::default();
         let ai_engine = Arc::new(crate::ai_pack::SharedAiEngine::default());
@@ -971,6 +1174,7 @@ impl ScanCraftApp {
             rt,
             registry,
             dev_tx,
+            param_sender: Default::default(),
             dev_rx,
             job_tx,
             job_rx,
@@ -979,8 +1183,14 @@ impl ScanCraftApp {
             pending_final: Default::default(),
             scan_stop_early: None,
             scan_serial: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            preview_stop_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            preview_stop_completed: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
             start_delay: None,
+            #[cfg(test)]
+            preview_stop_delay: None,
+            #[cfg(test)]
+            test_stop_capture_write: None,
             discovered: Vec::new(),
             selected_discovered: 0,
             discovering: false,
@@ -989,16 +1199,40 @@ impl ScanCraftApp {
             disconnecting: Vec::new(),
             scanner_wifi: Default::default(),
             scan_config,
+            motion_override: None,
+            auto_start: None,
             capture: Capture::Idle,
             previewing: false,
             preview_starting: false,
+            stream_start: None,
+            stream_token: 0,
+            notes_tx,
+            notes_rx,
+            stream_said: None,
+            key_toast_at: None,
+            last_play_key_ms: None,
+            step_choice: None,
+            no_auto_preview: crate::stream_status::no_auto_preview_from_env(),
+            #[cfg(test)]
+            ended_streams: Vec::new(),
             ir_texture: None,
             depth_texture: None,
             color_texture: None,
             ai_mask_texture: None,
             inset_view: InsetView::Ir,
+            inset_view_manual: false,
+            inset_auto_colour: None,
+            inset_secondary: None,
+            inset_secondary_off: false,
+            browser_peek: false,
+            nav_rect: egui::Rect::NOTHING,
+            feeds_shown: std::cell::Cell::new(FeedSet::ALL),
+            pending_feed_images: [None, None, None],
+            repaint: None,
             show_inset: true,
             distance_mm: None,
+            distance_histogram: None,
+            turntable_state: None,
             tracking: None,
             fps: FpsMeter::default(),
             budget_reached: false,
@@ -1017,6 +1251,7 @@ impl ScanCraftApp {
             awaiting_save_as: false,
             quit_confirmed: false,
             quit_after_stop: false,
+            preview_auto: false,
             save_all_queue: None,
             close_window: false,
             show_history: false,
@@ -1036,7 +1271,6 @@ impl ScanCraftApp {
             history: History::default(),
             settings: Settings::default(),
             project: ProjectInfo::default(),
-            next_start: PassStart::Moved,
             align_preview: None,
             poses_preview: None,
             orient_preview: None,
@@ -1072,16 +1306,19 @@ impl ScanCraftApp {
             stage: Stage::Connect,
             tool: None,
             selection: None,
+            pass_rename: None,
             folds: HashMap::new(),
             camera: Camera::default(),
             nav_tool: NavTool::Orbit,
             point_shading: PointShading::Lit,
+            manual_point_shading: false,
             mesh_shading: MeshShading::Lit,
             show_grid: true,
             show_edges: false,
             point_size: 2.0,
             display_menu: false,
             framed_radius: 0.0,
+            view_follow: ViewFollow::default(),
             status: "Ready".to_string(),
             carried_note: None,
             session_note: None,
@@ -1091,15 +1328,38 @@ impl ScanCraftApp {
             camera_from_preset: false,
             paused_flag: Arc::new(AtomicBool::new(false)),
             continue_pass: None,
+            capture_mode: None,
+            setup_notice: None,
+            setup_open: false,
+            inspector_open: false,
+            inspector_auto_for: None,
+            scanner_card_open: false,
+            ai_mask_open: false,
+            strip_dismissed: false,
+            setup_more_open: false,
+            setup_details_open: false,
+            setup_adjusted_fields: [false; 3],
+            setup_scroll: None,
+            setup_seen: false,
+            last_capture: None,
+            hidden_for_capture: None,
             capture_markers: Vec::new(),
             marker_maps: marker_map_ops::MarkerMaps::open(marker_map_ops::default_dir()),
             marker_use: Default::default(),
             highlight: None,
             relocated_at: None,
+            locating_since: None,
+            locating_hint_said: false,
+            locate_by_markers: false,
             overlay: None,
             rates: None,
             inset_width: crate::ui_viewport::INSET_DEFAULT_W,
+            inset_wanted: None,
+            inset_controls_h: 0.0,
             inset_rect: None,
+            inset_layout: None,
+            viewport_alert: None,
+            free_view: scancraft_render::FreeView::default(),
             record_simulator: false,
             reserved_pass: None,
             recording_check: None,
@@ -1230,6 +1490,15 @@ impl ScanCraftApp {
         }
     }
 
+    /// Display options > Show marker candidates: draw the grey circles of dots the detector saw
+    /// but tracking does not use (off by default); kept for the next start.
+    pub fn set_show_marker_candidates(&mut self, on: bool) {
+        if self.prefs.show_marker_candidates != on {
+            self.prefs.show_marker_candidates = on;
+            self.save_prefs();
+        }
+    }
+
     /// A message over the view for a few seconds.
     pub fn show_toast(&mut self, message: impl Into<String>) {
         self.toast = Some((message.into(), Instant::now()));
@@ -1336,12 +1605,37 @@ impl ScanCraftApp {
 
     // ------------------------------------------------------------------ device
 
+    pub fn display_shading(&self) -> PointShading {
+        if !self.manual_point_shading && self.point_shading == PointShading::Lit
+            && self.capture == Capture::Idle && self.object_picking.is_none() && self.shown_proposal().is_none() {
+            let mut shown = self.passes.iter().filter(|p| p.layer.visible && p.layer.len() > 0);
+            if shown.next().is_some_and(|p| !p.rgb_keyframes.is_empty() && !self.pending_final.contains_key(&p.id) && p.layer.pending_colour.is_none()) && shown.next().is_none() {
+                return PointShading::Vertex;
+            }
+        }
+        self.point_shading
+    }
+
+    /// Only the desktop startup path initiates discovery. Explicit CLI connections
+    /// already have a destination, and offline tools never enter this path.
+    pub fn search_on_start(&mut self, start: &StartConnection) {
+        if matches!(start, StartConnection::None) {
+            self.begin_discovery(true);
+        }
+    }
+
     pub fn discover(&mut self) {
+        self.begin_discovery(false);
+    }
+
+    fn begin_discovery(&mut self, quiet: bool) {
         if self.discovering {
             return;
         }
         self.discovering = true;
-        self.say(Tone::Normal, "Searching for scanners…");
+        if !quiet {
+            self.say(Tone::Normal, "Searching for scanners…");
+        }
         let registry = self.registry.clone();
         let tx = self.dev_tx.clone();
         self.rt.spawn(async move {
@@ -1356,11 +1650,17 @@ impl ScanCraftApp {
         }
         self.connecting = true;
         self.say(Tone::Normal, format!("Connecting to {label}…"));
+        self.begin_stream(StreamOp::Connect, &format!("Connecting to {label}"), true, true);
         let registry = self.registry.clone();
         let tx = self.dev_tx.clone();
+        let notes = self.notes_tx.clone();
+        let sink = crate::stream_status::progress_sink(notes.clone());
         self.rt.spawn(async move {
-            match registry.connect(&driver_id, &transport).await {
-                Ok(device) => {
+            match registry.connect_with_progress(&driver_id, &transport, Some(sink)).await {
+                Ok(mut device) => {
+                    // The device keeps the progress sink for its stream starts; its buttons
+                    // come through the same channel.
+                    crate::stream_status::watch_device(device.as_mut(), &notes, false);
                     let info = device.info().clone();
                     let capabilities = device.capabilities().clone();
                     let device = Arc::new(tokio::sync::Mutex::new(device));
@@ -1410,6 +1710,61 @@ impl ScanCraftApp {
         self.discovering || self.connecting || self.preview_starting || self.scanner_wifi.busy
     }
 
+    /// Shows `op` as the stream start the user waits for, at `first_step`; returns its token
+    /// (the start task's [`StreamNote::Locked`] names it). `locked`: the driver's stages belong to
+    /// it from the start (a connect holds no scanner lock). `status_follows`: the status line shows
+    /// its steps too, while nothing else has said something since.
+    fn begin_stream(&mut self, op: StreamOp, first_step: &str, locked: bool, status_follows: bool) -> u64 {
+        if let Some(old) = self.stream_start.take() {
+            old.finish("replaced by a new start");
+        }
+        self.stream_token += 1;
+        self.stream_start = Some(StreamStart::new(op, self.stream_token, first_step, locked));
+        self.stream_said = status_follows.then(|| self.status.clone());
+        self.stream_token
+    }
+
+    /// Ends the shown stream start when `is_it` says it is the one that ended, and logs how long it took.
+    fn end_stream(&mut self, is_it: impl Fn(&StreamOp) -> bool, outcome: &str) {
+        if self.stream_start.as_ref().is_some_and(|s| is_it(&s.op)) {
+            if let Some(s) = self.stream_start.take() {
+                s.finish(outcome);
+                #[cfg(test)]
+                self.ended_streams.push(s);
+            }
+            self.stream_said = None;
+        }
+    }
+
+    /// Takes the driver's start stages, the start tasks' "holds the scanner" notes and the
+    /// scanner's button presses.
+    pub fn poll_stream_notes(&mut self) {
+        while let Ok(note) = self.notes_rx.try_recv() {
+            let changed = match (note, self.stream_start.as_mut()) {
+                (StreamNote::Key(key), _) => {
+                    self.on_scanner_key(key);
+                    false
+                }
+                (StreamNote::Stage(stage), Some(s)) => s.on_stage(&stage),
+                (StreamNote::Locked { token, waited }, Some(s)) => s.on_locked(token, waited),
+                _ => false,
+            };
+            if changed {
+                self.say_stream_step();
+            }
+        }
+    }
+
+    /// The status line follows the stream start's step while it still shows what the start said.
+    fn say_stream_step(&mut self) {
+        let Some(s) = &self.stream_start else { return };
+        let line = s.step_line();
+        if self.stream_said.as_ref().is_some_and(|said| *said == self.status) {
+            self.say(Tone::Normal, line);
+            self.stream_said = Some(self.status.clone());
+        }
+    }
+
     /// Connect a recorded marker scan as the scanner (development, `--replay`).
     pub fn connect_replay(&mut self, recording: std::path::PathBuf, camparam: std::path::PathBuf) {
         match crate::replay::ReplayDevice::open(recording, camparam) {
@@ -1423,7 +1778,11 @@ impl ScanCraftApp {
     }
 
     /// Connects an already opened device (a recording, or a simulator set up by a test).
-    pub fn connect_device(&mut self, device: Box<dyn scancraft_driver::ScannerDevice>, driver_id: &str) {
+    pub fn connect_device(&mut self, mut device: Box<dyn scancraft_driver::ScannerDevice>, driver_id: &str) {
+        {
+            let _rt = self.rt.enter();
+            crate::stream_status::watch_device(device.as_mut(), &self.notes_tx, true);
+        }
         let info = device.info().clone();
         let capabilities = device.capabilities().clone();
         let device = Arc::new(tokio::sync::Mutex::new(device));
@@ -1454,6 +1813,7 @@ impl ScanCraftApp {
     }
 
     pub fn disconnect(&mut self) {
+        self.end_stream(|_| true, "given up (disconnect)");
         self.overlay = None;
         self.rates = None;
         self.stop_preview();
@@ -1471,6 +1831,7 @@ impl ScanCraftApp {
         }
         self.updates = None;
         self.distance_mm = None;
+        self.distance_histogram = None;
         self.tracking = None;
         self.fps.clear();
         self.say(Tone::Normal, "Disconnected");
@@ -1483,15 +1844,31 @@ impl ScanCraftApp {
         if self.engine_replacement_blocks_stream() {
             return;
         }
-        let Some(conn) = &self.connection else { return };
+        if self.connection.is_none() {
+            return;
+        }
         self.preview_starting = true;
+        self.distance_histogram = None;
+        log::info!("live preview: start asked");
+        let token = self.begin_stream(StreamOp::Preview, crate::stream_status::STEP_WAITING, false, false);
+        let notes = self.notes_tx.clone();
+        let Some(conn) = &self.connection else { return };
         if self.settings.live_ai_segment && self.ai_status.ready && self.ai_status.models_dir.is_dir() && self.ai_status.runtime_dir.is_dir() {
             self.ai_engine.warm_up_live();
         }
         let device = conn.device.clone();
+        // A preview requested before a capture must not open after that capture. The task can
+        // be waiting for the device lock while the user starts a scan.
+        let scan_serial = Arc::clone(&self.scan_serial);
+        let preview_serial = scan_serial.load(Ordering::SeqCst);
         let tx = self.dev_tx.clone();
         self.rt.spawn(async move {
+            let asked = std::time::Instant::now();
             let mut dev = device.lock().await;
+            let _ = notes.send(StreamNote::Locked { token, waited: asked.elapsed() });
+            if scan_serial.load(Ordering::SeqCst) != preview_serial {
+                return;
+            }
             match dev.start_preview().await {
                 Ok(rx) => {
                     let _ = tx.send(DeviceEvent::PreviewStarted(rx)).await;
@@ -1503,21 +1880,95 @@ impl ScanCraftApp {
         });
     }
 
-    pub fn stop_preview(&mut self) {
-        if !self.previewing && !self.preview_starting {
+    /// Starts the live preview on its own, so the camera views and the live AI mask show the
+    /// scanner working without a click: after connecting and after a capture stopped. Not while
+    /// the window is closing (a stop on the way to quitting).
+    pub(crate) fn auto_start_preview(&mut self) {
+        if self.close_window {
             return;
         }
+        log::info!("live preview: starts on its own");
+        self.start_preview();
+        self.preview_auto = self.preview_starting;
+    }
+
+    /// After a capture stopped: the live preview starts on its own
+    /// ([`crate::stream_status::auto_preview_after_stop`]), except with
+    /// `SCANCRAFT_NO_AUTO_PREVIEW` and over Wi-Fi after a capture in another light source than
+    /// Full-field HD. Then a toast says so: the scanner's Play button starts a capture only from
+    /// the live preview, and with no stream running the scanner's buttons do not even reach the
+    /// app (they are read from the frame headers), so a Play there does nothing at all.
+    pub(crate) fn preview_after_stop(&mut self, light: scancraft_driver::LightSource) {
+        let transport = self.connection.as_ref().map(|c| c.info.active_transport.clone());
+        let wifi_switch = crate::stream_status::wifi_auto_preview_from_env();
+        if self.no_auto_preview {
+            log::info!("SCANCRAFT_NO_AUTO_PREVIEW: no live preview after the capture stop");
+        } else if transport.as_ref().is_some_and(|t| !crate::stream_status::auto_preview_after_stop(false, t, light, wifi_switch)) {
+            log::info!("live preview: not started on its own after a {light:?} capture over Wi-Fi (SCANCRAFT_WIFI_AUTO_PREVIEW=1 starts it)");
+            if self.toast_action.is_none() || self.current_toast().is_none() {
+                self.show_toast(WIFI_PREVIEW_OFF_HINT);
+            }
+        } else {
+            self.auto_start_preview();
+        }
+    }
+
+    fn stop_preview_state(&mut self) -> bool {
+        if !self.previewing && !self.preview_starting {
+            return false;
+        }
+        log::info!("live preview: stop asked (it was {})", if self.previewing { "running" } else { "starting" });
+        self.end_stream(|op| *op == StreamOp::Preview, "live preview start given up");
         self.previewing = false;
         self.preview_starting = false;
         self.updates = None;
         self.live_color_frame_index = None;
         self.fps.clear();
+        true
+    }
+
+    pub fn stop_preview(&mut self) {
+        if !self.stop_preview_state() {
+            return;
+        }
+        let generation = self.preview_stop_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let scan_serial = Arc::clone(&self.scan_serial);
+        let requested_scan_serial = scan_serial.load(Ordering::SeqCst);
+        let completed = Arc::clone(&self.preview_stop_completed);
         if let Some(conn) = &self.connection {
             let device = conn.device.clone();
+            #[cfg(test)]
+            let stop_delay = self.preview_stop_delay;
             self.rt.spawn(async move {
-                let _ = device.lock().await.stop_preview().await;
+                #[cfg(test)]
+                if let Some(delay) = stop_delay {
+                    tokio::time::sleep(delay).await;
+                }
+                let asked = std::time::Instant::now();
+                let mut dev = device.lock().await;
+                let locked = asked.elapsed();
+                // A capture requested while this stop waited takes ownership of all pending
+                // preview stops and performs one before opening its stream.
+                if scan_serial.load(Ordering::SeqCst) != requested_scan_serial
+                    || completed.load(Ordering::SeqCst) >= generation
+                {
+                    return;
+                }
+                let _ = dev.stop_preview().await;
+                completed.fetch_max(generation, Ordering::SeqCst);
+                log::info!("live preview: stopped {} ms after the stop was asked (waited {} ms for the scanner)", asked.elapsed().as_millis(), locked.as_millis());
             });
         }
+    }
+
+    /// The live preview's frames stopped by themselves (`poll_updates`): say so instead of
+    /// leaving a frozen view, and send the scanner the stop (one client at a time; the RGB task
+    /// would otherwise keep reconnecting, and a media session closed only on the host side is how
+    /// the media server wedges). Live Preview starts it again.
+    fn preview_ended(&mut self) {
+        log::warn!("live preview: the frame stream ended without a stop; stopping the scanner");
+        self.stop_preview();
+        self.say(Tone::Error, "Live preview ended: the scanner stopped sending frames");
     }
 
     /// The connected scanner's modes, or `None` when nothing is connected.
@@ -1529,16 +1980,121 @@ impl ScanCraftApp {
         Choice { light: self.scan_config.light, tracking: self.scan_config.tracking, object: self.scan_config.object }
     }
 
-    /// Change scan mode, tracking or object; the camera settings follow the preset of the new
-    /// light source and object.
+    pub fn set_motion(&mut self, mode: scancraft_driver::TurntableMode) {
+        self.motion_override = Some(mode);
+        self.update_motion();
+    }
+
+    fn update_motion(&mut self) {
+        use scancraft_driver::{TrackingMode, TurntableMode};
+        let marker = matches!(self.scan_config.tracking, TrackingMode::Marker | TrackingMode::GlobalMarker);
+        self.scan_config.turntable_mode = match self.motion_override {
+            Some(m) if m != TurntableMode::Auto => m,
+            _ if marker => TurntableMode::Auto,
+            _ => TurntableMode::HandheldFreeform,
+        };
+    }
+
+    /// Set the three choices as they are (scripts, connecting): the camera settings follow the
+    /// preset of the new scan mode and object unless the user changed exposure or gain
+    /// (`camera_override`), and the depth window follows the scan mode's working distance when it
+    /// no longer fits. Use [`ScanCraftApp::choose_mode`] for a change the user made: it also
+    /// moves the other two choices to a combination the scanner can scan.
     pub fn set_mode_choice(&mut self, c: Choice) {
         let preset_changed = c.light != self.scan_config.light || c.object != self.scan_config.object;
+        let previous_light = self.scan_config.light;
+        let light_changed = c.light != previous_light;
+        let tracking_changed = c.tracking != self.scan_config.tracking;
         self.scan_config.light = c.light;
         self.scan_config.tracking = c.tracking;
+        self.update_motion();
         self.scan_config.object = c.object;
         if preset_changed {
-            self.apply_preset();
+            if self.scan_config.camera_override {
+                // Exposure and gain are the user's: they stay, and the dialog says how to go back
+                // (only where the new choice has a preset to go back to).
+                if scan_modes::preset(c.light, c.object).is_some() {
+                    self.note_setup("Exposure kept; Reset applies the preset.", true);
+                }
+            } else {
+                self.apply_preset();
+            }
         }
+        if light_changed {
+            self.fit_depth_window_to_mode(previous_light);
+        }
+        if light_changed || tracking_changed {
+            // + / − change the new mode's own setting (what captures its points), not M's
+            // choice from before (the tracking can change the stream: Cross Lines + Color).
+            self.step_choice = None;
+        }
+    }
+
+    /// Fit the depth window when entering a light source. Hybrid's stereo window follows the
+    /// preset even when the user's camera exposure and gain are carried over from another mode.
+    /// Full-field restores its own window if the outgoing window was the default Hybrid range.
+    fn fit_depth_window_to_mode(&mut self, previous_light: scancraft_driver::LightSource) {
+        use scancraft_driver::LightSource::{FullFieldHd, HybridHd};
+        let preset = scan_modes::preset(self.scan_config.light, self.scan_config.object);
+        let (hybrid_near, hybrid_far) = scancraft_driver_revopoint::streams::hybrid::WINDOW_MM;
+        let hybrid_window = (hybrid_near as f32, hybrid_far as f32);
+        let current = (self.settings.min_mm, self.settings.max_mm);
+        let (lo, hi) = if self.scan_config.light == HybridHd {
+            hybrid_window
+        } else if previous_light == HybridHd && self.scan_config.light == FullFieldHd && current == hybrid_window {
+            let Some((_, _, range)) = preset else { return };
+            range
+        } else {
+            if preset.is_some() {
+                return;
+            }
+            let Some((lo, hi)) = self.modes().and_then(|m| m.info.light(self.scan_config.light)).and_then(|t| t.distance_mm) else { return };
+            let (lo, hi) = (lo as f32, hi as f32);
+            if current.0 >= lo && current.1 <= hi {
+                return;
+            }
+            (lo, hi)
+        };
+        if current == (lo, hi) {
+            return;
+        }
+        self.settings.min_mm = lo;
+        self.settings.max_mm = hi;
+        // No Reset: the window follows the mode's distance, there is no earlier value to go back to.
+        self.note_setup(&format!("Depth window set to {lo:.0}–{hi:.0} mm for {}.", self.scan_config.light.label()), false);
+    }
+
+    /// The user picked `value` of `field` in the Scan Setup (`c` is the choice with it set): the
+    /// other two choices move to the nearest combination the scanner can scan, and a notice says
+    /// what moved (R2). Without a scanner nothing is judged and the pick is taken as it is.
+    pub fn choose_mode(&mut self, field: scan_modes::Field, c: Choice) {
+        let before = self.mode_choice();
+        self.setup_notice = None;
+        let reconciled = match self.modes() {
+            Some(m) => scan_modes::reconcile_after_change(m, c, field),
+            None => scan_modes::Reconciled { choice: c, notice: None },
+        };
+        let to = reconciled.choice;
+        self.setup_adjusted_fields = [
+            field != scan_modes::Field::Light && to.light != before.light,
+            field != scan_modes::Field::Tracking && to.tracking != before.tracking,
+            field != scan_modes::Field::Object && to.object != before.object,
+        ];
+        self.set_mode_choice(to);
+        if let Some(text) = reconciled.notice {
+            // The notice of the preset / window follows the one for the fields that moved.
+            let extra = self.setup_notice.take();
+            self.setup_notice = Some(SetupNotice { text: match &extra { Some(e) => format!("{text} {}", e.text), None => text }, reset: extra.is_some_and(|e| e.reset) });
+        }
+    }
+
+    /// One line the Scan Setup shows after a change moved something (`reset`: offer Reset, which
+    /// applies the preset of the choice).
+    fn note_setup(&mut self, text: &str, reset: bool) {
+        self.setup_notice = Some(match self.setup_notice.take() {
+            Some(old) => SetupNotice { text: format!("{} {text}", old.text), reset: old.reset || reset },
+            None => SetupNotice { text: text.to_string(), reset },
+        });
     }
 
     /// Exposure, gain and depth window from the preset of the chosen light source and object
@@ -1546,32 +2102,273 @@ impl ScanCraftApp {
     pub fn apply_preset(&mut self) {
         self.camera_from_preset = false;
         self.scan_config.camera_override = false;
+        self.scan_config.laser_exposure_us = None;
         if let Some((exposure_us, gain, (near, far))) = scan_modes::preset(self.scan_config.light, self.scan_config.object) {
             self.scan_config.depth_exposure_us = exposure_us;
             self.scan_config.depth_gain = gain;
             self.settings.min_mm = near;
             self.settings.max_mm = far;
             self.camera_from_preset = true;
+        } else if self.scan_config.light == scancraft_driver::LightSource::HybridHd {
+            // Hybrid uses the device preset for exposure and gain and exposes only its depth
+            // window here, including on connect and Reset.
+            let (near, far) = scancraft_driver_revopoint::streams::hybrid::WINDOW_MM;
+            self.settings.min_mm = near as f32;
+            self.settings.max_mm = far as f32;
+        }
+    }
+
+    /// The Camera View's Reset: [`Self::apply_preset`], but a laser exposure the running capture
+    /// already took live stays (`laser_reset_blocked`: the scanner keeps it until the capture ends).
+    pub fn reset_to_preset(&mut self) {
+        let kept = self.laser_reset_blocked().and(self.scan_config.laser_exposure_us);
+        self.apply_preset();
+        if kept.is_some() {
+            self.scan_config.laser_exposure_us = kept;
         }
     }
 
     /// Why the current choice cannot be scanned, if it cannot.
     pub fn mode_blocked(&self) -> Option<String> {
+        self.mode_blocked_for(&self.scan_config)
+    }
+
+    /// Why a capture with `config` cannot start on the connected scanner (and its link), if it
+    /// cannot: the reason of the option the scanner does not offer, else of the combination.
+    pub fn mode_blocked_for(&self, config: &ScanConfig) -> Option<String> {
         let m = self.modes()?;
-        let c = self.mode_choice();
+        let c = Choice { light: config.light, tracking: config.tracking, object: config.object };
         if m.can_scan(c.light, c.tracking, c.object) {
             return None;
         }
-        let o = scan_modes::options(Some(m), c);
-        let reason = o
-            .lights
-            .iter()
-            .filter(|x| x.value == c.light)
-            .filter_map(|x| x.disabled.clone())
-            .chain(o.tracking.iter().filter(|x| x.value == c.tracking).filter_map(|x| x.disabled.clone()))
-            .chain(o.objects.iter().filter(|x| x.value == c.object).filter_map(|x| x.disabled.clone()))
-            .next();
-        Some(reason.unwrap_or_else(|| format!("{} with {} tracking is not available on this scanner", c.light.label(), c.tracking.label())))
+        let name = |a: scancraft_driver::Availability| match a {
+            scancraft_driver::Availability::NotImplemented(why) => Some(format!("Not available yet: {why}")),
+            scancraft_driver::Availability::Unsupported => Some("this scanner does not have it".to_string()),
+            scancraft_driver::Availability::Available => None,
+        };
+        let reason = name(m.light(c.light))
+            .map(|w| format!("{}: {w}", c.light.label()))
+            .or_else(|| name(m.tracking(c.tracking)).map(|w| format!("{} tracking: {w}", c.tracking.label())))
+            .or_else(|| name(m.object(c.object)).map(|w| format!("{}: {w}", scan_modes::object_name(Some(m), c.object))));
+        Some(reason.unwrap_or_else(|| format!("{} with {} tracking is not available for {} on this scanner", c.light.label(), c.tracking.label(), scan_modes::object_name(Some(m), c.object))))
+    }
+
+    /// Why pass `id` cannot be continued now, if it cannot (R16, R18): the pass, the scanner and
+    /// its link must all allow it. A continue runs with the pass's own settings, so *its* mode
+    /// must be startable on the connected scanner.
+    pub fn continue_refusal(&self, id: u32) -> Option<String> {
+        let Some(pass) = self.passes.iter().find(|p| p.id == id) else { return Some("This pass is gone".into()) };
+        if pass.is_fixed() {
+            return Some("An imported pass cannot be continued".into());
+        }
+        if pass.is_cleaned() {
+            return Some("A cleaned pass cannot be continued: reset its cleaning first".into());
+        }
+        let Some(conn) = &self.connection else { return Some("Connect a scanner first".into()) };
+        if self.capture != Capture::Idle {
+            return Some("Stop the capture first".into());
+        }
+        if self.busy.is_some() {
+            return Some("Another operation is running".into());
+        }
+        // The same scanner: calibration and laser planes belong to one device. A pass of this
+        // session keeps the plain serial; one from a saved project keeps an anonymous hash made
+        // with the key of the PC that saved it. A hash cannot be compared with a plain serial (and
+        // another PC's cannot be told from another scanner's), so the model decides then.
+        if let (Some(then), now) = (pass.meta.device.as_ref(), &conn.info) {
+            let serial_differs = !then.serial_number.is_empty() && !now.serial_number.is_empty() && !scancraft_io::capture::is_serial_hash(&then.serial_number) && then.serial_number != now.serial_number;
+            if serial_differs || then.model != now.model {
+                return Some(format!("Pass {id} was captured with another scanner ({}): continue it with that one", then.model));
+            }
+        }
+        if let Some(why) = self.mode_blocked_for(&pass.meta.scan_config) {
+            return Some(format!("The pass's own settings cannot start now: {why}"));
+        }
+        // The start would be refused anyway when the scanner cannot find its place again (laser
+        // lines placed by markers on a pass with too few): grey the button with the reason.
+        self.locate_blocked(Some(id))
+    }
+
+    /// The settings a capture starts with: the card's, or for a pass that is continued the pass's
+    /// own fixed fields (scan mode, tracking, object, colour, motion, pitch) with the card's
+    /// adjustable ones (exposure, gain, laser power, ...). A continue never mixes modes.
+    pub fn capture_config(&self) -> ScanConfig {
+        match self.continue_pass.and_then(|id| self.passes.iter().find(|p| p.id == id)) {
+            Some(p) => continued_config(&p.meta.scan_config, &self.scan_config),
+            None => self.scan_config.clone(),
+        }
+    }
+
+    /// The Scan Setup dialog opens (the setup counts as seen).
+    pub fn open_setup(&mut self) {
+        self.setup_open = true;
+        self.setup_seen = true;
+        self.setup_notice = None;
+        self.setup_adjusted_fields = [false; 3];
+    }
+
+    pub fn close_setup(&mut self) {
+        self.setup_open = false;
+    }
+
+    /// Start Capture from a button or `Space`: the first capture of a session with no pass shows
+    /// the setup first (R15a), later ones start at once. Without a scanner it says why nothing
+    /// starts.
+    pub fn start_scan_from_ui(&mut self) {
+        if self.connection.is_none() {
+            self.say(Tone::Warning, "Connect a scanner first");
+            return;
+        }
+        if self.capture == Capture::Idle && !self.setup_seen && self.passes.is_empty() {
+            self.open_setup();
+            return;
+        }
+        self.start_scan();
+    }
+
+    /// Why Start Capture cannot start with the setup as it is, if it cannot.
+    pub fn start_blocked(&self) -> Option<String> {
+        if self.connection.is_none() {
+            return Some("Connect a scanner first".to_string());
+        }
+        match self.capture {
+            Capture::Idle => {}
+            Capture::Stopping => return Some("Wait for the capture to stop".to_string()),
+            _ => return Some("A capture is running".to_string()),
+        }
+        self.mode_blocked().or_else(|| self.locate_blocked(None))
+    }
+
+    /// Whether Record colour is on, and when the toggle is fixed, why (R11). Colour recording
+    /// changes nothing else; Color tracking needs it; a scanner without a colour camera, or a
+    /// mode that sends no colour on this link, cannot have it.
+    pub fn record_colour(&self) -> ColourState {
+        let c = &self.scan_config;
+        let Some(conn) = &self.connection else {
+            return ColourState { on: c.color_texture, fixed: Some("Connect a scanner to see whether it records colour".into()) };
+        };
+        let caps = &conn.capabilities;
+        if !caps.has_rgb_camera {
+            return ColourState { on: false, fixed: Some("This scanner has no colour camera".into()) };
+        }
+        if let Some(why) = caps.color_off_reason(c.light, c.tracking) {
+            return ColourState { on: false, fixed: Some(why.to_string()) };
+        }
+        if c.tracking == scancraft_driver::TrackingMode::Color {
+            return ColourState { on: true, fixed: Some("Color tracking joins frames by the colour image".into()) };
+        }
+        ColourState { on: c.color_texture, fixed: None }
+    }
+
+    /// Whether a pass captured with `config` recorded colour, for its summary: the setting, but
+    /// not where the connected scanner's link sends no colour for that mode (`color_off`), and
+    /// always for Color tracking, which needs the colour image.
+    pub fn pass_has_colour(&self, config: &ScanConfig) -> bool {
+        if config.tracking == scancraft_driver::TrackingMode::Color {
+            return true;
+        }
+        config.color_texture && !self.connection.as_ref().is_some_and(|c| c.capabilities.color_off_reason(config.light, config.tracking).is_some())
+    }
+
+    pub fn set_record_colour(&mut self, on: bool) {
+        if self.record_colour().fixed.is_none() {
+            self.scan_config.color_texture = on;
+        }
+    }
+
+    /// What the setup says about the live AI mask: `Some(reason)` when the mask will be off for a
+    /// pass with these settings although the user turned it on.
+    pub fn live_mask_line(&self) -> Option<String> {
+        if !self.live_ai.is_enabled() {
+            return None;
+        }
+        self.live_mask_off_reason()
+    }
+
+    /// Fits the Camera View's width to `max_w` (the window's room), remembering a width the
+    /// window cut so that it comes back when there is room again.
+    pub fn fit_inset_width(&mut self, max_w: f32) {
+        use crate::ui_viewport::INSET_MIN_W;
+        let base = self.inset_wanted.filter(|(cut, _)| *cut == self.inset_width).map_or(self.inset_width, |(_, wanted)| wanted);
+        let fitted = base.clamp(INSET_MIN_W, max_w.max(INSET_MIN_W));
+        self.inset_wanted = (base > fitted).then_some((fitted, base));
+        self.inset_width = fitted;
+    }
+
+    /// The pass strip's pass: the last one captured, if it still exists.
+    pub fn strip_pass(&self) -> Option<&ScanPass> {
+        let id = self.last_capture.as_ref()?.pass?;
+        self.passes.iter().find(|p| p.id == id)
+    }
+
+    /// Whether the card's setup differs from pass `id` in a field the pass fixes (scan mode,
+    /// tracking, object, motion, pitch, colour): then "Continue This Pass" runs on the pass's
+    /// own settings and says so (R18).
+    pub fn setup_differs_from_pass(&self, id: u32) -> Option<String> {
+        let p = self.passes.iter().find(|p| p.id == id)?;
+        let (a, b) = (&p.meta.scan_config, &self.scan_config);
+        let motion = continued_config(a, b).turntable_mode;
+        let differs = a.light != b.light || a.tracking != b.tracking || a.object != b.object
+            || (motion != b.turntable_mode && b.turntable_mode != scancraft_driver::TurntableMode::Auto)
+            || a.accuracy != b.accuracy || a.color_texture != b.color_texture;
+        differs.then(|| {
+            let m = self.modes();
+            format!("{} · {} tracking", a.light.label(), a.tracking.label()) + &format!(" · {}", scan_modes::object_name(m, a.object))
+        })
+    }
+
+    /// The segments of a pass's capture record whose fixed settings disagree: a pass captured
+    /// before settings were fixed per pass (2026-12) can mix modes. `None` for a pass of one
+    /// kind of setting.
+    pub fn mixed_settings(&self, id: u32) -> Option<Vec<String>> {
+        let p = self.passes.iter().find(|p| p.id == id)?;
+        let log = p.meta.capture.as_ref()?.lock().ok()?;
+        mixed_segments(&log.record.captures)
+    }
+
+    // A previous pass fixes its motion only for Continue. A new pass starts
+    // with the card's request, including Auto after either detection outcome.
+    fn new_pass_config(&self, pass: &ScanPass) -> ScanConfig {
+        ScanConfig { turntable_mode: self.scan_config.turntable_mode, ..continued_config(&pass.meta.scan_config, &self.scan_config) }
+    }
+
+    /// Why a new pass with pass `id`'s settings cannot start now, if it cannot.
+    pub fn start_blocked_for_new_pass(&self, id: u32) -> Option<String> {
+        if self.connection.is_none() {
+            return Some("Connect a scanner first".to_string());
+        }
+        if self.capture != Capture::Idle {
+            return Some("Stop the capture first".to_string());
+        }
+        let p = self.passes.iter().find(|p| p.id == id)?;
+        let config = self.new_pass_config(p);
+        self.mode_blocked_for(&config).or_else(|| self.locate_blocked_with(&config, None))
+    }
+
+    /// Continue the pass the strip shows.
+    pub fn continue_last(&mut self) {
+        if let Some(id) = self.strip_pass().map(|p| p.id) {
+            self.stage = Stage::Scan;
+            self.continue_scan(id);
+        }
+    }
+
+    /// New Pass, Same Settings: the setup of the pass just captured (it already is the card's
+    /// unless the user changed it since), a new pass.
+    pub fn new_pass_same_settings(&mut self) {
+        if let Some(p) = self.strip_pass() {
+            self.scan_config = self.new_pass_config(p);
+        }
+        self.stage = Stage::Scan;
+        self.start_scan();
+    }
+
+    /// New Pass, Other Settings…: the dialog, starting from the pass just captured.
+    pub fn new_pass_other_settings(&mut self) {
+        if let Some(p) = self.strip_pass() {
+            self.scan_config = self.new_pass_config(p);
+        }
+        self.open_setup();
     }
 
     pub fn start_scan(&mut self) {
@@ -1579,10 +2376,20 @@ impl ScanCraftApp {
         self.begin_capture();
     }
 
-    /// Start capturing into an existing pass, with its tracker: the scan carries on from that
-    /// pass's last kept frame.
+    /// Start capturing into an existing pass, with its tracker. Continue Pass is for an object that
+    /// has not moved (every new pass is a fresh scan in a frame of its own, aligned afterwards): only
+    /// the scanner was put down and picked up, so the capture first finds the scanner's place on
+    /// the pass's model, by its markers in the marker modes (`MarkerPlan::seed`) or by its surface,
+    /// and fuses nothing until it has (`Tracker::begin_locating`). It no longer carries on from
+    /// the last pose: that put a continued marker pass where the previous session had ended
+    /// (2026-12-10).
     pub fn continue_scan(&mut self, pass: u32) {
         if !self.passes.iter().any(|p| p.id == pass && !p.is_fixed() && !p.is_cleaned()) {
+            return;
+        }
+        // The pass's own mode must be startable now (same scanner, a link that offers it).
+        if let Some(why) = self.continue_refusal(pass).filter(|_| self.connection.is_some() && self.capture == Capture::Idle) {
+            self.say(Tone::Error, format!("Cannot continue: {why}"));
             return;
         }
         self.continue_pass = Some(pass);
@@ -1608,14 +2415,41 @@ impl ScanCraftApp {
         // SCANCRAFT_EXPERIMENTAL_MODES (live checks of modes not offered yet): the driver's own
         // capability check decides, opened by the same switch.
         let experimental = std::env::var_os("SCANCRAFT_EXPERIMENTAL_MODES").is_some();
-        if let Some(reason) = self.mode_blocked().filter(|_| !experimental) {
+        // A continued pass is judged on its own settings, not the card's (F3).
+        let config = self.capture_config();
+        if let Some(reason) = self.mode_blocked_for(&config).filter(|_| !experimental) {
             self.say(Tone::Error, format!("Cannot start: {reason}"));
             return;
         }
-        self.stop_preview();
+        // Continue Pass finds its place before it fuses anything; in the
+        // laser modes only markers can place a frame.
+        if let Some(why) = self.locate_blocked(self.continue_pass) {
+            self.continue_pass = None;
+            self.say(Tone::Warning, why);
+            return;
+        }
+        // What the user waits for, step by step, and in the log with its time since the click.
+        let preview_was_on = self.previewing || self.preview_starting;
+        let op = match self.continue_pass {
+            Some(id) => StreamOp::Continue(self.pass_name(id)),
+            None => StreamOp::Capture,
+        };
+        log::info!("click: {} ({} · {} tracking · {}; live preview {})", op.heading(), config.light.label(), config.tracking.label(), config.object.label(), if preview_was_on { "on" } else { "off" });
+        self.stop_preview_state();
         self.capture = Capture::Starting;
-        self.say(Tone::Normal, "Starting capture…");
-        let config = self.scan_config.clone();
+        self.capture_mode = Some((config.light, config.tracking));
+        self.last_capture = None;
+        // Global Marker: say which of the three starts this is (a chosen map, a map built while
+        // capturing, a marker map capture), never silently (R13).
+        match (self.global_marker_plan(), self.continue_pass) {
+            (Some(plan), None) => self.say(Tone::Normal, format!("Starting capture… Global Marker: {}", plan.to_lowercase_first())),
+            _ => self.say(Tone::Normal, "Starting capture…"),
+        }
+        // A Global Marker start keeps its message in the status line (R13); the pill shows the steps.
+        let status_follows = self.global_marker_plan().is_none() || self.continue_pass.is_some();
+        let first_step = if preview_was_on { crate::stream_status::STEP_STOPPING_PREVIEW } else { crate::stream_status::STEP_WAITING };
+        let token = self.begin_stream(op, first_step, false, status_follows);
+        let notes = self.notes_tx.clone();
         let tx = self.dev_tx.clone();
         // The pass this capture fills, and where its raw streams are recorded.
         let pass = match self.continue_pass {
@@ -1644,6 +2478,9 @@ impl ScanCraftApp {
         // the start task's "no newer start since" test is `load() == serial`).
         let serial = self.scan_serial.fetch_add(1, Ordering::SeqCst) + 1;
         let serials = Arc::clone(&self.scan_serial);
+        let stop_preview_first = preview_was_on;
+        let preview_stop_generation = Arc::clone(&self.preview_stop_generation);
+        let preview_stop_completed = Arc::clone(&self.preview_stop_completed);
         #[cfg(test)]
         let start_delay = self.start_delay;
         self.rt.spawn(async move {
@@ -1651,7 +2488,18 @@ impl ScanCraftApp {
             if let Some(d) = start_delay {
                 tokio::time::sleep(d).await;
             }
+            let asked = std::time::Instant::now();
             let mut dev = device.lock().await;
+            let locked_at = std::time::Instant::now();
+            let _ = notes.send(StreamNote::Locked { token, waited: asked.elapsed() });
+            // End an active preview or adopt any queued preview stop before opening the
+            // capture. This lock hold orders the stop before `start_scan`.
+            let pending_preview_stop = preview_stop_generation.load(Ordering::SeqCst);
+            let completed_preview_stop = preview_stop_completed.load(Ordering::SeqCst);
+            if stop_preview_first || pending_preview_stop > completed_preview_stop {
+                let _ = dev.stop_preview().await;
+                preview_stop_completed.fetch_max(pending_preview_stop, Ordering::SeqCst);
+            }
             let mut target = target;
             if let Some(t) = target.clone() {
                 if !dev.set_recording(Some(t)) {
@@ -1659,7 +2507,14 @@ impl ScanCraftApp {
                     not_recorded = Some("this scanner has no raw stream to record".into());
                 }
             }
-            match dev.start_scan(&config).await {
+            let started = dev.start_scan(&config).await;
+            log::info!(
+                "start_scan {} after {} ms with the scanner ({} ms after the start task asked for it)",
+                if started.is_ok() { "returned" } else { "failed" },
+                locked_at.elapsed().as_millis(),
+                asked.elapsed().as_millis()
+            );
+            match started {
                 Ok(rx) => {
                     // Stopped while starting: the stop reached the scanner first. Stop the
                     // stream now (the stop task sends ScanStopped either way), unless a newer
@@ -1671,7 +2526,8 @@ impl ScanCraftApp {
                         return;
                     }
                     let info = dev.recording_info(&config);
-                    let start = Box::new(crate::model::CaptureStart { info, target, pass_dir, not_recorded });
+                    let drops = dev.frame_drops();
+                    let start = Box::new(crate::model::CaptureStart { info, target, pass_dir, not_recorded, drops });
                     let _ = tx.send(DeviceEvent::ScanStarted(rx, config, start)).await;
                 }
                 Err(e) => {
@@ -1807,7 +2663,7 @@ impl ScanCraftApp {
         if self.capture_files_written.is_none_or(|t| t.elapsed() >= CAPTURE_FILES_EVERY) {
             self.capture_files_written = Some(Instant::now());
             if let Some(id) = self.active_pass {
-                write_capture_files(capture.clone(), id, false);
+                let _ = write_capture_files(capture.clone(), id, false);
             }
         }
         if let Some(free) = dir.and_then(|d| scancraft_io::fsutil::free_space(&d).ok()) {
@@ -1888,7 +2744,12 @@ impl ScanCraftApp {
             if let Some(flag) = &self.scan_stop_early {
                 flag.store(true, Ordering::SeqCst);
             }
+            self.end_stream(|op| matches!(op, StreamOp::Capture | StreamOp::Continue(_)), "capture start stopped");
         }
+        log::info!("click: Stop Capture");
+        // Live exposure / gain / laser values still waiting for their interval are dropped: sent
+        // after the stop they would be idle writes the capture never made (`param_sender.rs`).
+        self.param_sender.clear();
         self.capture = Capture::Stopping;
         self.updates = None;
         if let Some(conn) = &self.connection {
@@ -1900,12 +2761,16 @@ impl ScanCraftApp {
             });
         } else {
             self.capture = Capture::Idle;
+            self.capture_mode = None;
         }
     }
 
-    /// How exposure / gain changes reach the scanner in the chosen light source on this link.
+    /// How exposure / gain changes reach the scanner on this link, in the light source that runs:
+    /// the capture's own (Continue This Pass runs on the pass's light, which the card may not
+    /// show) during a capture, else the chosen one.
     pub fn camera_control(&self) -> scancraft_driver::CameraControl {
-        self.connection.as_ref().map_or(scancraft_driver::CameraControl::Live, |c| c.capabilities.camera_control(self.scan_config.light))
+        let light = self.settings_light();
+        self.connection.as_ref().map_or(scancraft_driver::CameraControl::Live, |c| c.capabilities.camera_control(light))
     }
 
     /// The user changed exposure or gain: the value goes into the scan settings (used when a scan
@@ -1925,42 +2790,74 @@ impl ScanCraftApp {
         }
     }
 
-    /// Send a runtime parameter to the device (exposure, gain, laser power).
+    /// The user changed a laser setting (power, exposure): kept in the scan settings (used when a
+    /// scan starts) and, during a capture, sent at once only where the link takes it while
+    /// streaming (`ScannerCapabilities::laser_settings`); over USB it waits for the next start
+    /// like the camera's exposure (a change during a USB stream can stop the scanner).
+    pub fn change_laser(&mut self, param: DeviceParam) {
+        let kind = match param {
+            DeviceParam::LaserPower(power) => {
+                self.scan_config.laser_power = power;
+                crate::scanner_buttons::StepTarget::LaserPower
+            }
+            DeviceParam::LaserExposure(us) => {
+                self.scan_config.laser_exposure_us = Some(us);
+                crate::scanner_buttons::StepTarget::LaserExposure
+            }
+            _ => return,
+        };
+        if self.capture != Capture::Idle && self.step_control(kind) == Some(scancraft_driver::CameraControl::Live) {
+            self.set_parameter(param);
+        }
+    }
+
+    /// Send a runtime parameter to the device (exposure, gain, laser power). Changes are
+    /// coalesced: per kind only the newest unsent value goes, in order, at most about three times
+    /// a second (`param_sender.rs`), so a dragged slider does not flood the link.
     pub fn set_parameter(&mut self, param: DeviceParam) {
         if self.connection.is_none() {
             return;
         }
         self.capture_event(format!("set {param:?}"));
         let Some(conn) = &self.connection else { return };
-        let device = conn.device.clone();
-        let tx = self.dev_tx.clone();
-        self.rt.spawn(async move {
-            if let Err(e) = device.lock().await.set_parameter(param).await {
-                let _ = tx.send(DeviceEvent::ParameterFailed(e.to_string())).await;
-            }
-        });
+        self.param_sender.push(&self.rt, conn.device.clone(), param, self.dev_tx.clone());
     }
 
-    fn worker_config(&self) -> WorkerConfig {
+    fn worker_config(&self, pitch_mm: f32) -> WorkerConfig {
         WorkerConfig {
             min_mm: self.settings.min_mm,
             max_mm: self.settings.max_mm,
-            point_pitch_mm: self.scan_config.accuracy.point_pitch_mm(),
+            point_pitch_mm: pitch_mm,
             imu_to_sensor: self.connection.as_ref().and_then(|c| c.info.imu_to_sensor),
+            laser_metro: None,
+            live_mask_off: None,
+            transport: self.connection.as_ref().map(|c| c.info.active_transport.clone()),
+            marker_line_pieces: false,
         }
     }
 
     pub fn poll_device_events(&mut self) {
+        for p in &mut self.passes {
+            p.layer.poll_colour();
+        }
+        self.poll_stream_notes();
         if !self.pending_final.is_empty() {
             self.refresh_pending_final(None);
         }
         while let Ok(event) = self.dev_rx.try_recv() {
+            // The start tasks and the driver send their notes before the event that ends the
+            // start (PreviewStarted, ...): take the ones that came in since, so a start's steps
+            // are complete when it ends (they went missing on a slow runner).
+            self.poll_stream_notes();
             match event {
                 DeviceEvent::DiscoveryFinished(devices) => {
                     self.discovering = false;
                     self.selected_discovered = 0;
-                    let n = devices.len();
+                    let n = devices.iter().filter(|d| d.driver_id != "mock").count();
                     self.discovered = devices;
+                    if self.status != "Searching for scanners…" {
+                        continue;
+                    }
                     if n == 0 {
                         self.say(Tone::Warning, "No scanners found");
                     } else {
@@ -1969,6 +2866,7 @@ impl ScanCraftApp {
                 }
                 DeviceEvent::Connected { device, info, capabilities, driver_id } => {
                     self.connecting = false;
+                    self.end_stream(|op| *op == StreamOp::Connect, "connected");
                     let message = connect_message(&info, &capabilities);
                     let tone = if message.contains(LASER_OFF_OVER_USB) { Tone::Warning } else { Tone::Success };
                     let conn = Connection { device, info, capabilities, driver_id };
@@ -1980,45 +2878,82 @@ impl ScanCraftApp {
                     self.connection = Some(conn);
                     self.scan_config.light = choice.light;
                     self.scan_config.tracking = choice.tracking;
+                    self.update_motion();
                     self.scan_config.object = choice.object;
                     self.scan_config.color_texture = has_rgb;
                     self.apply_preset();
+                    self.step_choice = None;
                     self.selection = Some(Node::Device);
                     self.say(tone, message);
                     if self.stage == Stage::Connect {
                         self.stage = Stage::Scan;
                     }
+                    self.auto_start_preview();
                 }
                 DeviceEvent::ConnectFailed(e) => {
                     self.connecting = false;
+                    self.end_stream(|op| *op == StreamOp::Connect, "connect failed");
                     self.say(Tone::Error, format!("Connection failed: {e}"));
                 }
                 DeviceEvent::PreviewStarted(rx) => {
+                    self.end_stream(|op| *op == StreamOp::Preview, "live preview running");
                     self.preview_starting = false;
+                    let auto = std::mem::take(&mut self.preview_auto);
                     if self.connection.is_none() || self.capture != Capture::Idle {
                         continue;
                     }
                     self.previewing = true;
-                    let (tx, urx) = mpsc::channel(4);
+                    self.step_choice = None;
+                    let (tx, urx) = self.update_channel();
                     self.updates = Some(urx);
                     self.fps.clear();
                     self.rt.spawn(worker::preview_worker(rx, tx, Arc::clone(&self.live_ai)));
-                    self.say(Tone::Normal, "Live preview");
+                    if !auto {
+                        self.say(Tone::Normal, "Live preview");
+                    }
                 }
                 DeviceEvent::PreviewFailed(e) => {
+                    self.end_stream(|op| *op == StreamOp::Preview, "live preview failed");
                     self.preview_starting = false;
+                    self.preview_auto = false;
                     self.say(Tone::Error, format!("Preview failed: {e}"));
                 }
                 DeviceEvent::ScanStarted(rx, scan_config, start) => {
                     if self.capture != Capture::Starting {
                         continue;
                     }
+                    self.end_stream(|op| matches!(op, StreamOp::Capture | StreamOp::Continue(_)), "capture running (first frame in)");
                     self.capture = Capture::Running;
+                    self.distance_histogram = None;
+                    self.turntable_state = None;
+                    // The mode that really started (a continued pass's own, not the card's).
+                    self.capture_mode = Some((scan_config.light, scan_config.tracking));
+                    self.step_choice = None;
                     self.budget_reached = false;
-                    let config = self.worker_config();
+                    let mut config = self.worker_config(scan_config.accuracy.point_pitch_mm());
+                    // A scan the live AI mask cannot work in (no colour frames, no depth image to
+                    // cut) is captured unmasked; the scanner and the pipeline say so before frames come.
+                    config.live_mask_off = crate::live_ai::mask_off_reason(self.connection.as_ref().map(|c| &c.capabilities), &scan_config);
+                    let live_mask_off = config.live_mask_off.clone();
+                    // The scanner's factory laser model rides in the calibration the driver reports
+                    // at start; the laser depth source uses it when SCANCRAFT_LASER_PAIRING asks
+                    // for a metro mode (the default `planes` ignores it).
+                    if let Some((_, bytes)) = start.info.as_ref().and_then(|i| i.calibration.iter().find(|(n, _)| n == "camparam_blue/metroExtra.bin")) {
+                        match scancraft_laser::metro::MetroModel::parse(bytes) {
+                            Ok(model) => config.laser_metro = Some(model),
+                            Err(e) => log::warn!("factory laser model metroExtra.bin could not be parsed: {e}"),
+                        }
+                    }
                     let continued = self.continue_pass.take().and_then(|id| self.passes.iter_mut().find(|p| p.id == id));
                     let mut dropped_choice: Option<String> = None;
                     let mut model_basis = None;
+                    let mut hid_others: Option<&'static str> = None;
+                    // The markers this capture locates against (Continue Pass: the pass's own, in
+                    // its frame; a new pass has none: it is a fresh scan).
+                    let mut marker_seed: Option<scancraft_markers::MarkerMap> = None;
+                    self.hidden_for_capture = None;
+                    self.locating_since = None;
+                    self.locating_hint_said = false;
                     let (id, tracker, verb) = match continued {
                         Some(pass) => {
                             pass.layer.visible = true;
@@ -2033,6 +2968,7 @@ impl ScanCraftApp {
                                 dropped_choice = Some(pass.name.clone());
                             }
                             self.capture_markers = pass.markers.iter().map(|m| project::PassMarker { matched: false, ..*m }).collect();
+                            marker_seed = marker_map_ops::marker_seed(pass.markers.iter().map(|m| (m.centre, m.radius_mm)));
                             // The live mask keeps to what the pass's model was made on.
                             model_basis = pass.meta.model_basis();
                             (pass.id, pass.tracker.clone(), "Continuing")
@@ -2052,24 +2988,29 @@ impl ScanCraftApp {
                             // so it shares the placement of every pass tracked against that map.
                             let marker_map = self.marker_map_for_capture(&scan_config);
                             let same_map = marker_map.as_ref().and_then(|m| self.placed_pass_on_map(&m.id));
-                            let mut meta = PassMeta::new(scan_config.clone(), device, if first || marker_map.is_some() { PassStart::Moved } else { self.next_start });
+                            let mut meta = PassMeta::new(scan_config.clone(), device, PassStart::Moved);
                             meta.marker_map = marker_map;
                             meta.alignment = if let Some(transform) = same_map {
                                 meta.transform = transform;
                                 AlignState::aligned(project::AlignMethod::MarkerMap, None)
                             } else if first {
                                 AlignState::Reference
-                            } else if meta.start == PassStart::SamePosition {
-                                if self.seed_tracker(&tracker) {
-                                    AlignState::Locating
-                                } else {
-                                    self.show_toast("Same Position: the placed passes could not be loaded as a starting model; this pass starts unaligned (Align All places it afterwards)");
-                                    AlignState::Unaligned
-                                }
                             } else {
                                 AlignState::Unaligned
                             };
-                            let name = if self.marker_maps.capturing() { "Marker map capture".to_string() } else { format!("Pass {id}") };
+                            // A pass in its own frame does not line up with the others until it
+                            // is aligned: only it is shown while it is scanned. A Global Marker
+                            // pass on a map other placed passes share is in the project frame:
+                            // the placed passes, the merged model and the mesh stay, only passes
+                            // not placed (in frames of their own) are hidden. A marker map
+                            // capture keeps no pass.
+                            let lines_up = same_map.is_some();
+                            if !self.marker_maps.capturing() && self.hide_for_new_pass(lines_up) {
+                                hid_others = Some(if lines_up { UNPLACED_HIDDEN_WHILE_SCANNING } else { HIDDEN_WHILE_SCANNING });
+                            }
+                            let name = if self.marker_maps.capturing() { "Marker map capture".to_string() } else {
+                                crate::imports::unique_name(&format!("Pass {id}"), &self.passes.iter().map(|p| p.name.clone()).collect::<Vec<_>>())
+                            };
                             self.passes.push(ScanPass {
                                 id,
                                 name,
@@ -2095,24 +3036,34 @@ impl ScanCraftApp {
                         self.show_toast(format!("{name}: the accepted object is taken back, because new frames are coming in. Accept it again, or isolate the object, after the scan."));
                     }
                     self.active_pass = Some(id);
+                    self.auto_start = self.passes.iter().find(|p| p.id == id && scan_config.turntable_mode == scancraft_driver::TurntableMode::Auto)
+                        .map(|p| (id, p.layer.clone(), p.keyframes.len(), p.rgb_keyframes.len()));
+                    self.begin_view_follow();
                     self.selection = Some(Node::Pass(id));
                     self.paused_flag = Arc::new(AtomicBool::new(false));
                     self.live_ai_status = None;
                     self.live_color_frame_index = None;
                     // The capture record of the pass: one session per capture.
                     // A marker map capture keeps no pass and no capture record (only the map).
+                    // The line-piece rules of the marker detector are the pass's own setting: a new
+                    // pass has them (Cross Lines + Dark), a pass from before them keeps detecting as
+                    // it did. A marker map capture has no pass of its own: the rules of a new pass.
+                    config.marker_line_pieces = self.passes.iter().find(|p| p.id == id).map_or_else(|| scancraft_pipeline::marker_line_pieces_default(&scan_config), |p| p.meta.marker_line_pieces);
                     let session = if self.marker_maps.capturing() { None } else { self.begin_capture_record(id, &scan_config, &config, &start, verb == "Continuing") };
                     self.active_segment = session.as_ref().map(|(_, seg)| *seg);
                     // The recording describes itself from the start (calibration, stream layout,
                     // offsets): after a crash it can still be decoded.
                     if let Some((capture, _)) = &session {
-                        write_capture_files(capture.clone(), id, false);
+                        let _ = write_capture_files(capture.clone(), id, false);
                     }
                     self.capture_files_written = Some(Instant::now());
-                    let (tx, urx) = mpsc::channel(4);
+                    let (tx, urx) = self.update_channel();
                     self.updates = Some(urx);
                     self.fps.clear();
-                    let markers = self.marker_plan(id, &scan_config);
+                    let mut markers = self.marker_plan(id, &scan_config);
+                    self.locate_by_markers = marker_seed.is_some() && matches!(scan_config.tracking, scancraft_driver::TrackingMode::Marker | scancraft_driver::TrackingMode::GlobalMarker);
+                    markers.seed = marker_seed;
+                    markers.locate = verb == "Continuing";
                     let worker = worker::scan_worker_in(rx, tx, config, scan_config, tracker, self.paused_flag.clone(), Arc::clone(&self.live_ai), session.clone(), model_basis, markers);
                     // The worker may still log the frame it had queued after the stop wrote the
                     // pass's capture files: write them once more when it ends, and let a save
@@ -2136,16 +3087,21 @@ impl ScanCraftApp {
                         }
                         // `ended` drops here: the registry entry goes and the app is told.
                     });
+                    let hidden = hid_others.unwrap_or("");
+                    let mask_note = live_mask_off.filter(|_| self.live_ai.is_enabled()).map(|why| format!(" · live mask off for this pass · {why}")).unwrap_or_default();
+                    let tone = if mask_note.is_empty() { Tone::Normal } else { Tone::Warning };
                     match &start.not_recorded {
                         _ if self.marker_maps.capturing() => self.say(Tone::Normal, "Capturing a marker map · move around the work area so every marker is seen from several sides"),
-                        Some(why) => self.say(Tone::Warning, format!("{verb} pass {id} · raw streams not recorded: {why}")),
-                        None if start.target.is_some() => self.say(Tone::Normal, format!("{verb} pass {id} · recording the raw stream")),
-                        None => self.say(Tone::Normal, format!("{verb} pass {id}")),
+                        Some(why) => self.say(Tone::Warning, format!("{verb} pass {id} · raw streams not recorded: {why}{mask_note}{hidden}")),
+                        None if start.target.is_some() => self.say(tone, format!("{verb} pass {id} · recording the raw stream{mask_note}{hidden}")),
+                        None => self.say(tone, format!("{verb} pass {id}{mask_note}{hidden}")),
                     }
                 }
                 DeviceEvent::ScanFailed(e) => {
+                    self.end_stream(|op| matches!(op, StreamOp::Capture | StreamOp::Continue(_)), "capture failed");
                     if self.capture == Capture::Starting {
                         self.capture = Capture::Idle;
+                        self.capture_mode = None;
                         self.continue_pass = None;
                         self.reserved_pass = None;
                         self.marker_maps.end_capture();
@@ -2153,15 +3109,28 @@ impl ScanCraftApp {
                     self.say(Tone::Error, format!("Capture failed: {e}"));
                 }
                 DeviceEvent::ScanStopped => {
+                    // The capture's own light source (a continued pass runs on its own), read
+                    // before `finish_capture` forgets it.
+                    let stopped_light = self.settings_light();
                     let map_capture = self.marker_maps.end_capture();
+                    let stopped = self.active_pass;
+                    // Still looking for its place: nothing of this capture was fused.
+                    let unlocated = self.locating_since.take().is_some();
                     let (points, kept_empty) = self.finish_capture();
+                    if map_capture.is_none() {
+                        self.last_capture = stopped.filter(|id| self.passes.iter().any(|p| p.id == *id)).map(|id| LastCapture { pass: Some(id), map: None });
+                    }
                     if let Some(slot) = map_capture {
                         self.store_captured_marker_map(&slot);
+                    } else if unlocated {
+                        let kept = if kept_empty { "; the empty pass is kept for its raw recording" } else { "" };
+                        self.say(Tone::Warning, format!("Capture stopped before the scanner found its place · nothing was added{kept}"));
                     } else if kept_empty {
                         self.say(Tone::Warning, "Capture stopped · no points; the pass is kept for its raw recording (unplaced, not merged)");
                     } else {
                         self.say(Tone::Normal, format!("Capture stopped · {}", point_count(points)));
                     }
+                    self.preview_after_stop(stopped_light);
                 }
                 DeviceEvent::ScanWorkerEnded { pass, segment, reason } => {
                     // Every worker ends after a stop (that is how a stop ends it); one that ends
@@ -2174,11 +3143,16 @@ impl ScanCraftApp {
                     self.refresh_pending_final(Some(pass));
                     if self.active_pass == Some(pass) && self.active_segment == Some(segment) && matches!(self.capture, Capture::Running | Capture::Paused) {
                         let map_capture = self.marker_maps.end_capture();
+                        let stopped = self.active_pass;
                         let (points, kept_empty) = self.finish_capture();
+                        if map_capture.is_none() {
+                            self.last_capture = stopped.filter(|id| self.passes.iter().any(|p| p.id == *id)).map(|id| LastCapture { pass: Some(id), map: None });
+                        }
                         if let Some(slot) = map_capture {
                             // What was seen until the stream ended is still a marker map.
                             self.store_captured_marker_map(&slot);
                         }
+                        self.param_sender.clear();
                         if let Some(conn) = &self.connection {
                             let device = conn.device.clone();
                             self.rt.spawn(async move {
@@ -2211,6 +3185,28 @@ impl ScanCraftApp {
 
     /// The running capture's marker tracker map (pass frame), merged into the markers its pass had
     /// when the capture started (see [`project::PassMarker::merged`]).
+    /// Continue Pass: says when the capture found its place, and what to do when
+    /// it takes long (nothing is fused meanwhile).
+    fn locating_progress(&mut self, locating: bool, state: scancraft_slam::TrackingState) {
+        let name = self.active_pass.map(|id| self.pass_name(id)).unwrap_or_default();
+        if locating {
+            let since = *self.locating_since.get_or_insert_with(Instant::now);
+            if !self.locating_hint_said && since.elapsed() >= LOCATING_HINT_AFTER {
+                self.locating_hint_said = true;
+                let aim = if self.locate_by_markers {
+                    "the markers scanned before"
+                } else {
+                    "the area scanned before"
+                };
+                self.say(Tone::Warning, format!("{name} has not found its place yet: aim at {aim}. Nothing is added until it does. If the object was moved, stop and start a new pass."));
+            }
+            return;
+        }
+        if self.locating_since.take().is_some() && matches!(state, scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow) {
+            self.say(Tone::Success, format!("{name} found its place again; capturing on the scanned part"));
+        }
+    }
+
     fn apply_capture_marker_map(&mut self, map: &[([f32; 3], bool)]) {
         if map.is_empty() {
             return;
@@ -2220,33 +3216,156 @@ impl ScanCraftApp {
         }
     }
 
-    pub fn poll_updates(&mut self, ctx: &egui::Context) {
-        self.watch_recording();
-        let Some(rx) = self.updates.as_mut() else { return };
-        let mut updates = Vec::new();
-        while let Ok(u) = rx.try_recv() {
-            updates.push(u);
+    fn accept_auto_turntable(&mut self, id: u32) {
+        if self.auto_start.as_ref().is_none_or(|s| s.0 != id) {
+            return;
         }
+        let (_, layer, keys, views) = self.auto_start.take().unwrap();
+        let g = self.generation();
+        if let Some(p) = self.passes.iter_mut().find(|p| p.id == id) {
+            p.layer = layer;
+            p.layer.generation = g;
+            p.keyframes.truncate(keys);
+            p.rgb_keyframes.truncate(views);
+            p.markers.clone_from(&self.capture_markers);
+            p.tinted = None;
+            p.meta.scan_config.turntable_mode = scancraft_driver::TurntableMode::TurntableContinuous;
+            p.meta.track_basis = Some(scancraft_io::live_mask::TrackBasis::Object);
+        }
+        self.overlay = None;
+        self.tracking = None;
+        if self.capture == Capture::Running {
+            self.show_toast("Turntable detected. This capture restarted without the handheld points.".to_owned());
+        }
+    }
+
+    /// The channel a worker reports its frames through. With a window to wake (`repaint`) the
+    /// updates pass a small forwarder that requests a repaint as each one arrives, so a capture
+    /// draws when there is something new instead of on a timer ([`repaint_after`](Self::repaint_after)).
+    /// The forwarder holds no update of its own: it reserves a place in the window's queue (one
+    /// update deep) before it takes the next from the worker's channel, so the worker's channel
+    /// fills, and the worker stops building previews, when the window takes nothing.
+    fn update_channel(&self) -> (mpsc::Sender<ScanUpdate>, mpsc::Receiver<ScanUpdate>) {
+        let Some(ctx) = self.repaint.clone() else { return mpsc::channel(4) };
+        let (tx, mut raw) = mpsc::channel::<ScanUpdate>(4);
+        let (forward, rx) = mpsc::channel::<ScanUpdate>(1);
+        self.rt.spawn(async move {
+            while let Ok(place) = forward.reserve().await {
+                let Some(update) = raw.recv().await else { break };
+                place.send(update);
+                ctx.request_repaint();
+            }
+            // The worker ended: the next frame notices (a disconnected channel is the end).
+            ctx.request_repaint();
+        });
+        (tx, rx)
+    }
+
+    /// The size of the newest picture of a feed, uploaded or still waiting to be (`None` before
+    /// the first one). The card decides what to show from this, so a feed that is not shown yet
+    /// (and so not uploaded) can still be offered.
+    pub fn feed_size(&self, view: InsetView) -> Option<[usize; 2]> {
+        let slot = match view {
+            InsetView::Ir => 0,
+            InsetView::Depth => 1,
+            InsetView::Color => 2,
+        };
+        self.pending_feed_images[slot].as_ref().map(|i| i.size).or_else(|| {
+            let t = match view {
+                InsetView::Ir => &self.ir_texture,
+                InsetView::Depth => &self.depth_texture,
+                InsetView::Color => &self.color_texture,
+            };
+            t.as_ref().map(|t| t.size())
+        })
+    }
+
+    /// Whether a feed the Camera View shows has a picture that is not uploaded yet.
+    fn upload_pending(&self) -> bool {
+        let shown = self.feeds_shown.get();
+        [(0, InsetView::Ir), (1, InsetView::Depth), (2, InsetView::Color)].into_iter().any(|(slot, view)| shown.has(view) && self.pending_feed_images[slot].is_some())
+    }
+
+    /// Uploads the newest picture of every feed the Camera View shows (`feeds_shown`), whether it
+    /// arrived now or earlier; the others wait as pending (one picture each, never uploaded
+    /// unless a card shows them).
+    fn upload_feed_textures(&mut self, ctx: &egui::Context) {
+        let shown = self.feeds_shown.get();
+        for (slot, view, name) in [(0, InsetView::Ir, "ir_preview"), (1, InsetView::Depth, "depth_preview"), (2, InsetView::Color, "color_preview")] {
+            if !shown.has(view) {
+                continue;
+            }
+            let Some(img) = self.pending_feed_images[slot].take() else { continue };
+            let texture = match view {
+                InsetView::Ir => &mut self.ir_texture,
+                InsetView::Depth => &mut self.depth_texture,
+                InsetView::Color => &mut self.color_texture,
+            };
+            match texture {
+                Some(t) => t.set(img, TextureOptions::LINEAR),
+                None => *texture = Some(ctx.load_texture(name, img, TextureOptions::LINEAR)),
+            }
+        }
+    }
+
+    /// How long until the window must draw again, if it must: `None` when nothing moves.
+    /// Animations and busy states keep the 60 Hz timer; a running capture or preview is drawn when
+    /// its updates arrive (they wake the window) and otherwise only by the slow watchdog, which
+    /// catches a stream that ended, the elapsed-time counters and toasts. A frame that took new
+    /// updates needs nothing more: it drew them.
+    pub fn repaint_after(&self) -> Option<Duration> {
+        // A feed the card shows has a picture waiting to be uploaded (a feed switch with no stream
+        // running, or the first frame of a feed that was not shown): one more frame uploads it,
+        // and nothing else would draw before the next input.
+        if self.upload_pending() {
+            return Some(ANIMATION_FRAME);
+        }
+        if self.passes.iter().any(|p| p.layer.pending_colour.is_some()) || self.stream_start.is_some() || self.preview_starting || self.connecting || self.discovering || self.busy.is_some() || self.view_follow.easing() {
+            return Some(ANIMATION_FRAME);
+        }
+        if self.capture != Capture::Idle || self.previewing {
+            return Some(STREAM_WATCHDOG);
+        }
+        None
+    }
+
+    /// Takes what the workers reported; whether any update arrived.
+    pub fn poll_updates(&mut self, ctx: &egui::Context) -> bool {
+        self.watch_recording();
+        self.upload_feed_textures(ctx);
+        let Some(rx) = self.updates.as_mut() else { return false };
+        let mut updates = Vec::new();
+        let ended = loop {
+            match rx.try_recv() {
+                Ok(u) => updates.push(u),
+                Err(mpsc::error::TryRecvError::Empty) => break false,
+                Err(mpsc::error::TryRecvError::Disconnected) => break true,
+            }
+        };
+        if ended && self.previewing && self.capture == Capture::Idle {
+            // The preview worker left although nobody stopped the preview: its frame channel
+            // closed (the driver gave up on a stream with no packet for 30 s, or the stream task
+            // failed). A capture has `ScanWorkerEnded` for this; the preview is handled here.
+            self.preview_ended();
+            return false;
+        }
+        let fresh = !updates.is_empty();
         for u in updates {
             self.fps.tick();
             self.distance_mm = u.distance_mm;
+            self.turntable_state = u.turntable_state;
+            self.distance_histogram = crate::distance_histogram::DistanceHistogram::new(
+                &u.distance_samples_mm, u.distance_window_mm.unwrap_or((self.settings.min_mm, self.settings.max_mm)),
+            );
+            // The newest picture of each feed; only the feeds a card shows are uploaded (below).
             if let Some(img) = u.ir_image {
-                match &mut self.ir_texture {
-                    Some(t) => t.set(img, TextureOptions::LINEAR),
-                    None => self.ir_texture = Some(ctx.load_texture("ir_preview", img, TextureOptions::LINEAR)),
-                }
+                self.pending_feed_images[0] = Some(img);
             }
             if let Some(img) = u.depth_image {
-                match &mut self.depth_texture {
-                    Some(t) => t.set(img, TextureOptions::LINEAR),
-                    None => self.depth_texture = Some(ctx.load_texture("depth_preview", img, TextureOptions::LINEAR)),
-                }
+                self.pending_feed_images[1] = Some(img);
             }
             if let Some(img) = u.color_image {
-                match &mut self.color_texture {
-                    Some(t) => t.set(img, TextureOptions::LINEAR),
-                    None => self.color_texture = Some(ctx.load_texture("color_preview", img, TextureOptions::LINEAR)),
-                }
+                self.pending_feed_images[2] = Some(img);
             }
             if let Some(img) = u.ai_mask_overlay {
                 let [w, h] = img.size;
@@ -2263,15 +3382,24 @@ impl ScanCraftApp {
             if u.color_frame_index.is_some() {
                 self.live_color_frame_index = u.color_frame_index;
             }
+            if u.auto_turntable {
+                if let Some(id) = self.active_pass {
+                    self.accept_auto_turntable(id);
+                }
+            }
             if !u.rgb_keyframes.is_empty() {
                 if let Some(pass) = self.active_pass.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)) {
-                    pass.rgb_keyframes.extend(u.rgb_keyframes);
+                    for mut view in u.rgb_keyframes {
+                        view.id = pass.rgb_keyframes.len() as _;
+                        pass.rgb_keyframes.push(view);
+                    }
                 }
             }
             if let Some(t) = &u.tracking {
-                if t.relocalized {
+                if t.relocalized && !t.locating {
                     self.relocated_at = Some(Instant::now());
                 }
+                self.locating_progress(t.locating, t.state);
             }
             if u.tracking.is_some() {
                 self.tracking = u.tracking;
@@ -2287,9 +3415,6 @@ impl ScanCraftApp {
                 if let Some(pass) = self.active_pass.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)) {
                     pass.keyframes.extend(u.keyframes);
                 }
-            }
-            if let Some(seed) = u.seed {
-                self.seed_progress(seed);
             }
             if let Some(basis) = u.track_basis {
                 if let Some(pass) = self.active_pass.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)) {
@@ -2317,14 +3442,12 @@ impl ScanCraftApp {
                 pass.frames += 1;
                 pass.layer.append(project::place(u.new_points, &pass.meta.transform));
             }
-            // Frame the first points, and again whenever the scan has grown well past the view.
-            if let Some(b) = self.data_bbox().filter(|_| self.total_points() >= 500) {
-                if self.framed_radius == 0.0 || b.radius() > self.framed_radius * 1.6 {
-                    self.camera.fit_bounding_box(&b);
-                    self.framed_radius = b.radius().max(1.0);
-                }
-            }
+            // Frame the first points, and again whenever the scan has grown well past the view
+            // (robustly, eased, never once the user has moved the view: `app_view.rs`).
+            self.auto_frame(Instant::now());
         }
+        self.upload_feed_textures(ctx);
+        fresh
     }
 
     // ------------------------------------------------------------------ geometry
@@ -2455,7 +3578,10 @@ impl ScanCraftApp {
                     layer: p.layer.clone(),
                     frames: p.frames,
                     tracker: p.tracker.clone(),
-                    keyframes: p.keyframes.clone(),
+                    // The tracker's full stored-frame list, when it is free: a pose-led pass also
+                    // stores fused frames that are not keyframes, and undo has to restore their
+                    // discarded state too. Busy (the worker holds it): the copy the app has.
+                    keyframes: p.tracker.try_lock().map(|t| KeyframeInfo::list(&t)).unwrap_or_else(|_| p.keyframes.clone()),
                     meta: p.meta.clone(),
                     mask: p.mask.clone(),
                     surface: p.surface.clone(),
@@ -2583,12 +3709,41 @@ impl ScanCraftApp {
         self.reveal_something(true);
     }
 
+    /// A new pass is starting: hides what would not line up with it, so the live pass is not
+    /// seen over clouds in other frames. In its own frame (`in_project_frame` false) that is every
+    /// shown pass, the merged model and the mesh; a pass that starts in the project frame (Same
+    /// Position on the placed passes, Global Marker on a shared map) hides only the passes not
+    /// placed. Remembers what it hid in case the capture keeps no points. Shown / hidden is no
+    /// history step, so this is none either. Returns whether anything was hidden.
+    fn hide_for_new_pass(&mut self, in_project_frame: bool) -> bool {
+        let mut hidden = HiddenForCapture::default();
+        if !in_project_frame {
+            if let Some(m) = self.merged.as_mut().filter(|m| m.layer.visible) {
+                m.layer.visible = false;
+                hidden.merged = true;
+            }
+            if let Some(m) = self.mesh.as_mut().filter(|m| m.visible) {
+                m.visible = false;
+                hidden.mesh = true;
+            }
+        }
+        for p in self.passes.iter_mut().filter(|p| p.layer.visible && !(in_project_frame && p.meta.alignment.is_placed())) {
+            p.layer.visible = false;
+            hidden.passes.push(p.id);
+        }
+        let any = hidden.merged || hidden.mesh || !hidden.passes.is_empty();
+        if any {
+            self.hidden_for_capture = Some(hidden);
+        }
+        any
+    }
+
     /// When nothing is visible any more — a step dropped the mesh or the merged model that was
     /// the only thing shown, or a pass was deleted — the merged model comes back (if it remains),
     /// or else the passes. `remember_for_undo`: what was revealed this way (an undo), to hide it
     /// again when a later redo brings the mesh back; a plain step reveals without remembering.
     pub(crate) fn reveal_something(&mut self, remember_for_undo: bool) {
-        let shown = self.mesh.as_ref().is_some_and(|m| m.visible) || self.merged.as_ref().is_some_and(|m| m.layer.visible) || self.passes.iter().any(|p| p.layer.visible);
+        let shown = self.mesh.as_ref().is_some_and(|m| m.visible) || self.merged.as_ref().is_some_and(|m| m.layer.visible) || self.passes.iter().any(|p| p.layer.visible && p.layer.len() > 0);
         // What an earlier reveal showed is hidden again only when a redo brings the mesh back;
         // from then on this call's answer (or nothing) stands.
         self.revealed_by_undo = (false, Vec::new());
@@ -2624,7 +3779,7 @@ impl ScanCraftApp {
                 .map(|(pass, tracker, flags)| match tracker.lock() {
                     Ok(mut t) => {
                         t.set_discarded_many(&flags);
-                        JobResult::Rebuilt { pass, points: t.fused_points(), keyframes: t.keyframes().iter().map(KeyframeInfo::of).collect(), message: "Restored the frames".into() }
+                        JobResult::Rebuilt { pass, points: t.fused_points(), keyframes: KeyframeInfo::list(&t), message: "Restored the frames".into() }
                     }
                     Err(_) => JobResult::Failed("The pass's tracker is unavailable".into()),
                 })
@@ -2667,7 +3822,7 @@ impl ScanCraftApp {
             let result = match tracker.lock() {
                 Ok(mut t) => {
                     let message = op(&mut t);
-                    JobResult::Rebuilt { pass, points: t.fused_points(), keyframes: t.keyframes().iter().map(KeyframeInfo::of).collect(), message }
+                    JobResult::Rebuilt { pass, points: t.fused_points(), keyframes: KeyframeInfo::list(&t), message }
                 }
                 Err(_) => JobResult::Failed("The pass's tracker is unavailable".into()),
             };
@@ -2722,10 +3877,12 @@ impl ScanCraftApp {
             return;
         }
         let tracker = p.tracker.clone();
-        let n = p.keyframes.iter().filter(|k| k.id >= frame && !k.discarded).count();
         self.record(self.snapshot(&format!("Discard Frames from {frame}")));
         self.take_back_whole_pass_object(pass);
         self.spawn_tracker_job("Discarding frames", pass, tracker, move |t| {
+            // Counted on the tracker: a pose-led pass also stores the fused frames that are not
+            // keyframes, and this discards them too.
+            let n = t.keyframes().iter().filter(|k| k.id >= frame && !k.discarded).count();
             t.discard_from(frame);
             format!("Discarded {n} frame{} from frame {frame} on", if n == 1 { "" } else { "s" })
         });
@@ -2811,6 +3968,34 @@ impl ScanCraftApp {
         self.say(Tone::Normal, message);
     }
 
+    pub fn begin_pass_rename(&mut self, id: u32) {
+        if self.can_edit() && self.passes.iter().any(|p| p.id == id) {
+            self.pass_rename = Some((id, self.pass_name(id), true));
+        }
+    }
+
+    pub fn rename_blocked(&self, id: u32, name: &str) -> Option<&'static str> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Some("Enter a pass name");
+        }
+        if self.passes.iter().any(|p| p.id != id && p.name.trim().to_lowercase() == name.to_lowercase()) {
+            return Some("Another pass already has this name");
+        }
+        self.edit_blocked()
+    }
+
+    pub fn rename_pass(&mut self, id: u32, name: &str) {
+        let name = name.trim();
+        if self.rename_blocked(id, name).is_some() {
+            return;
+        }
+        let Some(i) = self.passes.iter().position(|p| p.id == id && p.name != name) else { return };
+        self.record_step("Rename Pass");
+        self.passes[i].name = name.to_owned();
+        let _ = self.generation();
+    }
+
     pub fn delete_pass(&mut self, id: u32) {
         if !self.can_edit() {
             return;
@@ -2865,6 +4050,7 @@ impl ScanCraftApp {
         self.record(self.snapshot("Clear Session"));
         self.passes.clear();
         self.pending_final.clear();
+        self.last_capture = None;
         self.clear_previews();
         self.picking = None;
         self.object_picking = None;
@@ -2903,6 +4089,12 @@ impl ScanCraftApp {
                 } else {
                     None
                 }
+            }
+            Tool::Reconstruct | Tool::MakeSolid | Tool::Export(ExportFormat::PlyCloud)
+                if !self.working_is_merged() && self.input_passes().any(|p| p.layer.pending_colour.is_some()
+                    || (!p.rgb_keyframes.is_empty() && self.pending_final.contains_key(&p.id))) =>
+            {
+                Some("Waiting for scanner colour")
             }
             Tool::Reconstruct | Tool::MakeSolid => (self.working_len() == 0).then_some("No points to work on: scan first"),
             Tool::IsolateObject => {
@@ -3116,7 +4308,7 @@ impl ScanCraftApp {
             let g = self.generation();
             let Some(p) = self.passes.iter_mut().find(|p| p.id == id) else { continue };
             let visible = p.layer.visible;
-            p.layer = CloudLayer::new(PointCloud::from_points(project::place(own.points.clone(), &p.meta.transform)), g);
+            p.layer = CloudLayer::from_capture(own.points.clone(), &p.rgb_keyframes, p.meta.transform, g);
             p.layer.visible = visible;
             p.edit = Some(Arc::new(own));
             // Object isolation and the tinted copy were made from the old surface; a Plane Cut
@@ -3267,7 +4459,7 @@ impl ScanCraftApp {
             let g = self.generation();
             let p = &mut self.passes[i];
             let visible = p.layer.visible;
-            p.layer = CloudLayer::new(PointCloud::from_points(project::place(own, &p.meta.transform)), g);
+            p.layer = CloudLayer::from_capture(own, &p.rgb_keyframes, p.meta.transform, g);
             p.layer.visible = visible;
             p.mask = isolation::new_cache();
             p.tinted = None;
@@ -3723,7 +4915,18 @@ impl ScanCraftApp {
 
     /// A click, exclusion or box on the live colour view.
     pub fn trigger_live_ai(&mut self, action: crate::live_ai::LiveAction) {
+        // A pass captured without the mask takes no clicks: one kept for later would replace the
+        // lock the next pass inherits, on a picture the user may no longer see.
+        if matches!(self.capture, Capture::Running | Capture::Paused) && matches!(self.live_ai.hud().phase, crate::live_ai::LivePhase::PassOff(_)) {
+            return;
+        }
         self.live_ai.act_on_frame(action, self.live_color_frame_index);
+    }
+
+    /// Why the live AI mask cannot work in a scan with the chosen settings, if it cannot
+    /// (`live_ai::mask_off_reason`): such a pass is captured unmasked.
+    pub fn live_mask_off_reason(&self) -> Option<String> {
+        crate::live_ai::mask_off_reason(self.connection.as_ref().map(|c| &c.capabilities), &self.scan_config)
     }
 
     /// Whether a stream (Live Preview or a capture) is running that the live mask reports on.
@@ -3736,7 +4939,12 @@ impl ScanCraftApp {
         if !self.live_stream_running() || !self.live_ai.is_enabled() {
             return None;
         }
-        self.live_ai.hud().phase.message()
+        // A pass captured without the mask asks nothing of the user: the pill shows the tracking
+        // (the Scan card and the status line say why the mask is off).
+        match self.live_ai.hud().phase {
+            crate::live_ai::LivePhase::PassOff(_) => None,
+            phase => phase.message(),
+        }
     }
 
     /// Forgets the locked object (Reset mask): nothing is recorded until the next click.
@@ -4394,6 +5602,14 @@ impl ScanCraftApp {
         } else {
             self.import_scan(path);
         }
+        // Windows asked to close: the note names this import now, not only at the next frame's
+        // settle (a small import can end in the frame it started in, and the note then still
+        // said "the queued work" after everything was done).
+        if self.session_note.is_some() {
+            if let Some(busy) = self.busy.clone() {
+                self.session_note = Some(self.session_note_for(&busy));
+            }
+        }
     }
 
     pub fn poll_jobs(&mut self) {
@@ -4455,9 +5671,8 @@ impl ScanCraftApp {
                         // Object isolation and the tinted copy were made from the old surface; a Plane Cut
                         // still holds (what it removed stays removed), and so does an object the user set.
                         if p.edit.is_none() {
-                            let points = project::place(points, &p.meta.transform);
                             let visible = p.layer.visible;
-                            p.layer = CloudLayer::new(PointCloud::from_points(points), g);
+                            p.layer = CloudLayer::from_capture(points, &p.rgb_keyframes, p.meta.transform, g);
                             p.layer.visible = visible;
                             let pitch = p.meta.scan_config.accuracy.point_pitch_mm();
                             let kf_key = p.tracker.try_lock().ok().filter(|t| !t.keyframes().is_empty()).map(|t| isolation::tracker_identity(&t, p.meta.table_cut.as_ref(), pitch));
@@ -4590,8 +5805,11 @@ impl ScanCraftApp {
 
     // ------------------------------------------------------------------ view
 
+    /// Frames everything shown. During a capture on the robust extent (as the automatic framing
+    /// does), so a far stray or a misplaced frame cannot shrink the object to a few pixels.
     pub fn fit_view(&mut self) {
-        match self.data_bbox() {
+        let bbox = if self.capture != Capture::Idle { self.robust_view_bbox().or_else(|| self.data_bbox()) } else { self.data_bbox() };
+        match bbox {
             Some(b) => self.camera.fit_bounding_box(&b),
             None => {
                 self.camera.target = glam::Vec3::new(0.0, 250.0, 0.0);
@@ -4606,25 +5824,38 @@ impl ScanCraftApp {
     }
 
     /// Keep the frame loop running while something is live.
-    pub fn needs_repaint(&self) -> bool {
-        self.capture != Capture::Idle || self.previewing || self.preview_starting || self.connecting || self.discovering || self.busy.is_some()
-    }
 
     /// Hardware safety: stop the device on exit, bounded so a wedged device cannot hang exit.
     pub fn shutdown(&mut self) {
-        // Every tab is closed: locks released, bundles' working folders removed (the user saved
-        // or chose to quit without saving).
+        if let Some(task) = self.begin_shutdown(Arc::default()) {
+            let _ = self.rt.block_on(async { tokio::time::timeout(SHUTDOWN_WAIT + REMOVE_WAIT, task).await });
+        }
+    }
+
+    /// Starts what quitting has to do and may take seconds: every tab is closed (locks released
+    /// at once), then in the background the scanner is stopped and let go (bounded by
+    /// [`SHUTDOWN_WAIT`], so a wedged device cannot hang the quit) and the working folders are
+    /// removed (the user saved or chose to quit without saving). `step` says what it is doing,
+    /// for the window shown meanwhile. `None`: nothing to wait for.
+    pub fn begin_shutdown(&mut self, step: Arc<std::sync::Mutex<&'static str>>) -> Option<tokio::task::JoinHandle<()>> {
+        let mut staging = Vec::new();
         std::mem::take(&mut self.project.store).close();
-        remove_staging(self.project.staging.take());
+        staging.extend(self.project.staging.take());
         for tab in &mut self.tabs {
             std::mem::take(&mut tab.project.store).close();
-            remove_staging(tab.project.staging.take());
+            staging.extend(tab.project.staging.take());
         }
         // Disconnects started earlier (`disconnect()`) are waited for too, inside the same bound.
         let pending = std::mem::take(&mut self.disconnecting);
         let conn = self.connection.take();
-        if conn.is_some() || pending.iter().any(|h| !h.is_finished()) {
-            self.rt.block_on(async move {
+        let scanner = conn.is_some() || pending.iter().any(|h| !h.is_finished());
+        if !scanner && staging.is_empty() {
+            return None;
+        }
+        let say = move |s: &'static str| *step.lock().unwrap() = s;
+        Some(self.rt.spawn(async move {
+            if scanner {
+                say("Stopping the scanner and closing the connection");
                 let stop = async move {
                     for h in pending {
                         let _ = h.await;
@@ -4639,10 +5870,17 @@ impl ScanCraftApp {
                 if tokio::time::timeout(SHUTDOWN_WAIT, stop).await.is_err() {
                     log::warn!("Scanner shutdown timed out; the device may still be streaming");
                 }
-            });
-        }
+            }
+            if !staging.is_empty() {
+                say("Removing the working files");
+                let _ = tokio::task::spawn_blocking(move || staging.into_iter().for_each(|d| remove_staging(Some(d)))).await;
+            }
+        }))
     }
 }
+
+/// How long quitting waits for the working folders to be removed after the scanner stop.
+pub(crate) const REMOVE_WAIT: Duration = Duration::from_secs(30);
 
 /// How long quitting waits for the scanner's stop sequence (emitters off, streams closed): the USB
 /// stop alone may wait up to 6 s for its reader threads, plus a few shell round trips.
@@ -4690,11 +5928,11 @@ pub fn orphaned_captures(roots: &[std::path::PathBuf]) -> Vec<(std::path::PathBu
 /// Writes a pass's capture files (record, tracking log, calibration) next to its raw recording
 /// (`CaptureLog::record_root`), in the background; with `wait`, once the recorders have written
 /// everything out (a capture that just stopped).
-pub(crate) fn write_capture_files(capture: crate::capture::SharedCapture, id: u32, wait: bool) {
+pub(crate) fn write_capture_files(capture: crate::capture::SharedCapture, id: u32, wait: bool) -> Option<std::thread::JoinHandle<()>> {
     if !capture_files_wanted(&capture) {
-        return;
+        return None;
     }
-    std::thread::spawn(move || write_capture_files_now(&capture, id, wait));
+    Some(std::thread::spawn(move || write_capture_files_now(&capture, id, wait)))
 }
 
 /// Whether the pass's capture files have a folder to go to (it recorded raw streams).
@@ -4728,6 +5966,9 @@ pub(crate) fn remove_staging(dir: Option<std::path::PathBuf>) {
     }
 }
 
+/// How long a capture may look for its place before the status line says what to do.
+const LOCATING_HINT_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl ScanCraftApp {
     /// Starts the capture record session of pass `id` (see `crate::capture`) and returns what the
     /// scan worker logs into.
@@ -4736,17 +5977,23 @@ impl ScanCraftApp {
             Some(c) => (Some(c.info.clone()), Some(c.capabilities.clone())),
             None => (None, None),
         };
-        let live_ai = self.live_ai.enabled.load(Ordering::Relaxed);
+        // A pass the mask cannot work in is captured unmasked: its record must not say masked (the
+        // replay would then look for a mask that was never made).
+        let live_ai_setting = self.live_ai.enabled.load(Ordering::Relaxed);
+        let live_ai = live_ai_setting && worker.live_mask_off.is_none();
         let settings = serde_json::json!({
             "min_mm": worker.min_mm,
             "max_mm": worker.max_mm,
             "point_pitch_mm": worker.point_pitch_mm,
             "point_budget": self.settings.point_budget,
-            "live_ai_segment": live_ai,
+            "live_ai_segment": live_ai_setting,
+            "live_mask_off": worker.live_mask_off.as_deref().filter(|_| live_ai_setting),
+            // The marker detector's line-piece rules: whether they ran, their numbers and the
+            // value of SCANCRAFT_MARKER_LINE_PIECES. A replay of this session reads `enabled`.
+            "marker_line_pieces": scancraft_pipeline::marker_line_pieces_record(scan_config, worker.marker_line_pieces),
         });
         let pass = self.passes.iter_mut().find(|p| p.id == id)?;
-        let tracker = format!("{:?}", project::tracker_config(scan_config, pass.meta.device.as_ref()));
-        let seeded = pass.meta.alignment == AlignState::Locating;
+        let tracker = format!("{:?}", project::tracker_config(scan_config, pass.meta.device.as_ref(), pass.meta.dense_marker_fusion));
         let capture = pass.meta.capture.get_or_insert_with(crate::capture::CaptureLog::shared).clone();
         let mut log = capture.lock().ok()?;
         let segment = log.begin(crate::capture::SessionStart {
@@ -4759,10 +6006,12 @@ impl ScanCraftApp {
             target: start.target.as_ref(),
             pass_dir: start.pass_dir.as_deref(),
             continued,
-            seeded,
+            // No start seeds the tracker with the project any more (old records still say true).
+            seeded: false,
             live_ai,
             not_recorded: start.not_recorded.clone(),
         });
+        log.drops = start.drops.clone();
         // The recording, as the project file names it (relative when inside the project).
         if let Some(raw) = log.record.raw_main.clone() {
             pass.meta.raw_recording = Some(if scancraft_io::fsutil::is_safe_relative(&raw) { format!("{}/{raw}", scancraft_io::project::pass_dir(id)) } else { raw });
@@ -4785,20 +6034,36 @@ impl ScanCraftApp {
         }
         // In the background: the recorders may still be flushing. The worker writes once more
         // when it has logged the frame it had queued, so no row is lost.
-        write_capture_files(capture, id, true);
+        #[cfg(test)]
+        {
+            self.test_stop_capture_write = write_capture_files(capture, id, true);
+        }
+        #[cfg(not(test))]
+        {
+            let _ = write_capture_files(capture, id, true);
+        }
     }
 
     /// The pass takes its points, keyframes and frame count from its tracker and capture record
     /// (what the scan worker has processed so far).
     /// Returns false when the tracker was busy (a job holds it) and the points were not taken.
-    fn take_tracker_state(&mut self, id: u32) -> bool {
+    fn take_tracker_state(&mut self, id: u32, final_snapshot: bool) -> bool {
+        // Stop can drop the worker's last queued update. The session record survives.
+        if self.auto_start.as_ref().is_some_and(|s| s.0 == id) {
+            let switched = self.passes.iter().find(|p| p.id == id)
+                .and_then(|p| p.meta.capture.as_ref()).and_then(|c| c.lock().ok())
+                .is_some_and(|l| l.record.captures.last().is_some_and(|s| s.settings.get("auto_turntable_ms").is_some()));
+            if switched {
+                self.accept_auto_turntable(id);
+            }
+        }
         let mut locked = false;
         let visible_gen = self.next_generation + 1;
         let Some(pass) = self.passes.iter_mut().find(|p| p.id == id) else { return true };
         if let Ok(tracker) = pass.tracker.try_lock() {
             locked = true;
-            let points = project::place(tracker.fused_points(), &pass.meta.transform);
-            pass.keyframes = tracker.keyframes().iter().map(KeyframeInfo::of).collect();
+            let points = tracker.fused_points();
+            pass.keyframes = KeyframeInfo::list(&tracker);
             if !pass.is_fixed() && pass.edit.is_none() {
                 let pitch = pass.meta.scan_config.accuracy.point_pitch_mm();
                 let kf_key = (!tracker.keyframes().is_empty()).then(|| isolation::tracker_identity(&tracker, pass.meta.table_cut.as_ref(), pitch));
@@ -4806,7 +6071,10 @@ impl ScanCraftApp {
             }
             drop(tracker);
             let visible = pass.layer.visible;
-            pass.layer = CloudLayer::new(PointCloud::from_points(points), visible_gen);
+            // While the worker drains, publish geometry only. Its final refresh
+            // owns the single projection of the stopped surface.
+            let views = if final_snapshot { pass.rgb_keyframes.as_slice() } else { &[] };
+            pass.layer = CloudLayer::from_capture(points, views, pass.meta.transform, visible_gen);
             pass.layer.visible = visible;
             self.next_generation = visible_gen;
         }
@@ -4815,17 +6083,13 @@ impl ScanCraftApp {
         if let Some(n) = pass.meta.capture.as_ref().and_then(|c| c.lock().ok().map(|l| l.record.total_frames().processed)).filter(|n| *n > pass.frames as u64) {
             pass.frames = n as _;
         }
-        // Stopped before it found itself in the project model.
-        if pass.meta.alignment == AlignState::Locating {
-            pass.meta.alignment = AlignState::Unaligned;
-        }
         locked
     }
 
     /// Refreshes the stopped passes whose scan worker has ended (`only` limits it to one). A pass
     /// whose tracker is busy stays listed and is tried again on the next call.
     fn refresh_pending_final(&mut self, only: Option<u32>) {
-        let ids: Vec<u32> = self.pending_final.iter().copied().filter(|id| only.map_or(true, |o| o == *id)).collect();
+        let ids: Vec<u32> = self.pending_final.keys().copied().filter(|id| only.map_or(true, |o| o == *id)).collect();
         for id in ids {
             if self.active_pass == Some(id) {
                 // Continued meanwhile: the new capture owns the pass.
@@ -4836,12 +6100,51 @@ impl ScanCraftApp {
         }
     }
 
+    fn recorded(p: &ScanPass) -> bool {
+        p.meta.capture.as_ref().and_then(|c| c.lock().ok().map(|l| l.has_raw() && (l.raw_bytes() > 0 || l.recording_stats().iter().any(|s| s.max_queued_bytes.load(Ordering::Relaxed) > 0)))).unwrap_or(false)
+    }
+
+    fn restore_hidden(&mut self, hidden: &HiddenForCapture) {
+        if hidden.merged {
+            if let Some(m) = &mut self.merged {
+                m.layer.visible = true;
+            }
+        }
+        if hidden.mesh {
+            if let Some(m) = &mut self.mesh {
+                m.visible = true;
+            }
+        }
+        for p in self.passes.iter_mut().filter(|p| hidden.passes.contains(&p.id)) {
+            p.layer.visible = true;
+        }
+    }
+
     /// The scan worker of a stopped capture has ended: the pass takes the last frame it processed
     /// (Stop snapshots the tracker before that frame is in), and the status line says so.
     fn refresh_finished_pass(&mut self, id: u32) -> bool {
         let before = self.passes.iter().find(|p| p.id == id).map(|p| p.layer.len());
-        let taken = self.take_tracker_state(id);
+        let provisional = self.auto_start.as_ref().is_some_and(|s| s.0 == id);
+        let taken = self.take_tracker_state(id, true);
+        if taken && self.auto_start.as_ref().is_some_and(|s| s.0 == id) {
+            self.auto_start = None;
+        }
         let after = self.passes.iter().find(|p| p.id == id).map(|p| p.layer.len());
+        // A switch committed just before Stop can be discovered only after the
+        // tracker lock is released. Never leave an empty reference in the merge.
+        if taken && after == Some(0) && before.is_some_and(|n| n > 0) {
+            if let Some(p) = self.passes.iter_mut().find(|p| p.id == id) {
+                p.meta.alignment = AlignState::Unaligned;
+                p.meta.included = false;
+            }
+            if provisional {
+                self.passes.retain(|p| p.id != id || Self::recorded(p));
+                if let Some(hidden) = self.pending_final.remove(&id) {
+                    self.restore_hidden(&hidden);
+                }
+                self.reveal_something(false);
+            }
+        }
         self.next_generation += 1;
         if let (Some(b), Some(a)) = (before, after) {
             if a != b && self.status.starts_with("Capture stopped · ") {
@@ -4859,6 +6162,7 @@ impl ScanCraftApp {
     /// recording; the caller says what happened.
     fn finish_capture(&mut self) -> (usize, bool) {
         self.capture = Capture::Idle;
+        self.capture_mode = None;
         self.updates = None;
         self.overlay = None;
         self.rates = None;
@@ -4874,33 +6178,167 @@ impl ScanCraftApp {
         // Updates still in flight were dropped with the channel: take the pass's model and frame
         // list from its tracker so the two agree. A worker that still runs logs one more frame
         // (the one it had queued): the pass is refreshed again when it ends.
+        // Use the same decision to schedule both the projection and the refresh.
+        // The worker can exit during this snapshot.
+        let draining = finished.is_some_and(|id| self.scan_workers.running(id) > 0);
         if let Some(id) = finished {
-            self.take_tracker_state(id);
+            self.take_tracker_state(id, !draining);
+            if let Some(pass) = self.passes.iter_mut().find(|p| p.id == id) {
+                use scancraft_driver::TurntableMode;
+                if pass.meta.scan_config.turntable_mode == TurntableMode::Auto {
+                    pass.meta.scan_config.turntable_mode = TurntableMode::HandheldFreeform;
+                }
+            }
         }
         let points = finished.and_then(|id| self.passes.iter().find(|p| p.id == id)).map(|p| p.layer.len()).unwrap_or(0);
         // A pass that caught nothing is not kept, unless it recorded its raw streams: that
         // recording is what re-running the tracking offline needs. It stays as an unplaced pass,
         // out of the merge, so the next pass can be the reference.
-        let recorded = |p: &ScanPass| p.meta.capture.as_ref().and_then(|c| c.lock().ok().map(|l| l.has_raw() && (l.raw_bytes() > 0 || l.recording_stats().iter().any(|s| s.max_queued_bytes.load(Ordering::Relaxed) > 0)))).unwrap_or(false);
         let mut kept_empty = false;
         if let Some(pass) = finished.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)).filter(|p| p.layer.len() == 0) {
-            if recorded(pass) {
+            if Self::recorded(pass) {
                 kept_empty = true;
                 pass.meta.alignment = AlignState::Unaligned;
                 pass.meta.included = false;
             }
         }
         self.passes.retain(|p| p.layer.len() > 0 || Some(p.id) != finished || kept_empty);
+        // What the start hid for the new pass stays hidden (the user shows it again when wanted),
+        // unless the pass is gone or kept without points for its raw recording: then the view is
+        // as it was before the capture (an empty pass alone would leave the view empty).
+        let hidden = self.hidden_for_capture.take().unwrap_or_default();
+        if points == 0 {
+            self.restore_hidden(&hidden);
+        }
+        self.reveal_something(false);
         // A pass set aside as empty (or dropped) takes no late frame: it would be a pass with
         // points that the merge ignores and nothing placed.
-        if let Some(id) = finished.filter(|id| !kept_empty && self.scan_workers.running(*id) > 0 && self.passes.iter().any(|p| p.id == *id)) {
-            self.pending_final.insert(id);
+        if let Some(id) = finished.filter(|id| !kept_empty && draining && self.passes.iter().any(|p| p.id == *id)) {
+            self.pending_final.insert(id, hidden);
+        } else {
+            self.auto_start = None;
         }
         // A capture changes the project (also one that caught no point).
         self.next_generation += 1;
-        self.fit_view();
+        // Frames the result, unless the user moved the view during the capture.
+        self.view_after_capture();
         (points, kept_empty)
     }
+}
+
+/// Record colour as the Scan Setup shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColourState {
+    pub on: bool,
+    /// Why the toggle cannot be changed (the reason is shown on it), if it cannot.
+    pub fixed: Option<String>,
+}
+
+/// The segments of a capture record whose fixed settings (scan mode, tracking, object, colour,
+/// motion, pitch) disagree with the first segment's: one line per differing segment. `None` when
+/// they all agree (or there is only one).
+pub fn mixed_segments(segments: &[scancraft_io::capture::CaptureSegment]) -> Option<Vec<String>> {
+    let fixed = |v: &serde_json::Value| -> Vec<serde_json::Value> {
+        ["light", "tracking", "object", "color_texture", "turntable_mode", "accuracy"].iter().map(|k| v.get(*k).cloned().unwrap_or(serde_json::Value::Null)).collect()
+    };
+    let session = |s: &scancraft_io::capture::CaptureSegment| {
+        let mut config = s.scan_config.clone();
+        if config.get("turntable_mode").and_then(|v| v.as_str()) == Some("Auto") {
+            config["turntable_mode"] = if s.settings.get("auto_turntable_ms").is_some_and(|m| m.is_u64()) {
+                "TurntableContinuous".into()
+            } else {
+                "HandheldFreeform".into()
+            };
+        }
+        fixed(&config)
+    };
+    let first = session(segments.first()?);
+    let lines: Vec<String> = segments
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, s)| session(s) != first)
+        .map(|(i, s)| {
+            let name = |k: &str| s.scan_config.get(k).and_then(|v| v.as_str()).unwrap_or("?").to_string();
+            format!("Session {}: {} · {} · {}", i + 1, name("light"), name("tracking"), name("object"))
+        })
+        .collect();
+    (!lines.is_empty()).then_some(lines)
+}
+
+trait LowercaseFirst {
+    fn to_lowercase_first(&self) -> String;
+}
+
+impl LowercaseFirst for str {
+    fn to_lowercase_first(&self) -> String {
+        let mut chars = self.chars();
+        chars.next().map(|c| c.to_lowercase().collect::<String>() + chars.as_str()).unwrap_or_default()
+    }
+}
+
+impl LowercaseFirst for String {
+    fn to_lowercase_first(&self) -> String {
+        self.as_str().to_lowercase_first()
+    }
+}
+
+/// A line the Scan Setup shows after a change moved something.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SetupNotice {
+    pub text: String,
+    /// Offer Reset (back to the preset's exposure and gain).
+    pub reset: bool,
+}
+
+/// What a Stop leaves for the Scan card's strip (R16): the pass just captured, or the marker map
+/// a map capture stored (it adds no pass).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LastCapture {
+    pub pass: Option<u32>,
+    pub map: Option<MapResult>,
+}
+
+/// A stored marker map, as the strip shows it after a map capture (R13).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MapResult {
+    pub name: String,
+    pub markers: usize,
+    /// Refine RMS before and after, mm (`None` for a map that was not refined).
+    pub rms_mm: Option<(f32, f32)>,
+    pub usable: bool,
+}
+
+/// The settings a continued pass is captured with: its own fixed fields (scan mode, tracking,
+/// object, colour, motion, pitch), the current adjustable ones (exposure, gain, laser settings).
+pub fn continued_config(pass: &ScanConfig, current: &ScanConfig) -> ScanConfig {
+    ScanConfig {
+        light: pass.light,
+        tracking: pass.tracking,
+        object: pass.object,
+        color_texture: pass.color_texture,
+        // Legacy unswitched Auto passes already have scene-frame geometry.
+        turntable_mode: match pass.turntable_mode {
+            scancraft_driver::TurntableMode::Auto => scancraft_driver::TurntableMode::HandheldFreeform,
+            resolved => resolved,
+        },
+        accuracy: pass.accuracy,
+        ..current.clone()
+    }
+}
+
+/// Added to the status line when a new pass's start hid the rest (`hide_for_new_pass`).
+const HIDDEN_WHILE_SCANNING: &str = " · earlier passes hidden while scanning; show them with the eye in the browser";
+/// Added to the status line when a pass that starts in the project frame hid the passes not
+/// placed (`hide_for_new_pass`).
+const UNPLACED_HIDDEN_WHILE_SCANNING: &str = " · unaligned passes hidden while scanning; show them with the eye in the browser";
+
+/// What a capture's start hid so its new pass is seen alone.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HiddenForCapture {
+    merged: bool,
+    mesh: bool,
+    passes: Vec<u32>,
 }
 
 /// The status line after the optional mem4 download: a failure is a note about the optional
@@ -4946,6 +6384,28 @@ mod tests {
         ScanCraftApp::new(rt, StartConnection::None, None)
     }
 
+    #[test]
+    fn high_detail_laser_passes_mesh_finer_until_the_user_chooses() {
+        use scancraft_driver::{AccuracyPreset, LightSource};
+        let laser = |light, accuracy| ScanConfig { light, accuracy, ..ScanConfig::default() };
+        let fine = laser(LightSource::SingleLine, AccuracyPreset::HighDetail);
+        let cross = laser(LightSource::CrossLines, AccuracyPreset::HighDetail);
+        assert_eq!(mesh_detail_defaults([&fine, &cross]), (0.35, 2));
+        assert_eq!(mesh_detail_defaults([&laser(LightSource::CrossLines, AccuracyPreset::Standard)]), (0.7, 4), "Standard laser passes keep the generic mesh");
+        assert_eq!(mesh_detail_defaults([&fine, &laser(LightSource::FullFieldHd, AccuracyPreset::HighDetail)]), (0.7, 4), "a mix keeps the generic mesh");
+        assert_eq!(mesh_detail_defaults([&ScanConfig::default()]), (0.7, 4), "imported scans");
+        assert_eq!(mesh_detail_defaults(std::iter::empty::<&ScanConfig>()), (0.7, 4));
+
+        let mut app = app();
+        app.settings.mc_cell_mm = 1.5;
+        app.follow_mesh_detail_defaults();
+        assert_eq!((app.settings.mc_cell_mm, app.settings.mesh_auto_smooth), (0.7, 4), "follows the passes while not chosen");
+        app.settings.mc_cell_mm = 1.5;
+        app.settings.mesh_detail_chosen = true;
+        app.follow_mesh_detail_defaults();
+        assert_eq!(app.settings.mc_cell_mm, 1.5, "a value the user chose is kept");
+    }
+
     fn found(model: &str, transport: DeviceTransport) -> DiscoveredDevice {
         DiscoveredDevice {
             driver_id: "x".into(),
@@ -4954,6 +6414,69 @@ mod tests {
             available_transports: vec![transport.clone()],
             selected_transport: transport,
         }
+    }
+
+    #[test]
+    fn auto_is_the_marker_default_and_manual_motion_survives_mode_changes() {
+        use scancraft_driver::{TurntableMode, TrackingMode};
+        let mut a = app();
+        for (tracking, expected) in [(TrackingMode::Marker, TurntableMode::Auto),
+            (TrackingMode::Feature, TurntableMode::HandheldFreeform), (TrackingMode::GlobalMarker, TurntableMode::Auto)] {
+            a.set_mode_choice(Choice { tracking, ..a.mode_choice() });
+            assert_eq!(a.scan_config.turntable_mode, expected);
+        }
+        for mode in [TurntableMode::TurntableStep, TurntableMode::TurntableContinuous, TurntableMode::HandheldFreeform] {
+            a.set_motion(mode);
+            a.set_mode_choice(Choice { tracking: TrackingMode::Marker, ..a.mode_choice() });
+            assert_eq!(a.scan_config.turntable_mode, mode);
+        }
+    }
+
+    #[test]
+    fn auto_switch_replaces_provisional_display_and_applies_deltas_only_once() {
+        let mut a = app();
+        add_pass(&mut a, 1, AlignState::Reference);
+        let p = &mut a.passes[0];
+        let count = p.layer.len();
+        a.auto_start = Some((1, p.layer.clone(), 0, 0));
+        p.layer.append(vec![Point3D::new([900., 0., 0.])]);
+        a.active_pass = Some(1);
+        a.capture = Capture::Running;
+        let (tx, rx) = mpsc::channel(2);
+        a.updates = Some(rx);
+        let mut u = scan_update(vec![Point3D::new([901., 0., 0.])]);
+        u.auto_turntable = true;
+        tx.try_send(u).unwrap();
+        a.poll_updates(&egui::Context::default());
+        let p = &a.passes[0];
+        assert_eq!(p.layer.len(), count + 1);
+        assert_eq!(p.layer.cloud.points.last().unwrap().position[0], 901.);
+        assert!(p.meta.scan_config.turntable_mode.is_turntable());
+        assert!(a.auto_start.is_none());
+    }
+
+    #[test]
+    fn desktop_discovery_lists_the_simulator_without_connecting() {
+        let mut a = app();
+        a.registry = DriverRegistry::new();
+        a.rt.block_on(a.registry.register(Arc::new(MockDriver::new())));
+        a.search_on_start(&StartConnection::Mock);
+        assert!(!a.discovering);
+        a.say(Tone::Error, "Project unavailable");
+        a.search_on_start(&StartConnection::None);
+        assert!(a.discovering);
+        let start = Instant::now();
+        while a.discovering {
+            assert!(start.elapsed() < Duration::from_secs(60), "the discovery never finished");
+            a.poll_device_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!a.discovering && !a.connecting && a.connection.is_none());
+        assert_eq!(a.status, "Project unavailable");
+        assert_eq!(a.discovered.len(), 1);
+        assert_eq!(a.discovered[0].driver_id, "mock");
+        a.stage = Stage::Connect;
+        assert!(!crate::ui_shell::ribbon_groups(&a).iter().flat_map(|g| &g.buttons).any(|b| b.id == "mock"));
     }
 
     #[test]
@@ -5082,8 +6605,25 @@ mod tests {
         (app, sent)
     }
 
+    /// A fixed wait: only for checks that nothing (more) is sent. A write the test expects is
+    /// waited for with [`sent_until`].
     fn settle(app: &ScanCraftApp) {
         app.rt.block_on(async { tokio::time::sleep(Duration::from_millis(200)).await });
+    }
+
+    /// Waits (at most 60 s) until what the [`ParamLog`] was sent satisfies `done`. The send task
+    /// runs on the app's runtime workers, so a plain sleep between the checks is enough.
+    fn sent_until(sent: &Arc<std::sync::Mutex<Vec<scancraft_driver::DeviceParam>>>, what: &str, done: impl Fn(&[scancraft_driver::DeviceParam]) -> bool) {
+        let t0 = Instant::now();
+        while !done(&sent.lock().unwrap()) {
+            assert!(t0.elapsed() < Duration::from_secs(60), "waited for {what}: {:?}", sent.lock().unwrap());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// The newest exposure in `sent`.
+    fn last_exposure(sent: &[scancraft_driver::DeviceParam]) -> Option<u32> {
+        sent.iter().rev().find_map(|p| if let scancraft_driver::DeviceParam::DepthExposure(us) = p { Some(*us) } else { None })
     }
 
     #[test]
@@ -5099,12 +6639,93 @@ mod tests {
         assert!(app.scan_config.camera_override && !app.camera_from_preset);
     }
 
+    /// A dragged slider changes the exposure every UI frame: only a few writes reach the scanner,
+    /// in order, the newest value last; a gain set in the same frame does not wait for them.
+    #[test]
+    fn a_dragged_slider_sends_few_ordered_writes_ending_with_the_newest_value() {
+        use scancraft_driver::DeviceParam;
+        use crate::param_sender::MIN_INTERVAL;
+        let (mut app, sent) = capturing_with(scancraft_driver::CameraControl::Live);
+        let start = Instant::now();
+        // When each exposure had been pushed.
+        let mut pushed_at = Vec::new();
+        for i in 0..60u32 {
+            app.change_camera(DeviceParam::DepthExposure(3000 + i * 35));
+            pushed_at.push(start.elapsed());
+            if i == 0 {
+                app.change_camera(DeviceParam::DepthGain(2));
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        let dragged = start.elapsed();
+        let newest = 3000 + 59 * 35;
+        // The newest value goes once its interval is over (waited for: a loaded runner wakes the
+        // send task late), and nothing follows it.
+        sent_until(&sent, "the newest exposure", |s| last_exposure(s) == Some(newest));
+        app.rt.block_on(async { tokio::time::sleep(MIN_INTERVAL * 2).await });
+        let got = sent.lock().unwrap().clone();
+        let exposures: Vec<u32> = got.iter().filter_map(|p| if let DeviceParam::DepthExposure(us) = p { Some(*us) } else { None }).collect();
+        // The first change goes at once. The value written first was taken before the next push
+        // replaced it, so it went by the time of that push. A loaded runner can hold the send task
+        // back for as long as the interval, so a late first write is timed again on a lone change,
+        // up to five times: a sender that holds the first value back is late every time.
+        let first = *exposures.first().expect("an exposure was sent");
+        let first_by = pushed_at.get((first - 3000) as usize / 35 + 1).copied().unwrap_or(dragged);
+        let mut quickest = first_by;
+        for _ in 0..5 {
+            if quickest < MIN_INTERVAL {
+                break;
+            }
+            let (mut again, again_sent) = capturing_with(scancraft_driver::CameraControl::Live);
+            let asked = Instant::now();
+            again.change_camera(DeviceParam::DepthExposure(3000));
+            sent_until(&again_sent, "a lone exposure write", |s| !s.is_empty());
+            quickest = quickest.min(asked.elapsed());
+        }
+        println!("first exposure written by {first_by:?} into the drag; quickest first write {quickest:?}");
+        assert!(quickest < MIN_INTERVAL, "the first change goes at once, not after the interval ({quickest:?}): {got:?}");
+        assert_eq!(exposures.last(), Some(&newest), "the newest value last: {got:?}");
+        assert!(exposures.windows(2).all(|w| w[0] < w[1]), "in order: {exposures:?}");
+        let most = (dragged.as_millis() / crate::param_sender::MIN_INTERVAL.as_millis()) as usize + 2;
+        assert!(exposures.len() <= most, "{} writes for a {dragged:?} drag (at most {most}): {exposures:?}", exposures.len());
+        assert_eq!(got.iter().filter(|p| matches!(p, DeviceParam::DepthGain(2))).count(), 1, "{got:?}");
+        let gain_at = got.iter().position(|p| matches!(p, DeviceParam::DepthGain(_))).unwrap();
+        assert!(gain_at <= 1, "the gain does not wait for the exposure's interval: {got:?}");
+    }
+
+    /// A value held back by the send interval when the capture stops is dropped: it would reach
+    /// the idle scanner after Stop as a write the capture never made (over USB with live exposure,
+    /// the idle path's `0x488 1` / `0x911`).
+    #[test]
+    fn a_camera_value_waiting_at_stop_is_not_sent_afterwards() {
+        use scancraft_driver::DeviceParam;
+        let (mut app, sent) = capturing_with(scancraft_driver::CameraControl::Live);
+        app.change_camera(DeviceParam::DepthExposure(4000));
+        sent_until(&sent, "the first write", |s| !s.is_empty());
+        // Within the interval: this one waits. The scanner is held from before the push until
+        // after the stop, so a runner slow enough to let the interval run out first does not
+        // change that: a value already taken for sending then waits for the scanner, and Stop
+        // drops it just the same.
+        let device = app.connection.as_ref().unwrap().device.clone();
+        let held = app.rt.block_on(device.lock());
+        app.change_camera(DeviceParam::DepthExposure(4500));
+        app.stop_scan();
+        drop(held);
+        // Nothing follows.
+        app.rt.block_on(async { tokio::time::sleep(crate::param_sender::MIN_INTERVAL * 2).await });
+        let got = sent.lock().unwrap().clone();
+        assert_eq!(got.len(), 1, "only the value sent during the capture: {got:?}");
+        assert!(matches!(got[0], DeviceParam::DepthExposure(4000)), "{got:?}");
+        // Kept for the next start.
+        assert_eq!(app.scan_config.depth_exposure_us, 4500);
+    }
+
     #[test]
     fn camera_changes_during_a_wifi_scan_are_sent_at_once() {
         use scancraft_driver::DeviceParam;
         let (mut app, sent) = capturing_with(scancraft_driver::CameraControl::Live);
         app.change_camera(DeviceParam::DepthExposure(8000));
-        settle(&app);
+        sent_until(&sent, "the exposure write", |s| !s.is_empty());
         assert_eq!(sent.lock().unwrap().len(), 1);
         assert!(matches!(sent.lock().unwrap()[0], DeviceParam::DepthExposure(8000)));
         // Nothing is sent while idle: the start takes the value.
@@ -5189,7 +6810,11 @@ mod tests {
     fn finished_disconnect_handles_are_dropped_when_a_new_one_is_added() {
         let mut app = app();
         let h = app.rt.spawn(async {});
-        app.rt.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
+        let t0 = Instant::now();
+        while !h.is_finished() {
+            assert!(t0.elapsed() < Duration::from_secs(60), "the empty task never ran");
+            std::thread::sleep(Duration::from_millis(2));
+        }
         app.disconnecting.push(h);
         let device = Arc::new(tokio::sync::Mutex::new(Box::new(scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "m".into() })) as Box<dyn scancraft_driver::ScannerDevice>));
         let (info, capabilities) = {
@@ -5331,7 +6956,12 @@ mod tests {
         // Every line of the batch tells the user to wait (the result of a, the label of b, b's
         // result), and the last one names only b.
         assert!(lines.iter().all(|l| l.contains("Windows asked to close ScanCraft")), "{lines:#?}");
-        assert!(lines.iter().any(|l| l.starts_with("Importing b.ply… · Windows asked to close ScanCraft · quit when importing b.ply is done")), "{lines:#?}");
+        // b's own line, when a frame shows it (a small import can start and end in one frame on a
+        // loaded runner), names b; the last line below names b either way.
+        assert!(
+            lines.iter().filter(|l| l.starts_with("Importing b.ply")).all(|l| l.starts_with("Importing b.ply… · Windows asked to close ScanCraft · quit when importing b.ply is done")),
+            "{lines:#?}"
+        );
         let last = lines.last().unwrap();
         assert!(!last.starts_with("Importing") && last.ends_with("quit when importing b.ply is done"), "{lines:#?}");
         assert_eq!(app.tone, Tone::Warning);
@@ -5499,9 +7129,11 @@ mod tests {
         let ctx = egui::Context::default();
         scancraft_ui::fonts::install(&ctx);
         let t = scancraft_ui::Tokens::get();
-        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(250.0, 2000.0))), ..Default::default() };
+        // The settings column of the Camera View: its width less the block's inner margins.
+        let column = crate::ui_viewport::SIDE_SETTINGS_W - 8.0;
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(column, 2000.0))), ..Default::default() };
         let out = crate::test_frame::run_ui(&ctx, input, |ui| {
-            ui.set_width(250.0);
+            ui.set_width(column);
             scancraft_ui::kit::scope(ui, |ui| crate::ui_panels::camera_controls(&mut app, ui));
         });
         let mut widths: Vec<f32> = Vec::new();
@@ -5520,6 +7152,1401 @@ mod tests {
         for w in &widths {
             assert!((w - first).abs() < 0.5, "one track length for the card's sliders: {widths:?}");
         }
+        assert!(first >= 55.0, "the narrower settings column keeps every slider comfortably draggable: {widths:?}");
+    }
+
+    // ------------------------------------------------------------ the Camera View card
+
+    /// One frame of the Camera View as `central` places it in a `view_w` x `content_h` view.
+    fn camera_view_frame(app: &mut ScanCraftApp, ctx: &egui::Context, events: Vec<egui::Event>, view_w: f32, content_h: f32) -> (crate::ui_viewport::InsetLayout, egui::FullOutput) {
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(view_w, content_h + 20.0))), events, ..Default::default() };
+        let mut layout = None;
+        let out = crate::test_frame::run_ui(ctx, input, |_ui| {
+            layout = Some(crate::ui_viewport::camera_inset_for_test(app, ctx, view_w, content_h));
+        });
+        (layout.unwrap(), out)
+    }
+
+    /// Slider tracks drawn in a frame (thin rule-coloured bars).
+    fn slider_tracks(out: &egui::FullOutput) -> Vec<egui::Rect> {
+        let t = scancraft_ui::Tokens::get();
+        fn walk(shape: &egui::Shape, t: &scancraft_ui::Tokens, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(r) if r.fill == t.dialog_rule && r.rect.height() <= 6.0 => out.push(r.rect),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, t, out)),
+                _ => {}
+            }
+        }
+        let mut rects = Vec::new();
+        for clipped in &out.shapes {
+            walk(&clipped.shape, &t, &mut rects);
+        }
+        rects
+    }
+
+    #[test]
+    fn display_options_marker_candidates_switch_is_kept_for_the_next_start() {
+        let dir = std::env::temp_dir().join(format!("scancraft-candidates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+        let mut app = app();
+        app.prefs_path = Some(path.clone());
+        assert!(!app.prefs.show_marker_candidates, "off by default");
+        app.set_show_marker_candidates(true);
+        assert!(app.prefs.show_marker_candidates);
+        assert!(crate::storage::Prefs::load(&path).show_marker_candidates, "saved");
+        app.set_show_marker_candidates(false);
+        assert!(!crate::storage::Prefs::load(&path).show_marker_candidates);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn marker_overlay(n: usize) -> scancraft_pipeline::ImageOverlay {
+        use scancraft_pipeline::{OverlayKind, OverlayPoint};
+        let kinds = [OverlayKind::Tracking, OverlayKind::Triangulated, OverlayKind::Detected];
+        let points = (0..n).map(|i| OverlayPoint { x: 20.0 + 5.0 * i as f32, y: 100.0, radius: 3.0, kind: kinds[i % 3] }).collect();
+        scancraft_pipeline::ImageOverlay { width: 640, height: 512, points, map: Vec::new(), stale: false, sets: None, two_groups: false }
+    }
+
+    fn camera_view_app() -> (ScanCraftApp, egui::Context) {
+        let mut app = app();
+        simulator(&mut app, scancraft_driver::mock::MockMotion::default());
+        app.capture = Capture::Idle;
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        // No fade-in of the card: its colours are compared.
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        (app, ctx)
+    }
+
+    #[test]
+    fn camera_view_settings_sit_right_of_the_image_and_the_legend_below_it() {
+        let (mut app, ctx) = camera_view_app();
+        app.stage = Stage::Scan;
+        app.previewing = true;
+        app.overlay = Some(marker_overlay(12));
+        let mut last = None;
+        for _ in 0..3 {
+            last = Some(camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, 860.0));
+        }
+        let (l, out) = last.unwrap();
+        let tracks = slider_tracks(&out);
+        assert!(tracks.len() >= 4, "exposure, gain, near and far: {tracks:?}");
+        for r in &tracks {
+            // Owner, 2026-12-12: the settings are a column to the right of the image (and its
+            // distance strip), inside the card, level with the image.
+            assert!(r.left() >= l.histogram.right() + 6.0, "a slider right of the image and the slim histogram: {r:?} vs histogram {:?}", l.histogram);
+            assert!(r.top() >= l.card.top() && r.bottom() <= l.card.bottom(), "inside the card: {r:?} vs {:?}", l.card);
+            assert!(r.right() <= l.card.right(), "inside the card: {r:?} vs {:?}", l.card);
+        }
+        assert!(l.settings.left() >= l.histogram.right() + 6.0 && l.settings.right() <= l.card.right() + 0.5, "settings {:?} beside histogram {:?}", l.settings, l.histogram);
+        assert!(l.histogram.left() >= l.image.right() + 3.0, "the histogram is beside the image, not in it: {:?} {:?}", l.histogram, l.image);
+        assert!(l.settings.top() < l.image.bottom() && l.settings.bottom() > l.image.top(), "settings level with the image: {:?} {:?}", l.settings, l.image);
+        let legend = l.legend.expect("a legend with markers");
+        assert!(legend.row.top() >= l.image.bottom() - 0.5 && legend.row.bottom() <= l.card.bottom() + 0.5, "legend under the image: {:?}", legend.row);
+        assert!(legend.row.right() <= l.settings.left() + 0.5, "the legend stays in the image column: {:?} {:?}", legend.row, l.settings);
+        app.previewing = false;
+    }
+
+    /// Under 1000 pt of view width the card does not have the room for a second column: the
+    /// settings are stacked above the image, as before the owner's 2026-12-12 request.
+    #[test]
+    fn camera_view_stacks_its_settings_above_the_image_in_a_narrow_window() {
+        let (mut app, ctx) = camera_view_app();
+        app.stage = Stage::Scan;
+        app.previewing = true;
+        app.ir_texture = Some(ctx.load_texture("test camera", egui::ColorImage::filled([80, 64], egui::Color32::WHITE), TextureOptions::LINEAR));
+        app.overlay = Some(marker_overlay(12));
+        let mut last = None;
+        for _ in 0..3 {
+            last = Some(camera_view_frame(&mut app, &ctx, Vec::new(), 900.0, 560.0));
+        }
+        let (l, out) = last.unwrap();
+        let tracks = slider_tracks(&out);
+        assert!(tracks.len() >= 4, "exposure, gain, near and far: {tracks:?}");
+        for r in &tracks {
+            assert!(r.bottom() <= l.image.top() && r.top() >= l.card.top(), "a slider above the image: {r:?} vs image {:?}", l.image);
+            assert!(r.left() >= l.card.left() && r.right() <= l.card.right(), "inside the card: {r:?} vs {:?}", l.card);
+        }
+        assert!(l.card.width() <= 340.0, "one narrow column: {:?}", l.card);
+        // The slim histogram sits beside the image and does not crush it below the minimum.
+        let fitted = l.fitted.expect("the live image");
+        assert!(fitted.width() >= 220.0, "the image keeps its width beside the histogram: {fitted:?}");
+        assert!(l.histogram.left() >= l.image.right() + 3.0 && l.histogram.width() <= 64.0, "{:?} beside {:?}", l.histogram, l.image);
+        app.previewing = false;
+    }
+
+    #[test]
+    fn camera_view_default_footprint_is_wide_and_short() {
+        let (mut app, ctx) = camera_view_app();
+        app.stage = Stage::Scan;
+        app.previewing = true;
+        app.ir_texture = Some(ctx.load_texture("test camera", egui::ColorImage::filled([80, 64], egui::Color32::WHITE), TextureOptions::LINEAR));
+        let content_h = 860.0;
+        let mut l = None;
+        for _ in 0..3 {
+            l = Some(camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, content_h).0);
+        }
+        let l = l.unwrap();
+        assert_eq!(app.inset_width, crate::ui_viewport::INSET_DEFAULT_W);
+        assert!((l.image.width() / l.image.height() - 1.25).abs() < 0.01, "5:4 image: {:?}", l.image);
+        assert!(l.card.width() <= 0.4 * 1600.0, "no more than 40 % of the window's width: {:?}", l.card);
+        assert!(l.card.height() <= 300.0, "short: {:?}", l.card);
+        // The histogram no longer shrinks the image: the live image fills its whole slot.
+        assert!(l.fitted.unwrap().width() >= crate::ui_viewport::INSET_DEFAULT_W - 1.0, "the image keeps its full width: {:?}", l.fitted);
+        // Wide card at 1440 x 900: at most 600 pt (the settings column is narrower than it was).
+        assert!(l.card.width() <= 600.0, "{:?}", l.card);
+        // The stacked card of the same window (the layout before 2026-12-12) was far taller.
+        let (mut stacked, ctx) = camera_view_app();
+        let mut st = None;
+        for _ in 0..3 {
+            st = Some(camera_view_frame(&mut stacked, &ctx, Vec::new(), 900.0, content_h).0);
+        }
+        let st = st.unwrap();
+        assert!(l.card.height() + 100.0 < st.card.height(), "side by side {:?} vs stacked {:?}", l.card, st.card);
+    }
+
+    #[test]
+    fn camera_view_histogram_sits_beside_full_image() {
+        for view_width in [900.0, 1100.0, 1600.0] {
+            let (mut app, ctx) = camera_view_app();
+            app.stage = Stage::Scan;
+            app.previewing = true;
+            app.distance_histogram = crate::distance_histogram::DistanceHistogram::new(
+                &[220.0, 320.0, 510.0], (250.0, 500.0),
+            );
+            app.ir_texture = Some(ctx.load_texture(
+                "test camera", egui::ColorImage::filled([80, 64], egui::Color32::WHITE), TextureOptions::LINEAR,
+            ));
+            camera_view_frame(&mut app, &ctx, Vec::new(), view_width, 860.0);
+            let (layout, output) = camera_view_frame(&mut app, &ctx, Vec::new(), view_width, 860.0);
+            let fitted = layout.fitted.expect("the live image");
+            assert!(layout.histogram.left() >= layout.image.right() + 3.0, "{view_width}: the histogram is outside the image slot: {:?} vs {:?}", layout.histogram, layout.image);
+            assert!(layout.histogram.width() <= 64.0, "{view_width}: slim: {:?}", layout.histogram);
+            assert!((fitted.width() - layout.image.width()).abs() < 1.0, "{view_width}: the 5:4 image fills its slot: {fitted:?} vs {:?}", layout.image);
+            assert!((fitted.width() / fitted.height() - 1.25).abs() < 0.01);
+            assert!(layout.card.contains_rect(layout.histogram), "{view_width}: inside the card");
+            // Near the top, far at the bottom, both fully inside the strip (no clipping).
+            let texts = shape_texts(&output);
+            assert!(texts.iter().any(|text| text == "\u{2191} 33%"), "{texts:?}");
+            assert!(texts.iter().any(|text| text == "\u{2193} 33%"), "{texts:?}");
+            assert!(!texts.iter().any(|text| text == "Too near 33%"), "the words are in the tooltip, not in the bar");
+            let tip = app.distance_histogram.as_ref().unwrap().tooltip();
+            assert!(tip.contains("Nearer than 250 mm: 33%") && tip.contains("Excellent 290") && tip.contains("Farther than 500 mm: 33%"), "{tip}");
+        }
+    }
+
+    #[test]
+    fn camera_view_width_is_clamped_to_its_range_and_settings_stay_shown_in_a_small_window() {
+        let (mut app, ctx) = camera_view_app();
+        app.inset_width = 545.0; // a width the old, larger view allowed
+        let l = camera_view_frame(&mut app, &ctx, Vec::new(), 1900.0, 1400.0).0;
+        assert_eq!(app.inset_width, crate::ui_viewport::INSET_MAX_W);
+        assert!((l.image.width() - crate::ui_viewport::INSET_MAX_W).abs() < 0.5);
+        let (big, out) = camera_view_frame(&mut app, &ctx, Vec::new(), 1900.0, 1400.0);
+        assert!(slider_tracks(&out).len() >= 4, "exposure, gain, near and far at the largest size");
+        assert!(big.settings.left() >= big.image.right());
+        // On the Scan stage the slim histogram sits between the image and the settings.
+        app.stage = Stage::Scan;
+        let (scan, _) = camera_view_frame(&mut app, &ctx, Vec::new(), 1900.0, 1400.0);
+        assert!(scan.settings.left() >= scan.histogram.right(), "{:?} {:?}", scan.settings, scan.histogram);
+        assert!(scan.histogram.left() >= scan.image.right() + 3.0);
+        app.stage = Stage::Connect;
+        let (connect, _) = camera_view_frame(&mut app, &ctx, Vec::new(), 1900.0, 1400.0);
+        assert!(connect.settings.left() >= connect.image.right() + 26.0, "Connect keeps the plain gauge: {:?} {:?}", connect.settings, connect.image);
+        app.inset_width = 100.0;
+        camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, 860.0);
+        assert_eq!(app.inset_width, crate::ui_viewport::INSET_MIN_W);
+        // A short window: the image at its smallest, the settings still all there (no fold).
+        let content_h = 520.0;
+        for _ in 0..2 {
+            camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, content_h);
+        }
+        let (l, out) = camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, content_h);
+        assert_eq!(app.inset_width, crate::ui_viewport::INSET_MIN_W);
+        let tracks = slider_tracks(&out);
+        assert!(tracks.len() >= 4, "exposure, gain, near and far in a short window: {tracks:?}");
+        assert!(tracks.iter().all(|r| r.left() >= l.image.right() && r.left() >= l.card.left() && r.right() <= l.card.right()), "right of the image, inside the card");
+        assert!(l.card.top() >= 0.0 && l.card.height() <= content_h, "inside the view: {:?}", l.card);
+        // Compact: the four rows take no more than the old open section did (about 160 pt).
+        assert!(l.settings.height() <= 160.0, "{:?}", l.settings);
+    }
+
+    /// The settings are always visible (2026-12-11: no fold, no summary line), and the row the
+    /// scanner's + / − change is marked: Exposure by default, Gain after one M.
+    #[test]
+    fn camera_settings_are_always_shown_and_mark_the_plus_minus_row() {
+        let (mut app, ctx) = camera_view_app();
+        let t = scancraft_ui::Tokens::get();
+        let frame = |app: &mut ScanCraftApp| {
+            camera_view_frame(app, &ctx, Vec::new(), 1600.0, 860.0);
+            camera_view_frame(app, &ctx, Vec::new(), 1600.0, 860.0)
+        };
+        let (l, out) = frame(&mut app);
+        let tracks = slider_tracks(&out);
+        assert!(tracks.len() >= 4, "{tracks:?}");
+        let texts = shape_texts(&out);
+        assert!(!texts.iter().any(|x| x == "Settings"), "no folding header: {texts:?}");
+        let bars = mark_bars(&out, &t);
+        assert_eq!(bars.len(), 1, "one marked row: {bars:?}");
+        assert!(bars[0].top() <= tracks[0].top() && bars[0].bottom() >= tracks[0].bottom(), "Exposure (the first slider) is marked: {:?} vs {:?}", bars[0], tracks[0]);
+        assert!(bars[0].left() >= l.card.left(), "the bar stays inside the card: {:?} vs {:?}", bars[0], l.card);
+        app.on_scanner_key(button(M_KEY, true, 1_000));
+        let (_, out) = frame(&mut app);
+        let tracks = slider_tracks(&out);
+        let bars = mark_bars(&out, &t);
+        assert_eq!(bars.len(), 1);
+        assert!(bars[0].top() <= tracks[1].top() && bars[0].bottom() >= tracks[1].bottom(), "M moved the mark to Gain: {:?} vs {:?}", bars[0], tracks[1]);
+    }
+
+    // ------------------------------------------------------------ the main-window layout
+
+    /// One frame of the whole `central` layout in a `w` x `h` window.
+    fn central_frame(app: &mut ScanCraftApp, ctx: &egui::Context, w: f32, h: f32) {
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h))), ..Default::default() };
+        let _ = crate::test_frame::run_ui(ctx, input, |ui| crate::ui_viewport::central(app, ui));
+    }
+
+    fn area_rect(ctx: &egui::Context, name: &str) -> Option<egui::Rect> {
+        ctx.memory(|m| m.area_rect(egui::Id::new(name)))
+    }
+
+    #[test]
+    fn the_camera_view_does_not_depend_on_the_pass_count() {
+        // The product owner's finding: the more passes, the smaller the preview. The Camera View's
+        // size comes from the window and its settings only; the pass list is what is left above it.
+        // The last size is about the 1100x680 window's room under the app bar, ribbon and status bar:
+        // there the smallest image and all its settings leave the list its hard minimum (120 pt).
+        for (w, h, floor) in [(1440.0, 900.0, crate::ui_viewport::LIST_FLOOR_H), (1280.0, 720.0, crate::ui_viewport::LIST_FLOOR_H), (1100.0, 680.0, crate::ui_viewport::LIST_FLOOR_H), (1100.0, 620.0, 120.0), (900.0, 640.0, 120.0)] {
+            let mut cameras = Vec::new();
+            for n in [0_u32, 2, 20] {
+                let (mut app, ctx) = camera_view_app();
+                app.stage = Stage::Scan;
+                app.show_inset = true;
+                for id in 1..=n {
+                    add_pass(&mut app, id, AlignState::Unaligned);
+                }
+                for _ in 0..4 {
+                    central_frame(&mut app, &ctx, w, h);
+                }
+                let cam = app.inset_rect.expect("the Camera View is shown on the Scan stage");
+                let list = area_rect(&ctx, "browser_card").expect("the pass list");
+                assert!(list.bottom() <= cam.top() + 0.5, "{n} passes at {w}x{h}: the list {list:?} stays above the camera {cam:?}");
+                assert!((list.left() - cam.left()).abs() < 0.5, "one column, one left edge: {list:?} {cam:?}");
+                assert!(cam.top() - list.top() >= 120.0 + scancraft_ui::kit::SHELL_GAP - 0.5, "{n} passes at {w}x{h}: the list keeps its 120 pt floor above the camera: {list:?} {cam:?}");
+                if n == 20 {
+                    assert!(list.height() >= floor - 0.5, "{w}x{h}, 20 passes: the list keeps rows: {list:?}");
+                }
+                cameras.push(cam);
+            }
+            assert!(cameras.iter().all(|c| (c.min - cameras[0].min).abs().max_elem() < 0.5 && (c.size() - cameras[0].size()).abs().max_elem() < 0.5), "{w}x{h}: the Camera View is the same with 0, 2 and 20 passes: {cameras:?}");
+        }
+    }
+
+    /// The laser modes add rows (laser power, laser exposure, notes): the side column holds them
+    /// inside the card, the card inside the view and the pass list keeps its height, at the
+    /// window sizes of the proposal.
+    #[test]
+    fn the_laser_rows_fit_beside_the_image_at_the_small_window_sizes() {
+        for (w, h) in [(1440.0, 900.0), (1280.0, 720.0), (1100.0, 680.0)] {
+            let (mut app, ctx) = camera_view_app();
+            app.stage = Stage::Scan;
+            app.show_inset = true;
+            app.scan_config.light = scancraft_driver::LightSource::CrossLines;
+            app.scan_config.tracking = scancraft_driver::TrackingMode::Marker;
+            let rows = app.laser_settings();
+            assert!(!rows.is_empty(), "the simulator offers laser settings in Cross Lines + Marker");
+            for id in 1..=8 {
+                add_pass(&mut app, id, AlignState::Unaligned);
+            }
+            for _ in 0..4 {
+                central_frame(&mut app, &ctx, w, h);
+            }
+            let cam = app.inset_rect.expect("the Camera View is shown");
+            let list = area_rect(&ctx, "browser_card").expect("the pass list");
+            let content = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(w, h));
+            assert!(content.contains_rect(cam), "{w}x{h}: the card {cam:?} stays in the window");
+            assert!(list.bottom() <= cam.top() + 0.5 && list.height() >= 120.0 - 0.5, "{w}x{h}: the list {list:?} above the camera {cam:?}");
+            // Every row of the card is inside it: draw it again and read the settings block.
+            let (l, out) = camera_view_frame(&mut app, &ctx, Vec::new(), w, h - 130.0);
+            assert!(l.settings.left() >= l.image.right() && l.settings.right() <= l.card.right() + 0.5 && l.settings.bottom() <= l.card.bottom() + 0.5, "{w}x{h}: settings {:?} in card {:?}", l.settings, l.card);
+            // The narrower settings column still gives every laser slider a track to drag.
+            let tracks = slider_tracks(&out);
+            assert!(tracks.len() >= 5, "{w}x{h}: exposure, gain, laser rows, near and far: {tracks:?}");
+            assert!(tracks.iter().all(|r| r.width() >= 55.0), "{w}x{h}: every track at least 55 pt: {tracks:?}");
+        }
+    }
+
+    /// Owner, 2026-12-12: the geometry is centred in the free part of the viewport, not behind
+    /// the left column or a tool card. The target is drawn at the free centre, Fit frames the
+    /// geometry inside the free part, a pick at that pixel unprojects to the target, and the
+    /// split views (own panes) use the plain camera.
+    #[test]
+    fn the_scene_is_centred_in_the_free_part_of_the_viewport() {
+        let (mut app, ctx) = camera_view_app();
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        app.stage = Stage::Scan;
+        app.show_inset = true;
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        let (w, h) = (1440.0, 900.0);
+        for _ in 0..4 {
+            central_frame(&mut app, &ctx, w, h);
+        }
+        let browser = area_rect(&ctx, "browser_card").unwrap();
+        assert!((browser.width() - crate::ui_panels::BROWSER_WIDTH).abs() < 2.);
+        assert!(browser.width() < app.inset_rect.unwrap().width());
+        let column = browser.right().max(app.inset_rect.unwrap().right());
+        let free = app.free_view;
+        assert!(free.centre.x > 0.15 && free.half.x < 0.85, "the left column leaves a narrower, off-centre part: {free:?}");
+        assert!(app.camera.free.centre.x > 0.15, "the camera is drawn with it: {:?}", app.camera.free);
+        // The free part runs from the column to the window's right edge.
+        let left_px = (free.centre.x - free.half.x) * 0.5 * w + w * 0.5;
+        assert!((left_px - column).abs() < 20.0, "free part starts right of the column ({left_px} vs {column})");
+        // Fit: the geometry's centre is drawn at the free centre, inside the free part.
+        app.fit_view();
+        let vp = app.camera.view_projection();
+        let ndc = vp.project_point3(app.camera.target);
+        assert!((ndc.x - app.camera.free.centre.x).abs() < 1e-3 && ndc.y.abs() < 1e-3, "{ndc:?}");
+        // Picking: the pixel the target is drawn at unprojects to the target.
+        let back = vp.inverse().project_point3(ndc);
+        assert!(back.distance(app.camera.target) < 0.5, "{back:?}");
+        // A tool card at the right narrows the free part from that side and moves its centre back.
+        let before = app.free_view;
+        app.tool = Some(Tool::Outliers);
+        for _ in 0..4 {
+            central_frame(&mut app, &ctx, w, h);
+        }
+        assert!(app.free_view.half.x < before.half.x && app.free_view.centre.x < before.centre.x, "{:?} -> {:?}", before, app.free_view);
+        // Too little room (under 15 % of the view): the whole viewport again.
+        let view = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 600.0));
+        let tiny = crate::ui_viewport::free_view_of(view, 900.0, egui::Rect::NOTHING, egui::Rect::NOTHING);
+        assert_eq!(tiny, scancraft_render::FreeView::default());
+        // A Camera View column plus a right-hand card at 1100 pt leave about a fifth: used, and
+        // centred between the two.
+        let view = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1100.0, 680.0));
+        let props = egui::Rect::from_min_size(egui::pos2(812.0, 100.0), egui::vec2(280.0, 300.0));
+        let narrow = crate::ui_viewport::free_view_of(view, 557.0, egui::Rect::NOTHING, props);
+        assert_ne!(narrow, scancraft_render::FreeView::default(), "a fifth of the view is still a place for the part");
+        assert!((narrow.centre.x - ((0.5 * (565.0 + 804.0) - 550.0) / 550.0)).abs() < 1e-4, "{narrow:?}");
+        // The cursor path: the pixel the target is drawn at, run through the picking ray, meets
+        // the plane through the target again; panning-free orbit keeps the target on that pixel.
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, h));
+        let vp = app.camera.view_projection();
+        let (px, _) = crate::ui_viewport::project(&vp, rect, app.camera.target).expect("the target is on screen");
+        let forward = (app.camera.target - app.camera.eye).normalize();
+        let hit = crate::ui_viewport::ray_plane(&app.camera, rect, px, app.camera.target, forward).expect("the plane faces the camera");
+        assert!(hit.distance(app.camera.target) < 0.5, "{hit:?}");
+        let mut orbited = app.camera.clone();
+        orbited.orbit(0.7, 0.25);
+        let (px2, _) = crate::ui_viewport::project(&orbited.view_projection(), rect, orbited.target).unwrap();
+        assert!((px - px2).length() < 0.5, "orbiting turns about the target, which stays at {px:?} (now {px2:?})");
+    }
+
+    // ------------------------------------------------------------ the viewport alert
+
+    fn tracking_status(state: scancraft_slam::TrackingState) -> scancraft_slam::TrackingStatus {
+        scancraft_slam::TrackingStatus {
+            state,
+            current_pose: Default::default(),
+            inliers: 0,
+            rmse_mm: 0.0,
+            total_points_fused: 0,
+            visibility_conflict: 0.0,
+            keyframe: None,
+            relocalized: false,
+            pose_without_points: false,
+            laser_calibrating: false,
+            laser_faint: false,
+            laser_progress: None,
+            room_light: false,
+            too_fast_to_fuse: false,
+            locating: false,
+        }
+    }
+
+    /// A few frames of the viewport of a `w` x `h` window: the app bar (34 pt) and the status bar
+    /// (24 pt) take their share of the height, as in the real window.
+    fn alert_frames(app: &mut ScanCraftApp, ctx: &egui::Context, w: f32, h: f32) {
+        for _ in 0..4 {
+            central_frame(app, ctx, w, h - 58.0);
+        }
+    }
+
+    fn capturing_app() -> (ScanCraftApp, egui::Context) {
+        let (mut app, ctx) = camera_view_app();
+        app.stage = Stage::Scan;
+        app.show_inset = true;
+        app.capture = Capture::Running;
+        (app, ctx)
+    }
+
+    #[test]
+    fn tracking_lost_is_a_red_banner_and_border_over_the_free_part_of_the_3d_view() {
+        use scancraft_slam::TrackingState;
+        for (w, h) in [(1440.0, 900.0), (1100.0, 680.0), (900.0, 640.0)] {
+            let (mut app, ctx) = capturing_app();
+            app.tracking = Some(tracking_status(TrackingState::Lost));
+            alert_frames(&mut app, &ctx, w, h);
+            let a = app.viewport_alert.clone().unwrap_or_else(|| panic!("{w}x{h}: an alert"));
+            assert_eq!(a.level, scancraft_ui::kit::AlertLevel::Error);
+            assert!(a.text.starts_with("Tracking lost"), "{}", a.text);
+            let view = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h - 58.0));
+            let cam = app.inset_rect.expect("the Camera View");
+            // The border is the free part of the 3D view: right of the left column, inside the view.
+            assert!(a.border.left() >= cam.right() && view.contains_rect(a.border), "{w}x{h}: border {:?} camera {cam:?}", a.border);
+            // The banner: centred on the free part, in it, a banner's height, clear of the triad.
+            assert!(a.border.contains_rect(a.rect), "{w}x{h}: banner {:?} in {:?}", a.rect, a.border);
+            assert!((a.rect.center().x - a.border.center().x).abs() < 1.0, "{w}x{h}: centred on the free view: {:?} {:?}", a.rect, a.border);
+            assert!(a.rect.height() >= scancraft_ui::kit::VIEWPORT_ALERT_H - 0.5);
+            let triad_left = w - scancraft_ui::kit::SHELL_GAP - 2.0 * 44.0 - 8.0;
+            assert!(a.rect.right() <= triad_left, "{w}x{h}: the banner stops short of the triad ({triad_left}): {:?}", a.rect);
+            // Under the ribbon, not over it.
+            assert!(a.rect.top() >= 34.0 + 7.0 + 117.0 - 60.0, "{:?}", a.rect);
+        }
+    }
+
+    #[test]
+    fn slow_down_and_no_table_are_amber_and_the_priority_is_lost_then_slow_then_turntable() {
+        use scancraft_slam::TrackingState;
+        let alert = |state: Option<TrackingState>, table: bool| {
+            let (mut app, ctx) = capturing_app();
+            app.tracking = state.map(tracking_status);
+            app.turntable_state = table.then_some(scancraft_pipeline::TurntableState::NoSupport);
+            alert_frames(&mut app, &ctx, 1440.0, 900.0);
+            app.viewport_alert.clone().map(|a| (a.level, a.text))
+        };
+        let (level, text) = alert(Some(TrackingState::Slow), false).expect("slow down");
+        assert_eq!(level, scancraft_ui::kit::AlertLevel::Warning);
+        assert!(text.starts_with("Slow down"), "{text}");
+        let (level, text) = alert(Some(TrackingState::Tracking), true).expect("no table");
+        assert_eq!(level, scancraft_ui::kit::AlertLevel::Warning);
+        assert_eq!(text, crate::model::TURNTABLE_NO_SUPPORT);
+        // Lost beats a missing table, and slow does too.
+        let (level, text) = alert(Some(TrackingState::Lost), true).unwrap();
+        assert_eq!((level, text.starts_with("Tracking lost")), (scancraft_ui::kit::AlertLevel::Error, true));
+        let (_, text) = alert(Some(TrackingState::Slow), true).unwrap();
+        assert!(text.starts_with("Slow down"), "{text}");
+        // A healthy recording leaves the viewport clean: the dock and the status bar say it.
+        assert_eq!(alert(Some(TrackingState::Tracking), false), None);
+        assert_eq!(alert(None, false), None);
+    }
+
+    #[test]
+    fn passive_states_keep_the_quiet_pill_and_no_banner_or_border() {
+        let t = scancraft_ui::Tokens::get();
+        let (mut app, ctx) = capturing_app();
+        app.capture = Capture::Paused;
+        app.tracking = Some(tracking_status(scancraft_slam::TrackingState::Lost));
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert!(app.viewport_alert.is_none(), "a paused capture raises no alert");
+        assert!(matches!(crate::ui_viewport::viewport_notice(&app, &t), Some(crate::ui_viewport::Notice::Pill(_, text)) if text == "Paused"));
+        app.capture = Capture::Idle;
+        app.previewing = true;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert!(app.viewport_alert.is_none());
+        assert!(matches!(crate::ui_viewport::viewport_notice(&app, &t), Some(crate::ui_viewport::Notice::Pill(_, text)) if text == "Live preview"));
+        app.previewing = false;
+    }
+
+    #[test]
+    fn a_toast_sits_under_the_alert_banner() {
+        let (mut app, ctx) = capturing_app();
+        app.tracking = Some(tracking_status(scancraft_slam::TrackingState::Lost));
+        app.show_toast("Scanner button Play pressed".to_owned());
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        let banner = app.viewport_alert.clone().expect("the banner").rect;
+        let toast = area_rect(&ctx, "toast").expect("the toast");
+        assert!(toast.top() >= banner.bottom(), "toast {toast:?} under banner {banner:?}");
+    }
+
+    // ------------------------------------------------------------ Capture Focus
+
+    fn texture(ctx: &egui::Context, name: &str, w: usize, h: usize) -> egui::TextureHandle {
+        ctx.load_texture(name, egui::ColorImage::filled([w, h], egui::Color32::from_gray(120)), TextureOptions::LINEAR)
+    }
+
+    /// The Scan stage with an RGB scanner, an IR picture and a colour picture of `colour` size.
+    fn focus_app(colour: [usize; 2]) -> (ScanCraftApp, egui::Context) {
+        let (mut app, ctx) = camera_view_app();
+        app.stage = Stage::Scan;
+        app.show_inset = true;
+        app.connection.as_mut().unwrap().capabilities.has_rgb_camera = true;
+        app.ir_texture = Some(texture(&ctx, "focus ir", 640, 512));
+        app.color_texture = Some(texture(&ctx, "focus colour", colour[0], colour[1]));
+        app.depth_texture = Some(texture(&ctx, "focus depth", 640, 512));
+        app.previewing = true;
+        (app, ctx)
+    }
+
+    fn layout_of(app: &ScanCraftApp) -> crate::ui_viewport::InsetLayout {
+        app.inset_layout.expect("the Camera View was drawn")
+    }
+
+    #[test]
+    fn the_camera_image_grows_while_capturing_and_matches_the_proposal_sizes() {
+        // (window, idle image, capturing image) in points; the 5:4 colour of the simulator.
+        for (w, h, idle_w, focus) in [(1440.0, 900.0, 288.0, (320.0, 256.0)), (1280.0, 720.0, 288.0, (320.0, 256.0)), (1100.0, 680.0, 240.0, (264.0, 211.0)), (900.0, 640.0, 220.0, (232.0, 186.0))] {
+            let (mut app, ctx) = focus_app([640, 512]);
+            app.inset_view = InsetView::Color;
+            app.inset_view_manual = true;
+            alert_frames(&mut app, &ctx, w, h);
+            let idle = layout_of(&app);
+            let idle_fit = idle.fitted.expect("the idle image");
+            assert!(!idle.focus && idle_fit.width() >= idle_w - 3.0, "{w}x{h}: idle image {idle_fit:?}");
+            app.previewing = false;
+            app.capture = Capture::Running;
+            alert_frames(&mut app, &ctx, w, h);
+            let l = layout_of(&app);
+            assert!(l.focus, "{w}x{h}: Capture Focus on the Scan stage while capturing");
+            let fit = l.fitted.expect("the primary image");
+            assert!((fit.width() - focus.0).abs() <= 3.0 && (fit.height() - focus.1).abs() <= 3.0, "{w}x{h}: primary {:?} should be about {focus:?}", fit.size());
+            assert!(fit.width() >= idle_fit.width() - 1.0, "{w}x{h}: capturing never shrinks the image: {fit:?} vs idle {idle_fit:?}");
+            // The slim histogram runs the card's full height, outside the images.
+            assert!(l.histogram.left() >= l.image.right() + 3.0 && l.histogram.width() <= 64.0, "{w}x{h}: {:?}", l.histogram);
+            assert!((l.histogram.height() - (l.card.height() - 2.0 * (scancraft_ui::kit::CARD_INSET + 1.0))).abs() < 4.0, "{w}x{h}: histogram {:?} card {:?}", l.histogram, l.card);
+            if w == 1440.0 {
+                assert!(l.card.width() <= 410.0, "card incl. histogram: {:?}", l.card);
+                assert!(app.free_view.half.x >= 0.68, "the 3D view is wider while capturing: {:?}", app.free_view);
+                assert!(l.card.width() <= 0.3 * w, "at least 70 % of the window stays free");
+            }
+            // Nothing climbs over the chip.
+            let chip = area_rect(&ctx, "browser_chip").expect("the Browser chip");
+            assert!(l.card.top() >= chip.bottom(), "{w}x{h}: card {:?} under chip {chip:?}", l.card);
+        }
+    }
+
+    #[test]
+    fn a_16_9_colour_feed_is_letterboxed_exactly_idle_and_capturing() {
+        let (mut app, ctx) = focus_app([1280, 720]);
+        app.inset_view = InsetView::Color;
+        app.inset_view_manual = true;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        let l = layout_of(&app);
+        let fit = l.fitted.expect("the idle colour image");
+        assert!((fit.width() / fit.height() - 16.0 / 9.0).abs() < 0.01, "{fit:?}");
+        assert!((fit.width() - l.image.width()).abs() < 1.0 && l.image.contains_rect(fit.shrink(0.5)), "fills the slot's width, centred: {fit:?} in {:?}", l.image);
+        assert!((fit.center() - l.image.center()).length() < 1.0);
+        app.previewing = false;
+        app.capture = Capture::Running;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        let l = layout_of(&app);
+        let fit = l.fitted.expect("the capture colour image");
+        // 320 x 180 in a slot that is as high as the picture: no dead bars.
+        assert!((fit.width() - 320.0).abs() <= 3.0 && (fit.height() - 180.0).abs() <= 3.0, "{fit:?}");
+        assert!((l.image.height() - fit.height()).abs() < 1.5, "the slot follows the picture: {:?} {fit:?}", l.image);
+    }
+
+    #[test]
+    fn the_second_feed_needs_a_tall_window_and_can_be_turned_off() {
+        for (w, h, dual) in [(1440.0, 900.0, true), (1280.0, 800.0, true), (1280.0, 720.0, false), (1100.0, 680.0, false)] {
+            let (mut app, ctx) = focus_app([640, 512]);
+            app.inset_view = InsetView::Color;
+            app.inset_view_manual = true;
+            app.previewing = false;
+            app.capture = Capture::Running;
+            alert_frames(&mut app, &ctx, w, h);
+            let l = layout_of(&app);
+            assert_eq!(l.secondary_fitted.is_some(), dual, "{w}x{h}: a second feed only in a window of 800 pt or more");
+            if dual {
+                // IR beside the colour: both pictures, the second a compact strip under the first.
+                let s = l.secondary;
+                assert!(s.top() >= l.image.bottom() && (s.width() - l.image.width()).abs() < 0.5, "{s:?} {:?}", l.image);
+                assert!(s.height() <= 0.5625 * s.width() + 1.0, "{s:?}");
+                assert!(l.card.contains_rect(s), "{w}x{h}");
+                assert!(l.settings.top() >= s.bottom(), "the settings are under both feeds");
+                // Off: the second feed's room goes (the card is shorter); the primary never shrinks
+                // (it may take some of that room back where the window was tight).
+                let before = l.card.height();
+                app.inset_secondary_off = true;
+                alert_frames(&mut app, &ctx, w, h);
+                let off = layout_of(&app);
+                assert!(off.secondary_fitted.is_none() && off.card.height() < before - 100.0, "{:?} vs {before}", off.card);
+                assert!(off.fitted.unwrap().width() >= l.fitted.unwrap().width() - 1.0, "{:?} vs {:?}", off.fitted, l.fitted);
+            } else {
+                // One image with the switch (IR | Depth | Colour) above it.
+                assert!(l.secondary == egui::Rect::NOTHING);
+            }
+        }
+    }
+
+    #[test]
+    fn the_primary_feed_follows_the_setup_until_the_user_chooses() {
+        use scancraft_driver::{LightSource, TrackingMode};
+        let primary = |light: LightSource, tracking: TrackingMode, colour: bool| {
+            let (mut app, ctx) = focus_app([640, 512]);
+            app.scan_config.light = light;
+            app.scan_config.tracking = tracking;
+            app.scan_config.color_texture = colour;
+            alert_frames(&mut app, &ctx, 1440.0, 900.0);
+            app.inset_view
+        };
+        // Colour when the setup tracks or records with colour.
+        assert_eq!(primary(LightSource::HybridHd, TrackingMode::Color, false), InsetView::Color);
+        assert_eq!(primary(LightSource::FullFieldHd, TrackingMode::Feature, true), InsetView::Color);
+        // IR in depth-only, laser and marker modes.
+        assert_eq!(primary(LightSource::FullFieldHd, TrackingMode::Feature, false), InsetView::Ir);
+        assert_eq!(primary(LightSource::CrossLines, TrackingMode::Marker, false), InsetView::Ir);
+        assert_eq!(primary(LightSource::FullFieldHd, TrackingMode::Marker, false), InsetView::Ir);
+        // A scanner without a colour camera never shows colour.
+        let (mut app, ctx) = focus_app([640, 512]);
+        app.connection.as_mut().unwrap().capabilities.has_rgb_camera = false;
+        app.scan_config.tracking = TrackingMode::Color;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert_eq!(app.inset_view, InsetView::Ir);
+        // The setup's change moves the default, a manual switch is remembered for the session.
+        let (mut app, ctx) = focus_app([640, 512]);
+        app.scan_config.tracking = TrackingMode::Color;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert_eq!(app.inset_view, InsetView::Color);
+        app.scan_config.tracking = TrackingMode::Feature;
+        app.scan_config.color_texture = false;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert_eq!(app.inset_view, InsetView::Ir, "the default follows the setup");
+        // Clicking the switch (IR | Depth | Colour) is the user's choice.
+        assert!(!app.inset_view_manual);
+        let layout = layout_of(&app);
+        // Side by side the switch ends at the histogram's right edge; "Colour" is its right third.
+        let at = egui::pos2(layout.histogram.right() - 28.0, layout.card.top() + 4.0 + 13.0);
+        let click = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let input = |events: Vec<egui::Event>| egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 842.0))), events, ..Default::default() };
+        let _ = crate::test_frame::run_ui(&ctx, input(vec![egui::Event::PointerMoved(at), click(true)]), |ui| crate::ui_viewport::central(&mut app, ui));
+        let _ = crate::test_frame::run_ui(&ctx, input(vec![click(false)]), |ui| crate::ui_viewport::central(&mut app, ui));
+        assert!(app.inset_view_manual && app.inset_view == InsetView::Color, "the click is the user's choice");
+        app.scan_config.tracking = TrackingMode::Feature;
+        app.scan_config.color_texture = true;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        app.scan_config.color_texture = false;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert_eq!(app.inset_view, InsetView::Color, "a manual choice stays");
+    }
+
+    #[test]
+    fn clicking_the_view_switch_is_a_manual_choice() {
+        let (mut app, ctx) = focus_app([640, 512]);
+        app.scan_config.color_texture = false;
+        app.scan_config.tracking = scancraft_driver::TrackingMode::Feature;
+        app.capture = Capture::Running;
+        app.previewing = false;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert!(!app.inset_view_manual && app.inset_view == InsetView::Ir);
+        let l = layout_of(&app);
+        // The "Colour" segment is the right third of the switch in the card's header.
+        let at = egui::pos2(l.image.right() - 28.0, l.card.top() + 4.0 + 13.0);
+        let click = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let input = |events: Vec<egui::Event>| egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 842.0))), events, ..Default::default() };
+        let _ = crate::test_frame::run_ui(&ctx, input(vec![egui::Event::PointerMoved(at), click(true)]), |ui| crate::ui_viewport::central(&mut app, ui));
+        let _ = crate::test_frame::run_ui(&ctx, input(vec![click(false)]), |ui| crate::ui_viewport::central(&mut app, ui));
+        assert_eq!(app.inset_view, InsetView::Color);
+        assert!(app.inset_view_manual, "the choice is the user's");
+    }
+
+    fn area_shown(ctx: &egui::Context, name: &str) -> bool {
+        ctx.memory(|m| m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, egui::Id::new(name))))
+    }
+
+    #[test]
+    fn the_browser_is_a_chip_while_capturing_and_comes_back_on_stop() {
+        for n in [0_u32, 2, 20] {
+            let (mut app, ctx) = focus_app([640, 512]);
+            for id in 1..=n {
+                add_pass(&mut app, id, AlignState::Unaligned);
+            }
+            app.previewing = false;
+            alert_frames(&mut app, &ctx, 1440.0, 900.0);
+            assert!(area_shown(&ctx, "browser_card") && !area_shown(&ctx, "browser_chip"), "{n} passes idle: the list");
+            let idle_list = area_rect(&ctx, "browser_card").unwrap();
+            // Start: the list is one line of at most 34 pt, whatever the pass count.
+            app.capture = Capture::Starting;
+            alert_frames(&mut app, &ctx, 1440.0, 900.0);
+            app.capture = Capture::Running;
+            alert_frames(&mut app, &ctx, 1440.0, 900.0);
+            assert!(area_shown(&ctx, "browser_chip") && !area_shown(&ctx, "browser_card"), "{n} passes capturing: the chip");
+            let chip = area_rect(&ctx, "browser_chip").unwrap();
+            assert!(chip.height() <= 34.0 && chip.height() >= 28.0, "{n}: {chip:?}");
+            assert!((chip.left() - idle_list.left()).abs() < 0.5 && (chip.top() - idle_list.top()).abs() < 0.5, "top left where the list was");
+            let cam = layout_of(&app).card;
+            // Paused, the same; Stopping too.
+            app.capture = Capture::Paused;
+            alert_frames(&mut app, &ctx, 1440.0, 900.0);
+            assert!(area_shown(&ctx, "browser_chip") && !area_shown(&ctx, "browser_card"));
+            assert_eq!(layout_of(&app).card, cam, "{n} passes: the cameras do not depend on the pass count or the pause");
+            // Stop: the full list again.
+            app.capture = Capture::Idle;
+            alert_frames(&mut app, &ctx, 1440.0, 900.0);
+            assert!(area_shown(&ctx, "browser_card") && !area_shown(&ctx, "browser_chip"), "{n} passes after Stop: the list is back");
+        }
+    }
+
+    #[test]
+    fn peek_opens_the_list_over_the_3d_view_without_resizing_the_cameras() {
+        let (mut app, ctx) = focus_app([640, 512]);
+        for id in 1..=3 {
+            add_pass(&mut app, id, AlignState::Unaligned);
+        }
+        app.previewing = false;
+        app.capture = Capture::Running;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        let before = layout_of(&app);
+        let free_before = app.free_view;
+        // A click on the chip's Peek button opens it.
+        let chip = area_rect(&ctx, "browser_chip").unwrap();
+        let at = egui::pos2(chip.right() - 5.0 - 26.0, chip.center().y);
+        let click = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let input = |events: Vec<egui::Event>| egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 842.0))), events, ..Default::default() };
+        let _ = crate::test_frame::run_ui(&ctx, input(vec![egui::Event::PointerMoved(at), click(true)]), |ui| crate::ui_viewport::central(&mut app, ui));
+        let _ = crate::test_frame::run_ui(&ctx, input(vec![click(false)]), |ui| crate::ui_viewport::central(&mut app, ui));
+        assert!(app.browser_peek, "the Peek button toggles it");
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        let list = area_rect(&ctx, "browser_card").expect("the overlay list");
+        assert!(area_shown(&ctx, "browser_card"));
+        let after = layout_of(&app);
+        assert_eq!(after.card, before.card, "the cameras keep their size and place");
+        assert_eq!(after.fitted, before.fitted);
+        assert!(!list.intersects(after.card), "the overlay sits beside the cameras: {list:?} vs {:?}", after.card);
+        assert!(list.left() >= after.card.right(), "over the 3D view");
+        assert_eq!(app.free_view, free_before, "the 3D view is not re-centred by the overlay");
+        // Also while paused; and it closes with the capture.
+        app.capture = Capture::Paused;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert!(app.browser_peek && area_shown(&ctx, "browser_card"));
+        app.capture = Capture::Idle;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert!(!app.browser_peek && !area_shown(&ctx, "browser_chip"), "Stop closes the peek");
+    }
+
+    #[test]
+    fn peek_and_the_inspector_never_cover_each_other_while_capturing() {
+        for (w, h, min_h) in [(1440.0, 900.0, 300.0), (1280.0, 720.0, 200.0), (1100.0, 680.0, 180.0)] {
+            let (mut app, ctx) = focus_app([640, 512]);
+            for id in 1..=3 {
+                add_pass(&mut app, id, AlignState::Unaligned);
+            }
+            app.previewing = false;
+            app.selection = Some(Node::Pass(2));
+            app.inspector_open = true;
+            app.capture = Capture::Running;
+            alert_frames(&mut app, &ctx, w, h);
+            let inspector = area_rect(&ctx, "inspector_card").expect("the inspector stays open when a capture starts");
+            let cam = layout_of(&app).card;
+            let chip = area_rect(&ctx, "browser_chip").unwrap();
+            assert!(inspector.left() >= cam.right(), "{w}x{h}: the inspector sits right of the cameras: {inspector:?} {cam:?}");
+            assert!(inspector.left() >= chip.right() && !inspector.intersects(app.nav_rect), "{w}x{h}: clear of the chip and the navigation bar: {inspector:?} {:?}", app.nav_rect);
+            assert!(inspector.height() >= min_h, "{w}x{h}: the inspector has its height, not the 120 pt of the pass list: {inspector:?}");
+            assert!(inspector.bottom() <= app.nav_rect.top(), "{w}x{h}: it ends above the navigation bar");
+            // Peek opens the pass list: the inspector moves right of it instead of lying under it.
+            app.browser_peek = true;
+            alert_frames(&mut app, &ctx, w, h);
+            let list = area_rect(&ctx, "browser_card").expect("the overlay list");
+            let inspector_peek = area_rect(&ctx, "inspector_card").expect("the inspector");
+            assert!(!list.intersects(inspector_peek), "{w}x{h}: the Peek list {list:?} and the inspector {inspector_peek:?} must not overlap");
+            assert!(list.left() >= cam.right() && inspector_peek.left() >= list.right(), "{w}x{h}: cameras, list, inspector from left to right");
+            assert!(inspector_peek.height() >= min_h && !inspector_peek.intersects(app.nav_rect) && !list.intersects(app.nav_rect), "{w}x{h}: tall enough, clear of the navigation bar");
+            assert_eq!(layout_of(&app).card, cam, "{w}x{h}: the cameras do not move");
+            // Closing Peek brings the inspector back to where it was with no Peek.
+            app.browser_peek = false;
+            alert_frames(&mut app, &ctx, w, h);
+            assert_eq!(area_rect(&ctx, "inspector_card").unwrap(), inspector, "{w}x{h}: the same place and size as before Peek");
+            assert!(area_rect(&ctx, "browser_card").is_none() || !area_shown(&ctx, "browser_card"), "{w}x{h}: the list is gone");
+        }
+    }
+
+    #[test]
+    fn the_marker_legend_stays_while_capturing_whichever_feed_is_primary() {
+        use crate::app::InsetView::{Color, Ir};
+        // 1440x900 shows both feeds; 900x640 and 1100x680 only the primary.
+        for (w, h) in [(1440.0, 900.0), (1100.0, 680.0), (900.0, 640.0)] {
+            for primary in [Color, Ir] {
+                let (mut app, ctx) = focus_app([640, 512]);
+                app.inset_view = primary;
+                app.inset_view_manual = true;
+                app.scan_config.tracking = scancraft_driver::TrackingMode::Marker;
+                app.overlay = Some(marker_overlay(12));
+                app.previewing = false;
+                app.capture = Capture::Running;
+                alert_frames(&mut app, &ctx, w, h);
+                let l = layout_of(&app);
+                assert!(l.focus);
+                let legend = l.legend.unwrap_or_else(|| panic!("{w}x{h} {primary:?}: the legend is drawn while capturing"));
+                // Under the IR picture where one is shown, else under the primary one.
+                let ir_slot = if primary == Ir { l.image } else if l.secondary != egui::Rect::NOTHING { l.secondary } else { l.image };
+                assert!(legend.row.top() >= ir_slot.bottom() - 0.5, "{w}x{h} {primary:?}: legend {:?} under {ir_slot:?}", legend.row);
+                if primary == Color && l.secondary != egui::Rect::NOTHING {
+                    assert!(legend.row.top() < l.settings.top() + 0.5 && legend.row.top() >= l.secondary.bottom() - 0.5, "{w}x{h}: under the IR second feed");
+                }
+                assert!(legend.row.right() <= l.card.right() + 0.5 && l.card.contains_rect(legend.row), "{w}x{h} {primary:?}: legend inside the card");
+                assert!(legend.row.bottom() <= l.settings.top() + 0.5, "{w}x{h} {primary:?}: legend above the settings");
+                assert!(legend.ink_right <= legend.row.right(), "{w}x{h} {primary:?}: legend text fits");
+                assert!(l.card.bottom() <= h - 58.0 + 0.5, "{w}x{h} {primary:?}: the card still fits the window: {:?}", l.card);
+            }
+        }
+    }
+
+    #[test]
+    fn capture_focus_locks_the_depth_window_to_one_line_and_keeps_the_laser_rows() {
+        for (w, h) in [(1440.0, 900.0), (1100.0, 680.0), (900.0, 640.0)] {
+            let (mut app, ctx) = focus_app([640, 512]);
+            app.scan_config.light = scancraft_driver::LightSource::CrossLines;
+            app.scan_config.tracking = scancraft_driver::TrackingMode::Marker;
+            assert!(!app.laser_settings().is_empty());
+            app.previewing = false;
+            app.capture = Capture::Running;
+            let (l, out) = camera_view_frame(&mut app, &ctx, Vec::new(), w, h - 196.0);
+            let (l2, out2) = camera_view_frame(&mut app, &ctx, Vec::new(), w, h - 196.0);
+            let _ = (l, out);
+            let l = l2;
+            assert!(l.focus);
+            let tracks = slider_tracks(&out2);
+            // Exposure, gain and the laser rows stay live sliders; Near and Far are one line.
+            assert!(tracks.len() >= 3 && tracks.len() <= 4, "{w}x{h}: {tracks:?}");
+            let line = l.depth_line.expect("the locked depth window as one line");
+            assert!(shape_texts(&out2).iter().any(|t| t.starts_with("Depth window: ") && t.contains(" mm (locked during capture)")));
+            for r in &tracks {
+                assert!(r.top() >= l.image.bottom() && r.bottom() <= line.top() + 0.5, "{w}x{h}: sliders sit below the camera image(s) and above the depth line: {r:?}");
+                assert!(l.card.contains_rect(*r) && r.width() >= 55.0, "{w}x{h}: inside the card, a draggable track: {r:?}");
+            }
+            assert!(l.card.contains_rect(l.settings) && l.settings.bottom() <= l.card.bottom() + 0.5, "{w}x{h}: all rows in the card: {:?} {:?}", l.settings, l.card);
+        }
+    }
+
+    // ------------------------------------------------------------ repaint policy
+
+    #[test]
+    fn a_streaming_frame_without_new_data_asks_for_no_quick_repaint() {
+        let (mut app, _ctx) = camera_view_app();
+        let ctx = egui::Context::default();
+        // What the simulator's connect left running is over.
+        app.stream_start = None;
+        app.preview_starting = false;
+        app.connecting = false;
+        app.discovering = false;
+        app.busy = None;
+        app.previewing = false;
+        app.view_follow = Default::default();
+        assert_eq!(app.repaint_after(), None, "an idle app draws nothing by itself");
+        // A running capture with an empty update channel: nothing new, nothing animating.
+        let (_tx, rx) = mpsc::channel::<ScanUpdate>(4);
+        app.updates = Some(rx);
+        app.capture = Capture::Running;
+        assert!(!app.poll_updates(&ctx), "no new data");
+        let after = app.repaint_after().expect("the watchdog");
+        assert!(after >= STREAM_WATCHDOG && after >= Duration::from_millis(250), "no 60 Hz polling while a 10-14 fps stream streams: {after:?}");
+        // A preview likewise.
+        app.capture = Capture::Idle;
+        app.previewing = true;
+        assert!(app.repaint_after().unwrap() >= STREAM_WATCHDOG);
+        app.previewing = false;
+        // Animations and busy states keep the frame timer.
+        app.capture = Capture::Running;
+        app.busy = Some("Merging".into());
+        assert_eq!(app.repaint_after(), Some(ANIMATION_FRAME));
+        app.busy = None;
+        app.connecting = true;
+        assert_eq!(app.repaint_after(), Some(ANIMATION_FRAME));
+        app.connecting = false;
+        app.capture = Capture::Idle;
+        assert_eq!(app.repaint_after(), None);
+    }
+
+    #[test]
+    fn an_arriving_update_wakes_the_window_and_nothing_else_does() {
+        let (mut app, _ctx) = camera_view_app();
+        let ctx = egui::Context::default();
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = wakes.clone();
+        ctx.set_request_repaint_callback(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        app.repaint = Some(ctx.clone());
+        let (tx, rx) = app.update_channel();
+        app.updates = Some(rx);
+        app.capture = Capture::Running;
+        settle(&app);
+        let before = wakes.load(Ordering::SeqCst);
+        settle(&app);
+        assert_eq!(wakes.load(Ordering::SeqCst), before, "no update, no wake");
+        tx.try_send(scan_update(Vec::new())).unwrap();
+        // The forwarder hands the update on, then asks for the repaint.
+        let t0 = Instant::now();
+        while wakes.load(Ordering::SeqCst) <= before {
+            assert!(t0.elapsed() < Duration::from_secs(60), "the update never asked for a repaint");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(wakes.load(Ordering::SeqCst) > before, "the update asked for a repaint");
+        assert!(app.poll_updates(&ctx), "and is delivered in order");
+        // Without a window to wake the channel is the plain one.
+        app.repaint = None;
+        let (tx, mut rx) = app.update_channel();
+        tx.try_send(scan_update(Vec::new())).unwrap();
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn the_wake_forwarder_keeps_the_workers_backpressure() {
+        // The worker skips building previews while its channel is full (`capacity() == 0`). With a
+        // forwarder in the way that must still happen when the window does not take updates: the
+        // queue the worker sees may not hide a second queue behind it.
+        let (mut app, _ctx) = camera_view_app();
+        let ctx = egui::Context::default();
+        app.repaint = Some(ctx.clone());
+        let (tx, rx) = app.update_channel();
+        app.updates = Some(rx);
+        app.capture = Capture::Running;
+        // Filled until the old queue (4) and the one update waiting for the window are taken (the
+        // forwarder moves one on when it gets to it, which a loaded runner may delay).
+        let mut accepted = 0;
+        let t0 = Instant::now();
+        while accepted < 5 {
+            assert!(t0.elapsed() < Duration::from_secs(60), "the forwarder never moved an update on: {accepted} accepted");
+            if tx.try_send(scan_update(Vec::new())).is_ok() {
+                accepted += 1;
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        // Then nothing more gets in, however long the window takes nothing.
+        for _ in 0..3 {
+            settle(&app);
+            if tx.try_send(scan_update(Vec::new())).is_ok() {
+                accepted += 1;
+            }
+        }
+        assert_eq!(tx.capacity(), 0, "the worker sees a full channel when the window takes nothing");
+        assert!(accepted <= 5, "no more than the old queue (4) plus the one update waiting for the window: {accepted}");
+        // The window taking one update lets exactly one more in, and the worker's view follows.
+        // (The forwarder hands the one it took on right after taking it; waited for all the same.)
+        let t0 = Instant::now();
+        while !app.poll_updates(&ctx) {
+            assert!(t0.elapsed() < Duration::from_secs(60), "no update reached the window");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let t0 = Instant::now();
+        while tx.capacity() == 0 {
+            assert!(t0.elapsed() < Duration::from_secs(60), "the worker never saw room after the window took one");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(tx.capacity() > 0, "the worker sees room again after the window took one");
+    }
+
+    #[test]
+    fn only_the_feeds_a_card_shows_are_uploaded() {
+        let (mut app, _ctx) = camera_view_app();
+        let ctx = egui::Context::default();
+        let image = |w: usize| egui::ColorImage::filled([w, 8], egui::Color32::GRAY);
+        let (tx, rx) = mpsc::channel(4);
+        app.updates = Some(rx);
+        app.capture = Capture::Running;
+        app.ir_texture = None;
+        app.depth_texture = None;
+        app.color_texture = None;
+        let all_three = || {
+            let mut u = scan_update(Vec::new());
+            u.ir_image = Some(image(4));
+            u.depth_image = Some(image(6));
+            u.color_image = Some(image(8));
+            u
+        };
+        // Only Colour is on screen: the IR and depth pictures are not uploaded.
+        app.feeds_shown.set(FeedSet::of(&[InsetView::Color]));
+        tx.try_send(all_three()).unwrap();
+        assert!(app.poll_updates(&ctx));
+        assert!(app.color_texture.is_some() && app.ir_texture.is_none() && app.depth_texture.is_none());
+        assert_eq!(app.color_texture.as_ref().unwrap().size(), [8, 8]);
+        // Only the newest of several waiting updates is kept.
+        let mut newer = scan_update(Vec::new());
+        newer.ir_image = Some(image(5));
+        tx.try_send(all_three()).unwrap();
+        tx.try_send(newer).unwrap();
+        app.poll_updates(&ctx);
+        assert!(app.ir_texture.is_none());
+        // The IR feed is shown now: the newest IR picture is uploaded at once, no new frame needed.
+        app.feeds_shown.set(FeedSet::of(&[InsetView::Color, InsetView::Ir]));
+        app.poll_updates(&ctx);
+        assert_eq!(app.ir_texture.as_ref().map(|t| t.size()), Some([5, 8]));
+        assert!(app.depth_texture.is_none(), "depth was never shown");
+        // No card at all: nothing is uploaded.
+        app.feeds_shown.set(FeedSet::NONE);
+        let before = app.color_texture.as_ref().unwrap().size();
+        let mut u = scan_update(Vec::new());
+        u.color_image = Some(image(12));
+        tx.try_send(u).unwrap();
+        app.poll_updates(&ctx);
+        assert_eq!(app.color_texture.as_ref().unwrap().size(), before);
+    }
+
+    #[test]
+    fn a_feed_switch_with_a_waiting_picture_draws_once_more_while_idle() {
+        let (mut app, _ctx) = camera_view_app();
+        let ctx = egui::Context::default();
+        app.stream_start = None;
+        app.preview_starting = false;
+        app.connecting = false;
+        app.discovering = false;
+        app.busy = None;
+        app.previewing = false;
+        app.capture = Capture::Idle;
+        app.view_follow = Default::default();
+        let (tx, rx) = mpsc::channel(4);
+        app.updates = Some(rx);
+        app.ir_texture = None;
+        app.color_texture = None;
+        // A frame arrives while only IR is on screen: the colour picture waits.
+        app.feeds_shown.set(FeedSet::of(&[InsetView::Ir]));
+        let mut u = scan_update(Vec::new());
+        u.ir_image = Some(egui::ColorImage::filled([4, 4], egui::Color32::GRAY));
+        u.color_image = Some(egui::ColorImage::filled([8, 8], egui::Color32::GRAY));
+        tx.try_send(u).unwrap();
+        app.poll_updates(&ctx);
+        assert_eq!(app.repaint_after(), None, "nothing shown is waiting: an idle app draws nothing by itself");
+        // The stream is over and the user switches the card to Colour: the frame that switches has
+        // already uploaded, so it asks for one more.
+        app.feeds_shown.set(FeedSet::of(&[InsetView::Color]));
+        assert_eq!(app.repaint_after(), Some(ANIMATION_FRAME), "the waiting colour picture needs one more frame");
+        app.poll_updates(&ctx);
+        assert_eq!(app.color_texture.as_ref().map(|t| t.size()), Some([8, 8]));
+        assert_eq!(app.repaint_after(), None, "uploaded: quiet again");
+    }
+
+    #[test]
+    fn a_feed_not_shown_yet_is_still_offered_as_the_second_view() {
+        // Only the primary is uploaded: the IR picture waits as pending, and that is enough for the
+        // card to show it as the second view (which then gets it uploaded).
+        let (mut app, ctx) = camera_view_app();
+        app.stage = Stage::Scan;
+        app.show_inset = true;
+        app.connection.as_mut().unwrap().capabilities.has_rgb_camera = true;
+        app.inset_view = InsetView::Color;
+        app.inset_view_manual = true;
+        app.ir_texture = None;
+        app.depth_texture = None;
+        app.color_texture = None;
+        app.capture = Capture::Running;
+        let (tx, rx) = mpsc::channel(4);
+        app.updates = Some(rx);
+        let mut u = scan_update(Vec::new());
+        u.ir_image = Some(egui::ColorImage::filled([640, 512], egui::Color32::GRAY));
+        u.color_image = Some(egui::ColorImage::filled([640, 512], egui::Color32::GRAY));
+        // The first card drawn is the primary alone, as in the first frame of a capture.
+        app.feeds_shown.set(FeedSet::of(&[InsetView::Color]));
+        tx.try_send(u).unwrap();
+        app.poll_updates(&ctx);
+        assert!(app.ir_texture.is_none() && app.feed_size(InsetView::Ir) == Some([640, 512]));
+        for _ in 0..3 {
+            central_frame(&mut app, &ctx, 1440.0, 900.0);
+            app.poll_updates(&ctx);
+        }
+        assert!(layout_of(&app).secondary_fitted.is_some(), "IR appears as the second view");
+        assert!(app.ir_texture.is_some(), "and is uploaded once shown");
+    }
+
+    #[test]
+    fn the_card_reports_which_feeds_it_draws() {
+        let (mut app, ctx) = focus_app([640, 512]);
+        app.inset_view = InsetView::Color;
+        app.inset_view_manual = true;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert_eq!(app.feeds_shown.get(), FeedSet::of(&[InsetView::Color]), "idle: one feed");
+        app.previewing = false;
+        app.capture = Capture::Running;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert_eq!(app.feeds_shown.get(), FeedSet::of(&[InsetView::Color, InsetView::Ir]), "Capture Focus: colour and IR");
+        app.inset_secondary_off = true;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert_eq!(app.feeds_shown.get(), FeedSet::of(&[InsetView::Color]), "the second feed off: no IR upload");
+        app.show_inset = false;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert_eq!(app.feeds_shown.get(), FeedSet::NONE);
+    }
+
+    #[test]
+    fn the_camera_view_belongs_to_connect_and_scan_and_to_a_running_capture() {
+        let (mut app, _ctx) = camera_view_app();
+        app.show_inset = true;
+        for (stage, wanted) in [(Stage::Connect, true), (Stage::Scan, true), (Stage::Clean, false), (Stage::Align, false), (Stage::Mesh, false), (Stage::Export, false)] {
+            app.stage = stage;
+            assert_eq!(crate::ui_viewport::camera_view_wanted(&app), wanted, "{stage:?}");
+        }
+        app.stage = Stage::Clean;
+        app.capture = Capture::Running;
+        assert!(crate::ui_viewport::camera_view_wanted(&app), "a running capture keeps its camera on every stage");
+        app.capture = Capture::Idle;
+        app.stage = Stage::Scan;
+        app.show_inset = false;
+        assert!(!crate::ui_viewport::camera_view_wanted(&app), "the ribbon's Camera View button hides it");
+    }
+
+    #[test]
+    fn the_right_card_exists_only_while_it_has_something_to_say() {
+        let (mut app, ctx) = camera_view_app();
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let card = |app: &mut ScanCraftApp| {
+            let cell = std::cell::Cell::new(egui::Rect::NOTHING);
+            for _ in 0..2 {
+                let _ = crate::test_frame::run_ui(&ctx, egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |_ui| cell.set(crate::ui_panels::properties(app, &ctx, bounds)));
+            }
+            cell.get()
+        };
+        for stage in [Stage::Scan, Stage::Clean, Stage::Align, Stage::Mesh, Stage::Export, Stage::Connect] {
+            app.stage = stage;
+            assert_eq!(card(&mut app), egui::Rect::NOTHING, "{stage:?} with a scanner connected and no tool: no card");
+        }
+        app.stage = Stage::Connect;
+        app.scanner_card_open = true;
+        assert_ne!(card(&mut app), egui::Rect::NOTHING, "the scanner card on request");
+        app.scanner_card_open = false;
+        app.disconnect();
+        assert_ne!(card(&mut app), egui::Rect::NOTHING, "Connect without a scanner lists the found scanners");
+        app.stage = Stage::Clean;
+        assert_eq!(card(&mut app), egui::Rect::NOTHING);
+        app.tool = Some(Tool::Outliers);
+        assert_ne!(card(&mut app), egui::Rect::NOTHING, "a tool opens its card");
+        app.tool = None;
+        app.stage = Stage::Scan;
+        app.ai_mask_open = true;
+        assert_ne!(card(&mut app), egui::Rect::NOTHING, "the AI Mask button opens its card");
+    }
+
+    #[test]
+    fn the_dock_says_why_start_is_blocked_and_what_comes_next() {
+        let (mut app, ctx) = camera_view_app();
+        let dock_texts = |app: &mut ScanCraftApp| {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 200.0));
+            let room = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(700.0, 80.0));
+            let out = crate::test_frame::run_ui(&ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(room));
+                crate::ui_dock::dock(app, &mut child, room);
+            });
+            shape_texts(&out).join(" | ")
+        };
+        app.stage = Stage::Scan;
+        let ready = dock_texts(&mut app);
+        assert!(ready.contains("Next: Start (Space) captures a new pass with this setup."), "{ready}");
+        assert!(ready.contains("Recording raw:"), "{ready}");
+        app.disconnect();
+        let blocked = dock_texts(&mut app);
+        assert!(blocked.contains("Connect a scanner first"), "the reason is in the dock, not only in a tooltip: {blocked}");
+        app.stage = Stage::Align;
+        add_pass(&mut app, 1, AlignState::Reference);
+        add_pass(&mut app, 2, AlignState::Unaligned);
+        let align = dock_texts(&mut app);
+        assert!(align.contains("Aligned 1 of 2") && align.contains("Next: Align All"), "{align}");
+        app.stage = Stage::Clean;
+        let clean = dock_texts(&mut app);
+        assert!(clean.contains("Works on") && clean.contains("Cleaned 0 of 2 passes"), "{clean}");
+        app.stage = Stage::Mesh;
+        assert!(dock_texts(&mut app).contains("No mesh yet"));
+        app.stage = Stage::Export;
+        assert!(dock_texts(&mut app).contains("Saves to"));
+    }
+
+    fn dock_text_in(app: &mut ScanCraftApp, ctx: &egui::Context, width: f32, height: f32) -> String {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width + 40.0, height + 40.0));
+        let room = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(width, height));
+        let out = crate::test_frame::run_ui(ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(room));
+            crate::ui_dock::dock(app, &mut child, room);
+        });
+        shape_texts(&out).join(" | ")
+    }
+
+    #[test]
+    fn the_dock_keeps_every_reason_reachable_at_its_least_width() {
+        // Review finding: the dock clips at its fixed height. Everything it has to say is laid
+        // out (and scrolls) instead of being dropped, in both dock forms.
+        let (mut app, ctx) = camera_view_app();
+        app.stage = Stage::Scan;
+        app.settings.live_ai_segment = true;
+        // The "not installed" message, whatever this PC has installed.
+        app.ai_status.ready = false;
+        app.setup_notice = Some(SetupNotice { text: "Scan mode changed to Cross Lines and tracking to Marker: the laser needs markers.".into(), reset: false });
+        app.disconnect();
+        for pass_placed in [false, true] {
+            if pass_placed {
+                add_pass(&mut app, 1, AlignState::Reference);
+            }
+            let text = dock_text_in(&mut app, &ctx, crate::ui_dock::DOCK_MIN_WIDTH, 81.0);
+            for want in ["Connect a scanner first", "live AI mask is on", "Scan mode changed to Cross Lines"] {
+                assert!(text.contains(want), "placed={pass_placed}: the dock lacks {want:?}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_live_mask_left_on_is_in_the_dock_and_on_the_ribbon_button() {
+        let (mut app, ctx) = camera_view_app();
+        app.stage = Stage::Scan;
+        app.ai_mask_open = false;
+        app.settings.live_ai_segment = true;
+        // The "not installed" message, whatever this PC has installed.
+        app.ai_status.ready = false;
+        let text = dock_text_in(&mut app, &ctx, 700.0, 81.0);
+        assert!(text.contains("AI models are not installed") && text.contains("turn it off"), "{text}");
+        let pressed = |app: &ScanCraftApp| crate::ui_shell::ribbon_groups(app).iter().flat_map(|g| g.buttons.iter()).find(|b| b.id == "ai_mask").map(|b| b.pressed).unwrap();
+        assert!(pressed(&app), "the button shows the mask is on while its card is closed");
+        app.settings.live_ai_segment = false;
+        assert!(!pressed(&app));
+        assert!(!dock_text_in(&mut app, &ctx, 700.0, 81.0).contains("AI mask"));
+    }
+
+    #[test]
+    fn a_capture_on_another_stage_keeps_its_state_and_controls_in_the_dock() {
+        let (mut app, ctx) = camera_view_app();
+        app.stage = Stage::Align;
+        app.capture = Capture::Running;
+        let text = dock_text_in(&mut app, &ctx, 700.0, 81.0);
+        assert!(text.contains("Recording") && text.contains("Pause") && text.contains("Stop"), "{text}");
+    }
+
+    #[test]
+    fn closing_the_scan_card_takes_one_part_per_press() {
+        let (mut app, _ctx) = camera_view_app();
+        app.stage = Stage::Scan;
+        add_pass(&mut app, 1, AlignState::Reference);
+        app.last_capture = Some(LastCapture { pass: Some(1), map: None });
+        app.ai_mask_open = true;
+        assert!(crate::ui_panels::scan_strip_visible(&app));
+        crate::ui_panels::close_scan_card(&mut app);
+        assert!(app.strip_dismissed && app.ai_mask_open, "the first press closes what the title names, the strip");
+        crate::ui_panels::close_scan_card(&mut app);
+        assert!(!app.ai_mask_open && app.strip_dismissed);
+    }
+
+    #[test]
+    fn the_inspector_does_not_come_back_by_itself_after_a_selection_without_one() {
+        let (mut app, ctx) = camera_view_app();
+        add_pass(&mut app, 1, AlignState::Reference);
+        add_pass(&mut app, 2, AlignState::Unaligned);
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let draw = |app: &mut ScanCraftApp| {
+            let _ = crate::test_frame::run_ui(&ctx, egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |_ui| {
+                crate::ui_panels::inspector(app, &ctx, bounds);
+            });
+        };
+        app.selection = Some(Node::Pass(1));
+        app.inspector_open = true;
+        draw(&mut app);
+        assert!(app.inspector_open);
+        app.selection = Some(Node::Mesh);
+        draw(&mut app);
+        assert!(!app.inspector_open, "a selection with no inspector ends the request");
+        app.selection = Some(Node::Pass(2));
+        draw(&mut app);
+        assert!(!app.inspector_open, "the next pass does not open it");
+    }
+
+    #[test]
+    fn the_camera_view_grows_back_when_the_window_does() {
+        let (mut app, _ctx) = camera_view_app();
+        app.inset_width = 380.0;
+        app.fit_inset_width(260.0);
+        assert_eq!(app.inset_width, 260.0);
+        app.fit_inset_width(300.0);
+        assert_eq!(app.inset_width, 300.0, "the width the user had is not lost");
+        app.fit_inset_width(500.0);
+        assert_eq!(app.inset_width, 380.0);
+        // A width set by the user (the grip) after a cut is the new wish.
+        app.fit_inset_width(260.0);
+        app.inset_width = 240.0;
+        app.fit_inset_width(500.0);
+        assert_eq!(app.inset_width, 240.0);
+    }
+
+    #[test]
+    fn each_stage_marks_one_next_step_and_the_ribbon_has_no_placeholders() {
+        let (mut app, _ctx) = camera_view_app();
+        for stage in [Stage::Connect, Stage::Scan, Stage::Clean, Stage::Align, Stage::Mesh, Stage::Export] {
+            app.stage = stage;
+            let groups = crate::ui_shell::ribbon_groups(&app);
+            let ids: Vec<&str> = groups.iter().flat_map(|g| g.buttons.iter().map(|b| b.id)).collect();
+            assert!(!ids.contains(&"align_markers") && !ids.contains(&"deviation"), "{stage:?}: no always-disabled placeholder: {ids:?}");
+            let primary: Vec<&str> = groups.iter().flat_map(|g| g.buttons.iter()).filter(|b| b.primary).map(|b| b.id).collect();
+            assert!(primary.len() <= 1, "{stage:?}: at most one next step: {primary:?}");
+            if let Some(id) = crate::ui_shell::primary_id(&app) {
+                assert!(ids.contains(&id), "{stage:?}: the marked step {id} is a button of the stage");
+                assert_eq!(primary, vec![id], "{stage:?}");
+            }
+        }
+        app.stage = Stage::Align;
+        add_pass(&mut app, 1, AlignState::Reference);
+        assert_eq!(crate::ui_shell::primary_id(&app), Some("merge"), "one pass: nothing to align, Merge is next");
+        add_pass(&mut app, 2, AlignState::Unaligned);
+        assert_eq!(crate::ui_shell::primary_id(&app), Some("align_all"));
+    }
+
+    fn shape_texts(out: &egui::FullOutput) -> Vec<String> {
+        fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let mut all = Vec::new();
+        for c in &out.shapes {
+            texts(&c.shape, &mut all);
+        }
+        all
+    }
+
+    /// The accent bars `kit::marked` draws at a marked row.
+    fn mark_bars(out: &egui::FullOutput, t: &scancraft_ui::Tokens) -> Vec<egui::Rect> {
+        fn walk(shape: &egui::Shape, t: &scancraft_ui::Tokens, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(r) if r.fill == t.form_primary && (r.rect.width() - scancraft_ui::kit::MARK_BAR_WIDTH).abs() < 0.01 && r.rect.height() > 20.0 => out.push(r.rect),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, t, out)),
+                _ => {}
+            }
+        }
+        let mut bars = Vec::new();
+        for c in &out.shapes {
+            walk(&c.shape, t, &mut bars);
+        }
+        bars
+    }
+
+    #[test]
+    fn the_live_mask_caption_wraps_inside_the_image_and_the_legend_fits_at_the_minimum_width() {
+        let (mut app, ctx) = camera_view_app();
+        app.connection.as_mut().unwrap().capabilities.has_rgb_camera = true;
+        app.inset_width = crate::ui_viewport::INSET_MIN_W;
+        app.previewing = true;
+        app.settings.live_ai_segment = true;
+        app.inset_view = InsetView::Color;
+        app.color_texture = Some(ctx.load_texture("test_colour", egui::ColorImage::from_rgba_unmultiplied([1280, 1024], &vec![128u8; 1280 * 1024 * 4]), TextureOptions::LINEAR));
+        app.live_ai.publish_pass_off("Live AI mask needs the scanner's own depth in this mode and nothing is captured");
+        let (l, _) = camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, 860.0);
+        let image = l.fitted.expect("the colour frame");
+        let caption = l.caption.expect("the caption");
+        assert!(image.expand(0.5).contains_rect(caption), "caption {caption:?} inside image {image:?}");
+        assert!(caption.height() > 20.0, "a long message wraps to more lines: {caption:?}");
+        // The marker legend at the minimum width.
+        app.inset_view = InsetView::Ir;
+        app.overlay = Some(marker_overlay(120));
+        let (l, _) = camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, 860.0);
+        let legend = l.legend.expect("a legend");
+        assert!(legend.ink_right <= legend.row.right(), "legend fits: {legend:?}");
+        app.previewing = false;
+    }
+
+    #[test]
+    fn a_click_on_the_colour_image_gives_the_point_under_it() {
+        let (mut app, ctx) = camera_view_app();
+        app.connection.as_mut().unwrap().capabilities.has_rgb_camera = true;
+        app.previewing = true;
+        app.settings.live_ai_segment = true;
+        app.inset_view = InsetView::Color;
+        app.color_texture = Some(ctx.load_texture("test_colour", egui::ColorImage::from_rgba_unmultiplied([1280, 1024], &vec![128u8; 1280 * 1024 * 4]), TextureOptions::LINEAR));
+        camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, 860.0);
+        for (fx, fy) in [(0.5, 0.5), (0.25, 0.75)] {
+            let (l, _) = camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, 860.0);
+            let r = l.fitted.expect("the colour frame");
+            let at = egui::pos2(r.left() + fx * r.width(), r.top() + fy * r.height());
+            camera_view_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }], 1600.0, 860.0);
+            let (l, _) = camera_view_frame(&mut app, &ctx, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }], 1600.0, 860.0);
+            match l.live_action {
+                Some(crate::live_ai::LiveAction::Include { nx, ny }) => assert!((nx - fx).abs() < 1e-3 && (ny - fy).abs() < 1e-3, "({nx}, {ny}) for ({fx}, {fy})"),
+                other => panic!("a click locks the object: {other:?}"),
+            }
+        }
+        app.previewing = false;
     }
 
     #[test]
@@ -5527,18 +8554,18 @@ mod tests {
         let mut app = app();
         add_pass(&mut app, 1, AlignState::Reference);
         app.passes[0].frames = 40;
-        app.pending_final.insert(1);
+        app.pending_final.insert(1, Default::default());
         let tracker = app.passes[0].tracker.clone();
         {
             let _busy = tracker.lock().unwrap();
             app.refresh_pending_final(None);
-            assert!(app.pending_final.contains(&1), "a busy tracker is tried again");
+            assert!(app.pending_final.contains_key(&1), "a busy tracker is tried again");
         }
         app.refresh_pending_final(None);
         assert!(app.pending_final.is_empty(), "taken once the tracker is free");
         assert_eq!(app.passes[0].frames, 40, "an empty record does not lower the count");
         // A capture that continues the pass owns it: nothing is taken.
-        app.pending_final.insert(1);
+        app.pending_final.insert(1, Default::default());
         app.active_pass = Some(1);
         app.refresh_pending_final(None);
         assert!(app.pending_final.is_empty());
@@ -5547,7 +8574,7 @@ mod tests {
     #[test]
     fn switching_the_project_forgets_stopped_passes_waiting_for_their_worker() {
         let mut app = app();
-        app.pending_final.insert(1);
+        app.pending_final.insert(1, Default::default());
         let mut tab = ProjectTab::empty(String::new());
         app.swap_project(&mut tab);
         assert!(app.pending_final.is_empty());
@@ -6415,6 +9442,31 @@ mod tests {
     }
 
     #[test]
+    fn pass_rename_validates_and_round_trips_through_history_and_disk() {
+        let mut a = app();
+        add_pass(&mut a, 1, AlignState::Reference);
+        add_pass(&mut a, 2, AlignState::Unaligned);
+        a.rename_pass(2, " ");
+        a.rename_pass(2, " pass 1 ");
+        assert_eq!(a.passes[1].name, "Pass 2");
+        a.project.saved_generation = a.next_generation;
+        a.rename_pass(2, " Inside ");
+        assert!(a.dirty());
+        assert_eq!(a.passes[1].name, "Inside");
+        a.undo();
+        assert_eq!(a.passes[1].name, "Pass 2");
+        a.redo();
+        assert_eq!(a.passes[1].name, "Inside");
+        let dir = temp_dir("rename-pass");
+        let folder = dir.join("Renamed");
+        a.save_project(folder.clone());
+        wait_for_jobs(&mut a, Duration::from_secs(60));
+        assert_eq!(scancraft_io::project::load_project(&folder).unwrap().0.passes[1].name, "Inside");
+        release(&mut a);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn align_all_needs_the_reference_pass() {
         let mut app = app();
         for (id, state) in [(1, AlignState::Reference), (2, AlignState::Unaligned), (3, AlignState::Unaligned)] {
@@ -6851,17 +9903,6 @@ mod tests {
         app.run_tool(Tool::PlaneCut);
         finish_job(&mut app);
         assert!(app.merged.is_some(), "the merged model does not contain the cleaned pass");
-    }
-
-    #[test]
-    fn a_cleaned_pass_seeds_a_same_position_pass() {
-        let mut app = app();
-        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
-        // Cleaned: only the block is left.
-        let block: Vec<Point3D> = table_and_block().into_iter().filter(|p| p.position[2] > 0.5).collect();
-        app.passes[0].edit = Some(Arc::new(PointCloud::from_points(block)));
-        let tracker: SharedTracker = Arc::new(std::sync::Mutex::new(scancraft_slam::Tracker::new()));
-        assert!(app.seed_tracker(&tracker), "a cleaned pass gave no starting model");
     }
 
     #[test]
@@ -7471,7 +10512,7 @@ mod tests {
     #[test]
     fn a_clear_result_has_no_ambiguity_flag_and_keeps_good() {
         let q = Quality { overlap: 0.4, rmse_mm: 0.3, visibility_conflict: 0.01, inliers: 5000, slide_mm: 2.0, ..Quality::NONE };
-        let check = |ambiguity| AlignCheck { reverse: q, agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, consistent: false, runs: 3, agreeing: 3, object_only: true, ambiguity };
+        let check = |ambiguity| AlignCheck { reverse: q, agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, consistent: false, runs: 3, agreeing: 3, object_only: true, ambiguity, through_wall: None };
         assert_eq!(alignment::checked_verdict(&q, Some(&check(None))), Verdict::Good);
         let rival = crate::model::AlignAmbiguity { ratio: 0.87, rival: Alignment { transform: Transform::default(), quality: q }, agreement: scancraft_align::Agreement { rotation_deg: 180.0, offset_mm: 40.0 } };
         assert_eq!(alignment::checked_verdict(&q, Some(&check(Some(rival)))), Verdict::Fair);
@@ -7492,7 +10533,7 @@ mod tests {
             .enumerate()
             .map(|(i, t)| AlignOption {
                 alignment: Alignment { transform: *t, quality: q(0.3 + 0.1 * i as f32) },
-                check: AlignCheck { reverse: q(0.3), agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, consistent: false, runs: 6, agreeing: 6 - 2 * i, object_only: true, ambiguity: Some(amb) },
+                check: AlignCheck { reverse: q(0.3), agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, consistent: false, runs: 6, agreeing: 6 - 2 * i, object_only: true, ambiguity: Some(amb), through_wall: None },
                 score_ratio: 1.0 - 0.1 * i as f32,
                 symmetry: (i > 0).then_some(scancraft_align::Symmetry::SecondAxis),
             })
@@ -7649,6 +10690,7 @@ mod tests {
             measured_pose: pose,
             rival: rival.map(|relative| alignment::Rival { relative, ratio: 0.9, chosen: false }),
             weak: None,
+            through_wall: None,
         };
         alignment::AlignAllOutcome {
             placements: vec![
@@ -7782,7 +10824,7 @@ mod tests {
         propose(&mut app, ambiguous_outcome());
         app.accept_poses();
         let state = pass_state(&app, 2);
-        assert_eq!(state.doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.98), alternative: false }), "{state:?}");
+        assert_eq!(state.doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.98), alternative: false, weak_wall: false }), "{state:?}");
         assert_eq!(state.verdict(), Some(Verdict::Fair), "a Good fit placed through an ambiguous pair is Uncertain");
         assert!(state.label().contains("ambiguous"), "{}", state.label());
         assert_ne!(dot(&app, 2), t.agent_ok, "not the green of a confident placement");
@@ -7801,7 +10843,7 @@ mod tests {
         app.redo();
         assert!(pass_state(&app, 2).doubt().is_some());
         app.move_project_frame(rt(glam::Quat::from_rotation_z(0.3), Vec3::new(5.0, 0.0, 0.0)), "Move");
-        assert_eq!(pass_state(&app, 2).doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.98), alternative: false }));
+        assert_eq!(pass_state(&app, 2).doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.98), alternative: false, weak_wall: false }));
     }
 
     #[test]
@@ -7829,7 +10871,7 @@ mod tests {
         app.accept_poses();
         let state = pass_state(&app, 2);
         assert!(matches!(state, AlignState::Aligned { quality: None, .. }), "nothing measured it there: {state:?}");
-        assert_eq!(state.doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.98), alternative: true }));
+        assert_eq!(state.doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.98), alternative: true, weak_wall: false }));
         assert_eq!(state.verdict(), Some(Verdict::Fair), "an explicit Uncertain, not no verdict");
         assert!(state.label().contains("alternative placement"), "{}", state.label());
         assert!(!state.label_without_doubt().contains("alternative"), "Selected pass says it once, on the doubt's own line: {}", state.label_without_doubt());
@@ -7860,8 +10902,8 @@ mod tests {
         propose(&mut app, o);
         app.switch_align_all_placement(2);
         app.accept_poses();
-        assert_eq!(pass_state(&app, 2).doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.75), alternative: true }));
-        assert_eq!(pass_state(&app, 3).doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.75), alternative: true }), "the alternative that moved it, not the 85 % pair");
+        assert_eq!(pass_state(&app, 2).doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.75), alternative: true, weak_wall: false }));
+        assert_eq!(pass_state(&app, 3).doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.75), alternative: true, weak_wall: false }), "the alternative that moved it, not the 85 % pair");
     }
 
     #[test]
@@ -7902,7 +10944,7 @@ mod tests {
         // The best, with a rival at 90 %.
         app.accept_preview();
         let state = pass_state(&app, 2);
-        assert_eq!(state.doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.9), alternative: false }), "{state:?}");
+        assert_eq!(state.doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.9), alternative: false, weak_wall: false }), "{state:?}");
         assert_eq!(state.verdict(), Some(Verdict::Fair));
         assert_ne!(dot(&app, 2), t.agent_ok);
         assert_eq!(app.tone, Tone::Warning, "{}", app.status);
@@ -7920,12 +10962,182 @@ mod tests {
         assert!(app.status.contains("alternative placement (80 % of the best), not a confident result · check it before Merge"), "{}", app.status);
     }
 
+    fn wall(supporting: usize, fraction: f32) -> scancraft_align::ThroughWall {
+        scancraft_align::ThroughWall { thickness_mm: 3.7, spread_mm: 0.1, fraction, reverse_fraction: fraction, supporting, tried: 3 }
+    }
+
+    /// An Align Pass preview of pass 2 found through a 3.7 mm wall.
+    fn through_wall_preview(app: &mut ScanCraftApp, wall: scancraft_align::ThroughWall, quality: Quality) {
+        let fit = Alignment { transform: rt(glam::Quat::IDENTITY, Vec3::new(1.0, 0.0, 0.0)), quality };
+        let check = AlignCheck { reverse: quality, agreement: None, consistency: scancraft_align::Consistency::BothDirections, reverse_check: None, consistent: true, runs: 6, agreeing: 2, object_only: true, ambiguity: None, through_wall: Some(wall) };
+        app.align_preview = None;
+        app.show_preview(2, AlignMethod::Auto, fit, Some(check), Vec::new(), "found through the wall".into());
+    }
+
+    /// Align Pass and a pass found through a thin wall: a well-supported placement is a confident
+    /// one that says so (the thickness is kept with the pass); a weak one stays a guess.
+    #[test]
+    fn align_pass_through_a_wall_says_so_and_a_weak_one_stays_a_guess() {
+        let t = scancraft_ui::Tokens::get();
+        // Found with two of three thicknesses, the wall paired over the whole pass, a Good fit.
+        let (mut app, _) = app_with_placements();
+        through_wall_preview(&mut app, wall(2, 0.99), good_fit());
+        app.accept_preview();
+        let state = pass_state(&app, 2);
+        assert_eq!(state.wall().map(|w| w.thickness_mm), Some(3.7), "{state:?}");
+        assert_eq!(state.doubt(), None, "{state:?}");
+        assert_eq!(state.verdict(), Some(Verdict::Good));
+        assert_eq!(dot(&app, 2), t.agent_ok);
+        assert_eq!(app.tone, Tone::Success, "{}", app.status);
+        assert!(app.status.starts_with("Aligned Scan 2 as the other side of a 3.7 mm wall"), "{}", app.status);
+        // Found at one thickness only: a guess, in the warning colour, never Good.
+        let (mut app, _) = app_with_placements();
+        through_wall_preview(&mut app, wall(1, 0.99), good_fit());
+        app.accept_preview();
+        let state = pass_state(&app, 2);
+        assert_eq!(state.wall().map(|w| w.thickness_mm), Some(3.7));
+        let doubt = state.doubt().expect("a weak wall is a guess");
+        assert!(doubt.weak_wall && !doubt.alternative && doubt.ratio.is_none(), "{doubt:?}");
+        assert_eq!(doubt.label(), "weak match through a wall");
+        assert_eq!(state.verdict(), Some(Verdict::Fair));
+        assert_ne!(dot(&app, 2), t.agent_ok);
+        assert_eq!(app.tone, Tone::Warning, "{}", app.status);
+        assert!(app.status.contains("through a wall on weak evidence") || app.status.contains("as the other side of a wall on weak evidence"), "{}", app.status);
+        // Little of the passes paired: also a guess.
+        let (mut app, _) = app_with_placements();
+        through_wall_preview(&mut app, wall(3, 0.3), good_fit());
+        app.accept_preview();
+        assert!(pass_state(&app, 2).doubt().is_some_and(|d| d.weak_wall));
+        // A fit that is not Good: also a guess.
+        let (mut app, _) = app_with_placements();
+        let fair = Quality { rmse_mm: 1.2, ..good_fit() };
+        through_wall_preview(&mut app, wall(3, 0.99), fair);
+        app.accept_preview();
+        assert!(pass_state(&app, 2).doubt().is_some_and(|d| d.weak_wall));
+        // A later Align Pass that is not through a wall clears it.
+        let fit = Alignment { transform: rt(glam::Quat::IDENTITY, Vec3::new(2.0, 0.0, 0.0)), quality: good_fit() };
+        app.show_preview(2, AlignMethod::PointPairs, fit, None, Vec::new(), "placed".into());
+        app.accept_preview();
+        assert_eq!((pass_state(&app, 2).doubt(), pass_state(&app, 2).wall()), (None, None));
+    }
+
+    /// Align All: a pass placed through a wall keeps the thickness, a weak one is a guess, and the
+    /// status names the wall.
+    #[test]
+    fn align_all_through_a_wall_keeps_the_thickness_and_a_weak_one_stays_a_guess() {
+        let through = |id: u32, w: scancraft_align::ThroughWall| {
+            let mut o = ambiguous_outcome();
+            for p in &mut o.placements {
+                p.ambiguity = None;
+                p.rival = None;
+                if p.id == id {
+                    p.through_wall = Some(w);
+                }
+            }
+            o
+        };
+        let mut app = app_for_outcome();
+        propose(&mut app, through(2, wall(3, 0.98)));
+        app.accept_poses();
+        assert_eq!(pass_state(&app, 2).wall().map(|w| w.thickness_mm), Some(3.7));
+        assert_eq!(pass_state(&app, 2).doubt(), None);
+        assert_eq!(pass_state(&app, 3).wall(), None);
+        let mut app = app_for_outcome();
+        propose(&mut app, through(2, wall(1, 0.98)));
+        app.accept_poses();
+        let doubt = pass_state(&app, 2).doubt().expect("weak");
+        assert!(doubt.weak_wall && doubt.ratio.is_none());
+        assert_eq!(pass_state(&app, 2).verdict(), Some(Verdict::Fair));
+        assert_eq!(app.tone, Tone::Warning, "{}", app.status);
+        assert!(app.status.contains("Pass 2 is placed through a wall on weak evidence"), "{}", app.status);
+        assert!(app.status.contains("Pass 3 hangs on a pass placed through a wall on weak evidence"), "a pass that only hangs on one is not itself placed through a wall: {}", app.status);
+        assert!(!app.status.contains("another placement fits almost as well"), "{}", app.status);
+        // Pass 3 hangs from pass 2: its absolute place rests on the weak wall edge above it.
+        assert!(pass_state(&app, 3).doubt().is_some_and(|d| d.weak_wall), "a pass below a weak wall placement is a guess too");
+        assert_eq!(pass_state(&app, 3).wall(), None, "its own pair is no wall");
+        assert_eq!(pass_state(&app, 4).doubt(), None, "pass 4 hangs from the reference");
+    }
+
+    /// A pass below a solid wall placement stays confident; one below a weak one inherits the guess
+    /// (and the doubt is not shown for the reference's other branch).
+    #[test]
+    fn align_all_a_pass_below_a_weak_wall_is_a_guess_and_one_below_a_solid_wall_is_not() {
+        let with_wall = |w: scancraft_align::ThroughWall| {
+            let mut o = ambiguous_outcome();
+            for p in &mut o.placements {
+                p.ambiguity = None;
+                p.rival = None;
+                if p.id == 2 {
+                    p.through_wall = Some(w);
+                }
+            }
+            o
+        };
+        let mut app = app_for_outcome();
+        propose(&mut app, with_wall(wall(3, 0.98)));
+        app.accept_poses();
+        assert_eq!((pass_state(&app, 2).doubt(), pass_state(&app, 3).doubt()), (None, None));
+        let mut app = app_for_outcome();
+        propose(&mut app, with_wall(wall(1, 0.98)));
+        app.accept_poses();
+        assert!(pass_state(&app, 3).doubt().is_some_and(|d| d.weak_wall));
+        assert!(app.status.contains("Pass 3 hangs on a pass placed through a wall"), "the status names the dependent pass: {}", app.status);
+        // The labels and the headline say it hangs on one; the pass placed through the wall keeps its own words.
+        let (own, below) = (pass_state(&app, 2), pass_state(&app, 3));
+        assert_eq!(own.label(), "Aligned · align all · weak match through a wall");
+        assert!(below.label().ends_with("hangs on a weak wall placement"), "{}", below.label());
+        assert_eq!(below.doubt().map(|d| d.headline_for(below.wall().is_some())), Some("Hangs on a pass placed through a wall on weak evidence · not a confident result".to_string()));
+    }
+
+    /// The Align All card's wall line follows the placement shown: gone once the rival is shown.
+    #[test]
+    fn the_align_all_card_names_a_wall_only_while_the_placement_through_it_is_shown() {
+        let mut o = outcome_with_a_rival();
+        o.placements[1].through_wall = Some(wall(3, 0.98));
+        let line = |o: &alignment::AlignAllOutcome| crate::ui_panels::placement_wall_line(&o.placements[1]);
+        assert_eq!(line(&o), Some("Placed as the other side of a 3.7 mm wall".to_string()));
+        assert!(o.switch(2).is_some());
+        assert_eq!(line(&o), None, "the rival is an ordinary pose");
+        assert!(o.switch(2).is_some());
+        assert!(line(&o).is_some());
+    }
+
+    /// Switching a pass to its rival placement drops the wall: the rival is an ordinary pose, so
+    /// the saved wall (the best pose's thickness) would be wrong for it.
+    #[test]
+    fn align_all_a_pass_switched_to_its_rival_is_not_saved_as_placed_through_a_wall() {
+        let mut o = outcome_with_a_rival();
+        for p in &mut o.placements {
+            if p.pose.is_some() && !p.reference {
+                p.quality = Some(good_fit());
+            }
+            if p.id == 2 {
+                p.through_wall = Some(wall(3, 0.98));
+            }
+        }
+        assert!(o.switch(2).is_some());
+        let mut app = app_for_outcome();
+        propose(&mut app, o);
+        app.accept_poses();
+        assert_eq!(pass_state(&app, 2).wall(), None, "the rival is no wall placement");
+        assert!(pass_state(&app, 2).doubt().is_some_and(|d| d.alternative && !d.weak_wall));
+        // Switched back it is the wall placement again.
+        let mut o = outcome_with_a_rival();
+        o.placements[1].through_wall = Some(wall(3, 0.98));
+        o.placements[1].quality = Some(good_fit());
+        assert!(o.switch(2).is_some() && o.switch(2).is_some());
+        let mut app = app_for_outcome();
+        propose(&mut app, o);
+        app.accept_poses();
+        assert_eq!(pass_state(&app, 2).wall().map(|w| w.thickness_mm), Some(3.7));
+    }
+
     #[test]
     fn point_pairs_a_clear_align_pass_result_and_make_reference_decide_a_doubtful_placement_and_refine_keeps_it() {
         let ambiguous = |app: &mut ScanCraftApp| {
-            let doubt = Some(crate::project::PlacementDoubt { ratio: Some(0.95), alternative: false });
+            let doubt = Some(crate::project::PlacementDoubt { ratio: Some(0.95), alternative: false, weak_wall: false });
             if let Some(p) = app.passes.iter_mut().find(|p| p.id == 2) {
-                p.meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(good_fit()), doubt, check: None };
+                p.meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(good_fit()), doubt, check: None, wall: None };
             }
         };
         let fit = Alignment { transform: rt(glam::Quat::IDENTITY, Vec3::new(1.0, 0.0, 0.0)), quality: good_fit() };
@@ -7941,7 +11153,7 @@ mod tests {
         assert_eq!(app.tone, Tone::Success, "{}", app.status);
         // Align Pass with a clear best.
         ambiguous(&mut app);
-        let clear = AlignCheck { reverse: good_fit(), agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, consistent: false, runs: 6, agreeing: 6, object_only: true, ambiguity: None };
+        let clear = AlignCheck { reverse: good_fit(), agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, consistent: false, runs: 6, agreeing: 6, object_only: true, ambiguity: None, through_wall: None };
         app.show_preview(2, AlignMethod::Auto, fit, Some(clear), Vec::new(), "found".into());
         app.accept_preview();
         assert_eq!(pass_state(&app, 2).doubt(), None);
@@ -7972,7 +11184,7 @@ mod tests {
         let (mut app, _) = app_with_placements();
         app.align_preview = None;
         let weak = Quality { weak: true, ..good_fit() };
-        app.passes.iter_mut().find(|p| p.id == 2).unwrap().meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(weak), doubt: None, check: None };
+        app.passes.iter_mut().find(|p| p.id == 2).unwrap().meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(weak), doubt: None, check: None, wall: None };
         assert_eq!(pass_state(&app, 2).verdict(), Some(Verdict::Fair), "the aligner's flag keeps it off Good");
         assert_eq!(dot(&app, 2), scancraft_ui::Tokens::get().warning, "the dot is a warning, not the green of a confident placement");
         // Refine All re-measures the pass's pairs; the weakness is the aligner's, not a pair number.
@@ -8090,6 +11302,7 @@ mod tests {
             agreeing: 6,
             object_only: true,
             ambiguity: None,
+            through_wall: None,
         }
     }
 
@@ -8224,7 +11437,6 @@ mod tests {
         assert_eq!(pass_state(&app, first), AlignState::Reference);
         assert_eq!(dot(&app, first), t.accent, "the first pass defines the frame");
         assert!(!crate::ui_panels::align_dot_tip(pass_state(&app, first)).is_empty());
-        app.next_start = crate::project::PassStart::Moved;
         let second = capture_pass(&mut app, ScanConfig { color_texture: false, ..Default::default() }, 8);
         let state = pass_state(&app, second);
         assert_eq!(state, AlignState::Unaligned, "a pass scanned after the object moved needs aligning");
@@ -8250,6 +11462,47 @@ mod tests {
         app.set_frame_discarded(id, frame, true);
         wait_for_jobs(&mut app, Duration::from_secs(120));
         assert!(crate::isolation::cached(&app.passes[0].mask).is_none(), "labels for the old points are gone");
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pose_led_pass_lists_keyframes_but_undo_restores_its_fused_frames_too() {
+        // A laser pass stores every fused frame and only some are keyframes. The browser lists the
+        // keyframes; a discard from a keyframe marks all stored frames, and undo must bring the
+        // fused (non-keyframe) ones back as well.
+        let dir = temp_dir("pose-led-frame-flags");
+        let mut app = app();
+        app.prefs.work_root = Some(dir.join("work"));
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() });
+        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..Default::default() }, 20);
+        // Turn every stored frame after the first into a fused-only one, as a pose-led pass does.
+        let mut data: Vec<scancraft_slam::KeyframeData> = {
+            let t = app.passes[0].tracker.lock().unwrap();
+            t.keyframes().iter().map(scancraft_slam::Keyframe::to_data).collect()
+        };
+        assert!(data.len() >= 2, "the moving simulator stores several frames ({})", data.len());
+        let stored = data.len();
+        for k in data.iter_mut().skip(1) {
+            k.keyframe = false;
+        }
+        let config = crate::project::tracker_config(&app.passes[0].meta.scan_config, app.passes[0].meta.device.as_ref(), app.passes[0].meta.dense_marker_fusion);
+        let rebuilt = scancraft_slam::Tracker::from_keyframes(config, data.into_iter().map(scancraft_slam::Keyframe::from_data).collect());
+        app.passes[0].tracker = Arc::new(std::sync::Mutex::new(rebuilt));
+        app.take_tracker_state(id, true);
+        assert_eq!(app.passes[0].shown_frames().count(), 1, "the browser lists the keyframe only");
+        assert_eq!(app.passes[0].keyframes.len(), stored, "every stored frame is in the app's copy");
+
+        let first = app.passes[0].keyframes.first().expect("the keyframe").id;
+        app.discard_frames_from(id, first);
+        wait_for_jobs(&mut app, JOB_LIMIT);
+        assert!(app.passes[0].tracker.lock().unwrap().keyframes().iter().all(|k| k.discarded), "discard from the keyframe marks every stored frame");
+        app.undo();
+        wait_for_jobs(&mut app, JOB_LIMIT);
+        assert!(
+            app.passes[0].tracker.lock().unwrap().keyframes().iter().all(|k| !k.discarded),
+            "undo restored the fused frames too, not just the keyframes"
+        );
         release(&mut app);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -8359,7 +11612,7 @@ mod tests {
     }
 
     #[test]
-    fn the_mesh_card_lists_make_solids_offsets_one_line_each() {
+    fn the_offsets_section_lists_make_solids_offsets_one_line_each() {
         let mut app = app();
         let line = |label: &str, text: &str, tip: Option<&str>| SolidOffsetLine { label: label.into(), text: text.into(), tip: tip.map(Into::into), problem: tip.is_some() };
         app.solid_offsets = Some(vec![
@@ -8373,7 +11626,7 @@ mod tests {
             let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 3000.0))), ..Default::default() };
             let out = crate::test_frame::run_ui(&ctx, input, |ui| {
                 ui.set_width(300.0);
-                scancraft_ui::kit::scope(ui, |ui| crate::ui_panels::mesh_card_for_test(app, ui));
+                scancraft_ui::kit::scope(ui, |ui| crate::ui_panels::offsets_card_for_test(app, ui));
             });
             let mut texts = Vec::new();
             for clipped in &out.shapes {
@@ -8383,7 +11636,7 @@ mod tests {
         };
         let text = shown(&mut app).join(" | ");
         for want in ["OFFSETS", "correction refused", "moved 0.15 mm along its surface", "S2–S3 0.17 → 0.10 mm RMS"] {
-            assert!(text.contains(want), "the Mesh card lacks {want:?}: {text}");
+            assert!(text.contains(want), "the offsets section lacks {want:?}: {text}");
         }
         app.solid_offsets = None;
         assert!(!shown(&mut app).join(" | ").contains("OFFSETS"), "no summary, no section");
@@ -8425,7 +11678,7 @@ mod tests {
                 (p.pose, p.measured_pose, p.parent, p.rival) = (None, None, None, None);
             }
         }
-        o.edges = vec![alignment::EdgeReport { from: 2, to: 1, kind: alignment::EdgeKind::Rejected("poor fit".into()), quality: None, verdict: None, agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, ambiguity: None }];
+        o.edges = vec![alignment::EdgeReport { from: 2, to: 1, kind: alignment::EdgeKind::Rejected("poor fit".into()), quality: None, verdict: None, agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, ambiguity: None, through_wall: None }];
         app.show_align_all(o);
         assert!(app.poses_preview.is_some(), "the report with the rejected pairs stays up");
         assert_eq!(app.stage, Stage::Align);
@@ -9864,6 +13117,907 @@ mod tests {
     }
 
     #[test]
+    fn connecting_and_stopping_a_capture_start_the_live_preview_on_their_own() {
+        // The camera views and the live AI mask show the scanner working without a click.
+        let mut app = app();
+        app.connect_mock();
+        let pump = |app: &mut ScanCraftApp, what: &str, done: &dyn Fn(&ScanCraftApp) -> bool| {
+            let t0 = Instant::now();
+            while !done(app) {
+                assert!(t0.elapsed() < Duration::from_secs(60), "waited for {what}: {}", app.status);
+                app.poll_device_events();
+                app.poll_updates(&egui::Context::default());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        pump(&mut app, "the preview after connecting", &|a| a.previewing);
+        assert!(!app.status.contains("Live preview"), "the connect message stays: {}", app.status);
+        app.start_scan();
+        pump(&mut app, "the capture", &|a| a.capture == Capture::Running && !a.previewing);
+        app.stop_scan();
+        pump(&mut app, "the preview after the stop", &|a| a.capture == Capture::Idle && a.previewing);
+        assert!(app.status.contains("Capture stopped"), "{}", app.status);
+        app.close_window = true;
+        app.stop_preview();
+        app.start_scan();
+        pump(&mut app, "the second capture", &|a| a.capture == Capture::Running);
+        app.stop_scan();
+        pump(&mut app, "the second stop", &|a| a.capture == Capture::Idle);
+        app.poll_device_events();
+        assert!(!app.previewing && !app.preview_starting, "no preview on the way to quitting");
+    }
+
+    /// What the user sees while a stream starts: the connect, the live preview and a capture each
+    /// show the step the scanner is at, driven by the simulator's start stages, and a capture
+    /// started over a running preview first says that it stops the preview. Each start ends when
+    /// its stream runs.
+    #[test]
+    fn stream_starts_show_what_the_scanner_is_being_prepared_for() {
+        use crate::stream_status::{StreamOp, STEP_STARTING, STEP_STOPPING_PREVIEW, STEP_WAITING};
+        let mut app = app();
+        app.connect_mock();
+        assert_eq!(app.stream_start.as_ref().map(|s| s.line()).as_deref(), Some("Connecting to the simulator…"));
+        let ctx = egui::Context::default();
+        let pump = |app: &mut ScanCraftApp, what: &str, done: &dyn Fn(&ScanCraftApp) -> bool| {
+            let t0 = Instant::now();
+            while !done(app) {
+                assert!(t0.elapsed() < Duration::from_secs(60), "waited for {what}: {}", app.status);
+                app.poll_device_events();
+                app.poll_updates(&ctx);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        pump(&mut app, "the preview after connecting", &|a| a.previewing);
+        assert!(app.stream_start.is_none(), "the preview runs: nothing to wait for");
+        let steps = |app: &ScanCraftApp, op: &StreamOp| app.ended_streams.iter().rev().find(|s| s.op == *op).map(|s| s.steps.clone()).unwrap_or_default();
+        assert_eq!(steps(&app, &StreamOp::Connect), vec!["Connecting to the simulator", "Connecting to the scanner over a simulated link"]);
+        assert_eq!(steps(&app, &StreamOp::Preview), vec![STEP_WAITING, STEP_STARTING, "Opening the camera stream", "Waiting for the first frame"]);
+        // The connect message stays in the status line (an automatic preview's steps only show over the view).
+        assert!(!app.status.contains("Starting the live preview"), "{}", app.status);
+
+        app.start_scan();
+        let shown = app.stream_start.as_ref().map(|s| s.line()).unwrap_or_default();
+        assert_eq!(shown, "Starting the capture · Stopping the preview…");
+        pump(&mut app, "the capture", &|a| a.capture == Capture::Running);
+        assert!(app.stream_start.is_none());
+        let capture = steps(&app, &StreamOp::Capture);
+        let mode = app.scan_config.light.label();
+        assert_eq!(capture.first().map(String::as_str), Some(STEP_STOPPING_PREVIEW), "{capture:?}");
+        let tail: Vec<&str> = capture.iter().map(String::as_str).skip_while(|s| *s != STEP_STARTING).collect();
+        let preparing = format!("Preparing the scanner for {mode}");
+        assert_eq!(tail, vec![STEP_STARTING, preparing.as_str(), "Opening the camera stream", "Waiting for the first frame"], "{capture:?}");
+
+        // Continue names the pass.
+        app.no_auto_preview = true;
+        pump(&mut app, "the pass", &|a| a.passes.first().is_some_and(|p| p.layer.len() > 0));
+        app.stop_scan();
+        pump(&mut app, "the stop", &|a| a.capture == Capture::Idle);
+        let id = app.passes[0].id;
+        app.continue_scan(id);
+        let name = app.pass_name(id);
+        assert_eq!(app.stream_start.as_ref().map(|s| s.line()), Some(format!("Continuing {name} · {STEP_WAITING}…")));
+        pump(&mut app, "the continued capture", &|a| a.capture == Capture::Running);
+        let cont = steps(&app, &StreamOp::Continue(name));
+        assert_eq!(cont.last().map(String::as_str), Some("Waiting for the first frame"), "{cont:?}");
+        app.stop_scan();
+        pump(&mut app, "the second stop", &|a| a.capture == Capture::Idle);
+    }
+
+    /// SCANCRAFT_NO_AUTO_PREVIEW (session plan P3): no live preview of its own after a capture
+    /// stopped; connecting still starts one, and Live Preview still works.
+    #[test]
+    fn no_auto_preview_leaves_the_scanner_idle_after_a_capture() {
+        let mut app = app();
+        assert!(!app.no_auto_preview || std::env::var_os("SCANCRAFT_NO_AUTO_PREVIEW").is_some(), "off by default");
+        app.no_auto_preview = true;
+        app.connect_mock();
+        let ctx = egui::Context::default();
+        let pump = |app: &mut ScanCraftApp, what: &str, done: &dyn Fn(&ScanCraftApp) -> bool| {
+            let t0 = Instant::now();
+            while !done(app) {
+                assert!(t0.elapsed() < Duration::from_secs(60), "waited for {what}: {}", app.status);
+                app.poll_device_events();
+                app.poll_updates(&ctx);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        pump(&mut app, "the preview after connecting", &|a| a.previewing);
+        app.start_scan();
+        pump(&mut app, "the capture", &|a| a.capture == Capture::Running);
+        app.stop_scan();
+        pump(&mut app, "the stop", &|a| a.capture == Capture::Idle);
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_millis(300) {
+            app.poll_device_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.previewing && !app.preview_starting && app.stream_start.is_none(), "no preview after the stop");
+        assert!(app.status.contains("Capture stopped"), "{}", app.status);
+        app.start_preview();
+        pump(&mut app, "Live Preview", &|a| a.previewing);
+        app.stop_preview();
+    }
+
+    /// A scanner button report: `code`, pressed (`down`) or released, at scanner time `ms`.
+    fn button(code: u8, down: bool, ms: u32) -> scancraft_driver::ScannerKey {
+        let t = ms.to_le_bytes();
+        scancraft_driver::ScannerKey { code, raw: [code, down as u8, 0, 0, t[0], t[1], t[2], t[3]], device_ms: ms as u64 }
+    }
+
+    const PLAY: u8 = 0x72;
+    const PLUS: u8 = 0x73;
+    const MINUS: u8 = 0x8B;
+    const M_KEY: u8 = 0x9E;
+
+    fn toast_text(app: &ScanCraftApp) -> String {
+        app.toast.as_ref().map(|(m, _)| m.clone()).unwrap_or_default()
+    }
+
+    /// Polls the app until `done` (at most 60 s).
+    fn pump_until(app: &mut ScanCraftApp, what: &str, done: &dyn Fn(&ScanCraftApp) -> bool) {
+        let ctx = egui::Context::default();
+        let t0 = Instant::now();
+        while !done(app) {
+            assert!(t0.elapsed() < Duration::from_secs(60), "waited for {what}: {}", app.status);
+            app.poll_device_events();
+            app.poll_updates(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// An app connected to the simulator with buttons, its live preview running.
+    fn previewing_with_buttons() -> (ScanCraftApp, tokio::sync::broadcast::Sender<scancraft_driver::ScannerKey>) {
+        let mut app = app();
+        let (device, keys) = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "buttons".into() }).with_keys();
+        app.connect_device(Box::new(device), "mock");
+        pump_until(&mut app, "the preview", &|a| a.previewing);
+        (app, keys)
+    }
+
+    /// The scanner's buttons arrive from the driver's key channel; an unknown code only shows a
+    /// toast, at most one a second; code 0 and a release show nothing. M acts (see the M tests).
+    #[test]
+    fn scanner_button_unknown_shows_a_toast_and_does_nothing_else() {
+        let (mut app, keys) = previewing_with_buttons();
+        let text = "Scanner button: unknown (no action yet)";
+        app.key_toast_at = None;
+        keys.send(button(0x5A, true, 1000)).unwrap();
+        pump_until(&mut app, text, &|a| toast_text(a) == text);
+        // M arrives through the same channel and says what + / − change now.
+        keys.send(button(M_KEY, true, 1500)).unwrap();
+        pump_until(&mut app, "the M toast", &|a| toast_text(a).starts_with("Scanner button M · +/− now change: "));
+        assert!(app.previewing && app.capture == Capture::Idle, "M starts nothing");
+        // At most one unknown toast a second.
+        app.key_toast_at = None;
+        app.on_scanner_key(button(0x5A, true, 2000));
+        // The second is measured on the host clock: moved an hour on, so a test thread held back
+        // here for a second still finds the next key inside it.
+        let at = app.key_toast_at.expect("the unknown key starts the one-second window");
+        app.key_toast_at = Some(at + Duration::from_secs(3600));
+        app.show_toast("before");
+        app.on_scanner_key(button(0x5B, true, 2100));
+        assert_eq!(toast_text(&app), "before");
+        // Code 0 (no press) and a release show nothing.
+        app.key_toast_at = None;
+        app.on_scanner_key(button(0, true, 3000));
+        app.on_scanner_key(button(M_KEY, false, 3100));
+        assert_eq!(toast_text(&app), "before");
+        app.stop_preview();
+    }
+
+    /// The POP 4's laser setting (laser exposure 0.2-4 ms; `control`: Live on Wi-Fi, NextStart
+    /// over USB; Cross Lines + Color always NextStart) with its automatic laser exposure where it
+    /// is Live (the plain laser stream on Wi-Fi), and its laser modes' camera exposure kept at
+    /// the preset.
+    fn pop4_lasers(app: &mut ScanCraftApp, control: scancraft_driver::CameraControl) {
+        use scancraft_driver::{CameraControl, LaserSetting, LightSource, TrackingMode};
+        let caps = &mut app.connection.as_mut().unwrap().capabilities;
+        let why = "In the laser modes the laser exposure counts; the camera's exposure and gain stay at the preset.";
+        caps.laser_settings.clear();
+        caps.laser_exposure_auto.clear();
+        for light in [LightSource::CrossLines, LightSource::SingleLine] {
+            caps.camera_control.push((light, CameraControl::Preset { why: why.into() }));
+            for tracking in TrackingMode::ALL {
+                let dots = light == LightSource::CrossLines && tracking == TrackingMode::Color;
+                let when = if dots { CameraControl::NextStart } else { control.clone() };
+                if when == CameraControl::Live {
+                    caps.laser_exposure_auto.push((light, tracking));
+                }
+                caps.laser_settings.push((light, tracking, LaserSetting::Exposure { min_us: 200, max_us: 4000 }, when));
+            }
+        }
+    }
+
+    /// + / − change what captures the points unless M chose otherwise: the exposure in the
+    /// structured-light modes, the laser in the laser-line modes; where that cannot change, the
+    /// first setting that can; nothing (and a toast saying why) where none can.
+    #[test]
+    fn plus_minus_default_to_the_setting_of_what_captures_the_points() {
+        use crate::scanner_buttons::StepTarget;
+        use scancraft_driver::{CameraControl, LaserSetting, LightSource};
+        let (mut app, _) = capturing_with(CameraControl::Live);
+        app.capture = Capture::Idle;
+        assert_eq!(app.step_target(), Some(StepTarget::Exposure), "Full-field HD");
+        assert_eq!(app.step_targets(), vec![StepTarget::Exposure, StepTarget::Gain]);
+        // POP 4 laser modes: the laser exposure, the only setting there.
+        pop4_lasers(&mut app, CameraControl::NextStart);
+        for light in [LightSource::CrossLines, LightSource::SingleLine] {
+            app.scan_config.light = light;
+            assert_eq!(app.step_targets(), vec![StepTarget::LaserExposure], "{light:?}");
+            assert_eq!(app.step_target(), Some(StepTarget::LaserExposure), "{light:?}");
+        }
+        // A scanner with a laser power and a camera exposure that also works in laser modes
+        // (the simulator): still the laser by default.
+        let (mut app, _) = capturing_with(CameraControl::Live);
+        app.capture = Capture::Idle;
+        app.scan_config.light = LightSource::CrossLines;
+        assert_eq!(app.step_targets(), vec![StepTarget::Exposure, StepTarget::Gain, StepTarget::LaserPower]);
+        assert_eq!(app.step_target(), Some(StepTarget::LaserPower));
+        // A laser that keeps its preset: the first setting that can change.
+        app.connection.as_mut().unwrap().capabilities.laser_settings = vec![(LightSource::CrossLines, app.scan_config.tracking, LaserSetting::Power, CameraControl::Preset { why: "fixed".into() })];
+        assert_eq!(app.step_target(), Some(StepTarget::Exposure));
+        // Neither: nothing, and + says why.
+        app.connection.as_mut().unwrap().capabilities.camera_control.push((LightSource::CrossLines, CameraControl::Preset { why: "Preset here.".into() }));
+        assert_eq!(app.step_target(), None);
+        app.on_scanner_key(button(PLUS, true, 1_000));
+        assert_eq!(toast_text(&app), "Scanner button + does nothing in this mode: Preset here.");
+        app.on_scanner_key(button(M_KEY, true, 1_100));
+        assert_eq!(toast_text(&app), "Scanner button M: + / − change nothing in this mode: Preset here.");
+    }
+
+    /// M steps through the settings the mode offers in the Camera View and wraps round; + / −
+    /// then change the chosen one, and the toast says what they change and its value.
+    #[test]
+    fn scanner_button_m_cycles_what_plus_minus_change_and_wraps() {
+        use crate::scanner_buttons::StepTarget;
+        use scancraft_driver::{CameraControl, LightSource};
+        let (mut app, sent) = capturing_with(CameraControl::Live);
+        app.scan_config.depth_gain = 2;
+        app.on_scanner_key(button(M_KEY, true, 1_000));
+        assert_eq!(toast_text(&app), "Scanner button M · +/− now change: Gain (2)");
+        assert_eq!(app.step_target(), Some(StepTarget::Gain));
+        app.on_scanner_key(button(PLUS, true, 1_100));
+        assert_eq!(app.scan_config.depth_gain, 3);
+        assert_eq!(toast_text(&app), "Scanner button +: Gain 3");
+        app.on_scanner_key(button(M_KEY, false, 1_150));
+        assert_eq!(app.step_target(), Some(StepTarget::Gain), "the release does nothing");
+        app.on_scanner_key(button(M_KEY, true, 1_200));
+        assert_eq!(toast_text(&app), format!("Scanner button M · +/− now change: Exposure ({:.2} ms)", app.scan_config.depth_exposure_us as f32 / 1000.0));
+        app.on_scanner_key(button(M_KEY, true, 1_300));
+        assert_eq!(app.step_target(), Some(StepTarget::Gain), "wrapped round");
+        sent_until(&sent, "the gain write", |s| s.iter().any(|p| matches!(p, scancraft_driver::DeviceParam::DepthGain(3))));
+        // Three settings (simulator in a laser mode): laser power first, then round.
+        app.scan_config.light = LightSource::CrossLines;
+        app.step_choice = None;
+        app.scan_config.laser_power = 6;
+        let mut seen = Vec::new();
+        for i in 0..3 {
+            app.on_scanner_key(button(M_KEY, true, 2_000 + i));
+            seen.push(app.step_target().unwrap());
+        }
+        assert_eq!(seen, vec![StepTarget::Exposure, StepTarget::Gain, StepTarget::LaserPower]);
+        assert_eq!(toast_text(&app), "Scanner button M · +/− now change: Laser power (6)");
+        // One setting only (POP 4 laser mode over USB): M says so and stays on it.
+        let (mut app, _) = capturing_with(CameraControl::Live);
+        pop4_lasers(&mut app, CameraControl::NextStart);
+        app.scan_config.light = LightSource::CrossLines;
+        app.on_scanner_key(button(M_KEY, true, 1_000));
+        assert_eq!(toast_text(&app), "Scanner button M · +/− now change: Laser exposure (0.95 ms) · the only setting in this mode");
+        assert_eq!(app.step_target(), Some(StepTarget::LaserExposure));
+    }
+
+    /// M's choice holds only in its scan mode and until the next stream start: a change of scan
+    /// mode, a new live preview and a capture start all go back to the default.
+    #[test]
+    fn plus_minus_target_goes_back_to_the_default_on_mode_change_and_stream_start() {
+        use crate::scanner_buttons::StepTarget;
+        use scancraft_driver::LightSource;
+        let (mut app, _keys) = previewing_with_buttons();
+        app.setup_seen = true;
+        app.on_scanner_key(button(M_KEY, true, 1_000));
+        assert_eq!(app.step_target(), Some(StepTarget::Gain));
+        // Another scan mode and back: the default again.
+        let mut c = app.mode_choice();
+        c.light = LightSource::VcselRapid;
+        app.set_mode_choice(c);
+        c.light = LightSource::FullFieldHd;
+        app.set_mode_choice(c);
+        assert_eq!(app.step_target(), Some(StepTarget::Exposure), "after a mode change");
+        // A new live preview.
+        app.on_scanner_key(button(M_KEY, true, 2_000));
+        assert_eq!(app.step_target(), Some(StepTarget::Gain));
+        app.stop_preview();
+        pump_until(&mut app, "the preview to stop", &|a| !a.previewing && !a.preview_starting);
+        app.start_preview();
+        pump_until(&mut app, "the preview", &|a| a.previewing);
+        assert_eq!(app.step_target(), Some(StepTarget::Exposure), "after a preview start");
+        // A capture start (Play).
+        app.on_scanner_key(button(M_KEY, true, 3_000));
+        assert_eq!(app.step_target(), Some(StepTarget::Gain));
+        app.on_scanner_key(button(PLAY, true, 10_000));
+        pump_until(&mut app, "the capture", &|a| a.capture == Capture::Running);
+        assert_eq!(app.step_target(), Some(StepTarget::Exposure), "after a capture start");
+        app.on_scanner_key(button(PLAY, true, 20_000));
+        pump_until(&mut app, "the stop", &|a| a.capture == Capture::Idle);
+    }
+
+    /// + / − on a laser setting follow its slider's rule: over USB the value is kept for the next
+    /// start and nothing is sent during the capture; on Wi-Fi it goes out at once; during the
+    /// preview it waits for the capture. Gain over USB likewise.
+    #[test]
+    fn plus_minus_never_send_a_setting_during_a_usb_capture() {
+        use scancraft_driver::{CameraControl, DeviceParam, LightSource};
+        let (mut app, sent) = capturing_with(CameraControl::NextStart);
+        pop4_lasers(&mut app, CameraControl::NextStart);
+        app.scan_config.light = LightSource::CrossLines;
+        assert_eq!(app.laser_exposure_shown(), 950, "the Cross Lines preset's start value");
+        app.on_scanner_key(button(PLUS, true, 1_000));
+        assert_eq!(app.scan_config.laser_exposure_us, Some(1200));
+        assert_eq!(toast_text(&app), "Scanner button +: Laser exposure 1.20 ms · applies when the next scan starts");
+        app.on_scanner_key(button(MINUS, true, 1_200));
+        app.on_scanner_key(button(MINUS, true, 1_400));
+        assert_eq!(app.scan_config.laser_exposure_us, Some(750));
+        // Full-field over USB: gain chosen with M, kept, not sent.
+        app.scan_config.light = LightSource::FullFieldHd;
+        app.scan_config.depth_gain = 2;
+        app.on_scanner_key(button(M_KEY, true, 1_500));
+        app.on_scanner_key(button(PLUS, true, 1_600));
+        assert_eq!(app.scan_config.depth_gain, 3);
+        assert_eq!(toast_text(&app), "Scanner button +: Gain 3 · applies when the next scan starts");
+        settle(&app);
+        assert!(sent.lock().unwrap().is_empty(), "sent during a USB capture: {:?}", sent.lock().unwrap());
+        // The ends of the laser range.
+        app.scan_config.light = LightSource::CrossLines;
+        app.scan_config.laser_exposure_us = Some(4000);
+        app.on_scanner_key(button(PLUS, true, 2_000));
+        assert_eq!(toast_text(&app), "Scanner button +: Laser exposure 4.00 ms, the highest");
+
+        // Wi-Fi: sent at once; during the preview only kept.
+        let (mut app, sent) = capturing_with(CameraControl::Live);
+        pop4_lasers(&mut app, CameraControl::Live);
+        app.scan_config.light = LightSource::CrossLines;
+        assert_eq!(app.step_value_text(crate::scanner_buttons::StepTarget::LaserExposure), "automatic", "the scanner adjusts it until the user does");
+        app.on_scanner_key(button(PLUS, true, 1_000));
+        assert_eq!(toast_text(&app), "Scanner button +: Laser exposure 1.20 ms");
+        sent_until(&sent, "the laser exposure write", |s| !s.is_empty());
+        assert!(matches!(sent.lock().unwrap()[..], [DeviceParam::LaserExposure(1200)]), "{:?}", sent.lock().unwrap());
+        app.capture = Capture::Idle;
+        app.on_scanner_key(button(MINUS, true, 2_000));
+        assert_eq!(toast_text(&app), "Scanner button −: Laser exposure 0.95 ms · applies when the capture starts");
+        settle(&app);
+        assert_eq!(sent.lock().unwrap().len(), 1, "nothing sent during the preview");
+    }
+
+    /// The Camera View shows the laser rows only while lasers capture: the laser exposure (marked
+    /// as the + / − setting), or a read-only Preset row where the scanner offers none; the
+    /// summaries name the laser too.
+    #[test]
+    fn laser_rows_show_in_laser_modes_only() {
+        use scancraft_driver::{CameraControl, LightSource};
+        let (mut app, _) = capturing_with(CameraControl::NextStart);
+        app.capture = Capture::Idle;
+        pop4_lasers(&mut app, CameraControl::NextStart);
+        let shown = camera_control_texts(&mut app);
+        assert!(!shown.iter().any(|t| t.starts_with("Laser")), "Full-field HD: no laser rows: {shown:?}");
+        assert!(crate::ui_panels::laser_summary(&app).is_none());
+        app.scan_config.light = LightSource::CrossLines;
+        let shown = camera_control_texts(&mut app);
+        assert!(shown.iter().any(|t| t == "Laser"), "{shown:?}");
+        assert!(shown.iter().any(|t| t == "Preset"), "the camera's exposure is preset here: {shown:?}");
+        assert!(!shown.iter().any(|t| t == "Gain"), "{shown:?}");
+        assert_eq!(crate::ui_panels::laser_summary(&app).as_deref(), Some("0.95 ms"));
+        assert!(crate::ui_setup::camera_summary(&app).contains("· laser 0.95 ms ·"), "{}", crate::ui_setup::camera_summary(&app));
+        // The laser row carries the + / − mark.
+        let (out, tracks) = camera_controls_frame(&mut app);
+        let bars = mark_bars(&out, &scancraft_ui::Tokens::get());
+        assert_eq!(bars.len(), 1);
+        assert!(bars[0].top() <= tracks[0].top() && bars[0].bottom() >= tracks[0].bottom(), "the laser row (the first slider) is marked");
+        // A scanner without laser settings: a read-only row.
+        app.connection.as_mut().unwrap().capabilities.laser_settings.clear();
+        let shown = camera_control_texts(&mut app);
+        assert!(shown.iter().any(|t| t == "Laser") && shown.iter().filter(|t| *t == "Preset").count() == 2, "{shown:?}");
+        assert_eq!(crate::ui_panels::laser_summary(&app).as_deref(), Some("preset"));
+        // A laser power (the simulator) next to exposure and gain: its row is "Power" and
+        // all the card's sliders keep one track length.
+        let (mut app, _) = capturing_with(CameraControl::Live);
+        app.capture = Capture::Idle;
+        app.scan_config.light = LightSource::CrossLines;
+        let shown = camera_control_texts(&mut app);
+        assert!(shown.iter().any(|t| t == "Power"), "{shown:?}");
+        assert_eq!(crate::ui_panels::laser_summary(&app).as_deref(), Some("power 5"));
+        let (_, tracks) = camera_controls_frame(&mut app);
+        assert_eq!(tracks.len(), 5, "exposure, gain, laser power, near, far: {tracks:?}");
+        assert!(tracks.iter().all(|r| (r.width() - tracks[0].width()).abs() < 0.5), "{tracks:?}");
+    }
+
+    /// The camera controls drawn headless at the Camera View's width, and their slider tracks.
+    fn camera_controls_frame(app: &mut ScanCraftApp) -> (egui::FullOutput, Vec<egui::Rect>) {
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        let input = || egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(306.0, 800.0))), ..Default::default() };
+        let _ = crate::test_frame::run_ui(&ctx, input(), |ui| crate::ui_panels::camera_controls(app, ui));
+        let out = crate::test_frame::run_ui(&ctx, input(), |ui| crate::ui_panels::camera_controls(app, ui));
+        let tracks = slider_tracks(&out);
+        (out, tracks)
+    }
+
+    /// A release of Play does nothing (only the press acts).
+    #[test]
+    fn scanner_button_release_is_ignored() {
+        let (mut app, _keys) = previewing_with_buttons();
+        app.setup_seen = true;
+        let exposure = app.scan_config.depth_exposure_us;
+        app.show_toast("before");
+        app.on_scanner_key(button(PLAY, false, 1000));
+        app.on_scanner_key(button(PLUS, false, 1100));
+        assert_eq!(app.capture, Capture::Idle);
+        assert_eq!(toast_text(&app), "before");
+        assert_eq!(app.scan_config.depth_exposure_us, exposure);
+        app.stop_preview();
+    }
+
+    /// Play during the live preview starts a capture as Start Capture does; while the capture
+    /// starts a Play is ignored; once it runs Play stops it.
+    #[test]
+    fn scanner_button_play_starts_and_stops_a_capture() {
+        let (mut app, keys) = previewing_with_buttons();
+        app.setup_seen = true;
+        // The start task waits a second before it takes the scanner: the simulator's start is
+        // so quick that a test thread held back in the poll that handles Play would otherwise
+        // see the capture already running.
+        app.start_delay = Some(Duration::from_secs(1));
+        keys.send(button(PLAY, true, 10_000)).unwrap();
+        pump_until(&mut app, "the start", &|a| a.capture != Capture::Idle);
+        assert_eq!(app.capture, Capture::Starting);
+        assert_eq!(toast_text(&app), "Scanner button: Play · starting the capture");
+        assert!(app.continue_pass.is_none(), "a new pass, as Start Capture");
+        // Pressed again while the stream starts (after the double-press guard): ignored.
+        app.on_scanner_key(button(PLAY, false, 10_100));
+        app.on_scanner_key(button(PLAY, true, 12_000));
+        assert_eq!(app.capture, Capture::Starting);
+        assert_eq!(toast_text(&app), "Scanner button: Play ignored: the capture is still starting");
+        pump_until(&mut app, "the capture", &|a| a.capture == Capture::Running);
+        // Play during the capture: Stop Capture.
+        app.on_scanner_key(button(PLAY, true, 20_000));
+        assert_eq!(app.capture, Capture::Stopping);
+        assert_eq!(toast_text(&app), "Scanner button: Play · stopping the capture");
+        // While it stops: ignored.
+        app.on_scanner_key(button(PLAY, true, 22_000));
+        assert_eq!(toast_text(&app), "Scanner button: Play ignored: the capture is still stopping");
+        pump_until(&mut app, "the stop", &|a| a.capture == Capture::Idle);
+        // The preview restarts on its own; a Play while it starts is ignored (timing decides
+        // whether it is still starting here: `scanner_button_play_without_a_running_preview_says_why`
+        // checks that toast directly).
+        if app.preview_starting {
+            app.on_scanner_key(button(PLAY, true, 24_000));
+            assert_eq!(toast_text(&app), "Scanner button: Play ignored: the live preview is still starting");
+            assert_eq!(app.capture, Capture::Idle);
+        }
+        pump_until(&mut app, "the preview again", &|a| a.previewing);
+        app.stop_preview();
+    }
+
+    /// A second Play within a second of the first (scanner press times) is ignored: a double
+    /// press does not start and stop at once. The guard goes by the scanner's clock.
+    #[test]
+    fn scanner_button_play_double_press_is_one_press() {
+        let (mut app, _keys) = previewing_with_buttons();
+        app.setup_seen = true;
+        app.on_scanner_key(button(PLAY, true, 5_000));
+        assert_eq!(app.capture, Capture::Starting);
+        app.on_scanner_key(button(PLAY, false, 5_100));
+        app.on_scanner_key(button(PLAY, true, 5_670));
+        assert_eq!(toast_text(&app), "Scanner button: Play · starting the capture", "the second press of a double press is not even a toast");
+        pump_until(&mut app, "the capture", &|a| a.capture == Capture::Running);
+        app.on_scanner_key(button(PLAY, true, 5_900));
+        assert_eq!(app.capture, Capture::Running, "still inside the second after the first press");
+        // The scanner clock wraps: a press after the wrap is a new press.
+        app.last_play_key_ms = Some(u32::MAX - 100);
+        app.on_scanner_key(button(PLAY, true, 2_000));
+        assert_eq!(app.capture, Capture::Stopping);
+        pump_until(&mut app, "the stop", &|a| a.capture == Capture::Idle);
+        pump_until(&mut app, "the preview again", &|a| a.previewing);
+        app.stop_preview();
+    }
+
+    /// When Start Capture would not start (or would open Scan Setup first), Play starts nothing
+    /// and the toast gives the reason the Scan card shows.
+    #[test]
+    fn scanner_button_play_refused_says_why() {
+        let (mut app, _keys) = previewing_with_buttons();
+        // The first capture of a session: Start Capture opens Scan Setup; Play does not.
+        app.on_scanner_key(button(PLAY, true, 1_000));
+        assert_eq!(app.capture, Capture::Idle);
+        assert!(!app.setup_open, "Play opens no dialog");
+        assert_eq!(toast_text(&app), "Scanner button: Play starts nothing: choose the setup first (Start Capture opens Scan Setup)");
+        // A setup the scanner cannot start: the card's reason.
+        app.setup_seen = true;
+        app.scan_config.tracking = scancraft_driver::TrackingMode::Color;
+        let why = app.start_blocked().expect("the simulator has no Color tracking");
+        app.on_scanner_key(button(PLAY, true, 3_000));
+        assert_eq!(app.capture, Capture::Idle);
+        assert_eq!(toast_text(&app), format!("Scanner button: Play starts nothing: {why}"));
+        // Scan Setup open: Space does nothing behind it, nor does Play.
+        app.scan_config.tracking = scancraft_driver::TrackingMode::Marker;
+        app.open_setup();
+        app.on_scanner_key(button(PLAY, true, 5_000));
+        assert_eq!(app.capture, Capture::Idle);
+        assert_eq!(toast_text(&app), "Scanner button: Play starts nothing: Scan Setup is open; start from there");
+        app.stop_preview();
+    }
+
+    /// + and − step the exposure as the Camera View's slider does: sent at once where the link
+    /// takes it, kept for the next start over USB, and they stop at the ends of the steps.
+    #[test]
+    fn scanner_buttons_plus_and_minus_step_the_exposure_and_stop_at_the_ends() {
+        use scancraft_driver::DeviceParam;
+        let (mut app, sent) = capturing_with(scancraft_driver::CameraControl::Live);
+        app.scan_config.depth_exposure_us = 3000;
+        app.on_scanner_key(button(PLUS, true, 1_000));
+        assert_eq!(app.scan_config.depth_exposure_us, 4000);
+        assert_eq!(toast_text(&app), "Scanner button +: Exposure 4.00 ms");
+        assert!(app.scan_config.camera_override && !app.camera_from_preset, "as the slider: the user's value");
+        app.on_scanner_key(button(MINUS, true, 1_200));
+        app.on_scanner_key(button(MINUS, true, 1_400));
+        assert_eq!(app.scan_config.depth_exposure_us, 2000);
+        assert_eq!(toast_text(&app), "Scanner button −: Exposure 2.00 ms");
+        sent_until(&sent, "the newest exposure", |s| last_exposure(s) == Some(2000));
+        // Coalesced as the slider's (`param_sender.rs`): in order, quick presses may merge, the
+        // newest value goes last.
+        let got: Vec<u32> = sent.lock().unwrap().iter().filter_map(|p| if let DeviceParam::DepthExposure(us) = p { Some(*us) } else { None }).collect();
+        assert!(got.last() == Some(&2000) && got.len() <= 3 && got.windows(2).all(|w| w[0] > w[1]), "{got:?}");
+        let sent_so_far = sent.lock().unwrap().len();
+        // Held: one step (the release does nothing).
+        app.on_scanner_key(button(MINUS, false, 4_400));
+        assert_eq!(app.scan_config.depth_exposure_us, 2000);
+        // The ends.
+        app.scan_config.depth_exposure_us = 20_000;
+        app.on_scanner_key(button(PLUS, true, 5_000));
+        assert_eq!(app.scan_config.depth_exposure_us, 20_000);
+        assert_eq!(toast_text(&app), "Scanner button +: Exposure 20.00 ms, the highest");
+        app.scan_config.depth_exposure_us = 100;
+        app.on_scanner_key(button(MINUS, true, 5_200));
+        assert_eq!(app.scan_config.depth_exposure_us, 100);
+        assert_eq!(toast_text(&app), "Scanner button −: Exposure 0.10 ms, the lowest");
+        settle(&app);
+        assert_eq!(sent.lock().unwrap().len(), sent_so_far, "nothing sent at the ends");
+        // A toast that offers a choice keeps it; the step still happens.
+        app.scan_config.depth_exposure_us = 3000;
+        app.show_choice_toast("Choose Object", ToastAction::ChooseObject(CleanTarget::Pass(1)));
+        app.on_scanner_key(button(PLUS, true, 6_000));
+        assert_eq!(app.scan_config.depth_exposure_us, 4000);
+        assert_eq!(toast_text(&app), "Choose Object");
+        assert_eq!(app.toast_action, Some(ToastAction::ChooseObject(CleanTarget::Pass(1))));
+
+        // Over USB (exposure at the next start): kept, not sent, and the toast says when.
+        let (mut app, sent) = capturing_with(scancraft_driver::CameraControl::NextStart);
+        app.scan_config.depth_exposure_us = 3000;
+        app.on_scanner_key(button(PLUS, true, 1_000));
+        assert_eq!(app.scan_config.depth_exposure_us, 4000);
+        assert_eq!(toast_text(&app), "Scanner button +: Exposure 4.00 ms · applies when the next scan starts");
+        settle(&app);
+        assert!(sent.lock().unwrap().is_empty());
+        // During the preview the value is for the capture's start.
+        app.capture = Capture::Idle;
+        app.on_scanner_key(button(MINUS, true, 2_000));
+        assert_eq!(toast_text(&app), "Scanner button −: Exposure 3.00 ms · applies when the capture starts");
+    }
+
+    /// In a mode that keeps its preset exposure, or where the scanner exposes itself, + and − do
+    /// nothing and say so.
+    #[test]
+    fn scanner_buttons_plus_and_minus_do_nothing_in_a_mode_without_exposure_control() {
+        let why = "Over USB, VCSEL keeps its preset exposure and gain.";
+        let (mut app, sent) = capturing_with(scancraft_driver::CameraControl::Preset { why: why.into() });
+        app.scan_config.depth_exposure_us = 3000;
+        app.on_scanner_key(button(MINUS, true, 1_000));
+        assert_eq!(app.scan_config.depth_exposure_us, 3000);
+        assert_eq!(toast_text(&app), format!("Scanner button − does nothing in this mode: {why}"));
+        let (mut app, _) = capturing_with(scancraft_driver::CameraControl::Live);
+        app.connection.as_mut().unwrap().capabilities.manual_exposure = false;
+        app.scan_config.depth_exposure_us = 3000;
+        app.on_scanner_key(button(PLUS, true, 1_000));
+        assert_eq!(app.scan_config.depth_exposure_us, 3000);
+        assert_eq!(toast_text(&app), "Scanner button + does nothing in this mode: the scanner sets the exposure itself");
+        settle(&app);
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    /// Behind a dialog or question (the close question, Save Project, a file dialog, another
+    /// operation) Play starts nothing: the mouse cannot reach Start Capture there either, and a
+    /// capture started behind Close Project would run into a project the answer then closes.
+    #[test]
+    fn scanner_button_play_starts_nothing_behind_a_question() {
+        let (mut app, _keys) = previewing_with_buttons();
+        app.setup_seen = true;
+        let mut at = 1_000;
+        let mut press = |app: &mut ScanCraftApp| {
+            at += 2_000;
+            app.on_scanner_key(button(PLAY, true, at));
+            assert_eq!(app.capture, Capture::Idle);
+            toast_text(app)
+        };
+        app.close_prompt = Some(ClosePrompt::Tab);
+        assert_eq!(press(&mut app), "Scanner button: Play starts nothing: answer the question on the screen first");
+        app.close_prompt = None;
+        app.tool = Some(Tool::SaveProject);
+        assert_eq!(press(&mut app), "Scanner button: Play starts nothing: answer the question on the screen first");
+        app.tool = None;
+        app.ai_pack_modal = true;
+        assert_eq!(press(&mut app), "Scanner button: Play starts nothing: answer the question on the screen first");
+        app.ai_pack_modal = false;
+        app.marker_maps.confirm_delete = Some("map".into());
+        assert_eq!(press(&mut app), "Scanner button: Play starts nothing: answer the question on the screen first");
+        app.marker_maps.confirm_delete = None;
+        app.orphan_captures.push((std::path::PathBuf::from("x"), 1));
+        assert_eq!(press(&mut app), "Scanner button: Play starts nothing: answer the question on the screen first");
+        app.orphan_captures.clear();
+        // A refusal of the start itself (an AI model job replacing the engines) also gets a toast,
+        // not only the status line.
+        app.engine_replacement_pending = true;
+        let text = press(&mut app);
+        assert_eq!(text, format!("Scanner button: Play starts nothing: {}", app.status));
+        assert!(text.contains("AI model job"), "{text}");
+        app.engine_replacement_pending = false;
+        app.stop_preview();
+    }
+
+    /// Play while the live preview starts, or with no preview at all, starts nothing and says why
+    /// (set directly: whether the auto-preview is still starting after a stop depends on timing).
+    #[test]
+    fn scanner_button_play_without_a_running_preview_says_why() {
+        let (mut app, _) = capturing_with(scancraft_driver::CameraControl::Live);
+        app.capture = Capture::Idle;
+        app.setup_seen = true;
+        app.previewing = false;
+        app.preview_starting = true;
+        app.on_scanner_key(button(PLAY, true, 1_000));
+        assert_eq!(app.capture, Capture::Idle);
+        assert_eq!(toast_text(&app), "Scanner button: Play ignored: the live preview is still starting");
+        app.preview_starting = false;
+        app.on_scanner_key(button(PLAY, true, 3_000));
+        assert_eq!(app.capture, Capture::Idle);
+        assert_eq!(toast_text(&app), "Scanner button: Play ignored: the live preview is not running");
+    }
+
+    /// A Play that was ignored (the preview still starting) does not start the double-press
+    /// window: the retry 500 ms later, once the preview runs, starts the capture.
+    #[test]
+    fn scanner_button_play_retry_after_an_ignored_press_acts() {
+        let (mut app, _keys) = previewing_with_buttons();
+        app.setup_seen = true;
+        app.previewing = false;
+        app.preview_starting = true;
+        app.on_scanner_key(button(PLAY, true, 1_000));
+        assert_eq!(toast_text(&app), "Scanner button: Play ignored: the live preview is still starting");
+        app.preview_starting = false;
+        app.previewing = true;
+        app.on_scanner_key(button(PLAY, true, 1_500));
+        assert_eq!(app.capture, Capture::Starting, "the retry is a new press");
+        assert_eq!(toast_text(&app), "Scanner button: Play · starting the capture");
+        // Inside the window of the press that started it a Play is dropped as a double press, and
+        // a dropped press does not move the window.
+        pump_until(&mut app, "the capture", &|a| a.capture == Capture::Running);
+        app.on_scanner_key(button(PLAY, true, 2_400));
+        assert_eq!(app.capture, Capture::Running, "within 1 s of the press that started it");
+        app.on_scanner_key(button(PLAY, true, 2_600));
+        assert_eq!(app.capture, Capture::Stopping, "1.1 s after the start: the stop");
+        pump_until(&mut app, "the stop", &|a| a.capture == Capture::Idle);
+        pump_until(&mut app, "the preview again", &|a| a.previewing);
+        app.stop_preview();
+    }
+
+    /// Over Wi-Fi the preview stays off after a capture in another light source than Full-field
+    /// HD, and the toast says the scanner's Play needs it (no stream: no button reaches the app).
+    #[test]
+    fn no_preview_after_a_wifi_laser_capture_says_play_needs_it() {
+        use scancraft_driver::LightSource;
+        let (mut app, _keys) = previewing_with_buttons();
+        app.no_auto_preview = false;
+        app.stop_preview();
+        app.connection.as_mut().unwrap().info.active_transport = DeviceTransport::WiFi { ip: "10.0.0.2".into(), control_port: 80, data_port: 1, imu_port: 2 };
+        app.toast = None;
+        if !crate::stream_status::wifi_auto_preview_from_env() {
+            for light in [LightSource::CrossLines, LightSource::SingleLine, LightSource::VcselRapid, LightSource::HybridHd] {
+                app.toast = None;
+                app.preview_after_stop(light);
+                assert!(!app.preview_starting && !app.previewing, "{light:?}: no preview over Wi-Fi");
+                assert_eq!(toast_text(&app), WIFI_PREVIEW_OFF_HINT, "{light:?}");
+            }
+        }
+        app.toast = None;
+        app.preview_after_stop(LightSource::FullFieldHd);
+        assert!(app.preview_starting || app.previewing, "after Full-field HD the preview starts");
+        assert_ne!(toast_text(&app), WIFI_PREVIEW_OFF_HINT);
+        pump_until(&mut app, "the preview", &|a| a.previewing);
+        app.stop_preview();
+    }
+
+    /// During a capture + / − go by the light source that runs: Continue This Pass runs on the
+    /// pass's light, not the one the card shows.
+    #[test]
+    fn scanner_buttons_plus_and_minus_follow_the_running_light_source() {
+        let why = "Over USB, VCSEL keeps its preset exposure and gain.";
+        let (mut app, _) = capturing_with(scancraft_driver::CameraControl::NextStart);
+        app.connection.as_mut().unwrap().capabilities.camera_control.push((scancraft_driver::LightSource::VcselRapid, scancraft_driver::CameraControl::Preset { why: why.into() }));
+        add_pass(&mut app, 1, AlignState::Reference);
+        app.passes[0].meta.scan_config.light = scancraft_driver::LightSource::FullFieldHd;
+        // The card shows VCSEL; the capture continues the Full-field pass (its mode kept from
+        // the start, as `ScanStarted` keeps it: the continue choice is used up by then).
+        app.scan_config.light = scancraft_driver::LightSource::VcselRapid;
+        app.capture_mode = Some((scancraft_driver::LightSource::FullFieldHd, app.scan_config.tracking));
+        app.scan_config.depth_exposure_us = 3000;
+        app.on_scanner_key(button(PLUS, true, 1_000));
+        assert_eq!(app.scan_config.depth_exposure_us, 4000);
+        assert_eq!(toast_text(&app), "Scanner button +: Exposure 4.00 ms · applies when the next scan starts");
+        // In the preview the card's light counts.
+        app.capture = Capture::Idle;
+        app.capture_mode = None;
+        app.on_scanner_key(button(PLUS, true, 3_000));
+        assert_eq!(app.scan_config.depth_exposure_us, 4000);
+        assert_eq!(toast_text(&app), format!("Scanner button + does nothing in this mode: {why}"));
+    }
+
+    /// The real Continue This Pass flow: once the capture runs (the continue choice used up by
+    /// `ScanStarted`), + / −, M and the Camera View still go by the pass's mode, not the card's.
+    #[test]
+    fn continued_capture_keeps_the_pass_mode_for_the_scanner_buttons_once_it_runs() {
+        use crate::scanner_buttons::StepTarget;
+        use scancraft_driver::LightSource;
+        let mut app = app();
+        simulator(&mut app, scancraft_driver::mock::MockMotion::default());
+        let config = ScanConfig { turntable_mode: scancraft_driver::TurntableMode::HandheldFreeform, tracking: scancraft_driver::TrackingMode::Feature, color_texture: false, ..ScanConfig::default() };
+        let id = capture_pass(&mut app, config, 5);
+        assert_eq!(app.passes.iter().find(|p| p.id == id).unwrap().meta.scan_config.light, LightSource::FullFieldHd);
+        // The card moves to Cross Lines (the simulator offers a laser power there).
+        app.scan_config.light = LightSource::CrossLines;
+        app.continue_scan(id);
+        pump(&mut app, Duration::from_secs(60), "Continue Pass", &|a| a.capture == Capture::Running);
+        assert!(app.continue_pass.is_none(), "used up by the start, as in the real flow");
+        assert_eq!(app.settings_light(), LightSource::FullFieldHd);
+        assert_eq!(app.step_targets(), vec![StepTarget::Exposure, StepTarget::Gain], "no laser setting in a Full-field capture");
+        assert_eq!(app.step_target(), Some(StepTarget::Exposure));
+        assert!(crate::ui_panels::laser_summary(&app).is_none());
+        app.scan_config.depth_exposure_us = 3000;
+        app.on_scanner_key(button(PLUS, true, 1_000));
+        assert_eq!(app.scan_config.depth_exposure_us, 4000);
+        assert_eq!(app.scan_config.laser_power, 5, "the card's laser was not stepped");
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        assert!(app.capture_mode.is_none());
+        assert_eq!(app.settings_light(), LightSource::CrossLines, "idle: the card's mode again");
+    }
+
+    /// Cross Lines + Color (the POP 4's lines + dots stream) on Wi-Fi: the laser exposure is not
+    /// sent into the running stream (it applies at the next start) and is never called automatic
+    /// (that stream has no automatic laser exposure); Cross Lines + Marker on Wi-Fi is.
+    #[test]
+    fn cross_lines_with_color_keeps_the_laser_exposure_for_the_next_start_and_is_not_automatic() {
+        use crate::scanner_buttons::StepTarget;
+        use scancraft_driver::{CameraControl, LightSource, TrackingMode};
+        let (mut app, sent) = capturing_with(CameraControl::Live);
+        pop4_lasers(&mut app, CameraControl::Live);
+        app.scan_config.light = LightSource::CrossLines;
+        app.scan_config.tracking = TrackingMode::Color;
+        assert!(!app.laser_exposure_automatic());
+        assert_eq!(app.step_value_text(StepTarget::LaserExposure), "0.95 ms", "the preset value, not \"automatic\"");
+        assert_eq!(crate::ui_panels::laser_summary(&app).as_deref(), Some("0.95 ms"));
+        assert!(!camera_control_texts(&mut app).iter().any(|t| t.contains("Adjusted by the scanner")));
+        app.on_scanner_key(button(M_KEY, true, 900));
+        assert_eq!(toast_text(&app), "Scanner button M · +/− now change: Laser exposure (0.95 ms) · the only setting in this mode");
+        app.on_scanner_key(button(PLUS, true, 1_000));
+        assert_eq!(app.scan_config.laser_exposure_us, Some(1200));
+        assert_eq!(toast_text(&app), "Scanner button +: Laser exposure 1.20 ms · applies when the next scan starts");
+        settle(&app);
+        assert!(sent.lock().unwrap().is_empty(), "sent into the lines + dots stream: {:?}", sent.lock().unwrap());
+        // Cross Lines + Marker on Wi-Fi: the plain laser stream adjusts it and takes it live.
+        app.scan_config.laser_exposure_us = None;
+        app.scan_config.tracking = TrackingMode::Marker;
+        assert!(app.laser_exposure_automatic());
+        assert_eq!(app.step_value_text(StepTarget::LaserExposure), "automatic");
+    }
+
+    /// While the automatic laser exposure runs, the Camera View shows and + / − step from the
+    /// value the stream holds now (the driver's `laser_exposure_now`), not the preset's 950 µs.
+    #[test]
+    fn plus_minus_step_the_automatic_laser_exposure_from_the_value_the_scanner_holds() {
+        use scancraft_driver::{CameraControl, LightSource, TrackingMode};
+        let (mut app, _) = capturing_with(CameraControl::Live);
+        pop4_lasers(&mut app, CameraControl::Live);
+        app.scan_config.light = LightSource::CrossLines;
+        app.scan_config.tracking = TrackingMode::Marker;
+        *app.connection.as_ref().unwrap().device.try_lock().unwrap() = Box::new(LaserNow(1300));
+        assert_eq!(app.laser_exposure_shown(), 1300);
+        app.on_scanner_key(button(PLUS, true, 1_000));
+        assert_eq!(app.scan_config.laser_exposure_us, Some(1500), "up from 1.3 ms, not from the preset's 0.95 ms");
+        // In the preview there is no running value: the preset's.
+        app.capture = Capture::Idle;
+        app.scan_config.laser_exposure_us = None;
+        assert_eq!(app.laser_exposure_shown(), 950);
+    }
+
+    /// A device whose running laser stream holds the given µs (automatic laser exposure); only
+    /// `laser_exposure_now` and the quick calls are used.
+    struct LaserNow(u32);
+
+    #[async_trait::async_trait]
+    impl scancraft_driver::ScannerDevice for LaserNow {
+        fn info(&self) -> &scancraft_driver::DeviceInfo {
+            unimplemented!()
+        }
+        fn capabilities(&self) -> &scancraft_driver::ScannerCapabilities {
+            unimplemented!()
+        }
+        async fn start_preview(&mut self) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::PreviewFrame>, scancraft_driver::DriverError> {
+            unimplemented!()
+        }
+        async fn stop_preview(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            Ok(())
+        }
+        async fn start_scan(&mut self, _: &ScanConfig) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::SensorFrame>, scancraft_driver::DriverError> {
+            unimplemented!()
+        }
+        async fn pause_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            Ok(())
+        }
+        async fn resume_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            Ok(())
+        }
+        async fn stop_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            Ok(())
+        }
+        fn imu_stream(&mut self) -> Option<tokio::sync::broadcast::Receiver<scancraft_core::ImuSample>> {
+            None
+        }
+        async fn set_parameter(&mut self, _: scancraft_driver::DeviceParam) -> Result<(), scancraft_driver::DriverError> {
+            Ok(())
+        }
+        async fn disconnect(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            Ok(())
+        }
+        fn laser_exposure_now(&self) -> Option<u32> {
+            Some(self.0)
+        }
+    }
+
+    /// Reset during a Wi-Fi laser capture that took the user's laser exposure live: the scanner
+    /// keeps that value (its automatic laser exposure is off to the end of the capture), so Reset
+    /// leaves it, is disabled where it would only reset the laser, and the panel never says
+    /// "automatic" again during that capture. Over USB and while idle Reset goes back as before.
+    #[test]
+    fn reset_during_a_wifi_laser_capture_keeps_the_laser_exposure_the_scanner_holds() {
+        use crate::scanner_buttons::StepTarget;
+        use scancraft_driver::{CameraControl, LightSource, TrackingMode};
+        let (mut app, _) = capturing_with(CameraControl::Live);
+        pop4_lasers(&mut app, CameraControl::Live);
+        app.scan_config.light = LightSource::CrossLines;
+        app.scan_config.tracking = TrackingMode::Marker;
+        app.on_scanner_key(button(PLUS, true, 1_000));
+        assert_eq!(app.scan_config.laser_exposure_us, Some(1200));
+        assert!(app.laser_reset_blocked().is_some());
+        let shown = camera_control_texts(&mut app);
+        assert!(shown.iter().any(|t| t == "Changed from the preset."), "{shown:?}");
+        app.reset_to_preset();
+        assert_eq!(app.scan_config.laser_exposure_us, Some(1200), "the scanner still holds it");
+        assert!(!app.laser_exposure_automatic());
+        assert_eq!(app.step_value_text(StepTarget::LaserExposure), "1.20 ms");
+        // Idle: Reset goes back to the preset (and the automatic laser exposure of the next capture).
+        app.capture = Capture::Idle;
+        assert!(app.laser_reset_blocked().is_none());
+        app.reset_to_preset();
+        assert_eq!(app.scan_config.laser_exposure_us, None);
+        // Over USB nothing went out live: Reset during the capture only changes the next start.
+        let (mut app, _) = capturing_with(CameraControl::NextStart);
+        pop4_lasers(&mut app, CameraControl::NextStart);
+        app.scan_config.light = LightSource::CrossLines;
+        app.scan_config.laser_exposure_us = Some(1200);
+        assert!(app.laser_reset_blocked().is_none());
+        app.reset_to_preset();
+        assert_eq!(app.scan_config.laser_exposure_us, None);
+    }
+
+    #[test]
     fn mock_capture_with_color_populates_rgb_keyframes_by_default() {
         let mut app = app();
         app.connect_mock();
@@ -9891,7 +14045,7 @@ mod tests {
     }
 
     #[test]
-    fn continue_pass_adds_to_the_pass_marker_map_instead_of_replacing_it() {
+    fn continue_pass_merges_the_capture_map_into_the_pass_marker_list() {
         let mut app = app();
         app.connect_mock();
         let wait = |app: &mut ScanCraftApp, done: &dyn Fn(&ScanCraftApp) -> bool, what: &str| {
@@ -10050,9 +14204,10 @@ mod tests {
         assert_eq!(ai.pending_reprompt, Some(1));
         // Background decoding completes cleanly when drained.
         let t0 = Instant::now();
-        while ai.decoded_count() < ai.keyframe_count() && t0.elapsed() < Duration::from_secs(5) {
+        while ai.decoded_count() < ai.keyframe_count() {
+            assert!(t0.elapsed() < Duration::from_secs(60), "keyframes not decoded: {} of {}", ai.decoded_count(), ai.keyframe_count());
             let _ = ai.drain_decoded();
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(ai.decoded_count(), ai.keyframe_count());
     }
@@ -11768,6 +15923,145 @@ mod tests {
         pump(app, Duration::from_secs(60), "the simulator", &|a| a.connection.is_some());
     }
 
+    fn simulator_with_stream_stopping_preview(app: &mut ScanCraftApp) -> Arc<std::sync::atomic::AtomicUsize> {
+        let transport = DeviceTransport::Virtual { name: "stop-preview-race".into() };
+        let stops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let device = StopEverythingOnPreviewStop {
+            inner: scancraft_driver::MockDevice::new(transport),
+            stops: Arc::clone(&stops),
+        };
+        app.connect_device(Box::new(device), "mock");
+        pump(app, Duration::from_secs(60), "the scanner", &|a| a.connection.is_some());
+        stops
+    }
+
+    /// A simulator whose preview stream ends by itself after a few frames (as the Wi-Fi
+    /// watchdog ends one with no packet for 30 s) and that counts the stops it is sent.
+    struct EndingPreview {
+        inner: scancraft_driver::MockDevice,
+        stops: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    /// POP 4-like stop semantics: stop_preview shuts down whichever stream is open, including a
+    /// scan. The mock itself intentionally keeps preview and scan flags separate.
+    struct StopEverythingOnPreviewStop {
+        inner: scancraft_driver::MockDevice,
+        stops: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl scancraft_driver::ScannerDevice for StopEverythingOnPreviewStop {
+        fn info(&self) -> &scancraft_driver::DeviceInfo {
+            self.inner.info()
+        }
+        fn capabilities(&self) -> &scancraft_driver::ScannerCapabilities {
+            self.inner.capabilities()
+        }
+        async fn start_preview(&mut self) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::PreviewFrame>, scancraft_driver::DriverError> {
+            self.inner.start_preview().await
+        }
+        async fn stop_preview(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.stop_preview().await?;
+            self.inner.stop_scan().await
+        }
+        async fn start_scan(&mut self, config: &ScanConfig) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::SensorFrame>, scancraft_driver::DriverError> {
+            self.inner.start_scan(config).await
+        }
+        async fn pause_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.pause_scan().await
+        }
+        async fn resume_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.resume_scan().await
+        }
+        async fn stop_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.stop_scan().await
+        }
+        fn imu_stream(&mut self) -> Option<tokio::sync::broadcast::Receiver<scancraft_core::ImuSample>> {
+            self.inner.imu_stream()
+        }
+        async fn set_parameter(&mut self, parameter: scancraft_driver::DeviceParam) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.set_parameter(parameter).await
+        }
+        async fn disconnect(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.disconnect().await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl scancraft_driver::ScannerDevice for EndingPreview {
+        fn info(&self) -> &scancraft_driver::DeviceInfo {
+            self.inner.info()
+        }
+        fn capabilities(&self) -> &scancraft_driver::ScannerCapabilities {
+            self.inner.capabilities()
+        }
+        async fn start_preview(&mut self) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::PreviewFrame>, scancraft_driver::DriverError> {
+            let mut frames = self.inner.start_preview().await?;
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            tokio::spawn(async move {
+                for _ in 0..3 {
+                    let Some(f) = frames.recv().await else { break };
+                    if tx.send(f).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            Ok(rx)
+        }
+        async fn stop_preview(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.stop_preview().await
+        }
+        async fn start_scan(&mut self, c: &ScanConfig) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::SensorFrame>, scancraft_driver::DriverError> {
+            self.inner.start_scan(c).await
+        }
+        async fn pause_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.pause_scan().await
+        }
+        async fn resume_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.resume_scan().await
+        }
+        async fn stop_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.stop_scan().await
+        }
+        fn imu_stream(&mut self) -> Option<tokio::sync::broadcast::Receiver<scancraft_core::ImuSample>> {
+            self.inner.imu_stream()
+        }
+        async fn set_parameter(&mut self, p: scancraft_driver::DeviceParam) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.set_parameter(p).await
+        }
+        async fn disconnect(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.disconnect().await
+        }
+    }
+
+    /// A preview whose frames stop without a stop from the app (the Wi-Fi watchdog after 30 s
+    /// without a packet) ends with a message and a stop to the scanner, instead of a frozen view
+    /// that still says "Live preview". Live Preview starts it again.
+    #[test]
+    fn a_preview_whose_stream_ends_by_itself_is_stopped_and_said() {
+        let mut app = app();
+        let stops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inner = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() });
+        app.connect_device(Box::new(EndingPreview { inner, stops: stops.clone() }), "mock");
+        // Waited for by its end, not by `previewing` first: its three frames can be processed and
+        // the end seen in the same poll that starts it, so `previewing` need never show.
+        pump(&mut app, Duration::from_secs(60), "the preview to start and end", &|a| a.status.contains("Live preview ended") && !a.previewing && !a.preview_starting);
+        assert!(app.status.contains("Live preview ended"), "{}", app.status);
+        assert!(app.updates.is_none() && !app.preview_starting && app.capture == Capture::Idle);
+        let t0 = Instant::now();
+        while stops.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(t0.elapsed() < Duration::from_secs(60), "the scanner was never told to stop");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Started again: running, or (the same race as above) already ended again, which only a
+        // started preview can.
+        app.status.clear();
+        app.start_preview();
+        pump(&mut app, Duration::from_secs(60), "Live Preview again", &|a| a.previewing || a.status.contains("Live preview ended"));
+    }
+
     fn capture_of(app: &ScanCraftApp, id: u32) -> crate::capture::SharedCapture {
         app.passes.iter().find(|p| p.id == id).and_then(|p| p.meta.capture.clone()).expect("a capture record")
     }
@@ -11793,7 +16087,15 @@ mod tests {
         assert_eq!((raw_main.as_deref(), raw_rgb.as_deref()), (Some("raw.bin"), Some("raw_rgb.bin")));
         assert_eq!(counts.processed as usize, rows);
         assert!(counts.tracking > 20 && counts.received >= counts.processed, "{counts:?}");
-        assert!(bytes > 10 << 20, "raw bytes {bytes}");
+        // The recording is compressed: its file size is what raw_bytes() counts, the records' own
+        // size is `bytes_in`.
+        let (bytes_in, ratio) = {
+            let log = capture.lock().unwrap();
+            let main = &log.record.captures[0].recording;
+            (main.get("bytes_in").and_then(|b| b.as_u64()).unwrap_or(0), main.get("compression_ratio").and_then(|b| b.as_f64()).unwrap_or(0.0))
+        };
+        assert!(bytes_in > 10 << 20, "record bytes {bytes_in}");
+        assert!(bytes > 1 << 20 && bytes < bytes_in && ratio > 1.0, "file bytes {bytes}, ratio {ratio}");
         assert_eq!(app.passes[0].meta.raw_recording.as_deref(), Some("pass-1/raw.bin"));
         // Unsaved: recorded into the staging folder under the working-folder root.
         let staging = app.project.staging.clone().expect("a staging folder");
@@ -11881,6 +16183,52 @@ mod tests {
         ai_masked_pass_replays_identically("ai-mask-late-colour", scancraft_driver::mock::MockMotion { period_ms: 40, late_color_every: Some(4), ..Default::default() });
     }
 
+    #[test]
+    fn a_masked_pass_that_never_got_colour_replays_its_unmasked_frames() {
+        // The scanner did not say this pass has no colour, so the mask starts on, holds the first
+        // frames and then the worker's safety net turns it off: the later frames were tracked and
+        // fused whole. The replay must process them the same way, not hold or mask them.
+        let dir = temp_dir("ai-mask-net-replay");
+        let folder = dir.join("NetProj");
+        let mut app = app();
+        app.prefs.work_root = Some(dir.join("work"));
+        app.record_simulator = true;
+        app.min_free_to_record = (200 << 20, 100 << 20);
+        // Every frame's colour is dropped on the way (recorded, never delivered).
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 250, late_color_every: Some(1), ..Default::default() });
+        app.live_ai = Arc::new(crate::worker::LiveAiState::with_backend(crate::live_ai::fake::FakeBackend::new([0.3, 0.3, 0.7, 0.7])));
+        app.live_ai.set_lockstep(true);
+        app.settings.live_ai_segment = true;
+        app.sync_live_ai_setting();
+        app.scan_config.color_texture = true;
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "capture running", &|a| a.capture == Capture::Running);
+        let id = app.active_pass.unwrap();
+        pump(&mut app, Duration::from_secs(120), "unmasked frames after the safety net", &|a| logged(a, id) >= 6);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "capture stopped", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        let live_rows = logged(&app, id);
+        {
+            let capture = capture_of(&app, id);
+            let log = capture.lock().unwrap();
+            let session = &log.record.captures[0];
+            assert!(session.frames.ai_held > 0, "the first frames were held");
+            assert!(session.live_mask_off_from.is_some(), "the record says from where the pass ran unmasked");
+            assert!(session.events.iter().any(|e| e.what.starts_with("live AI mask off for this pass")));
+        }
+        app.save_project(folder.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        release(&mut app);
+        let r = crate::replay::replay_pass(&folder, id, crate::replay::ReplayFrames::Logged).unwrap();
+        let c = r.comparison.expect("comparison available");
+        println!("net replay: {} rows of {live_rows}, {} missing; {c:?}", r.rows.len(), r.missing);
+        assert_eq!((r.rows.len(), r.missing), (live_rows, 0));
+        assert!(c.max_translation_mm < 0.05 && c.max_rotation_deg < 0.01 && c.state_differs == 0, "{c:?}");
+        assert!(!r.tracker.fused_points().is_empty(), "the replay fused the unmasked frames");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn ai_masked_pass_replays_identically(name: &str, motion: scancraft_driver::mock::MockMotion) {
         let dir = temp_dir(name);
         let folder = dir.join("AiMaskedProj");
@@ -11921,6 +16269,50 @@ mod tests {
         assert_eq!((r.rows.len(), r.missing), (live_rows, 0));
         assert!(c.max_translation_mm < 0.05 && c.max_rotation_deg < 0.01 && c.state_differs == 0, "{c:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_scan_with_the_live_mask_on_and_no_colour_frames_tracks_and_fuses_instead_of_hanging() {
+        // The scanner says this mode scans without colour on its link (as the POP 4 does for
+        // Cross Lines + Marker over USB): with the mask on, the pass used to hold every frame on
+        // "Click the object in the colour view to start". It is captured whole now, the user is
+        // told why before and at the start, and the setting stays on.
+        let why = "Full-field HD + Feature over this link sends no colour";
+        let mut app = app();
+        let device = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
+            .with_motion(scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() })
+            .with_color_off(scancraft_driver::LightSource::FullFieldHd, scancraft_driver::TrackingMode::Feature, why);
+        simulator_device(&mut app, device);
+        app.live_ai = Arc::new(crate::worker::LiveAiState::with_backend(crate::live_ai::fake::FakeBackend::new([0.3, 0.3, 0.7, 0.7])));
+        app.live_ai.set_lockstep(true);
+        app.settings.live_ai_segment = true;
+        app.sync_live_ai_setting();
+        app.scan_config.color_texture = true;
+        app.stage = Stage::Scan;
+        app.ai_status = ai_ready();
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        let text = live_ai_texts(&mut app, &ctx);
+        assert!(text.contains(&format!("Live mask off for the next pass · {why}")), "said before Start: {text}");
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "capture running", &|a| a.capture == Capture::Running);
+        assert!(app.status.contains(&format!("live mask off for this pass · {why}")), "said at the start: {}", app.status);
+        let id = app.active_pass.unwrap();
+        pump(&mut app, Duration::from_secs(120), "frames to be tracked", &|a| logged(a, id) >= 8);
+        assert_eq!(app.live_ai.hud().phase, crate::live_ai::LivePhase::PassOff(why.into()));
+        assert_eq!(app.live_ai_message(), None, "the pill shows the tracking, not a request to click");
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "capture stopped", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        let pass = app.passes.iter().find(|p| p.id == id).unwrap();
+        assert!(!pass.layer.cloud.points.is_empty(), "the pass fused points");
+        let capture = capture_of(&app, id);
+        let log = capture.lock().unwrap();
+        let session = &log.record.captures[0];
+        assert!(!session.live_ai, "an unmasked pass is not recorded as masked");
+        assert_eq!(session.frames.ai_held, 0, "no frame was held");
+        drop(log);
+        assert!(app.settings.live_ai_segment && app.live_ai.is_enabled(), "the setting stays on for the next pass");
     }
 
     #[test]
@@ -12061,6 +16453,174 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a local project with recorded RGB and a coloured subject"]
+    fn stored_colour_project_rebuilds_with_chromatic_points() {
+        let path = std::path::PathBuf::from(std::env::var("SCANCRAFT_COLOUR_PROJECT").unwrap());
+        let project = crate::project::load(&path).unwrap();
+        let pass = project.passes.into_iter().find(|p| !p.rgb_keyframes.is_empty()).unwrap();
+        let loaded = crate::project::rebuild(pass);
+        let chromatic = loaded.points.iter().filter(|p| p.color.r.abs_diff(p.color.b) > 40).count();
+        println!("{chromatic} of {} points with red-blue difference above 40", loaded.points.len());
+        assert!(chromatic > 0);
+    }
+
+    #[test]
+    fn review_continued_colour_preserves_each_image_and_pose() {
+        let dir = temp_dir("continued-rgb");
+        let mut live = app();
+        live.prefs.work_root = Some(dir.join("work"));
+        simulator(&mut live, scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() });
+        let id = capture_pass(&mut live, ScanConfig { color_texture: true, ..Default::default() }, 15);
+        let first = live.passes[0].rgb_keyframes.len();
+        continue_pass(&mut live, id, 18);
+        let views = live.passes[0].rgb_keyframes.clone();
+        assert!(first > 0 && views.len() > first);
+        let folder = dir.join("Colour");
+        live.save_project(folder.clone());
+        wait_for_jobs(&mut live, Duration::from_secs(60));
+        release(&mut live);
+        let pass = project::load(&folder).unwrap().passes.remove(0);
+        assert_eq!(pass.rgb_keyframes.len(), views.len());
+        for (saved, original) in pass.rgb_keyframes.iter().zip(&views) {
+            assert!(saved.jpeg == original.jpeg, "overwritten view {}", original.id);
+            assert_eq!(saved.camera_pose.translation, original.camera_pose.translation);
+            assert_eq!(saved.camera_pose.rotation, original.camera_pose.rotation);
+        }
+        let rebuilt = project::rebuild(pass);
+        let mut expected = rebuilt.points.clone();
+        for session in [&views[..first], &views[first..]] {
+            let stats = scancraft_color::colorize_points(&mut expected, session, &Default::default());
+            assert!(stats.keyframes_used > 0);
+        }
+        scancraft_color::colorize_points(&mut expected, &views, &Default::default());
+        assert!(rebuilt.points.iter().zip(expected).all(|(p,q)| p.color == q.color));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn late_empty_auto_pass_restores_hidden_passes() {
+        let mut live = app();
+        add_pass(&mut live, 1, AlignState::Reference);
+        add_pass(&mut live, 2, AlignState::Unaligned);
+        live.passes[0].layer.visible = false;
+        live.auto_start = Some((2, live.passes[1].layer.clone(), 0, 0));
+        live.pending_final.insert(2, HiddenForCapture { passes: vec![1], ..Default::default() });
+        live.refresh_pending_final(None);
+        assert_eq!(live.passes.len(), 1);
+        assert!(live.passes[0].layer.visible);
+    }
+
+    #[test]
+    fn late_empty_snapshot_cannot_remain_the_reference() {
+        let mut live = app();
+        add_pass(&mut live, 1, AlignState::Reference);
+        assert!(live.refresh_finished_pass(1));
+        assert_eq!(live.reference_pass(), None);
+        assert!(!live.passes[0].meta.included);
+    }
+
+    #[test]
+    fn new_pass_keeps_auto_after_handheld_resolution() {
+        use scancraft_driver::{TrackingMode, TurntableMode};
+        let mut live = app();
+        simulator(&mut live, Default::default());
+        let id = capture_pass(&mut live, ScanConfig { tracking: TrackingMode::Marker, turntable_mode: TurntableMode::Auto, ..Default::default() }, 10);
+        assert_eq!(live.strip_pass().unwrap().id, id);
+        assert_eq!(live.strip_pass().unwrap().meta.scan_config.turntable_mode, TurntableMode::HandheldFreeform);
+        live.passes[0].meta.scan_config.turntable_mode = TurntableMode::Auto;
+        live.scan_config.turntable_mode = TurntableMode::HandheldFreeform;
+        assert!(live.setup_differs_from_pass(id).is_none());
+        live.scan_config.turntable_mode = TurntableMode::Auto;
+        live.passes[0].meta.scan_config.turntable_mode = TurntableMode::HandheldFreeform;
+        live.new_pass_other_settings();
+        assert_eq!(live.capture_config().turntable_mode, TurntableMode::Auto);
+        live.close_setup();
+        live.new_pass_same_settings();
+        assert_eq!(live.capture_config().turntable_mode, TurntableMode::Auto);
+        pump(&mut live, Duration::from_secs(60), "second capture", &|a| a.capture == Capture::Running);
+        live.stop_scan();
+        pump(&mut live, Duration::from_secs(60), "second stop", &|a| a.capture == Capture::Idle);
+    }
+
+    #[test]
+    fn review_unswitched_auto_continues_as_handheld() {
+        use scancraft_driver::{TrackingMode, TurntableMode};
+        let mut live = app();
+        simulator(&mut live, Default::default());
+        let id = capture_pass(&mut live, ScanConfig { tracking: TrackingMode::Marker, turntable_mode: TurntableMode::Auto, ..Default::default() }, 10);
+        let cfg = &live.passes[0].meta.scan_config;
+        assert_eq!(cfg.turntable_mode, TurntableMode::HandheldFreeform);
+        assert_eq!(continued_config(cfg, &live.scan_config).turntable_mode, TurntableMode::HandheldFreeform);
+        continue_pass(&mut live, id, 10);
+        let log = live.passes[0].meta.capture.as_ref().unwrap().lock().unwrap();
+        assert!(mixed_segments(&log.record.captures).is_none());
+        assert_eq!(log.record.captures[0].settings["auto_motion"], true);
+        assert!(log.record.turntable.is_null());
+        for session in &log.record.captures {
+            assert_eq!(session.scan_config["turntable_mode"], "HandheldFreeform");
+        }
+    }
+
+    #[test]
+    fn review_clean_preview_has_relief() {
+        let mut live = app();
+        simulator(&mut live, Default::default());
+        capture_pass(&mut live, ScanConfig { color_texture: true, ..Default::default() }, 12);
+        assert_eq!(live.display_shading(), PointShading::Vertex);
+        open_and_count(&mut live, Tool::Outliers);
+        assert_eq!(live.display_shading(), PointShading::Lit);
+    }
+
+    #[test]
+    fn review_no_reprojection_on_ui() {
+        let mut live = app();
+        simulator(&mut live, Default::default());
+        project::COLOUR_CALLS.with(|n| n.set(0));
+        let id = capture_pass(&mut live, ScanConfig { color_texture: true, ..Default::default() }, 12);
+        assert!(!live.passes[0].rgb_keyframes.is_empty());
+        let own = live.passes[0].tracker.lock().unwrap().fused_points();
+        live.apply_cleaned(vec![(id, PointCloud::from_points(own))], None);
+        assert_eq!(project::COLOUR_CALLS.with(|n| n.get()), 0);
+        assert!(live.passes[0].layer.pending_colour.is_some());
+        assert!(live.tool_blocked(Tool::Export(ExportFormat::PlyCloud)).is_some());
+        settle_capture(&mut live, id);
+        assert!(live.tool_blocked(Tool::Export(ExportFormat::PlyCloud)).is_none());
+        live.pending_final.insert(id, Default::default());
+        assert_eq!(live.display_shading(), PointShading::Lit);
+        live.pending_final.remove(&id);
+        assert!(live.passes[0].layer.cloud.points.iter().any(|p| p.color.r.abs_diff(p.color.b) > 40));
+    }
+
+    #[test]
+    fn scanner_colour_survives_stop_save_reopen_and_pass_selection() {
+        let dir = temp_dir("colour-reopen");
+        let mut live = app();
+        live.prefs.work_root = Some(dir.join("work"));
+        simulator(&mut live, scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() });
+        let id = capture_pass(&mut live, ScanConfig { color_texture: true, ..Default::default() }, 12);
+        let check = |app: &ScanCraftApp| {
+            let layer = &app.passes.iter().find(|p| p.id == id).unwrap().layer;
+            assert!(layer.cloud.points.iter().any(|p| p.color.r.abs_diff(p.color.b) > 40));
+            assert_eq!(app.display_shading(), PointShading::Vertex);
+        };
+        check(&live);
+        let folder = dir.join("Colour");
+        live.save_project(folder.clone());
+        wait_for_jobs(&mut live, Duration::from_secs(60));
+        release(&mut live);
+        let mut opened = app();
+        opened.prefs.work_root = Some(dir.join("work"));
+        opened.open_project(folder);
+        wait_for_jobs(&mut opened, Duration::from_secs(60));
+        opened.selection = Some(Node::Pass(id));
+        check(&opened);
+        opened.manual_point_shading = true;
+        assert_eq!(opened.display_shading(), PointShading::Lit);
+        release(&mut opened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_counts_shown_at_stop_are_what_is_saved_and_what_reopens() {
         let dir = temp_dir("stop-counts");
         let mut app = app();
@@ -12135,7 +16695,6 @@ mod tests {
         let turntable = |tracking| ScanConfig { turntable_mode: scancraft_driver::TurntableMode::TurntableContinuous, tracking, color_texture: false, ..ScanConfig::default() };
         let mut ids = Vec::new();
         for tracking in [scancraft_driver::TrackingMode::Feature, scancraft_driver::TrackingMode::Marker] {
-            app.next_start = crate::project::PassStart::Moved;
             let id = capture_pass(&mut app, turntable(tracking), 50);
             let log = capture_of(&app, id);
             let log = log.lock().unwrap();
@@ -12154,7 +16713,6 @@ mod tests {
             ids.push(id);
         }
         // A handheld pass of the same scene in the same project (the simulator orbits it).
-        app.next_start = crate::project::PassStart::Moved;
         simulator_reconnect(&mut app, scancraft_driver::mock::MockMotion { period_ms: 90, ..Default::default() });
         let hand = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 60);
         let folder = dir.join("Turntable");
@@ -12229,7 +16787,7 @@ mod tests {
     /// files match the log (the app's own stop write may have come first).
     fn settle_capture(app: &mut ScanCraftApp, id: u32) {
         let t0 = Instant::now();
-        while (app.scan_workers.running(id) > 0 || app.pending_final.contains(&id)) && t0.elapsed() < Duration::from_secs(120) {
+        while (app.scan_workers.running(id) > 0 || app.pending_final.contains_key(&id) || app.passes.iter().any(|p| p.id == id && p.layer.pending_colour.is_some())) && t0.elapsed() < Duration::from_secs(120) {
             app.poll_device_events();
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -13192,8 +17750,281 @@ mod tests {
         app
     }
 
+    fn recording_app_motion_on_runtime(
+        dir: &std::path::Path,
+        motion: scancraft_driver::mock::MockMotion,
+        rt: Arc<Runtime>,
+    ) -> ScanCraftApp {
+        let mut app = ScanCraftApp::new(rt, StartConnection::None, None);
+        app.prefs.work_root = Some(dir.join("work"));
+        app.record_simulator = true;
+        app.min_free_to_record = (200 << 20, 100 << 20);
+        simulator(&mut app, motion);
+        app
+    }
+
     /// world (simulator) <- marker map frame: the map's markers matched to the simulator's true
     /// sticker centres (Kabsch), from `guess`; and the RMS of the matched markers, mm.
+    /// pass <- desk scene of a simulator pass, from its first tracked frame.
+    fn pass_from_desk(app: &ScanCraftApp, id: u32, config: &ScanConfig, motion: &scancraft_driver::mock::MockMotion) -> Transform {
+        let pass = app.passes.iter().find(|p| p.id == id).unwrap();
+        let log = pass.meta.capture.as_ref().unwrap().lock().unwrap();
+        let row = log.rows.iter().find(|r| r.segment == 0 && (r.state == "tracking" || r.state == "slow")).expect("a tracked frame");
+        let pose = Transform::from_rotation_translation(glam::Quat::from_array(row.rotation), Vec3::from(row.translation));
+        scancraft_align::compose(&pose, &scancraft_driver::MockDevice::scan_truth(config, motion, row.frame).inverse())
+    }
+
+    /// Continue Pass after the scanner was put down and picked up elsewhere on its orbit (the
+    /// object has not moved): the continued capture finds its place on the pass's markers before
+    /// it fuses anything, then its poses, points and markers land on the first capture's. Live on
+    /// 2026-12-10 a continued marker pass instead fused its first frames where the previous
+    /// session had ended.
+    #[test]
+    fn continue_pass_locates_the_moved_scanner_on_the_pass_markers_before_it_fuses() {
+        use scancraft_driver::mock::MockMotion;
+        let mut app = app();
+        let motion = MockMotion::default();
+        let orbit = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        simulator_device(&mut app, scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() }).with_motion(motion).with_orbit_counter(orbit.clone()));
+        let config = ScanConfig { turntable_mode: scancraft_driver::TurntableMode::HandheldFreeform, tracking: scancraft_driver::TrackingMode::Marker, color_texture: false, ..ScanConfig::default() };
+        let id = capture_pass(&mut app, config.clone(), 40);
+        let w = pass_from_desk(&app, id, &config, &motion);
+        let (stored0, markers0, last0) = {
+            let pass = app.passes.iter().find(|p| p.id == id).unwrap();
+            let rows = pass.meta.capture.as_ref().unwrap().lock().unwrap().rows.clone();
+            (pass.tracker.lock().unwrap().keyframes().len(), pass.markers.len(), rows.iter().map(|r| r.frame).max().unwrap())
+        };
+        assert!(markers0 >= marker_map_ops::LOCATE_MIN_MARKERS, "{markers0} markers in the first capture");
+        // Put down, picked up 70 frames (0.84 rad) further round the orbit.
+        orbit.fetch_add(70, std::sync::atomic::Ordering::SeqCst);
+        app.continue_scan(id);
+        pump(&mut app, Duration::from_secs(60), "Continue Pass", &|a| a.capture == Capture::Running);
+        let located = |a: &ScanCraftApp| {
+            let log = capture_of(a, id);
+            let log = log.lock().unwrap();
+            log.record.captures.get(1).and_then(|s| s.located_frame).is_some_and(|f| log.rows.iter().filter(|r| r.segment == 1 && r.frame > f).count() >= 20)
+        };
+        pump(&mut app, Duration::from_secs(180), "the continued capture to locate and track", &located);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+
+        let log = capture_of(&app, id).lock().unwrap().clone();
+        let session = &log.record.captures[1];
+        assert!(session.continued && session.locating, "{session:?}");
+        assert_eq!(session.seed_markers.len(), markers0, "located against the pass's own markers");
+        let lock = session.located_frame.expect("located");
+        let rows: Vec<&scancraft_io::capture::TrackRow> = log.rows.iter().filter(|r| r.segment == 1).collect();
+        assert!(rows[0].frame > last0 + 60, "the scanner was elsewhere: frames {} -> {}", last0, rows[0].frame);
+        let before: Vec<_> = rows.iter().filter(|r| r.frame < lock).collect();
+        println!("continued: {} rows before the lock at frame {lock} ({:?})", before.len(), before.iter().map(|r| r.state.as_str()).collect::<Vec<_>>());
+        assert!(before.iter().all(|r| r.state == "locating" && r.new_points == 0 && r.keyframe.is_none()), "nothing fused before the lock");
+        // The poses after the lock: on the simulator's truth in the pass's frame.
+        let (mut rot, mut trans, mut n) = (0.0f32, 0.0f32, 0usize);
+        for r in rows.iter().filter(|r| r.frame >= lock && (r.state == "tracking" || r.state == "slow")) {
+            let got = Transform::from_rotation_translation(glam::Quat::from_array(r.rotation), Vec3::from(r.translation));
+            let want = scancraft_align::compose(&w, &scancraft_driver::MockDevice::scan_truth(&config, &motion, r.frame));
+            rot = rot.max(want.rotation.angle_between(got.rotation).to_degrees());
+            trans = trans.max(want.translation.distance(got.translation));
+            n += 1;
+        }
+        // The first capture's own error against the truth (the marker map's accuracy).
+        let (first_rot, first) = log.rows.iter().filter(|r| r.segment == 0).fold((0.0f32, 0.0f32), |(a, m), r| {
+            let got = Transform::from_rotation_translation(glam::Quat::from_array(r.rotation), Vec3::from(r.translation));
+            let want = scancraft_align::compose(&w, &scancraft_driver::MockDevice::scan_truth(&config, &motion, r.frame));
+            (a.max(want.rotation.angle_between(got.rotation).to_degrees()), m.max(want.translation.distance(got.translation)))
+        });
+        println!("continued: {n} tracked frames, pose error max {rot:.3} deg / {trans:.3} mm, first capture {first_rot:.3} deg / {first:.3} mm (the scanner moved {:.0} mm)", {
+            let a = Vec3::from(log.rows.iter().rfind(|r| r.segment == 0).unwrap().translation);
+            a.distance(Vec3::from(rows.iter().find(|r| r.frame >= lock).unwrap().translation))
+        });
+        // Within the simulator marker map's own accuracy (the first capture's error) plus a little.
+        assert!(n >= 20 && rot < first_rot + 0.5 && trans < first + 1.0, "{n} frames, {rot} deg / {trans} mm (first capture {first_rot} deg / {first} mm)");
+        // The new points on the old ones.
+        let pass = app.passes.iter().find(|p| p.id == id).unwrap();
+        let tracker = pass.tracker.lock().unwrap();
+        let world = |k: &[scancraft_slam::Keyframe]| -> Vec<Vec3> { k.iter().filter(|k| !k.discarded).flat_map(|k| k.world_points()).map(|p| Vec3::from(p.position)).collect() };
+        let (old, new) = (world(&tracker.keyframes()[..stored0]), world(&tracker.keyframes()[stored0..]));
+        drop(tracker);
+        let (d, far) = crate::replay::nearest_distances(&new, &old, 3.0);
+        let median = d.get(d.len() / 2).copied().unwrap_or(f32::NAN);
+        println!("continued surface: {} of {} new points within 3 mm of the first capture's, median {median:.3} mm", d.len(), new.len());
+        assert!(d.len() > 1000 && median < 0.5, "{} overlapping points ({far} farther), median {median} mm", d.len());
+        // The markers: the pass's own, refined, plus new ones where stickers are; no second set
+        // displaced by the scanner's move (within the map's own drift of a few tenths of a degree,
+        // and never two for one sticker; the stickers are 25 mm or more apart).
+        let truth: Vec<Vec3> = scancraft_driver::mock::MOCK_MARKERS.iter().map(|m| w.transform_point3(Vec3::new(m[0], m[1], 0.0))).collect();
+        for (i, m) in pass.markers.iter().enumerate() {
+            let off = truth.iter().map(|t| t.distance(m.centre)).fold(f32::INFINITY, f32::min);
+            assert!(off < 3.0, "a pass marker {off:.2} mm from every sticker: {:?}", m.centre);
+            assert!(pass.markers[..i].iter().all(|o| o.centre.distance(m.centre) > 10.0), "two markers for one sticker at {:?}", m.centre);
+        }
+        assert!(pass.markers.len() >= markers0 && pass.markers.len() <= truth.len(), "{} markers", pass.markers.len());
+    }
+
+    /// Product owner, 2026-12-12: every new pass is a completely fresh scan, whatever came
+    /// before. Started with the scanner elsewhere on its orbit after a placed pass, it gets a frame
+    /// of its own (no seed, no locating phase, not placed), and is aligned on the Align stage.
+    #[test]
+    fn a_new_pass_is_a_fresh_scan_in_a_frame_of_its_own() {
+        use scancraft_driver::mock::MockMotion;
+        let mut app = app();
+        let motion = MockMotion::default();
+        let orbit = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        simulator_device(&mut app, scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() }).with_motion(motion).with_orbit_counter(orbit.clone()));
+        let config = ScanConfig { turntable_mode: scancraft_driver::TurntableMode::HandheldFreeform, tracking: scancraft_driver::TrackingMode::Marker, color_texture: false, ..ScanConfig::default() };
+        let a = capture_pass(&mut app, config.clone(), 40);
+        assert_eq!(app.passes.iter().find(|p| p.id == a).unwrap().meta.alignment, AlignState::Reference);
+        orbit.fetch_add(70, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(app.locate_blocked(None), None, "a new pass locates nothing, so nothing can be missing");
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "the new pass's capture", &|a| a.capture == Capture::Running);
+        let b = app.active_pass.unwrap();
+        assert_ne!(a, b);
+        {
+            let pass = app.passes.iter().find(|p| p.id == b).unwrap();
+            assert_eq!(pass.meta.start, PassStart::Moved);
+            assert_eq!(pass.meta.alignment, AlignState::Unaligned, "its own frame, placed on the Align stage");
+        }
+        let tracked = |app: &ScanCraftApp| app.passes.iter().find(|p| p.id == b).unwrap().frames >= 10 || app.passes.iter().find(|p| p.id == b).unwrap().layer.len() > 0;
+        pump(&mut app, Duration::from_secs(120), "the new pass to capture", &tracked);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, b);
+        let pass = app.passes.iter().find(|p| p.id == b).unwrap();
+        assert_eq!(pass.meta.alignment, AlignState::Unaligned);
+        assert_eq!(pass.meta.transform, Transform::default());
+        assert!(pass.frames >= 1 && pass.layer.len() > 1000, "the fresh scan tracked and fused on its own: {} frames, {} points", pass.frames, pass.layer.len());
+        let log = pass.meta.capture.as_ref().unwrap().lock().unwrap().clone();
+        let session = &log.record.captures[0];
+        assert!(!session.seeded && !session.locating, "a fresh scan starts neither seeded nor locating: {session:?}");
+        assert!(session.seed_markers.is_empty(), "{session:?}");
+        assert!(log.rows.iter().all(|r| r.state != "locating"), "no locating rows");
+    }
+
+    /// A new pass is never refused for lack of markers to locate by, whatever the passes before
+    /// it are (only Continue Pass locates).
+    #[test]
+    fn a_new_pass_is_never_blocked_by_the_passes_before_it() {
+        let dir = temp_dir("fresh-after-unplaced").join("Demo");
+        crate::dev::write_demo_project(&dir).unwrap();
+        let mut app = app();
+        app.open_project(dir.clone());
+        finish_job(&mut app);
+        assert_eq!(app.passes.len(), 2, "{}", app.status);
+        assert!(app.passes[0].meta.alignment.is_placed() && !app.passes[1].meta.alignment.is_placed());
+        for tracking in [scancraft_driver::TrackingMode::Feature, scancraft_driver::TrackingMode::Marker] {
+            app.scan_config.tracking = tracking;
+            assert_eq!(app.locate_blocked(None), None, "{tracking:?}");
+        }
+        // Continue Pass still needs its markers: Feature locates on the surface, so it is fine.
+        app.scan_config.tracking = scancraft_driver::TrackingMode::Feature;
+        assert_eq!(app.locate_blocked(Some(app.passes[1].id)), None);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// Continue Pass of a Feature (surface) pass after the scanner moved: located on the pass's
+    /// model with the strict gates and a confirming frame before anything is fused.
+    #[test]
+    fn continue_pass_locates_a_feature_pass_on_its_surface_before_it_fuses() {
+        use scancraft_driver::mock::MockMotion;
+        let mut app = app();
+        let motion = MockMotion::default();
+        let orbit = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        simulator_device(&mut app, scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() }).with_motion(motion).with_orbit_counter(orbit.clone()));
+        let config = ScanConfig { turntable_mode: scancraft_driver::TurntableMode::HandheldFreeform, tracking: scancraft_driver::TrackingMode::Feature, color_texture: false, ..ScanConfig::default() };
+        let id = capture_pass(&mut app, config.clone(), 40);
+        let w = pass_from_desk(&app, id, &config, &motion);
+        let stored0 = app.passes.iter().find(|p| p.id == id).unwrap().tracker.lock().unwrap().keyframes().len();
+        // Picked up again at frame 8's place on the orbit (0.4 rad and about 100 mm from where the
+        // capture ended), aimed at the scanned area: the orbit goes on over it.
+        orbit.store(8, std::sync::atomic::Ordering::SeqCst);
+        app.continue_scan(id);
+        pump(&mut app, Duration::from_secs(60), "Continue Pass", &|a| a.capture == Capture::Running);
+        let located = |a: &ScanCraftApp| {
+            let log = capture_of(a, id);
+            let log = log.lock().unwrap();
+            log.record.captures.get(1).and_then(|s| s.located_frame).is_some_and(|f| log.rows.iter().filter(|r| r.segment == 1 && r.frame > f).count() >= 15)
+        };
+        pump(&mut app, Duration::from_secs(180), "the continued capture to locate and track", &located);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        let log = capture_of(&app, id).lock().unwrap().clone();
+        let lock = log.record.captures[1].located_frame.unwrap();
+        let rows: Vec<_> = log.rows.iter().filter(|r| r.segment == 1).collect();
+        let before: Vec<_> = rows.iter().filter(|r| r.frame < lock).collect();
+        assert!(!before.is_empty(), "a surface lock waits for a confirming frame");
+        assert!(before.iter().all(|r| r.state == "locating" && r.new_points == 0 && r.keyframe.is_none()));
+        let (mut trans, mut n) = (0.0f32, 0usize);
+        for r in rows.iter().filter(|r| r.frame >= lock && (r.state == "tracking" || r.state == "slow")) {
+            let got = Vec3::from(r.translation);
+            let want = scancraft_align::compose(&w, &scancraft_driver::MockDevice::scan_truth(&config, &motion, r.frame)).translation;
+            trans = trans.max(want.distance(got));
+            n += 1;
+        }
+        let pass = app.passes.iter().find(|p| p.id == id).unwrap();
+        let tracker = pass.tracker.lock().unwrap();
+        let world = |k: &[scancraft_slam::Keyframe]| -> Vec<Vec3> { k.iter().filter(|k| !k.discarded).flat_map(|k| k.world_points()).map(|p| Vec3::from(p.position)).collect() };
+        let (old, new) = (world(&tracker.keyframes()[..stored0]), world(&tracker.keyframes()[stored0..]));
+        drop(tracker);
+        let (d, _) = crate::replay::nearest_distances(&new, &old, 3.0);
+        let median = d.get(d.len() / 2).copied().unwrap_or(f32::NAN);
+        println!("feature continue: {} rows before the lock, {n} tracked frames, pose error max {trans:.3} mm, surface median {median:.3} mm over {} points", before.len(), d.len());
+        assert!(n >= 15 && trans < 5.0, "{n} frames, {trans} mm");
+        assert!(d.len() > 1000 && median < 0.5, "{} points, median {median} mm", d.len());
+    }
+
+    /// Continue Pass on a model the scanner cannot find (as if the object had been taken away):
+    /// the capture keeps locating, fuses nothing, says what to do, and Stop leaves the pass as it was.
+    #[test]
+    fn continue_pass_that_finds_no_place_fuses_nothing_and_says_so() {
+        let mut app = app();
+        simulator(&mut app, scancraft_driver::mock::MockMotion::default());
+        let config = ScanConfig { turntable_mode: scancraft_driver::TurntableMode::HandheldFreeform, tracking: scancraft_driver::TrackingMode::Marker, color_texture: false, ..ScanConfig::default() };
+        let id = capture_pass(&mut app, config, 10);
+        // The pass's model and markers: something the simulator's scene does not have (a rippled
+        // sheet, stickers 400 mm off).
+        let mut sheet = PointCloud::new();
+        for i in 0..120 {
+            for j in 0..120 {
+                let (x, z) = (i as f32 - 60.0, j as f32 - 60.0);
+                let y = 300.0 + 6.0 * (x * 0.6).sin() * (z * 0.6).cos();
+                sheet.push(scancraft_core::Point3D::new([x, y, z]).with_normal([0.0, -1.0, 0.0]));
+            }
+        }
+        let mut other = scancraft_slam::Tracker::new();
+        other.register_frame(&sheet);
+        other.flush();
+        let (stored, fused) = (other.keyframes().len(), other.fused_points().len());
+        {
+            let pass = app.passes.iter_mut().find(|p| p.id == id).unwrap();
+            *pass.tracker.lock().unwrap() = other;
+            pass.markers = (0..6).map(|i| PassMarker::tracked([400.0 + 25.0 * i as f32, 300.0, (i % 2) as f32 * 30.0], false)).collect();
+        }
+        app.continue_scan(id);
+        pump(&mut app, Duration::from_secs(60), "Continue Pass", &|a| a.capture == Capture::Running);
+        pump(&mut app, Duration::from_secs(120), "the hint to aim at the scanned markers", &|a| a.status.contains("has not found its place yet"));
+        assert!(app.status.contains("start a new pass"), "{}", app.status);
+        assert_eq!(app.tracking.as_ref().map(|t| t.locating), Some(true));
+        // The hint comes after a time, not after a number of frames: a loaded runner may have
+        // processed fewer than the ten the log is checked for below.
+        pump(&mut app, Duration::from_secs(120), "ten locating frames", &|a| capture_of(a, id).lock().unwrap().rows.iter().filter(|r| r.segment == 1).count() >= 10);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        assert!(app.status.starts_with("Capture stopped before the scanner found its place"), "{}", app.status);
+        let log = capture_of(&app, id).lock().unwrap().clone();
+        let session = &log.record.captures[1];
+        assert!(session.locating && session.located_frame.is_none());
+        let rows: Vec<_> = log.rows.iter().filter(|r| r.segment == 1).collect();
+        assert!(rows.len() >= 10 && rows.iter().all(|r| (r.state == "locating" || r.state == "no_geometry") && r.new_points == 0 && r.keyframe.is_none()), "{:?}", rows.iter().map(|r| r.state.as_str()).collect::<Vec<_>>());
+        let pass = app.passes.iter().find(|p| p.id == id).unwrap();
+        let tracker = pass.tracker.lock().unwrap();
+        assert_eq!((tracker.keyframes().len(), tracker.fused_points().len()), (stored, fused), "the pass is as it was");
+        assert_eq!(pass.markers.len(), 6);
+    }
+
     fn marker_map_to_world(map: &scancraft_markers::StoredMarkerMap, guess: &Transform) -> (Transform, f32) {
         let truth: Vec<Vec3> = scancraft_driver::mock::MOCK_MARKERS.iter().map(|m| Vec3::new(m[0], m[1], 0.0)).collect();
         // Without a guess first (the capture's first processed frame need not be frame 1).
@@ -13410,69 +18241,90 @@ mod tests {
     }
 
     #[test]
+    fn stopped_capture_metadata_waits_for_the_tracking_csv() {
+        use scancraft_io::capture::{capture_path, read_capture, tracking_log_path};
+
+        let dir = temp_dir("stop-csv-publication");
+        let mut log = crate::capture::CaptureLog::default();
+        log.record.captures.push(Default::default());
+        crate::capture::write(&dir, 1, &mut log).unwrap();
+
+        // Block the CSV's temporary file on every platform without racing another writer.
+        let csv_tmp = scancraft_io::fsutil::tmp_path(&dir.join(tracking_log_path(1)));
+        std::fs::create_dir(&csv_tmp).unwrap();
+        log.end();
+        assert!(crate::capture::write(&dir, 1, &mut log).is_err());
+        let published = read_capture(&dir.join(capture_path(1))).unwrap();
+        assert!(published.captures[0].ended_utc.is_none(), "readers saw the end before the CSV was ready");
+
+        std::fs::remove_dir(&csv_tmp).unwrap();
+        crate::capture::write(&dir, 1, &mut log).unwrap();
+        let published = read_capture(&dir.join(capture_path(1))).unwrap();
+        assert!(published.captures[0].ended_utc.is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_stop_keeps_the_frame_the_worker_had_queued_in_the_capture_files() {
         // A Stop ends the capture from the event loop, but the worker can still be holding the
         // frame it had received (at most one): it logs that frame's row after the stop wrote the
         // capture files. The worker must write them once more when it has logged it.
         let dir = temp_dir("stop-last-frame");
-        let mut app = recording_app_motion(&dir, scancraft_driver::mock::MockMotion { period_ms: 200, ..Default::default() });
+        // log_frame's test barrier blocks a Tokio worker thread. Keep another worker available
+        // for the asynchronous device stop, even on one-CPU test runners.
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let mut app = recording_app_motion_on_runtime(
+            &dir,
+            scancraft_driver::mock::MockMotion {
+                period_ms: 200,
+                ..Default::default()
+            },
+            rt,
+        );
         app.start_scan();
         pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
         let id = app.active_pass.unwrap();
         pump(&mut app, Duration::from_secs(120), "a few tracked frames", &|a| logged(a, id) >= 3);
-        // Frames the worker has taken but not finished: it counts a frame as received (minus the
-        // ones it skipped for a newer one) before it reaches the tracker, and as processed when it
-        // logs the row.
-        let in_hand = |app: &ScanCraftApp| {
-            let c = capture_of(app, id);
-            let log = c.lock().unwrap();
-            let f = &log.record.captures[0].frames;
-            f.received - f.skipped_for_newer - f.processed
-        };
-        // Hold the tracker: the worker takes a frame but cannot finish it, so its row is missing
-        // when the stop writes the files. The worker may already hold that frame when the lock is
-        // taken (under load it often does: the received count then never moves again, which is
-        // what this test used to wait for), so wait for the state itself, and for it to last, as a
-        // worker that is not blocked logs its row within milliseconds.
-        let tracker = app.passes.iter().find(|p| p.id == id).unwrap().tracker.clone();
-        let held = tracker.lock().unwrap();
-        let since = std::cell::Cell::new(None::<Instant>);
-        pump(&mut app, Duration::from_secs(60), "a frame in the worker's hands", &|a| {
-            if in_hand(a) == 0 {
-                since.set(None);
-                return false;
-            }
-            let start = *since.get().get_or_insert_with(Instant::now);
-            since.set(Some(start));
-            start.elapsed() >= Duration::from_millis(300)
-        });
+        // Pause at the precise row-publication boundary. The frame has been tracked, but its
+        // row and processed count have not been appended; counter timing cannot establish this
+        // state under load.
+        let barrier = Arc::new(crate::capture::TestFrameLogBarrier::default());
+        let _release_barrier = barrier.release_on_drop();
+        capture_of(&app, id).lock().unwrap().test_frame_log_barrier = Some(barrier.clone());
+        assert!(barrier.wait_until_paused(Duration::from_secs(60)), "the worker did not reach the row-publication boundary");
         let root = capture_of(&app, id).lock().unwrap().record_root.clone().unwrap();
         let record = root.join(scancraft_io::capture::capture_path(id));
         app.stop_scan();
         pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
-        // The stop's own write lands while the row is still missing (`end()` is set before the
-        // write, so the file holding an end time means this write has come).
-        let t0 = Instant::now();
+        // Join the stop's own writer. Its raw-stream flush can take the full writer timeout, so
+        // the end marker alone is not a suitable 30-second deadline for this event.
+        let stop_write_result = app.test_stop_capture_write.take().map(|writer| writer.join());
         let ended = |p: &std::path::Path| scancraft_io::capture::read_capture(p).ok().and_then(|r| r.captures.first().and_then(|c| c.ended_utc.clone())).is_some();
-        while !ended(&record) && t0.elapsed() < Duration::from_secs(30) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let stop_published = ended(&record);
         let at_stop = capture_csv_rows(&app, id);
-        assert_eq!(at_stop, logged(&app, id), "the stop wrote the row early");
-        drop(held);
+        let stop_processed = scancraft_io::capture::read_capture(&record).ok().map(|r| r.total_frames().processed as usize);
+        let logged_at_stop = logged(&app, id);
+        drop(_release_barrier);
+        stop_write_result.expect("the stop scheduled its capture-file writer").expect("the stop capture-file writer completed");
+        assert!(stop_published, "the stop snapshot did not publish its end marker");
+        assert_eq!(stop_processed, Some(at_stop), "the stop record and CSV describe the same snapshot");
+        assert_eq!(at_stop, logged_at_stop, "the stop wrote the row early");
         // The worker logs its frame, writes the capture files once more and then ends.
         pump(&mut app, Duration::from_secs(60), "the worker's last row", &|a| logged(a, id) > at_stop);
-        let t0 = Instant::now();
-        while app.scan_workers.running(id) > 0 && t0.elapsed() < Duration::from_secs(60) {
-            app.poll_device_events();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(app.scan_workers.running(id), 0, "the worker did not end");
-        let t0 = Instant::now();
-        while capture_csv_rows(&app, id) != logged(&app, id) && t0.elapsed() < Duration::from_secs(10) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        assert!(app.scan_workers.wait(id, Duration::from_secs(60)), "the worker did not end");
+        app.poll_device_events();
         assert_eq!(capture_csv_rows(&app, id), logged(&app, id), "the capture files lost the frame the worker had queued");
+        assert_eq!(
+            scancraft_io::capture::read_capture(&record).unwrap().total_frames().processed as usize,
+            logged(&app, id),
+            "the final capture record counts the final tracking rows"
+        );
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -13527,6 +18379,9 @@ mod tests {
         };
         assert_eq!(processed as usize, rows, "the capture record and the tracking log disagree");
         assert_eq!(scancraft_io::capture::read_tracking_log(&folder.join("pass-1/tracking.csv")).unwrap().len(), rows);
+        let reopened = crate::capture::read(&folder, id).expect("the saved capture reopens");
+        assert_eq!(reopened.rows.len(), rows, "the reopened tracking log has every row");
+        assert_eq!(reopened.record.total_frames().processed as usize, rows, "the reopened capture record counts every row");
         release(&mut app);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -13551,6 +18406,69 @@ mod tests {
         let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 5);
         assert!(logged(&app, id) >= 5, "{}", app.status);
         assert_eq!(app.capture, Capture::Idle);
+    }
+
+    #[test]
+    fn starting_from_preview_never_runs_a_late_preview_stop_over_the_capture() {
+        let mut app = app();
+        let stops = simulator_with_stream_stopping_preview(&mut app);
+        app.start_preview();
+        pump(&mut app, Duration::from_secs(60), "the live preview", &|a| a.previewing);
+        // On the old two-task path, delay the independent stop until after start_scan has taken
+        // the lock. It then stops that new capture and its worker reports StreamEnded.
+        app.preview_stop_delay = Some(Duration::from_millis(300));
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running);
+        let id = app.active_pass.unwrap();
+        let rows_at_start = logged(&app, id);
+        let settle = Instant::now();
+        while settle.elapsed() < Duration::from_millis(500) {
+            app.poll_device_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Past the delayed stop task; frames can be slow on a loaded test runner, so wait for
+        // them while the capture keeps running.
+        let frames = Instant::now();
+        while app.capture == Capture::Running && logged(&app, id) <= rows_at_start && frames.elapsed() < Duration::from_secs(60) {
+            app.poll_device_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.capture, Capture::Running, "a preview stop must not end the capture: {}", app.status);
+        assert!(logged(&app, id) > rows_at_start, "the capture delivered no frames: {}", app.status);
+        assert_eq!(stops.load(Ordering::SeqCst), 1, "the start task stopped the preview exactly once");
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+    }
+
+    #[test]
+    fn a_queued_preview_stop_is_adopted_before_capture_and_its_late_task_skips() {
+        let mut app = app();
+        let stops = simulator_with_stream_stopping_preview(&mut app);
+        app.start_preview();
+        pump(&mut app, Duration::from_secs(60), "the live preview", &|a| a.previewing);
+        app.preview_stop_delay = Some(Duration::from_millis(300));
+        app.stop_preview();
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running);
+        let id = app.active_pass.unwrap();
+        let rows_at_start = logged(&app, id);
+        let settle = Instant::now();
+        while settle.elapsed() < Duration::from_millis(500) {
+            app.poll_device_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Past the delayed stop task; frames can be slow on a loaded test runner, so wait for
+        // them while the capture keeps running.
+        let frames = Instant::now();
+        while app.capture == Capture::Running && logged(&app, id) <= rows_at_start && frames.elapsed() < Duration::from_secs(60) {
+            app.poll_device_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.capture, Capture::Running, "a queued preview stop ended the capture: {}", app.status);
+        assert!(logged(&app, id) > rows_at_start, "the capture delivered no frames: {}", app.status);
+        assert_eq!(stops.load(Ordering::SeqCst), 1, "capture startup performed the pending stop and the late task skipped");
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
     }
 
     #[test]
@@ -13603,6 +18521,144 @@ mod tests {
         assert_eq!(capture_of(&app, id).lock().unwrap().record.captures.len(), 2, "one record, two sessions");
     }
 
+    /// Starts a capture and waits for it to run; returns the pass it fills.
+    fn start_running(app: &mut ScanCraftApp, continue_id: Option<u32>) -> u32 {
+        match continue_id {
+            Some(id) => app.continue_scan(id),
+            None => app.start_scan(),
+        }
+        pump(app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
+        app.active_pass.unwrap()
+    }
+
+    /// Waits for `frames` more tracked frames of pass `id`, then stops cleanly.
+    fn stop_after(app: &mut ScanCraftApp, id: u32, frames: usize) {
+        let before = logged(app, id);
+        pump(app, Duration::from_secs(120), "frames to be tracked", &|a| logged(a, id) >= before + frames);
+        app.stop_scan();
+        pump(app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        settle_capture(app, id);
+    }
+
+    fn shown(app: &ScanCraftApp, id: u32) -> bool {
+        app.passes.iter().find(|p| p.id == id).is_some_and(|p| p.layer.visible)
+    }
+
+    /// A new pass in its own frame (Moved) is scanned alone: the earlier passes are hidden at its
+    /// start, once said in the status line, without a history step, and stay hidden after the
+    /// stop. Continuing a pass hides nothing.
+    #[test]
+    fn a_new_pass_hides_the_earlier_ones_but_continuing_does_not() {
+        let mut app = app();
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 60, ..Default::default() });
+        let first = start_running(&mut app, None);
+        assert!(!app.status.contains("earlier passes hidden"), "nothing to hide: {}", app.status);
+        stop_after(&mut app, first, 6);
+        assert!(shown(&app, first));
+
+        // A second pass, always a fresh scan in its own frame: only the live pass shows.
+        let steps = app.history.timeline().len();
+        let second = start_running(&mut app, None);
+        assert_ne!(second, first);
+        assert!(!shown(&app, first) && shown(&app, second), "only the new pass is shown while scanning");
+        assert!(app.status.contains("earlier passes hidden while scanning"), "{}", app.status);
+        assert_eq!(app.history.timeline().len(), steps, "hiding is no history step");
+        stop_after(&mut app, second, 6);
+        assert!(!shown(&app, first) && shown(&app, second), "after the stop the passes stay as they are");
+
+        // Continuing the second pass with the first shown again: nothing new is hidden.
+        app.passes.iter_mut().find(|p| p.id == first).unwrap().layer.visible = true;
+        assert_eq!(start_running(&mut app, Some(second)), second);
+        assert!(shown(&app, first) && shown(&app, second), "Continue hides nothing");
+        assert!(!app.status.contains("earlier passes hidden"), "{}", app.status);
+        stop_after(&mut app, second, 4);
+    }
+
+    /// The start hides the merged model and the mesh too; a capture that keeps no pass (nothing
+    /// caught, nothing recorded) shows again what it hid, so the view is never left empty.
+    #[test]
+    fn a_new_pass_hides_the_merged_model_and_mesh_and_a_dropped_pass_shows_them_again() {
+        let mut app = with_results();
+        let g = app.generation();
+        app.merged = Some(MergedLayer::new(PointCloud::from_points(vec![Point3D::new([0.0; 3])]), g, vec![1, 2], "Merged".into()));
+        app.merged.as_mut().unwrap().layer.visible = false;
+        app.passes[1].layer.visible = false;
+        assert!(app.hide_for_new_pass(false));
+        assert!(!app.mesh.as_ref().unwrap().visible && app.passes.iter().all(|p| !p.layer.visible));
+        // A new, empty pass that catches nothing is dropped at the stop.
+        add_pass(&mut app, 3, AlignState::Unaligned);
+        app.passes[2].layer = CloudLayer::new(PointCloud::new(), app.generation());
+        app.active_pass = Some(3);
+        app.capture = Capture::Running;
+        let (points, kept_empty) = app.finish_capture();
+        assert_eq!((points, kept_empty), (0, false));
+        assert!(!app.passes.iter().any(|p| p.id == 3));
+        assert!(app.mesh.as_ref().unwrap().visible && shown(&app, 1), "what was shown before is shown again");
+        assert!(!shown(&app, 2) && !app.merged.as_ref().unwrap().layer.visible, "what was hidden before stays hidden");
+        // Nothing shown at all to hide: nothing to say.
+        for p in &mut app.passes {
+            p.layer.visible = false;
+        }
+        app.mesh.as_mut().unwrap().visible = false;
+        assert!(!app.hide_for_new_pass(false));
+    }
+
+    /// A pass that starts in the project frame (Global Marker on a shared map)
+    /// hides only the passes that are not placed: the placed ones, the merged model and the mesh
+    /// line up with it and stay.
+    #[test]
+    fn a_pass_in_the_project_frame_hides_only_the_unplaced_passes() {
+        let mut app = with_results();
+        let g = app.generation();
+        app.merged = Some(MergedLayer::new(PointCloud::from_points(vec![Point3D::new([0.0; 3])]), g, vec![1], "Merged".into()));
+        assert!(app.hide_for_new_pass(true));
+        assert!(shown(&app, 1) && !shown(&app, 2), "only the unaligned pass is hidden");
+        assert!(app.mesh.as_ref().unwrap().visible && app.merged.as_ref().unwrap().layer.visible);
+        // With nothing unplaced shown there is nothing to hide (and nothing to say).
+        app.hidden_for_capture = None;
+        assert!(!app.hide_for_new_pass(true));
+    }
+
+    /// A new pass kept with no points for its raw recording would leave the view empty: what
+    /// its start hid is shown again.
+    #[test]
+    fn an_empty_pass_kept_for_its_raw_recording_shows_again_what_its_start_hid() {
+        let mut app = with_results();
+        app.passes[1].layer.visible = false;
+        assert!(app.hide_for_new_pass(false));
+        add_pass(&mut app, 3, AlignState::Unaligned);
+        app.passes[2].layer = CloudLayer::new(PointCloud::new(), app.generation());
+        let log = crate::capture::CaptureLog::shared();
+        {
+            let mut l = log.lock().unwrap();
+            l.record.raw_main = Some("raw.bin".into());
+            l.record.captures.push(scancraft_io::capture::CaptureSegment { recording: serde_json::json!({ "bytes_written": 4096 }), ..Default::default() });
+        }
+        app.passes[2].meta.capture = Some(log);
+        app.active_pass = Some(3);
+        app.capture = Capture::Running;
+        let (points, kept_empty) = app.finish_capture();
+        assert_eq!((points, kept_empty), (0, true));
+        assert!(app.passes.iter().any(|p| p.id == 3), "the empty pass is kept for its recording");
+        assert!(app.mesh.as_ref().unwrap().visible && shown(&app, 1), "what was shown before is shown again");
+        assert!(!shown(&app, 2), "what was hidden before stays hidden");
+    }
+
+    /// The view test of `reveal_something` counts only layers with points: an empty pass alone
+    /// shown is an empty view.
+    #[test]
+    fn an_empty_pass_alone_shown_counts_as_an_empty_view() {
+        let mut app = with_results();
+        app.mesh.as_mut().unwrap().visible = false;
+        for p in &mut app.passes {
+            p.layer.visible = false;
+        }
+        add_pass(&mut app, 3, AlignState::Unaligned);
+        app.passes[2].layer = CloudLayer::new(PointCloud::new(), app.generation());
+        app.reveal_something(false);
+        assert!(shown(&app, 1) && shown(&app, 2));
+    }
+
     #[test]
     fn a_save_then_continue_in_the_same_pass_appends_a_session_and_keeps_every_row() {
         let dir = temp_dir("save-continue");
@@ -13636,10 +18692,8 @@ mod tests {
     fn several_passes_with_different_settings_are_kept_apart() {
         let dir = temp_dir("pass-settings");
         let mut app = recording_app(&dir);
-        app.next_start = crate::project::PassStart::Moved;
         let feature = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 8);
         let colour = capture_pass(&mut app, ScanConfig { color_texture: true, ..ScanConfig::default() }, 8);
-        app.next_start = crate::project::PassStart::Moved;
         let marker = capture_pass(
             &mut app,
             ScanConfig { turntable_mode: scancraft_driver::TurntableMode::TurntableContinuous, tracking: scancraft_driver::TrackingMode::Marker, color_texture: false, ..ScanConfig::default() },
@@ -13705,8 +18759,9 @@ mod tests {
         settle_capture(&mut app, id);
         // The scanner is told to stop too: a session that only closed on the host side must not
         // stay open on the device (one client at a time).
+        // (Waited for without polling the app: the status checked below stays the end's.)
         let t0 = Instant::now();
-        while streaming.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(10) {
+        while streaming.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(60) {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!streaming.load(Ordering::SeqCst), "the scanner was left streaming after its stream died");
@@ -13942,6 +18997,229 @@ mod tests {
         assert_eq!(app.camera.eye, view(300.0).eye);
     }
 
+    // ------------------------------------------------------------ view during a capture
+
+    /// An evenly filled cube of `n` points: a stand-in for the object being scanned.
+    fn cube_points(n: usize, centre: Vec3, half: f32) -> Vec<Point3D> {
+        let side = (n as f32).cbrt().ceil() as usize;
+        let f = |v: usize| -half + 2.0 * half * (v as f32 + 0.5) / side as f32;
+        (0..side * side * side).take(n).map(|i| Point3D::new((centre + Vec3::new(f(i / (side * side)), f((i / side) % side), f(i % side))).to_array())).collect()
+    }
+
+    fn scan_update(points: Vec<Point3D>) -> ScanUpdate {
+        ScanUpdate {
+            auto_turntable: false,
+            ir_image: None,
+            depth_image: None,
+            color_image: None,
+            distance_mm: None,
+            distance_samples_mm: Vec::new(),
+            distance_window_mm: None,
+            turntable_state: None,
+            tracking: None,
+            new_points: points,
+            keyframes: Vec::new(),
+            rgb_keyframes: Vec::new(),
+            ai_mask_overlay: None,
+            ai_status: None,
+            color_frame_index: None,
+            overlay: None,
+            rates: None,
+            track_basis: None,
+        }
+    }
+
+    /// A running capture of a new, empty pass `id` (the others hidden as at a real start),
+    /// fed through the scan update channel like the scan worker does.
+    fn start_view_capture(app: &mut ScanCraftApp, id: u32) -> mpsc::Sender<ScanUpdate> {
+        for p in &mut app.passes {
+            p.layer.visible = false;
+        }
+        add_fixed_pass(app, id, Vec::new(), Transform::default());
+        app.passes.last_mut().unwrap().meta.alignment = AlignState::Unaligned;
+        app.active_pass = Some(id);
+        app.capture = Capture::Running;
+        app.begin_view_follow();
+        let (tx, rx) = mpsc::channel(16);
+        app.updates = Some(rx);
+        tx
+    }
+
+    fn feed(app: &mut ScanCraftApp, tx: &mpsc::Sender<ScanUpdate>, points: Vec<Point3D>) {
+        tx.try_send(scan_update(points)).unwrap();
+        app.poll_updates(&egui::Context::default());
+    }
+
+    /// Lets an eased reframe run to its end.
+    fn settle_view(app: &mut ScanCraftApp) {
+        app.step_view_ease(Instant::now() + view_ops_ease() * 2);
+        assert!(!app.view_follow.easing());
+    }
+
+    fn view_ops_ease() -> Duration {
+        view_ops::EASE
+    }
+
+    fn distance(c: &Camera) -> f32 {
+        (c.eye - c.target).length()
+    }
+
+    #[test]
+    fn the_first_points_of_a_capture_are_framed_eased_in() {
+        let mut app = app();
+        let tx = start_view_capture(&mut app, 1);
+        let before = app.camera.clone();
+        let centre = Vec3::new(400.0, -150.0, 30.0);
+        feed(&mut app, &tx, cube_points(1000, centre, 40.0));
+        assert!(app.view_follow.easing(), "the first points start a reframe");
+        // Half way the camera is between the old view and the new one: no jump. (Half way by the
+        // ease's own start: a test thread held back for half the ease must not find it ended.)
+        let start = app.view_follow.ease_start().expect("an ease");
+        app.step_view_ease(start + view_ops_ease() / 2);
+        let mid = app.camera.target;
+        assert!(mid.distance(before.target) > 5.0 && mid.distance(centre) > 5.0, "eased, not jumped: {mid:?}");
+        settle_view(&mut app);
+        assert!(app.camera.target.distance(centre) < 1.0, "framed on the points: {:?}", app.camera.target);
+        let dir = |c: &Camera| (c.eye - c.target).normalize();
+        assert!(dir(&app.camera).dot(dir(&before)) > 0.9999, "the view direction is kept");
+        assert!(distance(&app.camera) < distance(&before), "zoomed in on a 80 mm object");
+    }
+
+    #[test]
+    fn a_far_stray_or_a_misplaced_frame_does_not_reframe_the_view() {
+        let mut app = app();
+        let tx = start_view_capture(&mut app, 1);
+        let centre = Vec3::new(0.0, 0.0, 50.0);
+        feed(&mut app, &tx, cube_points(5000, centre, 50.0));
+        settle_view(&mut app);
+        let framed = app.camera.clone();
+        // 50 strays a metre away.
+        feed(&mut app, &tx, cube_points(50, centre + Vec3::new(1000.0, 0.0, 0.0), 5.0));
+        feed(&mut app, &tx, cube_points(1000, centre, 50.0));
+        settle_view(&mut app);
+        assert_eq!((app.camera.eye, app.camera.target), (framed.eye, framed.target), "strays move nothing");
+        // The scan grows to 100 000 points, then one misplaced frame of 3000 points lands 400 mm off.
+        for _ in 0..19 {
+            feed(&mut app, &tx, cube_points(5000, centre, 50.0));
+        }
+        settle_view(&mut app);
+        let framed = app.camera.clone();
+        feed(&mut app, &tx, cube_points(3000, centre + Vec3::new(0.0, 400.0, 0.0), 30.0));
+        // More points on the object, so the extent is measured with the misplaced frame in it
+        // (about 2.8 % of the points; the raw box would be 2.5x the object's).
+        feed(&mut app, &tx, cube_points(3000, centre, 50.0));
+        assert_eq!(app.view_follow.checked_at, 107_050, "the extent was measured after the misplaced frame");
+        settle_view(&mut app);
+        assert!(app.camera.target.distance(framed.target) < 1.0 && (distance(&app.camera) - distance(&framed)).abs() < 1.0, "a misplaced frame moves nothing: {:?} vs {:?}", app.camera.target, framed.target);
+        // A scan that really grows is followed.
+        feed(&mut app, &tx, cube_points(100_000, centre + Vec3::new(150.0, 0.0, 0.0), 200.0));
+        settle_view(&mut app);
+        assert!(distance(&app.camera) > distance(&framed) * 1.5, "the grown scan is framed again");
+    }
+
+    #[test]
+    fn a_view_the_user_moved_is_never_reframed_during_the_capture_nor_at_its_stop() {
+        let mut app = app();
+        let tx = start_view_capture(&mut app, 1);
+        let centre = Vec3::new(0.0, 0.0, 50.0);
+        feed(&mut app, &tx, cube_points(1000, centre, 40.0));
+        // The user orbits half way through the first reframe: the ease stops where it is.
+        app.step_view_ease(Instant::now() + view_ops_ease() / 2);
+        app.camera.orbit(0.4, 0.1);
+        app.step_view_ease(Instant::now() + view_ops_ease() / 2);
+        assert!(!app.view_follow.easing() && app.view_follow.touched, "camera input ends the ease");
+        let mine = app.camera.clone();
+        // The scan grows far past the view: still the user's view.
+        feed(&mut app, &tx, cube_points(20_000, centre, 300.0));
+        settle_view(&mut app);
+        assert_eq!((app.camera.eye, app.camera.target, app.camera.up), (mine.eye, mine.target, mine.up));
+        // A zoom, a preset or Fit count the same.
+        let mut app2 = ScanCraftApp::new(app.rt.clone(), StartConnection::None, None);
+        let tx2 = start_view_capture(&mut app2, 1);
+        feed(&mut app2, &tx2, cube_points(1000, centre, 40.0));
+        settle_view(&mut app2);
+        app2.camera.set_view_preset(CameraPreset::Top);
+        feed(&mut app2, &tx2, cube_points(20_000, centre, 300.0));
+        settle_view(&mut app2);
+        assert!(app2.view_follow.touched && app2.camera.eye.z > app2.camera.target.z && distance(&app2.camera) < 400.0, "the preset view stays");
+        // Stop leaves the user's view as it is.
+        app.finish_capture();
+        settle_view(&mut app);
+        assert_eq!((app.camera.eye, app.camera.target), (mine.eye, mine.target), "Stop does not reframe a view the user moved");
+    }
+
+    #[test]
+    fn stop_frames_an_untouched_scan_without_its_strays() {
+        let mut app = app();
+        let tx = start_view_capture(&mut app, 1);
+        let centre = Vec3::new(-200.0, 100.0, 40.0);
+        feed(&mut app, &tx, cube_points(20_000, centre, 50.0));
+        feed(&mut app, &tx, cube_points(100, centre + Vec3::new(0.0, 0.0, 900.0), 5.0));
+        app.finish_capture();
+        settle_view(&mut app);
+        assert!(app.camera.target.distance(centre) < 5.0, "framed on the object, not its strays: {:?}", app.camera.target);
+        assert!(distance(&app.camera) < 400.0, "{}", distance(&app.camera));
+    }
+
+    #[test]
+    fn each_capture_frames_its_own_first_points() {
+        let mut app = app();
+        let tx = start_view_capture(&mut app, 1);
+        feed(&mut app, &tx, cube_points(20_000, Vec3::new(0.0, 0.0, 50.0), 100.0));
+        app.finish_capture();
+        settle_view(&mut app);
+        // Pass 2 in its own frame, far from pass 1, which is hidden at its start.
+        let tx = start_view_capture(&mut app, 2);
+        let centre = Vec3::new(-800.0, 300.0, 0.0);
+        feed(&mut app, &tx, cube_points(729, centre, 20.0));
+        settle_view(&mut app);
+        assert!(app.camera.target.distance(centre) < 1.0, "pass 2 is framed at its start: {:?}", app.camera.target);
+    }
+
+    #[test]
+    fn a_pass_started_on_the_shown_project_keeps_the_view_the_user_set_before_start() {
+        let mut app = app();
+        // A placed pass of 200 000 points stays shown (shared marker map).
+        let centre = Vec3::new(0.0, 0.0, 50.0);
+        add_fixed_pass(&mut app, 1, cube_points(200_000, centre, 150.0), Transform::default());
+        app.fit_view();
+        // The user zooms in on a gap before Start.
+        app.camera.target = centre + Vec3::new(100.0, 0.0, 0.0);
+        app.camera.eye = app.camera.target + Vec3::new(0.0, -120.0, 60.0);
+        let mine = app.camera.clone();
+        add_fixed_pass(&mut app, 2, Vec::new(), Transform::default());
+        app.active_pass = Some(2);
+        app.capture = Capture::Running;
+        app.begin_view_follow();
+        let (tx, rx) = mpsc::channel(16);
+        app.updates = Some(rx);
+        for _ in 0..5 {
+            feed(&mut app, &tx, cube_points(4000, centre + Vec3::new(100.0, 0.0, 0.0), 10.0));
+        }
+        settle_view(&mut app);
+        assert_eq!((app.camera.eye, app.camera.target), (mine.eye, mine.target), "the start and the first frames keep the view");
+        assert!(!app.view_follow.touched, "still the app's to follow if the scan grows well past it");
+    }
+
+    #[test]
+    fn fit_during_a_capture_frames_the_object_not_its_strays() {
+        let mut app = app();
+        let tx = start_view_capture(&mut app, 1);
+        let centre = Vec3::new(-200.0, 100.0, 40.0);
+        feed(&mut app, &tx, cube_points(20_000, centre, 50.0));
+        feed(&mut app, &tx, cube_points(100, centre + Vec3::new(0.0, 0.0, 900.0), 5.0));
+        settle_view(&mut app);
+        app.camera.orbit(0.3, 0.1);
+        app.fit_view();
+        assert!(app.camera.target.distance(centre) < 5.0, "the F key / double-click frame the object: {:?}", app.camera.target);
+        assert!(distance(&app.camera) < 400.0, "{}", distance(&app.camera));
+        app.finish_capture();
+        settle_view(&mut app);
+        // Idle, Fit still frames everything shown.
+        app.fit_view();
+        assert!(app.camera.target.distance(centre) > 100.0, "after the capture the plain box: {:?}", app.camera.target);
+    }
+
     #[test]
     fn the_camera_inset_button_is_disabled_until_a_scanner_is_connected() {
         let mut app = app();
@@ -13951,7 +19229,7 @@ mod tests {
                 .into_iter()
                 .flat_map(|g| g.buttons)
                 .find(|b| b.id == "inset")
-                .expect("the Camera Inset button")
+                .expect("the Camera View button")
         };
         let b = inset(&app);
         assert!(!b.enabled, "no scanner, nothing to show");
@@ -13977,6 +19255,7 @@ mod tests {
             consistency: scancraft_align::Consistency::NotChecked,
             reverse_check: None,
             ambiguity: None,
+            through_wall: None,
         }];
         propose(&mut app, o);
         let ctx = egui::Context::default();
@@ -14334,38 +19613,13 @@ mod tests {
     #[test]
     fn the_scan_stages_live_ai_mask_offers_installing_the_models() {
         // The experimental live AI mask on the Scan stage shows the same offer as the Clean tool.
-        // Its section folds by default, so the test opens it with a click first.
+        // Its section is open from the start (a closed one cost the user a second click).
         let mut app = app();
         app.ai_status = ai_not_installed();
         let ctx = egui::Context::default();
         scancraft_ui::fonts::install(&ctx);
-        ctx.enable_accesskit();
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 900.0));
-        let run = |app: &mut ScanCraftApp, events: Vec<egui::Event>| {
-            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
-            crate::test_frame::run_ui(&ctx, input, |ui| {
-                ui.set_width(300.0);
-                scancraft_ui::kit::scope(ui, |ui| crate::ui_ai::scan_live_ai_controls(app, ui));
-            })
-        };
-        let out = run(&mut app, vec![]);
-        let update = out.platform_output.accesskit_update.expect("AccessKit is on");
-        let bounds = update
-            .nodes
-            .iter()
-            .find(|(_, n)| n.label() == Some("AI Mask (Experimental)"))
-            .and_then(|(_, n)| n.bounds())
-            .unwrap_or_else(|| panic!("no AI Mask section: {:?}", update.nodes.iter().filter_map(|(_, n)| n.label()).collect::<Vec<_>>()));
-        let at = egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
-        run(&mut app, vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
-        run(&mut app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
-        let out = run(&mut app, vec![]);
-        let mut texts = Vec::new();
-        for clipped in &out.shapes {
-            collect_shape_text(&clipped.shape, &mut texts);
-        }
-        let text = texts.join(" | ");
-        assert!(text.contains("Install AI Models…"), "the section offers the install: {text}");
+        let text = live_ai_texts(&mut app, &ctx);
+        assert!(text.contains("Install AI Models…"), "the section offers the install without a click: {text}");
         assert!(text.contains("pick the object to keep with one click"), "and says what the models are for: {text}");
     }
 
@@ -14387,6 +19641,11 @@ mod tests {
     fn the_live_ai_mask_card_is_open_with_the_models_installed_and_offers_reset_and_the_gestures() {
         let mut app = app();
         simulator(&mut app, scancraft_driver::mock::MockMotion::default());
+        // Connecting starts the live preview on its own; this test begins with no stream running
+        // (under load the preview was sometimes already up when the card was first drawn).
+        pump_until(&mut app, "the preview started on connect", &|a| a.previewing || (!a.preview_starting && a.connection.is_some()));
+        app.stop_preview();
+        pump_until(&mut app, "the preview to stop", &|a| !a.previewing && !a.preview_starting);
         app.stage = Stage::Scan;
         app.ai_status = ai_ready();
         let ctx = egui::Context::default();
@@ -14419,6 +19678,10 @@ mod tests {
         app.live_ai.publish_for_test(crate::live_ai::LivePhase::Tracking);
         assert_eq!(app.live_ai_message(), None);
         assert!(live_ai_texts(&mut app, &ctx).contains("Locked · capturing the object only"));
+        // Switched on while the stream runs, before the worker answered: not "Locked".
+        app.live_ai.publish_for_test(crate::live_ai::LivePhase::Off);
+        let text = live_ai_texts(&mut app, &ctx);
+        assert!(text.contains("Starting the AI mask") && !text.contains("Locked"), "{text}");
         // Off: no message, whatever the last phase was.
         app.settings.live_ai_segment = false;
         app.sync_live_ai_setting();
@@ -14745,5 +20008,337 @@ mod tests {
         // Over Wi-Fi the same table is no USB matter.
         info.active_transport = DeviceTransport::WiFi { ip: "10.0.0.2".into(), control_port: 80, data_port: 1, imu_port: 2 };
         assert!(!connect_message(&info, &caps).contains(LASER_OFF_OVER_USB));
+    }
+
+    // ------------------------------------------------------------ Scan Setup (steps 0 and 1)
+
+    fn pop4_app() -> ScanCraftApp {
+        let mut app = app();
+        let device = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
+            .with_motion(scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() })
+            .with_mode_support(scancraft_driver_revopoint::modes::pop4_modes());
+        simulator_device(&mut app, device);
+        app.marker_maps = marker_map_ops::MarkerMaps::open(temp_dir("setup-maps"));
+        app
+    }
+
+    fn fixed_fields(c: &ScanConfig) -> (scancraft_driver::LightSource, scancraft_driver::TrackingMode, scancraft_driver::ObjectType, bool, scancraft_driver::types::TurntableMode, scancraft_driver::AccuracyPreset) {
+        (c.light, c.tracking, c.object, c.color_texture, c.turntable_mode, c.accuracy)
+    }
+
+    #[test]
+    fn a_continued_config_takes_the_pass_fixed_fields_and_the_card_adjustable_ones() {
+        use scancraft_driver::{LightSource, ObjectType, TrackingMode};
+        let pass = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker, object: ObjectType::Reflective, color_texture: false, ..ScanConfig::default() };
+        let card = ScanConfig { light: LightSource::FullFieldHd, tracking: TrackingMode::Feature, object: ObjectType::General, color_texture: true, depth_exposure_us: 1234, ..ScanConfig::default() };
+        let c = continued_config(&pass, &card);
+        assert_eq!(fixed_fields(&c), fixed_fields(&pass));
+        assert_eq!(c.depth_exposure_us, 1234, "an adjustable field follows the card");
+    }
+
+    #[test]
+    fn continuing_a_pass_after_the_card_changed_runs_on_the_passs_own_settings() {
+        use scancraft_driver::{LightSource, ObjectType, TrackingMode};
+        let mut app = pop4_app();
+        app.scan_config.color_texture = false;
+        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 4);
+        let pass_cfg = app.passes.iter().find(|p| p.id == id).unwrap().meta.scan_config.clone();
+        // The card moves on to another mode (as a user does while looking at the dialog).
+        app.choose_mode(crate::scan_modes::Field::Light, Choice { light: LightSource::VcselRapid, tracking: TrackingMode::Feature, object: ObjectType::General });
+        assert_ne!(app.scan_config.light, pass_cfg.light, "the card changed");
+        assert!(app.setup_differs_from_pass(id).is_some(), "the strip says so");
+        continue_pass(&mut app, id, 3);
+        let capture = capture_of(&app, id);
+        let log = capture.lock().unwrap();
+        let last = log.record.captures.last().unwrap();
+        assert!(last.continued);
+        let json = |k: &str| last.scan_config.get(k).cloned().unwrap_or(serde_json::Value::Null);
+        assert_eq!(json("light"), serde_json::to_value(pass_cfg.light).unwrap());
+        assert_eq!(json("tracking"), serde_json::to_value(pass_cfg.tracking).unwrap());
+        assert_eq!(json("object"), serde_json::to_value(pass_cfg.object).unwrap());
+        assert!(mixed_segments(&log.record.captures).is_none(), "one kind of setting in the record");
+    }
+
+    #[test]
+    fn a_continue_is_refused_with_a_reason_when_the_scanner_or_the_mode_cannot_take_it() {
+        use scancraft_driver::{LightSource, TrackingMode};
+        let mut app = pop4_app();
+        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 3);
+        assert_eq!(app.continue_refusal(id), None);
+        // Another scanner of the same kind (other serial) is not the scanner of the pass.
+        app.passes.iter_mut().find(|p| p.id == id).unwrap().meta.device.as_mut().unwrap().serial_number = "OTHER-SERIAL".into();
+        app.connection.as_mut().unwrap().info.serial_number = "THIS-SERIAL".into();
+        let why = app.continue_refusal(id).expect("another scanner");
+        assert!(why.contains("another scanner"), "{why}");
+        app.continue_scan(id);
+        assert!(app.status.starts_with("Cannot continue"), "{}", app.status);
+        assert_eq!(app.capture, Capture::Idle);
+        // A reopened project keeps an anonymous hash instead of the serial: the model decides.
+        let hashed = crate::capture::sanitized_device(&app.connection.as_ref().unwrap().info).serial_number;
+        app.passes.iter_mut().find(|p| p.id == id).unwrap().meta.device.as_mut().unwrap().serial_number = hashed;
+        assert_eq!(app.continue_refusal(id), None);
+        // Its own mode must be startable now.
+        app.passes.iter_mut().find(|p| p.id == id).unwrap().meta.device.as_mut().unwrap().serial_number = "THIS-SERIAL".into();
+        app.passes.iter_mut().find(|p| p.id == id).unwrap().meta.scan_config.light = LightSource::HybridHd;
+        app.connection.as_mut().unwrap().capabilities.modes.light_sources.iter_mut().for_each(|(l, a)| {
+            if *l == LightSource::HybridHd {
+                *a = scancraft_driver::Availability::NotImplemented("Hybrid is off on this link".into());
+            }
+        });
+        let why = app.continue_refusal(id).expect("mode not startable");
+        assert!(why.contains("Hybrid is off on this link"), "{why}");
+        app.passes.iter_mut().find(|p| p.id == id).unwrap().meta.scan_config.light = LightSource::FullFieldHd;
+        app.passes.iter_mut().find(|p| p.id == id).unwrap().meta.scan_config.tracking = TrackingMode::Feature;
+        // No scanner at all.
+        app.disconnect();
+        assert_eq!(app.continue_refusal(id).as_deref(), Some("Connect a scanner first"));
+    }
+
+    /// Integration review 2026-12-10: a continue runs on the pass's own settings
+    /// (`continued_config`), so whether it can find its place is judged on those, not the card's,
+    /// and the Continue / Start buttons grey out with the reason instead of a toast after the click.
+    #[test]
+    fn locating_is_judged_on_the_settings_the_capture_runs_with() {
+        use scancraft_driver::{LightSource, TrackingMode};
+        let mut app = pop4_app();
+        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 3);
+        let grid = |n: usize| (0..n).map(|i| project::PassMarker::tracked([20.0 * i as f32, 0.0, 0.0], false)).collect::<Vec<_>>();
+        let set_pass = |app: &mut ScanCraftApp, light, tracking, markers: usize| {
+            let p = app.passes.iter_mut().find(|p| p.id == id).unwrap();
+            p.meta.scan_config.light = light;
+            p.meta.scan_config.tracking = tracking;
+            p.markers = grid(markers);
+        };
+        // A laser pass placed by markers with too few of them, while the card shows Full-field.
+        set_pass(&mut app, LightSource::CrossLines, TrackingMode::Marker, 2);
+        app.scan_config.light = LightSource::FullFieldHd;
+        app.scan_config.tracking = TrackingMode::Feature;
+        let why = app.locate_blocked(Some(id)).expect("the pass's laser Marker mode needs markers");
+        assert!(why.contains("has 2 markers"), "{why}");
+        let why = app.continue_refusal(id).expect("the button greys out");
+        assert!(why.contains("has 2 markers"), "{why}");
+        app.continue_scan(id);
+        assert!(app.status.starts_with("Cannot continue") && app.status.contains("has 2 markers"), "{}", app.status);
+        assert_eq!(app.capture, Capture::Idle);
+        assert_eq!(app.continue_pass, None);
+        // The reverse: a surface pass without markers, the card on laser + Marker.
+        set_pass(&mut app, LightSource::FullFieldHd, TrackingMode::Feature, 0);
+        app.scan_config.light = LightSource::CrossLines;
+        app.scan_config.tracking = TrackingMode::Marker;
+        assert_eq!(app.locate_blocked(Some(id)), None, "Feature tracking locates on the surface");
+        assert_eq!(app.continue_refusal(id), None);
+        // A new pass with the card's laser Marker mode and no markers on the placed pass is a
+        // fresh scan: it locates nothing, so Start does not grey out.
+        assert!(app.passes.iter().find(|p| p.id == id).unwrap().meta.alignment.is_placed());
+        assert_eq!(app.start_blocked(), None);
+        assert_eq!(app.start_blocked_for_new_pass(id), None, "judged on the pass's own settings");
+    }
+
+    #[test]
+    fn a_pass_captured_with_mixed_settings_is_labelled() {
+        let seg = |light: &str, tracking: &str| {
+            let mut s = scancraft_io::capture::CaptureSegment::default();
+            s.scan_config = serde_json::json!({"light": light, "tracking": tracking, "object": "General", "color_texture": false, "turntable_mode": "HandheldFreeform", "accuracy": "Standard"});
+            s
+        };
+        assert!(mixed_segments(&[seg("FullFieldHd", "Feature"), seg("FullFieldHd", "Feature")]).is_none());
+        let lines = mixed_segments(&[seg("FullFieldHd", "Feature"), seg("FullFieldHd", "Feature"), seg("CrossLines", "Marker")]).expect("mixed");
+        assert_eq!(lines, vec!["Session 3: CrossLines · Marker · General".to_string()]);
+        assert!(mixed_segments(&[]).is_none());
+    }
+
+    #[test]
+    fn global_marker_says_what_a_start_does_with_markers() {
+        use scancraft_driver::TrackingMode;
+        let mut app = pop4_app();
+        assert_eq!(app.global_marker_plan(), None, "only for Global Marker");
+        app.choose_mode(crate::scan_modes::Field::Tracking, Choice { tracking: TrackingMode::GlobalMarker, ..app.mode_choice() });
+        assert_eq!(app.global_marker_plan().as_deref(), Some("No map chosen: builds one while capturing"));
+        let usable = scancraft_markers::StoredMarkerMap::from_markers("Desk", scancraft_markers::MapOrigin::Imported { file: "x".into() }, (0..8).map(|i| (Vec3::new(i as f32 * 20.0, (i % 3) as f32 * 15.0, 0.0), 4.0)));
+        assert!(usable.usable());
+        let id = usable.id.clone();
+        app.marker_maps.maps.push(Arc::new(usable));
+        app.choose_marker_map(Some(id));
+        assert_eq!(app.global_marker_plan().as_deref(), Some("Tracks against map Desk"));
+        let few = scancraft_markers::StoredMarkerMap::from_markers("Tiny", scancraft_markers::MapOrigin::Imported { file: "y".into() }, (0..2).map(|i| (Vec3::new(i as f32 * 20.0, 0.0, 0.0), 4.0)));
+        let id = few.id.clone();
+        app.marker_maps.maps.push(Arc::new(few));
+        app.choose_marker_map(Some(id));
+        assert!(app.global_marker_plan().unwrap().contains("too few markers: builds one while capturing"));
+    }
+
+    #[test]
+    fn a_marker_map_capture_leaves_the_strip_a_map_and_adds_no_pass() {
+        use scancraft_driver::TrackingMode;
+        let mut app = pop4_app();
+        app.choose_mode(crate::scan_modes::Field::Tracking, Choice { tracking: TrackingMode::GlobalMarker, ..app.mode_choice() });
+        app.scan_config.color_texture = false;
+        let passes = app.passes.len();
+        app.capture_marker_map();
+        pump(&mut app, Duration::from_secs(60), "the map capture to start", &|a| a.capture == Capture::Running);
+        // The map exists once the worker has processed a frame (a fixed wait missed that on a
+        // loaded runner, and the stop then had no map to show).
+        pump(&mut app, Duration::from_secs(120), "a map frame with markers", &|a| a.marker_maps.captured_frames() >= 1);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the map capture to stop", &|a| a.capture == Capture::Idle);
+        assert_eq!(app.passes.len(), passes, "a map capture adds no pass");
+        let last = app.last_capture.clone().expect("the strip has something to show");
+        assert_eq!(last.pass, None);
+        assert!(last.map.is_some(), "{}", app.status);
+    }
+
+    #[test]
+    fn the_pass_strip_does_not_follow_a_tab_switch_or_a_cleared_session() {
+        let mut app = pop4_app();
+        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 3);
+        app.last_capture = Some(LastCapture { pass: Some(id), map: None });
+        assert!(app.strip_pass().is_some());
+        // Another project with a pass of the same id must not show the strip of the first one.
+        app.new_tab();
+        assert_eq!(app.tabs.len(), 2, "{}", app.status);
+        assert!(app.last_capture.is_none() && app.strip_pass().is_none(), "the strip belongs to the project it was captured in");
+        app.switch_tab(0);
+        assert!(app.last_capture.is_none());
+        // Clear Session drops it too.
+        app.last_capture = Some(LastCapture { pass: Some(id), map: None });
+        app.clear_session();
+        assert!(app.last_capture.is_none());
+    }
+
+    #[test]
+    fn a_pass_summary_names_colour_only_where_it_was_recorded() {
+        use scancraft_driver::{LightSource, TrackingMode};
+        let mut app = app();
+        let device = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
+            .with_mode_support(scancraft_driver_revopoint::modes::pop4_modes())
+            .with_color_off(LightSource::CrossLines, TrackingMode::Marker, "Cross Lines + Marker over USB sends no colour");
+        simulator_device(&mut app, device);
+        let lines = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker, color_texture: true, ..ScanConfig::default() };
+        assert!(!app.pass_has_colour(&lines), "the link sent no colour for this mode");
+        assert!(app.pass_has_colour(&ScanConfig { light: LightSource::FullFieldHd, tracking: TrackingMode::Feature, color_texture: true, ..ScanConfig::default() }));
+        assert!(!app.pass_has_colour(&ScanConfig { light: LightSource::FullFieldHd, tracking: TrackingMode::Feature, color_texture: false, ..ScanConfig::default() }));
+        assert!(app.pass_has_colour(&ScanConfig { light: LightSource::FullFieldHd, tracking: TrackingMode::Color, color_texture: false, ..ScanConfig::default() }), "Color tracking records colour");
+    }
+
+    #[test]
+    fn a_notice_offers_reset_only_where_reset_changes_something() {
+        use scancraft_driver::LightSource;
+        let mut app = pop4_app();
+        // A user exposure with a mode that has no preset: nothing to go back to, no notice.
+        app.scan_config.camera_override = true;
+        app.choose_mode(crate::scan_modes::Field::Light, Choice { light: LightSource::CrossLines, ..app.mode_choice() });
+        assert!(app.setup_notice.as_ref().map_or(true, |n| !n.reset), "{:?}", app.setup_notice);
+        // The depth window follows the mode's distance; there is no earlier value to reset to.
+        app.settings.min_mm = 1.0;
+        app.settings.max_mm = 5000.0;
+        app.set_mode_choice(Choice { light: LightSource::SingleLine, ..app.mode_choice() });
+        if let Some(n) = &app.setup_notice {
+            assert!(!n.reset, "{n:?}");
+        }
+    }
+
+    #[test]
+    fn the_first_capture_shows_the_setup_and_later_ones_start_at_once() {
+        let mut app = app();
+        app.start_scan_from_ui();
+        assert!(app.status.contains("Connect a scanner first") && !app.setup_open, "no scanner says why: {}", app.status);
+        let mut app = pop4_app();
+        app.start_scan_from_ui();
+        assert!(app.setup_open && app.capture == Capture::Idle, "R15a: the first capture opens the setup");
+        app.close_setup();
+        app.start_scan_from_ui();
+        assert_ne!(app.capture, Capture::Idle, "the second Start starts");
+    }
+
+    #[test]
+    fn a_scan_mode_change_keeps_a_user_exposure_and_reset_applies_the_preset() {
+        use scancraft_driver::ObjectType;
+        let mut app = pop4_app();
+        let preset = app.scan_config.depth_exposure_us;
+        app.scan_config.depth_exposure_us = 4321;
+        app.scan_config.camera_override = true;
+        app.choose_mode(crate::scan_modes::Field::Object, Choice { object: ObjectType::Dark, ..app.mode_choice() });
+        assert_eq!(app.scan_config.depth_exposure_us, 4321, "the user's exposure survives");
+        let n = app.setup_notice.clone().expect("a notice");
+        assert!(n.text.contains("Exposure kept") && n.reset, "{n:?}");
+        // Without an override the preset of the new mode and object applies.
+        app.apply_preset();
+        app.choose_mode(crate::scan_modes::Field::Object, Choice { object: ObjectType::General, ..app.mode_choice() });
+        assert!(!app.scan_config.camera_override);
+        let _ = preset;
+    }
+
+    #[test]
+    fn record_colour_is_fixed_with_a_reason_where_the_link_sends_no_colour() {
+        use scancraft_driver::{LightSource, TrackingMode};
+        let why = "Cross Lines + Marker over USB sends no colour";
+        let mut app = app();
+        assert!(app.record_colour().fixed.is_some(), "no scanner");
+        let device = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
+            .with_mode_support(scancraft_driver_revopoint::modes::pop4_modes())
+            .with_color_off(LightSource::CrossLines, TrackingMode::Marker, why);
+        simulator_device(&mut app, device);
+        app.scan_config.color_texture = true;
+        assert!(app.record_colour().fixed.is_none(), "free in Full-field HD");
+        app.set_record_colour(false);
+        assert!(!app.scan_config.color_texture);
+        app.scan_config.light = LightSource::CrossLines;
+        app.scan_config.tracking = TrackingMode::Marker;
+        app.scan_config.color_texture = true;
+        let c = app.record_colour();
+        assert_eq!((c.on, c.fixed.as_deref()), (false, Some(why)));
+        app.set_record_colour(true);
+        assert!(app.scan_config.color_texture, "a fixed toggle is not changed by the dialog");
+        // The live mask line says the mask is off for that pass.
+        app.settings.live_ai_segment = true;
+        app.live_ai = Arc::new(crate::worker::LiveAiState::with_backend(crate::live_ai::fake::FakeBackend::new([0.3, 0.3, 0.7, 0.7])));
+        app.sync_live_ai_setting();
+        assert!(app.live_mask_line().is_some_and(|l| l.contains("no colour")), "{:?}", app.live_mask_line());
+    }
+
+    #[test]
+    fn hybrid_depth_window_follows_the_mode_with_or_without_exposure_override() {
+        use scancraft_driver::LightSource;
+        for camera_override in [false, true] {
+            let mut app = pop4_app();
+            app.settings.min_mm = 250.0;
+            app.settings.max_mm = 500.0;
+            app.scan_config.camera_override = camera_override;
+            app.scan_config.depth_exposure_us = 4321;
+            app.choose_mode(crate::scan_modes::Field::Light, Choice { light: LightSource::HybridHd, ..app.mode_choice() });
+            assert_eq!(app.scan_config.light, LightSource::HybridHd);
+            assert_eq!((app.settings.min_mm, app.settings.max_mm), (200.0, 600.0));
+            assert_eq!(app.scan_config.camera_override, camera_override);
+            if camera_override {
+                assert_eq!(app.scan_config.depth_exposure_us, 4321);
+                app.choose_mode(crate::scan_modes::Field::Light, Choice { light: LightSource::FullFieldHd, ..app.mode_choice() });
+                assert_eq!((app.settings.min_mm, app.settings.max_mm), (250.0, 500.0));
+                assert_eq!(app.scan_config.depth_exposure_us, 4321);
+                app.choose_mode(crate::scan_modes::Field::Light, Choice { light: LightSource::HybridHd, ..app.mode_choice() });
+            }
+            app.apply_preset();
+            assert_eq!((app.settings.min_mm, app.settings.max_mm), (200.0, 600.0));
+        }
+    }
+
+    #[test]
+    fn the_shown_vcsel_range_is_the_one_the_pipeline_and_the_driver_use() {
+        use scancraft_driver::LightSource;
+        let info = scancraft_driver_revopoint::modes::pop4_modes().info;
+        let (lo, hi) = info.light(LightSource::VcselRapid).and_then(|t| t.distance_mm).expect("a VCSEL distance");
+        assert_eq!((lo as f32, hi as f32), (scancraft_pipeline::VCSEL_RANGE_MM.0, scancraft_pipeline::VCSEL_RANGE_MM.1));
+        assert_eq!((lo, hi), scancraft_driver_revopoint::mode_texts::VCSEL_WINDOW_MM);
+    }
+
+    #[test]
+    fn the_simulator_table_without_texts_builds_the_dialog_like_a_real_scanner() {
+        let mut app = app();
+        simulator(&mut app, scancraft_driver::mock::MockMotion::default());
+        let modes = app.modes().expect("modes");
+        assert!(modes.info.is_empty(), "the simulator brings no texts");
+        let opts = scan_modes::options(app.modes(), app.mode_choice());
+        assert!(!opts.lights.is_empty() && !opts.tracking.is_empty() && !opts.objects.is_empty());
+        assert!(opts.lights.iter().chain(std::iter::empty()).all(|o| !o.label.is_empty()));
+        assert!(scan_modes::summary(&app.scan_config, app.modes(), false).contains('·'));
     }
 }

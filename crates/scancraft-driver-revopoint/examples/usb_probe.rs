@@ -43,6 +43,8 @@ fn main() {
 #[cfg(windows)]
 mod probe {
     use scancraft_driver_revopoint::scanner_lock::ScannerLock;
+    use scancraft_driver_revopoint::usb::frames::FOURCC_Y16;
+    use scancraft_driver_revopoint::usb::identify;
     use scancraft_driver_revopoint::StereoCalibration;
     use std::path::{Path, PathBuf};
     use windows::core::{Interface, GUID, PWSTR};
@@ -138,11 +140,33 @@ mod probe {
         let source = depth.ok_or("the depth camera (interface 0) was not found")?;
 
         let result = (|| -> Res<()> {
+            let y16 = y16_sizes(&source)?;
+            if !identify::classify(&y16, None).is_pop4() {
+                if no_files {
+                    println!("\n{}", identify::skipped_camera_log(&y16));
+                    return Ok(());
+                }
+                return Err(identify::refusal_message(&y16, None).into());
+            }
             let xu = find_xu(&source)?;
             println!("\n== Extension unit: KS node {}, property set {:?}", xu.node, xu.set);
-            match xu.get(SEL_FIRMWARE) {
-                Ok(b) => println!("firmware (selector 6): {:?}", String::from_utf8_lossy(&b).trim_end_matches('\0')),
-                Err(e) => println!("firmware (selector 6): {e}"),
+            let fw = match xu.get(SEL_FIRMWARE) {
+                Ok(b) => {
+                    let s = String::from_utf8_lossy(&b).trim_end_matches('\0').trim().to_string();
+                    println!("firmware (selector 6): {s:?}");
+                    s
+                }
+                Err(e) => {
+                    println!("firmware (selector 6): {e}");
+                    String::new()
+                }
+            };
+            if !identify::classify(&y16, Some(&fw)).is_pop4() {
+                if no_files {
+                    println!("\n{}", identify::refusal_message(&y16, Some(&fw)));
+                    return Ok(());
+                }
+                return Err(identify::refusal_message(&y16, Some(&fw)).into());
             }
             for sel in 1..=14u32 {
                 if sel == 4 || sel == 5 {
@@ -197,11 +221,27 @@ mod probe {
         cam.link.contains("&mi_00") || cam.name.contains("Depth")
     }
 
+    fn require_pop4(source: &IMFMediaSource) -> Res<Xu> {
+        let y16 = y16_sizes(source)?;
+        if !identify::classify(&y16, None).is_pop4() {
+            return Err(identify::refusal_message(&y16, None).into());
+        }
+        let xu = find_xu(source)?;
+        let fw = xu
+            .get(SEL_FIRMWARE)
+            .map(|b| String::from_utf8_lossy(&b).trim_end_matches('\0').trim().to_string())
+            .unwrap_or_default();
+        if !identify::classify(&y16, Some(&fw)).is_pop4() {
+            return Err(identify::refusal_message(&y16, Some(&fw)).into());
+        }
+        Ok(xu)
+    }
+
     fn selectors_cmd(cameras: &[Camera]) -> Res<()> {
         let cam = cameras.iter().find(|c| is_depth(c)).ok_or("depth camera not found")?;
         let source: IMFMediaSource = unsafe { cam.activate.ActivateObject()? };
         let r = (|| -> Res<()> {
-            let xu = find_xu(&source)?;
+            let xu = require_pop4(&source)?;
             for sel in [3u32, 7, 8, 10, 14] {
                 match xu.get(sel) {
                     Ok(b) => {
@@ -228,7 +268,7 @@ mod probe {
         let cam = cameras.iter().find(|c| is_depth(c)).ok_or("depth camera not found")?;
         let source: IMFMediaSource = unsafe { cam.activate.ActivateObject()? };
         let r = (|| -> Res<()> {
-            let xu = find_xu(&source)?;
+            let xu = require_pop4(&source)?;
             xu.command(&text)?;
             println!("sent to selector 7: {text:?}");
             std::thread::sleep(std::time::Duration::from_millis(wait));
@@ -264,7 +304,19 @@ mod probe {
         let every: usize = arg("--every").map(|s| s.parse()).transpose()?.unwrap_or(5).max(1);
 
         let source: IMFMediaSource = unsafe { cam.activate.ActivateObject()? };
-        let xu = if sends.is_empty() { None } else { Some(find_xu(&source)?) };
+        let xu = if sends.is_empty() {
+            None
+        } else {
+            match require_pop4(&source) {
+                Ok(xu) => Some(xu),
+                Err(e) => {
+                    unsafe {
+                        let _ = source.Shutdown();
+                    }
+                    return Err(e);
+                }
+            }
+        };
         let reader = unsafe { MFCreateSourceReaderFromMediaSource(&source, None)? };
         let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
         let (desc, size) = unsafe {
@@ -449,6 +501,34 @@ mod probe {
         let s = p.to_string().ok();
         CoTaskMemFree(Some(p.0 as *const _));
         s
+    }
+
+    fn y16_sizes(source: &IMFMediaSource) -> Res<Vec<(u32, u32)>> {
+        unsafe {
+            let pd = source.CreatePresentationDescriptor()?;
+            let streams = pd.GetStreamDescriptorCount()?;
+            let mut sizes = Vec::new();
+            for s in 0..streams {
+                let mut selected = windows::core::BOOL(0);
+                let mut sd: Option<IMFStreamDescriptor> = None;
+                pd.GetStreamDescriptorByIndex(s, &mut selected, &mut sd)?;
+                let handler = sd.ok_or("no stream descriptor")?.GetMediaTypeHandler()?;
+                let n = handler.GetMediaTypeCount()?;
+                for i in 0..n {
+                    let Ok(mt) = handler.GetMediaTypeByIndex(i) else { continue };
+                    let Ok(g) = mt.GetGUID(&MF_MT_SUBTYPE) else { continue };
+                    if g.data1 == FOURCC_Y16 && g.data2 == 0 && g.data3 == 0x0010 && g.data4 == [0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71] {
+                        if let Ok(wh) = mt.GetUINT64(&MF_MT_FRAME_SIZE) {
+                            let (w, h) = ((wh >> 32) as u32, wh as u32);
+                            if w > 0 && h > 0 {
+                                sizes.push((w, h));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(sizes)
+        }
     }
 
     fn list_media_types(source: &IMFMediaSource) -> Res<()> {

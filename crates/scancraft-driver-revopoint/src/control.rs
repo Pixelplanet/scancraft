@@ -46,6 +46,14 @@ pub trait ControlTransport: Send + Sync {
         true
     }
 
+    /// Whether the DSP message `args` may go out while a stream runs, on a link where
+    /// [`Self::safe_during_stream`] is false in general. The default allows exactly what
+    /// [`Self::safe_during_stream`] allows. The USB link narrows it to Revo's Full-field exposure
+    /// writes over HID ([`full_field_camera_write`]) when that is switched on.
+    fn preisp_during_stream(&self, _args: &str) -> bool {
+        self.safe_during_stream()
+    }
+
     /// Sends one DSP message (`echo s <args> > /dev/rk_preisp`) the shortest way the link has, or
     /// `None` to send it as a CGI `system_cmd` query. Over USB a query is a script written in
     /// pieces plus polled reads of the answer file (~20 extension-unit transfers, ~0.4 s); the
@@ -67,6 +75,15 @@ impl HttpControl {
             .timeout(Duration::from_secs(3))
             .build()
             .map_err(|e| DriverError::Other(e.to_string()))?;
+        Ok(Self { http, endpoints: RevopointCgiEndpoints::new(ip) })
+    }
+
+    /// The same transport with a longer request limit, for tests whose fake scanner runs a real
+    /// shell per query: on a loaded machine that can outlast the 3 s limit, and the retry would
+    /// then run a command twice.
+    #[cfg(test)]
+    pub(crate) fn with_timeout(ip: &str, timeout: Duration) -> Result<Self, DriverError> {
+        let http = reqwest::Client::builder().timeout(timeout).build().map_err(|e| DriverError::Other(e.to_string()))?;
         Ok(Self { http, endpoints: RevopointCgiEndpoints::new(ip) })
     }
 }
@@ -182,6 +199,17 @@ impl Control {
     /// See [`ControlTransport::safe_during_stream`].
     pub fn safe_during_stream(&self) -> bool {
         self.transport.safe_during_stream()
+    }
+
+    /// See [`ControlTransport::preisp_during_stream`].
+    pub fn preisp_during_stream(&self, args: &str) -> bool {
+        self.transport.preisp_during_stream(args)
+    }
+
+    /// Whether the Full-field exposure writes ([`full_field_camera_write`]) may go into a running
+    /// stream on this link (Wi-Fi: always; USB: only over HID with the switch on).
+    pub fn full_field_camera_live(&self) -> bool {
+        ["0x488 1", "0x911 3000", "0xb07 0"].iter().all(|m| self.preisp_during_stream(m))
     }
 
     /// Starts keeping every control query sent from now on (a running transcript is restarted).
@@ -329,9 +357,15 @@ impl Control {
     /// (blue lines, VCSEL), `0xb01 0` the IR fill LED, `0xb03 0` the white LED. Revo Scan ends a
     /// scan with `0x483`, `0xb04 0`.
     pub async fn turn_off_emitters(&self) {
-        for args in ["0x483", "0xb04 0", "0xb01 0", "0xb03 0"] {
+        self.turn_off_emitters_and(&[]).await
+    }
+
+    /// [`Self::turn_off_emitters`] with further DSP messages (`<id> <values>`) sent after the
+    /// emitters are off and before `close_stream_all` (test switch `SCANCRAFT_LASER_RESTORE_RATE`).
+    pub async fn turn_off_emitters_and(&self, before_close: &[String]) {
+        for args in ["0x483", "0xb04 0", "0xb01 0", "0xb03 0"].into_iter().chain(before_close.iter().map(String::as_str)) {
             if let Err(e) = self.preisp(args).await {
-                log::warn!("emitter shutoff {args}: {e}");
+                log::warn!("stop sequence {args}: {e}");
             }
         }
         if let Err(e) = self.cgi("close_stream_all").await {
@@ -364,6 +398,32 @@ impl Control {
     pub async fn reboot_now(&self) {
         let _ = self.cgi_once(&RevopointCgiEndpoints::system_cmd_query("sync")).await;
         let _ = tokio::time::timeout(Duration::from_secs(3), self.cgi_once(&RevopointCgiEndpoints::system_cmd_query("reboot"))).await;
+    }
+}
+
+/// Exposure range (µs) that may go into a running Full-field stream over USB: the values Revo Scan
+/// sent live over USB HID (sdk.log 2026-12-08 18:36:46 .. 18:37:25: 3000, 4600, 5100), well inside
+/// the 7000 µs frame time (`0x910 7000`). Longer exposures, beyond the frame time, were never sent
+/// into a USB stream by Revo or by us; they wait for the next start until a measured live step
+/// widens this range.
+pub const USB_LIVE_EXPOSURE_US: std::ops::RangeInclusive<u32> = 3000..=5100;
+
+/// The DSP messages Revo Scan sends into a running Full-field HD stream over USB HID when the user
+/// moves the exposure slider (sdk.log 2026-12-08 18:36:46 .. 18:37:25: `0x488 1` / `0x911 4600` /
+/// `0xb07 0`, `0x488 0` / `0x911 3000` / `0xb07 0`, `0x911 5100`, with no wedge): return-scan
+/// control `0x488 0|1`, exposure `0x911 <us>` within [`USB_LIVE_EXPOSURE_US`], IR fill LED off
+/// `0xb07 0`. Exactly two words, decimal digits; anything else (the gain `0x903`, which Revo's
+/// USB log never shows during a stream, the laser exposure `0xb08`, frame time `0x910`, queries,
+/// other values) is refused.
+pub fn full_field_camera_write(args: &str) -> bool {
+    let words: Vec<&str> = args.split_whitespace().collect();
+    match words.as_slice() {
+        ["0x488", v] => matches!(*v, "0" | "1"),
+        ["0x911", v] => {
+            !v.is_empty() && v.len() <= 5 && v.chars().all(|c| c.is_ascii_digit()) && v.parse::<u32>().is_ok_and(|us| USB_LIVE_EXPOSURE_US.contains(&us))
+        }
+        ["0xb07", "0"] => true,
+        _ => false,
     }
 }
 

@@ -6,6 +6,7 @@ pub mod math;
 pub mod mesh;
 pub mod point;
 pub mod point_cloud;
+pub mod prof;
 pub mod stereo;
 
 pub use bbox::BoundingBox;

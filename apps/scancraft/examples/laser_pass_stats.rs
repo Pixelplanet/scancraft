@@ -4,7 +4,7 @@
 //! spread of what the tracker fuses. Writes `frames.csv` and `fused_by_frame.ply` (points
 //! coloured by frame index) to the output folder.
 //!
-//! `cargo run --release -p scancraft --example laser_frame_stats -- <pass dir> <out dir> [--online]`
+//! `cargo run --release -p scancraft --example laser_pass_stats -- <pass dir> <out dir> [--online]`
 //!   `--online` calibrates the laser planes from the recording instead of using the planes the
 //!   session started with.
 
@@ -36,14 +36,29 @@ fn main() {
     let config: scancraft_driver::ScanConfig = serde_json::from_value(rec["scan_config"].clone()).unwrap();
     let cal = Arc::new(scancraft_driver_revopoint::offline::calibration_from_files(&files).unwrap());
     let planes: Option<scancraft_laser::planes::LaserPlaneSet> = files.iter().find(|(n, _)| n == "laser_planes-0.json").map(|(_, b)| serde_json::from_slice(b).unwrap());
+    // PLANES=<file>: replay with that plane set instead (laser planes are scanner geometry).
+    let planes = std::env::var("PLANES").ok().map(|f| serde_json::from_slice(&std::fs::read(f).unwrap()).unwrap()).or(planes);
+    // The scanner's factory laser model travels with the recording (`camparam_blue/metroExtra.bin`);
+    // `SCANCRAFT_LASER_PAIRING=metro|metro+planes` makes the depth source use it.
+    let metro = cal.blue.as_ref().and_then(|b| scancraft_laser::metro::MetroModel::parse(&b.metro_extra).ok());
+    let pairing = scancraft_laser::PairingMode::from_env();
+    println!(
+        "laser pairing: {pairing:?}{}",
+        match (&metro, pairing) {
+            (None, scancraft_laser::PairingMode::Planes) => "",
+            (None, _) => " (no factory model in the recording: the planes are used)",
+            (Some(_), _) => " (factory model loaded)",
+        }
+    );
     let choice = || match (&planes, online) {
         (Some(p), false) => LaserPlanesChoice::Given(p.clone()),
         _ => LaserPlanesChoice::Online,
     };
+    let options = || PipelineOptions { laser: choice(), laser_metro: metro.clone(), ..Default::default() };
     let get = |k: &str, d: f32| rec["settings"].get(k).and_then(|v| v.as_f64()).map_or(d, |v| v as f32);
     let (min_mm, max_mm) = (get("min_mm", 150.0), get("max_mm", 450.0));
-    let mut probe = pipeline_with(&config, min_mm, max_mm, &PipelineOptions { laser: choice(), ..Default::default() }).unwrap();
-    let mut pipe = pipeline_with(&config, min_mm, max_mm, &PipelineOptions { laser: choice(), ..Default::default() }).unwrap();
+    let mut probe = pipeline_with(&config, min_mm, max_mm, &options()).unwrap();
+    let mut pipe = pipeline_with(&config, min_mm, max_mm, &options()).unwrap();
     let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: config.accuracy.point_pitch_mm(), ..TrackerConfig::default() });
     let logged: std::collections::HashSet<u64> = std::fs::read_to_string(pass.join("tracking.csv"))
         .unwrap()
@@ -54,10 +69,18 @@ fn main() {
     let mut csv = std::fs::File::create(out.join("frames.csv")).unwrap();
     writeln!(csv, "frame,device_ms,points,cam_z_p5,cam_z_p50,cam_z_p95,cam_x_p50,cam_y_p50,state,new_world,world_x,world_y,world_z").unwrap();
     let mut fused: Vec<([f32; 3], u32)> = Vec::new();
+    // RAW_PLY=1: also every frame's own line points placed with the tracker's pose (before
+    // fusion), as `raw_world.ply` (binary; x y z + frame index), to tell sensor detail from
+    // what fusion keeps.
+    let raw_ply = std::env::var("RAW_PLY").is_ok();
+    let mut raw_world: Vec<([f32; 3], u32)> = Vec::new();
     let (mut n, mut with) = (0usize, 0usize);
     let main = std::fs::File::open(pass.join("raw.bin")).unwrap();
+    // ALL_FRAMES=1: every recorded frame, not only those the live app got to (it skips frames
+    // for newer ones when it falls behind): what the scan would give with time for all of them.
+    let all_frames = std::env::var("ALL_FRAMES").is_ok_and(|v| v == "1");
     scancraft_driver_revopoint::offline::decode_recording(&config, cal, std::io::BufReader::new(main), None::<std::fs::File>, |frame| {
-        if !logged.contains(&frame.timestamp_ms) {
+        if !all_frames && !logged.contains(&frame.timestamp_ms) {
             return true;
         }
         n += 1;
@@ -72,6 +95,14 @@ fn main() {
         let (z5, z50, z95) = (pct(&mut z.clone(), 0.05), pct(&mut z.clone(), 0.5), pct(&mut z, 0.95));
         let status = pipe.process(&frame, &mut tracker);
         let new = tracker.take_new_points();
+        if raw_ply {
+            if let Some(st) = status.as_ref().filter(|s| matches!(s.state, scancraft_slam::TrackingState::Tracking)) {
+                for p in &pts {
+                    let w = st.current_pose.transform_point3(glam::Vec3::from_array(*p));
+                    raw_world.push((w.to_array(), n as u32));
+                }
+            }
+        }
         let c = if new.is_empty() {
             [f32::NAN; 3]
         } else {
@@ -92,5 +123,28 @@ fn main() {
         let t = *f as f32 / n.max(1) as f32;
         writeln!(ply, "{} {} {} {} {} {}", p[0], p[1], p[2], (255.0 * t) as u8, 80, (255.0 * (1.0 - t)) as u8).unwrap();
     }
+    if raw_ply {
+        let mut ply = std::io::BufWriter::new(std::fs::File::create(out.join("raw_world.ply")).unwrap());
+        write!(ply, "ply\nformat binary_little_endian 1.0\nelement vertex {}\nproperty float x\nproperty float y\nproperty float z\nproperty uint frame\nend_header\n", raw_world.len()).unwrap();
+        for (p, f) in &raw_world {
+            for v in p {
+                ply.write_all(&v.to_le_bytes()).unwrap();
+            }
+            ply.write_all(&f.to_le_bytes()).unwrap();
+        }
+    }
+    let surface = tracker.surface().points();
+    let mut ply = std::io::BufWriter::new(std::fs::File::create(out.join("surface.ply")).unwrap());
+    writeln!(ply, "ply
+format ascii 1.0
+element vertex {}
+property float x
+property float y
+property float z
+end_header", surface.len()).unwrap();
+    for p in &surface {
+        writeln!(ply, "{} {} {}", p.position[0], p.position[1], p.position[2]).unwrap();
+    }
+    println!("{} output surface points", surface.len());
     println!("{n} logged frames, {with} with line points, {} fused points", fused.len());
 }

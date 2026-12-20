@@ -133,6 +133,23 @@ pub fn map_summary(map: &StoredMarkerMap) -> String {
 }
 
 impl ScanCraftApp {
+    /// What a Start Capture with the current settings does about markers, in words (R13): which
+    /// of "tracks against a chosen map", "builds one while capturing" and "captures a marker map"
+    /// it is. `None` when the tracking is not Global Marker.
+    pub fn global_marker_plan(&self) -> Option<String> {
+        if self.scan_config.tracking != TrackingMode::GlobalMarker {
+            return None;
+        }
+        if self.marker_maps.capturing() {
+            return Some("Capturing a marker map".to_string());
+        }
+        Some(match self.marker_maps.chosen_map() {
+            Some(m) if m.usable() => format!("Tracks against map {}", m.name),
+            Some(m) => format!("Map {} has too few markers: builds one while capturing", m.name),
+            None => "No map chosen: builds one while capturing".to_string(),
+        })
+    }
+
     /// Capture Marker Map: starts a capture that keeps only the markers (Global Marker step 1).
     /// The map is refined and stored when the capture stops.
     pub fn capture_marker_map(&mut self) {
@@ -174,10 +191,10 @@ impl ScanCraftApp {
             return MarkerPlan::default();
         }
         if let Some(slot) = &self.marker_maps.capture {
-            return MarkerPlan { step: GlobalMarkerStep::CaptureMap, slot: Some(Arc::clone(slot)) };
+            return MarkerPlan { step: GlobalMarkerStep::CaptureMap, slot: Some(Arc::clone(slot)), ..Default::default() };
         }
         match self.passes.iter().find(|p| p.id == pass).and_then(|p| p.meta.marker_map.as_ref()) {
-            Some(map) => MarkerPlan { step: GlobalMarkerStep::Track(map.map.clone()), slot: None },
+            Some(map) => MarkerPlan { step: GlobalMarkerStep::Track(map.map.clone()), slot: None, ..Default::default() },
             None => MarkerPlan::default(),
         }
     }
@@ -194,6 +211,10 @@ impl ScanCraftApp {
         let (stored, report) = StoredMarkerMap::captured(name, &map, &observations);
         log::info!("marker map capture: {} markers, refine {:.3} -> {:.3} mm, {} outliers, {} pruned", stored.len(), report.rms_before_mm, report.rms_after_mm, report.outliers, report.pruned);
         if !stored.usable() {
+            self.last_capture = Some(super::LastCapture {
+                pass: None,
+                map: Some(super::MapResult { name: stored.name.clone(), markers: stored.len(), rms_mm: None, usable: false }),
+            });
             self.marker_maps.next_name = stored.name.clone();
             self.say(
                 Tone::Warning,
@@ -203,8 +224,23 @@ impl ScanCraftApp {
         }
         let saved = stored.save_in(&self.marker_maps.dir);
         let (name, n, rms) = (stored.name.clone(), stored.len(), report.rms_after_mm);
+        self.last_capture = Some(super::LastCapture {
+            pass: None,
+            map: Some(super::MapResult { name: name.clone(), markers: n, rms_mm: Some((report.rms_before_mm, report.rms_after_mm)), usable: true }),
+        });
         self.marker_maps.add(Arc::new(stored));
+        // Kept, but said: a map that mixed markers moving differently (a turntable turned while
+        // Motion was Handheld, an object moved) gives wrong poses in step 2.
+        let doubt = StoredMarkerMap::doubtful(&report, n).then(|| {
+            format!(
+                " · check it: {} of {} markers were seen only once and the frames agreed to {:.2} mm before refining. If something moved during the capture, capture again (on a turntable with Motion: Turntable).",
+                report.pruned,
+                n + report.pruned,
+                report.rms_before_mm
+            )
+        });
         match saved {
+            Ok(_) if doubt.is_some() => self.say(Tone::Warning, format!("{name} saved · {n} markers{}", doubt.unwrap_or_default())),
             Ok(_) => self.say(Tone::Success, format!("{name} saved · {n} markers, {rms:.2} mm RMS · Global Marker captures now track against it")),
             Err(e) => self.say(Tone::Warning, format!("{name} is used for this session but could not be saved in the library: {e}")),
         }
@@ -282,6 +318,78 @@ impl ScanCraftApp {
         let maps: Vec<Arc<StoredMarkerMap>> = self.passes.iter().filter_map(|p| p.meta.marker_map.clone()).collect();
         for m in &maps {
             self.marker_maps.know(m);
+        }
+    }
+}
+
+// ------------------------------------------------------------------ locating by markers
+
+/// Fewest markers a capture that must find its place by markers (Continue Pass)
+/// needs to locate against: a fixed marker pose takes four (`MarkerTrackerConfig::fixed_min_inliers`).
+pub(crate) const LOCATE_MIN_MARKERS: usize = MIN_MAP_MARKERS;
+
+/// The distinct markers of a list (centres closer than `SAME_MARKER_MM` count once) with their
+/// diameters (6 mm when unknown): what a seed is made of, and what a refusal counts.
+fn distinct_markers(markers: impl IntoIterator<Item = (Vec3, Option<f32>)>) -> Vec<(Vec3, f32)> {
+    let near = crate::project::SAME_MARKER_MM;
+    let mut kept: Vec<(Vec3, f32)> = Vec::new();
+    for (c, radius) in markers {
+        if c.is_finite() && !kept.iter().any(|(k, _)| k.distance(c) < near) {
+            kept.push((c, radius.filter(|r| *r > 0.0).map_or(6.0, |r| 2.0 * r)));
+        }
+    }
+    kept
+}
+
+/// A marker map to seed a capture's marker tracker with (`PipelineOptions::marker_seed`): the
+/// markers' centres and diameters (twice the radius where known, else Revo's 6 mm stickers),
+/// markers within `project::SAME_MARKER_MM` of an earlier one left out. `None` with fewer than
+/// [`LOCATE_MIN_MARKERS`].
+pub(crate) fn marker_seed(markers: impl IntoIterator<Item = (Vec3, Option<f32>)>) -> Option<scancraft_markers::MarkerMap> {
+    let kept = distinct_markers(markers);
+    if kept.len() < LOCATE_MIN_MARKERS {
+        return None;
+    }
+    let mut map = scancraft_markers::MarkerMap::new();
+    for (c, d) in kept {
+        map.add(c, d);
+    }
+    Some(map)
+}
+
+impl ScanCraftApp {
+    /// Whether a capture that has to find its place by markers lacks the markers to do it:
+    /// laser lines with Marker tracking (or Global Marker without a stored map) are placed by
+    /// markers only. `continue_pass`: the pass to continue, judged on the settings it is captured
+    /// with (`continued_config`: the pass's own scan mode and tracking, not the card's); `None`: a
+    /// new pass with the card's settings (a new pass is a fresh scan: it never has to locate).
+    pub(crate) fn locate_blocked(&self, continue_pass: Option<u32>) -> Option<String> {
+        let config = match continue_pass {
+            Some(id) => super::continued_config(&self.passes.iter().find(|p| p.id == id)?.meta.scan_config, &self.scan_config),
+            None => self.scan_config.clone(),
+        };
+        self.locate_blocked_with(&config, continue_pass)
+    }
+
+    /// `locate_blocked` for a capture that starts with `config`.
+    pub(crate) fn locate_blocked_with(&self, config: &ScanConfig, continue_pass: Option<u32>) -> Option<String> {
+        let stored_map = match continue_pass {
+            Some(id) => self.passes.iter().find(|p| p.id == id).is_some_and(|p| p.meta.marker_map.is_some()),
+            None => self.marker_map_for_capture(config).is_some(),
+        };
+        let by_markers = config.tracking == TrackingMode::Marker || (config.tracking == TrackingMode::GlobalMarker && !stored_map);
+        if !crate::ui_viewport::pose_led(config) || !by_markers || self.marker_maps.capturing() {
+            return None;
+        }
+        match continue_pass {
+            Some(id) => {
+                let p = self.passes.iter().find(|p| p.id == id)?;
+                let n = distinct_markers(p.markers.iter().map(|m| (m.centre, m.radius_mm))).len();
+                (n < LOCATE_MIN_MARKERS).then(|| {
+                    format!("{} has {n} markers, the scanner needs {LOCATE_MIN_MARKERS} to find its place again: start a new pass instead.", p.name)
+                })
+            }
+            None => None,
         }
     }
 }

@@ -3,17 +3,18 @@
 //! on the UVC extension unit for vendor control. Ported from `examples/usb_probe.rs`, which
 //! measured every call used here on a POP 4 (firmware v5.3.99, 2026-12-01).
 //!
-//! - [`list`] finds the scanners without opening them (the USB serial comes from the composite
-//!   parent device, so a scanner in use by another program is still listed).
-//! - [`open`] activates one scanner's depth camera and finds its extension unit ([`KsXu`], an
-//!   [`XuChannel`]); [`UsbMedia`] streams the same camera through a source reader.
-//! - The colour camera (interface 2) sends no frames yet (`2026-12-01-usb-streams.md` §4): the USB
-//!   link reports no RGB camera.
-//! - [`HidCommands`] opens the scanner's HID interface (`MI_04`), which takes shell commands as
-//!   Revo's `TRANS_CMD` reports ([`super::hid`]); [`UsbLink::shell`] sends command blocks there
-//!   instead of extension-unit selector 7.
+//! - [`list`] reads each `2207:110C` depth camera's native `Y16 ` media types through Media
+//!   Foundation (read-only: no streaming, no XU, no HID, no shell) and returns only cameras
+//!   classified as a POP 4 ([`super::identify`]).
+//! - [`open`] re-checks `Y16 ` media types and read-only XU selector 6 firmware before opening HID
+//!   or returning a [`UsbLink`] that can send commands; [`UsbMedia`] streams the same camera
+//!   through a source reader.
+//! - [`HidCommands`] opens the verified POP 4's HID interface (`MI_04`), which takes shell
+//!   commands as Revo's `TRANS_CMD` reports ([`super::hid`]); [`UsbLink::shell`] sends command
+//!   blocks there instead of extension-unit selector 7.
 
-use super::frames::{decode_uvc, uvc_format, UvcFormat};
+use super::frames::{decode_uvc, uvc_format, UvcFormat, FOURCC_Y16};
+use super::identify::{self, DepthCandidate, UsbBackend};
 use super::shell::{UsbShell, BLOCK};
 use super::{hid, CommandSink, XuChannel};
 use crate::media::wire_record;
@@ -45,28 +46,22 @@ use ::windows::Win32::Media::KernelStreaming::{
 use ::windows::Win32::Media::MediaFoundation::*;
 use ::windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 
-/// USB vendor and product id of the POP 4.
-pub const VID: u16 = 0x2207;
-pub const PID: u16 = 0x110C;
+/// USB vendor and product id shared by the POP 4 and other Revopoint cameras (e.g. MetroX).
+/// Never rely on VID/PID alone: [`list`] and [`open`] verify the camera via [`identify`].
+pub const VID: u16 = identify::REVOPOINT_VID;
+pub const PID: u16 = identify::REVOPOINT_PID;
 const VID_PID: &str = "vid_2207&pid_110c";
 /// The extension unit's property set as `lsusb` prints it, and the same bytes with the first three
 /// fields byte-swapped (the probe found the first form on Windows; the second is kept as a fallback).
 const XU_SETS: [GUID; 2] = [GUID::from_u128(0xC2211A6D_787E_3C4A_AC06_7E434B676F9A), GUID::from_u128(0x6D1A21C2_7E78_4A3C_AC06_7E434B676F9A)];
 const SEL_FIRMWARE: u32 = 6;
-/// FOURCC of the depth camera's 16-bit format (`Y16 `).
 /// A stream source that delivers nothing for this long is replaced by a fresh one (the depth
 /// camera sends a frame every ~80 ms in Full-field HD; the first can take ~4 s after a format
 /// change).
 const READ_STALL: Duration = Duration::from_secs(8);
 
-/// One POP 4 found on USB.
-#[derive(Debug, Clone)]
-pub struct UsbScanner {
-    /// The device serial (the USB serial number), when Windows could tell it.
-    pub serial: Option<String>,
-    /// Symbolic link of the depth camera (interface 0).
-    depth_link: String,
-}
+/// One verified POP 4 found on USB.
+pub use super::identify::ListedPop4 as UsbScanner;
 
 fn ensure_com() {
     thread_local! {
@@ -173,12 +168,125 @@ fn parent_serial(link: &str) -> Option<String> {
     (!serial.is_empty() && !serial.contains('&')).then_some(serial)
 }
 
-/// Every POP 4 on USB (blocking; call from a blocking thread). Opens no camera.
+/// Whether a Media Foundation subtype GUID is the standard FOURCC `Y16 ` subtype
+/// (`20363159-0000-0010-8000-00AA00389B71`).
+fn is_y16_subtype(g: GUID) -> bool {
+    g.data1 == FOURCC_Y16 && g.data2 == 0 && g.data3 == 0x0010 && g.data4 == [0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71]
+}
+
+/// Every `(width, height)` frame size offered by `source` with subtype `Y16 ` (read-only Media
+/// Foundation presentation descriptor query; starts no stream and touches no XU or HID).
+fn y16_sizes_from_source(source: &IMFMediaSource) -> io::Result<Vec<(u32, u32)>> {
+    ensure_com();
+    unsafe {
+        let pd = source.CreatePresentationDescriptor().map_err(|e| io_err("CreatePresentationDescriptor", e))?;
+        let streams = pd.GetStreamDescriptorCount().map_err(|e| io_err("GetStreamDescriptorCount", e))?;
+        let mut sizes = Vec::new();
+        for s in 0..streams {
+            let mut selected = ::windows::core::BOOL(0);
+            let mut sd: Option<IMFStreamDescriptor> = None;
+            pd.GetStreamDescriptorByIndex(s, &mut selected, &mut sd).map_err(|e| io_err("GetStreamDescriptorByIndex", e))?;
+            let Some(sd) = sd else { continue };
+            let handler = sd.GetMediaTypeHandler().map_err(|e| io_err("GetMediaTypeHandler", e))?;
+            let n = handler.GetMediaTypeCount().map_err(|e| io_err("GetMediaTypeCount", e))?;
+            for i in 0..n {
+                let Ok(mt) = handler.GetMediaTypeByIndex(i) else { continue };
+                let Ok(sub) = mt.GetGUID(&MF_MT_SUBTYPE) else { continue };
+                if !is_y16_subtype(sub) {
+                    continue;
+                }
+                if let Ok(wh) = mt.GetUINT64(&MF_MT_FRAME_SIZE) {
+                    let (w, h) = ((wh >> 32) as u32, wh as u32);
+                    if w > 0 && h > 0 {
+                        sizes.push((w, h));
+                    }
+                }
+            }
+        }
+        Ok(sizes)
+    }
+}
+
+#[derive(Default)]
+struct WindowsUsbBackend {
+    rgb_links: std::cell::RefCell<Vec<String>>,
+}
+
+impl UsbBackend for WindowsUsbBackend {
+    type Handle = IMFActivate;
+    type Activated = Arc<Source>;
+    type Xu = Arc<KsXu>;
+    type Hid = Arc<HidCommands>;
+
+    fn list_depth_candidates(&self) -> io::Result<Vec<DepthCandidate<IMFActivate>>> {
+        let sources = capture_sources()?;
+        let mut rgb = Vec::new();
+        let mut depth = Vec::new();
+        for (link, activate) in sources {
+            if is_depth_link(&link) {
+                depth.push(DepthCandidate {
+                    serial: parent_serial(&link),
+                    composite_id: composite_id(&link),
+                    depth_link: link,
+                    handle: activate,
+                });
+            } else if link.contains("&mi_02") {
+                rgb.push(link);
+            }
+        }
+        *self.rgb_links.borrow_mut() = rgb;
+        Ok(depth)
+    }
+
+    fn probe_y16_sizes(&self, candidate: &DepthCandidate<IMFActivate>) -> io::Result<Vec<(u32, u32)>> {
+        let source: IMFMediaSource = unsafe { candidate.handle.ActivateObject() }
+            .map_err(|e| io_err("probing the depth camera media types", e))?;
+        let source = Source(Shared(source));
+        y16_sizes_from_source(&source.0 .0)
+    }
+
+    fn activate_depth(&self, candidate: DepthCandidate<IMFActivate>) -> io::Result<(Arc<Source>, Vec<(u32, u32)>)> {
+        let source: IMFMediaSource = unsafe { candidate.handle.ActivateObject() }
+            .map_err(|e| io_err("opening the depth camera (is Revo Scan or another program using the scanner?)", e))?;
+        let source = Arc::new(Source(Shared(source)));
+        let sizes = y16_sizes_from_source(&source.0 .0)?;
+        Ok((source, sizes))
+    }
+
+    fn open_xu_and_read_firmware(&self, activated: &Arc<Source>) -> io::Result<(Arc<KsXu>, String)> {
+        let xu = Arc::new(KsXu::find(&activated.0 .0)?);
+        let firmware = xu.firmware().unwrap_or_else(|e| {
+            log::warn!("2207:110C camera: firmware string (XU selector 6) unreadable: {e}");
+            String::new()
+        });
+        Ok((xu, firmware))
+    }
+
+    fn open_hid(&self, composite_id: Option<&str>, sole_device: bool) -> (Option<Arc<HidCommands>>, Option<String>) {
+        if std::env::var("SCANCRAFT_USB_COMMANDS").is_ok_and(|v| v.eq_ignore_ascii_case("xu")) {
+            log::info!("POP 4 on USB: shell commands over extension-unit selector 7 (SCANCRAFT_USB_COMMANDS=xu)");
+            return (None, Some("disabled by SCANCRAFT_USB_COMMANDS=xu".to_string()));
+        }
+        match HidCommands::open(composite_id, sole_device) {
+            Ok(h) => {
+                log::info!("POP 4 on USB: shell commands as HID reports ({}-byte output reports), as Revo Scan sends them", h.report_len);
+                (Some(Arc::new(h)), None)
+            }
+            Err(e) => {
+                let why = e.to_string();
+                log::warn!("POP 4 on USB: HID interface not usable ({why}); shell commands over extension-unit selector 7");
+                (None, Some(why))
+            }
+        }
+    }
+}
+
+/// Every POP 4 on USB (blocking; call from a blocking thread). Reads each `2207:110C` depth
+/// camera's native `Y16 ` media types through Media Foundation (read-only: no streaming, no XU,
+/// no HID, no shell) and returns only cameras classified as a POP 4.
 pub fn list() -> io::Result<Vec<UsbScanner>> {
-    let mut found: Vec<UsbScanner> =
-        capture_sources()?.into_iter().filter(|(link, _)| is_depth_link(link)).map(|(link, _)| UsbScanner { serial: parent_serial(&link), depth_link: link }).collect();
-    found.sort_by(|a, b| a.depth_link.cmp(&b.depth_link));
-    Ok(found)
+    let backend = WindowsUsbBackend::default();
+    identify::list_pop4(&backend)
 }
 
 /// A COM pointer used from several threads. Media Foundation sources, source readers and KS
@@ -199,7 +307,7 @@ impl Drop for Source {
     }
 }
 
-/// An open POP 4 on USB: its depth camera (video and the extension unit).
+/// An open, identity-verified POP 4 on USB: its depth camera (video and the extension unit).
 pub struct UsbLink {
     source: Arc<Source>,
     /// The depth camera's symbolic link; each stream opens its own source from it.
@@ -208,52 +316,43 @@ pub struct UsbLink {
     /// The scanner's HID interface for shell commands ([`HidCommands`]); `None` when it could not
     /// be opened or `SCANCRAFT_USB_COMMANDS=xu` asks for extension-unit selector 7.
     pub hid: Option<Arc<HidCommands>>,
+    /// Reason `hid` is `None`, if it could not be opened (for diagnostics).
+    pub hid_error: Option<String>,
     /// Firmware string from extension-unit selector 6 (`v5.3.99.20261010|v102.0.4.0930`).
     pub firmware: String,
     /// The colour camera's symbolic link (interface 2 of the same device), if found.
     rgb_link: Option<String>,
 }
 
-/// Opens the scanner with `serial` (the first one found when `None`). Blocking.
+/// Opens the verified POP 4 with `serial` (the first verified POP 4 when `None`). Blocking.
+/// Re-checks `Y16 ` media types and read-only XU selector 6 firmware **before** opening HID or
+/// returning a handle that can send commands.
 pub fn open(serial: Option<&str>) -> io::Result<UsbLink> {
-    // Sorted like `list`, so "the first scanner" is the one `list` shows first.
-    let mut sources = capture_sources()?;
-    sources.sort_by(|a, b| a.0.cmp(&b.0));
-    let rgb_links: Vec<String> = sources.iter().map(|(l, _)| l.clone()).filter(|l| l.contains("&mi_02")).collect();
-    let (link, activate) = sources
-        .into_iter()
-        .filter(|(link, _)| is_depth_link(link))
-        .find(|(link, _)| serial.is_none_or(|s| parent_serial(link).is_some_and(|p| p.eq_ignore_ascii_case(s))))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no POP 4 depth camera on USB (is the scanner plugged in and powered?)"))?;
-    let source: IMFMediaSource = unsafe { activate.ActivateObject() }
-        .map_err(|e| io_err("opening the depth camera (is Revo Scan or another program using the scanner?)", e))?;
-    let source = Arc::new(Source(Shared(source)));
-    let xu = Arc::new(KsXu::find(&source.0 .0)?);
-    let firmware = xu.firmware().unwrap_or_else(|e| {
-        log::warn!("POP 4 on USB: firmware string unreadable: {e}");
-        String::new()
-    });
-    log::info!("POP 4 on USB: {link}, extension unit at KS node {}, firmware {firmware:?}", xu.node);
-    // The colour camera of the same scanner: the interface whose parent device is the depth
-    // camera's (with one scanner plugged in, the only one).
-    let parent = parent_serial(&link);
-    let rgb_link = rgb_links.into_iter().find(|l| parent.is_none() || parent_serial(l) == parent);
-    let hid = if std::env::var("SCANCRAFT_USB_COMMANDS").is_ok_and(|v| v.eq_ignore_ascii_case("xu")) {
-        log::info!("POP 4 on USB: shell commands over extension-unit selector 7 (SCANCRAFT_USB_COMMANDS=xu)");
-        None
-    } else {
-        match HidCommands::open(composite_id(&link).as_deref()) {
-            Ok(h) => {
-                log::info!("POP 4 on USB: shell commands as HID reports ({}-byte output reports), as Revo Scan sends them", h.report_len);
-                Some(Arc::new(h))
-            }
-            Err(e) => {
-                log::warn!("POP 4 on USB: HID interface not usable ({e}); shell commands over extension-unit selector 7");
-                None
-            }
+    let backend = WindowsUsbBackend::default();
+    let opened = identify::open_pop4(&backend, serial)?;
+    let link = opened.depth_link;
+    log::info!("POP 4 on USB: {link}, extension unit at KS node {}, firmware {:?}", opened.xu.node, opened.firmware);
+    // The colour camera of the same verified POP 4: match by composite parent id first, then
+    // serial, and fall back to the sole RGB camera only when no other 2207:110C camera is present.
+    let rgb_links = backend.rgb_links.into_inner();
+    let rgb_link = rgb_links.into_iter().find(|l| {
+        if let Some(cid) = opened.composite_id.as_deref() {
+            composite_id(l).is_some_and(|c| c.eq_ignore_ascii_case(cid))
+        } else if let Some(sn) = opened.serial.as_deref() {
+            parent_serial(l).is_some_and(|p| p.eq_ignore_ascii_case(sn))
+        } else {
+            opened.sole_device
         }
-    };
-    Ok(UsbLink { source, link, xu, hid, firmware, rgb_link })
+    });
+    Ok(UsbLink {
+        source: opened.activated,
+        link,
+        xu: opened.xu,
+        hid: opened.hid,
+        hid_error: opened.hid_error,
+        firmware: opened.firmware,
+        rgb_link,
+    })
 }
 
 impl UsbLink {
@@ -266,6 +365,7 @@ impl UsbLink {
             commands_on_hid: self.commands_on_hid(),
             hint: Hint::default(),
             readers: Readers::default(),
+            progress: Default::default(),
         }
     }
 
@@ -356,8 +456,10 @@ impl XuChannel for KsXu {
         let p = self.prop(selector, KSPROPERTY_TYPE_GET);
         let mut buf = vec![0u8; len];
         let mut returned = 0u32;
-        unsafe { self.ctl.0.KsProperty(&p.Property, std::mem::size_of::<KSP_NODE>() as u32, buf.as_mut_ptr().cast(), len as u32, &mut returned) }
-            .map_err(|e| io_err(&format!("extension unit GET {selector}"), e))?;
+        let started = Instant::now();
+        let r = unsafe { self.ctl.0.KsProperty(&p.Property, std::mem::size_of::<KSP_NODE>() as u32, buf.as_mut_ptr().cast(), len as u32, &mut returned) };
+        super::log_call_time(&format!("extension unit GET {selector} ({len} bytes)"), started);
+        r.map_err(|e| io_err(&format!("extension unit GET {selector}"), e))?;
         buf.truncate(returned as usize);
         Ok(buf)
     }
@@ -374,6 +476,8 @@ impl XuChannel for KsXu {
         // `mode_check` over USB; a minute later the same commands worked). Retry for a while.
         let deadline = std::time::Instant::now() + SET_RETRY;
         let mut tries = 0u32;
+        let started = Instant::now();
+        let _timed = CallTimer { what: format!("extension unit SET {selector} ({} bytes)", data.len()), started };
         loop {
             let mut buf = data.to_vec();
             let mut returned = 0u32;
@@ -395,6 +499,18 @@ impl XuChannel for KsXu {
                 Err(e) => return Err(io_err(&format!("extension unit SET {selector} (after {tries} retries)"), e)),
             }
         }
+    }
+}
+
+/// Logs the time of a blocking call when dropped ([`super::log_call_time`]), whichever way it ends.
+struct CallTimer {
+    what: String,
+    started: Instant,
+}
+
+impl Drop for CallTimer {
+    fn drop(&mut self) {
+        super::log_call_time(&self.what, self.started);
     }
 }
 
@@ -442,19 +558,21 @@ pub struct HidCommands {
 }
 
 impl HidCommands {
-    /// Opens the HID interface of the composite device `composite` (an instance id from
-    /// [`composite_id`]; the only POP 4 HID interface when `None`). Blocking.
-    pub fn open(composite: Option<&str>) -> io::Result<HidCommands> {
+    /// Opens the HID interface of a verified POP 4's composite device `composite` (an instance id
+    /// from [`composite_id`]; falls back to the only `2207:110C` HID interface only when
+    /// `sole_device` is true, i.e. no other `2207:110C` camera is attached). Private so callers
+    /// cannot bypass [`open`]'s identity check. Blocking.
+    fn open(composite: Option<&str>, sole_device: bool) -> io::Result<HidCommands> {
         let candidates: Vec<String> = hid_paths()?.into_iter().filter(|p| p.to_ascii_lowercase().contains("vid_2207&pid_110c&mi_04")).collect();
         let path = match composite {
             Some(c) => candidates
                 .iter()
                 .find(|p| instance_id(p).and_then(|i| parent_id(&i)).and_then(|i| parent_id(&i)).is_some_and(|g| g.eq_ignore_ascii_case(c)))
                 .cloned(),
-            None if candidates.len() == 1 => candidates.first().cloned(),
+            None if sole_device && candidates.len() == 1 => candidates.first().cloned(),
             None => None,
         }
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no HID interface of this scanner ({} POP 4 HID interfaces present)", candidates.len())))?;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no HID interface of this scanner ({} 2207:110C HID interfaces present)", candidates.len())))?;
         let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
             let handle = CreateFileW(
@@ -496,6 +614,8 @@ impl CommandSink for HidCommands {
     fn send(&self, cmd: &str) -> io::Result<()> {
         let report = hid::trans_cmd_report(cmd, self.report_len)?;
         let _one = self.mu.lock().map_err(|_| io::Error::other("HID command mutex poisoned"))?;
+        // Timed from here (after the lock): the write itself, including the wait for the device.
+        let _timed = CallTimer { what: format!("HID WriteFile ({} bytes)", report.len()), started: Instant::now() };
         let (handle, event) = (self.handle.0, self.event.0);
         unsafe {
             ResetEvent(event).map_err(|e| io_err("HID write event", e))?;
@@ -568,6 +688,8 @@ pub(crate) struct UsbMedia {
     hint: Hint,
     /// Reader threads still running (a stopped stream's reader ends up to a few seconds later).
     readers: Readers,
+    /// Where a reopen before the first frame is reported.
+    progress: std::sync::Mutex<scancraft_driver::Progress>,
 }
 
 /// A count of running reader threads that a stop can wait on.
@@ -740,6 +862,20 @@ struct Session {
     generation: u64,
     /// When the last frame (or the stream start) was.
     last_frame: Instant,
+    /// When this stream start opened its first source.
+    stream_start: Instant,
+    /// Frames this stream start has received.
+    frames: u64,
+    /// Sources opened so far for this start.
+    sources: u32,
+    /// Sources the watchdog stopped for silence before this start's first frame.
+    stalls_before_first: u32,
+    /// `SCANCRAFT_USB_FIRST_FRAME_WAIT`: hold the watchdog until the first frame, this long.
+    first_wait: Option<Duration>,
+    /// The first-frame wait is over (its one reopen done): the reopened source is held until the
+    /// start gives up ([`super::first_frame_hold`]).
+    first_wait_spent: bool,
+    progress: scancraft_driver::Progress,
 }
 
 impl Session {
@@ -747,8 +883,25 @@ impl Session {
     /// arrived for [`READ_STALL`]. A watchdog thread stops the source on a stall, because a
     /// synchronous read on a quiet camera never returns by itself.
     fn run(&mut self, link: &str, slot: &StreamSlot, stop: &AtomicBool) -> io::Result<Ended> {
-        let source = UsbMedia::stream_source(link)?;
-        let reader = match UsbMedia::reader(&source, self.format) {
+        // Open times are logged for every source: at info for a reopen (the 2026-12-09/10 hangs
+        // followed a reopen), at debug for the first.
+        let reopen = self.sources > 0;
+        self.sources += 1;
+        let log_open = |what: &str, t: Instant| {
+            if reopen {
+                log::info!("USB depth stream reopen: {what} took {} ms", t.elapsed().as_millis());
+            } else {
+                log::debug!("USB depth stream: {what} took {} ms", t.elapsed().as_millis());
+            }
+        };
+        let t = Instant::now();
+        let source = UsbMedia::stream_source(link);
+        log_open("MFCreateDeviceSource", t);
+        let source = source?;
+        let t = Instant::now();
+        let reader = UsbMedia::reader(&source, self.format);
+        log_open("source reader + SetCurrentMediaType", t);
+        let reader = match reader {
             Ok(r) => r,
             Err(e) => {
                 unsafe {
@@ -759,20 +912,41 @@ impl Session {
         };
         *slot.lock().unwrap() = Some(Shared(source.clone()));
         self.hint.set(self.generation, None);
-        log::info!("USB depth stream open: {} {}x{}", fourcc_name(self.format.fourcc), self.format.width, self.format.height);
+        log::info!("USB depth stream open: {} {}x{} (source {} of this start)", fourcc_name(self.format.fourcc), self.format.width, self.format.height, self.sources);
 
         let started = Instant::now();
         let last_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let got_frame = Arc::new(AtomicBool::new(false));
         let (stalled, finished) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        // SCANCRAFT_USB_FIRST_FRAME_WAIT: before this start's first frame the watchdog waits until
+        // this moment instead of READ_STALL: the wait (one reopen after it), then, on the reopened
+        // source, until after the start itself has given up (no second stop and reopen).
+        let reopened = self.first_wait_spent;
+        let hold_until = (self.frames == 0)
+            .then_some(self.first_wait)
+            .flatten()
+            .map(|w| self.stream_start + super::first_frame_hold(w, started.saturating_duration_since(self.stream_start), reopened, READ_STALL));
         let watchdog = {
-            let (last_ms, stalled, finished, source) = (last_ms.clone(), stalled.clone(), finished.clone(), Shared(source.clone()));
+            let (last_ms, stalled, finished, source, got_frame) = (last_ms.clone(), stalled.clone(), finished.clone(), Shared(source.clone()), got_frame.clone());
             std::thread::spawn(move || {
                 let source = source;
                 while !finished.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(250));
                     let quiet = started.elapsed().saturating_sub(Duration::from_millis(last_ms.load(Ordering::SeqCst)));
-                    if quiet > READ_STALL && !finished.load(Ordering::SeqCst) {
-                        log::warn!("USB depth stream: no frame for {} s, opening the camera again", READ_STALL.as_secs());
+                    let silent = match hold_until {
+                        Some(until) if !got_frame.load(Ordering::SeqCst) => Instant::now() > until,
+                        _ => quiet > READ_STALL,
+                    };
+                    if silent && !finished.load(Ordering::SeqCst) {
+                        if hold_until.is_some() && !got_frame.load(Ordering::SeqCst) {
+                            if reopened {
+                                log::warn!("USB depth stream: no first frame after the SCANCRAFT_USB_FIRST_FRAME_WAIT reopen either, and the start did not stop the stream; stopping the camera");
+                            } else {
+                                log::warn!("USB depth stream: no first frame within SCANCRAFT_USB_FIRST_FRAME_WAIT, opening the camera once more");
+                            }
+                        } else {
+                            log::warn!("USB depth stream: no frame for {} s, opening the camera again", READ_STALL.as_secs());
+                        }
                         stalled.store(true, Ordering::SeqCst);
                         ensure_com();
                         unsafe {
@@ -797,12 +971,28 @@ impl Session {
                 Ok(None) => {}
                 Ok(Some(frame)) => {
                     last_ms.store(started.elapsed().as_millis() as u64, Ordering::SeqCst);
+                    got_frame.store(true, Ordering::SeqCst);
                     self.last_frame = Instant::now();
+                    if self.frames == 0 {
+                        // P2 of the 2026-12-11 plan: open -> first frame, and whether the
+                        // watchdog had stopped a silent source before it.
+                        log::info!(
+                            "USB depth stream: first frame {} ms after the start's first open, {} ms after this source opened; source {} of this start, {} watchdog stop(s) before it",
+                            self.stream_start.elapsed().as_millis(),
+                            started.elapsed().as_millis(),
+                            self.sources,
+                            self.stalls_before_first
+                        );
+                    }
+                    self.frames += 1;
                     if self.last_touch.elapsed() > Duration::from_secs(60) {
                         crate::scanner_lock::touch();
                         self.last_touch = Instant::now();
                     }
                     self.first_packet.notify_one();
+                    // The button field of every frame, paused or not (the in-band header heads
+                    // the first plane of every USB layout).
+                    self.sink.observe_key(crate::media::parse_header(&frame).as_ref());
                     if self.paused.load(Ordering::Relaxed) {
                         continue;
                     }
@@ -831,6 +1021,14 @@ impl Session {
         };
         finished.store(true, Ordering::SeqCst);
         let _ = watchdog.join();
+        if matches!(ended, Ended::Stalled) && self.frames == 0 {
+            self.stalls_before_first += 1;
+            if hold_until.is_some() {
+                // The one reopen after the first-frame wait: its source is held until the start
+                // gives up, and the default watchdog applies after the first frame.
+                self.first_wait_spent = true;
+            }
+        }
         drop(reader);
         *slot.lock().unwrap() = None;
         unsafe {
@@ -863,16 +1061,26 @@ impl UsbMedia {
         unsafe {
             let reader = MFCreateSourceReaderFromMediaSource(source, None).map_err(|e| io_err("MFCreateSourceReaderFromMediaSource", e))?;
             let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+            let (mut types, mut natives) = (Vec::new(), Vec::new());
             for i in 0.. {
                 let Ok(mt) = reader.GetNativeMediaType(stream, i) else { break };
                 let sub = mt.GetGUID(&MF_MT_SUBTYPE).map(|g| g.data1).unwrap_or(0);
                 let wh = mt.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
-                if sub == fourcc && ((wh >> 32) as u32, wh as u32) == (width, height) {
-                    reader.SetCurrentMediaType(stream, None, &mt).map_err(|e| io_err("SetCurrentMediaType", e))?;
-                    return Ok(reader);
-                }
+                // MF_MT_FRAME_RATE packs numerator (high 32 bits) / denominator (low 32 bits).
+                let rate = mt.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(0);
+                let fps = match rate as u32 {
+                    0 => 0.0,
+                    den => (rate >> 32) as f32 / den as f32,
+                };
+                natives.push(super::frames::NativeType { fourcc: sub, width: (wh >> 32) as u32, height: wh as u32, fps });
+                types.push(mt);
             }
-            Err(io_err("depth camera", format!("offers no {} {width}x{height} format", fourcc_name(fourcc))))
+            let Some(i) = super::frames::pick_native_type(&natives, format) else {
+                return Err(io_err("depth camera", format!("offers no {} {width}x{height} format", fourcc_name(fourcc))));
+            };
+            log::info!("USB depth camera: {} {width}x{height}, native type {i} at a nominal {:.1} fps", fourcc_name(fourcc), natives[i].fps);
+            reader.SetCurrentMediaType(stream, None, &types[i]).map_err(|e| io_err("SetCurrentMediaType", e))?;
+            Ok(reader)
         }
     }
 }
@@ -934,6 +1142,7 @@ impl MediaTransport for UsbMedia {
         let link = self.link.clone();
         let hint = self.hint.clone();
         let generation = hint.next();
+        let progress = self.progress.lock().map(|p| p.clone()).unwrap_or_default();
         let slot: StreamSlot = Arc::default();
         let thread_slot = slot.clone();
         let thread_stop = stop.clone();
@@ -947,7 +1156,32 @@ impl MediaTransport for UsbMedia {
                 log::error!("USB: no UVC format for {spec:?}");
                 return;
             };
-            let mut session = Session { format, paused, first_packet, recorder, sink, last_touch: Instant::now(), spec: spec.clone(), hint: hint.clone(), generation, last_frame: Instant::now() };
+            let first_wait = super::first_frame_wait();
+            if let Some(w) = first_wait {
+                log::info!("SCANCRAFT_USB_FIRST_FRAME_WAIT: no watchdog reopen before the first frame for {:.1} s, then one", w.as_secs_f64());
+            }
+            // With the first-frame wait the stream ends once the reopened source's hold is over
+            // (the start has given up by then, so its stop normally comes first).
+            let give_up = first_wait.map_or(GIVE_UP, |w| GIVE_UP.max(super::first_frame_timeout(Some(w)) + READ_STALL));
+            let mut session = Session {
+                format,
+                paused,
+                first_packet,
+                recorder,
+                sink,
+                last_touch: Instant::now(),
+                spec: spec.clone(),
+                hint: hint.clone(),
+                generation,
+                last_frame: Instant::now(),
+                stream_start: Instant::now(),
+                frames: 0,
+                sources: 0,
+                stalls_before_first: 0,
+                first_wait,
+                first_wait_spent: false,
+                progress,
+            };
             // Like the Wi-Fi task's reconnect loop: a source that cannot be opened, fails at once
             // or sends nothing for READ_STALL is replaced by a fresh one until the stream is
             // stopped, or until nothing has worked for GIVE_UP (then the stream ends, and the
@@ -956,13 +1190,18 @@ impl MediaTransport for UsbMedia {
                 let failure = match session.run(&link, &thread_slot, &thread_stop) {
                     Ok(Ended::Stopped) | Ok(Ended::SinkClosed) => break,
                     // The watchdog has waited READ_STALL already: reopen at once.
-                    Ok(Ended::Stalled) => None,
+                    Ok(Ended::Stalled) => {
+                        if session.frames == 0 {
+                            session.progress.report(scancraft_driver::StartStage::ReopeningStream);
+                        }
+                        None
+                    }
                     Ok(Ended::Failed(e)) => Some(e),
                     Err(e) => Some(e.to_string()),
                 };
                 // Silent sources (stalls) count as well as failing ones.
-                if session.last_frame.elapsed() > GIVE_UP {
-                    let why = format!("no frame for {} s; ending the stream (scanner unplugged, restarted or used by another program?)", GIVE_UP.as_secs());
+                if session.last_frame.elapsed() > give_up {
+                    let why = format!("no frame for {} s; ending the stream (scanner unplugged, restarted or used by another program?)", give_up.as_secs());
                     log::error!("USB depth stream: {why}");
                     hint.set(generation, Some(why));
                     break;
@@ -990,6 +1229,12 @@ impl MediaTransport for UsbMedia {
 
     fn no_frame_hint(&self) -> Option<String> {
         self.hint.get()
+    }
+
+    fn set_progress(&self, progress: scancraft_driver::Progress) {
+        if let Ok(mut p) = self.progress.lock() {
+            *p = progress;
+        }
     }
 
     fn wait_idle(&self, limit: Duration) -> bool {

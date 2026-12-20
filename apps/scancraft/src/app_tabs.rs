@@ -15,7 +15,7 @@ use super::{AlignPreview, DatumPicking, Highlight, OrientPreview, PairPicking, P
 use crate::ai_segment::AiPicking;
 use crate::isolation::ObjectPicking;
 use crate::model::*;
-use crate::project::{PassStart, ProjectInfo};
+use crate::project::ProjectInfo;
 
 /// A project that is open but not active: everything that belongs to one project.
 pub struct ProjectTab {
@@ -28,7 +28,6 @@ pub struct ProjectTab {
     solid_keep: Vec<crate::model::SolidKeepSite>,
     history: History,
     pub project: ProjectInfo,
-    next_start: PassStart,
     align_preview: Option<AlignPreview>,
     poses_preview: Option<PosesPreview>,
     orient_preview: Option<OrientPreview>,
@@ -66,7 +65,6 @@ impl ProjectTab {
             solid_keep: Vec::new(),
             history: History::default(),
             project: ProjectInfo { name, ..ProjectInfo::default() },
-            next_start: PassStart::Moved,
             align_preview: None,
             poses_preview: None,
             orient_preview: None,
@@ -113,6 +111,7 @@ pub struct TabLabel {
 impl ScanCraftApp {
     /// Swaps the active project's state with `tab`'s.
     pub(crate) fn swap_project(&mut self, tab: &mut ProjectTab) {
+        self.pass_rename = None;
         use std::mem::swap;
         swap(&mut self.passes, &mut tab.passes);
         swap(&mut self.next_pass_id, &mut tab.next_pass_id);
@@ -123,7 +122,6 @@ impl ScanCraftApp {
         swap(&mut self.solid_keep, &mut tab.solid_keep);
         swap(&mut self.history, &mut tab.history);
         swap(&mut self.project, &mut tab.project);
-        swap(&mut self.next_start, &mut tab.next_start);
         swap(&mut self.align_preview, &mut tab.align_preview);
         swap(&mut self.poses_preview, &mut tab.poses_preview);
         swap(&mut self.orient_preview, &mut tab.orient_preview);
@@ -139,9 +137,14 @@ impl ScanCraftApp {
         swap(&mut self.tool, &mut tab.tool);
         swap(&mut self.camera, &mut tab.camera);
         swap(&mut self.framed_radius, &mut tab.framed_radius);
+        // An eased reframe belongs to the view it started from.
+        self.view_follow = super::ViewFollow::default();
         swap(&mut self.settings.project_path, &mut tab.project_path);
         // A stopped pass waiting for its worker belongs to the project it was captured in.
         self.pending_final.clear();
+        // The pass strip shows the last capture of the project it was made in; pass ids repeat
+        // between projects, so it must not follow a tab switch.
+        self.last_capture = None;
         // The removal preview was made for the other project's passes: computed again.
         self.proposal = None;
         self.proposal_job = None;

@@ -10,6 +10,11 @@
 //!   Env `MODE_CHECK_EXPOSURE_US=N` / `MODE_CHECK_GAIN=N` set a manual depth exposure / gain
 //!   (`camera_override`), as the app's camera sliders do. The summary prints the IR images' mean
 //!   brightness (0-255) and the share of saturated pixels either way.
+//!   Env `MODE_CHECK_EXPOSURE_AT=20:5000,40:3000` changes the depth exposure during the stream
+//!   (`set_parameter`, as the Exposure slider) at those frames and prints IR mean, saturation and
+//!   depth coverage per frame. Over USB it reaches the scanner only with
+//!   `SCANCRAFT_USB_LIVE_EXPOSURE=1` (plain Full-field with Feature / Color tracking, HID, clamped
+//!   to Revo's live 3000-5100 µs); otherwise it is kept for the next start.
 //!   light:    fullfield | vcsel | hybrid | cross | single
 //!   tracking: feature | marker | global | color
 //!   object:   general | dark | face | reflective | outdoor
@@ -143,6 +148,11 @@ async fn main() {
     let mut first = None;
     let mut last_arrival = Instant::now();
     let (mut t_first, mut t_last) = (Instant::now(), Instant::now());
+    // `MODE_CHECK_EXPOSURE_AT`: (frame, exposure us) pairs.
+    let exposure_at: Vec<(usize, u32)> = std::env::var("MODE_CHECK_EXPOSURE_AT")
+        .ok()
+        .map(|v| v.split(',').filter_map(|p| p.split_once(':')).filter_map(|(f, us)| Some((f.trim().parse().ok()?, us.trim().parse().ok()?))).collect())
+        .unwrap_or_default();
     while n < frames {
         let Ok(Some(frame)) = tokio::time::timeout(Duration::from_secs(25), rx.recv()).await else {
             println!("no frame for 25 s after {n} frames");
@@ -156,6 +166,17 @@ async fn main() {
         let _ = last_arrival.elapsed();
         last_arrival = Instant::now();
         n += 1;
+        if !exposure_at.is_empty() {
+            let mean = |img: &scancraft_core::RgbImage| if img.data.is_empty() { 0.0 } else { img.data.iter().map(|&v| v as f64).sum::<f64>() / img.data.len() as f64 };
+            let sat = |img: &scancraft_core::RgbImage| if img.data.is_empty() { 0.0 } else { 100.0 * img.data.iter().filter(|&&v| v >= 250).count() as f64 / img.data.len() as f64 };
+            let (m, s) = frame.ir.as_ref().map_or((0.0, 0.0), |ir| (mean(&ir.left), sat(&ir.left)));
+            let cov = frame.depth.as_ref().map_or(0.0, |d| 100.0 * d.valid_pixel_count() as f64 / d.data.len().max(1) as f64);
+            println!("  frame {n:3} t {:6} ms: IR mean {m:6.1} saturated {s:5.2} % depth {cov:5.1} %", frame.timestamp_ms);
+            for &(_, us) in exposure_at.iter().filter(|(f, _)| *f == n) {
+                let r = dev.set_parameter(scancraft_driver::DeviceParam::DepthExposure(us)).await;
+                println!("  frame {n:3}: exposure {us} us -> {r:?}");
+            }
+        }
         has_depth += frame.depth.is_some() as usize;
         has_ir += frame.ir.is_some() as usize;
         if let (Some(ir), true) = (&frame.ir, n > 5) {

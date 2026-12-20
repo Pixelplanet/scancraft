@@ -227,7 +227,7 @@ impl DepthSource for LinePoints {
     }
 
     fn process(&mut self, _frame: &SensorFrame) -> Option<FrameGeometry> {
-        Some(FrameGeometry { cloud: self.0.clone(), depth: None })
+        Some(FrameGeometry { cloud: self.0.clone(), depth: None, depth_cropped: false })
     }
 }
 
@@ -344,6 +344,10 @@ impl PoseEstimator for ColorTap {
         self.est.name()
     }
 
+    fn is_colour(&self) -> bool {
+        self.est.is_colour()
+    }
+
     fn estimate(&mut self, frame: &SensorFrame, geometry: &FrameGeometry, last_pose: &Transform) -> Option<PoseHint> {
         let hint = self.est.estimate(frame, geometry, last_pose);
         let mut r = self.row.lock().unwrap();
@@ -407,7 +411,11 @@ fn run_instrumented(scene: &Scene, v: &Variant, verbose: bool) -> Counts {
         depth: Box::new(LinePoints::new(v.line_spacing_px)),
         pose: Some(Box::new(DotsTap { dots, row, rows: rows.clone() })),
         color: Some(scancraft_color::ColorRecorder::default()),
-        exported_rgb_keyframes: 0,
+        auto: None, exported_rgb_keyframes: 0,
+        withhold_pose: false,
+        pose_leads: false,
+        timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(),
+        distance_samples_mm: None,
     };
     let mut tracker = Tracker::new();
     let mut c = Counts::default();
