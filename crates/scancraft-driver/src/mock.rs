@@ -2170,3 +2170,69 @@ mod recording_tests {
         assert_ne!(t.mask_of(MockObject::Vase, 0), t31.mask_of(MockObject::Vase, 0));
     }
 }
+
+#[cfg(test)]
+mod scene_hash_tests {
+    //! Fingerprints of the default scenes' rendered bytes, pinned before the colour-geometry
+    //! simulator options existed (2026-12-21, stage S0 of docs/reports/2026-12-21-colour-geometry-s1.md):
+    //! every later change must reproduce them bit for bit when the new options are at their
+    //! defaults. FNV-1a 64 over the depth, left-IR and colour bytes of each frame.
+    use super::*;
+    use crate::types::TurntableMode;
+
+    fn fnv1a(bytes: &[u8]) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    fn frame_hashes(config: &ScanConfig, motion: &MockMotion, frame_index: u64) -> (u64, u64, u64) {
+        let frame = MockDevice::scan_frame(config, motion, frame_index);
+        let depth = frame.depth.as_ref().map(|d| fnv1a(bytemuck_cast_u16(&d.data))).unwrap_or(0);
+        let ir = frame.ir.as_ref().map(|i| fnv1a(&i.left.data)).unwrap_or(0);
+        let color = frame.color.as_ref().map(|c| fnv1a(&c.image.data)).unwrap_or(0);
+        (depth, ir, color)
+    }
+
+    fn bytemuck_cast_u16(data: &[u16]) -> &[u8] {
+        // Little-endian bytes of the u16 samples, without a dependency.
+        unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2) }
+    }
+
+    /// (depth, IR, colour) FNV-1a of frames 1, 50, 200, measured at HEAD 64f6b11 before any
+    /// simulator change; the defaults of every later option must reproduce them.
+    const TURNTABLE_HASHES: [[u64; 3]; 3] = [
+        [0x38afe322e7e55539, 0x24384fc24559275c, 0x46a767b4316be5b7],
+        [0x8812333e928fa7bf, 0x40b0af6d251c5007, 0xc13c93e0981f1b12],
+        [0x19d425477d7a8859, 0x5ae337369f5cf8fa, 0x127f5104139c9b09],
+    ];
+    const HANDHELD_HASHES: [[u64; 3]; 3] = [
+        [0xa66e4ac14c77fc87, 0x42bc62f1449cb530, 0x597697bf8e38fa5d],
+        [0xb087965c6c1f0c4a, 0x93c9db97fb920639, 0x8f0ef94657e615c6],
+        [0x9834eb16b541e7f4, 0x5e8c6c7509f918de, 0x24d292898b2a8e47],
+    ];
+
+    #[test]
+    fn default_scene_bytes_are_unchanged() {
+        let motion = MockMotion::default();
+        let turntable = ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, color_texture: true, ..ScanConfig::default() };
+        let handheld = ScanConfig { color_texture: true, ..ScanConfig::default() };
+        let mut turntable_got = [[0u64; 3]; 3];
+        let mut handheld_got = [[0u64; 3]; 3];
+        for (i, frame_index) in [1u64, 50, 200].into_iter().enumerate() {
+            let got = frame_hashes(&turntable, &motion, frame_index);
+            turntable_got[i] = [got.0, got.1, got.2];
+            println!("turntable frame {frame_index}: {:016x} {:016x} {:016x}", got.0, got.1, got.2);
+            let got = frame_hashes(&handheld, &motion, frame_index);
+            handheld_got[i] = [got.0, got.1, got.2];
+            println!("handheld frame {frame_index}: {:016x} {:016x} {:016x}", got.0, got.1, got.2);
+        }
+        for i in 0..3 {
+            assert_eq!(turntable_got[i], TURNTABLE_HASHES[i], "turntable frame {}", [1u64, 50, 200][i]);
+            assert_eq!(handheld_got[i], HANDHELD_HASHES[i], "handheld frame {}", [1u64, 50, 200][i]);
+        }
+    }
+}
