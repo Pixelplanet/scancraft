@@ -12,7 +12,7 @@
 //! second frame of a pair is recorded but not sent to the app ([`PAIR_WINDOW_MS`]), so the tracker
 //! does not get near-duplicates.
 
-use crate::camparam::CamParam;
+use crate::camparam::{redact_serial, CamParam};
 use crate::frame::{decode_frame, depth_to_gray, median_depth_mm, StreamMode};
 use crate::link::{Control, ControlRange, MetroxLink, RawFrame, CAMPARAM_PATH};
 use async_trait::async_trait;
@@ -113,10 +113,10 @@ impl MetroxDevice {
     ) -> Result<MetroxDevice, DriverError> {
         let mode = StreamMode::from_index(options.mode)
             .ok_or_else(|| DriverError::InvalidParameter(format!("MetroX stream mode {} does not exist (1..=6)", options.mode)))?;
-        let camparam = link
+        let camparam_raw = link
             .read_file(CAMPARAM_PATH)
             .map_err(|e| DriverError::Protocol(format!("cannot read the scanner's calibration ({CAMPARAM_PATH}): {e}")))?;
-        let text = String::from_utf8_lossy(&camparam);
+        let text = String::from_utf8_lossy(&camparam_raw);
         let cal = CamParam::parse(&text).map_err(|e| DriverError::Protocol(e.to_string()))?;
         let units = link.depth_units_per_mm().map_err(|e| DriverError::Protocol(format!("depth unit: {e}")))?;
         if units == 0 {
@@ -125,6 +125,10 @@ impl MetroxDevice {
         let exposure = link.control_range(Control::ExposureUs).map_err(|e| DriverError::Protocol(format!("exposure range: {e}")))?;
         let gain = link.control_range(Control::Gain).map_err(|e| DriverError::Protocol(format!("gain range: {e}")))?;
         let li = link.info();
+        // The copy kept for capture records must not carry the device serial (projects are
+        // shared as test data): camparam.yaml names it as `deviceID`. Parsing above used the
+        // original bytes; only the stored copy is redacted.
+        let camparam = redact_serial(&camparam_raw, li.serial.as_deref());
         let decoding = Decoding {
             mode,
             scale_mm: 1.0 / units as f32,

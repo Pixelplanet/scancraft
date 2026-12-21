@@ -55,6 +55,8 @@ pub enum CamParamError {
 impl CamParam {
     /// Parses the file. `pL` (3x4, 12 values) is required; `cameraMatrixL` (3x3) is optional;
     /// `width`/`height` may be quoted or not; when a key appears twice the first one counts.
+    /// A present but unreadable value (a `width` of 0 or a non-numeric token in a matrix) is
+    /// `Malformed`, never silently skipped or defaulted.
     pub fn parse(text: &str) -> Result<CamParam, CamParamError> {
         let mut width = None;
         let mut height = None;
@@ -63,7 +65,7 @@ impl CamParam {
         // Parse line by line. OpenCV FileStorage YAML is simple enough for a hand parser.
         for line in text.lines() {
             let trimmed = line.trim();
-            
+
             if trimmed.is_empty() || trimmed.starts_with('%') || trimmed == "---" {
                 continue;
             }
@@ -75,11 +77,13 @@ impl CamParam {
                     device_id = Some(val.to_string());
                 }
             } else if let Some(rest) = trimmed.strip_prefix("width:") {
-                let val_str = rest.trim().trim_matches('"');
-                width = width.or(val_str.parse::<u32>().ok());
+                if width.is_none() {
+                    width = Some(parse_size(rest.trim().trim_matches('"'), "width")?);
+                }
             } else if let Some(rest) = trimmed.strip_prefix("height:") {
-                let val_str = rest.trim().trim_matches('"');
-                height = height.or(val_str.parse::<u32>().ok());
+                if height.is_none() {
+                    height = Some(parse_size(rest.trim().trim_matches('"'), "height")?);
+                }
             }
         }
 
@@ -112,6 +116,15 @@ impl CamParam {
     }
 }
 
+/// A `width` / `height` scalar: a positive whole number, quoted or not. Anything else (including
+/// 0, which would divide by zero in `depth_intrinsics`) is malformed.
+fn parse_size(value: &str, name: &'static str) -> Result<u32, CamParamError> {
+    match value.parse::<u32>() {
+        Ok(v) if v > 0 => Ok(v),
+        _ => Err(CamParamError::Malformed { name, why: format!("'{value}' is not a positive whole number") }),
+    }
+}
+
 /// Parse a required matrix (pL). Returns Err(Missing) if not found.
 fn parse_matrix(text: &str, name: &'static str) -> Result<Option<[f64; 12]>, CamParamError> {
     let result = parse_opencv_matrix_generic::<12>(text, name)?;
@@ -137,11 +150,17 @@ fn parse_opencv_matrix_generic<const N: usize>(text: &str, name: &'static str) -
 
             while let Some(line) = lines.next() {
                 let trimmed = line.trim_start();
-                
+
                 if let Some(rest) = trimmed.strip_prefix("rows:") {
-                    rows = rest.trim().parse::<u32>().ok();
+                    rows = Some(rest.trim().parse::<u32>().map_err(|_| CamParamError::Malformed {
+                        name,
+                        why: format!("rows '{}' is not a whole number", rest.trim()),
+                    })?);
                 } else if let Some(rest) = trimmed.strip_prefix("cols:") {
-                    cols = rest.trim().parse::<u32>().ok();
+                    cols = Some(rest.trim().parse::<u32>().map_err(|_| CamParamError::Malformed {
+                        name,
+                        why: format!("cols '{}' is not a whole number", rest.trim()),
+                    })?);
                 } else if trimmed.starts_with("dt:") {
                     // Skip dt line
                 } else if let Some(rest) = trimmed.strip_prefix("data:") {
@@ -174,24 +193,84 @@ fn parse_opencv_matrix_generic<const N: usize>(text: &str, name: &'static str) -
             }
 
             let inner = &data_str[start_idx + 1..end_idx];
-            let values: Vec<f64> = inner.split(',').filter_map(|s| s.trim().parse::<f64>().ok()).collect();
-
-            if (rows * cols) as usize != N {
-                return Err(CamParamError::Malformed { name, why: format!("expected {} elements for {}x{}, got {}", N, rows, cols, values.len()) });
+            // Every token between the brackets must be a finite number; an empty token (a
+            // trailing comma) is skipped, anything else is malformed, not silently dropped.
+            let mut values: Vec<f64> = Vec::new();
+            for token in inner.split(',') {
+                let token = token.trim();
+                if token.is_empty() {
+                    continue;
+                }
+                match token.parse::<f64>() {
+                    Ok(v) if v.is_finite() => values.push(v),
+                    _ => {
+                        return Err(CamParamError::Malformed { name, why: format!("'{token}' is not a finite number") });
+                    }
+                }
             }
 
-            if values.len() < N {
-                return Err(CamParamError::Malformed { name, why: format!("only {} values found", values.len()) });
+            // rows x cols must be the size this parser expects, computed without overflow.
+            if rows as u64 * cols as u64 != N as u64 {
+                return Err(CamParamError::Malformed {
+                    name,
+                    why: format!("{rows}x{cols} is not the expected {N} elements"),
+                });
+            }
+
+            if values.len() != N {
+                return Err(CamParamError::Malformed {
+                    name,
+                    why: format!("expected {N} values for {rows}x{cols}, found {}", values.len()),
+                });
             }
 
             let mut arr = [0.0; N];
-            for i in 0..N {
-                arr[i] = values[i];
-            }
+            arr.copy_from_slice(&values);
 
             return Ok(Some(arr));
         }
     }
 
     Ok(None)
+}
+
+/// The calibration bytes with the device serial removed, for the copies `recording_info` hands
+/// out (the app saves them with every project, and projects are shared): every occurrence of
+/// `serial` becomes as many `0`, and each `deviceID:` line is emptied whatever it held (that is
+/// where the serial lives). The calibration values are untouched - nothing reads the serial
+/// back. The same idea as the POP 4 driver's `calibration::redact_serial`.
+pub fn redact_serial(bytes: &[u8], serial: Option<&str>) -> Vec<u8> {
+    let mut out = bytes.to_vec();
+    if let Some(sn) = serial.map(str::trim).filter(|s| s.len() >= 4) {
+        let sn = sn.as_bytes();
+        let mut i = 0;
+        while i + sn.len() <= out.len() {
+            if &out[i..i + sn.len()] == sn {
+                out[i..i + sn.len()].fill(b'0');
+                i += sn.len();
+            } else {
+                i += 1;
+            }
+        }
+    }
+    if let Ok(text) = std::str::from_utf8(&out) {
+        if text.lines().any(|l| l.trim_start().starts_with("deviceID:")) {
+            let mut redacted = String::with_capacity(text.len());
+            for line in text.split_inclusive('\n') {
+                let body = line.strip_suffix('\n').unwrap_or(line);
+                let body = body.strip_suffix('\r').unwrap_or(body);
+                if body.trim_start().starts_with("deviceID:") {
+                    // Keep the indentation and the original line ending, empty the value.
+                    let indent = body.len() - body.trim_start().len();
+                    redacted.push_str(&body[..indent]);
+                    redacted.push_str("deviceID: \"\"");
+                    redacted.push_str(&line[body.len()..]);
+                } else {
+                    redacted.push_str(line);
+                }
+            }
+            return redacted.into_bytes();
+        }
+    }
+    out
 }
