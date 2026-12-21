@@ -411,7 +411,8 @@ impl UsbLink {
 /// every `user_data` is derived from that final raw pointer. A `user_data` taken earlier, from
 /// a reborrow of the `Box`, would have its tag popped by the Box's own later uses (the Vec
 /// pushes below) and the callbacks would write through a stale pointer - Miri flags exactly
-/// that, and the `stream_ownership_*` tests run this function under Miri with fake transfers.
+/// that, and the two ownership tests at the bottom of this file run this function under Miri
+/// with fake transfers.
 ///
 /// `alloc_transfer` is the transfer allocator (`libusb_alloc_transfer` in the link, a fake in
 /// the tests, because libusb calls cannot run under Miri). Submission is the caller's job.
@@ -746,8 +747,8 @@ impl Drop for UsbLink {
 mod tests {
     //! The callback bookkeeping split out of `transfer_done` (`StreamState::finish_transfer`):
     //! pure logic, tested without libusb and without hardware. The stream ownership scheme is
-    //! tested too (`stream_ownership_*`): `alloc_stream` - the real code `start_stream` uses -
-    //! runs with a fake transfer allocator and hand-called callbacks, so Miri checks the
+    //! tested too (the two ownership tests below): `alloc_stream` - the real code `start_stream`
+    //! uses - runs with a fake transfer allocator and hand-called callbacks, so Miri checks the
     //! raw-pointer aliasing (Stacked Borrows) without libusb. What still needs a scanner:
     //! submission, cancellation and `handle_events` themselves.
     use super::*;
