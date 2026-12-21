@@ -827,12 +827,13 @@ fn trace_scene_at(orig: Vec3, dir: Vec3, scene: &SceneState) -> Option<RayHit> {
         }
     }
     // Static clutter in the world frame, never turned with the turntable
-    // ([`MockMotion::static_clutter`]): a box and a rim arc on the azimuth the camera looks
-    // along (the rig's yaw; constant for a fixed scanner, so the clutter is static).
+    // ([`MockMotion::static_clutter`]): a box and a rim arc on the camera's azimuth (the rig's
+    // yaw; constant for a fixed scanner, so the clutter is static) — the near side, the static
+    // near-layer structure a live NoSupport pass sees in front of the object.
     if scene.static_clutter {
-        // The azimuth the camera looks along: at rig yaw 0 the camera sits at -Y and looks
-        // toward +Y, so the look direction is (-sin yaw, cos yaw).
-        let look = Vec3::new(-scene.view_yaw.sin(), scene.view_yaw.cos(), 0.0);
+        // The camera's azimuth: at rig yaw 0 the camera sits at -Y, so the direction from the
+        // platter axis to the camera is (sin yaw, -cos yaw).
+        let look = Vec3::new(scene.view_yaw.sin(), -scene.view_yaw.cos(), 0.0);
         let side = Vec3::new(look.y, -look.x, 0.0);
         // (i) A box 150 (tangential) x 40 (radial) x 30 mm at 130 mm radius, z -8..+22 mm
         // relative to the platter top (world z 0).
@@ -1152,6 +1153,12 @@ pub struct MockMotion {
     /// Deterministic Gaussian depth noise amplitude, mm, hashed from (pixel, frame index)
     /// (default 0.0: no noise, bit-identical depth).
     pub depth_noise_mm: f32,
+    /// The camera's distance from its look-at target, mm (default `None`: the original
+    /// distances — 330 turntable, 280 handheld orbit). A closer camera frames the object
+    /// larger, as an operator framing a part does; the colour-geometry scenes use it because
+    /// at the default distance the object is a small part of the whole frame a NoSupport pass
+    /// registers, and the static platter and desk then outvote it in both colour and ICP.
+    pub camera_distance_mm: Option<f32>,
 }
 
 /// How the simulated turntable's turn rate varies from frame to frame
@@ -1288,6 +1295,7 @@ impl Default for MockMotion {
             static_clutter: false,
             turn_profile: TurnProfile::Constant,
             depth_noise_mm: 0.0,
+            camera_distance_mm: None,
         }
     }
 }
@@ -1566,13 +1574,21 @@ impl MockDevice {
                     let angle = turned_angle(&MockMotion { turn_every: 0, ..*motion }, hand_steps);
                     let turned = hand_steps as f32;
                     let scene = scene_of(angle, 0.0);
-                    (CameraRig::new(640, 512, (step - turned) * motion.orbit_step_rad), scene, false)
+                    let dist = motion.camera_distance_mm.unwrap_or(280.0);
+                    (CameraRig::looking(640, 512, (step - turned) * motion.orbit_step_rad, ORBIT_ELEVATION_DEG, dist), scene, false)
                 }
-                None => (CameraRig::new(640, 512, step * motion.orbit_step_rad), SceneState::default(), false),
+                None => (
+                    CameraRig::looking(640, 512, step * motion.orbit_step_rad, ORBIT_ELEVATION_DEG, motion.camera_distance_mm.unwrap_or(280.0)),
+                    SceneState::default(),
+                    false,
+                ),
             }
         } else {
             let angle = turned_angle(motion, frame_index.saturating_sub(1));
-            let (yaw, elevation, distance) = motion.sway.map_or((0.0, TURNTABLE_ELEVATION_DEG, TURNTABLE_DISTANCE_MM), |s| s.view(step));
+            let (yaw, elevation, distance) = motion.sway.map_or(
+                (0.0, TURNTABLE_ELEVATION_DEG, motion.camera_distance_mm.unwrap_or(TURNTABLE_DISTANCE_MM)),
+                |s| s.view(step),
+            );
             let scene = scene_of(angle, yaw);
             (CameraRig::looking(640, 512, yaw, elevation, distance), scene, true)
         };
@@ -2120,7 +2136,7 @@ impl ScannerDevice for MockDevice {
                 "height": 512,
                 "turntable": config.turntable_mode.is_turntable(),
                 "stereo_ir": matches!(config.tracking, crate::modes::TrackingMode::Marker | crate::modes::TrackingMode::GlobalMarker),
-                "motion": { "orbit_step_rad": self.motion.orbit_step_rad, "turntable_step_rad": self.motion.turntable_step_rad, "period_ms": self.motion.period_ms, "table_markers": self.motion.table_markers, "turn_every": self.motion.turn_every, "sway": self.motion.sway.is_some(), "vase_offset_mm": self.motion.vase_offset_mm, "spin_cue_only_on_object": self.motion.spin_cue_only_on_object, "texture_cell_mm": self.motion.texture_cell_mm, "texture_contrast": self.motion.texture_contrast, "static_clutter": self.motion.static_clutter, "turn_profile": format!("{:?}", self.motion.turn_profile), "depth_noise_mm": self.motion.depth_noise_mm },
+                "motion": { "orbit_step_rad": self.motion.orbit_step_rad, "turntable_step_rad": self.motion.turntable_step_rad, "period_ms": self.motion.period_ms, "table_markers": self.motion.table_markers, "turn_every": self.motion.turn_every, "sway": self.motion.sway.is_some(), "vase_offset_mm": self.motion.vase_offset_mm, "spin_cue_only_on_object": self.motion.spin_cue_only_on_object, "texture_cell_mm": self.motion.texture_cell_mm, "texture_contrast": self.motion.texture_contrast, "static_clutter": self.motion.static_clutter, "turn_profile": format!("{:?}", self.motion.turn_profile), "depth_noise_mm": self.motion.depth_noise_mm, "camera_distance_mm": self.motion.camera_distance_mm },
                 "commands": [],
             }),
             calibration: vec![(MOCK_CALIBRATION_FILE.to_string(), calibration)],
