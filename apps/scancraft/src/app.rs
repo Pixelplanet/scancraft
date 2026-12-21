@@ -19272,6 +19272,76 @@ mod tests {
         app.poll_updates(&egui::Context::default());
     }
 
+    /// Review finding M7 (app side): a loop-closure notice re-poses the RGB keyframes the pass
+    /// already holds (they were exported at their capture poses), while keyframes arriving in
+    /// the same update are already corrected by the pipeline and must not be corrected again.
+    #[test]
+    fn a_loop_closure_notice_reposes_the_stored_rgb_keyframes() {
+        use scancraft_core::{ColorCamera, PinholeIntrinsics};
+        use scancraft_slam::TurnAxis;
+        let mut app = app();
+        let tx = start_view_capture(&mut app, 1);
+        let axis = TurnAxis { point: Vec3::ZERO, dir: Vec3::Z };
+        let keyframe = |angle_deg: f32| scancraft_color::RgbKeyframe {
+            id: 0,
+            timestamp_ms: 0,
+            jpeg: Arc::new(Vec::new()),
+            width: 4,
+            height: 4,
+            camera: Arc::new(ColorCamera {
+                width: 4,
+                height: 4,
+                intrinsics: PinholeIntrinsics { fx: 3.0, fy: 3.0, cx: 2.0, cy: 2.0 },
+                distortion: [0.0; 5],
+                rotation: glam::Mat3::IDENTITY,
+                translation: Vec3::ZERO,
+            }),
+            sensor_pose: axis.rotation_about(angle_deg.to_radians()),
+            camera_pose: axis.rotation_about(angle_deg.to_radians()),
+            sharpness: 0.0,
+            depth_frame_index: 0,
+        };
+        let send = |app: &mut ScanCraftApp, kfs: Vec<scancraft_color::RgbKeyframe>, notice: Option<scancraft_pipeline::AxisClosureNotice>| {
+            let mut u = scan_update(Vec::new());
+            u.rgb_keyframes = kfs;
+            u.axis_closure = notice;
+            tx.try_send(u).unwrap();
+            app.poll_updates(&egui::Context::default());
+        };
+        // Two keyframes stored at their capture poses (30 and 200 deg about the platter axis).
+        send(&mut app, vec![keyframe(30.0), keyframe(200.0)], None);
+        // The closure: correction 2 deg over angle_now 370 deg, cropping started at 25 deg.
+        // A third keyframe arrives in the same update, already corrected by the pipeline.
+        send(
+            &mut app,
+            vec![keyframe(350.0)],
+            Some(scancraft_pipeline::AxisClosureNotice {
+                axis,
+                reference: Transform::default(),
+                angle_now_rad: 370.0f32.to_radians(),
+                correction_rad: 2.0f32.to_radians(),
+                first_angle_hint_rad: 25.0f32.to_radians(),
+            }),
+        );
+        let pass = app.passes.iter().find(|p| p.id == 1).unwrap();
+        assert_eq!(pass.rgb_keyframes.len(), 3);
+        let wrap = |deg: f32| {
+            let mut d = deg;
+            while d > 180.0 {
+                d -= 360.0;
+            }
+            while d <= -180.0 {
+                d += 360.0;
+            }
+            d
+        };
+        let angle = |kf: &scancraft_color::RgbKeyframe| wrap(axis.signed_angle(&kf.sensor_pose, &Transform::default()).to_degrees());
+        let want = [30.0 - 2.0 * 30.0 / 370.0, 200.0 - 2.0 * 200.0 / 370.0, 350.0];
+        for (kf, w) in pass.rgb_keyframes.iter().zip(want.iter()) {
+            assert!((angle(kf) - wrap(*w)).abs() < 1e-3, "keyframe at {:.4} deg, expected {:.4}", angle(kf), wrap(*w));
+        }
+    }
+
     /// Lets an eased reframe run to its end.
     fn settle_view(app: &mut ScanCraftApp) {
         app.step_view_ease(Instant::now() + view_ops_ease() * 2);
