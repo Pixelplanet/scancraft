@@ -337,7 +337,45 @@ pub struct ReplayTuning<'a> {
     /// Called with each session's pipeline once it is made (e.g. to keep its marker map handles,
     /// as the app does for a marker map capture).
     pub pipeline_made: Option<&'a dyn Fn(&scancraft_pipeline::PassPipeline)>,
+    /// Writes a `colour_diag.csv` (one row per processed frame: the colour proposal, its accept
+    /// event, the accepted fit's start and the final pose) to this path.
+    pub colour_diag: Option<&'a std::path::Path>,
 }
+
+/// One `colour_diag.csv` row (see [`ReplayTuning::colour_diag`]).
+#[allow(clippy::too_many_arguments)]
+fn colour_diag_row(
+    frame: u64,
+    device_ms: u64,
+    turntable: Option<scancraft_pipeline::TurntableState>,
+    rec: Option<scancraft_pipeline::color::ColourFrameRecord>,
+    fit: scancraft_slam::FitDiag,
+    pose: scancraft_core::Transform,
+    state: &str,
+) -> String {
+    let nan4 = [f32::NAN; 4];
+    let nan3 = [f32::NAN; 3];
+    let (cq, ct) = rec.and_then(|r| r.pose).map_or((nan4, nan3), |p| (p.rotation.to_array(), p.translation.to_array()));
+    let (kind, withheld, inliers, depth_inliers, rms_px, accept, dev_deg, dev_mm) = rec.map_or(
+        (String::new(), false, 0, 0, f32::NAN, String::new(), f32::NAN, f32::NAN),
+        |r| (r.kind.map_or(String::new(), |k| format!("{k:?}")), r.withheld, r.inliers, r.depth_inliers, r.rms_px, format!("{:?}", r.accept.kind), r.accept.dev_deg, r.accept.dev_mm),
+    );
+    let (f_in, f_lim, f_ratio, f_rmse, f_conf, f_passed) = fit.fixed_fit.map_or((0, 0, f32::NAN, f32::NAN, f32::NAN, false), |f| (f.inliers, f.limit, f.ratio, f.rmse_mm, f.conflict, f.passed));
+    let q = pose.rotation.to_array();
+    let t = pose.translation.to_array();
+    format!(
+        "{frame},{device_ms},{turntable:?},{:.6},{:.6},{:.6},{:.6},{:.4},{:.4},{:.4},{kind},{withheld},{inliers},{depth_inliers},{rms_px:.4},{accept},{dev_deg:.4},{dev_mm:.4},{},{f_in},{f_lim},{f_ratio:.4},{f_rmse:.4},{f_conf:.4},{f_passed},{:.4},{:.4},{:.6},{:.6},{:.6},{:.6},{:.4},{:.4},{:.4},{state}",
+        cq[0], cq[1], cq[2], cq[3], ct[0], ct[1], ct[2],
+        fit.start.unwrap_or(""),
+        fit.colour_diff_deg.unwrap_or(f32::NAN),
+        fit.colour_diff_mm.unwrap_or(f32::NAN),
+        q[0], q[1], q[2], q[3], t[0], t[1], t[2],
+        turntable = turntable.map_or(String::new(), |t| format!("{t:?}")),
+    )
+}
+
+/// The `colour_diag.csv` header (see [`colour_diag_row`]).
+const COLOUR_DIAG_HEADER: &str = "frame,device_ms,turntable_state,colour_qx,colour_qy,colour_qz,colour_qw,colour_tx,colour_ty,colour_tz,kind,withheld,inliers,depth_inliers,rms_px,accept_kind,dev_deg,dev_mm,fit_start,fixed_inliers,fixed_limit,fixed_ratio,fixed_rmse_mm,fixed_conflict,fixed_passed,colour_diff_deg,colour_diff_mm,final_qx,final_qy,final_qz,final_qw,final_tx,final_ty,final_tz,state";
 
 /// [`replay_pass`] with changed settings: for measurements of other settings on a recording
 /// (e.g. the Full-field HD + Marker timing and fusion rules), never for the app's own replays.
@@ -438,6 +476,7 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
     // a frame of its own and the recorded seed markers (project frame) are not used.
     let seeded_pass = record.captures.first().is_some_and(|c| c.seeded);
     let mut session_frames: Vec<usize> = Vec::new();
+    let mut diag_rows: Vec<String> = Vec::new();
     for (seg, (main_span, rgb_span)) in spans.iter().enumerate() {
         let s = record.captures.get(seg);
         let all_masks = masks_by_session.get(&seg);
@@ -629,6 +668,18 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
             if is_track_only {
                 let status = pipeline.track_only(&frame, &mut tracker);
                 history.observe(frame.frame_index, status.as_ref());
+                if tuning.colour_diag.is_some() {
+                    let pose = status.as_ref().map_or(tracker.current_pose, |s| s.current_pose);
+                    diag_rows.push(colour_diag_row(
+                        frame.frame_index,
+                        frame.timestamp_ms,
+                        pipeline.turntable_state(),
+                        pipeline.pose.as_ref().and_then(|p| p.colour_record()),
+                        tracker.last_fit(),
+                        pose,
+                        status.as_ref().map_or("no_geometry", crate::capture::status_name),
+                    ));
+                }
                 return true;
             }
             let started = std::time::Instant::now();
@@ -698,6 +749,17 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
             #[cfg(test)]
             merged_frames.extend(completed.iter().map(|&(frame, _)| (seg as u32, frame)));
             crate::capture::put_frame_fusion(&mut rows, seg as u32, &completed);
+            if tuning.colour_diag.is_some() {
+                diag_rows.push(colour_diag_row(
+                    frame.frame_index,
+                    frame.timestamp_ms,
+                    pipeline.turntable_state(),
+                    pipeline.pose.as_ref().and_then(|p| p.colour_record()),
+                    tracker.last_fit(),
+                    pose,
+                    if too_near { "near_held" } else { status.as_ref().map_or("no_geometry", crate::capture::status_name) },
+                ));
+            }
             true
         };
         let main_reader = segment_reader(main, *start, end - start)?;
@@ -738,6 +800,15 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
         if which == ReplayFrames::Logged {
             missing += logged.len().saturating_sub(next);
         }
+    }
+    if let Some(path) = tuning.colour_diag {
+        let mut out = String::from(COLOUR_DIAG_HEADER);
+        out.push('\n');
+        for row in &diag_rows {
+            out.push_str(row);
+            out.push('\n');
+        }
+        std::fs::write(path, out).map_err(|e| format!("write {}: {e}", path.display()))?;
     }
     let comparison = (!log.rows.is_empty()).then(|| compare(&log.rows, &rows));
     let ai_masked_sessions = record
