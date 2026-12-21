@@ -383,7 +383,7 @@ fn colour_diag_row(
     let q = pose.rotation.to_array();
     let t = pose.translation.to_array();
     format!(
-        "{frame},{device_ms},{turntable:?},{:.6},{:.6},{:.6},{:.6},{:.4},{:.4},{:.4},{kind},{withheld},{inliers},{depth_inliers},{rms_px:.4},{accept},{dev_deg:.4},{dev_mm:.4},{},{f_in},{f_lim},{f_ratio:.4},{f_rmse:.4},{f_conf:.4},{f_passed},{:.4},{:.4},{:.6},{:.6},{:.6},{:.6},{:.4},{:.4},{:.4},{state}",
+        "{frame},{device_ms},{turntable},{:.6},{:.6},{:.6},{:.6},{:.4},{:.4},{:.4},{kind},{withheld},{inliers},{depth_inliers},{rms_px:.4},{accept},{dev_deg:.4},{dev_mm:.4},{},{f_in},{f_lim},{f_ratio:.4},{f_rmse:.4},{f_conf:.4},{f_passed},{:.4},{:.4},{:.6},{:.6},{:.6},{:.6},{:.4},{:.4},{:.4},{state}",
         cq[0], cq[1], cq[2], cq[3], ct[0], ct[1], ct[2],
         fit.start.unwrap_or(""),
         fit.colour_diff_deg.unwrap_or(f32::NAN),
