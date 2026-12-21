@@ -364,6 +364,10 @@ fn link_thread(
                     let result = (|| -> Result<(), String> {
                         if let Some((exposure, gain)) = settings {
                             link.set_control(Control::Gain, gain).map_err(|e| format!("gain {gain}: {e}"))?;
+                            // Each successful write counts on its own: if the exposure write
+                            // fails after the gain write, the gain change must still be restored
+                            // at disconnect.
+                            changed = true;
                             link.set_control(Control::ExposureUs, exposure).map_err(|e| format!("exposure {exposure} us: {e}"))?;
                             changed = true;
                         }
@@ -590,7 +594,15 @@ impl ScannerDevice for MetroxDevice {
         };
         self.paused.store(false, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel(4);
-        self.attach(Sink::Scan(tx, recorder), settings).await?;
+        if let Err(e) = self.attach(Sink::Scan(tx, recorder), settings).await {
+            // A failed attach may already have written part of the settings (the gain before
+            // the exposure): what the scanner holds is unknown, so the next start sends the
+            // settings again instead of trusting `settings_sent`.
+            if settings.is_some() {
+                self.settings_sent = None;
+            }
+            return Err(e);
+        }
         if let Some(s) = settings {
             self.settings_sent = Some(s);
         }
@@ -620,11 +632,17 @@ impl ScannerDevice for MetroxDevice {
         match param {
             DeviceParam::DepthExposure(us) => {
                 Self::check_range(&self.exposure, us, "depth exposure (us)")?;
-                self.set_control(Control::ExposureUs, us).await
+                self.set_control(Control::ExposureUs, us).await?;
+                // The scanner now holds a manual value: track it so a later start_scan neither
+                // skips a needed write nor resends an unchanged one.
+                self.settings_sent = self.settings_sent.map(|(_, gain)| (us, gain));
+                Ok(())
             }
             DeviceParam::DepthGain(gain) => {
                 Self::check_range(&self.gain, gain as u32, "depth gain")?;
-                self.set_control(Control::Gain, gain as u32).await
+                self.set_control(Control::Gain, gain as u32).await?;
+                self.settings_sent = self.settings_sent.map(|(exposure, _)| (exposure, gain as u32));
+                Ok(())
             }
             DeviceParam::RgbExposure(_) | DeviceParam::RgbGain(_) => {
                 Err(DriverError::InvalidParameter("the MetroX's colour camera is not read by this driver".into()))
