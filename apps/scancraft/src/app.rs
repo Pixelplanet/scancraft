@@ -1066,6 +1066,10 @@ pub struct ScanCraftApp {
     /// Development and tests: record the simulator's streams into the project too (real
     /// scanners are recorded whenever `prefs.record_raw` is on).
     pub record_simulator: bool,
+    /// Tests: the colour-geometry capture version a new pass runs and records, overriding
+    /// `worker::COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES` (`None`: the constant). Lets a test
+    /// record a pass with version 1 without flipping the constant.
+    pub colour_geometry_version_override: Option<u8>,
     /// The id of the pass the starting capture creates (taken when the capture is asked for, so
     /// the raw files can be named before the stream starts).
     reserved_pass: Option<u32>,
@@ -1365,6 +1369,7 @@ impl ScanCraftApp {
             viewport_alert: None,
             free_view: scancraft_render::FreeView::default(),
             record_simulator: false,
+            colour_geometry_version_override: None,
             reserved_pass: None,
             recording_check: None,
             capture_files_written: None,
@@ -2838,6 +2843,7 @@ impl ScanCraftApp {
             live_mask_off: None,
             transport: self.connection.as_ref().map(|c| c.info.active_transport.clone()),
             marker_line_pieces: false,
+            colour_geometry_version: self.colour_geometry_version_override,
         }
     }
 
@@ -5996,7 +6002,7 @@ impl ScanCraftApp {
         // replay would then look for a mask that was never made).
         let live_ai_setting = self.live_ai.enabled.load(Ordering::Relaxed);
         let live_ai = live_ai_setting && worker.live_mask_off.is_none();
-        let settings = serde_json::json!({
+        let mut settings = serde_json::json!({
             "min_mm": worker.min_mm,
             "max_mm": worker.max_mm,
             "point_pitch_mm": worker.point_pitch_mm,
@@ -6007,6 +6013,13 @@ impl ScanCraftApp {
             // value of SCANCRAFT_MARKER_LINE_PIECES. A replay of this session reads `enabled`.
             "marker_line_pieces": scancraft_pipeline::marker_line_pieces_record(scan_config, worker.marker_line_pieces),
         });
+        // The colour-geometry rules this pass ran with (S6): new Color turntable passes record
+        // the version they ran with; every other pass records nothing (absent = 0 = off).
+        // A replay maps the recorded version back through `for_capture_version`.
+        if scancraft_pipeline::is_colour_geometry_pass(scan_config) {
+            let version = worker.colour_geometry_version.unwrap_or(crate::worker::COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES);
+            settings["colour_geometry_version"] = serde_json::json!(version);
+        }
         let pass = self.passes.iter_mut().find(|p| p.id == id)?;
         let tracker = format!("{:?}", project::tracker_config(scan_config, pass.meta.device.as_ref(), pass.meta.dense_marker_fusion));
         let capture = pass.meta.capture.get_or_insert_with(crate::capture::CaptureLog::shared).clone();
@@ -16358,7 +16371,7 @@ mod tests {
         assert_eq!((r.rows.len(), r.missing), (rows, 0));
         assert!(c.frames + 2 >= rows && c.max_translation_mm < 0.05 && c.max_rotation_deg < 0.01 && c.state_differs == 0, "{c:?}");
         // From the bundle, headless, as on the command line.
-        assert_eq!(crate::replay::replay_pass_cli(&bundle, 1, false, Some(&dir.join("replay"))), 0);
+        assert_eq!(crate::replay::replay_pass_cli(&bundle, 1, false, Some(&dir.join("replay")), None, None), 0);
         assert!(dir.join("replay/replay-pass-1.csv").is_file() && dir.join("replay/replay-pass-1.ply").is_file());
         // Every recorded frame, as offline re-processing does it.
         let all = crate::replay::replay_pass(&folder, 1, crate::replay::ReplayFrames::All).unwrap();
@@ -16372,6 +16385,54 @@ mod tests {
         std::fs::write(&record_file, serde_json::to_string(&record).unwrap()).unwrap();
         let masked = crate::replay::replay_pass(&folder, 1, crate::replay::ReplayFrames::Logged).unwrap();
         assert_eq!(masked.ai_masked_sessions, vec![0], "a masked session without live_mask.bin must be named in the replay");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_colour_turntable_pass_records_its_colour_geometry_version_and_replays_to_the_same_poses() {
+        let dir = temp_dir("colour-geometry-version");
+        let mut app = app();
+        app.prefs.work_root = Some(dir.join("work"));
+        app.record_simulator = true;
+        app.min_free_to_record = (200 << 20, 100 << 20);
+        // Tests run a pass with version 1 without flipping the constant new passes use.
+        app.colour_geometry_version_override = Some(1);
+        // The POP 4 mode table: the simulator's own table has no Color tracking.
+        let device = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
+            .with_motion(scancraft_driver::mock::MockMotion { period_ms: 66, turntable_step_rad: 0.5f32.to_radians(), ..Default::default() })
+            .with_mode_support(scancraft_driver_revopoint::modes::pop4_modes());
+        simulator_device(&mut app, device);
+        let config = ScanConfig {
+            turntable_mode: scancraft_driver::TurntableMode::TurntableContinuous,
+            tracking: scancraft_driver::TrackingMode::Color,
+            ..ScanConfig::default()
+        };
+        let id = capture_pass(&mut app, config, 30);
+        let folder = dir.join("Project");
+        app.save_project(folder.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        // The record names the version the pass ran with.
+        let cap: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(folder.join(format!("pass-{id}/capture.json"))).unwrap()).unwrap();
+        assert_eq!(cap["captures"][0]["settings"]["colour_geometry_version"].as_u64(), Some(1), "{cap}");
+        // The replay maps version 1 back to the same options: the live poses, exactly, twice in
+        // one process (no state may leak from the first replay into the second).
+        for attempt in 1..=2 {
+            let r = crate::replay::replay_pass(&folder, id, crate::replay::ReplayFrames::Logged).unwrap();
+            let c = r.comparison.expect("a comparison against the recorded poses");
+            assert!(
+                c.max_translation_mm < 0.0001 && c.max_rotation_deg < 0.0001 && c.state_differs == 0,
+                "attempt {attempt}: {c:?}"
+            );
+        }
+        // A Feature pass records nothing new and is not affected by the version.
+        app.colour_geometry_version_override = Some(1);
+        let fid = capture_pass(&mut app, ScanConfig::default(), 20);
+        app.save_project(folder.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        let cap: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(folder.join(format!("pass-{fid}/capture.json"))).unwrap()).unwrap();
+        assert!(cap["captures"][0]["settings"].get("colour_geometry_version").is_none(), "a Feature pass records nothing new: {cap}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -17126,7 +17187,7 @@ mod tests {
         assert!(next.orphan_captures[0].1 > 0);
         assert!(next.orphan_captures_message().contains(&orphan.display().to_string()));
         // It can be replayed as it is (no project file).
-        assert_eq!(crate::replay::replay_pass_cli(&orphan, 1, false, None), 0);
+        assert_eq!(crate::replay::replay_pass_cli(&orphan, 1, false, None, None, None), 0);
         next.delete_orphan_captures();
         assert!(!orphan.exists() && next.orphan_captures.is_empty());
         let _ = std::fs::remove_dir_all(&dir);

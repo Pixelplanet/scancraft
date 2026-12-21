@@ -307,6 +307,21 @@ pub(crate) fn session_line_pieces(segment: Option<&scancraft_io::capture::Captur
     segment.is_some_and(|s| scancraft_pipeline::marker_line_pieces_recorded(&s.settings))
 }
 
+/// The colour-geometry options a replayed session runs with: its record's
+/// `colour_geometry_version` mapped back (`scancraft_pipeline::ColourGeometryOptions::for_capture_version`).
+/// A session without the field was captured before the versions existed: version 0, off, so it
+/// replays bit-identically. An unknown version fails the replay rather than silently running
+/// different rules.
+pub(crate) fn session_colour_geometry(
+    segment: Option<&scancraft_io::capture::CaptureSegment>,
+) -> Result<scancraft_pipeline::ColourGeometryOptions, String> {
+    let version = segment.and_then(|s| s.settings.get("colour_geometry_version")).and_then(serde_json::Value::as_u64);
+    match version {
+        None => Ok(scancraft_pipeline::ColourGeometryOptions::off()),
+        Some(v) => scancraft_pipeline::ColourGeometryOptions::for_capture_version(v as u8),
+    }
+}
+
 /// Where a replayed session's laser planes come from: the ones the live session started with
 /// (kept with the pass's calibration files), else calibrated online like the live run did. Never
 /// the plane cache of the computer replaying, which may hold other planes or none.
@@ -340,6 +355,10 @@ pub struct ReplayTuning<'a> {
     /// Writes a `colour_diag.csv` (one row per processed frame: the colour proposal, its accept
     /// event, the accepted fit's start and the final pose) to this path.
     pub colour_diag: Option<&'a std::path::Path>,
+    /// Overrides the colour-geometry options every session replays with (`--colour-geometry`);
+    /// `None` replays each session with the options its recorded `colour_geometry_version` maps
+    /// to (a record without the field: off).
+    pub colour_geometry: Option<scancraft_pipeline::ColourGeometryOptions>,
 }
 
 /// One `colour_diag.csv` row (see [`ReplayTuning::colour_diag`]).
@@ -511,6 +530,13 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
             // The session's own setting (the rules it ran with); a record from before the rules
             // has none and replays without them. SCANCRAFT_MARKER_LINE_PIECES overrides it.
             marker_line_pieces: session_line_pieces(s),
+            // The colour-geometry rules the session ran with (its recorded version; a record
+            // without the field is version 0 = off). The tuning override (--colour-geometry)
+            // wins over the record.
+            colour_geometry: match tuning.colour_geometry {
+                Some(cg) => cg,
+                None => session_colour_geometry(s)?,
+            },
             ..Default::default()
         };
         if let Some(tune) = tuning.pipeline {
@@ -891,7 +917,26 @@ pub fn compare(live: &[TrackRow], replayed: &[TrackRow]) -> PoseComparison {
 /// `scancraft --replay-pass <project> <pass id> [--all-frames] [--out <folder>]`: replays the pass
 /// headless and prints how its poses compare with the live run; with `--out`, writes the replay's
 /// tracking log and fused points there. Returns the process exit code.
-pub fn replay_pass_cli(project: &std::path::Path, id: u32, all: bool, out: Option<&std::path::Path>) -> i32 {
+pub fn replay_pass_cli(
+    project: &std::path::Path,
+    id: u32,
+    all: bool,
+    out: Option<&std::path::Path>,
+    colour_geometry: Option<&str>,
+    colour_diag: Option<&std::path::Path>,
+) -> i32 {
+    // --colour-geometry overrides the recorded version for every session of the pass.
+    let cg = match colour_geometry {
+        Some(spec) => match scancraft_pipeline::ColourGeometryOptions::parse(spec) {
+            Ok(cg) => Some(cg),
+            Err(e) => {
+                eprintln!("--colour-geometry: {e}");
+                return 2;
+            }
+        },
+        None => None,
+    };
+    let tuning = ReplayTuning { colour_diag, colour_geometry: cg, ..Default::default() };
     // A bundle is read through an unpacked copy (removed afterwards).
     let mut _copy = None;
     let dir = if scancraft_io::project::is_bundle(project) {
@@ -922,7 +967,12 @@ pub fn replay_pass_cli(project: &std::path::Path, id: u32, all: bool, out: Optio
     };
     let which = if all { ReplayFrames::All } else { ReplayFrames::Logged };
     let t0 = std::time::Instant::now();
-    let r = match replay_pass(&dir, id, which) {
+    // No override: the plain replay path, exactly as before the switches existed.
+    let r = match if cg.is_none() && colour_diag.is_none() {
+        replay_pass(&dir, id, which)
+    } else {
+        replay_pass_tuned(&dir, id, which, &tuning)
+    } {
         Ok(r) => r,
         Err(e) => {
             eprintln!("replay of pass {id}: {e}");
@@ -1131,6 +1181,27 @@ mod tests {
     }
 
     #[test]
+    fn a_session_replays_with_the_colour_geometry_version_it_ran_with_and_an_old_one_off() {
+        use scancraft_io::capture::CaptureSegment;
+        let record = |v: Option<u8>| CaptureSegment {
+            settings: match v {
+                Some(v) => serde_json::json!({ "colour_geometry_version": v }),
+                None => serde_json::json!({ "min_mm": 150.0 }),
+            },
+            ..Default::default()
+        };
+        let off = scancraft_pipeline::ColourGeometryOptions::off();
+        assert_eq!(session_colour_geometry(None).unwrap(), off, "no session: off");
+        assert_eq!(session_colour_geometry(Some(&record(None))).unwrap(), off, "no field: captured before the versions");
+        assert_eq!(session_colour_geometry(Some(&record(Some(0)))).unwrap(), off);
+        assert_eq!(
+            session_colour_geometry(Some(&record(Some(1)))).unwrap(),
+            scancraft_pipeline::ColourGeometryOptions::recommended()
+        );
+        assert!(session_colour_geometry(Some(&record(Some(7)))).is_err(), "an unknown version fails the replay, not silently off");
+    }
+
+    #[test]
     fn a_session_replays_with_the_line_piece_rules_it_ran_with_and_an_old_one_without() {
         use scancraft_driver::{LightSource, ObjectType, ScanConfig, TrackingMode};
         use scancraft_io::capture::CaptureSegment;
@@ -1324,7 +1395,12 @@ fn replay_local_recording() {
     let dir = std::path::PathBuf::from(std::env::var("SCANCRAFT_REPLAY_PROJECT").unwrap());
     let out = std::path::PathBuf::from(std::env::var("SCANCRAFT_REPLAY_OUT").unwrap());
     let id = std::env::var("SCANCRAFT_REPLAY_ID").unwrap().parse().unwrap();
-    assert_eq!(replay_pass_cli(&dir, id, false, Some(&out)), 0);
+    // Optional (S6): SCANCRAFT_REPLAY_COLOUR_GEOMETRY overrides the recorded colour-geometry
+    // version with a spec (e.g. "anchor,edge"); SCANCRAFT_REPLAY_COLOUR_DIAG writes the per-frame
+    // colour_diag.csv. Without them the replay behaves exactly as before.
+    let cg = std::env::var("SCANCRAFT_REPLAY_COLOUR_GEOMETRY").ok();
+    let diag = std::env::var("SCANCRAFT_REPLAY_COLOUR_DIAG").ok().map(std::path::PathBuf::from);
+    assert_eq!(replay_pass_cli(&dir, id, false, Some(&out), cg.as_deref(), diag.as_deref()), 0);
 }
 
 

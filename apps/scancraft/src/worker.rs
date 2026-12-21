@@ -186,6 +186,10 @@ pub struct WorkerConfig {
     /// The pass runs the marker detector's short laser-line-piece rules (Cross Lines + Dark; the
     /// pass's `marker_line_pieces`, see `scancraft_pipeline::PipelineOptions::marker_line_pieces`).
     pub marker_line_pieces: bool,
+    /// Tests: the colour-geometry capture version this pass runs and records, overriding
+    /// [`COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES`] (`None`: the constant). The capture record
+    /// names the version the pass actually ran with.
+    pub colour_geometry_version: Option<u8>,
 }
 
 /// A pass with the live AI mask on whose frames cannot be masked from its start (no colour image
@@ -200,6 +204,15 @@ pub struct WorkerConfig {
 const MASK_STARVED_MIN_FRAMES: u32 = 5;
 const MASK_STARVED_TIME: std::time::Duration = std::time::Duration::from_secs(6);
 const MASK_STARVED_HOST_TIME: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The colour-geometry capture version new passes run and record (S6 of the colour-geometry
+/// plan, `docs/reports/2026-12-21-colour-geometry-s1.md`): 0 = off, 1 = S1 (colour keyframes
+/// anchored at the colour proposal, silhouette depth-edge rejection) on turntable Color passes.
+/// New Color turntable passes apply it through `ColourGeometryOptions::for_capture_version` and
+/// record it in `capture.json` (`colour_geometry_version`); a replay maps the recorded version
+/// back, so passes recorded before this field existed replay bit-identically. Every other pass
+/// records nothing. THE OWNER FLIPS THIS TO 1 AFTER VALIDATING S1 ON LOCAL REPLAYS.
+pub const COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES: u8 = 0;
 
 /// Grey preview of an 8-bit IR (or RGB) image, at most `max_w` wide.
 pub fn ir_preview(img: &RgbImage, max_w: usize) -> Option<ColorImage> {
@@ -626,12 +639,25 @@ pub async fn scan_worker_in(
     let mut maskable_seen = false;
     let seed_markers: Vec<[f32; 4]> =
         markers.seed.as_ref().map(|m| m.markers.iter().map(|mm| [mm.position[0], mm.position[1], mm.position[2], mm.diameter_mm]).collect()).unwrap_or_default();
+    // The colour-geometry rules this pass runs with: the version it records (the per-pass override
+    // or the constant new passes use), mapped back to options (0 = off, so today's behaviour is
+    // unchanged). Inert for every pass that is not a plain Color turntable pass
+    // (`colour_geometry_for` gates it).
+    let colour_geometry_version = config.colour_geometry_version.unwrap_or(COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES);
+    let colour_geometry = match scancraft_pipeline::ColourGeometryOptions::for_capture_version(colour_geometry_version) {
+        Ok(cg) => cg,
+        Err(e) => {
+            log::error!("scan worker: {e}");
+            return WorkerEndReason::Failed;
+        }
+    };
     let options = scancraft_pipeline::PipelineOptions {
         global_markers: markers.step,
         laser_metro: config.laser_metro.clone(),
         marker_seed: markers.seed,
         transport: config.transport.clone(),
         marker_line_pieces: config.marker_line_pieces,
+        colour_geometry,
         ..Default::default()
     };
     let mut pipeline = match scancraft_pipeline::pipeline_with(&scan_config, config.min_mm, config.max_mm, &options) {
@@ -1983,7 +2009,7 @@ mod tests {
     }
 
     fn worker_config() -> WorkerConfig {
-        WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None, laser_metro: None, live_mask_off: None, transport: None, marker_line_pieces: false }
+        WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None, laser_metro: None, live_mask_off: None, transport: None, marker_line_pieces: false, colour_geometry_version: None }
     }
 
     #[test]
