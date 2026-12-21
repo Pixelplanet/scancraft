@@ -21,9 +21,15 @@
 //! one heap allocation owned through a raw pointer (`Box::into_raw`) while its transfers are
 //! live. The callbacks write through `user_data` (that pointer) and the link touches the
 //! allocation only through the same pointer, never through a `&mut` borrowed from a `Box` - two
-//! live mutable paths would be aliasing UB. When a cancel times out, the whole allocation is
-//! leaked and the link is marked unusable, so a new stream can never reuse memory that old
-//! transfers can still write into.
+//! live mutable paths would be aliasing UB. `user_data` is derived from the raw pointer
+//! *after* `Box::into_raw`, never from a reborrow of the `Box`: under Stacked Borrows the
+//! Box's own later uses (the Vec pushes while the transfers are built) pop such a reborrow's
+//! tag, and the callbacks would write through a stale pointer. When a cancel times out, the
+//! whole allocation is leaked and the link is marked unusable, so a new stream can never reuse
+//! memory that old transfers can still write into; the link then also leaks its libusb handle
+//! and context on drop, because libusb_close / libusb_exit with transfers in flight is
+//! undefined. The ownership path runs under Miri in the tests (`alloc_stream` with a fake
+//! transfer allocator and hand-called callbacks); the libusb calls themselves cannot.
 //!
 //! Permissions: the user needs access to the usbfs node (`capture/60-metrox.rules` in Sirgio
 //! Datum: `SUBSYSTEM=="usb", ATTRS{idVendor}=="2207", ATTRS{idProduct}=="110c", MODE="0660",
@@ -36,6 +42,7 @@ use rusb::ffi;
 use rusb::{Context, DeviceHandle, UsbContext};
 use std::collections::VecDeque;
 use std::io;
+use std::mem::ManuallyDrop;
 use std::os::raw::c_void;
 use std::time::{Duration, Instant};
 
@@ -184,8 +191,13 @@ impl Drop for Stream {
 
 /// One opened MetroX.
 pub struct UsbLink {
-    ctx: Context,
-    handle: DeviceHandle<Context>,
+    /// `ManuallyDrop` so `Drop` can leak the context when the link is `unusable`: libusb_exit
+    /// with transfers still in flight is undefined, and a leaked stream's transfers can still
+    /// be live then. Dropped explicitly (after the handle) on the normal path.
+    ctx: ManuallyDrop<Context>,
+    /// Same as `ctx`: libusb_close with transfers in flight is undefined, so an unusable link
+    /// leaks the handle too. Dropped explicitly before the context on the normal path.
+    handle: ManuallyDrop<DeviceHandle<Context>>,
     info: LinkInfo,
     /// The live stream, owned through `Box::into_raw`; null when no stream is running. All
     /// access goes through this pointer, never through a reference that outlives a
@@ -209,7 +221,9 @@ extern "system" fn transfer_done(t: *mut ffi::libusb_transfer) {
         if status == ffi::constants::LIBUSB_TRANSFER_COMPLETED && !(*t).buffer.is_null() {
             // Clamp the counts libusb filled in before trusting them (defensive).
             let n = ((*t).num_iso_packets.max(0) as usize).min(PACKETS_PER_TRANSFER);
-            let descs = (*t).iso_packet_desc.as_ptr();
+            // `addr_of!`, not `iso_packet_desc.as_ptr()`: a reference to the zero-length array
+            // field would be a zero-size retag whose tag covers no bytes (see `alloc_stream`).
+            let descs = std::ptr::addr_of!((*t).iso_packet_desc).cast::<ffi::libusb_iso_packet_descriptor>();
             for i in 0..n {
                 let d = &*descs.add(i);
                 if d.status != ffi::constants::LIBUSB_TRANSFER_COMPLETED {
@@ -293,8 +307,8 @@ impl UsbLink {
         }
         let ports = device.port_numbers().unwrap_or_default();
         let mut link = UsbLink {
-            ctx,
-            handle,
+            ctx: ManuallyDrop::new(ctx),
+            handle: ManuallyDrop::new(handle),
             info: LinkInfo {
                 description: format!(
                     "USB 2207:110C bus {} port {}",
@@ -386,6 +400,82 @@ impl UsbLink {
             unsafe { ffi::libusb_cancel_transfer(t.0) };
         }
     }
+}
+
+/// Builds one stream's whole allocation - state, transfers, buffers - unsubmitted, and hands it
+/// to a raw pointer that is its only owner from then on (module documentation): the callbacks
+/// reach it through each transfer's `user_data`, the link through `UsbLink::stream`.
+///
+/// The order matters under Stacked Borrows. The transfers are filled while the `Box` is still
+/// owned normally, and only then does `Box::into_raw` hand the allocation to the raw pointer;
+/// every `user_data` is derived from that final raw pointer. A `user_data` taken earlier, from
+/// a reborrow of the `Box`, would have its tag popped by the Box's own later uses (the Vec
+/// pushes below) and the callbacks would write through a stale pointer - Miri flags exactly
+/// that, and the `stream_ownership_*` tests run this function under Miri with fake transfers.
+///
+/// `alloc_transfer` is the transfer allocator (`libusb_alloc_transfer` in the link, a fake in
+/// the tests, because libusb calls cannot run under Miri). Submission is the caller's job.
+fn alloc_stream(
+    mode: StreamMode,
+    dev_handle: *mut ffi::libusb_device_handle,
+    mut alloc_transfer: impl FnMut(i32) -> *mut ffi::libusb_transfer,
+) -> *mut Stream {
+    let mut stream = Box::new(Stream {
+        state: StreamState {
+            assembler: PayloadAssembler::new(mode.frame_bytes()),
+            frames: VecDeque::new(),
+            epoch: Instant::now(),
+            last_time_ms: 0,
+            last_callback: None,
+            in_flight: 0,
+            stopping: false,
+            no_device: false,
+            dead: false,
+            errors: 0,
+            transfer_errors: 0,
+        },
+        transfers: Vec::new(),
+        buffers: Vec::new(),
+    });
+    for _ in 0..TRANSFERS {
+        let mut buf = vec![0u8; PACKET_LEN * PACKETS_PER_TRANSFER];
+        let t = alloc_transfer(PACKETS_PER_TRANSFER as i32);
+        if t.is_null() {
+            break;
+        }
+        unsafe {
+            (*t).dev_handle = dev_handle;
+            (*t).flags = 0;
+            (*t).endpoint = EP_IN;
+            (*t).transfer_type = ffi::constants::LIBUSB_TRANSFER_TYPE_ISOCHRONOUS;
+            (*t).timeout = 0;
+            (*t).buffer = buf.as_mut_ptr();
+            (*t).length = buf.len() as i32;
+            (*t).num_iso_packets = PACKETS_PER_TRANSFER as i32;
+            (*t).callback = transfer_done;
+            // `addr_of_mut!`, not `iso_packet_desc.as_mut_ptr()`: the field is a zero-length
+            // array, so a reference to it is a zero-size retag whose tag covers no bytes -
+            // writing the descriptors through it is UB under Stacked Borrows. `addr_of_mut!`
+            // keeps the transfer pointer's own tag, which covers the trailing descriptor
+            // space the allocator reserved.
+            let descs = std::ptr::addr_of_mut!((*t).iso_packet_desc).cast::<ffi::libusb_iso_packet_descriptor>();
+            for i in 0..PACKETS_PER_TRANSFER {
+                (*descs.add(i)).length = PACKET_LEN as u32;
+            }
+        }
+        stream.buffers.push(buf);
+        stream.transfers.push(Transfer(t));
+    }
+    // The raw pointer becomes the only owner; `user_data` derives from it, never from a
+    // reborrow of the `Box` (see the function documentation).
+    let raw = Box::into_raw(stream);
+    let user = raw as *mut c_void;
+    let count = unsafe { (*raw).transfers.len() };
+    for i in 0..count {
+        let t = unsafe { (&(*raw).transfers)[i].0 };
+        unsafe { (*t).user_data = user };
+    }
+    raw
 }
 
 impl MetroxLink for UsbLink {
@@ -523,55 +613,12 @@ impl MetroxLink for UsbLink {
         }
         self.handle.set_alternate_setting(VS_IF, 1).map_err(ioerr)?;
 
-        // One allocation for the whole stream. All transfers are built first, unsubmitted; the
-        // allocation is then owned through the raw pointer and the transfers are submitted
-        // through it, so from the moment a transfer is live the raw pointer is the only way
-        // in (no callback can run before the first handle_events call anyway - callbacks only
-        // run inside handle_events on this thread).
-        let mut stream = Box::new(Stream {
-            state: StreamState {
-                assembler: PayloadAssembler::new(mode.frame_bytes()),
-                frames: VecDeque::new(),
-                epoch: Instant::now(),
-                last_time_ms: 0,
-                last_callback: None,
-                in_flight: 0,
-                stopping: false,
-                no_device: false,
-                dead: false,
-                errors: 0,
-                transfer_errors: 0,
-            },
-            transfers: Vec::new(),
-            buffers: Vec::new(),
-        });
-        let user = &mut *stream as *mut Stream as *mut c_void;
-        for _ in 0..TRANSFERS {
-            let mut buf = vec![0u8; PACKET_LEN * PACKETS_PER_TRANSFER];
-            let t = unsafe { ffi::libusb_alloc_transfer(PACKETS_PER_TRANSFER as i32) };
-            if t.is_null() {
-                break;
-            }
-            unsafe {
-                (*t).dev_handle = self.handle.as_raw();
-                (*t).flags = 0;
-                (*t).endpoint = EP_IN;
-                (*t).transfer_type = ffi::constants::LIBUSB_TRANSFER_TYPE_ISOCHRONOUS;
-                (*t).timeout = 0;
-                (*t).buffer = buf.as_mut_ptr();
-                (*t).length = buf.len() as i32;
-                (*t).num_iso_packets = PACKETS_PER_TRANSFER as i32;
-                (*t).callback = transfer_done;
-                (*t).user_data = user;
-                let descs = (*t).iso_packet_desc.as_mut_ptr();
-                for i in 0..PACKETS_PER_TRANSFER {
-                    (*descs.add(i)).length = PACKET_LEN as u32;
-                }
-            }
-            stream.buffers.push(buf);
-            stream.transfers.push(Transfer(t));
-        }
-        self.stream = Box::into_raw(stream);
+        // One allocation for the whole stream, built unsubmitted and then owned through the raw
+        // pointer alone (see `alloc_stream`); the transfers are submitted through it, so from
+        // the moment a transfer is live the raw pointer is the only way in (no callback can run
+        // before the first handle_events call anyway - callbacks only run inside handle_events
+        // on this thread).
+        self.stream = alloc_stream(mode, self.handle.as_raw(), |n| unsafe { ffi::libusb_alloc_transfer(n) });
         self.streaming = true;
         let count = unsafe { self.transfers() }.len();
         for i in 0..count {
@@ -676,17 +723,33 @@ impl MetroxLink for UsbLink {
 impl Drop for UsbLink {
     fn drop(&mut self) {
         let _ = self.stop_stream();
+        if self.unusable {
+            // A cancel timed out and the stream was leaked with its transfers possibly still
+            // live inside libusb. libusb_close and libusb_exit with transfers in flight are
+            // undefined (and releasing an interface with live transfers is not allowed either),
+            // so the handle and the context are leaked too; the OS reclaims them when the
+            // process exits. Replug the scanner and reconnect.
+            log::warn!("MetroX: dropping an unusable link; the USB handle and context are leaked until the process exits");
+            return;
+        }
         let _ = self.handle.release_interface(VS_IF);
         let _ = self.handle.release_interface(VC_IF);
+        // The handle before the context: libusb_close before libusb_exit.
+        unsafe {
+            ManuallyDrop::drop(&mut self.handle);
+            ManuallyDrop::drop(&mut self.ctx);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     //! The callback bookkeeping split out of `transfer_done` (`StreamState::finish_transfer`):
-    //! pure logic, tested without libusb and without hardware. The libusb paths themselves
-    //! (submission, cancellation, the raw-pointer ownership) need a scanner and are reasoned
-    //! through in the module documentation.
+    //! pure logic, tested without libusb and without hardware. The stream ownership scheme is
+    //! tested too (`stream_ownership_*`): `alloc_stream` - the real code `start_stream` uses -
+    //! runs with a fake transfer allocator and hand-called callbacks, so Miri checks the
+    //! raw-pointer aliasing (Stacked Borrows) without libusb. What still needs a scanner:
+    //! submission, cancellation and `handle_events` themselves.
     use super::*;
 
     const COMPLETED: i32 = ffi::constants::LIBUSB_TRANSFER_COMPLETED;
@@ -762,5 +825,136 @@ mod tests {
         s.finish_transfer(ffi::constants::LIBUSB_TRANSFER_NO_DEVICE, None);
         assert_eq!(s.transfer_errors, 1);
         assert!(s.dead);
+    }
+
+    /// A fake `libusb_alloc_transfer` for the ownership tests: zeroed memory with room for the
+    /// iso packet descriptors behind the struct, exactly like the real allocator, but from
+    /// Rust's allocator so Miri can run the path (libusb calls cannot run under Miri).
+    /// `free_all` releases everything, so Miri's leak check stays clean.
+    struct FakeTransfers {
+        allocs: Vec<(*mut u8, std::alloc::Layout)>,
+    }
+
+    impl FakeTransfers {
+        fn new() -> Self {
+            Self { allocs: Vec::new() }
+        }
+
+        fn alloc(&mut self, iso_packets: i32) -> *mut ffi::libusb_transfer {
+            let size = std::mem::size_of::<ffi::libusb_transfer>()
+                + (iso_packets.max(0) as usize) * std::mem::size_of::<ffi::libusb_iso_packet_descriptor>();
+            let layout = std::alloc::Layout::from_size_align(size, std::mem::align_of::<ffi::libusb_transfer>()).unwrap();
+            let p = unsafe { std::alloc::alloc_zeroed(layout) };
+            assert!(!p.is_null(), "the fake transfer allocation failed");
+            self.allocs.push((p, layout));
+            p as *mut ffi::libusb_transfer
+        }
+
+        unsafe fn free_all(&mut self) {
+            for (p, layout) in self.allocs.drain(..) {
+                unsafe { std::alloc::dealloc(p, layout) };
+            }
+        }
+    }
+
+    /// A tiny synthetic mode for the ownership tests: the ownership code does not depend on the
+    /// frame size, and a small frame keeps the Miri run fast.
+    fn tiny_mode() -> StreamMode {
+        StreamMode { index: 1, width: 8, height: 8, depth_width: 8, depth_height: 8, ir_pairs: 0, dense: true }
+    }
+
+    /// Reclaims a test stream the way `stop_stream` does when no transfer is live - but with
+    /// the transfers emptied first: `Drop` frees them through `libusb_free_transfer`, which
+    /// cannot run under Miri; the fake allocator's memory goes back through `free_all`.
+    unsafe fn reclaim(raw: *mut Stream, fake: &mut FakeTransfers) {
+        unsafe { (*raw).transfers.clear() };
+        unsafe { drop(Box::from_raw(raw)) };
+        unsafe { fake.free_all() };
+    }
+
+    /// Review follow-up: the stream ownership scheme itself, under Miri. `alloc_stream` is the
+    /// real code; only the transfer allocation is faked. The test then does what the link and
+    /// the libusb callbacks do: write the state through the raw pointer, hand-call the stored
+    /// callback (which writes through `user_data`), interleaved the way `next_frame` interleaves
+    /// link reads with `handle_events`. Under Stacked Borrows a `user_data` reborrowed from the
+    /// `Box` before the Vec pushes (the old pattern) has its tag popped by those pushes, and the
+    /// first callback write through it is UB - Miri fails this test there (verified by hand
+    /// against the old pattern).
+    #[test]
+    fn stream_ownership_holds_when_the_callback_writes_through_user_data() {
+        let mut fake = FakeTransfers::new();
+        let raw = alloc_stream(tiny_mode(), std::ptr::null_mut(), |n| fake.alloc(n));
+        let n = unsafe { (*raw).transfers.len() };
+        assert_eq!(n, TRANSFERS, "all transfers were built");
+        for i in 0..n {
+            let t = unsafe { (&(*raw).transfers)[i].0 };
+            unsafe {
+                assert_eq!((*t).user_data, raw as *mut c_void, "user_data is the one raw pointer");
+                assert_eq!((*t).num_iso_packets, PACKETS_PER_TRANSFER as i32);
+                assert!(!(*t).buffer.is_null());
+            }
+        }
+
+        // The link side, the way `start_stream` leaves it and `stop_stream` finds it: transfers
+        // in flight, then stopping (stopping = no resubmit, and `libusb_submit_transfer` cannot
+        // run under Miri).
+        unsafe {
+            (*raw).state.in_flight = n;
+            (*raw).state.stopping = true;
+        }
+
+        // The callback side, hand-called through the stored function pointer, interleaved with
+        // link-side reads.
+        for i in 0..n {
+            let t = unsafe { (&(*raw).transfers)[i].0 };
+            unsafe { (*t).status = ffi::constants::LIBUSB_TRANSFER_CANCELLED };
+            let before = unsafe { (*raw).state.in_flight };
+            unsafe { ((*t).callback)(t) };
+            assert_eq!(unsafe { (*raw).state.in_flight }, before - 1);
+            assert!(unsafe { (*raw).state.last_callback }.is_some());
+        }
+        assert_eq!(unsafe { (*raw).state.in_flight }, 0);
+        assert!(!unsafe { (*raw).state.dead }, "a stopping stream is not dead");
+        assert_eq!(unsafe { (*raw).state.transfer_errors }, 0, "cancelling is not an error");
+
+        unsafe { reclaim(raw, &mut fake) };
+    }
+
+    /// The callback's payload path through `user_data`: one hand-built isochronous transfer
+    /// carrying a whole (tiny) frame must land in the stream's frame queue - the write the
+    /// review's ownership finding is about.
+    #[test]
+    fn a_hand_called_callback_delivers_a_frame_through_user_data() {
+        let mut fake = FakeTransfers::new();
+        let mode = tiny_mode();
+        let raw = alloc_stream(mode, std::ptr::null_mut(), |n| fake.alloc(n));
+        let t = unsafe { (&(*raw).transfers)[0].0 };
+        let frame_bytes = mode.frame_bytes();
+        let packet_len = 2 + frame_bytes; // UVC header (2 bytes) + the whole frame
+        let expected: Vec<u8> = (0..frame_bytes).map(|i| (i % 251) as u8).collect();
+        unsafe {
+            (*raw).state.in_flight = 1;
+            (*raw).state.stopping = true;
+            (*t).status = ffi::constants::LIBUSB_TRANSFER_COMPLETED;
+            let buf = std::slice::from_raw_parts_mut((*t).buffer, packet_len);
+            buf[0] = 2; // header length
+            buf[1] = uvc::HEADER_FID | uvc::HEADER_EOF;
+            buf[2..].copy_from_slice(&expected);
+            let descs = std::ptr::addr_of_mut!((*t).iso_packet_desc).cast::<ffi::libusb_iso_packet_descriptor>();
+            (*descs).actual_length = packet_len as u32;
+            (*descs).status = ffi::constants::LIBUSB_TRANSFER_COMPLETED;
+            (*descs.add(1)).actual_length = 0; // the second packet is empty
+        }
+
+        unsafe { ((*t).callback)(t) };
+
+        let frames = unsafe { &(*raw).state.frames };
+        assert_eq!(frames.len(), 1, "the callback assembled one frame through user_data");
+        assert_eq!(frames[0].bytes, expected, "the frame bytes survive the round trip");
+        assert!(frames[0].host_time_ms >= 1, "the host clock moved past the epoch");
+        assert_eq!(unsafe { (*raw).state.in_flight }, 0, "the stopping transfer retired");
+        assert_eq!(unsafe { (*raw).state.errors }, 0);
+
+        unsafe { reclaim(raw, &mut fake) };
     }
 }
