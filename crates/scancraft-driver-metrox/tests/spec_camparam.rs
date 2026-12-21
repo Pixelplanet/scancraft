@@ -136,6 +136,47 @@ fn redaction_empties_the_device_id_and_blanks_the_serial() {
 }
 
 #[test]
+fn redaction_catches_device_id_where_the_line_pass_cannot_see_it() {
+    // Review follow-up: the line-based emptying needs valid UTF-8 and a key at the line start;
+    // without the byte-scan catch-all a deviceID differing from the USB serial survived in
+    // flow-style YAML and in non-UTF-8 files (only the exact serial string was zeroed there).
+    let contains = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+
+    // Flow-style YAML on one line; the deviceID differs from the USB serial.
+    let flow = b"%YAML:1.0\n--- {deviceID: \"FLOW-ID-001\", width: \"1600\"}\n";
+    let out = redact_serial(flow, Some("USB-SERIAL-9"));
+    assert!(!contains(&out, b"FLOW-ID-001"), "the flow-style deviceID must not survive");
+    assert!(contains(&out, b"width: \"1600\""), "the neighbouring keys are untouched");
+
+    // Not valid UTF-8 (a binary byte at the end); the deviceID differs from the USB serial,
+    // which does not even appear in the file.
+    let mut binary = b"%YAML:1.0\n---\ndeviceID: \"BINARY-ID-7\"\nwidth: \"1600\"\n# ".to_vec();
+    binary.push(0xff);
+    binary.push(b'\n');
+    let out = redact_serial(&binary, Some("USB-SERIAL-9"));
+    assert!(!contains(&out, b"BINARY-ID-7"), "the deviceID must not survive in a non-UTF-8 file");
+    assert!(contains(&out, b"width: \"1600\""), "the calibration values are untouched");
+
+    // A `deviceID:` inside another key's quoted value is not a key position and is left alone,
+    // while the real deviceID line is still emptied by the line pass.
+    let quoted = b"%YAML:1.0\n---\nlastTime: \"see deviceID: not-a-key\"\ndeviceID: \"REAL-ID-01\"\n";
+    let text = String::from_utf8(redact_serial(quoted, None)).unwrap();
+    assert!(text.contains("not-a-key"), "a deviceID: inside a quoted value is not treated as a key: {text}");
+    assert!(!text.contains("REAL-ID-01"), "the real deviceID line is still emptied: {text}");
+    assert!(text.contains("deviceID: \"\""), "the well-formed line keeps the line-pass form: {text}");
+}
+
+#[test]
+fn debug_output_never_contains_the_device_serial() {
+    // Review follow-up: CamParam holds the real deviceID in memory; its Debug must not print
+    // it, so a {:?} in a log or a failing assert cannot leak the serial.
+    let c = CamParam::parse(SAMPLE).unwrap();
+    let dbg = format!("{c:?}");
+    assert!(!dbg.contains("TEST000000000001"), "the serial must not reach Debug output: {dbg}");
+    assert!(dbg.contains("<redacted>"), "Debug shows the field is present but redacted: {dbg}");
+}
+
+#[test]
 fn unquoted_and_missing_sizes() {
     let unquoted = SAMPLE.replace("width: \"1600\"", "width: 1600").replace("height: \"1200\"", "height: 1200");
     let c = CamParam::parse(&unquoted).unwrap();

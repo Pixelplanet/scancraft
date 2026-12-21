@@ -29,7 +29,7 @@ use scancraft_core::PinholeIntrinsics;
 pub const DEFAULT_WIDTH: u32 = 1600;
 pub const DEFAULT_HEIGHT: u32 = 1200;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct CamParam {
     /// Resolution the matrices refer to (`width` / `height`, default 1600 x 1200).
     pub width: u32,
@@ -50,6 +50,20 @@ pub enum CamParamError {
     /// A matrix is malformed: wrong element count for rows x cols, or a value that is not a number.
     #[error("camparam.yaml matrix {name}: {why}")]
     Malformed { name: &'static str, why: String },
+}
+
+impl std::fmt::Debug for CamParam {
+    /// `device_id` is the device serial: Debug never prints it, so a `{:?}` in a log or a
+    /// test failure cannot leak it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CamParam")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("p_left", &self.p_left)
+            .field("camera_matrix_left", &self.camera_matrix_left)
+            .field("device_id", &self.device_id.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 impl CamParam {
@@ -253,6 +267,9 @@ pub fn redact_serial(bytes: &[u8], serial: Option<&str>) -> Vec<u8> {
             }
         }
     }
+    // Well-formed files: empty each `deviceID:` line, keeping the indentation and the line
+    // ending. (A deviceID can differ from the USB serial, so the line is emptied whatever it
+    // held, not just when it matches `serial`.)
     if let Ok(text) = std::str::from_utf8(&out) {
         if text.lines().any(|l| l.trim_start().starts_with("deviceID:")) {
             let mut redacted = String::with_capacity(text.len());
@@ -269,8 +286,67 @@ pub fn redact_serial(bytes: &[u8], serial: Option<&str>) -> Vec<u8> {
                     redacted.push_str(line);
                 }
             }
-            return redacted.into_bytes();
+            out = redacted.into_bytes();
         }
     }
+    // Catch-all for what the line pass cannot see (review follow-up): flow-style YAML
+    // (`{deviceID: "..."}`), a file that is not valid UTF-8, a key that does not start its
+    // line. Without it only the exact USB serial string would be zeroed there and a deviceID
+    // differing from it would survive.
+    blank_device_id_values(&mut out);
     out
+}
+
+/// Blank every `deviceID` value in place (same length), for the forms the line-based pass in
+/// [`redact_serial`] cannot see. A key counts only at a key position - the previous non-blank
+/// byte is a line start, `{` or `,` - so a `deviceID:` inside another key's quoted value is
+/// left alone. Runs after the line pass, whose emptied `deviceID: ""` lines it leaves
+/// untouched (an empty value blanks to nothing).
+fn blank_device_id_values(out: &mut [u8]) {
+    const KEY: &[u8] = b"deviceID";
+    let mut i = 0;
+    while i + KEY.len() <= out.len() {
+        if &out[i..i + KEY.len()] != KEY {
+            i += 1;
+            continue;
+        }
+        let prev = out[..i].iter().rev().find(|&&b| b != b' ' && b != b'\t').copied();
+        if !matches!(prev, None | Some(b'\n') | Some(b'{') | Some(b',')) {
+            i += KEY.len();
+            continue;
+        }
+        // Skip blanks, require ':', skip blanks: the value starts here.
+        let mut p = i + KEY.len();
+        while p < out.len() && matches!(out[p], b' ' | b'\t') {
+            p += 1;
+        }
+        if p >= out.len() || out[p] != b':' {
+            i += KEY.len();
+            continue;
+        }
+        p += 1;
+        while p < out.len() && matches!(out[p], b' ' | b'\t') {
+            p += 1;
+        }
+        if p < out.len() && out[p] == b'"' {
+            // Quoted value: blank up to the closing quote (a backslash escapes the next byte),
+            // or to the line end when the quote is never closed.
+            let start = p + 1;
+            let mut q = start;
+            while q < out.len() && !matches!(out[q], b'"' | b'\n' | b'\r') {
+                q += if out[q] == b'\\' && q + 1 < out.len() { 2 } else { 1 };
+            }
+            out[start..q].fill(b'0');
+            i = q;
+        } else {
+            // Bare value: blank to the end of the line or the flow entry.
+            let start = p;
+            let mut q = start;
+            while q < out.len() && !matches!(out[q], b'\n' | b'\r' | b',' | b'}') {
+                q += 1;
+            }
+            out[start..q].fill(b'0');
+            i = q;
+        }
+    }
 }
