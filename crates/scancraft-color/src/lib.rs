@@ -21,6 +21,6 @@ pub mod tracker;
 pub use colorize::{colorize_from_view, colorize_points, ColorizeConfig, ColorizeStats};
 pub use image_ops::{decode_jpeg, sharpness, to_gray, Gray};
 pub use keyframe::{frame_sharpness, interpolate_pose, KeyframeSelector, RgbKeyframe, SelectorConfig};
-pub use recorder::ColorRecorder;
+pub use recorder::{repose_keyframes_after_closure, ColorRecorder};
 pub use registration::DepthInColor;
 pub use tracker::{ColorTrackStats, ColorTracker, ColorTrackerConfig};

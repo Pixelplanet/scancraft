@@ -558,6 +558,10 @@ pub struct AxisMode {
     axis_refusals: usize,
     /// Deferred frames seen in `Collecting` without any split (for [`ABANDON_FRAMES`]).
     collecting_frames: usize,
+    /// Unwrapped on-axis angle at which cropping (fusion) started (rad): the first RGB
+    /// keyframe of the pass is captured at this angle, which anchors the angle unwrapping
+    /// when a loop closure re-poses the stored colour keyframes (review finding M7).
+    crop_start_angle: f32,
 }
 
 impl AxisMode {
@@ -579,6 +583,7 @@ impl AxisMode {
             near_split_tried: false,
             axis_refusals: 0,
             collecting_frames: 0,
+            crop_start_angle: 0.0,
         }
     }
 
@@ -602,6 +607,11 @@ impl AxisMode {
     /// The unwrapped on-axis angle of the last accepted pose (rad).
     pub fn angle_rad(&self) -> f32 {
         self.angle
+    }
+
+    /// The unwrapped on-axis angle at which cropping (fusion) started (rad); 0 before.
+    pub fn crop_start_angle(&self) -> f32 {
+        self.crop_start_angle
     }
 
     pub fn closures(&self) -> usize {
@@ -809,6 +819,7 @@ impl AxisMode {
         let fit = self.fit?;
         let volume = derive_volume(&fit.axis, &self.reference, keyframes, self.near_limit_mm)?;
         self.volume = Some(volume);
+        self.crop_start_angle = self.angle;
         self.phase = AxisPhase::Cropping;
         Some(volume)
     }

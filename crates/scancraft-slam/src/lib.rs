@@ -692,6 +692,18 @@ pub struct TurnAxisModel {
     pub max_off_axis_mm: f32,
 }
 
+/// A turntable loop closure the tracker measured and applied
+/// ([`Tracker::turntable_loop_closure`]). Callers that stored their own poses for the pass
+/// (the pipeline's RGB keyframes) re-pose them with the same linear-in-angle distribution.
+#[derive(Debug, Clone, Copy)]
+pub struct AxisClosure {
+    /// The applied correction `E` (rad): every keyframe was rotated about the axis by
+    /// `-E * clamp(angle / angle_now, 0, 1)`.
+    pub correction_rad: f32,
+    /// The unwrapped on-axis angle of the current pose (rad) the distribution is relative to.
+    pub angle_now_rad: f32,
+}
+
 pub struct Tracker {
     pub config: TrackerConfig,
     pub current_pose: Transform,
@@ -1407,8 +1419,9 @@ impl Tracker {
     /// within [`CLOSURE_AGREE_DEG`]; otherwise every keyframe pose and the current pose are
     /// rotated about the axis by `-E * (angle / angle_now)` — no keyframe moves by more than
     /// `|E|`, the measured error — and both models are rebuilt (with `keep`, the axis crop).
-    /// Returns the applied correction `E` (rad) so the caller can re-sync its angle state.
-    pub fn turntable_loop_closure(&mut self, axis: &TurnAxis, reference: &Transform, sample: &[(Vec3, Vec3)], keep: Option<&dyn Fn(Vec3) -> bool>) -> Option<f32> {
+    /// Returns the applied closure so the caller can re-sync its angle state and re-pose any
+    /// other poses it stored for the pass (the pipeline's RGB keyframes, review finding M7).
+    pub fn turntable_loop_closure(&mut self, axis: &TurnAxis, reference: &Transform, sample: &[(Vec3, Vec3)], keep: Option<&dyn Fn(Vec3) -> bool>) -> Option<AxisClosure> {
         const CLOSURE_AGREE_DEG: f32 = 1.5;
         const CLOSURE_MAX_CORRECTION_DEG: f32 = 30.0;
         const CANDIDATE_WINDOW_DEG: f32 = 25.0;
@@ -1510,7 +1523,7 @@ impl Tracker {
         let jobs = self.rebuild_jobs(keep);
         self.swap_models(&jobs);
         log::info!("turntable loop closure: corrected {:.2} deg over {:.0} deg of turn", correction.to_degrees(), angle_now.to_degrees());
-        Some(correction)
+        Some(AxisClosure { correction_rad: correction, angle_now_rad: angle_now })
     }
 
     /// Re-fuses all kept keyframes at their stored poses. Pending new points are dropped and

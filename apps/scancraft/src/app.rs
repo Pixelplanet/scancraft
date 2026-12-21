@@ -3394,6 +3394,21 @@ impl ScanCraftApp {
                     self.accept_auto_turntable(id);
                 }
             }
+            if let Some(notice) = u.axis_closure {
+                // The tracker closed the turntable loop: the keyframes stored so far were
+                // exported at their capture poses and must receive the same correction as the
+                // geometry (review finding M7). Keyframes in this update are already corrected.
+                if let Some(pass) = self.active_pass.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)) {
+                    scancraft_color::repose_keyframes_after_closure(
+                        &mut pass.rgb_keyframes,
+                        &notice.axis,
+                        &notice.reference,
+                        notice.angle_now_rad,
+                        notice.correction_rad,
+                        notice.first_angle_hint_rad,
+                    );
+                }
+            }
             if !u.rgb_keyframes.is_empty() {
                 if let Some(pass) = self.active_pass.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)) {
                     for mut view in u.rgb_keyframes {
@@ -19226,6 +19241,7 @@ mod tests {
             new_points: points,
             keyframes: Vec::new(),
             rgb_keyframes: Vec::new(),
+            axis_closure: None,
             ai_mask_overlay: None,
             ai_status: None,
             color_frame_index: None,

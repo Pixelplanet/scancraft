@@ -784,6 +784,29 @@ pub struct PassPipeline {
     /// that turns about it and loop closure ([`turntable_axis`]). `None` on every other pass,
     /// which then behaves exactly as before.
     axis_mode: Option<turntable_axis::AxisMode>,
+    /// A loop closure applied since the last [`take_axis_closure`](Self::take_axis_closure),
+    /// for re-posing RGB keyframes the caller already took (review finding M7).
+    axis_closure_notice: Option<AxisClosureNotice>,
+}
+
+/// A turntable loop closure the tracker applied, for re-posing RGB keyframes a caller already
+/// took ([`PassPipeline::take_axis_closure`]): the app keeps its own copies of the keyframes
+/// the pipeline exported during the pass, and they must receive the same correction as the
+/// geometry or the saved texture stays at the pre-closure poses (review finding M7).
+#[derive(Debug, Clone, Copy)]
+pub struct AxisClosureNotice {
+    /// The fitted platter axis (tracker world frame).
+    pub axis: scancraft_slam::TurnAxis,
+    /// The pose the axis angles are measured against (angle 0).
+    pub reference: Transform,
+    /// The unwrapped on-axis angle of the current pose (rad) at the closure.
+    pub angle_now_rad: f32,
+    /// The applied correction (rad): a pose at unwrapped angle `a` was rotated about the axis
+    /// by `-correction * clamp(a / angle_now, 0, 1)`.
+    pub correction_rad: f32,
+    /// The unwrapped angle at which the pass started fusing (cropping began): anchors the
+    /// angle unwrapping of the stored keyframes (their first capture is at this angle).
+    pub first_angle_hint_rad: f32,
 }
 
 struct AutoMotion {
@@ -853,6 +876,7 @@ impl PassPipeline {
         self.previous_fixed = None;
         self.color = self.color.take().map(|_| Default::default());
         self.exported_rgb_keyframes = 0;
+        self.axis_closure_notice = None;
         tracker.rollback_capture(start);
         self.start_locating(tracker);
         true
@@ -1300,8 +1324,23 @@ impl PassPipeline {
                 if placed && self.axis_mode.as_mut().unwrap().closure_due() {
                     let mode = self.axis_mode.as_ref().unwrap();
                     let (axis, reference, volume) = (mode.fit().unwrap().axis, mode.reference(), mode.volume().unwrap());
-                    if let Some(correction) = tracker.turntable_loop_closure(&axis, &reference, &sample, Some(&move |w: Vec3| volume.contains(w))) {
-                        self.axis_mode.as_mut().unwrap().applied_closure(correction);
+                    let crop_start_angle = mode.crop_start_angle();
+                    if let Some(closure) = tracker.turntable_loop_closure(&axis, &reference, &sample, Some(&move |w: Vec3| volume.contains(w))) {
+                        self.axis_mode.as_mut().unwrap().applied_closure(closure.correction_rad);
+                        // Review finding M7: the stored RGB keyframes were recorded at their
+                        // capture poses and must receive the same per-angle correction as the
+                        // geometry, or the texture stays at the pre-closure poses. The caller
+                        // gets a notice to re-pose the copies it already took.
+                        if let Some(c) = self.color.as_mut() {
+                            c.apply_axis_closure(&axis, &reference, closure.angle_now_rad, closure.correction_rad, crop_start_angle);
+                        }
+                        self.axis_closure_notice = Some(AxisClosureNotice {
+                            axis,
+                            reference,
+                            angle_now_rad: closure.angle_now_rad,
+                            correction_rad: closure.correction_rad,
+                            first_angle_hint_rad: crop_start_angle,
+                        });
                     }
                 }
             }
@@ -1496,6 +1535,14 @@ impl PassPipeline {
         self.color.as_ref().map_or(&[], |c| c.keyframes())
     }
 
+    /// A turntable loop closure applied since the last call, if any: re-pose the RGB
+    /// keyframes already taken with [`scancraft_color::repose_keyframes_after_closure`] (the
+    /// pipeline has re-posed its own copies; keyframes taken after this call are already
+    /// corrected). Review finding M7.
+    pub fn take_axis_closure(&mut self) -> Option<AxisClosureNotice> {
+        self.axis_closure_notice.take()
+    }
+
     /// Returns RGB keyframes added since the last call.
     pub fn take_new_rgb_keyframes(&mut self) -> Vec<scancraft_color::RgbKeyframe> {
         let kfs = self.color.as_ref().map_or(&[][..], |c| c.keyframes());
@@ -1685,6 +1732,7 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         pose,
         color,
         exported_rgb_keyframes: 0,
+        axis_closure_notice: None,
         withhold_pose: false,
         pose_leads: false,
         timing,

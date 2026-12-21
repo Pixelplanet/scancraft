@@ -266,6 +266,7 @@ mod tests {
             deferred_keyframes: Vec::new(),
             distance_samples_mm: None,
             axis_mode: None,
+            axis_closure_notice: None,
         }
     }
 

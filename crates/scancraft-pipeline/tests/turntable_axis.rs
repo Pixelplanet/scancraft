@@ -776,3 +776,67 @@ fn static_wall_behind_the_platter_abandons_the_mode_instead_of_fusing_nothing() 
     assert!(abandoned <= 120, "abandoned only at frame {abandoned}");
     assert!(tracker.fused_points().len() > 10_000, "only {} points fused after the abandon (the pass still produces nothing)", tracker.fused_points().len());
 }
+
+/// Review finding M7: a loop closure must re-pose the stored RGB keyframes too, not only the
+/// tracker's keyframes — otherwise the texture stays at the pre-closure poses while the
+/// geometry moved (1.2-3.8 deg of drift per revolution is 6-20 mm at a 300 mm radius).
+///
+/// The test runs a colour pass over two revolutions and, on the frame the closure fires,
+/// compares how far the stored poses moved: the RGB keyframes must move with the tracker
+/// keyframes (same per-angle distribution), not stay at their capture poses. Before the fix
+/// they did not move at all. No drift is injected: on this near-axisymmetric scene an
+/// on-axis pose drift is almost unobservable to the closure's alignment (a drifted keyframe
+/// cloud lands back on the same surface), so the natural correction is small but nonzero and
+/// deterministic — enough to separate "moved with the geometry" from "did not move". The
+/// true pose is never fed to the code under test.
+/// Rotation angle between two poses in degrees, numerically stable for small angles:
+/// `Quat::angle_between` uses an approximate acos whose error near identical quaternions
+/// (~7e-4 rad) is larger than the closure corrections measured here.
+fn rot_delta_deg(a: &Transform, b: &Transform) -> f32 {
+    let d = a.rotation * b.rotation.inverse();
+    2.0 * Vec3::new(d.x, d.y, d.z).length().atan2(d.w.abs()).to_degrees()
+}
+
+#[test]
+fn loop_closure_reposes_the_stored_rgb_keyframes() {
+    let config = ScanConfig { color_texture: true, ..nosupport_config(TrackingMode::Feature) };
+    let motion = nosupport_motion(1.5);
+    let mut pipeline = scancraft_pipeline::pipeline_for(&config, 150.0, 700.0).unwrap();
+    let cfg = TrackerConfig { fusion_voxel_mm: 0.8, imu_to_sensor: Some(Quat::IDENTITY), ..TrackerConfig::default() };
+    let mut tracker = Tracker::with_config(cfg);
+    let mut result: Option<(f32, f32, u64, usize)> = None;
+    for i in 1..=500u64 {
+        // Snapshot the stored poses before this frame is processed.
+        let snap_rgb: Vec<Transform> = pipeline.rgb_keyframes().iter().map(|k| k.sensor_pose).collect();
+        let snap_kf: Vec<(u64, Transform)> = tracker.keyframes().iter().map(|k| (k.id, k.pose)).collect();
+        let closures_before = pipeline.axis_mode().map_or(0, |m| m.closures());
+
+        let mut frame = MockDevice::scan_frame(&config, &motion, i);
+        add_depth_noise(&mut frame, i);
+        let _ = pipeline.process(&frame, &mut tracker);
+        let closures_now = pipeline.axis_mode().map_or(0, |m| m.closures());
+
+        if closures_now > closures_before && result.is_none() {
+            // The closure fired on this frame: how far did the stored poses move?
+            let moved_rgb = pipeline
+                .rgb_keyframes()
+                .iter()
+                .zip(snap_rgb.iter())
+                .map(|(k, b)| rot_delta_deg(b, &k.sensor_pose))
+                .fold(0.0f32, f32::max);
+            let now_kf: std::collections::HashMap<u64, Transform> = tracker.keyframes().iter().map(|k| (k.id, k.pose)).collect();
+            let moved_kf = snap_kf
+                .iter()
+                .filter_map(|(id, b)| now_kf.get(id).map(|p| rot_delta_deg(b, p)))
+                .fold(0.0f32, f32::max);
+            result = Some((moved_rgb, moved_kf, i, pipeline.rgb_keyframes().len()));
+        }
+    }
+    let (moved_rgb, moved_kf, frame, n_rgb) = result.expect("no loop closure fired over two revolutions");
+    println!("closure at frame {frame}: tracker keyframes moved up to {moved_kf:.4} deg, {n_rgb} RGB keyframes up to {moved_rgb:.4} deg");
+    assert!(moved_kf > 0.004, "the closure corrected only {moved_kf:.4} deg (nothing measurable to distribute)");
+    assert!(
+        moved_rgb >= 0.5 * moved_kf,
+        "the RGB keyframes moved {moved_rgb:.4} deg while the tracker keyframes moved {moved_kf:.4} deg (M7: the closure must re-pose them too)"
+    );
+}

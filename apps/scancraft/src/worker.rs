@@ -697,6 +697,7 @@ pub async fn scan_worker_in(
     let mut carried_points: Vec<scancraft_core::Point3D> = Vec::new();
     let mut carried_keyframes: Vec<KeyframeInfo> = Vec::new();
     let mut carried_rgb_keyframes: Vec<scancraft_color::RgbKeyframe> = Vec::new();
+    let mut carried_axis_closure: Option<scancraft_pipeline::AxisClosureNotice> = None;
     let (mut incoming, mut processed, mut marker) = (RateWindow::default(), RateWindow::default(), RateWindow::default());
     let mut region_logged = false;
     let mut previous_turntable_state = None;
@@ -1024,6 +1025,7 @@ pub async fn scan_worker_in(
                 carried_points.clear();
                 carried_keyframes.clear();
                 carried_rgb_keyframes.clear();
+                carried_axis_closure = None;
                 history = PoseHistory::new();
                 depth_history.clear();
                 model_basis = Some(TrackBasis::Object);
@@ -1086,6 +1088,11 @@ pub async fn scan_worker_in(
             }
             overlay = pipeline.overlay();
             carried_rgb_keyframes.extend(pipeline.take_new_rgb_keyframes());
+            // A loop closure re-posed the pipeline's own RGB keyframes; the copies the
+            // interface already holds must be re-posed too (review finding M7).
+            if let Some(notice) = pipeline.take_axis_closure() {
+                carried_axis_closure = Some(notice);
+            }
         } else {
             if paused.load(Ordering::Relaxed) {
                 // Paused: a frame still waiting for its marker pose is fused now (placed by the
@@ -1152,6 +1159,7 @@ pub async fn scan_worker_in(
             new_points: std::mem::take(&mut carried_points),
             keyframes: std::mem::take(&mut carried_keyframes),
             rgb_keyframes: std::mem::take(&mut carried_rgb_keyframes),
+            axis_closure: carried_axis_closure.take(),
             ai_mask_overlay,
             ai_status,
             color_frame_index,
@@ -1167,6 +1175,7 @@ pub async fn scan_worker_in(
                 carried_points = update.new_points;
                 carried_keyframes = update.keyframes;
                 carried_rgb_keyframes = update.rgb_keyframes;
+                carried_axis_closure = update.axis_closure;
             }
             Err(mpsc::error::TrySendError::Closed(_)) => break WorkerEndReason::Failed,
         }
@@ -1546,6 +1555,7 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
             new_points: Vec::new(),
             keyframes: Vec::new(),
             rgb_keyframes: Vec::new(),
+            axis_closure: None,
             ai_mask_overlay,
             ai_status,
             color_frame_index,
