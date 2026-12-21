@@ -102,6 +102,16 @@ pub struct ColorPoseEstimator {
     /// Turntable capture volume in the tracker (object) frame with this frame's predicted
     /// pose, set before every estimate; `None` outside turntable capture.
     volume: Option<(crate::TurntableRegion, Transform)>,
+    /// The config `with_config` was given (the colour-geometry one when its switches are on).
+    cg_config: ColorTrackerConfig,
+    /// The legacy config (defaults + this pass's depth range). Review finding F4: the
+    /// colour-geometry switches act on NoSupport passes only — with a capture volume set
+    /// (cropped/supported turntable) the tracker runs this config exactly, so those passes are
+    /// bit-identical to before S1. The ablation (`cg_sxc_ablation_anchor_only_vs_edge_only`)
+    /// shows proposal anchoring on a cropped pass only weakens colour (withheld 21 -> 164,
+    /// estimates 509 -> 390, restarts 3 -> 25) with no turn-ratio benefit, and the measured
+    /// basis shows no step-drop defect on supported passes (live XC keeps share 1.00).
+    legacy_config: ColorTrackerConfig,
     pub stats: ColourEstimatorStats,
     /// The first-step allowance (`TURNTABLE_FIRST_ROT_DEV_DEG`) is armed from construction
     /// or [`restart`](PoseEstimator::restart) until the tracker accepts a step
@@ -120,11 +130,15 @@ impl ColorPoseEstimator {
     /// On an explicit tracker config (the colour-geometry stages); the depth range still wins
     /// over the config's own.
     pub fn with_config(min_mm: f32, max_mm: f32, config: ColorTrackerConfig) -> Self {
+        let cg_config = ColorTrackerConfig { min_depth_mm: min_mm, max_depth_mm: max_mm, ..config };
+        let legacy_config = ColorTrackerConfig { min_depth_mm: min_mm, max_depth_mm: max_mm, ..ColorTrackerConfig::default() };
         Self {
-            tracker: ColorTracker::new(ColorTrackerConfig { min_depth_mm: min_mm, max_depth_mm: max_mm, ..config }),
+            tracker: ColorTracker::new(cg_config.clone()),
             fixed_min_inliers: 100,
             fixed_max_rms_px: 1.8,
             volume: None,
+            cg_config,
+            legacy_config,
             stats: ColourEstimatorStats::default(),
             first_step: true,
             last_record: None,
@@ -147,6 +161,10 @@ impl PoseEstimator for ColorPoseEstimator {
 
     fn estimate(&mut self, frame: &SensorFrame, geometry: &FrameGeometry, last_pose: &Transform) -> Option<PoseHint> {
         self.last_record = None;
+        // Review finding F4: the colour-geometry switches act on NoSupport passes only. The
+        // volume is set before every estimate (lib.rs), so this picks the config for this frame:
+        // cropped/supported passes run the legacy config exactly (bit-identical to before S1).
+        self.tracker.config = if self.volume.is_some() { self.legacy_config.clone() } else { self.cg_config.clone() };
         let color = frame.color.as_ref()?;
         let depth = geometry.depth.as_ref().or(frame.depth.as_ref());
         // Turntable: cut the depth to the capture volume at the predicted pose, so features

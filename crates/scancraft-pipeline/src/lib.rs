@@ -1662,19 +1662,15 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
             // build their inner estimator with the legacy config). The two S1 switches map
             // independently; both on is `ColorTrackerConfig::colour_geometry()`.
             let cg = colour_geometry_for(config, options);
-            let tracker_config = if cg.anchor_at_proposal && cg.edge_reject {
-                scancraft_color::ColorTrackerConfig::colour_geometry()
-            } else {
-                let mut c = scancraft_color::ColorTrackerConfig::default();
-                if cg.anchor_at_proposal {
-                    c.anchor = scancraft_color::KeyframeAnchor::ColourProposal;
-                    c.forced_keyframe_min_step = Some((1.0, 3.0));
-                }
-                if cg.edge_reject {
-                    c.edge_reject_mm = Some(8.0);
-                }
-                c
-            };
+            // The two S1 switches map independently through the config's own apply_* methods;
+            // both on is `ColorTrackerConfig::colour_geometry()`.
+            let mut tracker_config = scancraft_color::ColorTrackerConfig::default();
+            if cg.anchor_at_proposal {
+                tracker_config.apply_anchor();
+            }
+            if cg.edge_reject {
+                tracker_config.apply_edge();
+            }
             Some(Box::new(color::ColorPoseEstimator::with_config(min_mm, max_mm, tracker_config)))
         }
     };
