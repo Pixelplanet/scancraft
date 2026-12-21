@@ -6,9 +6,9 @@
 //!
 //! `cargo test --release -p scancraft-pipeline --test mock_turntable -- --nocapture`
 
-use glam::{Quat, Vec3};
+use glam::{Quat, Vec2, Vec3};
 use scancraft_core::Transform;
-use scancraft_driver::mock::{MockDevice, MockMotion, MockSway};
+use scancraft_driver::mock::{vase_center, MockDevice, MockMotion, MockSway};
 use scancraft_driver::{ScanConfig, TrackingMode, TurntableMode};
 use scancraft_slam::{Tracker, TrackerConfig, TrackingState};
 
@@ -33,6 +33,8 @@ struct Run {
     region_radius: f32,
     colour: Option<scancraft_pipeline::color::ColourEstimatorStats>,
     region: Option<scancraft_pipeline::TurntableRegion>,
+    /// The simulator's vase centre in the turntable frame ([`vase_center`]).
+    vase_centre: Vec2,
 }
 
 /// One turntable pass of `frames` frames; errors are of the tracker's relative pose against the
@@ -118,18 +120,28 @@ fn run_blank(tracking: TrackingMode, frames: u64, motion: MockMotion, turntable_
     let region_radius = pipeline.turntable_region().map_or(0.0, |r| r.radius_mm);
     let colour = pipeline.colour_estimator_stats();
     let region = pipeline.turntable_region();
-    Run { tracked, lost, skipped, max_rot_err_deg: max_rot, max_trans_err_mm: max_trans, settled_rot_err_deg: settled_rot, settled_trans_err_mm: settled_trans, final_rot_err_deg: final_rot, final_trans_err_mm: final_trans, final_turn_deg, points, region_radius, colour, region }
+    Run { tracked, lost, skipped, max_rot_err_deg: max_rot, max_trans_err_mm: max_trans, settled_rot_err_deg: settled_rot, settled_trans_err_mm: settled_trans, final_rot_err_deg: final_rot, final_trans_err_mm: final_trans, final_turn_deg, points, region_radius, colour, region, vase_centre: vase_center(&motion) }
 }
 
-/// The simulator's vase radius at height `z` and angle `angle` (turntable frame; `mock.rs`).
+/// The simulator's vase radius at height `z` and angle `angle` about its own axis
+/// (turntable frame; `mock.rs`). The angle is measured about [`vase_center`], so an offset
+/// vase is judged about its own axis.
 fn vase_radius(z: f32, angle: f32) -> f32 {
     let dz = z - 55.0;
     let contour = 32.0 + 9.0 * (dz * 0.055).cos() - (dz * 0.015).powi(2) * 8.0;
     (contour + 2.5 * (6.0 * angle).sin()).max(14.0)
 }
 
-/// On or near the canister or the block (turntable frame), which also reach within 47 mm of the
-/// vase axis.
+/// Distance of a turntable-frame point from the vase axis and its angle about it. With a zero
+/// offset this is bit-identical to the distance and angle about the platter axis.
+fn vase_axis(p: Vec3, centre: Vec2) -> (f32, f32) {
+    let (dx, dy) = (p.x - centre.x, p.y - centre.y);
+    ((dx * dx + dy * dy).sqrt(), dy.atan2(dx))
+}
+
+/// On or near the canister or the block, which also reach within 47 mm of the vase axis. They
+/// stand at fixed turntable-frame spots and do not move with the vase offset, so this stays in
+/// turntable-frame coordinates.
 fn near_other_object(p: Vec3) -> bool {
     (p.x - 66.0).hypot(p.y - 14.0) < 25.0 || (p.x + 62.0).hypot(p.y + 14.0) < 30.0
 }
@@ -165,7 +177,7 @@ fn check(name: &str, r: &Run, frames: u64, motion: &MockMotion) {
     assert!(disc_top * 20 < r.points.len(), "{name}: the turntable top is removed ({disc_top} of {})", r.points.len());
     assert!(r.points.len() > 20_000, "{name}: {} points", r.points.len());
     // Not smeared: the vase's side lies on the simulator's surface (its radius profile).
-    let mut off: Vec<f32> = r.points.iter().filter(|p| (15.0..105.0).contains(&p.z) && (p.x * p.x + p.y * p.y).sqrt() < 47.0 && !near_other_object(**p)).map(|p| ((p.x * p.x + p.y * p.y).sqrt() - vase_radius(p.z, p.y.atan2(p.x))).abs()).collect();
+    let mut off: Vec<f32> = r.points.iter().filter(|p| (15.0..105.0).contains(&p.z) && vase_axis(**p, r.vase_centre).0 < 47.0 && !near_other_object(**p)).map(|p| { let (d, a) = vase_axis(*p, r.vase_centre); (d - vase_radius(p.z, a)).abs() }).collect();
     off.sort_by(f32::total_cmp);
     assert!(off.len() > 2_000, "{name}: {} vase points", off.len());
     let (median, p95) = (off[off.len() / 2], off[off.len() * 95 / 100]);
@@ -186,8 +198,9 @@ fn a_full_turn_is_tracked_and_fused_with_feature_tracking() {
 fn vase_coverage(r: &Run) -> f32 {
     let mut bins = [false; 72];
     for p in &r.points {
-        if (15.0..105.0).contains(&p.z) && (p.x * p.x + p.y * p.y).sqrt() < 47.0 && !near_other_object(*p) {
-            let a = p.y.atan2(p.x).to_degrees().rem_euclid(360.0);
+        let (d, ang) = vase_axis(*p, r.vase_centre);
+        if (15.0..105.0).contains(&p.z) && d < 47.0 && !near_other_object(*p) {
+            let a = ang.to_degrees().rem_euclid(360.0);
             bins[(a / 5.0) as usize % 72] = true;
         }
     }
