@@ -64,7 +64,9 @@ pub struct ColorTrackerConfig {
     /// legacy behaviour exactly.
     pub anchor: KeyframeAnchor,
     /// [`KeyframeAnchor::ColourProposal`]: the final pose may sit this far (degrees, pivot
-    /// distance) from the colour proposal for the frame to become a keyframe.
+    /// distance) from the colour proposal for the frame to become a keyframe. 0.75 deg keeps
+    /// the proposal gate no looser in rotation than the legacy world-origin gate it replaces
+    /// (4 mm at the live ~300 mm origin distance is ~0.76 deg of turn) — review finding F5.
     pub anchor_agree_deg: f32,
     /// ... and this far (mm, pivot distance).
     pub anchor_agree_mm: f32,
@@ -80,21 +82,42 @@ pub struct ColorTrackerConfig {
     pub forced_keyframe_min_step: Option<(f32, f32)>,
     /// A feature whose 3x3 depth neighbourhood spans more than this (mm) gets no 3D point: at
     /// the object's silhouette the desk would otherwise take the object's depth through the
-    /// foreground-wins z-buffer. `None` off (the default).
+    /// foreground-wins z-buffer. `None` off (the default). Only applied when the feature would
+    /// stay 2D-only anyway (no `require_depth`): under `require_depth` a point-less feature is
+    /// dropped outright, and dropping silhouette features there cost cropped passes most of
+    /// their colour (review finding F4) — a cropped pass already depth-masks to the capture
+    /// volume, so the desk cannot take the object's depth there.
     pub edge_reject_mm: Option<f32>,
 }
 
 impl ColorTrackerConfig {
-    /// The colour-geometry stage S1 settings: keyframes anchored at the colour proposal with
-    /// spaced forced keyframes, and silhouette depth-edge rejection. The depth range and
-    /// feature settings stay the caller's.
+    /// The colour-geometry stage S1 anchor switch: keyframes anchored at the colour proposal
+    /// with spaced forced keyframes. Matching widens to the 5 newest keyframes because spaced
+    /// keyframes are further apart in pose than the legacy every-frame ones (review findings
+    /// F4/F6: matching only 3 of them starved the map — colour estimates fell on the spaced
+    /// scenes). The restart streak stays at the legacy 5: measured on SC2, lengthening it to
+    /// 15 made things worse (turn ratio 0.520 -> 0.392, fused_wrong 40 -> 48) because the
+    /// stale map is kept longer during failure bursts than the restart costs (report Review
+    /// section, finding F6).
+    pub fn apply_anchor(&mut self) {
+        self.anchor = KeyframeAnchor::ColourProposal;
+        self.forced_keyframe_min_step = Some((1.0, 3.0));
+        self.match_keyframes = 5;
+    }
+
+    /// The colour-geometry stage S1 edge switch: silhouette depth-edge rejection (only without
+    /// `require_depth`, see [`ColorTrackerConfig::edge_reject_mm`]).
+    pub fn apply_edge(&mut self) {
+        self.edge_reject_mm = Some(8.0);
+    }
+
+    /// The colour-geometry stage S1 settings: both switches on. The depth range and feature
+    /// settings stay the caller's.
     pub fn colour_geometry() -> Self {
-        Self {
-            anchor: KeyframeAnchor::ColourProposal,
-            forced_keyframe_min_step: Some((1.0, 3.0)),
-            edge_reject_mm: Some(8.0),
-            ..Self::default()
-        }
+        let mut c = Self::default();
+        c.apply_anchor();
+        c.apply_edge();
+        c
     }
 }
 
@@ -118,8 +141,8 @@ impl Default for ColorTrackerConfig {
             keyframe_min_inliers: 80,
             restart_after_failures: 5,
             anchor: KeyframeAnchor::FinalPose,
-            anchor_agree_deg: 1.5,
-            anchor_agree_mm: 5.0,
+            anchor_agree_deg: 0.75,
+            anchor_agree_mm: 3.0,
             anchor_min_inliers: 25,
             anchor_max_rms_px: 2.5,
             forced_keyframe_min_step: None,
@@ -324,8 +347,10 @@ impl ColorTracker {
                 // feature on a depth discontinuity (its 3x3 neighbourhood spans more than that)
                 // gets no 3D point: at the object's silhouette the desk would otherwise take the
                 // object's depth through the foreground-wins z-buffer. Dropped with
-                // `require_depth`, 2D-only otherwise.
-                let edge_mm = self.config.edge_reject_mm;
+                // `require_depth`, 2D-only otherwise — so the rejection is applied only without
+                // `require_depth` (review finding F4: under `require_depth` it dropped silhouette
+                // features outright and cost cropped passes most of their colour estimates).
+                let edge_mm = if cropped { None } else { self.config.edge_reject_mm };
                 features.iter().zip(&pixels).map(|(f, px)| {
                     reg.depth_at(f.pos).and_then(|z| {
                         if edge_mm.is_some_and(|mm| reg.depth_range_at(f.pos).is_some_and(|(lo, hi)| hi - lo > mm)) {
@@ -559,7 +584,7 @@ impl ColorTracker {
             self.last_accept = event(AcceptKind::RefusedDeviation);
             return;
         }
-        let pivot = Self::pending_pivot(&obs).unwrap_or(Vec3::ZERO);
+        let pivot = ColorTracker::pending_pivot(&obs).unwrap_or(Vec3::ZERO);
         // The new-ground test compares the proposal against the keyframes' stored poses.
         let far_from_all = self.keyframes.iter().all(|k| {
             (k.pose.translation - q.translation).length() > self.config.keyframe_translation_mm
@@ -930,7 +955,7 @@ mod tests {
             };
             // Frame 4: a final pose 2 deg off the proposal must be refused. Frame 5: 0.3 deg off
             // must not be (the proposal has stepped >= 1 deg from the newest keyframe).
-            let off_deg = if k == 4 { 2.0 } else { 0.0 };
+            let off_deg = if k == 4 { 2.0 } else if k == 5 { 0.3 } else { 0.0 };
             let off = Transform::from_rotation_translation(Quat::from_rotation_y(f32::to_radians(off_deg)), Vec3::ZERO);
             final_pose = compose(&p, &off);
             tracker.accept(&final_pose);
@@ -939,6 +964,7 @@ mod tests {
                 assert_eq!(tracker.keyframe_count(), added, "a refused frame adds no keyframe");
             }
             if k == 5 {
+                assert!((tracker.last_accept.dev_deg - 0.3).abs() < 0.05, "frame 5 sits 0.3 deg off the proposal (dev {:.3})", tracker.last_accept.dev_deg);
                 assert_eq!(tracker.last_accept.kind, AcceptKind::Forced, "0.3 deg off the proposal still earns its forced keyframe");
                 assert_eq!(tracker.keyframe_count(), added + 1);
             }
@@ -946,6 +972,77 @@ mod tests {
         }
         // And a 0.3 deg offset alone never trips the gate: frame 2/3 accepts sit 0 deg off.
         assert!(added >= 2, "the rolling scene must add keyframes ({added})");
+    }
+
+    /// Review finding F5: the proposal itself is never scored against geometry — only its
+    /// distance to the final pose gates it — so a deliberately biased proposal just inside the
+    /// gate would enter the map anchored at the bias. The gate must refuse a proposal biased
+    /// beyond it (1.0 deg: inside the old 1.5 deg gate, outside the tightened 0.75 deg one) and
+    /// admit one inside it (0.5 deg), anchoring the keyframe at the proposal.
+    #[test]
+    fn a_biased_proposal_beyond_the_gate_never_enters_the_map() {
+        let cam = camera();
+        let texture = crate::features::blob_texture(900, 700, 3);
+        let mut config = ColorTrackerConfig::colour_geometry();
+        config.features.max_features = 60;
+        let mut tracker = ColorTracker::new(config);
+        let mut final_pose = Transform::default();
+        // Frames 1-3 roll 0.6 deg per frame and build the map (geometry start at 0 deg, a forced
+        // keyframe at 1.2 deg), as in the gate test above.
+        for k in 1..=3u64 {
+            let truth = Transform::from_rotation_translation(Quat::from_rotation_y(((k - 1) as f32 * 0.6).to_radians()), Vec3::ZERO);
+            let (c, d) = render_plane(&truth, &texture, &cam);
+            match tracker.estimate(&c, Some(&d), &final_pose) {
+                Some(p) => final_pose = p,
+                None => {}
+            }
+            tracker.accept(&final_pose);
+        }
+        assert_eq!(tracker.keyframe_count(), 2, "keyframes at 0 and 1.2 deg");
+        let before = tracker.keyframe_count();
+
+        // Frame 4: the estimate is real, but the proposal is biased +1.0 deg about the world
+        // image of the observation's pivot (so the pivot-distance deviation is exactly the
+        // bias); the final pose is the unbiased proposal (geometry agrees with colour).
+        let truth = Transform::from_rotation_translation(Quat::from_rotation_y(1.8f32.to_radians()), Vec3::ZERO);
+        let (c, d) = render_plane(&truth, &texture, &cam);
+        let p4 = tracker.estimate(&c, Some(&d), &final_pose).expect("tracks");
+        let pivot = ColorTracker::pending_pivot(tracker.pending.as_ref().expect("pending observation")).expect("features with depth");
+        let bias = |pose: &Transform, deg: f32| {
+            let dq = Quat::from_rotation_y(deg.to_radians());
+            let w = pose.transform_point3(pivot);
+            Transform::from_rotation_translation((dq * pose.rotation).normalize(), dq * (pose.translation - w) + w)
+        };
+        let biased = bias(&p4, 1.0);
+        let (dev_deg, dev_mm) = scancraft_slam::pivot_diff(&p4, &biased, pivot);
+        assert!((dev_deg - 1.0).abs() < 0.01 && dev_mm < 0.01, "the bias must read as 1.0 deg / 0 mm at the pivot ({dev_deg:.3} / {dev_mm:.3})");
+        tracker.proposal = Some(biased);
+        tracker.accept(&p4);
+        assert_eq!(tracker.last_accept.kind, AcceptKind::RefusedDeviation, "a proposal 1.0 deg off the final pose is beyond the 0.75 deg gate");
+        assert_eq!(tracker.keyframe_count(), before, "a refused proposal adds no keyframe");
+        assert!(
+            tracker.keyframes.back().is_some_and(|k| k.pose.rotation.angle_between(biased.rotation).to_degrees() > 0.5),
+            "the map must not hold the biased pose"
+        );
+
+        // Frame 5: a proposal biased +0.5 deg (inside the gate) is accepted and the keyframe is
+        // anchored at the proposal, not at the final pose.
+        let truth = Transform::from_rotation_translation(Quat::from_rotation_y(2.4f32.to_radians()), Vec3::ZERO);
+        let (c, d) = render_plane(&truth, &texture, &cam);
+        let p5 = tracker.estimate(&c, Some(&d), &p4).expect("tracks");
+        let pivot5 = ColorTracker::pending_pivot(tracker.pending.as_ref().expect("pending observation")).expect("features with depth");
+        let biased5 = {
+            let dq = Quat::from_rotation_y(0.5f32.to_radians());
+            let w = p5.transform_point3(pivot5);
+            Transform::from_rotation_translation((dq * p5.rotation).normalize(), dq * (p5.translation - w) + w)
+        };
+        tracker.proposal = Some(biased5);
+        tracker.accept(&p5);
+        assert_eq!(tracker.last_accept.kind, AcceptKind::Forced, "a proposal 0.5 deg off the final pose is inside the gate");
+        assert_eq!(tracker.keyframe_count(), before + 1);
+        let stored = tracker.keyframes.back().expect("the new keyframe").pose;
+        assert!(stored.rotation.angle_between(biased5.rotation).to_degrees() < 0.01, "the keyframe is anchored at the proposal");
+        assert!(stored.rotation.angle_between(p5.rotation).to_degrees() > 0.4, "and not at the final pose");
     }
 
     /// S1's spaced forced keyframes: below the inlier floor a proposal 0.3 deg from the newest
