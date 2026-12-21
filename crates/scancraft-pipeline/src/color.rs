@@ -31,6 +31,27 @@ pub struct ColourEstimatorStats {
     pub max_inliers: usize,
 }
 
+/// What the colour estimator did with one frame, for the replay's colour_diag.csv and tests
+/// (stage S0 of the colour-geometry plan): the proposal it made, whether it was handed over or
+/// withheld, its support, and what [`scancraft_color::ColorTracker::accept`] did with the final
+/// pose. `accept` is the frame's own accept event when [`PoseEstimator::observe`] ran
+/// `accept`; it stays `NoPending` (with NaN deviations) for a frame whose pending observation
+/// was dropped instead (rejected, withheld, lost).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ColourFrameRecord {
+    /// The colour proposal (world <- sensor), `None` when the estimate found no pose.
+    pub pose: Option<Transform>,
+    /// Handed over as `Fixed` / `Prior`; `None` when withheld or without a pose.
+    pub kind: Option<HintKind>,
+    /// The turntable gate withheld the pose from the tracker.
+    pub withheld: bool,
+    pub inliers: u32,
+    pub depth_inliers: u32,
+    pub rms_px: f32,
+    /// What accept() did with the final pose of this frame.
+    pub accept: scancraft_color::AcceptEvent,
+}
+
 /// Turntable gate for a weak colour pose: how far it may sit from the tracker's predicted
 /// pose (the constant-velocity guess registration starts from). A weak pose inside this
 /// neighbourhood may nudge ICP (handed over as a prior); one outside it is withheld, so a
@@ -86,6 +107,8 @@ pub struct ColorPoseEstimator {
     /// or [`restart`](PoseEstimator::restart) until the tracker accepts a step
     /// (`observe` with Tracking/Slow) — not whenever the prediction happens to be still.
     first_step: bool,
+    /// What the last estimate did with its frame (S0 diagnostics, [`PoseEstimator::colour_record`]).
+    last_record: Option<ColourFrameRecord>,
 }
 
 impl ColorPoseEstimator {
@@ -98,6 +121,7 @@ impl ColorPoseEstimator {
             volume: None,
             stats: ColourEstimatorStats::default(),
             first_step: true,
+            last_record: None,
         }
     }
 }
@@ -116,6 +140,7 @@ impl PoseEstimator for ColorPoseEstimator {
     }
 
     fn estimate(&mut self, frame: &SensorFrame, geometry: &FrameGeometry, last_pose: &Transform) -> Option<PoseHint> {
+        self.last_record = None;
         let color = frame.color.as_ref()?;
         let depth = geometry.depth.as_ref().or(frame.depth.as_ref());
         // Turntable: cut the depth to the capture volume at the predicted pose, so features
@@ -131,9 +156,20 @@ impl PoseEstimator for ColorPoseEstimator {
             }
             (d, _) => d,
         };
-        let pose = self.tracker.estimate_masked(color, depth, last_pose, self.volume.is_some())?;
+        let pose = self.tracker.estimate_masked(color, depth, last_pose, self.volume.is_some());
         let s = self.tracker.last_stats;
         log::trace!("colour tracking: {s:?}");
+        // S0 diagnostics: the frame's record starts here; observe() fills in the accept event.
+        self.last_record = Some(ColourFrameRecord {
+            pose,
+            kind: None,
+            withheld: false,
+            inliers: s.inliers as u32,
+            depth_inliers: s.depth_inliers as u32,
+            rms_px: s.rms_px,
+            accept: scancraft_color::AcceptEvent::default(),
+        });
+        let pose = pose?;
         self.stats.estimates += 1;
         self.stats.last_inliers = s.inliers;
         self.stats.max_inliers = self.stats.max_inliers.max(s.inliers);
@@ -159,6 +195,9 @@ impl PoseEstimator for ColorPoseEstimator {
                 };
             if !fixed_ok && !turntable_colour_gate(&pose, predicted, last_pose, region, self.first_step) {
                 self.stats.withheld += 1;
+                if let Some(r) = self.last_record.as_mut() {
+                    r.withheld = true;
+                }
                 self.tracker.reject();
                 return None;
             }
@@ -168,6 +207,9 @@ impl PoseEstimator for ColorPoseEstimator {
         } else {
             self.stats.handed_fixed += 1;
         }
+        if let Some(r) = self.last_record.as_mut() {
+            r.kind = Some(kind);
+        }
         Some(PoseHint { pose, kind })
     }
 
@@ -175,9 +217,16 @@ impl PoseEstimator for ColorPoseEstimator {
         Some(self.stats)
     }
 
+    fn colour_record(&self) -> Option<ColourFrameRecord> {
+        self.last_record
+    }
+
     fn observe(&mut self, _frame: &SensorFrame, status: &TrackingStatus) {
         if matches!(status.state, TrackingState::Tracking | TrackingState::Slow) {
             self.tracker.accept(&status.current_pose);
+            if let Some(r) = self.last_record.as_mut() {
+                r.accept = self.tracker.last_accept;
+            }
             // The first accepted step spends the first-step allowance (see the field).
             self.first_step = false;
         } else {

@@ -441,6 +441,12 @@ pub trait PoseEstimator: Send {
     fn colour_stats(&self) -> Option<color::ColourEstimatorStats> {
         None
     }
+    /// What the colour estimator did with the last frame (proposal, withheld, support, the
+    /// accept event), for the replay's colour_diag.csv and tests (S0 diagnostics). `None`
+    /// for other estimators and for frames without a colour image.
+    fn colour_record(&self) -> Option<color::ColourFrameRecord> {
+        None
+    }
     /// Turntable capture: sensor_then <- sensor_now measured by markers on the static table
     /// (`None` if this estimator does not see them).
     fn scene_motion(&self) -> Option<Transform> {

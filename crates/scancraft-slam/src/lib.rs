@@ -101,6 +101,51 @@ pub enum HintKind {
     Fixed,
 }
 
+/// The gate values of one scored fit, for diagnostics ([`Tracker::last_fit`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FitScore {
+    pub inliers: u32,
+    /// The support floor the fit was judged against (`registration_limit`).
+    pub limit: u32,
+    pub ratio: f32,
+    pub rmse_mm: f32,
+    pub conflict: f32,
+    /// Whether it passed the geometry gates (support, ratio, RMSE, conflict).
+    pub passed: bool,
+}
+
+/// Diagnostics of the fit the last registered frame was accepted from (or refused with):
+/// which start won, the 0-iteration fit scored at a strong colour pose, and how far the
+/// accepted pose sits from the colour hint (pivot distance, [`pivot_diff`]). All `None`/
+/// default when the frame gave no fit. Instrumentation only (stage S0 of the colour-geometry
+/// plan, `docs/reports/2026-12-21-colour-geometry-s1.md`); it changes no decision.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FitDiag {
+    /// Label of the start the accepted fit came from: "fixed", "hint", "imu", "velocity",
+    /// "current", "colour", "keyframe", "keyframe+imu", "fixed_pose" ([`Tracker::apply_fixed_pose`]
+    /// path) or "start_world".
+    pub start: Option<&'static str>,
+    /// Gate values of the 0-iteration fit scored at a strong colour pose, when one was scored.
+    pub fixed_fit: Option<FitScore>,
+    /// Pivot distance between the accepted pose and the colour hint pose, when a colour hint
+    /// existed for the frame.
+    pub colour_diff_deg: Option<f32>,
+    pub colour_diff_mm: Option<f32>,
+}
+
+/// The difference of two poses about a sensor-frame pivot `p_s`, not about the world origin:
+/// the rotation angle of `a * b^-1` in degrees, and the distance between where `a` and `b`
+/// place `p_s` in mm. A world-origin translation turns a spin of theta into about
+/// `origin distance * theta`, which is why every world-origin gate is about 5x tighter about
+/// the turn axis than its constant suggests. Stage S0 of the colour-geometry plan.
+pub fn pivot_diff(a: &Transform, b: &Transform, p_s: Vec3) -> (f32, f32) {
+    let q = (a.rotation * b.rotation.inverse()).normalize();
+    // 2*atan2(|xyz|, |w|): unlike acos(w) this resolves small angles in f32.
+    let deg = 2.0 * Vec3::new(q.x, q.y, q.z).length().atan2(q.w.abs()).to_degrees();
+    let mm = a.transform_point3(p_s).distance(b.transform_point3(p_s));
+    (deg, mm)
+}
+
 /// An accepted frame kept with its pose, so the model can be rebuilt without frames the user
 /// discards. Points are stored in the sensor frame, thinned to the fusion pitch.
 #[derive(Debug, Clone)]
@@ -700,6 +745,9 @@ pub struct Tracker {
     /// While locating: the first fixed pose, which the next one must agree with before it ends
     /// locating (there is no earlier pose to judge a first one against).
     locate_fixed: Option<(u64, Transform)>,
+    /// Diagnostics of the fit the last registered frame was accepted from (stage S0
+    /// instrumentation; reset per frame, never read by the tracking decisions).
+    last_fit: FitDiag,
 }
 
 impl Default for Tracker {
@@ -760,6 +808,7 @@ impl Tracker {
             limit_was_expired: false,
             refused_fixed_jump: None,
             locate_fixed: None,
+            last_fit: FitDiag::default(),
         }
     }
 
@@ -926,8 +975,14 @@ impl Tracker {
         last.rotation.angle_between(pose.rotation).to_degrees() > allowed
     }
 
+    /// Diagnostics of the fit the last registered frame was accepted from ([`FitDiag`]).
+    pub fn last_fit(&self) -> FitDiag {
+        self.last_fit
+    }
+
     /// Device time and pose source of the frame about to be registered.
     pub fn set_frame_context(&mut self, frame_index: u64, device_ms: u64, colour_pose: bool) {
+        self.last_fit = FitDiag::default();
         // A device clock that went back (a new session, a reconnect) makes the last accepted pose
         // and the lost-since time meaningless.
         if self.last_accepted.is_some_and(|(ms, _)| device_ms < ms) {
@@ -1534,6 +1589,7 @@ impl Tracker {
 
     fn register(&mut self, frame: &PointCloud, depth: Option<(&DepthMap, PinholeIntrinsics)>) -> TrackingStatus {
         self.recovery_log = None;
+        self.last_fit = FitDiag::default();
         let _reg = scancraft_core::prof::span("slam.register");
         self.registration_limit = 0;
         self.limit_was_expired = self.relative_limit_expired();
@@ -1729,6 +1785,18 @@ impl Tracker {
                 && r.rmse_mm <= self.config.max_rmse_mm
                 && c <= conflict
                 && self.imu_consistent(&r.pose);
+            if start == "fixed" {
+                // Diagnostics (S0): the gate values of the 0-iteration fit scored at the
+                // strong colour pose.
+                self.last_fit.fixed_fit = Some(FitScore {
+                    inliers: r.inliers as u32,
+                    limit: self.registration_limit as u32,
+                    ratio: r.inlier_ratio,
+                    rmse_mm: r.rmse_mm,
+                    conflict: c,
+                    passed: geo_ok,
+                });
+            }
             if geo_ok && motion_ok {
                 if (colour_start || confirming_colour) && confirming {
                     colour_candidates.push((r, c, false, start));
@@ -1928,6 +1996,18 @@ impl Tracker {
             log::info!("recovery refused time={:?}: turns faster than the turntable", self.frame_time_ms);
             return self.reject_registration(result.inliers, result.rmse_mm, conflict);
         }
+        // Diagnostics (S0): which start won, and how far the accepted pose sits from the
+        // colour hint about the registration sample's centroid (the pivot), not the world
+        // origin. Read by tests and the replay's colour_diag.csv only.
+        self.last_fit.start = Some(start);
+        if self.colour_pose {
+            if let Some(hint) = self.hint {
+                let pivot = source.iter().map(|(p, _)| *p).sum::<Vec3>() / source.len().max(1) as f32;
+                let (deg, mm) = pivot_diff(&result.pose, &hint.pose, pivot);
+                self.last_fit.colour_diff_deg = Some(deg);
+                self.last_fit.colour_diff_mm = Some(mm);
+            }
+        }
         if relocalized || confirming || self.lost_frames != 0 {
             let path = if relocalized { "relocation" } else if confirming { "confirmation" } else { "direct" };
             let step = match self.last_accepted.zip(self.frame_time_ms) {
@@ -1998,6 +2078,7 @@ impl Tracker {
 
     /// The first frame defines the world (at the hint's pose, if any) and becomes keyframe 0.
     fn start_world(&mut self, oriented: &[(Vec3, Vec3)], source: &[(Vec3, Vec3)], depth: Option<(&DepthMap, PinholeIntrinsics)>) -> TrackingStatus {
+        self.last_fit.start = Some("start_world");
         if let Some((d, k)) = depth {
             // Pixel footprint at the typical depth of the first frame.
             let mut sample: Vec<u16> = d.data.iter().step_by(97).copied().filter(|&r| r != 0).collect();
@@ -2026,6 +2107,7 @@ impl Tracker {
     /// has moved.
     fn apply_fixed_pose(&mut self, oriented: &[(Vec3, Vec3)], source: &[(Vec3, Vec3)], depth: Option<(&DepthMap, PinholeIntrinsics)>, keep: bool) -> TrackingStatus {
         let Some(PoseHint { pose, .. }) = self.hint else { return self.status(0, 0.0, 0.0, None, false) };
+        self.last_fit.start = Some("fixed_pose");
         let _s = scancraft_core::prof::span("slam.apply_fixed_pose");
         if !self.recovery_only && self.quick_jump(&pose) {
             // Markers that agree with each other beat the last pose: a fast move, or an accepted
@@ -4472,6 +4554,28 @@ mod tests {
         assert_eq!(status.state, TrackingState::Tracking, "tracked from the velocity / last pose: {status:?}");
         assert!(!status.relocalized);
         assert!((status.current_pose.translation - truth.translation).length() < 1.0, "{status:?}");
+    }
+
+    /// S0 instrumentation: `last_fit` names the start the accepted frame came from, and
+    /// measures the accepted pose against the colour hint about the pivot.
+    #[test]
+    fn last_fit_names_the_start_an_accepted_frame_came_from() {
+        let scene = scene_wide();
+        let mut tracker = Tracker::new();
+        context(&mut tracker, 0, true);
+        let first = tracker.register_with(&observe(&scene, &at_x(0.0), 1), None, Some(PoseHint { pose: at_x(0.0), kind: HintKind::Prior }));
+        assert_eq!(first.state, TrackingState::Tracking, "{first:?}");
+        assert_eq!(tracker.last_fit().start, Some("start_world"));
+        for k in 1..10u64 {
+            context(&mut tracker, k, true);
+            let x = k as f32 * 4.0;
+            let status = tracker.register_with(&observe(&scene, &at_x(x), k as u32 + 1), None, Some(PoseHint { pose: at_x(x), kind: HintKind::Prior }));
+            assert_eq!(status.state, TrackingState::Tracking, "frame {k}: {status:?}");
+            assert_eq!(tracker.last_fit().start, Some("hint"), "frame {k} accepted from the prior hint");
+            let diag = tracker.last_fit();
+            assert!(diag.colour_diff_deg.is_some() && diag.colour_diff_mm.is_some(), "frame {k}: {diag:?}");
+            assert!(diag.colour_diff_deg.unwrap() < 1.0, "frame {k}: {diag:?}");
+        }
     }
 
     #[test]

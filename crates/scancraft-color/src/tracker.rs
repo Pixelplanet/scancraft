@@ -3,9 +3,11 @@
 //! Per frame: ORB-style features on the half-resolution grey colour image, each given a 3D point
 //! from the depth map registered into the colour image. Features are matched against a few
 //! recent tracking keyframes whose features carry world points. A RANSAC over 3D-3D
-//! correspondences (Kabsch) gives a first pose; Gauss-Newton on the reprojection error of all
-//! inlier world points (PnP, including those without current depth) refines it. The result is a
-//! prior for the geometric tracker, which refines it with ICP and validates it as usual.
+//! correspondences (exact triad poses, no Kabsch refit) gives a first pose; Gauss-Newton on the
+//! reprojection error of all inlier world points (PnP, including those without current depth)
+//! refines it. With `require_depth` set (a cropped capture volume) matches whose feature has no
+//! current 3D point are dropped before solving. The result is a prior for the geometric tracker,
+//! which refines it with ICP and validates it as usual.
 //!
 //! Works where geometry alone is ambiguous (planes, revolving bodies) as long as the surface is
 //! textured; fails on uniform colour, where geometric tracking still applies.
@@ -84,6 +86,74 @@ pub struct ColorTrackStats {
     pub keyframes: usize,
 }
 
+/// Counters of what [`ColorTracker::accept`] did with the frames it was told the final pose
+/// of, and how many matches came from static (desk) structure. Diagnostics for the
+/// colour-geometry plan (stage S0, `docs/reports/2026-12-21-colour-geometry-s1.md`); read by
+/// tests and the replay's colour_diag.csv only, never by the tracking decisions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ColorTrackCounters {
+    /// Estimates produced ([`ColorTracker::estimate_masked`] calls that ran a solve).
+    pub estimates: u64,
+    /// Keyframes added (every push, including forced ones).
+    pub added: u64,
+    /// Refused: the final pose deviated from the colour proposal.
+    pub refused_deviation: u64,
+    /// Refused: the frame saw no new ground and had enough inliers.
+    pub refused_close: u64,
+    /// Refused: too few features with a 3D point to make a keyframe.
+    pub refused_weak: u64,
+    /// Refused: a geometry-only pose that may not anchor the colour map.
+    pub refused_unanchored: u64,
+    /// Keyframes added only because the inlier count was below `keyframe_min_inliers` (the
+    /// "every frame is a keyframe" rule that turns colour into frame-to-frame odometry).
+    pub forced_low_inliers: u64,
+    /// Times the keyframes were cleared and restarted from a geometry pose.
+    pub restarts: u64,
+    /// Inlier correspondences whose pixel sits within 1.5 px of where the matched world point
+    /// appeared in its keyframe, while the keyframe's pose differs from the solved pose by at
+    /// least 1 deg: features that did not move in the image although the pose did — static
+    /// (desk) structure feeding colour.
+    pub static_consistent_matches: u64,
+}
+
+/// What [`ColorTracker::accept`] did with the last frame it was given the final pose of.
+/// The default is `NoPending` with NaN deviations: no accept event for the frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AcceptEvent {
+    pub kind: AcceptKind,
+    /// Pivot distance between the final pose and the colour proposal (NaN when there was no
+    /// proposal or no pending observation): the slide a keyframe anchored at the final pose
+    /// bakes into the landmarks.
+    pub dev_deg: f32,
+    pub dev_mm: f32,
+}
+
+impl Default for AcceptEvent {
+    fn default() -> Self {
+        Self { kind: AcceptKind::NoPending, dev_deg: f32::NAN, dev_mm: f32::NAN }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceptKind {
+    /// No frame was pending.
+    NoPending,
+    /// A keyframe was added at the final pose.
+    Added,
+    /// The final pose deviated from the colour proposal; nothing was stored.
+    RefusedDeviation,
+    /// The frame saw no new ground; nothing was stored.
+    RefusedClose,
+    /// Too few features with a 3D point; nothing was stored.
+    RefusedWeak,
+    /// A geometry-only pose may not anchor the map (only start or restart it).
+    RefusedUnanchored,
+    /// A keyframe was added only because the inlier count was below `keyframe_min_inliers`.
+    Forced,
+    /// The map was restarted from a geometry pose (and a keyframe added).
+    Restart,
+}
+
 /// Features of one frame with their scanner-frame points (where depth exists).
 #[derive(Debug, Clone)]
 struct Observation {
@@ -109,6 +179,10 @@ pub struct ColorTracker {
     /// Consecutive frames without a colour pose.
     failures: usize,
     pub last_stats: ColorTrackStats,
+    /// What accept() did with every frame so far (S0 diagnostics).
+    counters: ColorTrackCounters,
+    /// What accept() did with the last frame it was given the final pose of (S0 diagnostics).
+    pub last_accept: AcceptEvent,
 }
 
 impl Default for ColorTracker {
@@ -124,6 +198,8 @@ struct Corr {
     norm: Vec2,
     sensor: Option<Vec3>,
     world: Vec3,
+    /// Index of the keyframe the world point came from (for [`ColorTrackCounters::static_consistent_matches`]).
+    kf: usize,
 }
 
 // Require angular support in two directions. A single line of print can
@@ -148,7 +224,21 @@ fn spatial_support(points: &[Vec2]) -> bool {
 
 impl ColorTracker {
     pub fn new(config: ColorTrackerConfig) -> Self {
-        Self { config, keyframes: VecDeque::new(), pending: None, proposal: None, failures: 0, last_stats: ColorTrackStats::default() }
+        Self {
+            config,
+            keyframes: VecDeque::new(),
+            pending: None,
+            proposal: None,
+            failures: 0,
+            last_stats: ColorTrackStats::default(),
+            counters: ColorTrackCounters::default(),
+            last_accept: AcceptEvent { kind: AcceptKind::NoPending, dev_deg: f32::NAN, dev_mm: f32::NAN },
+        }
+    }
+
+    /// Counters of what [`accept`](Self::accept) did with the frames so far (S0 diagnostics).
+    pub fn counters(&self) -> ColorTrackCounters {
+        self.counters
     }
 
     pub fn keyframe_count(&self) -> usize {
@@ -207,24 +297,27 @@ impl ColorTracker {
 
         // A feature matched to the same landmark in three views still gives one
         // observation. Prefer the lowest descriptor distance, newest view on ties.
-        let mut best: Vec<Option<(u32, Vec3)>> = vec![None; obs.features.len()];
-        for kf in self.keyframes.iter().rev().take(self.config.match_keyframes) {
+        let mut best: Vec<Option<(u32, Vec3, usize)>> = vec![None; obs.features.len()];
+        let first_kf = self.keyframes.len().saturating_sub(self.config.match_keyframes);
+        for ki in (first_kf..self.keyframes.len()).rev() {
+            let kf = &self.keyframes[ki];
             for (qi, ti, d) in match_features(&obs.features, &kf.features, self.config.max_hamming, self.config.ratio, |_, _| true) {
-                if (!require_depth || obs.points[qi].is_some()) && best[qi].is_none_or(|(old, _)| d < old) {
-                    best[qi] = Some((d, kf.world[ti]));
+                if (!require_depth || obs.points[qi].is_some()) && best[qi].is_none_or(|(old, _, _)| d < old) {
+                    best[qi] = Some((d, kf.world[ti], ki));
                 }
             }
         }
         let k = camera.intrinsics;
         let mut corrs = Vec::new();
         for (qi, hit) in best.into_iter().enumerate() {
-            let Some((_, world)) = hit else { continue };
+            let Some((_, world, ki)) = hit else { continue };
             let px = obs.pixels[qi];
             let (x, y) = camera.undistort((px.x - k.cx) / k.fx, (px.y - k.cy) / k.fy);
-            corrs.push(Corr { norm: Vec2::new(x, y), sensor: obs.points[qi], world });
+            corrs.push(Corr { norm: Vec2::new(x, y), sensor: obs.points[qi], world, kf: ki });
         }
         stats.matches = corrs.len();
         self.pending = Some(obs);
+        self.counters.estimates += 1;
 
         let pose = self.solve(&corrs, &camera, predicted, &mut stats);
         self.last_stats = stats;
@@ -233,7 +326,7 @@ impl ColorTracker {
         pose
     }
 
-    fn solve(&self, corrs: &[Corr], camera: &ColorCamera, predicted: &Transform, stats: &mut ColorTrackStats) -> Option<Transform> {
+    fn solve(&mut self, corrs: &[Corr], camera: &ColorCamera, predicted: &Transform, stats: &mut ColorTrackStats) -> Option<Transform> {
         if corrs.len() < self.config.min_inliers {
             return None;
         }
@@ -258,6 +351,20 @@ impl ColorTracker {
                 if c.sensor.is_some_and(|s| (pose.rotation * s + pose.translation).distance(c.world) <= self.config.inlier_mm) {
                     stats.depth_inliers += 1;
                 }
+                // S0 diagnostics: a feature that sits within 1.5 px of where its matched world
+                // point appeared in the keyframe, while the keyframe's pose differs from the
+                // solved pose by >= 1 deg, did not move in the image although the pose did —
+                // static (desk) structure feeding colour.
+                let static_consistent = self.keyframes.get(c.kf).is_some_and(|kf| {
+                    kf.pose.rotation.angle_between(pose.rotation).to_degrees() >= 1.0 && {
+                        let at_kf = kf.pose.rotation.inverse() * (c.world - kf.pose.translation);
+                        let p = camera.sensor_to_color(at_kf);
+                        p.z > 1.0 && (Vec2::new(p.x / p.z, p.y / p.z) - c.norm).length() * camera.intrinsics.fx <= 1.5
+                    }
+                });
+                if static_consistent {
+                    self.counters.static_consistent_matches += 1;
+                }
                 locations.push(c.norm);
                 sum_sq += r.length_squared();
             }
@@ -270,14 +377,41 @@ impl ColorTracker {
         ok.then_some(pose)
     }
 
+    /// The pivot of the pending observation: the mean of its feature sensor points that have
+    /// depth (S0/S1 pose comparisons measure about this point, not the world origin).
+    fn pending_pivot(obs: &Observation) -> Option<Vec3> {
+        let mut sum = Vec3::ZERO;
+        let mut n = 0usize;
+        for p in obs.points.iter().flatten() {
+            sum += *p;
+            n += 1;
+        }
+        (n > 0).then(|| sum / n as f32)
+    }
+
     /// Tells the tracker the pose finally accepted for the last estimated frame (after ICP).
     /// The frame becomes a tracking keyframe if it sees new ground.
     pub fn accept(&mut self, pose: &Transform) {
-        let Some(obs) = self.pending.take() else { return };
+        let Some(obs) = self.pending.take() else {
+            self.last_accept = AcceptEvent { kind: AcceptKind::NoPending, dev_deg: f32::NAN, dev_mm: f32::NAN };
+            return;
+        };
+        // S0 diagnostics: how far the final pose sits from the colour proposal, about the
+        // pending observation's pivot (NaN without a proposal).
+        let dev = match (self.proposal, Self::pending_pivot(&obs)) {
+            (Some(q), Some(p)) => {
+                let (deg, mm) = scancraft_slam::pivot_diff(pose, &q, p);
+                (deg, mm)
+            }
+            _ => (f32::NAN, f32::NAN),
+        };
+        let event = |kind: AcceptKind| AcceptEvent { kind, dev_deg: dev.0, dev_mm: dev.1 };
         if let Some(q) = self.proposal {
             if q.translation.distance(pose.translation) > self.config.inlier_mm
                 || q.rotation.angle_between(pose.rotation) > 2f32.to_radians()
             {
+                self.counters.refused_deviation += 1;
+                self.last_accept = event(AcceptKind::RefusedDeviation);
                 return;
             }
         }
@@ -286,27 +420,48 @@ impl ColorTracker {
         // Allowed only to start, or to restart after colour has failed for a while.
         let restart = self.keyframes.is_empty() || self.failures >= self.config.restart_after_failures;
         if self.proposal.is_none() && !restart {
+            self.counters.refused_unanchored += 1;
+            self.last_accept = event(AcceptKind::RefusedUnanchored);
             return;
         }
+        let mut restarted = false;
         if restart && self.proposal.is_none() {
             self.keyframes.clear();
+            self.counters.restarts += 1;
+            restarted = true;
         }
         let far_from_all = self.keyframes.iter().all(|k| {
             (k.pose.translation - pose.translation).length() > self.config.keyframe_translation_mm
                 || k.pose.rotation.angle_between(pose.rotation) > self.config.keyframe_rotation_rad
         });
         if !(self.keyframes.is_empty() || far_from_all || self.last_stats.inliers < self.config.keyframe_min_inliers) {
+            self.counters.refused_close += 1;
+            self.last_accept = event(AcceptKind::RefusedClose);
             return;
         }
         let (features, world): (Vec<Feature>, Vec<Vec3>) =
             obs.features.iter().zip(&obs.points).filter_map(|(f, p)| p.map(|p| (*f, pose.transform_point3(p)))).unzip();
         if features.len() < self.config.min_inliers {
+            self.counters.refused_weak += 1;
+            self.last_accept = event(AcceptKind::RefusedWeak);
             return;
         }
+        let forced = self.last_stats.inliers < self.config.keyframe_min_inliers && !self.keyframes.is_empty() && !far_from_all;
         self.keyframes.push_back(TrackKeyframe { pose: *pose, features, world });
         while self.keyframes.len() > self.config.max_keyframes {
             self.keyframes.pop_front();
         }
+        self.counters.added += 1;
+        if forced {
+            self.counters.forced_low_inliers += 1;
+        }
+        self.last_accept = event(if restarted {
+            AcceptKind::Restart
+        } else if forced {
+            AcceptKind::Forced
+        } else {
+            AcceptKind::Added
+        });
     }
 
     /// Drops the frame of the last estimate (it was not accepted).
