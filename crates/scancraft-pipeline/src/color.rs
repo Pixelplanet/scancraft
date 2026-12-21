@@ -231,6 +231,10 @@ impl PoseEstimator for ColorPoseEstimator {
         Some(self.tracker.config.clone())
     }
 
+    fn colour_counters(&self) -> Option<scancraft_color::ColorTrackCounters> {
+        Some(self.tracker.counters())
+    }
+
     fn observe(&mut self, _frame: &SensorFrame, status: &TrackingStatus) {
         if matches!(status.state, TrackingState::Tracking | TrackingState::Slow) {
             self.tracker.accept(&status.current_pose);

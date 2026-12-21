@@ -203,6 +203,10 @@ impl PoseEstimator for DotsPose {
         self.inner.pose.as_ref().and_then(|p| p.colour_tracker_config())
     }
 
+    fn colour_counters(&self) -> Option<scancraft_color::ColorTrackCounters> {
+        self.inner.pose.as_ref().and_then(|p| p.colour_counters())
+    }
+
     fn restart(&mut self) {
         self.inner_region = None;
         self.region_seen = false;

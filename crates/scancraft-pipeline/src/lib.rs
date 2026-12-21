@@ -453,6 +453,11 @@ pub trait PoseEstimator: Send {
     fn colour_tracker_config(&self) -> Option<scancraft_color::ColorTrackerConfig> {
         None
     }
+    /// Tests only: the colour tracker's accept counters (S0/S1 diagnostics).
+    #[doc(hidden)]
+    fn colour_counters(&self) -> Option<scancraft_color::ColorTrackCounters> {
+        None
+    }
     /// What the colour estimator did with the last frame (proposal, withheld, support, the
     /// accept event), for the replay's colour_diag.csv and tests (S0 diagnostics). `None`
     /// for other estimators and for frames without a colour image.
@@ -1509,6 +1514,18 @@ impl ColourGeometryOptions {
         }
         Ok(out)
     }
+
+    /// The options a capture record's `colour_geometry_version` stands for (S6 of the plan):
+    /// 0 — or a record without the field — is off; 1 is S1 on turntable Color passes
+    /// (`recommended()`). An unknown version is an error, not off: replaying a pass with
+    /// different rules than it ran with would silently give different poses.
+    pub fn for_capture_version(version: u8) -> Result<Self, String> {
+        match version {
+            0 => Ok(Self::off()),
+            1 => Ok(Self::recommended()),
+            v => Err(format!("unknown colour_geometry_version {v} (this build knows 0 and 1)")),
+        }
+    }
 }
 
 /// The colour-geometry options that act on a pipeline for `config`: plain Color tracking only,
@@ -1523,6 +1540,13 @@ fn colour_geometry_for(config: &ScanConfig, options: &PipelineOptions) -> Colour
         return ColourGeometryOptions::off();
     }
     cg
+}
+
+/// Whether a pass with `config` is a plain Color turntable pass: the passes the colour-geometry
+/// capture versions apply to (version 1 is scope Turntable) and the ones a capture record names
+/// with `colour_geometry_version`. Every other pass records nothing.
+pub fn is_colour_geometry_pass(config: &ScanConfig) -> bool {
+    config.tracking == TrackingMode::Color && config.turntable_mode.is_turntable()
 }
 
 /// The step of the Global Marker workflow a pass with Global Marker tracking runs
@@ -1766,6 +1790,32 @@ pub fn marker_line_pieces_recorded(settings: &serde_json::Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn colour_geometry_capture_versions_map_back_to_options() {
+        use super::{ColourGeometryOptions, ColourGeometryScope};
+        assert_eq!(ColourGeometryOptions::for_capture_version(0).unwrap(), ColourGeometryOptions::off());
+        let v1 = ColourGeometryOptions::for_capture_version(1).unwrap();
+        assert_eq!(v1, ColourGeometryOptions::recommended());
+        assert_eq!(v1.scope, ColourGeometryScope::Turntable);
+        assert!(v1.anchor_at_proposal && v1.edge_reject);
+        assert!(ColourGeometryOptions::for_capture_version(7).is_err(), "an unknown version must not replay as off");
+    }
+
+    #[test]
+    fn only_plain_color_turntable_passes_are_colour_geometry_passes() {
+        use super::is_colour_geometry_pass;
+        use scancraft_driver::{ScanConfig, TrackingMode, TurntableMode};
+        let color_tt = ScanConfig {
+            tracking: TrackingMode::Color,
+            turntable_mode: TurntableMode::TurntableContinuous,
+            ..ScanConfig::default()
+        };
+        assert!(is_colour_geometry_pass(&color_tt));
+        assert!(!is_colour_geometry_pass(&ScanConfig { tracking: TrackingMode::Feature, ..color_tt }), "a Feature pass records nothing new");
+        assert!(!is_colour_geometry_pass(&ScanConfig { tracking: TrackingMode::Marker, ..color_tt }));
+        assert!(!is_colour_geometry_pass(&ScanConfig { turntable_mode: TurntableMode::HandheldFreeform, ..color_tt }), "handheld Color is not a turntable pass");
+    }
+
     #[test]
     fn single_line_gets_the_dim_marker_settings() {
         use super::marker_config;
