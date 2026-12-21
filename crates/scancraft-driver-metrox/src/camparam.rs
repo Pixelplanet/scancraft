@@ -276,7 +276,10 @@ pub fn redact_serial(bytes: &[u8], serial: Option<&str>) -> Vec<u8> {
             for line in text.split_inclusive('\n') {
                 let body = line.strip_suffix('\n').unwrap_or(line);
                 let body = body.strip_suffix('\r').unwrap_or(body);
-                if body.trim_start().starts_with("deviceID:") {
+                // A `deviceID:` with nothing after it has its value on the next line: that form is
+                // left to the byte scan below, which blanks the value where it is.
+                let value_here = body.trim_start().strip_prefix("deviceID:").is_some_and(|v| !v.trim().is_empty());
+                if value_here {
                     // Keep the indentation and the original line ending, empty the value.
                     let indent = body.len() - body.trim_start().len();
                     redacted.push_str(&body[..indent]);
@@ -298,26 +301,33 @@ pub fn redact_serial(bytes: &[u8], serial: Option<&str>) -> Vec<u8> {
 }
 
 /// Blank every `deviceID` value in place (same length), for the forms the line-based pass in
-/// [`redact_serial`] cannot see. A key counts only at a key position - the previous non-blank
-/// byte is a line start, `{` or `,` - so a `deviceID:` inside another key's quoted value is
-/// left alone. Runs after the line pass, whose emptied `deviceID: ""` lines it leaves
-/// untouched (an empty value blanks to nothing).
+/// [`redact_serial`] cannot see: flow style (`{deviceID: X}`), quoted keys (`"deviceID": X`,
+/// `'deviceID': X`), a list item (`- deviceID: X`), old-Mac `\r` line ends and a value on the
+/// next line. A key counts only at a key position - the previous non-blank byte is a line start
+/// (`\n` or `\r`), `{`, `,` or `-` - so a `deviceID` inside another key's quoted value is left
+/// alone. Runs after the line pass, whose emptied `deviceID: ""` lines it leaves untouched (an
+/// empty value blanks to nothing).
 fn blank_device_id_values(out: &mut [u8]) {
     const KEY: &[u8] = b"deviceID";
+    let blank = |b: u8| matches!(b, b' ' | b'\t');
     let mut i = 0;
     while i + KEY.len() <= out.len() {
         if &out[i..i + KEY.len()] != KEY {
             i += 1;
             continue;
         }
-        let prev = out[..i].iter().rev().find(|&&b| b != b' ' && b != b'\t').copied();
-        if !matches!(prev, None | Some(b'\n') | Some(b'{') | Some(b',')) {
+        // A quoted key: the same quote right before and right after the name.
+        let (key_start, mut p) = match (i.checked_sub(1).map(|j| out[j]), out.get(i + KEY.len()).copied()) {
+            (Some(q @ (b'"' | b'\'')), Some(r)) if q == r => (i - 1, i + KEY.len() + 1),
+            _ => (i, i + KEY.len()),
+        };
+        let prev = out[..key_start].iter().rev().find(|&&b| !blank(b)).copied();
+        if !matches!(prev, None | Some(b'\n') | Some(b'\r') | Some(b'{') | Some(b',') | Some(b'-')) {
             i += KEY.len();
             continue;
         }
         // Skip blanks, require ':', skip blanks: the value starts here.
-        let mut p = i + KEY.len();
-        while p < out.len() && matches!(out[p], b' ' | b'\t') {
+        while p < out.len() && blank(out[p]) {
             p += 1;
         }
         if p >= out.len() || out[p] != b':' {
@@ -325,19 +335,30 @@ fn blank_device_id_values(out: &mut [u8]) {
             continue;
         }
         p += 1;
-        while p < out.len() && matches!(out[p], b' ' | b'\t') {
+        while p < out.len() && blank(out[p]) {
             p += 1;
         }
-        if p < out.len() && out[p] == b'"' {
-            // Quoted value: blank up to the closing quote (a backslash escapes the next byte),
-            // or to the line end when the quote is never closed.
+        // Nothing after the colon on this line: the value is on the next line.
+        if p < out.len() && matches!(out[p], b'\r' | b'\n') {
+            if out[p] == b'\r' && out.get(p + 1) == Some(&b'\n') {
+                p += 1;
+            }
+            p += 1;
+            while p < out.len() && blank(out[p]) {
+                p += 1;
+            }
+        }
+        if p < out.len() && matches!(out[p], b'"' | b'\'') {
+            // Quoted value: blank up to the closing quote (in double quotes a backslash escapes
+            // the next byte), or to the line end when the quote is never closed.
+            let quote = out[p];
             let start = p + 1;
             let mut q = start;
-            while q < out.len() && !matches!(out[q], b'"' | b'\n' | b'\r') {
-                q += if out[q] == b'\\' && q + 1 < out.len() { 2 } else { 1 };
+            while q < out.len() && out[q] != quote && !matches!(out[q], b'\n' | b'\r') {
+                q += if quote == b'"' && out[q] == b'\\' && q + 1 < out.len() { 2 } else { 1 };
             }
             out[start..q].fill(b'0');
-            i = q;
+            i = q.max(i + KEY.len());
         } else {
             // Bare value: blank to the end of the line or the flow entry.
             let start = p;
@@ -346,7 +367,7 @@ fn blank_device_id_values(out: &mut [u8]) {
                 q += 1;
             }
             out[start..q].fill(b'0');
-            i = q;
+            i = q.max(i + KEY.len());
         }
     }
 }

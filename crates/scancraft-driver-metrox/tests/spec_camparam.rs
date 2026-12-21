@@ -167,6 +167,26 @@ fn redaction_catches_device_id_where_the_line_pass_cannot_see_it() {
 }
 
 #[test]
+fn redaction_catches_quoted_keys_list_items_cr_line_ends_and_next_line_values() {
+    // Second review follow-up: forms the first catch-all still missed. In each the deviceID
+    // differs from the USB serial, so only the deviceID rule can blank it.
+    let contains = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+    let cases: [(&str, &[u8]); 6] = [
+        ("double-quoted key", b"%YAML:1.0\n---\n{\"deviceID\": \"QK-ID-0001\", width: 1600}\n"),
+        ("single-quoted key and value", b"%YAML:1.0\n---\n'deviceID': 'QK-ID-0001'\nwidth: 1600\n"),
+        ("list item", b"%YAML:1.0\n---\nitems:\n  - deviceID: QK-ID-0001\n  - width: 1600\n"),
+        ("old-Mac CR line ends", b"%YAML:1.0\r---\rdeviceID: \"QK-ID-0001\"\rwidth: 1600\r"),
+        ("value on the next line", b"%YAML:1.0\n---\ndeviceID:\n   \"QK-ID-0001\"\nwidth: 1600\n"),
+        ("bare value on the next line, CRLF", b"%YAML:1.0\r\n---\r\ndeviceID:\r\n  QK-ID-0001\r\nwidth: 1600\r\n"),
+    ];
+    for (name, input) in cases {
+        let out = redact_serial(input, Some("USB-SERIAL-9"));
+        assert!(!contains(&out, b"QK-ID-0001"), "{name}: the deviceID must not survive: {:?}", String::from_utf8_lossy(&out));
+        assert!(contains(&out, b"1600"), "{name}: the calibration values are untouched");
+    }
+}
+
+#[test]
 fn debug_output_never_contains_the_device_serial() {
     // Review follow-up: CamParam holds the real deviceID in memory; its Debug must not print
     // it, so a {:?} in a log or a failing assert cannot leak the serial.

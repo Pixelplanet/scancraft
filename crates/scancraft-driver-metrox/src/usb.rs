@@ -207,6 +207,12 @@ pub struct UsbLink {
     /// Set when a cancel timed out and the old stream was leaked: no new stream on this link,
     /// because the leaked transfers can still resubmit and write into their old allocation.
     unusable: bool,
+    /// The link's host clock: set once in `open` and carried from stream to stream, so
+    /// `RawFrame::host_time_ms` keeps increasing across a stop and a new start (a continued
+    /// recording never goes back in time).
+    epoch: Instant,
+    /// The last `host_time_ms` handed out by an earlier stream of this link.
+    clock_ms: u64,
 }
 
 // The raw transfer pointers are only touched by the thread that owns the link.
@@ -321,6 +327,8 @@ impl UsbLink {
             stream: std::ptr::null_mut(),
             streaming: false,
             unusable: false,
+            epoch: Instant::now(),
+            clock_ms: 0,
         };
         link.info.firmware = link.read_firmware();
         Ok(link)
@@ -418,6 +426,8 @@ impl UsbLink {
 /// the tests, because libusb calls cannot run under Miri). Submission is the caller's job.
 fn alloc_stream(
     mode: StreamMode,
+    epoch: Instant,
+    last_time_ms: u64,
     dev_handle: *mut ffi::libusb_device_handle,
     mut alloc_transfer: impl FnMut(i32) -> *mut ffi::libusb_transfer,
 ) -> *mut Stream {
@@ -425,8 +435,8 @@ fn alloc_stream(
         state: StreamState {
             assembler: PayloadAssembler::new(mode.frame_bytes()),
             frames: VecDeque::new(),
-            epoch: Instant::now(),
-            last_time_ms: 0,
+            epoch,
+            last_time_ms,
             last_callback: None,
             in_flight: 0,
             stopping: false,
@@ -586,13 +596,21 @@ impl MetroxLink for UsbLink {
     }
 
     fn start_stream(&mut self, mode: StreamMode) -> io::Result<()> {
-        if self.unusable {
-            return Err(io::Error::new(
+        let unusable = || {
+            io::Error::new(
                 io::ErrorKind::NotConnected,
                 "this link is unusable: a previous stream's transfers did not stop; replug the scanner and reconnect",
-            ));
+            )
+        };
+        if self.unusable {
+            return Err(unusable());
         }
         self.stop_stream()?;
+        // The stop above can itself leak a running stream whose cancel timed out: never start a
+        // new ring next to transfers that may still be live.
+        if self.unusable {
+            return Err(unusable());
+        }
         let mut block = uvc::probe_commit(uvc::Y16_FORMAT_INDEX, mode.index, uvc::FRAME_INTERVAL_5FPS);
         let vs = VS_IF as u16;
         let n = self.handle.write_control(0x21, SET_CUR, 0x0100, vs, &block, Duration::from_secs(2)).map_err(ioerr)?;
@@ -619,7 +637,7 @@ impl MetroxLink for UsbLink {
         // the moment a transfer is live the raw pointer is the only way in (no callback can run
         // before the first handle_events call anyway - callbacks only run inside handle_events
         // on this thread).
-        self.stream = alloc_stream(mode, self.handle.as_raw(), |n| unsafe { ffi::libusb_alloc_transfer(n) });
+        self.stream = alloc_stream(mode, self.epoch, self.clock_ms, self.handle.as_raw(), |n| unsafe { ffi::libusb_alloc_transfer(n) });
         self.streaming = true;
         let count = unsafe { self.transfers() }.len();
         for i in 0..count {
@@ -693,10 +711,11 @@ impl MetroxLink for UsbLink {
         while unsafe { self.state() }.in_flight > 0 && Instant::now() < deadline {
             let _ = self.ctx.handle_events(Some(Duration::from_millis(50)));
         }
-        let (in_flight, errors, transfer_errors, dropped) = {
+        let (in_flight, errors, transfer_errors, dropped, last_time_ms) = {
             let s = unsafe { self.state() };
-            (s.in_flight, s.errors, s.transfer_errors, s.assembler.dropped())
+            (s.in_flight, s.errors, s.transfer_errors, s.assembler.dropped(), s.last_time_ms)
         };
+        self.clock_ms = self.clock_ms.max(last_time_ms);
         // Detach the allocation from the link either way.
         let stream = std::mem::replace(&mut self.stream, std::ptr::null_mut());
         if in_flight > 0 {
@@ -884,7 +903,7 @@ mod tests {
     #[test]
     fn stream_ownership_holds_when_the_callback_writes_through_user_data() {
         let mut fake = FakeTransfers::new();
-        let raw = alloc_stream(tiny_mode(), std::ptr::null_mut(), |n| fake.alloc(n));
+        let raw = alloc_stream(tiny_mode(), Instant::now(), 0, std::ptr::null_mut(), |n| fake.alloc(n));
         let n = unsafe { (*raw).transfers.len() };
         assert_eq!(n, TRANSFERS, "all transfers were built");
         for i in 0..n {
@@ -926,9 +945,25 @@ mod tests {
     /// review's ownership finding is about.
     #[test]
     fn a_hand_called_callback_delivers_a_frame_through_user_data() {
+        let t = deliver_one_frame(Instant::now(), 0);
+        assert!(t >= 1, "the host clock moved past the epoch");
+    }
+
+    /// The host clock belongs to the link, not to one stream: a stream started after an earlier
+    /// one (same epoch, the earlier stream's last time) hands out later times, so a continued
+    /// recording never goes back in time across a stop and a new start.
+    #[test]
+    fn a_new_stream_continues_the_links_host_clock() {
+        let epoch = Instant::now();
+        let first = deliver_one_frame(epoch, 0);
+        let second = deliver_one_frame(epoch, first + 5_000);
+        assert!(second > first + 5_000, "the second stream's first frame comes after the first stream's last ({first} ms + 5 s), got {second}");
+    }
+
+    fn deliver_one_frame(epoch: Instant, last_time_ms: u64) -> u64 {
         let mut fake = FakeTransfers::new();
         let mode = tiny_mode();
-        let raw = alloc_stream(mode, std::ptr::null_mut(), |n| fake.alloc(n));
+        let raw = alloc_stream(mode, epoch, last_time_ms, std::ptr::null_mut(), |n| fake.alloc(n));
         let t = unsafe { (&(*raw).transfers)[0].0 };
         let frame_bytes = mode.frame_bytes();
         let packet_len = 2 + frame_bytes; // UVC header (2 bytes) + the whole frame
@@ -952,10 +987,11 @@ mod tests {
         let frames = unsafe { &(*raw).state.frames };
         assert_eq!(frames.len(), 1, "the callback assembled one frame through user_data");
         assert_eq!(frames[0].bytes, expected, "the frame bytes survive the round trip");
-        assert!(frames[0].host_time_ms >= 1, "the host clock moved past the epoch");
+        let host_time_ms = frames[0].host_time_ms;
         assert_eq!(unsafe { (*raw).state.in_flight }, 0, "the stopping transfer retired");
         assert_eq!(unsafe { (*raw).state.errors }, 0);
 
         unsafe { reclaim(raw, &mut fake) };
+        host_time_ms
     }
 }

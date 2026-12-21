@@ -363,13 +363,12 @@ fn link_thread(
                 Command::Attach { mode, sink, settings, reply } => {
                     let result = (|| -> Result<(), String> {
                         if let Some((exposure, gain)) = settings {
+                            // Every write attempt counts, before it is made: a write can reach the
+                            // scanner and still report an error (e.g. on the read-back), and its
+                            // value must then be restored at disconnect all the same.
+                            changed = true;
                             link.set_control(Control::Gain, gain).map_err(|e| format!("gain {gain}: {e}"))?;
-                            // Each successful write counts on its own: if the exposure write
-                            // fails after the gain write, the gain change must still be restored
-                            // at disconnect.
-                            changed = true;
                             link.set_control(Control::ExposureUs, exposure).map_err(|e| format!("exposure {exposure} us: {e}"))?;
-                            changed = true;
                         }
                         if streaming != Some(mode) {
                             stop_stream(&mut link, &mut streaming);
@@ -407,8 +406,9 @@ fn link_thread(
                     let _ = reply.send(());
                 }
                 Command::SetControl { control, value, reply } => {
+                    // Counted before the write: a failed write may still have reached the scanner.
+                    changed = true;
                     let r = link.set_control(control, value).map_err(|e| format!("{} {value}: {e}", control.label()));
-                    changed |= r.is_ok();
                     let _ = reply.send(r);
                 }
                 Command::Shutdown { reply } => {
