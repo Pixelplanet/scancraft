@@ -12,8 +12,9 @@
 #[path = "common/colour_metrics.rs"]
 mod colour_metrics;
 
-use colour_metrics::{compute, FrameRec, Metrics};
+use colour_metrics::{compose, compute, FrameRec, Metrics};
 use glam::Quat;
+use scancraft_core::Transform;
 use scancraft_color::{AcceptKind, ColorTrackCounters};
 use scancraft_driver::mock::{MockDevice, MockMotion, TurnProfile};
 use scancraft_driver::{ScanConfig, TrackingMode, TurntableMode};
@@ -84,8 +85,12 @@ fn off() -> PipelineOptions {
 }
 
 fn anchor_edge() -> PipelineOptions {
+    only("anchor,edge")
+}
+
+fn only(spec: &str) -> PipelineOptions {
     PipelineOptions {
-        colour_geometry: ColourGeometryOptions::parse("anchor,edge").unwrap(),
+        colour_geometry: ColourGeometryOptions::parse(spec).unwrap(),
         ..PipelineOptions::default()
     }
 }
@@ -293,6 +298,8 @@ fn run_scene(spec: &SceneSpec, options: &PipelineOptions) -> SceneRun {
             conflict: status.as_ref().map_or(0.0, |s| s.visibility_conflict),
             fit_start: fit.start,
             accept: rec.map_or(AcceptKind::NoPending, |r| r.accept.kind),
+            dev_deg: rec.map_or(f32::NAN, |r| r.accept.dev_deg),
+            dev_mm: rec.map_or(f32::NAN, |r| r.accept.dev_mm),
             color_ms: pipeline.color_estimate_ms,
             pose_ms: span_ms("pl.pose"),
             register_ms: span_ms("slam.register"),
@@ -314,6 +321,29 @@ fn print_run(label: &str, run: &SceneRun) {
     println!("{}", run.metrics.report(label));
     println!("  fit_start: {}", run.metrics.fit_start_str());
     println!("  accept: {}", run.metrics.accept_kind_str());
+    // The final-vs-proposal deviation (pivot distance) over the frames that had both: the
+    // agreement gate's input (review findings F5/F6 analysis).
+    let mut devs: Vec<f32> = run.recs.iter().map(|r| r.dev_deg).filter(|d| d.is_finite()).collect();
+    let mut devs_mm: Vec<f32> = run.recs.iter().map(|r| r.dev_mm).filter(|d| d.is_finite()).collect();
+    devs.sort_by(f32::total_cmp);
+    devs_mm.sort_by(f32::total_cmp);
+    let q = |v: &Vec<f32>, f: f32| -> f32 {
+        if v.is_empty() {
+            return f32::NAN;
+        }
+        v[((v.len() - 1) as f32 * f).round() as usize]
+    };
+    println!(
+        "  dev (final vs proposal, pivot): deg p50 {:.3} p90 {:.3} max {:.3} (>0.75: {}, >1.5: {}) | mm p50 {:.3} max {:.3} over {} frames",
+        q(&devs, 0.5),
+        q(&devs, 0.9),
+        devs.last().copied().unwrap_or(f32::NAN),
+        devs.iter().filter(|d| **d > 0.75).count(),
+        devs.iter().filter(|d| **d > 1.5).count(),
+        q(&devs_mm, 0.5),
+        devs_mm.last().copied().unwrap_or(f32::NAN),
+        devs.len()
+    );
     if let Some(c) = run.counters {
         println!(
             "  counters: estimates {} added {} refused_deviation {} refused_close {} refused_weak {} refused_unanchored {} forced_low_inliers {} restarts {} static_consistent {}",
@@ -387,6 +417,71 @@ fn parse_spec_accepts_s1_tokens_and_refuses_later_stages() {
     assert!(ColourGeometryOptions::parse("nonsense").is_err());
 }
 
+/// Review finding F2: the drift-per-revolution metric compared the signed truth turn against
+/// +360 deg, but the sensor-in-turntable-frame turn of these scenes is negative, so no pair
+/// ever qualified and the metric silently read 0.00 over 0 pairs. This test drives `compute`
+/// with a negative-turn truth sequence (no tracker involved): revolution pairs must be found
+/// and the drift measured.
+#[test]
+fn drift_per_revolution_counts_pairs_when_the_truth_turn_is_negative() {
+    let rec = |k: u64, est: Transform, truth: Transform| FrameRec {
+        index: k,
+        skipped: false,
+        lost: false,
+        est,
+        truth,
+        proposal: None,
+        kind: None,
+        withheld: false,
+        inliers: 0,
+        keyframe: false,
+        conflict: 0.0,
+        fit_start: None,
+        accept: AcceptKind::NoPending,
+        dev_deg: f32::NAN,
+        dev_mm: f32::NAN,
+        color_ms: None,
+        pose_ms: 0.0,
+        register_ms: 0.0,
+    };
+    let rot = |deg: f32| Transform::from_rotation_translation(Quat::from_rotation_z(deg.to_radians()), glam::Vec3::ZERO);
+    // 520 frames turning -0.75 deg per frame about z (total -390 deg, as SXC's truth does).
+    let truth_at = |k: u64| rot(-0.75 * k as f32);
+    // (a) est == truth: pairs must be found and the drift ~0.
+    let frames: Vec<FrameRec> = (0..520u64).map(|k| rec(k + 1, truth_at(k), truth_at(k))).collect();
+    let m = compute(&frames);
+    assert!(m.truth_turn_deg > 362.0, "truth turn {:.0} deg", m.truth_turn_deg);
+    assert!(m.rev_pairs > 0, "a -390 deg truth turn must yield revolution pairs (got {})", m.rev_pairs);
+    assert!(m.drift_deg_per_rev < 0.01, "zero drift expected, got {:.3}", m.drift_deg_per_rev);
+    // (b) est leads truth by a constant 2 deg per revolution: the drift must read ~2 deg/rev.
+    let frames: Vec<FrameRec> = (0..520u64)
+        .map(|k| rec(k + 1, compose(&rot(2.0 * k as f32 / 480.0), &truth_at(k)), truth_at(k)))
+        .collect();
+    let m = compute(&frames);
+    assert!(m.rev_pairs > 0, "revolution pairs must be found ({})", m.rev_pairs);
+    assert!(
+        m.drift_deg_per_rev > 1.5 && m.drift_deg_per_rev < 2.5,
+        "a 2 deg/rev lead must read as drift, got {:.3} deg/rev over {} pairs",
+        m.drift_deg_per_rev,
+        m.rev_pairs
+    );
+}
+
+/// Review finding F2's assert: where the tracked truth turn reaches a full revolution
+/// (>= 362 deg), the drift metric must actually measure pairs — a scene that turns a full
+/// revolution with no losses cannot read "0 pairs".
+fn check_rev_pairs_measured(name: &str, run: &SceneRun) {
+    let m = &run.metrics;
+    if m.truth_turn_deg >= 362.0 {
+        assert!(
+            m.rev_pairs > 0,
+            "{name}: tracked truth turn {:.0} deg >= 362 but the drift metric found {} revolution pairs",
+            m.truth_turn_deg,
+            m.rev_pairs
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Baselines (options off): each asserts the defect the scene exists to show.
 // ---------------------------------------------------------------------------
@@ -394,6 +489,12 @@ fn parse_spec_accepts_s1_tokens_and_refuses_later_stages() {
 #[test]
 #[ignore]
 fn cg_sc2_baseline_shows_the_defect() {
+    // Review finding F3, stated plainly: this scene is NOT a live reproduction. It reproduces
+    // the live inlier regime (median 49, never Fixed, every frame a forced keyframe) and the
+    // under-turn, but its NoSupport colour proposals UNDER-read the turn (0.36) where live C2
+    // OVER-reads (1.44x, measured basis #3) — at live-like inlier counts this simulator's
+    // whole-frame colour measures the turn worse than the live scanner does. The defect assert
+    // below is the brief's OR; the scene that reproduces the live mechanism is SCS (below).
     let run = run_scene(&sc2(480), &off());
     print_run("SC2 baseline (off)", &run);
     let m = &run.metrics;
@@ -409,6 +510,9 @@ fn cg_sc2_baseline_shows_the_defect() {
 #[test]
 #[ignore]
 fn cg_sc3_baseline_shows_the_defect() {
+    // Not a live reproduction either (F3): the fast forced vase under-turns and loses frames,
+    // but its colour share reads 1.20 against live C3's 0.86, and the losses break every
+    // revolution pair, so drift/rev is unmeasurable here (truth turn 269 deg tracked < 362).
     let run = run_scene(&sc3(520), &off());
     print_run("SC3 baseline (off)", &run);
     let m = &run.metrics;
@@ -423,6 +527,10 @@ fn cg_sc3_baseline_shows_the_defect() {
 #[test]
 #[ignore]
 fn cg_sc60_baseline_shows_the_defect() {
+    // Not a live reproduction (F3): at the default 330 mm framing the pass freezes (ratio
+    // 0.000, lost 0) and shows the C60 mechanism through the visibility conflict (0.101 >
+    // 0.08) instead of through the 106-174 lost frames live C60 shows. Simulator static
+    // content at this framing is heavier than live C60's view (report section 3).
     let run = run_scene(&sc60(600), &off());
     print_run("SC60 baseline (off)", &run);
     let m = &run.metrics;
@@ -446,6 +554,7 @@ fn cg_sc60n_baseline() {
 fn cg_sxc_baseline() {
     let run = run_scene(&sxc(520), &off());
     print_run("SXC baseline (off)", &run);
+    check_rev_pairs_measured("SXC baseline", &run);
 }
 
 #[test]
@@ -458,8 +567,37 @@ fn cg_sht_baseline() {
 #[test]
 #[ignore]
 fn cg_scs_baseline() {
+    // SCS is the scene that reproduces the live C2 mechanism (review finding F3): colour
+    // measures the turn (proposals within [0.97, 1.03], as live C2's over-reading colour does)
+    // while the final pose drops most of the colour step (share < 0.8; live C2 keeps 0.50) —
+    // the confirmed feedback loop's precondition. These asserts pin the scene's meaning: if a
+    // future retune moves SCS off the live pattern, they fail.
     let run = run_scene(&scs(480), &off());
     print_run("SCS baseline (off)", &run);
+    let m = &run.metrics;
+    assert!(
+        m.proposal_turn_ratio > 0.97 && m.proposal_turn_ratio < 1.03,
+        "SCS colour must measure the turn: proposals {:.3} not in [0.97, 1.03]",
+        m.proposal_turn_ratio
+    );
+    assert!(m.colour_share < 0.8, "SCS must show the step drop: colour share {:.3} not < 0.8", m.colour_share);
+    assert!(m.turn_ratio < 0.9, "SCS must under-turn: ratio {:.3}", m.turn_ratio);
+}
+
+#[test]
+#[ignore]
+fn cg_scs_s1_anchor_edge() {
+    // SCS is cropped (support found), so after review finding F4's fix the switches are
+    // inactive here and S1 must be bit-identical to the baseline. SCS therefore pins the
+    // live-pattern BASELINE (cg_scs_baseline above); it cannot be an S1 acceptance scene —
+    // no simulator scene can be one: the NoSupport scenes' colour under-reads the turn at
+    // live-like inlier counts (SC2), and the cropped scenes run legacy by design (F4). The
+    // owner's live A/B is the arbiter (report Review section).
+    let base = run_scene(&scs(480), &off());
+    let s1 = run_scene(&scs(480), &anchor_edge());
+    print_run("SCS baseline", &base);
+    print_run("SCS S1 (anchor,edge)", &s1);
+    assert_bit_identical("SCS", &base, &s1);
 }
 
 #[test]
@@ -481,22 +619,15 @@ fn cg_sc2_s1_anchor_edge() {
     print_run("SC2 baseline", &base);
     print_run("SC2 S1 (anchor,edge)", &s1);
     let (b, s) = (&base.metrics, &s1.metrics);
-    // Plan criteria for SC2: the proposals' own turn ratio within [0.97, 1.03], the final ratio
-    // closing at least half of the baseline gap to 1.0, fused_wrong and lost no worse than the
-    // baseline. At the tuned texture (report sections 4-6) the scene sits in the live inlier
-    // regime (median 49, never Fixed, every baseline frame a forced keyframe), but the colour
-    // proposals themselves under-read the turn (0.36 at baseline): with whole frames registered
-    // (NoSupport) the static platter, desk and clutter share the colour map, and anchoring at the
-    // proposal cannot recover a turn colour never measured — the cropped twin SCS, whose colour
-    // is depth-masked to the object, reads 0.989. S1 still improves both ratios (proposals
-    // 0.36 -> 0.51, final 0.36 -> 0.60) and spaces the keyframes 480 -> 38, but the plan's
-    // outcome criteria are NOT met on this scene and fused_wrong rises (25 -> 44). The asserts
-    // below guard against collapse and against S1 making either ratio worse; the plan criteria
-    // with all numbers are in report section 6.
+    // Review finding F1: the plan's SC2 outcome criteria are asserted in full by
+    // `cg_sc2_s1_plan_criteria` below, which is marked known-failing — this simulator scene
+    // cannot meet them (its NoSupport colour under-reads the turn at live-like inlier counts;
+    // report Review section). This test asserts what S1 demonstrably does on the scene and
+    // prints the plan criteria with their measured values.
     let gap_base = (1.0 - b.turn_ratio).abs();
     let gap_s1 = (1.0 - s.turn_ratio).abs();
     println!(
-        "SC2 S1 vs baseline: proposal ratio {:.3} vs {:.3} (plan [0.97, 1.03]), final ratio {:.3} vs {:.3} (gap closure {:.0} %, plan >= 50 %), fused_wrong {} vs {} (plan <=), lost {} vs {} — see the report",
+        "SC2 S1 vs baseline: proposal ratio {:.3} vs {:.3} (plan [0.97, 1.03]), final ratio {:.3} vs {:.3} (gap closure {:.0} %, plan >= 50 %), fused_wrong {} vs {} (plan <=), lost {} vs {} — plan criteria asserted in cg_sc2_s1_plan_criteria",
         s.proposal_turn_ratio,
         b.proposal_turn_ratio,
         s.turn_ratio,
@@ -526,6 +657,40 @@ fn cg_sc2_s1_anchor_edge() {
         s.median_color_ms,
         b.median_color_ms
     );
+}
+
+/// Review finding F1: the brief's SC2 acceptance criteria, asserted exactly as named. Marked
+/// known-failing: at the tuned texture (live inlier regime) this simulator's NoSupport colour
+/// proposals under-read the turn (baseline 0.36, S1 ~0.5) where live C2 over-reads (1.44x), so
+/// anchoring cannot recover a turn colour never measured — the cropped twin SCS reads 0.989 at
+/// the same inlier count, which is the evidence that whole-frame static structure in the colour
+/// map is the cause (a simulator fidelity gap, not a code-path difference; report Review
+/// section). The test goes green when the scene or the mechanism meets the criteria; until
+/// then it fails loudly instead of being asserted away. Production is unaffected (capture
+/// version stays 0; the owner's live A/B checks fused_wrong from colour_diag.csv).
+#[test]
+#[ignore = "known failing: S1 plan criteria not met on the SC2 sim scene (colour under-reads the turn; see report Review section)"]
+fn cg_sc2_s1_plan_criteria() {
+    let base = run_scene(&sc2(480), &off());
+    let s1 = run_scene(&sc2(480), &anchor_edge());
+    print_run("SC2 baseline", &base);
+    print_run("SC2 S1 (anchor,edge)", &s1);
+    let (b, s) = (&base.metrics, &s1.metrics);
+    // The brief's SC2 acceptance, verbatim:
+    assert!(
+        s.proposal_turn_ratio >= 0.97 && s.proposal_turn_ratio <= 1.03,
+        "plan: proposals' own turn ratio {:.3} not within [0.97, 1.03]",
+        s.proposal_turn_ratio
+    );
+    let gap_base = (1.0 - b.turn_ratio).abs();
+    let gap_s1 = (1.0 - s.turn_ratio).abs();
+    assert!(
+        gap_base - gap_s1 >= 0.5 * gap_base,
+        "plan: final ratio closes only {:.0} % of the baseline gap (need >= 50 %)",
+        100.0 * (gap_base - gap_s1) / gap_base.max(1e-6)
+    );
+    assert!(s.fused_wrong <= b.fused_wrong, "plan: fused_wrong {} > baseline {}", s.fused_wrong, b.fused_wrong);
+    assert!(s.lost <= b.lost, "plan: lost {} > baseline {}", s.lost, b.lost);
 }
 
 /// The fast-scene acceptance (SC3, SXC): turn ratio not worse than baseline by more than 0.01,
@@ -581,11 +746,87 @@ fn cg_sc3_s1_anchor_edge() {
 #[test]
 #[ignore]
 fn cg_sxc_s1_anchor_edge() {
+    // Review finding F4's resolution: the colour-geometry switches act on NoSupport passes
+    // only, so on this cropped (supported) pass S1 must be bit-identical to the baseline — the
+    // strongest form of the owner rule "supported-turntable behaviour must not get worse".
+    // The plan's SXC forced-keyframe criterion (forced_low_inliers down 3x per 10 deg) is therefore
+    // not applicable on cropped passes: the ablation below shows the anchor switch there only
+    // weakens colour (withheld 21 -> 164, restarts 3 -> 25) with no ratio benefit, and live XC
+    // shows no step-drop defect (share 1.00) for it to fix. XC's drift goal stays with S4/S5.
     let base = run_scene(&sxc(520), &off());
     let s1 = run_scene(&sxc(520), &anchor_edge());
     print_run("SXC baseline", &base);
     print_run("SXC S1 (anchor,edge)", &s1);
-    check_s1_fast_scene(&sxc(520), &base, &s1);
+    check_rev_pairs_measured("SXC baseline", &base);
+    check_rev_pairs_measured("SXC S1", &s1);
+    assert_bit_identical("SXC", &base, &s1);
+    // check_s1_fast_scene's ratio/lost asserts hold trivially (identical runs); its
+    // forced-keyframe 3x assert is not applicable here — see the comment above.
+    assert!(s1.metrics.turn_ratio >= base.metrics.turn_ratio - 0.01);
+    assert!(s1.metrics.lost <= base.metrics.lost);
+}
+
+/// Every processed frame's pose, skipped/lost flags identical between two runs.
+fn assert_bit_identical(name: &str, a: &SceneRun, b: &SceneRun) {
+    assert_eq!(a.recs.len(), b.recs.len(), "{name}: frame count");
+    for (fa, fb) in a.recs.iter().zip(&b.recs) {
+        assert_eq!(fa.est.translation.to_array(), fb.est.translation.to_array(), "{name} frame {} translation", fa.index);
+        assert_eq!(fa.est.rotation.to_array(), fb.est.rotation.to_array(), "{name} frame {} rotation", fa.index);
+        assert_eq!(fa.skipped, fb.skipped, "{name} frame {} skipped", fa.index);
+        assert_eq!(fa.lost, fb.lost, "{name} frame {} lost", fa.index);
+    }
+    println!("{name}: {} frames bit-identical", a.recs.len());
+}
+
+/// Review finding F4's ablation, after the fix: on the cropped SXC pass every S1 variant must
+/// be bit-identical to the baseline (the switches are inactive with a capture volume set).
+/// Before the fix the anchor variant withheld 7.8x more (21 -> 164) and restarted 8x more
+/// (3 -> 25) with no ratio benefit — the numbers are quoted in the report's Review section.
+#[test]
+#[ignore]
+fn cg_sxc_ablation_anchor_only_vs_edge_only() {
+    let base = run_scene(&sxc(520), &off());
+    let anchor_only = run_scene(&sxc(520), &only("anchor"));
+    let edge_only = run_scene(&sxc(520), &only("edge"));
+    let both = run_scene(&sxc(520), &anchor_edge());
+    print_run("SXC baseline", &base);
+    print_run("SXC anchor only", &anchor_only);
+    print_run("SXC edge only", &edge_only);
+    print_run("SXC anchor+edge", &both);
+    for (label, run) in [("anchor only", &anchor_only), ("edge only", &edge_only), ("anchor+edge", &both)] {
+        assert_bit_identical(&format!("SXC {label}"), &base, run);
+        check_rev_pairs_measured("SXC", run);
+    }
+}
+
+/// The same ablation on the NoSupport SC2 scene, where the switches DO act: it separates the
+/// anchor switch (proposal anchoring + spaced keyframes) from the edge switch (silhouette
+/// depth-edge rejection). Prints the full runs; the asserts pin what each switch does.
+#[test]
+#[ignore]
+fn cg_sc2_ablation_anchor_only_vs_edge_only() {
+    let base = run_scene(&sc2(480), &off());
+    let anchor_only = run_scene(&sc2(480), &only("anchor"));
+    let edge_only = run_scene(&sc2(480), &only("edge"));
+    let both = run_scene(&sc2(480), &anchor_edge());
+    print_run("SC2 baseline", &base);
+    print_run("SC2 anchor only", &anchor_only);
+    print_run("SC2 edge only", &edge_only);
+    print_run("SC2 anchor+edge", &both);
+    let (b, a, e, bo) = (&base.metrics, &anchor_only.metrics, &edge_only.metrics, &both.metrics);
+    // The anchor switch is what moves the turn ratios on this scene; the edge switch alone
+    // leaves them at the baseline (it only strips silhouette points from the whole-frame map).
+    assert!(a.turn_ratio > b.turn_ratio, "anchor only: ratio {:.3} not above baseline {:.3}", a.turn_ratio, b.turn_ratio);
+    assert!(bo.turn_ratio > b.turn_ratio, "anchor+edge: ratio {:.3} not above baseline {:.3}", bo.turn_ratio, b.turn_ratio);
+    assert!(
+        (e.turn_ratio - b.turn_ratio).abs() <= 0.01,
+        "edge only must leave the ratio at the baseline: {:.3} vs {:.3}",
+        e.turn_ratio,
+        b.turn_ratio
+    );
+    for (label, run) in [("anchor only", &anchor_only), ("edge only", &edge_only), ("anchor+edge", &both)] {
+        assert!(run.metrics.lost <= b.lost, "{label}: lost {} > baseline {}", run.metrics.lost, b.lost);
+    }
 }
 
 #[test]

@@ -37,6 +37,9 @@ pub struct FrameRec {
     pub fit_start: Option<&'static str>,
     /// What the colour tracker's accept did with the final pose.
     pub accept: scancraft_color::AcceptKind,
+    /// Pivot distance between the final pose and the colour proposal (NaN without one).
+    pub dev_deg: f32,
+    pub dev_mm: f32,
     pub color_ms: Option<f32>,
     /// Wall ms of the pose estimation span (`pl.pose`) and of registration (`slam.register`).
     pub pose_ms: f32,
@@ -95,7 +98,8 @@ pub struct Metrics {
     pub max_trans_err_mm: f32,
     /// Keyframe (fused) frames whose relative error exceeds 2.5 deg or 8 mm.
     pub fused_wrong: usize,
-    /// Worst drift over one truth revolution (pairs whose truth turn is 360 +- 2 deg), deg.
+    /// Worst drift over one truth revolution (pairs whose truth turn is 360 +- 2 deg in
+    /// absolute value — the turn can be negative), deg.
     pub drift_deg_per_rev: f32,
     pub rev_pairs: usize,
     pub max_conflict: f32,
@@ -197,9 +201,11 @@ pub fn compute(frames: &[FrameRec]) -> Metrics {
         m.colour_share = share_final / share_colour;
     }
 
-    // Drift per revolution: pairs whose truth turn is 360 +- 2 deg. The turn of a pair is the
-    // sum of the per-frame steps (each small, so the sign canonicalisation cannot wrap it);
-    // prefix sums keep the O(n^2) pair scan cheap.
+    // Drift per revolution: pairs whose truth turn is 360 +- 2 deg in absolute value (the
+    // sensor-in-turntable-frame turn of these scenes is negative, so the signed test never
+    // fired — review finding F2). The turn of a pair is the sum of the per-frame steps (each
+    // small, so the sign canonicalisation cannot wrap it); prefix sums keep the O(n^2) pair
+    // scan cheap.
     let n = tracked.len();
     let mut truth_prefix = vec![0.0f32; n + 1];
     for k in 1..n {
@@ -208,7 +214,7 @@ pub fn compute(frames: &[FrameRec]) -> Metrics {
     for i in 0..n {
         for j in (i + 1)..n {
             let turn = truth_prefix[j] - truth_prefix[i];
-            if (turn - 360.0).abs() <= 2.0 {
+            if (turn.abs() - 360.0).abs() <= 2.0 {
                 let est_rel = rel_pose(&tracked[i].est, &tracked[j].est);
                 let truth_rel = rel_pose(&tracked[i].truth, &tracked[j].truth);
                 let drift = compose(&est_rel, &truth_rel.inverse());
