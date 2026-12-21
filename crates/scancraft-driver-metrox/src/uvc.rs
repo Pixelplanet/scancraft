@@ -181,88 +181,54 @@ pub struct Y16Format {
 /// - `0x05` VS_FRAME_UNCOMPRESSED: `bFrameIndex` @3, `wWidth` @5..7, `wHeight` @7..9 (LE);
 ///   a frame descriptor belongs to the closest preceding format descriptor.
 ///
-/// Returns the first uncompressed format whose GUID is [`GUID_Y16`] with its frames. Stops at a
-/// record with `bLength < 3` or running past the end; never panics on malformed input.
+/// Returns the first uncompressed format whose GUID is [`GUID_Y16`] with its frames. Every field
+/// is read only inside its own record (its `bLength`), never into the next one; the walk stops at
+/// a record with `bLength < 3` or running past the end. Never panics on malformed input.
 pub fn find_y16_format(extra: &[u8]) -> Option<Y16Format> {
     let mut pos = 0;
-    let mut current_format_index: u8 = 0;
-    let mut frames_for_current_format: Vec<(u8, u16, u16)> = Vec::new();
+    // The Y16 format whose frame descriptors follow, once its format descriptor was seen.
+    let mut y16: Option<Y16Format> = None;
 
     while pos < extra.len() {
         let record_len = extra[pos] as usize;
         if record_len < 3 || pos + record_len > extra.len() {
             break;
         }
-
-        let desc_type = extra[pos + 1];
-        if desc_type == 0x24 {
-            // CS_INTERFACE descriptor
-            let subtype = extra[pos + 2];
-            
-            match subtype {
+        let record = &extra[pos..pos + record_len];
+        if record[1] == 0x24 {
+            match record[2] {
                 0x04 => {
-                    // VS_FORMAT_UNCOMPRESSED
-                    current_format_index = extra[pos + 3];
-                    
-                    // Check if this is Y16 and collect frames for it
-                    if pos + 5 + 16 <= extra.len() && extra[pos + 5..pos + 21] == GUID_Y16[..] {
-                        // Found Y16 format, now collect all its frame descriptors
-                        let mut y16_frames = Vec::new();
-                        
-                        // Continue scanning for frame descriptors belonging to this format
-                        let mut next_pos = pos + record_len;
-                        while next_pos < extra.len() {
-                            let next_record_len = extra[next_pos] as usize;
-                            if next_record_len < 3 || next_pos + next_record_len > extra.len() {
-                                break;
-                            }
-                            
-                            let next_desc_type = extra[next_pos + 1];
-                            if next_desc_type == 0x24 && extra[next_pos + 2] == 0x05 {
-                                // VS_FRAME_UNCOMPRESSED descriptor
-                                if next_pos + 9 <= extra.len() {
-                                    let frame_index = extra[next_pos + 3];
-                                    let width = u16::from_le_bytes([extra[next_pos + 5], extra[next_pos + 6]]);
-                                    let height = u16::from_le_bytes([extra[next_pos + 7], extra[next_pos + 8]]);
-                                    y16_frames.push((frame_index, width, height));
-                                }
-                            } else if next_desc_type == 0x24 && extra[next_pos + 2] == 0x04 {
-                                // Another format descriptor - stop collecting frames for current Y16
-                                break;
-                            }
-                            
-                            next_pos += next_record_len;
-                        }
-                        
-                        return Some(Y16Format {
-                            format_index: current_format_index,
-                            frames: y16_frames,
-                        });
-                    } else {
-                        // Not Y16, reset frames for this format
-                        frames_for_current_format.clear();
+                    // A new format descriptor ends the previous format's frame list: a Y16 format
+                    // found earlier is complete.
+                    if let Some(found) = y16.take() {
+                        return Some(found);
+                    }
+                    // VS_FORMAT_UNCOMPRESSED: `bFormatIndex` @3 and `guidFormat` @5..21 must both
+                    // lie inside this record, not merely inside the buffer.
+                    if record_len >= 21 && record[5..21] == GUID_Y16[..] {
+                        y16 = Some(Y16Format { format_index: record[3], frames: Vec::new() });
                     }
                 }
                 0x05 => {
-                    // VS_FRAME_UNCOMPRESSED - only if we have a current Y16 format
-                    if (!frames_for_current_format.is_empty() || current_format_index != 0)
-                        && pos + 9 <= extra.len() {
-                            let frame_index = extra[pos + 3];
-                            let width = u16::from_le_bytes([extra[pos + 5], extra[pos + 6]]);
-                            let height = u16::from_le_bytes([extra[pos + 7], extra[pos + 8]]);
-                            
-                            // Only add if this is for the current Y16 format
-                            frames_for_current_format.push((frame_index, width, height));
+                    // VS_FRAME_UNCOMPRESSED: `bFrameIndex` @3, `wWidth` @5..7, `wHeight` @7..9
+                    // (LE), each inside this record's `bLength`.
+                    if let Some(format) = &mut y16 {
+                        if record_len >= 9 {
+                            format.frames.push((
+                                record[3],
+                                u16::from_le_bytes([record[5], record[6]]),
+                                u16::from_le_bytes([record[7], record[8]]),
+                            ));
                         }
+                    }
                 }
                 _ => {}
             }
         }
-
         pos += record_len;
     }
 
-    None
+    y16
 }
 
 /// True when a Y16 format has the MetroX's frame sizes (800x600 and 1600x1200). The POP 4, which

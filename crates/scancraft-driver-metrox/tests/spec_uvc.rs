@@ -182,4 +182,28 @@ fn malformed_descriptors_never_panic() {
     let _ = find_y16_format(&[2, 0x24]);
     let _ = find_y16_format(&[255, 0x24, 0x05, 1]);
     let _ = find_y16_format(&[6, 0x24, 0x05, 1, 0, 0]); // frame descriptor too short for w/h
+    let _ = find_y16_format(&[3, 0x24, 0x04]); // format descriptor without even bFormatIndex
+}
+
+#[test]
+fn a_short_record_never_reads_into_the_next_one() {
+    // A VS_FORMAT_UNCOMPRESSED record whose bLength (20) is one byte short of the guidFormat
+    // (21 bytes in): the missing last GUID byte sits in the next record. Reading past bLength
+    // would find a Y16 format here; bounded by bLength, there is none.
+    let mut e = vec![20, 0x24, 0x04, 2, 6];
+    e.extend_from_slice(&GUID_Y16[..15]);
+    e.push(GUID_Y16[15]); // first byte of the "next record", completes the GUID across the boundary
+    e.extend_from_slice(&[0; 8]);
+    assert_eq!(find_y16_format(&e), None);
+    // the same bytes as one proper 21-byte record do find the format
+    let mut full = vec![21, 0x24, 0x04, 2, 6];
+    full.extend_from_slice(&GUID_Y16);
+    assert_eq!(find_y16_format(&full).map(|f| f.format_index), Some(2));
+    // a frame descriptor shorter than 9 bytes contributes no frame, even when the bytes
+    // for w/h would be readable in the next record
+    let mut mixed = format_desc(2, &GUID_Y16, 1);
+    mixed.extend_from_slice(&[6, 0x24, 0x05, 1, 0, 0]); // bLength 6: no room for w/h
+    mixed.extend_from_slice(&frame_desc(2, 800, 600));
+    let f = find_y16_format(&mixed).expect("Y16 present");
+    assert_eq!(f.frames, vec![(2, 800, 600)], "the short frame record is skipped, not read across");
 }
