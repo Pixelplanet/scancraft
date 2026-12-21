@@ -255,6 +255,18 @@ decides (Auto). Source: [turntable-markers](../reports/2026-12-12-turntable-mark
 - **Feature and Color tracking** on a turntable crop in the object's frame and match colour
   features only on the object, also when the scanner is held by hand; with no confident support
   plane the pass keeps the whole scene ([hybrid-color](../reports/2026-12-15-hybrid-color.md)).
+- **Colour-geometry switch (stage S1, off by default)**: on plain Color turntable passes,
+  `PipelineOptions::colour_geometry` can anchor the colour tracker's keyframes at the colour
+  proposal instead of the final ICP pose (with forced keyframes below the inlier floor spaced by
+  a minimum step) and drop colour features on depth edges — `ColorTrackerConfig::colour_geometry()`.
+  New Color turntable passes record the version they ran with (`capture.json` settings
+  `colour_geometry_version`, currently always 0 = off; the owner flips
+  `worker::COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES` after local validation), and a replay maps the
+  recorded version back to the same options, so old passes replay bit-identically;
+  `--replay-pass ... --colour-geometry <spec> --colour-diag <csv>` overrides both. Feature,
+  marker, laser and DotsPose (Cross Lines + Color) passes never see it. State: simulator and
+  replay tests only ([colour-geometry-s1](../reports/2026-12-21-colour-geometry-s1.md)); the
+  live validation on the owner's recordings is open.
 - **State:** simulator and replays of the six-pass scan of 2026-12-12 (hand-held and turntable);
   the turntable-markers report used no scanner. A live check with markers on both turntable and
   table is open (report §6).
