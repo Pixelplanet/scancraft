@@ -376,6 +376,11 @@ fn link_thread(
                             link.start_stream(mode).map_err(|e| format!("start stream mode {}: {e}", mode.index))?;
                             streaming = Some(mode);
                             last_sent_ms = None;
+                            // A new stream starts a new clock (a replay restarts its host times
+                            // at 0): frames are judged against this stream's own times, not the
+                            // previous stream's, or every frame after a restart would be dropped
+                            // until the clock caught up.
+                            last_time_ms = None;
                         }
                         Ok(())
                     })();

@@ -6,7 +6,8 @@ use scancraft_driver_metrox::camparam::CamParam;
 use scancraft_driver_metrox::device::{MetroxDevice, MetroxOptions};
 use scancraft_driver_metrox::frame::StreamMode;
 use scancraft_driver_metrox::link::{Control, ControlRange, LinkInfo, MetroxLink, RawFrame, CAMPARAM_PATH};
-use scancraft_driver_metrox::sim::SimLink;
+use scancraft_driver_metrox::replay::ReplayLink;
+use scancraft_driver_metrox::sim::{SimLink, SIM_CAMPARAM};
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -215,4 +216,54 @@ async fn recording_info_hands_out_no_device_serial() {
     let cal = CamParam::parse(&text).expect("the redacted file still parses");
     assert_eq!(cal.depth_intrinsics(800, 600).fx, 1000.0);
     dev.disconnect().await.unwrap();
+}
+
+/// Review point 7: `ReplayLink` restarts its host clock at 0 on every `start_stream` while the
+/// device kept the previous stream's `last_time_ms`, so after a restart every frame was dropped
+/// until the replayed clock caught up. A stream start now resets that check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replay_restart_does_not_drop_frames() {
+    let dir = std::env::temp_dir().join(format!("metrox-spec-restart-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("in")).unwrap();
+    let times = [100.00f64, 100.04, 100.40, 100.44];
+    for (i, _) in times.iter().enumerate() {
+        std::fs::write(
+            dir.join("in").join(format!("f_800x600_{i:03}.y16")),
+            SimLink::render(StreamMode::from_index(1).unwrap(), i as u64),
+        )
+        .unwrap();
+    }
+    let mut log = String::new();
+    for (i, t) in times.iter().enumerate() {
+        log.push_str(&format!("[{t:.2}] frame {i} complete (960000 bytes)\n"));
+    }
+    std::fs::write(dir.join("cap.log"), log).unwrap();
+    std::fs::write(dir.join("camparam.yaml"), SIM_CAMPARAM).unwrap();
+
+    let mut link = ReplayLink::open(&dir, &dir.join("camparam.yaml")).unwrap();
+    link.set_speed(0.0); // no pacing: the test measures dropped frames, not timing
+    let mut dev = MetroxDevice::open(
+        Box::new(link),
+        DeviceTransport::Virtual { name: "metrox-replay".into() },
+        MetroxOptions::default(),
+    )
+    .expect("the replay opens");
+
+    let mut rx = dev.start_scan(&ScanConfig::default()).await.expect("scan starts");
+    let first = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("frame in time").expect("open");
+    assert_eq!(first.timestamp_ms, 0);
+    let second = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("frame in time").expect("open");
+    assert_eq!(second.timestamp_ms, 400, "the second frame of each pair is held back");
+    dev.stop_scan().await.unwrap();
+
+    let mut rx2 = dev.start_scan(&ScanConfig::default()).await.expect("scan restarts");
+    let again = tokio::time::timeout(Duration::from_secs(5), rx2.recv()).await.expect("frame in time").expect("open");
+    assert_eq!(
+        again.timestamp_ms, 0,
+        "the restarted playback is taken from its first frame, not dropped until the clock catches up"
+    );
+    dev.stop_scan().await.unwrap();
+    dev.disconnect().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }

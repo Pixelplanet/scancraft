@@ -314,60 +314,33 @@ fn parse_cap_log(dir: &Path, frame_count: usize) -> Option<Vec<u64>> {
     if !log_path.is_file() {
         return None;
     }
-    
+
     let content = std::fs::read_to_string(log_path).ok()?;
+    // Only the frame completion lines ("[<seconds>] frame <n> complete ...") carry a time; the
+    // times are matched to the frame files by position, in log order.
     let mut times: Vec<f64> = Vec::new();
-    
     for line in content.lines() {
-        // Match pattern: [<seconds>] frame <n> complete ...
+        if !line.contains("frame") || !line.contains("complete") {
+            continue;
+        }
         if let Some(bracket_start) = line.find('[') {
             if let Some(bracket_end) = line[bracket_start..].find(']') {
                 let time_str = &line[bracket_start + 1..bracket_start + bracket_end];
-                // Skip non-frame lines like "probe: fmt 2 frame 1 interval 2000000" or "[2.0s]"
-                if !time_str.contains("frame") && time_str.parse::<f64>().is_ok() {
-                    continue;
-                }
-                
-                // Extract just the numeric part before 's' if present (e.g., "100.00" from "[100.00]")
-                let clean_time = time_str.split(']').next().unwrap_or(time_str);
+                // Remove a trailing 's' if present (e.g. "2.0s" -> "2.0")
+                let clean_time = time_str.strip_suffix('s').unwrap_or(time_str);
                 if let Ok(t) = clean_time.parse::<f64>() {
                     times.push(t);
                 }
             }
         }
     }
-    
-    // Filter to only lines that have "frame" in them (the actual frame completion lines)
-    let mut frame_times: Vec<f64> = Vec::new();
-    for line in content.lines() {
-        if !line.contains("frame") || !line.contains("complete") {
-            continue;
-        }
-        
-        if let Some(bracket_start) = line.find('[') {
-            if let Some(bracket_end) = line[bracket_start..].find(']') {
-                let time_str = &line[bracket_start + 1..bracket_start + bracket_end];
-                // Remove trailing 's' if present (e.g., "2.0s" -> "2.0")
-                let clean_time = if time_str.ends_with('s') {
-                    &time_str[..time_str.len() - 1]
-                } else {
-                    time_str
-                };
-                
-                if let Ok(t) = clean_time.parse::<f64>() {
-                    frame_times.push(t);
-                }
-            }
-        }
-    }
-    
-    times = frame_times;
-    
+
     if times.is_empty() || times.len() < frame_count {
         return None;
     }
-    
-    // Convert to milliseconds relative to first timestamp, with proper rounding
+
+    // Milliseconds relative to the first timestamp. A line earlier than the first clamps to 0
+    // (the float-to-int cast saturates), so out-of-order log lines cannot wrap around.
     let base = times[0];
     Some(times.iter().take(frame_count).map(|&t| ((t - base) * 1000.0).round() as u64).collect())
 }
@@ -376,8 +349,9 @@ fn calculate_median_interval(times: &[u64]) -> u64 {
     if times.len() < 2 {
         return 200; // Default interval
     }
-    
-    let mut intervals: Vec<u64> = times.windows(2).map(|w| w[1] - w[0]).collect();
+
+    // Out-of-order times (a cap.log line earlier than the one before it) must not underflow.
+    let mut intervals: Vec<u64> = times.windows(2).map(|w| w[1].saturating_sub(w[0])).collect();
     intervals.sort_unstable();
     intervals[intervals.len() / 2]
 }
