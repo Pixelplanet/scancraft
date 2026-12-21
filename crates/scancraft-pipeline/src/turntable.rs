@@ -34,6 +34,9 @@ pub struct TurntableConfig {
     /// wall facing the scanner is not taken for the table. Automatic crops without marker
     /// evidence require at least 0.5.
     pub min_up: f32,
+    /// Tests only: take the no-support path from the first frame and never retry (whole frames
+    /// are registered, platter and desk stay in depth), as on a live NoSupport pass.
+    pub force_no_support: bool,
 }
 
 impl Default for TurntableConfig {
@@ -47,6 +50,7 @@ impl Default for TurntableConfig {
             auto_margin_mm: 25.0,
             max_radius_mm: 250.0,
             min_up: 0.3,
+            force_no_support: false,
         }
     }
 }
@@ -734,6 +738,13 @@ impl DepthSource for TurntableFilter {
         true
     }
 
+    fn force_turntable_no_support(&mut self, hybrid_split_near_mm: Option<f32>) {
+        self.config.force_no_support = true;
+        if let Some(near) = hybrid_split_near_mm {
+            self.hybrid_background(near);
+        }
+    }
+
     fn registration_subsets(&self) -> usize { self.registration_subsets }
 
     fn registration_view(&mut self, g: &mut FrameGeometry) -> Option<PointCloud> {
@@ -1200,6 +1211,13 @@ impl TurntableFilter {
         self.measured_disc = None;
         if let Some(samples) = &mut self.uncropped_distances_mm {
             *samples = crate::sample_point_distances(&geometry.cloud);
+        }
+        if self.config.force_no_support {
+            // Tests only: the no-support path from frame 1, never retried. The whole frame is
+            // registered and the depth stays whole (a live NoSupport pass keeps the platter
+            // and the desk in depth).
+            self.uncropped = true;
+            return Some(geometry);
         }
         let retrying = self.uncropped;
         if retrying {

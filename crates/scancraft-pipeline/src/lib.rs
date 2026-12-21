@@ -125,6 +125,11 @@ pub trait DepthSource: Send {
     fn turntable_state(&self) -> Option<TurntableState> {
         None
     }
+    /// Tests only: force a turntable source onto its no-support path from the first frame,
+    /// optionally arming the distant-layer split at `hybrid_split_near_mm`. Ignored by other
+    /// sources.
+    #[doc(hidden)]
+    fn force_turntable_no_support(&mut self, _hybrid_split_near_mm: Option<f32>) {}
     /// Count of frames using a registration subset for replay diagnostics.
     fn registration_subsets(&self) -> usize { 0 }
     /// Optionally restrict registration only, returning the original cloud for fusion.
@@ -1337,6 +1342,15 @@ impl PassPipeline {
     /// for handheld passes).
     pub fn turntable_state(&self) -> Option<TurntableState> {
         self.depth.turntable_state()
+    }
+
+    /// Tests only: force a turntable pass onto the no-support path from the first frame
+    /// ([`TurntableConfig::force_no_support`]); `hybrid_split_near_mm` also arms the
+    /// distant-layer split so it can run on simulator depth. Does nothing for pipelines
+    /// without a turntable filter.
+    #[doc(hidden)]
+    pub fn force_turntable_no_support(&mut self, hybrid_split_near_mm: Option<f32>) {
+        self.depth.force_turntable_no_support(hybrid_split_near_mm);
     }
 
     pub fn turntable_region(&self) -> Option<TurntableRegion> {
