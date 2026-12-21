@@ -18,8 +18,9 @@ use crate::link::{Control, ControlRange, MetroxLink, RawFrame, CAMPARAM_PATH};
 use async_trait::async_trait;
 use scancraft_core::{PinholeIntrinsics, PreviewFrame, SensorFrame};
 use scancraft_driver::{
-    Availability, DeviceInfo, DeviceParam, DeviceTransport, DriverError, LightSource, ModeSupport, ObjectType,
-    RawRecorder, RecordingInfo, RecordingTarget, ScanConfig, ScannerCapabilities, ScannerDevice, TrackingMode,
+    Availability, DeviceInfo, DeviceParam, DeviceTransport, DriverError, LightSource, ModeInfo, ModeSupport, ModeText,
+    ObjectType, RawRecorder, RecommendedSetup, RecordingInfo, RecordingTarget, ScanConfig, ScannerCapabilities, ScannerDevice,
+    TrackingMode,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -224,6 +225,9 @@ impl MetroxDevice {
 fn capabilities(family: &str) -> ScannerCapabilities {
     let lasers = "the MetroX's laser-line modes are switched with vendor register commands over its HID \
                   channel, which this driver does not send yet";
+    // Every text below states only what `docs/protocol/metrox.md` measured (the conformance kit
+    // requires a source for a text that claims a distance or a status).
+    let doc = "docs/protocol/metrox.md";
     ScannerCapabilities {
         has_rgb_camera: false,
         has_imu: false,
@@ -255,9 +259,59 @@ fn capabilities(family: &str) -> ScannerCapabilities {
             ],
             object_types: vec![(ObjectType::General, Availability::Available), (ObjectType::Dark, Availability::Available)],
             combinations: Vec::new(),
+            info: ModeInfo {
+                lights: vec![(
+                    LightSource::FullFieldHd,
+                    ModeText {
+                        use_for: "Everyday objects: dense on-device depth (stream mode 1, 800x600)".into(),
+                        distance_mm: Some((DISTANCE_RANGE_MM.0 as u32, DISTANCE_RANGE_MM.1 as u32)),
+                        distance_note: "Sirgio Datum's scans put the object at 200-330 mm".into(),
+                        source: doc.into(),
+                        ..Default::default()
+                    },
+                )],
+                tracking: vec![(
+                    TrackingMode::Feature,
+                    ModeText {
+                        use_for: "ScanCraft's feature tracker on the depth frames; no markers needed".into(),
+                        source: doc.into(),
+                        ..Default::default()
+                    },
+                )],
+                objects: vec![
+                    (
+                        ObjectType::General,
+                        ModeText {
+                            use_for: format!("Light parts: {} us exposure, gain {} (the power-on values)", PRESET_GENERAL.0, PRESET_GENERAL.1),
+                            source: doc.into(),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        ObjectType::Dark,
+                        ModeText {
+                            use_for: format!("Dark matte parts: {} us exposure, gain {} (light parts then saturate)", PRESET_DARK.0, PRESET_DARK.1),
+                            source: doc.into(),
+                            ..Default::default()
+                        },
+                    ),
+                ],
+                recommended: Some(RecommendedSetup {
+                    light: LightSource::FullFieldHd,
+                    tracking: TrackingMode::Feature,
+                    object: ObjectType::General,
+                    why: "The only implemented combination; the power-on exposure suits light parts".into(),
+                }),
+            },
         },
         manual_exposure: true,
         camera_control: Vec::new(),
+        // No colour and no laser settings on this link: the colour camera is not read
+        // (`has_rgb_camera: false` already says so) and the laser-line modes are NotImplemented,
+        // so there is no pair to explain and no laser setting to offer.
+        color_off: Vec::new(),
+        laser_settings: Vec::new(),
+        laser_exposure_auto: Vec::new(),
     }
 }
 
@@ -411,6 +465,8 @@ fn link_thread(
                 ir_image: Some(image),
                 rgb_image: None,
                 average_distance_mm: median_depth_mm(&decoded.depth),
+                // Live distance telemetry from the depth frame, like the POP 4 driver does.
+                distance_samples_mm: decoded.depth.distance_samples_mm(),
                 imu: None,
             };
             if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(frame) {
@@ -569,7 +625,7 @@ impl ScannerDevice for MetroxDevice {
             DeviceParam::RgbExposure(_) | DeviceParam::RgbGain(_) => {
                 Err(DriverError::InvalidParameter("the MetroX's colour camera is not read by this driver".into()))
             }
-            DeviceParam::LaserPower(_) | DeviceParam::LaserMode(_) => Err(DriverError::InvalidParameter(
+            DeviceParam::LaserPower(_) | DeviceParam::LaserMode(_) | DeviceParam::LaserExposure(_) => Err(DriverError::InvalidParameter(
                 "projector and laser settings are not sent by this driver (vendor register commands)".into(),
             )),
             DeviceParam::TurntableSpeed(_) | DeviceParam::TurntableRotationAngle(_) => {
