@@ -827,9 +827,10 @@ fn trace_scene_at(orig: Vec3, dir: Vec3, scene: &SceneState) -> Option<RayHit> {
         }
     }
     // Static clutter in the world frame, never turned with the turntable
-    // ([`MockMotion::static_clutter`]): a box and a rim arc on the camera's azimuth (the rig's
-    // yaw; constant for a fixed scanner, so the clutter is static) — the near side, the static
-    // near-layer structure a live NoSupport pass sees in front of the object.
+    // ([`MockMotion::static_clutter`]): a box and a rim arc on the camera's base azimuth (the
+    // rig's yaw without `sway`; `SceneState::view_yaw` carries that base, not the per-frame
+    // swayed yaw, so the clutter stays world-fixed — review finding F8) — the near side, the
+    // static near-layer structure a live NoSupport pass sees in front of the object.
     if scene.static_clutter {
         // The camera's azimuth: at rig yaw 0 the camera sits at -Y, so the direction from the
         // platter axis to the camera is (sin yaw, -cos yaw).
@@ -1589,7 +1590,11 @@ impl MockDevice {
                 (0.0, TURNTABLE_ELEVATION_DEG, motion.camera_distance_mm.unwrap_or(TURNTABLE_DISTANCE_MM)),
                 |s| s.view(step),
             );
-            let scene = scene_of(angle, yaw);
+            // The clutter azimuth is the rig's base yaw (0.0), not the per-frame swayed yaw:
+            // the clutter is world-static, so with `sway` it must not rotate with the camera
+            // (review finding F8). Without sway the two are the same, so existing scenes are
+            // bit-identical.
+            let scene = scene_of(angle, 0.0);
             (CameraRig::looking(640, 512, yaw, elevation, distance), scene, true)
         };
         if motion.disturb_frames.is_some_and(|(a, b)| (a..=b).contains(&frame_index)) {
