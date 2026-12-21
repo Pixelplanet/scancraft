@@ -100,15 +100,19 @@ thread kept `last_time_ms`, so after a restart every frame was skipped as "time 
 advance" until the replayed clock caught up. A stream start now resets `last_time_ms` (and
 `last_sent_ms` as before) - right for every link: the USB and sim clocks keep advancing, a
 replay starts a new epoch. Also: the median frame interval uses `saturating_sub` (out-of-order
-`cap.log` times cannot underflow) and `parse_cap_log` lost its dead first parsing loop. The
-times are still matched to frame files by position, as the review noted - only the underflow
-was a bug.
+`cap.log` times cannot underflow) and `parse_cap_log` lost its dead first parsing loop. (Run 1
+left the position-based time matching open; run 2 fixed it - see the last paragraph here and
+section 5, finding 5.)
 
 Test `a_replay_restart_does_not_drop_frames` (in `tests/spec_device.rs`) plays a synthetic
 capture through `MetroxDevice` and asserts the first frame after a restart is the playback's
 first frame; it fails on the old code. Measured end to end on the replay conformance run with
 a synthetic 40-frame capture (section 3): **17.36 s without the reset vs 4.44 s with it**,
 the restart-affected checks going from ~5 s (frame timeout) each to 0.05-0.9 s.
+
+The remaining part of the point - `cap.log` times matched to frame files by position - was
+left open in run 1 and is fixed in run 2 (section 5, finding 5): the times are now matched by
+frame number.
 
 ### Point 8 - camparam rejects bad input (`src/camparam.rs`, commit `570dc5b`)
 
@@ -141,17 +145,18 @@ now; tests in `tests/spec_camparam.rs`.
 
 ## 3. Verification
 
-All run in this sandbox (Linux x86_64, rustc 1.99.1), no scanner attached.
+All run in this sandbox (Linux x86_64, rustc 1.99.1), no scanner attached. Run 2 (2026-12-21,
+after the review fixes of section 5) reran every check; the numbers below are run 2's.
 
 | Check | Result |
 | --- | --- |
-| `cargo test --release -p scancraft-driver-metrox` | 57 passed, 0 failed (8 suites: lib 5, conformance 3, camparam 10, device 5, frame 12, links 11, uvc 11) |
+| `cargo test --release -p scancraft-driver-metrox` | 63 passed, 0 failed (8 suites: lib 7, conformance 3, camparam 12, device 6, frame 12, links 12, uvc 11) |
 | `cargo test --release -p scancraft-driver` | 63 + 1 passed, 0 failed |
-| `cargo test --release --workspace -- --skip discovery` | **82 suites, 1935 passed, 0 failed, 58 ignored** (the ignored are the hardware- and data-gated tests). Summary lines: `test result: ok. 62 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out` (scancraft-driver lib, `discovery` skipped), `ok. 5 passed` (metrox lib), `ok. 3 passed` (conformance), `ok. 10 passed` (spec_camparam), `ok. 5 passed` (spec_device), `ok. 12 passed` (spec_frame), `ok. 11 passed` (spec_links), `ok. 11 passed` (spec_uvc); every suite `0 failed` |
-| `metrox_probe --sim` | RESULT: PASS, 30/30 frames, 2.71 fps, clean stop |
+| `cargo test --release --workspace -- --skip discovery` | **82 suites, 1941 passed, 0 failed, 58 ignored** (the ignored are the hardware- and data-gated tests). Summary lines: `test result: ok. 62 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out` (scancraft-driver lib, `discovery` skipped), `ok. 7 passed` (metrox lib), `ok. 3 passed` (conformance), `ok. 12 passed` (spec_camparam), `ok. 6 passed` (spec_device), `ok. 12 passed` (spec_frame), `ok. 12 passed` (spec_links), `ok. 11 passed` (spec_uvc); every suite `0 failed` |
+| `metrox_probe --sim` | RESULT: PASS, 30/30 frames, 2.70 fps, clean stop |
 | `metrox_probe --replay <capture>` | RESULT: PASS, 30/30 frames, pairs held back (400 ms gaps), clean stop |
 | Conformance kit, simulator link | 11 passed, 0 failed, 0 skipped (no check skipped) |
-| Conformance kit, replay link (synthetic 40-frame capture, `SCANCRAFT_METROX_DATA`) | 11 passed, 0 failed, 0 skipped; the recorded-capture stream test delivers 8 frames with 400 ms gaps and 3.8 M points in the working range |
+| Conformance kit, replay link (synthetic 40-frame capture, `SCANCRAFT_METROX_DATA`) | 11 passed, 0 failed, 0 skipped; the recorded-capture stream test delivers 8 frames with 400 ms gaps and 3,839,936 points in the working range |
 | Replay conformance run, point 7 before/after | 17.36 s without the `last_time_ms` reset (recording 5.26 s, disconnect_after_errors 5.04 s, pause_resume 4.05 s - each hitting the 5 s frame timeout) vs 4.44 s with it (0.87 / 0.05 / 1.25 s); the remaining time is the recorded 400 ms frame cadence itself |
 | `cargo clippy -p scancraft-driver-metrox --all-targets --no-deps -- -D warnings` | clean |
 | Miri (nightly 2026-12-20) on the pure parts | lib tests 5/5, `spec_camparam` 10/10, `spec_uvc` 11/11 and 8 of 12 `spec_frame` tests pass under Miri, no UB flagged in any completed test. The remaining `spec_frame` tests decode multi-megapixel frames (mode 5 is 1600x2400, mode 6 1600x3600) and take tens of minutes each under interpretation, so the run was stopped after 35 min on the mode-5 test; those paths are the contributor's decode code, untouched by this branch except one clippy cast. The review-relevant pure logic (the point 1/2/6 bookkeeping split out of the callbacks, the point 3 descriptor walk, the point 5/8 camparam parsing/redaction) is fully covered. The FFI paths cannot run under Miri at all (section 4) |
@@ -176,13 +181,101 @@ a dev-side cleanup rather than renaming shared methods inside a PR-fix branch; w
 
 - **All libusb paths in `src/usb.rs`** (transfer submission, the isochronous ring, stall
   recovery, cancel waits, the unplug scenarios of points 1-2): no MetroX (and no USB device
-  at all) in the sandbox. The ownership and error logic was reasoned through and everything
-  splittable out of the callbacks is unit-tested (`StreamState::finish_transfer` and friends);
-  the FFI paths themselves need a run on the author's scanner.
-- **Miri on the FFI parts**: Miri cannot execute the libusb calls, so only the pure tests run
-  under it (section 3).
+  at all) in the sandbox. The ownership scheme around them is now Miri-checked with fake
+  transfers (section 5, finding 2) and everything splittable out of the callbacks is
+  unit-tested (`StreamState::finish_transfer` and friends); the FFI calls themselves
+  (submit, cancel, `handle_events`) still need a run on the author's scanner.
+- **Miri on the FFI parts**: Miri cannot execute the libusb calls, so those never run under
+  it; everything around them that can be driven without libusb now is (section 3, section 5).
 - **The Windows link**: the crate has no Windows USB link (the README says so); the
   cross-build only proves the crate compiles for `x86_64-pc-windows-msvc` without the Linux
   `rusb` dependency.
 - Real-scanner behaviour of the new capability values (section 1): the mode text and ranges
   come from the contributor's protocol notes, not from a maintainer-run scanner.
+
+## 5. Review of this branch (run 2, 2026-12-21)
+
+An independent review of the run-1 commits (`origin/agent/metrox-pr1...d6073df`) returned 6
+findings (0 high, 2 medium, 4 low). Each was checked against the code; **all six held and all
+six are fixed** in run-2 commits `7532966`, `0907333`, `a569739`, `4c444e5` (plus the
+comment-only `79c6145`), each with a regression test that was run against the pre-fix code
+(the fixed file swapped out via `git show HEAD:...`) and fails there.
+
+### Finding 1 (medium) - `user_data` derived from a Box reborrow: holds, fixed (`7532966`)
+
+The review was right: `start_stream` took `user = &mut *stream as *mut Stream` before the loop
+that pushes into `stream.buffers` / `stream.transfers`. Under Stacked Borrows those pushes
+reborrow the Box and pop the earlier tag, and `Box::into_raw` yields a different one - the
+callbacks then wrote through a stale `user_data`. The allocation is now built by
+`alloc_stream`: the transfers are filled while the Box is owned normally, `Box::into_raw`
+hands the allocation to the raw pointer, and every `user_data` is derived from that final raw
+pointer and set afterwards.
+
+Miri also caught a second aliasing bug in the same path that the review missed:
+`iso_packet_desc` is a **zero-length array field**, so `(*t).iso_packet_desc.as_mut_ptr()` /
+`.as_ptr()` is a zero-size retag whose tag covers no bytes - writing/reading the trailing
+descriptors through it is UB under Stacked Borrows. Both sites (`alloc_stream`,
+`transfer_done`) now use `addr_of_mut!` / `addr_of!`, which keep the transfer pointer's own
+tag.
+
+### Finding 2 (medium) - the ownership claim was reasoning only: holds, fixed (`7532966`)
+
+`alloc_stream` takes the transfer allocator as a parameter, so the tests drive the real
+ownership code with a fake `libusb_alloc_transfer` (a zeroed Rust allocation with room for
+the iso descriptors) and hand-called callbacks: link-side raw-pointer writes interleaved with
+callback writes through `user_data`
+(`stream_ownership_holds_when_the_callback_writes_through_user_data`), and the payload path
+delivering a whole frame through `user_data`
+(`a_hand_called_callback_delivers_a_frame_through_user_data`). Both pass under Miri. Teeth
+verified: with the old user-from-Box pattern restored, Miri aborts with "Undefined Behavior:
+trying to retag from `<tag>` for Unique permission at `alloc...[0x0]`, but that tag does not
+exist in the borrow stack" - exactly the review's scenario. What still cannot run under Miri:
+the libusb calls themselves (submit, cancel, `handle_events`).
+
+### Finding 3 (low) - Drop released the context with transfers in flight: holds, fixed (`7532966`)
+
+`UsbLink`'s `ctx` / `handle` are `ManuallyDrop` now; `Drop` leaks both (and releases no
+interface) when the link is `unusable` - a timed-out cancel leaves the leaked stream's
+transfers possibly live inside libusb, and libusb_close / libusb_exit with transfers in
+flight is undefined. The OS reclaims them at process exit. On the normal path the handle is
+dropped before the context (libusb_close before libusb_exit).
+
+### Finding 4 (low) - `set_parameter` error path left `settings_sent` stale: holds, fixed (`0907333`)
+
+A failed `set_control` (the write may have partly happened - the device took the value and
+the read-back failed) returned early without touching `settings_sent`, so the next
+`start_scan` trusted the stale pair and sent nothing. The error path now clears
+`settings_sent`, like the attach error path in `start_scan`. Test
+`a_failed_set_parameter_clears_the_sent_settings` (exposure and gain) fails on the old code
+with exactly that symptom (no writes on the next start).
+
+### Finding 5 (low) - cap.log position matching (the rest of point 7): holds, fixed (`4c444e5`)
+
+`parse_cap_log` now matches times to frame files **by frame number** (the completion lines
+name it, the file names carry the same counter) instead of by position; a deleted frame file
+or an extra log line no longer shifts every later frame's time. A frame with no log line
+makes the timing unknown (the caller's even 200 ms spacing); a log without any frame number
+keeps the old positional matching. Test
+`cap_log_times_are_matched_by_frame_number_not_position` fails on the old code (frame 7 got
+200 ms instead of 400 ms). This closes the last open part of review point 7.
+
+### Finding 6 (low) - `redact_serial` gaps and the `Debug` derive: holds, fixed (`a569739`)
+
+The deviceID emptying needed valid UTF-8 and a key at the line start; flow-style YAML
+(`{deviceID: ...}`) or a non-UTF-8 file kept the value, and only the exact USB serial string
+was zeroed there - a deviceID differing from it survived into the shared project copies. A
+byte-scan catch-all now blanks every `deviceID` value in place (key positions only - line
+start, `{` or `,` - so a `deviceID:` inside another key's quoted value is left alone); the
+line pass is unchanged for well-formed files. `CamParam`'s derived `Debug` printed the real
+`device_id`; it is a manual impl now that shows `<redacted>`. Tests: flow-style, non-UTF-8
+and quoted-value redaction (the first two fail on the old code) and a Debug-output test.
+
+### Review claims checked and not actioned
+
+- The review's clippy note (6 lints in `scancraft-driver/src/mock.rs` without `--no-deps`):
+  confirmed pre-existing on `dev` with this toolchain, outside this diff - unchanged from
+  run 1 (section 3, clippy note).
+- Capability fields honest (empty `color_off` / `laser_settings` / `laser_exposure_auto`,
+  `LaserExposure` refused): re-checked, no change needed.
+- The review found no high findings; nothing in its verification section contradicted run
+  1's numbers.
