@@ -36,9 +36,16 @@ const TUNED_CONTRAST: f32 = 0.3;
 /// The vase scenes frame the object large, as an operator framing a part does (see the report:
 /// at the default 330 mm the object is a small part of the whole frame a NoSupport pass
 /// registers and the static platter and desk outvote it in both colour and ICP, which no live
-/// pass shows). 150 mm puts the vase over most of the frame; the depth window opens to 80 mm.
+/// pass shows). 150 mm puts the vase over most of the frame.
 const VASE_CAMERA_DISTANCE_MM: f32 = 150.0;
+/// The depth window of the vase scenes. The near limit stays open (80 mm) so it never cuts
+/// through the turning vase — a near edge fixed to the sensor pulls tracking towards "no motion"
+/// (mock.rs). The far limit is the live POP 4 Full-field window's 500 mm scaled by the framing
+/// (150/330): with the far limit open (450 mm) the static far desk and wall fill a NoSupport
+/// pass, the final pose stops following colour (share 0.007 against live C2's 0.50) and the pass
+/// freezes — which no live pass shows (report section "Scene framing").
 const VASE_NEAR_MM: f32 = 80.0;
+const VASE_FAR_MM: f32 = 500.0 * VASE_CAMERA_DISTANCE_MM / 330.0;
 
 static SHT_BEFORE: TurnProfile = TurnProfile::Uneven { amp: 0.6, period_frames: 60.0 };
 static SHT_AFTER: TurnProfile = TurnProfile::StopGo { run: 90, stop: 30 };
@@ -59,8 +66,9 @@ struct SceneSpec {
     frames: u64,
     force_no_support: bool,
     expect: Expect,
-    /// The depth window's near limit (the far limit is 450 mm throughout).
+    /// The depth window's near and far limits (mm).
     near: f32,
+    far: f32,
 }
 
 struct SceneRun {
@@ -131,15 +139,16 @@ fn forced(name: &'static str, config: ScanConfig, motion: MockMotion, frames: u6
         force_no_support: true,
         expect: Expect::EveryFrame(Some(TurntableState::NoSupport)),
         near,
+        far: 450.0,
     }
 }
 
 fn sc2(frames: u64) -> SceneSpec {
-    forced("SC2", color_config(TurntableMode::TurntableContinuous), sc2_motion(0.25), frames, VASE_NEAR_MM)
+    forced("SC2", color_config(TurntableMode::TurntableContinuous), sc2_motion(0.25), frames, VASE_NEAR_MM).with_far(VASE_FAR_MM)
 }
 
 fn sc3(frames: u64) -> SceneSpec {
-    forced("SC3", color_config(TurntableMode::TurntableContinuous), sc2_motion(0.75), frames, VASE_NEAR_MM)
+    forced("SC3", color_config(TurntableMode::TurntableContinuous), sc2_motion(0.75), frames, VASE_NEAR_MM).with_far(VASE_FAR_MM)
 }
 
 fn sc60(frames: u64) -> SceneSpec {
@@ -175,13 +184,14 @@ fn sxc(frames: u64) -> SceneSpec {
         force_no_support: false,
         expect: Expect::Reaches(TurntableState::Cropped),
         near: 150.0,
+        far: 450.0,
     }
 }
 
 fn sht(frames: u64) -> SceneSpec {
     let mut motion = sc2_motion(0.25);
     motion.turn_profile = TurnProfile::Switch { at: 240, before: &SHT_BEFORE, after: &SHT_AFTER };
-    forced("SHT", color_config(TurntableMode::TurntableContinuous), motion, frames, VASE_NEAR_MM)
+    forced("SHT", color_config(TurntableMode::TurntableContinuous), motion, frames, VASE_NEAR_MM).with_far(VASE_FAR_MM)
 }
 
 fn scs(frames: u64) -> SceneSpec {
@@ -210,6 +220,7 @@ fn shh(frames: u64) -> SceneSpec {
         force_no_support: false,
         expect: Expect::EveryFrame(None),
         near: VASE_NEAR_MM,
+        far: VASE_FAR_MM,
     }
 }
 
@@ -218,12 +229,17 @@ impl SceneSpec {
         self.name = name;
         self
     }
+
+    fn with_far(mut self, far: f32) -> Self {
+        self.far = far;
+        self
+    }
 }
 
 /// One scene run: every frame's pose, truth, colour record, fit diagnostic and span timings.
 fn run_scene(spec: &SceneSpec, options: &PipelineOptions) -> SceneRun {
     let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut pipeline = pipeline_with(&spec.config, spec.near, 450.0, options).expect("pipeline builds");
+    let mut pipeline = pipeline_with(&spec.config, spec.near, spec.far, options).expect("pipeline builds");
     if spec.force_no_support {
         pipeline.force_turntable_no_support(None);
     }
@@ -565,7 +581,7 @@ fn cg_sht_s1_anchor_edge() {
 #[ignore]
 fn cg_feature_twins_are_bit_identical() {
     let specs = [
-        forced("F-SC2", feature_config(TurntableMode::TurntableContinuous), sc2_motion(0.25), 120, VASE_NEAR_MM),
+        forced("F-SC2", feature_config(TurntableMode::TurntableContinuous), sc2_motion(0.25), 120, VASE_NEAR_MM).with_far(VASE_FAR_MM),
         forced(
             "F-SC60",
             feature_config(TurntableMode::TurntableContinuous),
@@ -588,6 +604,7 @@ fn cg_feature_twins_are_bit_identical() {
             force_no_support: false,
             expect: Expect::Reaches(TurntableState::Cropped),
             near: 150.0,
+            far: 450.0,
         },
     ];
     for spec in &specs {
@@ -642,6 +659,7 @@ fn cg_texture_tuning() {
                     Expect::Reaches(TurntableState::Cropped)
                 },
                 near: VASE_NEAR_MM,
+                far: VASE_FAR_MM,
             };
             let run = run_scene(&spec, &off());
             let max_inl = run.recs.iter().map(|r| r.inliers).max().unwrap_or(0);
