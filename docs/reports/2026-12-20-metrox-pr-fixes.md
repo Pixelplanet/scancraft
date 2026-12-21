@@ -1,4 +1,4 @@
-# MetroX driver (PR #1): compile against `dev` and the 2026-12-16 review points (2026-12-20)
+# MetroX driver (PR #1): compile against `dev` and the 2026-12-16 review points (2026-12-20; run 2 review follow-up 2026-12-21, section 5)
 
 Branch `agent/j-20261221-160916-9949` on top of `agent/metrox-pr1` (the PR branch, `origin/dev`
 already merged there). Scope: `crates/scancraft-driver-metrox` (plus one field in
@@ -159,13 +159,15 @@ after the review fixes of section 5) reran every check; the numbers below are ru
 | Conformance kit, replay link (synthetic 40-frame capture, `SCANCRAFT_METROX_DATA`) | 11 passed, 0 failed, 0 skipped; the recorded-capture stream test delivers 8 frames with 400 ms gaps and 3,839,936 points in the working range |
 | Replay conformance run, point 7 before/after | 17.36 s without the `last_time_ms` reset (recording 5.26 s, disconnect_after_errors 5.04 s, pause_resume 4.05 s - each hitting the 5 s frame timeout) vs 4.44 s with it (0.87 / 0.05 / 1.25 s); the remaining time is the recorded 400 ms frame cadence itself |
 | `cargo clippy -p scancraft-driver-metrox --all-targets --no-deps -- -D warnings` | clean |
-| Miri (nightly 2026-12-20) on the pure parts | lib tests 5/5, `spec_camparam` 10/10, `spec_uvc` 11/11 and 8 of 12 `spec_frame` tests pass under Miri, no UB flagged in any completed test. The remaining `spec_frame` tests decode multi-megapixel frames (mode 5 is 1600x2400, mode 6 1600x3600) and take tens of minutes each under interpretation, so the run was stopped after 35 min on the mode-5 test; those paths are the contributor's decode code, untouched by this branch except one clippy cast. The review-relevant pure logic (the point 1/2/6 bookkeeping split out of the callbacks, the point 3 descriptor walk, the point 5/8 camparam parsing/redaction) is fully covered. The FFI paths cannot run under Miri at all (section 4) |
-| `packaging/cross/build_windows.sh` (Windows cross-build) | PASS: `SCANCRAFT_ACCEPT_MSVC_LICENSE=1 SKIP_INSTALLER=1` (installer/Wine skipped) built the app + tool crates for `x86_64-pc-windows-msvc` in 1270 s, produced `scancraft-0.4.0-windows-x64.zip` with passing PE checks (static C runtime, icon, version resource, embedded commit `f5094ca`). Prerequisites installed in the sandbox: clang/lld/llvm, cargo-about 0.6.6, cargo-deny 0.18.4; the MSVC CRT/SDK download from Microsoft works |
-| MetroX crate itself for Windows (not an app dependency yet, so the script does not reach it) | `cargo-xwin build --release --target x86_64-pc-windows-msvc -p scancraft-driver-metrox --all-targets`: lib, all 6 test binaries and `metrox_probe` compile and link (only benign LNK4099 "cannot find CRT PDB" linker notes). `src/usb.rs` is `#[cfg(target_os = "linux")]`, so the point 1/2/6 code is not part of the Windows build |
+| Miri (nightly 2026-12-20) on the pure parts | run 2: **lib 7/7** (1.5 s - including the two new stream-ownership tests of section 5, finding 2), **`spec_camparam` 12/12** (22 s), **`spec_uvc` 11/11** (3.4 s) and **`spec_frame` 9/9** of the tests run (29 min; the 3 skipped decode multi-megapixel frames - all six modes, mode 5, mode 3 stacked - and take tens of minutes each under interpretation, as run 1 found when it stopped on the mode-5 test after 35 min). No UB flagged in any completed test. The ownership scheme around the libusb FFI is now Miri-checked with fake transfers (section 5); the FFI calls themselves cannot run under Miri (section 4) |
+| `packaging/cross/build_windows.sh` (Windows cross-build) | PASS in run 2 as well: `SCANCRAFT_ACCEPT_MSVC_LICENSE=1 SKIP_INSTALLER=1 OUT=/tmp/dist-windows TARGET_DIR=/tmp/win-target CACHE=/tmp/win-cache` - cargo build 84 s (warm cache; run 1 cold was 1270 s), zip 51 s, PE checks pass (static C runtime, icon, version resource, embedded commit `caba9ee`), exit 0. Prerequisites from run 1 still in the sandbox (clang/lld/llvm, cargo-about 0.6.6, cargo-deny 0.18.4, cargo-xwin 0.24.2 + MSVC CRT/SDK cache); `api.clearlydefined.io` is unreachable from the sandbox (cargo-about warns, non-fatal, same as run 1) |
+| MetroX crate itself for Windows (not an app dependency yet, so the script does not reach it) | run 2: `cargo-xwin build --release --target x86_64-pc-windows-msvc -p scancraft-driver-metrox --all-targets` (same xwin flags/cache as the script): PASS in 14 s - lib, all 6 test binaries and `metrox_probe` compile and link, only benign LNK4099 "cannot find CRT PDB" linker notes. `src/usb.rs` is `#[cfg(target_os = "linux")]`, so the point 1/2/6 code is not part of the Windows build |
 
 The replay capture used above is synthetic (generated with `SimLink::render` + a `cap.log` with
-pair timing, outside the repo); no real recording was available. Every new regression test was
-also run against the pre-fix code (via `git stash` of the fixed file) and fails there.
+pair timing, outside the repo); no real recording was available. Every new regression test -
+run 1's and run 2's (section 5) - was also run against the pre-fix code (the fixed file swapped
+out via `git show HEAD:...`) and fails there; the fixed file was restored and re-verified after
+each check.
 
 ### Clippy note
 
