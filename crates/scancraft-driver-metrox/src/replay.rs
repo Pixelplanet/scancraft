@@ -6,7 +6,9 @@
 //!   frame per file including the 16-byte header; `<n>` is a decimal counter of any width (3 to 6
 //!   digits: sort numerically, not by name);
 //! - optional `<dir>/cap.log` with lines `[<seconds>] frame <n> complete ...` (other lines are
-//!   ignored): the host time of each frame. Without it frames are 200 ms apart.
+//!   ignored): the host time of each frame, matched to the frame files by the frame number
+//!   `<n>` (a log without frame numbers falls back to matching by position). Without it frames
+//!   are 200 ms apart.
 //! - the calibration file is given separately (it is the scanner's, kept outside any repository).
 //!
 //! Recordings never go into the ScanCraft repository; tests find one through an environment
@@ -90,7 +92,7 @@ impl ReplayLink {
         let camparam_data = std::fs::read(camparam)?;
         
         // Parse cap.log for timestamps (or default to 200ms intervals)
-        let times_ms = parse_cap_log(dir, frames.len()).unwrap_or_else(|| {
+        let times_ms = parse_cap_log(dir, &frames).unwrap_or_else(|| {
             if frames.len() <= 1 {
                 vec![0u64; frames.len()]
             } else {
@@ -314,40 +316,66 @@ fn parse_size_from_name(name: &str) -> io::Result<(u32, u32)> {
     Ok((w, h))
 }
 
-fn parse_cap_log(dir: &Path, frame_count: usize) -> Option<Vec<u64>> {
+fn parse_cap_log(dir: &Path, frames: &[PathBuf]) -> Option<Vec<u64>> {
     let log_path = dir.join("cap.log");
     if !log_path.is_file() {
         return None;
     }
 
     let content = std::fs::read_to_string(log_path).ok()?;
-    // Only the frame completion lines ("[<seconds>] frame <n> complete ...") carry a time; the
-    // times are matched to the frame files by position, in log order.
-    let mut times: Vec<f64> = Vec::new();
+    // Only the frame completion lines ("[<seconds>] frame <n> complete ...") carry a time.
+    let mut numbered: Vec<(i64, f64)> = Vec::new();
+    let mut positional: Vec<f64> = Vec::new();
     for line in content.lines() {
         if !line.contains("frame") || !line.contains("complete") {
             continue;
         }
-        if let Some(bracket_start) = line.find('[') {
-            if let Some(bracket_end) = line[bracket_start..].find(']') {
-                let time_str = &line[bracket_start + 1..bracket_start + bracket_end];
-                // Remove a trailing 's' if present (e.g. "2.0s" -> "2.0")
-                let clean_time = time_str.strip_suffix('s').unwrap_or(time_str);
-                if let Ok(t) = clean_time.parse::<f64>() {
-                    times.push(t);
-                }
-            }
+        let Some(bracket_start) = line.find('[') else { continue };
+        let Some(bracket_end) = line[bracket_start..].find(']') else { continue };
+        let time_str = &line[bracket_start + 1..bracket_start + bracket_end];
+        // Remove a trailing 's' if present (e.g. "2.0s" -> "2.0")
+        let Ok(t) = time_str.strip_suffix('s').unwrap_or(time_str).parse::<f64>() else { continue };
+        // The completion line names its frame number (the first token after "frame ").
+        let number = line
+            .find("frame ")
+            .and_then(|p| line[p + "frame ".len()..].split_whitespace().next())
+            .and_then(|tok| tok.parse::<i64>().ok());
+        match number {
+            Some(n) => numbered.push((n, t)),
+            None => positional.push(t),
         }
     }
 
-    if times.is_empty() || times.len() < frame_count {
+    // The times are matched to the frame files by frame number, not by position (review point
+    // 7): a deleted frame file or an extra log line must not shift every later frame's time.
+    // Each file's counter looks up its own line; a frame with no line makes the whole timing
+    // unknown (None -> the caller's even spacing). A log without any frame number keeps the
+    // old positional matching.
+    let times: Vec<f64> = if numbered.is_empty() {
+        if positional.len() < frames.len() {
+            return None;
+        }
+        positional.iter().take(frames.len()).copied().collect()
+    } else {
+        let mut by_number = std::collections::HashMap::new();
+        for (n, t) in &numbered {
+            by_number.insert(*n, *t); // a repeated number: the last line wins
+        }
+        let mut times = Vec::with_capacity(frames.len());
+        for f in frames {
+            times.push(*by_number.get(&extract_counter(f))?);
+        }
+        times
+    };
+    if times.is_empty() {
         return None;
     }
 
-    // Milliseconds relative to the first timestamp. A line earlier than the first clamps to 0
-    // (the float-to-int cast saturates), so out-of-order log lines cannot wrap around.
+    // Milliseconds relative to the first frame's timestamp. A line earlier than the first
+    // clamps to 0 (the float-to-int cast saturates), so out-of-order log lines cannot wrap
+    // around.
     let base = times[0];
-    Some(times.iter().take(frame_count).map(|&t| ((t - base) * 1000.0).round() as u64).collect())
+    Some(times.iter().map(|&t| ((t - base) * 1000.0).round() as u64).collect())
 }
 
 fn calculate_median_interval(times: &[u64]) -> u64 {

@@ -236,6 +236,38 @@ fn replay_finds_frames_directly_in_the_folder() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Review point 7 follow-up: cap.log times were matched to the frame files by position, so a
+/// deleted frame file (or an extra log line) shifted every later frame's time. Each file's
+/// counter now looks up its own log line.
+#[test]
+fn cap_log_times_are_matched_by_frame_number_not_position() {
+    let d = temp_dir("caplog-numbers");
+    std::fs::write(d.join("camparam.yaml"), sim::SIM_CAMPARAM).unwrap();
+    // Frames 5 and 7 on disk (6 was deleted); the log still lists all three.
+    for (k, n) in [5u64, 7].into_iter().enumerate() {
+        std::fs::write(d.join("in").join(format!("f_800x600_{n:03}.y16")), SimLink::render(mode(1), k as u64)).unwrap();
+    }
+    std::fs::write(
+        d.join("cap.log"),
+        "[100.00] frame 5 complete (960000 bytes)\n[100.20] frame 6 complete (960000 bytes)\n[100.40] frame 7 complete (960000 bytes)\n",
+    )
+    .unwrap();
+    let l = ReplayLink::open(&d, &d.join("camparam.yaml")).unwrap();
+    assert_eq!(l.times_ms(), &[0, 400], "frame 7 keeps its own time (position matching gave it 200)");
+    let _ = std::fs::remove_dir_all(&d);
+
+    // A frame with no log line at all: the timing is unknown, so the even 200 ms spacing.
+    let d2 = temp_dir("caplog-missing");
+    std::fs::write(d2.join("camparam.yaml"), sim::SIM_CAMPARAM).unwrap();
+    for (k, n) in [5u64, 7].into_iter().enumerate() {
+        std::fs::write(d2.join("in").join(format!("f_800x600_{n:03}.y16")), SimLink::render(mode(1), k as u64)).unwrap();
+    }
+    std::fs::write(d2.join("cap.log"), "[100.00] frame 5 complete (960000 bytes)\n").unwrap();
+    let l2 = ReplayLink::open(&d2, &d2.join("camparam.yaml")).unwrap();
+    assert_eq!(l2.times_ms(), &[0, 200], "a frame without a log line falls back to even spacing");
+    let _ = std::fs::remove_dir_all(&d2);
+}
+
 // ---------------------------------------------------------------- a real recording (optional)
 
 /// `SCANCRAFT_METROX_DATA` + `SCANCRAFT_METROX_CAMPARAM`: the first 20 frames of a real mode-1
