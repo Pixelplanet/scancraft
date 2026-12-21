@@ -114,8 +114,14 @@ pub struct ColorPoseEstimator {
 impl ColorPoseEstimator {
     /// `min_mm` / `max_mm`: depth range used to give features 3D points.
     pub fn new(min_mm: f32, max_mm: f32) -> Self {
+        Self::with_config(min_mm, max_mm, ColorTrackerConfig::default())
+    }
+
+    /// On an explicit tracker config (the colour-geometry stages); the depth range still wins
+    /// over the config's own.
+    pub fn with_config(min_mm: f32, max_mm: f32, config: ColorTrackerConfig) -> Self {
         Self {
-            tracker: ColorTracker::new(ColorTrackerConfig { min_depth_mm: min_mm, max_depth_mm: max_mm, ..ColorTrackerConfig::default() }),
+            tracker: ColorTracker::new(ColorTrackerConfig { min_depth_mm: min_mm, max_depth_mm: max_mm, ..config }),
             fixed_min_inliers: 100,
             fixed_max_rms_px: 1.8,
             volume: None,
@@ -219,6 +225,10 @@ impl PoseEstimator for ColorPoseEstimator {
 
     fn colour_record(&self) -> Option<ColourFrameRecord> {
         self.last_record
+    }
+
+    fn colour_tracker_config(&self) -> Option<ColorTrackerConfig> {
+        Some(self.tracker.config.clone())
     }
 
     fn observe(&mut self, _frame: &SensorFrame, status: &TrackingStatus) {

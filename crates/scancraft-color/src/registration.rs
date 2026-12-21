@@ -78,6 +78,29 @@ impl DepthInColor {
         z.is_finite().then_some(z)
     }
 
+    /// Min and max depth (mm) over the finite cells of the 3x3 neighbourhood of the cell
+    /// nearest to `px`, or `None` when no cell in it has depth. A wide range means the pixel
+    /// sits on a depth discontinuity (a silhouette edge).
+    pub fn depth_range_at(&self, px: Vec2) -> Option<(f32, f32)> {
+        let (x, y) = (px.x.round() as isize, px.y.round() as isize);
+        let (mut lo, mut hi, mut found) = (f32::INFINITY, f32::NEG_INFINITY, false);
+        for dy in -1..=1isize {
+            for dx in -1..=1isize {
+                let (xx, yy) = (x + dx, y + dy);
+                if xx < 0 || yy < 0 || xx as usize >= self.width || yy as usize >= self.height {
+                    continue;
+                }
+                let z = self.z[yy as usize * self.width + xx as usize];
+                if z.is_finite() {
+                    found = true;
+                    lo = lo.min(z);
+                    hi = hi.max(z);
+                }
+            }
+        }
+        found.then_some((lo, hi))
+    }
+
     /// Fraction of cells with depth.
     pub fn coverage(&self) -> f32 {
         self.z.iter().filter(|z| z.is_finite()).count() as f32 / self.z.len().max(1) as f32

@@ -199,6 +199,10 @@ impl PoseEstimator for DotsPose {
         self.inner.colour_estimator_stats()
     }
 
+    fn colour_tracker_config(&self) -> Option<scancraft_color::ColorTrackerConfig> {
+        self.inner.pose.as_ref().and_then(|p| p.colour_tracker_config())
+    }
+
     fn restart(&mut self) {
         self.inner_region = None;
         self.region_seen = false;
@@ -274,6 +278,18 @@ mod tests {
     use glam::{Quat, Vec3};
     use scancraft_core::{ColorCamera, ColorFrame, PinholeIntrinsics, Point3D, PointCloud, RgbImage};
     use scancraft_slam::TrackingStatus;
+
+    #[test]
+    fn the_inner_colour_estimator_never_sees_the_colour_geometry_options() {
+        // Cross Lines + Color builds its inner pipeline directly (`DotsPose::new`), not through
+        // `pipeline_with`: the colour-geometry options have no path to it, whatever the outer
+        // options say. The inner estimator must stay on the legacy config.
+        let dots = DotsPose::new(150.0, 450.0, true);
+        let cfg = dots.colour_tracker_config().expect("the dots run a colour estimator");
+        assert_eq!(cfg.anchor, scancraft_color::KeyframeAnchor::FinalPose);
+        assert_eq!(cfg.forced_keyframe_min_step, None);
+        assert_eq!(cfg.edge_reject_mm, None);
+    }
 
     /// World points the scanner looks at: a wall at y = 300 and a slanted board in front of it.
     fn world_points() -> Vec<Vec3> {

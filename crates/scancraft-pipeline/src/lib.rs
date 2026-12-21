@@ -446,6 +446,13 @@ pub trait PoseEstimator: Send {
     fn colour_stats(&self) -> Option<color::ColourEstimatorStats> {
         None
     }
+    /// Tests only: the colour tracker's config, when this estimator runs colour tracking (the
+    /// dot pattern delegates to its inner estimator). Used to assert the colour-geometry
+    /// options never reach an estimator they must not act on.
+    #[doc(hidden)]
+    fn colour_tracker_config(&self) -> Option<scancraft_color::ColorTrackerConfig> {
+        None
+    }
     /// What the colour estimator did with the last frame (proposal, withheld, support, the
     /// accept event), for the replay's colour_diag.csv and tests (S0 diagnostics). `None`
     /// for other estimators and for frames without a colour image.
@@ -1423,6 +1430,99 @@ pub struct PipelineOptions {
     /// the pass (`PassMeta::marker_line_pieces`, the optional pass field of the same name) and
     /// the capture record keeps it per session.
     pub marker_line_pieces: bool,
+    /// The colour+geometry tracking changes (plan `docs/reports/2026-12-21-colour-geometry-s1.md`).
+    /// Off by default; applies only to plain Color tracking (never Feature, Marker or the laser
+    /// dots). A pass replays with the version its capture record names.
+    pub colour_geometry: ColourGeometryOptions,
+}
+
+/// Where the colour-geometry changes apply ([`PipelineOptions::colour_geometry`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColourGeometryScope {
+    /// Nowhere: the pipeline behaves exactly as before.
+    #[default]
+    Off,
+    /// Plain Color tracking on a turntable mode.
+    Turntable,
+    /// Also handheld Color tracking (only the keyframe anchoring and the edge rejection act
+    /// there; there is no turntable filter).
+    All,
+}
+
+/// The colour+geometry tracking changes, stage by stage. Only the fields of the stages built so
+/// far exist; later stages (S2 static guard, S3/S4 joint fit, S5 keyframe database) add theirs.
+/// Everything is off by default.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ColourGeometryOptions {
+    /// Where the changes apply.
+    pub scope: ColourGeometryScope,
+    /// S1: anchor colour keyframes at the colour proposal instead of the final (ICP) pose, with
+    /// forced keyframes below the inlier floor spaced by a minimum step.
+    pub anchor_at_proposal: bool,
+    /// S1: drop colour features on depth edges (silhouettes) from the 3D correspondences.
+    pub edge_reject: bool,
+}
+
+impl ColourGeometryOptions {
+    /// Everything off.
+    pub fn off() -> Self {
+        Self::default()
+    }
+
+    /// The stages built so far, on turntable Color passes (S1: anchor + edge reject). Later
+    /// stages extend this when they land.
+    pub fn recommended() -> Self {
+        Self { scope: ColourGeometryScope::Turntable, anchor_at_proposal: true, edge_reject: true }
+    }
+
+    /// Parses a comma list: `anchor`, `edge`, `all-scope`, `off`. The scope is Turntable when any
+    /// option is on, unless `all-scope` is given. Tokens of stages not built yet (`guard`,
+    /// `joint`, `veto`, `cgate`, `db`) are refused: silently ignoring one would run a pass with
+    /// less than its name says.
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let mut out = Self::off();
+        let mut any = false;
+        for token in spec.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            match token {
+                "anchor" => {
+                    out.anchor_at_proposal = true;
+                    any = true;
+                }
+                "edge" => {
+                    out.edge_reject = true;
+                    any = true;
+                }
+                "all-scope" => {
+                    out.scope = ColourGeometryScope::All;
+                    any = true;
+                }
+                "off" => return Ok(Self::off()),
+                other => {
+                    return Err(format!(
+                        "unknown colour-geometry option '{other}' (built: anchor, edge, all-scope, off; not built yet: guard, joint, veto, cgate, db)"
+                    ))
+                }
+            }
+        }
+        if any && out.scope == ColourGeometryScope::Off {
+            out.scope = ColourGeometryScope::Turntable;
+        }
+        Ok(out)
+    }
+}
+
+/// The colour-geometry options that act on a pipeline for `config`: plain Color tracking only,
+/// on a turntable mode for scope Turntable, on any mode for scope All. Every other tracking mode
+/// (Feature, Marker, Global Marker, the laser dots) never sees them.
+fn colour_geometry_for(config: &ScanConfig, options: &PipelineOptions) -> ColourGeometryOptions {
+    let cg = options.colour_geometry;
+    if cg.scope == ColourGeometryScope::Off || config.tracking != TrackingMode::Color {
+        return ColourGeometryOptions::off();
+    }
+    if cg.scope == ColourGeometryScope::Turntable && !config.turntable_mode.is_turntable() {
+        return ColourGeometryOptions::off();
+    }
+    cg
 }
 
 /// The step of the Global Marker workflow a pass with Global Marker tracking runs
@@ -1533,7 +1633,26 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
             },
             config,
         ))),
-        TrackingMode::Color => Some(Box::new(color::ColorPoseEstimator::new(min_mm, max_mm))),
+        TrackingMode::Color => {
+            // The colour-geometry stages act here only (the Cross Lines + Color dots above always
+            // build their inner estimator with the legacy config). The two S1 switches map
+            // independently; both on is `ColorTrackerConfig::colour_geometry()`.
+            let cg = colour_geometry_for(config, options);
+            let tracker_config = if cg.anchor_at_proposal && cg.edge_reject {
+                scancraft_color::ColorTrackerConfig::colour_geometry()
+            } else {
+                let mut c = scancraft_color::ColorTrackerConfig::default();
+                if cg.anchor_at_proposal {
+                    c.anchor = scancraft_color::KeyframeAnchor::ColourProposal;
+                    c.forced_keyframe_min_step = Some((1.0, 3.0));
+                }
+                if cg.edge_reject {
+                    c.edge_reject_mm = Some(8.0);
+                }
+                c
+            };
+            Some(Box::new(color::ColorPoseEstimator::with_config(min_mm, max_mm, tracker_config)))
+        }
     };
     // Color tracking implies colour recording (docs/architecture/scan-sessions.md section 4).
     let color = (config.color_texture || config.tracking == TrackingMode::Color).then(scancraft_color::ColorRecorder::default);

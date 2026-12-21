@@ -23,4 +23,4 @@ pub use image_ops::{decode_jpeg, sharpness, to_gray, Gray};
 pub use keyframe::{frame_sharpness, interpolate_pose, KeyframeSelector, RgbKeyframe, SelectorConfig};
 pub use recorder::ColorRecorder;
 pub use registration::DepthInColor;
-pub use tracker::{AcceptEvent, AcceptKind, ColorTrackCounters, ColorTrackStats, ColorTracker, ColorTrackerConfig};
+pub use tracker::{AcceptEvent, AcceptKind, ColorTrackCounters, ColorTrackStats, ColorTracker, ColorTrackerConfig, KeyframeAnchor};
