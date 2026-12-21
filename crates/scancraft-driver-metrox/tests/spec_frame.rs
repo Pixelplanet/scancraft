@@ -126,7 +126,7 @@ fn a_frame_without_the_magic_keeps_its_first_pixels() {
 #[test]
 fn stacked_mode_puts_the_first_ir_pair_in_ir() {
     let mode = StreamMode::from_index(3).unwrap();
-    let bytes = make_frame(mode, |_, _| 21_000, |pair, side, x, y| (pair * 100 + side * 50 + ((x + y) % 7) as u8) as u8);
+    let bytes = make_frame(mode, |_, _| 21_000, |pair, side, x, y| pair * 100 + side * 50 + ((x + y) % 7) as u8);
     let f = decode_frame(mode, &bytes, 0.01, None).unwrap();
     assert_eq!((f.depth.width, f.depth.height), (800, 600));
     assert_eq!(f.depth.data[9], 21_000);

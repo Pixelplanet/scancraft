@@ -96,7 +96,7 @@ fn bad_headers_are_counted_and_ignored() {
 #[test]
 fn reset_forgets_the_partial_frame() {
     let mut a = PayloadAssembler::new(400);
-    feed(&mut a, &packets(&vec![1u8; 200], 100, 0, false));
+    feed(&mut a, &packets(&[1u8; 200], 100, 0, false));
     a.reset();
     let f = vec![9u8; 400];
     assert_eq!(feed(&mut a, &packets(&f, 100, 1, true)), vec![f]);

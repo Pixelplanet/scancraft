@@ -8,7 +8,7 @@ work contributed by Sirgio Labs from Sirgio Datum (github.com/King1704G/sirgio-d
 **Scanner:** Revopoint MetroX (firmware string read at connect, printed by `metrox_probe`)
 **Connection:** USB 3 (UVC Y16 on a SuperSpeed isochronous endpoint; libusb on Linux)
 **Branch:** `agent/metrox-driver`
-**Started / last updated:** 2026-12-15 / 2026-12-15
+**Started / last updated:** 2026-12-15 / 2026-12-21
 
 ---
 
@@ -53,15 +53,20 @@ Done in Sirgio Datum with `metrox_cap` (2026-12-03..14) on the owner's MetroX:
 - [x] Pause / resume
 - [x] `set_parameter`: depth exposure / gain within the device-reported range; everything else `InvalidParameter`
 - [x] Recording: every frame as sent (`MTRX` records), `recording_info` with the calibration file
-- [x] Driver tests green: `cargo test --release -p scancraft-driver-metrox` (results in PR_DRAFT.md)
+- [x] Driver tests green: `cargo test --release -p scancraft-driver-metrox` (re-run on `dev` by the
+      maintainers after the review fixes; see `docs/reports/2026-12-20-metrox-pr-fixes.md`)
 
 ## Phase 4 — Conformance and replay
 
 - [x] `cargo test --release -p scancraft-driver-template` green (kit unchanged)
 - [x] Kit passes on the simulator (`metrox-sim`): 11 passed, 0 failed, 0 skipped
-- [x] Kit passes on a real recording played back with its timing (`SCANCRAFT_METROX_DATA`; see PR_DRAFT.md)
-- [ ] Kit on the real device — not run (the author has no MetroX). Suggested first run:
+- [x] Kit passes on a real recording played back with its timing (`SCANCRAFT_METROX_DATA`; the
+      recording stays outside git, maintainers re-ran the kit on a synthetic capture - see
+      `docs/reports/2026-12-20-metrox-pr-fixes.md`)
+- [ ] Kit on the real device — not run with this crate's code: the author's MetroX runs Sirgio
+      Datum (phases 0-2 above), and the maintainers have no MetroX. Suggested first run:
       `metrox_probe` (one start, frames, one clean stop), then `ConformanceOptions::gentle()`
+      (its frame timeout is raised for the scanner's 7-9 s first frame)
 - [ ] `scancraft --replay-pass` needs a decoder arm for `metrox-y16-v1` in `apps/scancraft/src/replay.rs` (not written)
 
 ## Phase 5 — App
@@ -83,4 +88,4 @@ Done in Sirgio Datum with `metrox_cap` (2026-12-03..14) on the owner's MetroX:
 - [x] No vendor register writes, no firmware access, no HID writes; extension-unit SETs are limited to
       the file channel's open/close and the depth-unit query id
 - [x] Exposure / gain changes are restored at disconnect (they persist in the scanner until power-off)
-- [ ] Recovery tested with this crate (replug) — pending the hardware run
+- [ ] Recovery tested with this crate (replug) — pending a hardware run of this crate

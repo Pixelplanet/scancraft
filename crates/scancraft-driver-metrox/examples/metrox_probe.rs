@@ -267,16 +267,17 @@ async fn stream_and_report(device: &mut dyn ScannerDevice, frames_wanted: usize)
         println!("time to first frame: (none arrived)");
     }
 
-    let mean_fps = if frames_received > 1 && time_to_first_frame_s.is_some() {
-        // Mean rate after the first frame.
-        let elapsed_after_first = start.elapsed().as_secs_f64() - time_to_first_frame_s.unwrap();
-        if elapsed_after_first > 0.0 {
-            (frames_received - 1) as f64 / elapsed_after_first
-        } else {
-            0.0
+    let mean_fps = match time_to_first_frame_s {
+        Some(t_first) if frames_received > 1 => {
+            // Mean rate after the first frame.
+            let elapsed_after_first = start.elapsed().as_secs_f64() - t_first;
+            if elapsed_after_first > 0.0 {
+                (frames_received - 1) as f64 / elapsed_after_first
+            } else {
+                0.0
+            }
         }
-    } else {
-        0.0
+        _ => 0.0,
     };
     println!("mean frame rate after first: {:.2} fps", mean_fps);
 

@@ -59,6 +59,11 @@ loses frames, it never stalls the USB stream.
   API has no isochronous calls, so `src/usb.rs` fills libusb transfers through `rusb::ffi` (the
   same ring and stall workaround as Sirgio Datum's `metrox_cap.c`, which has driven this scanner
   through libusb since 2026-12-03).
+- **No system libusb?** When pkg-config finds none, `libusb1-sys` (via `rusb`) builds its
+  **bundled libusb statically** into the binary (observed on a machine without libusb-1.0:
+  `cargo:rustc-link-lib=static=usb-vendored`, libusb 1.0.27). That bundled copy is **LGPL-2.1**,
+  so a distributed binary that contains it statically must meet the LGPL's terms (e.g. relinkable
+  object files); installing the system libusb and linking dynamically sidesteps the question.
 - **nusb** (0.2.9, pure Rust) was the first choice but has no isochronous transfers: its endpoint
   types are Bulk and Interrupt only.
 - **Raw usbfs** would re-implement what libusb already does.
@@ -68,7 +73,9 @@ loses frames, it never stalls the USB stream.
 
 ## Linux setup
 
-1. libusb: `sudo pacman -S libusb` / `sudo apt install libusb-1.0-0-dev` (to build) and pkg-config.
+1. libusb: `sudo pacman -S libusb` / `sudo apt install libusb-1.0-0-dev` (to build) and pkg-config
+   (without them the build still works - libusb1-sys falls back to its bundled static copy, see
+   "USB library" above).
 2. Access to the device without root, `/etc/udev/rules.d/60-metrox.rules`:
 
    ```text

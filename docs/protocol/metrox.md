@@ -146,9 +146,15 @@ showed a UVC GET being served from sensor registers). No vendor command is neede
 | Control | Request target | Size | Range reported | Power-on |
 | --- | --- | --- | --- | --- |
 | Auto-exposure mode | CT (unit 1) selector 2 | 1 | GET_DEF 2; 1 = manual | 1 |
-| Exposure time | CT selector 4 | 4 | 1..15000 us, res 100 | 5007 |
+| Exposure time | CT selector 4 | 4 | see the GET_MAX = 0 quirk below | 5007 |
 | Gain | PU (unit 2) selector 4 | 2 | 1..15, res 1 | 1 |
 
+- **GET_MAX = 0 quirk:** firmware v2.2.02 answers GET_MAX = 0 for the exposure time (GET_MIN = 1,
+  GET_CUR = 5007, GET_RES = 100) - a reported range of 1..=0 would refuse every value. The driver
+  detects the impossible range (min > max) and falls back to the measured working range
+  1..=15000 us (`ControlRange::sanitized` in `src/link.rs`, with a warning log); the gain range is
+  reported correctly. The 1..15000 us in older notes is that working range, not what GET_MAX
+  answers.
 - The sensor rounds exposure to its line time (15000 reads back as 15011). GET_DEF is not
   meaningful (32 / 0); the real power-on values are 5007 us and gain 1.
 - Values persist until power-off and survive stream start/stop. While streaming, GET_CUR right

@@ -10,7 +10,7 @@
 //! - the calibration file is given separately (it is the scanner's, kept outside any repository).
 //!
 //! Recordings never go into the ScanCraft repository; tests find one through an environment
-//! variable and skip without it (`tests/spec_replay.rs`).
+//! variable and skip without it (`tests/spec_links.rs`, `tests/conformance.rs`).
 
 use crate::frame::StreamMode;
 use crate::link::{Control, ControlRange, LinkInfo, MetroxLink, RawFrame, CAMPARAM_PATH};
@@ -124,6 +124,11 @@ impl ReplayLink {
     /// Number of recorded frames.
     pub fn len(&self) -> usize {
         self.files.len()
+    }
+
+    /// No recorded frames (never true for an opened link: `open` refuses an empty folder).
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
     }
 
     /// Recorded host times in ms relative to the first frame (0 for the first), one per frame.
