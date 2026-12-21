@@ -17,6 +17,14 @@
 //!   depth-unit query (selector 14) and a firmware string read (selector 6, GET only). Nothing
 //!   else is ever written; the HID interface (4) is not touched.
 //!
+//! Stream state ownership: everything one stream needs (callback state, transfers, buffers) is
+//! one heap allocation owned through a raw pointer (`Box::into_raw`) while its transfers are
+//! live. The callbacks write through `user_data` (that pointer) and the link touches the
+//! allocation only through the same pointer, never through a `&mut` borrowed from a `Box` - two
+//! live mutable paths would be aliasing UB. When a cancel times out, the whole allocation is
+//! leaked and the link is marked unusable, so a new stream can never reuse memory that old
+//! transfers can still write into.
+//!
 //! Permissions: the user needs access to the usbfs node (`capture/60-metrox.rules` in Sirgio
 //! Datum: `SUBSYSTEM=="usb", ATTRS{idVendor}=="2207", ATTRS{idProduct}=="110c", MODE="0660",
 //! TAG+="uaccess"`).
@@ -112,20 +120,81 @@ struct StreamState {
     in_flight: usize,
     stopping: bool,
     no_device: bool,
+    /// No transfer is left in flight and the stream is not stopping: it cannot deliver any
+    /// more, and `next_frame` says so instead of waiting forever.
+    dead: bool,
+    /// Bad isochronous packets inside completed transfers.
     errors: u64,
+    /// Transfer-level failures: a retired transfer with an error status, or a failed resubmit.
+    transfer_errors: u64,
+}
+
+impl StreamState {
+    /// Bookkeeping after a transfer's callback, once a resubmission has been attempted (or
+    /// deliberately not). `resubmit` is the result of `libusb_submit_transfer`, `None` when no
+    /// resubmission was attempted (stopping, or the device already known gone). Pure logic,
+    /// unit-tested without libusb.
+    ///
+    /// A failed resubmission counts as a transfer-level error and, when its code is
+    /// `LIBUSB_ERROR_NO_DEVICE`, marks the device gone - an unplug can surface as transfer
+    /// status ERROR with the resubmit returning NO_DEVICE. The transfer then retires; when none
+    /// is left in flight the stream is marked dead.
+    fn finish_transfer(&mut self, status: i32, resubmit: Option<i32>) {
+        match resubmit {
+            Some(0) => return, // resubmitted: still in flight
+            Some(code) => {
+                self.transfer_errors += 1;
+                if code == ffi::constants::LIBUSB_ERROR_NO_DEVICE {
+                    self.no_device = true;
+                }
+            }
+            None => {
+                if status != ffi::constants::LIBUSB_TRANSFER_COMPLETED && status != ffi::constants::LIBUSB_TRANSFER_CANCELLED {
+                    self.transfer_errors += 1;
+                }
+            }
+        }
+        self.in_flight -= 1;
+        if self.in_flight == 0 && !self.stopping {
+            self.dead = true;
+        }
+    }
 }
 
 struct Transfer(*mut ffi::libusb_transfer);
+
+/// Everything one stream needs, in one heap allocation. While its transfers are live the
+/// allocation is owned through a raw pointer (see the module documentation): the callbacks reach
+/// it through `user_data`, the link through `UsbLink::stream`. `Drop` runs only when no transfer
+/// is live (a cancel that timed out leaks the whole allocation instead).
+struct Stream {
+    state: StreamState,
+    transfers: Vec<Transfer>,
+    /// The transfer buffers, kept alive exactly as long as the transfers that point into them.
+    buffers: Vec<Vec<u8>>,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        for t in self.transfers.drain(..) {
+            unsafe { ffi::libusb_free_transfer(t.0) };
+        }
+    }
+}
 
 /// One opened MetroX.
 pub struct UsbLink {
     ctx: Context,
     handle: DeviceHandle<Context>,
     info: LinkInfo,
-    state: Box<StreamState>,
-    transfers: Vec<Transfer>,
-    buffers: Vec<Vec<u8>>,
+    /// The live stream, owned through `Box::into_raw`; null when no stream is running. All
+    /// access goes through this pointer, never through a reference that outlives a
+    /// `handle_events` call (the callbacks write through the same pointer then).
+    stream: *mut Stream,
     streaming: bool,
+    /// Set when a cancel timed out and the old stream was leaked: no new stream on this link,
+    /// because the leaked transfers can still resubmit and write into their old allocation.
+    unusable: bool,
 }
 
 // The raw transfer pointers are only touched by the thread that owns the link.
@@ -133,11 +202,13 @@ unsafe impl Send for UsbLink {}
 
 extern "system" fn transfer_done(t: *mut ffi::libusb_transfer) {
     unsafe {
-        let state = &mut *((*t).user_data as *mut StreamState);
+        let stream = &mut *((*t).user_data as *mut Stream);
+        let state = &mut stream.state;
         state.last_callback = Some(Instant::now());
         let status = (*t).status;
-        if status == ffi::constants::LIBUSB_TRANSFER_COMPLETED {
-            let n = (*t).num_iso_packets as usize;
+        if status == ffi::constants::LIBUSB_TRANSFER_COMPLETED && !(*t).buffer.is_null() {
+            // Clamp the counts libusb filled in before trusting them (defensive).
+            let n = ((*t).num_iso_packets.max(0) as usize).min(PACKETS_PER_TRANSFER);
             let descs = (*t).iso_packet_desc.as_ptr();
             for i in 0..n {
                 let d = &*descs.add(i);
@@ -145,11 +216,13 @@ extern "system" fn transfer_done(t: *mut ffi::libusb_transfer) {
                     state.errors += 1;
                     continue;
                 }
-                if d.actual_length == 0 {
+                // actual_length is unsigned; the clamp bounds it to the packet's own length.
+                let len = (d.actual_length as usize).min(PACKET_LEN);
+                if len == 0 {
                     continue;
                 }
                 // Packets sit at fixed offsets: every packet has the same `length`.
-                let p = std::slice::from_raw_parts((*t).buffer.add(i * PACKET_LEN), d.actual_length as usize);
+                let p = std::slice::from_raw_parts((*t).buffer.add(i * PACKET_LEN), len);
                 for bytes in state.assembler.push(p) {
                     let mut ms = state.epoch.elapsed().as_millis() as u64;
                     if ms <= state.last_time_ms {
@@ -165,10 +238,13 @@ extern "system" fn transfer_done(t: *mut ffi::libusb_transfer) {
         } else if status == ffi::constants::LIBUSB_TRANSFER_NO_DEVICE {
             state.no_device = true;
         }
-        if !state.stopping && !state.no_device && ffi::libusb_submit_transfer(t) == 0 {
-            return;
-        }
-        state.in_flight -= 1;
+        // Resubmit unless stopping or the device is gone; the bookkeeping is pure and tested.
+        let resubmit = if !state.stopping && !state.no_device {
+            Some(ffi::libusb_submit_transfer(t))
+        } else {
+            None
+        };
+        state.finish_transfer(status, resubmit);
     }
 }
 
@@ -228,20 +304,9 @@ impl UsbLink {
                 serial: sn,
                 firmware: None,
             },
-            state: Box::new(StreamState {
-                assembler: PayloadAssembler::new(0),
-                frames: VecDeque::new(),
-                epoch: Instant::now(),
-                last_time_ms: 0,
-                last_callback: None,
-                in_flight: 0,
-                stopping: false,
-                no_device: false,
-                errors: 0,
-            }),
-            transfers: Vec::new(),
-            buffers: Vec::new(),
+            stream: std::ptr::null_mut(),
             streaming: false,
+            unusable: false,
         };
         link.info.firmware = link.read_firmware();
         Ok(link)
@@ -298,23 +363,26 @@ impl UsbLink {
         Ok(u32::from_le_bytes(b))
     }
 
-    fn free_transfers(&mut self) {
-        if self.state.in_flight == 0 {
-            for t in self.transfers.drain(..) {
-                unsafe { ffi::libusb_free_transfer(t.0) };
-            }
-            self.buffers.clear();
-        } else {
-            // Never free memory libusb may still write into: leak it instead (only after a
-            // device that stopped answering cancels).
-            log::warn!("MetroX: {} transfers did not finish cancelling; leaking them", self.state.in_flight);
-            std::mem::forget(std::mem::take(&mut self.transfers));
-            std::mem::forget(std::mem::take(&mut self.buffers));
-        }
+    /// The live stream's state, through the raw pointer. The reference must not be held across
+    /// a `handle_events` call: the callbacks write through the same pointer then.
+    unsafe fn state(&mut self) -> &mut StreamState {
+        debug_assert!(!self.stream.is_null());
+        &mut (*self.stream).state
+    }
+
+    /// The live stream's transfers, through the raw pointer (same rule as [`UsbLink::state`]).
+    unsafe fn transfers(&self) -> &[Transfer] {
+        debug_assert!(!self.stream.is_null());
+        &(*self.stream).transfers
     }
 
     fn cancel_all(&mut self) {
-        for t in &self.transfers {
+        if self.stream.is_null() {
+            return;
+        }
+        // libusb_cancel_transfer never runs the callback (callbacks only run inside
+        // handle_events), so the shared slice borrow cannot alias a callback's write.
+        for t in unsafe { self.transfers() } {
             unsafe { ffi::libusb_cancel_transfer(t.0) };
         }
     }
@@ -347,8 +415,16 @@ impl MetroxLink for UsbLink {
                     return Err(io::Error::other("file channel: short read"));
                 }
                 let n = u32::from_le_bytes(b[..4].try_into().unwrap()) as usize;
-                if n == 0 || n > n2 - 4 {
-                    return Ok(());
+                if n == 0 {
+                    return Ok(()); // clean end of file
+                }
+                if n > n2 - 4 {
+                    // A chunk header promising more data than the read can hold is corruption,
+                    // not the end of the file.
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("file channel: bad chunk header ({n} data bytes in a {n2}-byte read)"),
+                    ));
                 }
                 data.extend_from_slice(&b[4..4 + n]);
                 if data.len() > FILE_CAP {
@@ -419,26 +495,57 @@ impl MetroxLink for UsbLink {
     }
 
     fn start_stream(&mut self, mode: StreamMode) -> io::Result<()> {
+        if self.unusable {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "this link is unusable: a previous stream's transfers did not stop; replug the scanner and reconnect",
+            ));
+        }
         self.stop_stream()?;
         let mut block = uvc::probe_commit(uvc::Y16_FORMAT_INDEX, mode.index, uvc::FRAME_INTERVAL_5FPS);
         let vs = VS_IF as u16;
-        self.handle.write_control(0x21, SET_CUR, 0x0100, vs, &block, Duration::from_secs(2)).map_err(ioerr)?;
-        self.handle.read_control(0xA1, GET_CUR, 0x0100, vs, &mut block, Duration::from_secs(2)).map_err(ioerr)?;
+        let n = self.handle.write_control(0x21, SET_CUR, 0x0100, vs, &block, Duration::from_secs(2)).map_err(ioerr)?;
+        if n != block.len() {
+            return Err(io::Error::other(format!("probe: short control write ({n} of {} bytes)", block.len())));
+        }
+        let n = self.handle.read_control(0xA1, GET_CUR, 0x0100, vs, &mut block, Duration::from_secs(2)).map_err(ioerr)?;
+        if n != block.len() {
+            return Err(io::Error::other(format!("probe: short control read ({n} of {} bytes)", block.len())));
+        }
         let (max_frame, max_payload) = uvc::probe_sizes(&block);
         log::info!("MetroX probe: format {} frame {} max frame {max_frame} max payload {max_payload}", block[2], block[3]);
         if block[2] != uvc::Y16_FORMAT_INDEX || block[3] != mode.index {
             return Err(io::Error::other(format!("the scanner negotiated format {} frame {}", block[2], block[3])));
         }
-        self.handle.write_control(0x21, SET_CUR, 0x0200, vs, &block, Duration::from_secs(2)).map_err(ioerr)?;
+        let n = self.handle.write_control(0x21, SET_CUR, 0x0200, vs, &block, Duration::from_secs(2)).map_err(ioerr)?;
+        if n != block.len() {
+            return Err(io::Error::other(format!("commit: short control write ({n} of {} bytes)", block.len())));
+        }
         self.handle.set_alternate_setting(VS_IF, 1).map_err(ioerr)?;
 
-        let state = &mut *self.state;
-        state.assembler = PayloadAssembler::new(mode.frame_bytes());
-        state.frames.clear();
-        state.last_callback = None;
-        state.stopping = false;
-        state.no_device = false;
-        let user = state as *mut StreamState as *mut c_void;
+        // One allocation for the whole stream. All transfers are built first, unsubmitted; the
+        // allocation is then owned through the raw pointer and the transfers are submitted
+        // through it, so from the moment a transfer is live the raw pointer is the only way
+        // in (no callback can run before the first handle_events call anyway - callbacks only
+        // run inside handle_events on this thread).
+        let mut stream = Box::new(Stream {
+            state: StreamState {
+                assembler: PayloadAssembler::new(mode.frame_bytes()),
+                frames: VecDeque::new(),
+                epoch: Instant::now(),
+                last_time_ms: 0,
+                last_callback: None,
+                in_flight: 0,
+                stopping: false,
+                no_device: false,
+                dead: false,
+                errors: 0,
+                transfer_errors: 0,
+            },
+            transfers: Vec::new(),
+            buffers: Vec::new(),
+        });
+        let user = &mut *stream as *mut Stream as *mut c_void;
         for _ in 0..TRANSFERS {
             let mut buf = vec![0u8; PACKET_LEN * PACKETS_PER_TRANSFER];
             let t = unsafe { ffi::libusb_alloc_transfer(PACKETS_PER_TRANSFER as i32) };
@@ -461,17 +568,22 @@ impl MetroxLink for UsbLink {
                     (*descs.add(i)).length = PACKET_LEN as u32;
                 }
             }
-            self.buffers.push(buf);
-            self.transfers.push(Transfer(t));
+            stream.buffers.push(buf);
+            stream.transfers.push(Transfer(t));
+        }
+        self.stream = Box::into_raw(stream);
+        self.streaming = true;
+        let count = unsafe { self.transfers() }.len();
+        for i in 0..count {
+            let t = unsafe { self.transfers() }[i].0;
             let r = unsafe { ffi::libusb_submit_transfer(t) };
             if r != 0 {
-                log::warn!("MetroX: submitting transfer {} failed ({r})", self.transfers.len());
+                log::warn!("MetroX: submitting transfer {} failed ({r})", i + 1);
                 break;
             }
-            self.state.in_flight += 1;
+            unsafe { self.state() }.in_flight += 1;
         }
-        self.streaming = true;
-        if self.state.in_flight == 0 {
+        if unsafe { self.state() }.in_flight == 0 {
             let _ = self.stop_stream();
             return Err(io::Error::other("no isochronous transfer could be submitted"));
         }
@@ -484,11 +596,24 @@ impl MetroxLink for UsbLink {
         }
         let deadline = Instant::now() + timeout;
         loop {
-            if let Some(f) = self.state.frames.pop_front() {
+            // Every access goes through the raw pointer and ends within the statement: no
+            // reference into the stream is alive across the handle_events call below, where the
+            // callbacks write through the same pointer.
+            if let Some(f) = unsafe { self.state() }.frames.pop_front() {
                 return Ok(Some(f));
             }
-            if self.state.no_device {
+            let (no_device, dead) = {
+                let s = unsafe { self.state() };
+                (s.no_device, s.dead)
+            };
+            if no_device {
                 return Err(io::Error::new(io::ErrorKind::NotFound, "the MetroX was unplugged"));
+            }
+            if dead {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "the MetroX stream died: every isochronous transfer is gone",
+                ));
             }
             let now = Instant::now();
             if now >= deadline {
@@ -498,11 +623,12 @@ impl MetroxLink for UsbLink {
             self.ctx.handle_events(Some(wait)).map_err(ioerr)?;
             // The xHCI stall: callbacks stop and never resume. Cancelling the ring resets it; the
             // callbacks resubmit (state.stopping is false).
-            if let Some(t) = self.state.last_callback {
+            if let Some(t) = unsafe { self.state() }.last_callback {
                 if t.elapsed() > STALL {
                     log::debug!("MetroX: isochronous ring stalled, cancelling and resubmitting");
-                    self.state.assembler.reset();
-                    self.state.last_callback = Some(Instant::now());
+                    let s = unsafe { self.state() };
+                    s.assembler.reset();
+                    s.last_callback = Some(Instant::now());
                     self.cancel_all();
                 }
             }
@@ -513,18 +639,35 @@ impl MetroxLink for UsbLink {
         if !self.streaming {
             return Ok(());
         }
-        self.state.stopping = true;
+        unsafe { self.state() }.stopping = true;
         self.cancel_all();
         let deadline = Instant::now() + Duration::from_secs(2);
-        while self.state.in_flight > 0 && Instant::now() < deadline {
+        while unsafe { self.state() }.in_flight > 0 && Instant::now() < deadline {
             let _ = self.ctx.handle_events(Some(Duration::from_millis(50)));
         }
-        self.free_transfers();
-        self.state.frames.clear();
+        let (in_flight, errors, transfer_errors, dropped) = {
+            let s = unsafe { self.state() };
+            (s.in_flight, s.errors, s.transfer_errors, s.assembler.dropped())
+        };
+        // Detach the allocation from the link either way.
+        let stream = std::mem::replace(&mut self.stream, std::ptr::null_mut());
+        if in_flight > 0 {
+            // Transfers are still live and their callbacks write into this allocation: leak the
+            // whole stream (state + transfers + buffers) and mark the link unusable, so no new
+            // stream ever reuses memory the old transfers can still write into. `stream` is
+            // deliberately not reconstructed into a Box.
+            log::warn!(
+                "MetroX: {in_flight} transfers did not finish cancelling; leaking the stream, the link is unusable until replug"
+            );
+            self.unusable = true;
+        } else {
+            // No transfer is live: reclaim the allocation (Drop frees the libusb transfers).
+            unsafe { drop(Box::from_raw(stream)) };
+        }
         self.streaming = false;
         let r = self.handle.set_alternate_setting(VS_IF, 0).map_err(ioerr);
-        if self.state.errors > 0 {
-            log::info!("MetroX stream: {} bad isochronous packets, {} dropped frames", self.state.errors, self.state.assembler.dropped());
+        if errors > 0 || transfer_errors > 0 {
+            log::info!("MetroX stream: {errors} bad isochronous packets, {transfer_errors} transfer errors, {dropped} dropped frames");
         }
         r
     }
@@ -535,5 +678,89 @@ impl Drop for UsbLink {
         let _ = self.stop_stream();
         let _ = self.handle.release_interface(VS_IF);
         let _ = self.handle.release_interface(VC_IF);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The callback bookkeeping split out of `transfer_done` (`StreamState::finish_transfer`):
+    //! pure logic, tested without libusb and without hardware. The libusb paths themselves
+    //! (submission, cancellation, the raw-pointer ownership) need a scanner and are reasoned
+    //! through in the module documentation.
+    use super::*;
+
+    const COMPLETED: i32 = ffi::constants::LIBUSB_TRANSFER_COMPLETED;
+    const ERROR: i32 = ffi::constants::LIBUSB_TRANSFER_ERROR;
+    const CANCELLED: i32 = ffi::constants::LIBUSB_TRANSFER_CANCELLED;
+    const NO_DEVICE: i32 = ffi::constants::LIBUSB_ERROR_NO_DEVICE;
+
+    fn state(in_flight: usize) -> StreamState {
+        StreamState {
+            assembler: PayloadAssembler::new(100),
+            frames: VecDeque::new(),
+            epoch: Instant::now(),
+            last_time_ms: 0,
+            last_callback: None,
+            in_flight,
+            stopping: false,
+            no_device: false,
+            dead: false,
+            errors: 0,
+            transfer_errors: 0,
+        }
+    }
+
+    #[test]
+    fn a_resubmitted_transfer_stays_in_flight() {
+        let mut s = state(3);
+        s.finish_transfer(COMPLETED, Some(0));
+        assert_eq!(s.in_flight, 3);
+        assert!(!s.dead && !s.no_device);
+        assert_eq!(s.transfer_errors, 0);
+    }
+
+    #[test]
+    fn an_unplug_that_reports_error_and_fails_the_resubmit_ends_the_stream() {
+        // The review's scenario: transfer status ERROR (not NO_DEVICE), resubmit returns
+        // LIBUSB_ERROR_NO_DEVICE. Before the fix in_flight reached 0 silently and next_frame
+        // kept returning Ok(None) forever.
+        let mut s = state(2);
+        s.finish_transfer(ERROR, Some(NO_DEVICE));
+        assert!(s.no_device, "the resubmit error code says the device is gone");
+        assert_eq!(s.transfer_errors, 1);
+        assert_eq!(s.in_flight, 1);
+        assert!(!s.dead, "one transfer is still in flight");
+        s.finish_transfer(ERROR, Some(NO_DEVICE));
+        assert_eq!(s.in_flight, 0);
+        assert!(s.dead, "no transfer left: the stream cannot deliver any more");
+    }
+
+    #[test]
+    fn a_failed_resubmit_without_no_device_still_ends_the_stream_when_none_is_left() {
+        let mut s = state(1);
+        s.finish_transfer(ERROR, Some(ffi::constants::LIBUSB_ERROR_IO));
+        assert!(!s.no_device);
+        assert!(s.dead);
+        assert_eq!(s.transfer_errors, 1);
+    }
+
+    #[test]
+    fn stopping_retires_transfers_without_flagging_dead_or_errors() {
+        let mut s = state(2);
+        s.stopping = true;
+        s.finish_transfer(CANCELLED, None);
+        s.finish_transfer(CANCELLED, None);
+        assert_eq!(s.in_flight, 0);
+        assert!(!s.dead, "a stopped stream is not a dead one");
+        assert_eq!(s.transfer_errors, 0, "cancelling is not an error");
+    }
+
+    #[test]
+    fn a_retired_transfer_with_an_error_status_counts() {
+        let mut s = state(1);
+        s.no_device = true; // the callback already flagged it, so no resubmit is attempted
+        s.finish_transfer(ffi::constants::LIBUSB_TRANSFER_NO_DEVICE, None);
+        assert_eq!(s.transfer_errors, 1);
+        assert!(s.dead);
     }
 }
