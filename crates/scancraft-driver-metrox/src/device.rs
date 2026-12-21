@@ -637,7 +637,14 @@ impl ScannerDevice for MetroxDevice {
         match param {
             DeviceParam::DepthExposure(us) => {
                 Self::check_range(&self.exposure, us, "depth exposure (us)")?;
-                self.set_control(Control::ExposureUs, us).await?;
+                // A failed write may have partly happened (the device took the value and the
+                // read-back failed, or the auto-exposure mode write went through first): what
+                // the scanner holds is unknown, so the next start sends the settings again
+                // instead of trusting `settings_sent`.
+                if let Err(e) = self.set_control(Control::ExposureUs, us).await {
+                    self.settings_sent = None;
+                    return Err(e);
+                }
                 // The scanner now holds a manual value: track it so a later start_scan neither
                 // skips a needed write nor resends an unchanged one.
                 self.settings_sent = self.settings_sent.map(|(_, gain)| (us, gain));
@@ -645,7 +652,10 @@ impl ScannerDevice for MetroxDevice {
             }
             DeviceParam::DepthGain(gain) => {
                 Self::check_range(&self.gain, gain as u32, "depth gain")?;
-                self.set_control(Control::Gain, gain as u32).await?;
+                if let Err(e) = self.set_control(Control::Gain, gain as u32).await {
+                    self.settings_sent = None;
+                    return Err(e);
+                }
                 self.settings_sent = self.settings_sent.map(|(exposure, _)| (exposure, gain as u32));
                 Ok(())
             }

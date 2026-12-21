@@ -175,6 +175,49 @@ async fn a_failed_settings_write_is_not_remembered_as_sent() {
     dev.disconnect().await.unwrap();
 }
 
+/// Review follow-up: a failed `set_parameter` write may have partly happened (the device took
+/// the value and the read-back failed), so the error path must clear `settings_sent` as well -
+/// otherwise the next `start_scan` trusts the stale pair and sends nothing while the scanner
+/// holds the manual value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_set_parameter_clears_the_sent_settings() {
+    let link = TestLink::new(SimLink::new());
+    let writes = link.writes.clone();
+    let fail_next = link.fail_next.clone();
+    let mut dev = open_device(link);
+
+    let rx = dev.start_scan(&ScanConfig::default()).await.expect("first scan starts");
+    assert_eq!(take_writes(&writes), vec![(Control::Gain, 1), (Control::ExposureUs, 5007)]);
+    dev.stop_scan().await.unwrap();
+    drop(rx);
+    // `settings_sent` now claims the preset pair.
+
+    *fail_next.lock().unwrap() = Some(Control::ExposureUs);
+    assert!(dev.set_parameter(DeviceParam::DepthExposure(9000)).await.is_err(), "the injected exposure failure surfaces");
+
+    let _rx2 = dev.start_scan(&ScanConfig::default()).await.expect("scan starts after the failure");
+    assert_eq!(
+        take_writes(&writes),
+        vec![(Control::Gain, 1), (Control::ExposureUs, 5007)],
+        "the preset is sent again: the failed manual write must not leave a stale pair"
+    );
+    dev.stop_scan().await.unwrap();
+    drop(_rx2);
+
+    // Same for the gain.
+    *fail_next.lock().unwrap() = Some(Control::Gain);
+    assert!(dev.set_parameter(DeviceParam::DepthGain(3)).await.is_err(), "the injected gain failure surfaces");
+
+    let _rx3 = dev.start_scan(&ScanConfig::default()).await.expect("scan starts after the gain failure");
+    assert_eq!(
+        take_writes(&writes),
+        vec![(Control::Gain, 1), (Control::ExposureUs, 5007)],
+        "the preset is sent again after the failed gain write"
+    );
+    dev.stop_scan().await.unwrap();
+    dev.disconnect().await.unwrap();
+}
+
 /// Review point 4, restore side: when the exposure write fails after the gain write, the gain
 /// change must still be restored at disconnect (it persists in the scanner until power-off).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
