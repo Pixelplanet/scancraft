@@ -325,7 +325,7 @@ unmodified — see §2.1 for the interaction bug it caught in the first version 
    rebuilt from the keyframes under the crop. Simulator: 0 fused desk points in every test; the
    base code on the same scene smears (§3.2).
 
-## 9. Review (2026-12-20, independent review of this branch; fixes in `15731fe`/`c79118e`)
+## 9. Review (2026-12-20, independent review of this branch; fixes in `15731fe`/`c79118e`/`688135b` and this run's M5/M7 commit)
 
 The review's 13 findings were checked against the code and with scratch probes (never committed).
 Status below is what exists in the tree now; "fails before" means the test fails on `1c2cba2`
@@ -334,15 +334,15 @@ Status below is what exists in the tree now; "fails before" means the test fails
 | Finding | Status | Evidence in the tree |
 | --- | --- | --- |
 | H1 scenery returns on rebuild | **Fixed** | `Keyframe::crop_to` + `rebuild_cropped` crops every stored keyframe (incl. discarded), so reopen/discard/restore rebuild only what the crop keeps. Test `rebuilds_after_the_crop_keep_the_scenery_out` fails before (580 012 desk points on reopen). Probe after: reopen 55 840 pts / 0 desk (was 629 732 / 91 %). |
-| H2 static wall defeats the mode | **Not fixed** | Confirmed by probe: with the mock wall on, `registration_limit` finds no depth gap, ICP locks on the wall, the phase stays `Collecting`, 0 points fuse, no message. The motion-mask rework is a follow-up; the pass behaves like the base there (which also mis-tracks). |
+| H2 static wall defeats the mode | **Fixed (fallback)** | With the wall on, no depth gap exists, so the safe start cannot separate the turning assembly from the scenery. After `ABANDON_FRAMES` (90) deferred frames without a near-layer split the mode now steps back: the one-angle model is removed, the model is rebuilt from the stored keyframes and the pass continues with base tracking (warning in the log) instead of fusing nothing forever, silently. Test `static_wall_behind_the_platter_abandons_the_mode_instead_of_fusing_nothing` fails before (the mode never gave up) and passes after (abandons, then fuses). Two motion-mask variants were tried first and reverted (edge-dominated moving set starves registration; a fixed mask goes stale) — documented in the test. The wall case still tracks no better than the base (which also mis-tracks there); the fix is the honest fallback, not wall tracking. |
 | H3 estimator fragile under pose noise | **Fixed** | Adaptive-baseline pairs (5–20°, non-overlapping) + signed-turn gate. Test `axis_estimator_fits_under_realistic_pose_noise` fails before (2.59 mm axis error at ρ=0.02°); after: fit at 31° of turn, dir error ≤ 0.08°, pos error 0.45/1.01/1.96 mm at ρ=0.02/0.05/0.1°. |
 | M1 closure on an unplaced frame | **Fixed** | `turntable_loop_closure` refuses lost/tentative frames (stale `current_pose`); the pipeline also gates on a placed status and does not mark the attempt. Test `loop_closure_refuses_a_frame_that_was_not_placed` fails before (closure applied −3.14° on a lost frame, keyframes rotated). |
 | M2 wrong axis frozen; stationary platter fits | **Fixed** | Signed-turn gate (jitter no longer accumulates), `MAX_AXIS_REFUSALS=8` drops a fit that keeps refusing (`AxisMode::observe_axis_refusal`, fed by `TrackingStatus::axis_refused`), `MAX_HALF_DISAGREE_MM` 8→6 mm. Tests `axis_estimator_refuses_a_stationary_platter` (bogus fit at frame 492 before) and `axis_mode_drops_a_fit_that_keeps_refusing_the_motion` (new API; compile error before). |
 | M3 re-location refused after the fact | **Fixed** | `axis_consistent` filters starts inside the fits loop and the re-location loop. Test `relocation_skips_starts_the_axis_model_would_refuse` fails before (pass stays lost; the 90° twin was taken and refused). |
 | M4 projection fused without re-validation | **Fixed** | The projected pose is scored (inliers/ratio/rmse/conflict) before fusion; refused if degraded. Test `projected_poses_are_revalidated_before_fusion` fails before (all five angles 10–50° accepted at a 2.5 mm-offset axis); after: 10–20° pass, 30°+ refused at a perfect 0.000 fit rmse. |
-| M5 frozen test noise; no unchanged-behaviour guard | **Partly fixed** | Depth noise now varies per pixel and per frame (well-mixed hash). The before/after unchanged-behaviour test (brief item 5) is **not added** — no time; the review's own base comparison stands. Case (e) still injects no drift. |
+| M5 frozen test noise; no unchanged-behaviour guard | **Fixed** | Depth noise varies per pixel and per frame (well-mixed hash). New `tests/turntable_axis_guard.rs` pins the passes the mode must not touch — supported turntable Feature/Color and handheld Feature, 60 frames each: tracked/lost frames, fused points, keyframe count and a pose digest over every accepted frame (21 946 / 22 023 / 46 741 fused). Verified identical on `1c2cba2` (pre-fixes), on `688135b` and on the fixed tree — the pin holds across the whole branch. Case (e) still injects no drift (on this near-axisymmetric scene an on-axis drift is almost unobservable to the closure's alignment; see the M7 test comment). |
 | M6 Hybrid fuses only the split view after crop | **Fixed** | The source `full_cloud` is kept through the crop, masked to the volume (`crop_cloud_to_axis_volume`). Not exercised by the simulator (no Hybrid fringes) — code-level fix only. |
-| M7 closure does not rotate colour keyframes | **Not fixed** | Code reading only; no time. Follow-up: apply the closure rotation to the pipeline's stored colour keyframe poses. |
+| M7 closure does not rotate colour keyframes | **Fixed** | `turntable_loop_closure` returns `AxisClosure { correction_rad, angle_now_rad }`; the pipeline re-poses its stored RGB keyframes with the same linear-in-angle distribution (`scancraft_color::repose_keyframes_after_closure`, anchored at the angle cropping started) and sends an `AxisClosureNotice` so the app re-poses the keyframe copies it already exported (they are what gets saved). Tests: three `scancraft-color` unit tests (distribution, ±π unwrapping, clamping, camera offset preserved) and `loop_closure_reposes_the_stored_rgb_keyframes` end to end — fails before (RGB keyframes moved 0.0000° while the tracker keyframes moved 0.0123°), after: 0.0122° vs 0.0123°. Movement is measured with a stable small-angle metric (`Quat::angle_between`'s approximate acos has a ~0.04° noise floor, larger than the natural correction). |
 | L1–L3 (memory, rebuild thinning, unmeasured cost) | Open | L1 partly eased by H1 (deferred keyframe memory 15.5 M → 9.0 M points in probe). Rest unchanged. |
 
 Additional issue found while writing the M1 test (pre-existing, not from the review): the
@@ -352,12 +352,15 @@ first closure fired only at frame 461, by luck). The arithmetic itself is correc
 verified; the M1 test reproduces the −3.14° staleness correction exactly). Follow-up: narrow the
 window to the basin (~±10°) or rank candidates by inliers.
 
-### Suite summaries after the fixes (this run)
+### Suite summaries after the fixes (final run)
 
-- `cargo test --release -p scancraft-slam --test axis_model`: 3 passed (M1/M3/M4); all three fail on `1c2cba2`.
-- `cargo test --release -p scancraft-pipeline --test turntable_axis`: 11 tests — the original 7 plus
-  `rebuilds_after_the_crop_keep_the_scenery_out` (H1), `axis_estimator_fits_under_realistic_pose_noise`
-  (H3), `axis_estimator_refuses_a_stationary_platter` (M2), `axis_mode_drops_a_fit_that_keeps_refusing_
-  the_motion` (M2 refit). The first three of those fail on `1c2cba2` (8 passed / 3 failed before-run);
-  the refit test uses the new refusal API (compile error before).
-- Full workspace suites: see §6 (re-run in this run; results in the job's result.md).
+- `cargo test --release -p scancraft-slam`: 108 passed + `axis_model` 3 passed (M1/M3/M4; all three fail on `1c2cba2`).
+- `cargo test --release -p scancraft-color`: 13 passed, including the three M7 re-pose unit tests.
+- `cargo test --release -p scancraft-pipeline`: all 11 binaries ok — among them `turntable_axis`
+  13 passed (the original 7 + H1 rebuild, H3 noise, M2 stationary, M2 refit, H2 wall, M7 colour
+  re-pose) and the new `turntable_axis_guard` 1 passed (M5 pin). Before-runs: the H1/H3/M2-stationary
+  tests fail on `1c2cba2`; the H2 wall test fails on `688135b` (the mode never gave up); the M7 test
+  fails on `688135b` (RGB keyframes moved 0.0000° vs the tracker's 0.0123°); the guard test passes
+  with identical digests on `1c2cba2`, `688135b` and the fixed tree.
+- `cargo test --release -p scancraft --bin scancraft -- --skip discovery`: 694 passed, 0 failed,
+  29 ignored (includes the app-side `axis_closure` plumbing).
