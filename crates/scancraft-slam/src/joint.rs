@@ -191,13 +191,19 @@ fn remember(h: &mut VecDeque<usize>, n: usize) {
 struct Schedule {
     gates_mm: &'static [f32],
     gates_px: &'static [f64],
+    /// How many of the gates only bring the frame near: they do with every [`COARSE_STEP`]th
+    /// point, which takes most of the time out of a fit from further away.
+    wide: usize,
 }
+const COARSE_STEP: usize = 4;
+/// With fewer points than this in the coarse sample all of them are used throughout.
+const COARSE_MIN: usize = 500;
 /// From a colour pose: a wider gate would only let the outliers in that the colour solve left out.
-const FROM_COLOUR: Schedule = Schedule { gates_mm: &[4.0, 2.0], gates_px: &[6.0, 4.0] };
+const FROM_COLOUR: Schedule = Schedule { gates_mm: &[4.0, 2.0], gates_px: &[6.0, 4.0], wide: 0 };
 /// From beside the best fit.
-const CHALLENGE: Schedule = Schedule { gates_mm: &[15.0, 8.0, 4.0, 2.0], gates_px: &[16.0, 8.0, 5.0, 4.0] };
+const CHALLENGE: Schedule = Schedule { gates_mm: &[15.0, 8.0, 4.0, 2.0], gates_px: &[16.0, 8.0, 5.0, 4.0], wide: 2 };
 /// From the measured motion or the last pose, which can be several degrees off.
-const FROM_MOTION: Schedule = Schedule { gates_mm: &[30.0, 15.0, 8.0, 4.0, 2.0], gates_px: &[24.0, 16.0, 8.0, 5.0, 4.0] };
+const FROM_MOTION: Schedule = Schedule { gates_mm: &[30.0, 15.0, 8.0, 4.0, 2.0], gates_px: &[24.0, 16.0, 8.0, 5.0, 4.0], wide: 3 };
 
 struct Candidate {
     fit: JointResult,
@@ -433,8 +439,21 @@ impl Tracker {
         out: &mut Vec<Candidate>,
     ) {
         let iterations = self.config.iterations_per_gate;
+        let coarse = starts.iter().any(|(.., s)| s.wide > 0).then(|| {
+            let unmoved: Option<Vec<bool>> = unmoved.map(|u| u.iter().step_by(COARSE_STEP).copied().collect());
+            (source.iter().step_by(COARSE_STEP).copied().collect::<Vec<_>>(), unmoved)
+        });
+        let coarse = coarse.filter(|(points, _)| points.len() >= COARSE_MIN);
         let fit = |(pose, _, s): &(Transform, &'static str, Schedule)| {
-            align_joint(source, target, *pose, s.gates_mm, iterations, Some(&ColourTerms { unmoved, ..cfg.terms(rows, s.gates_px) }))
+            let (mut pose, mut done) = (*pose, 0);
+            if let Some((points, unmoved)) = coarse.as_ref().filter(|_| s.wide > 0) {
+                done = s.wide;
+                let terms = cfg.terms(rows, &s.gates_px[..done]);
+                let terms = ColourTerms { unmoved: unmoved.as_deref(), lambda: terms.lambda / COARSE_STEP as f64, ..terms };
+                pose = align_joint(points, target, pose, &s.gates_mm[..done], iterations, Some(&terms)).geometry.pose;
+            }
+            let terms = ColourTerms { unmoved, ..cfg.terms(rows, &s.gates_px[done..]) };
+            align_joint(source, target, pose, &s.gates_mm[done..], iterations, Some(&terms))
         };
         let fits: Vec<JointResult> = match starts {
             [] => Vec::new(),

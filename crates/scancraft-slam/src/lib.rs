@@ -1804,7 +1804,13 @@ impl Tracker {
         let confirming = self.unconfirmed.is_some();
         // A strong RGB pose can preserve tangential motion ICP cannot see. Score it at that
         // pose before falling back to ICP, which may use the same estimate as a starting guess.
-        let fixed_fit = colour_hint.map(|h| (align(&source, &target, h.pose, &self.config.gates_mm, 0), true, "fixed"));
+        let fixed_fit = colour_hint
+            .filter(|_| accepted.is_none())
+            .map(|h| (align(&source, &target, h.pose, &self.config.gates_mm, 0), true, "fixed"));
+        if accepted.is_some() {
+            // The joint fit placed the frame.
+            guesses.clear();
+        }
         let mut jump_candidate: Option<(point_to_plane::AlignResult, f32, &str)> = None;
         // Support (inliers, RMSE) of the best fit that passed the geometry gates but jumped.
         // The last field: the fit started at a strong colour pose (separate evidence).
@@ -1826,10 +1832,6 @@ impl Tracker {
             .into_iter()
             .chain(guesses.into_iter().map(|(g, colour, start)| (align(&source, &target, g, &self.config.gates_mm, iterations), colour, start)));
         for (r, colour_start, start) in fits {
-            // The joint fit placed the frame.
-            if accepted.is_some() {
-                break;
-            }
             let c = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&r.pose, d, k));
             let quick_jump = self.quick_jump(&r.pose);
             let large_lost_step = self.state == TrackingState::Lost && self.last_accepted.is_some_and(|(_, p)| large_pose_step(&p, &r.pose));
