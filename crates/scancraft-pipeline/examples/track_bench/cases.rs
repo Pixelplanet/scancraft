@@ -9,8 +9,13 @@ use glam::{DVec3, Quat, Vec3};
 use scancraft_core::{DepthMap, IrImages, SensorFrame, Transform};
 use scancraft_driver::mock::{MockDevice, MockMotion, MockSway, MOCK_MARKERS};
 use scancraft_driver::{LightSource, ScanConfig, TrackingMode, TurntableMode};
-use scancraft_markers::{GlobalMarkerSession, MarkerMap, MarkerTracker, MarkerTrackerConfig, StoredMarkerMap};
-use scancraft_pipeline::{pipeline_with, DepthSource, DepthTiming, FrameGeometry, GlobalMarkerStep, LaserPlanesChoice, MarkerDepthChoice, PassPipeline, PipelineOptions};
+use scancraft_markers::{
+    GlobalMarkerSession, MarkerMap, MarkerTracker, MarkerTrackerConfig, StoredMarkerMap,
+};
+use scancraft_pipeline::{
+    pipeline_with, DepthSource, DepthTiming, FrameGeometry, GlobalMarkerStep, LaserPlanesChoice,
+    MarkerDepthChoice, PassPipeline, PipelineOptions,
+};
 use scancraft_slam::{DenseMarkerFusion, Tracker, TrackerConfig, TrackingState};
 use serde_json::{json, Value};
 use std::time::Instant;
@@ -70,8 +75,22 @@ pub enum Speed {
 
 pub const MOTIONS: [&str; 16] = [
     // Those many cases wait for first (the marker map for `held` is captured on `table-normal`).
-    "table-normal", "hand-normal", "held", "table-26", "held-13", "step-16", "hand-fast", "table-fast", "step", "uneven", "vase", "held-fast", "hand-slow", "table-slow",
-    "knock", "covered",
+    "table-normal",
+    "hand-normal",
+    "held",
+    "table-26",
+    "held-13",
+    "step-16",
+    "hand-fast",
+    "table-fast",
+    "step",
+    "uneven",
+    "vase",
+    "held-fast",
+    "hand-slow",
+    "table-slow",
+    "knock",
+    "covered",
 ];
 /// Only for the comparison with `examples/turntable_markers.rs`.
 pub const CHECK_MOTION: &str = "check-table-91";
@@ -96,10 +115,21 @@ fn uneven_sources(n: usize) -> Vec<u64> {
 }
 
 pub fn motion(name: &str) -> Motion {
-    let hand = |deg: f32| MockMotion { orbit_step_rad: deg.to_radians(), ..MockMotion::default() };
-    let table = |deg: f32| MockMotion { turntable_step_rad: deg.to_radians(), ..MockMotion::default() };
+    let hand = |deg: f32| MockMotion {
+        orbit_step_rad: deg.to_radians(),
+        ..MockMotion::default()
+    };
+    let table = |deg: f32| MockMotion {
+        turntable_step_rad: deg.to_radians(),
+        ..MockMotion::default()
+    };
     let sway = Some(MockSway::default());
-    let wide_sway = Some(MockSway { yaw_deg: 30.0, elevation_deg: 10.0, distance_mm: 20.0, period_frames: 45.0 });
+    let wide_sway = Some(MockSway {
+        yaw_deg: 30.0,
+        elevation_deg: 10.0,
+        distance_mm: 20.0,
+        period_frames: 45.0,
+    });
     use MotionKind::*;
     use Speed::*;
     const HAND: TurntableMode = TurntableMode::HandheldFreeform;
@@ -109,31 +139,140 @@ pub fn motion(name: &str) -> Motion {
     let (group, kind, speed, turntable, mock, frames, step_deg) = match name {
         "hand-slow" => ("hand-slow", Handheld, Slow, HAND, hand(0.69), 180, 0.69),
         "hand-normal" | "covered" => ("hand-normal", Handheld, Normal, HAND, hand(1.5), 261, 1.5),
-        "knock" => ("hand-normal", Handheld, Normal, HAND, MockMotion { disturb_frames: Some((121, 128)), ..hand(1.5) }, 261, 1.5),
+        "knock" => (
+            "hand-normal",
+            Handheld,
+            Normal,
+            HAND,
+            MockMotion {
+                disturb_frames: Some((121, 128)),
+                ..hand(1.5)
+            },
+            261,
+            1.5,
+        ),
         "hand-fast" => ("hand-fast", Handheld, Fast, HAND, hand(3.0), 140, 3.0),
         "table-slow" => ("table-slow", Tripod, Slow, TABLE, table(0.5), 180, 0.5),
         "table-normal" => ("table-normal", Tripod, Normal, TABLE, table(2.0), 196, 2.0),
         "table-fast" => ("table-fast", Tripod, Fast, TABLE, table(4.0), 105, 4.0),
-        "held" => ("held", Held, Normal, TABLE, MockMotion { sway, ..table(2.0) }, 196, 2.0),
-        "held-fast" => ("held-fast", Held, Fast, TABLE, MockMotion { sway: wide_sway, ..table(2.0) }, 196, 2.0),
-        "step" => ("step", Steps, Slow, STEP, MockMotion { turn_every: 5, ..table(0.5) }, 240, 2.5),
-        "step-16" => ("step-16", Steps, Fast, STEP, MockMotion { turn_every: 8, ..table(2.0) }, 196, 16.0),
+        "held" => (
+            "held",
+            Held,
+            Normal,
+            TABLE,
+            MockMotion { sway, ..table(2.0) },
+            196,
+            2.0,
+        ),
+        "held-fast" => (
+            "held-fast",
+            Held,
+            Fast,
+            TABLE,
+            MockMotion {
+                sway: wide_sway,
+                ..table(2.0)
+            },
+            196,
+            2.0,
+        ),
+        "step" => (
+            "step",
+            Steps,
+            Slow,
+            STEP,
+            MockMotion {
+                turn_every: 5,
+                ..table(0.5)
+            },
+            240,
+            2.5,
+        ),
+        "step-16" => (
+            "step-16",
+            Steps,
+            Fast,
+            STEP,
+            MockMotion {
+                turn_every: 8,
+                ..table(2.0)
+            },
+            196,
+            16.0,
+        ),
         "uneven" => ("uneven", Uneven, Normal, TABLE, table(1.0), 196, 4.0),
-        "vase" => ("vase", Tripod, Normal, TABLE, MockMotion { smooth_textured_vase: true, ..table(2.0) }, 196, 2.0),
-        "table-26" => ("table-26", Tripod, Normal, TABLE, MockMotion { table_markers: 26, ..table(2.0) }, 196, 2.0),
-        "held-13" => ("held-13", Held, Normal, TABLE, MockMotion { sway, table_markers: 13, ..table(2.0) }, 196, 2.0),
+        "vase" => (
+            "vase",
+            Tripod,
+            Normal,
+            TABLE,
+            MockMotion {
+                smooth_textured_vase: true,
+                ..table(2.0)
+            },
+            196,
+            2.0,
+        ),
+        "table-26" => (
+            "table-26",
+            Tripod,
+            Normal,
+            TABLE,
+            MockMotion {
+                table_markers: 26,
+                ..table(2.0)
+            },
+            196,
+            2.0,
+        ),
+        "held-13" => (
+            "held-13",
+            Held,
+            Normal,
+            TABLE,
+            MockMotion {
+                sway,
+                table_markers: 13,
+                ..table(2.0)
+            },
+            196,
+            2.0,
+        ),
         CHECK_MOTION => (CHECK_MOTION, Tripod, Normal, TABLE, table(2.0), 91, 2.0),
         other => panic!("no motion '{other}'"),
     };
-    let sources = if name == "uneven" { uneven_sources(frames) } else { (1..=frames as u64).collect() };
-    let name = MOTIONS.into_iter().chain([CHECK_MOTION]).find(|m| *m == name).expect("listed above");
+    let sources = if name == "uneven" {
+        uneven_sources(frames)
+    } else {
+        (1..=frames as u64).collect()
+    };
+    let name = MOTIONS
+        .into_iter()
+        .chain([CHECK_MOTION])
+        .find(|m| *m == name)
+        .expect("listed above");
     let covered = if name == "covered" { 100..130 } else { 0..0 };
-    Motion { name, group, kind, speed, turntable, mock, sources, step_deg, covered }
+    Motion {
+        name,
+        group,
+        kind,
+        speed,
+        turntable,
+        mock,
+        sources,
+        step_deg,
+        covered,
+    }
 }
 
 impl Motion {
     fn render_config(&self) -> ScanConfig {
-        ScanConfig { turntable_mode: self.turntable, tracking: TrackingMode::Marker, color_texture: true, ..ScanConfig::default() }
+        ScanConfig {
+            turntable_mode: self.turntable,
+            tracking: TrackingMode::Marker,
+            color_texture: true,
+            ..ScanConfig::default()
+        }
     }
 
     pub fn is_turntable(&self) -> bool {
@@ -141,12 +280,20 @@ impl Motion {
     }
 
     pub fn shape(&self) -> Shape {
-        if self.mock.smooth_textured_vase { Shape::SmoothVase } else { Shape::Desk }
+        if self.mock.smooth_textured_vase {
+            Shape::SmoothVase
+        } else {
+            Shape::Desk
+        }
     }
 
     /// The scan's depth window, mm.
     pub fn window(&self) -> (f32, f32) {
-        if self.is_turntable() { (250.0, 500.0) } else { (150.0, 450.0) }
+        if self.is_turntable() {
+            (250.0, 500.0)
+        } else {
+            (150.0, 450.0)
+        }
     }
 
     /// The exact pose of the simulator's frame `index`.
@@ -156,7 +303,10 @@ impl Motion {
 
     /// The exact pose of every frame of the pass.
     pub fn truth(&self) -> Vec<Pose> {
-        self.sources.iter().map(|&i| Pose::of(&self.truth_of(i))).collect()
+        self.sources
+            .iter()
+            .map(|&i| Pose::of(&self.truth_of(i)))
+            .collect()
     }
 
     /// One thing to render per frame of the pass; frames that show the same are equal.
@@ -172,7 +322,10 @@ impl Motion {
                     _ => index,
                 };
                 previous = Some((truth, index));
-                let disturbed = self.mock.disturb_frames.is_some_and(|(a, b)| (a..=b).contains(&index));
+                let disturbed = self
+                    .mock
+                    .disturb_frames
+                    .is_some_and(|(a, b)| (a..=b).contains(&index));
                 View { index, disturbed }
             })
             .collect()
@@ -195,7 +348,8 @@ pub struct Group {
 
 impl Group {
     pub fn new(name: &'static str, motions: &[Motion]) -> Self {
-        let (mut jobs, mut orders, mut known) = (Vec::new(), Vec::new(), std::collections::HashMap::new());
+        let (mut jobs, mut orders, mut known) =
+            (Vec::new(), Vec::new(), std::collections::HashMap::new());
         for m in motions.iter().filter(|m| m.group == name) {
             let order = m
                 .views()
@@ -223,7 +377,12 @@ impl Group {
     }
 
     pub fn order(&self, motion: &str) -> &[usize] {
-        &self.orders.iter().find(|o| o.0 == motion).expect("a motion of this group").1
+        &self
+            .orders
+            .iter()
+            .find(|o| o.0 == motion)
+            .expect("a motion of this group")
+            .1
     }
 }
 
@@ -244,12 +403,22 @@ pub struct SceneFacts {
 
 impl<'a> Scene<'a> {
     pub fn new(motion: &'a Motion, frames: Vec<&'a SensorFrame>) -> Self {
-        Self { motion, frames, truth: motion.truth() }
+        Self {
+            motion,
+            frames,
+            truth: motion.truth(),
+        }
     }
 
     /// The clean depth of frame `k` in the depth window, at its true pose; every `step`-th pixel.
     pub fn clean_points(&self, k: usize, step: usize) -> Vec<DVec3> {
-        let Some((d, cam)) = self.frames[k].depth.as_ref().and_then(|d| Some((d, d.intrinsics?))) else { return Vec::new() };
+        let Some((d, cam)) = self.frames[k]
+            .depth
+            .as_ref()
+            .and_then(|d| Some((d, d.intrinsics?)))
+        else {
+            return Vec::new();
+        };
         let (lo, hi) = self.motion.window();
         let mut out = Vec::new();
         for y in (0..d.height).step_by(step) {
@@ -269,9 +438,16 @@ impl<'a> Scene<'a> {
     pub fn facts(&self) -> SceneFacts {
         let n = self.frames.len();
         let turntable = self.motion.is_turntable();
-        let views: Vec<Vec<DVec3>> = (0..COVERAGE_VIEWS.min(n)).map(|i| i * n / COVERAGE_VIEWS.min(n)).filter(|k| !self.motion.covered.contains(k)).map(|k| self.clean_points(k, 2)).collect();
+        let views: Vec<Vec<DVec3>> = (0..COVERAGE_VIEWS.min(n))
+            .map(|i| i * n / COVERAGE_VIEWS.min(n))
+            .filter(|k| !self.motion.covered.contains(k))
+            .map(|k| self.clean_points(k, 2))
+            .collect();
         let sample = [0, n / 2, n - 1];
-        let mut on_shape: Vec<DVec3> = sample.iter().flat_map(|&k| self.clean_points(k, 2)).collect();
+        let mut on_shape: Vec<DVec3> = sample
+            .iter()
+            .flat_map(|&k| self.clean_points(k, 2))
+            .collect();
         on_shape.retain(|p| !(turntable && metrics::is_scenery(*p)));
         SceneFacts {
             cells: metrics::coverage_cells(&views, turntable),
@@ -283,7 +459,11 @@ impl<'a> Scene<'a> {
     /// Identifies the rendered scene: a few clean frames, their true poses, and which frame shows
     /// which view.
     fn hash(&self, sample: &[usize]) -> String {
-        let mut h = noise::mix(&[self.frames.len() as u64, self.motion.covered.start as u64, self.motion.covered.end as u64]);
+        let mut h = noise::mix(&[
+            self.frames.len() as u64,
+            self.motion.covered.start as u64,
+            self.motion.covered.end as u64,
+        ]);
         let mut bytes = |data: &[u8]| {
             for chunk in data.chunks(8) {
                 let mut word = [0u8; 8];
@@ -294,7 +474,12 @@ impl<'a> Scene<'a> {
         for &k in sample {
             let f = self.frames[k];
             if let Some(d) = &f.depth {
-                bytes(&d.data.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+                bytes(
+                    &d.data
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<u8>>(),
+                );
             }
             if let Some(ir) = &f.ir {
                 bytes(&ir.left.data);
@@ -344,13 +529,20 @@ impl Track {
         match self {
             Track::Feature => TrackingMode::Feature,
             Track::Color | Track::ColorNoSupport => TrackingMode::Color,
-            Track::Marker | Track::MarkerUsb | Track::MarkerAuto | Track::Standin => TrackingMode::Marker,
-            Track::GlobalBuild | Track::GlobalTrue | Track::GlobalCaptured(_) => TrackingMode::GlobalMarker,
+            Track::Marker | Track::MarkerUsb | Track::MarkerAuto | Track::Standin => {
+                TrackingMode::Marker
+            }
+            Track::GlobalBuild | Track::GlobalTrue | Track::GlobalCaptured(_) => {
+                TrackingMode::GlobalMarker
+            }
         }
     }
 
     pub fn uses_markers(self) -> bool {
-        matches!(self.mode(), TrackingMode::Marker | TrackingMode::GlobalMarker)
+        matches!(
+            self.mode(),
+            TrackingMode::Marker | TrackingMode::GlobalMarker
+        )
     }
 
     fn label(self) -> &'static str {
@@ -380,7 +572,15 @@ pub struct Case {
 
 /// The cases of the quick set.
 const QUICK: [&str; 10] = [
-    "feature-hand-normal", "feature-covered", "feature-step", "marker-hand-normal", "marker-table-normal", "marker-held-13", "marker-usb-table-normal", "global-captured-held", "color-table-normal",
+    "feature-hand-normal",
+    "feature-covered",
+    "feature-step",
+    "marker-hand-normal",
+    "marker-table-normal",
+    "marker-held-13",
+    "marker-usb-table-normal",
+    "global-captured-held",
+    "color-table-normal",
     "color-hand-normal",
 ];
 
@@ -390,14 +590,45 @@ pub const CHECK_CASE: &str = "check-marker-table-91";
 pub fn all_cases() -> Vec<Case> {
     let mut cases = Vec::new();
     let mut add = |track: Track, motion: &'static str, noisy: bool| {
-        let name = format!("{}-{motion}{}", track.label(), if noisy { "" } else { "-clean" });
+        let name = format!(
+            "{}-{motion}{}",
+            track.label(),
+            if noisy { "" } else { "-clean" }
+        );
         let quick = QUICK.contains(&name.as_str());
-        cases.push(Case { name, track, motion, noisy, quick });
+        cases.push(Case {
+            name,
+            track,
+            motion,
+            noisy,
+            quick,
+        });
     };
-    for m in ["hand-slow", "hand-normal", "hand-fast", "table-slow", "table-normal", "table-fast", "held", "held-fast", "step", "uneven", "knock", "covered"] {
+    for m in [
+        "hand-slow",
+        "hand-normal",
+        "hand-fast",
+        "table-slow",
+        "table-normal",
+        "table-fast",
+        "held",
+        "held-fast",
+        "step",
+        "uneven",
+        "knock",
+        "covered",
+    ] {
         add(Track::Feature, m, true);
     }
-    for m in ["hand-normal", "hand-fast", "table-normal", "table-fast", "held-13", "table-26", "step-16"] {
+    for m in [
+        "hand-normal",
+        "hand-fast",
+        "table-normal",
+        "table-fast",
+        "held-13",
+        "table-26",
+        "step-16",
+    ] {
         add(Track::Marker, m, true);
     }
     add(Track::MarkerUsb, "table-normal", true);
@@ -408,11 +639,25 @@ pub fn all_cases() -> Vec<Case> {
     // The same turntable, so the same map.
     add(Track::GlobalCaptured("table-normal"), "held", true);
     add(Track::GlobalCaptured("hand-normal"), "hand-normal", true);
-    for m in ["hand-normal", "table-normal", "table-fast", "held", "step", "uneven", "vase", "table-26"] {
+    for m in [
+        "hand-normal",
+        "table-normal",
+        "table-fast",
+        "held",
+        "step",
+        "uneven",
+        "vase",
+        "table-26",
+    ] {
         add(Track::Color, m, true);
     }
     add(Track::Standin, "hand-normal", true);
-    for (track, m) in [(Track::Feature, "hand-normal"), (Track::Feature, "table-normal"), (Track::Marker, "hand-normal"), (Track::Color, "table-normal")] {
+    for (track, m) in [
+        (Track::Feature, "hand-normal"),
+        (Track::Feature, "table-normal"),
+        (Track::Marker, "hand-normal"),
+        (Track::Color, "table-normal"),
+    ] {
         add(track, m, false);
     }
     cases
@@ -421,9 +666,21 @@ pub fn all_cases() -> Vec<Case> {
 /// Cases in no set, only reachable by name: the one that repeats a row of
 /// `examples/turntable_markers.rs`, and those the colour + geometry options act on.
 pub fn extra_cases() -> Vec<Case> {
-    let mut cases = vec![Case { name: CHECK_CASE.into(), track: Track::Marker, motion: CHECK_MOTION, noisy: false, quick: false }];
+    let mut cases = vec![Case {
+        name: CHECK_CASE.into(),
+        track: Track::Marker,
+        motion: CHECK_MOTION,
+        noisy: false,
+        quick: false,
+    }];
     for motion in ["table-normal", "vase"] {
-        cases.push(Case { name: format!("color-nosupport-{motion}"), track: Track::ColorNoSupport, motion, noisy: true, quick: false });
+        cases.push(Case {
+            name: format!("color-nosupport-{motion}"),
+            track: Track::ColorNoSupport,
+            motion,
+            noisy: true,
+            quick: false,
+        });
     }
     cases
 }
@@ -451,7 +708,11 @@ impl Fault {
 
     pub fn parse(name: &str) -> Result<Self, String> {
         let names = Self::ALL.map(|f| f.0).join(", ");
-        Self::ALL.iter().find(|f| f.0 == name).map(|f| f.1).ok_or_else(|| format!("unknown fault '{name}' (known: {names})"))
+        Self::ALL
+            .iter()
+            .find(|f| f.0 == name)
+            .map(|f| f.1)
+            .ok_or_else(|| format!("unknown fault '{name}' (known: {names})"))
     }
 }
 
@@ -478,7 +739,10 @@ fn apply_tune(options: &mut PipelineOptions, spec: &str) -> Result<(), String> {
         Ok(())
     }
     #[cfg(not(colour_geometry))]
-    Err("this build has no colour + geometry options (--tune); build it with tools/eval/track.sh".into())
+    Err(
+        "this build has no colour + geometry options (--tune); build it with tools/eval/track.sh"
+            .into(),
+    )
 }
 
 /// Tells the pipeline there is no turntable plane (an option as old as the colour + geometry ones).
@@ -490,7 +754,10 @@ fn force_no_support(options: &mut PipelineOptions) -> Result<(), String> {
         Ok(())
     }
     #[cfg(not(colour_geometry))]
-    Err("this build cannot switch the turntable plane off; build it with tools/eval/track.sh".into())
+    Err(
+        "this build cannot switch the turntable plane off; build it with tools/eval/track.sh"
+            .into(),
+    )
 }
 
 /// A marker map captured on a motion.
@@ -509,32 +776,58 @@ struct Setup {
     tracker: TrackerConfig,
 }
 
-fn setup(case: &Case, motion: &Motion, map: Option<MarkerMap>, run: &RunSettings) -> Result<Setup, String> {
+fn setup(
+    case: &Case,
+    motion: &Motion,
+    map: Option<MarkerMap>,
+    run: &RunSettings,
+) -> Result<Setup, String> {
     let check = case.name == CHECK_CASE;
     let config = ScanConfig {
-        light: if case.track == Track::Standin { LightSource::CrossLines } else { LightSource::FullFieldHd },
+        light: if case.track == Track::Standin {
+            LightSource::CrossLines
+        } else {
+            LightSource::FullFieldHd
+        },
         tracking: case.track.mode(),
-        turntable_mode: if case.track == Track::MarkerAuto { TurntableMode::Auto } else { motion.turntable },
+        turntable_mode: if case.track == Track::MarkerAuto {
+            TurntableMode::Auto
+        } else {
+            motion.turntable
+        },
         color_texture: false,
         ..ScanConfig::default()
     };
     // As the app makes it for a scanner without a working IMU (`new_tracker`, worker.rs).
-    let mut tracker = TrackerConfig { fusion_voxel_mm: config.accuracy.point_pitch_mm(), imu_to_sensor: None, ..TrackerConfig::default() };
+    let mut tracker = TrackerConfig {
+        fusion_voxel_mm: config.accuracy.point_pitch_mm(),
+        imu_to_sensor: None,
+        ..TrackerConfig::default()
+    };
     if check {
         tracker.fusion_voxel_mm = 1.0;
         tracker.imu_to_sensor = Some(Quat::IDENTITY);
     }
     // No stored laser planes: nothing may be read from the home folder.
-    let mut options = PipelineOptions { laser: LaserPlanesChoice::Online, ..PipelineOptions::default() };
+    let mut options = PipelineOptions {
+        laser: LaserPlanesChoice::Online,
+        ..PipelineOptions::default()
+    };
     if let Some(map) = map {
         options.global_markers = GlobalMarkerStep::Track(map);
     }
     if case.track == Track::ColorNoSupport {
         force_no_support(&mut options)?;
     }
-    let timing = (case.track == Track::MarkerUsb).then(|| DepthTiming { offset_ms: 0.0, ..DepthTiming::pop4_usb() });
+    let timing = (case.track == Track::MarkerUsb).then(|| DepthTiming {
+        offset_ms: 0.0,
+        ..DepthTiming::pop4_usb()
+    });
     if timing.is_some() {
-        options.marker_depth = MarkerDepthChoice::Custom { timing: timing.clone(), fusion: Some(DenseMarkerFusion::default()) };
+        options.marker_depth = MarkerDepthChoice::Custom {
+            timing: timing.clone(),
+            fusion: Some(DenseMarkerFusion::default()),
+        };
     }
     match run.fault {
         Some(Fault::VisibilityOff) => {
@@ -542,7 +835,13 @@ fn setup(case: &Case, motion: &Motion, map: Option<MarkerMap>, run: &RunSettings
             tracker.relocalize_max_visibility_conflict = 1.0;
             // Dense marker passes have a gate of their own.
             if case.track.uses_markers() && case.track != Track::Standin {
-                options.marker_depth = MarkerDepthChoice::Custom { timing, fusion: Some(DenseMarkerFusion { max_conflict: 1.0, ..Default::default() }) };
+                options.marker_depth = MarkerDepthChoice::Custom {
+                    timing,
+                    fusion: Some(DenseMarkerFusion {
+                        max_conflict: 1.0,
+                        ..Default::default()
+                    }),
+                };
             }
         }
         Some(Fault::LooseRelock) => {
@@ -559,7 +858,11 @@ fn setup(case: &Case, motion: &Motion, map: Option<MarkerMap>, run: &RunSettings
     if let Some(spec) = &run.tune {
         apply_tune(&mut options, spec)?;
     }
-    Ok(Setup { config, options, tracker })
+    Ok(Setup {
+        config,
+        options,
+        tracker,
+    })
 }
 
 /// Stand-in for laser lines (after `examples/turntable_markers.rs`): the depth image's points on a
@@ -587,7 +890,11 @@ impl DepthSource for CrossStandIn {
         }
         let mut lines = DepthMap::new(d.width, d.height, d.scale_mm, data);
         lines.intrinsics = d.intrinsics;
-        Some(FrameGeometry { cloud: lines.to_point_cloud(self.window.0, self.window.1), depth: None, depth_cropped: false })
+        Some(FrameGeometry {
+            cloud: lines.to_point_cloud(self.window.0, self.window.1),
+            depth: None,
+            depth_cropped: false,
+        })
     }
 
     fn pose_led(&self) -> bool {
@@ -595,7 +902,12 @@ impl DepthSource for CrossStandIn {
     }
 }
 
-fn build_pipeline(case: &Case, motion: &Motion, setup: &Setup, fault: Option<Fault>) -> Result<PassPipeline, String> {
+fn build_pipeline(
+    case: &Case,
+    motion: &Motion,
+    setup: &Setup,
+    fault: Option<Fault>,
+) -> Result<PassPipeline, String> {
     let window = motion.window();
     let mut pipeline = pipeline_with(&setup.config, window.0, window.1, &setup.options)?;
     if case.track == Track::Standin {
@@ -608,9 +920,14 @@ fn build_pipeline(case: &Case, motion: &Motion, setup: &Setup, fault: Option<Fau
     };
     if let Some(new_marker_sightings) = sightings {
         // (These light sources use the default marker settings.)
-        let config = MarkerTrackerConfig { new_marker_sightings, ..Default::default() };
+        let config = MarkerTrackerConfig {
+            new_marker_sightings,
+            ..Default::default()
+        };
         let marker = match case.track {
-            Track::Marker | Track::MarkerUsb | Track::MarkerAuto | Track::Standin => Some(MarkerTracker::new(config)),
+            Track::Marker | Track::MarkerUsb | Track::MarkerAuto | Track::Standin => {
+                Some(MarkerTracker::new(config))
+            }
             Track::GlobalBuild => Some(GlobalMarkerSession::phase1(config)),
             _ => None,
         };
@@ -638,7 +955,14 @@ impl<'a> Feed<'a> {
     fn new(scene: &'a Scene<'a>, track: Track, noise_seed: Option<u64>, imu: bool) -> Self {
         let n = scene.frames.len();
         let dropped = noise_seed.map_or_else(|| vec![false; n], |s| noise::dropped_frames(s, n));
-        Self { scene, noise_seed, dropped, pair: track.uses_markers(), colour: track.mode() == TrackingMode::Color, imu }
+        Self {
+            scene,
+            noise_seed,
+            dropped,
+            pair: track.uses_markers(),
+            colour: track.mode() == TrackingMode::Color,
+            imu,
+        }
     }
 
     /// Frame `k`, or `None` if it never arrives.
@@ -650,7 +974,12 @@ impl<'a> Feed<'a> {
         let at = k as u64 + 1;
         let mut frame = SensorFrame::new(at, at * PERIOD_MS);
         frame.depth = clean.depth.clone();
-        frame.ir = clean.ir.as_ref().map(|ir| IrImages { left: ir.left.clone(), right: ir.right.as_ref().filter(|_| self.pair).cloned(), rectified: ir.rectified, rig: ir.rig.clone() });
+        frame.ir = clean.ir.as_ref().map(|ir| IrImages {
+            left: ir.left.clone(),
+            right: ir.right.as_ref().filter(|_| self.pair).cloned(),
+            rectified: ir.rectified,
+            rig: ir.rig.clone(),
+        });
         frame.color = clean.color.as_ref().filter(|_| self.colour).cloned();
         if let Some(c) = frame.color.as_mut() {
             c.timestamp_ms = frame.timestamp_ms;
@@ -672,12 +1001,26 @@ impl<'a> Feed<'a> {
 /// Captures a marker map on `scene`, as Global Marker step 1 does.
 pub fn capture_map(scene: &Scene, noisy: bool, run: &RunSettings) -> Result<CapturedMap, String> {
     let motion = scene.motion;
-    let config = ScanConfig { tracking: TrackingMode::GlobalMarker, turntable_mode: motion.turntable, color_texture: false, ..ScanConfig::default() };
-    let options = PipelineOptions { global_markers: GlobalMarkerStep::CaptureMap, ..PipelineOptions::default() };
+    let config = ScanConfig {
+        tracking: TrackingMode::GlobalMarker,
+        turntable_mode: motion.turntable,
+        color_texture: false,
+        ..ScanConfig::default()
+    };
+    let options = PipelineOptions {
+        global_markers: GlobalMarkerStep::CaptureMap,
+        ..PipelineOptions::default()
+    };
     let window = motion.window();
     let mut pipeline = pipeline_with(&config, window.0, window.1, &options)?;
-    let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: config.accuracy.point_pitch_mm(), imu_to_sensor: None, ..TrackerConfig::default() });
-    let (map, observations) = pipeline.marker_handles().ok_or("the capture has no marker tracker")?;
+    let mut tracker = Tracker::with_config(TrackerConfig {
+        fusion_voxel_mm: config.accuracy.point_pitch_mm(),
+        imu_to_sensor: None,
+        ..TrackerConfig::default()
+    });
+    let (map, observations) = pipeline
+        .marker_handles()
+        .ok_or("the capture has no marker tracker")?;
     // Another noise than that of the pass that tracks on the map.
     let seed = noisy.then(|| noise::seed_for(noise::mix(&[run.seed, 0xCA97]), motion.name));
     let feed = Feed::new(scene, Track::GlobalBuild, seed, false);
@@ -696,7 +1039,12 @@ pub fn capture_map(scene: &Scene, noisy: bool, run: &RunSettings) -> Result<Capt
         Some(guess) => metrics::map_anchor(&stored.map.positions(), &guess),
         None => Err("no frame of the map capture was tracked".into()),
     };
-    Ok(CapturedMap { usable: stored.usable(), doubtful: StoredMarkerMap::doubtful(&report, stored.len()), map: stored.map, anchor })
+    Ok(CapturedMap {
+        usable: stored.usable(),
+        doubtful: StoredMarkerMap::doubtful(&report, stored.len()),
+        map: stored.map,
+        anchor,
+    })
 }
 
 /// The exact stickers as a stored map, in the object's frame.
@@ -715,10 +1063,19 @@ pub struct CaseResult {
 }
 
 /// Runs one case. `map`: the captured map of a [`Track::GlobalCaptured`] case.
-pub fn run_case(case: &Case, scene: &Scene, facts: &SceneFacts, map: Option<&CapturedMap>, run: &RunSettings) -> CaseResult {
+pub fn run_case(
+    case: &Case,
+    scene: &Scene,
+    facts: &SceneFacts,
+    map: Option<&CapturedMap>,
+    run: &RunSettings,
+) -> CaseResult {
     let mut settings = json!({});
     // A crash in the pipeline is this case's result, not the end of the benchmark.
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_pass(case, scene, &facts.cells, map, run, &mut settings))).unwrap_or_else(|_| Err("the pass panicked".into()));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_pass(case, scene, &facts.cells, map, run, &mut settings)
+    }))
+    .unwrap_or_else(|_| Err("the pass panicked".into()));
     let (metrics, error, trace) = match outcome {
         Ok(pass) => (metrics::score(&pass), None, metrics::trace(&pass)),
         Err(e) => (json!({}), Some(e), String::new()),
@@ -741,11 +1098,20 @@ pub fn run_case(case: &Case, scene: &Scene, facts: &SceneFacts, map: Option<&Cap
 }
 
 /// Runs the frames of a case through its pipeline; `settings` gets what it was built with.
-pub fn run_pass<'a>(case: &Case, scene: &'a Scene, cells: &'a [DVec3], map: Option<&CapturedMap>, run: &RunSettings, settings: &mut Value) -> Result<PassRun<'a>, String> {
+pub fn run_pass<'a>(
+    case: &Case,
+    scene: &'a Scene,
+    cells: &'a [DVec3],
+    map: Option<&CapturedMap>,
+    run: &RunSettings,
+    settings: &mut Value,
+) -> Result<PassRun<'a>, String> {
     let motion = scene.motion;
     let (stored_map, anchor) = match (case.track, map) {
         (Track::GlobalTrue, _) => (Some(true_map()), Anchor::Known(Pose::IDENTITY)),
-        (Track::GlobalCaptured(_), Some(m)) => (Some(m.map.clone()), Anchor::Known(m.anchor.clone()?)),
+        (Track::GlobalCaptured(_), Some(m)) => {
+            (Some(m.map.clone()), Anchor::Known(m.anchor.clone()?))
+        }
         (Track::GlobalCaptured(_), None) => return Err("no captured marker map".into()),
         _ => (None, Anchor::FirstPose),
     };
@@ -756,7 +1122,12 @@ pub fn run_pass<'a>(case: &Case, scene: &'a Scene, cells: &'a [DVec3], map: Opti
     tracker.report_fusion_frames(true);
 
     let seed = case.noisy.then(|| noise::seed_for(run.seed, motion.name));
-    let feed = Feed::new(scene, case.track, seed, setup.tracker.imu_to_sensor.is_some());
+    let feed = Feed::new(
+        scene,
+        case.track,
+        seed,
+        setup.tracker.imu_to_sensor.is_some(),
+    );
     let n = scene.frames.len();
     let mut outcomes = vec![Outcome::Dropped; n];
     let mut times_ms = Vec::with_capacity(n);
@@ -785,7 +1156,9 @@ pub fn run_pass<'a>(case: &Case, scene: &'a Scene, cells: &'a [DVec3], map: Opti
             Some(s) => match s.state {
                 TrackingState::Idle => Outcome::Idle,
                 TrackingState::Lost => Outcome::Lost,
-                TrackingState::Tracking | TrackingState::Slow => Outcome::Tracked(Pose::of(&s.current_pose)),
+                TrackingState::Tracking | TrackingState::Slow => {
+                    Outcome::Tracked(Pose::of(&s.current_pose))
+                }
             },
         };
         match outcomes[k] {
@@ -799,7 +1172,10 @@ pub fn run_pass<'a>(case: &Case, scene: &'a Scene, cells: &'a [DVec3], map: Opti
         }
         if !volume_before && pipeline.selects_volume() {
             // Auto motion found a turntable: the capture so far is gone, a new world starts.
-            for o in outcomes[..=k].iter_mut().filter(|o| !matches!(o, Outcome::Dropped | Outcome::Blanked)) {
+            for o in outcomes[..=k]
+                .iter_mut()
+                .filter(|o| !matches!(o, Outcome::Dropped | Outcome::Blanked))
+            {
                 *o = Outcome::RolledBack;
             }
             times_ms.clear();
@@ -818,8 +1194,14 @@ pub fn run_pass<'a>(case: &Case, scene: &'a Scene, cells: &'a [DVec3], map: Opti
         step_deg: motion.step_deg,
         anchor,
         stored: stored_frames(&tracker)?,
-        points: tracker.fused_points().iter().map(|p| Vec3::from(p.position)).collect(),
-        map: pipeline.marker_handles().map(|(m, _)| m.lock().unwrap_or_else(|e| e.into_inner()).positions()),
+        points: tracker
+            .fused_points()
+            .iter()
+            .map(|p| Vec3::from(p.position))
+            .collect(),
+        map: pipeline
+            .marker_handles()
+            .map(|(m, _)| m.lock().unwrap_or_else(|e| e.into_inner()).positions()),
         turntable: motion.is_turntable(),
         shape: motion.shape(),
         cells,
@@ -834,13 +1216,21 @@ fn stored_frames(tracker: &Tracker) -> Result<Vec<Stored>, String> {
     let sources = tracker.take_frame_fusion();
     let stored = tracker.keyframes();
     if sources.len() != stored.len() {
-        return Err(format!("{} stored frames but {} reported by the fusion", stored.len(), sources.len()));
+        return Err(format!(
+            "{} stored frames but {} reported by the fusion",
+            stored.len(),
+            sources.len()
+        ));
     }
     Ok(stored
         .iter()
         .zip(&sources)
         .filter(|(k, _)| !k.discarded)
-        .map(|(k, (index, _))| Stored { frame: *index as usize - 1, pose: Pose::of(&k.pose), points: k.point_count() })
+        .map(|(k, (index, _))| Stored {
+            frame: *index as usize - 1,
+            pose: Pose::of(&k.pose),
+            points: k.point_count(),
+        })
         .collect())
 }
 
@@ -852,7 +1242,10 @@ fn describe(setup: &Setup, motion: &Motion) -> Value {
         GlobalMarkerStep::CaptureMap => ("capture", None),
     };
     // The marker map itself would fill pages.
-    let options = PipelineOptions { global_markers: GlobalMarkerStep::Build, ..setup.options.clone() };
+    let options = PipelineOptions {
+        global_markers: GlobalMarkerStep::Build,
+        ..setup.options.clone()
+    };
     json!({
         "light": setup.config.light.label(),
         "turntable_mode": setup.config.turntable_mode.label(),

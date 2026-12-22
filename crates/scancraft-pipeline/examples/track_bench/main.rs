@@ -35,15 +35,36 @@ fn cores() -> usize {
 
 fn parse_args() -> Result<Option<Args>, String> {
     let mut out = None;
-    let mut args = Args { out: PathBuf::new(), quick: false, only: None, jobs: cores(), trace: None, settings: RunSettings { seed: 1, ..Default::default() } };
+    let mut args = Args {
+        out: PathBuf::new(),
+        quick: false,
+        only: None,
+        jobs: cores(),
+        trace: None,
+        settings: RunSettings {
+            seed: 1,
+            ..Default::default()
+        },
+    };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut value = || it.next().ok_or(format!("{arg} needs a value"));
-        let number = |v: String| v.parse::<u64>().map_err(|_| format!("'{v}' is not a number"));
+        let number = |v: String| {
+            v.parse::<u64>()
+                .map_err(|_| format!("'{v}' is not a number"))
+        };
         match arg.as_str() {
             "--out" => out = Some(PathBuf::from(value()?)),
             "--quick" => args.quick = true,
-            "--cases" => args.only = Some(value()?.split(',').filter(|s| !s.is_empty()).map(String::from).collect()),
+            "--cases" => {
+                args.only = Some(
+                    value()?
+                        .split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect(),
+                )
+            }
             "--jobs" => args.jobs = (number(value()?)? as usize).max(1),
             "--seed" => args.settings.seed = number(value()?)?,
             "--fault" => args.settings.fault = Some(Fault::parse(&value()?)?),
@@ -72,13 +93,28 @@ fn select(args: &Args) -> Result<Vec<Case>, String> {
     };
     let mut known: Vec<Case> = all.into_iter().chain(cases::extra_cases()).collect();
     // Any case can be named with `-clean`: is it the noise, or the motion itself?
-    let clean: Vec<Case> = known.iter().filter(|c| c.noisy).map(|c| Case { name: format!("{}-clean", c.name), noisy: false, quick: false, ..c.clone() }).collect();
-    let extra: Vec<Case> = clean.into_iter().filter(|c| !known.iter().any(|k| k.name == c.name)).collect();
+    let clean: Vec<Case> = known
+        .iter()
+        .filter(|c| c.noisy)
+        .map(|c| Case {
+            name: format!("{}-clean", c.name),
+            noisy: false,
+            quick: false,
+            ..c.clone()
+        })
+        .collect();
+    let extra: Vec<Case> = clean
+        .into_iter()
+        .filter(|c| !known.iter().any(|k| k.name == c.name))
+        .collect();
     known.extend(extra);
     if let Some(bad) = only.iter().find(|n| !known.iter().any(|c| c.name == **n)) {
         return Err(format!("no case '{bad}' (see --list)"));
     }
-    Ok(known.into_iter().filter(|c| only.contains(&c.name)).collect())
+    Ok(known
+        .into_iter()
+        .filter(|c| only.contains(&c.name))
+        .collect())
 }
 
 fn main() {
@@ -95,7 +131,12 @@ fn main() {
     let results = run(&selected, &args);
     let seconds = start.elapsed().as_secs_f64();
 
-    let failed: Vec<&str> = results.cases.iter().filter(|c| !c["error"].is_null()).filter_map(|c| c["name"].as_str()).collect();
+    let failed: Vec<&str> = results
+        .cases
+        .iter()
+        .filter(|c| !c["error"].is_null())
+        .filter_map(|c| c["name"].as_str())
+        .collect();
     let name_of = |fault: Fault| Fault::ALL.iter().find(|f| f.1 == fault).map(|f| f.0);
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let json = json!({
@@ -124,7 +165,12 @@ fn main() {
         eprintln!("track_bench: cannot write {}: {e}", args.out.display());
         std::process::exit(2);
     }
-    println!("{} cases in {seconds:.0} s with {} jobs on {} cores", results.cases.len(), args.jobs, cores());
+    println!(
+        "{} cases in {seconds:.0} s with {} jobs on {} cores",
+        results.cases.len(),
+        args.jobs,
+        cores()
+    );
     println!("(times are only comparable between runs with --jobs 1 on the same kind of machine)");
     if !failed.is_empty() {
         eprintln!("track_bench: no result for {}", failed.join(", "));
@@ -159,7 +205,12 @@ struct Rendered {
 
 impl Rendered {
     fn scene<'a>(&'a self, motion: &'a Motion) -> Scene<'a> {
-        let frames = self.group.order(motion.name).iter().map(|&i| self.frames[i].get().expect("rendered")).collect();
+        let frames = self
+            .group
+            .order(motion.name)
+            .iter()
+            .map(|&i| self.frames[i].get().expect("rendered"))
+            .collect();
         Scene::new(motion, frames)
     }
 }
@@ -188,9 +239,14 @@ struct State {
 
 enum Task {
     Render(Arc<Rendered>, usize, usize),
-    Facts(Arc<Rendered>, Motion),
+    Facts(Arc<Rendered>, Box<Motion>),
     Capture(Arc<Rendered>, (&'static str, bool)),
-    Case(Arc<Rendered>, usize, Arc<SceneFacts>, Option<Arc<CapturedMap>>),
+    Case(
+        Arc<Rendered>,
+        usize,
+        Arc<SceneFacts>,
+        Option<Arc<CapturedMap>>,
+    ),
 }
 
 const KINDS: [&str; 4] = ["render", "scene_facts", "map_capture", "cases"];
@@ -204,7 +260,13 @@ fn map_key(case: &Case) -> Option<(&'static str, bool)> {
 
 impl State {
     fn new(cases: &[Case], motions: &[Motion]) -> Self {
-        let group_of = |motion: &str| motions.iter().find(|m| m.name == motion).expect("selected").group;
+        let group_of = |motion: &str| {
+            motions
+                .iter()
+                .find(|m| m.name == motion)
+                .expect("selected")
+                .group
+        };
         let mut captures: Vec<(&'static str, bool)> = Vec::new();
         for key in cases.iter().filter_map(map_key) {
             if !captures.contains(&key) {
@@ -214,8 +276,20 @@ impl State {
         let mut groups: Vec<GroupState> = Vec::new();
         for m in motions {
             if !groups.iter().any(|g| g.name == m.group) {
-                let users = cases.iter().map(|c| c.motion).chain(captures.iter().map(|c| c.0)).chain(motions.iter().map(|m| m.name)).filter(|m2| group_of(m2) == m.group).count();
-                groups.push(GroupState { name: m.group, data: None, next: 0, open: 0, users });
+                let users = cases
+                    .iter()
+                    .map(|c| c.motion)
+                    .chain(captures.iter().map(|c| c.0))
+                    .chain(motions.iter().map(|m| m.name))
+                    .filter(|m2| group_of(m2) == m.group)
+                    .count();
+                groups.push(GroupState {
+                    name: m.group,
+                    data: None,
+                    next: 0,
+                    open: 0,
+                    users,
+                });
             }
         }
         Self {
@@ -232,14 +306,17 @@ impl State {
 
     /// The frames of a motion, once all are rendered.
     fn ready(&self, group: &str) -> Option<Arc<Rendered>> {
-        self.groups.iter().find(|g| g.name == group && g.open == 0).and_then(|g| g.data.clone())
+        self.groups
+            .iter()
+            .find(|g| g.name == group && g.open == 0)
+            .and_then(|g| g.data.clone())
     }
 
     fn next(&mut self, cases: &[Case], motions: &[Motion]) -> Option<Task> {
         let motion = |name: &str| motions.iter().find(|m| m.name == name).expect("selected");
         for (i, m) in self.facts_todo.iter().enumerate() {
             if let Some(data) = self.ready(m.group) {
-                return Some(Task::Facts(data, self.facts_todo.remove(i)));
+                return Some(Task::Facts(data, Box::new(self.facts_todo.remove(i))));
             }
         }
         for (i, key) in self.captures_todo.iter().enumerate() {
@@ -250,7 +327,11 @@ impl State {
         for (at, &i) in self.cases_todo.iter().enumerate() {
             let case = &cases[i];
             let map = map_key(case).map(|k| self.maps.get(&k).cloned());
-            if let (Some(data), Some(facts), false) = (self.ready(motion(case.motion).group), self.facts.get(case.motion).cloned(), matches!(map, Some(None))) {
+            if let (Some(data), Some(facts), false) = (
+                self.ready(motion(case.motion).group),
+                self.facts.get(case.motion).cloned(),
+                matches!(map, Some(None)),
+            ) {
                 self.cases_todo.remove(at);
                 return Some(Task::Case(data, i, facts, map.flatten()));
             }
@@ -264,7 +345,11 @@ impl State {
             }
         }
         if self.groups.iter().filter(|g| g.data.is_some()).count() < GROUPS_IN_MEMORY {
-            let (i, g) = self.groups.iter_mut().enumerate().find(|(_, g)| g.data.is_none() && g.users > 0)?;
+            let (i, g) = self
+                .groups
+                .iter_mut()
+                .enumerate()
+                .find(|(_, g)| g.data.is_none() && g.users > 0)?;
             let group = Group::new(g.name, motions);
             let frames = (0..group.len()).map(|_| OnceLock::new()).collect();
             g.open = group.len();
@@ -282,7 +367,11 @@ impl State {
 
     /// One user of a group's frames is done; the last one frees them.
     fn release(&mut self, group: &str) {
-        let g = self.groups.iter_mut().find(|g| g.name == group).expect("known group");
+        let g = self
+            .groups
+            .iter_mut()
+            .find(|g| g.name == group)
+            .expect("known group");
         g.users -= 1;
         if g.users == 0 {
             g.data = None;
@@ -295,7 +384,12 @@ impl State {
 fn run(cases: &[Case], args: &Args) -> Results {
     let mut names: HashSet<&str> = cases.iter().map(|c| c.motion).collect();
     names.extend(cases.iter().filter_map(map_key).map(|k| k.0));
-    let motions: Vec<Motion> = cases::MOTIONS.into_iter().chain([cases::CHECK_MOTION]).filter(|m| names.contains(m)).map(cases::motion).collect();
+    let motions: Vec<Motion> = cases::MOTIONS
+        .into_iter()
+        .chain([cases::CHECK_MOTION])
+        .filter(|m| names.contains(m))
+        .map(cases::motion)
+        .collect();
     if let Some(dir) = &args.trace {
         if let Err(e) = std::fs::create_dir_all(dir) {
             eprintln!("track_bench: cannot create {}: {e}", dir.display());
@@ -344,8 +438,14 @@ fn run(cases: &[Case], args: &Args) -> Results {
                     Task::Capture(data, key) => {
                         let m = motion(key.0);
                         let capture = || cases::capture_map(&data.scene(m), key.1, &args.settings);
-                        let map = std::panic::catch_unwind(std::panic::AssertUnwindSafe(capture)).unwrap_or_else(|_| Err("the map capture panicked".into()));
-                        let map = Arc::new(map.unwrap_or_else(|e| CapturedMap { map: Default::default(), usable: false, doubtful: true, anchor: Err(e) }));
+                        let map = std::panic::catch_unwind(std::panic::AssertUnwindSafe(capture))
+                            .unwrap_or_else(|_| Err("the map capture panicked".into()));
+                        let map = Arc::new(map.unwrap_or_else(|e| CapturedMap {
+                            map: Default::default(),
+                            usable: false,
+                            doubtful: true,
+                            anchor: Err(e),
+                        }));
                         drop(data);
                         done(2, &mut |s| {
                             s.maps.insert(key, map.clone());
@@ -355,14 +455,28 @@ fn run(cases: &[Case], args: &Args) -> Results {
                     Task::Case(data, i, facts, map) => {
                         let case = &cases[i];
                         let m = motion(case.motion);
-                        let result = cases::run_case(case, &data.scene(m), &facts, map.as_deref(), &args.settings);
+                        let result = cases::run_case(
+                            case,
+                            &data.scene(m),
+                            &facts,
+                            map.as_deref(),
+                            &args.settings,
+                        );
                         drop(data);
                         if let Some(dir) = &args.trace {
-                            if let Err(e) = std::fs::write(dir.join(format!("{}.csv", case.name)), &result.trace) {
+                            if let Err(e) = std::fs::write(
+                                dir.join(format!("{}.csv", case.name)),
+                                &result.trace,
+                            ) {
                                 eprintln!("track_bench: trace of {}: {e}", case.name);
                             }
                         }
-                        println!("{:<34} {:>5.1} s  {}", case.name, start.elapsed().as_secs_f64(), summary(&result.json));
+                        println!(
+                            "{:<34} {:>5.1} s  {}",
+                            case.name,
+                            start.elapsed().as_secs_f64(),
+                            summary(&result.json)
+                        );
                         done(3, &mut |s| {
                             s.results[i] = Some(result.json.clone());
                             s.release(m.group);
@@ -380,7 +494,13 @@ fn run(cases: &[Case], args: &Args) -> Results {
     Results {
         motions: Value::Object(motions.collect()),
         cases: s.results.into_iter().flatten().collect(),
-        busy: Value::Object(KINDS.iter().zip(s.busy).map(|(k, v)| (k.to_string(), json!(v))).collect()),
+        busy: Value::Object(
+            KINDS
+                .iter()
+                .zip(s.busy)
+                .map(|(k, v)| (k.to_string(), json!(v)))
+                .collect(),
+        ),
     }
 }
 
@@ -390,8 +510,16 @@ fn summary(case: &Value) -> String {
         return format!("no result: {e}");
     }
     let m = &case["metrics"];
-    let f = |key: &str, digits: usize| m[key].as_f64().map_or("-".into(), |v| format!("{v:.digits$}"));
-    let percent = |key: &str| m[key].as_f64().map_or("-".into(), |v| format!("{:.1}", v * 100.0));
+    let f = |key: &str, digits: usize| {
+        m[key]
+            .as_f64()
+            .map_or("-".into(), |v| format!("{v:.digits$}"))
+    };
+    let percent = |key: &str| {
+        m[key]
+            .as_f64()
+            .map_or("-".into(), |v| format!("{:.1}", v * 100.0))
+    };
     format!(
         "worst {} deg / {} mm, bad {}, lost {}, tracked {} %, wrong-pose {} %, surface {} / {} mm, coverage {} %",
         f("rot_worst_deg", 2),

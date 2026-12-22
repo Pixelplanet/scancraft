@@ -32,20 +32,32 @@ pub struct Pose {
 }
 
 impl Pose {
-    pub const IDENTITY: Self = Self { q: DQuat::IDENTITY, t: DVec3::ZERO };
+    pub const IDENTITY: Self = Self {
+        q: DQuat::IDENTITY,
+        t: DVec3::ZERO,
+    };
 
     pub fn of(t: &Transform) -> Self {
-        Self { q: t.rotation.as_dquat().normalize(), t: t.translation.as_dvec3() }
+        Self {
+            q: t.rotation.as_dquat().normalize(),
+            t: t.translation.as_dvec3(),
+        }
     }
 
     pub fn inverse(&self) -> Self {
         let q = self.q.conjugate();
-        Self { q, t: -(q * self.t) }
+        Self {
+            q,
+            t: -(q * self.t),
+        }
     }
 
     /// `self` after `b`.
     pub fn then(&self, b: &Pose) -> Self {
-        Self { q: (self.q * b.q).normalize(), t: self.q * b.t + self.t }
+        Self {
+            q: (self.q * b.q).normalize(),
+            t: self.q * b.t + self.t,
+        }
     }
 
     pub fn apply(&self, p: DVec3) -> DVec3 {
@@ -59,7 +71,10 @@ impl Pose {
 
 /// Angle (degrees) and distance of the sensor positions (mm) between two poses.
 pub fn pose_error(got: &Pose, want: &Pose) -> (f64, f64) {
-    let turn = Pose { q: got.q * want.q.conjugate(), t: DVec3::ZERO };
+    let turn = Pose {
+        q: got.q * want.q.conjugate(),
+        t: DVec3::ZERO,
+    };
     (turn.angle_deg(), got.t.distance(want.t))
 }
 
@@ -154,17 +169,38 @@ pub struct PassRun<'a> {
 /// Every metric of a pass, by its name in the result file.
 pub fn score(run: &PassRun) -> Value {
     let turns = true_turns(run.truth);
-    let tracked: Vec<(usize, Pose)> = run.outcomes.iter().enumerate().filter_map(|(k, o)| if let Outcome::Tracked(p) = o { Some((k, *p)) } else { None }).collect();
+    let tracked: Vec<(usize, Pose)> = run
+        .outcomes
+        .iter()
+        .enumerate()
+        .filter_map(|(k, o)| {
+            if let Outcome::Tracked(p) = o {
+                Some((k, *p))
+            } else {
+                None
+            }
+        })
+        .collect();
     let anchor = match run.anchor {
         Anchor::Known(a) => Some(a),
-        Anchor::FirstPose => tracked.first().map(|(k, p)| run.truth[*k].then(&p.inverse())),
+        Anchor::FirstPose => tracked
+            .first()
+            .map(|(k, p)| run.truth[*k].then(&p.inverse())),
     };
     let a = anchor.unwrap_or(Pose::IDENTITY);
 
-    let errors: Vec<(f64, f64)> = tracked.iter().map(|(k, p)| pose_error(&a.then(p), &run.truth[*k])).collect();
+    let errors: Vec<(f64, f64)> = tracked
+        .iter()
+        .map(|(k, p)| pose_error(&a.then(p), &run.truth[*k]))
+        .collect();
     let rot = sorted(errors.iter().map(|e| e.0));
     let trans = sorted(errors.iter().map(|e| e.1));
-    let at_270: Vec<(f64, f64)> = tracked.iter().zip(&errors).filter(|((k, _), _)| (255.0..=285.0).contains(&turns[*k])).map(|(_, e)| *e).collect();
+    let at_270: Vec<(f64, f64)> = tracked
+        .iter()
+        .zip(&errors)
+        .filter(|((k, _), _)| (255.0..=285.0).contains(&turns[*k]))
+        .map(|(_, e)| *e)
+        .collect();
     let drift = drift_per_turn(&tracked, &a, run.truth, &turns, run.step_deg);
 
     let count = |want: fn(&Outcome) -> bool| run.outcomes.iter().filter(|o| want(o)).count();
@@ -176,16 +212,30 @@ pub fn score(run: &PassRun) -> Value {
     let (lost, lost_longest) = lost_frames(&run.outcomes[first.unwrap_or(run.outcomes.len())..]);
 
     let stored_points: usize = run.stored.iter().map(|s| s.points).sum();
-    let wrong_points: usize = run.stored.iter().filter(|s| is_bad(pose_error(&a.then(&s.pose), &run.truth[s.frame]))).map(|s| s.points).sum();
+    let wrong_points: usize = run
+        .stored
+        .iter()
+        .filter(|s| is_bad(pose_error(&a.then(&s.pose), &run.truth[s.frame])))
+        .map(|s| s.points)
+        .sum();
 
-    let placed: Vec<DVec3> = if anchor.is_some() { run.points.iter().map(|p| a.apply(p.as_dvec3())).collect() } else { Vec::new() };
-    let (scenery, object): (Vec<DVec3>, Vec<DVec3>) = placed.iter().partition(|p| run.turntable && is_scenery(**p));
+    let placed: Vec<DVec3> = if anchor.is_some() {
+        run.points.iter().map(|p| a.apply(p.as_dvec3())).collect()
+    } else {
+        Vec::new()
+    };
+    let (scenery, object): (Vec<DVec3>, Vec<DVec3>) = placed
+        .iter()
+        .partition(|p| run.turntable && is_scenery(**p));
     let surface = sorted(object.iter().map(|p| run.shape.distance(*p)));
     let over_1mm = surface.iter().filter(|d| **d > 1.0).count();
 
     let (map_true, map_false) = match (&run.map, anchor) {
         (Some(map), Some(a)) => {
-            let on = map.iter().filter(|p| nearest_sticker(a.apply(p.as_dvec3())).1 <= MARKER_MATCH_MM).count();
+            let on = map
+                .iter()
+                .filter(|p| nearest_sticker(a.apply(p.as_dvec3())).1 <= MARKER_MATCH_MM)
+                .count();
             (json!(on), json!(map.len() - on))
         }
         _ => (Value::Null, Value::Null),
@@ -234,7 +284,11 @@ fn number(v: Option<f64>) -> Value {
 }
 
 fn share(part: usize, all: usize) -> Value {
-    if all == 0 { Value::Null } else { json!(part as f64 / all as f64) }
+    if all == 0 {
+        Value::Null
+    } else {
+        json!(part as f64 / all as f64)
+    }
 }
 
 fn sorted(values: impl Iterator<Item = f64>) -> Vec<f64> {
@@ -267,9 +321,18 @@ fn lost_frames(outcomes: &[Outcome]) -> (usize, usize) {
 
 /// How much the error grows over one full turn: medians over all pairs of tracked frames one turn
 /// apart. `None` with too few pairs.
-fn drift_per_turn(tracked: &[(usize, Pose)], a: &Pose, truth: &[Pose], turns: &[f64], step_deg: f64) -> Option<(f64, f64)> {
+fn drift_per_turn(
+    tracked: &[(usize, Pose)],
+    a: &Pose,
+    truth: &[Pose],
+    turns: &[f64],
+    step_deg: f64,
+) -> Option<(f64, f64)> {
     let tolerance = step_deg.max(1.0) + 1e-6;
-    let errors: Vec<(f64, Pose)> = tracked.iter().map(|(k, p)| (turns[*k], a.then(p).then(&truth[*k].inverse()))).collect();
+    let errors: Vec<(f64, Pose)> = tracked
+        .iter()
+        .map(|(k, p)| (turns[*k], a.then(p).then(&truth[*k].inverse())))
+        .collect();
     let (mut deg, mut mm) = (Vec::new(), Vec::new());
     for (i, (turn_i, e_i)) in errors.iter().enumerate() {
         for (turn_j, e_j) in &errors[i + 1..] {
@@ -283,7 +346,10 @@ fn drift_per_turn(tracked: &[(usize, Pose)], a: &Pose, truth: &[Pose], turns: &[
     if deg.len() < MIN_DRIFT_PAIRS {
         return None;
     }
-    Some((quantile(&sorted(deg.into_iter()), 0.5)?, quantile(&sorted(mm.into_iter()), 0.5)?))
+    Some((
+        quantile(&sorted(deg.into_iter()), 0.5)?,
+        quantile(&sorted(mm.into_iter()), 0.5)?,
+    ))
 }
 
 // ------------------------------------------------------------------------------------- shape
@@ -310,31 +376,49 @@ impl Shape {
         let disc = cylinder(p.x.hypot(p.y) - 105.0, p.z, -8.0, 0.0);
         match self {
             Shape::SmoothVase => [disc, f64::INFINITY, f64::INFINITY, vase(p, 0.0)],
-            Shape::Desk => [disc, cylinder((p.x - 66.0).hypot(p.y - 14.0) - 21.0, p.z, 0.0, 76.0), block(p), vase(p, 2.5)],
+            Shape::Desk => [
+                disc,
+                cylinder((p.x - 66.0).hypot(p.y - 14.0) - 21.0, p.z, 0.0, 76.0),
+                block(p),
+                vase(p, 2.5),
+            ],
         }
     }
 
     /// Distance to the surface.
     pub fn distance(self, p: DVec3) -> f64 {
-        self.parts(p).into_iter().fold(f64::INFINITY, f64::min).abs()
+        self.parts(p)
+            .into_iter()
+            .fold(f64::INFINITY, f64::min)
+            .abs()
     }
 
     /// The part a point lies on (index into [`PARTS`]) and the distance to it.
     pub fn nearest_part(self, p: DVec3) -> (usize, f64) {
-        self.parts(p).into_iter().map(f64::abs).enumerate().min_by(|a, b| a.1.total_cmp(&b.1)).expect("four parts")
+        self.parts(p)
+            .into_iter()
+            .map(f64::abs)
+            .enumerate()
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("four parts")
     }
 }
 
 /// Signed distance to a body with a flat bottom and top whose side is `radial` away.
 fn cylinder(radial: f64, z: f64, bottom: f64, top: f64) -> f64 {
     let axial = (bottom - z).max(z - top);
-    if radial > 0.0 && axial > 0.0 { radial.hypot(axial) } else { radial.max(axial) }
+    if radial > 0.0 && axial > 0.0 {
+        radial.hypot(axial)
+    } else {
+        radial.max(axial)
+    }
 }
 
 fn block(p: DVec3) -> f64 {
     let (s, c) = 22.0f64.to_radians().sin_cos();
     let (x, y) = (p.x + 62.0, p.y + 14.0);
-    let q = DVec3::new(c * x + s * y, -s * x + c * y, p.z - 24.0).abs() - DVec3::new(18.0, 15.0, 24.0);
+    let q =
+        DVec3::new(c * x + s * y, -s * x + c * y, p.z - 24.0).abs() - DVec3::new(18.0, 15.0, 24.0);
     q.max(DVec3::ZERO).length() + q.max_element().min(0.0)
 }
 
@@ -342,7 +426,8 @@ fn vase(p: DVec3, flutes: f64) -> f64 {
     let r = p.x.hypot(p.y);
     let dz = p.z.clamp(0.0, 115.0) - 55.0;
     let angle = 6.0 * p.y.atan2(p.x);
-    let radius = 32.0 + 9.0 * (0.055 * dz).cos() - 8.0 * (0.015 * dz).powi(2) + flutes * angle.sin();
+    let radius =
+        32.0 + 9.0 * (0.055 * dz).cos() - 8.0 * (0.015 * dz).powi(2) + flutes * angle.sin();
     // To first order the distance is the radial difference over the length of its gradient.
     let side = if radius <= 14.0 {
         r - 14.0
@@ -386,7 +471,10 @@ pub fn coverage_cells(views: &[Vec<DVec3>], turntable: bool) -> Vec<DVec3> {
     let mut cells: HashMap<[i32; 3], (u32, DVec3, u32)> = HashMap::new();
     for view in views {
         let mut seen = HashSet::new();
-        for &p in view.iter().filter(|p| p.z > 5.0 && !(turntable && is_scenery(**p))) {
+        for &p in view
+            .iter()
+            .filter(|p| p.z > 5.0 && !(turntable && is_scenery(**p)))
+        {
             let key = cell_of(p, COVERAGE_CELL_MM);
             let cell = cells.entry(key).or_default();
             cell.0 += u32::from(seen.insert(key));
@@ -394,7 +482,11 @@ pub fn coverage_cells(views: &[Vec<DVec3>], turntable: bool) -> Vec<DVec3> {
             cell.2 += 1;
         }
     }
-    let mut out: Vec<([i32; 3], DVec3)> = cells.into_iter().filter(|(_, c)| c.0 >= COVERAGE_MIN_VIEWS).map(|(k, c)| (k, c.1 / c.2 as f64)).collect();
+    let mut out: Vec<([i32; 3], DVec3)> = cells
+        .into_iter()
+        .filter(|(_, c)| c.0 >= COVERAGE_MIN_VIEWS)
+        .map(|(k, c)| (k, c.1 / c.2 as f64))
+        .collect();
     out.sort_by_key(|c| c.0);
     out.into_iter().map(|c| c.1).collect()
 }
@@ -403,13 +495,19 @@ pub fn coverage_cells(views: &[Vec<DVec3>], turntable: bool) -> Vec<DVec3> {
 pub fn coverage(cells: &[DVec3], points: &[DVec3]) -> f64 {
     let mut grid: HashMap<[i32; 3], Vec<DVec3>> = HashMap::new();
     for &p in points {
-        grid.entry(cell_of(p, COVERAGE_REACH_MM)).or_default().push(p);
+        grid.entry(cell_of(p, COVERAGE_REACH_MM))
+            .or_default()
+            .push(p);
     }
     let hit = |c: &&DVec3| {
         let [x, y, z] = cell_of(**c, COVERAGE_REACH_MM);
         (-1..=1).any(|dx| {
             (-1..=1).any(|dy| {
-                (-1..=1).any(|dz| grid.get(&[x + dx, y + dy, z + dz]).is_some_and(|near| near.iter().any(|p| p.distance(**c) <= COVERAGE_REACH_MM)))
+                (-1..=1).any(|dz| {
+                    grid.get(&[x + dx, y + dy, z + dz]).is_some_and(|near| {
+                        near.iter().any(|p| p.distance(**c) <= COVERAGE_REACH_MM)
+                    })
+                })
             })
         })
     };
@@ -420,8 +518,13 @@ pub fn coverage(cells: &[DVec3], points: &[DVec3]) -> f64 {
 
 /// The nearest true sticker and its distance (object frame).
 fn nearest_sticker(p: DVec3) -> (DVec3, f64) {
-    let stickers = MOCK_MARKERS.iter().map(|m| DVec3::new(m[0] as f64, m[1] as f64, 0.0));
-    stickers.map(|m| (m, m.distance(p))).min_by(|a, b| a.1.total_cmp(&b.1)).expect("the simulator has stickers")
+    let stickers = MOCK_MARKERS
+        .iter()
+        .map(|m| DVec3::new(m[0] as f64, m[1] as f64, 0.0));
+    stickers
+        .map(|m| (m, m.distance(p)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("the simulator has stickers")
 }
 
 /// The object <- map transform of a captured marker map, fitted to the true stickers from `guess`.
@@ -438,12 +541,25 @@ pub fn map_anchor(map: &[Vec3], guess: &Pose) -> Result<Pose, String> {
             })
             .collect();
         if pairs.len() < 3 {
-            return Err(format!("the captured map has {} markers, only {} of them near a true sticker", map.len(), pairs.len()));
+            return Err(format!(
+                "the captured map has {} markers, only {} of them near a true sticker",
+                map.len(),
+                pairs.len()
+            ));
         }
-        let (from, to): (Vec<Vec3>, Vec<Vec3>) = pairs.iter().map(|(p, s)| (*p, s.as_vec3())).unzip();
-        let (q, t) = scancraft_slam::kabsch::kabsch_align(&from, &to).ok_or("the captured map's markers give no unique fit")?;
-        a = Pose { q: q.as_dquat().normalize(), t: t.as_dvec3() };
-        distances = sorted(pairs.iter().map(|(p, s)| a.apply(p.as_dvec3()).distance(*s)));
+        let (from, to): (Vec<Vec3>, Vec<Vec3>) =
+            pairs.iter().map(|(p, s)| (*p, s.as_vec3())).unzip();
+        let (q, t) = scancraft_slam::kabsch::kabsch_align(&from, &to)
+            .ok_or("the captured map's markers give no unique fit")?;
+        a = Pose {
+            q: q.as_dquat().normalize(),
+            t: t.as_dvec3(),
+        };
+        distances = sorted(
+            pairs
+                .iter()
+                .map(|(p, s)| a.apply(p.as_dvec3()).distance(*s)),
+        );
     }
     let median = quantile(&distances, 0.5).unwrap_or(f64::INFINITY);
     if median > 0.5 {
@@ -459,7 +575,13 @@ pub fn map_anchor(map: &[Vec3], guess: &Pose) -> Result<Pose, String> {
 pub fn trace(run: &PassRun) -> String {
     use std::fmt::Write;
     let turns = true_turns(run.truth);
-    let first = run.outcomes.iter().enumerate().find_map(|(k, o)| if let Outcome::Tracked(p) = o { Some(run.truth[k].then(&p.inverse())) } else { None });
+    let first = run.outcomes.iter().enumerate().find_map(|(k, o)| {
+        if let Outcome::Tracked(p) = o {
+            Some(run.truth[k].then(&p.inverse()))
+        } else {
+            None
+        }
+    });
     let a = match run.anchor {
         Anchor::Known(a) => a,
         Anchor::FirstPose => first.unwrap_or(Pose::IDENTITY),
@@ -480,7 +602,13 @@ pub fn trace(run: &PassRun) -> String {
         };
         let error = error.map_or(",".into(), |(deg, mm)| format!("{deg:.4},{mm:.3}"));
         let points = stored.get(&k).map_or(String::new(), |n| n.to_string());
-        let _ = writeln!(out, "{},{:.2},{state},{error},{points},{}", k + 1, turns[k], times.get(&k).map_or(String::new(), |t| format!("{t:.1}")));
+        let _ = writeln!(
+            out,
+            "{},{:.2},{state},{error},{points},{}",
+            k + 1,
+            turns[k],
+            times.get(&k).map_or(String::new(), |t| format!("{t:.1}"))
+        );
     }
     out
 }

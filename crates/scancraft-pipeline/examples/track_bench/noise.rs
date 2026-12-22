@@ -92,7 +92,9 @@ fn splitmix(z: u64) -> u64 {
 
 /// Mixes several numbers into one.
 pub fn mix(parts: &[u64]) -> u64 {
-    parts.iter().fold(GOLDEN, |h, &p| splitmix((h ^ p.wrapping_mul(0xd6e8_feb8_6659_fd93)).wrapping_add(GOLDEN)))
+    parts.iter().fold(GOLDEN, |h, &p| {
+        splitmix((h ^ p.wrapping_mul(0xd6e8_feb8_6659_fd93)).wrapping_add(GOLDEN))
+    })
 }
 
 /// The seed of one motion: the same for every case on it, so all modes see the same noise, and
@@ -159,7 +161,12 @@ fn normal_table() -> &'static [f32] {
             half.push(advance(1.0 / n as f64));
         }
         let rms = (half.iter().map(|x| x * x).sum::<f64>() / half.len() as f64).sqrt();
-        half.iter().rev().map(|x| -x / rms).chain(half.iter().map(|x| x / rms)).map(|x| x as f32).collect()
+        half.iter()
+            .rev()
+            .map(|x| -x / rms)
+            .chain(half.iter().map(|x| x / rms))
+            .map(|x| x as f32)
+            .collect()
     })
 }
 
@@ -171,7 +178,11 @@ pub fn apply(frame: &mut SensorFrame, seed: u64, k: u64) {
     }
     if let Some(ir) = frame.ir.as_mut() {
         if let (Some(right), Some(rig)) = (ir.right.as_mut(), ir.rig.as_ref()) {
-            let geometry = (rig.intrinsics.fx as f64, rig.baseline_mm as f64, rig.disparity_offset_px as f64);
+            let geometry = (
+                rig.intrinsics.fx as f64,
+                rig.baseline_mm as f64,
+                rig.disparity_offset_px as f64,
+            );
             false_dots(&mut ir.left, right, geometry, seed, k);
         }
         let gain = 1.0 + FLICKER * Rng::new(seed, k, Stream::IrGain).gauss() as f32;
@@ -182,7 +193,11 @@ pub fn apply(frame: &mut SensorFrame, seed: u64, k: u64) {
     }
     if let Some(colour) = frame.color.as_mut() {
         let gain = 1.0 + FLICKER * Rng::new(seed, k, Stream::ColourGain).gauss() as f32;
-        grey_noise(&mut colour.image, gain, mix(&[seed, k, Stream::Colour as u64]));
+        grey_noise(
+            &mut colour.image,
+            gain,
+            mix(&[seed, k, Stream::Colour as u64]),
+        );
     }
 }
 
@@ -205,7 +220,9 @@ pub fn blank(frame: &mut SensorFrame) {
 /// Which of `n` frames never arrive: 3 % at random and one burst of five, never the first.
 pub fn dropped_frames(seed: u64, n: usize) -> Vec<bool> {
     let mut rng = Rng::new(seed, 0, Stream::FrameDrop);
-    let mut dropped: Vec<bool> = (0..n).map(|k| rng.uniform() < FRAME_DROP && k > 0).collect();
+    let mut dropped: Vec<bool> = (0..n)
+        .map(|k| rng.uniform() < FRAME_DROP && k > 0)
+        .collect();
     if n > FRAME_DROP_BURST + 1 {
         let start = 1 + rng.below((n - FRAME_DROP_BURST) as u64) as usize;
         dropped[start..start + FRAME_DROP_BURST].fill(true);
@@ -267,14 +284,19 @@ pub fn noisy_depth(depth: &mut DepthMap, seed: u64, k: u64) {
     let cell = DEPTH_CORRELATION_PX;
     let nw = w / cell + 2;
     let nodes_base = mix(&[seed, k, Stream::DepthNodes as u64]);
-    let nodes: Vec<f32> = (0..nw * (h / cell + 2)).map(|i| table[bits(nodes_base, i) as u16 as usize]).collect();
+    let nodes: Vec<f32> = (0..nw * (h / cell + 2))
+        .map(|i| table[bits(nodes_base, i) as u16 as usize])
+        .collect();
     let weights: Vec<(f32, f32)> = (0..cell)
         .map(|i| {
             let f = i as f32 / cell as f32;
             (f, 1.0 / ((1.0 - f) * (1.0 - f) + f * f).sqrt())
         })
         .collect();
-    let (white_sigma, node_sigma) = (DEPTH_SIGMA_MM * (1.0 - DEPTH_CORRELATED_SHARE).sqrt(), DEPTH_SIGMA_MM * DEPTH_CORRELATED_SHARE.sqrt());
+    let (white_sigma, node_sigma) = (
+        DEPTH_SIGMA_MM * (1.0 - DEPTH_CORRELATED_SHARE).sqrt(),
+        DEPTH_SIGMA_MM * DEPTH_CORRELATED_SHARE.sqrt(),
+    );
 
     let white_base = mix(&[seed, k, Stream::DepthWhite as u64]);
     let hole_base = mix(&[seed, k, Stream::DepthHoles as u64]);
@@ -294,7 +316,10 @@ pub fn noisy_depth(depth: &mut DepthMap, seed: u64, k: u64) {
                 let r = draw(0);
                 if r < EDGE_MIXED {
                     // Between this side and the neighbour across the largest jump.
-                    let across = neighbours(i, w, h).filter(|&j| clean[j] > 0.0).map(|j| clean[j]).max_by(|a, b| (a - z).abs().total_cmp(&(b - z).abs()));
+                    let across = neighbours(i, w, h)
+                        .filter(|&j| clean[j] > 0.0)
+                        .map(|j| clean[j])
+                        .max_by(|a, b| (a - z).abs().total_cmp(&(b - z).abs()));
                     if let Some(other) = across {
                         z += (other - z) * (0.2 + 0.6 * draw(20));
                     }
@@ -306,16 +331,24 @@ pub fn noisy_depth(depth: &mut DepthMap, seed: u64, k: u64) {
                 depth.data[i] = 0;
                 continue;
             }
-            let lost = if cos < GRAZING_COS { GRAZING_DROP } else { RANDOM_DROP };
+            let lost = if cos < GRAZING_COS {
+                GRAZING_DROP
+            } else {
+                RANDOM_DROP
+            };
             if draw(40) < lost {
                 depth.data[i] = 0;
                 continue;
             }
             let (gx, (fx, nx)) = (x / cell, weights[x % cell]);
             let n = gy * nw + gx;
-            let node = ((nodes[n] * (1.0 - fx) + nodes[n + 1] * fx) * (1.0 - fy) + (nodes[n + nw] * (1.0 - fx) + nodes[n + nw + 1] * fx) * fy) * nx * ny;
+            let node = ((nodes[n] * (1.0 - fx) + nodes[n + 1] * fx) * (1.0 - fy)
+                + (nodes[n + nw] * (1.0 - fx) + nodes[n + nw + 1] * fx) * fy)
+                * nx
+                * ny;
             let white = table[bits(white_base, i) as u16 as usize];
-            let noise = (white * white_sigma + node * node_sigma) * (1.0 / cos).min(DEPTH_MAX_GRAZING);
+            let noise =
+                (white * white_sigma + node * node_sigma) * (1.0 / cos).min(DEPTH_MAX_GRAZING);
             depth.data[i] = ((z + noise) / scale).round().clamp(1.0, 65535.0) as u16;
         }
     }
@@ -323,22 +356,35 @@ pub fn noisy_depth(depth: &mut DepthMap, seed: u64, k: u64) {
 
 fn neighbours(i: usize, w: usize, h: usize) -> impl Iterator<Item = usize> {
     let (x, y) = ((i % w) as i64, (i / w) as i64);
-    (-1..=1i64).flat_map(move |dy| (-1..=1i64).map(move |dx| (x + dx, y + dy))).filter_map(move |(nx, ny)| {
-        let inside = nx >= 0 && ny >= 0 && nx < w as i64 && ny < h as i64 && (nx, ny) != (x, y);
-        inside.then_some(ny as usize * w + nx as usize)
-    })
+    (-1..=1i64)
+        .flat_map(move |dy| (-1..=1i64).map(move |dx| (x + dx, y + dy)))
+        .filter_map(move |(nx, ny)| {
+            let inside = nx >= 0 && ny >= 0 && nx < w as i64 && ny < h as i64 && (nx, ny) != (x, y);
+            inside.then_some(ny as usize * w + nx as usize)
+        })
 }
 
 /// Cosine of the angle between the surface normal (from the clean depth) and the view ray.
 #[inline]
-fn incidence_cos(z: &[f32], w: usize, h: usize, x: usize, y: usize, (fx, fy, cx, cy): (f32, f32, f32, f32)) -> f32 {
+fn incidence_cos(
+    z: &[f32],
+    w: usize,
+    h: usize,
+    x: usize,
+    y: usize,
+    (fx, fy, cx, cy): (f32, f32, f32, f32),
+) -> f32 {
     // Over two pixels to each side: one pixel's step is mostly the 0.1 mm depth rounding. Sides
     // across an edge are left out.
     const SPAN: usize = 2;
     let i = y * w + x;
     let z0 = z[i];
     let slope = |back: Option<usize>, fwd: Option<usize>| {
-        let step = |j: Option<usize>| j.map(|j| z[j] - z0).filter(|d| d.abs() <= EDGE_JUMP_MM * SPAN as f32).map(|d| d / SPAN as f32);
+        let step = |j: Option<usize>| {
+            j.map(|j| z[j] - z0)
+                .filter(|d| d.abs() <= EDGE_JUMP_MM * SPAN as f32)
+                .map(|d| d / SPAN as f32)
+        };
         match (step(back), step(fwd)) {
             (Some(b), Some(f)) => 0.5 * (f - b),
             (Some(b), None) => -b,
@@ -346,17 +392,31 @@ fn incidence_cos(z: &[f32], w: usize, h: usize, x: usize, y: usize, (fx, fy, cx,
             (None, None) => 0.0,
         }
     };
-    let zu = slope((x >= SPAN).then(|| i - SPAN), (x + SPAN < w).then(|| i + SPAN));
-    let zv = slope((y >= SPAN).then(|| i - SPAN * w), (y + SPAN < h).then(|| i + SPAN * w));
+    let zu = slope(
+        (x >= SPAN).then(|| i - SPAN),
+        (x + SPAN < w).then(|| i + SPAN),
+    );
+    let zv = slope(
+        (y >= SPAN).then(|| i - SPAN * w),
+        (y + SPAN < h).then(|| i + SPAN * w),
+    );
     // Normal of a perspective depth image; its dot product with the ray (a, b, 1) is just -z.
     let (a, b) = ((x as f32 - cx) / fx, (y as f32 - cy) / fy);
-    let n2 = (fx * zu).powi(2) + (fy * zv).powi(2) + (z0 + (x as f32 - cx) * zu + (y as f32 - cy) * zv).powi(2);
+    let n2 = (fx * zu).powi(2)
+        + (fy * zv).powi(2)
+        + (z0 + (x as f32 - cx) * zu + (y as f32 - cy) * zv).powi(2);
     z0 / (n2 * (a * a + b * b + 1.0)).sqrt()
 }
 
 /// Sticker-sized dots that are no stickers: reflections that give a marker at a different place in
 /// every frame. `geometry`: focal length px, baseline mm, principal point offset px.
-fn false_dots(left: &mut RgbImage, right: &mut RgbImage, geometry: (f64, f64, f64), seed: u64, k: u64) {
+fn false_dots(
+    left: &mut RgbImage,
+    right: &mut RgbImage,
+    geometry: (f64, f64, f64),
+    seed: u64,
+    k: u64,
+) {
     let mut rng = Rng::new(seed, k, Stream::Dots);
     for (z, x, y) in dot_places(&mut rng, left.width as f64, left.height as f64, geometry) {
         let (f, baseline, offset) = geometry;
@@ -365,14 +425,24 @@ fn false_dots(left: &mut RgbImage, right: &mut RgbImage, geometry: (f64, f64, f6
     }
 }
 
-fn dot_places(rng: &mut Rng, w: f64, h: f64, (f, baseline, offset): (f64, f64, f64)) -> Vec<(f64, f64, f64)> {
+fn dot_places(
+    rng: &mut Rng,
+    w: f64,
+    h: f64,
+    (f, baseline, offset): (f64, f64, f64),
+) -> Vec<(f64, f64, f64)> {
     (0..rng.below(FALSE_DOTS_MAX + 1))
         .map(|_| {
-            let z = FALSE_DOT_RANGE_MM.0 + (FALSE_DOT_RANGE_MM.1 - FALSE_DOT_RANGE_MM.0) * rng.uniform();
+            let z = FALSE_DOT_RANGE_MM.0
+                + (FALSE_DOT_RANGE_MM.1 - FALSE_DOT_RANGE_MM.0) * rng.uniform();
             // Whole in both images.
             let margin = RING_MM * f / z + 2.0;
             let min_x = margin + f * baseline / z - offset;
-            (z, min_x + (w - margin - min_x) * rng.uniform(), margin + (h - 2.0 * margin) * rng.uniform())
+            (
+                z,
+                min_x + (w - margin - min_x) * rng.uniform(),
+                margin + (h - 2.0 * margin) * rng.uniform(),
+            )
         })
         .collect()
 }
@@ -392,7 +462,13 @@ fn draw_dot(image: &mut RgbImage, x: f64, y: f64, px_per_mm: f64) {
             for sy in [-1.0, 0.0, 1.0] {
                 for sx in [-1.0, 0.0, 1.0] {
                     let r = (px as f64 + sx / 3.0 - x).hypot(py as f64 + sy / 3.0 - y);
-                    sum += if r <= dot { 250.0 } else if r <= ring { 12.0 } else { under };
+                    sum += if r <= dot {
+                        250.0
+                    } else if r <= ring {
+                        12.0
+                    } else {
+                        under
+                    };
                 }
             }
             image.data[i] = (sum / 9.0).round() as u8;

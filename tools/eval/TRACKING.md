@@ -63,6 +63,11 @@ error. With a stored marker map the error is absolute: the map is tied to the tr
 | `frames_fed`, `_dropped`, `_blanked`, `_skipped`, `_rolled_back` | delivered to the pipeline; never arrived; scanner covered; no answer from the pipeline (such as a repeated picture); thrown away by the Auto motion setting |
 | `time_ms_median`, `time_ms_p95`, `fusion_wait_ms` | time per frame in the pipeline, and time spent waiting for the background fusion |
 
+**Long losses:** looking for a lost pose takes the tracker several seconds per frame. After 30 lost
+frames in a row only every 5th frame is fed until the tracker finds something; the others are counted
+as lost (`frames_left_out`). On a scanner they would be left out too, because a slow consumer gets only
+the newest frame.
+
 A badly misplaced surface can land in the scenery zone, where no surface number sees it. Read the
 surface numbers together with `wrong_pose_share`.
 
@@ -94,8 +99,14 @@ without noise.
 | `global-build`, `global-true`, `global-captured` | Global Marker: own growing map, stored map of the exact stickers, map captured in a pass before |
 | `standin` | Marker with points on two thin lines instead of an image full of depth. **Not** real laser lines |
 
-`check-marker-table-91` is in no set: it repeats a row of
-`crates/scancraft-pipeline/examples/turntable_markers.rs` to compare the two.
+In no set, only reachable with `--cases`:
+
+- `check-marker-table-91` repeats a row of `crates/scancraft-pipeline/examples/turntable_markers.rs`, to
+  compare the two;
+- `color-nosupport-table-normal` and `color-nosupport-vase` tell the pipeline that there is no turntable
+  plane. The colour + geometry options (`--tune`) act on nothing else, and in the other cases the plane
+  is always found, so `--tune` changes no other result;
+- any noisy case with `-clean` appended, to see whether the noise or the motion makes it hard.
 
 ### Adding a case
 
