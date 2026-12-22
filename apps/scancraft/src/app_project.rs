@@ -219,12 +219,18 @@ impl SaveInput {
     /// tracking log by then), and the raw recordings have been written out. `false` when one is
     /// still writing.
     fn wait_for_recordings(&self, limit: std::time::Duration) -> bool {
-        let deadline = std::time::Instant::now().checked_add(limit).unwrap_or_else(std::time::Instant::now);
+        let until = || std::time::Instant::now().checked_add(limit).unwrap_or_else(std::time::Instant::now);
+        let mut deadline = until();
         let mut done = true;
-        for (id, _, _, _, meta, ..) in &self.passes {
-            if meta.capture.is_some() {
-                done &= self.scan_workers.wait(*id, deadline.saturating_duration_since(std::time::Instant::now()));
+        for (id, _, _, _, meta, tracker, ..) in &self.passes {
+            if meta.capture.is_none() || self.scan_workers.wait(*id, deadline.saturating_duration_since(std::time::Instant::now())) {
+                continue;
             }
+            // Not a recording: after a long pass the worker still merges the last keyframes into
+            // the surface, holding the tracker, which the save needs anyway. Its files follow.
+            drop(tracker.lock());
+            deadline = until();
+            done &= self.scan_workers.wait(*id, limit);
         }
         let stats: Vec<_> = self.passes.iter().filter_map(|p| p.4.capture.as_ref()).filter_map(|c| c.lock().ok().map(|l| l.recording_stats())).flatten().collect();
         done & scancraft_driver::recording::wait_finished(&stats, deadline.saturating_duration_since(std::time::Instant::now()))
@@ -1606,6 +1612,12 @@ impl ScanCraftApp {
             notes: self.project.notes.clone(),
             scan_workers: Arc::clone(&self.scan_workers),
         }
+    }
+
+    /// What a save waits for (`SaveInput::wait_for_recordings`), for tests with a short `limit`.
+    #[cfg(test)]
+    pub(crate) fn capture_files_final(&self, limit: std::time::Duration) -> bool {
+        self.save_input().wait_for_recordings(limit)
     }
 
     /// The project's processing history: what was saved with it before, then this session's
