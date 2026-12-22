@@ -7097,6 +7097,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "scancraft-laser-sim"
+version = "0.4.0"
+dependencies = [
+ "glam 0.29.3",
+ "rayon",
+ "scancraft-core",
+ "scancraft-driver",
+ "scancraft-driver-revopoint",
+ "scancraft-laser",
+ "scancraft-synth",
+ "serde_json",
+]
+
+[[package]]
 name = "scancraft-markers"
 version = "0.4.0"
 dependencies = [

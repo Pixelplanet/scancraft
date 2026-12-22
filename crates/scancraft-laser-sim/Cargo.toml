@@ -1,0 +1,18 @@
+[package]
+name = "scancraft-laser-sim"
+description = "Simulated infrared pairs of the POP 4 laser modes with exact truth (development only)"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+scancraft-core.workspace = true
+scancraft-driver.workspace = true
+scancraft-driver-revopoint.workspace = true
+scancraft-laser.workspace = true
+scancraft-synth = { path = "../scancraft-synth" }
+glam.workspace = true
+rayon.workspace = true
+serde_json.workspace = true

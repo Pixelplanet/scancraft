@@ -21,6 +21,7 @@ members = [
     "crates/scancraft-hybrid",
     "crates/scancraft-segment",
     "crates/scancraft-synth",
+    "crates/scancraft-laser-sim",
     "apps/scancraft"
 ]
 
@@ -107,6 +108,9 @@ opt-level = 3
 opt-level = 3
 # Synthetic test scenes: ray casting millions of rays, also in its unit tests.
 [profile.dev.package.scancraft-synth]
+opt-level = 3
+# Laser line simulator: ray traced image pairs, also in its unit tests.
+[profile.dev.package.scancraft-laser-sim]
 opt-level = 3
 [profile.dev.package.scancraft-markers]
 [profile.dev.package.scancraft-hybrid]
