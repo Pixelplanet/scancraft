@@ -91,7 +91,9 @@ s += floor(sd*1024 + 0.5);  N += 1             // un-fuse: the same, subtracted
 
 `Minv` is computed once, in f64, and handed over as 12 f32. Always `floor(x + 0.5)`, never `round`.
 `CpuVolume` skips bricks outside the viewing pyramid or far behind the deepest pixel; a test checks
-that no skipped brick would have changed.
+that no skipped brick would have changed. `tests/kernel.rs` holds the volume to a second kernel written
+in f64 from the rules above, and `votes_worked_out_by_hand` has single voxels on both sides of every
+limit. Another backend should pass both.
 
 ## 4. Slots (`touched_slots`, `SlotCounter`, `plan_slots`)
 
@@ -101,7 +103,8 @@ that no skipped brick would have changed.
   (`lost_area_mm2`).
 - `plan_slots` starts at the wanted voxel size and steps through 0.4, 0.5, 0.7 mm until the expected
   peak fits the budget. Otherwise it refuses with `OverBudget` and the numbers of the coarsest step.
-  `LADDER_MM` may only hold sizes that passed the stage 1 comparison.
+  `LADDER_MM` may only hold sizes that passed the stage 1 comparison. A voxel size outside 0.1 to 5 mm
+  is refused (`BadVoxelSize`).
 - Frames need not be prepared again for another voxel size: the texels do not depend on it, and the
   volume uses its own voxel size.
 
@@ -145,8 +148,10 @@ A 280 x 180 x 90 mm box with 3 mm walls (150 frames, 0.4 mm) needs 56,700 slots 
 seen surface: `area * |n|₁ / h²` vertices and about 100 bytes per vertex while small pieces are
 filtered out, which came to 0.5-0.9 of the slots. `PeakEstimate` lists the parts.
 `peak_memory_matches_the_estimate` counts the real allocations: the expected peak was 0.99 to 1.07 of
-them without the frames. A face that lies exactly on a plane of voxels gets up to twice the vertices
-(0.82 in the worst case tried). `TsdfReport::measured_peak_bytes` is added up from buffer sizes and was
+them without the frames on exact frames. With 0.2 mm of noise and pose errors of 0.45 mm / 0.1° it was
+1.09 to 1.25 (0.4 mm voxels): the errors spread one surface over more bricks, whose mean areas are added
+up. That is the safe side, but such a pass can end at 0.5 mm although 0.4 would just have fitted. A face
+that lies exactly on a plane of voxels gets up to twice the vertices (0.82 in the worst case tried). `TsdfReport::measured_peak_bytes` is added up from buffer sizes and was
 within 0.2 % of the allocator.
 
 Offline budget: 2 GiB or a quarter of the RAM, whichever is less; 1 GiB if the RAM size is unknown.
@@ -179,7 +184,7 @@ with too few (56 from one side, 40 all round). On a plain 1 mm sheet it does not
 | Principal point at 170.6 px | bias below 0.0001 mm, p99 0.0011 mm |
 | Plane at 75°, voxels in the ±τ band | all have the full 10 votes |
 | 1 mm sheet, 40 frames all round | bias at most 0.0010 mm, p99 at most 0.014 mm, both faces, no extra layer |
-| Thin plate seen up to 70° | mesh ends 0.37 mm past the rim at most |
+| Thin plate seen up to 70°; from 75° only; from 78° only | mesh ends 0.35 / 0.34 / 0.18 mm past the rim at most (1.1 and 1.3 mm from 75° and 78° without the foot-point test) |
 | 2 mm plate seen from above only | nothing deeper than 0.19 mm, no underside |
 
 ## 11. Tried and rejected

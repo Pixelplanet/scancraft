@@ -373,19 +373,25 @@ fn noisy_depth(f: &TrueFrame, e: &ErrorSpec, frame: usize) -> Vec<u16> {
 }
 
 /// Which of `samples` (part frame: point, outward normal) the frames measured: at least three
-/// true frames show it within 0.3 mm of its plane, no flatter than the fusion takes.
-pub fn seen(samples: &[(DVec3, DVec3)], t: &[TrueFrame], world_rot: DQuat) -> Vec<bool> {
+/// true frames show it within 0.3 mm of its plane, no flatter than the fusion takes. With `edge`,
+/// in pixels which that filter leaves in the true frame: no arm gets the others, so surface that
+/// lies only in those was not delivered.
+pub fn seen(samples: &[(DVec3, DVec3)], t: &[TrueFrame], world_rot: DQuat, edge: Option<EdgeFilter>) -> Vec<bool> {
     const FRAMES: usize = 3;
     const WITHIN_MM: f64 = 0.3;
-    let cameras: Vec<(DQuat, DVec3, &TrueFrame)> = t
-        .iter()
-        .map(|f| (f.pose.rotation.as_dquat().normalize().inverse() * world_rot, world_rot.inverse() * f.pose.translation.as_dvec3(), f))
+    let usable = |f: &TrueFrame| {
+        let raw = f.depth_mm.iter().map(|d| (d / DEPTH_UNIT_MM).round() as u16).collect();
+        DepthMap::new(WIDTH as u32, HEIGHT as u32, DEPTH_UNIT_MM, raw).valid_mask(&BackProjection { min_mm: 0.0, max_mm: f32::INFINITY, edge })
+    };
+    let cameras: Vec<(DQuat, DVec3, &TrueFrame, Vec<bool>)> = t
+        .par_iter()
+        .map(|f| (f.pose.rotation.as_dquat().normalize().inverse() * world_rot, world_rot.inverse() * f.pose.translation.as_dvec3(), f, usable(f)))
         .collect();
     let k = CAMERA;
     samples
         .par_iter()
         .map(|(p, n)| {
-            let shows = |(rot, eye, f): &&(DQuat, DVec3, &TrueFrame)| {
+            let shows = |(rot, eye, f, usable): &&(DQuat, DVec3, &TrueFrame, Vec<bool>)| {
                 let q = *rot * (*p - *eye);
                 if q.y < 50.0 {
                     return false;
@@ -398,7 +404,7 @@ pub fn seen(samples: &[(DVec3, DVec3)], t: &[TrueFrame], world_rot: DQuat) -> Ve
                 let i = v as usize * WIDTH + u as usize;
                 let cos = -(*rot * *n).dot(q) / q.length();
                 let along_ray = (f.depth_mm[i] as f64 - q.y) * q.length() / q.y;
-                f.fused[i] && cos >= scancraft_tsdf::MIN_COS as f64 && along_ray.abs() * cos <= WITHIN_MM
+                f.fused[i] && usable[i] && cos >= scancraft_tsdf::MIN_COS as f64 && along_ray.abs() * cos <= WITHIN_MM
             };
             cameras.iter().filter(shows).take(FRAMES).count() == FRAMES
         })
@@ -577,6 +583,17 @@ mod tests {
         let t = render(&spec);
         let at = |x, y, z, n| (DVec3::new(x, y, z), n);
         let samples = [at(0.0, 0.0, 5.0, DVec3::Z), at(0.0, 0.0, -5.0, -DVec3::Z), at(3.0, 2.0, 5.5, DVec3::Z)];
-        assert_eq!(seen(&samples, &t, spec.world_rot), [true, false, false]);
+        assert_eq!(seen(&samples, &t, spec.world_rot, None), [true, false, false]);
+    }
+
+    #[test]
+    fn surface_in_filtered_pixels_only_is_not_seen() {
+        // A pin 0.8 mm wide (2 pixels) in front of a table: the filter takes every pixel of it.
+        let (pin, bounds) = (Shape::Box { center: [0.0, 0.0, 0.0], half: [0.4, 0.4, 10.0], round: 0.0 }, (DVec3::new(-15.0, -15.0, -10.0), DVec3::new(15.0, 15.0, 10.0)));
+        let spec = FrameSpec { behind: Behind::Plane { gap_mm: 5.0, fused: true }, ..FrameSpec::new(12, Views::OneSide) };
+        let t = render_true(&|p| pin.sdf(p), bounds, &spec);
+        let tip = [(DVec3::new(0.0, 0.0, 10.0), DVec3::Z), (DVec3::new(12.0, 0.0, -15.0), DVec3::Z)];
+        assert_eq!(seen(&tip, &t, DQuat::IDENTITY, None), [true, true]);
+        assert_eq!(seen(&tip, &t, DQuat::IDENTITY, Some(EdgeFilter::default())), [false, true]);
     }
 }

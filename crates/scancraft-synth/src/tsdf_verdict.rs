@@ -1,5 +1,6 @@
-//! Go or no-go for the TSDF: every bound is a paired difference against the best surfel arm, seed by
-//! seed, and is decided only when its standard error allows it.
+//! Go or no-go for the TSDF. Every bound is a paired difference, seed by seed, against two surfel
+//! arms: the one with the best coverage and the app's default. It is decided only when its standard
+//! error allows it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -7,13 +8,15 @@ use std::fmt::Write;
 use serde::Serialize;
 
 use crate::outer::OuterScore;
-use crate::tsdf_compare::{cases, CaseRun, Group, Level, DEFAULT_ARM, SURFEL_ARMS, TSDF_ARMS};
+use crate::tsdf_compare::{cases, CaseRun, Group, Level, DEFAULT_ARM, RESULT_FORMAT, SURFEL_ARMS, TSDF_ARMS};
 
 /// Seeds every case starts with, how many are added while a bound is open, and where that ends.
 pub const FIRST_SEEDS: usize = 8;
 pub const MORE_SEEDS: usize = 8;
 pub const MAX_SEEDS: usize = 24;
-/// Gain that makes an arm better: coverage points over the thin cases, or share of the baseline's
+/// The gate's seeds start here. 1-8 are for calibration, 101-104 were used while designing.
+pub const GATE_SEEDS_FROM: u64 = 201;
+/// Gain that makes an arm better: coverage points over the thin cases, or share of the reference's
 /// open edges.
 const GAIN_POINTS: f64 = 1.0;
 const GAIN_EDGE_SHARE: f64 = 0.5;
@@ -115,6 +118,10 @@ pub enum State {
 }
 
 impl State {
+    pub fn holds(self) -> bool {
+        matches!(self, State::Holds | State::NotResolved { holds: true })
+    }
+
     pub fn fails(self) -> bool {
         matches!(self, State::Fails | State::NotResolved { holds: false })
     }
@@ -148,6 +155,8 @@ pub struct Check {
     pub case: u32,
     pub level: Level,
     pub bound: Bound,
+    /// The surfel arm that sets the limit.
+    pub against: String,
     /// Mean over the seeds of how far the arm is outside the limit (negative: inside).
     pub excess: f64,
     pub std_error: f64,
@@ -164,21 +173,52 @@ pub enum Outcome {
     Equal,
     Worse,
     AddSeeds,
+    /// Nothing fails so far, but cases of the plan are missing.
+    Incomplete,
     /// No case of this group was run.
     NoData,
+}
+
+/// What an arm gains on the thin parts (all parts of a group without thin ones) at one level, against
+/// one surfel arm: means over the seeds all those cases have, with standard errors.
+#[derive(Debug, Clone, Serialize)]
+pub struct Gain {
+    pub level: Level,
+    pub against: String,
+    pub seeds: usize,
+    /// Coverage within 0.25 mm, points.
+    pub points: f64,
+    pub points_error: f64,
+    pub open_edge_mm: f64,
+    pub open_edge_against_mm: f64,
+    /// Whether there are at least [`GAIN_POINTS`] more, or at most [`GAIN_EDGE_SHARE`] of the open
+    /// edges left.
+    pub state: State,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GroupVerdict {
     pub outcome: Outcome,
+    /// Cases of the plan without results of this arm.
+    pub missing: Vec<(u32, Level)>,
     pub checks: Vec<Check>,
-    /// Coverage within 0.25 mm against the baseline over the cases that count for the gain, points.
-    pub gain_points: f64,
-    /// Open edges there as a share of the baseline's.
-    pub edge_share: f64,
+    /// Level N (or the lowest level there is) decides; the others are information.
+    pub gains: Vec<Gain>,
     /// The only case that fails, if it fails by less than one margin: one fix round (with new
     /// seeds from 301) is allowed.
     pub fix_round: Option<u32>,
+    /// The outcome with each surfel arm alone as the reference.
+    pub by_reference: BTreeMap<String, Outcome>,
+    /// Seeds to run in all before the outcome stands.
+    pub wanted: Vec<(u32, Level, usize)>,
+}
+
+impl GroupVerdict {
+    /// Whether the choice of the surfel arm to compare with changes the answer: then the outcome is
+    /// not a safe one, whatever it says.
+    pub fn depends_on_reference(&self) -> bool {
+        self.by_reference.values().any(|o| *o != self.outcome)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -191,10 +231,34 @@ pub struct ArmVerdict {
     pub few_votes: GroupVerdict,
 }
 
+/// A case and level the verdict wants results of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Planned {
+    pub case: u32,
+    pub level: Level,
+    pub group: Group,
+    pub coarse: bool,
+}
+
+/// Every judged case and level of [`cases`].
+pub fn planned() -> Vec<Planned> {
+    let all = cases().into_iter().filter(|c| c.group != Group::Reported);
+    all.flat_map(|c| c.levels.iter().map(move |&level| Planned { case: c.id, level, group: c.group, coarse: c.coarse })).collect()
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Verdict {
-    /// The surfel arm the 0.4 mm TSDF is compared with, per level: the one with the best coverage.
+    pub format: u32,
+    /// The code and commits the results came from: more than one means they are mixed.
+    pub code: Vec<String>,
+    pub commits: Vec<String>,
+    pub seeds: Vec<u64>,
+    /// Cases of the plan without any result.
+    pub missing: Vec<(u32, Level)>,
+    /// The surfel arm with the best coverage, per level, over the dense and bad-pose cases and over
+    /// the few-frame cases. The 0.4 mm TSDF is compared with it and with the app's default.
     pub baselines: BTreeMap<Level, String>,
+    pub few_votes_baselines: BTreeMap<Level, String>,
     pub arms: Vec<ArmVerdict>,
 }
 
@@ -206,40 +270,55 @@ impl Verdict {
     /// Cases that need more seeds before the verdict stands, with the number of seeds to run.
     pub fn wanted_seeds(&self) -> BTreeMap<(u32, Level), usize> {
         let mut out = BTreeMap::new();
-        for g in self.arms.iter().flat_map(|a| [&a.dense, &a.few_votes]) {
-            // A group that already fails needs no more, unless a fix round depends on the rest.
-            if g.outcome != Outcome::AddSeeds && g.fix_round.is_none() {
-                continue;
-            }
-            for c in g.checks.iter().filter(|c| c.state == State::AddSeeds) {
-                let target = if c.seeds < FIRST_SEEDS { FIRST_SEEDS } else { (c.seeds + MORE_SEEDS).min(MAX_SEEDS) };
-                let e = out.entry((c.case, c.level)).or_insert(0);
-                *e = target.max(*e);
-            }
+        for &(case, level, seeds) in self.arms.iter().flat_map(|a| a.dense.wanted.iter().chain(&a.few_votes.wanted)) {
+            let e = out.entry((case, level)).or_insert(0);
+            *e = seeds.max(*e);
         }
         out
     }
 }
 
-/// Judges the TSDF arms. `cases` may be a part of all cases ([`missing`] tells); the verdict is
-/// then one about those only.
-pub fn verdict(cases: &[CaseResult]) -> Verdict {
+/// Judges the TSDF arms on `cases`. Without results for all of `plan`, an arm that does not fail is
+/// [`Outcome::Incomplete`].
+pub fn verdict(cases: &[CaseResult], plan: &[Planned]) -> Verdict {
     let judged: Vec<&CaseResult> = cases.iter().filter(|c| c.group != Group::Reported && !c.runs.is_empty()).collect();
-    let baselines = baselines(&judged);
+    let (few, dense): (Vec<&CaseResult>, Vec<&CaseResult>) = judged.into_iter().partition(|c| c.group == Group::FewVotes);
+    let (dense_best, few_best) = (baselines(&dense), baselines(&few));
     let mut arms = Vec::new();
     for (i, (voxel_mm, own, points)) in TSDF_ARMS.into_iter().enumerate() {
         for arm in [own, points] {
-            let has: Vec<&CaseResult> = judged.iter().copied().filter(|c| c.has(arm)).collect();
-            if has.is_empty() {
+            if !dense.iter().chain(&few).any(|c| c.has(arm)) {
                 continue;
             }
-            // A user whose part does not fit at 0.4 mm would otherwise get the app's default.
-            let base = |level: Level| if i == 0 { baselines[&level].as_str() } else { DEFAULT_ARM };
-            let (few, dense): (Vec<_>, Vec<_>) = has.into_iter().partition(|c| c.group == Group::FewVotes);
-            arms.push(ArmVerdict { arm: arm.into(), voxel_mm, dense: judge(&dense, arm, base), few_votes: judge(&few, arm, base) });
+            let group = |all: &[&CaseResult], best: &BTreeMap<Level, String>, few: bool| {
+                let have: Vec<&CaseResult> = all.iter().copied().filter(|c| c.has(arm)).collect();
+                let wanted = plan.iter().filter(|p| (p.group == Group::FewVotes) == few && (i == 0 || p.coarse));
+                let missing = wanted.map(|p| (p.case, p.level)).filter(|k| !have.iter().any(|c| (c.case, c.level) == *k)).collect();
+                // A user whose part does not fit at 0.4 mm would otherwise get the app's default.
+                let references = |level: Level| {
+                    let best = best[&level].as_str();
+                    if i == 0 && best != DEFAULT_ARM { vec![best, DEFAULT_ARM] } else { vec![DEFAULT_ARM] }
+                };
+                let mut g = judge(&have, arm, &references, missing);
+                let alone = |r: &'static str| (r.to_string(), judge(&have, arm, &|_| vec![r], g.missing.clone()).outcome);
+                g.by_reference = SURFEL_ARMS.iter().map(|a| alone(a.0)).collect();
+                g
+            };
+            arms.push(ArmVerdict { arm: arm.into(), voxel_mm, dense: group(&dense, &dense_best, false), few_votes: group(&few, &few_best, true) });
         }
     }
-    Verdict { baselines, arms }
+    let runs = || cases.iter().flat_map(|c| &c.runs);
+    let names = |f: &dyn Fn(&CaseRun) -> &String| runs().map(|r| f(r).clone()).collect::<BTreeSet<_>>().into_iter().collect();
+    Verdict {
+        format: RESULT_FORMAT,
+        code: names(&|r| &r.code),
+        commits: names(&|r| &r.commit),
+        seeds: runs().map(|r| r.seed).collect::<BTreeSet<_>>().into_iter().collect(),
+        missing: plan.iter().map(|p| (p.case, p.level)).filter(|k| !cases.iter().any(|c| (c.case, c.level) == *k)).collect(),
+        baselines: dense_best,
+        few_votes_baselines: few_best,
+        arms,
+    }
 }
 
 fn baselines(judged: &[&CaseResult]) -> BTreeMap<Level, String> {
@@ -250,10 +329,10 @@ fn baselines(judged: &[&CaseResult]) -> BTreeMap<Level, String> {
             let of: Vec<&&CaseResult> = judged.iter().filter(|c| c.level == level).collect();
             let mean = |arm: &str| of.iter().map(|c| c.mean(arm, |s| s.cov025)).sum::<f64>() / of.len() as f64;
             let mut best = (DEFAULT_ARM, f64::NEG_INFINITY);
-            for (arm, ..) in SURFEL_ARMS.iter().filter(|a| of.iter().all(|c| c.has(a.0))) {
+            for (arm, ..) in SURFEL_ARMS {
                 let m = mean(arm);
                 if m > best.1 {
-                    best = (*arm, m);
+                    best = (arm, m);
                 }
             }
             (level, best.0.to_string())
@@ -261,49 +340,131 @@ fn baselines(judged: &[&CaseResult]) -> BTreeMap<Level, String> {
         .collect()
 }
 
-fn judge<'a>(cases: &[&CaseResult], arm: &str, base: impl Fn(Level) -> &'a str) -> GroupVerdict {
+/// Seeds to go to from `n`.
+fn next_seeds(n: usize) -> usize {
+    if n < FIRST_SEEDS { FIRST_SEEDS } else { (n + MORE_SEEDS).min(MAX_SEEDS) }
+}
+
+fn judge<'a>(cases: &[&CaseResult], arm: &str, references: &dyn Fn(Level) -> Vec<&'a str>, missing: Vec<(u32, Level)>) -> GroupVerdict {
     let mut checks = Vec::new();
     for c in cases {
-        for bound in BOUNDS {
-            let each: Vec<(f64, f64)> =
-                c.runs.iter().map(|r| bound.excess(&r.arms[arm].score, &r.arms[base(c.level)].score, c.group, c.level)).collect();
-            let (excess, std_error, state) = decide(&each.iter().map(|e| e.0).collect::<Vec<_>>());
-            let margin = each.iter().map(|e| e.1).sum::<f64>() / each.len() as f64;
-            checks.push(Check { case: c.case, level: c.level, bound, excess, std_error, margin, seeds: each.len(), state });
+        for against in references(c.level) {
+            for bound in BOUNDS {
+                let each: Vec<(f64, f64)> =
+                    c.runs.iter().map(|r| bound.excess(&r.arms[arm].score, &r.arms[against].score, c.group, c.level)).collect();
+                let (excess, std_error, state) = decide(&each.iter().map(|e| e.0).collect::<Vec<_>>());
+                let margin = each.iter().map(|e| e.1).sum::<f64>() / each.len() as f64;
+                checks.push(Check { case: c.case, level: c.level, bound, against: against.into(), excess, std_error, margin, seeds: each.len(), state });
+            }
         }
     }
 
     // The gain is asked of the thin parts; a group without any uses all its cases.
-    let mut gain: Vec<&&CaseResult> = cases.iter().filter(|c| c.thin).collect();
-    if gain.is_empty() {
-        gain = cases.iter().collect();
-    }
-    let sum = |f: &dyn Fn(&CaseResult) -> f64| gain.iter().map(|c| f(c)).sum::<f64>();
-    let gain_points = sum(&|c| c.mean(arm, |s| s.cov025) - c.mean(base(c.level), |s| s.cov025)) / gain.len().max(1) as f64;
-    let (edge, base_edge) = (sum(&|c| c.mean(arm, |s| s.open_edge_mm)), sum(&|c| c.mean(base(c.level), |s| s.open_edge_mm)));
-    let edge_share = if base_edge > 0.0 { edge / base_edge } else { 1.0 };
+    let thin = cases.iter().any(|c| c.thin);
+    let of_level = |level: Level| cases.iter().copied().filter(move |c| c.level == level && (c.thin || !thin));
+    let levels: BTreeSet<Level> = cases.iter().filter(|c| c.thin || !thin).map(|c| c.level).collect();
+    let gains: Vec<Gain> = levels.iter().flat_map(|&l| references(l).into_iter().map(move |r| (l, r))).map(|(l, r)| gain(&of_level(l).collect::<Vec<_>>(), arm, r, l)).collect();
+    // Larger pose errors and drift would drown what happens at the level where finer surfels compete.
+    let deciding = || gains.iter().filter(|g| Some(&g.level) == levels.first());
+    let gained = deciding().all(|g| g.state.holds());
+    let gain_open = !gained && !deciding().any(|g| g.state.fails());
 
     let failed: Vec<&Check> = checks.iter().filter(|c| c.state.fails()).collect();
     let one_case = failed.first().filter(|f| failed.iter().all(|c| c.case == f.case && c.excess < c.margin)).map(|f| f.case);
+    let bound_open = checks.iter().any(|c| c.state == State::AddSeeds);
     let outcome = if cases.is_empty() {
         Outcome::NoData
     } else if !failed.is_empty() {
         Outcome::Worse
-    } else if checks.iter().any(|c| c.state == State::AddSeeds) {
+    } else if bound_open || gain_open {
         Outcome::AddSeeds
-    } else if gain_points >= GAIN_POINTS || edge_share <= GAIN_EDGE_SHARE {
+    } else if !missing.is_empty() {
+        Outcome::Incomplete
+    } else if gained {
         Outcome::Better
     } else {
         Outcome::Equal
     };
-    GroupVerdict { outcome, checks, gain_points, edge_share, fix_round: one_case }
+
+    // A group that already fails needs no more, unless a fix round depends on the rest.
+    let mut wanted: BTreeMap<(u32, Level), usize> = BTreeMap::new();
+    if outcome == Outcome::AddSeeds || one_case.is_some() {
+        for c in checks.iter().filter(|c| c.state == State::AddSeeds) {
+            wanted.insert((c.case, c.level), next_seeds(c.seeds));
+        }
+    }
+    if outcome == Outcome::AddSeeds && gain_open {
+        for g in deciding().filter(|g| g.state == State::AddSeeds) {
+            for c in of_level(g.level).filter(|c| c.runs.len() < next_seeds(g.seeds)) {
+                let e = wanted.entry((c.case, c.level)).or_insert(0);
+                *e = next_seeds(g.seeds).max(*e);
+            }
+        }
+    }
+    let wanted = wanted.into_iter().map(|((c, l), n)| (c, l, n)).collect();
+    GroupVerdict { outcome, missing, checks, gains, fix_round: one_case, by_reference: BTreeMap::new(), wanted }
 }
 
-/// Judged cases of the plan that `have` lacks.
-pub fn missing(have: &[CaseResult]) -> Vec<(u32, Level)> {
-    let have: BTreeSet<_> = have.iter().map(|c| (c.case, c.level)).collect();
-    let all = cases().into_iter().filter(|c| c.group != Group::Reported);
-    all.flat_map(|c| c.levels.iter().map(move |l| (c.id, *l))).filter(|k| !have.contains(k)).collect()
+/// Seeds give the same pose errors in every case, so the cases of a seed are averaged first and the
+/// error comes from the seeds they share.
+fn gain(cases: &[&CaseResult], arm: &str, against: &str, level: Level) -> Gain {
+    let shared: Vec<u64> = cases[0].runs.iter().map(|r| r.seed).filter(|s| cases.iter().all(|c| c.runs.iter().any(|r| r.seed == *s))).collect();
+    let each = |f: &dyn Fn(&CaseRun) -> f64| -> Vec<f64> {
+        let of_seed = |s: &u64| cases.iter().map(|c| f(c.runs.iter().find(|r| r.seed == *s).expect("a shared seed"))).sum::<f64>();
+        shared.iter().map(of_seed).collect()
+    };
+    let n = cases.len() as f64;
+    let missing_points: Vec<f64> = each(&|r| r.arms[arm].score.cov025 - r.arms[against].score.cov025).iter().map(|g| GAIN_POINTS - g / n).collect();
+    let (points, points_error, by_points) = decide(&missing_points);
+    let (edge, base) = (each(&|r| r.arms[arm].score.open_edge_mm), each(&|r| r.arms[against].score.open_edge_mm));
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+    let too_long: Vec<f64> = edge.iter().zip(&base).map(|(e, b)| e - GAIN_EDGE_SHARE * b).collect();
+    // Without open edges there is nothing to close.
+    let by_edge = if mean(&base) > 0.0 { decide(&too_long).2 } else { State::Fails };
+    let state = if by_points.holds() {
+        by_points
+    } else if by_edge.holds() || by_points.fails() {
+        by_edge
+    } else {
+        by_points
+    };
+    Gain { level, against: against.into(), seeds: shared.len(), points: GAIN_POINTS - points, points_error, open_edge_mm: mean(&edge), open_edge_against_mm: mean(&base), state }
+}
+
+/// Refuses results that must not be judged together: made with different or uncommitted code
+/// (unless `any_code`), or without all arms of their case.
+pub fn check_sources(runs: &[CaseRun], any_code: bool) -> Result<(), String> {
+    let all = cases();
+    for r in runs {
+        let case = all.iter().find(|c| c.id == r.case).ok_or(format!("no case {}", r.case))?;
+        if let Some(arm) = case.arms().into_iter().find(|a| !r.arms.contains_key(*a)) {
+            return Err(format!("case {} {:?} seed {} has no result for {arm}: delete the file and run it again", r.case, r.level, r.seed));
+        }
+    }
+    if any_code {
+        return Ok(());
+    }
+    let code: BTreeSet<&str> = runs.iter().map(|r| r.code.as_str()).collect();
+    if code.len() > 1 {
+        return Err(format!("results of different code in one folder ({}): use one folder per state of the code", code.into_iter().collect::<Vec<_>>().join(", ")));
+    }
+    match code.first() {
+        Some(c) if !c.chars().all(|c| c.is_ascii_hexdigit()) => Err(format!("the results were made with code that is not committed ({c})")),
+        _ => Ok(()),
+    }
+}
+
+/// The seeds of `asked`, and with `gate` those the gate may add after them.
+pub fn judged_seeds(asked: &[u64], gate: bool) -> Result<BTreeSet<u64>, String> {
+    let mut out: BTreeSet<u64> = asked.iter().copied().collect();
+    let (Some(&first), Some(&last)) = (out.first(), out.last()) else { return Err("no seeds".into()) };
+    if gate {
+        if first < GATE_SEEDS_FROM {
+            return Err(format!("seed {first} is spent: 1-8 are for calibration, 101-104 were used while designing. A gate starts at {GATE_SEEDS_FROM}"));
+        }
+        out.extend((last + 1..).take(MAX_SEEDS.saturating_sub(out.len())));
+    }
+    Ok(out)
 }
 
 /// When the tool refuses a pass for too few views (`TsdfReport::check_votes`): more than
@@ -334,8 +495,11 @@ impl RuleCheck {
 /// The dense one-sided case the rule must accept.
 const MUST_ACCEPT: u32 = 23;
 
-fn few_votes_failures(arm: &ArmVerdict) -> BTreeSet<(u32, Level)> {
-    arm.few_votes.checks.iter().filter(|c| c.state.fails()).map(|c| (c.case, c.level)).collect()
+/// Few-frame cases in which a bound fails. One that is still open after the first seeds counts by its
+/// mean: the calibration has no more seeds, and refusing is the safe side.
+pub fn few_votes_failures(arm: &ArmVerdict) -> BTreeSet<(u32, Level)> {
+    let fails = |c: &&Check| c.state.fails() || c.state == State::AddSeeds && c.seeds >= FIRST_SEEDS && c.excess > 0.0;
+    arm.few_votes.checks.iter().filter(fails).map(|c| (c.case, c.level)).collect()
 }
 
 /// Whether `rule` refuses the few-frame cases in which `arm` fails and accepts case 23.
@@ -405,7 +569,8 @@ pub fn report(cases: &[CaseResult], v: &Verdict) -> String {
             let m = |f: &dyn Fn(&OuterScore) -> f64| c.mean(arm, f);
             let cov: Vec<f64> = c.each(arm, |s| s.cov025).collect();
             let se = decide(&cov).1;
-            let mark = if v.baselines.get(&c.level).is_some_and(|b| b == arm) { " (base)" } else { "" };
+            let best = if c.group == Group::FewVotes { &v.few_votes_baselines } else { &v.baselines };
+            let mark = if best.get(&c.level).is_some_and(|b| b == arm) { " (base)" } else { "" };
             let _ = writeln!(
                 s,
                 "| {arm}{mark} | {:.2} | {} | {:.1} | {:+.3} | {:.3} | {:.3} | {:.0} | {:.1} | {:.1} | {:.2} | {:.0} | {:.1} / {:.1} |",
@@ -427,24 +592,33 @@ pub fn report(cases: &[CaseResult], v: &Verdict) -> String {
     }
 
     let _ = writeln!(s, "\n## Verdict\n");
-    let commits: BTreeSet<&str> = cases.iter().flat_map(|c| &c.runs).map(|r| r.commit.as_str()).collect();
-    let _ = writeln!(s, "Code: {}", commits.into_iter().collect::<Vec<_>>().join(", "));
-    let missing = missing(cases);
-    if !missing.is_empty() {
-        let names: Vec<String> = missing.iter().map(|(c, l)| format!("{c}{l:?}")).collect();
-        let _ = writeln!(s, "\n**Incomplete**, only about the cases above. Missing: {}.", names.join(", "));
+    let seeds: Vec<String> = v.seeds.iter().map(u64::to_string).collect();
+    let _ = writeln!(s, "Code {} (commit {}), seeds {}", v.code.join(", "), v.commits.join(", "), seeds.join(", "));
+    if v.code.len() > 1 {
+        let _ = writeln!(s, "\n**Mixed results** of different code.");
     }
-    let _ = writeln!(s, "\nBaseline per level: {}", v.baselines.iter().map(|(l, b)| format!("{l:?} = {b}")).collect::<Vec<_>>().join(", "));
-    let _ = writeln!(s, "\n| Arm | Group | Outcome | Coverage gain | Open edge / base | Fix round for |\n|---|---|---|---|---|---|");
-    for a in &v.arms {
-        for (name, g) in [("dense", &a.dense), ("few votes", &a.few_votes)] {
-            if g.outcome != Outcome::NoData {
-                let fix = g.fix_round.map_or("-".into(), |c| format!("case {c}"));
-                let _ = writeln!(s, "| {} | {name} | {:?} | {:+.2} | {:.2} | {fix} |", a.arm, g.outcome, g.gain_points, g.edge_share);
-            }
+    let names = |m: &[(u32, Level)]| m.iter().map(|(c, l)| format!("{c}{l:?}")).collect::<Vec<_>>().join(", ");
+    if !v.missing.is_empty() {
+        let _ = writeln!(s, "\n**Incomplete**, only about the cases above. Missing: {}.", names(&v.missing));
+    }
+    let best = |b: &BTreeMap<Level, String>| b.iter().map(|(l, b)| format!("{l:?} = {b}")).collect::<Vec<_>>().join(", ");
+    let _ = writeln!(s, "\nBest surfel arm per level: {} (few frames: {}). Every bound must hold against it and against {DEFAULT_ARM}.", best(&v.baselines), best(&v.few_votes_baselines));
+    let _ = writeln!(s, "\n| Arm | Group | Outcome | Fix round for | With each surfel arm alone |\n|---|---|---|---|---|");
+    let groups = || v.arms.iter().flat_map(|a| [(a, "dense", &a.dense), (a, "few votes", &a.few_votes)]).filter(|g| g.2.outcome != Outcome::NoData);
+    for (a, name, g) in groups() {
+        let fix = g.fix_round.map_or("-".into(), |c| format!("case {c}"));
+        let alone: Vec<String> = SURFEL_ARMS.iter().map(|a| format!("{} {:?}", a.0, g.by_reference[a.0])).collect();
+        let warn = if g.depends_on_reference() { ", **not resolved: depends on the surfel arm**" } else { "" };
+        let _ = writeln!(s, "| {} | {name} | {:?}{warn} | {fix} | {} |", a.arm, g.outcome, alone.join(", "));
+    }
+    let _ = writeln!(s, "\nGain (thin parts; the first level of a group decides):\n\n| Arm | Group | Level | Against | Coverage | ± | Open edge / its | Seeds | State |\n|---|---|---|---|---|---|---|---|---|");
+    for (a, name, g) in groups() {
+        for x in &g.gains {
+            let se = if x.points_error.is_finite() { format!("{:.2}", x.points_error) } else { "-".into() };
+            let _ = writeln!(s, "| {} | {name} | {:?} | {} | {:+.2} | {se} | {:.0} / {:.0} mm | {} | {:?} |", a.arm, x.level, x.against, x.points, x.open_edge_mm, x.open_edge_against_mm, x.seeds, x.state);
         }
     }
-    let _ = writeln!(s, "\nBounds that do not simply hold (excess over the limit, in the bound's unit):\n\n| Arm | Case | Bound | Excess | ± | Seeds | State |\n|---|---|---|---|---|---|---|");
+    let _ = writeln!(s, "\nBounds that do not simply hold (excess over the limit, in the bound's unit):\n\n| Arm | Case | Bound | Against | Excess | ± | Seeds | State |\n|---|---|---|---|---|---|---|---|");
     for a in &v.arms {
         for c in a.dense.checks.iter().chain(&a.few_votes.checks).filter(|c| c.state != State::Holds) {
             // While seeds are missing, only what is outside now is worth a line.
@@ -452,7 +626,7 @@ pub fn report(cases: &[CaseResult], v: &Verdict) -> String {
                 continue;
             }
             let se = if c.std_error.is_finite() { format!("{:.3}", c.std_error) } else { "-".into() };
-            let _ = writeln!(s, "| {} | {}{:?} | {:?} | {:+.3} | {se} | {} | {:?} |", a.arm, c.case, c.level, c.bound, c.excess, c.seeds, c.state);
+            let _ = writeln!(s, "| {} | {}{:?} | {:?} | {} | {:+.3} | {se} | {} | {:?} |", a.arm, c.case, c.level, c.bound, c.against, c.excess, c.seeds, c.state);
         }
     }
 
@@ -491,8 +665,9 @@ mod tests {
                 arms.insert("tsdf".into(), run(arm(seed)));
                 arms.insert("tsdf_points".into(), run(arm(seed)));
                 CaseRun {
-                    format: 1,
-                    commit: String::new(),
+                    format: RESULT_FORMAT,
+                    commit: "c0de".into(),
+                    code: "abc123".into(),
                     case: id,
                     what: String::new(),
                     level,
@@ -503,6 +678,7 @@ mod tests {
                     stored: 0,
                     bad_stored: 0,
                     samples: 0,
+                    in_view: 0,
                     points_per_frame: 0,
                     unmatched_points: 0,
                     seconds: 0.0,
@@ -511,6 +687,22 @@ mod tests {
             })
             .collect();
         CaseResult { case: id, level, what: String::new(), group, thin: true, runs }
+    }
+
+    /// The verdict with `cases` as the whole plan.
+    fn verdict(cases: &[CaseResult]) -> Verdict {
+        super::verdict(cases, &plan(cases))
+    }
+
+    fn plan(cases: &[CaseResult]) -> Vec<Planned> {
+        cases.iter().filter(|c| c.group != Group::Reported).map(|c| Planned { case: c.case, level: c.level, group: c.group, coarse: false }).collect()
+    }
+
+    fn with(mut c: CaseResult, arm: &str, change: impl Fn(u64, &mut OuterScore)) -> CaseResult {
+        for r in &mut c.runs {
+            change(r.seed, &mut r.arms.get_mut(arm).unwrap().score);
+        }
+        c
     }
 
     fn dense(arm: impl Fn(u64) -> OuterScore) -> CaseResult {
@@ -622,12 +814,7 @@ mod tests {
 
     #[test]
     fn verdict_rules_baseline_and_groups() {
-        let with = |mut c: CaseResult, arm: &str, cov: f64| {
-            for r in &mut c.runs {
-                r.arms.get_mut(arm).unwrap().score.cov025 = cov;
-            }
-            c
-        };
+        let with = |c: CaseResult, arm: &str, cov: f64| with(c, arm, |_, s| s.cov025 = cov);
         // The best surfel arm over all cases of a level, not per case.
         let c = [
             with(case(1, Level::N, Group::Dense, 8, good(95.0), |_| good(96.5)), "surfel_fine", 97.0),
@@ -638,11 +825,13 @@ mod tests {
             case(6, Level::N, Group::FewVotes, 8, good(80.0), |_| good(60.0)),
         ];
         let v = verdict(&c);
-        assert_eq!(v.baselines, BTreeMap::from([(Level::N, "surfel_dense".into()), (Level::R, "surfel_dense".into())]));
+        assert_eq!(v.baselines, BTreeMap::from([(Level::N, "surfel_fine".into()), (Level::R, "surfel_dense".into())]));
+        assert_eq!(v.few_votes_baselines, BTreeMap::from([(Level::N, "surfel_dense".into())]));
         let v = verdict(&c[..3]);
         assert_eq!(v.baselines[&Level::N], "surfel_fine");
         let a = v.arm("tsdf").unwrap();
-        assert!((a.dense.gain_points - (-0.5 + 2.5 + 10.0) / 3.0).abs() < 1e-9);
+        let gains: Vec<(Level, &str, f64)> = a.dense.gains.iter().map(|g| (g.level, g.against.as_str(), (g.points * 1e6).round() / 1e6)).collect();
+        assert_eq!(gains, [(Level::N, "surfel_fine", 1.0), (Level::N, "surfel_dense", 1.5), (Level::R, "surfel_dense", 10.0)]);
         // Few-frame cases fail on their own.
         let v = verdict(&c);
         assert_eq!((v.arm("tsdf").unwrap().dense.outcome, v.arm("tsdf").unwrap().few_votes.outcome), (Outcome::Better, Outcome::Worse));
@@ -653,11 +842,122 @@ mod tests {
             let tsdf = r.arms["tsdf"].clone();
             r.arms.insert("tsdf_07".into(), tsdf);
         }
-        let v = verdict(&c[..3]);
+        let mut coarse = plan(&c[..3]);
+        coarse[0].coarse = true;
+        let v = super::verdict(&c[..3], &coarse);
         let a = v.arm("tsdf_07").unwrap();
         assert_eq!((a.voxel_mm, a.dense.outcome, a.dense.checks.len()), (0.7, Outcome::Better, BOUNDS.len()));
-        assert!((a.dense.gain_points - 1.5).abs() < 1e-9);
-        assert!(!missing(&c).is_empty() && !missing(&c).contains(&(1, Level::N)));
+        assert_eq!((a.dense.gains[0].against.as_str(), a.dense.gains[0].points), ("surfel_dense", 1.5));
+    }
+
+    #[test]
+    fn verdict_rules_both_references_count() {
+        // The fine surfels cover 1 point more on average but keep twice the open edge: with them as
+        // the only reference the arm would pass, although it is worse than what users have today.
+        let c = [with(dense(|_| OuterScore { open_edge_mm: 200.0, ..good(96.9) }), "surfel_fine", |_, s| *s = OuterScore { open_edge_mm: 200.0, ..good(96.0) })];
+        let v = verdict(&c);
+        assert_eq!(v.baselines[&Level::N], "surfel_fine");
+        let g = &v.arm("tsdf").unwrap().dense;
+        assert_eq!(g.outcome, Outcome::Worse);
+        let failed: Vec<(Bound, &str)> = g.checks.iter().filter(|c| c.state.fails()).map(|c| (c.bound, c.against.as_str())).collect();
+        assert_eq!(failed, [(Bound::OpenEdge, "surfel_dense")]);
+        // The other way round: good against the default, too little coverage against the best one.
+        let c = [with(dense(|_| good(96.4)), "surfel_fine", |_, s| *s = good(97.0))];
+        assert_eq!(outcome(&c), Outcome::Worse);
+        // Few-frame cases do not choose the reference of the dense ones.
+        let few = |cov: f64| with(case(5, Level::N, Group::FewVotes, 8, good(60.0), |_| good(70.0)), "surfel_fine", move |_, s| s.cov025 = cov);
+        for cov in [10.0, 90.0] {
+            let v = verdict(&[dense(|_| good(96.5)), few(cov)]);
+            assert_eq!((v.baselines[&Level::N].as_str(), v.arm("tsdf").unwrap().dense.outcome), ("surfel_dense", Outcome::Better));
+            assert_eq!(v.few_votes_baselines[&Level::N], if cov > 60.0 { "surfel_fine" } else { "surfel_dense" });
+        }
+    }
+
+    #[test]
+    fn verdict_rules_say_when_the_reference_decides() {
+        assert!(!verdict(&[dense(|_| good(98.0))]).arm("tsdf").unwrap().dense.depends_on_reference());
+        // An arm nobody chose has less false surface than the TSDF.
+        let c = [with(dense(|_| OuterScore { false_area_mm2: 9.0, ..good(98.0) }), "surfel_cell04", |_, s| s.false_area_mm2 = 0.0)];
+        let c = [with(with(c[0].clone(), DEFAULT_ARM, |_, s| s.false_area_mm2 = 9.0), "surfel_plain", |_, s| s.false_area_mm2 = 9.0)];
+        let v = verdict(&c);
+        let g = &v.arm("tsdf").unwrap().dense;
+        assert_eq!((g.outcome, g.by_reference["surfel_cell04"], g.by_reference["surfel_plain"]), (Outcome::Better, Outcome::Worse, Outcome::Better));
+        assert!(g.depends_on_reference());
+        assert!(report(&c, &v).contains("| Better, **not resolved: depends on the surfel arm** |"));
+    }
+
+    #[test]
+    fn verdict_rules_the_gain_needs_its_error_too() {
+        // 1.2 points more: enough with a standard error of 0.1, open with 0.5, then the mean decides.
+        let run = |gain: f64, se: f64, n: u64| case(1, Level::N, Group::Dense, n, good(95.0), move |s| good(95.0 + gain + wobble(s, n, se)));
+        assert_eq!(outcome(&[run(1.2, 0.1, 8)]), Outcome::Better);
+        assert_eq!(outcome(&[run(1.2, 0.5, 8)]), Outcome::AddSeeds);
+        assert_eq!(verdict(&[run(1.2, 0.5, 8)]).wanted_seeds(), BTreeMap::from([((1, Level::N), 16)]));
+        assert_eq!(outcome(&[run(1.2, 0.5, 24)]), Outcome::Better);
+        assert_eq!(outcome(&[run(0.7, 0.5, 24)]), Outcome::Equal);
+        assert_eq!(outcome(&[run(0.2, 0.1, 8)]), Outcome::Equal);
+        // Cases share the errors of a seed: only common seeds count, and only thin cases get more.
+        let mut c = vec![run(1.2, 0.5, 16), CaseResult { case: 2, ..run(1.2, 0.5, 8) }, CaseResult { case: 12, thin: false, ..run(0.0, 0.0, 8) }];
+        let v = verdict(&c);
+        assert_eq!(v.arm("tsdf").unwrap().dense.gains[0].seeds, 8);
+        assert_eq!(v.wanted_seeds(), BTreeMap::from([((2, Level::N), 16)]));
+        // One large difference at another level is no gain.
+        c = vec![run(0.0, 0.0, 8), CaseResult { case: 2, level: Level::R, ..run(4.9, 0.0, 8) }];
+        assert_eq!(outcome(&c), Outcome::Equal);
+        // Neither is a surface where nobody has open edges.
+        let closed = |s: f64| OuterScore { open_edge_mm: 0.0, ..good(s) };
+        let mut c = case(1, Level::N, Group::Dense, 8, closed(95.0), |_| closed(95.0));
+        c = with(c, "surfel_fine", |_, s| s.open_edge_mm = 0.0);
+        assert_eq!(outcome(&[c]), Outcome::Equal);
+    }
+
+    #[test]
+    fn verdict_rules_missing_cases() {
+        let c = [dense(|_| good(99.0))];
+        let v = super::verdict(&c, &planned());
+        let g = &v.arm("tsdf").unwrap().dense;
+        assert_eq!((g.outcome, v.missing.len(), g.missing.len()), (Outcome::Incomplete, 30, 23));
+        assert!(!v.missing.contains(&(1, Level::N)) && !v.missing.iter().any(|m| m.0 == 20));
+        let json = serde_json::to_string(&v).unwrap();
+        assert!(json.contains("\"outcome\":\"Incomplete\"") && json.contains("\"missing\":[[2,\"N\"]") && json.contains("\"code\":[\"abc123\"]"));
+        // What fails, fails; and what needs seeds gets them.
+        assert_eq!(super::verdict(&[dense(|_| good(50.0))], &planned()).arm("tsdf").unwrap().dense.outcome, Outcome::Worse);
+        // A case in which one seed lacks an arm counts as missing for that arm.
+        let mut c = [dense(|_| good(99.0)), case(3, Level::N, Group::Dense, 8, good(95.0), |_| good(99.0))];
+        c[1].runs[4].arms.remove("tsdf");
+        let v = verdict(&c);
+        let g = |arm: &str| (v.arm(arm).unwrap().dense.outcome, v.arm(arm).unwrap().dense.missing.clone());
+        assert_eq!((g("tsdf"), g("tsdf_points")), ((Outcome::Incomplete, vec![(3, Level::N)]), (Outcome::Better, vec![])));
+    }
+
+    #[test]
+    fn results_of_different_code_are_not_judged_together() {
+        let runs = |code: &str| {
+            let mut r = dense(|_| good(96.0)).runs;
+            let any = r[0].arms["tsdf"].clone();
+            r.iter_mut().for_each(|r| {
+                r.code = code.into();
+                r.arms.insert(crate::tsdf_compare::ALL_FRAMES_ARM.into(), any.clone());
+            });
+            r
+        };
+        let mixed: Vec<CaseRun> = runs("abc123").into_iter().chain(runs("def456")).collect();
+        assert_eq!(check_sources(&runs("abc123"), false), Ok(()));
+        assert!(check_sources(&mixed, false).unwrap_err().contains("abc123, def456"));
+        assert!(check_sources(&runs("abc123 with changes"), false).is_err());
+        assert_eq!((check_sources(&mixed, true), check_sources(&runs("abc123 with changes"), true)), (Ok(()), Ok(())));
+        assert!(check_sources(&dense(|_| good(96.0)).runs, true).unwrap_err().contains("tsdf_all_frames"));
+    }
+
+    #[test]
+    fn a_gate_uses_its_own_seeds() {
+        let seeds = |a: &[u64], gate| judged_seeds(a, gate).map(|s| s.into_iter().collect::<Vec<_>>());
+        assert_eq!(seeds(&[1, 2], false), Ok(vec![1, 2]));
+        assert_eq!(seeds(&(201..=208).collect::<Vec<_>>(), true), Ok((201..=224).collect()));
+        assert_eq!(seeds(&(301..=308).collect::<Vec<_>>(), true), Ok((301..=324).collect()));
+        for spent in [1, 8, 101, 104, 200] {
+            assert!(seeds(&[spent, 201], true).is_err(), "{spent}");
+        }
     }
 
     #[test]
@@ -695,8 +995,8 @@ mod tests {
     #[test]
     fn the_report_names_what_is_open() {
         let c = [dense(|_| OuterScore { p95: 0.2, ..good(96.0) }), case(3, Level::N, Group::Dense, 1, good(95.0), |_| good(96.0))];
-        let s = report(&c, &verdict(&c));
-        for part in ["### Case 1 N", "| surfel_dense (base) | 95.00", "| tsdf | dense | Worse |", "| tsdf | 1N | P95 | +0.080 |", "**Incomplete**", "24R"] {
+        let s = report(&c, &super::verdict(&c, &planned()));
+        for part in ["### Case 1 N", "| surfel_dense (base) | 95.00", "| tsdf | dense | Worse |", "| tsdf | 1N | P95 | surfel_dense | +0.080 |", "**Incomplete**", "24R"] {
             assert!(s.contains(part), "{part}\n{s}");
         }
     }

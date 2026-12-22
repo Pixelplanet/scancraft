@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use glam::{DQuat, DVec3, Vec3};
 use rayon::prelude::*;
-use scancraft_core::{Mesh, Point3D, PointCloud};
+use scancraft_core::{EdgeFilter, Mesh, Point3D, PointCloud};
 use scancraft_slam::{DenseMarkerFusion, HintKind, PoseHint, Surfel, Tracker, TrackerConfig, TrackingState};
 use scancraft_tsdf::{plan_slots, prepare_frame, CpuVolume, FrameParams, FrameTexels, TsdfConfig, TsdfError, TsdfReport};
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,7 @@ use crate::scenes::{self, Options};
 use crate::sdf::{v3, Rigid, Shape};
 
 /// Raise it when a change makes stored results incomparable: older files are then run again.
-pub const RESULT_FORMAT: u32 = 1;
+pub const RESULT_FORMAT: u32 = 2;
 /// Samples of the true surface per case.
 const SAMPLES: usize = 100_000;
 
@@ -146,6 +146,12 @@ pub fn cases() -> Vec<Case> {
 }
 
 impl Case {
+    /// Every arm a run of this case has.
+    pub fn arms(&self) -> Vec<&'static str> {
+        let tsdf = TSDF_ARMS.iter().take(if self.coarse { 3 } else { 1 }).flat_map(|a| [a.1, a.2]);
+        SURFEL_ARMS.iter().map(|a| a.0).chain(tsdf).chain([ALL_FRAMES_ARM]).collect()
+    }
+
     pub fn errors(&self, level: Level, seed: u64) -> ErrorSpec {
         let (pose_mm, pose_deg) = self.pose.unwrap_or(match level {
             Level::N | Level::D => (0.2, 0.06),
@@ -205,8 +211,10 @@ pub struct ArmRun {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaseRun {
     pub format: u32,
-    /// The code it was made with.
+    /// The commit it was made at, and a hash of all code there: results of different code are not
+    /// judged together.
     pub commit: String,
+    pub code: String,
     pub case: u32,
     pub what: String,
     pub level: Level,
@@ -218,7 +226,10 @@ pub struct CaseRun {
     /// placed ones.
     pub stored: usize,
     pub bad_stored: usize,
+    /// Samples of the true surface, and how many of them three frames show if the pixels the edge
+    /// filter rejects count too (the score's `seen` leaves those out: no arm got them).
     pub samples: usize,
+    pub in_view: usize,
     /// Fused points per frame, and how many of the stored frames' points voted in no TSDF pixel.
     pub points_per_frame: usize,
     pub unmatched_points: usize,
@@ -236,6 +247,7 @@ pub struct Rendered {
     frames: Vec<TrueFrame>,
     truth: OuterTruth,
     samples: usize,
+    in_view: usize,
 }
 
 impl Rendered {
@@ -246,14 +258,15 @@ impl Rendered {
         let sdf = |p: DVec3| part.sdf(p);
         let frames = render_true(&sdf, bounds, &case.frames);
         let points = samples(&sdf, bounds, scene.truth_cell_mm, SAMPLES);
-        let seen = seen(&points.points, &frames, case.frames.world_rot);
+        let in_view = seen(&points.points, &frames, case.frames.world_rot, None).into_iter().filter(|s| *s).count();
+        let seen = seen(&points.points, &frames, case.frames.world_rot, edge_filter());
         let count = points.points.len();
         let truth = OuterTruth::new(&sdf, points, seen);
         let table = match case.frames.behind {
             Behind::Plane { gap_mm, fused: true } => Some(table(bounds, gap_mm)),
             _ => None,
         };
-        Self { part, table, world_rot: case.frames.world_rot, frames, truth, samples: count }
+        Self { part, table, world_rot: case.frames.world_rot, frames, truth, samples: count, in_view }
     }
 
     /// Whether `case` can use these frames.
@@ -279,6 +292,11 @@ impl Rendered {
         }
         mesh
     }
+}
+
+/// The filter for flying pixels every arm gets its points through.
+fn edge_filter() -> Option<EdgeFilter> {
+    TrackerConfig::default().noise.edge_filter
 }
 
 /// What the tracker made of a pass.
@@ -328,11 +346,11 @@ fn fuse_tsdf(frames: &[NoisyFrame], prepared: &[Prepared], which: &[usize], voxe
 }
 
 /// Runs every arm of `case` on one seed. With `meshes`, writes the arms' meshes (part frame) there
-/// as PLY files.
-pub fn run_case(case: &Case, level: Level, seed: u64, rendered: &Rendered, commit: &str, meshes: Option<&Path>) -> Result<CaseRun, String> {
+/// as PLY files. `code` is the commit and the hash of the code.
+pub fn run_case(case: &Case, level: Level, seed: u64, rendered: &Rendered, code: (&str, &str), meshes: Option<&Path>) -> Result<CaseRun, String> {
     let start = Instant::now();
     let frames = apply_errors(&rendered.frames, &case.errors(level, seed));
-    let edge = TrackerConfig::default().noise.edge_filter;
+    let edge = edge_filter();
     let clouds: Vec<PointCloud> = frames.par_iter().map(|f| f.fused_points(edge)).collect();
 
     let mut arms: BTreeMap<String, ArmRun> = BTreeMap::new();
@@ -435,7 +453,8 @@ pub fn run_case(case: &Case, level: Level, seed: u64, rendered: &Rendered, commi
 
     Ok(CaseRun {
         format: RESULT_FORMAT,
-        commit: commit.into(),
+        commit: code.0.into(),
+        code: code.1.into(),
         case: case.id,
         what: case.what.into(),
         level,
@@ -446,6 +465,7 @@ pub fn run_case(case: &Case, level: Level, seed: u64, rendered: &Rendered, commi
         stored: default.stored.len(),
         bad_stored: default.stored.iter().filter(|&&i| frames[i].bad).count(),
         samples: rendered.samples,
+        in_view: rendered.in_view,
         points_per_frame: clouds.iter().map(|c| c.points.len()).sum::<usize>() / clouds.len().max(1),
         unmatched_points,
         seconds: start.elapsed().as_secs_f64(),
@@ -480,10 +500,10 @@ mod tests {
     fn every_arm_runs_on_the_same_frames() {
         let case = Case { frames: FrameSpec::new(16, Views::Both), ..cases()[1] };
         let rendered = Rendered::new(&case);
-        let run = run_case(&case, Level::N, 1, &rendered, "test", None).unwrap();
+        let run = run_case(&case, Level::N, 1, &rendered, ("test", "0"), None).unwrap();
         assert_eq!((run.frames, run.stored, run.bad_stored), (16, 16, 0));
         let names: Vec<&str> = run.arms.keys().map(String::as_str).collect();
-        let mut expected: Vec<&str> = SURFEL_ARMS.iter().map(|a| a.0).chain(TSDF_ARMS.iter().flat_map(|a| [a.1, a.2])).chain([ALL_FRAMES_ARM]).collect();
+        let mut expected = case.arms();
         expected.sort_unstable();
         assert_eq!(names, expected);
         for (name, a) in &run.arms {
@@ -493,7 +513,7 @@ mod tests {
         assert_eq!(run.arms["surfel_dense"].fuse_seconds, run.arms["surfel_cell04"].fuse_seconds);
         assert_eq!(run.unmatched_points, 0);
         // The same seed gives the same result.
-        let again = run_case(&case, Level::N, 1, &rendered, "test", None).unwrap();
+        let again = run_case(&case, Level::N, 1, &rendered, ("test", "0"), None).unwrap();
         assert!(again.arms.iter().all(|(k, a)| a.score == run.arms[k].score));
     }
 
@@ -506,7 +526,7 @@ mod tests {
         let mut rendered = Rendered::new(&case);
         let pose = &mut rendered.frames[9].pose;
         *pose = Transform::from_rotation_translation(pose.rotation, pose.translation + pose.rotation * Vec3::Y * 12.0);
-        let run = run_case(&case, Level::N, 1, &rendered, "test", None).unwrap();
+        let run = run_case(&case, Level::N, 1, &rendered, ("test", "0"), None).unwrap();
         assert_eq!(run.stored, 15);
         assert_eq!((run.arms["tsdf"].frames, run.arms["surfel_dense"].frames, run.arms[ALL_FRAMES_ARM].frames), (15, 15, 16));
         assert_eq!(run.arms["surfel_plain"].frames, 16);
@@ -516,7 +536,7 @@ mod tests {
     fn feature_tracking_fuses_keyframes_and_gives_the_tsdf_all_accepted_frames() {
         let feature = cases().into_iter().find(|c| c.feature).unwrap();
         let case = Case { part: Part::ThroughHoles(2.0, 3.0), frames: FrameSpec { frames: 12, ..feature.frames }, ..feature };
-        let run = run_case(&case, Level::N, 2, &Rendered::new(&case), "test", None).unwrap();
+        let run = run_case(&case, Level::N, 2, &Rendered::new(&case), ("test", "0"), None).unwrap();
         assert_eq!((run.frames, run.stored), (36, 12));
         assert_eq!((run.arms["tsdf"].frames, run.arms["surfel_dense"].frames), (36, 12));
     }
@@ -525,7 +545,7 @@ mod tests {
     fn turning_part_and_scanner_together_keeps_the_score() {
         let flat = Case { frames: FrameSpec::new(24, Views::Both), coarse: false, ..cases()[0] };
         let turned = Case { frames: FrameSpec { world_rot: DQuat::from_rotation_arc(DVec3::Z, DVec3::ONE.normalize()), ..flat.frames }, ..flat };
-        let score = |c: &Case| run_case(c, Level::N, 3, &Rendered::new(c), "test", None).unwrap().arms["tsdf"].score.clone();
+        let score = |c: &Case| run_case(c, Level::N, 3, &Rendered::new(c), ("test", "0"), None).unwrap().arms["tsdf"].score.clone();
         let (a, b) = (score(&flat), score(&turned));
         assert!((a.cov025 - b.cov025).abs() < 3.0 && (a.bias - b.bias).abs() < 0.03 && a.seen.abs_diff(b.seen) < a.seen / 100, "{a:?}\n{b:?}");
     }
