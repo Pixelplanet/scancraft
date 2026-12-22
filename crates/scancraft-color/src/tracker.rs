@@ -298,6 +298,8 @@ pub struct ColorTracker {
     /// (stage S3; kept whether or not the estimate found a pose - brief item 1).
     last_corrs: Vec<Corr>,
     last_camera: Option<ColorCamera>,
+    /// See [`scancraft_slam::ColourConstraints::moving`].
+    moving: Option<Transform>,
     pending: Option<Observation>,
     /// Whether the pending frame's pose came from colour (only those may become keyframes).
     proposal: Option<Transform>,
@@ -358,6 +360,7 @@ impl ColorTracker {
             next_keyframe_id: 0,
             last_corrs: Vec::new(),
             last_camera: None,
+            moving: None,
             pending: None,
             proposal: None,
             failures: 0,
@@ -379,9 +382,8 @@ impl ColorTracker {
     /// The last estimate's colour matches as joint-fit constraints (stage S3, brief item 1):
     /// `Some` when the estimate matched at least 8 features, with or without a pose - without
     /// a pose the joint fit still gets the rows (its J2 start uses them), with
-    /// `proposal: None`. `pass_median_support` is the pipeline's running median of the
-    /// proposal support over the last 50 handed-over frames.
-    pub fn last_constraints(&self, pass_median_support: f32) -> Option<scancraft_slam::ColourConstraints> {
+    /// `proposal: None`.
+    pub fn last_constraints(&self) -> Option<scancraft_slam::ColourConstraints> {
         if self.last_corrs.len() < 8 {
             return None;
         }
@@ -396,11 +398,11 @@ impl ColorTracker {
             obs,
             camera,
             proposal: self.proposal,
+            moving: self.moving,
             proposal_support: if posed { self.last_stats.inliers } else { 0 },
             // Without a pose there is no measured RMS: 2.0 px, the middle of the sigma clamp
             // range [1, 3] the joint terms apply.
             proposal_rms_px: if posed { self.last_stats.rms_px } else { 2.0 },
-            pass_median_support,
         })
     }
 
@@ -515,6 +517,7 @@ impl ColorTracker {
         let pose = self.solve(&corrs, &camera, predicted, &mut stats);
         self.last_stats = stats;
         self.proposal = pose;
+        self.moving = self.config.robust_solve.then(|| self.moving_pose(&corrs, &camera, pose.as_ref())).flatten();
         self.failures = if pose.is_some() { 0 } else { self.failures + 1 };
         pose
     }
@@ -572,6 +575,28 @@ impl ColorTracker {
             && stats.inliers as f32 >= self.config.min_inlier_ratio * corrs.len() as f32
             && spatial_support(&locations);
         ok.then_some(pose)
+    }
+
+    /// The pose the matches that moved in the image agree on, unless `pose` already rests on them.
+    fn moving_pose(&self, corrs: &[Corr], camera: &ColorCamera, pose: Option<&Transform>) -> Option<Transform> {
+        let moved: Vec<Corr> = corrs.iter().filter(|c| c.moved_px >= scancraft_slam::STILL_PX).cloned().collect();
+        if moved.len() < MOVING_MIN || moved.len() == corrs.len() {
+            return None;
+        }
+        if let Some(pose) = pose {
+            let (near, near_moved) = (self.explained(corrs, camera, pose), self.explained(&moved, camera, pose));
+            if 2 * near_moved >= near {
+                return None;
+            }
+        }
+        let pairs: Vec<(Vec3, Vec3)> = moved.iter().filter_map(|c| c.sensor.map(|s| (s, c.world))).collect();
+        solve_robust(&moved, &pairs, camera, self.config.ransac_iterations, self.config.inlier_px / camera.intrinsics.fx)
+    }
+
+    /// Matches within the inlier gate of `pose`.
+    fn explained(&self, corrs: &[Corr], camera: &ColorCamera, pose: &Transform) -> usize {
+        let tol = self.config.inlier_px / camera.intrinsics.fx;
+        corrs.iter().filter(|c| reprojection(camera, pose, c).is_some_and(|r| r.length() < tol)).count()
     }
 
     /// The pivot of the pending observation: the mean of its feature sensor points that have
@@ -687,7 +712,8 @@ impl ColorTracker {
             self.last_accept = event(AcceptKind::RefusedDeviation);
             return;
         }
-        self.store_spaced(obs, q, event);
+        let inliers = self.last_stats.inliers;
+        self.store_spaced(obs, q, inliers, event);
     }
 
     /// [`accept`](Self::accept) for a pose the joint colour + geometry fit found and the
@@ -704,19 +730,21 @@ impl ColorTracker {
             (Some(q), Some(p)) => scancraft_slam::pivot_diff(pose, &q, p),
             _ => (f32::NAN, f32::NAN),
         };
-        self.store_spaced(obs, *pose, |kind| AcceptEvent { kind, dev_deg: dev.0, dev_mm: dev.1 });
+        // The colour pose's own inliers may be the desk's.
+        let inliers = self.last_camera.as_ref().map_or(0, |camera| self.explained(&self.last_corrs, camera, pose));
+        self.store_spaced(obs, *pose, inliers, |kind| AcceptEvent { kind, dev_deg: dev.0, dev_mm: dev.1 });
     }
 
-    /// Adds `obs` as a keyframe at `q` when it sees new ground or, below the inlier floor, moved
-    /// far enough from the newest keyframe.
-    fn store_spaced(&mut self, obs: Observation, q: Transform, event: impl Fn(AcceptKind) -> AcceptEvent) {
+    /// Adds `obs` as a keyframe at `q` (which explains `inliers` matches) when it sees new ground
+    /// or, below the inlier floor, moved far enough from the newest keyframe.
+    fn store_spaced(&mut self, obs: Observation, q: Transform, inliers: usize, event: impl Fn(AcceptKind) -> AcceptEvent) {
         let pivot = ColorTracker::pending_pivot(&obs).unwrap_or(Vec3::ZERO);
         // The new-ground test compares the proposal against the keyframes' stored poses.
         let far_from_all = self.keyframes.iter().all(|k| {
             (k.pose.translation - q.translation).length() > self.config.keyframe_translation_mm
                 || k.pose.rotation.angle_between(q.rotation) > self.config.keyframe_rotation_rad
         });
-        let low_inliers = self.last_stats.inliers < self.config.keyframe_min_inliers;
+        let low_inliers = inliers < self.config.keyframe_min_inliers;
         if !self.keyframes.is_empty() && !far_from_all && (!low_inliers || !self.forced_step_met(&q, pivot)) {
             self.counters.refused_close += 1;
             self.last_accept = event(AcceptKind::RefusedClose);
@@ -767,6 +795,7 @@ impl ColorTracker {
         self.pending = None;
         self.last_corrs = Vec::new();
         self.last_camera = None;
+        self.moving = None;
     }
 }
 
@@ -820,6 +849,10 @@ fn for_each_triad(pairs: &[(Vec3, Vec3)], iterations: usize, mut each: impl FnMu
         }
     }
 }
+
+/// Moved matches needed to look for their pose ([`ColorTracker::moving_pose`]): it is only a start for
+/// the joint fit, which judges it.
+const MOVING_MIN: usize = 8;
 
 /// Hypotheses refined by [`solve_robust`].
 const ROBUST_REFINED: usize = 5;
@@ -1322,11 +1355,9 @@ mod tests {
         assert!(s.iter().zip(x).all(|(a, b)| (a - b).abs() < 1e-9));
     }
 
-    /// Matches on the static desk behind a turning object (as many as a fifth of the object's own)
-    /// drag the legacy solve towards "no motion"; the robust one keeps the pose most matches
-    /// agree on.
-    #[test]
-    fn robust_solve_is_not_dragged_by_static_matches() {
+    /// Matches on the front of a 30 mm cylinder that turned 3 degrees, and on the platter in front of
+    /// it that did not; the true pose and the turn's centre.
+    fn turned_object(on_object: usize, on_desk: usize) -> (Vec<Corr>, Transform, Vec3) {
         let cam = camera();
         let centre = Vec3::new(0.0, 220.0, 0.0);
         let turn = Quat::from_rotation_z(3f32.to_radians());
@@ -1336,21 +1367,30 @@ mod tests {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 2.0 * amp
         };
-        let mut corr = |world: Vec3, pose: &Transform| {
+        let mut corr = |world: Vec3, pose: &Transform, moved_px: f32| {
             let sensor = pose.rotation.inverse() * (world - pose.translation);
             let c = cam.sensor_to_color(sensor);
             // Features sit on a 2 px grid.
             let norm = Vec2::new(c.x / c.z + noise(1.0) / cam.intrinsics.fx, c.y / c.z + noise(1.0) / cam.intrinsics.fx);
-            Corr { norm, sensor: Some(sensor + Vec3::new(noise(0.3), noise(0.3), noise(0.3))), world, keyframe: 0, moved_px: 5.0 }
+            Corr { norm, sensor: Some(sensor + Vec3::new(noise(0.3), noise(0.3), noise(0.3))), world, keyframe: 0, moved_px }
         };
-        // 50 points on the front of a 30 mm cylinder, 10 on the platter in front of it.
-        let mut corrs: Vec<Corr> = (0..50)
+        let mut corrs: Vec<Corr> = (0..on_object)
             .map(|i| {
                 let a = -std::f32::consts::FRAC_PI_2 + (i as f32 * 0.618).fract() * 2.0 - 1.0;
-                corr(centre + Vec3::new(30.0 * a.cos(), 30.0 * a.sin(), (i as f32 * 0.317).fract() * 60.0 - 30.0), &truth)
+                corr(centre + Vec3::new(30.0 * a.cos(), 30.0 * a.sin(), (i as f32 * 0.317).fract() * 60.0 - 30.0), &truth, 5.0)
             })
             .collect();
-        corrs.extend((0..10).map(|i| corr(centre + Vec3::new(i as f32 * 4.0 - 18.0, -36.0, -32.0), &Transform::default())));
+        corrs.extend((0..on_desk).map(|i| corr(centre + Vec3::new((i % 10) as f32 * 4.0 - 18.0, -36.0 - (i / 10) as f32 * 4.0, -32.0), &Transform::default(), 0.0)));
+        (corrs, truth, centre)
+    }
+
+    /// Matches on the static desk behind a turning object (as many as a fifth of the object's own)
+    /// drag the legacy solve towards "no motion"; the robust one keeps the pose most matches
+    /// agree on.
+    #[test]
+    fn robust_solve_is_not_dragged_by_static_matches() {
+        let cam = camera();
+        let (corrs, truth, centre) = turned_object(50, 10);
         let error = |robust_solve: bool| {
             let mut t = ColorTracker::new(ColorTrackerConfig { robust_solve, ..ColorTrackerConfig::default() });
             let pose = t.solve(&corrs, &cam, &Transform::default(), &mut ColorTrackStats::default()).expect("a pose");
@@ -1360,5 +1400,24 @@ mod tests {
         println!("legacy {legacy:.2} deg, robust {robust:.2} deg");
         assert!(robust < 0.6, "robust solve {robust:.2} deg off");
         assert!(legacy > 2.0 * robust, "legacy solve {legacy:.2} deg off: this scene shows nothing");
+    }
+
+    /// Twice as many matches on the desk as on the object: the pose most agree on is the desk's. The
+    /// matches that moved in the image have their own say; when the pose already rests on them,
+    /// there is nothing to add.
+    #[test]
+    fn the_moved_matches_have_their_own_pose_when_the_desk_outvotes_them() {
+        let cam = camera();
+        let mut t = ColorTracker::new(ColorTrackerConfig { robust_solve: true, ..ColorTrackerConfig::default() });
+        let off = |pose: &Transform, truth: &Transform, centre| scancraft_slam::pivot_diff(pose, truth, centre).0;
+
+        let (corrs, truth, centre) = turned_object(30, 60);
+        let pose = t.solve(&corrs, &cam, &Transform::default(), &mut ColorTrackStats::default()).expect("a pose");
+        assert!(off(&pose, &truth, centre) > 2.0, "the desk does not win here: this scene shows nothing");
+        let moving = t.moving_pose(&corrs, &cam, Some(&pose)).expect("the object's pose");
+        assert!(off(&moving, &truth, centre) < 1.0, "{:.2} deg off", off(&moving, &truth, centre));
+
+        let (corrs, truth, _) = turned_object(50, 10);
+        assert!(t.moving_pose(&corrs, &cam, Some(&truth)).is_none());
     }
 }

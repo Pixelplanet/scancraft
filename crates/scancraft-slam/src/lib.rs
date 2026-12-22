@@ -21,7 +21,7 @@ pub mod surface;
 pub mod voxel_map;
 
 use glam::{Quat, Vec3};
-pub use colour_constraints::{ColourConstraints, ColourObservation};
+pub use colour_constraints::{ColourConstraints, ColourObservation, STILL_PX};
 pub use icp::{Icp, IcpConfig, IcpResult};
 pub use joint::{JointColourConfig, JointVerdict};
 use point_to_plane::{align, PlaneTarget};
@@ -2811,6 +2811,12 @@ impl Tracker {
     /// [`TrackingStatus::visibility_conflict`]). Model points behind the measurement are just
     /// occluded and do not count; points without a measurement are skipped.
     fn visibility_conflict(&self, pose: &Transform, depth: &DepthMap, k: PinholeIntrinsics) -> f32 {
+        self.visibility_conflict_of(pose, depth, k, |_| true)
+    }
+
+    /// [`Self::visibility_conflict`], where only model points (world) that `counts` holds for can
+    /// contradict the pose.
+    fn visibility_conflict_of(&self, pose: &Transform, depth: &DepthMap, k: PinholeIntrinsics, counts: impl Fn(Vec3) -> bool) -> f32 {
         const AGREE_MM: f32 = 4.0;
         const IN_FRONT_MM: f32 = 8.0;
         const EDGE_MM: f32 = 10.0;
@@ -2850,7 +2856,7 @@ impl Tracker {
             let diff = p.y - raw as f32 * depth.scale_mm;
             if diff.abs() <= AGREE_MM {
                 agree += 1;
-            } else if diff < -IN_FRONT_MM {
+            } else if diff < -IN_FRONT_MM && counts(s.position) {
                 conflict += 1;
             }
         }
@@ -5346,8 +5352,8 @@ mod joint_s4_tests {
         tracker.register_with(&observe(&cylinder(), truth, 40 + k as u32), None, hint)
     }
 
-    fn constraints(cam: &ColorCamera, obs: Vec<ColourObservation>, proposal: Option<Transform>, support: usize, rms_px: f32, median: f32) -> ColourConstraints {
-        ColourConstraints { obs, camera: cam.clone(), proposal, proposal_support: support, proposal_rms_px: rms_px, pass_median_support: median }
+    fn constraints(cam: &ColorCamera, obs: Vec<ColourObservation>, proposal: Option<Transform>, support: usize, rms_px: f32) -> ColourConstraints {
+        ColourConstraints { obs, camera: cam.clone(), proposal, moving: None, proposal_support: support, proposal_rms_px: rms_px }
     }
 
     /// A tracker that has seen frame 0 (the unspun cylinder) and holds its model.
@@ -5377,7 +5383,7 @@ mod joint_s4_tests {
         assert_eq!(obs.len(), 60);
         tracker.set_frame_context(1, 100, true);
         tracker.set_joint_colour(true);
-        tracker.set_colour_constraints(Some(constraints(&cam, obs, Some(truth1), 60, 1.0, 60.0)));
+        tracker.set_colour_constraints(Some(constraints(&cam, obs, Some(truth1), 60, 1.0)));
         let status = tracker.register_with(&observe(&scene, &truth1, 2), None, Some(PoseHint { pose: truth1, kind: HintKind::Prior }));
         assert_eq!(status.state, TrackingState::Tracking, "the joint fit accepts the frame: {status:?}");
         let (deg, mm) = pivot_diff(&status.current_pose, &truth1, pivot());
@@ -5394,7 +5400,7 @@ mod joint_s4_tests {
         let truth = spin(3.0);
         let mut tracker = tracker_with_model(&scene);
         let fused = tracker.fused_points().len();
-        let c = constraints(&cam, scattered(landmarks(&scene, &truth, &cam, 60, 0.0), &cam), Some(truth), 60, 1.0, 60.0);
+        let c = constraints(&cam, scattered(landmarks(&scene, &truth, &cam, 60, 0.0), &cam), Some(truth), 60, 1.0);
         let status = joint_step(&mut tracker, 1, &truth, Some(c));
         assert_eq!(status.state, TrackingState::Lost, "{status:?}");
         assert_eq!(tracker.last_fit().verdict, Some(JointVerdict::Dropped));
@@ -5415,7 +5421,7 @@ mod joint_s4_tests {
             for t in [&mut plain, &mut constrained] {
                 t.set_frame_context(k, k * 100, true);
             }
-            constrained.set_colour_constraints(Some(constraints(&cam, obs, Some(pose), 20, 1.0, 20.0)));
+            constrained.set_colour_constraints(Some(constraints(&cam, obs, Some(pose), 20, 1.0)));
             for t in [&mut plain, &mut constrained] {
                 assert_eq!(t.register_frame(&cloud).state, TrackingState::Tracking, "frame {k}");
                 assert_eq!(t.last_fit().verdict, None);
@@ -5433,7 +5439,7 @@ mod joint_s4_tests {
         let mut tracker = tracker_with_model(&scene);
         for k in 1..=4u64 {
             let truth = spin(k as f32);
-            let c = constraints(&cam, landmarks(&scene, &truth, &cam, 60, 0.0), Some(truth), 60, 1.0, 60.0);
+            let c = constraints(&cam, landmarks(&scene, &truth, &cam, 60, 0.0), Some(truth), 60, 1.0);
             assert_eq!(joint_step(&mut tracker, k, &truth, Some(c)).state, TrackingState::Tracking);
         }
         let mut followed = 0;
@@ -5441,7 +5447,7 @@ mod joint_s4_tests {
             let truth = spin(k as f32);
             // 12 matches that did not move in the image since their keyframe (frame 4).
             let obs = still(landmarks(&scene, &spin(4.0), &cam, 12, 0.0));
-            let status = joint_step(&mut tracker, k, &truth, Some(constraints(&cam, obs, None, 0, 2.0, 60.0)));
+            let status = joint_step(&mut tracker, k, &truth, Some(constraints(&cam, obs, None, 0, 2.0)));
             assert_eq!(status.keyframe, None, "frame {k}: nothing pins the spin, so nothing may be fused");
             if status.state == TrackingState::Tracking {
                 followed += 1;
@@ -5463,7 +5469,7 @@ mod joint_s4_tests {
             let truth = spin(k.min(4) as f32 * 3.0);
             let obs = landmarks(&scene, &truth, &cam, 40, 0.0);
             let obs = if k > 4 { still(obs) } else { obs };
-            let status = joint_step(&mut tracker, k, &truth, Some(constraints(&cam, obs, Some(truth), 40, 1.0, 40.0)));
+            let status = joint_step(&mut tracker, k, &truth, Some(constraints(&cam, obs, Some(truth), 40, 1.0)));
             assert_eq!(status.state, TrackingState::Tracking, "frame {k}");
             assert_eq!(tracker.last_fit().verdict, Some(JointVerdict::Decided), "frame {k}");
             let (deg, mm) = error(&tracker, &truth);
@@ -5482,11 +5488,11 @@ mod joint_s4_tests {
             let mut tracker = tracker_with_model(&scene);
             for k in 1..=2u64 {
                 let truth = spin(k as f32 * 5.0);
-                let c = constraints(&cam, landmarks(&scene, &truth, &cam, 60, 0.0), Some(truth), 60, 1.0, 60.0);
+                let c = constraints(&cam, landmarks(&scene, &truth, &cam, 60, 0.0), Some(truth), 60, 1.0);
                 joint_step(&mut tracker, k, &truth, Some(c));
             }
             let truth = spin(truth_deg);
-            let c = constraints(&cam, landmarks(&scene, &truth, &cam, 20, 0.5), Some(spin(colour_deg)), 20, 2.0, 60.0);
+            let c = constraints(&cam, landmarks(&scene, &truth, &cam, 20, 0.5), Some(spin(colour_deg)), 20, 2.0);
             let status = joint_step(&mut tracker, 3, &truth, Some(c));
             assert_ne!(status.state, TrackingState::Lost, "{name}");
             let (deg, mm) = error(&tracker, &truth);
@@ -5505,12 +5511,48 @@ mod joint_s4_tests {
         let mut tracker = tracker_with_model(&scene);
         let fused = tracker.fused_points().len();
         for k in 1..=8u64 {
-            let c = constraints(&cam, scattered(landmarks(&scene, &truth, &cam, 18, 0.0), &cam), Some(truth), 18, 1.0, 60.0);
+            let c = constraints(&cam, scattered(landmarks(&scene, &truth, &cam, 18, 0.0), &cam), Some(truth), 18, 1.0);
             let status = joint_step(&mut tracker, k, &truth, Some(c));
             assert_eq!(status.state, TrackingState::Lost, "frame {k}: {status:?}");
             assert_eq!(status.keyframe, None, "frame {k}");
         }
         assert_eq!(tracker.fused_points().len(), fused, "nothing is fused");
+    }
+
+    /// On a round object any few matches agree on some spin. After a loss, 9 of 45 say nothing; in a
+    /// tracked pass the same 9 at the spin the motion leads to are enough. (Before the share was asked
+    /// for, a held-out pass was picked up 74 degrees wrong and fused 11 frames there.)
+    #[test]
+    fn a_handful_of_matches_counts_only_where_the_motion_leads() {
+        let scene = cylinder();
+        let cam = camera();
+        for lost_frames in [0, 8u64] {
+            let mut tracker = tracker_with_model(&scene);
+            for k in 1..=3u64 {
+                let truth = spin(k as f32 * 5.0);
+                let c = constraints(&cam, landmarks(&scene, &truth, &cam, 60, 0.0), Some(truth), 60, 1.0);
+                assert_ne!(joint_step(&mut tracker, k, &truth, Some(c)).state, TrackingState::Lost);
+            }
+            for k in 4..4 + lost_frames {
+                let truth = spin(k as f32 * 5.0);
+                let c = constraints(&cam, scattered(landmarks(&scene, &truth, &cam, 40, 0.0), &cam), None, 0, 2.0);
+                joint_step(&mut tracker, k, &truth, Some(c));
+            }
+            let (k, truth) = (4 + lost_frames, spin((4 + lost_frames) as f32 * 5.0));
+            let agreed = if lost_frames == 0 { truth } else { spin(-40.0) };
+            let mut obs = scattered(landmarks(&scene, &truth, &cam, 36, 0.0), &cam);
+            obs.extend(landmarks(&scene, &agreed, &cam, 9, 0.0));
+            let fused = tracker.fused_points().len();
+            let status = joint_step(&mut tracker, k, &truth, Some(constraints(&cam, obs, Some(agreed), 9, 2.0)));
+            if lost_frames == 0 {
+                assert_eq!(tracker.last_fit().verdict, Some(JointVerdict::Decided), "{status:?}");
+                let (deg, mm) = error(&tracker, &truth);
+                assert!(deg < 0.3 && mm < 0.5, "{deg:.2} deg / {mm:.2} mm off");
+            } else {
+                assert_eq!(status.state, TrackingState::Lost, "{status:?}");
+                assert_eq!(tracker.fused_points().len(), fused, "nothing is fused");
+            }
+        }
     }
 
     /// Review finding 3: of two poses with the same surface fit, the one that explains more
@@ -5523,7 +5565,7 @@ mod joint_s4_tests {
         // 30 matches at the truth with 2 px of error, 8 exact ones at a pose 6 deg away.
         let mut obs = landmarks(&scene, &Transform::default(), &cam, 30, 2.0);
         obs.extend(landmarks(&scene, &spin(6.0), &cam, 8, 0.0));
-        let c = constraints(&cam, obs, None, 0, 2.0, 60.0);
+        let c = constraints(&cam, obs, None, 0, 2.0);
         let [truth, other] = [0.0, 6.0].map(|deg| (c.support(&spin(deg), 4.0).0, c.cost(&spin(deg), 4.0)));
         assert!(truth.0 > 2 * other.0, "support {} against {}", truth.0, other.0);
         assert!(truth.1 < other.1, "cost {:.1} against {:.1}", truth.1, other.1);

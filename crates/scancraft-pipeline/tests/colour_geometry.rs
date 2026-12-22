@@ -260,6 +260,22 @@ fn live_fast(frames: u64) -> SceneSpec {
     live("SLF", 10.0, 220.0, 0.4, 9.0, TurnProfile::Constant, frames)
 }
 
+/// A live-like scene spelled out in its name: `H_<deg per frame>_<camera distance mm>_<texture
+/// contrast>_<texture cell mm>_<vase off the axis mm>_<depth noise mm>_<turn>`, turn 0 even, 1 uneven by
+/// 50 % over 7 frames, 2 stop-and-go (6 on, 5 off).
+fn live_from(name: &'static str, frames: u64) -> SceneSpec {
+    let v: Vec<f32> = name.split('_').skip(1).map(|x| x.parse().expect("a number")).collect();
+    let turn = match v[6] as i32 {
+        0 => TurnProfile::Constant,
+        1 => TurnProfile::Uneven { amp: 0.5, period_frames: 7.0 },
+        _ => TurnProfile::StopGo { run: 6, stop: 5 },
+    };
+    let mut spec = live(name, v[0], v[1], v[2], v[3], turn, frames);
+    spec.motion.vase_offset_mm = [v[4], 15.0];
+    spec.motion.depth_noise_mm = v[5];
+    spec
+}
+
 fn sht(frames: u64) -> SceneSpec {
     let mut motion = sc2_motion(0.25);
     motion.turn_profile = TurnProfile::Switch { at: 240, before: &SHT_BEFORE, after: &SHT_AFTER };
@@ -1397,6 +1413,31 @@ fn cg_live_s2_joint() {
     }
 }
 
+/// The desk has more matches and more surface than the small object, the object stands up to 60 mm
+/// off the axis, the turn is uneven. (The passes lost here at first were lost for good within 10
+/// frames; none of these scenes was used to choose a parameter.) The bounds leave room for the
+/// known drift of about 2 % of the turn.
+#[test]
+#[ignore]
+fn cg_live_held_out_s2_joint() {
+    for name in ["H_8_300_0.5_8_40_0.3_0", "H_9_250_0.35_8_60_0.3_1", "H_6_230_0.2_10_0_0.3_1", "H_-9_220_0.3_10_55_0.2_0"] {
+        let run = check_joint(&live_from(name, 60), &joint(), 1, 8.0, 9.0);
+        let step = object_errors(&run.recs, &VASE_POINTS).max_step_mm;
+        assert!(step <= 3.0, "{name}: a pose jumped {step:.2} mm");
+    }
+}
+
+/// Up to 15 degrees between two frames: the pass is lost, and what little the later frames share
+/// with the model must not bring it back at a wrong pose (once: 74 degrees off, 11 frames fused).
+#[test]
+#[ignore]
+fn cg_live_lost_pass_is_not_picked_up_wrong() {
+    let run = run_scene(&live_from("H_-10_250_0.45_10_30_0.4_1", 60), &joint());
+    let fused: Vec<FrameRec> = run.recs.iter().filter(|r| r.keyframe).cloned().collect();
+    let oe = object_errors(&fused, &VASE_POINTS);
+    assert!(oe.max_mm <= 4.0, "a frame was fused {:.2} mm off", oe.max_mm);
+}
+
 /// Almost no texture: a handful of matches on a round object do not say how far it turned. The
 /// frames may be lost, but none may be fused at a wrong pose.
 #[test]
@@ -1439,6 +1480,7 @@ fn cg_probe() {
         "SLS" => live_stops(n(60)),
         "SLO" => live_slow(n(60)),
         "SLF" => live_fast(n(60)),
+        h if h.starts_with("H_") => live_from(Box::leak(name.clone().into_boxed_str()), n(60)),
         other => panic!("unknown scene {other}"),
     };
     let run = run_scene_from(&spec, &options, std::env::var_os("CG_TRUTH").is_some());

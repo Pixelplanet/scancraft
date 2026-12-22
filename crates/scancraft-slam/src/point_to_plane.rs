@@ -313,17 +313,8 @@ fn align_impl(
     // The re-centred solve parametrisation, only when colour rows take part (with None the
     // code below runs the exact original float operations, so `align` stays bit-identical).
     let recentre = colour.map(|_| {
-        let n = source.len() as f64;
-        let mut c = DVec3::ZERO;
-        for (p, _) in source {
-            c += rot * p.as_dvec3() + trans;
-        }
-        c /= n;
-        let mut r2 = 0.0;
-        for (p, _) in source {
-            r2 += (rot * p.as_dvec3() + trans - c).length_squared();
-        }
-        recentre_matrix(c, (r2 / n).sqrt().clamp(10.0, 1000.0))
+        let (c, radius) = centre_and_radius(source, unmoved, rot, trans);
+        recentre_matrix(c, radius)
     });
     // The geometric Hessian of the last iteration (pre-damping) and the weighted colour
     // Hessian, for the weak_ratio / spin_dir_info_share diagnostics.
@@ -469,6 +460,8 @@ fn align_impl(
     // Score with the finest gate.
     let gate = gates_mm.last().copied().unwrap_or(1.0);
     let (mut inliers, mut sq) = (0usize, 0.0f64);
+    // Unmoved points the pose does not explain: not part of what it places.
+    let mut background = 0usize;
     let (mut comparable, mut misfit) = (0usize, 0.0f64);
     for (si, &(p, n_src)) in source.iter().enumerate() {
         let pw = rot * p.as_dvec3() + trans;
@@ -477,6 +470,8 @@ fn align_impl(
             let r = target.normals[i].as_dvec3().dot(pw - Vec3::from_array(target.points[i]).as_dvec3());
             sq += r * r;
             inliers += 1;
+        } else if unmoved.is_some_and(|u| u[si]) {
+            background += 1;
         }
         if colour.is_some() && unmoved.is_none_or(|u| !u[si]) && d_sq <= MISFIT_REACH_MM * MISFIT_REACH_MM && (rot * n_src.as_dvec3()).dot(target.normals[i].as_dvec3()) >= 0.5 {
             let r = target.normals[i].as_dvec3().dot(pw - Vec3::from_array(target.points[i]).as_dvec3());
@@ -489,7 +484,7 @@ fn align_impl(
         pose,
         inliers,
         rmse_mm: if inliers > 0 { (sq / inliers as f64).sqrt() as f32 } else { f32::INFINITY },
-        inlier_ratio: inliers as f32 / source.len() as f32,
+        inlier_ratio: inliers as f32 / (source.len() - background).max(1) as f32,
     };
     let mut diag = JointDiag::default();
     let (mut surface_info, mut colour_info) = ([[0.0; 6]; 6], [[0.0; 6]; 6]);
@@ -503,15 +498,7 @@ fn align_impl(
             // The twist (w, v) acts on world-frame points, so the re-centring uses the
             // world-frame source centroid at the final pose (the same parametrisation the
             // joint solve uses).
-            let n = source.len() as f64;
-            let centroid = source.iter().map(|(p, _)| rot * p.as_dvec3() + trans).sum::<DVec3>() / n;
-            let rms_radius = (source
-                .iter()
-                .map(|(p, _)| (rot * p.as_dvec3() + trans - centroid).length_squared())
-                .sum::<f64>()
-                / n)
-                .sqrt()
-                .clamp(10.0, 1000.0);
+            let (centroid, rms_radius) = centre_and_radius(source, unmoved, rot, trans);
             // M = [[I/L, 0], [skew(c)/L, I]]; H_y = M^T H M re-centres the twist on the source
             // centroid and scales rotation by the RMS radius L.
             let m = recentre_matrix(centroid, rms_radius);
@@ -547,13 +534,21 @@ fn align_impl(
     JointResult { geometry, diag, misfit_mm2, comparable, surface_info, colour_info }
 }
 
+/// Centre (world) and RMS radius (mm, clamped) of the frame placed at `rot`, `trans`; without the
+/// `unmoved` points, whose spread is the background's and not the object's.
+fn centre_and_radius(source: &[(Vec3, Vec3)], unmoved: Option<&[bool]>, rot: DQuat, trans: DVec3) -> (DVec3, f64) {
+    let points = || source.iter().enumerate().filter(|(i, _)| unmoved.is_none_or(|u| !u[*i])).map(|(_, (p, _))| rot * p.as_dvec3() + trans);
+    let n = points().count().max(1) as f64;
+    let centre = points().sum::<DVec3>() / n;
+    let radius = (points().map(|p| (p - centre).length_squared()).sum::<f64>() / n).sqrt().clamp(10.0, 1000.0);
+    (centre, radius)
+}
+
 /// `pose` moved by `y`, a small motion of the source about its own centre in the units of
 /// [`JointResult::surface_info`]: rotation (times the source's RMS radius) and translation, mm.
-pub(crate) fn moved_about_centre(pose: &Transform, source: &[(Vec3, Vec3)], y: &[f64; 6]) -> Transform {
+pub(crate) fn moved_about_centre(pose: &Transform, source: &[(Vec3, Vec3)], unmoved: Option<&[bool]>, y: &[f64; 6]) -> Transform {
     let (rot, trans) = (pose.rotation.as_dquat(), pose.translation.as_dvec3());
-    let n = source.len().max(1) as f64;
-    let centre = source.iter().map(|(p, _)| rot * p.as_dvec3() + trans).sum::<DVec3>() / n;
-    let radius = (source.iter().map(|(p, _)| (rot * p.as_dvec3() + trans - centre).length_squared()).sum::<f64>() / n).sqrt().clamp(10.0, 1000.0);
+    let (centre, radius) = centre_and_radius(source, unmoved, rot, trans);
     let turn = DQuat::from_scaled_axis(DVec3::new(y[0], y[1], y[2]) / radius);
     let rotation = (turn * rot).normalize();
     let translation = centre + turn * (trans - centre) + DVec3::new(y[3], y[4], y[5]);
@@ -828,7 +823,7 @@ mod joint_tests {
     }
 
     fn constraints(camera: ColorCamera, obs: Vec<ColourObservation>, proposal: Option<Transform>, support: usize, rms_px: f32) -> ColourConstraints {
-        ColourConstraints { obs, camera, proposal, proposal_support: support, proposal_rms_px: rms_px, pass_median_support: support as f32 }
+        ColourConstraints { obs, camera, proposal, moving: None, proposal_support: support, proposal_rms_px: rms_px }
     }
 
     fn terms<'a>(c: &'a ColourConstraints, lambda: f64, huber_px: f64) -> ColourTerms<'a> {

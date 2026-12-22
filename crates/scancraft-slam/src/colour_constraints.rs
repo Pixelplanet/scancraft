@@ -48,14 +48,15 @@ pub struct ColourConstraints {
     /// pose (fewer than `min_inliers` RANSAC inliers) but still matched enough features — those
     /// matches still reach the joint fit (stage S4, brief item 1).
     pub proposal: Option<Transform>,
+    /// When the proposal rests mostly on matches that did not move in the image: the pose the
+    /// moved ones agree on. A still desk can have more matches than the turning object in front of
+    /// it, and then the proposal is the desk's.
+    pub moving: Option<Transform>,
     /// RANSAC inliers of the proposal (0 without one).
     pub proposal_support: usize,
     /// Reprojection RMS of the proposal in pixels; 2.0 (the middle of the sigma clamp range)
     /// without a proposal, where no RMS exists.
     pub proposal_rms_px: f32,
-    /// Running median of `proposal_support` over the last 50 handed-over frames of the pass
-    /// (kept by the pipeline), so "weak" is relative to what this pass usually gives.
-    pub pass_median_support: f32,
 }
 
 impl ColourConstraints {
@@ -63,7 +64,7 @@ impl ColourConstraints {
     pub fn none() -> Self {
         let k = scancraft_core::PinholeIntrinsics { fx: 1.0, fy: 1.0, cx: 0.0, cy: 0.0 };
         let camera = ColorCamera { width: 1, height: 1, intrinsics: k, distortion: [0.0; 5], rotation: glam::Mat3::IDENTITY, translation: Vec3::ZERO };
-        Self { obs: Vec::new(), camera, proposal: None, proposal_support: 0, proposal_rms_px: 2.0, pass_median_support: 0.0 }
+        Self { obs: Vec::new(), camera, proposal: None, moving: None, proposal_support: 0, proposal_rms_px: 2.0 }
     }
 
     /// The reprojection residual of one observation under `pose` (world <- sensor), in pixels of
@@ -99,14 +100,5 @@ impl ColourConstraints {
     pub fn cost(&self, pose: &Transform, gate_px: f32) -> f64 {
         let cap = gate_px * gate_px;
         self.obs.iter().map(|o| self.residual_px(pose, o).map_or(cap, |r| r.length_squared().min(cap)) as f64).sum()
-    }
-
-    /// Whether the proposal is strong relative to this pass: at least 60 % of the pass median
-    /// (and at least 20) inliers, and an RMS of at most 2.5 px. A fixed 25 inliers is met by
-    /// almost every live frame, so the comparison is relative. Without a proposal, false.
-    pub fn confident(&self) -> bool {
-        self.proposal.is_some()
-            && self.proposal_support as f32 >= (0.6 * self.pass_median_support).max(20.0)
-            && self.proposal_rms_px <= 2.5
     }
 }
