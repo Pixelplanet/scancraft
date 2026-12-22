@@ -76,12 +76,17 @@ fn verdict_colour(v: scancraft_align::Verdict, t: &Tokens) -> egui::Color32 {
 
 /// The tooltip of a selected pass's "Ambiguous" line: what it means and how to decide it.
 fn doubt_tip(d: crate::project::PlacementDoubt, own_wall: bool) -> String {
+    if d.by_hand && !d.alternative {
+        return "The pass is where you put it, and no fit confirms it: Fit from here was off, the fit left your placement, no surface near there holds the pass, or the other pass contradicts it. \
+                Check it in the view before Merge. Flip, Move / Turn or Point Pairs with a fit that holds, or an Align Pass result that is not ambiguous, clears this warning; Refine All keeps it."
+            .to_string();
+    }
     let what = if d.alternative {
         "An alternative to the best placement was accepted for this pass (or for a pass it was placed through): a guess, however well it fits."
     } else if d.weak_wall && !own_wall {
         "This pass hangs on a pass that was placed as the other side of a thin wall on weak evidence: where it is rests on that placement, a guess however well this pass itself fits."
     } else if d.weak_wall {
-        "The pass was placed as the other side of a thin wall it shares no surface with, but on weak evidence: few of the wall thicknesses tried found this placement, or little of the passes lies on either side of the wall, or the fit is not Good."
+        "The pass was placed as the other side of a thin wall it shares no surface with, but on weak evidence: few of the wall thicknesses tried found this placement, or little of the passes lies on either side of the wall, or the scans fit another thickness than the one you gave, or the fit is not Good."
     } else {
         "The part looks the same from more than one side (a plate, a box, a repeated pattern): another placement fits almost as well, so this one is a guess."
     };
@@ -362,7 +367,7 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     ui.separator();
                     let align_why = app
                         .align_blocked(Some(p.id))
-                        .or(app.align_preview.is_some().then_some("Accept or reject the proposed alignment first"))
+                        .or(if app.poses_preview.is_some() && !app.hand_open() { None } else { app.proposal_blocks() })
                         .unwrap_or("");
                     let align_ok = align_why.is_empty();
                     if kit::menu_item(ui, "Align Pass", Button::Normal, align_ok, align_why) {
@@ -370,6 +375,13 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     }
                     if kit::menu_item(ui, "Point Pairs…", Button::Normal, align_ok, align_why) {
                         actions.push(BrowserAction::AlignPairs(p.id));
+                    }
+                    // Placing by hand starts from an open proposal for this pass, so it is not blocked by it.
+                    let hand_why = app.hand_blocked(Some(p.id)).unwrap_or("");
+                    for (label, tool) in [("Flip…", Tool::Flip(p.id)), ("Move / Turn…", Tool::MoveTurn(p.id)), ("Two Sides…", Tool::TwoSides(p.id))] {
+                        if kit::menu_item(ui, label, Button::Normal, hand_why.is_empty(), hand_why) {
+                            actions.push(BrowserAction::PlaceByHand(tool));
+                        }
                     }
                     let aligned = matches!(p.meta.alignment, AlignState::Aligned { .. });
                     let ref_why = if !aligned { "Only an aligned pass can define the project frame" } else { app.edit_blocked().unwrap_or("") };
@@ -527,6 +539,10 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     app.selection = Some(Node::Pass(id));
                     app.open_tool(Tool::PointPairs(id));
                 }
+                BrowserAction::PlaceByHand(tool) => {
+                    app.selection = tool.hand_pass().map(Node::Pass);
+                    app.open_tool(tool);
+                }
                 BrowserAction::Reference(id) => app.set_reference(id),
                 BrowserAction::ResetAlign(id) => app.reset_alignment(id),
                 BrowserAction::Include(id, on) => app.set_included(id, on),
@@ -651,6 +667,7 @@ enum BrowserAction {
     DiscardFrom(u32, u64),
     AlignAuto(u32),
     AlignPairs(u32),
+    PlaceByHand(Tool),
     Reference(u32),
     ResetAlign(u32),
     Include(u32, bool),
@@ -673,6 +690,7 @@ fn empty_row_at(ui: &mut egui::Ui, depth: usize, text: &str) {
 /// selection's facts.
 pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> Rect {
     // Save Project is a centred modal (save_project_modal), not a card on the right.
+    app.sync_hand();
     if app.tool == Some(Tool::SaveProject) {
         return Rect::NOTHING;
     }
@@ -743,7 +761,7 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
                     let scale_why = if matches!(tool, Tool::Scale(_)) { app.scale_apply_blocked() } else { None };
                     let no_ai_object = tool == Tool::AiSegment && app.ai_picking.as_ref().is_none_or(|a| a.kept_count() == 0);
                     let plane_why = if tool == Tool::PlaneCut { app.plane_apply_blocked() } else { None };
-                    let proposal_why = app.proposal_apply_blocked(tool);
+                    let proposal_why = app.proposal_apply_blocked(tool).or(app.hand_apply_blocked());
                     let label = match tool {
                         Tool::ConnectIp => "Connect",
                         Tool::Export(_) => "Export",
@@ -1087,6 +1105,14 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
         }
         Tool::Export(_) => export_form(app, ui),
         Tool::PointPairs(id) => pairs_form(app, ui, id),
+        // While the fit runs the card shows what it was started with and cannot be changed.
+        Tool::Flip(_) | Tool::MoveTurn(_) | Tool::TwoSides(_) => {
+            ui.add_enabled_ui(app.busy.is_none(), |ui| match tool {
+                Tool::Flip(_) => flip_form(app, ui),
+                Tool::MoveTurn(_) => move_turn_form(app, ui),
+                _ => two_sides_form(app, ui),
+            });
+        }
         Tool::Datums => crate::ui_orient::datums_form(app, ui),
         Tool::Scale(id) => crate::ui_orient::scale_form(app, ui, id),
         Tool::IsolateObject => isolate_form(app, ui),
@@ -2017,6 +2043,141 @@ pub(crate) fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     }
 }
 
+/// The checkbox Flip and Move / Turn share.
+fn fit_checkbox(ui: &mut egui::Ui, fit: &mut bool) {
+    kit::checkbox(ui, "Fit from here", fit).on_hover_text("On: Apply fits the surfaces from where the pass is now, and keeps your placement when the fit leaves it. Off: the pass goes exactly where it is shown, and is never shown as Good. \
+         A part that looks the same from several sides, or repeats, can also fit a quarter turn or one feature off: check the result in the view.");
+}
+
+/// Which pass a hand tool moves, and where it started from.
+fn hand_head(ui: &mut egui::Ui, name: &str, from: crate::app::HandStart) {
+    let t = Tokens::get();
+    kit::row(ui, "Pass", |ui| kit::value_text(ui, name, false).on_hover_text(name));
+    match from {
+        crate::app::HandStart::Own => {}
+        crate::app::HandStart::Proposal => kit::status_line(ui, "Starts from the proposed placement", t.text_dim),
+        crate::app::HandStart::Centred => kit::status_line(ui, "Not aligned yet: starts in the middle of the model", t.warning),
+    }
+}
+
+/// The job that measures the pass when a card opens has failed (the status line says why).
+const NOT_MEASURED: &str = "The pass could not be measured. Cancel, then open the tool again.";
+
+/// Flip: half a turn about one of the pass's own axes.
+fn flip_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
+    let measuring = app.busy.is_some();
+    let Some(name) = app.hand.as_ref().map(|h| app.pass_name(h.pass)) else { return };
+    let Some(h) = app.hand.as_mut() else { return };
+    let t = Tokens::get();
+    hand_head(ui, &name, h.from);
+    let Some(axes) = h.axes else {
+        kit::note(ui, if measuring { "Working out the pass's axes…" } else { NOT_MEASURED });
+        return;
+    };
+    ui.add_space(t.space_4);
+    for (i, name) in ["Long axis", "Middle axis", "Short axis"].into_iter().enumerate() {
+        let label = format!("{name} · {:.0} mm", axes.size_mm[i]);
+        let kind = if h.flip_axis == i { Button::Primary } else { Button::Normal };
+        if kit::wide_button(ui, &label, kind, true).on_hover_text("Turn the pass half way round about this axis of its own box").clicked() {
+            h.flip_axis = i;
+        }
+    }
+    ui.add_space(t.space_4);
+    fit_checkbox(ui, &mut h.fit);
+    ui.add_space(t.space_4);
+    kit::note(ui, "The pass is shown turned over: pick the axis that looks right, then Apply. If things from the table are still in the pass, clean it first.");
+}
+
+/// Move / Turn: along and about the project axes, by numbers or arrow keys.
+fn move_turn_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
+    let measuring = app.busy.is_some();
+    let Some(name) = app.hand.as_ref().map(|h| app.pass_name(h.pass)) else { return };
+    let axes = crate::app::place_ops::arrow_axes(&app.camera.view_matrix());
+    let Some(h) = app.hand.as_mut() else { return };
+    let t = Tokens::get();
+    hand_head(ui, &name, h.from);
+    if h.axes.is_none() {
+        kit::note(ui, if measuring { "Measuring the pass…" } else { NOT_MEASURED });
+        return;
+    }
+    const NAMES: [&str; 3] = ["X", "Y", "Z"];
+    kit::section_heading(ui, "Move");
+    for (name, v) in NAMES.iter().zip(&mut h.move_mm) {
+        kit::row(ui, name, |ui| ui.add(egui::DragValue::new(v).speed(0.1).range(-5000.0..=5000.0).max_decimals(2).suffix(" mm")));
+    }
+    kit::section_heading(ui, "Turn");
+    for (name, v) in NAMES.iter().zip(&mut h.turn_deg) {
+        kit::row(ui, name, |ui| ui.add(egui::DragValue::new(v).speed(0.2).range(-360.0..=360.0).max_decimals(2).suffix(" °")));
+    }
+    let mut keys = usize::from(h.keys_turn);
+    let sign = |s: f32| if s < 0.0 { "-" } else { "+" };
+    let tip = format!(
+        "Arrow keys: 1 mm or 1° a press, with Shift 10. In this view Right is {}{}, Up is {}{} and Page Up (towards you) is {}{}.",
+        sign(axes[0].1),
+        NAMES[axes[0].0],
+        sign(axes[1].1),
+        NAMES[axes[1].0],
+        sign(axes[2].1),
+        NAMES[axes[2].0]
+    );
+    ui.scope(|ui| {
+        kit::row(ui, "Arrow keys", |ui| {
+            if kit::segmented(ui, &mut keys, &["Move", "Turn"], &[], &[]) {
+                h.keys_turn = keys == 1;
+            }
+        })
+    })
+    .response
+    .on_hover_text(tip);
+    let changed = h.move_mm != [0.0; 3] || h.turn_deg != [0.0; 3];
+    if kit::wide_button(ui, "Reset Numbers", Button::Normal, changed).on_hover_text(if changed { "Back to where the pass was when the tool opened" } else { "Nothing was changed yet" }).clicked() {
+        h.move_mm = [0.0; 3];
+        h.turn_deg = [0.0; 3];
+    }
+    ui.add_space(t.space_4);
+    fit_checkbox(ui, &mut h.fit);
+    ui.add_space(t.space_4);
+    kit::note(ui, "Turns are about the middle of the pass, along the project's axes: X first, then Y, then Z.");
+}
+
+/// Two Sides: the pass on the other face of a wall.
+fn two_sides_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
+    let Some(pass) = app.hand.as_ref().map(|h| h.pass) else { return };
+    let name = app.pass_name(pass);
+    let others: Vec<(u32, String)> = app.passes.iter().filter(|p| p.id != pass && p.meta.alignment.is_placed()).map(|p| (p.id, p.name.clone())).collect();
+    let Some(h) = app.hand.as_mut() else { return };
+    let t = Tokens::get();
+    hand_head(ui, &name, h.from);
+    let options: Vec<&str> = others.iter().map(|(_, n)| n.as_str()).collect();
+    let mut chosen = others.iter().position(|(id, _)| Some(*id) == h.onto).unwrap_or(0);
+    kit::row(ui, "Other side", |ui| {
+        if kit::dropdown(ui, "two_sides_onto", &mut chosen, &options, &[]) {
+            h.onto = others.get(chosen).map(|(id, _)| *id);
+        }
+    });
+    let mut range = usize::from(h.wall_range);
+    kit::row(ui, "Thickness", |ui| {
+        if kit::segmented(ui, &mut range, &["About", "From - to"], &[], &[]) {
+            h.wall_range = range == 1;
+        }
+    });
+    let field = |ui: &mut egui::Ui, label: &str, v: &mut f32| {
+        kit::row(ui, label, |ui| ui.add(egui::DragValue::new(v).speed(0.05).range(scancraft_align::quality::WALL_MIN_MM..=scancraft_align::quality::WALL_MAX_MM).max_decimals(2).suffix(" mm")));
+    };
+    if h.wall_range {
+        field(ui, "From", &mut h.wall_from_mm);
+        field(ui, "To", &mut h.wall_to_mm);
+    } else {
+        field(ui, "Wall", &mut h.wall_mm);
+    }
+    ui.add_space(t.space_4);
+    kit::note_with_tip(
+        ui,
+        "For two passes that saw the two faces of one wall and share no surface.",
+        "Apply searches for the placement that puts them back to back at this distance. About allows 0.8 mm more or less; the result says when the scans fit another thickness better.",
+    );
+}
+
 fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     if app.orient_preview.is_some() {
@@ -2032,15 +2193,20 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         let name = app.passes.iter().find(|p| p.id == preview.pass).map(|p| p.name.clone()).unwrap_or_default();
         let q = preview.alignment.quality;
         let check = preview.check;
-        let verdict = alignment::placement_verdict(&q, check.as_ref(), preview.shown);
+        let verdict = preview.verdict();
+        let hand = preview.hand;
         let method = preview.method.label();
         kit::section_heading(ui, "Proposed alignment");
         kit::row(ui, "Pass", |ui| kit::value_text(ui, &name, false));
         kit::row(ui, "Method", |ui| kit::value_text(ui, method, false));
         quality_rows(ui, &q, verdict);
         if let Some(c) = check {
-            let both = both_ways_text(&c);
-            kit::row(ui, "Both ways", |ui| kit::value_text(ui, &both, !c.consistent));
+            // No search ran for a placement by hand: there is no other direction and there are no
+            // runs to report.
+            if hand.is_none() {
+                let both = both_ways_text(&c);
+                kit::row(ui, "Both ways", |ui| kit::value_text(ui, &both, !c.consistent));
+            }
             let symmetry = (preview.placements.len() > 1).then(|| preview.placements[preview.shown.min(preview.placements.len() - 1)].symmetry).flatten();
             if let Some(w) = c.through_wall {
                 // The feature runs found nothing to agree with: the wall search did.
@@ -2053,6 +2219,13 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     c.runs,
                     alignment::placement_how(symmetry, None)
                 ));
+            } else if let Some(h) = hand {
+                let how = match h {
+                    _ if preview.shown > 0 => "Another place that fits",
+                    crate::app::HandResult::Fitted { .. } => "Fitted from where you put it",
+                    _ => "Where you put it",
+                };
+                kit::row(ui, "Placed", |ui| kit::value_text(ui, how, false));
             } else {
                 kit::row(ui, "Runs", |ui| kit::value_text(ui, &format!("{} of {} agree", c.agreeing, c.runs), true));
             }
@@ -2061,6 +2234,9 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             }
             if let Some(w) = c.through_wall {
                 ui.scope(|ui| kit::status_line(ui, &through_wall_line(&w), t.text)).response.on_hover_text(through_wall_tip(&w));
+            }
+            if let Some(crate::app::HandResult::Wall { misfit: Some(m), .. }) = hand.filter(|_| preview.shown == 0) {
+                kit::status_line(ui, &format!("A guess: {}", m.text()), t.warning);
             }
             if let Some(a) = c.ambiguity {
                 // The headline says what is wrong; the tooltip what to do about it.
@@ -2071,7 +2247,12 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                      Markers or a table cue (a pass scanned on the same table) decide it; Point Pairs places the pass by hand.",
                     a.agreement.rotation_deg, a.agreement.offset_mm
                 );
-                ui.scope(|ui| kit::status_line(ui, &format!("Ambiguous · another placement fits almost as well ({:.0} %)", a.ratio * 100.0), t.warning)).response.on_hover_text(tip);
+                ui.scope(|ui| kit::status_line(ui, &format!("Ambiguous · another placement {}", crate::project::rival_words(Some(a.ratio))), t.warning)).response.on_hover_text(tip);
+            }
+            if hand.is_some() && verdict != scancraft_align::Verdict::Good {
+                if let Some(d) = crate::app::project_ops::preview_doubt(preview).filter(|d| d.by_hand || d.weak_wall || (c.ambiguity.is_none() && preview.shown == 0)) {
+                    ui.scope(|ui| kit::status_line(ui, &d.headline_for(true), t.warning)).response.on_hover_text(doubt_tip(d, true));
+                }
             }
             if !c.object_only {
                 kit::note(ui, "Aligned with the whole scene (table included).");
@@ -2081,9 +2262,10 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         if preview.placements.len() > 1 {
             let shown = &preview.placements[preview.shown.min(preview.placements.len() - 1)];
             let n = preview.placements.len();
-            let which = if preview.shown == 0 { format!("{} of {n} · best", preview.shown + 1) } else { format!("{} of {n} · {:.0} %", preview.shown + 1, shown.score_ratio * 100.0) };
-            kit::row(ui, "Placement", |ui| kit::value_text(ui, &which, false)).on_hover_text(format!("{}: {}. The percentage is its score over the best placement's; an alternative is never shown as Good.", if preview.shown == 0 { "Best placement" } else { "Alternative placement" }, alignment::placement_how(shown.symmetry, shown.check.through_wall.as_ref())));
-            step = kit::wide_button(ui, "Next Placement", Button::Normal, true).on_hover_text("Show the next placement the search found; after the last the best one is shown again. Accept takes the one shown.").clicked();
+            let first = preview.first_placement();
+            let which = if preview.shown == 0 { format!("{} of {n} · {first}", preview.shown + 1) } else { format!("{} of {n} · {}", preview.shown + 1, crate::project::share_words(shown.score_ratio)) };
+            kit::row(ui, "Placement", |ui| kit::value_text(ui, &which, false)).on_hover_text(format!("{}: {}. The percentage is its score over the first placement's; an alternative is never shown as Good.", if preview.shown > 0 { "Alternative placement" } else if first == "best" { "Best placement" } else { "The fit nearest to where you put the pass" }, alignment::placement_how(shown.symmetry, shown.check.through_wall.as_ref())));
+            step = kit::wide_button(ui, "Next Placement", Button::Normal, true).on_hover_text("Show the next placement the search found; after the last the first one is shown again. Accept takes the one shown.").clicked();
         }
         ui.add_space(t.space_4);
         match verdict {
@@ -2094,7 +2276,11 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 kit::note_with_tip(
                     ui,
                     "Check the fit in the view before accepting.",
-                    "The overlap is small, the surfaces do not agree everywhere, or aligning the other way round gives another result.",
+                    if hand.is_some() {
+                        "The overlap is small, the surfaces do not agree everywhere, or no fit confirms the placement."
+                    } else {
+                        "The overlap is small, the surfaces do not agree everywhere, or aligning the other way round gives another result."
+                    },
                 );
             }
             scancraft_align::Verdict::Poor => {
@@ -2207,7 +2393,13 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 let own = p.meta.alignment.wall().is_some();
                 ui.scope(|ui| kit::status_line(ui, &d.headline_for(own), t.warning)).response.on_hover_text(doubt_tip(d, own));
             }
-            if let Some(c) = p.meta.alignment.check() {
+            // A placement by hand had no search, so no other direction to compare with.
+            let by_hand = matches!(p.meta.alignment, AlignState::Aligned { method: crate::project::AlignMethod::ByHand, .. });
+            if let Some(c) = p.meta.alignment.check().filter(|_| by_hand).filter(|c| c.reverse.contradicted()) {
+                debug_assert_eq!(c.runs, 0);
+                kit::status_line(ui, "Seen from the other pass this placement contradicts what was measured.", t.error);
+            }
+            if let Some(c) = p.meta.alignment.check().filter(|_| !by_hand) {
                 // Kept with the accepted pose (Align Pass): the check the card showed before Accept.
                 let text = both_ways_text(&c);
                 kit::row(ui, "Both ways", |ui| kit::value_text(ui, &text, !c.consistent)).on_hover_text(

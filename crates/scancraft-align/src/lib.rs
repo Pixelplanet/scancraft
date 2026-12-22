@@ -12,6 +12,8 @@
 //!   reference, missing pairs composed through it, cycles checked;
 //! - [`pairs::align_point_pairs`]: from >= 3 user-picked correspondences (Horn's closed
 //!   form, then ICP);
+//! - [`manual`]: from where the user puts a pass (flipped, moved by numbers) or from the user's
+//!   word that two passes are the two sides of a wall;
 //! - [`horn`]: the closed-form fit itself, with the pick spread (collinear warnings);
 //! - [`fit::Surface`]: plane and cylinder fits grown from a clicked point (datum picking);
 //! - [`datum::datum_frame`]: a `new <- old` frame from picked datums (3-2-1 alignment);
@@ -43,6 +45,7 @@ pub mod fit;
 pub mod global;
 pub mod graph;
 pub mod horn;
+pub mod manual;
 pub mod markers;
 pub mod merge;
 pub mod orient;
@@ -63,6 +66,7 @@ pub use datum::{datum_frame, AxisDatum, DatumError, DatumFrame, Datums, PlaneDat
 pub use fit::{Fit, FitConfig, Primitive, Surface};
 pub use global::{align_global, align_ordinary, align_robust, align_walls, Ambiguity, Candidate, Consistency, GlobalConfig, RobustAlignment, RobustConfig, WallSearch};
 pub use graph::{align_all, ComposedEdge, CycleCheck, EdgeState, GraphConfig, GraphEdge, GraphResult, PathAmbiguity, Rejection};
+pub use manual::{align_two_sides, fit_from, half_turn, left_placement, measure_placement, model_axes, nudge, pass_axes, HandFit, HandFitConfig, HandLimits, HandOutcome, LeftBecause, PassAxes, TwoSides, TwoSidesConfig, TwoSidesError, WallThickness};
 pub use markers::{align_markers, Marker, MarkerAlignment, MarkerPlacement};
 pub use merge::{merge, MergeConfig, MergeInput, MergeResult};
 pub use horn::{fit_pairs, PairFit, PairSpread};

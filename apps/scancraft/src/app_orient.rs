@@ -205,8 +205,8 @@ impl ScanCraftApp {
         if self.capture != Capture::Idle {
             return Some("Stop the capture first");
         }
-        if self.align_preview.is_some() || self.poses_preview.is_some() {
-            return Some("Accept or reject the proposed alignment first");
+        if let Some(why) = self.proposal_blocks() {
+            return Some(why);
         }
         if !self.has_orient_input() {
             return Some("No points to orient: scan or import first");
@@ -277,7 +277,7 @@ impl ScanCraftApp {
         if self.ai_picking.take().is_some() && self.tool == Some(Tool::AiSegment) {
             self.tool = None;
         }
-        if matches!(self.tool, Some(Tool::PointPairs(_) | Tool::Datums | Tool::Scale(_))) {
+        if matches!(self.tool, Some(Tool::PointPairs(_) | Tool::Flip(_) | Tool::MoveTurn(_) | Tool::TwoSides(_) | Tool::Datums | Tool::Scale(_))) {
             self.tool = None;
         }
         self.framed_radius = 0.0;

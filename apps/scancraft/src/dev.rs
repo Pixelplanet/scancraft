@@ -9,7 +9,7 @@
 //!   last the best again), `alt:<n>` (placement n: 0 = the best, 1.. the alternatives; no-op when
 //!   the proposal offers none; wraps round), `allswitch:<pass id>` (the other placement of a pass in
 //!   the open Align All proposal, its rival or the best again; no-op without a rival), `accept` (the open proposal, with the placement shown: one pass,
-//!   Align All, Refine All or Auto Orient), `pairs`, `refine`, `isolate`, `keep`, `merge`, `save:<dir>`,
+//!   Align All, Refine All or Auto Orient), `reject` (the open proposal, whichever kind), `pairs`, `refine`, `isolate`, `keep`, `merge`, `save:<dir>`,
 //!   `import:<scan file>`, `autoorient`, `rejectorient`, `datumkind:<plane|axis|point>`,
 //!   `datumonto:<plane|axis>:<xy|yz|zx|x|y|z>`, `datumflip:<plane|axis>` (toggles),
 //!   `datumtol:<mm>` (the datum fit tolerance),
@@ -17,8 +17,11 @@
 //!   `addproject:<dir>`, `metres` (the toast's metres-to-mm conversion),
 //!   `wholescene:<on|off>`, `fit`, `wait:<frames>`, `tool:<name>` (connectip, planecut (or
 //!   plane), outliers, strays, crop, downsample, isolate, reconstruct, smooth, decimate, fillholes,
-//!   makesolid, save, export, pairs, datums, scale), `closetool`, `toolapply` (the open tool's
+//!   makesolid, save, export, pairs, flip, moveturn, twosides, datums, scale), `closetool`, `toolapply` (the open tool's
 //!   primary action),
+//!   Placing by hand: `flipaxis:<long|middle|short>`, `handfit:<on|off>` (Fit from here),
+//!   `moveby:<x>,<y>,<z>` (mm) and `turnby:<x>,<y>,<z>` (degrees; both set the Move / Turn fields),
+//!   `wallonto:<pass id>`, `wallmm:<mm>`, `wallrange:<from>,<to>` (Two Sides);
 //!   Plane Cut: `planefind` (Find Table), `planeoffset:<mm>`, `planetilt:<x deg>,<y deg>`,
 //!   `planeflip`, `planemargin:<mm>`, `planeisolate:<on|off>`, `planepick:<x>,<y>,<z>` (a
 //!   project-frame point, snaps the plane to the surface there), `chooseobject` (the toast's
@@ -197,6 +200,7 @@ impl Script {
                         || last.starts_with("rclick:")
                         || last.starts_with("hover:")
                         || last.starts_with("planetilt:")
+                        || last.starts_with("wallrange:")
                         || last.starts_with("liveclick:")
                         || last.starts_with("liveexclude:"))
                         && !last.contains(',') =>
@@ -212,7 +216,7 @@ impl Script {
                     last.push(',');
                     last.push_str(&part);
                 }
-                Some(last) if (last.starts_with("planepick:") || last.starts_with("cropface:")) && last.matches(',').count() < 2 => {
+                Some(last) if (last.starts_with("planepick:") || last.starts_with("cropface:") || last.starts_with("moveby:") || last.starts_with("turnby:")) && last.matches(',').count() < 2 => {
                     last.push(',');
                     last.push_str(&part);
                 }
@@ -220,6 +224,12 @@ impl Script {
             }
         }
         Script { steps: list.into(), cooldown: 60, waiting_for_shot: None, pending_input: VecDeque::new(), tracking_override: None, turntable_override: None }
+    }
+
+    /// Runs the next step on the next tick (tests).
+    #[cfg(test)]
+    pub(crate) fn skip_cooldown(&mut self) {
+        self.cooldown = 0;
     }
 
     pub fn active(&self) -> bool {
@@ -354,6 +364,9 @@ impl Script {
                     "save" => Some(Tool::SaveProject),
                     "export" => Some(Tool::Export(app.settings.export_format)),
                     "pairs" => app.align_target().map(Tool::PointPairs),
+                    "flip" => app.hand_target().map(Tool::Flip),
+                    "moveturn" => app.hand_target().map(Tool::MoveTurn),
+                    "twosides" => app.hand_target().map(Tool::TwoSides),
                     "datums" => Some(Tool::Datums),
                     "scale" => app.scale_target().map(Tool::Scale),
                     _ => None,
@@ -433,6 +446,35 @@ impl Script {
                     app.accept_orient();
                 } else {
                     app.accept_preview();
+                }
+            }
+            "reject" => {
+                if app.poses_preview.is_some() {
+                    app.reject_poses();
+                } else if app.orient_preview.is_some() {
+                    app.reject_orient();
+                } else {
+                    app.discard_preview();
+                }
+            }
+            "flipaxis" | "handfit" | "moveby" | "turnby" | "wallonto" | "wallmm" | "wallrange" => {
+                let v: Vec<f32> = arg.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+                match app.hand.as_mut() {
+                    None => eprintln!("auto: {cmd} needs Flip, Move / Turn or Two Sides open"),
+                    Some(h) => match (cmd, &v[..]) {
+                        ("flipaxis", _) => {
+                            if let Some(i) = ["long", "middle", "short"].iter().position(|n| *n == arg) {
+                                h.flip_axis = i;
+                            }
+                        }
+                        ("handfit", _) => h.fit = arg != "off",
+                        ("moveby", [x, y, z]) => h.move_mm = [*x, *y, *z],
+                        ("turnby", [x, y, z]) => h.turn_deg = [*x, *y, *z],
+                        ("wallonto", _) => h.onto = arg.parse().ok(),
+                        ("wallmm", [t]) => (h.wall_mm, h.wall_range) = (*t, false),
+                        ("wallrange", [a, b]) => (h.wall_from_mm, h.wall_to_mm, h.wall_range) = (*a, *b, true),
+                        _ => eprintln!("auto: {cmd}: cannot read {arg}"),
+                    },
                 }
             }
             "autoorient" => app.auto_orient(),
@@ -930,9 +972,9 @@ mod tests {
 
     #[test]
     fn steps_with_comma_arguments_stay_whole() {
-        let s = Script::new("size:1600,1000,cropface:z,max,3,sor:12,3,cropbox:-1,-2,-3,4,5,6,planepick:1,2,3,drag:1,2,3,4,wait:5");
+        let s = Script::new("size:1600,1000,cropface:z,max,3,sor:12,3,cropbox:-1,-2,-3,4,5,6,planepick:1,2,3,drag:1,2,3,4,moveby:1,-2,3.5,turnby:0,10,-5,wallrange:2,4,wallmm:3,wait:5");
         let steps: Vec<&str> = s.steps.iter().map(String::as_str).collect();
-        assert_eq!(steps, ["size:1600,1000", "cropface:z,max,3", "sor:12,3", "cropbox:-1,-2,-3,4,5,6", "planepick:1,2,3", "drag:1,2,3,4", "wait:5"]);
+        assert_eq!(steps, ["size:1600,1000", "cropface:z,max,3", "sor:12,3", "cropbox:-1,-2,-3,4,5,6", "planepick:1,2,3", "drag:1,2,3,4", "moveby:1,-2,3.5", "turnby:0,10,-5", "wallrange:2,4", "wallmm:3", "wait:5"]);
     }
 
     #[test]

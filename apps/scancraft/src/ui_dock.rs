@@ -206,6 +206,11 @@ fn scan_live(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 
 fn align(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
+    if app.hand_open() {
+        line(ui, "Apply or cancel the open tool first", t.text, true);
+        reason(ui, "The pass is shown where the card on the right puts it. Apply makes it a proposal to accept or reject.", t.text_dim);
+        return;
+    }
     if app.align_preview.is_some() || app.poses_preview.is_some() || app.orient_preview.is_some() {
         line(ui, "A proposal is waiting for your decision", t.text, true);
         reason(ui, "Check it in the view and in the card on the right, then Accept or Reject. Nothing else changes until then.", t.text_dim);
