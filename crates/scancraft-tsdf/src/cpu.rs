@@ -297,3 +297,44 @@ impl<'a> Frame<'a> {
         Some(top + (bottom - top) * b)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::prepare_frame;
+    use glam::Quat;
+    use scancraft_core::{DepthMap, PinholeIntrinsics, Transform};
+
+    #[test]
+    fn skipped_bricks_would_not_have_changed() {
+        // A slanted wall with a step, seen by a small wide camera inside a cloud of bricks.
+        let (w, h) = (96u32, 80u32);
+        let data = (0..w * h).map(|i| (1_500 + 4 * (i % w) + if i / w > 40 { 300 } else { 0 }) as u16).collect();
+        let k = PinholeIntrinsics { fx: 90.0, fy: 95.0, cx: 40.2, cy: 45.7 };
+        let depth = DepthMap::new(w, h, 0.1, data).with_intrinsics(k);
+        let points: Vec<(Vec3, Vec3)> =
+            depth.to_point_cloud(0.0, 1e4).points.iter().map(|p| (p.position.into(), p.normal.into())).collect();
+        let pose = Transform::from_rotation_translation(Quat::from_rotation_z(0.7) * Quat::from_rotation_x(-0.4), Vec3::new(20.0, -35.0, 10.0));
+        let cfg = TsdfConfig::offline();
+        let (texels, params, stats) = prepare_frame(&depth, &points, None, &pose, &cfg).unwrap();
+        assert!(stats.matched - stats.grazing > 5_000, "{stats:?}");
+
+        let frame = Frame::new(&texels, params);
+        let (mut skipped, mut changed) = (0, 0);
+        for i in 0..60_000i32 {
+            // Pseudo-random bricks within ±256 mm.
+            let r = (i as u32).wrapping_mul(0x9E37_79B9).rotate_left(13).wrapping_mul(0x85EB_CA6B);
+            let brick = IVec3::new((r % 160) as i32 - 80, (r >> 8) as i32 % 160 - 80, (r >> 20) as i32 % 160 - 80);
+            let mut slot = [Voxel::default(); SLOT_VOXELS];
+            frame.fuse_slot(&mut slot, &SlotKey { brick, dir: (i % 6) as u8 });
+            let touched = slot.iter().any(|v| *v != Voxel::default());
+            changed += touched as usize;
+            if !frame.may_touch(brick) {
+                skipped += 1;
+                assert!(!touched, "brick {brick} was skipped but changes");
+            }
+        }
+        println!("{skipped} skipped, {changed} changed of 60000");
+        assert!(skipped > 20_000 && changed > 500);
+    }
+}

@@ -28,4 +28,4 @@ pub use config::{tau_mm, TsdfConfig, TsdfError, LADDER_MM};
 pub use cpu::{CpuVolume, Voxel, MAX_FRAMES, SD_UNIT};
 pub use frame::{decode_normal, encode_normal, prepare_frame, FrameParams, FrameTexels, PrepStats, MIN_COS};
 pub use memory::{total_ram_bytes, PeakEstimate};
-pub use resolve::{mesh, resolve_layer, TsdfReport, FEW_VOTES};
+pub use resolve::{mesh, resolve_layer, ResolvedBrick, TsdfReport, FEW_VOTES};

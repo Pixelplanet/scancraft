@@ -1,6 +1,6 @@
 //! From the votes of six directions to one field per brick, and from there to a mesh.
 
-use crate::blocks::{BRICK, BRICK_LIMIT, SLOT_VOXELS};
+use crate::blocks::{SlotKey, BRICK, BRICK_LIMIT, SLOT_VOXELS};
 use crate::config::{TsdfConfig, TsdfError};
 use crate::cpu::{CpuVolume, Voxel};
 use glam::IVec3;
@@ -68,34 +68,40 @@ impl TsdfReport {
     }
 }
 
+/// A brick and the field values of its voxels, as [`BlockMesher::push_layer`] takes them.
+pub type ResolvedBrick = (IVec3, Box<[f32; SLOT_VOXELS]>);
+
 /// One field per brick for all bricks with this brick x, sorted by y, z: the signed distance in
 /// mm, `NaN` where nothing is known and `+INFINITY` where frames only saw through. Bricks without
 /// any value are left out. Values are laid out like the voxels of a slot.
-pub fn resolve_layer(v: &CpuVolume, brick_x: i32, cfg: &TsdfConfig) -> Vec<(IVec3, Box<[f32; SLOT_VOXELS]>)> {
+pub fn resolve_layer(v: &CpuVolume, brick_x: i32, cfg: &TsdfConfig) -> Vec<ResolvedBrick> {
     resolve_counted(v, brick_x, cfg).0
 }
 
-fn resolve_counted(v: &CpuVolume, brick_x: i32, cfg: &TsdfConfig) -> (Vec<(IVec3, Box<[f32; SLOT_VOXELS]>)>, Vec<u64>) {
+fn resolve_counted(v: &CpuVolume, brick_x: i32, cfg: &TsdfConfig) -> (Vec<ResolvedBrick>, Vec<u64>) {
     let keys = v.keys();
     let first = keys.partition_point(|k| k.brick.x < brick_x);
     let last = keys.partition_point(|k| k.brick.x <= brick_x);
-    let mut bricks: Vec<(IVec3, usize, usize)> = Vec::new();
-    for i in first..last {
-        match bricks.last_mut() {
-            Some(b) if b.0 == keys[i].brick => b.2 = i + 1,
-            _ => bricks.push((keys[i].brick, i, i + 1)),
-        }
-    }
+    let bricks: Vec<&[SlotKey]> = keys[first..last].chunk_by(|a, b| a.brick == b.brick).collect();
+    let starts: Vec<usize> = bricks
+        .iter()
+        .scan(first, |next, b| {
+            let start = *next;
+            *next += b.len();
+            Some(start)
+        })
+        .collect();
     let resolved: Vec<_> = bricks
         .par_iter()
-        .map(|&(brick, a, b)| {
-            let slots: Vec<&[Voxel; SLOT_VOXELS]> = v.slots()[a..b].iter().collect();
+        .zip(&starts)
+        .map(|(b, &start)| {
+            let slots = &v.slots()[start..start + b.len()];
             let mut votes = Vec::new();
             let mut out = Box::new([f32::NAN; SLOT_VOXELS]);
             let mut any = false;
             for (i, o) in out.iter_mut().enumerate() {
                 let mut dirs = [Voxel::default(); 6];
-                for (d, s) in dirs.iter_mut().zip(&slots) {
+                for (d, s) in dirs.iter_mut().zip(slots) {
                     *d = s[i];
                 }
                 let dirs = &dirs[..slots.len()];
@@ -107,7 +113,7 @@ fn resolve_counted(v: &CpuVolume, brick_x: i32, cfg: &TsdfConfig) -> (Vec<(IVec3
                     }
                 }
             }
-            (any.then_some((brick, out)), votes)
+            (any.then_some((b[0].brick, out)), votes)
         })
         .collect();
     let mut histogram = vec![0u64; HISTOGRAM_BINS];
