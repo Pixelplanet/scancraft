@@ -589,6 +589,26 @@ fn l5_a_captured_marker_map_holds_trusted_markers_only() {
     }
 }
 
+/// What helpers may do for a pose: complete one that two map markers with a say check, never one
+/// with a single such marker, and before they are proven only beside three.
+#[test]
+fn helpers_never_carry_a_pose_alone() {
+    let w = stickers(8);
+    let cfg = config();
+    let fit = |say: usize, no_say: usize, helpers: usize, proven: bool| {
+        let n = say + no_say;
+        let trusted: Vec<bool> = (0..n).map(|k| k < say).collect();
+        let list: Vec<Helper> = w[n..n + helpers].iter().map(|p| Helper { proven, ..Helper::new(*p, *p, 1) }).collect();
+        assisted_fit(&w[..n + helpers], &w[..n], &trusted, &list, &cfg, &Transform::default(), !proven).map(|(m, h)| (m.inliers(), h.len()))
+    };
+    assert_eq!(fit(2, 0, 4, true), Some((2, 4)));
+    assert_eq!(fit(1, 0, 6, true), None);
+    assert_eq!(fit(1, 2, 4, true), None, "map markers without a say do not check it either");
+    assert_eq!(fit(2, 0, 2, true), None, "two helpers beside two are too few to be contradicted");
+    assert_eq!(fit(3, 0, 1, false), Some((3, 1)));
+    assert_eq!(fit(2, 0, 5, false), None, "unproven");
+}
+
 /// Helpers are forgotten when they were not seen for `new_marker_gap_frames` frames, so nothing
 /// stale is matched after a long loss (one such frame was 63 mm off before this rule).
 #[test]

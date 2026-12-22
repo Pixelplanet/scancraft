@@ -1045,6 +1045,31 @@ mod tests {
         assert_eq!(run(false), 5, "control: unflagged pieces below the top do enter the scene map");
     }
 
+    /// A suspect dot beside a hidden table sticker does not pull the scene pose while four trusted
+    /// stickers fix it (control: unflagged, it does).
+    #[test]
+    fn a_suspect_dot_does_not_pull_the_scene_pose() {
+        let region = CarrierRegion { normal: -Vec3::Y, offset: -300.0, center: Vec3::new(60.0, 300.0, 0.0), radius_mm: 40.0, height_mm: 120.0, plane_tol_mm: 3.0 };
+        let on_top = [Vec3::new(40.0, 300.0, 0.0), Vec3::new(60.0, 300.0, 10.0), Vec3::new(80.0, 300.0, -10.0)];
+        let table = [Vec3::new(0.0, 310.0, 50.0), Vec3::new(120.0, 310.0, 50.0), Vec3::new(0.0, 310.0, -50.0), Vec3::new(120.0, 310.0, -50.0), Vec3::new(140.0, 310.0, 0.0)];
+        let pulled = |suspect: bool| {
+            let mut split = SceneSplit::new();
+            split.set_region(Some(region));
+            for f in 1..=10u64 {
+                let mut view = [&on_top[..], &table].concat();
+                let mut flags = vec![false; view.len()];
+                if f == 10 {
+                    view[7].x += 1.5;
+                    flags[7] = suspect;
+                }
+                split.separate(&view, &flags, &MatchConfig::default(), f, Some(&Transform::default()));
+            }
+            split.scene_motion().expect("measured").translation.length()
+        };
+        assert!(pulled(true) < 0.01, "{} mm", pulled(true));
+        assert!(pulled(false) > 0.1, "control: {} mm", pulled(false));
+    }
+
     /// Review 2026-12-22, M2: a suspect marker must not be followed, labelled or voted in
     /// `classify` either. A piece that stands still while the object pose turns would be
     /// labelled static and added to the scene map; flagged suspect, it is left alone.
