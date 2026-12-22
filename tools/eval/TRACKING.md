@@ -50,8 +50,8 @@ error. With a stored marker map the error is absolute: the map is tied to the tr
 | `rot_worst_deg`, `rot_median_deg` | angle between tracked and true sensor pose, over tracked frames |
 | `trans_worst_mm`, `trans_median_mm` | distance between tracked and true sensor position |
 | `bad_frames` | tracked frames more than 1° or 5 mm off |
-| `err_270_deg`, `err_270_mm` | median error after 255-285° of turn. When the turn closes, a tracker snaps back onto its first surface and hides its drift; this shows it before |
-| `drift_deg_per_turn`, `drift_mm_per_turn` | how far the error moved between frames one full turn apart (mm: at the middle of the object). `null` without a full turn |
+| `err_270_deg`, `err_270_mm` | median error after 255-285° of turn. When the turn closes, a tracker snaps back onto its first surface and hides its drift; this shows it before. `null` if no frame there was tracked |
+| `drift_deg_per_turn`, `drift_mm_per_turn` | how far the error moved between frames one full turn apart (mm: at the middle of the object). `null` with fewer than five such pairs, for example when the pass is shorter than a turn or was lost |
 | `tracked_share` | tracked frames / frames that could be tracked |
 | `first_pose_frame` | first frame with a pose, from 1 |
 | `lost`, `lost_longest` | lost frames after the first pose, and the longest run of them |
