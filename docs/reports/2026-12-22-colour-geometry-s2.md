@@ -334,14 +334,16 @@ What to look at first: the slow 60-frame pass's late frames (wanted: 90 % under 
 
 ## 8. Verification
 
-- Suites, release: @SUITES@
+- Suites, release: slam 126, color 19, pipeline 96 + 49 in its integration tests, app 697 passed
   (`-- --skip discovery`), 0 failed.
 - Bit identity with `0462642`: hash of every frame's pose bits and lost / skipped / keyframe flags, 18 runs
-  equal (SC3 with the same camera distance in both). Off: SC2, SC3, SC2W, SC60, SXC, SCS, SHH, a Feature turntable pass, a handheld Marker pass; stage 1:
-  SC2, SC3, SC2W, SCS, SHH (`all-scope`); `joint` where it must not act: SCS and SXC (cropped), Feature, Marker.
+  equal (SC3 with the same camera distance in both). Off: SC2, SC3, SC2W, SC60, SXC, SCS, SHH, a Feature
+  turntable pass, a handheld Marker pass; stage 1: SC2, SC3, SC2W, SCS, SHH (`all-scope`); `joint` where it must not act: SCS and SXC (cropped), Feature, Marker.
 - Scenes: `cargo test --release -p scancraft-pipeline --test colour_geometry -- --ignored cg_`. The scenes run
   side by side as processes with `cg_probe` (`CG_SCENE`, `CG_SPEC`, `CG_FRAMES`, `CG_DUMP`, and `CG_CACHE=<dir>`,
   which keeps rendered frames at about 2 MB each; delete it afterwards).
+  Three ignored tests keep known limits and fail: `cg_s2_plan_error_bounds`, and for stage 1 alone
+  `cg_sc2_s1_plan_criteria` and `cg_sc2_s1_restart_budget` (section 5).
 - Not run: the scanner, and the owner's recordings.
 
 ## 9. Open
