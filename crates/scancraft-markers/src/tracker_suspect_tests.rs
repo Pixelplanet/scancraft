@@ -394,6 +394,37 @@ fn a_pose_after_a_gap_needs_trusted_dots() {
     }
 }
 
+/// The same rule where all stickers match and only their flags differ: a strong relocation, a pose
+/// within gates that a few frames without a pose have widened, and the first pose on a stored map.
+#[test]
+fn a_pose_away_from_the_last_needs_three_trusted_dots() {
+    let w = stickers(8);
+    for (jump, gap) in [(120.0, 2u64), (25.0, 4)] {
+        for (trusted, fixed) in [(0, false), (2, false), (3, true)] {
+            let back = 10 + gap;
+            let r = run(Mode::Suspect, back + 5, 6, |i| Vec3::X * if i < 10 { 0.0 } else { jump }, |i| match i {
+                0..10 => w.iter().map(|p| sticker(*p, false)).collect(),
+                _ if i < back => Vec::new(),
+                _ => w.iter().enumerate().map(|(k, p)| sticker(*p, k >= trusted)).collect(),
+            });
+            assert!(r.error[back as usize..].iter().all(|e| e.is_some() == fixed), "{jump} mm away after {gap} frames, {trusted} trusted: {:?}", r.error);
+            assert!(r.worst() < 0.5);
+        }
+    }
+    for (trusted, fixed) in [(0, false), (2, false), (3, true)] {
+        let mut map = MarkerMap::new();
+        for p in &w {
+            map.add(*p, 3.0);
+        }
+        let mut t = MarkerTracker::with_fixed_map(config(), map);
+        for i in 0..5 {
+            let (f, d) = hand_detection(&w, &Transform::default(), i, &(0..8).map(|k| k >= trusted).collect::<Vec<_>>());
+            let hint = t.estimate_detected(&f, d, &Transform::default());
+            assert_eq!(hint.map(|h| h.kind) == Some(HintKind::Fixed), fixed, "stored map, {trusted} trusted, frame {i}: {hint:?} {:?}", t.report());
+        }
+    }
+}
+
 /// Second review, 2: the first map shrinks to two stickers in view before the scanner has moved
 /// 1 mm, or after it stood still for 30 frames. The other stickers check out against the two at
 /// once, also with five line pieces among them. (Before: 1 of 60 and 31 of 60 frames, for good.)
@@ -442,6 +473,7 @@ fn two_map_markers_pick_the_helpers_that_agree() {
     assert_eq!(fit(&[&w[2..], &p[..]].concat(), &seen), Some((2, (0..4).map(|k| (k + 2, k)).collect())));
     assert_eq!(fit(&p, &p.iter().map(|p| *p + moved).collect::<Vec<_>>()), None, "pieces alone contradict the two");
     assert_eq!(fit(&w[2..4], &w[2..4]), None, "two helpers are too few");
+    assert_eq!(fit(&[&w[2..4], &p[..1]].concat(), &[w[2], w[3], p[0] + moved]), None, "two of three agree");
     assert_eq!(fit_with(1, &w[2..], &w[2..]), None, "one of the two is suspect in this frame");
     // A second group, turned by a few degrees about the line through the two: agrees with them too.
     let axis = (w[1] - w[0]).normalize();
@@ -469,6 +501,12 @@ fn a_stretch_of_suspect_sightings_keeps_the_pose() {
                     assert!(r.worst() < 0.5, "{} mm", r.worst());
                 }
             }
+        }
+        // None trusted at all, after ten frames in which they kept their place over 50 mm.
+        for seed in 0..10 {
+            let w = layout(n, seed, Layout::Random);
+            let r = run(Mode::Suspect, 70, seed, |i| Vec3::X * 5.0 * i as f32, |i| w.iter().map(|p| sticker(*p, i >= 10)).collect());
+            assert!(r.fixed() == 70 && r.worst() < 0.5, "{n} stickers, none trusted, seed {seed}: {} of 70", r.fixed());
         }
     }
 }

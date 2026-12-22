@@ -980,19 +980,24 @@ Status 2026-12-03 after [UI round](reports/2026-12-01-ui-round.md),
 
 ### 3.6 False marker-map entries from laser lines on the part (user scan 2026-12-15) - reject rules off by default; suspect mode built 2026-12-22, off until checked
 
-**2026-12-22 update: suspect mode built and reviewed, default still off until the owner has
+**2026-12-22 update: suspect mode built and reviewed twice, default still off until the owner has
 compared the modes on his recordings** (simulated, and one published recording without line pieces) ([report](reports/2026-12-22-marker-suspects.md),
 commands in its §6). `detect_markers` returns the rules-off list bit for bit with a `suspect` flag.
 The map holds markers founded by trusted sightings only. A suspect dot carries the pose where it fits
 a map marker; outside the map it can only help a pose that map markers check. Review findings H1,
 M1-M4 and L1-L6 are fixed; the first fixes (`54c6161`, provisional map entries) placed frames
-wrongly and were replaced.
+wrongly and were replaced. The second review's findings are fixed too: a relocation, a pose after a gap
+and the first pose on a stored map need three trusted dots; a first map that shrinks to two stickers
+in view keeps the pass; mapped stickers that are suspect for a while keep the pose while one per frame
+is trusted.
 - **Open, by design (M5):** with few stickers in view and most sightings suspect, frames are lost
-  rather than placed wrongly: 75 % suspect, six in view keeps 745 of 2400 frames (rules off 2400), 50 %
-  keeps 2360. With line pieces beside them no frame was wrong (rules off: up to 2089 of 2099).
+  rather than placed wrongly: 75 % suspect, six in view keeps 744 of 2400 frames (rules off 2400), 50 %
+  keeps 2360. Suspect flags that come in runs of ten frames cost more: 50 % keeps 3461-3633 of 4800
+  frames. Over 1.2 m with few stickers in view the map also drifts more than with the rules off.
 - **Open:** pieces that the rules trust in one of ten sightings or more can still carry frames
-  away when they stand still first and slide later (at most 11 of 4000 simulated frames at one in
-  ten, 175 at one in four). How often real pieces are trusted, and real stickers suspect, is what the recordings
+  away: when they stand still first and slide later (at most 11 of 4000 simulated frames at one in
+  ten, 166 at one in four), or after a long loss when they are in the first map (5 of 800 runs jump at
+  one in ten). How often real pieces are trusted, and real stickers suspect, is what the recordings
   must show (`suspect` column of `marker_line_pieces_replay --mode suspect --csv`).
 - To turn it on: `SCANCRAFT_MARKER_LINE_PIECES=suspect` for a run, or `NEW_PASS_LINE_PIECES_MODE` in
   `crates/scancraft-pipeline/src/lib.rs` for all new passes.

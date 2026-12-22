@@ -950,3 +950,11 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   (745 of 2400 kept). `usb-pop4-v1` cross-marker as Dark: 198 fixed frames in off and suspect, 195
   in reject. Rules off bit-identical to `da421f5` (pinned scenes, 400 random passes).
   `marker_map_replay` compares fixed frames and poses with the rules off.
+- 2026-12-22 (agent pool, same branch, second review) — **Marker suspect mode, second round** (report
+  §3 "Second review"). Findings 1-3 and 5 fixed, 4 (one layout, independent flags) answered with varied
+  tests: three trusted dots behind every pose away from the last (relocation, more than 8 frames without
+  a pose, widened gates, stored map); `checked_fit` lets two map markers pick unproven helpers, so a
+  small first map survives stickers hidden at once (40 -> 4000 of 4000 simulated frames); mapped
+  stickers suspect for a while keep the pose with five markers and a tight fit. Line pieces in the
+  first map used to fix the old place after a loss: 30 -> 5 of 800 runs jump. Rules off identical to
+  `da421f5` again (400 random passes); `usb-pop4-v1` cross-marker replay unchanged.
