@@ -2,7 +2,7 @@
 //! marker map, return a pose hint for the geometric tracker and grow the map.
 
 use crate::constellation::{compose, drop_worst_pair, register_global, register_near, register_near_min, rotation_delta, scale_step, MatchConfig, RigidMatch};
-use crate::detect::{detect_markers, DetectorConfig};
+use crate::detect::{detect_markers, DetectorConfig, LinePiecesMode};
 use crate::map::{MarkerMap, SharedMarkerMap};
 use crate::split::{CarrierRegion, Label, SceneSplit, SplitReport, Zone};
 use crate::stereo::{match_stereo, offset_from_samples, right_cx_offset_samples, Marker3D, StereoConfig, StereoGeometry};
@@ -120,6 +120,11 @@ pub struct MarkerTrackerConfig {
     /// then behaves exactly as before them.
     #[serde(default)]
     pub raw_reject_line_pieces: bool,
+    /// [`DetectorConfig::suspect_line_pieces`] for raw laser pairs: the rules run, but a candidate
+    /// they distrust is kept and flagged instead of rejected (the mode `suspect`; a suspect
+    /// detection may not found or confirm a new map marker, see [`MarkerTracker`]).
+    #[serde(default)]
+    pub raw_suspect_line_pieces: bool,
     /// [`DetectorConfig::on_line_peak_margin`] for raw laser pairs.
     #[serde(default)]
     pub raw_on_line_peak_margin: f32,
@@ -251,6 +256,17 @@ impl MarkerTrackerConfig {
         }
     }
 
+    /// [`cross_lines_dark`](Self::cross_lines_dark) in **suspect mode**: the same rules run, but a
+    /// candidate they distrust is kept and flagged [`Marker2D::suspect`](crate::detect::Marker2D::suspect)
+    /// instead of rejected, so the detections are bit for bit those of the rules off. A suspect
+    /// detection is matched, tracked and used for the pose exactly like today when it fits a
+    /// marker already in the map; it must not found or confirm a new map marker (the tracker
+    /// enforces that in map growth). Built for the owner to check on his recordings before any
+    /// mode becomes the default (`docs/open-issues.md` §3.6).
+    pub fn cross_lines_dark_suspect() -> Self {
+        Self { raw_suspect_line_pieces: true, ..Self::cross_lines_dark() }
+    }
+
     /// The detector settings this configuration gives an image `width` px wide (`raw`: a raw
     /// laser pair, which gets the `raw_*` limits). The tracker's own detection and the replay
     /// tools (`marker_line_pieces_replay`) use this one function.
@@ -276,6 +292,7 @@ impl MarkerTrackerConfig {
             detector.max_bright_ring = detector.max_bright_ring.max(self.raw_max_bright_ring);
             detector.smooth_px = detector.smooth_px.max(self.raw_smooth_px);
             detector.reject_line_pieces |= self.raw_reject_line_pieces;
+            detector.suspect_line_pieces |= self.raw_suspect_line_pieces;
             if detector.on_line_peak_margin == 0.0 {
                 detector.on_line_peak_margin = self.raw_on_line_peak_margin;
             }
@@ -299,6 +316,7 @@ impl MarkerTrackerConfig {
     pub fn without_line_pieces(self) -> Self {
         Self {
             raw_reject_line_pieces: false,
+            raw_suspect_line_pieces: false,
             raw_on_line_peak_margin: 0.0,
             raw_line_peak_margin: 0.0,
             raw_line_peak_ceiling: 0.0,
@@ -312,11 +330,24 @@ impl MarkerTrackerConfig {
         self.raw_reject_line_pieces || self.raw_line_peak_margin > 0.0 || self.raw_round_keep_ratio > 0.0
     }
 
+    /// The line-piece mode this configuration runs: off, reject or suspect.
+    pub fn line_pieces_mode(&self) -> LinePiecesMode {
+        if !self.line_pieces_on() {
+            LinePiecesMode::Off
+        } else if self.raw_suspect_line_pieces {
+            LinePiecesMode::Suspect
+        } else {
+            LinePiecesMode::Reject
+        }
+    }
+
     /// The line-piece parameters as the capture record keeps them (`capture.json`).
     pub fn line_pieces_json(&self) -> serde_json::Value {
         serde_json::json!({
             "enabled": self.line_pieces_on(),
+            "mode": self.line_pieces_mode().name(),
             "reject_line_pieces": self.raw_reject_line_pieces,
+            "suspect_line_pieces": self.raw_suspect_line_pieces,
             "on_line_peak_margin": self.raw_on_line_peak_margin,
             "line_peak_margin": self.raw_line_peak_margin,
             "line_peak_ceiling": self.raw_line_peak_ceiling,
@@ -370,6 +401,7 @@ impl Default for MarkerTrackerConfig {
             raw_max_diameter_mm: default_raw_max_diameter_mm(),
             raw_smooth_px: 0,
             raw_reject_line_pieces: false,
+            raw_suspect_line_pieces: false,
             raw_on_line_peak_margin: 0.0,
             raw_line_peak_margin: 0.0,
             raw_line_peak_ceiling: 0.0,
@@ -501,6 +533,9 @@ pub struct MarkerTracker {
     unverified: Option<(Vec<u32>, u32)>,
     /// Markers seen but not yet in the map (`MarkerTrackerConfig::new_marker_sightings`).
     newcomers: Vec<Newcomer>,
+    /// Markers that joined the map during this run, with their trusted / suspect sighting counts
+    /// (diagnostics; cleared when the map starts over).
+    founded: Vec<FoundedMarker>,
     /// The map was seeded with markers captured earlier in the same set-up (Continue Pass, a
     /// Same Position pass; [`MarkerTracker::seed_map`]): until the first pose on the track the
     /// scanner is located against it ([`MarkerTracker::located`]), never assumed to be where the
@@ -576,18 +611,42 @@ fn two_set_check_due(splits: bool, mode: MapMode, frames_seen: u64) -> bool {
 }
 
 /// A marker seen in frames that grow the map but not yet added to it: mean world position and
-/// diameter of its sightings, how many, and the `frames_seen` of the last one.
+/// diameter of its counted sightings, how many, and the `frames_seen` of the last one.
 #[derive(Debug, Clone)]
 struct Newcomer {
     position: Vec3,
     diameter_mm: f32,
+    /// Sightings that counted towards `new_marker_sightings` (all of them outside suspect mode;
+    /// in suspect mode only the trusted ones — a suspect sighting never counts).
     sightings: u32,
+    /// Suspect sightings seen (suspect mode): they keep the newcomer alive (`last_frame`) and are
+    /// recorded in `seen_in` for the observations, but are not counted and not averaged into the
+    /// position.
+    suspect_sightings: u32,
     last_frame: u64,
     /// Position in the sensor frame at the last counted sighting.
     last_sensor: Vec3,
-    /// Frame index and sensor-frame position of every counted sighting, for the observations
-    /// recorded for Global Marker refinement once the marker joins the map.
+    /// Frame index and sensor-frame position of every sighting (counted and suspect), for the
+    /// observations recorded for Global Marker refinement once the marker joins the map.
     seen_in: Vec<(u64, Vec3)>,
+}
+
+/// A marker that joined the map during this run, with how its sightings split between trusted and
+/// suspect (diagnostics: `examples/marker_map_replay` prints these and the delay against a run
+/// with the rules off).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FoundedMarker {
+    /// Map marker id.
+    pub id: u32,
+    /// `frames_seen` of the frame it joined on.
+    pub frame: u64,
+    /// Position in the map frame, mm.
+    pub position: Vec3,
+    /// Sightings that counted towards `new_marker_sightings` (1 for a first-map entry).
+    pub trusted_sightings: u32,
+    /// Suspect sightings seen up to the join (not counted; 1 for a suspect first-map entry when
+    /// the first map fell back to the old behaviour).
+    pub suspect_sightings: u32,
 }
 
 /// A newcomer's sighting counts only when it is at least this far, in the sensor frame, from
@@ -788,6 +847,7 @@ impl MarkerTracker {
             off_track_frames: 0,
             unverified: None,
             newcomers: Vec::new(),
+            founded: Vec::new(),
             seeded: false,
             observations: Arc::new(Mutex::new(Vec::new())),
             last_markers: Vec::new(),
@@ -911,6 +971,7 @@ impl MarkerTracker {
         self.off_track_frames = 0;
         self.unverified = None;
         self.newcomers.clear();
+        self.founded.clear();
     }
 
     /// Handle to the live map (keep it before boxing the tracker into a pipeline).
@@ -925,6 +986,12 @@ impl MarkerTracker {
     /// Handle to the recorded observations (Global Marker phase 1), shared like [`Self::map`].
     pub fn observations(&self) -> SharedObservations {
         self.observations.clone()
+    }
+
+    /// The markers that joined the map during this run, with their trusted / suspect sighting
+    /// counts and the frame each joined on (diagnostics, `examples/marker_map_replay`).
+    pub fn founded_markers(&self) -> &[FoundedMarker] {
+        &self.founded
     }
 
     /// Markers triangulated in the last frame (sensor frame).
@@ -1146,8 +1213,20 @@ impl MarkerTracker {
         // Markers from a frame before the map existed: that frame's pose is now `last_pose`.
         if let Some(p) = self.pending.take() {
             if map.is_empty() && self.mode == MapMode::Build {
-                for m in &p {
-                    map.add(last_pose.transform_point3(m.position), m.diameter_mm);
+                // Suspect mode: the first map leaves the markers the rules distrust out, as long
+                // as a fixed pose still has enough trusted ones; with fewer it is built as today.
+                let trusted = p.iter().filter(|m| !m.suspect).count();
+                let leave_out = trusted >= self.config.fixed_min_inliers && p.iter().any(|m| m.suspect);
+                for m in p.iter().filter(|m| !leave_out || !m.suspect) {
+                    let pos = last_pose.transform_point3(m.position);
+                    let id = map.add(pos, m.diameter_mm);
+                    self.founded.push(FoundedMarker {
+                        id,
+                        frame: self.frames_seen,
+                        position: pos,
+                        trusted_sightings: u32::from(!m.suspect),
+                        suspect_sightings: u32::from(m.suspect),
+                    });
                 }
                 // That frame is the first pose on the track.
                 self.track = [Some((self.frames_seen - 1, *last_pose)), None];
@@ -1182,8 +1261,30 @@ impl MarkerTracker {
                         split.note_object_pose(last_pose);
                     }
                 }
-                let obs: Vec<(u32, Vec3)> =
-                    markers.iter().map(|m| (map.add(last_pose.transform_point3(m.position), m.diameter_mm), m.position)).collect();
+                // Suspect mode: the first map leaves the markers the rules distrust out, as long
+                // as a fixed pose still has enough trusted ones; with fewer it is built as today
+                // (a laser mode needs a fixed pose to start at all).
+                let trusted = markers.iter().filter(|m| !m.suspect).count();
+                if trusted >= self.config.fixed_min_inliers && trusted < markers.len() {
+                    let suspects: Vec<bool> = markers.iter().map(|m| m.suspect).collect();
+                    let mut k = suspects.iter();
+                    markers.retain(|_| !*k.next().unwrap());
+                    let mut k = suspects.iter();
+                    self.marker_dots.retain(|_| !*k.next().unwrap());
+                }
+                let mut obs: Vec<(u32, Vec3)> = Vec::with_capacity(markers.len());
+                for m in &markers {
+                    let pos = last_pose.transform_point3(m.position);
+                    let id = map.add(pos, m.diameter_mm);
+                    self.founded.push(FoundedMarker {
+                        id,
+                        frame: self.frames_seen,
+                        position: pos,
+                        trusted_sightings: u32::from(!m.suspect),
+                        suspect_sightings: u32::from(m.suspect),
+                    });
+                    obs.push((id, m.position));
+                }
                 if self.config.record_observations {
                     self.observations.lock().unwrap().push(FrameObservation { frame_index: frame.frame_index, pose: *last_pose, markers: obs.clone() });
                 }
@@ -1473,7 +1574,17 @@ impl MarkerTracker {
                         Some(i) => {
                             let n = &mut self.newcomers[i];
                             n.last_frame = frame_no;
-                            if n.last_sensor.distance(mk.position) < NEWCOMER_MIN_SHIFT_MM {
+                            if mk.suspect {
+                                // Suspect mode: a sighting the rules distrust keeps the newcomer
+                                // alive (last_frame, so the gap rule does not drop it) and is
+                                // recorded for the observations, but it is not counted towards
+                                // `new_marker_sightings` and not averaged into the position: a
+                                // suspect detection must not found or confirm a new map marker.
+                                n.suspect_sightings += 1;
+                                n.seen_in.push((frame.frame_index, mk.position));
+                                continue;
+                            }
+                            if n.sightings > 0 && n.last_sensor.distance(mk.position) < NEWCOMER_MIN_SHIFT_MM {
                                 // Seen again from (nearly) the same place: kept alive, not counted.
                                 continue;
                             }
@@ -1489,7 +1600,8 @@ impl MarkerTracker {
                             self.newcomers.push(Newcomer {
                                 position: w,
                                 diameter_mm: mk.diameter_mm,
-                                sightings: 1,
+                                sightings: u32::from(!mk.suspect),
+                                suspect_sightings: u32::from(mk.suspect),
                                 last_frame: frame_no,
                                 last_sensor: mk.position,
                                 seen_in: vec![(frame.frame_index, mk.position)],
@@ -1505,6 +1617,13 @@ impl MarkerTracker {
                         if let Some(last) = map.markers.last_mut() {
                             last.observations = n.sightings;
                         }
+                        self.founded.push(FoundedMarker {
+                            id,
+                            frame: frame_no,
+                            position: n.position,
+                            trusted_sightings: n.sightings,
+                            suspect_sightings: n.suspect_sightings,
+                        });
                         obs.push((id, markers[s].position));
                         if self.config.record_observations {
                             // The earlier sightings' frames were recorded already; add the marker

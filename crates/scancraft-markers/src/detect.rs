@@ -60,6 +60,15 @@ pub struct DetectorConfig {
     /// crossings below `CROSSING_MIN_PEAK`.
     #[serde(default)]
     pub reject_line_pieces: bool,
+    /// Suspect mode beside rejecting: the line-piece rules run as above, but a candidate they
+    /// would reject is **kept** and flagged [`Marker2D::suspect`] instead of dropped (with the
+    /// rule in [`DetectionTrace::suspect`]). The detections are then bit for bit those of the
+    /// rules off; a suspect detection is matched, tracked and used for the pose like any other
+    /// when it fits a marker already in the map, but it must not found or confirm a new map
+    /// marker (the tracker enforces that). Only meaningful when the rules run (the fields above);
+    /// `SCANCRAFT_MARKER_LINE_PIECES=suspect` forces it on wherever the rules run.
+    #[serde(default)]
+    pub suspect_line_pieces: bool,
     /// Grey levels by which a candidate attached to a laser line must exceed that line's local
     /// brightness to be kept as a real marker crossed by a line (when
     /// [`reject_line_pieces`](Self::reject_line_pieces) is true).
@@ -150,6 +159,7 @@ impl Default for DetectorConfig {
             suppress_lines_px: 0,
             smooth_px: 0,
             reject_line_pieces: false,
+            suspect_line_pieces: false,
             on_line_peak_margin: 0.0,
             line_peak_margin: 0.0,
             line_peak_ceiling: 0.0,
@@ -164,9 +174,47 @@ impl Default for DetectorConfig {
 
 /// Environment variable for A/B checks of the short laser-line-piece rules on recorded passes
 /// (read once per process): `keep` turns the rules off wherever they would run (also for passes
-/// captured with them), `on` turns them on for passes captured without them (old recordings; a
-/// pass's own setting decides otherwise, see `scancraft_pipeline::marker_line_pieces_effective`).
+/// captured with them), `on` turns them on (rejecting) for passes captured without them (old
+/// recordings; a pass's own setting decides otherwise, see
+/// `scancraft_pipeline::marker_line_pieces_effective`), `suspect` runs them in suspect mode
+/// (keep and flag instead of reject) wherever they run.
 pub const LINE_PIECES_ENV: &str = "SCANCRAFT_MARKER_LINE_PIECES";
+
+/// How the short laser-line-piece rules treat a candidate they distrust.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LinePiecesMode {
+    /// Rules off: the detector as it was before them.
+    #[default]
+    Off,
+    /// Rules on: a distrusted candidate is rejected.
+    Reject,
+    /// Rules on: a distrusted candidate is kept and flagged [`Marker2D::suspect`]; it is matched,
+    /// tracked and used for the pose like any detection that fits a known map marker, but it must
+    /// not found or confirm a new map marker.
+    Suspect,
+}
+
+impl LinePiecesMode {
+    /// Short name for records and tables (`off` / `reject` / `suspect`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Reject => "reject",
+            Self::Suspect => "suspect",
+        }
+    }
+
+    /// Parses a mode name (case-insensitive, trimmed).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "reject" => Some(Self::Reject),
+            "suspect" => Some(Self::Suspect),
+            _ => None,
+        }
+    }
+}
 
 /// What `SCANCRAFT_MARKER_LINE_PIECES` asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,8 +223,10 @@ pub enum LinePiecesEnv {
     Unset,
     /// `keep`: the rules are off.
     Keep,
-    /// `on`: the rules are on where a preset has them.
+    /// `on`: the rules are on (rejecting) where a preset has them.
     On,
+    /// `suspect`: the rules run in suspect mode (keep and flag) where a preset has them.
+    Suspect,
 }
 
 impl LinePiecesEnv {
@@ -185,15 +235,17 @@ impl LinePiecesEnv {
         match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
             Some("keep") => Self::Keep,
             Some("on") => Self::On,
+            Some("suspect") => Self::Suspect,
             _ => Self::Unset,
         }
     }
-    /// The override this asks for: `Some(false)` rules off, `Some(true)` on, `None` none.
-    pub fn forced(self) -> Option<bool> {
+    /// The override this asks for: `Some(mode)` forces that mode, `None` none.
+    pub fn forced(self) -> Option<LinePiecesMode> {
         match self {
             Self::Unset => None,
-            Self::Keep => Some(false),
-            Self::On => Some(true),
+            Self::Keep => Some(LinePiecesMode::Off),
+            Self::On => Some(LinePiecesMode::Reject),
+            Self::Suspect => Some(LinePiecesMode::Suspect),
         }
     }
 }
@@ -267,6 +319,11 @@ pub struct DetectionTrace {
     /// Candidates a rule would have rejected and the round-with-dark-ring rule kept, with the
     /// rule (they are in the returned markers too).
     pub rescued: Vec<RejectedCandidate>,
+    /// Suspect mode only: candidates a rule distrusts and that were **kept** and flagged
+    /// [`Marker2D::suspect`], with the rule (they are in the returned markers too). In reject
+    /// mode these are in `rejected` instead.
+    #[serde(default)]
+    pub suspect: Vec<RejectedCandidate>,
     /// Ring darkness check result for every returned marker, in the order returned.
     pub ring_dark: Vec<bool>,
 }
@@ -285,6 +342,12 @@ pub struct Marker2D {
     /// Peak grey level and its height above the background.
     pub peak: f32,
     pub contrast: f32,
+    /// Suspect mode only: a line-piece rule distrusts this candidate (it would have been
+    /// rejected; the rule is in [`DetectionTrace::suspect`]). The detection is otherwise exactly
+    /// as with the rules off: matched, tracked and used for the pose like any other when it fits
+    /// a marker already in the map, but it must not found or confirm a new map marker.
+    #[serde(default)]
+    pub suspect: bool,
 }
 
 /// Brightness, grey levels, by which a pixel must exceed the opened image to count as a line pixel.
@@ -526,27 +589,48 @@ pub struct RuleComparison {
 
 /// [`RuleComparison`] of `old` and `new` on `image`.
 pub fn compare_rules(image: &RgbImage, old: &DetectorConfig, new: &DetectorConfig) -> RuleComparison {
-    let old_found = detect_markers_inner(image, old, false, None);
+    let old_found = detect_markers_inner(image, old, EnvOverride::Config, None);
     let mut trace = DetectionTrace::default();
-    let new_found = detect_markers_inner(image, new, false, Some(&mut trace));
+    let new_found = detect_markers_inner(image, new, EnvOverride::Config, Some(&mut trace));
     let lost = old_found.iter().filter(|o| !new_found.iter().any(|n| (n.x - o.x).hypot(n.y - o.y) < 2.0)).copied().collect();
     RuleComparison { old: old_found, new: new_found, trace, lost }
 }
 
+/// What the environment asks of the line-piece rules on top of the config's own setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnvOverride {
+    /// The config decides (rules off, rejecting, or suspect per its fields).
+    Config,
+    /// `SCANCRAFT_MARKER_LINE_PIECES=keep`: rules off whatever the config says.
+    Off,
+    /// `SCANCRAFT_MARKER_LINE_PIECES=suspect`: rules run in suspect mode whatever the config says.
+    Suspect,
+}
+
+/// The environment's override for [`detect_markers`] and [`detect_markers_traced`].
+fn env_override() -> EnvOverride {
+    match line_pieces_env() {
+        LinePiecesEnv::Keep => EnvOverride::Off,
+        LinePiecesEnv::Suspect => EnvOverride::Suspect,
+        _ => EnvOverride::Config,
+    }
+}
+
 /// Detects marker dots in an 8-bit single-channel image.
 pub fn detect_markers(image: &RgbImage, config: &DetectorConfig) -> Vec<Marker2D> {
-    detect_markers_inner(image, config, keep_line_pieces_switch(), None)
+    detect_markers_inner(image, config, env_override(), None)
 }
 
 /// [`detect_markers`] that also reports what the line-piece rules did (for measurements on
-/// recorded passes; `marker_line_pieces_replay`). Honours `SCANCRAFT_MARKER_LINE_PIECES=keep`.
+/// recorded passes; `marker_line_pieces_replay`). Honours `SCANCRAFT_MARKER_LINE_PIECES`
+/// (`keep` off, `suspect` suspect mode).
 pub fn detect_markers_traced(image: &RgbImage, config: &DetectorConfig) -> (Vec<Marker2D>, DetectionTrace) {
     let mut trace = DetectionTrace::default();
-    let found = detect_markers_inner(image, config, keep_line_pieces_switch(), Some(&mut trace));
+    let found = detect_markers_inner(image, config, env_override(), Some(&mut trace));
     (found, trace)
 }
 
-fn detect_markers_inner(image: &RgbImage, config: &DetectorConfig, keep_line_pieces: bool, mut trace: Option<&mut DetectionTrace>) -> Vec<Marker2D> {
+fn detect_markers_inner(image: &RgbImage, config: &DetectorConfig, env: EnvOverride, mut trace: Option<&mut DetectionTrace>) -> Vec<Marker2D> {
     if image.channels != 1 || image.data.len() < (image.width * image.height) as usize {
         return Vec::new();
     }
@@ -581,7 +665,15 @@ fn detect_markers_inner(image: &RgbImage, config: &DetectorConfig, keep_line_pie
     let mean = box_mean(&removal.cleaned, w, h, config.background_radius);
     drop(_s);
     let lines = &removal.lines;
-    let apply_line_rules = !keep_line_pieces && (config.reject_line_pieces || config.line_peak_margin > 0.0);
+    // The rules run when the config has them (rule A or B on) unless the environment forces them
+    // off; the environment can also force suspect mode. Suspect mode runs the same rules but
+    // keeps what they would reject, flagged.
+    let rules_configured = config.reject_line_pieces || config.line_peak_margin > 0.0;
+    let (apply_line_rules, suspect_mode) = match env {
+        EnvOverride::Off => (false, false),
+        EnvOverride::Suspect => (rules_configured, true),
+        EnvOverride::Config => (rules_configured, config.suspect_line_pieces),
+    };
     let measured_level = if trace.is_some() || (apply_line_rules && (config.line_peak_margin > 0.0 || config.round_keep_ratio > 0.0)) {
         laser_line_level(orig, lines, w, h)
     } else {
@@ -613,6 +705,10 @@ fn detect_markers_inner(image: &RgbImage, config: &DetectorConfig, keep_line_pie
             }
             continue;
         }
+        // Suspect mode keeps what a rule would reject, flagged; reject mode drops it. (The old
+        // crossing filter above is part of the rules-off detector and drops in every mode, so the
+        // suspect list is bit for bit the rules-off list.)
+        let mut suspect = false;
         match verdict(&c, &removal.cleaned) {
             Verdict::Keep => {}
             Verdict::Rescued(rule) => {
@@ -621,16 +717,23 @@ fn detect_markers_inner(image: &RgbImage, config: &DetectorConfig, keep_line_pie
                 }
             }
             Verdict::Reject(rule) => {
-                if let Some(t) = trace.as_deref_mut() {
-                    t.rejected.push(RejectedCandidate { marker: c.marker, rule, filled_pass: false });
+                if suspect_mode {
+                    suspect = true;
+                    if let Some(t) = trace.as_deref_mut() {
+                        t.suspect.push(RejectedCandidate { marker: c.marker, rule, filled_pass: false });
+                    }
+                } else {
+                    if let Some(t) = trace.as_deref_mut() {
+                        t.rejected.push(RejectedCandidate { marker: c.marker, rule, filled_pass: false });
+                    }
+                    continue;
                 }
-                continue;
             }
         }
         if trace.is_some() {
             kept_ring.push(dark_ring_all_round(&removal.cleaned, w, h, &c, config));
         }
-        kept.push(c.marker);
+        kept.push(Marker2D { suspect, ..c.marker });
     }
     // Markers too small or too oblique for the opening, found on the line-filled original: ones
     // it removed are added, ones it cut down to a small piece of their middle (the original shows
@@ -645,20 +748,27 @@ fn detect_markers_inner(image: &RgbImage, config: &DetectorConfig, keep_line_pie
     for c in detect_in_measured(&removal.filled, &mean, w, h, config) {
         let m = c.marker;
         let near = (0..primary).find(|&i| (kept[i].x - m.x).hypot(kept[i].y - m.y) <= kept[i].major.max(m.major).max(1.5));
-        let judge = |trace: &mut Option<&mut DetectionTrace>| -> bool {
+        let judge = |trace: &mut Option<&mut DetectionTrace>| -> Option<bool> {
             match verdict(&c, &removal.filled) {
-                Verdict::Keep => true,
+                Verdict::Keep => Some(false),
                 Verdict::Rescued(rule) => {
                     if let Some(t) = trace.as_deref_mut() {
                         t.rescued.push(RejectedCandidate { marker: m, rule, filled_pass: true });
                     }
-                    true
+                    Some(false)
                 }
                 Verdict::Reject(rule) => {
-                    if let Some(t) = trace.as_deref_mut() {
-                        t.rejected.push(RejectedCandidate { marker: m, rule, filled_pass: true });
+                    if suspect_mode {
+                        if let Some(t) = trace.as_deref_mut() {
+                            t.suspect.push(RejectedCandidate { marker: m, rule, filled_pass: true });
+                        }
+                        Some(true)
+                    } else {
+                        if let Some(t) = trace.as_deref_mut() {
+                            t.rejected.push(RejectedCandidate { marker: m, rule, filled_pass: true });
+                        }
+                        None
                     }
-                    false
                 }
             }
         };
@@ -669,8 +779,9 @@ fn detect_markers_inner(image: &RgbImage, config: &DetectorConfig, keep_line_pie
                 // marker, and the larger region only gives its true extent, peak and centre (the
                 // rules would judge it on its own shape: an oblique sticker the opening cut down
                 // to a round piece is not round, and keeping the cut-down piece reports a peak
-                // of 45 for a sticker of 130).
-                kept[i] = m;
+                // of 45 for a sticker of 130). A suspect piece stays suspect: same object, same
+                // distrust.
+                kept[i] = Marker2D { suspect: kept[i].suspect, ..m };
                 if trace.is_some() {
                     kept_ring[i] = dark_ring_all_round(&removal.filled, w, h, &c, config);
                 }
@@ -679,10 +790,12 @@ fn detect_markers_inner(image: &RgbImage, config: &DetectorConfig, keep_line_pie
             None => {
                 let (cx, cy) = ((m.x.round() as usize).min(w - 1), (m.y.round() as usize).min(h - 1));
                 let on_plateau = removal.cleaned[cy * w + cx] as f32 - mean[cy * w + cx] >= config.min_contrast;
-                if !on_plateau && !touches(lines, &removal.filled, w, h, &m) && judge(&mut trace) {
-                    kept.push(m);
-                    if trace.is_some() {
-                        kept_ring.push(dark_ring_all_round(&removal.filled, w, h, &c, config));
+                if !on_plateau && !touches(lines, &removal.filled, w, h, &m) {
+                    if let Some(suspect) = judge(&mut trace) {
+                        kept.push(Marker2D { suspect, ..m });
+                        if trace.is_some() {
+                            kept_ring.push(dark_ring_all_round(&removal.filled, w, h, &c, config));
+                        }
                     }
                 }
             }
@@ -1383,6 +1496,7 @@ fn measure(img: &[u8], w: usize, h: usize, bbox: (usize, usize, usize, usize), c
             minor: minor as f32,
             peak: peak as f32,
             contrast,
+            suspect: false,
         },
         angle,
     })
@@ -1991,6 +2105,7 @@ pub(crate) mod tests {
     fn rules_off(cfg: &DetectorConfig) -> DetectorConfig {
         DetectorConfig {
             reject_line_pieces: false,
+            suspect_line_pieces: false,
             on_line_peak_margin: 0.0,
             line_peak_margin: 0.0,
             line_peak_ceiling: 0.0,
@@ -2104,16 +2219,16 @@ pub(crate) mod tests {
         draw_ellipse_max(&mut img, 840.0, 700.0, 7.0, 5.5, 0.2, 72.0);
 
         let cfg = cross_lines_dark_1280();
-        let before = detect_markers_inner(&img, &cfg, true, None);
+        let before = detect_markers_inner(&img, &cfg, EnvOverride::Off, None);
         assert!(before.len() >= steps.len(), "pre-change detector should emit false rim blobs: {before:?}");
 
         // Rule A alone (line continuation, with image-wide margin disabled) rejects every piece.
         let rule_a_only = DetectorConfig { line_peak_margin: 0.0, line_peak_ceiling: 0.0, ..cfg.clone() };
-        let after_a = detect_markers_inner(&img, &rule_a_only, false, None);
+        let after_a = detect_markers_inner(&img, &rule_a_only, EnvOverride::Config, None);
         assert!(after_a.is_empty(), "Rule A alone should reject all rim step pieces: {after_a:?}");
 
         // Full Dark preset rejects every piece.
-        let after = detect_markers_inner(&img, &cfg, false, None);
+        let after = detect_markers_inner(&img, &cfg, EnvOverride::Config, None);
         assert!(after.is_empty(), "full rule should reject all rim step pieces: {after:?}");
     }
 
@@ -2133,10 +2248,10 @@ pub(crate) mod tests {
         draw_ellipse_max(&mut img, 820.0, 440.0, 12.0, 6.0, 1.2, 108.0);
 
         let cfg = cross_lines_dark_1280();
-        let before = detect_markers_inner(&img, &cfg, true, None);
+        let before = detect_markers_inner(&img, &cfg, EnvOverride::Off, None);
         assert!(before.len() >= 2, "pre-change detector should detect the glue-lump segments: {before:?}");
 
-        let after = detect_markers_inner(&img, &cfg, false, None);
+        let after = detect_markers_inner(&img, &cfg, EnvOverride::Config, None);
         assert!(after.is_empty(), "glue-lump segments must be rejected: {after:?}");
     }
 
@@ -2155,10 +2270,10 @@ pub(crate) mod tests {
         draw_gaussian_arc(&mut img, 850.0, 600.0, 28.0, -0.45, 0.45, 3.2, 92.0);
 
         let cfg = cross_lines_dark_1280();
-        let before = detect_markers_inner(&img, &cfg, true, None);
+        let before = detect_markers_inner(&img, &cfg, EnvOverride::Off, None);
         assert!(!before.is_empty(), "pre-change detector should emit false curved-arc blobs: {before:?}");
 
-        let after = detect_markers_inner(&img, &cfg, false, None);
+        let after = detect_markers_inner(&img, &cfg, EnvOverride::Config, None);
         assert!(after.is_empty(), "curved laser arcs must be rejected: {after:?}");
     }
 
@@ -2217,8 +2332,8 @@ pub(crate) mod tests {
         }
 
         let cfg = cross_lines_dark_1280();
-        let before = detect_markers_inner(&img, &cfg, true, None);
-        let after = detect_markers_inner(&img, &cfg, false, None);
+        let before = detect_markers_inner(&img, &cfg, EnvOverride::Off, None);
+        let after = detect_markers_inner(&img, &cfg, EnvOverride::Config, None);
 
         assert!(before.len() > stickers.len(), "pre-change detector should include false pieces: {} vs {}", before.len(), stickers.len());
         assert_eq!(after.len(), stickers.len(), "expected only the {} real stickers, got {after:?}", stickers.len());
@@ -2254,8 +2369,8 @@ pub(crate) mod tests {
         draw_gaussian_line(&mut img, 902.0, 600.0, 1.15, 1.4, 250.0);
 
         let cfg = cross_lines_dark_1280();
-        let before = detect_markers_inner(&img, &cfg, true, None);
-        let after = detect_markers_inner(&img, &cfg, false, None);
+        let before = detect_markers_inner(&img, &cfg, EnvOverride::Off, None);
+        let after = detect_markers_inner(&img, &cfg, EnvOverride::Config, None);
         assert!(before.len() >= 3, "pre-change should include the 95 rim piece: {before:?}");
         assert_eq!(after.len(), 2, "must keep both real stickers and drop the rim piece: {after:?}");
         for &(x, y) in &[(640.3f32, 300.4f32), (900.5, 600.2)] {
@@ -2270,10 +2385,22 @@ pub(crate) mod tests {
         assert_eq!(LinePiecesEnv::parse(Some("keep")), LinePiecesEnv::Keep);
         assert_eq!(LinePiecesEnv::parse(Some(" KEEP ")), LinePiecesEnv::Keep);
         assert_eq!(LinePiecesEnv::parse(Some("On")), LinePiecesEnv::On);
+        assert_eq!(LinePiecesEnv::parse(Some("suspect")), LinePiecesEnv::Suspect);
+        assert_eq!(LinePiecesEnv::parse(Some(" Suspect ")), LinePiecesEnv::Suspect);
         for other in [None, Some(""), Some("reject"), Some("0"), Some("off")] {
             assert_eq!(LinePiecesEnv::parse(other), LinePiecesEnv::Unset, "{other:?}");
         }
-        assert_eq!((LinePiecesEnv::Keep.forced(), LinePiecesEnv::On.forced(), LinePiecesEnv::Unset.forced()), (Some(false), Some(true), None));
+        assert_eq!(
+            (LinePiecesEnv::Keep.forced(), LinePiecesEnv::On.forced(), LinePiecesEnv::Suspect.forced(), LinePiecesEnv::Unset.forced()),
+            (Some(LinePiecesMode::Off), Some(LinePiecesMode::Reject), Some(LinePiecesMode::Suspect), None)
+        );
+        assert_eq!(LinePiecesMode::parse("off"), Some(LinePiecesMode::Off));
+        assert_eq!(LinePiecesMode::parse("Reject"), Some(LinePiecesMode::Reject));
+        assert_eq!(LinePiecesMode::parse(" suspect "), Some(LinePiecesMode::Suspect));
+        assert_eq!(LinePiecesMode::parse("on"), None);
+        assert_eq!(LinePiecesMode::Off.name(), "off");
+        assert_eq!(LinePiecesMode::Reject.name(), "reject");
+        assert_eq!(LinePiecesMode::Suspect.name(), "suspect");
 
         // Legacy JSON without the new fields deserializes cleanly with all line-piece rules off.
         let legacy = r#"{
@@ -2291,6 +2418,7 @@ pub(crate) mod tests {
         let parsed: DetectorConfig = serde_json::from_str(legacy).expect("legacy DetectorConfig JSON");
         assert_eq!(parsed, DetectorConfig::default());
         assert!(!parsed.reject_line_pieces);
+        assert!(!parsed.suspect_line_pieces);
         assert_eq!((parsed.on_line_peak_margin, parsed.line_peak_margin, parsed.line_peak_ceiling, parsed.round_keep_ratio), (0.0, 0.0, 0.0, 0.0));
     }
 
@@ -2302,10 +2430,10 @@ pub(crate) mod tests {
         draw_gaussian_line(&mut img, 200.0, 256.0, 1.15, 1.4, 88.0);
         draw_ellipse_max(&mut img, 200.0, 256.0, 7.0, 5.5, 0.1, 92.0);
         let cfg = DetectorConfig { min_peak: 25, min_contrast: 15.0, max_bright_ring: 0.1, max_elongation: 5.0, suppress_lines_px: 3, ..cross_lines_dark_1280() };
-        let kept_switch = detect_markers_inner(&img, &cfg, true, None);
-        assert_eq!(kept_switch, detect_markers_inner(&img, &rules_off(&cfg), false, None));
+        let kept_switch = detect_markers_inner(&img, &cfg, EnvOverride::Off, None);
+        assert_eq!(kept_switch, detect_markers_inner(&img, &rules_off(&cfg), EnvOverride::Config, None));
         assert!(!kept_switch.is_empty(), "keep switch should leave the false piece");
-        assert!(detect_markers_inner(&img, &cfg, false, None).is_empty(), "rules on should drop it");
+        assert!(detect_markers_inner(&img, &cfg, EnvOverride::Config, None).is_empty(), "rules on should drop it");
     }
 
     /// A sticker of radius `r` px and drawn grey `peak` on a dark surround, softened by a box
@@ -2332,8 +2460,8 @@ pub(crate) mod tests {
     /// Detections of `cfg` with the rules on and the rules off, and what the rules on did.
     fn on_off(img: &RgbImage, cfg: &DetectorConfig) -> (Vec<Marker2D>, Vec<Marker2D>, DetectionTrace) {
         let mut trace = DetectionTrace::default();
-        let on = detect_markers_inner(img, cfg, false, Some(&mut trace));
-        let off = detect_markers_inner(img, &rules_off(cfg), false, None);
+        let on = detect_markers_inner(img, cfg, EnvOverride::Config, Some(&mut trace));
+        let off = detect_markers_inner(img, &rules_off(cfg), EnvOverride::Config, None);
         (on, off, trace)
     }
 
@@ -2377,7 +2505,7 @@ pub(crate) mod tests {
                                 // (the test bites).
                                 if !trace.rescued.is_empty() {
                                     let no_rescue = DetectorConfig { round_keep_ratio: 0.0, ..cfg.clone() };
-                                    lost_without += usize::from(nearest(&detect_markers_inner(&img, &no_rescue, false, None), 640.3, 512.4).is_none_or(|m| (m.x - old.x).hypot(m.y - old.y) > 0.5));
+                                    lost_without += usize::from(nearest(&detect_markers_inner(&img, &no_rescue, EnvOverride::Config, None), 640.3, 512.4).is_none_or(|m| (m.x - old.x).hypot(m.y - old.y) > 0.5));
                                 }
                             } else if new.is_none() {
                                 limit_cases.push((r, blur, peak, line, crossed, ratio));
@@ -2421,8 +2549,8 @@ pub(crate) mod tests {
         draw_ellipse_max(&mut img, 554.0, 500.0, 14.0, 6.5, 1.5, 96.0);
         draw_soft_sticker(&mut img, 900.3, 300.2, 7.4, 200.0, false, None);
         let rule_b = DetectorConfig { reject_line_pieces: false, on_line_peak_margin: 0.0, round_keep_ratio: 0.0, ..cross_lines_dark_1280() };
-        let off = detect_markers_inner(&img, &rules_off(&rule_b), false, None);
-        let on = detect_markers_inner(&img, &rule_b, false, None);
+        let off = detect_markers_inner(&img, &rules_off(&rule_b), EnvOverride::Config, None);
+        let on = detect_markers_inner(&img, &rule_b, EnvOverride::Config, None);
         let at = |found: &[Marker2D], x: f32, y: f32| found.iter().any(|m| (m.x - x).hypot(m.y - y) < 25.0);
         assert!(at(&off, 554.0, 500.0), "the old detector sees the lump: {off:?}");
         assert!(!at(&on, 554.0, 500.0), "rule B alone drops the lump: {on:?}");
@@ -2430,7 +2558,7 @@ pub(crate) mod tests {
         assert!((a.x - b.x).hypot(a.y - b.y) <= 0.05);
         // The same rule B with the round rule: the lump is not round enough (14 x 6.5) and stays out.
         let with_round = DetectorConfig { round_keep_ratio: 1.3, ..rule_b };
-        assert!(!at(&detect_markers_inner(&img, &with_round, false, None), 554.0, 500.0));
+        assert!(!at(&detect_markers_inner(&img, &with_round, EnvOverride::Config, None), 554.0, 500.0));
     }
 
     #[test]
@@ -2447,7 +2575,7 @@ pub(crate) mod tests {
         assert_eq!(on, off);
         assert!(trace.rescued.iter().any(|r| r.filled_pass), "found on the filled image: {trace:?}");
         let no_round = DetectorConfig { round_keep_ratio: 0.0, ..cfg };
-        assert!(detect_markers_inner(&img, &no_round, false, None).is_empty(), "without the round rule it is dropped");
+        assert!(detect_markers_inner(&img, &no_round, EnvOverride::Config, None).is_empty(), "without the round rule it is dropped");
     }
 
     #[test]

@@ -121,6 +121,11 @@ pub struct Marker3D {
     pub epipolar_error: f32,
     /// Estimated dot diameter (from the ellipse major axis), mm.
     pub diameter_mm: f32,
+    /// Suspect mode only: either of the two detections was flagged [`Marker2D::suspect`] by the
+    /// line-piece rules. The marker is matched, tracked and used for the pose like any other when
+    /// it fits a marker already in the map, but it must not found or confirm a new map marker.
+    #[serde(default)]
+    pub suspect: bool,
 }
 
 /// Matches left and right detections and triangulates them. `depth` (left-image depth map, e.g.
@@ -189,7 +194,14 @@ pub fn match_stereo(left: &[Marker2D], right: &[Marker2D], geo: &StereoGeometry,
         used_l[c.i] = true;
         used_r[c.j] = true;
         let (l, r) = (&left[c.i], &right[c.j]);
-        out.push(Marker3D { position: c.p, left: Vec2::new(l.x, l.y), right: Vec2::new(r.x, r.y), epipolar_error: c.dv, diameter_mm: c.diameter_mm });
+        out.push(Marker3D {
+            position: c.p,
+            left: Vec2::new(l.x, l.y),
+            right: Vec2::new(r.x, r.y),
+            epipolar_error: c.dv,
+            diameter_mm: c.diameter_mm,
+            suspect: l.suspect || r.suspect,
+        });
     }
     // Size consistency: a dot whose true partner is outside the right image can pair with a
     // neighbour on the same row; the wrong depth then gives a wrong physical size. Markers come

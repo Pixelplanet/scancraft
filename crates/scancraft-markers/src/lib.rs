@@ -26,8 +26,8 @@ pub mod tracker;
 
 pub use constellation::{register, MatchConfig, RigidMatch};
 pub use detect::{
-    compare_rules, detect_markers, detect_markers_traced, keep_line_pieces_switch, line_pieces_env, line_pieces_env_value, DetectionTrace, DetectorConfig, LinePiecesEnv, Marker2D, RejectRule, RejectedCandidate, RuleComparison,
-    LINE_PIECES_ENV,
+    compare_rules, detect_markers, detect_markers_traced, keep_line_pieces_switch, line_pieces_env, line_pieces_env_value, DetectionTrace, DetectorConfig, LinePiecesEnv, LinePiecesMode, Marker2D, RejectRule,
+    RejectedCandidate, RuleComparison, LINE_PIECES_ENV,
 };
 pub use global::{refine_map, GlobalMarkerSession, RefineReport};
 pub use library::{MapOrigin, StoredMarkerMap, MIN_MAP_MARKERS};
@@ -35,6 +35,6 @@ pub use map::{align_marker_sets, MapMarker, MarkerMap, MarkerSet, MarkerSetAlign
 pub use split::{CarrierRegion, SceneSplit, SplitReport, Zone};
 pub use stereo::{estimate_right_cx_offset, match_stereo, Marker3D, StereoConfig, StereoGeometry};
 pub use tracker::{
-    DotState, FrameDetection, FrameObservation, FrameReport, MapMode, MarkerDetection, MarkerFrameState, MarkerTracker, MarkerTrackerConfig,
-    SharedObservations, NEW_MARKER_SIGHTINGS, SEED_OBSERVATIONS,
+    DotState, FrameDetection, FrameObservation, FrameReport, FoundedMarker, MapMode, MarkerDetection, MarkerFrameState, MarkerTracker, MarkerTrackerConfig, SharedObservations, NEW_MARKER_SIGHTINGS,
+    SEED_OBSERVATIONS,
 };

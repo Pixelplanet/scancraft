@@ -302,13 +302,14 @@ pub struct PassMeta {
     /// rules, its keyframes (stored every few mm) would lose the surface fewer than three of them
     /// saw ([`tracker_config`]).
     pub dense_marker_fusion: bool,
-    /// The pass's marker detector runs the short laser-line-piece rules
-    /// (`scancraft_markers::MarkerTrackerConfig::cross_lines_dark`, Cross Lines + Dark): set for
-    /// such passes when they are made, saved as the optional pass field `marker_line_pieces` and
-    /// recorded per capture session in `capture.json`. A pass from before the rules has none
-    /// and keeps detecting (when continued, rebuilt or replayed) as it did, so its recorded poses
-    /// are reproduced. `SCANCRAFT_MARKER_LINE_PIECES=keep` makes a new pass start without them.
-    pub marker_line_pieces: bool,
+    /// How the pass's marker detector treats candidates the short laser-line-piece rules distrust
+    /// (Cross Lines + Dark): `off` (the detector as before the rules), `reject` (drop them) or
+    /// `suspect` (keep them flagged; they may not found or confirm a new map marker). Set when the
+    /// pass is made, saved as the optional pass field `marker_line_pieces` and recorded per capture
+    /// session in `capture.json`. A pass from before the rules has none and keeps detecting (when
+    /// continued, rebuilt or replayed) as it did, so its recorded poses are reproduced.
+    /// `SCANCRAFT_MARKER_LINE_PIECES=keep` makes a new pass start without them.
+    pub marker_line_pieces: scancraft_markers::LinePiecesMode,
 }
 
 impl PassMeta {
@@ -354,7 +355,13 @@ impl PassMeta {
 
     /// A pass read from the scan file `source` (unaligned, default merge weight).
     pub fn imported(source: String) -> Self {
-        PassMeta { raw_recording: None, origin: PassOrigin::File { source }, dense_marker_fusion: false, marker_line_pieces: false, ..PassMeta::new(ScanConfig::default(), None, PassStart::Moved) }
+        PassMeta {
+            raw_recording: None,
+            origin: PassOrigin::File { source },
+            dense_marker_fusion: false,
+            marker_line_pieces: scancraft_markers::LinePiecesMode::Off,
+            ..PassMeta::new(ScanConfig::default(), None, PassStart::Moved)
+        }
     }
 }
 
@@ -1049,8 +1056,8 @@ pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path
                 } else {
                     other.remove(DENSE_MARKER_FUSION_FIELD);
                 }
-                if p.meta.marker_line_pieces {
-                    other.insert(MARKER_LINE_PIECES_FIELD.to_string(), serde_json::Value::Bool(true));
+                if p.meta.marker_line_pieces != scancraft_markers::LinePiecesMode::Off {
+                    other.insert(MARKER_LINE_PIECES_FIELD.to_string(), serde_json::Value::String(p.meta.marker_line_pieces.name().into()));
                 } else {
                     other.remove(MARKER_LINE_PIECES_FIELD);
                 }
@@ -1203,7 +1210,15 @@ pub fn load(path: &Path) -> Result<StoredProject, String> {
                 // version that does not know the flag.
                 track_basis: record.other.get(TRACK_BASIS_FIELD).and_then(|v| v.as_str()).and_then(track_basis_from_name),
                 dense_marker_fusion: record.other.get(DENSE_MARKER_FUSION_FIELD).and_then(|v| v.as_bool()).unwrap_or(false),
-                marker_line_pieces: record.other.get(MARKER_LINE_PIECES_FIELD).and_then(|v| v.as_bool()).unwrap_or(false),
+                marker_line_pieces: record
+                    .other
+                    .get(MARKER_LINE_PIECES_FIELD)
+                    .and_then(|v| {
+                        // Current files hold the mode name; files from before the modes hold `true`
+                        // (the reject mode) or nothing.
+                        v.as_str().and_then(scancraft_markers::LinePiecesMode::parse).or_else(|| v.as_bool().map(|b| if b { scancraft_markers::LinePiecesMode::Reject } else { scancraft_markers::LinePiecesMode::Off }))
+                    })
+                    .unwrap_or(scancraft_markers::LinePiecesMode::Off),
                 object_set: record.other.get(OBJECT_SET_FIELD).and_then(|v| v.as_bool()).unwrap_or(false)
                     && match edit.as_deref() {
                         Some(e) => record.other.get(OBJECT_SET_SURFACE_FIELD).and_then(|v| v.as_str()) == Some(surface_fingerprint(e).as_str()),
@@ -1299,8 +1314,9 @@ pub const THROUGH_WALL_FIELD: &str = "through_wall";
 pub const DENSE_MARKER_FUSION_FIELD: &str = "dense_marker_fusion";
 
 /// Project file field of a pass whose marker detector runs the short laser-line-piece rules
-/// ([`PassMeta::marker_line_pieces`]): `true`. Optional; passes from before the rules have none and
-/// are rebuilt, continued and replayed without them.
+/// ([`PassMeta::marker_line_pieces`]): the mode name (`"reject"` / `"suspect"`; `"off"` is not
+/// written). Optional; passes from before the rules have none and are rebuilt, continued and
+/// replayed without them. Files from before the modes hold `true` there (the reject mode).
 pub const MARKER_LINE_PIECES_FIELD: &str = "marker_line_pieces";
 
 /// The pass field that holds what the live mask's tracker model was made on
@@ -1927,20 +1943,21 @@ mod tests {
     }
 
     #[test]
-    fn the_marker_line_pieces_flag_is_saved_and_old_files_have_none() {
+    fn the_marker_line_pieces_mode_is_saved_and_old_files_have_none() {
+        use scancraft_markers::LinePiecesMode;
         let dir = std::env::temp_dir().join(format!("scancraft-app-line-pieces-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let s = surface();
-        let pass = |id: u32, flag: bool| {
+        let pass = |id: u32, mode: LinePiecesMode| {
             let mut meta = PassMeta::imported(format!("{id}.ply"));
-            meta.marker_line_pieces = flag;
+            meta.marker_line_pieces = mode;
             StoredPass { id, name: format!("p{id}"), frames: 0, visible: true, meta, keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() }
         };
         let project = StoredProject {
             name: "LinePieces".into(),
             reference: Some(1),
-            next_pass_id: 3,
-            passes: vec![pass(1, true), pass(2, false)],
+            next_pass_id: 4,
+            passes: vec![pass(1, LinePiecesMode::Reject), pass(2, LinePiecesMode::Off), pass(3, LinePiecesMode::Suspect)],
             merged: None,
             merged_table_cut: None,
             cleaned: None,
@@ -1949,32 +1966,41 @@ mod tests {
             notes: String::new(),
         };
         save(&dir, &project).unwrap();
-        let flags: Vec<_> = load(&dir).unwrap().passes.iter().map(|p| p.meta.marker_line_pieces).collect();
-        assert_eq!(flags, vec![true, false]);
+        let modes: Vec<_> = load(&dir).unwrap().passes.iter().map(|p| p.meta.marker_line_pieces).collect();
+        assert_eq!(modes, vec![LinePiecesMode::Reject, LinePiecesMode::Off, LinePiecesMode::Suspect]);
         let file = files::locate(&dir).unwrap().file;
         let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        assert!(json["passes"][1].get(MARKER_LINE_PIECES_FIELD).is_none(), "written only when set");
+        assert_eq!(json["passes"][0].get(MARKER_LINE_PIECES_FIELD).and_then(|v| v.as_str()), Some("reject"));
+        assert!(json["passes"][1].get(MARKER_LINE_PIECES_FIELD).is_none(), "written only when on");
+        assert_eq!(json["passes"][2].get(MARKER_LINE_PIECES_FIELD).and_then(|v| v.as_str()), Some("suspect"));
+        // A file from before the modes holds `true` (the reject mode) or nothing.
+        json["passes"][0][MARKER_LINE_PIECES_FIELD] = serde_json::Value::Bool(true);
         for p in json["passes"].as_array_mut().unwrap() {
-            p.as_object_mut().unwrap().remove(MARKER_LINE_PIECES_FIELD);
+            if p.get(MARKER_LINE_PIECES_FIELD).and_then(|v| v.as_str()) == Some("suspect") {
+                p.as_object_mut().unwrap().remove(MARKER_LINE_PIECES_FIELD);
+            }
         }
         std::fs::write(&file, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
-        assert!(load(&dir).unwrap().passes.iter().all(|p| !p.meta.marker_line_pieces), "an older file: the old detector");
+        let modes: Vec<_> = load(&dir).unwrap().passes.iter().map(|p| p.meta.marker_line_pieces).collect();
+        assert_eq!(modes, vec![LinePiecesMode::Reject, LinePiecesMode::Off, LinePiecesMode::Off], "bool true reads as reject, absent as off");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_new_pass_has_the_line_piece_rules_off_by_default() {
         use scancraft_driver::{LightSource, ObjectType, ScanConfig, TrackingMode};
+        use scancraft_markers::LinePiecesMode;
         // Without SCANCRAFT_MARKER_LINE_PIECES in the environment of the test run: off by default
-        // since 2026-12-17 (they lost stickers crossed by a laser line on a recorded top pass).
+        // since 2026-12-17 (the reject mode lost stickers crossed by a laser line on a recorded top
+        // pass; the suspect mode is built for the owner's check, 2026-12-22).
         if scancraft_markers::line_pieces_env() != scancraft_markers::LinePiecesEnv::Unset {
             return;
         }
         let cfg = |light, object| ScanConfig { light, object, tracking: TrackingMode::Marker, ..ScanConfig::default() };
         for (light, object) in [(LightSource::CrossLines, ObjectType::Dark), (LightSource::CrossLines, ObjectType::General), (LightSource::CrossLines, ObjectType::Outdoor), (LightSource::SingleLine, ObjectType::Dark), (LightSource::ParallelLines, ObjectType::Dark), (LightSource::FullFieldHd, ObjectType::Dark)] {
-            assert!(!PassMeta::new(cfg(light, object), None, PassStart::Moved).marker_line_pieces, "{light:?} {object:?}");
+            assert_eq!(PassMeta::new(cfg(light, object), None, PassStart::Moved).marker_line_pieces, LinePiecesMode::Off, "{light:?} {object:?}");
         }
-        assert!(!PassMeta::imported("x.ply".into()).marker_line_pieces);
+        assert_eq!(PassMeta::imported("x.ply".into()).marker_line_pieces, LinePiecesMode::Off);
     }
 
     #[test]

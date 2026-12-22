@@ -1370,12 +1370,13 @@ pub struct PipelineOptions {
     pub transport: Option<scancraft_driver::DeviceTransport>,
     /// Placement and fusion of marker-tracked dense depth ([`depth_timing`]).
     pub marker_depth: MarkerDepthChoice,
-    /// The pass was captured with the short laser-line-piece rules of the marker detector (Cross
-    /// Lines + Dark, [`marker_line_pieces_effective`]). `false` (the default) runs the detector as
-    /// it was before the rules: what a pass captured before them replays with. The app sets it from
-    /// the pass (`PassMeta::marker_line_pieces`, the optional pass field of the same name) and
-    /// the capture record keeps it per session.
-    pub marker_line_pieces: bool,
+    /// How the pass's marker detector treats candidates the short laser-line-piece rules distrust
+    /// (Cross Lines + Dark, [`marker_line_pieces_effective`]): `off` runs the detector as it was
+    /// before the rules (what a pass captured before them replays with), `reject` drops distrusted
+    /// candidates, `suspect` keeps them flagged (they may not found or confirm a new map marker).
+    /// The app sets it from the pass (`PassMeta::marker_line_pieces`, the optional pass field of
+    /// the same name) and the capture record keeps it per session.
+    pub marker_line_pieces: scancraft_markers::LinePiecesMode,
 }
 
 /// The step of the Global Marker workflow a pass with Global Marker tracking runs
@@ -1541,14 +1542,19 @@ fn seeded(mut tracker: scancraft_markers::MarkerTracker, seed: &Option<scancraft
 
 /// Marker tracker settings for a light source and object preset:
 /// - Single Line lights the markers dimly (`MarkerTrackerConfig::single_line`);
-/// - Cross Lines + Dark with `line_pieces` on gets the short laser-line-piece rules
-///   (`MarkerTrackerConfig::cross_lines_dark`), the one place they were diagnosed;
+/// - Cross Lines + Dark with a line-piece mode on gets the short laser-line-piece rules
+///   (`MarkerTrackerConfig::cross_lines_dark`, in suspect mode `cross_lines_dark_suspect`), the one
+///   place they were diagnosed;
 /// - every other combination (Cross Lines with General / Reflective / Outdoor, Parallel Lines,
 ///   non-laser modes) uses `MarkerTrackerConfig::default`, detecting exactly as before the rules.
-pub fn marker_config(light: LightSource, object: scancraft_driver::ObjectType, line_pieces: bool) -> scancraft_markers::MarkerTrackerConfig {
+pub fn marker_config(light: LightSource, object: scancraft_driver::ObjectType, mode: scancraft_markers::LinePiecesMode) -> scancraft_markers::MarkerTrackerConfig {
+    use scancraft_markers::LinePiecesMode;
     match light {
         LightSource::SingleLine => scancraft_markers::MarkerTrackerConfig::single_line(),
-        _ if line_pieces && marker_line_pieces_apply(light, object) => scancraft_markers::MarkerTrackerConfig::cross_lines_dark(),
+        _ if mode != LinePiecesMode::Off && marker_line_pieces_apply(light, object) => match mode {
+            LinePiecesMode::Suspect => scancraft_markers::MarkerTrackerConfig::cross_lines_dark_suspect(),
+            _ => scancraft_markers::MarkerTrackerConfig::cross_lines_dark(),
+        },
         _ => Default::default(),
     }
 }
@@ -1558,40 +1564,72 @@ pub fn marker_line_pieces_apply(light: LightSource, object: scancraft_driver::Ob
     light == LightSource::CrossLines && object == scancraft_driver::ObjectType::Dark
 }
 
-/// Whether a new pass of `config` is captured with the line-piece rules: only when they exist for
-/// it and `SCANCRAFT_MARKER_LINE_PIECES=on` is set. Off by default since 2026-12-17: replayed on
-/// the owner's Dark recordings, the rules fixed the pass with false rim / glue entries (frames more
-/// than 2 mm off the cleaned reference 115 -> 10) but dropped bright round stickers crossed by a
-/// laser line on the top pass (`line-crossing` / `line-arms`: 7 -> 32 frames more than 2 mm off, up
-/// to 17 mm), so the margins need another round before they can be on. The value for the optional
-/// pass field `marker_line_pieces`.
-pub fn marker_line_pieces_default(config: &ScanConfig) -> bool {
-    marker_line_pieces_apply(config.light, config.object) && scancraft_markers::line_pieces_env() == scancraft_markers::LinePiecesEnv::On
+/// The mode new passes are captured with when the environment does not override it. **Off until
+/// the owner has checked his recordings** (2026-12-22, §3.6): the reject mode dropped real
+/// stickers crossed by a laser line on one pass, and the suspect mode is built for that check.
+/// This is the one constant the owner flips to turn a mode on for new passes;
+/// `SCANCRAFT_MARKER_LINE_PIECES` (`on` / `suspect` / `keep`) overrides it per process.
+pub const NEW_PASS_LINE_PIECES_MODE: scancraft_markers::LinePiecesMode = scancraft_markers::LinePiecesMode::Off;
+
+/// The mode a new pass of `config` is captured with: only when the rules exist for it, and then
+/// what `SCANCRAFT_MARKER_LINE_PIECES` asks for (`on` = reject, `suspect` = suspect, `keep` =
+/// off) or, unset, [`NEW_PASS_LINE_PIECES_MODE`]. The value for the optional pass field
+/// `marker_line_pieces`.
+pub fn marker_line_pieces_default(config: &ScanConfig) -> scancraft_markers::LinePiecesMode {
+    use scancraft_markers::{LinePiecesEnv, LinePiecesMode};
+    if !marker_line_pieces_apply(config.light, config.object) {
+        return LinePiecesMode::Off;
+    }
+    match scancraft_markers::line_pieces_env() {
+        LinePiecesEnv::Keep => LinePiecesMode::Off,
+        LinePiecesEnv::On => LinePiecesMode::Reject,
+        LinePiecesEnv::Suspect => LinePiecesMode::Suspect,
+        LinePiecesEnv::Unset => NEW_PASS_LINE_PIECES_MODE,
+    }
 }
 
-/// Whether a pipeline of `config` runs with the rules, given what the pass asks for
-/// (`requested`: the pass's own setting, [`PipelineOptions::marker_line_pieces`]): they must exist
-/// for the scan, and `SCANCRAFT_MARKER_LINE_PIECES` overrides the pass (`keep` off, `on` on, for
-/// A/B replays of recordings).
-pub fn marker_line_pieces_effective(config: &ScanConfig, requested: bool) -> bool {
-    marker_line_pieces_apply(config.light, config.object) && scancraft_markers::line_pieces_env().forced().unwrap_or(requested)
+/// The mode a pipeline of `config` runs with, given what the pass asks for (`requested`: the
+/// pass's own setting, [`PipelineOptions::marker_line_pieces`]): the rules must exist for the
+/// scan, and `SCANCRAFT_MARKER_LINE_PIECES` overrides the pass (`keep` off, `on` reject,
+/// `suspect` suspect, for A/B replays of recordings).
+pub fn marker_line_pieces_effective(config: &ScanConfig, requested: scancraft_markers::LinePiecesMode) -> scancraft_markers::LinePiecesMode {
+    if !marker_line_pieces_apply(config.light, config.object) {
+        return scancraft_markers::LinePiecesMode::Off;
+    }
+    scancraft_markers::line_pieces_env().forced().unwrap_or(requested)
 }
 
 /// What the capture record keeps about the rules of a session (`capture.json`, session settings
-/// key `marker_line_pieces`): whether they ran, every parameter and the value of
-/// `SCANCRAFT_MARKER_LINE_PIECES`. A replay reads `enabled`.
-pub fn marker_line_pieces_record(config: &ScanConfig, requested: bool) -> serde_json::Value {
-    let on = marker_line_pieces_effective(config, requested);
-    let mut v = marker_config(config.light, config.object, on).line_pieces_json();
+/// key `marker_line_pieces`): the mode they ran in, every parameter and the value of
+/// `SCANCRAFT_MARKER_LINE_PIECES`. A replay reads `mode` (older records have only `enabled`).
+pub fn marker_line_pieces_record(config: &ScanConfig, requested: scancraft_markers::LinePiecesMode) -> serde_json::Value {
+    let mode = marker_line_pieces_effective(config, requested);
+    let mut v = marker_config(config.light, config.object, mode).line_pieces_json();
     v["env"] = scancraft_markers::line_pieces_env_value().map_or(serde_json::Value::Null, serde_json::Value::String);
-    v["requested"] = requested.into();
+    v["requested"] = requested.name().into();
     v
 }
 
-/// Whether a recorded session ran with the rules: its record's `marker_line_pieces.enabled`
-/// (a session without the key, captured before the rules, did not).
+/// The mode a recorded session ran with: its record's `marker_line_pieces.mode`; a record from
+/// before the modes has only `enabled` (true = reject, false or absent = off), and a session
+/// without the key, captured before the rules, ran off.
+pub fn marker_line_pieces_mode_recorded(settings: &serde_json::Value) -> scancraft_markers::LinePiecesMode {
+    use scancraft_markers::LinePiecesMode;
+    let record = settings.get("marker_line_pieces");
+    if let Some(mode) = record.and_then(|v| v.get("mode")).and_then(|v| v.as_str()).and_then(LinePiecesMode::parse) {
+        return mode;
+    }
+    if record.and_then(|v| v.get("enabled")).and_then(serde_json::Value::as_bool).unwrap_or(false) {
+        LinePiecesMode::Reject
+    } else {
+        LinePiecesMode::Off
+    }
+}
+
+/// Whether a recorded session ran with the rules at all (any mode but off):
+/// [`marker_line_pieces_mode_recorded`] != off.
 pub fn marker_line_pieces_recorded(settings: &serde_json::Value) -> bool {
-    settings.get("marker_line_pieces").and_then(|v| v.get("enabled")).and_then(serde_json::Value::as_bool).unwrap_or(false)
+    marker_line_pieces_mode_recorded(settings) != scancraft_markers::LinePiecesMode::Off
 }
 
 #[cfg(test)]
@@ -1600,44 +1638,65 @@ mod tests {
     fn single_line_gets_the_dim_marker_settings() {
         use super::marker_config;
         use scancraft_driver::ObjectType;
+        use scancraft_markers::LinePiecesMode;
         for obj in [ObjectType::General, ObjectType::Dark, ObjectType::Reflective, ObjectType::Outdoor] {
-            for rules in [false, true] {
-                assert_eq!(marker_config(LightSource::SingleLine, obj, rules), scancraft_markers::MarkerTrackerConfig::single_line(), "{obj:?}");
+            for mode in [LinePiecesMode::Off, LinePiecesMode::Reject, LinePiecesMode::Suspect] {
+                assert_eq!(marker_config(LightSource::SingleLine, obj, mode), scancraft_markers::MarkerTrackerConfig::single_line(), "{obj:?}");
             }
         }
-        // Only Cross Lines + Dark, and only for a pass captured with the rules, gets them.
-        assert_eq!(marker_config(LightSource::CrossLines, ObjectType::Dark, true), scancraft_markers::MarkerTrackerConfig::cross_lines_dark());
-        for rules in [false, true] {
+        // Only Cross Lines + Dark, and only for a pass captured with a mode on, gets the rules.
+        assert_eq!(marker_config(LightSource::CrossLines, ObjectType::Dark, LinePiecesMode::Reject), scancraft_markers::MarkerTrackerConfig::cross_lines_dark());
+        assert_eq!(marker_config(LightSource::CrossLines, ObjectType::Dark, LinePiecesMode::Suspect), scancraft_markers::MarkerTrackerConfig::cross_lines_dark_suspect());
+        for mode in [LinePiecesMode::Off, LinePiecesMode::Reject, LinePiecesMode::Suspect] {
             for obj in [ObjectType::General, ObjectType::Reflective, ObjectType::Outdoor] {
-                assert_eq!(marker_config(LightSource::CrossLines, obj, rules), scancraft_markers::MarkerTrackerConfig::default(), "{obj:?} {rules}");
+                assert_eq!(marker_config(LightSource::CrossLines, obj, mode), scancraft_markers::MarkerTrackerConfig::default(), "{obj:?} {mode:?}");
             }
             for light in [LightSource::FullFieldHd, LightSource::ParallelLines, LightSource::VcselRapid] {
-                assert_eq!(marker_config(light, ObjectType::Dark, rules), scancraft_markers::MarkerTrackerConfig::default(), "{light:?}");
+                assert_eq!(marker_config(light, ObjectType::Dark, mode), scancraft_markers::MarkerTrackerConfig::default(), "{light:?}");
             }
         }
         // A Dark pass without the rules (captured before them) detects as before.
-        assert_eq!(marker_config(LightSource::CrossLines, ObjectType::Dark, false), scancraft_markers::MarkerTrackerConfig::cross_lines_dark().without_line_pieces());
+        assert_eq!(
+            marker_config(LightSource::CrossLines, ObjectType::Dark, LinePiecesMode::Off),
+            scancraft_markers::MarkerTrackerConfig::cross_lines_dark().without_line_pieces()
+        );
     }
 
     #[test]
     fn the_line_piece_setting_of_a_pass_is_recorded_and_read_back() {
         use scancraft_driver::ObjectType;
+        use scancraft_markers::LinePiecesMode;
         let dark = ScanConfig { light: LightSource::CrossLines, object: ObjectType::Dark, tracking: TrackingMode::Marker, ..ScanConfig::default() };
         let general = ScanConfig { object: ObjectType::General, ..dark.clone() };
         // Without the environment variable (these tests run with it unset).
         if scancraft_markers::line_pieces_env() == scancraft_markers::LinePiecesEnv::Unset {
-            assert!(!super::marker_line_pieces_default(&dark), "off by default until the margins keep crossed stickers");
-            assert!(!super::marker_line_pieces_default(&general));
-            assert!(super::marker_line_pieces_effective(&dark, true) && !super::marker_line_pieces_effective(&dark, false));
-            assert!(!super::marker_line_pieces_effective(&general, true), "the rules exist for Dark only");
-            let on = super::marker_line_pieces_record(&dark, true);
-            assert_eq!((on["enabled"].as_bool(), on["requested"].as_bool(), on["line_peak_margin"].as_f64()), (Some(true), Some(true), Some(50.0)));
+            assert_eq!(super::marker_line_pieces_default(&dark), LinePiecesMode::Off, "off by default until the owner checks his recordings");
+            assert_eq!(super::marker_line_pieces_default(&general), LinePiecesMode::Off);
+            assert_eq!(super::marker_line_pieces_effective(&dark, LinePiecesMode::Reject), LinePiecesMode::Reject);
+            assert_eq!(super::marker_line_pieces_effective(&dark, LinePiecesMode::Suspect), LinePiecesMode::Suspect);
+            assert_eq!(super::marker_line_pieces_effective(&dark, LinePiecesMode::Off), LinePiecesMode::Off);
+            assert_eq!(super::marker_line_pieces_effective(&general, LinePiecesMode::Suspect), LinePiecesMode::Off, "the rules exist for Dark only");
+            let on = super::marker_line_pieces_record(&dark, LinePiecesMode::Reject);
+            assert_eq!(
+                (on["enabled"].as_bool(), on["mode"].as_str(), on["requested"].as_str(), on["line_peak_margin"].as_f64()),
+                (Some(true), Some("reject"), Some("reject"), Some(50.0))
+            );
             assert!(on["env"].is_null());
-            assert!(super::marker_line_pieces_recorded(&serde_json::json!({ "marker_line_pieces": on })));
-            let off = super::marker_line_pieces_record(&dark, false);
+            assert_eq!(super::marker_line_pieces_mode_recorded(&serde_json::json!({ "marker_line_pieces": on })), LinePiecesMode::Reject);
+            let suspect = super::marker_line_pieces_record(&dark, LinePiecesMode::Suspect);
+            assert_eq!((suspect["enabled"].as_bool(), suspect["mode"].as_str()), (Some(true), Some("suspect")));
+            assert_eq!(super::marker_line_pieces_mode_recorded(&serde_json::json!({ "marker_line_pieces": suspect })), LinePiecesMode::Suspect);
+            let off = super::marker_line_pieces_record(&dark, LinePiecesMode::Off);
+            assert_eq!(super::marker_line_pieces_mode_recorded(&serde_json::json!({ "marker_line_pieces": off })), LinePiecesMode::Off);
             assert!(!super::marker_line_pieces_recorded(&serde_json::json!({ "marker_line_pieces": off })));
+            // A record from before the modes has only `enabled`.
+            let old_on = serde_json::json!({ "marker_line_pieces": { "enabled": true } });
+            assert_eq!(super::marker_line_pieces_mode_recorded(&old_on), LinePiecesMode::Reject);
+            assert!(super::marker_line_pieces_recorded(&old_on));
         }
         // A session record from before the rules has no key: rules off.
+        assert_eq!(super::marker_line_pieces_mode_recorded(&serde_json::json!({ "min_mm": 150.0 })), LinePiecesMode::Off);
+        assert_eq!(super::marker_line_pieces_mode_recorded(&serde_json::Value::Null), LinePiecesMode::Off);
         assert!(!super::marker_line_pieces_recorded(&serde_json::json!({ "min_mm": 150.0 })));
         assert!(!super::marker_line_pieces_recorded(&serde_json::Value::Null));
     }
