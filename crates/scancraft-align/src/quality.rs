@@ -707,13 +707,19 @@ const MIN_JUDGED: usize = 200;
 /// The visibility conflict of `transform` for passes without views, from the surfaces alone: the
 /// larger of the shares either pass puts over what the other one shows of the side it was scanned
 /// from ([`stands_over`]). `sides` are the directions the source and the target were mostly scanned
-/// from. The larger one, not the mean: a part over a bare turntable is a small share of the scan
-/// with the turntable in it. Up to what a Good placement may have it is 0: this measure is coarse,
-/// right placements of real scans reach 0.05, and that must not rank them against each other.
+/// from; it is 0 unless those are about the same. A part that was turned over between the scans has
+/// the table of one in front of what the other one saw, and rightly so. The larger share, not the
+/// mean: a part over a bare turntable is a small share of the scan with the turntable in it. Up to what
+/// a Good placement may have it is 0: this measure is coarse, right placements of real scans reach
+/// 0.05, and that must not rank them against each other.
 pub(crate) fn estimated_conflict(src: &[Oriented], tgt: &[Oriented], transform: &Transform, sides: (Option<Vec3>, Option<Vec3>), tolerance_mm: f32) -> f32 {
+    let (Some(from), Some(to)) = sides else { return 0.0 };
+    if (transform.rotation * from).dot(to) < 0.5 {
+        return 0.0;
+    }
     let share = |(judged, over): (usize, usize)| if judged < MIN_JUDGED { 0.0 } else { over as f32 / judged as f32 };
-    let over = |points: &[Oriented], other: &[Oriented], t: &Transform, side: Option<Vec3>| side.map_or(0.0, |s| share(stands_over(points, other, t, s, tolerance_mm)));
-    let (forward, back) = rayon::join(|| over(src, tgt, transform, sides.1), || over(tgt, src, &transform.inverse(), sides.0));
+    let back = transform.inverse();
+    let (forward, back) = rayon::join(|| share(stands_over(src, tgt, transform, to, tolerance_mm)), || share(stands_over(tgt, src, &back, from, tolerance_mm)));
     let conflict = forward.max(back);
     if conflict <= CLEAN_CONFLICT { 0.0 } else { conflict }
 }
@@ -829,6 +835,8 @@ mod tests {
         let moved = block_on_a_table(32..52);
         assert!(evaluate(&block, &moved, &Transform::default(), QualityConfig::for_sample(1.0)).overlap > 0.7);
         assert!(conflict(&block, &moved) > 0.1, "{}", conflict(&block, &moved));
+        // Scans from different sides cannot judge each other.
+        assert_eq!(estimated_conflict(&block.points, &moved.points, &Transform::default(), (Some(Vec3::Z), Some(Vec3::X)), 3.0), 0.0);
         // What the other scan does not cover says nothing.
         let mut half = block.clone();
         half.points.retain(|(p, _)| p.x > 28.0);

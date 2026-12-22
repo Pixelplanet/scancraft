@@ -275,7 +275,7 @@ fn a_part_turned_over_without_table_planes_is_right_or_asks() {
     assert!(o.right() || o.asks(), "{o:?}");
 }
 
-// ----------------------------------------------------- case 9: a perforated plate turned over
+// ----------------------------------------------------- case 13: a perforated plate turned over
 
 /// One face (z = 0, seen from +z) of a 100 x 80 x 3 mm plate with 3 mm holes every 6 mm and a
 /// 10 x 16 mm notch in the middle of its +x edge, with its side walls and the 0.4 mm `stickers`.
@@ -310,7 +310,7 @@ fn perforated_plate(seed: u64, stickers: &[(f32, f32)]) -> PassCloud {
     PassCloud { points: s.points, ..Default::default() }
 }
 
-/// Case 9: the two faces share only walls; laid onto each other they overlap almost whole, and only
+/// Case 13: the two faces share only walls; laid onto each other they overlap almost whole, and only
 /// the stickers disagree. The notch rules out the half turn, but it says nothing about which side
 /// is up, so it must not make the result look settled.
 #[test]
