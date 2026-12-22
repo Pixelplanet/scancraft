@@ -1,0 +1,18 @@
+[package]
+name = "scancraft-tsdf"
+description = "Fuses depth frames with known poses into a directional truncated signed distance volume"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+scancraft-core.workspace = true
+scancraft-mesh.workspace = true
+glam.workspace = true
+rayon.workspace = true
+serde.workspace = true
+bytemuck.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
