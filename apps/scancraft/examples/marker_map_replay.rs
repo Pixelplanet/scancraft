@@ -5,11 +5,17 @@
 //! and the frame it joined, then how many frames later (or earlier) each marker joins than with
 //! the rules off. Suspect mode must found no entry the rules distrust (a comb of line pieces never
 //! joins); the delay shows what leaving suspect sightings out of the count costs a real new marker.
+//! It also prints the frames with a fixed pose in one run only (frames a mode loses or gains), how
+//! many frames needed helpers (suspect dots outside the map), and how far the two runs' poses are
+//! apart. Where they part, look which run is right: with the rules off line pieces can carry poses.
 //!
 //! `cargo run --release -p scancraft --example marker_map_replay -- <pass dir> [max frames] [--mode off|reject|suspect] [--sightings N]`
 //!
 //! `max frames` limits the replay; `--sightings N` sets `new_marker_sightings` (default
 //! `NEW_MARKER_SIGHTINGS`, env `SIGHTINGS`; 1 = the first-sighting rule of before 2026-12-09).
+//! `--mode` does not go with `SCANCRAFT_MARKER_LINE_PIECES`, which the detector obeys over it.
+//! A turntable pass is replayed with the turntable split, by motion and marker layers only: the
+//! depth's turntable region is not computed here.
 //! Works on compressed and plain recordings (`raw.bin`).
 
 use std::path::PathBuf;
@@ -17,7 +23,7 @@ use std::sync::Arc;
 
 use glam::Vec3;
 use scancraft_core::math::Transform;
-use scancraft_markers::{FoundedMarker, LinePiecesMode, MarkerTracker, MarkerTrackerConfig};
+use scancraft_markers::{FoundedMarker, LinePiecesEnv, LinePiecesMode, MarkerTracker, MarkerTrackerConfig};
 
 fn flatness(label: &str, pts: &[Vec3]) {
     let n = pts.len();
@@ -59,23 +65,32 @@ fn arg_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 struct Run {
     tracker: MarkerTracker,
     pose: Transform,
-    fixed: usize,
-    frames: usize,
+    /// Per frame: the fixed pose.
+    fixed: Vec<Option<Transform>>,
+    /// Frames whose fixed pose needed helpers.
+    helped: usize,
 }
 
 impl Run {
-    fn new(config: MarkerTrackerConfig) -> Self {
-        Self { tracker: MarkerTracker::new(config), pose: Transform::default(), fixed: 0, frames: 0 }
+    fn new(config: MarkerTrackerConfig, turntable: bool) -> Self {
+        let mut tracker = MarkerTracker::new(config);
+        if turntable {
+            tracker.enable_turntable_split();
+        }
+        Self { tracker, pose: Transform::default(), fixed: Vec::new(), helped: 0 }
     }
 
     fn feed(&mut self, frame: &scancraft_core::SensorFrame) {
-        self.frames += 1;
-        if let Some(h) = self.tracker.estimate(frame, &self.pose) {
-            if h.kind == scancraft_slam::HintKind::Fixed {
-                self.pose = h.pose;
-                self.fixed += 1;
-            }
+        let fixed = self.tracker.estimate(frame, &self.pose).filter(|h| h.kind == scancraft_slam::HintKind::Fixed).map(|h| h.pose);
+        if let Some(pose) = fixed {
+            self.pose = pose;
+            self.helped += usize::from(self.tracker.report().helpers > 0);
         }
+        self.fixed.push(fixed);
+    }
+
+    fn fixed_frames(&self) -> usize {
+        self.fixed.iter().flatten().count()
     }
 
     fn founded(&self) -> Vec<FoundedMarker> {
@@ -98,6 +113,10 @@ fn main() {
     let cal = Arc::new(scancraft_driver_revopoint::offline::calibration_from_files(&files).unwrap());
 
     let recorded = scancraft_pipeline::marker_line_pieces_mode_recorded(&rec["captures"][0]["settings"]);
+    if arg_value(&args, "--mode").is_some() && scancraft_markers::line_pieces_env() != LinePiecesEnv::Unset {
+        eprintln!("--mode does not go with SCANCRAFT_MARKER_LINE_PIECES (the detector would run that instead): unset the variable");
+        std::process::exit(2);
+    }
     let mode = match arg_value(&args, "--mode") {
         Some(v) => LinePiecesMode::parse(v).unwrap_or_else(|| {
             eprintln!("unknown --mode {v:?}; expected off, reject or suspect");
@@ -121,8 +140,9 @@ fn main() {
     );
 
     let cfg_for = |m: LinePiecesMode| MarkerTrackerConfig { new_marker_sightings: sightings, ..scancraft_pipeline::marker_config(config.light, config.object, m) };
-    let mut off = Run::new(cfg_for(LinePiecesMode::Off));
-    let mut run = Run::new(cfg_for(mode));
+    let turntable = config.turntable_mode.is_turntable();
+    let mut off = Run::new(cfg_for(LinePiecesMode::Off), turntable);
+    let mut run = Run::new(cfg_for(mode), turntable);
 
     let main = std::fs::File::open(pass.join("raw.bin")).unwrap();
     let mut idx = 0usize;
@@ -138,7 +158,7 @@ fn main() {
     .unwrap();
 
     for (label, r) in [("rules off", &off), (mode.name(), &run)] {
-        println!("\n== {label}: {} frames, {} fixed ==", r.frames, r.fixed);
+        println!("\n== {label}: {} frames, {} fixed, {} of them with helpers ==", r.fixed.len(), r.fixed_frames(), r.helped);
         let map = r.tracker.map().lock().unwrap().clone();
         flatness(&format!("{label} map"), &map.positions());
         let founded = r.founded();
@@ -149,6 +169,28 @@ fn main() {
                 f.id, f.frame, f.trusted_sightings, f.suspect_sightings, f.position.x, f.position.y, f.position.z
             );
         }
+    }
+
+    // The poses of the two runs, both in the frame of their first common fixed pose, compared at a
+    // point 300 mm in front of the scanner.
+    let both: Vec<(usize, Transform, Transform)> = off.fixed.iter().zip(&run.fixed).enumerate().filter_map(|(i, (a, b))| Some((i, (*a)?, (*b)?))).collect();
+    let only = |a: &Run, b: &Run| a.fixed.iter().zip(&b.fixed).filter(|(a, b)| a.is_some() && b.is_none()).count();
+    println!("\n== poses: {} frames fixed in both runs, {} only with the rules off, {} only in mode {} ==", both.len(), only(&off, &run), only(&run, &off), mode.name());
+    if let Some(&(_, a0, b0)) = both.first() {
+        let at = Vec3::new(0.0, 300.0, 0.0);
+        let place = |origin: &Transform, pose: &Transform| origin.inverse().transform_point3(pose.transform_point3(at));
+        let mut apart: Vec<(f32, usize)> = both.iter().map(|(i, a, b)| (place(&a0, a).distance(place(&b0, b)), *i)).collect();
+        let first = apart.iter().find(|d| d.0 > 2.0).map(|d| d.1);
+        apart.sort_by(|a, b| a.0.total_cmp(&b.0));
+        println!(
+            "apart: median {:.2} mm, 90 % {:.2} mm, max {:.2} mm (frame {}); {} frames more than 2 mm{}",
+            apart[apart.len() / 2].0,
+            apart[(apart.len() - 1) * 9 / 10].0,
+            apart[apart.len() - 1].0,
+            apart[apart.len() - 1].1,
+            apart.iter().filter(|d| d.0 > 2.0).count(),
+            first.map_or(String::new(), |f| format!(", from frame {f}"))
+        );
     }
 
     // How many frames later each marker joins than with the rules off (matched by position).
