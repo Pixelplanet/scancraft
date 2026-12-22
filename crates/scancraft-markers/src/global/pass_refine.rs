@@ -4,8 +4,11 @@
 //! a correction over time for its stored frames.
 //!
 //! Poses come from the stickers only: no turntable axis, no speed, no motion model. The result is
-//! refused ([`PassRefineOutcome::Unchanged`]) unless it predicts sightings it has not seen better
-//! than the pass's own map does ([`Holdout`]).
+//! refused ([`PassRefineOutcome::Unchanged`]) unless stickers and weights together predict sightings
+//! the solution has not seen better than the pass's own map does ([`Holdout`]), also a quarter of
+//! the pass away. Part of that gain comes from the weights; the stickers alone are only checked
+//! not to be clearly worse. An error of the measured centres that is the same in every view, or
+//! hardly changes over a short pass, cannot be noticed.
 //!
 //! The caller must pass the map and sightings of **one capture session** with a growing map. A
 //! pass that was continued, seeded from another pass or tracked against a stored marker map mixes
@@ -63,8 +66,13 @@ impl Default for PassRefineConfig {
 
 /// Fewest frames with a pose of their own a pass is refined with.
 pub const MIN_FRAMES: usize = 10;
-/// Neighbouring frames share their centre errors, so whole blocks of this many are left out.
+/// Blocks of this many frames are left out by turns.
 const HOLDOUT_BLOCK: usize = 5;
+/// A second check leaves out this many long blocks of the whole pass by turns. The error of a
+/// measured sticker centre that depends on the view is the same in neighbouring frames: a
+/// solution that has bent to it still predicts the next five frames well, but not a quarter of
+/// the pass seen from elsewhere.
+const HOLDOUT_LONG_BLOCKS: usize = 4;
 /// The stickers of a left-out frame are hidden in this many turns, a part each time.
 const HOLDOUT_PARTS: usize = 5;
 /// Of a long pass this many frames of each half are judged, spread evenly: enough for a median.
@@ -73,6 +81,10 @@ const HOLDOUT_FRAMES: usize = 500;
 /// than [`HOLDOUT_WORSE`].
 const HOLDOUT_P95_GAIN: f64 = 0.10;
 const HOLDOUT_WORSE: f64 = 0.02;
+/// With the same weights the solution's stickers may do worse than the pass's map by this much (the
+/// 95th percentile by [`HOLDOUT_P95_GAIN`]): the map was made from all frames, the judged ones too,
+/// the solution from half of them, so equally good stickers come out a few per cent behind.
+const HOLDOUT_STICKER_LOSS: f64 = 0.05;
 /// A change of the residual smaller than this is rounding, mm.
 const HOLDOUT_LEAST_MM: f64 = 0.001;
 /// Points whose RMS distance from their best line is smaller do not fix the turn about it, mm.
@@ -115,7 +127,7 @@ impl fmt::Display for UnchangedReason {
             Self::NoSolution => write!(f, "The sticker positions could not be solved."),
             Self::TooManyOutliers { share } => write!(f, "{:.0} % of the sticker sightings do not fit together.", share * 100.0),
             Self::StickerMovedTooFar { mm } => write!(f, "A sticker would move by {mm:.1} mm, more than a correction should."),
-            Self::NothingToImprove => write!(f, "There is nothing to improve: the stickers already fit as well as they can be measured."),
+            Self::NothingToImprove => write!(f, "No clear improvement was found: the new sticker positions do not predict the sightings better than the scan's own."),
         }
     }
 }
@@ -137,6 +149,10 @@ pub struct Holdout {
     pub median_after: f64,
     pub p95_before: f64,
     pub p95_after: f64,
+    /// As "before", but placed with the solution's weights: what the weights alone gain. The rest
+    /// up to "after" is what the solved stickers gain.
+    pub median_reweighted: f64,
+    pub p95_reweighted: f64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -157,6 +173,8 @@ pub struct PassRefineReport {
     pub iterations: usize,
     pub joined: usize,
     pub holdout: Holdout,
+    /// The same with a quarter of the pass left out at a time.
+    pub holdout_long: Holdout,
     /// Farthest a sticker moved, and the RMS over the stickers weighted by sightings, mm.
     pub max_sticker_shift_mm: f64,
     pub rms_sticker_shift_mm: f64,
@@ -917,8 +935,14 @@ fn refine(map: &MarkerMap, recorded: &[FrameObservation], cfg: &PassRefineConfig
     }
 
     // --- Is it better? Judged on frames the solution did not see.
-    report.holdout = holdout(&current, &old, &merged, cfg).ok_or(UnchangedReason::NoSolution)?;
-    if !is_better(&report.holdout, !joined.is_empty(), cfg) {
+    let long = current.len().div_ceil(HOLDOUT_LONG_BLOCKS).max(HOLDOUT_BLOCK);
+    let (near, far) = std::thread::scope(|s| {
+        let far = s.spawn(|| holdout(&current, &old, &merged, long, cfg));
+        (holdout(&current, &old, &merged, HOLDOUT_BLOCK, cfg), far.join().ok().flatten())
+    });
+    report.holdout = near.ok_or(UnchangedReason::NoSolution)?;
+    report.holdout_long = far.ok_or(UnchangedReason::NoSolution)?;
+    if !is_better(&report.holdout, &report.holdout_long, !joined.is_empty(), cfg) {
         return Err(UnchangedReason::NothingToImprove);
     }
 
@@ -1018,10 +1042,10 @@ fn join_holds(frames: &[Frame], merged_before: &[usize], pair: (usize, usize), a
     both && after.median_mm <= before.median_mm * 1.05 + 1e-6
 }
 
-/// Solves on half of the frames (blocks of [`HOLDOUT_BLOCK`]) and predicts hidden stickers in the
+/// Solves on half of the frames (every other `block` of them) and predicts hidden stickers in the
 /// frames of the other half with the old and with the new positions; then the other way round
 /// (see [`Holdout`]). `None` if a half has no solution.
-fn holdout(frames: &[Frame], old: &[DVec3], merged: &[usize], cfg: &PassRefineConfig) -> Option<Holdout> {
+fn holdout(frames: &[Frame], old: &[DVec3], merged: &[usize], block: usize, cfg: &PassRefineConfig) -> Option<Holdout> {
     let trusted = joined_stickers(merged);
     let mut start = old.to_vec();
     for &s in &trusted {
@@ -1029,13 +1053,13 @@ fn holdout(frames: &[Frame], old: &[DVec3], merged: &[usize], cfg: &PassRefineCo
         start[s] = same.iter().sum::<DVec3>() / same.len() as f64;
     }
     // `None`: no solution; empty: this half cannot judge.
-    let judge = |half: usize| -> Option<(Vec<f64>, Vec<f64>)> {
-        let (mut before, mut after) = (Vec::new(), Vec::new());
-        let (train, test): (Vec<(usize, &Frame)>, Vec<(usize, &Frame)>) = frames.iter().enumerate().partition(|(i, _)| i / HOLDOUT_BLOCK % 2 == half);
+    let judge = |half: usize| -> Option<[Vec<f64>; 3]> {
+        let [mut before, mut reweighted, mut after] = [const { Vec::new() }; 3];
+        let (train, test): (Vec<(usize, &Frame)>, Vec<(usize, &Frame)>) = frames.iter().enumerate().partition(|(i, _)| i / block % 2 == half);
         let train: Vec<Frame> = train.into_iter().map(|(_, f)| f.clone()).collect();
         // Parts that hang together only through the left-out frames have no common solution.
         if train.is_empty() || separate_groups(train.iter().map(|f| f.sights.iter().map(|s| s.sticker).collect()), old.len()) > 1 {
-            return Some((before, after));
+            return Some([before, reweighted, after]);
         }
         let sol = solve(&train, &start, &trusted, cfg)?;
         if !sol.is_finite() {
@@ -1057,21 +1081,24 @@ fn holdout(frames: &[Frame], old: &[DVec3], merged: &[usize], cfg: &PassRefineCo
                     continue;
                 }
                 let on_old: Vec<(DVec3, DVec3)> = seen.iter().map(|s| (s.p, old[s.entry])).collect();
+                let on_old_weighted: Vec<(&Sight, DVec3)> = seen.iter().map(|s| (*s, old[s.entry])).collect();
                 let on_new: Vec<(&Sight, DVec3)> = seen.iter().map(|s| (*s, sol.stickers[s.sticker])).collect();
-                let (Some(was), Some(now)) = (robust_fit(&on_old), weighted_fit(&on_new)) else { continue };
+                let (Some(was), Some(same), Some(now)) = (robust_fit(&on_old), weighted_fit(&on_old_weighted), weighted_fit(&on_new)) else { continue };
                 let across = |pose: &Rigid, s: &Sight, x: DVec3| (s.p - pose.q.inverse() * (x - pose.t)).reject_from_normalized(s.ray).length();
                 before.extend(hidden.iter().map(|s| across(&was, s, old[s.entry])));
+                reweighted.extend(hidden.iter().map(|s| across(&same, s, old[s.entry])));
                 after.extend(hidden.iter().map(|s| across(&now, s, sol.stickers[s.sticker])));
             }
         }
-        Some((before, after))
+        Some([before, reweighted, after])
     };
     let (first, second) = std::thread::scope(|s| {
         let other = s.spawn(|| judge(1));
         (judge(0), other.join().ok().flatten())
     });
-    let ((mut before, mut after), (b, a)) = (first?, second?);
+    let ([mut before, mut reweighted, mut after], [b, r, a]) = (first?, second?);
     before.extend(b);
+    reweighted.extend(r);
     after.extend(a);
     Some(Holdout {
         sightings: before.len(),
@@ -1079,22 +1106,32 @@ fn holdout(frames: &[Frame], old: &[DVec3], merged: &[usize], cfg: &PassRefineCo
         median_after: median(after.clone()),
         p95_before: percentile(before, 95),
         p95_after: percentile(after, 95),
+        median_reweighted: median(reweighted.clone()),
+        p95_reweighted: percentile(reweighted, 95),
     })
 }
 
-fn is_better(h: &Holdout, joined: bool, cfg: &PassRefineConfig) -> bool {
+/// Whether the solution is shown to be better: it predicts hidden stickers clearly better than the
+/// pass's own map does as the tracker uses it, both a few frames and a quarter of the pass away from
+/// the frames it was solved on, and its stickers are not clearly worse than the map's when both are
+/// used with the same weights (else the weights alone could make up for worse stickers).
+fn is_better(near: &Holdout, long: &Holdout, joined: bool, cfg: &PassRefineConfig) -> bool {
     if cfg.min_holdout_gain == f64::NEG_INFINITY {
         return true;
     }
-    if h.sightings == 0 {
-        return false;
-    }
     let kept = |was: f64, now: f64| now <= was * (1.0 + HOLDOUT_WORSE) + HOLDOUT_LEAST_MM;
-    if !kept(h.median_before, h.median_after) || !kept(h.p95_before, h.p95_after) {
-        return false;
-    }
     let falls = |was: f64, now: f64, share: f64| was - now >= (was * share).max(HOLDOUT_LEAST_MM);
-    joined || falls(h.median_before, h.median_after, cfg.min_holdout_gain) || falls(h.p95_before, h.p95_after, HOLDOUT_P95_GAIN)
+    let gains = |h: &Holdout| {
+        h.sightings > 0
+            && kept(h.median_before, h.median_after)
+            && kept(h.p95_before, h.p95_after)
+            && (joined || falls(h.median_before, h.median_after, cfg.min_holdout_gain) || falls(h.p95_before, h.p95_after, HOLDOUT_P95_GAIN))
+    };
+    let no_clear_loss = |was: f64, now: f64, share: f64| now <= was * (1.0 + share) + HOLDOUT_LEAST_MM;
+    gains(near)
+        && gains(long)
+        && no_clear_loss(near.median_reweighted, near.median_after, HOLDOUT_STICKER_LOSS)
+        && no_clear_loss(near.p95_reweighted, near.p95_after, HOLDOUT_P95_GAIN)
 }
 
 // ------------------------------------------------------------------------------ over the pass
@@ -1403,7 +1440,7 @@ mod tests {
     #[test]
     fn a_solution_is_taken_only_for_a_clear_gain_on_hidden_stickers() {
         let cfg = PassRefineConfig::default();
-        let h = |median_after: f64, p95_after: f64| Holdout { sightings: 100, median_before: 0.1, median_after, p95_before: 0.3, p95_after };
+        let h = |median_after: f64, p95_after: f64| Holdout { sightings: 100, median_before: 0.1, median_after, p95_before: 0.3, p95_after, median_reweighted: 0.1, p95_reweighted: 0.32 };
         for (median, p95, alone, joined) in [
             (0.094, 0.3, true, true),
             (0.096, 0.3, false, true),
@@ -1413,9 +1450,18 @@ mod tests {
             (0.09, 0.32, false, false),
             (0.104, 0.2, false, false),
         ] {
-            assert_eq!((is_better(&h(median, p95), false, &cfg), is_better(&h(median, p95), true, &cfg)), (alone, joined), "{median} {p95}");
+            let (h, good) = (h(median, p95), h(0.09, 0.25));
+            for (near, long) in [(&h, &good), (&good, &h)] {
+                assert_eq!((is_better(near, long, false, &cfg), is_better(near, long, true, &cfg)), (alone, joined), "{median} {p95}");
+            }
         }
-        assert!(!is_better(&Holdout::default(), true, &cfg), "nothing to judge by");
+        // Better than before by the weights alone, with stickers worse than the pass's own.
+        let good = h(0.08, 0.2);
+        for worse in [Holdout { median_reweighted: 0.074, ..good }, Holdout { p95_reweighted: 0.175, ..good }] {
+            assert!(is_better(&good, &good, false, &cfg) && !is_better(&worse, &good, false, &cfg) && !is_better(&worse, &good, true, &cfg));
+        }
+        let none = Holdout::default();
+        assert!(!is_better(&none, &good, true, &cfg) && !is_better(&good, &none, true, &cfg), "nothing to judge by");
     }
 
     #[test]
@@ -1594,7 +1640,7 @@ mod tests {
         pass.map = first.map;
         let again = pass.refine();
         // Weights alone still win on hidden stickers here: that is no reason to refine again.
-        assert!(is_better(&again.report().holdout, false, &PassRefineConfig::default()), "{:?}", again.report().holdout);
+        assert!(is_better(&again.report().holdout, &again.report().holdout_long, false, &PassRefineConfig::default()), "{:?}", again.report());
         assert_eq!(reason(again), UnchangedReason::NothingToImprove);
     }
 
@@ -1674,6 +1720,190 @@ mod tests {
         println!("{wrong} sightings 2 mm off, {} left out: stickers moved by at most {worst:.3} mm", r.report.outliers);
         assert!(r.report.outliers * 10 >= wrong * 9);
         assert!(worst < 0.05, "{worst} mm");
+    }
+
+    /// A pass as a growing map leaves it, noise shaped like the POP 4's: each frame is placed on
+    /// the entries so far and then moves them. The centre measured of a sticker is off by up to
+    /// `bias_mm`, by an amount that changes slowly with the view. Also returns the true poses.
+    fn grown(seed: u64, frames: usize, turns: f32, bias_mm: f32) -> (Pass, Vec<Rigid>) {
+        let mut rng = Lcg(seed);
+        let stickers = ring(16);
+        let bias: Vec<(Vec3, f32, f32)> = stickers.iter().map(|_| (noise(&mut rng, 1.0).normalize(), rng.next_f32() * std::f32::consts::TAU, 1.0 + 3.0 * rng.next_f32())).collect();
+        let mut map = MarkerMap::new();
+        let mut ids: HashMap<usize, u32> = HashMap::new();
+        let (mut out, mut truths) = (Vec::new(), Vec::new());
+        for f in 0..frames {
+            let angle = turns * std::f32::consts::TAU * f as f32 / frames as f32;
+            let truth = view(angle);
+            let sights: Vec<(usize, Vec3)> = (0..stickers.len())
+                .filter(|&i| visible(stickers[i], angle))
+                .map(|i| {
+                    let at = truth.inverse().transform_point3(stickers[i]);
+                    let ray = at.normalize();
+                    let (d, phase, k) = bias[i];
+                    let along = noise(&mut rng, 0.05 * at.y / 118.0).x;
+                    (i, at + noise(&mut rng, 0.05).reject_from_normalized(ray) + ray * along + d * bias_mm * (k * angle + phase).sin())
+                })
+                .collect();
+            let known: Vec<(DVec3, DVec3)> = sights.iter().filter_map(|(i, p)| ids.get(i).map(|id| (p.as_dvec3(), map.get(*id).unwrap().pos().as_dvec3()))).collect();
+            let pose = if f == 0 { truth } else { robust_fit(&known).expect("three known stickers").transform() };
+            let mut markers = Vec::new();
+            for (i, p) in sights {
+                let w = pose.transform_point3(p);
+                let id = *ids.entry(i).or_insert_with(|| map.add(w, 6.0));
+                let m = map.markers.iter_mut().find(|m| m.id == id).unwrap();
+                m.observations += 1;
+                m.position = (m.pos() + (w - m.pos()) / m.observations.min(50) as f32).to_array();
+                markers.push((id, p));
+            }
+            out.push(FrameObservation { frame_index: f as u64 + 1, pose, markers });
+            truths.push(Rigid::of(&truth));
+        }
+        (Pass { stickers, map, frames: out, rng }, truths)
+    }
+
+    /// RMS error of the poses at points 50 mm around the middle, after one best fit.
+    fn pose_rms(poses: &[Rigid], truth: &[Rigid]) -> f64 {
+        let at = [DVec3::X, DVec3::Y, DVec3::Z, DVec3::NEG_X, DVec3::NEG_Y, DVec3::NEG_Z].map(|a| a * 50.0);
+        let pairs: Vec<(DVec3, DVec3, f64)> = poses.iter().zip(truth).flat_map(|(p, t)| at.map(|x| (p.apply(t.inverse().apply(x)), x, 1.0))).collect();
+        let fit = rigid_fit(&pairs).unwrap();
+        (pairs.iter().map(|(a, b, _)| fit.apply(*a).distance_squared(*b)).sum::<f64>() / pairs.len() as f64).sqrt()
+    }
+
+    /// How many of 12 passes are taken, and how many of those have worse poses than before.
+    fn taken_and_worse(frames: usize, turns: f32, bias_mm: f32) -> (usize, usize) {
+        let (mut taken, mut worse) = (0, 0);
+        for seed in 1..=12 {
+            let (pass, truth) = grown(seed * 7919, frames, turns, bias_mm);
+            let PassRefineOutcome::Refined(r) = pass.refine() else { continue };
+            assert_eq!(r.corrections.len(), pass.frames.len());
+            let was: Vec<Rigid> = pass.frames.iter().map(|f| Rigid::of(&f.pose)).collect();
+            let now: Vec<Rigid> = r.corrections.iter().zip(&was).map(|(c, p)| Rigid::of(&c.correction).after(p)).collect();
+            taken += 1;
+            worse += usize::from(pose_rms(&now, &truth) > pose_rms(&was, &truth));
+        }
+        println!("{turns} turns, centres up to {bias_mm} mm off by the view: {taken} of 12 taken, {worse} of them worse");
+        (taken, worse)
+    }
+
+    #[test]
+    fn centres_that_depend_on_the_view_do_not_pass_as_a_better_map() {
+        // The solution bends to them and predicts the next few frames better, its poses are not.
+        assert_eq!(taken_and_worse(200, 0.4, 0.2), (0, 0));
+        // The same scan without that error is still taken when there is something to gain.
+        let (taken, worse) = taken_and_worse(400, 1.1, 0.0);
+        assert!(taken >= 8 && worse == 0, "{taken} taken, {worse} worse");
+    }
+
+    /// Frames and entries as `refine` hands them to the hold-out check.
+    fn prepared(pass: &Pass, baseline: f64) -> (Vec<Frame>, Vec<DVec3>) {
+        let frames = pass.frames.iter().enumerate().map(|(source, f)| Frame {
+            source,
+            sights: f.markers.iter().map(|(id, p)| {
+                let p = p.as_dvec3();
+                Sight { sticker: *id as usize, entry: *id as usize, p, ray: p.normalize(), along: (baseline / p.y).powi(2).min(1.0) }
+            }).collect(),
+        });
+        (frames.collect(), pass.map.markers.iter().map(|m| m.pos().as_dvec3()).collect())
+    }
+
+    #[test]
+    fn the_hold_out_check_does_not_judge_frames_it_was_solved_on() {
+        // Three stickers sit 0.2 mm higher in every other block of five frames: a solution predicts
+        // its own frames well and the others 0.4 mm wrong.
+        let mut pass = circle(ring(20), 200, 0.0, |p, _| p);
+        let moved: Vec<u32> = pass.frames[0].markers.iter().step_by(3).map(|m| m.0).collect();
+        for f in &mut pass.frames {
+            let up = if (f.frame_index as usize - 1) / HOLDOUT_BLOCK % 2 == 0 { 0.2 } else { -0.2 };
+            let to_sensor = view(0.0).inverse();
+            for (id, p) in &mut f.markers {
+                *p = to_sensor.transform_point3(pass.stickers[*id as usize] + if moved.contains(id) { Vec3::Z * up } else { Vec3::ZERO });
+            }
+        }
+        // Only stickers in view take part.
+        let seen: Vec<u32> = pass.frames[0].markers.iter().map(|m| m.0).collect();
+        pass.map.markers.retain(|m| seen.contains(&m.id));
+        for m in pass.frames.iter_mut().flat_map(|f| &mut f.markers) {
+            m.0 = seen.iter().position(|id| *id == m.0).unwrap() as u32;
+        }
+        let (frames, old) = prepared(&pass, 1e9);
+        let merged: Vec<usize> = (0..old.len()).collect();
+        let h = holdout(&frames, &old, &merged, HOLDOUT_BLOCK, &PassRefineConfig { baseline_mm: None, ..Default::default() }).unwrap();
+        println!("{h:?}");
+        assert!(h.p95_after > 1.5 * h.p95_before, "{h:?}");
+        // With equal weights the weights gain nothing.
+        assert_eq!((h.median_reweighted, h.p95_reweighted), (h.median_before, h.p95_before));
+    }
+
+    #[test]
+    fn a_solution_that_has_not_settled_is_refused() {
+        let pass = circle(ring(20), 200, 1.1, drifting);
+        // The first rounds only bring the outlier limit down; none of them may be the end.
+        let cfg = PassRefineConfig { max_iterations: LIMIT_ROUNDS.len(), min_holdout_gain: f64::NEG_INFINITY, ..Default::default() };
+        assert_eq!(reason(refine_pass(&pass.map, &pass.frames, &cfg)), UnchangedReason::NoSolution);
+        refined(refine_pass(&pass.map, &pass.frames, &PassRefineConfig { max_iterations: 30, ..cfg }));
+    }
+
+    #[test]
+    fn parts_that_hang_together_only_by_outliers_are_refused() {
+        // Two halves share three stickers, but one of the three moved by 3 mm between them.
+        let mut pass = circle(ring(20), 100, 0.0, |p, _| p);
+        let ids: Vec<u32> = pass.frames[0].markers.iter().map(|m| m.0).collect();
+        assert!(ids.len() >= 7, "{ids:?}");
+        let n = ids.len();
+        for f in &mut pass.frames {
+            let late = f.frame_index > 50;
+            f.markers.retain(|m| if late { ids[n / 2 - 1..].contains(&m.0) } else { ids[..n / 2 + 2].contains(&m.0) });
+            for m in f.markers.iter_mut().filter(|m| late && m.0 == ids[n / 2]) {
+                m.1 += Vec3::new(2.0, 1.0, 2.0);
+            }
+        }
+        let o = pass.refine();
+        assert!(o.report().outliers >= 50, "{:?}", o.report());
+        assert_eq!(reason(o), UnchangedReason::SeparateGroups { groups: 2 });
+    }
+
+    #[test]
+    fn of_two_sightings_of_a_joined_sticker_the_better_one_counts() {
+        let (mut pass, second) = double_entry();
+        let clean = refined(pass.refine());
+        // One dot reported under both ids, first 1.5 mm off, then where it is.
+        let mut twice = 0;
+        for f in pass.frames.iter_mut().filter(|f| f.frame_index > 390) {
+            if let Some((_, p)) = f.markers.iter().find(|m| m.0 == second).copied() {
+                f.markers.insert(0, (0, p + Vec3::new(1.5, 0.0, 0.0)));
+                twice += 1;
+            }
+        }
+        assert!(twice >= 5);
+        let r = refined(pass.refine());
+        assert_eq!((r.joined.len(), r.report.sightings, r.report.outliers), (1, clean.report.sightings, clean.report.outliers));
+    }
+
+    #[test]
+    fn a_join_must_fit_both_entries_and_not_loosen_the_rest() {
+        // Ten frames see entry 0, ten see entry 1; the joined sticker sits at the origin.
+        let frames = |off: f64| -> Vec<Frame> {
+            (0..20)
+                .map(|i| {
+                    let p = DVec3::X * if i >= 10 { off } else { 0.0 };
+                    Frame { source: i, sights: vec![Sight { sticker: 0, entry: i / 10, p, ray: DVec3::Y, along: 1.0 }] }
+                })
+                .collect()
+        };
+        let sol = |median_mm: f64| Solution {
+            stickers: vec![DVec3::ZERO, DVec3::ZERO],
+            poses: vec![Rigid::IDENTITY; 20],
+            kept: vec![vec![true]; 20],
+            limit_mm: 0.3,
+            median_mm,
+            iterations: 1,
+            converged: true,
+        };
+        let holds = |off: f64, after: f64| join_holds(&frames(off), &[0, 1], (0, 1), &sol(after), &sol(0.05));
+        assert!(holds(0.1, 0.051));
+        assert!(!holds(0.4, 0.051), "entry 1 does not fit");
+        assert!(!holds(0.1, 0.06), "everything else fits worse");
     }
 
     fn corrections(list: &[(u64, Transform, usize)]) -> PassRefinement {
@@ -1776,4 +2006,5 @@ mod tests {
         println!("3000 frames, 20 stickers: {took:.2} s, {:?}", r.report);
         assert!(took < 2.0, "{took} s");
     }
+
 }

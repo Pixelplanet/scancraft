@@ -339,8 +339,10 @@ fn run(o: &Options) -> Result<(), String> {
     println!("\nStickers: {} in the map, {} seen often enough to be solved for.", r.stickers, r.stickers_used);
     println!("Sightings: {} in {} of {} recorded frames; {} did not fit and were left out.", r.sightings, r.frames_used, r.frames, r.outliers);
     if r.holdout.sightings > 0 {
-        let h = &r.holdout;
-        println!("Check on frames the solution did not use: a sticker sits {:.4} -> {:.4} mm (median), {:.4} -> {:.4} mm (95 %) off.", h.median_before, h.median_after, h.p95_before, h.p95_after);
+        for (h, what) in [(&r.holdout, "5 frames left out at a time"), (&r.holdout_long, "a quarter of the scan left out at a time")] {
+            println!("Check on frames the solution did not use ({what}): a sticker sits {:.4} -> {:.4} mm (median), {:.4} -> {:.4} mm (95 %) off.", h.median_before, h.median_after, h.p95_before, h.p95_after);
+            println!("    With the new weights on the old stickers: {:.4} mm (median), {:.4} mm (95 %).", h.median_reweighted, h.p95_reweighted);
+        }
     }
     println!("Solved in {:.3} s ({} rounds, weights: {}).", solve.as_secs_f64(), r.iterations, o.baseline_mm.map_or("equal".into(), |b| format!("{b} mm camera distance")));
 

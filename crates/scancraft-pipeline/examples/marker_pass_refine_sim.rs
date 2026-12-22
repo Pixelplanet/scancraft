@@ -135,10 +135,10 @@ fn main() {
                 let outcome = refine_pass(&pass.map, &pass.observations, &cfg);
                 let took = t.elapsed().as_secs_f32();
                 let r: PassRefineReport = outcome.report().clone();
-                let (h, s) = (r.holdout, scene.name.as_str());
+                let (h, l, s) = (r.holdout, r.holdout_long, scene.name.as_str());
                 let mut note = format!(
-                    "{took:.3} s, {} rounds, outliers {}/{}, joined {}, left-out {:.4} -> {:.4} p95 {:.4} -> {:.4}, sticker shift max {:.2}",
-                    r.iterations, r.outliers, r.sightings, r.joined, h.median_before, h.median_after, h.p95_before, h.p95_after, r.max_sticker_shift_mm
+                    "{took:.3} s, {} rounds, outliers {}/{}, joined {}, left-out {:.4} -> {:.4} p95 {:.4} -> {:.4} (old stickers, new weights {:.4} p95 {:.4}), by quarters {:.4} -> {:.4} p95 {:.4} -> {:.4}, sticker shift max {:.2}",
+                    r.iterations, r.outliers, r.sightings, r.joined, h.median_before, h.median_after, h.p95_before, h.p95_after, h.median_reweighted, h.p95_reweighted, l.median_before, l.median_after, l.p95_before, l.p95_after, r.max_sticker_shift_mm
                 );
                 let refused = matches!(&outcome, PassRefineOutcome::Unchanged { reason: UnchangedReason::NothingToImprove, .. });
                 let tried = if refused { refine_pass(&pass.map, &pass.observations, &PassRefineConfig { min_holdout_gain: f64::NEG_INFINITY, ..cfg }) } else { outcome };
