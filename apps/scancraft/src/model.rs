@@ -584,9 +584,6 @@ pub struct DetailArea {
     pub done: bool,
 }
 
-/// Spots kept of one area when it is read from a file.
-const MAX_SPOTS: usize = 5000;
-
 impl DetailArea {
     pub fn covers(&self, p: glam::Vec3) -> bool {
         self.spots.iter().any(|s| s.centre.distance(p) <= s.radius_mm)
@@ -598,6 +595,33 @@ impl DetailArea {
         let high = self.spots.iter().map(|s| s.centre + s.radius_mm).reduce(glam::Vec3::max).unwrap_or_default();
         let centre = (low + high) / 2.0;
         (centre, self.spots.iter().map(|s| s.centre.distance(centre) + s.radius_mm).fold(0.0, f32::max))
+    }
+
+    /// The outline of what the spots cover together: the pieces of their rings that no other spot
+    /// covers. An area painted in the headset has a spot every 8 mm, so thousands of them.
+    pub fn outline(&self) -> Vec<[glam::Vec3; 2]> {
+        const STEPS: usize = 32;
+        // Every spot that can cover a point is in the point's cell or one next to it.
+        let size = self.spots.iter().map(|s| s.radius_mm).fold(1.0, f32::max);
+        let cell = |p: glam::Vec3| (p / size).floor().as_ivec3();
+        let mut cells: std::collections::HashMap<glam::IVec3, Vec<usize>> = Default::default();
+        for (i, s) in self.spots.iter().enumerate() {
+            cells.entry(cell(s.centre)).or_default().push(i);
+        }
+        let covered = |p: glam::Vec3, own: usize| {
+            let c = cell(p);
+            (0..27).any(|k| {
+                let near = cells.get(&(c + glam::IVec3::new(k % 3 - 1, k / 3 % 3 - 1, k / 9 - 1)));
+                near.is_some_and(|l| l.iter().any(|&o| o != own && self.spots[o].centre.distance(p) < self.spots[o].radius_mm * 0.99))
+            })
+        };
+        let mut out = Vec::new();
+        for (i, spot) in self.spots.iter().enumerate() {
+            let u = spot.normal.any_orthonormal_vector();
+            let at = |step: usize| spot.centre + spot.radius_mm * (glam::Quat::from_axis_angle(spot.normal, step as f32 / STEPS as f32 * std::f32::consts::TAU) * u);
+            out.extend((0..STEPS).map(|s| [at(s), at(s + 1)]).filter(|[a, b]| !covered((*a + *b) / 2.0, i)));
+        }
+        out
     }
 
     pub fn moved(&self, t: &scancraft_core::Transform) -> Self {
@@ -623,7 +647,7 @@ impl DetailArea {
             (normal != glam::Vec3::ZERO && radius_mm.is_finite() && radius_mm > 0.0).then_some(DetailSpot { centre: v3("centre")?, normal, radius_mm })
         };
         let area = |v: &serde_json::Value| {
-            let spots: Vec<DetailSpot> = v.get("spots")?.as_array()?.iter().filter_map(spot).take(MAX_SPOTS).collect();
+            let spots: Vec<DetailSpot> = v.get("spots")?.as_array()?.iter().filter_map(spot).collect();
             let name = v.get("name").and_then(|n| n.as_str()).unwrap_or_default().chars().take(60).collect();
             (!spots.is_empty()).then_some(DetailArea { name, spots, done: v.get("done").and_then(|d| d.as_bool()).unwrap_or(false) })
         };

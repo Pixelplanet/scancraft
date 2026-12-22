@@ -905,6 +905,8 @@ pub struct ScanCraftApp {
     /// scan paints (else it turns the view).
     pub detail_stroke: Option<usize>,
     pub detail_paint: bool,
+    /// The outlines drawn last, with the spots each was made from.
+    pub detail_outlines: Vec<(Vec<DetailSpot>, Vec<[glam::Vec3; 2]>)>,
     /// The Plane Cut tool's plane while its card is open (`None` while the table is searched).
     pub plane_cut: Option<crate::plane_cut::PlaneCutState>,
     /// The shown targets the last "Finding the table" job was started for.
@@ -1304,6 +1306,7 @@ impl ScanCraftApp {
             detail_placing: None,
             detail_stroke: None,
             detail_paint: true,
+            detail_outlines: Vec::new(),
             plane_cut: None,
             plane_cut_started: None,
             revealed_by_undo: (false, Vec::new()),
@@ -11566,6 +11569,9 @@ mod tests {
         assert!(!area.covers(Vec3::new(40.0, 40.0, 0.0)), "the inside of the L is not marked");
         let (centre, radius) = area.bounds();
         assert!(area.spots.iter().all(|s| s.centre.distance(centre) + s.radius_mm <= radius + 1e-3) && radius < 75.0);
+        // The outline: closed round the L, with nothing drawn inside it.
+        let outline = area.outline();
+        assert!(outline.len() > 60 && outline.iter().all(|[a, b]| !area.spots.iter().any(|s| s.centre.distance((*a + *b) / 2.0) < 9.8)));
         // A done area is not painted on, and a stroke elsewhere starts another one.
         app.set_detail_area_done(0, true);
         app.add_detail_area(Vec3::ZERO, Vec3::Z);

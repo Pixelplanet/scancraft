@@ -113,30 +113,26 @@ pub fn area_paint(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Respon
 
 /// The outline of what each area's spots cover together, while the tool is open or no other tool
 /// is.
-pub fn draw_areas(app: &ScanCraftApp, ui: &egui::Ui, response: &egui::Response, view: Rect) {
-    const STEPS: usize = 32;
+pub fn draw_areas(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Response, view: Rect) {
     let picking = app.tool == Some(Tool::DetailAreas);
     if app.tool.is_some() && !picking {
         return;
+    }
+    app.detail_outlines.resize_with(app.detail_areas.len(), Default::default);
+    for (area, (spots, outline)) in app.detail_areas.iter().zip(&mut app.detail_outlines) {
+        if *spots != area.spots {
+            *outline = area.outline();
+            spots.clone_from(&area.spots);
+        }
     }
     let vp = app.camera.view_projection();
     let t = Tokens::get();
     let painter = ui.painter().with_clip_rect(view);
     for (i, area) in app.detail_areas.iter().enumerate() {
         let colour = if area.done { t.agent_ok } else { t.accent };
-        for (k, spot) in area.spots.iter().enumerate() {
-            let (u, v) = spot.normal.any_orthonormal_pair();
-            let at = |step: usize| {
-                let a = step as f32 / STEPS as f32 * std::f32::consts::TAU;
-                spot.centre + (u * a.cos() + v * a.sin()) * spot.radius_mm
-            };
-            // Only the part of the ring that no other spot covers is the area's outline.
-            let edge = |p: Vec3| !area.spots.iter().enumerate().any(|(o, s)| o != k && s.centre.distance(p) < s.radius_mm * 0.99);
-            for step in 0..STEPS {
-                let (a, b) = (at(step), at(step + 1));
-                if let (true, Some((a, _)), Some((b, _))) = (edge((a + b) / 2.0), project(&vp, view, a), project(&vp, view, b)) {
-                    painter.line_segment([a, b], egui::Stroke::new(2.0, colour));
-                }
+        for [a, b] in &app.detail_outlines[i].1 {
+            if let (Some((a, _)), Some((b, _))) = (project(&vp, view, *a), project(&vp, view, *b)) {
+                painter.line_segment([a, b], egui::Stroke::new(2.0, colour));
             }
         }
         if let Some((s, _)) = area.spots.first().and_then(|s| project(&vp, view, s.centre)) {
