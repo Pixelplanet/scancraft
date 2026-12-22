@@ -19,6 +19,20 @@ pub struct ColourObservation {
     pub norm: Vec2,
     /// Id of the colour keyframe the world point came from (diagnostics only).
     pub keyframe: u32,
+    /// How far the feature moved in the image since that keyframe, full-resolution pixels. One
+    /// that did not move ([`STILL_PX`]) says nothing by itself: an object that stands still looks
+    /// like this, and so does the static desk behind an object that turns.
+    pub moved_px: f32,
+}
+
+/// A feature that moved less than this since its keyframe counts as not moved, px. Features sit on
+/// the half-resolution pixel grid, so a static one can still jump by one cell in x and y (2.8 px).
+pub const STILL_PX: f32 = 3.0;
+
+impl ColourObservation {
+    pub fn is_still(&self) -> bool {
+        self.moved_px < STILL_PX
+    }
 }
 
 /// The colour matches of one frame, for the joint colour+geometry fit.
@@ -43,6 +57,13 @@ pub struct ColourConstraints {
 }
 
 impl ColourConstraints {
+    /// No observations: the joint fit then rests on the surface alone.
+    pub fn none() -> Self {
+        let k = scancraft_core::PinholeIntrinsics { fx: 1.0, fy: 1.0, cx: 0.0, cy: 0.0 };
+        let camera = ColorCamera { width: 1, height: 1, intrinsics: k, distortion: [0.0; 5], rotation: glam::Mat3::IDENTITY, translation: Vec3::ZERO };
+        Self { obs: Vec::new(), camera, proposal: None, proposal_support: 0, proposal_rms_px: 2.0, pass_median_support: 0.0 }
+    }
+
     /// The reprojection residual of one observation under `pose` (world <- sensor), in pixels of
     /// `camera`: `fx * (c.xy / c.z - norm)` with `c = camera.sensor_to_color(pose^-1 * world)`.
     /// `None` when the point lies behind the colour camera (c.z <= 1 mm).
@@ -68,6 +89,14 @@ impl ColourConstraints {
             }
         }
         (n, if n > 0 { (sum_sq / n as f64).sqrt() as f32 } else { f32::INFINITY })
+    }
+
+    /// The truncated squared reprojection error of all observations under `pose`, px^2. An
+    /// observation beyond `gate_px` costs `gate_px^2` under every pose, so of two poses the one
+    /// that explains more matches is never the more expensive one for it.
+    pub fn cost(&self, pose: &Transform, gate_px: f32) -> f64 {
+        let cap = gate_px * gate_px;
+        self.obs.iter().map(|o| self.residual_px(pose, o).map_or(cap, |r| r.length_squared().min(cap)) as f64).sum()
     }
 
     /// Whether the proposal is strong relative to this pass: at least 60 % of the pass median

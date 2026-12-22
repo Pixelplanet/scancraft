@@ -40,6 +40,8 @@ pub struct FrameRec {
     /// A legacy fit was accepted although the frame's colour observations disagree with its
     /// pose (slam `FitDiag::colour_disagreed`, stage S4 diagnostics).
     pub colour_disagreed: bool,
+    /// What the evidence of the frame said (`None`: joint fit not armed).
+    pub verdict: Option<scancraft_slam::JointVerdict>,
     /// What the colour tracker's accept did with the final pose.
     pub accept: scancraft_color::AcceptKind,
     /// Pivot distance between the final pose and the colour proposal (NaN without one).
@@ -119,6 +121,9 @@ pub struct Metrics {
     pub median_color_ms: f32,
     /// Frames whose legacy fit was accepted against disagreeing colour observations.
     pub colour_disagreed: usize,
+    /// Frames followed without fusing / dropped by the joint fit.
+    pub followed: usize,
+    pub dropped: usize,
 }
 
 fn median(mut v: Vec<f32>) -> f32 {
@@ -156,6 +161,8 @@ pub fn compute(frames: &[FrameRec]) -> Metrics {
         }
         m.max_conflict = m.max_conflict.max(f.conflict);
         *m.fit_start.entry(f.fit_start.unwrap_or("none").to_string()).or_insert(0) += 1;
+        m.followed += (f.verdict == Some(scancraft_slam::JointVerdict::Followed)) as usize;
+        m.dropped += (f.verdict == Some(scancraft_slam::JointVerdict::Dropped)) as usize;
         if f.colour_disagreed {
             m.colour_disagreed += 1;
         }

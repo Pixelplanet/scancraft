@@ -20,7 +20,7 @@ pub use parallel::{ParallelFrames, PreparedInput};
 
 use scancraft_core::{BackProjection, DepthMap, EdgeFilter, Point3D, PointCloud, SensorFrame, Transform};
 use scancraft_driver::{LightSource, ScanConfig, TrackingMode, TurntableMode};
-use scancraft_slam::{HintKind, PoseHint, Tracker, TrackingState, TrackingStatus};
+use scancraft_slam::{HintKind, JointVerdict, PoseHint, Tracker, TrackingState, TrackingStatus};
 pub use turntable::{TurntableConfig, TurntableFilter, TurntableRegion, TurntableState};
 
 fn sample_point_distances(cloud: &PointCloud) -> Vec<f32> {
@@ -409,6 +409,9 @@ pub trait PoseEstimator: Send {
     fn colour_constraints(&self) -> Option<scancraft_slam::ColourConstraints> {
         None
     }
+    /// Before [`observe`](Self::observe): whether the joint colour + geometry fit's evidence
+    /// decided this frame's pose (`None`: the joint fit was not armed).
+    fn set_joint_decided(&mut self, _decided: Option<bool>) {}
     /// Markers found in the frame last passed to `estimate`: centre in the rectified left image
     /// and depth (empty for estimators without markers).
     fn marker_hints(&self) -> Vec<scancraft_laser::MarkerHint> {
@@ -807,8 +810,6 @@ pub struct PassPipeline {
     /// The colour-geometry options that act on this pipeline (off() for every pass but a plain
     /// Color one; the Cross Lines + Color dots always run the legacy config).
     colour_geometry: ColourGeometryOptions,
-    /// Frames this pass accepted (Tracking/Slow), for the veto's >= 30 accepted frames gate.
-    accepted_frames: u32,
 }
 
 struct AutoMotion {
@@ -1164,11 +1165,6 @@ impl PassPipeline {
         if joint_now {
             tracker.set_colour_constraints(self.pose.as_ref().and_then(|p| p.colour_constraints()));
         }
-        // The veto is never armed before the pass has accepted 30 frames (the plan's guard
-        // against loss bursts early in a pass; the static-guard half of the plan's condition
-        // does not exist - S2 is not built).
-        let veto_now = cg.veto_geometry_only && scope_ok && no_volume && colour_pose && self.accepted_frames >= 30;
-        tracker.set_joint_veto(veto_now);
         let status = if deferred_fixed {
             self.register_deferred(frame, geometry, hint.expect("a fixed hint"), tracker)
         } else if waits_for_map {
@@ -1198,9 +1194,6 @@ impl PassPipeline {
         if carries_backfill && status.keyframe.is_some() {
             self.depth.commit_turntable_backfill();
         }
-        if matches!(status.state, TrackingState::Tracking | TrackingState::Slow) {
-            self.accepted_frames += 1;
-        }
         drop(_s);
         let mut status = status;
         let _s = scancraft_core::prof::span("pl.after");
@@ -1218,6 +1211,7 @@ impl PassPipeline {
             if recovery_only {
                 p.observe_recovery(frame, &status);
             } else {
+                p.set_joint_decided(tracker.last_fit().verdict.filter(|_| joint_now).map(|v| v == JointVerdict::Decided));
                 p.observe(frame, &status);
             }
         }
@@ -1504,9 +1498,6 @@ pub struct ColourGeometryOptions {
     /// S3/S4: the joint colour+geometry fit in steady tracking (the frame's colour matches
     /// enter the ICP normal equations; acceptance is validated against colour).
     pub joint: bool,
-    /// S4: the geometry-only veto - a legacy fit that colour disagrees with is refused when
-    /// the proposal is confident (off by default; needs >= 30 accepted frames this pass).
-    pub veto_geometry_only: bool,
 }
 
 impl ColourGeometryOptions {
@@ -1524,7 +1515,7 @@ impl ColourGeometryOptions {
         Self { scope: ColourGeometryScope::Turntable, anchor_at_proposal: true, edge_reject: true, ..Self::off() }
     }
 
-    /// Parses a comma list: `anchor`, `edge`, `joint`, `veto`, `all-scope`, `off`. The scope is
+    /// Parses a comma list: `anchor`, `edge`, `joint`, `all-scope`, `off`. The scope is
     /// Turntable when any option is on, unless `all-scope` is given. Tokens of stages not built
     /// yet (`guard`, `cgate`, `db`) are refused: silently ignoring one would run a pass with
     /// less than its name says.
@@ -1545,10 +1536,7 @@ impl ColourGeometryOptions {
                     out.joint = true;
                     any = true;
                 }
-                "veto" => {
-                    out.veto_geometry_only = true;
-                    any = true;
-                }
+                "veto" => return Err("'veto' is gone: a pose the colour matches contradict is always refused with 'joint'".to_owned()),
                 "all-scope" => {
                     out.scope = ColourGeometryScope::All;
                     any = true;
@@ -1556,7 +1544,7 @@ impl ColourGeometryOptions {
                 "off" => return Ok(Self::off()),
                 other => {
                     return Err(format!(
-                        "unknown colour-geometry option '{other}' (built: anchor, edge, joint, veto, all-scope, off; not built yet: guard, cgate, db)"
+                        "unknown colour-geometry option '{other}' (built: anchor, edge, joint, all-scope, off; not built yet: guard, cgate, db)"
                     ))
                 }
             }
@@ -1725,6 +1713,9 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
             if cg.edge_reject {
                 tracker_config.apply_edge();
             }
+            if cg.joint {
+                tracker_config.apply_joint();
+            }
             let mut estimator = color::ColorPoseEstimator::with_config(min_mm, max_mm, tracker_config);
             estimator.set_joint_export(cg.joint);
             pipeline_cg = cg;
@@ -1767,7 +1758,6 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         deferred_keyframes: Vec::new(),
         distance_samples_mm: None,
         colour_geometry: pipeline_cg,
-        accepted_frames: 0,
     })
 }
 

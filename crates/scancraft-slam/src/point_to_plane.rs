@@ -77,6 +77,9 @@ pub struct ColourTerms<'a> {
     pub gates_px: &'a [f64],
     /// Gate for the support / RMS diagnostics at the final pose, px.
     pub support_gate_px: f64,
+    /// Surface information in a direction counts only above this share of the best-seen
+    /// direction's (see [`drop_surface_noise`]).
+    pub surface_floor: f64,
 }
 
 /// Diagnostics of a joint fit (logging and `colour_diag.csv` only; never a tracking decision
@@ -106,11 +109,26 @@ impl Default for JointDiag {
 pub struct JointResult {
     pub geometry: AlignResult,
     pub diag: JointDiag,
-    /// Geometry + colour cost at the final pose, normalised by the number of rows used:
-    /// `(sum_geo r^2 + lambda * sum_col w r^2) / (n_geo + n_col)`. Stage S4 compares the two
-    /// joint fits of a weak-proposal frame by it (lower is better).
-    pub cost: f64,
+    /// Mean squared distance to the model along its normal over the points that have model
+    /// surface near them ([`MISFIT_REACH_MM`]), each at most [`MISFIT_CAP_MM`] squared; mm^2.
+    /// Points without model surface near them are left out: they show new surface, which every
+    /// real motion brings in, and charging for them would favour "no motion".
+    pub misfit_mm2: f64,
+    /// Points counted in `misfit_mm2`.
+    pub comparable: usize,
+    /// Information (the Gauss-Newton Hessian of the last iteration, mm^-2 at 1 mm noise) of the
+    /// surface and of the colour rows about the frame's centroid, rotation scaled by the frame's
+    /// RMS radius, so all six directions read in mm of motion at the surface.
+    pub surface_info: Mat6,
+    pub colour_info: Mat6,
 }
+
+/// Row-major 6x6 f64 matrix.
+pub type Mat6 = [[f64; 6]; 6];
+
+/// See [`JointResult::misfit_mm2`].
+pub const MISFIT_REACH_MM: f32 = 8.0;
+pub const MISFIT_CAP_MM: f64 = 2.0;
 
 /// Aligns oriented `source` points (sensor frame) to `target` (world frame), starting at `guess`.
 /// `gates_mm` is the coarse-to-fine schedule of correspondence distances; each stage runs
@@ -268,7 +286,10 @@ fn align_impl(
     let empty = |diag: JointDiag| JointResult {
         geometry: AlignResult { pose: guess, inliers: 0, rmse_mm: f32::INFINITY, inlier_ratio: 0.0 },
         diag,
-        cost: f64::INFINITY,
+        misfit_mm2: f64::INFINITY,
+        comparable: 0,
+        surface_info: [[0.0; 6]; 6],
+        colour_info: [[0.0; 6]; 6],
     };
     if source.is_empty() || target.is_empty() {
         return empty(JointDiag::default());
@@ -329,6 +350,7 @@ fn align_impl(
             if used < 12 {
                 return empty(JointDiag::default());
             }
+            let geo_b = atb;
             if colour.is_some() {
                 last_geo_h = Some(ata);
                 last_col_h = [[0.0; 6]; 6];
@@ -380,6 +402,9 @@ fn align_impl(
                 let mt = mat6_transpose(m);
                 ata = mat6_mul(&mt, &mat6_mul(&ata, m));
                 atb = mat6_vec(&mt, &atb);
+                if let (Some(cr), Some(h)) = (colour_rows.as_ref(), last_geo_h.as_ref()) {
+                    drop_surface_noise(&mut ata, &mut atb, &mat6_mul(&mt, &mat6_mul(&mirrored(h), m)), &mat6_vec(&mt, &geo_b), cr.terms.surface_floor);
+                }
                 for a in 0..6 {
                     for b in 0..a {
                         ata[a][b] = ata[b][a];
@@ -403,7 +428,10 @@ fn align_impl(
             let (new_rot, new_trans) = update_pose(rot, trans, omega, dt);
             rot = new_rot;
             trans = new_trans;
-            if omega.length() < 1e-5 && dt.length() < 1e-3 {
+            // (0.003 deg / 0.005 mm for the joint fit: colour rows whose gate or weight flips
+            // keep it moving below that without end.)
+            let done = if colour.is_some() { omega.length() < 5e-5 && dt.length() < 1e-2 } else { omega.length() < 1e-5 && dt.length() < 1e-3 };
+            if done {
                 break;
             }
         }
@@ -412,6 +440,7 @@ fn align_impl(
     // Score with the finest gate.
     let gate = gates_mm.last().copied().unwrap_or(1.0);
     let (mut inliers, mut sq) = (0usize, 0.0f64);
+    let (mut comparable, mut misfit) = (0usize, 0.0f64);
     for &(p, n_src) in source {
         let pw = rot * p.as_dvec3() + trans;
         let (d_sq, i) = target.nearest(pw.as_vec3());
@@ -419,6 +448,11 @@ fn align_impl(
             let r = target.normals[i].as_dvec3().dot(pw - Vec3::from_array(target.points[i]).as_dvec3());
             sq += r * r;
             inliers += 1;
+        }
+        if colour.is_some() && d_sq <= MISFIT_REACH_MM * MISFIT_REACH_MM && (rot * n_src.as_dvec3()).dot(target.normals[i].as_dvec3()) >= 0.5 {
+            let r = target.normals[i].as_dvec3().dot(pw - Vec3::from_array(target.points[i]).as_dvec3());
+            misfit += (r * r).min(MISFIT_CAP_MM * MISFIT_CAP_MM);
+            comparable += 1;
         }
     }
     let pose = Transform { rotation: Quat::from(rot.as_quat()), translation: trans.as_vec3(), scale: Vec3::ONE };
@@ -429,35 +463,12 @@ fn align_impl(
         inlier_ratio: inliers as f32 / source.len() as f32,
     };
     let mut diag = JointDiag::default();
-    let mut cost = f64::INFINITY;
+    let (mut surface_info, mut colour_info) = ([[0.0; 6]; 6], [[0.0; 6]; 6]);
     if let Some(cr) = colour_rows.as_ref() {
         let col = cr.terms;
         let (s, rms) = col.c.support(&pose, col.support_gate_px as f32);
         diag.colour_support = s as u32;
         diag.colour_rms_px = rms;
-        // Cost at the final pose: geometry residuals (from the scoring pass) plus the
-        // Huber-weighted colour residuals within the support gate, over the rows used.
-        let rt = mat3_transpose(&mat3_from_dmat(DMat3::from_quat(rot)));
-        let b = mat3_mul(&cr.lc, &rt);
-        let mut col_cost = 0.0f64;
-        let mut col_rows = 0usize;
-        for (oi, o) in col.c.obs.iter().enumerate() {
-            let Some((r, _)) = colour_row(&b, cr.cam_t, trans, cr.fx, o.world.as_dvec3(), &cr.skews[oi], o.norm) else {
-                continue;
-            };
-            let r2 = r.x * r.x + r.y * r.y;
-            if r2 > col.support_gate_px * col.support_gate_px {
-                continue;
-            }
-            let rlen = r2.sqrt();
-            let w = if rlen <= col.huber_px { 1.0 } else { col.huber_px / rlen };
-            col_cost += col.lambda * w * r2;
-            col_rows += 1;
-        }
-        let rows = inliers + col_rows;
-        if rows > 0 {
-            cost = (sq + col_cost) / rows as f64;
-        }
         // weak_ratio / spin_dir_info_share from the last iteration's Hessians.
         if let Some(h_geo) = last_geo_h {
             // The twist (w, v) acts on world-frame points, so the re-centring uses the
@@ -475,19 +486,11 @@ fn align_impl(
             // M = [[I/L, 0], [skew(c)/L, I]]; H_y = M^T H M re-centres the twist on the source
             // centroid and scales rotation by the RMS radius L.
             let m = recentre_matrix(centroid, rms_radius);
-            let sym = |h: &[[f64; 6]; 6]| {
-                let mut out = *h;
-                for a in 0..6 {
-                    for b in 0..a {
-                        out[a][b] = out[b][a];
-                    }
-                }
-                out
-            };
-            let h_geo = sym(&h_geo);
-            let h_col = sym(&last_col_h);
+            let h_geo = mirrored(&h_geo);
+            let h_col = mirrored(&last_col_h);
             let hy = mat6_mul(&mat6_transpose(&m), &mat6_mul(&h_geo, &m));
             let hcy = mat6_mul(&mat6_transpose(&m), &mat6_mul(&h_col, &m));
+            (surface_info, colour_info) = (hy, hcy);
             let (evals, evecs) = jacobi6(&hy);
             diag.weak_ratio = if evals[5] > 0.0 { (evals[0] / evals[5]) as f32 } else { 0.0 };
             // Information along the weakest eigenvector (column 0), geometry vs colour.
@@ -505,7 +508,40 @@ fn align_impl(
             diag.spin_dir_info_share = if gi + ci > 0.0 { (ci / (gi + ci)) as f32 } else { 0.0 };
         }
     }
-    JointResult { geometry, diag, cost }
+    let misfit_mm2 = if comparable > 0 { misfit / comparable as f64 } else { f64::INFINITY };
+    JointResult { geometry, diag, misfit_mm2, comparable, surface_info, colour_info }
+}
+
+/// Takes the surface's noise out of the joint system: in a direction where the surface rows
+/// (`h`, `g`) carry less than `floor` of their information in the best-seen one, up to that much
+/// is noise of the normals (a round surface that seems to hold its spin a little). It would pull
+/// the pose towards the model's old one, against the colour rows, on every frame.
+fn drop_surface_noise(ata: &mut Mat6, atb: &mut [f64; 6], h: &Mat6, g: &[f64; 6], floor: f64) {
+    let (values, vectors) = jacobi6(h);
+    for (k, &value) in values.iter().enumerate() {
+        if value <= 0.0 {
+            continue;
+        }
+        let noise = value.min(floor * values[5]);
+        let along: f64 = (0..6).map(|a| vectors[a][k] * g[a]).sum();
+        for a in 0..6 {
+            atb[a] -= noise / value * along * vectors[a][k];
+            for b in 0..6 {
+                ata[a][b] -= noise * vectors[a][k] * vectors[b][k];
+            }
+        }
+    }
+}
+
+/// The full matrix of an upper triangle.
+fn mirrored(h: &Mat6) -> Mat6 {
+    let mut out = *h;
+    for a in 0..6 {
+        for b in 0..a {
+            out[a][b] = out[b][a];
+        }
+    }
+    out
 }
 
 fn mat6_mul(a: &[[f64; 6]; 6], b: &[[f64; 6]; 6]) -> [[f64; 6]; 6] {
@@ -571,7 +607,7 @@ fn recentre_matrix(c: DVec3, l: f64) -> [[f64; 6]; 6] {
 /// sweeps, stopping when the off-diagonal sum of squares falls below `1e-24` times the sum of
 /// the squared diagonal. Returns the eigenvalues ascending and the eigenvectors as the columns
 /// of the second result (`A = V diag V^T`).
-fn jacobi6(a: &[[f64; 6]; 6]) -> ([f64; 6], [[f64; 6]; 6]) {
+pub(crate) fn jacobi6(a: &[[f64; 6]; 6]) -> ([f64; 6], [[f64; 6]; 6]) {
     let mut a = *a;
     let mut v = [[0.0f64; 6]; 6];
     for (i, row) in v.iter_mut().enumerate() {
@@ -748,7 +784,7 @@ mod joint_tests {
     }
 
     fn terms<'a>(c: &'a ColourConstraints, lambda: f64, huber_px: f64) -> ColourTerms<'a> {
-        ColourTerms { c, lambda, huber_px, gates_px: &[16.0, 16.0, 8.0, 4.0, 4.0], support_gate_px: 4.0 }
+        ColourTerms { c, lambda, huber_px, gates_px: &[16.0, 16.0, 8.0, 4.0, 4.0], support_gate_px: 4.0, surface_floor: 0.01 }
     }
 
     const GATES: [f32; 5] = [30.0, 15.0, 8.0, 4.0, 2.0];
@@ -811,6 +847,7 @@ mod joint_tests {
                 world: *w,
                 norm: Vec2::new(c.x / c.z, c.y / c.z) + noise,
                 keyframe: 0,
+                moved_px: 10.0,
             });
         }
         let _ = truth;

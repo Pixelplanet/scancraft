@@ -88,6 +88,16 @@ pub struct ColorTrackerConfig {
     /// their colour (review finding F4) — a cropped pass already depth-masks to the capture
     /// volume, so the desk cannot take the object's depth there.
     pub edge_reject_mm: Option<f32>,
+    /// Solve the pose with [`solve_robust`] instead of the legacy RANSAC + shrinking gates
+    /// (`false`, the default). The legacy solve ranks poses by how many 3D pairs lie within 4 mm
+    /// and starts its refinement at a 16 px gate: matches on the static desk pass both, and on an
+    /// object that fills a small depth range a tenth of them is enough to pull the pose several
+    /// degrees towards "no motion" although the true pose explains more matches better.
+    pub robust_solve: bool,
+    /// Give a feature the depth of the surface at its own pixel
+    /// ([`DepthInColor::surface_depth_at`]) instead of the nearest sample's (`false`, the default),
+    /// which makes the turn of a round part come out 2-3 % short.
+    pub surface_depth: bool,
 }
 
 impl ColorTrackerConfig {
@@ -109,6 +119,16 @@ impl ColorTrackerConfig {
     /// `require_depth`, see [`ColorTrackerConfig::edge_reject_mm`]).
     pub fn apply_edge(&mut self) {
         self.edge_reject_mm = Some(8.0);
+    }
+
+    /// The colour-geometry stage S4 switch (the joint fit): the robust solve on surface depths. The
+    /// keyframes are
+    /// then anchored by [`ColorTracker::accept_joint`].
+    pub fn apply_joint(&mut self) {
+        self.robust_solve = true;
+        self.surface_depth = true;
+        self.match_keyframes = 5;
+        self.forced_keyframe_min_step = Some((1.0, 3.0));
     }
 
     /// The colour-geometry stage S1 settings: both switches on. The depth range and feature
@@ -147,6 +167,8 @@ impl Default for ColorTrackerConfig {
             anchor_max_rms_px: 2.5,
             forced_keyframe_min_step: None,
             edge_reject_mm: None,
+            robust_solve: false,
+            surface_depth: false,
         }
     }
 }
@@ -289,6 +311,8 @@ struct Corr {
     /// Id of the keyframe the world point came from (for [`ColorTrackCounters::static_consistent_matches`]
     /// and the joint fit's colour rows).
     keyframe: u32,
+    /// Image distance to the feature it matched in that keyframe, full-resolution pixels.
+    moved_px: f32,
 }
 
 // Require angular support in two directions. A single line of print can
@@ -350,7 +374,7 @@ impl ColorTracker {
         let obs = self
             .last_corrs
             .iter()
-            .map(|c| scancraft_slam::ColourObservation { world: c.world, norm: c.norm, keyframe: c.keyframe })
+            .map(|c| scancraft_slam::ColourObservation { world: c.world, norm: c.norm, keyframe: c.keyframe, moved_px: c.moved_px })
             .collect();
         let posed = self.proposal.is_some();
         Some(scancraft_slam::ColourConstraints {
@@ -381,7 +405,8 @@ impl ColorTracker {
         let pixels: Vec<Vec2> = features.iter().map(|f| f.pos * 2.0 + Vec2::splat(0.5)).collect();
         let points = match depth {
             Some(d) if d.intrinsics.is_some() => {
-                let reg = DepthInColor::new(d, &camera.scaled(gray.width as u32, gray.height as u32), self.config.min_depth_mm, self.config.max_depth_mm, 2);
+                let half = camera.scaled(gray.width as u32, gray.height as u32);
+                let reg = DepthInColor::new(d, &half, self.config.min_depth_mm, self.config.max_depth_mm, 2);
                 // The point on the feature's own ray at the registered depth (the nearest depth
                 // sample itself can be half a depth pixel to the side). With `edge_reject_mm`, a
                 // feature on a depth discontinuity (its 3x3 neighbourhood spans more than that)
@@ -392,7 +417,8 @@ impl ColorTracker {
                 // features outright and cost cropped passes most of their colour estimates).
                 let edge_mm = if cropped { None } else { self.config.edge_reject_mm };
                 features.iter().zip(&pixels).map(|(f, px)| {
-                    reg.depth_at(f.pos).and_then(|z| {
+                    let z = if self.config.surface_depth { reg.surface_depth_at(f.pos, &half) } else { reg.depth_at(f.pos) };
+                    z.and_then(|z| {
                         if edge_mm.is_some_and(|mm| reg.depth_range_at(f.pos).is_some_and(|(lo, hi)| hi - lo > mm)) {
                             None
                         } else {
@@ -432,23 +458,27 @@ impl ColorTracker {
 
         // A feature matched to the same landmark in three views still gives one
         // observation. Prefer the lowest descriptor distance, newest view on ties.
-        let mut best: Vec<Option<(u32, Vec3, usize)>> = vec![None; obs.features.len()];
+        let mut best: Vec<Option<(u32, usize, usize)>> = vec![None; obs.features.len()];
         let first_kf = self.keyframes.len().saturating_sub(self.config.match_keyframes);
         for ki in (first_kf..self.keyframes.len()).rev() {
             let kf = &self.keyframes[ki];
             for (qi, ti, d) in match_features(&obs.features, &kf.features, self.config.max_hamming, self.config.ratio, |_, _| true) {
                 if (!require_depth || obs.points[qi].is_some()) && best[qi].is_none_or(|(old, _, _)| d < old) {
-                    best[qi] = Some((d, kf.world[ti], ki));
+                    best[qi] = Some((d, ti, ki));
                 }
             }
         }
         let k = camera.intrinsics;
         let mut corrs = Vec::new();
         for (qi, hit) in best.into_iter().enumerate() {
-            let Some((_, world, ki)) = hit else { continue };
+            let Some((_, ti, ki)) = hit else { continue };
+            let kf = &self.keyframes[ki];
+            let world = kf.world[ti];
             let px = obs.pixels[qi];
+            // Both positions are on the half-resolution grid.
+            let moved_px = 2.0 * obs.features[qi].pos.distance(kf.features[ti].pos);
             let (x, y) = camera.undistort((px.x - k.cx) / k.fx, (px.y - k.cy) / k.fy);
-            corrs.push(Corr { norm: Vec2::new(x, y), sensor: obs.points[qi], world, keyframe: self.keyframes[ki].id });
+            corrs.push(Corr { norm: Vec2::new(x, y), sensor: obs.points[qi], world, keyframe: kf.id, moved_px });
         }
         stats.matches = corrs.len();
         // Stage S3: keep the matches for the joint fit's colour rows (with or without a pose).
@@ -469,19 +499,23 @@ impl ColorTracker {
             return None;
         }
         let with_depth: Vec<(Vec3, Vec3)> = corrs.iter().filter_map(|c| c.sensor.map(|s| (s, c.world))).collect();
-        let ransac = ransac_3d(&with_depth, self.config.ransac_iterations, self.config.inlier_mm);
-        let start = ransac.map(|(p, _)| p).unwrap_or(*predicted);
         let f = camera.intrinsics.fx;
         let px_tol = self.config.inlier_px / f;
-        // Refine on reprojection, re-selecting inliers with a shrinking gate.
-        let mut pose = start;
-        for gate in [px_tol * 4.0, px_tol * 2.0, px_tol] {
-            let inliers: Vec<&Corr> = corrs.iter().filter(|c| reprojection(camera, &pose, c).is_some_and(|r| r.length() < gate)).collect();
-            if inliers.len() < 6 {
-                return None;
+        let pose = if self.config.robust_solve {
+            solve_robust(corrs, &with_depth, camera, self.config.ransac_iterations, px_tol)?
+        } else {
+            let ransac = ransac_3d(&with_depth, self.config.ransac_iterations, self.config.inlier_mm);
+            // Refine on reprojection, re-selecting inliers with a shrinking gate.
+            let mut pose = ransac.map(|(p, _)| p).unwrap_or(*predicted);
+            for gate in [px_tol * 4.0, px_tol * 2.0, px_tol] {
+                let inliers: Vec<&Corr> = corrs.iter().filter(|c| reprojection(camera, &pose, c).is_some_and(|r| r.length() < gate)).collect();
+                if inliers.len() < 6 {
+                    return None;
+                }
+                pose = refine_pnp(camera, pose, &inliers, gate * 0.5);
             }
-            pose = refine_pnp(camera, pose, &inliers, gate * 0.5);
-        }
+            pose
+        };
         let mut locations = Vec::new();
         let mut sum_sq = 0.0;
         for c in corrs {
@@ -628,6 +662,29 @@ impl ColorTracker {
             self.last_accept = event(AcceptKind::RefusedDeviation);
             return;
         }
+        self.store_spaced(obs, q, event);
+    }
+
+    /// [`accept`](Self::accept) for a pose the joint colour + geometry fit found and the
+    /// tracker's evidence decided: the keyframe is anchored at that pose. It rests on this
+    /// frame's colour matches as much as the proposal does, and on the surface as well, so the
+    /// proposal's own error (a degree or more from 20-30 matches) does not go into the map. No
+    /// restart: the map is never replaced, every keyframe in it was placed on evidence.
+    pub fn accept_joint(&mut self, pose: &Transform) {
+        let Some(obs) = self.pending.take() else {
+            self.last_accept = AcceptEvent::default();
+            return;
+        };
+        let dev = match (self.proposal, Self::pending_pivot(&obs)) {
+            (Some(q), Some(p)) => scancraft_slam::pivot_diff(pose, &q, p),
+            _ => (f32::NAN, f32::NAN),
+        };
+        self.store_spaced(obs, *pose, |kind| AcceptEvent { kind, dev_deg: dev.0, dev_mm: dev.1 });
+    }
+
+    /// Adds `obs` as a keyframe at `q` when it sees new ground or, below the inlier floor, moved
+    /// far enough from the newest keyframe.
+    fn store_spaced(&mut self, obs: Observation, q: Transform, event: impl Fn(AcceptKind) -> AcceptEvent) {
         let pivot = ColorTracker::pending_pivot(&obs).unwrap_or(Vec3::ZERO);
         // The new-ground test compares the proposal against the keyframes' stored poses.
         let far_from_all = self.keyframes.iter().all(|k| {
@@ -698,8 +755,23 @@ fn reprojection(camera: &ColorCamera, pose: &Transform, c: &Corr) -> Option<Vec2
 
 /// RANSAC over 3D-3D pairs (sensor point, world point): pose with the most pairs within `tol` mm.
 fn ransac_3d(pairs: &[(Vec3, Vec3)], iterations: usize, tol: f32) -> Option<(Transform, usize)> {
+    let count = |pose: &Transform| pairs.iter().filter(|(s, w)| (pose.transform_point3(*s) - *w).length() < tol).count();
+    let mut best: Option<(Transform, usize)> = None;
+    for_each_triad(pairs, iterations, |pose| {
+        let n = count(&pose);
+        if best.as_ref().is_none_or(|(_, bn)| n > *bn) {
+            best = Some((pose, n));
+        }
+    });
+    // The reprojection refinement that follows re-fits on all inliers.
+    best
+}
+
+/// The exact poses of `iterations` random triples of pairs (deterministic; degenerate triples are
+/// skipped).
+fn for_each_triad(pairs: &[(Vec3, Vec3)], iterations: usize, mut each: impl FnMut(Transform)) {
     if pairs.len() < 3 {
-        return None;
+        return;
     }
     let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ pairs.len() as u64;
     let mut rnd = |n: usize| {
@@ -708,8 +780,6 @@ fn ransac_3d(pairs: &[(Vec3, Vec3)], iterations: usize, tol: f32) -> Option<(Tra
         state ^= state << 17;
         (state % n as u64) as usize
     };
-    let count = |pose: &Transform| pairs.iter().filter(|(s, w)| (pose.transform_point3(*s) - *w).length() < tol).count();
-    let mut best: Option<(Transform, usize)> = None;
     for _ in 0..iterations {
         let (a, b, c) = (rnd(pairs.len()), rnd(pairs.len()), rnd(pairs.len()));
         if a == b || b == c || a == c {
@@ -720,14 +790,48 @@ fn ransac_3d(pairs: &[(Vec3, Vec3)], iterations: usize, tol: f32) -> Option<(Tra
         if (pb - pa).cross(pc - pa).length() < 25.0 {
             continue;
         }
-        let Some(pose) = triad_pose([pa, pb, pc], [pairs[a].1, pairs[b].1, pairs[c].1]) else { continue };
-        let n = count(&pose);
-        if best.as_ref().is_none_or(|(_, bn)| n > *bn) {
-            best = Some((pose, n));
+        if let Some(pose) = triad_pose([pa, pb, pc], [pairs[a].1, pairs[b].1, pairs[c].1]) {
+            each(pose);
         }
     }
-    // The reprojection refinement that follows re-fits on all inliers.
-    best
+}
+
+/// Hypotheses refined by [`solve_robust`].
+const ROBUST_REFINED: usize = 5;
+
+/// The pose that explains the matches best by reprojection: triad hypotheses ranked by their
+/// truncated squared reprojection error over *all* matches (an outlier costs the same under every
+/// pose, so explaining more matches always counts), the best few refined from there without ever
+/// widening the gate again, and the best refined one taken at a tight gate. `px_tol` is the
+/// tracker's inlier gate in normalised units.
+fn solve_robust(corrs: &[Corr], pairs: &[(Vec3, Vec3)], camera: &ColorCamera, iterations: usize, px_tol: f32) -> Option<Transform> {
+    let cost = |pose: &Transform, gate: f32| -> f32 {
+        corrs.iter().map(|c| reprojection(camera, pose, c).map_or(gate * gate, |r| r.length_squared().min(gate * gate))).sum()
+    };
+    // A triad pose carries the noise of three points: ranked at twice the inlier gate.
+    let mut best: Vec<(f32, Transform)> = Vec::new();
+    for_each_triad(pairs, iterations, |pose| {
+        let c = cost(&pose, px_tol * 2.0);
+        let at = best.partition_point(|b| b.0 <= c);
+        if at < ROBUST_REFINED {
+            best.insert(at, (c, pose));
+            best.truncate(ROBUST_REFINED);
+        }
+    });
+    let fine = px_tol * 0.75;
+    best.into_iter()
+        .filter_map(|(_, mut pose)| {
+            for gate in [px_tol * 2.0, px_tol, fine, fine] {
+                let inliers: Vec<&Corr> = corrs.iter().filter(|c| reprojection(camera, &pose, c).is_some_and(|r| r.length() < gate)).collect();
+                if inliers.len() < 6 {
+                    return None;
+                }
+                pose = refine_pnp(camera, pose, &inliers, fine * 0.5);
+            }
+            Some((cost(&pose, fine), pose))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, pose)| pose)
 }
 
 /// Exact rigid transform taking triangle `src` onto triangle `dst` (triad method: an orthonormal

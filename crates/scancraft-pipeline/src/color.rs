@@ -130,6 +130,9 @@ pub struct ColorPoseEstimator {
     support_history: VecDeque<usize>,
     /// Export the matches at all (the pipeline arms this when the joint stage is on).
     joint_export: bool,
+    /// Whether the joint fit's evidence decided the pose of the frame about to be observed;
+    /// `None` when the joint fit was not armed for it.
+    joint_decided: Option<bool>,
 }
 
 impl ColorPoseEstimator {
@@ -156,6 +159,7 @@ impl ColorPoseEstimator {
             last_constraints: None,
             support_history: VecDeque::new(),
             joint_export: false,
+            joint_decided: None,
         }
     }
 
@@ -284,6 +288,10 @@ impl PoseEstimator for ColorPoseEstimator {
         self.last_constraints.clone()
     }
 
+    fn set_joint_decided(&mut self, decided: Option<bool>) {
+        self.joint_decided = decided;
+    }
+
     fn colour_stats(&self) -> Option<ColourEstimatorStats> {
         Some(self.stats)
     }
@@ -302,7 +310,12 @@ impl PoseEstimator for ColorPoseEstimator {
 
     fn observe(&mut self, _frame: &SensorFrame, status: &TrackingStatus) {
         if matches!(status.state, TrackingState::Tracking | TrackingState::Slow) {
-            self.tracker.accept(&status.current_pose);
+            match self.joint_decided {
+                Some(true) => self.tracker.accept_joint(&status.current_pose),
+                // Followed, but nothing measured pins the pose: it must not anchor colour either.
+                Some(false) => self.tracker.reject(),
+                None => self.tracker.accept(&status.current_pose),
+            }
             if let Some(r) = self.last_record.as_mut() {
                 r.accept = self.tracker.last_accept;
             }

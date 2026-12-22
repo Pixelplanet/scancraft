@@ -78,6 +78,54 @@ impl DepthInColor {
         z.is_finite().then_some(z)
     }
 
+    /// Colour-camera depth (mm) of the surface at colour pixel `px`: a plane through the samples of
+    /// the 3x3 cells around it, each taken where it really projects. [`depth_at`](Self::depth_at)
+    /// returns the nearest sample whose footprint covers the cell, which on a slanted surface lies
+    /// in front of the pixel's own point - on a round part by the same sign everywhere, so its
+    /// features seem further from the axis than they are and its turn too short.
+    pub fn surface_depth_at(&self, px: Vec2, camera: &ColorCamera) -> Option<f32> {
+        let front = self.depth_at(px)?;
+        let (x, y) = (px.x.round() as isize, px.y.round() as isize);
+        let mut samples: [(Vec2, f32); 9] = [(Vec2::ZERO, 0.0); 9];
+        let mut n = 0;
+        for i in 0..9 {
+            let (xx, yy) = (x + i % 3 - 1, y + i / 3 - 1);
+            if xx < 0 || yy < 0 || xx as usize >= self.width || yy as usize >= self.height {
+                continue;
+            }
+            let cell = yy as usize * self.width + xx as usize;
+            if !self.z[cell].is_finite() {
+                continue;
+            }
+            // One sample covers several cells: count it once.
+            let Some((at, z)) = camera.project_sensor(self.points[cell]) else { continue };
+            let sample = (at - px, z);
+            if !samples[..n].contains(&sample) {
+                samples[n] = sample;
+                n += 1;
+            }
+        }
+        let samples = &samples[..n];
+        let count = n as f32;
+        let mean = samples.iter().fold(Vec2::ZERO, |a, s| a + s.0) / count;
+        let mean_z = samples.iter().map(|s| s.1).sum::<f32>() / count;
+        let (mut xx, mut xy, mut yy, mut xz, mut yz) = (0.0f32, 0.0, 0.0, 0.0, 0.0);
+        for (at, z) in samples {
+            let (d, dz) = (*at - mean, z - mean_z);
+            xx += d.x * d.x;
+            xy += d.x * d.y;
+            yy += d.y * d.y;
+            xz += d.x * dz;
+            yz += d.y * dz;
+        }
+        let det = xx * yy - xy * xy;
+        if n < 4 || det < 0.05 * (xx + yy) * (xx + yy) {
+            return Some(front);
+        }
+        let slope = Vec2::new(yy * xz - xy * yz, xx * yz - xy * xz) / det;
+        Some(mean_z - slope.dot(mean))
+    }
+
     /// Min and max depth (mm) over the finite cells of the 3x3 neighbourhood of the cell
     /// nearest to `px`, or `None` when no cell in it has depth. A wide range means the pixel
     /// sits on a depth discontinuity (a silhouette edge).
