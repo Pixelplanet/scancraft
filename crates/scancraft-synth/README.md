@@ -216,6 +216,11 @@ The passes above imitate Revo Scan's smoothed clouds. A pass with `PassSpec::cap
 app would choose for the capture (`app_pipeline::app_settings`: cell, smoothing, merge pitch and
 weights, scan priority, observation counts); all others keep the settings of imported scans.
 
+`examples/synth_own_cause.rs` finds out which step is to blame when a mesh loses surface: how many
+points each step of Merge, Reconstruct and Make Solid drops and how many of them were on the true
+surface, and the outer-surface numbers with one step left out (`-- <data dir> own_laser_box
+"merge: outliers"`, about a minute per scene; the names are those of `solid::trace`).
+
 ## Evaluation as the app runs it (`synth_eval`)
 
 `synth_eval` runs every scene through the app's pipeline with the app's default settings. The
