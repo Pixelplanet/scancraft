@@ -15,7 +15,7 @@ tools/eval/track.sh --out "$HOME/eval/track-mine"
 python3 tools/eval/track_compare.py "$HOME/eval/track-base" "$HOME/eval/track-mine"
 ```
 
-A full run takes 10-14 minutes on 4 cores and 3.6 GB of memory, a quick one 4 minutes, plus the build.
+A full run takes 10-19 minutes on 4 cores and 3.6 GB of memory, a quick one 4 minutes, plus the build.
 **Never build two worktrees into one target folder:** cargo takes the newer crates of one for those of the
 other. `track.sh` notices when it ran in another worktree with the same `CARGO_TARGET_DIR` and adds the
 worktree's name to the folder, but it cannot see what you build by hand.
@@ -26,17 +26,26 @@ frame. All options: `track.sh --help`.
 
 `track_compare.py` prints what became worse, then what became better, as Markdown tables. Exit 0: no
 limit crossed. 1: a limit crossed, or a case is missing. 2: the runs cannot be compared, because the
-set, the seed, the noise or a simulated scene (`scene_hash`) differs. Another commit is of course
-allowed.
+set, the seed, the noise or a simulated scene (`scene_hash`) differs, or because a file is damaged. Another
+commit is of course allowed. `track.sh` removes the old `track.json` before it builds, so a build that
+fails leaves nothing to compare.
 
 - **Two runs of one commit give the same numbers**, apart from times. Any difference comes from the
   change you made.
-- **The limits** are at least 1.5 times what another noise seed does, because a harmless change of the
-  code acts like another seed. 28 of the 39 cases move more than the general limits allow and have limits of
+- **The limits** are at least 1.5 times the largest change between noise seeds 1 to 4. A harmless
+  change of the code can act like another seed: every number that depends on where frames are missing moves.
+  28 of the 39 cases move more than the general limits allow and have limits of
   their own (`UNSTABLE` in `track_compare.py`; marked "own limit" in the table). To set them again, run
-  seeds 1, 2 and 3 and use `track_compare.py --spread`.
+  seeds 1 to 4 and use `track_compare.py --spread`.
+- **A number that becomes `null` counts as worse.** Exception: in 11 Feature and Color cases another seed alone
+  decides whether the pass gets far enough round for the error at 270° and the drift (`COMES_AND_GOES`).
+  There the change is listed under "Came or went" and does not decide; look at the tracked share.
+- **Four seeds do not cover everything.** A fifth one crossed 43 to 53 limits against them, half of them because the
+  turntable filter took the wrong plane, which is a real fault. So a crossed limit on one seed is a reason to look at
+  that case, not a proof that your change is worse.
 - **Judge a change to Feature or Color on seeds 1, 2 and 3**, not on one. Most of those passes jump between
-  "fine" and "lost" depending on where frames are missing, so on a single seed their limits are wide.
+  "fine" and "lost" depending on where frames are missing. On a single seed a crossed limit there can be
+  chance, and a real change can stay inside the wide limits. Believe what shows on all three.
 - **Times** never decide, unless you ask with `--time-limit PCT`. They are only comparable between
   runs with `--jobs 1` on the same kind of machine: colour matching and marker detection use several
   threads themselves.
@@ -63,9 +72,10 @@ error. With a stored marker map the error is absolute: the map is tied to the tr
 | `lost`, `lost_longest` | lost frames after the first pose, and the longest run of them |
 | `wrong_pose_share` | share of the stored points that came from frames more than 1° or 5 mm off. **The number for "nothing is fused at a wrong place"** |
 | `surface_median_mm`, `surface_p95_mm`, `surface_over_1mm_share` | distance of the fused points to the exact shape, without scenery |
-| `scenery_share` | fused points of the table and wall around the turntable. Reported, not an error |
+| `scenery_share` | "background share": fused points of the table and wall around the turntable. A few are no fault, but 10 points of a percent more cross a limit: then the pass has lost its crop and keeps the room |
 | `coverage` | share of the visible object surface that has a fused point within 1.5 mm |
-| `map_true`, `map_false` | markers of the map on a true sticker of the object, and all others |
+| `map_true`, `map_false` | markers of the map on a true sticker of the object, and all others. Two true ones fewer, or two false ones more, cross a limit |
+| `map_usable`, `map_doubtful` | (beside `metrics`) what the app would say about the captured map a case tracks on. The app keeps no map that is not usable; the benchmark tracks on it all the same |
 | `frames_fed`, `_dropped`, `_blanked`, `_skipped`, `_rolled_back` | delivered to the pipeline; never arrived; scanner covered; no answer from the pipeline (such as a repeated picture); thrown away by the Auto motion setting |
 | `time_ms_median`, `time_ms_p95`, `fusion_wait_ms` | time per frame in the pipeline, and time spent waiting for the background fusion |
 
@@ -74,8 +84,11 @@ frames in a row only every 5th frame is fed until the tracker finds something; t
 as lost (`frames_left_out`). On a scanner they would be left out too, because a slow consumer gets only
 the newest frame.
 
-A badly misplaced surface can land in the scenery zone, where no surface number sees it. Read the
-surface numbers together with `wrong_pose_share`.
+The surface numbers leave the scenery zone out. Two things can hide there, so read them together with
+
+- `wrong_pose_share`: a badly misplaced surface can land in that zone;
+- `scenery_share`: a pass with right poses can still store mostly table and wall. `wrong_pose_share`
+  stays at 0 then.
 
 Each motion in the file also has a `floor`: how far clean frames at their true pose lie from the exact
 shape. Surface errors below it come from the simulator (vase: up to 0.2 mm, other shapes 0.04 mm).
@@ -110,7 +123,7 @@ In no set, only reachable with `--cases`:
 - `check-marker-table-91` repeats a row of `crates/scancraft-pipeline/examples/turntable_markers.rs`, to
   compare the two;
 - `color-nosupport-table-normal`, `-vase` and `-close` tell the pipeline that there is no turntable
-  plane. The colour + geometry options (`--tune`) act on nothing else, and in the other cases the plane
+  plane. The colour + geometry options (`--tune`) act on nothing else, and in the other cases a plane
   is always found, so `--tune` changes no other result. Only `-close` is a fair test of them: the camera
   is near and the vase fills the picture. In the other two the still table and wall fill most of it, and
   the pass takes the object for still. `-close` needs a commit that has the options;
