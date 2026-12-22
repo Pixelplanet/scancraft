@@ -107,6 +107,36 @@ impl MarkerMap {
         m.observations += 1;
     }
 
+    /// Makes one entry of two that are the same sticker: `keep_id` takes the mean position and
+    /// diameter, weighted by the sightings that shaped each (as [`observe`](Self::observe) counts
+    /// them), and the sum of the sightings; `drop_id` goes. The entry is on the object if either
+    /// was. False, and nothing changes, for an unknown id or the same id twice.
+    pub fn join(&mut self, keep_id: u32, drop_id: u32) -> bool {
+        let at = |id: u32| self.markers.iter().position(|m| m.id == id);
+        let (Some(k), Some(d)) = (at(keep_id), at(drop_id)) else { return false };
+        if k == d {
+            return false;
+        }
+        let held_of = |id: u32| self.held.get(&id).copied().unwrap_or(0);
+        let (held_keep, held_drop) = (held_of(keep_id), held_of(drop_id));
+        let dropped = self.markers[d].clone();
+        let kept = &mut self.markers[k];
+        let shaped = |m: &MapMarker, held: u32| m.observations.saturating_sub(held).max(1) as f32;
+        let (a, b) = (shaped(kept, held_keep), shaped(&dropped, held_drop));
+        kept.position = ((kept.pos() * a + dropped.pos() * b) / (a + b)).to_array();
+        kept.diameter_mm = (kept.diameter_mm * a + dropped.diameter_mm * b) / (a + b);
+        kept.observations = kept.observations.saturating_add(dropped.observations);
+        if dropped.tag == MarkerTag::OnObject {
+            kept.tag = MarkerTag::OnObject;
+        }
+        self.held.remove(&drop_id);
+        if held_drop > 0 {
+            self.held.insert(keep_id, held_keep.saturating_add(held_drop));
+        }
+        self.markers.remove(d);
+        true
+    }
+
     pub fn set_tag(&mut self, id: u32, tag: MarkerTag) -> bool {
         match self.markers.iter_mut().find(|m| m.id == id) {
             Some(m) => {
@@ -208,6 +238,34 @@ mod tests {
         map.observe(0, Vec3::X, 6.);
         assert_eq!(map.markers[0].observations, 202);
         assert_eq!(map.markers[0].pos(), Vec3::X * 0.5);
+    }
+
+    #[test]
+    fn join_weights_by_the_sightings_that_shaped_each_entry() {
+        let mut map = MarkerMap::new();
+        let (a, b, c) = (map.add(Vec3::ZERO, 6.0), map.add(Vec3::new(4.0, 0.0, 0.0), 5.0), map.add(Vec3::Y * 50.0, 6.0));
+        // a: 3 sightings; b: 1 that shaped it and 8 held out of its mean.
+        map.observe(0, Vec3::ZERO, 6.0);
+        map.observe(0, Vec3::ZERO, 6.0);
+        for _ in 0..8 {
+            map.hold_position(1);
+        }
+        map.set_tag(b, MarkerTag::OnObject);
+        let untouched = map.clone();
+        assert!(!map.join(a, a) && !map.join(a, 99) && !map.join(99, a));
+        assert_eq!(map, untouched, "a refused join changes nothing");
+
+        assert!(map.join(a, b));
+        assert_eq!((map.len(), map.get(b), map.get(c)), (2, None, untouched.get(c)));
+        let m = map.get(a).unwrap().clone();
+        assert!((m.pos() - Vec3::X).length() < 1e-6, "3 : 1, not 3 : 9: {:?}", m.position);
+        assert!((m.diameter_mm - 5.75).abs() < 1e-6);
+        assert_eq!((m.observations, m.tag), (12, MarkerTag::OnObject));
+        assert_eq!(map.held, [(a, 8)].into(), "the held count moves with the sightings");
+        // The next sighting weighs in against the four that shaped the position.
+        map.observe(0, Vec3::X * 6.0, 5.75);
+        assert!((map.get(a).unwrap().pos() - Vec3::X * 2.0).length() < 1e-6);
+        assert_eq!(map.add(Vec3::Z, 6.0), 3, "ids go on after the dropped one");
     }
 
     #[test]
