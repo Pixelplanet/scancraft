@@ -612,14 +612,15 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
     let qconfig = QualityConfig::for_sample(grid.max(1.0));
     // The direction each pass mostly faces: walls seen at a grazing angle scatter more.
     let (src_view, tgt_view) = (dominant_direction(&src), dominant_direction(&tgt));
-    // Scans without views cannot say what they would have seen; their surfaces can, to a degree.
-    let sides = (source.support.map(|s| s.normal).or(src_view), target.support.map(|s| s.normal).or(tgt_view));
+    // Scans without views cannot say what they would have seen; their surfaces can, to a degree. The
+    // side a pass was scanned from is where its surfaces face, not where its table plane does: that
+    // plane is a guess on cleaned clouds, and one of the shell scans has it upside down.
     let no_views = source.views.is_empty() && target.views.is_empty();
     let qualities = |transform: &Transform| -> (Quality, Quality) {
         let mut forward = evaluate_sampled(&src, &tgt, &tgt_index, source, target, transform, qconfig);
         let mut reverse = evaluate_sampled(&tgt, &src, &src_index, target, source, &transform.inverse(), qconfig);
         if no_views {
-            let conflict = estimated_conflict(&src, &tgt, transform, sides, qconfig.depth_tolerance_mm);
+            let conflict = estimated_conflict(&src, &tgt, transform, (src_view, tgt_view), qconfig.depth_tolerance_mm);
             (forward.visibility_conflict, reverse.visibility_conflict) = (conflict, conflict);
         }
         (forward, reverse)
