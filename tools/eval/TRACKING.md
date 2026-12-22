@@ -27,10 +27,12 @@ allowed.
 
 - **Two runs of one commit give the same numbers**, apart from times. Any difference comes from the
   change you made.
-- **The limits** are at least 1.5 times what another noise seed does to a stable case, because a
-  harmless change of the code acts like another seed. Cases that jump between seeds have limits of
-  their own (`UNSTABLE` in `track_compare.py`). `track_compare.py --spread` over runs with
-  `--seed 1`, `2` and `3` prints the values to set them from.
+- **The limits** are at least 1.5 times what another noise seed does, because a harmless change of the
+  code acts like another seed. 28 of the 39 cases move more than the general limits allow and have limits of
+  their own (`UNSTABLE` in `track_compare.py`; marked "own limit" in the table). To set them again, run
+  seeds 1, 2 and 3 and use `track_compare.py --spread`.
+- **Judge a change to Feature or Color on seeds 1, 2 and 3**, not on one. Most of those passes jump between
+  "fine" and "lost" depending on where frames are missing, so on a single seed their limits are wide.
 - **Times** never decide, unless you ask with `--time-limit PCT`. They are only comparable between
   runs with `--jobs 1` on the same kind of machine: colour matching and marker detection use several
   threads themselves.
