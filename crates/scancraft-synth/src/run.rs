@@ -38,28 +38,32 @@ pub struct RunOptions {
     pub fault_free: bool,
     /// Reconstruct's support radius in point spacings (the app's "detail"); `None` = the app's.
     pub detail: Option<f32>,
+    /// Reconstruct's cell size in mm (the app's "Cell size"); `None` = the app's default.
+    pub cell: Option<f32>,
 }
 
 impl Default for RunOptions {
     fn default() -> Self {
-        RunOptions { align_check: true, solid: true, whole_scene: false, truth_isolation: false, drop_strays: false, fault_free: false, detail: None }
+        RunOptions { align_check: true, solid: true, whole_scene: false, truth_isolation: false, drop_strays: false, fault_free: false, detail: None, cell: None }
     }
 }
 
 impl RunOptions {
     /// Options from command-line flags (`--no-align`, `--no-solid`, `--whole-scene`,
     /// `--truth-isolation`, `--drop-strays` (implies `--truth-isolation`), `--fault-free`,
-    /// `--clean-input` = the last three together, `--detail X`).
+    /// `--clean-input` = the last three together, `--detail X`, `--cell MM`).
     pub fn from_args(args: &[String]) -> Self {
         let has = |f: &str| args.iter().any(|a| a == f);
         let clean = has("--clean-input");
-        let detail = args.iter().position(|a| a == "--detail").map(|i| match args.get(i + 1).and_then(|v| v.parse::<f32>().ok()).filter(|d| *d > 0.0) {
-            Some(d) => d,
-            None => {
-                eprintln!("--detail needs a positive number");
-                std::process::exit(2)
-            }
-        });
+        let number = |flag: &str| {
+            args.iter().position(|a| a == flag).map(|i| match args.get(i + 1).and_then(|v| v.parse::<f32>().ok()).filter(|d| *d > 0.0 && d.is_finite()) {
+                Some(d) => d,
+                None => {
+                    eprintln!("{flag} needs a positive number");
+                    std::process::exit(2)
+                }
+            })
+        };
         RunOptions {
             align_check: !has("--no-align"),
             solid: !has("--no-solid"),
@@ -68,7 +72,8 @@ impl RunOptions {
             truth_isolation: clean || has("--truth-isolation") || has("--drop-strays"),
             drop_strays: clean || has("--drop-strays"),
             fault_free: clean || has("--fault-free"),
-            detail,
+            detail: number("--detail"),
+            cell: number("--cell"),
         }
     }
 
@@ -80,9 +85,11 @@ impl RunOptions {
                 v.push(flag.to_string());
             }
         }
-        if let Some(d) = self.detail {
-            v.push("--detail".into());
-            v.push(d.to_string());
+        for (flag, value) in [("--detail", self.detail), ("--cell", self.cell)] {
+            if let Some(x) = value {
+                v.push(flag.into());
+                v.push(x.to_string());
+            }
         }
         v
     }
@@ -275,7 +282,7 @@ pub fn run_scene(truth: &Truth, passes: &[PassData], reference: &Mesh, import: S
     // Reconstruct.
     let markers = app::listed_markers(&placed);
     let t = Instant::now();
-    let rec = app::reconstruct_with_detail(&merged, &markers, options.detail.unwrap_or(app::defaults::MESH_SMOOTHNESS));
+    let rec = app::reconstruct_with(&merged, &markers, options.detail.unwrap_or(app::defaults::MESH_SMOOTHNESS), options.cell.unwrap_or(app::defaults::MC_CELL_MM));
     res.reconstruct = Stage { seconds: t.elapsed().as_secs_f64(), peak_mb: sampler.mark() };
     res.strays.after_prepare = inside_count(truth, rec.prepared.points.iter().map(|p| Vec3::from(p.position)));
     let pr = &rec.prepare;

@@ -204,7 +204,8 @@ app is a binary crate with a GPU interface, so the pipeline is copied on library
 4. an alignment check: the app's Auto Align (`align_robust`) of every further pass against pass
    1, compared with the true pose (`--no-align` skips it);
 5. Merge (pitch 0.5 mm, outliers 12 / 3.0), Reconstruct (listed markers on the surface, prepare,
-   cell 0.7, detail 3, smoother 4 / 0.7, marker fairing), Make Solid (cell 0.4, markers removed).
+   cell 0.7, detail 3, smoother 4 / 0.7, marker fairing; `--cell MM` and `--detail X` try others),
+   Make Solid (cell 0.4, markers removed).
 
 Each scene runs in a child process (its own peak memory). `--jobs N` runs N scenes at once
 (`--jobs auto` chooses from the CPUs and the free memory); results, lines, `results.json` and

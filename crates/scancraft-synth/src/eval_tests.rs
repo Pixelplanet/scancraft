@@ -427,3 +427,20 @@ fn reference_relative_truth_takes_the_first_passs_pose_out() {
     assert!((want - got).length() < 1e-9, "{want:?} != {got:?}");
     assert!(reference_relative(&[]).is_empty());
 }
+
+/// `synth_eval --cell` survives the trip to the child process and reaches Reconstruct; without it
+/// the app's cell is used.
+#[test]
+fn the_cell_option_reaches_the_mesher() {
+    let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+    assert!(RunOptions::from_args(&args(&["--no-align"])).cell.is_none());
+    let fine = RunOptions::from_args(&args(&["--no-align", "--no-solid", "--detail", "2.5", "--cell", "0.4"]));
+    let again = RunOptions::from_args(&fine.to_args());
+    assert_eq!((again.cell, again.detail), (Some(0.4), Some(2.5)));
+
+    let quick = RunOptions { align_check: false, solid: false, ..Default::default() };
+    let triangles = |o: &RunOptions| run(&mini_plate(), o).eval("reconstruct").unwrap().topology.triangles as f64;
+    let ratio = triangles(&RunOptions { cell: Some(0.4), ..quick.clone() }) / triangles(&quick);
+    // The count goes with the square of the cell: (0.7 / 0.4)^2 = 3.1.
+    assert!((2.5..3.8).contains(&ratio), "{ratio}");
+}
