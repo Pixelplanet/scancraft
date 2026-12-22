@@ -2,7 +2,7 @@
 
 ## Result
 
-The optimized serial stage met the 35 ms median and 45 ms p95 targets on all three Color recordings in a quieter window. It missed the target during competing work. The recorded worker, with colour tracking running, used 208 to 232 of the 240 C3 frames on a busy PC against 96 to 114 before this work; it did not reach camera cadence there. Background fusion accumulated hundreds of jobs in full replay with the first version of this change; after the review it keeps up with the live rate of the measured passes (see Review). Nothing was measured on hardware.
+The optimized serial stage met the 35 ms median and 45 ms p95 targets on all three Color recordings in a quieter window. It missed the target during competing work. The recorded worker, with colour tracking running, used 208 to 232 of the 240 C3 frames on a busy PC against 96 to 114 before this work; it did not reach camera cadence there. On a quiet PC it used 237 to 240 of 240 on all five Color recordings, against 169 to 195 before. Background fusion accumulated hundreds of jobs in full replay with the first version of this change; after the review it keeps up with the live rate of the measured passes (see Review). Nothing was measured on hardware.
 
 ## Method
 
@@ -121,6 +121,18 @@ First 240 frames of C3 (Color, anchor off), 11.27 s, fed at their recorded times
 | Review | 208, 232, 228 | 18.5-20.6 | 31.4-40.3 | 44.3-52.1 | 40-43 | 30-37 | 37-38 | 0.11-0.15 |
 
 The base's serial pipeline includes its stereo; its test did not print percentiles. Three earlier rounds ran at low priority while other work saturated the machine: Base used 48 to 103 frames, Pool 80 to 136, Review 73 to 132. The order Base, then the other two stays; Pool and Review are not separable there. The gain of Review over Pool in used frames is small and partly load; the shorter fusion job is the steady difference.
+
+**On a quiet PC (0 to 13 % load before the start) the worker keeps up.** Same test, first 240 frames of all five Dec 20 Color recordings, two rounds in turn, same two builds (Base `9f7d087`, Review this branch):
+
+| Recording | Base, frames used of 240 | Review, frames used of 240 | Review, median ms per frame (round 1) |
+| --- | ---: | ---: | ---: |
+| C3 | 192, 169 | 240, 240 | 16.0 |
+| XC | 187, 177 | 240, 240 | 15.1 |
+| C2 | 195, 186 | 240, 240 | 14.1 |
+| C60 | 195, 188 | 240, 240 | 14.4 |
+| XCs | 188, 185 | 240, 237 | 15.0 |
+
+The numbers below are from the busy PC.
 
 The serial stage of a Color pass with its colour tracking takes 30 to 37 ms of the 47 ms input interval, stereo another 40 to 43 ms on the pool. A clip of 11 s cannot show what a long pass does to the fusion queue (see Review). No live scanner test was performed. The offline worker omits transport, live decode and rendering.
 
