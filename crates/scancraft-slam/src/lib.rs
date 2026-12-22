@@ -134,6 +134,11 @@ pub struct FitDiag {
     /// existed for the frame.
     pub colour_diff_deg: Option<f32>,
     pub colour_diff_mm: Option<f32>,
+    /// Diagnostics of the accepted joint fit (stage S4), when the frame was accepted from one.
+    pub joint: Option<JointDiag>,
+    /// A legacy fit was accepted (or refused by the veto) although the frame's colour
+    /// observations disagree with its pose (stage S4 diagnostics).
+    pub colour_disagreed: bool,
 }
 
 /// The difference of two poses about a sensor-frame pivot `p_s`, not about the world origin:
@@ -343,6 +348,92 @@ struct Seed {
     views: Vec<SeedView>,
 }
 
+/// The joint colour+geometry fit in steady tracking (stages S3/S4 of the colour-geometry
+/// plan, `docs/reports/2026-12-22-colour-geometry-s2.md`). Inert by itself: the pipeline arms
+/// the fit per frame ([`Tracker::set_joint_colour`]) only for the passes the colour-geometry
+/// options reach, so every other mode keeps the legacy chain bit-identical.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JointColourConfig {
+    /// Geometric noise sigma, mm: with `kappa` it sets the colour rows' weight
+    /// (`lambda = kappa * sigma_geo^2 / sigma_c^2`).
+    pub sigma_geo_mm: f64,
+    /// Weight factor of the colour rows against the geometric ones.
+    pub kappa: f64,
+    /// The colour sigma is the proposal RMS clamped to `[sigma_px_min, sigma_px_max]`, px.
+    pub sigma_px_min: f64,
+    pub sigma_px_max: f64,
+    /// Colour Huber threshold, in sigmas.
+    pub huber_sigmas: f64,
+    /// Colour gate per ICP gate index, px (the last value is reused beyond the list).
+    pub gates_px: Vec<f64>,
+    /// Support gate of the `colour_agrees` test and the joint diagnostics, px.
+    pub support_gate_px: f64,
+    /// `colour_agrees` with a proposal: support >= max(`min_support`, ceil(`keep_share` *
+    /// proposal_support)) ...
+    pub keep_share: f64,
+    pub min_support: usize,
+    /// ... and rms <= max(`rms_floor_px`, `rms_factor` * proposal_rms_px).
+    pub rms_factor: f64,
+    pub rms_floor_px: f64,
+    /// A proposal with fewer inliers than this is weak: both joint starts run and the better
+    /// joint cost wins (brief item 2), and the legacy hint start taken from it gets the
+    /// velocity-start comparison (brief item 3).
+    pub weak_proposal_inliers: usize,
+    /// Without a proposal, `colour_agrees` needs at least this many observations within the
+    /// support gate (brief item 1).
+    pub min_support_no_proposal: usize,
+    /// The weak-hint comparison: two fits further apart than this (pivot distance) are
+    /// compared by support.
+    pub weak_hint_apart_deg: f32,
+    pub weak_hint_apart_mm: f32,
+    /// ... and one must hold at least this much more combined support (fraction) to win;
+    /// otherwise the frame is dropped, never fused at a guessed pose.
+    pub weak_hint_clear_share: f64,
+}
+
+impl Default for JointColourConfig {
+    fn default() -> Self {
+        Self {
+            sigma_geo_mm: 0.5,
+            kappa: 4.0,
+            sigma_px_min: 1.0,
+            sigma_px_max: 3.0,
+            huber_sigmas: 1.5,
+            gates_px: vec![16.0, 16.0, 8.0, 4.0, 4.0],
+            support_gate_px: 4.0,
+            keep_share: 0.75,
+            min_support: 15,
+            rms_factor: 1.5,
+            rms_floor_px: 2.5,
+            weak_proposal_inliers: 25,
+            min_support_no_proposal: 8,
+            weak_hint_apart_deg: 0.75,
+            weak_hint_apart_mm: 3.0,
+            weak_hint_clear_share: 0.10,
+        }
+    }
+}
+
+impl JointColourConfig {
+    /// The colour terms of one frame's constraints: `lambda` from the proposal RMS clamped to
+    /// `[sigma_px_min, sigma_px_max]` (2.0 px when there is no proposal, the middle of the
+    /// clamp range), Huber threshold in px, and the per-gate pixel gates.
+    pub fn terms<'a>(&'a self, c: &'a ColourConstraints) -> ColourTerms<'a> {
+        let sigma_c = if c.proposal.is_some() {
+            (c.proposal_rms_px as f64).clamp(self.sigma_px_min, self.sigma_px_max)
+        } else {
+            0.5 * (self.sigma_px_min + self.sigma_px_max)
+        };
+        ColourTerms {
+            c,
+            lambda: self.kappa * self.sigma_geo_mm * self.sigma_geo_mm / (sigma_c * sigma_c),
+            huber_px: self.huber_sigmas * sigma_c,
+            gates_px: &self.gates_px,
+            support_gate_px: self.support_gate_px,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TrackerConfig {
     /// Grid used to subsample frames and to build the registration model.
@@ -389,6 +480,9 @@ pub struct TrackerConfig {
     /// Fusion rules for dense depth placed by marker poses ([`DenseMarkerFusion`]), once in use
     /// ([`Tracker::use_dense_marker_fusion`]). `None`: the plain dense-depth fusion.
     pub dense_marker: Option<DenseMarkerFusion>,
+    /// The joint colour+geometry fit (armed per frame by the pipeline, see
+    /// [`JointColourConfig`]).
+    pub joint_colour: JointColourConfig,
 }
 
 /// Fusion of dense depth (Full-field HD) whose poses come from markers as they are
@@ -518,6 +612,7 @@ impl Default for TrackerConfig {
             seed_max_frames: usize::MAX,
             noise: NoiseConfig::default(),
             dense_marker: None,
+            joint_colour: JointColourConfig::default(),
         }
     }
 }
@@ -751,6 +846,17 @@ pub struct Tracker {
     /// Diagnostics of the fit the last registered frame was accepted from (stage S0
     /// instrumentation; reset per frame, never read by the tracking decisions).
     last_fit: FitDiag,
+    /// The frame's colour matches for the joint fit (set by the pipeline per frame, cleared
+    /// like the hint after the registration).
+    colour_constraints: Option<ColourConstraints>,
+    /// Armed per frame by the pipeline: run the joint colour+geometry fit in steady tracking.
+    joint_colour: bool,
+    /// Armed per frame by the pipeline: a legacy fit must also agree with colour when the
+    /// proposal is confident (the geometry-only veto, off by default).
+    joint_veto: bool,
+    /// Frames dropped by the weak-hint guard (brief item 3): the legacy hint start came from a
+    /// weak proposal, the velocity start disagreed, and neither was clearly better.
+    weak_hint_drops: u64,
 }
 
 impl Default for Tracker {
@@ -812,6 +918,10 @@ impl Tracker {
             refused_fixed_jump: None,
             locate_fixed: None,
             last_fit: FitDiag::default(),
+            colour_constraints: None,
+            joint_colour: false,
+            joint_veto: false,
+            weak_hint_drops: 0,
         }
     }
 
@@ -984,8 +1094,30 @@ impl Tracker {
     }
 
     /// Device time and pose source of the frame about to be registered.
+    /// The frame's colour matches for the joint fit (stage S3). Cleared like the hint after
+    /// each registration and in [`set_frame_context`](Self::set_frame_context).
+    pub fn set_colour_constraints(&mut self, constraints: Option<ColourConstraints>) {
+        self.colour_constraints = constraints;
+    }
+
+    /// Arm the joint colour+geometry fit for the frame being registered (stage S4).
+    pub fn set_joint_colour(&mut self, enabled: bool) {
+        self.joint_colour = enabled;
+    }
+
+    /// Arm the geometry-only veto for the frame being registered (stage S4, off by default).
+    pub fn set_joint_veto(&mut self, enabled: bool) {
+        self.joint_veto = enabled;
+    }
+
+    /// Frames dropped by the weak-hint guard since the tracker was built (brief item 3).
+    pub fn weak_hint_drops(&self) -> u64 {
+        self.weak_hint_drops
+    }
+
     pub fn set_frame_context(&mut self, frame_index: u64, device_ms: u64, colour_pose: bool) {
         self.last_fit = FitDiag::default();
+        self.colour_constraints = None;
         // A device clock that went back (a new session, a reconnect) makes the last accepted pose
         // and the lost-since time meaningless.
         if self.last_accepted.is_some_and(|(ms, _)| device_ms < ms) {
@@ -1171,6 +1303,60 @@ impl Tracker {
     fn colour_consistent(&self, pose: &Transform) -> bool {
         !self.colour_pose
             || self.hint.is_none_or(|hint| hint.kind != HintKind::Fixed || self.confirms(pose, &hint.pose))
+    }
+
+    /// The gates of one joint fit (stage S4): geometry judged alone, exactly as the legacy
+    /// chain judges it, at the joint pose, so a pose only colour supports is refused; the
+    /// motion gate as in steady tracking; and `colour_agrees`.
+    fn joint_fit_ok(
+        &self,
+        r: &point_to_plane::AlignResult,
+        conflict: f32,
+        constraints: &ColourConstraints,
+        cfg: &JointColourConfig,
+        velocity_start: &Transform,
+        ratio: f32,
+        conflict_limit: f32,
+    ) -> bool {
+        let geo_ok = r.inliers >= self.registration_limit
+            && r.inlier_ratio >= ratio
+            && r.rmse_mm <= self.config.max_rmse_mm
+            && conflict <= conflict_limit
+            && self.imu_consistent(&r.pose);
+        if !geo_ok {
+            return false;
+        }
+        // Motion as the legacy chain judges a steady frame: no quick jump (the lost-step and
+        // stale-return cases cannot occur in steady tracking).
+        if self.quick_jump(&r.pose) {
+            return false;
+        }
+        self.colour_agrees(&r.pose, constraints, cfg, velocity_start)
+    }
+
+    /// `colour_agrees` (stage S4): with a proposal, the pose keeps enough of the proposal's
+    /// support within the gate and its RMS stays near the proposal's; without one (brief item
+    /// 1), at least `min_support_no_proposal` observations within the gate and at least as many
+    /// as the velocity start has.
+    fn colour_agrees(
+        &self,
+        pose: &Transform,
+        constraints: &ColourConstraints,
+        cfg: &JointColourConfig,
+        velocity_start: &Transform,
+    ) -> bool {
+        let gate = cfg.support_gate_px as f32;
+        let (s, rms) = constraints.support(pose, gate);
+        match constraints.proposal {
+            Some(_) => {
+                let need = (cfg.keep_share * constraints.proposal_support as f64).ceil() as usize;
+                s >= cfg.min_support.max(need) && (rms as f64) <= cfg.rms_floor_px.max(cfg.rms_factor * constraints.proposal_rms_px as f64)
+            }
+            None => {
+                let (s_vel, _) = constraints.support(velocity_start, gate);
+                s >= cfg.min_support_no_proposal && s >= s_vel
+            }
+        }
     }
 
     /// Whether a pose that only the colour estimate supports (the fit started at it, or scored
@@ -1417,6 +1603,7 @@ impl Tracker {
         self.hint = hint;
         let status = self.register(frame, depth.and_then(|d| d.intrinsics.map(|k| (d, k))));
         self.hint = None;
+        self.colour_constraints = None;
         status
     }
 
@@ -1750,6 +1937,59 @@ impl Tracker {
         } else {
             (self.config.min_inlier_ratio, self.config.max_visibility_conflict)
         };
+        // Stage S4: the joint colour+geometry fit in steady tracking. The frame's colour
+        // matches reach the fit with or without a colour pose (brief item 1); a weak proposal
+        // runs both starts and the better joint cost wins (brief item 2). Relocation, the
+        // challenge, locating and the confirming/returning paths keep the legacy chain
+        // unchanged, and with the joint flag off nothing below changes either.
+        let steady = !confirming && !returning && !self.recovery_only && self.state != TrackingState::Lost;
+        let joint_active = steady && self.joint_colour && self.colour_pose && self.colour_constraints.is_some();
+        let veto_active = steady && self.joint_veto && self.colour_pose && self.colour_constraints.is_some();
+        let colour_check = steady && self.colour_pose && self.colour_constraints.is_some() && (self.joint_colour || self.joint_veto);
+        if joint_active {
+            let _span = scancraft_core::prof::span("cg.joint");
+            let constraints = self.colour_constraints.as_ref().expect("joint_active checks it");
+            let cfg = &self.config.joint_colour;
+            let terms = cfg.terms(constraints);
+            let pivot = source.iter().map(|(p, _)| *p).sum::<Vec3>() / source.len().max(1) as f32;
+            let velocity_start = compose(&self.velocity, &self.current_pose);
+            let weak = constraints.proposal.is_some() && constraints.proposal_support < cfg.weak_proposal_inliers;
+            // Candidate starts: J1 from the proposal, J2 from the velocity start (only when it
+            // differs from the proposal about the pivot; without a proposal J2 is the only start).
+            let mut starts: Vec<(Transform, &'static str)> = Vec::with_capacity(2);
+            if let Some(p) = constraints.proposal {
+                starts.push((p, "joint"));
+            }
+            let j2_meaningful = constraints.proposal.is_none_or(|p| {
+                let (deg, mm) = pivot_diff(&velocity_start, &p, pivot);
+                deg > 0.2 || mm > 1.0
+            });
+            if j2_meaningful {
+                starts.push((velocity_start, "joint-velocity"));
+            }
+            let mut passed: Vec<(JointResult, f32, &'static str)> = Vec::with_capacity(2);
+            for (start_pose, label) in starts {
+                let r = align_joint(&source, &target, start_pose, &self.config.gates_mm, iterations, Some(&terms));
+                let c = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&r.geometry.pose, d, k));
+                if self.joint_fit_ok(&r.geometry, c, constraints, cfg, &velocity_start, ratio, conflict) {
+                    passed.push((r, c, label));
+                    // A strong proposal keeps the plan's order: the first passing start wins
+                    // and no second full ICP runs.
+                    if !weak {
+                        break;
+                    }
+                }
+            }
+            let chosen = if weak {
+                passed.iter().min_by(|a, b| a.0.cost.total_cmp(&b.0.cost))
+            } else {
+                passed.first()
+            };
+            if let Some((r, c, label)) = chosen {
+                self.last_fit.joint = Some(r.diag);
+                accepted = Some((r.geometry, *c, false, label));
+            }
+        }
         // A strong RGB pose can preserve tangential motion ICP cannot see. Score it at that
         // pose before falling back to ICP, which may use the same estimate as a starting guess.
         let fixed_fit = colour_hint.map(|h| (align(&source, &target, h.pose, &self.config.gates_mm, 0), true, "fixed"));
@@ -1774,6 +2014,10 @@ impl Tracker {
             .into_iter()
             .chain(guesses.into_iter().map(|(g, colour, start)| (align(&source, &target, g, &self.config.gates_mm, iterations), colour, start)));
         for (r, colour_start, start) in fits {
+            // Stage S4: a joint fit already accepted this frame; the legacy chain does not run.
+            if accepted.is_some() {
+                break;
+            }
             let c = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&r.pose, d, k));
             let quick_jump = self.quick_jump(&r.pose);
             let large_lost_step = self.state == TrackingState::Lost && self.last_accepted.is_some_and(|(_, p)| large_pose_step(&p, &r.pose));
@@ -1816,6 +2060,21 @@ impl Tracker {
                     keep_best(r, c);
                     continue;
                 } else {
+                    // Stage S4: with the joint stage armed, a legacy fit is checked against
+                    // colour too. The veto (armed and a confident proposal) refuses it - the
+                    // frame falls through to re-location, never a guess; without the veto the
+                    // disagreement is recorded for diagnostics only.
+                    if colour_check {
+                        let constraints = self.colour_constraints.as_ref().expect("colour_check checks it");
+                        let velocity_start = compose(&self.velocity, &self.current_pose);
+                        if !self.colour_agrees(&r.pose, constraints, &self.config.joint_colour, &velocity_start) {
+                            self.last_fit.colour_disagreed = true;
+                            if veto_active && constraints.confident() {
+                                keep_best(r, c);
+                                continue;
+                            }
+                        }
+                    }
                     accepted = Some((r, c, false, start));
                     break;
                 }
@@ -1850,6 +2109,59 @@ impl Tracker {
                 }
             }
             keep_best(r, c);
+        }
+        // Brief item 3: the legacy fall-back must not reintroduce the jumps. When the joint
+        // fits failed and the legacy chain accepted the hint start that came from a WEAK
+        // proposal, also run the velocity start; if the two results are far apart (pivot),
+        // take the one with clearly more support (geometry inliers + colour observations
+        // within the gate); if neither is clearly better, drop the frame - never fuse at a
+        // guessed pose.
+        if colour_check && self.joint_colour {
+            if let Some((r, c, false, "hint")) = accepted.as_ref() {
+                let constraints = self.colour_constraints.as_ref().expect("colour_check checks it");
+                let cfg = &self.config.joint_colour;
+                let pivot = source.iter().map(|(p, _)| *p).sum::<Vec3>() / source.len().max(1) as f32;
+                let hint_is_weak_proposal = match (self.hint, constraints.proposal) {
+                    (Some(h), Some(p)) => {
+                        constraints.proposal_support < cfg.weak_proposal_inliers && {
+                            let (deg, mm) = pivot_diff(&h.pose, &p, pivot);
+                            deg < 0.05 && mm < 0.05
+                        }
+                    }
+                    _ => false,
+                };
+                if hint_is_weak_proposal {
+                    let velocity_start = compose(&self.velocity, &self.current_pose);
+                    let rv = align(&source, &target, velocity_start, &self.config.gates_mm, iterations);
+                    let cv = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&rv.pose, d, k));
+                    let geo_ok_v = rv.inliers >= self.registration_limit
+                        && rv.inlier_ratio >= ratio
+                        && rv.rmse_mm <= self.config.max_rmse_mm
+                        && cv <= conflict
+                        && self.imu_consistent(&rv.pose);
+                    if geo_ok_v && !self.quick_jump(&rv.pose) {
+                        let (deg, mm) = pivot_diff(&r.pose, &rv.pose, pivot);
+                        if deg > cfg.weak_hint_apart_deg || mm > cfg.weak_hint_apart_mm {
+                            let gate = cfg.support_gate_px as f32;
+                            let support = |pose: &Transform, inliers: usize| inliers + constraints.support(pose, gate).0;
+                            let s_hint = support(&r.pose, r.inliers);
+                            let s_vel = support(&rv.pose, rv.inliers);
+                            let hint_wins = s_hint >= s_vel;
+                            let (best_s, other_s) = if hint_wins { (s_hint, s_vel) } else { (s_vel, s_hint) };
+                            let clear = best_s > other_s && (best_s as f64) >= (1.0 + cfg.weak_hint_clear_share) * other_s as f64;
+                            if clear {
+                                if !hint_wins {
+                                    accepted = Some((rv, cv, false, "velocity"));
+                                }
+                            } else {
+                                self.weak_hint_drops += 1;
+                                self.last_fit.colour_disagreed = true;
+                                return self.reject_registration(r.inliers, r.rmse_mm, *c);
+                            }
+                        }
+                    }
+                }
+            }
         }
         // Re-location is only tried from a settled state, not to confirm a previous re-location.
         // Re-locating tries several keyframes (each a full alignment) and can take longer than a
@@ -5158,4 +5470,245 @@ fn nine_samples_cannot_replace_the_settled_support_after_a_gap() {
     for _ in 0..3 { t.record_acceptance(Some(3300)); }
     assert!(!t.rebuilding_support);
     assert_eq!(t.support_reference, Some(3300));
+}
+
+/// Stage S4 tests: the joint colour+geometry fit in steady tracking (plan section S4,
+/// `docs/reports/2026-12-22-colour-geometry-s2.md`).
+#[cfg(test)]
+mod joint_s4_tests {
+    use super::*;
+    use glam::{Mat3, Vec2};
+    use scancraft_core::ColorCamera;
+
+    /// A cylinder of revolution about the world z axis through (0, 300, 0), r 40 mm, 80 mm
+    /// tall: spinning about its axis is invisible to point-to-plane geometry, so only the
+    /// colour rows can hold the spin (the S3 null-direction scene, as a tracker model).
+    fn cylinder() -> Vec<(Vec3, Vec3)> {
+        let axis = Vec3::new(0.0, 300.0, 0.0);
+        let (r, half_h) = (40.0f32, 40.0f32);
+        let mut pts = Vec::new();
+        for iz in 0..33 {
+            let z = -half_h + 2.0 * half_h * iz as f32 / 32.0;
+            for it in 0..100 {
+                let th = 2.0 * std::f32::consts::PI * it as f32 / 100.0;
+                let n = Vec3::new(th.cos(), th.sin(), 0.0);
+                pts.push((axis + n * r + Vec3::Z * z, n));
+            }
+        }
+        pts
+    }
+
+    fn spin(deg: f32) -> Transform {
+        let axis = Vec3::new(0.0, 300.0, 0.0);
+        let r = Quat::from_rotation_z(deg.to_radians());
+        Transform::from_rotation_translation(r, axis - r * axis)
+    }
+
+    fn camera() -> ColorCamera {
+        ColorCamera {
+            width: 640,
+            height: 512,
+            intrinsics: PinholeIntrinsics { fx: 780.0, fy: 780.0, cx: 320.0, cy: 256.0 },
+            distortion: [0.0; 5],
+            rotation: Mat3::from_rotation_y(3.0f32.to_radians()),
+            translation: Vec3::new(-24.0, 0.0, 0.0),
+        }
+    }
+
+    /// The frame's cloud at `pose`: the visible (front-facing) surface points in the sensor
+    /// frame, with +-0.25 mm depth noise, like the other tests' `observe`.
+    fn observe(scene: &[(Vec3, Vec3)], pose: &Transform, seed: u32) -> PointCloud {
+        let inv = pose.inverse();
+        let eye = pose.translation;
+        let mut s = seed.wrapping_mul(2654435761).max(1);
+        let mut noise = || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            (s as f32 / u32::MAX as f32 - 0.5) * 0.5
+        };
+        let mut cloud = PointCloud::new();
+        for &(p, n) in scene {
+            if n.dot(eye - p) <= 0.0 {
+                continue;
+            }
+            let q = inv.transform_point3(p);
+            if q.x.abs() < 45.0 && q.z.abs() < 45.0 {
+                let q = q + Vec3::new(0.0, noise(), 0.0);
+                cloud.push(Point3D::new(q.to_array()).with_normal((inv.rotation * n).to_array()));
+            }
+        }
+        cloud
+    }
+
+    /// Colour landmarks on the visible surface, projected through `cam` at `pose`, optionally
+    /// shifted in image x (a corrupted estimate).
+    fn landmarks(scene: &[(Vec3, Vec3)], pose: &Transform, cam: &ColorCamera, count: usize, shift_px: f32) -> Vec<ColourObservation> {
+        let eye = pose.translation;
+        let inv = pose.inverse();
+        let visible: Vec<Vec3> = scene.iter().filter(|(p, n)| n.dot(eye - *p) > 0.0).map(|(p, _)| *p).collect();
+        let step = (visible.len() / count).max(1);
+        let mut obs = Vec::new();
+        for p in visible.iter().step_by(step).take(count) {
+            let c = cam.sensor_to_color(inv.transform_point3(*p));
+            assert!(c.z > 1.0, "landmark behind the colour camera");
+            obs.push(ColourObservation {
+                world: *p,
+                norm: Vec2::new(c.x / c.z + shift_px / cam.intrinsics.fx, c.y / c.z),
+                keyframe: 0,
+            });
+        }
+        obs
+    }
+
+    fn constraints(cam: &ColorCamera, obs: Vec<ColourObservation>, proposal: Option<Transform>, support: usize, rms_px: f32, median: f32) -> ColourConstraints {
+        ColourConstraints { obs, camera: cam.clone(), proposal, proposal_support: support, proposal_rms_px: rms_px, pass_median_support: median }
+    }
+
+    /// A tracker that has seen frame 0 (the unspun cylinder) and holds its model.
+    fn tracker_with_model(scene: &[(Vec3, Vec3)]) -> Tracker {
+        let mut tracker = Tracker::new();
+        tracker.set_frame_context(0, 0, true);
+        let status = tracker.register_frame(&observe(scene, &Transform::default(), 1));
+        assert_eq!(status.state, TrackingState::Tracking, "frame 0 starts the world: {status:?}");
+        tracker
+    }
+
+    /// The sensor-frame pivot that lands on the cylinder axis at the spun pose.
+    fn pivot() -> Vec3 {
+        Vec3::new(0.0, 300.0, 0.0)
+    }
+
+    #[test]
+    fn joint_fit_holds_the_spin_geometry_cannot_see() {
+        let scene = cylinder();
+        let cam = camera();
+        let truth1 = spin(3.0);
+        let mut tracker = tracker_with_model(&scene);
+        // Frame 1: the object spun 3 deg; the colour estimate saw it (60 landmarks at the true
+        // pose, a strong proposal).
+        let obs = landmarks(&scene, &truth1, &cam, 60, 0.0);
+        assert_eq!(obs.len(), 60);
+        tracker.set_frame_context(1, 100, true);
+        tracker.set_joint_colour(true);
+        tracker.set_colour_constraints(Some(constraints(&cam, obs, Some(truth1), 60, 1.0, 60.0)));
+        let status = tracker.register_with(&observe(&scene, &truth1, 2), None, Some(PoseHint { pose: truth1, kind: HintKind::Prior }));
+        assert_eq!(status.state, TrackingState::Tracking, "the joint fit accepts the frame: {status:?}");
+        let (deg, mm) = pivot_diff(&status.current_pose, &truth1, pivot());
+        assert!(deg < 0.2 && mm < 0.3, "accepted pose {deg:.3} deg / {mm:.3} mm off the truth");
+        assert_eq!(tracker.last_fit().start, Some("joint"));
+        assert!(tracker.last_fit().joint.is_some(), "joint diagnostics recorded");
+    }
+
+    #[test]
+    fn joint_fit_refuses_a_pose_the_colour_disagrees_with() {
+        let scene = cylinder();
+        let cam = camera();
+        let truth1 = spin(3.0);
+        let cloud1 = observe(&scene, &truth1, 2);
+        let hint = PoseHint { pose: truth1, kind: HintKind::Prior };
+        // The observations are shifted 12 px in x: no pose near the truth explains them.
+        let shifted = || landmarks(&scene, &truth1, &cam, 60, 12.0);
+
+        // Veto off: the legacy chain accepts the geometry fit as today, and the disagreement
+        // is recorded for diagnostics.
+        let mut tracker = tracker_with_model(&scene);
+        tracker.set_frame_context(1, 100, true);
+        tracker.set_joint_colour(true);
+        tracker.set_colour_constraints(Some(constraints(&cam, shifted(), Some(truth1), 60, 1.0, 60.0)));
+        let status = tracker.register_with(&cloud1, None, Some(hint));
+        assert_eq!(status.state, TrackingState::Tracking, "veto off keeps the legacy accept: {status:?}");
+        assert!(tracker.last_fit().colour_disagreed, "the disagreement is recorded");
+        assert_ne!(tracker.last_fit().start, Some("joint"), "no joint fit passed the gates");
+
+        // Veto on, confident proposal (60 inliers, median 60): the legacy fits are refused and
+        // the frame falls through to re-location - Lost, nothing fused.
+        let mut tracker = tracker_with_model(&scene);
+        let fused_before = tracker.fused_points().len();
+        tracker.set_frame_context(1, 100, true);
+        tracker.set_joint_colour(true);
+        tracker.set_joint_veto(true);
+        tracker.set_colour_constraints(Some(constraints(&cam, shifted(), Some(truth1), 60, 1.0, 60.0)));
+        let status = tracker.register_with(&cloud1, None, Some(hint));
+        assert_eq!(status.state, TrackingState::Lost, "the veto drops the frame: {status:?}");
+        assert_eq!(tracker.fused_points().len(), fused_before, "nothing is fused at a refused pose");
+    }
+
+    #[test]
+    fn veto_ignores_a_proposal_that_is_not_confident() {
+        let scene = cylinder();
+        let cam = camera();
+        let truth1 = spin(3.0);
+        let cloud1 = observe(&scene, &truth1, 2);
+        // 30 observations against a pass median of 60: not confident (30 < max(0.6*60, 20)),
+        // so the veto does not refuse the geometry fit even though colour disagrees with it.
+        // (30 >= weak_proposal_inliers, so the weak-hint guard of brief item 3 does not apply
+        // either; with fewer inliers the proposal is weak and the guard drops the frame when
+        // the hint and velocity fits disagree with equal support - tested by the SC2W scene.)
+        let obs = landmarks(&scene, &truth1, &cam, 30, 12.0);
+        assert_eq!(obs.len(), 30);
+        let mut tracker = tracker_with_model(&scene);
+        tracker.set_frame_context(1, 100, true);
+        tracker.set_joint_colour(true);
+        tracker.set_joint_veto(true);
+        tracker.set_colour_constraints(Some(constraints(&cam, obs, Some(truth1), 30, 1.0, 60.0)));
+        let status = tracker.register_with(&cloud1, None, Some(PoseHint { pose: truth1, kind: HintKind::Prior }));
+        assert_eq!(status.state, TrackingState::Tracking, "a not-confident proposal does not veto: {status:?}");
+        assert!(tracker.last_fit().colour_disagreed);
+    }
+
+    #[test]
+    fn weak_hint_guard_drops_a_frame_neither_start_explains() {
+        // Brief item 3: 18 inliers make the proposal weak. Both joint fits fail colour_agrees
+        // (the observations are shifted 12 px), the legacy chain accepts the hint fit (the spin
+        // is geometry's null direction, so it stays where the hint put it), and the velocity
+        // start lands 3 deg away with equal support. Neither is clearly better, so the frame is
+        // dropped - never fused at a guessed pose.
+        let scene = cylinder();
+        let cam = camera();
+        let truth1 = spin(3.0);
+        let obs = landmarks(&scene, &truth1, &cam, 18, 12.0);
+        let mut tracker = tracker_with_model(&scene);
+        let fused_before = tracker.fused_points().len();
+        tracker.set_frame_context(1, 100, true);
+        tracker.set_joint_colour(true);
+        tracker.set_colour_constraints(Some(constraints(&cam, obs, Some(truth1), 18, 1.0, 60.0)));
+        let status = tracker.register_with(&observe(&scene, &truth1, 2), None, Some(PoseHint { pose: truth1, kind: HintKind::Prior }));
+        assert_eq!(status.state, TrackingState::Lost, "the guard drops the frame: {status:?}");
+        assert_eq!(tracker.weak_hint_drops(), 1, "the drop is counted");
+        assert_eq!(tracker.fused_points().len(), fused_before, "nothing is fused");
+    }
+
+    #[test]
+    fn joint_flags_without_constraints_change_nothing() {
+        // 30 frames of a moving scanner through three trackers: plain, joint+veto armed with no
+        // constraints, and constraints set with the flags off. All poses must be identical.
+        let scene = cylinder();
+        let cam = camera();
+        let mut plain = Tracker::new();
+        let mut armed = Tracker::new();
+        let mut constrained = Tracker::new();
+        for k in 0..30u64 {
+            let pose = spin(k as f32 * 0.5);
+            let cloud = observe(&scene, &pose, 10 + k as u32);
+            let obs = landmarks(&scene, &pose, &cam, 20, 0.0);
+            for (t, mode) in [(&mut plain, 0), (&mut armed, 1), (&mut constrained, 2)] {
+                t.set_frame_context(k, k * 100, true);
+                match mode {
+                    1 => {
+                        t.set_joint_colour(true);
+                        t.set_joint_veto(true);
+                    }
+                    2 => {
+                        t.set_colour_constraints(Some(constraints(&cam, obs.clone(), Some(pose), 20, 1.0, 20.0)));
+                    }
+                    _ => {}
+                }
+                let status = t.register_frame(&cloud);
+                assert_eq!(status.state, TrackingState::Tracking, "frame {k} mode {mode}: {status:?}");
+            }
+            assert_eq!(armed.current_pose, plain.current_pose, "frame {k}: armed flags changed the pose");
+            assert_eq!(constrained.current_pose, plain.current_pose, "frame {k}: inert constraints changed the pose");
+        }
+    }
 }
