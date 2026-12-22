@@ -221,7 +221,9 @@ its `capture.json` said Dark, so that the rules run. They flag 2672 of 7679 dete
 Seven stickers of the first frame were suspect there and joined 33 to 72 frames later. The
 recording has no false entries, so it shows only that suspect mode costs nothing on it.
 
-**Not from this change:** two app tests fail on `da421f5` in the same way. The pass strip test
+**Not from this change:** three app tests fail on `da421f5` in the same way.
+`a_continue_is_refused_with_a_reason_when_the_scanner_or_the_mode_cannot_take_it` fails now and then
+("This pass is gone": 5 of 42 runs there, 6 of 42 here). The pass strip test
 (`the_pass_strip_does_not_follow_a_tab_switch_or_a_cleared_session`) fails now and then (4 of 40 runs
 there, 3 of 40 here). The ignored `usb_recordings_replay_to_the_live_poses` fails on `cross-marker`
 with identical numbers on both (one state differs, 0.17 mm at most).
