@@ -84,11 +84,16 @@ pub(crate) fn scene(name: &str, part: Shape, bounds: [[f64; 3]; 2], stickers: Ve
 
 /// Runs a scene through the generator's files and the app's pipeline.
 pub(crate) fn run(scene: &Scene, options: &RunOptions) -> SceneResult {
+    run_outputs(scene, options).0
+}
+
+/// [`run`], and the meshes.
+pub(crate) fn run_outputs(scene: &Scene, options: &RunOptions) -> (SceneResult, crate::run::Outputs) {
     let dir = tmp_dir(&scene.name);
     generate(scene, &dir, &Options::default()).expect("generate");
-    let (res, _, _) = run_scene_dir(&dir.join(&scene.name), options).expect("run");
+    let (res, _, out) = run_scene_dir(&dir.join(&scene.name), options).expect("run");
     let _ = std::fs::remove_dir_all(&dir);
-    res
+    (res, out.expect("the meshes"))
 }
 
 pub(crate) fn feat<'a>(m: &'a MeshEval, id: &str) -> &'a FeatureEval {

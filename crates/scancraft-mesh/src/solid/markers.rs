@@ -1858,8 +1858,9 @@ fn detect_at(si: usize, pts: &[WorkPoint], pos: &[Vec3], grid: &PointGrid, prm: 
         // plate's edge or the rib's foot there instead, and must stay open.
         if good >= 11 && plain_surroundings(&occ, side, half, cu, cv, radius, w as f64) {
             let m = mk(cu, cv, &q, MarkerSource::DetectedHole, radius as f32, radius as f32);
-            // A screw hole's rim goes on down as the wall of its bore; a cut-out sticker's does not.
-            if !bore_wall(pts, pos, grid, m.center, m.normal, radius as f32) {
+            // A screw hole's rim goes on down as the wall of its bore, a boss's foot goes on up as
+            // the boss; a cut-out sticker's rim does neither.
+            if !bore_wall(pts, pos, grid, m.center, m.normal, radius as f32) && !boss_wall(pts, pos, grid, m.center, m.normal, radius as f32) {
                 return Some(m);
             }
         }
@@ -1874,6 +1875,22 @@ fn detect_at(si: usize, pts: &[WorkPoint], pos: &[Vec3], grid: &PointGrid, prm: 
 /// gap a sticker was cut out of has nothing below its rim but the opposite face of the wall, which
 /// faces along the axis.
 fn bore_wall(pts: &[WorkPoint], pos: &[Vec3], grid: &PointGrid, c: Vec3, axis: Vec3, radius: f32) -> bool {
+    round_wall(pts, pos, grid, c, axis, radius, -6.0..=-0.3, -1.0)
+}
+
+/// Whether a round hole in a sheet is the foot of something standing on it: measured points as in
+/// [`bore_wall`], but 1–6 mm above the sheet (higher than any sticker) and facing away from the
+/// axis. The sheet has a hole there because the material goes on; patched over, a screw boss came
+/// out of the solve as a body of its own beside the plate it stands on.
+fn boss_wall(pts: &[WorkPoint], pos: &[Vec3], grid: &PointGrid, c: Vec3, axis: Vec3, radius: f32) -> bool {
+    round_wall(pts, pos, grid, c, axis, radius, 1.0..=6.0, 1.0)
+}
+
+/// Measured points round `axis` at `heights` (mm) over the sheet, between 0.6 x `radius` and
+/// `radius` + 1 mm from it, whose normal lies across the axis and points away from it (`facing` 1)
+/// or to it (-1), in at least 3 of 8 sectors.
+#[allow(clippy::too_many_arguments)]
+fn round_wall(pts: &[WorkPoint], pos: &[Vec3], grid: &PointGrid, c: Vec3, axis: Vec3, radius: f32, heights: std::ops::RangeInclusive<f32>, facing: f32) -> bool {
     let (eu, ev) = tangent_frame(axis);
     let mut count = [0u32; 8];
     let reach = ((radius + 1.0).powi(2) + 36.0).sqrt();
@@ -1884,12 +1901,12 @@ fn bore_wall(pts: &[WorkPoint], pos: &[Vec3], grid: &PointGrid, c: Vec3, axis: V
         }
         let d = p.p - c;
         let h = d.dot(axis);
-        if !(-6.0..=-0.3).contains(&h) {
+        if !heights.contains(&h) {
             return;
         }
         let radial = d - axis * h;
         let r = radial.length();
-        if r < 0.6 * radius || r > radius + 1.0 || p.n.dot(axis).abs() > 0.6 || p.n.dot(radial / r) > -0.3 {
+        if r < 0.6 * radius || r > radius + 1.0 || p.n.dot(axis).abs() > 0.6 || facing * p.n.dot(radial / r) < 0.3 {
             return;
         }
         let s = (((radial.dot(ev).atan2(radial.dot(eu)) + std::f32::consts::PI) / (std::f32::consts::TAU / 8.0)) as usize).min(7);

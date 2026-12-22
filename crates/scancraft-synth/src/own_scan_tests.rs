@@ -2,12 +2,12 @@
 //! scanned with ScanCraft's own noise ([`crate::scene::CaptureSpec`]) run end to end.
 
 use glam::{DVec3, Vec3};
-use scancraft_core::{Mesh, Point3D, Triangle};
+use scancraft_core::{Mesh, Triangle};
 use serde_json::json;
 
 use crate::eval::{outer, outer_samples, truth_samples, Coverage, Outer};
-use crate::eval_tests::{above, hit_down, print, run, scene};
-use crate::run::{RunOptions, SceneResult};
+use crate::eval_tests::{above, hit_down, print, run_outputs, scene};
+use crate::run::{Outputs, RunOptions, SceneResult};
 use crate::scene::{CaptureSpec, Feature, PassSpec, Region, Scene, Sticker};
 use crate::score::MeshIndex;
 use crate::sdf::Shape;
@@ -242,13 +242,18 @@ fn from_below_plate(thickness: f64, capture: CaptureSpec) -> PassSpec {
 }
 
 fn end_to_end(scene: &Scene) -> SceneResult {
-    let res = run(scene, &RunOptions { align_check: false, solid: true, whole_scene: false, truth_isolation: true, ..Default::default() });
+    end_to_end_meshes(scene).0
+}
+
+/// Also the meshes.
+fn end_to_end_meshes(scene: &Scene) -> (SceneResult, Outputs) {
+    let (res, out) = run_outputs(scene, &RunOptions { align_check: false, solid: true, whole_scene: false, truth_isolation: true, ..Default::default() });
     print(&res);
     for m in &res.evals {
         eprintln!("{} {}: {:?}", res.scene, m.mesh, m.outer);
     }
     assert!(res.error.is_none(), "{:?}", res.error);
-    res
+    (res, out)
 }
 
 /// The acceptance limits of the own_* scenes.
@@ -288,18 +293,38 @@ fn a_thin_full_field_plate_keeps_both_faces() {
     assert!(rec.outer_no_mesh_share <= 0.01 && rec.open_hole_area_mm2 < 5.0, "{rec:?}");
 }
 
-/// Laser over the half x < 0, Full-field over all of it, both from above.
-fn mixed_part() -> Scene {
+/// Laser over the half x < 0, Full-field over all of it, both from above; the Full-field pass lies
+/// `off` mm inside the true surface.
+fn mixed_part(off: f64) -> Scene {
     let mut laser = from_above(CaptureSpec::laser_high_detail());
     laser.clip.push(Region::Aabb { min: [-20.0, -20.0, -20.0], max: [0.0, 20.0, 20.0] });
-    small_part("small_mixed", vec![laser, from_above(CaptureSpec::full_field_standard())])
+    let full_field = PassSpec { depth_bias_mm: off, ..from_above(CaptureSpec::full_field_standard()) };
+    small_part("small_mixed", vec![laser, full_field])
+}
+
+/// The median height of a mesh's top face (z = 0 on the part) on the laser's side (`side` -1) or on the
+/// other (1), away from the part's edges, the sticker at (-6, -5) and the hole at (8, 8).
+fn top_height(mesh: &Mesh, side: f32) -> f32 {
+    let mut z: Vec<f32> = mesh
+        .vertices
+        .iter()
+        .map(|v| Vec3::from_array(v.position))
+        .filter(|p| p.z > -1.0 && (2.0..12.0).contains(&(side * p.x)) && p.y.abs() < 12.0)
+        .filter(|p| p.truncate().distance(glam::Vec2::new(-6.0, -5.0)) > 7.0 && p.truncate().distance(glam::Vec2::splat(8.0)) > 4.0)
+        .map(|p| p.z)
+        .collect();
+    assert!(z.len() > 200, "{} vertices", z.len());
+    z.sort_by(f32::total_cmp);
+    z[z.len() / 2]
 }
 
 /// No surface is lost where only the Full-field pass saw it, and where both saw it the surface
-/// follows the laser pass.
+/// follows the laser pass. The two are told apart by laying the Full-field pass 0.15 mm too deep
+/// in a second run: on a plain face a mesh averages the noise of either scan away, so without that its
+/// error says nothing about which scan it follows.
 #[test]
 fn a_laser_pass_and_a_full_field_pass_make_one_surface() {
-    let res = end_to_end(&mixed_part());
+    let (res, _) = end_to_end_meshes(&mixed_part(0.0));
     for (key, mm) in [("cell_mm", 0.7), ("merge_pitch_mm", 0.3)] {
         assert!((res.settings[key].as_f64().unwrap() - mm).abs() < 1e-6, "{key}: {}", res.settings);
     }
@@ -308,5 +333,12 @@ fn a_laser_pass_and_a_full_field_pass_make_one_surface() {
         assert!(o.lost_share <= 0.01, "{}: {} of the scanned surface lost", m.mesh, o.lost_share);
         assert!(o.inner_layer_share <= 0.001, "{}: inner layers {}", m.mesh, o.inner_layer_share);
         assert!(o.outer_abs_p50_mm <= 0.10, "{}: outer surface {} mm off", m.mesh, o.outer_abs_p50_mm);
+    }
+    let (_, out) = end_to_end_meshes(&mixed_part(0.15));
+    for (name, mesh) in [("Reconstruct", &out.reconstruct), ("Make Solid", out.solid.as_ref().unwrap())] {
+        let (both, alone) = (top_height(mesh, -1.0), top_height(mesh, 1.0));
+        eprintln!("{name}: {both:+.4} mm where both scans saw the face, {alone:+.4} mm where only the Full-field one did");
+        // An even mix of the two would lie 0.075 mm deep.
+        assert!(both.abs() < 0.05, "{name}: {both} mm off where the laser saw the face");
     }
 }

@@ -107,7 +107,7 @@ what proves `--jobs 1` and `--jobs auto` measure the same things).
 same job count: use `--jobs 1` when the question is speed. For correctness numbers any job count
 is fine, and `--jobs auto` (the default) is what a chain should use.
 
-`--jobs auto` sizes N from the CPUs and the free memory: a scene's process peaks at about
+`--jobs auto` sizes N from the CPUs and the free memory: a scene's process peaks at
 up to 670 MB (the heaviest is `own_laser_shell` at 592-672 MB, then `shell_two_pass` at 414 MB); 800 MB
 per scene and 1 GB besides are kept free, so a 6-CPU / 14 GB sandbox runs 6 scenes at once and a
 6-CPU / 4 GB one 3. On a machine without `/proc/meminfo` (Windows) the count is the CPU count.

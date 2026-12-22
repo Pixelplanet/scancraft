@@ -706,6 +706,42 @@ fn screw_hole_in_a_bracket_plate_is_no_marker_and_stays_open() {
     assert!(free > 2.2, "the bore is closed to a free radius of {free} mm");
 }
 
+/// A screw boss (R 3.8 mm, 5 mm high) on a 40 x 40 x 3 mm plate: the plate's face has a round hole
+/// where the boss stands, like the one a cut-out sticker leaves. It is no sticker: patched over,
+/// the boss came out as a second body with a gap between it and the plate.
+#[test]
+fn the_foot_of_a_boss_is_no_marker_and_the_boss_stays_on_its_plate() {
+    let (rb, high, s) = (3.8, 5.0, 0.4);
+    let part = |wall: bool| {
+        let mut v = Vec::new();
+        for i in 0..=100 {
+            for j in 0..=100 {
+                let p = Vec3::new(-20.0 + i as f32 * s, -20.0 + j as f32 * s, 0.0);
+                let r = p.length();
+                v.push(SolidPoint { position: p - Vec3::Z * 3.0, normal: -Vec3::Z, scan: 2 });
+                if r >= rb {
+                    v.push(SolidPoint { position: p, normal: Vec3::Z, scan: 1 });
+                } else if wall {
+                    v.push(SolidPoint { position: p + Vec3::Z * high, normal: Vec3::Z, scan: 1 });
+                }
+            }
+        }
+        for (k, a) in (0..=12).flat_map(|k| (0..60).map(move |a| (k, a))).filter(|_| wall) {
+            let r = Vec3::from((glam::Vec2::from_angle(a as f32 / 60.0 * std::f32::consts::TAU), 0.0));
+            v.push(SolidPoint { position: r * rb + Vec3::Z * (k as f32 / 12.0 * high), normal: r, scan: 1 });
+        }
+        v
+    };
+    let holes = |pts: &[SolidPoint]| markers::detect(&work_points(pts), &DetectConfig::default()).into_iter().filter(|m| m.source == MarkerSource::DetectedHole && m.center.length() < 3.0).count();
+    assert!(holes(&part(false)) > 0, "the hole is not even seen as one");
+    assert_eq!(holes(&part(true)), 0, "the foot of the boss was taken for a cut-out marker");
+    let res = build_solid(&part(true), &[], &SolidConfig { cell_mm: 0.4, ..Default::default() });
+    assert_eq!(res.report.topology.components.len(), 1);
+    // Nothing between the boss and the plate.
+    let gap = res.mesh.vertices.iter().map(|v| Vec3::from_array(v.position)).filter(|p| p.truncate().length() < 2.5 && p.z > -1.5 && p.z < high - 1.0).count();
+    assert_eq!(gap, 0, "a face inside the foot of the boss");
+}
+
 #[test]
 fn the_surgery_is_one_fixed_stage_after_extract() {
     // The stage is pushed after `extract` is closed, so its time is not also inside the extract
