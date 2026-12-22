@@ -80,6 +80,10 @@ pub struct ColourTerms<'a> {
     /// Surface information in a direction counts only above this share of the best-seen
     /// direction's (see [`drop_surface_noise`]).
     pub surface_floor: f64,
+    /// Per source point: its depth pixel shows the same as at the last keyframe, although the
+    /// image changed elsewhere. Such a point may be the static background: it holds a pose that
+    /// explains it, but neither pulls at one that does not nor counts in its misfit.
+    pub unmoved: Option<&'a [bool]>,
 }
 
 /// Diagnostics of a joint fit (logging and `colour_diag.csv` only; never a tracking decision
@@ -125,6 +129,10 @@ pub struct JointResult {
 
 /// Row-major 6x6 f64 matrix.
 pub type Mat6 = [[f64; 6]; 6];
+
+/// An unmoved point ([`ColourTerms::unmoved`]) takes part in a fit only while it is this close to
+/// the model surface, mm.
+const UNMOVED_REACH_MM: f64 = 1.0;
 
 /// See [`JointResult::misfit_mm2`].
 pub const MISFIT_REACH_MM: f32 = 8.0;
@@ -294,6 +302,7 @@ fn align_impl(
     if source.is_empty() || target.is_empty() {
         return empty(JointDiag::default());
     }
+    let unmoved = colour.and_then(|c| c.unmoved);
     let mut colour_rows = colour.map(ColourRows::new);
     // The re-centred solve parametrisation, only when colour rows take part (with None the
     // code below runs the exact original float operations, so `align` stays bit-identical).
@@ -314,6 +323,8 @@ fn align_impl(
     // Hessian, for the weak_ratio / spin_dir_info_share diagnostics.
     let mut last_geo_h: Option<[[f64; 6]; 6]> = None;
     let mut last_col_h: [[f64; 6]; 6] = [[0.0; 6]; 6];
+    // The share of the unmoved points in it: they may hold the background, not the object.
+    let mut unmoved_h: [[f64; 6]; 6] = [[0.0; 6]; 6];
 
     for (gi, &gate) in gates_mm.iter().enumerate() {
         let gate_sq = gate * gate;
@@ -321,9 +332,10 @@ fn align_impl(
         let huber = (gate as f64 * 0.25).max(0.5);
         for _ in 0..iterations {
             let mut ata = [[0.0f64; 6]; 6];
+            unmoved_h = [[0.0; 6]; 6];
             let mut atb = [0.0f64; 6];
             let mut used = 0usize;
-            for &(p, n_src) in source {
+            for (si, &(p, n_src)) in source.iter().enumerate() {
                 let pw = rot * p.as_dvec3() + trans;
                 let (d_sq, i) = target.nearest(pw.as_vec3());
                 if d_sq > gate_sq {
@@ -336,6 +348,10 @@ fn align_impl(
                 }
                 let q = Vec3::from_array(target.points[i]).as_dvec3();
                 let r = n.dot(pw - q);
+                let still = unmoved.is_some_and(|u| u[si]);
+                if still && r.abs() > UNMOVED_REACH_MM {
+                    continue;
+                }
                 let w = if r.abs() <= huber { 1.0 } else { huber / r.abs() };
                 let c = pw.cross(n);
                 let j = [c.x, c.y, c.z, n.x, n.y, n.z];
@@ -343,6 +359,13 @@ fn align_impl(
                     atb[a] -= w * j[a] * r;
                     for b in a..6 {
                         ata[a][b] += w * j[a] * j[b];
+                    }
+                }
+                if still {
+                    for a in 0..6 {
+                        for b in a..6 {
+                            unmoved_h[a][b] += w * j[a] * j[b];
+                        }
                     }
                 }
                 used += 1;
@@ -441,7 +464,7 @@ fn align_impl(
     let gate = gates_mm.last().copied().unwrap_or(1.0);
     let (mut inliers, mut sq) = (0usize, 0.0f64);
     let (mut comparable, mut misfit) = (0usize, 0.0f64);
-    for &(p, n_src) in source {
+    for (si, &(p, n_src)) in source.iter().enumerate() {
         let pw = rot * p.as_dvec3() + trans;
         let (d_sq, i) = target.nearest(pw.as_vec3());
         if d_sq <= gate * gate && (rot * n_src.as_dvec3()).dot(target.normals[i].as_dvec3()) >= 0.5 {
@@ -449,7 +472,7 @@ fn align_impl(
             sq += r * r;
             inliers += 1;
         }
-        if colour.is_some() && d_sq <= MISFIT_REACH_MM * MISFIT_REACH_MM && (rot * n_src.as_dvec3()).dot(target.normals[i].as_dvec3()) >= 0.5 {
+        if colour.is_some() && unmoved.is_none_or(|u| !u[si]) && d_sq <= MISFIT_REACH_MM * MISFIT_REACH_MM && (rot * n_src.as_dvec3()).dot(target.normals[i].as_dvec3()) >= 0.5 {
             let r = target.normals[i].as_dvec3().dot(pw - Vec3::from_array(target.points[i]).as_dvec3());
             misfit += (r * r).min(MISFIT_CAP_MM * MISFIT_CAP_MM);
             comparable += 1;
@@ -490,7 +513,13 @@ fn align_impl(
             let h_col = mirrored(&last_col_h);
             let hy = mat6_mul(&mat6_transpose(&m), &mat6_mul(&h_geo, &m));
             let hcy = mat6_mul(&mat6_transpose(&m), &mat6_mul(&h_col, &m));
-            (surface_info, colour_info) = (hy, hcy);
+            let mut moved_h = h_geo;
+            for (row, still) in moved_h.iter_mut().zip(mirrored(&unmoved_h)) {
+                for (v, s) in row.iter_mut().zip(still) {
+                    *v -= s;
+                }
+            }
+            (surface_info, colour_info) = (mat6_mul(&mat6_transpose(&m), &mat6_mul(&moved_h, &m)), hcy);
             let (evals, evecs) = jacobi6(&hy);
             diag.weak_ratio = if evals[5] > 0.0 { (evals[0] / evals[5]) as f32 } else { 0.0 };
             // Information along the weakest eigenvector (column 0), geometry vs colour.
@@ -510,6 +539,19 @@ fn align_impl(
     }
     let misfit_mm2 = if comparable > 0 { misfit / comparable as f64 } else { f64::INFINITY };
     JointResult { geometry, diag, misfit_mm2, comparable, surface_info, colour_info }
+}
+
+/// `pose` moved by `y`, a small motion of the source about its own centre in the units of
+/// [`JointResult::surface_info`]: rotation (times the source's RMS radius) and translation, mm.
+pub(crate) fn moved_about_centre(pose: &Transform, source: &[(Vec3, Vec3)], y: &[f64; 6]) -> Transform {
+    let (rot, trans) = (pose.rotation.as_dquat(), pose.translation.as_dvec3());
+    let n = source.len().max(1) as f64;
+    let centre = source.iter().map(|(p, _)| rot * p.as_dvec3() + trans).sum::<DVec3>() / n;
+    let radius = (source.iter().map(|(p, _)| (rot * p.as_dvec3() + trans - centre).length_squared()).sum::<f64>() / n).sqrt().clamp(10.0, 1000.0);
+    let turn = DQuat::from_scaled_axis(DVec3::new(y[0], y[1], y[2]) / radius);
+    let rotation = (turn * rot).normalize();
+    let translation = centre + turn * (trans - centre) + DVec3::new(y[3], y[4], y[5]);
+    Transform::from_rotation_translation(rotation.as_quat(), translation.as_vec3())
 }
 
 /// Takes the surface's noise out of the joint system: in a direction where the surface rows
@@ -784,7 +826,7 @@ mod joint_tests {
     }
 
     fn terms<'a>(c: &'a ColourConstraints, lambda: f64, huber_px: f64) -> ColourTerms<'a> {
-        ColourTerms { c, lambda, huber_px, gates_px: &[16.0, 16.0, 8.0, 4.0, 4.0], support_gate_px: 4.0, surface_floor: 0.01 }
+        ColourTerms { c, lambda, huber_px, gates_px: &[16.0, 16.0, 8.0, 4.0, 4.0], support_gate_px: 4.0, surface_floor: 0.01, unmoved: None }
     }
 
     const GATES: [f32; 5] = [30.0, 15.0, 8.0, 4.0, 2.0];

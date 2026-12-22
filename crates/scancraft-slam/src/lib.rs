@@ -1984,7 +1984,7 @@ impl Tracker {
             let (inliers, rmse, conflict) = best.map_or((0, f32::INFINITY, 0.0), |(r, c)| (r.inliers, r.rmse_mm, c));
             return self.reject_registration(inliers, rmse, conflict);
         };
-        if joint && !start.starts_with("joint") && !self.joint_vouches(&source, &target, &result.pose) {
+        if joint && !start.starts_with("joint") && !self.joint_vouches(&source, &target, depth, &result.pose) {
             return self.reject_registration(result.inliers, result.rmse_mm, conflict);
         }
 
@@ -2636,6 +2636,7 @@ impl Tracker {
         conflict: f32,
         depth: Option<&DepthMap>,
     ) -> u64 {
+        self.note_joint_keyframe(depth);
         self.store_frame(dense, sample, rmse_mm, conflict, depth, true)
     }
 

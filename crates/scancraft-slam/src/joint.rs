@@ -7,7 +7,9 @@
 //! frames, the last pose - decides nothing: every start is fitted to the same rows and the
 //! results compete. A frame is fused only when the measurements decide its pose:
 //!
-//! - no clearly different fit explains them nearly as well ([`JointColourConfig::margin_matches`]);
+//! - no clearly different fit explains them nearly as well ([`JointColourConfig::margin_matches`]),
+//!   and where the colour matches alone do not hold the pose such a fit is searched for: from both
+//!   sides along the direction the measurements see least ([`JointColourConfig::probe_mm`]);
 //! - they pin the pose in every direction ([`Tracker::pinned`]); the spin of a round object
 //!   without colour matches is pinned by nothing, whatever pose a fit returns.
 //!
@@ -15,7 +17,7 @@
 //! and not fused; any other is dropped. This holds after a dropped frame as much as before it.
 
 use crate::colour_constraints::ColourConstraints;
-use crate::point_to_plane::{align_joint, jacobi6, AlignResult, ColourTerms, JointResult, PlaneTarget};
+use crate::point_to_plane::{align_joint, jacobi6, moved_about_centre, AlignResult, ColourTerms, JointResult, Mat6, PlaneTarget};
 use crate::{compose, pivot_diff, Tracker, STALE_POSE_MS};
 use glam::{Quat, Vec3};
 use scancraft_core::{DepthMap, PinholeIntrinsics, Transform};
@@ -67,6 +69,20 @@ pub struct JointColourConfig {
     /// direction's. The noise of the normals makes even a perfectly round surface look as if it
     /// held its spin a little.
     pub surface_floor: f64,
+    /// In a direction where the surface holds less than this share of its information in the
+    /// best-seen one, the colour matches have to hold the pose, or it is challenged. (A misplaced
+    /// round part shows 1-3 % about its axis; at its right place 0.1 %.)
+    pub trusted_surface: f64,
+    /// How far to the sides the challengers start, mm at the RMS radius of the frame's points
+    /// (about 6 degrees of a hand-sized part's turn).
+    pub probe_mm: f64,
+    /// A frame whose surface fits this many times worse than usual is challenged when it claims
+    /// that the object did not move.
+    pub misfit_factor: f64,
+    /// A point moved when its depth pixel shows this much more or less than at the last keyframe,
+    /// mm; when more than `moved_share` of the points did, unmoved ones may be background.
+    pub moved_mm: f32,
+    pub moved_share: f32,
     /// Undecided frames followed in a row (not fused) before the pass counts as lost.
     pub follow_frames: usize,
     /// Unmoved matches count when there are this many more than the background usually gives, or
@@ -91,6 +107,11 @@ impl Default for JointColourConfig {
             same_mm: 3.0,
             margin_matches: 4.0,
             surface_floor: 0.01,
+            trusted_surface: 0.1,
+            probe_mm: 8.0,
+            misfit_factor: 2.0,
+            moved_mm: 1.0,
+            moved_share: 0.02,
             follow_frames: 5,
             still_min: 8,
             still_share: 0.35,
@@ -113,6 +134,7 @@ impl JointColourConfig {
             gates_px,
             support_gate_px: self.support_gate_px,
             surface_floor: self.surface_floor,
+            unmoved: None,
         }
     }
 }
@@ -131,6 +153,10 @@ pub(crate) struct JointHistory {
     /// it (the static background).
     support: VecDeque<usize>,
     background: VecDeque<usize>,
+    /// Per decided frame: its surface misfit, 1/1000 mm^2.
+    misfit: VecDeque<usize>,
+    /// The depth image of the last keyframe.
+    reference: Option<DepthMap>,
 }
 
 const HISTORY: usize = 50;
@@ -158,6 +184,8 @@ struct Schedule {
 }
 /// From a colour pose: a wider gate would only let the outliers in that the colour solve left out.
 const FROM_COLOUR: Schedule = Schedule { gates_mm: &[4.0, 2.0], gates_px: &[6.0, 4.0] };
+/// From beside the best fit.
+const CHALLENGE: Schedule = Schedule { gates_mm: &[15.0, 8.0, 4.0, 2.0], gates_px: &[16.0, 8.0, 5.0, 4.0] };
 /// From the measured motion or the last pose, which can be several degrees off.
 const FROM_MOTION: Schedule = Schedule { gates_mm: &[30.0, 15.0, 8.0, 4.0, 2.0], gates_px: &[24.0, 16.0, 8.0, 5.0, 4.0] };
 
@@ -179,7 +207,9 @@ impl Tracker {
         let _span = scancraft_core::prof::span("cg.joint");
         let cfg = self.config.joint_colour.clone();
         let all = self.colour_constraints.take();
-        let rows = self.counted_rows(all.as_ref());
+        let unmoved = self.unmoved_points(source, depth);
+        let unmoved = unmoved.as_deref();
+        let rows = self.counted_rows(all.as_ref(), unmoved.is_some());
         let pivot = source.iter().map(|(p, _)| *p).sum::<Vec3>() / source.len().max(1) as f32;
         let expected = self.expected_pose(pivot);
 
@@ -188,13 +218,25 @@ impl Tracker {
         // desk has little left).
         let proposal = rows.proposal.map(|p| (p, rows.support(&p, gate).0));
         let strong = proposal.is_some_and(|(_, n)| n >= cfg.weak_proposal_inliers) && rows.proposal_rms_px <= cfg.strong_max_rms_px;
+        // Whether the matches a pose rests on are mostly unmoved ones: it says the object stands
+        // still, and a background seen before the pass knows it says the same.
+        let rests = |pose: &Transform| {
+            let near = |o: &&crate::ColourObservation| rows.residual_px(pose, o).is_some_and(|r| r.length() <= gate);
+            let (still, all) = rows.obs.iter().filter(near).fold((0, 0), |(s, n), o| (s + o.is_still() as usize, n + 1));
+            2 * still > all
+        };
+        let usual_misfit = (self.joint.misfit.len() >= 5).then(|| median(&self.joint.misfit) as f64 * 1e-3);
+        let doubtful = |c: &Candidate| {
+            !self.pinned(&c.fit, &rows, &cfg, cfg.trusted_surface)
+                || rests(&c.fit.geometry.pose) && usual_misfit.is_none_or(|usual| c.fit.misfit_mm2 > cfg.misfit_factor * usual)
+        };
 
         let mut found: Vec<Candidate> = Vec::with_capacity(3);
         if strong {
             let (p, _) = proposal.expect("strong needs one");
-            self.fit_starts(source, target, depth, &rows, &cfg, &[(p, "joint", FROM_COLOUR)], &mut found);
+            self.fit_starts(source, target, depth, &rows, unmoved, &cfg, &[(p, "joint", FROM_COLOUR)], &mut found);
         }
-        let settled = strong && found.first().is_some_and(|b| self.pinned(&b.fit, &rows, &cfg) && !contradicts(b, &rows, proposal, &cfg));
+        let settled = strong && found.first().is_some_and(|b| !doubtful(b) && !contradicts(b, &rows, proposal, &cfg));
         if !settled {
             let mut starts: Vec<(Transform, &'static str, Schedule)> = Vec::with_capacity(3);
             if let Some((p, _)) = proposal.filter(|_| !strong) {
@@ -205,14 +247,29 @@ impl Tracker {
                     starts.push((pose, label, FROM_MOTION));
                 }
             }
-            self.fit_starts(source, target, depth, &rows, &cfg, &starts, &mut found);
+            self.fit_starts(source, target, depth, &rows, unmoved, &cfg, &starts, &mut found);
         }
 
         // One cost for all: the same number of surface points and the same matches.
-        let points = found.iter().map(|c| c.fit.comparable).min().unwrap_or(0) as f64;
         let lambda = cfg.terms(&rows, &[]).lambda;
-        let cost = |c: &Candidate| points * c.fit.misfit_mm2 + lambda * rows.cost(&c.fit.geometry.pose, gate);
-        found.sort_by(|a, b| cost(a).total_cmp(&cost(b)));
+        let points = |found: &[Candidate]| found.iter().map(|c| c.fit.comparable).min().unwrap_or(0) as f64;
+        let cost = |c: &Candidate, points: f64| points * c.fit.misfit_mm2 + lambda * rows.cost(&c.fit.geometry.pose, gate);
+        let rank = |found: &mut Vec<Candidate>| {
+            let n = points(found);
+            found.sort_by(|a, b| cost(a, n).total_cmp(&cost(b, n)));
+        };
+        rank(&mut found);
+        if let Some(best) = found.first().filter(|b| doubtful(b)) {
+            let weakest = jacobi6(&held_by(&best.fit, cfg.surface_floor)).1;
+            let sides = [cfg.probe_mm, -cfg.probe_mm].map(|mm| {
+                let y: [f64; 6] = std::array::from_fn(|a| mm * weakest[a][0]);
+                (moved_about_centre(&best.fit.geometry.pose, source, &y), "joint-challenge", CHALLENGE)
+            });
+            self.fit_starts(source, target, depth, &rows, unmoved, &cfg, &sides, &mut found);
+            rank(&mut found);
+        }
+        let points = points(&found);
+        let cost = |c: &Candidate| cost(c, points);
         let Some(best) = found.first() else {
             self.last_fit.verdict = Some(JointVerdict::Dropped);
             self.colour_constraints = all;
@@ -222,7 +279,7 @@ impl Tracker {
         let margin = cfg.margin_matches * lambda * cfg.support_gate_px * cfg.support_gate_px;
         let contested = found[1..].iter().any(|r| apart(&r.fit.geometry.pose, &pose, pivot, cfg.same_deg, cfg.same_mm) && cost(r) - cost(best) < margin);
         let contradicted = strong && contradicts(best, &rows, proposal, &cfg);
-        let verdict = if !contested && !contradicted && self.pinned(&best.fit, &rows, &cfg) {
+        let verdict = if !contested && !contradicted && self.pinned(&best.fit, &rows, &cfg, cfg.surface_floor) {
             JointVerdict::Decided
         } else if !contradicted
             && self.joint.followed < cfg.follow_frames
@@ -235,9 +292,10 @@ impl Tracker {
         self.last_fit.verdict = Some(verdict);
         self.last_fit.joint = Some(best.fit.diag);
         self.last_fit.colour_disagreed = contradicted;
+        let best_misfit = best.fit.misfit_mm2;
         let accepted = (best.fit.geometry, best.conflict, best.label);
         match verdict {
-            JointVerdict::Decided => self.note_decided(pose, all.as_ref()),
+            JointVerdict::Decided => self.note_decided(pose, best_misfit, all.as_ref()),
             JointVerdict::Followed => self.joint.followed += 1,
             JointVerdict::Dropped => {}
         }
@@ -247,18 +305,25 @@ impl Tracker {
 
     /// Whether the frame's measurements vouch for a pose found another way (a re-location
     /// against stored keyframes): they pin it, and no strong colour pose contradicts it.
-    pub(crate) fn joint_vouches(&mut self, source: &[(Vec3, Vec3)], target: &PlaneTarget, pose: &Transform) -> bool {
+    pub(crate) fn joint_vouches(
+        &mut self,
+        source: &[(Vec3, Vec3)],
+        target: &PlaneTarget,
+        depth: Option<(&DepthMap, PinholeIntrinsics)>,
+        pose: &Transform,
+    ) -> bool {
         let cfg = self.config.joint_colour.clone();
         let all = self.colour_constraints.take();
-        let rows = self.counted_rows(all.as_ref());
+        let unmoved = self.unmoved_points(source, depth);
+        let rows = self.counted_rows(all.as_ref(), unmoved.is_some());
         let gate = cfg.support_gate_px as f32;
-        let fit = align_joint(source, target, *pose, &[2.0], 1, Some(&cfg.terms(&rows, &[cfg.support_gate_px])));
+        let fit = align_joint(source, target, *pose, &[2.0], 1, Some(&ColourTerms { unmoved: unmoved.as_deref(), ..cfg.terms(&rows, &[cfg.support_gate_px]) }));
         let kept = rows.support(pose, gate).0;
         let strong = rows.proposal.map(|p| rows.support(&p, gate).0).filter(|&n| n >= cfg.weak_proposal_inliers);
-        let ok = self.pinned(&fit, &rows, &cfg) && strong.is_none_or(|n| kept as f64 >= cfg.keep_share * n as f64);
+        let ok = self.pinned(&fit, &rows, &cfg, cfg.trusted_surface) && strong.is_none_or(|n| kept as f64 >= cfg.keep_share * n as f64);
         self.last_fit.verdict = Some(if ok { JointVerdict::Decided } else { JointVerdict::Dropped });
         if ok {
-            self.note_decided(*pose, all.as_ref());
+            self.note_decided(*pose, fit.misfit_mm2, all.as_ref());
         }
         self.colour_constraints = all;
         ok
@@ -267,16 +332,48 @@ impl Tracker {
     /// The colour rows that count. A feature that did not move in the image since its keyframe
     /// fits a still object and a static desk alike; it counts only when there are clearly more of
     /// them than the background has been giving, so that the object must be among them.
-    fn counted_rows(&self, all: Option<&ColourConstraints>) -> ColourConstraints {
+    /// Where the depth image shows that something moved, unmoved ones never count.
+    fn counted_rows(&self, all: Option<&ColourConstraints>, moved: bool) -> ColourConstraints {
         let Some(c) = all else { return ColourConstraints::none() };
         let cfg = &self.config.joint_colour;
         let still = c.obs.iter().filter(|o| o.is_still()).count();
         let object = still.saturating_sub(median(&self.joint.background));
         let usual = median(&self.joint.support) as f32 * cfg.still_share;
-        if object as f32 >= usual.max(cfg.still_min as f32) {
+        if !moved && object as f32 >= usual.max(cfg.still_min as f32) {
             return c.clone();
         }
         ColourConstraints { obs: c.obs.iter().filter(|o| !o.is_still()).copied().collect(), ..c.clone() }
+    }
+
+    /// Per point whether its depth pixel shows the same as at the last keyframe; `None` when
+    /// hardly any changed (or nothing is known), so that all points count alike.
+    fn unmoved_points(&self, source: &[(Vec3, Vec3)], depth: Option<(&DepthMap, PinholeIntrinsics)>) -> Option<Vec<bool>> {
+        let cfg = &self.config.joint_colour;
+        let (now, k) = depth?;
+        let then = self.joint.reference.as_ref().filter(|r| (r.width, r.height) == (now.width, now.height))?;
+        let mut moved = 0;
+        let unmoved: Vec<bool> = source
+            .iter()
+            .map(|(p, _)| {
+                // Scanner frame -> depth pixel, as in `visibility_conflict`.
+                let (u, v) = ((k.fx * p.x / p.y + k.cx).round(), (k.fy * -p.z / p.y + k.cy).round());
+                if u < 0.0 || v < 0.0 || u >= then.width as f32 || v >= then.height as f32 {
+                    return true;
+                }
+                let raw = then.data[v as usize * then.width as usize + u as usize];
+                let same = raw == 0 || (raw as f32 * then.scale_mm - p.y).abs() <= cfg.moved_mm;
+                moved += !same as usize;
+                same
+            })
+            .collect();
+        (moved as f32 > cfg.moved_share * source.len() as f32).then_some(unmoved)
+    }
+
+    /// Remembers the depth image of a frame that became a keyframe.
+    pub(crate) fn note_joint_keyframe(&mut self, depth: Option<&DepthMap>) {
+        if self.joint_colour {
+            self.joint.reference = depth.cloned();
+        }
     }
 
     /// Fits every start (side by side) and keeps the results that pass the surface gates.
@@ -287,12 +384,15 @@ impl Tracker {
         target: &PlaneTarget,
         depth: Option<(&DepthMap, PinholeIntrinsics)>,
         rows: &ColourConstraints,
+        unmoved: Option<&[bool]>,
         cfg: &JointColourConfig,
         starts: &[(Transform, &'static str, Schedule)],
         out: &mut Vec<Candidate>,
     ) {
         let iterations = self.config.iterations_per_gate;
-        let fit = |(pose, _, s): &(Transform, &'static str, Schedule)| align_joint(source, target, *pose, s.gates_mm, iterations, Some(&cfg.terms(rows, s.gates_px)));
+        let fit = |(pose, _, s): &(Transform, &'static str, Schedule)| {
+            align_joint(source, target, *pose, s.gates_mm, iterations, Some(&ColourTerms { unmoved, ..cfg.terms(rows, s.gates_px) }))
+        };
         let fits: Vec<JointResult> = match starts {
             [] => Vec::new(),
             [only] => vec![fit(only)],
@@ -306,7 +406,8 @@ impl Tracker {
         for (fit, (_, label, _)) in fits.into_iter().zip(starts) {
             let g = &fit.geometry;
             let conflict = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&g.pose, d, k));
-            if g.inliers >= self.registration_limit
+            if fit.comparable > 0
+                && g.inliers >= self.registration_limit
                 && self.accepted(g.inlier_ratio, g.rmse_mm)
                 && conflict <= self.config.max_visibility_conflict
                 && self.imu_consistent(&g.pose)
@@ -320,19 +421,8 @@ impl Tracker {
     /// Whether the measurements hold the pose in every direction: moving the frame by
     /// `same_mm` in the direction they see least must cost more than the margin a rival is
     /// judged by.
-    fn pinned(&self, fit: &JointResult, rows: &ColourConstraints, cfg: &JointColourConfig) -> bool {
-        let (values, vectors) = jacobi6(&fit.surface_info);
-        let floor = cfg.surface_floor * values[5];
-        let mut info = fit.colour_info;
-        for (k, &value) in values.iter().enumerate() {
-            let above = (value - floor).max(0.0);
-            for a in 0..6 {
-                for b in 0..6 {
-                    info[a][b] += above * vectors[a][k] * vectors[b][k];
-                }
-            }
-        }
-        let weakest = jacobi6(&info).0[0];
+    fn pinned(&self, fit: &JointResult, rows: &ColourConstraints, cfg: &JointColourConfig, surface_floor: f64) -> bool {
+        let weakest = jacobi6(&held_by(fit, surface_floor)).0[0];
         let margin = cfg.margin_matches * cfg.terms(rows, &[]).lambda * cfg.support_gate_px * cfg.support_gate_px;
         weakest * (cfg.same_mm * cfg.same_mm) as f64 >= margin
     }
@@ -359,13 +449,14 @@ impl Tracker {
         Some(Transform::from_rotation_translation(rotation, centre - rotation * pivot))
     }
 
-    fn note_decided(&mut self, pose: Transform, all: Option<&ColourConstraints>) {
+    fn note_decided(&mut self, pose: Transform, misfit_mm2: f64, all: Option<&ColourConstraints>) {
         let gate = self.config.joint_colour.support_gate_px as f32;
         if let Some(c) = all {
             let background = c.obs.iter().filter(|o| o.is_still() && c.residual_px(&pose, o).is_none_or(|r| r.length() > gate)).count();
             remember(&mut self.joint.background, background);
             remember(&mut self.joint.support, c.support(&pose, gate).0);
         }
+        remember(&mut self.joint.misfit, (misfit_mm2 * 1e3).round() as usize);
         let now = self.frame_time_ms;
         self.joint.step = now.zip(self.joint.last).and_then(|(now, (then, last))| {
             let ms = now.checked_sub(then).filter(|&ms| ms > 0)?;
@@ -381,6 +472,21 @@ impl Tracker {
         self.last_fit.verdict = self.joint_colour.then_some(JointVerdict::Decided);
         self.joint = JointHistory { last: self.frame_time_ms.map(|ms| (ms, pose)), ..JointHistory::default() };
     }
+}
+
+/// The information that holds a fit: its colour rows and what its surface has above the floor.
+fn held_by(fit: &JointResult, surface_floor: f64) -> Mat6 {
+    let (values, vectors) = jacobi6(&fit.surface_info);
+    let mut info = fit.colour_info;
+    for (k, &value) in values.iter().enumerate() {
+        let above = (value - surface_floor * values[5]).max(0.0);
+        for a in 0..6 {
+            for b in 0..6 {
+                info[a][b] += above * vectors[a][k] * vectors[b][k];
+            }
+        }
+    }
+    info
 }
 
 fn apart(a: &Transform, b: &Transform, pivot: Vec3, deg: f32, mm: f32) -> bool {
