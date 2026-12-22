@@ -659,9 +659,11 @@ const LAYER_MIN_SPREAD_MM: f32 = 0.3;
 
 /// [`drop_behind_strays`] for callers outside the crate (the Clean stage's Remove Strays): the
 /// oriented points of one scan in, per point whether it is a laser stray out. The same test with
-/// the same numbers; points come in as measured points of one scan.
+/// the same numbers, `min_mm` growing with the scan's noise as in [`drop_behind_strays_noise`];
+/// points come in as measured points of one scan.
 pub fn behind_strays(points: &[(Vec3, Vec3)], radius: f32, min_mm: f32, max_mm: f32) -> Vec<bool> {
-    behind_strays_facing(points, radius, min_mm, max_mm, Some(STRAY_FACING_DEG))
+    let (pos, normals): (Vec<Vec3>, Vec<Vec3>) = points.iter().map(|(p, n)| (*p, n.normalize_or_zero())).unzip();
+    behind_strays_facing(points, radius, layer_gap(min_mm, sheet_noise(&pos, &normals)), max_mm, Some(STRAY_FACING_DEG))
 }
 
 /// [`behind_strays`] with the facing guard's angle given (`None`: no guard, the test as it was

@@ -116,6 +116,9 @@ fn a_rough_sheet_loses_nothing_to_the_stray_test() {
     assert!(was * 50 > before.len() && shift_was > 0.01, "the fixed distance does not show the fault: {was}, {shift_was}");
     assert!(now * 1000 < before.len(), "{now} of {} points of the surface dropped", before.len());
     assert!(shift_now.abs() < 0.01, "{shift_now}");
+    // The Clean stage's Remove Strays asks the same question.
+    let flagged = prep::behind_strays(&points, 2.0, 0.4, 1.6).into_iter().filter(|f| *f).count();
+    assert_eq!(flagged, now, "Remove Strays and the mesher disagree");
 }
 
 /// Strays in lines 0.8 mm behind the surface of a laser scan (0.1 mm noise) still go, and a clean
