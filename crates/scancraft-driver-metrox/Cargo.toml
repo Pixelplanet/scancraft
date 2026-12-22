@@ -1,0 +1,26 @@
+[package]
+name = "scancraft-driver-metrox"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Revopoint MetroX driver for ScanCraft (UVC depth over USB)"
+
+[dependencies]
+scancraft-core.workspace = true
+scancraft-driver.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+log.workspace = true
+
+# The USB link (src/usb.rs) is libusb on Linux only: the MetroX's depth stream is a SuperSpeed
+# isochronous endpoint, which `nusb` 0.2 cannot read yet and which libusb can only reach on
+# Windows after the interface is moved off `usbvideo.sys` (README.md, "Windows").
+[target.'cfg(target_os = "linux")'.dependencies]
+rusb = "0.9"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+env_logger.workspace = true

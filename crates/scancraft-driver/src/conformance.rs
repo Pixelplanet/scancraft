@@ -203,15 +203,19 @@ impl ConformanceOptions {
     /// after frames (`scan_stream`); no emitter switching, no `stop_during_start` (stop before
     /// the first frame) and no disconnect while a stream is live — those are the host-side
     /// actions that wedged the POP 4's media server. Pause, recording and disconnect are left
-    /// out too, so there is no second start and no mid-stream close.
+    /// out too, so there is no second start and no mid-stream close. The frame timeout is raised
+    /// to 15 s: a device whose first frame takes several seconds (the MetroX needs 7-9 s from
+    /// stream start) must not fail the kit on the default 5 s.
     pub fn gentle() -> Self {
-        let mut options = Self::default();
-        options.check_declared_modes = false;
-        options.skip_checks = ["pause_resume", "stop_during_start", "recording", "disconnect_after_errors"]
-            .iter()
-            .map(|name| name.to_string())
-            .collect();
-        options
+        Self {
+            frame_timeout: Duration::from_secs(15),
+            check_declared_modes: false,
+            skip_checks: ["pause_resume", "stop_during_start", "recording", "disconnect_after_errors"]
+                .iter()
+                .map(|name| name.to_string())
+                .collect(),
+            ..Self::default()
+        }
     }
 }
 
