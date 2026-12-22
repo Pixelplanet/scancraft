@@ -2,7 +2,7 @@
 //! where it is, clean clouds are treated exactly as before, and what the rules are for (strays,
 //! thin walls) still works.
 
-use super::prep::{self, layer_gap, sheet_noise};
+use super::prep::{self, layer_gap, sheet_noise, ThicknessMap};
 use super::*;
 
 /// Normally distributed numbers.
@@ -135,6 +135,41 @@ fn stray_lines_still_go() {
         assert!(left(&new) * 10 < lines.len(), "{} of {} strays left", left(&new), lines.len());
         if sigma < 0.05 {
             assert!(old.len() == new.len() && old.iter().zip(&new).all(|(a, b)| a.p == b.p), "a clean scan is treated differently");
+        }
+    }
+}
+
+/// Points of the scan with a wrong normal (as at the rim of a view, seen at a grazing angle) are
+/// not the other side of a wall.
+#[test]
+fn a_rough_sheet_has_no_wall_thickness_and_a_plate_keeps_its_own() {
+    let measure = |points: &[(Vec3, Vec3)], noise: f32| {
+        let pts = work(points, 1);
+        let pos: Vec<Vec3> = pts.iter().map(|p| p.p).collect();
+        let grid = grid::PointGrid::new(&pos, 1.0);
+        let map = ThicknessMap::build(&pts, &pos, &grid, 6.0, None, noise);
+        (map.measurements, map.global_median)
+    };
+    let mut rng = Gauss(31);
+    let mut one = sheet(|_, _| 0.0, 40.0, 0.5, 0.25, 1.0, &mut rng);
+    for (k, (_, n)) in one.iter_mut().enumerate() {
+        if k % 5 == 0 {
+            *n = -*n;
+        }
+    }
+    let noise = noise_of(&one);
+    let (was, now) = (measure(&one, 0.0), measure(&one, noise));
+    eprintln!("one sheet: measured (count, median) {was:?}, now {now:?}");
+    assert!(was.0 > 20 && was.1 < 1.2, "the fixed distance does not show the fault: {was:?}");
+    // No wall measured: the default thickness holds.
+    assert_eq!(now, (0, 3.0), "a wall in a single sheet");
+    for sigma in [0.025, 0.1, 0.25] {
+        let mut plate = sheet(|_, _| 0.0, 40.0, 0.5, sigma, 1.0, &mut rng);
+        plate.extend(sheet(|_, _| -2.0, 40.0, 0.5, sigma, -1.0, &mut rng));
+        let (n, t) = measure(&plate, noise_of(&plate));
+        assert!(n > 1000 && (t - 2.0).abs() < 0.12, "a 2 mm plate at {sigma} mm noise measures {t} mm ({n} places)");
+        if sigma < 0.05 {
+            assert_eq!(measure(&plate, 0.0), (n, t));
         }
     }
 }

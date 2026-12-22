@@ -352,20 +352,33 @@ pub struct ThicknessMap {
     pub hi: f32,
 }
 
+/// Fewer measurements than this are no wall. In a rough cloud, where a few pairs of points with
+/// wrong normals still stand further apart than [`layer_gap`], nor are those of less than 1 % of
+/// the places looked at.
+pub(crate) const MIN_WALL_MEASUREMENTS: usize = 20;
+
 impl ThicknessMap {
-    /// Measures the thickness at a subsample of the points (one per `sample_mm` cell).
-    pub fn build(pts: &[WorkPoint], pos: &[Vec3], grid: &PointGrid, max_t: f32, default_t: Option<f32>) -> Self {
+    /// Measures the thickness at a subsample of the points (one per 0.75 mm cell). `noise` is the
+    /// points' own ([`sheet_noise`]): a point facing the other way nearer than [`layer_gap`] is a
+    /// surface point with a wrong normal, not the other side of a wall. (A Full-field scan of a
+    /// dome from one side measured a 0.92 mm "wall" that way, and the solid came out as a sheet of
+    /// that thickness with 16 tunnels.)
+    pub fn build(pts: &[WorkPoint], pos: &[Vec3], grid: &PointGrid, max_t: f32, default_t: Option<f32>, noise: f32) -> Self {
+        let min_t = layer_gap(0.8, noise);
         let sub = PointGrid::new(pos, 0.75).representatives();
-        let meas: Vec<(Vec3, f32)> = sub
+        let mut meas: Vec<(Vec3, f32)> = sub
             .par_iter()
             .filter_map(|&i| {
                 let p = &pts[i as usize];
                 if p.kind != PointKind::Measured {
                     return None;
                 }
-                opposite_depth(p.p, p.n, pts, pos, grid, 0.6, 0.8, max_t, -0.85).map(|t| (p.p - p.n * (0.5 * t), t))
+                opposite_depth(p.p, p.n, pts, pos, grid, 0.6, min_t, max_t, -0.85).map(|t| (p.p - p.n * (0.5 * t), t))
             })
             .collect();
+        if min_t > 0.8 && meas.len() < MIN_WALL_MEASUREMENTS.max(sub.len() / 100) {
+            meas.clear();
+        }
         let mut all: Vec<f32> = meas.iter().map(|m| m.1).collect();
         let global = if let Some(t) = default_t {
             t

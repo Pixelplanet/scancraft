@@ -135,12 +135,13 @@ pub fn prepare_points(cloud: &PointCloud, markers: &[Marker], cfg: &PrepareConfi
         let map = {
             let pos: Vec<Vec3> = pts.iter().map(|p| p.p).collect();
             let g = grid::PointGrid::new(&pos, 1.0);
-            prep::ThicknessMap::build(&pts, &pos, &g, cfg.wall_search_mm, None)
+            let normals: Vec<Vec3> = pts.iter().map(|p| p.n).collect();
+            prep::ThicknessMap::build(&pts, &pos, &g, cfg.wall_search_mm, None, prep::sheet_noise(&pos, &normals))
         };
         rep.wall_median_mm = map.global_median;
         rep.wall_measurements = map.measurements;
         // Without a measured wall (a single sheet, a solid block) there is no ghost test.
-        if map.measurements >= 20 && !trace::skipped("prepare: ghost layers") {
+        if map.measurements >= prep::MIN_WALL_MEASUREMENTS && !trace::skipped("prepare: ghost layers") {
             rep.dropped_ghosts = prep::drop_ghost_layers(&mut pts, &map, cfg.wall_search_mm);
         }
         trace::step("prepare: ghost layers", || trace::measured(&pts));

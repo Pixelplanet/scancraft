@@ -1059,10 +1059,12 @@ pub fn build_solid(input: &[SolidPoint], markers: &[Marker], cfg: &SolidConfig) 
         rep.dropped_rough_layers = prep::drop_rough_layers(&mut pts, 1.5, cfg.rough_layer_ratio, 0.06);
     }
     trace::step("solid: rough layers", || trace::measured(&pts));
+    // The roughest scan's: what is within its noise is no evidence of another layer.
+    let noise = rep.scan_noise.iter().map(|n| n.1).fold(0.0, f32::max);
     let map = {
         let pos: Vec<Vec3> = pts.iter().map(|p| p.p).collect();
         let grid = grid::PointGrid::new(&pos, 1.0);
-        prep::ThicknessMap::build(&pts, &pos, &grid, cfg.wall_search_mm, cfg.wall_mm)
+        prep::ThicknessMap::build(&pts, &pos, &grid, cfg.wall_search_mm, cfg.wall_mm, noise)
     };
     rep.wall_median_mm = map.global_median;
     rep.wall_measurements = map.measurements;
