@@ -222,6 +222,7 @@ fn a_folded_plate_is_put_right_by_one_flip() {
         let end = end.expect("fitted");
         assert_eq!(r.outcome, HandOutcome::Fitted);
         assert!(end.0 < 1.0 && end.1 < 1.5, "{end:?}");
+        assert!(end.0 < at.0 && end.1 < 0.5 * at.1, "the fit did not improve the flip: {at:?} -> {end:?}");
     }
 }
 

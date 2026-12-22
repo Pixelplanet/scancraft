@@ -69,6 +69,11 @@ A disabled button, ribbon button or menu entry always says why in its tooltip.
 | **Plane Cut** | Delete what is below a plane you place (the table or turntable); what stood on it comes apart into separate pieces. | Plane Cut, Find Table, "Red points are deleted" |
 | **Clear All** | Deleting every pass and result at once. | |
 | **Accept / Reject** | Deciding on a proposal the app previews (Align Pass, Align All, Refine All). | not "Discard" |
+| **Flip** | Turning the selected pass half way round about one of the axes of its own box (Long, Middle, Short axis), then fitting it from there. | "Mirror", "Rotate 180°" |
+| **Move / Turn** | Placing the selected pass by numbers or arrow keys along and about the project's axes, then fitting it from there. | "Nudge", "Transform" |
+| **Two Sides** | Placing the selected pass as the other side of a wall whose thickness the user gives. | "Offset align" |
+| **Fit from here** | The checkbox of Flip and Move / Turn: on, Apply fits the surfaces from where the pass is shown; off, the pass stays exactly there. | "Snap", "Auto-fit" |
+| **By hand** | The method of a pass placed with Flip, Move / Turn or Two Sides. A placement no fit confirmed is a guess, never Good: "Placed by hand · check it in the view", in the status line "Scan 2 is placed by hand". | "Manual" |
 | **Apply / Cancel** | A tool card that changes points or the mesh. Apply runs the tool with the settings shown. | not "OK" |
 | **Connect, Export, Save, Align** | Cards whose action has its own name use it as the primary button. | |
 | **Orient** | Turning and moving the whole project frame so the model sits square to the world axes, base on the grid. Not "align" — alignment places passes onto each other. | Auto Orient, Orient by Datums, "orient the project" |
@@ -90,6 +95,9 @@ Fixed phrases for why something is disabled:
 - "Another operation is running"
 - "Stop the capture first"
 - "Connect a scanner first"
+- "Accept or reject the proposed alignment first" (a proposal waits)
+- "Apply or cancel the open tool first" (the live preview of Flip, Move / Turn or Two Sides is no
+  proposal)
 
 ## 4. Notes and tooltips
 

@@ -156,7 +156,14 @@ fn two_sides_job(name: &str, source: &scancraft_align::PassCloud, target: &scanc
     let thickness = r.wall().thickness_mm;
     let mut message = format!("Placed {name} as the other side of a {thickness:.1} mm wall in {:.1} s", t0.elapsed().as_secs_f32());
     if let Some(better) = r.better_thickness() {
-        message.push_str(&if (better - r.fitted_mm).abs() > 0.1 { format!(", but the scans fit {better:.1} mm better") } else { ", at the end of the thickness you gave".to_string() });
+        let (from, to) = wall.search().1;
+        message.push_str(&if (better - r.fitted_mm).abs() > 0.1 {
+            format!(", but the scans fit {better:.1} mm better")
+        } else if thickness < from - 0.1 || thickness > to + 0.1 {
+            ", not the thickness you gave".to_string()
+        } else {
+            ", at the end of the thickness you gave".to_string()
+        });
         message.push_str(": a guess");
     } else if r.ambiguity.is_some() {
         message.push_str(", but another placement fits almost as well");
@@ -613,7 +620,7 @@ mod tests {
             assert_eq!(p.verdict() == Verdict::Good, good, "typed {mm}: {}", app.status);
             assert_eq!(p.hand, Some(HandResult::Wall { weak: !good }), "typed {mm}: {}", app.status);
             if !good {
-                assert!(app.status.contains("guess") && app.tone == Tone::Warning, "{}", app.status);
+                assert!(app.status.contains("not the thickness you gave: a guess") && app.tone == Tone::Warning, "{}", app.status);
                 app.discard_preview();
             }
         }
