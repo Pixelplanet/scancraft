@@ -74,12 +74,13 @@ pub struct JointColourConfig {
     /// direction's. The noise of the normals makes even a perfectly round surface look as if it
     /// held its spin a little.
     pub surface_floor: f64,
-    /// A pose may rest on the colour matches when it explains at least `backing_share` of those that
-    /// count, or a few of them this close to where the motion so far leads; the surface then counts down to `surface_floor`. Any other pose has to be held by the
-    /// surface alone, and by more than this share of its information in the best-seen direction. (A
+    /// The matches hold a pose when it explains clearly more of them than `chance_share`, what the best
+    /// of all wrong spins may explain, or a few of them this close to where the motion so far leads;
+    /// the surface then counts down to `surface_floor`. Any other pose has to be held by the surface
+    /// alone, and by more than `trusted_surface` of its information in the best-seen direction. (A
     /// misplaced round part shows 1-3 % about its axis; at its right place 0.1 %.)
     pub trusted_surface: f64,
-    pub backing_share: f32,
+    pub chance_share: f32,
     pub foreseen_deg: f32,
     pub foreseen_mm: f32,
     /// How far to the sides the challengers start, mm at the RMS radius of the frame's points
@@ -118,9 +119,9 @@ impl Default for JointColourConfig {
             margin_matches: 4.0,
             surface_floor: 0.01,
             trusted_surface: 0.1,
-            backing_share: 0.33,
-            foreseen_deg: 5.0,
-            foreseen_mm: 5.0,
+            chance_share: 0.3,
+            foreseen_deg: 10.0,
+            foreseen_mm: 10.0,
             probe_mm: 8.0,
             misfit_factor: 2.0,
             moved_mm: 1.0,
@@ -133,6 +134,13 @@ impl Default for JointColourConfig {
 }
 
 impl JointColourConfig {
+    /// How many of `n` matches chance does not explain: three standard deviations above
+    /// `chance_share` of them (9 of 12, 13 of 20, 21 of 40, 44 of 100).
+    fn beyond_chance(&self, n: usize) -> f32 {
+        let (n, p) = (n as f32, self.chance_share);
+        p * n + 3.0 * (p * (1.0 - p) * n).sqrt()
+    }
+
     /// [`Self::terms`] for a fit on every `step`th surface point.
     fn fit_terms<'a>(&self, c: &'a ColourConstraints, gates_px: &'a [f64], unmoved: Option<&'a [bool]>, step: usize) -> ColourTerms<'a> {
         let terms = self.terms(c, gates_px);
@@ -527,18 +535,24 @@ impl Tracker {
     /// `same_mm` in the direction they see least must cost more than the margin a rival is
     /// judged by.
     ///
-    /// The matches count only for a pose that explains [`JointColourConfig::backing_share`] of them.
-    /// On a round object just the spin is open, and of a few dozen wrong matches a handful always
-    /// agree on some spin by chance. Fewer do ([`JointColourConfig::still_min`]) where the motion
-    /// measured on the last frames (`expected`) says about the same: chance would not.
+    /// The matches count only for a pose that explains more of them than chance would
+    /// ([`JointColourConfig::beyond_chance`]). On a round object just the spin is open, and of a few
+    /// dozen wrong matches a handful always agree on some spin. Fewer do
+    /// ([`JointColourConfig::still_min`]) where the motion measured on the last frames (`expected`)
+    /// says about the same: chance would not.
     fn pinned(&self, fit: &JointResult, rows: &ColourConstraints, expected: Option<&Transform>, pivot: Vec3, cfg: &JointColourConfig) -> bool {
         let pose = &fit.geometry.pose;
         let support = rows.support(pose, cfg.support_gate_px as f32).0;
         let foreseen = expected.is_some_and(|e| !apart(e, pose, pivot, cfg.foreseen_deg, cfg.foreseen_mm));
-        let backed = support >= cfg.still_min && (foreseen || support as f32 >= cfg.backing_share * rows.obs.len() as f32);
-        let info = if backed { held_by(fit, cfg.surface_floor, 1.0 / cfg.fit_weight) } else { held_by(fit, cfg.trusted_surface, 0.0) };
+        let backed = support >= cfg.still_min && (foreseen || support as f32 >= cfg.beyond_chance(rows.obs.len()));
+        let weakest = if backed {
+            jacobi6(&held_by(fit, cfg.surface_floor, 1.0 / cfg.fit_weight)).0[0]
+        } else {
+            // A surface that fits worse than its noise is at the wrong place, or says that much less.
+            jacobi6(&held_by(fit, cfg.trusted_surface, 0.0)).0[0] * (cfg.sigma_geo_mm * cfg.sigma_geo_mm / fit.misfit_mm2.max(1e-9)).min(1.0)
+        };
         let margin = cfg.margin_matches * cfg.terms(rows, &[]).lambda * cfg.support_gate_px * cfg.support_gate_px;
-        jacobi6(&info).0[0] * (cfg.same_mm * cfg.same_mm) as f64 >= margin
+        weakest * (cfg.same_mm * cfg.same_mm) as f64 >= margin
     }
 
     /// Where the motion measured on the last decided frames puts this one: a start, and what an

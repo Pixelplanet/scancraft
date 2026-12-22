@@ -16,7 +16,6 @@ use crate::{FrameGeometry, PoseEstimator};
 use scancraft_color::{ColorTracker, ColorTrackerConfig};
 use scancraft_core::{SensorFrame, Transform};
 use scancraft_slam::{ColourConstraints, HintKind, PoseHint, TrackingState, TrackingStatus};
-use std::collections::VecDeque;
 
 /// What the colour estimator did, for tests and diagnostics: how many estimates it produced,
 /// how many it handed to the tracker (as fixed or as priors) and how many it withheld.

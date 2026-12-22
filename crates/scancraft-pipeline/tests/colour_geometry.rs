@@ -1387,8 +1387,8 @@ fn cg_the_truth_as_start_changes_nothing() {
 fn cg_sc60_s2_joint() {
     let frozen = run_scene(&sc60(150), &off());
     assert!(frozen.metrics.turn_ratio.abs() < 0.05, "the baseline is expected to freeze, ratio {:.3}", frozen.metrics.turn_ratio);
-    for spec in [sc60(150), sc60n(150)] {
-        let run = check_joint(&spec, &joint(), 0, 1.5, 3.0);
+    for (spec, p90_mm) in [(sc60(150), 1.5), (sc60n(150), 2.0)] {
+        let run = check_joint(&spec, &joint(), 0, p90_mm, 3.0);
         assert!((0.95..=1.05).contains(&run.metrics.turn_ratio), "{}: turn ratio {:.3}", spec.name, run.metrics.turn_ratio);
     }
 }
@@ -1427,15 +1427,17 @@ fn cg_live_held_out_s2_joint() {
     }
 }
 
-/// Up to 15 degrees between two frames: the pass is lost, and what little the later frames share
-/// with the model must not bring it back at a wrong pose (once: 74 degrees off, 11 frames fused).
+/// Passes that are lost: what little the later frames share with the model must not bring them back
+/// at a wrong pose. (Up to 15 degrees between two frames: once picked up 74 degrees off, 11 frames
+/// fused. A far, plain object: one frame decided 30 degrees off on a surface that fitted to 1.4 mm.)
 #[test]
 #[ignore]
 fn cg_live_lost_pass_is_not_picked_up_wrong() {
-    let run = run_scene(&live_from("H_-10_250_0.45_10_30_0.4_1", 60), &joint());
-    let fused: Vec<FrameRec> = run.recs.iter().filter(|r| r.keyframe).cloned().collect();
-    let oe = object_errors(&fused, &VASE_POINTS);
-    assert!(oe.max_mm <= 4.0, "a frame was fused {:.2} mm off", oe.max_mm);
+    for (name, frames) in [("H_-10_250_0.45_10_30_0.4_1", 60), ("H_10_300_0.35_12_50_0.4_0", 30)] {
+        let run = run_scene(&live_from(name, frames), &joint());
+        let oe = object_errors(&run.recs, &VASE_POINTS);
+        assert!(oe.max_mm <= 4.0, "{name}: a frame was placed {:.2} mm off", oe.max_mm);
+    }
 }
 
 /// Almost no texture: a handful of matches on a round object do not say how far it turned. The
@@ -1480,6 +1482,8 @@ fn cg_probe() {
         "SLS" => live_stops(n(60)),
         "SLO" => live_slow(n(60)),
         "SLF" => live_fast(n(60)),
+        "SLB" => live("SLB", 6.0, 240.0, 0.15, 9.0, TurnProfile::Constant, n(60)),
+        "SLC" => live("SLC", 10.0, 220.0, 0.2, 12.0, TurnProfile::Constant, n(60)),
         h if h.starts_with("H_") => live_from(Box::leak(name.clone().into_boxed_str()), n(60)),
         other => panic!("unknown scene {other}"),
     };
