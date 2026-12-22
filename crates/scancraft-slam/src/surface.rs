@@ -175,6 +175,9 @@ pub struct SurfaceModel {
     filter: SurfaceFilter,
     surfels: Vec<Surfel>,
     info: Vec<Info>,
+    // Bounds of consecutive insertion-order blocks in coarse-key space.
+    // Membership is fixed even if the surfel moves or is carved.
+    carve_blocks: Vec<([i32; 3], [i32; 3])>,
     /// Per-surfel viewpoint spread, one entry per surfel, allocated only once an observation
     /// carries a [`View`] (pose-led passes). `None` otherwise: dense depth models pay nothing.
     views: Option<Vec<ViewSpread>>,
@@ -192,6 +195,8 @@ pub struct SurfaceModel {
     withdrawn_pending: usize,
 }
 
+const CARVE_BLOCK: usize = 256;
+
 impl SurfaceModel {
     pub fn new(voxel_mm: f32, filter: SurfaceFilter) -> Self {
         Self {
@@ -199,6 +204,7 @@ impl SurfaceModel {
             filter,
             surfels: Vec::new(),
             info: Vec::new(),
+            carve_blocks: Vec::new(),
             views: None,
             cells: HashMap::new(),
             coarse: HashMap::new(),
@@ -337,6 +343,15 @@ impl SurfaceModel {
         }
         let i = self.surfels.len();
         let coarse = self.coarse_key(key);
+        if i % CARVE_BLOCK == 0 {
+            self.carve_blocks.push((coarse, coarse));
+        } else {
+            let (lo, hi) = self.carve_blocks.last_mut().unwrap();
+            for a in 0..3 {
+                lo[a] = lo[a].min(coarse[a]);
+                hi[a] = hi[a].max(coarse[a]);
+            }
+        }
         self.cells.insert(key, i as u32);
         self.surfels.push(Surfel { position, normal, count: 1 });
         self.info.push(Info {
@@ -484,10 +499,33 @@ impl SurfaceModel {
         let inside = |k: &[i32; 3]| {
             (0..3).all(|a| (k[a] as f32) >= lo[a] && (k[a] as f32) <= hi[a])
         };
-        let mut indices: Vec<usize> =
-            self.coarse.iter().filter(|(k, _)| inside(k)).flat_map(|(_, c)| c.members.iter().map(|&i| i as usize)).collect();
-        indices.sort_unstable();
-        self.carve_indices(indices.into_iter(), seen_through)
+        // Avoid collecting and sorting millions of indices per dense frame.
+        // Visit in the same order as the sorted list, filtering only blocks
+        // straddling a boundary. Use the original key, never the moving mean.
+        let mut seen_through = seen_through;
+        let mut removed = 0;
+        for block in 0..self.carve_blocks.len() {
+            let (first, last) = self.carve_blocks[block];
+            if (0..3).any(|a| (first[a] as f32) > hi[a] || (last[a] as f32) < lo[a]) {
+                continue;
+            }
+            let start = block * CARVE_BLOCK;
+            let range = start..(start + CARVE_BLOCK).min(self.info.len());
+            if inside(&first) && inside(&last) {
+                removed += self.carve_indices(range, &mut seen_through);
+            } else {
+                let mut indices = [0usize; CARVE_BLOCK];
+                let mut count = 0;
+                for i in range {
+                    if inside(&self.info[i].coarse) {
+                        indices[count] = i;
+                        count += 1;
+                    }
+                }
+                removed += self.carve_indices(indices[..count].iter().copied(), &mut seen_through);
+            }
+        }
+        removed
     }
 
     fn carve_indices(&mut self, indices: impl Iterator<Item = usize>, mut seen_through: impl FnMut(Vec3) -> bool) -> usize {
@@ -629,6 +667,35 @@ impl SurfaceModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn carving_visits_exactly_the_sorted_coarse_members() {
+        for size in [0, 1, 255, 256, 257, 12000] {
+            let mut model = SurfaceModel::new(0.5, SurfaceFilter::default());
+            let mut seed = 43u32;
+            let mut coord = || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed % 120) as f32 - 60.0
+            };
+            for _ in 0..size {
+                let p = Vec3::new(coord(), coord(), coord());
+                model.insert(p, Vec3::Y, 1.);
+                model.insert(p, Vec3::Y, 1.);
+            }
+            for b in [10.0f32, 25., 70.] {
+                let width = model.voxel_mm * model.filter.coarse_voxels as f32;
+                let mut sorted: Vec<_> = model.coarse.iter()
+                    .filter(|(k,_)| k.iter().all(|&x| ((-b/width).floor()..=(b/width).floor()).contains(&(x as f32))))
+                    .flat_map(|(_,c)| c.members.iter().map(|&i| i as usize)).collect();
+                sorted.sort_unstable();
+                let expected: Vec<_> = sorted.into_iter().filter(|&i| !model.info[i].carved)
+                    .map(|i| model.surfels[i].position).collect();
+                let mut visited = Vec::new();
+                model.carve_within(Vec3::splat(-b), Vec3::splat(b), |p| { visited.push(p); p.x > 0. });
+                assert_eq!(visited, expected);
+            }
+        }
+    }
 
     fn patch(model: &mut SurfaceModel, origin: Vec3, n: i32, pitch: f32) {
         for i in 0..n {

@@ -78,13 +78,13 @@ fn main() {
     println!("decoded {} frames in {:.1} s; pairing {:?}, pipeline '{}'", frames.len(), t.elapsed().as_secs_f32(), scancraft_laser::PairingMode::from_env(), pipe.depth.name());
 
     // 2. The frame pool's work, one frame at a time (what a worker thread spends per frame).
-    let preparer = pipe.preparer(false).expect("a laser + marker pipeline has a preparer");
+    let preparer = pipe.preparer(false);
     let mut prepare_ms = Vec::new();
     let mut prepared: Vec<Option<scancraft_pipeline::PreparedFrame>> = Vec::new();
     scancraft_core::prof::set_enabled(true);
     for f in &frames {
         let t = Instant::now();
-        prepared.push(preparer.prepare(f));
+        prepared.push(preparer.as_ref().and_then(|p| p.prepare(f)));
         prepare_ms.push(t.elapsed().as_secs_f64() * 1000.0);
     }
 
@@ -107,7 +107,7 @@ fn main() {
             } else if l == 0 {
                 prepared[i].take()
             } else {
-                preparer.prepare(f)
+                preparer.as_ref().and_then(|p| p.prepare(f))
             };
             f.frame_index += if l == 0 { 0 } else { index_span };
             f.timestamp_ms += if l == 0 { 0 } else { span };

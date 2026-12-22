@@ -567,18 +567,20 @@ impl FrameFeed {
 
 /// The frame pool for a pipeline, sized from this machine's cores (test switches
 /// `SCANCRAFT_FRAME_WORKERS`, `SCANCRAFT_FRAME_WINDOW`). `None` for a pipeline with nothing to
-/// prepare (marker-led turntable, host stereo, dots).
-fn frame_pool(pipeline: &scancraft_pipeline::PassPipeline, ready: &Arc<tokio::sync::Notify>) -> Option<scancraft_pipeline::ParallelFrames> {
+/// prepare (marker-led turntable, dots).
+fn frame_pool(pipeline: &scancraft_pipeline::PassPipeline, ready: &Arc<tokio::sync::Notify>, stereo: bool) -> Option<scancraft_pipeline::ParallelFrames> {
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     // The laser modes spend most of a frame in line extraction and marker detection and get the
     // whole machine; dense depth only has the back-projection, which a few threads already hide.
     let heavy = pipeline.depth.name() == "laser lines";
-    let cap = if heavy { 12 } else { 4 };
+    // Stereo already uses Rayon within each frame. Keep at most two
+    // such frames outstanding to limit memory, latency and core contention.
+    let cap = if stereo { 2 } else if heavy { 12 } else { 4 };
     let workers = std::env::var("SCANCRAFT_FRAME_WORKERS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or_else(|| cores.saturating_sub(2).clamp(1, cap));
     // A second thread per frame only while it does not oversubscribe the machine (the sequential
     // stage keeps a core of its own).
     let split_sides = workers * 2 <= cores.saturating_sub(1);
-    let window = std::env::var("SCANCRAFT_FRAME_WINDOW").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(workers + 2).max(1);
+    let window = std::env::var("SCANCRAFT_FRAME_WINDOW").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(if stereo { workers } else { workers + 2 }).max(1);
     let preparer = pipeline.preparer(split_sides)?;
     log::info!("scan worker: frame pool: {workers} threads, window {window}, split images {split_sides}");
     let wake = Arc::clone(ready);
@@ -732,7 +734,8 @@ pub async fn scan_worker_in(
     // the mask rewrites a frame's depth before this stage sees it (the loop below ignores prepared
     // work while the mask is on).
     let ready = Arc::new(tokio::sync::Notify::new());
-    let mut feed = FrameFeed::new((!map_capture && (!live_ai.is_enabled() || mask_off.is_some())).then(|| frame_pool(&pipeline, &ready)).flatten(), Some(ready));
+    let mut feed = FrameFeed::new((!map_capture && (!live_ai.is_enabled() || mask_off.is_some())).then(|| frame_pool(&pipeline, &ready,
+        matches!(scan_config.light, scancraft_driver::LightSource::HybridHd | scancraft_driver::LightSource::VcselRapid))).flatten(), Some(ready));
     let guard = crate::distance_histogram::NearHold::eligible(&scan_config);
     let mut near_hold = crate::distance_histogram::NearHold::default();
     let mut range_stereo = matches!(scan_config.light, scancraft_driver::LightSource::HybridHd | scancraft_driver::LightSource::VcselRapid)
@@ -2008,6 +2011,65 @@ mod tests {
         next: u64,
     }
 
+    /// Feed a private recording at camera cadence through the real latest-frame
+    /// channel, including previews and asynchronous fusion. No device I/O.
+    #[test]
+    #[ignore = "set SCANCRAFT_SPEED_PASS to a recorded Hybrid HD pass"]
+    fn recorded_worker_speed() {
+        use scancraft_driver_revopoint::offline;
+        use std::time::{Duration, Instant};
+        let pass = std::path::PathBuf::from(std::env::var_os("SCANCRAFT_SPEED_PASS").unwrap());
+        let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(pass.join("capture.json")).unwrap()).unwrap();
+        let config: scancraft_driver::ScanConfig = serde_json::from_value(meta["scan_config"].clone()).unwrap();
+        let files = scancraft_io::capture::read_calibration(&pass.join("calibration"), &["camparam.yaml".into()]);
+        let cal = Arc::new(offline::calibration_from_files(&files).unwrap());
+        let open = |name| std::io::BufReader::new(std::fs::File::open(pass.join(name)).unwrap());
+        let mut clip = Vec::new();
+        offline::decode_recording(&config, cal, open("raw.bin"), Some(open("raw_rgb.bin")), |frame| {
+            clip.push(frame);
+            clip.len() < 240
+        }).unwrap();
+        assert!(clip.iter().any(|f| f.color.is_some()));
+        let start_ms = clip[0].timestamp_ms;
+        let frames = clip.len();
+        let worker = WorkerConfig {
+            point_pitch_mm: config.accuracy.point_pitch_mm(),
+            min_mm: meta["settings"]["min_mm"].as_f64().unwrap_or(150.) as f32,
+            max_mm: meta["settings"]["max_mm"].as_f64().unwrap_or(450.) as f32,
+            ..worker_config()
+        };
+        let tracker = new_tracker(&worker);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (send, input) = scancraft_driver::latest_frames(Arc::new(Default::default()));
+        let (ui, mut updates) = mpsc::channel(2);
+        let live = Arc::new(LiveAiState::with_backend(Arc::new(BrokenBackend)));
+        let capture = crate::capture::CaptureLog::shared();
+        capture.lock().unwrap().record.captures.push(Default::default());
+        scancraft_core::prof::set_enabled(true);
+        let task = rt.spawn(scan_worker(input, ui, worker, config, tracker.clone(),
+            Arc::new(AtomicBool::new(false)), live, Some((capture.clone(), 0)), MarkerPlan::default()));
+        rt.spawn(async move { while updates.recv().await.is_some() {} });
+        let start = Instant::now();
+        for f in clip {
+            let due = Duration::from_millis(f.timestamp_ms.saturating_sub(start_ms));
+            std::thread::sleep(due.saturating_sub(start.elapsed()));
+            assert!(send(f));
+        }
+        let stop = Instant::now();
+        drop(send);
+        rt.block_on(task).unwrap();
+        tracker.lock().unwrap().flush();
+        scancraft_core::prof::set_enabled(false);
+        let mut times: Vec<_> = capture.lock().unwrap().rows.iter().map(|r| r.proc_ms).collect();
+        times.sort_by(f32::total_cmp);
+        assert!(!times.is_empty());
+        println!("used {}, median {:.2} ms, p95 {:.2} ms", times.len(), times[times.len()/2], times[(times.len()-1)*95/100]);
+        println!("input {frames}, feed {:.3}s, drain {:.3}s", stop.duration_since(start).as_secs_f64(), stop.elapsed().as_secs_f64());
+        for (name, calls, ms) in scancraft_core::prof::take_report() {
+            println!("PROF {name} calls {calls} total {ms:.0} ms mean {:.2}", ms / calls as f64);
+        }
+    }
+
     fn worker_config() -> WorkerConfig {
         WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None, laser_metro: None, live_mask_off: None, transport: None, marker_line_pieces: false, colour_geometry_version: None }
     }
@@ -2829,6 +2891,31 @@ mod tests {
         let mut frame = SensorFrame::new(0, 0);
         frame.ir = Some(IrImages { left: left.clone(), right: Some(right), rectified: true, rig: Some(rig.clone()) });
         frame
+    }
+
+    #[test]
+    fn host_stereo_preparation_matches_sequential_pixels_and_cloud_order() {
+        use scancraft_pipeline::DepthSource;
+        let mut sources: Vec<Box<dyn DepthSource>> = vec![
+            Box::new(scancraft_pipeline::hybrid::HybridStereoDepth::new(200., 450.)),
+            Box::new(scancraft_pipeline::StereoMatchDepth::new(200., 450.)),
+        ];
+        for source in &mut sources {
+            let prep = source.preparer(false).unwrap();
+            assert!(prep.prepare(&SensorFrame::new(1, 0)).is_none());
+            for disparity in [80, 110, 80] {
+                let frame = stereo_sample_frame(disparity);
+                let direct = source.process(&frame).unwrap();
+                let ready = prep.prepare(&frame).unwrap();
+                let pooled = source.process_prepared(&frame, ready).unwrap();
+                assert_eq!(direct.depth.unwrap().data, pooled.depth.unwrap().data);
+                assert_eq!(direct.cloud.len(), pooled.cloud.len());
+                for (a, b) in direct.cloud.points.iter().zip(&pooled.cloud.points) {
+                    assert_eq!(a.position.map(f32::to_bits), b.position.map(f32::to_bits));
+                    assert_eq!(a.normal.map(f32::to_bits), b.normal.map(f32::to_bits));
+                }
+            }
+        }
     }
 
     #[test]
