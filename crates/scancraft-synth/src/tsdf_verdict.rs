@@ -215,9 +215,11 @@ pub struct GroupVerdict {
 
 impl GroupVerdict {
     /// Whether the choice of the surfel arm to compare with changes the answer: then the outcome is
-    /// not a safe one, whatever it says.
+    /// not a safe one, whatever it says. Arms that still need seeds say nothing yet.
     pub fn depends_on_reference(&self) -> bool {
-        self.by_reference.values().any(|o| *o != self.outcome)
+        let all: Vec<Outcome> = self.by_reference.values().copied().chain([self.outcome]).collect();
+        let has = |o: Outcome| all.contains(&o);
+        has(Outcome::Worse) && (has(Outcome::Better) || has(Outcome::Equal) || has(Outcome::Incomplete)) || has(Outcome::Better) && has(Outcome::Equal)
     }
 }
 
@@ -475,9 +477,14 @@ pub struct FewVotesRule {
     pub max_share: f32,
 }
 
+impl FewVotesRule {
+    /// The calibrated rule (`docs/reports/2026-12-22-tsdf-stage1.md`).
+    pub const FROZEN: FewVotesRule = FewVotesRule { min_votes: scancraft_tsdf::FEW_VOTES, max_share: scancraft_tsdf::MAX_FEW_VOTES_SHARE };
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RuleCheck {
-    /// Failing few-frame cases that at least one seed lets through.
+    /// Few-frame cases that fail at some level and that at least one seed lets through.
     pub let_through: Vec<(u32, Level)>,
     /// Case 23 where at least one seed is refused.
     pub refused_dense: Vec<(u32, Level)>,
@@ -495,11 +502,12 @@ impl RuleCheck {
 /// The dense one-sided case the rule must accept.
 const MUST_ACCEPT: u32 = 23;
 
-/// Few-frame cases in which a bound fails. One that is still open after the first seeds counts by its
+/// Few-frame cases in which a bound fails at some level. The tool does not know the pose error of a
+/// pass, so a case that fails at one level has to be refused at all. A bound that is still open after the first seeds counts by its
 /// mean: the calibration has no more seeds, and refusing is the safe side.
-pub fn few_votes_failures(arm: &ArmVerdict) -> BTreeSet<(u32, Level)> {
+pub fn few_votes_failures(arm: &ArmVerdict) -> BTreeSet<u32> {
     let fails = |c: &&Check| c.state.fails() || c.state == State::AddSeeds && c.seeds >= FIRST_SEEDS && c.excess > 0.0;
-    arm.few_votes.checks.iter().filter(fails).map(|c| (c.case, c.level)).collect()
+    arm.few_votes.checks.iter().filter(fails).map(|c| c.case).collect()
 }
 
 /// Whether `rule` refuses the few-frame cases in which `arm` fails and accepts case 23.
@@ -510,7 +518,7 @@ pub fn check_rule(rule: FewVotesRule, cases: &[CaseResult], arm: &ArmVerdict) ->
         let key = (c.case, c.level);
         let shares = c.shares(rule.min_votes);
         let refused = shares.iter().filter(|s| **s > rule.max_share).count();
-        if failing.contains(&key) {
+        if failing.contains(&c.case) {
             if refused < shares.len() {
                 out.let_through.push(key);
             }
@@ -521,15 +529,16 @@ pub fn check_rule(rule: FewVotesRule, cases: &[CaseResult], arm: &ArmVerdict) ->
     out
 }
 
-/// The rule that keeps the failing few-frame cases farthest from all dense ones (as a ratio of the
-/// shares), with the share halfway between them, and that ratio. `None` if no number of votes
+/// The rule that keeps the failing few-frame cases farthest from the others with good poses (as a
+/// ratio of the shares; misplaced frames leave single votes all over, and accepting every such pass
+/// would allow most of the surface to have too few), with the share halfway between them, and that ratio. `None` if no number of votes
 /// separates them. For the calibration seeds 1-8 only.
 pub fn calibrate(cases: &[CaseResult], arm: &ArmVerdict) -> Option<(FewVotesRule, f32)> {
     let failing = few_votes_failures(arm);
     let mut best: Option<(FewVotesRule, f32)> = None;
     for min_votes in 2..=64u16 {
         let shares = |refuse: bool| {
-            let of = |c: &&CaseResult| if refuse { failing.contains(&(c.case, c.level)) } else { matches!(c.group, Group::Dense | Group::BadPoses) };
+            let of = |c: &&CaseResult| !matches!(c.group, Group::Reported | Group::BadPoses) && failing.contains(&c.case) == refuse;
             cases.iter().filter(of).flat_map(|c| c.shares(min_votes)).collect::<Vec<f32>>()
         };
         let (bad, good) = (shares(true), shares(false));
@@ -883,6 +892,10 @@ mod tests {
         let g = &v.arm("tsdf").unwrap().dense;
         assert_eq!((g.outcome, g.by_reference["surfel_cell04"], g.by_reference["surfel_plain"]), (Outcome::Better, Outcome::Worse, Outcome::Better));
         assert!(g.depends_on_reference());
+        // An arm that only needs more seeds is no contradiction.
+        let mut g = g.clone();
+        g.by_reference.values_mut().filter(|o| **o == Outcome::Worse).for_each(|o| *o = Outcome::AddSeeds);
+        assert!(!g.depends_on_reference());
         assert!(report(&c, &v).contains("| Better, **not resolved: depends on the surfel arm** |"));
     }
 
@@ -973,6 +986,8 @@ mod tests {
         };
         let c = [
             votes(case(5, Level::N, Group::FewVotes, 8, good(90.0), |_| good(90.0)), 40),
+            // Few frames, but nothing wrong with the surface: better not refused.
+            votes(case(6, Level::R, Group::FewVotes, 8, good(90.0), |_| good(90.0)), 3),
             votes(case(5, Level::R, Group::FewVotes, 8, good(90.0), |_| good(50.0)), 36),
             votes(case(23, Level::R, Group::Dense, 8, good(90.0), |_| good(90.0)), 4),
             votes(case(3, Level::R, Group::Dense, 8, good(90.0), |_| good(90.0)), 2),
@@ -982,13 +997,14 @@ mod tests {
         let (rule, ratio) = calibrate(&c, arm).unwrap();
         assert!((6..=40).contains(&rule.min_votes) && (rule.max_share - 0.12).abs() < 1e-6 && (ratio - 9.0).abs() < 1e-4, "{rule:?} {ratio}");
         let r = check_rule(rule, &c, arm);
-        assert!(r.passes());
-        assert_eq!(r.refused_good, [(5, Level::N)]);
+        // Case 5 fails at level R only, but the tool cannot tell the levels apart.
+        assert_eq!((r.passes(), r.refused_good), (true, vec![]));
+        assert_eq!(check_rule(FewVotesRule { max_share: 0.025, ..rule }, &c, arm).refused_good, [(6, Level::R)]);
         assert_eq!(check_rule(FewVotesRule { max_share: 0.38, ..rule }, &c, arm).let_through, [(5, Level::R)]);
         assert_eq!(check_rule(FewVotesRule { max_share: 0.03, ..rule }, &c, arm).refused_dense, [(23, Level::R)]);
         // Nothing separates them if a dense case has as many weak spots.
         let mut d = c.to_vec();
-        d[3] = votes(d[3].clone(), 50);
+        d[4] = votes(d[4].clone(), 50);
         assert_eq!(calibrate(&d, verdict(&d).arm("tsdf").unwrap()), None);
     }
 

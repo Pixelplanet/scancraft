@@ -9,7 +9,8 @@
 //!   --gate             also add seeds (the next numbers) while a bound is open, up to 24 per case
 //!   --report           run nothing, only judge the results in <dir> of these seeds (with --gate:
 //!                      and of those it would add)
-//!   --rule 12,0.2      check this few-votes rule: votes, allowed share of the surface
+//!   --rule 12,0.2      check this few-votes rule (votes, allowed share of the surface) in place of the
+//!                      calibrated one
 //!   --calibrate        find the few-votes rule from the results in <dir> of seeds 1-8
 //!   --any-code         also run or judge with uncommitted code, or results of different code
 //!   --meshes           also write every arm's mesh to <dir>/meshes
@@ -223,10 +224,9 @@ fn run() -> Result<(), String> {
             let found = calibrate(&results, arm).map_or("nothing separates the failing few-frame cases from the dense ones".into(), |(r, ratio)| format!("{r:?}, the shares are {ratio:.1} times apart"));
             text += &format!("\nFew-votes rule for {}: {found}\n", arm.arm);
         }
-        if let Some(rule) = a.rule {
-            let c = check_rule(rule, &results, arm);
-            text += &format!("\n{rule:?} for {}: {} {c:?}\n", arm.arm, if c.passes() { "passes" } else { "FAILS" });
-        }
+        let rule = a.rule.unwrap_or(FewVotesRule::FROZEN);
+        let c = check_rule(rule, &results, arm);
+        text += &format!("\n{rule:?} for {}: {} {c:?}\n", arm.arm, if c.passes() { "passes" } else { "FAILS" });
     }
     std::fs::write(a.out.join("report.md"), &text).map_err(|e| e.to_string())?;
     std::fs::write(a.out.join("verdict.json"), serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;

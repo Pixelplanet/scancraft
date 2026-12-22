@@ -9,10 +9,14 @@ use scancraft_mesh::{BlockMesher, Extracted};
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
-/// A surface voxel with fewer votes counts as seen by too few frames. Provisional: Stage 1 of the
-/// evaluation calibrates it together with the share a pass may have
-/// ([`TsdfReport::check_votes`]).
+/// A surface voxel with fewer votes counts as seen by too few frames ([`TsdfReport::check_votes`]).
+/// Calibrated together with [`MAX_FEW_VOTES_SHARE`] on synthetic scans and frozen: thin fins from 40
+/// frames all round, the one case that failed for lack of frames, have 0.56-0.66 of their surface
+/// below 12 votes, parts with enough well-placed frames at most 0.14
+/// (`docs/reports/2026-12-22-tsdf-stage1.md`).
 pub const FEW_VOTES: u16 = 12;
+/// Largest share of the surface below [`FEW_VOTES`] a pass may have.
+pub const MAX_FEW_VOTES_SHARE: f32 = 0.3;
 /// Values that agree within this many voxels are averaged.
 const AGREE_VOXELS: f32 = 0.5;
 /// Shifts the range of half a voxel to either side of the surface in which a voxel counts as a
@@ -64,7 +68,8 @@ impl TsdfReport {
         few as f32 / total as f32
     }
 
-    /// Refuses a pass with more than `max_share` of its surface seen by too few frames.
+    /// Refuses a pass with more than `max_share` of its surface seen by too few frames. The
+    /// calibrated limit is [`MAX_FEW_VOTES_SHARE`].
     pub fn check_votes(&self, max_share: f32) -> Result<(), TsdfError> {
         let share = self.share_below(FEW_VOTES);
         if share > max_share {
