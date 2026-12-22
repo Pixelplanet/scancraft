@@ -1,0 +1,93 @@
+//! The cleaning rules on clouds as rough as ScanCraft's own scans: a true sheet stays whole and
+//! where it is, clean clouds are treated exactly as before, and what the rules are for (strays,
+//! thin walls) still works.
+
+use super::prep::{layer_gap, sheet_noise};
+use super::*;
+
+/// Normally distributed numbers.
+pub(crate) struct Gauss(pub u64);
+
+impl Gauss {
+    pub(crate) fn uniform(&mut self) -> f32 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((self.0 >> 40) as f32 + 0.5) / (1u64 << 24) as f32
+    }
+
+    pub(crate) fn next(&mut self) -> f32 {
+        (-2.0 * self.uniform().ln()).sqrt() * (std::f32::consts::TAU * self.uniform()).cos()
+    }
+}
+
+/// `f` (a height over x, y) sampled every `pitch` over w x w mm with noise `sigma` along z;
+/// `facing` = +1 or -1.
+pub(crate) fn sheet(f: impl Fn(f32, f32) -> f32, w: f32, pitch: f32, sigma: f32, facing: f32, rng: &mut Gauss) -> Vec<(Vec3, Vec3)> {
+    let n = (w / pitch) as i32;
+    let mut out = Vec::new();
+    for i in 0..n {
+        for j in 0..n {
+            let (x, y) = ((i as f32 + 0.6 * rng.uniform()) * pitch, (j as f32 + 0.6 * rng.uniform()) * pitch);
+            // Normals a few degrees off, more so in a rougher scan.
+            let tilt = (0.3 * sigma).min(0.1);
+            let normal = Vec3::new(tilt * rng.next(), tilt * rng.next(), 1.0).normalize() * facing;
+            out.push((Vec3::new(x, y, f(x, y) + sigma * rng.next()), normal));
+        }
+    }
+    out
+}
+
+fn noise_of(points: &[(Vec3, Vec3)]) -> f32 {
+    let (p, n): (Vec<Vec3>, Vec<Vec3>) = points.iter().copied().unzip();
+    sheet_noise(&p, &n)
+}
+
+#[test]
+fn sheet_noise_is_the_noise_not_the_curvature_a_rough_spot_or_the_other_side() {
+    for sigma in [0.025, 0.1, 0.25] {
+        let mut rng = Gauss(11);
+        let flat = noise_of(&sheet(|_, _| 0.0, 30.0, 0.5, sigma, 1.0, &mut rng));
+        assert!((flat / sigma - 1.0).abs() < 0.12, "flat, {sigma}: {flat}");
+        // A cylinder of R 15 and a thin plate's two faces.
+        let bent = noise_of(&sheet(|x, _| (225.0 - (x - 10.0).powi(2)).sqrt(), 20.0, 0.5, sigma, 1.0, &mut rng));
+        assert!(bent < 1.2 * sigma + 0.01, "cylinder, {sigma}: {bent}");
+        let mut plate = sheet(|_, _| 0.0, 30.0, 0.5, sigma, 1.0, &mut rng);
+        plate.extend(sheet(|_, _| -1.0, 30.0, 0.5, sigma, -1.0, &mut rng));
+        let plate = noise_of(&plate);
+        assert!((plate / sigma - 1.0).abs() < 0.12, "plate, {sigma}: {plate}");
+    }
+    // A tenth of a clean cloud being rough does not count.
+    let mut rng = Gauss(5);
+    let mut spot = sheet(|_, _| 0.0, 30.0, 0.5, 0.025, 1.0, &mut rng);
+    for (p, _) in spot.iter_mut().filter(|(p, _)| p.x < 9.0 && p.y < 9.0) {
+        p.z += 0.3 * rng.next();
+    }
+    let s = noise_of(&spot);
+    assert!(s < 0.03, "one rough spot makes the cloud rough: {s}");
+    // Nor does a sparser layer of strays behind nearly all of it.
+    let mut layered = sheet(|_, _| 0.0, 30.0, 0.5, 0.025, 1.0, &mut rng);
+    layered.extend(sheet(|_, _| -1.0, 30.0, 0.9, 0.025, 1.0, &mut rng));
+    let s = noise_of(&layered);
+    assert!(s < 0.05, "the gap to a stray layer counts as noise: {s}");
+    // Nor is a rough scan smooth because stickers were filled with a computed lattice.
+    let mut filled = sheet(|_, _| 0.0, 30.0, 0.6, 0.25, 1.0, &mut rng);
+    filled.retain(|(p, _)| p.x > 12.0);
+    let lattice: Vec<_> = sheet(|_, _| 0.0, 30.0, 0.3, 0.0, 1.0, &mut rng).into_iter().filter(|(p, _)| p.x < 12.0).collect();
+    assert!(lattice.len() > filled.len());
+    filled.extend(lattice);
+    let s = noise_of(&filled);
+    assert!((s / 0.25 - 1.0).abs() < 0.2, "the fill of stickers hides the noise: {s}");
+    // Too sparse to tell: no noise, so every length keeps its fixed value.
+    assert_eq!(noise_of(&sheet(|_, _| 0.0, 60.0, 1.5, 0.25, 1.0, &mut rng)), 0.0);
+}
+
+#[test]
+fn a_clean_cloud_keeps_the_fixed_lengths_exactly() {
+    let mut rng = Gauss(3);
+    let s = noise_of(&sheet(|_, _| 0.0, 40.0, 0.4, 0.025, 1.0, &mut rng));
+    assert!(s > 0.02);
+    // Strays 0.4 mm behind, walls 0.8 mm, the layer filter's 0.4 and 0.6 spacings at 0.45 mm.
+    for fixed in [0.4, 0.8, 0.4 * 0.45, 0.6 * 0.45] {
+        assert_eq!(layer_gap(fixed, s), fixed);
+    }
+    assert!(layer_gap(0.4, 0.25) > 1.0);
+}

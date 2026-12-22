@@ -778,3 +778,62 @@ fn stacked_layers_marks_stray_sheets_and_not_relief() {
     assert!(relief < 0.03, "relief marked as stacked layers: {relief}");
     assert!(both > 0.9, "a sheet 0.8 mm behind another is not marked: {both}");
 }
+
+/// The layer filter on both faces of a 2 mm plate as rough as a Full-field scan: they stay whole
+/// and in place; a clean cloud keeps the fixed distances and loses a sparse layer behind the
+/// surface as before.
+#[test]
+fn the_layer_filter_keeps_a_rough_plate_and_drops_a_stray_layer() {
+    use crate::solid::tests_noise::{sheet, Gauss};
+    let filter = |points: &[(Vec3, Vec3)], follow: bool| -> (Vec<bool>, PointGrid) {
+        let pts: Vec<(Vec3, Vec3, f32)> = points.iter().map(|&(p, n)| (p, n, 1.0)).collect();
+        let spacing = point_spacing(&PointGrid::new(pts.clone(), 2.0));
+        let h = 3.0 * spacing;
+        let grid = PointGrid::new(pts, h);
+        let noise = if follow { crate::solid::prep::sheet_noise(&grid.p, &grid.n) } else { 0.0 };
+        (dense_layers(&grid, 1.5 * spacing, 1.25 * h, spacing, noise), grid)
+    };
+    let mut rng = Gauss(41);
+    // The back is seen by fewer rays than the top.
+    let mut plate = sheet(|_, _| 0.0, 40.0, 0.5, 0.25, 1.0, &mut rng);
+    plate.extend(sheet(|_, _| -2.0, 40.0, 0.57, 0.25, -1.0, &mut rng));
+    let left = |follow: bool| {
+        let (keep, grid) = filter(&plate, follow);
+        let back: Vec<f32> = (0..keep.len()).filter(|&i| keep[i] && grid.n[i].z < 0.0).map(|i| grid.p[i].z + 2.0).collect();
+        (back.len(), back.iter().sum::<f32>() / back.len() as f32)
+    };
+    let all: Vec<f32> = plate.iter().filter(|e| e.1.z < 0.0).map(|e| e.0.z + 2.0).collect();
+    let mean = all.iter().sum::<f32>() / all.len() as f32;
+    let (was, now) = (left(false), left(true));
+    eprintln!("back of the plate: {} points, fixed distances keep {was:?}, now {now:?} (all: mean {mean:+.4})", all.len());
+    assert!(was.0 * 10 < all.len() * 8, "the fixed distances do not show the fault: {was:?} of {}", all.len());
+    assert!(now.0 * 100 > all.len() * 99, "{} of {} points of the back dropped", all.len() - now.0, all.len());
+    assert!((now.1 - mean).abs() < 0.01, "the back moves by {} mm", now.1 - mean);
+
+    // The fill of a removed sticker, five times as dense as the scan, is on the top face.
+    let evenly = |rng: &mut Gauss| {
+        let mut p = sheet(|_, _| 0.0, 40.0, 0.62, 0.25, 1.0, rng);
+        p.retain(|e| Vec2::new(e.0.x - 20.0, e.0.y - 20.0).length() > 4.0);
+        p.extend(sheet(|_, _| 0.0, 40.0, 0.3, 0.0, 1.0, rng).into_iter().filter(|e| Vec2::new(e.0.x - 20.0, e.0.y - 20.0).length() <= 4.0));
+        p.extend(sheet(|_, _| -2.0, 40.0, 0.62, 0.25, -1.0, rng));
+        p
+    };
+    let filled = evenly(&mut rng);
+    let (keep, grid) = filter(&filled, true);
+    let under = |i: &usize| grid.n[*i].z < 0.0 && Vec2::new(grid.p[*i].x - 20.0, grid.p[*i].y - 20.0).length() < 3.5;
+    let (all, left) = ((0..keep.len()).filter(under).count(), (0..keep.len()).filter(under).filter(|&i| keep[i]).count());
+    eprintln!("under the sticker fill: {left} of {all} points of the back left");
+    assert!(all > 60 && left * 100 >= all * 95, "{left} of {all} points under a sticker's fill left");
+
+    for sigma in [0.025, 0.1] {
+        let mut cloud = sheet(|_, _| 0.0, 40.0, 0.5, sigma, 1.0, &mut rng);
+        let strays: Vec<_> = sheet(|_, _| -1.0, 40.0, 0.9, sigma, 1.0, &mut rng).into_iter().filter(|(p, _)| p.x > 5.0 && p.x < 35.0 && p.y > 5.0 && p.y < 35.0).collect();
+        cloud.extend(&strays);
+        let (keep, grid) = filter(&cloud, true);
+        let stay = (0..keep.len()).filter(|&i| keep[i] && grid.p[i].z < -0.6).count();
+        assert!(stay * 20 < strays.len(), "noise {sigma}: {stay} of {} strays stay", strays.len());
+        if sigma < 0.05 {
+            assert_eq!(keep, filter(&cloud, false).0, "a clean cloud is treated differently");
+        }
+    }
+}

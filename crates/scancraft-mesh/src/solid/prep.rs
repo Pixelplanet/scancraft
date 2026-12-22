@@ -57,6 +57,118 @@ pub mod trace {
     }
 }
 
+/// How rough one cloud is: the median, over up to [`NOISE_SAMPLES`] of the points, of the standard
+/// deviation of the points facing the same way within [`NOISE_RADIUS_MM`] (across their mean
+/// normal) about the plane fitted to them. Curvature hardly counts at that radius (0.01 mm at
+/// R 15), and the median leaves edges, relief and strays out. 0 where the cloud is too sparse to
+/// tell (fewer than [`NOISE_MIN_POINTS`] points per patch), so a length that follows the noise then
+/// keeps its fixed value. Where a second layer lies behind the sheet, the sheet alone is measured.
+///
+/// One number for the whole cloud (or scan), never a local one: a rough spot in a clean cloud must
+/// not relax the tests that are there to find it.
+pub(crate) fn sheet_noise(pos: &[Vec3], normals: &[Vec3]) -> f32 {
+    if pos.len() < 100 {
+        return 0.0;
+    }
+    let grid = PointGrid::new(pos, NOISE_RADIUS_MM);
+    let step = pos.len().div_ceil(NOISE_SAMPLES);
+    let reach = NOISE_RADIUS_MM.hypot(NOISE_HEIGHT_MM);
+    let mut rms: Vec<f32> = (0..pos.len())
+        .into_par_iter()
+        .step_by(step)
+        .filter_map(|i| {
+            let mut near: Vec<(Vec3, Vec3)> = Vec::new();
+            grid.for_each_within(pos, pos[i], reach, |j, _| {
+                let j = j as usize;
+                if normals[j].dot(normals[i]) > 0.5 {
+                    near.push((pos[j] - pos[i], normals[j]));
+                }
+            });
+            // The patch's own direction, not the point's: single normals are noisy too.
+            let n = near.iter().map(|e| e.1).sum::<Vec3>().normalize_or_zero();
+            if n == Vec3::ZERO {
+                return None;
+            }
+            let (u, v) = n.any_orthonormal_pair();
+            let mut rows: Vec<(f64, f64, f64)> = near
+                .iter()
+                .map(|(d, _)| (d.dot(u) as f64, d.dot(v) as f64, d.dot(n) as f64))
+                .filter(|(a, b, z)| a * a + b * b <= (NOISE_RADIUS_MM * NOISE_RADIUS_MM) as f64 && z.abs() <= NOISE_HEIGHT_MM as f64)
+                .collect();
+            // A patch with a second layer behind the sheet (strays, a pass laid down beside
+            // another) is not as rough as the gap between them: where the middle half of the
+            // points lies much closer together than the standard deviation says, only the points
+            // near that half are looked at.
+            for _ in 0..3 {
+                let (std, mut off) = plane_scatter(&rows)?;
+                let mid = median_of(&mut off.clone());
+                off.iter_mut().for_each(|o| *o = (*o - mid).abs());
+                let half = 1.4826 * median_of(&mut off.clone());
+                if half >= 0.6 * std {
+                    return Some(std);
+                }
+                let mut k = 0;
+                rows.retain(|_| {
+                    k += 1;
+                    off[k - 1] <= 3.0 * half
+                });
+            }
+            plane_scatter(&rows).map(|s| s.0)
+        })
+        .filter(|s| *s >= NOISE_COMPUTED_MM)
+        .collect();
+    if rms.len() < 50 {
+        return 0.0;
+    }
+    median_of(&mut rms)
+}
+
+/// The standard deviation of the points (u, v, z) about their least-squares plane z = a + b u + c v
+/// and every point's offset from it; `None` with fewer than [`NOISE_MIN_POINTS`] points.
+fn plane_scatter(rows: &[(f64, f64, f64)]) -> Option<(f32, Vec<f32>)> {
+    if rows.len() < NOISE_MIN_POINTS {
+        return None;
+    }
+    let k = rows.len() as f64;
+    let mean = rows.iter().fold((0.0, 0.0, 0.0), |m, r| (m.0 + r.0 / k, m.1 + r.1 / k, m.2 + r.2 / k));
+    let (mut uu, mut uv, mut vv, mut uz, mut vz) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for r in rows {
+        let (a, b, z) = (r.0 - mean.0, r.1 - mean.1, r.2 - mean.2);
+        uu += a * a;
+        uv += a * b;
+        vv += b * b;
+        uz += a * z;
+        vz += b * z;
+    }
+    let det = uu * vv - uv * uv;
+    if det < 1e-9 {
+        return None;
+    }
+    let (sb, sc) = ((uz * vv - vz * uv) / det, (vz * uu - uz * uv) / det);
+    let off: Vec<f32> = rows.iter().map(|r| ((r.2 - mean.2) - sb * (r.0 - mean.0) - sc * (r.1 - mean.1)) as f32).collect();
+    let std = (off.iter().map(|o| (o * o) as f64).sum::<f64>() / (k - 3.0)).sqrt() as f32;
+    Some((std, off))
+}
+
+/// Points looked at by [`sheet_noise`], the radius and half height of a patch (mm) and the points
+/// it needs.
+const NOISE_SAMPLES: usize = 20_000;
+const NOISE_RADIUS_MM: f32 = 1.0;
+const NOISE_HEIGHT_MM: f32 = 1.5;
+const NOISE_MIN_POINTS: usize = 6;
+/// No scan is this smooth: such a patch was computed (the fill of a removed sticker, a dense
+/// lattice that is a third of a small part's points) and says nothing about the scan.
+const NOISE_COMPUTED_MM: f32 = 0.005;
+
+/// Two points of one sheet stand this many times its noise apart at most (three standard
+/// deviations of a difference, 3 x sqrt 2): a length that tells layers apart is never shorter.
+pub(crate) const LAYER_GAP_NOISE: f32 = 4.2;
+
+/// `fixed` (mm), or [`LAYER_GAP_NOISE`] times the cloud's `noise` where that is longer.
+pub(crate) fn layer_gap(fixed: f32, noise: f32) -> f32 {
+    fixed.max(LAYER_GAP_NOISE * noise)
+}
+
 /// Drops points with fewer than `min_neighbours` other points within `radius`.
 pub fn drop_isolated(pts: &mut Vec<WorkPoint>, radius: f32, min_neighbours: usize) -> usize {
     let pos: Vec<Vec3> = pts.iter().map(|p| p.p).collect();

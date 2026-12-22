@@ -48,6 +48,11 @@ fn area(m: &Mesh, t: &Triangle) -> f64 {
 /// The true mesh (0.35 mm cells) of `t`, and the numbers of a mesh made from it, with the whole
 /// true surface scanned at the mesh's vertices. Also `missing_share`.
 fn judge(t: &Truth, change: impl Fn(&Mesh) -> Mesh) -> (Mesh, Outer, f64) {
+    judge_data(t, 0.0, change)
+}
+
+/// [`judge`] with merged points `off` mm outside the true surface.
+fn judge_data(t: &Truth, off: f32, change: impl Fn(&Mesh) -> Mesh) -> (Mesh, Outer, f64) {
     let (reference, _) = reference_mesh(&|p| t.part.sdf(p), t.bounds, 0.35);
     // Its triangles face outwards.
     let m = &reference;
@@ -64,7 +69,8 @@ fn judge(t: &Truth, change: impl Fn(&Mesh) -> Mesh) -> (Mesh, Outer, f64) {
         .collect();
     let points = vec![scanned.iter().map(|p| p.0).collect::<Vec<_>>()];
     let samples = truth_samples(t, &reference, 0.5, &points);
-    let cx = outer_samples(t, &samples, &scanned, &scanned, 1.0);
+    let merged: Vec<(Vec3, Vec3)> = scanned.iter().map(|&(p, n)| (p + n * off, n)).collect();
+    let cx = outer_samples(t, &samples, &scanned, &merged, 1.0);
     let mesh = change(&reference);
     let index = MeshIndex::new(&mesh, 1.0);
     let o = outer(t, &mesh, &index, &Coverage::new(&points, 0.75), &cx);
@@ -139,6 +145,33 @@ fn a_second_sheet_inside_is_an_inner_layer() {
     assert_eq!(judge(&t, sheet(0.15)).1.inner_layer_share, 0.0);
 }
 
+/// A sheet over nothing counts as invented (near the data only where there is data), and the data's
+/// own error is that of the merged points, whatever the mesh.
+#[test]
+fn a_sheet_over_nothing_is_invented_and_the_data_has_an_error_of_its_own() {
+    let t = truth(block(15.0, 15.0, 3.0), DVec3::new(15.0, 15.0, 3.0));
+    let sheet = |up: f32| {
+        move |m: &Mesh| {
+            let mut out = m.clone();
+            let n = out.vertices.len() as u32;
+            out.vertices.extend(m.vertices.iter().map(|v| {
+                let mut v = *v;
+                v.position[2] += up;
+                v
+            }));
+            let top = m.triangles.iter().filter(|t| centre(m, t).z > 2.9 && centre(m, t).truncate().abs().max_element() < 5.0);
+            out.triangles.extend(top.map(|t| Triangle { indices: t.indices.map(|i| i + n) }));
+            out
+        }
+    };
+    let (_, o, _) = judge_data(&t, 0.1, sheet(3.0));
+    assert!((o.invented_area_mm2 / 100.0 - 1.0).abs() < 0.1 && o.invented_near_data_mm2 == 0.0, "{o:?}");
+    assert!((o.data_abs_p50_mm.unwrap() - 0.1).abs() < 0.02 && o.outer_abs_p50_mm < 0.005, "{o:?}");
+    // Half a millimetre off is an error of the surface, not surface over nothing.
+    let (_, o, _) = judge(&t, sheet(0.5));
+    assert_eq!(o.invented_area_mm2, 0.0, "{o:?}");
+}
+
 #[test]
 fn the_other_face_of_a_thin_plate_does_not_hide_a_lost_one() {
     let t = truth(block(15.0, 15.0, 0.45), DVec3::new(15.0, 15.0, 0.45));
@@ -169,19 +202,25 @@ fn an_open_rim_over_a_rib_is_no_hole() {
 /// A 30 x 30 x 5 mm plate with a 3.4 mm screw hole and a listed sticker, scanned from above and
 /// from below.
 fn small_part(name: &str, passes: Vec<PassSpec>) -> Scene {
+    small_plate(name, 5.0, passes)
+}
+
+/// [`small_part`] of another thickness (its top is at z = 0).
+fn small_plate(name: &str, thickness: f64, passes: Vec<PassSpec>) -> Scene {
     let part = Shape::subtract(
-        Shape::Box { center: [0.0, 0.0, -2.5], half: [15.0, 15.0, 2.5], round: 0.0 },
+        Shape::Box { center: [0.0, 0.0, -0.5 * thickness], half: [15.0, 15.0, 0.5 * thickness], round: 0.0 },
         vec![Shape::Cylinder { a: [8.0, 8.0, -9.0], b: [8.0, 8.0, 9.0], radius: 1.7 }],
     );
     let sticker = Sticker::standard("S1", hit_down(&part, -6.0, -5.0), DVec3::Z);
+    let bottom = -thickness;
     let hole = Feature {
         id: "hole".into(),
         kind: "through_hole".into(),
         expect: "open".into(),
         params: json!({"center": [8.0, 8.0], "diameter_mm": 3.4}),
-        probes: vec![crate::scene::Probe::clear(DVec3::new(8.0, 8.0, -2.5), 1.0, "open at mid-depth")],
+        probes: vec![crate::scene::Probe::clear(DVec3::new(8.0, 8.0, 0.5 * bottom), 1.0, "open at mid-depth")],
     };
-    scene(name, part, [[-15.0, -15.0, -5.0], [15.0, 15.0, 0.0]], vec![sticker], passes, vec![hole])
+    scene(name, part, [[-15.0, -15.0, bottom], [15.0, 15.0, 0.0]], vec![sticker], passes, vec![hole])
 }
 
 fn from_above(capture: CaptureSpec) -> PassSpec {
@@ -189,8 +228,12 @@ fn from_above(capture: CaptureSpec) -> PassSpec {
 }
 
 fn from_below(capture: CaptureSpec) -> PassSpec {
+    from_below_plate(5.0, capture)
+}
+
+fn from_below_plate(thickness: f64, capture: CaptureSpec) -> PassSpec {
     let mut views = above(DVec3::ZERO);
-    let turn = |p: &mut [f64; 3]| (p[1], p[2]) = (-p[1], -p[2] - 5.0);
+    let turn = |p: &mut [f64; 3]| (p[1], p[2]) = (-p[1], -p[2] - thickness);
     for v in &mut views {
         turn(&mut v.eye);
         turn(&mut v.target);
@@ -232,6 +275,17 @@ fn a_small_laser_part_keeps_its_surface() {
 fn a_small_full_field_part_keeps_its_surface() {
     let c = CaptureSpec::full_field_standard();
     check(&end_to_end(&small_part("small_ff", vec![from_above(c.clone()), from_below(c)])), 0.10);
+}
+
+/// A plate as thin as eight times the noise of the scan: neither face, nor the back of the plate
+/// under the sticker, may go as a second layer of the other or of itself.
+#[test]
+fn a_thin_full_field_plate_keeps_both_faces() {
+    let c = CaptureSpec::full_field_standard();
+    let res = end_to_end(&small_plate("thin_ff", 2.0, vec![from_above(c.clone()), from_below_plate(2.0, c)]));
+    check(&res, 0.10);
+    let rec = &res.eval("reconstruct").unwrap().outer;
+    assert!(rec.outer_no_mesh_share <= 0.01 && rec.open_hole_area_mm2 < 5.0, "{rec:?}");
 }
 
 /// Laser over the half x < 0, Full-field over all of it, both from above.

@@ -43,6 +43,8 @@ mod tests;
 pub(crate) mod tests_openings;
 #[cfg(test)]
 mod tests_offsets;
+#[cfg(test)]
+pub(crate) mod tests_noise;
 
 pub use holes::{free_radius_mm, keep_open_site, HoleConfig, KeepOpenSite};
 pub use markers::{DetectConfig, FairOutcome, Marker, MarkerConfig, MarkerOutcome, MarkerSource};
