@@ -86,7 +86,7 @@ fn doubt_tip(d: crate::project::PlacementDoubt, own_wall: bool) -> String {
     } else if d.weak_wall && !own_wall {
         "This pass hangs on a pass that was placed as the other side of a thin wall on weak evidence: where it is rests on that placement, a guess however well this pass itself fits."
     } else if d.weak_wall {
-        "The pass was placed as the other side of a thin wall it shares no surface with, but on weak evidence: few of the wall thicknesses tried found this placement, or little of the passes lies on either side of the wall, or the fit is not Good."
+        "The pass was placed as the other side of a thin wall it shares no surface with, but on weak evidence: few of the wall thicknesses tried found this placement, or little of the passes lies on either side of the wall, or the scans fit another thickness than the one you gave, or the fit is not Good."
     } else {
         "The part looks the same from more than one side (a plate, a box, a repeated pattern): another placement fits almost as well, so this one is a guess."
     };
@@ -1105,9 +1105,14 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
         }
         Tool::Export(_) => export_form(app, ui),
         Tool::PointPairs(id) => pairs_form(app, ui, id),
-        Tool::Flip(_) => flip_form(app, ui),
-        Tool::MoveTurn(_) => move_turn_form(app, ui),
-        Tool::TwoSides(_) => two_sides_form(app, ui),
+        // While the fit runs the card shows what it was started with and cannot be changed.
+        Tool::Flip(_) | Tool::MoveTurn(_) | Tool::TwoSides(_) => {
+            ui.add_enabled_ui(app.busy.is_none(), |ui| match tool {
+                Tool::Flip(_) => flip_form(app, ui),
+                Tool::MoveTurn(_) => move_turn_form(app, ui),
+                _ => two_sides_form(app, ui),
+            });
+        }
         Tool::Datums => crate::ui_orient::datums_form(app, ui),
         Tool::Scale(id) => crate::ui_orient::scale_form(app, ui, id),
         Tool::IsolateObject => isolate_form(app, ui),
@@ -2040,7 +2045,8 @@ pub(crate) fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 
 /// The checkbox Flip and Move / Turn share.
 fn fit_checkbox(ui: &mut egui::Ui, fit: &mut bool) {
-    kit::checkbox(ui, "Fit from here", fit).on_hover_text("On: Apply fits the surfaces from where the pass is now, and keeps your placement when the fit leaves it. Off: the pass goes exactly where it is shown, and is never shown as Good.");
+    kit::checkbox(ui, "Fit from here", fit).on_hover_text("On: Apply fits the surfaces from where the pass is now, and keeps your placement when the fit leaves it. Off: the pass goes exactly where it is shown, and is never shown as Good. \
+         A part that looks the same from several sides, or repeats, can also fit a quarter turn or one feature off: check the result in the view.");
 }
 
 /// Which pass a hand tool moves, and where it started from.
@@ -2054,14 +2060,18 @@ fn hand_head(ui: &mut egui::Ui, name: &str, from: crate::app::HandStart) {
     }
 }
 
+/// The job that measures the pass when a card opens has failed (the status line says why).
+const NOT_MEASURED: &str = "The pass could not be measured. Cancel, then open the tool again.";
+
 /// Flip: half a turn about one of the pass's own axes.
 fn flip_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
+    let measuring = app.busy.is_some();
     let Some(name) = app.hand.as_ref().map(|h| app.pass_name(h.pass)) else { return };
     let Some(h) = app.hand.as_mut() else { return };
     let t = Tokens::get();
     hand_head(ui, &name, h.from);
     let Some(axes) = h.axes else {
-        kit::note(ui, "Working out the pass's axes…");
+        kit::note(ui, if measuring { "Working out the pass's axes…" } else { NOT_MEASURED });
         return;
     };
     ui.add_space(t.space_4);
@@ -2075,18 +2085,19 @@ fn flip_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     ui.add_space(t.space_4);
     fit_checkbox(ui, &mut h.fit);
     ui.add_space(t.space_4);
-    kit::note(ui, "The pass is shown turned over: pick the axis that looks right, then Apply.");
+    kit::note(ui, "The pass is shown turned over: pick the axis that looks right, then Apply. If things from the table are still in the pass, clean it first.");
 }
 
 /// Move / Turn: along and about the project axes, by numbers or arrow keys.
 fn move_turn_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
+    let measuring = app.busy.is_some();
     let Some(name) = app.hand.as_ref().map(|h| app.pass_name(h.pass)) else { return };
     let axes = crate::app::place_ops::arrow_axes(&app.camera.view_matrix());
     let Some(h) = app.hand.as_mut() else { return };
     let t = Tokens::get();
     hand_head(ui, &name, h.from);
     if h.axes.is_none() {
-        kit::note(ui, "Measuring the pass…");
+        kit::note(ui, if measuring { "Measuring the pass…" } else { NOT_MEASURED });
         return;
     }
     const NAMES: [&str; 3] = ["X", "Y", "Z"];
@@ -2209,7 +2220,11 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     alignment::placement_how(symmetry, None)
                 ));
             } else if let Some(h) = hand {
-                let how = if h == crate::app::HandResult::Fitted { "Fitted from where you put it" } else { "Where you put it" };
+                let how = match h {
+                    _ if preview.shown > 0 => "Another place that fits",
+                    crate::app::HandResult::Fitted { .. } => "Fitted from where you put it",
+                    _ => "Where you put it",
+                };
                 kit::row(ui, "Placed", |ui| kit::value_text(ui, how, false));
             } else {
                 kit::row(ui, "Runs", |ui| kit::value_text(ui, &format!("{} of {} agree", c.agreeing, c.runs), true));
@@ -2220,6 +2235,9 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             if let Some(w) = c.through_wall {
                 ui.scope(|ui| kit::status_line(ui, &through_wall_line(&w), t.text)).response.on_hover_text(through_wall_tip(&w));
             }
+            if let Some(crate::app::HandResult::Wall { misfit: Some(m), .. }) = hand.filter(|_| preview.shown == 0) {
+                kit::status_line(ui, &format!("A guess: {}", m.text()), t.warning);
+            }
             if let Some(a) = c.ambiguity {
                 // The headline says what is wrong; the tooltip what to do about it.
                 let rival_rms = if a.rival.quality.rmse_mm.is_finite() { format!(", RMS {:.2} mm", a.rival.quality.rmse_mm) } else { String::new() };
@@ -2229,10 +2247,10 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                      Markers or a table cue (a pass scanned on the same table) decide it; Point Pairs places the pass by hand.",
                     a.agreement.rotation_deg, a.agreement.offset_mm
                 );
-                ui.scope(|ui| kit::status_line(ui, &format!("Ambiguous · another placement fits almost as well ({:.0} %)", a.ratio * 100.0), t.warning)).response.on_hover_text(tip);
+                ui.scope(|ui| kit::status_line(ui, &format!("Ambiguous · another placement {}", crate::project::rival_words(Some(a.ratio))), t.warning)).response.on_hover_text(tip);
             }
             if hand.is_some() && verdict != scancraft_align::Verdict::Good {
-                if let Some(d) = crate::app::project_ops::preview_doubt(preview).filter(|d| d.by_hand || d.weak_wall) {
+                if let Some(d) = crate::app::project_ops::preview_doubt(preview).filter(|d| d.by_hand || d.weak_wall || (c.ambiguity.is_none() && preview.shown == 0)) {
                     ui.scope(|ui| kit::status_line(ui, &d.headline_for(true), t.warning)).response.on_hover_text(doubt_tip(d, true));
                 }
             }
@@ -2244,9 +2262,10 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         if preview.placements.len() > 1 {
             let shown = &preview.placements[preview.shown.min(preview.placements.len() - 1)];
             let n = preview.placements.len();
-            let which = if preview.shown == 0 { format!("{} of {n} · best", preview.shown + 1) } else { format!("{} of {n} · {:.0} %", preview.shown + 1, shown.score_ratio * 100.0) };
-            kit::row(ui, "Placement", |ui| kit::value_text(ui, &which, false)).on_hover_text(format!("{}: {}. The percentage is its score over the best placement's; an alternative is never shown as Good.", if preview.shown == 0 { "Best placement" } else { "Alternative placement" }, alignment::placement_how(shown.symmetry, shown.check.through_wall.as_ref())));
-            step = kit::wide_button(ui, "Next Placement", Button::Normal, true).on_hover_text("Show the next placement the search found; after the last the best one is shown again. Accept takes the one shown.").clicked();
+            let first = preview.first_placement();
+            let which = if preview.shown == 0 { format!("{} of {n} · {first}", preview.shown + 1) } else { format!("{} of {n} · {}", preview.shown + 1, crate::project::share_words(shown.score_ratio)) };
+            kit::row(ui, "Placement", |ui| kit::value_text(ui, &which, false)).on_hover_text(format!("{}: {}. The percentage is its score over the first placement's; an alternative is never shown as Good.", if preview.shown > 0 { "Alternative placement" } else if first == "best" { "Best placement" } else { "The fit nearest to where you put the pass" }, alignment::placement_how(shown.symmetry, shown.check.through_wall.as_ref())));
+            step = kit::wide_button(ui, "Next Placement", Button::Normal, true).on_hover_text("Show the next placement the search found; after the last the first one is shown again. Accept takes the one shown.").clicked();
         }
         ui.add_space(t.space_4);
         match verdict {

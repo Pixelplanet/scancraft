@@ -15,7 +15,7 @@ use glam::{Quat, Vec3};
 use scancraft_align::cloud::Rng;
 use scancraft_align::synthetic::{object, pass, ring, thin_sheet_passes, SheetKind};
 use scancraft_align::{
-    align_robust, align_two_sides, compose, fit_from, half_turn, left_placement, nudge, pass_axes, probe, rigid, rotation_angle, Agreement, HandFitConfig, HandLimits, HandOutcome, LeftBecause, Oriented, PassAxes, PassCloud,
+    align_robust, align_two_sides, compose, fit_from, half_turn, left_placement, measure_placement, nudge, pass_axes, probe, rigid, rotation_angle, Agreement, HandFitConfig, HandLimits, HandOutcome, LeftBecause, Oriented, PassAxes, PassCloud, Plane,
     RobustConfig, TwoSidesConfig, Verdict, WallThickness,
 };
 use scancraft_core::Transform;
@@ -168,7 +168,7 @@ fn the_axes_of_a_square_plate_are_its_edges() {
         let q = Quat::from_xyzw(rng.normal(), rng.normal(), rng.normal(), rng.normal()).normalize();
         let pose = rigid(q, Vec3::new(40.0, -90.0, 300.0));
         let plate = in_frame(&square_plate(&mut rng), &pose);
-        let a = pass_axes(&plate.points).expect("axes");
+        let a = pass_axes(&plate).expect("axes");
         for k in [0, 1] {
             let off = angle_to_nearest(a.axes[k], &[q * Vec3::X, q * Vec3::Y]);
             assert!(off < 2.0, "axis {k} is {off:.1} deg off the edges");
@@ -179,7 +179,12 @@ fn the_axes_of_a_square_plate_are_its_edges() {
     }
 }
 
-/// Blocks that stood on the table beside the plate are not part of its box. Without `main_piece`
+/// The table z = `z`, the part above it.
+fn table(z: f32) -> Option<Plane> {
+    Some(Plane::through(Vec3::Z * z, Vec3::Z))
+}
+
+/// Blocks that stood on the table beside the plate are not part of its box. Without `without_clutter`
 /// the box takes them in and its axes turn away from the edges.
 #[test]
 fn loose_blocks_beside_a_plate_do_not_turn_its_axes() {
@@ -192,8 +197,12 @@ fn loose_blocks_beside_a_plate_do_not_turn_its_axes() {
         for _ in 0..2_000 {
             points.push((Vec3::new(x + 16.0 * rng.unit() - 8.0, y + 16.0 * rng.unit() - 8.0, 14.0), Vec3::Z));
         }
+        // Its side towards the scanner, down to the table.
+        for _ in 0..1_000 {
+            points.push((Vec3::new(x + 16.0 * rng.unit() - 8.0, y - 8.0, 14.0 * rng.unit()), -Vec3::Y));
+        }
     }
-    let a = pass_axes(&points).expect("axes");
+    let a = pass_axes(&PassCloud { points, support: table(0.0), ..Default::default() }).expect("axes");
     let off = angle_to_nearest(a.axes[0], &[Vec3::X]);
     assert!(off < 2.0 && a.size_mm[2] < 3.0, "long axis {off:.1} deg off, box {:?}", a.size_mm);
 }
@@ -214,9 +223,9 @@ fn a_folded_plate_is_put_right_by_one_flip() {
         let auto = align_robust(&bottom, &top, &RobustConfig::default()).expect("aligned").transform();
         let before = error(&auto, &truth, &bottom);
         assert!(before.0 > 170.0, "premise: Align Pass puts it half a turn wrong, {before:?}");
-        let axes = pass_axes(&bottom.points).expect("axes");
+        let axes = pass_axes(&bottom).expect("axes");
         let hand = (0..3).map(|k| half_turn(&auto, axes.axes[k], axes.centre)).min_by(|a, b| error(a, &truth, &bottom).0.total_cmp(&error(b, &truth, &bottom).0)).expect("three flips");
-        let r = fit_from(&bottom, &top, &hand, Some(&auto), &HandFitConfig::flipped()).expect("enough points");
+        let r = fit_from(&bottom, std::slice::from_ref(&top), &hand, Some(&auto), &HandFitConfig::flipped()).expect("enough points");
         let (at, end) = (error(&hand, &truth, &bottom), r.fitted.map(|c| error(&c.alignment.transform, &truth, &bottom)));
         eprintln!("seed {seed}: Align Pass {before:?}, flipped {at:?}, fitted {end:?} {:?} {:?}", r.outcome, r.fitted.map(|c| c.verdict()));
         let end = end.expect("fitted");
@@ -268,7 +277,7 @@ fn object_passes(seed: u64) -> (PassCloud, PassCloud, Transform) {
 #[test]
 fn a_rough_placement_is_fitted_back() {
     let (source, target, truth) = object_passes(3);
-    let centre = pass_axes(&source.points).expect("axes").centre;
+    let centre = pass_axes(&source).expect("axes").centre;
     let mut rng = Rng::new(17);
     for i in 0..6 {
         let dir = |rng: &mut Rng| Vec3::new(rng.normal(), rng.normal(), rng.normal()).normalize();
@@ -277,7 +286,7 @@ fn a_rough_placement_is_fitted_back() {
         let start = compose(&rigid(turn, c - turn * c + dir(&mut rng) * 10.0), &truth);
         let off = error(&start, &truth, &source);
         assert!(off.0 > 9.0 && off.1 > 5.0, "premise: a rough start, {off:?}");
-        let r = fit_from(&source, &target, &start, None, &HandFitConfig::moved()).expect("enough points");
+        let r = fit_from(&source, std::slice::from_ref(&target), &start, None, &HandFitConfig::moved()).expect("enough points");
         let end = error(&r.fitted.expect("fitted").alignment.transform, &truth, &source);
         eprintln!("start {i} {off:?} -> {end:?} {:?}", r.fitted.map(|c| c.verdict()));
         assert!(end.0 < 0.5 && end.1 < 1.0, "start {i}: {end:?}");
@@ -287,18 +296,198 @@ fn a_rough_placement_is_fitted_back() {
 #[test]
 fn a_placement_the_fit_leaves_or_that_meets_nothing_is_kept() {
     let (source, target, truth) = object_passes(5);
-    let centre = pass_axes(&source.points).expect("axes").centre;
+    let centre = pass_axes(&source).expect("axes").centre;
     // Too far off for the limits.
     let start = nudge(&truth, centre, Vec3::new(35.0, 0.0, 10.0), Vec3::new(0.0, 25.0, 25.0));
-    let r = fit_from(&source, &target, &start, None, &HandFitConfig::moved()).expect("enough points");
+    let r = fit_from(&source, std::slice::from_ref(&target), &start, None, &HandFitConfig::moved()).expect("enough points");
     eprintln!("far start: {:?}, hand {:?}", r.outcome, r.hand.verdict());
     assert_ne!(r.outcome, HandOutcome::Fitted);
     assert!(r.fitted.is_none() && r.hand.alignment.transform == start, "the hand placement is kept");
     // Half a metre away from the other pass there is nothing to hold it.
     let start = nudge(&truth, centre, Vec3::new(500.0, 0.0, 0.0), Vec3::ZERO);
-    let r = fit_from(&source, &target, &start, None, &HandFitConfig::moved()).expect("enough points");
+    let r = fit_from(&source, std::slice::from_ref(&target), &start, None, &HandFitConfig::moved()).expect("enough points");
     assert!(r.fitted.is_none() && r.hand.alignment.transform == start, "{:?}", r.outcome);
     assert_ne!(r.hand.verdict(), Verdict::Good);
+}
+
+/// `n` points with some relief over x, y, at height `z`; `up` is 1 for a face seen from above, -1 from
+/// below. `phase` makes different surfaces.
+fn relief(rng: &mut Rng, n: usize, x: (f32, f32), y: (f32, f32), z: f32, up: f32, phase: f32) -> Vec<Oriented> {
+    let h = |x: f32, y: f32| 2.5 * (0.21 * x + phase).sin() * (0.17 * y + 0.4).cos() + 1.5 * (0.1 * x + 0.23 * y + phase).sin();
+    (0..n)
+        .map(|_| {
+            let (px, py) = (x.0 + (x.1 - x.0) * rng.unit(), y.0 + (y.1 - y.0) * rng.unit());
+            let (dx, dy) = ((h(px + 0.05, py) - h(px - 0.05, py)) / 0.1, (h(px, py + 0.05) - h(px, py - 0.05)) / 0.1);
+            (Vec3::new(px, py, z + h(px, py) + 0.03 * rng.normal()), Vec3::new(-dx, -dy, 1.0).normalize() * up)
+        })
+        .collect()
+}
+
+/// A smooth plate in the air that slides freely, and the boss that stops it from sliding, which the
+/// scan shows without a connection to the plate (20 mm of nothing between them) and outside its
+/// box: it hangs in the air as well, so it is part of the part, however loose it is. A block of the
+/// same size on the table, which moved between the passes, is not.
+#[test]
+fn a_loose_piece_of_the_part_holds_it_and_a_block_on_the_table_does_not() {
+    let scan = |seed: u64, block: f32| {
+        let mut rng = Rng::new(seed);
+        let mut p: Vec<Oriented> = (0..30_000).map(|_| (Vec3::new(100.0 * rng.unit(), 70.0 * rng.unit(), 40.0 + 0.03 * rng.normal()), Vec3::Z)).collect();
+        p.extend(relief(&mut rng, 6_000, (120.0, 150.0), (20.0, 50.0), 60.0, 1.0, 0.3));
+        p.extend(relief(&mut rng, 6_000, (120.0, 150.0), (-60.0 + block, -30.0 + block), 4.0, 1.0, 1.9));
+        PassCloud { points: p, support: table(0.0), ..Default::default() }
+    };
+    let (source, target) = (scan(5, 12.0), scan(6, 0.0));
+    let truth = Transform::default();
+    let start = nudge(&truth, Vec3::new(50.0, 35.0, 40.0), Vec3::new(3.0, -2.5, 1.0), Vec3::new(1.0, 0.0, 2.0));
+    let r = fit_from(&source, std::slice::from_ref(&target), &start, None, &HandFitConfig::moved()).expect("enough points");
+    let c = r.fitted.expect("fitted");
+    let end = error(&c.alignment.transform, &truth, &source);
+    eprintln!("{end:?} {:?}, left out {:.3}", c.verdict(), r.left_out);
+    assert!(end.0 < 0.2 && end.1 < 0.3, "{end:?}");
+    assert!((r.left_out - 6.0 / 42.0).abs() < 0.03, "the block and only it is left out: {}", r.left_out);
+}
+
+/// Two placed passes that do not touch: the top of a part and a smaller patch of its underside. The
+/// moving pass sees that patch, so it is held by it, however small it is beside the other one.
+#[test]
+fn a_small_placed_pass_that_touches_no_other_still_holds_the_pass() {
+    let mut rng = Rng::new(9);
+    let top = PassCloud { points: relief(&mut rng, 40_000, (0.0, 120.0), (0.0, 90.0), 0.0, 1.0, 0.0), support: table(-60.0), ..Default::default() };
+    // Turned over, it stood on a table above it.
+    let under = PassCloud { points: relief(&mut rng, 14_000, (0.0, 60.0), (0.0, 60.0), -30.0, -1.0, 1.7), support: Some(Plane::through(Vec3::Z * 30.0, -Vec3::Z)), ..Default::default() };
+    let source = PassCloud { points: relief(&mut rng, 14_000, (0.0, 60.0), (0.0, 60.0), -30.0, -1.0, 1.7), ..Default::default() };
+    let (targets, truth) = ([top, under], Transform::default());
+    for (mm, deg) in [(0.0, 0.0), (3.0, 3.0), (6.0, 5.0)] {
+        let start = nudge(&truth, Vec3::new(30.0, 30.0, -30.0), Vec3::new(mm, 0.5 * mm, 0.0), Vec3::new(deg, 0.0, deg));
+        let r = fit_from(&source, &targets, &start, None, &HandFitConfig::moved()).expect("enough points");
+        let c = r.fitted.unwrap_or_else(|| panic!("{mm} mm, {deg} deg off: {:?}", r.outcome));
+        let end = error(&c.alignment.transform, &truth, &source);
+        assert!(end.0 < 0.1 && end.1 < 0.1 && c.verdict() == Verdict::Good, "{mm} mm, {deg} deg off: {end:?} {:?}", c.verdict());
+    }
+    let c = measure_placement(&source, &targets, &truth, &HandFitConfig::moved()).expect("enough points");
+    assert!(c.verdict() == Verdict::Good && c.alignment.quality.contact() > 0.9, "{:?}, contact {:.2}", c.verdict(), c.alignment.quality.contact());
+}
+
+/// Two passes of a plate full of small holes that overlap over a third of it. One row of holes
+/// further along more of the plate overlaps, so the coarse fit jumps there even from the right
+/// place, and the holes' walls make the right place Poor.
+fn holed_plate(seed: u64, x: (f32, f32)) -> PassCloud {
+    let mut rng = Rng::new(seed);
+    let hole = |x: f32, y: f32| ((x / 3.0).round() * 3.0, (y / 3.0).round() * 3.0);
+    let mut p: Vec<Oriented> = Vec::new();
+    for _ in 0..((x.1 - x.0) * 60.0 / 0.12) as usize {
+        let (px, py) = (x.0 + (x.1 - x.0) * rng.unit(), 60.0 * rng.unit() - 30.0);
+        let (hx, hy) = hole(px, py);
+        if (px - hx).hypot(py - hy) > 0.75 {
+            p.push((Vec3::new(px, py, 0.03 * rng.normal()), Vec3::Z));
+        }
+    }
+    for i in (x.0 / 3.0).ceil() as i32..=(x.1 / 3.0).floor() as i32 {
+        for j in -9..=9 {
+            for _ in 0..24 {
+                let (n, z) = (Quat::from_rotation_z(rng.unit() * std::f32::consts::TAU) * -Vec3::X, -1.5 * rng.unit());
+                p.push((Vec3::new(3.0 * i as f32, 3.0 * j as f32, z) - n * 0.75, n));
+            }
+        }
+    }
+    // Three stickers, all in the overlap: the only thing that tells one row from the next.
+    for (p, _) in p.iter_mut().filter(|(_, n)| n.z > 0.5) {
+        if [(-6.0, -18.0), (4.0, 3.0), (-2.0, 20.0)].iter().any(|&(sx, sy)| (p.x - sx).hypot(p.y - sy) < 3.0) {
+            p.z += 0.4;
+        }
+    }
+    PassCloud { points: p, ..Default::default() }
+}
+
+#[test]
+fn a_right_placement_on_repeating_holes_is_not_swapped_for_a_worse_one() {
+    let (target, source) = (holed_plate(21, (-40.0, 14.0)), holed_plate(22, (-14.0, 40.0)));
+    let truth = Transform::default();
+    for (mm, deg) in [(Vec3::ZERO, 0.0), (Vec3::new(2.0, -1.0, 0.5), 1.0), (Vec3::new(-5.0, 4.0, 0.0), 4.0)] {
+        let start = nudge(&truth, Vec3::new(13.0, 0.0, 0.0), mm, Vec3::new(0.0, 0.0, deg));
+        let r = fit_from(&source, std::slice::from_ref(&target), &start, None, &HandFitConfig::moved()).expect("enough points");
+        let end = r.fitted.map(|c| error(&c.alignment.transform, &truth, &source));
+        eprintln!("{mm} {deg}: {:?} {end:?} {:?}, hand {:.4}", r.outcome, r.fitted.map(|c| (c.score(), c.verdict())), r.hand.score());
+        for c in &r.tried {
+            eprintln!("    {:?} score {:.4} {:?}", error(&c.alignment.transform, &truth, &source), c.score(), c.verdict());
+        }
+        assert!(end.is_some_and(|e| e.0 < 0.5 && e.1 < 1.0), "{mm} {deg}: {end:?}");
+    }
+}
+
+/// A block whose top is nearly square, flipped the right way up but a quarter turn off: the fit there
+/// looks Good, so the quarter turn has to be named, and it is the right placement.
+#[test]
+fn a_block_a_quarter_turn_off_is_ambiguous() {
+    // Top and sides, seen from above; the bosses on top are the only thing that is not square.
+    let scan = |seed: u64| {
+        let mut rng = Rng::new(seed);
+        let mut p: Vec<Oriented> = Vec::new();
+        for _ in 0..30_000 {
+            let (x, y) = (60.0 * rng.unit() - 30.0, 59.4 * rng.unit() - 29.7);
+            let proud = [(-20.0f32, 12.0f32), (15.0, 18.0)].iter().any(|&(a, b)| (x - a).hypot(y - b) < 4.0);
+            p.push((Vec3::new(x, y, if proud { 0.5 } else { 0.0 } + 0.03 * rng.normal()), Vec3::Z));
+        }
+        for _ in 0..6_000 {
+            let (t, z) = (rng.unit() - 0.5, -30.0 * rng.unit());
+            for (n, half, along) in [(Vec3::X, 30.0, Vec3::Y * 59.4), (-Vec3::X, 30.0, Vec3::Y * 59.4), (Vec3::Y, 29.7, Vec3::X * 60.0), (-Vec3::Y, 29.7, Vec3::X * 60.0)] {
+                p.push((n * half + along * t + Vec3::Z * z, n));
+            }
+        }
+        PassCloud { points: p, ..Default::default() }
+    };
+    let (source, target, truth) = (scan(3), scan(4), Transform::default());
+    let hand = rigid(Quat::from_rotation_z(88f32.to_radians()), Vec3::new(1.0, -1.0, 0.5));
+    let before = half_turn(&hand, Vec3::X, Vec3::new(0.0, 0.0, -15.0));
+    let r = fit_from(&source, std::slice::from_ref(&target), &hand, Some(&before), &HandFitConfig::flipped()).expect("enough points");
+    let c = r.fitted.expect("fitted");
+    let end = error(&c.alignment.transform, &truth, &source);
+    assert!(end.0 > 80.0 && c.verdict() == Verdict::Good, "premise: a quarter turn off and it looks Good, {end:?} {:?}", c.verdict());
+    let a = r.ambiguity.expect("the quarter turn is a rival");
+    let rival = error(&a.rival.alignment.transform, &truth, &source);
+    eprintln!("fit {end:?}, rival {rival:?} at {:.2}", a.ratio);
+    assert!(rival.0 < 0.5 && rival.1 < 0.5, "the rival is the right placement: {rival:?}");
+    // From the right quarter turn, clearly better than the wrong ones, there is nothing in doubt.
+    let hand = rigid(Quat::from_rotation_z(4f32.to_radians()), Vec3::new(1.0, -1.0, 0.5));
+    let before = half_turn(&hand, Vec3::X, Vec3::new(0.0, 0.0, -15.0));
+    let r = fit_from(&source, std::slice::from_ref(&target), &hand, Some(&before), &HandFitConfig::flipped()).expect("enough points");
+    let end = error(&r.fitted.expect("fitted").alignment.transform, &truth, &source);
+    assert!(end.0 < 0.5 && end.1 < 0.5 && r.ambiguity.is_none(), "{end:?}, {:?}", r.ambiguity.map(|a| a.ratio));
+}
+
+/// What the extra starts of a flip are for: the search had also turned the plate in its own plane,
+/// and the middle of its box is a few mm off in height.
+#[test]
+fn a_flip_also_undoes_a_turn_in_the_plane_of_a_plate() {
+    let top = PassCloud { points: face_pass(51, &TOP_STICKERS, 6.0), ..Default::default() };
+    let bottom = PassCloud { points: face_pass(52, &BOTTOM_STICKERS, 6.0), ..Default::default() };
+    let truth = rigid(Quat::from_rotation_x(std::f32::consts::PI), Vec3::new(0.0, 0.0, -THICKNESS));
+    for deg in [32f32, -43.0] {
+        let hand = nudge(&truth, Vec3::ZERO, Vec3::new(3.0, -4.0, 6.0), Vec3::new(0.0, 0.0, deg));
+        let axes = pass_axes(&bottom).expect("axes");
+        let before = half_turn(&hand, axes.axes[0], axes.centre);
+        let r = fit_from(&bottom, std::slice::from_ref(&top), &hand, Some(&before), &HandFitConfig::flipped()).expect("enough points");
+        let end = r.fitted.map(|c| error(&c.alignment.transform, &truth, &bottom));
+        eprintln!("{deg}: {:?} {end:?} {:?} {:?}", r.outcome, r.fitted.map(|c| c.verdict()), r.ambiguity.map(|a| a.ratio));
+        assert!(end.is_some_and(|e| e.0 < 1.0 && e.1 < 1.5), "{deg} deg: {end:?}");
+    }
+}
+
+/// Two passes on the two faces of a thin sheet share no surface: only the fit that pairs the faces
+/// (`refine_shell`) holds them.
+#[test]
+fn a_thin_part_is_held_by_its_two_faces() {
+    let (top, bottom, pose) = thin_sheet_passes(SheetKind::Dome, 3.0, 0.06, 4.0, 12);
+    let truth = pose.inverse();
+    let centre = pass_axes(&bottom).expect("axes").centre;
+    let start = nudge(&truth, centre, Vec3::new(1.5, -1.0, 1.0), Vec3::new(1.0, -1.0, 1.0));
+    let off = error(&start, &truth, &bottom);
+    let r = fit_from(&bottom, std::slice::from_ref(&top), &start, None, &HandFitConfig::moved()).expect("enough points");
+    let c = r.fitted.expect("fitted");
+    let end = error(&c.alignment.transform, &truth, &bottom);
+    eprintln!("{off:?} -> {end:?} {:?} wall {:?}", c.verdict(), c.alignment.quality.wall().map(|w| w.thickness_mm()));
+    assert!(end.0 < 0.5 * off.0 && end.1 < 1.0, "{off:?} -> {end:?}");
+    assert!(c.alignment.quality.wall().is_some_and(|w| (w.thickness_mm() - 3.0).abs() < 0.5));
 }
 
 // ------------------------------------------------------------------ the two sides of a wall
@@ -435,4 +624,38 @@ fn the_real_shell_is_placed_as_two_sides() {
     assert!(h.0 .0 < 2.0 && h.0 .1 < 4.0, "{:?} from the verified transform", h.0);
     assert!((2.5..=3.5).contains(&r.wall().thickness_mm), "wall {:.2} mm", r.wall().thickness_mm);
     assert!(h.0 .0 <= a.0 .0 + 0.05 && h.0 .1 <= a.0 .1 + 0.1, "farther off than Align Pass: {:?} against {:?}", h.0, a.0);
+}
+
+/// Move / Turn of S2 onto S3 (both see the inside), from 12 random starts of up to 10 degrees and
+/// 10 mm, judged by the stickers both scans show. A fifth of S2 (its rim and bosses) hangs loose
+/// beside its largest piece; without it the fit slides.
+#[test]
+#[ignore = "needs the Revo scans (SCANCRAFT_ALIGN_DATA)"]
+fn the_real_shell_is_fitted_back_from_a_rough_placement() {
+    let Some(files) = files() else {
+        eprintln!("SCANCRAFT_ALIGN_DATA is not set; skipping");
+        return;
+    };
+    let scan = |key: &str| merge_ply::load_scan(&files[key], key, false).expect("load scan").pass;
+    let (s2, s3) = (scan("S2"), scan("S3"));
+    let s3_to_s1 = rigid(Quat::from_array(S3_TO_S1.0), Vec3::from(S3_TO_S1.1));
+    let near = compose(&s3_to_s1.inverse(), &merge_ply::matrix_from_rows(S2_TO_S1).expect("truth"));
+    let truth = marker_fit(&markers(&files["S2"]), &markers(&files["S3"]), &near);
+    let centre = truth.transform_point3(pass_axes(&s2).expect("axes").centre);
+    let mut rng = Rng::new(77);
+    let (mut good, mut sum) = (0, 0.0);
+    for i in 0..12 {
+        let dir = |rng: &mut Rng| Vec3::new(rng.normal(), rng.normal(), rng.normal()).normalize();
+        let (deg, mm) = (10.0 * rng.unit(), 10.0 * rng.unit());
+        let turn = Quat::from_axis_angle(dir(&mut rng), deg.to_radians());
+        let start = compose(&rigid(turn, centre - turn * centre + dir(&mut rng) * mm), &truth);
+        let clock = std::time::Instant::now();
+        let r = fit_from(&s2, std::slice::from_ref(&s3), &start, None, &HandFitConfig::moved()).expect("enough points");
+        let end = r.fitted.map_or((f32::INFINITY, f32::INFINITY), |c| error(&c.alignment.transform, &truth, &s2));
+        eprintln!("start {i} ({deg:.1} deg {mm:.1} mm): {end:?} {:?}, ambiguity {:?}, left out {:.3} ({:.1} s)", r.fitted.map(|c| c.verdict()), r.ambiguity.map(|a| a.ratio), r.left_out, clock.elapsed().as_secs_f32());
+        good += usize::from(end.0 <= 0.5 && end.1 <= 1.0);
+        sum += end.1;
+    }
+    eprintln!("{good} of 12 within 0.5 deg / 1 mm of the markers, mean {:.2} mm", sum / 12.0);
+    assert!(good >= 11, "{good} of 12");
 }

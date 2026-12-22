@@ -21,9 +21,10 @@ use scancraft_core::Transform;
 use scancraft_slam::point_to_plane::{align, PlaneTarget};
 
 use crate::cloud::{downsample, downsample_to, Index};
-use crate::global::{auto_voxel, refine_fine, shared_grid, Ambiguity, Candidate, GlobalConfig};
-use crate::quality::{dominant_direction, evaluate_sampled, fine_match_both, FineMatch, QualityConfig, WALL_MAX_MM, WALL_MIN_MM};
+use crate::global::{auto_voxel, refine_fine, rival_ratio, shared_grid, Ambiguity, Candidate, GlobalConfig};
+use crate::quality::{dominant_direction, evaluate_sampled, fine_match, fine_match_both, FineMatch, QualityConfig, WALL_MAX_MM, WALL_MIN_MM};
 use crate::refine::{refine_shell, ShellConfig};
+use crate::symmetry::{alternates, Symmetry};
 use crate::thin_wall::{self, ThinWallConfig, ThroughWall};
 use crate::{compose, rigid, Agreement, AlignError, Alignment, Oriented, PassCloud, Verdict};
 
@@ -53,13 +54,18 @@ impl PassAxes {
 /// on it through a few points of the table's edge.)
 const PIECE_CELL_SPACINGS: f32 = 2.2;
 const PIECE_CELL_MM: f32 = 1.0;
+/// The spacing is the distance to the nearest neighbour that this share of the points keeps: a
+/// scan is denser in some places than in others, and the median breaks up the sparser ones.
+const PIECE_SPACING_SHARE: f32 = 0.95;
 /// A piece with at least this share of the largest one's cells counts as part of the object
 /// wherever it lies (a part can be scanned in two halves).
 const PIECE_SHARE: f32 = 0.5;
 /// A small piece may stick out of the box this far, mm.
 const PIECE_MARGIN_MM: f32 = 3.0;
+/// A piece that comes this near to the pass's table (or below it) stands on it, mm.
+const PIECE_ON_TABLE_MM: f32 = 3.0;
 
-/// The median distance from a point to its nearest neighbour, mm.
+/// The distance from a point to its nearest neighbour, mm ([`PIECE_SPACING_SHARE`]).
 fn spacing(points: &[Oriented]) -> f32 {
     let finite: Vec<Vec3> = points.iter().map(|p| p.0).filter(|p| p.is_finite()).collect();
     if finite.len() < 10 {
@@ -69,16 +75,23 @@ fn spacing(points: &[Oriented]) -> f32 {
     let index = Index::new(finite);
     let mut d: Vec<f32> = sample.iter().filter_map(|p| index.nearest_n(*p, 2).last().map(|n| n.0.sqrt())).collect();
     d.sort_by(f32::total_cmp);
-    d.get(d.len() / 2).copied().unwrap_or(0.0)
+    d.get((d.len() as f32 * PIECE_SPACING_SHARE) as usize).copied().unwrap_or(0.0)
 }
 
-/// The part of a pass without the loose pieces beside it. The object isolation can leave a fifth
-/// of a pass as clutter from the table (marker blocks, a stray tool); it moved with neither
-/// the part nor its box, so it bends the box and pulls a fit with little overlap away from the part.
+/// A pass without the things that stood on the table beside the part, and the share of its points
+/// that leaves out. The object isolation can leave a fifth of a pass as such clutter (marker blocks,
+/// a stray tool); it moved with neither the part nor its box, so it bends the box and pulls a fit
+/// with little overlap away from the part.
 ///
-/// Kept are the largest connected piece, every piece at least half as large, and the small ones
-/// that lie within the box of those. A pass that is one piece comes back unchanged.
-fn main_piece(points: &[Oriented]) -> Vec<Oriented> {
+/// Left out is a loose piece only when it **stands on the pass's table**. A piece that hangs in the
+/// air belongs to the part, however loose it looks: the rim and the bosses of a shell seen from
+/// inside are a fifth of a real scan and what stops it from sliding. Kept in any case are the
+/// largest connected piece, every piece at least half as large, and the small ones that lie within
+/// the box of those. A pass whose table is not known comes back unchanged.
+fn without_clutter(pass: &PassCloud) -> (PassCloud, f32) {
+    let whole = || (pass.clone(), 0.0);
+    let Some(table) = pass.support else { return whole() };
+    let points = &pass.points;
     use std::collections::HashMap;
     let cell_mm = (PIECE_CELL_SPACINGS * spacing(points)).max(PIECE_CELL_MM);
     let cell = |p: Vec3| (p / cell_mm).floor().as_ivec3();
@@ -109,7 +122,7 @@ fn main_piece(points: &[Oriented]) -> Vec<Oriented> {
     let largest = sizes.iter().copied().max().unwrap_or(0);
     let mut keep: Vec<bool> = sizes.iter().map(|s| *s as f32 >= PIECE_SHARE * largest as f32).collect();
     if keep.iter().all(|k| *k) {
-        return points.to_vec();
+        return whole();
     }
     let of = |p: &Oriented| piece.get(&cell(p.0)).copied().unwrap_or(usize::MAX);
     let taken = |keep: &[bool]| -> Vec<Oriented> { points.iter().filter(|p| keep.get(of(p)).copied().unwrap_or(false)).copied().collect() };
@@ -127,7 +140,18 @@ fn main_piece(points: &[Oriented]) -> Vec<Oriented> {
             *k |= within * 10 >= all * 9 && all > 0;
         }
     }
-    taken(&keep)
+    let mut lowest = vec![f32::INFINITY; sizes.len()];
+    for p in points {
+        if let Some(l) = lowest.get_mut(of(p)) {
+            *l = l.min(table.normal.dot(p.0) + table.d);
+        }
+    }
+    for (k, lowest) in keep.iter_mut().zip(lowest) {
+        *k |= lowest > PIECE_ON_TABLE_MM;
+    }
+    let part = taken(&keep);
+    let left_out = 1.0 - part.len() as f32 / points.len().max(1) as f32;
+    (PassCloud { points: part, views: pass.views.clone(), support: pass.support }, left_out)
 }
 
 /// Points the box is measured on.
@@ -145,9 +169,14 @@ const AXES_FLAT: f32 = 0.004;
 /// each principal axis is also taken as the box's normal while the box is turned about it, and the
 /// box with the smallest volume wins.
 ///
-/// Loose pieces beside the part (clutter the isolation left) do not count.
-pub fn pass_axes(points: &[Oriented]) -> Option<PassAxes> {
-    box_axes(&main_piece(points))
+/// Things that stood on the table beside the part (clutter the isolation left) do not count.
+pub fn pass_axes(pass: &PassCloud) -> Option<PassAxes> {
+    box_axes(&without_clutter(pass).0.points)
+}
+
+/// [`pass_axes`] of several placed passes as one model, in the frame they share.
+pub fn model_axes(passes: &[PassCloud]) -> Option<PassAxes> {
+    box_axes(&joined(passes).points)
 }
 
 fn box_axes(points: &[Oriented]) -> Option<PassAxes> {
@@ -296,6 +325,8 @@ pub enum LeftBecause {
     SlidBack,
     /// It is too far from where the user put the pass.
     TooFar,
+    /// It went somewhere else, and the scans match worse there than where the user put the pass.
+    Worse,
 }
 
 /// What became of a fit from a hand placement.
@@ -319,6 +350,12 @@ pub struct HandFit {
     /// How far the fit moved the pass from the hand placement.
     pub moved: Option<Agreement>,
     pub outcome: HandOutcome,
+    /// Another placement that fits almost as well as `fitted`: a quarter turn or one feature
+    /// further along. After a flip only placements with the same side up count: that much the user
+    /// has decided.
+    pub ambiguity: Option<Ambiguity>,
+    /// Share of the moving pass's points left out as things that stood on the table beside the part.
+    pub left_out: f32,
     /// Every fit that found enough surface, best first, whether or not it stayed near the hand
     /// placement (a diagnostic; [`HandFit::unlimited`]).
     pub tried: Vec<Candidate>,
@@ -457,23 +494,88 @@ fn starts(own: Option<&PassAxes>, target: &PassCloud, start: &Transform, before:
     out
 }
 
-/// Fits `source` to `target` from the hand placement `start`. `before` is where the pass was before
-/// a flip, `None` for Move / Turn.
+/// The passes a placement is fitted against, as one model, each without its clutter (which only the
+/// pass's own table tells from the part: judged on the joined model, a small placed pass that does not
+/// touch the others would go as clutter). It keeps a table only when it is a single pass.
+fn joined(targets: &[PassCloud]) -> PassCloud {
+    let mut model = PassCloud::default();
+    for t in targets {
+        let (part, _) = without_clutter(t);
+        model.points.extend(part.points);
+        model.views.extend(part.views);
+        model.support = if targets.len() == 1 { part.support } else { None };
+    }
+    model
+}
+
+/// Two results closer than this are one placement.
+const SAME_DEG: f32 = 1.5;
+const SAME_MM: f32 = 2.0;
+
+/// How far from the hand placement [`places_near`] looks, mm, and in what steps.
+const NEAR_MM: i32 = 10;
+/// How many of the places it finds are fitted.
+const NEAR_PLACES: usize = 6;
+
+/// The places within [`NEAR_MM`] of the hand placement where the detail of both passes agrees, for
+/// a pass that a fit has already turned right (`fitted`) but may have slid along a row of holes or
+/// ribs: the fitted pose with the pass's `centre` put back at `at` along the main surface, moved
+/// over a grid of 1 mm there, scored by how much of the pass lies on the other one and how
+/// little of that disagrees. The local maxima, best first.
+fn places_near(src: &[Oriented], tgt: &[Oriented], fitted: &Transform, at: Vec3, centre: Vec3) -> Vec<Transform> {
+    let Some(n) = dominant_direction(tgt) else { return Vec::new() };
+    let src: Vec<Oriented> = src.iter().step_by((src.len() / 4000).max(1)).copied().collect();
+    let index = Index::new(tgt.iter().map(|p| p.0).collect());
+    let back = at - fitted.transform_point3(centre);
+    let back = back - n * back.dot(n);
+    let (e1, e2) = n.any_orthonormal_pair();
+    let side = 2 * NEAR_MM + 1;
+    let pose = |k: i32| {
+        let (i, j) = (k % side - NEAR_MM, k / side - NEAR_MM);
+        Transform { translation: fitted.translation + back + e1 * i as f32 + e2 * j as f32, ..*fitted }
+    };
+    let scores: Vec<f32> = (0..side * side)
+        .into_par_iter()
+        .map(|k| {
+            let m = fine_match(&src, tgt, &index, &pose(k), 1.5).at(NEAR_TOLERANCE_MM);
+            if m.pairs < 100 { 0.0 } else { m.pairs as f32 / src.len() as f32 * m.factor() }
+        })
+        .collect();
+    let score = |i: i32, j: i32| if (0..side).contains(&i) && (0..side).contains(&j) { scores[(j * side + i) as usize] } else { 0.0 };
+    let mut peaks: Vec<(f32, i32)> = (0..side * side)
+        .filter(|k| {
+            let (i, j, s) = (k % side, k / side, scores[*k as usize]);
+            s > 0.0 && (-1..=1).all(|a| (-1..=1).all(|b| score(i + a, j + b) <= s))
+        })
+        .map(|k| (scores[k as usize], k))
+        .collect();
+    peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
+    peaks.into_iter().take(NEAR_PLACES).map(|(_, k)| pose(k)).collect()
+}
+
+/// Two surfaces this far apart disagree ([`places_near`]), mm.
+const NEAR_TOLERANCE_MM: f32 = 0.3;
+
+/// Fits `source` to the placed passes `targets` (all in the target frame) from the hand placement
+/// `start`. `before` is where the pass was before a flip, `None` for Move / Turn.
 ///
 /// Every start goes through the coarse ICP of [`crate::align_point_pairs`], then both through the
 /// fine ICP (surfaces facing the same way) and through [`refine_shell`], which also lets a thin
-/// part be held by its two faces. The results are ranked as `align_robust` ranks its own, and
-/// those that left the hand placement ([`left_placement`]) are dropped.
-pub fn fit_from(source: &PassCloud, target: &PassCloud, start: &Transform, before: Option<&Transform>, config: &HandFitConfig) -> Result<HandFit, AlignError> {
+/// part be held by its two faces; the hand placement also goes there directly, because on repeating
+/// holes the coarse ICP jumps along them even from the right place. The best result is then tried
+/// slid along its main surface (and after a flip in quarter turns), which finds the places one
+/// feature further along. The results are ranked as `align_robust` ranks its own. Those that left the
+/// hand placement ([`left_placement`]) are dropped, and so are those that went elsewhere and
+/// match worse there than the hand placement itself does.
+pub fn fit_from(source: &PassCloud, targets: &[PassCloud], start: &Transform, before: Option<&Transform>, config: &HandFitConfig) -> Result<HandFit, AlignError> {
+    let ((source, left_out), target) = (without_clutter(source), joined(targets));
+    let (source, target) = (&source, &target);
     if source.points.len() < 100 {
         return Err(AlignError::TooFewPoints("moving pass"));
     }
     if target.points.len() < 100 {
         return Err(AlignError::TooFewPoints("reference model"));
     }
-    // Fitted and measured without the loose pieces beside the part.
-    let part = |c: &PassCloud| PassCloud { points: main_piece(&c.points), views: c.views.clone(), support: c.support };
-    let (source, target) = (&part(source), &part(target));
     let bench = Bench::new(source, target, config.measure_mm);
     let probe = crate::probe(&bench.src, 2000);
     // The coarse ICP of `pairs.rs`, `align_point_pairs`.
@@ -485,58 +587,114 @@ pub fn fit_from(source: &PassCloud, target: &PassCloud, start: &Transform, befor
     // around the part (clutter both passes kept).
     const GATES: [&[f32]; 2] = [&[24.0, 12.0, 6.0, 3.0], &[6.0, 3.0]];
     let own = box_axes(&source.points);
-    let coarse: Vec<Transform> = starts(own.as_ref(), target, start, before)
-        .into_par_iter()
-        .flat_map(|s| GATES.into_par_iter().map(move |g| (s, g)))
-        .map(|(s, gates)| {
-            let r = align(&src, &plane, s, gates, 8);
-            if r.inliers > 0 { r.pose } else { s }
-        })
-        .collect();
-    // Starts that came to the same place are fitted once.
-    let coarse = distinct(coarse, |t| (false, *t), &probe, 0.3, 0.3);
+    let coarse = |starts: Vec<Transform>, gates: &'static [&'static [f32]]| -> Vec<Transform> {
+        starts
+            .into_par_iter()
+            .flat_map(|s| gates.into_par_iter().map(move |g| (s, g)))
+            .map(|(s, gates)| {
+                let r = align(&src, &plane, s, gates, 8);
+                if r.inliers > 0 { r.pose } else { s }
+            })
+            .collect()
+    };
     // The fine fits need the points of their own grid only (the grid's own points stay put when
     // they are sampled again), and no views: they are scored on the bench.
-    let (src, fine_mm) = downsample_to(&source.points, config.fine_mm, 60_000);
-    let src = PassCloud { points: src, ..Default::default() };
-    let tgt = PassCloud { points: downsample(&target.points, fine_mm), ..Default::default() };
+    let (fine_src, fine_mm) = downsample_to(&source.points, config.fine_mm, 60_000);
+    let fine_src = PassCloud { points: fine_src, ..Default::default() };
+    let fine_tgt = PassCloud { points: downsample(&target.points, fine_mm), ..Default::default() };
     let shell = ShellConfig { sample_mm: fine_mm, ..ShellConfig::default() };
-    let fitted: Vec<Transform> = coarse
-        .par_iter()
-        .flat_map(|&t| [false, true].into_par_iter().map(move |both_faces| (t, both_faces)))
-        .map(|(t, both_faces)| if both_faces { refine_shell(&src, &tgt, t, &shell).alignment.transform } else { refine_fine(&src, &tgt, t, fine_mm).transform })
-        .collect();
-    // The hand placement ranks with the others for the shared tolerance only.
-    let mut measured: Vec<Candidate> = fitted.par_iter().map(|t| bench.candidate(*t, fine_mm, false)).collect();
-    rank(&mut measured);
-    let measured = distinct(measured, |c| (false, c.alignment.transform), &probe, 1.5, 2.0);
-    let mut hand = bench.candidate(*start, fine_mm, false);
-    if let Some(c) = measured.first() {
-        hand = hand.at_tolerance(c.fine.tolerance_mm);
+    let fine = |poses: &[Transform]| -> Vec<Candidate> {
+        poses
+            .par_iter()
+            .flat_map(|&t| [false, true].into_par_iter().map(move |both_faces| (t, both_faces)))
+            .map(|(t, both_faces)| if both_faces { refine_shell(&fine_src, &fine_tgt, t, &shell).alignment.transform } else { refine_fine(&fine_src, &fine_tgt, t, fine_mm).transform })
+            .map(|t| bench.candidate(t, fine_mm, false))
+            .collect()
+    };
+    let enough = |c: &Candidate| { let q = &c.alignment.quality; q.contact() >= config.min_contact && q.inliers + q.wall().map_or(0, |w| w.pairs) >= 100 };
+    let settle = |mut measured: Vec<Candidate>| -> Vec<Candidate> {
+        rank(&mut measured);
+        distinct(measured, |c| (false, c.alignment.transform), &probe, SAME_DEG, SAME_MM).into_iter().filter(enough).collect()
+    };
+    let from_start = |c: &Candidate| Agreement::between(start, &c.alignment.transform, &probe);
+    let hand = bench.candidate(*start, fine_mm, false);
+    // Why a result does not count. One that scores nothing never does.
+    let left = |c: &Candidate, hand: &Candidate| -> Option<LeftBecause> {
+        left_placement(start, before, &c.alignment.transform, &probe, own.as_ref(), config.limits)
+            .or_else(|| (hand.score() >= NO_SCORE && hand.score() > c.score() && !from_start(c).within(SAME_DEG, SAME_MM)).then_some(LeftBecause::Worse))
+    };
+    // The first that counts, unless one nearer to the hand placement scores better: the ranking puts
+    // a Poor fit last whatever its score, and on a plate full of holes the right one is Poor (the
+    // walls of the holes face each other), one row of holes further along it is not.
+    let choose = |held: &[Candidate], hand: &Candidate| -> Option<Candidate> {
+        let mut counting = held.iter().filter(|c| c.score() >= NO_SCORE && left(c, hand).is_none());
+        let first = *counting.next()?;
+        let far = from_start(&first).offset_mm;
+        Some(counting.filter(|c| c.score() > first.score().max(NO_SCORE) && from_start(c).offset_mm < far).max_by(|a, b| a.score().total_cmp(&b.score())).copied().unwrap_or(first))
+    };
+    let at = |held: &[Candidate]| held.first().map_or(hand, |c| hand.at_tolerance(c.fine.tolerance_mm));
+    // Starts that came to the same place are fitted once.
+    let from = std::iter::once(*start).chain(coarse(starts(own.as_ref(), target, start, before), &GATES)).collect();
+    let mut held = settle(fine(&distinct(from, |t| (false, *t), &probe, 0.3, 0.3)));
+    // The places the best result could be mistaken for.
+    if let Some(best) = choose(&held, &at(&held)) {
+        let turned = before.is_some();
+        let mut proposals: Vec<Transform> = alternates(&bench.src, &bench.tgt, &bench.tgt_index, &best.alignment.transform, bench.quality.gate_mm)
+            .into_iter()
+            .filter(|(_, what)| match what {
+                Symmetry::Slide => true,
+                Symmetry::Spin { .. } | Symmetry::SpinSlide { .. } => turned,
+                _ => false,
+            })
+            .map(|(t, _)| t)
+            .collect();
+        proposals = coarse(proposals, &GATES[1..]);
+        if let Some(own) = own.as_ref().filter(|_| !turned) {
+            proposals.extend(places_near(&fine_src.points, &fine_tgt.points, &best.alignment.transform, start.transform_point3(own.centre), own.centre));
+        }
+        let more = distinct(proposals, |t| (false, *t), &probe, SAME_DEG, SAME_MM);
+        let more: Vec<Transform> = more.into_iter().filter(|t| held.iter().all(|c| !Agreement::between(&c.alignment.transform, t, &probe).within(SAME_DEG, SAME_MM))).collect();
+        held.extend(fine(&more));
+        held = settle(held);
     }
-    let held: Vec<Candidate> = measured.into_iter().filter(|c| { let q = &c.alignment.quality; q.contact() >= config.min_contact && q.inliers + q.wall().map_or(0, |w| w.pairs) >= 100 }).collect();
-    let left: Vec<Option<LeftBecause>> = held.iter().map(|c| left_placement(start, before, &c.alignment.transform, &probe, own.as_ref(), config.limits)).collect();
-    let fitted = held.iter().zip(&left).find(|(_, l)| l.is_none()).map(|(c, _)| *c);
-    let outcome = match (&fitted, left.first()) {
+    let hand = at(&held);
+    let why: Vec<Option<LeftBecause>> = held.iter().map(|c| left(c, &hand)).collect();
+    let fitted = choose(&held, &hand);
+    let outcome = match (&fitted, why.first()) {
         (Some(_), _) => HandOutcome::Fitted,
         (None, Some(Some(why))) => HandOutcome::LeftPlacement(*why),
         _ => HandOutcome::NothingToHold,
     };
-    let moved = fitted.map(|c| Agreement::between(start, &c.alignment.transform, &probe));
-    Ok(HandFit { hand, fitted, moved, outcome, tried: held })
+    let moved = fitted.map(|c| from_start(&c));
+    let ambiguity = fitted.and_then(|best| {
+        held.iter()
+            .zip(&why)
+            // After a flip a quarter turn further is a rival though it is too far to be the fit.
+            .filter(|(c, why)| c.verdict() != Verdict::Poor && (why.is_none() || (before.is_some() && **why == Some(LeftBecause::TooFar) && same_side_up(&best, c, own.as_ref()))))
+            .map(|(c, _)| (c, rival_ratio(&best, c), Agreement::between(&best.alignment.transform, &c.alignment.transform, &probe)))
+            .filter(|(_, ratio, a)| *ratio >= RIVAL_RATIO && !a.within(RIVAL_DEG, RIVAL_MM))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(c, ratio, agreement)| Ambiguity { rival: *c, ratio, agreement })
+    });
+    Ok(HandFit { hand, fitted, moved, outcome, ambiguity, left_out, tried: held })
 }
 
-/// How `source` fits `target` exactly at `transform`, measured as [`fit_from`] measures: for a
+/// Both placements have the same end of the pass's thinnest axis up.
+fn same_side_up(a: &Candidate, b: &Candidate, own: Option<&PassAxes>) -> bool {
+    own.is_none_or(|own| (a.alignment.transform.rotation * own.axes[2]).dot(b.alignment.transform.rotation * own.axes[2]) > 0.7)
+}
+
+/// How `source` fits `targets` exactly at `transform`, measured as [`fit_from`] measures: for a
 /// placement that is taken as it is.
-pub fn measure_placement(source: &PassCloud, target: &PassCloud, transform: &Transform, config: &HandFitConfig) -> Result<Candidate, AlignError> {
+pub fn measure_placement(source: &PassCloud, targets: &[PassCloud], transform: &Transform, config: &HandFitConfig) -> Result<Candidate, AlignError> {
+    let (source, target) = (without_clutter(source).0, joined(targets));
     if source.points.len() < 100 {
         return Err(AlignError::TooFewPoints("moving pass"));
     }
     if target.points.len() < 100 {
         return Err(AlignError::TooFewPoints("reference model"));
     }
-    let part = |c: &PassCloud| PassCloud { points: main_piece(&c.points), views: c.views.clone(), support: c.support };
-    let c = Bench::new(&part(source), &part(target), config.measure_mm).candidate(*transform, config.measure_mm, false);
+    let c = Bench::new(&source, &target, config.measure_mm).candidate(*transform, config.measure_mm, false);
     Ok(c.at_tolerance(FineMatch::shared_tolerance(std::iter::once(&c.fine))))
 }
 
@@ -558,6 +716,10 @@ const AT_END_MM: f32 = 0.05;
 /// Another placement scoring this share of the best one's makes it ambiguous
 /// ([`crate::RobustConfig::ambiguity_ratio`]).
 const RIVAL_RATIO: f32 = 0.7;
+/// Results of a hand fit closer than this are no rivals ([`crate::RobustConfig::max_rotation_deg`]
+/// and `max_offset_mm`).
+const RIVAL_DEG: f32 = 3.0;
+const RIVAL_MM: f32 = 5.0;
 
 impl WallThickness {
     /// The thicknesses the search starts from and the range the fit may take, within
@@ -706,4 +868,33 @@ pub fn align_two_sides(source: &PassCloud, target: &PassCloud, thickness: WallTh
     let (_, free_mm, _) = thin_wall::profile_thickness(source, target, best.alignment.transform, fitted_mm.clamp(WALL_MIN_MM, WALL_MAX_MM), (WALL_MIN_MM, WALL_MAX_MM));
     let at_range_end = fitted_mm <= range.0 + AT_END_MM || fitted_mm >= range.1 - AT_END_MM;
     Ok(TwoSides { best, fitted_mm, free_mm, at_range_end, ambiguity })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Quality;
+
+    /// Each of the two rules by itself: the free thickness differs, and the fit sits at the end
+    /// of the range.
+    #[test]
+    fn a_thickness_the_scans_do_not_confirm_is_told() {
+        let sides = |fitted_mm: f32, free_mm: f32, at_range_end: bool| {
+            let q = Quality { overlap: 0.0, inliers: 0, visibility_conflict: 0.0, shell: Some(crate::quality::Shell { pairs: 5000, fraction: 0.9, offset_mm: -fitted_mm, iqr_mm: 0.1, piercing: 0.0 }), ..Quality::NONE };
+            let wall = ThroughWall { thickness_mm: fitted_mm, spread_mm: 0.1, fraction: 0.9, reverse_fraction: 0.9, supporting: 3, tried: 3 };
+            let best = Candidate { alignment: Alignment { transform: Transform::default(), quality: q }, reverse: q, voxel_mm: 1.0, reversed: false, fine: FineMatch::NONE, reverse_fine: FineMatch::NONE, fine_grazing: FineMatch::NONE, reverse_fine_grazing: FineMatch::NONE, symmetry: None, outline: None, through_wall: Some(wall) };
+            TwoSides { best, fitted_mm, free_mm, at_range_end, ambiguity: None }
+        };
+        let right = sides(3.0, 3.2, false);
+        assert!(right.better_thickness().is_none() && !right.weak(), "premise: solid and Good");
+        // In the middle of a wide range, but the scans fit another thickness.
+        let free = sides(3.0, 3.8, false);
+        assert_eq!(free.better_thickness(), Some(3.8));
+        assert!(free.weak());
+        assert_eq!(sides(3.0, 2.2, false).better_thickness(), Some(2.2));
+        // Cut off by the range, though the free fit stays near it.
+        let end = sides(3.0, 3.1, true);
+        assert_eq!(end.better_thickness(), Some(3.1));
+        assert!(end.weak());
+    }
 }

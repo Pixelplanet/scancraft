@@ -97,7 +97,34 @@ pub struct PlacementDoubt {
     pub by_hand: bool,
 }
 
+/// How a rival placement compares, for "another placement …". From a hand placement the fit goes to
+/// the nearest place, so a rival can also score higher; how much says nothing then.
+pub fn rival_words(ratio: Option<f32>) -> String {
+    match ratio {
+        Some(r) if r > SAME_SCORE => "fits better".to_string(),
+        Some(r) => format!("fits almost as well ({:.0} %)", r * 100.0),
+        None => "fits almost as well".to_string(),
+    }
+}
+
+/// A placement's score over the first one's, for the "Placement" row.
+pub fn share_words(ratio: f32) -> String {
+    if ratio > SAME_SCORE { "scores higher".to_string() } else { format!("{:.0} %", ratio * 100.0) }
+}
+
+/// Shown as 100 % up to here.
+const SAME_SCORE: f32 = 1.005;
+
 impl PlacementDoubt {
+    /// " (84 % of the best)" for an alternative.
+    pub fn of_the_best(self) -> String {
+        match self.ratio {
+            Some(r) if r > SAME_SCORE => " (it scores higher)".to_string(),
+            Some(r) => format!(" ({:.0} % of the best)", r * 100.0),
+            None => String::new(),
+        }
+    }
+
     /// A few words for the alignment label.
     #[cfg(test)]
     pub fn label(self) -> &'static str {
@@ -128,9 +155,8 @@ impl PlacementDoubt {
 
     /// A headline for a pass that is (`own_wall`) or is not itself placed through a wall.
     pub fn headline_for(self, own_wall: bool) -> String {
-        let pct = |r: f32| format!(" ({:.0} %)", r * 100.0);
         if self.alternative {
-            format!("Alternative placement{} · not a confident result", self.ratio.map(|r| format!(" ({:.0} % of the best)", r * 100.0)).unwrap_or_default())
+            format!("Alternative placement{} · not a confident result", self.of_the_best())
         } else if self.weak_wall && !own_wall {
             "Hangs on a pass placed through a wall on weak evidence · not a confident result".to_string()
         } else if self.weak_wall {
@@ -138,7 +164,7 @@ impl PlacementDoubt {
         } else if self.by_hand {
             "Placed by hand · check it in the view".to_string()
         } else {
-            format!("Ambiguous · another placement fits almost as well{}", self.ratio.map(pct).unwrap_or_default())
+            format!("Ambiguous · another placement {}", rival_words(self.ratio))
         }
     }
 }
@@ -206,6 +232,8 @@ impl AlignState {
     /// measured (a rival accepted in Align All). `None` when there is nothing to judge.
     pub fn verdict(self) -> Option<scancraft_align::Verdict> {
         match self {
+            // Poor on the proposal's card, and still Poor once it is accepted.
+            AlignState::Aligned { method: AlignMethod::ByHand, quality: Some(_), check: Some(c), .. } if c.reverse.contradicted() => Some(scancraft_align::Verdict::Poor),
             AlignState::Aligned { quality: Some(q), doubt, .. } => Some(crate::alignment::placed_verdict(&q, doubt.is_some())),
             AlignState::Aligned { quality: None, doubt: Some(_), .. } => Some(scancraft_align::Verdict::Fair),
             _ => None,

@@ -13,21 +13,44 @@ use glam::Vec3;
 use scancraft_align::{Alignment, Candidate, HandFitConfig, HandOutcome, LeftBecause, PassAxes, Quality, TwoSidesConfig, Verdict, WallThickness};
 use scancraft_core::{PointCloud, Transform};
 
-use super::project_ops::{pass_input, placed, project_model};
+use super::project_ops::{pass_input, placed, preview_doubt, project_model, project_passes};
 use super::*;
+use crate::project::PlacementDoubt;
 
 /// How a proposal came from a hand tool ([`AlignPreview::hand`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum HandResult {
     /// The live preview of an open card: never accepted.
     Draft,
     /// Where the user put the pass; no fit holds it there.
     Placed,
-    /// Fitted from where the user put it.
-    Fitted,
+    /// Fitted from where the user put it. `doubt`: the pass ended where it already was, and the
+    /// doubt it had there stays, because fitting it again does not decide between its placements.
+    Fitted { doubt: Option<PlacementDoubt> },
     /// Fitted as the other side of a wall; `weak`: a guess (little evidence for the wall, or
-    /// the scans fit another thickness than the one typed).
-    Wall { weak: bool },
+    /// the scans fit another thickness than the one typed, `misfit`).
+    Wall { weak: bool, misfit: Option<ThicknessMisfit> },
+}
+
+/// How the wall Two Sides found differs from the thickness the user gave.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ThicknessMisfit {
+    /// The scans fit this thickness better, mm.
+    Better(f32),
+    /// The wall measures this, outside what the user gave, mm.
+    Outside(f32),
+    /// The wall is as thick (or thin) as the given range allows, mm.
+    AtEnd(f32),
+}
+
+impl ThicknessMisfit {
+    pub fn text(self) -> String {
+        match self {
+            ThicknessMisfit::Better(mm) => format!("the scans fit {mm:.1} mm better than the thickness you gave"),
+            ThicknessMisfit::Outside(mm) => format!("the scans give {mm:.1} mm, not the thickness you gave"),
+            ThicknessMisfit::AtEnd(mm) => format!("{mm:.1} mm is at the end of the thickness you gave"),
+        }
+    }
 }
 
 /// Where the pass stood when the card opened.
@@ -77,6 +100,10 @@ const DRAFT_POINTS: usize = 150_000;
 /// The numbers count as at rest after this long: then every point is drawn.
 const DRAFT_REST: Duration = Duration::from_millis(200);
 
+/// A pass that a fit moved less than this is where it was.
+const SAME_DEG: f32 = 1.5;
+const SAME_MM: f32 = 2.0;
+
 /// The project axis (index, sign) that moves a pass right, up and towards the viewer on screen:
 /// the axis nearest to the view's right, of the other two the one nearest to its up, and the one
 /// left. `view` is the camera's world-to-view matrix.
@@ -123,55 +150,90 @@ fn hand_check(c: &Candidate, object_only: bool, ambiguity: Option<AlignAmbiguity
     AlignCheck { reverse: c.reverse, agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, consistent: false, runs: 0, agreeing: 0, object_only, ambiguity, through_wall: c.through_wall }
 }
 
-/// The job behind Apply of Flip and Move / Turn.
-fn fit_job(name: &str, source: &scancraft_align::PassCloud, target: &scancraft_align::PassCloud, start: &Transform, before: Option<&Transform>, fit: bool) -> Result<(HandResult, Candidate, String), String> {
+/// A placement as the proposal steps through it.
+fn option(c: &Candidate, object_only: bool, ambiguity: Option<AlignAmbiguity>, score_ratio: f32) -> AlignOption {
+    AlignOption { alignment: c.alignment, check: hand_check(c, object_only, ambiguity), score_ratio, symmetry: None }
+}
+
+fn ambiguity_of(a: &scancraft_align::Ambiguity) -> AlignAmbiguity {
+    AlignAmbiguity { ratio: a.ratio, rival: a.rival.alignment, agreement: a.agreement }
+}
+
+/// With this share of the pass left out of a fit the message says so.
+const LEFT_OUT_SHARE: f32 = 0.05;
+
+/// The job behind Apply of Flip and Move / Turn: the result, its placements (best first, with a rival
+/// when there is one) and the message.
+fn fit_job(name: &str, source: &scancraft_align::PassCloud, targets: &[scancraft_align::PassCloud], start: &Transform, before: Option<&Transform>, fit: bool, object_only: bool) -> Result<(HandResult, Vec<AlignOption>, String), String> {
     let t0 = Instant::now();
     let config = if before.is_some() { HandFitConfig::flipped() } else { HandFitConfig::moved() };
     let failed = |e: scancraft_align::AlignError| format!("Could not place {name}: {e}");
     if !fit {
-        let c = scancraft_align::measure_placement(source, target, start, &config).map_err(failed)?;
-        return Ok((HandResult::Placed, c, format!("{name} is where you put it, not fitted · check it, then Accept")));
+        let c = scancraft_align::measure_placement(source, targets, start, &config).map_err(failed)?;
+        return Ok((HandResult::Placed, vec![option(&c, object_only, None, 1.0)], format!("{name} is where you put it, not fitted · check it, then Accept")));
     }
-    let r = scancraft_align::fit_from(source, target, start, before, &config).map_err(failed)?;
+    let r = scancraft_align::fit_from(source, targets, start, before, &config).map_err(failed)?;
+    let left_out = if r.left_out >= LEFT_OUT_SHARE { format!(" · {:.0} % of the pass was left out as things on the table", r.left_out * 100.0) } else { String::new() };
     if let Some(c) = r.fitted {
         let moved = r.moved.map(|m| format!(", {:.1}° and {:.1} mm from there", m.rotation_deg, m.offset_mm)).unwrap_or_default();
-        return Ok((HandResult::Fitted, c, format!("Fitted {name} from where you put it in {:.1} s{moved} · check it, then Accept", t0.elapsed().as_secs_f32())));
+        let ambiguity = r.ambiguity.as_ref().map(ambiguity_of);
+        let mut placements = vec![option(&c, object_only, ambiguity, 1.0)];
+        placements.extend(r.ambiguity.map(|a| option(&a.rival, object_only, ambiguity, a.ratio)));
+        let rival = r.ambiguity.map(|a| format!(", but another placement {}", crate::project::rival_words(Some(a.ratio)))).unwrap_or_default();
+        return Ok((HandResult::Fitted { doubt: None }, placements, format!("Fitted {name} from where you put it in {:.1} s{moved}{rival}{left_out} · check it, then Accept", t0.elapsed().as_secs_f32())));
     }
     let why = match r.outcome {
         HandOutcome::LeftPlacement(LeftBecause::SlidBack) => format!("The fit slid back to the old placement, so {name} stays where you put it"),
         HandOutcome::LeftPlacement(LeftBecause::TooFar) => format!("The fit moved too far from where you put {name}, so it stays there"),
+        HandOutcome::LeftPlacement(LeftBecause::Worse) => format!("The scans match worse where the fit went than where you put {name}, so it stays there"),
         _ => format!("No surface near there holds {name}, so it stays where you put it"),
     };
-    Ok((HandResult::Placed, r.hand, format!("{why} · check it, then Accept")))
+    Ok((HandResult::Placed, vec![option(&r.hand, object_only, None, 1.0)], format!("{why}{left_out} · check it, then Accept")))
 }
 
 /// The job behind Apply of Two Sides.
 fn two_sides_job(name: &str, source: &scancraft_align::PassCloud, target: &scancraft_align::PassCloud, wall: WallThickness, object_only: bool) -> Result<(HandResult, Vec<AlignOption>, String), String> {
     let t0 = Instant::now();
     let r = scancraft_align::align_two_sides(source, target, wall, &TwoSidesConfig::default()).map_err(|e| format!("Could not place {name} as the other side of a wall: {e}. Try another thickness, or Point Pairs."))?;
-    let ambiguity = r.ambiguity.map(|a| AlignAmbiguity { ratio: a.ratio, rival: a.rival.alignment, agreement: a.agreement });
-    let option = |c: &Candidate, score_ratio: f32| AlignOption { alignment: c.alignment, check: hand_check(c, object_only, ambiguity), score_ratio, symmetry: None };
-    let mut placements = vec![option(&r.best, 1.0)];
-    placements.extend(r.ambiguity.map(|a| option(&a.rival, a.ratio)));
+    let ambiguity = r.ambiguity.as_ref().map(ambiguity_of);
+    let mut placements = vec![option(&r.best, object_only, ambiguity, 1.0)];
+    placements.extend(r.ambiguity.map(|a| option(&a.rival, object_only, ambiguity, a.ratio)));
     let thickness = r.wall().thickness_mm;
     let mut message = format!("Placed {name} as the other side of a {thickness:.1} mm wall in {:.1} s", t0.elapsed().as_secs_f32());
-    if let Some(better) = r.better_thickness() {
+    let misfit = r.better_thickness().map(|better| {
         let (from, to) = wall.search().1;
-        message.push_str(&if (better - r.fitted_mm).abs() > 0.1 {
-            format!(", but the scans fit {better:.1} mm better")
+        if (better - r.fitted_mm).abs() > 0.1 {
+            ThicknessMisfit::Better(better)
         } else if thickness < from - 0.1 || thickness > to + 0.1 {
-            ", not the thickness you gave".to_string()
+            ThicknessMisfit::Outside(thickness)
         } else {
-            ", at the end of the thickness you gave".to_string()
-        });
-        message.push_str(": a guess");
+            ThicknessMisfit::AtEnd(thickness)
+        }
+    });
+    if let Some(m) = misfit {
+        message.push_str(&format!(", but {}: a guess", m.text()));
     } else if r.ambiguity.is_some() {
         message.push_str(", but another placement fits almost as well");
     } else if r.weak() {
         message.push_str(" on weak evidence: a guess");
     }
     message.push_str(" · check it, then Accept");
-    Ok((HandResult::Wall { weak: r.weak() }, placements, message))
+    Ok((HandResult::Wall { weak: r.weak(), misfit }, placements, message))
+}
+
+/// Move / Turn: the arrow keys follow the view, Page Up / Page Down take the axis towards the viewer
+/// (Shift: ten times the step). Not while a text or number field has the keyboard.
+pub fn arrow_keys(app: &mut ScanCraftApp, ctx: &eframe::egui::Context) {
+    use eframe::egui::Key;
+    if !matches!(app.tool, Some(Tool::MoveTurn(_))) || ctx.egui_wants_keyboard_input() {
+        return;
+    }
+    let step = arrow_step(ctx.input(|i| i.modifiers.shift));
+    for (key, which, sign) in [(Key::ArrowRight, 0, 1.0), (Key::ArrowLeft, 0, -1.0), (Key::ArrowUp, 1, 1.0), (Key::ArrowDown, 1, -1.0), (Key::PageUp, 2, 1.0), (Key::PageDown, 2, -1.0)] {
+        if ctx.input(|i| i.key_pressed(key)) {
+            app.hand_key(which, sign * step);
+        }
+    }
 }
 
 impl ScanCraftApp {
@@ -197,6 +259,9 @@ impl ScanCraftApp {
             None => self.align_preview.as_ref(),
         };
         let other = proposal.is_some_and(|p| Some(p.pass) != id);
+        if other && self.hand.is_some() {
+            return Some("Apply or cancel the open tool first");
+        }
         (other || self.poses_preview.is_some() || self.orient_preview.is_some()).then_some("Accept or reject the proposed alignment first")
     }
 
@@ -266,8 +331,8 @@ impl ScanCraftApp {
             self.spawn_job(&format!("Measuring {name}"), move || {
                 let axes = || -> Result<(PassAxes, Option<Vec3>), String> {
                     let few = || "The pass has too few points".to_string();
-                    let own = scancraft_align::pass_axes(&pass_input(&source, &mask, whole_scene)?.points).ok_or_else(few)?;
-                    let onto = if from == HandStart::Centred { Some(scancraft_align::pass_axes(&project_model(&targets, whole_scene)?.points).ok_or_else(few)?.centre) } else { None };
+                    let own = scancraft_align::pass_axes(&pass_input(&source, &mask, whole_scene)?).ok_or_else(few)?;
+                    let onto = if from == HandStart::Centred { Some(scancraft_align::model_axes(&project_passes(&targets, whole_scene)?).ok_or_else(few)?.centre) } else { None };
                     Ok((own, onto))
                 };
                 match axes() {
@@ -388,22 +453,26 @@ impl ScanCraftApp {
         self.spawn_job(&format!("Placing {name}"), move || {
             let run = || -> Result<JobResult, String> {
                 let source = pass_input(&pass_source, &mask, whole_scene)?;
-                let target = project_model(&targets, whole_scene)?;
-                Ok(if two_sides {
-                    let (hand, placements, message) = two_sides_job(&name, &source, &target, wall, !whole_scene)?;
-                    JobResult::Placed { token, hand, alignment: placements[0].alignment, check: placements[0].check, placements, message }
+                let (hand, placements, message) = if two_sides {
+                    two_sides_job(&name, &source, &project_model(&targets, whole_scene)?, wall, !whole_scene)?
                 } else {
-                    let (hand, c, message) = fit_job(&name, &source, &target, &pose, before.as_ref(), fit)?;
-                    JobResult::Placed { token, hand, alignment: c.alignment, check: hand_check(&c, !whole_scene, None), placements: Vec::new(), message }
-                })
+                    fit_job(&name, &source, &project_passes(&targets, whole_scene)?, &pose, before.as_ref(), fit, !whole_scene)?
+                };
+                Ok(JobResult::Placed { token, hand, alignment: placements[0].alignment, check: placements[0].check, placements, message })
             };
             run().unwrap_or_else(JobResult::Failed)
         });
     }
 
     /// A placement came back from its job: the card closes and it waits for Accept / Reject.
-    pub(super) fn show_hand_result(&mut self, token: u64, hand: HandResult, alignment: Alignment, check: AlignCheck, placements: Vec<AlignOption>, message: String) {
+    pub(super) fn show_hand_result(&mut self, token: u64, mut hand: HandResult, alignment: Alignment, check: AlignCheck, placements: Vec<AlignOption>, mut message: String) {
         self.sync_hand();
+        if let HandResult::Fitted { doubt } = &mut hand {
+            *doubt = self.doubt_that_stays(&alignment.transform);
+            if doubt.is_some() {
+                message = format!("{message} · it is where it was, so its warning stays");
+            }
+        }
         let Some(pass) = self.hand.as_ref().filter(|h| h.token == token).map(|h| h.pass) else {
             self.say(Tone::Normal, "The tool was closed: nothing was placed");
             return;
@@ -417,6 +486,22 @@ impl ScanCraftApp {
             let tone = if p.verdict() == Verdict::Good { Tone::Success } else { Tone::Warning };
             self.say(tone, message);
         }
+    }
+
+    /// The doubt of the placement the open card started from, when a fit that ended at `fitted` says
+    /// nothing against it: the pass is where it was, and another fit from there does not decide between
+    /// the placements of an ambiguous one (Refine All keeps the doubt for the same reason). A pass
+    /// that was only put there by hand is confirmed by the fit.
+    fn doubt_that_stays(&self, fitted: &Transform) -> Option<PlacementDoubt> {
+        let h = self.hand.as_ref()?;
+        let doubt = match h.from {
+            HandStart::Own => self.passes.iter().find(|p| p.id == h.pass)?.meta.alignment.doubt(),
+            HandStart::Proposal => h.earlier.as_deref().and_then(preview_doubt),
+            HandStart::Centred => None,
+        };
+        let a = h.axes?;
+        let corners: Vec<Vec3> = (0..8).map(|k| (0..3).fold(a.centre, |p, i| p + a.axes[i] * a.size_mm[i] * if k >> i & 1 == 0 { -0.5 } else { 0.5 })).collect();
+        doubt.filter(|d| !d.by_hand && scancraft_align::Agreement::between(&h.start, fitted, &corners).within(SAME_DEG, SAME_MM))
     }
 
     /// One press of an arrow key (or Page Up / Page Down) in Move / Turn: `key` 0 is right, 1 up,
@@ -579,7 +664,7 @@ mod tests {
         (h.move_mm, h.turn_deg) = (to.to_array(), [0.0, 0.0, -0.6f32.to_degrees() + 3.0]);
         apply(&mut app);
         let p = app.align_preview.as_ref().expect("a proposal");
-        assert_eq!(p.hand, Some(HandResult::Fitted), "{}", app.status);
+        assert_eq!(p.hand, Some(HandResult::Fitted { doubt: None }), "{}", app.status);
         assert!(close(&p.alignment.transform, &truth, 0.5), "{}", app.status);
         assert_eq!(p.verdict(), Verdict::Good);
         assert_eq!(app.tone, Tone::Success);
@@ -618,7 +703,9 @@ mod tests {
                 continue;
             };
             assert_eq!(p.verdict() == Verdict::Good, good, "typed {mm}: {}", app.status);
-            assert_eq!(p.hand, Some(HandResult::Wall { weak: !good }), "typed {mm}: {}", app.status);
+            assert!(matches!(p.hand, Some(HandResult::Wall { weak, misfit }) if weak != good && misfit.is_some() != good), "typed {mm}: {:?} {}", p.hand, app.status);
+            let card = card_text(&mut app);
+            assert_eq!(card.contains("A guess: the scans give 3.") && card.contains("not the thickness you gave"), !good, "typed {mm}, the card says: {card}");
             if !good {
                 assert!(app.status.contains("not the thickness you gave: a guess") && app.tone == Tone::Warning, "{}", app.status);
                 app.discard_preview();
@@ -698,7 +785,7 @@ mod tests {
         assert_eq!(h.from, HandStart::Centred);
         let centre = h.axes.unwrap().centre;
         let whole = |app: &ScanCraftApp, i: usize| -> Vec<scancraft_align::Oriented> { app.passes[i].surface.as_ref().unwrap().points.iter().map(|p| (Vec3::from(p.position), Vec3::Z)).collect() };
-        let onto = scancraft_align::pass_axes(&whole(&app, 0)).unwrap().centre;
+        let onto = scancraft_align::pass_axes(&scancraft_align::PassCloud { points: whole(&app, 0), ..Default::default() }).unwrap().centre;
         let pose = app.hand_pose().unwrap();
         assert!(pose.transform_point3(centre).distance(onto) < 0.5, "{:?} against {onto:?}", pose.transform_point3(centre));
         assert!(pose.rotation.dot(far.rotation).abs() > 0.9999, "not turned");
@@ -751,17 +838,20 @@ mod tests {
         let p = app.align_preview.as_mut().unwrap();
         p.placements.clear();
         p.method = AlignMethod::ByHand;
-        p.hand = Some(HandResult::Fitted);
+        p.hand = Some(HandResult::Fitted { doubt: None });
         let check = p.check.as_mut().unwrap();
         check.ambiguity = None;
         check.consistency = scancraft_align::Consistency::NotChecked;
         assert_eq!(p.verdict(), Verdict::Good, "premise: not contradicted, it is Good");
         p.check.as_mut().unwrap().reverse = Quality { overlap: 0.5, rmse_mm: 0.3, visibility_conflict: 0.9, inliers: 5000, ..Quality::NONE };
         assert!(p.check.unwrap().reverse.contradicted());
-        assert_ne!(p.verdict(), Verdict::Good);
+        assert_eq!(p.verdict(), Verdict::Poor, "on the card");
         app.accept_preview();
         let state = pass_state(&app, 2);
-        assert!(close(&own(&app), &poses[0], 1e-3) && state.doubt() == Some(BY_HAND) && state.verdict() != Some(Verdict::Good), "{state:?}");
+        assert!(close(&own(&app), &poses[0], 1e-3) && state.doubt() == Some(BY_HAND), "{state:?}");
+        assert_eq!(state.verdict(), Some(Verdict::Poor), "accepted");
+        let back = reopened(&mut app, "contradicted");
+        assert_eq!((pass_state(&back, 2).verdict(), pass_state(&back, 2).doubt()), (Some(Verdict::Poor), Some(BY_HAND)), "reopened");
     }
 
     /// Item 5: a project written before the new key.
@@ -800,7 +890,268 @@ mod tests {
         back.open_project(dir);
         finish_job(&mut back);
         assert!(close(&own(&back), &own(&app), 1e-3), "{}", back.status);
-        assert!(pass_state(&back, 2).doubt().is_none_or(|d| !d.by_hand));
+        // Still a guess, only without the reason.
+        let state = pass_state(&back, 2);
+        assert_eq!(state.doubt(), Some(PlacementDoubt { by_hand: false, ..BY_HAND }));
+        assert!(matches!(state, AlignState::Aligned { method: AlignMethod::Auto, .. }) && state.verdict() == Some(Verdict::Fair), "{state:?}");
+    }
+
+    /// Item 5: the other doubts of an older project come back as they were.
+    #[test]
+    fn the_doubts_of_an_older_project_open_unchanged() {
+        for doubt in [AMBIGUOUS, PlacementDoubt { ratio: Some(0.8), alternative: true, ..AMBIGUOUS }, PlacementDoubt { ratio: None, weak_wall: true, ..AMBIGUOUS }] {
+            let (mut app, _) = two_scans(Transform::default());
+            set_doubt(&mut app, doubt);
+            let dir = temp_dir("olddoubt").join("project");
+            app.save_project(dir.clone());
+            finish_job(&mut app);
+            release(&mut app);
+            let file = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "scancraft")).expect("the project file");
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(text.contains("\"by_hand\""), "premise: the key is there to take away");
+            std::fs::write(&file, text.replace("\"by_hand\"", "\"not_known_then\"")).unwrap();
+            let mut back = super::super::tests::app();
+            back.open_project(dir);
+            finish_job(&mut back);
+            assert_eq!(pass_state(&back, 2).doubt(), Some(doubt), "{}", back.status);
+            assert_ne!(pass_state(&back, 2).verdict(), Some(Verdict::Good));
+        }
+    }
+
+    const AMBIGUOUS: PlacementDoubt = PlacementDoubt { ratio: Some(0.95), alternative: false, weak_wall: false, by_hand: false };
+
+    fn set_doubt(app: &mut ScanCraftApp, d: PlacementDoubt) {
+        let q = Quality { overlap: 0.6, rmse_mm: 0.2, visibility_conflict: 0.01, inliers: 5000, ..Quality::NONE };
+        app.passes[1].meta.alignment = AlignState::Aligned { method: AlignMethod::Auto, quality: Some(q), doubt: Some(d), check: None, wall: None };
+    }
+
+    /// Everything the Align card and the open tool's card say.
+    fn card_text(app: &mut ScanCraftApp) -> String {
+        frames(app, &[vec![], vec![], vec![]]).into_iter().map(|(t, _)| t + "\n").collect()
+    }
+
+    /// The panels after these frames of input: each text and its place.
+    fn frames(app: &mut ScanCraftApp, input: &[Vec<egui::Event>]) -> Vec<(String, egui::Rect)> {
+        fn walk(s: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match s {
+                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1600.0));
+        let mut text = Vec::new();
+        for events in input {
+            let out = crate::test_frame::run_ui(&ctx, egui::RawInput { screen_rect: Some(screen), events: events.clone(), ..Default::default() }, |ui| {
+                let c = ui.ctx().clone();
+                crate::ui_panels::properties(app, &c, screen);
+                crate::ui_panels::inspector(app, &c, screen);
+            });
+            text.clear();
+            out.shapes.iter().for_each(|s| walk(&s.shape, &mut text));
+        }
+        text
+    }
+
+    /// A click on the text `label` of a card.
+    fn click(app: &mut ScanCraftApp, label: &str) {
+        let texts = frames(app, &[vec![], vec![], vec![]]);
+        let at = texts.iter().find(|(t, _)| t.starts_with(label)).unwrap_or_else(|| panic!("no {label} in {texts:?}")).1.center();
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frames(app, &[vec![], vec![], vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false)], vec![]]);
+    }
+
+    /// A fit that ends where the pass already was says nothing against the other placements of an
+    /// ambiguous one; it does confirm a placement by hand.
+    #[test]
+    fn a_fit_that_moves_nothing_keeps_the_doubt_of_an_ambiguous_placement() {
+        let weak = PlacementDoubt { ratio: None, weak_wall: true, ..AMBIGUOUS };
+        for (doubt, after) in [(AMBIGUOUS, Some(AMBIGUOUS)), (weak, Some(weak)), (BY_HAND, None)] {
+            let (mut app, _) = two_scans(Transform::default());
+            set_doubt(&mut app, doubt);
+            open(&mut app, Tool::MoveTurn(2));
+            apply(&mut app);
+            let p = app.align_preview.as_ref().expect("a proposal");
+            assert_eq!(p.hand, Some(HandResult::Fitted { doubt: after }), "{}", app.status);
+            assert_eq!(p.verdict() == Verdict::Good, after.is_none(), "{doubt:?}: on the card");
+            assert_eq!(app.tone == Tone::Success, after.is_none(), "{}", app.status);
+            app.accept_preview();
+            assert_eq!(pass_state(&app, 2).doubt(), after);
+            assert_eq!(pass_state(&app, 2).verdict() == Some(Verdict::Good), after.is_none(), "{doubt:?}: accepted");
+        }
+        // Put somewhere else and fitted there, the old doubt is gone.
+        let (mut app, truth) = two_scans(at(Quat::IDENTITY, Vec3::new(20.0, 0.0, 0.0)));
+        set_doubt(&mut app, AMBIGUOUS);
+        open(&mut app, Tool::MoveTurn(2));
+        app.hand.as_mut().unwrap().move_mm = [-18.0, 0.0, 0.0];
+        apply(&mut app);
+        app.accept_preview();
+        assert!(close(&own(&app), &truth, 0.5) && pass_state(&app, 2).doubt().is_none(), "{:?}", pass_state(&app, 2));
+        // The same for a card opened on an ambiguous proposal.
+        let (mut app, _) = two_scans(Transform::default());
+        let (shown, q) = (own(&app), Quality { overlap: 0.6, rmse_mm: 0.2, visibility_conflict: 0.01, inliers: 5000, ..Quality::NONE });
+        let alignment = Alignment { transform: shown, quality: q };
+        let (other, _) = app_with_placements();
+        let check = other.align_preview.unwrap().check.unwrap();
+        app.show_preview(2, AlignMethod::Auto, alignment, Some(check), vec![AlignOption { alignment, check, score_ratio: 1.0, symmetry: None }], "found".into());
+        open(&mut app, Tool::MoveTurn(2));
+        assert_eq!(app.hand.as_ref().unwrap().from, HandStart::Proposal);
+        apply(&mut app);
+        app.accept_preview();
+        assert_eq!(pass_state(&app, 2).doubt().map(|d| (d.ratio, d.by_hand)), Some((Some(0.9), false)), "{}", app.status);
+    }
+
+    /// A nearly square block, flipped the right way up but a quarter turn off: the fit looks Good
+    /// there, so the card says that another placement fits, and Next Placement shows it.
+    #[test]
+    fn a_flip_that_ends_a_quarter_turn_off_offers_the_other_placement() {
+        let block = |shift: f32| -> Vec<Point3D> {
+            let mut out = Vec::new();
+            let mut add = |p: Vec3, n: Vec3| out.push(Point3D::new(p.to_array()).with_normal(n.to_array()));
+            for i in 0..150 {
+                for j in 0..149 {
+                    let (x, y) = (-29.8 + 0.4 * i as f32 + shift, -29.6 + 0.4 * j as f32 + shift);
+                    let proud = [(-20.0f32, 12.0f32), (15.0, 18.0)].iter().any(|&(a, b)| (x - a).hypot(y - b) < 4.0);
+                    add(Vec3::new(x, y, if proud { 0.5 } else { 0.0 }), Vec3::Z);
+                }
+            }
+            for i in 0..75 {
+                for k in 0..37 {
+                    let (t, z) = (-29.6 + 0.8 * i as f32 + shift, -0.4 - 0.8 * k as f32 + shift);
+                    for (n, half, along) in [(Vec3::X, 30.0, Vec3::Y), (-Vec3::X, 30.0, Vec3::Y), (Vec3::Y, 29.7, Vec3::X), (-Vec3::Y, 29.7, Vec3::X)] {
+                        add(n * half + along * t + Vec3::Z * z, n);
+                    }
+                }
+            }
+            out
+        };
+        let mut app = app();
+        app.settings.whole_scene = true;
+        add_fixed_pass(&mut app, 1, block(0.0), Transform::default());
+        let hand = at(Quat::from_rotation_z(88f32.to_radians()), Vec3::new(1.0, -1.0, 0.5));
+        let second = block(0.17);
+        let axes = scancraft_align::pass_axes(&scancraft_align::PassCloud { points: second.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).collect(), ..Default::default() }).unwrap();
+        add_fixed_pass(&mut app, 2, second, scancraft_align::half_turn(&hand, axes.axes[0], axes.centre));
+        app.stage = Stage::Align;
+        app.selection = Some(Node::Pass(2));
+        open(&mut app, Tool::Flip(2));
+        apply(&mut app);
+        let p = app.align_preview.as_ref().expect("a proposal");
+        assert_eq!(p.hand, Some(HandResult::Fitted { doubt: None }), "{}", app.status);
+        assert_eq!(p.alignment.quality.verdict(), Verdict::Good, "premise: a quarter turn off, and the surfaces fit");
+        assert!(!close(&p.alignment.transform, &Transform::default(), 20.0) && p.verdict() != Verdict::Good && p.placements.len() == 2);
+        assert!(app.status.contains("another placement fits") && app.tone == Tone::Warning, "{}", app.status);
+        let text = card_text(&mut app);
+        assert!(text.contains("Ambiguous · another placement fits") && text.contains("1 of 2 · nearest to yours"), "{text}");
+        app.next_placement();
+        let p = app.align_preview.as_ref().unwrap();
+        assert!(close(&p.alignment.transform, &Transform::default(), 0.5) && p.verdict() != Verdict::Good, "{}", app.status);
+        assert!(card_text(&mut app).contains("Another place that fits"));
+        app.next_placement();
+        app.accept_preview();
+        let state = pass_state(&app, 2);
+        assert!(state.doubt().is_some_and(|d| !d.by_hand && d.ratio.is_some()) && state.verdict() != Some(Verdict::Good), "{state:?}");
+    }
+
+    /// How a rival's score is worded: never more than 100 %.
+    #[test]
+    fn a_rival_that_scores_higher_has_no_percentage() {
+        use crate::project::{rival_words, share_words};
+        assert_eq!([rival_words(Some(0.84)), rival_words(Some(1.0)), rival_words(Some(1.24)), rival_words(None)], ["fits almost as well (84 %)", "fits almost as well (100 %)", "fits better", "fits almost as well"]);
+        assert_eq!([share_words(0.84), share_words(117.0)], ["84 %", "scores higher"]);
+        assert_eq!(PlacementDoubt { ratio: Some(9.4), alternative: true, ..AMBIGUOUS }.headline(), "Alternative placement (it scores higher) · not a confident result");
+    }
+
+    /// Merge would take the pass where it was, not where the card shows it.
+    #[test]
+    fn merge_waits_for_an_open_card() {
+        let (mut app, _) = two_scans(Transform::default());
+        assert_eq!(app.merge_blocked(), None, "premise");
+        open(&mut app, Tool::MoveTurn(2));
+        assert_eq!(app.merge_blocked(), Some("Apply or cancel the open tool first"));
+        app.merge_passes();
+        assert!(app.busy.is_none() && app.merged.is_none());
+        app.close_tool();
+        assert_eq!(app.merge_blocked(), None);
+    }
+
+    /// The fit uses the numbers it was started with, so the card cannot be changed under it.
+    #[test]
+    fn a_card_cannot_be_changed_while_its_fit_runs() {
+        let (mut app, _) = two_scans(Transform::default());
+        open(&mut app, Tool::Flip(2));
+        let axis = |app: &ScanCraftApp| app.hand.as_ref().map(|h| h.flip_axis);
+        click(&mut app, "Short axis");
+        assert_eq!(axis(&app), Some(2), "premise: the click picks the axis");
+        app.run_tool(Tool::Flip(2));
+        assert!(app.busy.is_some());
+        click(&mut app, "Long axis");
+        assert_eq!(axis(&app), Some(2));
+        finish_job(&mut app);
+    }
+
+    /// With the proposal it was opened on behind it, a card is what stands in the way of another
+    /// pass: there is no Accept or Reject to press.
+    #[test]
+    fn another_pass_waits_for_the_card_not_for_the_proposal_behind_it() {
+        let (mut app, _) = app_with_placements();
+        app.settings.whole_scene = true;
+        app.stage = Stage::Align;
+        let third = app.passes[0].surface.as_ref().unwrap().points.clone();
+        add_fixed_pass(&mut app, 3, third, Transform::default());
+        assert_eq!(app.hand_blocked(Some(3)), Some("Accept or reject the proposed alignment first"));
+        app.selection = Some(Node::Pass(2));
+        open(&mut app, Tool::Flip(2));
+        assert_eq!(app.hand_blocked(Some(3)), Some("Apply or cancel the open tool first"));
+        assert_eq!(app.hand_blocked(Some(2)), None);
+    }
+
+    /// A pass without enough points: the job says why, and the card does not go on measuring.
+    #[test]
+    fn a_pass_that_cannot_be_measured_says_so() {
+        for tool in [Tool::Flip(2), Tool::MoveTurn(2)] {
+            let (mut app, _) = two_scans(Transform::default());
+            app.open_tool(tool);
+            assert!(!card_text(&mut app).contains("could not be measured"), "still measuring");
+            finish_job(&mut app);
+            app.hand.as_mut().unwrap().axes = None;
+            let text = card_text(&mut app);
+            assert!(text.contains("could not be measured") && !text.contains("Working out") && !text.contains("Measuring"), "{text}");
+        }
+    }
+
+    /// The arrow keys move the pass, but not while a field has the keyboard.
+    #[test]
+    fn the_arrow_keys_leave_a_field_its_keys() {
+        for in_field in [false, true] {
+            let (mut app, _) = two_scans(Transform::default());
+            open(&mut app, Tool::MoveTurn(2));
+            let ctx = egui::Context::default();
+            let mut text = String::from("12");
+            for (k, shift) in [(egui::Key::A, false), (egui::Key::ArrowRight, false), (egui::Key::ArrowRight, true), (egui::Key::PageUp, false)] {
+                let modifiers = egui::Modifiers { shift, ..Default::default() };
+                let events = vec![egui::Event::ModifiersChanged(modifiers), egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers }];
+                let _ = crate::test_frame::run_ui(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+                    let field = ui.text_edit_singleline(&mut text);
+                    if in_field {
+                        field.request_focus();
+                    }
+                    let c = ui.ctx().clone();
+                    arrow_keys(&mut app, &c);
+                });
+            }
+            let moved = app.hand.as_ref().unwrap().move_mm;
+            if in_field {
+                assert_eq!(moved, [0.0; 3]);
+            } else {
+                let [(right, a), _, (near, b)] = arrow_axes(&app.camera.view_matrix());
+                let mut expected = [0.0; 3];
+                (expected[right], expected[near]) = (11.0 * a, b);
+                assert_eq!(moved, expected, "1 mm and 10 mm to the right, 1 mm towards the viewer");
+            }
+        }
     }
 
     /// Item 6: whatever closes or hides the card, the live preview is never accepted.
@@ -829,6 +1180,50 @@ mod tests {
             assert!(app.history.undo_label().is_none(), "{name}: nothing was recorded");
             if name != "the card open" {
                 assert!(app.align_preview.is_none() && app.hand.is_none(), "{name}: the draft stayed");
+            }
+        }
+    }
+
+    /// Item 6 with a proposal behind the card: that one may come back, the draft is never accepted.
+    #[test]
+    fn a_draft_over_a_proposal_is_never_accepted() {
+        let ways: [(&str, fn(&mut ScanCraftApp)); 7] = [
+            ("the card open", |_| {}),
+            ("another tab and back", |app| {
+                app.new_tab();
+                app.switch_tab(0);
+            }),
+            ("Clean and back", |app| {
+                app.stage = Stage::Clean;
+                app.tool = None;
+                app.sync_hand();
+                app.stage = Stage::Align;
+            }),
+            ("Save Project open", |app| app.open_tool(Tool::SaveProject)),
+            ("the tool cleared", |app| app.tool = None),
+            ("undo", |app| app.undo()),
+            ("undo and redo", |app| {
+                app.undo();
+                app.redo();
+            }),
+        ];
+        for (name, way) in ways {
+            let (mut app, poses) = app_with_placements();
+            app.settings.whole_scene = true;
+            app.stage = Stage::Align;
+            app.rename_pass(2, "Back");
+            app.next_placement();
+            app.selection = Some(Node::Pass(2));
+            open(&mut app, Tool::Flip(2));
+            let (before, draft) = (own(&app), app.hand_pose().expect("measured"));
+            assert!(!close(&draft, &poses[1], 5.0) && shown_at(&app, &draft), "premise: the draft is shown");
+            way(&mut app);
+            app.accept_preview();
+            let now = own(&app);
+            assert!(!close(&now, &draft, 1.0), "{name}: the draft was accepted");
+            assert!(now == before || close(&now, &poses[1], 1e-3), "{name}: neither where it was nor the proposal");
+            if name == "the card open" || name == "another tab and back" {
+                assert!(now == before && app.hand_open(), "{name}: the card is still open");
             }
         }
     }

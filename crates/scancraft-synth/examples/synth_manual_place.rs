@@ -134,7 +134,7 @@ fn main() {
         "flip" => flip(data, filter, flag("--truth-isolation"), flag("--all"), flag("--list")),
         "held" => held(data, filter, flag("--truth-isolation"), flag("--list")),
         "folded" => folded(data, filter, flag("--truth-isolation")),
-        "nudge" => nudge(data, seed, trials),
+        "nudge" => nudge(data, seed, trials, flag("--list")),
         "range" => range(data, seed, trials),
         other => eprintln!("unknown mode {other}"),
     }
@@ -143,7 +143,7 @@ fn main() {
 /// How far `refine_fine` and `fit_from` drift from the exact truth.
 fn drift(p: &Pair) -> ((f32, f32), (f32, f32), scancraft_align::HandFit) {
     let fine = scancraft_align::global::refine_fine(&p.source, &p.target, p.truth, 1.0);
-    let hand = fit_from(&p.source, &p.target, &p.truth, None, &HandFitConfig::moved()).expect("enough points");
+    let hand = fit_from(&p.source, std::slice::from_ref(&p.target), &p.truth, None, &HandFitConfig::moved()).expect("enough points");
     let own = hand.fitted.map_or((f32::INFINITY, f32::INFINITY), |c| p.error(&c.alignment.transform));
     (p.error(&fine.transform), own, hand)
 }
@@ -171,9 +171,14 @@ fn held(data: &str, filter: &str, truth_isolation: bool, show: bool) {
     }
 }
 
+/// The app shows the fit as Good: its verdict is, and no other placement fits almost as well.
+fn shown_good(h: &scancraft_align::HandFit) -> bool {
+    h.ambiguity.is_none() && h.fitted.is_some_and(|c| c.verdict() == scancraft_align::Verdict::Good)
+}
+
 fn outcome(h: &scancraft_align::HandFit) -> String {
     match h.outcome {
-        HandOutcome::Fitted => h.fitted.map_or("fitted".into(), |c| c.verdict().label().to_string()),
+        HandOutcome::Fitted => h.fitted.map_or("fitted".into(), |c| format!("{}{}", c.verdict().label(), h.ambiguity.map(|a| format!(", ambiguous {:.2}", a.ratio)).unwrap_or_default())),
         HandOutcome::LeftPlacement(why) => format!("{why:?}"),
         HandOutcome::NothingToHold => "Nothing".into(),
     }
@@ -197,7 +202,7 @@ fn flip(data: &str, filter: &str, truth_isolation: bool, all: bool, show: bool) 
             }
             println!("{name} pass {}: Align Pass {:.2} deg {:.2} mm, {} ({:.0} s)", p.id, auto.0, auto.1, found.verdict().label(), t0.elapsed().as_secs_f32());
             let t1 = Instant::now();
-            let axes = pass_axes(&p.source.points).expect("axes");
+            let axes = pass_axes(&p.source).expect("axes");
             let axes_s = t1.elapsed().as_secs_f32();
             // The needed half turn: truth = found . H, so H = found^-1 . truth in the pass's frame.
             let need = compose(&found.transform().inverse(), &p.truth);
@@ -208,7 +213,7 @@ fn flip(data: &str, filter: &str, truth_isolation: bool, all: bool, show: bool) 
             let matching = (0..3).min_by(|&a, &b| p.error(&hands[a]).0.total_cmp(&p.error(&hands[b]).0)).unwrap_or(0);
             for (k, hand) in hands.iter().enumerate() {
                 let t = Instant::now();
-                let r = fit_from(&p.source, &p.target, hand, Some(&found.transform()), &HandFitConfig::flipped()).expect("enough points");
+                let r = fit_from(&p.source, std::slice::from_ref(&p.target), hand, Some(&found.transform()), &HandFitConfig::flipped()).expect("enough points");
                 let s = t.elapsed().as_secs_f32();
                 let start = p.error(hand);
                 let axis_off = axes.axes[k].dot(need_axis).abs().clamp(0.0, 1.0).acos().to_degrees();
@@ -234,7 +239,11 @@ fn flip(data: &str, filter: &str, truth_isolation: bool, all: bool, show: bool) 
                     good += usize::from(ok);
                     let (fine, own, _) = drift(&p);
                     println!("      {}; from the exact truth: refine_fine {:.2} deg {:.2} mm, fit_from {:.2} deg {:.2} mm", if ok { "PLACED" } else { "MISSED" }, fine.0, fine.1, own.0, own.1);
-                    if let Some(e) = end.filter(|e| (e.0 > 5.0 || e.1 > 5.0) && r.fitted.is_some_and(|c| c.verdict() == scancraft_align::Verdict::Good)) {
+                    if let Some(a) = r.ambiguity {
+                        let e = p.error(&a.rival.alignment.transform);
+                        println!("      the rival (Next Placement): {:.2} deg {:.2} mm, {:.2} of the score", e.0, e.1, a.ratio);
+                    }
+                    if let Some(e) = end.filter(|e| (e.0 > 5.0 || e.1 > 5.0) && shown_good(&r)) {
                         println!("      WRONG BUT GOOD: {:.2} deg {:.2} mm", e.0, e.1);
                     }
                 }
@@ -251,16 +260,16 @@ fn folded(data: &str, filter: &str, truth_isolation: bool) {
     println!("{:30} {:>4} {:6} {:>17} {:>17} {:>17}", "scene", "pass", "axis", "wrong placement", "after the flip", "after the fit");
     for (name, dir) in scenes(data, filter) {
         for p in load(&dir, truth_isolation) {
-            let axes = pass_axes(&p.source.points).expect("axes");
+            let axes = pass_axes(&p.source).expect("axes");
             for k in 0..3 {
                 let wrong = scancraft_align::global::refine_fine(&p.source, &p.target, half_turn(&p.truth, axes.axes[k], axes.centre), 1.0).transform;
                 let hand = half_turn(&wrong, axes.axes[k], axes.centre);
-                let r = fit_from(&p.source, &p.target, &hand, Some(&wrong), &HandFitConfig::flipped()).expect("enough points");
+                let r = fit_from(&p.source, std::slice::from_ref(&p.target), &hand, Some(&wrong), &HandFitConfig::flipped()).expect("enough points");
                 let end = r.fitted.map(|c| p.error(&c.alignment.transform));
                 let ok = end.is_some_and(|e| e.0 <= 1.0 && e.1 <= 1.5);
                 checked += 1;
                 good += usize::from(ok);
-                let bad = end.is_some_and(|e| e.0 > 5.0 || e.1 > 5.0) && r.fitted.is_some_and(|c| c.verdict() == scancraft_align::Verdict::Good);
+                let bad = end.is_some_and(|e| e.0 > 5.0 || e.1 > 5.0) && shown_good(&r);
                 wrong_good += usize::from(bad);
                 if std::env::args().any(|a| a == "--tried") {
                     for c in &r.tried {
@@ -313,17 +322,17 @@ fn off(p: &Pair, centre: Vec3, rng: &mut Rng, deg: f32, mm: f32) -> Transform {
 /// (within 0.5 deg / 1 mm after the limits, the same without them, the fit, seconds).
 fn trial(p: &Pair, start: &Transform) -> (bool, bool, scancraft_align::HandFit, f32) {
     let t = Instant::now();
-    let r = fit_from(&p.source, &p.target, start, None, &HandFitConfig::moved()).expect("enough points");
+    let r = fit_from(&p.source, std::slice::from_ref(&p.target), start, None, &HandFitConfig::moved()).expect("enough points");
     let s = t.elapsed().as_secs_f32();
     let ok = |c: Option<scancraft_align::Candidate>| c.is_some_and(|c| { let e = p.error(&c.alignment.transform); e.0 <= 0.5 && e.1 <= 1.0 });
     (ok(r.fitted), ok(r.unlimited().copied()), r, s)
 }
 
-fn nudge(data: &str, seed: u64, trials: usize) {
+fn nudge(data: &str, seed: u64, trials: usize, show: bool) {
     let pairs = nudge_pairs(data);
     let (mut good, mut n, mut seconds) = (0, 0, 0.0);
     for (k, (name, p)) in pairs.iter().enumerate() {
-        let centre = pass_axes(&p.source.points).expect("axes").centre;
+        let centre = pass_axes(&p.source).expect("axes").centre;
         let mut rng = Rng::new(seed * 1000 + k as u64);
         let mut here = 0;
         for i in 0..trials {
@@ -335,6 +344,9 @@ fn nudge(data: &str, seed: u64, trials: usize) {
             if !ok {
                 let e = r.fitted.map(|c| p.error(&c.alignment.transform));
                 println!("    {name} trial {i}: start {deg:.1} deg {mm:.1} mm -> {e:?} {}", outcome(&r));
+                if show {
+                    list(p, &r);
+                }
             }
         }
         println!("{name}: {here} of {trials}");
@@ -346,9 +358,9 @@ fn nudge(data: &str, seed: u64, trials: usize) {
 
 fn range(data: &str, seed: u64, trials: usize) {
     let pairs = nudge_pairs(data);
-    let mut table: BTreeMap<u32, (usize, usize, usize, usize)> = BTreeMap::new();
+    let mut table: BTreeMap<u32, (usize, usize, usize, usize, usize)> = BTreeMap::new();
     for (k, (_, p)) in pairs.iter().enumerate() {
-        let centre = pass_axes(&p.source.points).expect("axes").centre;
+        let centre = pass_axes(&p.source).expect("axes").centre;
         for size in [2u32, 5, 10, 15, 20, 30] {
             let mut rng = Rng::new(seed * 1000 + k as u64 * 100 + u64::from(size));
             for _ in 0..trials {
@@ -358,12 +370,13 @@ fn range(data: &str, seed: u64, trials: usize) {
                 row.0 += 1;
                 row.1 += usize::from(raw);
                 row.2 += usize::from(ok);
-                row.3 += usize::from(!ok && r.fitted.is_some_and(|c| c.verdict() == scancraft_align::Verdict::Good));
+                row.3 += usize::from(!ok && shown_good(&r));
+                row.4 += usize::from(ok && !shown_good(&r));
             }
         }
     }
-    println!("\n{:>12} {:>7} {:>10} {:>14} {:>16}", "deg and mm", "trials", "raw fit", "after limits", "wrong but Good");
-    for (size, (n, raw, ok, bad)) in table {
-        println!("{size:>12} {n:>7} {:>8.0} % {:>12.0} % {bad:>16}", 100.0 * raw as f32 / n as f32, 100.0 * ok as f32 / n as f32);
+    println!("\n{:>12} {:>7} {:>10} {:>14} {:>16} {:>16}", "deg and mm", "trials", "raw fit", "after limits", "wrong but Good", "right, not Good");
+    for (size, (n, raw, ok, bad, unsure)) in table {
+        println!("{size:>12} {n:>7} {:>8.0} % {:>12.0} % {bad:>16} {unsure:>16}", 100.0 * raw as f32 / n as f32, 100.0 * ok as f32 / n as f32);
     }
 }

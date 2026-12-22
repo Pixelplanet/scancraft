@@ -66,13 +66,17 @@ pub(super) fn pass_input(source: &PassSource, mask: &MaskCache, whole_scene: boo
 /// when it is a single pass (the passes stood differently on the table).
 pub(super) fn project_model(passes: &[(Transform, PassSource, MaskCache)], whole_scene: bool) -> Result<PassCloud, String> {
     let mut model = PassCloud::default();
-    for (t, source, mask) in passes {
-        let moved = scancraft_align::quality::moved(&pass_input(source, mask, whole_scene)?, t);
+    for moved in project_passes(passes, whole_scene)? {
         model.points.extend(moved.points);
         model.views.extend(moved.views);
         model.support = if passes.len() == 1 { moved.support } else { None };
     }
     Ok(model)
+}
+
+/// Passes in the project frame, each for itself with its own table.
+pub(super) fn project_passes(passes: &[(Transform, PassSource, MaskCache)], whole_scene: bool) -> Result<Vec<PassCloud>, String> {
+    passes.iter().map(|(t, source, mask)| Ok(scancraft_align::quality::moved(&pass_input(source, mask, whole_scene)?, t))).collect()
 }
 
 /// The passes' clouds for a job, in their own frames.
@@ -691,19 +695,23 @@ pub(crate) fn preview_doubt(preview: &AlignPreview) -> Option<PlacementDoubt> {
         let ratio = preview.placements.get(preview.shown).map(|o| o.score_ratio);
         return Some(PlacementDoubt { ratio, alternative: true, weak_wall: false, by_hand: false });
     }
+    let contradicted = preview.check.is_some_and(|c| c.reverse.contradicted());
+    if let Some(HandResult::Fitted { doubt: Some(d) }) = preview.hand.filter(|_| !contradicted) {
+        return Some(d);
+    }
     if let Some(a) = preview.check.and_then(|c| c.ambiguity) {
         return Some(PlacementDoubt { ratio: Some(a.ratio), alternative: false, weak_wall: false, by_hand: false });
     }
     let by_hand = match preview.hand {
         Some(HandResult::Placed) => true,
         // Accept keeps the quality seen from this pass only: without the doubt it could read Good.
-        Some(HandResult::Fitted) => preview.check.is_some_and(|c| c.reverse.contradicted()),
+        Some(HandResult::Fitted { .. }) => contradicted,
         _ => false,
     };
     if by_hand {
         return Some(PlacementDoubt { ratio: None, alternative: false, weak_wall: false, by_hand: true });
     }
-    if preview.hand == Some(HandResult::Wall { weak: true }) {
+    if matches!(preview.hand, Some(HandResult::Wall { weak: true, .. })) {
         return Some(PlacementDoubt { ratio: None, alternative: false, weak_wall: true, by_hand: false });
     }
     // Found through a wall on weak evidence (few thicknesses found it, little of the passes is
@@ -1378,7 +1386,8 @@ impl ScanCraftApp {
             p.layer = layer;
         }
         let tone = if verdict == scancraft_align::Verdict::Good { Tone::Success } else { Tone::Warning };
-        let which = if index == 0 { "best".to_string() } else { format!("{:.0} %", placement.score_ratio * 100.0) };
+        let first = self.align_preview.as_ref().map_or("best", |p| p.first_placement());
+        let which = if index == 0 { first.to_string() } else { crate::project::share_words(placement.score_ratio) };
         let note = if index == 0 { "" } else { " · an alternative, not a confident result" };
         self.say(tone, format!("Placement {} of {n} · {which} ({}){note} · check it, then Accept", index + 1, alignment::placement_how(placement.symmetry, placement.check.through_wall.as_ref())));
     }
@@ -1417,11 +1426,11 @@ impl ScanCraftApp {
                 let what = if d.weak_wall {
                     format!("Aligned {name} as the other side of a wall on weak evidence, not a confident result")
                 } else if d.alternative {
-                    format!("Aligned {name} at an alternative placement{}, not a confident result", d.ratio.map(|r| format!(" ({:.0} % of the best)", r * 100.0)).unwrap_or_default())
+                    format!("Aligned {name} at an alternative placement{}, not a confident result", d.of_the_best())
                 } else if d.by_hand {
                     format!("Placed {name} by hand")
                 } else {
-                    format!("Aligned {name}; another placement fits almost as well{}", d.ratio.map(|r| format!(" ({:.0} %)", r * 100.0)).unwrap_or_default())
+                    format!("Aligned {name}; another placement {}", crate::project::rival_words(d.ratio))
                 };
                 let then = next.map(|n| format!(". Next: {n}")).unwrap_or_default();
                 self.say(Tone::Warning, format!("{what} · check it before Merge{then}"));
@@ -1507,6 +1516,10 @@ impl ScanCraftApp {
         }
         if self.capture != super::Capture::Idle {
             return Some("Stop the capture first");
+        }
+        // The view shows the pass where the card has it, the merge would take it where it was.
+        if self.hand_open() {
+            return Some("Apply or cancel the open tool first");
         }
         if !self.passes.iter().any(|p| p.meta.included && p.meta.alignment.is_placed() && p.layer.len() > 0) {
             return Some("No aligned pass is included");

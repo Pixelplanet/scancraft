@@ -643,6 +643,12 @@ impl AlignPreview {
             v => v,
         }
     }
+
+    /// What the first of the placements is: the best one, or after a fit from where the user put the
+    /// pass the one nearest to that.
+    pub fn first_placement(&self) -> &'static str {
+        if matches!(self.hand, Some(HandResult::Fitted { .. })) { "nearest to yours" } else { "best" }
+    }
 }
 
 /// New placements for several passes at once, shown before they are accepted.
