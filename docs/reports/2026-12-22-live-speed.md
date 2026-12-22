@@ -52,15 +52,6 @@ The median, p95 and first and last 100 medians are serial `proc_ms` in ms. Model
 | C2 pool | 33.5 | 80.9 | 35.2 | 45.2 | 862 | 6320 | 190.16 |
 | XF base | 67.4 | 84.1 | 56.4 | 61.6 | 607 | 8202 | 226.64 |
 | XF pool | 17.9 | 28.5 | 14.9 | 26.1 | 607 | 8202 | 286.28 |
-| C3 repeat | 687 | 57.0 | 74.0 | 131.0 | 200 |
-| XC repeat | 954 | 49.4 | 68.8 | 118.2 | 250 |
-| C2 repeat | 451 | 65.0 | 67.8 | 132.8 | 0 |
-| C3 repeat | 9.1 | 4.1 | 2.9 | 2.6 | 31.4 | 21.5 | 52.9 |
-| XC repeat | 8.2 | 3.3 | 3.0 | 2.6 | 33.3 | 20.9 | 54.2 |
-| C2 repeat | 7.4 | 3.9 | 1.4 | 2.5 | 32.4 | 20.1 | 52.4 |
-| C3 repeat | 30.1 | 23.8 | 2.8 | 1.9 | 1.3 | 9.5 | 4.5 | 0.8 | 0.4 |
-| XC repeat | 32.2 | 26.2 | 2.8 | 1.6 | 1.1 | 9.9 | 5.4 | 0.7 | 0.2 |
-| C2 repeat | 31.1 | 24.8 | 2.6 | 2.0 | 1.3 | 9.8 | 4.4 | 1.1 | 0.5 |
 | C3 repeat | 21.6 | 25.3 | 22.1 | 20.6 | 924 | 7546 | 93.86 |
 | XC repeat | 20.8 | 24.8 | 17.6 | 21.4 | 761 | 9914 | 118.20 |
 | C2 repeat | 19.6 | 24.4 | 18.6 | 21.3 | 862 | 6320 | 88.34 |
@@ -77,6 +68,9 @@ Mean ms per input frame. Stereo includes coarse matching, phase and median filte
 | C2 pool | 61.3 | 50.1 | 4.7 | 3.4 | 2.8 | 19.5 | 8.4 | 3.1 | 0.6 |
 | XF base | 55.3 | 28.7 | 15.9 | 9.2 | 1.2 | 0.0 | 0.0 | 0.0 | 0.0 |
 | XF pool | 41.4 | 34.1 | 3.0 | 2.0 | 1.9 | 0.0 | 0.0 | 0.0 | 0.0 |
+| C3 repeat | 30.1 | 23.8 | 2.8 | 1.9 | 1.3 | 9.5 | 4.5 | 0.8 | 0.4 |
+| XC repeat | 32.2 | 26.2 | 2.8 | 1.6 | 1.1 | 9.9 | 5.4 | 0.7 | 0.2 |
+| C2 repeat | 31.1 | 24.8 | 2.6 | 2.0 | 1.3 | 9.8 | 4.4 | 1.1 | 0.5 |
 
 Registration includes alignment and keyframe storage. The base pipeline includes preparation. Prep + pipeline estimates the work before overlap, excluding asynchronous fusion.
 
@@ -90,6 +84,9 @@ Registration includes alignment and keyframe storage. The base pipeline includes
 | C2 pool | 15.1 | 8.0 | 3.4 | 5.8 | 64.0 | 41.4 | 105.4 |
 | XF base | 8.3 | 3.6 | 2.9 | 2.9 | 0.0 | 68.1 | 68.1 |
 | XF pool | 13.5 | 5.3 | 5.3 | 4.6 | 43.3 | 18.6 | 61.9 |
+| C3 repeat | 9.1 | 4.1 | 2.9 | 2.6 | 31.4 | 21.5 | 52.9 |
+| XC repeat | 8.2 | 3.3 | 3.0 | 2.6 | 33.3 | 20.9 | 54.2 |
+| C2 repeat | 7.4 | 3.9 | 1.4 | 2.5 | 32.4 | 20.1 | 52.4 |
 
 Background fusion in ms per keyframe. Finish includes carving, visibility refresh and publishing. Outstanding includes the active job, sampled at 10 and multiples of 50. A zero lower bound means fewer than 10.
 
@@ -103,6 +100,9 @@ Background fusion in ms per keyframe. Finish includes carving, visibility refres
 | C2 pool | 451 | 120.0 | 143.8 | 263.9 | 0 |
 | XF base | 1103 | 52.1 | 149.0 | 201.0 | 450 |
 | XF pool | 1103 | 92.1 | 163.5 | 255.6 | 450 |
+| C3 repeat | 687 | 57.0 | 74.0 | 131.0 | 200 |
+| XC repeat | 954 | 49.4 | 68.8 | 118.2 | 250 |
+| C2 repeat | 451 | 65.0 | 67.8 | 132.8 | 0 |
 
 Under contention the Color passes missed the 35 ms median or 45 ms p95 goal. C3's serial median was flat despite an eightfold increase in registration surfels. XC and C2 slowed late. Background load changed during the runs, so these two windows cannot isolate the effect of model size. Phase, median filtering and colour detection fell substantially. Coarse stereo and matching did not consistently improve. Alignment and storage are still serial. Changing search-tree tie behaviour or reducing samples would jeopardise the equivalence checks.
 
