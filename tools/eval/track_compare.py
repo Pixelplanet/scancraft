@@ -7,7 +7,7 @@
 
 BASE, NEW and RUN are result files or the folders track.sh wrote (track.json inside).
 Exit 0: no limit crossed; 1: a limit crossed, or a case of BASE missing or failed in NEW;
-2: unreadable file, or two runs that cannot be compared (mode, seed, noise or scene differ).
+2: unreadable or damaged file, or two runs that cannot be compared (mode, seed, noise or scene differ).
 What the numbers mean: tools/eval/TRACKING.md.
 """
 import json
@@ -37,7 +37,17 @@ LIMITS = {
     "surface_p95_mm": ("surface p95", 0.05, 0.08, 3, 1, "mm", False),
     "surface_over_1mm_share": ("surface over 1 mm", 0.005, 0.20, 2, 100, "%", False),
     "coverage": ("coverage", 0.012, 0, 1, 100, "%", True),
+    "map_true": ("true map markers", 1.5, 0, 0, 1, "", True),
     "map_false": ("false map markers", 1, 0, 0, 1, "", False),
+    # Some more table or turntable in the cloud is no fault. Background on this scale is: the pass
+    # lost its crop and stores the room, which no other number shows while the poses are right.
+    "scenery_share": ("background share", 0.10, 0, 1, 100, "%", False),
+}
+
+# Yes / no facts about the marker map a case was given: (label, the good value).
+FLAGS = {
+    "map_usable": ("captured map usable", True),
+    "map_doubtful": ("captured map doubtful", False),
 }
 
 # Cases that another seed moves by more than the limits above allow, with limits of their own:
@@ -60,18 +70,22 @@ UNSTABLE = {
     "feature-table-normal": {"rot_worst_deg": 28, "trans_worst_mm": 140, "rot_median_deg": 0.094,
         "trans_median_mm": 0.34, "bad_frames": 18, "lost": 220, "lost_longest": 220, "tracked_share": 1.2,
         "wrong_pose_share": 0.24, "surface_median_mm": 0.093, "surface_p95_mm": 5.7,
-        "surface_over_1mm_share": 0.23, "coverage": 0.63},
+        "surface_over_1mm_share": 0.23, "coverage": 0.63,
+        "scenery_share": 0.15},
     "feature-table-fast": {"rot_worst_deg": 34, "trans_worst_mm": 170, "rot_median_deg": 0.5,
         "trans_median_mm": 2.7, "bad_frames": 12, "lost": 110, "lost_longest": 110, "tracked_share": 1.1,
         "wrong_pose_share": 0.47, "surface_median_mm": 0.12, "surface_p95_mm": 8, "surface_over_1mm_share": 0.3,
-        "coverage": 0.59},
+        "coverage": 0.59,
+        "scenery_share": 0.22},
     "feature-held": {"rot_worst_deg": 20, "trans_worst_mm": 84, "rot_median_deg": 9.6, "trans_median_mm": 33,
         "bad_frames": 140, "lost": 200, "lost_longest": 200, "tracked_share": 1.1, "wrong_pose_share": 0.38,
-        "surface_median_mm": 0.46, "surface_p95_mm": 6.6, "surface_over_1mm_share": 0.2, "coverage": 0.38},
+        "surface_median_mm": 0.46, "surface_p95_mm": 6.6, "surface_over_1mm_share": 0.2, "coverage": 0.38,
+        "scenery_share": 0.26},
     "feature-held-fast": {"rot_worst_deg": 53, "trans_worst_mm": 270, "rot_median_deg": 4.3,
         "trans_median_mm": 22, "bad_frames": 140, "lost": 240, "lost_longest": 240, "tracked_share": 1.3,
         "wrong_pose_share": 0.81, "surface_median_mm": 0.23, "surface_p95_mm": 6,
-        "surface_over_1mm_share": 0.38, "coverage": 0.59},
+        "surface_over_1mm_share": 0.38, "coverage": 0.59,
+        "scenery_share": 0.23},
     "feature-step": {"rot_worst_deg": 5.1, "trans_worst_mm": 25, "bad_frames": 12, "lost": 30,
         "lost_longest": 30, "tracked_share": 0.14, "wrong_pose_share": 0.049, "surface_p95_mm": 0.83,
         "coverage": 0.048},
@@ -87,7 +101,7 @@ UNSTABLE = {
     "marker-hand-normal": {"rot_worst_deg": 0.38, "trans_worst_mm": 2.4, "rot_median_deg": 0.31,
         "trans_median_mm": 1.1, "err_270_deg": 0.3, "err_270_mm": 1.5, "drift_deg_per_turn": 0.15,
         "bad_frames": 6, "wrong_pose_share": 0.025, "surface_median_mm": 0.19, "surface_p95_mm": 0.75,
-        "surface_over_1mm_share": 0.16, "map_false": 3},
+        "surface_over_1mm_share": 0.16, "map_false": 3, "map_true": 3},
     "marker-hand-fast": {"trans_worst_mm": 0.91, "rot_median_deg": 0.18, "trans_median_mm": 0.73,
         "err_270_deg": 0.11, "drift_deg_per_turn": 0.25, "surface_median_mm": 0.083, "surface_p95_mm": 0.24,
         "surface_over_1mm_share": 0.057, "map_false": 1.5},
@@ -102,20 +116,23 @@ UNSTABLE = {
     "marker-usb-table-normal": {"rot_median_deg": 0.07, "trans_median_mm": 0.36, "drift_deg_per_turn": 0.13,
         "surface_p95_mm": 0.068, "surface_over_1mm_share": 0.0056},
     "marker-auto-table-26": {"trans_worst_mm": 1.1, "rot_median_deg": 0.051, "err_270_deg": 0.24,
-        "err_270_mm": 0.84, "surface_median_mm": 0.025, "surface_p95_mm": 0.081, "map_false": 3},
+        "err_270_mm": 0.84, "surface_median_mm": 0.025, "surface_p95_mm": 0.081, "map_false": 3, "map_true": 3},
     "color-hand-normal": {"rot_worst_deg": 0.19, "trans_worst_mm": 0.91, "rot_median_deg": 0.064,
         "err_270_deg": 0.11, "err_270_mm": 0.54},
     "color-table-normal": {"rot_worst_deg": 30, "trans_worst_mm": 150, "rot_median_deg": 0.084,
         "trans_median_mm": 0.43, "bad_frames": 20, "lost": 220, "lost_longest": 220, "tracked_share": 1.2,
         "wrong_pose_share": 0.21, "surface_median_mm": 0.086, "surface_p95_mm": 6.1,
-        "surface_over_1mm_share": 0.22, "coverage": 0.63},
+        "surface_over_1mm_share": 0.22, "coverage": 0.63,
+        "scenery_share": 0.15},
     "color-table-fast": {"rot_worst_deg": 28, "trans_worst_mm": 140, "rot_median_deg": 0.16,
         "trans_median_mm": 0.93, "bad_frames": 12, "lost": 110, "lost_longest": 110, "tracked_share": 1.2,
         "wrong_pose_share": 0.54, "surface_median_mm": 0.12, "surface_p95_mm": 6.5,
-        "surface_over_1mm_share": 0.26, "coverage": 0.59},
+        "surface_over_1mm_share": 0.26, "coverage": 0.59,
+        "scenery_share": 0.21},
     "color-held": {"rot_worst_deg": 18, "trans_worst_mm": 78, "rot_median_deg": 12, "trans_median_mm": 52,
         "bad_frames": 200, "lost": 200, "lost_longest": 200, "tracked_share": 1.1, "wrong_pose_share": 0.73,
-        "surface_median_mm": 1.3, "surface_p95_mm": 4.2, "surface_over_1mm_share": 0.39, "coverage": 0.21},
+        "surface_median_mm": 1.3, "surface_p95_mm": 4.2, "surface_over_1mm_share": 0.39, "coverage": 0.21,
+        "scenery_share": 0.26},
     "color-step": {"rot_worst_deg": 8.7, "trans_worst_mm": 42, "rot_median_deg": 0.26, "trans_median_mm": 1.2,
         "bad_frames": 12, "lost": 29, "lost_longest": 29, "tracked_share": 0.13, "wrong_pose_share": 0.027,
         "surface_p95_mm": 3.2, "surface_over_1mm_share": 0.071, "coverage": 0.054},
@@ -125,23 +142,63 @@ UNSTABLE = {
     "color-vase": {"rot_worst_deg": 120, "trans_worst_mm": 510, "rot_median_deg": 17, "trans_median_mm": 85,
         "err_270_deg": 38, "err_270_mm": 190, "drift_deg_per_turn": 38, "drift_mm_per_turn": 2.3,
         "bad_frames": 180, "lost": 110, "lost_longest": 110, "tracked_share": 0.6, "wrong_pose_share": 1.1,
-        "surface_median_mm": 1.4, "surface_p95_mm": 3.3, "surface_over_1mm_share": 0.57, "coverage": 0.44},
+        "surface_median_mm": 1.4, "surface_p95_mm": 3.3, "surface_over_1mm_share": 0.57, "coverage": 0.44,
+        "scenery_share": 1.2},
     "color-table-26": {"rot_median_deg": 0.049, "tracked_share": 0.023, "wrong_pose_share": 0.11,
         "surface_median_mm": 0.033, "surface_p95_mm": 2.1, "surface_over_1mm_share": 0.074, "coverage": 0.021},
     "standin-hand-normal": {"rot_worst_deg": 42, "trans_worst_mm": 190, "rot_median_deg": 0.3,
         "trans_median_mm": 1.1, "err_270_deg": 0.29, "err_270_mm": 1.4, "drift_deg_per_turn": 0.13,
         "bad_frames": 27, "lost": 17, "lost_longest": 15, "tracked_share": 0.066, "wrong_pose_share": 0.12,
         "surface_median_mm": 0.16, "surface_p95_mm": 1.2, "surface_over_1mm_share": 0.16, "coverage": 0.07,
-        "map_false": 4.5},
+        "map_false": 4.5, "map_true": 4.5},
+}
+
+# Numbers that exist only if the pass got far enough round, in cases where the noise seed alone decides
+# whether it does (seeds 1, 2 and 3): there a number that comes or goes is listed, but is no verdict.
+# In every other case a number that becomes null counts as worse. New values: `--spread`.
+AT_270 = ("err_270_deg", "err_270_mm")
+DRIFT = ("drift_deg_per_turn", "drift_mm_per_turn")
+COMES_AND_GOES = {
+    "feature-table-normal": AT_270 + DRIFT,
+    "feature-table-fast": AT_270 + DRIFT,
+    "feature-held": AT_270 + DRIFT,
+    "feature-held-fast": AT_270 + DRIFT,
+    "feature-uneven": AT_270 + DRIFT,
+    "feature-knock": AT_270,
+    "color-table-normal": AT_270 + DRIFT,
+    "color-table-fast": AT_270 + DRIFT,
+    "color-held": AT_270 + DRIFT,
+    "color-uneven": AT_270 + DRIFT,
+    "color-vase": AT_270 + DRIFT,
 }
 
 TIMES = ("time_ms_median", "time_ms_p95", "fusion_wait_ms")
 # What must be equal for two runs to be comparable.
-SAME = ("format", "mode", "seed", "noise")
+SAME = ("format", "mode", "seed", "noise", "lost_patience", "lost_stride")
 
 
 class Unusable(Exception):
     """Exit 2."""
+
+
+def check_shape(run):
+    """Raises unless everything the comparison reads is there and of the right kind."""
+    run["mode"], run["seed"], run["noise"]
+    for facts in run["motions"].values():
+        facts["scene_hash"]
+    for case in run["cases"]:
+        case["motion"]
+        if not isinstance(case["name"], str):
+            raise TypeError("a case without a name")
+        if case["error"]:
+            continue
+        for metric in tuple(LIMITS) + TIMES:
+            value = case["metrics"].get(metric)
+            if value is not None and (isinstance(value, bool) or not math.isfinite(value)):
+                raise ValueError("%s of %s is %r" % (metric, case["name"], value))
+        for flag in FLAGS:
+            if case.get(flag) not in (None, True, False):
+                raise ValueError("%s of %s is %r" % (flag, case["name"], case[flag]))
 
 
 def load(path):
@@ -150,10 +207,8 @@ def load(path):
     try:
         with open(path, encoding="utf-8") as f:
             run = json.load(f)
-        for case in run["cases"]:
-            case["name"], case["metrics"], case["motion"], case["error"]  # must exist
-        run["motions"], run["mode"], run["seed"], run["noise"]
-    except (OSError, ValueError, KeyError, TypeError) as e:
+        check_shape(run)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
         raise Unusable("cannot read %s: %s %s" % (path, type(e).__name__, e))
     return run
 
@@ -182,9 +237,14 @@ def cell(metric, value):
     return ("%.*f %s" % (digits, value * factor, unit)).strip()
 
 
+def came_or_went(case, metric, a, b):
+    """A number that is there in only one of the runs, where another seed does the same."""
+    return (a is None) != (b is None) and metric in COMES_AND_GOES.get(case, ())
+
+
 def judge(case, metric, a, b):
     """(+1 worse, -1 better, 0 within the limit; size of the change in limits)."""
-    if a is None and b is None:
+    if a is None and b is None or came_or_went(case, metric, a, b):
         return 0, 0.0
     if b is None:
         return 1, math.inf
@@ -213,6 +273,10 @@ def table(title, rows):
     print("| Case | Metric | Base | New | Change / limit |")
     print("| --- | --- | --- | --- | --- |")
     for size, case, metric, a, b in sorted(rows, key=lambda r: (-r[0], r[1], r[2])):
+        if metric in FLAGS:
+            words = {None: "none", True: "yes", False: "no"}
+            print("| %s | %s | %s | %s | - |" % (case, FLAGS[metric][0], words[a], words[b]))
+            continue
         note = " (own limit)" if metric in UNSTABLE.get(case, {}) else ""
         print("| %s | %s | %s | %s | %s%s |" % (case, LIMITS[metric][0], cell(metric, a), cell(metric, b),
                                             "-" if math.isinf(size) else "%.1f x" % size, note))
@@ -223,7 +287,7 @@ def compare(base, new, time_limit=None):
     print("Base: %s\nNew:  %s" % (describe(base), describe(new)))
     old = {c["name"]: c for c in base["cases"]}
     now = {c["name"]: c for c in new["cases"]}
-    worse, better, problems, slow = [], [], [], []
+    worse, better, problems, slow, came_went = [], [], [], [], []
     identical = 0
     for name, a in old.items():
         b = now.get(name)
@@ -241,9 +305,16 @@ def compare(base, new, time_limit=None):
         for metric in LIMITS:
             x, y = a["metrics"].get(metric), b["metrics"].get(metric)
             same = same and x == y
+            if came_or_went(name, metric, x, y):
+                came_went.append("`%s`: %s %s -> %s" % (name, LIMITS[metric][0], cell(metric, x), cell(metric, y)))
             verdict, size = judge(name, metric, x, y)
             if verdict:
                 (worse if verdict > 0 else better).append((size, name, metric, x, y))
+        for flag, (_, good) in FLAGS.items():
+            x, y = a.get(flag), b.get(flag)
+            same = same and x == y
+            if x != y:
+                (better if y is good else worse).append((math.inf, name, flag, x, y))
         identical += same
         for metric in TIMES[:1]:
             x, y = a["metrics"].get(metric), b["metrics"].get(metric)
@@ -251,6 +322,8 @@ def compare(base, new, time_limit=None):
                 slow.append("`%s`: %.0f -> %.0f ms per frame" % (name, x, y))
     table("Worse", worse)
     table("Better", better)
+    if came_went:
+        print("\n### Came or went (no verdict: in these cases another seed does the same)\n\n" + "\n".join("- " + c for c in came_went))
     print("\n%s have exactly the same quality numbers." % ("All %d cases" % len(old) if identical == len(old) else "%d of %d cases" % (identical, len(old))))
     extra = [n for n in now if n not in old]
     if extra:
@@ -293,7 +366,7 @@ def spread(runs):
         for n in names:
             v = [b[n].get(metric) for b in by_name]
             if any(x is None for x in v):
-                if not all(x is None for x in v):
+                if not all(x is None for x in v) and metric not in COMES_AND_GOES.get(n, ()):
                     over.setdefault(n, []).append("%s %s" % (LIMITS[metric][0], " / ".join(cell(metric, x) for x in v)))
                 continue
             change = max(v) - min(v)
@@ -308,7 +381,8 @@ def spread(runs):
         rows.append((0.0, "-", 0.0))
         count = sum(1 for c, _, l in rows if c * 1.5 > l)
         print("| %s | %s | %s | %s | %s | %s | %d |" % (LIMITS[metric][0], cell(metric, rows[0][0]), rows[0][1], cell(metric, rows[1][0]), rows[1][1], cell(metric, rows[0][2]), count))
-    print("\nCases where a new seed moves a metric by more than 2/3 of its limit (values per seed):\n")
+    print("\nCases where a new seed moves a metric by more than 2/3 of its limit, or makes it come and go without "
+          "being listed in COMES_AND_GOES (values per seed):\n")
     for n, metrics in sorted(over.items(), key=lambda kv: -len(kv[1])):
         print("- `%s`: %s" % (n, "; ".join(metrics)))
     if not over:
@@ -326,13 +400,19 @@ def self_test():
 
     metrics = {m: 1.0 for m in LIMITS}
     metrics.update(rot_worst_deg=0.2, tracked_share=0.9, coverage=0.9, bad_frames=4, time_ms_median=50.0, drift_deg_per_turn=None)
-    base = {"format": 1, "mode": "full", "seed": 1, "noise": {"depth_sigma_mm": 0.25}, "motions": {"m": {"scene_hash": "a"}},
-            "cases": [{"name": n, "motion": "m", "error": None, "metrics": dict(metrics)} for n in ("one", "two")]}
+    metrics.update(map_true=15, map_false=0, scenery_share=0.0)
+    base = {"format": 2, "mode": "full", "seed": 1, "noise": {"depth_sigma_mm": 0.25}, "lost_patience": 30, "lost_stride": 5,
+            "motions": {"m": {"scene_hash": "a"}},
+            "cases": [{"name": n, "motion": "m", "error": None, "map_usable": True, "map_doubtful": False, "metrics": dict(metrics)}
+                      for n in ("feature-table-normal", "two")]}
 
     def changed(**values):
         run = copy.deepcopy(base)
         run["cases"][1]["metrics"].update(values)
         return run
+
+    def changed_case(**values):
+        return edited(lambda r: r["cases"][1].update(values))
 
     def edited(edit):
         run = copy.deepcopy(base)
@@ -351,6 +431,15 @@ def self_test():
         ("null becomes a number", changed(drift_deg_per_turn=5.0), 0),
         ("only times change", changed(time_ms_median=500.0, time_ms_p95=9.0), 0),
         ("another commit, tune and fault", edited(lambda r: r.update(commit="x", tune="anchor", fault="coarse-fit")), 0),
+        ("background fused", changed(scenery_share=0.64), 1),
+        ("a little more table", changed(scenery_share=0.05), 0),
+        ("true map markers lost", changed(map_true=8), 1),
+        ("one true map marker less", changed(map_true=14), 0),
+        ("map not usable any more", edited(lambda r: r["cases"][1].update(map_usable=False)), 1),
+        ("map doubtful", edited(lambda r: r["cases"][1].update(map_doubtful=True)), 1),
+        ("error at 270 deg gone, stable case", changed(err_270_deg=None), 1),
+        ("the same where a seed does it", edited(lambda r: r["cases"][0]["metrics"].update(err_270_deg=None)), 0),
+        ("worst rotation gone in that case", edited(lambda r: r["cases"][0]["metrics"].update(rot_worst_deg=None)), 1),
         ("missing case", edited(lambda r: r["cases"].pop()), 1),
         ("failed case", edited(lambda r: r["cases"][0].update(error="boom", metrics={})), 1),
         ("extra case", edited(lambda r: r["cases"].append(dict(r["cases"][0], name="three"))), 0),
@@ -360,6 +449,12 @@ def self_test():
         ("another scene", edited(lambda r: r["motions"]["m"].update(scene_hash="b")), 2),
         ("broken file", "{ not json", 2),
         ("not a result file", {"cases": 3}, 2),
+        ("a list instead of an object", [], 2),
+        ("metrics are null", changed_case(metrics=None), 2),
+        ("a metric is text", changed(coverage="0.9"), 2),
+        ("a metric is NaN", changed(coverage=math.nan), 2),
+        ("motions are null", edited(lambda r: r.update(motions=None)), 2),
+        ("lost frames fed differently", edited(lambda r: r.update(lost_stride=1)), 2),
     ]
     failed = 0
     with tempfile.TemporaryDirectory() as folder:
@@ -374,7 +469,7 @@ def self_test():
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 got = main(args)
             failed += got != want
-            print("%-34s exit %d %s" % (name, got, "ok" if got == want else "WRONG, expected %d" % want))
+            print("%-36s exit %d %s" % (name, got, "ok" if got == want else "WRONG, expected %d" % want))
 
         a = write("base.json", base)
         for name, new, want in tests:

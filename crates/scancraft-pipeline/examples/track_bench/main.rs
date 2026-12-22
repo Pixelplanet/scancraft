@@ -141,7 +141,7 @@ fn main() {
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let json = json!({
         "tool": "track_bench",
-        "format": 1,
+        "format": 2,
         "commit": env("TRACK_BENCH_COMMIT").unwrap_or_else(|| "unknown".into()),
         "dirty": env("TRACK_BENCH_DIRTY").map(|v| v == "true"),
         "mode": if args.only.is_some() { "cases" } else if args.quick { "quick" } else { "full" },
@@ -521,7 +521,7 @@ fn summary(case: &Value) -> String {
             .map_or("-".into(), |v| format!("{:.1}", v * 100.0))
     };
     format!(
-        "worst {} deg / {} mm, bad {}, lost {}, tracked {} %, wrong-pose {} %, surface {} / {} mm, coverage {} %",
+        "worst {} deg / {} mm, bad {}, lost {}, tracked {} %, wrong-pose {} %, surface {} / {} mm, coverage {} %, background {} %",
         f("rot_worst_deg", 2),
         f("trans_worst_mm", 1),
         f("bad_frames", 0),
@@ -530,6 +530,7 @@ fn summary(case: &Value) -> String {
         percent("wrong_pose_share"),
         f("surface_median_mm", 2),
         f("surface_p95_mm", 2),
-        percent("coverage")
+        percent("coverage"),
+        percent("scenery_share")
     )
 }

@@ -738,17 +738,23 @@ pub enum Fault {
     LooseRelock,
     FirstSighting,
     CoarseFit,
+    /// True markers enter the map far too late.
+    LateMarkers,
+    /// The turntable plane is never found, so the pass has no crop and keeps the room.
+    NoPlane,
     /// No fault: the marker tracker is replaced as for `FirstSighting`, with the default setting.
     /// Must change nothing.
     SightingsControl,
 }
 
 impl Fault {
-    pub const ALL: [(&'static str, Fault); 5] = [
+    pub const ALL: [(&'static str, Fault); 7] = [
         ("visibility-off", Fault::VisibilityOff),
         ("loose-relock", Fault::LooseRelock),
         ("first-sighting", Fault::FirstSighting),
         ("coarse-fit", Fault::CoarseFit),
+        ("late-markers", Fault::LateMarkers),
+        ("no-plane", Fault::NoPlane),
         ("sightings-control", Fault::SightingsControl),
     ];
 
@@ -899,7 +905,8 @@ fn setup(
             tracker.max_rmse_mm = 3.0;
         }
         Some(Fault::CoarseFit) => tracker.gates_mm = vec![30.0],
-        Some(Fault::FirstSighting | Fault::SightingsControl) | None => {}
+        Some(Fault::NoPlane) => force_no_support(&mut options)?,
+        Some(Fault::FirstSighting | Fault::LateMarkers | Fault::SightingsControl) | None => {}
     }
     if let Some(spec) = &run.tune {
         apply_tune(&mut options, spec)?;
@@ -961,6 +968,7 @@ fn build_pipeline(
     }
     let sightings = match fault {
         Some(Fault::FirstSighting) => Some(1),
+        Some(Fault::LateMarkers) => Some(60),
         Some(Fault::SightingsControl) => Some(MarkerTrackerConfig::default().new_marker_sightings),
         _ => None,
     };

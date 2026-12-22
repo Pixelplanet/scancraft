@@ -82,13 +82,14 @@ fn is_bad((deg, mm): (f64, f64)) -> bool {
     deg > BAD_DEG || mm > BAD_MM
 }
 
-/// How far the sensor has gone round the object since the first frame, degrees, always positive
-/// for a motion that keeps its direction: the azimuth of the true sensor position, unwrapped. (On
-/// a turntable the azimuth itself runs backwards.)
+/// How far the sensor has gone round the object since the first frame, degrees, positive in the
+/// direction the pass takes as a whole: the azimuth of the true sensor position, unwrapped. (On a
+/// turntable the azimuth itself runs backwards. A swaying scanner may start the other way: those
+/// frames are below 0. Folding them up would pair them with the wrong frames one turn later.)
 pub fn true_turns(truth: &[Pose]) -> Vec<f64> {
     let mut total = 0.0f64;
     let mut last: Option<f64> = None;
-    truth
+    let turns: Vec<f64> = truth
         .iter()
         .map(|t| {
             let azimuth = t.t.y.atan2(t.t.x).to_degrees();
@@ -97,9 +98,14 @@ pub fn true_turns(truth: &[Pose]) -> Vec<f64> {
                 total += step - 360.0 * (step / 360.0).round();
             }
             last = Some(azimuth);
-            total.abs()
+            total
         })
-        .collect()
+        .collect();
+    let farthest = turns
+        .iter()
+        .copied()
+        .fold(0.0, |a: f64, b| if b.abs() > a.abs() { b } else { a });
+    turns.iter().map(|t| t * farthest.signum()).collect()
 }
 
 // ------------------------------------------------------------------------------------- input

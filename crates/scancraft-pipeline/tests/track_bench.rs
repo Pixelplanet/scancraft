@@ -436,6 +436,49 @@ fn drift_is_measured_per_turn_in_both_directions() {
     }
 }
 
+/// The sway of `held-fast` first carries the scanner back past its start. Those frames must still
+/// be paired with the ones exactly one turn later.
+#[test]
+fn drift_is_measured_when_the_pass_starts_backwards() {
+    let motion = cases::motion("held-fast");
+    let truth = motion.truth();
+    let turns = metrics::true_turns(&truth);
+    // 0.8 degrees per turn, by the azimuth worked out here (it runs backwards on a turntable).
+    let mut azimuth = 0.0;
+    let added: Vec<f64> = (0..truth.len())
+        .map(|k| {
+            if k > 0 {
+                let (a, b) = (truth[k - 1].t, truth[k].t);
+                azimuth += (a.x * b.y - a.y * b.x)
+                    .atan2(a.x * b.x + a.y * b.y)
+                    .to_degrees();
+            }
+            -0.8 * azimuth / 360.0
+        })
+        .collect();
+    let m = score_poses(
+        &truth,
+        motion.step_deg,
+        |_| 1,
+        |k, t| {
+            Pose {
+                q: DQuat::from_rotation_z(added[k].to_radians()),
+                t: DVec3::ZERO,
+            }
+            .then(t)
+        },
+    );
+    assert!(
+        (number(&m, "drift_deg_per_turn") - 0.8).abs() < 0.02
+            && (number(&m, "err_270_deg") - 0.6).abs() < 0.05,
+        "{m:#}"
+    );
+    assert!(
+        turns.iter().any(|t| *t < -1.0) && turns.last().is_some_and(|t| *t > 360.0),
+        "the motion no longer starts backwards"
+    );
+}
+
 #[test]
 fn coverage_falls_with_the_missing_part() {
     // A tube around the axis, every 0.5 mm, seen by three views; a fourth sees a bit more.
@@ -578,6 +621,41 @@ fn the_case_list_covers_everything() {
 }
 
 // ------------------------------------------------------------------------------------- passes
+
+/// A build that fails must not leave the result of an earlier run to be compared.
+#[test]
+#[cfg(unix)]
+fn a_failed_build_leaves_no_old_result() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("track-bench-test-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    let cargo = dir.join("bin/cargo");
+    std::fs::write(&cargo, "#!/bin/sh\necho 'error: made up' >&2\nexit 101\n").unwrap();
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let old = dir.join("out/track.json");
+    std::fs::create_dir_all(dir.join("out")).unwrap();
+    std::fs::write(&old, "{}").unwrap();
+    let path = format!(
+        "{}:{}",
+        dir.join("bin").display(),
+        std::env::var("PATH").unwrap()
+    );
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let run = std::process::Command::new("bash")
+        .args(["tools/eval/track.sh", "--out"])
+        .arg(dir.join("out"))
+        .current_dir(root)
+        .env("PATH", path)
+        .env("CARGO_TARGET_DIR", dir.join("target"))
+        .output()
+        .unwrap();
+    let left = old.exists();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let said = String::from_utf8_lossy(&run.stderr);
+    assert!(said.contains("did not build"), "{said}");
+    assert_eq!(run.status.code(), Some(1), "{said}");
+    assert!(!left, "the old track.json is still there");
+}
 
 fn run_short(track: Track, noisy: bool, fault: Option<Fault>) -> (PassRun<'static>, Value) {
     static SCENE: OnceLock<Scene<'static>> = OnceLock::new();

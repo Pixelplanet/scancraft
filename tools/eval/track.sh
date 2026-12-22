@@ -52,12 +52,6 @@ case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*) EXE=".exe" ;;
     *) EXE="" ;;
 esac
-PY=$(command -v python3 || command -v python) || die "python3 or python is needed"
-if ! command -v cargo >/dev/null 2>&1 && [ -f "$HOME/.cargo/env" ]; then
-    # shellcheck disable=SC1090,SC1091
-    . "$HOME/.cargo/env"
-fi
-command -v cargo >/dev/null 2>&1 || die "cargo is not on PATH"
 
 # --out is resolved before entering the worktree, so a relative path belongs to the caller.
 if [ -n "$OUT" ]; then
@@ -69,6 +63,16 @@ cd "$ROOT" || die "cannot enter $ROOT"
 case "$OUT/" in
     "$ROOT"/*) die "$OUT is inside the repository; results belong outside it (AGENTS.md)" ;;
 esac
+# A result of an earlier run must not pass for this one's, not even if the build fails below.
+if [ "$SELF$LIST" = "00" ]; then rm -f "$OUT/track.json" || die "cannot remove the old $OUT/track.json"; fi
+
+PY=$(command -v python3 || command -v python) || die "python3 or python is needed"
+if ! command -v cargo >/dev/null 2>&1 && [ -f "$HOME/.cargo/env" ]; then
+    # shellcheck disable=SC1090,SC1091
+    . "$HOME/.cargo/env"
+fi
+command -v cargo >/dev/null 2>&1 || die "cargo is not on PATH"
+
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/target}"
 # Cargo takes the crates another worktree left in a target folder for this one's when they are newer:
 # the benchmark would measure a mixture of two commits. So each worktree gets a folder of its own.
@@ -112,8 +116,7 @@ bench() {
     local dir=$1
     shift
     mkdir -p "$dir" || return 2
-    # A result of an earlier run must not pass for this one's.
-    rm -f "$dir/track.json"
+    rm -f "$dir/track.json" || return 2
     if [ "$TRACE" = "1" ]; then set -- "$@" --trace "$dir/trace"; fi
     if [ -n "$JOBS" ]; then set -- "$@" --jobs "$JOBS"; fi
     "$BIN" --out "$dir/track.json" --seed "$SEED" "$@"
@@ -160,6 +163,13 @@ group() { # NAME CASES FAULT...: the baseline and each fault on the same cases
     done
 }
 group feature feature-table-fast,feature-knock visibility-off loose-relock coarse-fit
-group marker marker-table-normal,global-build-table-normal sightings-control first-sighting
+group marker marker-table-normal,global-build-table-normal sightings-control first-sighting late-markers
+# (The switch that takes the turntable plane away is as old as the colour + geometry options.)
+if [ -n "$CFG" ]; then
+    group crop global-captured-table-normal no-plane
+else
+    log "no-plane left out: this commit cannot switch the turntable plane off"
+fi
+"$PY" -I tools/eval/track_compare.py --self-test > "$OUT/compare-self-test.txt" || { cat "$OUT/compare-self-test.txt"; FAILED=1; }
 if [ "$FAILED" != "0" ]; then log "self-check FAILED"; exit 1; fi
 log "self-check passed: every fault is noticed"
