@@ -387,6 +387,24 @@ mod tests {
     }
 
     #[test]
+    fn a_triangulated_marker_is_suspect_when_either_detection_is() {
+        let g = pop4_geometry();
+        let p = Vec3::new(10.0, 300.0, 5.0);
+        let (l, r) = g.project(p).unwrap();
+        let marker = |x: f32, y: f32, suspect: bool| Marker2D { x, y, area: 100.0, major: 6.0, minor: 6.0, peak: 200.0, contrast: 150.0, suspect };
+        let suspect_of = |ls: bool, rs: bool| {
+            let m = match_stereo(&[marker(l.x, l.y, ls)], &[marker(r.x, r.y, rs)], &g, &StereoConfig::default(), None);
+            assert_eq!(m.len(), 1, "the pair triangulates");
+            assert!((m[0].position - p).length() < 1e-3);
+            m[0].suspect
+        };
+        assert!(!suspect_of(false, false), "neither detection suspect");
+        assert!(suspect_of(true, false), "the left detection suspect");
+        assert!(suspect_of(false, true), "the right detection suspect");
+        assert!(suspect_of(true, true), "both suspect");
+    }
+
+    #[test]
     fn estimates_principal_point_offset_from_depth() {
         // Random texture on a fronto-parallel plane at 300 mm; right image shifted accordingly.
         let g = pop4_geometry();
