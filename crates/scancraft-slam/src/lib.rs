@@ -11,6 +11,7 @@
 //! support ([`surface`]), and keyframes carve away model points they see through ([`carve`]).
 
 pub mod carve;
+pub mod colour_constraints;
 mod fusion;
 pub mod icp;
 pub mod kabsch;
@@ -19,9 +20,11 @@ pub mod surface;
 pub mod voxel_map;
 
 use glam::{Quat, Vec3};
+pub use colour_constraints::{ColourConstraints, ColourObservation};
 pub use icp::{Icp, IcpConfig, IcpResult};
 use point_to_plane::{align, PlaneTarget};
 pub use carve::FreeSpaceView;
+pub use point_to_plane::{align_joint, AlignResult, ColourTerms, JointDiag, JointResult};
 use scancraft_core::{BackProjection, DepthMap, EdgeFilter, ImuSample, PinholeIntrinsics, Point3D, PointCloud, Transform};
 pub use surface::{SurfaceFilter, SurfaceModel, SurfaceUpdate, View, VIEW_ROTATION_MM_PER_RAD};
 pub use voxel_map::{Surfel, VoxelMap};
