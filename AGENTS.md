@@ -940,3 +940,13 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   parallel. Loop rejection blames the wall edge; Align All card uses `shown_wall()`; inherited weak
   walls worded as "hangs on". Wall band 0.8-8 mm changes 0 of 476 ordinary qualities. Two tests made
   to fail on the old code. Timings and numbers: report §8.
+- 2026-12-22 (agent pool, branch `agent/j-20261222-122824-abc3`) — **Marker suspect mode reviewed and
+  reworked** (`docs/reports/2026-12-22-marker-suspects.md`, open-issues 3.6; default stays off). The
+  first review fixes put suspects into the map as provisional entries; that placed frames wrongly
+  when line pieces slid along with the scanner (up to 510 of 1440) and moved a late first map with
+  the rules off. Now the map holds trusted-founded markers only and suspect dots outside it
+  (`Helper`) may complete a pose that map markers check. Simulated: no wrong frame with
+  pieces the rules always distrust; few stickers in view with 75 % suspect sightings lose frames
+  (745 of 2400 kept). `usb-pop4-v1` cross-marker as Dark: 198 fixed frames in off and suspect, 195
+  in reject. Rules off bit-identical to `da421f5` (pinned scenes, 400 random passes).
+  `marker_map_replay` compares fixed frames and poses with the rules off.

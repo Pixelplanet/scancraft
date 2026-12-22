@@ -31,8 +31,9 @@ is kept for its details, with items 1 and 8 superseded.
    real POP 4), plug / unplug over USB, Apply + restart in Scanner Wi-Fi (§4.3, §4.8).
 3. **Marker line-piece rules are off by default** (§3.6): on the top pass they dropped real
    stickers crossed by a laser line (7 -> 32 frames over 2 mm, up to 17 mm). The **suspect mode**
-   (keep and flag instead of reject) is built (2026-12-22, [report](reports/2026-12-22-marker-suspects.md));
-   default stays off until the owner checks his recordings with it.
+   (keep and flag instead of reject) is built and reviewed (2026-12-22,
+   [report](reports/2026-12-22-marker-suspects.md)); it stays off until the owner has compared the
+   modes on his recordings.
 4. **Release 0.4.0 is a draft** ([notes](releases/v0.4.0.md), [steps](releases/CHECKLIST.md)):
    the `[check]` marks need the owner's tests; after the release the old workflow artifacts with
    the GPL-derived decoder are deleted and §4.13 closed.
@@ -979,21 +980,22 @@ Status 2026-12-03 after [UI round](reports/2026-12-01-ui-round.md),
 
 ### 3.6 False marker-map entries from laser lines on the part (user scan 2026-12-15) - reject rules off by default; suspect mode built 2026-12-22, off until checked
 
-**2026-12-22 update — suspect mode built, default still off until the owner checks his recordings**
-([report](reports/2026-12-22-marker-suspects.md), branch `agent/j-20261222-075712-0e3e`). Instead of
-rejecting what the rules distrust, a third mode **suspect** keeps it flagged: `detect_markers`
-returns the rules-off list bit for bit apart from the `suspect` flag (pinned on all pinned scenes);
-a suspect detection is matched, tracked and used for the pose like today when it fits a marker
-already in the map, but it must not found or confirm a new one (newcomer sightings not counted, not
-averaged, still recorded; the first map leaves suspects out while >= 4 trusted remain). Rendered
-end-to-end test: rules off founds all 5 comb pieces (pose error 0.277 mm), suspect mode founds none
-(0.048 mm), all 8 real stickers matched every frame in both modes, a half-suspect new sticker joins
-5 frames later, an always-suspect one never joins (the trade-off to check on the recordings).
-Settings record the mode (`marker_line_pieces` pass field, `capture.json`, env value `suspect`);
-**the default for new passes stays off** — the owner flips `NEW_PASS_LINE_PIECES_MODE` in
-`crates/scancraft-pipeline/src/lib.rs` (one constant) or runs with
-`SCANCRAFT_MARKER_LINE_PIECES=suspect` after checking with `marker_line_pieces_replay --mode suspect`
-and `marker_map_replay --mode suspect` (report §5). Reject mode stays for comparison.
+**2026-12-22 update: suspect mode built and reviewed, default still off until the owner has
+compared the modes on his recordings** (simulated, and one published recording without line pieces) ([report](reports/2026-12-22-marker-suspects.md),
+commands in its §6). `detect_markers` returns the rules-off list bit for bit with a `suspect` flag.
+The map holds markers founded by trusted sightings only. A suspect dot carries the pose where it fits
+a map marker; outside the map it can only help a pose that map markers check. Review findings H1,
+M1-M4 and L1-L6 are fixed; the first fixes (`54c6161`, provisional map entries) placed frames
+wrongly and were replaced.
+- **Open, by design (M5):** with few stickers in view and most sightings suspect, frames are lost
+  rather than placed wrongly: 75 % suspect, six in view keeps 745 of 2400 frames (rules off 2400), 50 %
+  keeps 2360. With line pieces beside them no frame was wrong (rules off: up to 2089 of 2099).
+- **Open:** pieces that the rules trust in one of ten sightings or more can still carry frames
+  away when they stand still first and slide later (at most 11 of 4000 simulated frames at one in
+  ten, 175 at one in four). How often real pieces are trusted, and real stickers suspect, is what the recordings
+  must show (`suspect` column of `marker_line_pieces_replay --mode suspect --csv`).
+- To turn it on: `SCANCRAFT_MARKER_LINE_PIECES=suspect` for a run, or `NEW_PASS_LINE_PIECES_MODE` in
+  `crates/scancraft-pipeline/src/lib.rs` for all new passes.
 
 **2026-12-17 local check on the private recordings (outputs outside the repo,
 `scancraft-eval/release-0.4/`):** replays with the rules off and on, compared with the diagnosis's
