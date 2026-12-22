@@ -139,6 +139,7 @@ thread_local! {
 /// within 1.5 px of the speckle match (the fringe period is several pixels, so the speckle match
 /// selects the right fringe); pixels without a usable phase are dropped, as in the sweep path.
 fn fast_disparity(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImages>, rig: &StereoRig, p: &HybridParams) -> Vec<f32> {
+    let _prof = scancraft_core::prof::span("hybrid.fast");
     let (w, h) = (left.width as usize, left.height as usize);
     let d_min = rig.disparity_from_depth(p.max_mm).floor() as i32 - 1;
     let d_max = rig.disparity_from_depth(p.min_mm).ceil() as i32 + 1;
@@ -148,9 +149,13 @@ fn fast_disparity(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImag
         min_texture: p.min_texture,
         ..Default::default()
     };
+    let matching = scancraft_core::prof::span("hybrid.coarse");
     let prior = MATCHER.with(|m| m.borrow_mut().compute(&left.data, &right.data, w, h, &params));
+    drop(matching);
+    let phase = scancraft_core::prof::span("hybrid.phase");
     let phases = fringes.and_then(|f| Some((PhaseMap::from_images(&f.left)?, PhaseMap::from_images(&f.right)?)));
     let phases = phases.filter(|(pl, _)| pl.width == w && pl.height == h);
+    drop(phase);
     let Some((pl, pr)) = &phases else {
         return median_filter_check(&prior.data, w, h, p.median_tolerance_px);
     };
@@ -183,6 +188,7 @@ fn parabola(input: &SweepInput, x: usize, y: usize, d: i32) -> Option<f32> {
 /// Keeps pixels within `tol` of the median of their valid 5x5 neighbourhood (at least 8 valid
 /// neighbours): removes isolated mismatches and flying pixels.
 fn median_filter_check(d: &[f32], w: usize, h: usize, tol: f32) -> Vec<f32> {
+    let _prof = scancraft_core::prof::span("hybrid.median");
     let mut out = vec![f32::NAN; d.len()];
     let mut window = Vec::with_capacity(25);
     for y in 2..h.saturating_sub(2) {
@@ -209,6 +215,7 @@ fn median_filter_check(d: &[f32], w: usize, h: usize, tol: f32) -> Vec<f32> {
 }
 
 fn disparity_to_depth(disparity: &[f32], width: u32, height: u32, rig: &StereoRig, p: &HybridParams) -> DepthMap {
+    let _prof = scancraft_core::prof::span("hybrid.depth");
     let data = disparity
         .iter()
         .map(|&d| match rig.depth_from_disparity(d) {

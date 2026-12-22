@@ -2008,6 +2008,61 @@ mod tests {
         next: u64,
     }
 
+    /// Feed a private recording at camera cadence through the real latest-frame
+    /// channel, including previews and asynchronous fusion. No device I/O.
+    #[test]
+    #[ignore = "set SCANCRAFT_SPEED_PASS to a recorded Hybrid HD pass"]
+    fn recorded_worker_speed() {
+        use scancraft_driver_revopoint::offline;
+        use std::time::{Duration, Instant};
+        let pass = std::path::PathBuf::from(std::env::var_os("SCANCRAFT_SPEED_PASS").unwrap());
+        let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(pass.join("capture.json")).unwrap()).unwrap();
+        let config: scancraft_driver::ScanConfig = serde_json::from_value(meta["scan_config"].clone()).unwrap();
+        let files = scancraft_io::capture::read_calibration(&pass.join("calibration"), &["camparam.yaml".into()]);
+        let cal = Arc::new(offline::calibration_from_files(&files).unwrap());
+        let open = |name| std::io::BufReader::new(std::fs::File::open(pass.join(name)).unwrap());
+        let mut clip = Vec::new();
+        offline::decode_recording(&config, cal, open("raw.bin"), Some(open("raw_rgb.bin")), |frame| {
+            clip.push(frame);
+            clip.len() < 240
+        }).unwrap();
+        assert!(clip.iter().any(|f| f.color.is_some()));
+        let start_ms = clip[0].timestamp_ms;
+        let frames = clip.len();
+        let worker = WorkerConfig {
+            point_pitch_mm: config.accuracy.point_pitch_mm(),
+            min_mm: meta["settings"]["min_mm"].as_f64().unwrap_or(150.) as f32,
+            max_mm: meta["settings"]["max_mm"].as_f64().unwrap_or(450.) as f32,
+            ..worker_config()
+        };
+        let tracker = new_tracker(&worker);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (send, input) = scancraft_driver::latest_frames(Arc::new(Default::default()));
+        let (ui, mut updates) = mpsc::channel(2);
+        let live = Arc::new(LiveAiState::with_backend(Arc::new(BrokenBackend)));
+        let capture = crate::capture::CaptureLog::shared();
+        capture.lock().unwrap().record.captures.push(Default::default());
+        scancraft_core::prof::set_enabled(true);
+        let task = rt.spawn(scan_worker(input, ui, worker, config, tracker.clone(),
+            Arc::new(AtomicBool::new(false)), live, Some((capture, 0)), MarkerPlan::default()));
+        rt.spawn(async move { while updates.recv().await.is_some() {} });
+        let start = Instant::now();
+        for f in clip {
+            let due = Duration::from_millis(f.timestamp_ms.saturating_sub(start_ms));
+            std::thread::sleep(due.saturating_sub(start.elapsed()));
+            assert!(send(f));
+        }
+        let stop = Instant::now();
+        drop(send);
+        rt.block_on(task).unwrap();
+        tracker.lock().unwrap().flush();
+        scancraft_core::prof::set_enabled(false);
+        println!("input {frames}, feed {:.3}s, drain {:.3}s", stop.duration_since(start).as_secs_f64(), stop.elapsed().as_secs_f64());
+        for (name, calls, ms) in scancraft_core::prof::take_report() {
+            println!("PROF {name} calls {calls} total {ms:.0} ms mean {:.2}", ms / calls as f64);
+        }
+    }
+
     fn worker_config() -> WorkerConfig {
         WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None, laser_metro: None, live_mask_off: None, transport: None, marker_line_pieces: false, colour_geometry_version: None }
     }

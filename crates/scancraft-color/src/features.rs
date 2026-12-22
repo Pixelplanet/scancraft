@@ -141,6 +141,7 @@ fn describe(smooth: &Gray, pos: Vec2, angle: f32) -> [u64; 4] {
 
 /// Detects and describes features.
 pub fn detect(img: &Gray, config: &FeatureConfig) -> Vec<Feature> {
+    let _prof = scancraft_core::prof::span("color.detect");
     let (w, h) = (img.width, img.height);
     if w <= 2 * BORDER || h <= 2 * BORDER {
         return Vec::new();
@@ -208,6 +209,7 @@ pub fn match_features(
     ratio: f32,
     allowed: impl Fn(usize, usize) -> bool + Sync,
 ) -> Vec<(usize, usize, u32)> {
+    let _prof = scancraft_core::prof::span("color.match");
     use rayon::prelude::*;
     let best_for = |a: &[Feature], b: &[Feature], swap: bool| -> Vec<Option<(usize, u32)>> {
         a.par_iter()
