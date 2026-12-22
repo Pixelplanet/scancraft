@@ -1200,26 +1200,18 @@ fn print_object_errors(label: &str, run: &SceneRun) {
     println!("  fit_start: {}", run.metrics.fit_start_str());
 }
 
-/// SC2W weak stretches (brief item 4): the scene must contain runs of 10-15 consecutive frames
-/// whose colour matches stay in the brief's 8-24 band (at SC2's 0.25 deg a frame the 3 deg
-/// profile window is 12 frames, recurring every 30 deg = 120 frames). Asserted at the stage-1
-/// and stage-2 option sets, where the brief's defect and fix are measured: the washout only
-/// shows as a match drop when the keyframe map holds full-contrast keyframes. At baseline the
-/// tracker keeps one keyframe per frame, so inside a window it matches against keyframes that
-/// are themselves washed out (same dots, same appearance) and the matches stay above the band —
-/// measured baseline runs [(42, 12), (408, 1)], one stretch; at stage 1 [(39, 12), (402, 14)],
-/// at stage 2 [(40, 11), (402, 14)] (plus map-sparsity runs early in the pass, e.g. (13, 23)).
+/// SC2W's washout must give runs of 10-15 frames with only 8-24 colour matches (its 3 degree
+/// window is 12 frames, every 120 frames). A property of the scene, so asserted with the stage-1
+/// tracker it was tuned on; the baseline matches against keyframes that are washed out like the
+/// frame, and stage 2 finds more matches in the same frames.
 #[test]
 #[ignore]
 fn cg_sc2w_weak_stretches_in_the_match_band() {
-    for (label, opts) in [("s1", anchor_edge()), ("s2", only("anchor,edge,joint"))] {
-        let run = run_scene(&sc2w(480), &opts);
-        let runs = match_runs(&run.recs, 8, 24);
-        println!("SC2W {label} match runs (8-24): {runs:?}");
-        print_object_errors(&format!("SC2W {label}"), &run);
-        let in_band = runs.iter().filter(|(_, len)| (10..=15).contains(len)).count();
-        assert!(in_band >= 2, "SC2W at {label} must show stretches of 10-15 frames with 8-24 matches, got {runs:?}");
-    }
+    let run = run_scene(&sc2w(480), &anchor_edge());
+    let runs = match_runs(&run.recs, 8, 24);
+    print_object_errors("SC2W s1", &run);
+    let in_band = runs.iter().filter(|(_, len)| (10..=15).contains(len)).count();
+    assert!(in_band >= 2, "SC2W must show stretches of 10-15 frames with 8-24 matches, got {runs:?}");
 }
 
 /// SC2W at stage 1 vs stage 2 (brief item 4): the owner's object-error metric and the
@@ -1438,6 +1430,10 @@ fn cg_probe() {
         "SC60n" => sc60n(n(600)),
         "SHH" => shh(n(300)),
         "SCS" => scs(n(480)),
+        "F-SC2" => SceneSpec { config: feature_config(TurntableMode::TurntableContinuous), ..sc2(n(120)) }.with_name("F-SC2"),
+        "SXC" => sxc(n(480)),
+        // Marker tracking, handheld: the other mode with hints and fixed poses.
+        "M-SHH" => SceneSpec { config: ScanConfig { tracking: TrackingMode::Marker, ..shh(1).config }, motion: MockMotion::default(), near: 150.0, far: 450.0, ..shh(n(120)) }.with_name("M-SHH"),
         "SLE" => live_even(n(60)),
         "SLU" => live_uneven(n(60)),
         "SLS" => live_stops(n(60)),
@@ -1448,4 +1444,10 @@ fn cg_probe() {
     let run = run_scene_from(&spec, &options, std::env::var_os("CG_TRUTH").is_some());
     print_object_errors(&format!("{name} [{}]", std::env::var("CG_SPEC").unwrap_or_default()), &run);
     println!("  disagreed {} | accept {}", run.metrics.colour_disagreed, run.metrics.accept_kind_str());
+    // Two builds that give the same line gave the same poses, bit for bit.
+    let bits = run.recs.iter().flat_map(|r| {
+        let (t, q) = (r.est.translation, r.est.rotation);
+        [t.x, t.y, t.z, q.x, q.y, q.z, q.w].map(f32::to_bits).into_iter().chain([r.lost as u32, r.skipped as u32, r.keyframe as u32])
+    });
+    println!("  pose bits {:016x}", bits.fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)));
 }
