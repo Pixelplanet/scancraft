@@ -192,8 +192,8 @@ fault because of quality metrics, and replacing the marker tracker with the defa
 
 - **Two full runs of the same code give the same numbers** in all 39 cases, apart from times.
 - **Another noise seed moves Feature and Color a lot** (table in section 2), marker modes little. The limits are at
-  least 1.5 times the largest change between seeds 1, 2 and 3. From the brief's starting values three general limits
-  had to be raised: median rotation 0.03 → 0.035°, median position 0.15 → 0.26 mm, coverage 1 → 1.2 points. The
+  least 1.5 times the largest change between seeds 1, 2 and 3. Three general limits
+  had to be raised from the values planned at the start: median rotation 0.03 → 0.035°, median position 0.15 → 0.26 mm, coverage 1 → 1.2 points. The
   others stayed. 28 of the 39 cases have limits of their own (`UNSTABLE` in `track_compare.py`).
 - **Consequence:** on one seed a few Feature and Color limits are so wide that nothing can cross them (for
   example the wrong-pose share of `feature-hand-fast`). The comparison is sharp for marker modes, `color-hand-normal`,
@@ -240,7 +240,7 @@ run, and the file restored:
 | `a_short_marker_pass_is_good_and_repeatable` | another seed in the second run | the two results differ |
 | `markers_taken_at_first_sight_put_false_ones_into_the_map` | the fault keeps the default setting | 0 false markers normally, 0 with the fault |
 
-`track_compare.py --self-test` checks 25 hand-made inputs, among them every one the brief lists.
+`track_compare.py --self-test` checks 25 hand-made inputs, among them every kind of input the task named.
 
 ## 8. What the numbers do not say
 
@@ -275,7 +275,7 @@ Findings for the tracker, nothing fixed here:
 2. Re-lock on the wrong side of the object (`feature-covered`, `feature-knock`).
 3. Drift when the turntable turns in small steps.
 4. The search for a lost pose on the turntable takes seconds per frame.
-5. Global Marker with a map in other coordinates, such as an imported Revo map, loses most of the object.
+5. Global Marker with a map in other coordinates (probably also an imported Revo map) loses most of the object.
 
 For the benchmark:
 
