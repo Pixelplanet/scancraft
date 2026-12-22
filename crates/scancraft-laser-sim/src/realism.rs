@@ -1,8 +1,8 @@
 //! The flat patches of the recording, drawn: same rig, model, distance, tilt and brightness.
 
-use crate::measure::{Measure, Noise, Patch, Plane, View};
+use crate::measure::{percentile, Measure, Noise, Patch, Plane, View};
 use crate::render::{finish, sensor_frame, Exposure, Optics};
-use crate::rig::SimRig;
+use crate::rig::{SimRig, WIDTH};
 use crate::run::Scanner;
 use crate::scene::{plate, Look, Scene};
 use crate::sheets::Shot;
@@ -11,40 +11,66 @@ use glam::{DQuat, DVec3};
 use rayon::prelude::*;
 use scancraft_synth::Rigid;
 
-/// Fill and room light on the paper of the recording, grey over black (measured between lines).
+/// Fill and room light on the paper of the recording, grey over black (measured between
+/// lines of the tuning direction).
 pub const PAPER_FILL: f64 = 25.0;
 
-/// A plate in the patch's plane, 15 mm larger than its outline.
-pub fn patch_scene(rig: &SimRig, patch: &Patch, plane: Plane, look: Look) -> Scene {
-    let corners: Vec<DVec3> = patch
-        .outline
+/// First and last raw row of the lines that cross the patch (median over the plain detector's
+/// chains with at least 15 rows inside it): where the paper ends.
+pub fn line_rows(views: &[View], patch: &Patch) -> Option<(f64, f64)> {
+    let mut ends = [Vec::new(), Vec::new()];
+    for c in views.iter().flat_map(|v| &v.plain[0]) {
+        if c.raw.iter().filter(|p| patch.contains_left(p.0 as f64, p.1 as f64)).count() >= 15 {
+            let rows = c.raw.iter().map(|p| p.1 as f64);
+            ends[0].push(rows.clone().fold(f64::INFINITY, f64::min));
+            ends[1].push(rows.fold(0.0, f64::max));
+        }
+    }
+    (!ends[0].is_empty()).then(|| (percentile(&mut ends[0], 0.5), percentile(&mut ends[1], 0.5)))
+}
+
+/// The patch's plane, lit between two raw rows of the left image (`rows`), 150 px wider than the
+/// outline to both sides.
+pub fn patch_scene(rig: &SimRig, patch: &Patch, plane: Plane, rows: (f64, f64), look: Look) -> Scene {
+    let (lo, hi) = patch.outline.iter().fold((f64::INFINITY, 0f64), |(a, b), p| (a.min(p.x), b.max(p.x)));
+    let (lo, hi) = ((lo - 150.0).max(0.0), (hi + 150.0).min(WIDTH as f64 - 1.0));
+    let turn = DQuat::from_rotation_arc(DVec3::Z, plane.normal);
+    let corners: Vec<DVec3> = [(lo, rows.0), (hi, rows.0), (hi, rows.1), (lo, rows.1)]
         .iter()
         .map(|p| {
-            let (u, v) = rig.rectify(0, p.x, p.y);
+            let (u, v) = rig.rectify(0, p.0, p.1);
             let ray = rig.ray(0, u, v);
-            ray * (plane.offset / plane.normal.dot(ray))
+            turn.inverse() * (ray * (plane.offset / plane.normal.dot(ray)))
         })
         .collect();
-    let turn = DQuat::from_rotation_arc(DVec3::Z, plane.normal);
-    let local: Vec<DVec3> = corners.iter().map(|c| turn.inverse() * *c).collect();
-    let lo = local.iter().fold(DVec3::INFINITY, |a, b| a.min(*b));
-    let hi = local.iter().fold(DVec3::NEG_INFINITY, |a, b| a.max(*b));
-    let half = 0.5 * (hi - lo) + DVec3::splat(15.0);
-    Scene::new(&patch.name, plate(half.x, half.y, 2.0), Rigid::new(turn, turn * (0.5 * (lo + hi))), true, move |_, _| look)
+    let lo = corners.iter().fold(DVec3::INFINITY, |a, b| a.min(*b));
+    let hi = corners.iter().fold(DVec3::NEG_INFINITY, |a, b| a.max(*b));
+    let (mid, half) = (0.5 * (lo + hi), 0.5 * (hi - lo) + DVec3::splat(1.0));
+    let sheet = Patch::new("lit", &corners.iter().map(|c| (c.x - mid.x, c.y - mid.y)).collect::<Vec<_>>());
+    let look = move |p: DVec3, _| if sheet.contains_left(p.x, p.y) { look } else { Look::matt(0.0) };
+    Scene::new(&patch.name, plate(half.x, half.y, 2.0), Rigid::new(turn, turn * mid), true, look)
+}
+
+/// A patch as it is drawn: which raw rows its lines cover, and how it reflects.
+#[derive(Clone)]
+pub struct Drawn {
+    pub patch: Patch,
+    pub rows: (f64, f64),
+    pub look: Look,
 }
 
 /// The recording's numbers for drawn pairs of the same patches: every speckle seed gives two
 /// frames that differ only in sensor noise.
-pub fn simulate(scanner: &Scanner, patches: &[(Patch, Look)], shot: Shot, optics: &Optics, seeds: u64) -> (Measure, Noise) {
+pub fn simulate(scanner: &Scanner, patches: &[Drawn], shot: Shot, optics: &Optics, seeds: u64, fill: f64) -> (Measure, Noise) {
     let mut total = (Measure::default(), Noise::default());
-    for (i, (patch, look)) in patches.iter().enumerate() {
-        let scene = patch_scene(&scanner.rig, patch, patch.plane.expect("a patch with a plane"), *look);
-        let clean = scanner.draw(&scene, shot, optics, PAPER_FILL);
+    for (i, Drawn { patch, rows, look }) in patches.iter().enumerate() {
+        let scene = patch_scene(&scanner.rig, patch, patch.plane.expect("a patch with a plane"), *rows, *look);
+        let clean = scanner.draw(&scene, shot, optics, fill);
         let runs: Vec<(Measure, Noise)> = (0..seeds)
             .into_par_iter()
             .map(|seed| {
                 let view = |frame: u64| {
-                    let e = Exposure { shot, fill: PAPER_FILL, scene_seed: 100 * seed + i as u64, frame_seed: 1000 * seed + 10 * i as u64 + frame };
+                    let e = Exposure { shot, fill, scene_seed: 100 * seed + i as u64, frame_seed: 1000 * seed + 10 * i as u64 + frame };
                     let f = sensor_frame(&scanner.rig, shot, &finish(&clean, optics, &e), frame);
                     View::new(&mut depth_source(crate::render::pattern_of(shot), &scanner.model), &f).expect("a laser frame")
                 };
