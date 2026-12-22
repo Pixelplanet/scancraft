@@ -148,6 +148,11 @@ impl Motion {
         MockDevice::scan_truth(&self.render_config(), &self.mock, index)
     }
 
+    /// The exact pose of every frame of the pass.
+    pub fn truth(&self) -> Vec<Pose> {
+        self.sources.iter().map(|&i| Pose::of(&self.truth_of(i))).collect()
+    }
+
     /// One thing to render per frame of the pass; frames that show the same are equal.
     fn views(&self) -> Vec<View> {
         let mut previous: Option<(Transform, u64)> = None;
@@ -233,8 +238,7 @@ pub struct SceneFacts {
 
 impl<'a> Scene<'a> {
     pub fn new(motion: &'a Motion, frames: Vec<&'a SensorFrame>) -> Self {
-        let truth = motion.sources.iter().map(|&i| Pose::of(&motion.truth_of(i))).collect();
-        Self { motion, frames, truth }
+        Self { motion, frames, truth: motion.truth() }
     }
 
     /// The clean depth of frame `k` in the depth window, at its true pose; every `step`-th pixel.
@@ -737,7 +741,7 @@ pub fn run_pass<'a>(case: &Case, scene: &'a Scene, cells: &'a [DVec3], map: Opti
         let volume_before = pipeline.selects_volume();
         let start = Instant::now();
         let status = pipeline.process(&frame, &mut tracker);
-        times_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        times_ms.push((k, start.elapsed().as_secs_f64() * 1000.0));
         outcomes[k] = match status {
             _ if motion.covered.contains(&k) => Outcome::Blanked,
             None => Outcome::Skipped,

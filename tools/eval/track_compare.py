@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""Compares two runs of the tracking benchmark (tools/eval/track.sh) and says better or worse.
+
+  track_compare.py BASE NEW [--time-limit PCT]   what changed, worse first, then better
+  track_compare.py --spread RUN1 RUN2 [RUN3 ...] change between runs with different seeds
+  track_compare.py --self-test
+
+BASE, NEW and RUN are result files or the folders track.sh wrote (track.json inside).
+Exit 0: no limit crossed; 1: a limit crossed, or a case of BASE missing or failed in NEW;
+2: unreadable file, or two runs that cannot be compared (mode, seed, noise or scene differ).
+What the numbers mean: tools/eval/TRACKING.md.
+"""
+import json
+import math
+import os
+import sys
+
+# metric: (label, absolute limit, relative limit, decimals, factor for printing, unit, higher is better)
+# A change counts when it is larger than max(absolute, relative * BASE).
+LIMITS = {
+    "rot_worst_deg": ("worst rotation", 0.10, 0.15, 2, 1, "deg", False),
+    "trans_worst_mm": ("worst position", 0.5, 0.15, 2, 1, "mm", False),
+    "rot_median_deg": ("median rotation", 0.03, 0.10, 3, 1, "deg", False),
+    "trans_median_mm": ("median position", 0.15, 0.10, 2, 1, "mm", False),
+    "err_270_deg": ("error at 270 deg, rotation", 0.10, 0.15, 2, 1, "deg", False),
+    "err_270_mm": ("error at 270 deg, position", 0.5, 0.15, 2, 1, "mm", False),
+    "drift_deg_per_turn": ("drift per turn, rotation", 0.10, 0.15, 2, 1, "deg", False),
+    "drift_mm_per_turn": ("drift per turn, position", 0.5, 0.15, 2, 1, "mm", False),
+    "bad_frames": ("bad frames", 2, 0.10, 0, 1, "", False),
+    "lost": ("lost frames", 2, 0.10, 0, 1, "", False),
+    "lost_longest": ("longest loss", 2, 0.10, 0, 1, "frames", False),
+    "tracked_share": ("tracked share", 0.01, 0, 1, 100, "%", True),
+    "first_pose_frame": ("first pose", 3, 0, 0, 1, "frame", False),
+    "wrong_pose_share": ("wrong-pose share", 0.005, 0, 2, 100, "%", False),
+    "surface_median_mm": ("surface median", 0.02, 0.05, 3, 1, "mm", False),
+    "surface_p95_mm": ("surface p95", 0.05, 0.08, 3, 1, "mm", False),
+    "surface_over_1mm_share": ("surface over 1 mm", 0.005, 0.20, 2, 100, "%", False),
+    "coverage": ("coverage", 0.01, 0, 1, 100, "%", True),
+    "map_false": ("false map markers", 1, 0, 0, 1, "", False),
+}
+
+# Cases that jump between seeds get limits of their own: {case: {metric: absolute limit}}. The
+# reasons and the measured jumps are in docs/reports/2026-12-22-tracking-benchmark.md.
+UNSTABLE = {}
+
+TIMES = ("time_ms_median", "time_ms_p95", "fusion_wait_ms")
+# What must be equal for two runs to be comparable.
+SAME = ("format", "mode", "seed", "noise")
+
+
+class Unusable(Exception):
+    """Exit 2."""
+
+
+def load(path):
+    if os.path.isdir(path):
+        path = os.path.join(path, "track.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            run = json.load(f)
+        for case in run["cases"]:
+            case["name"], case["metrics"], case["motion"], case["error"]  # must exist
+        run["motions"], run["mode"], run["seed"], run["noise"]
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise Unusable("cannot read %s: %s %s" % (path, type(e).__name__, e))
+    return run
+
+
+def check_comparable(base, new, seed=True):
+    for key in SAME:
+        if (seed or key != "seed") and base.get(key) != new.get(key):
+            raise Unusable("the runs do not match: %s is %s and %s" % (key, base.get(key), new.get(key)))
+    for motion, facts in base["motions"].items():
+        other = new["motions"].get(motion)
+        if other and other["scene_hash"] != facts["scene_hash"]:
+            raise Unusable("the simulated scene '%s' differs between the runs (scene_hash): a changed "
+                           "simulator must not be read as a changed tracker" % motion)
+
+
+def limit_for(case, metric, base, limits=None):
+    _, absolute, relative = (limits or LIMITS)[metric][:3]
+    absolute = UNSTABLE.get(case, {}).get(metric, absolute)
+    return max(absolute, relative * abs(base))
+
+
+def cell(metric, value):
+    if value is None:
+        return "none"
+    _, _, _, digits, factor, unit, _ = LIMITS[metric]
+    return ("%.*f %s" % (digits, value * factor, unit)).strip()
+
+
+def judge(case, metric, a, b):
+    """(+1 worse, -1 better, 0 within the limit; size of the change in limits)."""
+    if a is None and b is None:
+        return 0, 0.0
+    if b is None:
+        return 1, math.inf
+    if a is None:
+        return -1, math.inf
+    change = a - b if LIMITS[metric][6] else b - a
+    limit = limit_for(case, metric, a)
+    # (0.30 - 0.20 is a hair more than 0.10 in floating point.)
+    if abs(change) <= limit * (1 + 1e-9) + 1e-12:
+        return 0, abs(change) / limit
+    return (1 if change > 0 else -1), abs(change) / limit
+
+
+def describe(run):
+    parts = ["commit %s%s" % (str(run.get("commit"))[:10], " + local changes" if run.get("dirty") else ""),
+             "%s set" % run["mode"], "seed %s" % run["seed"], "%s jobs on %s cores" % (run.get("jobs"), run.get("cores"))]
+    parts += ["%s %s" % (key, run[key]) for key in ("tune", "fault") if run.get(key)]
+    return ", ".join(parts)
+
+
+def table(title, rows):
+    print("\n### %s\n" % title)
+    if not rows:
+        print("Nothing.")
+        return
+    print("| Case | Metric | Base | New | Change / limit |")
+    print("| --- | --- | --- | --- | --- |")
+    for size, case, metric, a, b in sorted(rows, key=lambda r: (-r[0], r[1], r[2])):
+        note = " (own limit)" if metric in UNSTABLE.get(case, {}) else ""
+        print("| %s | %s | %s | %s | %s%s |" % (case, LIMITS[metric][0], cell(metric, a), cell(metric, b),
+                                            "-" if math.isinf(size) else "%.1f x" % size, note))
+
+
+def compare(base, new, time_limit=None):
+    check_comparable(base, new)
+    print("Base: %s\nNew:  %s" % (describe(base), describe(new)))
+    old = {c["name"]: c for c in base["cases"]}
+    now = {c["name"]: c for c in new["cases"]}
+    worse, better, problems, slow = [], [], [], []
+    identical = 0
+    for name, a in old.items():
+        b = now.get(name)
+        if b is None:
+            problems.append("`%s` is missing in the new run" % name)
+            continue
+        if b["error"]:
+            if not a["error"]:
+                problems.append("`%s` gives no result any more: %s" % (name, b["error"]))
+            continue
+        if a["error"]:
+            print("\n`%s` gives a result again (base: %s)" % (name, a["error"]))
+            continue
+        same = True
+        for metric in LIMITS:
+            x, y = a["metrics"].get(metric), b["metrics"].get(metric)
+            same = same and x == y
+            verdict, size = judge(name, metric, x, y)
+            if verdict:
+                (worse if verdict > 0 else better).append((size, name, metric, x, y))
+        identical += same
+        for metric in TIMES[:1]:
+            x, y = a["metrics"].get(metric), b["metrics"].get(metric)
+            if time_limit is not None and x and y and y > x * (1 + time_limit / 100.0):
+                slow.append("`%s`: %.0f -> %.0f ms per frame" % (name, x, y))
+    table("Worse", worse)
+    table("Better", better)
+    print("\n%d of %d cases have exactly the same quality numbers." % (identical, len(old)))
+    extra = [n for n in now if n not in old]
+    if extra:
+        print("\nOnly in the new run: %s" % ", ".join(extra))
+    times(old, now, base, new)
+    if problems:
+        print("\n### Missing\n\n" + "\n".join("- " + p for p in problems))
+    if slow:
+        print("\n### Slower than the limit of %g %%\n\n" % time_limit + "\n".join("- " + s for s in slow))
+    failed = bool(worse or problems or slow)
+    print("\nResult: %s" % ("WORSE (%d limits crossed, %d cases missing)" % (len(worse) + len(slow), len(problems)) if failed else "no limit crossed"))
+    return 1 if failed else 0
+
+
+def times(old, now, base, new):
+    both = [n for n in old if n in now and old[n]["metrics"].get("time_ms_median") and now[n]["metrics"].get("time_ms_median")]
+    if not both:
+        return
+    ratios = sorted(now[n]["metrics"]["time_ms_median"] / old[n]["metrics"]["time_ms_median"] for n in both)
+    fair = base.get("jobs") == new.get("jobs") == 1 and base.get("cores") == new.get("cores")
+    print("\nTime per frame, new / base: median %.2f, from %.2f to %.2f over the cases%s." % (
+        ratios[len(ratios) // 2], ratios[0], ratios[-1], "" if fair else " (not comparable: that needs --jobs 1 on the same kind of machine)"))
+
+
+def spread(runs):
+    """Largest change of each metric between any two seeds."""
+    for r in runs[1:]:
+        check_comparable(runs[0], r, seed=False)
+    seeds = [r["seed"] for r in runs]
+    if len(set(seeds)) != len(seeds):
+        raise Unusable("--spread needs runs with different seeds, got %s" % seeds)
+    print("Seeds %s, commit %s\n" % (seeds, str(runs[0].get("commit"))[:10]))
+    by_name = [{c["name"]: c["metrics"] for c in r["cases"] if not c["error"]} for r in runs]
+    names = [n for n in by_name[0] if all(n in b for b in by_name)]
+    over = {}
+    print("| Metric | Largest change | in case | Second | in case | Limit there | Cases over 2/3 of the limit |")
+    print("| --- | --- | --- | --- | --- | --- | --- |")
+    for metric in LIMITS:
+        rows = []
+        for n in names:
+            v = [b[n].get(metric) for b in by_name]
+            if any(x is None for x in v):
+                if not all(x is None for x in v):
+                    over.setdefault(n, []).append("%s %s" % (LIMITS[metric][0], " / ".join(cell(metric, x) for x in v)))
+                continue
+            change = max(v) - min(v)
+            limit = limit_for(n, metric, min(v))
+            rows.append((change, n, limit))
+            # Limits must be at least 1.5 times what a new seed does.
+            if change * 1.5 > limit:
+                over.setdefault(n, []).append("%s %s" % (LIMITS[metric][0], " / ".join(cell(metric, x) for x in v)))
+        rows.sort(key=lambda r: (-r[0], r[1]))
+        if not rows:
+            continue
+        rows.append((0.0, "-", 0.0))
+        count = sum(1 for c, _, l in rows if c * 1.5 > l)
+        print("| %s | %s | %s | %s | %s | %s | %d |" % (LIMITS[metric][0], cell(metric, rows[0][0]), rows[0][1], cell(metric, rows[1][0]), rows[1][1], cell(metric, rows[0][2]), count))
+    print("\nCases where a new seed moves a metric by more than 2/3 of its limit (values per seed):\n")
+    for n, metrics in sorted(over.items(), key=lambda kv: -len(kv[1])):
+        print("- `%s`: %s" % (n, "; ".join(metrics)))
+    if not over:
+        print("None.")
+    return 0
+
+
+# ----------------------------------------------------------------------------------- self-test
+
+def self_test():
+    import contextlib
+    import copy
+    import io
+    import tempfile
+
+    metrics = {m: 1.0 for m in LIMITS}
+    metrics.update(rot_worst_deg=0.2, tracked_share=0.9, coverage=0.9, bad_frames=4, time_ms_median=50.0, drift_deg_per_turn=None)
+    base = {"format": 1, "mode": "full", "seed": 1, "noise": {"depth_sigma_mm": 0.25}, "motions": {"m": {"scene_hash": "a"}},
+            "cases": [{"name": n, "motion": "m", "error": None, "metrics": dict(metrics)} for n in ("one", "two")]}
+
+    def changed(**values):
+        run = copy.deepcopy(base)
+        run["cases"][1]["metrics"].update(values)
+        return run
+
+    def edited(edit):
+        run = copy.deepcopy(base)
+        edit(run)
+        return run
+
+    tests = [
+        ("equal runs", base, 0),
+        ("just inside the limit", changed(rot_worst_deg=0.2999), 0),
+        ("just outside the limit", changed(rot_worst_deg=0.3001), 1),
+        ("much better", changed(rot_worst_deg=0.01), 0),
+        ("coverage falls", changed(coverage=0.85), 1),
+        ("coverage rises", changed(coverage=0.95), 0),
+        ("tracked share falls", changed(tracked_share=0.88), 1),
+        ("a number becomes null", changed(rot_worst_deg=None), 1),
+        ("null becomes a number", changed(drift_deg_per_turn=5.0), 0),
+        ("only times change", changed(time_ms_median=500.0, time_ms_p95=9.0), 0),
+        ("another commit, tune and fault", edited(lambda r: r.update(commit="x", tune="anchor", fault="coarse-fit")), 0),
+        ("missing case", edited(lambda r: r["cases"].pop()), 1),
+        ("failed case", edited(lambda r: r["cases"][0].update(error="boom", metrics={})), 1),
+        ("extra case", edited(lambda r: r["cases"].append(dict(r["cases"][0], name="three"))), 0),
+        ("another seed", edited(lambda r: r.update(seed=2)), 2),
+        ("another mode", edited(lambda r: r.update(mode="quick")), 2),
+        ("another noise", edited(lambda r: r["noise"].update(depth_sigma_mm=0.1)), 2),
+        ("another scene", edited(lambda r: r["motions"]["m"].update(scene_hash="b")), 2),
+        ("broken file", "{ not json", 2),
+        ("not a result file", {"cases": 3}, 2),
+    ]
+    failed = 0
+    with tempfile.TemporaryDirectory() as folder:
+        def write(name, content):
+            path = os.path.join(folder, name)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(content if isinstance(content, str) else json.dumps(content))
+            return path
+
+        def check(name, args, want):
+            nonlocal failed
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                got = main(args)
+            failed += got != want
+            print("%-34s exit %d %s" % (name, got, "ok" if got == want else "WRONG, expected %d" % want))
+
+        a = write("base.json", base)
+        for name, new, want in tests:
+            check(name, [a, write("new.json", new)], want)
+        slower = write("new.json", changed(time_ms_median=80.0))
+        check("times with --time-limit 50", [a, slower, "--time-limit", "50"], 1)
+        check("times with --time-limit 70", [a, slower, "--time-limit", "70"], 0)
+        check("missing file", [a, os.path.join(folder, "none.json")], 2)
+        check("--spread, other seed", ["--spread", a, write("s2.json", edited(lambda r: r.update(seed=2)))], 0)
+        check("--spread, same seed", ["--spread", a, a], 2)
+    print("self-test: %s" % ("%d wrong" % failed if failed else "all right"))
+    return 1 if failed else 0
+
+
+def main(args):
+    args = list(args)
+    try:
+        if args == ["--self-test"]:
+            return self_test()
+        if args[:1] in (["-h"], ["--help"]):
+            print(__doc__.strip())
+            return 0
+        if args[:1] == ["--spread"] and len(args) >= 3:
+            return spread([load(p) for p in args[1:]])
+        time_limit = None
+        if "--time-limit" in args:
+            i = args.index("--time-limit")
+            try:
+                time_limit = float(args[i + 1])
+            except (IndexError, ValueError):
+                raise Unusable("--time-limit needs a number of percent")
+            del args[i:i + 2]
+        if len(args) != 2 or any(a.startswith("-") for a in args):
+            raise Unusable("usage: track_compare.py BASE NEW [--time-limit PCT] | --spread RUN1 RUN2 ... | --self-test")
+        return compare(load(args[0]), load(args[1]), time_limit)
+    except Unusable as e:
+        print("track_compare.py: %s" % e, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

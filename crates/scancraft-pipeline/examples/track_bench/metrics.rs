@@ -142,8 +142,8 @@ pub struct PassRun<'a> {
     pub shape: Shape,
     /// See [`coverage_cells`].
     pub cells: &'a [DVec3],
-    /// Time around each `process` call, ms.
-    pub times_ms: Vec<f64>,
+    /// Time around each `process` call with the place of its frame, ms.
+    pub times_ms: Vec<(usize, f64)>,
     pub fusion_wait_ms: f64,
 }
 
@@ -188,7 +188,7 @@ pub fn score(run: &PassRun) -> Value {
         }
         _ => (Value::Null, Value::Null),
     };
-    let times = sorted(run.times_ms.iter().copied());
+    let times = sorted(run.times_ms.iter().map(|t| t.1));
 
     json!({
         "rot_worst_deg": number(rot.last().copied()),
@@ -462,7 +462,8 @@ pub fn trace(run: &PassRun) -> String {
         Anchor::FirstPose => first.unwrap_or(Pose::IDENTITY),
     };
     let stored: HashMap<usize, usize> = run.stored.iter().map(|s| (s.frame, s.points)).collect();
-    let mut out = String::from("frame,turn_deg,state,rot_deg,trans_mm,stored_points\n");
+    let times: HashMap<usize, f64> = run.times_ms.iter().copied().collect();
+    let mut out = String::from("frame,turn_deg,state,rot_deg,trans_mm,stored_points,ms\n");
     for (k, o) in run.outcomes.iter().enumerate() {
         let (state, error) = match o {
             Outcome::Tracked(p) => ("tracked", Some(pose_error(&a.then(p), &run.truth[k]))),
@@ -475,7 +476,7 @@ pub fn trace(run: &PassRun) -> String {
         };
         let error = error.map_or(",".into(), |(deg, mm)| format!("{deg:.4},{mm:.3}"));
         let points = stored.get(&k).map_or(String::new(), |n| n.to_string());
-        let _ = writeln!(out, "{},{:.2},{state},{error},{points}", k + 1, turns[k]);
+        let _ = writeln!(out, "{},{:.2},{state},{error},{points},{}", k + 1, turns[k], times.get(&k).map_or(String::new(), |t| format!("{t:.1}")));
     }
     out
 }
