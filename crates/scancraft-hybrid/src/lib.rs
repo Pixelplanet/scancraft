@@ -188,7 +188,31 @@ fn parabola(input: &SweepInput, x: usize, y: usize, d: i32) -> Option<f32> {
 /// Keeps pixels within `tol` of the median of their valid 5x5 neighbourhood (at least 8 valid
 /// neighbours): removes isolated mismatches and flying pixels.
 fn median_filter_check(d: &[f32], w: usize, h: usize, tol: f32) -> Vec<f32> {
+    use rayon::prelude::*;
     let _prof = scancraft_core::prof::span("hybrid.median");
+    let mut out = vec![f32::NAN; d.len()];
+    if w < 5 || h < 5 { return out; }
+    out.par_chunks_mut(w).with_min_len(16).enumerate().for_each(|(y, row)| {
+        if y < 2 || y >= h - 2 { return; }
+        let mut window = Vec::with_capacity(25);
+        for x in 2..w - 2 {
+            let v = d[y * w + x];
+            if v.is_nan() { continue; }
+            window.clear();
+            for yy in y - 2..=y + 2 {
+                window.extend(d[yy * w + x - 2..=yy * w + x + 2].iter().copied().filter(|v| !v.is_nan()));
+            }
+            if window.len() < 9 { continue; }
+            let mid = window.len() / 2;
+            let median = *window.select_nth_unstable_by(mid, |a, b| a.total_cmp(b)).1;
+            if (v - median).abs() <= tol { row[x] = v; }
+        }
+    });
+    out
+}
+
+#[cfg(test)]
+fn median_reference(d: &[f32], w: usize, h: usize, tol: f32) -> Vec<f32> {
     let mut out = vec![f32::NAN; d.len()];
     let mut window = Vec::with_capacity(25);
     for y in 2..h.saturating_sub(2) {
@@ -212,6 +236,23 @@ fn median_filter_check(d: &[f32], w: usize, h: usize, tol: f32) -> Vec<f32> {
         }
     }
     out
+}
+
+#[test]
+fn median_rows_match_scalar_with_holes_and_ties() {
+    for threads in [1, 4] {
+        rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+            for (w, h) in [(0, 0), (1, 3), (5, 5), (83, 91)] {
+                let mut seed = 42u32;
+                let data: Vec<_> = (0..w*h).map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    match seed % 9 { 0 | 1 => f32::NAN, n => n as f32 * 0.125 }
+                }).collect();
+                let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+                assert_eq!(bits(median_reference(&data, w, h, 0.25)), bits(median_filter_check(&data, w, h, 0.25)));
+            }
+        });
+    }
 }
 
 fn disparity_to_depth(disparity: &[f32], width: u32, height: u32, rig: &StereoRig, p: &HybridParams) -> DepthMap {
