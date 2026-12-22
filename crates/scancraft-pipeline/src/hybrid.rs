@@ -15,9 +15,29 @@ impl HybridStereoDepth {
     }
 }
 
+struct HybridPrepare(HybridParams);
+
+impl crate::GeometryPreparer for HybridPrepare {
+    fn prepare(&self, frame: &SensorFrame) -> Option<crate::PreparedGeometry> {
+        // The hierarchical matcher already keeps scratch buffers per thread.
+        HybridStereoDepth { params: self.0.clone() }.process(frame).map(crate::PreparedGeometry::Stereo)
+    }
+}
+
 impl DepthSource for HybridStereoDepth {
     fn name(&self) -> &'static str {
         "hybrid speckle + fringe stereo"
+    }
+
+    fn preparer(&self, _: bool) -> Option<Box<dyn crate::GeometryPreparer>> {
+        Some(Box::new(HybridPrepare(self.params.clone())))
+    }
+
+    fn process_prepared(&mut self, frame: &SensorFrame, work: crate::PreparedGeometry) -> Option<FrameGeometry> {
+        match work {
+            crate::PreparedGeometry::Stereo(geometry) => Some(geometry),
+            _ => self.process(frame),
+        }
     }
 
     fn process(&mut self, frame: &SensorFrame) -> Option<FrameGeometry> {

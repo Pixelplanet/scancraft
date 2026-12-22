@@ -567,18 +567,20 @@ impl FrameFeed {
 
 /// The frame pool for a pipeline, sized from this machine's cores (test switches
 /// `SCANCRAFT_FRAME_WORKERS`, `SCANCRAFT_FRAME_WINDOW`). `None` for a pipeline with nothing to
-/// prepare (marker-led turntable, host stereo, dots).
-fn frame_pool(pipeline: &scancraft_pipeline::PassPipeline, ready: &Arc<tokio::sync::Notify>) -> Option<scancraft_pipeline::ParallelFrames> {
+/// prepare (marker-led turntable, dots).
+fn frame_pool(pipeline: &scancraft_pipeline::PassPipeline, ready: &Arc<tokio::sync::Notify>, stereo: bool) -> Option<scancraft_pipeline::ParallelFrames> {
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     // The laser modes spend most of a frame in line extraction and marker detection and get the
     // whole machine; dense depth only has the back-projection, which a few threads already hide.
     let heavy = pipeline.depth.name() == "laser lines";
-    let cap = if heavy { 12 } else { 4 };
+    // Stereo already uses Rayon within each frame. Keep at most two
+    // such frames outstanding to limit memory, latency and core contention.
+    let cap = if stereo { 2 } else if heavy { 12 } else { 4 };
     let workers = std::env::var("SCANCRAFT_FRAME_WORKERS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or_else(|| cores.saturating_sub(2).clamp(1, cap));
     // A second thread per frame only while it does not oversubscribe the machine (the sequential
     // stage keeps a core of its own).
     let split_sides = workers * 2 <= cores.saturating_sub(1);
-    let window = std::env::var("SCANCRAFT_FRAME_WINDOW").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(workers + 2).max(1);
+    let window = std::env::var("SCANCRAFT_FRAME_WINDOW").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(if stereo { workers } else { workers + 2 }).max(1);
     let preparer = pipeline.preparer(split_sides)?;
     log::info!("scan worker: frame pool: {workers} threads, window {window}, split images {split_sides}");
     let wake = Arc::clone(ready);
@@ -732,7 +734,8 @@ pub async fn scan_worker_in(
     // the mask rewrites a frame's depth before this stage sees it (the loop below ignores prepared
     // work while the mask is on).
     let ready = Arc::new(tokio::sync::Notify::new());
-    let mut feed = FrameFeed::new((!map_capture && (!live_ai.is_enabled() || mask_off.is_some())).then(|| frame_pool(&pipeline, &ready)).flatten(), Some(ready));
+    let mut feed = FrameFeed::new((!map_capture && (!live_ai.is_enabled() || mask_off.is_some())).then(|| frame_pool(&pipeline, &ready,
+        matches!(scan_config.light, scancraft_driver::LightSource::HybridHd | scancraft_driver::LightSource::VcselRapid))).flatten(), Some(ready));
     let guard = crate::distance_histogram::NearHold::eligible(&scan_config);
     let mut near_hold = crate::distance_histogram::NearHold::default();
     let mut range_stereo = matches!(scan_config.light, scancraft_driver::LightSource::HybridHd | scancraft_driver::LightSource::VcselRapid)
@@ -2884,6 +2887,31 @@ mod tests {
         let mut frame = SensorFrame::new(0, 0);
         frame.ir = Some(IrImages { left: left.clone(), right: Some(right), rectified: true, rig: Some(rig.clone()) });
         frame
+    }
+
+    #[test]
+    fn host_stereo_preparation_matches_sequential_pixels_and_cloud_order() {
+        use scancraft_pipeline::DepthSource;
+        let mut sources: Vec<Box<dyn DepthSource>> = vec![
+            Box::new(scancraft_pipeline::hybrid::HybridStereoDepth::new(200., 450.)),
+            Box::new(scancraft_pipeline::StereoMatchDepth::new(200., 450.)),
+        ];
+        for source in &mut sources {
+            let prep = source.preparer(false).unwrap();
+            assert!(prep.prepare(&SensorFrame::new(1, 0)).is_none());
+            for disparity in [80, 110, 80] {
+                let frame = stereo_sample_frame(disparity);
+                let direct = source.process(&frame).unwrap();
+                let ready = prep.prepare(&frame).unwrap();
+                let pooled = source.process_prepared(&frame, ready).unwrap();
+                assert_eq!(direct.depth.unwrap().data, pooled.depth.unwrap().data);
+                assert_eq!(direct.cloud.len(), pooled.cloud.len());
+                for (a, b) in direct.cloud.points.iter().zip(&pooled.cloud.points) {
+                    assert_eq!(a.position.map(f32::to_bits), b.position.map(f32::to_bits));
+                    assert_eq!(a.normal.map(f32::to_bits), b.normal.map(f32::to_bits));
+                }
+            }
+        }
     }
 
     #[test]
