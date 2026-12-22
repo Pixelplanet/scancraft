@@ -4,6 +4,7 @@
 
 use super::prep::{self, layer_gap, sheet_noise, ThicknessMap};
 use super::*;
+use glam::Vec2;
 
 /// Normally distributed numbers.
 pub(crate) struct Gauss(pub u64);
@@ -172,4 +173,38 @@ fn a_rough_sheet_has_no_wall_thickness_and_a_plate_keeps_its_own() {
             assert_eq!(measure(&plate, 0.0), (n, t));
         }
     }
+}
+
+fn solid_points(points: &[(Vec3, Vec3)], scan: u8) -> impl Iterator<Item = SolidPoint> + '_ {
+    points.iter().map(move |&(position, normal)| SolidPoint { position, normal, scan })
+}
+
+/// A sticker in a rough scan is cut out and patched like any other; one in a clean scan whose own
+/// ring is that rough (a rib, an edge) is still kept.
+#[test]
+fn a_sticker_in_a_rough_scan_is_patched_and_one_on_a_rough_ring_stays() {
+    let middle = Vec3::new(20.0, 20.0, 0.0);
+    let run = |sigma: f32, ring: f32| {
+        let mut rng = Gauss(7);
+        let mut points = sheet(|_, _| 0.0, 40.0, 0.5, sigma, 1.0, &mut rng);
+        for (p, _) in &mut points {
+            let r = Vec2::new(p.x - 20.0, p.y - 20.0).length();
+            if r < 4.8 {
+                p.z += 0.4;
+            } else if r > 6.5 && r < 12.5 {
+                p.z += ring * rng.next();
+            }
+        }
+        let m = Marker { id: "M".into(), center: middle, normal: Vec3::Z, scan: None, source: MarkerSource::List, radius_mm: 0.0, score: 0.0 };
+        let input: Vec<SolidPoint> = solid_points(&points, 1).collect();
+        let out = remove_markers(&input, &[m], &MarkerConfig::default(), None);
+        let fill: Vec<f32> = out.samples.iter().filter(|s| s.kind == PointKind::MarkerFill).map(|s| s.position.z.abs()).collect();
+        (out.outcomes[0].clone(), fill.iter().copied().fold(0.0, f32::max))
+    };
+    let (rough, worst) = run(0.27, 0.0);
+    eprintln!("scan noise 0.27 mm: {} (fill {worst:.3} mm off at worst)", rough.fill);
+    assert!(rough.annulus_rms_mm > 0.25 && rough.fill.starts_with("quadric") && rough.cut_points > 200, "{rough:?}");
+    assert!(worst < 0.12, "the patch is {worst} mm off");
+    let (ring, _) = run(0.025, 0.3);
+    assert!(ring.fill.starts_with("kept") && ring.cut_points == 0, "{ring:?}");
 }

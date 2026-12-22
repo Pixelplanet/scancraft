@@ -146,6 +146,16 @@ impl Default for MarkerConfig {
     }
 }
 
+impl MarkerConfig {
+    /// The settings for a cloud (or scans) of this noise ([`super::prep::sheet_noise`]): a plain
+    /// ring round a sticker is as rough as the scan, so "too rough to patch" starts at twice the
+    /// noise where that is more than `fill_rms_limit_mm`. (At 0.23 mm, Full-field HD, the fixed
+    /// 0.25 mm kept one sticker in four, whichever ring happened to be a little rougher.)
+    pub(crate) fn for_noise(&self, noise: f32) -> Self {
+        Self { fill_rms_limit_mm: self.fill_rms_limit_mm.max(2.0 * noise), ..self.clone() }
+    }
+}
+
 /// What happened at one marker site.
 #[derive(Clone, Debug)]
 pub struct MarkerOutcome {

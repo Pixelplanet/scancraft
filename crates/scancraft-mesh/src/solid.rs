@@ -669,6 +669,10 @@ pub(crate) fn marker_stage(
     detect: Option<&DetectConfig>,
     dedupe_mm: f32,
 ) -> (Vec<Marker>, Vec<Marker>, Vec<MarkerOutcome>) {
+    let cfg = &{
+        let (pos, normals): (Vec<Vec3>, Vec<Vec3>) = pts.iter().map(|p| (p.p, p.n)).unzip();
+        cfg.for_noise(prep::sheet_noise(&pos, &normals))
+    };
     let mut sites: Vec<Marker> = markers.to_vec();
     {
         let pos: Vec<Vec3> = pts.iter().map(|p| p.p).collect();
