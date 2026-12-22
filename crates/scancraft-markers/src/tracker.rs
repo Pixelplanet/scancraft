@@ -3044,6 +3044,406 @@ pub(crate) mod tests {
         assert!(aerr < 0.5, "pose error {aerr:.3} mm");
     }
 
+    /// The open-issues 3.6 scenario, rendered: 8 real stickers (two of them crossed by a laser
+    /// line in most frames), a comb of laser-line pieces that slides 1.4-2.8 mm per frame along
+    /// an edge into view, a new real sticker suspect in half of its frames and one suspect in
+    /// every frame. Rules off: the comb founds map entries (the defect). Suspect mode: no comb
+    /// entry, every real sticker tracked, the half-suspect one joins late, the always-suspect
+    /// one never joins.
+    #[test]
+    fn suspect_mode_tracks_real_stickers_while_a_sliding_line_comb_never_founds_the_map() {
+        use crate::detect::tests::{draw_ellipse_max, draw_gaussian_line};
+        use scancraft_core::{RawCamera, StereoRectification};
+
+        // POP 4 blue calibration geometry at 1280x1024 (raw pair triggers the laser-mode rules).
+        const W: u32 = 1280;
+        const H: u32 = 1024;
+        const FX: f64 = 1482.669;
+        const CX_L: f64 = 340.440;
+        const CX_R: f64 = 950.008;
+        const CY: f64 = 485.670;
+        const BASELINE: f32 = 118.63;
+        let raw_cam = |cx: f64| RawCamera {
+            fx: FX,
+            fy: FX,
+            cx,
+            cy: CY,
+            distortion: [0.0; 5],
+            raw_to_rectified: [FX, 0.0, cx, 0.0, FX, CY, 0.0, 0.0, 1.0],
+        };
+        let rig = Arc::new(StereoRig {
+            width: W,
+            height: H,
+            intrinsics: PinholeIntrinsics { fx: FX as f32, fy: FX as f32, cx: CX_L as f32, cy: CY as f32 },
+            baseline_mm: BASELINE,
+            disparity_offset_px: 0.0,
+            calibration_set: "blue".into(),
+            rectification: Some(StereoRectification { left: raw_cam(CX_L), right: raw_cam(CX_R), right_cx: CX_R }),
+        });
+        let geo = StereoGeometry::from_rig(&rig, (CX_R - CX_L) as f32);
+
+        // 8 real stickers on marker blocks around the sprayed part; stickers 1 and 5 are crossed
+        // by a laser line in most frames (not frame 0, so all 8 enter the first map in both
+        // modes). Peaks 162-255 as on the owner's recordings.
+        let real_stickers: [(Vec3, f32, f32); 8] = [
+            (Vec3::new(5.0, 290.0, 58.0), 3.0, 250.0),
+            (Vec3::new(65.0, 295.0, 62.0), 3.0, 165.0),
+            (Vec3::new(125.0, 305.0, 50.0), 3.0, 190.0),
+            (Vec3::new(10.0, 300.0, -52.0), 3.0, 240.0),
+            (Vec3::new(72.0, 292.0, -56.0), 1.5, 210.0),
+            (Vec3::new(130.0, 310.0, -44.0), 1.5, 165.0),
+            (Vec3::new(145.0, 298.0, 6.0), 1.5, 235.0),
+            (Vec3::new(40.0, 296.0, 20.0), 1.5, 175.0),
+        ];
+        // Two more real stickers that slide into view later: `half` crossed (suspect) on odd
+        // frames only, `always` crossed on every frame. They sit on different image rows (z 80
+        // vs 30): two markers on one row compete for the same right-image detections in the
+        // stereo matching and both stop triangulating.
+        let half = (Vec3::new(210.0, 292.0, 80.0), 3.0, 165.0);
+        let always = (Vec3::new(225.0, 292.0, 30.0), 3.0, 165.0);
+
+        // The comb: 5 laser-line pieces fixed on the part along an edge below the stickers,
+        // staggered so no two share a stereo row and none is within the newcomer merge distance
+        // of another. They slide into view from the right as the scanner moves +X.
+        let comb: [(Vec3, f32); 5] = [
+            (Vec3::new(190.0, 288.0, -70.0), 92.0),
+            (Vec3::new(194.5, 288.0, -74.0), 96.0),
+            (Vec3::new(199.0, 288.0, -78.0), 100.0),
+            (Vec3::new(203.5, 288.0, -82.0), 104.0),
+            (Vec3::new(208.0, 288.0, -86.0), 108.0),
+        ];
+
+        // Scanner motion: 1.4-2.8 mm per frame along +X (the comb slides that much per frame in
+        // the sensor frame, over the newcomer's 1 mm shift limit).
+        let speeds = [1.4f32, 1.75, 2.1, 2.45, 2.8];
+        let xs: Vec<f32> = (0..28u64).scan(0.0f32, |x, i| {
+            let x0 = *x;
+            *x += speeds[(i as usize) % speeds.len()];
+            Some(x0)
+        }).collect();
+
+        let mut frames = Vec::new();
+        let mut truths = Vec::new();
+        for (i, &x) in xs.iter().enumerate() {
+            let i = i as u64;
+            let truth = pose(0.0, 0.0, 0.0, Vec3::new(x, 0.0, 0.0));
+            let inv = truth.inverse();
+            let (mut l, mut r) = (blank(W, H, 16), blank(W, H, 16));
+            let line_angle = if i % 2 == 0 { 1.18f32 } else { std::f32::consts::PI - 1.18 };
+            // Background fan of parallel laser lines of the active Cross Lines family.
+            for img in [&mut l, &mut r] {
+                for k in 0..11 {
+                    draw_gaussian_line(img, 90.0 + k as f32 * 115.0 + (i as f32 * 3.0) % 40.0, 512.0, line_angle, 1.4, 88.0);
+                }
+            }
+            // The comb pieces, each on its laser line.
+            for &(p, peak) in &comb {
+                let s = inv.transform_point3(p);
+                let Some((pl, pr)) = geo.project(s) else { continue };
+                let (ra, rb) = (1.6 * geo.fx / s.y, 1.2 * geo.fx / s.y);
+                for (img, pt) in [(&mut l, pl), (&mut r, pr)] {
+                    draw_gaussian_line(img, pt.x, pt.y, line_angle, 1.4, 88.0);
+                    draw_ellipse_max(img, pt.x, pt.y, ra, rb, 0.2, peak);
+                }
+            }
+            // Real stickers: clear a dark ring, draw the sticker, and the crossing line where
+            // the frame has one (135 peak: a 165 sticker over it is not clearly brighter, has no
+            // dark ring all round and is under 1.3x the line, so the rules distrust it).
+            for (idx, &(p, rad_mm, peak)) in real_stickers.iter().chain([half, always].iter()).enumerate() {
+                let s = inv.transform_point3(p);
+                let Some((pl, pr)) = geo.project(s) else { continue };
+                let rad = rad_mm * geo.fx / s.y;
+                let crossed = match idx {
+                    1 | 5 => i % 3 != 0,
+                    8 => i % 2 == 1,
+                    9 => true,
+                    _ => false,
+                };
+                for (img, pt) in [(&mut l, pl), (&mut r, pr)] {
+                    draw_ellipse(img, pt.x, pt.y, rad + 9.0, rad + 9.0, 0.0, 16.0);
+                    draw_ellipse(img, pt.x, pt.y, rad, rad, 0.0, peak);
+                    if crossed {
+                        draw_gaussian_line(img, pt.x, pt.y, line_angle, 1.4, 135.0);
+                    }
+                }
+            }
+            let mut f = SensorFrame::new(i, i * 33);
+            f.ir = Some(IrImages { left: l, right: Some(r), rectified: false, rig: Some(rig.clone()) });
+            frames.push(f);
+            truths.push(truth);
+        }
+
+        let run = |cfg: MarkerTrackerConfig| {
+            let mut tracker = MarkerTracker::new(cfg);
+            let mut last = Transform::default();
+            let mut kinds = Vec::new();
+            let mut max_err = 0.0f32;
+            for (f, truth) in frames.iter().zip(&truths) {
+                let hint = tracker.estimate(f, &last);
+                kinds.push(hint.map(|h| h.kind));
+                if let Some(h) = hint.filter(|h| h.kind == HintKind::Fixed) {
+                    max_err = max_err.max(h.pose.translation.distance(truth.translation));
+                    last = h.pose;
+                }
+            }
+            (tracker, kinds, max_err)
+        };
+
+        let off_cfg = MarkerTrackerConfig { record_observations: true, ..MarkerTrackerConfig::cross_lines_dark().without_line_pieces() };
+        let suspect_cfg = MarkerTrackerConfig { record_observations: true, ..MarkerTrackerConfig::cross_lines_dark_suspect() };
+        let (off_tracker, off_kinds, off_err) = run(off_cfg);
+        let (sus_tracker, sus_kinds, sus_err) = run(suspect_cfg);
+        assert!(off_kinds.iter().all(|k| *k == Some(HintKind::Fixed)), "rules off tracks every frame: {off_kinds:?}");
+        assert!(sus_kinds.iter().all(|k| *k == Some(HintKind::Fixed)), "suspect mode tracks every frame: {sus_kinds:?}");
+
+        let map_of = |t: &MarkerTracker| t.map().lock().unwrap().clone();
+        let (off_map, sus_map) = (map_of(&off_tracker), map_of(&sus_tracker));
+        let near_any = |map: &MarkerMap, points: &[Vec3], dist: f32| map.markers.iter().filter(|m| points.iter().any(|p| p.distance(m.pos()) < dist)).count();
+        let comb_points: Vec<Vec3> = comb.iter().map(|(p, _)| *p).collect();
+        let base_points: Vec<Vec3> = real_stickers.iter().map(|(p, _, _)| *p).collect();
+
+        // The defect, with the rules off: comb pieces found map entries after their 5 sightings.
+        let off_comb = near_any(&off_map, &comb_points, 2.0);
+        assert!(off_comb >= 3, "rules off: the comb enters the map (the defect), got {off_comb} of 5: {:?}", off_map.markers.iter().map(|m| m.pos()).collect::<Vec<_>>());
+        // Suspect mode: no comb entry at all, and every real sticker that is not suspect in
+        // every frame is in the map.
+        assert_eq!(near_any(&sus_map, &comb_points, 2.0), 0, "suspect mode: no comb entry: {:?}", sus_map.markers.iter().map(|m| m.pos()).collect::<Vec<_>>());
+        assert_eq!(near_any(&sus_map, &base_points, 1.0), 8, "all 8 first-map stickers are in the map: {:?}", sus_map.markers.iter().map(|m| m.pos()).collect::<Vec<_>>());
+        assert_eq!(near_any(&sus_map, &[half.0], 2.0), 1, "the half-suspect sticker joins: {:?}", sus_map.markers.iter().map(|m| m.pos()).collect::<Vec<_>>());
+        assert_eq!(near_any(&sus_map, &[always.0], 2.0), 0, "the always-suspect sticker never joins");
+        // Rules off, for comparison: the always-suspect sticker joins like any real one.
+        assert_eq!(near_any(&off_map, &[always.0], 2.0), 1, "rules off: the always-crossed sticker joins");
+
+        // Join frames and the delay of the half-suspect sticker (founded entries).
+        let joined_near = |t: &MarkerTracker, p: Vec3| t.founded_markers().iter().find(|f| f.position.distance(p) < 2.0).copied();
+        let off_half = joined_near(&off_tracker, half.0).expect("rules off: half joins");
+        let sus_half = joined_near(&sus_tracker, half.0).expect("suspect mode: half joins");
+        assert!(sus_half.frame > off_half.frame, "the half-suspect sticker joins later in suspect mode: {sus_half:?} vs {off_half:?}");
+        assert_eq!(sus_half.trusted_sightings, 5);
+        assert!(sus_half.suspect_sightings >= 3, "its suspect frames are recorded: {sus_half:?}");
+        let off_comb_joins: Vec<u64> = comb_points.iter().filter_map(|p| joined_near(&off_tracker, *p).map(|f| f.frame)).collect();
+        assert!(off_comb_joins.len() >= 3, "rules off: comb join frames {off_comb_joins:?}");
+        assert!(comb_points.iter().all(|p| joined_near(&sus_tracker, *p).is_none()), "suspect mode: no comb join frames");
+
+        // Poses use at least as many inliers per frame on the known markers as rules off. Counted
+        // from the observations over the 8 first-map stickers (in both maps from frame 0; the
+        // always-suspect sticker is deliberately not in the suspect map, so it is not compared).
+        let base_ids = |t: &MarkerTracker| -> std::collections::HashSet<u32> {
+            let map = t.map();
+            let map = map.lock().unwrap();
+            map.markers.iter().filter(|m| base_points.iter().any(|p| p.distance(m.pos()) < 1.5)).map(|m| m.id).collect()
+        };
+        let per_frame_real = |t: &MarkerTracker| -> Vec<usize> {
+            let ids = base_ids(t);
+            let obs = t.observations();
+            let obs = obs.lock().unwrap();
+            obs.iter().map(|o| o.markers.iter().filter(|(id, _)| ids.contains(id)).count()).collect()
+        };
+        let (off_real, sus_real) = (per_frame_real(&off_tracker), per_frame_real(&sus_tracker));
+        for (i, (&a, &b)) in off_real.iter().zip(&sus_real).enumerate() {
+            assert!(b >= a, "frame {i}: suspect mode matches {b} real markers, rules off {a} (off {off_real:?}, sus {sus_real:?})");
+        }
+
+        // Point 4 of the brief, measured: suspect-matched detections refine known markers at full
+        // weight - the final map positions of the 8 first-map stickers against their true places.
+        let err_of = |map: &MarkerMap| -> (f32, f32) {
+            let errs: Vec<f32> = base_points.iter().map(|p| map.markers.iter().map(|m| m.pos().distance(*p)).fold(f32::MAX, f32::min)).collect();
+            (errs.iter().sum::<f32>() / errs.len() as f32, errs.iter().copied().fold(0.0f32, f32::max))
+        };
+        let (off_mean, off_max) = err_of(&off_map);
+        let (sus_mean, sus_max) = err_of(&sus_map);
+        eprintln!(
+            "rendered 28f: rules off map {} (comb {off_comb}, joins {off_comb_joins:?}) max pose err {off_err:.3} mm, sticker position err mean {off_mean:.3} max {off_max:.3} mm | suspect map {} max pose err {sus_err:.3} mm, sticker err mean {sus_mean:.3} max {sus_max:.3} mm | half joins frame {} (rules off {}) with {}/{} trusted/suspect sightings | real matches per frame off {off_real:?} sus {sus_real:?}",
+            off_map.len(),
+            sus_map.len(),
+            sus_half.frame,
+            off_half.frame,
+            sus_half.trusted_sightings,
+            sus_half.suspect_sightings
+        );
+        assert!(sus_err < 0.5, "suspect mode pose error {sus_err:.3} mm");
+        assert!(sus_max < 1.0, "suspect mode sticker position error {sus_max:.3} mm (refinement at full weight)");
+    }
+
+    /// A frame's detection built by hand (no rendering): the world points seen from `truth`,
+    /// each with its suspect flag. `estimate_detected` only needs `frame.ir` to exist; the
+    /// fingerprint comes from the detection, so every frame gets its own.
+    fn hand_detection(world: &[Vec3], truth: &Transform, index: u64, suspect: &[bool]) -> (SensorFrame, FrameDetection) {
+        let inv = truth.inverse();
+        let markers: Vec<Marker3D> = world
+            .iter()
+            .zip(suspect.iter())
+            .map(|(p, &s)| {
+                let sp = inv.transform_point3(*p);
+                Marker3D {
+                    position: sp,
+                    left: glam::Vec2::new(sp.x, sp.z),
+                    right: glam::Vec2::new(sp.x, sp.z),
+                    epipolar_error: 0.0,
+                    diameter_mm: 3.0,
+                    suspect: s,
+                }
+            })
+            .collect();
+        let mut f = SensorFrame::new(index, index * 33);
+        f.ir = Some(IrImages { left: blank(640, 512, 20), right: Some(blank(640, 512, 20)), rectified: true, rig: Some(rig()) });
+        let n = markers.len();
+        let detection = FrameDetection {
+            markers,
+            dots: Vec::new(),
+            marker_dots: vec![None; n],
+            detected_left: n,
+            detected_right: n,
+            image_size: (640, 512),
+            right_cx_offset: OFFSET,
+            fingerprint: index.wrapping_mul(0x9e37_79b9) ^ 0x5bd1_e995,
+        };
+        (f, detection)
+    }
+
+    /// Six trusted base markers, well apart, at a fixed depth: the first map and the pose fit.
+    fn hand_base() -> Vec<Vec3> {
+        (0..6).map(|k| Vec3::new(60.0 * k as f32, 300.0, if k % 2 == 0 { 40.0 } else { -40.0 })).collect()
+    }
+
+    #[test]
+    fn the_first_map_leaves_suspect_markers_out_while_a_fixed_pose_keeps_enough_trusted_ones() {
+        let cfg = MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..Default::default() };
+        let base = hand_base();
+
+        // Four trusted of six: enough for a fixed pose, so the two suspects stay out.
+        let mut tracker = MarkerTracker::new(cfg.clone());
+        let (f, d) = hand_detection(&base, &Transform::default(), 0, &[false, true, false, true, false, false]);
+        let hint = tracker.estimate_detected(&f, d, &Transform::default());
+        assert_eq!(hint.map(|h| h.kind), Some(HintKind::Fixed), "{:?}", tracker.report());
+        assert_eq!(tracker.report().inliers, 4);
+        let map = tracker.map();
+        let map = map.lock().unwrap();
+        assert_eq!(map.len(), 4, "the first map takes only the trusted markers: {:?}", map.markers);
+        for m in &map.markers {
+            let trusted = [base[0], base[2], base[4], base[5]];
+            assert!(trusted.iter().any(|p| p.distance(m.pos()) < 1e-3), "map marker {:?} is a trusted one", m.pos());
+            assert!(base[1].distance(m.pos()) > 1.0 && base[3].distance(m.pos()) > 1.0, "suspect {:?} stayed out", m.pos());
+        }
+        drop(map);
+        let founded = tracker.founded_markers();
+        assert_eq!(founded.len(), 4);
+        assert!(founded.iter().all(|f| f.trusted_sightings == 1 && f.suspect_sightings == 0), "{founded:?}");
+
+        // Three trusted of five: not enough for a fixed pose without the suspects, so the first
+        // map is built as today, from all five.
+        let mut tracker = MarkerTracker::new(cfg);
+        let five: Vec<Vec3> = base[..5].to_vec();
+        let (f, d) = hand_detection(&five, &Transform::default(), 0, &[false, true, false, true, false]);
+        let hint = tracker.estimate_detected(&f, d, &Transform::default());
+        assert_eq!(hint.map(|h| h.kind), Some(HintKind::Fixed));
+        let map = tracker.map();
+        assert_eq!(map.lock().unwrap().len(), 5, "with only three trusted the old behaviour builds the map from all five");
+        assert_eq!(tracker.founded_markers().len(), 5);
+    }
+
+    #[test]
+    fn a_suspect_sighting_neither_founds_nor_confirms_a_new_map_marker() {
+        let cfg = MarkerTrackerConfig { right_cx_offset: Some(OFFSET), record_observations: true, ..Default::default() };
+        let base = hand_base();
+        let half = Vec3::new(150.0, 300.0, 130.0);
+        let always = Vec3::new(260.0, 300.0, 130.0);
+        let gap = Vec3::new(-100.0, 300.0, 130.0);
+        let frames = 21u64;
+
+        // One run over the sequence. `suspect_mode` false gives every sighting the rules off
+        // (nothing flagged); true flags them as described. The gap candidate's suspect sightings
+        // sit 4 mm off its true place (a wrong pairing), to show they are not averaged in.
+        let run = |suspect_mode: bool| {
+            let mut tracker = MarkerTracker::new(cfg.clone());
+            let mut last = Transform::default();
+            let mut kinds = Vec::new();
+            for i in 0..frames {
+                let truth = pose(0.0, 0.0, 0.0, Vec3::new(2.0 * i as f32, 0.0, 0.0));
+                let mut world = base.clone();
+                let mut flags = vec![false; base.len()];
+                if i >= 1 {
+                    world.push(half);
+                    flags.push(suspect_mode && i % 2 == 1);
+                    world.push(always);
+                    flags.push(suspect_mode);
+                    world.push(gap);
+                    flags.push(suspect_mode && !(i == 1 || i >= 13));
+                }
+                // The gap candidate's suspect sightings are 4 mm off (wrong pairings).
+                let mut positions: Vec<Vec3> = world.clone();
+                if suspect_mode && i >= 2 && i <= 12 {
+                    *positions.last_mut().unwrap() += Vec3::new(4.0, 0.0, 0.0);
+                }
+                let (f, d) = hand_detection(&positions, &truth, i, &flags);
+                let hint = tracker.estimate_detected(&f, d, &last);
+                kinds.push(hint.map(|h| h.kind));
+                if let Some(h) = hint.filter(|h| h.kind == HintKind::Fixed) {
+                    last = h.pose;
+                }
+            }
+            (tracker, kinds)
+        };
+
+        let (suspect_tracker, suspect_kinds) = run(true);
+        let (off_tracker, off_kinds) = run(false);
+        assert!(suspect_kinds.iter().all(|k| *k == Some(HintKind::Fixed)), "suspect mode tracks every frame: {suspect_kinds:?}");
+        assert!(off_kinds.iter().all(|k| *k == Some(HintKind::Fixed)), "rules off tracks every frame: {off_kinds:?}");
+
+        let near = |tracker: &MarkerTracker, p: Vec3| tracker.founded_markers().iter().find(|f| f.position.distance(p) < 3.0).copied();
+        let map_has = |tracker: &MarkerTracker, p: Vec3| tracker.map().lock().unwrap().markers.iter().any(|m| m.pos().distance(p) < 3.0);
+
+        // Rules off: all three candidates join after `new_marker_sightings` sightings (frame 5,
+        // the 6th frame seen).
+        let need = cfg.new_marker_sightings;
+        for (name, p) in [("half", half), ("always", always), ("gap", gap)] {
+            let f = near(&off_tracker, p).unwrap_or_else(|| panic!("rules off: {name} joined the map"));
+            assert_eq!(f.trusted_sightings, need, "rules off: {name} {f:?}");
+            assert_eq!(f.suspect_sightings, 0);
+            assert_eq!(f.frame, 1 + need as u64, "rules off: {name} joins on the {need}th sighting: {f:?}");
+        }
+
+        // Suspect mode: `half` (suspect on odd frames) still joins, one trusted sighting every
+        // two frames -> twice as late; `always` (suspect every frame) never joins; `gap` joins
+        // after its trusted sightings, kept alive through an 11-frame suspect stretch by their
+        // last_frame updates, with all of them recorded and none averaged into the position.
+        let f_half = near(&suspect_tracker, half).expect("suspect in half of its frames still joins");
+        assert_eq!(f_half.trusted_sightings, need);
+        assert_eq!(f_half.suspect_sightings, need, "the odd frames were seen and recorded as suspect: {f_half:?}");
+        let off_half = near(&off_tracker, half).unwrap();
+        assert_eq!(f_half.frame, off_half.frame + need as u64, "joins twice as late as with the rules off: {f_half:?} vs {off_half:?}");
+
+        assert!(!map_has(&suspect_tracker, always), "suspect in every frame never founds a map marker");
+        assert!(near(&suspect_tracker, always).is_none(), "no founded entry for it: {:?}", suspect_tracker.founded_markers());
+
+        let f_gap = near(&suspect_tracker, gap).expect("the gap candidate joins on its trusted sightings");
+        assert_eq!(f_gap.trusted_sightings, need);
+        assert_eq!(f_gap.suspect_sightings, 11, "the 11 suspect sightings are recorded: {f_gap:?}");
+        assert_eq!(f_gap.frame, 17, "joins on the 5th trusted sighting (frame 1, then 13-16): {f_gap:?}");
+        assert!(f_gap.position.distance(gap) < 1.0, "suspect sightings are not averaged into the position: {:?} vs {gap:?}", f_gap.position);
+        assert!(map_has(&suspect_tracker, gap));
+
+        // The suspect sightings are in the observations (seen_in), not only the counted ones:
+        // both candidates appear in every frame they were seen in (1..=20), although only 5
+        // sightings counted - without the back-fill they would appear only from the join on.
+        let obs = suspect_tracker.observations();
+        let obs = obs.lock().unwrap();
+        let gap_id = suspect_tracker.map().lock().unwrap().markers.iter().find(|m| m.pos().distance(gap) < 3.0).map(|m| m.id);
+        let half_id = suspect_tracker.map().lock().unwrap().markers.iter().find(|m| m.pos().distance(half) < 3.0).map(|m| m.id);
+        for (name, id) in [("gap", gap_id), ("half", half_id)] {
+            let id = id.unwrap_or_else(|| panic!("{name} is in the map"));
+            let frames_with = obs.iter().filter(|o| o.markers.iter().any(|(mid, _)| *mid == id)).count();
+            assert_eq!(frames_with, (frames - 1) as usize, "{name}: every sighting (trusted and suspect) is in the observations");
+        }
+        eprintln!(
+            "suspect mode: half joins frame {} (rules off {}), gap joins frame {} with {} suspect sightings recorded, always never joins",
+            f_half.frame,
+            off_half.frame,
+            f_gap.frame,
+            f_gap.suspect_sightings
+        );
+    }
+
     /// Cost of the two-set search on large maps (`TwoSetLimits`).
     /// `cargo test --release -p scancraft-markers two_set_search_cost -- --ignored --nocapture`
     #[test]

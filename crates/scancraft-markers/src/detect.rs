@@ -2630,20 +2630,41 @@ pub(crate) mod tests {
 
     /// The environment path: `detect_markers` reads `SCANCRAFT_MARKER_LINE_PIECES` once per
     /// process, so it cannot be flipped in a test; this one runs in a child process of the test
-    /// binary (see `environment_keep_switches_the_rules_off_in_detect_markers`).
+    /// binary (see `environment_keep_switches_the_rules_off_in_detect_markers` and
+    /// `environment_suspect_switches_the_rules_to_flagging_in_detect_markers`).
     #[test]
-    #[ignore = "run by environment_keep_switches_the_rules_off_in_detect_markers in a child process"]
+    #[ignore = "run by the environment tests in a child process"]
     fn env_switch_child() {
         let mut img = blank(640, 512, 16);
         draw_gaussian_line(&mut img, 200.0, 256.0, 1.15, 1.4, 88.0);
         draw_ellipse_max(&mut img, 200.0, 256.0, 7.0, 5.5, 0.1, 92.0);
         let cfg = DetectorConfig { min_peak: 25, min_contrast: 15.0, max_bright_ring: 0.1, max_elongation: 5.0, suppress_lines_px: 3, ..cross_lines_dark_1280() };
-        let expect_keep = std::env::var(LINE_PIECES_ENV).is_ok_and(|v| v.eq_ignore_ascii_case("keep"));
+        let value = std::env::var(LINE_PIECES_ENV).ok();
+        let env = LinePiecesEnv::parse(value.as_deref());
+        let expect_keep = env == LinePiecesEnv::Keep;
+        let expect_suspect = env == LinePiecesEnv::Suspect;
         assert_eq!(keep_line_pieces_switch(), expect_keep);
         let found = detect_markers(&img, &cfg);
-        assert_eq!(found.is_empty(), !expect_keep, "detect_markers with the variable {:?}: {found:?}", std::env::var(LINE_PIECES_ENV));
-        let (traced, _) = detect_markers_traced(&img, &cfg);
+        let (traced, trace) = detect_markers_traced(&img, &cfg);
         assert_eq!(traced, found);
+        if expect_keep {
+            // Rules off: the piece is found, not flagged.
+            assert_eq!(found.len(), 1, "detect_markers with the variable {value:?}: {found:?}");
+            assert!(!found[0].suspect, "rules off flags nothing: {found:?}");
+            assert!(trace.suspect.is_empty(), "{trace:?}");
+        } else if expect_suspect {
+            // Suspect mode: the same list as with the rules off, the piece flagged with its rule.
+            assert_eq!(found.len(), 1, "detect_markers with the variable {value:?}: {found:?}");
+            assert!(found[0].suspect, "the piece the rules distrust is kept and flagged: {found:?}");
+            assert_eq!(trace.suspect.len(), 1, "{trace:?}");
+            assert_ne!(trace.suspect[0].rule, RejectRule::OldCrossing, "{trace:?}");
+            assert!(trace.rejected.iter().all(|r| r.rule == RejectRule::OldCrossing), "only the old pre-filter rejects in suspect mode: {trace:?}");
+        } else {
+            // Unset (the config rejects) or "on": the rules reject the piece.
+            assert!(found.is_empty(), "detect_markers with the variable {value:?}: {found:?}");
+            assert!(trace.suspect.is_empty(), "{trace:?}");
+            assert!(trace.rejected.iter().any(|r| r.rule != RejectRule::OldCrossing), "{trace:?}");
+        }
     }
 
     #[test]
@@ -2663,5 +2684,133 @@ pub(crate) mod tests {
         run(Some("keep"));
         run(Some("KEEP"));
         run(Some("on"));
+    }
+
+    /// The same child process with `SCANCRAFT_MARKER_LINE_PIECES=suspect`: the rules run, but
+    /// what they distrust is kept and flagged instead of dropped.
+    #[test]
+    fn environment_suspect_switches_the_rules_to_flagging_in_detect_markers() {
+        let exe = std::env::current_exe().unwrap();
+        let run = |value: &str| {
+            let out = std::process::Command::new(&exe)
+                .args(["--exact", "detect::tests::env_switch_child", "--ignored", "--test-threads=1"])
+                .env_remove(LINE_PIECES_ENV)
+                .env(LINE_PIECES_ENV, value)
+                .output()
+                .expect("run the test binary");
+            let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && text.contains("1 passed"), "child with {value:?} failed:\n{text}");
+        };
+        run("suspect");
+        run("SUSPECT");
+        run(" Suspect ");
+    }
+
+    /// Suspect mode against the rules off, scene by scene: the same list, bit for bit, apart
+    /// from the `suspect` flag, and the flag exactly on what a rule distrusts (with the rule in
+    /// the trace). The old crossing pre-filter is part of the rules-off detector, so it drops in
+    /// every mode and never shows up as a suspect.
+    #[test]
+    fn suspect_mode_returns_the_rules_off_list_bit_for_bit_apart_from_the_flag() {
+        let cfg = cross_lines_dark_1280();
+        let mut scenes: Vec<(&str, RgbImage)> = Vec::new();
+
+        // Rim comb: widened pieces on the lines and a one-sided rim piece, next to real stickers.
+        let mut img = blank(1280, 1024, 16);
+        draw_crossing_families(&mut img, 85.0, 92.0, 1.4);
+        for &(x, y, a, b, peak) in &[
+            (220.0f32, 300.0f32, 5.5f32, 4.8f32, 60.0f32),
+            (460.0, 315.0, 7.0, 5.5, 82.0),
+            (710.0, 330.0, 8.5, 6.0, 98.0),
+            (960.0, 345.0, 9.0, 7.0, 110.0),
+        ] {
+            draw_gaussian_line(&mut img, x, y, 1.15, 1.4, peak.min(95.0));
+            draw_ellipse_max(&mut img, x, y, a, b, 0.1, peak);
+        }
+        draw_gaussian_segment(&mut img, 350.0, 520.0, 390.0, 680.0, 1.4, 88.0);
+        draw_soft_sticker(&mut img, 900.3, 700.2, 7.4, 200.0, false, None);
+        draw_soft_sticker(&mut img, 300.3, 800.2, 4.9, 165.0, false, None);
+        scenes.push(("rim comb", img));
+
+        // Glue lump and dim stickers (the comparison scene of the reject-mode tests).
+        let mut img = blank(1280, 1024, 16);
+        draw_crossing_families(&mut img, 88.0, 94.0, 1.4);
+        draw_ellipse_max(&mut img, 554.0, 500.0, 14.0, 6.5, 1.5, 96.0);
+        draw_soft_sticker(&mut img, 900.3, 300.2, 7.4, 200.0, false, None);
+        draw_soft_sticker(&mut img, 300.3, 700.2, 4.9, 125.0, true, None);
+        scenes.push(("glue lump", img));
+
+        // Crossed stickers: a 165 sticker over a 135 line is distrusted (not clearly brighter,
+        // no dark ring all round, under 1.3x the line), a 255 one is clearly brighter and stays
+        // trusted, an uncrossed one too.
+        let mut img = blank(1280, 1024, 16);
+        draw_crossing_families(&mut img, 135.0, 135.0, 1.4);
+        draw_soft_sticker(&mut img, 640.3, 512.4, 7.4, 165.0, false, None);
+        draw_gaussian_line(&mut img, 640.3, 512.4, 1.15, 1.4, 135.0);
+        draw_soft_sticker(&mut img, 300.3, 300.2, 7.4, 255.0, false, None);
+        draw_gaussian_line(&mut img, 300.3, 300.2, 1.15, 1.4, 135.0);
+        draw_soft_sticker(&mut img, 900.3, 700.2, 7.4, 200.0, false, None);
+        scenes.push(("crossed stickers", img));
+
+        // Saturated line crossings: the old crossing filter drops them in every mode.
+        let mut img = blank(1280, 1024, 16);
+        for x in [400.0f32, 800.0] {
+            draw_line_at(&mut img, x, 512.0, 1.15, 3.0);
+            draw_line_at(&mut img, x, 512.0, std::f32::consts::PI - 1.15, 3.0);
+        }
+        draw_soft_sticker(&mut img, 640.3, 512.4, 7.4, 200.0, false, None);
+        scenes.push(("saturated crossings", img));
+
+        // Curved relief arcs over the lines.
+        let mut img = blank(1280, 1024, 16);
+        draw_crossing_families(&mut img, 88.0, 88.0, 1.4);
+        draw_gaussian_arc(&mut img, 500.0, 512.0, 40.0, -1.0, 1.0, 1.5, 86.0);
+        draw_gaussian_arc(&mut img, 800.0, 400.0, 55.0, 0.5, 2.0, 1.5, 92.0);
+        draw_soft_sticker(&mut img, 640.3, 700.4, 7.4, 210.0, false, None);
+        scenes.push(("relief arcs", img));
+
+        // The small scene of the environment test.
+        let mut img = blank(640, 512, 16);
+        draw_gaussian_line(&mut img, 200.0, 256.0, 1.15, 1.4, 88.0);
+        draw_ellipse_max(&mut img, 200.0, 256.0, 7.0, 5.5, 0.1, 92.0);
+        scenes.push(("small piece", img));
+
+        let mut total_suspect = 0;
+        for (name, img) in &scenes {
+            let off = detect_markers_inner(img, &cfg, EnvOverride::Off, None);
+            let mut trace = DetectionTrace::default();
+            let suspect = detect_markers_inner(img, &cfg, EnvOverride::Suspect, Some(&mut trace));
+            assert_eq!(suspect.len(), off.len(), "{name}: rules off {off:?} vs suspect {suspect:?}");
+            let mut flagged = 0;
+            for (o, s) in off.iter().zip(&suspect) {
+                for (field, a, b) in [
+                    ("x", o.x.to_bits(), s.x.to_bits()),
+                    ("y", o.y.to_bits(), s.y.to_bits()),
+                    ("area", o.area.to_bits(), s.area.to_bits()),
+                    ("major", o.major.to_bits(), s.major.to_bits()),
+                    ("minor", o.minor.to_bits(), s.minor.to_bits()),
+                    ("peak", o.peak.to_bits(), s.peak.to_bits()),
+                    ("contrast", o.contrast.to_bits(), s.contrast.to_bits()),
+                ] {
+                    assert_eq!(a, b, "{name}: {field} differs: {o:?} vs {s:?}");
+                }
+                flagged += usize::from(s.suspect);
+            }
+            assert_eq!(flagged, trace.suspect.len(), "{name}: flags vs trace {trace:?}");
+            assert!(trace.suspect.iter().all(|r| r.rule != RejectRule::OldCrossing), "{name}: the old pre-filter is not a suspect rule: {trace:?}");
+            total_suspect += flagged;
+            eprintln!("{name}: {} detections, {flagged} suspect ({:?})", off.len(), trace.suspect.iter().map(|r| r.rule).collect::<Vec<_>>());
+        }
+        assert!(total_suspect >= 6, "the scenes distrust enough candidates: {total_suspect}");
+
+        // A config without the rules (General-like) gains nothing from the suspect override.
+        let mut img = blank(1280, 1024, 16);
+        draw_crossing_families(&mut img, 88.0, 94.0, 1.4);
+        draw_ellipse_max(&mut img, 554.0, 500.0, 14.0, 6.5, 1.5, 96.0);
+        let general = rules_off(&cfg);
+        let off = detect_markers_inner(&img, &general, EnvOverride::Off, None);
+        let suspect = detect_markers_inner(&img, &general, EnvOverride::Suspect, None);
+        assert_eq!(off, suspect, "no rules configured, nothing is distrusted");
+        assert!(suspect.iter().all(|m| !m.suspect));
     }
 }
