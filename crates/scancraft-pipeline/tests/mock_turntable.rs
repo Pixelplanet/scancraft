@@ -44,12 +44,12 @@ fn run(tracking: TrackingMode, frames: u64, motion: MockMotion) -> Run {
 }
 
 fn run_mode(tracking: TrackingMode, frames: u64, motion: MockMotion, turntable_mode: TurntableMode) -> Run {
-    run_blank(tracking, frames, motion, turntable_mode, None)
+    run_blank(tracking, frames, motion, turntable_mode, None, &Default::default())
 }
 
-fn run_blank(tracking: TrackingMode, frames: u64, motion: MockMotion, turntable_mode: TurntableMode, blank: Option<(u64, u64)>) -> Run {
+fn run_blank(tracking: TrackingMode, frames: u64, motion: MockMotion, turntable_mode: TurntableMode, blank: Option<(u64, u64)>, options: &scancraft_pipeline::PipelineOptions) -> Run {
     let config = ScanConfig { turntable_mode, tracking, color_texture: false, ..ScanConfig::default() };
-    let mut pipeline = scancraft_pipeline::pipeline_for(&config, 150.0, 450.0).unwrap();
+    let mut pipeline = scancraft_pipeline::pipeline_with(&config, 150.0, 450.0, options).unwrap();
     // The simulator's IMU reports the scanner's orientation in the world (identity mounting): a
     // prior from it would hold the pose still while the object turns.
     let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, imu_to_sensor: Some(Quat::IDENTITY), ..TrackerConfig::default() });
@@ -293,7 +293,7 @@ fn color_tracking_recovers_from_a_fast_sway() {
 fn feature_tracking_recovers_from_a_blanked_stretch() {
     let motion = MockMotion { turntable_step_rad: 2.0f32.to_radians(), sway: Some(MockSway::default()), ..MockMotion::default() };
     let frames = 121;
-    let r = run_blank(TrackingMode::Feature, frames, motion, TurntableMode::TurntableContinuous, Some((60, 68)));
+    let r = run_blank(TrackingMode::Feature, frames, motion, TurntableMode::TurntableContinuous, Some((60, 68)), &Default::default());
     check_recovery("feature+blanked", &r, frames, 10.0, 45.0);
 }
 
@@ -301,7 +301,7 @@ fn feature_tracking_recovers_from_a_blanked_stretch() {
 fn color_tracking_recovers_from_a_blanked_stretch() {
     let motion = MockMotion { turntable_step_rad: 2.0f32.to_radians(), sway: Some(MockSway::default()), ..MockMotion::default() };
     let frames = 100;
-    let r = run_blank(TrackingMode::Color, frames, motion, TurntableMode::TurntableContinuous, Some((60, 68)));
+    let r = run_blank(TrackingMode::Color, frames, motion, TurntableMode::TurntableContinuous, Some((60, 68)), &Default::default());
     check_recovery("color+blanked", &r, frames, 10.0, 45.0);
     let colour = r.colour.unwrap();
     assert!(colour.handed_fixed + colour.handed_prior > 10, "{colour:?}");
@@ -354,6 +354,43 @@ fn color_tracking_carries_a_symmetric_textured_object() {
     let f = run(TrackingMode::Feature, frames, motion);
     println!("smooth+feature: {} tracked, {} lost, final error {:.2} deg / {:.2} mm", f.tracked, f.lost, f.final_rot_err_deg, f.final_trans_err_mm);
     assert!(f.final_rot_err_deg > 45.0, "geometry alone must lose the turn (final {:.2} deg)", f.final_rot_err_deg);
+}
+
+/// Plan S4's copy of `color_tracking_carries_a_symmetric_textured_object` with the
+/// colour-geometry switches on. Measured on this scene (181 frames, smooth textured vase,
+/// 1 deg/frame): the pass is CROPPED (the turntable filter finds its support), and review
+/// finding F4's scoping keeps every colour-geometry switch — anchor, edge and the stage-2
+/// joint fit alike — disarmed on a capture-volume pass, so all three runs below are
+/// bit-identical and the plan's "< 2 deg with recommended()" bound cannot move here (the
+/// plan text predates the F4 fix; recommended() also deliberately stays anchor+edge, see the
+/// stage-2 report). The test pins that scoping on this scene and keeps the carry asserts.
+#[test]
+fn color_tracking_carries_a_symmetric_textured_object_with_colour_geometry_switches() {
+    let motion = MockMotion { turntable_step_rad: 1.0f32.to_radians(), smooth_textured_vase: true, ..MockMotion::default() };
+    let frames = 181;
+    let spec = |s: &str| scancraft_pipeline::PipelineOptions {
+        colour_geometry: scancraft_pipeline::ColourGeometryOptions::parse(s).unwrap(),
+        ..Default::default()
+    };
+    let base = run_blank(TrackingMode::Color, frames, motion, TurntableMode::TurntableContinuous, None, &Default::default());
+    let s1 = run_blank(TrackingMode::Color, frames, motion, TurntableMode::TurntableContinuous, None, &spec("anchor,edge"));
+    let s2 = run_blank(TrackingMode::Color, frames, motion, TurntableMode::TurntableContinuous, None, &spec("anchor,edge,joint"));
+    for (label, r) in [("base", &base), ("anchor,edge", &s1), ("anchor,edge,joint", &s2)] {
+        println!("smooth {label}: {} tracked, {} lost, error {:.2} deg / {:.2} mm (final {:.2}/{:.2}), region {:?}", r.tracked, r.lost, r.max_rot_err_deg, r.max_trans_err_mm, r.final_rot_err_deg, r.final_trans_err_mm, r.region.map(|g| g.radius_mm));
+    }
+    // The F4 scoping: a cropped pass never sees the switches, so all three runs agree exactly.
+    assert_eq!(base.max_rot_err_deg, s1.max_rot_err_deg, "anchor,edge changed a cropped pass");
+    assert_eq!(base.max_rot_err_deg, s2.max_rot_err_deg, "the joint fit armed on a cropped pass");
+    assert_eq!(base.final_rot_err_deg, s2.final_rot_err_deg, "the joint fit changed a cropped pass");
+    assert_eq!(base.tracked, s2.tracked);
+    assert_eq!(base.lost, s2.lost);
+    // The carry itself still holds (the same asserts as the default-options test).
+    assert!(s2.skipped <= 3, "only the table-finding frames carry no geometry ({})", s2.skipped);
+    assert!(s2.lost * 20 <= frames as usize, "{} of {frames} frames lost", s2.lost);
+    assert!(s2.max_rot_err_deg < 10.0, "rotation error {:.2} deg", s2.max_rot_err_deg);
+    let colour = s2.colour.expect("colour estimator stats");
+    assert!(colour.estimates >= 80, "colour produced poses: {colour:?}");
+    assert!(colour.handed_prior + colour.handed_fixed >= 80, "colour poses carried the pass: {colour:?}");
 }
 
 /// L1/M2: for 36 frames the depth image is present but unusable (a flat plane at
