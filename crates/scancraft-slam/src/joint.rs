@@ -162,6 +162,8 @@ pub(crate) struct JointHistory {
     /// Depth images of a few keyframes and their poses, at least [`REFERENCE_DEG`] or
     /// [`REFERENCE_MM`] apart, newest last.
     references: VecDeque<(Transform, DepthMap)>,
+    /// See [`Tracker::start_next_joint_fit_only_at`].
+    only_start: Option<Transform>,
 }
 
 const HISTORY: usize = 50;
@@ -223,9 +225,10 @@ impl Tracker {
         let _span = scancraft_core::prof::span("cg.joint");
         let cfg = self.config.joint_colour.clone();
         let all = self.colour_constraints.take();
+        let only = self.joint.only_start.take();
         let unmoved = self.unmoved_points(source, depth);
         let unmoved = unmoved.as_deref();
-        let rows = self.counted_rows(all.as_ref(), depth.filter(|_| unmoved.is_some()).map(|(_, k)| (k, centre(source))));
+        let rows = self.counted_rows(all.as_ref(), depth.filter(|_| unmoved.is_some()).map(|(now, k)| (now, k, centre(source))));
         let pivot = centre(source);
         let expected = self.expected_pose(pivot);
 
@@ -248,12 +251,14 @@ impl Tracker {
         };
 
         let mut found: Vec<Candidate> = Vec::with_capacity(3);
-        if strong {
+        if let Some(start) = only {
+            self.fit_starts(source, target, depth, &rows, unmoved, &cfg, &[(start, "joint-test", FROM_COLOUR)], &mut found);
+        } else if strong {
             let (p, _) = proposal.expect("strong needs one");
             self.fit_starts(source, target, depth, &rows, unmoved, &cfg, &[(p, "joint", FROM_COLOUR)], &mut found);
         }
         let settled = strong && found.first().is_some_and(|b| !doubtful(b) && !contradicts(b, &rows, proposal, &cfg));
-        if !settled {
+        if !settled && only.is_none() {
             let mut starts: Vec<(Transform, &'static str, Schedule)> = Vec::with_capacity(3);
             if let Some((p, _)) = proposal.filter(|_| !strong) {
                 starts.push((p, "joint", FROM_COLOUR));
@@ -275,7 +280,7 @@ impl Tracker {
             found.sort_by(|a, b| cost(a, n).total_cmp(&cost(b, n)));
         };
         rank(&mut found);
-        if let Some(best) = found.first().filter(|b| doubtful(b)) {
+        if let Some(best) = found.first().filter(|b| only.is_none() && doubtful(b)) {
             let weakest = jacobi6(&held_by(&best.fit, cfg.surface_floor)).1;
             let sides = [cfg.probe_mm, -cfg.probe_mm].map(|mm| {
                 let y: [f64; 6] = std::array::from_fn(|a| mm * weakest[a][0]);
@@ -320,6 +325,13 @@ impl Tracker {
         (verdict != JointVerdict::Dropped).then_some(accepted)
     }
 
+    /// For tests: the next joint fit starts at this pose and nowhere else (the truth, to tell a
+    /// fit that went astray from measurements that say something else).
+    #[doc(hidden)]
+    pub fn start_next_joint_fit_only_at(&mut self, pose: Transform) {
+        self.joint.only_start = Some(pose);
+    }
+
     /// Whether the frame's measurements vouch for a pose found another way (a re-location
     /// against stored keyframes): they pin it, and no strong colour pose contradicts it.
     pub(crate) fn joint_vouches(
@@ -332,7 +344,7 @@ impl Tracker {
         let cfg = self.config.joint_colour.clone();
         let all = self.colour_constraints.take();
         let unmoved = self.unmoved_points(source, depth);
-        let rows = self.counted_rows(all.as_ref(), depth.filter(|_| unmoved.is_some()).map(|(_, k)| (k, centre(source))));
+        let rows = self.counted_rows(all.as_ref(), depth.filter(|_| unmoved.is_some()).map(|(now, k)| (now, k, centre(source))));
         let gate = cfg.support_gate_px as f32;
         let fit = align_joint(source, target, *pose, &[2.0], 1, Some(&ColourTerms { unmoved: unmoved.as_deref(), ..cfg.terms(&rows, &[cfg.support_gate_px]) }));
         let kept = rows.support(pose, gate).0;
@@ -348,15 +360,15 @@ impl Tracker {
 
     /// The colour rows that count. A feature that did not move in the image since its keyframe
     /// fits a still object and a static desk alike. Where the depth image shows that something
-    /// moved (`moved`: its intrinsics and the frame's centre) it counts on a pixel that did;
+    /// moved (`moved`: it, its intrinsics and the frame's centre) it counts on a pixel that did;
     /// otherwise only when there are clearly more of them than the background has been giving,
     /// so that the object must be among them.
-    fn counted_rows(&self, all: Option<&ColourConstraints>, moved: Option<(PinholeIntrinsics, Vec3)>) -> ColourConstraints {
+    fn counted_rows(&self, all: Option<&ColourConstraints>, moved: Option<(&DepthMap, PinholeIntrinsics, Vec3)>) -> ColourConstraints {
         let Some(c) = all else { return ColourConstraints::none() };
         let cfg = &self.config.joint_colour;
         let only = |counts: &dyn Fn(&crate::ColourObservation) -> bool| ColourConstraints { obs: c.obs.iter().filter(|o| counts(o)).copied().collect(), ..c.clone() };
-        if let Some((k, then)) = moved.and_then(|(k, pivot)| Some((k, self.reference(pivot)?))) {
-            return only(&|o| !o.is_still() || o.sensor.is_some_and(|p| !shows(then, k, p, cfg.moved_mm)));
+        if let Some((now, k, then)) = moved.and_then(|(now, k, pivot)| Some((now, k, self.reference(pivot, now)?))) {
+            return only(&|o| !o.is_still() || o.sensor.is_some_and(|p| !unchanged(then, now, k, p, cfg.moved_mm)));
         }
         let still = c.obs.iter().filter(|o| o.is_still()).count();
         let object = still.saturating_sub(median(&self.joint.background));
@@ -367,10 +379,10 @@ impl Tracker {
         only(&|o| !o.is_still())
     }
 
-    /// The depth image what moved is seen against (see [`REFERENCE_DEG`]).
-    fn reference(&self, pivot: Vec3) -> Option<&DepthMap> {
+    /// The depth image what moved in `now` is seen against (see [`REFERENCE_DEG`]).
+    fn reference(&self, pivot: Vec3, now: &DepthMap) -> Option<&DepthMap> {
         let far = |(pose, _): &&(Transform, DepthMap)| apart(pose, &self.current_pose, pivot, REFERENCE_DEG, REFERENCE_MM);
-        self.joint.references.iter().rev().find(far).or(self.joint.references.front()).map(|(_, depth)| depth)
+        self.joint.references.iter().rev().find(far).or(self.joint.references.front()).map(|(_, depth)| depth).filter(|then| (then.width, then.height) == (now.width, now.height))
     }
 
     /// Per point whether its depth pixel shows the same as at an earlier keyframe; `None` when
@@ -378,11 +390,8 @@ impl Tracker {
     fn unmoved_points(&self, source: &[(Vec3, Vec3)], depth: Option<(&DepthMap, PinholeIntrinsics)>) -> Option<Vec<bool>> {
         let cfg = &self.config.joint_colour;
         let (now, k) = depth?;
-        let then = self.reference(centre(source))?;
-        if (then.width, then.height) != (now.width, now.height) {
-            return None;
-        }
-        let unmoved: Vec<bool> = source.iter().map(|(p, _)| shows(then, k, *p, cfg.moved_mm)).collect();
+        let then = self.reference(centre(source), now)?;
+        let unmoved: Vec<bool> = source.iter().map(|(p, _)| unchanged(then, now, k, *p, cfg.moved_mm)).collect();
         let moved = unmoved.iter().filter(|u| !**u).count();
         (moved as f32 > cfg.moved_share * source.len() as f32).then_some(unmoved)
     }
@@ -557,16 +566,26 @@ fn centre(points: &[(Vec3, Vec3)]) -> Vec3 {
     points.iter().map(|(p, _)| *p).sum::<Vec3>() / points.len().max(1) as f32
 }
 
-/// Whether `then` shows the sensor-frame point `p` at its pixel, to `mm` (also when it has no
-/// depth there or the pixel lies outside: nothing says it changed).
-fn shows(then: &DepthMap, k: PinholeIntrinsics, p: Vec3, mm: f32) -> bool {
+/// Whether the depth images `then` and `now` show the same around the sensor-frame point `p` of
+/// `now`, to `mm` (also when there is nothing to compare: nothing says it changed). Taken over a
+/// window, so that the noise of single pixels does not look like motion.
+fn unchanged(then: &DepthMap, now: &DepthMap, k: PinholeIntrinsics, p: Vec3, mm: f32) -> bool {
+    const HALF: i32 = 2;
     // Scanner frame -> depth pixel, as in `visibility_conflict`.
-    let (u, v) = ((k.fx * p.x / p.y + k.cx).round(), (k.fy * -p.z / p.y + k.cy).round());
-    if !(u >= 0.0 && v >= 0.0 && u < then.width as f32 && v < then.height as f32) {
-        return true;
+    let (u, v) = ((k.fx * p.x / p.y + k.cx).round() as i32, (k.fy * -p.z / p.y + k.cy).round() as i32);
+    let (w, h) = (now.width as i32, now.height as i32);
+    let (mut sum, mut n) = (0.0, 0);
+    for y in (v - HALF).max(0)..=(v + HALF).min(h - 1) {
+        for x in (u - HALF).max(0)..=(u + HALF).min(w - 1) {
+            let i = (y * w + x) as usize;
+            let (a, b) = (then.data[i], now.data[i]);
+            if a != 0 && b != 0 {
+                sum += a as f32 * then.scale_mm - b as f32 * now.scale_mm;
+                n += 1;
+            }
+        }
     }
-    let raw = then.data[v as usize * then.width as usize + u as usize];
-    raw == 0 || (raw as f32 * then.scale_mm - p.y).abs() <= mm
+    n == 0 || (sum / n as f32).abs() <= mm
 }
 
 fn apart(a: &Transform, b: &Transform, pivot: Vec3, deg: f32, mm: f32) -> bool {
