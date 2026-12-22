@@ -1366,12 +1366,56 @@ mod tests {
         assert!(r.report.max_sticker_shift_mm > 0.5);
     }
 
+    /// 0.13 mm is what a 118 mm stereo pair adds at this distance.
+    fn noise_along_the_ray(pass: &mut Pass, mm: f32) {
+        let mut rng = Lcg(31);
+        for m in pass.frames.iter_mut().flat_map(|f| &mut f.markers) {
+            m.1 += m.1.normalize() * noise(&mut rng, mm).x;
+        }
+    }
+
     #[test]
-    fn viewing_ray_weights_solve_the_same_circle() {
-        let pass = circle(ring(20), 200, 1.1, drifting);
-        let cfg = PassRefineConfig { baseline_mm: Some(118.0), ..Default::default() };
-        let after = pass.error(&refined(refine_pass(&pass.map, &pass.frames, &cfg)).map);
-        assert!(after.0 < 0.15, "{after:?}");
+    fn noise_along_the_viewing_ray_costs_less_with_its_weights() {
+        let mut pass = circle(ring(20), 200, 1.1, drifting);
+        noise_along_the_ray(&mut pass, 0.13);
+        pass.track();
+        let turn_error = |baseline_mm: Option<f64>| {
+            let r = refined(refine_pass(&pass.map, &pass.frames, &PassRefineConfig { baseline_mm, min_holdout_gain: f64::NEG_INFINITY, ..Default::default() }));
+            assert!(pass.error(&r.map).0 < 0.1, "{baseline_mm:?}: {:?}", pass.error(&r.map));
+            let frames = || r.corrections.iter().map(|c| (c, &pass.frames[c.frame_index as usize - 1]));
+            // Pass <- scene from the stickers, then what each frame's turn is off by.
+            let pairs: Vec<(DVec3, DVec3, f64)> = r.map.markers.iter().map(|m| (pass.stickers[m.id as usize].as_dvec3(), m.pos().as_dvec3(), 1.0)).collect();
+            let fit = rigid_fit(&pairs).unwrap();
+            median(
+                frames()
+                    .map(|(c, f)| {
+                        let truth = Rigid::of(&view(1.1 * std::f32::consts::TAU * (f.frame_index - 1) as f32 / 200.0));
+                        Rigid::of(&c.correction).after(&Rigid::of(&f.pose)).apart(&fit.after(&truth), DVec3::ZERO).0
+                    })
+                    .collect(),
+            )
+        };
+        let (equal, weighted) = (turn_error(None), turn_error(Some(118.0)));
+        println!("median turn error: equal weights {equal:.4}, viewing-ray weights {weighted:.4} deg");
+        assert!(weighted < 0.8 * equal, "{equal} -> {weighted}");
+    }
+
+    #[test]
+    fn a_solution_is_taken_only_for_a_clear_gain_on_hidden_stickers() {
+        let cfg = PassRefineConfig::default();
+        let h = |median_after: f64, p95_after: f64| Holdout { sightings: 100, median_before: 0.1, median_after, p95_before: 0.3, p95_after };
+        for (median, p95, alone, joined) in [
+            (0.094, 0.3, true, true),
+            (0.096, 0.3, false, true),
+            (0.1, 0.26, true, true),
+            (0.1, 0.28, false, true),
+            // Better in one, worse in the other.
+            (0.09, 0.32, false, false),
+            (0.104, 0.2, false, false),
+        ] {
+            assert_eq!((is_better(&h(median, p95), false, &cfg), is_better(&h(median, p95), true, &cfg)), (alone, joined), "{median} {p95}");
+        }
+        assert!(!is_better(&Holdout::default(), true, &cfg), "nothing to judge by");
     }
 
     #[test]
@@ -1435,6 +1479,26 @@ mod tests {
         map.markers.iter_mut().filter(|m| m.id == second).for_each(|m| m.id = 0);
         let after = pass.error(&map);
         assert!(after.0 < 0.15 && after.1 < 0.3, "{after:?}");
+    }
+
+    #[test]
+    fn stickers_seen_side_by_side_are_no_candidates_to_join() {
+        let sight = |sticker: usize, x: f64| Sight { sticker, entry: sticker, p: DVec3::new(x, 300.0, 0.0), ray: DVec3::Y, along: 1.0 };
+        let sol = Solution {
+            stickers: vec![DVec3::ZERO, DVec3::X * 6.0, DVec3::X * 50.0],
+            poses: Vec::new(),
+            kept: Vec::new(),
+            limit_mm: 0.3,
+            median_mm: 0.1,
+            iterations: 1,
+            converged: true,
+        };
+        let pair = |frames: &[Frame]| next_pair(frames, &sol, &[0, 1, 2], &HashSet::new(), &PassRefineConfig::default());
+        let apart = [Frame { source: 0, sights: vec![sight(0, 0.0), sight(2, 50.0)] }, Frame { source: 1, sights: vec![sight(1, 6.0), sight(2, 50.0)] }];
+        assert_eq!(pair(&apart), Some((0, 1)), "never in one frame");
+        // One dot reported under both ids is no proof of two; two dots 6 mm apart are.
+        let both = |d: f64| [apart[0].clone(), apart[1].clone(), Frame { source: 2, sights: vec![sight(0, 0.0), sight(1, d)] }];
+        assert_eq!((pair(&both(1.0)), pair(&both(6.0))), (Some((0, 1)), None));
     }
 
     #[test]
@@ -1520,6 +1584,7 @@ mod tests {
     #[test]
     fn a_refined_pass_is_not_refined_again() {
         let mut pass = circle(ring(20), 200, 1.1, drifting);
+        noise_along_the_ray(&mut pass, 0.4);
         pass.track();
         let first = refined(pass.refine());
         for (o, c) in pass.frames.iter_mut().zip(&first.corrections) {
@@ -1527,7 +1592,10 @@ mod tests {
             o.pose = Rigid::of(&c.correction).after(&Rigid::of(&o.pose)).transform();
         }
         pass.map = first.map;
-        assert_eq!(reason(pass.refine()), UnchangedReason::NothingToImprove);
+        let again = pass.refine();
+        // Weights alone still win on hidden stickers here: that is no reason to refine again.
+        assert!(is_better(&again.report().holdout, false, &PassRefineConfig::default()), "{:?}", again.report().holdout);
+        assert_eq!(reason(again), UnchangedReason::NothingToImprove);
     }
 
     #[test]
@@ -1661,7 +1729,8 @@ mod tests {
         let kf = |id: u64, x: f32| {
             Keyframe::from_data(KeyframeData {
                 id,
-                pose: Transform::from_translation(Vec3::new(x, 0.0, 0.0)),
+                // Turned, so that a correction on the wrong side shows.
+                pose: Transform::from_rotation_translation(Quat::from_rotation_z(1.0), Vec3::new(x, 0.0, 0.0)),
                 rmse_mm: 0.1,
                 visibility_conflict: 0.02,
                 new_points: 7,

@@ -3,11 +3,13 @@
 //! before and after.
 //!
 //! `cargo run --release -p scancraft-pipeline --example marker_pass_refine_sim -- [--scenes a|b]
-//! [--seeds 3] [--weights equal,118,50] [--shard i/n] [--no-surface] [--tsv file]`
+//! [--seeds 3] [--weights equal,118,50] [--shard i/n] [--no-surface] [--tsv file] [--worst n]
+//! [--orbits 0.015|0.03]`
 //!
-//! `--scenes`: only scenes whose name contains one of the parts. `--weights`: the noise shapes to
+//! `--orbits 0.015|0.03`: instead of the table, circles by hand with these steps (rad a frame,
+//! one turn and 5 % overlap), to look for one that enters a sticker twice. `--scenes`: only scenes whose name contains one of the parts. `--weights`: the noise shapes to
 //! try (`equal`, or a stereo baseline in mm). `--shard`: every n-th scene, so that several
-//! processes can share the work. A pass refused because nothing would improve is measured as well,
+//! processes can share the work. `--worst`: also list the n worst frames after the refinement. A pass refused because nothing would improve is measured as well,
 //! as it would have become ("refused"), so that the check can be judged. The whole table takes about half an hour of one process.
 
 #[path = "../tests/support/marker_pass_sim.rs"]
@@ -56,6 +58,20 @@ fn cells(m: &Measured) -> String {
     out
 }
 
+/// The `n` frames farthest from the truth after the refinement, and what is known about them.
+fn list_worst(pass: &SimPass, before: &[scancraft_core::Transform], after: &[scancraft_core::Transform], frames: &[SimFrame], n: usize) {
+    let (was, now) = (best_fit(before, &pass.truth), best_fit(after, &pass.truth));
+    let error = |poses: &[scancraft_core::Transform], fit: &Rigid, i: usize| pose_error(&poses[i..=i], &pass.truth[i..=i], fit);
+    let mut all: Vec<(usize, PoseError)> = (0..after.len()).map(|i| (i, error(after, &now, i))).collect();
+    all.sort_by(|a, b| b.1.mm.worst.total_cmp(&a.1.mm.worst));
+    for (i, e) in all.into_iter().take(n) {
+        let (id, b) = (pass.stored[i], error(before, &was, i));
+        let seen = frames.iter().find(|f| f.index == id).map_or(0, |f| f.detection.markers.len());
+        let recorded = pass.observations.iter().find(|o| o.frame_index == id).map(|o| o.markers.len());
+        println!("    frame {id}: {:.2} deg {:.2} mm -> {:.2} deg {:.2} mm, {seen} stickers seen, recorded {recorded:?}", b.deg.worst, b.mm.worst, e.deg.worst, e.mm.worst);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
@@ -64,9 +80,14 @@ fn main() {
     let weights = value("--weights").unwrap_or_else(|| "equal".into());
     let quick = args.iter().any(|a| a == "--no-surface");
     let (shard, shards) = value("--shard").and_then(|s| s.split_once('/').and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)))).unwrap_or((0, 1));
+    let worst: usize = value("--worst").and_then(|s| s.parse().ok()).unwrap_or(0);
     let mut tsv = value("--tsv").map(|p| std::fs::File::create(p).expect("--tsv file"));
     println!("pose errors deg/mm at the object: (a) worst, relative to the first frame; (b) RMS, 95 %, worst after one best fit. map: RMS, worst mm, on+off a true sticker, x pairs under 5 mm, t table stickers. surf: median, 95 % mm, coverage, share far off, points");
-    for (k, scene) in all_scenes().into_iter().enumerate() {
+    let scenes = match value("--orbits") {
+        Some(steps) => steps.split('|').filter_map(|s| s.parse().ok()).map(|s: f32| SimScene::handheld(s, (1.05 * std::f32::consts::TAU / s) as u64)).collect(),
+        None => all_scenes(),
+    };
+    for (k, scene) in scenes.into_iter().enumerate() {
         if k % shards.max(1) != shard || !(filter.is_empty() || filter.split('|').any(|f| scene.name.contains(f))) {
             continue;
         }
@@ -87,7 +108,8 @@ fn main() {
             }
             let f = floor(&frames, &pass, seed);
             let before = measure(&pass, &poses, &pass.map, Some(&live), reference.as_ref());
-            println!("{:<22} {seed} before      {} | floor {:.3}/{:.3} worst {:.3}/{:.3} | stored {} lost {} recorded {}", scene.name, row(&before), f.deg.rms, f.mm.rms, f.deg.worst, f.mm.worst, pass.stored.len(), pass.lost, pass.observations.len());
+            let foreign = pass.observations.iter().flat_map(|o| &o.markers).filter(|m| pass.map.get(m.0).is_none()).count();
+            println!("{:<22} {seed} before      {} | floor {:.3}/{:.3} worst {:.3}/{:.3} | stored {} lost {} recorded {}, sightings of stickers no longer in the map {foreign}", scene.name, row(&before), f.deg.rms, f.mm.rms, f.deg.worst, f.mm.worst, pass.stored.len(), pass.lost, pass.observations.len());
             for w in weights.split(',') {
                 let cfg = PassRefineConfig { baseline_mm: w.parse().ok(), ..Default::default() };
                 let t = Instant::now();
@@ -109,6 +131,7 @@ fn main() {
                         let _ = write!(note, ", frames: jumps {} ends {} gaps {} moved {:.2} (max {:.2}), 3-sticker refused {}", applied.jumps, applied.ends, applied.long_gaps, applied.median_shift_mm, applied.max_shift_mm, c.disagreeing);
                         let new: Vec<_> = keyframes.iter().map(|k| k.pose).collect();
                         let cloud = (!quick).then(|| scancraft_slam::Tracker::from_keyframes(pass.tracker.config.clone(), keyframes).fused_points());
+                        list_worst(&pass, &poses, &new, &frames, worst);
                         (if refused { "refused" } else { "refined" }.to_string(), Some(measure(&pass, &new, &refined.map, cloud.as_deref(), reference.as_ref())))
                     }
                 };
