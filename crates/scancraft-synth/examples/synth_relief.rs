@@ -195,7 +195,7 @@ fn oriented(c: &PointCloud) -> Vec<(Vec3, Vec3)> {
 
 /// The eval's relief and edge metrics of a mesh, per feature id.
 fn mesh_relief(truth: &Truth, samples: &TruthSamples, mesh: &Mesh) -> Value {
-    let e = evaluate("mesh", mesh, &Context { truth, samples, strays: None, solid: false });
+    let e = evaluate("mesh", mesh, &Context { truth, samples, strays: None, solid: false, outer: None });
     let mut out = Map::new();
     for f in &e.features {
         let mut m = Map::new();

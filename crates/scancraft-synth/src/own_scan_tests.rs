@@ -1,0 +1,258 @@
+//! The outer-surface numbers ([`crate::eval::Outer`]) on meshes made by hand, and small parts
+//! scanned with ScanCraft's own noise ([`crate::scene::CaptureSpec`]) run end to end.
+
+use glam::{DVec3, Vec3};
+use scancraft_core::{Mesh, Point3D, Triangle};
+use serde_json::json;
+
+use crate::eval::{outer, outer_samples, truth_samples, Coverage, Outer};
+use crate::eval_tests::{above, hit_down, print, run, scene};
+use crate::run::{RunOptions, SceneResult};
+use crate::scene::{CaptureSpec, Feature, PassSpec, Region, Scene, Sticker};
+use crate::score::MeshIndex;
+use crate::sdf::Shape;
+use crate::truth::reference_mesh;
+use crate::write::Truth;
+
+fn truth(part: Shape, half: DVec3) -> Truth {
+    Truth {
+        format: String::new(),
+        scene: "by_hand".into(),
+        description: String::new(),
+        tags: Vec::new(),
+        seed: 0,
+        units: "mm".into(),
+        frames: String::new(),
+        part,
+        bounds: [(-half).to_array(), half.to_array()],
+        reference_mesh: None,
+        passes: Vec::new(),
+        stickers: Vec::new(),
+        features: Vec::new(),
+    }
+}
+
+fn block(x: f64, y: f64, z: f64) -> Shape {
+    Shape::Box { center: [0.0; 3], half: [x, y, z], round: 0.0 }
+}
+
+fn centre(m: &Mesh, t: &Triangle) -> DVec3 {
+    t.indices.iter().map(|&i| Vec3::from_array(m.vertices[i as usize].position).as_dvec3()).sum::<DVec3>() / 3.0
+}
+
+fn area(m: &Mesh, t: &Triangle) -> f64 {
+    let [a, b, c] = t.indices.map(|i| Vec3::from_array(m.vertices[i as usize].position).as_dvec3());
+    0.5 * (b - a).cross(c - a).length()
+}
+
+/// The true mesh (0.35 mm cells) of `t`, and the numbers of a mesh made from it, with the whole
+/// true surface scanned at the mesh's vertices. Also `missing_share`.
+fn judge(t: &Truth, change: impl Fn(&Mesh) -> Mesh) -> (Mesh, Outer, f64) {
+    let (reference, _) = reference_mesh(&|p| t.part.sdf(p), t.bounds, 0.35);
+    // Its triangles face outwards.
+    let m = &reference;
+    let out = m.triangles.iter().filter(|tri| {
+        let [a, b, c] = tri.indices.map(|i| Vec3::from_array(m.vertices[i as usize].position).as_dvec3());
+        (b - a).cross(c - a).dot(t.part.normal((a + b + c) / 3.0)) > 0.0
+    });
+    assert!(out.count() * 100 > 98 * m.triangles.len(), "the reference mesh is wound inwards");
+    let scanned: Vec<(Vec3, Vec3)> = reference
+        .vertices
+        .iter()
+        .map(|v| Vec3::from_array(v.position))
+        .map(|p| (p, t.part.normal(p.as_dvec3()).as_vec3()))
+        .collect();
+    let points = vec![scanned.iter().map(|p| p.0).collect::<Vec<_>>()];
+    let samples = truth_samples(t, &reference, 0.5, &points);
+    let cx = outer_samples(t, &samples, &scanned, &scanned, 1.0);
+    let mesh = change(&reference);
+    let index = MeshIndex::new(&mesh, 1.0);
+    let o = outer(t, &mesh, &index, &Coverage::new(&points, 0.75), &cx);
+    let missing = crate::eval::global(t, &mesh, &index, &samples).missing_share;
+    eprintln!("{o:?} missing {missing}");
+    (reference, o, missing)
+}
+
+fn without(m: &Mesh, drop: impl Fn(&Mesh, &Triangle) -> bool) -> Mesh {
+    let mut out = m.clone();
+    out.triangles.retain(|t| !drop(m, t));
+    out
+}
+
+#[test]
+fn a_mesh_that_sits_too_far_out_shows_in_the_signed_median() {
+    let t = truth(Shape::Sphere { center: [0.0; 3], radius: 12.0 }, DVec3::splat(12.0));
+    let (_, exact, _) = judge(&t, Mesh::clone);
+    assert!(exact.outer_abs_p95_mm < 0.005 && exact.lost_share == 0.0 && exact.inner_layer_share == 0.0, "{exact:?}");
+    assert!(exact.invented_area_mm2 == 0.0 && exact.open_hole_area_mm2 == 0.0 && exact.outer_samples > 1000);
+    let (_, o, _) = judge(&t, |m| {
+        let mut m = m.clone();
+        for v in &mut m.vertices {
+            let p = Vec3::from_array(v.position);
+            v.position = (p + p.normalize() * 0.07).to_array();
+        }
+        m
+    });
+    assert!((o.outer_p50_mm - 0.07).abs() < 0.005 && (o.outer_abs_p50_mm - 0.07).abs() < 0.005, "{o:?}");
+    assert!(o.lost_share == 0.0 && o.outer_no_mesh_share == 0.0, "{o:?}");
+}
+
+#[test]
+fn a_hole_in_a_flat_face_is_lost_surface_and_open_area() {
+    let t = truth(block(15.0, 15.0, 3.0), DVec3::new(15.0, 15.0, 3.0));
+    let hole = |m: &Mesh, tri: &Triangle| {
+        let c = centre(m, tri);
+        c.z > 2.9 && c.x.hypot(c.y) < 5.0
+    };
+    let (m, o, _) = judge(&t, |m| without(m, hole));
+    let removed: f64 = m.triangles.iter().filter(|t| hole(&m, t)).map(|t| area(&m, t)).sum();
+    assert!((o.open_hole_area_mm2 / removed - 1.0).abs() < 0.02, "{} of {removed}", o.open_hole_area_mm2);
+    assert_eq!(o.largest_loops[0].kind, "face");
+    let all: f64 = m.triangles.iter().map(|t| area(&m, t)).sum();
+    let expected = std::f64::consts::PI * 16.0 / all;
+    assert!((o.lost_share / expected - 1.0).abs() < 0.15, "{} against {expected}", o.lost_share);
+    assert!(o.outer_no_mesh_share > o.lost_share, "{o:?}");
+}
+
+#[test]
+fn a_second_sheet_inside_is_an_inner_layer() {
+    let t = truth(block(15.0, 15.0, 3.0), DVec3::new(15.0, 15.0, 3.0));
+    let sheet = |by: f32| {
+        move |m: &Mesh| {
+            let mut out = m.clone();
+            let n = out.vertices.len() as u32;
+            out.vertices.extend(m.vertices.iter().map(|v| {
+                let mut v = *v;
+                v.position[2] -= by;
+                v
+            }));
+            let top = m.triangles.iter().filter(|t| centre(m, t).z > 2.9 && centre(m, t).truncate().abs().max_element() < 10.0);
+            out.triangles.extend(top.map(|t| Triangle { indices: t.indices.map(|i| i + n) }));
+            out
+        }
+    };
+    let (m, o, _) = judge(&t, sheet(0.6));
+    let expected = 400.0 / m.triangles.iter().map(|t| area(&m, t)).sum::<f64>();
+    assert!((o.inner_layer_share / expected - 1.0).abs() < 0.15, "{} against {expected}", o.inner_layer_share);
+    assert!(o.outer_abs_p95_mm < 0.005 && o.lost_share == 0.0, "the outer surface is untouched: {o:?}");
+    // Thickness of the point layer that ends up as two close sheets is no inner layer.
+    assert_eq!(judge(&t, sheet(0.15)).1.inner_layer_share, 0.0);
+}
+
+#[test]
+fn the_other_face_of_a_thin_plate_does_not_hide_a_lost_one() {
+    let t = truth(block(15.0, 15.0, 0.45), DVec3::new(15.0, 15.0, 0.45));
+    let (_, o, missing) = judge(&t, |m| without(m, |m, t| centre(m, t).z > 0.4));
+    assert!(o.lost_share > 0.35 && o.lost_share < 0.55, "{o:?}");
+    assert!(missing < 0.01, "missing_share takes the other face for it: {missing}");
+}
+
+#[test]
+fn an_open_rim_over_a_rib_is_no_hole() {
+    // A cup 20 x 20 mm, 12 mm deep, with a rib 9 mm under its rim; only its outside is meshed.
+    let cup = Shape::subtract(block(10.0, 10.0, 7.0), vec![Shape::Box { center: [0.0, 0.0, 2.0], half: [8.0, 8.0, 7.0], round: 0.0 }]);
+    let rib = Shape::Box { center: [0.0, 0.0, -4.0], half: [8.5, 1.0, 2.0], round: 0.0 };
+    let t = truth(Shape::Union { parts: vec![cup, rib] }, DVec3::new(10.0, 10.0, 7.0));
+    let (_, o, _) = judge(&t, |m| {
+        without(m, |m, t| {
+            let c = centre(m, t);
+            c.truncate().abs().max_element() < 9.8 && c.z > -6.6
+        })
+    });
+    assert_eq!(o.largest_loops[0].kind, "far", "{o:?}");
+    assert!(o.largest_loops[0].area_mm2 > 300.0, "{o:?}");
+    assert_eq!(o.open_hole_area_mm2, 0.0, "{o:?}");
+}
+
+// ----------------------------------------------------------------------------- end to end
+
+/// A 30 x 30 x 5 mm plate with a 3.4 mm screw hole and a listed sticker, scanned from above and
+/// from below.
+fn small_part(name: &str, passes: Vec<PassSpec>) -> Scene {
+    let part = Shape::subtract(
+        Shape::Box { center: [0.0, 0.0, -2.5], half: [15.0, 15.0, 2.5], round: 0.0 },
+        vec![Shape::Cylinder { a: [8.0, 8.0, -9.0], b: [8.0, 8.0, 9.0], radius: 1.7 }],
+    );
+    let sticker = Sticker::standard("S1", hit_down(&part, -6.0, -5.0), DVec3::Z);
+    let hole = Feature {
+        id: "hole".into(),
+        kind: "through_hole".into(),
+        expect: "open".into(),
+        params: json!({"center": [8.0, 8.0], "diameter_mm": 3.4}),
+        probes: vec![crate::scene::Probe::clear(DVec3::new(8.0, 8.0, -2.5), 1.0, "open at mid-depth")],
+    };
+    scene(name, part, [[-15.0, -15.0, -5.0], [15.0, 15.0, 0.0]], vec![sticker], passes, vec![hole])
+}
+
+fn from_above(capture: CaptureSpec) -> PassSpec {
+    PassSpec::new("top", above(DVec3::ZERO)).captured(capture)
+}
+
+fn from_below(capture: CaptureSpec) -> PassSpec {
+    let mut views = above(DVec3::ZERO);
+    let turn = |p: &mut [f64; 3]| (p[1], p[2]) = (-p[1], -p[2] - 5.0);
+    for v in &mut views {
+        turn(&mut v.eye);
+        turn(&mut v.target);
+    }
+    PassSpec::new("bottom", views).captured(capture)
+}
+
+fn end_to_end(scene: &Scene) -> SceneResult {
+    let res = run(scene, &RunOptions { align_check: false, solid: true, whole_scene: false, truth_isolation: true, ..Default::default() });
+    print(&res);
+    for m in &res.evals {
+        eprintln!("{} {}: {:?}", res.scene, m.mesh, m.outer);
+    }
+    assert!(res.error.is_none(), "{:?}", res.error);
+    res
+}
+
+/// The acceptance limits of the own_* scenes.
+fn check(res: &SceneResult, abs_p50: f64) {
+    for m in &res.evals {
+        let o = &m.outer;
+        assert!(o.outer_abs_p50_mm <= abs_p50, "{}: outer surface {} mm off", m.mesh, o.outer_abs_p50_mm);
+        assert!(o.lost_share <= 0.01, "{}: {} of the scanned surface lost", m.mesh, o.lost_share);
+        assert!(o.inner_layer_share <= 0.001, "{}: inner layers {}", m.mesh, o.inner_layer_share);
+        let hole = m.features.iter().find(|f| f.id == "hole").unwrap();
+        assert!(hole.failed_probes.is_empty(), "{}: the screw hole is closed: {:?}", m.mesh, hole.failed_probes);
+    }
+    let solid = &res.eval("solid").unwrap().topology;
+    assert!(solid.watertight && solid.components == 1, "{solid:?}");
+}
+
+#[test]
+fn a_small_laser_part_keeps_its_surface() {
+    let c = CaptureSpec::laser_high_detail();
+    check(&end_to_end(&small_part("small_laser", vec![from_above(c.clone()), from_below(c)])), 0.05);
+}
+
+#[test]
+fn a_small_full_field_part_keeps_its_surface() {
+    let c = CaptureSpec::full_field_standard();
+    check(&end_to_end(&small_part("small_ff", vec![from_above(c.clone()), from_below(c)])), 0.10);
+}
+
+/// Laser over the half x < 0, Full-field over all of it, both from above.
+fn mixed_part() -> Scene {
+    let mut laser = from_above(CaptureSpec::laser_high_detail());
+    laser.clip.push(Region::Aabb { min: [-20.0, -20.0, -20.0], max: [0.0, 20.0, 20.0] });
+    small_part("small_mixed", vec![laser, from_above(CaptureSpec::full_field_standard())])
+}
+
+/// No surface is lost where only the Full-field pass saw it, and where both saw it the surface
+/// follows the laser pass.
+#[test]
+fn a_laser_pass_and_a_full_field_pass_make_one_surface() {
+    let res = end_to_end(&mixed_part());
+    for (key, mm) in [("cell_mm", 0.7), ("merge_pitch_mm", 0.3)] {
+        assert!((res.settings[key].as_f64().unwrap() - mm).abs() < 1e-6, "{key}: {}", res.settings);
+    }
+    for m in &res.evals {
+        let o = &m.outer;
+        assert!(o.lost_share <= 0.01, "{}: {} of the scanned surface lost", m.mesh, o.lost_share);
+        assert!(o.inner_layer_share <= 0.001, "{}: inner layers {}", m.mesh, o.inner_layer_share);
+        assert!(o.outer_abs_p50_mm <= 0.10, "{}: outer surface {} mm off", m.mesh, o.outer_abs_p50_mm);
+    }
+}

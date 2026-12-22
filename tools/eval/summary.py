@@ -49,6 +49,12 @@ def read_meta(d):
 
 # ---------------------------------------------------------------------------- synth_eval
 
+# The outer-surface numbers of a mesh (`eval.rs`, `Outer`).
+OUTER = ("outer_samples", "outer_p50_mm", "outer_abs_p50_mm", "outer_abs_p95_mm", "outer_no_mesh_share",
+         "lost_share", "lost_share_any", "inner_layer_share", "invented_area_mm2", "invented_near_data_mm2",
+         "open_hole_area_mm2", "data_abs_p50_mm")
+
+
 def scene_entry(r):
     by_mesh = {m.get("mesh"): m for m in r.get("evals") or []}
     entry = {
@@ -78,6 +84,16 @@ def scene_entry(r):
             "missing_share": num(glob.get("missing_share")),
             "truth_to_out_p99_mm": num(truth.get("p99_mm")),
         }
+        # Missing in runs of commits before 2026-12-22.
+        outer = m.get("outer") or {}
+        entry[mesh].update({k: num(outer[k], 5) for k in OUTER if k in outer})
+    noise = r.get("noise") or {}
+    if noise:
+        clouds = [("pass_%d" % (i + 1), p) for i, p in enumerate(noise.get("passes") or [])]
+        clouds += [(k, noise.get(k) or {}) for k in ("merged", "prepared")]
+        entry["noise"] = {k: {"std_mm": num(p.get("std_mm")), "p5_p95_mm": num(p.get("p5_p95_mm"))} for k, p in clouds}
+    if r.get("settings"):
+        entry["settings"] = r["settings"]
     return entry
 
 

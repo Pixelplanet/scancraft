@@ -14,6 +14,7 @@ use std::collections::HashMap;
 
 use glam::{DVec3, Vec3};
 use scancraft_core::Mesh;
+use serde::{Deserialize, Serialize};
 
 use crate::sdf::project_to_surface;
 use crate::write::Truth;
@@ -33,6 +34,53 @@ pub fn loop_kinds(truth: &Truth, mesh: &Mesh, measured: &[Vec3]) -> ([usize; 4],
         }
     }
     (counts, pin_mm)
+}
+
+/// One boundary loop as `eval.json` lists it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LoopInfo {
+    /// As [`classify`] calls it, or "far" (see [`open_holes`]).
+    pub kind: String,
+    /// Length of the loop's vector area.
+    pub area_mm2: f64,
+    pub centre: [f64; 3],
+}
+
+/// Length of the vector area of a loop.
+pub fn loop_area(l: &[Vec3]) -> f64 {
+    let c = centroid(l).as_dvec3();
+    let sum: DVec3 = (0..l.len()).map(|i| (l[i].as_dvec3() - c).cross(l[(i + 1) % l.len()].as_dvec3() - c)).sum();
+    0.5 * sum.length()
+}
+
+/// The holes a mesh leaves in measured surface: the summed area of the loops [`classify`] calls
+/// "edge" or "face", and every loop, the largest first. `classify` looks for the true surface as
+/// far as the loop's own radius along its normal, so an open rim can meet something measured deep
+/// behind it (the shell's rib): a loop whose crossing is further from its middle than half its
+/// radius (at least 1 mm) is "far" and not counted.
+pub fn open_holes(truth: &Truth, mesh: &Mesh, measured: &[Vec3]) -> (f64, Vec<LoopInfo>) {
+    let near = PointHash::new(measured, 0.7);
+    let mut open = 0.0;
+    let mut out: Vec<LoopInfo> = boundary_loops(mesh)
+        .iter()
+        .map(|l| {
+            let c = centroid(l);
+            let radius = l.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
+            let (mut kind, at, _) = classify(truth, &near, l);
+            let area = loop_area(l);
+            if matches!(kind, "edge" | "face") {
+                if at.distance(c) > (0.5 * radius).max(1.0) {
+                    kind = "far";
+                } else {
+                    open += area;
+                }
+            }
+            let r = |x: f64| (x * 100.0).round() / 100.0;
+            LoopInfo { kind: kind.into(), area_mm2: r(area), centre: c.as_dvec3().to_array().map(r) }
+        })
+        .collect();
+    out.sort_by(|a, b| b.area_mm2.total_cmp(&a.area_mm2).then_with(|| a.centre[0].total_cmp(&b.centre[0])).then_with(|| a.centre[1].total_cmp(&b.centre[1])));
+    (open, out)
 }
 
 /// Points hashed by cell for "any point within `r`".
@@ -90,7 +138,9 @@ pub fn boundary_loops(mesh: &Mesh) -> Vec<Vec<Vec3>> {
     }
     let pos = |i: u32| Vec3::from(mesh.vertices[i as usize].position);
     let mut loops = Vec::new();
-    let starts: Vec<u32> = next.keys().copied().collect();
+    // In vertex order: loops that touch split at the same place in every run.
+    let mut starts: Vec<u32> = next.keys().copied().collect();
+    starts.sort_unstable();
     for s in starts {
         while next.get(&s).is_some_and(|v| !v.is_empty()) {
             let mut l = vec![pos(s)];

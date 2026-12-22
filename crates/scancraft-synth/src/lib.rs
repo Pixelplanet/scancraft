@@ -37,3 +37,5 @@ pub use write::{generate, Options, Truth};
 mod tests;
 #[cfg(test)]
 mod eval_tests;
+#[cfg(test)]
+mod own_scan_tests;

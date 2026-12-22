@@ -279,6 +279,171 @@ fn dist(values: &[(f64, f64)]) -> Dist {
     }
 }
 
+/// The cosine above which a point or triangle faces "the same way" as the true surface.
+pub const SAME_FACING_COS: f64 = 0.3;
+/// How far along the true normal the outer surface is looked for.
+pub const OUTER_RANGE_MM: f64 = 1.0;
+/// A second sheet at least this far behind the outer one is an inner layer.
+pub const INNER_LAYER_MM: f64 = 0.25;
+
+/// A true surface sample as the outer-surface numbers use it ([`Outer`]).
+#[derive(Debug, Clone, Copy)]
+pub struct OuterSample {
+    pub p: DVec3,
+    pub n: DVec3,
+    /// At least 3 part or sticker points facing the same way within 0.75 mm.
+    pub scanned: bool,
+    /// Any part or sticker point within 0.75 mm, whatever it faces ([`Coverage`]).
+    pub scanned_any: bool,
+    /// The true surface is met once within ±1 mm along the normal (no thin wall, no edge).
+    pub single: bool,
+    /// Mean signed distance to the truth of the merged points round it.
+    pub data: Option<f64>,
+}
+
+/// The samples of [`Outer`], and the merged points for the open holes. Made once per scene.
+pub struct OuterSamples {
+    pub samples: Vec<OuterSample>,
+    pub merged: Vec<Vec3>,
+}
+
+/// Oriented points on a grid.
+struct Oriented<'a> {
+    points: &'a [(Vec3, Vec3)],
+    cells: HashMap<(i32, i32, i32), Vec<u32>>,
+    r: f32,
+}
+
+impl<'a> Oriented<'a> {
+    fn new(points: &'a [(Vec3, Vec3)], r: f32) -> Self {
+        let mut cells: HashMap<(i32, i32, i32), Vec<u32>> = HashMap::new();
+        for (i, (p, _)) in points.iter().enumerate() {
+            cells.entry((*p / r).floor().as_ivec3().into()).or_default().push(i as u32);
+        }
+        Oriented { points, cells, r }
+    }
+
+    /// The points within `r` of `p` that face like `n`.
+    fn near(&self, p: DVec3, n: DVec3) -> impl Iterator<Item = Vec3> + '_ {
+        let (q, n) = (p.as_vec3(), n.as_vec3());
+        let k = (q / self.r).floor().as_ivec3();
+        (0..27).flat_map(move |i| self.cells.get(&(k.x + i % 3 - 1, k.y + i / 3 % 3 - 1, k.z + i / 9 - 1)).into_iter().flatten()).filter_map(move |&i| {
+            let (x, m) = self.points[i as usize];
+            (x.distance_squared(q) < self.r * self.r && m.dot(n) > SAME_FACING_COS as f32).then_some(x)
+        })
+    }
+}
+
+/// Samples for [`Outer`]: `samples` with what was scanned there. `scanned`: the passes' part and
+/// sticker points with normals, `merged`: the merged points, both in the part frame; `support_mm`:
+/// Reconstruct's support radius. The sites of the part's stickers (`Sticker::site_radius` + 1 mm
+/// round the centre, on the face the sticker is on) are left out: they have checks of their own.
+pub fn outer_samples(truth: &Truth, samples: &TruthSamples, scanned: &[(Vec3, Vec3)], merged: &[(Vec3, Vec3)], support_mm: f64) -> OuterSamples {
+    let seen = Oriented::new(scanned, 0.75);
+    let data = Oriented::new(merged, support_mm.max(0.1) as f32);
+    let out = samples
+        .points
+        .par_iter()
+        .zip(&samples.covered)
+        .filter(|((p, n), _)| !truth.stickers.iter().map(|s| &s.sticker).filter(|s| s.on_table_of_pass.is_none()).any(|s| p.distance(v3(s.center)) < s.site_radius() + 1.0 && n.dot(v3(s.normal)) > SAME_FACING_COS))
+        .map(|(&(p, n), covered)| {
+            let near: Vec<f64> = data.near(p, n).map(|q| truth.part.sdf(q.as_dvec3())).collect();
+            OuterSample {
+                p,
+                n,
+                scanned: seen.near(p, n).take(3).count() == 3,
+                scanned_any: *covered != 0,
+                single: truth_roots(truth, p, n, -OUTER_RANGE_MM, OUTER_RANGE_MM).len() == 1,
+                data: if near.len() >= 5 { mean(&near) } else { None },
+            }
+        })
+        .collect();
+    OuterSamples { samples: out, merged: merged.iter().map(|m| m.0).collect() }
+}
+
+/// How well the mesh's outer surface follows the truth, and what of the scanned surface it lost.
+/// `t` is the position of the outermost mesh crossing that faces like the true normal, along that
+/// normal within ±1 mm of the sample; positive is outside the part.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Outer {
+    /// Scanned samples with a single true surface within ±1 mm.
+    pub outer_samples: usize,
+    /// Median of t.
+    pub outer_p50_mm: f64,
+    /// Median and 95th percentile of |t|.
+    pub outer_abs_p50_mm: f64,
+    pub outer_abs_p95_mm: f64,
+    /// Share of those samples without any such crossing.
+    pub outer_no_mesh_share: f64,
+    /// Share of all scanned samples, edges included, with no triangle facing the same way within
+    /// 1 mm.
+    pub lost_share: f64,
+    /// The same over every sample with any point within 0.75 mm (includes surface nobody scanned).
+    pub lost_share_any: f64,
+    /// Share of the outer samples with a second crossing facing the same way at least 0.25 mm
+    /// behind the outer one (and within 1 mm of the sample).
+    pub inner_layer_share: f64,
+    /// Mesh area more than 0.75 mm from the true surface, and the part of it within 0.75 mm of a
+    /// measured point.
+    pub invented_area_mm2: f64,
+    pub invented_near_data_mm2: f64,
+    /// Area of the holes left in measured surface ([`crate::loops::open_holes`]).
+    pub open_hole_area_mm2: f64,
+    /// The data's own floor: median of |mean signed distance of the merged points round a sample|.
+    pub data_abs_p50_mm: Option<f64>,
+    /// The largest boundary loops.
+    pub largest_loops: Vec<crate::loops::LoopInfo>,
+}
+
+pub(crate) fn outer(truth: &Truth, mesh: &Mesh, index: &MeshIndex, support: &Coverage, cx: &OuterSamples) -> Outer {
+    let r4 = |x: f64| (x * 10_000.0).round() / 10_000.0;
+    let share = |k: usize, n: usize| (k as f64 / n.max(1) as f64 * 1e5).round() / 1e5;
+    let single: Vec<&OuterSample> = cx.samples.iter().filter(|s| s.scanned && s.single).collect();
+    // (outermost crossing, has a second one behind it)
+    let found: Vec<Option<(f64, bool)>> = single
+        .par_iter()
+        .map(|s| {
+            let c = index.crossings_facing(s.p, s.n, OUTER_RANGE_MM, SAME_FACING_COS);
+            let t = *c.last()?;
+            Some((t, c.iter().any(|x| *x <= t - INNER_LAYER_MM)))
+        })
+        .collect();
+    let t: Vec<f64> = found.iter().flatten().map(|f| f.0).collect();
+    let mut abs: Vec<f64> = t.iter().map(|x| x.abs()).collect();
+    abs.sort_by(f64::total_cmp);
+    let lost: Vec<bool> = cx.samples.par_iter().map(|s| (s.scanned || s.scanned_any) && index.nearest_facing(s.p, 1.0, s.n, SAME_FACING_COS).is_none()).collect();
+    let lost_of = |take: fn(&OuterSample) -> bool| {
+        let n = cx.samples.iter().filter(|s| take(s)).count();
+        share(cx.samples.iter().zip(&lost).filter(|(s, l)| take(s) && **l).count(), n)
+    };
+    let invented: Vec<(f64, bool)> = mesh
+        .triangles
+        .par_iter()
+        .filter_map(|tri| {
+            let [a, b, c] = tri.indices.map(|i| DVec3::from_array(mesh.vertices[i as usize].position.map(f64::from)));
+            let m = (a + b + c) / 3.0;
+            (truth.part.sdf(m).abs() > 0.75).then(|| (0.5 * (b - a).cross(c - a).length(), support.bits(m) != 0))
+        })
+        .collect();
+    let (open, mut loops) = crate::loops::open_holes(truth, mesh, &cx.merged);
+    loops.truncate(8);
+    Outer {
+        outer_samples: single.len(),
+        outer_p50_mm: r4(median(t).unwrap_or(0.0)),
+        outer_abs_p50_mm: r4(pct(&abs, 0.5)),
+        outer_abs_p95_mm: r4(pct(&abs, 0.95)),
+        outer_no_mesh_share: share(found.iter().filter(|f| f.is_none()).count(), single.len()),
+        lost_share: lost_of(|s| s.scanned),
+        lost_share_any: lost_of(|s| s.scanned_any),
+        inner_layer_share: share(found.iter().flatten().filter(|f| f.1).count(), single.len()),
+        invented_area_mm2: r3(invented.iter().map(|x| x.0).sum()),
+        invented_near_data_mm2: r3(invented.iter().filter(|x| x.1).map(|x| x.0).sum()),
+        open_hole_area_mm2: r3(open),
+        data_abs_p50_mm: median(single.iter().filter_map(|s| s.data).map(f64::abs).collect()).map(r4),
+        largest_loops: loops,
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Topology {
     pub vertices: usize,
@@ -433,12 +598,16 @@ pub struct Context<'a> {
     pub strays: Option<&'a StrayCounts>,
     /// The mesh is Make Solid's (closed; the bottom of a plate seen from one side is filled).
     pub solid: bool,
+    /// For the outer-surface numbers ([`Outer`]; `None`: not measured).
+    pub outer: Option<&'a OuterSamples>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MeshEval {
     pub mesh: String,
     pub global: Global,
+    #[serde(default)]
+    pub outer: Outer,
     pub topology: Topology,
     pub probes_passed: usize,
     pub probes: usize,
@@ -457,10 +626,11 @@ pub fn evaluate(name: &str, mesh: &Mesh, cx: &Context) -> MeshEval {
     let index = MeshIndex::new(mesh, 1.0);
     let report = score(cx.truth, mesh);
     let global = global(cx.truth, mesh, &index, cx.samples);
+    let outer = cx.outer.map(|o| outer(cx.truth, mesh, &index, &cx.samples.support, o)).unwrap_or_default();
     let topology = topology(mesh);
     let features = cx.truth.features.iter().zip(&report.features).map(|(f, r)| feature(f, r, &index, cx)).collect();
     let pass_offset = (cx.truth.passes.len() > 1).then(|| pass_offset(&index, cx));
-    MeshEval { mesh: name.into(), global, topology, probes_passed: report.probes_passed, probes: report.probes, features, pass_offset }
+    MeshEval { mesh: name.into(), global, outer, topology, probes_passed: report.probes_passed, probes: report.probes, features, pass_offset }
 }
 
 fn feature(f: &Feature, r: &crate::score::FeatureResult, index: &MeshIndex, cx: &Context) -> FeatureEval {

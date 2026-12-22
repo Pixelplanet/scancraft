@@ -31,11 +31,11 @@ use scancraft_synth::eval::{summary_line, MeshEval};
 use scancraft_synth::run::{run_scene_dir, write_dev_mesh, write_dev_points, RunOptions, SceneResult};
 
 /// The memory one scene's own process needs at its peak (MB), with room over the measured
-/// maximum: the heaviest scenes of the catalogue on 2026-11-30 with `/usr/bin/time -v`
-/// (`shell_two_pass` 414 MB, `shell_on_rim` 289, `flat_vents` 238, `cylinder_r65_markers` 219;
-/// `--truth-isolation --no-align`). `--jobs auto` keeps this much free for every scene it starts
+/// maximum: `own_laser_shell` 592-672 MB on 2026-12-22 (0.35 mm cells and a 0.3 mm merge); on
+/// 2026-11-30 with `/usr/bin/time -v` `shell_two_pass` 414 MB, `shell_on_rim` 289, `flat_vents`
+/// 238, `cylinder_r65_markers` 219 (`--truth-isolation --no-align`). `--jobs auto` keeps this much free for every scene it starts
 /// at once, plus [`MEMORY_RESERVE_MB`] for the rest of the machine.
-const SCENE_PEAK_MB: f64 = 600.0;
+const SCENE_PEAK_MB: f64 = 800.0;
 
 /// Memory kept free besides the scenes' own peaks (MB): the app test binary, the OS's caches, and
 /// the machine's other work while the evaluation runs.

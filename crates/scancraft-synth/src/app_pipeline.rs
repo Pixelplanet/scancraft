@@ -18,7 +18,16 @@
 //! | Auto Align (alignment check) | `app_project.rs::align_auto` (`align_robust` against the placed passes) |
 //!
 //! Imported passes all weigh 2.0 (`default_weight` of the default light source), so Make Solid
-//! gets no scan priority and `sharp_top` does not apply.
+//! gets no scan priority and `sharp_top` does not apply. Passes ScanCraft captured itself
+//! ([`PassData::capture`]) get what the app chooses for them, by [`app_settings`]:
+//!
+//! | Setting | App code |
+//! | --- | --- |
+//! | Reconstruct's cell and smoothing steps | `app.rs::mesh_detail_defaults` ([`mesh_detail_defaults`]) |
+//! | Merge's pitch | `app_clean.rs::merge_pitch_mm` ([`merge_pitch_mm`]) |
+//! | Merge's weights | `project.rs::default_weight` ([`default_weight`]) |
+//! | observations per point | `project.rs::PassSource::surfels` (a captured pass's own counts) |
+//! | Make Solid's scan priority, anchor | `app_project.rs::solid_points`, `app.rs::make_solid` |
 
 use std::path::Path;
 use std::time::Instant;
@@ -26,12 +35,13 @@ use std::time::Instant;
 use glam::{DVec3, Quat, Vec3};
 use scancraft_align::{MergeConfig, MergeInput, MergeResult, Oriented, PassCloud, Plane};
 use scancraft_core::{Mesh, Point3D, PointCloud, Transform};
+use scancraft_driver::{AccuracyPreset, LightSource};
 use scancraft_fusion::{find_table, segment_object_checked, segment_on_table_with_margin, KnownTable, SegmentConfig, SegmentLabel, TableFit, Unsure};
 use scancraft_mesh::solid::markers::{Marker, MarkerSource};
 use scancraft_mesh::{FeatureSmoother, Mesher, PrepareConfig, PrepareReport, Solid, SolidConfig, SolidPoint, SurfaceConfig};
 
 use crate::scan::scan_pass;
-use crate::scene::Scene;
+use crate::scene::{CaptureSpec, Scene};
 use crate::sdf::Rigid;
 use crate::write::Truth;
 
@@ -80,6 +90,106 @@ pub struct PassData {
     pub labels: Option<Vec<u8>>,
     pub markers: Vec<PassMarker>,
     pub pass_to_part: Rigid,
+    /// How ScanCraft captured the pass; `None`: an imported scan.
+    pub capture: Option<CaptureSpec>,
+}
+
+impl PassData {
+    /// Observations of a point: a captured pass's own count (the PLY's `quality`), a fixed one
+    /// for an imported pass.
+    fn observations(&self, q: &Point3D) -> u32 {
+        match self.capture {
+            Some(_) => q.confidence.round().max(1.0) as u32,
+            None => defaults::FIXED_OBSERVATIONS,
+        }
+    }
+}
+
+/// `app.rs::mesh_detail_defaults`: Reconstruct's triangle size (mm) and smoothing steps.
+pub fn mesh_detail_defaults(configs: impl IntoIterator<Item = (LightSource, AccuracyPreset)>) -> (f32, usize) {
+    let (mut any, mut all) = (false, true);
+    for (light, accuracy) in configs {
+        any = true;
+        all &= matches!(light, LightSource::CrossLines | LightSource::SingleLine) && accuracy == AccuracyPreset::HighDetail;
+    }
+    if any && all {
+        (0.35, 2)
+    } else {
+        (defaults::MC_CELL_MM, defaults::MESH_AUTO_SMOOTH)
+    }
+}
+
+/// `project.rs::default_weight`: Merge weight of a light source.
+pub fn default_weight(light: LightSource) -> f32 {
+    match light {
+        LightSource::CrossLines | LightSource::SingleLine => 3.0,
+        LightSource::FullFieldHd | LightSource::Turntable => 2.0,
+        LightSource::HybridHd | LightSource::ParallelLines => 1.5,
+        LightSource::VcselRapid => 1.0,
+    }
+}
+
+/// `app_clean.rs::merge_pitch_mm`: the finest pitch of the captured passes; the default scan
+/// setting's when there are only imports.
+pub fn merge_pitch_mm(captured: impl IntoIterator<Item = AccuracyPreset>) -> f32 {
+    captured.into_iter().map(|a| a.point_pitch_mm()).reduce(f32::min).unwrap_or(defaults::MERGE_PITCH_MM)
+}
+
+/// What the app sets for these passes until the user changes it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct AppSettings {
+    /// Reconstruct's triangle size and "Then smooth" steps.
+    pub cell_mm: f32,
+    pub smooth_steps: usize,
+    pub merge_pitch_mm: f32,
+    /// Merge weight per pass, in pass order.
+    pub merge_weights: Vec<f32>,
+    /// Make Solid: scans (from 1, in pass order) from the most trusted down; `None` with equal weights.
+    pub scan_priority: Option<Vec<u8>>,
+    /// Make Solid: the scan that never moves in the offset correction; `None`: the library's choice.
+    pub anchor_scan: Option<u8>,
+}
+
+impl AppSettings {
+    /// What this module always used for imported passes: the app's settings for them, and no anchor
+    /// (the library then takes the lowest scan id, which is the reference pass the app names).
+    pub fn imports(passes: usize) -> Self {
+        AppSettings {
+            cell_mm: defaults::MC_CELL_MM,
+            smooth_steps: defaults::MESH_AUTO_SMOOTH,
+            merge_pitch_mm: defaults::MERGE_PITCH_MM,
+            merge_weights: vec![2.0; passes],
+            scan_priority: None,
+            anchor_scan: None,
+        }
+    }
+}
+
+/// The settings the app chooses for `passes` (pass 1 is the reference).
+pub fn app_settings(passes: &[PassData]) -> AppSettings {
+    // An imported pass carries the default scan settings (`ScanConfig::default`).
+    let default = scancraft_driver::ScanConfig::default();
+    let config = |p: &PassData| p.capture.as_ref().map_or((default.light, default.accuracy), |c| (c.light, c.accuracy));
+    let (cell_mm, smooth_steps) = mesh_detail_defaults(passes.iter().map(config));
+    let merge_weights: Vec<f32> = passes.iter().map(|p| default_weight(config(p).0)).collect();
+    let scan_priority = merge_weights.iter().any(|w| (w - merge_weights[0]).abs() > 1e-6).then(|| {
+        let mut order: Vec<(u8, f32)> = merge_weights.iter().enumerate().map(|(i, w)| (scan_id(i), *w)).collect();
+        order.sort_by(|a, b| b.1.total_cmp(&a.1));
+        order.into_iter().map(|o| o.0).collect()
+    });
+    AppSettings {
+        cell_mm,
+        smooth_steps,
+        merge_pitch_mm: merge_pitch_mm(passes.iter().filter_map(|p| p.capture.as_ref()).map(|c| c.accuracy)),
+        merge_weights,
+        scan_priority,
+        anchor_scan: (!passes.is_empty()).then_some(1),
+    }
+}
+
+/// Scan id of the pass at `index` (`solid_input`): from 1, in pass order.
+fn scan_id(index: usize) -> u8 {
+    (index + 1).min(255) as u8
 }
 
 /// Imports every pass of a generated scene as Import Scan does.
@@ -98,7 +208,7 @@ pub fn load_passes(scene_dir: &Path, truth: &Truth) -> Result<Vec<PassData>, Str
                 Some(mkf) => scancraft_io::read_marker_framework(&mkf).map_err(|e| e.to_string())?.iter().map(PassMarker::from_revo).collect(),
                 None => Vec::new(),
             };
-            Ok(PassData { id: p.id, name: p.name.clone(), points, labels, markers, pass_to_part: p.pass_to_part })
+            Ok(PassData { id: p.id, name: p.name.clone(), points, labels, markers, pass_to_part: p.pass_to_part, capture: p.spec.capture.clone() })
         })
         .collect()
 }
@@ -135,7 +245,7 @@ pub fn scan_in_memory(scene: &Scene) -> Vec<PassData> {
                     PassMarker { centre: pose.apply(m.centre).as_vec3(), normal: Some(n), radius_mm: (m.radius_mm > 0.0).then_some(m.radius_mm) }
                 })
                 .collect();
-            PassData { id: i + 1, name: spec.name.clone(), points, labels: Some(labels), markers, pass_to_part: spec.scan_pose.inverse() }
+            PassData { id: i + 1, name: spec.name.clone(), points, labels: Some(labels), markers, pass_to_part: spec.scan_pose.inverse(), capture: spec.capture.clone() }
         })
         .collect()
 }
@@ -267,9 +377,9 @@ pub fn place(passes: &[PassData], isolations: &[Isolation], poses: &[Transform],
         .enumerate()
         .map(|(i, ((p, iso), t))| {
             let keep = |k: usize| whole_scene || iso.object[k];
-            let surfels = p.points.iter().enumerate().filter(|(k, _)| keep(*k)).map(|(_, q)| (Vec3::from(q.position), Vec3::from(q.normal).normalize_or_zero(), defaults::FIXED_OBSERVATIONS)).collect();
+            let surfels = p.points.iter().enumerate().filter(|(k, _)| keep(*k)).map(|(_, q)| (Vec3::from(q.position), Vec3::from(q.normal).normalize_or_zero(), p.observations(q))).collect();
             let labels = p.labels.as_ref().map(|l| l.iter().enumerate().filter(|(k, _)| keep(*k)).map(|(_, v)| *v).collect());
-            Placed { scan: (i + 1).min(255) as u8, transform: *t, surfels, markers: p.markers.clone(), labels, support: if whole_scene { None } else { iso.support } }
+            Placed { scan: scan_id(i), transform: *t, surfels, markers: p.markers.clone(), labels, support: if whole_scene { None } else { iso.support } }
         })
         .collect()
 }
@@ -354,12 +464,18 @@ pub fn listed_markers(placed: &[Placed]) -> Vec<Marker> {
 
 /// Merge (`merge_passes`): the placed passes into one cloud, project frame.
 pub fn merge(placed: &[Placed]) -> MergeResult {
-    let config = MergeConfig { pitch_mm: defaults::MERGE_PITCH_MM, outliers: Some((12, defaults::MERGE_SIGMA)), ..MergeConfig::default() };
+    merge_with(placed, &AppSettings::imports(placed.len()))
+}
+
+/// [`merge`] at the app's pitch and weights for the passes.
+pub fn merge_with(placed: &[Placed], settings: &AppSettings) -> MergeResult {
+    let config = MergeConfig { pitch_mm: settings.merge_pitch_mm, outliers: Some((12, defaults::MERGE_SIGMA)), ..MergeConfig::default() };
     let inputs: Vec<MergeInput> = placed
         .iter()
-        .map(|p| {
+        .zip(&settings.merge_weights)
+        .map(|(p, weight)| {
             let m = p.transform.to_mat4();
-            MergeInput { points: p.surfels.iter().map(|(q, n, c)| (m.transform_point3(*q), (p.transform.rotation * *n).normalize_or_zero(), *c)).collect(), weight: 2.0 }
+            MergeInput { points: p.surfels.iter().map(|(q, n, c)| (m.transform_point3(*q), (p.transform.rotation * *n).normalize_or_zero(), *c)).collect(), weight: *weight }
         })
         .collect();
     scancraft_align::merge(&inputs, &config)
@@ -385,9 +501,14 @@ pub fn reconstruct(input: &PointCloud, markers: &[Marker]) -> Reconstructed {
 /// [`reconstruct`] with another support radius (`detail`, in point spacings; the app's is
 /// [`defaults::MESH_SMOOTHNESS`]).
 pub fn reconstruct_with_detail(input: &PointCloud, markers: &[Marker], detail: f32) -> Reconstructed {
-    let config = SurfaceConfig { cell_mm: defaults::MC_CELL_MM, detail, ..Default::default() };
+    reconstruct_with(input, markers, detail, &AppSettings::imports(0))
+}
+
+/// [`reconstruct_with_detail`] at the app's triangle size and smoothing for the passes.
+pub fn reconstruct_with(input: &PointCloud, markers: &[Marker], detail: f32, settings: &AppSettings) -> Reconstructed {
+    let config = SurfaceConfig { cell_mm: settings.cell_mm, detail, ..Default::default() };
     let keep = defaults::SMOOTH_KEEP_EDGES.clamp(0.0, 1.0);
-    let smoother = FeatureSmoother { iterations: defaults::MESH_AUTO_SMOOTH, sigma_normal: 1.2 + (0.22 - 1.2) * keep, ..Default::default() };
+    let smoother = FeatureSmoother { iterations: settings.smooth_steps, sigma_normal: 1.2 + (0.22 - 1.2) * keep, ..Default::default() };
     let prepare = PrepareConfig { suppress_artefacts: true, remove_markers: true, ..Default::default() };
     let t0 = Instant::now();
     let (cloud, prep) = scancraft_mesh::prepare_points(input, markers, &prepare);
@@ -437,13 +558,18 @@ fn env_surgery_on(value: Option<&str>) -> bool {
 
 /// Make Solid with the default settings (`SolidJob::from_settings`, `make_solid`, `solid_points`).
 pub fn make_solid(placed: &[Placed]) -> Result<Solid, String> {
+    make_solid_with(placed, &AppSettings::imports(placed.len()))
+}
+
+/// [`make_solid`] with the app's scan priority and anchor for the passes.
+pub fn make_solid_with(placed: &[Placed], settings: &AppSettings) -> Result<Solid, String> {
     // Like the app, no handle surgery by default (`Settings::solid_close_tunnels` is off: it can
     // close real one-sided holes), so every evaluation measures what a user gets.
     // `SCANCRAFT_SOLID_SURGERY=1` turns it on to measure the surgery; `commit.txt` does not record
     // the setting (tools/eval/README.md, "A baseline once per chain").
     let surgery = env_surgery_on(std::env::var("SCANCRAFT_SOLID_SURGERY").ok().as_deref())
         .then(Default::default);
-    let config = SolidConfig { cell_mm: defaults::SOLID_CELL_MM, detect: Some(Default::default()), surgery, ..Default::default() };
+    let config = SolidConfig { cell_mm: defaults::SOLID_CELL_MM, detect: Some(Default::default()), surgery, scan_priority: settings.scan_priority.clone().unwrap_or_default(), anchor_scan: settings.anchor_scan, ..Default::default() };
     let ok = |p: Vec3, n: Vec3| p.is_finite() && n.is_finite() && n.length() > 1e-3;
     let mut points = Vec::new();
     let mut markers = Vec::new();
@@ -500,5 +626,135 @@ mod tests {
             assert!(!env_surgery_on(off), "{off:?} switched the surgery on");
         }
         assert!(env_surgery_on(Some("1")));
+    }
+
+    fn captured(id: usize, light: LightSource, accuracy: AccuracyPreset) -> PassData {
+        let mut p = imported(id);
+        p.capture = Some(CaptureSpec { light, accuracy, ..CaptureSpec::laser_high_detail() });
+        p
+    }
+
+    fn imported(id: usize) -> PassData {
+        PassData { id, name: format!("pass {id}"), points: Vec::new(), labels: None, markers: Vec::new(), pass_to_part: Rigid::IDENTITY, capture: None }
+    }
+
+    #[test]
+    fn captured_passes_get_the_settings_the_app_chooses() {
+        use AccuracyPreset::{HighDetail, Standard};
+        use LightSource::{CrossLines, FullFieldHd, SingleLine};
+        let chosen = |passes: &[PassData]| {
+            let s = app_settings(passes);
+            (s.cell_mm, s.smooth_steps, s.merge_pitch_mm)
+        };
+        for light in [CrossLines, SingleLine] {
+            assert_eq!(chosen(&[captured(1, light, HighDetail), captured(2, light, HighDetail)]), (0.35, 2, 0.3));
+            assert_eq!(chosen(&[captured(1, light, Standard)]), (0.7, 4, 0.5));
+        }
+        assert_eq!(chosen(&[captured(1, FullFieldHd, Standard)]), (0.7, 4, 0.5));
+        assert_eq!(chosen(&[imported(1), imported(2)]), (0.7, 4, 0.5));
+        // A mix: the finest pitch, the coarse mesh, the laser pass trusted most wherever it stands.
+        let mixed = app_settings(&[captured(1, FullFieldHd, Standard), captured(2, CrossLines, HighDetail)]);
+        assert_eq!((mixed.cell_mm, mixed.smooth_steps, mixed.merge_pitch_mm), (0.7, 4, 0.3));
+        assert_eq!(mixed.merge_weights, [2.0, 3.0]);
+        assert_eq!(mixed.scan_priority, Some(vec![2, 1]));
+        assert_eq!(mixed.anchor_scan, Some(1), "pass 1 is the reference");
+        // Equal weights: no priority. Imports: what this module always used, and the anchor by name.
+        assert_eq!(app_settings(&[captured(1, CrossLines, HighDetail), captured(2, SingleLine, Standard)]).scan_priority, None);
+        assert_eq!(app_settings(&[imported(1), imported(2)]), AppSettings { anchor_scan: Some(1), ..AppSettings::imports(2) });
+        // An imported pass next to a captured one does not set the pitch.
+        assert_eq!(app_settings(&[imported(1), captured(2, CrossLines, HighDetail)]).merge_pitch_mm, 0.3);
+    }
+
+    /// The text between the braces of `fn name` in `source`, without white space.
+    fn body(source: &str, name: &str) -> String {
+        let from = source.find(&format!("fn {name}")).unwrap_or_else(|| panic!("no fn {name}: it moved or was renamed; find it and update app_pipeline.rs"));
+        let open = from + source[from..].find('{').expect("a body");
+        let mut depth = 0;
+        for (i, c) in source[open..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                return source[open + 1..open + i].split_whitespace().collect();
+            }
+        }
+        panic!("fn {name} does not end");
+    }
+
+    /// The app is a binary crate, so its rules are copied here. This compares the copies' originals
+    /// with the text they were copied from.
+    #[test]
+    fn the_copied_rules_are_still_the_app_s() {
+        let rules = [
+            (
+                "app.rs",
+                "mesh_detail_defaults",
+                "let (mut any, mut all) = (false, true);
+                 for c in configs {
+                     any = true;
+                     all &= matches!(c.light, scancraft_driver::LightSource::CrossLines | scancraft_driver::LightSource::SingleLine) && c.accuracy == scancraft_driver::AccuracyPreset::HighDetail;
+                 }
+                 if any && all { (0.35, 2) } else { (0.7, 4) }",
+            ),
+            (
+                "project.rs",
+                "default_weight",
+                "match light {
+                     LightSource::CrossLines | LightSource::SingleLine => 3.0,
+                     LightSource::FullFieldHd | LightSource::Turntable => 2.0,
+                     LightSource::HybridHd | LightSource::ParallelLines => 1.5,
+                     LightSource::VcselRapid => 1.0,
+                 }",
+            ),
+            (
+                "app_clean.rs",
+                "merge_pitch_mm",
+                "self.passes
+                     .iter()
+                     .filter(|p| p.meta.included && p.meta.alignment.is_placed() && !p.is_fixed())
+                     .map(|p| p.meta.scan_config.accuracy.point_pitch_mm())
+                     .reduce(f32::min)
+                     .unwrap_or_else(|| scancraft_driver::ScanConfig::default().accuracy.point_pitch_mm())",
+            ),
+        ];
+        let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/scancraft/src");
+        for (file, name, copied) in rules {
+            let source = std::fs::read_to_string(app.join(file)).expect(file);
+            let copied: String = copied.split_whitespace().collect();
+            assert_eq!(
+                body(&source, name),
+                copied,
+                "apps/scancraft/src/{file}: {name} is not what app_pipeline.rs copied. Change `{name}` in crates/scancraft-synth/src/app_pipeline.rs the same way, then the text in this test, and say in the evaluation report that the settings changed"
+            );
+        }
+        // What an import gets where the app falls back to the default scan settings.
+        let default = scancraft_driver::ScanConfig::default();
+        assert_eq!(default.accuracy.point_pitch_mm(), defaults::MERGE_PITCH_MM);
+        assert_eq!(default_weight(default.light), 2.0);
+    }
+
+    /// The functions the app and the examples call give what the new ones give with an import's
+    /// settings.
+    #[test]
+    fn the_old_functions_are_the_new_ones_with_import_settings() {
+        let scene = crate::scenes::build("flat_two_pass_offset", &crate::scenes::Options { spacing_scale: 2.0 }).unwrap();
+        let passes = scan_in_memory(&scene);
+        let isolations: Vec<Isolation> = passes.iter().map(|p| Isolation { object: vec![true; p.points.len()], support: None, kept: p.points.len(), fallback: false, seconds: 0.0 }).collect();
+        let poses: Vec<Transform> = passes.iter().map(|p| to_transform(&p.pass_to_part)).collect();
+        let placed = place(&passes, &isolations, &poses, false);
+        assert!(placed.iter().all(|p| p.surfels.iter().all(|s| s.2 == defaults::FIXED_OBSERVATIONS)));
+        let settings = app_settings(&passes);
+        let same = |a: &Mesh, b: &Mesh| {
+            assert!(!a.triangles.is_empty());
+            a.vertices.len() == b.vertices.len() && a.vertices.iter().zip(&b.vertices).all(|(p, q)| p.position == q.position) && a.triangles.iter().zip(&b.triangles).all(|(s, t)| s.indices == t.indices)
+        };
+        let (old, new) = (merge(&placed), merge_with(&placed, &settings));
+        assert_eq!(old.points.len(), new.points.len());
+        let markers = listed_markers(&placed);
+        let (old, new) = (PointCloud::from_points(old.points), PointCloud::from_points(new.points));
+        assert!(same(&reconstruct(&old, &markers).mesh, &reconstruct_with(&new, &markers, defaults::MESH_SMOOTHNESS, &settings).mesh));
+        assert!(same(&make_solid(&placed).unwrap().mesh, &make_solid_with(&placed, &settings).unwrap().mesh));
     }
 }
