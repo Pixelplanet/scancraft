@@ -46,6 +46,8 @@ pub struct ColourFrameRecord {
     pub kind: Option<HintKind>,
     /// The turntable gate withheld the pose from the tracker.
     pub withheld: bool,
+    /// All deduplicated matches of the estimate (the joint fit's rows; stage S3).
+    pub matches: u32,
     pub inliers: u32,
     pub depth_inliers: u32,
     pub rms_px: f32,
@@ -216,6 +218,7 @@ impl PoseEstimator for ColorPoseEstimator {
             pose,
             kind: None,
             withheld: false,
+            matches: s.matches as u32,
             inliers: s.inliers as u32,
             depth_inliers: s.depth_inliers as u32,
             rms_px: s.rms_px,

@@ -29,6 +29,8 @@ pub struct FrameRec {
     /// How the proposal was handed over (Fixed / Prior), or withheld.
     pub kind: Option<HintKind>,
     pub withheld: bool,
+    /// All deduplicated colour matches of the frame's estimate (0 without an estimate).
+    pub matches: u32,
     pub inliers: u32,
     /// The frame became a tracker keyframe (was fused).
     pub keyframe: bool,
@@ -263,4 +265,88 @@ impl Metrics {
     pub fn accept_kind_str(&self) -> String {
         self.accept_kind.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")
     }
+}
+
+/// The owner's live object-error metric (stage-2 brief): per frame, the mean distance of points
+/// on the object from where they should stay in the world, and the single-frame step of that
+/// error. The points are given in the truth (turntable) frame; the estimate is aligned to the
+/// truth at the first tracked frame, so a constant offset between the two world frames cancels
+/// and only drift and jumps show. Steps are taken over consecutive tracked frames only (a lost
+/// or skipped frame breaks the chain).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ObjectErrorMetrics {
+    pub median_mm: f32,
+    pub p90_mm: f32,
+    pub max_mm: f32,
+    /// The largest single-frame step of the object error, and the frame it lands on.
+    pub max_step_mm: f32,
+    pub max_step_frame: u64,
+}
+
+pub fn object_errors(frames: &[FrameRec], points: &[[f32; 3]]) -> ObjectErrorMetrics {
+    let tracked: Vec<&FrameRec> = frames.iter().filter(|f| f.tracked()).collect();
+    let mut out = ObjectErrorMetrics::default();
+    if tracked.len() < 2 || points.is_empty() {
+        return out;
+    }
+    let est0 = tracked[0].est;
+    let truth0 = tracked[0].truth;
+    // D: truth world -> estimate world at the anchor frame; F_t below is the estimate-world
+    // error map at frame t (identity at the anchor, identity throughout for perfect tracking).
+    let d = compose(&est0, &truth0.inverse());
+    let d_inv = compose(&truth0, &est0.inverse());
+    let q: Vec<Vec3> = points.iter().map(|p| d.transform_point3(Vec3::new(p[0], p[1], p[2]))).collect();
+    let n = q.len() as f32;
+    let mut errs = Vec::with_capacity(tracked.len());
+    let mut prev: Option<(u64, Transform)> = None;
+    for f in &tracked {
+        let ft = compose(&compose(&f.est, &f.truth.inverse()), &d_inv);
+        let e = q.iter().map(|p| ft.transform_point3(*p).distance(*p)).sum::<f32>() / n;
+        errs.push(e);
+        out.max_mm = out.max_mm.max(e);
+        if let Some((prev_index, pf)) = prev {
+            if f.index == prev_index + 1 {
+                let s = q.iter().map(|p| ft.transform_point3(*p).distance(pf.transform_point3(*p))).sum::<f32>() / n;
+                if s > out.max_step_mm {
+                    out.max_step_mm = s;
+                    out.max_step_frame = f.index;
+                }
+            }
+        }
+        prev = Some((f.index, ft));
+    }
+    errs.sort_by(f32::total_cmp);
+    out.median_mm = errs[errs.len() / 2];
+    out.p90_mm = errs[((errs.len() - 1) as f32 * 0.9).round() as usize];
+    out
+}
+
+/// Runs of consecutive tracked frames whose colour match count lies in `lo..=hi` (the brief's
+/// weak-texture band): `(first frame index, length)` pairs.
+pub fn match_runs(frames: &[FrameRec], lo: u32, hi: u32) -> Vec<(u64, usize)> {
+    let mut runs = Vec::new();
+    let mut start: Option<u64> = None;
+    let mut len = 0usize;
+    let mut prev_index = 0u64;
+    for f in frames.iter().filter(|f| f.tracked()) {
+        let in_band = f.matches >= lo && f.matches <= hi;
+        if in_band && start.is_some() && f.index == prev_index + 1 {
+            len += 1;
+        } else if in_band {
+            if let Some(s) = start {
+                runs.push((s, len));
+            }
+            start = Some(f.index);
+            len = 1;
+        } else if let Some(s) = start {
+            runs.push((s, len));
+            start = None;
+            len = 0;
+        }
+        prev_index = f.index;
+    }
+    if let Some(s) = start {
+        runs.push((s, len));
+    }
+    runs
 }

@@ -12,11 +12,11 @@
 #[path = "common/colour_metrics.rs"]
 mod colour_metrics;
 
-use colour_metrics::{compose, compute, FrameRec, Metrics};
+use colour_metrics::{compose, compute, match_runs, object_errors, FrameRec, Metrics};
 use glam::Quat;
 use scancraft_core::Transform;
 use scancraft_color::{AcceptKind, ColorTrackCounters};
-use scancraft_driver::mock::{MockDevice, MockMotion, TurnProfile};
+use scancraft_driver::mock::{MockDevice, MockMotion, TurnProfile, WeakTexture};
 use scancraft_driver::{ScanConfig, TrackingMode, TurntableMode};
 use scancraft_pipeline::color::ColourEstimatorStats;
 use scancraft_pipeline::{pipeline_with, ColourGeometryOptions, PipelineOptions, TurntableState};
@@ -51,6 +51,13 @@ const VASE_FAR_MM: f32 = 500.0 * VASE_CAMERA_DISTANCE_MM / 330.0;
 
 static SHT_BEFORE: TurnProfile = TurnProfile::Uneven { amp: 0.6, period_frames: 60.0 };
 static SHT_AFTER: TurnProfile = TurnProfile::StopGo { run: 90, stop: 30 };
+
+/// The SC2W washout profile (tuned with `cg_sc2w_probe`; numbers in the stage-2 report): at
+/// SC2's 0.25 deg a frame the 3 deg window is 12 frames, recurring every 30 deg (120 frames).
+const SC2W_PERIOD_DEG: f32 = 30.0;
+const SC2W_WIDTH_DEG: f32 = 3.0;
+const SC2W_START_DEG: f32 = 10.1;
+const SC2W_CONTRAST: f32 = 0.79;
 
 #[derive(Clone, Copy)]
 enum Expect {
@@ -155,6 +162,21 @@ fn sc2(frames: u64) -> SceneSpec {
 
 fn sc3(frames: u64) -> SceneSpec {
     forced("SC3", color_config(TurntableMode::TurntableContinuous), sc2_motion(0.75), frames, VASE_NEAR_MM).with_far(VASE_FAR_MM)
+}
+
+/// SC2W (stage S4, brief item 4): SC2 with stretches of frames whose visible texture gives only
+/// a few colour matches — a veiling-glare washout ([`WeakTexture`]) over the colour rendering
+/// while the turn angle is inside a profile window. At SC2's 0.25 deg a frame a 3 deg window is
+/// 12 frames, recurring every 30 deg (120 frames): windows at frames 41-52, 161-172, ...
+fn sc2w(frames: u64) -> SceneSpec {
+    let mut motion = sc2_motion(0.25);
+    motion.weak_texture = Some(WeakTexture {
+        period_deg: SC2W_PERIOD_DEG,
+        width_deg: SC2W_WIDTH_DEG,
+        start_deg: SC2W_START_DEG,
+        contrast: SC2W_CONTRAST,
+    });
+    forced("SC2W", color_config(TurntableMode::TurntableContinuous), motion, frames, VASE_NEAR_MM).with_far(VASE_FAR_MM)
 }
 
 fn sc60(frames: u64) -> SceneSpec {
@@ -293,6 +315,7 @@ fn run_scene(spec: &SceneSpec, options: &PipelineOptions) -> SceneRun {
             proposal: rec.and_then(|r| r.pose),
             kind: rec.and_then(|r| r.kind),
             withheld: rec.is_some_and(|r| r.withheld),
+            matches: rec.map_or(0, |r| r.matches),
             inliers: rec.map_or(0, |r| r.inliers),
             keyframe: status.as_ref().and_then(|s| s.keyframe).is_some(),
             conflict: status.as_ref().map_or(0.0, |s| s.visibility_conflict),
@@ -438,6 +461,7 @@ fn drift_per_revolution_counts_pairs_when_the_truth_turn_is_negative() {
         proposal: None,
         kind: None,
         withheld: false,
+        matches: 0,
         inliers: 0,
         keyframe: false,
         conflict: 0.0,
@@ -993,4 +1017,101 @@ fn cg_texture_tuning() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// SC2W (stage S4, brief item 4): weak-texture stretches.
+// ---------------------------------------------------------------------------
+
+/// Object points of the SC2/SC2W vase in the truth (turntable) frame, for the object-error
+/// metric: four azimuths at two heights on the vase's surface (vase centre (40, 0), radius ~35,
+/// z 30 and 80; mock.rs `vase_radius` gives 32 +- 9 around z 55 over a height of [0, 115]).
+const VASE_POINTS: [[f32; 3]; 8] = [
+    [75.0, 0.0, 30.0],
+    [40.0, 35.0, 30.0],
+    [5.0, 0.0, 30.0],
+    [40.0, -35.0, 30.0],
+    [75.0, 0.0, 80.0],
+    [40.0, 35.0, 80.0],
+    [5.0, 0.0, 80.0],
+    [40.0, -35.0, 80.0],
+];
+
+fn print_object_errors(label: &str, run: &SceneRun) {
+    let oe = object_errors(&run.recs, &VASE_POINTS);
+    let runs = match_runs(&run.recs, 8, 24);
+    println!(
+        "{label}: object err median {:.2} p90 {:.2} max {:.2} mm | max step {:.2} mm at frame {} | match runs(8-24) {:?}",
+        oe.median_mm, oe.p90_mm, oe.max_mm, oe.max_step_mm, oe.max_step_frame, runs
+    );
+    println!("{}", run.metrics.report(label));
+    println!("  fit_start: {}", run.metrics.fit_start_str());
+}
+
+/// SC2W weak stretches (brief item 4): the scene must contain runs of 10-15 consecutive frames
+/// whose colour matches stay in the brief's 8-24 band (at SC2's 0.25 deg a frame the 3 deg
+/// profile window is 12 frames, recurring every 30 deg = 120 frames).
+#[test]
+#[ignore]
+fn cg_sc2w_weak_stretches_in_the_match_band() {
+    let run = run_scene(&sc2w(480), &off());
+    let runs = match_runs(&run.recs, 8, 24);
+    println!("SC2W baseline match runs (8-24): {runs:?}");
+    print_object_errors("SC2W baseline", &run);
+    let in_band = runs.iter().filter(|(_, len)| (10..=15).contains(len)).count();
+    assert!(in_band >= 2, "SC2W must show stretches of 10-15 frames with 8-24 matches, got {runs:?}");
+}
+
+/// SC2W at stage 1 vs stage 2 (brief item 4): the owner's object-error metric and the
+/// single-frame step, side by side, for the report.
+#[test]
+#[ignore]
+fn cg_sc2w_s1_vs_s2() {
+    for (label, opts) in [("s1 anchor,edge", anchor_edge()), ("s2 anchor,edge,joint", only("anchor,edge,joint"))] {
+        let run = run_scene(&sc2w(480), &opts);
+        print_object_errors(label, &run);
+    }
+}
+
+/// Brief item 4's stage-1 jump bound on SC2W: at least one accepted single-frame object-error
+/// step > 3 mm. NOT met on this simulator scene (measured max 1.48 mm over 240 frames at stage
+/// 1): the matches that survive the washout are vase dots fixed on the object, so the weak
+/// poses are unbiased, and geometry — which sees the turn through the offset vase — corrects
+/// them; the defect shows as smooth drift (turn ratio 0.72, object error growing through and
+/// after the windows), not as jumps. The live jumps need a biased weak pose (matches dominated
+/// by static structure), which this scene does not produce. Asserted as known-failing per the
+/// brief's rule; see the stage-2 report.
+#[test]
+#[ignore = "known failing: SC2W at stage 1 shows no accepted single-frame step > 3 mm (max 1.48 mm over 240 frames) - the weak poses are unbiased on this scene, the defect is drift; see the stage-2 report"]
+fn cg_sc2w_s1_jump_bound() {
+    let run = run_scene(&sc2w(480), &anchor_edge());
+    let oe = object_errors(&run.recs, &VASE_POINTS);
+    print_object_errors("s1 anchor,edge", &run);
+    assert!(oe.max_step_mm > 3.0, "stage 1 must show a jump > 3 mm on SC2W, max step {:.2} mm at frame {}", oe.max_step_mm, oe.max_step_frame);
+}
+
+/// Brief item 4's stage-2 bound on SC2W: with the joint fit no accepted single-frame
+/// object-error step may exceed 1.5 mm.
+#[test]
+#[ignore]
+fn cg_sc2w_s2_steps_bounded() {
+    let run = run_scene(&sc2w(480), &only("anchor,edge,joint"));
+    let oe = object_errors(&run.recs, &VASE_POINTS);
+    print_object_errors("s2 anchor,edge,joint", &run);
+    assert!(oe.max_step_mm <= 1.5, "stage 2 must keep every SC2W step <= 1.5 mm, max step {:.2} mm at frame {}", oe.max_step_mm, oe.max_step_frame);
+}
+
+/// Brief item 4's stage-2 fused_wrong bound on SC2W: nothing wrong may be fused. NOT met
+/// (measured 12 of 240 frames at stage 2): a spin about the smooth vase's own axis accumulates
+/// during the weak windows, where geometry is blind to it and the colour rows are few (the
+/// joint fit cannot constrain a direction no row constrains). The spin does not distort the
+/// fused surface of a rotationally symmetric vase — it misplaces only the material texture —
+/// but the plan's 2.5 deg relative-error threshold counts it. Asserted as known-failing per the
+/// brief's rule; see the stage-2 report.
+#[test]
+#[ignore = "known failing: SC2W at stage 2 fuses frames with a vase-axis spin error above 2.5 deg (12 of 240 frames) - the spin accumulates in the weak windows where no row constrains it; see the stage-2 report"]
+fn cg_sc2w_s2_fused_wrong_bound() {
+    let run = run_scene(&sc2w(480), &only("anchor,edge,joint"));
+    print_object_errors("s2 anchor,edge,joint", &run);
+    assert_eq!(run.metrics.fused_wrong, 0, "stage 2 must fuse nothing wrong on SC2W, got {} fused_wrong (max err {:.2} deg / {:.2} mm)", run.metrics.fused_wrong, run.metrics.max_rot_err_deg, run.metrics.max_trans_err_mm);
 }

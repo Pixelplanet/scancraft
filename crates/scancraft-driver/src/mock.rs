@@ -286,6 +286,8 @@ struct SceneState {
     view_yaw: f32,
     /// Deterministic depth noise amplitude, mm ([`MockMotion::depth_noise_mm`]).
     depth_noise_mm: f32,
+    /// The veiling-glare washout profile ([`MockMotion::weak_texture`]).
+    weak_texture: Option<WeakTexture>,
 }
 
 impl Default for SceneState {
@@ -303,11 +305,25 @@ impl Default for SceneState {
             static_clutter: false,
             view_yaw: 0.0,
             depth_noise_mm: 0.0,
+            weak_texture: None,
         }
     }
 }
 
 impl SceneState {
+    /// The smooth vase's effective dot contrast ([`MockMotion::texture_contrast`]), scaled down
+    /// inside a weak-texture window ([`MockMotion::weak_texture`], scene SC2W): while the turn
+    /// angle is inside a profile window the visible texture gives only a few colour matches.
+    /// No profile, or outside the window: the plain contrast, bit-identical.
+    fn vase_texture_contrast(&self) -> f32 {
+        match self.weak_texture {
+            Some(w) if w.period_deg > 0.0 && (self.angle.to_degrees() - w.start_deg).rem_euclid(w.period_deg) < w.width_deg => {
+                self.texture_contrast * w.contrast
+            }
+            _ => self.texture_contrast,
+        }
+    }
+
     /// A world vector in the turntable's frame.
     #[inline]
     fn to_turntable(&self, v: Vec3) -> Vec3 {
@@ -923,8 +939,10 @@ fn shade_rgb(hit: Option<RayHit>, y: u32, height: u32, scene: &SceneState) -> [u
                     let cz = cell_z as f32 * cell + (((hash / 1000) % 1000) as f32 / 1000.0) * cell;
                     if (u - cu).powi(2) + (h.pos.z - cz).powi(2) < 2.4f32.powi(2) {
                         // 0.22 at contrast 1.0 (bit-identical to the original factor), scaled
-                        // toward 1.0 (invisible dots) as the contrast drops.
-                        base *= 0.22 + (1.0 - 0.22) * (1.0 - scene.texture_contrast);
+                        // toward 1.0 (invisible dots) as the contrast drops. The weak-texture
+                        // window (scene SC2W) scales the contrast down while the turn angle is
+                        // inside it.
+                        base *= 0.22 + (1.0 - 0.22) * (1.0 - scene.vase_texture_contrast());
                     }
                 }
             }
@@ -1090,6 +1108,27 @@ impl ObjectImage {
     }
 }
 
+/// A weak-texture profile over the turntable angle ([`MockMotion::weak_texture`]): while the
+/// platter's turn angle falls inside a window of the profile, the smooth vase's dot contrast is
+/// scaled down, so the colour tracker finds only a handful of matches on it — the weak-texture
+/// stretches of the live passes (stage S4 of the colour-geometry plan, scene SC2W). The profile
+/// is indexed by the turn angle, i.e. by which stretch of the turn the pass is in, which gives
+/// exact frame-level control of the weak stretches; a profile fixed on the vase's material
+/// azimuth cannot produce 10-15-frame stretches at SC2's 0.25 deg a frame inside a
+/// few-hundred-frame scene, because the camera sees ~140 deg of the vase's azimuth at once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WeakTexture {
+    /// The profile's period over the turntable angle, degrees.
+    pub period_deg: f32,
+    /// The weak window's width within each period, degrees.
+    pub width_deg: f32,
+    /// Turntable angle (degrees) at which the first window starts.
+    pub start_deg: f32,
+    /// The multiplier on the vase's texture contrast inside the window: 1.0 unchanged, 0.0 dots
+    /// invisible.
+    pub contrast: f32,
+}
+
 /// How the simulated scene moves from one frame to the next.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MockMotion {
@@ -1160,6 +1199,10 @@ pub struct MockMotion {
     /// at the default distance the object is a small part of the whole frame a NoSupport pass
     /// registers, and the static platter and desk then outvote it in both colour and ICP.
     pub camera_distance_mm: Option<f32>,
+    /// Tests: stretches of frames whose visible texture gives only a few colour matches
+    /// ([`WeakTexture`]): the smooth vase's dot contrast scaled down while the turntable angle
+    /// is inside a profile window. `None` (default): no profile, bit-identical rendering.
+    pub weak_texture: Option<WeakTexture>,
 }
 
 /// How the simulated turntable's turn rate varies from frame to frame
@@ -1297,6 +1340,7 @@ impl Default for MockMotion {
             turn_profile: TurnProfile::Constant,
             depth_noise_mm: 0.0,
             camera_distance_mm: None,
+            weak_texture: None,
         }
     }
 }
@@ -1565,6 +1609,7 @@ impl MockDevice {
             static_clutter: motion.static_clutter,
             view_yaw,
             depth_noise_mm: motion.depth_noise_mm,
+            weak_texture: motion.weak_texture,
         };
         let (mut rig, scene, turntable) = if !config.turntable_mode.is_turntable() {
             match motion.hand_turn {
@@ -2781,3 +2826,4 @@ mod colour_geometry_scene_tests {
         assert!(mean.abs() < 0.1 && (std - 0.8).abs() < 0.15, "noise must be zero-mean with the set amplitude");
     }
 }
+
