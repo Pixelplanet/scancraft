@@ -622,7 +622,9 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
     let qualities = |transform: &Transform| -> (Quality, Quality) {
         let mut forward = evaluate_sampled(&src, &tgt, &tgt_index, source, target, transform, qconfig);
         let mut reverse = evaluate_sampled(&tgt, &src, &src_index, target, source, &transform.inverse(), qconfig);
-        if no_views {
+        // Two faces of a wall were scanned from opposite sides of it: neither scan can say what the
+        // other one would have seen.
+        if no_views && forward.wall().is_none() {
             let conflict = estimated_conflict(&src, &tgt, transform, (src_view, tgt_view), qconfig.depth_tolerance_mm);
             (forward.visibility_conflict, reverse.visibility_conflict) = (conflict, conflict);
         }
