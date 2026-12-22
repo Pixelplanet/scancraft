@@ -18,6 +18,7 @@ use glam::{IVec3, Vec3};
 use rayon::prelude::*;
 use scancraft_core::{ColorRgba, Mesh, Point3D, PointCloud, Triangle};
 use std::collections::HashMap;
+use std::mem::size_of;
 
 /// Corners per block side. Blocks are the unit of sparse storage and parallel work.
 const B: i32 = 8;
@@ -26,6 +27,8 @@ const BV: usize = (B * B * B) as usize;
 const COORD_BITS: u32 = 20;
 const COORD_LIMIT: i32 = 1 << COORD_BITS;
 const BLOCK_BITS: u32 = COORD_BITS - 3;
+/// Block coordinates of a [`BlockMesher`] lie in `0..BLOCK_LIMIT`.
+const BLOCK_LIMIT: i32 = 1 << BLOCK_BITS;
 
 /// Corner offsets of a cube (Bourke ordering).
 pub(crate) const CORNERS: [[i32; 3]; 8] = [
@@ -102,6 +105,9 @@ fn local_index(l: IVec3) -> usize {
     ((l.z * B + l.y) * B + l.x) as usize
 }
 
+/// Packed block coordinate and the block's corner values.
+type FieldBlock = (u64, Box<[f32; BV]>);
+
 impl MarchingCubes {
     pub fn new(cell_size_mm: f32) -> Self {
         Self {
@@ -119,8 +125,34 @@ impl MarchingCubes {
     pub fn reconstruct_with_stats(&self, cloud: &PointCloud) -> (Mesh, ReconstructionStats) {
         let mut stats = ReconstructionStats { input_points: cloud.len(), ..Default::default() };
         let h = self.cell_size_mm;
-        if !(h.is_finite() && h > 0.0) {
+        let Some((origin, fields)) = self.distance_field(cloud, &mut stats) else {
             return (Mesh::new(), stats);
+        };
+
+        // ---- 4-6. Marching cubes, welding, fragment filter ------------------------------------
+        // `active` is sorted by packed block coordinate, so x is the major axis and the fields
+        // come out in ascending layers.
+        let mut mesher = BlockMesher::new(origin, h);
+        let mut layer: Vec<(IVec3, Box<[f32; BV]>)> = Vec::new();
+        for (bk, f) in fields {
+            let b = unpack(bk, BLOCK_BITS);
+            if layer.last().is_some_and(|l| l.0.x != b.x) {
+                mesher.push_layer(std::mem::take(&mut layer));
+            }
+            layer.push((b, f));
+        }
+        mesher.push_layer(layer);
+        let out = mesher.finish(self.min_component_triangles, self.min_component_fraction);
+        stats.dropped_components = out.dropped_components;
+        (out.mesh, stats)
+    }
+
+    /// Steps 1-3: the grid origin and the signed distance blocks, sorted by packed block
+    /// coordinate. `None` if there is nothing to mesh.
+    fn distance_field(&self, cloud: &PointCloud, stats: &mut ReconstructionStats) -> Option<(Vec3, Vec<FieldBlock>)> {
+        let h = self.cell_size_mm;
+        if !(h.is_finite() && h > 0.0) {
+            return None;
         }
 
         // ---- 1. Oriented input points -------------------------------------------------------
@@ -136,7 +168,7 @@ impl MarchingCubes {
             .collect();
         stats.oriented_points = pts.len();
         if pts.len() < 10 {
-            return (Mesh::new(), stats);
+            return None;
         }
 
         let (mn, mx) = pts
@@ -153,7 +185,7 @@ impl MarchingCubes {
         let extent = ((mx - origin) / h).ceil().as_ivec3() + IVec3::splat(2 * B);
         if extent.max_element() >= COORD_LIMIT {
             log::warn!("marching cubes: grid of {:?} cells exceeds the supported size; use a larger cell", extent);
-            return (Mesh::new(), stats);
+            return None;
         }
 
         // Points in grid units (relative to origin), sorted by (block, cell).
@@ -208,7 +240,7 @@ impl MarchingCubes {
         let t2max = tangential_c * tangential_c;
         let inv_2s2 = 1.0 / (2.0 * (0.5 * radius_c).powi(2));
 
-        let fields: Vec<(u64, Box<[f32; BV]>)> = active
+        let fields: Vec<FieldBlock> = active
             .par_iter()
             .filter_map(|&bk| {
                 let b = unpack(bk, BLOCK_BITS);
@@ -270,109 +302,84 @@ impl MarchingCubes {
             .collect();
         stats.blocks = fields.len();
         stats.known_corners = fields.par_iter().map(|(_, f)| f.iter().filter(|v| !v.is_nan()).count()).sum();
+        Some((origin, fields))
+    }
+}
 
-        let field_lookup: HashMap<u64, usize> =
-            fields.iter().enumerate().map(|(i, (k, _))| (*k, i)).collect();
+/// Result of [`BlockMesher::finish`].
+#[derive(Debug, Clone, Default)]
+pub struct Extracted {
+    pub mesh: Mesh,
+    /// Connected pieces removed as fragments, and their total area.
+    pub dropped_components: usize,
+    pub dropped_area_mm2: f64,
+    /// Largest use of memory while meshing (field layers, working lists, mesh), added up from the
+    /// buffer sizes.
+    pub peak_bytes: usize,
+}
 
-        // ---- 4. Marching cubes per block ------------------------------------------------------
-        let per_block: Vec<(Vec<(u64, Vec3)>, Vec<[u64; 3]>)> = fields
-            .par_iter()
-            .map(|(bk, _)| {
-                let b = unpack(*bk, BLOCK_BITS);
-                // Gather (B+1)^3 corner values from this block and its +x/+y/+z neighbours.
-                const S: usize = (B + 1) as usize;
-                let mut vals = [f32::NAN; S * S * S];
-                for o in 0..8 {
-                    let off = IVec3::new(o & 1, (o >> 1) & 1, (o >> 2) & 1);
-                    let Some(&fi) = field_lookup.get(&pack(b + off, BLOCK_BITS)) else { continue };
-                    let f = &fields[fi].1;
-                    let lo = off * B;
-                    let hi = (lo + IVec3::splat(B - 1)).min(IVec3::splat(B));
-                    for z in lo.z..=hi.z {
-                        for y in lo.y..=hi.y {
-                            for x in lo.x..=hi.x {
-                                let l = IVec3::new(x, y, z) - lo;
-                                vals[(z as usize * S + y as usize) * S + x as usize] = f[local_index(l)];
-                            }
-                        }
-                    }
-                }
-                let at = |x: i32, y: i32, z: i32| vals[(z as usize * S + y as usize) * S + x as usize];
+/// Marching cubes over a sparse grid of 8³ blocks that arrive in layers along x, so that only two
+/// layers of the field are in memory at a time.
+///
+/// Corner `(x, y, z)` of block `b` sits at `origin + (b * 8 + (x, y, z)) * h`; its value is entry
+/// `(z * 8 + y) * 8 + x`. Positive is outside. A corner without a value is one of:
+/// - `NaN` (or in a block that was not pushed): unknown. Cells touching it make no triangles.
+/// - `+INFINITY`: known to be outside, distance unknown. It counts as `+h`, but only in a cell
+///   that also has a finite corner outside (>= 0); any other cell touching it is skipped. A
+///   surface is therefore closed against free space only right beside a measured crossing.
+pub struct BlockMesher {
+    origin: Vec3,
+    h: f32,
+    /// The last pushed layer: its cells need the corners of the next one.
+    pending: Vec<(IVec3, Box<[f32; BV]>)>,
+    /// Vertices so far, without duplicates.
+    positions: Vec<Vec3>,
+    tris: Vec<[u32; 3]>,
+    /// Sorted (key, vertex) of the vertices on the plane the last meshed layer shares with the
+    /// next one.
+    seam: Vec<(u64, u32)>,
+    peak_bytes: usize,
+}
 
-                let mut verts: Vec<(u64, Vec3)> = Vec::new();
-                let mut local: HashMap<u64, ()> = HashMap::new();
-                let mut tris: Vec<[u64; 3]> = Vec::new();
-                let gbase = b * B;
-                for z in 0..B {
-                    for y in 0..B {
-                        for x in 0..B {
-                            let mut v = [0f32; 8];
-                            let mut idx = 0usize;
-                            let mut known = true;
-                            for (i, c) in CORNERS.iter().enumerate() {
-                                let val = at(x + c[0], y + c[1], z + c[2]);
-                                if val.is_nan() {
-                                    known = false;
-                                    break;
-                                }
-                                v[i] = val;
-                                if val < 0.0 {
-                                    idx |= 1 << i;
-                                }
-                            }
-                            if !known || EDGE_TABLE[idx] == 0 {
-                                continue;
-                            }
-                            let cell = gbase + IVec3::new(x, y, z);
-                            let mut ek = [0u64; 12];
-                            for (e, &(a, bb, axis)) in EDGES.iter().enumerate() {
-                                if EDGE_TABLE[idx] & (1 << e) == 0 {
-                                    continue;
-                                }
-                                let ca = cell + IVec3::from_array(CORNERS[a]);
-                                let key = (pack(ca, COORD_BITS) << 2) | axis;
-                                ek[e] = key;
-                                if local.insert(key, ()).is_none() {
-                                    let (va, vb) = (v[a], v[bb]);
-                                    let t = (va / (va - vb)).clamp(1e-3, 1.0 - 1e-3);
-                                    let mut p = ca.as_vec3();
-                                    p[axis as usize] += t;
-                                    verts.push((key, origin + p * h));
-                                }
-                            }
-                            let row = &TRI_TABLE[idx];
-                            let mut t = 0;
-                            while t < 16 && row[t] >= 0 {
-                                // The Bourke table winds triangles clockwise seen from the
-                                // positive (outside) side; swap to make them counter-clockwise.
-                                tris.push([ek[row[t] as usize], ek[row[t + 2] as usize], ek[row[t + 1] as usize]]);
-                                t += 3;
-                            }
-                        }
-                    }
-                }
-                (verts, tris)
-            })
-            .collect();
+impl BlockMesher {
+    pub fn new(origin: Vec3, h: f32) -> Self {
+        Self { origin, h, pending: Vec::new(), positions: Vec::new(), tris: Vec::new(), seam: Vec::new(), peak_bytes: 0 }
+    }
 
-        // ---- 5. Weld across blocks ------------------------------------------------------------
-        let mut verts: Vec<(u64, Vec3)> = Vec::with_capacity(per_block.iter().map(|b| b.0.len()).sum());
-        let mut tri_keys: Vec<[u64; 3]> = Vec::with_capacity(per_block.iter().map(|b| b.1.len()).sum());
-        for (v, t) in per_block {
-            verts.extend(v);
-            tri_keys.extend(t);
+    /// Adds all blocks of one block x. Layers must come in ascending x; the order within a layer
+    /// does not matter. An empty layer is ignored.
+    ///
+    /// # Panics
+    /// If the blocks do not share one x, x does not ascend, a block comes twice, or a coordinate
+    /// is outside `0..2^17`: shift the grid with `origin`.
+    pub fn push_layer(&mut self, mut blocks: Vec<(IVec3, Box<[f32; 512]>)>) {
+        let Some(x) = blocks.first().map(|b| b.0.x) else { return };
+        assert!(
+            blocks.iter().all(|(b, _)| b.x == x && b.min_element() >= 0 && b.max_element() < BLOCK_LIMIT),
+            "blocks of one layer must share x and lie in 0..2^17"
+        );
+        blocks.sort_unstable_by_key(|(b, _)| (b.y, b.z));
+        assert!(blocks.windows(2).all(|w| w[0].0 != w[1].0), "a block was pushed twice");
+        if let Some(prev) = self.pending.first().map(|b| b.0.x) {
+            assert!(x > prev, "layers must come in ascending x");
+            let prev_blocks = std::mem::take(&mut self.pending);
+            self.mesh_layer(&prev_blocks, if x == prev + 1 { &blocks } else { &[] });
         }
-        verts.par_sort_unstable_by_key(|e| e.0);
-        verts.dedup_by_key(|e| e.0);
-        let find = |k: u64| verts.binary_search_by_key(&k, |e| e.0).expect("edge vertex") as u32;
-        let tris: Vec<[u32; 3]> = tri_keys.par_iter().map(|t| [find(t[0]), find(t[1]), find(t[2])]).collect();
-        drop(tri_keys);
+        self.pending = blocks;
+    }
 
-        // ---- 6. Drop small fragments, compact ---------------------------------------------------
-        let positions: Vec<Vec3> = verts.into_iter().map(|e| e.1).collect();
-        let (positions, tris, dropped) =
-            filter_components(positions, tris, self.min_component_triangles, self.min_component_fraction);
-        stats.dropped_components = dropped;
+    /// Meshes the last layer, drops connected pieces with fewer than `min_tris` triangles or less
+    /// than `min_fraction` of the largest piece, and returns the welded mesh with normals.
+    pub fn finish(mut self, min_tris: usize, min_fraction: f32) -> Extracted {
+        let last = std::mem::take(&mut self.pending);
+        self.mesh_layer(&last, &[]);
+        drop(last);
+        // The fragment filter holds the lists twice and 16 bytes per vertex and 4 per triangle more
+        // (a finished vertex is bigger, but by then the first lists are gone).
+        let filter = self.positions.len() * (size_of::<Vec3>() + 16) + self.tris.len() * (size_of::<[u32; 3]>() + 4);
+        let peak_bytes = self.peak_bytes.max(self.list_bytes() + filter);
+        let Self { positions, tris, .. } = self;
+        let (positions, tris, dropped_components, dropped_area_mm2) = filter_fragments(positions, tris, min_tris, min_fraction);
 
         let color = ColorRgba::new(210, 215, 225, 255);
         let vertices: Vec<Point3D> = positions
@@ -382,8 +389,171 @@ impl MarchingCubes {
         let triangles = tris.into_iter().map(|t| Triangle::new(t[0], t[1], t[2])).collect();
         let mut mesh = Mesh::from_geometry(vertices, triangles);
         mesh.recompute_normals();
-        (mesh, stats)
+        Extracted { mesh, dropped_components, dropped_area_mm2, peak_bytes }
     }
+
+    fn list_bytes(&self) -> usize {
+        self.positions.capacity() * size_of::<Vec3>()
+            + self.tris.capacity() * size_of::<[u32; 3]>()
+            + self.seam.capacity() * size_of::<(u64, u32)>()
+    }
+
+    /// Triangles of the cells of `blocks` (one block x, sorted by y, z); `next` is the layer at
+    /// x + 1.
+    fn mesh_layer(&mut self, blocks: &[(IVec3, Box<[f32; BV]>)], next: &[(IVec3, Box<[f32; BV]>)]) {
+        let Some(x) = blocks.first().map(|b| b.0.x) else { return };
+        let (origin, h) = (self.origin, self.h);
+        let find_block = |b: IVec3| -> Option<&[f32; BV]> {
+            let l = if b.x == x { blocks } else { next };
+            l.binary_search_by_key(&(b.y, b.z), |(k, _)| (k.y, k.z)).ok().map(|i| &*l[i].1)
+        };
+        let per_block: Vec<BlockMesh> = blocks.par_iter().map(|(b, _)| mesh_block(*b, &find_block, origin, h)).collect();
+
+        let keyed = size_of::<(u64, Vec3)>();
+        let mut held = (blocks.len() + next.len()) * (BV * size_of::<f32>() + size_of::<(IVec3, Box<[f32; BV]>)>());
+        held += per_block.iter().map(|b| b.verts.capacity() * keyed + b.tris.capacity() * size_of::<[u16; 3]>()).sum::<usize>();
+
+        // Weld: equal keys within the layer, and keys on the plane shared with the layer before.
+        let mut verts: Vec<(u64, Vec3)> = Vec::with_capacity(per_block.iter().map(|b| b.verts.len()).sum());
+        for b in &per_block {
+            verts.extend_from_slice(&b.verts);
+        }
+        verts.par_sort_unstable_by_key(|e| e.0);
+        verts.dedup_by_key(|e| e.0);
+        reserve(&mut self.positions, verts.len());
+        let index: Vec<(u64, u32)> = verts
+            .iter()
+            .map(|&(k, p)| {
+                let i = match self.seam.binary_search_by_key(&k, |s| s.0) {
+                    Ok(s) => self.seam[s].1,
+                    Err(_) => {
+                        self.positions.push(p);
+                        (self.positions.len() - 1) as u32
+                    }
+                };
+                (k, i)
+            })
+            .collect();
+        let indexed = index.capacity() * size_of::<(u64, u32)>();
+        self.peak_bytes = self.peak_bytes.max(held + self.list_bytes() + verts.capacity() * keyed + indexed);
+        drop(verts);
+        let new_tris = per_block.iter().map(|b| b.tris.len()).sum();
+        reserve(&mut self.tris, new_tris);
+        self.peak_bytes = self.peak_bytes.max(held + self.list_bytes() + new_tris * size_of::<[u32; 3]>() + indexed);
+        let index_ref = &index;
+        self.tris.par_extend(per_block.into_par_iter().flat_map_iter(|b| {
+            let global: Vec<u32> = b
+                .verts
+                .iter()
+                .map(|v| index_ref[index_ref.binary_search_by_key(&v.0, |e| e.0).expect("edge vertex")].1)
+                .collect();
+            b.tris.into_iter().map(move |t| t.map(|i| global[i as usize]))
+        }));
+        // The vertices on the plane x = (x + 1) * 8 come last in key order.
+        let plane = ((x + 1) * B) as u64;
+        let first = index.partition_point(|e| e.0 >> (2 * COORD_BITS + 2) < plane);
+        self.seam = index[first..].to_vec();
+    }
+}
+
+/// Room for `more` elements, growing by a quarter instead of doubling: the lists are among the
+/// largest buffers of a big mesh.
+fn reserve<T>(v: &mut Vec<T>, more: usize) {
+    if v.capacity() - v.len() < more {
+        v.reserve_exact(more.max(v.capacity() / 4));
+    }
+}
+
+/// Vertices of one block keyed by grid edge (each once) and triangles as indices into them (a
+/// block has at most 3 * 9³ edges).
+struct BlockMesh {
+    verts: Vec<(u64, Vec3)>,
+    tris: Vec<[u16; 3]>,
+}
+
+/// Marching cubes on the 8³ cells of block `b`.
+fn mesh_block<'a>(b: IVec3, find_block: &impl Fn(IVec3) -> Option<&'a [f32; BV]>, origin: Vec3, h: f32) -> BlockMesh {
+    // Gather (B+1)^3 corner values from this block and its +x/+y/+z neighbours.
+    const S: usize = (B + 1) as usize;
+    let mut vals = [f32::NAN; S * S * S];
+    for o in 0..8 {
+        let off = IVec3::new(o & 1, (o >> 1) & 1, (o >> 2) & 1);
+        let Some(f) = find_block(b + off) else { continue };
+        let lo = off * B;
+        let hi = (lo + IVec3::splat(B - 1)).min(IVec3::splat(B));
+        for z in lo.z..=hi.z {
+            for y in lo.y..=hi.y {
+                for x in lo.x..=hi.x {
+                    let l = IVec3::new(x, y, z) - lo;
+                    vals[(z as usize * S + y as usize) * S + x as usize] = f[local_index(l)];
+                }
+            }
+        }
+    }
+    let at = |x: i32, y: i32, z: i32| vals[(z as usize * S + y as usize) * S + x as usize];
+
+    let mut verts: Vec<(u64, Vec3)> = Vec::new();
+    // Edge -> vertex, by the edge's lower corner in the block and its axis.
+    let mut local = [u16::MAX; S * S * S * 3];
+    let mut tris: Vec<[u16; 3]> = Vec::new();
+    let gbase = b * B;
+    for z in 0..B {
+        for y in 0..B {
+            for x in 0..B {
+                let mut v = [0f32; 8];
+                let mut idx = 0usize;
+                let mut known = true;
+                let (mut free, mut outside) = (false, false);
+                for (i, c) in CORNERS.iter().enumerate() {
+                    let val = at(x + c[0], y + c[1], z + c[2]);
+                    if val.is_nan() {
+                        known = false;
+                        break;
+                    }
+                    v[i] = val;
+                    if val < 0.0 {
+                        idx |= 1 << i;
+                    } else if val == f32::INFINITY {
+                        v[i] = h;
+                        free = true;
+                    } else {
+                        outside = true;
+                    }
+                }
+                if !known || EDGE_TABLE[idx] == 0 || (free && !outside) {
+                    continue;
+                }
+                let cell = gbase + IVec3::new(x, y, z);
+                let mut ek = [0u16; 12];
+                for (e, &(a, bb, axis)) in EDGES.iter().enumerate() {
+                    if EDGE_TABLE[idx] & (1 << e) == 0 {
+                        continue;
+                    }
+                    let ca = cell + IVec3::from_array(CORNERS[a]);
+                    let l = ca - gbase;
+                    let slot = &mut local[((l.z as usize * S + l.y as usize) * S + l.x as usize) * 3 + axis as usize];
+                    if *slot == u16::MAX {
+                        *slot = verts.len() as u16;
+                        let (va, vb) = (v[a], v[bb]);
+                        let t = (va / (va - vb)).clamp(1e-3, 1.0 - 1e-3);
+                        let mut p = ca.as_vec3();
+                        p[axis as usize] += t;
+                        verts.push(((pack(ca, COORD_BITS) << 2) | axis, origin + p * h));
+                    }
+                    ek[e] = *slot;
+                }
+                let row = &TRI_TABLE[idx];
+                let mut t = 0;
+                while t < 16 && row[t] >= 0 {
+                    // The Bourke table winds triangles clockwise seen from the positive (outside)
+                    // side; swap to make them counter-clockwise.
+                    tris.push([ek[row[t] as usize], ek[row[t + 2] as usize], ek[row[t + 1] as usize]]);
+                    t += 3;
+                }
+            }
+        }
+    }
+    BlockMesh { verts, tris }
 }
 
 /// Contiguous runs of equal `key_of(entry.0)`: (key, start, end).
@@ -458,6 +628,17 @@ pub(crate) fn filter_components(
     min_tris: usize,
     min_fraction: f32,
 ) -> (Vec<Vec3>, Vec<[u32; 3]>, usize) {
+    let (positions, tris, dropped, _) = filter_fragments(positions, tris, min_tris, min_fraction);
+    (positions, tris, dropped)
+}
+
+/// [`filter_components`] that also returns the removed area (mm²).
+fn filter_fragments(
+    positions: Vec<Vec3>,
+    tris: Vec<[u32; 3]>,
+    min_tris: usize,
+    min_fraction: f32,
+) -> (Vec<Vec3>, Vec<[u32; 3]>, usize, f64) {
     let n = positions.len();
     let mut parent: Vec<u32> = (0..n as u32).collect();
     fn find(p: &mut [u32], mut i: u32) -> u32 {
@@ -487,11 +668,14 @@ pub(crate) fn filter_components(
     let threshold = min_tris.max((largest as f32 * min_fraction) as usize).min(largest);
     let dropped = count.iter().filter(|&&c| c > 0 && c < threshold).count();
 
+    let mut dropped_area = 0f64;
     let mut remap = vec![u32::MAX; n];
     let mut out_pos = Vec::with_capacity(n);
     let mut out_tris = Vec::with_capacity(tris.len());
     for (t, &r) in tris.iter().zip(&roots) {
         if count[r as usize] < threshold {
+            let [a, b, c] = t.map(|i| positions[i as usize]);
+            dropped_area += 0.5 * (b - a).cross(c - a).length() as f64;
             continue;
         }
         let mut nt = [0u32; 3];
@@ -505,5 +689,9 @@ pub(crate) fn filter_components(
         }
         out_tris.push(nt);
     }
-    (out_pos, out_tris, dropped)
+    (out_pos, out_tris, dropped, dropped_area)
 }
+
+#[cfg(test)]
+#[path = "marching_cubes_tests.rs"]
+mod tests;

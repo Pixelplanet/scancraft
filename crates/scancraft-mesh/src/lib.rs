@@ -17,7 +17,7 @@ pub use decimate::MeshDecimator;
 pub use denoise::FeatureSmoother;
 pub use holes::{FillReport, HoleFiller, HoleInfo};
 pub use implicit::{SurfaceConfig, SurfaceStats};
-pub use marching_cubes::{MarchingCubes, ReconstructionStats};
+pub use marching_cubes::{BlockMesher, Extracted, MarchingCubes, ReconstructionStats};
 pub use metrics::{MeshAnalysis, MeshMetrics};
 pub use normals::NormalEstimator;
 pub use prepare::{prepare_points, PrepareConfig, PrepareReport};
