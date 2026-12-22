@@ -7191,6 +7191,7 @@ dependencies = [
  "kdtree",
  "kiddo",
  "log",
+ "rayon",
  "scancraft-core",
  "serde",
  "thiserror 2.0.21",

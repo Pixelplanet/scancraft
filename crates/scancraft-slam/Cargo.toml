@@ -12,4 +12,5 @@ kdtree.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 log.workspace = true
+rayon.workspace = true
 kiddo = "4"

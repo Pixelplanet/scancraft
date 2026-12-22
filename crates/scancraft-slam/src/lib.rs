@@ -16,6 +16,7 @@ pub mod icp;
 pub mod kabsch;
 pub mod point_to_plane;
 pub mod surface;
+mod voxel_index;
 pub mod voxel_map;
 
 use glam::{Quat, Vec3};
