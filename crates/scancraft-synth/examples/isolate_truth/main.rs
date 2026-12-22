@@ -12,6 +12,7 @@
 //!   --click NAME=X,Y,Z  an exclude click in that pass (repeatable; the pass is then isolated with it)
 //!   --keep NAME=X,Y,Z   a keep click
 //!   --cut             isolate with Plane Cut at its automatic placement instead (up hint +Z)
+//!   --probe           only the evidence of the plane `find_table` finds (probe.rs)
 //!   --cache DIR       keep the scanned points there (scanning is the slow part)
 //!   --against DIR     compare the masks with those of an earlier run (its out dir)
 //!   --no-catalogue    skip the catalogue
@@ -26,6 +27,7 @@
 //!
 //! Output: `<out>/results.txt` and one mask per pass in `<out>/masks` (one byte per point).
 
+mod probe;
 mod scenes;
 
 use std::collections::HashMap;
@@ -80,6 +82,7 @@ struct Args {
     clicks: Vec<(String, Vec3)>,
     keeps: Vec<(String, Vec3)>,
     cut: bool,
+    probe: bool,
     cache: Option<PathBuf>,
     against: Option<PathBuf>,
     jobs: usize,
@@ -112,6 +115,7 @@ fn parse() -> Option<Args> {
             "--click" => a.clicks.push(point(&it.next()?)?),
             "--keep" => a.keeps.push(point(&it.next()?)?),
             "--cut" => a.cut = true,
+            "--probe" => a.probe = true,
             "--cache" => a.cache = Some(it.next()?.into()),
             "--against" => a.against = Some(it.next()?.into()),
             "--jobs" => a.jobs = it.next()?.parse().ok()?,
@@ -156,6 +160,11 @@ fn main() {
         Reference::load(dir)
     });
 
+    if args.probe {
+        let lines: Vec<String> = items.par_iter().map(|i| probe::line(&i.name, &i.points, i.class.as_deref())).collect();
+        println!("{}", lines.join("\n"));
+        return;
+    }
     let outcomes: Vec<Outcome> = items.par_iter().map(|i| run(i, &args)).collect();
 
     let mut text = format!(
