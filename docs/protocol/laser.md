@@ -411,3 +411,23 @@ Static scene, `mode_check`: Cross + Color + Normal 86/86 frames tracked, ~800 li
 frame, colour on 84 of 90 frames, ~12 fps; Cross + Color + Dark 46/46. Open: a moving scanner;
 the inner tracker keeps its own dense model (memory on long scans); the small rigid offset
 between the blue (lines) and red (dots) rectified frames is constant and not corrected.
+
+### Line images and light sheets, measured on the published recording (2026-12-23)
+
+Recording `usb-pop4-v1` (USB, 1280x1024 pairs), `crates/scancraft-laser-sim`, numbers and method in
+`docs/reports/2026-12-23-laser-sim.md`. Paper about 200 to 210 mm away, tilted 65 to 69 degrees.
+
+- **Light sheets.** The 15 lines of a direction leave one point: about (50.5, 1.3, 1.3) mm for
+  section 0 (negative image slope) and (53.9, 4.7, 1.4) mm for section 1, rectified blue left
+  frame. A cone per line through that point misses the factory model by 0.05 to 0.51 px (median per
+  line, 180 to 320 mm) and by up to 2.7 px at the ends of the range.
+- **Single Line** lies on the factory record's fitted curve moved in X by
+  `-0.0251 + 0.000463 Y - 0.000408 Z` mm (23 313 points at 171 to 222 mm, 0.006 mm RMS).
+- **Line width** on paper (full width at half maximum): 2.1 to 2.3 px for unclipped Cross Lines,
+  4.8 px for the clipped Single Line.
+- **Sensor noise:** variance about 0.3 + 0.080 x (grey over black) in Cross Lines, 0.1 + 0.156 x in
+  Single Line. Black level 16.
+- **Speckle** on paper: brightness varies by 13 % along an unclipped line, with a grain of about
+  one pixel; it stands still while nothing moves (a centre repeats to about 0.01 px).
+- **Halo:** a clipped line on paper still has 41 grey at 5 px and 29 at 8 px from its middle, over
+  8 grey of fill light.
