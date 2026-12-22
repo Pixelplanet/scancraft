@@ -29,6 +29,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use glam::Vec3;
+use rayon::prelude::*;
 use revo_cases::{markers, merge_ply, outlier_flags, without, Marker};
 use scancraft_align::cloud::Index;
 use scancraft_align::global::refine_fine;
@@ -124,8 +125,7 @@ fn cut(points: &[Oriented]) -> Cleaned {
 /// `part`: what a user does who sees that `auto` and `cut` leave the turntable on the scan: a
 /// second Plane Cut picked on the turntable's top (Pick Surface), then Isolate Object. The top is
 /// the largest flat layer parallel to the table.
-fn part(points: &[Oriented]) -> Cleaned {
-    let first = cut(points);
+fn part(first: &Cleaned) -> Cleaned {
     let table = first.support.expect("a cut has a plane");
     let level: Vec<f32> = first.points.iter().filter(|(_, n)| n.dot(table.normal) > 0.95).map(|(p, _)| table.distance(*p)).collect();
     let mut bins: HashMap<i32, usize> = HashMap::new();
@@ -187,16 +187,21 @@ fn data() -> Option<&'static Data> {
     DATA.get_or_init(|| {
         let files = files()?;
         let raw = NAMES.map(|k| scene(&files, k));
+        // Every cleaning works on one scan alone: all of them at once.
+        let each = |scans: &[Vec<Oriented>], clean: fn(&[Oriented]) -> Cleaned| -> Vec<Cleaned> { scans.par_iter().map(|p| clean(p)).collect() };
+        let three = |v: Vec<Cleaned>| -> [Cleaned; 3] { v.try_into().ok().expect("three scans") };
+        let fused_raw = ["R2_fused", "R3_fused"].map(|k| scene(&files, k));
+        let ((autos, cuts), fused) = rayon::join(|| rayon::join(|| three(each(&raw, auto)), || three(each(&raw, cut))), || each(&fused_raw, auto));
         // Revo cropped R2 to the part: there is no turntable to cut away, `auto` keeps the part.
-        let part = [part(&raw[0]), auto(&raw[1]), part(&raw[2])];
+        let part = [part(&cuts[0]), autos[1].clone(), part(&cuts[2])];
+        let sors = |c: &[Cleaned; 3]| three(c.par_iter().map(sor).collect());
         let mut cleaned = HashMap::new();
-        cleaned.insert("auto", [auto(&raw[0]), auto(&raw[1]), auto(&raw[2])]);
-        let cuts = [cut(&raw[0]), cut(&raw[1]), cut(&raw[2])];
-        cleaned.insert("cut+sor", [sor(&cuts[0]), sor(&cuts[1]), sor(&cuts[2])]);
+        cleaned.insert("cut+sor", sors(&cuts));
+        cleaned.insert("part+sor", sors(&part));
+        cleaned.insert("auto", autos);
         cleaned.insert("cut", cuts);
-        cleaned.insert("part+sor", [sor(&part[0]), sor(&part[1]), sor(&part[2])]);
         cleaned.insert("part", part.clone());
-        let fused = ["R2_fused", "R3_fused"].map(|k| auto(&scene(&files, k)));
+        let fused: [Cleaned; 2] = fused.try_into().ok().expect("two fused clouds");
         let rough = |(q, t): ([f32; 4], [f32; 3])| scancraft_align::rigid(glam::Quat::from_array(q), Vec3::from(t));
         let r3 = pass(&part[2]);
         let to_r3 = [settle(&pass(&part[0]), &r3, rough(ROUGH_R1_TO_R3)), settle(&pass(&part[1]), &r3, rough(ROUGH_R2_TO_R3)), Transform::default()];

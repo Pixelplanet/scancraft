@@ -12,9 +12,9 @@ use scancraft_slam::point_to_plane::{align, PlaneTarget};
 
 use crate::cloud::{downsample, downsample_to, extent, Index, Rng};
 use crate::features::{correspondences, fpfh};
-use crate::outline::{outline_match, OutlineConfig, OutlineMatch};
+use crate::outline::{outline_match, silhouette_match, OutlineConfig, OutlineMatch, Silhouette};
 use crate::quality::{dominant_direction, evaluate_sampled, fine_match_both, FineMatch, QualityConfig};
-use crate::symmetry::{alternates, Symmetry};
+use crate::symmetry::{alternates, on_the_edge, rested, settle_band, turn_between, turned_over, Symmetry};
 use crate::thin_wall::{self, ThinWallConfig, ThroughWall};
 use crate::{rigid, Agreement, AlignError, Alignment, Oriented, PassCloud, Quality, Verdict};
 
@@ -418,6 +418,47 @@ fn openings_rule_out(best: &OutlineMatch, rival: &OutlineMatch) -> bool {
         && rival.unmatched_mm2 >= best.unmatched_mm2 + 8.0
 }
 
+/// A rival whose silhouettes agree clearly better makes the result ambiguous from this
+/// [`rival_ratio`] on; it replaces the best result from [`RobustConfig::ambiguity_ratio`] on.
+const SILHOUETTE_DOUBT_RATIO: f32 = 0.3;
+
+/// What the outer silhouettes say about the best of several results ([`silhouette_says`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SilhouetteSays {
+    /// Nothing against the best result.
+    Nothing,
+    /// The result at this index scores about as well and its outlines agree clearly better.
+    Promote(usize),
+    /// The result at this index scores less, but its outlines agree clearly better: ask.
+    Doubt(usize),
+}
+
+/// Whether the outer silhouettes speak against the best of `candidates` (already ranked, the best
+/// first). `silhouettes` has the measure of every result that is a distinct rival of the best (and
+/// of the best itself), `None` for the others. Two placements of one whole part that score about the
+/// same often differ in nothing but the outline: a notch or an off-centre blade is a small share of
+/// the surface, which the score hardly sees.
+fn silhouette_says(candidates: &[Candidate], silhouettes: &[Option<Silhouette>], promote_ratio: f32) -> SilhouetteSays {
+    let (Some(best), Some(Some(seen))) = (candidates.first(), silhouettes.first()) else { return SilhouetteSays::Nothing };
+    let better = |least: f32, below: f32| {
+        candidates
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, c)| c.verdict() != Verdict::Poor && (least..below).contains(&rival_ratio(best, c)))
+            .filter_map(|(i, _)| silhouettes[i].filter(|s| s.beats(seen)).map(|s| (i, s)))
+            .min_by(|a, b| a.1.unshared_mm2.total_cmp(&b.1.unshared_mm2))
+            .map(|(i, _)| i)
+    };
+    if let Some(i) = better(promote_ratio, f32::INFINITY) {
+        SilhouetteSays::Promote(i)
+    } else if let Some(i) = better(SILHOUETTE_DOUBT_RATIO, promote_ratio) {
+        SilhouetteSays::Doubt(i)
+    } else {
+        SilhouetteSays::Nothing
+    }
+}
+
 /// Second through-wall signal, for bores too small for the coarse closing: a placement that puts
 /// the passes on either side of a perforated wall shows compact openings *both* passes leave empty
 /// (a hole seen from both faces), while a fold of one measured face onto the other does not. Only
@@ -594,7 +635,14 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
         let probe = crate::probe(&src, 2000);
         let target_plane = PlaneTarget::new(tgt.iter().map(|p| p.0).collect(), tgt.iter().map(|p| p.1).collect());
         let gates = [3.0 * grid, 2.0 * grid, 1.2 * grid];
-        let proposals = alternates(&src, &tgt, &tgt_index, &candidates[0].alignment.transform, qconfig.gate_mm);
+        let base_pose = candidates[0].alignment.transform;
+        let mut proposals: Vec<(Transform, Symmetry, bool)> = alternates(&src, &tgt, &tgt_index, &base_pose, qconfig.gate_mm).into_iter().map(|(t, what)| (t, what, false)).collect();
+        // The part turned over between the passes, which no turn about the overlap reaches. These
+        // meet in a narrow band only, and are settled as such.
+        let facing = tgt_view.unwrap_or(Vec3::Z);
+        let over = turned_over(source, target, &src, &tgt, &tgt_index, qconfig.gate_mm);
+        let edges = if over.is_empty() { (Vec::new(), Vec::new()) } else { rayon::join(|| on_the_edge(&src, &src_index, 2.5 * grid), || on_the_edge(&tgt, &tgt_index, 2.5 * grid)) };
+        proposals.extend(over.into_iter().map(|t| (t, turn_between(&base_pose, &t, facing), true)));
         let source_plane = PlaneTarget::new(src.iter().map(|p| p.0).collect(), src.iter().map(|p| p.1).collect());
         // The refinement of each proposal needs far fewer points than the scoring.
         let thin = |pts: &[Oriented]| -> Vec<Oriented> { pts.iter().step_by((pts.len() / 12_000).max(1)).copied().collect() };
@@ -602,23 +650,24 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
         // A proposal that leaves (almost) nothing of the moved pass near the target is not refined.
         let near_sq = (4.0 * grid).powi(2);
         let probe_pts: Vec<Vec3> = src_thin.iter().step_by((src_thin.len() / 1500).max(1)).map(|p| p.0).collect();
-        let refined: Vec<(Transform, Symmetry)> = proposals
+        let refined: Vec<(Transform, Symmetry, bool)> = proposals
             .par_iter()
-            .filter(|(start, _)| {
+            .filter(|(start, _, _)| {
                 let m = start.to_mat4();
                 let near = probe_pts.iter().filter(|p| tgt_index.nearest(m.transform_point3(**p)).is_some_and(|(d, _)| d <= near_sq)).count();
                 near as f32 >= 0.05 * probe_pts.len() as f32
             })
-            .map(|&(start, what)| {
+            .map(|&(start, what, band)| {
                 let r = align(&src_thin, &target_plane, start, &gates, 8);
-                (if r.inliers > 0 { r.pose } else { start }, what)
+                let pose = if r.inliers > 0 { r.pose } else { start };
+                (if band { settle_band(&src, &tgt, &tgt_index, &edges.1, pose, grid) } else { pose }, what, band)
             })
             .collect::<Vec<_>>()
             .into_iter()
             // Several proposals settle in the same place: keep one, and none that is already a result.
-            .fold(Vec::<(Transform, Symmetry)>::new(), |mut kept, (t, what)| {
-                if kept.iter().all(|(k, _)| !same(k, &t, &probe)) && candidates.iter().all(|c| !same(&c.alignment.transform, &t, &probe)) {
-                    kept.push((t, what));
+            .fold(Vec::<(Transform, Symmetry, bool)>::new(), |mut kept, (t, what, band)| {
+                if kept.iter().all(|(k, _, _)| !same(k, &t, &probe)) && candidates.iter().all(|c| !same(&c.alignment.transform, &t, &probe)) {
+                    kept.push((t, what, band));
                 }
                 kept
             });
@@ -629,17 +678,23 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
             let (reverse_fine, reverse_fine_grazing) = fine_match_both(&tgt, &src, &src_index, &transform.inverse(), qconfig.gate_mm, src_view);
             Candidate { alignment: Alignment { transform, quality: forward }, reverse, voxel_mm: grid, reversed, fine, reverse_fine, fine_grazing, reverse_fine_grazing, symmetry: Some(what), outline: None, through_wall: None }
         };
+        // A part turned over rests on the table of the other pass, unless the scans fit clearly worse there.
+        let settle_down = |c: Candidate, band: bool| -> Candidate {
+            let down = band.then(|| rested(&c.alignment.transform, source, target, &src, &tgt)).flatten().map(|t| evaluate(t, c.symmetry.unwrap_or(Symmetry::Slide), c.reversed));
+            down.filter(|d| d.verdict() != Verdict::Poor && d.at_tolerance(tolerance).score() >= 0.9 * c.at_tolerance(tolerance).score()).unwrap_or(c)
+        };
         // Alternatives that contradict the data are of no interest.
-        let forward: Vec<Candidate> = refined.par_iter().map(|&(t, what)| evaluate(t, what, false)).filter(|c| c.verdict() != Verdict::Poor).collect();
+        let forward: Vec<(Candidate, bool)> = refined.par_iter().map(|&(t, what, band)| (settle_down(evaluate(t, what, false), band), band)).filter(|(c, _)| c.verdict() != Verdict::Poor).collect();
         // Each survivor once more the other way round (target moved onto the source, then
         // inverted), so that it can be checked the way feature results are.
         let twins: Vec<Candidate> = forward
             .par_iter()
             .filter(|_| config.both_directions)
-            .map(|c| {
+            .map(|(c, band)| {
                 let back = align(&tgt_thin, &source_plane, c.alignment.transform.inverse(), &gates, 8);
-                let twin = if back.inliers > 0 { back.pose.inverse() } else { c.alignment.transform };
-                evaluate(twin, c.symmetry.unwrap_or(Symmetry::Slide), true)
+                let back = if back.inliers > 0 { back.pose } else { c.alignment.transform.inverse() };
+                let twin = if *band { settle_band(&tgt, &src, &src_index, &edges.0, back, grid) } else { back }.inverse();
+                settle_down(evaluate(twin, c.symmetry.unwrap_or(Symmetry::Slide), true), *band)
             })
             .filter(|c| c.verdict() != Verdict::Poor)
             .collect::<Vec<_>>()
@@ -650,7 +705,7 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
                 }
                 kept
             });
-        let extra: Vec<Candidate> = forward.into_iter().chain(twins).collect();
+        let extra: Vec<Candidate> = forward.into_iter().map(|(c, _)| c).chain(twins).collect();
         candidates.extend(extra);
         settle(&mut candidates, tolerance);
     }
@@ -661,6 +716,7 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
     // face lands on solid surface of the other. Measure that for every result and prefer a
     // placement that does show the wall and keeps the openings agreeing over one that does not.
     let finish = |mut candidates: Vec<Candidate>| -> RobustAlignment {
+    let mut decided_by_openings = false;
     let two_sided = candidates.iter().any(|c| c.alignment.quality.wall().is_some_and(|w| w.fraction >= 0.3));
     if two_sided {
         let outline = OutlineConfig::default();
@@ -672,11 +728,41 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
         if let Some(i) = better_through_wall(&candidates).or_else(|| better_shared_openings(&candidates, &source.points, &target.points)) {
             let promoted = candidates.remove(i);
             candidates.insert(0, promoted);
+            decided_by_openings = true;
+        }
+    }
+
+    // The outer silhouettes of the results that could be the right one instead of the best.
+    let probe = crate::probe(&src, 2000);
+    let mut doubt = None;
+    let mut silhouettes: Vec<Option<Silhouette>> = vec![None; candidates.len()];
+    if config.symmetry {
+        let best = candidates[0];
+        let rivals: Vec<bool> = candidates
+            .iter()
+            .map(|c| c.verdict() != Verdict::Poor && rival_ratio(&best, c) >= SILHOUETTE_DOUBT_RATIO && !Agreement::between(&best.alignment.transform, &c.alignment.transform, &probe).within(config.max_rotation_deg, config.max_offset_mm))
+            .collect();
+        if rivals.contains(&true) {
+            silhouettes = candidates.par_iter().enumerate().map(|(i, c)| (i == 0 || rivals[i]).then(|| silhouette_match(&source.points, &target.points, &c.alignment.transform))).collect();
+        }
+        for (c, s) in candidates.iter().zip(&silhouettes) {
+            if let Some(s) = s {
+                log::debug!("silhouettes: {:.0} mm² unshared, coverage {:.3} ({} cells) at ratio {:.2}", s.unshared_mm2, s.coverage, s.cells, rival_ratio(&best, c));
+            }
+        }
+        match silhouette_says(&candidates, &silhouettes, config.ambiguity_ratio) {
+            _ if decided_by_openings => {}
+            SilhouetteSays::Nothing => {}
+            SilhouetteSays::Promote(i) => {
+                let (promoted, seen) = (candidates.remove(i), silhouettes.remove(i));
+                candidates.insert(0, promoted);
+                silhouettes.insert(0, seen);
+            }
+            SilhouetteSays::Doubt(i) => doubt = Some(candidates[i]),
         }
     }
 
     let best = candidates[0];
-    let probe = crate::probe(&src, 2000);
     let agreement_with = |c: &Candidate| Agreement::between(&best.alignment.transform, &c.alignment.transform, &probe);
     let agreement = candidates.iter().filter(|c| c.reversed != best.reversed).map(agreement_with).min_by(|a, b| a.offset_mm.total_cmp(&b.offset_mm));
     let within = |a: &Agreement| a.within(config.max_rotation_deg, config.max_offset_mm);
@@ -684,18 +770,21 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
     // The strongest rival: a distinct pose of a result that is not Poor. A placement that the
     // through-opening check rules out (it demonstrably moves holes and slots off the other
     // face's, by the same margin a promotion needs) is no rival to a placement that keeps them
-    // agreeing: the fine detail decided it.
-    let ruled_out = |c: &Candidate| match (best.outline, c.outline) {
-        (Some(b), Some(o)) => openings_rule_out(&b, &o),
-        _ => false,
+    // agreeing: the fine detail decided it. The same goes for one that leaves clearly more of the
+    // outer silhouettes unshared.
+    let ruled_out = |c: &Candidate, seen: &Option<Silhouette>| {
+        let openings = matches!((best.outline, c.outline), (Some(b), Some(o)) if openings_rule_out(&b, &o));
+        openings || matches!((silhouettes[0], seen), (Some(b), Some(o)) if b.beats(o))
     };
     let ambiguity = if config.symmetry {
         candidates
             .iter()
-            .filter(|c| c.verdict() != Verdict::Poor && !within(&agreement_with(c)) && !ruled_out(c))
-            .map(|c| (c, rival_ratio(&best, c)))
+            .zip(&silhouettes)
+            .filter(|(c, seen)| c.verdict() != Verdict::Poor && !within(&agreement_with(c)) && !ruled_out(c, seen))
+            .map(|(c, _)| (c, rival_ratio(&best, c)))
             .filter(|(_, ratio)| *ratio >= config.ambiguity_ratio)
             .max_by(|a, b| a.1.total_cmp(&b.1))
+            .or_else(|| doubt.as_ref().map(|c| (c, rival_ratio(&best, c))))
             .map(|(c, ratio)| Ambiguity { rival: *c, ratio, agreement: agreement_with(c) })
     } else {
         None
@@ -1085,6 +1174,75 @@ mod tests {
         let big = outline(3, 100.0);
         assert!(!openings_rule_out(&big, &outline(1, 115.0)));
         assert!(openings_rule_out(&big, &outline(1, 125.0)));
+    }
+
+    /// A result as good as `share` of a clear one, by its overlap.
+    fn sharing(share: f32) -> Candidate {
+        let mut c = candidate((2000, 0.01), (2000, 0.01));
+        c.alignment.quality.overlap *= share;
+        c.reverse.overlap *= share;
+        c
+    }
+
+    fn outlines(unshared_mm2: f32) -> Option<Silhouette> {
+        Some(Silhouette { unshared_mm2, coverage: 0.95, cells: 4000 })
+    }
+
+    #[test]
+    fn a_rival_with_better_silhouettes_is_promoted_or_makes_the_result_doubtful() {
+        let says = |rival: &Candidate, best: Option<Silhouette>, other: Option<Silhouette>| silhouette_says(&[candidate((2000, 0.01), (2000, 0.01)), *rival], &[best, other], 0.7);
+        let (close, weaker, weak) = (sharing(0.9), sharing(0.6), sharing(0.25));
+        for (c, range) in [(&close, 0.7..1.0), (&weaker, 0.3..0.7), (&weak, 0.0..0.3)] {
+            assert!(range.contains(&rival_ratio(&candidate((2000, 0.01), (2000, 0.01)), c)), "{}", c.score());
+        }
+        assert_eq!(says(&close, outlines(137.0), outlines(2.0)), SilhouetteSays::Promote(1));
+        assert_eq!(says(&weaker, outlines(137.0), outlines(2.0)), SilhouetteSays::Doubt(1));
+        assert_eq!(says(&weak, outlines(137.0), outlines(2.0)), SilhouetteSays::Nothing);
+        // Not by less than the margin, nor by outlines the passes do not both show.
+        assert_eq!(says(&close, outlines(9.0), outlines(2.0)), SilhouetteSays::Nothing);
+        assert_eq!(says(&close, outlines(2.0), outlines(137.0)), SilhouetteSays::Nothing);
+        let half = Some(Silhouette { unshared_mm2: 0.0, coverage: 0.5, cells: 4000 });
+        assert_eq!(says(&close, outlines(137.0), half), SilhouetteSays::Nothing);
+        assert_eq!(says(&close, outlines(137.0), None), SilhouetteSays::Nothing);
+        // A Poor result contradicts the data, whatever its outline.
+        let mut poor = close;
+        poor.alignment.quality = Quality::NONE;
+        poor.reverse = Quality::NONE;
+        assert_eq!(poor.verdict(), Verdict::Poor);
+        assert_eq!(says(&poor, outlines(137.0), outlines(2.0)), SilhouetteSays::Nothing);
+    }
+
+    /// A bar 10 mm thick with one notched corner, seen from the same side twice: only the notch tells its
+    /// place from half way round. It decides, and the through-opening rules stay switched off
+    /// (they are for pairs seen from both sides).
+    #[test]
+    fn a_notch_decides_without_the_through_opening_rules() {
+        let bar = |seed: u64| -> Vec<Oriented> {
+            let mut rng = Rng::new(seed);
+            let mut points = Vec::new();
+            while points.len() < 6000 {
+                let (x, y) = (rng.unit() * 70.0 - 35.0, rng.unit() * 24.0 - 12.0);
+                if !(x > 25.0 && y > 6.0) {
+                    points.push((Vec3::new(x, y, 0.03 * rng.normal()), Vec3::Z));
+                }
+            }
+            let corners = [(-35.0, -12.0), (35.0, -12.0), (35.0, 6.0), (25.0, 6.0), (25.0, 12.0), (-35.0, 12.0)];
+            for (k, &(x, y)) in corners.iter().enumerate() {
+                let next = corners[(k + 1) % corners.len()];
+                let (from, along) = (Vec3::new(x, y, 0.0), Vec3::new(next.0 - x, next.1 - y, 0.0));
+                let out = along.cross(Vec3::Z).normalize();
+                points.extend((0..(along.length() * 28.0) as usize).map(|_| (from + along * rng.unit() - Vec3::Z * 10.0 * rng.unit() + out * 0.03 * rng.normal(), out)));
+            }
+            points
+        };
+        let own = object_pose(Quat::from_rotation_z(2.0) * Quat::from_rotation_x(0.2), Vec3::new(35.0, -20.0, 8.0));
+        let source = PassCloud { points: bar(1).into_iter().map(|(p, n)| (own.transform_point3(p), own.rotation * n)).collect(), ..Default::default() };
+        let target = PassCloud { points: bar(2), ..Default::default() };
+        let found = align_robust(&source, &target, &RobustConfig::default()).expect("aligned");
+        let (rot, disp) = errors(&found.transform(), &own.inverse(), &source.points.iter().map(|p| p.0).collect::<Vec<_>>());
+        assert!(rot < 1.0 && disp < 1.0, "rot {rot:.2} deg, disp {disp:.2} mm");
+        assert!(!found.ambiguous(), "{:?}", found.ambiguity);
+        assert!(found.candidates.iter().chain(&found.alternatives).all(|c| c.outline.is_none()));
     }
 
     /// A one-sided plate at z = 0 with a square through-opening over `hole`, on a 0.4 mm grid.

@@ -28,7 +28,7 @@ fn robust_cases(name: &str, moving: &PassCloud, reference: &PassCloud) {
     let (with, t_with) = secs(|| align_robust(moving, reference, &RobustConfig::default()));
     let (without, t_without) = secs(|| align_robust(moving, reference, &RobustConfig { thin_wall: None, ..RobustConfig::default() }));
     let describe = |r: &Result<scancraft_align::RobustAlignment, scancraft_align::AlignError>| r.as_ref().map(|r| format!("{:?}{} wall {}", r.verdict(), if r.consistent { "" } else { " (inconsistent)" }, r.best.through_wall.is_some())).unwrap_or_else(|e| e.to_string());
-    eprintln!("TIMING align pass | {name} | {t_with:.0} s | {t_without:.0} s | {} | {}", describe(&with), describe(&without));
+    eprintln!("TIMING align pass | {name} | {t_with:.2} s | {t_without:.2} s | {} | {}", describe(&with), describe(&without));
 }
 
 fn all_cases(name: &str, passes: &[PassCloud]) {
@@ -36,7 +36,7 @@ fn all_cases(name: &str, passes: &[PassCloud]) {
     let off = GraphConfig { robust: RobustConfig { thin_wall: None, ..RobustConfig::default() }, ..GraphConfig::default() };
     let (without, t_without) = secs(|| align_all(passes, 0, &off));
     let walls = |g: &scancraft_align::GraphResult| g.edges.iter().filter(|e| e.through_wall.is_some()).count();
-    eprintln!("TIMING align all | {name} | {t_with:.0} s | {t_without:.0} s | connected {} wall edges {} | connected {} wall edges {}", with.connected(), walls(&with), without.connected(), walls(&without));
+    eprintln!("TIMING align all | {name} | {t_with:.2} s | {t_without:.2} s | connected {} wall edges {} | connected {} wall edges {}", with.connected(), walls(&with), without.connected(), walls(&without));
 }
 
 /// The solid test part seen from one side by passes turned `step` radians apart (a turntable).
