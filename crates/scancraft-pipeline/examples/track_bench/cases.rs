@@ -104,6 +104,7 @@ pub const CLOSE_MOTION: &str = "close";
 /// Motions of cases in no set.
 pub const EXTRA_MOTIONS: &[&str] = &[
     CHECK_MOTION,
+    "return-same", "return-unseen", "return-opposite", "stall", "bracket",
     #[cfg(colour_geometry)]
     CLOSE_MOTION,
 ];
@@ -150,6 +151,10 @@ pub fn motion(name: &str) -> Motion {
     const STEP: TurntableMode = TurntableMode::TurntableStep;
     // (group, kind, speed, render mode, motion, frames, regular step)
     let (group, kind, speed, turntable, mock, frames, step_deg) = match name {
+        "return-same" | "return-opposite" => ("hand-normal", Handheld, Normal, HAND, hand(1.5), 170, 1.5),
+        "return-unseen" => ("unseen", Handheld, Normal, HAND, hand(1.5), 170, 1.5),
+        "bracket" => ("bracket", Handheld, Normal, HAND, hand(1.5), 170, 1.5),
+        "stall" => ("table-normal", Tripod, Normal, TABLE, table(2.0), 160, 2.0),
         "hand-slow" => ("hand-slow", Handheld, Slow, HAND, hand(0.69), 180, 0.69),
         "hand-normal" | "covered" => ("hand-normal", Handheld, Normal, HAND, hand(1.5), 261, 1.5),
         "knock" => (
@@ -272,7 +277,14 @@ pub fn motion(name: &str) -> Motion {
         ),
         other => panic!("no motion '{other}'"),
     };
-    let sources = if name == "uneven" {
+    let sources = if name == "return-same" {
+        (1..=frames as u64).map(|i| if i > 100 { i - 31 } else { i }).collect()
+    } else if name == "return-opposite" {
+        (1..=frames as u64).map(|i| if i > 100 { i + 89 } else { i }).collect()
+    } else if name == "stall" {
+        // 45 missing intervals of 66 ms. The platter moves during the stall.
+        (1..=frames as u64).map(|i| if i > 100 { i + 45 } else { i }).collect()
+    } else if name == "uneven" {
         uneven_sources(frames)
     } else {
         (1..=frames as u64).collect()
@@ -282,7 +294,7 @@ pub fn motion(name: &str) -> Motion {
         .chain(EXTRA_MOTIONS.iter().copied())
         .find(|m| *m == name)
         .expect("listed above");
-    let covered = if name == "covered" { 100..130 } else { 0..0 };
+    let covered = if matches!(name, "covered" | "return-same" | "return-unseen" | "return-opposite" | "bracket") { 100..130 } else { 0..0 };
     Motion {
         name,
         group,
@@ -311,6 +323,9 @@ impl Motion {
     }
 
     pub fn shape(&self) -> Shape {
+        if self.name == "bracket" {
+            return Shape::Bracket;
+        }
         #[cfg(colour_geometry)]
         if self.name == CLOSE_MOTION {
             return Shape::CloseVase;
@@ -345,7 +360,14 @@ impl Motion {
     pub fn truth(&self) -> Vec<Pose> {
         self.sources
             .iter()
-            .map(|&i| Pose::of(&self.truth_of(i)))
+            .map(|&i| {
+                let mut p = Pose::of(&self.truth_of(i));
+                // The second part is on a different bench, entirely outside the old map.
+                if self.name == "return-unseen" && i > 130 {
+                    p.t.x += 1000.;
+                }
+                p
+            })
             .collect()
     }
 
@@ -413,7 +435,12 @@ impl Group {
 
     pub fn render(&self, job: usize) -> SensorFrame {
         let (m, index) = &self.jobs[job];
-        MockDevice::scan_frame(&m.render_config(), &m.mock, *index)
+        let mut frame = MockDevice::scan_frame(&m.render_config(), &m.mock, *index);
+        // The unseen return looks at a completely different part after the cover.
+        if m.name == "bracket" || (m.name == "return-unseen" && *index > 130) {
+            bracket(frame.depth.as_mut().unwrap(), m.truth_of(*index));
+        }
+        frame
     }
 
     pub fn order(&self, motion: &str) -> &[usize] {
@@ -423,6 +450,28 @@ impl Group {
             .find(|o| o.0 == motion)
             .expect("a motion of this group")
             .1
+    }
+}
+
+/// Feature-only depth scene. An asymmetric bracket with two unequal uprights
+/// and a short rib. Intersect camera rays with the four boxes in world space.
+fn bracket(depth: &mut DepthMap, pose: Transform) {
+    let cam = depth.intrinsics.unwrap();
+    let origin = pose.translation;
+    for (i, sample) in depth.data.iter_mut().enumerate() {
+        let u = (i % depth.width as usize) as f32;
+        let v = (i / depth.width as usize) as f32;
+        let ray = pose.rotation * Vec3::new((u - cam.cx) / cam.fx, 1., (cam.cy - v) / cam.fy);
+        let mut z = f32::INFINITY;
+        for (lo, hi) in metrics::BRACKET {
+            let a = (Vec3::from_array(lo) - origin) / ray;
+            let b = (Vec3::from_array(hi) - origin) / ray;
+            let entry = a.min(b).max_element();
+            if entry > 0. && entry <= a.max(b).min_element() {
+                z = z.min(entry);
+            }
+        }
+        *sample = if z.is_finite() { (z / depth.scale_mm).round() as u16 } else { 0 };
     }
 }
 
@@ -713,6 +762,15 @@ pub fn extra_cases() -> Vec<Case> {
         noisy: false,
         quick: false,
     }];
+    for motion in ["return-same", "return-unseen", "return-opposite", "stall", "bracket"] {
+        cases.push(Case {
+            name: format!("feature-{motion}"),
+            track: Track::Feature,
+            motion,
+            noisy: true,
+            quick: false,
+        });
+    }
     let nosupport = [
         "table-normal",
         "vase",
@@ -1026,6 +1084,7 @@ impl<'a> Feed<'a> {
         }
         let clean = self.scene.frames[k];
         let at = k as u64 + 1;
+        let at = if self.scene.motion.name == "stall" && k >= 100 { at + 45 } else { at };
         let mut frame = SensorFrame::new(at, at * PERIOD_MS);
         frame.depth = clean.depth.clone();
         frame.ir = clean.ir.as_ref().map(|ir| IrImages {
