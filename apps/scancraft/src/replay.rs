@@ -1414,7 +1414,9 @@ fn replay_local_recording() {
     let diag = std::env::var("SCANCRAFT_REPLAY_COLOUR_DIAG").ok().map(std::path::PathBuf::from);
     scancraft_core::prof::set_enabled(std::env::var_os("SCANCRAFT_PROFILE").is_some());
     assert_eq!(replay_pass_cli(&dir, id, false, Some(&out), cg.as_deref(), diag.as_deref()), 0);
-    for (n, c, ms) in scancraft_core::prof::take_report() { eprintln!("PROF {n} calls {c} total {ms:.0} ms mean {:.2}", ms / c as f64); }
+    for (n, c, ms) in scancraft_core::prof::take_report() {
+        eprintln!("PROF {n} calls {c} total {ms:.0} ms mean {:.2}", ms / c as f64);
+    }
 }
 
 

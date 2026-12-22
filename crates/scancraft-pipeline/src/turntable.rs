@@ -1208,7 +1208,7 @@ impl TurntableFilter {
     }
 
     fn filter_geometry(&mut self, geometry: FrameGeometry) -> Option<FrameGeometry> {
-    let _prof = scancraft_core::prof::span("turntable.filter");
+        let _prof = scancraft_core::prof::span("turntable.filter");
         self.measured_disc = None;
         if let Some(samples) = &mut self.uncropped_distances_mm {
             *samples = crate::sample_point_distances(&geometry.cloud);

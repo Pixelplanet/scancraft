@@ -1683,7 +1683,14 @@ impl Tracker {
             self.registration_model.surfels().iter().map(|s| s.normal).collect(),
         );
         drop(_pt);
-        if scancraft_core::prof::enabled() { use std::sync::atomic::{AtomicUsize,Ordering::Relaxed}; static N: AtomicUsize = AtomicUsize::new(0); let n=N.fetch_add(1,Relaxed); if n%200==0 { eprintln!("MODEL frame {n}: source {} surfels, model {} surfels", source.len(), self.registration_model.surfels().len()); } }
+        if scancraft_core::prof::enabled() {
+            use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let n = N.fetch_add(1, Relaxed);
+            if n % 200 == 0 {
+                eprintln!("MODEL frame {n}: source {} surfels, model {} surfels", source.len(), self.registration_model.surfels().len());
+            }
+        }
 
         // Candidate starting poses, best first: the IMU rotation applied as an orbit around the
         // observed surface (the object stays where it was in view), constant velocity, and the
