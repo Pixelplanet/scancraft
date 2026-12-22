@@ -927,6 +927,7 @@ pub fn compare(live: &[TrackRow], replayed: &[TrackRow]) -> PoseComparison {
 struct CgTrackerOverrides {
     kappa: Option<f64>,
     keep_share: Option<f64>,
+    fit_weight: Option<f64>,
 }
 
 impl CgTrackerOverrides {
@@ -937,10 +938,13 @@ impl CgTrackerOverrides {
         if let Some(s) = self.keep_share {
             cfg.joint_colour.keep_share = s;
         }
+        if let Some(w) = self.fit_weight {
+            cfg.joint_colour.fit_weight = w;
+        }
     }
 }
 
-/// Parses a `--cg-tracker` spec (`key=value,...`): `kappa` and `keep_share` of
+/// Parses a `--cg-tracker` spec (`key=value,...`): `kappa`, `keep_share` and `fit_weight` of
 /// [`scancraft_slam::JointColourConfig`].
 fn parse_cg_tracker(spec: &str) -> Result<CgTrackerOverrides, String> {
     let mut o = CgTrackerOverrides::default();
@@ -950,7 +954,8 @@ fn parse_cg_tracker(spec: &str) -> Result<CgTrackerOverrides, String> {
         match k {
             "kappa" => o.kappa = Some(v),
             "keep_share" => o.keep_share = Some(v),
-            other => return Err(format!("--cg-tracker: unknown key {other:?} (built: kappa, keep_share)")),
+            "fit_weight" => o.fit_weight = Some(v),
+            other => return Err(format!("--cg-tracker: unknown key {other:?} (built: kappa, keep_share, fit_weight)")),
         }
     }
     Ok(o)
@@ -1138,13 +1143,14 @@ mod tests {
 
     #[test]
     fn cg_tracker_spec_parses_and_refuses_unknown_keys() {
-        let o = parse_cg_tracker("kappa=2.5,keep_share=0.5").unwrap();
+        let o = parse_cg_tracker("kappa=2.5,keep_share=0.5,fit_weight=3").unwrap();
         assert_eq!(o.kappa, Some(2.5));
         assert_eq!(o.keep_share, Some(0.5));
         let mut cfg = scancraft_slam::TrackerConfig::default();
         o.apply(&mut cfg);
         assert_eq!(cfg.joint_colour.kappa, 2.5);
         assert_eq!(cfg.joint_colour.keep_share, 0.5);
+        assert_eq!(cfg.joint_colour.fit_weight, 3.0);
         // Untouched keys keep their defaults.
         let o = parse_cg_tracker("kappa=1.0").unwrap();
         let mut cfg = scancraft_slam::TrackerConfig::default();

@@ -59,7 +59,7 @@ pub struct Cli {
     /// With `--replay-pass`: writes the per-frame colour diagnostics CSV to this path.
     pub colour_diag: Option<PathBuf>,
     /// With `--replay-pass`: overrides tracker weights of the colour-geometry joint fit
-    /// (`key=value,...`: `kappa`, `keep_share`; see `scancraft_slam::JointColourConfig`).
+    /// (`key=value,...`: `kappa`, `keep_share`, `fit_weight`; see `scancraft_slam::JointColourConfig`).
     pub cg_tracker: Option<String>,
 }
 
