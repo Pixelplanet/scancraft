@@ -64,6 +64,10 @@ pub enum PreparedGeometry {
     Paired(scancraft_laser::PairedFrame),
     /// Dense depth back-projected to a point cloud.
     Cloud(PointCloud),
+    /// Host stereo produces both the registration cloud and the depth
+    /// used by visibility checks, colour association and free-space carving. `None`: matched, and
+    /// nothing lies in the depth window; the sequential stage must not match the frame again.
+    Stereo(Option<FrameGeometry>),
 }
 
 /// What a [`PosePreparer`] extracted from a frame.
@@ -715,7 +719,7 @@ impl DepthSource for LaserLines {
         let result = match prepared {
             PreparedGeometry::Lines(lines) => self.0.process_prepared(frame, lines)?,
             PreparedGeometry::Paired(paired) => self.0.process_paired(frame, paired)?,
-            PreparedGeometry::Cloud(_) => return self.process(frame),
+            PreparedGeometry::Cloud(_) | PreparedGeometry::Stereo(_) => return self.process(frame),
         };
         (!result.cloud.is_empty()).then_some(FrameGeometry { cloud: result.cloud, depth: None, depth_cropped: false })
     }
@@ -758,9 +762,39 @@ impl StereoMatchDepth {
     }
 }
 
+struct StereoPrepare(scancraft_stereo::StereoDepthConfig);
+
+impl GeometryPreparer for StereoPrepare {
+    fn prepare(&self, frame: &SensorFrame) -> Option<PreparedGeometry> {
+        // Reuse the large scratch buffers without sharing mutable matcher
+        // state between workers. A different configuration starts fresh.
+        thread_local! {
+            static LOCAL: std::cell::RefCell<Option<StereoMatchDepth>> = const { std::cell::RefCell::new(None) };
+        }
+        LOCAL.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.as_ref().is_none_or(|m| m.stereo.config != self.0) {
+                *slot = Some(StereoMatchDepth { stereo: scancraft_stereo::StereoDepth::new(self.0.clone()) });
+            }
+            Some(PreparedGeometry::Stereo(slot.as_mut()?.process(frame)))
+        })
+    }
+}
+
 impl DepthSource for StereoMatchDepth {
     fn name(&self) -> &'static str {
         "stereo matching"
+    }
+
+    fn preparer(&self, _: bool) -> Option<Box<dyn crate::GeometryPreparer>> {
+        Some(Box::new(StereoPrepare(self.stereo.config.clone())))
+    }
+
+    fn process_prepared(&mut self, frame: &SensorFrame, work: crate::PreparedGeometry) -> Option<FrameGeometry> {
+        match work {
+            crate::PreparedGeometry::Stereo(geometry) => geometry,
+            _ => self.process(frame),
+        }
     }
 
     fn process(&mut self, frame: &SensorFrame) -> Option<FrameGeometry> {

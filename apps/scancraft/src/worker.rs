@@ -432,6 +432,8 @@ struct FrameFeed {
     held: Option<SensorFrame>,
     /// The device channel has ended.
     device_closed: bool,
+    /// While set, nobody processes the frames: the pool passes them on unprepared.
+    paused: Arc<AtomicBool>,
 }
 
 /// Adds `received` frames to the capture record, `skipped` of them dropped for a newer one, and
@@ -448,7 +450,12 @@ fn record_arrival(capture: Option<&(crate::capture::SharedCapture, usize)>, rece
 
 impl FrameFeed {
     fn new(pool: Option<scancraft_pipeline::ParallelFrames>, ready: Option<Arc<tokio::sync::Notify>>) -> Self {
-        Self { pool, ready, hosts: VecDeque::new(), pending_skipped: 0, stash: None, held: None, device_closed: false }
+        Self { pool, ready, hosts: VecDeque::new(), pending_skipped: 0, stash: None, held: None, device_closed: false, paused: Arc::default() }
+    }
+
+    fn paused_by(mut self, paused: Arc<AtomicBool>) -> Self {
+        self.paused = paused;
+        self
     }
 
     /// The next frame to process, in arrival order. `None` when the device channel has ended and
@@ -514,9 +521,12 @@ impl FrameFeed {
                 let dropped = (total - kept.len() - self.held.iter().len()) as u64;
                 self.pending_skipped += dropped;
                 let now = record_arrival(capture, arrived, dropped);
+                // A frame already in the pool when the pause ends is prepared by the sequential
+                // stage itself.
+                let paused = self.paused.load(Ordering::Relaxed);
                 for frame in kept {
                     self.hosts.push_back(now);
-                    if pool.try_submit(frame).is_none() {
+                    if (if paused { pool.try_submit_unprepared(frame) } else { pool.try_submit(frame) }).is_none() {
                         self.hosts.pop_back();
                     }
                 }
@@ -565,20 +575,32 @@ impl FrameFeed {
     }
 }
 
+/// Threads and window (frames in flight) of the frame pool, `workers` given or chosen from the
+/// number of `cores`. `heavy`: the laser modes.
+fn pool_size(cores: usize, stereo: bool, heavy: bool, workers: Option<usize>) -> (usize, usize) {
+    // Stereo already uses Rayon within each frame. Keep at most two
+    // such frames outstanding to limit memory, latency and core contention.
+    let cap = if stereo { 2 } else if heavy { 12 } else { 4 };
+    let workers = workers.unwrap_or_else(|| cores.saturating_sub(2).clamp(1, cap));
+    // Frames are only handed over while the sequential stage asks for its next one, so a window
+    // of one would leave the pool idle while that stage works.
+    (workers, if stereo { workers.max(2) } else { workers + 2 })
+}
+
 /// The frame pool for a pipeline, sized from this machine's cores (test switches
 /// `SCANCRAFT_FRAME_WORKERS`, `SCANCRAFT_FRAME_WINDOW`). `None` for a pipeline with nothing to
-/// prepare (marker-led turntable, host stereo, dots).
-fn frame_pool(pipeline: &scancraft_pipeline::PassPipeline, ready: &Arc<tokio::sync::Notify>) -> Option<scancraft_pipeline::ParallelFrames> {
+/// prepare (marker-led turntable, dots).
+fn frame_pool(pipeline: &scancraft_pipeline::PassPipeline, ready: &Arc<tokio::sync::Notify>, stereo: bool) -> Option<scancraft_pipeline::ParallelFrames> {
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     // The laser modes spend most of a frame in line extraction and marker detection and get the
     // whole machine; dense depth only has the back-projection, which a few threads already hide.
     let heavy = pipeline.depth.name() == "laser lines";
-    let cap = if heavy { 12 } else { 4 };
-    let workers = std::env::var("SCANCRAFT_FRAME_WORKERS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or_else(|| cores.saturating_sub(2).clamp(1, cap));
+    let env = |name| std::env::var(name).ok().and_then(|v| v.parse::<usize>().ok());
+    let (workers, window) = pool_size(cores, stereo, heavy, env("SCANCRAFT_FRAME_WORKERS"));
+    let window = env("SCANCRAFT_FRAME_WINDOW").unwrap_or(window).max(1);
     // A second thread per frame only while it does not oversubscribe the machine (the sequential
     // stage keeps a core of its own).
     let split_sides = workers * 2 <= cores.saturating_sub(1);
-    let window = std::env::var("SCANCRAFT_FRAME_WINDOW").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(workers + 2).max(1);
     let preparer = pipeline.preparer(split_sides)?;
     log::info!("scan worker: frame pool: {workers} threads, window {window}, split images {split_sides}");
     let wake = Arc::clone(ready);
@@ -732,7 +754,8 @@ pub async fn scan_worker_in(
     // the mask rewrites a frame's depth before this stage sees it (the loop below ignores prepared
     // work while the mask is on).
     let ready = Arc::new(tokio::sync::Notify::new());
-    let mut feed = FrameFeed::new((!map_capture && (!live_ai.is_enabled() || mask_off.is_some())).then(|| frame_pool(&pipeline, &ready)).flatten(), Some(ready));
+    let mut feed = FrameFeed::new((!map_capture && (!live_ai.is_enabled() || mask_off.is_some())).then(|| frame_pool(&pipeline, &ready,
+        matches!(scan_config.light, scancraft_driver::LightSource::HybridHd | scancraft_driver::LightSource::VcselRapid))).flatten(), Some(ready)).paused_by(Arc::clone(&paused));
     let guard = crate::distance_histogram::NearHold::eligible(&scan_config);
     let mut near_hold = crate::distance_histogram::NearHold::default();
     let mut range_stereo = matches!(scan_config.light, scancraft_driver::LightSource::HybridHd | scancraft_driver::LightSource::VcselRapid)
@@ -1742,6 +1765,38 @@ mod tests {
         assert_eq!((counts.received, counts.skipped_for_newer), (5, 3));
     }
 
+    #[test]
+    fn the_pool_works_ahead_of_the_sequential_stage_on_any_machine() {
+        for cores in 1..=32 {
+            let (workers, window) = pool_size(cores, true, false, None);
+            assert!((1..=2).contains(&workers) && window == 2, "{cores} cores: {workers} stereo threads, window {window}");
+            for heavy in [false, true] {
+                let (workers, window) = pool_size(cores, false, heavy, None);
+                assert!(workers >= 1 && window > workers, "{cores} cores");
+            }
+        }
+        assert_eq!((pool_size(12, false, true, None), pool_size(24, false, true, None)), ((10, 12), (12, 14)), "the laser modes as before");
+    }
+
+    #[test]
+    fn a_paused_feed_passes_frames_on_without_preparing_them() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (feed, starts, _capture) = slow_feed(1, 2, 4);
+        let paused = Arc::new(AtomicBool::new(true));
+        let mut feed = feed.paused_by(Arc::clone(&paused));
+        let (tx, frames) = mpsc::channel(16);
+        let mut frames = scancraft_driver::ScanFrames::from(frames);
+        let mut take = |i: u64| {
+            tx.try_send(SensorFrame::new(i, i)).unwrap();
+            rt.block_on(feed.next(&mut frames, None)).expect("a frame").frame.frame_index
+        };
+        assert_eq!((take(0), take(1)), (0, 1), "the preview goes on");
+        assert!(starts.lock().unwrap().is_empty(), "a paused frame was prepared");
+        paused.store(false, Ordering::Relaxed);
+        assert_eq!(take(2), 2);
+        assert_eq!(starts.lock().unwrap().len(), 1);
+    }
+
     /// A preparer that takes `ms` per frame and writes down when each frame started.
     struct Slow {
         ms: u64,
@@ -2006,6 +2061,72 @@ mod tests {
         config: scancraft_driver::ScanConfig,
         motion: MockMotion,
         next: u64,
+    }
+
+    /// Feed a private recording at camera cadence through the real latest-frame
+    /// channel, including previews and asynchronous fusion. No device I/O.
+    #[test]
+    #[ignore = "set SCANCRAFT_SPEED_PASS to a recorded Hybrid HD pass"]
+    fn recorded_worker_speed() {
+        use scancraft_driver_revopoint::offline;
+        use std::time::{Duration, Instant};
+        let pass = std::path::PathBuf::from(std::env::var_os("SCANCRAFT_SPEED_PASS").unwrap());
+        let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(pass.join("capture.json")).unwrap()).unwrap();
+        let config: scancraft_driver::ScanConfig = serde_json::from_value(meta["scan_config"].clone()).unwrap();
+        // With the colour camera's files: without them the colour frames have no camera, and a
+        // Color pass runs with its colour tracking off.
+        let names = ["camparam.yaml", "Prgb.bin", "Distort.bin", "LC_RT.bin"].map(String::from);
+        let files = scancraft_io::capture::read_calibration(&pass.join("calibration"), &names);
+        let cal = Arc::new(offline::calibration_from_files(&files).unwrap());
+        let open = |name| std::io::BufReader::new(std::fs::File::open(pass.join(name)).unwrap());
+        let colour_pass = config.tracking == scancraft_driver::TrackingMode::Color;
+        let mut clip = Vec::new();
+        offline::decode_recording(&config, cal, open("raw.bin"), Some(open("raw_rgb.bin")), |frame| {
+            clip.push(frame);
+            clip.len() < 240
+        }).unwrap();
+        assert!(clip.iter().any(|f| f.color.is_some()));
+        let start_ms = clip[0].timestamp_ms;
+        let frames = clip.len();
+        let worker = WorkerConfig {
+            point_pitch_mm: config.accuracy.point_pitch_mm(),
+            min_mm: meta["settings"]["min_mm"].as_f64().unwrap_or(150.) as f32,
+            max_mm: meta["settings"]["max_mm"].as_f64().unwrap_or(450.) as f32,
+            ..worker_config()
+        };
+        let tracker = new_tracker(&worker);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (send, input) = scancraft_driver::latest_frames(Arc::new(Default::default()));
+        let (ui, mut updates) = mpsc::channel(2);
+        let live = Arc::new(LiveAiState::with_backend(Arc::new(BrokenBackend)));
+        let capture = crate::capture::CaptureLog::shared();
+        capture.lock().unwrap().record.captures.push(Default::default());
+        scancraft_core::prof::set_enabled(true);
+        let task = rt.spawn(scan_worker(input, ui, worker, config, tracker.clone(),
+            Arc::new(AtomicBool::new(false)), live, Some((capture.clone(), 0)), MarkerPlan::default()));
+        rt.spawn(async move { while updates.recv().await.is_some() {} });
+        let start = Instant::now();
+        for f in clip {
+            let due = Duration::from_millis(f.timestamp_ms.saturating_sub(start_ms));
+            std::thread::sleep(due.saturating_sub(start.elapsed()));
+            assert!(send(f));
+        }
+        let stop = Instant::now();
+        drop(send);
+        rt.block_on(task).unwrap();
+        tracker.lock().unwrap().flush();
+        scancraft_core::prof::set_enabled(false);
+        let mut times: Vec<_> = capture.lock().unwrap().rows.iter().map(|r| r.proc_ms).collect();
+        times.sort_by(f32::total_cmp);
+        assert!(!times.is_empty());
+        println!("used {}, median {:.2} ms, p95 {:.2} ms", times.len(), times[times.len()/2], times[(times.len()-1)*95/100]);
+        println!("input {frames}, feed {:.3}s, drain {:.3}s", stop.duration_since(start).as_secs_f64(), stop.elapsed().as_secs_f64());
+        let report = scancraft_core::prof::take_report();
+        for (name, calls, ms) in &report {
+            println!("PROF {name} calls {calls} total {ms:.0} ms mean {:.2}", ms / *calls as f64);
+        }
+        let detected = report.iter().find(|r| r.0 == "color.detect").map_or(0, |r| r.1);
+        assert!(!colour_pass || detected as usize * 2 >= times.len(), "a Color pass measured without its colour tracking: {detected} colour images for {} frames", times.len());
     }
 
     fn worker_config() -> WorkerConfig {
@@ -2829,6 +2950,34 @@ mod tests {
         let mut frame = SensorFrame::new(0, 0);
         frame.ir = Some(IrImages { left: left.clone(), right: Some(right), rectified: true, rig: Some(rig.clone()) });
         frame
+    }
+
+    #[test]
+    fn host_stereo_preparation_matches_sequential_pixels_and_cloud_order() {
+        use scancraft_pipeline::DepthSource;
+        let mut sources: Vec<Box<dyn DepthSource>> = vec![
+            Box::new(scancraft_pipeline::hybrid::HybridStereoDepth::new(200., 450.)),
+            Box::new(scancraft_pipeline::StereoMatchDepth::new(200., 450.)),
+        ];
+        for source in &mut sources {
+            let prep = source.preparer(false).unwrap();
+            // A frame that gives no depth: the pool says so, and it stays a frame without points.
+            let empty = SensorFrame::new(1, 0);
+            let ready = prep.prepare(&empty).expect("the outcome is handed on, not worked out again");
+            assert!(source.process_prepared(&empty, ready).is_none());
+            for disparity in [80, 110, 80] {
+                let frame = stereo_sample_frame(disparity);
+                let direct = source.process(&frame).unwrap();
+                let ready = prep.prepare(&frame).unwrap();
+                let pooled = source.process_prepared(&frame, ready).unwrap();
+                assert_eq!(direct.depth.unwrap().data, pooled.depth.unwrap().data);
+                assert_eq!(direct.cloud.len(), pooled.cloud.len());
+                for (a, b) in direct.cloud.points.iter().zip(&pooled.cloud.points) {
+                    assert_eq!(a.position.map(f32::to_bits), b.position.map(f32::to_bits));
+                    assert_eq!(a.normal.map(f32::to_bits), b.normal.map(f32::to_bits));
+                }
+            }
+        }
     }
 
     #[test]

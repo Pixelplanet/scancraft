@@ -59,6 +59,7 @@ pub struct AlignResult {
 /// `gates_mm` is the coarse-to-fine schedule of correspondence distances; each stage runs
 /// `iterations` Gauss-Newton steps or until the update is negligible.
 pub fn align(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, gates_mm: &[f32], iterations: usize) -> AlignResult {
+    let _al = scancraft_core::prof::span("x.align");
     let mut rot = guess.rotation.as_dquat();
     let mut trans = guess.translation.as_dvec3();
     let empty = AlignResult { pose: guess, inliers: 0, rmse_mm: f32::INFINITY, inlier_ratio: 0.0 };

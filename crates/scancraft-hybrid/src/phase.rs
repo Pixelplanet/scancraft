@@ -28,16 +28,17 @@ impl PhaseMap {
         let basis: Vec<(f32, f32)> = (0..n).map(|k| ((2.0 * PI * k as f32 / n as f32).cos(), (2.0 * PI * k as f32 / n as f32).sin())).collect();
         let mut phase = vec![0.0; width * height];
         let mut modulation = vec![0.0; width * height];
-        for i in 0..width * height {
+        use rayon::prelude::*;
+        phase.par_iter_mut().zip(modulation.par_iter_mut()).with_min_len(8192).enumerate().for_each(|(i, (angle, amplitude))| {
             let (mut re, mut im) = (0.0f32, 0.0f32);
             for (img, &(c, s)) in images.iter().zip(&basis) {
                 let v = img.data[i] as f32;
                 re += v * c;
                 im -= v * s;
             }
-            phase[i] = im.atan2(re);
-            modulation[i] = 2.0 / n as f32 * (re * re + im * im).sqrt();
-        }
+            *angle = im.atan2(re);
+            *amplitude = 2.0 / n as f32 * (re * re + im * im).sqrt();
+        });
         Some(Self { width, height, phase, modulation })
     }
 }
@@ -107,5 +108,34 @@ mod tests {
             let xr = find_equal_phase(&right, 0, left.phase[x], x as f32 - 37.0, x as isize - 40, x as isize - 34, 5.0).unwrap();
             assert!((x as f32 - xr - 37.3).abs() < 0.05, "x {x}: {xr}");
         }
+    }
+}
+
+#[test]
+fn phase_pixels_equal_sequential_basis_sum() {
+    for threads in [1, 4] {
+        rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+            for width in [1, 513] {
+                let mut seed = 123u32;
+                let images: Vec<_> = (0..4).map(|_| RgbImage {
+                    width, height: 97, channels: 1,
+                    data: (0..width*97).map(|_| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        (seed >> 24) as u8
+                    }).collect(),
+                }).collect();
+                let result = PhaseMap::from_images(&images).unwrap();
+                for i in 0..result.phase.len() {
+                    let (mut re, mut im) = (0f32, 0f32);
+                    for (k, image) in images.iter().enumerate() {
+                        let angle = 2. * PI * k as f32 / 4.;
+                        re += image.data[i] as f32 * angle.cos();
+                        im -= image.data[i] as f32 * angle.sin();
+                    }
+                    assert_eq!(result.phase[i].to_bits(), im.atan2(re).to_bits());
+                    assert_eq!(result.modulation[i].to_bits(), (0.5 * (re*re + im*im).sqrt()).to_bits());
+                }
+            }
+        });
     }
 }
