@@ -159,7 +159,7 @@ placement again; Reject keeps the hand one. This was read in the code and not ru
 
 | Suite | Passed | Failed | Ignored |
 | --- | --- | --- | --- |
-| `scancraft-align` | 112 (12 new) | 0 | 9 |
+| `scancraft-align` | 124 (12 new) | 0 | 13 |
 | the same, real scans (`real_data`, `real_data_trim`, `real_data_wall`) | 6 | 0 | - |
 | `manual_place`, its two ignored tests (all sheets, real S2 to S1) | 2 | 0 | - |
 | `scancraft-synth` | 34 | 0 | 3 |
