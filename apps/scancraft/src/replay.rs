@@ -371,6 +371,7 @@ fn colour_diag_row(
     fit: scancraft_slam::FitDiag,
     pose: scancraft_core::Transform,
     state: &str,
+    weak_hint_drop: bool,
 ) -> String {
     let nan4 = [f32::NAN; 4];
     let nan3 = [f32::NAN; 3];
@@ -380,21 +381,26 @@ fn colour_diag_row(
         |r| (r.kind.map_or(String::new(), |k| format!("{k:?}")), r.withheld, r.inliers, r.depth_inliers, r.rms_px, format!("{:?}", r.accept.kind), r.accept.dev_deg, r.accept.dev_mm),
     );
     let (f_in, f_lim, f_ratio, f_rmse, f_conf, f_passed) = fit.fixed_fit.map_or((0, 0, f32::NAN, f32::NAN, f32::NAN, false), |f| (f.inliers, f.limit, f.ratio, f.rmse_mm, f.conflict, f.passed));
+    // Stage S4 joint-fit diagnostics, appended after `state` so every existing column keeps its
+    // index: the accepted joint fit's colour support and RMS, the Hessian weakness ratios, and
+    // the frame's colour-disagreement and weak-hint-drop flags.
+    let (j_support, j_rms, j_weak, j_spin) = fit.joint.map_or((0, f32::NAN, f32::NAN, f32::NAN), |j| (j.colour_support, j.colour_rms_px, j.weak_ratio, j.spin_dir_info_share));
     let q = pose.rotation.to_array();
     let t = pose.translation.to_array();
     format!(
-        "{frame},{device_ms},{turntable},{:.6},{:.6},{:.6},{:.6},{:.4},{:.4},{:.4},{kind},{withheld},{inliers},{depth_inliers},{rms_px:.4},{accept},{dev_deg:.4},{dev_mm:.4},{},{f_in},{f_lim},{f_ratio:.4},{f_rmse:.4},{f_conf:.4},{f_passed},{:.4},{:.4},{:.6},{:.6},{:.6},{:.6},{:.4},{:.4},{:.4},{state}",
+        "{frame},{device_ms},{turntable},{:.6},{:.6},{:.6},{:.6},{:.4},{:.4},{:.4},{kind},{withheld},{inliers},{depth_inliers},{rms_px:.4},{accept},{dev_deg:.4},{dev_mm:.4},{},{f_in},{f_lim},{f_ratio:.4},{f_rmse:.4},{f_conf:.4},{f_passed},{:.4},{:.4},{:.6},{:.6},{:.6},{:.6},{:.4},{:.4},{:.4},{state},{j_support},{j_rms:.4},{j_weak:.6},{j_spin:.4},{},{weak_hint_drop}",
         cq[0], cq[1], cq[2], cq[3], ct[0], ct[1], ct[2],
         fit.start.unwrap_or(""),
         fit.colour_diff_deg.unwrap_or(f32::NAN),
         fit.colour_diff_mm.unwrap_or(f32::NAN),
         q[0], q[1], q[2], q[3], t[0], t[1], t[2],
+        fit.colour_disagreed,
         turntable = turntable.map_or(String::new(), |t| format!("{t:?}")),
     )
 }
 
 /// The `colour_diag.csv` header (see [`colour_diag_row`]).
-const COLOUR_DIAG_HEADER: &str = "frame,device_ms,turntable_state,colour_qx,colour_qy,colour_qz,colour_qw,colour_tx,colour_ty,colour_tz,kind,withheld,inliers,depth_inliers,rms_px,accept_kind,dev_deg,dev_mm,fit_start,fixed_inliers,fixed_limit,fixed_ratio,fixed_rmse_mm,fixed_conflict,fixed_passed,colour_diff_deg,colour_diff_mm,final_qx,final_qy,final_qz,final_qw,final_tx,final_ty,final_tz,state";
+const COLOUR_DIAG_HEADER: &str = "frame,device_ms,turntable_state,colour_qx,colour_qy,colour_qz,colour_qw,colour_tx,colour_ty,colour_tz,kind,withheld,inliers,depth_inliers,rms_px,accept_kind,dev_deg,dev_mm,fit_start,fixed_inliers,fixed_limit,fixed_ratio,fixed_rmse_mm,fixed_conflict,fixed_passed,colour_diff_deg,colour_diff_mm,final_qx,final_qy,final_qz,final_qw,final_tx,final_ty,final_tz,state,joint_colour_support,joint_colour_rms_px,joint_weak_ratio,joint_spin_dir_info_share,colour_disagreed,weak_hint_drop";
 
 /// [`replay_pass`] with changed settings: for measurements of other settings on a recording
 /// (e.g. the Full-field HD + Marker timing and fusion rules), never for the app's own replays.
@@ -496,6 +502,8 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
     let seeded_pass = record.captures.first().is_some_and(|c| c.seeded);
     let mut session_frames: Vec<usize> = Vec::new();
     let mut diag_rows: Vec<String> = Vec::new();
+    // The tracker's cumulative weak-hint-drop counter, diffed per frame for the CSV column.
+    let mut last_weak_hint_drops = 0u64;
     for (seg, (main_span, rgb_span)) in spans.iter().enumerate() {
         let s = record.captures.get(seg);
         let all_masks = masks_by_session.get(&seg);
@@ -696,6 +704,9 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
                 history.observe(frame.frame_index, status.as_ref());
                 if tuning.colour_diag.is_some() {
                     let pose = status.as_ref().map_or(tracker.current_pose, |s| s.current_pose);
+                    let drops = tracker.weak_hint_drops();
+                    let weak_hint_drop = drops != last_weak_hint_drops;
+                    last_weak_hint_drops = drops;
                     diag_rows.push(colour_diag_row(
                         frame.frame_index,
                         frame.timestamp_ms,
@@ -704,6 +715,7 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
                         tracker.last_fit(),
                         pose,
                         status.as_ref().map_or("no_geometry", crate::capture::status_name),
+                        weak_hint_drop,
                     ));
                 }
                 return true;
@@ -776,6 +788,9 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
             merged_frames.extend(completed.iter().map(|&(frame, _)| (seg as u32, frame)));
             crate::capture::put_frame_fusion(&mut rows, seg as u32, &completed);
             if tuning.colour_diag.is_some() {
+                let drops = tracker.weak_hint_drops();
+                let weak_hint_drop = drops != last_weak_hint_drops;
+                last_weak_hint_drops = drops;
                 diag_rows.push(colour_diag_row(
                     frame.frame_index,
                     frame.timestamp_ms,
@@ -784,6 +799,7 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
                     tracker.last_fit(),
                     pose,
                     if too_near { "near_held" } else { status.as_ref().map_or("no_geometry", crate::capture::status_name) },
+                    weak_hint_drop,
                 ));
             }
             true
@@ -914,6 +930,41 @@ pub fn compare(live: &[TrackRow], replayed: &[TrackRow]) -> PoseComparison {
     c
 }
 
+/// The `--cg-tracker` overrides (stage S6): tracker weights of the colour-geometry joint fit,
+/// applied to every session's [`scancraft_slam::TrackerConfig`] before the first frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct CgTrackerOverrides {
+    kappa: Option<f64>,
+    keep_share: Option<f64>,
+}
+
+impl CgTrackerOverrides {
+    fn apply(&self, cfg: &mut scancraft_slam::TrackerConfig) {
+        if let Some(k) = self.kappa {
+            cfg.joint_colour.kappa = k;
+        }
+        if let Some(s) = self.keep_share {
+            cfg.joint_colour.keep_share = s;
+        }
+    }
+}
+
+/// Parses a `--cg-tracker` spec (`key=value,...`): `kappa` and `keep_share` of
+/// [`scancraft_slam::JointColourConfig`].
+fn parse_cg_tracker(spec: &str) -> Result<CgTrackerOverrides, String> {
+    let mut o = CgTrackerOverrides::default();
+    for pair in spec.split(',') {
+        let (k, v) = pair.split_once('=').ok_or_else(|| format!("--cg-tracker: expected key=value, got {pair:?}"))?;
+        let v: f64 = v.parse().map_err(|_| format!("--cg-tracker: {k} is not a number: {v:?}"))?;
+        match k {
+            "kappa" => o.kappa = Some(v),
+            "keep_share" => o.keep_share = Some(v),
+            other => return Err(format!("--cg-tracker: unknown key {other:?} (built: kappa, keep_share)")),
+        }
+    }
+    Ok(o)
+}
+
 /// `scancraft --replay-pass <project> <pass id> [--all-frames] [--out <folder>]`: replays the pass
 /// headless and prints how its poses compare with the live run; with `--out`, writes the replay's
 /// tracking log and fused points there. Returns the process exit code.
@@ -924,6 +975,7 @@ pub fn replay_pass_cli(
     out: Option<&std::path::Path>,
     colour_geometry: Option<&str>,
     colour_diag: Option<&std::path::Path>,
+    cg_tracker: Option<&str>,
 ) -> i32 {
     // --colour-geometry overrides the recorded version for every session of the pass.
     let cg = match colour_geometry {
@@ -936,7 +988,28 @@ pub fn replay_pass_cli(
         },
         None => None,
     };
-    let tuning = ReplayTuning { colour_diag, colour_geometry: cg, ..Default::default() };
+    // --cg-tracker overrides tracker weights of the joint fit for every session of the pass.
+    let cg_tracker = match cg_tracker {
+        Some(spec) => match parse_cg_tracker(spec) {
+            Ok(o) => Some(o),
+            Err(e) => {
+                eprintln!("{e}");
+                return 2;
+            }
+        },
+        None => None,
+    };
+    let apply_cg_tracker = |cfg: &mut scancraft_slam::TrackerConfig| {
+        if let Some(o) = &cg_tracker {
+            o.apply(cfg);
+        }
+    };
+    let tuning = ReplayTuning {
+        colour_diag,
+        colour_geometry: cg,
+        tracker: if cg_tracker.is_some() { Some(&apply_cg_tracker as &dyn Fn(&mut scancraft_slam::TrackerConfig)) } else { None },
+        ..Default::default()
+    };
     // A bundle is read through an unpacked copy (removed afterwards).
     let mut _copy = None;
     let dir = if scancraft_io::project::is_bundle(project) {
@@ -1071,6 +1144,28 @@ pub(crate) fn nearest_distances(points: &[glam::Vec3], to: &[glam::Vec3], reach:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cg_tracker_spec_parses_and_refuses_unknown_keys() {
+        let o = parse_cg_tracker("kappa=2.5,keep_share=0.5").unwrap();
+        assert_eq!(o.kappa, Some(2.5));
+        assert_eq!(o.keep_share, Some(0.5));
+        let mut cfg = scancraft_slam::TrackerConfig::default();
+        o.apply(&mut cfg);
+        assert_eq!(cfg.joint_colour.kappa, 2.5);
+        assert_eq!(cfg.joint_colour.keep_share, 0.5);
+        // Untouched keys keep their defaults.
+        let o = parse_cg_tracker("kappa=1.0").unwrap();
+        let mut cfg = scancraft_slam::TrackerConfig::default();
+        let default_keep = cfg.joint_colour.keep_share;
+        o.apply(&mut cfg);
+        assert_eq!(cfg.joint_colour.kappa, 1.0);
+        assert_eq!(cfg.joint_colour.keep_share, default_keep);
+        assert!(parse_cg_tracker("nonsense").is_err());
+        assert!(parse_cg_tracker("kappa=abc").is_err());
+        assert!(parse_cg_tracker("sigma_geo_mm=1").is_err());
+        assert!(parse_cg_tracker("").is_err());
+    }
 
     /// The two real continued passes of 2026-12-10 (Cross Lines + Marker over USB; private
     /// recordings, never in the repository): `SCANCRAFT_CONTINUE_DIR` is the folder holding
@@ -1400,7 +1495,7 @@ fn replay_local_recording() {
     // colour_diag.csv. Without them the replay behaves exactly as before.
     let cg = std::env::var("SCANCRAFT_REPLAY_COLOUR_GEOMETRY").ok();
     let diag = std::env::var("SCANCRAFT_REPLAY_COLOUR_DIAG").ok().map(std::path::PathBuf::from);
-    assert_eq!(replay_pass_cli(&dir, id, false, Some(&out), cg.as_deref(), diag.as_deref()), 0);
+    assert_eq!(replay_pass_cli(&dir, id, false, Some(&out), cg.as_deref(), diag.as_deref(), None), 0);
 }
 
 
