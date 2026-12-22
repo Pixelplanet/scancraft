@@ -68,10 +68,10 @@ numbers are measured here on hand-built detections with 0.06 mm noise unless it 
 | **M1** 3 trusted + 5 pieces in frame 0 (400 frames; off 18 fixed, 4 of them wrong) | 27 fixed, 11 wrong | 390, 0 wrong | **fixed**: 380, 0 wrong, map = the 8 stickers |
 | **M2** pieces in the turntable's scene map | 5 pieces in it | 0, but suspects still voted on the turntable region | **fixed**: 0; the held scanner's motion is the same with and without pieces; no vote on the region |
 | **M3** suspect sightings move or remove map markers | 1.27 mm off (3 trusted, 60 suspect at 1.5 mm); removed (9 trusted, 11 suspect at 1.2 mm) | fixed in the refinement, which also deleted the observations | **fixed**: at most 0.44 mm (first case) and 0.10 mm (second), nothing removed. The rest comes from the frames' poses, which the suspects still carry |
-| **M4** false dot trusted 1 frame in 12 / 20 | joins (frames 61 / 101) | 1 in 12 no; 1 in 20 and 1 in 4 with a still scanner yes | **fixed**: none joins, as in reject mode. 1 in 8 joins in every mode |
+| **M4** false dot trusted 1 frame in 12 / 20 | joins (at frames 61 / 101 in the review) | 1 in 12 no; 1 in 20 and 1 in 4 with a still scanner yes | **fixed**: none joins, as in reject mode. 1 in 8 joins in every mode |
 | **M5** few stickers in view, moving scanner | lost 478 / 230 of 2400 (75 % suspect, 6 / 9 in view) | lost 115 / 46, but see §4 | **partly**: see §4 |
 | **L1** a piece uses up a new sticker's sighting | joins at frame 7-9 instead of 6 | fixed | **fixed**: 6 |
-| **L2** turntable first map counts suspects | takes 3 of 6 trusted | fixed | **fixed**: takes all 6 |
+| **L2** turntable first map counts suspects | takes 3 of the 6 trusted and the suspect | fixed | **fixed**: takes all 6 |
 | **L3** unmatched suspects weaken a relocation | delayed | delayed | **fixed**: relocates in the first frame with or without 8 pieces |
 | **L4** mode values across versions | two different silent fallbacks | same | **fixed**: one reader (`LinePiecesMode::from_file`), unknown = off with a warning; `enabled: true` and the project value `true` mean reject only, so older versions take a suspect pass as off |
 | **L5** surviving mutations, missing tests | - | - | **fixed**: §5 |
