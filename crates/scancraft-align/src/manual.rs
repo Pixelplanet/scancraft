@@ -41,6 +41,13 @@ pub struct PassAxes {
     pub size_mm: [f32; 3],
 }
 
+impl PassAxes {
+    /// Much thinner than wide: a plate or one face of one.
+    pub fn flat(&self) -> bool {
+        self.size_mm[2] < 0.25 * self.size_mm[1]
+    }
+}
+
 /// Points in cells that touch (also at a corner) are one piece; the cells are this many point
 /// spacings wide, at least [`PIECE_CELL_MM`]. (With 3 mm cells the blocks 6 mm beside a plate hung
 /// on it through a few points of the table's edge.)
@@ -260,13 +267,16 @@ pub struct HandLimits {
     pub turn_deg: f32,
     /// RMS displacement of the pass, mm.
     pub move_mm: f32,
+    /// A flat pass may first be turned this far about its thinnest axis through its middle,
+    /// degrees; the two limits above count from there.
+    pub spin_deg: f32,
 }
 
 impl HandLimits {
     /// Move / Turn: the user puts the pass where it goes.
-    pub const MOVED: HandLimits = HandLimits { turn_deg: 20.0, move_mm: 25.0 };
+    pub const MOVED: HandLimits = HandLimits { turn_deg: 20.0, move_mm: 25.0, spin_deg: 0.0 };
     /// Flip: the middle of the pass's box is only a guess at the point the part was turned about.
-    pub const FLIPPED: HandLimits = HandLimits { turn_deg: 20.0, move_mm: 60.0 };
+    pub const FLIPPED: HandLimits = HandLimits { turn_deg: 20.0, move_mm: 60.0, spin_deg: 60.0 };
 }
 
 impl HandFitConfig {
@@ -322,13 +332,31 @@ impl HandFit {
 }
 
 /// Whether the fit `result` left the hand placement `start`, and how. `before` is where the pass was
-/// before a flip (`None` for Move / Turn, which has no placement to slide back to).
-pub fn left_placement(start: &Transform, before: Option<&Transform>, result: &Transform, probe: &[Vec3], limits: HandLimits) -> Option<LeftBecause> {
+/// before a flip (`None` for Move / Turn, which has no placement to slide back to). `own` are the
+/// pass's axes, for [`HandLimits::spin_deg`].
+pub fn left_placement(start: &Transform, before: Option<&Transform>, result: &Transform, probe: &[Vec3], own: Option<&PassAxes>, limits: HandLimits) -> Option<LeftBecause> {
+    let start = match own.filter(|a| a.flat() && limits.spin_deg > 0.0) {
+        Some(own) => {
+            // The part of the turn from start to result that is about the thinnest axis.
+            let turn = (start.rotation.inverse() * result.rotation).normalize();
+            let along = turn.xyz().dot(own.axes[2]);
+            let deg = (2.0 * along.atan2(turn.w)).to_degrees();
+            let deg = if deg > 180.0 { deg - 360.0 } else if deg < -180.0 { deg + 360.0 } else { deg };
+            &spun(start, own, deg.clamp(-limits.spin_deg, limits.spin_deg))
+        }
+        None => start,
+    };
     let moved = Agreement::between(start, result, probe);
     if before.is_some_and(|b| crate::rotation_angle(b.rotation, result.rotation).to_degrees() < moved.rotation_deg) {
         return Some(LeftBecause::SlidBack);
     }
     (!moved.within(limits.turn_deg, limits.move_mm)).then_some(LeftBecause::TooFar)
+}
+
+/// `pose` with the pass first turned by `deg` about its thinnest axis through its middle.
+fn spun(pose: &Transform, own: &PassAxes, deg: f32) -> Transform {
+    let turn = Quat::from_axis_angle(own.axes[2], deg.to_radians());
+    compose(pose, &rigid(turn, own.centre - turn * own.centre))
 }
 
 /// Both passes sampled on one grid, with what [`Candidate`]s are measured with.
@@ -395,10 +423,10 @@ const FLIP_SHIFTS_MM: [f32; 7] = [0.0, 2.0, -2.0, 4.0, -4.0, 8.0, -8.0];
 
 /// The placements the fit starts from: the hand placement, and after a flip a few with the pivot
 /// elsewhere.
-fn starts(source: &PassCloud, target: &PassCloud, start: &Transform, before: Option<&Transform>) -> Vec<Transform> {
+fn starts(own: Option<&PassAxes>, target: &PassCloud, start: &Transform, before: Option<&Transform>) -> Vec<Transform> {
     let mut out = vec![*start];
     let Some(before) = before else { return out };
-    let (Some(own), Some(other)) = (pass_axes(&source.points), pass_axes(&target.points)) else { return out };
+    let (Some(own), Some(other)) = (own, box_axes(&target.points)) else { return out };
     let shifted = |by: Vec3| Transform { translation: start.translation + by, ..*start };
     let thin = start.rotation * own.axes[2];
     out.extend(FLIP_SHIFTS_MM[1..].iter().map(|s| shifted(thin * *s)));
@@ -408,6 +436,17 @@ fn starts(source: &PassCloud, target: &PassCloud, start: &Transform, before: Opt
     out.push(rigid(start.rotation, turn * (before.translation - other.centre) + other.centre));
     // The two boxes on each other.
     out.push(shifted(other.centre - start.transform_point3(own.centre)));
+    // A flip says which face is up, not how a plate lies in its plane: a search that folded one
+    // face onto the other also turned it there. So also with the long sides of the two boxes parallel.
+    let long = other.axes[0] - thin * other.axes[0].dot(thin);
+    if let Some(long) = long.try_normalize().filter(|_| own.flat() && other.flat() && thin.dot(other.axes[2]).abs() > 0.9) {
+        let at = start.rotation * own.axes[0];
+        let long = if at.dot(long) < 0.0 { -long } else { long };
+        let deg = at.cross(long).dot(thin).atan2(at.dot(long)).to_degrees();
+        let lined_up = spun(start, own, deg);
+        let onto = lined_up.translation + other.centre - lined_up.transform_point3(own.centre);
+        out.extend(FLIP_SHIFTS_MM.iter().map(|s| Transform { translation: onto + thin * *s, ..lined_up }));
+    }
     out
 }
 
@@ -438,7 +477,8 @@ pub fn fit_from(source: &PassCloud, target: &PassCloud, start: &Transform, befor
     // Also with narrow gates only: a wide one pulls a good start towards whatever else lies
     // around the part (clutter both passes kept).
     const GATES: [&[f32]; 2] = [&[24.0, 12.0, 6.0, 3.0], &[6.0, 3.0]];
-    let coarse: Vec<Transform> = starts(source, target, start, before)
+    let own = box_axes(&source.points);
+    let coarse: Vec<Transform> = starts(own.as_ref(), target, start, before)
         .into_par_iter()
         .flat_map(|s| GATES.into_par_iter().map(move |g| (s, g)))
         .map(|(s, gates)| {
@@ -468,7 +508,7 @@ pub fn fit_from(source: &PassCloud, target: &PassCloud, start: &Transform, befor
         hand = hand.at_tolerance(c.fine.tolerance_mm);
     }
     let held: Vec<Candidate> = measured.into_iter().filter(|c| { let q = &c.alignment.quality; q.contact() >= config.min_contact && q.inliers + q.wall().map_or(0, |w| w.pairs) >= 100 }).collect();
-    let left: Vec<Option<LeftBecause>> = held.iter().map(|c| left_placement(start, before, &c.alignment.transform, &probe, config.limits)).collect();
+    let left: Vec<Option<LeftBecause>> = held.iter().map(|c| left_placement(start, before, &c.alignment.transform, &probe, own.as_ref(), config.limits)).collect();
     let fitted = held.iter().zip(&left).find(|(_, l)| l.is_none()).map(|(c, _)| *c);
     let outcome = match (&fitted, left.first()) {
         (Some(_), _) => HandOutcome::Fitted,
