@@ -875,7 +875,26 @@ point; later merges raised it, see the latest report's test counts).
      instant after Stop could miss the last capture-log row (harmless, every later write and save
      sees it).
 
-### 2.10 Align flips one of the scraper scans by 180° (user, 2026-12-08) — open, not started
+### 2.10 Align flips one of the scraper scans by 180° (user, 2026-12-08) — measured 2026-12-22, Align itself open
+
+**Measured** ([report](reports/2026-12-22-manual-align-tools.md) §11,
+`crates/scancraft-align/tests/real_data_flip.rs`). With the part cut out cleanly, Align Pass places R1
+and R2 on R3 (and R3 on either) within 0.03° / 0.03 mm. R1 against R2 comes out 179° wrong about the
+long axis, both ways, and **reads Good**: the front of the scraper lies on its back. The right
+placement is not among the results it found. These two scans share only the edges. The new Flip
+tool puts it right to about 1° / 1 mm (Uncertain, as it should be). Two more things found:
+
+- **With the turntable still in the scans, Align lines up the turntables**, not the part (R1 to R3: 91°
+  off, Uncertain). Clean first.
+- **Find Table does not find R1's turntable** once the table is cut away; Pick Surface does.
+
+**Open:** Align's own Good for the fold. The rule that now holds Flip back
+(`FineMatch::same_surface`, scatter over 0.3 mm) does not catch it there: on Align's
+finer grid the wrong placement scatters by 0.29 to 0.30 mm, right at the limit. The markers cannot serve
+as the reference for this set (`testdata/README.md`).
+
+The original note:
+
 
 On the three Revo scans of the ice scraper (test set `revo-scraper-v1`, R1-R3), after cleaning
 the point clouds, two scans align and the third always lands flipped by 180° and fails to align.

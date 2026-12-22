@@ -9,7 +9,7 @@ claimed**: only 2 passes of the fixed list counted as holdable when the list was
 needed). Of all 7 passes, 4 end on the truth.
 
 Two reviews followed. Sections 2 to 9 describe the state after their fixes; section 10 lists the
-findings.
+findings. Section 11 (later the same day) tries Flip on real scans and changes when a flip reads Good.
 
 ## 1. What was built
 
@@ -81,7 +81,8 @@ two: box_edges, where Flip then ends at 0.03° / 0.08 mm, and align_no_overlap. 
 first helps more than flipping it**, and the Flip card says so.
 
 **The wrong axis can still look right.** Of the 14 flips about an axis that is not the matching one,
-one is shown as Good without a warning: plate_screws_bosses_ribs, short axis, 43 mm off.
+one is shown as Good without a warning: plate_screws_bosses_ribs, short axis, 43 mm off. (Section 11
+adds a check for this.)
 
 **More flips** (`folded`): each of the 15 passes was put half a turn wrong about each axis of its
 box, fitted there, then flipped back. 38 of 45 end within 1° / 1.5 mm, none is wrong but Good. This
@@ -234,7 +235,7 @@ Each new test was made to fail by breaking its rule on purpose, except where not
   synthetic trial while writing the tests (not checked for the ambiguity warning); not solved.
 - **Clutter without a known table** stays in the fit: only a loose piece that stands on the pass's own
   table is left out.
-- **Not done:** Flip on `revo-scraper-v1` (optional in the task), and nothing was tried in the window.
+- **Not done:** nothing was tried in the window. (Flip on `revo-scraper-v1`: done, section 11.)
 
 ## 10. Review
 
@@ -272,3 +273,151 @@ reads "fits better", not a percentage over 100 (`a_rival_that_scores_higher_has_
 
 After the fixes `synth_align` was run again, `--truth` and `--truth --truth-isolation`: every line equals
 the base commit's apart from the seconds. The Two Sides numbers of section 4 came out the same.
+
+## 11. Flip on real scans (2026-12-22, evening)
+
+Three Revo Scan scans of one flat ice scraper (public set `revo-scraper-v1`), 133 x 45 x 12 mm.
+Test: `crates/scancraft-align/tests/real_data_flip.rs` (ignored; same `SCANCRAFT_ALIGN_DATA` variable
+as the other real-data tests). Library only: the test calls the tool with the app's settings, but the
+app itself was not opened.
+
+**Result**
+
+- Turned back about the **right axis**, the scraper finds its place: 15 of 18 within 1° / 1.5 mm. The
+  other three are one pair and end 1.24° / 0.51 mm off, on the right side.
+- Turned about the **wrong axis**, it read **Good although wrong in 8 of 36 cases** (9 of 36 on the denser
+  clouds). After the fix below: **0 of 72**.
+- The fix has a price: some right flips lose their Good and read Uncertain. 2 of 12 on the denser real
+  clouds, 7 of 14 on synthetic scenes.
+
+### The markers are not a reference here
+
+The task was to compare with Revo's markers. That does not work for this set. All stickers are on the
+turntable, the table or blocks, and the part was laid down differently each time (front up, back up, on
+its long edge). The markers of two scans meet within 0.2 mm, and the part is then 91° (R1 to R3) or 92°
+(R2 to R3) off. A test shows this.
+
+The reference is the part itself: R1 and R2 were each fitted to R3 with a separate program that starts
+from 216 turns. The outer surfaces lie 0.07 and 0.04 mm (RMS) on each other; the next best placement is
+0.44 mm or worse. With the sparser clouds of the same scans it comes out the same within 0.034° /
+0.032 mm, and with only one half of the part within 0.05° / 0.05 mm (one half: 0.21° / 0.22 mm). **R1 to R2
+is less certain:** one shows the front, the other the back, they share little more than the edges, and
+the reference goes through R3.
+
+### How the part was cut out
+
+As a user would: Plane Cut on the table, then on the turntable. In R1 the turntable is not found by itself
+the second time, so the test clicks it (Pick Surface). Left as they are, R1 and R3 keep the turntable
+(38 to 39 % of the points), and Align Pass then lines up the turntables: R1 to R3 91° wrong, Uncertain. **Clean
+the scans before aligning or flipping.** (R2's fused file is not cropped to the part either, although it
+was thought to be.)
+
+### What ordinary Align gives
+
+| Pair (both ways) | Align Pass | Word |
+| --- | --- | --- |
+| R1, R3 | right, 0.02° / 0.02 mm | Uncertain one way, Good the other |
+| R2, R3 | right, 0.03° / 0.03 mm | Good |
+| R1, R2 | **179° wrong about the long axis**, 25 mm | **Good, no warning** |
+
+The front of the scraper lies on its back. This is very likely the flipped scan the user reported. The
+right placement is not among the results Align found. With the denser clouds it is the same, except that
+R1 onto R3 reads Good too.
+
+Flip about the long axis from there (cleaned and denser clouds, both ways):
+
+| | After the turn | After the fit | Word |
+| --- | --- | --- | --- |
+| R1 to R2 | 1.05° / 3.4 mm | 1.37° / 0.74 mm | Uncertain, another placement fits |
+| R2 to R1 | 1.91° / 3.5 mm | 0.91° / 0.90 mm | Uncertain, another placement fits |
+| R1 to R2, denser | 1.09° / 3.4 mm | 1.36° / 0.64 mm | Uncertain, another placement fits |
+| R2 to R1, denser | 1.95° / 3.6 mm | 0.56° / 0.50 mm | Uncertain, another placement fits |
+
+All four are on the right side; two meet the 1° limit. The other two axes end wrong in all eight cases,
+never Good; in one of them Next Placement is right, in three it is 1.36° or 1.37° off.
+
+### Every pair, every axis
+
+Each pass was turned half way round from its right place about one axis of its box, then flipped about
+each of the three. 6 ordered pairs, 18 flips about the right axis and 36 about a wrong one.
+
+| | Right first | of them Good | Wrong but Good | Next Placement is the right one |
+| --- | --- | --- | --- | --- |
+| Right axis, before | 15 of 18 | 9 | 0 | 0 |
+| Right axis, now | 15 of 18 | 9 | 0 | 0 |
+| Wrong axis, before | 0 of 36 | - | **8** | 1 |
+| Wrong axis, now | 0 of 36 | - | **0** | 16 |
+| Denser clouds, right axis, before / now | 18 / 18 of 18 | **12 / 10** | 0 / 0 | - |
+| Denser clouds, wrong axis, before / now | 0 / 0 of 36 | - | **9 / 0** | 1 / 16 |
+
+Two more ways were run on the cleaned clouds: the wrong placement fitted first (as if the user had
+accepted it), and the third pass flipped onto the two others together. All 162 flips: **wrong but Good
+20 before, 0 now**; right axis 50 of 54 right, 30 of them Good, before and now; for the wrong axis Next
+Placement was the right one in 7 of 108 before and is in 58 now.
+
+No flip ended in another place than before (all 216 compared).
+
+All wrong but Good results are the same mistake: one face of the scraper on the other. A right flip can
+also carry "another placement fits": 2 of the 15 right ones (4 of 18 with the denser clouds), all
+between R1 and R2. That is where the denser clouds lost two Goods: R2 to R1 is right, but the wrong half
+turn scores twice as high.
+
+In 10 of the 36 wrong flips (14 with the denser clouds) no fit held. The pass stays where it was turned,
+Poor or Uncertain, and the tool does not say that another axis would fit.
+
+### The fault and the fix
+
+1. **The tool never looked at the axes the user did not choose.** Now the half turns about the other two
+   are fitted as well. One that scores at least 70 % of the shown placement (the limit that was there
+   already) makes it ambiguous and is offered by Next Placement.
+2. **Good did not look at the fine detail.** Front on back overlaps by up to 65 % and stays inside the
+   1.5 mm limit, but half of the points are more than 0.2 mm apart. Two scans of the same face differ by a
+   tenth of that. The tolerance that should notice this grows with the misfit, up to 0.8 mm. Now
+   a hand placement whose scans scatter by more than 0.3 mm is never Good. 0.3 mm is three times the
+   0.1 mm that `FineMatch` already uses as its smallest tolerance; it was not fitted to these scans.
+   Measured: placements that were wrong but Good 0.34 to 0.49 mm; right ones 0.04 to 0.12 mm (R2 with
+   R3) and 0.13 to 0.18 mm (R1 with R2). The distance from 0.34 to the limit is small.
+
+Neither changes where a pass ends up. They only take Good away and offer the other placement.
+
+**Success measure, written down before the change, and what came out:**
+
+| Measure | Wanted | Result |
+| --- | --- | --- |
+| Wrong but Good, wrong axis | 0 of 36 | 0, met |
+| Right axis | still 15 right, 9 Good | same, met |
+| Denser clouds and synthetic scenes (not used for the rule), wrong but Good | not more | 9 to 0 and 10 to 2, met |
+| Synthetic scenes, right first | not fewer | 38 of 45, same, met |
+| Denser clouds, right and Good | at most 2 fewer | 12 to 10, just met |
+| Synthetic scenes, right and Good | at most 2 fewer | 14 to **7, missed** |
+| Fit time | at most doubled | 1.34 times the processor time (848 s to 1137 s for 18 flips of R3 onto R2), met |
+
+**The missed one:** in three scenes (plate_screws_bosses_ribs, shell_two_pass, shell_three_pass) a wrong
+half turn scores 0.94 to 3.8 times as much as the right one. Before, both read Good, so Good said
+nothing there. Now both carry the warning. The tool cannot tell them apart; the user can, in the view.
+
+**Still wrong but Good:** 2 of 90 on synthetic scenes, both box_edges, a plain box of which the two scans
+share the edges.
+
+The synthetic numbers are `synth_manual_place <scenes> folded --all` (new: also the two wrong axes). After
+the change only the 24 rows that read Good before were run again, plus 4 others, because the change can
+only lower Good. All 28 poses came out the same.
+
+**Tests:** `a_flip_about_the_wrong_axis_offers_the_right_one` and
+`one_face_laid_on_the_other_is_never_good` (`tests/manual_place.rs`); both fail on the code before. Two
+older tests had "a quarter turn off looks Good" as their premise. It no longer does, so they now
+only ask that nothing contradicts it: `a_block_a_quarter_turn_off_is_ambiguous` and, in the app,
+`a_flip_that_ends_a_quarter_turn_off_offers_the_other_placement`.
+
+Results on the final code: `scancraft-align` 133 passed, 0 failed; the three ignored tests of
+`manual_place` (two of them on the real shell scans) pass; the app's placement tests 70 passed, 0 failed.
+Not run: the rest of the workspace, and the ignored tests of the other real-data files.
+
+### Open
+
+- **Align Pass itself still says Good to the folded pair.** The same 0.3 mm rule was tried there and
+  taken out again: on Align's finer grid the wrong placement scatters by 0.29 to 0.30 mm, right at the
+  limit. It needs its own measurement, not a limit moved to fit this part.
+- **When no fit holds**, name the axis that would fit.
+- **Find Table misses R1's turntable** after the table has been cut away.
+- Not checked: the app's window and the messages on the card.
