@@ -3803,6 +3803,60 @@ mod tests {
     }
 
     #[test]
+    fn stale_return_compares_identical_sites_and_waits_for_a_clear_view() {
+        let shape = scene();
+        let cloud = observe(&shape, &Transform::default(), 11);
+        let mut depth = wall_depth(false);
+        // No comparable depth pixels. All placement evidence is in the cloud.
+        depth.data.fill(0);
+        for duplicate in [true, false] {
+            let mut tracker = Tracker::new();
+            for i in 0..8 {
+                tracker.set_frame_context(i, 50*i, false);
+                let x = if i == 0 && duplicate { 250. } else { 0. };
+                let pose = Transform { translation: Vec3::X * x, ..Default::default() };
+                tracker.register_with(&cloud, None, fixed(pose));
+            }
+            tracker.flush();
+            let kept = tracker.keyframes().len();
+            for i in 0..3 {
+                tracker.set_frame_context(50+i, 2500+50*i, false);
+                let status = tracker.register_with(&cloud, Some(&depth), None);
+                if duplicate || i == 0 {
+                    assert_eq!(status.state, TrackingState::Lost);
+                    assert_eq!(tracker.keyframes().len(), kept);
+                } else {
+                    assert_ne!(status.state, TrackingState::Lost);
+                    assert!(status.current_pose.translation.length() < 1.);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn continue_refuses_a_part_moved_between_two_identical_sites() {
+        let shape = scene();
+        let cloud = observe(&shape, &Transform::default(), 11);
+        let mut tracker = Tracker::new();
+        // Two identical copies observed in separate places. With the part
+        // moved, a close-up has no evidence which site it belongs to.
+        for x in [0., 250.] {
+            let pose = Transform { translation: Vec3::X * x, ..Default::default() };
+            tracker.register_with(&cloud, None, fixed(pose));
+        }
+        tracker.flush();
+        assert_eq!(tracker.keyframes().len(), 2);
+        let count = tracker.fused_points().len();
+        assert!(tracker.begin_locating());
+        for i in 0..4 {
+            let status = tracker.register_frame(&observe(&shape, &Transform::default(), 80+i));
+            assert!(status.locating && status.keyframe.is_none());
+        }
+        tracker.flush();
+        assert_eq!(count, tracker.fused_points().len());
+    }
+
+    #[test]
     fn a_locating_candidate_never_confirms_itself() {
         // 2026-12-10 review: the frame after a candidate started its fit from the candidate (and
         // the stale last pose), so with the scanner held still a wrong minimum that passes the
