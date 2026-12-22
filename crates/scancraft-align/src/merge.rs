@@ -61,6 +61,8 @@ pub struct MergeResult {
     /// Single observations without surface around them.
     pub isolated: usize,
     pub outliers: usize,
+    /// Points of rough scans left out where a detailed pass has the surface ([`merge_over_rough`]).
+    pub replaced: usize,
 }
 
 struct Acc {
@@ -194,7 +196,40 @@ pub fn merge(inputs: &[MergeInput], config: &MergeConfig) -> MergeResult {
             pt
         })
         .collect();
-    MergeResult { points, input_points, outweighed, isolated, outliers }
+    MergeResult { points, input_points, outweighed, isolated, outliers, replaced: 0 }
+}
+
+/// Pitch rough scans (a point every few mm) are merged at.
+const ROUGH_PITCH_MM: f32 = 2.0;
+/// A rough point this close to a detailed one that faces the same way shows the same surface.
+const REPLACED_WITHIN_MM: f32 = 4.0;
+
+/// Merges `detail` as [`merge`] does and fills in the surface only `rough` has. The two are not
+/// averaged: a rough scan is millimetres off, so it would pull the detail away or leave a
+/// second layer beside it, and at the detail's pitch its sparse points would count as outliers.
+pub fn merge_over_rough(detail: &[MergeInput], rough: &[MergeInput], config: &MergeConfig) -> MergeResult {
+    let mut out = merge(detail, config);
+    if rough.is_empty() {
+        return out;
+    }
+    let filled = merge(rough, &MergeConfig { pitch_mm: ROUGH_PITCH_MM.max(config.pitch_mm), ..config.clone() });
+    let index = Index::new(out.points.iter().map(|p| Vec3::from(p.position)).collect());
+    let keep: Vec<bool> = filled
+        .points
+        .par_iter()
+        .map(|p| {
+            let normal = Vec3::from(p.normal);
+            let near = index.within(Vec3::from(p.position), REPLACED_WITHIN_MM);
+            !near.into_iter().any(|i| Vec3::from(out.points[i].normal).dot(normal) > 0.0)
+        })
+        .collect();
+    out.replaced = keep.iter().filter(|k| !**k).count();
+    out.points.extend(filled.points.into_iter().zip(keep).filter_map(|(p, k)| k.then_some(p)));
+    out.input_points += filled.input_points;
+    out.outweighed += filled.outweighed;
+    out.isolated += filled.isolated;
+    out.outliers += filled.outliers;
+    out
 }
 
 #[cfg(test)]
@@ -210,6 +245,27 @@ mod tests {
 
     fn mean_error(points: &[Point3D]) -> f32 {
         points.iter().map(|p| synthetic::surface_distance(Vec3::from(p.position))).sum::<f32>() / points.len().max(1) as f32
+    }
+
+    #[test]
+    fn a_rough_scan_only_fills_in_what_the_detail_lacks() {
+        let plane = |from: f32, to: f32, pitch: f32, z: f32, up: f32| -> Vec<(Vec3, Vec3, u32)> {
+            let (n, m) = (((to - from) / pitch) as i32, (40.0 / pitch) as i32);
+            (0..n).flat_map(|i| (0..m).map(move |k| (Vec3::new(from + i as f32 * pitch, k as f32 * pitch, z), Vec3::Z * up, 2))).collect()
+        };
+        let detail = MergeInput { points: plane(0.0, 40.0, 0.6, 0.0, 1.0), weight: 1.0 };
+        // The same sheet from -100 to 100 mm, 2 mm off, and its underside 3 mm below.
+        let mut points = plane(-100.0, 100.0, 4.0, 2.0, 1.0);
+        points.extend(plane(-100.0, 100.0, 4.0, -3.0, -1.0));
+        let rough = MergeInput { points, weight: 0.5 };
+        let merged = merge_over_rough(&[detail], &[rough], &MergeConfig::default());
+        let over = |z: f32| merged.points.iter().filter(|p| (4.0..36.0).contains(&p.position[0]) && (p.position[2] - z).abs() < 0.5).count();
+        assert_eq!(over(2.0), 0, "no second layer over the detail");
+        assert!(over(0.0) > 3000, "the detail is all there");
+        assert!(over(-3.0) >= 70, "the underside stays: {}", over(-3.0));
+        let beside = merged.points.iter().filter(|p| p.position[0] < -5.0 && p.position[2] > 1.0).count();
+        assert!(beside >= 230, "the rough scan stays beside the detail: {beside}");
+        assert!(merged.replaced >= 90);
     }
 
     #[test]

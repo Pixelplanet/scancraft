@@ -26,6 +26,7 @@ pub struct ProjectTab {
     solid_offsets: Option<Vec<SolidOffsetLine>>,
     holes: Option<HolePreview>,
     solid_keep: Vec<crate::model::SolidKeepSite>,
+    detail_areas: Vec<crate::model::DetailArea>,
     history: History,
     pub project: ProjectInfo,
     align_preview: Option<AlignPreview>,
@@ -63,6 +64,7 @@ impl ProjectTab {
             solid_offsets: None,
             holes: None,
             solid_keep: Vec::new(),
+            detail_areas: Vec::new(),
             history: History::default(),
             project: ProjectInfo { name, ..ProjectInfo::default() },
             align_preview: None,
@@ -120,6 +122,7 @@ impl ScanCraftApp {
         swap(&mut self.solid_offsets, &mut tab.solid_offsets);
         swap(&mut self.holes, &mut tab.holes);
         swap(&mut self.solid_keep, &mut tab.solid_keep);
+        swap(&mut self.detail_areas, &mut tab.detail_areas);
         swap(&mut self.history, &mut tab.history);
         swap(&mut self.project, &mut tab.project);
         swap(&mut self.align_preview, &mut tab.align_preview);

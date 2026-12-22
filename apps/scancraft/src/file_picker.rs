@@ -106,7 +106,7 @@ impl FilePicker {
             let paths: Vec<PathBuf> = match purpose {
                 PickPurpose::ImportScans => dialog
                     .set_title("Import Scans")
-                    .add_filter("Scans (PLY, OBJ, STL)", &["ply", "obj", "stl"])
+                    .add_filter("Scans (PLY, OBJ, STL, SFSCAN)", &["ply", "obj", "stl", scancraft_headset::RECORDING_EXTENSION])
                     .add_filter("All files", &["*"])
                     .pick_files()
                     .unwrap_or_default(),

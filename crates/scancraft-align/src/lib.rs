@@ -17,6 +17,7 @@
 //! - [`datum::datum_frame`]: a `new <- old` frame from picked datums (3-2-1 alignment);
 //! - [`orient::auto_orient`]: a part stood square on its own faces / axis / open rim;
 //! - [`scale::scale_from_lengths`]: scale correction from hand-measured lengths;
+//! - [`detail::place_detail`]: a small detail scan onto a rough scan, at a marked area;
 //! - [`markers::align_markers`]: from marker dots rigidly attached to the object;
 //! - [`refine::refine_global`]: pairwise ICP between overlapping passes + pose-graph optimisation;
 //! - [`refine::refit_free_passes`]: each pass alone against the union of the others, to find a
@@ -37,6 +38,7 @@
 
 pub mod cloud;
 pub mod datum;
+pub mod detail;
 mod eigen;
 pub mod features;
 pub mod fit;
@@ -60,11 +62,12 @@ use glam::{Quat, Vec3};
 use scancraft_core::Transform;
 
 pub use datum::{datum_frame, AxisDatum, DatumError, DatumFrame, Datums, PlaneDatum, WorldAxis, WorldPlane};
+pub use detail::{place_detail, DetailArea, DetailPlacement};
 pub use fit::{Fit, FitConfig, Primitive, Surface};
 pub use global::{align_global, align_ordinary, align_robust, align_walls, Ambiguity, Candidate, Consistency, GlobalConfig, RobustAlignment, RobustConfig, WallSearch};
 pub use graph::{align_all, ComposedEdge, CycleCheck, EdgeState, GraphConfig, GraphEdge, GraphResult, PathAmbiguity, Rejection};
 pub use markers::{align_markers, Marker, MarkerAlignment, MarkerPlacement};
-pub use merge::{merge, MergeConfig, MergeInput, MergeResult};
+pub use merge::{merge, merge_over_rough, MergeConfig, MergeInput, MergeResult};
 pub use horn::{fit_pairs, PairFit, PairSpread};
 pub use orient::{auto_orient, rim_report, AutoOrient, FaceDirection, OrientConfig, Rim, RimReport, UpSource};
 pub use outline::{outline_match, OutlineConfig, OutlineMatch, OutlineVerdict};

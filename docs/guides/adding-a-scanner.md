@@ -55,6 +55,7 @@ ScanCraft can already use scans produced by the vendor software. **Import Scan**
 | PLY | binary or ASCII; `x y z` and optional `nx ny nz`; vertex colours optional |
 | OBJ | vertices and faces; point clouds as vertex-only files |
 | STL | triangles; normals are derived from the faces |
+| SFSCAN | recording of the Steam Frame scanner app (headset poses, depth and colour frames); fused into a surface on import (`crates/scancraft-headset`) |
 
 What the app does with an imported file (`apps/scancraft/src/imports.rs`, `scancraft_io::import_scan`):
 
@@ -70,6 +71,13 @@ What the app does with an imported file (`apps/scancraft/src/imports.rs`, `scanc
 5. Makes the file one *pass*. Several exported files become several passes you can align: Align
    All for a moving scanner, Align Pass for a turntable scan, or Point Pairs / datums for
    scans without overlap.
+
+Recordings of the headset app and its exported surfaces (a PLY whose header says
+`comment steamframe-scanner`) become **rough passes**: millimetres off, a point every few mm. On
+the Align stage, **Detail Areas** paints the places on them that need a detail scan (areas painted in the headset
+come along) and
+**Align Here** places a detail pass at its mark. Merge uses a rough pass only where no other pass
+has the surface. Measurements and limits: `docs/reports/2026-12-22-headset-import.md`.
 
 How to find the export that works best:
 

@@ -309,6 +309,10 @@ pub struct PassMeta {
     /// and keeps detecting (when continued, rebuilt or replayed) as it did, so its recorded poses
     /// are reproduced. `SCANCRAFT_MARKER_LINE_PIECES=keep` makes a new pass start without them.
     pub marker_line_pieces: bool,
+    /// A rough scan of the whole thing (from a headset), millimetres off with a point every few
+    /// mm: detail passes are placed on it (`Tool::DetailAreas`), and Merge takes it only where
+    /// no other pass has the surface. Saved as the optional pass field `rough_scan`.
+    pub rough: bool,
 }
 
 impl PassMeta {
@@ -348,6 +352,7 @@ impl PassMeta {
             marker_map: None,
             dense_marker_fusion: scancraft_pipeline::marker_depth_defaults(&scan_config, None).1.is_some(),
             marker_line_pieces: scancraft_pipeline::marker_line_pieces_default(&scan_config),
+            rough: false,
             scan_config,
         }
     }
@@ -1054,6 +1059,11 @@ pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path
                 } else {
                     other.remove(MARKER_LINE_PIECES_FIELD);
                 }
+                if p.meta.rough {
+                    other.insert(ROUGH_SCAN_FIELD.to_string(), serde_json::Value::Bool(true));
+                } else {
+                    other.remove(ROUGH_SCAN_FIELD);
+                }
                 match p.meta.track_basis.and_then(track_basis_name) {
                     Some(name) => {
                         other.insert(TRACK_BASIS_FIELD.to_string(), serde_json::Value::String(name.into()));
@@ -1204,6 +1214,7 @@ pub fn load(path: &Path) -> Result<StoredProject, String> {
                 track_basis: record.other.get(TRACK_BASIS_FIELD).and_then(|v| v.as_str()).and_then(track_basis_from_name),
                 dense_marker_fusion: record.other.get(DENSE_MARKER_FUSION_FIELD).and_then(|v| v.as_bool()).unwrap_or(false),
                 marker_line_pieces: record.other.get(MARKER_LINE_PIECES_FIELD).and_then(|v| v.as_bool()).unwrap_or(false),
+                rough: record.other.get(ROUGH_SCAN_FIELD).and_then(|v| v.as_bool()).unwrap_or(false),
                 object_set: record.other.get(OBJECT_SET_FIELD).and_then(|v| v.as_bool()).unwrap_or(false)
                     && match edit.as_deref() {
                         Some(e) => record.other.get(OBJECT_SET_SURFACE_FIELD).and_then(|v| v.as_str()) == Some(surface_fingerprint(e).as_str()),
@@ -1302,6 +1313,9 @@ pub const DENSE_MARKER_FUSION_FIELD: &str = "dense_marker_fusion";
 /// ([`PassMeta::marker_line_pieces`]): `true`. Optional; passes from before the rules have none and
 /// are rebuilt, continued and replayed without them.
 pub const MARKER_LINE_PIECES_FIELD: &str = "marker_line_pieces";
+
+/// The pass field of a rough scan ([`PassMeta::rough`]): `true`. Optional.
+pub const ROUGH_SCAN_FIELD: &str = "rough_scan";
 
 /// The pass field that holds what the live mask's tracker model was made on
 /// ([`PassMeta::track_basis`]): `"scene"` or `"object"`. Optional; older files have none.

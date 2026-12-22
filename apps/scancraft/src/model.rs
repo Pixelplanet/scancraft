@@ -77,6 +77,8 @@ pub enum Tool {
     Datums,
     /// Give an imported pass its true size from lengths picked and typed on it.
     Scale(u32),
+    /// Mark the places of a rough scan that need a detail scan, and place the detail scans there.
+    DetailAreas,
     SaveProject,
 }
 
@@ -106,6 +108,7 @@ impl Tool {
             Tool::Export(_) => "Export",
             Tool::Datums => "Orient by Datums",
             Tool::Scale(_) => "Scale from Lengths",
+            Tool::DetailAreas => "Detail Areas",
         }
     }
 
@@ -128,6 +131,7 @@ impl Tool {
             Tool::PointPairs(_) => "point",
             Tool::Datums => "measure",
             Tool::Scale(_) => "scale",
+            Tool::DetailAreas => "patch",
             Tool::SaveProject => "save",
         }
     }
@@ -135,7 +139,7 @@ impl Tool {
     pub fn stage(self) -> Stage {
         match self {
             Tool::ConnectIp | Tool::SaveProject => Stage::Connect,
-            Tool::PointPairs(_) | Tool::Datums | Tool::Scale(_) => Stage::Align,
+            Tool::PointPairs(_) | Tool::Datums | Tool::Scale(_) | Tool::DetailAreas => Stage::Align,
             Tool::PlaneCut | Tool::Outliers | Tool::Strays | Tool::Downsample | Tool::Crop | Tool::IsolateObject | Tool::AiSegment => Stage::Clean,
             Tool::Reconstruct | Tool::Smooth | Tool::Decimate | Tool::FillHoles | Tool::MakeSolid => Stage::Mesh,
             Tool::Export(_) => Stage::Export,
@@ -560,7 +564,74 @@ impl SolidKeepSite {
     }
 }
 
-/// What Make Solid's kept-open picker clicks on: the placed passes' points (project frame) with
+/// One dab of the brush that marks a [`DetailArea`] (project frame).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DetailSpot {
+    pub centre: glam::Vec3,
+    /// Unit normal out of the surface.
+    pub normal: glam::Vec3,
+    pub radius_mm: f32,
+}
+
+/// A part of a rough scan the user marked for a detail scan with a real scanner: what its spots
+/// cover together, so it can have any shape (one spot is a circle). Saved with the project; the
+/// headset app writes the same list next to its scans (`imports::areas_beside`).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct DetailArea {
+    pub name: String,
+    pub spots: Vec<DetailSpot>,
+    /// A detail pass was placed here (or the user ticked it off).
+    pub done: bool,
+}
+
+/// Spots kept of one area when it is read from a file.
+const MAX_SPOTS: usize = 5000;
+
+impl DetailArea {
+    pub fn covers(&self, p: glam::Vec3) -> bool {
+        self.spots.iter().any(|s| s.centre.distance(p) <= s.radius_mm)
+    }
+
+    /// The ball round all its spots: (centre, radius).
+    pub fn bounds(&self) -> (glam::Vec3, f32) {
+        let low = self.spots.iter().map(|s| s.centre - s.radius_mm).reduce(glam::Vec3::min).unwrap_or_default();
+        let high = self.spots.iter().map(|s| s.centre + s.radius_mm).reduce(glam::Vec3::max).unwrap_or_default();
+        let centre = (low + high) / 2.0;
+        (centre, self.spots.iter().map(|s| s.centre.distance(centre) + s.radius_mm).fold(0.0, f32::max))
+    }
+
+    pub fn moved(&self, t: &scancraft_core::Transform) -> Self {
+        let spots = self.spots.iter().map(|s| DetailSpot { centre: t.transform_point3(s.centre), normal: (t.rotation * s.normal).normalize_or_zero(), ..*s }).collect();
+        DetailArea { spots, ..self.clone() }
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        let spots: Vec<_> = self.spots.iter().map(|s| serde_json::json!({ "centre": s.centre.to_array(), "normal": s.normal.to_array(), "radius_mm": s.radius_mm })).collect();
+        serde_json::json!({ "name": self.name, "done": self.done, "spots": spots })
+    }
+
+    /// The areas of a file's `areas` list; spots that make no sense are left out, and so are
+    /// areas without any.
+    pub fn list_from_json(list: Option<&serde_json::Value>) -> Vec<DetailArea> {
+        let spot = |v: &serde_json::Value| {
+            let v3 = |k: &str| {
+                let a: Vec<f32> = v.get(k)?.as_array()?.iter().filter_map(|n| n.as_f64()).map(|n| n as f32).collect();
+                <[f32; 3]>::try_from(a).ok().map(glam::Vec3::from_array).filter(|v| v.is_finite())
+            };
+            let normal = v3("normal")?.normalize_or_zero();
+            let radius_mm = v.get("radius_mm")?.as_f64()? as f32;
+            (normal != glam::Vec3::ZERO && radius_mm.is_finite() && radius_mm > 0.0).then_some(DetailSpot { centre: v3("centre")?, normal, radius_mm })
+        };
+        let area = |v: &serde_json::Value| {
+            let spots: Vec<DetailSpot> = v.get("spots")?.as_array()?.iter().filter_map(spot).take(MAX_SPOTS).collect();
+            let name = v.get("name").and_then(|n| n.as_str()).unwrap_or_default().chars().take(60).collect();
+            (!spots.is_empty()).then_some(DetailArea { name, spots, done: v.get("done").and_then(|d| d.as_bool()).unwrap_or(false) })
+        };
+        list.and_then(|v| v.as_array()).map(|a| a.iter().filter_map(area).collect()).unwrap_or_default()
+    }
+}
+
+/// What Make Solid's kept-open picker and Detail Areas click on: the placed passes' points (project frame) with
 /// their normals.
 pub struct SolidPicking {
     pub points: std::sync::Arc<Vec<(glam::Vec3, glam::Vec3)>>,
@@ -912,6 +983,7 @@ pub struct Snapshot {
     /// The places Make Solid keeps open: they are in the project frame, so a step that moves
     /// that frame (or scales the points under them) must put the old ones back on undo.
     pub solid_keep: Vec<SolidKeepSite>,
+    pub detail_areas: Vec<DetailArea>,
     /// The action that leads from this state to the next one, and when it was done.
     pub label: String,
     pub at: std::time::SystemTime,
@@ -929,6 +1001,7 @@ impl Default for Snapshot {
             mesh: None,
             passes: Vec::new(),
             solid_keep: Vec::new(),
+            detail_areas: Vec::new(),
             label: String::new(),
             at: std::time::SystemTime::UNIX_EPOCH,
             camera: None,

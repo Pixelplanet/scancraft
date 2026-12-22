@@ -1,0 +1,15 @@
+[package]
+name = "scancraft-headset"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+scancraft-core.workspace = true
+glam.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+scancraft-io.workspace = true

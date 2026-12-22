@@ -1,7 +1,8 @@
 //! Bringing passes in from outside the project: a scan file (PLY, OBJ, STL) becomes a fixed pass,
 //! and the passes of another ScanCraft project are appended with fresh ids. Both arrive
 //! unaligned, so Align All can connect them to the rest. A scan from a Revo Scan project folder
-//! brings Revo's marker list (`marker_framework.mkf`) along as the pass's marker map.
+//! brings Revo's marker list (`marker_framework.mkf`) along as the pass's marker map. A recording
+//! made with a VR headset and a depth camera (`.sfscan`) is fused into a surface first.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -9,6 +10,7 @@ use std::sync::Arc;
 use scancraft_core::{Point3D, PointCloud, Transform};
 
 use crate::isolation::{self, MaskCache};
+use crate::model::DetailArea;
 use crate::project::{self, AlignState, LoadedPass, PassMarker, PassMeta, PassOrigin};
 
 /// A scan whose largest extent is below this many units is taken to be in metres (ScanCraft works
@@ -30,6 +32,10 @@ pub struct ImportedScan {
     pub markers: Vec<PassMarker>,
     /// The marker file it came with, if any: its name, and the error when it could not be read.
     pub marker_file: Option<(String, Option<String>)>,
+    /// What was fused, for a headset recording ("120 frames fused at 4 mm").
+    pub recording: Option<String>,
+    /// The areas painted in the headset that need a detail scan (pass frame).
+    pub areas: Vec<DetailArea>,
 }
 
 /// Largest edge of the cloud's bounding box (0 for an empty cloud).
@@ -62,9 +68,13 @@ pub fn scaled(cloud: &PointCloud, factor: f32) -> PointCloud {
 /// Reads a scan file as a fixed pass. Normals come from the file, else its faces, else they are
 /// estimated (`scancraft_io::import_scan`). Units are assumed to be mm. A `marker_framework.mkf`
 /// in the same folder (Revo Scan writes one per project, in the frame of its `raw_preview.ply`)
-/// becomes the pass's marker map; one that cannot be read is reported, not an error.
+/// becomes the pass's marker map; one that cannot be read is reported, not an error. Scans made
+/// with a headset, recordings and exported surfaces, become rough passes ([`PassMeta::rough`]).
 pub fn read_scan(path: &Path) -> Result<ImportedScan, String> {
     let file = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "scan".into());
+    if scancraft_headset::is_recording(path) {
+        return read_recording(path, file);
+    }
     let scan = scancraft_io::import_scan(path).map_err(|e| format!("Could not import {file}: {e}"))?;
     let points: Vec<Point3D> = scan.to_point_cloud().points.into_iter().filter(|p| p.position.iter().all(|v| v.is_finite())).collect();
     if points.is_empty() {
@@ -76,7 +86,62 @@ pub fn read_scan(path: &Path) -> Result<ImportedScan, String> {
     // The object is worked out now, as it would be for a captured pass when first needed.
     isolation::mask_for(&mask, &project::fixed_cloud(&surface).points);
     let (markers, marker_file) = markers_beside(path);
-    Ok(ImportedScan { name: pass_name_for(path), meta: PassMeta::imported(file), surface: Arc::new(surface), mask, likely_metres, normals: scan.normal_source, markers, marker_file })
+    let (meta, areas) = if scancraft_headset::is_headset_ply(path) { (rough_meta(file), areas_beside(path)?) } else { (PassMeta::imported(file), Vec::new()) };
+    Ok(ImportedScan { name: pass_name_for(path), meta, surface: Arc::new(surface), mask, likely_metres, normals: scan.normal_source, markers, marker_file, recording: None, areas })
+}
+
+/// Merge weight of a rough scan: below every scanner's ([`project::default_weight`]).
+const ROUGH_WEIGHT: f32 = 0.5;
+
+fn rough_meta(file: String) -> PassMeta {
+    PassMeta { rough: true, weight: ROUGH_WEIGHT, ..PassMeta::imported(file) }
+}
+
+/// The areas the headset app wrote next to its scan `path`, in the frame of the exported surface:
+/// `<name>.areas.json` with `{"format": "steamframe-areas", "version": 1, "areas": [...]}`
+/// (`DetailArea::list_from_json`; mm, Z up). None without such a file. One that cannot be read
+/// stops the import, because the marks would otherwise be lost without a word.
+fn areas_beside(path: &Path) -> Result<Vec<DetailArea>, String> {
+    let file = path.with_extension("areas.json");
+    if !file.is_file() {
+        return Ok(Vec::new());
+    }
+    let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let fail = |e: String| format!("Could not import the detail areas in {name}: {e}. Move that file away to import the scan without them.");
+    let json: serde_json::Value = std::fs::read(&file).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())).map_err(fail)?;
+    if json["format"] != "steamframe-areas" || json["version"] != 1 {
+        return Err(fail("it is no version 1 areas file".into()));
+    }
+    Ok(DetailArea::list_from_json(json.get("areas")))
+}
+
+/// Fuses a headset recording into a surface.
+fn read_recording(path: &Path, file: String) -> Result<ImportedScan, String> {
+    let fused = scancraft_headset::fuse_recording(path, &scancraft_headset::FuseConfig::default()).map_err(|e| format!("Could not import {file}: {e}"))?;
+    if fused.surface.is_empty() {
+        return Err(format!("{file} holds no surface that was seen often enough"));
+    }
+    let mut note = format!("{} frames fused at {:.0} mm", fused.frames, fused.voxel_mm);
+    if fused.skipped > 0 {
+        note.push_str(&format!(", {} without a position left out", fused.skipped));
+    }
+    if fused.cut_off {
+        note.push_str(", the recording is larger than one import holds, so its far parts are missing");
+    }
+    let mask = isolation::new_cache();
+    isolation::mask_for(&mask, &project::fixed_cloud(&fused.surface).points);
+    Ok(ImportedScan {
+        name: pass_name_for(path),
+        meta: rough_meta(file),
+        surface: Arc::new(fused.surface),
+        mask,
+        likely_metres: false,
+        normals: scancraft_io::NormalSource::File,
+        markers: Vec::new(),
+        marker_file: None,
+        recording: Some(note),
+        areas: areas_beside(path)?,
+    })
 }
 
 /// The markers of the marker file next to the scan file `path` (see [`read_scan`]). The import

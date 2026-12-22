@@ -83,7 +83,7 @@ pub fn app_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         // Passes from outside the project.
         x += 22.0;
         let import = Rect::from_center_size(pos2(x, r.center().y), vec2(32.0, 32.0));
-        if kit::app_bar_button(ui, import, "import", app.import_blocked().unwrap_or("Import Scan… (PLY, OBJ, STL as a new pass)"), app.import_blocked().is_none()).clicked() {
+        if kit::app_bar_button(ui, import, "import", app.import_blocked().unwrap_or("Import Scan… (PLY, OBJ, STL or a headset recording as a new pass)"), app.import_blocked().is_none()).clicked() {
             app.pick(&ui.ctx().clone(), PickPurpose::ImportScans);
         }
         x += 32.0;
@@ -778,7 +778,7 @@ fn ribbon_groups_plain(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
             RibbonGroup {
                 label: "Add Passes",
                 buttons: vec![
-                    rb("import_scan", "import", "Import Scan", app.import_blocked(), false, "Add PLY, OBJ or STL scans (yours or from other scan software) as new passes to align with the others"),
+                    rb("import_scan", "import", "Import Scan", app.import_blocked(), false, "Add PLY, OBJ or STL scans (yours or from other scan software) or headset recordings (SFSCAN) as new passes to align with the others"),
                     rb("add_project", "folder", "Add Project", app.import_blocked(), false, "Append the passes of other ScanCraft projects or bundles, unaligned (or right-click another open tab; a project folder: right-click the app bar's Add Project)"),
                 ],
             },
@@ -837,6 +837,17 @@ fn ribbon_groups_plain(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
                         rb("refine", "update", "Refine All", app.refine_blocked(), false, "Fine-tune all aligned passes together so errors do not add up"),
                         rb("merge", "combine", "Merge", app.merge_blocked(), false, "Fuse the included aligned passes into one model; the passes stay unchanged"),
                     ],
+                },
+                RibbonGroup {
+                    label: "Detail",
+                    buttons: vec![rb(
+                        "detail_areas",
+                        "patch",
+                        "Detail Areas",
+                        app.tool_blocked(Tool::DetailAreas).filter(|_| !pressed(Tool::DetailAreas)),
+                        pressed(Tool::DetailAreas),
+                        "Mark small areas of a rough scan that need a detail scan, and place the detail scans there",
+                    )],
                 },
                 RibbonGroup {
                     label: "Orient",
@@ -1023,6 +1034,13 @@ pub fn ribbon(app: &mut ScanCraftApp, ui: &mut egui::Ui, rect: Rect) {
                 app.close_tool();
             } else {
                 app.open_tool(Tool::Datums);
+            }
+        }
+        "detail_areas" => {
+            if app.tool == Some(Tool::DetailAreas) {
+                app.close_tool();
+            } else {
+                app.open_tool(Tool::DetailAreas);
             }
         }
         "scale" => {
