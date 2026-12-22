@@ -227,7 +227,7 @@ pub fn drop_worst_pair(source: &[Vec3], target: &[Vec3], m: &RigidMatch) -> Opti
 }
 
 /// Mutual nearest neighbours within `tol` after transforming the source.
-fn associate(source: &[Vec3], target: &[Vec3], tf: &Transform, tol: f32) -> Vec<(usize, usize)> {
+pub(crate) fn associate(source: &[Vec3], target: &[Vec3], tf: &Transform, tol: f32) -> Vec<(usize, usize)> {
     let moved: Vec<Vec3> = source.iter().map(|p| tf.transform_point3(*p)).collect();
     let nearest = |p: Vec3, set: &[Vec3]| -> Option<(usize, f32)> {
         set.iter().enumerate().map(|(i, q)| (i, p.distance(*q))).min_by(|a, b| a.1.total_cmp(&b.1))

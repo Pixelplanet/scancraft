@@ -319,7 +319,7 @@ impl SceneSplit {
     /// marker's zone, [`Zone::Static`] for the scene's (matched to the scene map, or below the
     /// turntable top).
     ///
-    /// `suspect` flags the markers the line-piece rules distrust (review 2026-12-22, M2): they
+    /// `suspect` flags the markers the line-piece rules distrust: they
     /// may be *recognised* as scene markers (taken out of the object's frame), but the scene fit
     /// runs on trusted markers only, and a suspect marker never refines a scene position,
     /// creates a scene entry, is followed or votes.
@@ -342,34 +342,54 @@ impl SceneSplit {
         let mut is_scene = vec![false; markers.len()];
         self.measured = false;
         let scene: Vec<Vec3> = self.scene_positions();
-        // The scene fit runs on trusted markers only (review 2026-12-22, M2).
-        let src: Vec<usize> = (0..markers.len()).filter(|&s| !suspect[s]).collect();
-        let src_pos: Vec<Vec3> = src.iter().map(|&s| markers[s]).collect();
+        // The scene fit runs on the trusted markers.
+        let all: Vec<usize> = (0..markers.len()).collect();
+        let trusted: Vec<usize> = all.iter().copied().filter(|&s| !suspect[s]).collect();
+        let near = |src: &[usize]| {
+            let at: Vec<Vec3> = src.iter().map(|&s| markers[s]).collect();
+            let m = register_near_min(&at, &scene, matching, &predicted, 4, matching.guess_gate_mm)?;
+            Some((m.transform, m.pairs.iter().map(|&(s, t)| (src[s], t)).collect::<Vec<_>>(), m.rms_mm))
+        };
+        let anywhere = || {
+            let at: Vec<Vec3> = trusted.iter().map(|&s| markers[s]).collect();
+            let m = register_global(&at, &scene, matching).filter(|m| m.inliers() >= 4)?;
+            Some((m.transform, m.pairs.iter().map(|&(s, t)| (trusted[s], t)).collect::<Vec<_>>(), m.rms_mm))
+        };
         let fit = (scene.len() >= 3)
             // Four at least: three far table markers with a millimetre of depth noise tilted the
             // fit by 2.5 degrees, 20 mm at the sensor (simulator, 470 mm away).
-            .then(|| register_near_min(&src_pos, &scene, matching, &predicted, 4, matching.guess_gate_mm))
+            .then(|| near(&trusted))
             .flatten()
             // A held scanner that moved on while too few scene markers were in view is beyond the
             // near search's gate when they come back: located again in the whole scene map (a few
             // tens of markers). Without this the scene pose froze for good in a held run at the
             // real turntable speed (simulator held-13, Global Marker step 2: 3.5 % of the fused
             // points table).
-            .or_else(|| (self.moved && scene.len() >= 4).then(|| register_global(&src_pos, &scene, matching)).flatten().filter(|m| m.inliers() >= 4))
+            .or_else(|| (self.moved && scene.len() >= 4).then(anywhere).flatten())
             // Far table markers triangulate less precisely than near ones: a looser fit limit
             // than the object's, the inliers are within `inlier_mm` anyway.
-            .filter(|m| m.rms_mm <= 1.0);
+            .filter(|m| m.2 <= 1.0)
+            // Table stickers crossed by laser lines: the scene map holds only markers that trusted
+            // sightings made, so suspect dots may match them, beside at least two trusted ones.
+            .or_else(|| {
+                (scene.len() >= 4 && trusted.len() < all.len())
+                    .then(|| near(&all))
+                    .flatten()
+                    .filter(|m| m.2 <= 1.0 && m.1.iter().filter(|p| !suspect[p.0]).count() >= 2)
+            });
         match fit {
-            Some(m) => {
+            Some((transform, pairs, _)) => {
                 self.previous = Some(self.pose);
-                self.pose = m.transform;
+                self.pose = transform;
                 self.measured = true;
-                for &(s, t) in &m.pairs {
-                    let s = src[s];
+                for (s, t) in pairs {
                     is_scene[s] = true;
+                    if suspect[s] {
+                        continue;
+                    }
                     let sm = &mut self.scene[t];
                     let n = sm.observations.min(50) as f32;
-                    sm.position = (sm.position * n + m.transform.transform_point3(markers[s])) / (n + 1.0);
+                    sm.position = (sm.position * n + transform.transform_point3(markers[s])) / (n + 1.0);
                     sm.observations += 1;
                 }
                 // Suspect markers are recognised against the scene map at the fitted pose; they
@@ -397,8 +417,7 @@ impl SceneSplit {
         }
         // "Scanner moved": the table's markers away from where they were at the start, in the
         // sensor frame, in several frames in a row (judged at the markers, not at the sensor: a
-        // small tilt of the fit is a large shift there). Trusted scene markers only: a suspect
-        // marker must not vote on the scanner's motion (review 2026-12-22, M2).
+        // small tilt of the fit is a large shift there). Suspect dots do not vote.
         if self.measured {
             self.measured_once = true;
             let scene_trusted: Vec<usize> = (0..markers.len()).filter(|&s| is_scene[s] && !suspect[s]).collect();
@@ -423,8 +442,7 @@ impl SceneSplit {
         let world_region = self.region.zip(self.world_from_table).map(|(r, w)| r.transformed(&w));
         let world: Option<Vec<Vec3>> = object_guess.map(|g| markers.iter().map(|p| g.transform_point3(*p)).collect());
         if let (Some(r), Some(world), false) = (world_region, world.as_ref(), self.region_checked) {
-            // Trusted markers only: a suspect marker must not vote on the region either
-            // (review 2026-12-22, M2).
+            // Trusted markers only: a suspect marker must not vote on the region either.
             let on_top = world
                 .iter()
                 .enumerate()
@@ -487,7 +505,7 @@ impl SceneSplit {
         // Not while the scene pose is stale (a moved scanner, fewer than four scene markers this
         // frame): their table positions would be wrong, and a held scanner then filled the scene
         // map with copies of the same stickers (40 scene markers for 13 stickers, simulator).
-        // Suspect markers are never followed into the scene map (review 2026-12-22, M2).
+        // Suspect markers are never followed into the scene map.
         let fresh_pose = self.table_frame_valid();
         for (_, p) in markers.iter().enumerate().filter(|(s, _)| fresh_pose && !is_scene[*s] && zones[*s] == Zone::Static && !suspect[*s]) {
             let t = self.pose.transform_point3(*p);
@@ -568,7 +586,7 @@ impl SceneSplit {
     /// motion says, and the world positions of markers it found static (the caller drops object
     /// map markers there: they were mapped by mistake).
     ///
-    /// `suspect` flags the markers the line-piece rules distrust (review 2026-12-22, M2): a
+    /// `suspect` flags the markers the line-piece rules distrust: a
     /// suspect marker may match a scene marker (labelled static, taken out of the object's
     /// frame), but it is never followed, never labelled by motion and never added to the scene
     /// map.

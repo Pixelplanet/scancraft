@@ -27,9 +27,8 @@ pub struct RefineReport {
     /// Observations left out as outliers (a sticker partly hidden or seen at a grazing angle
     /// measures its centre millimetres off).
     pub outliers: usize,
-    /// Suspect observations (flagged by the line-piece rules) left out of the refinement
-    /// entirely (review 2026-12-22, M3).
-    pub suspect_ignored: usize,
+    /// Suspect observations (distrusted by the line-piece rules), left out.
+    pub suspect: usize,
 }
 
 /// Least outlier limit, mm: an observation farther than this and than
@@ -48,23 +47,18 @@ pub const OUTLIER_MEDIANS: f32 = 4.0;
 /// frame does not drift. Markers seen fewer than `min_observations` times (counting kept
 /// observations) are removed.
 ///
-/// Observations flagged suspect (the line-piece rules distrust them) are removed from the frames
-/// first and take no part in positions, counts, pose fits or outlier statistics (review
-/// 2026-12-22, M3: back-filled suspect sightings moved and pruned Global Marker entries).
+/// Suspect observations (distrusted by the line-piece rules) take no part in positions, counts and
+/// residuals. A frame that has some is posed again only from at least four others, else it keeps
+/// the pose it was registered at.
 pub fn refine_map(map: &mut MarkerMap, frames: &mut [FrameObservation], min_observations: u32, max_iterations: usize) -> RefineReport {
-    let mut suspect_ignored = 0usize;
-    for f in frames.iter_mut() {
-        let before = f.markers.len();
-        f.markers.retain(|(_, _, suspect)| !suspect);
-        suspect_ignored += before - f.markers.len();
-    }
     let before = map.len();
     map.prune(min_observations);
     let index: HashMap<u32, usize> = map.markers.iter().enumerate().map(|(i, m)| (m.id, i)).collect();
     let original: Vec<Vec3> = map.positions();
     let mut positions = original.clone();
     // Kept flag per observation, in frame order.
-    let mut kept: Vec<Vec<bool>> = frames.iter().map(|f| vec![true; f.markers.len()]).collect();
+    let mut kept: Vec<Vec<bool>> = frames.iter().map(|f| f.markers.iter().map(|m| !m.2).collect()).collect();
+    let suspect = frames.iter().flat_map(|f| &f.markers).filter(|m| m.2).count();
     let residual = |positions: &[Vec3], frames: &[FrameObservation], kept: &[Vec<bool>]| -> f32 {
         let (mut sq, mut n) = (0.0f64, 0usize);
         for (f, k) in frames.iter().zip(kept) {
@@ -87,7 +81,7 @@ pub fn refine_map(map: &mut MarkerMap, frames: &mut [FrameObservation], min_obse
             // only if they are inliers (otherwise its pose is not trusted at all).
             let mut all: Vec<f32> = Vec::new();
             for f in frames.iter() {
-                for (id, p, _) in &f.markers {
+                for (id, p, _) in f.markers.iter().filter(|m| !m.2) {
                     if let Some(&i) = index.get(id) {
                         all.push(f.pose.transform_point3(*p).distance(positions[i]));
                     }
@@ -98,8 +92,8 @@ pub fn refine_map(map: &mut MarkerMap, frames: &mut [FrameObservation], min_obse
                 let median = *all.select_nth_unstable_by(mid, f32::total_cmp).1;
                 let limit = OUTLIER_MIN_MM.max(OUTLIER_MEDIANS * median);
                 for (f, k) in frames.iter().zip(kept.iter_mut()) {
-                    for ((id, p, _), keep) in f.markers.iter().zip(k.iter_mut()) {
-                        *keep = index.get(id).is_some_and(|&i| f.pose.transform_point3(*p).distance(positions[i]) <= limit);
+                    for ((id, p, suspect), keep) in f.markers.iter().zip(k.iter_mut()) {
+                        *keep = !suspect && index.get(id).is_some_and(|&i| f.pose.transform_point3(*p).distance(positions[i]) <= limit);
                     }
                 }
             }
@@ -108,6 +102,9 @@ pub fn refine_map(map: &mut MarkerMap, frames: &mut [FrameObservation], min_obse
         for (f, k) in frames.iter_mut().zip(&kept) {
             let (src, tgt): (Vec<Vec3>, Vec<Vec3>) =
                 f.markers.iter().zip(k).filter(|(_, keep)| **keep).filter_map(|((id, p, _), _)| index.get(id).map(|&i| (*p, positions[i]))).unzip();
+            if src.len() < 4 && f.markers.iter().any(|m| m.2) {
+                continue;
+            }
             // Keep the old pose unless the fit really is better: with few, nearly collinear
             // points the SVD-based Kabsch can return a poor rotation.
             if let Some((q, t)) = kabsch_align(&src, &tgt) {
@@ -151,7 +148,7 @@ pub fn refine_map(map: &mut MarkerMap, frames: &mut [FrameObservation], min_obse
             }
         }
     }
-    let outliers = kept.iter().flatten().filter(|k| !**k).count();
+    let outliers = kept.iter().flatten().filter(|k| !**k).count() - suspect;
     // Re-anchor to the original frame (over the markers that stay).
     let stays: Vec<usize> = (0..positions.len()).filter(|&i| counts[i] >= min_observations).collect();
     let (src, tgt): (Vec<Vec3>, Vec<Vec3>) = stays.iter().map(|&i| (positions[i], original[i])).unzip();
@@ -167,7 +164,7 @@ pub fn refine_map(map: &mut MarkerMap, frames: &mut [FrameObservation], min_obse
         m.observations = *n;
     }
     map.prune(min_observations);
-    RefineReport { rms_before_mm: rms_before, rms_after_mm: residual(&positions, frames, &kept), iterations, pruned: before - map.len(), outliers, suspect_ignored }
+    RefineReport { rms_before_mm: rms_before, rms_after_mm: residual(&positions, frames, &kept), iterations, pruned: before - map.len(), outliers, suspect }
 }
 
 /// Convenience wrapper for the two phases.
@@ -335,7 +332,7 @@ mod tests {
             (err, report)
         };
         let (err, report) = run(true);
-        assert_eq!(report.suspect_ignored, 30, "the suspect observations are left out: {report:?}");
+        assert_eq!(report.suspect, 30, "the suspect observations are left out: {report:?}");
         assert!(err.is_some_and(|e| e < 0.05), "the marker stays put: {err:?} mm off");
         let (err, _) = run(false);
         assert!(err.is_some_and(|e| e > 1.0), "control: unflagged, the same observations move the marker: {err:?} mm off");
