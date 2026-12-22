@@ -800,6 +800,7 @@ pub struct ScanCraftApp {
     pub distance_mm: Option<f32>,
     near_hold: bool,
     pub(crate) distance_histogram: Option<crate::distance_histogram::DistanceHistogram>,
+    pub(crate) axis_snapshot: bool,
     pub(crate) turntable_state: Option<scancraft_pipeline::TurntableState>,
     pub tracking: Option<TrackingStatus>,
     pub fps: FpsMeter,
@@ -1235,6 +1236,7 @@ impl ScanCraftApp {
             distance_mm: None,
             near_hold: false,
             distance_histogram: None,
+            axis_snapshot: false,
             turntable_state: None,
             tracking: None,
             fps: FpsMeter::default(),
@@ -2932,6 +2934,7 @@ impl ScanCraftApp {
                     self.capture = Capture::Running;
                     self.distance_histogram = None;
                     self.turntable_state = None;
+                    self.axis_snapshot = false;
                     // The mode that really started (a continued pass's own, not the card's).
                     self.capture_mode = Some((scan_config.light, scan_config.tracking));
                     self.step_choice = None;
@@ -3361,6 +3364,7 @@ impl ScanCraftApp {
             self.distance_mm = u.distance_mm;
             self.near_hold = u.near_hold;
             self.turntable_state = u.turntable_state;
+            self.axis_snapshot = u.axis_snapshot;
             self.distance_histogram = crate::distance_histogram::DistanceHistogram::new(
                 &u.distance_samples_mm, u.distance_window_mm.unwrap_or((self.settings.min_mm, self.settings.max_mm)),
             );
@@ -3394,19 +3398,12 @@ impl ScanCraftApp {
                     self.accept_auto_turntable(id);
                 }
             }
-            if let Some(notice) = u.axis_closure {
-                // The tracker closed the turntable loop: the keyframes stored so far were
-                // exported at their capture poses and must receive the same correction as the
-                // geometry (review finding M7). Keyframes in this update are already corrected.
+            if !u.axis_closure.is_empty() {
                 if let Some(pass) = self.active_pass.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)) {
-                    scancraft_color::repose_keyframes_after_closure(
-                        &mut pass.rgb_keyframes,
-                        &notice.axis,
-                        &notice.reference,
-                        notice.angle_now_rad,
-                        notice.correction_rad,
-                        notice.first_angle_hint_rad,
-                    );
+                    for (view, (sensor, camera)) in pass.rgb_keyframes.iter_mut().rev().zip(u.axis_closure.into_iter().rev()) {
+                        view.sensor_pose = sensor;
+                        view.camera_pose = camera;
+                    }
                 }
             }
             if !u.rgb_keyframes.is_empty() {
@@ -3449,10 +3446,12 @@ impl ScanCraftApp {
             }
             // Whatever the tracker fused belongs in the pass, even if it arrives just after a
             // pause; the worker stops registering while paused.
-            if !matches!(self.capture, Capture::Running | Capture::Paused) || u.new_points.is_empty() {
+            if !matches!(self.capture, Capture::Running | Capture::Paused) || (u.new_points.is_empty() && !u.replace_points) {
                 continue;
             }
-            let total: usize = self.passes.iter().map(|p| p.layer.len()).sum();
+            let total: usize = self.passes.iter()
+                .filter(|p| !u.replace_points || Some(p.id) != self.active_pass)
+                .map(|p| p.layer.len()).sum();
             if total + u.new_points.len() > self.settings.point_budget {
                 if !self.budget_reached {
                     self.budget_reached = true;
@@ -3460,7 +3459,11 @@ impl ScanCraftApp {
                 }
                 continue;
             }
+            let replace = u.replace_points.then(|| self.generation());
             if let Some(pass) = self.active_pass.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)) {
+                if let Some(g) = replace {
+                    pass.layer = CloudLayer::new(PointCloud::from_points(Vec::new()), g);
+                }
                 pass.frames += 1;
                 pass.layer.append(project::place(u.new_points, &pass.meta.transform));
             }
@@ -19241,7 +19244,9 @@ mod tests {
             new_points: points,
             keyframes: Vec::new(),
             rgb_keyframes: Vec::new(),
-            axis_closure: None,
+            axis_closure: Vec::new(),
+            replace_points: false,
+            axis_snapshot: false,
             ai_mask_overlay: None,
             ai_status: None,
             color_frame_index: None,
@@ -19270,6 +19275,23 @@ mod tests {
     fn feed(app: &mut ScanCraftApp, tx: &mpsc::Sender<ScanUpdate>, points: Vec<Point3D>) {
         tx.try_send(scan_update(points)).unwrap();
         app.poll_updates(&egui::Context::default());
+    }
+
+    #[test]
+    fn axis_rebuild_replaces_the_pass_and_reports_a_stopped_fit() {
+        let mut app = app();
+        let tx = start_view_capture(&mut app, 1);
+        let ctx = egui::Context::default();
+        tx.try_send(scan_update(vec![Point3D::new([1., 0., 0.])])).unwrap();
+        app.poll_updates(&ctx);
+        let mut u = scan_update(vec![Point3D::new([2., 0., 0.]), Point3D::new([3., 0., 0.])]);
+        u.replace_points = true;
+        u.axis_snapshot = true;
+        tx.try_send(u).unwrap();
+        app.poll_updates(&ctx);
+        let pass = app.passes.iter().find(|p| p.id == 1).unwrap();
+        assert_eq!(pass.layer.len(), 2);
+        assert_eq!(crate::ui_shell::status_tracking_text_for_test(&app), crate::model::AXIS_SNAPSHOT);
     }
 
     /// Review finding M7 (app side): a loop-closure notice re-poses the RGB keyframes the pass
@@ -19301,7 +19323,7 @@ mod tests {
             sharpness: 0.0,
             depth_frame_index: 0,
         };
-        let send = |app: &mut ScanCraftApp, kfs: Vec<scancraft_color::RgbKeyframe>, notice: Option<scancraft_pipeline::AxisClosureNotice>| {
+        let send = |app: &mut ScanCraftApp, kfs: Vec<scancraft_color::RgbKeyframe>, notice: Vec<(Transform, Transform)>| {
             let mut u = scan_update(Vec::new());
             u.rgb_keyframes = kfs;
             u.axis_closure = notice;
@@ -19309,22 +19331,19 @@ mod tests {
             app.poll_updates(&egui::Context::default());
         };
         // Two keyframes stored at their capture poses (30 and 200 deg about the platter axis).
-        send(&mut app, vec![keyframe(30.0), keyframe(200.0)], None);
+        send(&mut app, vec![keyframe(15.0), keyframe(30.0), keyframe(200.0)], Vec::new());
         // The closure: correction 2 deg over angle_now 370 deg, cropping started at 25 deg.
         // A third keyframe arrives in the same update, already corrected by the pipeline.
         send(
             &mut app,
             vec![keyframe(350.0)],
-            Some(scancraft_pipeline::AxisClosureNotice {
-                axis,
-                reference: Transform::default(),
-                angle_now_rad: 370.0f32.to_radians(),
-                correction_rad: 2.0f32.to_radians(),
-                first_angle_hint_rad: 25.0f32.to_radians(),
-            }),
+            [30.0, 200.0].map(|a| {
+                let v = keyframe(a - 2.0 * a / 370.0);
+                (v.sensor_pose, v.camera_pose)
+            }).to_vec(),
         );
         let pass = app.passes.iter().find(|p| p.id == 1).unwrap();
-        assert_eq!(pass.rgb_keyframes.len(), 3);
+        assert_eq!(pass.rgb_keyframes.len(), 4);
         let wrap = |deg: f32| {
             let mut d = deg;
             while d > 180.0 {
@@ -19336,7 +19355,7 @@ mod tests {
             d
         };
         let angle = |kf: &scancraft_color::RgbKeyframe| wrap(axis.signed_angle(&kf.sensor_pose, &Transform::default()).to_degrees());
-        let want = [30.0 - 2.0 * 30.0 / 370.0, 200.0 - 2.0 * 200.0 / 370.0, 350.0];
+        let want = [15.0, 30.0 - 2.0 * 30.0 / 370.0, 200.0 - 2.0 * 200.0 / 370.0, 350.0];
         for (kf, w) in pass.rgb_keyframes.iter().zip(want.iter()) {
             assert!((angle(kf) - wrap(*w)).abs() < 1e-3, "keyframe at {:.4} deg, expected {:.4}", angle(kf), wrap(*w));
         }

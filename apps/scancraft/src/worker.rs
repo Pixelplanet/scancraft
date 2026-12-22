@@ -697,7 +697,8 @@ pub async fn scan_worker_in(
     let mut carried_points: Vec<scancraft_core::Point3D> = Vec::new();
     let mut carried_keyframes: Vec<KeyframeInfo> = Vec::new();
     let mut carried_rgb_keyframes: Vec<scancraft_color::RgbKeyframe> = Vec::new();
-    let mut carried_axis_closure: Option<scancraft_pipeline::AxisClosureNotice> = None;
+    let mut carried_axis_closure = Vec::new();
+    let mut replace_points = false;
     let (mut incoming, mut processed, mut marker) = (RateWindow::default(), RateWindow::default(), RateWindow::default());
     let mut region_logged = false;
     let mut previous_turntable_state = None;
@@ -1025,7 +1026,8 @@ pub async fn scan_worker_in(
                 carried_points.clear();
                 carried_keyframes.clear();
                 carried_rgb_keyframes.clear();
-                carried_axis_closure = None;
+                carried_axis_closure.clear();
+                replace_points = false;
                 history = PoseHistory::new();
                 depth_history.clear();
                 model_basis = Some(TrackBasis::Object);
@@ -1055,9 +1057,14 @@ pub async fn scan_worker_in(
             let proc_ms = t0.elapsed().as_secs_f32() * 1000.0;
             let _after = scancraft_core::prof::span("worker.after_process");
             history.observe(frame.frame_index, status.as_ref());
+            let (replace, points) = tracker.take_live_batch();
+            if replace {
+                carried_points.clear();
+                replace_points = true;
+            }
+            new_points = points;
+            pipeline.colorize(&mut new_points);
             if let Some(status) = status {
-                new_points = tracker.take_new_points();
-                pipeline.colorize(&mut new_points);
                 keyframe = status.keyframe.and_then(|id| tracker.keyframes().iter().find(|k| k.id == id)).map(KeyframeInfo::of);
                 tracking = Some(status);
             }
@@ -1088,10 +1095,13 @@ pub async fn scan_worker_in(
             }
             overlay = pipeline.overlay();
             carried_rgb_keyframes.extend(pipeline.take_new_rgb_keyframes());
-            // A loop closure re-posed the pipeline's own RGB keyframes; the copies the
-            // interface already holds must be re-posed too (review finding M7).
-            if let Some(notice) = pipeline.take_axis_closure() {
-                carried_axis_closure = Some(notice);
+            if pipeline.take_axis_closure().is_some() {
+                // A full channel may have delayed several closures. Copy the
+                // latest absolute poses, including the still unsent suffix.
+                let views = pipeline.rgb_keyframes();
+                let sent = views.len() - carried_rgb_keyframes.len();
+                carried_rgb_keyframes.clone_from_slice(&views[sent..]);
+                carried_axis_closure = views[..sent].iter().map(|v| (v.sensor_pose, v.camera_pose)).collect();
             }
         } else {
             if paused.load(Ordering::Relaxed) {
@@ -1159,7 +1169,9 @@ pub async fn scan_worker_in(
             new_points: std::mem::take(&mut carried_points),
             keyframes: std::mem::take(&mut carried_keyframes),
             rgb_keyframes: std::mem::take(&mut carried_rgb_keyframes),
-            axis_closure: carried_axis_closure.take(),
+            axis_closure: std::mem::take(&mut carried_axis_closure),
+            replace_points: std::mem::take(&mut replace_points),
+            axis_snapshot: pipeline.axis_snapshot(),
             ai_mask_overlay,
             ai_status,
             color_frame_index,
@@ -1173,6 +1185,7 @@ pub async fn scan_worker_in(
                 carried_switch = update.auto_turntable;
                 carried_basis = update.track_basis;
                 carried_points = update.new_points;
+                replace_points = update.replace_points;
                 carried_keyframes = update.keyframes;
                 carried_rgb_keyframes = update.rgb_keyframes;
                 carried_axis_closure = update.axis_closure;
@@ -1188,6 +1201,7 @@ pub async fn scan_worker_in(
         // (The app takes the pass's points and keyframes from the tracker at the end; the capture
         // record counts them here.)
         flush_late_fusion(&mut pipeline, &mut t, capture.as_ref());
+        pipeline.finish_axis(&mut t);
         if let Some((c, seg)) = capture.as_ref() {
             t.flush();
             if let Ok(mut log) = c.lock() {
@@ -1555,7 +1569,9 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
             new_points: Vec::new(),
             keyframes: Vec::new(),
             rgb_keyframes: Vec::new(),
-            axis_closure: None,
+            axis_closure: Vec::new(),
+            replace_points: false,
+            axis_snapshot: false,
             ai_mask_overlay,
             ai_status,
             color_frame_index,

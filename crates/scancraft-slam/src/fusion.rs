@@ -75,7 +75,7 @@ const CHUNK: usize = 16_384;
 
 pub(crate) struct Fusion {
     model: Arc<Mutex<SurfaceModel>>,
-    tx: Option<Sender<FuseJob>>,
+    tx: Option<Sender<Command>>,
     /// Jobs submitted but not merged yet, with a condition variable to wait for zero.
     pending: Arc<(Mutex<usize>, Condvar)>,
     /// Output surfels after the last merged job (readable without the lock).
@@ -83,7 +83,7 @@ pub(crate) struct Fusion {
     /// Surface that became visible in merged jobs and was not handed out yet. Filled by the
     /// thread after each job, so taking it never waits for a merge (the model lock is busy
     /// right after each submit, which is exactly when the tracking thread asks).
-    outbox: Arc<Mutex<Vec<Point3D>>>,
+    outbox: Arc<Mutex<(bool, Vec<Point3D>)>>,
     frame_counts: Arc<Mutex<Vec<(u64, usize)>>>,
     /// Model revision (withdrawals) after the last merged job, and the one the last
     /// `take_update` consumer has seen.
@@ -92,15 +92,21 @@ pub(crate) struct Fusion {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+enum Command {
+    Append(FuseJob),
+    // Ordered with normal jobs so new frames can never outrun a rebuild.
+    Replace(Vec<FuseJob>),
+}
+
 impl Fusion {
     pub fn new(model: SurfaceModel) -> Self {
         let model = Arc::new(Mutex::new(model));
         let pending = Arc::new((Mutex::new(0usize), Condvar::new()));
         let visible = Arc::new(AtomicUsize::new(0));
-        let outbox = Arc::new(Mutex::new(Vec::new()));
+        let outbox = Arc::new(Mutex::new((false, Vec::new())));
         let frame_counts = Arc::new(Mutex::new(Vec::new()));
         let revision = Arc::new(AtomicU64::new(model.lock().unwrap().revision()));
-        let (tx, rx) = channel::<FuseJob>();
+        let (tx, rx) = channel::<Command>();
         let thread = {
             let (model, pending, visible) = (model.clone(), pending.clone(), visible.clone());
             let (outbox, revision) = (outbox.clone(), revision.clone());
@@ -110,6 +116,21 @@ impl Fusion {
                 .spawn(move || {
                     while let Ok(job) = rx.recv() {
                         let _s = scancraft_core::prof::span("fusion.job");
+                        match job {
+                        Command::Replace(jobs) => {
+                            let mut m = model.lock().unwrap();
+                            m.clear();
+                            for job in jobs {
+                                fuse_into(&mut m, &job);
+                            }
+                            m.refresh();
+                            m.mark_all_reported();
+                            visible.store(m.len(), Ordering::Relaxed);
+                            revision.store(m.revision(), Ordering::Relaxed);
+                            let points = m.points();
+                            *outbox.lock().unwrap() = (true, points);
+                        }
+                        Command::Append(job) => {
                         let mut bounds = (job.pose.translation, job.pose.translation);
                         for chunk in job.points.chunks(CHUNK) {
                             insert_points(&mut model.lock().unwrap(), &job.pose, chunk, &mut bounds);
@@ -123,7 +144,9 @@ impl Fusion {
                             if let Some(frame) = job.frame {
                                 frame_counts.lock().unwrap().push((frame, new.len()));
                             }
-                            outbox.lock().unwrap().extend(new);
+                            outbox.lock().unwrap().1.extend(new);
+                        }
+                        }
                         }
                         let (count, cv) = &*pending;
                         let mut n = count.lock().unwrap();
@@ -138,6 +161,14 @@ impl Fusion {
     }
 
     pub fn submit(&self, job: FuseJob) {
+        self.enqueue(Command::Append(job));
+    }
+
+    pub fn replace(&self, jobs: Vec<FuseJob>) {
+        self.enqueue(Command::Replace(jobs));
+    }
+
+    fn enqueue(&self, job: Command) {
         *self.pending.0.lock().unwrap() += 1;
         if let Some(tx) = &self.tx {
             if tx.send(job).is_err() {
@@ -163,6 +194,10 @@ impl Fusion {
 
     /// Surface merged since the previous call (never waits for a merge in progress).
     pub fn take_new(&self) -> Vec<Point3D> {
+        self.take_batch().1
+    }
+
+    pub fn take_batch(&self) -> (bool, Vec<Point3D>) {
         std::mem::take(&mut *self.outbox.lock().unwrap())
     }
 
@@ -179,7 +214,7 @@ impl Fusion {
     /// pending any more.
     pub fn mark_seen(&self, model: &mut SurfaceModel) {
         model.mark_all_reported();
-        self.outbox.lock().unwrap().clear();
+        *self.outbox.lock().unwrap() = (false, Vec::new());
         self.revision.store(model.revision(), Ordering::Relaxed);
         self.seen_revision.store(model.revision(), Ordering::Relaxed);
     }

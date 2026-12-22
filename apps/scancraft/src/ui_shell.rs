@@ -498,6 +498,7 @@ fn busy_with_note(app: &ScanCraftApp) -> bool {
 /// The status bar's tracking item: its dot colour and text.
 fn tracking_status_line(app: &ScanCraftApp, t: &Tokens) -> (egui::Color32, String) {
     match (&app.tracking, app.capture) {
+        (_, Capture::Running | Capture::Paused) if app.axis_snapshot => (t.warning, crate::model::AXIS_SNAPSHOT.to_string()),
         _ if app.weak_signal() => (t.warning, "Weak projector signal".to_string()),
         // As in the viewport: a real near hold outranks what tracking shows (its frames count as lost).
         _ if app.hybrid_too_near() => (t.warning, "Too close · Move back".to_string()),

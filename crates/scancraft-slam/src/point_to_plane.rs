@@ -55,6 +55,40 @@ pub struct AlignResult {
     pub inlier_ratio: f32,
 }
 
+/// Point-to-plane registration with one unknown, the rotation around the
+/// platter line. A prediction only seeds the solve. Flat surfaces with no
+/// angular leverage cannot confirm it. Score the final pose with the same
+/// correspondences as an unconstrained fit.
+pub(crate) fn align_turn(source: &[(Vec3, Vec3)], target: &PlaneTarget, model: &super::TurnAxisModel, gates: &[f32]) -> Option<AlignResult> {
+    let axis = model.axis;
+    let mut pose = model.predicted;
+    if target.is_empty() { return None; }
+    for gate in [4.0_f32, 2.0] {
+        for _ in 0..5 {
+            let (mut h, mut b, mut n) = (0.0, 0.0, 0usize);
+            for &(p, normal) in source {
+                let w = pose.transform_point3(p);
+                let (d, i) = target.nearest(w);
+                let normal_t = target.normals[i];
+                if d > gate * gate || (pose.rotation * normal).dot(normal_t) < 0.5 {
+                    continue;
+                }
+                let residual = normal_t.dot(w - Vec3::from_array(target.points[i]));
+                let jac = normal_t.dot(axis.dir.cross(w - axis.point));
+                let weight = 0.5 / residual.abs().max(0.5);
+                h += weight * jac * jac;
+                b -= weight * jac * residual;
+                n += 1;
+            }
+            if n < 12 || h < n as f32 * 4.0 { return None; }
+            let step = (b / h).clamp(-0.04, 0.04);
+            pose = super::compose(&axis.rotation_about(step), &pose);
+            if step.abs() < 0.00005 { break; }
+        }
+    }
+    Some(align(source, target, pose, gates, 0))
+}
+
 /// Aligns oriented `source` points (sensor frame) to `target` (world frame), starting at `guess`.
 /// `gates_mm` is the coarse-to-fine schedule of correspondence distances; each stage runs
 /// `iterations` Gauss-Newton steps or until the update is negligible.

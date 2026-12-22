@@ -952,6 +952,21 @@ impl PassPipeline {
         self.depth.selects_volume()
     }
 
+    pub fn axis_snapshot(&self) -> bool {
+        self.axis_mode.as_ref().is_some_and(|m| m.snapshot)
+    }
+
+    /// Finalize a partial turn using one measured view, never an unverified
+    /// sequence. A Continue leaves its already established pass intact.
+    pub fn finish_axis(&mut self, tracker: &mut Tracker) {
+        let Some(mode) = self.axis_mode.as_mut().filter(|m| m.defers_fusion() && !m.snapshot) else { return };
+        let Some(start) = mode.start else { return };
+        tracker.end_axis_collection(start, true);
+        tracker.set_turn_axis_model(None);
+        mode.snapshot = true;
+        log::warn!("turntable axis not established; multi-view fusion withheld");
+    }
+
     /// Ends the pass: lets the depth source write what it keeps between passes (laser lines: the
     /// marker-verified pairings, [`scancraft_laser::LaserLineDepth::finish`]). Called when the
     /// frames stop, live; a replay uses `Given` / `Online` planes, which never write.
@@ -1029,14 +1044,11 @@ impl PassPipeline {
             // one-angle model on the tracker.
             tracker.set_turn_axis_model(None);
         }
-        // Bounded patience (review finding H2): with no split of any kind the safe start would
-        // fuse nothing forever and say nothing. Give up on the mode, fuse what it stored like
-        // the base would, and continue the pass without it.
-        if axis_active && self.axis_mode.as_ref().is_some_and(|m| m.should_abandon()) {
-            log::warn!("turntable axis: no separable support after {} frames; continuing the pass without the axis mode", crate::turntable_axis::ABANDON_FRAMES);
-            self.axis_mode = None;
-            tracker.set_turn_axis_model(None);
-            tracker.rebuild();
+        if axis_active && self.axis_mode.as_ref().is_some_and(|mode| mode.timed_out(frame.timestamp_ms)) {
+            self.finish_axis(tracker);
+        }
+        if self.axis_snapshot() {
+            return None;
         }
         // The turntable filter crops with the predicted pose (object frame); while the tracker
         // locates in an existing model that pose is not in the model's frame yet.
@@ -1097,6 +1109,23 @@ impl PassPipeline {
         // pass would otherwise fuse its first full view before the safe start engages. (A pass
         // that turns out supported keeps the base behaviour: its state is `Cropped` here.)
         let axis_active = self.axis_mode.is_some() && !pose_led && self.turntable_state() == Some(TurntableState::NoSupport);
+        if let Some(mode) = &mut self.axis_mode {
+            if axis_active {
+                mode.begin(frame.timestamp_ms, tracker.keyframes().len());
+            } else if let Some(start) = mode.start.take() {
+                // A late support fix supersedes the pending axis fit. Never
+                // apply the new volume to a previous session.
+                tracker.set_turn_axis_model(None);
+                if mode.defers_fusion() {
+                    if let Some((region, _)) = self.depth.turntable_object_volume() {
+                        tracker.resolve_axis_frames(start, None, &|p| region.contains(p));
+                    } else {
+                        tracker.end_axis_collection(start, false);
+                    }
+                }
+                self.axis_mode = None;
+            }
+        }
         let mut full_cloud = self.depth.registration_view(&mut geometry);
         // Axis mode: crop the frame to the volume about the fitted axis (a generous provisional
         // cylinder until the volume is derived), and — before the volume exists — keep the
@@ -1123,10 +1152,12 @@ impl PassPipeline {
                     if full_cloud.is_none() {
                         mode.split_near_layer(&mut geometry);
                     }
+                    mode.sample_rim(&geometry.cloud);
                     axis_store = Some(full);
                     // While deferred, the store replaces the full cloud: nothing is fused.
                     full_cloud = None;
                 }
+                mode.expand(&geometry.cloud, &tracker.predicted_pose());
                 if let Some(volume) = mode.crop_volume() {
                     let pose = tracker.predicted_pose();
                     turntable_axis::crop_to_axis_volume(&mut geometry, &volume, &pose);
@@ -1153,6 +1184,12 @@ impl PassPipeline {
             let result = p.estimate_prepared(frame, &geometry, &tracker.current_pose, pose_prepared);
             self.color_estimate_ms = start.map(|t| t.elapsed().as_secs_f32() * 1000.0);
             result
+        });
+        let hint = hint.map(|mut h| {
+            if tracker.turn_axis_model().is_some() && self.pose.as_ref().is_some_and(|p| p.is_colour()) {
+                h.kind = HintKind::Prior;
+            }
+            h
         });
         if fuse && !withheld && self.resolve_motion(tracker, frame.timestamp_ms) {
             return None;
@@ -1285,7 +1322,8 @@ impl PassPipeline {
                 p.observe(frame, &status);
             }
         }
-        if let Some(c) = self.color.as_mut().filter(|_| fuse && matches!(status.state, TrackingState::Tracking | TrackingState::Slow)) {
+        let pending_axis = axis_active && self.axis_mode.as_ref().is_some_and(|mode| mode.defers_fusion());
+        if let Some(c) = self.color.as_mut().filter(|_| fuse && !pending_axis && matches!(status.state, TrackingState::Tracking | TrackingState::Slow)) {
             // The colour camera is calibrated against the dot pair's frame, the pose is the `ir`
             // frame's (`SensorFrame::dots_to_ir`).
             let pose = frame.dots_to_ir.map_or(status.current_pose, |t| compose(&status.current_pose, &t));
@@ -1295,18 +1333,26 @@ impl PassPipeline {
         // enough turn, derive the capture volume and rebuild the model from them with the crop
         // (scenery placed before the axis was known must not remain); close the loop after each
         // full revolution.
-        if axis_active {
+        if axis_active && fuse {
             if status.axis_refused {
                 // A frame the one-angle model refused: enough in a row drops a wrong fit and
                 // restarts collection (only before anything was fused; see AxisMode).
-                self.axis_mode.as_mut().unwrap().observe_axis_refusal();
+                let mode = self.axis_mode.as_mut().unwrap();
+                if mode.observe_axis_refusal() {
+                    tracker.end_axis_collection(mode.start.unwrap(), false);
+                    mode.start = Some(tracker.keyframes().len());
+                    tracker.set_turn_axis_model(None);
+                    if let Some(p) = self.pose.as_mut() { p.restart(); }
+                }
             }
             if matches!(status.state, TrackingState::Tracking | TrackingState::Slow) {
                 self.axis_mode.as_mut().unwrap().observe(frame.timestamp_ms, status.current_pose);
             }
-            let derived = self.axis_mode.as_mut().unwrap().try_derive_volume(tracker.keyframes());
+            let mode = self.axis_mode.as_mut().unwrap();
+            let start = mode.start.unwrap().min(tracker.keyframes().len());
+            let derived = mode.try_derive_volume(&tracker.keyframes()[start..]);
             if let Some(volume) = derived {
-                tracker.rebuild_cropped(&move |w: Vec3| volume.contains(w));
+                tracker.resolve_axis_frames(start, mode.model_for(frame.timestamp_ms), &move |w: Vec3| volume.contains(w));
                 log::info!(
                     "turntable axis: volume derived (radius {:.0} mm, bottom {:.0} mm, top {:.0} mm); model rebuilt from {} keyframes with the crop",
                     volume.radius_mm,
@@ -1323,16 +1369,18 @@ impl PassPipeline {
                 let placed = matches!(status.state, TrackingState::Tracking | TrackingState::Slow);
                 if placed && self.axis_mode.as_mut().unwrap().closure_due() {
                     let mode = self.axis_mode.as_ref().unwrap();
-                    let (axis, reference, volume) = (mode.fit().unwrap().axis, mode.reference(), mode.volume().unwrap());
+                    let (axis, reference, anchor) = (mode.fit().unwrap().axis, mode.reference(), mode.anchor);
                     let crop_start_angle = mode.crop_start_angle();
-                    if let Some(closure) = tracker.turntable_loop_closure(&axis, &reference, &sample, Some(&move |w: Vec3| volume.contains(w))) {
+                    if let Some(closure) = tracker.close_turn(&axis, &reference, &sample, start, anchor) {
                         self.axis_mode.as_mut().unwrap().applied_closure(closure.correction_rad);
+                        status.current_pose = tracker.current_pose;
+                        if let Some(p) = self.pose.as_mut() { p.restart(); }
                         // Review finding M7: the stored RGB keyframes were recorded at their
                         // capture poses and must receive the same per-angle correction as the
                         // geometry, or the texture stays at the pre-closure poses. The caller
                         // gets a notice to re-pose the copies it already took.
                         if let Some(c) = self.color.as_mut() {
-                            c.apply_axis_closure(&axis, &reference, closure.angle_now_rad, closure.correction_rad, crop_start_angle);
+                            c.close_segment(&axis, &reference, closure.angle_now_rad, closure.correction_rad, crop_start_angle, anchor);
                         }
                         self.axis_closure_notice = Some(AxisClosureNotice {
                             axis,

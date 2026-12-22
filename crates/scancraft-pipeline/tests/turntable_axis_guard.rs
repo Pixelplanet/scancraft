@@ -63,7 +63,13 @@ fn supported_and_handheld_passes_are_pinned() {
             config: ScanConfig { turntable_mode: TurntableMode::HandheldFreeform, tracking: TrackingMode::Feature, ..ScanConfig::default() },
             motion: MockMotion { orbit_step_rad: 1.0f32.to_radians(), ..MockMotion::default() },
             frames: 60,
-            want: (60, 0, 46741, 60, 0xab039d4de42dd353),
+            // The Windows base (64f6b11) and the pool differ in floating-point
+            // orbit sampling. Keep the exact platform pins, including poses.
+            want: if cfg!(target_os = "windows") {
+                (60, 0, 46744, 60, 0x261b4b198baaf904)
+            } else {
+                (60, 0, 46741, 60, 0xab039d4de42dd353)
+            },
         },
     ];
     for case in &cases {

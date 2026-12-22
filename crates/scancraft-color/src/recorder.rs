@@ -72,7 +72,12 @@ impl ColorRecorder {
     /// The tracker has already rotated its own keyframes by the same amounts
     /// ([`Tracker::turntable_loop_closure`](scancraft_slam::Tracker::turntable_loop_closure)).
     pub fn apply_axis_closure(&mut self, axis: &TurnAxis, reference: &Transform, angle_now: f32, correction: f32, first_angle_hint: f32) {
-        repose_keyframes_after_closure(&mut self.keyframes, axis, reference, angle_now, correction, first_angle_hint);
+        self.close_segment(axis, reference, angle_now, correction, first_angle_hint, 0.0);
+    }
+
+    /// Leave the already closed prefix in place.
+    pub fn close_segment(&mut self, axis: &TurnAxis, reference: &Transform, angle_now: f32, correction: f32, first_angle_hint: f32, anchor: f32) {
+        repose_segment(&mut self.keyframes, axis, reference, angle_now, correction, first_angle_hint, anchor);
         // The live view is the latest accepted frame, at (within a frame of) `angle_now`: it
         // takes the full correction.
         if let Some((_, pose)) = &mut self.last_view {
@@ -112,6 +117,10 @@ pub fn repose_keyframes_after_closure(
     correction: f32,
     first_angle_hint: f32,
 ) {
+    repose_segment(keyframes, axis, reference, angle_now, correction, first_angle_hint, 0.0);
+}
+
+fn repose_segment(keyframes: &mut [RgbKeyframe], axis: &TurnAxis, reference: &Transform, angle_now: f32, correction: f32, first_angle_hint: f32, anchor: f32) {
     let mut prev = first_angle_hint;
     for kf in keyframes.iter_mut() {
         let mut a = axis.signed_angle(&kf.sensor_pose, reference);
@@ -122,7 +131,7 @@ pub fn repose_keyframes_after_closure(
             a += std::f32::consts::TAU;
         }
         prev = a;
-        let f = (a / angle_now).clamp(0.0, 1.0);
+        let f = ((a - anchor) / (angle_now - anchor)).clamp(0.0, 1.0);
         if f <= 0.0 {
             continue;
         }
@@ -188,6 +197,18 @@ mod tests {
 
     fn on_axis_angle_deg(axis: &TurnAxis, pose: &Transform) -> f32 {
         axis.signed_angle(pose, &Transform::default()).to_degrees()
+    }
+
+    #[test]
+    fn second_closure_leaves_the_closed_prefix_alone() {
+        let axis = z_axis();
+        let mut views = [300., 370., 460., 540., 650., 730.].map(|a| keyframe_at(&axis, a));
+        let before = views[0].sensor_pose;
+        repose_segment(&mut views, &axis, &Transform::default(), 730f32.to_radians(), 4f32.to_radians(),
+            290f32.to_radians(), 370f32.to_radians());
+        assert_eq!(views[0].sensor_pose, before);
+        assert!((on_axis_angle_deg(&axis, &views[2].sensor_pose) - 99.).abs() < 0.001);
+        assert!((on_axis_angle_deg(&axis, &views[5].sensor_pose) - 6.).abs() < 0.001);
     }
 
     /// Review finding M7: the closure's linear-in-angle distribution, applied to stored RGB

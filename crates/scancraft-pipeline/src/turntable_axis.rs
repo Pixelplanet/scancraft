@@ -24,10 +24,9 @@ use crate::FrameGeometry;
 /// along the fitted direction (a stationary platter's pose jitter cancels out and never
 /// reaches this, where a sum of unsigned pair angles would accumulate it into a bogus fit).
 pub const MIN_TURN_DEG: f32 = 30.0;
-/// Frames in `Collecting` with no split at all (neither a depth gap nor separable motion)
-/// before the mode gives up and the pass continues without it, with a log line instead of
-/// silence.
-pub(crate) const ABANDON_FRAMES: usize = 90;
+/// Device time, independent of delivery rate. A slow pass with coherent
+/// motion gets time to reach the 60 degree volume baseline.
+const COLLECTION_MS: u64 = 45_000;
 
 /// Least consecutive pose pairs in the fit.
 pub const MIN_PAIRS: usize = 6;
@@ -225,7 +224,31 @@ fn fit_axis(pairs: &[ScrewPair]) -> Option<(Vec3, Vec3, f32, f32)> {
 /// motion. A poor fit is refused and collection continues.
 pub struct AxisEstimator {
     poses: Vec<(u64, Transform)>,
+    samples: Vec<Vec3>,
     fit: Option<AxisFit>,
+}
+
+fn plane_slope(points: &[Vec3]) -> Option<glam::Vec2> {
+    if points.len() < 60 { return None; }
+    let mean = points.iter().copied().sum::<Vec3>() / points.len() as f32;
+    let mut lhs = glam::Mat2::ZERO;
+    let mut rhs = glam::Vec2::ZERO;
+    for p in points {
+        let d = *p-mean;
+        let xy = d.truncate();
+        lhs += glam::Mat2::from_cols(xy*d.x, xy*d.y);
+        rhs += xy*d.z;
+    }
+    // Require two independent in-plane directions, even with many
+    // repeated observations of a single sticker or straight edge.
+    let trace = lhs.x_axis.x + lhs.y_axis.y;
+    if lhs.determinant() <= 40.0 * points.len() as f32 * trace { return None; }
+    let slope = lhs.inverse()*rhs;
+    let sum = points.iter().map(|p| {
+        let d = *p-mean;
+        (d.z - slope.dot(d.truncate())).powi(2)
+    }).sum::<f32>();
+    (sum < 0.64*points.len() as f32 && slope.length() < 0.08).then_some(slope)
 }
 
 impl Default for AxisEstimator {
@@ -236,7 +259,7 @@ impl Default for AxisEstimator {
 
 impl AxisEstimator {
     pub fn new() -> Self {
-        Self { poses: Vec::new(), fit: None }
+        Self { poses: Vec::new(), fit: None, samples: Vec::new() }
     }
 
     pub fn fit(&self) -> Option<AxisFit> {
@@ -262,8 +285,108 @@ impl AxisEstimator {
             // Keep the window bounded; the reference pose stays the first one kept.
             self.poses.remove(0);
         }
-        self.fit = self.try_fit();
+        self.fit = self.rim_fit().or_else(|| self.try_fit()).or_else(|| self.wide_fit());
         self.fit
+    }
+
+    /// A sparse circular rim is sometimes visible below the object even
+    /// without enough planar surface for support detection. Fit a circle
+    /// to a narrow height band. Require a wide arc and agreement with
+    /// measured rotation, never assume a particular platter diameter.
+    fn rim_fit(&self) -> Option<AxisFit> {
+        let n = self.poses.len();
+        if self.samples.len() < 4000 || n < 20 || n % 4 != 0 { return None; }
+        let base = self.poses[0].1;
+        let last = self.poses[n-1].1;
+        let delta = compose(&last, &base.inverse());
+        let q = if delta.rotation.w < 0.0 { -delta.rotation } else { delta.rotation };
+        let (dir, turn) = q.to_axis_angle();
+        if !(18.0..=60.0).contains(&turn.to_degrees()) { return None; }
+        let mid = compose(&self.poses[n/2].1, &base.inverse());
+        if (mid.rotation * q.inverse()).angle_between(Quat::IDENTITY) > turn*0.85 ||
+            mid.rotation.angle_between(Quat::IDENTITY) > turn*0.85 { return None; }
+        let sensor_dir = base.rotation.inverse() * dir;
+        let up = if sensor_dir.y > 0.0 { -sensor_dir } else { sensor_dir };
+        let u = up.any_orthonormal_vector();
+        let v = up.cross(u);
+        let mut pts: Vec<_> = self.samples.iter().map(|p| Vec3::new(p.dot(u),p.dot(v),p.dot(up))).collect();
+        pts.sort_unstable_by(|a,b| a.z.total_cmp(&b.z));
+        let mut best = None;
+        let mut score = 0.0;
+        let mut h = pts[pts.len()/500].z;
+        let end = pts[pts.len()/12].z;
+        while h < end {
+            h += 1.0;
+            let band = &pts[pts.partition_point(|p| p.z < h-3.0)..pts.partition_point(|p| p.z < h+3.0)];
+            if band.len() < 80 { continue; }
+            let mean = band.iter().copied().sum::<Vec3>() / band.len() as f32;
+            let mut lhs = glam::Mat2::ZERO;
+            let mut rhs = glam::Vec2::ZERO;
+            let mut slope = glam::Vec2::ZERO;
+            for p in band {
+                let d = (*p-mean).truncate();
+                lhs += glam::Mat2::from_cols(d*d.x,d*d.y);
+                rhs += d*d.length_squared()*0.5;
+                slope += d*(p.z-mean.z);
+            }
+            if lhs.determinant() < 1.0 { continue; }
+            let offset = lhs.inverse()*rhs;
+            let c = mean.truncate()+offset;
+            let radius = band.iter().map(|p| p.truncate().distance(c)).sum::<f32>() / band.len() as f32;
+            if !(25.0..=220.0).contains(&radius) || offset.length() > 0.9*radius { continue; }
+            let rms = (band.iter().map(|p| (p.truncate().distance(c)-radius).powi(2)).sum::<f32>() / band.len() as f32).sqrt();
+            if rms > 0.85 { continue; }
+            let pivot = base.transform_point3(u*c.x + v*c.y + up*h);
+            if delta.transform_point3(pivot).distance(pivot) > 8.0 { continue; }
+            let s = lhs.inverse()*slope;
+            if s.length() > 0.08 { continue; }
+            // The rim may have height as well as width. When a broad
+            // stationary plane is visible below it, use its normal instead
+            // of allowing a short arc to set the tilt on its own.
+            let below = &pts[..pts.partition_point(|p| p.z < h-12.0)];
+            let s = plane_slope(below).filter(|b| b.distance(s) < 0.06).unwrap_or(s);
+            let normal = (up-u*s.x-v*s.y).normalize() * up.dot(sensor_dir).signum();
+            let dir = base.rotation * normal;
+            let axis = TurnAxis { point: pivot - dir * pivot.dot(dir), dir };
+            let quality = band.len() as f32 / (0.25 + rms);
+            if quality > score {
+                score = quality;
+                best = Some(AxisFit { axis, residual_mm: rms, spread_deg: s.length().atan().to_degrees(), turn_deg: turn.to_degrees(), pairs: n/2 });
+            }
+        }
+        if let Some(fit) = best { log::info!("rim fit {fit:?}"); }
+        best
+    }
+
+    // A flat face can slide a little in a short registration. Look for
+    // consistent long chords over a steady turn before giving up. The
+    // overlapping chords do not add to the signed turn evidence.
+    fn wide_fit(&self) -> Option<AxisFit> {
+        let n = self.poses.len();
+        if n < 48 { return None; }
+        let mut pairs = Vec::new();
+        let mut rates = Vec::new();
+        for j in 0..12 {
+            let (ta, a) = self.poses[j * n / 72];
+            let (tb, b) = self.poses[n-1 - (11-j)*n/72];
+            let delta = compose(&b, &a.inverse());
+            let q = if delta.rotation.w < 0.0 { -delta.rotation } else { delta.rotation };
+            let (axis, angle) = q.to_axis_angle();
+            if !(30.0..=80.0).contains(&angle.to_degrees()) || delta.translation.dot(axis).abs() > 1.5 {
+                return None;
+            }
+            rates.push(angle / (tb-ta) as f32);
+            pairs.push(ScrewPair { axis, angle, rotation: q, translation: delta.translation });
+        }
+        let rate = rates.iter().sum::<f32>() / rates.len() as f32;
+        if rates.iter().any(|r| (r-rate).abs() > rate * 0.025) { return None; }
+        let (dir, point, residual_mm, spread_deg) = fit_axis(&pairs)?;
+        if residual_mm > 2.0 || spread_deg > 1.8 || pairs.iter().any(|p| p.axis.dot(dir) < 0.995) { return None; }
+        let axis = TurnAxis { point, dir };
+        let turn_deg = axis.signed_angle(&self.poses[n-1].1, &self.poses[0].1).to_degrees();
+        if turn_deg < MIN_TURN_DEG { return None; }
+        log::info!("long baseline {axis:?} {turn_deg} deg");
+        Some(AxisFit { axis, residual_mm, spread_deg, turn_deg, pairs: pairs.len() })
     }
 
     fn try_fit(&self) -> Option<AxisFit> {
@@ -440,13 +563,11 @@ pub fn derive_volume(axis: &TurnAxis, reference: &Transform, keyframes: &[Keyfra
         if kf.discarded {
             continue;
         }
-        let points = kf.sensor_points();
-        let step = (points.len() / 3000).max(1);
-        for (p, _) in points.iter().step_by(step) {
+        for p in kf.axis_samples() {
             if near_limit_mm.is_some_and(|limit| p.y >= limit) {
                 continue;
             }
-            let w = kf.pose.transform_point3(*p);
+            let w = kf.pose.transform_point3(p);
             let d = w - axis.point;
             let h = d.dot(axis.dir);
             let (x, y) = (d.dot(e1), d.dot(e2));
@@ -472,6 +593,15 @@ pub fn derive_volume(axis: &TurnAxis, reference: &Transform, keyframes: &[Keyfra
     if radial.len() < 20 {
         return None;
     }
+    // Choose the object side independently of spin direction. The camera
+    // sees the top of the platter. Express height relative to that side.
+    let up = if axis.dir.dot(reference.rotation * Vec3::Y) > 0.0 { -1.0 } else { 1.0 };
+    for h in &mut heights { *h *= up; }
+    let low = heights.iter().copied().fold(f32::INFINITY, f32::min);
+    // A broad horizontal foot (desk/platter) reoccupies every cell even
+    // when stationary. Use the raised part for radius when it is visible.
+    let raised: Vec<_> = radial.iter().zip(&heights).filter_map(|(&r,&h)| (h > low + 8.0).then_some(r)).collect();
+    if raised.len() >= 20 { radial = raised; }
     radial.sort_by(f32::total_cmp);
     heights.sort_by(f32::total_cmp);
 
@@ -489,7 +619,7 @@ pub fn derive_volume(axis: &TurnAxis, reference: &Transform, keyframes: &[Keyfra
         *bins.entry((h / 2.0).floor() as i32).or_default() += 1;
     }
     let mut bottom_mm = h_lo - VOLUME_BOTTOM_SAFE_MM;
-    let mut top_mm = h_hi + VOLUME_TOP_MARGIN_MM;
+    let top_mm = h_hi + VOLUME_TOP_MARGIN_MM;
     let mut layers: Vec<f32> = bins
         .iter()
         .filter(|(&b, &c)| {
@@ -501,18 +631,12 @@ pub fn derive_volume(axis: &TurnAxis, reference: &Transform, keyframes: &[Keyfra
         .collect();
     layers.sort_by(f32::total_cmp);
     for layer in layers {
-        let (below, above) = (layer - h_lo, h_hi - layer);
-        let (thin, object_above) = if below < above { (below, true) } else { (above, false) };
-        if thin > PLATTER_LAYER_MAX_THIN_SIDE_MM {
-            continue;
-        }
-        if object_above {
+        if layer - h_lo <= PLATTER_LAYER_MAX_THIN_SIDE_MM && layer - h_lo < h_hi - layer {
             bottom_mm = layer - 3.0;
-        } else {
-            top_mm = layer + 3.0;
+            break;
         }
-        break;
     }
+    let (bottom_mm, top_mm) = if up > 0.0 { (bottom_mm, top_mm) } else { (-top_mm, -bottom_mm) };
     Some(AxisVolume { axis: *axis, radius_mm, bottom_mm, top_mm })
 }
 
@@ -542,6 +666,7 @@ pub struct AxisMode {
     volume: Option<AxisVolume>,
     phase: AxisPhase,
     /// Full revolutions closed so far.
+    pub(crate) anchor: f32,
     closures: usize,
     /// Angle of the last volume-derivation attempt (rad): derivation is retried as the turn
     /// grows, not every frame (it reads every stored keyframe).
@@ -554,10 +679,14 @@ pub struct AxisMode {
     /// cannot anchor the tracker at a wrong pose.
     near_limit_mm: Option<f32>,
     near_split_tried: bool,
+    growth: std::collections::HashMap<[i32; 3], (f32, usize)>,
+    last_probe: f32,
+    locked_at: f32,
     /// Consecutive frames the tracker refused as off the fitted axis ([`MAX_AXIS_REFUSALS`]).
     axis_refusals: usize,
-    /// Deferred frames seen in `Collecting` without any split (for [`ABANDON_FRAMES`]).
-    collecting_frames: usize,
+    pub(crate) start: Option<usize>,
+    started_ms: Option<u64>,
+    pub(crate) snapshot: bool,
     /// Unwrapped on-axis angle at which cropping (fusion) started (rad): the first RGB
     /// keyframe of the pass is captured at this angle, which anchors the angle unwrapping
     /// when a loop closure re-poses the stored colour keyframes (review finding M7).
@@ -576,13 +705,19 @@ impl AxisMode {
             recent: std::collections::VecDeque::new(),
             volume: None,
             phase: AxisPhase::Collecting,
+            anchor: 0.0,
             closures: 0,
             last_derive_angle: 0.0,
             last_closure_angle: 0.0,
             near_limit_mm: None,
             near_split_tried: false,
+            growth: Default::default(),
+            last_probe: 0.0,
+            locked_at: 0.0,
             axis_refusals: 0,
-            collecting_frames: 0,
+            start: None,
+            started_ms: None,
+            snapshot: false,
             crop_start_angle: 0.0,
         }
     }
@@ -621,6 +756,7 @@ impl AxisMode {
     /// Feeds one accepted pose (tracker world <- sensor) with its device time. Returns true
     /// when the axis was accepted on this call.
     pub fn observe(&mut self, ts_ms: u64, pose: Transform) -> bool {
+        if self.fit.is_some() && ts_ms <= self.last_ts_ms { return false; }
         self.axis_refusals = 0;
         let accepted_now = self.fit.is_none() && self.estimator.observe(ts_ms, pose).is_some();
         if let Some(fit) = self.estimator.fit() {
@@ -644,12 +780,13 @@ impl AxisMode {
                     self.recent.push_back((ts, a));
                 }
                 self.angle = angle;
+                self.locked_at = angle;
                 self.last_ts_ms = ts_ms;
                 self.phase = AxisPhase::AxisKnown;
-                while self.recent.len() > 2 && ts_ms - self.recent.front().unwrap().0 > 3000 {
+                while self.recent.len() > 2 && ts_ms.saturating_sub(self.recent.front().unwrap().0) > 3000 {
                     self.recent.pop_front();
                 }
-                if let (Some(&(_, a0)), Some(&(t0, _))) = (self.recent.front(), self.recent.back()) {
+                if let (Some(&(t0, a0)), Some(&(_, _))) = (self.recent.front(), self.recent.back()) {
                     let dt = (ts_ms - t0) as f32 / 1000.0;
                     if dt > 0.2 {
                         self.rate_rad_s = (angle - a0) / dt;
@@ -674,7 +811,7 @@ impl AxisMode {
             self.angle = a;
             self.last_ts_ms = ts_ms;
             self.recent.push_back((ts_ms, a));
-            while self.recent.len() > 2 && ts_ms - self.recent.front().unwrap().0 > 3000 {
+            while self.recent.len() > 2 && ts_ms.saturating_sub(self.recent.front().unwrap().0) > 3000 {
                 self.recent.pop_front();
             }
             if let (Some(&(t0, a0)), Some(&(t1, a1))) = (self.recent.front(), self.recent.back()) {
@@ -727,8 +864,8 @@ impl AxisMode {
             reference: self.reference,
             predicted,
             // A recovery may sit this far from the predicted angle (the turn limit's slack
-            // around the prediction), capped below a half turn so a symmetric view is refused.
-            max_recovery_step_deg: (rate_deg_s * dt + 15.0).min(170.0),
+            // around the prediction), allowing 20% rate error but never a quarter-turn twin.
+            max_recovery_step_deg: (0.2 * rate_deg_s * dt + 15.0).min(35.0),
             max_off_axis_deg: OFF_AXIS_DEG,
             max_off_axis_mm: OFF_AXIS_MM,
         })
@@ -765,20 +902,22 @@ impl AxisMode {
             self.near_split_tried = true;
             self.near_limit_mm = crate::turntable::registration_limit(full);
         }
-        // Count deferred frames without any split: with no depth gap behind the near layer
-        // (a wall right behind the platter) the safe start cannot separate the turning
-        // assembly from the scenery, and [`should_abandon`](Self::should_abandon) eventually
-        // gives up on the mode instead of fusing nothing forever (review finding H2).
-        if self.near_limit_mm.is_none() && self.phase == AxisPhase::Collecting && full.len() >= 1000 {
-            self.collecting_frames += 1;
+    }
+
+    pub(crate) fn sample_rim(&mut self, cloud: &PointCloud) {
+        if self.fit.is_none() && self.near_limit_mm.is_some() && self.estimator.samples.len() < 100_000 {
+            self.estimator.samples.extend(cloud.points.iter().step_by(cloud.len().div_ceil(1100).max(1)).map(|p| Vec3::from(p.position)));
         }
     }
 
-    /// No split has engaged after [`ABANDON_FRAMES`] deferred frames: the mode cannot start
-    /// here (a wall right behind the platter leaves no depth gap), and the pass should
-    /// continue without it rather than fuse nothing forever, silently (review finding H2).
-    pub fn should_abandon(&self) -> bool {
-        self.phase == AxisPhase::Collecting && self.near_limit_mm.is_none() && self.collecting_frames >= ABANDON_FRAMES
+    pub(crate) fn begin(&mut self, ts: u64, index: usize) {
+        self.start.get_or_insert(index);
+        self.started_ms.get_or_insert(ts);
+    }
+
+    pub(crate) fn timed_out(&self, now: u64) -> bool {
+        self.defers_fusion() && !self.snapshot &&
+            self.started_ms.is_some_and(|t| now.saturating_sub(t) >= COLLECTION_MS)
     }
 
     /// The safe start's registration view for a depth source that did not split its own
@@ -812,7 +951,10 @@ impl AxisMode {
         if self.phase != AxisPhase::AxisKnown {
             return None;
         }
-        if self.angle - self.last_derive_angle < 10.0f32.to_radians() {
+        // A late fit may discard nearly the whole collecting prefix.
+        // Establish recent constrained support before swapping targets.
+        if self.angle - self.locked_at < 12.0f32.to_radians() ||
+            self.angle - self.last_derive_angle < 10.0f32.to_radians() {
             return None;
         }
         self.last_derive_angle = self.angle;
@@ -822,6 +964,33 @@ impl AxisMode {
         self.crop_start_angle = self.angle;
         self.phase = AxisPhase::Cropping;
         Some(volume)
+    }
+
+    /// Probe beyond the initial crop before clipping. Grow only towards
+    /// elevated cells that recur in object coordinates at distinct angles.
+    pub(crate) fn expand(&mut self, cloud: &PointCloud, pose: &Transform) {
+        let Some(v) = &mut self.volume else { return };
+        if (self.angle-self.last_probe).abs() < 2.0_f32.to_radians() { return; }
+        self.last_probe = self.angle;
+        let up = v.axis.dir.dot(self.reference.rotation * Vec3::Y) <= 0.0;
+        for p in cloud.points.iter().step_by((cloud.len()/8000).max(1)) {
+            let d = pose.transform_point3(Vec3::from(p.position)) - v.axis.point;
+            let h = d.dot(v.axis.dir);
+            let above = if up { h-v.bottom_mm } else { v.top_mm-h };
+            let r = d.cross(v.axis.dir).length();
+            if above < VOLUME_BOTTOM_SAFE_MM + 6.0 || r > PROVISIONAL_RADIUS_MM ||
+                (r < v.radius_mm - 10.0 && h < v.top_mm - 10.0 && h > v.bottom_mm + 10.0) { continue; }
+            let cell = (d / 6.0).floor().as_ivec3().to_array();
+            let (first, count) = self.growth.entry(cell).or_insert((self.angle,0));
+            *count += 1;
+            if *count >= 5 && (self.angle-*first).abs() >= 8.0_f32.to_radians() {
+                v.radius_mm = v.radius_mm.max((r+VOLUME_RADIUS_MARGIN_MM).min(PROVISIONAL_RADIUS_MM));
+                if up { v.top_mm = v.top_mm.max(h+VOLUME_TOP_MARGIN_MM); }
+                else { v.bottom_mm = v.bottom_mm.min(h-VOLUME_TOP_MARGIN_MM); }
+            }
+        }
+        let angle = self.angle;
+        self.growth.retain(|_, (first,_)| (angle-*first).abs() < 45.0_f32.to_radians());
     }
 
     /// Whether a loop closure is due (non-mutating check; [`closure_due`](Self::closure_due)
@@ -849,6 +1018,7 @@ impl AxisMode {
     pub fn applied_closure(&mut self, correction: f32) {
         self.closures += 1;
         self.angle -= correction;
+        self.anchor = self.angle;
         for (_, a) in self.recent.iter_mut() {
             *a -= correction;
         }

@@ -710,11 +710,10 @@ pub struct ScanUpdate {
     pub keyframes: Vec<KeyframeInfo>,
     /// Calibrated RGB keyframes added since the last update.
     pub rgb_keyframes: Vec<scancraft_color::RgbKeyframe>,
-    /// A turntable loop closure the tracker applied since the last update: re-pose the pass's
-    /// stored RGB keyframes with it (they were exported at their capture poses) so the texture
-    /// follows the corrected geometry (review finding M7). Keyframes in this same update are
-    /// already corrected by the pipeline.
-    pub axis_closure: Option<scancraft_pipeline::AxisClosureNotice>,
+    /// Absolute corrected poses of the already delivered suffix of this session.
+    pub axis_closure: Vec<(scancraft_core::Transform, scancraft_core::Transform)>,
+    pub replace_points: bool,
+    pub axis_snapshot: bool,
     /// Live AI segmentation object mask overlay for `color_image`, if active.
     pub ai_mask_overlay: Option<ColorImage>,
     /// Live AI segmentation IoU score (0..1) and active provider label.
@@ -1286,4 +1285,5 @@ mod tests {
     }
 }
 
+pub(crate) const AXIS_SNAPSHOT: &str = "Axis not found · No more views added";
 pub(crate) const TURNTABLE_NO_SUPPORT: &str = "Turntable · No support plane found";

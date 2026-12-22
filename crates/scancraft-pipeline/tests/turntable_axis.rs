@@ -113,18 +113,22 @@ fn run(tracking: TrackingMode, frames: u64, motion: MockMotion, gap: Option<(u64
     let (mut axis_frame, mut crop_frame) = (None, None);
     let (mut max_rot, mut max_trans, mut final_rot) = (0.0f32, 0.0f32, 0.0f32);
     let (mut max_rot_axis, mut resumed_at) = (0.0f32, None);
+    let mut closed_pose = None;
     let (mut in_gap, mut awaiting_resume) = (false, false);
     let mut saw_nosupport = false;
     for i in 1..=frames {
         let mut frame = MockDevice::scan_frame(&config, &motion, i);
         add_depth_noise(&mut frame, i);
-        // A gap: the depth arrives empty (the stream dropped out), so the pipeline has no
-        // geometry and the tracker is not fed — the frames after it must re-lock on their own.
+        // A bad frame must reach registration and exercise real loss, not
+        // just disappear before the tracker sees it. Keep a tiny valid patch.
         let gap_now = gap.is_some_and(|(a, b)| (a..=b).contains(&i));
         if gap_now {
-            if let Some(d) = frame.depth.as_mut() {
-                for px in d.data.iter_mut() {
-                    *px = 0;
+            let d = frame.depth.as_mut().unwrap();
+            let width = d.width as usize;
+            let height = d.height as usize;
+            for (j, z) in d.data.iter_mut().enumerate() {
+                if (j % width).abs_diff(width / 2) > 3 || (j / width).abs_diff(height / 2) > 3 {
+                    *z = 0;
                 }
             }
         }
@@ -132,7 +136,18 @@ fn run(tracking: TrackingMode, frames: u64, motion: MockMotion, gap: Option<(u64
             awaiting_resume = true;
         }
         in_gap = gap_now;
-        let Some(status) = pipeline.process(&frame, &mut tracker) else { continue };
+        let Some(status) = pipeline.process(&frame, &mut tracker) else { assert!(!gap_now); continue };
+        if let Some(mode) = pipeline.axis_mode() {
+            if mode.closures() == 1 && closed_pose.is_none() {
+                let k = tracker.keyframes().len()/2;
+                closed_pose = Some((k, tracker.keyframes()[k].pose));
+            }
+            if mode.closures() >= 2 {
+                let (k, pose) = closed_pose.unwrap();
+                assert_eq!(tracker.keyframes()[k].pose, pose, "second closure moved the first turn");
+            }
+        }
+        if gap_now { assert_eq!(status.state, TrackingState::Lost); }
         if awaiting_resume && status.state != TrackingState::Lost {
             resumed_at = Some(i);
             awaiting_resume = false;
@@ -239,6 +254,8 @@ fn no_support_pass_fits_the_axis_crops_the_desk_and_fuses_the_object() {
         assert!(pos_err < 2.0, "{tracking:?}: axis position off by {pos_err:.2} mm");
         let volume = r.volume.expect("the capture volume is derived from the keyframes");
         println!("{tracking:?}: volume radius {:.0} mm, bottom {:.0} mm, top {:.0} mm", volume.radius_mm, volume.bottom_mm, volume.top_mm);
+        assert!(volume.contains(r.truth_axis.0 + r.truth_axis.1 * 140.0), "insufficient headroom");
+        assert!(!volume.contains(r.truth_axis.0 - r.truth_axis.1 * 25.0), "kept the desk side");
         // Poses after cropping started follow the true turn.
         assert!(r.max_rot_err_deg < 1.0, "{tracking:?}: pose error {:.2} deg after cropping", r.max_rot_err_deg);
         // The translation error is the rotation error at the sensor's lever arm (~450 mm from
@@ -515,7 +532,7 @@ fn two_revolutions_close_the_loop_and_land_on_the_first_turn() {
         "two turns: {} tracked, {} lost, closures {}, crop at {:?}, max err {:.2} deg, final {:.2} deg",
         r.tracked, r.lost, r.closures, r.crop_frame, r.max_rot_err_deg, r.final_rot_err_deg
     );
-    assert!(r.closures >= 1, "no loop closure fired over two revolutions");
+    assert!(r.closures >= 2, "second revolution did not close");
     assert!(r.final_rot_err_deg < 0.5, "final pose error {:.2} deg after two turns", r.final_rot_err_deg);
     assert!(r.max_rot_err_deg < 1.0, "pose error {:.2} deg", r.max_rot_err_deg);
     assert_eq!(r.points.iter().filter(|p| on_static_desk(**p)).count(), 0, "desk points fused");
@@ -583,6 +600,23 @@ fn axis_mode_cost_per_frame_at_live_size() {
     }
 }
 
+#[test]
+fn pending_clouds_never_enter_a_reopened_or_rebuilt_model() {
+    let config = nosupport_config(TrackingMode::Feature);
+    let motion = nosupport_motion(1.5);
+    let mut pipe = scancraft_pipeline::pipeline_for(&config, 150., 700.).unwrap();
+    let mut tracker = Tracker::new();
+    for i in 1..=12 {
+        pipe.process(&MockDevice::scan_frame(&config, &motion, i), &mut tracker);
+    }
+    assert!(matches!(pipe.turntable_state(), Some(TurntableState::NoSupport)));
+    assert!(tracker.keyframes().len() > 2);
+    let restored = Tracker::from_keyframes(TrackerConfig::default(), tracker.keyframes().to_vec());
+    assert!(restored.fused_points().is_empty(), "reopened deferred scenery");
+    tracker.rebuild();
+    assert!(tracker.fused_points().is_empty(), "rebuilt deferred scenery");
+}
+
 /// Review finding H1: once the capture volume is derived, the crop must live in the STORED
 /// keyframes, not only in the live model — otherwise every rebuild without it (a project
 /// reopen through `Tracker::from_keyframes`, a discard, a restore) fuses the deferred
@@ -623,7 +657,17 @@ fn rebuilds_after_the_crop_keep_the_scenery_out() {
     let reopened_desk = desk_count(&reopened);
     println!("reopen: live {live} points, reopened {reopened_points} points, {reopened_desk} on the desk");
     assert_eq!(reopened_desk, 0, "reopened model has {reopened_desk} desk points (the crop was not stored)");
-    assert!(reopened_points * 100 >= live * 85 && reopened_points * 100 <= live * 115, "reopened model {reopened_points} vs live {live} points");
+    assert_eq!(reopened_points, live);
+    assert!(tracker.take_live_batch().0, "missing replacement after crop");
+
+    // Continue, then stop too early to fit another axis. No earlier
+    // session may be cropped again or given another raw first view.
+    let mut next = scancraft_pipeline::pipeline_for(&config, 150., 700.).unwrap();
+    for i in 151..160 {
+        next.process(&MockDevice::scan_frame(&config, &motion, i), &mut tracker);
+    }
+    next.finish_axis(&mut tracker);
+    assert_eq!(tracker.fused_points().len(), live);
 
     // A discard and a restore rebuild the same way.
     let last_id = tracker.keyframes().last().unwrap().id;
@@ -696,6 +740,12 @@ fn axis_estimator_fits_under_realistic_pose_noise() {
 /// into a bogus accepted fit; the signed turn along the fitted direction cancels instead.
 #[test]
 fn axis_estimator_refuses_a_stationary_platter() {
+    // Rock far enough to enter the screw-pair estimator without any net turn.
+    let mut rocking = scancraft_pipeline::turntable_axis::AxisEstimator::new();
+    for i in 0..50 {
+        let q = Quat::from_rotation_z(((i % 2) as f32 * 6.0).to_radians());
+        assert!(rocking.observe(i * 100, Transform::from_rotation_translation(q, Vec3::ZERO)).is_none());
+    }
     let mut rng = Lcg(0xdeadbeef);
     let mut est = scancraft_pipeline::turntable_axis::AxisEstimator::new();
     for i in 0..2000u64 {
@@ -745,36 +795,38 @@ fn axis_mode_drops_a_fit_that_keeps_refusing_the_motion() {
     assert!(refitted, "no refit after the drop");
 }
 
-/// Review finding H2: a static wall right behind the platter leaves no depth gap, so the
-/// near-layer split finds nothing and — before the fix — the safe start deferred fusion
-/// forever: the phase stayed `Collecting`, nothing fused and nothing said so. The mode now
-/// gives up after `ABANDON_FRAMES` split-less frames (with a log line), rebuilds the model
-/// from what it stored and lets the pass continue without it, like the base would.
-///
-/// Making the mode actually WORK through a wall (rejecting the static scenery by its motion
-/// over a few frames) was attempted with two mask designs (sensor-voxel motion and per-pixel
-/// depth change) and did not hold up: the moving set is edge-dominated and starves
-/// registration, and a fixed mask goes stale as the object turns. That remains a follow-up;
-/// this test pins the graceful fallback instead of silent zero fusion.
+/// An unseparated static wall must never be swept into an arc.
 #[test]
-fn static_wall_behind_the_platter_abandons_the_mode_instead_of_fusing_nothing() {
+fn static_wall_timeout_keeps_only_the_first_measurement() {
     let config = nosupport_config(TrackingMode::Feature);
     let motion = MockMotion { static_wall: true, ..nosupport_motion(1.5) };
     let mut pipeline = scancraft_pipeline::pipeline_for(&config, 150.0, 700.0).unwrap();
     let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, imu_to_sensor: Some(Quat::IDENTITY), ..TrackerConfig::default() });
-    let mut abandoned_at: Option<u64> = None;
-    for i in 1..=200u64 {
+    let mut first = Vec::new();
+    for i in 1..=125u64 {
         let mut frame = MockDevice::scan_frame(&config, &motion, i);
+        frame.timestamp_ms = if i == 125 { 46_000 } else { i * 60 };
         add_depth_noise(&mut frame, i);
-        let _ = pipeline.process(&frame, &mut tracker);
-        if abandoned_at.is_none() && pipeline.axis_mode().is_none() {
-            abandoned_at = Some(i);
+        pipeline.process(&frame, &mut tracker);
+        if i == 1 {
+            first = tracker.keyframes()[0].axis_samples().collect();
+        }
+        if i == 124 {
+            assert!(tracker.fused_points().is_empty(), "a frame counter abandoned a slow pass");
         }
     }
-    let abandoned = abandoned_at.expect("the mode never gave up: the pass fuses nothing forever, silently");
-    println!("wall scene: mode abandoned at frame {abandoned}, fused {} points afterwards", tracker.fused_points().len());
-    assert!(abandoned <= 120, "abandoned only at frame {abandoned}");
-    assert!(tracker.fused_points().len() > 10_000, "only {} points fused after the abandon (the pass still produces nothing)", tracker.fused_points().len());
+    assert!(pipeline.axis_snapshot());
+    tracker.flush();
+    let (replace, points) = tracker.take_live_batch();
+    assert!(replace && !points.is_empty());
+    let mut stored = tracker.keyframes().iter().filter(|k| !k.sensor_points().is_empty());
+    let view = stored.next().unwrap();
+    assert_eq!(view.pose, Transform::default());
+    assert_eq!(view.axis_samples().collect::<Vec<_>>(), first);
+    assert!(stored.next().is_none());
+    let live = tracker.fused_points().len();
+    tracker.rebuild();
+    assert_eq!(tracker.fused_points().len(), live);
 }
 
 /// Review finding M7: a loop closure must re-pose the stored RGB keyframes too, not only the
@@ -839,4 +891,83 @@ fn loop_closure_reposes_the_stored_rgb_keyframes() {
         moved_rgb >= 0.5 * moved_kf,
         "the RGB keyframes moved {moved_rgb:.4} deg while the tracker keyframes moved {moved_kf:.4} deg (M7: the closure must re-pose them too)"
     );
+}
+
+#[test]
+fn reverse_spin_preserves_headroom_and_long_loss_rejects_twins() {
+    let r = run(TrackingMode::Feature, 95, nosupport_motion(-1.5), None);
+    let v = r.volume.unwrap();
+    let (origin, up) = r.truth_axis;
+    assert!(v.contains(origin + up * 140.0), "missing headroom above the part: {v:?}");
+    assert!(!v.contains(origin - up * 25.0));
+    assert_eq!(r.lost, 0);
+    let mut mode = scancraft_pipeline::turntable_axis::AxisMode::new();
+    for i in 1..=100 {
+        let q = Quat::from_rotation_z((i as f32).to_radians());
+        mode.observe(i*100, Transform::from_rotation_translation(q, Vec3::ZERO));
+    }
+    let before = mode.angle_rad();
+    mode.observe(1, Transform::default());
+    assert_eq!(mode.angle_rad(), before);
+    assert!(mode.model_for(30_000).unwrap().max_recovery_step_deg < 45.);
+}
+
+/// A small piece of the part comes into view after the initial volume.
+/// Only the depth renderer knows its pose. The pipeline gets raw pixels.
+#[test]
+fn newly_visible_surface_extends_the_crop() {
+    let config = nosupport_config(TrackingMode::Feature);
+    let motion = nosupport_motion(1.5);
+    let mut pipe = scancraft_pipeline::pipeline_for(&config, 150., 700.).unwrap();
+    let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, ..TrackerConfig::default() });
+    let target = Vec3::new(0., 0., 166.);
+    let first = MockDevice::scan_truth(&config, &motion, 1);
+    let world = first.inverse().transform_point3(target);
+    for i in 1..=90 {
+        let mut frame = MockDevice::scan_frame(&config, &motion, i);
+        if i == 60 {
+            assert!(!pipe.axis_mode().unwrap().volume().unwrap().contains(world));
+        }
+        if i >= 60 {
+            let camera = MockDevice::scan_truth(&config, &motion, i).inverse();
+            let d = frame.depth.as_mut().unwrap();
+            let k = d.intrinsics.unwrap();
+            for y in -30..=30 {
+                for x in -30..=30 {
+                    let p = camera.transform_point3(target + Vec3::new(x as f32, y as f32, 0.) * 0.2);
+                    let u = (k.cx + k.fx*p.x/p.y).round() as usize;
+                    let v = (k.cy - k.fy*p.z/p.y).round() as usize;
+                    if u < d.width as usize && v < d.height as usize {
+                        d.data[v*d.width as usize+u] = (p.y/d.scale_mm).round() as u16;
+                    }
+                }
+            }
+        }
+        pipe.process(&frame, &mut tracker);
+    }
+    assert!(pipe.axis_mode().unwrap().volume().unwrap().contains(world));
+    assert!(tracker.fused_points().iter().any(|p| Vec3::from(p.position).distance(world) < 3.));
+}
+
+#[test]
+fn late_support_retires_deferred_views_before_a_rebuild() {
+    let config = nosupport_config(TrackingMode::Feature);
+    let mut pipe = scancraft_pipeline::pipeline_for(&config, 150., 450.).unwrap();
+    let mut tracker = Tracker::new();
+    let mut frame = scancraft_core::SensorFrame::new(1, 66);
+    // Flat patch facing the scanner. No horizontal support is visible yet.
+    frame.depth = Some(scancraft_core::DepthMap::new(64, 64, 0.1, vec![3000; 4096])
+        .with_intrinsics(scancraft_core::PinholeIntrinsics { fx: 100., fy: 100., cx: 32., cy: 32. }));
+    pipe.process(&frame, &mut tracker);
+    assert_eq!(pipe.turntable_state(), Some(TurntableState::NoSupport));
+    assert!(!tracker.keyframes().is_empty());
+    for i in 2..=6 {
+        pipe.process(&MockDevice::scan_frame(&config, &MockMotion::default(), i), &mut tracker);
+    }
+    assert_eq!(pipe.turntable_state(), Some(TurntableState::Cropped));
+    assert!(tracker.turn_axis_model().is_none());
+    let live = tracker.fused_points().len();
+    tracker.rebuild();
+    assert_eq!(tracker.fused_points().len(), live, "late support left raw scenery behind");
+    assert!(pipe.axis_mode().is_none());
 }

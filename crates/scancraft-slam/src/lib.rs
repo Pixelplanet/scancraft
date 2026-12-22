@@ -124,6 +124,9 @@ pub struct Keyframe {
     imu: Option<Quat>,
     centroid: Vec3,
     points: Vec<PackedPoint>,
+    // Sensor data awaiting a validated pose and crop. Never part of saved
+    // data, ordinary fusion, discard/restore or a reopened registration map.
+    pending_axis: Option<Vec<PackedPoint>>,
     /// Coarser registration sample at capture time (sensor frame), so rebuild matches live tracking.
     registration: Vec<PackedPoint>,
     /// Free space this frame observed, so a rebuild carves exactly as live fusion did.
@@ -180,6 +183,12 @@ impl Keyframe {
         self.oriented().collect()
     }
 
+    /// Only for deriving the axis volume, never for a normal rebuild.
+    pub fn axis_samples(&self) -> impl Iterator<Item = Vec3> + '_ {
+        let points = self.pending_axis.as_ref().unwrap_or(&self.points);
+        points.iter().step_by((points.len() / 3000).max(1)).map(|p| Vec3::from(p.p))
+    }
+
     /// Mean of the frame's registration sample, sensor frame.
     pub fn centroid(&self) -> Vec3 {
         self.centroid
@@ -193,7 +202,7 @@ impl Keyframe {
 
     /// Drops the stored points whose world position at this keyframe's pose fails `keep` (the
     /// turntable axis crop), from `points` and `registration` alike, and drops the free-space
-    /// view. Done once when the capture volume is derived ([`Tracker::rebuild_cropped`]): the
+    /// view. Done once when the capture volume is derived ([`Tracker::resolve_axis_frames`]): the
     /// deferred keyframes of an unsupported pass hold their full view, and unless the crop is
     /// applied to the stored frames themselves, every later rebuild without it — a discard, a
     /// project reopen through [`Tracker::from_keyframes`] — fuses the scenery back at the
@@ -232,7 +241,7 @@ impl Keyframe {
             centroid: self.centroid,
             points: self.points.iter().map(|p| (p.p, p.n)).collect(),
             view: self.view.clone(),
-            registration: self.registration.iter().map(|p| (p.p, p.n)).collect(),
+            registration: if self.pending_axis.is_some() { Vec::new() } else { self.registration.iter().map(|p| (p.p, p.n)).collect() },
             coarse_voxels: self.coarse_voxels,
         }
     }
@@ -249,6 +258,7 @@ impl Keyframe {
             keyframe: d.keyframe,
             imu: d.imu,
             centroid: d.centroid,
+            pending_axis: None,
             points: d.points.into_iter().map(|(p, n)| PackedPoint { p, n }).collect(),
             registration: d.registration.into_iter().map(|(p, n)| PackedPoint { p, n }).collect(),
             view: d.view,
@@ -1330,41 +1340,22 @@ impl Tracker {
     }
 
     /// The rebuild jobs of every kept keyframe: its registration sample and its fusion job.
-    /// With `keep`, only points whose world position (at the keyframe's pose) satisfies the
-    /// predicate are taken (the turntable axis crop), and free-space views are dropped: frames
-    /// fused before the crop existed never carved live, so re-applying their views would carve
-    /// surface the live pass never carved.
-    fn rebuild_jobs(&self, keep: Option<&dyn Fn(Vec3) -> bool>) -> Vec<(Vec<(Vec3, Vec3)>, fusion::FuseJob)> {
-        // With a crop (the turntable axis volume), cap each keyframe's contribution: the
-        // deferred keyframes of an unsupported pass keep their full view, and the crop keeps
-        // only the volume's surface, which every keyframe covers densely. Without a crop the
-        // rebuild is exactly the live fusion's inputs.
-        let step = |n: usize| if keep.is_some() { (n / 20_000).max(1) } else { 1 };
-        self.keyframes
-            .iter()
-            .filter(|k| !k.discarded)
-            .map(|kf| {
-                let world_ok = |p: Vec3| keep.is_none_or(|k| k(kf.pose.transform_point3(p)));
-                let sample: Vec<(Vec3, Vec3)> = if kf.registration.is_empty() {
-                    let oriented: Vec<(Vec3, Vec3)> = kf.oriented().step_by(step(kf.points.len())).filter(|(p, _)| world_ok(*p)).collect();
-                    VoxelMap::from_points(self.config.registration_voxel_mm, oriented.iter().copied())
-                        .surfels()
-                        .iter()
-                        .map(|s| (s.position, s.normal))
-                        .collect()
-                } else {
-                    kf.registration.iter().step_by(step(kf.registration.len())).map(PackedPoint::unpack).filter(|(p, _)| world_ok(*p)).collect()
-                };
-                let points: Vec<(Vec3, Vec3)> = kf.oriented().step_by(step(kf.points.len())).filter(|(p, _)| world_ok(*p)).collect();
-                let view = if keep.is_some() { None } else { kf.view.clone() };
-                (sample, self.fuse_job(&kf.pose, &points, view))
-            })
-            .collect()
+    fn rebuild_jobs(&self) -> Vec<(Vec<(Vec3, Vec3)>, fusion::FuseJob)> {
+        self.keyframes.iter().filter(|k| !k.discarded && k.pending_axis.is_none()).map(|kf| {
+            let points: Vec<_> = kf.oriented().collect();
+            let sample = if kf.registration.is_empty() {
+                VoxelMap::from_points(self.config.registration_voxel_mm, points.iter().copied())
+                    .surfels().iter().map(|s| (s.position, s.normal)).collect()
+            } else {
+                kf.registration.iter().map(PackedPoint::unpack).collect()
+            };
+            (sample, self.fuse_job(&kf.pose, &points, kf.view.clone()))
+        }).collect()
     }
 
     /// Swaps both models for the ones built from `jobs` (synchronous, after any pending
     /// background merges, so the result is deterministic).
-    fn swap_models(&mut self, jobs: &[(Vec<(Vec3, Vec3)>, fusion::FuseJob)]) {
+    fn swap_registration(&mut self, jobs: &[(Vec<(Vec3, Vec3)>, fusion::FuseJob)]) {
         self.registration_model.clear();
         if let Some(seed) = self.seed.take() {
             for &(p, n) in &seed.points {
@@ -1375,6 +1366,22 @@ impl Tracker {
         for (sample, job) in jobs {
             self.registration_model_add(&job.pose, sample, job.view.as_ref());
         }
+    }
+
+    fn queue_axis_rebuild(&mut self) {
+        let jobs = self.rebuild_jobs();
+        self.swap_registration(&jobs);
+        self.fused.replace(jobs.into_iter().map(|(_, job)| job).collect());
+    }
+
+    /// The live view consumes a replacement atomically with the first
+    /// batch of points from the rebuilt model, without waiting for fusion.
+    pub fn take_live_batch(&self) -> (bool, Vec<Point3D>) {
+        self.fused.take_batch()
+    }
+
+    fn swap_models(&mut self, jobs: &[(Vec<(Vec3, Vec3)>, fusion::FuseJob)]) {
+        self.swap_registration(jobs);
         let mut model = self.fused.lock();
         model.clear();
         for (_, job) in jobs {
@@ -1388,24 +1395,51 @@ impl Tracker {
         self.fused.set_visible(visible);
     }
 
-    /// Rebuilds both models from the kept keyframes, keeping only points whose world position
-    /// satisfies `keep` (the turntable axis crop): scenery placed before the capture volume was
-    /// known is removed from the fused surface, the registration model and the visibility
-    /// check's input alike. The stored keyframes are cropped to `keep` as well (see
-    /// [`Keyframe::crop_to`]), so every later rebuild — a discard, a project reopen — re-fuses
-    /// only what the crop keeps. Unlike [`rebuild`](Self::rebuild) the current tracking state
-    /// (pose, velocity, lost frames, a pending confirmation) is preserved: the object's pose does
-    /// not change, only what the model contains. Free-space views are not re-applied (see
-    /// [`rebuild_jobs`](Self::rebuild_jobs)); frames fused from now on carve with their cropped
-    /// depth.
-    pub fn rebuild_cropped(&mut self, keep: &dyn Fn(Vec3) -> bool) {
-        self.fused.flush();
-        let _ = self.fused.take_new();
-        for kf in self.keyframes.iter_mut() {
+    /// Resolve only pending keyframes from this pipeline. A Continue never
+    /// recrops the model it located against. Reject unvalidated history.
+    pub fn resolve_axis_frames(&mut self, start: usize, model: Option<TurnAxisModel>, keep: &dyn Fn(Vec3) -> bool) {
+        for kf in self.keyframes.iter_mut().skip(start) {
+            let Some(points) = kf.pending_axis.take() else { continue };
+            if let Some(m) = model {
+                let (angle, distance) = m.axis.off_axis(&kf.pose, &m.reference);
+                if angle > m.max_off_axis_deg || distance > m.max_off_axis_mm {
+                    kf.registration.clear();
+                    continue;
+                }
+                let projected = m.axis.project(&kf.pose, &m.reference);
+                // Only project a measured pose when its surface actually
+                // stays within a registration voxel of the measured support.
+                if kf.registration.iter().any(|pt| {
+                    let p = Vec3::from(pt.p);
+                    kf.pose.transform_point3(p).distance(projected.transform_point3(p)) > 1.0
+                }) {
+                    kf.registration.clear();
+                    continue;
+                }
+                kf.pose = projected;
+            }
+            kf.points = points;
             kf.crop_to(keep);
         }
-        let jobs = self.rebuild_jobs(Some(keep));
-        self.swap_models(&jobs);
+        self.reset_support_history();
+        self.queue_axis_rebuild();
+    }
+
+    /// Clear a failed fit without ever promoting its pending points.
+    /// A new pass can retain one observation in its own coordinate system:
+    /// all scenery and object points then have exactly one measured pose.
+    pub fn end_axis_collection(&mut self, start: usize, snapshot: bool) {
+        let mut first = start == 0 && snapshot;
+        for kf in self.keyframes.iter_mut().skip(start) {
+            let Some(points) = kf.pending_axis.take() else { continue };
+            kf.registration.clear();
+            if first && !kf.discarded {
+                kf.points = points;
+                first = false;
+            }
+        }
+        self.reset_support_history();
+        self.queue_axis_rebuild();
     }
 
     /// Measures and applies a turntable loop closure under the one-angle model. Once the
@@ -1421,10 +1455,15 @@ impl Tracker {
     /// `|E|`, the measured error — and both models are rebuilt (with `keep`, the axis crop).
     /// Returns the applied closure so the caller can re-sync its angle state and re-pose any
     /// other poses it stored for the pass (the pipeline's RGB keyframes, review finding M7).
-    pub fn turntable_loop_closure(&mut self, axis: &TurnAxis, reference: &Transform, sample: &[(Vec3, Vec3)], keep: Option<&dyn Fn(Vec3) -> bool>) -> Option<AxisClosure> {
+    pub fn turntable_loop_closure(&mut self, axis: &TurnAxis, reference: &Transform, sample: &[(Vec3, Vec3)], _keep: Option<&dyn Fn(Vec3) -> bool>) -> Option<AxisClosure> {
+        self.close_turn(axis, reference, sample, 0, 0.0)
+    }
+
+    /// The closed prefix and any earlier sessions are immutable anchors.
+    pub fn close_turn(&mut self, axis: &TurnAxis, reference: &Transform, sample: &[(Vec3, Vec3)], first: usize, anchor: f32) -> Option<AxisClosure> {
         const CLOSURE_AGREE_DEG: f32 = 1.5;
         const CLOSURE_MAX_CORRECTION_DEG: f32 = 30.0;
-        const CANDIDATE_WINDOW_DEG: f32 = 25.0;
+        const CANDIDATE_WINDOW_DEG: f32 = 10.0;
         // Only on a frame that was actually placed. On a lost frame `current_pose` is the stale
         // last pose, and aligning this frame's cloud against it reads the staleness as a
         // misclosure: every candidate sees the same shift, so the agreement check passes and the
@@ -1434,7 +1473,7 @@ impl Tracker {
             return None;
         }
         // Unwrapped on-axis angles of the keyframes and the current pose, in storage order.
-        let mut angles: Vec<f32> = Vec::with_capacity(self.keyframes.len() + 1);
+        let mut angles = vec![0.0; first.min(self.keyframes.len())];
         let mut prev = 0.0f32;
         let mut unwrap = |a: f32| {
             let mut a = a;
@@ -1447,7 +1486,7 @@ impl Tracker {
             prev = a;
             a
         };
-        for kf in &self.keyframes {
+        for kf in self.keyframes.iter().skip(first) {
             angles.push(unwrap(axis.signed_angle(&kf.pose, reference)));
         }
         let angle_now = unwrap(axis.signed_angle(&self.current_pose, reference));
@@ -1456,7 +1495,7 @@ impl Tracker {
         }
         // Candidate keyframes of the first revolution whose views match the current one.
         let window = CANDIDATE_WINDOW_DEG.to_radians();
-        let candidates: Vec<usize> = (0..self.keyframes.len())
+        let candidates: Vec<usize> = (first..self.keyframes.len())
             .filter(|&i| {
                 let kf = &self.keyframes[i];
                 kf.keyframe && !kf.discarded && (angles[i] - (angle_now - std::f32::consts::TAU)).abs() <= window
@@ -1469,6 +1508,8 @@ impl Tracker {
             (0..4).map(|j| candidates[j * (candidates.len() - 1) / 3]).collect()
         };
         let mut implied: Vec<f32> = Vec::new();
+        let stride = sample.len().div_ceil(2400);
+        let source: Vec<_> = sample.iter().step_by(stride).copied().collect();
         for &i in &picks {
             let kf = &self.keyframes[i];
             let sensor: Vec<(Vec3, Vec3)> = if kf.registration.is_empty() {
@@ -1480,17 +1521,24 @@ impl Tracker {
             let positions: Vec<Vec3> = sensor.iter().step_by(step).map(|(p, _)| kf.pose.transform_point3(*p)).collect();
             let normals: Vec<Vec3> = sensor.iter().step_by(step).map(|(_, n)| kf.pose.rotation * *n).collect();
             let target = point_to_plane::PlaneTarget::new(positions, normals);
-            let start = compose(&axis.rotation_about(angles[i] - angle_now), &self.current_pose);
-            let fit = point_to_plane::align(sample, &target, start, &self.config.gates_mm, self.config.iterations_per_gate);
-            if fit.inliers < MIN_ALIGN_SURFELS {
+            // Fit the residual at today's pose. Starting at the candidate's
+            // pose would confuse view spacing with drift.
+            let fit = if let Some(mut model) = self.turn_axis_model {
+                model.predicted = self.current_pose;
+                let Some(fit) = point_to_plane::align_turn(&source, &target, &model, &self.config.gates_mm) else { continue };
+                fit
+            } else {
+                point_to_plane::align(&source, &target, self.current_pose, &self.config.gates_mm, self.config.iterations_per_gate)
+            };
+            if fit.inliers < MIN_ALIGN_SURFELS || fit.rmse_mm > self.config.max_rmse_mm {
                 continue;
             }
             let e_k = axis.signed_angle(&fit.pose, &self.current_pose);
-            let denom = angles[i] - angle_now;
-            if denom.abs() < 1e-3 {
-                continue;
+            let span = angle_now - anchor;
+            let baseline = angle_now - angles[i].max(anchor);
+            if baseline > 1e-3 {
+                implied.push(-e_k * span / baseline);
             }
-            implied.push(e_k * angle_now / denom);
         }
         if implied.len() < 2 {
             return None;
@@ -1509,7 +1557,7 @@ impl Tracker {
         }
         // Distribute the correction linearly over the revolution; no keyframe moves more than |E|.
         for (i, kf) in self.keyframes.iter_mut().enumerate() {
-            let f = (angles[i] / angle_now).clamp(0.0, 1.0);
+            let f = ((angles[i] - anchor) / (angle_now - anchor)).clamp(0.0, 1.0);
             if f > 0.0 {
                 kf.pose = compose(&axis.rotation_about(-correction * f), &kf.pose);
             }
@@ -1518,10 +1566,7 @@ impl Tracker {
         self.velocity = Transform::default();
         self.unconfirmed = None;
         self.last_accepted = self.frame_time_ms.map(|ms| (ms, self.current_pose));
-        self.fused.flush();
-        let _ = self.fused.take_new();
-        let jobs = self.rebuild_jobs(keep);
-        self.swap_models(&jobs);
+        self.queue_axis_rebuild();
         log::info!("turntable loop closure: corrected {:.2} deg over {:.0} deg of turn", correction.to_degrees(), angle_now.to_degrees());
         Some(AxisClosure { correction_rad: correction, angle_now_rad: angle_now })
     }
@@ -1533,7 +1578,7 @@ impl Tracker {
     pub fn rebuild(&mut self) {
         self.clear_support();
         self.last_accepted = None;
-        let jobs = self.rebuild_jobs(None);
+        let jobs = self.rebuild_jobs();
         self.swap_models(&jobs);
         // Continue from the last kept frame (a pose-led pass stores every fused frame, so this is
         // the latest pose); if none are left, start over with the next frame.
@@ -1983,12 +2028,11 @@ impl Tracker {
             let translation = self.current_pose.transform_point3(pivot) - rotation * pivot;
             guesses.push((Transform { rotation, translation, scale: Vec3::ONE }, false, "imu"));
         }
-        if self.state != TrackingState::Lost {
-            // With a one-angle turntable model the axis prediction supersedes constant velocity.
-            match &self.turn_axis_model {
-                Some(m) => guesses.push((m.predicted, false, "axis")),
-                None => guesses.push((compose(&self.velocity, &self.current_pose), false, "velocity")),
-            }
+        if let Some(m) = self.turn_axis_model {
+            // A fixed scanner still observes the turning platter during a loss.
+            guesses.insert(0, (m.predicted, false, "axis"));
+        } else if self.state != TrackingState::Lost {
+            guesses.push((compose(&self.velocity, &self.current_pose), false, "velocity"));
         }
         guesses.push((self.current_pose, false, "current"));
 
@@ -2033,13 +2077,15 @@ impl Tracker {
         // The pending re-location rests on the colour estimate alone: every start derived from its
         // pose (the pose itself, the IMU or velocity step from it) only repeats it.
         let confirming_colour = confirming && self.unconfirmed_by_colour;
-        let fits = fixed_fit
-            .into_iter()
+        let turn_fit = self.turn_axis_model.as_ref()
+            .and_then(|m| point_to_plane::align_turn(&source, &target, m, &self.config.gates_mm))
+            .map(|r| (r, false, "one-angle"));
+        let fits = turn_fit.into_iter().chain(fixed_fit)
             .chain(guesses.into_iter().map(|(g, colour, start)| (align(&source, &target, g, &self.config.gates_mm, iterations), colour, start)));
         for (r, colour_start, start) in fits {
             let c = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&r.pose, d, k));
             let quick_jump = self.quick_jump(&r.pose);
-            let large_lost_step = self.state == TrackingState::Lost && self.last_accepted.is_some_and(|(_, p)| large_pose_step(&p, &r.pose));
+            let large_lost_step = self.state == TrackingState::Lost && self.last_accepted.map(|(_, p)| p).or_else(|| self.turn_axis_model.map(|_| self.current_pose)).is_some_and(|p| large_pose_step(&p, &r.pose));
             let colour_ok = self.colour_consistent(&r.pose);
             let motion_ok = if confirming {
                 self.follows_tentative(&r.pose) && colour_ok
@@ -2126,9 +2172,9 @@ impl Tracker {
                 accepted = Some((r, c, true, start));
             } else if relocate_now {
                 relocation_ran = true;
-                let guesses = colour_hint
-                    .map(|h| (h.pose, false, true, None))
+                let guesses = self.turn_axis_model.map(|m| (m.predicted, false, false, None))
                     .into_iter()
+                    .chain(colour_hint.map(|h| (h.pose, false, true, None)))
                     .chain(self.relocalization_guesses(&source).into_iter().map(|(g, imu, id)| (g, imu, false, Some(id))));
                 for (guess, imu_predicted, colour_start, id) in guesses {
                     let start = if colour_start { "colour" } else if imu_predicted { "keyframe+imu" } else { "keyframe" };
@@ -2938,10 +2984,6 @@ impl Tracker {
         let fused_packed: Vec<(Vec3, Vec3)> = fused_points.iter().map(|&(p, n)| { let pp = PackedPoint::new(p, n); pp.unpack() }).collect();
         let packed_reg: Vec<PackedPoint> = sample.iter().map(|&(p, n)| PackedPoint::new(p, n)).collect();
         let reg_points: Vec<(Vec3, Vec3)> = packed_reg.iter().map(PackedPoint::unpack).collect();
-        // A deferred keyframe stores the full cloud as its registration sample too: the live
-        // model is built from the (near-layer) aligned frame above, but the model rebuilt under
-        // the axis crop must cover the same surface the cropped frames bring, or every frame
-        // after the rebuild falls below the inlier-ratio gate.
         // Tracking needs the registration model now; the fine surface is merged in the background.
         // The new-point count is estimated from the coarse model (new registration voxels scaled
         // to the fusion pitch) so it is known immediately.
@@ -2964,7 +3006,8 @@ impl Tracker {
         let id = self.next_keyframe_id;
         self.next_keyframe_id += 1;
         let centroid = reg_points.iter().map(|(p, _)| *p).sum::<Vec3>() / reg_points.len().max(1) as f32;
-        let stored_reg = if self.deferred_store.is_some() { packed.clone() } else { packed_reg };
+        let pending = self.deferred_store.is_some();
+        let (points, pending_axis) = if pending { (Vec::new(), Some(packed)) } else { (packed, None) };
         self.keyframes.push(Keyframe {
             id,
             pose,
@@ -2975,9 +3018,10 @@ impl Tracker {
             keyframe,
             imu: self.latest_imu.map(|s| s.orientation.normalize()),
             centroid,
-            points: packed,
-            registration: stored_reg,
-            view,
+            points,
+            pending_axis,
+            registration: packed_reg,
+            view: if pending { None } else { view },
             coarse_voxels: Some(self.config.noise.surface.coarse_voxels),
         });
         id

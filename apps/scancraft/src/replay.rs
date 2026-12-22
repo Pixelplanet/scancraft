@@ -730,6 +730,7 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
         crate::capture::put_frame_fusion(&mut rows, seg as u32, &completed);
         let _ = tracker.take_new_points();
         if pipeline.depth.registration_subsets() > 0 { eprintln!("Registration subsets: {}", pipeline.depth.registration_subsets()); }
+        pipeline.finish_axis(&mut tracker);
         pipeline.finish();
         if let Some((map, _)) = pipeline.marker_handles() {
             previous_map = Some(map.lock().unwrap_or_else(|e| e.into_inner()).clone());
