@@ -733,10 +733,12 @@ impl Standing {
 
     /// Suspect in more than [`MAX_SUSPECT`] sightings per trusted one: hardly a real sticker, or one
     /// that was crossed for a while. A pose that rests on suspect dots on such markers needs two
-    /// better ones beside them; with fewer it must fit as well as one that grows the map, and
-    /// rest on one better marker or on three that are `held`. Without any limit three line pieces
-    /// trusted by chance in the first frame carried poses away (2.3 mm in seven frames); refusing
-    /// all such poses lost real stickers seen trusted once and then suspect for six frames.
+    /// better ones beside them; with fewer it must have a marker more than a fixed pose needs, fit
+    /// as well as one that grows the map, and rest on one better marker or on three that are
+    /// `held`. Without any limit three line pieces trusted by chance in the first frame carried poses
+    /// away (2.3 mm in seven frames; with just the markers of a fixed pose 19 of 4000 simulated
+    /// frames were wrong instead of 3); refusing all such poses lost real stickers seen trusted
+    /// once and then suspect for six frames.
     fn distrusted(&self, trusted: u32) -> bool {
         self.suspect > MAX_SUSPECT * trusted
     }
@@ -832,21 +834,23 @@ fn assisted_fit(positions: &[Vec3], world: &[Vec3], trusted: &[bool], helpers: &
     }
 }
 
-/// The fit near `guess` of the map markers with a say (at least two; see [`assisted_fit`]) and the
-/// largest group of helpers, proven or not, that agrees with them: for a pass that loses the map
-/// markers of its small first map before the scanner has moved enough to prove a helper.
+/// The fit near `guess` of the map markers with a say that are seen trusted in this frame (at least
+/// two; see [`assisted_fit`]) and the largest group of the other dots, proven helpers or not, that
+/// agrees with them: for a pass that loses the map markers of its small first map before the
+/// scanner has moved enough to prove a helper.
 ///
-/// The markers with a say check the group: line pieces move along with the scanner and contradict
-/// them once it has moved some tenths of a millimetre, and until then a pose from them is right. All
-/// must fit, together with at least three helpers not on one line, twice as well as a pose that
-/// grows the map. Helpers outside the group are left out; when another group agrees too, there
-/// is no pose.
+/// The two check the group: line pieces move along with the scanner and contradict them once it has
+/// moved some tenths of a millimetre, and until then a pose from them is right. All must fit,
+/// together with a group of at least three not on one line, twice as well as a pose that grows the
+/// map. Dots outside the group are left out; when another group agrees too, there is no pose.
+/// (Markers with a say but suspect in this frame may be pieces of the same edge, trusted by chance
+/// in the first frame: 12 of 9600 simulated frames were wrong with them.)
 ///
 /// Returns what [`assisted_fit`] does.
-fn checked_fit(positions: &[Vec3], world: &[Vec3], trusted: &[bool], helpers: &[Helper], config: &MarkerTrackerConfig, guess: &Transform) -> Option<(RigidMatch, Vec<(usize, usize)>)> {
+fn checked_fit(positions: &[Vec3], suspect: &[bool], world: &[Vec3], trusted: &[bool], helpers: &[Helper], config: &MarkerTrackerConfig, guess: &Transform) -> Option<(RigidMatch, Vec<(usize, usize)>)> {
     let targets: Vec<Vec3> = world.iter().copied().chain(helpers.iter().map(|h| h.position)).collect();
     let pairs = associate(positions, &targets, guess, config.matching.guess_gate_mm);
-    let (say, rest): (Vec<_>, Vec<_>) = pairs.into_iter().partition(|p| p.1 < world.len() && trusted[p.1]);
+    let (say, rest): (Vec<_>, Vec<_>) = pairs.into_iter().partition(|p| p.1 < world.len() && trusted[p.1] && !suspect[p.0]);
     if say.len() < 2 || rest.len() < 3 {
         return None;
     }
@@ -1628,7 +1632,7 @@ impl MarkerTracker {
         let plain = plain.filter(|r| {
             let better = r.pairs.iter().filter(|p| !distrusted(p)).count();
             let held = r.pairs.iter().filter(|p| standing(&map.markers[p.1]).is_some_and(|st| st.held)).count();
-            better == r.inliers() || better >= 2 || (r.rms_mm <= self.config.grow_max_rms_mm && (better == 1 || held >= 3))
+            better == r.inliers() || better >= 2 || (r.inliers() > self.config.fixed_min_inliers && r.rms_mm <= self.config.grow_max_rms_mm && (better == 1 || held >= 3))
         });
         // Suspect mode: the map markers in view do not fix the pose alone, dots outside the map
         // may help (`Helper`). Not against a strong fit found anywhere in the map.
@@ -1639,9 +1643,10 @@ impl MarkerTracker {
             let trusted: Vec<bool> = map.markers.iter().map(|mm| standing(mm).is_none_or(|st| st.has_say(mm.observations))).collect();
             let guesses = [Some(guess), own.map(|(p, _)| p), Some(*last_pose)];
             let near = || guesses.iter().flatten();
+            let suspect: Vec<bool> = markers.iter().map(|m| m.suspect).collect();
             near()
                 .find_map(|g| [false, true].iter().find_map(|&unproven| assisted_fit(&positions, &world, &trusted, &self.helpers, &self.config, g, unproven)))
-                .or_else(|| near().find_map(|g| checked_fit(&positions, &world, &trusted, &self.helpers, &self.config, g)))
+                .or_else(|| near().find_map(|g| checked_fit(&positions, &suspect, &world, &trusted, &self.helpers, &self.config, g)))
         };
         let (m, mut helped) = match assisted {
             Some((m, helped)) => (m, helped),

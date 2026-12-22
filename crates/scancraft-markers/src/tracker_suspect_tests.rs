@@ -426,20 +426,23 @@ fn h1_stickers_hidden_before_the_scanner_moved_do_not_lose_the_pass() {
 fn two_map_markers_pick_the_helpers_that_agree() {
     let w = layout(6, 3, Layout::Random);
     let (cfg, moved) = (config(), Vec3::new(1.5, 0.0, 1.0));
-    let fit = |helpers: &[Vec3], seen: &[Vec3]| {
+    let fit_with = |suspect: usize, helpers: &[Vec3], seen: &[Vec3]| {
         let list: Vec<Helper> = helpers.iter().map(|p| Helper::new(*p, *p, 1)).collect();
         let dots: Vec<Vec3> = w[..2].iter().chain(seen).map(|p| *p - moved).collect();
-        checked_fit(&dots, &w[..2], &[true; 2], &list, &cfg, &Transform::default()).map(|(m, h)| {
+        let flags: Vec<bool> = (0..dots.len()).map(|k| k < suspect || k >= 2).collect();
+        checked_fit(&dots, &flags, &w[..2], &[true; 2], &list, &cfg, &Transform::default()).map(|(m, h)| {
             assert!(m.transform.translation.distance(moved) < 0.01, "{:?}", m.transform);
             (m.inliers(), h)
         })
     };
+    let fit = |helpers: &[Vec3], seen: &[Vec3]| fit_with(0, helpers, seen);
     // Four real ones and five pieces: the pieces did not move in the sensor frame.
     let p = pieces(5, true);
     let seen: Vec<Vec3> = w[2..].iter().copied().chain(p.iter().map(|p| *p + moved)).collect();
     assert_eq!(fit(&[&w[2..], &p[..]].concat(), &seen), Some((2, (0..4).map(|k| (k + 2, k)).collect())));
     assert_eq!(fit(&p, &p.iter().map(|p| *p + moved).collect::<Vec<_>>()), None, "pieces alone contradict the two");
     assert_eq!(fit(&w[2..4], &w[2..4]), None, "two helpers are too few");
+    assert_eq!(fit_with(1, &w[2..], &w[2..]), None, "one of the two is suspect in this frame");
     // A second group, turned by a few degrees about the line through the two: agrees with them too.
     let axis = (w[1] - w[0]).normalize();
     let turn = glam::Quat::from_axis_angle(axis, 0.03);
@@ -466,6 +469,34 @@ fn a_stretch_of_suspect_sightings_keeps_the_pose() {
                     assert!(r.worst() < 0.5, "{} mm", r.worst());
                 }
             }
+        }
+    }
+}
+
+/// What the fixes for 2 and 3 must not let in: line pieces that were trusted in the first frame, by
+/// chance, carry no pose when they slide and no sticker is in view. Two of them do not pick the
+/// other pieces as helpers; four with one of them trusted are not one marker more than a fixed
+/// pose needs.
+#[test]
+fn pieces_of_the_first_map_do_not_pick_or_carry_pieces() {
+    let (w, p) = (stickers(5), pieces(6, true));
+    for speed in [0.8f32, 1.5, 3.0] {
+        for first in 0..5 {
+            // The stickers are gone from frame 1 on, before any helper is proven.
+            let in_map = |k: usize| k == first || k == first + 1;
+            let r = run(Mode::Suspect, 12, first as u64, |i| Vec3::Z * speed * i as f32, |i| {
+                w.iter().filter(|_| i == 0).map(|q| sticker(*q, false)).chain(p.iter().enumerate().map(|(k, q)| piece(*q, i > 0 || !in_map(k)))).collect()
+            });
+            assert!(r.worst() < 0.5, "two pieces, {speed} mm/frame, pieces {first}..: {} mm {:?}", r.worst(), r.error);
+        }
+        for first in 0..3 {
+            // The scanner moves along their plane for ten frames, then across it.
+            let slide = |i: u64| Vec3::Z * speed * i.saturating_sub(10) as f32;
+            let r = run(Mode::Suspect, 40, first as u64, |i| Vec3::X * speed.max(1.0) * i.min(10) as f32 + slide(i), |i| {
+                let trusted = |k: usize| k == first || (i == 0 && (first..first + 4).contains(&k));
+                w.iter().filter(|_| i <= 10).map(|q| sticker(*q, false)).chain(p.iter().enumerate().map(|(k, q)| sticker(*q + slide(i), !trusted(k)))).collect()
+            });
+            assert!(r.worst() < 2.0, "four pieces, {speed} mm/frame, pieces {first}..: {} mm {:?}", r.worst(), r.error);
         }
     }
 }
