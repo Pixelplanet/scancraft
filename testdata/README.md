@@ -76,10 +76,24 @@ the three scans by 180Â° after cleaning ([open-issues](../docs/open-issues.md) Â
 
 The formats are as in `revo-shell-v1`: each scan is in its own frame, a fused cloud is in its
 scan's frame, and the `.mkf` is Revo's marker list in that frame. `preview.png` is Revo's
-thumbnail. `list.txt` (keys `R1`-`R3`, `R2_fused`, `R3_fused`) is ready for
-`SCANCRAFT_ALIGN_DATA`. There is no ground truth: the markers are the reference. Left out of the
-set: Revo's frame cache, its project file and the `param/` folder (they hold the device serial),
-and Revo's meshes. No test reads the set yet.
+thumbnail. `list.txt` (keys `R1`-`R3`, `R2_fused`, `R3_fused`) is what `SCANCRAFT_SCRAPER_DATA`
+points at. Left out of the set: Revo's frame cache, its project file and the `param/` folder (they
+hold the device serial), and Revo's meshes.
+
+There is no ground truth, and the markers do not give one: they sit on the turntable and the
+blocks, and the part was turned over (R2) and stood on its edge (R3) between the scans. The
+reference poses of the part come from R3, which shares a whole face with each of the other two
+(`the_reference_poses_hold` in the test below). R1 and R2 share only the rim.
+
+`crates/scancraft-align/tests/real_data_scraper.rs` reads the set: Align Pass and Align All of the
+three scans after five cleanings, each result against those poses. Its tests are ignored by default,
+skip with a message while `SCANCRAFT_SCRAPER_DATA` is not set, and fail when it is set and a file is
+missing:
+
+```bash
+export SCANCRAFT_SCRAPER_DATA=<dest>/revo-scraper-v1/list.txt   # fetch.sh prints this line
+cargo test --release -p scancraft-align --test real_data_scraper -- --ignored --nocapture --test-threads=1
+```
 
 ## Fetching
 

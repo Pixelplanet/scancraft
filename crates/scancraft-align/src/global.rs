@@ -13,7 +13,7 @@ use scancraft_slam::point_to_plane::{align, PlaneTarget};
 use crate::cloud::{downsample, downsample_to, extent, Index, Rng};
 use crate::features::{correspondences, fpfh};
 use crate::outline::{outline_match, silhouette_match, OutlineConfig, OutlineMatch, Silhouette};
-use crate::quality::{dominant_direction, evaluate_sampled, fine_match_both, FineMatch, QualityConfig};
+use crate::quality::{dominant_direction, estimated_conflict, evaluate_sampled, fine_match_both, FineMatch, QualityConfig};
 use crate::symmetry::{alternates, on_the_edge, rested, settle_band, turn_between, turned_over, Symmetry};
 use crate::thin_wall::{self, ThinWallConfig, ThroughWall};
 use crate::{rigid, Agreement, AlignError, Alignment, Oriented, PassCloud, Quality, Verdict};
@@ -535,11 +535,37 @@ pub fn align_ordinary(source: &PassCloud, target: &PassCloud, config: &RobustCon
 pub fn align_walls(source: &PassCloud, target: &PassCloud, config: &RobustConfig, ordinary: Result<RobustAlignment, AlignError>) -> Result<RobustAlignment, AlignError> {
     let Some(wall_config) = &config.thin_wall else { return ordinary };
     if let Ok(o) = &ordinary {
-        if !thin_wall::wanted(source, target, o, wall_config) {
+        let wanted = |o: &RobustAlignment| thin_wall::wanted(source, target, o, wall_config);
+        if !wanted(o) || !wanted(&without_estimated_conflict(source, target, o, config)) {
             return ordinary;
         }
     }
     robust_impl(source, target, config, Some(ordinary))
+}
+
+/// The `ordinary` result as it would be without the conflict that is only estimated, for passes
+/// without views ([`crate::quality`]). Surface over the other scan's says that something moved
+/// between the scans (the part on a turntable that was left on them) or that a face was folded
+/// onto the wrong one. The first is no sign of a wall, and the second shows in what the wall
+/// search looks at anyway, so the conflict alone is no reason to pay for that search.
+fn without_estimated_conflict(source: &PassCloud, target: &PassCloud, ordinary: &RobustAlignment, config: &RobustConfig) -> RobustAlignment {
+    let mut o = ordinary.clone();
+    if !source.views.is_empty() || !target.views.is_empty() {
+        return o;
+    }
+    for c in std::iter::once(&mut o.best).chain(&mut o.candidates).chain(&mut o.alternatives) {
+        c.alignment.quality.visibility_conflict = 0.0;
+        c.reverse.visibility_conflict = 0.0;
+    }
+    let all = || o.candidates.iter().chain(&o.alternatives).filter(|c| c.verdict() != Verdict::Poor);
+    let Some(best) = all().max_by(|a, b| a.score().total_cmp(&b.score())).copied() else { return o };
+    if best.score() > o.best.score() {
+        let probe = crate::probe(&source.points, 1000);
+        let agrees = |c: &Candidate| Agreement::between(&best.alignment.transform, &c.alignment.transform, &probe).within(config.max_rotation_deg, config.max_offset_mm);
+        o.consistent = all().any(|c| c.reversed != best.reversed && agrees(c));
+        o.best = best;
+    }
+    o
 }
 
 /// The search of [`align_ordinary`] (`prior` is `None`) or the thin-wall step of [`align_walls`]
@@ -587,9 +613,20 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
     let qconfig = QualityConfig::for_sample(grid.max(1.0));
     // The direction each pass mostly faces: walls seen at a grazing angle scatter more.
     let (src_view, tgt_view) = (dominant_direction(&src), dominant_direction(&tgt));
+    // Scans without views cannot say what they would have seen; their surfaces can, to a degree.
+    let sides = (source.support.map(|s| s.normal).or(src_view), target.support.map(|s| s.normal).or(tgt_view));
+    let no_views = source.views.is_empty() && target.views.is_empty();
+    let qualities = |transform: &Transform| -> (Quality, Quality) {
+        let mut forward = evaluate_sampled(&src, &tgt, &tgt_index, source, target, transform, qconfig);
+        let mut reverse = evaluate_sampled(&tgt, &src, &src_index, target, source, &transform.inverse(), qconfig);
+        if no_views {
+            let conflict = estimated_conflict(&src, &tgt, transform, sides, qconfig.depth_tolerance_mm);
+            (forward.visibility_conflict, reverse.visibility_conflict) = (conflict, conflict);
+        }
+        (forward, reverse)
+    };
     let make_candidate = |transform: Transform, voxel_mm: f32, reversed: bool| -> Candidate {
-        let forward = evaluate_sampled(&src, &tgt, &tgt_index, source, target, &transform, qconfig);
-        let reverse = evaluate_sampled(&tgt, &src, &src_index, target, source, &transform.inverse(), qconfig);
+        let (forward, reverse) = qualities(&transform);
         let (fine, fine_grazing) = fine_match_both(&src, &tgt, &tgt_index, &transform, qconfig.gate_mm, tgt_view);
         let (reverse_fine, reverse_fine_grazing) = fine_match_both(&tgt, &src, &src_index, &transform.inverse(), qconfig.gate_mm, src_view);
         Candidate { alignment: Alignment { transform, quality: forward }, reverse, voxel_mm, reversed, fine, reverse_fine, fine_grazing, reverse_fine_grazing, symmetry: None, outline: None, through_wall: None }
@@ -672,8 +709,7 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
                 kept
             });
         let evaluate = |transform: Transform, what: Symmetry, reversed: bool| -> Candidate {
-            let forward = evaluate_sampled(&src, &tgt, &tgt_index, source, target, &transform, qconfig);
-            let reverse = evaluate_sampled(&tgt, &src, &src_index, target, source, &transform.inverse(), qconfig);
+            let (forward, reverse) = qualities(&transform);
             let (fine, fine_grazing) = fine_match_both(&src, &tgt, &tgt_index, &transform, qconfig.gate_mm, tgt_view);
             let (reverse_fine, reverse_fine_grazing) = fine_match_both(&tgt, &src, &src_index, &transform.inverse(), qconfig.gate_mm, src_view);
             Candidate { alignment: Alignment { transform, quality: forward }, reverse, voxel_mm: grid, reversed, fine, reverse_fine, fine_grazing, reverse_fine_grazing, symmetry: Some(what), outline: None, through_wall: None }

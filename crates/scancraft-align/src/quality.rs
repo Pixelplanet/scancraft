@@ -6,7 +6,9 @@
 //!   shell part), the offset between the faces (the wall thickness), how even it is, and how much
 //!   of the moving pass pokes through the other surface;
 //! - visibility: whether it contradicts what either pass's scanner actually saw (surface placed
-//!   in front of a measured surface, where the scanner would have seen it);
+//!   in front of a measured surface, where the scanner would have seen it); for passes without
+//!   views (imported scans) [`crate::align_robust`] estimates it from what either pass shows of the
+//!   side its scanner worked from ([`estimated_conflict`]);
 //! - support: whether it puts one pass below the table the other one stood on;
 //! - slide: whether the matched surfaces pin the pose down in every direction or let it slide
 //!   (a plane, a sphere, a smooth shell).
@@ -36,7 +38,9 @@ pub struct Quality {
     pub rmse_mm: f32,
     /// Of the moved surface points that the other pass's views (and vice versa) can judge, the
     /// fraction lying clearly in front of what was measured. A right alignment has only a few
-    /// percent (silhouettes); a wrong one hides measured surface behind invented surface.
+    /// percent (silhouettes); a wrong one hides measured surface behind invented surface. 0 without
+    /// views, except in the results of [`crate::align_robust`], which estimates it then
+    /// ([`estimated_conflict`]).
     pub visibility_conflict: f32,
     /// Overlapping sample points.
     pub inliers: usize,
@@ -643,6 +647,72 @@ pub fn visibility(points: &[Vec3], views: &[View], tolerance_mm: f32) -> (usize,
         .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
 }
 
+/// Cell of the height map of [`stands_over`], mm, or the depth tolerance's half if that is more.
+const COLUMN_MM: f32 = 1.5;
+
+/// How much of `points` (moved by `t`) stands over what `other` shows from `side`, the direction it
+/// was mostly scanned from: (judged, over). A surface that faces the scanner and lies over the
+/// highest one it measured there would have been measured instead. Such a pose lays one scan's part
+/// over the other's bare turntable, or a part that was turned over on its wrong face. Only points
+/// well inside what `other` covers are judged; steps and edges do not count.
+fn stands_over(points: &[Oriented], other: &[Oriented], t: &Transform, side: Vec3, tolerance_mm: f32) -> (usize, usize) {
+    let e1 = side.any_orthonormal_vector();
+    let e2 = side.cross(e1);
+    let cell = COLUMN_MM.max(0.5 * tolerance_mm);
+    let flat = |p: Vec3| (p.dot(e1) / cell, p.dot(e2) / cell);
+    let (mut lo, mut hi) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN));
+    for &(p, _) in other {
+        let (u, v) = flat(p);
+        lo = (lo.0.min(u), lo.1.min(v));
+        hi = (hi.0.max(u), hi.1.max(v));
+    }
+    // One cell of border, so that the neighbours of every covered cell are on the map.
+    let (w, h) = ((hi.0 - lo.0).max(0.0) as usize + 3, (hi.1 - lo.1).max(0.0) as usize + 3);
+    if other.is_empty() || w * h > 4_000_000 {
+        return (0, 0);
+    }
+    let column = |p: Vec3| {
+        let (u, v) = flat(p);
+        let (i, j) = ((u - lo.0).floor() + 1.0, (v - lo.1).floor() + 1.0);
+        (i >= 1.0 && j >= 1.0 && i < (w - 1) as f32 && j < (h - 1) as f32).then_some((i as usize, j as usize))
+    };
+    let mut top = vec![f32::NEG_INFINITY; w * h];
+    for &(p, _) in other {
+        if let Some((i, j)) = column(p) {
+            let cell = &mut top[j * w + i];
+            *cell = cell.max(p.dot(side));
+        }
+    }
+    let m = t.to_mat4();
+    points
+        .par_iter()
+        .filter(|(_, n)| (t.rotation * *n).dot(side) > 0.5)
+        .filter_map(|&(p, _)| {
+            let q = m.transform_point3(p);
+            let (i, j) = column(q)?;
+            let around = (j - 1..=j + 1).flat_map(|j| (i - 1..=i + 1).map(move |i| (i, j))).map(|(i, j)| top[j * w + i]);
+            let (covered, highest) = around.fold((0, f32::NEG_INFINITY), |(n, high), h| (n + (h > f32::NEG_INFINITY) as usize, high.max(h)));
+            (covered >= 7).then_some(q.dot(side) > highest + tolerance_mm)
+        })
+        .fold(|| (0, 0), |(n, over), o| (n + 1, over + o as usize))
+        .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+}
+
+/// Fewest points either pass needs for [`estimated_conflict`] to say anything.
+const MIN_JUDGED: usize = 200;
+
+/// The visibility conflict of `transform` for passes without views, from the surfaces alone: the
+/// larger of the shares either pass puts over what the other one shows of the side it was scanned
+/// from ([`stands_over`]). `sides` are the directions the source and the target were mostly scanned
+/// from. The larger one, not the mean: a part over a bare turntable is a small share of the scan
+/// with the turntable in it.
+pub(crate) fn estimated_conflict(src: &[Oriented], tgt: &[Oriented], transform: &Transform, sides: (Option<Vec3>, Option<Vec3>), tolerance_mm: f32) -> f32 {
+    let share = |(judged, over): (usize, usize)| if judged < MIN_JUDGED { 0.0 } else { over as f32 / judged as f32 };
+    let over = |points: &[Oriented], other: &[Oriented], t: &Transform, side: Option<Vec3>| side.map_or(0.0, |s| share(stands_over(points, other, t, s, tolerance_mm)));
+    let (forward, back) = rayon::join(|| over(src, tgt, transform, sides.1), || over(tgt, src, &transform.inverse(), sides.0));
+    forward.max(back)
+}
+
 /// Each placed pass (pose `Some`) against the union of the other placed ones, in the project
 /// frame, measured on a `sample_mm` grid. The union carries a table plane only when it is a
 /// single pass. Results are keyed by the caller's id; fewer than two placed passes give none.
@@ -736,6 +806,28 @@ mod tests {
         let index = Index::new(target.iter().map(|p| p.0).collect());
         let grazing = fine_match_grazing(&lifted, &target, &index, &Transform::default(), 1.5, view);
         assert!(grazing.conflict > 0.08, "faces keep the strict tolerance: {grazing:?}");
+    }
+
+    /// A 60 x 60 mm turntable top with a block 12 mm high on it over `x`, seen from above.
+    fn block_on_a_table(x: std::ops::Range<i32>) -> PassCloud {
+        let high = |i: i32, j: i32| x.contains(&i) && (20..40).contains(&j);
+        let points = (0..60).flat_map(|i| (0..60).map(move |j| (i, j))).map(|(i, j)| (Vec3::new(i as f32, j as f32, if high(i, j) { 12.0 } else { 0.0 }), Vec3::Z)).collect();
+        PassCloud { points, views: Vec::new(), support: None }
+    }
+
+    #[test]
+    fn a_part_over_the_other_scans_bare_table_conflicts_without_views() {
+        let conflict = |a: &PassCloud, b: &PassCloud| estimated_conflict(&a.points, &b.points, &Transform::default(), (Some(Vec3::Z), Some(Vec3::Z)), 3.0);
+        let block = block_on_a_table(5..25);
+        assert!(conflict(&block, &block) < 0.01);
+        // The table agrees and the block moved: each scan's block stands over the other's table.
+        let moved = block_on_a_table(32..52);
+        assert!(evaluate(&block, &moved, &Transform::default(), QualityConfig::for_sample(1.0)).overlap > 0.7);
+        assert!(conflict(&block, &moved) > 0.1, "{}", conflict(&block, &moved));
+        // What the other scan does not cover says nothing.
+        let mut half = block.clone();
+        half.points.retain(|(p, _)| p.x > 28.0);
+        assert!(conflict(&half, &block) < 0.01 && conflict(&block, &half) < 0.01);
     }
 
     const WALL: f32 = 3.0;
