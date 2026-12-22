@@ -1012,7 +1012,7 @@ impl PassPipeline {
         // locates in an existing model that pose is not in the model's frame yet.
         self.depth.set_tracker_lost(tracker.lost_frames());
         self.depth.set_tracker_unconfirmed(tracker.has_unconfirmed());
-        self.depth.set_predicted_pose(if tracker.is_locating() { None } else { Some(tracker.predicted_pose()) });
+        self.depth.set_predicted_pose(self.trusted_prediction(tracker));
         let mut prepared = prepared;
         let had_turntable_volume = self.depth.turntable_object_volume().is_some();
         let _s = scancraft_core::prof::span("pl.geometry");
@@ -1311,7 +1311,7 @@ impl PassPipeline {
         if self.depth.selects_volume() && self.depth.turntable_region().is_none() {
             self.depth.set_tracker_lost(tracker.lost_frames());
             self.depth.set_tracker_unconfirmed(tracker.has_unconfirmed());
-            self.depth.set_predicted_pose(if tracker.is_locating() { None } else { Some(tracker.predicted_pose()) });
+            self.depth.set_predicted_pose(self.trusted_prediction(tracker));
             let _ = self.depth.process(frame);
         }
         let region = self.depth.turntable_region();
@@ -1329,6 +1329,17 @@ impl PassPipeline {
     /// True if this pipeline tracks against a stored marker map (a fixed map).
     pub fn tracks_marker_map(&self) -> bool {
         self.pose.as_ref().and_then(|p| p.marker_tracker()).is_some_and(|m| m.mode() == scancraft_markers::MapMode::Fixed)
+    }
+
+    /// Where the tracker expects the next frame, or `None` while that is not known in the pass's
+    /// world: the tracker still locates in a model it holds, or the pass tracks against a stored
+    /// marker map and no frame has been placed on it yet. A tracker without a model stands at
+    /// identity, which is the first frame's own frame but not the map's: the turntable volume
+    /// anchored there would lie beside the object for a map that was imported, or captured from
+    /// another place.
+    fn trusted_prediction(&self, tracker: &Tracker) -> Option<Transform> {
+        let unplaced = tracker.is_locating() || (self.tracks_marker_map() && !tracker.has_model());
+        (!unplaced).then(|| tracker.predicted_pose())
     }
 
     /// The marker tracker's map and recorded observations (Marker / Global Marker tracking), for
