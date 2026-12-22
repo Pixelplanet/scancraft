@@ -111,10 +111,13 @@ impl Fusion {
                     while let Ok(job) = rx.recv() {
                         let _s = scancraft_core::prof::span("fusion.job");
                         let mut bounds = (job.pose.translation, job.pose.translation);
+                        let insert = scancraft_core::prof::span("fusion.insert");
                         for chunk in job.points.chunks(CHUNK) {
                             insert_points(&mut model.lock().unwrap(), &job.pose, chunk, &mut bounds);
                         }
+                        drop(insert);
                         {
+                            let _finish = scancraft_core::prof::span("fusion.finish");
                             let mut m = model.lock().unwrap();
                             finish(&mut m, &job, bounds);
                             visible.store(m.len(), Ordering::Relaxed);
@@ -138,7 +141,14 @@ impl Fusion {
     }
 
     pub fn submit(&self, job: FuseJob) {
-        *self.pending.0.lock().unwrap() += 1;
+        let pending = {
+            let mut count = self.pending.0.lock().unwrap();
+            *count += 1;
+            *count
+        };
+        if scancraft_core::prof::enabled() && (pending == 10 || pending.is_multiple_of(50)) {
+            eprintln!("fusion outstanding {pending} jobs");
+        }
         if let Some(tx) = &self.tx {
             if tx.send(job).is_err() {
                 *self.pending.0.lock().unwrap() -= 1;

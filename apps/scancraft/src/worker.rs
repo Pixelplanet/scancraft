@@ -2047,7 +2047,7 @@ mod tests {
         capture.lock().unwrap().record.captures.push(Default::default());
         scancraft_core::prof::set_enabled(true);
         let task = rt.spawn(scan_worker(input, ui, worker, config, tracker.clone(),
-            Arc::new(AtomicBool::new(false)), live, Some((capture, 0)), MarkerPlan::default()));
+            Arc::new(AtomicBool::new(false)), live, Some((capture.clone(), 0)), MarkerPlan::default()));
         rt.spawn(async move { while updates.recv().await.is_some() {} });
         let start = Instant::now();
         for f in clip {
@@ -2060,6 +2060,10 @@ mod tests {
         rt.block_on(task).unwrap();
         tracker.lock().unwrap().flush();
         scancraft_core::prof::set_enabled(false);
+        let mut times: Vec<_> = capture.lock().unwrap().rows.iter().map(|r| r.proc_ms).collect();
+        times.sort_by(f32::total_cmp);
+        assert!(!times.is_empty());
+        println!("used {}, median {:.2} ms, p95 {:.2} ms", times.len(), times[times.len()/2], times[(times.len()-1)*95/100]);
         println!("input {frames}, feed {:.3}s, drain {:.3}s", stop.duration_since(start).as_secs_f64(), stop.elapsed().as_secs_f64());
         for (name, calls, ms) in scancraft_core::prof::take_report() {
             println!("PROF {name} calls {calls} total {ms:.0} ms mean {:.2}", ms / calls as f64);
