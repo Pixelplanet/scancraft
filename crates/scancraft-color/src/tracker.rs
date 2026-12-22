@@ -245,6 +245,9 @@ struct Observation {
 
 #[derive(Debug, Clone)]
 struct TrackKeyframe {
+    /// Stable id (a counter, never reused): correspondence export refers to keyframes by id,
+    /// not by their index in the deque (which shifts as old keyframes are dropped).
+    id: u32,
     pose: Transform,
     features: Vec<Feature>,
     world: Vec<Vec3>,
@@ -253,6 +256,11 @@ struct TrackKeyframe {
 pub struct ColorTracker {
     pub config: ColorTrackerConfig,
     keyframes: VecDeque<TrackKeyframe>,
+    next_keyframe_id: u32,
+    /// The last estimate's correspondences and camera, for the joint fit's colour rows
+    /// (stage S3; kept whether or not the estimate found a pose - brief item 1).
+    last_corrs: Vec<Corr>,
+    last_camera: Option<ColorCamera>,
     pending: Option<Observation>,
     /// Whether the pending frame's pose came from colour (only those may become keyframes).
     proposal: Option<Transform>,
@@ -278,8 +286,9 @@ struct Corr {
     norm: Vec2,
     sensor: Option<Vec3>,
     world: Vec3,
-    /// Index of the keyframe the world point came from (for [`ColorTrackCounters::static_consistent_matches`]).
-    kf: usize,
+    /// Id of the keyframe the world point came from (for [`ColorTrackCounters::static_consistent_matches`]
+    /// and the joint fit's colour rows).
+    keyframe: u32,
 }
 
 // Require angular support in two directions. A single line of print can
@@ -307,6 +316,9 @@ impl ColorTracker {
         Self {
             config,
             keyframes: VecDeque::new(),
+            next_keyframe_id: 0,
+            last_corrs: Vec::new(),
+            last_camera: None,
             pending: None,
             proposal: None,
             failures: 0,
@@ -323,6 +335,34 @@ impl ColorTracker {
 
     pub fn keyframe_count(&self) -> usize {
         self.keyframes.len()
+    }
+
+    /// The last estimate's colour matches as joint-fit constraints (stage S3, brief item 1):
+    /// `Some` when the estimate matched at least 8 features, with or without a pose - without
+    /// a pose the joint fit still gets the rows (its J2 start uses them), with
+    /// `proposal: None`. `pass_median_support` is the pipeline's running median of the
+    /// proposal support over the last 50 handed-over frames.
+    pub fn last_constraints(&self, pass_median_support: f32) -> Option<scancraft_slam::ColourConstraints> {
+        if self.last_corrs.len() < 8 {
+            return None;
+        }
+        let camera = self.last_camera.clone()?;
+        let obs = self
+            .last_corrs
+            .iter()
+            .map(|c| scancraft_slam::ColourObservation { world: c.world, norm: c.norm, keyframe: c.keyframe })
+            .collect();
+        let posed = self.proposal.is_some();
+        Some(scancraft_slam::ColourConstraints {
+            obs,
+            camera,
+            proposal: self.proposal,
+            proposal_support: if posed { self.last_stats.inliers } else { 0 },
+            // Without a pose there is no measured RMS: 2.0 px, the middle of the sigma clamp
+            // range [1, 3] the joint terms apply.
+            proposal_rms_px: if posed { self.last_stats.rms_px } else { 2.0 },
+            pass_median_support,
+        })
     }
 
     fn observe(&self, color: &ColorFrame, camera: &ColorCamera, depth: Option<&DepthMap>, cropped: bool) -> Observation {
@@ -408,9 +448,12 @@ impl ColorTracker {
             let Some((_, world, ki)) = hit else { continue };
             let px = obs.pixels[qi];
             let (x, y) = camera.undistort((px.x - k.cx) / k.fx, (px.y - k.cy) / k.fy);
-            corrs.push(Corr { norm: Vec2::new(x, y), sensor: obs.points[qi], world, kf: ki });
+            corrs.push(Corr { norm: Vec2::new(x, y), sensor: obs.points[qi], world, keyframe: self.keyframes[ki].id });
         }
         stats.matches = corrs.len();
+        // Stage S3: keep the matches for the joint fit's colour rows (with or without a pose).
+        self.last_corrs = corrs.clone();
+        self.last_camera = Some(camera.clone());
         self.pending = Some(obs);
         self.counters.estimates += 1;
 
@@ -450,7 +493,7 @@ impl ColorTracker {
                 // point appeared in the keyframe, while the keyframe's pose differs from the
                 // solved pose by >= 1 deg, did not move in the image although the pose did —
                 // static (desk) structure feeding colour.
-                let static_consistent = self.keyframes.get(c.kf).is_some_and(|kf| {
+                let static_consistent = self.keyframes.iter().find(|kf| kf.id == c.keyframe).is_some_and(|kf| {
                     kf.pose.rotation.angle_between(pose.rotation).to_degrees() >= 1.0 && {
                         let at_kf = kf.pose.rotation.inverse() * (c.world - kf.pose.translation);
                         let p = camera.sensor_to_color(at_kf);
@@ -546,7 +589,8 @@ impl ColorTracker {
             return;
         }
         let forced = self.last_stats.inliers < self.config.keyframe_min_inliers && !self.keyframes.is_empty() && !far_from_all;
-        self.keyframes.push_back(TrackKeyframe { pose: *pose, features, world });
+        self.keyframes.push_back(TrackKeyframe { id: self.next_keyframe_id, pose: *pose, features, world });
+        self.next_keyframe_id += 1;
         while self.keyframes.len() > self.config.max_keyframes {
             self.keyframes.pop_front();
         }
@@ -604,7 +648,8 @@ impl ColorTracker {
             return;
         }
         let forced = low_inliers && !self.keyframes.is_empty() && !far_from_all;
-        self.keyframes.push_back(TrackKeyframe { pose: q, features, world });
+        self.keyframes.push_back(TrackKeyframe { id: self.next_keyframe_id, pose: q, features, world });
+        self.next_keyframe_id += 1;
         while self.keyframes.len() > self.config.max_keyframes {
             self.keyframes.pop_front();
         }
@@ -638,6 +683,8 @@ impl ColorTracker {
         self.failures = 0;
         self.last_stats = ColorTrackStats::default();
         self.pending = None;
+        self.last_corrs = Vec::new();
+        self.last_camera = None;
     }
 }
 

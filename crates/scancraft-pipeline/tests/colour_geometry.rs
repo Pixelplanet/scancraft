@@ -410,8 +410,13 @@ fn parse_spec_accepts_s1_tokens_and_refuses_later_stages() {
     assert!(!o.edge_reject);
     assert_eq!(ColourGeometryOptions::parse("off").unwrap(), ColourGeometryOptions::off());
     assert_eq!(ColourGeometryOptions::parse("").unwrap(), ColourGeometryOptions::off());
+    // Stage 2 tokens are built now.
+    let o = ColourGeometryOptions::parse("anchor,edge,joint").unwrap();
+    assert!(o.joint && !o.veto_geometry_only);
+    let o = ColourGeometryOptions::parse("joint,veto").unwrap();
+    assert!(o.joint && o.veto_geometry_only && !o.anchor_at_proposal);
     // Later stages are not built yet: their tokens are refused, not silently ignored.
-    for token in ["guard", "joint", "veto", "cgate", "db"] {
+    for token in ["guard", "cgate", "db"] {
         assert!(ColourGeometryOptions::parse(token).is_err(), "{token} must be refused");
     }
     assert!(ColourGeometryOptions::parse("nonsense").is_err());

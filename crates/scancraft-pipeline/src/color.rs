@@ -15,7 +15,8 @@
 use crate::{FrameGeometry, PoseEstimator};
 use scancraft_color::{ColorTracker, ColorTrackerConfig};
 use scancraft_core::{SensorFrame, Transform};
-use scancraft_slam::{HintKind, PoseHint, TrackingState, TrackingStatus};
+use scancraft_slam::{ColourConstraints, HintKind, PoseHint, TrackingState, TrackingStatus};
+use std::collections::VecDeque;
 
 /// What the colour estimator did, for tests and diagnostics: how many estimates it produced,
 /// how many it handed to the tracker (as fixed or as priors) and how many it withheld.
@@ -119,6 +120,14 @@ pub struct ColorPoseEstimator {
     first_step: bool,
     /// What the last estimate did with its frame (S0 diagnostics, [`PoseEstimator::colour_record`]).
     last_record: Option<ColourFrameRecord>,
+    /// The last estimate's colour matches for the joint fit (stage S3), exported only when the
+    /// joint stage is armed and the estimate was handed over (not withheld).
+    last_constraints: Option<ColourConstraints>,
+    /// Proposal support (inliers) of the last 50 handed-over frames, for the running median
+    /// the constraints' `confident()` test compares against.
+    support_history: VecDeque<usize>,
+    /// Export the matches at all (the pipeline arms this when the joint stage is on).
+    joint_export: bool,
 }
 
 impl ColorPoseEstimator {
@@ -142,7 +151,25 @@ impl ColorPoseEstimator {
             stats: ColourEstimatorStats::default(),
             first_step: true,
             last_record: None,
+            last_constraints: None,
+            support_history: VecDeque::new(),
+            joint_export: false,
         }
+    }
+
+    /// Arm the export of the frame's colour matches for the joint fit (stage S3).
+    pub fn set_joint_export(&mut self, on: bool) {
+        self.joint_export = on;
+    }
+
+    /// The running median of the proposal support over the last 50 handed-over frames.
+    fn pass_median_support(&self) -> f32 {
+        if self.support_history.is_empty() {
+            return 0.0;
+        }
+        let mut h: Vec<usize> = self.support_history.iter().copied().collect();
+        let mid = h.len() / 2;
+        *h.select_nth_unstable(mid).1 as f32
     }
 }
 
@@ -161,6 +188,7 @@ impl PoseEstimator for ColorPoseEstimator {
 
     fn estimate(&mut self, frame: &SensorFrame, geometry: &FrameGeometry, last_pose: &Transform) -> Option<PoseHint> {
         self.last_record = None;
+        self.last_constraints = None;
         // Review finding F4: the colour-geometry switches act on NoSupport passes only. The
         // volume is set before every estimate (lib.rs), so this picks the config for this frame:
         // cropped/supported passes run the legacy config exactly (bit-identical to before S1).
@@ -193,6 +221,12 @@ impl PoseEstimator for ColorPoseEstimator {
             rms_px: s.rms_px,
             accept: scancraft_color::AcceptEvent::default(),
         });
+        // Stage S3 (brief item 1): the frame's matches reach the joint fit with or without a
+        // pose, as long as there are >= 8 of them. Not on a capture-volume pass (the joint
+        // fit is not armed there either - review F4 scoping).
+        if self.joint_export && self.volume.is_none() {
+            self.last_constraints = self.tracker.last_constraints(self.pass_median_support());
+        }
         let pose = pose?;
         self.stats.estimates += 1;
         self.stats.last_inliers = s.inliers;
@@ -223,6 +257,7 @@ impl PoseEstimator for ColorPoseEstimator {
                     r.withheld = true;
                 }
                 self.tracker.reject();
+                self.last_constraints = None;
                 return None;
             }
         }
@@ -234,7 +269,16 @@ impl PoseEstimator for ColorPoseEstimator {
         if let Some(r) = self.last_record.as_mut() {
             r.kind = Some(kind);
         }
+        // The proposal support joins the running median (handed-over frames only).
+        self.support_history.push_back(s.inliers);
+        if self.support_history.len() > 50 {
+            self.support_history.pop_front();
+        }
         Some(PoseHint { pose, kind })
+    }
+
+    fn colour_constraints(&self) -> Option<ColourConstraints> {
+        self.last_constraints.clone()
     }
 
     fn colour_stats(&self) -> Option<ColourEstimatorStats> {
@@ -273,6 +317,8 @@ impl PoseEstimator for ColorPoseEstimator {
     fn restart(&mut self) {
         self.tracker.reset();
         self.first_step = true;
+        self.last_constraints = None;
+        self.support_history.clear();
     }
 }
 
