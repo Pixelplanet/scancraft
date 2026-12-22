@@ -618,7 +618,7 @@ pub fn fit_from(source: &PassCloud, targets: &[PassCloud], start: &Transform, be
     };
     let from_start = |c: &Candidate| Agreement::between(start, &c.alignment.transform, &probe);
     let hand = bench.candidate(*start, fine_mm, false);
-    // Why a result does not count. One that scores nothing never does.
+    // Why a result does not count.
     let left = |c: &Candidate, hand: &Candidate| -> Option<LeftBecause> {
         left_placement(start, before, &c.alignment.transform, &probe, own.as_ref(), config.limits)
             .or_else(|| (hand.score() >= NO_SCORE && hand.score() > c.score() && !from_start(c).within(SAME_DEG, SAME_MM)).then_some(LeftBecause::Worse))
@@ -627,7 +627,10 @@ pub fn fit_from(source: &PassCloud, targets: &[PassCloud], start: &Transform, be
     // a Poor fit last whatever its score, and on a plate full of holes the right one is Poor (the
     // walls of the holes face each other), one row of holes further along it is not.
     let choose = |held: &[Candidate], hand: &Candidate| -> Option<Candidate> {
-        let mut counting = held.iter().filter(|c| c.score() >= NO_SCORE && left(c, hand).is_none());
+        // One that scores nothing counts only while nothing else scores either: with the right place
+        // out of reach, whatever lies within the limits is no fit.
+        let scored = held.iter().any(|c| c.score() >= NO_SCORE);
+        let mut counting = held.iter().filter(|c| (c.score() >= NO_SCORE || !scored) && left(c, hand).is_none());
         let first = *counting.next()?;
         let far = from_start(&first).offset_mm;
         Some(counting.filter(|c| c.score() > first.score().max(NO_SCORE) && from_start(c).offset_mm < far).max_by(|a, b| a.score().total_cmp(&b.score())).copied().unwrap_or(first))
