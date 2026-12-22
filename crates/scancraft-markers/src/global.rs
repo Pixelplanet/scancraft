@@ -6,6 +6,8 @@
 //! poses jointly (least squares over every observation) and the map is saved as JSON.
 //! Phase 2: load the map and track against it unchanged ([`GlobalMarkerSession::phase2`]).
 
+pub mod pass_refine;
+
 use crate::map::{MarkerMap, SharedMarkerMap};
 use crate::tracker::{FrameObservation, MarkerTracker, MarkerTrackerConfig, SharedObservations};
 use glam::Vec3;

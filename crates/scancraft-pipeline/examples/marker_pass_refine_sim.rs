@@ -1,28 +1,72 @@
 //! Refinement of finished marker passes on the simulator: every scene is run through the real
-//! pipeline and tracker with several noise seeds and compared with the truth.
+//! pipeline and tracker with several noise seeds, refined, rebuilt and compared with the truth
+//! before and after.
 //!
-//! `cargo run --release -p scancraft-pipeline --example marker_pass_refine_sim -- [--scenes <part of a name>|...] [--seeds 3]`
+//! `cargo run --release -p scancraft-pipeline --example marker_pass_refine_sim -- [--scenes a|b]
+//! [--seeds 3] [--weights equal,118,50] [--shard i/n] [--no-surface] [--tsv file]`
+//!
+//! `--scenes`: only scenes whose name contains one of the parts. `--weights`: the noise shapes to
+//! try (`equal`, or a stereo baseline in mm). `--shard`: every n-th scene, so that several
+//! processes can share the work. The whole table takes about half an hour of one process.
 
 #[path = "../tests/support/marker_pass_sim.rs"]
 mod sim;
 
+use scancraft_markers::global::pass_refine::{refine_pass, PassRefineConfig, PassRefineOutcome, PassRefineReport, PoseCorrections};
 use sim::*;
+use std::fmt::Write as _;
 use std::time::Instant;
+
+/// Everything measured about one pass at one set of poses.
+struct Measured {
+    first: PoseError,
+    fitted: PoseError,
+    map: MapError,
+    surface: SurfaceError,
+}
+
+fn measure(pass: &SimPass, poses: &[scancraft_core::Transform], map: &scancraft_markers::MarkerMap, cloud: Option<&[scancraft_core::Point3D]>, reference: Option<&Reference>) -> Measured {
+    let fit = best_fit(poses, &pass.truth);
+    Measured {
+        first: pose_error_first(poses, &pass.truth),
+        fitted: pose_error(poses, &pass.truth, &fit),
+        map: map_error(map, &fit, 10),
+        surface: reference.zip(cloud).map_or(SurfaceError::default(), |(r, c)| r.judge(&placed(c, &fit))),
+    }
+}
+
+fn row(m: &Measured) -> String {
+    let (a, b, s) = (&m.first, &m.fitted, &m.surface);
+    format!(
+        "(a) {:.2}/{:.2} (b) {:.3}/{:.3} {:.3}/{:.3} {:.3}/{:.3} | map {:.3} {:.3} {}+{} x{} t{} | surf {:.3} {:.3} {:.4} far {:.3} {}",
+        a.deg.worst, a.mm.worst, b.deg.rms, b.mm.rms, b.deg.p95, b.mm.p95, b.deg.worst, b.mm.worst,
+        m.map.rms, m.map.worst, m.map.on, m.map.off, m.map.doubles, m.map.table, s.median, s.p95, s.coverage, s.far, s.points
+    )
+}
+
+/// The same numbers for a script: tab separated.
+fn cells(m: &Measured) -> String {
+    let (a, b, s) = (&m.first, &m.fitted, &m.surface);
+    let mut out = String::new();
+    for v in [a.deg.rms, a.mm.rms, a.deg.p95, a.mm.p95, a.deg.worst, a.mm.worst, b.deg.rms, b.mm.rms, b.deg.p95, b.mm.p95, b.deg.worst, b.mm.worst, m.map.rms, m.map.worst] {
+        let _ = write!(out, "\t{v:.4}");
+    }
+    let _ = write!(out, "\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.5}\t{:.5}\t{}", m.map.on, m.map.off, m.map.doubles, m.map.table, s.median, s.p95, s.coverage, s.far, s.points);
+    out
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let filter = value("--scenes").unwrap_or_default();
     let seeds: u64 = value("--seeds").and_then(|s| s.parse().ok()).unwrap_or(3);
+    let weights = value("--weights").unwrap_or_else(|| "equal".into());
     let quick = args.iter().any(|a| a == "--no-surface");
-    println!("scene seed | stored lost idle recorded | (a) worst | (b) rms p95 worst | floor rms worst | map rms worst on+off doubles table | surface med p95 cover far");
-    // `--shard i/n`: every n-th scene, so several processes can share the work.
     let (shard, shards) = value("--shard").and_then(|s| s.split_once('/').and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)))).unwrap_or((0, 1));
+    let mut tsv = value("--tsv").map(|p| std::fs::File::create(p).expect("--tsv file"));
+    println!("pose errors deg/mm at the object: (a) worst, relative to the first frame; (b) RMS, 95 %, worst after one best fit. map: RMS, worst mm, on+off a true sticker, x pairs under 5 mm, t table stickers. surf: median, 95 % mm, coverage, share far off, points");
     for (k, scene) in all_scenes().into_iter().enumerate() {
-        if k % shards.max(1) != shard {
-            continue;
-        }
-        if !filter.is_empty() && !filter.split('|').any(|f| scene.name.contains(f)) {
+        if k % shards.max(1) != shard || !(filter.is_empty() || filter.split('|').any(|f| scene.name.contains(f))) {
             continue;
         }
         let t = Instant::now();
@@ -30,32 +74,57 @@ fn main() {
         let mut reference = (!quick).then(|| Reference::new(&scene, &frames));
         eprintln!("{}: rendered in {:.1} s", scene.name, t.elapsed().as_secs_f32());
         for seed in 1..=seeds {
-            let t = Instant::now();
             let pass = run_pass(&scene, &frames, seed);
-            let ran = t.elapsed().as_secs_f32();
             let poses = pass.poses();
             let live = pass.tracker.fused_points();
             // The control costs a rebuild: once per scene.
-            let same = if seed == 1 { same_cloud(&live, &rebuilt(&pass, &poses).fused_points()).to_string() } else { "-".into() };
-            let fit = best_fit(&poses, &pass.truth);
-            let a = pose_error_first(&poses, &pass.truth);
-            let b = pose_error(&poses, &pass.truth, &fit);
-            let f = floor(&frames, &pass, seed);
-            let m = map_error(&pass.map, &fit, 10);
-            let s = reference.as_mut().map_or(SurfaceError::default(), |r| {
+            if seed == 1 && !quick {
+                assert!(same_cloud(&live, &rebuilt(&pass, &poses).fused_points()), "{}: rebuilding unchanged frames gives another cloud", scene.name);
+            }
+            if let Some(r) = reference.as_mut() {
                 r.keep_reached(&placed(&rebuilt(&pass, &pass.truth).fused_points(), &Rigid::IDENTITY));
-                r.judge(&placed(&live, &fit))
-            });
-            println!(
-                "{:<22} {seed} | {:>3} {:>3} {:>3} {:>3} | {:.2}/{:.1} | {:.3}/{:.3} {:.3}/{:.3} {:.3}/{:.3} | {:.3}/{:.3} {:.3}/{:.3} | {:.3} {:.3} {}+{} {} {} | {:.3} {:.3} {:.4} {:.4} {} | control {same} | {ran:.1}+{:.1} s",
-                scene.name, pass.stored.len(), pass.lost, pass.idle, pass.observations.len(),
-                a.deg.worst, a.mm.worst,
-                b.deg.rms, b.mm.rms, b.deg.p95, b.mm.p95, b.deg.worst, b.mm.worst,
-                f.deg.rms, f.mm.rms, f.deg.worst, f.mm.worst,
-                m.rms, m.worst, m.on, m.off, m.doubles, m.table,
-                s.median, s.p95, s.coverage, s.far, s.points,
-                t.elapsed().as_secs_f32() - ran,
-            );
+            }
+            let f = floor(&frames, &pass, seed);
+            let before = measure(&pass, &poses, &pass.map, Some(&live), reference.as_ref());
+            println!("{:<22} {seed} before      {} | floor {:.3}/{:.3} worst {:.3}/{:.3} | stored {} lost {} recorded {}", scene.name, row(&before), f.deg.rms, f.mm.rms, f.deg.worst, f.mm.worst, pass.stored.len(), pass.lost, pass.observations.len());
+            for w in weights.split(',') {
+                let cfg = PassRefineConfig { baseline_mm: w.parse().ok(), ..Default::default() };
+                let t = Instant::now();
+                let outcome = refine_pass(&pass.map, &pass.observations, &cfg);
+                let took = t.elapsed().as_secs_f32();
+                let r: PassRefineReport = outcome.report().clone();
+                let (h, s) = (r.holdout, scene.name.as_str());
+                let mut note = format!(
+                    "{took:.3} s, {} rounds, outliers {}/{}, joined {}, left-out {:.4} -> {:.4} p95 {:.4} -> {:.4}, sticker shift max {:.2}",
+                    r.iterations, r.outliers, r.sightings, r.joined, h.median_before, h.median_after, h.p95_before, h.p95_after, r.max_sticker_shift_mm
+                );
+                let (verdict, after) = match &outcome {
+                    PassRefineOutcome::Unchanged { reason, .. } => (reason.to_string(), None),
+                    PassRefineOutcome::Refined(refined) => {
+                        let c = PoseCorrections::new(refined, |i| pass.times.get(&i).map(|t| *t as f64));
+                        let (keyframes, applied) = c.apply(pass.tracker.keyframes(), &pass.stored_times()).expect("a time for every stored frame");
+                        let _ = write!(note, ", frames: jumps {} ends {} gaps {} moved {:.2} (max {:.2}), 3-sticker refused {}", applied.jumps, applied.ends, applied.long_gaps, applied.median_shift_mm, applied.max_shift_mm, c.disagreeing);
+                        let new: Vec<_> = keyframes.iter().map(|k| k.pose).collect();
+                        let cloud = (!quick).then(|| scancraft_slam::Tracker::from_keyframes(pass.tracker.config.clone(), keyframes).fused_points());
+                        ("refined".to_string(), Some(measure(&pass, &new, &refined.map, cloud.as_deref(), reference.as_ref())))
+                    }
+                };
+                match &after {
+                    Some(m) => println!("{s:<22} {seed} {w:<11} {} | {note}", row(m)),
+                    None => println!("{s:<22} {seed} {w:<11} unchanged: {verdict} | {note}"),
+                }
+                if let Some(f_out) = tsv.as_mut() {
+                    use std::io::Write as _;
+                    let after = after.as_ref().unwrap_or(&before);
+                    writeln!(
+                        f_out,
+                        "{s}\t{seed}\t{w}\t{}\t{took:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}{}{}",
+                        if verdict == "refined" { 1 } else { 0 }, h.median_before, h.median_after, h.p95_before, h.p95_after, r.outliers, r.joined,
+                        f.deg.rms, f.mm.rms, f.deg.worst, f.mm.worst, cells(&before), cells(after)
+                    )
+                    .expect("write --tsv");
+                }
+            }
         }
     }
 }
