@@ -50,7 +50,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--tune" => args.settings.tune = Some(value()?),
             "--trace" => args.trace = Some(PathBuf::from(value()?)),
             "--list" => {
-                for c in cases::all_cases().iter().chain([&cases::check_case()]) {
+                for c in cases::all_cases().iter().chain(&cases::extra_cases()) {
                     println!("{}{}", c.name, if c.quick { " (quick)" } else { "" });
                 }
                 return Ok(None);
@@ -70,7 +70,7 @@ fn select(args: &Args) -> Result<Vec<Case>, String> {
     let Some(only) = &args.only else {
         return Ok(all.into_iter().filter(|c| c.quick || !args.quick).collect());
     };
-    let mut known: Vec<Case> = all.into_iter().chain([cases::check_case()]).collect();
+    let mut known: Vec<Case> = all.into_iter().chain(cases::extra_cases()).collect();
     // Any case can be named with `-clean`: is it the noise, or the motion itself?
     let clean: Vec<Case> = known.iter().filter(|c| c.noisy).map(|c| Case { name: format!("{}-clean", c.name), noisy: false, quick: false, ..c.clone() }).collect();
     let extra: Vec<Case> = clean.into_iter().filter(|c| !known.iter().any(|k| k.name == c.name)).collect();

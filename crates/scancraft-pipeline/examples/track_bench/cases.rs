@@ -320,6 +320,9 @@ impl<'a> Scene<'a> {
 pub enum Track {
     Feature,
     Color,
+    /// Color on a turntable pass that is told it has no turntable plane. The colour + geometry
+    /// options act on nothing else, and the simulator's plane is always found.
+    ColorNoSupport,
     Marker,
     /// Marker with the waiting-frame path of a USB scanner (without its 16 ms lag, which the
     /// simulator does not have).
@@ -340,7 +343,7 @@ impl Track {
     pub fn mode(self) -> TrackingMode {
         match self {
             Track::Feature => TrackingMode::Feature,
-            Track::Color => TrackingMode::Color,
+            Track::Color | Track::ColorNoSupport => TrackingMode::Color,
             Track::Marker | Track::MarkerUsb | Track::MarkerAuto | Track::Standin => TrackingMode::Marker,
             Track::GlobalBuild | Track::GlobalTrue | Track::GlobalCaptured(_) => TrackingMode::GlobalMarker,
         }
@@ -354,6 +357,7 @@ impl Track {
         match self {
             Track::Feature => "feature",
             Track::Color => "color",
+            Track::ColorNoSupport => "color-nosupport",
             Track::Marker => "marker",
             Track::MarkerUsb => "marker-usb",
             Track::MarkerAuto => "marker-auto",
@@ -414,9 +418,14 @@ pub fn all_cases() -> Vec<Case> {
     cases
 }
 
-/// The case that repeats a row of `examples/turntable_markers.rs`; in no set.
-pub fn check_case() -> Case {
-    Case { name: CHECK_CASE.into(), track: Track::Marker, motion: CHECK_MOTION, noisy: false, quick: false }
+/// Cases in no set, only reachable by name: the one that repeats a row of
+/// `examples/turntable_markers.rs`, and those the colour + geometry options act on.
+pub fn extra_cases() -> Vec<Case> {
+    let mut cases = vec![Case { name: CHECK_CASE.into(), track: Track::Marker, motion: CHECK_MOTION, noisy: false, quick: false }];
+    for motion in ["table-normal", "vase"] {
+        cases.push(Case { name: format!("color-nosupport-{motion}"), track: Track::ColorNoSupport, motion, noisy: true, quick: false });
+    }
+    cases
 }
 
 /// Deliberately worse settings, to prove that the benchmark notices them.
@@ -472,6 +481,18 @@ fn apply_tune(options: &mut PipelineOptions, spec: &str) -> Result<(), String> {
     Err("this build has no colour + geometry options (--tune); build it with tools/eval/track.sh".into())
 }
 
+/// Tells the pipeline there is no turntable plane (an option as old as the colour + geometry ones).
+#[allow(unexpected_cfgs, unused_variables)]
+fn force_no_support(options: &mut PipelineOptions) -> Result<(), String> {
+    #[cfg(colour_geometry)]
+    {
+        options.turntable.force_no_support = true;
+        Ok(())
+    }
+    #[cfg(not(colour_geometry))]
+    Err("this build cannot switch the turntable plane off; build it with tools/eval/track.sh".into())
+}
+
 /// A marker map captured on a motion.
 pub struct CapturedMap {
     pub map: MarkerMap,
@@ -507,6 +528,9 @@ fn setup(case: &Case, motion: &Motion, map: Option<MarkerMap>, run: &RunSettings
     let mut options = PipelineOptions { laser: LaserPlanesChoice::Online, ..PipelineOptions::default() };
     if let Some(map) = map {
         options.global_markers = GlobalMarkerStep::Track(map);
+    }
+    if case.track == Track::ColorNoSupport {
+        force_no_support(&mut options)?;
     }
     let timing = (case.track == Track::MarkerUsb).then(|| DepthTiming { offset_ms: 0.0, ..DepthTiming::pop4_usb() });
     if timing.is_some() {
@@ -614,7 +638,7 @@ impl<'a> Feed<'a> {
     fn new(scene: &'a Scene<'a>, track: Track, noise_seed: Option<u64>, imu: bool) -> Self {
         let n = scene.frames.len();
         let dropped = noise_seed.map_or_else(|| vec![false; n], |s| noise::dropped_frames(s, n));
-        Self { scene, noise_seed, dropped, pair: track.uses_markers(), colour: track == Track::Color, imu }
+        Self { scene, noise_seed, dropped, pair: track.uses_markers(), colour: track.mode() == TrackingMode::Color, imu }
     }
 
     /// Frame `k`, or `None` if it never arrives.
