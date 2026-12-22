@@ -90,6 +90,11 @@ pub fn arrow_axes(view: &glam::Mat4) -> [(usize, f32); 3] {
     [(r, sign(right[r])), (u, sign(up[u])), (b, sign(back[b]))]
 }
 
+/// mm or degrees one press of an arrow key moves or turns the pass.
+pub fn arrow_step(shift: bool) -> f32 {
+    if shift { 10.0 } else { 1.0 }
+}
+
 impl HandPlacing {
     /// Project <- pass as the card has it, once what it needs is known.
     fn pose(&self, tool: Tool) -> Option<Transform> {
@@ -897,13 +902,13 @@ mod tests {
         let (mut app, _) = two_scans(Transform::default());
         open(&mut app, Tool::MoveTurn(2));
         let [(right, sign), _, _] = arrow_axes(&app.camera.view_matrix());
-        app.hand_key(0, 1.0);
-        app.hand_key(0, 0.1);
-        assert!((app.hand.as_ref().unwrap().move_mm[right] - 1.1 * sign).abs() < 1e-5);
+        app.hand_key(0, arrow_step(false));
+        app.hand_key(0, arrow_step(true));
+        assert!((app.hand.as_ref().unwrap().move_mm[right] - 11.0 * sign).abs() < 1e-5, "1 mm, with Shift 10");
         app.hand.as_mut().unwrap().keys_turn = true;
         app.hand_key(0, -1.0);
         let h = app.hand.as_ref().unwrap();
-        assert!((h.turn_deg[right] + sign).abs() < 1e-5 && (h.move_mm[right] - 1.1 * sign).abs() < 1e-5);
+        assert!((h.turn_deg[right] + sign).abs() < 1e-5 && (h.move_mm[right] - 11.0 * sign).abs() < 1e-5);
     }
 
     /// Item 10: the `--auto` steps, through the script.
@@ -913,10 +918,11 @@ mod tests {
             let ctx = egui::Context::default();
             let mut script = crate::dev::Script::new(steps);
             let t0 = Instant::now();
-            while script.active() && t0.elapsed() < Duration::from_secs(120) {
+            while script.active() && t0.elapsed() < Duration::from_secs(600) {
                 script.skip_cooldown();
                 script.tick(app, &ctx);
                 app.poll_jobs();
+                std::thread::sleep(Duration::from_millis(5));
             }
             assert!(!script.active(), "the script hangs: {}", app.status);
             finish_job(app);
