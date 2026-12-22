@@ -693,6 +693,35 @@ fn cg_sc2_s1_plan_criteria() {
     assert!(s.lost <= b.lost, "plan: lost {} > baseline {}", s.lost, b.lost);
 }
 
+/// Review finding F6: restarts re-anchor the colour map at the ICP (final) pose — the very
+/// lag S1 removes — and rise sharply under S1 (SC2 1 -> 13, SC3 2 -> 33, SHT 1 -> 14 at the
+/// final config; report Review section). The reviewer's suggested budget is asserted here:
+/// restarts at most 2x baseline. Marked known-failing: both candidate mitigations were
+/// implemented and measured during the review run — `match_keyframes` 3 -> 5 (kept; it improves
+/// the SC2 ratio but does not reduce restarts) and a longer restart streak 5 -> 15 (reverted:
+/// ratio 0.520 -> 0.392, fused_wrong 40 -> 48) — and the rise remains open. The bursts that
+/// trigger restarts come from the sim's NoSupport colour under-read making proposal-anchored
+/// keyframes mutually inconsistent (the same fidelity gap as F1), and each restart re-bakes
+/// lag at the final pose. The test goes green when the mechanism or the scene meets the
+/// budget; until then it fails loudly. Owner: watch the `Restart` accept kind and the
+/// `refused_*` counters in colour_diag.csv on the live replays.
+#[test]
+#[ignore = "known failing: S1 restarts exceed 2x baseline on the SC2 sim scene (map re-anchors at the ICP pose; see report Review section F6)"]
+fn cg_sc2_s1_restart_budget() {
+    let base = run_scene(&sc2(480), &off());
+    let s1 = run_scene(&sc2(480), &anchor_edge());
+    print_run("SC2 baseline", &base);
+    print_run("SC2 S1 (anchor,edge)", &s1);
+    let rb = base.counters.map_or(0, |c| c.restarts);
+    let rs = s1.counters.map_or(0, |c| c.restarts);
+    assert!(
+        rs <= 2 * rb,
+        "review F6: restarts {} > 2x baseline {} (map re-anchors at the ICP pose)",
+        rs,
+        rb
+    );
+}
+
 /// The fast-scene acceptance (SC3, SXC): turn ratio not worse than baseline by more than 0.01,
 /// lost <= baseline, and the forced-low-inliers keyframes fall at least 3x per 10 deg of turn.
 /// Both scenes meet these at the tuned texture (numbers in report section 6).

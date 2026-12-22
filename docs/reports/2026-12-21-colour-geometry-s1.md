@@ -512,7 +512,7 @@ at the old gate (fused_wrong 40 instead of 44). Live deviations are expected far
 shares 0.50-1.00 of a ~0.3-1°/frame step ⇒ ~0.1-0.3°), so the gate should rarely fire live; the
 owner's A/B confirms.
 
-### F6 (medium) — restarts re-anchor at the ICP pose and rise — held, mitigations measured, behaviour kept and flagged
+### F6 (medium) — restarts re-anchor at the ICP pose and rise — held, mitigations measured, budget asserted known-failing
 
 Both candidate mitigations were implemented and measured during run 2. `match_keyframes`
 3 → 5 in the anchored mode: **kept** (committed; spaced keyframes sit further apart in pose, so
@@ -520,7 +520,11 @@ the anchored mode matches more of them) but it did not reduce restarts. Lengthen
 streak 5 → 15: **reverted** after measuring — on SC2 anchor+edge it made things worse (ratio
 0.520 → 0.392, fused_wrong 40 → 48): the stale map is kept longer during failure bursts than the
 restart costs. (Both measurements were run-2 experiments on scratch builds; the committed tree
-keeps streak 5, and the in-tree ablation test pins the final-config numbers below.) The restart
+keeps streak 5, and the in-tree ablation test pins the final-config numbers below.) The reviewer's
+suggested budget is now asserted in the new **`cg_sc2_s1_restart_budget`** (restarts ≤ 2×
+baseline on SC2), marked known-failing exactly like F1's plan-criteria test: it fails loudly
+("restarts 13 > 2x baseline 1") instead of being asserted away, and goes green when the
+mechanism or the scene meets the budget. The restart
 behaviour is therefore unchanged and the rise (final suite: SC2 1 → 13, SC3 2 → 33, SHT 1 → 14)
 is **open**: the estimate-failure bursts that trigger restarts come from the sim's NoSupport
 colour under-read making proposal-anchored keyframes mutually inconsistent (a fidelity-gap
@@ -587,20 +591,24 @@ All runs `--release` on Linux, final binary (HEAD of this branch), single-thread
 - Workspace suites `cargo test --release -p scancraft-color -p scancraft-slam -p scancraft-driver
   -p scancraft-pipeline`: **0 failed** — color 15, slam 109, driver 70 (incl. the default-scene
   hash test), pipeline lib 96 + 2 ignored, colour_geometry non-ignored 4 (smoke, options parse,
-  DotsPose-off, and the new drift-metric unit test) + 19 ignored, mock_turntable 16,
+  DotsPose-off, and the new drift-metric unit test) + 20 ignored, mock_turntable 16,
   tracking_gates 9, turntable_table_markers 10, global_marker_map 2 + 1 ignored,
   laser_metro_prepared 2, laser_pose_led 3, parallel_frames 1.
 - App `cargo test --release -p scancraft --bin scancraft -- --skip discovery`: **696 passed,
   0 failed**, 29 ignored. `cargo test --release -p scancraft --test e2e_pipeline_test`:
   1 passed.
-- Ignored cg_ suite, single-threaded on an idle sandbox: `cargo test --release -p
-  scancraft-pipeline --test colour_geometry -- --ignored --nocapture --test-threads=1` —
-  **18 passed, 1 failed** (3058 s). The one failure is the intended known-failing
-  `cg_sc2_s1_plan_criteria` ("plan: proposals' own turn ratio 0.496 not within [0.97, 1.03]");
-  every other scene test passes, including the new ablation tests and the bit-identity asserts
-  on SXC, SCS and the Feature twins. All numbers in the table above come from this run.
+- Ignored cg_ suite, single-threaded on an idle sandbox, final binary (HEAD): `cargo test
+  --release -p scancraft-pipeline --test colour_geometry -- --ignored --nocapture
+  --test-threads=1` — **18 passed, 2 failed** (3250 s). Both failures are the intended
+  known-failing tests: `cg_sc2_s1_plan_criteria` ("plan: proposals' own turn ratio 0.496 not
+  within [0.97, 1.03]") and `cg_sc2_s1_restart_budget` ("review F6: restarts 13 > 2x baseline
+  1"); every other scene test passes, including the new ablation tests and the bit-identity
+  asserts on SXC, SCS and the Feature twins. All numbers in the table above come from this run
+  and reproduce exactly across repeated runs.
 - Fail-before evidence for the new tests (checked during run 2 against the pre-fix code):
   the drift-metric unit test counts 0 pairs under the old signed comparison; the
-  biased-proposal test is accepted under the old 1.5° gate; `cg_sxc_ablation_...` panicked
-  before the F4 pipeline fix (withheld 164 vs 21, restarts 25 vs 3) and now asserts
-  bit-identity; the SXC/SCS bit-identity asserts fail while S1 is active on cropped passes.
+  biased-proposal test fails under the old 1.5° gate (the 1.0° bias is accepted there);
+  `cg_sxc_ablation_...` panicked before the F4 pipeline fix (withheld 164 vs 21, restarts 25
+  vs 3) and now asserts bit-identity; the SXC/SCS bit-identity asserts fail while S1 is active
+  on cropped passes. The two known-failing tests (F1, F6) fail on the current code by design
+  and go green when their criteria are met.
