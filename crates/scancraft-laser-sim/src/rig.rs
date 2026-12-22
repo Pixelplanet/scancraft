@@ -178,13 +178,19 @@ fn blank_model() -> MetroModel {
     MetroModel::parse(&b).expect("a valid layout")
 }
 
+/// How far the nominal model is off the sheets, px. The recorded one misses the sheets fitted to
+/// it by 0.05 to 0.5 px (median per line), more at the ends of the depth range.
+fn model_error(line: usize, v: f64, z: f64) -> f64 {
+    0.35 * (v / 150.0 + 1.7 * line as f64).sin() + 0.15 * (z - 280.0) / 100.0
+}
+
 /// The factory model a calibration of `lights` would store: per line and row band the quadratic
-/// `u_left = f(u_right, v)` fitted to points of the sheet. Like the real file it is close to the
-/// sheets, not equal to them.
+/// `u_left = f(u_right, v)` fitted to points of the sheet, off by [`model_error`]: the code under
+/// test must not be given the truth.
 pub fn model_of(rig: &SimRig, lights: &Lights) -> MetroModel {
     let mut model = blank_model();
     for (section, sheets) in model.sections.iter_mut().zip(&lights.cross) {
-        for (block, sheet) in section.blocks.iter_mut().zip(sheets) {
+        for (line, (block, sheet)) in section.blocks.iter_mut().zip(sheets).enumerate() {
             for (s, seg) in block.left_from_right.iter_mut().enumerate() {
                 let v0 = s as f64 * metro::SEGMENT_ROWS;
                 let mut rows = Vec::new();
@@ -194,7 +200,7 @@ pub fn model_of(rig: &SimRig, lights: &Lights) -> MetroModel {
                         let z = 180.0 + 20.0 * j as f64;
                         let p = sheet.at((v - rig.cy) / rig.f, z);
                         let ((ul, _), (ur, _)) = (rig.project(0, p), rig.project(1, p));
-                        rows.push((ur, v, ul));
+                        rows.push((ur, v, ul + model_error(line, v, z)));
                     }
                 }
                 *seg = MetroSegment { v0, v1: v0 + metro::SEGMENT_ROWS, c: fit_band(&rows) };

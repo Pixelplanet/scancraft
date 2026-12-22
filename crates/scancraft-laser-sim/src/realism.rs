@@ -51,6 +51,29 @@ pub fn patch_scene(rig: &SimRig, patch: &Patch, plane: Plane, rows: (f64, f64), 
     Scene::new(&patch.name, plate(half.x, half.y, 2.0), Rigid::new(turn, turn * mid), true, look)
 }
 
+/// Mean grey over black at 0 to 12 px from a line's middle along the row (mean of both sides),
+/// for the saturated class or for all others.
+pub fn profile(views: &[View], patch: &Patch, side: usize, saturated: bool) -> Vec<f64> {
+    let (mut sum, mut n) = (vec![0.0; 13], 0.0);
+    for v in views {
+        let image = if side == 0 { &v.left } else { &v.right };
+        for &(u, y) in v.plain[side].iter().flat_map(|c| &c.raw) {
+            let inside = if side == 0 { patch.contains_left(u as f64, y as f64) } else { patch.contains_right(u as f64, y as f64, &v.rig) };
+            let (x, row) = (u as f64, y.round() as usize * v.width);
+            if !inside || (v.peak(side, u, y) >= 250.0) != saturated || !(14.0..v.width as f64 - 15.0).contains(&x) {
+                continue;
+            }
+            let at = |x: f64| {
+                let (i, f) = (x.floor() as usize, x.fract());
+                image[row + i] as f64 * (1.0 - f) + image[row + i + 1] as f64 * f - crate::plain::BLACK
+            };
+            (0..13).for_each(|d| sum[d] += 0.5 * (at(x - d as f64) + at(x + d as f64)));
+            n += 1.0;
+        }
+    }
+    sum.iter().map(|s| s / n).collect()
+}
+
 /// A patch as it is drawn: which raw rows its lines cover, and how it reflects.
 #[derive(Clone)]
 pub struct Drawn {
@@ -61,12 +84,12 @@ pub struct Drawn {
 
 /// The recording's numbers for drawn pairs of the same patches: every speckle seed gives two
 /// frames that differ only in sensor noise.
-pub fn simulate(scanner: &Scanner, patches: &[Drawn], shot: Shot, optics: &Optics, seeds: u64, fill: f64) -> (Measure, Noise) {
-    let mut total = (Measure::default(), Noise::default());
+pub fn simulate(scanner: &Scanner, patches: &[Drawn], shot: Shot, optics: &Optics, seeds: u64, fill: f64) -> (Measure, Noise, Vec<View>) {
+    let mut total = (Measure::default(), Noise::default(), Vec::new());
     for (i, Drawn { patch, rows, look }) in patches.iter().enumerate() {
         let scene = patch_scene(&scanner.rig, patch, patch.plane.expect("a patch with a plane"), *rows, *look);
         let clean = scanner.draw(&scene, shot, optics, fill);
-        let runs: Vec<(Measure, Noise)> = (0..seeds)
+        let runs: Vec<(Measure, Noise, View)> = (0..seeds)
             .into_par_iter()
             .map(|seed| {
                 let view = |frame: u64| {
@@ -78,12 +101,13 @@ pub fn simulate(scanner: &Scanner, patches: &[Drawn], shot: Shot, optics: &Optic
                 let (mut m, mut n) = (Measure::default(), Noise::default());
                 m.add(&b, Some(&a), patch);
                 n.add(&a, &b, patch);
-                (m, n)
+                (m, n, a)
             })
             .collect();
-        for (m, n) in &runs {
-            total.0.merge(m);
-            total.1.merge(n);
+        for (m, n, view) in runs {
+            total.0.merge(&m);
+            total.1.merge(&n);
+            total.2.push(view);
         }
     }
     total

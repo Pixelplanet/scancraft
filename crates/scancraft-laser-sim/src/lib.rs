@@ -2,6 +2,7 @@
 //! and Single Line for shapes known exactly, feeds it to the real laser code and scores the
 //! points against the truth. Development only; nothing in the app uses it. See `README.md`.
 
+pub mod check;
 pub mod measure;
 pub mod pass;
 pub mod patches;

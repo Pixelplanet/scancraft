@@ -22,6 +22,8 @@ use scancraft_synth::rng::mix;
 const SUB: usize = 2;
 /// Raw pixels per cell of the first, coarse pass.
 const CELL: usize = 2;
+/// Standard deviations of the halo's two equal parts, px.
+const HALO_PX: [f64; 2] = [2.5, 8.0];
 const SW: usize = WIDTH * SUB;
 const SH: usize = HEIGHT * SUB;
 pub const BLACK: f64 = 16.0;
@@ -42,11 +44,14 @@ pub struct Optics {
     pub speckle: f64,
     /// Standard deviation of the speckle grain along and across a line, px.
     pub grain: [f64; 2],
+    /// Share of the laser light spread around it by paper and lens. Not one of the eight: 0 in the
+    /// frozen numbers, for experiments only.
+    pub halo: f64,
 }
 
 /// Tuned on line width, sensor noise and brightness variation (R1, R2, R4) of one direction
 /// (section 0) of the recorded Cross Lines pass, on paper at about 205 mm; then frozen.
-pub const FROZEN: Optics = Optics { sheet_mm: 0.085, blur_px: 0.63, brightness: 343.0, noise: [0.16, 0.0826], speckle: 0.17, grain: [0.42, 0.45] };
+pub const FROZEN: Optics = Optics { sheet_mm: 0.085, blur_px: 0.63, brightness: 343.0, noise: [0.16, 0.0826], speckle: 0.17, grain: [0.42, 0.45], halo: 0.0 };
 
 /// What changes from frame to frame.
 #[derive(Debug, Clone, Copy)]
@@ -222,7 +227,12 @@ impl Painter<'_> {
                 }
             }
         });
-        let laser = blur(&laser, self.optics.blur_px * SUB as f64);
+        let halo = (self.optics.halo > 0.0).then(|| HALO_PX.map(|s| blur(&laser, s * SUB as f64)));
+        let mut laser = blur(&laser, self.optics.blur_px * SUB as f64);
+        if let Some([a, b]) = halo {
+            let h = self.optics.halo as f32;
+            laser.par_iter_mut().zip(a.par_iter().zip(&b)).for_each(|(l, (a, b))| *l = (1.0 - h) * *l + 0.5 * h * (a + b));
+        }
         let ambient = blur(&ambient, self.optics.blur_px * SUB as f64);
         let mut grey = vec![0f32; WIDTH * HEIGHT];
         let mut line = vec![0u8; WIDTH * HEIGHT];

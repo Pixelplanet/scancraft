@@ -1,0 +1,63 @@
+# scancraft-laser-sim
+
+Draws the infrared image pairs of the POP 4's laser modes (Cross Lines, Single Line) for shapes
+known exactly, feeds them through the driver's frame decoding to the real laser code
+(`scancraft-laser`) and compares the points with the truth. Development only: nothing in the app
+uses it, and `scancraft-laser` must not depend on it.
+
+## Status: NOT VALIDATED
+
+The geometry is right (self-check below). The look of the images is only partly like a recording:
+
+| Tested against the recording | Result |
+| --- | --- |
+| Cross Lines, other direction than the one tuned on, white paper, peaks 120 to 234 grey | every value within its limit |
+| Cross Lines, clipped lines | not drawn: all lines get the same power here, real ones differ |
+| Single Line, clipped, white paper | **misses**: centre scatter 0.54 / 0.64 and repeat scatter 0.49 / 0.47 of the recorded (limit 0.67) |
+| Single Line on the dark textured cover | not drawn alike: the cover's texture is missing |
+
+So do not rank errors of the laser code with it, and do not choose or accept a fix by it, before
+the points under "What is missing" are done and judged on a recording that was not used for
+tuning. Numbers and reasons: `docs/reports/2026-12-23-laser-sim.md`.
+
+## What is missing
+
+- light spread around bright lines (halo of paper and lens; `Optics::halo` is an experiment, off),
+- the higher noise of the Single Line stream (about 1.9 times the variance per grey),
+- different power per line,
+- surface texture, motion blur, the Wi-Fi stream's JPEG, light entering plastic; shiny metal
+  (`Look::shine`, `Look::mirror`) was never compared with a recording.
+
+## How it works
+
+Frame: rectified left optical frame, x right, y down, z forward, mm.
+
+| Module | Job |
+| --- | --- |
+| `rig` | camera pair of a recording, or a nominal one from public numbers |
+| `sheets` | the true light sheets: one cone per cross line, fitted to the factory model; the code under test gets the model, never the sheets |
+| `scene` | an exact shape (`scancraft-synth`), its pose and how it reflects |
+| `render` | raw images: 2 x 2 rays per pixel near a line, camera blur, speckle, noise, black level, clipping. `FROZEN` holds the eight tuned numbers |
+| `truth` | where the light falls, followed from the projector (not from the cameras) |
+| `trace` | runs the real code and names the stage that lost a sample; its points must equal the code's cloud bit for bit |
+| `score` | good / off / wrong pair / lost, and the cause |
+| `check` | the self-check with a clean plate |
+| `measure`, `plain`, `patches`, `realism` | R1 to R8: line width, noise, centre scatter, brightness variation, depth scatter, repeat scatter, share of points, centre yield |
+
+## Running it
+
+The recording comes from `tools/testdata/fetch.sh usb-pop4-v1`. Keep every `SCANCRAFT_LASER_*`
+variable unset (the tools stop otherwise). Write images and clouds outside the repository.
+
+```
+cargo test --release -p scancraft-laser-sim
+cargo run --release -p scancraft-laser-sim --example self_check -- [<pass>]
+cargo run --release -p scancraft-laser-sim --example recording_stats -- <pass> [--patches] [--hashes]
+cargo run --release -p scancraft-laser-sim --example fit_lights -- <pass>
+cargo run --release -p scancraft-laser-sim --example realism -- <cross pass> judge
+cargo run --release -p scancraft-laser-sim --example realism -- <single pass> judge 11000
+```
+
+`self_check` fails only when the simulator is wrong. It also reports where the laser code loses
+points of a clean plate: Single Line loses 5 to 28 % there (88 % in one case), because its line is
+nearly vertical in the image and the detector's half-pixel gate leaves rows without a centre.

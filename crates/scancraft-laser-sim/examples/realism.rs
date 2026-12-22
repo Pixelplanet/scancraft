@@ -4,6 +4,8 @@
 //!   section 0 only, and only the numbers that may be tuned on (R1, R2, R4)
 //! `... realism -- <cross pass> judge`: section 1 with the frozen numbers, against the limits
 //! `... realism -- <single pass> judge <brightness>`: Single Line, only the brightness set again
+//! `... realism -- <pass> explain <brightness> [sheet blur n0 n1 speckle [cover reflectance halo]]`: what
+//!   other numbers would do, with line profiles; an experiment, not a judgement
 //! `... realism -- <single pass> light <brightness>`: peak and line width alone, to set that
 //!   brightness (the paper is clipped there: the width tells how bright it is)
 
@@ -12,7 +14,7 @@ use scancraft_laser::Pattern;
 use scancraft_laser_sim::measure::{percentile, Measure, Noise, Patch, Plane, Summary, View, CLASS_NAMES};
 use scancraft_laser_sim::pass::Pass;
 use scancraft_laser_sim::patches;
-use scancraft_laser_sim::realism::{line_rows, simulate, Drawn, PAPER_FILL};
+use scancraft_laser_sim::realism::{line_rows, profile, simulate, Drawn, PAPER_FILL};
 use scancraft_laser_sim::render::{Optics, FROZEN};
 use scancraft_laser_sim::run::Scanner;
 use scancraft_laser_sim::scene::Look;
@@ -20,7 +22,7 @@ use scancraft_laser_sim::sheets::Shot;
 use scancraft_laser_sim::trace::depth_source;
 
 /// Measures the patches of one direction on the recording; also the rows its lines cover.
-fn recorded(pass: &Pass, patches: &[Patch], family: i8) -> (Measure, Noise, Vec<Option<(f64, f64)>>) {
+fn recorded(pass: &Pass, patches: &[Patch], family: i8) -> (Measure, Noise, Vec<Option<(f64, f64)>>, Vec<View>) {
     let mut frames = Vec::new();
     pass.frames(|f| {
         frames.push(f);
@@ -58,7 +60,7 @@ fn recorded(pass: &Pass, patches: &[Patch], family: i8) -> (Measure, Noise, Vec<
             a
         });
     let views: Vec<View> = views.into_iter().map(|v| v.0).collect();
-    (m, n, patches.iter().map(|p| line_rows(&views, p)).collect())
+    (m, n, patches.iter().map(|p| line_rows(&views, p)).collect(), views)
 }
 
 /// The patches with lines on them, all of one reflectance.
@@ -156,20 +158,37 @@ fn main() {
         if let Some(b) = args.get(2) {
             optics.brightness = b.parse().expect("a number");
         }
+        // Only to explain a miss: sheet, blur, noise, speckle, reflectance and halo other than the frozen ones.
+        let extra: Vec<f64> = args.iter().skip(3).map(|a| a.parse().expect("a number")).collect();
+        if let ("explain", [sheet, blur, n0, n1, speckle, ..]) = (args[1].as_str(), extra.as_slice()) {
+            optics = Optics { sheet_mm: *sheet, blur_px: *blur, noise: [*n0, *n1], speckle: *speckle, halo: extra.get(6).copied().unwrap_or(0.0), ..optics };
+        }
         let mut ok = true;
         // Fill light sent back by the paper; other materials reflect the same share of both lights.
         let mut paper_fill = f64::NAN;
         for (name, group) in groups {
-            let (rec, noise, rows) = recorded(&pass, &group, family);
+            let (rec, noise, rows, seen) = recorded(&pass, &group, family);
             let ground = noise.background();
             if name == "paper" {
                 paper_fill = ground;
             }
-            let group = drawn(&group, &rows, ground / paper_fill);
+            let albedo = if name == "paper" { 1.0 } else { extra.get(5).copied().unwrap_or(ground / paper_fill) };
+            let group = drawn(&group, &rows, albedo);
             println!("{name}: lines cover raw rows {}", group.iter().map(|g| format!("{:.0}-{:.0} ({})", g.rows.0, g.rows.1, g.patch.name)).collect::<Vec<_>>().join(", "));
             println!("{name}: {ground:.1} grey between the lines, reflectance {:.2}", ground / paper_fill);
-            let (sim, _) = simulate(&scanner, &group, shot, &optics, 8, paper_fill);
-            if args[1] == "light" {
+            let (sim, sim_noise, drawn_views) = simulate(&scanner, &group, shot, &optics, 8, paper_fill);
+            if args[1] == "explain" {
+                let (a, b) = (noise.fit(), sim_noise.fit());
+                println!("noise variance: recorded {:.2} + {:.4} x grey, drawn {:.2} + {:.4} x grey", a.0, a.1, b.0, b.1);
+                for g in &group {
+                    for clipped in [true, false] {
+                        for (what, v) in [("recorded", &seen), ("drawn", &drawn_views)] {
+                            println!("  {} {}, grey at 0 to 12 px, {what:<8}: {:.0?}", g.patch.name, if clipped { "clipped" } else { "not clipped" }, profile(v, &g.patch, 0, clipped));
+                        }
+                    }
+                }
+                judge(name, &rec, &sim);
+            } else if args[1] == "light" {
                 let light = |m: &Measure| {
                     let s = m.total().summary();
                     format!("median peak {:.0}, R1 {:.2}", s.peak, s.r1_width)
@@ -185,13 +204,13 @@ fn main() {
         return;
     }
     let x: Vec<f64> = args[2..].iter().map(|a| a.parse().expect("a number")).collect();
-    let (m, n, rows) = recorded(&pass, &paper, -1);
+    let (m, n, rows, _) = recorded(&pass, &paper, -1);
     let white = drawn(&paper, &rows, 1.0);
     tuned("recorded", &m, &n);
     for x in x.chunks_exact(8) {
         println!("{x:?}");
-        let o = Optics { sheet_mm: x[0], blur_px: x[1], brightness: x[2], noise: [x[3], x[4]], speckle: x[5], grain: [x[6], x[7]] };
-        let (m, n) = simulate(&scanner, &white, Shot::Cross(0), &o, 4, PAPER_FILL);
+        let o = Optics { sheet_mm: x[0], blur_px: x[1], brightness: x[2], noise: [x[3], x[4]], speckle: x[5], grain: [x[6], x[7]], halo: 0.0 };
+        let (m, n, _) = simulate(&scanner, &white, Shot::Cross(0), &o, 4, PAPER_FILL);
         tuned("drawn", &m, &n);
     }
 }
