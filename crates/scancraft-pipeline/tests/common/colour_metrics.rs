@@ -37,6 +37,9 @@ pub struct FrameRec {
     pub conflict: f32,
     /// The accepted fit's start label (slam `last_fit`).
     pub fit_start: Option<&'static str>,
+    /// A legacy fit was accepted although the frame's colour observations disagree with its
+    /// pose (slam `FitDiag::colour_disagreed`, stage S4 diagnostics).
+    pub colour_disagreed: bool,
     /// What the colour tracker's accept did with the final pose.
     pub accept: scancraft_color::AcceptKind,
     /// Pivot distance between the final pose and the colour proposal (NaN without one).
@@ -114,6 +117,8 @@ pub struct Metrics {
     pub median_pose_ms: f32,
     pub median_register_ms: f32,
     pub median_color_ms: f32,
+    /// Frames whose legacy fit was accepted against disagreeing colour observations.
+    pub colour_disagreed: usize,
 }
 
 fn median(mut v: Vec<f32>) -> f32 {
@@ -151,6 +156,9 @@ pub fn compute(frames: &[FrameRec]) -> Metrics {
         }
         m.max_conflict = m.max_conflict.max(f.conflict);
         *m.fit_start.entry(f.fit_start.unwrap_or("none").to_string()).or_insert(0) += 1;
+        if f.colour_disagreed {
+            m.colour_disagreed += 1;
+        }
         *m.accept_kind.entry(format!("{:?}", f.accept)).or_insert(0) += 1;
         match f.kind {
             Some(HintKind::Prior) => m.prior += 1,

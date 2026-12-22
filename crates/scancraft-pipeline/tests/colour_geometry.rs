@@ -85,6 +85,8 @@ struct SceneRun {
     metrics: Metrics,
     counters: Option<ColorTrackCounters>,
     stats: Option<ColourEstimatorStats>,
+    /// The tracker's cumulative weak-hint-drop counter (stage S4, brief item 3).
+    weak_hint_drops: u64,
 }
 
 fn off() -> PipelineOptions {
@@ -320,6 +322,7 @@ fn run_scene(spec: &SceneSpec, options: &PipelineOptions) -> SceneRun {
             keyframe: status.as_ref().and_then(|s| s.keyframe).is_some(),
             conflict: status.as_ref().map_or(0.0, |s| s.visibility_conflict),
             fit_start: fit.start,
+            colour_disagreed: fit.colour_disagreed,
             accept: rec.map_or(AcceptKind::NoPending, |r| r.accept.kind),
             dev_deg: rec.map_or(f32::NAN, |r| r.accept.dev_deg),
             dev_mm: rec.map_or(f32::NAN, |r| r.accept.dev_mm),
@@ -337,7 +340,8 @@ fn run_scene(spec: &SceneSpec, options: &PipelineOptions) -> SceneRun {
     let counters = pipeline.pose.as_ref().and_then(|p| p.colour_counters());
     let stats = pipeline.colour_estimator_stats();
     let metrics = compute(&recs);
-    SceneRun { recs, metrics, counters, stats }
+    let weak_hint_drops = tracker.weak_hint_drops();
+    SceneRun { recs, metrics, counters, stats, weak_hint_drops }
 }
 
 fn print_run(label: &str, run: &SceneRun) {
@@ -466,6 +470,7 @@ fn drift_per_revolution_counts_pairs_when_the_truth_turn_is_negative() {
         keyframe: false,
         conflict: 0.0,
         fit_start: None,
+        colour_disagreed: false,
         accept: AcceptKind::NoPending,
         dev_deg: f32::NAN,
         dev_mm: f32::NAN,
@@ -1074,15 +1079,16 @@ fn cg_sc2w_s1_vs_s2() {
 }
 
 /// Brief item 4's stage-1 jump bound on SC2W: at least one accepted single-frame object-error
-/// step > 3 mm. NOT met on this simulator scene (measured max 1.48 mm over 240 frames at stage
-/// 1): the matches that survive the washout are vase dots fixed on the object, so the weak
-/// poses are unbiased, and geometry — which sees the turn through the offset vase — corrects
-/// them; the defect shows as smooth drift (turn ratio 0.72, object error growing through and
-/// after the windows), not as jumps. The live jumps need a biased weak pose (matches dominated
-/// by static structure), which this scene does not produce. Asserted as known-failing per the
-/// brief's rule; see the stage-2 report.
+/// step > 3 mm. NOT met on this simulator scene (measured max 1.48 mm over 480 frames at stage
+/// 1, at frame 238): the matches that survive the washout are vase dots fixed on the object, so
+/// the weak poses are unbiased, and geometry — which sees the turn through the offset vase —
+/// corrects them; the defect shows as smooth drift (turn ratio 0.455, object error median
+/// 10.96 mm growing through and after the windows), not as jumps. The live jumps need a biased
+/// weak pose (matches dominated by static structure), which this scene does not produce: its
+/// static floor is 0-5 matches. Asserted as known-failing per the brief's rule; see the
+/// stage-2 report.
 #[test]
-#[ignore = "known failing: SC2W at stage 1 shows no accepted single-frame step > 3 mm (max 1.48 mm over 240 frames) - the weak poses are unbiased on this scene, the defect is drift; see the stage-2 report"]
+#[ignore = "known failing: SC2W at stage 1 shows no accepted single-frame step > 3 mm (max 1.48 mm over 480 frames) - the weak poses are unbiased on this scene, the defect is drift; see the stage-2 report"]
 fn cg_sc2w_s1_jump_bound() {
     let run = run_scene(&sc2w(480), &anchor_edge());
     let oe = object_errors(&run.recs, &VASE_POINTS);
@@ -1102,16 +1108,86 @@ fn cg_sc2w_s2_steps_bounded() {
 }
 
 /// Brief item 4's stage-2 fused_wrong bound on SC2W: nothing wrong may be fused. NOT met
-/// (measured 12 of 240 frames at stage 2): a spin about the smooth vase's own axis accumulates
-/// during the weak windows, where geometry is blind to it and the colour rows are few (the
-/// joint fit cannot constrain a direction no row constrains). The spin does not distort the
-/// fused surface of a rotationally symmetric vase — it misplaces only the material texture —
-/// but the plan's 2.5 deg relative-error threshold counts it. Asserted as known-failing per the
-/// brief's rule; see the stage-2 report.
+/// (measured 48 of 480 frames at stage 2, max relative error 7.45 deg): the residual error is
+/// turn under-read about the platter axis (turn ratio 0.947, so ~6.4 deg over the pass's 120 deg
+/// of truth turn; the 21.8 mm error translation matches the camera's ~150 mm distance from the
+/// axis), accumulating inside the weak windows, where the colour rows are few and the joint fit
+/// cannot constrain what no row constrains. Stage 1 is worse on every other measure (ratio
+/// 0.455, object error median 10.96 mm against 1.76 mm), so the bound is asserted as
+/// known-failing per the brief's rule rather than met by weakening the scene; see the stage-2
+/// report.
 #[test]
-#[ignore = "known failing: SC2W at stage 2 fuses frames with a vase-axis spin error above 2.5 deg (12 of 240 frames) - the spin accumulates in the weak windows where no row constrains it; see the stage-2 report"]
+#[ignore = "known failing: SC2W at stage 2 fuses frames with a turn under-read above 2.5 deg (48 of 480 frames, ratio 0.947) - the under-read accumulates in the weak windows where colour rows are few; see the stage-2 report"]
 fn cg_sc2w_s2_fused_wrong_bound() {
     let run = run_scene(&sc2w(480), &only("anchor,edge,joint"));
     print_object_errors("s2 anchor,edge,joint", &run);
     assert_eq!(run.metrics.fused_wrong, 0, "stage 2 must fuse nothing wrong on SC2W, got {} fused_wrong (max err {:.2} deg / {:.2} mm)", run.metrics.fused_wrong, run.metrics.max_rot_err_deg, run.metrics.max_trans_err_mm);
+}
+
+// ---------------------------------------------------------------------------
+// Stage S4: the joint fit in steady tracking, on every cg_ scene.
+// ---------------------------------------------------------------------------
+
+/// The stage-S4 scene table (plan section S4): every cg_ scene at baseline (off), stage 1
+/// (anchor,edge) and stage 2 (anchor,edge,joint — the static guard of the plan's
+/// `recommended()` is stage S2, not built here; SHH needs `all-scope` because a handheld pass
+/// has no turntable state). Prints the plan's metrics, the owner's object-error metric on the
+/// vase scenes, the fit-start histogram and the stage-S4 counters; the bounds are asserted in
+/// the per-scene tests below.
+#[test]
+#[ignore]
+fn cg_s4_scene_table() {
+    let scenes: [(&str, SceneSpec, bool, &str); 7] = [
+        ("SC2", sc2(480), true, "anchor,edge,joint"),
+        ("SC3", sc3(520), true, "anchor,edge,joint"),
+        ("SHT", sht(480), true, "anchor,edge,joint"),
+        ("SC60", sc60(600), false, "anchor,edge,joint"),
+        ("SC60n", sc60n(600), false, "anchor,edge,joint"),
+        ("SCS", scs(480), true, "anchor,edge,joint"),
+        ("SHH", shh(300), true, "anchor,edge,joint,all-scope"),
+    ];
+    for (name, spec, vase, s2spec) in scenes {
+        for (label, opts) in [("base", off()), ("s1", anchor_edge()), ("s2", only(s2spec))] {
+            let run = run_scene(&spec, &opts);
+            let m = &run.metrics;
+            println!(
+                "{name} {label}: ratio {:.3} (prop {:.3}) share {:.3} | max err {:.2} deg / {:.2} mm | fused_wrong {} | lost {} skipped {} | inliers {:.0} | ms pose {:.2} reg {:.2} | fit {} | disagreed {} weak_drops {}",
+                m.turn_ratio,
+                m.proposal_turn_ratio,
+                m.colour_share,
+                m.max_rot_err_deg,
+                m.max_trans_err_mm,
+                m.fused_wrong,
+                m.lost,
+                m.skipped,
+                m.median_inliers,
+                m.median_pose_ms,
+                m.median_register_ms,
+                m.fit_start_str(),
+                m.colour_disagreed,
+                run.weak_hint_drops
+            );
+            if vase {
+                let oe = object_errors(&run.recs, &VASE_POINTS);
+                println!(
+                    "  object err median {:.2} p90 {:.2} max {:.2} mm | max step {:.2} mm at frame {}",
+                    oe.median_mm, oe.p90_mm, oe.max_mm, oe.max_step_mm, oe.max_step_frame
+                );
+            }
+        }
+    }
+}
+
+/// SCS at stage 2 must be bit-identical to the baseline: the scene is cropped (support found),
+/// and review finding F4's scoping keeps every colour-geometry switch — the joint fit included —
+/// disarmed on a capture-volume pass (the estimator exports no constraints and `run_with` does
+/// not arm the tracker there).
+#[test]
+#[ignore]
+fn cg_scs_s2_bit_identical() {
+    let base = run_scene(&scs(480), &off());
+    let s2 = run_scene(&scs(480), &only("anchor,edge,joint"));
+    print_run("SCS baseline", &base);
+    print_run("SCS S2 (anchor,edge,joint)", &s2);
+    assert_bit_identical("SCS", &base, &s2);
 }
