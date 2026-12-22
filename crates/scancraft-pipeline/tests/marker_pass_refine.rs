@@ -94,16 +94,18 @@ fn a_usb_pass_is_corrected_at_the_time_of_its_depth() {
     assert!(after.mm.rms < 0.7 * before.mm.rms && after.deg.rms < 0.7 * before.deg.rms);
 }
 
+/// After two frames only three stickers are left in view: too few for the tracker to place frames
+/// by, so hardly any sightings are on record.
 #[test]
 fn a_pass_with_three_stickers_stays_as_it_is() {
-    let mut scene = SimScene::turntable(false, 0, 0.26, 40, false);
+    let mut scene = SimScene::handheld(0.004, 40);
     scene.max_stickers = 3;
     let pass = run_pass(&scene, &render(&scene), 1);
     let (live, poses) = (pass.tracker.fused_points(), pass.poses());
-    assert!(!live.is_empty() && pass.stored.len() >= 10, "three stickers place the frames: {} stored", pass.stored.len());
+    assert!(!live.is_empty() && pass.map.len() >= 3 && !pass.observations.is_empty(), "{} stickers, {} stored", pass.map.len(), pass.stored.len());
     match refine_pass(&pass.map, &pass.observations, &PassRefineConfig::default()) {
         PassRefineOutcome::Unchanged { reason, .. } => {
-            println!("{} stickers in the map, {} sightings recorded: {reason}", pass.map.len(), pass.observations.len());
+            println!("{} stickers in the map, {} frames recorded, {} stored: {reason}", pass.map.len(), pass.observations.len(), pass.stored.len());
             assert!(matches!(reason, UnchangedReason::TooFewStickers { found, needed: 4 } if found <= 3), "{reason:?}");
         }
         PassRefineOutcome::Refined(r) => panic!("refined with three stickers: {:?}", r.report),

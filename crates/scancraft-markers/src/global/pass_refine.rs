@@ -815,7 +815,7 @@ fn refine(map: &MarkerMap, recorded: &[FrameObservation], cfg: &PassRefineConfig
             }
             let p = p.as_dvec3();
             // S^-1 = I + (along - 1) n n^T.
-            let along = cfg.baseline_mm.map_or(1.0, |b| (b / p.y.abs().max(1.0)).powi(2));
+            let along = cfg.baseline_mm.map_or(1.0, |b| (b / p.y.abs().max(1.0)).powi(2).min(1.0));
             sights.push(Sight { sticker: entry, entry, p, ray: p.normalize_or_zero(), along });
         }
         if sights.len() >= 3 && off_line_mm(sights.iter().map(|s| s.p)) >= MIN_OFF_LINE_MM {

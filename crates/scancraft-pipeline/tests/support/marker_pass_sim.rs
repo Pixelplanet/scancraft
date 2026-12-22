@@ -41,7 +41,7 @@ pub struct SimScene {
     pub usb: bool,
     /// Cross Lines stand-in instead of dense depth.
     pub laser: bool,
-    /// Keep at most this many stickers of each frame (0: all).
+    /// From the third frame on only this many stickers can be seen (0: all).
     pub max_stickers: usize,
 }
 
@@ -164,7 +164,7 @@ pub fn render(scene: &SimScene) -> Vec<SimFrame> {
         let fine = if scene.usb { 4 * k as u64 + 1 } else { k as u64 + 1 };
         let mut frame = MockDevice::scan_frame(&config, &motion, fine);
         let mut detection = detect.detect(&frame).expect("a rendered stereo pair");
-        if scene.max_stickers > 0 {
+        if scene.max_stickers > 0 && k >= 2 {
             keep_stickers(&mut detection, &MockDevice::scan_truth(&config, &motion, fine), scene.max_stickers);
         }
         let truth = MockDevice::scan_truth(&config, &motion, fine);
