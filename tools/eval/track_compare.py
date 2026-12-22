@@ -159,7 +159,7 @@ def compare(base, new, time_limit=None):
                 slow.append("`%s`: %.0f -> %.0f ms per frame" % (name, x, y))
     table("Worse", worse)
     table("Better", better)
-    print("\n%d of %d cases have exactly the same quality numbers." % (identical, len(old)))
+    print("\n%s have exactly the same quality numbers." % ("All %d cases" % len(old) if identical == len(old) else "%d of %d cases" % (identical, len(old))))
     extra = [n for n in now if n not in old]
     if extra:
         print("\nOnly in the new run: %s" % ", ".join(extra))

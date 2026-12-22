@@ -121,28 +121,34 @@ if [ "$SELF" = "0" ]; then
 fi
 
 # ----------------------------------------------------------------------------- self-check
-# Which cases show which fault. `sightings-control` replaces the marker tracker like
-# `first-sighting` does, but with the default setting: it must change nothing.
+# `sightings-control` replaces the marker tracker as `first-sighting` does, but with the default
+# setting: it must change nothing.
 FAILED=0
-check_fault() { # NAME CASES
-    local fault=$1 cases=$2 dir="$OUT/$1" code
-    log "$fault on $cases"
-    bench "$dir/base" --cases "$cases" || { echo "track.sh: the baseline failed" >&2; exit 1; }
-    bench "$dir/fault" --cases "$cases" --fault "$fault" || { echo "track.sh: the run with $fault failed" >&2; exit 1; }
-    "$PY" -I tools/eval/track_compare.py "$dir/base" "$dir/fault" > "$dir/compare.md"
-    code=$?
-    sed -n '/^### Worse/,/^### Better/p' "$dir/compare.md" | sed '1d;$d'
-    tail -1 "$dir/compare.md"
-    if [ "$fault" = "sightings-control" ]; then
-        grep -q "^\([0-9][0-9]*\) of \1 cases have exactly the same" "$dir/compare.md" && [ $code -eq 0 ] && return 0
-        echo "NOT IDENTICAL: replacing the marker tracker alone already changes the result"
-        FAILED=1
-    # Only crossed quality limits count, not a case without a result.
-    elif [ $code -ne 1 ] || ! tail -1 "$dir/compare.md" | grep -q "WORSE ([1-9][0-9]* limits crossed, 0 cases missing)"; then
-        echo "NOT NOTICED: $fault"
-        FAILED=1
-    fi
+group() { # NAME CASES FAULT...: the baseline and each fault on the same cases
+    local name=$1 cases=$2 fault code
+    shift 2
+    log "$name: baseline on $cases"
+    bench "$OUT/$name-base" --cases "$cases" || die "the baseline failed"
+    for fault in "$@"; do
+        log "$name: $fault"
+        bench "$OUT/$fault" --cases "$cases" --fault "$fault" || die "the run with $fault failed"
+        "$PY" -I tools/eval/track_compare.py "$OUT/$name-base" "$OUT/$fault" > "$OUT/$fault/compare.md"
+        code=$?
+        sed -n '/^### Worse/,/^### Better/p' "$OUT/$fault/compare.md" | sed '1,2d;$d'
+        tail -1 "$OUT/$fault/compare.md"
+        if [ "$fault" = "sightings-control" ]; then
+            if [ $code -ne 0 ] || ! grep -q "^All [0-9]* cases have exactly the same quality numbers" "$OUT/$fault/compare.md"; then
+                echo "NOT IDENTICAL: replacing the marker tracker alone already changes the result"
+                FAILED=1
+            fi
+        # A crossed quality limit counts, a case without a result does not.
+        elif [ $code -ne 1 ] || ! tail -1 "$OUT/$fault/compare.md" | grep -q "WORSE ([1-9][0-9]* limits crossed, 0 cases missing)"; then
+            echo "NOT NOTICED: $fault"
+            FAILED=1
+        fi
+    done
 }
-SELF_CASES
+group feature feature-table-fast,feature-knock visibility-off loose-relock coarse-fit
+group marker marker-table-normal,global-build-table-normal sightings-control first-sighting
 if [ "$FAILED" != "0" ]; then log "self-check FAILED"; exit 1; fi
 log "self-check passed: every fault is noticed"
