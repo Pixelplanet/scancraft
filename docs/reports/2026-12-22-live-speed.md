@@ -2,7 +2,7 @@
 
 ## Result
 
-The optimized serial stage met the 35 ms median and 45 ms p95 targets on all three Color recordings in a quieter window. It missed the target during competing work. The repeated offline worker kept all 240 inputs at camera cadence. Background fusion still accumulated hundreds of jobs in full replay, and the short worker check cannot establish sustained performance on hardware.
+The optimized serial stage met the 35 ms median and 45 ms p95 targets on all three Color recordings in a quieter window. It missed the target during competing work. The recorded worker, with colour tracking running, used 208 to 232 of the 240 C3 frames on a busy PC against 96 to 114 before this work; it did not reach camera cadence there. Background fusion accumulated hundreds of jobs in full replay with the first version of this change; after the review it keeps up with the live rate of the measured passes (see Review). Nothing was measured on hardware.
 
 ## Method
 
@@ -110,18 +110,19 @@ The quieter repeats reproduced every row and cloud of the reference. On C3, ster
 
 ## Recorded worker
 
-The worker test uses the default colour settings. Its 240 frames span 11.27 s. Rates divide processed rows by feed time and can include the last in-flight frames. Drain includes the worker finishing and flushing fusion. The different schedules select different subsets, so neither the job counts nor drain times are directly comparable at a fixed workload.
+The first version of this section is withdrawn. Its test loaded only `camparam.yaml`, so the colour frames had no camera and the Color pass ran with its colour tracking off; the 230 and 240 of 240 frames it reported hold for tracking on geometry alone. The test now loads the colour calibration too and fails when a Color pass is measured without colour detection.
 
-| Run | Start CPU % | Used | fps | Skipped % | Median ms | p95 ms | Stereo ms | Iteration ms | Jobs | Drain s |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Base | 92.8 | 105 | 9.3 | 56.2 | 98.88 | 126.42 | 84.09 | 108.15 | 86 | 3.426 |
-| Pool | 13.8 | 230 | 20.4 | 4.2 | 17.15 | 31.65 | 53.61 | 29.30 | 104 | 7.905 |
-| Base repeat | 83.4 | 128 | 11.4 | 46.7 | 78.00 | 117.74 | 69.47 | 87.76 | 98 | 1.806 |
-| Pool repeat | 83.8 | 240 | 21.3 | 0.0 | 11.27 | 20.48 | 44.10 | 21.89 | 105 | 2.759 |
+First 240 frames of C3 (Color, anchor off), 11.27 s, fed at their recorded times. Base is `9f7d087`, Pool is `a1833d6`, both with the corrected test; Review is this branch. Release builds with the repository's own profile (thin LTO), three rounds in turn at normal priority. Other programs kept the CPU at 43 to 97 % at the start of the runs.
 
-The first pool run processed 230 frames, 20.4 fps with 4.2% skipped. Its 53.6 ms stereo latency exceeded the 47 ms input interval. Overlap helped, but at least 50 fusion jobs accumulated. In a separate stress run alongside correctness replays the pool processed 146 frames, with 25.1/43.8 ms serial median/p95 and 13.6 s drain. Serial timing alone can hide dropped frames. The unbounded fusion queue remains a memory and Stop-latency risk. The bounded preparation window does not bound that queue.
+| Run | Used of 240 | fps | Median ms | p95 ms | Stereo ms | Serial pipeline ms | Fusion ms per keyframe | Drain s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Base | 114, 114, 96 | 8.5-10.1 | | | 59-69 | 94-113 | 73-82 | 0.15-0.29 |
+| Pool | 206, 206, 201 | 17.8-18.3 | 40.0-40.9 | 52.1-55.8 | 43-44 | 37 | 83-87 | 0.50-0.80 |
+| Review | 208, 232, 228 | 18.5-20.6 | 31.4-40.3 | 44.3-52.1 | 40-43 | 30-37 | 37-38 | 0.11-0.15 |
 
-The worker repeat reached 240/240 frames. Starting CPU loads were close, but the competing workloads changed during the clips. The 2.76 s drain still matters at Stop. No live scanner test was performed. The older live C3 figure of 14.3 fps with 33% skipped is context only. The live worker has a different input schedule from full replay, and the offline worker omits transport, live decode and rendering. No claim of live parity follows from this short clip.
+The base's serial pipeline includes its stereo; its test did not print percentiles. Three earlier rounds ran at low priority while other work saturated the machine: Base used 48 to 103 frames, Pool 80 to 136, Review 73 to 132. The order Base, then the other two stays; Pool and Review are not separable there. The gain of Review over Pool in used frames is small and partly load; the shorter fusion job is the steady difference.
+
+The serial stage of a Color pass with its colour tracking takes 30 to 37 ms of the 47 ms input interval, stereo another 40 to 43 ms on the pool. A clip of 11 s cannot show what a long pass does to the fusion queue (see Review). No live scanner test was performed. The offline worker omits transport, live decode and rendering.
 
 ## Other modes
 
@@ -137,3 +138,43 @@ One loop of `serial_step_bench`, all-frame medians in ms. Preparation and serial
 A second laser comparison reversed the order and started at 6–10% CPU load. Cross Lines prep measured 48.75 to 49.36 ms, serial 0.13 to 0.13 ms. Single Line prep measured 44.39 to 44.93 ms, serial 0.69 to 0.98 ms. The latter increase repeated. Mean normal estimation rose from 0.485 to 0.709 ms inside the unchanged laser crate, accounting for the difference in mean serial time. Registration stayed at 0.04 ms. This leaves a small measured Single Line slowdown unresolved. No changes were made to laser sampling or normal estimation. The handheld serial p99 also rose from 479 to 565 ms despite the lower median.
 
 The XF pool replay finished later than the repeated reference even though its serial step was faster. Fusion averaged 256 vs 201 ms per keyframe with at least 450 outstanding in both runs. The timings come from different load windows. A faster serial stage will expose more of this backlog. The next performance investigation should separate the cost of insertion, carving and neighbourhood visibility updates on the same recorded keyframes.
+
+## Review
+
+Two reviews of the branch. What held was changed as follows. Each fix has a test that fails without it.
+
+**Fusion fell behind for the whole pass (high).** Keyframes of C3 and XF were recorded and merged again on their own, then queued at the times the live pass delivers them:
+
+| Pass | ms per keyframe before | after | Queue at Stop before | after | Drain after Stop before | after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| C3, 823 keyframes, 7.5 M surfels | 259-314 | 46-50 | 398 | 1 | 146 s | 0.1 s |
+| XF, 1206 keyframes, 6.8 M surfels | 267 | 29 | 694 | 1 | 222 s | under 0.1 s |
+
+The runs did not share the same machine load, so the ratios are approximate. The queue columns are a simulation with measured job times, not a live pass. The surfels, their order and the counts are the same: the final hash was equal in every run, and 600 random sequences of merging, carving, clearing and changing the rules gave the same output bit for bit in the old and new code.
+
+- Voxels are looked up in blocks of 4 x 4 x 4 with a cheap hash (`voxel_index.rs`), so the 27 voxels round a point cost at most eight lookups.
+- Coarse support cells link their neighbours, and a refresh skips the cells in which nothing changed.
+- The pose matrix is built once per keyframe instead of once per surfel.
+- The seen-through test of carving runs on up to four threads of its own. It must not use the shared Rayon threads: they can be waiting for this very merge.
+
+Nothing is thinned or dropped. The queue still has no limit: a computer that merges slower than the keyframes arrive still builds one up, and each waiting keyframe holds its own points. The status after Stop now says "Capture stopped · N points so far · finishing the surface…" until the last keyframe is merged. An ignored release test, `merging_a_keyframe_costs_less_than_plain_neighbour_lookups`, compares the merge with a yardstick on the same machine.
+
+**The recorded worker measured a Color pass without colour tracking (medium).** Correct; see Recorded worker.
+
+**Low findings, changed**
+
+- A save during a long merge waited 30 s and then blamed the raw recording. It now waits for the merge, which it needs anyway, and applies the limit to the recording afterwards.
+- A Hybrid or VCSEL frame with nothing in the depth window was matched twice, on the pool and again in the serial stage. The pool now hands on "nothing found".
+- A panic while preparing a frame left the pass waiting for that frame for good. The frame now comes back unprepared.
+- While paused, the pool kept matching frames nobody used. They now pass through unprepared.
+- With three logical cores or fewer the stereo window was one frame and nothing overlapped. It is now at least two.
+- The carving test covered little. A test now compares the surface with a plain implementation of the rules through merging, carving, clearing and wider cells.
+
+**Not changed**
+
+- Merging with stage 2 of the colour tracking (`agent/j-20261222-075711-450a`) conflicts in `point_to_plane.rs`, `replay.rs` and `scan-modes.md`. Take stage 2's `align_impl` with the profiling span at its start, and keep the profiling lines and the additional `None`.
+- Three app tests with waits of 120 to 180 s can run out of time on a fully loaded PC. One of them (`a_colour_turntable_pass_records_...`) did so in one of the runs below; no product fault was found.
+- A capture stopped within its first frames can lose its pass if the worker holds the tracker at that moment and no points have reached the interface. This follows from reading `finish_capture`, whose rule for empty passes this branch does not change. It may explain one failure of `a_continue_is_refused_with_a_reason_...` ("This pass is gone"), which did not come back in 230 runs of that test alone.
+- Taking over a pass's surface while keyframes are waiting merges them on the interface thread if the worker does not hold the tracker at that moment. With the short queue this is brief; not measured.
+
+**Checks.** `same.py` against the stage 1 references: all ten Dec 20 recordings with colour geometry off and the five Color recordings with anchor are identical, 15 of 15, 17,290 rows, same final clouds. Release tests with discovery excluded: SLAM 114 passed, Pipeline with its integration tests 146, app end to end 1. The app binary passed all 702 tests in two of its last three runs; the first of them ran into the time limit named above. Before that, `a_new_pass_is_a_fresh_scan_in_a_frame_of_its_own` failed once because it stopped the capture at the first point and then expected 1000; it now waits for those.
