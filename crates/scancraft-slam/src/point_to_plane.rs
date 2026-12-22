@@ -39,6 +39,12 @@ impl PlaneTarget {
         Self { points, normals, tree }
     }
 
+    /// Whether `w` lies on the target: near a point of it (4 mm) and within `mm` of its surface.
+    pub(crate) fn explains(&self, w: Vec3, mm: f32) -> bool {
+        let (d_sq, i) = self.nearest(w);
+        d_sq <= 16.0 && self.normals[i].dot(w - Vec3::from_array(self.points[i])).abs() <= mm
+    }
+
     pub fn len(&self) -> usize {
         self.points.len()
     }
@@ -889,7 +895,7 @@ mod joint_tests {
                 world: *w,
                 norm: Vec2::new(c.x / c.z, c.y / c.z) + noise,
                 keyframe: 0,
-                moved_px: 10.0,
+                moved_px: 10.0, sensor: None,
             });
         }
         let _ = truth;

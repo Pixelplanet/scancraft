@@ -17,6 +17,8 @@ use scancraft_core::{ColorCamera, Transform};
 pub struct ColourObservation {
     pub world: Vec3,
     pub norm: Vec2,
+    /// The feature's own point in this frame (sensor frame), where depth gave one.
+    pub sensor: Option<Vec3>,
     /// Id of the colour keyframe the world point came from (diagnostics only).
     pub keyframe: u32,
     /// How far the feature surely moved in the image since that keyframe, full-resolution pixels. One

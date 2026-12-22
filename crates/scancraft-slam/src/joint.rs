@@ -21,7 +21,7 @@ use crate::point_to_plane::{align_joint, jacobi6, moved_about_centre, AlignResul
 use crate::{compose, pivot_diff, Tracker, STALE_POSE_MS};
 use glam::{Quat, Vec3};
 use scancraft_core::{DepthMap, PinholeIntrinsics, Transform};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 /// What the evidence of one frame said ([`crate::FitDiag::verdict`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +73,9 @@ pub struct JointColourConfig {
     /// best-seen one, the colour matches have to hold the pose, or it is challenged. (A misplaced
     /// round part shows 1-3 % about its axis; at its right place 0.1 %.)
     pub trusted_surface: f64,
+    /// (Unless the pose explains this share of the matches that count: then the surface is believed
+    /// down to `surface_floor`.)
+    pub backing_share: f32,
     /// How far to the sides the challengers start, mm at the RMS radius of the frame's points
     /// (about 6 degrees of a hand-sized part's turn).
     pub probe_mm: f64,
@@ -108,6 +111,7 @@ impl Default for JointColourConfig {
             margin_matches: 4.0,
             surface_floor: 0.01,
             trusted_surface: 0.1,
+            backing_share: 0.33,
             probe_mm: 8.0,
             misfit_factor: 2.0,
             moved_mm: 1.0,
@@ -155,11 +159,17 @@ pub(crate) struct JointHistory {
     background: VecDeque<usize>,
     /// Per decided frame: its surface misfit, 1/1000 mm^2.
     misfit: VecDeque<usize>,
-    /// The depth image of the last keyframe.
-    reference: Option<DepthMap>,
+    /// Depth images of a few keyframes and their poses, at least [`REFERENCE_DEG`] or
+    /// [`REFERENCE_MM`] apart, newest last.
+    references: VecDeque<(Transform, DepthMap)>,
 }
 
 const HISTORY: usize = 50;
+/// What moved is seen against the depth image of a keyframe this far back: against a nearer one a
+/// slow object has not moved enough to tell it from the background.
+const REFERENCE_DEG: f32 = 3.0;
+const REFERENCE_MM: f32 = 5.0;
+const REFERENCES: usize = 4;
 
 fn median(h: &VecDeque<usize>) -> usize {
     let mut v: Vec<usize> = h.iter().copied().collect();
@@ -209,8 +219,8 @@ impl Tracker {
         let all = self.colour_constraints.take();
         let unmoved = self.unmoved_points(source, depth);
         let unmoved = unmoved.as_deref();
-        let rows = self.counted_rows(all.as_ref(), unmoved.is_some());
-        let pivot = source.iter().map(|(p, _)| *p).sum::<Vec3>() / source.len().max(1) as f32;
+        let rows = self.counted_rows(all.as_ref(), depth.filter(|_| unmoved.is_some()).map(|(_, k)| (k, centre(source))));
+        let pivot = centre(source);
         let expected = self.expected_pose(pivot);
 
         let gate = cfg.support_gate_px as f32;
@@ -227,7 +237,7 @@ impl Tracker {
         };
         let usual_misfit = (self.joint.misfit.len() >= 5).then(|| median(&self.joint.misfit) as f64 * 1e-3);
         let doubtful = |c: &Candidate| {
-            !self.pinned(&c.fit, &rows, &cfg, cfg.trusted_surface)
+            !self.pinned(&c.fit, &rows, &cfg)
                 || rests(&c.fit.geometry.pose) && usual_misfit.is_none_or(|usual| c.fit.misfit_mm2 > cfg.misfit_factor * usual)
         };
 
@@ -279,15 +289,16 @@ impl Tracker {
         let margin = cfg.margin_matches * lambda * cfg.support_gate_px * cfg.support_gate_px;
         let contested = found[1..].iter().any(|r| apart(&r.fit.geometry.pose, &pose, pivot, cfg.same_deg, cfg.same_mm) && cost(r) - cost(best) < margin);
         let contradicted = strong && contradicts(best, &rows, proposal, &cfg);
-        let verdict = if !contested && !contradicted && self.pinned(&best.fit, &rows, &cfg, cfg.surface_floor) {
-            JointVerdict::Decided
-        } else if !contradicted
-            && self.joint.followed < cfg.follow_frames
-            && expected.is_some_and(|e| !apart(&e, &pose, pivot, cfg.same_deg, cfg.same_mm))
-        {
-            JointVerdict::Followed
-        } else {
-            JointVerdict::Dropped
+        let decided = !contested && !contradicted && self.pinned(&best.fit, &rows, &cfg);
+        // Undecided: of the fits that explain the frame as well as the best, the one that agrees
+        // with the motion so far may be followed for a while.
+        let followed = expected.filter(|_| !decided && !contradicted && self.joint.followed < cfg.follow_frames).and_then(|e| {
+            found.iter().find(|c| cost(c) - cost(best) < margin && !apart(&e, &c.fit.geometry.pose, pivot, cfg.same_deg, cfg.same_mm))
+        });
+        let (verdict, best) = match followed {
+            _ if decided => (JointVerdict::Decided, best),
+            Some(c) => (JointVerdict::Followed, c),
+            None => (JointVerdict::Dropped, best),
         };
         self.last_fit.verdict = Some(verdict);
         self.last_fit.joint = Some(best.fit.diag);
@@ -315,12 +326,12 @@ impl Tracker {
         let cfg = self.config.joint_colour.clone();
         let all = self.colour_constraints.take();
         let unmoved = self.unmoved_points(source, depth);
-        let rows = self.counted_rows(all.as_ref(), unmoved.is_some());
+        let rows = self.counted_rows(all.as_ref(), depth.filter(|_| unmoved.is_some()).map(|(_, k)| (k, centre(source))));
         let gate = cfg.support_gate_px as f32;
         let fit = align_joint(source, target, *pose, &[2.0], 1, Some(&ColourTerms { unmoved: unmoved.as_deref(), ..cfg.terms(&rows, &[cfg.support_gate_px]) }));
         let kept = rows.support(pose, gate).0;
         let strong = rows.proposal.map(|p| rows.support(&p, gate).0).filter(|&n| n >= cfg.weak_proposal_inliers);
-        let ok = self.pinned(&fit, &rows, &cfg, cfg.trusted_surface) && strong.is_none_or(|n| kept as f64 >= cfg.keep_share * n as f64);
+        let ok = self.pinned(&fit, &rows, &cfg) && strong.is_none_or(|n| kept as f64 >= cfg.keep_share * n as f64);
         self.last_fit.verdict = Some(if ok { JointVerdict::Decided } else { JointVerdict::Dropped });
         if ok {
             self.note_decided(*pose, fit.misfit_mm2, all.as_ref());
@@ -330,49 +341,81 @@ impl Tracker {
     }
 
     /// The colour rows that count. A feature that did not move in the image since its keyframe
-    /// fits a still object and a static desk alike; it counts only when there are clearly more of
-    /// them than the background has been giving, so that the object must be among them.
-    /// Where the depth image shows that something moved, unmoved ones never count.
-    fn counted_rows(&self, all: Option<&ColourConstraints>, moved: bool) -> ColourConstraints {
+    /// fits a still object and a static desk alike. Where the depth image shows that something
+    /// moved (`moved`: its intrinsics and the frame's centre) it counts on a pixel that did;
+    /// otherwise only when there are clearly more of them than the background has been giving,
+    /// so that the object must be among them.
+    fn counted_rows(&self, all: Option<&ColourConstraints>, moved: Option<(PinholeIntrinsics, Vec3)>) -> ColourConstraints {
         let Some(c) = all else { return ColourConstraints::none() };
         let cfg = &self.config.joint_colour;
+        let only = |counts: &dyn Fn(&crate::ColourObservation) -> bool| ColourConstraints { obs: c.obs.iter().filter(|o| counts(o)).copied().collect(), ..c.clone() };
+        if let Some((k, then)) = moved.and_then(|(k, pivot)| Some((k, self.reference(pivot)?))) {
+            return only(&|o| !o.is_still() || o.sensor.is_some_and(|p| !shows(then, k, p, cfg.moved_mm)));
+        }
         let still = c.obs.iter().filter(|o| o.is_still()).count();
         let object = still.saturating_sub(median(&self.joint.background));
         let usual = median(&self.joint.support) as f32 * cfg.still_share;
-        if !moved && object as f32 >= usual.max(cfg.still_min as f32) {
+        if object as f32 >= usual.max(cfg.still_min as f32) {
             return c.clone();
         }
-        ColourConstraints { obs: c.obs.iter().filter(|o| !o.is_still()).copied().collect(), ..c.clone() }
+        only(&|o| !o.is_still())
     }
 
-    /// Per point whether its depth pixel shows the same as at the last keyframe; `None` when
+    /// The depth image what moved is seen against (see [`REFERENCE_DEG`]).
+    fn reference(&self, pivot: Vec3) -> Option<&DepthMap> {
+        let far = |(pose, _): &&(Transform, DepthMap)| apart(pose, &self.current_pose, pivot, REFERENCE_DEG, REFERENCE_MM);
+        self.joint.references.iter().rev().find(far).or(self.joint.references.front()).map(|(_, depth)| depth)
+    }
+
+    /// Per point whether its depth pixel shows the same as at an earlier keyframe; `None` when
     /// hardly any changed (or nothing is known), so that all points count alike.
     fn unmoved_points(&self, source: &[(Vec3, Vec3)], depth: Option<(&DepthMap, PinholeIntrinsics)>) -> Option<Vec<bool>> {
         let cfg = &self.config.joint_colour;
         let (now, k) = depth?;
-        let then = self.joint.reference.as_ref().filter(|r| (r.width, r.height) == (now.width, now.height))?;
-        let mut moved = 0;
-        let unmoved: Vec<bool> = source
-            .iter()
-            .map(|(p, _)| {
-                // Scanner frame -> depth pixel, as in `visibility_conflict`.
-                let (u, v) = ((k.fx * p.x / p.y + k.cx).round(), (k.fy * -p.z / p.y + k.cy).round());
-                if u < 0.0 || v < 0.0 || u >= then.width as f32 || v >= then.height as f32 {
-                    return true;
-                }
-                let raw = then.data[v as usize * then.width as usize + u as usize];
-                let same = raw == 0 || (raw as f32 * then.scale_mm - p.y).abs() <= cfg.moved_mm;
-                moved += !same as usize;
-                same
-            })
-            .collect();
+        let then = self.reference(centre(source))?;
+        if (then.width, then.height) != (now.width, now.height) {
+            return None;
+        }
+        let unmoved: Vec<bool> = source.iter().map(|(p, _)| shows(then, k, *p, cfg.moved_mm)).collect();
+        let moved = unmoved.iter().filter(|u| !**u).count();
         (moved as f32 > cfg.moved_share * source.len() as f32).then_some(unmoved)
     }
 
-    /// Remembers the depth image of a frame that became a keyframe.
-    pub(crate) fn note_joint_keyframe(&mut self, depth: Option<&DepthMap>) {
-        if self.joint_colour {
-            self.joint.reference = depth.cloned();
+    /// A frame becomes a keyframe at the current pose: remembers its depth image, and takes the
+    /// points out of it that may not go into the model - those that did not move and that the
+    /// pose does not explain. They are the background behind a turning object, which would be
+    /// smeared around it and then hide it. `source` is the registration sample of `dense`, one
+    /// point per voxel.
+    pub(crate) fn joint_keyframe(
+        &mut self,
+        dense: &mut Vec<(Vec3, Vec3)>,
+        source: &mut Vec<(Vec3, Vec3)>,
+        target: Option<&PlaneTarget>,
+        depth: Option<(&DepthMap, PinholeIntrinsics)>,
+    ) {
+        if !self.joint_colour {
+            return;
+        }
+        if let Some((unmoved, target)) = self.unmoved_points(source, depth).zip(target) {
+            let cell = |p: Vec3| (p / self.config.registration_voxel_mm).floor().as_ivec3();
+            let mut background = HashSet::new();
+            let mut still = unmoved.into_iter();
+            source.retain(|(p, _)| {
+                let object = !still.next().unwrap_or(false) || target.explains(self.current_pose.transform_point3(*p), 1.0);
+                if !object {
+                    background.insert(cell(*p));
+                }
+                object
+            });
+            dense.retain(|(p, _)| !background.contains(&cell(*p)));
+        }
+        let pivot = centre(source);
+        let new = self.joint.references.back().is_none_or(|(pose, _)| apart(pose, &self.current_pose, pivot, REFERENCE_DEG, REFERENCE_MM));
+        if let Some((d, _)) = depth.filter(|_| new) {
+            if self.joint.references.len() == REFERENCES {
+                self.joint.references.pop_front();
+            }
+            self.joint.references.push_back((self.current_pose, d.clone()));
         }
     }
 
@@ -421,8 +464,10 @@ impl Tracker {
     /// Whether the measurements hold the pose in every direction: moving the frame by
     /// `same_mm` in the direction they see least must cost more than the margin a rival is
     /// judged by.
-    fn pinned(&self, fit: &JointResult, rows: &ColourConstraints, cfg: &JointColourConfig, surface_floor: f64) -> bool {
-        let weakest = jacobi6(&held_by(fit, surface_floor)).0[0];
+    fn pinned(&self, fit: &JointResult, rows: &ColourConstraints, cfg: &JointColourConfig) -> bool {
+        let backed = rows.obs.len() >= cfg.still_min
+            && rows.support(&fit.geometry.pose, cfg.support_gate_px as f32).0 as f32 >= cfg.backing_share * rows.obs.len() as f32;
+        let weakest = jacobi6(&held_by(fit, if backed { cfg.surface_floor } else { cfg.trusted_surface })).0[0];
         let margin = cfg.margin_matches * cfg.terms(rows, &[]).lambda * cfg.support_gate_px * cfg.support_gate_px;
         weakest * (cfg.same_mm * cfg.same_mm) as f64 >= margin
     }
@@ -487,6 +532,22 @@ fn held_by(fit: &JointResult, surface_floor: f64) -> Mat6 {
         }
     }
     info
+}
+
+fn centre(points: &[(Vec3, Vec3)]) -> Vec3 {
+    points.iter().map(|(p, _)| *p).sum::<Vec3>() / points.len().max(1) as f32
+}
+
+/// Whether `then` shows the sensor-frame point `p` at its pixel, to `mm` (also when it has no
+/// depth there or the pixel lies outside: nothing says it changed).
+fn shows(then: &DepthMap, k: PinholeIntrinsics, p: Vec3, mm: f32) -> bool {
+    // Scanner frame -> depth pixel, as in `visibility_conflict`.
+    let (u, v) = ((k.fx * p.x / p.y + k.cx).round(), (k.fy * -p.z / p.y + k.cy).round());
+    if !(u >= 0.0 && v >= 0.0 && u < then.width as f32 && v < then.height as f32) {
+        return true;
+    }
+    let raw = then.data[v as usize * then.width as usize + u as usize];
+    raw == 0 || (raw as f32 * then.scale_mm - p.y).abs() <= mm
 }
 
 fn apart(a: &Transform, b: &Transform, pivot: Vec3, deg: f32, mm: f32) -> bool {

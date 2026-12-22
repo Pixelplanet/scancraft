@@ -390,7 +390,7 @@ impl ColorTracker {
         let obs = self
             .last_corrs
             .iter()
-            .map(|c| scancraft_slam::ColourObservation { world: c.world, norm: c.norm, keyframe: c.keyframe, moved_px: c.moved_px })
+            .map(|c| scancraft_slam::ColourObservation { world: c.world, norm: c.norm, sensor: c.sensor, keyframe: c.keyframe, moved_px: c.moved_px })
             .collect();
         let posed = self.proposal.is_some();
         Some(scancraft_slam::ColourConstraints {

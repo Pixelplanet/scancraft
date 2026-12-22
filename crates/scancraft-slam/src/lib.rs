@@ -1637,14 +1637,14 @@ impl Tracker {
         self.limit_was_expired = self.relative_limit_expired();
         self.confirmed_relocation = false;
         let _s = scancraft_core::prof::span("slam.from_points");
-        let oriented: Vec<(Vec3, Vec3)> = frame
+        let mut oriented: Vec<(Vec3, Vec3)> = frame
             .points
             .iter()
             .map(|p| (Vec3::from(p.position), Vec3::from(p.normal)))
             .filter(|(_, n)| n.length_squared() > 0.5)
             .collect();
         let sample = VoxelMap::from_points(self.config.registration_voxel_mm, oriented.iter().copied());
-        let source: Vec<(Vec3, Vec3)> = sample.surfels().iter().map(|s| (s.position, s.normal)).collect();
+        let mut source: Vec<(Vec3, Vec3)> = sample.surfels().iter().map(|s| (s.position, s.normal)).collect();
         drop(_s);
 
         // A fixed pose while locating is the lock: the caller hands over only fixed poses in this
@@ -2135,6 +2135,9 @@ impl Tracker {
         let followed = self.last_fit.verdict == Some(JointVerdict::Followed);
         let hold = followed || !self.pose_led && self.weak_origin.is_some() && result.inliers < reference_limit;
         let is_keyframe = !self.track_only && !hold && self.is_new_keyframe();
+        if is_keyframe {
+            self.joint_keyframe(&mut oriented, &mut source, Some(&target), depth);
+        }
         let stored = (!self.track_only && !hold && (is_keyframe || self.pose_led))
             .then(|| self.store_frame(&oriented, &source, result.rmse_mm, conflict, depth.map(|(d, _)| d), is_keyframe));
         self.status(result.inliers, result.rmse_mm, conflict, stored.filter(|_| is_keyframe), false)
@@ -2163,6 +2166,7 @@ impl Tracker {
         self.lost_frames = 0;
         self.record_acceptance(None);
         self.start_joint_history(self.current_pose);
+        self.joint_keyframe(&mut Vec::new(), &mut Vec::new(), None, depth);
         let id = self.store_keyframe(oriented, source, 0.0, 0.0, depth.map(|(d, _)| d));
         self.state = TrackingState::Tracking;
         self.status(source.len(), 0.0, 0.0, Some(id), false)
@@ -2636,7 +2640,6 @@ impl Tracker {
         conflict: f32,
         depth: Option<&DepthMap>,
     ) -> u64 {
-        self.note_joint_keyframe(depth);
         self.store_frame(dense, sample, rmse_mm, conflict, depth, true)
     }
 
@@ -5308,7 +5311,7 @@ mod joint_s4_tests {
                 world: *p,
                 norm: Vec2::new(c.x / c.z + shift_px / cam.intrinsics.fx, c.y / c.z),
                 keyframe: 0,
-                moved_px: 10.0,
+                moved_px: 10.0, sensor: None,
             });
         }
         obs
