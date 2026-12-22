@@ -6,6 +6,7 @@ pub mod measure;
 pub mod pass;
 pub mod patches;
 pub mod plain;
+pub mod realism;
 pub mod render;
 pub mod report;
 pub mod rig;

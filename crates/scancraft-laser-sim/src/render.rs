@@ -44,6 +44,10 @@ pub struct Optics {
     pub grain: [f64; 2],
 }
 
+/// Tuned on line width, sensor noise and brightness variation (R1, R2, R4) of one direction
+/// (section 0) of the recorded Cross Lines pass, on paper at about 205 mm; then frozen.
+pub const FROZEN: Optics = Optics { sheet_mm: 0.085, blur_px: 0.63, brightness: 343.0, noise: [0.16, 0.0826], speckle: 0.17, grain: [0.42, 0.45] };
+
 /// What changes from frame to frame.
 #[derive(Debug, Clone, Copy)]
 pub struct Exposure {
@@ -67,12 +71,6 @@ pub struct Clean {
 }
 
 pub const REFLECTED: u8 = 0x80;
-
-pub struct Picture {
-    /// The USB frame buffer: left image, then right.
-    pub buffer: Vec<u8>,
-    pub clean: [Clean; 2],
-}
 
 /// Light arriving at a surface point from the nearest sheet.
 struct Lit {

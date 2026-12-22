@@ -589,6 +589,14 @@ pub struct Noise {
 }
 
 impl Noise {
+    pub fn merge(&mut self, o: &Noise) {
+        for (a, b) in self.bins.iter_mut().zip(&o.bins) {
+            a.0 += b.0;
+            a.1 += b.1;
+            a.2 += b.2;
+        }
+    }
+
     pub fn add(&mut self, a: &View, b: &View, patch: &Patch) {
         let range = |f: fn(&DVec2) -> f64, end: usize| {
             let lo = patch.outline.iter().map(f).fold(f64::INFINITY, f64::min).max(0.0) as usize;
@@ -609,6 +617,11 @@ impl Noise {
                 e.2 += 0.5 * (p - q).powi(2);
             }
         }
+    }
+
+    /// Mean grey over black of the fullest bin: the paper between the lines.
+    pub fn background(&self) -> f64 {
+        self.bins.iter().max_by_key(|b| b.0).map_or(f64::NAN, |b| b.1 / b.0 as f64 - plain::BLACK)
     }
 
     /// (mean grey, standard deviation, pairs) per filled bin.
