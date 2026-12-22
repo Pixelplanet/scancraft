@@ -8,6 +8,9 @@ Branch `agent/manual-align` on `1a3dc3b`. Library `crates/scancraft-align/src/ma
 claimed**: only 2 passes of the fixed list counted as holdable when the list was fixed (5 were
 needed). Of all 7 passes, 4 end on the truth.
 
+Two reviews followed. Sections 2 to 9 describe the state after their fixes; section 10 lists the
+findings.
+
 ## 1. What was built
 
 Three tools on the Align stage (ribbon group **By Hand**, a pass's context menu):
@@ -22,7 +25,10 @@ The pass is shown where the card puts it while the numbers change. That live pre
 accepted. **Apply** fits the surfaces from there and shows an ordinary proposal with Accept /
 Reject and one undo step. With **Fit from here** off, the pass stays exactly where it was put.
 
-- A fit that slides back to the old placement or goes too far is dropped, and the message says so.
+- A fit that slides back to the old placement, goes too far, or ends elsewhere where the scans match
+  worse than at the hand placement is dropped, and the message says so.
+- When another placement fits as well, the proposal is **ambiguous**, never Good, and Next Placement
+  shows the other one.
 - A placement that no fit confirmed is a guess, never Good: "Placed by hand · check it in the
   view", also after saving and reopening and after Refine All.
 - The reference pass is refused with the reason. An unaligned pass starts with the middle of its box
@@ -42,13 +48,13 @@ degrees / mm.
 
 | Scene, pass 2 | Holdable | Align Pass | After the flip | After the fit | Verdict | Fit, s |
 | --- | --- | --- | --- | --- | --- | --- |
-| box_edges | yes | 180.0 / 61.9 | 88.5 / 52.3 | **90.0 / 52.9** | **Good (wrong)** | 1.7 |
-| flat_vents | yes | 180.0 / 64.9 | 44.0 / 38.9 | 0.05 / 0.13 | Poor | 2.1 |
-| heldout_faces_a | no | 180.0 / 68.1 | 51.6 / 39.3 | **51.6 / 40.1** | Poor | 2.0 |
-| heldout_faces_b | no | 180.0 / 46.6 | 28.8 / 28.9 | 0.17 / 0.21 | Uncertain | 1.2 |
-| plate_screws_bosses_ribs | no | 180.0 / 68.4 | 44.3 / 34.2 | 0.08 / 0.15 | Good | 4.3 |
-| shell_three_pass | no | 177.2 / 72.9 | 3.1 / 40.5 | 0.15 / 0.15 | Uncertain | 9.1 |
-| align_no_overlap | see below | 180.0 / 107.8 | 72.6 / 95.9 | **kept by hand** | guess | 0.9 |
+| box_edges | yes | 180.0 / 61.9 | 88.5 / 52.3 | **90.0 / 52.9** | ambiguous (wrong) | 4.8 |
+| flat_vents | yes | 180.0 / 64.9 | 44.0 / 38.9 | 0.05 / 0.13 | Poor | 5.6 |
+| heldout_faces_a | no | 180.0 / 68.1 | 51.6 / 39.3 | **51.6 / 40.1** | Poor | 6.9 |
+| heldout_faces_b | no | 180.0 / 46.6 | 28.8 / 28.9 | 0.17 / 0.21 | Uncertain | 7.5 |
+| plate_screws_bosses_ribs | no | 180.0 / 68.4 | 44.3 / 34.2 | 0.08 / 0.15 | Good | 9.4 |
+| shell_three_pass | no | 177.2 / 72.9 | 3.1 / 40.5 | 0.15 / 0.15 | Uncertain | 11.6 |
+| align_no_overlap | see below | 180.0 / 107.8 | 72.6 / 95.9 | **kept by hand** | guess | 2.6 |
 
 `align_no_overlap` passes the rule only on paper: the two passes share no surface, so
 `refine_fine` has nothing to move and returns the truth it was given; `fit_from` finds nothing.
@@ -59,25 +65,28 @@ from the exact truth, so by that later measure it is 4 of 6. That is still under
 **Why three miss:**
 
 - **box_edges:** no pass axis near the needed one (44° off). Align Pass left the box with its long
-  side across the other one's. After the flip it is a quarter turn off, and the fit there looks
-  Good. This is the one "wrong but Good" case. It needs Move / Turn (90°) as well.
+  side across the other one's. After the flip it is a quarter turn off, and the surfaces fit there
+  as well. The proposal says "another placement fits better", and Next Placement shows the right one
+  (0.05° / 0.28 mm).
 - **heldout_faces_a:** no pass axis near the needed one (26° off), and clutter left by the
   isolation. 69 % of what is taken for pass 1's object is table, so its edges cannot be lined up.
 - **align_no_overlap:** nothing to hold on to (above), and no axis near (36° off).
 
 **Clutter is what these passes have in common.** In six of the seven, 9 to 29 % of the points taken
-for the object are table or blocks beside it. Two steps deal with that: loose pieces beside the
-part are left out of the box and the fit, and for a flat pass the fit also starts with the long
-edges lined up. They took the rate from 0 to 4 of 7. With the exact object instead
-(`--truth-isolation`) Align Pass itself is right on all of the list but two: box_edges, where Flip then
-ends at 0.03° / 0.08 mm, and align_no_overlap. So **cleaning the pass first helps more than
-flipping it.**
+for the object are table or blocks beside it. Two steps deal with that: loose pieces that stand on
+the pass's table are left out of the box and the fit, and for a flat pass the fit also starts with
+the long edges lined up. They took the rate from 0 to 4 of 7. With the exact object instead
+(`--truth-isolation`, run before the review fixes) Align Pass itself is right on all of the list but
+two: box_edges, where Flip then ends at 0.03° / 0.08 mm, and align_no_overlap. So **cleaning the pass
+first helps more than flipping it**, and the Flip card says so.
+
+**The wrong axis can still look right.** Of the 14 flips about an axis that is not the matching one,
+one is shown as Good without a warning: plate_screws_bosses_ribs, short axis, 43 mm off.
 
 **More flips** (`folded`): each of the 15 passes was put half a turn wrong about each axis of its
-box, fitted there, then flipped back. 35 of 45 end within 1° / 1.5 mm, none is wrong but Good. This
+box, fitted there, then flipped back. 38 of 45 end within 1° / 1.5 mm, none is wrong but Good. This
 is an easier test, because the wrong placement was made from the truth with the tool's own axis.
 Misses: align_no_overlap (3), align_rim_trimmed (3; it slides along its rim from the truth too),
-perforated_grille_same_side (3; the fit jumps along the repeating holes to 24.8 mm off, Uncertain),
 shell_three_pass pass 3 (1, too far).
 
 ## 3. Move / Turn
@@ -86,26 +95,35 @@ Five scenes, fixed order, 10 random starts each of 0-10° and 0-10 mm. Within 0.
 
 | Seed | Result |
 | --- | --- |
-| 1 (used while tuning) | 50 of 50 |
-| 2, 3 (before the last change) | 49 of 50, 50 of 50 |
-| **4 (reported, final version)** | **50 of 50**, 0.7 s per fit |
+| 1 | 50 of 50 |
+| 2 | 49 of 50 |
+| 3 | 50 of 50 |
+| 4 (used while fixing) | 50 of 50 |
 
 Scenes used: shell_two_pass 2, shell_three_pass 3, flat_two_pass_offset 2, flat_two_pass_tilt 2,
-flat_vents_same_side 2. Skipped: perforated_grille_same_side 2 (24.8 mm off from the exact truth).
+perforated_grille_same_side 2. The rule is "the first five that hold from the exact truth". The grille
+did not hold before the fixes (24.8 mm off) and does now, so it took the place of
+flat_vents_same_side 2. The one miss is on the grille, shown as ambiguous. Before the extra starts near
+the hand placement were added, the grille alone brought seed 4 down to 42 of 50.
 
-How far off a start may be (seed 5, exactly this turn and this shift):
+How far off a start may be (exactly this turn and this shift, 50 trials per seed; seeds 5, 71 and 72):
 
-| Start, ° and mm | Raw fit right | Right after the limits | Wrong but Good, of 50 |
+| Start, ° and mm | Right after the limits | Wrong but Good, of 50 | Right but not shown as Good, of 50 |
 | --- | --- | --- | --- |
-| 2 | 100 % | 100 % | 0 |
-| 5 | 100 % | 100 % | 0 |
-| 10 | 98 % | 98 % | 1 |
-| 15 | 82 % | 82 % | 9 |
-| 20 | 76 % | 32 % | 5 |
-| 30 | 52 % | 0 % | 2 |
+| 2 | 100 % | 0 | 20 |
+| 5 | 98 to 100 % | 0 | 19 to 20 |
+| 10 | 92 to 98 % | 0 | 16 to 19 |
+| 15 | 82 to 86 % | 0 | 11 to 13 |
+| 20 | 30 to 42 % | 2 to 7 | 5 to 7 |
+| 30 | 0 % | 0 | 0 |
 
-A pass put within about 10° and 10 mm fits. Beyond that a flat part can settle one feature
-further along and still look Good, so the result has to be looked at.
+A pass put within about 10° and 10 mm fits. From 20° on a flat part can settle one feature further
+along and still look Good, so the result has to be looked at. In the first version, one seed also had a
+wrong Good at 10 and nine at 15. The price: right fits on the grille and the tilted plate are often
+Poor or Uncertain.
+
+**Real scans** (S2 onto S3 of the Revo shell, 12 random starts of up to 10° and 10 mm, judged by
+Revo's markers): 12 of 12 within 0.5° / 1 mm, mean 0.14 mm, all Good.
 
 ## 4. Two Sides
 
@@ -134,14 +152,15 @@ The two references are themselves 1.15° / 2.41 mm apart; the markers are the be
 
 | Limit | Value | Measurement |
 | --- | --- | --- |
-| Move / Turn, fit may move the pass | 20° / 25 mm | starts of 10° and 10 mm fit back in 98 % or more; from 20° on the raw fit is wrong in a quarter of the trials |
+| Move / Turn, fit may move the pass | 20° / 25 mm | starts of 10° and 10 mm fit back in 92 to 98 %; from 20° on wrong fits look Good |
 | Flip, fit may move the pass | 20° / 60 mm | the middle of the box is only a guess at the point of the turn: 40.5 mm was needed on shell_three_pass |
 | Flip, flat pass, turn in its plane | 60° | 29 to 52° were needed on four plates; 90° stays out because a nearly square plate also fits a quarter turn off |
 | Wall, one thickness typed | ± 0.8 mm | the search needs two starts that agree |
 
 The two Flip limits were chosen on the fixed list itself, so its rate is not an independent test.
 
-**Times** (PC in use by others): Flip fit 1-9 s, Move / Turn 0.3-0.7 s, pass axes under 0.3 s. Live
+**Times** (PC in heavy use by others): Flip fit 3-19 s, Move / Turn 2.3-3.3 s (1.5 s in a quieter
+moment, 0.7 s before the extra starts), real S2 onto S3 5-8 s, pass axes under 0.35 s. Live
 preview of a 680 000 point pass: 66 ms with every point (slowest 95), 12.5 ms thinned to about
 136 000 points while the numbers change (slowest 17); all points come back after 0.2 s at rest.
 
@@ -159,16 +178,16 @@ placement again; Reject keeps the hand one. This was read in the code and not ru
 
 | Suite | Passed | Failed | Ignored |
 | --- | --- | --- | --- |
-| `scancraft-align` | 124 (12 new) | 0 | 13 |
-| the same, real scans (`real_data`, `real_data_trim`, `real_data_wall`) | 6 | 0 | - |
-| `manual_place`, its two ignored tests (all sheets, real S2 to S1) | 2 | 0 | - |
+| `scancraft-align` | 131 (19 new) | 0 | 14 |
+| `manual_place`, all with its three ignored tests (all sheets, real S2 to S1, real S2 to S3) | 21 | 0 | - |
+| `real_data`, `real_data_trim`, `real_data_wall`, all with their ignored tests on the real scans | 9 | 0 | - |
 | `scancraft-synth` | 34 | 0 | 3 |
-| `scancraft` (`--skip discovery`, 12 threads) | 712 (14 new) | 0 | 30 |
+| `scancraft` (`--skip discovery`) | 722 (24 new) | 0 | 30 |
 
-Limits of older tests are unchanged. An earlier full app run on the same code, with the PC loaded by
-other builds, had 18 failures, all of them time limits: 12 of the new tests ("the job did not
-finish in 300 s") and 6 older capture tests ("timed out waiting for frames"). The new tests alone
-took 22 s and passed, and the full run after that passed.
+Limits of older tests are unchanged. Two runs failed only on time limits with the PC loaded by other
+builds, and passed when repeated: an app run before the review (18 tests, "the job did not finish in
+300 s" and "timed out waiting for frames"), and `a_large_surface_indexes_and_fits_fast` in an align run
+after it (a fit of 1 s took 339 s).
 
 Each new test was made to fail by breaking its rule on purpose, except where noted:
 
@@ -195,8 +214,6 @@ Each new test was made to fail by breaking its rule on purpose, except where not
   that addition was not broken on purpose.
 - *V fold as two sides:* survived the wrong thickness range (the dome failed).
 - *Unrelated parts:* no wall is found at all, so none of the rules I broke is reached.
-- *Project without the new key:* it failed on its premise when the doubt was removed, not on reading an
-  old file.
 
 ## 8. To look at on a real screen
 
@@ -208,10 +225,50 @@ Each new test was made to fail by breaking its rule on purpose, except where not
 
 ## 9. Open
 
-- **Flip on cluttered passes** (3 of 7 missed). Next steps: say in the card that a pass with table left
-  in it should be cleaned first, and offer a quarter turn next to the three half turns (box_edges).
-- **A wrong fit can look Good** after Flip (box_edges) and after Move / Turn starts of 15° / 15 mm or
-  more. The user has to look; the automatic ambiguity check does not run for hand placements.
-- **Repeating holes** pull the fit one pitch along (perforated_grille_same_side), even from a right
-  start. Fit from here off keeps the placement.
+- **Flip on cluttered passes** (3 of 7 missed). Next step: offer a quarter turn next to the three half
+  turns (box_edges).
+- **A wrong fit can still look Good:** after a flip about the wrong axis, and after Move / Turn starts of
+  about 20° / 20 mm. The ambiguity check only knows the rivals it tried.
+- **A plate with nothing but its edges in common:** two faces of a plain plate (no holes) turned 32° in
+  the plane were fitted 32° off with surfaces that read Good, because flat faces pair at any turn. Seen in one
+  synthetic trial while writing the tests (not checked for the ambiguity warning); not solved.
+- **Clutter without a known table** stays in the fit: only a loose piece that stands on the pass's own
+  table is left out.
 - **Not done:** Flip on `revo-scraper-v1` (optional in the task), and nothing was tried in the window.
+
+## 10. Review
+
+Two independent reviews of `1a3dc3b..1a90eec`, one of the library and one of the app. Every finding
+was checked first; all of them held. Each fix has a test that fails when the fix is taken out,
+except the two lines marked "test only".
+
+**Library** (`manual.rs`; tests in `tests/manual_place.rs`)
+
+| Finding | Severity | Fix | Test |
+| --- | --- | --- | --- |
+| Real surface left out as clutter: a fifth of S2 (rim and bosses that hang loose in the air) | medium | A loose piece goes only when it stands on the pass's table (3 mm). The message says when 5 % or more was left out | `a_loose_piece_of_the_part_holds_it_and_a_block_on_the_table_does_not`; real scans: `the_real_shell_is_fitted_back_from_a_rough_placement` |
+| Clutter judged on the joined model: a small placed pass that touches no other was dropped | medium | Judged per pass, before joining | `a_small_placed_pass_that_touches_no_other_still_holds_the_pass` |
+| A right hand placement swapped for a worse scoring one far away | medium | The hand placement is a direct start of the fine fit; a worse result elsewhere is dropped; places within 10 mm where the detail agrees are tried | `a_right_placement_on_repeating_holes_is_not_swapped_for_a_worse_one` |
+| A wrong Flip fit shown as Good | medium | Quarter turns and slides are tried; a rival with 70 % of the score makes the result ambiguous | `a_block_a_quarter_turn_off_is_ambiguous`; app: `a_flip_that_ends_a_quarter_turn_off_offers_the_other_placement` |
+| Start table from one seed | low | Three seeds, as ranges (section 3) | - |
+| Steps of Flip without a test | low | Test only: starts lined up in the plane, the fit that pairs both faces, the two thickness rules | `a_flip_also_undoes_a_turn_in_the_plane_of_a_plate`, `a_thin_part_is_held_by_its_two_faces`, `a_thickness_the_scans_do_not_confirm_is_told` |
+
+**App** (`app_place.rs` unless noted)
+
+| Finding | Severity | Fix | Test |
+| --- | --- | --- | --- |
+| Apply on an untouched card cleared an "ambiguous" warning | medium | A fit that ends where the pass was (1.5° / 2 mm) keeps the ambiguous, alternative or weak-wall doubt; a "by hand" doubt is cleared | `a_fit_that_moves_nothing_keeps_the_doubt_of_an_ambiguous_placement` |
+| Merge possible with a card open, at the old place | medium | Merge waits: "Apply or cancel the open tool first" | `merge_waits_for_an_open_card` |
+| Old-project test too weak | low | Test only: the doubt, method and verdict that come back are checked, and the older doubts | `a_project_without_the_by_hand_key_opens_as_before`, `the_doubts_of_an_older_project_open_unchanged` |
+| Card could be changed while its fit ran | low | The card is disabled meanwhile | `a_card_cannot_be_changed_while_its_fit_runs` |
+| Two Sides card did not say that the thickness differs | low | "A guess: the scans give ... mm, not the thickness you gave" on the card | `two_sides_places_the_other_face_and_a_wrong_thickness_is_a_guess` |
+| "Accept or reject" shown for a proposal hidden behind a card | low | Names the open tool instead | `another_pass_waits_for_the_card_not_for_the_proposal_behind_it` |
+| Contradicted fit Poor on the card, better after Accept | low | Poor after Accept and after reopening | `a_fit_the_other_pass_contradicts_is_not_good_after_accept` |
+| "Measuring the pass" stayed when measuring had failed | low | "The pass could not be measured. ..." | `a_pass_that_cannot_be_measured_says_so` |
+| Draft and arrow keys not tested over a proposal, in a field | low | Arrow keys moved into `arrow_keys`; behaviour unchanged | `a_draft_over_a_proposal_is_never_accepted`, `the_arrow_keys_leave_a_field_its_keys` |
+
+A rival can score higher than the placement shown, because the fit goes to the nearest one. It then
+reads "fits better", not a percentage over 100 (`a_rival_that_scores_higher_has_no_percentage`).
+
+After the fixes `synth_align` was run again, `--truth` and `--truth --truth-isolation`: every line equals
+the base commit's apart from the seconds. The Two Sides numbers of section 4 came out the same.
