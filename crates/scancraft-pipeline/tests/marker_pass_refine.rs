@@ -17,8 +17,8 @@ fn refined(pass: &SimPass) -> (PassRefinement, Vec<Keyframe>, AppliedReport) {
     };
     let corrections = PoseCorrections::new(&refined, |i| pass.times.get(&i).map(|t| *t as f64));
     assert_eq!(corrections.untimed, 0);
-    let (frames, applied) = corrections.apply(pass.tracker.keyframes(), &pass.stored_times()).expect("a time for every stored frame");
-    assert_eq!(applied.between + applied.jumps + applied.ends, pass.stored.len(), "every stored frame is corrected and counted: {applied:?}");
+    let (frames, applied) = corrections.apply(pass.tracker.keyframes(), &pass.stored, &pass.stored_times()).expect("a time for every stored frame");
+    assert_eq!(applied.borrowed + applied.between + applied.jumps + applied.ends, pass.stored.len(), "every stored frame is corrected and counted: {applied:?}");
     (refined, frames, applied)
 }
 

@@ -354,7 +354,7 @@ fn run(o: &Options) -> Result<(), String> {
         PassRefineOutcome::Refined(refined) => {
             let at: Vec<f64> = pass.stored.iter().map(|i| pass.times.get(i).map_or(f64::NAN, |t| *t as f64 + pass.depth_offset_ms)).collect();
             let corrections = PoseCorrections::new(refined, |i| pass.times.get(&i).map(|t| *t as f64));
-            let (frames, applied) = corrections.apply(pass.tracker.keyframes(), &at).ok_or("A stored frame has no time, so the pass is left alone.")?;
+            let (frames, applied) = corrections.apply(pass.tracker.keyframes(), &pass.stored, &at).ok_or("A stored frame has no time, so the pass is left alone.")?;
             let turn = old.iter().zip(&frames).map(|(a, b)| a.rotation.as_dquat().angle_between(b.pose.rotation.as_dquat()).to_degrees()).fold(0.0, f64::max);
             let new: Vec<Transform> = frames.iter().map(|k| k.pose).collect();
             let t = Instant::now();
@@ -364,14 +364,9 @@ fn run(o: &Options) -> Result<(), String> {
             println!("Stickers listed twice and joined: {}. Largest sticker shift {:.3} mm (RMS {:.3} mm).", r.joined, r.max_sticker_shift_mm, r.rms_sticker_shift_mm);
             println!("Surface moved {:.3} mm (median frame), {:.3} mm (largest); largest turn {turn:.3} deg.", applied.median_shift_mm, applied.max_shift_mm);
             println!(
-                "Of {} stored frames: {} got the correction worked out for their time, {} were at a jump (that of the nearer frame used), {} before the first or after the last solved frame; {} were in gaps over 0.4 s.",
-                applied.frames, applied.between, applied.jumps, applied.ends, applied.long_gaps
+                "Of {} stored frames: {} got the correction worked out for their time, {} were at a jump (that of the nearer frame used), {} before the first or after the last solved frame, {} had too few sticker sightings on record and moved like the frames around them (an error of their own stays); {} were in gaps over 0.4 s.",
+                applied.frames, applied.between, applied.jumps, applied.ends, applied.borrowed, applied.long_gaps
             );
-            let recorded: HashSet<u64> = pass.observations.iter().map(|f| f.frame_index).collect();
-            let unrecorded = pass.stored.iter().filter(|i| !recorded.contains(i)).count();
-            if unrecorded > 0 {
-                println!("Stored frames without sticker sightings on record: {unrecorded}. They move with their neighbours, but an error of their own stays.");
-            }
             if corrections.disagreeing > 0 {
                 println!("{} frames with only three stickers disagreed with their neighbours and got the neighbours' correction.", corrections.disagreeing);
             }

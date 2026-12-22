@@ -4,7 +4,7 @@
 //!
 //! `cargo run --release -p scancraft-pipeline --example marker_pass_refine_sim -- [--scenes a|b]
 //! [--seeds 3] [--weights equal,118,50] [--shard i/n] [--no-surface] [--tsv file] [--worst n]
-//! [--orbits 0.015|0.03]`
+//! [--orbits 0.015|0.03] [--first-seed 1]`
 //!
 //! `--orbits 0.015|0.03`: instead of the table, circles by hand with these steps (rad a frame,
 //! one turn and 5 % overlap), to look for one that enters a sticker twice. `--scenes`: only scenes whose name contains one of the parts. `--weights`: the noise shapes to
@@ -96,6 +96,7 @@ fn main() {
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let filter = value("--scenes").unwrap_or_default();
     let seeds: u64 = value("--seeds").and_then(|s| s.parse().ok()).unwrap_or(3);
+    let first: u64 = value("--first-seed").and_then(|s| s.parse().ok()).unwrap_or(1);
     let weights = value("--weights").unwrap_or_else(|| "equal".into());
     let quick = args.iter().any(|a| a == "--no-surface");
     let (shard, shards) = value("--shard").and_then(|s| s.split_once('/').and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)))).unwrap_or((0, 1));
@@ -114,12 +115,12 @@ fn main() {
         let frames = render(&scene);
         let mut reference = (!quick).then(|| Reference::new(&scene, &frames));
         eprintln!("{}: rendered in {:.1} s", scene.name, t.elapsed().as_secs_f32());
-        for seed in 1..=seeds {
+        for seed in first..first + seeds {
             let pass = run_pass(&scene, &frames, seed);
             let poses = pass.poses();
             let live = pass.tracker.fused_points();
             // The control costs a rebuild: once per scene.
-            if seed == 1 && !quick {
+            if seed == first && !quick {
                 assert!(same_cloud(&live, &rebuilt(&pass, &poses).fused_points()), "{}: rebuilding unchanged frames gives another cloud", scene.name);
             }
             if let Some(r) = reference.as_mut() {
@@ -146,8 +147,8 @@ fn main() {
                     PassRefineOutcome::Unchanged { reason, .. } => (reason.to_string(), None),
                     PassRefineOutcome::Refined(refined) => {
                         let c = PoseCorrections::new(refined, |i| pass.times.get(&i).map(|t| *t as f64));
-                        let (keyframes, applied) = c.apply(pass.tracker.keyframes(), &pass.stored_times()).expect("a time for every stored frame");
-                        let _ = write!(note, ", frames: jumps {} ends {} gaps {} moved {:.2} (max {:.2}), 3-sticker refused {}", applied.jumps, applied.ends, applied.long_gaps, applied.median_shift_mm, applied.max_shift_mm, c.disagreeing);
+                        let (keyframes, applied) = c.apply(pass.tracker.keyframes(), &pass.stored, &pass.stored_times()).expect("a time for every stored frame");
+                        let _ = write!(note, ", frames: borrowed {} jumps {} ends {} gaps {} moved {:.2} (max {:.2}), 3-sticker refused {}", applied.borrowed, applied.jumps, applied.ends, applied.long_gaps, applied.median_shift_mm, applied.max_shift_mm, c.disagreeing);
                         let new: Vec<_> = keyframes.iter().map(|k| k.pose).collect();
                         let cloud = (!quick).then(|| scancraft_slam::Tracker::from_keyframes(pass.tracker.config.clone(), keyframes).fused_points());
                         list_worst(&pass, &poses, &new, &frames, worst);

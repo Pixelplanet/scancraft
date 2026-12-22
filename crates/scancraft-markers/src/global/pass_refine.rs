@@ -99,6 +99,9 @@ const JUMP_MM: f64 = 3.0;
 /// A frame with three stickers keeps its own correction only this close to its neighbours'.
 const WEAK_DEG: f64 = 0.3;
 const WEAK_MM: f64 = 1.0;
+/// A stored frame without a solution of its own gets the middle one of this many corrections around
+/// it (odd, so that at a jump one side has the majority).
+const BORROWED_FROM: usize = 21;
 /// Frames between neighbours farther apart than this are counted, ms.
 const LONG_GAP_MS: f64 = 400.0;
 
@@ -165,7 +168,8 @@ pub struct PassRefineReport {
     /// Recorded frames, and those in the solution.
     pub frames: usize,
     pub frames_used: usize,
-    /// Sightings in the solution, and how many of them were left out as outliers.
+    /// Sightings in the solution, and how many of them were left out: outliers, and those of
+    /// stickers and frames that the outliers left with too little to hold them.
     pub sightings: usize,
     pub outliers: usize,
     /// Median distance of a sighting from its sticker in the solution, mm.
@@ -249,6 +253,18 @@ impl Rigid {
     fn inverse(&self) -> Rigid {
         let q = self.q.conjugate();
         Rigid { q, t: -(q * self.t) }
+    }
+
+    /// As a turn (axis times angle) and the way of `point`.
+    fn steps(&self, point: DVec3) -> [f64; 6] {
+        let q = if self.q.w < 0.0 { -self.q } else { self.q };
+        let (w, d) = (q.to_scaled_axis(), self.apply(point) - point);
+        [w.x, w.y, w.z, d.x, d.y, d.z]
+    }
+
+    fn of_steps(v: [f64; 6], point: DVec3) -> Rigid {
+        let q = DQuat::from_scaled_axis(DVec3::new(v[0], v[1], v[2]));
+        Rigid { q, t: point + DVec3::new(v[3], v[4], v[5]) - q * point }
     }
 
     fn is_finite(&self) -> bool {
@@ -460,7 +476,7 @@ struct Frame {
 struct Solution {
     stickers: Vec<DVec3>,
     poses: Vec<Rigid>,
-    /// Per frame and sighting: not an outlier.
+    /// Per frame and sighting: solved with. Neither an outlier nor left out by [`leave_out_loose`].
     kept: Vec<Vec<bool>>,
     limit_mm: f64,
     median_mm: f64,
@@ -487,6 +503,11 @@ impl Solution {
         }
         n
     }
+
+    /// Where the frames saw sticker `s`.
+    fn seen_at(&self, frames: &[Frame], s: usize) -> Vec<DVec3> {
+        frames.iter().zip(&self.poses).filter_map(|(f, pose)| f.sights.iter().find(|x| x.sticker == s).map(|x| pose.apply(x.p))).collect()
+    }
 }
 
 /// The normal equations' parts for one frame, with its sightings' weights fixed.
@@ -506,11 +527,52 @@ fn dot6(a: &[f64; 6], b: &[f64; 6]) -> f64 {
 const LIMIT_ROUNDS: [f64; 4] = [f64::INFINITY, 4.0, 2.0, 1.0];
 /// From this round on the outliers and the weight scale stay, so that the end cannot flicker.
 const FREEZE_ROUND: usize = 15;
+/// From this round on frames and stickers that were left out as loose do not come back: some at the
+/// edge of the limits would come and go until [`FREEZE_ROUND`].
+const LOOSE_STAY_ROUND: usize = 8;
+
+/// Leaves out what the outlier rule has left with too little to hold it: frames with fewer than
+/// three stickers, or with stickers nearly on a line, and stickers with fewer than `min_sightings`.
+/// The result has no use for them, and in the solution they are (almost) free: a sticker held by
+/// two sightings that contradict each other slides between them for ever, so nothing ever counts
+/// as settled, and a frame that spins about its line of stickers spoils the step of all the others.
+///
+/// Clears their flags in `kept` and in `active` (per frame) and `held` (per sticker): solved for.
+fn leave_out_loose(frames: &[Frame], kept: &mut [Vec<bool>], active: &mut [bool], held: &mut [bool], min_sightings: u32) {
+    // A frame less may leave a sticker loose, and the other way round.
+    loop {
+        let mut seen = vec![0; held.len()];
+        for ((f, k), active) in frames.iter().zip(kept.iter_mut()).zip(active.iter_mut()) {
+            f.sights.iter().zip(k.iter_mut()).for_each(|(s, k)| *k &= held[s.sticker]);
+            let used = || f.sights.iter().zip(k.iter()).filter(|(_, k)| **k).map(|(s, _)| s);
+            *active &= used().count() >= 3 && off_line_mm(used().map(|s| s.p)) >= MIN_OFF_LINE_MM;
+            if *active {
+                used().for_each(|s| seen[s.sticker] += 1);
+            } else {
+                k.fill(false);
+            }
+        }
+        let loose: Vec<usize> = (0..held.len()).filter(|&s| held[s] && seen[s] < min_sightings).collect();
+        if loose.is_empty() {
+            return;
+        }
+        loose.into_iter().for_each(|s| held[s] = false);
+    }
+}
+
+/// The middle of the largest group of points within `reach` of one of them, and how many they are.
+fn where_most_agree(points: &[DVec3], reach: f64) -> Option<(DVec3, u32)> {
+    let near = |p: DVec3| points.iter().filter(move |q| q.distance(p) <= reach);
+    let middle = *points.iter().max_by_key(|p| near(**p).count())?;
+    let n = near(middle).count();
+    Some((near(middle).sum::<DVec3>() / n as f64, n as u32))
+}
 
 /// Solves stickers and frame poses together by damped Gauss-Newton with Huber weights, from
 /// `start` (frame poses start at their own fit to it). Sightings of the stickers in `trusted`
 /// (just joined, so their start is half the drift off) are neither weighted down nor judged in
-/// the first rounds.
+/// the first rounds. Frames and stickers left with too few sightings are not solved for
+/// ([`leave_out_loose`]); they follow the others.
 fn solve(frames: &[Frame], start: &[DVec3], trusted: &HashSet<usize>, cfg: &PassRefineConfig) -> Option<Solution> {
     let mut poses = Vec::with_capacity(frames.len());
     for f in frames {
@@ -530,6 +592,7 @@ fn solve(frames: &[Frame], start: &[DVec3], trusted: &HashSet<usize>, cfg: &Pass
     let n = 3 * m;
     let mut lambda = 1e-6;
     let mut huber = 0.0;
+    let (mut active, mut held) = (vec![true; frames.len()], vec![true; m]);
     for round in 0..cfg.max_iterations {
         sol.iterations = round + 1;
         // Scale, outliers and weights from the current residuals.
@@ -556,59 +619,67 @@ fn solve(frames: &[Frame], start: &[DVec3], trusted: &HashSet<usize>, cfg: &Pass
                     sol.kept[i][j] = (settling && trusted.contains(&s.sticker)) || sol.residual(i, s) <= limit;
                 }
             }
+            if round < LOOSE_STAY_ROUND {
+                active.fill(true);
+                held.fill(true);
+            }
+            leave_out_loose(frames, &mut sol.kept, &mut active, &mut held, cfg.min_sightings);
         }
-        let active: Vec<bool> = sol.kept.iter().map(|k| k.iter().filter(|k| **k).count() >= 3).collect();
 
         // Normal equations. The noise shape turns with its frame, so the residual that counts is
         // R^T r, and its derivative by a turn is -[X - t]x where a fixed W would give -[q]x: with
         // that the free overall turn gets a pull of its own and the solution never settles.
-        let mut blocks: Vec<Block> = Vec::with_capacity(frames.len());
-        let mut c = vec![DMat3::ZERO; m];
-        let mut gi = vec![DVec3::ZERO; m];
-        for (i, f) in frames.iter().enumerate() {
-            let mut block = Block { a: [0.0; 36], g: [0.0; 6], b: Vec::with_capacity(f.sights.len()) };
-            for (s, _) in f.sights.iter().zip(&sol.kept[i]).filter(|(_, k)| active[i] && **k) {
-                let e = whitened(&sol, i, s);
-                let inside = e <= huber || (settling && trusted.contains(&s.sticker));
-                let w = if inside { 1.0 } else { huber / e };
-                let ray = sol.poses[i].q * s.ray;
-                let arm = sol.stickers[s.sticker] - sol.poses[i].t;
-                let r = sol.poses[i].q * s.p - arm;
-                let mut wm = (DMat3::IDENTITY + outer(ray, ray) * (s.along - 1.0)) * w;
-                let wr = wm * r;
-                if !inside && !settling {
-                    // Beyond the Huber limit the cost is straight along the residual: (almost)
-                    // no curvature that way. Leaving it in converges several times slower at the
-                    // end; from a drifted start, taking it out makes the first steps go astray.
-                    wm -= outer(wr, wr) * (0.95 / (w * e * e));
-                }
-                let x = skew(arm);
-                // J = [-[X - t]x | I], so J^T W = [[X - t]x W ; W].
-                let top = x * wm;
-                let gt = x * wr;
-                let aa = top * x.transpose();
-                for col in 0..3 {
-                    for row in 0..3 {
-                        block.a[row * 6 + col] += aa.col(col)[row];
-                        block.a[row * 6 + col + 3] += top.col(col)[row];
-                        block.a[(col + 3) * 6 + row] += top.col(col)[row];
-                        block.a[(row + 3) * 6 + col + 3] += wm.col(col)[row];
+        let equations = |straight: bool| {
+            let mut blocks: Vec<Block> = Vec::with_capacity(frames.len());
+            let mut c = vec![DMat3::ZERO; m];
+            let mut gi = vec![DVec3::ZERO; m];
+            for (i, f) in frames.iter().enumerate() {
+                let mut block = Block { a: [0.0; 36], g: [0.0; 6], b: Vec::with_capacity(f.sights.len()) };
+                for (s, _) in f.sights.iter().zip(&sol.kept[i]).filter(|(_, k)| active[i] && **k) {
+                    let e = whitened(&sol, i, s);
+                    let inside = e <= huber || (settling && trusted.contains(&s.sticker));
+                    let w = if inside { 1.0 } else { huber / e };
+                    let ray = sol.poses[i].q * s.ray;
+                    let arm = sol.stickers[s.sticker] - sol.poses[i].t;
+                    let r = sol.poses[i].q * s.p - arm;
+                    let mut wm = (DMat3::IDENTITY + outer(ray, ray) * (s.along - 1.0)) * w;
+                    let wr = wm * r;
+                    if !inside && straight {
+                        // Beyond the Huber limit the cost is straight along the residual: (almost)
+                        // no curvature that way. Leaving it in converges several times slower at the
+                        // end; from a drifted start, taking it out makes the first steps go astray.
+                        wm -= outer(wr, wr) * (0.95 / (w * e * e));
                     }
+                    let x = skew(arm);
+                    // J = [-[X - t]x | I], so J^T W = [[X - t]x W ; W].
+                    let top = x * wm;
+                    let gt = x * wr;
+                    let aa = top * x.transpose();
+                    for col in 0..3 {
+                        for row in 0..3 {
+                            block.a[row * 6 + col] += aa.col(col)[row];
+                            block.a[row * 6 + col + 3] += top.col(col)[row];
+                            block.a[(col + 3) * 6 + row] += top.col(col)[row];
+                            block.a[(row + 3) * 6 + col + 3] += wm.col(col)[row];
+                        }
+                    }
+                    for k in 0..3 {
+                        block.g[k] += gt[k];
+                        block.g[k + 3] += wr[k];
+                    }
+                    let b = std::array::from_fn(|col| {
+                        let (t, w) = (top.col(col), wm.col(col));
+                        [-t.x, -t.y, -t.z, -w.x, -w.y, -w.z]
+                    });
+                    block.b.push((s.sticker, b));
+                    c[s.sticker] += wm;
+                    gi[s.sticker] -= wr;
                 }
-                for k in 0..3 {
-                    block.g[k] += gt[k];
-                    block.g[k + 3] += wr[k];
-                }
-                let b = std::array::from_fn(|col| {
-                    let (t, w) = (top.col(col), wm.col(col));
-                    [-t.x, -t.y, -t.z, -w.x, -w.y, -w.z]
-                });
-                block.b.push((s.sticker, b));
-                c[s.sticker] += wm;
-                gi[s.sticker] -= wr;
+                blocks.push(block);
             }
-            blocks.push(block);
-        }
+            (blocks, c, gi)
+        };
+        let (mut blocks, mut c, mut gi) = equations(!settling);
         let cost = |stickers: &[DVec3], poses: &[Rigid]| -> f64 {
             let mut sum = 0.0;
             for (i, f) in frames.iter().enumerate().filter(|(i, _)| active[*i]) {
@@ -625,7 +696,15 @@ fn solve(frames: &[Frame], start: &[DVec3], trusted: &HashSet<usize>, cfg: &Pass
         let before = cost(&sol.stickers, &sol.poses);
 
         let mut step = None;
-        for _ in 0..10 {
+        for attempt in 0..10 {
+            match attempt {
+                0 => {}
+                // Where a few sightings lie beyond the Huber limit that are needed to hold a frame or
+                // a sticker, the step overshoots. With their curvature left in it leads downhill, and
+                // the others need not wait for them as they would with more damping.
+                1 if !settling => (blocks, c, gi) = equations(false),
+                _ => lambda *= 10.0,
+            }
             let mut s = vec![0.0; n * n];
             let mut rhs = vec![0.0; n];
             for i in 0..m {
@@ -679,7 +758,6 @@ fn solve(frames: &[Frame], start: &[DVec3], trusted: &HashSet<usize>, cfg: &Pass
                 factors.push(Some(a));
             }
             if !cholesky(&mut s, n) {
-                lambda *= 10.0;
                 continue;
             }
             cholesky_solve(&s, n, &mut rhs);
@@ -711,7 +789,6 @@ fn solve(frames: &[Frame], start: &[DVec3], trusted: &HashSet<usize>, cfg: &Pass
                 step = Some((stickers, poses, tiny));
                 break;
             }
-            lambda *= 10.0;
         }
         let Some((stickers, poses, tiny)) = step else { break };
         sol.stickers = stickers;
@@ -719,10 +796,16 @@ fn solve(frames: &[Frame], start: &[DVec3], trusted: &HashSet<usize>, cfg: &Pass
         if !sol.is_finite() {
             return None;
         }
-        // Frames that lost their stickers to the outlier rule follow the others.
+        // Frames and stickers that are not solved for follow the others.
         for (i, f) in frames.iter().enumerate().filter(|(i, _)| !active[*i]) {
             let pairs: Vec<(DVec3, DVec3)> = f.sights.iter().map(|s| (s.p, sol.stickers[s.sticker])).collect();
             sol.poses[i] = robust_fit(&pairs)?;
+        }
+        for i in (0..m).filter(|i| !held[*i]) {
+            let at = sol.seen_at(frames, i);
+            if !at.is_empty() {
+                sol.stickers[i] = DVec3::from_array(std::array::from_fn(|k| median(at.iter().map(|p| p[k]).collect())));
+            }
         }
         if tiny && !settling {
             sol.converged = true;
@@ -1061,11 +1144,18 @@ fn holdout(frames: &[Frame], old: &[DVec3], merged: &[usize], block: usize, cfg:
         if train.is_empty() || separate_groups(train.iter().map(|f| f.sights.iter().map(|s| s.sticker).collect()), old.len()) > 1 {
             return Some([before, reweighted, after]);
         }
-        let sol = solve(&train, &start, &trusted, cfg)?;
+        let mut sol = solve(&train, &start, &trusted, cfg)?;
         if !sol.is_finite() {
             return None;
         }
-        let counts = sol.counts(&train);
+        let mut counts = sol.counts(&train);
+        // A sticker the solution left out is judged as well, where most of its sightings agree:
+        // otherwise leaving out what fits badly would look like a gain.
+        for i in (0..counts.len()).filter(|i| counts[*i] == 0).collect::<Vec<_>>() {
+            if let Some(best) = where_most_agree(&sol.seen_at(&train, i), sol.limit_mm) {
+                (sol.stickers[i], counts[i]) = best;
+            }
+        }
         let stride = test.len().div_ceil(HOLDOUT_FRAMES).max(1);
         for (_, f) in test.into_iter().step_by(stride) {
             let sights: Vec<&Sight> = f.sights.iter().filter(|s| counts[s.sticker] >= cfg.min_sightings).collect();
@@ -1141,9 +1231,11 @@ fn is_better(near: &Holdout, long: &Holdout, joined: bool, cfg: &PassRefineConfi
 pub struct PoseCorrections {
     /// Rising in time.
     solved: Vec<(f64, Rigid)>,
+    /// The frames of `solved`.
+    own: HashSet<u64>,
     centre: DVec3,
     /// Solved frames without a time stamp, and frames with three stickers that disagreed with
-    /// their neighbours: both are interpolated like frames without a record.
+    /// their neighbours: both are treated like frames without a record.
     pub untimed: usize,
     pub disagreeing: usize,
 }
@@ -1162,13 +1254,16 @@ enum Found {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct AppliedReport {
     pub frames: usize,
+    /// Frames without a solution of their own, moved like the frames around them. The other counts
+    /// but `long_gaps` are about the rest.
+    pub borrowed: usize,
     /// Between two solved frames that agree.
     pub between: usize,
     /// Between two that disagree (not blended).
     pub jumps: usize,
     /// Before the first or after the last solved frame.
     pub ends: usize,
-    /// Of `between` and `jumps`: the solved frames are more than 400 ms apart.
+    /// Of all: the solved frames before and after are more than 400 ms apart.
     pub long_gaps: usize,
     /// How far the frames' surface moved (at each frame's centroid), mm.
     pub median_shift_mm: f64,
@@ -1179,23 +1274,25 @@ impl PoseCorrections {
     /// `time_of` gives the time stamp of a recorded frame, ms.
     pub fn new(refinement: &PassRefinement, time_of: impl Fn(u64) -> Option<f64>) -> Self {
         let centre = refinement.centre.as_dvec3();
-        let mut all: Vec<(f64, Rigid, usize)> =
-            refinement.corrections.iter().filter_map(|c| time_of(c.frame_index).filter(|t| t.is_finite()).map(|t| (t, Rigid::of(&c.correction), c.stickers))).collect();
+        let mut all: Vec<(f64, Rigid, usize, u64)> = refinement
+            .corrections
+            .iter()
+            .filter_map(|c| time_of(c.frame_index).filter(|t| t.is_finite()).map(|t| (t, Rigid::of(&c.correction), c.stickers, c.frame_index)))
+            .collect();
         let untimed = refinement.corrections.len() - all.len();
         all.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let firm = Self { solved: all.iter().filter(|c| c.2 >= 4).map(|c| (c.0, c.1)).collect(), centre, untimed, disagreeing: 0 };
-        if firm.solved.is_empty() {
-            return Self { solved: all.into_iter().map(|c| (c.0, c.1)).collect(), ..firm };
+        let of = |frames: &[(f64, Rigid, usize, u64)], disagreeing| Self { solved: frames.iter().map(|c| (c.0, c.1)).collect(), own: frames.iter().map(|c| c.3).collect(), centre, untimed, disagreeing };
+        let firm: Vec<_> = all.iter().filter(|c| c.2 >= 4).copied().collect();
+        if firm.is_empty() {
+            return of(&all, 0);
         }
-        let solved: Vec<(f64, Rigid)> = all
-            .iter()
-            .filter(|(t, c, n)| {
-                let (deg, mm) = c.apart(&firm.find(*t).0, centre);
-                *n >= 4 || (deg <= WEAK_DEG && mm <= WEAK_MM)
-            })
-            .map(|c| (c.0, c.1))
-            .collect();
-        Self { disagreeing: all.len() - solved.len(), solved, ..firm }
+        let firm = of(&firm, 0);
+        let agrees = |(t, c, n, _): &(f64, Rigid, usize, u64)| {
+            let (deg, mm) = c.apart(&firm.find(*t).0, centre);
+            *n >= 4 || (deg <= WEAK_DEG && mm <= WEAK_MM)
+        };
+        let kept: Vec<_> = all.iter().filter(|c| agrees(c)).copied().collect();
+        of(&kept, all.len() - kept.len())
     }
 
     /// World-side correction for something measured at `time_ms`: `new pose = correction * pose`.
@@ -1226,26 +1323,64 @@ impl PoseCorrections {
         (a.1.blend(&b.1, k), Found::Between { long_gap })
     }
 
-    /// The pass's stored frames with corrected poses, everything else as it was. `times_ms` holds
-    /// the instant each frame's surface was measured (for depth over USB later than its infrared
-    /// pair), one per frame in the same order; otherwise nothing is returned. Rebuild with
-    /// `Tracker::from_keyframes(tracker.config.clone(), keyframes)`.
-    pub fn apply(&self, keyframes: &[Keyframe], times_ms: &[f64]) -> Option<(Vec<Keyframe>, AppliedReport)> {
-        if keyframes.len() != times_ms.len() || times_ms.iter().any(|t| !t.is_finite()) {
+    /// For a frame without a solution of its own: the middle value of the corrections around it. A
+    /// solved frame's correction holds the drift of the map, which this frame shares, and takes back
+    /// that frame's own small error, which it does not. The middle of many keeps the drift only.
+    fn around(&self, time_ms: f64) -> (Rigid, bool) {
+        let next = self.solved.partition_point(|(t, _)| *t <= time_ms);
+        let (mut a, mut b) = (next, next);
+        while b - a < BORROWED_FROM && b - a < self.solved.len() {
+            let before = a.checked_sub(1).map_or(f64::INFINITY, |i| time_ms - self.solved[i].0);
+            let after = self.solved.get(b).map_or(f64::INFINITY, |s| s.0 - time_ms);
+            if before <= after {
+                a -= 1;
+            } else {
+                b += 1;
+            }
+        }
+        if (b - a) % 2 == 0 && b > a {
+            // The farther end goes.
+            if time_ms - self.solved[a].0 > self.solved[b - 1].0 - time_ms {
+                a += 1;
+            } else {
+                b -= 1;
+            }
+        }
+        let long_gap = next > 0 && self.solved.get(next).is_some_and(|s| s.0 - self.solved[next - 1].0 > LONG_GAP_MS);
+        if a == b {
+            return (Rigid::IDENTITY, long_gap);
+        }
+        let steps: Vec<[f64; 6]> = self.solved[a..b].iter().map(|(_, c)| c.steps(self.centre)).collect();
+        (Rigid::of_steps(std::array::from_fn(|i| median(steps.iter().map(|s| s[i]).collect())), self.centre), long_gap)
+    }
+
+    /// The pass's stored frames with corrected poses, everything else as it was. `stored` holds
+    /// their frame numbers and `times_ms` the instant each one's surface was measured (for depth
+    /// over USB later than its infrared pair), both one per frame in the same order; otherwise
+    /// nothing is returned. Rebuild with `Tracker::from_keyframes(tracker.config.clone(), keyframes)`.
+    pub fn apply(&self, keyframes: &[Keyframe], stored: &[u64], times_ms: &[f64]) -> Option<(Vec<Keyframe>, AppliedReport)> {
+        if keyframes.len() != times_ms.len() || keyframes.len() != stored.len() || times_ms.iter().any(|t| !t.is_finite()) {
             return None;
         }
         let mut report = AppliedReport { frames: keyframes.len(), ..Default::default() };
         let mut shifts = Vec::with_capacity(keyframes.len());
         let out = keyframes
             .iter()
-            .zip(times_ms)
-            .map(|(k, &t)| {
-                let (c, found) = self.find(t);
-                match found {
-                    Found::Between { long_gap } => (report.between, report.long_gaps) = (report.between + 1, report.long_gaps + usize::from(long_gap)),
-                    Found::Jump { long_gap } => (report.jumps, report.long_gaps) = (report.jumps + 1, report.long_gaps + usize::from(long_gap)),
-                    Found::End => report.ends += 1,
-                }
+            .zip(stored.iter().zip(times_ms))
+            .map(|(k, (id, &t))| {
+                let c = if self.own.contains(id) {
+                    let (c, found) = self.find(t);
+                    match found {
+                        Found::Between { long_gap } => (report.between, report.long_gaps) = (report.between + 1, report.long_gaps + usize::from(long_gap)),
+                        Found::Jump { long_gap } => (report.jumps, report.long_gaps) = (report.jumps + 1, report.long_gaps + usize::from(long_gap)),
+                        Found::End => report.ends += 1,
+                    }
+                    c
+                } else {
+                    let (c, long_gap) = self.around(t);
+                    (report.borrowed, report.long_gaps) = (report.borrowed + 1, report.long_gaps + usize::from(long_gap));
+                    c
+                };
                 let was = Rigid::of(&k.pose);
                 let surface = was.apply(k.centroid().as_dvec3());
                 shifts.push(surface.distance(c.apply(surface)));
@@ -1725,6 +1860,87 @@ mod tests {
         assert!(worst < 0.05, "{worst} mm");
     }
 
+    /// `n` sightings of one more sticker in frames from number `from` on, off by `off(k)`.
+    fn see_one_more(pass: &mut Pass, at: Vec3, from: usize, n: usize, off: impl Fn(usize) -> Vec3) -> u32 {
+        let id = pass.map.add(at, 6.0);
+        for k in 0..n {
+            let f = &mut pass.frames[from + k];
+            f.markers.push((id, f.pose.inverse().transform_point3(at + off(k))));
+        }
+        id
+    }
+
+    #[test]
+    fn a_sticker_left_with_two_contradicting_sightings_does_not_hold_up_the_rest() {
+        let mut pass = circle(ring(20), 400, 1.1, drifting);
+        let clean = refined(pass.refine());
+        // Two sightings within the outlier limit but on opposite sides, four far off.
+        let loose = see_one_more(&mut pass, Vec3::new(-60.0, 10.0, 30.0), 180, 6, |k| match k {
+            0 => Vec3::new(0.21, 0.0, 0.0),
+            1 => Vec3::new(-0.21, 0.0, 0.0),
+            _ => (Quat::from_rotation_z(1.5 * k as f32) * Vec3::X + Vec3::Z * (k as f32 - 3.5)) * 3.0,
+        });
+        let r = refined(pass.refine());
+        println!("{:?}", r.report);
+        assert!(r.report.iterations <= clean.report.iterations + 5, "{} rounds, {} without the loose sticker", r.report.iterations, clean.report.iterations);
+        let worst = clean.map.markers.iter().map(|m| m.pos().distance(r.map.get(m.id).unwrap().pos())).fold(0.0, f32::max);
+        assert!(worst < 0.01, "the others stay: {worst} mm");
+        // Not solved for: it moved along with the frames that saw it.
+        let moved = r.map.get(loose).unwrap().pos().distance(pass.map.get(loose).unwrap().pos());
+        assert!((0.05..2.0).contains(&moved), "{moved} mm");
+    }
+
+    #[test]
+    fn frames_left_with_stickers_on_a_line_do_not_hold_up_the_rest() {
+        // Three more stickers on a line. Every tenth frame sees them well and its others 1-3 mm wrong.
+        let line: Vec<Vec3> = (0..3).map(|i| Vec3::new(0.0, 30.0 * i as f32 - 30.0, 40.0)).collect();
+        let mut pass = circle([ring(20), line].concat(), 400, 1.1, drifting);
+        for (i, f) in pass.frames.iter_mut().enumerate() {
+            let to_sensor = view(1.1 * std::f32::consts::TAU * i as f32 / 400.0).inverse();
+            f.markers.retain(|m| m.0 < 20);
+            for id in 20..23 {
+                f.markers.push((id, to_sensor.transform_point3(pass.stickers[id as usize]) + noise(&mut pass.rng, 0.05)));
+            }
+            if i % 10 == 0 {
+                for m in f.markers.iter_mut().filter(|m| m.0 < 20) {
+                    m.1 += noise(&mut pass.rng, 1.0).normalize() * (1.0 + 2.0 * pass.rng.next_f32());
+                }
+            }
+        }
+        pass.track();
+        let o = pass.refine();
+        println!("{:?}", o.report());
+        let r = refined(o);
+        assert!(r.report.iterations <= 20, "{} rounds", r.report.iterations);
+        let after = pass.error(&r.map);
+        assert!(after.0 < 0.15 && after.1 < 0.3, "{after:?}");
+    }
+
+    #[test]
+    fn the_hold_out_check_also_judges_stickers_the_solution_left_out() {
+        // One more sticker, in the middle between two others. The frames that see it (one of five)
+        // see only these three and a fourth 3 mm too far out: left with a line, they are not solved
+        // for, and with them the sticker.
+        let mut pass = circle(ring(20), 200, 0.0, |p, _| p);
+        let ids: Vec<u32> = pass.frames[0].markers.iter().map(|m| m.0).collect();
+        let at = |id: u32| pass.stickers[id as usize];
+        let (a, b, c) = (at(ids[0]), at(ids[2]), at(ids[1]));
+        let middle = (a + b) * 0.5;
+        let out = (c - middle).reject_from(b - a).normalize() * 3.0;
+        let extra = pass.map.add(middle, 6.0);
+        let to_sensor = view(0.0).inverse();
+        for f in pass.frames.iter_mut().step_by(HOLDOUT_BLOCK) {
+            f.markers = [(ids[0], a), (ids[2], b), (extra, middle), (ids[1], c + out)].map(|(id, p)| (id, to_sensor.transform_point3(p))).to_vec();
+        }
+        let (frames, old) = prepared(&pass, 118.0);
+        let cfg = PassRefineConfig::default();
+        let sol = solve(&frames, &old, &HashSet::new(), &cfg).unwrap();
+        assert!(sol.converged && sol.counts(&frames)[extra as usize] == 0, "it is left out");
+        let h = holdout(&frames, &old, &(0..old.len()).collect::<Vec<_>>(), HOLDOUT_BLOCK, &cfg).unwrap();
+        // In the 40 frames with it three can be judged: without the wrong one only a line is left.
+        assert_eq!(h.sightings, 160 * ids.len() + 40 * 3);
+    }
+
     /// A pass as a growing map leaves it, noise shaped like the POP 4's: each frame is placed on
     /// the entries so far and then moves them. The centre measured of a sticker is off by up to
     /// `bias_mm`, by an amount that changes slowly with the view. Also returns the true poses.
@@ -1980,18 +2196,56 @@ mod tests {
         let kfs = [kf(0, 0.0), kf(1, 10.0), kf(2, 20.0), kf(3, 30.0)];
         let r = corrections(&[(1, turn(0.0, 1.0), 5), (2, turn(0.0, 2.0), 5), (8, turn(0.0, 3.0), 5)]);
         let c = PoseCorrections::new(&r, |i| Some(i as f64 * 100.0));
-        assert!(c.apply(&kfs, &[1.0, 2.0]).is_none(), "one time per stored frame");
-        // Each frame's depth 16 ms after its infrared pair.
-        let (out, report) = c.apply(&kfs, &[116.0, 216.0, 516.0, 816.0]).unwrap();
+        let stored = [1, 2, 5, 8];
+        assert!(c.apply(&kfs, &stored, &[1.0, 2.0]).is_none() && c.apply(&kfs, &[1, 2], &[116.0, 216.0, 516.0, 816.0]).is_none(), "one number and time per stored frame");
+        // Each frame's depth 16 ms after its infrared pair. Frame 5 has no solution of its own.
+        let (out, report) = c.apply(&kfs, &stored, &[116.0, 216.0, 516.0, 816.0]).unwrap();
         let x: Vec<f32> = out.iter().map(|k| k.pose.translation.x).collect();
-        for (x, want) in x.iter().zip([1.16, 12.0 + 16.0 / 600.0, 22.0 + 316.0 / 600.0, 33.0]) {
+        for (x, want) in x.iter().zip([1.16, 12.0 + 16.0 / 600.0, 22.0, 33.0]) {
             assert!((x - want).abs() < 1e-4, "{x} {want}");
         }
-        assert_eq!((report.frames, report.between, report.ends, report.jumps, report.long_gaps), (4, 3, 1, 0, 2));
+        assert_eq!((report.frames, report.borrowed, report.between, report.ends, report.jumps, report.long_gaps), (4, 1, 2, 1, 0, 2));
         assert!((report.max_shift_mm - 3.0).abs() < 1e-4);
         for (a, b) in kfs.iter().zip(&out) {
             assert_eq!(KeyframeData { pose: b.pose, ..a.to_data() }, b.to_data(), "only the pose changes");
         }
+    }
+
+    #[test]
+    fn a_frame_without_a_solution_does_not_take_on_its_neighbours_errors() {
+        // The map drifted by 1 mm and 0.3 deg. The solved frames beside frame 20 were 0.4 mm off by
+        // themselves, which is in their corrections too; from frame 40 on the pass jumped.
+        let own_error = |i: u64| if (19..=21).contains(&i) { 0.4 } else { 0.1 * ((i * 7 % 5) as f32 - 2.0) };
+        let list: Vec<_> = (0..60).filter(|i| ![20, 39].contains(i)).map(|i| (i, if i < 40 { turn(0.3, 1.0 + own_error(i)) } else { turn(8.0, 20.0) }, 6)).collect();
+        let c = PoseCorrections::new(&corrections(&list), |i| Some(i as f64 * 100.0));
+        let place = |i: u64| {
+            let kf = Keyframe::from_data(scancraft_slam::KeyframeData {
+                id: 0,
+                pose: Transform::default(),
+                rmse_mm: 0.1,
+                visibility_conflict: 0.0,
+                new_points: 0,
+                discarded: false,
+                keyframe: true,
+                imu: None,
+                centroid: Vec3::new(0.0, 300.0, 0.0),
+                points: Vec::new(),
+                view: None,
+                registration: Vec::new(),
+                coarse_voxels: None,
+            });
+            let (out, report) = c.apply(&[kf], &[i], &[i as f64 * 100.0]).unwrap();
+            (out[0].pose, report.borrowed)
+        };
+        // Beside the jump the nearest 21 are 11 of this side and 10 of the other: this side's, not a mix.
+        for (i, limit) in [(20, 0.11), (39, 0.21)] {
+            let (pose, borrowed) = place(i);
+            assert_eq!(borrowed, 1);
+            let off = pose.translation.distance(turn(0.3, 1.0).translation);
+            assert!(off < limit && pose.rotation.angle_between(turn(0.3, 1.0).rotation) < 1e-3, "frame {i}: {off} mm from the drift all share");
+        }
+        let (pose, borrowed) = place(21);
+        assert!(borrowed == 0 && close(&pose, &turn(0.3, 1.4)), "a solved frame keeps its own correction");
     }
 
     #[test]
