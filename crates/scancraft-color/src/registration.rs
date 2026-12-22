@@ -178,4 +178,39 @@ mod tests {
         let p = reg.point_at(Vec2::new(20.0, 6.0)).unwrap();
         assert!((p - Vec3::new(4.0 * 300.0 / 50.0, 300.0, 6.0 * 300.0 / 50.0)).length() < 1e-3, "{p}");
     }
+
+    /// On a round part the nearest-sample depth lies in front of the surface nearly everywhere;
+    /// the surface depth does not.
+    #[test]
+    fn surface_depth_has_no_bias_on_a_cylinder() {
+        // Radius 35 mm, axis 200 mm away along the image's vertical; both cameras at the origin.
+        let k = PinholeIntrinsics { fx: 320.0, fy: 320.0, cx: 160.0, cy: 40.0 };
+        let depth_on_ray = |x: f32| {
+            let a = x * x + 1.0;
+            let disc = 200.0f32 * 200.0 - a * (200.0 * 200.0 - 35.0 * 35.0);
+            (disc > 0.0).then(|| (200.0 - disc.sqrt()) / a)
+        };
+        let data = (0..80 * 320).map(|i| depth_on_ray(((i % 320) as f32 - k.cx) / k.fx).map_or(0, |z| (z * 100.0).round() as u16)).collect();
+        let depth = DepthMap::new(320, 80, 0.01, data).with_intrinsics(k);
+        let cam = ColorCamera {
+            width: 400,
+            height: 100,
+            intrinsics: PinholeIntrinsics { fx: 320.0, fy: 320.0, cx: 200.0, cy: 50.0 },
+            distortion: [0.0; 5],
+            rotation: Mat3::IDENTITY,
+            translation: Vec3::ZERO,
+        };
+        let reg = DepthInColor::new(&depth, &cam, 100.0, 300.0, 2);
+        let (mut nearest, mut surface, mut n) = (0.0, 0.0, 0.0);
+        for x in 150..=250 {
+            let px = Vec2::new(x as f32 + 0.3, 50.0);
+            let Some(truth) = depth_on_ray((px.x - 200.0) / 320.0).filter(|z| *z < 185.0) else { continue };
+            nearest += reg.depth_at(px).expect("covered") - truth;
+            surface += reg.surface_depth_at(px, &cam).expect("covered") - truth;
+            n += 1.0;
+        }
+        let (nearest, surface) = (nearest / n, surface / n);
+        assert!(n > 80.0 && nearest < -0.08, "{n} pixels, nearest sample {nearest:.3} mm");
+        assert!(surface.abs() < 0.02, "surface depth {surface:.3} mm off on average");
+    }
 }

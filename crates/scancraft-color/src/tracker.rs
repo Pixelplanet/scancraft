@@ -13,11 +13,12 @@
 //! textured; fails on uniform colour, where geometric tracking still applies.
 
 use crate::features::{detect, match_features, Feature, FeatureConfig};
-use crate::image_ops::{downsample2, to_gray};
+use crate::image_ops::{align_patch, blur3, downsample2, to_gray, Gray};
 use crate::registration::DepthInColor;
 use glam::{Quat, Vec2, Vec3};
 use scancraft_core::{ColorCamera, ColorFrame, DepthMap, Transform};
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 /// Where a colour keyframe is anchored ([`ColorTrackerConfig::anchor`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -98,6 +99,14 @@ pub struct ColorTrackerConfig {
     /// ([`DepthInColor::surface_depth_at`]) instead of the nearest sample's (`false`, the default),
     /// which makes the turn of a round part come out 2-3 % short.
     pub surface_depth: bool,
+    /// Place every match by aligning its image patch with the keyframe's (`false`, the default:
+    /// features sit on the half-resolution grid, so each match is off by up to 1.4 px, and a slow
+    /// turn cannot be told from none).
+    pub refine_matches: bool,
+    /// Of a feature's matches in several keyframes take the oldest one whose descriptor distance
+    /// is less than this above the best (0, the default: the best). The pose then hangs on fewer
+    /// links of the keyframe chain, and drifts less.
+    pub older_match_margin: u32,
 }
 
 impl ColorTrackerConfig {
@@ -127,6 +136,8 @@ impl ColorTrackerConfig {
     pub fn apply_joint(&mut self) {
         self.robust_solve = true;
         self.surface_depth = true;
+        self.refine_matches = true;
+        self.older_match_margin = 16;
         self.match_keyframes = 5;
         self.forced_keyframe_min_step = Some((1.0, 3.0));
     }
@@ -169,6 +180,8 @@ impl Default for ColorTrackerConfig {
             edge_reject_mm: None,
             robust_solve: false,
             surface_depth: false,
+            refine_matches: false,
+            older_match_margin: 0,
         }
     }
 }
@@ -263,6 +276,8 @@ struct Observation {
     /// Feature positions at full colour resolution.
     pixels: Vec<Vec2>,
     points: Vec<Option<Vec3>>,
+    /// The smoothed half-resolution image, with [`ColorTrackerConfig::refine_matches`].
+    image: Option<Arc<Gray>>,
 }
 
 #[derive(Debug, Clone)]
@@ -273,6 +288,7 @@ struct TrackKeyframe {
     pose: Transform,
     features: Vec<Feature>,
     world: Vec<Vec3>,
+    image: Option<Arc<Gray>>,
 }
 
 pub struct ColorTracker {
@@ -429,7 +445,8 @@ impl ColorTracker {
             }
             _ => vec![None; features.len()],
         };
-        Observation { features, pixels, points }
+        let image = self.config.refine_matches.then(|| Arc::new(blur3(&gray)));
+        Observation { features, pixels, points, image }
     }
 
     /// Estimates the sensor pose (world <- scanner frame) of `color` + `depth` from feature
@@ -457,14 +474,15 @@ impl ColorTracker {
         };
 
         // A feature matched to the same landmark in three views still gives one
-        // observation. Prefer the lowest descriptor distance, newest view on ties.
+        // observation. Prefer the lowest descriptor distance (see `older_match_margin`), newest
+        // view on ties.
         let mut best: Vec<Option<(u32, usize, usize)>> = vec![None; obs.features.len()];
         let first_kf = self.keyframes.len().saturating_sub(self.config.match_keyframes);
         for ki in (first_kf..self.keyframes.len()).rev() {
             let kf = &self.keyframes[ki];
             for (qi, ti, d) in match_features(&obs.features, &kf.features, self.config.max_hamming, self.config.ratio, |_, _| true) {
-                if (!require_depth || obs.points[qi].is_some()) && best[qi].is_none_or(|(old, _, _)| d < old) {
-                    best[qi] = Some((d, ti, ki));
+                if (!require_depth || obs.points[qi].is_some()) && best[qi].is_none_or(|(old, _, _)| d < old + self.config.older_match_margin) {
+                    best[qi] = Some((best[qi].map_or(d, |(o, _, _)| o.min(d)), ti, ki));
                 }
             }
         }
@@ -474,9 +492,17 @@ impl ColorTracker {
             let Some((_, ti, ki)) = hit else { continue };
             let kf = &self.keyframes[ki];
             let world = kf.world[ti];
-            let px = obs.pixels[qi];
-            // Both positions are on the half-resolution grid.
-            let moved_px = 2.0 * obs.features[qi].pos.distance(kf.features[ti].pos);
+            let mut px = obs.pixels[qi];
+            // Positions are on the half-resolution grid.
+            let (at, was) = (obs.features[qi].pos, kf.features[ti].pos);
+            // What the feature surely moved: one placed on the grid alone can be a cell off.
+            let mut moved_px = (2.0 * at.distance(was) - 2.0).max(0.0);
+            if let (Some(now), Some(then)) = (&obs.image, &kf.image) {
+                if let Some(fine) = align_patch(then, was, now, at) {
+                    px += 2.0 * (fine - at);
+                    moved_px = 2.0 * fine.distance(was);
+                }
+            }
             let (x, y) = camera.undistort((px.x - k.cx) / k.fx, (px.y - k.cy) / k.fy);
             corrs.push(Corr { norm: Vec2::new(x, y), sensor: obs.points[qi], world, keyframe: kf.id, moved_px });
         }
@@ -623,7 +649,7 @@ impl ColorTracker {
             return;
         }
         let forced = self.last_stats.inliers < self.config.keyframe_min_inliers && !self.keyframes.is_empty() && !far_from_all;
-        self.keyframes.push_back(TrackKeyframe { id: self.next_keyframe_id, pose: *pose, features, world });
+        self.keyframes.push_back(TrackKeyframe { id: self.next_keyframe_id, pose: *pose, features, world, image: obs.image });
         self.next_keyframe_id += 1;
         while self.keyframes.len() > self.config.max_keyframes {
             self.keyframes.pop_front();
@@ -705,7 +731,7 @@ impl ColorTracker {
             return;
         }
         let forced = low_inliers && !self.keyframes.is_empty() && !far_from_all;
-        self.keyframes.push_back(TrackKeyframe { id: self.next_keyframe_id, pose: q, features, world });
+        self.keyframes.push_back(TrackKeyframe { id: self.next_keyframe_id, pose: q, features, world, image: obs.image });
         self.next_keyframe_id += 1;
         while self.keyframes.len() > self.config.max_keyframes {
             self.keyframes.pop_front();
@@ -1295,5 +1321,45 @@ mod tests {
         let b: [f64; 6] = std::array::from_fn(|i| (0..6).map(|k| a[i][k] * x[k]).sum());
         let s = solve6(a, b).unwrap();
         assert!(s.iter().zip(x).all(|(a, b)| (a - b).abs() < 1e-9));
+    }
+
+    /// Matches on the static desk behind a turning object (as many as a fifth of the object's own)
+    /// drag the legacy solve towards "no motion"; the robust one keeps the pose most matches
+    /// agree on.
+    #[test]
+    fn robust_solve_is_not_dragged_by_static_matches() {
+        let cam = camera();
+        let centre = Vec3::new(0.0, 220.0, 0.0);
+        let turn = Quat::from_rotation_z(3f32.to_radians());
+        let truth = Transform::from_rotation_translation(turn, centre - turn * centre);
+        let mut seed = 5u32;
+        let mut noise = |amp: f32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 2.0 * amp
+        };
+        let mut corr = |world: Vec3, pose: &Transform| {
+            let sensor = pose.rotation.inverse() * (world - pose.translation);
+            let c = cam.sensor_to_color(sensor);
+            // Features sit on a 2 px grid.
+            let norm = Vec2::new(c.x / c.z + noise(1.0) / cam.intrinsics.fx, c.y / c.z + noise(1.0) / cam.intrinsics.fx);
+            Corr { norm, sensor: Some(sensor + Vec3::new(noise(0.3), noise(0.3), noise(0.3))), world, keyframe: 0, moved_px: 5.0 }
+        };
+        // 50 points on the front of a 30 mm cylinder, 10 on the platter in front of it.
+        let mut corrs: Vec<Corr> = (0..50)
+            .map(|i| {
+                let a = -std::f32::consts::FRAC_PI_2 + (i as f32 * 0.618).fract() * 2.0 - 1.0;
+                corr(centre + Vec3::new(30.0 * a.cos(), 30.0 * a.sin(), (i as f32 * 0.317).fract() * 60.0 - 30.0), &truth)
+            })
+            .collect();
+        corrs.extend((0..10).map(|i| corr(centre + Vec3::new(i as f32 * 4.0 - 18.0, -36.0, -32.0), &Transform::default())));
+        let error = |robust_solve: bool| {
+            let mut t = ColorTracker::new(ColorTrackerConfig { robust_solve, ..ColorTrackerConfig::default() });
+            let pose = t.solve(&corrs, &cam, &Transform::default(), &mut ColorTrackStats::default()).expect("a pose");
+            scancraft_slam::pivot_diff(&pose, &truth, centre).0
+        };
+        let (legacy, robust) = (error(false), error(true));
+        println!("legacy {legacy:.2} deg, robust {robust:.2} deg");
+        assert!(robust < 0.6, "robust solve {robust:.2} deg off");
+        assert!(legacy > 2.0 * robust, "legacy solve {legacy:.2} deg off: this scene shows nothing");
     }
 }

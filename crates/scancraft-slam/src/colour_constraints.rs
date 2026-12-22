@@ -19,15 +19,15 @@ pub struct ColourObservation {
     pub norm: Vec2,
     /// Id of the colour keyframe the world point came from (diagnostics only).
     pub keyframe: u32,
-    /// How far the feature moved in the image since that keyframe, full-resolution pixels. One
+    /// How far the feature surely moved in the image since that keyframe, full-resolution pixels. One
     /// that did not move ([`STILL_PX`]) says nothing by itself: an object that stands still looks
     /// like this, and so does the static desk behind an object that turns.
     pub moved_px: f32,
 }
 
-/// A feature that moved less than this since its keyframe counts as not moved, px. Features sit on
-/// the half-resolution pixel grid, so a static one can still jump by one cell in x and y (2.8 px).
-pub const STILL_PX: f32 = 3.0;
+/// A feature that moved less than this since its keyframe counts as not moved, px (about three
+/// times the noise of a match placed by its image patch).
+pub const STILL_PX: f32 = 1.0;
 
 impl ColourObservation {
     pub fn is_still(&self) -> bool {

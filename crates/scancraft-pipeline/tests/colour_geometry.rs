@@ -160,8 +160,12 @@ fn sc2(frames: u64) -> SceneSpec {
     forced("SC2", color_config(TurntableMode::TurntableContinuous), sc2_motion(0.25), frames, VASE_NEAR_MM).with_far(VASE_FAR_MM)
 }
 
+/// SC3 turns the vase all the way round. At SC2's 150 mm the off-axis vase comes closer than the
+/// 100 mm the simulator's depth is clamped at (turn 190-355 deg): its front became a flat plate
+/// and every tracker lost it there. 185 mm keeps it in range.
 fn sc3(frames: u64) -> SceneSpec {
-    forced("SC3", color_config(TurntableMode::TurntableContinuous), sc2_motion(0.75), frames, VASE_NEAR_MM).with_far(VASE_FAR_MM)
+    let motion = MockMotion { camera_distance_mm: Some(185.0), ..sc2_motion(0.75) };
+    forced("SC3", color_config(TurntableMode::TurntableContinuous), motion, frames, VASE_NEAR_MM).with_far(500.0 * 185.0 / 330.0)
 }
 
 /// SC2W (stage S4, brief item 4): SC2 with stretches of frames whose visible texture gives only

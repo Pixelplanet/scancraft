@@ -88,6 +88,72 @@ pub fn blur3(img: &Gray) -> Gray {
     out
 }
 
+/// Where the patch of `from` around `p` lies in `to`, near `q`: translation-only alignment
+/// (inverse-compositional Lucas-Kanade) that ignores a brightness offset. `None` when the patch
+/// has too little texture, does not fit better there, or ends more than 2 px from `q`.
+pub fn align_patch(from: &Gray, p: Vec2, to: &Gray, q: Vec2) -> Option<Vec2> {
+    const R: i32 = 6;
+    const N: usize = ((2 * R + 1) * (2 * R + 1)) as usize;
+    let (px, py) = (p.x.round() as i32, p.y.round() as i32);
+    if px <= R || py <= R || px + R + 1 >= from.width as i32 || py + R + 1 >= from.height as i32 {
+        return None;
+    }
+    let at = |dx: i32, dy: i32| from.at((px + dx) as usize, (py + dy) as usize) as f32;
+    let mut patch = [(Vec2::ZERO, 0.0f32, Vec2::ZERO); N];
+    let (mut mean, mut mean_grad) = (0.0, Vec2::ZERO);
+    for (i, s) in patch.iter_mut().enumerate() {
+        let (dx, dy) = (i as i32 % (2 * R + 1) - R, i as i32 / (2 * R + 1) - R);
+        let grad = Vec2::new(at(dx + 1, dy) - at(dx - 1, dy), at(dx, dy + 1) - at(dx, dy - 1)) * 0.5;
+        *s = (Vec2::new(dx as f32, dy as f32), at(dx, dy), grad);
+        mean += s.1 / N as f32;
+        mean_grad += grad / N as f32;
+    }
+    let (mut xx, mut xy, mut yy) = (0.0f32, 0.0, 0.0);
+    for s in patch.iter_mut() {
+        s.1 -= mean;
+        s.2 -= mean_grad;
+        xx += s.2.x * s.2.x;
+        xy += s.2.x * s.2.y;
+        yy += s.2.y * s.2.y;
+    }
+    let det = xx * yy - xy * xy;
+    // The weaker direction needs a gradient of about one grey level per pixel.
+    if det <= (xx + yy) * N as f32 {
+        return None;
+    }
+    // Squared difference and gradient-weighted difference at a position.
+    let compare = |at: Vec2| -> Option<(f32, Vec2)> {
+        let mut values = [0.0f32; N];
+        let mut mean = 0.0;
+        for (v, s) in values.iter_mut().zip(&patch) {
+            *v = to.sample(at + s.0)?;
+            mean += *v / N as f32;
+        }
+        let (mut ssd, mut b) = (0.0, Vec2::ZERO);
+        for (v, s) in values.iter().zip(&patch) {
+            let e = v - mean - s.1;
+            ssd += e * e;
+            b += s.2 * e;
+        }
+        Some((ssd, b))
+    };
+    let mut at = q;
+    let (before, mut b) = compare(at)?;
+    let mut after = before;
+    for _ in 0..8 {
+        let step = Vec2::new(yy * b.x - xy * b.y, xx * b.y - xy * b.x) / det;
+        at -= step;
+        if at.distance(q) > 2.0 {
+            return None;
+        }
+        (after, b) = compare(at)?;
+        if step.length() < 0.02 {
+            break;
+        }
+    }
+    (after <= before).then_some(at)
+}
+
 /// Sobel gradient magnitude (L1), as f32.
 pub fn gradient_magnitude(img: &Gray) -> Vec<f32> {
     let (w, h) = (img.width, img.height);
@@ -157,6 +223,31 @@ pub fn decode_jpeg(jpeg: &[u8]) -> Option<RgbImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A patch is found to a twentieth of a pixel (median), under another brightness, from the rounded position.
+    #[test]
+    fn align_patch_finds_a_sub_pixel_shift() {
+        let img = blur3(&blur3(&crate::features::blob_texture(160, 160, 7)));
+        let shift = Vec2::new(0.63, -0.38);
+        let mut moved = Gray::new(160, 160);
+        for y in 2..157 {
+            for x in 2..157 {
+                let v = img.sample(Vec2::new(x as f32, y as f32) - shift).expect("inside");
+                moved.data[y * 160 + x] = (v + 9.0).round().min(255.0) as u8;
+            }
+        }
+        let mut errors = Vec::new();
+        for i in 0..64 {
+            let p = Vec2::new(24.0 + 16.0 * (i % 8) as f32, 24.0 + 16.0 * (i / 8) as f32);
+            if let Some(at) = align_patch(&img, p, &moved, p + shift.round()) {
+                errors.push((at - p - shift).length());
+            }
+        }
+        errors.sort_by(f32::total_cmp);
+        assert!(errors.len() > 25, "only {} of 64 patches found", errors.len());
+        assert!(errors[errors.len() / 2] < 0.05 && errors[errors.len() - 1] < 0.3, "{errors:?}");
+        assert!(align_patch(&Gray::new(160, 160), Vec2::splat(50.0), &moved, Vec2::splat(50.0)).is_none(), "a flat patch has no position");
+    }
 
     #[test]
     fn sharpness_drops_with_blur() {
