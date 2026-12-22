@@ -1003,8 +1003,8 @@ mod tests {
         assert_eq!(pass_state(&app, 2).doubt().map(|d| (d.ratio, d.by_hand)), Some((Some(0.9), false)), "{}", app.status);
     }
 
-    /// A nearly square block, flipped the right way up but a quarter turn off: the fit looks Good
-    /// there, so the card says that another placement fits, and Next Placement shows it.
+    /// A nearly square block, flipped the right way up but a quarter turn off: nothing contradicts the
+    /// fit there, so the card says that another placement fits, and Next Placement shows it.
     #[test]
     fn a_flip_that_ends_a_quarter_turn_off_offers_the_other_placement() {
         let block = |shift: f32| -> Vec<Point3D> {
@@ -1040,7 +1040,7 @@ mod tests {
         apply(&mut app);
         let p = app.align_preview.as_ref().expect("a proposal");
         assert_eq!(p.hand, Some(HandResult::Fitted { doubt: None }), "{}", app.status);
-        assert_eq!(p.alignment.quality.verdict(), Verdict::Good, "premise: a quarter turn off, and the surfaces fit");
+        assert_ne!(p.alignment.quality.verdict(), Verdict::Poor, "premise: a quarter turn off, and nothing contradicts it");
         assert!(!close(&p.alignment.transform, &Transform::default(), 20.0) && p.verdict() != Verdict::Good && p.placements.len() == 2);
         assert!(app.status.contains("another placement fits") && app.tone == Tone::Warning, "{}", app.status);
         let text = card_text(&mut app);

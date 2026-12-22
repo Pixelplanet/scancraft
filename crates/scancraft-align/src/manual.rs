@@ -351,8 +351,8 @@ pub struct HandFit {
     pub moved: Option<Agreement>,
     pub outcome: HandOutcome,
     /// Another placement that fits almost as well as `fitted`: a quarter turn or one feature
-    /// further along. After a flip only placements with the same side up count: that much the user
-    /// has decided.
+    /// further along, and after a flip the half turns about the pass's other two axes (the user may
+    /// have taken the wrong one).
     pub ambiguity: Option<Ambiguity>,
     /// Share of the moving pass's points left out as things that stood on the table beside the part.
     pub left_out: f32,
@@ -420,10 +420,12 @@ impl<'a> Bench<'a> {
     /// `global.rs`, `robust_impl`, `make_candidate`.
     fn candidate(&self, transform: Transform, voxel_mm: f32, reversed: bool) -> Candidate {
         let back = transform.inverse();
-        let quality = evaluate_sampled(&self.src, &self.tgt, &self.tgt_index, self.source, self.target, &transform, self.quality);
+        let mut quality = evaluate_sampled(&self.src, &self.tgt, &self.tgt_index, self.source, self.target, &transform, self.quality);
         let reverse = evaluate_sampled(&self.tgt, &self.src, &self.src_index, self.target, self.source, &back, self.quality);
         let (fine, fine_grazing) = fine_match_both(&self.src, &self.tgt, &self.tgt_index, &transform, self.quality.gate_mm, self.tgt_view);
         let (reverse_fine, reverse_fine_grazing) = fine_match_both(&self.tgt, &self.src, &self.src_index, &back, self.quality.gate_mm, self.src_view);
+        // One face laid on another one: never Good.
+        quality.weak = !(fine.same_surface() && reverse_fine.same_surface());
         Candidate { alignment: Alignment { transform, quality }, reverse, voxel_mm, reversed, fine, reverse_fine, fine_grazing, reverse_fine_grazing, symmetry: None, outline: None, through_wall: None }
     }
 }
@@ -464,6 +466,9 @@ fn distinct<T>(items: Vec<T>, key: impl Fn(&T) -> (bool, Transform), probe: &[Ve
 /// Shifts along the pass's thinnest axis tried after a flip, mm: the middle of the box of a pass
 /// that saw one face of a plate is up to a plate's thickness off the plate's middle.
 const FLIP_SHIFTS_MM: [f32; 7] = [0.0, 2.0, -2.0, 4.0, -4.0, 8.0, -8.0];
+
+/// Starts fitted for each of the two axes the user did not take, the best after the coarse fit.
+const OTHER_AXIS_FITS: usize = 3;
 
 /// The placements the fit starts from: the hand placement, and after a flip a few with the pivot
 /// elsewhere.
@@ -668,15 +673,40 @@ pub fn fit_from(source: &PassCloud, targets: &[PassCloud], start: &Transform, be
         _ => HandOutcome::NothingToHold,
     };
     let moved = fitted.map(|c| from_start(&c));
+    // The user may have flipped about the wrong axis: the half turns about the other two are rivals too.
+    let other_axes: Vec<Candidate> = match (&fitted, before, &own) {
+        (Some(_), Some(before), Some(own)) => own
+            .axes
+            .iter()
+            .map(|axis| half_turn(before, *axis, own.centre))
+            .filter(|t| Agreement::between(start, t, &probe).rotation_deg > 90.0)
+            .flat_map(|t| {
+                let from = std::iter::once(t).chain(coarse(starts(Some(own), target, &t, Some(before)), &GATES)).collect();
+                let near = |c: &Candidate| left_placement(&t, Some(before), &c.alignment.transform, &probe, Some(own), config.limits).is_none();
+                let mut from: Vec<Candidate> = distinct(from, |p| (false, *p), &probe, SAME_DEG, SAME_MM).par_iter().map(|p| bench.candidate(*p, fine_mm, false)).filter(near).collect();
+                rank(&mut from);
+                let from: Vec<Transform> = from.iter().take(OTHER_AXIS_FITS).map(|c| c.alignment.transform).collect();
+                fine(&from).into_iter().filter(|c| enough(c) && near(c)).collect::<Vec<_>>()
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
     let ambiguity = fitted.and_then(|best| {
         held.iter()
             .zip(&why)
             // After a flip a quarter turn further is a rival though it is too far to be the fit.
-            .filter(|(c, why)| c.verdict() != Verdict::Poor && (why.is_none() || (before.is_some() && **why == Some(LeftBecause::TooFar) && same_side_up(&best, c, own.as_ref()))))
-            .map(|(c, _)| (c, rival_ratio(&best, c), Agreement::between(&best.alignment.transform, &c.alignment.transform, &probe)))
+            .filter(|(c, why)| why.is_none() || (before.is_some() && **why == Some(LeftBecause::TooFar) && same_side_up(&best, c, own.as_ref())))
+            .map(|(c, _)| (*c, rival_ratio(&best, c)))
+            .chain(other_axes.iter().map(|c| {
+                let tolerance = FineMatch::shared_tolerance([&best.fine, &c.fine].into_iter());
+                let c = c.at_tolerance(tolerance);
+                (c, rival_ratio(&best.at_tolerance(tolerance), &c))
+            }))
+            .filter(|(c, _)| c.verdict() != Verdict::Poor)
+            .map(|(c, ratio)| (c, ratio, Agreement::between(&best.alignment.transform, &c.alignment.transform, &probe)))
             .filter(|(_, ratio, a)| *ratio >= RIVAL_RATIO && !a.within(RIVAL_DEG, RIVAL_MM))
             .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(c, ratio, agreement)| Ambiguity { rival: *c, ratio, agreement })
+            .map(|(c, ratio, agreement)| Ambiguity { rival: c, ratio, agreement })
     });
     Ok(HandFit { hand, fitted, moved, outcome, ambiguity, left_out, tried: held })
 }

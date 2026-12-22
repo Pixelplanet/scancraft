@@ -15,6 +15,7 @@
 //!   truth, and how far each drifts (held: either stays within 1 degree / 1.5 mm).
 //! - `folded`: every pass put half a turn wrong about each axis of its own box and fitted there,
 //!   then flipped back: how Flip does when the wrong placement is a half turn about such an axis.
+//!   `--all`: also flipped about the two other axes (the user picks the wrong one).
 //! - `nudge`: Move / Turn. The first five scenes of a fixed list whose fit from the exact truth ends
 //!   within 0.5 degrees / 1 mm; each trial turns the true pose about a random axis through the
 //!   pass's centre by 0-10 degrees and moves it 0-10 mm.
@@ -133,7 +134,7 @@ fn main() {
     match mode.as_str() {
         "flip" => flip(data, filter, flag("--truth-isolation"), flag("--all"), flag("--list")),
         "held" => held(data, filter, flag("--truth-isolation"), flag("--list")),
-        "folded" => folded(data, filter, flag("--truth-isolation")),
+        "folded" => folded(data, filter, flag("--truth-isolation"), flag("--all")),
         "nudge" => nudge(data, seed, trials, flag("--list")),
         "range" => range(data, seed, trials),
         other => eprintln!("unknown mode {other}"),
@@ -153,7 +154,7 @@ fn list(p: &Pair, r: &scancraft_align::HandFit) {
     for c in std::iter::once(&r.hand).chain(&r.tried) {
         let e = p.error(&c.alignment.transform);
         let q = &c.alignment.quality;
-        println!("        {:7.2} deg {:7.2} mm  score {:.6} {:>9} overlap {:.3} rms {:.3} conflict {:.3} fine x{:.2}/{:.2} wall {:?}", e.0, e.1, c.score(), c.verdict().label(), q.overlap, q.rmse_mm, q.visibility_conflict, c.fine.factor(), c.reverse_fine.factor(), q.wall().map(|w| (w.pairs, w.offset_mm)));
+        println!("        {:7.2} deg {:7.2} mm  score {:.6} {:>9} overlap {:.3} rms {:.3} conflict {:.3} fine x{:.2}/{:.2} noise {:.3}/{:.3} wall {:?}", e.0, e.1, c.score(), c.verdict().label(), q.overlap, q.rmse_mm, q.visibility_conflict, c.fine.factor(), c.reverse_fine.factor(), c.fine.noise_mm, c.reverse_fine.noise_mm, q.wall().map(|w| (w.pairs, w.offset_mm)));
     }
 }
 
@@ -255,20 +256,22 @@ fn flip(data: &str, filter: &str, truth_isolation: bool, all: bool, show: bool) 
 
 /// Every pass put half a turn wrong about each axis of its box, fitted there (the wrong placement
 /// a search settles on), then flipped back by the tool.
-fn folded(data: &str, filter: &str, truth_isolation: bool) {
+fn folded(data: &str, filter: &str, truth_isolation: bool, all: bool) {
     let (mut checked, mut good, mut wrong_good) = (0, 0, 0);
     println!("{:30} {:>4} {:6} {:>17} {:>17} {:>17}", "scene", "pass", "axis", "wrong placement", "after the flip", "after the fit");
     for (name, dir) in scenes(data, filter) {
         for p in load(&dir, truth_isolation) {
             let axes = pass_axes(&p.source).expect("axes");
-            for k in 0..3 {
+            for (k, flip) in (0..3).flat_map(|k| (0..3).map(move |j| (k, j))).filter(|(k, j)| all || k == j) {
                 let wrong = scancraft_align::global::refine_fine(&p.source, &p.target, half_turn(&p.truth, axes.axes[k], axes.centre), 1.0).transform;
-                let hand = half_turn(&wrong, axes.axes[k], axes.centre);
+                let hand = half_turn(&wrong, axes.axes[flip], axes.centre);
                 let r = fit_from(&p.source, std::slice::from_ref(&p.target), &hand, Some(&wrong), &HandFitConfig::flipped()).expect("enough points");
                 let end = r.fitted.map(|c| p.error(&c.alignment.transform));
                 let ok = end.is_some_and(|e| e.0 <= 1.0 && e.1 <= 1.5);
-                checked += 1;
-                good += usize::from(ok);
+                if k == flip {
+                    checked += 1;
+                    good += usize::from(ok);
+                }
                 let bad = end.is_some_and(|e| e.0 > 5.0 || e.1 > 5.0) && shown_good(&r);
                 wrong_good += usize::from(bad);
                 if std::env::args().any(|a| a == "--tried") {
@@ -278,7 +281,7 @@ fn folded(data: &str, filter: &str, truth_isolation: bool) {
                     }
                 }
                 let show = |e: (f32, f32)| format!("{:7.2} {:7.2}", e.0, e.1);
-                println!("{name:30} {:>4} {:6} {:>17} {:>17} {:>17} {} {}", p.id, ["long", "middle", "short"][k], show(p.error(&wrong)), show(p.error(&hand)), end.map_or("-".into(), show), outcome(&r), if ok { "" } else if bad { "WRONG BUT GOOD" } else { "missed" });
+                println!("{name:30} {:>4} {:6} {:>17} {:>17} {:>17} {} {}{}", p.id, ["long", "middle", "short"][k], show(p.error(&wrong)), show(p.error(&hand)), end.map_or("-".into(), show), outcome(&r), if ok { "" } else if bad { "WRONG BUT GOOD" } else { "missed" }, if all { format!(" (flipped about {}; noise {:.3} mm)", ["long", "middle", "short"][flip], r.fitted.map_or(0.0, |c| c.fine.noise_mm)) } else { String::new() });
             }
         }
     }

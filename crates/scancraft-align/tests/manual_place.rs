@@ -415,8 +415,9 @@ fn a_right_placement_on_repeating_holes_is_not_swapped_for_a_worse_one() {
     }
 }
 
-/// A block whose top is nearly square, flipped the right way up but a quarter turn off: the fit there
-/// looks Good, so the quarter turn has to be named, and it is the right placement.
+/// A block whose top is nearly square, flipped the right way up but a quarter turn off: nothing
+/// contradicts the fit there, so the quarter turn has to be named, and it is the right placement.
+/// (Its sides miss each other by 0.3 mm, so [`one_face_laid_on_the_other_is_never_good`] applies too.)
 #[test]
 fn a_block_a_quarter_turn_off_is_ambiguous() {
     // Top and sides, seen from above; the bosses on top are the only thing that is not square.
@@ -442,7 +443,7 @@ fn a_block_a_quarter_turn_off_is_ambiguous() {
     let r = fit_from(&source, std::slice::from_ref(&target), &hand, Some(&before), &HandFitConfig::flipped()).expect("enough points");
     let c = r.fitted.expect("fitted");
     let end = error(&c.alignment.transform, &truth, &source);
-    assert!(end.0 > 80.0 && c.verdict() == Verdict::Good, "premise: a quarter turn off and it looks Good, {end:?} {:?}", c.verdict());
+    assert!(end.0 > 80.0 && c.verdict() != Verdict::Poor, "premise: a quarter turn off and nothing contradicts it, {end:?} {:?}", c.verdict());
     let a = r.ambiguity.expect("the quarter turn is a rival");
     let rival = error(&a.rival.alignment.transform, &truth, &source);
     eprintln!("fit {end:?}, rival {rival:?} at {:.2}", a.ratio);
@@ -453,6 +454,75 @@ fn a_block_a_quarter_turn_off_is_ambiguous() {
     let r = fit_from(&source, std::slice::from_ref(&target), &hand, Some(&before), &HandFitConfig::flipped()).expect("enough points");
     let end = error(&r.fitted.expect("fitted").alignment.transform, &truth, &source);
     assert!(end.0 < 0.5 && end.1 < 0.5 && r.ambiguity.is_none(), "{end:?}, {:?}", r.ambiguity.map(|a| a.ratio));
+}
+
+/// A bar of 120 x 44 x 8 mm: its top with ribs of `top_mm`, its bottom with other ribs of `bottom_mm`,
+/// and its four sides. `top`, `bottom`: which faces this scan saw.
+fn bar(seed: u64, top: bool, bottom: bool, top_mm: f32, bottom_mm: f32) -> PassCloud {
+    let mut rng = Rng::new(seed);
+    let mut p: Vec<Oriented> = Vec::new();
+    for _ in 0..12_000 {
+        let (x, y) = (120.0 * rng.unit() - 60.0, 44.0 * rng.unit() - 22.0);
+        if top {
+            let (angle, slope) = (x / 4.0, top_mm / 4.0);
+            p.push((Vec3::new(x, y, 4.0 + top_mm * angle.sin() + 0.03 * rng.normal()), Vec3::new(-slope * angle.cos(), 0.0, 1.0).normalize()));
+        }
+        if bottom {
+            let (angle, slope) = (y / 3.0 + 0.7, bottom_mm / 3.0);
+            p.push((Vec3::new(x, y, -4.0 - bottom_mm * angle.sin() + 0.03 * rng.normal()), Vec3::new(0.0, -slope * angle.cos(), -1.0).normalize()));
+        }
+    }
+    for _ in 0..3_000 {
+        let (t, z) = (rng.unit() - 0.5, 8.0 * rng.unit() - 4.0);
+        for (n, half, along) in [(Vec3::X, 60.0, Vec3::Y * 44.0), (-Vec3::X, 60.0, Vec3::Y * 44.0), (Vec3::Y, 22.0, Vec3::X * 120.0), (-Vec3::Y, 22.0, Vec3::X * 120.0)] {
+            p.push((n * half + along * t + Vec3::Z * z, n));
+        }
+    }
+    PassCloud { points: p, ..Default::default() }
+}
+
+/// The user turns the pass about the wrong axis: its top then lies on the other scan's bottom, the
+/// outlines meet and it reads Good. The half turn about the axis that was not taken fits far better,
+/// so it has to be offered.
+#[test]
+fn a_flip_about_the_wrong_axis_offers_the_right_one() {
+    let (source, target, truth) = (bar(61, true, false, 0.15, 0.15), bar(62, true, true, 0.15, 0.15), Transform::default());
+    let own = pass_axes(&source).expect("axes");
+    let before = half_turn(&truth, own.axes[1], own.centre);
+    let flip = |axis: usize| fit_from(&source, std::slice::from_ref(&target), &half_turn(&before, own.axes[axis], own.centre), Some(&before), &HandFitConfig::flipped()).expect("enough points");
+    let r = flip(2);
+    let c = r.fitted.expect("fitted");
+    let end = error(&c.alignment.transform, &truth, &source);
+    assert!(end.0 > 170.0 && c.verdict() == Verdict::Good, "premise: the wrong face up and it looks Good, {end:?} {:?}", c.verdict());
+    let a = r.ambiguity.expect("the other axis is a rival");
+    let rival = error(&a.rival.alignment.transform, &truth, &source);
+    eprintln!("fit {end:?}, rival {rival:?} at {:.2}", a.ratio);
+    assert!(rival.0 < 0.5 && rival.1 < 0.5 && a.ratio > 1.0, "the rival is the right placement: {rival:?} at {:.2}", a.ratio);
+    // About the right axis there is nothing in doubt.
+    let r = flip(1);
+    let end = error(&r.fitted.expect("fitted").alignment.transform, &truth, &source);
+    assert!(end.0 < 0.5 && end.1 < 0.5 && r.ambiguity.is_none(), "{end:?}, {:?}", r.ambiguity.map(|a| a.ratio));
+}
+
+/// One scan saw the top, the other the bottom. Laid on each other the outlines meet and all of it is
+/// within the 1.5 mm gate, but the ribs do not: half of the pairs are 0.4 mm apart, in scans that are good
+/// to 0.03 mm. Two scans of one face are not held back.
+#[test]
+fn one_face_laid_on_the_other_is_never_good() {
+    let (top, bottom, again) = (bar(71, true, false, 0.8, 0.6), bar(72, false, true, 0.8, 0.6), bar(73, true, false, 0.8, 0.6));
+    let own = pass_axes(&top).expect("axes");
+    let folded = half_turn(&Transform::default(), own.axes[0], Vec3::ZERO);
+    let before = half_turn(&folded, own.axes[2], own.centre);
+    let fit = |target: &PassCloud, start: &Transform, before: &Transform| fit_from(&top, std::slice::from_ref(target), start, Some(before), &HandFitConfig::flipped()).expect("enough points").fitted.expect("fitted");
+    let c = fit(&bottom, &folded, &before);
+    let q = c.alignment.quality;
+    eprintln!("folded: {:?} overlap {:.2} rms {:.2} noise {:.3}/{:.3}", c.verdict(), q.overlap, q.rmse_mm, c.fine.noise_mm, c.reverse_fine.noise_mm);
+    assert!(q.overlap > 0.5 && q.rmse_mm <= 0.8 && !q.contradicted() && !q.sliding(), "premise: nothing else speaks against it, {q:?}");
+    assert_ne!(c.verdict(), Verdict::Good, "the top does not fit the bottom");
+    let right = Transform::default();
+    let c = fit(&again, &right, &half_turn(&right, own.axes[0], own.centre));
+    eprintln!("same face: {:?} noise {:.3}/{:.3}", c.verdict(), c.fine.noise_mm, c.reverse_fine.noise_mm);
+    assert_eq!(c.verdict(), Verdict::Good);
 }
 
 /// What the extra starts of a flip are for: the search had also turned the plate in its own plane,
