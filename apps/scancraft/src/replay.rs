@@ -396,9 +396,31 @@ fn colour_diag_row(
 /// The `colour_diag.csv` header (see [`colour_diag_row`]).
 const COLOUR_DIAG_HEADER: &str = "frame,device_ms,turntable_state,colour_qx,colour_qy,colour_qz,colour_qw,colour_tx,colour_ty,colour_tz,kind,withheld,inliers,depth_inliers,rms_px,accept_kind,dev_deg,dev_mm,fit_start,fixed_inliers,fixed_limit,fixed_ratio,fixed_rmse_mm,fixed_conflict,fixed_passed,colour_diff_deg,colour_diff_mm,final_qx,final_qy,final_qz,final_qw,final_tx,final_ty,final_tz,state";
 
+/// Zero-based logged row ranges as start+count, separated by commas.
+#[cfg(test)]
+fn replay_gaps(spec: &str) -> Result<Vec<std::ops::Range<usize>>, String> {
+    let parse = |s: &str| s.parse::<usize>().map_err(|_| format!("invalid replay gap: {s}"));
+    spec.split(',').filter(|s| !s.is_empty()).map(|range| {
+        let (start, count) = range.split_once('+').ok_or("expected start+count")?;
+        let start = parse(start)?;
+        Ok(start..start.checked_add(parse(count)?).ok_or("replay gap overflow")?)
+    }).collect()
+}
+
+#[test]
+fn replay_gap_ranges_preserve_the_first_returned_frame() {
+    let gaps = replay_gaps("2+1,5+5").unwrap();
+    let kept: Vec<_> = (0..12).filter(|k| !gaps.iter().any(|g| g.contains(k))).collect();
+    assert_eq!(kept, [0, 1, 3, 4, 10, 11]);
+    assert!(replay_gaps("5").is_err());
+    assert!(replay_gaps("").unwrap().is_empty());
+}
+
 /// [`replay_pass`] with changed settings: for measurements of other settings on a recording
 /// (e.g. the Full-field HD + Marker timing and fusion rules), never for the app's own replays.
 pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tuning: &ReplayTuning) -> Result<PassReplay, String> {
+    #[cfg(test)]
+    let gaps = replay_gaps(&std::env::var("SCANCRAFT_REPLAY_GAPS").unwrap_or_default())?;
     let log = crate::capture::read(dir, id).ok_or_else(|| format!("pass {id} has no capture record (pass-{id}/capture.json)"))?;
     let record = &log.record;
     let pass_dir = dir.join(scancraft_io::project::pass_dir(id));
@@ -632,6 +654,11 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
                         return true;
                     }
                     next += 1;
+                    // Per segment, after matching the log. Leave device time and RGB pairing intact.
+                    #[cfg(test)]
+                    if gaps.iter().any(|g| g.contains(&(next - 1))) {
+                        return true;
+                    }
                 }
             }
             // The depth cut to the object, when the tracker registers the whole frame and only
