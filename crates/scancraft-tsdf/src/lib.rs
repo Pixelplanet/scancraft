@@ -24,7 +24,7 @@ mod memory;
 mod resolve;
 
 pub use blocks::{plan_slots, touched_slots, SlotCounter, SlotKey, SlotPlan, BRICK, BRICK_LIMIT, SLOT_VOXELS};
-pub use config::{tau_mm, TsdfConfig, TsdfError, LADDER_MM};
+pub use config::{tau_mm, TsdfConfig, TsdfError, LADDER_MM, MAX_VOXEL_MM, MIN_VOXEL_MM};
 pub use cpu::{CpuVolume, Voxel, MAX_FRAMES, SD_UNIT};
 pub use frame::{decode_normal, encode_normal, prepare_frame, FrameParams, FrameTexels, PrepStats, MIN_COS};
 pub use memory::{total_ram_bytes, PeakEstimate};

@@ -247,4 +247,16 @@ mod tests {
         assert_eq!(direction_mask(Vec3::new(0.8, -0.6, 0.0)), 0b1);
         assert_eq!(direction_mask(Vec3::new(0.74, -0.67, 0.0).normalize()), 0b1001);
     }
+
+    #[test]
+    fn flat_views_do_not_vote() {
+        // One fused point on the axis of a wall, with normals at given cosines to the ray.
+        let k = scancraft_core::PinholeIntrinsics { fx: 500.0, fy: 500.0, cx: 4.0, cy: 4.0 };
+        let depth = DepthMap::new(9, 9, 0.01, vec![30_000; 81]).with_intrinsics(k);
+        for (cos, votes) in [(0.16f32, false), (0.18, true)] {
+            let n = Vec3::new((1.0 - cos * cos).sqrt(), -cos, 0.0);
+            let (t, _, stats) = prepare_frame(&depth, &[(Vec3::Y * 300.0, n)], None, &Transform::default(), &TsdfConfig::offline()).unwrap();
+            assert_eq!((stats.matched, stats.grazing, t.texels[40][0] >> 16 != 0), (1, !votes as usize, votes), "{cos}");
+        }
+    }
 }

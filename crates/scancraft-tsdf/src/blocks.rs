@@ -167,7 +167,10 @@ pub struct SlotCounter {
 }
 
 impl SlotCounter {
+    /// Panics if the voxel size is not between [`MIN_VOXEL_MM`](crate::MIN_VOXEL_MM) and
+    /// [`MAX_VOXEL_MM`](crate::MAX_VOXEL_MM).
     pub fn new(voxel_mm: f32) -> Self {
+        assert!(TsdfConfig::check_voxel(voxel_mm).is_ok(), "voxel size of {voxel_mm} mm");
         Self { voxel_mm, bricks: HashMap::new(), seconds: 0.0 }
     }
 
@@ -226,6 +229,7 @@ pub fn plan_slots<'a, I>(frames: I, cfg: &TsdfConfig) -> Result<SlotPlan, TsdfEr
 where
     I: IntoIterator<Item = (&'a FrameTexels, &'a FrameParams, &'a Transform)> + Clone,
 {
+    TsdfConfig::check_voxel(cfg.voxel_mm)?;
     let spool = frames.clone().into_iter().map(|(f, ..)| size_of_val(&f.texels[..]) as u64).sum();
     let mut seconds = 0.0;
     let mut error = None;

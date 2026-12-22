@@ -87,6 +87,27 @@ pub fn render_with(solids: &[Block], pose: &Transform, k: PinholeIntrinsics, sca
     DepthMap::new(WIDTH, HEIGHT, scale_mm, data).with_intrinsics(k)
 }
 
+/// Repeatable numbers in 0..1.
+pub fn uniform(seed: u32, i: u32) -> f32 {
+    let mut x = (seed as u64) << 32 | i as u64;
+    x = (x ^ x >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ x >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+    ((x ^ x >> 31) >> 40) as f32 / (1u64 << 24) as f32
+}
+
+/// Adds noise of standard deviation `sigma_mm` to every measured pixel, the same over 4 x 4 pixels.
+pub fn add_noise(depth: &mut DepthMap, sigma_mm: f32, seed: u32) {
+    for i in 0..depth.data.len() as u32 {
+        let cell = i / WIDTH / 4 * WIDTH + i % WIDTH / 4;
+        // The sum of twelve has a deviation of 1.
+        let gauss = (0..12).map(|k| uniform(seed, cell * 12 + k)).sum::<f32>() - 6.0;
+        let d = &mut depth.data[i as usize];
+        if *d > 0 {
+            *d = (*d as f32 + gauss * sigma_mm / depth.scale_mm).round() as u16;
+        }
+    }
+}
+
 pub fn render(solids: &[Block], pose: &Transform) -> DepthMap {
     render_with(solids, pose, CAMERA, 0.01)
 }

@@ -145,6 +145,10 @@ fn pixel_match_works_at_both_scales() {
             assert!(points.len() > 1_000);
             let (.., stats) = prepare_frame(&depth, &points, Some(EdgeFilter::default()), &pose, &cfg).unwrap();
             assert_eq!((stats.fused_points, stats.matched), (points.len(), points.len()), "scale {scale}");
+            // The tolerance follows the depth unit: 0.02 mm at 0.01 mm per unit, 0.06 mm at 0.1.
+            let shifted: Vec<(Vec3, Vec3)> = points.iter().map(|&(p, n)| (p * ((p.y + 0.05) / p.y), n)).collect();
+            let (.., stats) = prepare_frame(&depth, &shifted, Some(EdgeFilter::default()), &pose, &cfg).unwrap();
+            assert_eq!(stats.matched, if scale == 0.1 { points.len() } else { 0 }, "scale {scale}");
             // Points of another image, 1 mm nearer, belong to no pixel.
             let moved: Vec<(Vec3, Vec3)> = points.iter().map(|&(p, n)| (p * ((p.y - 1.0) / p.y), n)).collect();
             let (.., stats) = prepare_frame(&depth, &moved, Some(EdgeFilter::default()), &pose, &cfg).unwrap();

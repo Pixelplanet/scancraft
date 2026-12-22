@@ -6,6 +6,10 @@ const MIB: u64 = 1 << 20;
 /// Voxel sizes the planner may fall back to when the volume does not fit the budget.
 pub const LADDER_MM: [f32; 3] = [0.4, 0.5, 0.7];
 
+/// Voxel sizes that make sense for a scanned part.
+pub const MIN_VOXEL_MM: f32 = 0.1;
+pub const MAX_VOXEL_MM: f32 = 5.0;
+
 /// Truncation distance for voxel size `voxel_mm`: wide enough that every cell crossed by the
 /// surface has all its corners inside the band, plus 0.5 mm for noise and pose error.
 pub fn tau_mm(voxel_mm: f32) -> f32 {
@@ -39,6 +43,10 @@ impl TsdfConfig {
         tau_mm(self.voxel_mm)
     }
 
+    pub(crate) fn check_voxel(voxel_mm: f32) -> Result<(), TsdfError> {
+        if (MIN_VOXEL_MM..=MAX_VOXEL_MM).contains(&voxel_mm) { Ok(()) } else { Err(TsdfError::BadVoxelSize { voxel_mm }) }
+    }
+
     /// The wanted voxel size, then every coarser step of [`LADDER_MM`].
     pub fn ladder(&self) -> impl Iterator<Item = f32> {
         let first = self.voxel_mm;
@@ -56,6 +64,8 @@ pub enum TsdfError {
     TooManyFrames,
     /// The pose scales, or is not a finite rigid transform.
     ScaledPose,
+    /// The voxel size is not a number between [`MIN_VOXEL_MM`] and [`MAX_VOXEL_MM`].
+    BadVoxelSize { voxel_mm: f32 },
     /// Too much of the surface was seen by too few frames.
     TooFewViews { share: f32 },
 }
@@ -72,6 +82,7 @@ impl std::fmt::Display for TsdfError {
             ),
             Self::TooManyFrames => write!(f, "a volume takes at most {} frames", crate::MAX_FRAMES),
             Self::ScaledPose => write!(f, "the frame's pose is scaled or not a rigid transform"),
+            Self::BadVoxelSize { voxel_mm } => write!(f, "a voxel size of {voxel_mm} mm is outside {MIN_VOXEL_MM} to {MAX_VOXEL_MM} mm"),
             Self::TooFewViews { share } => write!(f, "{:.0} % of the surface was seen by too few frames", share * 100.0),
         }
     }

@@ -93,24 +93,34 @@ fn slanted_plane_keeps_its_votes() {
     assert_eq!(empty, 0);
 }
 
-#[test]
-fn plane_does_not_grow_past_a_rim() {
+/// How far the mesh of a thin plate reaches past the plate's rim, for views `angles` degrees off its
+/// normal, `turns` of them round it.
+fn past_the_rim(angles: &[f64], turns: usize) -> f64 {
     let cfg = config();
     let part = Block::new([15.0, 15.0, 0.5]).rotated(tilted());
     let mut poses = Vec::new();
-    for angle in [0.0, 40.0, 70.0] {
-        for turn in 0..6 {
-            let a: f64 = f64::to_radians(angle);
-            let t = turn as f64 * 1.05;
+    for angle in angles {
+        for turn in 0..turns {
+            let a = angle.to_radians();
+            let t = turn as f64 * std::f64::consts::TAU / turns as f64;
             poses.push(look_at(DVec3::ZERO, part.rot * DVec3::new(a.sin() * t.cos(), a.sin() * t.sin(), a.cos()), 300.0, 0.3 * t));
         }
     }
     let (m, _) = mesh(&fuse(&frames(&[part], &poses, &cfg), &cfg), &cfg);
     assert!(m.mesh.triangles.len() > 5_000);
     let past = |p: Vec3| part.local(p).abs().truncate().max_element() - 15.0;
-    let farthest = m.mesh.vertices.iter().map(|v| past(Vec3::from_array(v.position))).fold(f64::MIN, f64::max);
-    println!("farthest past the rim {farthest:.3} mm");
-    assert!(farthest <= 0.5, "{farthest}");
+    m.mesh.vertices.iter().map(|v| past(Vec3::from_array(v.position))).fold(f64::MIN, f64::max)
+}
+
+#[test]
+fn plane_does_not_grow_past_a_rim() {
+    // Steep views alone are what the foot-point test is for: without it the mesh ends 1.1 to 1.3 mm
+    // past the rim there. Square views among them hide that.
+    for (angles, turns) in [(&[0.0, 40.0, 70.0][..], 6), (&[75.0], 12), (&[78.0], 12)] {
+        let farthest = past_the_rim(angles, turns);
+        println!("views at {angles:?} deg: farthest past the rim {farthest:.3} mm");
+        assert!(farthest <= 0.5, "{angles:?}: {farthest}");
+    }
 }
 
 #[test]

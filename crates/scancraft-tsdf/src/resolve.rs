@@ -2,7 +2,7 @@
 
 use crate::blocks::{SlotKey, BRICK, BRICK_LIMIT, SLOT_VOXELS};
 use crate::config::{TsdfConfig, TsdfError};
-use crate::cpu::{CpuVolume, Voxel};
+use crate::cpu::{CpuVolume, Voxel, SD_UNIT};
 use glam::IVec3;
 use rayon::prelude::*;
 use scancraft_mesh::{BlockMesher, Extracted};
@@ -15,6 +15,10 @@ use std::time::Instant;
 pub const FEW_VOTES: u16 = 12;
 /// Values that agree within this many voxels are averaged.
 const AGREE_VOXELS: f32 = 0.5;
+/// Shifts the range of half a voxel to either side of the surface in which a voxel counts as a
+/// surface voxel, mm. Of a face midway between two planes of voxels exactly one is counted then;
+/// rounding would put both just outside.
+const SURFACE_SHIFT_MM: f32 = 2.0 / SD_UNIT;
 /// Free votes per surface vote above which a direction is ignored.
 const MAX_FREE: u32 = 2;
 /// Votes from which the histogram of [`TsdfReport`] counts in one bin.
@@ -40,7 +44,8 @@ pub struct TsdfReport {
     /// Share of the surface voxels with fewer than [`FEW_VOTES`] votes.
     pub few_votes_share: f32,
     /// Surface voxels (measured within half a voxel of the surface) by the votes of their best
-    /// direction; the last entry holds everything from there up.
+    /// direction; the last entry holds everything from there up. Entry 1 also holds the surface
+    /// without slots (`lost_area_mm2`), as the voxels it would have had.
     pub votes: Vec<u64>,
     pub plan_seconds: f64,
     pub integrate_seconds: f64,
@@ -49,20 +54,21 @@ pub struct TsdfReport {
 }
 
 impl TsdfReport {
-    /// Share of the surface voxels with fewer than `min_votes` votes.
+    /// Share of the surface voxels with fewer than `min_votes` votes, 1 if there is no surface.
     pub fn share_below(&self, min_votes: u16) -> f32 {
         let total: u64 = self.votes.iter().sum();
         let few: u64 = self.votes.iter().take(min_votes as usize).sum();
         if total == 0 {
-            return 0.0;
+            return 1.0;
         }
         few as f32 / total as f32
     }
 
     /// Refuses a pass with more than `max_share` of its surface seen by too few frames.
     pub fn check_votes(&self, max_share: f32) -> Result<(), TsdfError> {
-        if self.few_votes_share > max_share {
-            return Err(TsdfError::TooFewViews { share: self.few_votes_share });
+        let share = self.share_below(FEW_VOTES);
+        if share > max_share {
+            return Err(TsdfError::TooFewViews { share });
         }
         Ok(())
     }
@@ -108,7 +114,7 @@ fn resolve_counted(v: &CpuVolume, brick_x: i32, cfg: &TsdfConfig) -> (Vec<Resolv
                 *o = resolve_voxel(dirs, v.voxel_mm(), cfg);
                 any |= !o.is_nan();
                 if let Some(best) = dirs.iter().filter(|d| d.votes() > 0).max_by_key(|d| d.votes()) {
-                    if best.mean_mm().abs() <= 0.5 * v.voxel_mm() {
+                    if (best.mean_mm() - SURFACE_SHIFT_MM).abs() <= 0.5 * v.voxel_mm() {
                         votes.push(best.votes());
                     }
                 }
@@ -167,6 +173,8 @@ pub fn mesh(v: &CpuVolume, cfg: &TsdfConfig) -> (Extracted, TsdfReport) {
         integrate_seconds: v.integrate_seconds,
         ..Default::default()
     };
+    // One frame a spot: a surface of area A crosses A / h² voxels.
+    report.votes[1] = (v.lost_area_mm2 / (v.voxel_mm() as f64).powi(2)).round() as u64;
     // The mesher wants coordinates from 0 on.
     let corner = v.keys().iter().map(|k| k.brick).reduce(|a, b| a.min(b)).unwrap_or(IVec3::ZERO);
     debug_assert!(corner.min_element() >= -BRICK_LIMIT);

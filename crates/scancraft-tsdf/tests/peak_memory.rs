@@ -3,7 +3,8 @@
 mod common;
 
 use common::*;
-use glam::{DQuat, DVec3};
+use glam::{DQuat, DVec3, Quat, Vec3};
+use scancraft_core::Transform;
 use scancraft_tsdf::*;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -41,23 +42,42 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
+/// A frame of `part` with 0.2 mm of depth noise and pose errors of 0.45 mm and 0.1° per axis.
+fn noisy(part: &Block, pose: &Transform, i: u32, cfg: &TsdfConfig) -> Prepared {
+    let mut depth = render(&[*part], pose);
+    add_noise(&mut depth, 0.2, i);
+    let v = |k: u32| Vec3::from_array(std::array::from_fn(|a| (0..12).map(|j| uniform(1000 + k, (i * 3 + a as u32) * 12 + j)).sum::<f32>() - 6.0));
+    let (shift, turn) = (v(0) * 0.45, Quat::from_scaled_axis(v(1) * 0.1f32.to_radians()));
+    // The turn is about the part, at the origin.
+    let wrong = Transform::from_rotation_translation((turn * pose.rotation).normalize(), turn * pose.translation + shift);
+    prepare(&depth, &wrong, cfg)
+}
+
 #[test]
 fn peak_memory_matches_the_estimate() {
     const MB: f64 = 1e-6;
     let turned = DQuat::from_rotation_arc(DVec3::Z, DVec3::new(0.3, 0.5, 0.8).normalize());
-    for (name, half, rot, distance) in [
-        ("box", [50.0, 35.0, 20.0], DQuat::IDENTITY, 300.0),
-        ("turned box", [50.0, 35.0, 20.0], turned, 300.0),
-        ("sheet across one brick layer", [70.0, 60.0, 0.5], DQuat::from_rotation_y(std::f64::consts::FRAC_PI_2), 320.0),
-        ("turned sheet", [70.0, 60.0, 0.5], turned, 320.0),
+    for (name, half, rot, distance, errors) in [
+        ("box", [50.0, 35.0, 20.0], DQuat::IDENTITY, 300.0, false),
+        ("turned box", [50.0, 35.0, 20.0], turned, 300.0, false),
+        ("sheet across one brick layer", [70.0, 60.0, 0.5], DQuat::from_rotation_y(std::f64::consts::FRAC_PI_2), 320.0, false),
+        ("turned sheet", [70.0, 60.0, 0.5], turned, 320.0, false),
+        ("box with errors", [50.0, 35.0, 20.0], DQuat::IDENTITY, 300.0, true),
+        ("sheet with errors", [70.0, 60.0, 0.5], DQuat::IDENTITY, 320.0, true),
+        ("turned sheet with errors", [70.0, 60.0, 0.5], turned, 320.0, true),
     ] {
-        for voxel_mm in [0.4, 0.7] {
+        for voxel_mm in if errors { &[0.4][..] } else { &[0.4, 0.7] } {
+            let voxel_mm = *voxel_mm;
             let cfg = TsdfConfig { voxel_mm, ..config() };
             // Off the grid: a face exactly on a plane of voxels gets up to twice the vertices.
             let part = Block::new(half).rotated(rot).at(DVec3::new(0.13, 0.17, 0.11));
             let poses: Vec<_> = directions(40, -1.0).iter().enumerate().map(|(i, &d)| look_at(DVec3::ZERO, d, distance, i as f64)).collect();
             let before = LIVE.load(Relaxed);
-            let frames = frames(&[part], &poses, &cfg);
+            let frames = if errors {
+                poses.iter().enumerate().map(|(i, p)| noisy(&part, p, i as u32, &cfg)).collect()
+            } else {
+                frames(&[part], &poses, &cfg)
+            };
             PEAK.store(LIVE.load(Relaxed), Relaxed);
             let plan = plan(&frames, &cfg).unwrap();
             let expected = plan.peak;
@@ -83,7 +103,10 @@ fn peak_memory_matches_the_estimate() {
             );
             assert_eq!(report.expected_peak_bytes, expected.total());
             assert!((ratio - 1.0).abs() <= 0.15, "expected {ratio} of the real peak");
-            assert!((without_frames - 1.0).abs() <= 0.15, "without the frames, expected {without_frames} of the real peak");
+            // Pose errors spread one surface over more bricks, each with its own mean area: the
+            // promise is up to a quarter too high there, never too low.
+            let high = if errors { 1.3 } else { 1.15 };
+            assert!((0.85..=high).contains(&without_frames), "without the frames, expected {without_frames} of the real peak");
             assert!((measured - 1.0).abs() <= 0.10, "the report counts {measured} of the real peak");
         }
     }

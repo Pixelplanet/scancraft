@@ -337,4 +337,60 @@ mod tests {
         println!("{skipped} skipped, {changed} changed of 60000");
         assert!(skipped > 20_000 && changed > 500);
     }
+
+    /// 65 x 65 pixels, the sensor frame is the world, 1/16 mm per depth unit: distances on the axis
+    /// are exact in f32.
+    const SMALL: PinholeIntrinsics = PinholeIntrinsics { fx: 500.0, fy: 500.0, cx: 32.0, cy: 32.0 };
+
+    /// Word 0 from `word(u)`, normals squarely towards the sensor.
+    fn small_frame(word: impl Fn(u32) -> u32) -> (FrameTexels, FrameParams) {
+        let depth = DepthMap::new(65, 65, 0.0625, vec![4800; 65 * 65]).with_intrinsics(SMALL);
+        let (mut t, p, _) = prepare_frame(&depth, &[], None, &Transform::default(), &TsdfConfig::offline()).unwrap();
+        t.texels.iter_mut().enumerate().for_each(|(i, x)| *x = [word(i as u32 % 65), crate::encode_normal(-Vec3::Y)]);
+        (t, p)
+    }
+
+    #[test]
+    fn votes_worked_out_by_hand() {
+        const FREE: Option<(i32, u32)> = Some((0, 1 << 16));
+        let surface = |s: i32| Some((s, 1));
+        // A wall at 300 mm that faces -Y only (bit 3). τ is 1.2 mm.
+        let (t, p) = small_frame(|_| 4800 | 0b1000 << 16);
+        let f = Frame::new(&t, p);
+        let at = |mm_before: f32| f.vote(Vec3::Y * (300.0 - mm_before), 3);
+        assert_eq!(at(0.5), surface(512));
+        // Rounded with floor(x + 0.5): -102.5 to -102 (not away from zero), -102.75 to -103.
+        assert_eq!(at(-102.5 / 1024.0), surface(-102));
+        assert_eq!(at(-102.75 / 1024.0), surface(-103));
+        assert_eq!(at(102.5 / 1024.0), surface(103));
+        assert_eq!((at(1.1875), at(-1.1875)), (surface(1216), surface(-1216)));
+        assert_eq!(at(-1.25), None, "behind the surface is unknown");
+        // Free from 1 mm + 0.4 % of 300 mm = 2.2 mm on.
+        assert_eq!((at(1.25), at(2.125), at(2.25), at(200.0)), (None, None, FREE, FREE));
+        assert_eq!(at(251.0), None, "nearer than 50 mm");
+        assert_eq!((f.vote(Vec3::Y * 299.5, 2), f.vote(Vec3::Y * 297.0, 2)), (None, FREE));
+
+        // Measured but not fused: free votes only.
+        let (t, p) = small_frame(|_| 4800);
+        let f = Frame::new(&t, p);
+        assert_eq!([0.5, 1.25, 2.125, 2.25].map(|d| f.vote(Vec3::Y * (300.0 - d), 3)), [None, None, None, FREE]);
+
+        // A depth step between the columns 32 and 33, seen a quarter of a pixel off column 32:
+        // interpolated up to 1.5 mm + 0.4 % of 300 mm = 2.7 mm.
+        for (step, expected) in [(42, 672), (43, 688), (44, 0), (-42, -672), (-44, 0)] {
+            let (t, p) = small_frame(|u| (4800 + if u > 32 { step } else { 0 }) as u32 | 0b1000 << 16);
+            let got = Frame::new(&t, p).vote(Vec3::new(0.25 * 300.0 / 500.0, 300.0, 0.0), 3).unwrap();
+            assert!((got.0 - expected).abs() <= 1 && got.1 == 1, "{step}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn slots_reach_half_a_voxel_past_the_band() {
+        // The band of a wall at 299.5 mm ends at 300.7, the next brick begins at 300.8 mm.
+        let (t, p) = small_frame(|_| 4792 | 0b1000 << 16);
+        let keys = crate::touched_slots(&t, &p, &Transform::default());
+        let y: std::collections::BTreeSet<i32> = keys.iter().map(|k| k.brick.y).collect();
+        assert_eq!(y.into_iter().collect::<Vec<_>>(), [93, 94]);
+        assert!(keys.iter().all(|k| k.dir == 3));
+    }
 }
