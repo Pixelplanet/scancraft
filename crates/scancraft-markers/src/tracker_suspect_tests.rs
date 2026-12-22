@@ -327,6 +327,171 @@ fn m5_few_stickers_among_line_pieces_keep_right_poses() {
     }
 }
 
+/// Second review, 1 and 4: other sticker layouts than [`stickers`], per seed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Layout {
+    /// Side by side in two rows, 33 mm apart, 8 mm jitter: a part of the map looks like the next.
+    Pairs,
+    Random,
+}
+
+fn layout(n: usize, seed: u64, kind: Layout) -> Vec<Vec3> {
+    let mut l = rng(seed + 500);
+    let mut r = |size: f32| l.next_f32() * size;
+    (0..n)
+        .map(|k| match kind {
+            Layout::Pairs => Vec3::new(33.0 * (k / 2) as f32 + r(8.0), 300.0 + r(8.0), (if k % 2 == 0 { 40.0 } else { -40.0 }) + r(8.0)),
+            Layout::Random => Vec3::new(33.0 * k as f32 + r(30.0), 290.0 + r(20.0), r(130.0) - 65.0),
+        })
+        .collect()
+}
+
+/// A strip of `kind`, stickers within `width` mm in view; each is suspect in `share` of its
+/// frames, in runs of `run_length` frames on average (1: independent).
+fn long_strip(mode: Mode, kind: Layout, share: f32, run_length: f32, width: f32, speed: f32, seed: u64) -> Run {
+    let n = ((240.0 * speed + width) / if kind == Layout::Pairs { 16.0 } else { 33.0 }) as usize + 6;
+    let w = layout(n, seed, kind);
+    let mut l = rng(seed + 1000);
+    let mut suspect: Vec<bool> = (0..n).map(|_| l.next_f32() < share).collect();
+    run(mode, 240, seed, |i| Vec3::X * speed * i as f32, |i| {
+        for s in suspect.iter_mut() {
+            if l.next_f32() < 1.0 / run_length {
+                *s = l.next_f32() < share;
+            }
+        }
+        let x = speed * i as f32 + 100.0;
+        w.iter().zip(&suspect).filter(|(p, _)| (p.x - x).abs() <= 0.5 * width).map(|(p, s)| sticker(*p, *s)).collect()
+    })
+}
+
+/// Second review, 1: a relocation does not rest on suspect dots alone. (Before: 9 of these 24 runs
+/// jumped, by up to 1290 mm.) What is left is the drift of a map extended over 1.2 m.
+#[test]
+fn a_relocation_needs_trusted_dots() {
+    let mut fixed = 0;
+    for seed in 0..24 {
+        let r = long_strip(Mode::Suspect, Layout::Pairs, 0.75, 1.0, 200.0, 5.0, seed);
+        assert!(r.worst() < 5.0, "seed {seed}: {} mm", r.worst());
+        fixed += r.fixed();
+    }
+    assert!(fixed >= 1700, "{fixed} of 5760");
+}
+
+/// The same for a pose found after a gap: line pieces that got into the first map say that the
+/// scanner is where it was before. (Before: fixed from the first such frame on, 90 mm off.)
+#[test]
+fn a_pose_after_a_gap_needs_trusted_dots() {
+    let (w, p) = (stickers(4), pieces(4, true));
+    for trusted in [2, 0] {
+        let r = run(Mode::Suspect, 40, 4, |i| Vec3::X * 3.0 * i as f32, |i| match i {
+            0 => w.iter().map(|q| sticker(*q, false)).chain(p.iter().map(|q| piece(*q, false))).collect(),
+            1..=2 => w.iter().map(|q| sticker(*q, false)).collect(),
+            3..=29 => Vec::new(),
+            _ => p.iter().enumerate().map(|(k, q)| piece(*q, k >= trusted)).collect(),
+        });
+        assert!(r.error[30..].iter().all(|e| e.is_none()), "{trusted} trusted: {:?}", &r.error[30..]);
+        assert!(r.error[..3].iter().all(|e| e.is_some_and(|e| e < 0.5)));
+    }
+}
+
+/// Second review, 2: the first map shrinks to two stickers in view before the scanner has moved
+/// 1 mm, or after it stood still for 30 frames. The other stickers check out against the two at
+/// once, also with five line pieces among them. (Before: 1 of 60 and 31 of 60 frames, for good.)
+#[test]
+fn h1_stickers_hidden_before_the_scanner_moved_do_not_lose_the_pass() {
+    for (first, hidden) in [(4, 2), (6, 4), (4, 1)] {
+        for (still, frames) in [(0u64, 30u64), (1, 30), (30, 60)] {
+            for (speed, share, n_pieces) in [(2.0f32, 1.0f32, 0), (2.0, 0.35, 0), (0.3, 1.0, 0), (2.0, 1.0, 5), (0.3, 0.35, 5)] {
+                let mut fixed = 0;
+                for seed in 0..10 {
+                    let (w, p) = (layout(first + 4, seed, Layout::Random), pieces(n_pieces, seed % 2 == 0));
+                    let mut l = rng(seed + 1000);
+                    let r = run(Mode::Suspect, frames, seed, |i| Vec3::X * speed * i.saturating_sub(still) as f32, |i| {
+                        let seen = (0..first + 4).filter(|&k| k >= hidden || i < still.max(1));
+                        seen.map(|k| sticker(w[k], k >= first && (i == 0 || l.next_f32() < share))).chain(p.iter().map(|p| piece(*p, true))).collect()
+                    });
+                    assert!(r.worst() < 2.0, "{hidden} of {first} hidden, still {still}, {speed} mm/frame, {n_pieces} pieces, seed {seed}: {} mm", r.worst());
+                    fixed += r.fixed() as u64;
+                }
+                let least = if n_pieces == 0 { 10 * frames } else { 9 * frames };
+                assert!(fixed >= least, "{hidden} of {first} hidden, still {still}, {speed} mm/frame, share {share}, {n_pieces} pieces: {fixed} of {}", 10 * frames);
+            }
+        }
+    }
+}
+
+/// Two map markers and the helpers that agree with them, not proven yet: pieces beside them are
+/// left out, and two groups that both agree give no pose.
+#[test]
+fn two_map_markers_pick_the_helpers_that_agree() {
+    let w = layout(6, 3, Layout::Random);
+    let (cfg, moved) = (config(), Vec3::new(1.5, 0.0, 1.0));
+    let fit = |helpers: &[Vec3], seen: &[Vec3]| {
+        let list: Vec<Helper> = helpers.iter().map(|p| Helper::new(*p, *p, 1)).collect();
+        let dots: Vec<Vec3> = w[..2].iter().chain(seen).map(|p| *p - moved).collect();
+        checked_fit(&dots, &w[..2], &[true; 2], &list, &cfg, &Transform::default()).map(|(m, h)| {
+            assert!(m.transform.translation.distance(moved) < 0.01, "{:?}", m.transform);
+            (m.inliers(), h)
+        })
+    };
+    // Four real ones and five pieces: the pieces did not move in the sensor frame.
+    let p = pieces(5, true);
+    let seen: Vec<Vec3> = w[2..].iter().copied().chain(p.iter().map(|p| *p + moved)).collect();
+    assert_eq!(fit(&[&w[2..], &p[..]].concat(), &seen), Some((2, (0..4).map(|k| (k + 2, k)).collect())));
+    assert_eq!(fit(&p, &p.iter().map(|p| *p + moved).collect::<Vec<_>>()), None, "pieces alone contradict the two");
+    assert_eq!(fit(&w[2..4], &w[2..4]), None, "two helpers are too few");
+    // A second group, turned by a few degrees about the line through the two: agrees with them too.
+    let axis = (w[1] - w[0]).normalize();
+    let turn = glam::Quat::from_axis_angle(axis, 0.03);
+    let turned: Vec<Vec3> = p[..4].iter().map(|q| w[0] + turn * (*q - w[0])).collect();
+    assert_eq!(fit(&[&w[2..], &p[..4]].concat(), &[&w[2..], &turned[..]].concat()), None, "ambiguous");
+}
+
+/// Second review, 3: mapped stickers that are suspect for a while keep the pose, although they were
+/// seen trusted in one frame only, or ten; one trusted sticker per frame is enough. (Before: 6
+/// stickers 59, 8 stickers 35 and 12 stickers 25 of 61 frames after one trusted frame.)
+#[test]
+fn a_stretch_of_suspect_sightings_keeps_the_pose() {
+    for n in [6, 8, 12] {
+        for before in [1u64, 10] {
+            for speed in [0.5, 3.0] {
+                for seed in 0..10 {
+                    let w = layout(n, seed, Layout::Random);
+                    let mut l = rng(seed + 9);
+                    let r = run(Mode::Suspect, before + 60, seed, |i| Vec3::X * speed * i as f32, |i| {
+                        let trusted = (l.next_f32() * n as f32) as usize;
+                        (0..n).map(|k| sticker(w[k], i >= before && k != trusted)).collect()
+                    });
+                    assert_eq!(r.fixed() as u64, before + 60, "{n} stickers, {before} trusted frames, {speed} mm/frame, seed {seed}");
+                    assert!(r.worst() < 0.5, "{} mm", r.worst());
+                }
+            }
+        }
+    }
+}
+
+/// Second review, 4: other layouts, and flags that come in runs of ten frames. Fewer frames are
+/// kept than with independent flags; no pose jumps.
+#[test]
+fn m5_other_layouts_and_flags_in_runs() {
+    for (kind, share, run_length, width, speed, least) in [
+        (Layout::Random, 0.5, 1.0, 200.0, 3.0, 2100),
+        (Layout::Random, 0.5, 10.0, 200.0, 3.0, 1500),
+        (Layout::Random, 0.75, 10.0, 300.0, 5.0, 1200),
+        (Layout::Pairs, 0.5, 10.0, 200.0, 3.0, 1800),
+        (Layout::Pairs, 0.75, 10.0, 200.0, 3.0, 400),
+    ] {
+        let mut fixed = 0;
+        for seed in 0..10 {
+            let r = long_strip(Mode::Suspect, kind, share, run_length, width, speed, seed);
+            assert!(r.worst() < 5.0, "{kind:?}, share {share}, runs of {run_length}, seed {seed}: {} mm", r.worst());
+            fixed += r.fixed();
+        }
+        eprintln!("{kind:?}, share {share}, runs of {run_length}, {width} mm in view, {speed} mm/frame: {fixed} of 2400");
+        assert!(fixed >= least, "{kind:?}, share {share}, runs of {run_length}: {fixed} of 2400");
+    }
+}
+
 /// Aim 1 with line pieces among the suspects: the pose of a frame never follows them, not when
 /// they are the majority, not when trusted stickers leave the view, not when they are trusted now
 /// and then. Rules off follow them (the control). Commit 54c6161 (pieces as provisional map

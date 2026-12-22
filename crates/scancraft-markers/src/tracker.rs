@@ -675,7 +675,8 @@ pub struct FoundedMarker {
 /// - it stays where it was first seen (no running mean that could follow a sliding piece) and
 ///   starts again when it is found [`HELPER_OFF_MM`] away from there;
 /// - it supports a pose only once `proven`: it kept its place while the scanner moved;
-/// - it never carries a pose alone: see [`assisted_fit`].
+///   (before that only beside three map markers, or in [`checked_fit`]);
+/// - it never carries a pose alone: see [`assisted_fit`] and [`checked_fit`].
 ///
 /// Giving helpers seen trusted twice the say of a map marker there was tried and dropped: line
 /// pieces are trusted by chance too, and with one in ten sightings trusted up to 1712 of 4000
@@ -730,9 +731,12 @@ impl Standing {
         self.suspect <= trusted || (self.held && !self.distrusted(trusted))
     }
 
-    /// Suspect in more than [`MAX_SUSPECT`] sightings per trusted one: hardly a real sticker. A
-    /// suspect dot on such a marker needs two better ones beside it to give a pose: three line
-    /// pieces trusted by chance in the first frame carried poses away (2.3 mm in seven frames).
+    /// Suspect in more than [`MAX_SUSPECT`] sightings per trusted one: hardly a real sticker, or one
+    /// that was crossed for a while. A pose that rests on suspect dots on such markers needs two
+    /// better ones beside them; with fewer it must fit as well as one that grows the map, and
+    /// rest on one better marker or on three that are `held`. Without any limit three line pieces
+    /// trusted by chance in the first frame carried poses away (2.3 mm in seven frames); refusing
+    /// all such poses lost real stickers seen trusted once and then suspect for six frames.
     fn distrusted(&self, trusted: u32) -> bool {
         self.suspect > MAX_SUSPECT * trusted
     }
@@ -749,8 +753,13 @@ const HELPER_OFF_MM: f32 = 0.75;
 /// off its place in the world by at most this share of that motion. A line piece on an edge is off
 /// by the share of the motion across its laser plane.
 const HELPER_MAX_SLIDE: f32 = 1.0 / 3.0;
-/// Least height, mm, of the largest triangle of the markers that fix a pose in [`assisted_fit`].
-/// Pieces along one edge leave the turn about that edge free.
+/// Trusted sightings among the dots that carry a relocation, or the first pose after more than
+/// `reloc_max_gap_frames` frames without one: the fewest that fix a pose. On suspect dots alone,
+/// real stickers matched a similar place of the map 200-1300 mm away; and line pieces that got
+/// into the map say after any gap that the scanner is still where it was.
+const RELOC_MIN_TRUSTED: usize = 3;
+/// Least height, mm, of the largest triangle of the markers that fix a pose in [`assisted_fit`] and
+/// of the helpers in [`checked_fit`]. Pieces along one edge leave the turn about that edge free.
 const ASSIST_MIN_SPREAD_MM: f32 = 15.0;
 /// Trusted markers the first map takes when no frame showed `fixed_min_inliers` of them in
 /// [`FIRST_FRAME_WAIT`] frames: the fewest that fix a pose, with helpers as the fourth.
@@ -821,6 +830,61 @@ fn assisted_fit(positions: &[Vec3], world: &[Vec3], trusted: &[bool], helpers: &
         dropped += usize::from(!has_say(pairs[worst].1));
         pairs.remove(worst);
     }
+}
+
+/// The fit near `guess` of the map markers with a say (at least two; see [`assisted_fit`]) and the
+/// largest group of helpers, proven or not, that agrees with them: for a pass that loses the map
+/// markers of its small first map before the scanner has moved enough to prove a helper.
+///
+/// The markers with a say check the group: line pieces move along with the scanner and contradict
+/// them once it has moved some tenths of a millimetre, and until then a pose from them is right. All
+/// must fit, together with at least three helpers not on one line, twice as well as a pose that
+/// grows the map. Helpers outside the group are left out; when another group agrees too, there
+/// is no pose.
+///
+/// Returns what [`assisted_fit`] does.
+fn checked_fit(positions: &[Vec3], world: &[Vec3], trusted: &[bool], helpers: &[Helper], config: &MarkerTrackerConfig, guess: &Transform) -> Option<(RigidMatch, Vec<(usize, usize)>)> {
+    let targets: Vec<Vec3> = world.iter().copied().chain(helpers.iter().map(|h| h.position)).collect();
+    let pairs = associate(positions, &targets, guess, config.matching.guess_gate_mm);
+    let (say, rest): (Vec<_>, Vec<_>) = pairs.into_iter().partition(|p| p.1 < world.len() && trusted[p.1]);
+    if say.len() < 2 || rest.len() < 3 {
+        return None;
+    }
+    let limit = 0.5 * config.grow_max_rms_mm;
+    let solve = |pairs: &[(usize, usize)]| {
+        let (src, tgt): (Vec<Vec3>, Vec<Vec3>) = pairs.iter().map(|&(s, t)| (positions[s], targets[t])).unzip();
+        kabsch_align(&src, &tgt).map(|(q, t)| Transform::from_rotation_translation(q, t))
+    };
+    let off = |tf: &Transform, p: &(usize, usize)| tf.transform_point3(positions[p.0]).distance(targets[p.1]);
+    // The groups found, as fits; the pairs from `say.len()` on are the group's.
+    let mut found: Vec<RigidMatch> = Vec::new();
+    for seed in &rest {
+        if found.iter().any(|m| m.pairs.contains(seed)) {
+            continue;
+        }
+        let mut pairs: Vec<(usize, usize)> = say.iter().copied().chain([*seed]).collect();
+        let Some(mut transform) = solve(&pairs) else { continue };
+        for _ in 0..3 {
+            let next: Vec<(usize, usize)> = say.iter().copied().chain(rest.iter().copied().filter(|p| off(&transform, p) <= 2.0 * limit)).collect();
+            if next == pairs {
+                break;
+            }
+            // (Nothing agrees: no solution, and the two or three pairs left fail below.)
+            let Some(fit) = solve(&next) else { break };
+            (pairs, transform) = (next, fit);
+        }
+        let places: Vec<Vec3> = pairs[say.len()..].iter().map(|p| targets[p.1]).collect();
+        let rms_mm = (pairs.iter().map(|p| off(&transform, p).powi(2)).sum::<f32>() / pairs.len() as f32).sqrt();
+        if places.len() >= 3 && spread_mm(&places) >= ASSIST_MIN_SPREAD_MM && rms_mm <= limit && pairs.iter().all(|p| off(&transform, p) <= 2.0 * limit) {
+            found.push(RigidMatch { transform, pairs, rms_mm });
+        }
+    }
+    if found.len() != 1 {
+        return None;
+    }
+    let m = found.remove(0);
+    let (map_pairs, extra): (Vec<_>, Vec<_>) = m.pairs.into_iter().partition(|p| p.1 < world.len());
+    Some((RigidMatch { transform: m.transform, pairs: map_pairs, rms_mm: m.rms_mm }, extra.into_iter().map(|(s, t)| (s, t - world.len())).collect()))
 }
 
 /// Follows the unmapped dots of a frame placed at `pose` (`unmapped`: marker index) as helpers.
@@ -1561,7 +1625,11 @@ impl MarkerTracker {
         // Suspect mode: see `Standing::distrusted`.
         let standing = |mm: &MapMarker| self.standing.get(&mm.id).copied();
         let distrusted = |&(s, t): &(usize, usize)| markers[s].suspect && standing(&map.markers[t]).is_some_and(|st| st.distrusted(map.markers[t].observations));
-        let plain = plain.filter(|r| !r.pairs.iter().any(distrusted) || r.pairs.iter().filter(|p| !distrusted(p)).count() >= 2);
+        let plain = plain.filter(|r| {
+            let better = r.pairs.iter().filter(|p| !distrusted(p)).count();
+            let held = r.pairs.iter().filter(|p| standing(&map.markers[p.1]).is_some_and(|st| st.held)).count();
+            better == r.inliers() || better >= 2 || (r.rms_mm <= self.config.grow_max_rms_mm && (better == 1 || held >= 3))
+        });
         // Suspect mode: the map markers in view do not fix the pose alone, dots outside the map
         // may help (`Helper`). Not against a strong fit found anywhere in the map.
         let settled = plain.as_ref().is_some_and(|r| good(r) && (found_nearby || r.inliers() >= self.config.reloc_min_inliers));
@@ -1569,10 +1637,13 @@ impl MarkerTracker {
             None
         } else {
             let trusted: Vec<bool> = map.markers.iter().map(|mm| standing(mm).is_none_or(|st| st.has_say(mm.observations))).collect();
-            [Some(guess), own.map(|(p, _)| p), Some(*last_pose)].iter().flatten()
+            let guesses = [Some(guess), own.map(|(p, _)| p), Some(*last_pose)];
+            let near = || guesses.iter().flatten();
+            near()
                 .find_map(|g| [false, true].iter().find_map(|&unproven| assisted_fit(&positions, &world, &trusted, &self.helpers, &self.config, g, unproven)))
+                .or_else(|| near().find_map(|g| checked_fit(&positions, &world, &trusted, &self.helpers, &self.config, g)))
         };
-        let (m, helped) = match assisted {
+        let (m, mut helped) = match assisted {
             Some((m, helped)) => (m, helped),
             None => (plain?, Vec::new()),
         };
@@ -1643,6 +1714,8 @@ impl MarkerTracker {
                     positions = markers.iter().map(|mk| mk.position).collect();
                     let world = map.positions();
                     m = register_near_min(&positions, &world, &self.config.matching, &other_pose, 3, self.config.matching.guess_gate_mm)?;
+                    // The helpers belonged to the other fit, and the markers have moved up.
+                    helped.clear();
                 }
             }
             _ => {}
@@ -1671,7 +1744,9 @@ impl MarkerTracker {
         let close = !locating && m.rms_mm <= self.config.fixed_max_rms_mm && one_frame_near;
         // Suspect dots that match nothing are no evidence against the pose (line pieces come and go).
         let seen = markers.iter().enumerate().filter(|(i, mk)| !mk.suspect || m.pairs.iter().any(|p| p.0 == *i)).count();
-        let strong = m.inliers() >= self.config.reloc_min_inliers && m.inliers() as f32 >= self.config.reloc_min_fraction * seen as f32;
+        // Suspect mode: see `RELOC_MIN_TRUSTED` (always true without suspect dots).
+        let backed = m.pairs.iter().filter(|p| !markers[p.0].suspect).count() >= RELOC_MIN_TRUSTED;
+        let strong = backed && m.inliers() >= self.config.reloc_min_inliers && m.inliers() as f32 >= self.config.reloc_min_fraction * seen as f32;
         let good_fit = m.inliers() + helped.len() >= self.config.fixed_min_inliers && m.rms_mm <= self.config.fixed_max_rms_mm;
         // A far pose seen again and again is where the scanner went while nothing was tracked:
         // good fits on consecutive frames that follow one constant velocity (the first step may
@@ -1692,13 +1767,18 @@ impl MarkerTracker {
                 register_near_min(&positions, &world, &self.config.matching, g, 3, 0.5 * self.config.matching.guess_gate_mm)
                     .is_some_and(|alt| alt.rms_mm <= self.config.fixed_max_rms_mm && off(&alt.transform, 1))
             });
-        let far = beyond || (widened && contested);
+        // Without trusted backing only a pose that follows closely on the last one is near; it does
+        // not anchor the track either (two frames later the gap would count as closed).
+        let after_gap = self.track[0].is_some_and(|(n, _)| self.frames_seen - n > max_gap);
+        let unbacked = !backed && (widened || after_gap);
+        let far = beyond || (widened && contested) || unbacked;
+        let close = close && !unbacked;
         if far && !helped.is_empty() {
             // Helpers only bridge frames next to known poses.
             return None;
         }
         self.report.relocalized = far;
-        let confirmed = far && good_fit && !contested && {
+        let confirmed = far && good_fit && !contested && backed && {
             let count = match self.candidate {
                 Some((n, p, prev, c)) if n + 1 == self.frames_seen => {
                     let (predicted, gate) = match prev {
@@ -1716,7 +1796,7 @@ impl MarkerTracker {
         if !far {
             self.candidate = None;
         }
-        let kind = if good_fit && (!far || strong || confirmed) {
+        let kind = if good_fit && (!far || strong || confirmed) && (backed || !locating) {
             HintKind::Fixed
         } else if m.inliers() >= 3 && m.rms_mm <= self.config.prior_max_rms_mm {
             HintKind::Prior
