@@ -251,6 +251,7 @@ mod tests {
     /// A pass of on-device depth with the scanner's pose `truth` handed out as fixed poses.
     fn timing_pipeline(truth: fn(u64) -> Transform, timing: Option<DepthTiming>) -> crate::PassPipeline {
         crate::PassPipeline {
+            color_estimate_ms: None,
             depth: Box::new(crate::OnDeviceDepth::new(150.0, 600.0)),
             pose: Some(Box::new(TruePose(truth))),
             color: None,

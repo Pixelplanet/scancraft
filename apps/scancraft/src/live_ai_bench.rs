@@ -223,6 +223,7 @@ fn run_simulator_scenario(
         live_mask_off: None,
         transport: None,
         marker_line_pieces: false,
+        colour_geometry_version: None,
     };
     let tracker = new_tracker(&worker_cfg);
     let paused = Arc::new(AtomicBool::new(false));

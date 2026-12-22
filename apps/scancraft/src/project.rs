@@ -90,11 +90,12 @@ pub struct PlacementDoubt {
 
 impl PlacementDoubt {
     /// A few words for the alignment label.
+    #[cfg(test)]
     pub fn label(self) -> &'static str {
         self.label_for(true)
     }
 
-    /// [`label`](Self::label) for a pass that is (`own_wall`) or is not itself placed through a
+    /// A label for a pass that is (`own_wall`) or is not itself placed through a
     /// wall: one that is not has the doubt of a pass it hangs from.
     pub fn label_for(self, own_wall: bool) -> &'static str {
         if self.alternative {
@@ -109,11 +110,12 @@ impl PlacementDoubt {
     }
 
     /// The headline of the "Ambiguous" line.
+    #[cfg(test)]
     pub fn headline(self) -> String {
         self.headline_for(true)
     }
 
-    /// [`headline`](Self::headline) for a pass that is (`own_wall`) or is not itself placed through a wall.
+    /// A headline for a pass that is (`own_wall`) or is not itself placed through a wall.
     pub fn headline_for(self, own_wall: bool) -> String {
         let pct = |r: f32| format!(" ({:.0} %)", r * 100.0);
         if self.alternative {

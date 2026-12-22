@@ -176,8 +176,8 @@ impl ModeStream for Hybrid {
 
     fn to_sensor_frame(&mut self, decoded: DecodedFrame, frame_index: u64) -> Option<SensorFrame> {
         let mut stripes = decoded.extra_planes;
-        if stripes.len() != 8 || fringe_modulation(&stripes[..4]) < MIN_FRINGE_MODULATION {
-            return None; // warm-up: stripe projector not lit yet
+        if stripes.len() != 8 || !signal_present(&stripes, frame_index > 1) {
+            return None;
         }
         let right = stripes.split_off(4);
         let rig = self.calibration.red_rig(WIDTH, HEIGHT);
@@ -192,6 +192,39 @@ impl ModeStream for Hybrid {
         frame.imu = decoded.imu;
         Some(frame)
     }
+}
+
+// Keep the cold-start veto. Once lit, a small part can have clear fringes in
+// both views even when the background pulls the whole-image average below 3.
+fn signal_present(stripes: &[RgbImage], warmed: bool) -> bool {
+    fringe_modulation(&stripes[..4]) >= MIN_FRINGE_MODULATION
+        || (warmed && local_signal(&stripes[..4]) && local_signal(&stripes[4..]))
+}
+
+fn local_signal(images: &[RgbImage]) -> bool {
+    let [a, b, c, d] = images else { return false };
+    let (w, h) = (a.width as usize, a.height as usize);
+    if images.iter().any(|im| im.channels != 1 || im.data.len() != w * h) {
+        return false;
+    }
+    let mut lit = 0;
+    for y in 0..h / 32 {
+        for x in 0..w / 32 {
+            let mut sum = 0u32;
+            for dy in (4..32).step_by(8) {
+                for dx in (4..32).step_by(8) {
+                    let i = (32 * y + dy) * w + 32 * x + dx;
+                    sum += u32::from(a.data[i].abs_diff(c.data[i])) + u32::from(b.data[i].abs_diff(d.data[i]));
+                }
+            }
+            // Six independently sampled tiles, each averaging twice the global threshold.
+            if sum >= 16 * 2 * 6 {
+                lit += 1;
+                if lit >= 6 { return true; }
+            }
+        }
+    }
+    false
 }
 
 /// Mean 4-step modulation `(|I0 - I2| + |I1 - I3|) / 2` over a sparse pixel grid.
@@ -210,6 +243,17 @@ fn fringe_modulation(images: &[RgbImage]) -> f32 {
 mod tests {
     use super::*;
     use crate::streams::test_link::logged;
+
+    #[test]
+    fn small_lit_part_requires_both_views_after_warmup() {
+        let mut stripes = vec![RgbImage { width: 640, height: 512, channels: 1, data: vec![0; 640 * 512] }; 8];
+        assert!(!signal_present(&stripes, true));
+        stripes[0].data[..32 * 640].fill(20);
+        assert!(!signal_present(&stripes, true));
+        stripes[4].data[..32 * 640].fill(20);
+        assert!(!signal_present(&stripes, false));
+        assert!(signal_present(&stripes, true));
+    }
 
     fn strs(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()

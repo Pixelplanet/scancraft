@@ -31,6 +31,27 @@ pub struct ColourEstimatorStats {
     pub max_inliers: usize,
 }
 
+/// What the colour estimator did with one frame, for the replay's colour_diag.csv and tests
+/// (stage S0 of the colour-geometry plan): the proposal it made, whether it was handed over or
+/// withheld, its support, and what [`scancraft_color::ColorTracker::accept`] did with the final
+/// pose. `accept` is the frame's own accept event when [`PoseEstimator::observe`] ran
+/// `accept`; it stays `NoPending` (with NaN deviations) for a frame whose pending observation
+/// was dropped instead (rejected, withheld, lost).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ColourFrameRecord {
+    /// The colour proposal (world <- sensor), `None` when the estimate found no pose.
+    pub pose: Option<Transform>,
+    /// Handed over as `Fixed` / `Prior`; `None` when withheld or without a pose.
+    pub kind: Option<HintKind>,
+    /// The turntable gate withheld the pose from the tracker.
+    pub withheld: bool,
+    pub inliers: u32,
+    pub depth_inliers: u32,
+    pub rms_px: f32,
+    /// What accept() did with the final pose of this frame.
+    pub accept: scancraft_color::AcceptEvent,
+}
+
 /// Turntable gate for a weak colour pose: how far it may sit from the tracker's predicted
 /// pose (the constant-velocity guess registration starts from). A weak pose inside this
 /// neighbourhood may nudge ICP (handed over as a prior); one outside it is withheld, so a
@@ -38,7 +59,7 @@ pub struct ColourEstimatorStats {
 /// cannot seed ICP into the slide. The bounds are tight on purpose: measured on the
 /// simulator's vase, a 3 deg bound admitted the sliding poses (2.7 deg / 15 mm), this one
 /// keeps geometry's accuracy (0.6 deg / 2.5 mm) while still handing consistent weak poses
-/// over. A strong pose is handed over as fixed ungated (below).
+/// over. Fixed poses must pass the same gate.
 const TURNTABLE_MAX_ROT_DEV_DEG: f32 = 1.0;
 /// On the first accepted step after a start/reset only (`allow_first_step`, still carrying
 /// no step), a colour step about the axis may be this far from the prediction — otherwise
@@ -81,23 +102,46 @@ pub struct ColorPoseEstimator {
     /// Turntable capture volume in the tracker (object) frame with this frame's predicted
     /// pose, set before every estimate; `None` outside turntable capture.
     volume: Option<(crate::TurntableRegion, Transform)>,
+    /// The config `with_config` was given (the colour-geometry one when its switches are on).
+    cg_config: ColorTrackerConfig,
+    /// The legacy config (defaults + this pass's depth range). Review finding F4: the
+    /// colour-geometry switches act on NoSupport passes only — with a capture volume set
+    /// (cropped/supported turntable) the tracker runs this config exactly, so those passes are
+    /// bit-identical to before S1. The ablation (`cg_sxc_ablation_anchor_only_vs_edge_only`)
+    /// shows proposal anchoring on a cropped pass only weakens colour (withheld 21 -> 164,
+    /// estimates 509 -> 390, restarts 3 -> 25) with no turn-ratio benefit, and the measured
+    /// basis shows no step-drop defect on supported passes (live XC keeps share 1.00).
+    legacy_config: ColorTrackerConfig,
     pub stats: ColourEstimatorStats,
     /// The first-step allowance (`TURNTABLE_FIRST_ROT_DEV_DEG`) is armed from construction
     /// or [`restart`](PoseEstimator::restart) until the tracker accepts a step
     /// (`observe` with Tracking/Slow) — not whenever the prediction happens to be still.
     first_step: bool,
+    /// What the last estimate did with its frame (S0 diagnostics, [`PoseEstimator::colour_record`]).
+    last_record: Option<ColourFrameRecord>,
 }
 
 impl ColorPoseEstimator {
     /// `min_mm` / `max_mm`: depth range used to give features 3D points.
     pub fn new(min_mm: f32, max_mm: f32) -> Self {
+        Self::with_config(min_mm, max_mm, ColorTrackerConfig::default())
+    }
+
+    /// On an explicit tracker config (the colour-geometry stages); the depth range still wins
+    /// over the config's own.
+    pub fn with_config(min_mm: f32, max_mm: f32, config: ColorTrackerConfig) -> Self {
+        let cg_config = ColorTrackerConfig { min_depth_mm: min_mm, max_depth_mm: max_mm, ..config };
+        let legacy_config = ColorTrackerConfig { min_depth_mm: min_mm, max_depth_mm: max_mm, ..ColorTrackerConfig::default() };
         Self {
-            tracker: ColorTracker::new(ColorTrackerConfig { min_depth_mm: min_mm, max_depth_mm: max_mm, ..ColorTrackerConfig::default() }),
+            tracker: ColorTracker::new(cg_config.clone()),
             fixed_min_inliers: 100,
             fixed_max_rms_px: 1.8,
             volume: None,
+            cg_config,
+            legacy_config,
             stats: ColourEstimatorStats::default(),
             first_step: true,
+            last_record: None,
         }
     }
 }
@@ -116,6 +160,11 @@ impl PoseEstimator for ColorPoseEstimator {
     }
 
     fn estimate(&mut self, frame: &SensorFrame, geometry: &FrameGeometry, last_pose: &Transform) -> Option<PoseHint> {
+        self.last_record = None;
+        // Review finding F4: the colour-geometry switches act on NoSupport passes only. The
+        // volume is set before every estimate (lib.rs), so this picks the config for this frame:
+        // cropped/supported passes run the legacy config exactly (bit-identical to before S1).
+        self.tracker.config = if self.volume.is_some() { self.legacy_config.clone() } else { self.cg_config.clone() };
         let color = frame.color.as_ref()?;
         let depth = geometry.depth.as_ref().or(frame.depth.as_ref());
         // Turntable: cut the depth to the capture volume at the predicted pose, so features
@@ -131,36 +180,59 @@ impl PoseEstimator for ColorPoseEstimator {
             }
             (d, _) => d,
         };
-        let pose = self.tracker.estimate(color, depth, last_pose)?;
+        let pose = self.tracker.estimate_masked(color, depth, last_pose, self.volume.is_some());
         let s = self.tracker.last_stats;
         log::trace!("colour tracking: {s:?}");
+        // S0 diagnostics: the frame's record starts here; observe() fills in the accept event.
+        self.last_record = Some(ColourFrameRecord {
+            pose,
+            kind: None,
+            withheld: false,
+            inliers: s.inliers as u32,
+            depth_inliers: s.depth_inliers as u32,
+            rms_px: s.rms_px,
+            accept: scancraft_color::AcceptEvent::default(),
+        });
+        let pose = pose?;
         self.stats.estimates += 1;
         self.stats.last_inliers = s.inliers;
         self.stats.max_inliers = self.stats.max_inliers.max(s.inliers);
-        let kind = if s.inliers >= self.fixed_min_inliers && s.rms_px <= self.fixed_max_rms_px { HintKind::Fixed } else { HintKind::Prior };
-        // Turntable: a weak pose is handed over as a prior only inside the gate around the
-        // prediction (`turntable_colour_gate`). Ungated, weak poses on the simulator slid
-        // tangentially (~1 deg/frame once a revolving surface's features match shading
-        // edges instead of material points) and seeded ICP into the same slide — measured
-        // 2.7 deg / 15 mm against 0.5 deg / 2 mm for geometry alone; blanket withholding
-        // instead threw colour away exactly where geometry is blind (a rotationally
-        // symmetric but textured part: ICP cannot see the turn, a gated colour step can
-        // carry it, and the tracker keeps the prior because point-to-plane ICP has no
-        // gradient against it). Strong poses are handed over as fixed ungated. The colour
-        // tracker is unaffected internally: its estimate succeeded, so `observe` still
-        // keyframes this frame at the tracker's pose and the next estimate matches against
-        // correctly placed points.
-        if kind == HintKind::Prior {
-            if let Some((region, predicted)) = &self.volume {
-                if !turntable_colour_gate(&pose, predicted, last_pose, region, self.first_step) {
-                    self.stats.withheld += 1;
-                    log::debug!("colour tracking (turntable): weak pose withheld by gate, {s:?}");
-                    return None;
+        // A zero-iteration pose needs independent depth agreement too.
+        let kind = if s.inliers >= self.fixed_min_inliers && s.rms_px <= self.fixed_max_rms_px
+            && depth_supported(s.depth_inliers, s.inliers, self.tracker.config.min_inliers)
+        {
+            HintKind::Fixed
+        } else {
+            HintKind::Prior
+        };
+        if let Some((region, predicted)) = &self.volume {
+            // Strong depth-supported poses can teach spin even where
+            // geometry alone predicts no motion. Bound both the rotation
+            // and movement of the platter centre in camera coordinates.
+            let fixed_ok = kind == HintKind::Fixed
+                && pose.rotation.angle_between(predicted.rotation).to_degrees() <= TURNTABLE_FIRST_ROT_DEV_DEG
+                && pose.inverse().transform_point3(region.center).distance(predicted.inverse().transform_point3(region.center)) <= TURNTABLE_MAX_TRANS_DEV_MM
+                && {
+                    let step = crate::compose(&pose, &last_pose.inverse());
+                    let (axis, angle) = step.rotation.to_axis_angle();
+                    angle.to_degrees() < TURNTABLE_AXIS_MIN_STEP_DEG || axis.dot(region.normal).abs() >= TURNTABLE_AXIS_MIN_COS
+                };
+            if !fixed_ok && !turntable_colour_gate(&pose, predicted, last_pose, region, self.first_step) {
+                self.stats.withheld += 1;
+                if let Some(r) = self.last_record.as_mut() {
+                    r.withheld = true;
                 }
+                self.tracker.reject();
+                return None;
             }
+        }
+        if kind == HintKind::Prior {
             self.stats.handed_prior += 1;
         } else {
             self.stats.handed_fixed += 1;
+        }
+        if let Some(r) = self.last_record.as_mut() {
+            r.kind = Some(kind);
         }
         Some(PoseHint { pose, kind })
     }
@@ -169,9 +241,24 @@ impl PoseEstimator for ColorPoseEstimator {
         Some(self.stats)
     }
 
+    fn colour_record(&self) -> Option<ColourFrameRecord> {
+        self.last_record
+    }
+
+    fn colour_tracker_config(&self) -> Option<ColorTrackerConfig> {
+        Some(self.tracker.config.clone())
+    }
+
+    fn colour_counters(&self) -> Option<scancraft_color::ColorTrackCounters> {
+        Some(self.tracker.counters())
+    }
+
     fn observe(&mut self, _frame: &SensorFrame, status: &TrackingStatus) {
         if matches!(status.state, TrackingState::Tracking | TrackingState::Slow) {
             self.tracker.accept(&status.current_pose);
+            if let Some(r) = self.last_record.as_mut() {
+                r.accept = self.tracker.last_accept;
+            }
             // The first accepted step spends the first-step allowance (see the field).
             self.first_step = false;
         } else {
@@ -184,14 +271,26 @@ impl PoseEstimator for ColorPoseEstimator {
     }
 
     fn restart(&mut self) {
+        self.tracker.reset();
         self.first_step = true;
     }
+}
+
+fn depth_supported(depth: usize, total: usize, minimum: usize) -> bool {
+    depth >= minimum && depth * 2 >= total
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use glam::{Quat, Vec3};
+
+    #[test]
+    fn fixed_requires_current_depth_consensus() {
+        assert!(!depth_supported(49, 100, 20));
+        assert!(!depth_supported(19, 20, 20));
+        assert!(depth_supported(50, 100, 20));
+    }
 
     fn region() -> crate::TurntableRegion {
         crate::TurntableRegion { normal: Vec3::Z, offset: 0.0, center: Vec3::ZERO, radius_mm: 100.0, height_mm: 100.0, plane_margin_mm: 3.0 }

@@ -495,37 +495,12 @@ fn busy_with_note(app: &ScanCraftApp) -> bool {
     app.busy.as_ref().is_some_and(|b| app.carried_note.is_some() || app.session_note.as_ref().is_some_and(|n| &n.operation == b))
 }
 
-pub fn status_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
-    let t = Tokens::get();
-    // What the bar shows, gathered before it is created: its height depends on the message.
-    let version = window_title();
-    let live = app.capture != Capture::Idle || app.previewing;
-    let distance = match (live, app.distance_mm) {
-        (true, Some(d)) => format!("{d:.0} mm"),
-        _ => "—".to_string(),
-    };
-    let distance = format!("Distance {distance}");
-    let points = format!("{} points", thousands(app.total_points()));
-    // Honest rates: frames arriving from the scanner, and (in marker modes) frames that carried
-    // a new marker observation, which the POP 4 sends only on every other packet.
-    let (fps, fps_tip) = match (live, app.rates, app.fps.fps()) {
-        (true, Some(rates), _) if rates.incoming > 0.0 => match rates.marker {
-            Some(m) => (
-                format!("{:.0} fps in · {:.0} marker updates/s", rates.incoming, m),
-                format!(
-                    "{:.1} frames/s arrive from the scanner, {:.1} are processed.\n{:.1}/s carry a new marker observation: the scanner repeats the IR images on every other frame in marker modes, so the pose from markers updates at this rate.",
-                    rates.incoming, rates.processed, m
-                ),
-            ),
-            None => (
-                format!("{:.0} fps in", rates.incoming),
-                format!("{:.1} frames/s arrive from the scanner, {:.1} are processed (the rest are skipped to stay current).", rates.incoming, rates.processed),
-            ),
-        },
-        (true, _, Some(f)) => (format!("{f:.0} fps"), "Frames shown per second".to_string()),
-        _ => ("— fps".to_string(), "No frames are arriving".to_string()),
-    };
-    let (dot, tracking) = match (&app.tracking, app.capture) {
+/// The status bar's tracking item: its dot colour and text.
+fn tracking_status_line(app: &ScanCraftApp, t: &Tokens) -> (egui::Color32, String) {
+    match (&app.tracking, app.capture) {
+        _ if app.weak_signal() => (t.warning, "Weak projector signal".to_string()),
+        // As in the viewport: a real near hold outranks what tracking shows (its frames count as lost).
+        _ if app.hybrid_too_near() => (t.warning, "Too close · Move back".to_string()),
         (Some(s), Capture::Running | Capture::Paused) => match s.state {
             scancraft_slam::TrackingState::Idle | scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow if s.laser_calibrating && s.laser_faint => {
                 (t.error, crate::ui_viewport::with_calibration_progress("Laser lines too faint to calibrate", Some(s)))
@@ -543,7 +518,46 @@ pub fn status_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             },
         },
         _ => (t.text_dim.gamma_multiply(0.6), "Tracking —".to_string()),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn status_tracking_text_for_test(app: &ScanCraftApp) -> String {
+    tracking_status_line(app, &Tokens::get()).1
+}
+
+pub fn status_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
+    let t = Tokens::get();
+    // What the bar shows, gathered before it is created: its height depends on the message.
+    let version = window_title();
+    let live = app.capture != Capture::Idle || app.previewing;
+    let distance = match (live, app.distance_mm) {
+        (true, Some(d)) => format!("{d:.0} mm"),
+        _ => "—".to_string(),
     };
+    let distance = format!("Distance {distance}");
+    let points = format!("{} points", thousands(app.total_points()));
+    // Honest rates: frames arriving from the scanner, and (in marker modes) frames that carried
+    // a new marker observation, which the POP 4 sends only on every other packet.
+    let (fps, fps_tip) = match (live, app.rates, app.fps.fps()) {
+        _ if app.weak_signal() => ("— fps".to_string(), "Waiting for usable stripes".to_string()),
+        (true, Some(rates), _) if rates.incoming > 0.0 => match rates.marker {
+            Some(m) => (
+                format!("{:.0} fps in · {:.0} marker updates/s", rates.incoming, m),
+                format!(
+                    "{:.1} frames/s arrive from the scanner, {:.1} are processed.\n{:.1}/s carry a new marker observation: the scanner repeats the IR images on every other frame in marker modes, so the pose from markers updates at this rate.",
+                    rates.incoming, rates.processed, m
+                ),
+            ),
+            None => (
+                format!("{:.0} fps in", rates.incoming),
+                format!("{:.1} frames/s arrive from the scanner, {:.1} are processed (the rest are skipped to stay current).", rates.incoming, rates.processed),
+            ),
+        },
+        (true, _, Some(f)) => (format!("{f:.0} fps"), "Frames shown per second".to_string()),
+        _ => ("— fps".to_string(), "No frames are arriving".to_string()),
+    };
+    let (dot, tracking) = tracking_status_line(app, &t);
     let tone = if busy_with_note(app) { Tone::Warning } else { app.tone };
     let colour = match tone {
         Tone::Normal => t.text,

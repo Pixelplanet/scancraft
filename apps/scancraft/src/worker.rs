@@ -186,6 +186,10 @@ pub struct WorkerConfig {
     /// The pass runs the marker detector's short laser-line-piece rules (Cross Lines + Dark; the
     /// pass's `marker_line_pieces`, see `scancraft_pipeline::PipelineOptions::marker_line_pieces`).
     pub marker_line_pieces: bool,
+    /// Tests: the colour-geometry capture version this pass runs and records, overriding
+    /// [`COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES`] (`None`: the constant). The capture record
+    /// names the version the pass actually ran with.
+    pub colour_geometry_version: Option<u8>,
 }
 
 /// A pass with the live AI mask on whose frames cannot be masked from its start (no colour image
@@ -200,6 +204,15 @@ pub struct WorkerConfig {
 const MASK_STARVED_MIN_FRAMES: u32 = 5;
 const MASK_STARVED_TIME: std::time::Duration = std::time::Duration::from_secs(6);
 const MASK_STARVED_HOST_TIME: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The colour-geometry capture version new passes run and record (S6 of the colour-geometry
+/// plan, `docs/reports/2026-12-21-colour-geometry-s1.md`): 0 = off, 1 = S1 (colour keyframes
+/// anchored at the colour proposal, silhouette depth-edge rejection) on turntable Color passes.
+/// New Color turntable passes apply it through `ColourGeometryOptions::for_capture_version` and
+/// record it in `capture.json` (`colour_geometry_version`); a replay maps the recorded version
+/// back, so passes recorded before this field existed replay bit-identically. Every other pass
+/// records nothing. THE OWNER FLIPS THIS TO 1 AFTER VALIDATING S1 ON LOCAL REPLAYS.
+pub const COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES: u8 = 0;
 
 /// Grey preview of an 8-bit IR (or RGB) image, at most `max_w` wide.
 pub fn ir_preview(img: &RgbImage, max_w: usize) -> Option<ColorImage> {
@@ -312,7 +325,7 @@ pub fn depth_preview(depth: &DepthMap, min_mm: f32, max_mm: f32, max_w: usize) -
 
 /// A small, independent stereo image for the range display. Its wider search can see beyond
 /// the capture limits without changing the full-resolution stereo or its fusion window.
-fn range_stereo_depth(frame: &SensorFrame, stereo: &mut scancraft_stereo::StereoDepth) -> Option<DepthMap> {
+pub(crate) fn range_stereo_depth(frame: &SensorFrame, stereo: &mut scancraft_stereo::StereoDepth) -> Option<DepthMap> {
     let ir = frame.ir.as_ref().filter(|ir| ir.rectified)?;
     let source = ir.rig.as_ref()?;
     let step = source.width.div_ceil(128).max(1);
@@ -446,7 +459,7 @@ impl FrameFeed {
     /// the pool for that frame left the other workers idle until it was back, and the frames that
     /// arrived meanwhile were submitted late, in a batch, or dropped). A frame is dropped for a
     /// newer one only when the pool's window is full, i.e. the workers cannot keep up.
-    async fn next(&mut self, frames: &mut mpsc::Receiver<SensorFrame>, capture: Option<&(crate::capture::SharedCapture, usize)>) -> Option<FeedFrame> {
+    async fn next(&mut self, frames: &mut scancraft_driver::ScanFrames, capture: Option<&(crate::capture::SharedCapture, usize)>) -> Option<FeedFrame> {
         if self.pool.is_none() {
             // Sequential: always work on the newest frame.
             let mut frame = match self.stash.take() {
@@ -574,7 +587,7 @@ fn frame_pool(pipeline: &scancraft_pipeline::PassPipeline, ready: &Arc<tokio::sy
 
 #[cfg_attr(not(test), allow(dead_code))] // the app starts passes with scan_worker_in; tests and benches use this
 pub async fn scan_worker(
-    frames: mpsc::Receiver<SensorFrame>,
+    frames: impl Into<scancraft_driver::ScanFrames>,
     ui: mpsc::Sender<ScanUpdate>,
     config: WorkerConfig,
     scan_config: scancraft_driver::ScanConfig,
@@ -592,7 +605,7 @@ pub async fn scan_worker(
 /// reports the basis it settled on in [`ScanUpdate::track_basis`], to be kept with the pass.
 #[allow(clippy::too_many_arguments)]
 pub async fn scan_worker_in(
-    mut frames: mpsc::Receiver<SensorFrame>,
+    frames: impl Into<scancraft_driver::ScanFrames>,
     ui: mpsc::Sender<ScanUpdate>,
     config: WorkerConfig,
     scan_config: scancraft_driver::ScanConfig,
@@ -603,6 +616,7 @@ pub async fn scan_worker_in(
     model_basis: Option<TrackBasis>,
     markers: MarkerPlan,
 ) -> WorkerEndReason {
+    let mut frames = frames.into();
     // The scan mode decides how frames become geometry and poses (docs/architecture/scan-sessions.md).
     // A marker map capture (Global Marker step 1) only follows the markers: no surface.
     let map_capture = markers.step == scancraft_pipeline::GlobalMarkerStep::CaptureMap && scan_config.tracking == scancraft_driver::TrackingMode::GlobalMarker;
@@ -625,12 +639,25 @@ pub async fn scan_worker_in(
     let mut maskable_seen = false;
     let seed_markers: Vec<[f32; 4]> =
         markers.seed.as_ref().map(|m| m.markers.iter().map(|mm| [mm.position[0], mm.position[1], mm.position[2], mm.diameter_mm]).collect()).unwrap_or_default();
+    // The colour-geometry rules this pass runs with: the version it records (the per-pass override
+    // or the constant new passes use), mapped back to options (0 = off, so today's behaviour is
+    // unchanged). Inert for every pass that is not a plain Color turntable pass
+    // (`colour_geometry_for` gates it).
+    let colour_geometry_version = config.colour_geometry_version.unwrap_or(COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES);
+    let colour_geometry = match scancraft_pipeline::ColourGeometryOptions::for_capture_version(colour_geometry_version) {
+        Ok(cg) => cg,
+        Err(e) => {
+            log::error!("scan worker: {e}");
+            return WorkerEndReason::Failed;
+        }
+    };
     let options = scancraft_pipeline::PipelineOptions {
         global_markers: markers.step,
         laser_metro: config.laser_metro.clone(),
         marker_seed: markers.seed,
         transport: config.transport.clone(),
         marker_line_pieces: config.marker_line_pieces,
+        colour_geometry,
         ..Default::default()
     };
     let mut pipeline = match scancraft_pipeline::pipeline_with(&scan_config, config.min_mm, config.max_mm, &options) {
@@ -706,12 +733,20 @@ pub async fn scan_worker_in(
     // work while the mask is on).
     let ready = Arc::new(tokio::sync::Notify::new());
     let mut feed = FrameFeed::new((!map_capture && (!live_ai.is_enabled() || mask_off.is_some())).then(|| frame_pool(&pipeline, &ready)).flatten(), Some(ready));
+    let guard = crate::distance_histogram::NearHold::eligible(&scan_config);
+    let mut near_hold = crate::distance_histogram::NearHold::default();
     let mut range_stereo = matches!(scan_config.light, scancraft_driver::LightSource::HybridHd | scancraft_driver::LightSource::VcselRapid)
         .then(|| scancraft_stereo::StereoDepth::new(scancraft_stereo::StereoDepthConfig::new(130.0, 1000.0)));
     if matches!(scan_config.light, scancraft_driver::LightSource::CrossLines | scancraft_driver::LightSource::SingleLine) {
         pipeline.enable_distance_samples();
     }
     let reason = loop {
+        // Let the other tasks of this runtime thread run once per frame. When processing is
+        // slower than the scanner, a frame is always waiting (the latest-frame slot, a prepared
+        // frame from the pool), so `feed.next` never has to wait, and the window's forwarder,
+        // woken by the last update into this thread's LIFO slot that no other thread takes,
+        // never ran until the capture ended (dev build 2026-12-20a: nothing shown in a 38 s pass).
+        tokio::task::yield_now().await;
         let waited = scancraft_core::prof::span("worker.wait_for_frame");
         let Some(FeedFrame { mut frame, prepared, host_ms, received }) = feed.next(&mut frames, capture.as_ref()).await else {
             break WorkerEndReason::StreamEnded;
@@ -724,11 +759,23 @@ pub async fn scan_worker_in(
         processed.tick(std::time::Instant::now());
         let ui_has_room = ui.capacity() > 0;
         // Sample before a live mask can replace the device's depth image.
-        let mut distance_samples_mm = if ui_has_room {
+        let mut range_stereo_ms = None;
+        let mut range_image = None;
+        // Hybrid can return a perfectly stable background when the foreground
+        // is entirely inside the near limit. This decision cannot depend on UI load.
+        let check_near = guard && pipeline.turntable_state() != Some(scancraft_pipeline::TurntableState::Cropped);
+        let mut distance_samples_mm = if ui_has_room || check_near {
             match &frame.depth {
                 Some(depth) => depth.distance_samples_mm(),
-                None => range_stereo.as_mut().and_then(|stereo| range_stereo_depth(&frame, stereo))
-                    .map_or_else(Vec::new, |depth| depth.distance_samples_mm()),
+                None => {
+                    range_image = range_stereo.as_mut().and_then(|stereo| {
+                        let start = std::time::Instant::now();
+                        let depth = range_stereo_depth(&frame, stereo);
+                        range_stereo_ms = Some(start.elapsed().as_secs_f32() * 1000.0);
+                        depth
+                    });
+                    range_image.as_ref().map_or_else(Vec::new, |depth| depth.distance_samples_mm())
+                }
             }
         } else {
             Vec::new()
@@ -906,7 +953,9 @@ pub async fn scan_worker_in(
         // Previews are for the interface, which takes one update in a few at 100 fps: while its
         // queue is full this frame's update is dropped (its points are carried on), and so would be
         // the images. Not making them then saves several milliseconds a frame.
-        let (depth_image, distance) = match frame.depth.as_ref() {
+        // Host stereo has no device depth. Reuse its diagnostic map for
+        // display only. Fusion still uses the full-resolution pipeline.
+        let (depth_image, distance) = match frame.depth.as_ref().or(range_image.as_ref()) {
             Some(d) if ui_has_room => {
                 let (img, dist) = depth_preview(d, config.min_mm, config.max_mm, 320);
                 (Some(img), dist)
@@ -973,7 +1022,10 @@ pub async fn scan_worker_in(
         } else if !paused.load(Ordering::Relaxed) && !hold_for_ai {
             let Ok(mut tracker) = tracker.lock() else { break WorkerEndReason::Failed };
             let t0 = std::time::Instant::now();
-            let status = if map_capture {
+            let too_near = check_near && near_hold.update(&distance_samples_mm, config.min_mm, config.max_mm);
+            let mut status = if too_near {
+                pipeline.process_near(&frame, &mut tracker, if ai_on { None } else { prepared }, fuse_depth.as_ref())
+            } else if map_capture {
                 pipeline.markers_only(&frame, &mut tracker)
             } else {
                 match fuse_depth.as_ref() {
@@ -987,6 +1039,12 @@ pub async fn scan_worker_in(
                     None => pipeline.process(&frame, &mut tracker),
                 }
             };
+            near_hold.0 = too_near && pipeline.turntable_state() == Some(scancraft_pipeline::TurntableState::NoSupport);
+            if near_hold.0 && status.is_none() {
+                // No tracking surface even for a pose-only step. Invalidate
+                // stale velocity and require recovery when geometry returns.
+                status = Some(tracker.skip_frame_as_lost());
+            }
             if scan_config.turntable_mode == scancraft_driver::TurntableMode::Auto && !volume && pipeline.selects_volume() {
                 carried_switch = true;
                 carried_points.clear();
@@ -1028,7 +1086,8 @@ pub async fn scan_worker_in(
                 tracking = Some(status);
             }
             if let Some((c, seg)) = capture.as_ref() {
-                log_frame(c, *seg, &frame, tracking.as_ref(), &tracker.take_frame_fusion(), &tracker.current_pose, host_ms.unwrap_or(0), proc_ms);
+                log_frame(c, *seg, &frame, tracking.as_ref(), &tracker.take_frame_fusion(), &tracker.current_pose, host_ms.unwrap_or(0), proc_ms,
+                    if map_capture { None } else { pipeline.color_estimate_ms }, range_stereo_ms, near_hold.0);
             }
             // Marker-placed depth fused one frame late: its keyframe goes on its own frame's row.
             carried_keyframes.extend(log_late_keyframes(&mut pipeline, &tracker, capture.as_ref()));
@@ -1112,6 +1171,7 @@ pub async fn scan_worker_in(
             color_image,
             distance_mm: distance,
             distance_samples_mm,
+            near_hold: near_hold.0,
             distance_window_mm: Some((config.min_mm, config.max_mm)),
             turntable_state,
             tracking,
@@ -1232,6 +1292,9 @@ fn log_frame(
     current_pose: &scancraft_core::Transform,
     host_ms: u64,
     proc_ms: f32,
+    color_estimate_ms: Option<f32>,
+    range_stereo_ms: Option<f32>,
+    held: bool,
 ) {
     #[cfg(test)]
     if let Some(barrier) = capture.lock().ok().and_then(|log| log.test_frame_log_barrier.clone()) {
@@ -1244,7 +1307,7 @@ fn log_frame(
         frame: frame.frame_index,
         device_ms: frame.timestamp_ms,
         host_ms,
-        state: status.map_or("no_geometry", crate::capture::status_name).to_string(),
+        state: if held { "near_held" } else { status.map_or("no_geometry", crate::capture::status_name) }.to_string(),
         relocalized: status.is_some_and(|s| s.relocalized),
         inliers: status.map_or(0, |s| s.inliers as u64),
         rmse_mm: status.map_or(0.0, |s| s.rmse_mm),
@@ -1256,11 +1319,14 @@ fn log_frame(
         translation: pose.translation.to_array(),
         imu: frame.imu.map(|i| i.orientation.to_array()),
         proc_ms,
+        color_estimate_ms,
+        range_stereo_ms,
         color: scancraft_io::capture::ColorPairing::of(frame.color.as_ref().map(|c| c.timestamp_ms)),
     };
     log.rows.push(row);
     record_frame_fusion(&mut log, segment, completed_fusion);
     let Some(session) = log.record.captures.get_mut(segment) else { return };
+    if held { session.near_held_ms.push(frame.timestamp_ms); }
     // The frame the session found its place at.
     if session.locating && session.located_frame.is_none() && status.is_some_and(|s| !s.locating && matches!(s.state, scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow)) {
         session.located_frame = Some(frame.frame_index);
@@ -1499,6 +1565,7 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
             color_image,
             distance_mm: frame.average_distance_mm,
             distance_samples_mm: frame.distance_samples_mm,
+            near_hold: false,
             distance_window_mm: None,
             turntable_state: None,
             tracking: None,
@@ -1549,7 +1616,7 @@ mod tests {
         }
     }
 
-    fn feed_frames(n: u64) -> mpsc::Receiver<SensorFrame> {
+    fn feed_frames(n: u64) -> scancraft_driver::ScanFrames {
         let (tx, rx) = mpsc::channel(32);
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
@@ -1558,7 +1625,59 @@ mod tests {
             }
         });
         drop(tx);
-        rx
+        rx.into()
+    }
+
+    #[test]
+    #[ignore = "set SCANCRAFT_HISTOGRAM_PASS to an offline Hybrid pass"]
+    fn recorded_frame_age_after_search() {
+        use scancraft_driver_revopoint::offline;
+        use std::time::{Duration, Instant};
+        let pass = std::path::PathBuf::from(std::env::var_os("SCANCRAFT_HISTOGRAM_PASS").unwrap());
+        let files = scancraft_io::capture::read_calibration(&pass.join("calibration"), &["camparam.yaml".into()]);
+        let calibration = Arc::new(offline::calibration_from_files(&files).unwrap());
+        let path = pass.join("raw.bin");
+        let raw = scancraft_driver::recording::open_span(&path, 0, std::fs::metadata(&path).unwrap().len()).unwrap();
+        let config = scancraft_driver::ScanConfig {
+            light: scancraft_driver::LightSource::HybridHd,
+            tracking: scancraft_driver::TrackingMode::Feature,
+            ..Default::default()
+        };
+        let mut clip = Vec::<SensorFrame>::new();
+        offline::decode_recording(&config, calibration, raw, None::<std::io::Empty>, |frame| {
+            let time = frame.timestamp_ms;
+            clip.push(frame);
+            time < clip[0].timestamp_ms + 2000
+        }).unwrap();
+        let base = clip[0].timestamp_ms;
+        assert!(clip.last().unwrap().timestamp_ms >= base + 2000);
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        for delay in [750, 1450, 1900] {
+            let drops = Arc::new(scancraft_driver::FrameDropCounters::default());
+            let (send, mut latest) = scancraft_driver::latest_frames(drops.clone());
+            let (old, fifo) = mpsc::channel(4);
+            let mut buffered = scancraft_driver::ScanFrames::from(fifo);
+            let mut feed = FrameFeed::new(None, None);
+            let mut baseline = FrameFeed::new(None, None);
+            let start = Instant::now();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    for f in &clip {
+                        let due = Duration::from_millis(f.timestamp_ms - base);
+                        std::thread::sleep(due.saturating_sub(start.elapsed()));
+                        let _ = old.try_send(f.clone());
+                        assert!(send(f.clone()));
+                    }
+                });
+                std::thread::sleep(Duration::from_millis(delay));
+                let now = start.elapsed().as_millis() as u64;
+                let fresh = rt.block_on(feed.next(&mut latest, None)).unwrap().frame.timestamp_ms - base;
+                let stale = rt.block_on(baseline.next(&mut buffered, None)).unwrap().frame.timestamp_ms - base;
+                println!("delay {delay} age {} -> {} ms, {} evictions", now.saturating_sub(stale), now.saturating_sub(fresh), drops.snapshot().device_unsent);
+                assert!(fresh > stale && drops.snapshot().device_unsent > 0);
+                assert!(now.saturating_sub(fresh) < 150);
+            });
+        }
     }
 
     #[test]
@@ -1594,7 +1713,8 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         // One worker, window one: frame 0 is in flight, frames 1-4 find the window full.
         let (mut feed, starts, capture) = slow_feed(80, 1, 1);
-        let (tx, mut frames) = mpsc::channel(16);
+        let (tx, frames) = mpsc::channel(16);
+        let mut frames = scancraft_driver::ScanFrames::from(frames);
         tx.try_send(SensorFrame::new(0, 0)).unwrap();
         let first = rt.block_on(async {
             // Frame 0 goes to the worker; frames 1-4 arrive while it is busy.
@@ -1689,7 +1809,7 @@ mod tests {
     }
 
     /// Sends `n` frames, one every `every_ms`, then ends the stream.
-    fn send_paced(rt: &tokio::runtime::Runtime, n: u64, every_ms: u64) -> mpsc::Receiver<SensorFrame> {
+    fn send_paced(rt: &tokio::runtime::Runtime, n: u64, every_ms: u64) -> scancraft_driver::ScanFrames {
         let (tx, rx) = mpsc::channel(64);
         rt.spawn(async move {
             for i in 0..n {
@@ -1699,12 +1819,12 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(every_ms)).await;
             }
         });
-        rx
+        rx.into()
     }
 
     /// Takes frames from the feed until the stream ends: the frame indices in order, the sum of
     /// `received`, and the capture record's counts.
-    fn drain_feed(rt: &tokio::runtime::Runtime, feed: &mut FrameFeed, frames: &mut mpsc::Receiver<SensorFrame>, capture: &(crate::capture::SharedCapture, usize)) -> (Vec<u64>, u64, (u64, u64)) {
+    fn drain_feed(rt: &tokio::runtime::Runtime, feed: &mut FrameFeed, frames: &mut scancraft_driver::ScanFrames, capture: &(crate::capture::SharedCapture, usize)) -> (Vec<u64>, u64, (u64, u64)) {
         let (mut seen, mut received) = (Vec::new(), 0);
         while let Some(f) = rt.block_on(feed.next(frames, Some(capture))) {
             received += f.received;
@@ -1770,7 +1890,8 @@ mod tests {
     fn frames_in_flight_when_the_device_ends_are_all_returned() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (mut feed, _, capture) = slow_feed(60, 3, 6);
-        let (tx, mut frames) = mpsc::channel(8);
+        let (tx, frames) = mpsc::channel(8);
+        let mut frames = scancraft_driver::ScanFrames::from(frames);
         for i in 0..5 {
             tx.try_send(SensorFrame::new(i, i)).unwrap();
         }
@@ -1888,7 +2009,7 @@ mod tests {
     }
 
     fn worker_config() -> WorkerConfig {
-        WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None, laser_metro: None, live_mask_off: None, transport: None, marker_line_pieces: false }
+        WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None, laser_metro: None, live_mask_off: None, transport: None, marker_line_pieces: false, colour_geometry_version: None }
     }
 
     #[test]
@@ -1930,7 +2051,7 @@ mod tests {
         assert_eq!(last.turntable_state, Some(scancraft_pipeline::TurntableState::Cropped));
         let capture = capture.lock().unwrap();
         let events = &capture.record.captures[0].events;
-        assert_eq!(events.iter().filter(|e| e.what == "Turntable: no table found, keeping the whole view").count(), 1);
+        assert_eq!(events.iter().filter(|e| e.what == crate::model::TURNTABLE_NO_SUPPORT).count(), 1);
         assert!(events.iter().any(|e| e.what == "Turntable: found support, cropping subsequent frames"));
     }
 
@@ -1940,14 +2061,18 @@ mod tests {
         }
 
         fn with_config(backend: Arc<dyn LiveBackend>, enabled: bool, config: scancraft_driver::ScanConfig) -> Self {
+            Self::with_worker(backend, enabled, config, worker_config())
+        }
+
+        fn with_worker(backend: Arc<dyn LiveBackend>, enabled: bool, config: scancraft_driver::ScanConfig, worker: WorkerConfig) -> Self {
             let rt = tokio::runtime::Runtime::new().unwrap();
             let live = Arc::new(LiveAiState::with_backend(backend));
             live.set_lockstep(true);
             live.set_enabled(enabled);
-            let tracker = new_tracker(&worker_config());
+            let tracker = new_tracker(&worker);
             let (frames, rx) = mpsc::channel(4);
             let (tx, updates) = mpsc::channel(64);
-            rt.spawn(scan_worker(rx, tx, worker_config(), config.clone(), tracker.clone(), Arc::new(AtomicBool::new(false)), live.clone(), None, MarkerPlan::default()));
+            rt.spawn(scan_worker(rx, tx, worker, config.clone(), tracker.clone(), Arc::new(AtomicBool::new(false)), live.clone(), None, MarkerPlan::default()));
             Self { rt, frames, updates, live, tracker, config, motion: MockMotion::default(), next: 1 }
         }
 
@@ -2669,6 +2794,7 @@ mod tests {
             let mut full_depth = full.process(&frame).and_then(|g| g.depth).map_or_else(Vec::new, |depth| {
                 depth.data.into_iter().filter(|&p| p > 0).map(|p| f32::from(p) * depth.scale_mm).collect()
             });
+            println!("device {} full_valid {}", frame.timestamp_ms, full_depth.len());
             println!("frame {} valid {} median {:?} mm near {:?} far {:?} full median {:?} mm diagnostic {:.2} ms",
                 frame.frame_index, samples.len(), median(&mut samples), near, far, median(&mut full_depth), ms);
             count += 1;
@@ -2677,8 +2803,7 @@ mod tests {
         assert!(count > 0, "the pass had no decoded Hybrid frames");
     }
 
-    #[test]
-    fn stereo_distance_preview_measures_outside_the_capture_window() {
+    fn stereo_sample_frame(disparity: usize) -> SensorFrame {
         use scancraft_core::{IrImages, PinholeIntrinsics, StereoRig};
         let (width, height) = (640, 160);
         let rig = Arc::new(StereoRig {
@@ -2695,16 +2820,128 @@ mod tests {
             rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
             (rng >> 24) as u8
         }).collect() };
+        let mut right = left.clone();
+        for (out, input) in right.data.chunks_mut(width as usize).zip(left.data.chunks(width as usize)) {
+            let overlap = input.len() - disparity;
+            out[..overlap].copy_from_slice(&input[disparity..]);
+            out[overlap..].fill(0);
+        }
+        let mut frame = SensorFrame::new(0, 0);
+        frame.ir = Some(IrImages { left: left.clone(), right: Some(right), rectified: true, rig: Some(rig.clone()) });
+        frame
+    }
+
+    #[test]
+    fn l1_like_handheld_disagreement_keeps_tracking() {
+        let config = scancraft_driver::ScanConfig {
+            light: scancraft_driver::LightSource::HybridHd,
+            tracking: scancraft_driver::TrackingMode::Color,
+            turntable_mode: scancraft_driver::TurntableMode::HandheldFreeform,
+            ..Default::default()
+        };
+        let worker = WorkerConfig { min_mm: 200., max_mm: 600., ..worker_config() };
+        let mut harness = Harness::with_worker(FakeBackend::new(OBJECT), false, config, worker);
+        // Full stereo disparity gives 60000 / (14 + 100) = 526 mm.
+        // Simulate an independent, misleading range map on the same frame.
+        let update = harness.feed_with(|frame| {
+            *frame = stereo_sample_frame(14);
+            frame.depth = Some(DepthMap::new(640, 160, 1., vec![170; 640 * 160]));
+        });
+        assert!(!update.near_hold);
+        assert!(update.tracking.is_some());
+    }
+
+    #[test]
+    fn near_held_worker_frames_follow_pose_and_replay_without_fusion() {
+        use scancraft_driver::mock::{encode_main_record, MOCK_CALIBRATION_FILE, MOCK_STREAM_FORMAT};
+        let config = scancraft_driver::ScanConfig {
+            light: scancraft_driver::LightSource::HybridHd,
+            tracking: scancraft_driver::TrackingMode::Feature,
+            turntable_mode: scancraft_driver::TurntableMode::TurntableContinuous,
+            ..Default::default()
+        };
+        let capture = crate::capture::CaptureLog::shared();
+        let mut cal = MockDevice::calibration();
+        cal.stereo = (**stereo_sample_frame(150).ir.unwrap().rig.as_ref().unwrap()).clone();
+        cal.depth_intrinsics = cal.stereo.intrinsics;
+        {
+            let mut log = capture.lock().unwrap();
+            log.record.raw_main = Some("raw.bin".into());
+            log.record.calibration = vec![MOCK_CALIBRATION_FILE.into()];
+            log.calibration = vec![(MOCK_CALIBRATION_FILE.into(), serde_json::to_vec(&cal).unwrap())];
+            log.record.scan_config = serde_json::to_value(&config).unwrap();
+            log.record.settings = serde_json::json!({"min_mm":200., "max_mm":600.});
+            log.record.captures.push(scancraft_io::capture::CaptureSegment {
+                stream: serde_json::json!({"format":MOCK_STREAM_FORMAT}),
+                ..Default::default()
+            });
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (send, frames) = mpsc::channel(2);
+        let (ui, mut updates) = mpsc::channel(8);
+        let worker = WorkerConfig { min_mm: 200., max_mm: 600., ..worker_config() };
+        let tracker = Arc::new(std::sync::Mutex::new(Tracker::with_config(crate::project::tracker_config(&config, None, true))));
+        let task = rt.spawn(scan_worker(frames, ui, worker, config, tracker.clone(), Arc::new(AtomicBool::new(false)),
+            Arc::new(LiveAiState::with_backend(Arc::new(BrokenBackend))), Some((capture.clone(), 0)), MarkerPlan::default()));
+        let mut raw = Vec::new();
+        // The range map sees a near obstruction, Hybrid sees a 240 mm plane.
+        for (i, near) in [true, true, false, true, false].into_iter().enumerate() {
+            let mut frame = stereo_sample_frame(150);
+            frame.frame_index = i as u64 + 1;
+            frame.timestamp_ms = frame.frame_index * 66;
+            frame.depth = Some(DepthMap::new(640, 160, 1., vec![if near { 160 } else { 240 }; 640 * 160]));
+            raw.extend(encode_main_record(&frame));
+            send.blocking_send(frame).unwrap();
+            let update = updates.blocking_recv().unwrap();
+            assert_eq!(update.near_hold, near, "frame {i}, {:?}", update.turntable_state);
+            // Fusion merges in the background, so a frame's points can arrive with the next
+            // update (on a loaded or slower machine the unheld frame 2's points came with held
+            // frame 3). Wait for this frame's merge and count its points for it.
+            let late = {
+                let mut t = tracker.lock().unwrap();
+                t.flush();
+                t.take_new_points()
+            };
+            if near {
+                assert!(update.new_points.is_empty() && late.is_empty(), "frame {i} is held but fused {} + {} points", update.new_points.len(), late.len());
+            }
+        }
+        drop(send);
+        rt.block_on(task).unwrap();
+        let folder = std::env::temp_dir().join(format!("scancraft-near-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(folder.join("pass-1")).unwrap();
+        std::fs::write(folder.join("pass-1/raw.bin"), raw).unwrap();
+        {
+            let mut log = capture.lock().unwrap();
+            assert_eq!(log.rows.iter().filter(|r| r.state == "near_held").count(), 3);
+            assert!(log.rows[2].keyframe.is_some());
+            assert!(log.rows[3].inliers > 0);
+            crate::capture::write(&folder, 1, &mut log).unwrap();
+        }
+        let replay = crate::replay::replay_pass(&folder, 1, crate::replay::ReplayFrames::Logged).unwrap();
+        assert_eq!(replay.rows.len(), 5);
+        assert!(replay.rows.iter().filter(|r| r.state == "near_held").all(|r| r.new_points == 0 && r.keyframe.is_none()));
+        let comparison = replay.comparison.unwrap();
+        assert_eq!(comparison.state_differs, 0);
+        assert!(comparison.max_translation_mm < 0.01);
+        assert_eq!(replay.tracker.fused_points().len(), tracker.lock().unwrap().fused_points().len());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn hybrid_depth_view_uses_stereo_even_without_device_depth() {
+        let config = scancraft_driver::ScanConfig { light: scancraft_driver::LightSource::HybridHd, ..Default::default() };
+        let mut h = Harness::with_config(FakeBackend::new(OBJECT), false, config);
+        let frame = stereo_sample_frame(150);
+        let update = h.feed_with(|f| *f = frame);
+        assert!(update.depth_image.is_some());
+    }
+
+    #[test]
+    fn stereo_distance_preview_measures_outside_the_capture_window() {
         let mut stereo = scancraft_stereo::StereoDepth::new(scancraft_stereo::StereoDepthConfig::new(130.0, 1000.0));
         for (z, disparity) in [(240.0, 150usize), (600.0, 0)] {
-            let mut right = left.clone();
-            for (out, input) in right.data.chunks_mut(width as usize).zip(left.data.chunks(width as usize)) {
-                let overlap = input.len() - disparity;
-                out[..overlap].copy_from_slice(&input[disparity..]);
-                out[overlap..].fill(0);
-            }
-            let mut frame = SensorFrame::new(0, 0);
-            frame.ir = Some(IrImages { left: left.clone(), right: Some(right), rectified: true, rig: Some(rig.clone()) });
+            let frame = stereo_sample_frame(disparity);
             let samples = range_stereo_depth(&frame, &mut stereo).unwrap().distance_samples_mm();
             assert!(samples.len() > 200, "{z}: {} valid samples", samples.len());
             assert!(samples.iter().filter(|&&sample| (sample - z).abs() < 15.0).count() * 10 > samples.len() * 9,

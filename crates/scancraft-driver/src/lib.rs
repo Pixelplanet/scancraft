@@ -1,4 +1,6 @@
 pub mod conformance;
+mod frames;
+pub use frames::{latest_frames, ScanFrames};
 pub mod events;
 pub mod mock;
 pub mod mode_info;

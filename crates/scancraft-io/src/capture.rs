@@ -24,7 +24,7 @@ use crate::project::pass_dir;
 use crate::{fsutil, IoError};
 
 pub const CAPTURE_FORMAT: u32 = 1;
-const TRACKING_HEADER: &str = "segment,frame,device_ms,host_ms,state,relocalized,inliers,rmse_mm,conflict,keyframe,new_points,total_points,qx,qy,qz,qw,tx,ty,tz,imu_qx,imu_qy,imu_qz,imu_qw,proc_ms,color_ms";
+const TRACKING_HEADER: &str = "segment,frame,device_ms,host_ms,state,relocalized,inliers,rmse_mm,conflict,keyframe,new_points,total_points,qx,qy,qz,qw,tx,ty,tz,imu_qx,imu_qy,imu_qz,imu_qw,proc_ms,color_ms,color_estimate_ms,range_stereo_ms";
 const TRACKING_MAGIC: &str = "# scancraft tracking log v1";
 
 /// A pass's capture record, relative to the project folder.
@@ -164,11 +164,14 @@ pub struct AppBuild {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FrameCounts {
+    /// Complete packets vetoed for insufficient projector signal.
+    pub weak_signal: u64,
     /// Frames the scanner delivered to the app.
     pub received: u64,
     /// Frames skipped because a newer one was waiting (the app always works on the newest).
     pub skipped_for_newer: u64,
-    /// Frames the driver could not hand to the app because its queue was full (lost).
+    /// Frames a newer one replaced in the driver's hand-over slot before the scan worker took
+    /// them (older records: frames lost to a full queue).
     pub device_unsent: u64,
     /// Decoded frames replaced in the driver's newest-frame slot before they were taken (lost).
     pub latest_replaced: u64,
@@ -301,6 +304,10 @@ pub struct CaptureSegment {
     /// or null for none)`, so a replay pairs them as the live run did ([`ColorPairing`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub track_only_color: Vec<(u64, Option<u64>)>,
+    /// Device times tracked without fusion because of the Hybrid near limit.
+    /// Missing on older captures, which replay without a retroactive hold.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub near_held_ms: Vec<u64>,
     /// Live AI masking that the scan's own frames turned off for the rest of the session (no
     /// colour or depth image arrived from its start): the device frame index from which every
     /// frame was processed unmasked. Held frames before it have gate records; later ones none.
@@ -372,6 +379,7 @@ impl CaptureRecord {
             let f = &c.frames;
             t.received += f.received;
             t.skipped_for_newer += f.skipped_for_newer;
+            t.weak_signal += f.weak_signal;
             t.device_unsent += f.device_unsent;
             t.latest_replaced += f.latest_replaced;
             t.packet_replaced += f.packet_replaced;
@@ -457,7 +465,7 @@ pub struct TrackRow {
     pub host_ms: u64,
     /// "tracking", "slow", "lost", "idle", "locating" (lost while the session still looks for
     /// its place in the model, [`CaptureSegment::locating`]) or "no_geometry" (nothing usable: no
-    /// pose).
+    /// pose), or "near_held" (pose followed without fusion).
     pub state: String,
     pub relocalized: bool,
     pub inliers: u64,
@@ -473,6 +481,10 @@ pub struct TrackRow {
     pub imu: Option<[f32; 4]>,
     /// Time the pipeline took for the frame, ms.
     pub proc_ms: f32,
+    /// Wall time of colour pose estimation, when run.
+    pub color_estimate_ms: Option<f32>,
+    /// Live range preview stereo, outside proc_ms.
+    pub range_stereo_ms: Option<f32>,
     /// The colour frame the frame was paired with.
     pub color: ColorPairing,
 }
@@ -487,7 +499,7 @@ impl TrackRow {
         let opt = |v: Option<f32>| v.map_or(String::new(), |v| format!("{v:.7}"));
         let imu = self.imu.map_or([None; 4], |q| q.map(Some));
         format!(
-            "{},{},{},{},{},{},{},{:.4},{:.4},{},{},{},{:.7},{:.7},{:.7},{:.7},{:.4},{:.4},{:.4},{},{},{},{},{:.1},{}",
+            "{},{},{},{},{},{},{},{:.4},{:.4},{},{},{},{:.7},{:.7},{:.7},{:.7},{:.4},{:.4},{:.4},{},{},{},{},{:.1},{},{},{}",
             self.segment,
             self.frame,
             self.device_ms,
@@ -512,7 +524,9 @@ impl TrackRow {
             opt(imu[2]),
             opt(imu[3]),
             self.proc_ms,
-            self.color.csv()
+            self.color.csv(),
+            opt(self.color_estimate_ms),
+            opt(self.range_stereo_ms)
         )
     }
 
@@ -544,6 +558,8 @@ impl TrackRow {
             translation: [num(16)?, num(17)?, num(18)?],
             imu,
             proc_ms: num(23).unwrap_or(0.0),
+            color_estimate_ms: f.get(25).and_then(|v| v.parse().ok()),
+            range_stereo_ms: f.get(26).and_then(|v| v.parse().ok()),
             color: ColorPairing::parse(f.get(24).copied()),
         })
     }
@@ -665,6 +681,8 @@ mod tests {
                 imu: Some([0.0, 0.0, 0.7071068, 0.7071068]),
                 relocalized: true,
                 proc_ms: 41.5,
+                color_estimate_ms: Some(5.25),
+                range_stereo_ms: Some(12.5),
                 color: ColorPairing::Frame(131),
             },
             TrackRow { segment: 1, frame: 3, device_ms: 198, state: "lost".into(), rmse_mm: f32::INFINITY, rotation: [0.0, 0.0, 0.0, 1.0], color: ColorPairing::None, ..Default::default() },
@@ -691,9 +709,9 @@ mod tests {
         let log = dir.join("tracking.csv");
         write_tracking_log(&log, &[row.clone(), TrackRow { color: ColorPairing::None, ..row.clone() }, TrackRow { color: ColorPairing::Unlogged, ..row.clone() }]).unwrap();
         let text = std::fs::read_to_string(&log).unwrap();
-        assert!(text.contains(",proc_ms,color_ms\n"), "{text}");
+        assert!(text.contains(",proc_ms,color_ms,color_estimate_ms,range_stereo_ms\n"), "{text}");
         // The same file as an older version wrote it: no 25th column.
-        let old: String = text.lines().map(|l| if l.starts_with('#') || l.starts_with("segment,") { l.to_string() } else { l.rsplit_once(',').unwrap().0.to_string() }).collect::<Vec<_>>().join("\n");
+        let old: String = text.lines().map(|l| if l.starts_with('#') || l.starts_with("segment,") { l.to_string() } else { l.split(',').take(24).collect::<Vec<_>>().join(",") }).collect::<Vec<_>>().join("\n");
         std::fs::write(&log, old).unwrap();
         let back = read_tracking_log(&log).unwrap();
         assert_eq!(back.len(), 3, "an older log still reads");

@@ -135,6 +135,9 @@ enum SceneMaterial {
     Table,
     /// The static table's top with marker stickers on it ([`MockMotion::table_markers`]).
     MarkedTable,
+    /// Static clutter in the world frame ([`MockMotion::static_clutter`]): a box and a rim arc
+    /// that never turn with the turntable.
+    Clutter,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -255,7 +258,7 @@ impl CameraRig {
 
 /// What the simulated scene looks like at one instant: how far the turntable (and everything on
 /// it) has turned, and whether the static table around it is there.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 struct SceneState {
     /// Turntable angle about the world z axis, radians.
     angle: f32,
@@ -268,6 +271,40 @@ struct SceneState {
     /// texture that turns with it: geometry cannot see its turn about the axis, colour can
     /// ([`MockMotion::smooth_textured_vase`]).
     smooth_textured_vase: bool,
+    /// The vase's centre offset in the turntable frame ([`MockMotion::vase_offset_mm`]).
+    vase_offset_mm: [f32; 2],
+    /// Only the object carries a spin cue: no markers on the platter, no canister/block AO
+    /// blotches ([`MockMotion::spin_cue_only_on_object`]).
+    spin_cue_only_on_object: bool,
+    /// The smooth vase's texture cell size, mm ([`MockMotion::texture_cell_mm`]).
+    texture_cell_mm: f32,
+    /// The smooth vase's dark-dot contrast ([`MockMotion::texture_contrast`]).
+    texture_contrast: f32,
+    /// Static clutter in the world frame ([`MockMotion::static_clutter`]).
+    static_clutter: bool,
+    /// The camera's yaw about the platter axis (where the clutter faces).
+    view_yaw: f32,
+    /// Deterministic depth noise amplitude, mm ([`MockMotion::depth_noise_mm`]).
+    depth_noise_mm: f32,
+}
+
+impl Default for SceneState {
+    fn default() -> Self {
+        Self {
+            angle: 0.0,
+            static_table: false,
+            table_markers: 0,
+            platter_height_mm: 0.0,
+            smooth_textured_vase: false,
+            vase_offset_mm: [0.0, 0.0],
+            spin_cue_only_on_object: false,
+            texture_cell_mm: 7.0,
+            texture_contrast: 1.0,
+            static_clutter: false,
+            view_yaw: 0.0,
+            depth_noise_mm: 0.0,
+        }
+    }
 }
 
 impl SceneState {
@@ -368,7 +405,8 @@ fn table_marker_at(p: Vec3, n: usize) -> i8 {
 /// The sticker (1 dot, -1 ring, 0 none) at a hit, on the turntable or on a marked table.
 fn sticker_at(h: &RayHit, scene: &SceneState) -> i8 {
     match h.material {
-        SceneMaterial::Turntable => marker_at(h.pos),
+        // With the spin cue only on the object, the platter carries no stickers.
+        SceneMaterial::Turntable if !scene.spin_cue_only_on_object => marker_at(h.pos),
         SceneMaterial::MarkedTable => table_marker_at(h.pos, scene.table_markers),
         _ => 0,
     }
@@ -622,14 +660,144 @@ fn intersect_block(orig: Vec3, dir: Vec3) -> Option<RayHit> {
     })
 }
 
+/// An oriented box: `centre`, half extents `half` along the horizontal axes `u`, `v` and z.
+fn intersect_obb(orig: Vec3, dir: Vec3, centre: Vec3, half: Vec3, u: Vec3, v: Vec3, material: SceneMaterial) -> Option<RayHit> {
+    let rel = orig - centre;
+    let lo = Vec3::new(rel.dot(u), rel.dot(v), rel.z);
+    let ld = Vec3::new(dir.dot(u), dir.dot(v), dir.z);
+    let mut t_min = 1e-3f32;
+    let mut t_max = f32::INFINITY;
+    let mut hit_normal = Vec3::ZERO;
+    for (o, d, h, axis) in [(lo.x, ld.x, half.x, u), (lo.y, ld.y, half.y, v), (lo.z, ld.z, half.z, Vec3::Z)] {
+        if d.abs() < 1e-7 {
+            if o.abs() > h {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let mut t1 = (-h - o) * inv;
+            let mut t2 = (h - o) * inv;
+            let mut n = -axis;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+                n = axis;
+            }
+            if t1 > t_min {
+                t_min = t1;
+                hit_normal = n;
+            }
+            t_max = t_max.min(t2);
+            if t_min > t_max {
+                return None;
+            }
+        }
+    }
+    if hit_normal == Vec3::ZERO {
+        return None;
+    }
+    Some(RayHit { t: t_min, pos: orig + dir * t_min, normal: hit_normal, material })
+}
+
+/// A static annular sector (a curved wall segment) in the world frame: radius `r_in..r_out`,
+/// height `z_min..z_max`, centred on the atan2(y, x) angle `centre_ang` and covering
+/// `+/- half_ang` around it. The camera is always outside `r_out`, so the entry face is among
+/// the outer cylinder, the two z caps, the two end planes and (from inside the hole) the
+/// inner cylinder; each candidate is checked against the other bounds and the nearest wins.
+fn intersect_arc(orig: Vec3, dir: Vec3, r_in: f32, r_out: f32, z_min: f32, z_max: f32, centre_ang: f32, half_ang: f32, material: SceneMaterial) -> Option<RayHit> {
+    let in_z = |p: Vec3| p.z >= z_min && p.z <= z_max;
+    let in_r = |p: Vec3| {
+        let r = p.x.hypot(p.y);
+        r >= r_in && r <= r_out
+    };
+    let in_ang = |p: Vec3| {
+        let mut d = p.y.atan2(p.x) - centre_ang;
+        while d > std::f32::consts::PI {
+            d -= std::f32::consts::TAU;
+        }
+        while d < -std::f32::consts::PI {
+            d += std::f32::consts::TAU;
+        }
+        d.abs() <= half_ang
+    };
+    let mut best: Option<RayHit> = None;
+    let mut consider = |t: f32, normal: Vec3, ok: bool| {
+        if t > 1e-3 && ok && best.is_none_or(|b| t < b.t) {
+            best = Some(RayHit { t, pos: orig + dir * t, normal, material });
+        }
+    };
+    // Outer and inner cylinders.
+    let a = dir.x * dir.x + dir.y * dir.y;
+    if a > 1e-8 {
+        let b = 2.0 * (orig.x * dir.x + orig.y * dir.y);
+        for (r, entering) in [(r_out, true), (r_in, false)] {
+            let c = orig.x * orig.x + orig.y * orig.y - r * r;
+            let disc = b * b - 4.0 * a * c;
+            if disc < 0.0 {
+                continue;
+            }
+            let sqrt_d = disc.sqrt();
+            // Entering the outer cylinder at the near root; entering the solid through the
+            // inner wall (only reachable from inside the hole) at the far root.
+            let t = if entering { (-b - sqrt_d) / (2.0 * a) } else { (-b + sqrt_d) / (2.0 * a) };
+            let pos = orig + dir * t;
+            let radial = Vec3::new(pos.x, pos.y, 0.0) / r;
+            let normal = if entering { radial } else { -radial };
+            consider(t, normal, in_z(pos) && in_ang(pos));
+        }
+    }
+    // Top and bottom caps.
+    if dir.z.abs() > 1e-6 {
+        for (z, nz) in [(z_max, 1.0f32), (z_min, -1.0f32)] {
+            let t = (z - orig.z) / dir.z;
+            let pos = orig + dir * t;
+            consider(t, Vec3::new(0.0, 0.0, nz), in_r(pos) && in_ang(pos));
+        }
+    }
+    // The two end planes (through the z axis).
+    for (end_ang, sign) in [(centre_ang + half_ang, 1.0f32), (centre_ang - half_ang, -1.0f32)] {
+        let n = Vec3::new(-end_ang.sin(), end_ang.cos(), 0.0) * sign;
+        let denom = n.dot(dir);
+        if denom.abs() < 1e-7 {
+            continue;
+        }
+        let t = -n.dot(orig) / denom;
+        let pos = orig + dir * t;
+        consider(t, n, in_r(pos) && in_z(pos) && in_ang(pos));
+    }
+    best
+}
+
 /// Nearest hit of a world ray. The turntable and the objects on it are traced in the turntable's
 /// frame (turned by `scene.angle`); the static table in the world.
+/// Deterministic Gaussian depth noise (Box-Muller from a hash of pixel and frame index),
+/// scaled by `scene.depth_noise_mm`. Exactly 0.0 when the amplitude is 0, so the default
+/// depth stays bit-identical.
+fn depth_noise(scene: &SceneState, x: u32, y: u32, frame_index: u64) -> f32 {
+    if scene.depth_noise_mm == 0.0 {
+        return 0.0;
+    }
+    let mut h = (x as u64).wrapping_mul(0x9E37_79B9)
+        ^ (y as u64).wrapping_mul(0x85EB_CA6B)
+        ^ frame_index.wrapping_mul(0xC2B2_AE35);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0x5BD1_E995);
+    h ^= h >> 15;
+    let u1 = ((h % 1_000_000) as f32 + 0.5) / 1_000_000.0;
+    let u2 = (((h / 1_000_000) % 1_000_000) as f32 + 0.5) / 1_000_000.0;
+    let gauss = (-2.0f32 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos();
+    gauss * scene.depth_noise_mm
+}
+
 fn trace_scene_at(orig: Vec3, dir: Vec3, scene: &SceneState) -> Option<RayHit> {
     let (o, d) = (scene.to_turntable(orig), scene.to_turntable(dir));
     let mut best: Option<RayHit> = None;
+    let vase_offset = Vec3::new(scene.vase_offset_mm[0], scene.vase_offset_mm[1], 0.0);
     let candidates = [
         intersect_cylinder_finite(o, d, 0.0, 0.0, 105.0, -8.0, 0.0, SceneMaterial::Turntable),
-        intersect_vase(o, d, scene.smooth_textured_vase),
+        // The vase stands at its offset: trace it in a frame shifted by the offset and put
+        // the hit position back into the turntable frame (texture and AO look up the offset
+        // axis themselves).
+        intersect_vase(o - vase_offset, d, scene.smooth_textured_vase).map(|h| RayHit { pos: h.pos + vase_offset, ..h }),
         // The smooth scene has the vase alone: the canister and block would give geometry
         // their absolute angle as they turn.
         if scene.smooth_textured_vase { None } else { intersect_cylinder_finite(o, d, 66.0, 14.0, 21.0, 0.0, 76.0, SceneMaterial::Canister) },
@@ -656,6 +824,32 @@ fn trace_scene_at(orig: Vec3, dir: Vec3, scene: &SceneState) -> Option<RayHit> {
         let pos = orig + dir * t;
         if t > 1e-3 && pos.x.abs() < 400.0 && (-scene.platter_height_mm..400.0).contains(&pos.z) && best.is_none_or(|b| t < b.t) {
             best = Some(RayHit { t, pos, normal: -Vec3::Y, material: SceneMaterial::Table });
+        }
+    }
+    // Static clutter in the world frame, never turned with the turntable
+    // ([`MockMotion::static_clutter`]): a box and a rim arc on the camera's base azimuth (the
+    // rig's yaw without `sway`; `SceneState::view_yaw` carries that base, not the per-frame
+    // swayed yaw, so the clutter stays world-fixed — review finding F8) — the near side, the
+    // static near-layer structure a live NoSupport pass sees in front of the object.
+    if scene.static_clutter {
+        // The camera's azimuth: at rig yaw 0 the camera sits at -Y, so the direction from the
+        // platter axis to the camera is (sin yaw, -cos yaw).
+        let look = Vec3::new(scene.view_yaw.sin(), -scene.view_yaw.cos(), 0.0);
+        let side = Vec3::new(look.y, -look.x, 0.0);
+        // (i) A box 150 (tangential) x 40 (radial) x 30 mm at 130 mm radius, z -8..+22 mm
+        // relative to the platter top (world z 0).
+        let centre = look * 130.0 + Vec3::new(0.0, 0.0, 7.0);
+        if let Some(h) = intersect_obb(orig, dir, centre, Vec3::new(20.0, 75.0, 15.0), look, side, SceneMaterial::Clutter) {
+            if best.is_none_or(|b| h.t < b.t) {
+                best = Some(h);
+            }
+        }
+        // (ii) A static rim arc: annulus r 105-113 mm, z -10..+2, the 140 deg facing the camera.
+        let centre_ang = look.y.atan2(look.x);
+        if let Some(h) = intersect_arc(orig, dir, 105.0, 113.0, -10.0, 2.0, centre_ang, 70.0f32.to_radians(), SceneMaterial::Clutter) {
+            if best.is_none_or(|b| h.t < b.t) {
+                best = Some(h);
+            }
         }
     }
     best
@@ -686,11 +880,19 @@ fn shade_rgb(hit: Option<RayHit>, y: u32, height: u32, scene: &SceneState) -> [u
         SceneMaterial::Turntable => {
             let r = (h.pos.x * h.pos.x + h.pos.y * h.pos.y).sqrt();
             let ring = if (r % 24.0) < 1.2 { 0.86 } else { 1.0 };
-            // Soft ambient occlusion halo around objects resting on the turntable.
-            let d_vase = (r - 38.0).clamp(0.0, 14.0) / 14.0;
-            let d_can = ((Vec3::new(h.pos.x - 66.0, h.pos.y - 14.0, 0.0).length()) - 21.0).clamp(0.0, 10.0) / 10.0;
-            let d_blk = ((Vec3::new(h.pos.x + 62.0, h.pos.y + 14.0, 0.0).length()) - 18.0).clamp(0.0, 10.0) / 10.0;
-            let ao = 0.55 + 0.45 * d_vase.min(d_can).min(d_blk);
+            // Soft ambient occlusion halo around objects resting on the turntable. The vase's
+            // halo follows its offset axis (`x - 0.0 == x` bitwise, so a zero offset is
+            // identical to the original centred vase).
+            let (dx, dy) = (h.pos.x - scene.vase_offset_mm[0], h.pos.y - scene.vase_offset_mm[1]);
+            let d_vase = ((dx * dx + dy * dy).sqrt() - 38.0).clamp(0.0, 14.0) / 14.0;
+            let ao = if scene.spin_cue_only_on_object {
+                // No canister/block blotches: they would be a spin cue on the platter.
+                0.55 + 0.45 * d_vase
+            } else {
+                let d_can = ((Vec3::new(h.pos.x - 66.0, h.pos.y - 14.0, 0.0).length()) - 21.0).clamp(0.0, 10.0) / 10.0;
+                let d_blk = ((Vec3::new(h.pos.x + 62.0, h.pos.y + 14.0, 0.0).length()) - 18.0).clamp(0.0, 10.0) / 10.0;
+                0.55 + 0.45 * d_vase.min(d_can).min(d_blk)
+            };
             light *= ao * ring;
             if h.pos.z < -0.5 {
                 Vec3::new(110.0, 115.0, 124.0)
@@ -702,23 +904,27 @@ fn shade_rgb(hit: Option<RayHit>, y: u32, height: u32, scene: &SceneState) -> [u
             let glaze = (h.pos.z * 0.14).sin() * 0.5 + 0.5;
             let mut base = Vec3::new(196.0 + 28.0 * glaze, 92.0 + 24.0 * (1.0 - glaze), 60.0 + 16.0 * glaze);
             if scene.smooth_textured_vase {
-                // Material texture in the turntable frame (`h.pos`): dark speckle dots on a
-                // 7 mm (arc × height) grid, centres jittered per cell by hash. The dots turn
-                // with the part — they are what colour features can track the turn by when
-                // the surface itself is rotationally symmetric.
-                let angle = h.pos.y.atan2(h.pos.x);
+                // Material texture about the vase's own (offset) axis: dark speckle dots on a
+                // `texture_cell_mm` (arc × height) grid, centres jittered per cell by hash,
+                // dot factor scaled by `texture_contrast`. The dots turn with the part — they
+                // are what colour features can track the turn by when the surface itself is
+                // rotationally symmetric.
+                let angle = (h.pos.y - scene.vase_offset_mm[1]).atan2(h.pos.x - scene.vase_offset_mm[0]);
+                let cell = scene.texture_cell_mm;
                 let u = angle * 38.0;
-                let cell_u = (u / 7.0).floor() as i64;
-                let cell_z = (h.pos.z / 7.0).floor() as i64;
+                let cell_u = (u / cell).floor() as i64;
+                let cell_z = (h.pos.z / cell).floor() as i64;
                 let mut hash = (cell_u as u64).wrapping_mul(0x9E37_79B9) ^ (cell_z as u64).wrapping_mul(0x85EB_CA6B);
                 hash ^= hash >> 13;
                 hash = hash.wrapping_mul(0xC2B2_AE35);
                 hash ^= hash >> 16;
                 if hash % 4 != 0 {
-                    let cu = cell_u as f32 * 7.0 + ((hash % 1000) as f32 / 1000.0) * 7.0;
-                    let cz = cell_z as f32 * 7.0 + (((hash / 1000) % 1000) as f32 / 1000.0) * 7.0;
+                    let cu = cell_u as f32 * cell + ((hash % 1000) as f32 / 1000.0) * cell;
+                    let cz = cell_z as f32 * cell + (((hash / 1000) % 1000) as f32 / 1000.0) * cell;
                     if (u - cu).powi(2) + (h.pos.z - cz).powi(2) < 2.4f32.powi(2) {
-                        base *= 0.22;
+                        // 0.22 at contrast 1.0 (bit-identical to the original factor), scaled
+                        // toward 1.0 (invisible dots) as the contrast drops.
+                        base *= 0.22 + (1.0 - 0.22) * (1.0 - scene.texture_contrast);
                     }
                 }
             }
@@ -732,6 +938,19 @@ fn shade_rgb(hit: Option<RayHit>, y: u32, height: u32, scene: &SceneState) -> [u
             }
         }
         SceneMaterial::Block => Vec3::new(68.0, 174.0, 98.0),
+        SceneMaterial::Clutter => {
+            // Non-periodic grey texture: hash-based 6 mm cells of the world position, so
+            // colour features can lock onto the static structure.
+            let cell = 6.0f32;
+            let cx = (h.pos.x / cell).floor() as i64;
+            let cy = (h.pos.y / cell).floor() as i64;
+            let cz = (h.pos.z / cell).floor() as i64;
+            let mut hash = (cx as u64).wrapping_mul(0x9E37_79B9) ^ (cy as u64).wrapping_mul(0x85EB_CA6B) ^ (cz as u64).wrapping_mul(0xC2B2_AE35);
+            hash ^= hash >> 13;
+            hash = hash.wrapping_mul(0x5BD1_E995);
+            hash ^= hash >> 15;
+            Vec3::splat(96.0 + (hash % 128) as f32)
+        }
         SceneMaterial::Table | SceneMaterial::MarkedTable => {
             let grain = ((h.pos.x * 0.07).sin() * (h.pos.y * 0.05).cos()) * 0.06 + 1.0;
             Vec3::new(120.0, 96.0, 74.0) * grain
@@ -768,6 +987,7 @@ fn shade_ir(hit: Option<RayHit>, scene: &SceneState) -> u8 {
         SceneMaterial::Vase => 195.0,
         SceneMaterial::Canister => 165.0,
         SceneMaterial::Block => 175.0,
+        SceneMaterial::Clutter => 130.0,
         SceneMaterial::Table | SceneMaterial::MarkedTable => 120.0,
     };
     (albedo * (0.30 + 0.70 * key)).clamp(24.0, 255.0) as u8
@@ -778,7 +998,7 @@ fn shade_ir(hit: Option<RayHit>, scene: &SceneState) -> u8 {
 fn ir_pixel(rig: &CameraRig, origin: Vec3, x: u32, y: u32, cx_offset: f32, scene: &SceneState, hit: Option<RayHit>) -> u8 {
     let near = |list: &[[f32; 2]], p: Vec3| list.iter().any(|m| (p.x - m[0]).powi(2) + (p.y - m[1]).powi(2) < (MARKER_RING_MM + 2.0).powi(2));
     let near_marker = hit.is_some_and(|h| match h.material {
-        SceneMaterial::Turntable => h.pos.z > -0.5 && near(&MOCK_MARKERS, h.pos),
+        SceneMaterial::Turntable if !scene.spin_cue_only_on_object => h.pos.z > -0.5 && near(&MOCK_MARKERS, h.pos),
         SceneMaterial::MarkedTable => near(&MOCK_TABLE_MARKERS[..scene.table_markers.min(MOCK_TABLE_MARKERS.len())], h.pos),
         _ => false,
     });
@@ -815,7 +1035,8 @@ impl MockObject {
             SceneMaterial::Vase => Self::Vase,
             SceneMaterial::Canister => Self::Canister,
             SceneMaterial::Block => Self::Block,
-            SceneMaterial::Table | SceneMaterial::MarkedTable => Self::Table,
+            // Static clutter counts as the static table for truth masks.
+            SceneMaterial::Table | SceneMaterial::MarkedTable | SceneMaterial::Clutter => Self::Table,
         }
     }
 
@@ -910,6 +1131,113 @@ pub struct MockMotion {
     /// other objects) carrying a material texture that turns with it, so only colour
     /// features can see its turn. Default false (the usual three-object scene).
     pub smooth_textured_vase: bool,
+    /// The vase's centre offset in the turntable frame, mm (default [0, 0]: centred on the
+    /// platter axis). The vase's texture and its AO halo on the platter follow the offset.
+    pub vase_offset_mm: [f32; 2],
+    /// Only the object carries a spin cue: no marker stickers on the platter and no
+    /// canister/block AO blotches on it (default false). With a smooth vase this makes the
+    /// object's own texture the only thing that turns visibly.
+    pub spin_cue_only_on_object: bool,
+    /// The smooth vase's texture cell size, mm (default 7.0, the original cell).
+    pub texture_cell_mm: f32,
+    /// The smooth vase's dark-dot contrast: 1.0 keeps the original dot factor 0.22, lower
+    /// values scale it toward 1.0 (invisible dots) (default 1.0).
+    pub texture_contrast: f32,
+    /// Static clutter in the world (table) frame that never turns with the turntable
+    /// (default false): a box at 130 mm radius on the camera azimuth and a static rim arc
+    /// at the platter's rim, both with a hash-based grey texture. Reproduces the static
+    /// near-layer structure of a NoSupport turntable pass.
+    pub static_clutter: bool,
+    /// How the turn rate varies over the pass (default [`TurnProfile::Constant`], which
+    /// with `turn_every` reproduces the original cumulative angle bit for bit).
+    pub turn_profile: TurnProfile,
+    /// Deterministic Gaussian depth noise amplitude, mm, hashed from (pixel, frame index)
+    /// (default 0.0: no noise, bit-identical depth).
+    pub depth_noise_mm: f32,
+    /// The camera's distance from its look-at target, mm (default `None`: the original
+    /// distances — 330 turntable, 280 handheld orbit). A closer camera frames the object
+    /// larger, as an operator framing a part does; the colour-geometry scenes use it because
+    /// at the default distance the object is a small part of the whole frame a NoSupport pass
+    /// registers, and the static platter and desk then outvote it in both colour and ICP.
+    pub camera_distance_mm: Option<f32>,
+}
+
+/// How the simulated turntable's turn rate varies from frame to frame
+/// ([`MockMotion::turn_profile`]). `rate(i)` is the rate of the step from frame `i + 1` to
+/// frame `i + 2` (0-based steps), in units of [`MockMotion::turntable_step_rad`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TurnProfile {
+    /// The plain step every frame; `turn_every > 1` keeps its meaning: the turntable stands
+    /// still and jumps `turn_every` steps every `turn_every` frames.
+    Constant,
+    /// `rate(i) = 1 + amp * sin(2 pi i / period_frames)`: an uneven hand on the platter.
+    Uneven { amp: f32, period_frames: f32 },
+    /// `run` frames at full rate, then `stop` frames still, repeating from frame 1.
+    StopGo { run: u64, stop: u64 },
+    /// Full rate until step `at`, then the reverse rate.
+    Reverse { at: u64 },
+    /// `before` up to step `at`, `after` (re-indexed from 0) from there: a profile that
+    /// changes mid-pass.
+    Switch { at: u64, before: &'static TurnProfile, after: &'static TurnProfile },
+}
+
+impl TurnProfile {
+    /// The rate of step `i` (0-based), in units of `turntable_step_rad`.
+    fn rate(&self, i: u64, turn_every: u64) -> f32 {
+        match self {
+            TurnProfile::Constant => {
+                let every = turn_every.max(1);
+                if every <= 1 {
+                    1.0
+                } else if (i + 1) % every == 0 {
+                    // The jump lands on the same frame as the original cumulative angle.
+                    every as f32
+                } else {
+                    0.0
+                }
+            }
+            TurnProfile::Uneven { amp, period_frames } => 1.0 + amp * (std::f32::consts::TAU * i as f32 / period_frames.max(1.0)).sin(),
+            TurnProfile::StopGo { run, stop } => {
+                let (run, stop) = (*run, *stop);
+                let cycle = run.saturating_add(stop).max(1);
+                if i % cycle < run {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            TurnProfile::Reverse { at } => {
+                if i >= *at {
+                    -1.0
+                } else {
+                    1.0
+                }
+            }
+            TurnProfile::Switch { at, before, after } => {
+                if i < *at {
+                    before.rate(i, turn_every)
+                } else {
+                    after.rate(i - at, turn_every)
+                }
+            }
+        }
+    }
+}
+
+/// The cumulative turntable angle after `step` frames (0-based steps): `turntable_step_rad`
+/// times the sum of the per-frame rates before it. With [`TurnProfile::Constant`] this is
+/// the original cumulative angle, bit for bit.
+pub fn turned_angle(m: &MockMotion, step: u64) -> f32 {
+    let mut sum = 0.0f32;
+    for i in 0..step {
+        sum += m.turn_profile.rate(i, m.turn_every);
+    }
+    sum * m.turntable_step_rad
+}
+
+/// The vase's centre in the turntable frame (its offset, [`MockMotion::vase_offset_mm`]).
+pub fn vase_center(m: &MockMotion) -> glam::Vec2 {
+    glam::Vec2::new(m.vase_offset_mm[0], m.vase_offset_mm[1])
 }
 
 /// A held scanner's motion in a turntable pass: smooth swings of the view direction about the
@@ -949,7 +1277,27 @@ impl MockSway {
 impl Default for MockMotion {
     fn default() -> Self {
         // A manual turntable turned by hand: ~18 degrees a second (a turn in 20 s) at 15 fps.
-        Self { orbit_step_rad: ORBIT_STEP_RAD, turntable_step_rad: 1.2f32.to_radians(), period_ms: 66, disturb_frames: None, late_color_every: None, hand_turn: None, table_markers: 0, platter_height_mm: 8., turn_every: 0, sway: None, smooth_textured_vase: false }
+        Self {
+            orbit_step_rad: ORBIT_STEP_RAD,
+            turntable_step_rad: 1.2f32.to_radians(),
+            period_ms: 66,
+            disturb_frames: None,
+            late_color_every: None,
+            hand_turn: None,
+            table_markers: 0,
+            platter_height_mm: 8.,
+            turn_every: 0,
+            sway: None,
+            smooth_textured_vase: false,
+            vase_offset_mm: [0.0, 0.0],
+            spin_cue_only_on_object: false,
+            texture_cell_mm: 7.0,
+            texture_contrast: 1.0,
+            static_clutter: false,
+            turn_profile: TurnProfile::Constant,
+            depth_noise_mm: 0.0,
+            camera_distance_mm: None,
+        }
     }
 }
 
@@ -1103,12 +1451,12 @@ impl MockDevice {
     }
 
     fn render_depth_ir(rig: &CameraRig) -> (DepthMap, RgbImage) {
-        let (depth, ir, _) = Self::render_depth_ir_at(rig, &SceneState::default(), false);
+        let (depth, ir, _) = Self::render_depth_ir_at(rig, &SceneState::default(), false, 0);
         (depth, ir)
     }
 
     /// Depth and left IR image of `scene` from `rig`, and with `stereo` the right IR image too.
-    fn render_depth_ir_at(rig: &CameraRig, scene: &SceneState, stereo: bool) -> (DepthMap, RgbImage, Option<RgbImage>) {
+    fn render_depth_ir_at(rig: &CameraRig, scene: &SceneState, stereo: bool, frame_index: u64) -> (DepthMap, RgbImage, Option<RgbImage>) {
         let (w, h) = (rig.width, rig.height);
         let len = (w * h) as usize;
         let mut depth_data = vec![0u16; len];
@@ -1121,7 +1469,8 @@ impl MockDevice {
                 let hit = trace_scene_at(orig, dir, scene);
                 let idx = (y * w + x) as usize;
                 if let Some(hit_info) = hit {
-                    depth_data[idx] = (hit_info.t / 0.1).round().clamp(1000.0, 60000.0) as u16;
+                    let t = hit_info.t + depth_noise(scene, x, y, frame_index);
+                    depth_data[idx] = (t / 0.1).round().clamp(1000.0, 60000.0) as u16;
                 }
                 ir_data[idx] = ir_pixel(rig, orig, x, y, 0.0, scene, hit);
             }
@@ -1203,21 +1552,49 @@ impl MockDevice {
     /// turntable from a fixed place, with the turntable turning and a static table around it.
     fn scan_view(config: &ScanConfig, motion: &MockMotion, frame_index: u64) -> (CameraRig, SceneState, bool) {
         let step = frame_index.saturating_sub(1) as f32;
+        let scene_of = |angle: f32, view_yaw: f32| SceneState {
+            angle,
+            static_table: true,
+            table_markers: motion.table_markers,
+            platter_height_mm: motion.platter_height_mm,
+            smooth_textured_vase: motion.smooth_textured_vase,
+            vase_offset_mm: motion.vase_offset_mm,
+            spin_cue_only_on_object: motion.spin_cue_only_on_object,
+            texture_cell_mm: motion.texture_cell_mm,
+            texture_contrast: motion.texture_contrast,
+            static_clutter: motion.static_clutter,
+            view_yaw,
+            depth_noise_mm: motion.depth_noise_mm,
+        };
         let (mut rig, scene, turntable) = if !config.turntable_mode.is_turntable() {
             match motion.hand_turn {
                 Some((from, to)) => {
                     // Every frame after the first is a step of the scanner or, in the window, of the hand.
-                    let turned = (2..=frame_index).filter(|f| (from..=to).contains(f)).count() as f32;
-                    let scene = SceneState { angle: turned * motion.turntable_step_rad, static_table: true, table_markers: motion.table_markers, platter_height_mm: motion.platter_height_mm, smooth_textured_vase: motion.smooth_textured_vase };
-                    (CameraRig::new(640, 512, (step - turned) * motion.orbit_step_rad), scene, false)
+                    let hand_steps = (2..=frame_index).filter(|f| (from..=to).contains(f)).count() as u64;
+                    // The hand turns by the profile; `turn_every` keeps its turntable meaning only.
+                    let angle = turned_angle(&MockMotion { turn_every: 0, ..*motion }, hand_steps);
+                    let turned = hand_steps as f32;
+                    let scene = scene_of(angle, 0.0);
+                    let dist = motion.camera_distance_mm.unwrap_or(280.0);
+                    (CameraRig::looking(640, 512, (step - turned) * motion.orbit_step_rad, ORBIT_ELEVATION_DEG, dist), scene, false)
                 }
-                None => (CameraRig::new(640, 512, step * motion.orbit_step_rad), SceneState::default(), false),
+                None => (
+                    CameraRig::looking(640, 512, step * motion.orbit_step_rad, ORBIT_ELEVATION_DEG, motion.camera_distance_mm.unwrap_or(280.0)),
+                    SceneState::default(),
+                    false,
+                ),
             }
         } else {
-            let every = motion.turn_every.max(1) as f32;
-            let turned = (step / every).floor() * every;
-            let scene = SceneState { angle: turned * motion.turntable_step_rad, static_table: true, table_markers: motion.table_markers, platter_height_mm: motion.platter_height_mm, smooth_textured_vase: motion.smooth_textured_vase };
-            let (yaw, elevation, distance) = motion.sway.map_or((0.0, TURNTABLE_ELEVATION_DEG, TURNTABLE_DISTANCE_MM), |s| s.view(step));
+            let angle = turned_angle(motion, frame_index.saturating_sub(1));
+            let (yaw, elevation, distance) = motion.sway.map_or(
+                (0.0, TURNTABLE_ELEVATION_DEG, motion.camera_distance_mm.unwrap_or(TURNTABLE_DISTANCE_MM)),
+                |s| s.view(step),
+            );
+            // The clutter azimuth is the rig's base yaw (0.0), not the per-frame swayed yaw:
+            // the clutter is world-static, so with `sway` it must not rotate with the camera
+            // (review finding F8). Without sway the two are the same, so existing scenes are
+            // bit-identical.
+            let scene = scene_of(angle, 0.0);
             (CameraRig::looking(640, 512, yaw, elevation, distance), scene, true)
         };
         if motion.disturb_frames.is_some_and(|(a, b)| (a..=b).contains(&frame_index)) {
@@ -1241,7 +1618,7 @@ impl MockDevice {
         let ts = frame_index * motion.period_ms;
         let stereo = matches!(config.tracking, crate::modes::TrackingMode::Marker | crate::modes::TrackingMode::GlobalMarker);
         let emit_color = config.color_texture || config.tracking == crate::modes::TrackingMode::Color;
-        let (depth, ir, right) = Self::render_depth_ir_at(&rig, &scene, stereo);
+        let (depth, ir, right) = Self::render_depth_ir_at(&rig, &scene, stereo, frame_index);
         let color = emit_color.then(|| Self::render_color_at(&rig, &scene, ts));
         // The IMU measures the scanner: it turns with an orbit and stands still on a turntable
         // (unless held: `MockMotion::sway`).
@@ -1555,7 +1932,7 @@ impl ScannerDevice for MockDevice {
         Ok(())
     }
 
-    async fn start_scan(&mut self, config: &ScanConfig) -> Result<mpsc::Receiver<SensorFrame>, DriverError> {
+    async fn start_scan(&mut self, config: &ScanConfig) -> Result<crate::ScanFrames, DriverError> {
         // Capabilities are a promise (conformance check "declared_modes"): a mode that is not
         // declared available must fail here instead of sending frames the app cannot interpret.
         let modes = &self.capabilities.modes;
@@ -1665,7 +2042,7 @@ impl ScannerDevice for MockDevice {
         });
 
         self.progress.report(crate::events::StartStage::Ready);
-        Ok(rx)
+        Ok(rx.into())
     }
 
     async fn pause_scan(&mut self) -> Result<(), DriverError> {
@@ -1764,7 +2141,7 @@ impl ScannerDevice for MockDevice {
                 "height": 512,
                 "turntable": config.turntable_mode.is_turntable(),
                 "stereo_ir": matches!(config.tracking, crate::modes::TrackingMode::Marker | crate::modes::TrackingMode::GlobalMarker),
-                "motion": { "orbit_step_rad": self.motion.orbit_step_rad, "turntable_step_rad": self.motion.turntable_step_rad, "period_ms": self.motion.period_ms, "table_markers": self.motion.table_markers, "turn_every": self.motion.turn_every, "sway": self.motion.sway.is_some() },
+                "motion": { "orbit_step_rad": self.motion.orbit_step_rad, "turntable_step_rad": self.motion.turntable_step_rad, "period_ms": self.motion.period_ms, "table_markers": self.motion.table_markers, "turn_every": self.motion.turn_every, "sway": self.motion.sway.is_some(), "vase_offset_mm": self.motion.vase_offset_mm, "spin_cue_only_on_object": self.motion.spin_cue_only_on_object, "texture_cell_mm": self.motion.texture_cell_mm, "texture_contrast": self.motion.texture_contrast, "static_clutter": self.motion.static_clutter, "turn_profile": format!("{:?}", self.motion.turn_profile), "depth_noise_mm": self.motion.depth_noise_mm, "camera_distance_mm": self.motion.camera_distance_mm },
                 "commands": [],
             }),
             calibration: vec![(MOCK_CALIBRATION_FILE.to_string(), calibration)],
@@ -2168,5 +2545,242 @@ mod recording_tests {
         // Frames later the vase moved with the turntable.
         let t31 = MockDevice::scan_object_image(&turn, &motion, 31);
         assert_ne!(t.mask_of(MockObject::Vase, 0), t31.mask_of(MockObject::Vase, 0));
+    }
+}
+
+#[cfg(test)]
+mod scene_hash_tests {
+    //! Fingerprints of the default scenes' rendered bytes, pinned before the colour-geometry
+    //! simulator options existed (2026-12-21, stage S0 of docs/reports/2026-12-21-colour-geometry-s1.md):
+    //! every later change must reproduce them bit for bit when the new options are at their
+    //! defaults. FNV-1a 64 over the depth, left-IR and colour bytes of each frame.
+    use super::*;
+    use crate::types::TurntableMode;
+
+    fn fnv1a(bytes: &[u8]) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    fn frame_hashes(config: &ScanConfig, motion: &MockMotion, frame_index: u64) -> (u64, u64, u64) {
+        let frame = MockDevice::scan_frame(config, motion, frame_index);
+        let depth = frame.depth.as_ref().map(|d| fnv1a(bytemuck_cast_u16(&d.data))).unwrap_or(0);
+        let ir = frame.ir.as_ref().map(|i| fnv1a(&i.left.data)).unwrap_or(0);
+        let color = frame.color.as_ref().map(|c| fnv1a(&c.image.data)).unwrap_or(0);
+        (depth, ir, color)
+    }
+
+    fn bytemuck_cast_u16(data: &[u16]) -> &[u8] {
+        // Little-endian bytes of the u16 samples, without a dependency.
+        unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2) }
+    }
+
+    /// (depth, IR, colour) FNV-1a of frames 1, 50, 200, measured at HEAD 64f6b11 before any
+    /// simulator change; the defaults of every later option must reproduce them.
+    /// Measured on Linux: Windows' `sin` / `cos` round some samples differently, so the values
+    /// hold there only (on Windows 64f6b11 and the later simulator agree with each other too).
+    const TURNTABLE_HASHES: [[u64; 3]; 3] = [
+        [0x38afe322e7e55539, 0x24384fc24559275c, 0x46a767b4316be5b7],
+        [0x8812333e928fa7bf, 0x40b0af6d251c5007, 0xc13c93e0981f1b12],
+        [0x19d425477d7a8859, 0x5ae337369f5cf8fa, 0x127f5104139c9b09],
+    ];
+    const HANDHELD_HASHES: [[u64; 3]; 3] = [
+        [0xa66e4ac14c77fc87, 0x42bc62f1449cb530, 0x597697bf8e38fa5d],
+        [0xb087965c6c1f0c4a, 0x93c9db97fb920639, 0x8f0ef94657e615c6],
+        [0x9834eb16b541e7f4, 0x5e8c6c7509f918de, 0x24d292898b2a8e47],
+    ];
+
+    #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "the pinned bytes were measured on Linux")]
+    fn default_scene_bytes_are_unchanged() {
+        let motion = MockMotion::default();
+        let turntable = ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, color_texture: true, ..ScanConfig::default() };
+        let handheld = ScanConfig { color_texture: true, ..ScanConfig::default() };
+        let mut turntable_got = [[0u64; 3]; 3];
+        let mut handheld_got = [[0u64; 3]; 3];
+        for (i, frame_index) in [1u64, 50, 200].into_iter().enumerate() {
+            let got = frame_hashes(&turntable, &motion, frame_index);
+            turntable_got[i] = [got.0, got.1, got.2];
+            println!("turntable frame {frame_index}: {:016x} {:016x} {:016x}", got.0, got.1, got.2);
+            let got = frame_hashes(&handheld, &motion, frame_index);
+            handheld_got[i] = [got.0, got.1, got.2];
+            println!("handheld frame {frame_index}: {:016x} {:016x} {:016x}", got.0, got.1, got.2);
+        }
+        for i in 0..3 {
+            assert_eq!(turntable_got[i], TURNTABLE_HASHES[i], "turntable frame {}", [1u64, 50, 200][i]);
+            assert_eq!(handheld_got[i], HANDHELD_HASHES[i], "handheld frame {}", [1u64, 50, 200][i]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod colour_geometry_scene_tests {
+    //! Tests for the simulator options the colour-geometry scenes use (`MockMotion`'s
+    //! `vase_offset_mm`, `static_clutter`, `turn_profile`, `spin_cue_only_on_object`).
+    use super::*;
+    use crate::modes::TrackingMode;
+    use crate::TurntableMode;
+
+    fn turntable_config() -> ScanConfig {
+        ScanConfig {
+            turntable_mode: TurntableMode::TurntableContinuous,
+            tracking: TrackingMode::Color,
+            color_texture: true,
+            ..ScanConfig::default()
+        }
+    }
+
+    /// Centroid (px) of the pixels that see `object` in an object image.
+    fn centroid(img: &ObjectImage, object: MockObject) -> Option<(f32, f32)> {
+        let (mut sx, mut sy, mut n) = (0.0f64, 0.0f64, 0u64);
+        for y in 0..img.height {
+            for x in 0..img.width {
+                if img.at(x, y) == Some(object) {
+                    sx += x as f64;
+                    sy += y as f64;
+                    n += 1;
+                }
+            }
+        }
+        (n > 0).then_some(((sx / n as f64) as f32, (sy / n as f64) as f32))
+    }
+
+    #[test]
+    fn vase_offset_swings_the_silhouette_as_the_turntable_turns() {
+        let config = turntable_config();
+        let motion = MockMotion {
+            smooth_textured_vase: true,
+            vase_offset_mm: [40.0, 0.0],
+            turntable_step_rad: 1.5f32.to_radians(),
+            ..MockMotion::default()
+        };
+        let a = centroid(&MockDevice::scan_object_image(&config, &motion, 1), MockObject::Vase).expect("vase visible at frame 1");
+        let b = centroid(&MockDevice::scan_object_image(&config, &motion, 60), MockObject::Vase).expect("vase visible at frame 60");
+        let moved = ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
+        println!("offset vase: silhouette centroid moved {moved:.1} px between frames 1 and 60");
+        assert!(moved > 10.0, "the offset vase must swing across the image as it turns (moved {moved:.1} px)");
+        // A centred rotationally symmetric vase stays put: the offset is what moves it.
+        let centred = MockMotion { smooth_textured_vase: true, turntable_step_rad: 1.5f32.to_radians(), ..MockMotion::default() };
+        let c0 = centroid(&MockDevice::scan_object_image(&config, &centred, 1), MockObject::Vase).unwrap();
+        let c1 = centroid(&MockDevice::scan_object_image(&config, &centred, 60), MockObject::Vase).unwrap();
+        let still = ((c0.0 - c1.0).powi(2) + (c0.1 - c1.1).powi(2)).sqrt();
+        println!("centred vase: silhouette centroid moved {still:.1} px");
+        assert!(still < 2.0, "a centred rotationally symmetric vase must not swing ({still:.1} px)");
+    }
+
+    #[test]
+    fn static_clutter_is_fixed_in_the_world_while_the_turntable_turns() {
+        let base = SceneState { static_table: true, static_clutter: true, view_yaw: 0.0, ..SceneState::default() };
+        let scene0 = SceneState { angle: 0.0, ..base };
+        let scene40 = SceneState { angle: 40.0f32.to_radians(), ..base };
+        let rig = CameraRig::looking(640, 512, 0.0, TURNTABLE_ELEVATION_DEG, TURNTABLE_DISTANCE_MM);
+        let orig = rig.sensor_pose.translation;
+        let mut clutter = 0usize;
+        for y in 0..rig.height {
+            for x in 0..rig.width {
+                let dir = rig.ray_dir(x, y);
+                let (h0, h40) = (trace_scene_at(orig, dir, &scene0), trace_scene_at(orig, dir, &scene40));
+                if let (Some(a), Some(b)) = (h0, h40) {
+                    if a.material == SceneMaterial::Clutter && b.material == SceneMaterial::Clutter {
+                        clutter += 1;
+                        assert_eq!(a.pos, b.pos, "clutter world point moved with the turntable angle at ({x},{y})");
+                        assert_eq!(a.t, b.t, "clutter depth changed with the turntable angle at ({x},{y})");
+                        assert_eq!(
+                            shade_rgb(Some(a), y, rig.height, &scene0),
+                            shade_rgb(Some(b), y, rig.height, &scene40),
+                            "clutter colour changed with the turntable angle at ({x},{y})"
+                        );
+                    }
+                }
+            }
+        }
+        println!("{clutter} pixels see the static clutter at both turntable angles");
+        assert!(clutter > 200, "the static clutter must be clearly visible ({clutter} px)");
+    }
+
+    #[test]
+    fn spin_cue_only_on_object_leaves_the_platter_bare() {
+        let base = SceneState { static_table: true, spin_cue_only_on_object: true, ..SceneState::default() };
+        let cued = SceneState { spin_cue_only_on_object: false, ..base };
+        let rig = CameraRig::looking(640, 512, 0.0, TURNTABLE_ELEVATION_DEG, TURNTABLE_DISTANCE_MM);
+        let orig = rig.sensor_pose.translation;
+        let (mut stickers_cued, mut stickers_bare, mut ao_diff) = (0usize, 0usize, 0usize);
+        for y in 0..rig.height {
+            for x in 0..rig.width {
+                let dir = rig.ray_dir(x, y);
+                let hit = trace_scene_at(orig, dir, &base);
+                if let Some(h) = hit {
+                    if h.material == SceneMaterial::Turntable {
+                        if sticker_at(&h, &base) != 0 {
+                            stickers_bare += 1;
+                        }
+                        if sticker_at(&h, &cued) != 0 {
+                            stickers_cued += 1;
+                        }
+                        if shade_rgb(Some(h), y, rig.height, &base) != shade_rgb(Some(h), y, rig.height, &cued) {
+                            ao_diff += 1;
+                        }
+                    }
+                }
+            }
+        }
+        println!("platter pixels: stickers with cue {stickers_cued}, without {stickers_bare}, colour changed by the cue {ao_diff}");
+        assert!(stickers_cued > 0, "the default platter carries marker stickers");
+        assert_eq!(stickers_bare, 0, "with the spin cue only on the object the platter carries no stickers");
+        assert!(ao_diff > 0, "dropping the canister/block blotches must change the platter's shading");
+    }
+
+    #[test]
+    fn turned_angle_integrates_the_turn_profile() {
+        let step = 0.5f32.to_radians();
+        let m = |profile: TurnProfile| MockMotion { turntable_step_rad: step, turn_profile: profile, ..MockMotion::default() };
+        // Constant: step x rate; `turn_every` keeps its meaning (a jump of `every` steps every
+        // `every` frames, landing on the same cumulative angle as before).
+        let c = m(TurnProfile::Constant);
+        assert_eq!(turned_angle(&c, 0), 0.0);
+        assert_eq!(turned_angle(&c, 7), 7.0 * step);
+        let c5 = MockMotion { turn_every: 5, ..c };
+        assert_eq!(turned_angle(&c5, 10), 10.0 * step);
+        assert_eq!(turned_angle(&c5, 7), 5.0 * step);
+        // StopGo: flat during the stops.
+        let sg = m(TurnProfile::StopGo { run: 3, stop: 2 });
+        assert_eq!(turned_angle(&sg, 3), 3.0 * step);
+        assert_eq!(turned_angle(&sg, 5), 3.0 * step);
+        assert_eq!(turned_angle(&sg, 6), 4.0 * step);
+        // Uneven integrates the sine rate.
+        let un = m(TurnProfile::Uneven { amp: 0.6, period_frames: 60.0 });
+        let expected: f32 = (0..10).map(|i| 1.0 + 0.6 * (std::f32::consts::TAU * i as f32 / 60.0).sin()).sum();
+        assert!((turned_angle(&un, 10) - expected * step).abs() < 1e-6, "uneven profile must integrate");
+        // Reverse goes back after `at`.
+        let rv = m(TurnProfile::Reverse { at: 4 });
+        assert_eq!(turned_angle(&rv, 4), 4.0 * step);
+        assert_eq!(turned_angle(&rv, 6), 2.0 * step);
+        // Switch changes the profile mid-pass, the second re-indexed from 0.
+        static BEFORE: TurnProfile = TurnProfile::Uneven { amp: 0.6, period_frames: 60.0 };
+        static AFTER: TurnProfile = TurnProfile::StopGo { run: 90, stop: 30 };
+        let sw = m(TurnProfile::Switch { at: 10, before: &BEFORE, after: &AFTER });
+        assert_eq!(turned_angle(&sw, 10), turned_angle(&m(BEFORE), 10));
+        assert_eq!(turned_angle(&sw, 12), turned_angle(&m(BEFORE), 10) + turned_angle(&m(AFTER), 2));
+    }
+
+    #[test]
+    fn depth_noise_is_deterministic_and_zero_by_default() {
+        let scene = SceneState::default();
+        assert_eq!(depth_noise(&scene, 3, 4, 5), 0.0);
+        let noisy = SceneState { depth_noise_mm: 0.8, ..SceneState::default() };
+        let a = depth_noise(&noisy, 3, 4, 5);
+        assert_eq!(a, depth_noise(&noisy, 3, 4, 5), "same pixel and frame give the same noise");
+        assert_ne!(a, depth_noise(&noisy, 3, 4, 6), "the noise changes from frame to frame");
+        assert_ne!(a, depth_noise(&noisy, 4, 4, 5), "the noise changes from pixel to pixel");
+        // Roughly Gaussian: the mean over many samples is near 0 and the std near the amplitude.
+        let samples: Vec<f32> = (0..2000u64).map(|i| depth_noise(&noisy, (i % 64) as u32, (i / 64) as u32, i)).collect();
+        let mean = samples.iter().sum::<f32>() / samples.len() as f32;
+        let std = (samples.iter().map(|s| (s - mean).powi(2)).sum::<f32>() / samples.len() as f32).sqrt();
+        println!("depth noise: mean {mean:.3} mm, std {std:.3} mm (amplitude 0.8)");
+        assert!(mean.abs() < 0.1 && (std - 0.8).abs() < 0.15, "noise must be zero-mean with the set amplitude");
     }
 }

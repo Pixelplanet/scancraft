@@ -224,7 +224,9 @@ fn check_sparse_distant_relocation_after_lost_frames(tracking: TrackingMode, los
     // frame 2 (confirmation at the original pose).
     let mut ret1 = MockDevice::scan_frame(&config, &motion, 1);
     ret1.frame_index = next_idx;
-    ret1.timestamp_ms = next_idx * motion.period_ms;
+    // Allow time to physically travel the >150 mm back to the start.
+    // The short-loss variant used to teleport the scanner in 350 ms.
+    ret1.timestamp_ms = (next_idx * motion.period_ms).max(30 * motion.period_ms + 1100);
     let s1 = pipeline.process(&ret1, &mut tracker).expect("return frame 1");
     assert_eq!(s1.state, TrackingState::Lost, "{tracking:?} tentative relock must still report Lost: {s1:?}");
     assert!(s1.relocalized && tracker.has_unconfirmed(), "{tracking:?} genuine return should tentatively relocalise: {s1:?}");
@@ -234,7 +236,7 @@ fn check_sparse_distant_relocation_after_lost_frames(tracking: TrackingMode, los
 
     let mut ret2 = MockDevice::scan_frame(&config, &motion, 2);
     ret2.frame_index = next_idx + 1;
-    ret2.timestamp_ms = (next_idx + 1) * motion.period_ms;
+    ret2.timestamp_ms = ret1.timestamp_ms + motion.period_ms;
     let s2 = pipeline.process(&ret2, &mut tracker).expect("return frame 2");
     assert_ne!(s2.state, TrackingState::Lost, "{tracking:?} second frame should confirm relock: {s2:?}");
     assert!(!s2.relocalized && !tracker.has_unconfirmed(), "{tracking:?} confirmation clears unconfirmed");

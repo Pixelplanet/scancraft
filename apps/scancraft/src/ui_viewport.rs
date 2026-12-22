@@ -66,15 +66,23 @@ const BROWSER_HARD_FLOOR_H: f32 = 120.0;
 /// Narrowest window (view width) that has the room for the side-by-side card as a fallback.
 const SIDE_FALLBACK_MIN_VIEW_W: f32 = 800.0;
 
-/// Width of the distance strip right of the camera image: the slim histogram on the Scan stage
-/// (52 pt in the stacked card), the plain gauge elsewhere.
+/// Preserve the camera's 220 x 176 pt floor before spending space on numeric labels.
+fn scan_strip(image_w: f32, full: f32) -> f32 {
+    if image_w < 280.0 { 14.0 } else { full }
+}
+
+#[test]
+fn narrow_camera_folds_the_scale() {
+    assert_eq!(scan_strip(INSET_MIN_W, 52.0), 14.0);
+    assert_eq!(focus_strip_w(900.0), 14.0);
+    assert_eq!(focus_strip_w(1200.0), 60.0);
+}
+
 pub(crate) fn distance_strip_w(app: &ScanCraftApp, side: bool) -> f32 {
     if app.stage != crate::model::Stage::Scan {
         GAUGE_W
-    } else if side {
-        crate::distance_histogram::WIDTH
     } else {
-        crate::distance_histogram::NARROW_WIDTH
+        scan_strip(app.inset_width, if side { crate::distance_histogram::WIDTH } else { crate::distance_histogram::NARROW_WIDTH })
     }
 }
 
@@ -428,7 +436,7 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         }
         // Capture Focus (a capture on the Scan stage): the Browser is a chip, the Camera View one
         // tall column with the large primary feed, the optional second feed and the histogram.
-        let focus_geom = if inset_shown { focus_geometry(app, view.width(), view.height(), content_bottom - content_top) } else { None };
+        let focus_geom = if inset_shown { focus_geometry(app, view.width(), content_bottom - content_top) } else { None };
         if focus_geom.is_none() {
             app.browser_peek = false;
         }
@@ -518,8 +526,15 @@ pub(crate) fn viewport_notice(app: &ScanCraftApp, t: &Tokens) -> Option<Notice> 
     let ai_pill = app.live_ai_message();
     match (&app.busy, app.capture) {
         (Some(b), _) => Some(Notice::Pill(t.agent_busy, format!("{b}…"))),
+        (None, Capture::Running) if app.weak_signal() => Some(Notice::Alert(AlertLevel::Warning, "Weak projector signal".into())),
+        (None, Capture::Idle) if app.previewing && app.scan_config.light == scancraft_driver::LightSource::HybridHd
+            && app.distance_mm.is_none() && app.distance_histogram.as_ref().is_some_and(|h| h.has_samples()) =>
+            Some(Notice::Alert(AlertLevel::Warning, "No centre depth · Range may show the background".into())),
         (None, Capture::Running) if app.relocated_at.is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1500)) => Some(Notice::Pill(t.agent_busy, "Re-locating…".to_string())),
         (None, Capture::Running) if ai_pill.is_some() => ai_pill.map(|m| Notice::Alert(AlertLevel::Warning, m)),
+        // A real near hold is the cause of what tracking shows meanwhile (its frames without
+        // geometry count as lost): the fix is to move back, not to aim at the scanned area.
+        (None, Capture::Running) if app.hybrid_too_near() => Some(Notice::Alert(AlertLevel::Warning, "Move back · Object too close to scan".into())),
         (None, Capture::Running) => match marker_groups_pill(app.overlay.as_ref(), app.tracking.as_ref(), &app.scan_config, true)
             .map(|m| (Tone::Warning, m))
             .or_else(|| tracking_pill_locating(app.tracking.as_ref(), &app.scan_config, app.locate_by_markers))
@@ -1344,7 +1359,11 @@ pub(crate) fn inset_size_limits(app: &ScanCraftApp, view_w: f32, content_h: f32)
     let controls_h = if app.inset_controls_h > 0.0 { app.inset_controls_h } else { INSET_CONTROLS_H_GUESS };
     let budget_h = (content_h - LIST_FLOOR_H - kit::SHELL_GAP).max(0.0);
     let side = inset_layout_side(app, view_w, content_h);
-    let strip_w = distance_strip_w(app, side);
+    // Base fitting on the space available, independent of last frame's drag width.
+    let strip_w = if app.stage == crate::model::Stage::Scan {
+        let room = view_w * SIDE_MAX_SHARE - 4.0 - SIDE_GAP - SIDE_SETTINGS_W - 2.0 * kit::CARD_INSET;
+        if side && room < 280.0 + crate::distance_histogram::WIDTH { 14.0 } else { crate::distance_histogram::WIDTH }
+    } else { GAUGE_W };
     if side {
         // Image and distance strip at the left, the settings at the right: the card is as high as
         // the taller column. The image column is header + image + legend; the settings column is
@@ -1352,6 +1371,11 @@ pub(crate) fn inset_size_limits(app: &ScanCraftApp, view_w: f32, content_h: f32)
         let room_w = view_w * SIDE_MAX_SHARE - strip_w - 4.0 - SIDE_GAP - SIDE_SETTINGS_W - 2.0 * kit::CARD_INSET;
         let fixed_h = INSET_HEADER_H + 2.0 + 4.0 + MARKER_LEGEND_H + 2.0 * kit::CARD_INSET;
         let fit = ((budget_h - fixed_h) / 0.8).min(room_w).min(INSET_MAX_W);
+        // The extra space won by folding labels must not let idle grow
+        // past the capture column or hide the labels on alternating frames.
+        let fit = if app.stage == crate::model::Stage::Scan && strip_w < crate::distance_histogram::NARROW_WIDTH {
+            fit.min(focus_image_w(view_w))
+        } else { fit };
         return fit.max(INSET_MIN_W);
     }
     let room_w = view_w - 4.0 * kit::SHELL_GAP - strip_w - 4.0 - 4.0 * kit::CARD_INSET;
@@ -1419,9 +1443,6 @@ pub(crate) struct LegendLayout {
 
 /// Height of the Browser chip that replaces the pass list while capturing.
 pub(crate) const BROWSER_CHIP_H: f32 = 30.0;
-/// The second feed appears in a window at least this tall (the view under the app bar and above
-/// the status bar; a window of 800 pt).
-pub(crate) const DUAL_FEED_MIN_VIEW_H: f32 = 742.0;
 /// Height of the second feed's header row (its name and the `IR | Depth | Off` switch).
 const SECONDARY_HEADER_H: f32 = 24.0;
 /// The second feed is at most this share of its width tall (16:9): a compact second look.
@@ -1440,6 +1461,9 @@ pub(crate) struct FocusGeom {
     pub primary_h: f32,
     /// The second feed and its slot height.
     pub secondary: Option<(crate::app::InsetView, f32)>,
+    /// The "Second view needs more height" row under the primary: only when a second view is
+    /// wanted, did not fit, and the row fits without pushing the card past its room.
+    pub height_note: bool,
 }
 
 /// Capture Focus applies on the Scan stage while a capture runs (Starting to Stopping, paused
@@ -1462,13 +1486,13 @@ pub(crate) fn focus_image_w(view_w: f32) -> f32 {
 
 /// The slim histogram's width in the Capture Focus card.
 pub(crate) fn focus_strip_w(view_w: f32) -> f32 {
-    if view_w >= 1200.0 {
+    scan_strip(focus_image_w(view_w), if view_w >= 1200.0 {
         crate::distance_histogram::FOCUS_WIDTH
     } else if view_w >= SIDE_BY_SIDE_MIN_VIEW_W {
         crate::distance_histogram::WIDTH
     } else {
         crate::distance_histogram::NARROW_WIDTH
-    }
+    })
 }
 
 /// The texture of a camera view, as the card shows it (the live AI mask over colour).
@@ -1502,14 +1526,14 @@ pub(crate) fn secondary_candidates(app: &ScanCraftApp) -> Vec<crate::app::InsetV
     [Ir, Depth, Color].into_iter().filter(|v| *v != primary && (*v != Depth || has_depth) && (*v != Color || has_rgb)).collect()
 }
 
-/// The view the second feed shows: the user's pick when it is a candidate, else the first
+/// The view the second feed shows: the user's pick when it has a picture, else the first
 /// candidate with a picture; `None` when it is off or there is nothing to show.
 pub(crate) fn secondary_view(app: &ScanCraftApp) -> Option<crate::app::InsetView> {
     if app.inset_secondary_off {
         return None;
     }
     let candidates = secondary_candidates(app);
-    app.inset_secondary.filter(|v| candidates.contains(v)).or_else(|| candidates.iter().copied().find(|v| app.feed_size(*v).is_some()))
+    app.inset_secondary.filter(|v| candidates.contains(v) && app.feed_size(*v).is_some()).or_else(|| candidates.iter().copied().find(|v| app.feed_size(*v).is_some()))
 }
 
 /// The aspect (width / height) of a feed's picture; 5:4 until one arrives.
@@ -1520,8 +1544,8 @@ fn feed_aspect(app: &ScanCraftApp, view: crate::app::InsetView) -> f32 {
 /// Works out the Capture Focus card for a view `view_w` x `view_h` with `content_h` under the
 /// ribbon, or `None` when it does not apply. The primary slot is as high as its picture needs
 /// (5:4 for the IR, 16:9 for the POP 4's colour), at most what is left under the Browser chip
-/// and the settings; the second feed (only in a window 800 pt tall) is a 16:9 strip at most.
-pub(crate) fn focus_geometry(app: &ScanCraftApp, view_w: f32, view_h: f32, content_h: f32) -> Option<FocusGeom> {
+/// and the settings; the second feed is a 16:9 strip at most.
+pub(crate) fn focus_geometry(app: &ScanCraftApp, view_w: f32, content_h: f32) -> Option<FocusGeom> {
     if !focus_wanted(app) {
         return None;
     }
@@ -1533,21 +1557,27 @@ pub(crate) fn focus_geometry(app: &ScanCraftApp, view_w: f32, view_h: f32, conte
     let fixed = 2.0 * kit::CARD_INSET + INSET_HEADER_H + 4.0 + legend_h + controls_h + 2.0;
     let primary = primary_view(app);
     let natural_p = image_w / feed_aspect(app, primary);
-    let natural_p = natural_p.clamp(PRIMARY_MIN_RATIO * image_w, 0.8 * image_w);
-    let second = secondary_view(app).filter(|v| view_h >= DUAL_FEED_MIN_VIEW_H && app.feed_size(*v).is_some());
+    let min_primary = (PRIMARY_MIN_RATIO * image_w).max(INSET_MIN_W * 0.8);
+    let natural_p = natural_p.clamp(min_primary, 0.8 * image_w);
+    let second = secondary_view(app);
     if let Some(v) = second {
         let natural_s = (image_w / feed_aspect(app, v)).clamp(0.4 * image_w, SECONDARY_MAX_RATIO * image_w);
         // The legend belongs under the IR picture: under a second IR feed it takes the place of
         // the 2 pt gap after it and the primary keeps a 4 pt gap of its own.
         let budget = avail - fixed - SECONDARY_HEADER_H - 4.0 - if legend_under_second(app, primary, Some(v)) { 2.0 } else { 0.0 };
-        let h_s = natural_s.min(budget - PRIMARY_MIN_RATIO * image_w).max(0.0);
-        if h_s >= 0.3 * image_w {
+        // Keep the full primary when possible. Compress the strip first.
+        let min_strip = 64.0;
+        let h_s = natural_s.min((budget - natural_p).max(min_strip)).min(budget - min_primary);
+        if h_s >= min_strip {
             let h_p = natural_p.min(budget - h_s);
-            return Some(FocusGeom { image_w, strip_w, primary_h: h_p.max(PRIMARY_MIN_RATIO * image_w), secondary: Some((v, h_s)) });
+            return Some(FocusGeom { image_w, strip_w, primary_h: h_p.max(min_primary), secondary: Some((v, h_s)), height_note: false });
         }
     }
-    let budget = avail - fixed;
-    Some(FocusGeom { image_w, strip_w, primary_h: natural_p.min(budget).max(PRIMARY_MIN_RATIO * image_w), secondary: None })
+    // The note's 20 pt row comes out of the picture's room, never on top of a picture already at
+    // its minimum (the card would grow past the view).
+    let height_note = second.is_some() && avail - fixed - 20.0 >= min_primary;
+    let budget = avail - fixed - if height_note { 20.0 } else { 0.0 };
+    Some(FocusGeom { image_w, strip_w, primary_h: natural_p.min(budget).max(min_primary), secondary: None, height_note })
 }
 
 /// Whether the marker legend goes under the second feed: it sits under the IR picture, which is
@@ -1623,7 +1653,7 @@ fn draw_distance_strip(app: &ScanCraftApp, ui: &mut egui::Ui, strip: Rect, live:
 
 /// The IR / Depth / Colour switch in `seg`; a click is the user's choice and is kept.
 fn view_switch(app: &mut ScanCraftApp, ui: &mut egui::Ui, seg: Rect, has_depth: bool, has_rgb: bool) {
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(seg));
+    let mut child = ui.new_child(egui::UiBuilder::new().id_salt("camera_view_switch").max_rect(seg));
     child.spacing_mut().interact_size.y = seg.height();
     let mut index = match app.inset_view {
         crate::app::InsetView::Ir => 0,
@@ -1663,7 +1693,9 @@ fn secondary_header(app: &mut ScanCraftApp, ui: &mut egui::Ui, row: Rect, shown:
     let reasons = vec![None; labels.len()];
     let seg_w = 54.0 * labels.len() as f32;
     let seg = Rect::from_min_max(pos2(row.right() - seg_w, row.top() + 1.0), pos2(row.right(), row.bottom() - 1.0));
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(seg));
+    // Its own id: a child `Ui` without a salt gets `parent.with("child")`, the same as the
+    // Camera row's, and the segments of both rows then shared hover and tooltips.
+    let mut child = ui.new_child(egui::UiBuilder::new().id_salt("second_view_switch").max_rect(seg));
     child.spacing_mut().interact_size.y = seg.height();
     let mut index = candidates.iter().position(|v| *v == shown).unwrap_or(0);
     kit::form::scope(&mut child, |ui| {
@@ -1743,6 +1775,11 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
                         image = slot;
                         let drawn = draw_feed(app, ui, slot, primary, live, "camera_image");
                         (fitted, caption, live_action) = (drawn.fitted, drawn.caption, drawn.live_action);
+                        if f.height_note {
+                            let (banner, _) = ui.allocate_exact_size(vec2(slot.width(), 20.0), Sense::hover());
+                            ui.painter().rect_filled(banner, t.radius_sm, t.control_fill);
+                            ui.painter().text(banner.center(), egui::Align2::CENTER_CENTER, "Second view needs more height", fonts::medium(t.font_label), t.text);
+                        }
                         let under_second = legend_under_second(app, primary, f.secondary.map(|(v, _)| v));
                         let legend_row = |app: &ScanCraftApp, ui: &mut egui::Ui, legend: &mut Option<LegendLayout>| {
                             let show_candidates = app.prefs.show_marker_candidates;
@@ -1867,8 +1904,7 @@ pub(crate) fn camera_inset_for_test(app: &mut ScanCraftApp, ctx: &egui::Context,
     let max_w = inset_size_limits(app, view_w, content_h);
     app.fit_inset_width(max_w);
     let side = inset_layout_side(app, view_w, content_h);
-    // The view is the content plus the ribbon (131 pt) and the gap under the card (7 pt).
-    let focus = focus_geometry(app, view_w, content_h + 138.0, content_h);
+    let focus = focus_geometry(app, view_w, content_h);
     let at = if focus.is_some() { pos2(kit::SHELL_GAP, BROWSER_CHIP_H + kit::SHELL_GAP) } else { pos2(kit::SHELL_GAP, content_h) };
     camera_inset(app, ctx, at, max_w, side, focus)
 }
