@@ -1085,7 +1085,7 @@ impl<'a> Feed<'a> {
         let clean = self.scene.frames[k];
         let at = k as u64 + 1;
         let at = if self.scene.motion.name == "stall" && k >= 100 { at + 45 } else { at };
-        let mut frame = SensorFrame::new(at, at * PERIOD_MS);
+        let mut frame = SensorFrame::new(k as u64 + 1, at * PERIOD_MS);
         frame.depth = clean.depth.clone();
         frame.ir = clean.ir.as_ref().map(|ir| IrImages {
             left: ir.left.clone(),
