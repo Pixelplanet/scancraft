@@ -1435,6 +1435,9 @@ mod tests {
         let (equal, weighted) = (turn_error(None), turn_error(Some(118.0)));
         println!("median turn error: equal weights {equal:.4}, viewing-ray weights {weighted:.4} deg");
         assert!(weighted < 0.8 * equal, "{equal} -> {weighted}");
+        // The check tells what the weights alone gain, on the pass's own stickers.
+        let h = refine_pass(&pass.map, &pass.frames, &PassRefineConfig::default()).report().holdout;
+        assert!(h.p95_reweighted < 0.95 * h.p95_before && h.p95_after < 0.95 * h.p95_reweighted, "{h:?}");
     }
 
     #[test]

@@ -7,7 +7,7 @@ solved together, stickers that entered the map twice are joined, and the stored 
 corrected poses, from which the cloud is built again. Poses come from the stickers only: no turntable
 axis, no constant speed, no motion model. The result is refused unless it predicts sightings it
 has not seen better than the pass's own map does. The app is not changed; section 8 lists what an
-app step needs.
+app step needs. The check was made stricter after an independent review (section 12); the numbers here are those after it.
 
 ## 1. Result in short
 
@@ -17,9 +17,8 @@ app step needs.
 - **Surface:** better in every scene. The 95 % distance to the true surface falls by 28-46 % in the
   2 deg/frame turntable scenes (tripod: 0.14 -> 0.075 mm) and from 1.07 to 0.07 mm on a slow circle by hand
   (0.012 rad/frame). Coverage falls once, by 0.01 points, and otherwise stays or rises.
-- **The two recordings** (`usb-pop4-v1`): both are refined, by little, as expected for short passes.
-  Hidden stickers in left-out frames are predicted 7 % (cross-marker) and 21 % (single-marker)
-  better in the median.
+- **The two recordings** (`usb-pop4-v1`): single-marker is refined, by little (hidden stickers in left-out
+  frames predicted 21 % better in the median). Cross-marker is left as it was: "no clear improvement".
 - **A side finding for the live tracker:** much of the gain comes from trusting a sighting less
   *along the viewing ray*, where stereo measures worst. The live tracker weighs all directions alike.
 - **A limit of today's records:** some stored frames have no sighting record although 7 to 15
@@ -35,7 +34,7 @@ Against the limits set for this job (means over the seeds):
 | no scene more than 0.02 deg / 0.1 mm RMS or 0.04 deg / 0.2 mm worst worse | RMS falls everywhere; worst rises once, by 0.12 mm (`orbit-0.02-cross`; its worst single seed by 0.53 mm) |
 | 0.02 rad circle: no pair under 5 mm, 0.15 mm RMS / 0.5 mm worst | none; 0.035 / 0.10 mm (before: none; 0.43 / 1.54 mm) |
 | surface at most 0.02 mm worse, not worse on average; coverage -1 % at most | better in every scene; -0.01 points at most |
-| recordings: hidden stickers fit better, or "nothing to improve" | better on both |
+| recordings: hidden stickers fit better, or "nothing to improve" | single-marker better, cross-marker left as it was |
 | refused passes unchanged, with a reason | yes, tested |
 | 3000 frames x 20 stickers under 2 s | 0.9 s |
 
@@ -76,13 +75,13 @@ Mean over the 25 scenes (3 seeds each), (b) = after one best fit over all frames
 | Weights | (b) RMS deg / mm | (b) worst deg / mm | map RMS / worst mm | passes the hold-out check accepts |
 | --- | --- | --- | --- | --- |
 | before | 0.144 / 0.268 | 0.56 / 1.02 | 0.303 / 0.85 | |
-| equal | 0.088 / 0.159 | 0.36 / 0.64 | 0.202 / 0.58 | 20 of 75 |
+| equal | 0.088 / 0.159 | 0.36 / 0.64 | 0.202 / 0.58 | 9 of 75 |
 | **118 mm (default)** | **0.063 / 0.114** | **0.31 / 0.52** | 0.198 / 0.57 | 75 of 75 |
 | 50 mm | 0.064 / 0.117 | 0.31 / 0.53 | 0.191 / 0.56 | 75 of 75 |
 
 **Default: 118 mm**, the POP 4's camera distance; its RMS error is 28 % below equal weights. The noise added
 in the simulator has just this shape, so the simulator alone would be a weak proof. The recordings
-agree, with no truth but with real noise (hidden stickers in left-out frames, median across the ray, mm):
+agree, with no truth but with real noise (hidden stickers, five frames left out at a time, median across the ray, mm):
 
 | Weights | cross-marker | single-marker |
 | --- | --- | --- |
@@ -101,18 +100,22 @@ The plan was: fit each left-out frame to the old and to the new map and compare 
 On the scene table this refused nearly everything (118 mm: 4 of 58 passes accepted) although the
 true pose error halved. The residual is mostly the noise of the sighting itself along the viewing ray.
 
-The rule keeps its thresholds (median -5 % or 95 % value -10 %, neither up by more than 2 %, a join counts as
-an improvement), but measures something sharper: in a left-out frame a fifth of the stickers is hidden,
+The first version kept the thresholds (median -5 % or 95 % value -10 %, neither up by more than 2 %, a join counts as
+an improvement), but measured something sharper: in a left-out frame a fifth of the stickers is hidden,
 the frame is placed by the others, and the hidden ones are compared with where they were seen,
 **across the viewing ray**. "Before" is placed with equal weights on the pass's map, as the tracker
 does it; "after" with the solution's weights on its stickers. It was judged on the whole table:
 
 - 118 mm: gains of 10-20 % (median) and 17-38 % (95 %) in all 25 scenes, where the true RMS error falls
   by 22-83 %. No scene got worse, so no wrong acceptance could show up in it.
-- Equal weights: 20 of 75 accepted, the others refused although the truth improves by about 40 %. The
+- Equal weights: most passes are refused although the truth improves by about 40 %. The
   check still misses real gains; it errs on the side of leaving a pass alone.
-- That it refuses a solution that is no better is shown only by unit tests (exact input, a pass
-  already refined, given residuals) and by the recording with equal weights.
+
+**Two conditions were added after the review** (section 12):
+
+- The same must hold when a **quarter of the pass** is left out at a time (four long blocks), not only five frames.
+- With the **same weights** for both, the solved stickers may not be clearly worse than the pass's own (median
+  +5 %, 95 % value +10 % at most).
 
 Of passes over 1000 frames, 500 frames of each half are judged, spread evenly.
 
@@ -212,17 +215,19 @@ Against the live poses it is off by up to 0.17 mm (cross-marker) and 1.56 mm / 2
 | | cross-marker | single-marker |
 | --- | --- | --- |
 | stickers, sightings, left out | 14, 1549, 15 | 13, 1109, 43 |
-| hidden stickers, median mm | 0.0412 -> 0.0382 | 0.0411 -> 0.0325 |
-| hidden stickers, 95 % mm | 0.1193 -> 0.1191 | 0.1307 -> 0.1102 |
+| hidden stickers, 5 frames left out, median / 95 % mm | 0.0412 -> 0.0382 / 0.1193 -> 0.1191 | 0.0411 -> 0.0325 / 0.1307 -> 0.1102 |
+| the pass's own stickers with the new weights | 0.0386 / 0.1225 | 0.0357 / 0.1162 |
+| hidden stickers, a quarter left out, median / 95 % mm | 0.0412 -> 0.0437 / 0.1193 -> 0.1323 | 0.0411 -> 0.0391 / 0.1307 -> 0.1164 |
 | joined | 0 | 0 |
-| largest sticker shift | 0.041 mm | 0.096 mm |
-| surface moved, median / largest frame | 0.010 / 0.068 mm | 0.020 / 0.133 mm |
-| points | 8062 -> 8084 | 2044 -> 2076 |
-| old points with a new one within 1 mm | 99.6 % | 98.2 % |
+| largest sticker shift | 0.041 mm (not used) | 0.096 mm |
+| surface moved, median / largest frame | none | 0.020 / 0.133 mm |
+| points | 8062 (unchanged) | 2044 -> 2076 |
+| old points with a new one within 1 mm | | 98.2 % |
 | stored frames without a sighting record | 1 of 119 | 3 of 116 |
 | solver | 0.02 s | 0.03 s |
-| result | refined | refined |
+| result | no clear improvement | refined |
 
+Cross-marker shows why the check was changed: its median gain is that of the weights, and with a quarter left out it is worse than before.
 There is no truth for these passes. The numbers show that the stickers fit better, not that the surface is better. The 1.8 % of single-marker
 points without a new neighbour are 36 points of a thin single-line cloud; 3.3 % of the new points have no old one.
 
@@ -247,11 +252,11 @@ unit test this alone lowers the turn error of a single frame by 20 %, and both r
 
 ## 9. Tests
 
-`scancraft-markers`: 17 new tests in `pass_refine.rs`, 1 in `map.rs`. `scancraft-pipeline`: 5 end-to-end tests, 57 s in release.
+`scancraft-markers`: 23 new tests in `pass_refine.rs`, 1 in `map.rs`. `scancraft-pipeline`: 5 end-to-end tests, 57 s in release.
 3000 frames x 20 stickers: 0.9 s with the hold-out check. On the drifted circle of the first test (0.475 mm RMS) `refine_map` reaches
 0.051 mm and `refine_pass` 0.012 mm.
 
-Each rule was broken once on purpose; the test that failed:
+Rules broken once on purpose, and the test that failed (more in section 12; the review found five rules this list had missed):
 
 | Rule broken | Test that failed |
 | --- | --- |
@@ -307,6 +312,57 @@ and the app builds.
 > 2026-12-22 (agent pool, branch `agent/j-20261222-090123-44dd`) — **Refining a finished marker pass** (library, simulator table and
 > command-line check, no app change; `docs/reports/2026-12-22-marker-pass-refine.md`): `scancraft_markers::global::pass_refine` solves all sticker sightings
 > and frame poses together, joins stickers entered twice, and hands out a pose correction over time for the stored frames; refused unless hidden stickers in left-out
-> frames are predicted better. Simulator, 25 scenes x 3 seeds: mean pose error 0.27 -> 0.11 mm RMS, surface better in every scene, coverage kept. Sightings are
-> weighted less along the viewing ray (118 mm stereo), which the two `usb-pop4-v1` recordings support; the live tracker could use that too. Open: the app
+> frames are predicted better, also with a quarter of the pass left out. Simulator, 25 scenes x 3 seeds: mean pose error 0.27 -> 0.11 mm RMS, surface better in every scene, coverage kept. Sightings are
+> weighted less along the viewing ray (118 mm stereo), which the two `usb-pop4-v1` recordings support (one is refined, one left as it was); the live tracker could use that too. Open: the app
 > step (needs the sightings of every stored frame saved with the pass), a real full turn, a real double entry.
+
+## 12. Review
+
+An independent review (2026-12-22) found one medium and two low problems. Solver, corrections and pose numbers did not change.
+
+**1. Medium, holds: a solution could be called better because of its weights.** Confirmed with made-up passes: 16 stickers, only
+part of them in view, map grown frame by frame, noise shaped as in the simulator, and measured centres that are off by an amount changing slowly
+with the view. Comparing both maps with the same weights, as the review suggested, does not stop this: the solution bends to the
+error, and five frames further on the error is still the same. What stops it is leaving out a quarter of the pass at a time. Both
+conditions are in the check now (section 4). 40 passes each:
+
+| Made-up passes: turns, centres off by up to | old check: taken, of them with worse poses | new check |
+| --- | --- | --- |
+| 0.4, 0.1 mm | 35, 7 | 2, 0 |
+| 0.4, 0.14 mm | 36, 15 | 1, 1 |
+| 0.4, 0.2 mm | 33, 24 | 0, 0 |
+| 1.1, 0.14 mm | 39, 1 | 2, 0 |
+| 0.2, 0.14 mm | 38, 13 | 15, 4 |
+| 0.4, none | 30, 0 | 29, 0 |
+| 1.1, none | 35, 0 | 31, 0 |
+
+- **Cost:** passes with such an error are now left alone also where the refinement would have helped (1.1 turns: 38 of 39).
+- **Not solved:** on a short pass (0.2 turns) the error hardly changes from one quarter to the next, and 4 of 15 accepted passes got worse.
+- **All 75 simulated passes are still refined** (118 mm; equal weights: 9 instead of 20), with the pose numbers of section 5. The surface
+  table was not measured again: the accepted results are the same.
+  The times in section 5 are from before the second check; 3000 frames x 20 stickers now take 0.7-0.9 s.
+- **The allowance for the same-weights comparison** (+5 % / +10 %) was set on 54 of the 75 simulated passes; the other 21 pass as well. With 2 %, 2 of
+  the first 65 and the shorter USB pass of the end-to-end test were refused although all of them improve: the pass's own map was made from all frames, the judged ones too, the solution from half of them.
+- **What the check does not show:** that the solved stickers alone are better. With the pass's own stickers put in place of the solved ones it
+  still said "better" in 27 of 40 (0.4 turns) and 16 of 40 (1.1 turns) error-free passes: they are not worse, and the weights do place frames better. With stickers moved by 0.1 mm it
+  said so in 0 and 1 of 40.
+- `cross-marker` is now left as it was (section 7).
+
+**2. Low, not fixed: a wrong join can pass.** The review's case is two real stickers 6 mm apart, one seen only at the start and one only at the end of
+a circle, with few stickers in view at the end. Not reproduced here. The join is then the only thing that closes the circle, so
+nothing contradicts it. For the app step: show joined stickers to the user before the result is taken.
+
+**3. Low, holds: five rules had no test.** Added. All rules below were broken once:
+
+| Rule broken | Test that failed |
+| --- | --- |
+| the check as it was before the review | `centres_that_depend_on_the_view_do_not_pass_as_a_better_map`, `a_solution_is_taken_only_for_a_clear_gain_on_hidden_stickers` |
+| no check with a quarter left out | the same two |
+| no comparison with the same weights | `a_solution_is_taken_only_for_a_clear_gain_on_hidden_stickers` |
+| the comparison places the old map with equal weights | `noise_along_the_viewing_ray_costs_less_with_its_weights` |
+| solved on the frames it is judged on | `the_hold_out_check_does_not_judge_frames_it_was_solved_on`, `centres_that_depend_on_the_view_do_not_pass_as_a_better_map` |
+| an unsettled solution is accepted | `a_solution_that_has_not_settled_is_refused` |
+| no check for separate parts after the outliers | `parts_that_hang_together_only_by_outliers_are_refused` |
+| the first of two sightings of a joined sticker stays | `of_two_sightings_of_a_joined_sticker_the_better_one_counts` |
+| a join may loosen the rest | `a_join_must_fit_both_entries_and_not_loosen_the_rest` |
+| no smallest change | `a_refined_pass_is_not_refined_again` |
