@@ -880,26 +880,38 @@ fn refine_to_data(pos: &mut [Vec3], vn: &[Vec3], origin: &[VertexOrigin], data: 
     count
 }
 
-/// [`project_to_data`] leaves a vertex where the data round it scatters more than this (RMS, mm).
+/// [`project_to_data`] leaves a vertex where the data round it scatters more than this (RMS, mm),
+/// or, in a rougher scan, more than [`PROJECT_SCATTER_NOISE`] times its noise: with 0.1 mm alone
+/// not one vertex of a Full-field solid (0.23 mm noise) was put onto its data.
 const PROJECT_MAX_SCATTER_MM: f32 = 0.1;
+const PROJECT_SCATTER_NOISE: f32 = 2.0;
+/// Support radius of the surface [`project_to_data`] moves onto, at least this many times the
+/// noise (Full-field HD: 2 mm; no change below 0.1 mm of noise at the default cell).
+const PROJECT_RADIUS_NOISE: f32 = 8.0;
 /// Floor of the local noise [`project_to_data`] compares a move with (mm).
 const PROJECT_MIN_NOISE_MM: f32 = 0.005;
 
 /// Moves the measured vertices onto the RIMLS surface of the measured samples where the solve is
 /// off it by more than the data's noise ([`SolidConfig::project_detail`]). Returns the number
 /// moved.
-/// `skip`: vertices left as they are (put onto the sharp scans' points already).
-fn project_to_data(pos: &mut [Vec3], tris: &[[u32; 3]], origin: &[VertexOrigin], pts: &[WorkPoint], sites: &[Marker], skip: &[bool], cfg: &SolidConfig) -> usize {
+/// `skip`: vertices left as they are (put onto the sharp scans' points already). `scan_noise`: how
+/// rough the scans are ([`prep::sheet_noise`]).
+#[allow(clippy::too_many_arguments)]
+fn project_to_data(pos: &mut [Vec3], tris: &[[u32; 3]], origin: &[VertexOrigin], pts: &[WorkPoint], sites: &[Marker], skip: &[bool], scan_noise: &[(u8, f32)], cfg: &SolidConfig) -> usize {
     // Measured samples only: marker fill is a guess the fairing puts the sites onto anyway.
     let data: Vec<(Vec3, Vec3)> = pts.iter().filter(|p| p.kind == PointKind::Measured).map(|p| (p.p, p.n)).collect();
-    // At least the solve's own resolution: a finer surface would follow the noise.
-    let Some(surface) = crate::implicit::DataSurface::new(&data, cfg.project_detail, 2.0 * cfg.cell_mm) else { return 0 };
+    // At least the solve's own resolution, and enough points to average a rough scan's noise out: a
+    // finer surface would follow the noise. The smoothest scan sets it, so that a rough pass does
+    // not cost a fine one its detail.
+    let (smoothest, roughest) = scan_noise.iter().fold((f32::MAX, 0f32), |(a, b), n| (a.min(n.1), b.max(n.1)));
+    let min_radius = (2.0 * cfg.cell_mm).max(PROJECT_RADIUS_NOISE * smoothest.min(roughest));
+    let Some(surface) = crate::implicit::DataSurface::new(&data, cfg.project_detail, min_radius) else { return 0 };
     // Round a marker site the move can fade in from the edge of the cut (`project_site_fade_mm`).
     // A sticker left in the data (a site too rough to cut) is not brought back: its ring is rough
     // and the scatter test leaves it as the solve smoothed it, for the fairing.
     let sites: Vec<(Vec3, f32)> = if cfg.project_site_fade_mm > 0.0 { sites.iter().map(|m| (m.center, markers::cut_radius(m, &cfg.markers))).collect() } else { Vec::new() };
     let vn = vertex_normals(pos, tris);
-    let max_scatter = if trace::skipped("solid: scatter limit") { f32::MAX } else { PROJECT_MAX_SCATTER_MM };
+    let max_scatter = if trace::skipped("solid: scatter limit") { f32::MAX } else { PROJECT_MAX_SCATTER_MM.max(PROJECT_SCATTER_NOISE * roughest) };
     let moved: Vec<Option<Vec3>> = (0..pos.len())
         .into_par_iter()
         .map(|i| {
@@ -917,8 +929,9 @@ fn project_to_data(pos: &mut [Vec3], tris: &[[u32; 3]], origin: &[VertexOrigin],
             // Only where the solve is off by more than the data's own noise: a smaller difference
             // is that noise (following it would put the scanner's grain back on plain areas), a
             // larger one the solve's bias (0.1-0.25 mm at a bore). The move fades in from one to
-            // two times the local scatter.
-            let noise = rms.max(PROJECT_MIN_NOISE_MM);
+            // two times the local scatter, and in a rougher scan from PROJECT_MAX_SCATTER_MM: the
+            // surface through its points is far more exact than any one of them.
+            let noise = rms.clamp(PROJECT_MIN_NOISE_MM, PROJECT_MAX_SCATTER_MM);
             let sig = ((q.distance(pos[i]) - noise) / noise).clamp(0.0, 1.0);
             let w = fade * fade * (3.0 - 2.0 * fade) * sig * sig * (3.0 - 2.0 * sig);
             (w > 0.0).then(|| pos[i] + (q - pos[i]) * w)
@@ -1225,7 +1238,7 @@ pub fn build_solid(input: &[SolidPoint], markers: &[Marker], cfg: &SolidConfig) 
         sm.smooth_positions(&mut pos, &tris);
     }
     if cfg.project_detail > 0.0 && cfg.project_max_mm > 0.0 && keep("solid: projection") {
-        rep.projected_vertices = project_to_data(&mut pos, &tris, &origin, &pts, &sites, &refined, cfg);
+        rep.projected_vertices = project_to_data(&mut pos, &tris, &origin, &pts, &sites, &refined, &rep.scan_noise, cfg);
     }
     let mut outcomes = std::mem::take(&mut rep.marker_outcomes);
     if cfg.markers.fair_mesh && !sites.is_empty() {

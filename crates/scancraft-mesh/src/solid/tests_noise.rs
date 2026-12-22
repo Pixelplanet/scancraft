@@ -208,3 +208,32 @@ fn a_sticker_in_a_rough_scan_is_patched_and_one_on_a_rough_ring_stays() {
     let (ring, _) = run(0.025, 0.3);
     assert!(ring.fill.starts_with("kept") && ring.cut_points == 0, "{ring:?}");
 }
+
+/// Make Solid puts a rough scan's surface onto the data too, not only a clean one's.
+#[test]
+fn a_rough_solid_is_put_onto_its_data() {
+    // A ridge 2 mm high and tight (R 2.3 at its top), which the solve rounds off, on a 3 mm wall.
+    let ridge = |x: f32| 2.0 * (-((x - 15.0) / 3.0).powi(2)).exp();
+    let mut rng = Gauss(19);
+    let normals = |points: &mut Vec<(Vec3, Vec3)>| {
+        for (p, n) in points {
+            let slope = (ridge(p.x + 0.01) - ridge(p.x - 0.01)) / 0.02;
+            *n = Vec3::new(-slope, 0.0, 1.0).normalize();
+        }
+    };
+    let mut top = sheet(|x, _| ridge(x), 30.0, 0.5, 0.23, 1.0, &mut rng);
+    normals(&mut top);
+    let bottom = sheet(|_, _| -3.0, 30.0, 0.5, 0.23, -1.0, &mut rng);
+    let input: Vec<SolidPoint> = solid_points(&top, 1).chain(solid_points(&bottom, 2)).collect();
+    let run = |skip: &[&str]| {
+        let cfg = SolidConfig { cell_mm: 0.4, detect: None, ..Default::default() };
+        let (out, _) = trace::run(skip, || build_solid(&input, &[], &cfg));
+        // How far off the ridge's crest is.
+        let mut off: Vec<f32> = out.mesh.vertices.iter().map(|v| Vec3::from(v.position)).filter(|p| (p.x - 15.0).abs() < 0.6 && p.y > 4.0 && p.y < 26.0 && p.z > 0.0).map(|p| p.z - ridge(p.x)).collect();
+        off.sort_by(f32::total_cmp);
+        (off[off.len() / 2], out.report.projected_vertices)
+    };
+    let (without, with) = (run(&["solid: projection"]), run(&[]));
+    eprintln!("crest of the ridge, median height error: {:+.3} mm as solved, {:+.3} mm on the data ({} vertices moved)", without.0, with.0, with.1);
+    assert!(with.1 > 100 && with.0.abs() < without.0.abs() - 0.01, "{without:?} -> {with:?}");
+}
