@@ -2,7 +2,7 @@
 //! where it is, clean clouds are treated exactly as before, and what the rules are for (strays,
 //! thin walls) still works.
 
-use super::prep::{layer_gap, sheet_noise};
+use super::prep::{self, layer_gap, sheet_noise};
 use super::*;
 
 /// Normally distributed numbers.
@@ -34,6 +34,14 @@ pub(crate) fn sheet(f: impl Fn(f32, f32) -> f32, w: f32, pitch: f32, sigma: f32,
         }
     }
     out
+}
+
+fn work(points: &[(Vec3, Vec3)], scan: u8) -> Vec<WorkPoint> {
+    points.iter().map(|&(p, n)| WorkPoint { p, n, scan, kind: PointKind::Measured, area: 0.0 }).collect()
+}
+
+fn mean_z(pts: &[WorkPoint]) -> f32 {
+    (pts.iter().map(|p| p.p.z as f64).sum::<f64>() / pts.len() as f64) as f32
 }
 
 fn noise_of(points: &[(Vec3, Vec3)]) -> f32 {
@@ -90,4 +98,43 @@ fn a_clean_cloud_keeps_the_fixed_lengths_exactly() {
         assert_eq!(layer_gap(fixed, s), fixed);
     }
     assert!(layer_gap(0.4, 0.25) > 1.0);
+}
+
+/// The surface of a Full-field scan is no stray layer behind itself.
+#[test]
+fn a_rough_sheet_loses_nothing_to_the_stray_test() {
+    let mut rng = Gauss(17);
+    let points = sheet(|_, _| 0.0, 40.0, 0.5, 0.25, 1.0, &mut rng);
+    let before = work(&points, 1);
+    let noise = prep::scan_noise(&before);
+    let (mut old, mut new) = (before.clone(), before.clone());
+    let was = prep::drop_behind_strays(&mut old, 2.0, 0.4, 1.6);
+    let now = prep::drop_behind_strays_noise(&mut new, 2.0, 0.4, 1.6, &noise);
+    let (shift_was, shift_now) = (mean_z(&old) - mean_z(&before), mean_z(&new) - mean_z(&before));
+    eprintln!("noise {noise:?}: fixed 0.4 mm drops {was} of {} (mean {shift_was:+.4} mm), now {now} ({shift_now:+.4} mm)", before.len());
+    assert!(was * 50 > before.len() && shift_was > 0.01, "the fixed distance does not show the fault: {was}, {shift_was}");
+    assert!(now * 1000 < before.len(), "{now} of {} points of the surface dropped", before.len());
+    assert!(shift_now.abs() < 0.01, "{shift_now}");
+}
+
+/// Strays in lines 0.8 mm behind the surface of a laser scan (0.1 mm noise) still go, and a clean
+/// scan loses the same points as before.
+#[test]
+fn stray_lines_still_go() {
+    for sigma in [0.025, 0.1] {
+        let mut rng = Gauss(23);
+        let mut points = sheet(|_, _| 0.0, 40.0, 0.5, sigma, 1.0, &mut rng);
+        let lines: Vec<_> = sheet(|_, _| -0.8, 40.0, 0.5, 0.5 * sigma, 1.0, &mut rng).into_iter().filter(|(p, _)| p.x.rem_euclid(9.0) < 2.0 && p.x > 3.0 && p.x < 37.0 && p.y > 3.0 && p.y < 37.0).collect();
+        points.extend(&lines);
+        let before = work(&points, 1);
+        let (mut old, mut new) = (before.clone(), before.clone());
+        prep::drop_behind_strays(&mut old, 2.0, 0.4, 1.6);
+        prep::drop_behind_strays_noise(&mut new, 2.0, 0.4, 1.6, &prep::scan_noise(&before));
+        let left = |v: &[WorkPoint]| v.iter().filter(|p| p.p.z < -0.5).count();
+        eprintln!("noise {sigma}: {} strays, left {} (fixed distance {})", lines.len(), left(&new), left(&old));
+        assert!(left(&new) * 10 < lines.len(), "{} of {} strays left", left(&new), lines.len());
+        if sigma < 0.05 {
+            assert!(old.len() == new.len() && old.iter().zip(&new).all(|(a, b)| a.p == b.p), "a clean scan is treated differently");
+        }
+    }
 }

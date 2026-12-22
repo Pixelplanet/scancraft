@@ -169,6 +169,18 @@ pub(crate) fn layer_gap(fixed: f32, noise: f32) -> f32 {
     fixed.max(LAYER_GAP_NOISE * noise)
 }
 
+/// [`sheet_noise`] of every scan.
+pub(crate) fn scan_noise(pts: &[WorkPoint]) -> Vec<(u8, f32)> {
+    let scans: std::collections::BTreeSet<u8> = pts.iter().map(|p| p.scan).collect();
+    scans
+        .into_iter()
+        .map(|s| {
+            let (p, n): (Vec<Vec3>, Vec<Vec3>) = pts.iter().filter(|p| p.scan == s && p.kind == PointKind::Measured).map(|p| (p.p, p.n)).unzip();
+            (s, sheet_noise(&p, &n))
+        })
+        .collect()
+}
+
 /// Drops points with fewer than `min_neighbours` other points within `radius`.
 pub fn drop_isolated(pts: &mut Vec<WorkPoint>, radius: f32, min_neighbours: usize) -> usize {
     let pos: Vec<Vec3> = pts.iter().map(|p| p.p).collect();
@@ -447,14 +459,26 @@ pub const STRAY_FACING_DEG: f32 = 20.0;
 /// - the layer behind the sheet is the other face of a thin wall seen from both sides: it lies
 ///   behind nearly all of the face in front, not in lines, however much sparser it is sampled
 ///   ([`behind_layer_is_a_face`]).
+#[cfg(test)]
 pub fn drop_behind_strays(pts: &mut Vec<WorkPoint>, radius: f32, min_mm: f32, max_mm: f32) -> usize {
-    drop_behind_strays_facing(pts, radius, min_mm, max_mm, STRAY_FACING_DEG.to_radians().cos())
+    drop_behind_strays_noise(pts, radius, min_mm, max_mm, &[])
+}
+
+/// [`drop_behind_strays`] for scans of the given noise ([`scan_noise`]): in a rough scan the
+/// strays' distance `min_mm` grows to [`layer_gap`]. At 0.23 mm noise (Full-field HD) a point
+/// 0.4 mm behind its neighbours is one of the surface itself; dropping those (5 % of a scan, all on
+/// the inner side) moved the surface outwards by 0.03 mm. Nothing is dropped from a scan so rough
+/// that the distance reaches `max_mm`.
+pub fn drop_behind_strays_noise(pts: &mut Vec<WorkPoint>, radius: f32, min_mm: f32, max_mm: f32, noise: &[(u8, f32)]) -> usize {
+    let facing_cos = STRAY_FACING_DEG.to_radians().cos();
+    drop_behind_strays_facing(pts, radius, |scan| layer_gap(min_mm, noise.iter().find(|n| n.0 == scan).map_or(0.0, |n| n.1)), max_mm, facing_cos)
 }
 
 /// [`drop_behind_strays`] with the facing guard's cosine given: a point stays when
 /// `|n . f| < facing_cos`, `n` the plane of its layer ([`layer_normal`]). `0.0` switches the guard
 /// off (the test as it was before the guard, which the unit tests use to show what it changes).
-pub(super) fn drop_behind_strays_facing(pts: &mut Vec<WorkPoint>, radius: f32, min_mm: f32, max_mm: f32, facing_cos: f32) -> usize {
+/// `min_mm` is asked per scan.
+pub(super) fn drop_behind_strays_facing(pts: &mut Vec<WorkPoint>, radius: f32, min_mm: impl Fn(u8) -> f32 + Sync, max_mm: f32, facing_cos: f32) -> usize {
     let pos: Vec<Vec3> = pts.iter().map(|p| p.p).collect();
     let grid = PointGrid::new(&pos, radius.max(0.5));
     let reach = (radius * radius + max_mm * max_mm).sqrt();
@@ -465,6 +489,7 @@ pub(super) fn drop_behind_strays_facing(pts: &mut Vec<WorkPoint>, radius: f32, m
             if p.kind != PointKind::Measured {
                 return false;
             }
+            let min_mm = min_mm(p.scan);
             let (mut f, mut hs, mut c, mut k) = (Vec3::ZERO, 0f32, Vec3::ZERO, 0usize);
             grid.for_each_within(&pos, p.p, reach, |j, _| {
                 let q = &pts[j as usize];
@@ -629,7 +654,7 @@ pub fn behind_strays_facing(points: &[(Vec3, Vec3)], radius: f32, min_mm: f32, m
         .enumerate()
         .map(|(i, (p, n))| WorkPoint { p: *p, n: n.normalize_or_zero(), scan: 0, kind: PointKind::Measured, area: f32::from_bits(i as u32) })
         .collect();
-    drop_behind_strays_facing(&mut pts, radius, min_mm, max_mm, facing_cos);
+    drop_behind_strays_facing(&mut pts, radius, |_| min_mm, max_mm, facing_cos);
     let mut stray = vec![true; points.len()];
     for w in &pts {
         stray[w.area.to_bits() as usize] = false;

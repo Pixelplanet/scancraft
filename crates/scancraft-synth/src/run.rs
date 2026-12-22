@@ -345,7 +345,7 @@ pub fn run_scene(truth: &Truth, passes: &[PassData], reference: &Mesh, import: S
                 res.strays.solid_dropped = r.dropped_laser_strays;
                 res.solid_detail = serde_json::json!({
                     "markers_listed": r.markers_listed, "markers_detected": r.markers_detected.len(), "marker_sites": r.marker_sites.len(), "sites_faired": r.sites_faired,
-                    "holes_filled": r.holes_filled, "wall_median_mm": r.wall_median_mm, "wall_measurements": r.wall_measurements,
+                    "holes_filled": r.holes_filled, "wall_median_mm": r.wall_median_mm, "wall_measurements": r.wall_measurements, "scan_noise": r.scan_noise,
                     "dropped_outliers": r.dropped_outliers, "dropped_off_surface": r.dropped_off_surface, "dropped_covered_layers": r.dropped_covered_layers,
                     "dropped_ghosts": r.dropped_ghosts, "dropped_laser_strays": r.dropped_laser_strays, "dropped_rough_layers": r.dropped_rough_layers,
                     "scan_shifts": r.scan_shifts, "scan_corrections": r.scan_corrections.iter().map(|c| serde_json::json!({"scan": c.scan, "mean_shift_mm": c.mean_shift_mm, "bias_mm": c.bias_mm, "rotation_deg": glam::Quat::from_mat3(&c.rotation).angle_between(glam::Quat::IDENTITY).to_degrees(), "rms_before_mm": c.rms_before_mm, "rms_after_mm": c.rms_after_mm})).collect::<Vec<_>>(), "measured_fraction": r.origin_fractions()[0],

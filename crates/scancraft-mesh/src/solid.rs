@@ -352,6 +352,8 @@ pub struct SolidReport {
     pub dropped_covered_layers: usize,
     pub dropped_ghosts: usize,
     pub dropped_laser_strays: usize,
+    /// How rough each scan is ([`prep::sheet_noise`], mm; 0 = too sparse to tell).
+    pub scan_noise: Vec<(u8, f32)>,
     /// Mean shift applied per scan along its normals (mm) by the offset equalisation.
     pub scan_shifts: Vec<(u8, f32)>,
     /// The correction (rotation, translation, depth bias) applied per scan by the equalisation.
@@ -1016,12 +1018,13 @@ pub fn build_solid(input: &[SolidPoint], markers: &[Marker], cfg: &SolidConfig) 
         rep.dropped_outliers = prep::drop_isolated(&mut pts, cfg.outlier_radius_mm, cfg.outlier_min_neighbours);
     }
     trace::step("solid: isolated", || trace::measured(&pts));
+    rep.scan_noise = prep::scan_noise(&pts);
     if cfg.off_surface_mm > 0.0 && keep("solid: off surface") {
         rep.dropped_off_surface = prep::drop_off_surface(&mut pts, 1.0, cfg.off_surface_mm, 4.0);
     }
     trace::step("solid: off surface", || trace::measured(&pts));
     if cfg.laser_strays && keep("solid: behind strays") {
-        rep.dropped_laser_strays = prep::drop_behind_strays(&mut pts, 2.0, 0.4, 1.6);
+        rep.dropped_laser_strays = prep::drop_behind_strays_noise(&mut pts, 2.0, 0.4, 1.6, &rep.scan_noise);
     }
     trace::step("solid: behind strays", || trace::measured(&pts));
     // Listed markers of a corrected scan move with it (their centres sit on that scan's surface).

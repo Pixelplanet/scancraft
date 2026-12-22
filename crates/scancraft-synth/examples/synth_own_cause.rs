@@ -149,7 +149,7 @@ fn main() {
                 dropped(&truth, &w[1].0, &w[0].1, &w[1].1);
             }
         }
-        for key in ["marker_outcomes", "scan_corrections", "wall_median_mm", "wall_measurements"] {
+        for key in ["marker_outcomes", "scan_corrections", "wall_median_mm", "wall_measurements", "scan_noise"] {
             println!("  reconstruct {key}: {}", base.reconstruct_detail.get(key).unwrap_or(&serde_json::Value::Null));
             println!("  solid {key}: {}", base.solid_detail.get(key).unwrap_or(&serde_json::Value::Null));
         }

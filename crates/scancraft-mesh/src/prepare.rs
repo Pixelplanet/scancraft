@@ -125,7 +125,8 @@ pub fn prepare_points(cloud: &PointCloud, markers: &[Marker], cfg: &PrepareConfi
     if cfg.suppress_artefacts && pts.len() > 50 {
         trace::step("prepare: input", || trace::measured(&pts));
         if cfg.laser_strays {
-            rep.dropped_laser_strays = prep::drop_behind_strays(&mut pts, 2.0, 0.4, 1.6);
+            let noise = prep::scan_noise(&pts);
+            rep.dropped_laser_strays = prep::drop_behind_strays_noise(&mut pts, 2.0, 0.4, 1.6, &noise);
         }
         if !trace::skipped("prepare: off surface") {
             rep.dropped_off_surface = prep::drop_off_surface(&mut pts, 1.0, cfg.off_surface_mm, 4.0);
