@@ -73,6 +73,12 @@ pub enum Tool {
     Export(ExportFormat),
     /// Split view for picking corresponding points on a pass and the project model.
     PointPairs(u32),
+    /// Place a pass by hand (`app_place.rs`): half a turn about one of its own axes.
+    Flip(u32),
+    /// Place a pass by hand: moved and turned by numbers or arrow keys.
+    MoveTurn(u32),
+    /// Place a pass as the other side of a wall of a known thickness.
+    TwoSides(u32),
     /// Click a plane, an axis or a point on the model to make them world datums.
     Datums,
     /// Give an imported pass its true size from lengths picked and typed on it.
@@ -86,9 +92,20 @@ impl Tool {
         matches!(self, Tool::SaveProject)
     }
 
+    /// The pass a tool that places a pass by hand works on (Flip, Move / Turn, Two Sides).
+    pub fn hand_pass(self) -> Option<u32> {
+        match self {
+            Tool::Flip(id) | Tool::MoveTurn(id) | Tool::TwoSides(id) => Some(id),
+            _ => None,
+        }
+    }
+
     pub fn title(self) -> &'static str {
         match self {
             Tool::PointPairs(_) => "Point Pairs",
+            Tool::Flip(_) => "Flip",
+            Tool::MoveTurn(_) => "Move / Turn",
+            Tool::TwoSides(_) => "Two Sides",
             Tool::SaveProject => "Save Project",
             Tool::ConnectIp => "Connect by IP",
             Tool::PlaneCut => "Plane Cut",
@@ -126,6 +143,9 @@ impl Tool {
             Tool::MakeSolid => "body",
             Tool::Export(_) => "export",
             Tool::PointPairs(_) => "point",
+            Tool::Flip(_) => "revert",
+            Tool::MoveTurn(_) => "offset",
+            Tool::TwoSides(_) => "shell",
             Tool::Datums => "measure",
             Tool::Scale(_) => "scale",
             Tool::SaveProject => "save",
@@ -135,7 +155,7 @@ impl Tool {
     pub fn stage(self) -> Stage {
         match self {
             Tool::ConnectIp | Tool::SaveProject => Stage::Connect,
-            Tool::PointPairs(_) | Tool::Datums | Tool::Scale(_) => Stage::Align,
+            Tool::PointPairs(_) | Tool::Flip(_) | Tool::MoveTurn(_) | Tool::TwoSides(_) | Tool::Datums | Tool::Scale(_) => Stage::Align,
             Tool::PlaneCut | Tool::Outliers | Tool::Strays | Tool::Downsample | Tool::Crop | Tool::IsolateObject | Tool::AiSegment => Stage::Clean,
             Tool::Reconstruct | Tool::Smooth | Tool::Decimate | Tool::FillHoles | Tool::MakeSolid => Stage::Mesh,
             Tool::Export(_) => Stage::Export,
@@ -828,6 +848,11 @@ pub enum JobResult {
     Failed(String),
     /// A pass's model rebuilt from its kept keyframes (in the pass's own frame).
     Rebuilt { pass: u32, points: Vec<Point3D>, keyframes: Vec<KeyframeInfo>, message: String },
+    /// The box of the pass a hand tool was opened on (`app_place.rs`), and the middle of the
+    /// model's when the pass is to be put there.
+    HandAxes { token: u64, axes: scancraft_align::PassAxes, onto: Option<glam::Vec3> },
+    /// A pass placed by hand, measured or fitted: shown as a proposal. (Failed keeps the card.)
+    Placed { token: u64, hand: crate::app::HandResult, alignment: scancraft_align::Alignment, check: AlignCheck, placements: Vec<AlignOption>, message: String },
     /// A candidate alignment for a pass, to preview before accepting.
     /// `placements` are the placements to step through, the shown one first (empty for point pairs).
     Aligned { pass: u32, method: AlignMethod, alignment: scancraft_align::Alignment, check: Option<AlignCheck>, placements: Vec<AlignOption>, message: String },

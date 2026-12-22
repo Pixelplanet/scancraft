@@ -461,6 +461,17 @@ impl ScanCraft {
                 app.close_tool();
             }
         }
+        // Move / Turn: the arrow keys follow the view, Page Up / Page Down take the axis towards the
+        // viewer (Shift: ten times the step).
+        if matches!(app.tool, Some(crate::model::Tool::MoveTurn(_))) {
+            use egui::Key;
+            let step = if ctx.input(|i| i.modifiers.shift) { 10.0 } else { 1.0 };
+            for (key, which, sign) in [(Key::ArrowRight, 0, 1.0), (Key::ArrowLeft, 0, -1.0), (Key::ArrowUp, 1, 1.0), (Key::ArrowDown, 1, -1.0), (Key::PageUp, 2, 1.0), (Key::PageDown, 2, -1.0)] {
+                if ctx.input(|i| i.key_pressed(key)) {
+                    app.hand_key(which, sign * step);
+                }
+            }
+        }
         // Plane Cut: the Up and Down arrow keys move the plane up and down (Shift: 1 mm steps).
         if app.tool == Some(crate::model::Tool::PlaneCut) && app.plane_cut.is_some() {
             let (up, down, shift) = ctx.input(|i| (i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown), i.modifiers.shift));
@@ -517,6 +528,9 @@ impl eframe::App for ScanCraft {
         self.app.poll_device_events();
         self.app.poll_updates(&ctx);
         self.app.step_view_ease(std::time::Instant::now());
+        if self.app.refresh_hand() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        }
         if let Some(script) = self.script.as_mut().filter(|s| s.active()) {
             script.tick(&mut self.app, &ctx);
         }
