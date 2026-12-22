@@ -606,7 +606,7 @@ fn align_all_with_each_reference() {
                 let title = format!("{title}: {}", NAMES[k]);
                 let Some(pose) = o.poses[k] else {
                     println!("| {title} | not placed | | | | | {seconds:.2} |");
-                    runs.push(Run { name: title, error: Agreement { rotation_deg: 180.0, offset_mm: f32::INFINITY }, settled: false, ambiguous: false, poor: true, offered: true, clean });
+                    runs.push(Run { name: title, error: Agreement { rotation_deg: 180.0, offset_mm: f32::INFINITY }, settled: false, ambiguous: false, poor: true, offered: false, clean });
                     continue;
                 };
                 // The verdict the app shows: against the union of the other placed passes.

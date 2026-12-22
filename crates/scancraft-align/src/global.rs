@@ -14,7 +14,7 @@ use crate::cloud::{downsample, downsample_to, extent, Index, Rng};
 use crate::features::{correspondences, fpfh};
 use crate::outline::{outline_match, silhouette_match, OutlineConfig, OutlineMatch, Silhouette};
 use crate::quality::{dominant_direction, estimated_conflict, evaluate_sampled, fine_match_both, FineMatch, QualityConfig};
-use crate::symmetry::{alternates, on_the_edge, rested, settle_band, turn_between, turned_over, Symmetry};
+use crate::symmetry::{alternates, near_target, on_the_edge, rested, settle_band, turn_between, turned_over, Symmetry};
 use crate::thin_wall::{self, ThinWallConfig, ThroughWall};
 use crate::{rigid, Agreement, AlignError, Alignment, Oriented, PassCloud, Quality, Verdict};
 
@@ -422,6 +422,9 @@ fn openings_rule_out(best: &OutlineMatch, rival: &OutlineMatch) -> bool {
 /// [`rival_ratio`] on; it replaces the best result from [`RobustConfig::ambiguity_ratio`] on.
 const SILHOUETTE_DOUBT_RATIO: f32 = 0.3;
 
+/// Share of the pass a turned-over start has to bring into contact to be worth settling.
+const MIN_BAND_CONTACT: f32 = 0.02;
+
 /// What the outer silhouettes say about the best of several results ([`silhouette_says`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum SilhouetteSays {
@@ -694,10 +697,17 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
                 let near = probe_pts.iter().filter(|p| tgt_index.nearest(m.transform_point3(**p)).is_some_and(|(d, _)| d <= near_sq)).count();
                 near as f32 >= 0.05 * probe_pts.len() as f32
             })
-            .map(|&(start, what, band)| {
-                let r = align(&src_thin, &target_plane, start, &gates, 8);
+            .filter_map(|&(start, what, band)| {
+                // A part turned over lies next to the target with most of its points, and looking up
+                // points far from it is what takes the time. They never come within the gate.
+                let near = band.then(|| near_target(&src_thin, &tgt_index, &start, 4.0 * gates[0]));
+                let r = align(near.as_deref().unwrap_or(&src_thin), &target_plane, start, &gates, 8);
                 let pose = if r.inliers > 0 { r.pose } else { start };
-                (if band { settle_band(&src, &tgt, &tgt_index, &edges.1, pose, grid) } else { pose }, what, band)
+                if !band {
+                    return Some((pose, what, band));
+                }
+                // Less than 0.05 of the pass in contact is Poor; settling adds a little, not this much.
+                (r.inliers as f32 >= MIN_BAND_CONTACT * src_thin.len() as f32).then(|| (settle_band(&src, &tgt, &tgt_index, &edges.1, pose, grid), what, band))
             })
             .collect::<Vec<_>>()
             .into_iter()

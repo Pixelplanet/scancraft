@@ -391,6 +391,9 @@ pub fn turned_over(source: &PassCloud, target: &PassCloud, src: &[Oriented], tgt
         .collect()
 }
 
+/// Pairs [`settle_band`] refines with, about.
+const BAND_POINTS: usize = 6000;
+
 /// Which of `points` lie on the edge of what the pass saw: their neighbours are all to one side.
 pub(crate) fn on_the_edge(points: &[Oriented], index: &Index, radius_mm: f32) -> Vec<bool> {
     points
@@ -401,6 +404,12 @@ pub(crate) fn on_the_edge(points: &[Oriented], index: &Index, radius_mm: f32) ->
             mid.distance(p) > 0.3 * radius_mm
         })
         .collect()
+}
+
+/// The points of `src` that `start` puts within `reach_mm` of the target.
+pub(crate) fn near_target(src: &[Oriented], index: &Index, start: &Transform, reach_mm: f32) -> Vec<Oriented> {
+    let m = start.to_mat4();
+    src.par_iter().filter(|(p, _)| !index.within(m.transform_point3(*p), reach_mm).is_empty()).copied().collect()
 }
 
 /// Refines `start` (target <- source) for passes that meet in a narrow band only, which is all a
@@ -416,9 +425,17 @@ pub(crate) fn settle_band(src: &[Oriented], tgt: &[Oriented], index: &Index, edg
         let m = pose.to_mat4();
         let inside: Vec<Oriented> = src
             .par_iter()
-            .filter(|(p, n)| index.nearest(m.transform_point3(*p)).is_some_and(|(d, i)| d <= gate * gate && !edge[i] && (pose.rotation * *n).dot(tgt[i].1) > 0.5))
+            .filter(|(p, n)| {
+                // The nearest point within the gate. `Index::nearest` finds the same one, but takes
+                // long for points far from the target, and most of them are.
+                let q = m.transform_point3(*p);
+                let near = index.within(q, gate).into_iter().min_by(|&i, &j| tgt[i].0.distance_squared(q).total_cmp(&tgt[j].0.distance_squared(q)));
+                near.is_some_and(|i| !edge[i] && (pose.rotation * *n).dot(tgt[i].1) > 0.5)
+            })
             .copied()
             .collect();
+        // A band has a few thousand points; passes that share far more need no more than that.
+        let inside: Vec<Oriented> = inside.iter().step_by((inside.len() / BAND_POINTS).max(1)).copied().collect();
         let r = align(&inside, &plane, rigid(pose.rotation, pose.translation - mid), &[gate], 6);
         if r.inliers == 0 {
             break;
