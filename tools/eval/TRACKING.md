@@ -9,12 +9,16 @@ tracking, markers, colour tracking or fusion. It needs no scanner, GPU or record
 ## Run and compare
 
 ```bash
-git stash    # or a worktree of the base commit
-tools/eval/track.sh --out "$HOME/eval/track-base"
-git stash pop
+git worktree add ../scancraft-base origin/dev      # the state to compare with
+(cd ../scancraft-base && tools/eval/track.sh --out "$HOME/eval/track-base")
 tools/eval/track.sh --out "$HOME/eval/track-mine"
 python3 tools/eval/track_compare.py "$HOME/eval/track-base" "$HOME/eval/track-mine"
 ```
+
+A full run takes 10-14 minutes on 4 cores and 3.6 GB of memory, a quick one 4 minutes, plus the build.
+**Never build two worktrees into one target folder:** cargo takes the newer crates of one for those of the
+other. `track.sh` notices when it ran in another worktree with the same `CARGO_TARGET_DIR` and adds the
+worktree's name to the folder, but it cannot see what you build by hand.
 
 `track.sh` measures the worktree it runs in. `--quick` takes a few cases of every mode, `--cases A,B`
 only the named ones (`--list` shows the names), `--trace` adds one CSV per case with a line per

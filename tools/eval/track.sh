@@ -20,7 +20,8 @@
 #   --self-check   baseline and deliberately worse settings: fails unless each one is noticed
 #
 # Runs in bash 3.2 or later: Linux, macOS and Git Bash on Windows (there `python` is enough).
-# Builds into $CARGO_TARGET_DIR (default $HOME/target). Must run inside the worktree to measure.
+# Builds into $CARGO_TARGET_DIR (default $HOME/target; with the worktree's name added if another
+# worktree already uses that folder). Must run inside the worktree to measure.
 set -uo pipefail
 
 usage() { sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -69,6 +70,16 @@ case "$OUT/" in
     "$ROOT"/*) die "$OUT is inside the repository; results belong outside it (AGENTS.md)" ;;
 esac
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/target}"
+# Cargo takes the crates another worktree left in a target folder for this one's when they are newer:
+# the benchmark would measure a mixture of two commits. So each worktree gets a folder of its own.
+OWNER="$CARGO_TARGET_DIR/track-bench-worktree.txt"
+if [ -f "$OWNER" ] && [ "$(cat "$OWNER")" != "$ROOT" ]; then
+    CARGO_TARGET_DIR="$CARGO_TARGET_DIR-$(basename "$ROOT")"
+    OWNER="$CARGO_TARGET_DIR/track-bench-worktree.txt"
+    if [ -f "$OWNER" ] && [ "$(cat "$OWNER")" != "$ROOT" ]; then die "$CARGO_TARGET_DIR belongs to another worktree; set CARGO_TARGET_DIR"; fi
+fi
+mkdir -p "$CARGO_TARGET_DIR" || die "cannot create $CARGO_TARGET_DIR"
+echo "$ROOT" > "$OWNER"
 
 # The laser, marker and tracker code reads some SCANCRAFT_* variables: none may change a result.
 for name in $(env | sed -n 's/^\(SCANCRAFT_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$name"; done
