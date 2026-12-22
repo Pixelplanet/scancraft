@@ -940,3 +940,12 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   parallel. Loop rejection blames the wall edge; Align All card uses `shown_wall()`; inherited weak
   walls worded as "hangs on". Wall band 0.8-8 mm changes 0 of 476 ordinary qualities. Two tests made
   to fail on the old code. Timings and numbers: report §8.
+- 2026-12-22 (agent pool, branch `agent/j-20261222-124309-b713`) — **Colour tracking stage 2 reworked after
+  its review** (`docs/reports/2026-12-22-colour-geometry-s2.md`; option `joint`, off by default). All starts
+  are fitted to the same colour matches and surface and compete under one cost; a frame is fused only when
+  its measurements decide the pose, else followed (5 frames, not fused) or lost (`scancraft-slam/src/joint.rs`;
+  the weak-hint guard, the unchecked fall-back and the `veto` token are gone). Still desk and matches are told
+  from the turning object by older depth images. The colour solve no longer follows still matches; matches are
+  sub-pixel. Live-like simulator passes (6-10 deg a frame, weak texture, stop-and-go): 0 lost, 90 % under
+  2.6 mm (stage 1: 40-70 mm). Off and stage 1 bit-identical. Open: about 1 % of the turn adds up (no loop
+  closure); the owner's recordings and the scanner were not available.

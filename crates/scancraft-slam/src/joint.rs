@@ -82,8 +82,8 @@ pub struct JointColourConfig {
     /// A frame whose surface fits this many times worse than usual is challenged when it claims
     /// that the object did not move.
     pub misfit_factor: f64,
-    /// A point moved when its depth pixel shows this much more or less than at the last keyframe,
-    /// mm; when more than `moved_share` of the points did, unmoved ones may be background.
+    /// A point moved when the depth around its pixel changed by more than this since an earlier
+    /// keyframe, mm; when more than `moved_share` of the points did, unmoved ones may be background.
     pub moved_mm: f32,
     pub moved_share: f32,
     /// Undecided frames followed in a row (not fused) before the pass counts as lost.

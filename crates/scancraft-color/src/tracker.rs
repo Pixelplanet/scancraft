@@ -130,9 +130,8 @@ impl ColorTrackerConfig {
         self.edge_reject_mm = Some(8.0);
     }
 
-    /// The colour-geometry stage S4 switch (the joint fit): the robust solve on surface depths. The
-    /// keyframes are
-    /// then anchored by [`ColorTracker::accept_joint`].
+    /// The colour-geometry stage S4 switch (the joint fit): the robust solve on surface depths
+    /// and sub-pixel matches. The keyframes are then anchored by [`ColorTracker::accept_joint`].
     pub fn apply_joint(&mut self) {
         self.robust_solve = true;
         self.surface_depth = true;

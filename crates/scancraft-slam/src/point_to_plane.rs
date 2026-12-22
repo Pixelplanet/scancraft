@@ -86,7 +86,7 @@ pub struct ColourTerms<'a> {
     /// Surface information in a direction counts only above this share of the best-seen
     /// direction's (see [`drop_surface_noise`]).
     pub surface_floor: f64,
-    /// Per source point: its depth pixel shows the same as at the last keyframe, although the
+    /// Per source point: its depth pixel shows the same as at an earlier keyframe, although the
     /// image changed elsewhere. Such a point may be the static background: it holds a pose that
     /// explains it, but neither pulls at one that does not nor counts in its misfit.
     pub unmoved: Option<&'a [bool]>,
