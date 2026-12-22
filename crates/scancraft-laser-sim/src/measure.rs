@@ -227,8 +227,8 @@ const LAGS: usize = 16;
 /// Running sums for one brightness class.
 #[derive(Default, Clone)]
 pub struct Class {
-    /// R1: full widths at half maximum, px.
-    widths: Vec<f64>,
+    /// R1: full widths at half maximum, px, left and right.
+    widths: [Vec<f64>; 2],
     pub peaks: Vec<f64>,
     /// R3: window RMS of the code's centres, left and right.
     centre_rms: [Vec<f64>; 2],
@@ -262,6 +262,8 @@ pub struct Summary {
     pub samples: usize,
     pub peak: f64,
     pub r1_width: f64,
+    /// The same for the left and the right image.
+    pub r1_sides: [f64; 2],
     pub r3_centre: [f64; 2],
     pub r4_contrast: f64,
     pub r4_along: f64,
@@ -295,7 +297,8 @@ impl Class {
         Summary {
             samples: self.rows[0] + self.rows[1],
             peak: med(&self.peaks) - plain::BLACK,
-            r1_width: med(&self.widths),
+            r1_width: med(&self.widths.concat()),
+            r1_sides: [med(&self.widths[0]), med(&self.widths[1])],
             r3_centre: [med(&self.centre_rms[0]), med(&self.centre_rms[1])],
             r4_contrast: med(&self.contrast2).sqrt(),
             r4_along: half_length(&along, med(&self.row_step)),
@@ -317,13 +320,13 @@ pub struct Measure {
 
 impl Class {
     fn merge(&mut self, o: &Class) {
-        self.widths.extend(&o.widths);
         self.peaks.extend(&o.peaks);
         self.row_step.extend(&o.row_step);
         self.contrast2.extend(&o.contrast2);
         self.depth_rms.extend(&o.depth_rms);
         self.residuals.extend(&o.residuals);
         for s in 0..2 {
+            self.widths[s].extend(&o.widths[s]);
             self.centre_rms[s].extend(&o.centre_rms[s]);
             self.repeats[s].extend(&o.repeats[s]);
             self.centre_samples[s] += o.centre_samples[s];
@@ -517,7 +520,7 @@ impl Class {
             let Some(mut line) = line else { return };
             let ground = 0.25 * (line[0] + line[1] + line[n - 2] + line[n - 1]);
             line.iter_mut().for_each(|x| *x -= ground);
-            self.widths.extend(width(&line));
+            self.widths[side].extend(width(&line));
             strip.push(line);
             rows.push(v);
             self.row_step.push(len);

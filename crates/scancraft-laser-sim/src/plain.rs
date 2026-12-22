@@ -1,12 +1,15 @@
 //! A plain Steger line detector for measuring: every pixel bright enough is tested, without the
 //! raw-peak test of `scancraft_laser::steger`. What it finds and the code under test does not is
-//! a line the code lost. Same scale and thresholds as the code's defaults.
+//! a line the code lost. Same scale and thresholds as the code's defaults, but a centre may lie
+//! [`GATE`] px from the pixel instead of 0.5: the second-order estimate overshoots near half a
+//! pixel, and with 0.5 a line passing from one pixel column to the next is lost for some rows.
 
 use scancraft_laser::steger::LinePoint;
 
 const R: i32 = 5;
 const SIGMA: f64 = 1.5;
 pub const BLACK: f64 = 16.0;
+const GATE: f64 = 0.6;
 
 fn kernels() -> [[f64; (2 * R + 1) as usize]; 3] {
     let mut k = [[0.0; (2 * R + 1) as usize]; 3];
@@ -62,7 +65,7 @@ pub fn centres(image: &[u8], width: usize, height: usize) -> Vec<LinePoint> {
             let angle = 0.5 * (2.0 * gxy).atan2(gxx - gyy) + std::f64::consts::FRAC_PI_2;
             let (nx, ny) = (angle.cos(), angle.sin());
             let t = -(nx * gx + ny * gy) / low;
-            if (t * nx).abs() > 0.5 || (t * ny).abs() > 0.5 {
+            if (t * nx).abs() > GATE || (t * ny).abs() > GATE {
                 continue;
             }
             out.push(LinePoint { u: (x as f64 + t * nx) as f32, v: (y as f64 + t * ny) as f32, tu: -ny as f32, tv: nx as f32, strength: -low as f32, peak: g as f32 });
@@ -74,6 +77,23 @@ pub fn centres(image: &[u8], width: usize, height: usize) -> Vec<LinePoint> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A clean, almost vertical line has a centre in every row, also between two pixel columns.
+    #[test]
+    fn finds_an_almost_vertical_line_in_every_row() {
+        let (w, h) = (60, 400);
+        let mut img = vec![16u8; w * h];
+        for v in 0..h {
+            for u in 0..w {
+                let d = u as f64 - (25.2 + 0.024 * v as f64);
+                img[v * w + u] = (16.0 + 180.0 * (-d * d / 2.0).exp()).round() as u8;
+            }
+        }
+        let c = centres(&img, w, h);
+        let rows: std::collections::BTreeSet<i32> = c.iter().map(|p| p.v.round() as i32).collect();
+        assert_eq!(rows.len(), h - 2 * R as usize, "every row the kernel fits in");
+        assert!(c.iter().all(|p| (p.u as f64 - 25.2 - 0.024 * p.v as f64).abs() < 0.06));
+    }
 
     #[test]
     fn finds_the_centre_of_a_slanted_line_at_pixel_centres() {
