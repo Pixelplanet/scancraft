@@ -65,8 +65,9 @@ pub enum PreparedGeometry {
     /// Dense depth back-projected to a point cloud.
     Cloud(PointCloud),
     /// Host stereo produces both the registration cloud and the depth
-    /// used by visibility checks, colour association and free-space carving.
-    Stereo(FrameGeometry),
+    /// used by visibility checks, colour association and free-space carving. `None`: matched, and
+    /// nothing lies in the depth window; the sequential stage must not match the frame again.
+    Stereo(Option<FrameGeometry>),
 }
 
 /// What a [`PosePreparer`] extracted from a frame.
@@ -775,7 +776,7 @@ impl GeometryPreparer for StereoPrepare {
             if slot.as_ref().is_none_or(|m| m.stereo.config != self.0) {
                 *slot = Some(StereoMatchDepth { stereo: scancraft_stereo::StereoDepth::new(self.0.clone()) });
             }
-            slot.as_mut()?.process(frame).map(PreparedGeometry::Stereo)
+            Some(PreparedGeometry::Stereo(slot.as_mut()?.process(frame)))
         })
     }
 }
@@ -791,7 +792,7 @@ impl DepthSource for StereoMatchDepth {
 
     fn process_prepared(&mut self, frame: &SensorFrame, work: crate::PreparedGeometry) -> Option<FrameGeometry> {
         match work {
-            crate::PreparedGeometry::Stereo(geometry) => Some(geometry),
+            crate::PreparedGeometry::Stereo(geometry) => geometry,
             _ => self.process(frame),
         }
     }
