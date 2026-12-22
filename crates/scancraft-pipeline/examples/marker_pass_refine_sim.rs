@@ -9,7 +9,8 @@
 //! `--orbits 0.015|0.03`: instead of the table, circles by hand with these steps (rad a frame,
 //! one turn and 5 % overlap), to look for one that enters a sticker twice. `--scenes`: only scenes whose name contains one of the parts. `--weights`: the noise shapes to
 //! try (`equal`, or a stereo baseline in mm). `--shard`: every n-th scene, so that several
-//! processes can share the work. `--worst`: also list the n worst frames after the refinement. A pass refused because nothing would improve is measured as well,
+//! processes can share the work. `--worst`: also list the n worst frames and
+//! stickers after the refinement. A pass refused because nothing would improve is measured as well,
 //! as it would have become ("refused"), so that the check can be judged. The whole table takes about half an hour of one process.
 
 #[path = "../tests/support/marker_pass_sim.rs"]
@@ -69,6 +70,24 @@ fn list_worst(pass: &SimPass, before: &[scancraft_core::Transform], after: &[sca
         let seen = frames.iter().find(|f| f.index == id).map_or(0, |f| f.detection.markers.len());
         let recorded = pass.observations.iter().find(|o| o.frame_index == id).map(|o| o.markers.len());
         println!("    frame {id}: {:.2} deg {:.2} mm -> {:.2} deg {:.2} mm, {seen} stickers seen, recorded {recorded:?}", b.deg.worst, b.mm.worst, e.deg.worst, e.mm.worst);
+    }
+}
+
+/// The `n` map entries farthest from a true sticker, with how far off the noise-free detections of
+/// that sticker are themselves.
+fn list_worst_stickers(map: &scancraft_markers::MarkerMap, fit: &Rigid, frames: &[SimFrame], n: usize) {
+    let truth = true_stickers();
+    let nearest = |w: glam::DVec3| truth.iter().map(|s| (s.distance(w), *s)).min_by(|a, b| a.0.total_cmp(&b.0)).expect("stickers");
+    let mut all: Vec<_> = map.markers.iter().map(|m| (nearest(fit.apply(m.pos().as_dvec3())), m)).collect();
+    all.sort_by(|a, b| b.0 .0.total_cmp(&a.0 .0));
+    for ((off, sticker), m) in all.into_iter().take(n) {
+        let mut seen: Vec<f64> = frames
+            .iter()
+            .flat_map(|f| f.detection.markers.iter().map(|d| Rigid::of(&f.truth).apply(d.position.as_dvec3()).distance(sticker)))
+            .filter(|d| *d < 5.0)
+            .collect();
+        seen.sort_by(f64::total_cmp);
+        println!("    sticker {}: {off:.2} mm off, {} sightings; detected {} times, median {:.2} mm off", m.id, m.observations, seen.len(), seen.get(seen.len() / 2).copied().unwrap_or(f64::NAN));
     }
 }
 
@@ -132,6 +151,7 @@ fn main() {
                         let new: Vec<_> = keyframes.iter().map(|k| k.pose).collect();
                         let cloud = (!quick).then(|| scancraft_slam::Tracker::from_keyframes(pass.tracker.config.clone(), keyframes).fused_points());
                         list_worst(&pass, &poses, &new, &frames, worst);
+                        list_worst_stickers(&refined.map, &best_fit(&new, &pass.truth), &frames, worst);
                         (if refused { "refused" } else { "refined" }.to_string(), Some(measure(&pass, &new, &refined.map, cloud.as_deref(), reference.as_ref())))
                     }
                 };
