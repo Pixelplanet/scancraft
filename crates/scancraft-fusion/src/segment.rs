@@ -33,6 +33,8 @@ use scancraft_core::PointCloud;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 
+mod clear_table;
+
 /// What a point belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SegmentLabel {
@@ -219,6 +221,10 @@ pub enum Unsure {
     /// A flat piece lying on the table was taken for the object (a plate), and a piece that is not
     /// flat was left out: a mat or board beside the part looks the same.
     LyingFlat,
+    /// The object stands on a raised plate (a turntable, a board) that is kept with it: a flange
+    /// with a hub looks the same, so only the user can say that the plate goes. Not a doubt about
+    /// the table, so [`whole_by_default`] does not count it.
+    RaisedPlate,
 }
 
 /// Result of [`segment_object_checked`].
@@ -248,6 +254,9 @@ const CLOSE_CALL_SIZE_RATIO: f32 = 1.5;
 /// marked unsure when a piece that is not flat and not part of it has at least this share of its
 /// size: it may be the part, and the flat piece a mat or board beside it.
 const LYING_RIVAL_SHARE: f32 = 0.2;
+/// The same on a clear table ([`clear_table`]), where the plate is seen whole: a marker block
+/// beside a small plate has about 20 % of its points and is no rival.
+const CUT_RIVAL_SHARE: f32 = 0.4;
 /// Taking nothing but a plane away from a pass is unsure when it keeps less than this share...
 pub const UNSURE_KEPT_SHARE: f32 = 0.3;
 /// ...unless the plane is a table: a table reaches far beyond what stands on it, so at least this
@@ -281,6 +290,13 @@ pub fn segment_object_checked(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &S
     let seeds = seeds.unwrap_or(&none);
     let normals = normals.filter(|n| n.len() == points.len());
     let up = up_hint.and_then(|u| u.try_normalize());
+    if seeds.positive.is_empty() && seeds.negative.is_empty() {
+        match clear_table::find(points, normals, cfg, up) {
+            clear_table::Verdict::Table(t) => return clear_table::isolate(points, normals, cfg, seeds, t),
+            clear_table::Verdict::RaisedPlate(e) => return keep_whole(points, Some(e), Unsure::RaisedPlate),
+            clear_table::Verdict::Unclear => {}
+        }
+    }
     let mut evidence = None;
     if let Some(plane) = find_support(points, normals, cfg, up, seeds) {
         let split = split(points, normals, cfg, seeds, Some(plane));
@@ -315,6 +331,12 @@ pub fn segment_object_checked(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &S
     let whole = split(points, normals, cfg, seeds, None);
     let unsure = (whole.margin < CLOSE_CALL_SIZE_RATIO).then_some(Unsure::CloseCall);
     Checked { segmentation: whole.segmentation, plane: evidence, unsure }
+}
+
+/// The whole pass as the object, with the reason.
+fn keep_whole(points: &[Vec3], plane: Option<PlaneEvidence>, why: Unsure) -> Checked {
+    let labels = points.iter().map(|p| if usable(*p) { SegmentLabel::Object } else { SegmentLabel::Other }).collect();
+    Checked { segmentation: Segmentation { labels, support: None }, plane, unsure: Some(why) }
 }
 
 /// Whether taking `seg`'s plane for a table is unsure (see [`Unsure`]).
@@ -1051,11 +1073,20 @@ fn fill_pinholes(cells: HashSet<[i32; 2]>) -> HashSet<[i32; 2]> {
 }
 
 /// What [`choose_on_table`] found.
+#[derive(Clone)]
 struct Chosen {
     /// Indices (into `points`) of the object.
     object: Vec<usize>,
     /// Without seeds: the winner's score over the runner-up's (infinite with one candidate).
     margin: f32,
+    /// Without seeds: one point (an index) of each piece whose score is within
+    /// `CLOSE_CALL_SIZE_RATIO` of the winner's, the winner first.
+    close: Vec<usize>,
+    /// The largest sheet-like piece that does not lie flat and was left out, over the winner's size.
+    sheet_left: f32,
+    /// A thin piece lying flat was chosen and a piece that is not thin and has at least
+    /// `CUT_RIVAL_SHARE` of its size was left out.
+    flat_rival: bool,
 }
 
 /// Steps 3 and 4: indices (into `points`) of the object among the `above` points, and how clearly
@@ -1214,7 +1245,7 @@ fn choose_on_table(points: &[Vec3], above: &[usize], cfg: &SegmentConfig, seeds:
         chosen.extend(ranked.first().map(|r| r.1));
     }
     if chosen.is_empty() {
-        return Chosen { object: Vec::new(), margin: f32::INFINITY };
+        return Chosen { object: Vec::new(), margin: f32::INFINITY, close: Vec::new(), sheet_left: 0.0, flat_rival: false };
     }
 
     // Fragments (not standing on the table) rejoin transitively across sparse/thin scan gaps:
@@ -1287,9 +1318,21 @@ fn choose_on_table(points: &[Vec3], above: &[usize], cfg: &SegmentConfig, seeds:
         (Some(&(best, _)), Some(&(second, _))) => best / second.max(1e-6),
         _ => f32::INFINITY,
     };
+    let left_out = |c: usize| !chosen.contains(&c);
+    let close = match ranked.first() {
+        Some(&(best, first)) => std::iter::once(first).chain(ranked.iter().skip(1).filter(|r| left_out(r.1) && best < CLOSE_CALL_SIZE_RATIO * r.0).map(|r| r.1)).map(|c| members[c][0]).collect(),
+        None => Vec::new(),
+    };
+    let flat_rival = ranked.first().is_some_and(|&(_, best)| {
+        thin(best) && ranked.iter().any(|&(_, c)| left_out(c) && sizes[c] as f32 >= CUT_RIVAL_SHARE * sizes[best] as f32 && !thin(c))
+    });
+    let sheet_left = ranked.first().map_or(0.0, |&(_, best)| {
+        let half = sizes[best].div_ceil(2);
+        (0..sizes.len()).filter(|&c| sizes[c] >= half && left_out(c) && plane_like(c)).map(|c| sizes[c] as f32 / sizes[best] as f32).fold(0.0, f32::max)
+    });
     let mut object: Vec<usize> = chosen.iter().flat_map(|&c| members[c].iter().copied()).collect();
     object.sort_unstable();
-    Chosen { object, margin }
+    Chosen { object, margin, close, sheet_left, flat_rival }
 }
 
 /// Connected pieces of the points `subset` (indices into `points`): points closer than `link`
@@ -1305,27 +1348,30 @@ fn linked_pieces(points: &[Vec3], subset: &[usize], link: f32) -> (Vec<usize>, V
     }
     let n = subset.len();
     let mut parent: Vec<usize> = (0..n).collect();
-    let mut cells: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
+    // Cells whose diagonal is just under `link`: all points of a cell are one piece, and two cells
+    // are linked by the first pair found.
+    let cell = link * 0.577;
+    let mut cells: VoxelMap<Vec<u32>> = VoxelMap::default();
     for (k, &i) in subset.iter().enumerate() {
-        cells.entry(voxel_key(points[i], link)).or_default().push(k);
+        let list = cells.entry(voxel_key(points[i], cell)).or_default();
+        if let Some(&first) = list.first() {
+            let (a, b) = (root(&mut parent, k), root(&mut parent, first as usize));
+            parent[a.max(b)] = a.min(b);
+        }
+        list.push(k as u32);
     }
     let r2 = link * link;
-    for (k, &i) in subset.iter().enumerate() {
-        let p = points[i];
-        let c = voxel_key(p, link);
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    let Some(list) = cells.get(&[c[0].saturating_add(dx), c[1].saturating_add(dy), c[2].saturating_add(dz)]) else { continue };
-                    for &m in list.iter().filter(|&&m| m > k) {
-                        if points[subset[m]].distance_squared(p) < r2 {
-                            let (a, b) = (root(&mut parent, k), root(&mut parent, m));
-                            if a != b {
-                                parent[a.max(b)] = a.min(b);
-                            }
-                        }
-                    }
-                }
+    // Half of the neighbours (the other half sees this cell as its neighbour).
+    let half: Vec<[i32; 3]> = (-2..=2).flat_map(|x| (-2..=2).flat_map(move |y| (-2..=2).map(move |z| [x, y, z]))).filter(|d| *d > [0, 0, 0]).collect();
+    for (c, list) in &cells {
+        for d in &half {
+            let Some(other) = cells.get(&[c[0].saturating_add(d[0]), c[1].saturating_add(d[1]), c[2].saturating_add(d[2])]) else { continue };
+            let (a, b) = (root(&mut parent, list[0] as usize), root(&mut parent, other[0] as usize));
+            if a == b {
+                continue;
+            }
+            if list.iter().any(|&k| other.iter().any(|&m| points[subset[m as usize]].distance_squared(points[subset[k as usize]]) < r2)) {
+                parent[a.max(b)] = a.min(b);
             }
         }
     }

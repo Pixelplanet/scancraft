@@ -13,6 +13,7 @@
 //!   --keep NAME=X,Y,Z   a keep click
 //!   --cut             isolate with Plane Cut at its automatic placement instead (up hint +Z)
 //!   --probe           only the evidence of the plane `find_table` finds (probe.rs)
+//!   --evidence        also print the evidence of the plane the library judged
 //!   --cache DIR       keep the scanned points there (scanning is the slow part)
 //!   --against DIR     compare the masks with those of an earlier run (its out dir)
 //!   --no-catalogue    skip the catalogue
@@ -83,6 +84,7 @@ struct Args {
     keeps: Vec<(String, Vec3)>,
     cut: bool,
     probe: bool,
+    evidence: bool,
     cache: Option<PathBuf>,
     against: Option<PathBuf>,
     jobs: usize,
@@ -116,6 +118,7 @@ fn parse() -> Option<Args> {
             "--keep" => a.keeps.push(point(&it.next()?)?),
             "--cut" => a.cut = true,
             "--probe" => a.probe = true,
+            "--evidence" => a.evidence = true,
             "--cache" => a.cache = Some(it.next()?.into()),
             "--against" => a.against = Some(it.next()?.into()),
             "--jobs" => a.jobs = it.next()?.parse().ok()?,
@@ -192,6 +195,9 @@ fn main() {
                 line += &format!(" | against: -{dropped} +{added}");
             }
         }
+        if args.evidence {
+            line += &evidence(item);
+        }
         if !item.note.is_empty() {
             line += &format!("\n      {}", item.note);
         }
@@ -227,6 +233,25 @@ fn run(item: &Item, args: &Args) -> Outcome {
     let object: Vec<bool> = checked.segmentation.labels.iter().map(|l| *l == SegmentLabel::Object).collect();
     let kept = object.iter().filter(|k| **k).count();
     Outcome { whole: kept == total, kept, object, unsure: checked.unsure.map(|u| format!("{u:?}")), seconds: t.elapsed().as_secs_f64() }
+}
+
+/// What the library found out about its plane.
+fn evidence(item: &Item) -> String {
+    let positions: Vec<Vec3> = item.points.iter().map(|p| Vec3::from(p.position)).collect();
+    let normals: Vec<Vec3> = item.points.iter().map(|p| Vec3::from(p.normal).normalize_or_zero()).collect();
+    let c = segment_object_checked(&positions, Some(&normals), &SegmentConfig::default(), None, None);
+    c.plane.map_or("\n      no plane".into(), |e| {
+        format!(
+            "\n      plane: {} on it, {:.2} beyond the piece, flat {:.2}, walled {:.2} of {} cells, {} below; {}",
+            e.band_points,
+            e.outside_share(),
+            e.flat_share,
+            e.walled,
+            e.boundary_cells,
+            e.below_points,
+            if c.segmentation.support.is_some() { "taken for the table" } else { "not taken" }
+        )
+    })
 }
 
 // ------------------------------------------------------------------------------------ inputs
