@@ -27,6 +27,9 @@ pub struct RefineReport {
     /// Observations left out as outliers (a sticker partly hidden or seen at a grazing angle
     /// measures its centre millimetres off).
     pub outliers: usize,
+    /// Suspect observations (flagged by the line-piece rules) left out of the refinement
+    /// entirely (review 2026-12-22, M3).
+    pub suspect_ignored: usize,
 }
 
 /// Least outlier limit, mm: an observation farther than this and than
@@ -44,7 +47,17 @@ pub const OUTLIER_MEDIANS: f32 = 4.0;
 /// The result is re-anchored to the original map frame (Kabsch over all markers) so the pass
 /// frame does not drift. Markers seen fewer than `min_observations` times (counting kept
 /// observations) are removed.
+///
+/// Observations flagged suspect (the line-piece rules distrust them) are removed from the frames
+/// first and take no part in positions, counts, pose fits or outlier statistics (review
+/// 2026-12-22, M3: back-filled suspect sightings moved and pruned Global Marker entries).
 pub fn refine_map(map: &mut MarkerMap, frames: &mut [FrameObservation], min_observations: u32, max_iterations: usize) -> RefineReport {
+    let mut suspect_ignored = 0usize;
+    for f in frames.iter_mut() {
+        let before = f.markers.len();
+        f.markers.retain(|(_, _, suspect)| !suspect);
+        suspect_ignored += before - f.markers.len();
+    }
     let before = map.len();
     map.prune(min_observations);
     let index: HashMap<u32, usize> = map.markers.iter().enumerate().map(|(i, m)| (m.id, i)).collect();
@@ -55,7 +68,7 @@ pub fn refine_map(map: &mut MarkerMap, frames: &mut [FrameObservation], min_obse
     let residual = |positions: &[Vec3], frames: &[FrameObservation], kept: &[Vec<bool>]| -> f32 {
         let (mut sq, mut n) = (0.0f64, 0usize);
         for (f, k) in frames.iter().zip(kept) {
-            for ((id, p), keep) in f.markers.iter().zip(k) {
+            for ((id, p, _), keep) in f.markers.iter().zip(k) {
                 if let (Some(&i), true) = (index.get(id), *keep) {
                     sq += f.pose.transform_point3(*p).distance_squared(positions[i]) as f64;
                     n += 1;
@@ -74,7 +87,7 @@ pub fn refine_map(map: &mut MarkerMap, frames: &mut [FrameObservation], min_obse
             // only if they are inliers (otherwise its pose is not trusted at all).
             let mut all: Vec<f32> = Vec::new();
             for f in frames.iter() {
-                for (id, p) in &f.markers {
+                for (id, p, _) in &f.markers {
                     if let Some(&i) = index.get(id) {
                         all.push(f.pose.transform_point3(*p).distance(positions[i]));
                     }
@@ -85,7 +98,7 @@ pub fn refine_map(map: &mut MarkerMap, frames: &mut [FrameObservation], min_obse
                 let median = *all.select_nth_unstable_by(mid, f32::total_cmp).1;
                 let limit = OUTLIER_MIN_MM.max(OUTLIER_MEDIANS * median);
                 for (f, k) in frames.iter().zip(kept.iter_mut()) {
-                    for ((id, p), keep) in f.markers.iter().zip(k.iter_mut()) {
+                    for ((id, p, _), keep) in f.markers.iter().zip(k.iter_mut()) {
                         *keep = index.get(id).is_some_and(|&i| f.pose.transform_point3(*p).distance(positions[i]) <= limit);
                     }
                 }
@@ -94,7 +107,7 @@ pub fn refine_map(map: &mut MarkerMap, frames: &mut [FrameObservation], min_obse
         // (a) poses.
         for (f, k) in frames.iter_mut().zip(&kept) {
             let (src, tgt): (Vec<Vec3>, Vec<Vec3>) =
-                f.markers.iter().zip(k).filter(|(_, keep)| **keep).filter_map(|((id, p), _)| index.get(id).map(|&i| (*p, positions[i]))).unzip();
+                f.markers.iter().zip(k).filter(|(_, keep)| **keep).filter_map(|((id, p, _), _)| index.get(id).map(|&i| (*p, positions[i]))).unzip();
             // Keep the old pose unless the fit really is better: with few, nearly collinear
             // points the SVD-based Kabsch can return a poor rotation.
             if let Some((q, t)) = kabsch_align(&src, &tgt) {
@@ -108,7 +121,7 @@ pub fn refine_map(map: &mut MarkerMap, frames: &mut [FrameObservation], min_obse
         // (b) positions.
         let mut sum = vec![(Vec3::ZERO, 0u32); positions.len()];
         for (f, k) in frames.iter().zip(&kept) {
-            for ((id, p), keep) in f.markers.iter().zip(k) {
+            for ((id, p, _), keep) in f.markers.iter().zip(k) {
                 if let (Some(&i), true) = (index.get(id), *keep) {
                     sum[i].0 += f.pose.transform_point3(*p);
                     sum[i].1 += 1;
@@ -132,7 +145,7 @@ pub fn refine_map(map: &mut MarkerMap, frames: &mut [FrameObservation], min_obse
     // Kept observations per marker: markers left with too few are removed.
     let mut counts = vec![0u32; positions.len()];
     for (f, k) in frames.iter().zip(&kept) {
-        for ((id, _), keep) in f.markers.iter().zip(k) {
+        for ((id, _, _), keep) in f.markers.iter().zip(k) {
             if let (Some(&i), true) = (index.get(id), *keep) {
                 counts[i] += 1;
             }
@@ -154,7 +167,7 @@ pub fn refine_map(map: &mut MarkerMap, frames: &mut [FrameObservation], min_obse
         m.observations = *n;
     }
     map.prune(min_observations);
-    RefineReport { rms_before_mm: rms_before, rms_after_mm: residual(&positions, frames, &kept), iterations, pruned: before - map.len(), outliers }
+    RefineReport { rms_before_mm: rms_before, rms_after_mm: residual(&positions, frames, &kept), iterations, pruned: before - map.len(), outliers, suspect_ignored }
 }
 
 /// Convenience wrapper for the two phases.
@@ -241,7 +254,7 @@ mod tests {
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| !(*i as u64 + f).is_multiple_of(3))
-                .map(|(i, p)| (i as u32, truth.inverse().transform_point3(*p) + noise() * 0.1))
+                .map(|(i, p)| (i as u32, truth.inverse().transform_point3(*p) + noise() * 0.1, false))
                 .collect();
             let rough = Transform::from_rotation_translation(truth.rotation, truth.translation + noise());
             frames.push(FrameObservation { frame_index: f, pose: rough, markers });
@@ -283,7 +296,7 @@ mod tests {
                 .map(|(i, p)| {
                     k += 1;
                     let off = if k % 7 == 0 { Vec3::new(2.0, 0.0, 0.0) } else { Vec3::ZERO };
-                    (i as u32, truth.inverse().transform_point3(*p) + noise() * 0.1 + off)
+                    (i as u32, truth.inverse().transform_point3(*p) + noise() * 0.1 + off, false)
                 })
                 .collect();
             frames.push(FrameObservation { frame_index: f, pose: truth, markers });
@@ -298,5 +311,33 @@ mod tests {
             }
         }
         assert!(worst < 0.1, "worst distance error {worst} mm");
+    }
+
+    /// Review 2026-12-22, M3: suspect observations must not move or prune map entries in the
+    /// refinement. A marker with 9 trusted observations on the spot and 30 suspect ones 2 mm off
+    /// stays put; the control (the same observations unflagged — the old behaviour) moves it
+    /// ~1.5 mm, which shows the test has teeth.
+    #[test]
+    fn refinement_ignores_suspect_observations() {
+        let true_pos = Vec3::new(10.0, 20.0, 30.0);
+        let run = |flag_suspect: bool| {
+            let mut map = MarkerMap::new();
+            let id = map.add(true_pos, 6.0);
+            map.markers[0].observations = 39;
+            let mut frames = Vec::new();
+            for f in 0..39u64 {
+                // Frames 0-8: trusted on the spot. Frames 9-38: suspect, 2 mm off.
+                let (p, suspect) = if f < 9 { (true_pos, false) } else { (true_pos + Vec3::new(2.0, 0.0, 0.0), flag_suspect) };
+                frames.push(FrameObservation { frame_index: f, pose: Transform::default(), markers: vec![(id, p, suspect)] });
+            }
+            let report = refine_map(&mut map, &mut frames, 2, 50);
+            let err = map.markers.iter().find(|m| m.id == id).map(|m| m.pos().distance(true_pos));
+            (err, report)
+        };
+        let (err, report) = run(true);
+        assert_eq!(report.suspect_ignored, 30, "the suspect observations are left out: {report:?}");
+        assert!(err.is_some_and(|e| e < 0.05), "the marker stays put: {err:?} mm off");
+        let (err, _) = run(false);
+        assert!(err.is_some_and(|e| e > 1.0), "control: unflagged, the same observations move the marker: {err:?} mm off");
     }
 }

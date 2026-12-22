@@ -319,12 +319,17 @@ impl SceneSplit {
     /// marker's zone, [`Zone::Static`] for the scene's (matched to the scene map, or below the
     /// turntable top).
     ///
+    /// `suspect` flags the markers the line-piece rules distrust (review 2026-12-22, M2): they
+    /// may be *recognised* as scene markers (taken out of the object's frame), but the scene fit
+    /// runs on trusted markers only, and a suspect marker never refines a scene position,
+    /// creates a scene entry, is followed or votes.
+    ///
     /// `object_guess` (world <- sensor, the last object pose; `None` while the tracker has not
     /// located itself in a seeded or stored map) places the markers in the object's world, where
     /// the zones are judged: the turntable's top and axis stay put there however the turntable
     /// turns, and a held scanner's motion is in the guess. (Judged in the sensor frame, a
     /// held scanner's sway put far turntable stickers below the top and out of the object.)
-    pub fn separate(&mut self, markers: &[Vec3], matching: &MatchConfig, frame_no: u64, object_guess: Option<&Transform>) -> Vec<Zone> {
+    pub fn separate(&mut self, markers: &[Vec3], suspect: &[bool], matching: &MatchConfig, frame_no: u64, object_guess: Option<&Transform>) -> Vec<Zone> {
         if !self.started {
             self.started = true;
             self.pose = Transform::default();
@@ -337,17 +342,20 @@ impl SceneSplit {
         let mut is_scene = vec![false; markers.len()];
         self.measured = false;
         let scene: Vec<Vec3> = self.scene_positions();
+        // The scene fit runs on trusted markers only (review 2026-12-22, M2).
+        let src: Vec<usize> = (0..markers.len()).filter(|&s| !suspect[s]).collect();
+        let src_pos: Vec<Vec3> = src.iter().map(|&s| markers[s]).collect();
         let fit = (scene.len() >= 3)
             // Four at least: three far table markers with a millimetre of depth noise tilted the
             // fit by 2.5 degrees, 20 mm at the sensor (simulator, 470 mm away).
-            .then(|| register_near_min(markers, &scene, matching, &predicted, 4, matching.guess_gate_mm))
+            .then(|| register_near_min(&src_pos, &scene, matching, &predicted, 4, matching.guess_gate_mm))
             .flatten()
             // A held scanner that moved on while too few scene markers were in view is beyond the
             // near search's gate when they come back: located again in the whole scene map (a few
             // tens of markers). Without this the scene pose froze for good in a held run at the
             // real turntable speed (simulator held-13, Global Marker step 2: 3.5 % of the fused
             // points table).
-            .or_else(|| (self.moved && scene.len() >= 4).then(|| register_global(markers, &scene, matching)).flatten().filter(|m| m.inliers() >= 4))
+            .or_else(|| (self.moved && scene.len() >= 4).then(|| register_global(&src_pos, &scene, matching)).flatten().filter(|m| m.inliers() >= 4))
             // Far table markers triangulate less precisely than near ones: a looser fit limit
             // than the object's, the inliers are within `inlier_mm` anyway.
             .filter(|m| m.rms_mm <= 1.0);
@@ -357,11 +365,22 @@ impl SceneSplit {
                 self.pose = m.transform;
                 self.measured = true;
                 for &(s, t) in &m.pairs {
+                    let s = src[s];
                     is_scene[s] = true;
                     let sm = &mut self.scene[t];
                     let n = sm.observations.min(50) as f32;
                     sm.position = (sm.position * n + m.transform.transform_point3(markers[s])) / (n + 1.0);
                     sm.observations += 1;
+                }
+                // Suspect markers are recognised against the scene map at the fitted pose; they
+                // refine nothing.
+                for s in 0..markers.len() {
+                    if suspect[s] && !is_scene[s] {
+                        let t = self.pose.transform_point3(markers[s]);
+                        if scene.iter().any(|q| q.distance(t) <= matching.inlier_mm) {
+                            is_scene[s] = true;
+                        }
+                    }
                 }
             }
             None => {
@@ -378,11 +397,12 @@ impl SceneSplit {
         }
         // "Scanner moved": the table's markers away from where they were at the start, in the
         // sensor frame, in several frames in a row (judged at the markers, not at the sensor: a
-        // small tilt of the fit is a large shift there).
+        // small tilt of the fit is a large shift there). Trusted scene markers only: a suspect
+        // marker must not vote on the scanner's motion (review 2026-12-22, M2).
         if self.measured {
             self.measured_once = true;
-            let shift = markers.iter().zip(&is_scene).filter(|(_, s)| **s).map(|(p, _)| self.pose.transform_point3(*p).distance(*p)).sum::<f32>()
-                / is_scene.iter().filter(|s| **s).count().max(1) as f32;
+            let scene_trusted: Vec<usize> = (0..markers.len()).filter(|&s| is_scene[s] && !suspect[s]).collect();
+            let shift = scene_trusted.iter().map(|&s| self.pose.transform_point3(markers[s]).distance(markers[s])).sum::<f32>() / scene_trusted.len().max(1) as f32;
             let turn = rotation_delta(&self.pose, &Transform::default()).to_degrees();
             // Entering "moved" takes MOVED_FRAMES frames beyond 3 mm / 1 degree, leaving it as many
             // frames back within 1 mm / 0.3 degrees.
@@ -403,9 +423,13 @@ impl SceneSplit {
         let world_region = self.region.zip(self.world_from_table).map(|(r, w)| r.transformed(&w));
         let world: Option<Vec<Vec3>> = object_guess.map(|g| markers.iter().map(|p| g.transform_point3(*p)).collect());
         if let (Some(r), Some(world), false) = (world_region, world.as_ref(), self.region_checked) {
+            // Trusted markers only: a suspect marker must not vote on the region either
+            // (review 2026-12-22, M2).
             let on_top = world
                 .iter()
-                .filter(|q| {
+                .enumerate()
+                .filter(|(s, _)| !suspect[*s])
+                .filter(|(_, q)| {
                     let q = **q;
                     let radial = (q - r.center) - r.normal * r.normal.dot(q - r.center);
                     (r.normal.dot(q) - r.offset).abs() <= r.plane_tol_mm && radial.length() <= r.radius_mm
@@ -463,8 +487,9 @@ impl SceneSplit {
         // Not while the scene pose is stale (a moved scanner, fewer than four scene markers this
         // frame): their table positions would be wrong, and a held scanner then filled the scene
         // map with copies of the same stickers (40 scene markers for 13 stickers, simulator).
+        // Suspect markers are never followed into the scene map (review 2026-12-22, M2).
         let fresh_pose = self.table_frame_valid();
-        for (_, p) in markers.iter().enumerate().filter(|(s, _)| fresh_pose && !is_scene[*s] && zones[*s] == Zone::Static) {
+        for (_, p) in markers.iter().enumerate().filter(|(s, _)| fresh_pose && !is_scene[*s] && zones[*s] == Zone::Static && !suspect[*s]) {
             let t = self.pose.transform_point3(*p);
             self.follow(None, t, frame_no, true, from_layers);
         }
@@ -542,12 +567,22 @@ impl SceneSplit {
     /// this frame, from the object's markers; `sensor` positions). Returns, per marker, what
     /// motion says, and the world positions of markers it found static (the caller drops object
     /// map markers there: they were mapped by mistake).
-    pub fn classify(&mut self, sensor: &[Vec3], object_pose: &Transform, frame_no: u64) -> (Vec<Option<Label>>, Vec<Vec3>) {
+    ///
+    /// `suspect` flags the markers the line-piece rules distrust (review 2026-12-22, M2): a
+    /// suspect marker may match a scene marker (labelled static, taken out of the object's
+    /// frame), but it is never followed, never labelled by motion and never added to the scene
+    /// map.
+    pub fn classify(&mut self, sensor: &[Vec3], suspect: &[bool], object_pose: &Transform, frame_no: u64) -> (Vec<Option<Label>>, Vec<Vec3>) {
         let mut labels = Vec::with_capacity(sensor.len());
         let mut found_static = Vec::new();
         // A stale table frame says nothing about motion (see `table_frame_valid`).
         let fresh_pose = self.table_frame_valid();
-        for p in sensor {
+        for (p, sus) in sensor.iter().zip(suspect.iter()) {
+            if *sus {
+                let on_scene = fresh_pose && self.scene.iter().any(|m| m.position.distance(self.pose.transform_point3(*p)) <= DECIDE_STILL_MM);
+                labels.push(on_scene.then_some(Label::Static));
+                continue;
+            }
             if !fresh_pose {
                 labels.push(self.label_of(object_pose.transform_point3(*p)));
                 continue;
@@ -793,7 +828,7 @@ mod tests {
     #[test]
     fn motion_over_a_long_baseline_labels_a_marker_and_small_steps_do_not() {
         let mut split = SceneSplit::new();
-        let _ = split.separate(&[], &MatchConfig::default(), 1, None);
+        let _ = split.separate(&[], &[], &MatchConfig::default(), 1, None);
         // A marker 100 mm from the axis on the turntable; the object pose turns 0.15 deg a frame
         // (real USB speed); the sensor and the table stand still.
         let mut label = None;
@@ -804,7 +839,7 @@ mod tests {
             // Sensor position of a point fixed on the turntable at (100, 0, 0) in the world.
             let sensor = object.inverse().transform_point3(Vec3::new(100.0, 0.0, 0.0));
             let noise = Vec3::new(((k * 7) % 5) as f32 * 0.08, ((k * 3) % 4) as f32 * 0.08, 0.0);
-            let (labels, _) = split.classify(&[sensor + noise], &object, k + 2);
+            let (labels, _) = split.classify(&[sensor + noise], &[false], &object, k + 2);
             if labels[0].is_some() && label.is_none() {
                 label = labels[0];
                 decided_at = k;
@@ -816,18 +851,18 @@ mod tests {
 
         // A static marker under the same turning object pose: static.
         let mut split = SceneSplit::new();
-        let _ = split.separate(&[], &MatchConfig::default(), 1, None);
+        let _ = split.separate(&[], &[], &MatchConfig::default(), 1, None);
         let mut found = Vec::new();
         for k in 0..200u64 {
             let angle = (0.15f32 * k as f32).to_radians();
             let object = Transform::from_rotation_translation(glam::Quat::from_rotation_z(-angle), Vec3::ZERO);
-            let (_, statics) = split.classify(&[Vec3::new(140.0, 0.0, -8.0)], &object, k + 2);
+            let (_, statics) = split.classify(&[Vec3::new(140.0, 0.0, -8.0)], &[false], &object, k + 2);
             found.extend(statics);
         }
         assert_eq!(found.len(), 1, "labelled static once, then in the scene map");
         assert_eq!(split.scene_positions().len(), 1);
         // From then on it is taken out of the frame before the object is searched.
-        let zones = split.separate(&[Vec3::new(140.0, 0.0, -8.0)], &MatchConfig::default(), 300, None);
+        let zones = split.separate(&[Vec3::new(140.0, 0.0, -8.0)], &[false], &MatchConfig::default(), 300, None);
         assert_eq!(zones, vec![Zone::Static]);
     }
 
@@ -849,7 +884,7 @@ mod tests {
         assert!(!split.wait_for_region(&markers), "two layers settle the region at once");
         let cfg = MatchConfig::default();
         for f in 1..=3 {
-            let zones = split.separate(&markers, &cfg, f, Some(&Transform::default()));
+            let zones = split.separate(&markers, &vec![false; markers.len()], &cfg, f, Some(&Transform::default()));
             assert!(zones[..4].iter().all(|z| *z == Zone::Object) && zones[4..].iter().all(|z| *z == Zone::Static), "frame {f}: {zones:?}");
         }
         assert_eq!(split.scene_positions().len(), 6);
@@ -858,7 +893,7 @@ mod tests {
         // once its top carries three markers the layer-seeded scene markers on it leave the scene.
         let depth = CarrierRegion { normal: -Vec3::Y, offset: -300.0, center: Vec3::new(60.0, 300.0, 0.0), radius_mm: 150.0, height_mm: 120.0, plane_tol_mm: 3.0 };
         split.set_region(Some(depth));
-        let zones = split.separate(&markers, &cfg, 4, Some(&Transform::default()));
+        let zones = split.separate(&markers, &vec![false; markers.len()], &cfg, 4, Some(&Transform::default()));
         assert!(zones.iter().all(|z| *z == Zone::Object), "turntable and box top are the object's: {zones:?}");
         assert!(split.scene_positions().is_empty() && split.scene_motion().is_none(), "the scene starts again");
         assert!(split.report().region);
@@ -872,11 +907,11 @@ mod tests {
         let mut split = SceneSplit::new();
         assert!(!split.wait_for_region(&turntable_and_table));
         for f in 1..=3 {
-            split.separate(&turntable_and_table, &cfg, f, Some(&Transform::default()));
+            split.separate(&turntable_and_table, &vec![false; turntable_and_table.len()], &cfg, f, Some(&Transform::default()));
         }
         assert_eq!(split.scene_positions().len(), 5, "the table layer");
         split.set_region(Some(depth));
-        let zones = split.separate(&turntable_and_table, &cfg, 4, Some(&Transform::default()));
+        let zones = split.separate(&turntable_and_table, &vec![false; turntable_and_table.len()], &cfg, 4, Some(&Transform::default()));
         assert_eq!(split.scene_positions().len(), 5, "kept: below the depth's top too");
         assert!(zones[..6].iter().all(|z| *z == Zone::Object) && zones[6..].iter().all(|z| *z == Zone::Static), "{zones:?}");
 
@@ -887,7 +922,7 @@ mod tests {
         let wrong = CarrierRegion { offset: -400.0, center: Vec3::new(60.0, 400.0, 0.0), ..depth };
         for f in 1..=REGION_CHECK_FRAMES as u64 + 2 {
             split.set_region(Some(wrong));
-            let zones = split.separate(&turntable_and_table, &cfg, f, Some(&Transform::default()));
+            let zones = split.separate(&turntable_and_table, &vec![false; turntable_and_table.len()], &cfg, f, Some(&Transform::default()));
             assert!(zones[..6].iter().all(|z| *z == Zone::Object) && zones[6..].iter().all(|z| *z == Zone::Static), "frame {f}: {zones:?}");
         }
         assert!(split.report().region);
@@ -913,7 +948,10 @@ mod tests {
             f.set(f.get() + 1);
             f.get()
         };
-        let step = |split: &mut SceneSplit, shift: Vec3| split.separate(&frame(shift), &cfg, next(), Some(&Transform::default()));
+        let step = |split: &mut SceneSplit, shift: Vec3| {
+            let f = frame(shift);
+            split.separate(&f, &vec![false; f.len()], &cfg, next(), Some(&Transform::default()))
+        };
         for _ in 0..3 {
             step(&mut split, Vec3::ZERO);
         }
@@ -944,7 +982,7 @@ mod tests {
         for k in 0..4 {
             let shift = Vec3::new(5.0 + k as f32, 0.0, 0.0);
             let view: Vec<Vec3> = table[..2].iter().chain(top.iter()).chain([new_sticker].iter()).map(|p| *p - shift).collect();
-            let zones = split.separate(&view, &cfg, next(), Some(&Transform::default()));
+            let zones = split.separate(&view, &vec![false; view.len()], &cfg, next(), Some(&Transform::default()));
             assert_eq!(zones[5], Zone::Static, "still below the top");
         }
         assert_eq!(split.scene_positions().len(), 6, "nothing added with a stale scene pose");
@@ -958,5 +996,62 @@ mod tests {
             step(&mut split, Vec3::new(0.3, 0.0, 0.0));
         }
         assert!(!split.report().scanner_moved, "back within 1 mm for five frames: still again");
+    }
+
+    /// Review 2026-12-22, M2: markers the line-piece rules distrust must not create scene
+    /// entries. Five pieces below the turntable top never enter the scene map when they are
+    /// flagged suspect in every frame (control: unflagged, they do). Three trusted stickers on
+    /// the top check the depth region first — an unchecked region zones nothing, and suspect
+    /// markers must not do the checking either.
+    #[test]
+    fn suspect_pieces_do_not_create_scene_markers() {
+        let region = CarrierRegion { normal: -Vec3::Y, offset: -300.0, center: Vec3::new(60.0, 300.0, 0.0), radius_mm: 40.0, height_mm: 120.0, plane_tol_mm: 3.0 };
+        let on_top: Vec<Vec3> = vec![Vec3::new(40.0, 300.0, 0.0), Vec3::new(60.0, 300.0, 10.0), Vec3::new(80.0, 300.0, -10.0)];
+        let pieces: Vec<Vec3> = (0..5).map(|k| Vec3::new(20.0 + 30.0 * k as f32, 310.0, 20.0 * (k % 2) as f32)).collect();
+        let cfg = MatchConfig::default();
+        let run = |suspect: bool| {
+            let mut split = SceneSplit::new();
+            split.set_region(Some(region));
+            let mut view = on_top.clone();
+            view.extend(pieces.iter().copied());
+            let mut flags = vec![false; on_top.len()];
+            flags.extend(vec![suspect; pieces.len()]);
+            for f in 1..=4u64 {
+                let zones = split.separate(&view, &flags, &cfg, f, Some(&Transform::default()));
+                assert!(zones[..on_top.len()].iter().all(|z| *z == Zone::Object), "frame {f}: on the top: {zones:?}");
+                assert!(zones[on_top.len()..].iter().all(|z| *z == Zone::Static), "frame {f}: below the top: {zones:?}");
+            }
+            split.scene_positions().len()
+        };
+        assert_eq!(run(true), 0, "suspect pieces never enter the scene map");
+        assert_eq!(run(false), 5, "control: unflagged pieces below the top do enter the scene map");
+    }
+
+    /// Review 2026-12-22, M2: a suspect marker must not be followed, labelled or voted in
+    /// `classify` either. A piece that stands still while the object pose turns would be
+    /// labelled static and added to the scene map; flagged suspect, it is left alone.
+    #[test]
+    fn suspect_pieces_do_not_vote_in_classify() {
+        let piece = Vec3::new(140.0, 0.0, -8.0);
+        let run = |suspect: bool| {
+            let mut split = SceneSplit::new();
+            let _ = split.separate(&[], &[], &MatchConfig::default(), 1, None);
+            let mut labelled = 0usize;
+            let mut statics = 0usize;
+            for k in 0..200u64 {
+                let angle = (0.15f32 * k as f32).to_radians();
+                let object = Transform::from_rotation_translation(glam::Quat::from_rotation_z(-angle), Vec3::ZERO);
+                let (labels, found) = split.classify(&[piece], &[suspect], &object, k + 2);
+                if labels[0].is_some() {
+                    labelled += 1;
+                }
+                statics += found.len();
+            }
+            (labelled, statics, split.scene_positions().len())
+        };
+        let (labelled, statics, scene) = run(true);
+        assert_eq!((labelled, statics, scene), (0, 0, 0), "a suspect piece is never followed, labelled or added to the scene");
+        let (labelled, statics, scene) = run(false);
+        assert!(labelled > 0 && statics > 0 && scene > 0, "control: an unflagged still piece is labelled static and added: {labelled} {statics} {scene}");
     }
 }

@@ -425,8 +425,10 @@ pub struct FrameObservation {
     pub frame_index: u64,
     /// World <- sensor at registration time.
     pub pose: Transform,
-    /// (map marker id, position in the sensor frame).
-    pub markers: Vec<(u32, Vec3)>,
+    /// (map marker id, position in the sensor frame, suspect flag). Suspect observations (the
+    /// line-piece rules distrust them) stay in the record but take no part in
+    /// [`crate::global::refine_map`].
+    pub markers: Vec<(u32, Vec3, bool)>,
 }
 
 /// Observations recorded by a tracker, shared with the app.
@@ -557,6 +559,13 @@ pub struct MarkerTracker {
     weak_turn: Option<WeakTurn>,
     /// Turntable passes: frames the first map waited for enough markers in the zones it may take.
     first_frame_waits: u32,
+    /// Frames the first map waited for enough *trusted* markers before building (review
+    /// 2026-12-22, M1: with fewer trusted than a fixed pose needs it waits instead of founding
+    /// the map on suspects).
+    first_map_waits: u32,
+    /// Map markers that joined on suspect evidence and must be confirmed by trusted sightings
+    /// (review 2026-12-22, H1/M5).
+    provisional: Vec<ProvisionalMarker>,
 }
 
 /// Angular travel between independent fits of the same weak marker group.
@@ -644,9 +653,82 @@ pub struct FoundedMarker {
     pub position: Vec3,
     /// Sightings that counted towards `new_marker_sightings` (1 for a first-map entry).
     pub trusted_sightings: u32,
-    /// Suspect sightings seen up to the join (not counted; 1 for a suspect first-map entry when
-    /// the first map fell back to the old behaviour).
+    /// Suspect sightings seen up to the join (not counted; 1 for a suspect first-map entry).
     pub suspect_sightings: u32,
+    /// Joined on suspect evidence alone: a provisional entry that carries the pose but is
+    /// dropped unless trusted sightings confirm it (review 2026-12-22, H1/M5).
+    pub provisional: bool,
+}
+
+/// A map marker that joined on suspect evidence: it carries the pose like any marker, but it is
+/// dropped unless trusted sightings confirm it (review 2026-12-22, H1/M1/M5).
+#[derive(Debug, Clone, Copy)]
+struct ProvisionalMarker {
+    id: u32,
+    /// Trusted matched sightings since joining (on frames that grow the map).
+    trusted_sightings: u32,
+    /// `frames_seen` of the last trusted sighting (of joining, when never trusted yet).
+    last_trusted_frame: u64,
+}
+
+/// Trusted matched sightings that confirm a provisional map marker (make it permanent).
+const PROVISIONAL_CONFIRM_SIGHTINGS: u32 = 3;
+
+/// Spare entries the first map keeps above `fixed_min_inliers` when suspect markers are
+/// available: losing one or two trusted markers must not cut the map below a fixed pose
+/// (review 2026-12-22, H1).
+const FIRST_MAP_MARGIN: usize = 2;
+
+/// The first map's entries from one frame's markers: every trusted marker permanently, and —
+/// while the trusted ones alone would leave the map below `min` + [`FIRST_MAP_MARGIN`] — up to
+/// that margin's worth of suspect markers (in detection order) as *provisional* entries.
+/// Returns the marker indices of (permanent, provisional) entries.
+///
+/// Review 2026-12-22, H1/M1: the old rule left suspects out as soon as `fixed_min_inliers`
+/// trusted markers remained, cutting the map to exactly four entries (losing one or two lost
+/// the pass), and with fewer trusted than that founded every suspect for good.
+fn first_map_split(markers: &[Marker3D], min: usize) -> (Vec<usize>, Vec<usize>) {
+    let permanent: Vec<usize> = markers.iter().enumerate().filter(|(_, m)| !m.suspect).map(|(i, _)| i).collect();
+    let mut provisional = Vec::new();
+    if permanent.len() < min + FIRST_MAP_MARGIN {
+        let needed = min + FIRST_MAP_MARGIN - permanent.len();
+        provisional = markers.iter().enumerate().filter(|(_, m)| m.suspect).take(needed).map(|(i, _)| i).collect();
+    }
+    (permanent, provisional)
+}
+
+/// Adds the first map's entries from `markers` (sensor frame) placed at `pose` (see
+/// [`first_map_split`]). Returns (marker index, map id, provisional) per added marker.
+#[allow(clippy::too_many_arguments)]
+fn add_first_map(
+    map: &mut MarkerMap,
+    markers: &[Marker3D],
+    pose: &Transform,
+    min: usize,
+    frames_seen: u64,
+    provisional: &mut Vec<ProvisionalMarker>,
+    founded: &mut Vec<FoundedMarker>,
+) -> Vec<(usize, u32, bool)> {
+    let (permanent, prov) = first_map_split(markers, min);
+    let mut added = Vec::with_capacity(permanent.len() + prov.len());
+    for (idx, is_prov) in permanent.iter().map(|&i| (i, false)).chain(prov.iter().map(|&i| (i, true))) {
+        let m = &markers[idx];
+        let pos = pose.transform_point3(m.position);
+        let id = map.add(pos, m.diameter_mm);
+        if is_prov {
+            provisional.push(ProvisionalMarker { id, trusted_sightings: 0, last_trusted_frame: frames_seen });
+        }
+        founded.push(FoundedMarker {
+            id,
+            frame: frames_seen,
+            position: pos,
+            trusted_sightings: u32::from(!m.suspect),
+            suspect_sightings: u32::from(m.suspect),
+            provisional: is_prov,
+        });
+        added.push((idx, id, is_prov));
+    }
+    added
 }
 
 /// A newcomer's sighting counts only when it is at least this far, in the sensor frame, from
@@ -859,6 +941,8 @@ impl MarkerTracker {
             two_set_bits: 0,
             weak_turn: None,
             first_frame_waits: 0,
+            first_map_waits: 0,
+            provisional: Vec::new(),
         }
     }
 
@@ -972,6 +1056,8 @@ impl MarkerTracker {
         self.unverified = None;
         self.newcomers.clear();
         self.founded.clear();
+        self.first_map_waits = 0;
+        self.provisional.clear();
     }
 
     /// Handle to the live map (keep it before boxing the tracker into a pipeline).
@@ -1147,6 +1233,7 @@ impl MarkerTracker {
         let (markers, mut zones) = match self.split.as_mut() {
             Some(split) => {
                 let positions: Vec<Vec3> = markers.iter().map(|m| m.position).collect();
+                let flags: Vec<bool> = markers.iter().map(|m| m.suspect).collect();
                 if split.wait_for_region(&positions) {
                     self.report.split = Some(*split.report());
                     return None;
@@ -1154,7 +1241,7 @@ impl MarkerTracker {
                 // The object's last pose places the markers in its world, where the turntable's
                 // top stays put; not before a seeded or stored map has located the scanner.
                 let located = self.track[0].is_some() || (self.mode == MapMode::Build && !self.seeded);
-                let all_zones = split.separate(&positions, &self.config.matching, self.frames_seen + 1, located.then_some(last_pose));
+                let all_zones = split.separate(&positions, &flags, &self.config.matching, self.frames_seen + 1, located.then_some(last_pose));
                 self.report.split = Some(*split.report());
                 let (mut kept, mut kept_dots, mut kept_zones) = (Vec::new(), Vec::new(), Vec::new());
                 for (i, (m, z)) in markers.into_iter().zip(all_zones).enumerate() {
@@ -1193,9 +1280,13 @@ impl MarkerTracker {
                 |z| *z != Zone::Static,
             ];
             let usable = |tier: fn(&Zone) -> bool| z.iter().filter(|z| tier(z)).count();
-            let tier = if usable(tiers[0]) >= min {
+            // Review 2026-12-22, L2: the tiers a pose can be built from count *trusted* markers,
+            // so a suspect cannot pick a tier (and found the map) while trusted markers wait in
+            // a wider one. The post-wait fallback still counts every marker so a pass can start.
+            let usable_trusted = |tier: fn(&Zone) -> bool| z.iter().zip(markers.iter()).filter(|(z, m)| tier(z) && !m.suspect).count();
+            let tier = if usable_trusted(tiers[0]) >= min {
                 tiers[0]
-            } else if usable(tiers[1]) >= min {
+            } else if usable_trusted(tiers[1]) >= min {
                 tiers[1]
             } else if self.first_frame_waits >= FIRST_FRAME_WAIT && usable(tiers[2]) >= min {
                 log::info!("marker tracking: too few markers on the turntable for the first map; taking all but the table's");
@@ -1213,23 +1304,27 @@ impl MarkerTracker {
         // Markers from a frame before the map existed: that frame's pose is now `last_pose`.
         if let Some(p) = self.pending.take() {
             if map.is_empty() && self.mode == MapMode::Build {
-                // Suspect mode: the first map leaves the markers the rules distrust out, as long
-                // as a fixed pose still has enough trusted ones; with fewer it is built as today.
+                let min = self.config.fixed_min_inliers;
                 let trusted = p.iter().filter(|m| !m.suspect).count();
-                let leave_out = trusted >= self.config.fixed_min_inliers && p.iter().any(|m| m.suspect);
-                for m in p.iter().filter(|m| !leave_out || !m.suspect) {
-                    let pos = last_pose.transform_point3(m.position);
-                    let id = map.add(pos, m.diameter_mm);
-                    self.founded.push(FoundedMarker {
-                        id,
-                        frame: self.frames_seen,
-                        position: pos,
-                        trusted_sightings: u32::from(!m.suspect),
-                        suspect_sightings: u32::from(m.suspect),
-                    });
+                let cur_trusted = markers.iter().filter(|m| !m.suspect).count();
+                // Review 2026-12-22, M1: with fewer trusted markers than a fixed pose needs,
+                // wait for a better frame (up to FIRST_FRAME_WAIT) instead of founding the map
+                // on suspects. The current frame wins whenever it can found a map at all: it is
+                // the freshest, and `last_pose` is its pose (the pending frame's markers placed
+                // at it would carry a frame of motion into the map). A turntable pass keeps its
+                // zone-filtered pending markers, and the pending frame wins when it has more
+                // trusted markers than the current one.
+                let use_current = self.split.is_none() && markers.len() >= min && cur_trusted >= trusted;
+                let build_from: &[Marker3D] = if use_current { &markers } else { &p };
+                let enough = build_from.iter().filter(|m| !m.suspect).count() >= min;
+                if !enough && build_from.len() >= min && self.first_map_waits < FIRST_FRAME_WAIT {
+                    self.first_map_waits += 1;
+                    self.pending = Some(if self.split.is_some() { p } else { markers.clone() });
+                    return None;
                 }
+                add_first_map(&mut map, build_from, last_pose, min, self.frames_seen, &mut self.provisional, &mut self.founded);
                 // That frame is the first pose on the track.
-                self.track = [Some((self.frames_seen - 1, *last_pose)), None];
+                self.track = [Some((if use_current { self.frames_seen } else { self.frames_seen - 1 }, *last_pose)), None];
             }
         }
         if markers.len() < 3 {
@@ -1261,39 +1356,30 @@ impl MarkerTracker {
                         split.note_object_pose(last_pose);
                     }
                 }
-                // Suspect mode: the first map leaves the markers the rules distrust out, as long
-                // as a fixed pose still has enough trusted ones; with fewer it is built as today
-                // (a laser mode needs a fixed pose to start at all).
+                // Review 2026-12-22, M1: with fewer trusted markers than a fixed pose needs,
+                // wait for a better frame instead of founding the map on suspects (a laser mode
+                // needs a fixed pose to start at all, so the wait is bounded by
+                // FIRST_FRAME_WAIT and then builds with provisional suspects).
                 let trusted = markers.iter().filter(|m| !m.suspect).count();
-                if trusted >= self.config.fixed_min_inliers && trusted < markers.len() {
-                    let suspects: Vec<bool> = markers.iter().map(|m| m.suspect).collect();
-                    let mut k = suspects.iter();
-                    markers.retain(|_| !*k.next().unwrap());
-                    let mut k = suspects.iter();
-                    self.marker_dots.retain(|_| !*k.next().unwrap());
+                if trusted < self.config.fixed_min_inliers && self.first_map_waits < FIRST_FRAME_WAIT {
+                    self.first_map_waits += 1;
+                    self.pending = Some(markers);
+                    return None;
                 }
-                let mut obs: Vec<(u32, Vec3)> = Vec::with_capacity(markers.len());
-                for m in &markers {
-                    let pos = last_pose.transform_point3(m.position);
-                    let id = map.add(pos, m.diameter_mm);
-                    self.founded.push(FoundedMarker {
-                        id,
-                        frame: self.frames_seen,
-                        position: pos,
-                        trusted_sightings: u32::from(!m.suspect),
-                        suspect_sightings: u32::from(m.suspect),
-                    });
-                    obs.push((id, m.position));
+                let added = add_first_map(&mut map, &markers, last_pose, self.config.fixed_min_inliers, self.frames_seen, &mut self.provisional, &mut self.founded);
+                let mut obs: Vec<(u32, Vec3, bool)> = Vec::with_capacity(added.len());
+                for &(i, id, _) in &added {
+                    obs.push((id, markers[i].position, markers[i].suspect));
                 }
                 if self.config.record_observations {
                     self.observations.lock().unwrap().push(FrameObservation { frame_index: frame.frame_index, pose: *last_pose, markers: obs.clone() });
                 }
                 self.report.map_size = map.len();
                 self.report.hint = Some(HintKind::Fixed);
-                self.report.inliers = markers.len();
-                // Every marker defines the map, so every one carries the (identity) pose.
-                let ids: Vec<u32> = obs.iter().map(|(id, _)| *id).collect();
-                let pairs: Vec<(usize, usize)> = (0..markers.len()).map(|i| (i, i)).collect();
+                self.report.inliers = added.len();
+                // Every added marker defines the map, so every one carries the (identity) pose.
+                let ids: Vec<u32> = added.iter().map(|&(_, id, _)| id).collect();
+                let pairs: Vec<(usize, usize)> = added.iter().enumerate().map(|(k, &(i, _, _))| (i, k)).collect();
                 drop(map);
                 self.mark_tracking(&pairs, &ids);
                 self.previous_pose = Some(*last_pose);
@@ -1385,14 +1471,22 @@ impl MarkerTracker {
                 };
                 if let Some((group, other_pose)) = static_group {
                     let to_table = compose(&split.pose(), &group.transform.inverse());
-                    let ids: Vec<u32> = group.pairs.iter().map(|&(_, t)| map.markers[t].id).collect();
-                    let scene: Vec<Vec3> = group.pairs.iter().map(|&(_, t)| to_table.transform_point3(map.markers[t].pos())).collect();
+                    // Review 2026-12-22, M2: a provisional entry (joined on suspect evidence) is
+                    // not moved to the scene map — suspects must not create scene markers.
+                    let pairs: Vec<(usize, usize)> = group
+                        .pairs
+                        .iter()
+                        .copied()
+                        .filter(|&(_, t)| !self.provisional.iter().any(|p| p.id == map.markers[t].id))
+                        .collect();
+                    let ids: Vec<u32> = pairs.iter().map(|&(_, t)| map.markers[t].id).collect();
+                    let scene: Vec<Vec3> = pairs.iter().map(|&(_, t)| to_table.transform_point3(map.markers[t].pos())).collect();
                     split.add_scene(&scene, self.config.merge_mm);
                     split.count_relabelled(ids.len());
                     map.markers.retain(|mm| !ids.contains(&mm.id));
                     log::info!("marker tracking: {} map markers moved with the table, not the turntable: now table markers", ids.len());
                     // This frame's markers of that group are the table's too.
-                    let drop: Vec<bool> = (0..markers.len()).map(|s| group.pairs.iter().any(|&(gs, _)| gs == s)).collect();
+                    let drop: Vec<bool> = (0..markers.len()).map(|s| pairs.iter().any(|&(gs, _)| gs == s)).collect();
                     for (s, d) in drop.iter().enumerate() {
                         if let (true, Some(dot)) = (*d, self.marker_dots.get(s).copied().flatten()) {
                             self.state.dots[dot].fixed = true;
@@ -1519,7 +1613,8 @@ impl MarkerTracker {
                     split.note_object_pose(&m.transform);
                     let unmatched: Vec<usize> = (0..markers.len()).filter(|s| !m.pairs.iter().any(|&(ps, _)| ps == *s)).collect();
                     let sensor: Vec<Vec3> = unmatched.iter().map(|&s| markers[s].position).collect();
-                    let (labels, statics) = split.classify(&sensor, &m.transform, self.frames_seen);
+                    let sensor_flags: Vec<bool> = unmatched.iter().map(|&s| markers[s].suspect).collect();
+                    let (labels, statics) = split.classify(&sensor, &sensor_flags, &m.transform, self.frames_seen);
                     purge = statics;
                     for (k, &s) in unmatched.iter().enumerate() {
                         allowed[s] = match labels[k] {
@@ -1537,11 +1632,12 @@ impl MarkerTracker {
             && ((kind == HintKind::Fixed && (!far || strong)) || (m.rms_mm <= self.config.grow_max_rms_mm && close));
         if grows {
             let ids = map_ids.clone();
-            let mut obs = Vec::with_capacity(markers.len());
+            let mut obs: Vec<(u32, Vec3, bool)> = Vec::with_capacity(markers.len());
             let mut matched = vec![false; markers.len()];
+            let mut confirmed: Vec<u32> = Vec::new();
             for &(s, t) in &m.pairs {
                 matched[s] = true;
-                obs.push((ids[t], markers[s].position));
+                obs.push((ids[t], markers[s].position, markers[s].suspect));
                 // A mixed map must retain a baseline for slow motion. Averaging the
                 // turning stickers into a still table fit erases part of their travel.
                 let ambiguous = self.split.as_ref().is_some_and(|split| !split.report().region && split.report().relabelled == 0);
@@ -1551,12 +1647,34 @@ impl MarkerTracker {
                 } else if self.mode == MapMode::Build {
                     map.observe(t, m.transform.transform_point3(markers[s].position), markers[s].diameter_mm);
                 }
+                // Review 2026-12-22, H1/M5: a provisional entry is confirmed by trusted
+                // sightings; suspect ones refine it like any known marker but never confirm it.
+                if self.mode == MapMode::Build && !markers[s].suspect {
+                    if let Some(p) = self.provisional.iter_mut().find(|p| p.id == ids[t]) {
+                        p.trusted_sightings += 1;
+                        p.last_trusted_frame = self.frames_seen;
+                        if p.trusted_sightings >= PROVISIONAL_CONFIRM_SIGHTINGS {
+                            confirmed.push(p.id);
+                        }
+                    }
+                }
+            }
+            if !confirmed.is_empty() {
+                self.provisional.retain(|p| !confirmed.contains(&p.id));
+                log::info!("marker tracking: {} provisional map markers confirmed by trusted sightings", confirmed.len());
             }
             if self.mode == MapMode::Build {
                 let frame_no = self.frames_seen;
                 let gap = self.config.new_marker_gap_frames.max(1);
                 self.newcomers.retain(|n| frame_no - n.last_frame <= gap);
                 let need = self.config.new_marker_sightings.max(1);
+                // Review 2026-12-22, M5: when the map markers carrying the pose have no spare
+                // left above what a fixed pose needs (the same margin the first map keeps,
+                // [`FIRST_MAP_MARGIN`]), a suspect detection may join at once as a provisional
+                // entry — it carries the pose but is dropped unless trusted sightings confirm
+                // it. Waiting for the fit to collapse first is too late: with few markers in
+                // view and a moving scanner the next frames have no fit at all.
+                let few_carrying = m.inliers() < self.config.fixed_min_inliers + FIRST_MAP_MARGIN;
                 for (s, mk) in markers.iter().enumerate().filter(|(s, _)| !matched[*s] && allowed[*s]) {
                     let w = m.transform.transform_point3(mk.position);
                     if map.markers.iter().any(|e| e.pos().distance(w) <= self.config.merge_mm) {
@@ -1570,20 +1688,30 @@ impl MarkerTracker {
                         .filter(|(_, n)| n.last_frame != frame_no && n.position.distance(w) <= self.config.merge_mm)
                         .min_by(|a, b| a.1.position.distance(w).total_cmp(&b.1.position.distance(w)))
                         .map(|(i, _)| i);
+                    if mk.suspect {
+                        // Review 2026-12-22, M4: a suspect sighting never founds or confirms a
+                        // new map marker — it creates no newcomer, keeps none alive past the
+                        // trusted gap and is not averaged into its position. It only counts in
+                        // the diagnostics of a newcomer it lands on, and joins provisionally
+                        // when few map markers carry the pose (M5).
+                        if let Some(i) = near {
+                            self.newcomers[i].suspect_sightings += 1;
+                            continue;
+                        }
+                        if few_carrying {
+                            let id = map.add(w, mk.diameter_mm);
+                            self.provisional.push(ProvisionalMarker { id, trusted_sightings: 0, last_trusted_frame: frame_no });
+                            self.founded.push(FoundedMarker { id, frame: frame_no, position: w, trusted_sightings: 0, suspect_sightings: 1, provisional: true });
+                            obs.push((id, mk.position, true));
+                            // The provisional entry supersedes any newcomer at the same place.
+                            self.newcomers.retain(|n| n.position.distance(w) > self.config.merge_mm);
+                        }
+                        continue;
+                    }
                     let i = match near {
                         Some(i) => {
                             let n = &mut self.newcomers[i];
                             n.last_frame = frame_no;
-                            if mk.suspect {
-                                // Suspect mode: a sighting the rules distrust keeps the newcomer
-                                // alive (last_frame, so the gap rule does not drop it) and is
-                                // recorded for the observations, but it is not counted towards
-                                // `new_marker_sightings` and not averaged into the position: a
-                                // suspect detection must not found or confirm a new map marker.
-                                n.suspect_sightings += 1;
-                                n.seen_in.push((frame.frame_index, mk.position));
-                                continue;
-                            }
                             if n.sightings > 0 && n.last_sensor.distance(mk.position) < NEWCOMER_MIN_SHIFT_MM {
                                 // Seen again from (nearly) the same place: kept alive, not counted.
                                 continue;
@@ -1600,8 +1728,8 @@ impl MarkerTracker {
                             self.newcomers.push(Newcomer {
                                 position: w,
                                 diameter_mm: mk.diameter_mm,
-                                sightings: u32::from(!mk.suspect),
-                                suspect_sightings: u32::from(mk.suspect),
+                                sightings: 1,
+                                suspect_sightings: 0,
                                 last_frame: frame_no,
                                 last_sensor: mk.position,
                                 seen_in: vec![(frame.frame_index, mk.position)],
@@ -1623,19 +1751,30 @@ impl MarkerTracker {
                             position: n.position,
                             trusted_sightings: n.sightings,
                             suspect_sightings: n.suspect_sightings,
+                            provisional: false,
                         });
-                        obs.push((id, markers[s].position));
+                        obs.push((id, markers[s].position, false));
                         if self.config.record_observations {
                             // The earlier sightings' frames were recorded already; add the marker
-                            // to them (the current frame is recorded below).
+                            // to them (the current frame is recorded below). Only trusted
+                            // sightings are in seen_in (review 2026-12-22, M3).
                             let mut recorded = self.observations.lock().unwrap();
                             for &(fi, p) in n.seen_in.iter().filter(|(fi, _)| *fi != frame.frame_index) {
                                 if let Some(o) = recorded.iter_mut().rev().find(|o| o.frame_index == fi) {
-                                    o.markers.push((id, p));
+                                    o.markers.push((id, p, false));
                                 }
                             }
                         }
                     }
+                }
+                // Review 2026-12-22, H1: drop provisional entries that trusted sightings did not
+                // confirm within the newcomer gap. Done here, after the match loop, because
+                // m.pairs indexes the map; markers are removed by id.
+                let expired: Vec<u32> = self.provisional.iter().filter(|p| frame_no.saturating_sub(p.last_trusted_frame) > gap).map(|p| p.id).collect();
+                if !expired.is_empty() {
+                    self.provisional.retain(|p| !expired.contains(&p.id));
+                    map.markers.retain(|mm| !expired.contains(&mm.id));
+                    log::info!("marker tracking: {} provisional map markers dropped (no trusted sighting within {gap} frames)", expired.len());
                 }
             }
             if self.config.record_observations {
@@ -2365,7 +2504,7 @@ pub(crate) mod tests {
         let joined = map.markers.iter().find(|m| m.pos().distance(real) < 1.0).expect("the real marker joined");
         assert!(joined.observations >= cfg.new_marker_sightings, "count {} carries the sightings", joined.observations);
         let obs = tracker.observations();
-        let frames_with_it = obs.lock().unwrap().iter().filter(|o| o.markers.iter().any(|(id, _)| *id == joined.id)).count();
+        let frames_with_it = obs.lock().unwrap().iter().filter(|o| o.markers.iter().any(|(id, ..)| *id == joined.id)).count();
         assert!(frames_with_it as u32 >= cfg.new_marker_sightings, "the earlier sightings are in the observations: {frames_with_it}");
     }
 
@@ -3237,7 +3376,7 @@ pub(crate) mod tests {
             let ids = base_ids(t);
             let obs = t.observations();
             let obs = obs.lock().unwrap();
-            obs.iter().map(|o| o.markers.iter().filter(|(id, _)| ids.contains(id)).count()).collect()
+            obs.iter().map(|o| o.markers.iter().filter(|(id, ..)| ids.contains(id)).count()).collect()
         };
         let (off_real, sus_real) = (per_frame_real(&off_tracker), per_frame_real(&sus_tracker));
         for (i, (&a, &b)) in off_real.iter().zip(&sus_real).enumerate() {
@@ -3307,39 +3446,39 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_first_map_leaves_suspect_markers_out_while_a_fixed_pose_keeps_enough_trusted_ones() {
+    fn the_first_map_takes_trusted_markers_permanent_and_suspects_provisional() {
         let cfg = MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..Default::default() };
         let base = hand_base();
 
-        // Four trusted of six: enough for a fixed pose, so the two suspects stay out.
-        let mut tracker = MarkerTracker::new(cfg.clone());
+        // Four trusted of six: enough for a fixed pose. The two suspects join as provisional
+        // entries (the margin over fixed_min_inliers) — not permanent ones, and not left out
+        // (the old rule cut the map to exactly the four trusted markers, H1).
+        let mut tracker = MarkerTracker::new(cfg);
         let (f, d) = hand_detection(&base, &Transform::default(), 0, &[false, true, false, true, false, false]);
         let hint = tracker.estimate_detected(&f, d, &Transform::default());
         assert_eq!(hint.map(|h| h.kind), Some(HintKind::Fixed), "{:?}", tracker.report());
-        assert_eq!(tracker.report().inliers, 4);
+        assert_eq!(tracker.report().inliers, 6);
         let map = tracker.map();
         let map = map.lock().unwrap();
-        assert_eq!(map.len(), 4, "the first map takes only the trusted markers: {:?}", map.markers);
+        assert_eq!(map.len(), 6, "4 trusted + 2 provisional suspects: {:?}", map.markers);
         for m in &map.markers {
-            let trusted = [base[0], base[2], base[4], base[5]];
-            assert!(trusted.iter().any(|p| p.distance(m.pos()) < 1e-3), "map marker {:?} is a trusted one", m.pos());
-            assert!(base[1].distance(m.pos()) > 1.0 && base[3].distance(m.pos()) > 1.0, "suspect {:?} stayed out", m.pos());
+            assert!(base.iter().any(|p| p.distance(m.pos()) < 1e-3), "map marker {:?} is one of the six", m.pos());
         }
         drop(map);
         let founded = tracker.founded_markers();
-        assert_eq!(founded.len(), 4);
-        assert!(founded.iter().all(|f| f.trusted_sightings == 1 && f.suspect_sightings == 0), "{founded:?}");
-
-        // Three trusted of five: not enough for a fixed pose without the suspects, so the first
-        // map is built as today, from all five.
-        let mut tracker = MarkerTracker::new(cfg);
-        let five: Vec<Vec3> = base[..5].to_vec();
-        let (f, d) = hand_detection(&five, &Transform::default(), 0, &[false, true, false, true, false]);
-        let hint = tracker.estimate_detected(&f, d, &Transform::default());
-        assert_eq!(hint.map(|h| h.kind), Some(HintKind::Fixed));
-        let map = tracker.map();
-        assert_eq!(map.lock().unwrap().len(), 5, "with only three trusted the old behaviour builds the map from all five");
-        assert_eq!(tracker.founded_markers().len(), 5);
+        assert_eq!(founded.len(), 6);
+        let permanent: Vec<_> = founded.iter().filter(|f| !f.provisional).collect();
+        let provisional: Vec<_> = founded.iter().filter(|f| f.provisional).collect();
+        assert_eq!((permanent.len(), provisional.len()), (4, 2), "{founded:?}");
+        assert!(permanent.iter().all(|f| f.trusted_sightings == 1 && f.suspect_sightings == 0), "{founded:?}");
+        assert!(provisional.iter().all(|f| f.trusted_sightings == 0 && f.suspect_sightings == 1), "{founded:?}");
+        for f in provisional {
+            assert!(
+                base[1].distance(f.position) < 1e-3 || base[3].distance(f.position) < 1e-3,
+                "the provisional entries are the suspect markers: {:?}",
+                f.position
+            );
+        }
     }
 
     #[test]
@@ -3403,13 +3542,14 @@ pub(crate) mod tests {
             assert_eq!(f.frame, 1 + need as u64, "rules off: {name} joins on the {need}th sighting: {f:?}");
         }
 
-        // Suspect mode: `half` (suspect on odd frames) still joins, one trusted sighting every
-        // two frames -> twice as late; `always` (suspect every frame) never joins; `gap` joins
-        // after its trusted sightings, kept alive through an 11-frame suspect stretch by their
-        // last_frame updates, with all of them recorded and none averaged into the position.
+        // Suspect mode (review 2026-12-22, M4): `half` (suspect on odd frames) still joins on
+        // its trusted sightings, one every two frames -> twice as late; `always` (suspect every
+        // frame) never joins; `gap` loses its newcomer during the 11-frame suspect stretch (the
+        // suspect sightings no longer keep it alive past the trusted gap) and rejoins on its
+        // later trusted sightings, with none of the suspect sightings averaged in.
         let f_half = near(&suspect_tracker, half).expect("suspect in half of its frames still joins");
         assert_eq!(f_half.trusted_sightings, need);
-        assert_eq!(f_half.suspect_sightings, need, "the odd frames were seen and recorded as suspect: {f_half:?}");
+        assert_eq!(f_half.suspect_sightings, 4, "the odd frames 3-9 landed on the newcomer (frame 1 had none yet): {f_half:?}");
         let off_half = near(&off_tracker, half).unwrap();
         assert_eq!(f_half.frame, off_half.frame + need as u64, "joins twice as late as with the rules off: {f_half:?} vs {off_half:?}");
 
@@ -3418,29 +3558,35 @@ pub(crate) mod tests {
 
         let f_gap = near(&suspect_tracker, gap).expect("the gap candidate joins on its trusted sightings");
         assert_eq!(f_gap.trusted_sightings, need);
-        assert_eq!(f_gap.suspect_sightings, 11, "the 11 suspect sightings are recorded: {f_gap:?}");
-        assert_eq!(f_gap.frame, 17, "joins on the 5th trusted sighting (frame 1, then 13-16): {f_gap:?}");
+        assert_eq!(f_gap.suspect_sightings, 0, "the rejoined newcomer saw trusted sightings only: {f_gap:?}");
+        assert_eq!(f_gap.frame, 18, "newcomer from frame 1 expired in the stretch, re-created at 13, joins at 17: {f_gap:?}");
         assert!(f_gap.position.distance(gap) < 1.0, "suspect sightings are not averaged into the position: {:?} vs {gap:?}", f_gap.position);
         assert!(map_has(&suspect_tracker, gap));
 
-        // The suspect sightings are in the observations (seen_in), not only the counted ones:
-        // both candidates appear in every frame they were seen in (1..=20), although only 5
-        // sightings counted - without the back-fill they would appear only from the join on.
+        // Review 2026-12-22, M3: only trusted sightings are recorded (seen_in is trusted-only).
+        // The gap candidate appears in its trusted frames (1, then 13 on) and never in the
+        // suspect stretch 2..=12; the half candidate in its trusted frames and from its join
+        // on, never in the odd pre-join frames.
         let obs = suspect_tracker.observations();
         let obs = obs.lock().unwrap();
         let gap_id = suspect_tracker.map().lock().unwrap().markers.iter().find(|m| m.pos().distance(gap) < 3.0).map(|m| m.id);
         let half_id = suspect_tracker.map().lock().unwrap().markers.iter().find(|m| m.pos().distance(half) < 3.0).map(|m| m.id);
-        for (name, id) in [("gap", gap_id), ("half", half_id)] {
-            let id = id.unwrap_or_else(|| panic!("{name} is in the map"));
-            let frames_with = obs.iter().filter(|o| o.markers.iter().any(|(mid, _)| *mid == id)).count();
-            assert_eq!(frames_with, (frames - 1) as usize, "{name}: every sighting (trusted and suspect) is in the observations");
-        }
+        let frames_with = |id: u32| -> Vec<u64> {
+            obs.iter().filter(|o| o.markers.iter().any(|(mid, ..)| *mid == id)).map(|o| o.frame_index).collect()
+        };
+        let gap_id = gap_id.unwrap_or_else(|| panic!("gap is in the map"));
+        let half_id = half_id.unwrap_or_else(|| panic!("half is in the map"));
+        let gap_frames = frames_with(gap_id);
+        assert!(!gap_frames.iter().any(|fi| (1..=12).contains(fi)), "no pre-join frame records the gap candidate (its first newcomer expired in the stretch): {gap_frames:?}");
+        assert_eq!(gap_frames, (13..=20).collect::<Vec<u64>>(), "the rejoined newcomer's trusted frames, the join and the matched frames: {gap_frames:?}");
+        let half_frames = frames_with(half_id);
+        assert!(!half_frames.iter().any(|fi| [1u64, 3, 5, 7, 9].contains(fi)), "no odd pre-join frame records the half candidate: {half_frames:?}");
+        assert_eq!(half_frames.len(), 15, "trusted frames 2,4,6,8 and 10..=20: {half_frames:?}");
         eprintln!(
-            "suspect mode: half joins frame {} (rules off {}), gap joins frame {} with {} suspect sightings recorded, always never joins",
+            "suspect mode: half joins frame {} (rules off {}), gap joins frame {} after its newcomer expired in the suspect stretch, always never joins",
             f_half.frame,
             off_half.frame,
-            f_gap.frame,
-            f_gap.suspect_sightings
+            f_gap.frame
         );
     }
 
@@ -3466,5 +3612,252 @@ pub(crate) mod tests {
                 eprintln!("{limits:?}: map {n_map}, {n_src} unmatched: {:.2} ms", t0.elapsed().as_secs_f64() * 200.0);
             }
         }
+    }
+
+    /// Review 2026-12-22, H1: the first map must not be cut to exactly `fixed_min_inliers`
+    /// trusted markers, or losing one or two of them loses the pass. Four trusted + four
+    /// suspect stickers in frame 0, one trusted hidden from frame 2: the suspects carry the
+    /// pose as provisional entries until trusted sightings confirm them.
+    #[test]
+    fn the_first_map_keeps_spare_markers_so_losing_trusted_ones_does_not_lose_the_pass() {
+        let cfg = MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..Default::default() };
+        // 8 stickers: indices 0-3 trusted, 4-7 suspect in frame 0.
+        let world: Vec<Vec3> = (0..8).map(|k| Vec3::new(40.0 * k as f32, 300.0, if k % 2 == 0 { 40.0 } else { -40.0 })).collect();
+        let run = |flag_always: bool| {
+            let mut tracker = MarkerTracker::new(cfg.clone());
+            let mut last = Transform::default();
+            let (mut fixed, mut first_map_len) = (0usize, 0usize);
+            for i in 0..40u64 {
+                let truth = pose(0.0, 0.0, 0.0, Vec3::new(2.0 * i as f32, 0.0, 0.0));
+                let mut pts = Vec::new();
+                let mut flags = Vec::new();
+                for (k, p) in world.iter().enumerate() {
+                    if k == 0 && i >= 2 {
+                        continue; // one trusted sticker hidden from frame 2
+                    }
+                    pts.push(*p);
+                    // Stickers 4-7 are suspect in frame 0 and on even frames (trusted on odd
+                    // ones), or in every frame when `flag_always`.
+                    flags.push(k >= 4 && (flag_always || i % 2 == 0));
+                }
+                let (f, d) = hand_detection(&pts, &truth, i, &flags);
+                let hint = tracker.estimate_detected(&f, d, &last);
+                if i == 0 {
+                    first_map_len = tracker.map().lock().unwrap().len();
+                }
+                if let Some(h) = &hint {
+                    last = h.pose;
+                    if h.kind == HintKind::Fixed {
+                        fixed += 1;
+                    }
+                }
+            }
+            (first_map_len, fixed)
+        };
+        // Flagged every other frame: trusted sightings confirm the provisional entries.
+        let (len0, fixed) = run(false);
+        assert_eq!(len0, 6, "frame 0: 4 trusted + 2 suspect provisional entries (a margin over fixed_min_inliers)");
+        assert_eq!(fixed, 40, "every frame keeps a fixed pose with a trusted sticker hidden");
+        // Flagged in every frame: never confirmed, but provisional while few map markers are in view.
+        let (len0, fixed) = run(true);
+        assert_eq!(len0, 6);
+        assert!(fixed >= 30, "always-suspect stickers still carry the pose provisionally: {fixed}/40 fixed frames");
+    }
+
+    /// Review 2026-12-22, M1: with fewer trusted markers than a fixed pose needs, the first map
+    /// waits for a better frame instead of founding every suspect for good.
+    #[test]
+    fn the_first_map_waits_for_trusted_markers_instead_of_founding_suspects() {
+        let cfg = MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..Default::default() };
+        let trusted: Vec<Vec3> = (0..8).map(|k| Vec3::new(40.0 * k as f32, 300.0, if k % 2 == 0 { 40.0 } else { -40.0 })).collect();
+        let suspects: Vec<Vec3> = (0..5).map(|k| Vec3::new(20.0 + 40.0 * k as f32, 320.0, 100.0)).collect();
+
+        // Frame 0: 3 trusted + 5 suspects. It must wait, not found the map on the suspects.
+        let mut tracker = MarkerTracker::new(cfg);
+        let last = Transform::default();
+        let mut pts = trusted[..3].to_vec();
+        pts.extend(suspects.iter().copied());
+        let flags: Vec<bool> = vec![false, false, false, true, true, true, true, true];
+        let (f, d) = hand_detection(&pts, &Transform::default(), 0, &flags);
+        let hint = tracker.estimate_detected(&f, d, &last);
+        assert_eq!(hint.map(|h| h.kind), None, "frame 0 with only 3 trusted markers waits for a better frame");
+        assert_eq!(tracker.map().lock().unwrap().len(), 0, "no map is founded on the suspects");
+
+        // Frame 1: 8 trusted -> the map is built from them, with no suspect entry.
+        let (f, d) = hand_detection(&trusted, &Transform::default(), 1, &vec![false; 8]);
+        let hint = tracker.estimate_detected(&f, d, &last);
+        assert_eq!(hint.map(|h| h.kind), Some(HintKind::Fixed));
+        let map = tracker.map();
+        let map = map.lock().unwrap();
+        assert_eq!(map.len(), 8, "the map comes from the trusted frame: {:?}", map.markers);
+        for m in &map.markers {
+            assert!(suspects.iter().all(|p| p.distance(m.pos()) > 3.0), "no suspect founded the map: {:?}", m.pos());
+        }
+    }
+
+    /// Review 2026-12-22, M1, wait expiry: when no frame brings enough trusted markers, the
+    /// first map takes the trusted ones plus only as many suspects as the margin needs, as
+    /// provisional entries (dropped unless trusted sightings confirm them).
+    #[test]
+    fn the_first_map_wait_expires_into_trusted_plus_provisional_suspects() {
+        let cfg = MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..Default::default() };
+        let mut tracker = MarkerTracker::new(cfg);
+        let base: Vec<Vec3> = (0..3).map(|k| Vec3::new(60.0 * k as f32, 300.0, 40.0)).collect();
+        let suspects: Vec<Vec3> = (0..5).map(|k| Vec3::new(20.0 + 40.0 * k as f32, 320.0, 100.0)).collect();
+        let mut hints = Vec::new();
+        for i in 0..20u64 {
+            let truth = pose(0.0, 0.0, 0.0, Vec3::new(2.0 * i as f32, 0.0, 0.0));
+            let mut pts = base.clone();
+            pts.extend(suspects.iter().copied());
+            let flags: Vec<bool> = vec![false, false, false, true, true, true, true, true];
+            let (f, d) = hand_detection(&pts, &truth, i, &flags);
+            // The slam tracker follows the scene geometry on its own, so `last_pose` tracks the
+            // truth even while the marker tracker waits and returns no hint (a hand-built run
+            // has no geometry; feeding the hint-driven pose instead would freeze it and shift
+            // the whole map by the motion of the wait).
+            let hint = tracker.estimate_detected(&f, d, &truth);
+            hints.push(hint.map(|h| h.kind));
+        }
+        assert!(hints[..FIRST_FRAME_WAIT as usize].iter().all(|h| h.is_none()), "waits up to FIRST_FRAME_WAIT frames for trusted markers: {hints:?}");
+        let map = tracker.map();
+        let map = map.lock().unwrap();
+        assert_eq!(map.len(), 6, "3 trusted + 3 provisional suspects (the margin over fixed_min_inliers): {:?}", map.markers);
+        assert!(base.iter().all(|p| map.markers.iter().any(|m| m.pos().distance(*p) < 3.0)), "the trusted markers are in: {:?}", map.markers);
+        let suspect_entries = map.markers.iter().filter(|m| suspects.iter().any(|p| p.distance(m.pos()) < 3.0)).count();
+        assert_eq!(suspect_entries, 3, "only as many suspects as the margin needs: {:?}", map.markers);
+    }
+
+    /// Review 2026-12-22, M4: suspect sightings must not keep a newcomer alive past the
+    /// trusted-sighting gap. A piece trusted one frame in twelve never joins (reject mode
+    /// never adds it either).
+    #[test]
+    fn suspect_sightings_do_not_keep_a_newcomer_alive_past_the_trusted_gap() {
+        let cfg = MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..Default::default() };
+        let base = hand_base();
+        let piece = Vec3::new(150.0, 300.0, 130.0);
+        let mut tracker = MarkerTracker::new(cfg);
+        let mut last = Transform::default();
+        for i in 0..60u64 {
+            let truth = pose(0.0, 0.0, 0.0, Vec3::new(2.0 * i as f32, 0.0, 0.0));
+            let mut pts = base.clone();
+            pts.push(piece);
+            // Trusted on frames 1, 13, 25, 37, 49; suspect in every other frame (frame 0 too).
+            let trusted_sighting = i >= 1 && (i - 1) % 12 == 0;
+            let mut flags = vec![false; base.len()];
+            flags.push(!trusted_sighting);
+            let (f, d) = hand_detection(&pts, &truth, i, &flags);
+            let hint = tracker.estimate_detected(&f, d, &last);
+            if let Some(h) = &hint {
+                last = h.pose;
+            }
+        }
+        let map = tracker.map();
+        let map = map.lock().unwrap();
+        assert!(!map.markers.iter().any(|m| m.pos().distance(piece) < 3.0), "a piece trusted 1 frame in 12 never joins: {:?}", map.markers);
+        assert!(!tracker.founded_markers().iter().any(|f| f.position.distance(piece) < 3.0), "no founded entry: {:?}", tracker.founded_markers());
+    }
+
+    /// Review 2026-12-22, M5: with few markers in view and a moving scanner, late joins must
+    /// not cost fixed frames. A long strip of real stickers, the scanner moving along it at
+    /// 5 mm/frame, each sticker suspect at random in 75 % of its frames: suspect mode loses
+    /// only a small fraction of frames (rules off: none).
+    #[test]
+    fn a_moving_scanner_with_mostly_suspect_stickers_keeps_its_fixed_poses() {
+        let cfg = MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..Default::default() };
+        // A long strip of stickers along +X (about 25 mm apart, irregular so no shifted or
+        // flipped copy of the layout matches itself); the scanner travels along it.
+        let mut layout = crate::detect::tests::Lcg(11);
+        let strip: Vec<Vec3> = (0..60)
+            .map(|k| {
+                Vec3::new(
+                    25.0 * k as f32 + layout.next_f32() * 9.0,
+                    300.0 + layout.next_f32() * 7.0,
+                    (if k % 2 == 0 { 30.0 } else { -30.0 }) + layout.next_f32() * 9.0,
+                )
+            })
+            .collect();
+        let run = |suspect_share: f32| {
+            let mut tracker = MarkerTracker::new(cfg.clone());
+            let mut last = Transform::default();
+            let mut rng = crate::detect::tests::Lcg(7);
+            let (mut lost, frames) = (0usize, 240u64);
+            for i in 0..frames {
+                let x = 200.0 + 5.0 * i as f32;
+                let truth = pose(0.0, 0.0, 0.0, Vec3::new(x, 0.0, 0.0));
+                let mut pts = Vec::new();
+                let mut flags = Vec::new();
+                for p in &strip {
+                    if (p.x - x).abs() > 75.0 {
+                        continue; // in view
+                    }
+                    pts.push(*p);
+                    // Frame 0 stays trusted so the first map starts (M1 is tested separately).
+                    flags.push(i > 0 && suspect_share > 0.0 && rng.next_f32() < suspect_share);
+                }
+                let (f, d) = hand_detection(&pts, &truth, i, &flags);
+                let hint = tracker.estimate_detected(&f, d, &last);
+                match &hint {
+                    Some(h) => {
+                        last = h.pose;
+                        if h.kind != HintKind::Fixed {
+                            lost += 1;
+                        }
+                    }
+                    None => lost += 1,
+                }
+            }
+            (lost, frames, tracker)
+        };
+        let (lost_off, _, _) = run(0.0);
+        assert_eq!(lost_off, 0, "rules off loses no frame");
+        let (lost_sus, frames, tracker) = run(0.75);
+        eprintln!(
+            "moving strip: rules off {lost_off}/{frames} frames without a fixed pose, 75% suspect {lost_sus}/{frames}, map {} entries",
+            tracker.map().lock().unwrap().len()
+        );
+        assert!(lost_sus * 20 <= frames as usize, "75% suspect loses at most 5% of the frames: {lost_sus}/{frames}");
+    }
+
+    /// Review 2026-12-22, M3: suspect sightings of a newcomer must not be written into the
+    /// recorded observations (back-filled at full weight, they moved Global Marker entries in
+    /// refinement). Only trusted sightings are recorded; matched suspect sightings carry their
+    /// flag instead.
+    #[test]
+    fn suspect_sightings_are_not_backfilled_into_the_recorded_observations() {
+        let cfg = MarkerTrackerConfig { right_cx_offset: Some(OFFSET), record_observations: true, ..Default::default() };
+        let base = hand_base();
+        let piece = Vec3::new(150.0, 300.0, 130.0);
+        let mut tracker = MarkerTracker::new(cfg);
+        let mut last = Transform::default();
+        for i in 0..50u64 {
+            let truth = pose(0.0, 0.0, 0.0, Vec3::new(2.0 * i as f32, 0.0, 0.0));
+            let mut pts = base.clone();
+            let mut flags = vec![false; base.len()];
+            // Frame 0 and frames 1-30: suspect (1-30 at +2 mm, a wrong pairing). Frames 31-45:
+            // trusted on the spot. Frames 46-49: suspect on the spot (matched once mapped).
+            let (pos, suspect) = match i {
+                1..=30 => (piece + Vec3::new(2.0, 0.0, 0.0), true),
+                46..=49 => (piece, true),
+                _ => (piece, i == 0),
+            };
+            pts.push(pos);
+            flags.push(suspect);
+            let (f, d) = hand_detection(&pts, &truth, i, &flags);
+            let hint = tracker.estimate_detected(&f, d, &last);
+            if let Some(h) = &hint {
+                last = h.pose;
+            }
+        }
+        let map = tracker.map();
+        let piece_id = map.lock().unwrap().markers.iter().find(|m| m.pos().distance(piece) < 3.0).map(|m| m.id);
+        let piece_id = piece_id.expect("the piece joins on its trusted sightings");
+        let obs = tracker.observations();
+        let obs = obs.lock().unwrap();
+        let recorded: Vec<u64> = obs.iter().filter(|o| o.markers.iter().any(|(id, ..)| *id == piece_id)).map(|o| o.frame_index).collect();
+        // Trusted sightings: frames 31-45 (15). The 30 suspect sightings at +2 mm (frames 1-30)
+        // and the suspect frame 0 are not back-filled; the matched suspect frames 46-49 are
+        // recorded with their flag (checked in the flag-carrying form of this test).
+        assert_eq!(recorded.len(), 15 + 4, "only trusted sightings plus matched ones are recorded: {recorded:?}");
+        assert!(recorded.iter().all(|fi| *fi >= 31), "no suspect sighting is back-filled: {recorded:?}");
     }
 }

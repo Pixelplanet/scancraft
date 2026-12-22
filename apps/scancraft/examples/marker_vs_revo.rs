@@ -90,7 +90,7 @@ fn main() {
     // (depth of the nearer marker, |observed distance - Revo distance| / Revo distance)
     let mut errs: Vec<(f32, f32, f32)> = Vec::new();
     for o in obs.iter() {
-        let known: Vec<(Vec3, usize)> = o.markers.iter().filter_map(|(id, p)| to_revo.get(id).map(|&j| (*p, j))).collect();
+        let known: Vec<(Vec3, usize)> = o.markers.iter().filter_map(|(id, p, ..)| to_revo.get(id).map(|&j| (*p, j))).collect();
         for i in 0..known.len() {
             for k in i + 1..known.len() {
                 let d_obs = (known[i].0 - known[k].0).length();
@@ -124,7 +124,7 @@ fn main() {
     // Per-frame pose check: observed markers placed with the frame's pose vs their Revo marker.
     let mut placed: Vec<f32> = Vec::new();
     for o in obs.iter() {
-        for (id, p) in &o.markers {
+        for (id, p, ..) in &o.markers {
             if let Some(&j) = to_revo.get(id) {
                 placed.push((fit.transform.transform_point3(o.pose.transform_point3(*p)) - revo[j]).length());
             }
