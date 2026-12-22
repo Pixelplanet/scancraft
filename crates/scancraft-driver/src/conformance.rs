@@ -33,6 +33,7 @@ use scancraft_core::{DepthMap, PreviewFrame, RgbImage, SensorFrame};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
+#[cfg(test)]
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
@@ -666,7 +667,7 @@ async fn check_preview(device: &mut dyn ScannerDevice, options: &ConformanceOpti
         Ok(Err(e)) => bad.push(format!("stop_preview failed: {e}")),
         Err(_) => bad.push(format!("stop_preview did not return within {:?}", options.operation_timeout)),
     }
-    if let Err(e) = wait_closed(&mut receiver, options.close_timeout).await {
+    if let Err(e) = wait_closed(async || receiver.recv().await, options.close_timeout).await {
         bad.push(format!("after stop_preview the preview stream {e}"));
     }
     if bad.is_empty() {
@@ -725,14 +726,14 @@ fn validate_image(image: &RgbImage, what: &str, bad: &mut Vec<String>) {
 
 /// Wait until a stopped stream's receiver closes. Returns `Err(what happened)` if frames keep
 /// coming past `limit`.
-async fn wait_closed<T>(receiver: &mut mpsc::Receiver<T>, limit: Duration) -> Result<(), String> {
+async fn wait_closed<T>(mut recv: impl std::ops::AsyncFnMut() -> Option<T>, limit: Duration) -> Result<(), String> {
     let deadline = Instant::now() + limit;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(format!("kept sending frames for more than {limit:?}"));
         }
-        match timeout(left, receiver.recv()).await {
+        match timeout(left, recv()).await {
             Ok(Some(_)) => continue,
             Ok(None) => return Ok(()),
             Err(_) => return Err(format!("kept sending frames for more than {limit:?}")),
@@ -800,7 +801,7 @@ async fn check_scan(device: &mut dyn ScannerDevice, options: &ConformanceOptions
         Ok(Err(e)) => bad.push(format!("stop_scan failed: {e}")),
         Err(_) => bad.push(format!("stop_scan did not return within {:?}", options.operation_timeout)),
     }
-    if let Err(e) = wait_closed(&mut receiver, options.close_timeout).await {
+    if let Err(e) = wait_closed(async || receiver.recv().await, options.close_timeout).await {
         bad.push(format!("after stop_scan the stream {e}"));
     }
     if config.light == LightSource::FullFieldHd && depth_frames == 0 {
@@ -1032,7 +1033,7 @@ async fn check_pause_resume(device: &mut dyn ScannerDevice, options: &Conformanc
             Err(_) => bad.push(format!("{attempt} did not return within {:?}", options.operation_timeout)),
         }
     }
-    if let Err(e) = wait_closed(&mut receiver, options.close_timeout).await {
+    if let Err(e) = wait_closed(async || receiver.recv().await, options.close_timeout).await {
         bad.push(format!("after stop_scan the stream {e}"));
     }
     if bad.is_empty() {
@@ -1071,7 +1072,7 @@ async fn check_stop_during_start(device: &mut dyn ScannerDevice, options: &Confo
             Err(_) => bad.push(format!("{attempt} did not return within {:?}", options.operation_timeout)),
         }
     }
-    if let Err(e) = wait_closed(&mut receiver, options.close_timeout).await {
+    if let Err(e) = wait_closed(async || receiver.recv().await, options.close_timeout).await {
         bad.push(format!("after stop_scan the stream {e}"));
     }
     if bad.is_empty() {
@@ -1193,7 +1194,7 @@ async fn check_recording(device: &mut dyn ScannerDevice, options: &ConformanceOp
         Err(_) => bad.push(format!("stop_scan did not return within {:?}", options.operation_timeout)),
     }
     if let Some(mut receiver) = receiver {
-        let _ = wait_closed(&mut receiver, options.close_timeout).await;
+        let _ = wait_closed(async || receiver.recv().await, options.close_timeout).await;
     }
     let _ = device.set_recording(None);
     // The writer runs on its own thread: wait for it to write out its queue.
@@ -1276,7 +1277,7 @@ async fn check_disconnect(device: &mut dyn ScannerDevice, options: &ConformanceO
         }
     }
     if let Some(mut receiver) = receiver {
-        if let Err(e) = wait_closed(&mut receiver, options.close_timeout).await {
+        if let Err(e) = wait_closed(async || receiver.recv().await, options.close_timeout).await {
             bad.push(format!("after disconnect the stream {e}"));
         }
     }
@@ -1631,7 +1632,7 @@ mod tests {
             }
         }
 
-        async fn start_scan(&mut self, config: &ScanConfig) -> Result<mpsc::Receiver<SensorFrame>, DriverError> {
+        async fn start_scan(&mut self, config: &ScanConfig) -> Result<crate::ScanFrames, DriverError> {
             let receiver = self.inner.start_scan(config).await?;
             match self.flaw {
                 Flaw::DepthDoubleScale | Flaw::DepthNoIntrinsics | Flaw::DepthTruncated | Flaw::TimestampsBackwards => {
@@ -1668,7 +1669,7 @@ mod tests {
                             }
                         }
                     });
-                    Ok(out)
+                    Ok(out.into())
                 }
                 _ => Ok(receiver),
             }

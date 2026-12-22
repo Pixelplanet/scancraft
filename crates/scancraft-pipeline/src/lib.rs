@@ -125,6 +125,18 @@ pub trait DepthSource: Send {
     fn turntable_state(&self) -> Option<TurntableState> {
         None
     }
+    /// Tests only: force a turntable source onto its no-support path from the first frame,
+    /// optionally arming the distant-layer split at `hybrid_split_near_mm`. Ignored by other
+    /// sources.
+    #[doc(hidden)]
+    fn force_turntable_no_support(&mut self, _hybrid_split_near_mm: Option<f32>) {}
+    /// Count of frames using a registration subset for replay diagnostics.
+    fn registration_subsets(&self) -> usize { 0 }
+    /// Optionally restrict registration only, returning the original cloud for fusion.
+    /// A depth gap alone cannot identify which surfaces belong to the part.
+    fn registration_view(&mut self, _geometry: &mut FrameGeometry) -> Option<PointCloud> {
+        None
+    }
     /// Turntable capture: the capture volume, once it was found (for the capture record).
     fn turntable_region(&self) -> Option<TurntableRegion> {
         None
@@ -434,6 +446,24 @@ pub trait PoseEstimator: Send {
     fn colour_stats(&self) -> Option<color::ColourEstimatorStats> {
         None
     }
+    /// Tests only: the colour tracker's config, when this estimator runs colour tracking (the
+    /// dot pattern delegates to its inner estimator). Used to assert the colour-geometry
+    /// options never reach an estimator they must not act on.
+    #[doc(hidden)]
+    fn colour_tracker_config(&self) -> Option<scancraft_color::ColorTrackerConfig> {
+        None
+    }
+    /// Tests only: the colour tracker's accept counters (S0/S1 diagnostics).
+    #[doc(hidden)]
+    fn colour_counters(&self) -> Option<scancraft_color::ColorTrackCounters> {
+        None
+    }
+    /// What the colour estimator did with the last frame (proposal, withheld, support, the
+    /// accept event), for the replay's colour_diag.csv and tests (S0 diagnostics). `None`
+    /// for other estimators and for frames without a colour image.
+    fn colour_record(&self) -> Option<color::ColourFrameRecord> {
+        None
+    }
     /// Turntable capture: sensor_then <- sensor_now measured by markers on the static table
     /// (`None` if this estimator does not see them).
     fn scene_motion(&self) -> Option<Transform> {
@@ -741,6 +771,8 @@ impl DepthSource for StereoMatchDepth {
 }
 
 pub struct PassPipeline {
+    /// Time spent estimating a colour pose for this frame, in milliseconds.
+    pub color_estimate_ms: Option<f32>,
     pub depth: Box<dyn DepthSource>,
     pub pose: Option<Box<dyn PoseEstimator>>,
     /// Colour recording (colour passes and Color tracking): RGB keyframes + vertex colours.
@@ -894,7 +926,7 @@ impl PassPipeline {
     /// ([`FramePreparer`]). Identical results: the sequential stage sees the frames in arrival
     /// order and keeps every piece of state.
     pub fn process_prepared(&mut self, frame: &SensorFrame, prepared: PreparedFrame, tracker: &mut Tracker) -> Option<TrackingStatus> {
-        self.run_with(frame, tracker, true, None, Some(prepared))
+        self.run_with(frame, tracker, true, None, Some(prepared), false)
     }
 
     /// Whether [`process_split`](Self::process_split) can fuse something other than what it tracks
@@ -929,11 +961,17 @@ impl PassPipeline {
             cut.depth = Some(fuse_depth.clone());
             return self.run(&cut, tracker, true);
         }
-        self.run_with(frame, tracker, true, Some(fuse_depth), None)
+        self.run_with(frame, tracker, true, Some(fuse_depth), None, false)
     }
 
     fn run(&mut self, frame: &SensorFrame, tracker: &mut Tracker, fuse: bool) -> Option<TrackingStatus> {
-        self.run_with(frame, tracker, fuse, None, None)
+        self.run_with(frame, tracker, fuse, None, None, false)
+    }
+
+    /// The coarse foreground appears too near. Let this very frame establish
+    /// support before deciding whether to follow the pose without fusion.
+    pub fn process_near(&mut self, frame: &SensorFrame, tracker: &mut Tracker, prepared: Option<PreparedFrame>, cut: Option<&DepthMap>) -> Option<TrackingStatus> {
+        self.run_with(frame, tracker, true, cut, prepared, true)
     }
 
     fn run_with(
@@ -943,7 +981,9 @@ impl PassPipeline {
         fuse: bool,
         fuse_depth: Option<&DepthMap>,
         prepared: Option<PreparedFrame>,
+        near: bool,
     ) -> Option<TrackingStatus> {
+        self.color_estimate_ms = None;
         let _run = scancraft_core::prof::span("pl.run");
         if let Some(auto) = &mut self.auto {
             auto.start.get_or_insert_with(|| tracker.keyframes().len());
@@ -1021,13 +1061,18 @@ impl PassPipeline {
             None if pose_led && self.pose.is_some() => FrameGeometry::default(),
             None => return None,
         };
+        let fuse = fuse && !(near && self.turntable_state() == Some(TurntableState::NoSupport));
+        let full_cloud = self.depth.registration_view(&mut geometry);
         let _s = scancraft_core::prof::span("pl.pose");
         let region = self.depth.turntable_region();
         let hint = self.pose.as_mut().filter(|_| !withheld).and_then(|p| {
             p.set_turntable_region(region.as_ref());
             p.set_turntable_volume(self.depth.turntable_object_volume());
             let pose_prepared = prepared.as_mut().and_then(|pf| pf.pose.take());
-            p.estimate_prepared(frame, &geometry, &tracker.current_pose, pose_prepared)
+            let start = p.is_colour().then(std::time::Instant::now);
+            let result = p.estimate_prepared(frame, &geometry, &tracker.current_pose, pose_prepared);
+            self.color_estimate_ms = start.map(|t| t.elapsed().as_secs_f32() * 1000.0);
+            result
         });
         if fuse && !withheld && self.resolve_motion(tracker, frame.timestamp_ms) {
             return None;
@@ -1072,6 +1117,9 @@ impl PassPipeline {
         // from the static background cannot enter the model as "no motion".
         let gate = self.depth.turntable_object_volume().is_some() && self.pose.as_ref().is_some_and(|p| p.is_colour());
         tracker.set_fixed_conflict_gate(gate);
+        // The object on a turntable turns slowly about one axis: a recovery that turns faster
+        // (a re-location onto a symmetric view) is refused.
+        tracker.set_turntable_turn_limit(self.turntable_state().is_some());
         let recovery_only = recovery_only || self.depth.turntable_recovery_only();
         let fuse = fuse && !recovery_only;
         let deferred_fixed = defer && fixed && !waits_for_map && fuse;
@@ -1101,6 +1149,8 @@ impl PassPipeline {
             tracker.register_pose_led(&geometry.cloud, geometry.depth.as_ref(), hint, fuse)
         } else if let Some(cloud) = fuse.then(|| fuse_depth.and_then(|d| self.depth.cloud_of_depth(d))).flatten() {
             tracker.register_with_fusion(&geometry.cloud, geometry.depth.as_ref(), hint, &cloud)
+        } else if let Some(full) = full_cloud.as_ref().filter(|_| fuse) {
+            tracker.register_with_fusion(&geometry.cloud, geometry.depth.as_ref(), hint, full)
         } else if carries_backfill {
             for &point in &geometry.cloud.points {
                 backfill.push(point);
@@ -1306,6 +1356,15 @@ impl PassPipeline {
         self.depth.turntable_state()
     }
 
+    /// Tests only: force a turntable pass onto the no-support path from the first frame
+    /// ([`TurntableConfig::force_no_support`]); `hybrid_split_near_mm` also arms the
+    /// distant-layer split so it can run on simulator depth. Does nothing for pipelines
+    /// without a turntable filter.
+    #[doc(hidden)]
+    pub fn force_turntable_no_support(&mut self, hybrid_split_near_mm: Option<f32>) {
+        self.depth.force_turntable_no_support(hybrid_split_near_mm);
+    }
+
     pub fn turntable_region(&self) -> Option<TurntableRegion> {
         self.depth.turntable_region()
     }
@@ -1376,6 +1435,118 @@ pub struct PipelineOptions {
     /// the pass (`PassMeta::marker_line_pieces`, the optional pass field of the same name) and
     /// the capture record keeps it per session.
     pub marker_line_pieces: bool,
+    /// The colour+geometry tracking changes (plan `docs/reports/2026-12-21-colour-geometry-s1.md`).
+    /// Off by default; applies only to plain Color tracking (never Feature, Marker or the laser
+    /// dots). A pass replays with the version its capture record names.
+    pub colour_geometry: ColourGeometryOptions,
+}
+
+/// Where the colour-geometry changes apply ([`PipelineOptions::colour_geometry`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColourGeometryScope {
+    /// Nowhere: the pipeline behaves exactly as before.
+    #[default]
+    Off,
+    /// Plain Color tracking on a turntable mode.
+    Turntable,
+    /// Also handheld Color tracking (only the keyframe anchoring and the edge rejection act
+    /// there; there is no turntable filter).
+    All,
+}
+
+/// The colour+geometry tracking changes, stage by stage. Only the fields of the stages built so
+/// far exist; later stages (S2 static guard, S3/S4 joint fit, S5 keyframe database) add theirs.
+/// Everything is off by default.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ColourGeometryOptions {
+    /// Where the changes apply.
+    pub scope: ColourGeometryScope,
+    /// S1: anchor colour keyframes at the colour proposal instead of the final (ICP) pose, with
+    /// forced keyframes below the inlier floor spaced by a minimum step.
+    pub anchor_at_proposal: bool,
+    /// S1: drop colour features on depth edges (silhouettes) from the 3D correspondences.
+    pub edge_reject: bool,
+}
+
+impl ColourGeometryOptions {
+    /// Everything off.
+    pub fn off() -> Self {
+        Self::default()
+    }
+
+    /// The stages built so far, on turntable Color passes (S1: anchor + edge reject). Later
+    /// stages extend this when they land.
+    pub fn recommended() -> Self {
+        Self { scope: ColourGeometryScope::Turntable, anchor_at_proposal: true, edge_reject: true }
+    }
+
+    /// Parses a comma list: `anchor`, `edge`, `all-scope`, `off`. The scope is Turntable when any
+    /// option is on, unless `all-scope` is given. Tokens of stages not built yet (`guard`,
+    /// `joint`, `veto`, `cgate`, `db`) are refused: silently ignoring one would run a pass with
+    /// less than its name says.
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let mut out = Self::off();
+        let mut any = false;
+        for token in spec.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            match token {
+                "anchor" => {
+                    out.anchor_at_proposal = true;
+                    any = true;
+                }
+                "edge" => {
+                    out.edge_reject = true;
+                    any = true;
+                }
+                "all-scope" => {
+                    out.scope = ColourGeometryScope::All;
+                    any = true;
+                }
+                "off" => return Ok(Self::off()),
+                other => {
+                    return Err(format!(
+                        "unknown colour-geometry option '{other}' (built: anchor, edge, all-scope, off; not built yet: guard, joint, veto, cgate, db)"
+                    ))
+                }
+            }
+        }
+        if any && out.scope == ColourGeometryScope::Off {
+            out.scope = ColourGeometryScope::Turntable;
+        }
+        Ok(out)
+    }
+
+    /// The options a capture record's `colour_geometry_version` stands for (S6 of the plan):
+    /// 0 — or a record without the field — is off; 1 is S1 on turntable Color passes
+    /// (`recommended()`). An unknown version is an error, not off: replaying a pass with
+    /// different rules than it ran with would silently give different poses.
+    pub fn for_capture_version(version: u8) -> Result<Self, String> {
+        match version {
+            0 => Ok(Self::off()),
+            1 => Ok(Self::recommended()),
+            v => Err(format!("unknown colour_geometry_version {v} (this build knows 0 and 1)")),
+        }
+    }
+}
+
+/// The colour-geometry options that act on a pipeline for `config`: plain Color tracking only,
+/// on a turntable mode for scope Turntable, on any mode for scope All. Every other tracking mode
+/// (Feature, Marker, Global Marker, the laser dots) never sees them.
+fn colour_geometry_for(config: &ScanConfig, options: &PipelineOptions) -> ColourGeometryOptions {
+    let cg = options.colour_geometry;
+    if cg.scope == ColourGeometryScope::Off || config.tracking != TrackingMode::Color {
+        return ColourGeometryOptions::off();
+    }
+    if cg.scope == ColourGeometryScope::Turntable && !config.turntable_mode.is_turntable() {
+        return ColourGeometryOptions::off();
+    }
+    cg
+}
+
+/// Whether a pass with `config` is a plain Color turntable pass: the passes the colour-geometry
+/// capture versions apply to (version 1 is scope Turntable) and the ones a capture record names
+/// with `colour_geometry_version`. Every other pass records nothing.
+pub fn is_colour_geometry_pass(config: &ScanConfig) -> bool {
+    config.tracking == TrackingMode::Color && config.turntable_mode.is_turntable()
 }
 
 /// The step of the Global Marker workflow a pass with Global Marker tracking runs
@@ -1458,6 +1629,9 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
             let mut filter = TurntableFilter::new(depth, turntable);
             if automatic_support {
                 filter = filter.require_visible_support();
+                if config.light == LightSource::HybridHd {
+                    filter.hybrid_background(min_mm);
+                }
             } else if filter.pose_led() {
                 filter.defer_lines();
             }
@@ -1483,7 +1657,22 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
             },
             config,
         ))),
-        TrackingMode::Color => Some(Box::new(color::ColorPoseEstimator::new(min_mm, max_mm))),
+        TrackingMode::Color => {
+            // The colour-geometry stages act here only (the Cross Lines + Color dots above always
+            // build their inner estimator with the legacy config). The two S1 switches map
+            // independently; both on is `ColorTrackerConfig::colour_geometry()`.
+            let cg = colour_geometry_for(config, options);
+            // The two S1 switches map independently through the config's own apply_* methods;
+            // both on is `ColorTrackerConfig::colour_geometry()`.
+            let mut tracker_config = scancraft_color::ColorTrackerConfig::default();
+            if cg.anchor_at_proposal {
+                tracker_config.apply_anchor();
+            }
+            if cg.edge_reject {
+                tracker_config.apply_edge();
+            }
+            Some(Box::new(color::ColorPoseEstimator::with_config(min_mm, max_mm, tracker_config)))
+        }
     };
     // Color tracking implies colour recording (docs/architecture/scan-sessions.md section 4).
     let color = (config.color_texture || config.tracking == TrackingMode::Color).then(scancraft_color::ColorRecorder::default);
@@ -1505,6 +1694,7 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
             seed: options.marker_seed.clone(),
         }));
     Ok(PassPipeline {
+        color_estimate_ms: None,
         auto,
         depth,
         pose,
@@ -1596,6 +1786,32 @@ pub fn marker_line_pieces_recorded(settings: &serde_json::Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn colour_geometry_capture_versions_map_back_to_options() {
+        use super::{ColourGeometryOptions, ColourGeometryScope};
+        assert_eq!(ColourGeometryOptions::for_capture_version(0).unwrap(), ColourGeometryOptions::off());
+        let v1 = ColourGeometryOptions::for_capture_version(1).unwrap();
+        assert_eq!(v1, ColourGeometryOptions::recommended());
+        assert_eq!(v1.scope, ColourGeometryScope::Turntable);
+        assert!(v1.anchor_at_proposal && v1.edge_reject);
+        assert!(ColourGeometryOptions::for_capture_version(7).is_err(), "an unknown version must not replay as off");
+    }
+
+    #[test]
+    fn only_plain_color_turntable_passes_are_colour_geometry_passes() {
+        use super::is_colour_geometry_pass;
+        use scancraft_driver::{ScanConfig, TrackingMode, TurntableMode};
+        let color_tt = ScanConfig {
+            tracking: TrackingMode::Color,
+            turntable_mode: TurntableMode::TurntableContinuous,
+            ..ScanConfig::default()
+        };
+        assert!(is_colour_geometry_pass(&color_tt));
+        assert!(!is_colour_geometry_pass(&ScanConfig { tracking: TrackingMode::Feature, ..color_tt }), "a Feature pass records nothing new");
+        assert!(!is_colour_geometry_pass(&ScanConfig { tracking: TrackingMode::Marker, ..color_tt }));
+        assert!(!is_colour_geometry_pass(&ScanConfig { turntable_mode: TurntableMode::HandheldFreeform, ..color_tt }), "handheld Color is not a turntable pass");
+    }
+
     #[test]
     fn single_line_gets_the_dim_marker_settings() {
         use super::marker_config;

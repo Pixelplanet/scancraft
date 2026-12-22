@@ -338,13 +338,14 @@ impl CaptureLog {
     pub fn record_driver_drops(&mut self, segment: usize) {
         let Some(d) = self.drops.as_ref().map(|c| c.snapshot()) else { return };
         if let Some(s) = self.record.captures.get_mut(segment) {
+            s.frames.weak_signal = d.weak_signal;
             s.frames.device_unsent = d.device_unsent;
             s.frames.latest_replaced = d.latest_replaced;
             s.frames.packet_replaced = d.packet_replaced;
         }
         if d.device_unsent + d.latest_replaced + d.packet_replaced > 0 {
             log::warn!(
-                "frames dropped in the driver: {} not handed to the app (queue full), {} replaced in the newest-frame slot before they were processed, {} packets replaced before they were decoded",
+                "frames dropped in the driver: {} replaced by a newer frame before the scan worker took them, {} replaced in the newest-frame slot before they were processed, {} packets replaced before they were decoded",
                 d.device_unsent,
                 d.latest_replaced,
                 d.packet_replaced
@@ -613,6 +614,11 @@ mod sanitize_tests {
     #[test]
     fn frames_the_driver_dropped_reach_the_capture_record() {
         let counters = Arc::new(scancraft_driver::FrameDropCounters::default());
+        counters.observe_signal(false);
+        counters.observe_signal(false);
+        assert_eq!(counters.snapshot().weak_streak, 2);
+        counters.observe_signal(true);
+        assert_eq!(counters.snapshot().weak_streak, 0);
         counters.count_unsent();
         counters.count_latest_replaced();
         counters.count_latest_replaced();
@@ -622,6 +628,7 @@ mod sanitize_tests {
         log.drops = Some(counters);
         log.record_driver_drops(0);
         let f = &log.record.captures[0].frames;
+        assert_eq!(f.weak_signal, 2);
         assert_eq!((f.device_unsent, f.latest_replaced, f.packet_replaced), (1, 2, 1));
         // A session without a driver counter (simulator, replay) writes nothing.
         let mut plain = CaptureLog::default();

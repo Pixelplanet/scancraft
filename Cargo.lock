@@ -6987,6 +6987,7 @@ dependencies = [
 name = "scancraft-driver"
 version = "0.4.0"
 dependencies = [
+ "async-channel",
  "async-trait",
  "futures",
  "glam 0.29.3",

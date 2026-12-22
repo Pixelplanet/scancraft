@@ -125,10 +125,10 @@ pub fn align(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, ga
     // Score with the finest gate.
     let gate = gates_mm.last().copied().unwrap_or(1.0);
     let (mut inliers, mut sq) = (0usize, 0.0f64);
-    for &(p, _) in source {
+    for &(p, n_src) in source {
         let pw = rot * p.as_dvec3() + trans;
         let (d_sq, i) = target.nearest(pw.as_vec3());
-        if d_sq <= gate * gate {
+        if d_sq <= gate * gate && (rot * n_src.as_dvec3()).dot(target.normals[i].as_dvec3()) >= 0.5 {
             let r = target.normals[i].as_dvec3().dot(pw - Vec3::from_array(target.points[i]).as_dvec3());
             sq += r * r;
             inliers += 1;
@@ -165,4 +165,13 @@ fn solve6(mut a: [[f64; 6]; 6], mut b: [f64; 6]) -> Option<[f64; 6]> {
         x[row] = (b[row] - s) / a[row][row];
     }
     Some(x)
+}
+
+#[test]
+fn score_checks_rotated_normals_even_without_iterations() {
+    let target = PlaneTarget::new(vec![Vec3::ZERO], vec![Vec3::Z]);
+    let pose = Transform::from_rotation_translation(Quat::from_rotation_x(std::f32::consts::PI), Vec3::ZERO);
+    let score = |n| align(&[(Vec3::ZERO, n)], &target, pose, &[2.0], 0);
+    assert_eq!(score(Vec3::Z).inliers, 0);
+    assert_eq!(score(-Vec3::Z).inliers, 1);
 }

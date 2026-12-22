@@ -34,6 +34,9 @@ pub struct TurntableConfig {
     /// wall facing the scanner is not taken for the table. Automatic crops without marker
     /// evidence require at least 0.5.
     pub min_up: f32,
+    /// Tests only: take the no-support path from the first frame and never retry (whole frames
+    /// are registered, platter and desk stay in depth), as on a live NoSupport pass.
+    pub force_no_support: bool,
 }
 
 impl Default for TurntableConfig {
@@ -47,6 +50,7 @@ impl Default for TurntableConfig {
             auto_margin_mm: 25.0,
             max_radius_mm: 250.0,
             min_up: 0.3,
+            force_no_support: false,
         }
     }
 }
@@ -307,7 +311,11 @@ pub struct TurntableFilter {
     pooled_frames: usize,
     /// Feature/Color passes need a visible support surface before discarding points.
     require_support: bool,
-    /// Handheld geometry is passed through while support is unconfirmed.
+    /// Only Hybrid with the normal near range has been validated for
+    /// separating a distant layer without a visible support plane.
+    split_distant_layer: bool,
+    registration_limit_mm: Option<f32>,
+    registration_subsets: usize,
     uncropped: bool,
     retry_frames: usize,
     retry_start_rotation: Option<glam::Quat>,
@@ -392,6 +400,9 @@ impl TurntableFilter {
             pool: Vec::new(),
             pooled_frames: 0,
             require_support: false,
+            split_distant_layer: false,
+            registration_limit_mm: None,
+            registration_subsets: 0,
             uncropped: false,
             retry_frames: 0,
             retry_start_rotation: None,
@@ -422,6 +433,12 @@ impl TurntableFilter {
     pub(crate) fn require_visible_support(mut self) -> Self {
         self.require_support = true;
         self
+    }
+
+    pub(crate) fn hybrid_background(&mut self, near_mm: f32) {
+        // A tightened near window may remove most of the rotating part
+        // before we even see it. Splitting on the remainder is unstable.
+        self.split_distant_layer = near_mm <= 200.0;
     }
 
     pub fn defer_lines(&mut self) {
@@ -719,6 +736,39 @@ impl DepthSource for TurntableFilter {
 
     fn sensor_static(&self) -> bool {
         true
+    }
+
+    fn force_turntable_no_support(&mut self, hybrid_split_near_mm: Option<f32>) {
+        self.config.force_no_support = true;
+        if let Some(near) = hybrid_split_near_mm {
+            self.hybrid_background(near);
+        }
+    }
+
+    fn registration_subsets(&self) -> usize { self.registration_subsets }
+
+    fn registration_view(&mut self, g: &mut FrameGeometry) -> Option<PointCloud> {
+        if !self.uncropped || self.region.is_some() {
+            return None;
+        }
+        // Choose once on the first usable unsupported view. Do not switch
+        // layers as their relative sample counts change during rotation.
+        if self.split_distant_layer && g.cloud.len() >= 1000 {
+            self.split_distant_layer = false;
+            self.registration_limit_mm = registration_limit(&g.cloud);
+        }
+        let limit = self.registration_limit_mm?;
+        let points: Vec<_> = g.cloud.points.iter().filter(|p| p.position[1] < limit).copied().collect();
+        if points.len() == g.cloud.len() { return None; }
+        self.registration_subsets += 1;
+        let full = std::mem::replace(&mut g.cloud, PointCloud::from_points(points));
+        if let Some(d) = &mut g.depth {
+            for pixel in &mut d.data {
+                if *pixel as f32 * d.scale_mm >= limit { *pixel = 0; }
+            }
+            g.depth_cropped = true;
+        }
+        Some(full)
     }
 
     fn turntable_state(&self) -> Option<TurntableState> {
@@ -1162,6 +1212,13 @@ impl TurntableFilter {
         if let Some(samples) = &mut self.uncropped_distances_mm {
             *samples = crate::sample_point_distances(&geometry.cloud);
         }
+        if self.config.force_no_support {
+            // Tests only: the no-support path from frame 1, never retried. The whole frame is
+            // registered and the depth stays whole (a live NoSupport pass keeps the platter
+            // and the desk in depth).
+            self.uncropped = true;
+            return Some(geometry);
+        }
         let retrying = self.uncropped;
         if retrying {
             if self.retry_stopped {
@@ -1217,7 +1274,7 @@ impl TurntableFilter {
                 None if self.require_support => {
                     self.uncropped = true;
                     if !retrying {
-                        log::warn!("turntable: no confident table or platter under the object; capturing without a turntable crop");
+                        log::warn!("turntable: no support plane, checking for a separated background");
                     }
                     return Some(geometry);
                 }
@@ -1259,6 +1316,32 @@ impl TurntableFilter {
         };
         Some(FrameGeometry { cloud, depth, depth_cropped })
     }
+}
+
+/// A remote wall can dominate colour and ICP. Bias registration only:
+/// the complete surface is retained for every accepted keyframe.
+fn registration_limit(cloud: &PointCloud) -> Option<f32> {
+    let n = cloud.len();
+    let mut bins = [0usize; 256];
+    for p in &cloud.points {
+        let i = (p.position[1] / 5.0) as usize;
+        if let Some(b) = bins.get_mut(i) { *b += 1; }
+    }
+    let mut front = 0;
+    let mut last = 0;
+    for (i, &count) in bins.iter().enumerate() {
+        if count < 5 { continue; }
+        // A broadside face can have tens of thousands of samples. A wall
+        // far behind it can still anchor tracking even below 20% of the cloud.
+        let rear_min = if i >= last + 30 { 500 } else { n / 5 };
+        if i >= last + 15 && front >= (n / 10).max(500) && n - front >= rear_min {
+            // Leave room for sparse samples near the rear face.
+            return Some((i - 3) as f32 * 5.0);
+        }
+        front += count;
+        last = i;
+    }
+    None
 }
 
 /// Angular coverage (degrees, 0..=360) of `points` around `center` in the plane with this
@@ -2594,6 +2677,101 @@ mod tests {
         opaque_object_has_visible_support(true);
     }
 
+    fn unsupported_layers(front: usize, rear: usize) -> FrameGeometry {
+        let config = TurntableConfig { init_frames: 1, ..Default::default() };
+        let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(200., 600.)), config).require_visible_support();
+        filter.hybrid_background(200.);
+        let mut points = vec![scancraft_core::Point3D::new([0., 240., 0.]); front];
+        points.extend(vec![scancraft_core::Point3D::new([0., 410., 0.]); rear]);
+        let depth = scancraft_core::DepthMap::new(2, 1, 1., vec![240, 410]);
+        filter.filter_geometry(FrameGeometry { cloud: PointCloud::from_points(points), depth: Some(depth), depth_cropped: false }).unwrap()
+    }
+
+    #[test]
+    fn flange_behind_cap_survives_for_fusion() {
+        let g = unsupported_layers(6000, 1800);
+        assert_eq!(g.cloud.len(), 7800);
+        assert_eq!(g.depth.unwrap().data, [240, 410]);
+    }
+
+    #[test]
+    fn foreground_card_cannot_erase_the_part() {
+        let g = unsupported_layers(2000, 8000);
+        assert_eq!(g.cloud.points.iter().filter(|p| p.position[1] == 410.).count(), 8000);
+    }
+
+    #[test]
+    fn registration_subset_still_fuses_both_layers_of_the_keyframe() {
+        let config = TurntableConfig { init_frames: 1, ..Default::default() };
+        let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(200., 600.)), config).require_visible_support();
+        filter.hybrid_background(200.);
+        let mut pipeline = crate::pipeline_with(&Default::default(), 200., 600., &Default::default()).unwrap();
+        pipeline.depth = Box::new(filter);
+        let mut tracker = Tracker::new();
+        // Two vertical surfaces separated by 170 mm. A foreground card
+        // covers 2,000 pixels, leaving 8,000 visible on the rear surface.
+        let mut frame = SensorFrame::new(1, 66);
+        let pixels = (0..10000).map(|i| if i % 100 < 20 { 240 } else { 410 }).collect();
+        frame.depth = Some(DepthMap::new(100, 100, 1., pixels).with_intrinsics(
+            PinholeIntrinsics { fx: 160., fy: 160., cx: 50., cy: 50. },
+        ));
+        assert!(pipeline.process(&frame, &mut tracker).unwrap().keyframe.is_some());
+        tracker.flush();
+        let cloud = tracker.fused_points();
+        assert!(cloud.iter().any(|p| p.position[1] > 400.));
+        assert!(cloud.iter().any(|p| p.position[1] < 250.));
+        assert_eq!(pipeline.depth.registration_subsets(), 1);
+    }
+
+    #[test]
+    fn separated_background_does_not_anchor_an_unsupported_turntable() {
+        let config = TurntableConfig { init_frames: 1, ..Default::default() };
+        let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), config).require_visible_support();
+        let mut points = Vec::new();
+        for y in [250., 280., 450., 490.] {
+            for x in 0..50 {
+                for z in 0..40 {
+                    points.push(scancraft_core::Point3D::new([x as f32, y, z as f32]));
+                }
+            }
+        }
+        let cloud = PointCloud::from_points(points);
+        filter.hybrid_background(250.);
+        assert!(!filter.split_distant_layer);
+        filter.hybrid_background(200.);
+        for _ in 0..8 {
+            let depth = scancraft_core::DepthMap::new(4, 1, 0.1, vec![2500, 2800, 4500, 4900]);
+            let mut g = filter.filter_geometry(FrameGeometry { cloud: cloud.clone(), depth: Some(depth), depth_cropped: false }).unwrap();
+            assert_eq!(filter.registration_view(&mut g).unwrap().len(), 8000);
+            assert_eq!(g.depth.unwrap().data, vec![2500, 2800, 0, 0]);
+            assert_eq!(g.cloud.len(), 4000);
+            assert!(g.cloud.points.iter().all(|p| p.position[1] <= 280.));
+        }
+        // The rear layer now has too few samples to trigger a fresh
+        // split. Registration keeps its established boundary anyway.
+        let mut g = FrameGeometry { cloud: cloud.clone(), ..Default::default() };
+        g.cloud.points.truncate(4100);
+        assert!(registration_limit(&g.cloud).is_none());
+        assert_eq!(filter.registration_view(&mut g).unwrap().len(), 4100);
+        assert_eq!(g.cloud.len(), 4000);
+    }
+
+    #[test]
+    fn a_dense_front_face_cannot_hide_a_distinct_remote_wall() {
+        let mut points = vec![scancraft_core::Point3D::new([0., 240., 0.]); 6000];
+        points.extend(vec![scancraft_core::Point3D::new([0., 450., 0.]); 800]);
+        assert_eq!(registration_limit(&PointCloud::from_points(points)), Some(435.));
+    }
+
+    #[test]
+    fn continuous_depth_and_small_foreground_clutter_do_not_cut_the_part() {
+        let mut points = vec![scancraft_core::Point3D::new([0., 180., 0.]); 40];
+        for i in 0..4000 {
+            points.push(scancraft_core::Point3D::new([0., 300. + (i % 230) as f32, 0.]));
+        }
+        assert_eq!(registration_limit(&PointCloud::from_points(points)), None);
+    }
+
     #[test]
     fn support_can_be_acquired_after_an_uncropped_frame() {
         let config = TurntableConfig { init_frames: 1, ..Default::default() };
@@ -3276,6 +3454,7 @@ mod tests {
     #[test]
     fn turntable_mode_tracks_the_object_not_the_background() {
         let mut pipeline = crate::PassPipeline {
+            color_estimate_ms: None,
             depth: Box::new(TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), TurntableConfig::default())),
             pose: None,
             color: None,
@@ -3306,7 +3485,7 @@ mod tests {
 
     #[test]
     fn without_turntable_mode_the_background_wins() {
-        let mut pipeline = crate::PassPipeline { depth: Box::new(OnDeviceDepth::new(150.0, 600.0)), pose: None, color: None, auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(), distance_samples_mm: None };
+        let mut pipeline = crate::PassPipeline { color_estimate_ms: None, depth: Box::new(OnDeviceDepth::new(150.0, 600.0)), pose: None, color: None, auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(), distance_samples_mm: None };
         let mut tracker = Tracker::new();
         let mut poses = Vec::new();
         for i in 0..12usize {
@@ -3357,6 +3536,7 @@ mod tests {
     #[test]
     fn a_feature_hidden_at_the_start_is_kept_when_it_turns_into_view() {
         let mut pipeline = crate::PassPipeline {
+            color_estimate_ms: None,
             depth: Box::new(TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), TurntableConfig::default())),
             pose: None,
             color: None,

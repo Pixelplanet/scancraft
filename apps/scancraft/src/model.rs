@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use eframe::egui::ColorImage;
-use scancraft_core::{BoundingBox, Mesh, Point3D, PointCloud, SensorFrame};
+use scancraft_core::{BoundingBox, Mesh, Point3D, PointCloud};
 use scancraft_driver::{DeviceInfo, DiscoveredDevice, ScanConfig, ScannerCapabilities, ScannerDevice};
 use scancraft_mesh::MeshAnalysis;
 use scancraft_render::{GpuMesh, GpuPoint};
@@ -663,7 +663,7 @@ pub enum DeviceEvent {
     ConnectFailed(String),
     PreviewStarted(mpsc::Receiver<scancraft_core::PreviewFrame>),
     PreviewFailed(String),
-    ScanStarted(mpsc::Receiver<SensorFrame>, ScanConfig, Box<CaptureStart>),
+    ScanStarted(scancraft_driver::ScanFrames, ScanConfig, Box<CaptureStart>),
     ScanFailed(String),
     ScanStopped,
     /// The pass's scan worker of capture session `segment` has ended (after logging every frame
@@ -687,8 +687,8 @@ pub struct CaptureStart {
     pub pass_dir: Option<std::path::PathBuf>,
     /// Why the raw streams are not recorded, when they are not (said to the user).
     pub not_recorded: Option<String>,
-    /// The driver's dropped-frame counters of this session (queue full, newest-frame slot
-    /// replaced), written into the capture record at the worker's end.
+    /// The driver's dropped-frame counters of this session (frames replaced in its newest-frame
+    /// slots), written into the capture record at the worker's end.
     pub drops: Option<std::sync::Arc<scancraft_driver::FrameDropCounters>>,
 }
 
@@ -701,6 +701,7 @@ pub struct ScanUpdate {
     pub color_image: Option<ColorImage>,
     pub distance_mm: Option<f32>,
     pub distance_samples_mm: Vec<f32>,
+    pub near_hold: bool,
     pub distance_window_mm: Option<(f32, f32)>,
     pub turntable_state: Option<scancraft_pipeline::TurntableState>,
     pub tracking: Option<TrackingStatus>,
@@ -1280,4 +1281,4 @@ mod tests {
     }
 }
 
-pub(crate) const TURNTABLE_NO_SUPPORT: &str = "Turntable: no table found, keeping the whole view";
+pub(crate) const TURNTABLE_NO_SUPPORT: &str = "Turntable · No support plane found";

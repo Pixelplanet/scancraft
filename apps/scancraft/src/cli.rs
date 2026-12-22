@@ -5,6 +5,7 @@
 //!           [--new-instance] [--auto <steps>] [--mock-modes pop4] [--open <project>]
 //! scancraft --demo-project <dir>
 //! scancraft --replay-pass <project> <pass id> [--all-frames] [--out <folder>]
+//!     [--colour-geometry <spec>] [--colour-diag <csv>]
 //! ```
 //!
 //! `--replay-pass` replays a pass of a project (folder, `.scancraft` file or bundle) from its raw
@@ -52,6 +53,11 @@ pub struct Cli {
     pub all_frames: bool,
     /// With `--replay-pass`: where the replay's tracking log and points are written.
     pub out: Option<PathBuf>,
+    /// With `--replay-pass`: overrides the recorded colour-geometry version for every session
+    /// (a `ColourGeometryOptions::parse` spec, e.g. `anchor,edge`; off when absent).
+    pub colour_geometry: Option<String>,
+    /// With `--replay-pass`: writes the per-frame colour diagnostics CSV to this path.
+    pub colour_diag: Option<PathBuf>,
 }
 
 impl Cli {
@@ -75,6 +81,8 @@ pub fn parse(args: &[String]) -> Cli {
         replay_pass: None,
         all_frames: false,
         out: None,
+        colour_geometry: None,
+        colour_diag: None,
     };
     let (mut replay, mut mock, mut connect) = (None, false, None);
     let mut it = args.iter();
@@ -113,6 +121,8 @@ pub fn parse(args: &[String]) -> Cli {
             }
             "--all-frames" => cli.all_frames = true,
             "--out" => cli.out = value().map(PathBuf::from),
+            "--colour-geometry" => cli.colour_geometry = value(),
+            "--colour-diag" => cli.colour_diag = value().map(PathBuf::from),
             a if a.starts_with("--") => cli.unknown.push(a.to_string()),
             a if cli.project.is_none() && !a.is_empty() => cli.project = Some(PathBuf::from(a)),
             a => cli.unknown.push(a.to_string()),

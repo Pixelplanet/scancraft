@@ -310,6 +310,8 @@ pub enum DeviceParam {
 /// says whether the scanner delivered fewer frames or the host dropped them.
 #[derive(Debug, Default)]
 pub struct FrameDropCounters {
+    weak_signal: std::sync::atomic::AtomicU64,
+    weak_streak: std::sync::atomic::AtomicU64,
     device_unsent: std::sync::atomic::AtomicU64,
     latest_replaced: std::sync::atomic::AtomicU64,
     packet_replaced: std::sync::atomic::AtomicU64,
@@ -319,8 +321,10 @@ pub struct FrameDropCounters {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FrameDrops {
-    /// Frames the driver's scan channel could not hand over because the app's queue was full
-    /// (the scan was not keeping up; the frame is lost, not merely skipped).
+    pub weak_signal: u64,
+    pub weak_streak: u64,
+    /// Frames handed to the app's latest-frame slot that a newer frame replaced before the scan
+    /// worker took them (`latest_frames`: the scan was not keeping up, and works on the newest).
     pub device_unsent: u64,
     /// Decoded frames replaced in the newest-frame slot before the frame thread took them (only
     /// the newest frame is turned into a sensor frame; an older one is dropped here).
@@ -332,15 +336,29 @@ pub struct FrameDrops {
 }
 
 impl FrameDropCounters {
+    /// Called on complete stripe packets even when the signal veto prevents delivery.
+    pub fn observe_signal(&self, usable: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if usable {
+            self.weak_streak.store(0, Relaxed);
+        } else {
+            self.weak_signal.fetch_add(1, Relaxed);
+            self.weak_streak.fetch_add(1, Relaxed);
+        }
+    }
+
+
     /// Zeroes every counter (a new stream start starts a new session).
     pub fn reset(&self) {
         use std::sync::atomic::Ordering::Relaxed;
+        self.weak_signal.store(0, Relaxed);
+        self.weak_streak.store(0, Relaxed);
         self.device_unsent.store(0, Relaxed);
         self.latest_replaced.store(0, Relaxed);
         self.packet_replaced.store(0, Relaxed);
     }
 
-    /// One frame could not be sent to the app (queue full).
+    /// A frame waiting for the scan worker was replaced by a newer one (`latest_frames`).
     pub fn count_unsent(&self) {
         self.device_unsent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -358,6 +376,8 @@ impl FrameDropCounters {
     pub fn snapshot(&self) -> FrameDrops {
         use std::sync::atomic::Ordering::Relaxed;
         FrameDrops {
+            weak_signal: self.weak_signal.load(Relaxed),
+            weak_streak: self.weak_streak.load(Relaxed),
             device_unsent: self.device_unsent.load(Relaxed),
             latest_replaced: self.latest_replaced.load(Relaxed),
             packet_replaced: self.packet_replaced.load(Relaxed),

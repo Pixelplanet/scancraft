@@ -3,9 +3,11 @@
 //! Per frame: ORB-style features on the half-resolution grey colour image, each given a 3D point
 //! from the depth map registered into the colour image. Features are matched against a few
 //! recent tracking keyframes whose features carry world points. A RANSAC over 3D-3D
-//! correspondences (Kabsch) gives a first pose; Gauss-Newton on the reprojection error of all
-//! inlier world points (PnP, including those without current depth) refines it. The result is a
-//! prior for the geometric tracker, which refines it with ICP and validates it as usual.
+//! correspondences (exact triad poses, no Kabsch refit) gives a first pose; Gauss-Newton on the
+//! reprojection error of all inlier world points (PnP, including those without current depth)
+//! refines it. With `require_depth` set (a cropped capture volume) matches whose feature has no
+//! current 3D point are dropped before solving. The result is a prior for the geometric tracker,
+//! which refines it with ICP and validates it as usual.
 //!
 //! Works where geometry alone is ambiguous (planes, revolving bodies) as long as the surface is
 //! textured; fails on uniform colour, where geometric tracking still applies.
@@ -16,6 +18,20 @@ use crate::registration::DepthInColor;
 use glam::{Quat, Vec2, Vec3};
 use scancraft_core::{ColorCamera, ColorFrame, DepthMap, Transform};
 use std::collections::VecDeque;
+
+/// Where a colour keyframe is anchored ([`ColorTrackerConfig::anchor`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeyframeAnchor {
+    /// At the final (ICP-refined) pose, as always: the landmarks are stored at the pose geometry
+    /// accepted, so every ICP slide below the deviation gate is baked into them and the next
+    /// estimate is anchored to them (the confirmed feedback loop of the colour-geometry plan).
+    #[default]
+    FinalPose,
+    /// At the colour proposal (stage S1): colour stays absolute — the final pose's slide is not
+    /// written into the landmarks, and forced keyframes below the inlier floor are spaced by
+    /// [`ColorTrackerConfig::forced_keyframe_min_step`].
+    ColourProposal,
+}
 
 #[derive(Debug, Clone)]
 pub struct ColorTrackerConfig {
@@ -44,6 +60,65 @@ pub struct ColorTrackerConfig {
     /// After this many consecutive frames without a colour pose, the keyframes are replaced by
     /// the next accepted (geometry-tracked) frame.
     pub restart_after_failures: usize,
+    /// Where keyframes are anchored; [`KeyframeAnchor::FinalPose`] (the default) reproduces the
+    /// legacy behaviour exactly.
+    pub anchor: KeyframeAnchor,
+    /// [`KeyframeAnchor::ColourProposal`]: the final pose may sit this far (degrees, pivot
+    /// distance) from the colour proposal for the frame to become a keyframe. 0.75 deg keeps
+    /// the proposal gate no looser in rotation than the legacy world-origin gate it replaces
+    /// (4 mm at the live ~300 mm origin distance is ~0.76 deg of turn) — review finding F5.
+    pub anchor_agree_deg: f32,
+    /// ... and this far (mm, pivot distance).
+    pub anchor_agree_mm: f32,
+    /// [`KeyframeAnchor::ColourProposal`]: no keyframe from an estimate with fewer inliers than
+    /// this.
+    pub anchor_min_inliers: usize,
+    /// ... or with a reprojection RMS worse (px) than this.
+    pub anchor_max_rms_px: f32,
+    /// Below `keyframe_min_inliers` a keyframe is forced only once the proposal moved at least
+    /// this (degrees, mm; pivot distance) from the newest keyframe. `None`: in
+    /// [`KeyframeAnchor::FinalPose`] mode the legacy rule (every such frame is a keyframe); in
+    /// [`KeyframeAnchor::ColourProposal`] mode no forced keyframes (they are RefusedClose).
+    pub forced_keyframe_min_step: Option<(f32, f32)>,
+    /// A feature whose 3x3 depth neighbourhood spans more than this (mm) gets no 3D point: at
+    /// the object's silhouette the desk would otherwise take the object's depth through the
+    /// foreground-wins z-buffer. `None` off (the default). Only applied when the feature would
+    /// stay 2D-only anyway (no `require_depth`): under `require_depth` a point-less feature is
+    /// dropped outright, and dropping silhouette features there cost cropped passes most of
+    /// their colour (review finding F4) — a cropped pass already depth-masks to the capture
+    /// volume, so the desk cannot take the object's depth there.
+    pub edge_reject_mm: Option<f32>,
+}
+
+impl ColorTrackerConfig {
+    /// The colour-geometry stage S1 anchor switch: keyframes anchored at the colour proposal
+    /// with spaced forced keyframes. Matching widens to the 5 newest keyframes because spaced
+    /// keyframes are further apart in pose than the legacy every-frame ones (review findings
+    /// F4/F6: matching only 3 of them starved the map — colour estimates fell on the spaced
+    /// scenes). The restart streak stays at the legacy 5: measured on SC2, lengthening it to
+    /// 15 made things worse (turn ratio 0.520 -> 0.392, fused_wrong 40 -> 48) because the
+    /// stale map is kept longer during failure bursts than the restart costs (report Review
+    /// section, finding F6).
+    pub fn apply_anchor(&mut self) {
+        self.anchor = KeyframeAnchor::ColourProposal;
+        self.forced_keyframe_min_step = Some((1.0, 3.0));
+        self.match_keyframes = 5;
+    }
+
+    /// The colour-geometry stage S1 edge switch: silhouette depth-edge rejection (only without
+    /// `require_depth`, see [`ColorTrackerConfig::edge_reject_mm`]).
+    pub fn apply_edge(&mut self) {
+        self.edge_reject_mm = Some(8.0);
+    }
+
+    /// The colour-geometry stage S1 settings: both switches on. The depth range and feature
+    /// settings stay the caller's.
+    pub fn colour_geometry() -> Self {
+        let mut c = Self::default();
+        c.apply_anchor();
+        c.apply_edge();
+        c
+    }
 }
 
 impl Default for ColorTrackerConfig {
@@ -65,6 +140,13 @@ impl Default for ColorTrackerConfig {
             keyframe_rotation_rad: 8f32.to_radians(),
             keyframe_min_inliers: 80,
             restart_after_failures: 5,
+            anchor: KeyframeAnchor::FinalPose,
+            anchor_agree_deg: 0.75,
+            anchor_agree_mm: 3.0,
+            anchor_min_inliers: 25,
+            anchor_max_rms_px: 2.5,
+            forced_keyframe_min_step: None,
+            edge_reject_mm: None,
         }
     }
 }
@@ -72,6 +154,8 @@ impl Default for ColorTrackerConfig {
 /// Diagnostics of the last [`ColorTracker::estimate`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ColorTrackStats {
+    /// Reprojection inliers also supported by current 3D measurements.
+    pub depth_inliers: usize,
     pub features: usize,
     /// Features with a 3D point from depth.
     pub features_with_depth: usize,
@@ -80,6 +164,74 @@ pub struct ColorTrackStats {
     /// RMS reprojection error of the inliers, full-resolution pixels.
     pub rms_px: f32,
     pub keyframes: usize,
+}
+
+/// Counters of what [`ColorTracker::accept`] did with the frames it was told the final pose
+/// of, and how many matches came from static (desk) structure. Diagnostics for the
+/// colour-geometry plan (stage S0, `docs/reports/2026-12-21-colour-geometry-s1.md`); read by
+/// tests and the replay's colour_diag.csv only, never by the tracking decisions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ColorTrackCounters {
+    /// Estimates produced ([`ColorTracker::estimate_masked`] calls that ran a solve).
+    pub estimates: u64,
+    /// Keyframes added (every push, including forced ones).
+    pub added: u64,
+    /// Refused: the final pose deviated from the colour proposal.
+    pub refused_deviation: u64,
+    /// Refused: the frame saw no new ground and had enough inliers.
+    pub refused_close: u64,
+    /// Refused: too few features with a 3D point to make a keyframe.
+    pub refused_weak: u64,
+    /// Refused: a geometry-only pose that may not anchor the colour map.
+    pub refused_unanchored: u64,
+    /// Keyframes added only because the inlier count was below `keyframe_min_inliers` (the
+    /// "every frame is a keyframe" rule that turns colour into frame-to-frame odometry).
+    pub forced_low_inliers: u64,
+    /// Times the keyframes were cleared and restarted from a geometry pose.
+    pub restarts: u64,
+    /// Inlier correspondences whose pixel sits within 1.5 px of where the matched world point
+    /// appeared in its keyframe, while the keyframe's pose differs from the solved pose by at
+    /// least 1 deg: features that did not move in the image although the pose did — static
+    /// (desk) structure feeding colour.
+    pub static_consistent_matches: u64,
+}
+
+/// What [`ColorTracker::accept`] did with the last frame it was given the final pose of.
+/// The default is `NoPending` with NaN deviations: no accept event for the frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AcceptEvent {
+    pub kind: AcceptKind,
+    /// Pivot distance between the final pose and the colour proposal (NaN when there was no
+    /// proposal or no pending observation): the slide a keyframe anchored at the final pose
+    /// bakes into the landmarks.
+    pub dev_deg: f32,
+    pub dev_mm: f32,
+}
+
+impl Default for AcceptEvent {
+    fn default() -> Self {
+        Self { kind: AcceptKind::NoPending, dev_deg: f32::NAN, dev_mm: f32::NAN }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceptKind {
+    /// No frame was pending.
+    NoPending,
+    /// A keyframe was added at the final pose.
+    Added,
+    /// The final pose deviated from the colour proposal; nothing was stored.
+    RefusedDeviation,
+    /// The frame saw no new ground; nothing was stored.
+    RefusedClose,
+    /// Too few features with a 3D point; nothing was stored.
+    RefusedWeak,
+    /// A geometry-only pose may not anchor the map (only start or restart it).
+    RefusedUnanchored,
+    /// A keyframe was added only because the inlier count was below `keyframe_min_inliers`.
+    Forced,
+    /// The map was restarted from a geometry pose (and a keyframe added).
+    Restart,
 }
 
 /// Features of one frame with their scanner-frame points (where depth exists).
@@ -103,10 +255,14 @@ pub struct ColorTracker {
     keyframes: VecDeque<TrackKeyframe>,
     pending: Option<Observation>,
     /// Whether the pending frame's pose came from colour (only those may become keyframes).
-    pending_tracked: bool,
+    proposal: Option<Transform>,
     /// Consecutive frames without a colour pose.
     failures: usize,
     pub last_stats: ColorTrackStats,
+    /// What accept() did with every frame so far (S0 diagnostics).
+    counters: ColorTrackCounters,
+    /// What accept() did with the last frame it was given the final pose of (S0 diagnostics).
+    pub last_accept: AcceptEvent,
 }
 
 impl Default for ColorTracker {
@@ -122,28 +278,88 @@ struct Corr {
     norm: Vec2,
     sensor: Option<Vec3>,
     world: Vec3,
+    /// Index of the keyframe the world point came from (for [`ColorTrackCounters::static_consistent_matches`]).
+    kf: usize,
+}
+
+// Require angular support in two directions. A single line of print can
+// cover a wide bounding box but leave rotation about that line ambiguous.
+fn spatial_support(points: &[Vec2]) -> bool {
+    if points.len() < 3 {
+        return false;
+    }
+    let count = points.len() as f32;
+    let centre = points.iter().copied().sum::<Vec2>() / count;
+    let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
+    for p in points {
+        let d = *p - centre;
+        xx += d.x * d.x;
+        xy += d.x * d.y;
+        yy += d.y * d.y;
+    }
+    // Smaller covariance eigenvalue, in normalized image coordinates.
+    let minor = (xx + yy - (xx - yy).hypot(2.0 * xy)) / (2.0 * count);
+    minor >= 0.02_f32.powi(2)
 }
 
 impl ColorTracker {
     pub fn new(config: ColorTrackerConfig) -> Self {
-        Self { config, keyframes: VecDeque::new(), pending: None, pending_tracked: false, failures: 0, last_stats: ColorTrackStats::default() }
+        Self {
+            config,
+            keyframes: VecDeque::new(),
+            pending: None,
+            proposal: None,
+            failures: 0,
+            last_stats: ColorTrackStats::default(),
+            counters: ColorTrackCounters::default(),
+            last_accept: AcceptEvent { kind: AcceptKind::NoPending, dev_deg: f32::NAN, dev_mm: f32::NAN },
+        }
+    }
+
+    /// Counters of what [`accept`](Self::accept) did with the frames so far (S0 diagnostics).
+    pub fn counters(&self) -> ColorTrackCounters {
+        self.counters
     }
 
     pub fn keyframe_count(&self) -> usize {
         self.keyframes.len()
     }
 
-    fn observe(&self, color: &ColorFrame, camera: &ColorCamera, depth: Option<&DepthMap>) -> Observation {
+    fn observe(&self, color: &ColorFrame, camera: &ColorCamera, depth: Option<&DepthMap>, cropped: bool) -> Observation {
         let gray = downsample2(&to_gray(&color.image));
-        let features = detect(&gray, &self.config.features);
+        // Cropping removes background queries. Seek more distinct features
+        // on the remaining surface without lowering the vote floor.
+        let mut detector = self.config.features.clone();
+        if cropped {
+            detector.max_features = detector.max_features.saturating_mul(2);
+            if self.last_stats.inliers < self.config.keyframe_min_inliers && !self.keyframes.is_empty() {
+                detector.fast_threshold = (detector.fast_threshold / 2).max(1);
+            }
+        }
+        let features = detect(&gray, &detector);
         // Half-resolution pixel x covers full-resolution pixels 2x and 2x + 1.
         let pixels: Vec<Vec2> = features.iter().map(|f| f.pos * 2.0 + Vec2::splat(0.5)).collect();
         let points = match depth {
             Some(d) if d.intrinsics.is_some() => {
                 let reg = DepthInColor::new(d, &camera.scaled(gray.width as u32, gray.height as u32), self.config.min_depth_mm, self.config.max_depth_mm, 2);
                 // The point on the feature's own ray at the registered depth (the nearest depth
-                // sample itself can be half a depth pixel to the side).
-                features.iter().zip(&pixels).map(|(f, px)| reg.depth_at(f.pos).map(|z| camera.color_to_sensor(camera.unproject_color(*px, z)))).collect()
+                // sample itself can be half a depth pixel to the side). With `edge_reject_mm`, a
+                // feature on a depth discontinuity (its 3x3 neighbourhood spans more than that)
+                // gets no 3D point: at the object's silhouette the desk would otherwise take the
+                // object's depth through the foreground-wins z-buffer. Dropped with
+                // `require_depth`, 2D-only otherwise — so the rejection is applied only without
+                // `require_depth` (review finding F4: under `require_depth` it dropped silhouette
+                // features outright and cost cropped passes most of their colour estimates).
+                let edge_mm = if cropped { None } else { self.config.edge_reject_mm };
+                features.iter().zip(&pixels).map(|(f, px)| {
+                    reg.depth_at(f.pos).and_then(|z| {
+                        if edge_mm.is_some_and(|mm| reg.depth_range_at(f.pos).is_some_and(|(lo, hi)| hi - lo > mm)) {
+                            None
+                        } else {
+                            Some(camera.color_to_sensor(camera.unproject_color(*px, z)))
+                        }
+                    })
+                }).collect()
             }
             _ => vec![None; features.len()],
         };
@@ -155,13 +371,18 @@ impl ColorTracker {
     /// used to pick the refinement's start if RANSAC has too few 3D-3D matches. The frame is kept
     /// so [`accept`](Self::accept) can turn it into a keyframe.
     pub fn estimate(&mut self, color: &ColorFrame, depth: Option<&DepthMap>, predicted: &Transform) -> Option<Transform> {
+        self.estimate_masked(color, depth, predicted, false)
+    }
+
+    /// With a cropped capture volume, a query without depth may belong to the desk.
+    pub fn estimate_masked(&mut self, color: &ColorFrame, depth: Option<&DepthMap>, predicted: &Transform, require_depth: bool) -> Option<Transform> {
         let camera = color.camera.as_deref()?;
         let camera = if (camera.width, camera.height) == (color.image.width, color.image.height) {
             camera.clone()
         } else {
             camera.scaled(color.image.width, color.image.height)
         };
-        let obs = self.observe(color, &camera, depth);
+        let obs = self.observe(color, &camera, depth, require_depth);
         let mut stats = ColorTrackStats {
             features: obs.features.len(),
             features_with_depth: obs.points.iter().flatten().count(),
@@ -169,26 +390,38 @@ impl ColorTracker {
             ..Default::default()
         };
 
-        let mut corrs = Vec::new();
-        for kf in self.keyframes.iter().rev().take(self.config.match_keyframes) {
-            for (qi, ti, _) in match_features(&obs.features, &kf.features, self.config.max_hamming, self.config.ratio, |_, _| true) {
-                let k = camera.intrinsics;
-                let px = obs.pixels[qi];
-                let (x, y) = camera.undistort((px.x - k.cx) / k.fx, (px.y - k.cy) / k.fy);
-                corrs.push(Corr { norm: Vec2::new(x, y), sensor: obs.points[qi], world: kf.world[ti] });
+        // A feature matched to the same landmark in three views still gives one
+        // observation. Prefer the lowest descriptor distance, newest view on ties.
+        let mut best: Vec<Option<(u32, Vec3, usize)>> = vec![None; obs.features.len()];
+        let first_kf = self.keyframes.len().saturating_sub(self.config.match_keyframes);
+        for ki in (first_kf..self.keyframes.len()).rev() {
+            let kf = &self.keyframes[ki];
+            for (qi, ti, d) in match_features(&obs.features, &kf.features, self.config.max_hamming, self.config.ratio, |_, _| true) {
+                if (!require_depth || obs.points[qi].is_some()) && best[qi].is_none_or(|(old, _, _)| d < old) {
+                    best[qi] = Some((d, kf.world[ti], ki));
+                }
             }
+        }
+        let k = camera.intrinsics;
+        let mut corrs = Vec::new();
+        for (qi, hit) in best.into_iter().enumerate() {
+            let Some((_, world, ki)) = hit else { continue };
+            let px = obs.pixels[qi];
+            let (x, y) = camera.undistort((px.x - k.cx) / k.fx, (px.y - k.cy) / k.fy);
+            corrs.push(Corr { norm: Vec2::new(x, y), sensor: obs.points[qi], world, kf: ki });
         }
         stats.matches = corrs.len();
         self.pending = Some(obs);
+        self.counters.estimates += 1;
 
         let pose = self.solve(&corrs, &camera, predicted, &mut stats);
         self.last_stats = stats;
-        self.pending_tracked = pose.is_some();
+        self.proposal = pose;
         self.failures = if pose.is_some() { 0 } else { self.failures + 1 };
         pose
     }
 
-    fn solve(&self, corrs: &[Corr], camera: &ColorCamera, predicted: &Transform, stats: &mut ColorTrackStats) -> Option<Transform> {
+    fn solve(&mut self, corrs: &[Corr], camera: &ColorCamera, predicted: &Transform, stats: &mut ColorTrackStats) -> Option<Transform> {
         if corrs.len() < self.config.min_inliers {
             return None;
         }
@@ -206,43 +439,192 @@ impl ColorTracker {
             }
             pose = refine_pnp(camera, pose, &inliers, gate * 0.5);
         }
-        let errors: Vec<f32> = corrs.iter().filter_map(|c| reprojection(camera, &pose, c)).map(|r| r.length()).filter(|&e| e < px_tol).collect();
-        stats.inliers = errors.len();
-        stats.rms_px = if errors.is_empty() { 0.0 } else { (errors.iter().map(|e| e * e).sum::<f32>() / errors.len() as f32).sqrt() * f };
-        let ok = stats.inliers >= self.config.min_inliers && stats.inliers as f32 >= self.config.min_inlier_ratio * corrs.len() as f32;
+        let mut locations = Vec::new();
+        let mut sum_sq = 0.0;
+        for c in corrs {
+            if let Some(r) = reprojection(camera, &pose, c).filter(|r| r.length() < px_tol) {
+                if c.sensor.is_some_and(|s| (pose.rotation * s + pose.translation).distance(c.world) <= self.config.inlier_mm) {
+                    stats.depth_inliers += 1;
+                }
+                // S0 diagnostics: a feature that sits within 1.5 px of where its matched world
+                // point appeared in the keyframe, while the keyframe's pose differs from the
+                // solved pose by >= 1 deg, did not move in the image although the pose did —
+                // static (desk) structure feeding colour.
+                let static_consistent = self.keyframes.get(c.kf).is_some_and(|kf| {
+                    kf.pose.rotation.angle_between(pose.rotation).to_degrees() >= 1.0 && {
+                        let at_kf = kf.pose.rotation.inverse() * (c.world - kf.pose.translation);
+                        let p = camera.sensor_to_color(at_kf);
+                        p.z > 1.0 && (Vec2::new(p.x / p.z, p.y / p.z) - c.norm).length() * camera.intrinsics.fx <= 1.5
+                    }
+                });
+                if static_consistent {
+                    self.counters.static_consistent_matches += 1;
+                }
+                locations.push(c.norm);
+                sum_sq += r.length_squared();
+            }
+        }
+        stats.inliers = locations.len();
+        stats.rms_px = (sum_sq / stats.inliers.max(1) as f32).sqrt() * f;
+        let ok = stats.inliers >= self.config.min_inliers
+            && stats.inliers as f32 >= self.config.min_inlier_ratio * corrs.len() as f32
+            && spatial_support(&locations);
         ok.then_some(pose)
+    }
+
+    /// The pivot of the pending observation: the mean of its feature sensor points that have
+    /// depth (S0/S1 pose comparisons measure about this point, not the world origin).
+    fn pending_pivot(obs: &Observation) -> Option<Vec3> {
+        let mut sum = Vec3::ZERO;
+        let mut n = 0usize;
+        for p in obs.points.iter().flatten() {
+            sum += *p;
+            n += 1;
+        }
+        (n > 0).then(|| sum / n as f32)
     }
 
     /// Tells the tracker the pose finally accepted for the last estimated frame (after ICP).
     /// The frame becomes a tracking keyframe if it sees new ground.
     pub fn accept(&mut self, pose: &Transform) {
-        let Some(obs) = self.pending.take() else { return };
+        let Some(obs) = self.pending.take() else {
+            self.last_accept = AcceptEvent { kind: AcceptKind::NoPending, dev_deg: f32::NAN, dev_mm: f32::NAN };
+            return;
+        };
+        // S0 diagnostics: how far the final pose sits from the colour proposal, about the
+        // pending observation's pivot (NaN without a proposal).
+        let dev = match (self.proposal, Self::pending_pivot(&obs)) {
+            (Some(q), Some(p)) => {
+                let (deg, mm) = scancraft_slam::pivot_diff(pose, &q, p);
+                (deg, mm)
+            }
+            _ => (f32::NAN, f32::NAN),
+        };
+        let event = |kind: AcceptKind| AcceptEvent { kind, dev_deg: dev.0, dev_mm: dev.1 };
+        if self.config.anchor == KeyframeAnchor::ColourProposal && self.proposal.is_some() {
+            self.accept_at_proposal(obs, dev, event);
+            return;
+        }
+        if let Some(q) = self.proposal {
+            if q.translation.distance(pose.translation) > self.config.inlier_mm
+                || q.rotation.angle_between(pose.rotation) > 2f32.to_radians()
+            {
+                self.counters.refused_deviation += 1;
+                self.last_accept = event(AcceptKind::RefusedDeviation);
+                return;
+            }
+        }
         // A frame placed without colour (geometry only) would anchor future colour poses to a
         // pose colour never confirmed: on a plane that is exactly the drift colour should fix.
         // Allowed only to start, or to restart after colour has failed for a while.
         let restart = self.keyframes.is_empty() || self.failures >= self.config.restart_after_failures;
-        if !self.pending_tracked && !restart {
+        if self.proposal.is_none() && !restart {
+            self.counters.refused_unanchored += 1;
+            self.last_accept = event(AcceptKind::RefusedUnanchored);
             return;
         }
-        if restart && !self.pending_tracked {
+        let mut restarted = false;
+        if restart && self.proposal.is_none() {
             self.keyframes.clear();
+            self.counters.restarts += 1;
+            restarted = true;
         }
         let far_from_all = self.keyframes.iter().all(|k| {
             (k.pose.translation - pose.translation).length() > self.config.keyframe_translation_mm
                 || k.pose.rotation.angle_between(pose.rotation) > self.config.keyframe_rotation_rad
         });
         if !(self.keyframes.is_empty() || far_from_all || self.last_stats.inliers < self.config.keyframe_min_inliers) {
+            self.counters.refused_close += 1;
+            self.last_accept = event(AcceptKind::RefusedClose);
             return;
         }
         let (features, world): (Vec<Feature>, Vec<Vec3>) =
             obs.features.iter().zip(&obs.points).filter_map(|(f, p)| p.map(|p| (*f, pose.transform_point3(p)))).unzip();
         if features.len() < self.config.min_inliers {
+            self.counters.refused_weak += 1;
+            self.last_accept = event(AcceptKind::RefusedWeak);
             return;
         }
+        let forced = self.last_stats.inliers < self.config.keyframe_min_inliers && !self.keyframes.is_empty() && !far_from_all;
         self.keyframes.push_back(TrackKeyframe { pose: *pose, features, world });
         while self.keyframes.len() > self.config.max_keyframes {
             self.keyframes.pop_front();
         }
+        self.counters.added += 1;
+        if forced {
+            self.counters.forced_low_inliers += 1;
+        }
+        self.last_accept = event(if restarted {
+            AcceptKind::Restart
+        } else if forced {
+            AcceptKind::Forced
+        } else {
+            AcceptKind::Added
+        });
+    }
+
+    /// [`KeyframeAnchor::ColourProposal`] accept: the keyframe is anchored at the colour
+    /// proposal `self.proposal` (world points are the proposal's), not at the final pose.
+    /// `dev` is the pivot distance between the final pose and the proposal, computed by
+    /// [`accept`](Self::accept) about the pending observation's pivot; the agreement gate is
+    /// that distance.
+    fn accept_at_proposal(&mut self, obs: Observation, dev: (f32, f32), event: impl Fn(AcceptKind) -> AcceptEvent) {
+        let q = self.proposal.expect("the caller checked the proposal is present");
+        // Strength: a weak estimate anchors nothing.
+        if self.last_stats.inliers < self.config.anchor_min_inliers || self.last_stats.rms_px > self.config.anchor_max_rms_px {
+            self.counters.refused_weak += 1;
+            self.last_accept = event(AcceptKind::RefusedWeak);
+            return;
+        }
+        // Agreement: the final pose may not sit far from the proposal (pivot distance; this
+        // replaces the legacy world-origin 4 mm / 2 deg test). A NaN deviation (no feature with
+        // depth) passes here and is refused by the min-features check below.
+        if dev.0 > self.config.anchor_agree_deg || dev.1 > self.config.anchor_agree_mm {
+            self.counters.refused_deviation += 1;
+            self.last_accept = event(AcceptKind::RefusedDeviation);
+            return;
+        }
+        let pivot = ColorTracker::pending_pivot(&obs).unwrap_or(Vec3::ZERO);
+        // The new-ground test compares the proposal against the keyframes' stored poses.
+        let far_from_all = self.keyframes.iter().all(|k| {
+            (k.pose.translation - q.translation).length() > self.config.keyframe_translation_mm
+                || k.pose.rotation.angle_between(q.rotation) > self.config.keyframe_rotation_rad
+        });
+        let low_inliers = self.last_stats.inliers < self.config.keyframe_min_inliers;
+        if !self.keyframes.is_empty() && !far_from_all && (!low_inliers || !self.forced_step_met(&q, pivot)) {
+            self.counters.refused_close += 1;
+            self.last_accept = event(AcceptKind::RefusedClose);
+            return;
+        }
+        let (features, world): (Vec<Feature>, Vec<Vec3>) =
+            obs.features.iter().zip(&obs.points).filter_map(|(f, p)| p.map(|p| (*f, q.transform_point3(p)))).unzip();
+        if features.len() < self.config.min_inliers {
+            self.counters.refused_weak += 1;
+            self.last_accept = event(AcceptKind::RefusedWeak);
+            return;
+        }
+        let forced = low_inliers && !self.keyframes.is_empty() && !far_from_all;
+        self.keyframes.push_back(TrackKeyframe { pose: q, features, world });
+        while self.keyframes.len() > self.config.max_keyframes {
+            self.keyframes.pop_front();
+        }
+        self.counters.added += 1;
+        if forced {
+            self.counters.forced_low_inliers += 1;
+        }
+        self.last_accept = event(if forced { AcceptKind::Forced } else { AcceptKind::Added });
+    }
+
+    /// Whether the proposal moved at least `forced_keyframe_min_step` (degrees or mm, pivot
+    /// distance) from the newest keyframe — the spacing of forced keyframes below the inlier
+    /// floor. `None` means no forced keyframes in this mode.
+    fn forced_step_met(&self, q: &Transform, pivot: Vec3) -> bool {
+        self.config.forced_keyframe_min_step.is_some_and(|(deg, mm)| {
+            self.keyframes.back().is_some_and(|k| {
+                let (s_deg, s_mm) = scancraft_slam::pivot_diff(q, &k.pose, pivot);
+                s_deg >= deg || s_mm >= mm
+            })
+        })
     }
 
     /// Drops the frame of the last estimate (it was not accepted).
@@ -252,6 +634,9 @@ impl ColorTracker {
 
     pub fn reset(&mut self) {
         self.keyframes.clear();
+        self.proposal = None;
+        self.failures = 0;
+        self.last_stats = ColorTrackStats::default();
         self.pending = None;
     }
 }
@@ -443,6 +828,309 @@ mod tests {
         let err_r = est.rotation.angle_between(truth.rotation).to_degrees();
         assert!(err_t < 0.5 && err_r < 0.2, "error {err_t:.3} mm / {err_r:.3} deg, {s:?}");
         assert!(s.inliers > 100, "{s:?}");
+    }
+
+    #[test]
+    fn duplicated_references_do_not_multiply_support() {
+        let cam = camera();
+        let texture = crate::features::blob_texture(900, 700, 3);
+        let mut tracker = ColorTracker::default();
+        let pose = Transform::default();
+        let (image, depth) = render_plane(&pose, &texture, &cam);
+        tracker.estimate(&image, Some(&depth), &pose);
+        tracker.accept(&pose);
+        tracker.estimate(&image, Some(&depth), &pose).unwrap();
+        let first = tracker.last_stats;
+        for _ in 0..2 {
+            tracker.keyframes.push_back(tracker.keyframes[0].clone());
+        }
+        tracker.estimate(&image, Some(&depth), &pose).unwrap();
+        assert_eq!(tracker.last_stats.matches, first.matches);
+        assert_eq!(tracker.last_stats.inliers, first.inliers);
+        assert!(!spatial_support(&[Vec2::ZERO, Vec2::ONE, Vec2::splat(0.5)]));
+        assert!(spatial_support(&[Vec2::ZERO, Vec2::X, Vec2::Y]));
+    }
+
+    /// Composes `a` after `b` (world <- a <- b), as the pipeline's `compose`.
+    fn compose(a: &Transform, b: &Transform) -> Transform {
+        Transform::from_rotation_translation((a.rotation * b.rotation).normalize(), a.rotation * b.translation + a.translation)
+    }
+
+    /// The signed angle of a pose's rotation about the sensor's y axis (the view axis of the
+    /// plane scene), degrees.
+    fn angle_about_view(pose: &Transform) -> f32 {
+        let q = pose.rotation;
+        2.0 * q.y.atan2(q.w).to_degrees()
+    }
+
+    /// Runs the in-plane rolling scene: the scanner rolls about the view axis by `step_deg` per
+    /// frame (the plane's texture turns in the image — a motion geometry on the plane cannot
+    /// see), and after each estimate the final pose keeps `slide` of the correction from the
+    /// previous final pose to the proposal (the simulated ICP slide). Feature count is capped at
+    /// 60 so every estimate stays below `keyframe_min_inliers` — the live regime, where the
+    /// legacy rule makes every accepted frame a keyframe. Returns the tracker, the proposals and
+    /// the final poses (index 0 = frame 1, whose proposal is the geometry start).
+    fn run_rolling_scene(config: ColorTrackerConfig, step_deg: f32, frames: u64, slide: f32) -> (ColorTracker, Vec<Transform>, Vec<Transform>) {
+        let cam = camera();
+        let texture = crate::features::blob_texture(900, 700, 3);
+        let mut config = config;
+        config.features.max_features = 60;
+        let mut tracker = ColorTracker::new(config);
+        let mut final_pose = Transform::default();
+        let mut proposals = Vec::new();
+        let mut finals = Vec::new();
+        for k in 1..=frames {
+            let truth = Transform::from_rotation_translation(Quat::from_rotation_y(((k - 1) as f32 * step_deg).to_radians()), Vec3::ZERO);
+            let (c, d) = render_plane(&truth, &texture, &cam);
+            match tracker.estimate(&c, Some(&d), &final_pose) {
+                Some(p) => {
+                    let correction = compose(&p, &final_pose.inverse());
+                    let kept = Transform::from_rotation_translation(correction.rotation.slerp(Quat::IDENTITY, 1.0 - slide), correction.translation * (1.0 - slide));
+                    final_pose = compose(&final_pose, &kept);
+                    tracker.accept(&final_pose);
+                    proposals.push(p);
+                }
+                None => {
+                    // No colour proposal yet (the first frame): geometry starts the map.
+                    tracker.accept(&final_pose);
+                    proposals.push(final_pose);
+                }
+            }
+            finals.push(final_pose);
+        }
+        (tracker, proposals, finals)
+    }
+
+    /// S1's mechanism test: anchoring keyframes at the colour proposal must not inherit the
+    /// final pose's slide, while the legacy anchoring does (the confirmed feedback loop).
+    #[test]
+    fn proposal_anchoring_does_not_inherit_icp_slide() {
+        let (step_deg, frames) = (0.5f32, 40u64);
+        let truth_at_40 = (frames - 1) as f32 * step_deg;
+        // Legacy: the landmarks are baked at the final pose, the proposals inherit the lag and
+        // fall further behind every frame.
+        let (_, legacy_proposals, _) = run_rolling_scene(ColorTrackerConfig::default(), step_deg, frames, 0.5);
+        let legacy_angle = angle_about_view(&legacy_proposals[(frames - 1) as usize]);
+        println!("legacy: proposal angle at frame {frames} {legacy_angle:.2} deg (truth {truth_at_40:.2})");
+        assert!(
+            legacy_angle < 0.8 * truth_at_40,
+            "legacy anchoring must show the defect: proposal {legacy_angle:.2} deg against truth {truth_at_40:.2} deg"
+        );
+        // Colour-geometry: the proposals stay absolute and the final pose's rate recovers.
+        let (_, cg_proposals, cg_finals) = run_rolling_scene(ColorTrackerConfig::colour_geometry(), step_deg, frames, 0.5);
+        let cg_angle = angle_about_view(&cg_proposals[(frames - 1) as usize]);
+        println!("colour_geometry: proposal angle at frame {frames} {cg_angle:.2} deg (truth {truth_at_40:.2})");
+        assert!(
+            (cg_angle - truth_at_40).abs() < 0.3,
+            "the proposal must stay absolute: {cg_angle:.2} deg against truth {truth_at_40:.2} deg"
+        );
+        let last = (frames - 1) as usize;
+        let rate = (angle_about_view(&cg_finals[last]) - angle_about_view(&cg_finals[last - 20])) / 20.0;
+        println!("colour_geometry: final-pose rate over the last 20 frames {rate:.3} deg/frame (truth {step_deg})");
+        assert!(
+            rate > 0.95 * step_deg && rate < 1.05 * step_deg,
+            "the final-pose rate must recover: {rate:.3} deg/frame against truth {step_deg}"
+        );
+    }
+
+    /// S1's agreement gate: in proposal-anchored mode a final pose 2 deg (pivot) off the
+    /// proposal adds no keyframe; one 0.3 deg off does (when the frame otherwise earns one).
+    #[test]
+    fn proposal_anchor_refuses_a_final_pose_off_the_proposal() {
+        let cam = camera();
+        let texture = crate::features::blob_texture(900, 700, 3);
+        let mut config = ColorTrackerConfig::colour_geometry();
+        config.features.max_features = 60;
+        let mut tracker = ColorTracker::new(config);
+        let mut final_pose = Transform::default();
+        let mut added = 0usize;
+        // Roll 0.6 deg per frame; keyframes are forced every >= 1 deg of proposal step.
+        for k in 1..=5u64 {
+            let truth = Transform::from_rotation_translation(Quat::from_rotation_y(((k - 1) as f32 * 0.6).to_radians()), Vec3::ZERO);
+            let (c, d) = render_plane(&truth, &texture, &cam);
+            let Some(p) = tracker.estimate(&c, Some(&d), &final_pose) else {
+                tracker.accept(&final_pose);
+                added = tracker.keyframe_count();
+                continue;
+            };
+            // Frame 4: a final pose 2 deg off the proposal must be refused. Frame 5: 0.3 deg off
+            // must not be (the proposal has stepped >= 1 deg from the newest keyframe).
+            let off_deg = if k == 4 { 2.0 } else if k == 5 { 0.3 } else { 0.0 };
+            let off = Transform::from_rotation_translation(Quat::from_rotation_y(f32::to_radians(off_deg)), Vec3::ZERO);
+            final_pose = compose(&p, &off);
+            tracker.accept(&final_pose);
+            if k == 4 {
+                assert_eq!(tracker.last_accept.kind, AcceptKind::RefusedDeviation, "2 deg off the proposal must be refused");
+                assert_eq!(tracker.keyframe_count(), added, "a refused frame adds no keyframe");
+            }
+            if k == 5 {
+                assert!((tracker.last_accept.dev_deg - 0.3).abs() < 0.05, "frame 5 sits 0.3 deg off the proposal (dev {:.3})", tracker.last_accept.dev_deg);
+                assert_eq!(tracker.last_accept.kind, AcceptKind::Forced, "0.3 deg off the proposal still earns its forced keyframe");
+                assert_eq!(tracker.keyframe_count(), added + 1);
+            }
+            added = tracker.keyframe_count();
+        }
+        // And a 0.3 deg offset alone never trips the gate: frame 2/3 accepts sit 0 deg off.
+        assert!(added >= 2, "the rolling scene must add keyframes ({added})");
+    }
+
+    /// Review finding F5: the proposal itself is never scored against geometry — only its
+    /// distance to the final pose gates it — so a deliberately biased proposal just inside the
+    /// gate would enter the map anchored at the bias. The gate must refuse a proposal biased
+    /// beyond it (1.0 deg: inside the old 1.5 deg gate, outside the tightened 0.75 deg one) and
+    /// admit one inside it (0.5 deg), anchoring the keyframe at the proposal.
+    #[test]
+    fn a_biased_proposal_beyond_the_gate_never_enters_the_map() {
+        let cam = camera();
+        let texture = crate::features::blob_texture(900, 700, 3);
+        let mut config = ColorTrackerConfig::colour_geometry();
+        config.features.max_features = 60;
+        let mut tracker = ColorTracker::new(config);
+        let mut final_pose = Transform::default();
+        // Frames 1-3 roll 0.6 deg per frame and build the map (geometry start at 0 deg, a forced
+        // keyframe at 1.2 deg), as in the gate test above.
+        for k in 1..=3u64 {
+            let truth = Transform::from_rotation_translation(Quat::from_rotation_y(((k - 1) as f32 * 0.6).to_radians()), Vec3::ZERO);
+            let (c, d) = render_plane(&truth, &texture, &cam);
+            match tracker.estimate(&c, Some(&d), &final_pose) {
+                Some(p) => final_pose = p,
+                None => {}
+            }
+            tracker.accept(&final_pose);
+        }
+        assert_eq!(tracker.keyframe_count(), 2, "keyframes at 0 and 1.2 deg");
+        let before = tracker.keyframe_count();
+
+        // Frame 4: the estimate is real, but the proposal is biased +1.0 deg about the world
+        // image of the observation's pivot (so the pivot-distance deviation is exactly the
+        // bias); the final pose is the unbiased proposal (geometry agrees with colour).
+        let truth = Transform::from_rotation_translation(Quat::from_rotation_y(1.8f32.to_radians()), Vec3::ZERO);
+        let (c, d) = render_plane(&truth, &texture, &cam);
+        let p4 = tracker.estimate(&c, Some(&d), &final_pose).expect("tracks");
+        let pivot = ColorTracker::pending_pivot(tracker.pending.as_ref().expect("pending observation")).expect("features with depth");
+        let bias = |pose: &Transform, deg: f32| {
+            let dq = Quat::from_rotation_y(deg.to_radians());
+            let w = pose.transform_point3(pivot);
+            Transform::from_rotation_translation((dq * pose.rotation).normalize(), dq * (pose.translation - w) + w)
+        };
+        let biased = bias(&p4, 1.0);
+        let (dev_deg, dev_mm) = scancraft_slam::pivot_diff(&p4, &biased, pivot);
+        assert!((dev_deg - 1.0).abs() < 0.01 && dev_mm < 0.01, "the bias must read as 1.0 deg / 0 mm at the pivot ({dev_deg:.3} / {dev_mm:.3})");
+        tracker.proposal = Some(biased);
+        tracker.accept(&p4);
+        assert_eq!(tracker.last_accept.kind, AcceptKind::RefusedDeviation, "a proposal 1.0 deg off the final pose is beyond the 0.75 deg gate");
+        assert_eq!(tracker.keyframe_count(), before, "a refused proposal adds no keyframe");
+        assert!(
+            tracker.keyframes.back().is_some_and(|k| k.pose.rotation.angle_between(biased.rotation).to_degrees() > 0.5),
+            "the map must not hold the biased pose"
+        );
+
+        // Frame 5: a proposal biased +0.5 deg (inside the gate) is accepted and the keyframe is
+        // anchored at the proposal, not at the final pose.
+        let truth = Transform::from_rotation_translation(Quat::from_rotation_y(2.4f32.to_radians()), Vec3::ZERO);
+        let (c, d) = render_plane(&truth, &texture, &cam);
+        let p5 = tracker.estimate(&c, Some(&d), &p4).expect("tracks");
+        let pivot5 = ColorTracker::pending_pivot(tracker.pending.as_ref().expect("pending observation")).expect("features with depth");
+        let biased5 = {
+            let dq = Quat::from_rotation_y(0.5f32.to_radians());
+            let w = p5.transform_point3(pivot5);
+            Transform::from_rotation_translation((dq * p5.rotation).normalize(), dq * (p5.translation - w) + w)
+        };
+        tracker.proposal = Some(biased5);
+        tracker.accept(&p5);
+        assert_eq!(tracker.last_accept.kind, AcceptKind::Forced, "a proposal 0.5 deg off the final pose is inside the gate");
+        assert_eq!(tracker.keyframe_count(), before + 1);
+        let stored = tracker.keyframes.back().expect("the new keyframe").pose;
+        assert!(stored.rotation.angle_between(biased5.rotation).to_degrees() < 0.01, "the keyframe is anchored at the proposal");
+        assert!(stored.rotation.angle_between(p5.rotation).to_degrees() > 0.4, "and not at the final pose");
+    }
+
+    /// S1's spaced forced keyframes: below the inlier floor a proposal 0.3 deg from the newest
+    /// keyframe adds none (RefusedClose); one 1.2 deg away adds one.
+    #[test]
+    fn forced_keyframes_are_spaced_by_the_minimum_step() {
+        let cam = camera();
+        let texture = crate::features::blob_texture(900, 700, 3);
+        let mut config = ColorTrackerConfig::colour_geometry();
+        config.features.max_features = 60;
+        let mut tracker = ColorTracker::new(config);
+        let mut final_pose = Transform::default();
+        // Frames at 0, 0.6, 1.2, 1.5, 2.4 deg: keyframes land at 0 (geometry start) and 1.2;
+        // the 1.5 deg frame is 0.3 deg from the newest keyframe (refused), the 2.4 deg frame is
+        // 1.2 deg away (added).
+        for (k, angle) in [(1u64, 0.0f32), (2, 0.6), (3, 1.2), (4, 1.5), (5, 2.4)] {
+            let truth = Transform::from_rotation_translation(Quat::from_rotation_y(angle.to_radians()), Vec3::ZERO);
+            let (c, d) = render_plane(&truth, &texture, &cam);
+            let Some(p) = tracker.estimate(&c, Some(&d), &final_pose) else {
+                tracker.accept(&final_pose);
+                continue;
+            };
+            final_pose = p;
+            tracker.accept(&final_pose);
+            match k {
+                2 => assert_eq!(tracker.last_accept.kind, AcceptKind::RefusedClose, "0.6 deg step: too close"),
+                3 => assert_eq!(tracker.last_accept.kind, AcceptKind::Forced, "1.2 deg step: forced keyframe"),
+                4 => assert_eq!(tracker.last_accept.kind, AcceptKind::RefusedClose, "0.3 deg from the newest keyframe: refused"),
+                5 => assert_eq!(tracker.last_accept.kind, AcceptKind::Forced, "1.2 deg from the newest keyframe: forced keyframe"),
+                _ => {}
+            }
+        }
+        assert_eq!(tracker.keyframe_count(), 3, "keyframes at 0, 1.2 and 2.4 deg");
+        assert!(tracker.last_stats.inliers < 80, "the scene must stay in the low-inlier regime ({})", tracker.last_stats.inliers);
+    }
+
+    /// S1's depth-edge rejection: on a 60 mm depth step, features on the edge get no 3D point
+    /// with `edge_reject_mm` set and keep one without; features away from the edge are
+    /// untouched.
+    #[test]
+    fn depth_edges_give_no_point_when_edge_reject_is_set() {
+        let cam = camera();
+        let texture = crate::features::blob_texture(900, 700, 3);
+        let (color, _) = render_plane(&Transform::default(), &texture, &cam);
+        // A depth map with a 60 mm step across row 128 of the depth camera: the top half at
+        // 300 mm, the bottom half at 360 mm. (A column-wise step would open a parallax gap in
+        // the colour image — the colour camera sits 24 mm to the side — and no 3x3 neighbourhood
+        // would mix the two depths; a row-wise step stays adjacent because the offset is in x.)
+        let depth_k = PinholeIntrinsics { fx: 371.0, fy: 371.0, cx: 160.0, cy: 128.0 };
+        let (dw, dh) = (320u32, 256u32);
+        let mut raw = vec![0u16; (dw * dh) as usize];
+        for v in 0..dh {
+            for u in 0..dw {
+                raw[(v * dw + u) as usize] = (if v < 128 { 300.0 } else { 360.0 } * 100.0) as u16;
+            }
+        }
+        let depth = DepthMap::new(dw, dh, 0.01, raw).with_intrinsics(depth_k);
+        let gray = downsample2(&to_gray(&color.image));
+        let reg = DepthInColor::new(&depth, &cam.scaled(gray.width as u32, gray.height as u32), 100.0, 800.0, 2);
+        let edge_cells = (0..reg.height)
+            .flat_map(|y| (0..reg.width).map(move |x| (x, y)))
+            .filter(|&(x, y)| reg.depth_range_at(Vec2::new(x as f32, y as f32)).is_some_and(|(lo, hi)| hi - lo > 8.0))
+            .count();
+        assert!(edge_cells > 50, "the step must show as depth edges ({edge_cells} cells)");
+
+        let mut plain = ColorTrackerConfig::default();
+        plain.min_depth_mm = 100.0;
+        plain.max_depth_mm = 800.0;
+        let obs_keep = ColorTracker::new(plain.clone()).observe(&color, &cam, Some(&depth), false);
+        let mut rejecting = plain;
+        rejecting.edge_reject_mm = Some(8.0);
+        let obs_drop = ColorTracker::new(rejecting).observe(&color, &cam, Some(&depth), false);
+
+        let mut edge_features = 0usize;
+        let mut far_kept = 0usize;
+        for ((f, keep), drop) in obs_keep.features.iter().zip(&obs_keep.points).zip(&obs_drop.points) {
+            let on_edge = reg.depth_range_at(f.pos).is_some_and(|(lo, hi)| hi - lo > 8.0);
+            if on_edge {
+                edge_features += 1;
+                assert!(keep.is_some(), "without edge_reject a feature on the step keeps its point");
+                assert!(drop.is_none(), "with edge_reject a feature on the step gets no point");
+            } else if drop.is_some() {
+                far_kept += 1;
+            }
+        }
+        assert!(edge_features > 0, "the texture must put features on the step");
+        assert!(far_kept > 20, "features away from the step keep their points ({far_kept})");
+        println!("depth edge: {edge_features} features on the step (dropped with edge_reject), {far_kept} away from it kept");
     }
 
     #[test]

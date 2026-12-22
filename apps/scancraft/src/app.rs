@@ -798,6 +798,7 @@ pub struct ScanCraftApp {
     pub repaint: Option<egui::Context>,
     pub show_inset: bool,
     pub distance_mm: Option<f32>,
+    near_hold: bool,
     pub(crate) distance_histogram: Option<crate::distance_histogram::DistanceHistogram>,
     pub(crate) turntable_state: Option<scancraft_pipeline::TurntableState>,
     pub tracking: Option<TrackingStatus>,
@@ -1042,6 +1043,7 @@ pub struct ScanCraftApp {
     pub overlay: Option<scancraft_pipeline::ImageOverlay>,
     /// Frame rates reported by the scan worker while capturing.
     pub rates: Option<FrameRates>,
+    signal: Option<std::sync::Arc<scancraft_driver::FrameDropCounters>>,
     /// Width of the camera view's image, points (the user resizes it; kept for the session,
     /// clamped to the camera view's range every frame).
     pub inset_width: f32,
@@ -1064,6 +1066,10 @@ pub struct ScanCraftApp {
     /// Development and tests: record the simulator's streams into the project too (real
     /// scanners are recorded whenever `prefs.record_raw` is on).
     pub record_simulator: bool,
+    /// Tests: the colour-geometry capture version a new pass runs and records, overriding
+    /// `worker::COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES` (`None`: the constant). Lets a test
+    /// record a pass with version 1 without flipping the constant.
+    pub colour_geometry_version_override: Option<u8>,
     /// The id of the pass the starting capture creates (taken when the capture is asked for, so
     /// the raw files can be named before the stream starts).
     reserved_pass: Option<u32>,
@@ -1231,6 +1237,7 @@ impl ScanCraftApp {
             repaint: None,
             show_inset: true,
             distance_mm: None,
+            near_hold: false,
             distance_histogram: None,
             turntable_state: None,
             tracking: None,
@@ -1353,6 +1360,7 @@ impl ScanCraftApp {
             locate_by_markers: false,
             overlay: None,
             rates: None,
+            signal: None,
             inset_width: crate::ui_viewport::INSET_DEFAULT_W,
             inset_wanted: None,
             inset_controls_h: 0.0,
@@ -1361,6 +1369,7 @@ impl ScanCraftApp {
             viewport_alert: None,
             free_view: scancraft_render::FreeView::default(),
             record_simulator: false,
+            colour_geometry_version_override: None,
             reserved_pass: None,
             recording_check: None,
             capture_files_written: None,
@@ -2397,6 +2406,7 @@ impl ScanCraftApp {
     }
 
     fn begin_capture(&mut self) {
+        self.near_hold = false;
         if self.connection.is_none() {
             self.say(Tone::Warning, "Connect a scanner first");
             return;
@@ -2833,6 +2843,7 @@ impl ScanCraftApp {
             live_mask_off: None,
             transport: self.connection.as_ref().map(|c| c.info.active_transport.clone()),
             marker_line_pieces: false,
+            colour_geometry_version: self.colour_geometry_version_override,
         }
     }
 
@@ -2919,6 +2930,7 @@ impl ScanCraftApp {
                     self.say(Tone::Error, format!("Preview failed: {e}"));
                 }
                 DeviceEvent::ScanStarted(rx, scan_config, start) => {
+                    self.signal = start.drops.clone();
                     if self.capture != Capture::Starting {
                         continue;
                     }
@@ -3353,6 +3365,7 @@ impl ScanCraftApp {
         for u in updates {
             self.fps.tick();
             self.distance_mm = u.distance_mm;
+            self.near_hold = u.near_hold;
             self.turntable_state = u.turntable_state;
             self.distance_histogram = crate::distance_histogram::DistanceHistogram::new(
                 &u.distance_samples_mm, u.distance_window_mm.unwrap_or((self.settings.min_mm, self.settings.max_mm)),
@@ -5970,8 +5983,16 @@ pub(crate) fn remove_staging(dir: Option<std::path::PathBuf>) {
 const LOCATING_HINT_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl ScanCraftApp {
-    /// Starts the capture record session of pass `id` (see `crate::capture`) and returns what the
-    /// scan worker logs into.
+    pub(crate) fn hybrid_too_near(&self) -> bool {
+        self.capture == Capture::Running && self.scan_config.light == scancraft_driver::LightSource::HybridHd
+            && self.near_hold
+    }
+
+    pub(crate) fn weak_signal(&self) -> bool {
+        self.capture == Capture::Running && self.signal.as_ref().is_some_and(|s| s.snapshot().weak_streak >= 4)
+    }
+
+    /// Starts the capture record session for the scan worker.
     fn begin_capture_record(&mut self, id: u32, scan_config: &ScanConfig, worker: &WorkerConfig, start: &crate::model::CaptureStart, continued: bool) -> Option<(crate::capture::SharedCapture, usize)> {
         let (device, capabilities) = match &self.connection {
             Some(c) => (Some(c.info.clone()), Some(c.capabilities.clone())),
@@ -5981,7 +6002,7 @@ impl ScanCraftApp {
         // replay would then look for a mask that was never made).
         let live_ai_setting = self.live_ai.enabled.load(Ordering::Relaxed);
         let live_ai = live_ai_setting && worker.live_mask_off.is_none();
-        let settings = serde_json::json!({
+        let mut settings = serde_json::json!({
             "min_mm": worker.min_mm,
             "max_mm": worker.max_mm,
             "point_pitch_mm": worker.point_pitch_mm,
@@ -5992,6 +6013,13 @@ impl ScanCraftApp {
             // value of SCANCRAFT_MARKER_LINE_PIECES. A replay of this session reads `enabled`.
             "marker_line_pieces": scancraft_pipeline::marker_line_pieces_record(scan_config, worker.marker_line_pieces),
         });
+        // The colour-geometry rules this pass ran with (S6): new Color turntable passes record
+        // the version they ran with; every other pass records nothing (absent = 0 = off).
+        // A replay maps the recorded version back through `for_capture_version`.
+        if scancraft_pipeline::is_colour_geometry_pass(scan_config) {
+            let version = worker.colour_geometry_version.unwrap_or(crate::worker::COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES);
+            settings["colour_geometry_version"] = serde_json::json!(version);
+        }
         let pass = self.passes.iter_mut().find(|p| p.id == id)?;
         let tracker = format!("{:?}", project::tracker_config(scan_config, pass.meta.device.as_ref(), pass.meta.dense_marker_fusion));
         let capture = pass.meta.capture.get_or_insert_with(crate::capture::CaptureLog::shared).clone();
@@ -6519,7 +6547,7 @@ mod tests {
         async fn stop_preview(&mut self) -> Result<(), scancraft_driver::DriverError> {
             self.inner.stop_preview().await
         }
-        async fn start_scan(&mut self, c: &ScanConfig) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::SensorFrame>, scancraft_driver::DriverError> {
+        async fn start_scan(&mut self, c: &ScanConfig) -> Result<scancraft_driver::ScanFrames, scancraft_driver::DriverError> {
             self.inner.start_scan(c).await
         }
         async fn pause_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
@@ -6565,7 +6593,7 @@ mod tests {
         async fn stop_preview(&mut self) -> Result<(), scancraft_driver::DriverError> {
             self.inner.stop_preview().await
         }
-        async fn start_scan(&mut self, c: &ScanConfig) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::SensorFrame>, scancraft_driver::DriverError> {
+        async fn start_scan(&mut self, c: &ScanConfig) -> Result<scancraft_driver::ScanFrames, scancraft_driver::DriverError> {
             self.inner.start_scan(c).await
         }
         async fn pause_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
@@ -7327,8 +7355,8 @@ mod tests {
             assert!(layout.card.contains_rect(layout.histogram), "{view_width}: inside the card");
             // Near the top, far at the bottom, both fully inside the strip (no clipping).
             let texts = shape_texts(&output);
-            assert!(texts.iter().any(|text| text == "\u{2191} 33%"), "{texts:?}");
-            assert!(texts.iter().any(|text| text == "\u{2193} 33%"), "{texts:?}");
+            assert_eq!(texts.iter().any(|text| text == "\u{2191} 33%"), layout.histogram.width() >= crate::distance_histogram::NARROW_WIDTH, "{texts:?}");
+            assert_eq!(texts.iter().any(|text| text == "\u{2193} 33%"), layout.histogram.width() >= crate::distance_histogram::NARROW_WIDTH, "{texts:?}");
             assert!(!texts.iter().any(|text| text == "Too near 33%"), "the words are in the tooltip, not in the bar");
             let tip = app.distance_histogram.as_ref().unwrap().tooltip();
             assert!(tip.contains("Nearer than 250 mm: 33%") && tip.contains("Excellent 290") && tip.contains("Farther than 500 mm: 33%"), "{tip}");
@@ -7736,8 +7764,93 @@ mod tests {
     }
 
     #[test]
-    fn the_second_feed_needs_a_tall_window_and_can_be_turned_off() {
-        for (w, h, dual) in [(1440.0, 900.0, true), (1280.0, 800.0, true), (1280.0, 720.0, false), (1100.0, 680.0, false)] {
+    fn hybrid_second_view_falls_back_while_the_chosen_depth_is_missing() {
+        let (mut app, ctx) = focus_app([1280,720]);
+        app.inset_secondary = Some(InsetView::Depth);
+        app.depth_texture = None;
+        app.previewing = false;
+        app.capture = Capture::Running;
+        app.inset_view_manual = true;
+        for primary in [InsetView::Ir, InsetView::Color] {
+            app.inset_view = primary;
+            alert_frames(&mut app, &ctx, 1440., 912.);
+            assert!(layout_of(&app).secondary_fitted.is_some());
+            assert_eq!(app.inset_secondary, Some(InsetView::Depth));
+        }
+        app.depth_texture = Some(texture(&ctx, "returned", 640, 512));
+        assert_eq!(crate::ui_viewport::secondary_view(&app), Some(InsetView::Depth));
+    }
+
+    #[test]
+    fn hybrid_notice_respects_actual_hold_and_tracking_loss() {
+        let (mut app, _) = focus_app([1280, 1024]);
+        app.scan_config.light = scancraft_driver::LightSource::HybridHd;
+        app.capture = Capture::Running;
+        app.distance_histogram = crate::distance_histogram::DistanceHistogram::new(&[220.; 60], (250., 600.));
+        assert!(!app.hybrid_too_near());
+        let t = scancraft_ui::Tokens::get();
+        let notice = |app: &ScanCraftApp| match crate::ui_viewport::viewport_notice(app, &t) {
+            Some(crate::ui_viewport::Notice::Alert(_, text)) => text,
+            other => panic!("an alert: {other:?}"),
+        };
+        // Lost without a hold: the tracking message.
+        app.tracking = Some(tracking_status(scancraft_slam::TrackingState::Lost));
+        assert!(notice(&app).contains("Tracking lost"));
+        // A real hold makes its frames lost: the user is told to move back, here and in the status bar.
+        app.near_hold = true;
+        assert!(notice(&app).contains("Move back"), "{}", notice(&app));
+        assert!(crate::ui_shell::status_tracking_text_for_test(&app).contains("Move back"));
+        // What the live AI mask needs from the user still comes first.
+        app.ai_status = ai_ready();
+        app.settings.live_ai_segment = true;
+        app.sync_live_ai_setting();
+        app.live_ai.publish_for_test(crate::live_ai::LivePhase::Lost);
+        assert_eq!(notice(&app), "Mask lost · click the object again");
+    }
+
+    #[test]
+    fn hybrid_warns_when_the_foreground_is_inside_the_near_limit() {
+        let (mut app, _) = focus_app([1280, 1024]);
+        app.scan_config.light = scancraft_driver::LightSource::HybridHd;
+        let t = scancraft_ui::Tokens::get();
+        app.capture = Capture::Idle;
+        app.previewing = true;
+        app.distance_histogram = crate::distance_histogram::DistanceHistogram::new(&[350.; 60], (200., 600.));
+        assert!(matches!(crate::ui_viewport::viewport_notice(&app, &t),
+            Some(crate::ui_viewport::Notice::Alert(_, text)) if text.contains("background")));
+        app.previewing = false;
+        app.capture = Capture::Running;
+        for (samples, expected) in [(vec![160.; 150], true), (vec![310.; 150], false), (vec![160.; 8], false)] {
+            app.near_hold = crate::distance_histogram::NearHold::default().update(&samples, 200., 600.);
+            app.distance_histogram = crate::distance_histogram::DistanceHistogram::new(&samples, (200., 600.));
+            assert_eq!(matches!(crate::ui_viewport::viewport_notice(&app, &t),
+                Some(crate::ui_viewport::Notice::Alert(_, text)) if text.contains("Move back")), expected);
+        }
+    }
+
+    #[test]
+    fn hybrid_second_view_for_each_primary() {
+        use InsetView::{Ir, Color, Depth};
+        for (w,h) in [(1280.,720.),(1440.,912.),(1440.,960.),(1920.,1080.)] {
+            for primary in [Ir,Depth,Color] {
+                let (mut app, ctx) = focus_app([1280,720]);
+                app.scan_config.light = scancraft_driver::LightSource::HybridHd;
+                app.scan_config.tracking = scancraft_driver::TrackingMode::Color;
+                app.inset_view = primary;
+                app.inset_view_manual = true;
+                app.previewing = false;
+                app.capture = Capture::Running;
+                alert_frames(&mut app, &ctx, w, h);
+                let l = layout_of(&app);
+                assert!(l.secondary_fitted.is_some(), "{w}x{h} {primary:?} {:?}",l.card);
+                assert!(l.secondary.top() >= l.image.bottom() && l.settings.top() >= l.secondary.bottom() && l.card.contains_rect(l.secondary));
+            }
+        }
+    }
+
+    #[test]
+    fn the_second_feed_uses_available_space_and_can_be_turned_off() {
+        for (w, h, dual) in [(1440.0, 900.0, true), (1280.0, 800.0, true), (1280.0, 720.0, true), (1100.0, 680.0, true), (1100.0, 480.0, false), (1100.0, 420.0, false), (1000.0, 380.0, false)] {
             let (mut app, ctx) = focus_app([640, 512]);
             app.inset_view = InsetView::Color;
             app.inset_view_manual = true;
@@ -7745,7 +7858,7 @@ mod tests {
             app.capture = Capture::Running;
             alert_frames(&mut app, &ctx, w, h);
             let l = layout_of(&app);
-            assert_eq!(l.secondary_fitted.is_some(), dual, "{w}x{h}: a second feed only in a window of 800 pt or more");
+            assert_eq!(l.secondary_fitted.is_some(), dual, "{w}x{h}: a second feed fits");
             if dual {
                 // IR beside the colour: both pictures, the second a compact strip under the first.
                 let s = l.secondary;
@@ -7759,13 +7872,38 @@ mod tests {
                 app.inset_secondary_off = true;
                 alert_frames(&mut app, &ctx, w, h);
                 let off = layout_of(&app);
-                assert!(off.secondary_fitted.is_none() && off.card.height() < before - 100.0, "{:?} vs {before}", off.card);
+                assert!(off.secondary_fitted.is_none() && off.card.height() < before, "{:?} vs {before}", off.card);
                 assert!(off.fitted.unwrap().width() >= l.fitted.unwrap().width() - 1.0, "{:?} vs {:?}", off.fitted, l.fitted);
             } else {
                 // One image with the switch (IR | Depth | Colour) above it.
                 assert!(l.secondary == egui::Rect::NOTHING);
+                // The note's row comes out of the picture's room: it never makes the card taller
+                // than the view, and where there is no room for it there is no note.
+                let noted = l.settings.top() >= l.image.bottom() + 20.;
+                let view_h = h - 58.0;
+                app.inset_secondary_off = true;
+                alert_frames(&mut app, &ctx, w, h);
+                let off = layout_of(&app);
+                if noted {
+                    assert!(l.card.bottom() <= view_h + 0.5, "{w}x{h}: the note fits in the view: {:?}", l.card);
+                } else {
+                    assert!(l.card.height() <= off.card.height() + 0.5, "{w}x{h}: no note, no extra height: {:?} vs {:?}", l.card, off.card);
+                }
             }
         }
+        // Between "the second feed fits" and "the picture is at its minimum" the note is shown,
+        // in its own row under the picture, and the card still fits the view.
+        let noted_at: Vec<f32> = (0..24).map(|i| 460.0 + 10.0 * i as f32).filter(|&h| {
+            let (mut app, ctx) = focus_app([640, 512]);
+            app.inset_view = InsetView::Color;
+            app.inset_view_manual = true;
+            app.previewing = false;
+            app.capture = Capture::Running;
+            alert_frames(&mut app, &ctx, 1100.0, h);
+            let l = layout_of(&app);
+            l.secondary_fitted.is_none() && l.settings.top() >= l.image.bottom() + 20. && l.card.bottom() <= h - 58.0 + 0.5
+        }).collect();
+        assert!(!noted_at.is_empty(), "some window height between the two shows the note");
     }
 
     #[test]
@@ -8080,6 +8218,61 @@ mod tests {
     }
 
     #[test]
+    fn a_capture_whose_frames_are_always_ready_still_reaches_the_window() {
+        // Live POP 4 captures hand frames over in a latest-frame slot (`ScanFrames::Latest`).
+        // When processing is slower than the scanner, a frame is always waiting, so the worker's
+        // `recv` never had to wait. The forwarder it wakes with each update sat in the worker
+        // thread's LIFO slot, which no other runtime thread takes, and the window got nothing
+        // until the capture ended (dev build 2026-12-20a: 4 updates in a 38 s pass).
+        let (mut app, _ctx) = camera_view_app();
+        let ctx = egui::Context::default();
+        app.repaint = Some(ctx.clone());
+        let (tx, rx) = app.update_channel();
+        app.updates = Some(rx);
+        app.capture = Capture::Running;
+        let drops = Arc::new(scancraft_driver::FrameDropCounters::default());
+        let (send, frames) = scancraft_driver::latest_frames(drops);
+        let config = app.worker_config(0.5);
+        let tracker = worker::new_tracker(&config);
+        app.rt.spawn(worker::scan_worker(
+            frames, tx, config, ScanConfig::default(), tracker, Arc::new(AtomicBool::new(false)),
+            Arc::clone(&app.live_ai), None, worker::MarkerPlan::default(),
+        ));
+        // The scanner: a new simulator frame (which takes the worker real time) always waiting,
+        // until the test ends.
+        let scan = ScanConfig::default();
+        let motion = scancraft_driver::mock::MockMotion::default();
+        let shots: Vec<_> = (1..=6).map(|i| scancraft_driver::MockDevice::scan_frame(&scan, &motion, i)).collect();
+        let stop = Arc::new(AtomicBool::new(false));
+        let producer = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut i = 1u64;
+                loop {
+                    let mut frame = shots[(i as usize - 1) % shots.len()].clone();
+                    (frame.frame_index, frame.timestamp_ms) = (i, i * 47);
+                    if stop.load(Ordering::SeqCst) || !send(frame) {
+                        break;
+                    }
+                    i += 1;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
+        };
+        let mut delivered = 0;
+        let t0 = Instant::now();
+        while delivered < 10 && t0.elapsed() < Duration::from_secs(30) {
+            if app.poll_updates(&ctx) {
+                delivered += 1;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        stop.store(true, Ordering::SeqCst);
+        producer.join().unwrap();
+        assert!(delivered >= 10, "the window took {delivered} updates in 30 s while frames kept coming");
+    }
+
+    #[test]
     fn the_wake_forwarder_keeps_the_workers_backpressure() {
         // The worker skips building previews while its channel is full (`capacity() == 0`). With a
         // forwarder in the way that must still happen when the window does not take updates: the
@@ -8235,6 +8428,30 @@ mod tests {
         }
         assert!(layout_of(&app).secondary_fitted.is_some(), "IR appears as the second view");
         assert!(app.ir_texture.is_some(), "and is uploaded once shown");
+    }
+
+    #[test]
+    fn the_camera_and_second_view_switches_are_separate_widgets() {
+        // Both rows had the same child-`Ui` id, so "IR" and "Depth" of the Second view row were
+        // the Camera row's widgets too: hovering one lit both and showed two tooltips.
+        let (mut app, ctx) = focus_app([640, 512]);
+        app.previewing = false;
+        app.capture = Capture::Running;
+        app.inset_view = InsetView::Color;
+        app.inset_view_manual = true;
+        ctx.enable_accesskit();
+        let (w, h) = (1440.0, 900.0);
+        let mut out = None;
+        for _ in 0..4 {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h))), ..Default::default() };
+            out = Some(crate::test_frame::run_ui(&ctx, input, |ui| crate::ui_viewport::central(&mut app, ui)));
+        }
+        assert!(layout_of(&app).secondary_fitted.is_some(), "the second view is shown");
+        let update = out.unwrap().platform_output.accesskit_update.expect("AccessKit is on");
+        for label in ["IR", "Depth"] {
+            let ids: std::collections::BTreeSet<_> = update.nodes.iter().filter(|(_, n)| n.label() == Some(label)).map(|(id, _)| *id).collect();
+            assert_eq!(ids.len(), 2, "{label}: one button in the Camera row and one in Second view, each its own widget: {ids:?}");
+        }
     }
 
     #[test]
@@ -13955,7 +14172,7 @@ mod tests {
         async fn stop_preview(&mut self) -> Result<(), scancraft_driver::DriverError> {
             Ok(())
         }
-        async fn start_scan(&mut self, _: &ScanConfig) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::SensorFrame>, scancraft_driver::DriverError> {
+        async fn start_scan(&mut self, _: &ScanConfig) -> Result<scancraft_driver::ScanFrames, scancraft_driver::DriverError> {
             unimplemented!()
         }
         async fn pause_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
@@ -15965,7 +16182,7 @@ mod tests {
             self.inner.stop_preview().await?;
             self.inner.stop_scan().await
         }
-        async fn start_scan(&mut self, config: &ScanConfig) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::SensorFrame>, scancraft_driver::DriverError> {
+        async fn start_scan(&mut self, config: &ScanConfig) -> Result<scancraft_driver::ScanFrames, scancraft_driver::DriverError> {
             self.inner.start_scan(config).await
         }
         async fn pause_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
@@ -16013,7 +16230,7 @@ mod tests {
             self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.inner.stop_preview().await
         }
-        async fn start_scan(&mut self, c: &ScanConfig) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::SensorFrame>, scancraft_driver::DriverError> {
+        async fn start_scan(&mut self, c: &ScanConfig) -> Result<scancraft_driver::ScanFrames, scancraft_driver::DriverError> {
             self.inner.start_scan(c).await
         }
         async fn pause_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
@@ -16154,7 +16371,7 @@ mod tests {
         assert_eq!((r.rows.len(), r.missing), (rows, 0));
         assert!(c.frames + 2 >= rows && c.max_translation_mm < 0.05 && c.max_rotation_deg < 0.01 && c.state_differs == 0, "{c:?}");
         // From the bundle, headless, as on the command line.
-        assert_eq!(crate::replay::replay_pass_cli(&bundle, 1, false, Some(&dir.join("replay"))), 0);
+        assert_eq!(crate::replay::replay_pass_cli(&bundle, 1, false, Some(&dir.join("replay")), None, None), 0);
         assert!(dir.join("replay/replay-pass-1.csv").is_file() && dir.join("replay/replay-pass-1.ply").is_file());
         // Every recorded frame, as offline re-processing does it.
         let all = crate::replay::replay_pass(&folder, 1, crate::replay::ReplayFrames::All).unwrap();
@@ -16168,6 +16385,54 @@ mod tests {
         std::fs::write(&record_file, serde_json::to_string(&record).unwrap()).unwrap();
         let masked = crate::replay::replay_pass(&folder, 1, crate::replay::ReplayFrames::Logged).unwrap();
         assert_eq!(masked.ai_masked_sessions, vec![0], "a masked session without live_mask.bin must be named in the replay");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_colour_turntable_pass_records_its_colour_geometry_version_and_replays_to_the_same_poses() {
+        let dir = temp_dir("colour-geometry-version");
+        let mut app = app();
+        app.prefs.work_root = Some(dir.join("work"));
+        app.record_simulator = true;
+        app.min_free_to_record = (200 << 20, 100 << 20);
+        // Tests run a pass with version 1 without flipping the constant new passes use.
+        app.colour_geometry_version_override = Some(1);
+        // The POP 4 mode table: the simulator's own table has no Color tracking.
+        let device = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
+            .with_motion(scancraft_driver::mock::MockMotion { period_ms: 66, turntable_step_rad: 0.5f32.to_radians(), ..Default::default() })
+            .with_mode_support(scancraft_driver_revopoint::modes::pop4_modes());
+        simulator_device(&mut app, device);
+        let config = ScanConfig {
+            turntable_mode: scancraft_driver::TurntableMode::TurntableContinuous,
+            tracking: scancraft_driver::TrackingMode::Color,
+            ..ScanConfig::default()
+        };
+        let id = capture_pass(&mut app, config, 30);
+        let folder = dir.join("Project");
+        app.save_project(folder.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        // The record names the version the pass ran with.
+        let cap: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(folder.join(format!("pass-{id}/capture.json"))).unwrap()).unwrap();
+        assert_eq!(cap["captures"][0]["settings"]["colour_geometry_version"].as_u64(), Some(1), "{cap}");
+        // The replay maps version 1 back to the same options: the live poses, exactly, twice in
+        // one process (no state may leak from the first replay into the second).
+        for attempt in 1..=2 {
+            let r = crate::replay::replay_pass(&folder, id, crate::replay::ReplayFrames::Logged).unwrap();
+            let c = r.comparison.expect("a comparison against the recorded poses");
+            assert!(
+                c.max_translation_mm < 0.0001 && c.max_rotation_deg < 0.0001 && c.state_differs == 0,
+                "attempt {attempt}: {c:?}"
+            );
+        }
+        // A Feature pass records nothing new and is not affected by the version.
+        app.colour_geometry_version_override = Some(1);
+        let fid = capture_pass(&mut app, ScanConfig::default(), 20);
+        app.save_project(folder.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        let cap: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(folder.join(format!("pass-{fid}/capture.json"))).unwrap()).unwrap();
+        assert!(cap["captures"][0]["settings"].get("colour_geometry_version").is_none(), "a Feature pass records nothing new: {cap}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -16442,7 +16707,7 @@ mod tests {
         assert_eq!((thin.color_logged, thin.color_by_rule), (live.len() - 2, 0), "frames without a row are not counted as paired by the rule");
         std::fs::write(&log, &text).unwrap();
 
-        let old: Vec<String> = text.lines().map(|l| if l.starts_with('#') || l.starts_with("segment,") { l.replace(",color_ms", "") } else { l.rsplit_once(',').unwrap().0.to_string() }).collect();
+        let old: Vec<String> = text.lines().map(|l| if l.starts_with('#') || l.starts_with("segment,") { l.replace(",color_ms,color_estimate_ms,range_stereo_ms", "") } else { l.split(',').take(24).collect::<Vec<_>>().join(",") }).collect();
         std::fs::write(&log, old.join("\n")).unwrap();
         let old_replay = crate::replay::replay_pass(&folder, id, crate::replay::ReplayFrames::Logged).unwrap();
         assert_eq!((old_replay.color_logged, old_replay.color_by_rule), (0, live.len()));
@@ -16922,7 +17187,7 @@ mod tests {
         assert!(next.orphan_captures[0].1 > 0);
         assert!(next.orphan_captures_message().contains(&orphan.display().to_string()));
         // It can be replayed as it is (no project file).
-        assert_eq!(crate::replay::replay_pass_cli(&orphan, 1, false, None), 0);
+        assert_eq!(crate::replay::replay_pass_cli(&orphan, 1, false, None, None, None), 0);
         next.delete_orphan_captures();
         assert!(!orphan.exists() && next.orphan_captures.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
@@ -19014,6 +19279,7 @@ mod tests {
             color_image: None,
             distance_mm: None,
             distance_samples_mm: Vec::new(),
+            near_hold: false,
             distance_window_mm: None,
             turntable_state: None,
             tracking: None,
@@ -20189,13 +20455,17 @@ mod tests {
 
     #[test]
     fn the_pass_strip_does_not_follow_a_tab_switch_or_a_cleared_session() {
-        let mut app = pop4_app();
-        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 3);
+        let mut app = app();
+        // Three logged frames can still leave an empty pass, discarded on stop.
+        // Use the same nonempty pass id in both projects to exercise strip ownership.
+        let id = 1;
+        add_pass(&mut app, id, AlignState::Reference);
         app.last_capture = Some(LastCapture { pass: Some(id), map: None });
         assert!(app.strip_pass().is_some());
         // Another project with a pass of the same id must not show the strip of the first one.
         app.new_tab();
         assert_eq!(app.tabs.len(), 2, "{}", app.status);
+        add_pass(&mut app, id, AlignState::Reference);
         assert!(app.last_capture.is_none() && app.strip_pass().is_none(), "the strip belongs to the project it was captured in");
         app.switch_tab(0);
         assert!(app.last_capture.is_none());

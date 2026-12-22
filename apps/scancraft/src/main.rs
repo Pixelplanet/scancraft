@@ -612,7 +612,14 @@ fn main() -> eframe::Result<()> {
     }
     // Headless: replay a pass of a project from its raw recording, then end.
     if let Some((project, id)) = &cli.replay_pass {
-        std::process::exit(replay::replay_pass_cli(project, *id, cli.all_frames, cli.out.as_deref()));
+        std::process::exit(replay::replay_pass_cli(
+            project,
+            *id,
+            cli.all_frames,
+            cli.out.as_deref(),
+            cli.colour_geometry.as_deref(),
+            cli.colour_diag.as_deref(),
+        ));
     }
     if let Some(dir) = &cli.demo_project {
         match dev::write_demo_project(std::path::Path::new(dir)) {
