@@ -1573,8 +1573,9 @@ never copy or translate their code. The owner sees the most gain in item 1.
    Measure on the shared Revo sets and the owner's recordings: surface distance, coverage, holes,
    time per frame, memory.
    *2026-12-22:* the CPU reference exists (`crates/scancraft-tsdf`, sparse and directional instead of
-   dense, `docs/architecture/tsdf-fusion.md`). Open: the comparison with the surfel path on synthetic
-   scans, which decides about recorded passes, the GPU version and the app.
+   dense, `docs/architecture/tsdf-fusion.md`), and so does the comparison with the surfel path on
+   synthetic scans (`docs/reports/2026-12-22-tsdf-stage1.md`). Open: its full run on seeds 201 and up
+   (about 5-8 hours), which decides about recorded passes, the GPU version and the app.
 2. **Truth-based quality metrics** (high value, medium effort): pose error on synthetic sequences,
    surface distance / roughness, observed coverage, hole area, false geometry and failure /
    ambiguity rate as standard outputs of the eval tools (`scancraft-synth`, `scancraft-align/tests`,

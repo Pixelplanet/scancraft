@@ -947,3 +947,9 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   (`docs/reports/2026-12-21-colour-geometry-s1.md` §13). Found on the way: Hybrid HD's stereo match runs
   inside the serial tracking step (73 ms of 88-115 ms per frame in the replay) because host-stereo
   sources have no frame-pool preparer; `agent/live-speed` works on it.
+- 2026-12-22 (branch `agent/tsdf-s1`, not merged) — **TSDF fusion stage 1, CPU reference and comparison
+  with the surfels** (`docs/reports/2026-12-22-tsdf-stage1.md`, `docs/architecture/tsdf-fusion.md`): new
+  crate `scancraft-tsdf`, layered marching cubes in `scancraft-mesh`, `synth_tsdf` with a go / no-go rule.
+  Both reviews fixed, too-few-votes rule calibrated on seeds 1-8 (23 votes, 40 %) and frozen. First
+  look with two seeds only; the full gate run (seeds 201 and up, about 5-8 hours) is open, and so is the
+  owner's word on the rule changes. Keep the results folder valid: no code change before the run.

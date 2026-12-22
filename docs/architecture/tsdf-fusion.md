@@ -167,14 +167,17 @@ whole volume took 0.5 s for 4.8 M triangles.
 
 The weak spot is few votes per spot, not scanning from one side: with a realistic pose error such
 passes build false surface inside the part. `TsdfReport::votes` is a histogram of the surface voxels
-(measured within h/2 of the surface) by the votes of their best direction, `share_below(n)` gives the
-share under n votes, and `check_votes(max_share)` refuses with `TooFewViews`.
+(measured within h/2 of the surface, each spot once) by the votes of their best direction. Surface
+that the two-frame rule left out counts as one vote, and a pass without any surface as 100 % too few.
+`share_below(n)` gives the share under n votes, and `check_votes(max_share)` refuses with
+`TooFewViews`.
 
-`FEW_VOTES` = 12 is **provisional**. On a comb of 0.6-2.5 mm fins with pose errors of 0.2-0.45 mm the
-share below 12 votes was 0.03-0.09 with enough views (120 all round, 168 from one side) and 0.22-0.75
-with too few (56 from one side, 40 all round). On a plain 1 mm sheet it does not separate them
-(0.01-0.07 against 0.05-0.14), but there the surface held up as well: at most 2 mm² inside the sheet and
-11 mm² of false surface. One seed each; the stage 1 comparison sets the number and the allowed share.
+The rule is **frozen**: refuse a pass if more than `MAX_FEW_VOTES_SHARE` = 40 % of its surface has
+fewer than `FEW_VOTES` = 23 votes. It comes from calibration seeds 1-8 of the comparison
+(`docs/reports/2026-12-22-tsdf-stage1.md` §4): it refuses cases 5, 6 and 15 and accepts case 23.
+It is on the careful side: it also refuses three dense cases whose surface is good (fins turned
+to the grid diagonal, fins with bad frames, fins with mixed edge pixels). Votes count frames, not
+independent directions.
 
 ## 10. Accuracy of the reference without noise
 
