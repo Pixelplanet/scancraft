@@ -274,3 +274,52 @@ fn a_part_turned_over_without_table_planes_is_right_or_asks() {
     let o = turned_over("scraper-like part turned over, no planes", false);
     assert!(o.right() || o.asks(), "{o:?}");
 }
+
+// ----------------------------------------------------- case 9: a perforated plate turned over
+
+/// One face (z = 0, seen from +z) of a 100 x 80 x 3 mm plate with 3 mm holes every 6 mm and a
+/// 10 x 16 mm notch in the middle of its +x edge, with its side walls and the 0.4 mm `stickers`.
+/// The outline is the same turned over about x, but not half way round.
+fn perforated_plate(seed: u64, stickers: &[(f32, f32)]) -> PassCloud {
+    let mut s = Sampler::new(seed, 0.03);
+    let (hx, hy, deep, notch) = (50.0, 40.0, -Vec3::Z * 3.0, 8.0);
+    let holes: Vec<Vec3> = (-7..=7).flat_map(|i| (-5..=5).map(move |j| Vec3::new(i as f32 * 6.0, j as f32 * 6.0, 0.0))).collect();
+    let solid = |p: Vec3| !(p.x > hx - 10.0 && p.y.abs() < notch) && holes.iter().all(|h| h.distance(p) >= 1.5);
+    s.face(Vec3::new(-hx, -hy, 0.0), Vec3::X * 2.0 * hx, Vec3::Y * 2.0 * hy, Vec3::Z, solid);
+    for (p, _) in &mut s.points {
+        if stickers.iter().any(|&(x, y)| (p.x - x).hypot(p.y - y) < 5.0) {
+            p.z += 0.4;
+        }
+    }
+    let all = |_: Vec3| true;
+    s.face(Vec3::new(-hx, -hy, 0.0), Vec3::X * 2.0 * hx, deep, -Vec3::Y, all);
+    s.face(Vec3::new(-hx, hy, 0.0), Vec3::X * 2.0 * hx, deep, Vec3::Y, all);
+    s.face(Vec3::new(-hx, -hy, 0.0), Vec3::Y * 2.0 * hy, deep, -Vec3::X, all);
+    s.face(Vec3::new(hx, -hy, 0.0), Vec3::Y * 2.0 * hy, deep, Vec3::X, |p| p.y.abs() >= notch);
+    s.face(Vec3::new(hx - 10.0, -notch, 0.0), Vec3::Y * 2.0 * notch, deep, Vec3::X, all);
+    s.face(Vec3::new(hx - 10.0, notch, 0.0), Vec3::X * 10.0, deep, -Vec3::Y, all);
+    s.face(Vec3::new(hx - 10.0, -notch, 0.0), Vec3::X * 10.0, deep, Vec3::Y, all);
+    for h in &holes {
+        for k in 0..60 {
+            let (sin, cos) = (k as f32 * std::f32::consts::TAU / 60.0).sin_cos();
+            let n = Vec3::new(-cos, -sin, 0.0);
+            let p = *h - n * 1.5 + deep * s.rng.unit() + n * (s.noise_mm * s.rng.normal());
+            s.points.push((p, n));
+        }
+    }
+    PassCloud { points: s.points, ..Default::default() }
+}
+
+/// Case 9: the two faces share only walls; laid onto each other they overlap almost whole, and only
+/// the stickers disagree. The notch rules out the half turn, but it says nothing about which side
+/// is up, so it must not make the result look settled.
+#[test]
+fn a_perforated_plate_turned_over_is_right_or_asks() {
+    let over = rigid(Quat::from_rotation_x(std::f32::consts::PI), Vec3::new(0.0, 0.0, -3.0));
+    let own = compose(&rigid(Quat::from_rotation_z(0.9), Vec3::new(17.0, -9.0, 4.0)), &over);
+    let bottom = perforated_plate(32, &[]);
+    let m = over.to_mat4();
+    let bottom = PassCloud { points: bottom.points.iter().map(|&(p, n)| (m.transform_point3(p), over.rotation * n)).collect(), ..Default::default() };
+    let o = place("perforated plate turned over", &perforated_plate(31, &STICKERS[..3]), &bottom, own);
+    assert!(o.right() || o.asks(), "{o:?}");
+}

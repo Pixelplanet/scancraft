@@ -544,10 +544,9 @@ pub fn align_walls(source: &PassCloud, target: &PassCloud, config: &RobustConfig
 }
 
 /// The `ordinary` result as it would be without the conflict that is only estimated, for passes
-/// without views ([`crate::quality`]). Surface over the other scan's says that something moved
-/// between the scans (the part on a turntable that was left on them) or that a face was folded
-/// onto the wrong one. The first is no sign of a wall, and the second shows in what the wall
-/// search looks at anyway, so the conflict alone is no reason to pay for that search.
+/// without views ([`crate::quality`]). That conflict mostly means that something moved between the
+/// scans, such as the part on a turntable that was left on them. This is no sign of a thin wall, and
+/// the wall search on two scans with a whole turntable takes a minute.
 fn without_estimated_conflict(source: &PassCloud, target: &PassCloud, ordinary: &RobustAlignment, config: &RobustConfig) -> RobustAlignment {
     let mut o = ordinary.clone();
     if !source.views.is_empty() || !target.views.is_empty() {
@@ -807,10 +806,13 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
     // through-opening check rules out (it demonstrably moves holes and slots off the other
     // face's, by the same margin a promotion needs) is no rival to a placement that keeps them
     // agreeing: the fine detail decided it. The same goes for one that leaves clearly more of the
-    // outer silhouettes unshared.
+    // outer silhouettes unshared, if the best result itself agrees in fine detail. One that does
+    // not may be wrong too, whatever its outline: a plate turned over looks the same in outline as
+    // its two faces laid onto each other, and only the stickers disagree there.
+    let agrees_in_detail = best.agrees_in_detail();
     let ruled_out = |c: &Candidate, seen: &Option<Silhouette>| {
         let openings = matches!((best.outline, c.outline), (Some(b), Some(o)) if openings_rule_out(&b, &o));
-        openings || matches!((silhouettes[0], seen), (Some(b), Some(o)) if b.beats(o))
+        openings || agrees_in_detail && matches!((silhouettes[0], seen), (Some(b), Some(o)) if b.beats(o))
     };
     let ambiguity = if config.symmetry {
         candidates

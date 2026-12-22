@@ -117,6 +117,9 @@ impl Verdict {
     }
 }
 
+/// Highest [`Quality::visibility_conflict`] of a [`Verdict::Good`] placement.
+const CLEAN_CONFLICT: f32 = 0.06;
+
 impl Quality {
     pub const NONE: Quality = Quality { overlap: 0.0, rmse_mm: f32::INFINITY, visibility_conflict: 1.0, inliers: 0, shell: None, below_support: 0.0, slide_mm: 0.0, weak: false };
 
@@ -184,7 +187,7 @@ impl Quality {
         }
         let tight = self.rmse_mm <= 0.8 || self.inliers < 100;
         let clean = self.shell.is_none_or(|s| s.piercing <= 0.01);
-        if contact >= 0.12 && self.visibility_conflict <= 0.06 && tight && clean && !self.sliding() && !self.weak {
+        if contact >= 0.12 && self.visibility_conflict <= CLEAN_CONFLICT && tight && clean && !self.sliding() && !self.weak {
             Verdict::Good
         } else {
             Verdict::Fair
@@ -705,12 +708,14 @@ const MIN_JUDGED: usize = 200;
 /// larger of the shares either pass puts over what the other one shows of the side it was scanned
 /// from ([`stands_over`]). `sides` are the directions the source and the target were mostly scanned
 /// from. The larger one, not the mean: a part over a bare turntable is a small share of the scan
-/// with the turntable in it.
+/// with the turntable in it. Up to what a Good placement may have it is 0: this measure is coarse,
+/// right placements of real scans reach 0.05, and that must not rank them against each other.
 pub(crate) fn estimated_conflict(src: &[Oriented], tgt: &[Oriented], transform: &Transform, sides: (Option<Vec3>, Option<Vec3>), tolerance_mm: f32) -> f32 {
     let share = |(judged, over): (usize, usize)| if judged < MIN_JUDGED { 0.0 } else { over as f32 / judged as f32 };
     let over = |points: &[Oriented], other: &[Oriented], t: &Transform, side: Option<Vec3>| side.map_or(0.0, |s| share(stands_over(points, other, t, s, tolerance_mm)));
     let (forward, back) = rayon::join(|| over(src, tgt, transform, sides.1), || over(tgt, src, &transform.inverse(), sides.0));
-    forward.max(back)
+    let conflict = forward.max(back);
+    if conflict <= CLEAN_CONFLICT { 0.0 } else { conflict }
 }
 
 /// Each placed pass (pose `Some`) against the union of the other placed ones, in the project
