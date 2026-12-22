@@ -940,3 +940,10 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   parallel. Loop rejection blames the wall edge; Align All card uses `shown_wall()`; inherited weak
   walls worded as "hangs on". Wall band 0.8-8 mm changes 0 of 476 ordinary qualities. Two tests made
   to fail on the old code. Timings and numbers: report §8.
+- 2026-12-22 — **Merged into `dev`:** the tracking review fixes (`agent/tracking-review`), the live
+  preview / capture view fixes, near hold and turntable turn limit (`agent/tracking-appfix`), and colour
+  + geometry tracking stage 1, off by default. Stage 1 was checked on ten live turntable passes against
+  the platter angle measured from the marker dots in the colour pictures
+  (`docs/reports/2026-12-21-colour-geometry-s1.md` §13). Found on the way: Hybrid HD's stereo match runs
+  inside the serial tracking step (73 ms of 88-115 ms per frame in the replay) because host-stereo
+  sources have no frame-pool preparer; `agent/live-speed` works on it.
