@@ -1,0 +1,259 @@
+//! Geometry-only return search. Device time proposes starts, never votes for one.
+use super::*;
+use point_to_plane::AlignResult;
+use std::collections::VecDeque;
+
+#[derive(Default)]
+pub(super) struct History(VecDeque<(u64, Transform)>);
+
+impl History {
+    pub fn push(&mut self, previous: Option<(u64, Transform)>, time: u64, pose: Transform) {
+        if previous.is_none() || self.0.back().is_some_and(|(t, _)| time <= *t) {
+            self.0.clear();
+        }
+        if self.0.len() == MIN_SUPPORT_HISTORY {
+            self.0.pop_front();
+        }
+        self.0.push_back((time, pose));
+    }
+
+    fn interval(&self) -> Option<u64> {
+        // Three intervals give a median that tolerates one dropped input.
+        if self.0.len() < 4 {
+            return None;
+        }
+        let mut dt = [0; MIN_SUPPORT_HISTORY];
+        for i in 1..self.0.len() {
+            dt[i - 1] = self.0[i].0 - self.0[i - 1].0;
+        }
+        let n = self.0.len() - 1;
+        Some(*dt[..n].select_nth_unstable(n / 2).1)
+    }
+
+    fn predict(&self, now: u64, span_len: usize) -> Option<Transform> {
+        let &(ms, last) = self.0.back()?;
+        let &(first_ms, first) = self.0.get(self.0.len().saturating_sub(span_len))?;
+        let span = ms.checked_sub(first_ms)?;
+        let elapsed = now.checked_sub(ms)?;
+        if span == 0 {
+            return None;
+        }
+        // Exponentiate a rigid step instead of scaling a translation in the
+        // world frame. This preserves an orbit around an arbitrary pivot.
+        let delta = compose(&last, &first.inverse());
+        let mut pose = last;
+        let steps = elapsed / span;
+        if steps > MIN_SUPPORT_HISTORY as u64 {
+            return None;
+        }
+        for _ in 0..steps {
+            pose = compose(&delta, &pose);
+        }
+        let fraction = (elapsed % span) as f32 / span as f32;
+        Some(compose(&fractional_step(delta, fraction), &pose))
+    }
+
+    pub fn next_step(&self, step: Transform, elapsed: u64) -> Transform {
+        fractional_step(
+            step,
+            self.interval().unwrap_or(elapsed) as f32 / elapsed.max(1) as f32,
+        )
+    }
+}
+
+// The perpendicular translation is a chord of the rotation circle.
+// Scale its length by the ratio of half-angle sines and rotate it to
+// the midpoint of the shorter arc. Along the axis translation is linear.
+fn fractional_step(delta: Transform, fraction: f32) -> Transform {
+    let q = if delta.rotation.w < 0. {
+        -delta.rotation
+    } else {
+        delta.rotation
+    };
+    let (axis, angle) = q.to_axis_angle();
+    let translation = if angle < f32::EPSILON {
+        delta.translation * fraction
+    } else {
+        let axial = axis * delta.translation.dot(axis);
+        let half = angle * 0.5;
+        let chord = (half * fraction).sin() / half.sin();
+        axial * fraction
+            + Quat::from_axis_angle(axis, (fraction - 1.) * half)
+                * (delta.translation - axial)
+                * chord
+    };
+    Transform {
+        rotation: Quat::IDENTITY.slerp(q, fraction),
+        translation,
+        scale: Vec3::ONE,
+    }
+}
+
+fn evidence(r: &AlignResult, conflict: f32, noise: f32) -> f32 {
+    // Reward observed support, discount residuals on the accepted noise
+    // scale, and count visibility contradictions against the hypothesis.
+    r.inlier_ratio / (1. + (r.rmse_mm / noise).powi(2)) - conflict
+}
+
+impl Tracker {
+    pub(super) fn ambiguous_return(
+        &self,
+        fit: &AlignResult,
+        conflict: f32,
+        alternatives: &[(AlignResult, f32)],
+        n: usize,
+    ) -> bool {
+        let noise = self.config.max_rmse_mm.max(f32::EPSILON);
+        let score = evidence(fit, conflict, noise);
+        let uncertainty = 1. / (n as f32).sqrt();
+        alternatives.iter().any(|(other, c)| {
+            !self.same_fit(&fit.pose, &other.pose)
+                && score - evidence(other, *c, noise) <= uncertainty
+        })
+    }
+
+    pub(super) fn missed_input(&self) -> bool {
+        if self.pose_led
+            || self.config.dense_marker.is_some()
+            || (self.unconfirmed.is_some() && self.unconfirmed_by_colour)
+            || self.hint.is_some_and(|h| h.kind == HintKind::Fixed)
+        {
+            return false;
+        }
+        let Some(((ms, _), now)) = self.last_accepted.zip(self.frame_time_ms) else {
+            return false;
+        };
+        self.recent
+            .interval()
+            .is_some_and(|dt| now.saturating_sub(ms) > dt + dt / 2)
+    }
+
+    pub(super) fn recover_gap(
+        &self,
+        source: &[(Vec3, Vec3)],
+        target: &PlaneTarget,
+        depth: (&DepthMap, PinholeIntrinsics),
+    ) -> Option<(AlignResult, f32)> {
+        let _span = scancraft_core::prof::span("slam.gap");
+        let (ms, last) = self.last_accepted?;
+        let now = self.frame_time_ms?;
+        let stale = now.saturating_sub(ms) > STALE_POSE_MS;
+        let mut starts = vec![last];
+        starts.extend(self.recent.predict(now, 2));
+        starts.extend(self.recent.predict(now, MIN_SUPPORT_HISTORY));
+        starts.extend(self.hint.map(|h| h.pose));
+        if self.unconfirmed.is_some() {
+            starts.push(self.current_pose);
+        }
+        if stale || self.lost_frames != 0 {
+            starts.extend(self.relocalization_guesses(source).into_iter().map(|g| g.0));
+        }
+
+        // A stratified sample bounds work on dense depth maps. At 400
+        // points a support fraction has at most 2.5 percentage points SE.
+        let sample: Vec<_> = source
+            .iter()
+            .step_by(source.len().div_ceil(400).max(1))
+            .copied()
+            .collect();
+        let noise = self.config.max_rmse_mm.max(f32::EPSILON);
+        let gate = self.config.gates_mm.last().copied()?;
+        let mut fits = Vec::new();
+        // A stale match cannot rely on
+        // motion. In addition to the direct depth test require it to respect
+        // the free space in older, separated keyframe views.
+        let views: Vec<_> = if stale {
+            self.keyframes
+                .iter()
+                .filter(|k| !k.discarded && k.keyframe)
+                .step_by(self.keyframes.len().div_ceil(MIN_SUPPORT_HISTORY).max(1))
+                .filter_map(|k| Some((k.pose.inverse(), k.view.as_ref()?)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for start in starts {
+            let fit = align(&sample, target, start, &[4. * gate, 2. * gate, gate], 3);
+            if fit.inlier_ratio < self.config.min_inlier_ratio
+                || fit.rmse_mm > noise
+                || self.quick_jump(&fit.pose)
+                || !self.imu_consistent(&fit.pose)
+                || !self.colour_consistent(&fit.pose)
+            {
+                continue;
+            }
+            let conflict = self.visibility_conflict(&fit.pose, depth.0, depth.1);
+            let reverse = if views.is_empty() {
+                0.
+            } else {
+                let contradictions = sample
+                    .iter()
+                    .filter(|(p, _)| {
+                        let world = fit.pose.transform_point3(*p);
+                        views.iter().any(|(inv, view)| {
+                            view.sees_through(inv.transform_point3(world), 4. * gate)
+                        })
+                    })
+                    .count();
+                contradictions as f32 / sample.len() as f32
+            };
+            fits.push((evidence(&fit, conflict.max(reverse), noise), fit, reverse));
+        }
+        fits.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let &(score, best, reverse) = fits.first()?;
+        // Never allow multiple starts converging to the same basin to
+        // outvote a distinct explanation. Two standard errors at p=0.5.
+        let uncertainty = 1. / (sample.len() as f32).sqrt();
+        if fits
+            .iter()
+            .skip(1)
+            .any(|(s, fit, _)| score - s <= uncertainty && !self.same_fit(&best.pose, &fit.pose))
+        {
+            return None;
+        }
+        let fit = align(
+            source,
+            target,
+            best.pose,
+            &[gate],
+            self.config.iterations_per_gate,
+        );
+        let c = self.visibility_conflict(&fit.pose, depth.0, depth.1);
+        // Visibility already excludes depth edges and requires an 8 mm
+        // discrepancy. For a stale view require contradictions below the
+        // sampling uncertainty of the support fraction.
+        if stale
+            && c.max(reverse)
+                > (fit.inlier_ratio * (1. - fit.inlier_ratio) / sample.len() as f32)
+                    .sqrt()
+                    .max(3. / sample.len() as f32)
+        {
+            return None;
+        }
+        let floor = if stale {
+            self.registration_limit.max(self.reference_limit())
+        } else {
+            self.registration_limit
+        };
+        if fit.inliers < floor
+            || fit.inlier_ratio
+                < self
+                    .config
+                    .relocalize_min_inlier_ratio
+                    .max(self.config.min_inlier_ratio)
+            || fit.rmse_mm > noise
+            || c > self
+                .config
+                .relocalize_max_visibility_conflict
+                .min(self.config.max_visibility_conflict)
+            || self.quick_jump(&fit.pose)
+            || !self.imu_consistent(&fit.pose)
+            || !self.colour_consistent(&fit.pose)
+            || !self.same_fit(&best.pose, &fit.pose)
+            || (self.unconfirmed.is_some() && !self.follows_tentative(&fit.pose))
+        {
+            return None;
+        }
+        Some((fit, c))
+    }
+}

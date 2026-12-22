@@ -12,6 +12,7 @@
 
 pub mod carve;
 mod fusion;
+mod recovery;
 pub mod icp;
 pub mod kabsch;
 pub mod point_to_plane;
@@ -656,6 +657,7 @@ pub struct Tracker {
     pub state: TrackingState,
     /// Pose change between the last two accepted frames (world frame), for prediction.
     velocity: Transform,
+    recent: recovery::History,
     registration_model: VoxelMap,
     /// The display surface, merged on a background thread (`fusion.rs`).
     fused: fusion::Fusion,
@@ -770,6 +772,7 @@ impl Tracker {
             current_pose: Transform::default(),
             state: TrackingState::Idle,
             velocity: Transform::default(),
+            recent: recovery::History::default(),
             lost_frames: 0,
             latest_imu: None,
             imu_at_pose: None,
@@ -1130,6 +1133,9 @@ impl Tracker {
         }
         self.refused_fixed_jump = None;
         if let Some(ms) = self.frame_time_ms {
+            if !self.pose_led && self.config.dense_marker.is_none() {
+                self.recent.push(self.last_accepted, ms, self.current_pose);
+            }
             self.last_accepted = Some((ms, self.current_pose));
             if let Some(history) = &mut self.turn_history {
                 history.retain(|&(t, _)| t <= ms && ms - t <= TURN_WINDOW_MS);
@@ -1748,6 +1754,18 @@ impl Tracker {
         };
         let mut accepted: Option<(point_to_plane::AlignResult, f32, bool, &str)> = None;
         let confirming = self.unconfirmed.is_some();
+        let gap_depth = depth.filter(|_| self.missed_input());
+        let gap = gap_depth.is_some();
+        if let Some(view) = gap_depth {
+            let Some((r, c)) = self.recover_gap(&source, &target, view) else {
+                return self.reject_registration(0, f32::INFINITY, 0.);
+            };
+            let tentative = !confirming && (self.lost_frames != 0 ||
+                self.last_accepted.zip(self.frame_time_ms).is_some_and(|((ms,p), now)|
+                    now.saturating_sub(ms) > STALE_POSE_MS || large_pose_step(&p, &r.pose)));
+            accepted = Some((r, c, tentative, "gap"));
+            guesses.clear();
+        }
         let relock_ratio = self.config.relocalize_min_inlier_ratio.max(self.config.min_inlier_ratio);
         let relock_conflict = self.config.relocalize_max_visibility_conflict.min(self.config.max_visibility_conflict);
         let returning = self.lost_frames > 0;
@@ -1939,7 +1957,7 @@ impl Tracker {
 
         // The fit seeded by a tentative pose can reproduce the same false minimum.
         // Challenge it from the saved pre-loss pose, even without colour or an IMU.
-        if let Some((before, _)) = self.unconfirmed {
+        if let Some((before, _)) = self.unconfirmed.filter(|_| !gap) {
             let near = align(&source, &target, before, &self.config.gates_mm, iterations);
             let near_conflict = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&near.pose, d, k));
             let credible = near.rmse_mm <= self.config.max_rmse_mm && near_conflict <= relock_conflict
@@ -2053,7 +2071,9 @@ impl Tracker {
         let step = compose(&result.pose, &self.current_pose.inverse());
         let confirming = self.unconfirmed.take().is_some();
         self.confirmed_relocation = confirming;
-        self.velocity = if confirming || self.recovery_only || self.lost_frames > 0 {
+        self.velocity = if gap && !confirming && !self.recovery_only && self.lost_frames == 0 {
+            self.recent.next_step(step, self.frame_time_ms.unwrap() - self.last_accepted.unwrap().0)
+        } else if confirming || self.recovery_only || self.lost_frames > 0 {
             Transform::default()
         } else {
             step
@@ -2362,6 +2382,7 @@ impl Tracker {
         let mut best: Option<(point_to_plane::AlignResult, f32)> = None;
         let mut accepted: Option<(point_to_plane::AlignResult, f32, Transform, bool)> = None;
         let mut confirming: Option<(point_to_plane::AlignResult, f32)> = None;
+        let mut alternatives = Vec::new();
         for (guess, independent) in guesses {
             let r = align(source, target, guess, &self.config.gates_mm, self.config.iterations_per_gate);
             let c = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&r.pose, d, k));
@@ -2371,6 +2392,7 @@ impl Tracker {
                 && c <= self.config.relocalize_max_visibility_conflict.min(self.config.max_visibility_conflict)
                 && self.colour_consistent(&r.pose)
             {
+                alternatives.push((r, c));
                 if independent && candidate.is_some_and(|p| self.confirms(&r.pose, &p)) && confirming.as_ref().is_none_or(|(a, _)| better(&r, a)) {
                     confirming = Some((r, c));
                 }
@@ -2382,7 +2404,9 @@ impl Tracker {
                 best = Some((r, c));
             }
         }
-        if let Some((r, c)) = confirming {
+        if let Some((r, c)) = confirming.filter(|(fit, conflict)| {
+            self.config.dense_marker.is_some() || !self.ambiguous_return(fit, *conflict, &alternatives, source.len())
+        }) {
             self.locate_candidate = None;
             self.locate_origin = None;
             return Located::Lock(r, c);
