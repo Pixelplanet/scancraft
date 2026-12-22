@@ -217,6 +217,23 @@ fn m2_line_pieces_do_not_make_the_scene_map() {
     assert_eq!((t.scene_markers().len(), fixed), (5, 20), "the table's stickers are the scene");
 }
 
+/// Review M2: suspect dots make no turntable region either. Five of them on a plane 50 mm above the
+/// turntable's stickers look like a second marker layer.
+#[test]
+fn m2_suspect_dots_make_no_turntable_region() {
+    let top = ring(3, 6, 300.0, 35.0, 85.0, &[]);
+    let above = ring(4, 5, 250.0, 0.0, 40.0, &top);
+    let region = |suspect: bool| {
+        let mut t = MarkerTracker::new(config());
+        t.enable_turntable_split();
+        let flags: Vec<bool> = (0..11).map(|k| suspect && k >= 6).collect();
+        let (f, d) = hand_detection(&[top.clone(), above.clone()].concat(), &Transform::default(), 0, &flags);
+        assert_eq!(t.estimate_detected(&f, d, &Transform::default()).map(|h| h.kind), Some(HintKind::Fixed));
+        t.report().split.is_some_and(|s| s.region)
+    };
+    assert_eq!((region(true), region(false)), (false, true));
+}
+
 /// Review M3: suspect sightings of a map marker (a line piece next to a hidden sticker) neither
 /// move nor remove it, live and in the refinement that captures a marker map. (Commit beb811c:
 /// 1.57 mm, 3.15 mm, and the marker removed.)
@@ -237,7 +254,7 @@ fn m3_suspect_sightings_neither_move_nor_remove_a_map_marker() {
         assert!(error(&map) < 0.5, "{trusted} + {suspect} at {off} mm, refined: {} mm, {report:?}", error(&map));
         assert_eq!((map.len(), report.pruned), (8, 0));
         r.tracker.restart_map();
-        assert!(r.tracker.suspect_seen.is_empty() && r.tracker.helpers.is_empty());
+        assert!(r.tracker.standing.is_empty() && r.tracker.helpers.is_empty());
     }
 }
 
@@ -292,7 +309,22 @@ fn m5_few_stickers_in_view_keep_their_poses() {
     assert_eq!(sum(Mode::Off, 0.5), 2400);
     assert!(half >= 2280, "half suspect: {half} of 2400");
     let (most, rejected) = (sum(Mode::Suspect, 0.75), sum(Mode::Reject, 0.75));
-    assert!(most > rejected && most >= 240, "three in four suspect: {most} of 2400, rejected {rejected}");
+    assert!(most > rejected && most >= 960, "three in four suspect: {most} of 2400, rejected {rejected}");
+}
+
+/// M5 and aim 1 together: a strip with three in four sightings suspect and five line pieces.
+/// Commit beb811c placed 208 of 2400 frames rightly here, and 1870 wrongly (two edges).
+#[test]
+fn m5_few_stickers_among_line_pieces_keep_right_poses() {
+    for two_edges in [false, true] {
+        let mut right = 0;
+        for seed in 0..10 {
+            let r = strip(Mode::Suspect, 0.75, 3.0, seed, &pieces(5, two_edges), 0.08);
+            assert!(r.worst() < 2.0, "two edges {two_edges}, seed {seed}: {} mm", r.worst());
+            right += r.fixed();
+        }
+        assert!(right >= 480, "two edges {two_edges}: {right} of 2400");
+    }
 }
 
 /// Aim 1 with line pieces among the suspects: the pose of a frame never follows them, not when
@@ -356,6 +388,29 @@ fn proven_helpers_that_start_to_slide_carry_no_wrong_pose() {
     assert!(proven > 0, "the scenario reaches the helpers");
 }
 
+/// Three line pieces are trusted by chance in the frame that makes the first map, suspect ever
+/// after. Suspect more often than trusted, they have no say in the poses helpers support.
+#[test]
+fn pieces_in_the_first_map_have_no_say() {
+    let (w, p) = (stickers(5), pieces(6, true));
+    for in_view in 0..4 {
+        for speed in [0.3f32, 0.8, 1.5, 3.0] {
+            for first in 0..4 {
+                let slide = |i: u64| Vec3::Z * speed * i.saturating_sub(10) as f32;
+                let r = run(Mode::Suspect, 40, first as u64, |i| Vec3::X * speed.max(1.0) * i.min(10) as f32 + slide(i), |i| {
+                    (0..5)
+                        .filter(|&j| i <= 10 || j < in_view)
+                        .map(|j| sticker(w[j], false))
+                        .chain(p.iter().enumerate().map(|(k, p)| sticker(*p + slide(i), i > 0 || !(first..first + 3).contains(&k))))
+                        .collect()
+                });
+                assert_eq!(r.tracker.founded_markers().len(), 8, "the scenario: three pieces in the map");
+                assert!(r.worst() < 2.0, "{in_view} stickers, {speed} mm/frame, pieces {first}..: {} mm {:?}", r.worst(), r.error);
+            }
+        }
+    }
+}
+
 /// The rules off are unchanged by all this, also when the first map comes from the frame before
 /// (a dense mode: the slam pose follows the geometry). Commit 54c6161 put it one frame off (4 mm).
 #[test]
@@ -373,19 +428,22 @@ fn a_late_first_map_without_suspects_is_placed_at_its_own_frame() {
     assert_eq!(t.map().lock().unwrap().len(), 8);
 }
 
-/// Review L1: a line piece next to a new sticker does not use up its sighting of the frame.
+/// Review L1: a line piece that passes a new sticker does not use up its sightings. (Commit
+/// beb811c: the sticker joined up to 3 frames later.)
 #[test]
 fn l1_a_piece_next_to_a_new_sticker_does_not_delay_it() {
     let (w, new) = (stickers(6), Vec3::new(75.0, 300.0, 5.0));
-    let joined = |beside: bool| {
-        let r = run(Mode::Suspect, 20, 3, |i| Vec3::X * 2.0 * i as f32, |i| {
-            // The piece comes first in the list and is nearer to the candidate's mean place.
-            let beside = (beside && i >= 1).then_some(sticker(new + Vec3::X * 0.3, true));
-            w.iter().map(|p| sticker(*p, false)).chain(beside).chain((i >= 1).then_some(sticker(new, false))).collect()
+    let joined = |beside: Option<Vec3>| {
+        let r = run(Mode::Suspect, 20, 3, |i| Vec3::X * 1.2 * i as f32, |i| {
+            // The piece comes first in the list, as a detection further left does.
+            let passing = beside.filter(|_| i >= 1).map(|d| piece(new + d, true));
+            w.iter().map(|p| sticker(*p, false)).chain(passing).chain((i >= 1).then_some(sticker(new, false))).collect()
         });
         r.tracker.founded_markers().iter().find(|f| f.position.distance(new) < 1.0).expect("the sticker joined").frame
     };
-    assert_eq!((joined(true), joined(false)), (6, 6));
+    let alone = joined(None);
+    let beside: Vec<u64> = (-8..=2).map(|d| joined(Some(Vec3::new(d as f32, 0.5, 0.0)))).collect();
+    assert!(alone == 6 && beside.iter().all(|f| *f == alone), "alone {alone}, with a piece passing {beside:?}");
 }
 
 /// Review L2: a suspect dot in the capture cylinder does not make the first map of a turntable

@@ -1057,7 +1057,7 @@ pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path
                     other.remove(DENSE_MARKER_FUSION_FIELD);
                 }
                 if p.meta.marker_line_pieces != scancraft_markers::LinePiecesMode::Off {
-                    other.insert(MARKER_LINE_PIECES_FIELD.to_string(), serde_json::Value::String(p.meta.marker_line_pieces.name().into()));
+                    other.insert(MARKER_LINE_PIECES_FIELD.to_string(), p.meta.marker_line_pieces.to_file());
                 } else {
                     other.remove(MARKER_LINE_PIECES_FIELD);
                 }
@@ -1213,12 +1213,7 @@ pub fn load(path: &Path) -> Result<StoredProject, String> {
                 marker_line_pieces: record
                     .other
                     .get(MARKER_LINE_PIECES_FIELD)
-                    .and_then(|v| {
-                        // Current files hold the mode name; files from before the modes hold `true`
-                        // (the reject mode) or nothing.
-                        v.as_str().and_then(scancraft_markers::LinePiecesMode::parse).or_else(|| v.as_bool().map(|b| if b { scancraft_markers::LinePiecesMode::Reject } else { scancraft_markers::LinePiecesMode::Off }))
-                    })
-                    .unwrap_or(scancraft_markers::LinePiecesMode::Off),
+                    .map_or(scancraft_markers::LinePiecesMode::Off, scancraft_markers::LinePiecesMode::from_file),
                 object_set: record.other.get(OBJECT_SET_FIELD).and_then(|v| v.as_bool()).unwrap_or(false)
                     && match edit.as_deref() {
                         Some(e) => record.other.get(OBJECT_SET_SURFACE_FIELD).and_then(|v| v.as_str()) == Some(surface_fingerprint(e).as_str()),
@@ -1314,9 +1309,9 @@ pub const THROUGH_WALL_FIELD: &str = "through_wall";
 pub const DENSE_MARKER_FUSION_FIELD: &str = "dense_marker_fusion";
 
 /// Project file field of a pass whose marker detector runs the short laser-line-piece rules
-/// ([`PassMeta::marker_line_pieces`]): the mode name (`"reject"` / `"suspect"`; `"off"` is not
-/// written). Optional; passes from before the rules have none and are rebuilt, continued and
-/// replayed without them. Files from before the modes hold `true` there (the reject mode).
+/// ([`PassMeta::marker_line_pieces`]): `true` for the reject mode (as before there were modes),
+/// `"suspect"` for that one; off is not written. Optional; passes from before the rules have none
+/// and are rebuilt, continued and replayed without them.
 pub const MARKER_LINE_PIECES_FIELD: &str = "marker_line_pieces";
 
 /// The pass field that holds what the live mask's tracker model was made on
@@ -1970,19 +1965,15 @@ mod tests {
         assert_eq!(modes, vec![LinePiecesMode::Reject, LinePiecesMode::Off, LinePiecesMode::Suspect]);
         let file = files::locate(&dir).unwrap().file;
         let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        assert_eq!(json["passes"][0].get(MARKER_LINE_PIECES_FIELD).and_then(|v| v.as_str()), Some("reject"));
+        assert_eq!(json["passes"][0].get(MARKER_LINE_PIECES_FIELD).and_then(|v| v.as_bool()), Some(true), "as versions from before the modes write and read it");
         assert!(json["passes"][1].get(MARKER_LINE_PIECES_FIELD).is_none(), "written only when on");
         assert_eq!(json["passes"][2].get(MARKER_LINE_PIECES_FIELD).and_then(|v| v.as_str()), Some("suspect"));
-        // A file from before the modes holds `true` (the reject mode) or nothing.
-        json["passes"][0][MARKER_LINE_PIECES_FIELD] = serde_json::Value::Bool(true);
-        for p in json["passes"].as_array_mut().unwrap() {
-            if p.get(MARKER_LINE_PIECES_FIELD).and_then(|v| v.as_str()) == Some("suspect") {
-                p.as_object_mut().unwrap().remove(MARKER_LINE_PIECES_FIELD);
-            }
-        }
+        // The mode name is read too; a newer version's mode reads as off.
+        json["passes"][0][MARKER_LINE_PIECES_FIELD] = "reject".into();
+        json["passes"][2][MARKER_LINE_PIECES_FIELD] = "weigh".into();
         std::fs::write(&file, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
         let modes: Vec<_> = load(&dir).unwrap().passes.iter().map(|p| p.meta.marker_line_pieces).collect();
-        assert_eq!(modes, vec![LinePiecesMode::Reject, LinePiecesMode::Off, LinePiecesMode::Off], "bool true reads as reject, absent as off");
+        assert_eq!(modes, vec![LinePiecesMode::Reject, LinePiecesMode::Off, LinePiecesMode::Off], "a name reads as its mode, absent and unknown as off");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -3,7 +3,7 @@
 
 use crate::constellation::{associate, compose, drop_worst_pair, register_global, register_near, register_near_min, rotation_delta, scale_step, MatchConfig, RigidMatch};
 use crate::detect::{detect_markers, DetectorConfig, LinePiecesMode};
-use crate::map::{MarkerMap, SharedMarkerMap};
+use crate::map::{MapMarker, MarkerMap, SharedMarkerMap};
 use crate::split::{CarrierRegion, Label, SceneSplit, SplitReport, Zone};
 use crate::stereo::{match_stereo, offset_from_samples, right_cx_offset_samples, Marker3D, StereoConfig, StereoGeometry};
 use glam::Vec3;
@@ -346,7 +346,8 @@ impl MarkerTrackerConfig {
     /// The line-piece parameters as the capture record keeps them (`capture.json`).
     pub fn line_pieces_json(&self) -> serde_json::Value {
         serde_json::json!({
-            "enabled": self.line_pieces_on(),
+            // Versions from before the modes read only this, as the reject mode.
+            "enabled": self.line_pieces_mode() == LinePiecesMode::Reject,
             "mode": self.line_pieces_mode().name(),
             "reject_line_pieces": self.raw_reject_line_pieces,
             "suspect_line_pieces": self.raw_suspect_line_pieces,
@@ -572,9 +573,8 @@ pub struct MarkerTracker {
     /// Suspect mode: `frames_seen` when the first map was built from a frame before this one, until
     /// a fixed pose used it.
     first_map_idle: Option<u64>,
-    /// Suspect mode: suspect sightings per map marker id (the map counts only the trusted ones).
-    /// A marker seen suspect more often than trusted has no say in [`assisted_fit`].
-    suspect_seen: HashMap<u32, u32>,
+    /// Suspect mode: what the suspect sightings say about each map marker (by id).
+    standing: HashMap<u32, Standing>,
 }
 
 /// Angular travel between independent fits of the same weak marker group.
@@ -695,6 +695,54 @@ impl Helper {
     }
 }
 
+/// Suspect mode: what the sightings of a map marker say about it. The map counts only the trusted
+/// ones; a line piece can be trusted by chance in enough of them to be in the map.
+#[derive(Debug, Clone, Copy)]
+struct Standing {
+    /// Suspect sightings.
+    suspect: u32,
+    /// Sensor-frame position since when it kept its place in the world.
+    sensor: Vec3,
+    /// It kept its place while it moved [`HELD_TRAVEL_MM`] in the sensor frame.
+    held: bool,
+}
+
+impl Standing {
+    fn new(sensor: Vec3, suspect: u32) -> Self {
+        Self { suspect, sensor, held: false }
+    }
+
+    /// Notes a sighting `off_mm` from the marker's place in the map.
+    fn note(&mut self, seen: &Marker3D, off_mm: f32) {
+        self.suspect += u32::from(seen.suspect);
+        if off_mm > HELPER_OFF_MM {
+            *self = Self::new(seen.position, self.suspect);
+        }
+        self.held |= self.sensor.distance(seen.position) >= HELD_TRAVEL_MM;
+    }
+
+    /// Whether the marker has a say in [`assisted_fit`]: seen trusted at least as often as suspect,
+    /// or `held` and not [`distrusted`](Self::distrusted). Neither is enough alone: `held` with the
+    /// scanner moving 50 mm exactly along the pieces' laser plane and one in ten of their sightings
+    /// trusted gave 1112 simulated frames more than 2 mm wrong instead of 302, the looser share
+    /// with one in four trusted 738 instead of 175.
+    fn has_say(&self, trusted: u32) -> bool {
+        self.suspect <= trusted || (self.held && !self.distrusted(trusted))
+    }
+
+    /// Suspect in more than [`MAX_SUSPECT`] sightings per trusted one: hardly a real sticker. A
+    /// suspect dot on such a marker needs two better ones beside it to give a pose: three line
+    /// pieces trusted by chance in the first frame carried poses away (2.3 mm in seven frames).
+    fn distrusted(&self, trusted: u32) -> bool {
+        self.suspect > MAX_SUSPECT * trusted
+    }
+}
+
+/// See [`Standing`], mm: a line piece keeps its place that long only while the scanner moves
+/// within one degree of its laser plane.
+const HELD_TRAVEL_MM: f32 = 40.0;
+/// See [`Standing::distrusted`].
+const MAX_SUSPECT: u32 = 4;
 /// A helper found farther than this from its place starts again there, mm.
 const HELPER_OFF_MM: f32 = 0.75;
 /// A helper is proven once it moved at least [`NEWCOMER_MIN_SHIFT_MM`] in the sensor frame and is
@@ -728,10 +776,10 @@ fn spread_mm(points: &[Vec3]) -> f32 {
 /// A fit near `guess` from the map markers in view (`world`) plus `helpers`, for frames whose map
 /// markers do not give a fixed pose alone.
 ///
-/// - The map markers seen trusted at least as often as suspect (`trusted`, one per map marker)
-///   have the say: every one near its place must fit (one may be left out while three stay), the
-///   others that disagree most are left out instead. (A line piece can be trusted by chance in the
-///   frame that makes the first map, and be in the map since.)
+/// - The map markers in good [`Standing`] (`trusted`, one per map marker) have the say: every one
+///   near its place must fit (one may be left out while three stay), the others that disagree most
+///   are left out instead. (A line piece can be trusted by chance in the frame that makes the
+///   first map, and be in the map since.)
 /// - The pose rests on three with a say, not on one line. Or it rests on two that confirm at least
 ///   three others, not on one line, more of them agreeing than left out: pieces sliding with the
 ///   scanner contradict the two as soon as it moves.
@@ -1026,7 +1074,7 @@ impl MarkerTracker {
             first_frame_waits: 0,
             first_map_waits: 0,
             helpers: Vec::new(),
-            suspect_seen: HashMap::new(),
+            standing: HashMap::new(),
             first_map_idle: None,
         }
     }
@@ -1143,7 +1191,7 @@ impl MarkerTracker {
         self.founded.clear();
         self.first_map_waits = 0;
         self.helpers.clear();
-        self.suspect_seen.clear();
+        self.standing.clear();
         self.first_map_idle = None;
     }
 
@@ -1395,7 +1443,7 @@ impl MarkerTracker {
             self.founded.clear();
             self.newcomers.clear();
             self.helpers.clear();
-            self.suspect_seen.clear();
+            self.standing.clear();
             (self.track, self.candidate, self.previous_pose) = ([None, None], None, None);
             (self.off_track_frames, self.unverified, self.first_map_idle) = (0, None, None);
         }
@@ -1510,13 +1558,17 @@ impl MarkerTracker {
             _ => m,
         });
         let good = |r: &RigidMatch| r.inliers() >= self.config.fixed_min_inliers && r.rms_mm <= self.config.fixed_max_rms_mm;
+        // Suspect mode: see `Standing::distrusted`.
+        let standing = |mm: &MapMarker| self.standing.get(&mm.id).copied();
+        let distrusted = |&(s, t): &(usize, usize)| markers[s].suspect && standing(&map.markers[t]).is_some_and(|st| st.distrusted(map.markers[t].observations));
+        let plain = plain.filter(|r| !r.pairs.iter().any(distrusted) || r.pairs.iter().filter(|p| !distrusted(p)).count() >= 2);
         // Suspect mode: the map markers in view do not fix the pose alone, dots outside the map
         // may help (`Helper`). Not against a strong fit found anywhere in the map.
         let settled = plain.as_ref().is_some_and(|r| good(r) && (found_nearby || r.inliers() >= self.config.reloc_min_inliers));
         let assisted = if settled || self.helpers.is_empty() {
             None
         } else {
-            let trusted: Vec<bool> = map.markers.iter().map(|mm| self.suspect_seen.get(&mm.id).is_none_or(|n| *n <= mm.observations)).collect();
+            let trusted: Vec<bool> = map.markers.iter().map(|mm| standing(mm).is_none_or(|st| st.has_say(mm.observations))).collect();
             [Some(guess), own.map(|(p, _)| p), Some(*last_pose)].iter().flatten()
                 .find_map(|g| [false, true].iter().find_map(|&unproven| assisted_fit(&positions, &world, &trusted, &self.helpers, &self.config, g, unproven)))
         };
@@ -1732,13 +1784,17 @@ impl MarkerTracker {
             let ids = map_ids.clone();
             let mut obs: Vec<(u32, Vec3, bool)> = Vec::with_capacity(markers.len());
             let mut matched = vec![false; markers.len()];
+            let any_suspect = markers.iter().any(|mk| mk.suspect);
             for &(s, t) in &m.pairs {
                 matched[s] = true;
+                if self.mode == MapMode::Build && (any_suspect || !self.standing.is_empty()) {
+                    let off = m.transform.transform_point3(markers[s].position).distance(map.markers[t].pos());
+                    self.standing.entry(ids[t]).or_insert(Standing::new(markers[s].position, 0)).note(&markers[s], off);
+                }
                 obs.push((ids[t], markers[s].position, markers[s].suspect));
                 if markers[s].suspect {
                     // It carries the pose, but neither moves the map marker nor counts for it: a
                     // piece next to a hidden sticker would drag the marker along.
-                    *self.suspect_seen.entry(ids[t]).or_default() += 1;
                     continue;
                 }
                 // A mixed map must retain a baseline for slow motion. Averaging the
@@ -1814,7 +1870,7 @@ impl MarkerTracker {
                             last.observations = n.sightings;
                         }
                         if n.suspect_sightings > 0 {
-                            self.suspect_seen.insert(id, n.suspect_sightings);
+                            self.standing.insert(id, Standing::new(markers[s].position, n.suspect_sightings));
                         }
                         self.founded.push(FoundedMarker {
                             id,
@@ -1836,7 +1892,7 @@ impl MarkerTracker {
                         }
                     }
                 }
-                if !self.helpers.is_empty() || markers.iter().any(|mk| mk.suspect) {
+                if !self.helpers.is_empty() || any_suspect {
                     let merge = self.config.merge_mm;
                     let mapped = |w: Vec3| map.markers.iter().any(|e| e.pos().distance(w) <= merge);
                     let unmapped: Vec<usize> = (0..markers.len()).filter(|&s| !matched[s] && allowed[s] && !mapped(m.transform.transform_point3(markers[s].position))).collect();

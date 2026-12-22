@@ -1612,18 +1612,12 @@ pub fn marker_line_pieces_record(config: &ScanConfig, requested: scancraft_marke
 
 /// The mode a recorded session ran with: its record's `marker_line_pieces.mode`; a record from
 /// before the modes has only `enabled` (true = reject, false or absent = off), and a session
-/// without the key, captured before the rules, ran off.
+/// without the key, captured before the rules, ran off. An unknown mode (a newer version's) reads
+/// as off with a warning, as in the project file ([`scancraft_markers::LinePiecesMode::from_file`]).
 pub fn marker_line_pieces_mode_recorded(settings: &serde_json::Value) -> scancraft_markers::LinePiecesMode {
-    use scancraft_markers::LinePiecesMode;
     let record = settings.get("marker_line_pieces");
-    if let Some(mode) = record.and_then(|v| v.get("mode")).and_then(|v| v.as_str()).and_then(LinePiecesMode::parse) {
-        return mode;
-    }
-    if record.and_then(|v| v.get("enabled")).and_then(serde_json::Value::as_bool).unwrap_or(false) {
-        LinePiecesMode::Reject
-    } else {
-        LinePiecesMode::Off
-    }
+    let mode = record.and_then(|v| v.get("mode").or_else(|| v.get("enabled")));
+    mode.map_or(scancraft_markers::LinePiecesMode::Off, scancraft_markers::LinePiecesMode::from_file)
 }
 
 /// Whether a recorded session ran with the rules at all (any mode but off):
@@ -1684,7 +1678,7 @@ mod tests {
             assert!(on["env"].is_null());
             assert_eq!(super::marker_line_pieces_mode_recorded(&serde_json::json!({ "marker_line_pieces": on })), LinePiecesMode::Reject);
             let suspect = super::marker_line_pieces_record(&dark, LinePiecesMode::Suspect);
-            assert_eq!((suspect["enabled"].as_bool(), suspect["mode"].as_str()), (Some(true), Some("suspect")));
+            assert_eq!((suspect["enabled"].as_bool(), suspect["mode"].as_str()), (Some(false), Some("suspect")), "versions from before the modes replay it with the rules off");
             assert_eq!(super::marker_line_pieces_mode_recorded(&serde_json::json!({ "marker_line_pieces": suspect })), LinePiecesMode::Suspect);
             let off = super::marker_line_pieces_record(&dark, LinePiecesMode::Off);
             assert_eq!(super::marker_line_pieces_mode_recorded(&serde_json::json!({ "marker_line_pieces": off })), LinePiecesMode::Off);
@@ -1693,6 +1687,9 @@ mod tests {
             let old_on = serde_json::json!({ "marker_line_pieces": { "enabled": true } });
             assert_eq!(super::marker_line_pieces_mode_recorded(&old_on), LinePiecesMode::Reject);
             assert!(super::marker_line_pieces_recorded(&old_on));
+            // A newer version's mode: off, as in the project file, not reject.
+            let newer = serde_json::json!({ "marker_line_pieces": { "enabled": true, "mode": "weigh" } });
+            assert_eq!(super::marker_line_pieces_mode_recorded(&newer), LinePiecesMode::Off);
         }
         // A session record from before the rules has no key: rules off.
         assert_eq!(super::marker_line_pieces_mode_recorded(&serde_json::json!({ "min_mm": 150.0 })), LinePiecesMode::Off);

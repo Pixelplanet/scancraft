@@ -214,6 +214,30 @@ impl LinePiecesMode {
             _ => None,
         }
     }
+
+    /// The mode a file holds (project file field and capture record): the mode name, or a boolean
+    /// from before the modes (`true` = reject). Anything else was written by a newer version:
+    /// off, with a warning.
+    pub fn from_file(value: &serde_json::Value) -> Self {
+        match value {
+            serde_json::Value::Null | serde_json::Value::Bool(false) => Self::Off,
+            serde_json::Value::Bool(true) => Self::Reject,
+            other => other.as_str().and_then(Self::parse).unwrap_or_else(|| {
+                log::warn!("unknown mode of the marker line-piece rules {other}: the rules are off for this pass");
+                Self::Off
+            }),
+        }
+    }
+
+    /// What [`from_file`](Self::from_file) reads. The reject mode is written as `true`, which
+    /// versions from before the modes understand too; they take the name `suspect` for off.
+    pub fn to_file(self) -> serde_json::Value {
+        match self {
+            Self::Off => false.into(),
+            Self::Reject => true.into(),
+            Self::Suspect => self.name().into(),
+        }
+    }
 }
 
 /// What `SCANCRAFT_MARKER_LINE_PIECES` asks for.
