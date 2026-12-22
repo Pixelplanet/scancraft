@@ -104,6 +104,10 @@ fn main() {
         eprintln!("usage: marker_map_replay <pass dir> [max frames] [--mode off|reject|suspect] [--sightings N]");
         std::process::exit(2);
     }
+    if arg_value(&args, "--mode").is_some() && scancraft_markers::line_pieces_env() != LinePiecesEnv::Unset {
+        eprintln!("--mode does not go with SCANCRAFT_MARKER_LINE_PIECES (the detector would run that instead): unset the variable");
+        std::process::exit(2);
+    }
     let pass = PathBuf::from(&args[1]);
     let max_frames: usize = args.get(2).filter(|a| !a.starts_with("--")).and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
     let rec: serde_json::Value = serde_json::from_slice(&std::fs::read(pass.join("capture.json")).unwrap()).unwrap();
@@ -113,10 +117,6 @@ fn main() {
     let cal = Arc::new(scancraft_driver_revopoint::offline::calibration_from_files(&files).unwrap());
 
     let recorded = scancraft_pipeline::marker_line_pieces_mode_recorded(&rec["captures"][0]["settings"]);
-    if arg_value(&args, "--mode").is_some() && scancraft_markers::line_pieces_env() != LinePiecesEnv::Unset {
-        eprintln!("--mode does not go with SCANCRAFT_MARKER_LINE_PIECES (the detector would run that instead): unset the variable");
-        std::process::exit(2);
-    }
     let mode = match arg_value(&args, "--mode") {
         Some(v) => LinePiecesMode::parse(v).unwrap_or_else(|| {
             eprintln!("unknown --mode {v:?}; expected off, reject or suspect");
@@ -124,6 +124,9 @@ fn main() {
         }),
         None => scancraft_pipeline::marker_line_pieces_effective(&config, recorded),
     };
+    if mode != LinePiecesMode::Off && !scancraft_pipeline::marker_line_pieces_apply(config.light, config.object) {
+        println!("the line-piece rules exist for Cross Lines + Dark only: both runs below have them off");
+    }
     let sightings: u32 = arg_value(&args, "--sightings")
         .and_then(|s| s.parse().ok())
         .or_else(|| std::env::var("SIGHTINGS").ok().and_then(|s| s.parse().ok()))
