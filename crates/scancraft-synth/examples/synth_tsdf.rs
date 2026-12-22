@@ -221,7 +221,7 @@ fn run() -> Result<(), String> {
     for arm in v.arms.iter().filter(|x| x.voxel_mm == 0.4) {
         if a.calibrate {
             text += &format!("\nFew-frame cases in which {} fails: {:?}\n", arm.arm, few_votes_failures(arm));
-            let found = calibrate(&results, arm).map_or("nothing separates the failing few-frame cases from the dense ones".into(), |(r, ratio)| format!("{r:?}, the shares are {ratio:.1} times apart"));
+            let found = calibrate(&results, arm).map_or("no rule separates the cases to refuse from case 23 and the others".into(), |(r, ratio)| format!("{r:?}, the shares are {ratio:.1} times apart"));
             text += &format!("\nFew-votes rule for {}: {found}\n", arm.arm);
         }
         let rule = a.rule.unwrap_or(FewVotesRule::FROZEN);

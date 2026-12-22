@@ -10,13 +10,13 @@ use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
 /// A surface voxel with fewer votes counts as seen by too few frames ([`TsdfReport::check_votes`]).
-/// Calibrated together with [`MAX_FEW_VOTES_SHARE`] on synthetic scans and frozen: thin fins from 40
-/// frames all round, the one case that failed for lack of frames, have 0.56-0.66 of their surface
-/// below 12 votes, parts with enough well-placed frames at most 0.14
+/// Calibrated together with [`MAX_FEW_VOTES_SHARE`] on synthetic scans (seeds 1-8) and frozen: 40
+/// frames all round and 60 from one side leave at least 0.43 of the surface below it, 170 from one
+/// side at most 0.08. It also refuses some passes with a good surface
 /// (`docs/reports/2026-12-22-tsdf-stage1.md`).
-pub const FEW_VOTES: u16 = 12;
+pub const FEW_VOTES: u16 = 23;
 /// Largest share of the surface below [`FEW_VOTES`] a pass may have.
-pub const MAX_FEW_VOTES_SHARE: f32 = 0.3;
+pub const MAX_FEW_VOTES_SHARE: f32 = 0.4;
 /// Values that agree within this many voxels are averaged.
 const AGREE_VOXELS: f32 = 0.5;
 /// Shifts the range of half a voxel to either side of the surface in which a voxel counts as a
