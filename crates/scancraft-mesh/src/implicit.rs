@@ -38,6 +38,7 @@
 //! Normal convention as in [`crate::marching_cubes`]: normals face away from the interior.
 
 use crate::marching_cubes::{filter_components, CORNERS, EDGES};
+use crate::solid::trace;
 use crate::tables::{EDGE_TABLE, TRI_TABLE};
 use glam::{IVec3, Vec3};
 use rayon::prelude::*;
@@ -1316,6 +1317,9 @@ pub fn reconstruct(cloud: &PointCloud, config: &SurfaceConfig) -> (Mesh, Surface
 /// strays (0.6-1.0 mm behind the surface) and ghost layers are such layers, relief is not: its top
 /// and its floor lie side by side, at most [`STACK_GAP`]`.0` apart where a flank has no points.
 fn stacked_layers(grid: &PointGrid, spacing: f32) -> Vec<bool> {
+    if trace::skipped("field: stacked layers") {
+        return vec![false; grid.p.len()];
+    }
     let lateral = 0.5 * spacing;
     (0..grid.p.len())
         .into_par_iter()
@@ -1535,12 +1539,14 @@ fn field_points(cloud: &PointCloud, config: &SurfaceConfig, stats: &mut SurfaceS
     stats.support_radius_mm = h;
     let mut grid = PointGrid::new(pts, h);
     if config.outlier_sigma > 0.0 {
-        let keep = dense_layers(&grid, 1.5 * spacing, 1.25 * h, spacing);
+        trace::step("field: input", || grid.p.iter().copied().zip(grid.n.iter().copied()));
+        let keep = if trace::skipped("field: dense layers") { vec![true; grid.p.len()] } else { dense_layers(&grid, 1.5 * spacing, 1.25 * h, spacing) };
         let kept: Vec<(Vec3, Vec3, f32)> = (0..grid.p.len()).filter(|&i| keep[i]).map(|i| (grid.p[i], grid.n[i], grid.w[i])).collect();
         stats.removed_outliers = grid.p.len() - kept.len();
         if stats.removed_outliers > 0 {
             grid = PointGrid::new(kept, h);
         }
+        trace::step("field: dense layers", || grid.p.iter().copied().zip(grid.n.iter().copied()));
     }
     if config.relief_kernel > 0.0 && config.outlier_sigma > 0.0 {
         // The refit fits a plane over 2.5 spacings, which straddles the levels of relief narrower
@@ -1573,7 +1579,7 @@ fn field_points(cloud: &PointCloud, config: &SurfaceConfig, stats: &mut SurfaceS
             sorted.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
             // 1.4826 × median |offset| estimates the standard deviation of the noise.
             noise = 1.4826 * sorted[mid];
-            let limit = (config.outlier_sigma * noise).max(0.25 * spacing);
+            let limit = if trace::skipped("field: outliers") { f32::INFINITY } else { (config.outlier_sigma * noise).max(0.25 * spacing) };
             // A point of relief narrower than the kernel (the floor of an engraving, the top of a
             // stroke) lies off the plain field by a good part of the relief's height: measured
             // again with the relief field, it is on its surface. A point off on its own (a stray,
@@ -1588,6 +1594,7 @@ fn field_points(cloud: &PointCloud, config: &SurfaceConfig, stats: &mut SurfaceS
                 grid = grid.subset(|i| offs[i] <= limit, h);
             }
         }
+        trace::step("field: outliers", || grid.p.iter().copied().zip(grid.n.iter().copied()));
     }
     grid.noise = noise;
     if config.relief_kernel > 0.0 && noise > 0.0 {

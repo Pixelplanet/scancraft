@@ -46,6 +46,8 @@ mod tests_offsets;
 
 pub use holes::{free_radius_mm, keep_open_site, HoleConfig, KeepOpenSite};
 pub use markers::{DetectConfig, FairOutcome, Marker, MarkerConfig, MarkerOutcome, MarkerSource};
+#[doc(hidden)]
+pub use prep::trace;
 pub use prep::{behind_strays, behind_strays_facing, CompletionConfig, PairOffset, ScanCorrection, STRAY_FACING_DEG};
 pub use sites::{marker_sites, ListedMarker};
 pub use surgery::{SurgeryConfig, SurgeryReport};
@@ -889,6 +891,7 @@ fn project_to_data(pos: &mut [Vec3], tris: &[[u32; 3]], origin: &[VertexOrigin],
     // and the scatter test leaves it as the solve smoothed it, for the fairing.
     let sites: Vec<(Vec3, f32)> = if cfg.project_site_fade_mm > 0.0 { sites.iter().map(|m| (m.center, markers::cut_radius(m, &cfg.markers))).collect() } else { Vec::new() };
     let vn = vertex_normals(pos, tris);
+    let max_scatter = if trace::skipped("solid: scatter limit") { f32::MAX } else { PROJECT_MAX_SCATTER_MM };
     let moved: Vec<Option<Vec3>> = (0..pos.len())
         .into_par_iter()
         .map(|i| {
@@ -902,7 +905,7 @@ fn project_to_data(pos: &mut [Vec3], tris: &[[u32; 3]], origin: &[VertexOrigin],
             if skip[i] {
                 return None;
             }
-            let (q, rms) = surface.project(pos[i], vn[i], 2, cfg.project_max_mm, PROJECT_MAX_SCATTER_MM)?;
+            let (q, rms) = surface.project(pos[i], vn[i], 2, cfg.project_max_mm, max_scatter)?;
             // Only where the solve is off by more than the data's own noise: a smaller difference
             // is that noise (following it would put the scanner's grain back on plain areas), a
             // larger one the solve's bias (0.1-0.25 mm at a bore). The move fades in from one to
@@ -1005,17 +1008,24 @@ pub fn build_solid(input: &[SolidPoint], markers: &[Marker], cfg: &SolidConfig) 
     let mut pts = measured(input);
 
     // ---- 1. clean ---------------------------------------------------------------------------
-    rep.dropped_outliers = prep::drop_isolated(&mut pts, cfg.outlier_radius_mm, cfg.outlier_min_neighbours);
-    if cfg.off_surface_mm > 0.0 {
+    let keep = |step: &str| !trace::skipped(step);
+    trace::step("solid: input", || trace::measured(&pts));
+    if keep("solid: isolated") {
+        rep.dropped_outliers = prep::drop_isolated(&mut pts, cfg.outlier_radius_mm, cfg.outlier_min_neighbours);
+    }
+    trace::step("solid: isolated", || trace::measured(&pts));
+    if cfg.off_surface_mm > 0.0 && keep("solid: off surface") {
         rep.dropped_off_surface = prep::drop_off_surface(&mut pts, 1.0, cfg.off_surface_mm, 4.0);
     }
-    if cfg.laser_strays {
+    trace::step("solid: off surface", || trace::measured(&pts));
+    if cfg.laser_strays && keep("solid: behind strays") {
         rep.dropped_laser_strays = prep::drop_behind_strays(&mut pts, 2.0, 0.4, 1.6);
     }
+    trace::step("solid: behind strays", || trace::measured(&pts));
     // Listed markers of a corrected scan move with it (their centres sit on that scan's surface).
     let moved_markers: Vec<Marker>;
     let mut markers = markers;
-    if cfg.equalise_offsets {
+    if cfg.equalise_offsets && keep("solid: scan offsets") {
         let scans: std::collections::BTreeSet<u8> = pts.iter().map(|p| p.scan).collect();
         let anchor = prep::resolve_anchor(&scans, cfg.anchor_scan, &cfg.scan_priority);
         let mut oc = prep::OffsetConfig { anchor, tilt: cfg.equalise_tilt, bias: cfg.equalise_bias, ..Default::default() };
@@ -1037,10 +1047,13 @@ pub fn build_solid(input: &[SolidPoint], markers: &[Marker], cfg: &SolidConfig) 
             markers = &moved_markers;
         }
     }
+    trace::step("solid: scan offsets", || trace::measured(&pts));
     rep.dropped_covered_layers = prep::drop_covered_layers(&mut pts, &cfg.scan_priority, cfg.layer_radius_mm, cfg.layer_tolerance_mm);
-    if cfg.rough_layer_ratio > 0.0 {
+    trace::step("solid: covered layers", || trace::measured(&pts));
+    if cfg.rough_layer_ratio > 0.0 && keep("solid: rough layers") {
         rep.dropped_rough_layers = prep::drop_rough_layers(&mut pts, 1.5, cfg.rough_layer_ratio, 0.06);
     }
+    trace::step("solid: rough layers", || trace::measured(&pts));
     let map = {
         let pos: Vec<Vec3> = pts.iter().map(|p| p.p).collect();
         let grid = grid::PointGrid::new(&pos, 1.0);
@@ -1048,17 +1061,19 @@ pub fn build_solid(input: &[SolidPoint], markers: &[Marker], cfg: &SolidConfig) 
     };
     rep.wall_median_mm = map.global_median;
     rep.wall_measurements = map.measurements;
-    if cfg.ghost_filter {
+    if cfg.ghost_filter && keep("solid: ghost layers") {
         rep.dropped_ghosts = prep::drop_ghost_layers(&mut pts, &map, cfg.wall_search_mm);
     }
+    trace::step("solid: ghost layers", || trace::measured(&pts));
     lap(&mut rep, "clean");
 
     // ---- 2. markers -------------------------------------------------------------------------
-    let (sites, detected, outcomes) = marker_stage(&mut pts, markers, &cfg.markers, cfg.detect.as_ref(), cfg.detect_dedupe_mm);
+    let (sites, detected, outcomes) = marker_stage(&mut pts, markers, &cfg.markers, cfg.detect.as_ref().filter(|_| keep("solid: hole detection")), cfg.detect_dedupe_mm);
     rep.markers_detected = detected;
     rep.marker_cut_points = outcomes.iter().map(|o| o.cut_points).sum();
     rep.marker_fill_points = outcomes.iter().map(|o| o.fill_points).sum();
     rep.marker_outcomes = outcomes;
+    trace::step("solid: marker cut", || trace::measured(&pts));
     lap(&mut rep, "markers");
 
     // ---- 3. completion and holes ------------------------------------------------------------
@@ -1198,7 +1213,7 @@ pub fn build_solid(input: &[SolidPoint], markers: &[Marker], cfg: &SolidConfig) 
         let sm = crate::FeatureSmoother { iterations: cfg.smooth_surface, sigma_normal: cfg.smooth_surface_sigma, ..Default::default() };
         sm.smooth_positions(&mut pos, &tris);
     }
-    if cfg.project_detail > 0.0 && cfg.project_max_mm > 0.0 {
+    if cfg.project_detail > 0.0 && cfg.project_max_mm > 0.0 && keep("solid: projection") {
         rep.projected_vertices = project_to_data(&mut pos, &tris, &origin, &pts, &sites, &refined, cfg);
     }
     let mut outcomes = std::mem::take(&mut rep.marker_outcomes);

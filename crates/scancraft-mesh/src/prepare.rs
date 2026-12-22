@@ -29,7 +29,7 @@
 //! fine engraving.
 
 use crate::solid::markers::{Marker, MarkerConfig, MarkerOutcome};
-use crate::solid::{grid, prep, PointKind, WorkPoint};
+use crate::solid::{grid, prep, trace, PointKind, WorkPoint};
 use glam::Vec3;
 use scancraft_core::{ColorRgba, Point3D, PointCloud};
 
@@ -123,10 +123,14 @@ pub fn prepare_points(cloud: &PointCloud, markers: &[Marker], cfg: &PrepareConfi
         w.area = f32::from_bits(s.unwrap_or(u32::MAX));
     }
     if cfg.suppress_artefacts && pts.len() > 50 {
+        trace::step("prepare: input", || trace::measured(&pts));
         if cfg.laser_strays {
             rep.dropped_laser_strays = prep::drop_behind_strays(&mut pts, 2.0, 0.4, 1.6);
         }
-        rep.dropped_off_surface = prep::drop_off_surface(&mut pts, 1.0, cfg.off_surface_mm, 4.0);
+        if !trace::skipped("prepare: off surface") {
+            rep.dropped_off_surface = prep::drop_off_surface(&mut pts, 1.0, cfg.off_surface_mm, 4.0);
+        }
+        trace::step("prepare: off surface", || trace::measured(&pts));
         let map = {
             let pos: Vec<Vec3> = pts.iter().map(|p| p.p).collect();
             let g = grid::PointGrid::new(&pos, 1.0);
@@ -135,9 +139,10 @@ pub fn prepare_points(cloud: &PointCloud, markers: &[Marker], cfg: &PrepareConfi
         rep.wall_median_mm = map.global_median;
         rep.wall_measurements = map.measurements;
         // Without a measured wall (a single sheet, a solid block) there is no ghost test.
-        if map.measurements >= 20 {
+        if map.measurements >= 20 && !trace::skipped("prepare: ghost layers") {
             rep.dropped_ghosts = prep::drop_ghost_layers(&mut pts, &map, cfg.wall_search_mm);
         }
+        trace::step("prepare: ghost layers", || trace::measured(&pts));
     }
     if cfg.remove_markers && !markers.is_empty() {
         let sites: Vec<Marker> = markers.iter().cloned().map(|mut m| {
@@ -149,6 +154,7 @@ pub fn prepare_points(cloud: &PointCloud, markers: &[Marker], cfg: &PrepareConfi
         rep.marker_fill_points = outcomes.iter().map(|o| o.fill_points).sum();
         rep.marker_sites = sites;
         rep.marker_outcomes = outcomes;
+        trace::step("prepare: marker cut", || trace::measured(&pts));
     }
     // Fill points stand for as many observations as a typical kept point.
     let fill_confidence = {

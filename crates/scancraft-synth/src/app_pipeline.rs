@@ -469,7 +469,13 @@ pub fn merge(placed: &[Placed]) -> MergeResult {
 
 /// [`merge`] at the app's pitch and weights for the passes.
 pub fn merge_with(placed: &[Placed], settings: &AppSettings) -> MergeResult {
-    let config = MergeConfig { pitch_mm: settings.merge_pitch_mm, outliers: Some((12, defaults::MERGE_SIGMA)), ..MergeConfig::default() };
+    merge_sigma(placed, settings, defaults::MERGE_SIGMA)
+}
+
+/// [`merge_with`] with another limit for Merge's statistical outliers (standard deviations;
+/// infinite = none removed), to measure what that step costs.
+pub fn merge_sigma(placed: &[Placed], settings: &AppSettings, sigma: f32) -> MergeResult {
+    let config = MergeConfig { pitch_mm: settings.merge_pitch_mm, outliers: Some((12, sigma)), ..MergeConfig::default() };
     let inputs: Vec<MergeInput> = placed
         .iter()
         .zip(&settings.merge_weights)

@@ -39,18 +39,20 @@ pub struct RunOptions {
     pub fault_free: bool,
     /// Reconstruct's support radius in point spacings (the app's "detail"); `None` = the app's.
     pub detail: Option<f32>,
+    /// Not the app: Merge without its statistical outlier filter, to measure what that costs.
+    pub keep_merge_outliers: bool,
 }
 
 impl Default for RunOptions {
     fn default() -> Self {
-        RunOptions { align_check: true, solid: true, whole_scene: false, truth_isolation: false, drop_strays: false, fault_free: false, detail: None }
+        RunOptions { align_check: true, solid: true, whole_scene: false, truth_isolation: false, drop_strays: false, fault_free: false, detail: None, keep_merge_outliers: false }
     }
 }
 
 impl RunOptions {
     /// Options from command-line flags (`--no-align`, `--no-solid`, `--whole-scene`,
     /// `--truth-isolation`, `--drop-strays` (implies `--truth-isolation`), `--fault-free`,
-    /// `--clean-input` = the last three together, `--detail X`).
+    /// `--clean-input` = the last three together, `--detail X`, `--keep-merge-outliers`).
     pub fn from_args(args: &[String]) -> Self {
         let has = |f: &str| args.iter().any(|a| a == f);
         let clean = has("--clean-input");
@@ -70,13 +72,14 @@ impl RunOptions {
             drop_strays: clean || has("--drop-strays"),
             fault_free: clean || has("--fault-free"),
             detail,
+            keep_merge_outliers: has("--keep-merge-outliers"),
         }
     }
 
     /// The flags that give these options back through [`from_args`](Self::from_args).
     pub fn to_args(&self) -> Vec<String> {
         let mut v = Vec::new();
-        for (on, flag) in [(!self.align_check, "--no-align"), (!self.solid, "--no-solid"), (self.whole_scene, "--whole-scene"), (self.truth_isolation, "--truth-isolation"), (self.drop_strays, "--drop-strays"), (self.fault_free, "--fault-free")] {
+        for (on, flag) in [(!self.align_check, "--no-align"), (!self.solid, "--no-solid"), (self.whole_scene, "--whole-scene"), (self.truth_isolation, "--truth-isolation"), (self.drop_strays, "--drop-strays"), (self.fault_free, "--fault-free"), (self.keep_merge_outliers, "--keep-merge-outliers")] {
             if on {
                 v.push(flag.to_string());
             }
@@ -301,7 +304,7 @@ pub fn run_scene(truth: &Truth, passes: &[PassData], reference: &Mesh, import: S
 
     // Merge.
     let t = Instant::now();
-    let merged = app::merge_with(&placed, &settings);
+    let merged = if options.keep_merge_outliers { app::merge_sigma(&placed, &settings, f32::INFINITY) } else { app::merge_with(&placed, &settings) };
     res.merge = Stage { seconds: t.elapsed().as_secs_f64(), peak_mb: sampler.mark() };
     res.merged_points = merged.points.len();
     res.merge_outweighed = merged.outweighed;
@@ -342,7 +345,7 @@ pub fn run_scene(truth: &Truth, passes: &[PassData], reference: &Mesh, import: S
                 res.strays.solid_dropped = r.dropped_laser_strays;
                 res.solid_detail = serde_json::json!({
                     "markers_listed": r.markers_listed, "markers_detected": r.markers_detected.len(), "marker_sites": r.marker_sites.len(), "sites_faired": r.sites_faired,
-                    "holes_filled": r.holes_filled, "wall_median_mm": r.wall_median_mm,
+                    "holes_filled": r.holes_filled, "wall_median_mm": r.wall_median_mm, "wall_measurements": r.wall_measurements,
                     "dropped_outliers": r.dropped_outliers, "dropped_off_surface": r.dropped_off_surface, "dropped_covered_layers": r.dropped_covered_layers,
                     "dropped_ghosts": r.dropped_ghosts, "dropped_laser_strays": r.dropped_laser_strays, "dropped_rough_layers": r.dropped_rough_layers,
                     "scan_shifts": r.scan_shifts, "scan_corrections": r.scan_corrections.iter().map(|c| serde_json::json!({"scan": c.scan, "mean_shift_mm": c.mean_shift_mm, "bias_mm": c.bias_mm, "rotation_deg": glam::Quat::from_mat3(&c.rotation).angle_between(glam::Quat::IDENTITY).to_degrees(), "rms_before_mm": c.rms_before_mm, "rms_after_mm": c.rms_after_mm})).collect::<Vec<_>>(), "measured_fraction": r.origin_fractions()[0],
@@ -373,7 +376,10 @@ pub fn run_scene(truth: &Truth, passes: &[PassData], reference: &Mesh, import: S
     let samples = truth_samples(truth, reference, 0.5, &pass_points);
     let merged_points = oriented(&merged);
     res.noise = CloudNoise { passes: scanned.iter().map(|p| spread(truth, p)).collect(), merged: spread(truth, &merged_points), prepared: spread(truth, &oriented(&rec.prepared)) };
-    let outer = outer_samples(truth, &samples, &scanned.concat(), &merged_points, f64::from(rec.support_radius_mm));
+    // The data's own error is averaged over Reconstruct's plain radius, not over the one it uses
+    // (which grows with the noise): the number belongs to the data, not to the mesher.
+    let around = (options.detail.unwrap_or(app::defaults::MESH_SMOOTHNESS) * rec.point_spacing_mm).max(1.5 * settings.cell_mm);
+    let outer = outer_samples(truth, &samples, &scanned.concat(), &merged_points, f64::from(around));
     res.truth_topology = Some(topology(reference));
     let strays = res.strays.clone();
     res.evals.push(evaluate("reconstruct", &rec.mesh, &Context { truth, samples: &samples, strays: Some(&strays), solid: false, outer: Some(&outer) }));

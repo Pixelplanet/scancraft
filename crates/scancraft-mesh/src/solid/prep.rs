@@ -9,6 +9,54 @@ use super::{PointKind, WorkPoint};
 use glam::{IVec3, Vec3};
 use rayon::prelude::*;
 
+/// For measuring tools: which cleaning step of [`super::build_solid`],
+/// [`crate::prepare_points`] and Reconstruct's field drops which points, and what a mesh looks
+/// like without one of them. Off (no cost, no effect) unless [`trace::run`] is used; only what
+/// runs on the calling thread is seen.
+#[doc(hidden)]
+pub mod trace {
+    use glam::Vec3;
+    use std::cell::RefCell;
+
+    /// A step's name and the measured points (position, normal) left after it.
+    pub type Step = (String, Vec<(Vec3, Vec3)>);
+
+    #[derive(Default)]
+    struct Run {
+        skip: Vec<String>,
+        steps: Vec<Step>,
+    }
+
+    thread_local! {
+        static RUN: RefCell<Option<Run>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `f` without the steps named in `skip`; returns also what every step left.
+    pub fn run<R>(skip: &[&str], f: impl FnOnce() -> R) -> (R, Vec<Step>) {
+        RUN.with(|r| *r.borrow_mut() = Some(Run { skip: skip.iter().map(|s| s.to_string()).collect(), steps: Vec::new() }));
+        let out = f();
+        (out, RUN.with(|r| r.borrow_mut().take()).map(|r| r.steps).unwrap_or_default())
+    }
+
+    /// Whether the running tool switched `step` off.
+    pub(crate) fn skipped(step: &str) -> bool {
+        RUN.with(|r| r.borrow().as_ref().is_some_and(|r| r.skip.iter().any(|s| s == step)))
+    }
+
+    /// Records what `step` left.
+    pub(crate) fn step<I: Iterator<Item = (Vec3, Vec3)>>(step: &str, points: impl FnOnce() -> I) {
+        RUN.with(|r| {
+            if let Some(r) = r.borrow_mut().as_mut() {
+                r.steps.push((step.to_string(), points().collect()));
+            }
+        });
+    }
+
+    pub(crate) fn measured(pts: &[super::WorkPoint]) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+        pts.iter().filter(|p| p.kind == super::PointKind::Measured).map(|p| (p.p, p.n))
+    }
+}
+
 /// Drops points with fewer than `min_neighbours` other points within `radius`.
 pub fn drop_isolated(pts: &mut Vec<WorkPoint>, radius: f32, min_neighbours: usize) -> usize {
     let pos: Vec<Vec3> = pts.iter().map(|p| p.p).collect();
