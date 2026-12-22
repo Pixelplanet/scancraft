@@ -7240,6 +7240,7 @@ dependencies = [
  "rayon",
  "scancraft-align",
  "scancraft-core",
+ "scancraft-driver",
  "scancraft-fusion",
  "scancraft-io",
  "scancraft-mesh",

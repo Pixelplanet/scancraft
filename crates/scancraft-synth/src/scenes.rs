@@ -87,6 +87,14 @@ const BUILDERS: &[(&str, Builder)] = &[
     ("cut_join_table", cut_join_table),
     ("align_rim_trimmed", align_rim_trimmed),
     ("align_no_overlap", align_no_overlap),
+    ("own_laser_plate", |n| own_scan(plate_screws_bosses_ribs(n), OwnLight::Laser)),
+    ("own_laser_dome", |n| own_scan(own_dome(n), OwnLight::Laser)),
+    ("own_laser_box", |n| own_scan(box_edges(n), OwnLight::Laser)),
+    ("own_laser_shell", |n| own_scan(shell_two_pass(n), OwnLight::Laser)),
+    ("own_ff_plate", |n| own_scan(plate_screws_bosses_ribs(n), OwnLight::FullField)),
+    ("own_ff_dome", |n| own_scan(own_dome(n), OwnLight::FullField)),
+    ("own_ff_box", |n| own_scan(box_edges(n), OwnLight::FullField)),
+    ("own_ff_shell", |n| own_scan(shell_two_pass(n), OwnLight::FullField)),
 ];
 
 // ---------------------------------------------------------------------------------------------
@@ -1815,5 +1823,56 @@ fn align_no_overlap(name: &str) -> Scene {
         shape: Box::new(intersect(vec![Shape::Inset { shape: Box::new(outer), by: 1.25 }, Shape::Box { center: [-38.0, 0.0, 17.0], half: [23.0, 42.0, 18.0], round: 0.0 }])),
     }];
     s.stickers.retain(|st| st.on_table_of_pass.is_none());
+    s
+}
+
+// ---------------------------------------------------------------------------------------------
+// Parts as ScanCraft itself captures them (own_*)
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnLight {
+    /// Cross Lines, High Detail (0.3 mm).
+    Laser,
+    /// Full-field HD, Standard (0.5 mm).
+    FullField,
+}
+
+fn own_dome(name: &str) -> Scene {
+    dome_base(name, "Dome R 60 (base 90 mm, height 20 mm) with 9 raised stickers, one reaching the rim; one pass from above.", &["rounded", "markers"])
+}
+
+/// A scene of the catalogue scanned by ScanCraft instead of Revo Scan: the same part, views,
+/// stickers and checks, every pass fused from many frames that do not quite agree
+/// ([`CaptureSpec`]) and without any other fault (no table, strays, streaks, depth bias, offset or
+/// pose error), so whatever a mesher gets wrong comes from the scan noise and the settings.
+fn own_scan(mut s: Scene, light: OwnLight) -> Scene {
+    let (capture, words) = match light {
+        OwnLight::Laser => (CaptureSpec::laser_high_detail(), "Cross Lines at High Detail (0.3 mm)"),
+        OwnLight::FullField => (CaptureSpec::full_field_standard(), "Full-field HD at Standard (0.5 mm)"),
+    };
+    let parts = match s.name.rsplit('_').next() {
+        Some("plate") => "Plate with screw holes, bosses and ribs (plate_screws_bosses_ribs)",
+        Some("dome") => "Dome R 60 with 9 stickers (dome_r60_markers)",
+        Some("box") => "Block with sharp, rounded and chamfered edges (box_edges)",
+        _ => "Thin-walled shell (shell_two_pass)",
+    };
+    let passes = if s.passes.len() == 1 { "one pass".to_string() } else { format!("{} passes at their true poses", s.passes.len()) };
+    s.description = format!("{parts} as ScanCraft captures it: {passes}, {words}, fused from many frames with pose and depth errors of zero mean; no table, strays, depth bias or pass error.");
+    s.tags.retain(|t| !["table", "offset", "tilt", "laser_strays", "streaks"].contains(&t.as_str()));
+    s.tags.push("own_noise".into());
+    s.tags.push(if light == OwnLight::Laser { "own_laser" } else { "own_full_field" }.into());
+    s.stickers.retain(|m| m.on_table_of_pass.is_none());
+    s.passes = s.passes.into_iter().map(|p| p.captured(capture.clone())).collect();
+    // Without a table the check that it is gone always passes.
+    s.features.retain(|f| f.kind != "support");
+    for f in &mut s.features {
+        if let Some(params) = f.params.as_object_mut() {
+            // No strays and no depth bias here (`eval.rs` runs the stray check on this key).
+            if params.remove("stray_window").is_some() {
+                params.remove("inside_depth_bias_mm");
+                f.expect = "Wall 2.5 mm: both faces at their true place (inner within 0.05 mm), no surface inside the wall.".into();
+            }
+        }
+    }
     s
 }
