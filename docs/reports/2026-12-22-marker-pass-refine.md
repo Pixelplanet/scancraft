@@ -8,6 +8,7 @@ corrected poses, from which the cloud is built again. Poses come from the sticke
 axis, no constant speed, no motion model. The result is refused unless it predicts sightings it
 has not seen better than the pass's own map does. The app is not changed; section 8 lists what an
 app step needs. The check was made stricter after an independent review (section 12); the numbers here are those after it.
+**Update the same day (section 13):** three recorded passes could not be solved. The solver and the handling of stored frames without sightings were changed.
 
 ## 1. Result in short
 
@@ -60,12 +61,13 @@ Huber weights, outlier limit max(0.3 mm, 4 x median). Where it differs from the 
   round 15.
 - Stickers just joined are neither weighted down nor judged in those first rounds: their start
   is half the drift off.
+- What the outlier rule leaves with too little to hold it is left out as well (section 13).
 - A pass whose surface would move less than 0.02 mm in every frame is "nothing to improve". Without
   this rule a pass that was already refined could be offered again (weights alone win a little).
 
 **Corrections.** `C(t)` is a transform on the world side, interpolated between solved frames; the
 nearest one before the first and after the last; not blended across jumps above 1 deg / 3 mm. A frame with
-exactly 3 stickers gets its own correction only within 0.3 deg / 1 mm of its neighbours'. A stored
+exactly 3 stickers gets its own correction only within 0.3 deg / 1 mm of its neighbours'. Frames without a solution of their own get the middle value of the 21 nearest (section 13). A stored
 pose is multiplied by it, never replaced. Over USB Full-field HD `t` is the infrared time + 16 ms.
 
 ## 3. Weights: equal or along the viewing ray
@@ -237,7 +239,8 @@ points without a new neighbour are 36 points of a thin single-line cloud; 3.3 % 
    the sightings, not only for frames the map may grow from (section 5). Marker mode must record them too
    (`record_observations`; switching it on changes no pose, as the replay comparison in section 7 shows). The stored-frame list (`report_fusion_frames`,
    `take_frame_fusion`) must be read after every frame, because a rebuild empties it and the switch to Turntable shortens the stored frames.
-   This needs a change in `tracker.rs`, which was off limits here.
+   This needs a change in `tracker.rs`, which was off limits here. (Section 13: tried for the frames the map may not grow from. Their sightings are
+   often wrong and do not help as they are.)
 2. **An offer, not an automatic change**, with the numbers from the report, and one undo step for poses, cloud and stickers together.
 3. The same correction for the **colour picture poses** (`RgbKeyframe`, at the picture's own time) and the refined positions for the
    pass's stickers (`PassMarker`), including joined ones.
@@ -301,7 +304,7 @@ and the app builds.
 
 ## 10. Open
 
-- Simulator and two 7 s recordings only. Real sticker noise is correlated from frame to frame and partly a fixed bias of a sticker's
+- Simulator and two 7 s recordings only (ten longer recordings: section 13). Real sticker noise is correlated from frame to frame and partly a fixed bias of a sticker's
   centre; no refinement of this kind removes a bias. A recorded full turn with a known part is the next check.
 - The join has never run on a real double entry.
 - `usb_recordings_replay_to_the_live_poses` (ignored) fails on the base commit already; not touched.
@@ -366,3 +369,148 @@ nothing contradicts it. For the app step: show joined stickers to the user befor
 | the first of two sightings of a joined sticker stays | `of_two_sightings_of_a_joined_sticker_the_better_one_counts` |
 | a join may loosen the rest | `a_join_must_fit_both_entries_and_not_loosen_the_rest` |
 | no smallest change | `a_refined_pass_is_not_refined_again` |
+
+## 13. 2026-12-22, later: why three recorded passes were not solved, and the fix
+
+Branch `agent/refine-converge` (base `ef35582`). Of ten recorded passes the refinement had improved four, left two alone ("no clear improvement") and one with three stickers only, and refused
+the three that matter most with "The sticker positions could not be solved". The recordings stay private and are called A to J here. A, B and C are the three.
+A to G were scanned by hand, H to J on a turntable. F is Full-field HD, all others are Cross Lines. B shows one side of a thin bent part, C and D the other side.
+
+### In short
+
+- **Cause:** the outlier rule left a few stickers and frames with almost nothing to hold them, and the solver kept solving for them. They never came to rest, so nothing counted as solved.
+- **Fix:** such stickers and frames are taken out of the solution and follow the rest. All passes now settle in 11 to 19 rounds. The limit of 30 rounds is unchanged, and so is every limit of the hold-out check.
+- **A second fault came to light:** stored frames without sightings on record took over the small errors of their neighbours. That made the surface of B, C and J thicker than before. They now get the middle value of the 21 nearest corrections.
+- **Result:** A, B, C and J are now refined, and each agrees better with an independent scan or list of stickers than before. The gain of C is small.
+
+### Cause
+
+Traced round by round (cost, largest sticker move, largest frame turn, damping, kept sightings):
+
+| Pass | What never came to rest |
+| --- | --- |
+| A | one sticker with 2 kept sightings that contradict each other: it slid 0.0016-0.0018 mm in every round. The cost stood still, and no frame turned any more from round 13 on |
+| B | one sticker with 2 kept sightings: about 0.005 mm in every round from round 11 on |
+| C | frames whose kept stickers lie on a line (0 to 4 mm off it) spun about that line by up to 0.6 rad. Their steps were refused and the damping rose to 1-10 for everybody. One sticker with a single sighting also slid by up to 1.3 mm |
+
+The rules "at least 3 sightings" and "not on a line" existed, but were only asked before the solution, not after the outlier rule had
+taken sightings away. This is no slow but healthy approach, so more rounds would not have helped.
+
+### What was changed in the solver
+
+- After every outlier step, frames with fewer than 3 kept stickers or with stickers nearly on a line (under 5 mm), and stickers with fewer than 3 kept sightings, are left out.
+  From round 8 on they do not come back. Frames follow by their own fit, stickers sit at the middle of their sightings.
+- When a step fails after the first rounds, it is tried once with the full curvature of the weights before the damping rises for all.
+- **The hold-out check also judges the stickers that were left out**, where at least 3 of their sightings agree. Otherwise leaving out what fits badly would look like a gain.
+
+| Pass | rounds before | now | hidden stickers, 5 frames left out, median / 95 % mm | a quarter left out, median / 95 % mm | result |
+| --- | --- | --- | --- | --- | --- |
+| A | 30, not solved | 12 | 0.0611 -> 0.0446 / 0.2569 -> 0.2261 | 0.0611 -> 0.0487 / 0.2574 -> 0.2325 | **refined** |
+| B | 30, not solved | 11 | 0.0463 -> 0.0294 / 0.1530 -> 0.1151 | 0.0464 -> 0.0367 / 0.1542 -> 0.1260 | **refined** |
+| C | 30, not solved | 16 | 0.0396 -> 0.0292 / 0.2387 -> 0.2156 | 0.0405 -> 0.0363 / 0.1820 -> 0.1860 | **refined, only just** (the last value may be 0.1866 at most) |
+| D | 17 | 18 | 0.0655 -> 0.0371 / 0.1934 -> 0.1582 | 0.0665 -> 0.0468 / 0.1853 -> 0.1751 | refined, as before |
+| E | 21 | 19 | 0.0832 -> 0.0405 / 0.2322 -> 0.1669 | 0.0839 -> 0.0491 / 0.2292 -> 0.1846 | refined, as before |
+| F | 17 | 17 | 0.0578 -> 0.0309 / 0.1901 -> 0.1028 | 0.0576 -> 0.0347 / 0.1791 -> 0.1428 | refined, as before |
+| G | 21 | 18 | 0.0754 -> 0.0560 / 0.3239 -> 0.3628 | 0.0753 -> 0.0583 / 0.3140 -> 0.2777 | refused, as before (no clear improvement) |
+| H | 20 | 11 | 0.0937 -> 0.0566 / 0.2854 -> 0.1633 | 0.0971 -> 0.0716 / 0.3113 -> 0.2281 | refined, as before |
+| J | 26 | 16 | 0.1112 -> 0.0567 / 0.4248 -> 0.3085 | 0.1121 -> 0.0704 / 0.4541 -> 0.4562 | **refined** (was "no clear improvement") |
+
+Pass I has only 3 stickers and is still refused. D, E, F and H get the same stickers as before: 0.0008, 0.0011, below 0.0001 and 0.0002 mm RMS apart, 0.007 mm at most.
+
+### Frames without sightings on record
+
+The live scan stores some frames without keeping their sightings (section 8, item 1). They took the correction worked out between their two neighbours. A neighbour's
+correction holds the drift of the map, which all share, and takes back that neighbour's own small error, which the frame does not have. Such frames
+came out worse in most cases (86 % of them in C, 85 % in B and E, 83 % in J, 59 % in D). They are a third of the frames in C and J and 9 % in B, and these three got a thicker surface.
+
+They now get the middle value of the 21 nearest corrections in time: the drift stays, the single errors cancel.
+
+| Mean RMS of such a frame against the surface of the solved frames, mm | untouched | two neighbours (before) | middle of 21 (now) |
+| --- | --- | --- | --- |
+| B (101 frames) | 0.192 | 0.279 | 0.226 |
+| C (166) | 0.470 | 0.627 | 0.481 |
+| D (59) | 0.232 | 0.242 | 0.231 |
+| E (33) | 0.175 | 0.253 | 0.217 |
+| J (317) | 0.817 | 0.875 | 0.852 |
+| simulator against the truth, every fifth record removed, 15 passes, among them those the rule was chosen with | 0.383 | 0.284 | 0.274 |
+| the same, 14 passes with other noise | 0.300 | 0.202 | 0.196 |
+
+- **Leaving them untouched** would be a little better still in B, C, E and J, but with real drift it is much worse: up to 0.79 instead of 0.24 mm in the simulator.
+- **Worse with the new rule:** all five simulated circles by hand (for example 0.225 -> 0.288 and 0.258 -> 0.345 mm), where the drift changes quickly.
+- **Tried and dropped:** keeping the sightings of these frames too. Their stickers lie 3 mm (median) from where the stored pose puts them, so they
+  are frames the tracker rightly did not trust. In C the median distance to D got better (0.101 -> 0.096 mm), but the 90 % value worse (0.437 -> 0.544 mm).
+
+### Is the surface better?
+
+Thickness of the surface, median / 90 % in mm:
+
+| Pass | scan | with the old two-neighbour rule | now |
+| --- | --- | --- | --- |
+| A | 0.084 / 0.209 | (no such frames) | **0.054 / 0.122** |
+| B | 0.097 / 0.178 | 0.102 / 0.200 | **0.079 / 0.156** |
+| C | 0.214 / 0.358 | 0.246 / 0.428 | **0.203 / 0.341** |
+| J | 0.388 / 0.619 | 0.410 / 0.639 | **0.371 / 0.614** |
+| D | 0.162 / 0.253 | 0.121 / 0.203 | 0.119 / 0.200 |
+| E | 0.107 / 0.228 | 0.073 / 0.159 | 0.071 / 0.152 |
+| F | 0.465 / 0.646 | 0.460 / 0.645 | 0.460 / 0.645 |
+| H | 0.125 / 0.293 | 0.055 / 0.152 | 0.055 / 0.152 |
+
+A thinner cloud can still be a wrong one, so each newly refined pass was laid on a scan that knows nothing of it. Distances in mm, median / 90 % / RMS:
+
+| Compared | before | after |
+| --- | --- | --- |
+| A on Revo Scan's scan 1 (whole scene) | 0.062 / 0.193 / 0.146 | 0.051 / 0.154 / 0.125 |
+| A on scan 3 (whole scene) | 0.062 / 0.208 / 0.133 | 0.049 / 0.151 / 0.099 |
+| A on scan 2 (fused) | 0.063 / 0.180 / 0.139 | 0.060 / 0.170 / 0.133 |
+| A on scan 3 (fused, part only) | 0.044 / 0.148 / 0.107 | 0.025 / 0.121 / 0.094 |
+| C on D as scanned (same side of the part) | 0.101 / 0.437 / 0.281 | 0.097 / 0.427 / 0.273 |
+| D on C, both as scanned, then both refined | 0.091 / 0.303 / 0.198 | 0.066 / 0.237 / 0.168 |
+| J on H as scanned (same objects) | 0.354 / 0.954 / 0.561 | 0.287 / 0.883 / 0.511 |
+| J on H, both as scanned, then both refined | 0.354 / 0.954 / 0.561 | 0.231 / 0.864 / 0.487 |
+
+Stickers seen by two scans, after one best fit, RMS in mm:
+
+| Compared | before | after |
+| --- | --- | --- |
+| A and Revo's marker lists 1 / 2 / 3 (50-55 stickers) | 0.272 / 0.234 / 0.174 | 0.250 / 0.212 / 0.146 |
+| B and C (20) | 0.216 | 0.213 |
+| B and D (29) | 0.228 | 0.192 |
+| C and D (51) | 0.120 | 0.081 |
+| E and F (43) | 0.283 | 0.182 |
+| J and H (11) | 0.514 | 0.215 |
+
+What did not get better, or cannot be said:
+
+- **B has no scan of the same side to compare with.** D reaches only 4 to 9 % of it. The evidence for B is the stickers it shares with D and the thinner surface.
+- Averaged over small patches, so that only the place of the surface counts and not its scatter, A is no better on the two fused references
+  (RMS 0.072 -> 0.074 and 0.139 -> 0.143 mm) and slightly better on scans 1 and 3 (0.064 -> 0.061, 0.064 -> 0.063). The gain of A is mainly less scatter. C on D gets better there too (0.059 -> 0.057).
+- A against marker list 1: the 90 % value rises from 0.430 to 0.435 mm.
+- Single stickers seen rarely can move far: 3.4 mm at most in J.
+- C and J keep a thick surface. It comes from the frames without sightings. Without them it would be 0.121 mm in C and 0.152 mm in J, but parts of the surface would be lost.
+
+### Simulator and other checks
+
+| Mean over the passes | scan | old code | now |
+| --- | --- | --- | --- |
+| 25 scenes x 3 seeds: pose RMS mm | 0.2661 | 0.1114 | 0.1106 |
+| worst frame mm | 0.998 | 0.501 | 0.481 |
+| surface, 95 % mm / coverage | 0.1996 / 0.98335 | 0.0966 / 0.98765 | 0.0967 / 0.98766 |
+| 25 scenes x 2 seeds not used before: pose RMS mm | 0.2684 | 0.1109 | 0.1102 |
+| worst frame mm (these poses only, no surface) | 1.050 | 0.502 | 0.492 |
+
+- All 125 passes are refined with both, and none has a larger pose RMS than its scan. Against the old code the largest loss of a single pass is 0.013 mm RMS (`tripod-0-d0.26`), the largest gain 0.019 mm.
+- The worst frame is worse than in the scan in 5 passes, all `orbit-0.02-cross`, by up to 0.41 mm; with the old code in 6.
+- With only the solver changed, and not the rule for frames without sightings, the 75 passes agree with the old code within 0.0011 mm RMS.
+- **Made-up passes of section 12** (7 rows of 40): the same numbers taken and the same numbers worse. With 8 % wrong sightings and two smeared stickers added (6 rows
+  of 40): not solved 8 -> 0, taken 28 -> 27, of them worse 6 -> 5. One of them needed 29 rounds, close to the limit of 30.
+- **`usb-pop4-v1`:** as in section 7. Cross-marker is left as it was, single-marker is refined with the same check numbers.
+- 3000 frames x 20 stickers: 1.6 s in the old and in the new code, measured in turns on a busy PC. When the PC was fully loaded the test exceeded its limit of 2 s.
+- New tests: a sticker with two contradicting sightings and frames with stickers on a line do not hold up the rest (both fail on the old code: "could not be solved"),
+  the hold-out check judges left-out stickers, and a frame without a solution does not take on its neighbours' errors (each fails when its rule is taken out).
+  `scancraft-markers` and `scancraft-pipeline` pass.
+
+### For the app step
+
+`PoseCorrections::apply` now also takes the frame numbers of the stored frames. `AppliedReport::borrowed` says how many had no solution of
+their own. Up to a third was measured; a pass with a larger share is untested. The remaining gain for C and J is in the live tracker: more
+frames placed by stickers it can trust.
