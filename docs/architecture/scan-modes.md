@@ -267,6 +267,21 @@ decides (Auto). Source: [turntable-markers](../reports/2026-12-12-turntable-mark
   marker, laser and DotsPose (Cross Lines + Color) passes never see it. State: simulator and
   replay tests only ([colour-geometry-s1](../reports/2026-12-21-colour-geometry-s1.md)); the
   live validation on the owner's recordings is open.
+- **Colour-geometry switch, stage S2 (joint fit, off by default)**: the same option gains the
+  `joint` and `veto` tokens. With `joint`, on plain Color turntable passes without a capture
+  volume, the frame's colour matches (with or without a colour pose, from 8 matches) join the
+  tracker's point-to-plane ICP as reprojection rows (`scancraft_slam::align_joint`,
+  `JointColourConfig`): a weak colour proposal runs both the proposal and the velocity start and
+  the better joint cost wins, and when the joint fits fail a legacy fit started at a weak
+  proposal is cross-checked against the velocity start — a frame neither explains is dropped,
+  never fused at a guess. `veto` additionally refuses legacy fits the colour observations
+  disagree with (never armed before 30 accepted frames; off by default). Reachable through
+  `--replay-pass ... --colour-geometry anchor,edge,joint[,veto][,all-scope]`, tuned with
+  `--cg-tracker kappa=…,keep_share=…`; `colour_diag.csv` gains six joint columns at its end.
+  `recommended()` and capture version 1 deliberately stay anchor+edge, so version-1 records
+  replay bit-identically. Feature, marker, laser, DotsPose and capture-volume (cropped) passes
+  never see it. State: simulator and replay tests only
+  ([colour-geometry-s2](../reports/2026-12-22-colour-geometry-s2.md)); live validation open.
 - **State:** simulator and replays of the six-pass scan of 2026-12-12 (hand-held and turntable);
   the turntable-markers report used no scanner. A live check with markers on both turntable and
   table is open (report §6).

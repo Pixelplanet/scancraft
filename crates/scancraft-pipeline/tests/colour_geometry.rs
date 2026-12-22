@@ -954,15 +954,19 @@ fn cg_feature_twins_are_bit_identical() {
     ];
     for spec in &specs {
         let a = run_scene(spec, &off());
-        let b = run_scene(spec, &recommended());
-        assert_eq!(a.recs.len(), b.recs.len());
-        for (fa, fb) in a.recs.iter().zip(&b.recs) {
-            assert_eq!(fa.est.translation.to_array(), fb.est.translation.to_array(), "{} frame {} translation", spec.name, fa.index);
-            assert_eq!(fa.est.rotation.to_array(), fb.est.rotation.to_array(), "{} frame {} rotation", spec.name, fa.index);
-            assert_eq!(fa.skipped, fb.skipped, "{} frame {} skipped", spec.name, fa.index);
-            assert_eq!(fa.lost, fb.lost, "{} frame {} lost", spec.name, fa.index);
+        // Neither the stage-1 set nor the full stage-2 set (joint + veto + all-scope, the
+        // widest reach the switches have) may change a single pose of a Feature pass.
+        for (label, opts) in [("recommended", recommended()), ("stage-2", only("anchor,edge,joint,veto,all-scope"))] {
+            let b = run_scene(spec, &opts);
+            assert_eq!(a.recs.len(), b.recs.len());
+            for (fa, fb) in a.recs.iter().zip(&b.recs) {
+                assert_eq!(fa.est.translation.to_array(), fb.est.translation.to_array(), "{} frame {} translation", spec.name, fa.index);
+                assert_eq!(fa.est.rotation.to_array(), fb.est.rotation.to_array(), "{} frame {} rotation", spec.name, fa.index);
+                assert_eq!(fa.skipped, fb.skipped, "{} frame {} skipped", spec.name, fa.index);
+                assert_eq!(fa.lost, fb.lost, "{} frame {} lost", spec.name, fa.index);
+            }
+            println!("{}: {} frames bit-identical off vs {label}", spec.name, a.recs.len());
         }
-        println!("{}: {} frames bit-identical off vs recommended", spec.name, a.recs.len());
     }
 }
 
@@ -1055,16 +1059,24 @@ fn print_object_errors(label: &str, run: &SceneRun) {
 
 /// SC2W weak stretches (brief item 4): the scene must contain runs of 10-15 consecutive frames
 /// whose colour matches stay in the brief's 8-24 band (at SC2's 0.25 deg a frame the 3 deg
-/// profile window is 12 frames, recurring every 30 deg = 120 frames).
+/// profile window is 12 frames, recurring every 30 deg = 120 frames). Asserted at the stage-1
+/// and stage-2 option sets, where the brief's defect and fix are measured: the washout only
+/// shows as a match drop when the keyframe map holds full-contrast keyframes. At baseline the
+/// tracker keeps one keyframe per frame, so inside a window it matches against keyframes that
+/// are themselves washed out (same dots, same appearance) and the matches stay above the band —
+/// measured baseline runs [(42, 12), (408, 1)], one stretch; at stage 1 [(39, 12), (402, 14)],
+/// at stage 2 [(40, 11), (402, 14)] (plus map-sparsity runs early in the pass, e.g. (13, 23)).
 #[test]
 #[ignore]
 fn cg_sc2w_weak_stretches_in_the_match_band() {
-    let run = run_scene(&sc2w(480), &off());
-    let runs = match_runs(&run.recs, 8, 24);
-    println!("SC2W baseline match runs (8-24): {runs:?}");
-    print_object_errors("SC2W baseline", &run);
-    let in_band = runs.iter().filter(|(_, len)| (10..=15).contains(len)).count();
-    assert!(in_band >= 2, "SC2W must show stretches of 10-15 frames with 8-24 matches, got {runs:?}");
+    for (label, opts) in [("s1", anchor_edge()), ("s2", only("anchor,edge,joint"))] {
+        let run = run_scene(&sc2w(480), &opts);
+        let runs = match_runs(&run.recs, 8, 24);
+        println!("SC2W {label} match runs (8-24): {runs:?}");
+        print_object_errors(&format!("SC2W {label}"), &run);
+        let in_band = runs.iter().filter(|(_, len)| (10..=15).contains(len)).count();
+        assert!(in_band >= 2, "SC2W at {label} must show stretches of 10-15 frames with 8-24 matches, got {runs:?}");
+    }
 }
 
 /// SC2W at stage 1 vs stage 2 (brief item 4): the owner's object-error metric and the
@@ -1190,4 +1202,224 @@ fn cg_scs_s2_bit_identical() {
     print_run("SCS baseline", &base);
     print_run("SCS S2 (anchor,edge,joint)", &s2);
     assert_bit_identical("SCS", &base, &s2);
+}
+
+/// Stage S4 on SC2 (plan bounds: turn ratio [0.97, 1.03], colour share >= 0.95, max_rot_err
+/// <= 1.0 deg, max_trans_err <= 3 mm, fused_wrong = 0, lost <= baseline + 2; median
+/// slam.register <= stage 1 + 1.5 ms in the same run). Measured at 480 frames, same run:
+/// ratio 0.361 -> 0.520 (S1) -> **0.974 (S2) — the ratio bound is met** for the first time;
+/// max err 75.90 -> 56.76 -> **3.54 deg** and 203.95 -> 157.59 -> **10.10 mm**; object error
+/// median 19.89 -> 11.32 -> **1.16 mm**, max step 0.22 -> 1.09 -> **0.32 mm**; fused_wrong
+/// 25 -> 40 -> 27; lost 0 throughout. The joint fit takes 473 of 480 frames
+/// (joint=294, joint-velocity=179). The error bounds themselves are NOT met — asserted as
+/// known-failing in `cg_sc2_s2_plan_error_bounds`; this test asserts the met bound and the
+/// improvements, and prints the plan criteria with their measured values.
+#[test]
+#[ignore]
+fn cg_sc2_s2_joint() {
+    let base = run_scene(&sc2(480), &off());
+    let s1 = run_scene(&sc2(480), &anchor_edge());
+    let s2 = run_scene(&sc2(480), &only("anchor,edge,joint"));
+    print_run("SC2 baseline", &base);
+    print_run("SC2 S1 (anchor,edge)", &s1);
+    print_run("SC2 S2 (anchor,edge,joint)", &s2);
+    print_object_errors("SC2 baseline", &base);
+    print_object_errors("SC2 S1", &s1);
+    print_object_errors("SC2 S2", &s2);
+    let (b, s1m, s2m) = (&base.metrics, &s1.metrics, &s2.metrics);
+    // The plan's ratio bound, met at stage 2 (stage 1 could not meet it: 0.520).
+    assert!(
+        (0.97..=1.03).contains(&s2m.turn_ratio),
+        "SC2 stage 2 turn ratio {:.3} outside the plan's [0.97, 1.03]",
+        s2m.turn_ratio
+    );
+    // Every error measure improves against both baseline and stage 1.
+    assert!(s2m.max_rot_err_deg < s1m.max_rot_err_deg && s2m.max_rot_err_deg < b.max_rot_err_deg, "max rot err {:.2} not below S1 {:.2} / base {:.2}", s2m.max_rot_err_deg, s1m.max_rot_err_deg, b.max_rot_err_deg);
+    assert!(s2m.max_trans_err_mm < s1m.max_trans_err_mm && s2m.max_trans_err_mm < b.max_trans_err_mm, "max trans err {:.2} not below S1 {:.2} / base {:.2}", s2m.max_trans_err_mm, s1m.max_trans_err_mm, b.max_trans_err_mm);
+    let (oe_b, oe_1, oe_2) = (object_errors(&base.recs, &VASE_POINTS), object_errors(&s1.recs, &VASE_POINTS), object_errors(&s2.recs, &VASE_POINTS));
+    assert!(oe_2.median_mm < oe_1.median_mm && oe_2.median_mm < oe_b.median_mm, "object err median {:.2} not below S1 {:.2} / base {:.2}", oe_2.median_mm, oe_1.median_mm, oe_b.median_mm);
+    assert!(oe_2.max_step_mm <= 1.5, "object err max step {:.2} mm above 1.5 mm", oe_2.max_step_mm);
+    assert!(s2m.lost <= b.lost + 2, "lost {} > baseline {} + 2", s2m.lost, b.lost);
+    // The joint fit must actually take the frames (not silently fall back to the legacy chain).
+    let joint_frames = s2m.fit_start.get("joint").copied().unwrap_or(0) + s2m.fit_start.get("joint-velocity").copied().unwrap_or(0);
+    assert!(joint_frames >= 400, "only {joint_frames} frames accepted as joint/joint-velocity");
+    println!(
+        "plan criteria: ratio [{:.3}] in [0.97,1.03] {}; share {:.3} vs >= 0.95; max err {:.2} deg / {:.2} mm vs <= 1.0 / <= 3; fused_wrong {} vs 0; lost {} vs <= {}; register ms {:.2} vs S1 {:.2} (bound +1.5)",
+        s2m.turn_ratio,
+        (0.97..=1.03).contains(&s2m.turn_ratio),
+        s2m.colour_share,
+        s2m.max_rot_err_deg,
+        s2m.max_trans_err_mm,
+        s2m.fused_wrong,
+        s2m.lost,
+        b.lost + 2,
+        s2m.median_register_ms,
+        s1m.median_register_ms
+    );
+}
+
+/// The plan's SC2 error bounds at stage 2, asserted as known-failing per the brief's rule:
+/// max_rot_err <= 1.0 deg, max_trans_err <= 3 mm, fused_wrong = 0 are NOT met (measured
+/// 3.54 deg / 10.10 mm / 27 at 480 frames) — improved by an order of magnitude against
+/// baseline (75.90 deg / 203.95 mm / 25) and stage 1 (56.76 deg / 157.59 mm / 40), but the
+/// residual turn under-read inside the weak-texture windows still crosses the thresholds.
+/// See the stage-2 report, section 9.
+#[test]
+#[ignore = "known failing: SC2 at stage 2 keeps max err 3.54 deg / 10.10 mm and fused_wrong 27 against the plan's <= 1.0 deg / <= 3 mm / 0 (baseline 75.90 deg / 203.95 mm / 25, stage 1 56.76 deg / 157.59 mm / 40) - improved but not met; see the stage-2 report"]
+fn cg_sc2_s2_plan_error_bounds() {
+    let s2 = run_scene(&sc2(480), &only("anchor,edge,joint"));
+    print_run("SC2 S2 (anchor,edge,joint)", &s2);
+    assert!(
+        s2.metrics.max_rot_err_deg <= 1.0 && s2.metrics.max_trans_err_mm <= 3.0 && s2.metrics.fused_wrong == 0,
+        "plan error bounds not met: max err {:.2} deg / {:.2} mm, fused_wrong {}",
+        s2.metrics.max_rot_err_deg,
+        s2.metrics.max_trans_err_mm,
+        s2.metrics.fused_wrong
+    );
+}
+
+/// Stage S4 on SC3 (fast scene; plan bound: turn ratio [0.98, 1.02]). Measured at 520 frames,
+/// same run: ratio 0.554 -> 0.563 (S1) -> **0.976 (S2)** — inside 0.004 of the plan's lower
+/// bound but not inside it (known-failing, `cg_sc3_s2_plan_ratio_bound`); max err 108.22 ->
+/// 101.39 -> **29.43 deg**, object error median 20.91 -> 22.09 -> **2.91 mm**, lost 160 -> 160
+/// -> **153**. Mixed, reported honestly: fused_wrong 86 -> 85 -> 114 (worse than baseline) and
+/// the max single step 0.69 -> 0.84 -> 2.00 mm — the fast scene's weak frames still jump
+/// occasionally; see the stage-2 report, section 9.
+#[test]
+#[ignore]
+fn cg_sc3_s2_joint() {
+    let base = run_scene(&sc3(520), &off());
+    let s1 = run_scene(&sc3(520), &anchor_edge());
+    let s2 = run_scene(&sc3(520), &only("anchor,edge,joint"));
+    print_run("SC3 baseline", &base);
+    print_run("SC3 S1 (anchor,edge)", &s1);
+    print_run("SC3 S2 (anchor,edge,joint)", &s2);
+    print_object_errors("SC3 baseline", &base);
+    print_object_errors("SC3 S1", &s1);
+    print_object_errors("SC3 S2", &s2);
+    let (b, s1m, s2m) = (&base.metrics, &s1.metrics, &s2.metrics);
+    assert!(s2m.turn_ratio > s1m.turn_ratio && s2m.turn_ratio > b.turn_ratio, "ratio {:.3} not above S1 {:.3} / base {:.3}", s2m.turn_ratio, s1m.turn_ratio, b.turn_ratio);
+    assert!(s2m.max_rot_err_deg < s1m.max_rot_err_deg && s2m.max_rot_err_deg < b.max_rot_err_deg, "max rot err {:.2} not below S1 {:.2} / base {:.2}", s2m.max_rot_err_deg, s1m.max_rot_err_deg, b.max_rot_err_deg);
+    let (oe_b, oe_2) = (object_errors(&base.recs, &VASE_POINTS), object_errors(&s2.recs, &VASE_POINTS));
+    assert!(oe_2.median_mm < oe_b.median_mm, "object err median {:.2} not below base {:.2}", oe_2.median_mm, oe_b.median_mm);
+    assert!(s2m.lost <= b.lost, "lost {} > baseline {}", s2m.lost, b.lost);
+    println!("plan criterion: ratio {:.3} in [0.98, 1.02] {} (known-failing, see cg_sc3_s2_plan_ratio_bound); fused_wrong {} (base {}, S1 {}); max step {:.2} mm", s2m.turn_ratio, (0.98..=1.02).contains(&s2m.turn_ratio), s2m.fused_wrong, b.fused_wrong, s1m.fused_wrong, object_errors(&s2.recs, &VASE_POINTS).max_step_mm);
+}
+
+/// The plan's SC3 ratio bound at stage 2, asserted as known-failing per the brief's rule:
+/// [0.98, 1.02] is NOT met (measured 0.976 at 520 frames; baseline 0.554, stage 1 0.563) — the
+/// fast scene's remaining under-read sits in its weak frames. See the stage-2 report, section 9.
+#[test]
+#[ignore = "known failing: SC3 at stage 2 reaches turn ratio 0.976 against the plan's [0.98, 1.02] (baseline 0.554, stage 1 0.563) - improved but not met; see the stage-2 report"]
+fn cg_sc3_s2_plan_ratio_bound() {
+    let s2 = run_scene(&sc3(520), &only("anchor,edge,joint"));
+    print_run("SC3 S2 (anchor,edge,joint)", &s2);
+    assert!((0.98..=1.02).contains(&s2.metrics.turn_ratio), "plan ratio bound not met: {:.3}", s2.metrics.turn_ratio);
+}
+
+/// Stage S4 on SHT (plan bounds: max_rot_err <= 1.0 deg, fused_wrong = 0, lost <= 3). Measured
+/// at 480 frames, same run: ratio 0.384 -> 0.666 (S1) -> **0.966 (S2)**; max err 63.19 ->
+/// 38.04 -> **4.16 deg** / 176.92 -> 110.26 -> **11.98 mm**; object error median 19.48 ->
+/// 9.98 -> **1.44 mm**, max step 0.20 -> 0.99 -> **0.30 mm**; fused_wrong 22 -> 41 -> 21;
+/// lost 0 throughout (**lost <= 3 met**). The 1.0 deg / fused_wrong = 0 bounds are NOT met —
+/// known-failing in `cg_sht_s2_plan_error_bounds`; this test asserts the met bound and the
+/// improvements.
+#[test]
+#[ignore]
+fn cg_sht_s2_joint() {
+    let base = run_scene(&sht(480), &off());
+    let s1 = run_scene(&sht(480), &anchor_edge());
+    let s2 = run_scene(&sht(480), &only("anchor,edge,joint"));
+    print_run("SHT baseline", &base);
+    print_run("SHT S1 (anchor,edge)", &s1);
+    print_run("SHT S2 (anchor,edge,joint)", &s2);
+    print_object_errors("SHT baseline", &base);
+    print_object_errors("SHT S1", &s1);
+    print_object_errors("SHT S2", &s2);
+    let (b, s1m, s2m) = (&base.metrics, &s1.metrics, &s2.metrics);
+    assert!(s2m.turn_ratio > s1m.turn_ratio && s2m.turn_ratio > b.turn_ratio, "ratio {:.3} not above S1 {:.3} / base {:.3}", s2m.turn_ratio, s1m.turn_ratio, b.turn_ratio);
+    assert!(s2m.max_rot_err_deg < s1m.max_rot_err_deg && s2m.max_rot_err_deg < b.max_rot_err_deg, "max rot err {:.2} not below S1 {:.2} / base {:.2}", s2m.max_rot_err_deg, s1m.max_rot_err_deg, b.max_rot_err_deg);
+    let (oe_b, oe_1, oe_2) = (object_errors(&base.recs, &VASE_POINTS), object_errors(&s1.recs, &VASE_POINTS), object_errors(&s2.recs, &VASE_POINTS));
+    assert!(oe_2.median_mm < oe_1.median_mm && oe_2.median_mm < oe_b.median_mm, "object err median {:.2} not below S1 {:.2} / base {:.2}", oe_2.median_mm, oe_1.median_mm, oe_b.median_mm);
+    assert!(s2m.lost <= 3, "lost {} above the plan's 3", s2m.lost);
+    assert!(s2m.fused_wrong <= b.fused_wrong && s2m.fused_wrong < s1m.fused_wrong, "fused_wrong {} not <= base {} and < S1 {}", s2m.fused_wrong, b.fused_wrong, s1m.fused_wrong);
+    println!("plan criteria: max err {:.2} deg vs <= 1.0 (known-failing); fused_wrong {} vs 0 (known-failing); lost {} vs <= 3 met", s2m.max_rot_err_deg, s2m.fused_wrong, s2m.lost);
+}
+
+/// The plan's SHT error bounds at stage 2, asserted as known-failing per the brief's rule:
+/// max_rot_err <= 1.0 deg and fused_wrong = 0 are NOT met (measured 4.16 deg / 21 at 480
+/// frames; baseline 63.19 deg / 22, stage 1 38.04 deg / 41) — improved strongly but not met.
+/// See the stage-2 report, section 9.
+#[test]
+#[ignore = "known failing: SHT at stage 2 keeps max err 4.16 deg and fused_wrong 21 against the plan's <= 1.0 deg / 0 (baseline 63.19 deg / 22, stage 1 38.04 deg / 41) - improved but not met; see the stage-2 report"]
+fn cg_sht_s2_plan_error_bounds() {
+    let s2 = run_scene(&sht(480), &only("anchor,edge,joint"));
+    print_run("SHT S2 (anchor,edge,joint)", &s2);
+    assert!(s2.metrics.max_rot_err_deg <= 1.0 && s2.metrics.fused_wrong == 0, "plan error bounds not met: max err {:.2} deg, fused_wrong {}", s2.metrics.max_rot_err_deg, s2.metrics.fused_wrong);
+}
+
+/// Stage S4 on the SC60 box pass and its no-clutter twin (the plan's "S2 bounds still hold";
+/// S2 — the static guard — is not built, so the stage-1 bounds apply: lost <= baseline and the
+/// turn ratio within 0.01 of baseline). Measured at 600 frames, same run, both scenes: ratio
+/// 0.000 -> -0.000 -> -0.000, lost 0 -> 0 -> 0, fused_wrong 0 -> 0 -> 0 — **all hold**. The
+/// pass stays frozen at this framing (stage-1 report section 6: the simulator's box framing
+/// gives colour no turn to see, prop 0.000); the joint fit takes every frame (joint=599) and
+/// converges to the same pose the legacy chain found (max err and inliers identical to S1),
+/// so stage 2 neither fixes nor breaks this scene. Its cost is real though: median register
+/// 143.21 -> 160.04 -> 227.35 ms (SC60) — see the stage-2 report, section 7.
+#[test]
+#[ignore]
+fn cg_sc60_s2_joint() {
+    for (name, spec) in [("SC60", sc60(600)), ("SC60n", sc60n(600))] {
+        let base = run_scene(&spec, &off());
+        let s1 = run_scene(&spec, &anchor_edge());
+        let s2 = run_scene(&spec, &only("anchor,edge,joint"));
+        print_run(&format!("{name} baseline"), &base);
+        print_run(&format!("{name} S1 (anchor,edge)"), &s1);
+        print_run(&format!("{name} S2 (anchor,edge,joint)"), &s2);
+        let (b, s1m, s2m) = (&base.metrics, &s1.metrics, &s2.metrics);
+        assert!(s2m.lost <= b.lost, "{name}: lost {} > baseline {}", s2m.lost, b.lost);
+        assert!((s2m.turn_ratio - b.turn_ratio).abs() <= 0.01, "{name}: ratio {:.3} not within 0.01 of baseline {:.3}", s2m.turn_ratio, b.turn_ratio);
+        assert_eq!(s2m.fused_wrong, b.fused_wrong, "{name}: fused_wrong {} != baseline {}", s2m.fused_wrong, b.fused_wrong);
+        assert!(s2m.lost <= s1m.lost, "{name}: lost {} > S1 {}", s2m.lost, s1m.lost);
+    }
+}
+
+/// Stage S4 on SHH (handheld; plan bound: with scope All, max_rot_err not worse than the
+/// scope-Turntable run by more than 0.1 deg — report the gain). A handheld pass has no
+/// turntable state, so at scope Turntable every switch is off (`colour_geometry_for` returns
+/// off for a non-turntable mode): the S1 run is bit-identical to the baseline (measured: same
+/// ratio 0.808, max err 29.27 deg / 82.33 mm, fused_wrong 72, fit hint=299). At scope All the
+/// joint fit arms and, measured at 300 frames: ratio 0.808 -> **0.954**, max err 29.27 ->
+/// **7.60 deg** / 82.33 -> **21.49 mm** (gain 21.67 deg — bound met), fused_wrong 72 -> **4**,
+/// object error median 9.56 -> **1.02 mm**, lost 0 -> 1. Reported honestly: the joint fit takes
+/// only 112 of 300 frames there (joint=95, joint-velocity=17); on 185 frames the joint fits
+/// fail and the legacy hint start is accepted with `colour_disagreed` set (veto off — with the
+/// veto on those frames would be dropped instead), and the max single step is 3.09 mm at the
+/// last frame. See the stage-2 report, sections 6 and 9.
+#[test]
+#[ignore]
+fn cg_shh_s2_joint_all_scope() {
+    let base = run_scene(&shh(300), &off());
+    let s1 = run_scene(&shh(300), &anchor_edge());
+    let s2 = run_scene(&shh(300), &only("anchor,edge,joint,all-scope"));
+    print_run("SHH baseline", &base);
+    print_run("SHH S1 (anchor,edge, scope Turntable = off on handheld)", &s1);
+    print_run("SHH S2 (anchor,edge,joint,all-scope)", &s2);
+    print_object_errors("SHH baseline", &base);
+    print_object_errors("SHH S2 all-scope", &s2);
+    // Scope Turntable must not touch a handheld pass at all.
+    assert_bit_identical("SHH scope Turntable", &base, &s1);
+    let (b, s2m) = (&base.metrics, &s2.metrics);
+    assert!(
+        s2m.max_rot_err_deg <= b.max_rot_err_deg + 0.1,
+        "scope All max rot err {:.2} worse than scope Turntable {:.2} by more than 0.1 deg",
+        s2m.max_rot_err_deg,
+        b.max_rot_err_deg
+    );
+    assert!(s2m.turn_ratio > b.turn_ratio, "ratio {:.3} not above baseline {:.3}", s2m.turn_ratio, b.turn_ratio);
+    assert!(s2m.fused_wrong < b.fused_wrong, "fused_wrong {} not below baseline {}", s2m.fused_wrong, b.fused_wrong);
+    let (oe_b, oe_2) = (object_errors(&base.recs, &VASE_POINTS), object_errors(&s2.recs, &VASE_POINTS));
+    assert!(oe_2.median_mm < oe_b.median_mm, "object err median {:.2} not below base {:.2}", oe_2.median_mm, oe_b.median_mm);
+    println!("plan criterion: max err {:.2} deg vs scope-Turntable {:.2} (gain {:.2} deg, bound: not worse by > 0.1) — met; disagreed {} frames, weak-hint drops {}", s2m.max_rot_err_deg, b.max_rot_err_deg, b.max_rot_err_deg - s2m.max_rot_err_deg, s2m.colour_disagreed, s2.weak_hint_drops);
 }
