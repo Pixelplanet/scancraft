@@ -7,12 +7,13 @@
 //!
 //! `--scenes`: only scenes whose name contains one of the parts. `--weights`: the noise shapes to
 //! try (`equal`, or a stereo baseline in mm). `--shard`: every n-th scene, so that several
-//! processes can share the work. The whole table takes about half an hour of one process.
+//! processes can share the work. A pass refused because nothing would improve is measured as well,
+//! as it would have become ("refused"), so that the check can be judged. The whole table takes about half an hour of one process.
 
 #[path = "../tests/support/marker_pass_sim.rs"]
 mod sim;
 
-use scancraft_markers::global::pass_refine::{refine_pass, PassRefineConfig, PassRefineOutcome, PassRefineReport, PoseCorrections};
+use scancraft_markers::global::pass_refine::{refine_pass, PassRefineConfig, PassRefineOutcome, PassRefineReport, PoseCorrections, UnchangedReason};
 use sim::*;
 use std::fmt::Write as _;
 use std::time::Instant;
@@ -98,7 +99,9 @@ fn main() {
                     "{took:.3} s, {} rounds, outliers {}/{}, joined {}, left-out {:.4} -> {:.4} p95 {:.4} -> {:.4}, sticker shift max {:.2}",
                     r.iterations, r.outliers, r.sightings, r.joined, h.median_before, h.median_after, h.p95_before, h.p95_after, r.max_sticker_shift_mm
                 );
-                let (verdict, after) = match &outcome {
+                let refused = matches!(&outcome, PassRefineOutcome::Unchanged { reason: UnchangedReason::NothingToImprove, .. });
+                let tried = if refused { refine_pass(&pass.map, &pass.observations, &PassRefineConfig { min_holdout_gain: f64::NEG_INFINITY, ..cfg }) } else { outcome };
+                let (verdict, after) = match &tried {
                     PassRefineOutcome::Unchanged { reason, .. } => (reason.to_string(), None),
                     PassRefineOutcome::Refined(refined) => {
                         let c = PoseCorrections::new(refined, |i| pass.times.get(&i).map(|t| *t as f64));
@@ -106,12 +109,12 @@ fn main() {
                         let _ = write!(note, ", frames: jumps {} ends {} gaps {} moved {:.2} (max {:.2}), 3-sticker refused {}", applied.jumps, applied.ends, applied.long_gaps, applied.median_shift_mm, applied.max_shift_mm, c.disagreeing);
                         let new: Vec<_> = keyframes.iter().map(|k| k.pose).collect();
                         let cloud = (!quick).then(|| scancraft_slam::Tracker::from_keyframes(pass.tracker.config.clone(), keyframes).fused_points());
-                        ("refined".to_string(), Some(measure(&pass, &new, &refined.map, cloud.as_deref(), reference.as_ref())))
+                        (if refused { "refused" } else { "refined" }.to_string(), Some(measure(&pass, &new, &refined.map, cloud.as_deref(), reference.as_ref())))
                     }
                 };
                 match &after {
-                    Some(m) => println!("{s:<22} {seed} {w:<11} {} | {note}", row(m)),
-                    None => println!("{s:<22} {seed} {w:<11} unchanged: {verdict} | {note}"),
+                    Some(m) => println!("{s:<22} {seed} {w:<6} {verdict} {} | {note}", row(m)),
+                    None => println!("{s:<22} {seed} {w:<6} unchanged: {verdict} | {note}"),
                 }
                 if let Some(f_out) = tsv.as_mut() {
                     use std::io::Write as _;

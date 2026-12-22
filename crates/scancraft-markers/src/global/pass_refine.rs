@@ -4,8 +4,8 @@
 //! a correction over time for its stored frames.
 //!
 //! Poses come from the stickers only: no turntable axis, no speed, no motion model. The result is
-//! refused ([`PassRefineOutcome::Unchanged`]) unless frames left out of the solution fit the new
-//! sticker positions better than the old ones.
+//! refused ([`PassRefineOutcome::Unchanged`]) unless it predicts sightings it has not seen better
+//! than the pass's own map does ([`Holdout`]).
 //!
 //! The caller must pass the map and sightings of **one capture session** with a growing map. A
 //! pass that was continued, seeded from another pass or tracked against a stored marker map mixes
@@ -32,14 +32,17 @@ pub struct PassRefineConfig {
     /// Two map entries this close may be the same sticker.
     pub join_radius_mm: f64,
     /// `Some`: sightings count less along the viewing ray, where a stereo pair with this baseline
-    /// measures worse by (distance / baseline). `None`: the same in every direction.
+    /// measures worse by (distance / baseline). `None`: the same in every direction. The default
+    /// is the POP 4's 118 mm: on the simulated passes it left clearly smaller pose errors than
+    /// equal weights, and 50 mm was about as good, so the exact value matters little.
     pub baseline_mm: Option<f64>,
     pub max_iterations: usize,
     /// Refused when a larger share of the sightings does not fit the solution.
     pub max_outlier_share: f64,
     /// Refused when a sticker moved farther than this.
     pub max_sticker_shift_mm: f64,
-    /// Share by which the median residual of left-out frames must fall.
+    /// Share by which the median distance of [`Holdout`] must fall. `f64::NEG_INFINITY` skips
+    /// this check: only for measuring what it refuses.
     pub min_holdout_gain: f64,
 }
 
@@ -49,7 +52,7 @@ impl Default for PassRefineConfig {
             min_stickers: 4,
             min_sightings: 3,
             join_radius_mm: 7.0,
-            baseline_mm: None,
+            baseline_mm: Some(118.0),
             max_iterations: 30,
             max_outlier_share: 0.25,
             max_sticker_shift_mm: 15.0,
@@ -62,6 +65,10 @@ impl Default for PassRefineConfig {
 pub const MIN_FRAMES: usize = 10;
 /// Neighbouring frames share their centre errors, so whole blocks of this many are left out.
 const HOLDOUT_BLOCK: usize = 5;
+/// The stickers of a left-out frame are hidden in this many turns, a part each time.
+const HOLDOUT_PARTS: usize = 5;
+/// Of a long pass this many frames of each half are judged, spread evenly: enough for a median.
+const HOLDOUT_FRAMES: usize = 500;
 /// The 95th percentile falling by this much counts as better too; neither value may rise by more
 /// than [`HOLDOUT_WORSE`].
 const HOLDOUT_P95_GAIN: f64 = 0.10;
@@ -70,6 +77,8 @@ const HOLDOUT_WORSE: f64 = 0.02;
 const HOLDOUT_LEAST_MM: f64 = 0.001;
 /// Points whose RMS distance from their best line is smaller do not fix the turn about it, mm.
 const MIN_OFF_LINE_MM: f64 = 5.0;
+/// When no frame's surface would move farther than this, there is nothing to offer, mm.
+const LEAST_CHANGE_MM: f64 = 0.02;
 /// Sightings of two entries in one frame farther apart than this are two stickers, mm.
 const TWO_STICKERS_MM: f32 = 3.0;
 /// Neighbouring corrections that differ by more are not blended.
@@ -111,8 +120,16 @@ impl fmt::Display for UnchangedReason {
     }
 }
 
-/// How well frames that were left out of the solution fit the stickers, each frame placed by its
-/// own sightings, mm.
+/// How well sightings the solution has not seen are predicted, mm. Every frame is left out of one
+/// of two solutions. In a left-out frame a part of the stickers is hidden, the frame is placed by
+/// the others, and the hidden ones are compared with where they were seen: "before" placed on the
+/// pass's own map with equal weights, as the tracker places a frame, "after" on the solution's
+/// stickers with its weights.
+///
+/// The distance is the one **across the viewing ray**. Along the ray a stereo pair measures
+/// several times worse, and that noise of the hidden sighting itself would cover the difference
+/// between a good and a bad map (measured on the simulated passes: the full distance changed by
+/// 0-3 % where the true pose error halved).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Holdout {
     pub sightings: usize,
@@ -275,6 +292,54 @@ fn robust_fit(pairs: &[(DVec3, DVec3)]) -> Option<Rigid> {
         fit = rigid_fit(&weighted)?;
     }
     Some(fit)
+}
+
+/// Places one frame on fixed sticker positions with the weights of the solution: from
+/// [`robust_fit`] a few Gauss-Newton rounds with weight `along` on the viewing ray.
+fn weighted_fit(pairs: &[(&Sight, DVec3)]) -> Option<Rigid> {
+    let plain: Vec<(DVec3, DVec3)> = pairs.iter().map(|(s, x)| (s.p, *x)).collect();
+    let mut fit = robust_fit(&plain)?;
+    if pairs.iter().all(|(s, _)| s.along == 1.0) {
+        return Some(fit);
+    }
+    for _ in 0..5 {
+        // In the sensor frame: r = p - R^T (X - t).
+        let r: Vec<(DVec3, DVec3)> = pairs.iter().map(|(s, x)| (fit.q.inverse() * (*x - fit.t), s)).map(|(at, s)| (s.p - at, at)).collect();
+        let e: Vec<f64> = pairs.iter().zip(&r).map(|((s, _), (r, _))| (r.length_squared() + (s.along - 1.0) * r.dot(s.ray).powi(2)).max(0.0).sqrt()).collect();
+        let huber = (1.5 * median(e.clone())).max(1e-6);
+        let (mut a, mut g) = ([0.0; 36], [0.0; 6]);
+        for (((s, _), (r, at)), e) in pairs.iter().zip(&r).zip(&e) {
+            let wm = (DMat3::IDENTITY + outer(s.ray, s.ray) * (s.along - 1.0)) * if *e <= huber { 1.0 } else { huber / e };
+            // A small turn w and shift d of the frame on its sensor side: r' = r - at x w + d.
+            let x = skew(*at);
+            let (top, wr) = (x * wm, wm * *r);
+            let aa = top * x.transpose();
+            let gt = x * wr;
+            for col in 0..3 {
+                for row in 0..3 {
+                    a[row * 6 + col] += aa.col(col)[row];
+                    a[row * 6 + col + 3] += top.col(col)[row];
+                    a[(col + 3) * 6 + row] += top.col(col)[row];
+                    a[(row + 3) * 6 + col + 3] += wm.col(col)[row];
+                }
+            }
+            for k in 0..3 {
+                g[k] += gt[k];
+                g[k + 3] += wr[k];
+            }
+        }
+        if !cholesky(&mut a, 6) {
+            return Some(fit);
+        }
+        cholesky_solve(&a, 6, &mut g);
+        // R^T(X - t) moves by the step; the pose moves the other way round.
+        let step = Rigid { q: DQuat::from_scaled_axis(-DVec3::new(g[0], g[1], g[2])), t: -DVec3::new(g[3], g[4], g[5]) };
+        fit = fit.after(&step);
+        if g.iter().all(|v| v.abs() < 1e-7) {
+            break;
+        }
+    }
+    fit.is_finite().then_some(fit)
 }
 
 fn outer(a: DVec3, b: DVec3) -> DMat3 {
@@ -870,6 +935,16 @@ fn refine(map: &MarkerMap, recorded: &[FrameObservation], cfg: &PassRefineConfig
         by_source.insert(f.source, c);
         corrections.push(FrameCorrection { frame_index: was.frame_index, correction: c.transform(), stickers: used.len() });
     }
+    // A pass that was refined before.
+    let centre = old.iter().sum::<DVec3>() / old.len() as f64;
+    let reach = old.iter().map(|p| p.distance(centre)).fold(0.0, f64::max);
+    let moves = |c: &Rigid| {
+        let (deg, mm) = c.apart(&Rigid::IDENTITY, centre);
+        mm + deg.to_radians() * reach
+    };
+    if joined.is_empty() && cfg.min_holdout_gain != f64::NEG_INFINITY && by_source.values().all(|c| moves(c) < LEAST_CHANGE_MM) {
+        return Err(UnchangedReason::NothingToImprove);
+    }
     let mut refined = map.clone();
     for &(keep, drop) in &joined {
         refined.join(keep, drop);
@@ -943,9 +1018,9 @@ fn join_holds(frames: &[Frame], merged_before: &[usize], pair: (usize, usize), a
     both && after.median_mm <= before.median_mm * 1.05 + 1e-6
 }
 
-/// Solves on half of the frames (blocks of [`HOLDOUT_BLOCK`]) and fits every frame of the other
-/// half, on its own, to the old and to the new positions of the same stickers; then the other way
-/// round. `None` if a half has no solution.
+/// Solves on half of the frames (blocks of [`HOLDOUT_BLOCK`]) and predicts hidden stickers in the
+/// frames of the other half with the old and with the new positions; then the other way round
+/// (see [`Holdout`]). `None` if a half has no solution.
 fn holdout(frames: &[Frame], old: &[DVec3], merged: &[usize], cfg: &PassRefineConfig) -> Option<Holdout> {
     let trusted = joined_stickers(merged);
     let mut start = old.to_vec();
@@ -967,17 +1042,27 @@ fn holdout(frames: &[Frame], old: &[DVec3], merged: &[usize], cfg: &PassRefineCo
             return None;
         }
         let counts = sol.counts(&train);
-        for (_, f) in test {
+        let stride = test.len().div_ceil(HOLDOUT_FRAMES).max(1);
+        for (_, f) in test.into_iter().step_by(stride) {
             let sights: Vec<&Sight> = f.sights.iter().filter(|s| counts[s.sticker] >= cfg.min_sightings).collect();
-            // Three points fit almost anything.
+            // Three must be left to place the frame by.
             if sights.len() < 4 {
                 continue;
             }
-            let on_old: Vec<(DVec3, DVec3)> = sights.iter().map(|s| (s.p, old[s.entry])).collect();
-            let on_new: Vec<(DVec3, DVec3)> = sights.iter().map(|s| (s.p, sol.stickers[s.sticker])).collect();
-            let (Some(a), Some(b)) = (robust_fit(&on_old), robust_fit(&on_new)) else { continue };
-            before.extend(on_old.iter().map(|(p, x)| a.apply(*p).distance(*x)));
-            after.extend(on_new.iter().map(|(p, x)| b.apply(*p).distance(*x)));
+            let parts = sights.len().min(HOLDOUT_PARTS);
+            for part in 0..parts {
+                let (hidden, seen): (Vec<_>, Vec<_>) = sights.iter().enumerate().partition(|(i, _)| i % parts == part);
+                let (hidden, seen): (Vec<&Sight>, Vec<&Sight>) = (hidden.into_iter().map(|(_, s)| *s).collect(), seen.into_iter().map(|(_, s)| *s).collect());
+                if off_line_mm(seen.iter().map(|s| s.p)) < MIN_OFF_LINE_MM {
+                    continue;
+                }
+                let on_old: Vec<(DVec3, DVec3)> = seen.iter().map(|s| (s.p, old[s.entry])).collect();
+                let on_new: Vec<(&Sight, DVec3)> = seen.iter().map(|s| (*s, sol.stickers[s.sticker])).collect();
+                let (Some(was), Some(now)) = (robust_fit(&on_old), weighted_fit(&on_new)) else { continue };
+                let across = |pose: &Rigid, s: &Sight, x: DVec3| (s.p - pose.q.inverse() * (x - pose.t)).reject_from_normalized(s.ray).length();
+                before.extend(hidden.iter().map(|s| across(&was, s, old[s.entry])));
+                after.extend(hidden.iter().map(|s| across(&now, s, sol.stickers[s.sticker])));
+            }
         }
         Some((before, after))
     };
@@ -998,6 +1083,9 @@ fn holdout(frames: &[Frame], old: &[DVec3], merged: &[usize], cfg: &PassRefineCo
 }
 
 fn is_better(h: &Holdout, joined: bool, cfg: &PassRefineConfig) -> bool {
+    if cfg.min_holdout_gain == f64::NEG_INFINITY {
+        return true;
+    }
     if h.sightings == 0 {
         return false;
     }
@@ -1286,6 +1374,37 @@ mod tests {
         assert!(after.0 < 0.15, "{after:?}");
     }
 
+    #[test]
+    fn a_frame_is_placed_better_with_viewing_ray_weights() {
+        let mut rng = Lcg(11);
+        let stickers = ring(20);
+        let (mut equal, mut weighted, mut frames) = (Vec::new(), Vec::new(), 0);
+        for i in 0..200 {
+            let a = i as f32 * 0.03;
+            let truth = Rigid::of(&view(a));
+            let sights: Vec<(Sight, DVec3)> = stickers
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| visible(**p, a))
+                .map(|(k, x)| {
+                    let at = truth.inverse().apply(x.as_dvec3());
+                    let ray = at.normalize();
+                    let across = noise(&mut rng, 0.05).as_dvec3().reject_from_normalized(ray);
+                    let along = noise(&mut rng, 0.05 * at.y as f32 / 118.0).as_dvec3().dot(ray);
+                    (Sight { sticker: k, entry: k, p: at + across + ray * along, ray, along: (118.0 / at.y).powi(2) }, x.as_dvec3())
+                })
+                .collect();
+            let plain = robust_fit(&sights.iter().map(|(s, x)| (s.p, *x)).collect::<Vec<_>>()).unwrap();
+            let fit = weighted_fit(&sights.iter().map(|(s, x)| (s, *x)).collect::<Vec<_>>()).unwrap();
+            equal.push(plain.apart(&truth, DVec3::ZERO).0);
+            weighted.push(fit.apart(&truth, DVec3::ZERO).0);
+            frames += 1;
+        }
+        let (equal, weighted) = (median(equal), median(weighted));
+        println!("median turn error of {frames} frames: equal {equal:.4}, viewing-ray weights {weighted:.4} deg");
+        assert!(weighted < 0.9 * equal, "{equal} -> {weighted}");
+    }
+
     /// The last quarter of a full circle sees sticker 0 again and enters it a second time.
     fn double_entry() -> (Pass, u32) {
         let mut pass = circle(ring(20), 400, 1.15, drifting);
@@ -1396,6 +1515,19 @@ mod tests {
             let text = r.to_string();
             assert!(text.ends_with('.') && text.len() < 120, "{text}");
         }
+    }
+
+    #[test]
+    fn a_refined_pass_is_not_refined_again() {
+        let mut pass = circle(ring(20), 200, 1.1, drifting);
+        pass.track();
+        let first = refined(pass.refine());
+        for (o, c) in pass.frames.iter_mut().zip(&first.corrections) {
+            assert_eq!(o.frame_index, c.frame_index);
+            o.pose = Rigid::of(&c.correction).after(&Rigid::of(&o.pose)).transform();
+        }
+        pass.map = first.map;
+        assert_eq!(reason(pass.refine()), UnchangedReason::NothingToImprove);
     }
 
     #[test]
