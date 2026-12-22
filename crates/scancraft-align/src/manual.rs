@@ -391,14 +391,21 @@ impl<'a> Bench<'a> {
     }
 }
 
+/// Scores below this do not tell one placement from another.
+const NO_SCORE: f32 = 0.002;
+
 /// One fine tolerance for all `candidates`, then best first: not Poor before Poor, then by score
-/// (`global.rs`, `robust_impl`, `settle`).
+/// (`global.rs`, `robust_impl`, `settle`). Where the score says nothing (about 0 for all of them: what
+/// is left of the table under one pass contradicts the other one), the one with the most surface that
+/// matches in fine detail.
 fn rank(candidates: &mut [Candidate]) {
     let tolerance = FineMatch::shared_tolerance(candidates.iter().map(|c| &c.fine));
     for c in candidates.iter_mut() {
         *c = c.at_tolerance(tolerance);
     }
-    candidates.sort_by(|a, b| (b.verdict() != Verdict::Poor).cmp(&(a.verdict() != Verdict::Poor)).then(b.score().total_cmp(&a.score())));
+    let score = |c: &Candidate| if c.score() < NO_SCORE { 0.0 } else { c.score() };
+    let detail = |c: &Candidate| c.alignment.quality.contact() * c.fine.factor();
+    candidates.sort_by(|a, b| (b.verdict() != Verdict::Poor).cmp(&(a.verdict() != Verdict::Poor)).then(score(b).total_cmp(&score(a))).then(detail(b).total_cmp(&detail(a))));
 }
 
 /// `items` with one of every pose (and direction) kept, the first (`global.rs`, `distinct_poses`).

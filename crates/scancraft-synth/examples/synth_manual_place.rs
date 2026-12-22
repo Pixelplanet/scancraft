@@ -262,6 +262,12 @@ fn folded(data: &str, filter: &str, truth_isolation: bool) {
                 good += usize::from(ok);
                 let bad = end.is_some_and(|e| e.0 > 5.0 || e.1 > 5.0) && r.fitted.is_some_and(|c| c.verdict() == scancraft_align::Verdict::Good);
                 wrong_good += usize::from(bad);
+                if std::env::args().any(|a| a == "--tried") {
+                    for c in &r.tried {
+                        let (e, m) = (p.error(&c.alignment.transform), scancraft_align::Agreement::between(&hand, &c.alignment.transform, &[axes.centre, axes.centre + 30.0 * axes.axes[0], axes.centre + 30.0 * axes.axes[1]]));
+                        println!("      {:7.2} deg {:7.2} mm score {:.3} contact {:.2} fine {:.2} {:?}, from the hand {:.1} deg {:.1} mm", e.0, e.1, c.score(), c.alignment.quality.contact(), c.fine.factor(), c.verdict(), m.rotation_deg, m.offset_mm);
+                    }
+                }
                 let show = |e: (f32, f32)| format!("{:7.2} {:7.2}", e.0, e.1);
                 println!("{name:30} {:>4} {:6} {:>17} {:>17} {:>17} {} {}", p.id, ["long", "middle", "short"][k], show(p.error(&wrong)), show(p.error(&hand)), end.map_or("-".into(), show), outcome(&r), if ok { "" } else if bad { "WRONG BUT GOOD" } else { "missed" });
             }
