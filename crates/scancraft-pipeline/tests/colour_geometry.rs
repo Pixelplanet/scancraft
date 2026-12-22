@@ -1345,18 +1345,19 @@ fn cg_sc3_s2_joint() {
 fn cg_sht_s2_joint() {
     let run = check_joint(&sht(480), &joint(), 3, 1.0, 1.5);
     assert_eq!(run.metrics.fused_wrong, 0);
+    // The plan's bound over the whole pass; SC2 and SC3 miss it (`cg_s2_plan_error_bounds`).
+    assert!(run.metrics.max_rot_err_deg <= 1.0 && run.metrics.max_trans_err_mm <= 3.0);
 }
 
-/// The plan's largest error over a whole pass, 1.0 degree / 3 mm, on SC2, SHT and SC3.
+/// The plan's largest error over a whole pass, 1.0 degree / 3 mm, on SC2 and SC3.
 ///
 /// Not met, and not the fit's fault: started at the true motion in every frame, and nowhere
 /// else, it gives the same poses (`cg_the_truth_as_start_changes_nothing`). What is left is
-/// about 1 % of the turn: each keyframe is placed against the ones before it, so their small
-/// errors add up, and only recognising an earlier view (loop closure) could take them out.
+/// about 1 % of the turn, which only recognising an earlier view (loop closure) could take out.
 #[test]
-#[ignore = "known limit: 1 % of the turn adds up over the keyframes (SC2 1.2 deg / 3.4 mm after 120 deg, SC3 4.0 deg / 12.6 mm after 390 deg); there is no loop closure"]
+#[ignore = "known limit: the turn is read 1 % short (SC2 1.04 deg / 2.8 mm after 120 deg, SC3 3.7 deg / 11.7 mm after 390 deg); there is no loop closure"]
 fn cg_s2_plan_error_bounds() {
-    for spec in [sc2(480), sht(480), sc3(520)] {
+    for spec in [sc2(480), sc3(520)] {
         let run = run_scene(&spec, &joint());
         let m = &run.metrics;
         assert!(m.max_rot_err_deg <= 1.0 && m.max_trans_err_mm <= 3.0, "{}: {:.2} deg / {:.2} mm", spec.name, m.max_rot_err_deg, m.max_trans_err_mm);

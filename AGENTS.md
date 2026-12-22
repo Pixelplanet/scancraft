@@ -947,5 +947,6 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   the weak-hint guard, the unchecked fall-back and the `veto` token are gone). Still desk and matches are told
   from the turning object by older depth images. The colour solve no longer follows still matches; matches are
   sub-pixel. Live-like simulator passes (6-10 deg a frame, weak texture, stop-and-go): 0 lost, 90 % under
-  2.6 mm (stage 1: 40-70 mm). Off and stage 1 bit-identical. Open: about 1 % of the turn adds up (no loop
+  1.8 mm (stage 1: 40-70 mm); of 24 held-out passes 22 keep every frame, and in 36 none is fused after a jump.
+  Off and stage 1 bit-identical. Open: the turn is read 0.5-3 % short (no loop
   closure); the owner's recordings and the scanner were not available.

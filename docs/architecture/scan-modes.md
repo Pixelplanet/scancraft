@@ -275,7 +275,7 @@ decides (Auto). Source: [turntable-markers](../reports/2026-12-12-turntable-mark
   being fused, or lost. What did not move against an earlier depth image (desk, wall) does not
   count. Replay: `--replay-pass ... --colour-geometry anchor,edge,joint[,all-scope]
   --colour-diag <csv>` (last column `joint_verdict`), tuned with `--cg-tracker
-  kappa=…,keep_share=…`. `recommended()` and capture version 1 stay anchor+edge. Feature, marker,
+  kappa=…,keep_share=…,fit_weight=…`. `recommended()` and capture version 1 stay anchor+edge. Feature, marker,
   laser, DotsPose and cropped passes never see it. State: simulator only
   ([colour-geometry-s2](../reports/2026-12-22-colour-geometry-s2.md)); live validation open.
 - **State:** simulator and replays of the six-pass scan of 2026-12-12 (hand-held and turntable);
