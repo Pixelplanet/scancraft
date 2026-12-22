@@ -273,6 +273,21 @@ struct GrowthVoxel {
     max_radius: f32,
 }
 
+/// The marker tracker found that the region's plane carries none of the stickers that turn
+/// ([`DepthSource::review_region`]): regions are looked for again, now and then, until one fits
+/// them.
+#[derive(Default)]
+struct RegionReview {
+    frames: usize,
+    /// Found in the newest frame (its sensor frame), not judged by the markers yet.
+    candidate: Option<RegionEstimate>,
+}
+
+/// A region is looked for again in every fifth frame of a review ...
+const REVIEW_EVERY_FRAMES: usize = 5;
+/// ... at most this often in a pass.
+const REVIEW_TRIES: usize = 12;
+
 struct ProbeOccupancy {
     first_frame: usize,
     last_frame: usize,
@@ -308,6 +323,12 @@ pub struct TurntableFilter {
     // and still compensate sensor motion measured from the table stickers.
     crop_from_table: Option<scancraft_core::Transform>,
     pool: Vec<Vec3>,
+    /// The same frames sampled more densely, for the rim of the disc only.
+    rim_pool: Vec<Vec3>,
+    /// Set while the markers contradict the region ([`DepthSource::review_region`]).
+    review: Option<RegionReview>,
+    /// Regions looked for by reviews so far in the pass.
+    review_tries: usize,
     pooled_frames: usize,
     /// Feature/Color passes need a visible support surface before discarding points.
     require_support: bool,
@@ -381,9 +402,21 @@ pub struct TurntableFilter {
     pending_anchor: bool,
 }
 
-fn probe_radius(region: TurntableRegion, point: &scancraft_core::Point3D) -> f32 {
-    let d = Vec3::from(point.position) - region.center;
+/// Distance of `p` from the axis of the region's cylinder.
+fn in_plane_distance(region: &TurntableRegion, p: Vec3) -> f32 {
+    let d = p - region.center;
     (d - region.normal * d.dot(region.normal)).length()
+}
+
+fn probe_radius(region: TurntableRegion, point: &scancraft_core::Point3D) -> f32 {
+    in_plane_distance(&region, Vec3::from(point.position))
+}
+
+/// A frame's points for finding the region: about 6000 for the plane and the object, about
+/// [`RIM_POOL_POINTS`] for the rim of the disc.
+fn region_samples(cloud: &PointCloud) -> (Vec<Vec3>, Vec<Vec3>) {
+    let every = |count: usize| cloud.points.iter().step_by((cloud.len() / count).max(1)).map(|p| Vec3::from(p.position)).collect();
+    (every(6000), every(RIM_POOL_POINTS))
 }
 
 impl TurntableFilter {
@@ -398,6 +431,9 @@ impl TurntableFilter {
             line_anchor: None,
             crop_from_table: None,
             pool: Vec::new(),
+            rim_pool: Vec::new(),
+            review: None,
+            review_tries: 0,
             pooled_frames: 0,
             require_support: false,
             split_distant_layer: false,
@@ -912,6 +948,32 @@ impl DepthSource for TurntableFilter {
         }
     }
 
+    fn review_region(&mut self, markers: &scancraft_markers::MarkerTracker, pose: scancraft_core::Transform) {
+        // Lines have their own correction (`line_volume`); a preset region has no anchor.
+        let Some(region) = self.object_region.filter(|_| !self.defer_lines && !self.require_support) else { return };
+        if !markers.turntable_region_refused() {
+            self.review = None;
+            return;
+        }
+        let candidate = self.review.get_or_insert_with(RegionReview::default).candidate.take();
+        let turning: Vec<Vec3> = markers.map().lock().unwrap_or_else(|e| e.into_inner()).markers.iter().map(|m| m.pos()).collect();
+        if let Some(found) = candidate {
+            let r = region_in_frame(found.region, &pose);
+            let count = |test: &dyn Fn(f32) -> bool| {
+                turning.iter().filter(|p| test(r.height_of(**p)) && in_plane_distance(&r, **p) <= r.radius_mm).count()
+            };
+            let on_top = count(&|h| h.abs() <= r.plane_margin_mm);
+            // A sticker that turns and lies lower would be cut off with what it sticks to.
+            if on_top >= 3 && count(&|h| h < -r.plane_margin_mm) == 0 {
+                self.correct_region(found.region, Some(&found), &pose);
+                return;
+            }
+        }
+        if let Some(lower) = lowered_to_markers(region, &turning, pose.translation) {
+            self.correct_region(region_in_frame(lower, &pose.inverse()), None, &pose);
+        }
+    }
+
     fn crop_lines(&mut self, cloud: &mut PointCloud, markers: &scancraft_markers::MarkerTracker, pose: scancraft_core::Transform) {
         if !self.defer_lines {
             return;
@@ -1156,6 +1218,42 @@ impl TurntableFilter {
         }
     }
 
+    /// During a review: looks for the region again in this frame, for the markers to judge.
+    fn look_for_region(&mut self, cloud: &PointCloud) {
+        let Some(review) = self.review.as_mut().filter(|_| self.review_tries < REVIEW_TRIES) else { return };
+        review.frames += 1;
+        if review.frames % REVIEW_EVERY_FRAMES != 1 {
+            return;
+        }
+        self.review_tries += 1;
+        let (points, rim) = region_samples(cloud);
+        // Only a disc with a verified rim can replace a region.
+        review.candidate = estimate_region_detailed(&points, &rim, &self.config, Proof::MarkersNow).filter(|e| e.disc_radius_mm.is_some());
+    }
+
+    /// Replaces the region. `now` stands in this frame's sensor frame, `pose` is this frame's
+    /// (tracker <- sensor).
+    fn correct_region(&mut self, now: TurntableRegion, found: Option<&RegionEstimate>, pose: &scancraft_core::Transform) {
+        log::info!(
+            "turntable: the turning markers do not lie on the plane found first; corrected by {:.1} mm to normal {:.2?}, centre {:.1?}, radius {:.0} mm",
+            self.region.map_or(0.0, |r| r.height_of(self.motion.unwrap_or_default().transform_point3(now.center))),
+            now.normal, now.center, now.radius_mm
+        );
+        self.disc_radius_mm = found.and_then(|e| e.disc_radius_mm);
+        self.tight_radius_mm = found.and_then(|e| e.tight_radius_mm);
+        self.radius_floor_mm = found.filter(|_| self.config.radius_mm.is_none())
+            .map(|e| (e.extent_mm * self.config.radius_factor + self.config.auto_margin_mm).min(self.config.max_radius_mm));
+        // The region stands in the sensor frame of the start (see `keeps`).
+        self.region = Some(region_in_frame(now, &self.motion.unwrap_or_default()));
+        self.object_region = Some(self.anchor_object_region(now, pose));
+        self.pending_anchor = false;
+        self.growth.clear();
+        self.stationary_probe.clear();
+        self.pending_probe.clear();
+        self.backfill_radius_mm = None;
+        self.review = None;
+    }
+
     /// Reobserve the platter top and rim independently of the object pose.
     /// A tilted prediction can lift disc samples into the crop on a clean frame.
     /// Removing the measured disc itself leaves clear space for overhanging feet.
@@ -1231,15 +1329,32 @@ impl TurntableFilter {
             self.retry_frames = 0;
         }
         if self.region.is_none() {
-            let step = (geometry.cloud.len() / 6000).max(1);
-            self.pool.extend(geometry.cloud.points.iter().step_by(step).map(|p| Vec3::from(p.position)));
+            let (points, rim) = region_samples(&geometry.cloud);
+            let (pooled, pooled_rim) = (self.pool.len(), self.rim_pool.len());
+            self.pool.extend(points);
+            self.rim_pool.extend(rim);
             self.pooled_frames += 1;
             if !retrying && self.pooled_frames < self.config.init_frames.max(1) {
                 return None;
             }
             let estimate = {
                 let _span = scancraft_core::prof::span("turntable.support");
-                estimate_region_detailed(&self.pool, &self.config, self.require_support)
+                let of = |points: &[Vec3], rim: &[Vec3]| estimate_region_detailed(points, rim, &self.config, if self.require_support { Proof::Support } else { Proof::MarkersLater });
+                if pooled == 0 || self.defer_lines {
+                    of(&self.pool, &self.rim_pool)
+                } else {
+                    // Only sparse stripes need all the pooled frames. A scanner held in the hand
+                    // moves between them, and a plane through three displaced copies of the
+                    // table and the disc is tilted (up to 2.7 degrees in the simulator). A dense
+                    // frame stands on its own, and it is the frame the region is anchored in.
+                    let newest = of(&self.pool[pooled..], &self.rim_pool[pooled_rim..]);
+                    if newest.as_ref().is_some_and(|e| e.disc_radius_mm.is_some()) {
+                        newest
+                    } else {
+                        let all = of(&self.pool, &self.rim_pool);
+                        if all.as_ref().is_some_and(|e| e.disc_radius_mm.is_some()) { all } else { newest.or(all) }
+                    }
+                }
             };
             self.radius_floor_mm = estimate.as_ref().filter(|_| self.config.radius_mm.is_none())
                 .map(|e| (e.extent_mm * self.config.radius_factor + self.config.auto_margin_mm).min(self.config.max_radius_mm));
@@ -1247,6 +1362,7 @@ impl TurntableFilter {
             self.tight_radius_mm = estimate.as_ref().and_then(|e| e.tight_radius_mm);
             self.region = estimate.map(|e| e.region);
             self.pool.clear();
+            self.rim_pool.clear();
             self.pooled_frames = 0;
             match &self.region {
                 Some(r) => {
@@ -1296,6 +1412,7 @@ impl TurntableFilter {
         if let Some(grown) = self.observe_growth(&geometry.cloud.points) {
             self.backfill_radius_mm = Some(grown);
         }
+        self.look_for_region(&geometry.cloud);
         self.measured_disc = self.measure_disc(&geometry.cloud);
         let mut cloud = self.crop_unplaced_lines(&geometry.cloud);
         if let Some(disc) = self.measured_disc {
@@ -1437,30 +1554,77 @@ fn median(values: &mut [f32]) -> f32 {
     *values.select_nth_unstable_by(mid, f32::total_cmp).1
 }
 
-/// Centre of the turntable disc's rim in plane coordinates: RANSAC over triples of rim-layer
-/// points (the disc top itself is a filled annulus, only its rim lies on the circle), then an
-/// algebraic refit on the inliers. Accepted only with enough rim points spanning most of the
-/// circle, within 60 mm of the object's centroid — a filled plane (no disc found) must not
-/// produce a spurious circle.
+/// Directions around the disc in which its rim is looked for (5 degrees each).
+const RIM_DIRECTIONS: usize = 72;
+/// A rim point lies within this of the circle, mm.
+const RIM_TOLERANCE_MM: f32 = 2.5;
+
+/// The disc ends where nothing of its height follows for this far beyond the rim, mm. What stands
+/// further away (a wall, a box) does not count against the rim.
+const RIM_GAP_MM: f32 = 15.0;
+
+/// The outermost point of `layer` in each of [`RIM_DIRECTIONS`] directions seen from `from`, among
+/// the points at a distance within `reach` (a direction may have none).
+fn outermost_points(layer: &[Vec2], from: Vec2, reach: std::ops::Range<f32>) -> Vec<Vec2> {
+    let reach = reach.start.powi(2)..reach.end.powi(2);
+    let mut farthest: [Option<(f32, Vec2)>; RIM_DIRECTIONS] = [None; RIM_DIRECTIONS];
+    for &q in layer {
+        let d = q - from;
+        let dist = d.length_squared();
+        if !reach.contains(&dist) {
+            continue;
+        }
+        let turn = d.y.atan2(d.x) / std::f32::consts::TAU;
+        let bin = &mut farthest[(turn.rem_euclid(1.0) * RIM_DIRECTIONS as f32) as usize % RIM_DIRECTIONS];
+        if bin.is_none_or(|(b, _)| dist > b) {
+            *bin = Some((dist, q));
+        }
+    }
+    farthest.iter().flatten().map(|(_, q)| *q).collect()
+}
+
+/// Least-squares circle through `points` (distance to the circle), starting from `centre`.
+fn refine_circle(points: &[Vec2], mut centre: Vec2) -> (Vec2, f32) {
+    let mean_radius = |centre: Vec2| points.iter().map(|q| q.distance(centre)).sum::<f32>() / points.len() as f32;
+    for _ in 0..10 {
+        let radius = mean_radius(centre);
+        let (mut gx, mut gy) = (0f64, 0f64);
+        let (mut h00, mut h01, mut h11) = (0f64, 0f64, 0f64);
+        for q in points {
+            let (dx, dy) = ((q.x - centre.x) as f64, (q.y - centre.y) as f64);
+            let r = (dx * dx + dy * dy).sqrt().max(1e-6);
+            let res = r - radius as f64;
+            let (jx, jy) = (-dx / r, -dy / r);
+            h00 += jx * jx;
+            h01 += jx * jy;
+            h11 += jy * jy;
+            gx += jx * res;
+            gy += jy * res;
+        }
+        let det = h00 * h11 - h01 * h01;
+        if det.abs() < 1e-12 {
+            break;
+        }
+        centre.x += ((-h11 * gx + h01 * gy) / det) as f32;
+        centre.y += ((h01 * gx - h00 * gy) / det) as f32;
+    }
+    (centre, mean_radius(centre))
+}
+
+/// Centre and radius of the turntable disc's rim in plane coordinates: RANSAC over triples of
+/// rim-layer points (the disc top itself is a filled annulus, only its rim lies on the circle),
+/// then a refit on the inliers. Accepted only if the layer ends on the circle in at least half of
+/// the directions around the disc, and not too far from the object's centroid `near`: a filled plane
+/// (no disc found) must not produce a spurious circle.
 fn disc_circle_fit(layer: &[Vec2], near: Vec2) -> Option<(Vec2, f32)> {
     if layer.len() < 400 {
         return None;
     }
     // The disc top is a filled disk: only its outermost points per direction lie on the rim
-    // circle. Take those (from the object centroid, itself within ~25 mm of the axis), then
-    // RANSAC a circle over them — directions where an object occludes the rim give outliers.
-    let mut rim: Vec<Vec2> = Vec::new();
-    let mut farthest: [Option<(f32, Vec2)>; 72] = [None; 72];
-    for &q in layer {
-        let d = q - near;
-        let a = d.y.atan2(d.x).to_degrees().rem_euclid(360.0);
-        let bin = &mut farthest[(a / 5.0) as usize % 72];
-        let dist = d.length();
-        if bin.is_none_or(|(b, _)| dist > b) {
-            *bin = Some((dist, q));
-        }
-    }
-    rim.extend(farthest.iter().flatten().map(|(_, q)| *q));
+    // circle. Take those, first as seen from the object's centroid, then RANSAC a circle over
+    // them: directions where an object hides the rim, or something stands beside it, give
+    // outliers.
+    let rim = outermost_points(layer, near, 0.0..f32::INFINITY);
     if rim.len() < 40 {
         return None;
     }
@@ -1483,59 +1647,106 @@ fn disc_circle_fit(layer: &[Vec2], near: Vec2) -> Option<(Vec2, f32)> {
         );
         Some((centre, centre.distance(a)))
     };
+    // The object stands near the axis: within 60 mm, on a disc of more than 100 mm radius within
+    // 60 % of it (a broad part shows its near side only, which moves the centroid).
+    let off_axis_limit = |radius: f32| (0.6 * radius).max(60.0);
+    let on_circle = |points: &[Vec2], centre: Vec2, radius: f32| -> Vec<Vec2> {
+        points.iter().copied().filter(|q| (q.distance(centre) - radius).abs() <= RIM_TOLERANCE_MM).collect()
+    };
     let mut best: Option<(Vec2, Vec<Vec2>)> = None;
     for _ in 0..400 {
         let Some((centre, radius)) = circle(rim[rnd(rim.len())], rim[rnd(rim.len())], rim[rnd(rim.len())]) else { continue };
-        if !(40.0..=400.0).contains(&radius) || centre.distance(near) > 60.0 {
+        if !(40.0..=400.0).contains(&radius) || centre.distance(near) > off_axis_limit(radius) {
             continue;
         }
-        let inliers: Vec<Vec2> = rim.iter().copied().filter(|q| (q.distance(centre) - radius).abs() <= 2.5).collect();
+        let inliers = on_circle(&rim, centre, radius);
         if best.as_ref().is_none_or(|(_, b)| inliers.len() > b.len()) {
             best = Some((centre, inliers));
         }
     }
-    let (mut centre, inliers) = best?;
-    if inliers.len() < 36 {
+    let (centre, mut inliers) = best?;
+    if inliers.len() < RIM_DIRECTIONS / 4 {
         return None;
     }
-    // Angular coverage of the rim inliers around the centre (a short arc cannot fix a centre).
-    let mut bins = [false; 72];
-    for q in &inliers {
-        let a = (*q - centre).y.atan2((*q - centre).x).to_degrees().rem_euclid(360.0);
-        bins[(a / 5.0) as usize % 72] = true;
-    }
-    if bins.iter().filter(|b| **b).count() < 36 {
-        return None;
-    }
-    // Geometric refit of the centre on the inliers (radius is their mean distance).
-    for _ in 0..10 {
-        let radius = inliers.iter().map(|q| q.distance(centre)).sum::<f32>() / inliers.len() as f32;
-        let (mut gx, mut gy) = (0f64, 0f64);
-        let (mut h00, mut h01, mut h11) = (0f64, 0f64, 0f64);
-        for q in &inliers {
-            let (dx, dy) = ((q.x - centre.x) as f64, (q.y - centre.y) as f64);
-            let r = (dx * dx + dy * dy).sqrt().max(1e-6);
-            let res = r - radius as f64;
-            let (jx, jy) = (-dx / r, -dy / r);
-            h00 += jx * jx;
-            h01 += jx * jy;
-            h11 += jy * jy;
-            gx += jx * res;
-            gy += jy * res;
+    let (mut centre, mut radius) = refine_circle(&inliers, centre);
+    // How much of the rim is there is asked from the circle's own centre. The object can stand
+    // 35 mm off the axis, and directions evenly spaced around it crowd on the near side of the
+    // rim and leave gaps on the far side: until 2026-12-22 those gaps counted as missing rim, and
+    // the noise of the frame decided whether a disc with two thirds of its rim in view was found
+    // or the plane stayed on the table under it.
+    for _ in 0..3 {
+        inliers = on_circle(&outermost_points(layer, centre, radius - 2.0 * RIM_TOLERANCE_MM..radius + RIM_GAP_MM), centre, radius);
+        if inliers.len() < RIM_DIRECTIONS / 2 {
+            return None;
         }
-        let det = h00 * h11 - h01 * h01;
-        if det.abs() < 1e-12 {
-            break;
-        }
-        centre.x += ((-h11 * gx + h01 * gy) / det) as f32;
-        centre.y += ((h01 * gx - h00 * gy) / det) as f32;
+        (centre, radius) = refine_circle(&inliers, centre);
     }
-    if centre.distance(near) > 60.0 {
+    if centre.distance(near) > off_axis_limit(radius) {
         return None;
     }
-    let radius = inliers.iter().map(|q| q.distance(centre)).sum::<f32>() / inliers.len() as f32;
     let rms = (inliers.iter().map(|q| (q.distance(centre) - radius).powi(2)).sum::<f32>() / inliers.len() as f32).sqrt();
     (rms <= 2.0).then_some((centre, radius))
+}
+
+/// A turntable disc found above the plane: the height of its top, and its rim in plane coordinates.
+struct DiscLayer {
+    top: f32,
+    circle: (Vec2, f32),
+}
+
+/// Looks for the turntable disc in the object's cluster (`heights` above the plane, ascending;
+/// `centroid` in plane coordinates): a thin flat layer low in the cluster (curved surfaces spread
+/// over many heights) with a circular rim. The plane itself may be the disc's top already.
+///
+/// Raising the plane removes everything up to the layer, so a layer that may belong to the part
+/// must not be taken (a flange, the round base of a part, a shoulder; review L2). It has to
+/// - lie within about 40 mm of the plane: a disc stands on the table, a shoulder high on the part
+///   does not;
+/// - end on a circle ([`disc_circle_fit`]);
+/// - be the lowest flat layer: a round part lying on the disc has the disc under it;
+/// - carry at least a quarter of the cluster with at least a quarter standing on it: a round lid
+///   with a small knob looks just like a disc with a small object. Where the turning stickers
+///   judge the result ([`Proof::MarkersNow`]) this is not asked: they lie on the disc.
+#[allow(clippy::too_many_arguments)]
+fn find_disc(heights: &[f32], centroid: Vec2, margin: f32, rim_points: &[Vec3], flat: &dyn Fn(Vec3) -> Vec2, above_plane: &dyn Fn(&Vec3) -> f32, proof: Proof) -> Option<DiscLayer> {
+    let layer_at = |top: f32| -> Vec<Vec2> {
+        rim_points.iter().filter(|p| (above_plane(p) - top).abs() <= 2.0).map(|p| flat(*p)).collect()
+    };
+    // The plane found first is the disc itself when it fills most of the view.
+    if let Some(circle) = disc_circle_fit(&layer_at(0.0), centroid) {
+        return Some(DiscLayer { top: 0.0, circle });
+    }
+    const MAX_TOP_MM: f32 = 40.0;
+    let n = heights.len();
+    let between = |low: f32, high: f32| heights.partition_point(|h| *h <= high) - heights.partition_point(|h| *h < low);
+    // The lowest flat layer decides, whatever comes of it: nothing above it is the turntable. A
+    // layer is 3 mm around a peak of the 1 mm height histogram that holds 5 % of the cluster;
+    // walls and round surfaces stay below that.
+    let bins: Vec<usize> = (0..MAX_TOP_MM as usize + 3).map(|b| between(b as f32, (b as f32 + 1.0).next_down())).collect();
+    let (from, count, peak) = (0..bins.len()).find_map(|b| {
+        let around = &bins[b.saturating_sub(2)..(b + 3).min(bins.len())];
+        let low = b as f32 - 1.0;
+        let count = between(low, low + 3.0);
+        (around.iter().all(|c| *c <= bins[b]) && count * 20 >= n).then(|| (heights.partition_point(|h| *h < low), count, bins[b]))
+    })?;
+    let top = heights[from..from + count].iter().sum::<f32>() / count as f32;
+    let standing = n - heights.partition_point(|h| *h <= top + margin);
+    let dominant = peak * 10 >= n && count * 4 >= n && standing * 4 >= n;
+    if top > MAX_TOP_MM || standing < 50 || !(dominant || proof == Proof::MarkersNow) {
+        return None;
+    }
+    disc_circle_fit(&layer_at(top), centroid).map(|circle| DiscLayer { top, circle })
+}
+
+/// What a region has to show for itself.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Proof {
+    /// Feature/Color passes: nothing checks the region later, so the support must be in view.
+    Support,
+    /// Marker passes: the turning stickers check the region ([`DepthSource::review_region`]).
+    MarkersLater,
+    /// A region the stickers judge before it is used: any disc with a verified rim will do.
+    MarkersNow,
 }
 
 /// What [`estimate_region`] found, plus the visible radial extent it was measured from
@@ -1554,13 +1765,19 @@ struct RegionEstimate {
 
 /// Finds the turntable plane and the object on it in pooled sensor-frame points.
 pub fn estimate_region(points: &[Vec3], config: &TurntableConfig) -> Option<TurntableRegion> {
-    estimate_region_detailed(points, config, true).map(|e| e.region)
+    estimate_region_detailed(points, points, config, Proof::Support).map(|e| e.region)
 }
 
 const REGION_INLIER_MM: f32 = 1.0;
+/// Points of a frame the rim of the disc is looked for in. The plane needs few points; the rim
+/// shows only in the outermost ones, and among 6000 points they lie up to 5 mm inside it.
+const RIM_POOL_POINTS: usize = 60_000;
 const SUPPORT_CLEARANCE_MM: f32 = 15.0;
 
-fn estimate_region_detailed(points: &[Vec3], config: &TurntableConfig, require_support: bool) -> Option<RegionEstimate> {
+/// `points`: what the plane and the object are found in; `rim_points`: the same frames, sampled
+/// more densely, for the rim of the disc.
+fn estimate_region_detailed(points: &[Vec3], rim_points: &[Vec3], config: &TurntableConfig, proof: Proof) -> Option<RegionEstimate> {
+    let require_support = proof == Proof::Support;
     if points.len() < 500 {
         return None;
     }
@@ -1588,7 +1805,7 @@ fn estimate_region_detailed(points: &[Vec3], config: &TurntableConfig, require_s
         }
         let plane = refine_plane(points, candidate.plane, &[REGION_INLIER_MM; 2])?;
         if require_support && plane.normal.z < min_up {
-            if region_on_plane(points, config, true, plane).is_some() {
+            if region_on_plane(points, rim_points, config, proof, plane).is_some() {
                 log::info!("turntable: support rejected on tilt alone (up component {:.2}, need {:.2})", plane.normal.z, min_up);
             }
             return None;
@@ -1596,7 +1813,7 @@ fn estimate_region_detailed(points: &[Vec3], config: &TurntableConfig, require_s
         (!require_support || candidate.preferred).then_some(plane)
     };
     let plane = fit(&sample, &search)?;
-    let region = region_on_plane(points, config, require_support, plane);
+    let region = region_on_plane(points, rim_points, config, proof, plane);
     if region.is_some() || !require_support {
         return region;
     }
@@ -1613,10 +1830,11 @@ fn estimate_region_detailed(points: &[Vec3], config: &TurntableConfig, require_s
     if lower_plane.normal.dot(plane.normal) < parallel {
         return None;
     }
-    region_on_plane(points, config, true, lower_plane)
+    region_on_plane(points, rim_points, config, proof, lower_plane)
 }
 
-fn region_on_plane(points: &[Vec3], config: &TurntableConfig, require_support: bool, plane: Plane) -> Option<RegionEstimate> {
+fn region_on_plane(points: &[Vec3], rim_points: &[Vec3], config: &TurntableConfig, proof: Proof, plane: Plane) -> Option<RegionEstimate> {
+    let require_support = proof == Proof::Support;
     let normal = plane.normal;
     let mut offset = -plane.d;
 
@@ -1668,53 +1886,16 @@ fn region_on_plane(points: &[Vec3], config: &TurntableConfig, require_support: b
         return None;
     }
 
-    // 3. A turntable disc standing on the table: a thin, dominant layer of constant height low in
-    //    the cluster (curved object surfaces spread over many heights). Raise the plane to it if
-    //    enough of the cluster still stands above it.
+    // 3. A turntable disc standing on the table: raise the plane to its top.
     let mut heights: Vec<f32> = object.iter().map(|(_, h)| *h).collect();
     heights.sort_by(f32::total_cmp);
-    let median = heights[heights.len() / 2];
-    let mut bins: HashMap<i32, usize> = HashMap::new();
-    // `<= median`, not `<`: when the disc top dominates the cluster (a single small object
-    // on a large disc) its layer sits exactly at the median height, and the strict
-    // inequality missed it — the plane stayed on the table below the disc, the cylinder
-    // grew to the disc's extent and fused the disc top and a band of wall (simulator
-    // single-vase scene: radius 199 mm instead of ~90). The guards below (peak share,
-    // layer share, enough standing above) still require a dominant thin layer.
-    for h in heights.iter().filter(|h| **h <= median) {
-        *bins.entry(h.floor() as i32).or_default() += 1;
-    }
-    // The disc fit (centre + radius) is only trusted together with the raise below (L2):
-    // a dominant flat layer is not necessarily the disc — a part shoulder well above the
-    // table, or a layer whose rim no circle fits, would otherwise become the plane and
-    // `contains` would cut the part body below it for the whole pass.
-    let mut disc_fit: Option<(Vec2, f32)> = None;
-    if let Some((&bin, &peak)) = bins.iter().max_by_key(|(b, c)| (**c, -**b)) {
-        let centre = bin as f32 + 0.5;
-        let layer: Vec<f32> = heights.iter().copied().filter(|h| (h - centre).abs() <= 1.5).collect();
-        let top = layer.iter().sum::<f32>() / layer.len() as f32;
-        let standing = heights.iter().filter(|h| **h > top + margin).count();
-        let n = heights.len();
-        // Standing share 25%, not 30%: a single small object on a large disc stands at
-        // ~28% of the cluster (simulator single-vase scene) and was refused, leaving the
-        // plane on the table under the disc.
-        // L2 gates: the layer must lie within about 40 mm of the table plane (a disc
-        // stands on the table; a shoulder high on the part does not) and its rim must fit
-        // a disc circle around the cluster's centroid.
-        if peak * 10 >= n && layer.len() * 4 >= n && standing * 4 >= n && top <= 40.0 {
-            let centroid_pre = object.iter().map(|(p, _)| flat(*p)).sum::<Vec2>() / object.len() as f32;
-            let rim: Vec<Vec2> = points
-                .iter()
-                .map(|p| (*p, normal.dot(*p) - offset))
-                .filter(|(_, h)| (h - top).abs() <= 2.0)
-                .map(|(p, _)| flat(p))
-                .collect();
-            if let Some(fit) = disc_circle_fit(&rim, centroid_pre) {
-                offset += top;
-                disc_fit = Some(fit);
-                object = object.into_iter().map(|(p, h)| (p, h - top)).filter(|(_, h)| *h > margin).collect();
-            }
-        }
+    let centroid = object.iter().map(|(p, _)| flat(*p)).sum::<Vec2>() / object.len() as f32;
+    let above_plane = |p: &Vec3| normal.dot(*p) - offset;
+    let mut disc_fit = None;
+    if let Some(DiscLayer { top, circle }) = find_disc(&heights, centroid, margin, rim_points, &flat, &above_plane, proof) {
+        offset += top;
+        disc_fit = Some(circle);
+        object = object.into_iter().map(|(p, h)| (p, h - top)).filter(|(_, h)| *h > margin).collect();
     }
 
     if require_support {
@@ -1915,6 +2096,45 @@ fn table_correction(mut r: TurntableRegion, scene: &[Vec3], cfg: &TurntableConfi
         r.height_mm = gap + old_height.max(old_height * inclination.cos() + old_radius * inclination.sin());
     }
     Some(r)
+}
+
+/// The region moved down to the plane of the `turning` markers below it, or `None` if there is no
+/// such plane. For a region that stands on a broad flat face of the part instead of the turntable:
+/// the stickers on the turntable then lie lower and turn all the same. Everything the region held
+/// is still in it. All in the tracker frame, with the scanner at `sensor`.
+fn lowered_to_markers(region: TurntableRegion, turning: &[Vec3], sensor: Vec3) -> Option<TurntableRegion> {
+    let low: Vec<Vec3> = turning.iter().copied()
+        .filter(|p| region.height_of(*p) < -region.plane_margin_mm && in_plane_distance(&region, *p) <= region.radius_mm)
+        .collect();
+    let plane = marker_plane(&low, sensor)?;
+    // One layer with nothing below it, and seen under about the same angle as before.
+    if low.iter().any(|p| plane.distance(*p) < -2.0) || plane.normal.dot(region.normal) < 30f32.to_radians().cos() {
+        return None;
+    }
+    let drop = plane.distance(region.center);
+    let mut lower = TurntableRegion { normal: plane.normal, offset: -plane.d, height_mm: region.height_mm + drop, ..region };
+    lower.center -= plane.normal * drop;
+    // Leaning the cylinder moves its top sideways.
+    lower.radius_mm += region.height_mm * plane.normal.angle_between(region.normal).sin();
+    Some(lower)
+}
+
+/// The plane through a majority (at least four) of `markers`, facing `sensor`. A row of stickers
+/// gives a line, not a plane: the ones on it must span 10 mm across their longest chord.
+fn marker_plane(markers: &[Vec3], sensor: Vec3) -> Option<Plane> {
+    if markers.len() < 4 {
+        return None;
+    }
+    let search = PlaneSearch { iterations: 64, inlier_mm: 1.0, orientation: NormalOrientation::TowardsPoint(sensor), ..Default::default() };
+    let fit = ransac_plane(markers, None, &search)?;
+    if fit.inliers < 4 || fit.inliers * 2 <= markers.len() {
+        return None;
+    }
+    let plane = refine_plane(markers, fit.plane, &[1.0])?;
+    let on: Vec<Vec3> = markers.iter().copied().filter(|p| plane.abs_distance(*p) <= 1.0).collect();
+    let origin = *on.first()?;
+    let chord = on.iter().map(|p| *p - origin).max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()))?.normalize_or_zero();
+    on.iter().any(|p| chord.cross(*p - origin).length() >= 10.0).then_some(plane)
 }
 
 #[cfg(test)]
@@ -2677,6 +2897,212 @@ mod tests {
         opaque_object_has_visible_support(true);
     }
 
+    /// Solids standing on a table (z = 0) or on a disc, for the plane tests below.
+    #[derive(Clone, Copy)]
+    enum Solid {
+        /// Centre (x, y), size (x, y), bottom and top.
+        Block([f32; 2], [f32; 2], f32, f32),
+        /// Centre (x, y), radius, bottom and top.
+        Round([f32; 2], f32, f32, f32),
+    }
+
+    /// The scene as a scanner 330 mm away sees it from `elevation` degrees above the table, at an
+    /// angle `turn` around it: a table, a wall 200 mm behind, `solids`. 0.1 mm of noise per point.
+    /// Returns the cloud and the pose world <- sensor.
+    fn table_scene(solids: &[Solid], elevation: f32, turn: f32, seed: u64) -> (PointCloud, Transform) {
+        let (w, h, f) = (400usize, 320usize, 410.0f32);
+        let rotation = Quat::from_rotation_z(turn.to_radians()) * Quat::from_rotation_x(-elevation.to_radians());
+        let eye = Vec3::Z * 35.0 - rotation * Vec3::Y * 330.0;
+        let wall = Quat::from_rotation_z(turn.to_radians()) * Vec3::Y;
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut noise = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % 10_001) as f32 / 10_000.0 - 0.5
+        };
+        let mut cloud = PointCloud::new();
+        for v in 0..h {
+            for u in 0..w {
+                let local = Vec3::new((u as f32 - w as f32 / 2.0) / f, 1.0, -(v as f32 - h as f32 / 2.0) / f);
+                let ray = rotation * local;
+                let mut t = if ray.z < 0.0 { -eye.z / ray.z } else { f32::INFINITY };
+                t = t.min((200.0 - wall.dot(eye)) / wall.dot(ray));
+                for solid in solids {
+                    let hit = match *solid {
+                        Solid::Block(c, size, bottom, top) => ray_box(eye, ray,
+                            Vec3::new(c[0] - size[0] / 2.0, c[1] - size[1] / 2.0, bottom), Vec3::new(c[0] + size[0] / 2.0, c[1] + size[1] / 2.0, top)),
+                        Solid::Round(c, radius, bottom, top) => ray_cylinder(eye - Vec3::new(c[0], c[1], 0.0), ray, radius, bottom, top),
+                    };
+                    t = t.min(hit.unwrap_or(f32::INFINITY));
+                }
+                if (200.0..=600.0).contains(&t) {
+                    let t = t + 0.17 * (noise() + noise() + noise() + noise());
+                    cloud.push(scancraft_core::Point3D::new((local * t).to_array()));
+                }
+            }
+        }
+        (cloud, Transform::from_rotation_translation(rotation, eye))
+    }
+
+    /// The region a pass finds in `clouds` (its first frames), as Marker or as Feature/Color
+    /// tracking looks for it.
+    fn region_of(clouds: &[PointCloud], markers: bool) -> Option<TurntableRegion> {
+        let config = TurntableConfig { init_frames: clouds.len(), ..Default::default() };
+        let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(200.0, 600.0)), config);
+        if !markers {
+            filter = filter.require_visible_support();
+        }
+        for cloud in clouds {
+            let _ = filter.filter_geometry(FrameGeometry { cloud: cloud.clone(), depth: None, depth_cropped: false });
+        }
+        filter.region().copied()
+    }
+
+    /// Height of the region's plane over the table at the turntable's axis, mm, and its tilt, degrees.
+    fn plane_in_world(region: &TurntableRegion, pose: &Transform) -> (f32, f32) {
+        let r = region_in_frame(*region, pose);
+        (r.offset / r.normal.z, r.normal.z.clamp(-1.0, 1.0).acos().to_degrees())
+    }
+
+    /// 2026-12-22: the disc was looked for with directions counted around the object. With an
+    /// object standing 35 mm off the axis, some of them left gaps in the far side of the rim, too
+    /// little rim was seen, and the plane stayed on the table 8 mm under the disc: the still table
+    /// and the wall behind it then counted as the turning object.
+    #[test]
+    fn an_object_off_the_axis_does_not_hide_the_disc() {
+        for turn in (0..360).step_by(45) {
+            for (elevation, height) in [(28.0, 90.0), (36.0, 110.0)] {
+                let a = 35.0 * Vec2::from_angle((turn as f32 + 70.0).to_radians());
+                let solids = [Solid::Round([0.0; 2], 105.0, 0.0, 8.0), Solid::Round([a.x, a.y], 42.0, 8.0, 8.0 + height)];
+                for (frames, markers) in [(3, true), (1, false)] {
+                    let views: Vec<_> = (0..frames).map(|k| table_scene(&solids, elevation, turn as f32, 100 * turn as u64 + k)).collect();
+                    let clouds: Vec<_> = views.iter().map(|v| v.0.clone()).collect();
+                    let region = region_of(&clouds, markers).expect("region");
+                    let (top, tilt) = plane_in_world(&region, &views[0].1);
+                    assert!((top - 8.0).abs() < 0.5 && tilt < 0.3, "turn {turn}, markers {markers}: plane {top:.2} mm over the table, tilt {tilt:.2} deg");
+                    let axis = views[0].1.transform_point3(region.center).truncate().length();
+                    assert!(axis < 4.0, "turn {turn}, markers {markers}: centre {axis:.1} mm off the axis");
+                }
+            }
+        }
+    }
+
+    /// A scanner held in the hand moves between the pooled frames: the plane must be that of the
+    /// newest frame, not one leaning through three displaced tables.
+    #[test]
+    fn a_moving_scanner_does_not_tilt_the_plane() {
+        let solids = [Solid::Round([0.0; 2], 105.0, 0.0, 8.0), Solid::Round([20.0, 10.0], 40.0, 8.0, 90.0)];
+        for step in [1.5f32, -1.5] {
+            let views: Vec<_> = (0..3).map(|k| table_scene(&solids, 32.0 + step * k as f32, 2.0 * k as f32, k as u64)).collect();
+            let clouds: Vec<_> = views.iter().map(|v| v.0.clone()).collect();
+            let region = region_of(&clouds, true).expect("region");
+            let (top, tilt) = plane_in_world(&region, &views[2].1);
+            assert!((top - 8.0).abs() < 0.5 && tilt < 0.3, "plane {top:.2} mm over the table, tilt {tilt:.2} deg");
+        }
+    }
+
+    /// Without a disc the plane stays on the table, whatever flat face the part has: raising it
+    /// would cut the part up to that face.
+    #[test]
+    fn a_table_without_a_disc_keeps_the_table_plane() {
+        let parts: [(&str, Vec<Solid>); 4] = [
+            ("round part", vec![Solid::Round([0.0; 2], 35.0, 0.0, 80.0)]),
+            ("flat box", vec![Solid::Block([0.0; 2], [130.0, 120.0], 0.0, 25.0)]),
+            ("flat box with a knob", vec![Solid::Block([0.0; 2], [130.0, 120.0], 0.0, 25.0), Solid::Round([10.0; 2], 25.0, 25.0, 65.0)]),
+            ("flat round part", vec![Solid::Round([0.0; 2], 60.0, 0.0, 15.0)]),
+        ];
+        for (name, solids) in &parts {
+            for elevation in [25.0, 35.0, 50.0] {
+                for (frames, markers) in [(3, true), (1, false)] {
+                    let views: Vec<_> = (0..frames).map(|k| table_scene(solids, elevation, 0.0, k)).collect();
+                    let clouds: Vec<_> = views.iter().map(|v| v.0.clone()).collect();
+                    let region = region_of(&clouds, markers).expect("region");
+                    let (top, _) = plane_in_world(&region, &views[0].1);
+                    assert!(top.abs() < 0.5, "{name}, {elevation} deg, markers {markers}: plane {top:.2} mm over the table");
+                }
+            }
+        }
+    }
+
+    /// The plane goes to the disc, thin or thick, and never on to a flat face of the part on it.
+    #[test]
+    fn a_disc_is_found_under_flat_parts() {
+        for (radius, top) in [(105.0, 5.0), (80.0, 5.0), (105.0, 15.0), (125.0, 30.0)] {
+            let parts: [(&str, Vec<Solid>); 4] = [
+                ("round part", vec![Solid::Round([0.0; 2], 35.0, top, top + 80.0)]),
+                ("flat box with a knob", vec![Solid::Block([0.0; 2], [100.0, 90.0], top, top + 25.0), Solid::Round([10.0; 2], 25.0, top + 25.0, top + 65.0)]),
+                ("flat round part with a knob", vec![Solid::Round([0.0; 2], 60.0, top, top + 20.0), Solid::Round([5.0; 2], 22.0, top + 20.0, top + 65.0)]),
+                ("thin round part with a knob", vec![Solid::Round([0.0; 2], 60.0, top, top + 6.0), Solid::Round([5.0; 2], 22.0, top + 6.0, top + 65.0)]),
+            ];
+            for (name, solids) in &parts {
+                let solids: Vec<_> = solids.iter().copied().chain([Solid::Round([0.0; 2], radius, 0.0, top)]).collect();
+                for elevation in [35.0, 50.0] {
+                    let views: Vec<_> = (0..3).map(|k| table_scene(&solids, elevation, 0.0, k)).collect();
+                    let clouds: Vec<_> = views.iter().map(|v| v.0.clone()).collect();
+                    let region = region_of(&clouds, true).expect("region");
+                    let (height, _) = plane_in_world(&region, &views[0].1);
+                    assert!((height - top).abs() < 0.5, "{name} on a disc R {radius} h {top}, {elevation} deg: plane {height:.2} mm over the table");
+                }
+            }
+        }
+    }
+
+    /// A marker pass on the simulator's turntable whose region was wrong at first: `shift` mm
+    /// above the disc's top. Returns the plane's height over the disc's top at the end, and the
+    /// share of the fused points that lies off the turntable.
+    fn marker_pass_from_a_wrong_region(shift: f32) -> (f32, f32) {
+        use scancraft_driver::mock::{MockDevice, MockMotion};
+        let config = scancraft_driver::ScanConfig {
+            turntable_mode: scancraft_driver::TurntableMode::TurntableContinuous,
+            tracking: scancraft_driver::TrackingMode::Marker,
+            color_texture: false,
+            ..Default::default()
+        };
+        let motion = MockMotion { table_markers: 13, ..Default::default() };
+        let options = crate::PipelineOptions { laser: crate::LaserPlanesChoice::Online, ..Default::default() };
+        let mut pipeline = crate::pipeline_with(&config, 250.0, 500.0, &options).unwrap();
+        let truth = MockDevice::scan_truth(&config, &motion, 1);
+        let top = region_in_frame(TurntableRegion { normal: Vec3::Z, offset: 0.0, center: Vec3::ZERO, radius_mm: 145.0, height_mm: 120.0, plane_margin_mm: 3.0 }, &truth.inverse());
+        let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(250.0, 500.0)), TurntableConfig::default());
+        filter.region = Some(TurntableRegion { offset: top.offset + shift, center: top.center + top.normal * shift, ..top });
+        filter.pending_anchor = true;
+        pipeline.depth = Box::new(filter);
+        let mut tracker = Tracker::with_config(scancraft_slam::TrackerConfig { fusion_voxel_mm: 1.0, ..Default::default() });
+        let mut to_disc = None;
+        for i in 1..=40 {
+            let status = pipeline.process(&MockDevice::scan_frame(&config, &motion, i), &mut tracker);
+            if let Some(s) = status.filter(|s| !matches!(s.state, TrackingState::Lost | TrackingState::Idle) && to_disc.is_none()) {
+                to_disc = Some(crate::compose(&MockDevice::scan_truth(&config, &motion, i), &s.current_pose.inverse()));
+            }
+        }
+        let to_disc = to_disc.expect("tracked");
+        let fused = tracker.fused_points();
+        let off = fused.iter().filter(|p| {
+            let q = to_disc.transform_point3(Vec3::from(p.position));
+            q.z < -4.0 || q.truncate().length() > 110.0
+        }).count();
+        let region = pipeline.turntable_region().expect("region");
+        (region.height_of(top.center) * -1.0, off as f32 / fused.len().max(1) as f32)
+    }
+
+    /// 2026-12-22: the marker tracker noticed after five frames that the region's plane carries
+    /// none of the stickers that turn, but the crop kept the region for the whole pass.
+    #[test]
+    fn turning_stickers_correct_a_region_on_the_table() {
+        let (height, off) = marker_pass_from_a_wrong_region(-8.0);
+        assert!(height.abs() < 1.0, "plane {height:.2} mm over the disc");
+        assert!(off < 0.10, "{:.1} % of the cloud is off the turntable", 100.0 * off);
+    }
+
+    /// The same for a region on a flat face of the part: the stickers below it turn too, so what
+    /// they stick to belongs to the object.
+    #[test]
+    fn turning_stickers_lower_a_region_on_the_part() {
+        let (height, _) = marker_pass_from_a_wrong_region(20.0);
+        assert!(height.abs() < 1.0, "plane {height:.2} mm over the disc");
+    }
+
     fn unsupported_layers(front: usize, rear: usize) -> FrameGeometry {
         let config = TurntableConfig { init_frames: 1, ..Default::default() };
         let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(200., 600.)), config).require_visible_support();
@@ -2834,7 +3260,7 @@ mod tests {
         let sensor_at_platter = Vec3::Y * 300.0 + rotation * (Vec3::Z * (top - aim));
         let normal = rotation * Vec3::Z;
         let plane = Plane { normal, d: -normal.dot(sensor_at_platter) };
-        let result = region_on_plane(&points, &TurntableConfig::default(), true, plane).expect("visible platter and skirt");
+        let result = region_on_plane(&points, &points, &TurntableConfig::default(), Proof::Support, plane).expect("visible platter and skirt");
         assert!(result.region.height_of(sensor_at_platter).abs() < 1.0);
     }
 

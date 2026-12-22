@@ -179,6 +179,10 @@ pub trait DepthSource: Send {
     /// sensor-motion-compensated volume before registration.
     fn needs_line_crop(&self) -> bool { false }
     fn observe_line_support(&mut self, _markers: &scancraft_markers::MarkerTracker) {}
+    /// Turntable capture with markers: whether the markers that turn with the object agree with
+    /// the capture volume. If the marker tracker refused it (its plane carries none of them), a
+    /// volume they do agree with replaces it. `pose`: this frame's, fixed by the markers.
+    fn review_region(&mut self, _markers: &scancraft_markers::MarkerTracker, _pose: Transform) {}
     fn crop_unplaced_lines(&self, _cloud: &PointCloud) -> PointCloud { PointCloud::new() }
     /// Marker-led laser passes wait for this frame's marker fit before cutting the lines.
     fn crop_lines(&mut self, _cloud: &mut PointCloud, _markers: &scancraft_markers::MarkerTracker, _pose: Transform) {}
@@ -1080,6 +1084,9 @@ impl PassPipeline {
         // A held scanner: the capture volume follows the table (for the next frame's depth).
         if let Some(p) = self.pose.as_ref() {
             self.depth.set_sensor_motion(p.scene_motion());
+        }
+        if let (Some(markers), Some(h)) = (self.pose.as_ref().and_then(|p| p.marker_tracker()), hint.filter(|h| h.kind == HintKind::Fixed)) {
+            self.depth.review_region(markers, h.pose);
         }
         if self.depth.needs_line_crop() {
             let markers = self.pose.as_ref().and_then(|p| p.marker_tracker());

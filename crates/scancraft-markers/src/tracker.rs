@@ -841,6 +841,12 @@ impl MarkerTracker {
         }
     }
 
+    /// Turntable passes: the region given last does not carry the markers on its top, so it was
+    /// not used ([`crate::split::SceneSplit::region_refused`]).
+    pub fn turntable_region_refused(&self) -> bool {
+        self.split.as_ref().is_some_and(|s| s.region_refused())
+    }
+
     /// Turntable passes: sensor_start <- sensor_now, measured by the static table's markers
     /// (about identity on a tripod), from the first frame it was measured on; `None` before.
     pub fn scene_motion(&self) -> Option<Transform> {
