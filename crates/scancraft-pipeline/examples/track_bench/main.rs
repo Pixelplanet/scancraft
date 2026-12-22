@@ -386,7 +386,7 @@ fn run(cases: &[Case], args: &Args) -> Results {
     names.extend(cases.iter().filter_map(map_key).map(|k| k.0));
     let motions: Vec<Motion> = cases::MOTIONS
         .into_iter()
-        .chain([cases::CHECK_MOTION])
+        .chain(cases::EXTRA_MOTIONS.iter().copied())
         .filter(|m| names.contains(m))
         .map(cases::motion)
         .collect();

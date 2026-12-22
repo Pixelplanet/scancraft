@@ -361,7 +361,13 @@ pub enum Shape {
     Desk,
     /// Turntable disc and a vase without flutes.
     SmoothVase,
+    /// The same with the vase standing at [`CLOSE_VASE_AT`].
+    #[allow(dead_code)]
+    CloseVase,
 }
+
+/// Where the vase of [`Shape::CloseVase`] stands on the disc, mm.
+pub const CLOSE_VASE_AT: [f64; 2] = [40.0, 0.0];
 
 /// The turntable's rim outwards and everything below its top: the static table and wall.
 pub fn is_scenery(p: DVec3) -> bool {
@@ -376,6 +382,11 @@ impl Shape {
         let disc = cylinder(p.x.hypot(p.y) - 105.0, p.z, -8.0, 0.0);
         match self {
             Shape::SmoothVase => [disc, f64::INFINITY, f64::INFINITY, vase(p, 0.0)],
+            Shape::CloseVase => {
+                let [x, y] = CLOSE_VASE_AT;
+                let at = p - DVec3::new(x, y, 0.0);
+                [disc, f64::INFINITY, f64::INFINITY, vase(at, 0.0)]
+            }
             Shape::Desk => [
                 disc,
                 cylinder((p.x - 66.0).hypot(p.y - 14.0) - 21.0, p.z, 0.0, 76.0),

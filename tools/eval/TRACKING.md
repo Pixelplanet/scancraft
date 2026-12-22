@@ -109,9 +109,11 @@ In no set, only reachable with `--cases`:
 
 - `check-marker-table-91` repeats a row of `crates/scancraft-pipeline/examples/turntable_markers.rs`, to
   compare the two;
-- `color-nosupport-table-normal` and `color-nosupport-vase` tell the pipeline that there is no turntable
+- `color-nosupport-table-normal`, `-vase` and `-close` tell the pipeline that there is no turntable
   plane. The colour + geometry options (`--tune`) act on nothing else, and in the other cases the plane
-  is always found, so `--tune` changes no other result;
+  is always found, so `--tune` changes no other result. Only `-close` is a fair test of them: the camera
+  is near and the vase fills the picture. In the other two the still table and wall fill most of it, and
+  the pass takes the object for still. `-close` needs a commit that has the options;
 - any noisy case with `-clean` appended, to see whether the noise or the motion makes it hard.
 
 ### Adding a case

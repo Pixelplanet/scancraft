@@ -3,6 +3,9 @@
 //! A motion is rendered once, with depth, IR pair and colour, and shared by all cases on it. Every
 //! case gets private copies of the frames with only the streams its mode uses.
 
+// `colour_geometry` is set by tools/eval/track.sh on commits that have those options.
+#![allow(unexpected_cfgs)]
+
 use crate::metrics::{self, Anchor, Outcome, PassRun, Pose, Shape, Stored};
 use crate::noise;
 use glam::{DVec3, Quat, Vec3};
@@ -94,6 +97,16 @@ pub const MOTIONS: [&str; 16] = [
 ];
 /// Only for the comparison with `examples/turntable_markers.rs`.
 pub const CHECK_MOTION: &str = "check-table-91";
+/// A vase without flutes that fills the picture, as an operator frames a part: camera at 150 mm
+/// (the framing of the colour + geometry stage's own scenes). Only in builds that have that stage.
+#[cfg(colour_geometry)]
+pub const CLOSE_MOTION: &str = "close";
+/// Motions of cases in no set.
+pub const EXTRA_MOTIONS: &[&str] = &[
+    CHECK_MOTION,
+    #[cfg(colour_geometry)]
+    CLOSE_MOTION,
+];
 
 /// The frames of a 1 degree turntable motion an uneven turn shows: 0 to 4 degrees per frame with
 /// two stops of ten frames.
@@ -239,6 +252,24 @@ pub fn motion(name: &str) -> Motion {
             2.0,
         ),
         CHECK_MOTION => (CHECK_MOTION, Tripod, Normal, TABLE, table(2.0), 91, 2.0),
+        #[cfg(colour_geometry)]
+        CLOSE_MOTION => (
+            CLOSE_MOTION,
+            Tripod,
+            Slow,
+            TABLE,
+            MockMotion {
+                smooth_textured_vase: true,
+                vase_offset_mm: metrics::CLOSE_VASE_AT.map(|v| v as f32),
+                spin_cue_only_on_object: true,
+                texture_cell_mm: 12.0,
+                texture_contrast: 0.2,
+                camera_distance_mm: Some(150.0),
+                ..table(0.5)
+            },
+            240,
+            0.5,
+        ),
         other => panic!("no motion '{other}'"),
     };
     let sources = if name == "uneven" {
@@ -248,7 +279,7 @@ pub fn motion(name: &str) -> Motion {
     };
     let name = MOTIONS
         .into_iter()
-        .chain([CHECK_MOTION])
+        .chain(EXTRA_MOTIONS.iter().copied())
         .find(|m| *m == name)
         .expect("listed above");
     let covered = if name == "covered" { 100..130 } else { 0..0 };
@@ -280,6 +311,10 @@ impl Motion {
     }
 
     pub fn shape(&self) -> Shape {
+        #[cfg(colour_geometry)]
+        if self.name == CLOSE_MOTION {
+            return Shape::CloseVase;
+        }
         if self.mock.smooth_textured_vase {
             Shape::SmoothVase
         } else {
@@ -289,6 +324,11 @@ impl Motion {
 
     /// The scan's depth window, mm.
     pub fn window(&self) -> (f32, f32) {
+        #[cfg(colour_geometry)]
+        if self.name == CLOSE_MOTION {
+            // The usual far limit, scaled from the usual 330 mm; near enough not to cut the vase.
+            return (80.0, 227.0);
+        }
         if self.is_turntable() {
             (250.0, 500.0)
         } else {
@@ -673,7 +713,13 @@ pub fn extra_cases() -> Vec<Case> {
         noisy: false,
         quick: false,
     }];
-    for motion in ["table-normal", "vase"] {
+    let nosupport = [
+        "table-normal",
+        "vase",
+        #[cfg(colour_geometry)]
+        CLOSE_MOTION,
+    ];
+    for motion in nosupport {
         cases.push(Case {
             name: format!("color-nosupport-{motion}"),
             track: Track::ColorNoSupport,
@@ -731,7 +777,7 @@ pub fn check_tune(spec: &str) -> Result<(), String> {
 }
 
 /// `track.sh` sets `colour_geometry` when the pipeline has the option.
-#[allow(unexpected_cfgs, unused_variables)]
+#[allow(unused_variables)]
 fn apply_tune(options: &mut PipelineOptions, spec: &str) -> Result<(), String> {
     #[cfg(colour_geometry)]
     {
@@ -746,7 +792,7 @@ fn apply_tune(options: &mut PipelineOptions, spec: &str) -> Result<(), String> {
 }
 
 /// Tells the pipeline there is no turntable plane (an option as old as the colour + geometry ones).
-#[allow(unexpected_cfgs, unused_variables)]
+#[allow(unused_variables)]
 fn force_no_support(options: &mut PipelineOptions) -> Result<(), String> {
     #[cfg(colour_geometry)]
     {
