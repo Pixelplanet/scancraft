@@ -46,8 +46,16 @@ surface; the list's order is the areas' numbers. A file that cannot be read stop
 A detail pass cannot be placed better than the rough scan is at that spot. Fusing took 0.7 s, a
 placement about 1 s.
 
+## Files written by the headset app
+
+Three scans of the public Lounge room recording, written by the headset app under a simulated
+headset with areas of 98 to 971 spots, import with their areas in the right place. The view used to
+cut off everything beyond 5 m, so room scans stayed invisible; it now reaches 100 m.
+
 ## Limits
 
+- Merge takes only the object of each pass by default. For a room, turn on the whole scene in the
+  Align settings.
 - Align Here searches in the ball round the whole area: for a large or long area, scan it as one
   piece, or paint several smaller ones. Only areas up to 70 mm radius were tried.
 - An area needs shape: at the box's corner (three equal faces), on the ball and on the flat
