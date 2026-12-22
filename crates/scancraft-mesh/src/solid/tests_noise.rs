@@ -237,3 +237,16 @@ fn a_rough_solid_is_put_onto_its_data() {
     eprintln!("crest of the ridge, median height error: {:+.3} mm as solved, {:+.3} mm on the data ({} vertices moved)", without.0, with.0, with.1);
     assert!(with.1 > 100 && with.0.abs() < without.0.abs() - 0.01, "{without:?} -> {with:?}");
 }
+
+/// In a cloud of a laser pass and a rougher Full-field pass, layers are told apart by the noise of
+/// most of it, but the smoothing radius follows the laser's.
+#[test]
+fn the_smoother_part_of_a_mixed_cloud_sets_the_smoothing() {
+    let mut rng = Gauss(29);
+    let mut cloud = sheet(|_, _| 0.0, 40.0, 0.5, 0.25, 1.0, &mut rng);
+    cloud.retain(|(p, _)| p.x > 10.0);
+    cloud.extend(sheet(|_, _| 0.0, 40.0, 0.35, 0.05, 1.0, &mut rng).into_iter().filter(|(p, _)| p.x < 10.0));
+    let (p, n): (Vec<Vec3>, Vec<Vec3>) = cloud.into_iter().unzip();
+    let (smooth, most) = prep::sheet_noise_range(&p, &n);
+    assert!(smooth < 0.06 && most > 0.15, "{smooth} / {most}");
+}

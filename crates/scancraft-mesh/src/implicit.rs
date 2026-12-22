@@ -38,7 +38,7 @@
 //! Normal convention as in [`crate::marching_cubes`]: normals face away from the interior.
 
 use crate::marching_cubes::{filter_components, CORNERS, EDGES};
-use crate::solid::prep::{layer_gap, sheet_noise};
+use crate::solid::prep::{layer_gap, sheet_noise_range};
 use crate::solid::trace;
 use crate::tables::{EDGE_TABLE, TRI_TABLE};
 use glam::{IVec3, Vec3};
@@ -1520,6 +1520,11 @@ fn refine_curved_edges(vertices: &mut Vec<Point3D>, tris: &[[u32; 3]], field: &F
     out
 }
 
+/// The support radius is at least this many times the noise of the cloud's smoother part
+/// ([`sheet_noise_range`]): a point's own error has to average out over the points within it. In a
+/// Full-field cloud (0.25 mm noise) 2.3 mm instead of 1.9; no change below 0.1 mm of noise.
+const SUPPORT_NOISE: f32 = 14.0;
+
 /// The oriented points the field is built over (layer filter, normal refit and smoothing, outlier
 /// passes), with the point spacing and the support radius; `None` with too few usable points.
 fn field_points(cloud: &PointCloud, config: &SurfaceConfig, stats: &mut SurfaceStats) -> Option<(PointGrid, f32, f32)> {
@@ -1549,17 +1554,18 @@ fn field_points(cloud: &PointCloud, config: &SurfaceConfig, stats: &mut SurfaceS
     };
     let spacing = point_spacing(&PointGrid::new(pts.clone(), probe_cell));
     stats.point_spacing_mm = spacing;
-    let h = (config.detail * spacing).max(1.5 * config.cell_mm).max(1e-3);
-    let layer_noise = {
+    let reach = (config.detail * spacing).max(1.5 * config.cell_mm).max(1e-3);
+    let (smooth_noise, layer_noise) = {
         let (pos, normals): (Vec<Vec3>, Vec<Vec3>) = pts.iter().map(|p| (p.0, p.1)).unzip();
-        sheet_noise(&pos, &normals)
+        sheet_noise_range(&pos, &normals)
     };
+    let h = reach.max(SUPPORT_NOISE * smooth_noise);
     stats.layer_noise_mm = layer_noise;
     stats.support_radius_mm = h;
     let mut grid = PointGrid::new(pts, h);
     if config.outlier_sigma > 0.0 {
         trace::step("field: input", || grid.p.iter().copied().zip(grid.n.iter().copied()));
-        let keep = if trace::skipped("field: dense layers") { vec![true; grid.p.len()] } else { dense_layers(&grid, 1.5 * spacing, 1.25 * h, spacing, layer_noise) };
+        let keep = if trace::skipped("field: dense layers") { vec![true; grid.p.len()] } else { dense_layers(&grid, 1.5 * spacing, 1.25 * reach, spacing, layer_noise) };
         let kept: Vec<(Vec3, Vec3, f32)> = (0..grid.p.len()).filter(|&i| keep[i]).map(|i| (grid.p[i], grid.n[i], grid.w[i])).collect();
         stats.removed_outliers = grid.p.len() - kept.len();
         if stats.removed_outliers > 0 {

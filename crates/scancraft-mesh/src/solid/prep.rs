@@ -67,8 +67,16 @@ pub mod trace {
 /// One number for the whole cloud (or scan), never a local one: a rough spot in a clean cloud must
 /// not relax the tests that are there to find it.
 pub(crate) fn sheet_noise(pos: &[Vec3], normals: &[Vec3]) -> f32 {
+    sheet_noise_range(pos, normals).1
+}
+
+/// [`sheet_noise`], and before it the noise of the cloud's smoother part (the 20th percentile
+/// instead of the median: in one scan about three quarters of it). In a cloud of a laser and a Full-field
+/// pass that part is the laser's: what smooths follows it, so that the rough pass does not cost
+/// the fine one its detail.
+pub(crate) fn sheet_noise_range(pos: &[Vec3], normals: &[Vec3]) -> (f32, f32) {
     if pos.len() < 100 {
-        return 0.0;
+        return (0.0, 0.0);
     }
     let grid = PointGrid::new(pos, NOISE_RADIUS_MM);
     let step = pos.len().div_ceil(NOISE_SAMPLES);
@@ -118,9 +126,10 @@ pub(crate) fn sheet_noise(pos: &[Vec3], normals: &[Vec3]) -> f32 {
         .filter(|s| *s >= NOISE_COMPUTED_MM)
         .collect();
     if rms.len() < 50 {
-        return 0.0;
+        return (0.0, 0.0);
     }
-    median_of(&mut rms)
+    rms.sort_unstable_by(f32::total_cmp);
+    (rms[rms.len() / 5], rms[rms.len() / 2])
 }
 
 /// The standard deviation of the points (u, v, z) about their least-squares plane z = a + b u + c v
