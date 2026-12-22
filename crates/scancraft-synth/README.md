@@ -259,6 +259,31 @@ where the pipeline falls short now; `synth_catalogue` (ignored) runs the whole c
 `SCANCRAFT_SYNTH_DATA` and fails when a scene fails more features or passes fewer probes than on
 2026-11-28, or Make Solid is not watertight.
 
+## Surfels against the TSDF (`synth_tsdf`)
+
+`synth_tsdf` compares the fusion the app uses today with the volume of `scancraft-tsdf`, on single
+depth frames instead of finished passes:
+
+- **Frames** (`src/depth_frames.rs`): rays cast from 40 to 170 viewpoints, then depth noise, pose
+  error, drift, badly placed frames, mixed pixels at edges and a background, each set by the case.
+- **Arms** (`src/tsdf_compare.rs`): the app's tracker with marker poses plus Reconstruct (at the app's
+  defaults, High Detail, a finer cell, and without the marker fusion rules), and the TSDF meshed
+  directly or through Reconstruct. Every arm gets the same frames; the TSDF fuses exactly those the
+  tracker stored. Surfel arms are scored with the better of the two confidences a cloud can carry.
+- **Score** (`src/outer.rs`): only where at least three frames saw the true surface. Distance of the
+  outermost mesh surface, coverage, open edges, false surface outside and inside, doubled layers.
+- **Rule** (`src/tsdf_verdict.rs`): paired differences per seed against the best surfel arm. A bound
+  its standard error leaves open asks for more seeds, up to 24.
+
+```bash
+# Seeds 1-8 are for calibration, a gate starts at 201. Finished runs are skipped.
+cargo run --release -p scancraft-synth --example synth_tsdf -- --out <dir> --cases 2,3,12 --seeds 1
+cargo run --release -p scancraft-synth --example synth_tsdf -- --out <dir> --gate
+```
+
+The simulated tracker refuses a frame only if it contradicts the model by more than 8 mm, as in the
+app, so the frames placed 1.5 and 4.7 mm off (cases 7 and 8) reach every arm.
+
 ## Plane Cut check (`synth_plane_cut`)
 
 The Clean stage's Plane Cut as the app runs it on an imported, unplaced pass

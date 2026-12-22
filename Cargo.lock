@@ -7243,6 +7243,8 @@ dependencies = [
  "scancraft-fusion",
  "scancraft-io",
  "scancraft-mesh",
+ "scancraft-slam",
+ "scancraft-tsdf",
  "serde",
  "serde_json",
 ]

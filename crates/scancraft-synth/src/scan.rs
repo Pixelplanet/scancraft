@@ -127,7 +127,7 @@ pub fn march(f: &impl Fn(DVec3) -> f64, o: DVec3, d: DVec3, t0: f64, t1: f64) ->
     None
 }
 
-fn ray_box(o: DVec3, d: DVec3, lo: DVec3, hi: DVec3) -> Option<(f64, f64)> {
+pub(crate) fn ray_box(o: DVec3, d: DVec3, lo: DVec3, hi: DVec3) -> Option<(f64, f64)> {
     let mut t0: f64 = 0.0;
     let mut t1 = f64::INFINITY;
     for i in 0..3 {

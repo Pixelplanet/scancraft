@@ -13,10 +13,12 @@
 //! [`score::score`] checks a mesh against the scene's `truth.json`. See `README.md`.
 
 pub mod app_pipeline;
+pub mod depth_frames;
 pub mod eval;
 pub mod loops;
 pub mod memory;
 pub mod mkf;
+pub mod outer;
 pub mod realism;
 pub mod rng;
 pub mod run;
@@ -26,6 +28,8 @@ pub mod scenes;
 pub mod score;
 pub mod sdf;
 pub mod truth;
+pub mod tsdf_compare;
+pub mod tsdf_verdict;
 pub mod write;
 
 pub use scan::{scan_pass, PassScan, PointKind, ScanPoint};

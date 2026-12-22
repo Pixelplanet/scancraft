@@ -108,6 +108,17 @@ impl MeshIndex {
 
     /// Signed positions t (|t| <= range) where the line p + t n crosses the mesh.
     pub fn crossings(&self, p: DVec3, n: DVec3, range: f64) -> Vec<f64> {
+        self.crossings_where(p, n, range, |_| true)
+    }
+
+    /// [`crossings`](Self::crossings) of the triangles that face the way of `n` (unit length):
+    /// the cosine between their normal and `n` is at least `min_dot`.
+    pub fn crossings_facing(&self, p: DVec3, n: DVec3, range: f64, min_dot: f64) -> Vec<f64> {
+        self.crossings_where(p, n, range, |area| area.dot(n) >= min_dot * area.length())
+    }
+
+    /// `keep` gets a triangle's normal, as long as twice its area.
+    fn crossings_where(&self, p: DVec3, n: DVec3, range: f64, keep: impl Fn(DVec3) -> bool) -> Vec<f64> {
         let (e0, e1) = (p - n * range, p + n * range);
         let mut out: Vec<f64> = self
             .candidates(e0.min(e1), e0.max(e1))
@@ -117,7 +128,7 @@ impl MeshIndex {
                 let (ab, ac) = (b - a, c - a);
                 let h = n.cross(ac);
                 let det = ab.dot(h);
-                if det.abs() < 1e-12 {
+                if det.abs() < 1e-12 || !keep(ab.cross(ac)) {
                     return None;
                 }
                 let s = p - a;
@@ -133,6 +144,11 @@ impl MeshIndex {
             .collect();
         out.sort_by(f64::total_cmp);
         out
+    }
+
+    /// The triangles' corners, in the mesh's order.
+    pub fn triangles(&self) -> &[[DVec3; 3]] {
+        &self.tris
     }
 }
 
@@ -267,5 +283,8 @@ mod tests {
         let c = index.crossings(DVec3::new(1.0, 1.0, 0.25), DVec3::Z, 2.0);
         assert_eq!(c.len(), 1);
         assert!((c[0] + 0.25).abs() < 1e-9);
+        // The triangle faces +z.
+        assert_eq!(index.crossings_facing(DVec3::new(1.0, 1.0, 0.25), DVec3::Z, 2.0, 0.3), c);
+        assert!(index.crossings_facing(DVec3::new(1.0, 1.0, 0.25), -DVec3::Z, 2.0, 0.3).is_empty());
     }
 }
