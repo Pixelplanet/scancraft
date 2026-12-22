@@ -362,13 +362,13 @@ fn run(o: &Options) -> Result<(), String> {
             println!("Stickers listed twice and joined: {}. Largest sticker shift {:.3} mm (RMS {:.3} mm).", r.joined, r.max_sticker_shift_mm, r.rms_sticker_shift_mm);
             println!("Surface moved {:.3} mm (median frame), {:.3} mm (largest); largest turn {turn:.3} deg.", applied.median_shift_mm, applied.max_shift_mm);
             println!(
-                "Of {} stored frames: {} corrected from their neighbours in time, {} at a jump (nearer neighbour used), {} before the first or after the last solved frame, {} in gaps over 0.4 s.",
+                "Of {} stored frames: {} got the correction worked out for their time, {} were at a jump (that of the nearer frame used), {} before the first or after the last solved frame; {} were in gaps over 0.4 s.",
                 applied.frames, applied.between, applied.jumps, applied.ends, applied.long_gaps
             );
             let recorded: HashSet<u64> = pass.observations.iter().map(|f| f.frame_index).collect();
             let unrecorded = pass.stored.iter().filter(|i| !recorded.contains(i)).count();
             if unrecorded > 0 {
-                println!("{unrecorded} stored frames have no sticker sightings on record: they move with their neighbours, but an error of their own stays.");
+                println!("Stored frames without sticker sightings on record: {unrecorded}. They move with their neighbours, but an error of their own stays.");
             }
             if corrections.disagreeing > 0 {
                 println!("{} frames with only three stickers disagreed with their neighbours and got the neighbours' correction.", corrections.disagreeing);
