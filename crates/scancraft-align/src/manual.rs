@@ -512,10 +512,12 @@ fn joined(targets: &[PassCloud]) -> PassCloud {
 const SAME_DEG: f32 = 1.5;
 const SAME_MM: f32 = 2.0;
 
-/// How far from the hand placement [`places_near`] looks, mm, and in what steps.
+/// How far from the hand placement [`places_near`] looks, mm.
 const NEAR_MM: i32 = 10;
 /// How many of the places it finds are fitted.
 const NEAR_PLACES: usize = 6;
+/// Two surfaces this far apart disagree there, mm.
+const NEAR_TOLERANCE_MM: f32 = 0.3;
 
 /// The places within [`NEAR_MM`] of the hand placement where the detail of both passes agrees, for
 /// a pass that a fit has already turned right (`fitted`) but may have slid along a row of holes or
@@ -552,9 +554,6 @@ fn places_near(src: &[Oriented], tgt: &[Oriented], fitted: &Transform, at: Vec3,
     peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
     peaks.into_iter().take(NEAR_PLACES).map(|(_, k)| pose(k)).collect()
 }
-
-/// Two surfaces this far apart disagree ([`places_near`]), mm.
-const NEAR_TOLERANCE_MM: f32 = 0.3;
 
 /// Fits `source` to the placed passes `targets` (all in the target frame) from the hand placement
 /// `start`. `before` is where the pass was before a flip, `None` for Move / Turn.

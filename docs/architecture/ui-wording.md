@@ -74,6 +74,7 @@ A disabled button, ribbon button or menu entry always says why in its tooltip.
 | **Two Sides** | Placing the selected pass as the other side of a wall whose thickness the user gives. | "Offset align" |
 | **Fit from here** | The checkbox of Flip and Move / Turn: on, Apply fits the surfaces from where the pass is shown; off, the pass stays exactly there. | "Snap", "Auto-fit" |
 | **By hand** | The method of a pass placed with Flip, Move / Turn or Two Sides. A placement no fit confirmed is a guess, never Good: "Placed by hand · check it in the view", in the status line "Scan 2 is placed by hand". | "Manual" |
+| **Nearest to yours** | The first placement of a fit from where the user put the pass, when another one fits as well: "Placement 1 of 2 · nearest to yours". It need not be the best one. The other reads "84 %", or "scores higher" (never more than 100 %), and "Ambiguous · another placement fits better". | "Best" |
 | **Apply / Cancel** | A tool card that changes points or the mesh. Apply runs the tool with the settings shown. | not "OK" |
 | **Connect, Export, Save, Align** | Cards whose action has its own name use it as the primary button. | |
 | **Orient** | Turning and moving the whole project frame so the model sits square to the world axes, base on the grid. Not "align" — alignment places passes onto each other. | Auto Orient, Orient by Datums, "orient the project" |
