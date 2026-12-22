@@ -20,6 +20,12 @@ const PERIOD_MS: u64 = 66;
 /// Background fusion is waited for this often: its queue has no limit, and dense marker passes
 /// hand it every frame.
 const FLUSH_EVERY: usize = 20;
+/// After this many lost frames in a row, only every [`LOST_STRIDE`]-th frame is fed until the
+/// tracker finds something. The search for a lost pose takes seconds per frame, so on a scanner
+/// most frames would be left out there too (a slow consumer gets the newest frame); feeding all of
+/// them made the few hopeless cases take longer than all others together.
+pub const LOST_PATIENCE: usize = 30;
+pub const LOST_STRIDE: usize = 5;
 /// Clean frames that decide which surface a pass should cover.
 const COVERAGE_VIEWS: usize = 24;
 
@@ -736,7 +742,14 @@ pub fn run_pass<'a>(case: &Case, scene: &'a Scene, cells: &'a [DVec3], map: Opti
         tracker.flush();
         fusion_wait_ms += start.elapsed().as_secs_f64() * 1000.0;
     };
+    // Lost frames in a row, and how many frames to leave out before the next one.
+    let (mut lost_run, mut leave_out) = (0usize, 0usize);
     for k in 0..n {
+        if leave_out > 0 && !feed.dropped[k] && !motion.covered.contains(&k) {
+            leave_out -= 1;
+            outcomes[k] = Outcome::LeftOut;
+            continue;
+        }
         let Some(frame) = feed.frame(k) else { continue };
         let volume_before = pipeline.selects_volume();
         let start = Instant::now();
@@ -751,6 +764,15 @@ pub fn run_pass<'a>(case: &Case, scene: &'a Scene, cells: &'a [DVec3], map: Opti
                 TrackingState::Tracking | TrackingState::Slow => Outcome::Tracked(Pose::of(&s.current_pose)),
             },
         };
+        match outcomes[k] {
+            Outcome::Lost => lost_run += 1,
+            Outcome::Tracked(_) => lost_run = 0,
+            _ => {}
+        }
+        // (A re-located pose has to be confirmed by the very next frame.)
+        if lost_run >= LOST_PATIENCE && !tracker.has_unconfirmed() {
+            leave_out = LOST_STRIDE - 1;
+        }
         if !volume_before && pipeline.selects_volume() {
             // Auto motion found a turntable: the capture so far is gone, a new world starts.
             for o in outcomes[..=k].iter_mut().filter(|o| !matches!(o, Outcome::Dropped | Outcome::Blanked)) {

@@ -103,6 +103,8 @@ pub enum Outcome {
     /// A status, but no pose yet.
     Idle,
     Lost,
+    /// Not fed because the pass had been lost for long (`cases::LOST_PATIENCE`): lost too.
+    LeftOut,
     Tracked(Pose),
 }
 
@@ -205,6 +207,7 @@ pub fn score(run: &PassRun) -> Value {
         "frames_blanked": blanked,
         "frames_skipped": count(|o| *o == Outcome::Skipped),
         "frames_rolled_back": rolled_back,
+        "frames_left_out": count(|o| *o == Outcome::LeftOut),
         "tracked_share": share(tracked.len(), fed - blanked - rolled_back),
         "first_pose_frame": first.map(|k| k + 1),
         "lost": lost,
@@ -250,7 +253,7 @@ fn lost_frames(outcomes: &[Outcome]) -> (usize, usize) {
     let (mut lost, mut run, mut longest) = (0, 0, 0);
     for o in outcomes {
         match o {
-            Outcome::Lost => {
+            Outcome::Lost | Outcome::LeftOut => {
                 lost += 1;
                 run += 1;
                 longest = longest.max(run);
@@ -468,6 +471,7 @@ pub fn trace(run: &PassRun) -> String {
         let (state, error) = match o {
             Outcome::Tracked(p) => ("tracked", Some(pose_error(&a.then(p), &run.truth[k]))),
             Outcome::Lost => ("lost", None),
+            Outcome::LeftOut => ("left_out", None),
             Outcome::Idle => ("idle", None),
             Outcome::Skipped => ("skipped", None),
             Outcome::Blanked => ("blanked", None),

@@ -1,0 +1,121 @@
+# Tracking benchmark (`tools/eval/track.sh`)
+
+Runs every tracking mode on simulated passes with sensor noise, scores each pass against the exact
+truth and writes numbers that another run can be compared with. Use it before and after a change to
+tracking, markers, colour tracking or fusion. It needs no scanner, GPU or recording.
+
+**Good numbers do not replace a live test** (see [Limits](#limits)).
+
+## Run and compare
+
+```bash
+git stash    # or a worktree of the base commit
+tools/eval/track.sh --out "$HOME/eval/track-base"
+git stash pop
+tools/eval/track.sh --out "$HOME/eval/track-mine"
+python3 tools/eval/track_compare.py "$HOME/eval/track-base" "$HOME/eval/track-mine"
+```
+
+`track.sh` measures the worktree it runs in. `--quick` takes a few cases of every mode, `--cases A,B`
+only the named ones (`--list` shows the names), `--trace` adds one CSV per case with a line per
+frame. All options: `track.sh --help`.
+
+`track_compare.py` prints what became worse, then what became better, as Markdown tables. Exit 0: no
+limit crossed. 1: a limit crossed, or a case is missing. 2: the runs cannot be compared, because the
+set, the seed, the noise or a simulated scene (`scene_hash`) differs. Another commit is of course
+allowed.
+
+- **Two runs of one commit give the same numbers**, apart from times. Any difference comes from the
+  change you made.
+- **The limits** are at least 1.5 times what another noise seed does to a stable case, because a
+  harmless change of the code acts like another seed. Cases that jump between seeds have limits of
+  their own (`UNSTABLE` in `track_compare.py`). `track_compare.py --spread` over runs with
+  `--seed 1`, `2` and `3` prints the values to set them from.
+- **Times** never decide, unless you ask with `--time-limit PCT`. They are only comparable between
+  runs with `--jobs 1` on the same kind of machine: colour matching and marker detection use several
+  threads themselves.
+- **Does it notice faults?** `track.sh --self-check` runs deliberately worse settings (`--fault`) and
+  fails if the comparison misses one.
+- **Colour + geometry fit:** `--tune anchor,edge` switches it on (it is off by default). `track.sh`
+  finds out whether the commit has the option.
+
+## What the numbers mean
+
+The error of a pose is taken after tying the tracker's frame to the object's. For most cases that is
+done at the **first tracked frame**, so in marker modes the noise of that one frame is part of every
+error. With a stored marker map the error is absolute: the map is tied to the true stickers.
+
+| Key | Meaning |
+| --- | --- |
+| `rot_worst_deg`, `rot_median_deg` | angle between tracked and true sensor pose, over tracked frames |
+| `trans_worst_mm`, `trans_median_mm` | distance between tracked and true sensor position |
+| `bad_frames` | tracked frames more than 1° or 5 mm off |
+| `err_270_deg`, `err_270_mm` | median error after 255-285° of turn. When the turn closes, a tracker snaps back onto its first surface and hides its drift; this shows it before |
+| `drift_deg_per_turn`, `drift_mm_per_turn` | how far the error moved between frames one full turn apart (mm: at the middle of the object). `null` without a full turn |
+| `tracked_share` | tracked frames / frames that could be tracked |
+| `first_pose_frame` | first frame with a pose, from 1 |
+| `lost`, `lost_longest` | lost frames after the first pose, and the longest run of them |
+| `wrong_pose_share` | share of the stored points that came from frames more than 1° or 5 mm off. **The number for "nothing is fused at a wrong place"** |
+| `surface_median_mm`, `surface_p95_mm`, `surface_over_1mm_share` | distance of the fused points to the exact shape, without scenery |
+| `scenery_share` | fused points of the table and wall around the turntable. Reported, not an error |
+| `coverage` | share of the visible object surface that has a fused point within 1.5 mm |
+| `map_true`, `map_false` | markers of the map on a true sticker of the object, and all others |
+| `frames_fed`, `_dropped`, `_blanked`, `_skipped`, `_rolled_back` | delivered to the pipeline; never arrived; scanner covered; no answer from the pipeline (such as a repeated picture); thrown away by the Auto motion setting |
+| `time_ms_median`, `time_ms_p95`, `fusion_wait_ms` | time per frame in the pipeline, and time spent waiting for the background fusion |
+
+A badly misplaced surface can land in the scenery zone, where no surface number sees it. Read the
+surface numbers together with `wrong_pose_share`.
+
+Each motion in the file also has a `floor`: how far clean frames at their true pose lie from the exact
+shape. Surface errors below it come from the simulator (vase: up to 0.2 mm, other shapes 0.04 mm).
+
+## Cases
+
+A case is a way of tracking on a motion, named `<tracking>-<motion>`, with `-clean` for the few
+without noise.
+
+| Motion | |
+| --- | --- |
+| `hand-slow`, `hand-normal`, `hand-fast` | scanner carried round the object: 0.69°, 1.5°, 3° per frame |
+| `table-slow`, `table-normal`, `table-fast` | turntable, scanner on a tripod: 0.5°, 2°, 4° per frame |
+| `held`, `held-fast` | turntable at 2°, scanner held: small sway, and 30° / 10° / 20 mm |
+| `held-13`, `table-26` | with 13 and 26 more stickers on the table around the turntable |
+| `step`, `step-16` | turntable turned in steps of 2.5° and 16° |
+| `uneven` | 0 to 4° per frame with two stops |
+| `vase` | a vase without flutes: only its texture shows the turn |
+| `knock` | handheld, the scanner is 90 mm to the side for 8 frames |
+| `covered` | handheld, the scanner is covered for 30 frames while it moves on by 45° |
+
+| Tracking | |
+| --- | --- |
+| `feature`, `color`, `marker` | the plain modes with the app's settings |
+| `marker-usb` | Marker as over USB: each depth image waits for the next marker pose (without the 16 ms lag, which the simulator does not have) |
+| `marker-auto` | Marker with the motion setting Auto: starts as handheld, finds out about the turntable |
+| `global-build`, `global-true`, `global-captured` | Global Marker: own growing map, stored map of the exact stickers, map captured in a pass before |
+| `standin` | Marker with points on two thin lines instead of an image full of depth. **Not** real laser lines |
+
+`check-marker-table-91` is in no set: it repeats a row of
+`crates/scancraft-pipeline/examples/turntable_markers.rs` to compare the two.
+
+### Adding a case
+
+In `crates/scancraft-pipeline/examples/track_bench/cases.rs`: a new motion is a line in `motion()` and
+its name in `MOTIONS`; a new case is a line in `all_cases()`. Render turntable motions with
+`TurntableContinuous` or `TurntableStep`, never `Auto`: the simulator takes `Auto` for handheld. The
+result files of older commits lack the case; the comparison lists it as "only in the new run".
+
+## Noise
+
+`noise.rs`; everything depends only on the seed, the motion and the frame. Only the depth noise (0.25 mm
+on a surface seen head-on, more at an angle) comes from a measurement on a POP 4. The rest is assumed:
+missing and mixed pixels at depth edges, grey-level noise and flicker of the images, 3 % lost frames
+plus one gap of 5, and 0-3 false marker-like dots per frame. Do not tune these to make a mode look good;
+after a change of the noise, old results cannot be compared any more.
+
+## Limits
+
+- The images are drawn, not photographed. Real VCSEL and Hybrid images, real laser lines, motion blur
+  and the time lag between depth and IR images are not simulated.
+- No case turns the object by hand in front of a background that stands still.
+- One object, about 20 cm wide, with good shape and texture. A plain or tiny part is harder.
+- No IMU, as on a POP 4 with current firmware.

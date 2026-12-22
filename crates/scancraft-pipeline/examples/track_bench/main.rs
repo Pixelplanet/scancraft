@@ -105,6 +105,8 @@ fn main() {
         "cores": cores(),
         "os": std::env::consts::OS,
         "noise": noise::settings_json(),
+        "lost_patience": cases::LOST_PATIENCE,
+        "lost_stride": cases::LOST_STRIDE,
         "tune": args.settings.tune,
         "fault": args.settings.fault.and_then(name_of),
         "seconds": seconds,
