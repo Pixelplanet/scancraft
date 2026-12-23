@@ -33,10 +33,12 @@ pub struct HoldOut {
     pub short: Predicted,
     /// A quarter of the pass hidden.
     pub long: Predicted,
+    /// Only the few frames put right in an otherwise good pass ([`single`]).
+    pub single: Predicted,
 }
 
 impl Predicted {
-    fn of(mut pairs: Vec<(f64, f64)>) -> Self {
+    pub(crate) fn of(mut pairs: Vec<(f64, f64)>) -> Self {
         let n = pairs.len();
         if n == 0 {
             return Self::default();
@@ -83,7 +85,7 @@ fn miss_mm(l: &Link, poses: &[Pose]) -> f64 {
 fn pieces(n: usize, links: &[Link]) -> Vec<usize> {
     let pairs: Vec<(usize, usize)> = links.iter().filter(|l| !l.firm).map(|l| (l.a, l.b)).collect();
     let mut of = vec![0; n];
-    for (g, frames) in groups(n, &pairs).iter().enumerate() {
+    for (g, frames) in groups(n, &pairs, &[]).iter().enumerate() {
         frames.iter().for_each(|&i| of[i] = g);
     }
     of
@@ -154,12 +156,6 @@ pub fn holdout(before: &[Pose], after: &[Pose], middles: &[DVec3], frames: &[usi
                     }
                 }
             }
-            if std::env::var_os("DBG").is_some() {
-                let p = Predicted::of(out.clone());
-                let ps: std::collections::BTreeSet<usize> = shown.iter().map(|&i| piece[i]).collect();
-                let cross = rest.iter().filter(|l| !l.firm && l.a < hidden[0] && l.b > *hidden.last().unwrap()).count();
-                eprintln!("{long} {}..{} pieces {ps:?} across {cross} {p:?} ", hidden[0], hidden.last().unwrap());
-            }
             (*long, out)
         })
         .collect();
@@ -167,5 +163,29 @@ pub fn holdout(before: &[Pose], after: &[Pose], middles: &[DVec3], frames: &[usi
         return None;
     }
     let of = |want: bool| Predicted::of(results.iter().filter(|r| r.0 == want).flat_map(|r| r.1.iter().copied()).collect());
-    Some(HoldOut { short: of(false), long: of(true) })
+    Some(HoldOut { short: of(false), long: of(true), single: Predicted::default() })
+}
+
+/// Whether frame `i` alone stands wrong among frames that are right at `poses`: placed by one half
+/// of its links to them, does it predict the other half clearly better than its own pose there?
+/// Gives the errors of the predicted links, before and after.
+pub fn single(poses: &[Pose], i: usize, others: impl Fn(usize) -> bool, links: &[Link], s: &Settings, cancel: &AtomicBool) -> Option<Vec<(f64, f64)>> {
+    let own: Vec<&Link> = links.iter().filter(|l| !l.firm && ((l.a == i && others(l.b)) || (l.b == i && others(l.a)))).collect();
+    if own.len() < 6 {
+        return None;
+    }
+    let mut free = vec![false; poses.len()];
+    free[i] = true;
+    let mut out = Vec::new();
+    for half in 0..2 {
+        let part = |keep: usize| own.iter().enumerate().filter(move |(k, _)| k % 2 == keep).map(|(_, l)| (*l).clone());
+        let place: Vec<Link> = part(half).collect();
+        let mut start = poses.to_vec();
+        let l = &place[0];
+        start[i] = if l.a == i { poses[l.b].then(&l.rel) } else { poses[l.a].then(&l.rel.inverse()) };
+        let placed = solve(&start, &free, &place, None, &s.cuts[s.cuts.len() - 1..], cancel)?;
+        out.extend(part(1 - half).map(|l| (miss_mm(&l, poses), miss_mm(&l, &placed.poses))));
+    }
+    let p = Predicted::of(out.clone());
+    (p.after_median <= 0.5 * p.before_median && p.after_p95 <= p.before_p95 && p.before_median - p.after_median > 2.0 * s.gain_mm).then_some(out)
 }

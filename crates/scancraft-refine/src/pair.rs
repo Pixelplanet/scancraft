@@ -26,6 +26,9 @@ pub struct PairSettings {
     pub min_normal_share: f64,
     /// A direction is held if its predicted standard deviation on the surface is below this, mm.
     pub max_held_mm: f64,
+    /// Better held than this, mm, a second good fit along the direction makes the pair ambiguous; a
+    /// direction held worse is then only taken as not held.
+    pub surely_held_mm: f64,
     /// Real errors divided by those predicted from independent points (measured).
     pub error_scale: f64,
     /// Smallest residual taken for the noise, mm.
@@ -59,6 +62,7 @@ impl Default for PairSettings {
             same_normal: 0.8,
             min_normal_share: 0.004,
             max_held_mm: 0.25,
+            surely_held_mm: 0.1,
             error_scale: 1.5,
             min_noise_mm: 0.05,
             restarts_mm: vec![-6.0, -3.0, 3.0, 6.0],
@@ -69,7 +73,7 @@ impl Default for PairSettings {
             min_quality: 0.95,
             usual_quality: 1.0,
             max_rms_mm: 0.4,
-            max_through: 0.01,
+            max_through: 0.003,
         }
     }
 }
@@ -328,19 +332,25 @@ pub fn register(a: &Frame, b: &Frame, start: &Pose, s: &PairSettings) -> Option<
     let mut rel = refine(a, b, start, &s.rounds, s.points, s)?;
     let (gate, cut) = s.rounds.last().map(|r| (r.0, r.1))?;
     let mut lead = f64::INFINITY;
+    // Directions, least held first, that a pose close by proved to be not held at all.
+    let mut slides = 0;
     if !s.restarts_mm.is_empty() {
         let fine = &s.rounds[s.rounds.len().saturating_sub(2)..];
         let n = equations(a, b, &rel, gate, cut, s.points, s)?;
         let (dirs, weak, _) = directions(&n, s);
-        let apart = |p: &Pose, from: &Pose| {
-            let x = p.then(&from.inverse()).small_of(n.pivot);
-            let x: V6 = std::array::from_fn(|k| if k < 3 { x[k] * n.lever } else { x[k] });
-            dirs[weak..].iter().map(|(d, _)| dot(d, &x).powi(2)).sum::<f64>().sqrt()
-        };
+        let hardly = dirs.iter().take_while(|(_, error)| *error > s.surely_held_mm).count().max(weak);
         let (mut mine, mut its) = (Vec::new(), Vec::new());
         judge(a, b, &rel, s.restart_points, s, &mut mine);
-        let mut others: Vec<Pose> = Vec::new();
-        for (d, _) in dirs.iter().skip(weak).take(2) {
+        for at in (weak..6.min(hardly + 2)).rev() {
+            // Two poses are different when they differ in a direction held at least as well.
+            let from = at.min(hardly);
+            let apart = |p: &Pose, from_pose: &Pose| {
+                let x = p.then(&from_pose.inverse()).small_of(n.pivot);
+                let x: V6 = std::array::from_fn(|k| if k < 3 { x[k] * n.lever } else { x[k] });
+                dirs[from..].iter().map(|(d, _)| dot(d, &x).powi(2)).sum::<f64>().sqrt()
+            };
+            let d = &dirs[at].0;
+            let mut others: Vec<Pose> = Vec::new();
             for mm in &s.restarts_mm {
                 let x: V6 = std::array::from_fn(|k| d[k] * mm / if k < 3 { n.lever } else { 1.0 });
                 let start = Pose::small(&x, n.pivot).then(&rel);
@@ -354,28 +364,37 @@ pub fn register(a: &Frame, b: &Frame, start: &Pose, s: &PairSettings) -> Option<
                     others.push(other);
                 }
             }
-        }
-        judge(a, b, &rel, s.points, s, &mut mine);
-        for other in others {
-            let Some(other) = refine(a, b, &other, &s.rounds[s.rounds.len() - 1..], s.points, s) else { continue };
-            if apart(&other, &rel) <= s.different_mm {
+            if others.is_empty() {
                 continue;
             }
-            let (look, _) = judge(a, b, &other, s.points, s, &mut its);
-            let ahead = clearly(&mine, &its);
-            if ahead <= -s.clear_lead {
-                // Clearly better than what the stored pose led to.
-                lead = lead.min(-ahead);
-                rel = other;
-                std::mem::swap(&mut mine, &mut its);
-            } else if look.conflict() <= s.max_through {
-                lead = lead.min(ahead);
+            let mut fine_mine = Vec::new();
+            judge(a, b, &rel, s.points, s, &mut fine_mine);
+            for other in others {
+                let Some(other) = refine(a, b, &other, &s.rounds[s.rounds.len() - 1..], s.points, s) else { continue };
+                if apart(&other, &rel) <= s.different_mm {
+                    continue;
+                }
+                let (look, _) = judge(a, b, &other, s.points, s, &mut its);
+                let ahead = clearly(&fine_mine, &its);
+                let rival = ahead > -s.clear_lead && ahead < s.clear_lead && look.conflict() <= s.max_through;
+                if at < hardly && rival {
+                    slides = slides.max(at + 1);
+                } else if ahead <= -s.clear_lead {
+                    // Clearly better than what the stored pose led to.
+                    lead = lead.min(-ahead);
+                    rel = other;
+                    std::mem::swap(&mut fine_mine, &mut its);
+                    judge(a, b, &rel, s.restart_points, s, &mut mine);
+                } else if at >= hardly && look.conflict() <= s.max_through {
+                    lead = lead.min(ahead);
+                }
             }
         }
     }
     let n = equations(a, b, &rel, gate, cut, s.points, s)?;
     let shares = eigen(&n.h).0.map(|v| v / n.weight);
     let (directions, weak, noise) = directions(&n, s);
+    let weak = weak.max(slides);
     let (look, quality) = judge(a, b, &rel, s.points, s, &mut Vec::new());
     // Information about [`Pose::small`]: x in radians and mm, so turns get the lever back.
     let mut info: M6 = [[0.0; 6]; 6];
