@@ -1576,8 +1576,11 @@ never copy or translate their code. The owner sees the most gain in item 1.
    dense, `docs/architecture/tsdf-fusion.md`), and so does the comparison with the surfel path on
    synthetic scans (`docs/reports/2026-12-22-tsdf-stage1.md`). Open: its full run on seeds 201 and up
    (about 5-8 hours), which decides about recorded passes, the GPU version and the app.
-   Why it closes grille openings, and why the one sound change is not enough: `docs/reports/2026-12-22-tsdf-grille.md`
-   (recommends to stop; also proposes 0.5 mm triangles for High Detail depth passes, not decided).
+   Why it closes grille openings, and what one sound change does: `docs/reports/2026-12-22-tsdf-grille.md`.
+   By the plan's rule the answer is stop (coverage on fins at small pose error). At the larger pose error, which
+   is probably closer to real scans, the TSDF leads today's surfels by about 10 points of coverage: the owner
+   decides whether a recorded pass with a laser reference is tried before it is dropped. Finer triangles for
+   High Detail depth passes were measured too and are not proposed: they lose at the larger pose error.
 2. **Truth-based quality metrics** (high value, medium effort): pose error on synthetic sequences,
    surface distance / roughness, observed coverage, hole area, false geometry and failure /
    ambiguity rate as standard outputs of the eval tools (`scancraft-synth`, `scancraft-align/tests`,
