@@ -43,11 +43,22 @@ impl History {
         let delta = compose(&last, &first.inverse());
         let mut pose = last;
         let steps = elapsed / span;
-        if steps > MIN_SUPPORT_HISTORY as u64 {
+        // The fit has no vote from motion, so keep an inexpensive start
+        // through a short interruption. Bound work by the same support
+        // history budget in seconds, independent of the delivery cadence.
+        if elapsed > MIN_SUPPORT_HISTORY as u64 * STALE_POSE_MS {
             return None;
         }
-        for _ in 0..steps {
-            pose = compose(&delta, &pose);
+        let mut power = delta;
+        let mut n = steps;
+        while n > 0 {
+            if n & 1 != 0 {
+                pose = compose(&power, &pose);
+            }
+            n >>= 1;
+            if n != 0 {
+                power = compose(&power, &power);
+            }
         }
         let fraction = (elapsed % span) as f32 / span as f32;
         Some(compose(&fractional_step(delta, fraction), &pose))
@@ -141,9 +152,41 @@ impl Tracker {
         })
     }
 
+    // The maximum standard error of a sampled proportion is at p=1/2.
+    // Use this fixed uncertainty for every fit. Ramp down over one
+    // stale interval so a one millisecond change cannot flip the limit.
+    fn return_conflict_limit(&self, elapsed: u64, n: usize) -> f32 {
+        let normal = self
+            .config
+            .relocalize_max_visibility_conflict
+            .min(self.config.max_visibility_conflict);
+        let strict = (0.5 / (n.max(1) as f32).sqrt()).min(normal);
+        let weight = (elapsed as f32 / STALE_POSE_MS as f32 - 1.).clamp(0., 1.);
+        normal + weight * (strict - normal)
+    }
+
+    pub(super) fn older_views(&self) -> Vec<(Transform, &FreeSpaceView)> {
+        let views: Vec<_> = self
+            .keyframes
+            .iter()
+            .filter(|k| !k.discarded && k.keyframe)
+            .filter_map(|k| Some((k.pose, k.view.as_ref()?)))
+            .collect();
+        let count = views.len().min(MIN_SUPPORT_HISTORY);
+        (0..count)
+            .map(|i| {
+                let (pose, view) = views[i * (views.len() - 1) / (count - 1).max(1)];
+                (pose.inverse(), view)
+            })
+            .collect()
+    }
+
     pub(super) fn geometry_motion(&self) -> bool {
-        !self.pose_led && self.config.dense_marker.is_none()
-            && self.hint.is_none_or(|h| self.colour_pose && h.kind != HintKind::Fixed)
+        !self.pose_led
+            && self.config.dense_marker.is_none()
+            && self
+                .hint
+                .is_none_or(|h| self.colour_pose && h.kind != HintKind::Fixed)
     }
 
     pub(super) fn missed_input(&self) -> bool {
@@ -201,7 +244,11 @@ impl Tracker {
             starts.push(self.current_pose);
         }
         if stale || self.lost_frames != 0 {
-            starts.extend(self.relocalization_guesses(source).into_iter().map(|g| g.0));
+            if self.lost_frames == 0 || self.latest_imu.is_some() {
+                starts.extend(self.relocalization_guesses(source).into_iter().map(|g| g.0));
+            } else {
+                starts.extend(self.keyframe_guesses(source, self.lost_frames));
+            }
         }
 
         // A stratified sample bounds work on dense depth maps. At 400
@@ -214,52 +261,77 @@ impl Tracker {
         let noise = self.config.max_rmse_mm.max(f32::EPSILON);
         let gate = self.config.gates_mm.last().copied()?;
         let mut fits = Vec::new();
-        // A stale match cannot rely on
-        // motion. In addition to the direct depth test require it to respect
-        // the free space in older, separated keyframe views.
-        let views: Vec<_> = if stale {
-            self.keyframes
-                .iter()
-                .filter(|k| !k.discarded && k.keyframe)
-                .step_by(self.keyframes.len().div_ceil(MIN_SUPPORT_HISTORY).max(1))
-                .filter_map(|k| Some((k.pose.inverse(), k.view.as_ref()?)))
-                .collect()
+        let views = if stale {
+            self.older_views()
         } else {
             Vec::new()
         };
-        for start in starts {
-            let fit = align(&sample, target, start, &[4. * gate, 2. * gate, gate], 3);
-            if fit.inliers > refusal.inliers {
-                refusal.set(
-                    &fit,
-                    self.visibility_conflict(&fit.pose, depth.0, depth.1),
-                    "no_fit",
+        // Use the entire gate pyramid, even for a sparse sample. If no
+        // start explains the sample, retry from stored camera positions
+        // (without centroid translation) and a different group of views.
+        let mut tried = Vec::new();
+        for stage in 0..2 {
+            if stage == 1 {
+                if !fits.is_empty() {
+                    break;
+                }
+                starts = self.keyframe_guesses(source, self.lost_frames + 1);
+                starts.extend(
+                    self.keyframes
+                        .iter()
+                        .rev()
+                        .filter(|k| k.keyframe && !k.discarded)
+                        .take(self.config.relocalize_candidates)
+                        .map(|k| k.pose),
                 );
             }
-            if fit.inlier_ratio < self.config.min_inlier_ratio
-                || fit.rmse_mm > noise
-                || self.quick_jump(&fit.pose)
-                || !self.imu_consistent(&fit.pose)
-                || !self.colour_consistent(&fit.pose)
-            {
-                continue;
-            }
-            let conflict = self.visibility_conflict(&fit.pose, depth.0, depth.1);
-            let reverse = if views.is_empty() {
-                0.
-            } else {
-                let contradictions = sample
-                    .iter()
-                    .filter(|(p, _)| {
-                        let world = fit.pose.transform_point3(*p);
-                        views.iter().any(|(inv, view)| {
-                            view.sees_through(inv.transform_point3(world), 4. * gate)
+            for start in starts.drain(..) {
+                if tried.iter().any(|p: &Transform| {
+                    p.translation.distance(start.translation) < 0.1 * gate
+                        && p.rotation.angle_between(start.rotation) < 1e-4
+                }) {
+                    continue;
+                }
+                tried.push(start);
+                let fit = point_to_plane::settled(
+                    &sample,
+                    target,
+                    start,
+                    &self.config.gates_mm,
+                    self.config.iterations_per_gate,
+                );
+                if fit.inliers > refusal.inliers {
+                    refusal.set(
+                        &fit,
+                        self.visibility_conflict(&fit.pose, depth.0, depth.1),
+                        "no_fit",
+                    );
+                }
+                if fit.inlier_ratio < self.config.min_inlier_ratio
+                    || fit.rmse_mm > noise
+                    || self.quick_jump(&fit.pose)
+                    || !self.imu_consistent(&fit.pose)
+                    || !self.colour_consistent(&fit.pose)
+                {
+                    continue;
+                }
+                let conflict = self.visibility_conflict(&fit.pose, depth.0, depth.1);
+                let reverse = if views.is_empty() {
+                    0.
+                } else {
+                    let contradictions = sample
+                        .iter()
+                        .filter(|(p, _)| {
+                            let world = fit.pose.transform_point3(*p);
+                            views.iter().any(|(inv, view)| {
+                                view.sees_through(inv.transform_point3(world), 4. * gate)
+                            })
                         })
-                    })
-                    .count();
-                contradictions as f32 / sample.len() as f32
-            };
-            fits.push((evidence(&fit, conflict.max(reverse), noise), fit, reverse));
+                        .count();
+                    contradictions as f32 / sample.len() as f32
+                };
+                fits.push((evidence(&fit, conflict.max(reverse), noise), fit, reverse));
+            }
         }
         fits.sort_by(|a, b| b.0.total_cmp(&a.0));
         let &(score, best, reverse) = fits.first()?;
@@ -282,27 +354,15 @@ impl Tracker {
             source,
             target,
             best.pose,
-            if self.recovery_only && !stale {
-                &self.config.gates_mm
-            } else {
-                std::slice::from_ref(&gate)
-            },
+            &self.config.gates_mm,
             self.config.iterations_per_gate,
         );
         let c = self.visibility_conflict(&fit.pose, depth.0, depth.1);
         refusal.set(&fit, c.max(reverse), "conflict");
-        // Visibility already excludes depth edges and requires an 8 mm
-        // discrepancy. For a stale view require contradictions below the
-        // sampling uncertainty of the support fraction.
-        if stale
-            && c.max(reverse)
-                > (fit.inlier_ratio * (1. - fit.inlier_ratio) / sample.len() as f32)
-                    .sqrt()
-                    .max(3. / sample.len() as f32)
-        {
+        if c.max(reverse) > self.return_conflict_limit(now.saturating_sub(ms), sample.len()) {
             return None;
         }
-        let floor = if stale {
+        let floor = if large_pose_step(&last, &fit.pose) {
             self.registration_limit.max(self.reference_limit())
         } else {
             self.registration_limit
@@ -341,6 +401,15 @@ impl Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflict_budget_is_continuous_and_independent_of_inlier_ratio() {
+        let t = Tracker::new();
+        let limit = |ms| t.return_conflict_limit(ms, 400);
+        assert!((limit(STALE_POSE_MS) - limit(STALE_POSE_MS + 1)).abs() < 0.001);
+        assert!((limit(2 * STALE_POSE_MS) - 0.025).abs() < 1e-6);
+        assert!(limit(STALE_POSE_MS + 500) > limit(2 * STALE_POSE_MS));
+    }
 
     #[test]
     fn short_delay_inside_the_normal_capture_range_keeps_local_tracking() {

@@ -3392,6 +3392,89 @@ mod tests {
         assert!(next.current_pose.rotation.angle_between(Quat::IDENTITY).to_degrees() < 1.);
     }
 
+    #[test]
+    fn recovery_near_the_last_view_can_use_less_than_reference_support() {
+        let model = scene_wide();
+        let depth = depth_without_occluders();
+        let last = at_x(156.);
+        for missing in [12, 30, 160] {
+            let mut tracker = wide_pass_then_lost(missing);
+            let mut recovered = false;
+            for k in 0..2 {
+                context(&mut tracker, 40 + missing + k, false);
+                let patch = crop(&observe(&model, &last, 100 + k as u32), 20.);
+                let status = tracker.register_with(&patch, Some(&depth), None);
+                if status.state != TrackingState::Lost {
+                    assert!(status.current_pose.translation.distance(last.translation) < 5.);
+                    recovered = true;
+                    break;
+                }
+            }
+            assert!(recovered, "still lost after {missing} missing frames");
+        }
+    }
+
+    #[test]
+    fn recovery_prediction_has_a_time_horizon_not_a_frame_count() {
+        for period in [10, 47, 66, 155] {
+            let mut t = Tracker::new();
+            for frame in 0..10 {
+                let ms = frame * period;
+                let pose = at_x(ms as f32 * 0.01);
+                t.recent.push(t.last_accepted, ms, pose);
+                t.last_accepted = Some((ms, pose));
+            }
+            let now = 9 * period + 3500;
+            let pose = t.recent.predict(now, MIN_SUPPORT_HISTORY).unwrap();
+            assert!(pose.translation.distance(at_x(now as f32 * 0.01).translation) < 0.01);
+        }
+    }
+
+    #[test]
+    fn recovery_from_a_different_handheld_direction() {
+        let mut tracker = Tracker::new();
+        let depth = depth_without_occluders();
+        let model = scene();
+        let pivot = Vec3::Y * 250.;
+        for k in 0..8 {
+            tracker.set_frame_context(k, k * 50, false);
+            tracker.register_with(&observe(&model, &Transform::default(), k as u32), Some(&depth), None);
+        }
+        let mut placed = false;
+        for i in 0..10 {
+            let rotation = Quat::from_rotation_z((25. + i as f32).to_radians());
+            let pose = Transform { rotation, translation: pivot - rotation * pivot - rotation * Vec3::Y * 80., scale: Vec3::ONE };
+            tracker.set_frame_context(70+i, 3500+i*50, false);
+            let status = tracker.register_with(&observe(&model, &pose, 80 + i as u32), Some(&depth), None);
+            if status.state != TrackingState::Lost {
+                assert!(status.current_pose.translation.distance(pose.translation) < 5., "{status:?}");
+                assert!(status.current_pose.rotation.angle_between(rotation).to_degrees() < 1.);
+                placed = true;
+                break;
+            }
+        }
+        assert!(placed, "no start reached the handheld view");
+    }
+
+
+    #[test]
+    fn recovery_free_space_samples_only_the_retained_views() {
+        let mut t = Tracker::new();
+        let cloud = observe(&scene(), &Transform::default(), 11);
+        let depth = wall_depth(false);
+        for i in 0..24 {
+            t.register_with(&cloud, None, fixed(at_x(5. * i as f32)));
+        }
+        let count = t.keyframes.len();
+        for (i,k) in t.keyframes.iter_mut().enumerate() {
+            k.discarded = i % 2 == 0;
+            k.view = FreeSpaceView::from_depth(&depth, 2);
+        }
+        let views = t.older_views();
+        assert_eq!(views.len(), MIN_SUPPORT_HISTORY);
+        assert!(views.last().unwrap().0.translation.distance(t.keyframes[count - 1].pose.inverse().translation) < 0.01);
+    }
+
     /// Depth image of a wall at 300 mm, optionally with a 120 x 100 mm box face at 270 mm.
     fn wall_depth(with_box: bool) -> DepthMap {
         let k = PinholeIntrinsics { fx: 80.0, fy: 80.0, cx: 32.0, cy: 24.0 };
