@@ -16,6 +16,7 @@
 //!   --keep NAME=X,Y,Z   a keep click
 //!   --disc-clicks     only passes with a disc or board: one exclude click on it, at 4 places of its side
 //!                     and 4 of its top; prints the part and the disc kept after each
+//!   --piece-clicks    the same on the clutter (a second piece beside the part)
 //!   --cut             isolate with Plane Cut at its automatic placement instead (up hint +Z)
 //!   --probe           only the evidence of the plane `find_table` finds (probe.rs)
 //!   --evidence        also print the evidence of the plane the library judged
@@ -91,6 +92,7 @@ struct Args {
     clicks: Vec<(String, Vec3)>,
     keeps: Vec<(String, Vec3)>,
     disc_clicks: bool,
+    piece_clicks: bool,
     cut: bool,
     probe: bool,
     evidence: bool,
@@ -128,6 +130,7 @@ fn parse() -> Option<Args> {
             "--click" => a.clicks.push(point(&it.next()?)?),
             "--keep" => a.keeps.push(point(&it.next()?)?),
             "--disc-clicks" => a.disc_clicks = true,
+            "--piece-clicks" => a.piece_clicks = true,
             "--cut" => a.cut = true,
             "--probe" => a.probe = true,
             "--evidence" => a.evidence = true,
@@ -143,7 +146,7 @@ fn parse() -> Option<Args> {
 
 fn main() {
     let Some(args) = parse() else {
-        eprintln!("usage: isolate_truth <out dir> [--scenes LIST] [--part-only] [--seeds A-B] [--cases LIST] [--stripe A,B] [--real NAME=PLY] [--scraper DIR] [--click NAME=X,Y,Z] [--keep NAME=X,Y,Z] [--disc-clicks] [--cut] [--cache DIR] [--against DIR] [--no-catalogue] [--jobs N]");
+        eprintln!("usage: isolate_truth <out dir> [--scenes LIST] [--part-only] [--seeds A-B] [--cases LIST] [--stripe A,B] [--real NAME=PLY] [--scraper DIR] [--click NAME=X,Y,Z] [--keep NAME=X,Y,Z] [--disc-clicks] [--piece-clicks] [--cut] [--cache DIR] [--against DIR] [--no-catalogue] [--jobs N]");
         std::process::exit(2);
     };
     std::fs::create_dir_all(args.out.join("masks")).expect("create the out dir");
@@ -186,8 +189,9 @@ fn main() {
         println!("{}", lines.join("\n"));
         return;
     }
-    if args.disc_clicks {
-        let lines: Vec<String> = items.par_iter().filter_map(disc_clicks).collect();
+    if args.disc_clicks || args.piece_clicks {
+        let on = if args.disc_clicks { DISC } else { CLUTTER };
+        let lines: Vec<String> = items.par_iter().filter_map(|i| clicks_on(i, on)).collect();
         println!("{}", lines.join("\n"));
         return;
     }
@@ -258,11 +262,12 @@ fn run(item: &Item, args: &Args) -> Outcome {
     Outcome { whole: kept == total, kept, object, unsure: checked.unsure.map(|u| format!("{u:?}")), seconds: t.elapsed().as_secs_f64() }
 }
 
-/// One exclude click on the disc, at 4 places of its side and 4 of its top, each on its own.
-fn disc_clicks(item: &Item) -> Option<String> {
-    let class = item.class.as_ref().filter(|c| c.contains(&DISC))?;
+/// One exclude click on the points of class `on` (the disc, the clutter), at 4 places of its side and 4
+/// of its top, each on its own.
+fn clicks_on(item: &Item, on: u8) -> Option<String> {
+    let class = item.class.as_ref().filter(|c| c.contains(&on))?;
     let normal = |i: usize| Vec3::from(item.points[i].normal).normalize_or_zero();
-    let disc: Vec<usize> = (0..class.len()).filter(|&i| class[i] == DISC).collect();
+    let disc: Vec<usize> = (0..class.len()).filter(|&i| class[i] == on).collect();
     // The top's direction: that of most of the disc's points.
     let up = (0..24).map(|k| normal(disc[k * disc.len() / 24])).max_by_key(|u| disc.iter().step_by(50).filter(|&&i| normal(i).dot(*u) > 0.95).count())?;
     let positions: Vec<Vec3> = item.points.iter().map(position).collect();
@@ -281,10 +286,10 @@ fn disc_clicks(item: &Item) -> Option<String> {
                 let all: Vec<usize> = (0..class.len()).filter(|&i| f(class[i])).collect();
                 100.0 * all.iter().filter(|&&i| c.segmentation.labels[i] == SegmentLabel::Object).count() as f64 / all.len().max(1) as f64
             };
-            line += &format!("  {:.1}/{:.1}", share(&|c| c <= STICKER), share(&|c| c == DISC));
+            line += &format!("  {:.1}/{:.1}", share(&|c| c <= STICKER), share(&|c| c == on));
         }
     }
-    Some(line + "  (% of the part / of the disc)")
+    Some(line + "  (% of the part / of what was clicked)")
 }
 
 /// What the library found out about its plane.

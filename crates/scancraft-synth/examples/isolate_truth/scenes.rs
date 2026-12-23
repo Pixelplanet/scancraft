@@ -133,6 +133,17 @@ fn rays(v: &View, lo: DVec3, hi: DVec3, spacing: f64) -> f64 {
     (b[0] - a[0]) / pitch * (b[1] - a[1]) / pitch
 }
 
+/// Moves the cameras of `pass` back until none casts more than `most` rays.
+pub fn move_back(pass: &mut PassSpec, lo: DVec3, hi: DVec3, most: f64) {
+    let spacing = pass.spacing_mm;
+    for v in &mut pass.views {
+        while rays(v, lo, hi, spacing) > most {
+            let (eye, target) = (DVec3::from_array(v.eye), DVec3::from_array(v.target));
+            *v = view(target + (eye - target) * 1.1, target);
+        }
+    }
+}
+
 /// The scene of `seed`; `attempt` counts the redraws for too large a clutter piece.
 pub fn random(seed: u64, attempt: u64) -> RandomScene {
     let mut rng = Rng::for_parts(&[seed, attempt, 0x150_1a7e]);
@@ -235,12 +246,7 @@ pub fn random(seed: u64, attempt: u64) -> RandomScene {
     pass.table = (!table.is_empty()).then_some(Shape::Union { parts: table });
     let q = DQuat::from_xyzw(rng.gauss(), rng.gauss(), rng.gauss(), rng.gauss()).normalize();
     if pass.table.is_some() {
-        for v in &mut pass.views {
-            while rays(v, lo, hi, pass.spacing_mm) > MAX_RAYS {
-                let (eye, target) = (DVec3::from_array(v.eye), DVec3::from_array(v.target));
-                *v = view(target + (eye - target) * 1.1, target);
-            }
-        }
+        move_back(&mut pass, lo, hi, MAX_RAYS);
     }
     pass.scan_pose = Rigid::new(q, DVec3::new(rng.range(-200.0, 200.0), rng.range(-200.0, 200.0), rng.range(-200.0, 200.0)));
     let scene = Scene {

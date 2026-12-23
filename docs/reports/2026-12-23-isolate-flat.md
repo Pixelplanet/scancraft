@@ -7,8 +7,9 @@ blocks beside it stay out, and a turntable or board under the part is kept and n
 measures hold, also on 30 scenes not looked at before. Two fail in one point each: Make Solid gives
 `thin_fins` two pieces instead of five (also with exact labels), and the solid of the three real shell scans has a
 genus of 14 instead of 10. One existing test expects the old fault and needs the change in section 10.
-An independent review then found cases outside the catalogue where a part was still cut: section 11 has
-them, what was changed and the numbers after it. Sections 1-9 describe the version before the review.
+Two independent reviews then found cases outside the catalogue where a part was still cut: sections 11 and
+12 have them, what was changed and the numbers after it. Sections 1-9 describe the version before the
+reviews (the cause of the genus in section 8 is corrected).
 
 ## 1. The measures, fixed before the work
 
@@ -207,18 +208,28 @@ is; that file holds the old rule's answer, which this job corrects, so it is com
   difference lies in the mesher. The base's pass still held the marker block and the can, which count
   as pieces too.
 - **Measure 14 fails in one number:** Make Solid of the three real shell scans has genus 14, the
-  base 10 (small handles at the thin rim and the marker sites; lower is better). All `real_data` tests
-  and the end-to-end test pass, the wall is unchanged and the poses fit the markers within 0.02 mm as
-  well as the base's. It is not chance: the base with 100 random points per scan left out stays at 10
-  or 11. Two changes cause it, and both make the input more correct:
-  - S2 now keeps the stickers M7, M12 and M13 (165, 201 and 185 points), each alone inside a ring
-    without data, and some smaller patches. The old rule cut them out, which `docs/open-issues.md`
-    §2.3 lists as a fault. Make Solid now works on three more marker sites. With the old choice on S2
-    alone the genus is 12. Plane Cut keeps the same points on S2.
-  - S3 loses about 100 points of table beside the part. With the old choice on S3 alone it is 14.
+  base 10 (lower is better). All `real_data` tests and the end-to-end test pass, the wall is unchanged and
+  the poses fit the markers within 0.02 mm as well as the base's. The base with 100 random points per
+  scan left out stays at 10 or 11.
 
-  Giving up real surface for a lower genus would be the worse harm, so the rule stays. What needs
-  work is Make Solid's topology at such marker sites; its "Close tunnels" was not tried here.
+  **The cause** (measured by the second review; an earlier version of this report blamed the stickers M7,
+  M12 and M13 that S2 now keeps, which was wrong: they carry no extra handle, and without them the solid
+  still has genus 14). All extra handles sit on the thin rim:
+
+  | Place (mm) | Handles, base -> now | What is there |
+  | --- | --- | --- |
+  | (-106, 72, 278) | 0 -> 2 | 3 mm from sticker S3-M28. S2 now keeps 115 points of it, and S2's own marker list does not have it. Without these points: genus 12, and both handles are gone |
+  | (89, 73, 432) | 3 -> 4 | no sticker within 23 mm, no changed point within 34 mm |
+  | (94, 104, 333) | 1 -> 2 | no sticker within 16 mm, no changed point within 34 mm |
+
+  The last two follow tiny shifts (S2's pose by about 0.03 mm, S3's offset by 0.002 mm), so the count is
+  not stable at this rim. With S2's new choice alone the genus is 14, with S3's alone 12. The surface at
+  M7, M12 and M13 is about as good as the base's (0.029 / 0.091 / 0.033 mm RMS against the ring round
+  them, base 0.035 / 0.116 / 0.021). The marker removal leaves S3-M28 because it keeps a rim site seen in
+  fewer than 4 of 8 sectors (`solid/markers.rs`). Nothing was changed there.
+
+  Giving up real surface for a lower genus would be the worse harm, so the isolation rule stays. The
+  reviewer would accept genus 14; the owner decides.
 - **The first version broke Align All on one kind of project.** The app's own test of two turntable
   passes and a handheld one found it: the handheld pass shows a vase, a can and a block, only the
   vase was kept, and that no longer fitted the passes that hold all three. The rule for several
@@ -234,6 +245,7 @@ is; that file holds the old rule's answer, which this job corrects, so it is com
   1.1 and 1.6 mm from the plate).
 - **A piece larger than the part is taken instead of it.** One click corrects that.
 - **A flange with a hub is told as "raised plate" too**, as the job asked: the shapes are the same.
+  (Since the second review not when it is low and no larger than a part: section 12.)
 - **A disc whose side is not in view** leaves some points of its foot on the desk out. The part and
   the top of the disc are complete.
 - **Make Solid is very sensitive at the foot of a wall.** A few dozen table points that came back
@@ -309,8 +321,8 @@ block 1.8 mm from the plate (tried in a scratch copy):
 **§2.3, "Isolate Object cut a sticker out of S2"** (replace its last two sentences):
 
 > **Fixed 2026-12-23** ([isolate-flat](reports/2026-12-23-isolate-flat.md)): S2 keeps the stickers M7,
-> M12 and M13. Make Solid of the three scans then has genus 14 (before: 10): a few more small
-> handles, open (§2.9 item 2).
+> M12 and M13. Make Solid of the three scans then has genus 14 (before: 10): four more small
+> handles on the thin rim, two of them at sticker S3-M28, open (§2.9 item 2).
 
 **§2.5, "Before the meshers: object isolation on a table with clutter"** (add after its bullets):
 
@@ -350,7 +362,7 @@ contact ... taken as the table."):
 >    Plane Cut, floating clutter within the join gap. §2.5, §2.9 item 4.
 
 **`docs/STATUS.md`, item 3** (Make Solid): "genus 10 on the real shell" becomes "genus 14 on the real
-shell, 10 before S2's stickers were kept".
+shell, 10 before the automatic isolation changed".
 
 **`docs/README.md`** (document map): add the report.
 
@@ -416,7 +428,7 @@ to the base on S1-S3, R1, R3 and the catalogue. Time on S2: 1.03 s, base 0.43 s 
   falls from 99.47 % to 98.1-99.4 % of the part. Leaving half of these points out changes nothing in the
   solid. The rule stays.
 - **Finding 7, genus 14 on S1-S3.** The masks of the three scans are the same as before the review, so this
-  stays as section 8 describes it. The owner has to accept or refuse it.
+  stays as section 8 describes it (with the cause the second review found). The owner has to accept or refuse it.
 - **Two of the 144 strips still cost surface**, without a note: `cylinder_r15_markers` (8 mm, 14.6 %) and
   `cut_join_table` (8 mm, 1.3 %). The strip runs along the flank, where the surface turns too far.
 - **A plate of more than 180 cm² with a boss, its side unseen and no table, is still cut without a note.**

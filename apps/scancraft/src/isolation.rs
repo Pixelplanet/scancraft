@@ -99,7 +99,8 @@ const MASK_VERSION: u32 = 7;
 impl ObjectMask {
     /// The mask as stored in a project (`pass-<id>/object.bin`): magic, version, fingerprint,
     /// point count, fallback flag, table plane (flag, normal, d), unsure state (0 none, 1 plate
-    /// edge, 2 only the plane, 3 close call, 4 lying flat, 5 raised plate), then one bit per surfel.
+    /// edge, 2 only the plane, 3 close call, 4 lying flat, 5 raised plate,
+    /// 6 bare table, 7 joined), then one bit per surfel.
     pub fn to_bytes(&self) -> Vec<u8> {
         let quantised = self.kf_key.and_then(|_| self.positions.as_deref().filter(|p| p.len() == self.object.len()).and_then(quantise_positions));
         let extra = match (self.kf_key, &quantised) {
@@ -134,6 +135,7 @@ impl ObjectMask {
             Some(Unsure::LyingFlat) => 4,
             Some(Unsure::RaisedPlate) => 5,
             Some(Unsure::BareTable) => 6,
+            Some(Unsure::Joined) => 7,
         });
         let mut byte = 0u8;
         for (i, o) in self.object.iter().enumerate() {
@@ -200,6 +202,7 @@ impl ObjectMask {
             4 => Some(Unsure::LyingFlat),
             5 => Some(Unsure::RaisedPlate),
             6 => Some(Unsure::BareTable),
+            7 => Some(Unsure::Joined),
             _ => return None,
         };
         let bit_bytes = len.div_ceil(8);
@@ -518,8 +521,9 @@ pub fn unsure_text(u: Unsure, whole: bool) -> &'static str {
         (Unsure::OnlyThePlane, false) => "Not sure: only a plane is left out, it may be the part's own base",
         (Unsure::CloseCall, _) => "Not sure: another piece was nearly as good a choice",
         // The disc and the part are one piece: a flange with a hub has the same shape.
-        (Unsure::RaisedPlate, _) => "The object stands on a raised plate (a turntable or board?). The plate is kept. To remove it, Shift+click it in Isolate Object",
-        (Unsure::BareTable, _) => "Cut from a flat surface with nothing else on it. If that is the part's own plate, take it back with Isolate Object",
+        (Unsure::RaisedPlate, _) => "The object stands on a raised plate, which is kept. If it is a turntable or board and not the part's own base, Shift+click it in Isolate Object to remove it",
+        (Unsure::BareTable, _) => "Cut from a flat surface no larger than a part. If that is the part's own plate, take it back with Isolate Object",
+        (Unsure::Joined, _) => "A piece beside the object is kept with it, as its surface seems to go on across a strip that was not scanned. If it is another object, Shift+click it in Isolate Object",
         (Unsure::LyingFlat, _) => "Not sure: a flat piece lying on the table was taken (a mat beside the part looks the same)",
     }
 }
@@ -922,7 +926,7 @@ mod tests {
     fn a_mask_is_saved_with_its_unsure_state_and_an_old_one_is_computed_again() {
         let object: Vec<bool> = (0..37).map(|i| i % 4 != 0).collect();
         let kept = object.iter().filter(|o| **o).count();
-        for unsure in [None, Some(Unsure::PlateEdge), Some(Unsure::OnlyThePlane), Some(Unsure::CloseCall), Some(Unsure::LyingFlat), Some(Unsure::RaisedPlate), Some(Unsure::BareTable)] {
+        for unsure in [None, Some(Unsure::PlateEdge), Some(Unsure::OnlyThePlane), Some(Unsure::CloseCall), Some(Unsure::LyingFlat), Some(Unsure::RaisedPlate), Some(Unsure::BareTable), Some(Unsure::Joined)] {
             let mask = ObjectMask { key: 99, object: object.clone(), support: Some(Plane::through(Vec3::ZERO, Vec3::Z)), kept, fallback: false, unsure, kf_key: None, positions: None };
             assert_eq!(ObjectMask::from_bytes(&mask.to_bytes()), Some(mask));
         }

@@ -480,7 +480,8 @@ fn tray() -> Scene {
 fn the_floor_of_a_tray_and_a_curved_top_are_no_raised_plate() {
     let s = tray();
     let c = check(&s, None);
-    assert!(c.unsure.is_none() && s.kept(&c.segmentation, Part::Object) >= 0.99 && s.kept(&c.segmentation, Part::Table) <= 0.02, "tray: {:?}", c.unsure);
+    // (Little table and nothing else on it: noted as that.)
+    assert!(c.unsure == Some(Unsure::BareTable) && s.kept(&c.segmentation, Part::Object) >= 0.99 && s.kept(&c.segmentation, Part::Table) <= 0.02, "tray: {:?}", c.unsure);
     // A lid: a shallow dome (radius 160 over 100 mm) with a knob.
     let mut b = Build::new(34);
     let top = |q: Vec2| 22.0 - q.length_squared() / 320.0;
@@ -568,7 +569,8 @@ fn a_part_crossed_by_an_unseen_strip_stays_whole() {
             let s = only(&whole, |i| (whole.points[i].x + 20.0).abs() > 0.5 * gap).transformed(r, t);
             let c = check(&s, None);
             assert!(s.kept(&c.segmentation, Part::Object) >= 0.99, "gap {gap}: plate kept {}", s.kept(&c.segmentation, Part::Object));
-            assert_eq!((s.kept(&c.segmentation, Part::Marker), c.unsure), (0.0, None), "gap {gap}");
+            // (Noted: another plate of the same height beside it looks the same.)
+            assert_eq!((s.kept(&c.segmentation, Part::Marker), c.unsure), (0.0, Some(Unsure::Joined)), "gap {gap}");
             // A keep click on the smaller side takes both as well; an exclude click drops that side.
             let click = r * Vec3::new(-38.0, 3.5, 2.0) + t;
             let c = check(&s, Some(&Seeds { positive: vec![click], negative: Vec::new() }));
@@ -719,4 +721,247 @@ fn a_table_that_stays_in_the_pass_is_named() {
     b.block(Part::Object, [-20.0, 20.0], [-15.0, 15.0], [0.05, 25.0]);
     let c = check(&b.s, None);
     assert!(c.unsure.is_some() && b.s.kept(&c.segmentation, Part::Object) >= 0.99, "{:?}", c.unsure);
+}
+
+// ---- Second review: clicks on one of several pieces, pieces across a gap, plates that are parts.
+
+type Rect = ([f32; 2], [f32; 2]);
+
+fn within(r: &Rect, q: Vec2) -> bool {
+    (r.0[0]..=r.0[1]).contains(&q.x) && (r.1[0]..=r.1[1]).contains(&q.y)
+}
+
+/// A flat piece `r` with its top at `z` and round bosses (middle, radius, top) on it; its sides seen or not.
+fn plate(b: &mut Build, part: Part, r: Rect, z: f32, bosses: &[(Vec2, f32, f32)], side: bool) {
+    b.level(part, z, r.0, r.1, 1.0, |q| bosses.iter().all(|(c, radius, _)| c.distance(q) > *radius));
+    if side {
+        b.sides(part, r.0, r.1, [0.05, z]);
+    }
+    for &(c, radius, top) in bosses {
+        b.round(part, c, radius, [z, top], 1.0);
+        b.level(part, top, [c.x - radius, c.x + radius], [c.y - radius, c.y + radius], 1.0, |q| c.distance(q) <= radius);
+    }
+}
+
+fn table_round(b: &mut Build, x: [f32; 2], y: [f32; 2], under: &[Rect]) {
+    b.level(Part::Table, 0.0, x, y, 1.0, |q| !under.iter().any(|r| within(&([r.0[0] - 0.4, r.0[1] + 0.4], [r.1[0] - 0.4, r.1[1] + 0.4]), q)));
+}
+
+fn exclude(p: Vec3) -> Seeds {
+    Seeds { positive: Vec::new(), negative: vec![p] }
+}
+
+/// Two flat pieces, tops 0.5 mm apart: the part (left) with a boss, the other one with one too, or plain.
+fn two_flat_pieces(t: f32, gap: f32, bossed: bool, side: bool) -> (Scene, Rect) {
+    let mut b = Build::new(61);
+    let left = ([-60.0, 0.0], [-24.0, 24.0]);
+    let right = ([gap, gap + 50.0], [-24.0, 24.0]);
+    table_round(&mut b, [-90.0, gap + 80.0], [-55.0, 55.0], &[left, right]);
+    plate(&mut b, Part::Object, left, t, &[(Vec2::new(-26.0, 2.0), 9.0, t + 9.0)], side);
+    let on = [(Vec2::new(gap + 25.0, 2.0), 9.0, t + 9.5)];
+    plate(&mut b, Part::Clutter, right, t + 0.5, if bossed { &on } else { &[] }, side);
+    (b.s, right)
+}
+
+#[test]
+fn a_click_on_another_piece_never_cuts_the_part() {
+    // The face clicked was looked for in all pieces, and everything below it went: 9-21 % of the part was left.
+    for (t, gap, bossed) in [(3.0, 6.0, true), (5.0, 20.0, true), (12.0, 60.0, true), (4.0, 8.0, false), (12.0, 30.0, false)] {
+        let (s, right) = two_flat_pieces(t, gap, bossed, true);
+        assert!(s.kept(&check(&s, None).segmentation, Part::Clutter) >= 0.99, "both are kept at first");
+        for (r, m) in frames().into_iter().take(2) {
+            let s = Scene { points: s.points.clone(), normals: s.normals.clone(), parts: s.parts.clone() }.transformed(r, m);
+            for (what, at) in [("top", Vec3::new(gap + 6.0, -15.0, t + 0.5)), ("side", Vec3::new(right.0[1], 3.5, 0.5 * t)), ("near side", Vec3::new(gap, 3.5, 0.5 * t))] {
+                let c = check(&s, Some(&exclude(r * at + m)));
+                let (part, other) = (s.kept(&c.segmentation, Part::Object), s.kept(&c.segmentation, Part::Clutter));
+                // (What stands on the plate clicked stays: it may be the part. One more click takes it.)
+                assert!(part >= 0.99 && other <= 0.35, "{t} mm, gap {gap}, bossed {bossed}, {what}: part {part}, other {other}");
+                assert_eq!(s.kept(&c.segmentation, Part::Table), 0.0, "{what}");
+            }
+            if bossed {
+                let both = Seeds { positive: Vec::new(), negative: [Vec3::new(gap + 6.0, -15.0, t + 0.5), Vec3::new(gap + 25.0, 2.0, t + 9.5)].map(|p| r * p + m).to_vec() };
+                let c = check(&s, Some(&both));
+                assert!(s.kept(&c.segmentation, Part::Object) >= 0.99 && s.kept(&c.segmentation, Part::Clutter) <= 0.01, "{t} mm: plate and boss clicked");
+                // Both plates clicked: what stands on each stays.
+                let plates = Seeds { positive: Vec::new(), negative: [Vec3::new(gap + 6.0, -15.0, t + 0.5), Vec3::new(-50.0, -15.0, t)].map(|p| r * p + m).to_vec() };
+                let c = check(&s, Some(&plates));
+                for part in [Part::Object, Part::Clutter] {
+                    assert!((0.05..0.35).contains(&s.kept(&c.segmentation, part)), "{t} mm, both plates clicked: {part:?} {}", s.kept(&c.segmentation, part));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_click_on_a_plate_takes_all_of_it_and_nothing_that_stands_on_it() {
+    // The disc's side was seen apart from its top, and the part's foot was not seen: four pieces.
+    let whole = on_disc(25.0, 60.0, true);
+    let s = only(&whole, |i| {
+        let z = whole.points[i].z;
+        !(whole.parts[i] == Part::Board && (20.0..24.9).contains(&z) || whole.parts[i] == Part::Object && z < 28.0)
+    });
+    for click in [Vec3::new(50.0, 10.0, 25.0), Vec3::new(70.0, 0.0, 10.0)] {
+        let c = check(&s, Some(&exclude(click)));
+        assert!(s.kept(&c.segmentation, Part::Object) >= 0.99, "{click}: part {}", s.kept(&c.segmentation, Part::Object));
+        assert!(s.kept(&c.segmentation, Part::Board) <= 0.02, "{click}: disc {}", s.kept(&c.segmentation, Part::Board));
+    }
+    // A second object on the desk, as large as the part: a click on the disc leaves it alone.
+    let mut b = Build::new(62);
+    let s = on_disc(25.0, 60.0, true);
+    for i in (0..s.points.len()).filter(|&i| s.parts[i] != Part::Table || !within(&([80.0, 125.0], [-20.0, 20.0]), s.points[i].truncate())) {
+        b.s.add(s.parts[i], s.points[i], s.normals[i]);
+    }
+    b.block(Part::Clutter, [80.4, 124.6], [-19.6, 19.6], [0.05, 60.0]);
+    let c = check(&b.s, None);
+    assert!(c.unsure == Some(Unsure::RaisedPlate) && b.s.kept(&c.segmentation, Part::Clutter) >= 0.99, "{:?}", c.unsure);
+    for click in [Vec3::new(50.0, 10.0, 25.0), Vec3::new(-70.0, 0.0, 12.0)] {
+        let c = check(&b.s, Some(&exclude(click)));
+        let kept = [Part::Object, Part::Clutter, Part::Board].map(|p| b.s.kept(&c.segmentation, p));
+        assert!(kept[0] >= 0.99 && kept[1] >= 0.99 && kept[2] <= 0.02, "{click}: {kept:?}");
+    }
+    // Two clicks: the disc and the disc's part. The lowest face counts, the part is what is left of both.
+    let c = check(&s, Some(&Seeds { positive: Vec::new(), negative: vec![Vec3::new(0.0, 0.0, 33.0), Vec3::new(50.0, 10.0, 25.0)] }));
+    assert!(s.kept(&c.segmentation, Part::Board) <= 0.02, "disc {}", s.kept(&c.segmentation, Part::Board));
+}
+
+#[test]
+fn a_piece_across_a_gap_that_was_not_seen_is_kept_with_a_note() {
+    // A steep view: the tops of a plate and of a block beside it, neither the gap nor their sides. The same
+    // points could be one part crossed by a dark line.
+    for (t, gap) in [(3.0, 5.0), (3.0, 7.0), (10.0, 5.0), (10.0, 8.5)] {
+        for twin in [false, true] {
+            let mut b = Build::new(63);
+            let left = ([-100.0, 0.0], [-30.0, 30.0]);
+            let right = if twin { ([gap, gap + 100.0], [-30.0, 30.0]) } else { ([gap, gap + 24.0], [-8.0, 8.0]) };
+            table_round(&mut b, [-150.0, 160.0], [-80.0, 80.0], &[left, right, ([0.0, gap], [-30.0, 30.0])]);
+            plate(&mut b, Part::Object, left, t, &[], false);
+            plate(&mut b, Part::Clutter, right, t, &[], false);
+            let c = check(&b.s, None);
+            assert!(b.s.kept(&c.segmentation, Part::Object) >= 0.99, "{t} mm, gap {gap}: part {}", b.s.kept(&c.segmentation, Part::Object));
+            let other = b.s.kept(&c.segmentation, Part::Clutter);
+            assert!(other <= 0.01 || other >= 0.99 && c.unsure == Some(Unsure::Joined), "{t} mm, gap {gap}, twin {twin}: {other} of the other piece, {:?}", c.unsure);
+            // One click takes the other piece away, and only it.
+            let c = check(&b.s, Some(&exclude(Vec3::new(gap + 12.0, 0.0, t))));
+            assert!(b.s.kept(&c.segmentation, Part::Object) >= 0.99 && b.s.kept(&c.segmentation, Part::Clutter) <= 0.01 && c.unsure.is_none(), "{t} mm, gap {gap}, twin {twin}: clicked, {:?}", c.unsure);
+        }
+    }
+    assert!(!whole_by_default(Some(Unsure::Joined), 10, 100), "the note is no doubt about the table");
+    // A sticker alone in its empty ring joins too, and is no other piece.
+    let mut b = Build::new(64);
+    let left = ([-60.0, 60.0], [-40.0, 40.0]);
+    table_round(&mut b, [-100.0, 100.0], [-80.0, 80.0], &[left]);
+    b.level(Part::Object, 10.0, left.0, left.1, 1.0, |q| !(5.0..8.0).contains(&q.length()));
+    b.sides(Part::Object, left.0, left.1, [0.05, 10.0]);
+    let c = check(&b.s, None);
+    assert_eq!((b.s.kept(&c.segmentation, Part::Object), c.unsure), (1.0, None));
+}
+
+#[test]
+fn what_joins_across_a_gap() {
+    // One 1 mm cell per point. `a` is the object: 40 x 40 at height 0, its edge at x = 0.
+    let table = SupportPlane { point: Vec3::new(0.0, 0.0, -10.0), normal: Vec3::Z };
+    let patch = |x: [f32; 2], y: [f32; 2], z: f32, n: Vec3| -> Vec<(Vec3, Vec3)> {
+        let count = |r: [f32; 2]| (r[1] - r[0]).round() as i32;
+        (0..count(x)).flat_map(|i| (0..count(y)).map(move |j| (Vec3::new(x[0] + i as f32 + 0.5, y[0] + j as f32 + 0.5, z + 0.5), n))).collect()
+    };
+    let joins = |piece: &[(Vec3, Vec3)], with_normals: bool, with_table: bool| {
+        let a = patch([-40.0, 0.0], [-20.0, 20.0], 0.0, Vec3::Z);
+        let points: Vec<Vec3> = a.iter().chain(piece).map(|p| p.0).collect();
+        let normals: Vec<Vec3> = a.iter().chain(piece).map(|p| p.1).collect();
+        let pieces = [(0..a.len()).collect::<Vec<_>>(), (a.len()..points.len()).collect()];
+        let mut chosen = vec![0];
+        let size = gaps::Gaps::new(with_normals.then_some(&normals[..]), with_table.then_some(table)).join(&points, &pieces, &mut chosen, &HashSet::new());
+        assert_eq!(size, if chosen.len() == 2 { piece.len() } else { 0 }, "a joined piece beside the object is counted");
+        chosen.len() == 2
+    };
+    let yes = |piece: &[(Vec3, Vec3)]| joins(piece, true, true);
+    let level = |x: [f32; 2], y: [f32; 2], z: f32| patch(x, y, z, Vec3::Z);
+    // The gap (from cell middle to cell middle): 8 mm yes, 12 mm no.
+    assert!(yes(&level([7.0, 37.0], [-15.0, 15.0], 0.0)) && !yes(&level([11.0, 41.0], [-15.0, 15.0], 0.0)));
+    // The height across 5 mm: 0.5 mm yes, 1.2 mm no. Facing the other way or sideways: no.
+    assert!(yes(&level([4.0, 34.0], [-15.0, 15.0], 0.5)) && !yes(&level([4.0, 34.0], [-15.0, 15.0], 1.2)));
+    assert!(!yes(&patch([4.0, 34.0], [-15.0, 15.0], 0.0, -Vec3::Z)) && !yes(&patch([4.0, 34.0], [-15.0, 15.0], 0.0, Vec3::Y)));
+    // Only the rows next to the gap count: a surface that goes on behind a step is another one.
+    let behind_a_step = [level([2.0, 8.0], [-15.0, 15.0], 3.0), level([8.0, 38.0], [-15.0, 15.0], 0.0)].concat();
+    assert!(!yes(&behind_a_step));
+    // A tongue two cells wide is too little of a large piece, four cells wide is enough.
+    let tongue = |half: f32| [level([4.0, 8.0], [-half, half], 0.0), level([8.0, 38.0], [-15.0, 15.0], 5.0)].concat();
+    assert!(!yes(&tongue(1.0)) && yes(&tongue(2.0)));
+    // ...and too little of a long edge that lies elsewhere.
+    let notched = |half: f32| [level([4.0, 8.0], [-half, half], 0.0), level([4.0, 8.0], [half, 40.0], 2.0), level([4.0, 8.0], [-40.0, -half], 2.0), level([8.0, 38.0], [-15.0, 15.0], 5.0)].concat();
+    assert!(!yes(&notched(1.5)) && yes(&notched(8.0)));
+    // A crumb needs more: 4 x 4 cells are not enough, 8 x 8 are.
+    assert!(!yes(&level([4.0, 8.0], [-2.0, 2.0], 0.0)) && yes(&level([4.0, 12.0], [-4.0, 4.0], 0.0)));
+    // Without normals the height over the table says it; without a table too nothing does.
+    let (same, higher) = (level([4.0, 34.0], [-15.0, 15.0], 0.0), level([4.0, 34.0], [-15.0, 15.0], 1.2));
+    assert!(joins(&same, false, true) && !joins(&higher, false, true) && !joins(&same, false, false));
+}
+
+#[test]
+fn a_plate_with_bosses_ribs_or_a_hub_is_no_board() {
+    let corners = [[-36.0, -22.0], [36.0, -22.0], [-36.0, 22.0], [36.0, 22.0]].map(Vec2::from);
+    let r = ([-50.0, 50.0], [-35.0, 35.0]);
+    let on_a_table = |t: f32| {
+        let mut b = Build::new(65);
+        table_round(&mut b, [-100.0, 100.0], [-85.0, 85.0], &[r]);
+        (b, t)
+    };
+    for t in [3.2, 5.0, 8.0, 12.0] {
+        let (mut b, t) = on_a_table(t);
+        plate(&mut b, Part::Object, r, t, &corners.map(|c| (c, 6.0, t + 10.0)), true);
+        let c = check(&b.s, None);
+        assert!(c.unsure.is_none() && b.s.kept(&c.segmentation, Part::Object) >= 0.99, "{t} mm, four bosses: {:?}", c.unsure);
+    }
+    for t in [3.2, 5.0, 8.0] {
+        for (what, rects) in [("ribs", vec![([-26.0, -23.0], [-28.0, 28.0]), ([-1.5, 1.5], [-28.0, 28.0]), ([23.0, 26.0], [-28.0, 28.0])]), ("hub", vec![([-15.0, 15.0], [-10.0, 10.0])])] {
+            let (mut b, t) = on_a_table(t);
+            b.level(Part::Object, t, r.0, r.1, 1.0, |q| !rects.iter().any(|k: &Rect| within(k, q)));
+            b.sides(Part::Object, r.0, r.1, [0.05, t]);
+            for k in &rects {
+                b.block(Part::Object, k.0, k.1, [t, t + 10.0]);
+            }
+            let c = check(&b.s, None);
+            assert!(c.unsure.is_none() && b.s.kept(&c.segmentation, Part::Object) >= 0.99, "{t} mm, {what}: {:?}", c.unsure);
+        }
+    }
+    // Under 3 mm nothing is a board, whatever stands on it.
+    let s = on_disc(2.2, 40.0, true);
+    let c = check(&s, None);
+    assert!(c.unsure.is_none() && s.kept(&c.segmentation, Part::Board) >= 0.99, "{:?}", c.unsure);
+}
+
+#[test]
+fn a_flange_cut_from_its_own_plate_is_named() {
+    // Its side was not seen and there is no table. The hub has more points than the plate.
+    for (r, hub) in [(([-50.0, 50.0], [-30.0, 30.0]), ([-20.0, 20.0], [-20.0, 20.0])), (([-45.0, 45.0], [-30.0, 30.0]), ([-25.0, 25.0], [-18.0, 18.0]))] {
+        let mut b = Build::new(66);
+        b.level(Part::Object, 4.0, r.0, r.1, 1.0, |q| !within(&hub, q));
+        b.block(Part::Object, hub.0, hub.1, [4.0, 34.0]);
+        let c = check(&b.s, None);
+        // (With bosses beside the hub it cannot be told from a small table with blocks: no note.)
+        assert!(b.s.kept(&c.segmentation, Part::Object) == 1.0 || c.unsure == Some(Unsure::BareTable), "{} kept without a word", b.s.kept(&c.segmentation, Part::Object));
+    }
+}
+
+#[test]
+fn a_doubt_ends_with_the_users_click_and_the_limits_of_the_doubts_hold() {
+    // A small table with one block: cut with the note, and a click on the block settles it.
+    let small = |half: [f32; 2]| {
+        let mut b = Build::new(67);
+        let block = ([-12.0, 12.0], [-10.0, 10.0]);
+        table_round(&mut b, [-half[0], half[0]], [-half[1], half[1]], &[block]);
+        b.block(Part::Object, block.0, block.1, [0.05, 18.0]);
+        b.s
+    };
+    let s = small([45.0, 40.0]);
+    assert_eq!(check(&s, None).unsure, Some(Unsure::BareTable));
+    let c = check(&s, Some(&Seeds { positive: vec![Vec3::new(0.0, 0.0, 18.0)], negative: Vec::new() }));
+    assert_eq!((c.unsure, s.kept(&c.segmentation, Part::Object)), (None, 1.0));
+    // A plane of 210 cm2 is a table (up to 180 cm2 it may be a part).
+    assert_eq!(check(&small([75.0, 70.0]), None).unsure, None);
+    // A plate alone with a 10 mm side in view is a part, with a 25 mm one it may be a turntable.
+    for (h, why) in [(10.0, None), (25.0, Some(Unsure::RaisedPlate))] {
+        assert_eq!(check(&on_disc(h, 0.0, true), None).unsure, why, "{h} mm");
+    }
 }
