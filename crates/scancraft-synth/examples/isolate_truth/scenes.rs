@@ -19,7 +19,7 @@
 
 use glam::{DQuat, DVec3};
 use scancraft_synth::rng::Rng;
-use scancraft_synth::scene::{ring_views, view, PassSpec, Region, Scene};
+use scancraft_synth::scene::{ring_views, view, PassSpec, Region, Scene, View};
 use scancraft_synth::sdf::{Profile2, Rigid, Shape};
 
 /// What a shape of the scene's table union is.
@@ -105,6 +105,31 @@ fn gap(part: &Shape, c: DVec3, half: [f64; 3], round: bool) -> f64 {
         }
     }
     best
+}
+
+/// Most rays of one view. With a corner of the scanned box beside or behind the camera (a large
+/// disc and desk) the scanner's image grows without bound; such a camera is moved back.
+const MAX_RAYS: f64 = 25e6;
+
+/// Rays the scanner casts for a view of the box `lo`..`hi` with a table round it (`scan_pass`).
+fn rays(v: &View, lo: DVec3, hi: DVec3, spacing: f64) -> f64 {
+    let (eye, target) = (DVec3::from_array(v.eye), DVec3::from_array(v.target));
+    let forward = (target - eye).normalize();
+    let right = forward.cross(if forward.z.abs() > 0.95 { DVec3::Y } else { DVec3::Z }).normalize();
+    let up = right.cross(forward);
+    let room = DVec3::splat(2.0 + scancraft_synth::scan::TABLE_MARGIN_MM);
+    let (mut a, mut b) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    for k in 0..8 {
+        let far = DVec3::new((k & 1) as f64, (k >> 1 & 1) as f64, (k >> 2 & 1) as f64);
+        let c = (lo - room) + (hi - lo + 2.0 * room) * far - eye;
+        let z = c.dot(forward).max(1.0);
+        for (j, axis) in [right, up].into_iter().enumerate() {
+            a[j] = a[j].min(c.dot(axis) / z);
+            b[j] = b[j].max(c.dot(axis) / z);
+        }
+    }
+    let pitch = 0.7 * spacing / (target - eye).length();
+    (b[0] - a[0]) / pitch * (b[1] - a[1]) / pitch
 }
 
 /// The scene of `seed`; `attempt` counts the redraws for too large a clutter piece.
@@ -208,6 +233,14 @@ pub fn random(seed: u64, attempt: u64) -> RandomScene {
     pass.clip = clip;
     pass.table = (!table.is_empty()).then_some(Shape::Union { parts: table });
     let q = DQuat::from_xyzw(rng.gauss(), rng.gauss(), rng.gauss(), rng.gauss()).normalize();
+    if pass.table.is_some() {
+        for v in &mut pass.views {
+            while rays(v, lo, hi, pass.spacing_mm) > MAX_RAYS {
+                let (eye, target) = (DVec3::from_array(v.eye), DVec3::from_array(v.target));
+                *v = view(target + (eye - target) * 1.1, target);
+            }
+        }
+    }
     pass.scan_pose = Rigid::new(q, DVec3::new(rng.range(-200.0, 200.0), rng.range(-200.0, 200.0), rng.range(-200.0, 200.0)));
     let scene = Scene {
         name: format!("seed_{seed:03}"),
