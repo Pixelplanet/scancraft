@@ -5845,11 +5845,17 @@ impl ScanCraftApp {
                     self.project.path = Some(path);
                     self.project.name = name;
                     // Notes typed and changes made while the save ran are not in the file.
+                    // (Nor the last frames of a capture that was still being finished: those are
+                    // taken first, if they are in by now.)
                     let saving = self.project.saving.take();
+                    let late = saving.as_ref().is_some_and(|s| s.unfinished) && {
+                        self.refresh_pending_final(None);
+                        self.passes.iter().any(|p| self.unfinished(p.id))
+                    };
                     let typed = saving.as_ref().is_some_and(|s| s.notes != self.project.notes);
                     let changed = saving.as_ref().filter(|s| s.generation != self.next_generation);
-                    self.project.saved_generation = changed.map_or(if typed { self.next_generation - 1 } else { self.next_generation }, |s| s.generation);
-                    let (changed, last_frames) = (changed.is_some(), changed.is_some_and(|s| s.unfinished));
+                    self.project.saved_generation = changed.map_or(if typed || late { self.next_generation - 1 } else { self.next_generation }, |s| s.generation);
+                    let (changed, last_frames) = (changed.is_some(), changed.is_some_and(|s| s.unfinished) && !late);
                     self.project.proposed = None;
                     self.project.raw_not_in_bundle = self.bundle_lacks_recordings();
                     self.unread_replaced();
@@ -5883,8 +5889,8 @@ impl ScanCraftApp {
                             continue;
                         }
                     }
-                    if typed || changed {
-                        let what = if typed { "the notes typed meanwhile are not saved yet" } else { "what changed meanwhile is not saved yet" };
+                    if typed || changed || late {
+                        let what = if late { "the last frames of the capture are still coming in: save again when they are" } else if typed { "the notes typed meanwhile are not saved yet" } else { "what changed meanwhile is not saved yet" };
                         self.say(Tone::Warning, format!("{message} · {what}"));
                         self.pending_close = false;
                         if self.save_all_queue.take().is_some() {

@@ -1697,3 +1697,38 @@ fn unreadable_side_files_are_named_and_kept() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The worker of a stopped capture outlasts the save, or ends just before the save does: the
+/// project does not count as saved without the last frames, and the tab stays open.
+#[test]
+fn a_save_that_ends_before_the_last_frames_are_in_does_not_count() {
+    let dir = temp_dir("save-before-last-frames");
+    let mut app = recording_app(&dir);
+    app.record_simulator = false;
+    let id = capture_pass(&mut app, plain(), 4);
+    let folder = dir.join("Part");
+    save_to(&mut app, &folder);
+    app.pending_final.insert(id, Default::default());
+    app.project.notes = "second save".into();
+    app.save_project(folder.clone());
+    app.pending_close = true;
+    // Still at work when the save has ended (its wait has a limit: here the worker counts as
+    // running only once the save is past it and the project file is in place).
+    let file = folder.join("Part.scancraft");
+    let t0 = std::time::Instant::now();
+    while !std::fs::read_to_string(&file).is_ok_and(|f| f.contains("second save")) && t0.elapsed() < Duration::from_secs(20) {
+        std::thread::yield_now();
+    }
+    app.scan_workers.begin(id);
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    assert!(app.dirty() && app.passes.len() == 1 && app.status.contains("save again"), "saved without the last frames: {}", app.status);
+    // Ended, but not noticed yet when the save's result comes.
+    app.scan_workers.end(id);
+    app.save_project(folder.clone());
+    add_late_frames(&app, 0);
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    let frames = app.passes[0].tracker.lock().unwrap().keyframes().len();
+    assert_eq!((project::load(&folder).unwrap().passes[0].keyframes.len(), app.dirty()), (frames, false), "{}", app.status);
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
