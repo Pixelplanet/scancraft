@@ -1614,3 +1614,29 @@ fn a_capture_finishing_in_one_tab_does_not_touch_another() {
     assert!(app.unfinished(1));
     workers.end(1);
 }
+
+/// A project opened read-only and saved back to its place with Save Anyway: the old version is set
+/// aside, and the recordings and unread files still come along from it.
+#[test]
+fn a_read_only_project_saved_over_its_source_keeps_its_recordings() {
+    let dir = temp_dir("read-only-back");
+    let (folder, _) = damaged_project(&dir, "pass-1/capture.json");
+    std::fs::write(folder.join("pass-1/raw.bin"), b"the recording").unwrap();
+    foreign_lock(&folder, other_pc());
+    let mut app = app();
+    app.open_project(folder.clone());
+    finish_job(&mut app);
+    app.open_read_only();
+    finish_job(&mut app);
+    assert!(app.passes.len() == 2 && app.project.store.read_only_source().is_some(), "{}", app.status);
+    // The other computer lets go.
+    std::fs::remove_file(folder.join(".scancraft.lock")).unwrap();
+    app.save_project(folder.clone());
+    assert!(app.save_conflict.is_some(), "{}", app.status);
+    app.save_anyway();
+    finish_job(&mut app);
+    assert!(app.status.starts_with("Saved") && dir.join("Part (2)/pass-1/raw.bin").exists(), "{}", app.status);
+    assert!(folder.join("pass-1/raw.bin").exists() && folder.join("pass-1/capture.json").exists(), "the saved project lacks files it names: {}", app.status);
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}

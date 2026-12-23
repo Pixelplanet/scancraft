@@ -103,6 +103,15 @@ impl Store {
         }
     }
 
+    /// The project at `from` is now at `to`: a read-only tab that was copied from it reads there.
+    pub fn source_moved(&mut self, from: &Path, to: &Path) {
+        if let Store::ReadOnly { source, .. } = self {
+            if same_path(source, from) {
+                *source = to.to_path_buf();
+            }
+        }
+    }
+
     /// The project folder or bundle a read-only tab was copied from.
     pub fn read_only_source(&self) -> Option<&Path> {
         match self {

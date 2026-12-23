@@ -1777,7 +1777,7 @@ impl ScanCraftApp {
             contents.set(Item::RawRecordings, true);
         }
         let only_copy = self.project.raw_not_in_bundle;
-        let old_dir = self.project.store.data_dir();
+        let mut old_dir = self.project.store.data_dir();
         // Raw streams recorded before the project had a folder of its own (`ProjectInfo::staging`).
         let staging = self.project.staging.clone().filter(|d| d.is_dir());
         let n = input.passes.len();
@@ -1929,6 +1929,9 @@ impl ScanCraftApp {
                     self.save_refused(format!("Not saved: the project in {} could not be renamed ({e}). {SAVE_ELSEWHERE}", target.display()));
                     return;
                 }
+                // (A read-only tab may have read that very project.)
+                self.project.store.source_moved(&target, &aside);
+                old_dir = self.project.store.data_dir();
                 set_aside = Some(format!(" · the project that was there is now {}", aside.display()));
                 locked = lock_target();
             }
