@@ -369,6 +369,7 @@ pub fn close_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
             } else {
                 format!("Unsaved changes in {}. Save All asks where to save {}.", app.dirty_names().join(", "), unsaved.join(", ") + if unsaved.len() == 1 { ", which was" } else { ", which were" } + " never saved")
             };
+            let message = message + app.quit_raw_note().unwrap_or_default();
             (warning, "Quit ScanCraft", message, Some("Save All"), "Quit Without Saving")
         }
     };

@@ -489,6 +489,10 @@ pub struct ProjectInfo {
     /// one) are recorded: `<working-folder root>/captures/<id>/pass-<n>/`. Moved into the project
     /// on its first save; removed when the tab closes.
     pub staging: Option<PathBuf>,
+    /// The bundle does not hold the raw recordings in its working folder (the last save left them
+    /// out, or the folder was recovered after a crash): closing the tab would delete them, so the
+    /// project counts as unsaved until they are in the bundle.
+    pub raw_not_in_bundle: bool,
     /// The processing history saved with the project before it was opened (the steps of this
     /// session are added on save; `ScanCraftApp::history_log`).
     pub history_before: Vec<serde_json::Value>,
@@ -496,7 +500,7 @@ pub struct ProjectInfo {
 
 impl Default for ProjectInfo {
     fn default() -> Self {
-        ProjectInfo { name: "Untitled project".into(), path: None, saved_generation: 0, store: crate::storage::Store::None, proposed: None, notes: String::new(), staging: None, history_before: Vec::new() }
+        ProjectInfo { name: "Untitled project".into(), path: None, saved_generation: 0, store: crate::storage::Store::None, proposed: None, notes: String::new(), staging: None, raw_not_in_bundle: false, history_before: Vec::new() }
     }
 }
 

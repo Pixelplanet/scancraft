@@ -728,10 +728,10 @@ impl ScanCraftApp {
     }
 
     /// Unsaved changes since the project was last saved or opened. Raw recordings in a staging
-    /// folder (a project never saved, or a save that could not move them) count too: closing
-    /// the tab would delete them.
+    /// folder (a project never saved, or a save that could not move them) and those a bundle
+    /// left out count too: closing the tab would delete them.
     pub fn dirty(&self) -> bool {
-        ((self.has_geometry() || !self.passes.is_empty()) && self.next_generation != self.project.saved_generation) || self.project.staging.is_some()
+        ((self.has_geometry() || !self.passes.is_empty()) && self.next_generation != self.project.saved_generation) || self.project.staging.is_some() || self.project.raw_not_in_bundle
     }
 
     pub fn reference_pass(&self) -> Option<u32> {
@@ -1765,7 +1765,13 @@ impl ScanCraftApp {
         }
         let name = if as_bundle { target.file_stem() } else { target.file_name() }.map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| self.project.name.clone());
         let input = self.save_input();
-        let contents = self.prefs.bundle_contents;
+        let mut contents = self.prefs.bundle_contents;
+        // Saved because the tab closes or the app quits: the only copy of the raw recordings goes
+        // with the staging or working folder, so the bundle takes them whatever the settings say.
+        if self.pending_close || self.save_all_queue.is_some() {
+            contents.set(Item::RawRecordings, true);
+        }
+        let only_copy = self.project.raw_not_in_bundle;
         let old_dir = self.project.store.data_dir();
         // Raw streams recorded before the project had a folder of its own (`ProjectInfo::staging`).
         let staging = self.project.staging.clone().filter(|d| d.is_dir());
@@ -1843,8 +1849,9 @@ impl ScanCraftApp {
                         // From now on the folder holds the project (for a new one, its only copy
                         // on disk): a crash while the bundle is written leaves it recoverable.
                         work.project_written().map_err(|e| e.to_string())?;
-                        // The raw recordings the app does not hold, only when the bundle takes them.
-                        if let (Some(old), true) = (&old_dir, contents.includes(Item::RawRecordings)) {
+                        // The raw recordings the app does not hold, only when the bundle takes them
+                        // (or this tab has their only copy: closing it asks about them then).
+                        if let (Some(old), true) = (&old_dir, contents.includes(Item::RawRecordings) || only_copy) {
                             workdir::copy_item_files(old, work.dir(), Item::RawRecordings).map_err(|e| e.to_string())?;
                         }
                         // Recorded before the project had a place: into the working folder (the
@@ -2481,18 +2488,23 @@ impl ScanCraftApp {
         if opened.read_only && opened.recovered {
             // A recovered working folder whose bundle cannot be reached: no place on disk, Save
             // proposes one (beside the bundle if its folder is there).
-            self.project = ProjectInfo { name: format!("{} (recovered)", opened.name), path: None, saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, history_before: history_before.clone() };
+            self.project = ProjectInfo { name: format!("{} (recovered)", opened.name), path: None, saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, history_before: history_before.clone() };
             let free = recovered_copy_place(&opened.path);
             self.settings.project_path = free.display().to_string();
             self.project.proposed = Some((opened.path.clone(), free));
         } else if opened.read_only {
             // A copy with no place on disk: Save proposes a new one beside the original.
-            self.project = ProjectInfo { name: format!("{} (read-only)", opened.name), path: None, saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, history_before: history_before.clone() };
+            self.project = ProjectInfo { name: format!("{} (read-only)", opened.name), path: None, saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, history_before: history_before.clone() };
             self.propose_beside(&opened.path);
         } else {
             self.settings.project_path = opened.path.display().to_string();
-            self.project = ProjectInfo { name: opened.name, path: Some(opened.path), saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, history_before: history_before.clone() };
+            self.project = ProjectInfo { name: opened.name, path: Some(opened.path), saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, history_before: history_before.clone() };
         }
+        // Recovered after a crash: the working folder may hold recordings the bundle never got.
+        self.project.raw_not_in_bundle = match &self.project.store {
+            Store::Bundle { .. } => self.bundle_lacks_recordings(),
+            store => opened.recovered && store.data_dir().is_some_and(|d| crate::app::staging_holds_raw(&d)),
+        };
         self.selection = None;
         self.tool = None;
         if let Some(stage) = self.stage_for_project() {

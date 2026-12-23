@@ -103,3 +103,78 @@ fn a_new_project_never_replaces_another_bundle_without_asking() {
     app.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ------------------------------------------- D2: Save As… in the close and quit question
+
+/// An unsaved project with one pass and a raw recording in its staging folder.
+fn unsaved_with_recording(dir: &std::path::Path) -> ScanCraftApp {
+    let mut app = app();
+    app.prefs.work_root = Some(dir.join("work"));
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    let staging = dir.join("work/captures/1-1");
+    std::fs::create_dir_all(staging.join("pass-1")).unwrap();
+    std::fs::write(staging.join("pass-1/raw.bin"), b"the only recording").unwrap();
+    app.project.staging = Some(staging);
+    app
+}
+
+/// Whether the bundle holds pass 1's raw recording.
+fn bundle_has_raw(bundle: &std::path::Path) -> bool {
+    scancraft_io::bundle::Bundle::open(bundle).unwrap().entries().iter().any(|e| e.name == "pass-1/raw.bin")
+}
+
+/// Answers the Save As… file dialog of a close or quit question.
+fn answer_save_as(app: &mut ScanCraftApp, path: &std::path::Path) {
+    assert!(app.awaiting_save_as, "{}", app.status);
+    app.picker = crate::file_picker::FilePicker::answered(crate::file_picker::PickPurpose::SaveProjectAs, vec![path.to_path_buf()]);
+    app.poll_picker();
+}
+
+#[test]
+fn save_as_in_the_close_question_keeps_the_raw_recordings() {
+    let dir = temp_dir("close-save-as");
+    let bundle = dir.join("Part.scancraftz");
+    let mut app = unsaved_with_recording(&dir);
+    app.request_close_tab(0);
+    assert_eq!(app.close_prompt, Some(ClosePrompt::Tab));
+    app.save_then_close();
+    answer_save_as(&mut app, &bundle);
+    finish_job(&mut app);
+    assert!(app.passes.is_empty(), "the tab closed: {}", app.status);
+    assert!(bundle_has_raw(&bundle), "the raw recording is gone after a successful save");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn save_all_in_the_quit_question_keeps_the_raw_recordings() {
+    let dir = temp_dir("quit-save-as");
+    let bundle = dir.join("Part.scancraftz");
+    let mut app = unsaved_with_recording(&dir);
+    app.close_prompt = Some(ClosePrompt::Quit);
+    app.save_all_then_quit();
+    answer_save_as(&mut app, &bundle);
+    finish_job(&mut app);
+    assert!(app.close_window, "{}", app.status);
+    app.shutdown();
+    assert!(bundle_has_raw(&bundle), "the raw recording is gone after a successful save");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_bundle_tab_asks_before_closing_deletes_recordings_the_bundle_left_out() {
+    let dir = temp_dir("bundle-left-out");
+    let bundle = dir.join("Part.scancraftz");
+    let mut app = unsaved_with_recording(&dir);
+    // The Save card with its default contents: the recording stays in the working folder only.
+    app.save_project(bundle.clone());
+    finish_job(&mut app);
+    assert!(app.status.contains("left out"), "{}", app.status);
+    assert!(!bundle_has_raw(&bundle));
+    app.request_close_tab(0);
+    assert_eq!(app.close_prompt, Some(ClosePrompt::Tab), "the tab closed and deleted the only recording");
+    // Save in the question puts it into the bundle and closes.
+    app.save_then_close();
+    finish_job(&mut app);
+    assert!(app.passes.is_empty() && bundle_has_raw(&bundle), "{}", app.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}

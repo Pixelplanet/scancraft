@@ -488,6 +488,13 @@ impl ScanCraftApp {
         }
     }
 
+    /// What Quit Without Saving deletes of the open projects' raw recordings, for the question.
+    pub fn quit_raw_note(&self) -> Option<&'static str> {
+        let holds = |p: &ProjectInfo| p.raw_not_in_bundle || p.staging.as_deref().is_some_and(crate::app::staging_holds_raw);
+        let parked = self.tabs.iter().enumerate().any(|(i, t)| i != self.active_tab && holds(&t.project));
+        (holds(&self.project) || parked).then_some(" Quit Without Saving deletes raw scan recordings that are in no saved project.")
+    }
+
     /// Whether any open project has unsaved changes.
     pub fn any_dirty(&self) -> bool {
         self.tab_labels().iter().any(|t| t.dirty)

@@ -2615,10 +2615,17 @@ impl ScanCraftApp {
         [self.project.store.data_dir(), self.project.staging.clone()].into_iter().flatten().any(|d| std::fs::read_dir(d.join(&name)).is_ok_and(|mut e| e.next().is_some()))
     }
 
+    /// Whether this bundle tab's working folder holds raw recordings its bundle does not.
+    pub(crate) fn bundle_lacks_recordings(&self) -> bool {
+        let crate::storage::Store::Bundle { work, dir } = &self.project.store else { return false };
+        !raw_files_in(dir).is_empty() && work.lock().is_ok_and(|w| !w.held_contents().includes(scancraft_io::bundle::Item::RawRecordings))
+    }
+
     /// "raw scan recordings (1.2 GB in <folder>)" when this tab's staging folder holds some (they
-    /// are in no saved project yet).
+    /// are in no saved project yet), or a bundle's working folder does and the bundle left them out.
     pub fn staged_raw_note(&self) -> Option<String> {
-        let dir = self.project.staging.as_ref()?;
+        let work = self.project.raw_not_in_bundle.then(|| self.project.store.data_dir()).flatten();
+        let dir = &self.project.staging.clone().or(work)?;
         let bytes: u64 = raw_files_in(dir).iter().map(|f| f.1).sum();
         (bytes > 0).then(|| format!("raw scan recordings ({} in {})", scancraft_io::fsutil::format_bytes(bytes), dir.display()))
     }
@@ -5769,6 +5776,7 @@ impl ScanCraftApp {
                     self.project.name = name;
                     self.project.saved_generation = self.next_generation;
                     self.project.proposed = None;
+                    self.project.raw_not_in_bundle = self.bundle_lacks_recordings();
                     // Staged raw recordings moved into the project: the staging folder goes
                     // (it stays while one of them could not be moved).
                     if self.project.store.data_dir().is_some() {
