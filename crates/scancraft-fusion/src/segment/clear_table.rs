@@ -41,9 +41,10 @@ const ALL_ROUND_SECTORS: usize = 12;
 /// over the whole range.
 const MIN_FLAT: f32 = 0.78;
 const FLAT_MM: f32 = 0.35;
-/// A sheet-like piece left out that has at least this share of the chosen piece's points: the other
-/// flank of a part cut by a chord plane, not something beside the part.
-const MAX_SHEET_LEFT: f32 = 0.5;
+/// ...and it does not slope: between neighbouring `TILT_CELL_MM` cells less than this at the median
+/// (the strip a tangent plane touches on a cylinder of radius 30 mm slopes 8 degrees).
+const MAX_TILT_DEG: f32 = 3.0;
+const TILT_CELL_MM: f32 = 4.0;
 /// From this share of the plane's outer edge with a wall under it on it may be the face of a plate:
 /// the pass is kept whole and says so ([`Unsure::PlateEdge`]). From `PLATE_WALLED` on it is taken
 /// for one (plates scanned alone show 84 % and more, a slab with parts of its edge in view 57 %).
@@ -92,6 +93,9 @@ pub(super) enum Verdict {
     /// below it that cannot be confirmed as a table ([`Unsure::RaisedPlate`]), or a wall under part of
     /// its edge ([`Unsure::PlateEdge`]).
     Whole(PlaneEvidence, Unsure),
+    /// The plane found is the face of a plate, its side in view all round: the pass holds the part
+    /// alone and stays whole.
+    Plate(PlaneEvidence),
     /// No clear table.
     Unclear,
 }
@@ -146,7 +150,8 @@ pub(super) fn seen_all_round(points: &[Vec3], plane: &SupportPlane, labels: &[Se
     let flat = OnPlane::new(*plane);
     let (hull, middle) = outline(points.iter().zip(labels).filter(|(p, l)| **l == SegmentLabel::Object && usable(**p)).map(|(p, _)| flat.at(*p)), 1.0);
     let on = points.iter().filter(|p| usable(**p) && plane.height_of(**p).abs() <= band).map(|p| flat.at(*p));
-    beyond(on, &hull, middle, slack).1 >= ALL_ROUND_SECTORS
+    // Nothing kept at all: nothing stands on it either.
+    !hull.is_empty() && beyond(on, &hull, middle, slack).1 >= ALL_ROUND_SECTORS
 }
 
 /// Whether normal `n` (zero: unknown) is within 25 degrees of `up`, either way.
@@ -176,15 +181,16 @@ pub(super) fn find(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfi
         tried = Some(fit.plane);
         verdict(points, normals, cfg, fit.plane)
     };
-    match attempt(up) {
-        Verdict::Unclear if up.is_none() => {}
-        v => return v,
+    let first = attempt(up);
+    if up.is_some() || !matches!(first, Verdict::Unclear | Verdict::Plate(_)) {
+        return first;
     }
-    let Some(plane) = sample_normals.as_deref().and_then(|n| largest_plane_facing(&sample, n, cfg)) else { return Verdict::Unclear };
+    let Some(plane) = sample_normals.as_deref().and_then(|n| largest_plane_facing(&sample, n, cfg)) else { return first };
     match attempt(Some(plane.normal)) {
         // `find_table` refuses a disc with a narrow strip of desk round it and its side in view
         // (too much right under its edge). The strip, seen all round, still says what it is.
         Verdict::Unclear if skirted(points, normals, plane) => verdict(points, normals, cfg, plane),
+        Verdict::Unclear => first,
         v => v,
     }
 }
@@ -201,6 +207,25 @@ fn flatness(points: &[Vec3], normals: Option<&[Vec3]>, plane: &SupportPlane) -> 
         }
     }
     near as f32 / all.max(1) as f32
+}
+
+/// Median slope in degrees of the surface through the points `on` a plane, from the mean heights
+/// of neighbouring `TILT_CELL_MM` cells.
+fn tilt(points: &[Vec3], flat: &OnPlane, on: &[usize]) -> f32 {
+    let mut cells: HashMap<[i32; 2], (f32, usize)> = HashMap::new();
+    for &i in on {
+        let c = cells.entry(flat.cell(points[i], TILT_CELL_MM)).or_default();
+        c.0 += flat.plane.height_of(points[i]);
+        c.1 += 1;
+    }
+    let height = |c: [i32; 2]| cells.get(&c).filter(|c| c.1 >= 5).map(|c| c.0 / c.1 as f32);
+    let slope = |c: [i32; 2]| Some(Vec2::new(height([c[0] + 1, c[1]])?, height([c[0], c[1] + 1])?) - height(c)?);
+    let mut slopes: Vec<f32> = cells.keys().filter_map(|&c| slope(c)).map(|d| (d.length() / TILT_CELL_MM).atan().to_degrees()).collect();
+    if slopes.is_empty() {
+        return 0.0;
+    }
+    let mid = slopes.len() / 2;
+    *slopes.select_nth_unstable_by(mid, f32::total_cmp).1
 }
 
 /// Whether a flat, lower parallel surface shows nearly all round the points on `plane`.
@@ -229,6 +254,7 @@ fn verdict(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, plane
         return match upper {
             Ok(t) => Verdict::Table(t),
             Err(r) if r.edge_only => Verdict::Whole(r.evidence, Unsure::PlateEdge),
+            Err(r) if r.plate => Verdict::Plate(r.evidence),
             Err(_) => Verdict::Unclear,
         };
     };
@@ -278,6 +304,8 @@ struct Refused {
     evidence: PlaneEvidence,
     /// Only because a part of its edge is walled: a slab in view to its edge, or a plate.
     edge_only: bool,
+    /// Flat, with a wall under most of its edge.
+    plate: bool,
 }
 
 /// Is `plane` a table? Its evidence either way.
@@ -315,7 +343,7 @@ fn judge(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, plane: 
     e.band_points = on.len();
     e.flat_share = close as f32 / in_range.max(1) as f32;
     if kept == 0 || on.is_empty() {
-        return Err(Refused { evidence: e, edge_only: false });
+        return Err(Refused { evidence: e, edge_only: false, plate: false });
     }
     let (hull, middle) = outline(chosen.object.iter().map(|&i| flat.at(points[i])), 1.0);
     let (outside, sectors) = beyond(on.iter().map(|&i| flat.at(points[i])), &hull, middle, size);
@@ -325,11 +353,11 @@ fn judge(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, plane: 
     let edge: Vec<[i32; 2]> = region.iter().copied().filter(|&c| ring(c).any(|n| !region.contains(&n) && !covered.contains(&n))).collect();
     e.boundary_cells = edge.len();
     e.walled = edge.iter().filter(|&&c| ring(c).any(|n| wall.contains(&n))).count() as f32 / edge.len().max(1) as f32;
-    let clear = on.len() >= cfg.min_support_points
+    let level = e.flat_share >= MIN_FLAT && tilt(points, &flat, &on) < MAX_TILT_DEG;
+    let clear = level
+        && on.len() >= cfg.min_support_points
         && e.outside_share() >= if (kept as f32) < UNSURE_KEPT_SHARE * points.len() as f32 { TABLE_OUTSIDE_SHARE } else { MIN_OUTSIDE }
         && sectors >= MIN_SECTORS
-        && e.flat_share >= MIN_FLAT
-        && chosen.sheet_left < MAX_SHEET_LEFT
         && !cut_deletes_its_body(points, normals, &plane, MARGIN_MM);
     log::debug!(
         "clear table: {} ({} points on it, {:.2} beyond the piece in {sectors} of 16 directions, flat {:.2}, walled {:.2} of {} cells, {kept} kept)",
@@ -340,8 +368,9 @@ fn judge(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, plane: 
         e.walled,
         e.boundary_cells
     );
-    if !clear || e.boundary_cells >= MIN_WALL_CELLS && e.walled >= MAX_EDGE_WALLED {
-        return Err(Refused { edge_only: clear && e.walled < PLATE_WALLED, evidence: e });
+    let walled = |share: f32| e.boundary_cells >= MIN_WALL_CELLS && e.walled >= share;
+    if !clear || walled(MAX_EDGE_WALLED) {
+        return Err(Refused { edge_only: clear && e.walled < PLATE_WALLED, plate: level && walled(PLATE_WALLED), evidence: e });
     }
     let (noise, sign) = noise_and_sign(points, normals, &plane, &on);
     Ok(ClearTable { table, evidence: e, noise, sign, above, chosen })
@@ -376,7 +405,7 @@ pub(super) fn with_clicks(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &Segme
             (isolate(points, normals, cfg, &Seeds::default(), t.clone()), Some((t, plane)))
         }
         Verdict::Whole(e, why) => (keep_whole(points, Some(e), why), None),
-        Verdict::Unclear => return None,
+        Verdict::Plate(_) | Verdict::Unclear => return None,
     };
     let evidence = auto.plane?;
     let labels = &auto.segmentation.labels;

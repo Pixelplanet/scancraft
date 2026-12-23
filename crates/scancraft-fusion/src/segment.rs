@@ -295,6 +295,7 @@ pub fn segment_object_checked(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &S
         match clear {
             clear_table::Verdict::Table(t) => return clear_table::isolate(points, normals, cfg, seeds, t),
             clear_table::Verdict::Whole(e, why) => return keep_whole(points, Some(e), why),
+            clear_table::Verdict::Plate(e) => return Checked { unsure: None, ..keep_whole(points, Some(e), Unsure::PlateEdge) },
             clear_table::Verdict::Unclear => {}
         }
     } else if let Some(c) = clear_table::with_clicks(points, normals, cfg, seeds, clear) {
@@ -1091,8 +1092,6 @@ struct Chosen {
     /// Without seeds: one point (an index) of each piece whose score is within
     /// `CLOSE_CALL_SIZE_RATIO` of the winner's, the winner first.
     close: Vec<usize>,
-    /// The largest sheet-like piece that does not lie flat and was left out, over the winner's size.
-    sheet_left: f32,
     /// A thin piece lying flat was chosen and a piece that is not thin and has at least
     /// `CUT_RIVAL_SHARE` of its size was left out.
     flat_rival: bool,
@@ -1254,7 +1253,7 @@ fn choose_on_table(points: &[Vec3], above: &[usize], cfg: &SegmentConfig, seeds:
         chosen.extend(ranked.first().map(|r| r.1));
     }
     if chosen.is_empty() {
-        return Chosen { object: Vec::new(), margin: f32::INFINITY, close: Vec::new(), sheet_left: 0.0, flat_rival: false };
+        return Chosen { object: Vec::new(), margin: f32::INFINITY, close: Vec::new(), flat_rival: false };
     }
 
     // Fragments (not standing on the table) rejoin transitively across sparse/thin scan gaps:
@@ -1335,13 +1334,9 @@ fn choose_on_table(points: &[Vec3], above: &[usize], cfg: &SegmentConfig, seeds:
     let flat_rival = ranked.first().is_some_and(|&(_, best)| {
         thin(best) && ranked.iter().any(|&(_, c)| left_out(c) && sizes[c] as f32 >= CUT_RIVAL_SHARE * sizes[best] as f32 && !thin(c))
     });
-    let sheet_left = ranked.first().map_or(0.0, |&(_, best)| {
-        let half = sizes[best].div_ceil(2);
-        (0..sizes.len()).filter(|&c| sizes[c] >= half && left_out(c) && plane_like(c)).map(|c| sizes[c] as f32 / sizes[best] as f32).fold(0.0, f32::max)
-    });
     let mut object: Vec<usize> = chosen.iter().flat_map(|&c| members[c].iter().copied()).collect();
     object.sort_unstable();
-    Chosen { object, margin, close, sheet_left, flat_rival }
+    Chosen { object, margin, close, flat_rival }
 }
 
 /// Connected pieces of the points `subset` (indices into `points`): points closer than `link`

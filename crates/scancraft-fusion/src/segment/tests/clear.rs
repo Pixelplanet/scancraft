@@ -391,3 +391,101 @@ fn the_piece_search_links_exactly_the_points_closer_than_the_link() {
         assert_eq!(sizes.iter().sum::<usize>(), subset.len());
     }
 }
+
+#[test]
+fn a_curved_part_alone_is_not_cut_along_a_chord() {
+    // Half of a cylinder seen from above: its largest "plane" is a chord or tangent band, with the
+    // two flanks or the crown to one side.
+    for r in [18.0, 30.0, 45.0] {
+        let mut b = Build::new(31);
+        for k in 0..(2.6 * r / STEP) as i32 {
+            let a = -1.3 + k as f32 * STEP / r;
+            let n = Vec3::new(a.sin(), 0.0, a.cos());
+            for j in 0..=(100.0 / STEP) as i32 {
+                b.add(Part::Object, Vec3::new(0.0, j as f32 * STEP - 50.0, 0.0) + n * r, n);
+            }
+        }
+        for (q, t) in frames() {
+            let s = Scene { points: b.s.points.clone(), normals: b.s.normals.clone(), parts: b.s.parts.clone() }.transformed(q, t);
+            let c = check(&s, None);
+            assert!(c.unsure.is_none() && s.kept(&c.segmentation, Part::Object) == 1.0, "r {r}: {:?} {:?}, kept {}", c.unsure, c.plane, s.kept(&c.segmentation, Part::Object));
+            // Without normals too.
+            let c = segment_object_checked(&s.points, None, &SegmentConfig::default(), None, None);
+            assert_eq!(s.kept(&c.segmentation, Part::Object), 1.0, "r {r}, no normals: {:?}", c.plane);
+        }
+    }
+}
+
+/// A 90 x 70 mm tray on a table: its floor 12 mm up, a 3 mm wall round it to 24 mm.
+fn tray() -> Scene {
+    let mut b = Build::new(33);
+    let out = |q: Vec2| q.x.abs() > 45.0 || q.y.abs() > 35.0;
+    b.level(Part::Table, 0.0, [-80.0, 80.0], [-70.0, 70.0], 1.0, out);
+    b.level(Part::Object, 12.0, [-42.0, 42.0], [-32.0, 32.0], 1.0, |_| true);
+    b.level(Part::Object, 24.0, [-45.0, 45.0], [-35.0, 35.0], 1.0, |q| q.x.abs() > 42.0 || q.y.abs() > 32.0);
+    b.sides(Part::Object, [-45.0, 45.0], [-35.0, 35.0], [0.05, 24.0]);
+    b.sides(Part::Object, [-42.0, 42.0], [-32.0, 32.0], [12.0, 24.0]);
+    b.s
+}
+
+#[test]
+fn the_floor_of_a_tray_and_a_curved_top_are_no_raised_plate() {
+    let s = tray();
+    let c = check(&s, None);
+    assert!(c.unsure.is_none() && s.kept(&c.segmentation, Part::Object) >= 0.99 && s.kept(&c.segmentation, Part::Table) <= 0.02, "tray: {:?}", c.unsure);
+    // A lid: a shallow dome (radius 160 over 100 mm) with a knob.
+    let mut b = Build::new(34);
+    let top = |q: Vec2| 22.0 - q.length_squared() / 320.0;
+    b.level(Part::Table, 0.0, [-90.0, 90.0], [-90.0, 90.0], 1.0, |q| q.length() > 50.5);
+    let mut flat = Build::new(34);
+    flat.level(Part::Object, 0.0, [-50.0, 50.0], [-50.0, 50.0], 1.0, |q| q.length() <= 50.0 && q.length() > 8.0);
+    for p in flat.s.points {
+        let q = p.truncate();
+        b.add(Part::Object, q.extend(top(q) + p.z), (q / 160.0).extend(1.0).normalize());
+    }
+    b.round(Part::Object, Vec2::ZERO, 50.0, [0.05, top(Vec2::X * 50.0)], 1.0);
+    b.round(Part::Object, Vec2::ZERO, 8.0, [21.0, 32.0], 1.0);
+    b.level(Part::Object, 32.0, [-8.0, 8.0], [-8.0, 8.0], 1.0, |q| q.length() <= 8.0);
+    let c = check(&b.s, None);
+    assert!(c.unsure.is_none() && b.s.kept(&c.segmentation, Part::Object) >= 0.99 && b.s.kept(&c.segmentation, Part::Table) <= 0.02, "lid: {:?}", c.unsure);
+}
+
+#[test]
+fn a_thin_plate_that_hides_most_of_the_table_is_not_taken_for_it() {
+    // 1.2 mm thick, larger than the table in view, with two bosses: its top is the largest plane,
+    // and the real table lies nearer under it than any search for a lower surface looks.
+    for (t, margin) in [(1.0, 12.0), (1.2, 12.0), (1.2, 25.0), (1.4, 18.0)] {
+        let mut b = Build::new(41);
+        let bosses = [Vec2::new(-20.0, 8.0), Vec2::new(24.0, -12.0)];
+        let (hx, hy) = (60.0f32, 50.0f32);
+        b.level(Part::Table, 0.0, [-hx - margin, hx + margin], [-hy - margin, hy + margin], 1.0, |q| q.x.abs() > hx || q.y.abs() > hy);
+        b.level(Part::Object, t, [-hx, hx], [-hy, hy], 1.0, |q| bosses.iter().all(|c| c.distance(q) > 6.0));
+        b.sides(Part::Object, [-hx, hx], [-hy, hy], [0.05, t]);
+        for c in bosses {
+            b.round(Part::Object, c, 6.0, [t, 10.0], 1.0);
+            b.level(Part::Object, 10.0, [c.x - 6.0, c.x + 6.0], [c.y - 6.0, c.y + 6.0], 1.0, |q| c.distance(q) <= 6.0);
+        }
+        for (r, m) in frames().into_iter().take(3) {
+            let s = Scene { points: b.s.points.clone(), normals: b.s.normals.clone(), parts: b.s.parts.clone() }.transformed(r, m);
+            let c = check(&s, None);
+            assert!(s.kept(&c.segmentation, Part::Object) >= 0.99, "{t} mm, table {margin} mm round it: kept {} ({:?}, {:?})", s.kept(&c.segmentation, Part::Object), c.unsure, c.plane);
+        }
+    }
+}
+
+#[test]
+fn a_thin_plate_with_bosses_alone_is_kept_whole() {
+    // Its sides are lower than the older route's band of 1.5 mm: that one took the plate for a
+    // table and kept the bosses (random scene 25).
+    for t in [1.0, 1.2, 2.0] {
+        let mut b = Build::new(43);
+        b.block(Part::Object, [-50.0, 50.0], [-25.0, 25.0], [0.0, t]);
+        b.block(Part::Object, [-30.0, -18.0], [-10.0, 4.0], [t, 12.0]);
+        b.block(Part::Object, [15.0, 25.0], [-4.0, 8.0], [t, 9.0]);
+        for (q, m) in frames() {
+            let s = Scene { points: b.s.points.clone(), normals: b.s.normals.clone(), parts: b.s.parts.clone() }.transformed(q, m);
+            let c = check(&s, None);
+            assert_eq!((c.segmentation.count(SegmentLabel::Object), c.unsure), (s.points.len(), None), "{t} mm: {:?}", c.plane);
+        }
+    }
+}
