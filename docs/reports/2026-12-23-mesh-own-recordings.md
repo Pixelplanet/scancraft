@@ -229,3 +229,41 @@ addressed next in Stage 4.
 - **New test:** `merge::tests::sparse_steep_wall_is_kept_while_strays_are_removed` (`with_floating=false`: `wall 595/595`, `behind 0/40`; `with_floating=true`: `wall 595/595`, `floating 0/25`, `behind 0/40`). Without far outliers inflating `sd`, the old global `mu + 3 * sd` threshold drops `560/595` of the steep-wall points (`scipy.spatial.cKDTree` check: `mu=0.498, sd=0.225, limit=1.172 mm`, wall median `1.251 mm`).
 - **Tests:** `cargo test --release -j 6 -p scancraft-align` exit `0` (`96 passed` lib, `3 passed / 4 ignored` `real_data`, `2 passed` `symmetric_plate`, `11 passed` `thin_wall`, `1 passed` `turned_over_plate`, `0 failed`).
 - **App copy (`apps/scancraft/src/removal.rs::outlier_flags`, untouched here):** Yes, it should follow Merge's new rule. Today it is an exact copy of the old global `mu + sigma * sd` rule taking `&[Vec3]` without normals; updating it to accept oriented points (`&[(Vec3, Vec3)]`) lets it reuse Candidate B directly (falling back to Candidate A only when normals are missing).
+
+## 6. Stage 4.1: Cap Reconstruct's noise-scaled support radius (`crates/scancraft-mesh/src/implicit.rs`)
+
+Because `SUPPORT_NOISE * smooth_noise` (`14.0 × smooth_noise`) ignored point spacing, the dense
+High-Detail Full-field scan `ff` (`spacing 0.391 mm`, `smooth_noise ~0.33 mm`) expanded its support
+radius to `4.252 mm` (`4.680 mm` after Stage 3), flattening real geometry, shifting the outer
+surface `+0.049 mm` outward, and collapsing triangles from `290k` to `101k`.
+
+### Support-radius sweep on `ff` Reconstruct (temporary sweep tool, removed after measurement)
+
+| `detail` | `support` (mm) | `p50` (mm) | `|p50|` (mm) | `p95` (mm) | `no_mesh` | `lost_ref` | `lost_scan` | `inv_scan` mm² | `loops` | `tris` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `3.00` | `1.173` | `-0.0425` | `0.0849` | `0.4126` | `2.71%` | `0.00%` | `6.64%` | `290.4` | `521` | `522,757` |
+| `3.80` | `1.486` | `-0.0237` | `0.0689` | `0.3316` | `0.82%` | `0.00%` | `7.75%` | `336.3` | `322` | `323,280` |
+| `4.50` | `1.760` | `-0.0101` | `0.0603` | `0.2757` | `0.24%` | `0.01%` | `9.22%` | `354.9` | `212` | `213,899` |
+| `5.10` | `1.995` | `-0.0006` | `0.0569` | `0.2484` | `0.15%` | `0.03%` | `10.09%` | `368.5` | `132` | `165,258` |
+| **`5.60`** | **`2.190`** | **`+0.0057`** | **`0.0551`** | **`0.2368`** | **`0.12%`** | **`0.03%`** | **`10.48%`** | `365.5` | `107` | `145,393` |
+| `6.40` | `2.503` | `+0.0135` | `0.0554` | `0.2292` | `0.09%` | `0.05%` | `10.91%` | `363.6` | `86` | `127,189` |
+| `7.70` | `3.011` | `+0.0244` | `0.0579` | `0.2272` | `0.08%` | `0.06%` | `11.19%` | `331.3` | `74` | `113,732` |
+| `12.00` | `4.693` | `+0.0489` | `0.0730` | `0.2706` | `0.10%` | `0.08%` | `11.92%` | `376.1` | `46` | `100,415` |
+
+### Fix and measured effect
+
+Added `const MAX_SUPPORT_REACH: f32 = 1.85;` so
+`h = reach.max((SUPPORT_NOISE * smooth_noise).min(MAX_SUPPORT_REACH * reach))`. Standard Full-field
+(`own_ff_plate`, `reach = 1.85 mm`, `h = 2.665 mm`) is unaffected; clean and laser scans are
+unaffected; `ff` lands directly on the sweep optimum (`2.171 mm`):
+
+- `ff` Reconstruct (Stage 3 -> Stage 4.1):
+  - `support`: `4.680 -> 2.171 mm`, `tris`: `101,005 -> 148,447`
+  - `p50`: **`+0.0487 -> +0.0051 mm`** (beats base `-0.0066` and `03562cc +0.0429`)
+  - `|p50|`: **`0.0728 -> 0.0552 mm`** (beats base `0.0642` and `03562cc 0.0680`)
+  - `p95`: **`0.2693 -> 0.2378 mm`** (beats base `0.2648` and `03562cc 0.2532`)
+  - `no_mesh`: `0.08% -> 0.11%`, `lost_ref`: `0.08% -> 0.02%`, `lost_scan`: `11.88% -> 10.34%`, `inv_scan`: `392.2 -> 374.3 mm²`
+  - Trade-off: `comp 4 -> 7` (tiny detached specks near the rim/back), `holes(cloud) 0.2 -> 32.2 mm²` (12 loops, vs `base 25.0 mm² / 37 loops`), `rough 3.75 -> 8.58°` (vs `base 8.99°`).
+- Visual inspection (`cmp_ff_rec_s41_v1.png`, `cmp_ff_rec_s41_v2.png`): the melted appearance is gone; the cap and keyhole plate rims are crisper and more faithful to the scan, with a small detached flake above the plate edge and minor surface pitting on the extremely noisy (`0.525 mm` std) keyhole face.
+- `own_ff_plate` Reconstruct: `support 2.665 mm`, `signed +0.0057 / |p50| 0.0349 / p95 0.1603`, `lost 0.00%`, `holes 0`, `inv 57` (down from `67` in `03562cc`). One feature probe flipped (`failed 5 -> 6`, from Stage 3 Merge keeping 120 more points; checked in §8).
+- **New test:** `implicit::implicit_tests::a_dense_very_noisy_cloud_caps_its_support_radius` (`cargo test --release -j 6 -p scancraft-mesh`: exit `0`, `185 passed, 0 failed, 3 ignored`).

@@ -919,3 +919,25 @@ fn strays_close_behind_a_rough_surface_are_not_meshed() {
     eprintln!("above the strays {:.1} % of the surface is more than 0.3 mm too low, {:.1} % without the stray test", 100.0 * now, 100.0 * was);
     assert!(was > 0.1 && now < 0.06, "{now} of the surface too low, {was} without the stray test");
 }
+
+/// A dense High-Detail scan with very high noise (0.35 mm at 0.39 mm pitch) must not expand its
+/// support radius to 14x noise (~4.9 mm), which flattens curvature and shifts the outer surface
+/// outward.
+#[test]
+fn a_dense_very_noisy_cloud_caps_its_support_radius() {
+    use crate::solid::tests_noise::{sheet, Gauss};
+    let mut rng = Gauss(31);
+    let points = sheet(|_, _| 0.0, 30.0, 0.39, 0.35, 1.0, &mut rng);
+    let cloud = cloud_of(&points);
+    let (_, stats_capped) = reconstruct(&cloud, &SurfaceConfig { cell_mm: 0.7, ..Default::default() });
+    let ((_, stats_raw), _) = trace::run(&["field: support radius"], || reconstruct(&cloud, &SurfaceConfig { cell_mm: 0.7, ..Default::default() }));
+    eprintln!(
+        "dense noisy sheet: spacing {:.3}, base reach {:.3}, capped support {:.3} (ratio {:.2})",
+        stats_capped.point_spacing_mm,
+        stats_raw.support_radius_mm,
+        stats_capped.support_radius_mm,
+        stats_capped.support_radius_mm / stats_raw.support_radius_mm
+    );
+    assert!(stats_capped.support_radius_mm > 1.15 * stats_raw.support_radius_mm);
+    assert!(stats_capped.support_radius_mm <= 1.86 * stats_raw.support_radius_mm, "{:?}", stats_capped);
+}

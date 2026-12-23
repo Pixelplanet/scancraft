@@ -1522,8 +1522,11 @@ fn refine_curved_edges(vertices: &mut Vec<Point3D>, tris: &[[u32; 3]], field: &F
 
 /// The support radius is at least this many times the noise of the cloud's smoother part
 /// ([`sheet_noise_range`]): a point's own error has to average out over the points within it. In a
-/// Full-field cloud (0.25 mm noise) 2.3 mm instead of 1.9; no change below 0.1 mm of noise.
+/// Standard Full-field cloud (0.25 mm noise, spacing ~0.6 mm) 2.65 mm instead of 1.85; no change
+/// below 0.1 mm of noise. Capped at [`MAX_SUPPORT_REACH`] times `reach` so a dense, very noisy
+/// High-Detail Full-field scan does not flatten real geometry or shift the surface outward.
 const SUPPORT_NOISE: f32 = 14.0;
+const MAX_SUPPORT_REACH: f32 = 1.85;
 
 /// How far behind the surface (mm, from and to) [`behind_strays`] looks for strays, as in Make Solid.
 const STRAY_MM: (f32, f32) = (0.4, 1.6);
@@ -1562,7 +1565,7 @@ fn field_points(cloud: &PointCloud, config: &SurfaceConfig, stats: &mut SurfaceS
         let (pos, normals): (Vec<Vec3>, Vec<Vec3>) = pts.iter().map(|p| (p.0, p.1)).unzip();
         sheet_noise_range(&pos, &normals)
     };
-    let h = if trace::skipped("field: support radius") { reach } else { reach.max(SUPPORT_NOISE * smooth_noise) };
+    let h = if trace::skipped("field: support radius") { reach } else { reach.max((SUPPORT_NOISE * smooth_noise).min(MAX_SUPPORT_REACH * reach)) };
     stats.layer_noise_mm = layer_noise;
     stats.support_radius_mm = h;
     let mut grid = PointGrid::new(pts, h);
