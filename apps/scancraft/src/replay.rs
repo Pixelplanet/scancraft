@@ -215,6 +215,12 @@ pub struct PassReplay {
     pub skipped: std::collections::BTreeMap<&'static str, usize>,
     /// Sessions whose recording could not be read to its end ([`ReplayTuning::keep_readable`]).
     pub damaged: Vec<(usize, String)>,
+    /// Session and device time (included) up to which this run threw its frames away, because Auto
+    /// motion found the turntable there.
+    pub auto_switched: Vec<(u32, u64)>,
+    /// The settings each session was decoded with.
+    #[cfg(test)]
+    pub decoded_with: Vec<ScanConfig>,
     /// Per-row registration gates and successful second-frame relocations for the audit.
     #[cfg(test)]
     registration_audit: Vec<(usize, bool)>,
@@ -521,6 +527,9 @@ pub(crate) fn replay_log(
     let (mut color_logged, mut color_by_rule) = (0usize, 0usize);
     let mut skipped: std::collections::BTreeMap<&'static str, usize> = std::collections::BTreeMap::new();
     let mut damaged: Vec<(usize, String)> = Vec::new();
+    let mut auto_switched: Vec<(u32, u64)> = Vec::new();
+    #[cfg(test)]
+    let mut decoded_with = Vec::new();
     let mut pictures: Vec<scancraft_color::RgbKeyframe> = Vec::new();
     let mut markers: Vec<crate::project::PassMarker> = Vec::new();
     // For the progress: the bytes of every session's recording, read so far.
@@ -664,7 +673,10 @@ pub(crate) fn replay_log(
         if !tuning.settled_motion && s.and_then(|s| s.settings.get("auto_turntable_ms")).is_some_and(|ms| ms.is_u64()) {
             config.turntable_mode = scancraft_driver::TurntableMode::Auto;
         }
+        // The byte layout: never the changed settings.
         let recorded_config = config.clone();
+        #[cfg(test)]
+        decoded_with.push(recorded_config.clone());
         if let Some(change) = tuning.config {
             change(&mut config);
         }
@@ -897,6 +909,7 @@ pub(crate) fn replay_log(
                 history = crate::worker::PoseHistory::new();
                 depth_history.clear();
                 pictures.truncate(pictures_before);
+                auto_switched.push((seg as u32, frame.timestamp_ms));
                 for row in rows.iter_mut().filter(|r| r.segment == seg as u32) {
                     row.keyframe = None;
                     row.new_points = 0;
@@ -1045,7 +1058,9 @@ pub(crate) fn replay_log(
         .collect();
     session_frames.resize(spans.len(), tracker.keyframes().len());
     Ok(PassReplay {
-        rows, tracker, decoded, missing, comparison, ai_masked_sessions, color_logged, color_by_rule, session_frames, markers, pictures, skipped, damaged,
+        rows, tracker, decoded, missing, comparison, ai_masked_sessions, color_logged, color_by_rule, session_frames, markers, pictures, skipped, damaged, auto_switched,
+        #[cfg(test)]
+        decoded_with,
         #[cfg(test)]
         registration_audit,
         #[cfg(test)]

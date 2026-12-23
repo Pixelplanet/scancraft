@@ -95,6 +95,7 @@ fn angle_deg(a: Quat, b: Quat) -> f32 {
 
 /// The motion old <- new that most frames agree on. `centre`: the middle of the old surface (old
 /// frame), where distances are measured. `on_map`: the pass was tracked against a stored marker map.
+/// `new` holds no frames the new run threw away at an Auto switch of its own.
 pub fn frame_link(record: &CaptureRecord, old: &[TrackRow], new: &[TrackRow], centre: Vec3, on_map: bool) -> Link {
     let by_key: HashMap<(u32, u64), &TrackRow> = old.iter().filter(|r| tracked(r) && !before_auto_switch(record, r)).map(|r| ((r.segment, r.device_ms), r)).collect();
     let motions: Vec<Transform> = new
@@ -515,6 +516,8 @@ pub struct TrackResult {
     /// The run's points before they were moved by the link.
     #[cfg(test)]
     pub own_points: Vec<scancraft_core::Point3D>,
+    #[cfg(test)]
+    pub decoded_with: Vec<ScanConfig>,
 }
 
 impl TrackResult {
@@ -594,10 +597,12 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         centre = posed.get(posed.len() / 2).map_or(Vec3::ZERO, |r| pose_of(r).transform_point3(Vec3::Y * 300.0));
     }
     let on_map = map.is_some() && options.tracking == TrackingMode::GlobalMarker;
+    // The run may find the turntable at another frame than the live scan did, or not at all.
+    let kept: Vec<TrackRow> = r.rows.iter().filter(|row| !r.auto_switched.iter().any(|&(s, ms)| row.segment == s && row.device_ms <= ms)).cloned().collect();
     let link = if unlinked {
         Link::None { why: "this pass was itself made from its recording without a link to the live scan".into(), report: LinkReport::default() }
     } else {
-        frame_link(record, &log.rows, &r.rows, centre, on_map)
+        frame_link(record, &log.rows, &kept, centre, on_map)
     };
     let (mut pictures, mut markers) = (r.pictures, r.markers);
     let mut tracker = r.tracker;
@@ -647,7 +652,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
     Ok(TrackResult {
         options,
         old: Counts::of(record, &log.rows, old_points.len()),
-        new: Counts { points: points.len(), ..new_counts(record, &r.rows, as_recorded) },
+        new: Counts { thrown_away: r.rows.len() - kept.len(), ..Counts::of(&CaptureRecord::default(), &kept, points.len()) },
         tracker,
         points,
         pictures,
@@ -662,12 +667,9 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         rows: r.rows,
         #[cfg(test)]
         own_points,
+        #[cfg(test)]
+        decoded_with: r.decoded_with,
     })
-}
-
-/// The new run's frames; it threw some away only when it repeated the Auto switch.
-fn new_counts(record: &CaptureRecord, rows: &[TrackRow], repeats_switch: bool) -> Counts {
-    if repeats_switch { Counts::of(record, rows, 0) } else { Counts::of(&CaptureRecord::default(), rows, 0) }
 }
 
 /// How many of `points` have none of `to` within `reach` mm.

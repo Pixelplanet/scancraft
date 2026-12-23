@@ -720,7 +720,13 @@ impl ScanCraftApp {
             self.next_recovery();
             return;
         };
+        // One undo step for a saved project's passes. Not for a folder a crash left: closing the tab
+        // after an Undo would delete a recording that is nowhere else.
+        let first = r.recovered.is_empty() && matches!(r.from, Source::Project(_));
         r.recovered.push(id);
+        if first {
+            self.record(self.snapshot("Recover"));
+        }
         let g = self.generation();
         let mut meta = result.meta(&input.meta);
         meta.tracked_again = Some(note(&result, false));

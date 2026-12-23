@@ -8,7 +8,7 @@ use scancraft_core::Transform;
 use super::tests::*;
 use super::*;
 use crate::replay::{ReplayFrames, ReplayTuning};
-use crate::track_again::{self as again, Link, Options, Progress, RunInput};
+use crate::track_again::{self as again, Counts, Link, Options, Progress, RunInput};
 use scancraft_align::compose;
 use scancraft_driver::mock::MockMotion;
 use scancraft_driver::{LightSource, MockDevice, TrackingMode, TurntableMode};
@@ -173,6 +173,14 @@ fn against(a: &[scancraft_core::Point3D], b: &[scancraft_core::Point3D]) -> (f32
 /// frames alone replayed and moved by a link of their own. At least 98 % of the old surface has new
 /// surface within 1 mm, or no more than a point less than the floor.
 fn link_case(name: &str, i: RunInput) -> again::TrackResult {
+    let (r, gone, floor) = link_measured(name, i);
+    assert!(gone <= (floor + 1.0).max(2.0), "{name}: {gone} % of the old surface is gone (floor {floor} %)");
+    r
+}
+
+/// [`link_case`] with the shares (%) of the old surface without new surface within 1 mm, of the new
+/// result and of the floor, not judged.
+fn link_measured(name: &str, i: RunInput) -> (again::TrackResult, f32, f32) {
     let old: Vec<Vec3> = i.old.pass_cloud().unwrap().points.iter().map(|(p, _)| *p).collect();
     let map = i.meta.marker_map.as_ref().map(|m| m.map.clone());
     let (log, dir, id, meta) = (i.log.clone(), i.pass_dir.clone(), i.id, i.meta.clone());
@@ -198,8 +206,7 @@ fn link_case(name: &str, i: RunInput) -> again::TrackResult {
     println!("{name}: {:?}\n  old {:?}, new {:?}, decoded {} = {} + {:?}\n  old surface without new within 1 mm: {gone:.2} % (floor {floor:.2} %), 2 mm: {:.2} %", r.link, r.old, r.new, r.decoded, r.processed, r.skipped, 100.0 * r.coverage.unwrap_or_default().share());
     assert!(r.link.transform().is_some(), "{name}: {:?}", r.link);
     assert_eq!(r.decoded, r.processed + r.skipped.values().sum::<usize>(), "{name}: every frame is accounted for");
-    assert!(gone <= (floor + 1.0).max(2.0), "{name}: {gone} % of the old surface is gone (floor {floor} %)");
-    r
+    (r, gone, floor)
 }
 
 fn plain(tracking: TrackingMode, turntable_mode: TurntableMode) -> ScanConfig {
@@ -258,6 +265,7 @@ fn track_again_link_case_marker_turntable_with_an_auto_switch() {
     println!("Auto switched at {switch:?} ms");
     assert!(switch.is_some(), "the simulator pass must switch: {}", app.status);
     let r = link_case("marker turntable, Auto switch", input(&app, id, as_recorded(&app, id)));
+    assert!(r.new.thrown_away > 0 && r.new.thrown_away + r.new.used + r.new.lost == r.processed, "the new run's own switch: {:?}", r.new);
     assert!(r.old.thrown_away > 0 && r.link.report().shared <= r.old.used, "rows before the switch are not compared: {:?} {:?}", r.old, r.link);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -368,7 +376,9 @@ fn track_again_uses_the_frames_the_live_scan_skipped_and_is_as_accurate() {
     settle_capture(&mut app, id);
 
     let live = capture_of(&app, id).lock().unwrap().rows.clone();
-    let r = link_case("live scan skipped frames", input(&app, id, as_recorded(&app, id)));
+    // The live scan went wrong over the gaps (its poses are millimetres off, below), and so is part of
+    // its surface: how much of that the new one does not repeat is printed, not judged.
+    let (r, ..) = link_measured("live scan skipped frames", input(&app, id, as_recorded(&app, id)));
     assert!(r.new.used >= r.old.used + 30, "{} frames instead of {}", r.new.used, r.old.used);
     let posed = |rows: &[TrackRow]| rows.iter().filter(|r| r.state == "tracking" || r.state == "slow").map(|r| r.frame).collect::<std::collections::HashSet<u64>>();
     let both: std::collections::HashSet<u64> = posed(&live).intersection(&posed(&r.rows)).copied().collect();
@@ -446,6 +456,12 @@ fn track_again_holds_and_leaves_out_what_the_live_scan_did_and_reads_what_a_bad_
     assert_eq!(r.skipped["held by the object mask"], 11);
     assert_eq!(r.skipped["followed without fusing (object mask)"], 6);
     assert!(r.new.used > 15 && r.decoded == r.processed + r.skipped.values().sum::<usize>());
+
+    // The mask was on, but not recorded: only Keep Both, and it says why.
+    let mut i = input(&app, id, options);
+    i.log.record.captures[0].live_ai = true;
+    let r = again::run(i, &quiet).unwrap();
+    assert!(r.keep_only.iter().any(|w| w.contains("live object mask")), "{:?}", r.keep_only);
 
     // Rules of another version in the record are not taken over: an unknown one would end the run.
     let mut i = input(&app, id, options);
@@ -613,6 +629,7 @@ fn track_again_tracks_a_marker_recording_by_features_and_by_colour() {
         let gone = r.coverage.map(|c| c.share() * 100.0);
         println!("Marker recording tracked by {tracking:?}: {:?} (as recorded {:?}), {:?}, old surface without new within 2 mm {gone:?} %", r.new, same.new, r.link);
         assert_eq!(r.decoded, same.decoded, "decoded with the recorded settings");
+        assert!(r.decoded_with.iter().all(|c| c.tracking == TrackingMode::Marker) && r.decoded_with.len() == 1);
         assert!(r.new.used * 10 >= same.new.used * 9 && r.new.points > 10_000, "{tracking:?}: {:?}", r.new);
         assert!(r.markers.is_empty(), "no markers without marker tracking");
         let meta = r.meta(&app.passes[0].meta);
@@ -1015,11 +1032,22 @@ fn track_again_recovers_a_pass_scanned_into_the_project_but_never_saved() {
     println!("recovered {} points, {points} live", p.layer.len());
     assert!(p.meta.alignment == AlignState::Unaligned && p.layer.len() * 100 >= points * 98 && app.dirty());
     assert!(app.recovering.is_none() && app.unsaved_pass_folders().is_empty());
+    // One undo step; the recording stays, and Recover would find it again.
+    app.undo();
+    assert!(app.passes.len() == 1 && app.unsaved_pass_folders() == [second] && file_len(&raw) == size);
+    app.redo();
+    assert!(app.passes.len() == 2);
     saved(&mut app, &folder);
     assert_eq!(file_len(&raw), size, "the recording is the pass's");
     assert_eq!(app.track_again_refusal(second), None, "a recovered pass can be tracked again");
     assert_eq!(app.free_pass_id(), 3);
-    release(&mut app);
+    // Quit while it runs: asked to stop, not waited for, and nothing is deleted.
+    app.open_track_again(second);
+    app.run_track_again();
+    let run = app.track_again_run().unwrap();
+    let t0 = Instant::now();
+    app.shutdown();
+    assert!(run.cancelled() && t0.elapsed() < Duration::from_secs(5) && file_len(&raw) == size, "{:?}", t0.elapsed());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1109,5 +1137,115 @@ fn track_again_recovers_never_saved_recordings_and_never_deletes_the_others() {
     assert_eq!(content(&old), rest);
     app.check_leftovers();
     assert_eq!(app.orphan_captures.len(), 1, "offered again");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------- measuring (not run by default)
+
+/// Highest memory use of this process so far, MB.
+fn peak_mb() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    status.lines().find_map(|l| l.strip_prefix("VmHWM:")).and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok()).unwrap_or(0) / 1024
+}
+
+/// Waits for the running job; prints its times: per frame, building the surface, and the longest
+/// time in the frame loop without a frame.
+fn watched(app: &mut ScanCraftApp, what: &str) {
+    let run = app.track_again_run().expect("a run");
+    let t0 = Instant::now();
+    let (mut frames, mut at, mut quiet, mut frames_s, mut share) = (0, t0, 0.0f32, 0.0f32, 0.0f32);
+    while app.busy.is_some() {
+        let n = run.frames.load(Ordering::Relaxed);
+        assert!(run.share() >= share, "progress goes back");
+        share = run.share();
+        if n != frames || (run.building.load(Ordering::Relaxed) && frames_s == 0.0) {
+            quiet = quiet.max(at.elapsed().as_secs_f32());
+            (frames, at) = (n, Instant::now());
+        }
+        if run.building.load(Ordering::Relaxed) && frames_s == 0.0 {
+            frames_s = t0.elapsed().as_secs_f32();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        app.poll_jobs();
+    }
+    let all = t0.elapsed().as_secs_f32();
+    println!("{what}: {frames} frames in {frames_s:.1} s ({:.0} ms each), surface and comparison {:.1} s, longest without a frame {quiet:.2} s, peak memory {} MB", frames_s * 1000.0 / frames.max(1) as f32, all - frames_s, peak_mb());
+}
+
+/// The held-out recordings (`usb-pop4-v1`, one of them per process: SCANCRAFT_USB_CASE), each copied
+/// into a saved project of its own and recovered there, against the live scan's frames replayed.
+#[test]
+#[ignore = "needs SCANCRAFT_USB_DATA and SCANCRAFT_USB_CASE"]
+fn track_again_recovers_the_real_recordings() {
+    let case = std::env::var("SCANCRAFT_USB_CASE").expect("SCANCRAFT_USB_CASE");
+    let data = std::path::PathBuf::from(std::env::var("SCANCRAFT_USB_DATA").expect("SCANCRAFT_USB_DATA")).join(&case);
+    let dir = temp_dir(&format!("again-usb-{case}"));
+    let folder = dir.join("Real");
+    let mut app = recording_app_motion(&dir, MockMotion { period_ms: 60, ..Default::default() });
+    let first = capture_pass(&mut app, plain(TrackingMode::Feature, TurntableMode::HandheldFreeform), 5);
+    recorded(&app, first);
+    saved(&mut app, &folder);
+    release(&mut app);
+    app.disconnect();
+    drop(app);
+    assert!(copy_tree(&data.join("pass-2"), &folder.join("pass-2")));
+    let mut app = next_app(&dir);
+    app.open_project(folder.clone());
+    wait_for_jobs(&mut app, JOB);
+    // Cancel in the frame loop first.
+    app.recover_unsaved_passes();
+    let run = app.track_again_run().unwrap();
+    pump(&mut app, JOB, "frames", &|_| run.frames.load(Ordering::Relaxed) > 8);
+    let t0 = Instant::now();
+    app.cancel_track_again();
+    wait_for_jobs(&mut app, JOB);
+    println!("{case}: cancel took {:.0} ms", t0.elapsed().as_secs_f32() * 1000.0);
+    app.recover_unsaved_passes();
+    watched(&mut app, &case);
+    println!("{}", app.status);
+    let p = app.passes.iter().find(|p| p.id == 2).expect("recovered");
+    println!("{case}: {}\n  link share {:.3}, {:?}", p.meta.tracked_again.as_ref().unwrap().words(), p.meta.tracked_again.as_ref().unwrap().link_share, p.markers.len());
+    let log = crate::capture::read(&folder, 2).unwrap();
+    let live = Counts::of(&log.record, &log.rows, 0);
+    println!("  live: {live:?}");
+    let logged = crate::replay::replay_log(&log, &folder.join("pass-2"), 2, None, ReplayFrames::Logged, &ReplayTuning::default()).unwrap();
+    let points = p.tracker.lock().unwrap().fused_points();
+    let centre = points.iter().fold(Vec3::ZERO, |a, p| a + Vec3::from(p.position)) / points.len().max(1) as f32;
+    let floor = again::frame_link(&log.record, &log.rows, &logged.rows, centre, false);
+    let t = floor.transform().expect("the logged frames replay to the live poses");
+    let old: Vec<_> = logged.tracker.fused_points().iter().map(|p| scancraft_core::Point3D { position: t.transform_point3(p.position.into()).to_array(), normal: (t.rotation * Vec3::from(p.normal)).to_array(), ..*p }).collect();
+    println!("  logged replay: {} points, link {:?}", old.len(), floor.report());
+    let seen: Vec<_> = points.iter().filter(|p| p.confidence >= 2.0).copied().collect();
+    for (what, a, b) in [("old without new", &old, &points), ("new without old", &points, &old), ("new seen at least twice without old", &seen, &old)] {
+        let (gone, mm) = against(a, b);
+        println!("  {what}: {gone:.2} % beyond 1 mm, {:.2} % beyond 2 mm; median point to plane {mm:.4} mm ({} points)", without(&positions(a), &positions(b), 2.0), a.len());
+    }
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A simulated turntable pass of 300 frames (SCANCRAFT_SWAY: the scanner held by hand), and what
+/// Track Again takes for it.
+#[test]
+#[ignore = "takes a minute; for the report"]
+fn track_again_time_and_memory_of_a_marker_turntable_pass() {
+    let dir = temp_dir("again-long");
+    let sway = std::env::var_os("SCANCRAFT_SWAY").map(|_| scancraft_driver::mock::MockSway::default());
+    let motion = MockMotion { turntable_step_rad: 1.2f32.to_radians(), period_ms: 100, table_markers: 13, sway, ..Default::default() };
+    let mut app = recording_app_motion(&dir, motion);
+    let id = capture_pass(&mut app, plain(TrackingMode::Marker, TurntableMode::TurntableContinuous), if sway.is_some() { 120 } else { 300 });
+    recorded(&app, id);
+    println!("captured, peak memory {} MB", peak_mb());
+    app.open_track_again(id);
+    app.run_track_again();
+    watched(&mut app, "turntable, markers");
+    let r = &app.track_again.as_ref().unwrap().proposal.as_ref().expect("a result").result;
+    println!("old {:?}, new {:?}, decoded {} = {} + {:?}, {:?}, coverage {:?}, keep only {:?}", r.old, r.new, r.decoded, r.processed, r.skipped, r.link, r.coverage, r.keep_only);
+    let config = &app.passes[0].meta.scan_config;
+    let log = capture_of(&app, id).lock().unwrap().clone();
+    let posed = |rows: &[TrackRow]| rows.iter().filter(|r| r.state == "tracking" || r.state == "slow").map(|r| r.frame).collect::<std::collections::HashSet<u64>>();
+    let both: std::collections::HashSet<u64> = posed(&log.rows).intersection(&posed(&r.rows)).copied().collect();
+    println!("worst pose error: live {:?}, again {:?} (shared, extra, extra frames)", truth_error(config, &motion, &log.rows, &both), truth_error(config, &motion, &r.rows, &both));
+    release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
