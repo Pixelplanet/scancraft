@@ -13,12 +13,12 @@ commits after it touch the app's Remove Strays rule, tests, scene limits and not
   tunnels in Make Solid that do not exist; now it is one solid without tunnels. Full-field solids no longer
   sit 0.05 mm too far out.
 - Screw bosses were cut off their plate in Make Solid, also on smooth scans. Fixed for every scan.
-- On the 43 existing test scenes no number got worse (beyond the comparison's small tolerances), and the real Revo shell gives exactly the same
-  meshes as before, byte for byte.
+- On the 43 existing test scenes no number got worse (beyond the comparison's small tolerances), and the
+  real Revo shell gives exactly the same meshes as before, byte for byte.
 - One target is missed: on the laser box Reconstruct still lacks 1.5 % of the surface (1 % allowed), on steep side
   walls. **Merge** removes those points before the mesher sees them; that code was off limits here.
-- Make Solid has more small invented tunnels on two rough Full-field parts than before (8 instead of 3, and 7
-  instead of 6).
+- Make Solid leaves more small holes through the 1.2 mm thin ribs of two Full-field parts than before
+  (tunnels in the whole part: 8 instead of 3, and 7 instead of 6; 2 and 5 are real).
 - **All of this is simulation**: errors average out to zero and the passes fit perfectly. Full-field
   at High Detail (0.3 mm) and mixed laser + Full-field parts were only touched by tests. The check on
   your own recordings still has to be done locally.
@@ -364,8 +364,11 @@ Against the targets of the task:
 What got worse, or did not improve:
 
 - **Tunnels.** The Make Solid genus of `own_ff_shell` goes from 3 to 8 (true: 2) and of `own_ff_plate`
-  from 6 to 7 (true: 5). Both come with fix 2 (the inner points it keeps); where the extra tunnels
-  sit was not looked into. "Close tunnels" (off by default) is the tool for them. On `own_laser_plate` it goes from 9 to 8.
+  from 6 to 7 (true: 5). It comes with fix 2, which keeps the points on the inner side of the noise. The
+  tunnel detector finds the extra ones in the thin ribs (1.2 mm: about five times the noise): small holes
+  through the rib. "Close tunnels" (off by default) closes none of them; it tried 120 cuts on each part and
+  refused all, most often because the surface there is measured. On `own_laser_plate` the genus goes from
+  9 to 8.
 - **Loose scraps.** Reconstruct leaves two scraps of about 300 triangles 1 mm beside `own_ff_plate`'s side faces (3 pieces, was 1); surface that
   does not exist near the data still falls from 155 to 34 mm².
 - **Screw recesses in the bosses** are filled a little deeper on `own_laser_plate` now that the bosses are
@@ -418,6 +421,20 @@ New tests, and how each was shown to be able to fail:
 | `the_foot_of_a_boss_is_no_marker_and_the_boss_stays_on_its_plate` | fails with the rule taken out |
 | `tools/eval/test_compare.py` | `--worse` and `--common`, with an unknown key and a changed `isolation.lowest` |
 
+
+Existing tests, on the branch's code at `5a8118c` (no limit of an existing test changed):
+
+| Suite | Result |
+| --- | --- |
+| `scancraft-mesh` | 177 passed, 0 failed, 3 ignored |
+| `scancraft-synth` | 52 passed, 0 failed, 2 ignored |
+| `scancraft` (app, code unchanged) | 692 passed, 4 failed, 29 ignored, 2 discovery tests left out (no network). The 4 are simulator tests that failed on a busy machine: two ran out of time and pass alone, two are flaky on `dev` too (section 9) |
+| `synth_catalogue` (ignored by default) | every scene within its limits, the eight new ones included, but for `relief_fine`, which fails the same way on `dev` |
+| `tools/eval/test_compare.py` | passed |
+| Real shell, end to end (`tools/eval/run.sh --real`) | passed, same bytes as before |
+
+The suites ran without link-time optimisation to save time; the evaluation used the normal release build.
+
 ## 9. Open
 
 - **Merge drops true surface on sparsely seen faces** (`crates/scancraft-align/src/merge.rs`, the
@@ -428,11 +445,17 @@ New tests, and how each was shown to be able to fail:
   has 59 mm² of holes instead of 302; `own_laser_plate` goes from 0.69 % to 0.13 %. Not changed here (another crate, off limits). Suggested: judge a
   point by the density round its neighbours instead of by the whole cloud's, or keep points that lie on
   a sheet of their neighbours whatever their spacing.
-- **More invented tunnels on the rough shell.** Make Solid's genus on `own_ff_shell` is 8 (was 3, true 2) and
-  on `own_ff_plate` 7 (was 6, true 5). It comes with the inner points fix 2 keeps. Not looked into further.
+- **Small holes through 1.2 mm ribs in Full-field solids** (`own_ff_shell` genus 8, was 3, true 2;
+  `own_ff_plate` 7, was 6, true 5). Before, the inner points that cause them were thrown away with real
+  surface. "Close tunnels" does not close them. A cure has to tell the two faces of a thin wall apart by their
+  normals where the solid is solved.
 - **Two loose scraps** of about 300 triangles beside `own_ff_plate` in Reconstruct, 1 mm off its side faces.
 - **One sticker site** (`O4` on `own_ff_shell`, Reconstruct) fails that passed before.
 - **Scan offsets that are not there**: `own_laser_box`'s second pass is still shifted by 0.014 mm.
+- **Two app tests are flaky, on `dev` too**: `locating_is_judged_on_the_settings_the_capture_runs_with` and
+  `a_continue_is_refused_with_a_reason_when_the_scanner_or_the_mode_cannot_take_it` lose the simulated pass
+  now and then (6 of 40 runs on `dev`, 4 of 40 here, run in turn).
+- **`synth_catalogue` fails on `dev` already** (`relief_fine`, Reconstruct: 6 failed features, limit 5) and still does.
 - **Simulation only.** The scenes have zero-mean errors and no pass errors. Full-field at High Detail
   (0.3 mm) and laser together with Full-field are only touched by a test. The laser class's 0.10 mm is the task's
   assumption, no measurement. The check on the owner's own recordings is still to be done locally.
@@ -442,5 +465,6 @@ New tests, and how each was shown to be able to fail:
 > - Merge's outlier filter drops the points of sparsely scanned faces (synthetic High Detail laser box:
 >   1.5 % of the surface lost in Reconstruct, 0.006 % without the filter). Report
 >   `2026-12-22-mesh-own-scan-noise.md` §9.
+> - Make Solid at Full-field noise: small holes through 1.2 mm thin ribs, which "Close tunnels" does not close.
 > - Meshing at our own scan noise (0.10 mm laser, 0.23 mm Full-field): fixed on eight synthetic scenes;
 >   check on real recordings open.
