@@ -108,7 +108,8 @@ impl History {
         let known: std::collections::HashMap<u64, bool> = p.keyframes.iter().map(|k| (k.id, k.discarded)).collect();
         let mut flags: Vec<(u64, bool)> = known.iter().map(|(id, d)| (*id, *d)).collect();
         // The points of the state are of fewer frames than it has.
-        let mut rebuild = p.unfinished;
+        // (An imported pass has no frames to make its points from.)
+        let mut rebuild = p.unfinished && p.surface.is_none();
         let mut differs = true;
         if let Ok(t) = p.tracker.try_lock() {
             differs = t.keyframes().iter().any(|k| known.get(&k.id).is_some_and(|d| *d != k.discarded));

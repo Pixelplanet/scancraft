@@ -29,6 +29,8 @@ pub struct ProjectTab {
     history: History,
     /// Passes stopped just before the switch, whose scan worker was still working.
     pending_final: std::collections::HashMap<u32, super::HiddenForCapture>,
+    /// Those workers (by pass id, which repeats between projects).
+    scan_workers: std::sync::Arc<crate::worker::ScanWorkers>,
     pub project: ProjectInfo,
     align_preview: Option<AlignPreview>,
     poses_preview: Option<PosesPreview>,
@@ -72,6 +74,7 @@ impl ProjectTab {
             solid_keep: Vec::new(),
             history: History::default(),
             pending_final: Default::default(),
+            scan_workers: crate::worker::ScanWorkers::new(),
             project: ProjectInfo { name, ..ProjectInfo::default() },
             align_preview: None,
             poses_preview: None,
@@ -150,6 +153,7 @@ impl ScanCraftApp {
         swap(&mut self.settings.project_path, &mut tab.project_path);
         // A stopped pass waiting for its worker belongs to the project it was captured in.
         swap(&mut self.pending_final, &mut tab.pending_final);
+        swap(&mut self.scan_workers, &mut tab.scan_workers);
         // The pass strip shows the last capture of the project it was made in; pass ids repeat
         // between projects, so it must not follow a tab switch.
         self.last_capture = None;

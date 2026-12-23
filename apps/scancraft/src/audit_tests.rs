@@ -1592,3 +1592,25 @@ fn no_result_is_made_of_a_pass_that_is_not_finished() {
     show_only(&mut app, &[1, 2, 3]);
     assert_eq!((app.tool_blocked(Tool::MakeSolid), app.merge_blocked()), (None, None));
 }
+
+/// Pass ids repeat between tabs: a capture finishing in one says nothing about a pass of another.
+#[test]
+fn a_capture_finishing_in_one_tab_does_not_touch_another() {
+    let mut app = app();
+    add_pass(&mut app, 1, AlignState::Reference);
+    let workers = app.scan_workers.clone();
+    workers.begin(1);
+    app.pending_final.insert(1, Default::default());
+    app.new_tab();
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    let points = app.passes[0].layer.len();
+    app.rename_pass(1, "Front");
+    app.undo();
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    assert_eq!((app.passes[0].name.as_str(), app.passes[0].layer.len()), ("Scan 1", points), "the undo emptied the imported pass");
+    app.delete_pass(1);
+    assert!(app.passes.is_empty(), "{}", app.status);
+    app.switch_tab(0);
+    assert!(app.unfinished(1));
+    workers.end(1);
+}
