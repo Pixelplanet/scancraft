@@ -1732,3 +1732,43 @@ fn a_save_that_ends_before_the_last_frames_are_in_does_not_count() {
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A worker that outlasts the save's wait writes its last row while the save runs: the save does
+/// not put its older files over it.
+#[test]
+fn a_save_does_not_put_older_capture_files_over_the_workers() {
+    let dir = temp_dir("older-capture-files");
+    let mut app = app();
+    let mut stored = rich_project(1);
+    stored.passes[1].meta.capture = Some(Arc::new(std::sync::Mutex::new(crate::capture::CaptureLog::default())));
+    let folder = dir.join("Part");
+    project::save(&folder, &stored).unwrap();
+    app.open_project(folder.clone());
+    finish_job(&mut app);
+    let log = |i: usize| app.passes[i].meta.capture.clone().unwrap();
+    app.scan_workers.begin(1);
+    let input = app.save_input();
+    let second = log(1);
+    let held = second.lock().unwrap();
+    std::thread::scope(|s| {
+        let save = s.spawn(|| input.write("Part".into(), &folder, None));
+        // The save has prepared the files of pass 1 and waits for those of pass 2.
+        let staged = folder.join("pass-1/capture.json.save.tmp");
+        let t0 = std::time::Instant::now();
+        while !staged.exists() && t0.elapsed() < Duration::from_secs(20) {
+            std::thread::yield_now();
+        }
+        assert!(staged.exists(), "the save prepares its files");
+        let (first, mut newer) = (log(0), serde_json::json!({ "version": "of the worker" }));
+        let mut first = first.lock().unwrap();
+        std::mem::swap(&mut first.record.settings, &mut newer);
+        crate::capture::write(&folder, 1, &mut first).unwrap();
+        drop((first, held));
+        save.join().unwrap().unwrap();
+    });
+    let read = scancraft_io::capture::read_capture(&folder.join("pass-1/capture.json")).unwrap();
+    assert_eq!(read.settings["version"], "of the worker", "an older capture record is back");
+    app.scan_workers.end(1);
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}

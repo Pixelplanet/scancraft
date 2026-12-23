@@ -196,10 +196,10 @@ pub fn solid_points(input: SolidInput) -> Result<(Vec<scancraft_mesh::SolidPoint
 
 /// One pass as Save Project collects it: (id, name, frames, shown, meta, tracker, imported
 /// surface, cleaned surface, colour keyframes, object mask, marker map).
-type SavePass = (u32, String, u64, bool, project::PassMeta, SharedTracker, Option<Arc<PointCloud>>, Option<Arc<PointCloud>>, Vec<scancraft_color::RgbKeyframe>, Option<Arc<isolation::ObjectMask>>, Vec<PassMarker>);
+pub(crate) type SavePass = (u32, String, u64, bool, project::PassMeta, SharedTracker, Option<Arc<PointCloud>>, Option<Arc<PointCloud>>, Vec<scancraft_color::RgbKeyframe>, Option<Arc<isolation::ObjectMask>>, Vec<PassMarker>);
 
 /// What Save Project writes, collected from the app (see `ScanCraftApp::save_input`).
-struct SaveInput {
+pub(crate) struct SaveInput {
     passes: Vec<SavePass>,
     reference: Option<u32>,
     next_pass_id: u32,
@@ -239,9 +239,18 @@ impl SaveInput {
     }
 
     /// Writes the project, named `name`, into `dir` ([`project::save_keeping`]).
-    fn write(mut self, name: String, dir: &std::path::Path, previous: Option<&std::path::Path>) -> Result<(), String> {
+    pub(crate) fn write(mut self, name: String, dir: &std::path::Path, previous: Option<&std::path::Path>) -> Result<(), String> {
         let unread = std::mem::take(&mut self.unread);
-        project::save_keeping(dir, &self.into_project(name)?, previous, &unread)
+        // A worker that outlasted the wait writes its pass's capture files too, maybe before this
+        // save puts its own in place: those are then written again as they are now.
+        let running = |id: u32| self.scan_workers.running(id) > 0;
+        let late: Vec<_> = self.passes.iter().filter(|p| running(p.0)).filter_map(|p| Some((p.0, p.4.capture.clone()?))).collect();
+        project::save_keeping(dir, &self.into_project(name)?, previous, &unread)?;
+        for (id, capture) in late {
+            let mut log = capture.lock().map_err(|_| "a capture record is unavailable".to_string())?;
+            crate::capture::write(dir, id, &mut log)?;
+        }
+        Ok(())
     }
 
     /// The project to write, named `name` (runs in the job: it locks the passes' trackers).
@@ -1585,7 +1594,7 @@ impl ScanCraftApp {
     // ------------------------------------------------------------------ project files
 
     /// What a save writes, collected on the UI thread (the job reads the trackers).
-    fn save_input(&self) -> SaveInput {
+    pub(crate) fn save_input(&self) -> SaveInput {
         SaveInput {
             passes: self
                 .passes
