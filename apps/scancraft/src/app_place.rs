@@ -580,18 +580,30 @@ mod tests {
     /// Scan 1 (reference) and Scan 2 of one part, seen from two sides; Scan 2 stands `off`
     /// (project frame) from its true pose. Returns the app and the true pose.
     fn two_scans(off: Transform) -> (ScanCraftApp, Transform) {
+        two_thinned_scans(off, 1)
+    }
+
+    /// The same with every `step`-th point only: a fit takes a fraction of the time.
+    fn two_thinned_scans(off: Transform, step: usize) -> (ScanCraftApp, Transform) {
         let part = object(1.0);
         let pose = at(Quat::from_euler(glam::EulerRot::XYZ, 0.7, 0.3, -1.1), Vec3::new(60.0, 25.0, -40.0));
         let first = pass(&part, &Transform::default(), &ring(Vec3::ZERO, 0.7, 0.0, 3.6, 5, 320.0), 0.05, 1.0, 3);
         let second = pass(&part, &pose, &ring(pose.translation, 0.6, 1.8, 5.6, 5, 320.0), 0.05, 1.0, 4);
         let mut app = app();
         app.settings.whole_scene = true;
-        add_fixed_pass(&mut app, 1, points(&first), Transform::default());
+        add_fixed_pass(&mut app, 1, thinned(points(&first), step), Transform::default());
         let truth = pose.inverse();
-        add_fixed_pass(&mut app, 2, points(&second), scancraft_align::compose(&off, &truth));
+        add_fixed_pass(&mut app, 2, thinned(points(&second), step), scancraft_align::compose(&off, &truth));
         app.stage = Stage::Align;
         app.selection = Some(Node::Pass(2));
         (app, truth)
+    }
+
+    /// Every `step`-th point only: the fits of a test that is not about their accuracy.
+    fn thinned(mut points: Vec<Point3D>, step: usize) -> Vec<Point3D> {
+        let mut i = 0;
+        points.retain(|_| { i += 1; i % step == 1 % step });
+        points
     }
 
     /// The card of `tool` open on Scan 2, its box measured.
@@ -602,7 +614,11 @@ mod tests {
         app.refresh_hand();
     }
 
+    /// One fit at a time: each can use every core, and a fit that waits behind a dozen others for
+    /// a free one runs into the limit of `finish_job` on a loaded machine.
     fn apply(app: &mut ScanCraftApp) {
+        static ONE_FIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ONE_FIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         app.run_tool(app.tool.expect("a card is open"));
         finish_job(app);
     }
@@ -700,8 +716,8 @@ mod tests {
         let (top, bottom, pose) = scancraft_align::synthetic::thin_sheet_passes(scancraft_align::synthetic::SheetKind::Dome, 3.7, 0.06, 4.0, 12);
         let mut app = app();
         app.settings.whole_scene = true;
-        add_fixed_pass(&mut app, 1, points(&top), Transform::default());
-        add_fixed_pass(&mut app, 2, points(&bottom), Transform::default());
+        add_fixed_pass(&mut app, 1, thinned(points(&top), 3), Transform::default());
+        add_fixed_pass(&mut app, 2, thinned(points(&bottom), 3), Transform::default());
         app.passes[1].meta.alignment = AlignState::Unaligned;
         app.stage = Stage::Align;
         app.selection = Some(Node::Pass(2));
@@ -1084,7 +1100,7 @@ mod tests {
     fn a_fit_that_moves_nothing_keeps_the_doubt_of_an_ambiguous_placement() {
         let weak = PlacementDoubt { ratio: None, weak_wall: true, ..AMBIGUOUS };
         for (doubt, after) in [(AMBIGUOUS, Some(AMBIGUOUS)), (weak, Some(weak)), (BY_HAND, None)] {
-            let (mut app, _) = two_scans(Transform::default());
+            let (mut app, _) = two_thinned_scans(Transform::default(), 3);
             set_doubt(&mut app, doubt);
             open(&mut app, Tool::MoveTurn(2));
             apply(&mut app);
@@ -1105,7 +1121,7 @@ mod tests {
         app.accept_preview();
         assert!(close(&own(&app), &truth, 0.5) && pass_state(&app, 2).doubt().is_none(), "{:?}", pass_state(&app, 2));
         // The same for a card opened on an ambiguous proposal.
-        let (mut app, _) = two_scans(Transform::default());
+        let (mut app, _) = two_thinned_scans(Transform::default(), 3);
         let (shown, q) = (own(&app), Quality { overlap: 0.6, rmse_mm: 0.2, visibility_conflict: 0.01, inliers: 5000, ..Quality::NONE });
         let alignment = Alignment { transform: shown, quality: q };
         let (other, _) = app_with_placements();
@@ -1250,7 +1266,7 @@ mod tests {
     /// The fit uses the numbers it was started with, so the card cannot be changed under it.
     #[test]
     fn a_card_cannot_be_changed_while_its_fit_runs() {
-        let (mut app, _) = two_scans(Transform::default());
+        let (mut app, _) = two_thinned_scans(Transform::default(), 6);
         open(&mut app, Tool::Flip(2));
         let axis = |app: &ScanCraftApp| app.hand.as_ref().map(|h| h.flip_axis);
         click(&mut app, "Short axis");
