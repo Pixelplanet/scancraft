@@ -169,6 +169,16 @@ impl JointColourConfig {
         self.above_chance(n, 3.0)
     }
 
+    /// How many of `n` matches say what they say whatever the motion so far: most of them, or many beyond
+    /// chance.
+    fn clear(&self, n: usize) -> f32 {
+        (self.strong_share * n as f32).max(self.strong_min as f32).min(self.many(n))
+    }
+
+    fn many(&self, n: usize) -> f32 {
+        self.beyond_chance(n).max(self.weak_proposal_inliers as f32)
+    }
+
     fn above_chance(&self, n: usize, deviations: f32) -> f32 {
         let (n, p) = (n as f32, self.chance_share);
         p * n + deviations * (p * (1.0 - p) * n).sqrt()
@@ -465,7 +475,7 @@ impl Tracker {
         });
         let weak = thin.is_some() || self.weak(&pose, &rows, backed(&pose), &cfg);
         let (verdict, best) = match (thin, followed) {
-            _ if sure => (self.judge(&pose, expected.as_ref(), &resumed, stopped, pivot, &cfg), best),
+            _ if sure => (self.judge(&pose, expected.as_ref(), &resumed, stopped, best.fit.misfit_mm2, pivot, &cfg), best),
             (Some(c), _) => ((JointVerdict::Tentative, false), c),
             (_, Some(c)) => ((JointVerdict::Followed, false), c),
             _ => ((JointVerdict::Dropped, false), best),
@@ -559,7 +569,7 @@ impl Tracker {
         let at = self.placed(pose, expected.as_ref(), &resumed, pivot);
         let backed = self.backed(pose, &rows, all.as_ref(), at, &cfg) && self.told_apart(pose, &rows, expected.as_ref());
         let sure = self.pinned(&fit, &rows, backed, false, &cfg) && strong.is_none_or(|n| kept as f64 >= cfg.keep_share * n as f64);
-        let verdict = if sure { self.judge(pose, expected.as_ref(), &resumed, stopped, pivot, &cfg) } else { (JointVerdict::Dropped, false) };
+        let verdict = if sure { self.judge(pose, expected.as_ref(), &resumed, stopped, fit.misfit_mm2, pivot, &cfg) } else { (JointVerdict::Dropped, false) };
         let weak = self.weak(pose, &rows, backed, &cfg);
         let ok = self.conclude(verdict, sure, weak, *pose, fit.misfit_mm2, all.as_ref());
         self.keep_depth(depth);
@@ -743,6 +753,9 @@ impl Tracker {
         // The model still holds the background of the first frames, which would turn with the object
         // and hide it.
         let then = unmoved.and_then(|_| self.reference(centre(source), depth?.0));
+        // (A pass was lost for good at a conflict of 0.1204 although 110 matches held the pose.)
+        let gate = cfg.support_gate_px as f32;
+        let held = |pose: &Transform| rows.support(pose, gate).0 as f32 >= cfg.many(offered(rows, pose, gate));
         for (fit, (_, label, _)) in fits.into_iter().zip(starts) {
             let g = &fit.geometry;
             let conflict = depth.map_or(0.0, |(d, k)| {
@@ -751,7 +764,7 @@ impl Tracker {
             if fit.comparable > 0
                 && g.inliers >= self.registration_limit
                 && self.accepted(g.inlier_ratio, g.rmse_mm)
-                && conflict <= self.config.max_visibility_conflict
+                && conflict <= self.config.max_visibility_conflict * if held(&g.pose) { CLEAR_CONFLICT } else { 1.0 }
                 && self.imu_consistent(&g.pose)
                 && !self.quick_jump(&g.pose)
             {
@@ -794,12 +807,11 @@ impl Tracker {
         }
         let needed = match place {
             far if far > NEAR && self.joint.lost => {
-                let many = cfg.beyond_chance(offered).max(cfg.weak_proposal_inliers as f32);
-                (cfg.strong_share * offered as f32).max(cfg.strong_min as f32).min(many)
+                cfg.clear(offered)
             }
             // (Only tentative there.)
             ELSEWHERE => cfg.above_chance(offered, 2.0).clamp(cfg.strong_min as f32, cfg.weak_proposal_inliers as f32),
-            AROUND => cfg.beyond_chance(offered).max(cfg.weak_proposal_inliers as f32),
+            AROUND => cfg.many(offered),
             near => {
                 let chance = cfg.beyond_chance(offered);
                 let least = if self.joint.tentative.is_some_and(|t| t.weak) && !self.joint.lost {
@@ -862,8 +874,11 @@ impl Tracker {
     /// What a pose the measurements hold is worth: decided where the motion of the decided frames
     /// leads, or where it continues a tentative one (`resumed`; the second value); tentative elsewhere
     /// and for the first frame after a loss.
-    fn judge(&self, pose: &Transform, expected: Option<&Expected>, resumed: &[Expected], stopped: bool, pivot: Vec3, cfg: &JointColourConfig) -> (JointVerdict, bool) {
-        if !self.joint.lost && self.place_led(pose, expected, pivot) != ELSEWHERE {
+    fn judge(&self, pose: &Transform, expected: Option<&Expected>, resumed: &[Expected], stopped: bool, misfit_mm2: f64, pivot: Vec3, cfg: &JointColourConfig) -> (JointVerdict, bool) {
+        // (A few matches can fit a pose some degrees off as well as the right one. The surface shows it, but noisy
+        // depth looks the same: the next frame tells.)
+        let fits = misfit_mm2 <= self.most_misfit(cfg).max(cfg.misfit_factor * cfg.sigma_geo_mm * cfg.sigma_geo_mm);
+        if fits && !self.joint.lost && self.place_led(pose, expected, pivot) != ELSEWHERE {
             return (JointVerdict::Decided, false);
         }
         let here = |other: &Transform| !apart(other, pose, pivot, cfg.same_deg, cfg.same_mm);
@@ -1007,6 +1022,10 @@ impl Tracker {
     }
 }
 
+/// How much further the visibility conflict may go for a pose that many matches hold. (Desk that got into
+/// the model turns with it and hides more and more.)
+const CLEAR_CONFLICT: f32 = 2.0;
+
 /// The finest print that counts as repeating (the keyframes are searched from here on as well).
 const LEAST_REPEAT_MM: f32 = 5.0;
 
@@ -1070,7 +1089,7 @@ fn moving_pose(c: &ColourConstraints, cfg: &JointColourConfig) -> Option<Transfo
     let gate = cfg.support_gate_px as f32;
     let moved = |pose: &Transform| c.obs.iter().filter(|o| !o.is_still() && c.residual_px(pose, o).is_some_and(|r| r.length() <= gate)).count();
     let offered = c.obs.iter().filter(|o| !o.is_still()).count();
-    [c.moving, c.proposal].into_iter().flatten().find(|p| moved(p) >= cfg.weak_proposal_inliers.max(cfg.beyond_chance(offered).ceil() as usize))
+    [c.moving, c.proposal].into_iter().flatten().find(|p| moved(p) as f32 >= cfg.clear(offered))
 }
 
 /// Whether the model point `w` is background: the frame `then`, placed at `pose`, saw it, and `now`
@@ -1151,13 +1170,68 @@ mod tests {
         assert_eq!(t.last_fit.verdict, Some(JointVerdict::Dropped));
     }
 
+    fn seen_by_a_camera(obs: Vec<crate::ColourObservation>) -> ColourConstraints {
+        let mut c = ColourConstraints { obs, ..ColourConstraints::none() };
+        c.camera.intrinsics.fx = 600.0;
+        for o in &mut c.obs {
+            let p = c.camera.sensor_to_color(o.sensor.expect("a point"));
+            o.norm = glam::Vec2::new(p.x / p.z, p.y / p.z);
+        }
+        c
+    }
+
+    /// Matches with points 300 mm away on an object that `turned` by `deg`.
+    fn matches(n: usize, deg: f32, moved_px: f32) -> Vec<crate::ColourObservation> {
+        let turn = turned(deg);
+        (0..n)
+            .map(|i| {
+                let a = i as f32 * 2.4;
+                let sensor = Vec3::new(30.0 * a.cos(), 300.0 + 30.0 * a.sin(), (i % 7) as f32 * 8.0);
+                crate::ColourObservation { world: turn.transform_point3(sensor), norm: glam::Vec2::ZERO, sensor: Some(sensor), keyframe: 0, moved_px, searched: false }
+            })
+            .collect()
+    }
+
+    /// What turned is known from most of the moved matches when there are few (24 of 27; it took 25, and the
+    /// first frame was fused as a compromise with the still desk), not from a handful.
+    #[test]
+    fn most_of_the_moved_matches_say_what_turned() {
+        let cfg = JointColourConfig::default();
+        let found = |right: usize, wrong: usize| {
+            let mut obs = matches(right, 4.0, 5.0);
+            obs.extend(matches(wrong, 40.0, 5.0));
+            obs.extend(matches(12, 0.0, 0.0));
+            let c = ColourConstraints { moving: Some(turned(4.0)), ..seen_by_a_camera(obs) };
+            moving_pose(&c, &cfg).is_some()
+        };
+        assert!(found(24, 3));
+        assert!(!found(14, 13));
+    }
+
+    /// A pose whose surface fits far worse than usual needs the next frame, wherever it lies; then it is taken
+    /// (the depth may just be noisy).
+    #[test]
+    fn a_pose_the_surface_disagrees_with_waits_for_the_next_frame() {
+        let mut t = tracker();
+        let cfg = t.config.joint_colour.clone();
+        let judged = |t: &Tracker, deg: f32, misfit: f64| {
+            t.judge(&turned(deg), t.expected_pose(Vec3::ZERO).as_ref(), &t.tentative_paths(Vec3::ZERO), false, misfit, Vec3::ZERO, &cfg).0
+        };
+        assert_eq!(judged(&t, 10.0, 0.3), JointVerdict::Decided);
+        assert_eq!(judged(&t, 10.0, 0.8), JointVerdict::Tentative);
+        t.conclude((JointVerdict::Tentative, false), true, false, turned(10.0), 0.8, None);
+        t.joint_accepted();
+        t.frame_time_ms = Some(300);
+        assert_eq!(judged(&t, 15.0, 0.8), JointVerdict::Decided);
+    }
+
     /// A tentative pose is confirmed by the next frame, not by a second fit of its own.
     #[test]
     fn a_frame_does_not_confirm_itself() {
         let mut t = tracker();
         let cfg = t.config.joint_colour.clone();
         t.joint.lost = true;
-        let judged = |t: &Tracker, deg: f32| t.judge(&turned(deg), None, &t.tentative_paths(Vec3::ZERO), false, Vec3::ZERO, &cfg).0;
+        let judged = |t: &Tracker, deg: f32| t.judge(&turned(deg), None, &t.tentative_paths(Vec3::ZERO), false, 0.01, Vec3::ZERO, &cfg).0;
         assert_ne!(judged(&t, 12.0), JointVerdict::Decided);
         for _ in 0..2 {
             t.conclude((JointVerdict::Tentative, false), true, false, turned(12.0), 0.01, None);

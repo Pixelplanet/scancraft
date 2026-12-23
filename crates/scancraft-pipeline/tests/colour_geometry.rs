@@ -91,6 +91,8 @@ struct Tweak {
     first: u64,
     /// Every so many frames one comes without colour (0: none).
     colour_gap: u64,
+    /// Another limit for the visibility conflict than the tracker's.
+    conflict: Option<f32>,
 }
 
 struct SceneRun {
@@ -405,6 +407,7 @@ fn run_scene_from(spec: &SceneSpec, options: &PipelineOptions, at_truth: bool) -
         fusion_voxel_mm: 0.8,
         imu_to_sensor: Some(Quat::IDENTITY),
         joint_colour: spec.joint.clone(),
+        max_visibility_conflict: spec.tweak.conflict.unwrap_or(TrackerConfig::default().max_visibility_conflict),
         ..TrackerConfig::default()
     });
     scancraft_core::prof::set_enabled(true);
@@ -732,6 +735,14 @@ fn a_small_turn_far_away_is_not_taken_for_standing_still() {
 #[test]
 fn the_surface_alone_decides_nothing_far_from_the_motion() {
     check_rules(&["H_7_300_0.34_10.8_55_0.49_1+clutter=0+gap=7"], 14, 6, false);
+}
+
+/// The desk that got into the model hides more of the view with every frame: after 17 frames the conflict of a
+/// right pose passed the limit, and the pass was lost for good with 110 matches for the pose. (Here the
+/// limit is lower, so that it shows sooner.)
+#[test]
+fn a_pose_many_matches_hold_survives_some_conflict() {
+    check_rules(&["H_-5.5_320_0.55_8.4_60_0.36_2+clutter=1+conflict=0.03"], 7, 0, false);
 }
 
 /// A frame without a colour picture is bridged: the object has then turned two steps from the last
@@ -1693,7 +1704,8 @@ fn cg_missing_colour_frames() {
 /// The scene of a name: one of the scenes above or `H_...` ([`live_from`]), changed by any of
 /// `+key=value`: `deg` (turn a frame), `dist` (camera, mm), `off` (vase off the axis, mm), `noise` (depth, mm),
 /// `clutter` (0/1), `repeat` (print repeats every so many cells), `cell` (mm), `contrast`, `cut` (depth reads 0 beyond, mm),
-/// `first` (frames left out before the pass), `gap` (every so many frames without colour).
+/// `first` (frames left out before the pass), `gap` (every so many frames without colour), `conflict` (the
+/// tracker's limit for the visibility conflict).
 fn scene_named(name: &str, frames: Option<u64>) -> SceneSpec {
     let n = |default: u64| frames.unwrap_or(default);
     let mut parts = name.split('+');
@@ -1746,6 +1758,7 @@ fn scene_named(name: &str, frames: Option<u64>) -> SceneSpec {
             "cut" => spec.tweak.cut_mm = Some(v),
             "first" => spec.tweak.first = v as u64,
             "gap" => spec.tweak.colour_gap = v as u64,
+            "conflict" => spec.tweak.conflict = Some(v),
             other => panic!("unknown change {other}"),
         }
     }
