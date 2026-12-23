@@ -1015,6 +1015,143 @@ fn notes_typed_during_a_save_are_asked_about() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ------------------------------------------------- U2: results made from passes that changed
+
+/// Three placed passes; all but those in `left_out` merged, and a mesh made from the merged model.
+fn merged_and_meshed(left_out: &[u32]) -> ScanCraftApp {
+    let mut app = app();
+    for id in 1..=3 {
+        add_fixed_pass(&mut app, id, table_and_block(), Transform::default());
+    }
+    for id in left_out {
+        app.passes.iter_mut().find(|p| p.id == *id).unwrap().meta.included = false;
+    }
+    merge_and_mesh(&mut app);
+    app
+}
+
+fn merge_and_mesh(app: &mut ScanCraftApp) {
+    app.merge_passes();
+    wait_for_jobs(app, Duration::from_secs(60));
+    assert!(app.merged.is_some(), "{}", app.status);
+    let mesh = plane_with_two_holes();
+    let (analysis, g) = (Mesher::analyze(&mesh), app.generation());
+    app.mesh = Some(MeshLayer::new(mesh, analysis, g));
+}
+
+fn results(app: &ScanCraftApp) -> (bool, bool) {
+    (app.merged.is_some(), app.mesh.is_some())
+}
+
+/// Delete Pass, Include in Merge and Merge weight: the merged model and the mesh made from the old
+/// state go, the message names both and why, and one Undo brings everything back.
+#[test]
+fn results_do_not_outlive_a_change_of_the_passes_they_were_made_from() {
+    type Change = fn(&mut ScanCraftApp);
+    let changes: [(&str, &[u32], Change); 4] = [
+        ("Scan 2 was deleted", &[], |a| a.delete_pass(2)),
+        ("Scan 2 was left out of Merge", &[], |a| a.set_included(2, false)),
+        ("Scan 3 was included in Merge", &[3], |a| a.set_included(3, true)),
+        ("The Merge weight of Scan 2 changed", &[], |a| a.set_weight(2, 3.0)),
+    ];
+    for (reason, left_out, change) in changes {
+        let mut app = merged_and_meshed(left_out);
+        let before = state(&app);
+        let choice = |a: &ScanCraftApp| a.passes.iter().map(|p| (p.id, p.meta.included, p.meta.weight)).collect::<Vec<_>>();
+        let choices = choice(&app);
+        let steps = app.history.done_count();
+        change(&mut app);
+        assert_eq!(results(&app), (false, false), "{reason}: the old result is still used by Reconstruct and Export");
+        let toast = app.current_toast().unwrap_or_default().to_owned();
+        assert!(toast.contains(reason) && toast.contains("merged model and mesh") && toast.contains("Undo"), "{toast}");
+        assert!(app.passes.iter().any(|p| p.layer.visible), "the view is not left empty");
+        assert_eq!(app.history.done_count(), steps + 1);
+        app.undo();
+        assert_eq!(results(&app), (true, true), "{reason}");
+        assert_eq!(choice(&app), choices);
+        assert_same(&state(&app), &before, reason);
+    }
+}
+
+/// Discard Frame, Continue Pass and a frame discarded in a pause of it.
+#[test]
+fn results_do_not_outlive_a_change_of_their_passes_frames() {
+    let dir = temp_dir("stale-frames");
+    let mut app = recording_app(&dir);
+    let id = capture_pass(&mut app, plain(), 5);
+    merge_and_mesh(&mut app);
+    let frame = app.passes[0].keyframes[1].id;
+    app.set_frame_discarded(id, frame, true);
+    assert_eq!(results(&app), (false, false), "Discard Frame: the old result is still used by Reconstruct and Export");
+    assert!(app.current_toast().is_some_and(|t| t.contains("The frames of Pass 1 changed: deleted the merged model and mesh")), "{:?}", app.current_toast());
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    app.undo();
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    assert_eq!(results(&app), (true, true));
+    app.discard_frames_from(id, frame);
+    assert_eq!(results(&app), (false, false), "Discard This and All Later Frames");
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    app.undo();
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+
+    continue_pass(&mut app, id, 6);
+    assert_eq!(results(&app), (false, false), "Continue Pass: the merged model lacks the new frames");
+    assert!(app.current_toast().is_some_and(|t| t.contains("Pass 1 has new frames: deleted the merged model and mesh")), "{:?}", app.current_toast());
+    app.undo();
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    assert_eq!(results(&app), (true, true), "undoing Continue Pass brings them back");
+
+    // Continued, a frame discarded in a pause, and on.
+    let had = app.passes[0].tracker.lock().unwrap().keyframes().len();
+    let more = move |n: usize| move |a: &ScanCraftApp| a.passes[0].tracker.lock().unwrap().keyframes().len() >= had + n;
+    app.continue_scan(id);
+    pump(&mut app, Duration::from_secs(120), "frames", &more(2));
+    app.toggle_pause();
+    pump(&mut app, Duration::from_secs(60), "the pause", &|a| a.capture == Capture::Paused);
+    app.set_frame_discarded(id, frame, true);
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    app.toggle_pause();
+    pump(&mut app, Duration::from_secs(120), "later frames", &more(4));
+    app.stop_scan();
+    pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
+    settle_capture(&mut app, id);
+    assert_eq!(results(&app), (false, false));
+    app.undo();
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    assert_eq!((results(&app), app.history.undo_label()), ((false, false), Some("Continue Pass 1")), "the state of the pause has the new frames, the result does not");
+    app.undo();
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    assert_eq!(results(&app), (true, true));
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Aligning, resetting an alignment and scaling name the merged model among what they delete.
+#[test]
+fn a_moved_or_scaled_pass_says_that_the_merged_model_went_too() {
+    let quality = Quality { overlap: 0.5, rmse_mm: 0.2, visibility_conflict: 0.0, inliers: 1000, ..Quality::NONE };
+    type Change = fn(&mut ScanCraftApp, Quality);
+    let changes: [(&str, Change); 3] = [
+        ("Scan 2 was moved", |a, _| a.reset_alignment(2)),
+        ("Scan 2 was aligned", |a, quality| {
+            let g = a.generation();
+            a.align_preview = Some(AlignPreview { pass: 2, method: AlignMethod::Auto, alignment: Alignment { transform: Transform::default(), quality }, check: None, placements: Vec::new(), shown: 0, layer: CloudLayer::new(PointCloud::new(), g) });
+            a.accept_preview();
+        }),
+        ("Scan 2 was scaled", |a, _| a.scale_pass(2, 2.0)),
+    ];
+    for (reason, change) in changes {
+        let mut app = merged_and_meshed(&[]);
+        change(&mut app, quality.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        assert_eq!(results(&app), (false, false));
+        let toast = app.current_toast().unwrap_or_default();
+        assert!(toast.contains(reason) && toast.contains("the merged model and mesh"), "the merged model went without a word: {toast}");
+        app.undo();
+        assert_eq!(results(&app), (true, true));
+    }
+}
+
 // --------------------------------------------------- U3: what the next result is made from
 
 /// Three passes of different sizes, the third not aligned, all shown.
@@ -1115,6 +1252,32 @@ fn the_input_is_named_and_unaligned_passes_among_it_are_warned_about() {
     app.merge_passes();
     wait_for_jobs(&mut app, Duration::from_secs(60));
     assert_eq!((app.working_label().as_str(), app.working_warning()), ("Merged model", None));
+}
+
+/// A result stays when what changed did not go into it, and a mesh of the shown passes does not
+/// depend on what Merge takes.
+#[test]
+fn a_result_stays_when_the_changed_pass_did_not_go_into_it() {
+    let mut app = three_sizes();
+    app.settings.mc_cell_mm = 1.5;
+    app.settings.mesh_detail_chosen = true;
+    show_only(&mut app, &[1]);
+    run(&mut app, Tool::Reconstruct);
+    app.set_weight(1, 3.0);
+    app.set_included(1, false);
+    app.set_included(1, true);
+    app.delete_pass(3);
+    assert!(app.mesh.is_some(), "{:?}", app.current_toast());
+    // One step for each, one for a whole drag of the slider.
+    let (steps, weight) = (app.history.done_count(), app.passes[1].meta.weight);
+    for w in [2.1, 2.2, 2.3] {
+        app.set_weight(2, w);
+    }
+    assert_eq!((app.history.done_count(), app.history.undo_label()), (steps + 1, Some("Merge Weight of Scan 2")));
+    app.undo();
+    assert_eq!(app.passes[1].meta.weight, weight);
+    app.delete_pass(1);
+    assert!(app.mesh.is_none());
 }
 
 /// An older version that saves another mesh over ours writes no passes with it: our note about the

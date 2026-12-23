@@ -58,6 +58,20 @@ impl History {
         }
     }
 
+    /// The states recorded during pass `pass`'s last capture, which had added frames by then, lose
+    /// the results made from the pass before it.
+    fn drop_results_of_a_pause(&mut self, pass: u32) {
+        let from = self.undo.iter().rposition(|s| s.capture.is_some_and(|c| c.pass == pass)).map_or(self.undo.len(), |i| i + 1);
+        for s in self.undo[from..].iter_mut().filter(|s| s.passes.iter().any(|p| p.id == pass && p.unfinished)) {
+            if s.merged.as_ref().is_some_and(|m| m.passes.is_empty() || m.passes.contains(&pass)) {
+                s.merged = None;
+            }
+            if s.mesh.as_ref().is_some_and(|m| m.source.as_ref().is_none_or(|f| f.passes.contains(&pass))) {
+                s.mesh = None;
+            }
+        }
+    }
+
     /// The captures between the current state and the one `steps` away.
     fn captures_crossed(&self, steps: isize) -> Vec<CaptureStep> {
         let list = if steps < 0 { &self.undo } else { &self.redo };
@@ -166,7 +180,13 @@ impl ScanCraftApp {
         let changed = p.keyframes.iter().any(|k| k.id >= step.from_frame) || was.is_none_or(|b| b.meta.object_set != p.meta.object_set);
         if !changed {
             self.history.drop_capture(pass, false);
+            return;
         }
+        // Results made from the pass before do not hold its new frames. (They are in the state
+        // before the capture; the states of a pause must not bring them back either.)
+        let reason = format!("{} has new frames", self.pass_name(pass));
+        self.passes_changed(&[pass], &reason);
+        self.history.drop_results_of_a_pause(pass);
     }
 
     /// Why the history cannot move `steps` steps now: one of them is a capture whose last frames

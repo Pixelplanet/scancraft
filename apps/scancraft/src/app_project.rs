@@ -850,23 +850,8 @@ impl ScanCraftApp {
         self.record(self.snapshot(&format!("Reset Alignment of {name}")));
         self.clear_previews();
         self.place_pass(id, Transform::default(), AlignState::Unaligned);
-        self.merged = None;
-        self.invalidate_derived(&format!("{name} was moved"));
+        self.invalidate_results(&format!("{name} was moved"), true);
         self.say(Tone::Normal, format!("{name} is back in its own frame"));
-    }
-
-    pub fn set_included(&mut self, id: u32, included: bool) {
-        if let Some(p) = self.passes.iter_mut().find(|p| p.id == id) {
-            p.meta.included = included;
-            self.next_generation += 1;
-        }
-    }
-
-    pub fn set_weight(&mut self, id: u32, weight: f32) {
-        if let Some(p) = self.passes.iter_mut().find(|p| p.id == id) {
-            p.meta.weight = weight.clamp(0.1, 10.0);
-            self.next_generation += 1;
-        }
     }
 
     /// The project <- pass transform `pass` is drawn at right now: the candidate an Align Pass,
@@ -1199,8 +1184,7 @@ impl ScanCraftApp {
         for (id, pose, state) in placements {
             self.place_pass(id, pose, state);
         }
-        self.merged = None;
-        self.invalidate_derived("The alignment changed");
+        self.invalidate_results("The alignment changed", true);
         let unaligned: Vec<String> = self.passes.iter().filter(|p| p.meta.alignment == AlignState::Unaligned).map(|p| p.name.clone()).collect();
         let passes = format!("{n} pass{}", if n == 1 { "" } else { "es" });
         // Refining keeps a guess: the status says so rather than sending the user on to Merge.
@@ -1409,8 +1393,7 @@ impl ScanCraftApp {
         // decides the placement and clears an earlier doubt.
         let doubt = preview_doubt(&preview);
         self.place_pass(preview.pass, preview.alignment.transform, AlignState::Aligned { method: preview.method, quality: Some(preview.alignment.quality), doubt, check: preview.check, wall: preview.check.and_then(|c| c.through_wall) });
-        self.merged = None;
-        self.invalidate_derived(&format!("{name} was aligned"));
+        self.invalidate_results(&format!("{name} was aligned"), true);
         let next = self.passes.iter().find(|p| p.meta.alignment == AlignState::Unaligned).map(|p| p.name.clone());
         let wall_note = preview.check.and_then(|c| c.through_wall).map(|w| format!(" as the other side of a {:.1} mm wall", w.thickness_mm)).unwrap_or_default();
         match (doubt, next) {
@@ -2789,13 +2772,12 @@ impl ScanCraftApp {
         });
         p.mask = isolation::cache_for(p.meta.table_cut, p.meta.object_set);
         p.tinted = None;
-        self.merged = None;
         // The kept-open places sat on the points as they were: they would cut the solid at the
         // old size. (The snapshot taken above holds them, so Undo brings them back.)
         let cleared = self.solid_keep.len();
         self.solid_keep.clear();
         self.solid_picking = None;
-        self.invalidate_derived(&format!("{name} was scaled"));
+        self.invalidate_results(&format!("{name} was scaled"), true);
         self.framed_radius = 0.0;
         self.fit_view();
         let note = if factor == 1000.0 { " (metres to mm)" } else { "" };

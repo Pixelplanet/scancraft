@@ -1,5 +1,6 @@
-//! What the mesh was made from: while nothing but the mesh is shown, meshing and point export take
-//! the same again.
+//! What the merged model and the mesh were made from, and what follows from it: a change of their
+//! passes drops them (with a message and an undo step), and while nothing but the mesh is shown,
+//! meshing and point export take again what the mesh was made from.
 
 use serde::{Deserialize, Serialize};
 
@@ -60,6 +61,80 @@ fn listed(names: &[&str]) -> String {
 }
 
 impl ScanCraftApp {
+    // ------------------------------------------------------------------ stale results
+
+    /// Drops the merged model and the mesh if they were made from what changed, with a message;
+    /// the caller has recorded the step that brings them back. `changed` gets the passes a result
+    /// was made from and whether it took them as Merge does (included passes, by weight). A result
+    /// that does not say what it was made from counts as changed.
+    fn drop_results(&mut self, reason: &str, changed: impl Fn(&[u32], bool) -> bool) -> bool {
+        let merged = self.merged.as_ref().is_some_and(|m| m.passes.is_empty() || changed(&m.passes, true));
+        let mesh = self.mesh.as_ref().is_some_and(|m| m.source.as_ref().is_none_or(|s| changed(&s.passes, s.from != MadeFrom::ShownPasses)));
+        (merged || mesh) && self.invalidate(reason, merged, mesh)
+    }
+
+    /// The passes `ids` have other points now, or are gone.
+    pub(crate) fn passes_changed(&mut self, ids: &[u32], reason: &str) -> bool {
+        self.drop_results(reason, |passes, _| ids.iter().any(|id| passes.contains(id)))
+    }
+
+    /// The frames of pass `id` are about to change (after the undo snapshot): what was made from
+    /// them goes, and so does an object accepted for the whole pass. One message names both.
+    pub(crate) fn frames_change(&mut self, id: u32) {
+        let accepted = self.passes.iter().any(|p| p.id == id && p.meta.object_set && p.edit.is_none());
+        self.take_back_whole_pass_object(id);
+        let taken_back = accepted.then(|| self.current_toast().map(str::to_owned)).flatten();
+        let reason = format!("The frames of {} changed", self.pass_name(id));
+        if self.passes_changed(&[id], &reason) {
+            if let (Some(first), Some(second)) = (taken_back, self.current_toast().map(str::to_owned)) {
+                self.show_toast(format!("{first}\n{second}"));
+            }
+        }
+    }
+
+    /// Takes pass `id` into Merge or leaves it out (undoable).
+    pub fn set_included(&mut self, id: u32, included: bool) {
+        let Some(at) = self.passes.iter().position(|p| p.id == id && p.meta.included != included) else { return };
+        if self.refuse_edit() {
+            return;
+        }
+        let name = self.passes[at].name.clone();
+        self.record_step(&if included { format!("Include {name} in Merge") } else { format!("Leave {name} Out of Merge") });
+        self.passes[at].meta.included = included;
+        let _ = self.generation();
+        // (Merge takes only placed passes: including another one changes nothing yet.)
+        if self.passes[at].meta.alignment.is_placed() {
+            let reason = format!("{name} was {}", if included { "included in Merge" } else { "left out of Merge" });
+            self.drop_results(&reason, |passes, as_merge| as_merge && passes.contains(&id) != included);
+        }
+    }
+
+    /// Sets pass `id`'s Merge weight (undoable; a drag of the slider is one step).
+    pub fn set_weight(&mut self, id: u32, weight: f32) {
+        let weight = weight.clamp(0.1, 10.0);
+        let Some(at) = self.passes.iter().position(|p| p.id == id && p.meta.weight != weight) else { return };
+        if self.refuse_edit() {
+            return;
+        }
+        let name = self.passes[at].name.clone();
+        let label = format!("Merge Weight of {name}");
+        if self.history.can_redo() || self.history.undo_label() != Some(label.as_str()) {
+            self.record_step(&label);
+        }
+        self.passes[at].meta.weight = weight;
+        let _ = self.generation();
+        self.drop_results(&format!("The Merge weight of {name} changed"), |passes, as_merge| as_merge && passes.contains(&id));
+    }
+
+    /// Says why the project cannot be edited now, if so.
+    fn refuse_edit(&mut self) -> bool {
+        let why = self.edit_blocked();
+        if let Some(why) = why {
+            self.say(crate::app::Tone::Warning, why);
+        }
+        why.is_some()
+    }
+
     // ------------------------------------------------------------------ the input of the next result
 
     /// While no pass and no merged model is shown: the passes the mesh was made from, as far as

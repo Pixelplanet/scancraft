@@ -1573,16 +1573,27 @@ impl ScanCraftApp {
     /// [`invalidate_derived`](Self::invalidate_derived), and with `merged` also the merged
     /// model (named in the same message).
     fn invalidate_results(&mut self, reason: &str, merged: bool) -> bool {
+        self.invalidate(reason, merged, true)
+    }
+
+    /// Drops the merged model and/or the mesh, named in one message (`app_results.rs` decides
+    /// which are outdated).
+    fn invalidate(&mut self, reason: &str, merged: bool, mesh: bool) -> bool {
         let merged = merged && self.merged.is_some();
-        let dropped: Vec<&str> = [merged.then_some("merged model"), self.mesh.is_some().then_some("mesh")].into_iter().flatten().collect();
+        let dropped: Vec<&str> = [merged.then_some("merged model"), (mesh && self.mesh.is_some()).then_some("mesh")].into_iter().flatten().collect();
         if merged {
             self.merged = None;
             if self.selection == Some(Node::Merged) {
                 self.selection = None;
             }
         }
-        self.mesh = None;
-        self.solid_offsets = None;
+        if mesh {
+            self.mesh = None;
+            self.solid_offsets = None;
+            if matches!(self.selection, Some(Node::Mesh)) {
+                self.selection = None;
+            }
+        }
         // Make Solid's click targets are a copy of the points as they were: read again (the
         // viewport does it on the next click when the card is open).
         self.solid_picking = None;
@@ -1594,12 +1605,7 @@ impl ScanCraftApp {
             self.tool = None;
         }
         self.close_plane_cut();
-        if matches!(self.selection, Some(Node::Mesh)) {
-            self.selection = None;
-        }
-        // The only shown layer is gone (or the caller cleared the merged model itself before
-        // asking, as Reset Alignment, Accept Align All / Refine All, Accept Align Pass and Scale
-        // do): show the merged model if it remains, else the passes. A visible layer is left be.
+        // The only shown layer is gone: show the merged model if it remains, else the passes. A visible layer is left be.
         self.reveal_something(false);
         if dropped.is_empty() {
             return false;
@@ -3914,7 +3920,7 @@ impl ScanCraftApp {
         let Some(tracker) = self.passes.iter().find(|p| p.id == pass).map(|p| p.tracker.clone()) else { return };
         let verb = if discarded { "Discarded" } else { "Restored" };
         self.record(self.snapshot(&format!("{} Frame {frame}", if discarded { "Discard" } else { "Restore" })));
-        self.take_back_whole_pass_object(pass);
+        self.frames_change(pass);
         self.spawn_tracker_job(if discarded { "Discarding frame" } else { "Restoring frame" }, pass, tracker, move |t| {
             if t.set_discarded(frame, discarded) {
                 format!("{verb} frame {frame}")
@@ -3940,7 +3946,7 @@ impl ScanCraftApp {
         }
         let tracker = p.tracker.clone();
         self.record(self.snapshot(&format!("Discard Frames from {frame}")));
-        self.take_back_whole_pass_object(pass);
+        self.frames_change(pass);
         self.spawn_tracker_job("Discarding frames", pass, tracker, move |t| {
             // Counted on the tracker: a pose-led pass also stores the fused frames that are not
             // keyframes, and this discards them too.
@@ -4098,6 +4104,7 @@ impl ScanCraftApp {
         if self.selection == Some(Node::Pass(id)) {
             self.selection = None;
         }
+        self.passes_changed(&[id], &format!("{name} was deleted"));
         self.say(Tone::Normal, format!("Deleted {name}{recording}"));
         // The deleted pass may have been the only layer shown.
         self.reveal_something(false);

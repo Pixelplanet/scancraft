@@ -384,7 +384,8 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                         actions.push(BrowserAction::Details(Node::Pass(p.id)));
                     }
                     let include = if p.meta.included { "Leave Out of Merge" } else { "Include in Merge" };
-                    if kit::menu_item(ui, include, Button::Normal, true, "") {
+                    let include_why = app.edit_blocked();
+                    if kit::menu_item(ui, include, Button::Normal, include_why.is_none(), include_why.unwrap_or("")) {
                         actions.push(BrowserAction::Include(p.id, !p.meta.included));
                     }
                     ui.separator();
@@ -2258,11 +2259,16 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 reset = Some(id);
             }
             let (mut weight, mut included) = (p.meta.weight, p.meta.included);
-            if kit::slider_row(ui, "Merge weight", &mut weight, 0.5..=5.0, 1, "").changed() {
-                weight_change = Some((id, weight));
-            }
-            if kit::checkbox(ui, "Include in Merge", &mut included).changed() {
-                include_change = Some((id, included));
+            let changes = ui.add_enabled_ui(why.is_none(), |ui| {
+                if kit::slider_row(ui, "Merge weight", &mut weight, 0.5..=5.0, 1, "").changed() {
+                    weight_change = Some((id, weight));
+                }
+                if kit::checkbox(ui, "Include in Merge", &mut included).changed() {
+                    include_change = Some((id, included));
+                }
+            });
+            if let Some(why) = why {
+                changes.response.on_disabled_hover_text(why);
             }
             ui.add_space(Tokens::get().space_4);
             if !p.is_fixed() {
