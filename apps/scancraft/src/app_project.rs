@@ -2394,10 +2394,17 @@ impl ScanCraftApp {
         }
     }
 
+    /// Whether the active tab holds anything an opened project must not take the place of: passes
+    /// (also one without points, kept for its raw recording), results, recordings of a scan never
+    /// saved, or steps Undo can bring a scan back with.
+    fn tab_used(&self) -> bool {
+        self.has_geometry() || !self.passes.is_empty() || self.project.staging.is_some() || self.history.can_undo() || self.history.can_redo()
+    }
+
     pub(super) fn install_project(&mut self, mut opened: OpenedProject) {
         // Opens into a new tab unless the current one is empty: nothing is replaced. When no tab
         // can be added now, the open goes back to the front of the queue.
-        if self.has_geometry() && !self.add_empty_tab() {
+        if self.tab_used() && !self.add_empty_tab() {
             let request = match std::mem::take(&mut opened.store) {
                 // A recovered working folder is kept as it is (its lock let go meanwhile).
                 Store::Bundle { dir, .. } if opened.recovered => OpenRequest::Recover(dir),

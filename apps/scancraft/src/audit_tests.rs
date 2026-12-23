@@ -875,3 +875,57 @@ fn a_deleted_pass_goes_into_no_bundle_and_is_not_called_never_saved() {
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ----------------------------- D9: a project that holds only a pass kept for its recording
+
+#[test]
+fn a_pass_kept_for_its_recording_can_be_saved_and_is_not_replaced_by_an_open() {
+    let dir = temp_dir("only-recording");
+    let other = saved_folder(&dir, "Other", "another part", None);
+    let mut app = unsaved_with_recording(&dir);
+    app.passes[0].layer = CloudLayer::new(PointCloud::new(), 1);
+    app.passes[0].surface = None;
+    app.passes[0].meta = PassMeta::new(ScanConfig::default(), None, project::PassStart::Moved);
+    app.passes[0].meta.included = false;
+    app.passes[0].meta.raw_recording = Some("pass-1/raw.bin".into());
+    assert!(!app.has_geometry() && app.dirty());
+    // Opening a project does not take its place.
+    app.open_project(other.clone());
+    finish_job(&mut app);
+    assert_eq!(app.tabs.len(), 2, "the opened project replaced the pass kept for its recording: {}", app.status);
+    app.switch_tab(0);
+    assert_eq!(app.passes.len(), 1);
+    // And it can be saved, with its recording.
+    assert_eq!(app.tool_blocked(Tool::SaveProject), None);
+    let folder = dir.join("Part");
+    app.save_project(folder.clone());
+    finish_job(&mut app);
+    assert!(app.status.starts_with("Saved") && !app.dirty(), "{}", app.status);
+    assert_eq!(std::fs::read(folder.join("pass-1/raw.bin")).unwrap(), b"the only recording");
+    release(&mut app);
+    let mut back = opened(&folder);
+    assert_eq!((back.passes.len(), back.passes[0].layer.len()), (1, 0), "{}", back.status);
+    release(&mut back);
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// D11: a tab whose scan was cleared can still undo that: an opened project gets a tab of its own.
+#[test]
+fn an_opened_project_does_not_inherit_the_undo_steps_of_the_tab() {
+    let dir = temp_dir("open-over-history");
+    let other = saved_folder(&dir, "Other", "another part", None);
+    let mut app = app();
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    app.clear_session();
+    app.open_project(other.clone());
+    finish_job(&mut app);
+    assert_eq!(app.project.name, "Other", "{}", app.status);
+    app.undo();
+    assert!(!app.history.can_undo() && app.passes.len() == 1 && app.status.starts_with("Opened"), "Undo brought the earlier scan into the opened project: {}", app.status);
+    app.switch_tab(0);
+    app.undo();
+    assert_eq!(app.passes.len(), 1, "the cleared scan is back in its own tab: {}", app.status);
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -4185,7 +4185,8 @@ impl ScanCraftApp {
             Tool::PointPairs(id) => self.pairs_blocked(id),
             Tool::Datums => self.datums_blocked(),
             Tool::Scale(id) => self.scale_blocked(Some(id)),
-            Tool::SaveProject => (!self.has_geometry()).then_some("Nothing to save yet"),
+            // (A pass without points, kept for its raw recording, is something to save.)
+            Tool::SaveProject => (!self.has_geometry() && self.passes.is_empty()).then_some("Nothing to save yet"),
             Tool::Export(f) => {
                 if f.needs_mesh() {
                     self.mesh.is_none().then_some("Reconstruct a surface first")
