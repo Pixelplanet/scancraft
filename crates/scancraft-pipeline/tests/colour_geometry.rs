@@ -17,10 +17,10 @@ use glam::Quat;
 use scancraft_core::Transform;
 use scancraft_color::{AcceptKind, ColorTrackCounters};
 use scancraft_driver::mock::{MockDevice, MockMotion, TurnProfile, WeakTexture};
-use scancraft_driver::{ScanConfig, TrackingMode, TurntableMode};
+use scancraft_driver::{LightSource, ScanConfig, TrackingMode, TurntableMode};
 use scancraft_pipeline::color::ColourEstimatorStats;
-use scancraft_pipeline::{pipeline_with, ColourGeometryOptions, PipelineOptions, TurntableState};
-use scancraft_slam::{Tracker, TrackerConfig, TrackingState};
+use scancraft_pipeline::{pipeline_with, ColourGeometryOptions, DepthSource, FrameGeometry, PipelineOptions, TurntableState};
+use scancraft_slam::{JointColourConfig, JointVerdict, Tracker, TrackerConfig, TrackingState};
 use std::sync::Mutex;
 
 /// The prof table is process-wide: scene runs serialize on this lock so per-frame `take_report`
@@ -78,6 +78,19 @@ struct SceneSpec {
     /// The depth window's near and far limits (mm).
     near: f32,
     far: f32,
+    tweak: Tweak,
+    joint: JointColourConfig,
+}
+
+/// What a scene adds to the simulator's frames.
+#[derive(Clone, Copy, Default)]
+struct Tweak {
+    /// Depth beyond this reads 0: the scanner's own depth window, which cuts the depth image.
+    cut_mm: Option<f32>,
+    /// The pass starts this many frames later: at another turn angle, with other depth noise.
+    first: u64,
+    /// Every so many frames one comes without colour (0: none).
+    colour_gap: u64,
 }
 
 struct SceneRun {
@@ -85,6 +98,43 @@ struct SceneRun {
     metrics: Metrics,
     counters: Option<ColorTrackCounters>,
     stats: Option<ColourEstimatorStats>,
+    /// Hash of the fused cloud's coordinates.
+    cloud_bits: u64,
+    points: [[f32; 3]; 8],
+}
+
+fn hash_bits(words: impl Iterator<Item = u32>) -> u64 {
+    words.fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+}
+
+/// Stand-in for the laser lines the simulator does not draw (as in `turntable_table_markers.rs`): the
+/// depth image's points on two thin diagonal lines, pose-led like the real laser modes.
+struct CrossStandIn {
+    near: f32,
+    far: f32,
+}
+
+impl DepthSource for CrossStandIn {
+    fn name(&self) -> &'static str {
+        "laser lines (cross stand-in)"
+    }
+
+    fn process(&mut self, frame: &scancraft_core::SensorFrame) -> Option<FrameGeometry> {
+        let mut lines = frame.depth.clone()?;
+        let (w, h) = (lines.width as i64, lines.height as i64);
+        for (i, d) in lines.data.iter_mut().enumerate() {
+            let (x, y) = (i as i64 % w, i as i64 / w);
+            let on_line = (x - y * w / h).abs() < 2 || (x - (w - y * w / h)).abs() < 2;
+            if !on_line || (x + y) % 3 != 0 {
+                *d = 0;
+            }
+        }
+        Some(FrameGeometry { cloud: lines.to_point_cloud(self.near, self.far), depth: None, depth_cropped: false })
+    }
+
+    fn pose_led(&self) -> bool {
+        true
+    }
 }
 
 fn off() -> PipelineOptions {
@@ -157,6 +207,8 @@ fn forced(name: &'static str, config: ScanConfig, motion: MockMotion, frames: u6
         expect: Expect::EveryFrame(Some(TurntableState::NoSupport)),
         near,
         far: 450.0,
+        tweak: Tweak::default(),
+        joint: JointColourConfig::default(),
     }
 }
 
@@ -221,6 +273,8 @@ fn sxc(frames: u64) -> SceneSpec {
         expect: Expect::Reaches(TurntableState::Cropped),
         near: 150.0,
         far: 450.0,
+        tweak: Tweak::default(),
+        joint: JointColourConfig::default(),
     }
 }
 
@@ -311,6 +365,8 @@ fn shh(frames: u64) -> SceneSpec {
         expect: Expect::EveryFrame(None),
         near: VASE_NEAR_MM,
         far: VASE_FAR_MM,
+        tweak: Tweak::default(),
+        joint: JointColourConfig::default(),
     }
 }
 
@@ -336,6 +392,9 @@ fn run_scene(spec: &SceneSpec, options: &PipelineOptions) -> SceneRun {
 fn run_scene_from(spec: &SceneSpec, options: &PipelineOptions, at_truth: bool) -> SceneRun {
     let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut pipeline = pipeline_with(&spec.config, spec.near, spec.far, options).expect("pipeline builds");
+    if spec.config.light == LightSource::CrossLines {
+        pipeline.depth = Box::new(CrossStandIn { near: spec.near, far: spec.far });
+    }
     if spec.force_no_support {
         pipeline.force_turntable_no_support(None);
     }
@@ -343,14 +402,22 @@ fn run_scene_from(spec: &SceneSpec, options: &PipelineOptions, at_truth: bool) -
     let mut tracker = Tracker::with_config(TrackerConfig {
         fusion_voxel_mm: 0.8,
         imu_to_sensor: Some(Quat::IDENTITY),
+        joint_colour: spec.joint.clone(),
         ..TrackerConfig::default()
     });
     scancraft_core::prof::set_enabled(true);
     let mut recs = Vec::with_capacity(spec.frames as usize);
     let mut states: Vec<Option<TurntableState>> = Vec::new();
     let mut frames = SceneFrames::new(spec);
-    for i in 1..=spec.frames {
-        let frame = frames.frame(i);
+    for i in spec.tweak.first + 1..=spec.tweak.first + spec.frames {
+        let mut frame = frames.frame(i);
+        if let (Some(cut), Some(d)) = (spec.tweak.cut_mm, frame.depth.as_mut()) {
+            let limit = cut / d.scale_mm;
+            d.data.iter_mut().filter(|v| **v as f32 > limit).for_each(|v| *v = 0);
+        }
+        if spec.tweak.colour_gap > 0 && (i - spec.tweak.first) % spec.tweak.colour_gap == 0 {
+            frame.color = None;
+        }
         let truth = MockDevice::scan_truth(&spec.config, &spec.motion, i);
         scancraft_core::prof::take_report(); // clear anything the frame render left
         if let Some((est, before)) = recs.iter().rev().find(|r: &&FrameRec| r.tracked()).map(|r| (r.est, r.truth)).filter(|_| at_truth) {
@@ -410,10 +477,40 @@ fn run_scene_from(spec: &SceneSpec, options: &PipelineOptions, at_truth: bool) -
     let stats = pipeline.colour_estimator_stats();
     let metrics = compute(&recs);
     dump_frames(spec, options, &recs);
-    SceneRun { recs, metrics, counters, stats }
+    let cloud_bits = hash_bits(tracker.fused_points().iter().flat_map(|p| p.position.map(f32::to_bits)));
+    SceneRun { recs, metrics, counters, stats, cloud_bits, points: vase_points(spec) }
 }
 
-/// The rendered frames of a scene. With `CG_CACHE=<dir>` the pixels are kept on disk (about 2 MB
+/// Appends the `k`-byte pixels of `data` as runs (count, pixel): halves the frames on disk.
+fn pack_runs(data: &[u8], k: usize, out: &mut Vec<u8>) {
+    let mut pixels = data.chunks_exact(k).peekable();
+    while let Some(p) = pixels.next() {
+        let mut n = 1u8;
+        while n < u8::MAX && pixels.next_if_eq(&p).is_some() {
+            n += 1;
+        }
+        out.push(n);
+        out.extend_from_slice(p);
+    }
+}
+
+/// A cached frame's pixels: `raw` bytes as they are, then runs of `gray` and `rgb` bytes.
+fn unpack(packed: &[u8], raw: usize, gray: usize, rgb: usize) -> Option<Vec<u8>> {
+    let mut out = packed.get(..raw)?.to_vec();
+    let mut rest = &packed[raw..];
+    for (k, end) in [(1, raw + gray), (3, raw + gray + rgb)] {
+        while out.len() < end {
+            let run = rest.get(..k + 1)?;
+            for _ in 0..run[0] {
+                out.extend_from_slice(&run[1..]);
+            }
+            rest = &rest[k + 1..];
+        }
+    }
+    (rest.is_empty() && out.len() == raw + gray + rgb).then_some(out)
+}
+
+/// The rendered frames of a scene. With `CG_CACHE=<dir>` the pixels are kept on disk (about 1 MB
 /// a frame, outside the repository), because rendering takes several times as long as tracking
 /// and every option set sees the same frames. Only for scenes whose scanner stands still, where
 /// nothing but the pixels and the clock differs between frames.
@@ -437,12 +534,12 @@ impl<'a> SceneFrames<'a> {
     fn frame(&mut self, i: u64) -> scancraft_core::SensorFrame {
         let render = |i| MockDevice::scan_frame(&self.spec.config, &self.spec.motion, i);
         let Some(dir) = &self.dir else { return render(i) };
-        let path = dir.join(format!("{i}.raw"));
+        let path = dir.join(format!("{i}.rle"));
         let template = self.template.get_or_insert_with(|| render(1));
         let mut f = template.clone();
         let (Some(depth), Some(ir), Some(color)) = (f.depth.as_mut(), f.ir.as_mut(), f.color.as_mut()) else { return render(i) };
         let (nd, ni, nc) = (depth.data.len() * 2, ir.left.data.len(), color.image.data.len());
-        if let Some(raw) = std::fs::read(&path).ok().filter(|r| r.len() == nd + ni + nc) {
+        if let Some(raw) = std::fs::read(&path).ok().and_then(|r| unpack(&r, nd, ni, nc)) {
             for (d, b) in depth.data.iter_mut().zip(raw.chunks_exact(2)) {
                 *d = u16::from_le_bytes([b[0], b[1]]);
             }
@@ -460,8 +557,8 @@ impl<'a> SceneFrames<'a> {
         let f = render(i);
         if let (Some(depth), Some(ir), Some(color)) = (&f.depth, &f.ir, &f.color) {
             let mut raw: Vec<u8> = depth.data.iter().flat_map(|d| d.to_le_bytes()).collect();
-            raw.extend_from_slice(&ir.left.data);
-            raw.extend_from_slice(&color.image.data);
+            pack_runs(&ir.left.data, 1, &mut raw);
+            pack_runs(&color.image.data, 3, &mut raw);
             // Written under another name first: scenes run side by side share the folder.
             let part = dir.join(format!("{i}.{}.part", std::process::id()));
             if std::fs::write(&part, raw).is_ok() {
@@ -485,7 +582,7 @@ fn dump_frames(spec: &SceneSpec, options: &PipelineOptions, recs: &[FrameRec]) {
     let mut out = String::from("frame,lost,keyframe,start,matches,inliers,err_mm,step_mm,rot_err_deg,step_err_deg,prop_err_deg,conflict,verdict,accept,register_ms\n");
     let Some(first) = recs.iter().find(|r| r.tracked()) else { return };
     let to_est = compose(&first.est, &first.truth.inverse());
-    let points: Vec<glam::Vec3> = VASE_POINTS.iter().map(|p| glam::Vec3::from(*p)).collect();
+    let points: Vec<glam::Vec3> = vase_points(spec).iter().map(|p| glam::Vec3::from(*p)).collect();
     // World error map of a pose: identity for a perfect one.
     let err = |pose: &Transform, truth: &Transform| compose(&compose(&to_est.inverse(), pose), &truth.inverse());
     let mean = |a: &Transform, b: &Transform| points.iter().map(|p| a.transform_point3(*p).distance(b.transform_point3(*p))).sum::<f32>() / points.len() as f32;
@@ -1109,6 +1206,8 @@ fn cg_feature_twins_are_bit_identical() {
             expect: Expect::Reaches(TurntableState::Cropped),
             near: 150.0,
             far: 450.0,
+            tweak: Tweak::default(),
+        joint: JointColourConfig::default(),
         },
     ];
     for spec in &specs {
@@ -1169,6 +1268,8 @@ fn cg_texture_tuning() {
                 },
                 near: VASE_NEAR_MM,
                 far: VASE_FAR_MM,
+                tweak: Tweak::default(),
+        joint: JointColourConfig::default(),
             };
             let run = run_scene(&spec, &off());
             let max_inl = run.recs.iter().map(|r| r.inliers).max().unwrap_or(0);
@@ -1191,22 +1292,19 @@ fn cg_texture_tuning() {
 // SC2W (stage S4, brief item 4): weak-texture stretches.
 // ---------------------------------------------------------------------------
 
-/// Object points of the SC2/SC2W vase in the truth (turntable) frame, for the object-error
-/// metric: four azimuths at two heights on the vase's surface (vase centre (40, 0), radius ~35,
-/// z 30 and 80; mock.rs `vase_radius` gives 32 +- 9 around z 55 over a height of [0, 115]).
-const VASE_POINTS: [[f32; 3]; 8] = [
-    [75.0, 0.0, 30.0],
-    [40.0, 35.0, 30.0],
-    [5.0, 0.0, 30.0],
-    [40.0, -35.0, 30.0],
-    [75.0, 0.0, 80.0],
-    [40.0, 35.0, 80.0],
-    [5.0, 0.0, 80.0],
-    [40.0, -35.0, 80.0],
-];
+/// Points on the scene's vase in the truth (turntable) frame, for the object-error metric: four
+/// azimuths at two heights on its surface (radius ~35 at z 30 and 80; mock.rs `vase_radius` gives
+/// 32 +- 9 around z 55 over a height of [0, 115]).
+fn vase_points(spec: &SceneSpec) -> [[f32; 3]; 8] {
+    let [x, y] = spec.motion.vase_offset_mm;
+    std::array::from_fn(|i| {
+        let (dx, dy) = [(35.0, 0.0), (0.0, 35.0), (-35.0, 0.0), (0.0, -35.0)][i % 4];
+        [x + dx, y + dy, if i < 4 { 30.0 } else { 80.0 }]
+    })
+}
 
 fn print_object_errors(label: &str, run: &SceneRun) {
-    let oe = object_errors(&run.recs, &VASE_POINTS);
+    let oe = object_errors(&run.recs, &run.points);
     let runs = match_runs(&run.recs, 8, 24);
     println!(
         "{label}: object err median {:.2} p90 {:.2} max {:.2} mm | max step {:.2} mm at frame {} | match runs(8-24) {:?}",
@@ -1249,7 +1347,7 @@ fn cg_sc2w_s1_vs_s2() {
 fn cg_live_s1_shows_the_defect() {
     let run = run_scene(&live_even(60), &anchor_edge());
     print_object_errors("SLE s1", &run);
-    let oe = object_errors(&run.recs, &VASE_POINTS);
+    let oe = object_errors(&run.recs, &run.points);
     assert!(oe.max_step_mm > 3.0, "stage 1 must jump on SLE, max step {:.2} mm", oe.max_step_mm);
     assert!(oe.max_mm > 20.0, "stage 1 must drift on SLE, max {:.2} mm", oe.max_mm);
 }
@@ -1277,7 +1375,7 @@ fn cg_s4_scene_table() {
 fn check_joint(spec: &SceneSpec, options: &PipelineOptions, max_lost: usize, p90_mm: f32, max_mm: f32) -> SceneRun {
     let run = run_scene(spec, options);
     print_object_errors(&format!("{} s2", spec.name), &run);
-    let oe = object_errors(&run.recs, &VASE_POINTS);
+    let oe = object_errors(&run.recs, &run.points);
     assert!(run.metrics.lost <= max_lost, "{}: {} frames lost, at most {max_lost} may be", spec.name, run.metrics.lost);
     assert!(oe.p90_mm <= p90_mm, "{}: object error p90 {:.2} mm above {p90_mm}", spec.name, oe.p90_mm);
     assert!(oe.max_mm <= max_mm, "{}: object error {:.2} mm above {max_mm}", spec.name, oe.max_mm);
@@ -1326,7 +1424,7 @@ fn cg_sc2_s2_joint() {
 #[ignore]
 fn cg_sc2w_s2_joint() {
     let run = check_joint(&sc2w(480), &joint(), 0, 1.0, 1.5);
-    let oe = object_errors(&run.recs, &VASE_POINTS);
+    let oe = object_errors(&run.recs, &run.points);
     assert!(oe.max_step_mm <= 1.5, "step of {:.2} mm at frame {}", oe.max_step_mm, oe.max_step_frame);
     assert_eq!(run.metrics.fused_wrong, 0);
 }
@@ -1375,7 +1473,7 @@ fn cg_the_truth_as_start_changes_nothing() {
         print_object_errors(&format!("{} s2", spec.name), &ours);
         print_object_errors(&format!("{} s2 from the truth", spec.name), &from_truth);
         assert!(from_truth.metrics.fit_start.contains_key("joint-test"), "the start was not used");
-        let (a, b) = (object_errors(&ours.recs, &VASE_POINTS), object_errors(&from_truth.recs, &VASE_POINTS));
+        let (a, b) = (object_errors(&ours.recs, &ours.points), object_errors(&from_truth.recs, &from_truth.points));
         assert!((a.median_mm - b.median_mm).abs() <= 0.1 && (a.max_mm - b.max_mm).abs() <= 0.3, "{}: {:.2} / {:.2} mm against {:.2} / {:.2} from the truth", spec.name, a.median_mm, a.max_mm, b.median_mm, b.max_mm);
     }
 }
@@ -1423,7 +1521,7 @@ fn cg_live_s2_joint() {
 fn cg_live_held_out_s2_joint() {
     for name in ["H_8_300_0.5_8_40_0.3_0", "H_9_250_0.35_8_60_0.3_1", "H_6_230_0.2_10_0_0.3_1", "H_-9_220_0.3_10_55_0.2_0"] {
         let run = check_joint(&live_from(name, 60), &joint(), 1, 8.0, 9.0);
-        let step = object_errors(&run.recs, &VASE_POINTS).max_step_mm;
+        let step = object_errors(&run.recs, &run.points).max_step_mm;
         assert!(step <= 3.0, "{name}: a pose jumped {step:.2} mm");
     }
 }
@@ -1436,7 +1534,7 @@ fn cg_live_held_out_s2_joint() {
 fn cg_live_lost_pass_is_not_picked_up_wrong() {
     for (name, frames) in [("H_-10_250_0.45_10_30_0.4_1", 60), ("H_10_300_0.35_12_50_0.4_0", 30)] {
         let run = run_scene(&live_from(name, frames), &joint());
-        let oe = object_errors(&run.recs, &VASE_POINTS);
+        let oe = object_errors(&run.recs, &run.points);
         assert!(oe.max_mm <= 4.0, "{name}: a frame was placed {:.2} mm off", oe.max_mm);
     }
 }
@@ -1450,22 +1548,21 @@ fn cg_live_without_texture_fuses_nothing_wrong() {
         let run = run_scene(&spec, &joint());
         print_object_errors(&format!("{} s2", spec.name), &run);
         let fused: Vec<FrameRec> = run.recs.iter().filter(|r| r.keyframe).cloned().collect();
-        let oe = object_errors(&fused, &VASE_POINTS);
+        let oe = object_errors(&fused, &run.points);
         assert!(oe.max_mm <= 4.0 || fused.len() == 1, "{}: a frame was fused {:.2} mm off", spec.name, oe.max_mm);
         assert_eq!(run.metrics.fused_wrong, 0, "{}", spec.name);
     }
 }
 
-/// One scene at one option set, chosen by environment, so scenes can run side by side as separate
-/// processes: `CG_SCENE=SC2 CG_SPEC=anchor,edge,joint [CG_FRAMES=n] [CG_DUMP=dir]`.
-#[test]
-#[ignore]
-fn cg_probe() {
-    let Ok(name) = std::env::var("CG_SCENE") else { return };
-    let options = only(&std::env::var("CG_SPEC").unwrap_or_default());
-    let frames: Option<u64> = std::env::var("CG_FRAMES").ok().and_then(|v| v.parse().ok());
+/// The scene of a name: one of the scenes above or `H_...` ([`live_from`]), changed by any of
+/// `+key=value`: `deg` (turn a frame), `dist` (camera, mm), `off` (vase off the axis, mm), `noise` (depth, mm),
+/// `clutter` (0/1), `repeat` (print repeats every so many cells), `cell` (mm), `contrast`, `cut` (depth reads 0 beyond, mm),
+/// `first` (frames left out before the pass), `gap` (every so many frames without colour).
+fn scene_named(name: &str, frames: Option<u64>) -> SceneSpec {
     let n = |default: u64| frames.unwrap_or(default);
-    let spec = match name.as_str() {
+    let mut parts = name.split('+');
+    let base: &'static str = Box::leak(parts.next().unwrap_or_default().to_owned().into_boxed_str());
+    let mut spec = match base {
         "SC2" => sc2(n(480)),
         "SC3" => sc3(n(520)),
         "SHT" => sht(n(480)),
@@ -1478,6 +1575,11 @@ fn cg_probe() {
         "SXC" => sxc(n(480)),
         // Marker tracking, handheld: the other mode with hints and fixed poses.
         "M-SHH" => SceneSpec { config: ScanConfig { tracking: TrackingMode::Marker, ..shh(1).config }, motion: MockMotion::default(), near: 150.0, far: 450.0, ..shh(n(120)) }.with_name("M-SHH"),
+        // Laser lines, whose depth follows the marker poses.
+        "L-SHH" => {
+            let config = ScanConfig { tracking: TrackingMode::Marker, light: LightSource::CrossLines, ..shh(1).config };
+            SceneSpec { config, motion: MockMotion::default(), near: 150.0, far: 450.0, ..shh(n(120)) }.with_name("L-SHH")
+        }
         "SLE" => live_even(n(60)),
         "SLU" => live_uneven(n(60)),
         "SLS" => live_stops(n(60)),
@@ -1485,16 +1587,130 @@ fn cg_probe() {
         "SLF" => live_fast(n(60)),
         "SLB" => live("SLB", 6.0, 240.0, 0.15, 9.0, TurnProfile::Constant, n(60)),
         "SLC" => live("SLC", 10.0, 220.0, 0.2, 12.0, TurnProfile::Constant, n(60)),
-        h if h.starts_with("H_") => live_from(Box::leak(name.clone().into_boxed_str()), n(60)),
+        "BOX" => boxes(n(30)),
+        h if h.starts_with("H_") => live_from(base, n(60)),
         other => panic!("unknown scene {other}"),
     };
-    let run = run_scene_from(&spec, &options, std::env::var_os("CG_TRUTH").is_some());
-    print_object_errors(&format!("{name} [{}]", std::env::var("CG_SPEC").unwrap_or_default()), &run);
-    println!("  disagreed {} | accept {}", run.metrics.colour_disagreed, run.metrics.accept_kind_str());
-    // Two builds that give the same line gave the same poses, bit for bit.
-    let bits = run.recs.iter().flat_map(|r| {
-        let (t, q) = (r.est.translation, r.est.rotation);
-        [t.x, t.y, t.z, q.x, q.y, q.z, q.w].map(f32::to_bits).into_iter().chain([r.lost as u32, r.skipped as u32, r.keyframe as u32])
-    });
-    println!("  pose bits {:016x}", bits.fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)));
+    for part in parts {
+        let (key, value) = part.split_once('=').expect("key=value");
+        let v: f32 = value.parse().expect("a number");
+        let m = &mut spec.motion;
+        match key {
+            "deg" => m.turntable_step_rad = v.to_radians(),
+            "dist" => {
+                m.camera_distance_mm = Some(v);
+                (spec.near, spec.far) = (v * 0.5, 500.0 * v / 330.0);
+            }
+            "off" => m.vase_offset_mm = [v, 0.0],
+            "noise" => m.depth_noise_mm = v,
+            "clutter" => m.static_clutter = v != 0.0,
+            "repeat" => m.texture_repeat_cells = v as u32,
+            "cell" => m.texture_cell_mm = v,
+            "contrast" => m.texture_contrast = v,
+            "cut" => spec.tweak.cut_mm = Some(v),
+            "first" => spec.tweak.first = v as u64,
+            "gap" => spec.tweak.colour_gap = v as u64,
+            other => panic!("unknown change {other}"),
+        }
+    }
+    if name.contains('+') {
+        spec.name = Box::leak(name.to_owned().into_boxed_str());
+    }
+    spec
+}
+
+/// The simulator's usual three objects, close up, turning fast.
+fn boxes(frames: u64) -> SceneSpec {
+    let motion = MockMotion {
+        turntable_step_rad: 6f32.to_radians(),
+        camera_distance_mm: Some(250.0),
+        period_ms: 330,
+        depth_noise_mm: 0.3,
+        ..MockMotion::default()
+    };
+    forced("BOX", color_config(TurntableMode::TurntableContinuous), motion, frames, 125.0)
+}
+
+/// What the owner's rules ask of a pass. A pose is wrong when it is more than 5 mm off at the object
+/// or 3 degrees off, measured from the first tracked frame.
+#[derive(Debug, Clone, Copy, Default)]
+struct Verdicts {
+    lost: usize,
+    followed: usize,
+    fused: usize,
+    fused_wrong: usize,
+    tracked_wrong: usize,
+    /// Lost frames in a row at the end of the pass.
+    lost_at_end: usize,
+    worst_fused_mm: f32,
+    worst_fused_deg: f32,
+}
+
+fn verdicts(run: &SceneRun) -> Verdicts {
+    let mut v = Verdicts { lost_at_end: run.recs.iter().rev().take_while(|r| r.lost).count(), ..Verdicts::default() };
+    let Some(first) = run.recs.iter().find(|r| r.tracked()).copied() else { return v };
+    for r in &run.recs {
+        v.lost += r.lost as usize;
+        v.followed += (r.verdict == Some(JointVerdict::Followed) && r.tracked()) as usize;
+        if !r.tracked() {
+            continue;
+        }
+        let mm = object_errors(&[first, *r], &run.points).max_mm;
+        let off = compose(&colour_metrics::rel_pose(&first.est, &r.est).inverse(), &colour_metrics::rel_pose(&first.truth, &r.truth));
+        let deg = off.rotation.angle_between(Quat::IDENTITY).to_degrees();
+        let wrong = mm > 5.0 || deg > 3.0;
+        v.tracked_wrong += wrong as usize;
+        if r.keyframe {
+            v.fused += 1;
+            v.fused_wrong += wrong as usize;
+            v.worst_fused_mm = v.worst_fused_mm.max(mm);
+            v.worst_fused_deg = v.worst_fused_deg.max(deg);
+        }
+    }
+    v
+}
+
+/// Settings of the joint fit from `key=value,...`.
+fn joint_settings(text: &str) -> JointColourConfig {
+    let mut c = JointColourConfig::default();
+    for (key, value) in text.split(',').filter_map(|p| p.split_once('=')) {
+        let v: f64 = value.parse().expect("a number");
+        match key {
+            "fit_weight" => c.fit_weight = v,
+            "trusted_surface" => c.trusted_surface = v,
+            other => panic!("unknown setting {other}"),
+        }
+    }
+    c
+}
+
+/// One scene at one option set, chosen by environment, so scenes can run side by side as separate
+/// processes: `CG_SCENE=SC2 CG_SPEC=anchor,edge,joint [CG_FRAMES=n] [CG_DUMP=dir] [CG_JOINT=fit_weight=3]`.
+/// Several scenes: names separated by spaces. The names: [`scene_named`].
+#[test]
+#[ignore]
+fn cg_probe() {
+    let Ok(names) = std::env::var("CG_SCENE") else { return };
+    let options = only(&std::env::var("CG_SPEC").unwrap_or_default());
+    let frames: Option<u64> = std::env::var("CG_FRAMES").ok().and_then(|v| v.parse().ok());
+    let joint = joint_settings(&std::env::var("CG_JOINT").unwrap_or_default());
+    for name in names.split_whitespace() {
+        let mut spec = scene_named(name, frames);
+        spec.joint = joint.clone();
+        let run = run_scene_from(&spec, &options, std::env::var_os("CG_TRUTH").is_some());
+        print_object_errors(&format!("{name} [{}]", std::env::var("CG_SPEC").unwrap_or_default()), &run);
+        println!("  disagreed {} | accept {}", run.metrics.colour_disagreed, run.metrics.accept_kind_str());
+        // Two builds that give the same line gave the same poses, bit for bit.
+        let bits = run.recs.iter().flat_map(|r| {
+            let (t, q) = (r.est.translation, r.est.rotation);
+            [t.x, t.y, t.z, q.x, q.y, q.z, q.w].map(f32::to_bits).into_iter().chain([r.lost as u32, r.skipped as u32, r.keyframe as u32])
+        });
+        println!("  pose bits {:016x} cloud bits {:016x} keyframes {}", hash_bits(bits), run.cloud_bits, run.recs.iter().filter(|r| r.keyframe).count());
+        let (v, oe) = (verdicts(&run), object_errors(&run.recs, &run.points));
+        println!(
+            "RESULT {name} {} {} {} {} {} {} {} {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} {:.3} {:.1}",
+            run.recs.len(), v.lost, v.lost_at_end, v.followed, v.fused, v.fused_wrong, v.tracked_wrong, v.worst_fused_mm, v.worst_fused_deg,
+            oe.median_mm, oe.p90_mm, oe.max_mm, oe.max_step_mm, run.metrics.turn_ratio, run.metrics.median_register_ms
+        );
+    }
 }

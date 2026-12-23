@@ -288,6 +288,8 @@ struct SceneState {
     depth_noise_mm: f32,
     /// The veiling-glare washout profile ([`MockMotion::weak_texture`]).
     weak_texture: Option<WeakTexture>,
+    /// The smooth vase's texture repeats every so many cells ([`MockMotion::texture_repeat_cells`]).
+    texture_repeat_cells: u32,
 }
 
 impl Default for SceneState {
@@ -306,6 +308,7 @@ impl Default for SceneState {
             view_yaw: 0.0,
             depth_noise_mm: 0.0,
             weak_texture: None,
+            texture_repeat_cells: 0,
         }
     }
 }
@@ -930,11 +933,14 @@ fn shade_rgb(hit: Option<RayHit>, y: u32, height: u32, scene: &SceneState) -> [u
                 let u = angle * 38.0;
                 let cell_u = (u / cell).floor() as i64;
                 let cell_z = (h.pos.z / cell).floor() as i64;
-                let mut hash = (cell_u as u64).wrapping_mul(0x9E37_79B9) ^ (cell_z as u64).wrapping_mul(0x85EB_CA6B);
+                // A repeating print has the same dots every few cells, in both directions.
+                let repeat = scene.texture_repeat_cells as i64;
+                let (id_u, id_z) = if repeat > 0 { (cell_u.rem_euclid(repeat), cell_z.rem_euclid(repeat)) } else { (cell_u, cell_z) };
+                let mut hash = (id_u as u64).wrapping_mul(0x9E37_79B9) ^ (id_z as u64).wrapping_mul(0x85EB_CA6B);
                 hash ^= hash >> 13;
                 hash = hash.wrapping_mul(0xC2B2_AE35);
                 hash ^= hash >> 16;
-                if hash % 4 != 0 {
+                if hash % 4 != 0 || repeat > 0 {
                     let cu = cell_u as f32 * cell + ((hash % 1000) as f32 / 1000.0) * cell;
                     let cz = cell_z as f32 * cell + (((hash / 1000) % 1000) as f32 / 1000.0) * cell;
                     if (u - cu).powi(2) + (h.pos.z - cz).powi(2) < 2.4f32.powi(2) {
@@ -1203,6 +1209,9 @@ pub struct MockMotion {
     /// ([`WeakTexture`]): the smooth vase's dot contrast scaled down while the turntable angle
     /// is inside a profile window. `None` (default): no profile, bit-identical rendering.
     pub weak_texture: Option<WeakTexture>,
+    /// Tests: the smooth vase carries a repeating print: its dots are the same every so many
+    /// texture cells, around and up. 0 (default): no two cells are alike.
+    pub texture_repeat_cells: u32,
 }
 
 /// How the simulated turntable's turn rate varies from frame to frame
@@ -1341,6 +1350,7 @@ impl Default for MockMotion {
             depth_noise_mm: 0.0,
             camera_distance_mm: None,
             weak_texture: None,
+            texture_repeat_cells: 0,
         }
     }
 }
@@ -1610,6 +1620,7 @@ impl MockDevice {
             view_yaw,
             depth_noise_mm: motion.depth_noise_mm,
             weak_texture: motion.weak_texture,
+            texture_repeat_cells: motion.texture_repeat_cells,
         };
         let (mut rig, scene, turntable) = if !config.turntable_mode.is_turntable() {
             match motion.hand_turn {
