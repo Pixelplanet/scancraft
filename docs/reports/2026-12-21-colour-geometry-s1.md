@@ -617,3 +617,40 @@ All runs `--release` on Linux, final binary (HEAD of this branch), single-thread
   vs 3) and now asserts bit-identity; the SXC/SCS bit-identity asserts fail while S1 is active
   on cropped passes. The two known-failing tests (F1, F6) fail on the current code by design
   and go green when their criteria are met.
+
+## 13. Validation on live recordings (2026-12-22)
+
+Ten turntable passes recorded live on 2026-12-20 (POP 4, Hybrid HD, USB, scanner fixed, no support
+plane found; the recordings are private), replayed with this branch.
+
+**Truth.** The colour pictures of the Color passes show the white marker dots on the platter. Their
+tracks give the platter axis and its angle for every colour frame (reprojection 0.2-0.7 px, frame
+jitter 0.004-0.016 deg; true speeds 4.2-4.3 and 12.0 deg/s, motor wobble 0.1-0.3 deg RMS). Error = how
+far points at 60 mm radius on the turning object wander in the tracked world. About 1-2 mm of the
+numbers can come from the measured axis and scale: compare variants, not absolute values.
+
+| Color pass | variant | lost | median mm | p90 mm | max mm | turn measured / true |
+|---|---|---|---|---|---|---|
+| round object, slow | before | 0 | 26.2 | 62.8 | 68.7 | 0.665 |
+| | stage 1 | 0 | 4.7 | 5.9 | 8.3 | 0.988 |
+| round object, fast | before | 0 | 14.8 | 24.1 | 30.7 | 0.935 |
+| | stage 1 | 0 | 3.9 | 7.6 | 10.5 | 1.004 |
+| box, slow | before | 174 | 7.4 | 87.0 | 88.6 | 0.632 |
+| | stage 1 | 0 | 2.4 | 11.9 | 17.7 | 0.996 |
+| controller, fast | before | 0 | 3.4 | 6.1 | 9.0 | 0.987 |
+| | stage 1 | 0 | 2.8 | 3.8 | 6.0 | 0.994 |
+| controller, slow | before | 0 | 2.1 | 3.7 | 4.1 | 0.986 |
+| | stage 1 | 0 | 2.1 | 3.3 | 3.6 | 0.988 |
+
+- **Off changes nothing:** poses, states and clouds are identical to `agent/tracking-appfix` (64f6b11)
+  on all ten passes (five Color, five Feature).
+- **`anchor` and `anchor,edge` give identical poses** on the four passes compared. The depth-edge rule
+  works but has nothing to reject: of 50,000 features with depth per pass, 0-1 have a 3x3 depth range
+  above 8 mm (about 1,000 above 2 mm).
+- **What is left are single jumps**, not drift: frames with 20-24 colour inliers whose pose is still the
+  first ICP start (one accepted 18.8 mm step on the box). Two quick rules were tried and dropped: no
+  start from a pose under 25 inliers, and preferring the fit from the constant-velocity start. Both cure
+  the box and make the fast round object worse (median 3.9 -> 11.5 and 5.9 mm). Stage 2 (one fit for
+  colour and surface) is the answer to test.
+- Feature under-reads the turn of the round object (ratio 0.93 slow, 0.97 fast), so it is no reference
+  for Color there.

@@ -3140,7 +3140,10 @@ impl ScanCraftApp {
                     } else if kept_empty {
                         self.say(Tone::Warning, "Capture stopped · no points; the pass is kept for its raw recording (unplaced, not merged)");
                     } else {
-                        self.say(Tone::Normal, format!("Capture stopped · {}", point_count(points)));
+                        // The worker may have keyframes left to merge: `refresh_finished_pass` gives
+                        // the final count.
+                        let finishing = if stopped.is_some_and(|id| self.pending_final.contains_key(&id)) { FINISHING_SURFACE } else { "" };
+                        self.say(Tone::Normal, format!("Capture stopped · {}{finishing}", point_count(points)));
                     }
                     self.preview_after_stop(stopped_light);
                 }
@@ -6175,7 +6178,7 @@ impl ScanCraftApp {
         }
         self.next_generation += 1;
         if let (Some(b), Some(a)) = (before, after) {
-            if a != b && self.status.starts_with("Capture stopped · ") {
+            if (a != b || (taken && self.status.ends_with(FINISHING_SURFACE))) && self.status.starts_with("Capture stopped · ") {
                 self.say(Tone::Normal, format!("Capture stopped · {}", point_count(a)));
             }
         }
@@ -6293,6 +6296,9 @@ pub fn mixed_segments(segments: &[scancraft_io::capture::CaptureSegment]) -> Opt
         .collect();
     (!lines.is_empty()).then_some(lines)
 }
+
+/// Ends the status after Stop while the scan worker still merges keyframes into the surface.
+const FINISHING_SURFACE: &str = " so far · finishing the surface…";
 
 trait LowercaseFirst {
     fn to_lowercase_first(&self) -> String;
@@ -8764,6 +8770,26 @@ mod tests {
             }
         }
         app.previewing = false;
+    }
+
+    #[test]
+    fn the_status_after_stop_says_that_the_surface_is_being_finished_until_it_is() {
+        let dir = temp_dir("finishing-surface");
+        let mut app = recording_app(&dir);
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
+        let id = app.active_pass.unwrap();
+        pump(&mut app, Duration::from_secs(120), "frames", &|a| logged(a, id) >= 10);
+        // A worker that is still merging when the capture has stopped.
+        app.scan_workers.begin(id);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        assert!(app.status.starts_with("Capture stopped · ") && app.status.ends_with(FINISHING_SURFACE), "{}", app.status);
+        app.scan_workers.end(id);
+        pump(&mut app, Duration::from_secs(60), "the finished surface", &|a| a.pending_final.is_empty());
+        assert_eq!(app.status, format!("Capture stopped · {}", point_count(app.passes[0].layer.len())));
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -18151,7 +18177,7 @@ mod tests {
             assert_eq!(pass.meta.start, PassStart::Moved);
             assert_eq!(pass.meta.alignment, AlignState::Unaligned, "its own frame, placed on the Align stage");
         }
-        let tracked = |app: &ScanCraftApp| app.passes.iter().find(|p| p.id == b).unwrap().frames >= 10 || app.passes.iter().find(|p| p.id == b).unwrap().layer.len() > 0;
+        let tracked = |app: &ScanCraftApp| app.passes.iter().find(|p| p.id == b).unwrap().frames >= 10 || app.passes.iter().find(|p| p.id == b).unwrap().layer.len() > 1000;
         pump(&mut app, Duration::from_secs(120), "the new pass to capture", &tracked);
         app.stop_scan();
         pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
@@ -18619,6 +18645,31 @@ mod tests {
             logged(&app, id),
             "the saved tracking log misses a row"
         );
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_during_a_long_merge_waits_for_it_and_does_not_blame_the_recording() {
+        // After a long pass the worker keeps the tracker while the last keyframes are merged,
+        // here longer than the save waits for the capture files.
+        let dir = temp_dir("save-long-merge");
+        let mut app = recording_app(&dir);
+        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 10);
+        app.scan_workers.begin(id);
+        let (tracker, workers) = (app.passes[0].tracker.clone(), Arc::clone(&app.scan_workers));
+        let (held, holds) = std::sync::mpsc::channel();
+        let merging = std::thread::spawn(move || {
+            let tracker = tracker.lock().unwrap();
+            held.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(2500));
+            drop(tracker);
+            std::thread::sleep(Duration::from_millis(20));
+            workers.end(id);
+        });
+        holds.recv().unwrap();
+        assert!(app.capture_files_final(Duration::from_millis(1500)), "the merge was taken for a recording still being written");
+        merging.join().unwrap();
         release(&mut app);
         let _ = std::fs::remove_dir_all(&dir);
     }

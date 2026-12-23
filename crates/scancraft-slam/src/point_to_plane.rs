@@ -295,6 +295,7 @@ fn align_impl(
     iterations: usize,
     colour: Option<&ColourTerms>,
 ) -> JointResult {
+    let _al = scancraft_core::prof::span("x.align");
     let mut rot = guess.rotation.as_dquat();
     let mut trans = guess.translation.as_dvec3();
     let empty = |diag: JointDiag| JointResult {

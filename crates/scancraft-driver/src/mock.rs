@@ -2626,6 +2626,8 @@ mod scene_hash_tests {
 
     /// (depth, IR, colour) FNV-1a of frames 1, 50, 200, measured at HEAD 64f6b11 before any
     /// simulator change; the defaults of every later option must reproduce them.
+    /// Measured on Linux: Windows' `sin` / `cos` round some samples differently, so the values
+    /// hold there only (on Windows 64f6b11 and the later simulator agree with each other too).
     const TURNTABLE_HASHES: [[u64; 3]; 3] = [
         [0x38afe322e7e55539, 0x24384fc24559275c, 0x46a767b4316be5b7],
         [0x8812333e928fa7bf, 0x40b0af6d251c5007, 0xc13c93e0981f1b12],
@@ -2638,6 +2640,7 @@ mod scene_hash_tests {
     ];
 
     #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "the pinned bytes were measured on Linux")]
     fn default_scene_bytes_are_unchanged() {
         let motion = MockMotion::default();
         let turntable = ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, color_texture: true, ..ScanConfig::default() };

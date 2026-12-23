@@ -523,6 +523,7 @@ impl ColorTracker {
     }
 
     fn solve(&mut self, corrs: &[Corr], camera: &ColorCamera, predicted: &Transform, stats: &mut ColorTrackStats) -> Option<Transform> {
+    let _prof = scancraft_core::prof::span("color.solve");
         if corrs.len() < self.config.min_inliers {
             return None;
         }

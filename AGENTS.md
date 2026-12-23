@@ -950,3 +950,22 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   1.8 mm (stage 1: 40-70 mm); of 24 held-out passes 22 keep every frame, and in 36 none is fused after a jump.
   Off and stage 1 bit-identical. Open: the turn is read 0.5-3 % short (no loop
   closure); the owner's recordings and the scanner were not available.
+- 2026-12-22 — **Merged into `dev`:** the tracking review fixes (`agent/tracking-review`), the live
+  preview / capture view fixes, near hold and turntable turn limit (`agent/tracking-appfix`), and colour
+  + geometry tracking stage 1, off by default. Stage 1 was checked on ten live turntable passes against
+  the platter angle measured from the marker dots in the colour pictures
+  (`docs/reports/2026-12-21-colour-geometry-s1.md` §13). Found on the way: Hybrid HD's stereo match runs
+  inside the serial tracking step (73 ms of 88-115 ms per frame in the replay) because host-stereo
+  sources have no frame-pool preparer; `agent/live-speed` works on it.
+- 2026-12-22 (later) — **Merged into `dev`:** three pieces with their review fixes.
+  - **Live speed** (`docs/reports/2026-12-22-live-speed.md`): Hybrid HD and VCSEL stereo run in the frame
+    pool, and merging a keyframe costs about a fifth, so the queue after Stop is gone in a simulation of
+    the recorded passes. On a quiet PC the recorded worker used 237-240 of 240 frames on five Color
+    recordings (before: 169-195). Tracking results are identical. No live scanner test.
+  - **Tracking benchmark** (`tools/eval/track.sh`, guide `tools/eval/TRACKING.md`): 39 simulated passes
+    over all tracking modes against exact truth. Run it before and after a tracking change. It shows that
+    Feature and Color often accept a wrong pose right after missing frames, and that on noise seed 5
+    the turntable filter takes the still table for the turntable (fix in progress).
+  - **Stored marker map**: the turntable's working volume waits for the first pose on the map. When the
+    scanner stood elsewhere than at the map capture it was set up at a guessed place and cut the part
+    (benchmark case `global-true-table-normal`, seed 1: coverage 22 -> 100 %).

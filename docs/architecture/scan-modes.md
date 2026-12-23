@@ -264,9 +264,12 @@ decides (Auto). Source: [turntable-markers](../reports/2026-12-12-turntable-mark
   `worker::COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES` after local validation), and a replay maps the
   recorded version back to the same options, so old passes replay bit-identically;
   `--replay-pass ... --colour-geometry <spec> --colour-diag <csv>` overrides both. Feature,
-  marker, laser and DotsPose (Cross Lines + Color) passes never see it. State: simulator and
-  replay tests only ([colour-geometry-s1](../reports/2026-12-21-colour-geometry-s1.md)); the
-  live validation on the owner's recordings is open.
+  marker, laser and DotsPose (Cross Lines + Color) passes never see it. State: simulator
+  ([colour-geometry-s1](../reports/2026-12-21-colour-geometry-s1.md)) and, on 2026-12-22, replays
+  of ten live turntable passes. Off: identical to the code before it on all ten. On: no Color pass
+  loses a frame, and the median object error against the true platter angle falls or stays on all
+  five (26.2 -> 4.7, 14.8 -> 3.9, 7.4 -> 2.4, 3.4 -> 2.8, 2.1 -> 2.1 mm; report section 13). Not yet
+  scanned live with it switched on.
 - **Colour-geometry switch, stage S2 (joint fit, off by default)**: with the token `joint`, on plain
   Color turntable passes without a capture volume, a frame's pose comes from its colour matches and
   its surface fitted together (`scancraft-slam/src/joint.rs`). The colour pose, the measured motion

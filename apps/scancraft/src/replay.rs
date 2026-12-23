@@ -553,6 +553,11 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
             config.turntable_mode = scancraft_driver::TurntableMode::Auto;
         }
         let mut pipeline = scancraft_pipeline::pipeline_with(&config, min_mm, max_mm, &options)?;
+        // Optional serial-stage benchmark. Preparation still runs on this
+        // thread, outside the live worker's processing interval. Report its
+        // time separately so this cannot be mistaken for throughput.
+        let preparer = (cfg!(test) && std::env::var_os("SCANCRAFT_PROFILE_PREPARED").is_some())
+            .then(|| pipeline.preparer(false)).flatten();
         let held: std::collections::HashSet<_> = s.into_iter().flat_map(|s| s.near_held_ms.iter().copied()).collect();
         if let Some(ms) = s.and_then(|s| s.settings.get("auto_turntable_ms")).and_then(serde_json::Value::as_u64) {
             pipeline.replay_turntable_at(ms);
@@ -715,13 +720,20 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
                 }
                 return true;
             }
+            let prepared = preparer.as_ref().and_then(|p| {
+                let _span = scancraft_core::prof::span("replay.prepare");
+                p.prepare(&frame)
+            });
             let started = std::time::Instant::now();
             let was_volume = pipeline.selects_volume();
             let too_near = held.contains(&frame.timestamp_ms);
             let status = match fuse_depth.as_ref() {
                 _ if too_near => Some(pipeline.track_only(&frame, &mut tracker).unwrap_or_else(|| tracker.skip_frame_as_lost())),
                 Some(cut) => pipeline.process_split(&frame, cut, &mut tracker),
-                None => pipeline.process(&frame, &mut tracker),
+                None => match prepared {
+                    Some(work) => pipeline.process_prepared(&frame, work, &mut tracker),
+                    None => pipeline.process(&frame, &mut tracker),
+                },
             };
             history.observe(frame.frame_index, status.as_ref());
             if config.turntable_mode == scancraft_driver::TurntableMode::Auto && !was_volume && pipeline.selects_volume() {
@@ -1492,7 +1504,11 @@ fn replay_local_recording() {
     // colour_diag.csv. Without them the replay behaves exactly as before.
     let cg = std::env::var("SCANCRAFT_REPLAY_COLOUR_GEOMETRY").ok();
     let diag = std::env::var("SCANCRAFT_REPLAY_COLOUR_DIAG").ok().map(std::path::PathBuf::from);
+    scancraft_core::prof::set_enabled(std::env::var_os("SCANCRAFT_PROFILE").is_some());
     assert_eq!(replay_pass_cli(&dir, id, false, Some(&out), cg.as_deref(), diag.as_deref(), None), 0);
+    for (n, c, ms) in scancraft_core::prof::take_report() {
+        eprintln!("PROF {n} calls {c} total {ms:.0} ms mean {:.2}", ms / c as f64);
+    }
 }
 
 
