@@ -5661,10 +5661,10 @@ mod joint_s4_tests {
         assert!(wrong.is_empty());
     }
 
-    /// The object stood still and turns on. Its first pose is tentative; the next frame decides, but not on
-    /// a handful of matches when the first had few itself.
+    /// The object stood still and turns on. Many matches decide its first pose; with fewer it is tentative and
+    /// the next frame decides, but not on a handful of matches.
     #[test]
-    fn a_turn_that_goes_on_is_taken_up_by_the_second_frame() {
+    fn a_turn_that_goes_on_is_taken_up() {
         let (scene, cam) = (cylinder(), camera());
         // The matches (all, right ones, of the wrong ones only searched for) of the two frames.
         let run = |frames: [(usize, usize, usize); 2]| {
@@ -5686,13 +5686,38 @@ mod joint_s4_tests {
             (said[0], said[1])
         };
         use JointVerdict::{Decided, Tentative};
-        assert_eq!(run([(60, 40, 0), (60, 40, 0)]), (Tentative, Decided));
+        assert_eq!(run([(60, 40, 0), (60, 40, 0)]), (Decided, Decided));
         // 35 of 82 rule out chance only together with the next frame.
         assert_eq!(run([(82, 35, 0), (60, 40, 0)]), (Tentative, Decided));
         assert_ne!(run([(82, 35, 0), (60, 14, 0)]).1, Decided);
         // Matches that were only searched for and do not fit say nothing against the pose.
         assert_eq!(run([(82, 35, 0), (100, 27, 55)]), (Tentative, Decided));
         assert_ne!(run([(82, 35, 0), (100, 27, 0)]).1, Decided);
+    }
+
+    /// The turn is suddenly 4 degrees a frame faster. Many matches decide that at once; some make the pose
+    /// tentative, and the next frame decides when enough of its own go on from there.
+    #[test]
+    fn an_uneven_turn_is_not_lost() {
+        let (scene, cam) = (cylinder(), camera());
+        let run = |frames: &[(usize, usize)]| {
+            let (mut tracker, first) = turning(&cam, 5.0, 0);
+            let mut said = Vec::new();
+            for (k, &(all, right)) in frames.iter().enumerate() {
+                let truth = spin((first - 1) as f32 * 5.0 + (k + 1) as f32 * 9.0);
+                let mut obs = scattered(landmarks(&scene, &truth, &cam, all - right, 0.0), &cam);
+                obs.extend(landmarks(&scene, &truth, &cam, right, 0.0));
+                let status = joint_step(&mut tracker, first + k as u64, &truth, Some(constraints(&cam, obs, Some(truth), right, 1.0)));
+                let verdict = tracker.last_fit().verdict.expect("a verdict");
+                assert!(status.keyframe.is_none() || verdict == JointVerdict::Decided && error(&tracker, &truth).0 < 1.0);
+                said.push(verdict);
+            }
+            said
+        };
+        use JointVerdict::{Decided, Tentative};
+        assert_eq!(run(&[(60, 32)]), [Decided]);
+        assert_eq!(run(&[(60, 20), (50, 23)]), [Tentative, Decided]);
+        assert_ne!(run(&[(60, 20), (60, 10)])[1], Decided);
     }
 
     /// When the object stops, its matches stop moving in the image; 20 to 60 of them are enough, however

@@ -710,6 +710,16 @@ fn a_repeating_print_fuses_nothing_wrong() {
     check_rules(&["H_6_230_0.5_9_40_0.3_0+repeat=1", "H_4_230_0.5_8_40_0.3_0+repeat=3"], 16, 16, false);
 }
 
+/// A plain object turns in front of a printed desk: nearly every match is the desk's and says that nothing
+/// moves. The depth image says otherwise, so the object did not stop: the frames are lost, not shown (or
+/// fused) where the object no longer is.
+#[test]
+fn a_plain_object_does_not_stop_because_the_desk_stands_still() {
+    let run = run_scene(&scene_named("H_10_300_0.35_12_50_0.4_0", Some(12)), &joint());
+    let v = verdicts(&run);
+    assert!(v.tracked_wrong == 0 && v.fused_wrong == 0, "{v:?}");
+}
+
 /// A frame without a colour picture is bridged: the object has then turned two steps from the last
 /// keyframe, too far for the ordinary matching (measure 6).
 #[test]
