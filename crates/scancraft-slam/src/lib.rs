@@ -739,6 +739,8 @@ pub struct Tracker {
     weak_origin: Option<Transform>,
     slide_hold_ms: Option<u64>,
     colour_pose: bool,
+    external_tracking: bool,
+    test_colour_recovery: bool,
     confirmed_relocation: bool,
     recovery_log: Option<String>,
     /// The relative support limit had expired when the frame being registered started: whatever
@@ -812,6 +814,8 @@ impl Tracker {
             weak_origin: None,
             slide_hold_ms: None,
             colour_pose: false,
+            external_tracking: false,
+            test_colour_recovery: false,
             confirmed_relocation: false,
             recovery_log: None,
             limit_was_expired: false,
@@ -1018,6 +1022,17 @@ impl Tracker {
     pub fn report_fusion_frames(&mut self, enabled: bool) {
         self.report_fusion_frames = enabled;
         self.fusion_frame = None;
+    }
+
+    /// Set from the pass, even on frames where the estimator has no hint.
+    pub fn set_external_tracking(&mut self, external: bool) {
+        self.external_tracking = external;
+    }
+
+    /// Offline comparison only. Never enabled by live capture.
+    #[doc(hidden)]
+    pub fn test_colour_recovery(&mut self, enabled: bool) {
+        self.test_colour_recovery = enabled;
     }
 
     /// Completed frame merges and their newly visible point counts, including zero-point merges.
@@ -2478,7 +2493,7 @@ impl Tracker {
             if self.returns.locate_rivals.len()>1 { self.last_fit.loss_reason=Some("ambiguous"); }
         }
         if let Some((r, c)) = confirming.filter(|(fit, conflict)| {
-            self.config.dense_marker.is_some() || !self.ambiguous_return(fit, *conflict, &alternatives, source.len())
+            !geometry || !self.ambiguous_return(fit, *conflict, &alternatives, source.len())
         }) {
             self.locate_candidate = None;
             self.locate_origin = None;
@@ -3444,6 +3459,32 @@ mod tests {
         let next = t.register_with(&observe(&shape, &at_x(30.), 15), Some(&depth), None);
         assert!(next.current_pose.translation.distance(at_x(30.).translation) < 5.);
         assert!(next.current_pose.rotation.angle_between(Quat::IDENTITY).to_degrees() < 1.);
+    }
+
+    #[test]
+    fn second_view_after_five_missing_turntable_frames_follows_the_orbit() {
+        let mut t = Tracker::new();
+        let shape = scene_wide();
+        let depth = depth_without_occluders();
+        let centre = Vec3::new(0., 250., 0.);
+        let orbit = |i: u64| {
+            let rotation = Quat::from_rotation_z((i as f32 * 1.5).to_radians());
+            Transform { rotation, translation: centre - rotation * centre, scale: Vec3::ONE }
+        };
+        for i in (0..9).chain(14..=15) {
+            t.set_frame_context(i, 50 * i, false);
+            let cloud = observe(&shape, &orbit(i), i as u32);
+            let status = if i == 14 {
+                t.register_recovery(&cloud, Some(&depth), None)
+            } else {
+                t.register_with(&cloud, Some(&depth), None)
+            };
+            assert_ne!(status.state, TrackingState::Lost, "frame {i}");
+            if i == 15 {
+                assert!(status.current_pose.translation.distance(orbit(i).translation) < 5.);
+                assert!(status.current_pose.rotation.angle_between(orbit(i).rotation).to_degrees() < 1.);
+            }
+        }
     }
 
     #[test]

@@ -1170,6 +1170,8 @@ impl PassPipeline {
         }
         let carries_backfill = !backfill.is_empty();
         let colour_pose = !pose_led && self.pose.as_ref().is_some_and(|p| p.is_colour() && !p.pose_required());
+        // The absence of a pose hint does not turn a marker or laser pass into Feature.
+        tracker.set_external_tracking(pose_led || (self.pose.is_some() && !colour_pose));
         tracker.set_frame_context(frame.frame_index, frame.timestamp_ms, colour_pose);
         let status = if deferred_fixed {
             self.register_deferred(frame, geometry, hint.expect("a fixed hint"), tracker)

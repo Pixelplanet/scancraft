@@ -185,7 +185,9 @@ impl Tracker {
     }
 
     pub(super) fn geometry_motion(&self) -> bool {
-        !self.pose_led
+        !self.external_tracking
+            && (!self.colour_pose || self.test_colour_recovery)
+            && !self.pose_led
             && self.config.dense_marker.is_none()
             && self
                 .hint
@@ -193,8 +195,7 @@ impl Tracker {
     }
 
     pub(super) fn missed_input(&self) -> bool {
-        if self.pose_led
-            || self.config.dense_marker.is_some()
+        if !self.geometry_motion()
             || (self.unconfirmed.is_some() && self.unconfirmed_by_colour)
             || self.hint.is_some_and(|h| h.kind == HintKind::Fixed)
         {
@@ -678,6 +679,15 @@ mod tests {
         tracker.lost_frames = 0;
         tracker.frame_time_ms = Some(7 * 47 + STALE_POSE_MS + 1);
         assert!(tracker.missed_input());
+        tracker.colour_pose = true;
+        assert!(!tracker.missed_input());
+        tracker.test_colour_recovery(true);
+        assert!(tracker.missed_input());
+        tracker.colour_pose = false;
+        tracker.set_external_tracking(true);
+        assert!(!tracker.missed_input());
+        tracker.hint = Some(PoseHint { kind: HintKind::Prior, pose: Transform::default() });
+        assert!(!tracker.missed_input());
     }
 
     #[test]

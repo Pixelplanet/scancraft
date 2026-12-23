@@ -444,6 +444,8 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
     let mut tracker = Tracker::with_config(tracker_settings);
     tracker.report_fusion_frames(true);
     #[cfg(test)]
+    tracker.test_colour_recovery(std::env::var("SCANCRAFT_TEST_COLOR_RECOVERY").as_deref() == Ok("1"));
+    #[cfg(test)]
     let mut registration_audit = Vec::new();
     #[cfg(test)]
     let mut merged_frames = std::collections::HashSet::new();
