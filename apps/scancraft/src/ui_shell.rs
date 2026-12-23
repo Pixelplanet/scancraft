@@ -419,13 +419,14 @@ pub fn lock_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
 }
 
 /// The conflict question (`kit::confirm_modal`): the project file or bundle was saved by someone
-/// else since it was opened here. Save Anyway (destructive) replaces their version; Save As…
-/// keeps both; Cancel (also ×, a click outside, Esc) saves nothing.
+/// else since it was opened here, or the place holds another project. Save Anyway (destructive)
+/// replaces their version (another project's folder is renamed); Save As… keeps both; Cancel
+/// (also ×, a click outside, Esc) saves nothing.
 pub fn conflict_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
     let Some(conflict) = &app.save_conflict else { return };
-    let message = format!("{}\nSave Anyway replaces that version with this one. Save As… saves this one under another name and keeps both.", conflict.message);
+    let (title, message) = (conflict.title(), conflict.question());
     let actions = kit::Actions { primary: Some(("Save As…", true)), cancel: Some("Cancel"), destructive: Some(("Save Anyway", true)), ..Default::default() };
-    match kit::confirm_modal(ctx, egui::Id::new("conflict_prompt"), warning_icon(), "Changed by Someone Else", &message, &actions) {
+    match kit::confirm_modal(ctx, egui::Id::new("conflict_prompt"), warning_icon(), title, &message, &actions) {
         Some(kit::Choice::Primary) => app.save_conflict_as(),
         Some(kit::Choice::Destructive) => app.save_anyway(),
         Some(kit::Choice::Cancel) => app.cancel_save_conflict(),

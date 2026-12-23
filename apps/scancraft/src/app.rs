@@ -583,11 +583,12 @@ fn default_project_path() -> String {
     default_project_path_for(&ProjectInfo::default().name)
 }
 
-/// Where a project called `name` is saved unless the user picks another folder.
+/// Where a project called `name` is saved unless the user picks another folder: a free name (what
+/// an earlier session saved there is never proposed again).
 fn default_project_path_for(name: &str) -> String {
     std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
-        .map(|h| std::path::Path::new(&h).join("Documents").join("ScanCraft").join(name).display().to_string())
+        .map(|h| crate::storage::free_path(std::path::Path::new(&h).join("Documents").join("ScanCraft").join(name)).display().to_string())
         .unwrap_or_else(|_| name.to_string())
 }
 
@@ -5565,7 +5566,8 @@ impl ScanCraftApp {
                     return;
                 }
                 let ext = scancraft_io::project::BUNDLE_EXTENSION;
-                let path = if scancraft_io::project::has_extension(&first, ext) { first } else { std::path::PathBuf::from(format!("{}.{ext}", first.display())) };
+                let asked = scancraft_io::project::has_extension(&first, ext);
+                let path = if asked { first } else { std::path::PathBuf::from(format!("{}.{ext}", first.display())) };
                 self.settings.project_path = path.display().to_string();
                 if picked.purpose == P::SaveProjectAs {
                     // The answer to a close or quit question: save there now; the save itself
@@ -5577,7 +5579,8 @@ impl ScanCraftApp {
                         self.save_refused(format!("{why} · not saved"));
                         return;
                     }
-                    self.save_project(path);
+                    // (The file dialog has asked about replacing a file with this very name.)
+                    self.save_project_with(path, asked);
                 }
             }
             P::WorkRoot => {
@@ -20661,5 +20664,11 @@ mod tests {
         assert!(!opts.lights.is_empty() && !opts.tracking.is_empty() && !opts.objects.is_empty());
         assert!(opts.lights.iter().chain(std::iter::empty()).all(|o| !o.label.is_empty()));
         assert!(scan_modes::summary(&app.scan_config, app.modes(), false).contains('·'));
+    }
+
+    /// The faults of the 2026-12-23 audits (saving, undo, outdated results).
+    mod audit {
+        use super::*;
+        include!("audit_tests.rs");
     }
 }

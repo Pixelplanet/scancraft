@@ -1189,6 +1189,10 @@ fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     kit::row(ui, "Save as", |ui| {
         if kit::dropdown(ui, "save_project_form", &mut index, &["Project folder", "Bundle (one file)"], &[true, true]) {
             app.settings.project_path = switch_save_form(&app.settings.project_path, index == 1);
+            // A project without a place yet is offered a free name in the other form too.
+            if app.project.path.is_none() && !app.settings.project_path.is_empty() {
+                app.settings.project_path = crate::storage::free_path(std::path::PathBuf::from(&app.settings.project_path)).display().to_string();
+            }
         }
     });
     let as_bundle = index == 1;

@@ -1667,7 +1667,8 @@ impl ScanCraftApp {
     /// and a bundle's old working folder removed. The project is named after the folder or file.
     ///
     /// When the project file or bundle was changed by someone else since it was opened or last
-    /// saved here, nothing is saved: the conflict question (`save_conflict`) asks first.
+    /// saved here, or the target holds another project, nothing is saved: the conflict question
+    /// (`save_conflict`) asks first.
     pub fn save_project(&mut self, target: PathBuf) {
         self.save_project_with(target, false);
     }
@@ -1675,7 +1676,8 @@ impl ScanCraftApp {
     /// The conflict question's Save Anyway: saves over the version someone else saved.
     pub fn save_anyway(&mut self) {
         let Some(conflict) = self.save_conflict.take() else { return };
-        if !self.project.path.as_deref().is_some_and(|p| same_path(p, &conflict.target)) {
+        // (The question holds the tabs, so this is a last guard; a never-saved project has no path.)
+        if self.project.path != conflict.from {
             self.pending_close = false;
             self.say(Tone::Error, "Not saved: the project shown is no longer the one asked about");
             return;
@@ -1725,12 +1727,23 @@ impl ScanCraftApp {
         if self.save_all_queue.take().is_some() {
             self.quit_confirmed = false;
         }
-        self.save_conflict = Some(crate::storage::SaveConflict { target, message: why });
+        self.save_conflict = Some(crate::storage::SaveConflict { target, message: why, other_project: false, from: self.project.path.clone() });
+    }
+
+    /// Whether a save into `target`, which is not this tab's place, was stopped by the question
+    /// about another project that is there already.
+    fn ask_about_other_project(&mut self, target: &std::path::Path) -> bool {
+        let Some(what) = crate::storage::occupied(target) else { return false };
+        self.ask_save_conflict(target.to_path_buf(), what);
+        if let Some(conflict) = self.save_conflict.as_mut() {
+            conflict.other_project = true;
+        }
+        true
     }
 
     /// [`Self::save_project`]; `overwrite`: save even over a version someone else saved (the
     /// conflict question's Save Anyway).
-    fn save_project_with(&mut self, target: PathBuf, overwrite: bool) {
+    pub(crate) fn save_project_with(&mut self, target: PathBuf, overwrite: bool) {
         if self.tool_blocked(Tool::SaveProject).is_some() || target.as_os_str().is_empty() {
             self.save_refused("Enter a folder or bundle file for the project".into());
             return;
@@ -1781,6 +1794,10 @@ impl ScanCraftApp {
                         return;
                     }
                 }
+                let own = work.lock().is_ok_and(|w| same_path(w.bundle(), &target));
+                if !own && !overwrite && self.ask_about_other_project(&target) {
+                    return;
+                }
                 self.spawn_job("Saving the bundle", move || {
                     let saved = (|| {
                         let flushed = input.wait_for_recordings(RECORDING_FLUSH);
@@ -1811,6 +1828,9 @@ impl ScanCraftApp {
                 });
             } else {
                 // Save as Bundle… of a project folder or a new project: a new working folder.
+                if !overwrite && self.ask_about_other_project(&target) {
+                    return;
+                }
                 let root = self.prefs.work_root();
                 self.spawn_job("Saving the bundle", move || {
                     let mut work = match WorkFolder::create(&target, &root) {
@@ -1850,6 +1870,7 @@ impl ScanCraftApp {
             return;
         }
         // A project folder: locked first unless it is this tab's folder already.
+        let mut set_aside = None;
         let (lock, seen) = if self.project.store.is_folder(&target) {
             // This tab's folder: still locked by this tab (a lock broken by another computer that
             // has since let go is taken again; one held by someone else refuses the save), and
@@ -1874,15 +1895,32 @@ impl ScanCraftApp {
             }
             (None, Some(seen))
         } else {
-            let locked = std::fs::create_dir_all(&target).map_err(scancraft_io::IoError::from).and_then(|_| LockFile::lock_project(&target));
+            let lock_target = || std::fs::create_dir_all(&target).map_err(scancraft_io::IoError::from).and_then(|_| LockFile::lock_project(&target));
+            let mut locked = lock_target();
+            // Nobody has it open. Another project there: asked about first; Save Anyway keeps it
+            // under a free name beside this one (its recordings and pass data must not mix).
+            if locked.is_ok() && crate::storage::occupied(&target).is_some() {
+                drop(locked);
+                if !overwrite && self.ask_about_other_project(&target) {
+                    return;
+                }
+                let aside = crate::storage::free_sibling(&target);
+                if let Err(e) = std::fs::rename(&target, &aside) {
+                    self.save_refused(format!("Not saved: the project in {} could not be renamed ({e}). {SAVE_ELSEWHERE}", target.display()));
+                    return;
+                }
+                set_aside = Some(format!(" · the project that was there is now {}", aside.display()));
+                locked = lock_target();
+            }
             match locked {
                 Ok(lock) => (Some(lock), None),
                 Err(e) => {
-                    self.save_refused(format!("Could not save the project: {e}"));
+                    self.save_refused(format!("Could not save the project: {e}{}", set_aside.unwrap_or_default()));
                     return;
                 }
             }
         };
+        let set_aside = set_aside.unwrap_or_default();
         self.spawn_job("Saving the project", move || {
             let saved = (|| {
                 let flushed = input.wait_for_recordings(RECORDING_FLUSH);
@@ -1906,9 +1944,9 @@ impl ScanCraftApp {
                     if let Some(Ok(mut s)) = seen.as_ref().map(|s| s.lock()) {
                         *s = stamp;
                     }
-                    JobResult::Saved { message: format!("Saved {passes} to {}{}", target.display(), note.unwrap_or_default()), path: target, name, store: lock.map(|l| Store::folder(l, stamp)) }
+                    JobResult::Saved { message: format!("Saved {passes} to {}{set_aside}{}", target.display(), note.unwrap_or_default()), path: target, name, store: lock.map(|l| Store::folder(l, stamp)) }
                 }
-                Err(e) => JobResult::Failed(format!("Could not save the project: {e}")),
+                Err(e) => JobResult::Failed(format!("Could not save the project: {e}{set_aside}")),
             }
         });
     }
