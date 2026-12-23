@@ -1626,6 +1626,8 @@ mod tests {
     use super::*;
     use glam::Quat;
 
+    mod clear;
+
     /// Deterministic noise in [-1, 1).
     struct Lcg(u64);
     impl Lcg {

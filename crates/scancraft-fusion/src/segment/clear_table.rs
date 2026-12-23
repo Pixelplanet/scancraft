@@ -180,17 +180,46 @@ pub(super) fn find(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfi
         Verdict::Unclear if up.is_none() => {}
         v => return v,
     }
-    match sample_normals.as_deref().and_then(|n| facing_of_largest_plane(&sample, n, cfg)) {
-        Some(up) => attempt(Some(up)),
-        None => Verdict::Unclear,
+    let Some(plane) = sample_normals.as_deref().and_then(|n| largest_plane_facing(&sample, n, cfg)) else { return Verdict::Unclear };
+    match attempt(Some(plane.normal)) {
+        // `find_table` refuses a disc with a narrow strip of desk round it and its side in view
+        // (too much right under its edge). The strip, seen all round, still says what it is.
+        Verdict::Unclear if skirted(points, normals, plane) => verdict(points, normals, cfg, plane),
+        v => v,
     }
 }
 
-/// The side the points on the largest plane face by their normals (a scanner's normals face it).
-fn facing_of_largest_plane(points: &[Vec3], normals: &[Vec3], cfg: &SegmentConfig) -> Option<Vec3> {
+/// Of the points facing along `plane` from 1.5 mm under it to `BAND_MM` over it, the share within
+/// `FLAT_MM` of it.
+fn flatness(points: &[Vec3], normals: Option<&[Vec3]>, plane: &SupportPlane) -> f32 {
+    let (mut near, mut all) = (0usize, 0usize);
+    for (i, p) in points.iter().enumerate().filter(|(_, p)| usable(**p)) {
+        let h = plane.height_of(*p);
+        if h > -3.0 * BAND_MM && h <= BAND_MM && faces(normals.map_or(Vec3::ZERO, |n| n[i]), plane.normal) {
+            all += 1;
+            near += (h.abs() <= FLAT_MM) as usize;
+        }
+    }
+    near as f32 / all.max(1) as f32
+}
+
+/// Whether a flat, lower parallel surface shows nearly all round the points on `plane`.
+fn skirted(points: &[Vec3], normals: Option<&[Vec3]>, plane: SupportPlane) -> bool {
+    let Some(lower) = lower_surface(points, normals, plane) else { return false };
+    if [plane, lower].iter().any(|s| flatness(points, normals, s) < MIN_FLAT) {
+        return false;
+    }
+    let flat = OnPlane::new(plane);
+    let within = |s: SupportPlane| points.iter().filter(move |p| usable(**p) && s.height_of(**p).abs() <= BAND_MM).map(|p| flat.at(*p));
+    let (hull, middle) = outline(within(plane), 1.0);
+    beyond(within(lower), &hull, middle, 0.0).1 >= ALL_ROUND_SECTORS
+}
+
+/// The largest plane, its normal to the side its points face by their normals (a scanner's face it).
+fn largest_plane_facing(points: &[Vec3], normals: &[Vec3], cfg: &SegmentConfig) -> Option<SupportPlane> {
     let plane = find_support(points, Some(normals), cfg, None, &Seeds::default())?;
     let sum: f32 = points.iter().zip(normals).filter(|(p, _)| usable(**p) && plane.height_of(**p).abs() <= BAND_MM).map(|(_, n)| n.dot(plane.normal)).sum();
-    (sum != 0.0).then(|| plane.normal * sum.signum())
+    (sum != 0.0).then(|| SupportPlane { normal: plane.normal * sum.signum(), ..plane })
 }
 
 /// Is `plane` the table, or a raised plate with a table beside and below it?
@@ -381,9 +410,11 @@ pub(super) fn with_clicks(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &Segme
         (None, Some((t, _))) => t,
         (None, None) => return None,
     };
-    // Keep clicks: on the part's lowest rows they mean the part; on what goes with the table they
-    // say the table is wrong.
-    if rest.positive.iter().any(|s| hit(s).is_none_or(|i| clear.table.plane.height_of(points[i]) < MARGIN_MM && !low_row(points, normals, i, &clear))) {
+    // Keep clicks: on the part's lowest rows or right beside it they mean the part; on what goes
+    // with the table they say the table is wrong.
+    let kept = PointGrid::new(points, clear.above.iter().copied(), NEAR_MM);
+    let at_table = |i: usize| clear.table.plane.height_of(points[i]) < MARGIN_MM && !low_row(points, normals, i, &clear);
+    if rest.positive.iter().any(|s| hit(s).is_none_or(at_table) && kept.nearest(points, *s, NEAR_MM).is_none()) {
         return None;
     }
     Some(isolate(points, normals, cfg, &rest, clear))
@@ -403,6 +434,12 @@ pub(super) fn isolate(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentCo
     let mut unsure = None;
     if !seeds.positive.is_empty() || !seeds.negative.is_empty() {
         chosen = choose_on_table(points, &above, cfg, seeds, &table);
+        // "Not this": the next object, not the marker board beside it.
+        if seeds.positive.is_empty() && chosen.flat_rival {
+            let mut also = seeds.clone();
+            also.negative.push(points[chosen.object[0]]);
+            chosen = choose_on_table(points, &above, cfg, &also, &table);
+        }
     } else if chosen.margin < CLOSE_CALL_SIZE_RATIO {
         unsure = Some(Unsure::CloseCall);
         // Both: chosen again with a point of each, as the user's clicks would.
