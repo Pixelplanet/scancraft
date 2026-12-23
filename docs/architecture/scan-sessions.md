@@ -221,6 +221,8 @@ Project folder (form A): `<name>.scancraft`, the project file (JSON: passes, mod
   between two renames can leave files of both saves; such a project opens.
 - *A file that cannot be read costs only its part.* The project opens without it, the message names it, and
   a save keeps the file and its entry (`apps/scancraft/src/unread.rs`), so it is back once it can be read.
+  What the user makes anew in its place (a cleaning, a mesh) replaces it for good. A pass is not continued while a
+  record the capture would write anew cannot be read, and no unaligned pass takes the place of an unread reference.
 - *Another project is never replaced without a question.* Saving a new project over an existing one asks;
   Save Anyway renames the other project's folder and keeps it (a bundle file is replaced, and the question
   says so). Recordings that a bundle leaves out are asked about before closing deletes them.

@@ -28,6 +28,10 @@ tests are in `apps/scancraft/src/audit_tests.rs`, unless a file is named.
 | **U3** a second Reconstruct takes other passes | The mesh keeps what it was made from (also in the project). Input and Source name the passes. A line warns when some of several are not aligned | `a_second_reconstruct_and_a_point_export_…`, `the_input_is_named_…`, `a_mesh_written_by_an_older_version_…` | `5b0f06b` |
 | **U2** old merged model and mesh | Changing a pass deletes what was made from it, with a message and an undo step, as cleaning does. This holds for Delete Pass, Discard / Restore Frame, Continue, Include in Merge and Merge weight. Aligning, resetting and scaling now name the merged model too (user audit, rank 7) | `results_do_not_outlive_…` (2), `a_moved_or_scaled_pass_…`, `a_result_stays_…` | `aa97b28` |
 
+A review of these commits afterwards found nine weak spots in them, all fixed, each with a test that failed on
+`741b718` (section "Found by the review"): `1a2db55`, `2ffa297`, `7182a26`. Two more rounds found ten more, fixed in
+ten commits of their own (section "Found by the later reviews").
+
 `23157fb` does not build without `2d17eb0`: leave out both or none. `aa97b28` (U2) needs U3's commit before it.
 
 ## How the tests failed on the old code
@@ -54,6 +58,37 @@ tests are in `apps/scancraft/src/audit_tests.rs`, unless a file is named.
 Tests of functions that did not exist before (the names and warning in Input / Source, a source written by an older
 version, a result that stays) have no old failure.
 
+## Found by the review
+
+| What went wrong in the first version | Failure on `741b718` | Test |
+| --- | --- | --- |
+| A mesh or cleaning made anew after the old file could not be read was replaced by that damaged file when saving to a new place | "Copy: the new outputs/mesh.ply was replaced by the damaged one" | `work_redone_after_an_unreadable_file_replaces_it_for_good` |
+| The same result came back after the user had saved, removed it and saved again | same test, second half (the first half fails first) | same |
+| Continue Pass wrote a new capture record, picture list or marker list over one that could not be read | "Continue would replace pass-1/capture.json" | `a_pass_with_an_unreadable_record_is_not_continued_over_it` |
+| Delete Pass or Clear Session right after Stop: Undo brought nothing back | "Undo does not bring the deleted pass back: Undid Delete Pass 1" | `a_pass_is_deleted_only_when_its_last_frames_are_in` |
+| While the reference pass could not be read, an unaligned pass became the reference; later both counted as aligned | "an unaligned pass took the unread reference's place" | `an_unreadable_reference_does_not_come_back_as_aligned_to_a_stranger` |
+| An unread mesh lost its passes, an unread merged model its Plane Cut | "the mesh no longer knows its passes" | `an_unreadable_result_keeps_what_it_was_made_from` |
+| Passes without their cleaning were added to another tab as if whole | "added without its cleaning: Added 2 passes from Part" | `passes_of_a_tab_that_could_not_be_read_whole_…` |
+| The raw recording of an unread pass was read into memory as a whole | "a recording of any size is read into memory" | `a_raw_recording_of_an_unread_pass_is_copied_as_recordings_are` |
+| Saving an older project failed when only its `project.json` could not be replaced | the plain write fails the set (asserted in the test) | `a_file_the_save_can_do_without_does_not_fail_it` (`scancraft-io`) |
+
+## Found by the later reviews
+
+The first seven failed on `7182a26`, the last three on `8020306`.
+
+| What went wrong | Old failure | Test | Commit |
+| --- | --- | --- | --- |
+| A save failed when a scan worker wrote the same capture file at that moment | "the save works: …/log: No such file or directory" | `another_thread_writing_the_same_file_…` (`scancraft-io`) | `d8c84fa` |
+| What came in while a save ran counted as saved | "the file holds the outdated results and the project counts as saved" | `what_comes_in_while_a_save_runs_…` | `114f3b7` |
+| Merge, meshing, cleaning and point export took a pass that lacked its last frames | "Reconstruct takes a pass that lacks its last frames" | `no_result_is_made_of_a_pass_that_is_not_finished` | `540f6b7` |
+| A capture finishing in one tab was taken for the pass with the same number in another | "the undo emptied the imported pass" | `a_capture_finishing_in_one_tab_…` | `e22a534` |
+| A read-only project saved over its source came without its recordings | "the saved project lacks files it names" | `a_read_only_project_saved_over_its_source_…` | `b7c69f4` |
+| The unread cleaned model of an older project was deleted by the next save | "the cleaned model was deleted" | `an_unreadable_cleaned_model_of_an_older_project_stays` | `b5ebdec` |
+| An unreadable live mask or calibration file was not named | "pass-1/live_mask.bin: Opened Part · 2 passes" | `unreadable_side_files_are_named_and_kept` | `8020306` |
+| The fix for that left out the whole capture record, so the pass could not be replayed | "the whole capture record is left out (also for a replay)" | same | `196b51a` |
+| A save that ended before the last frames of a capture were in counted as saved, and the tab closed | "saved without the last frames: Closed Part" | `a_save_that_ends_before_the_last_frames_are_in_does_not_count` | `e4f617f` |
+| A save put its older capture files over those a late scan worker had just written | "an older capture record is back" | `a_save_does_not_put_older_capture_files_over_the_workers` | `71dc29f` |
+
 ## The measures of the brief
 
 1. **A failing test per finding:** above.
@@ -64,8 +99,8 @@ version, a result that stays) have no old failure.
    the middle (file size limit, 4 sizes) left the old bundle byte for byte and the recording in the working folder.
 3. **Round trip** (scan, clean, scan again, continue, discard a frame, undo all, redo all): every pass and frame is
    back bit for bit, step by step and in one jump. Undone Continue frames are still stored, as discarded ones.
-4. **Tests:** 730 passed in the app (30 ignored, as before), 82 in `scancraft-io`, 1 end-to-end; none failed or was
-   run again. Before: 701, 80 and 1. The 28 added app tests take 10 s together, without fixed sleeps.
+4. **Tests:** 745 passed in the app (30 ignored, as before), 84 in `scancraft-io`, 1 end-to-end; none failed or was
+   run again. Before: 701, 80 and 1. The 43 tests in `audit_tests.rs` take 10 s together, without fixed sleeps.
 5. **Undo memory:** a history of 5 steps (two scans, a cleaning, a Continue, a discarded frame) holds 7.7 MB beyond the
    open project; its biggest pass has 50 333 points (1.6 MB in one copy). A capture step holds no copy of the pass it
    makes. A Continue step holds the pass's points from before it, as every step that changes a pass does.
@@ -99,6 +134,12 @@ version, a result that stays) have no old failure.
   next save, and is shown again once it can be read.
 - A mesh saved before this change does not say what it was made from: any change of a pass deletes it (with the message),
   and Reconstruct takes all passes, by name. Cleaning a pass still deletes every mesh, also one of other passes.
+- A pass whose capture record, live mask, calibration, picture list, markers, marker map or depth views cannot be read
+  cannot be continued. If the file is damaged for good, that stays so: a new pass is the way on.
+- When the project gets a new frame (Auto Orient, a new reference) while a pass cannot be read, that pass comes back as
+  not aligned. This is only in the log at the time of the save.
+- A save waits up to a minute for the last frames of a capture. If they take longer, the project stays unsaved and the
+  message says to save again; nothing saves it by itself.
 - After "Continue Pass" right after Stop, a late frame of the first capture counts to the Continue step.
 - From the user audit, not in the brief: ranks 4 (what Make Solid takes), 5, 6 and 8 to 14.
 
