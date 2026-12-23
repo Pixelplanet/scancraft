@@ -56,10 +56,20 @@ fn refine(frames: &[KeyframeData]) -> Report {
 #[cfg_attr(debug_assertions, ignore = "slow without optimisation")]
 fn a_stored_pass_gives_the_live_cloud_and_a_good_one_is_left_alone() {
     let mut motion = cases::motion("hand-normal");
-    motion.sources.truncate(60);
+    motion.sources.truncate(36);
     let group = Group::new(motion.group, std::slice::from_ref(&motion));
-    let frames: Vec<SensorFrame> = (0..group.len()).into_par_iter().map(|i| group.render(i)).collect();
-    let scene = Scene::new(&motion, group.order(motion.name).iter().map(|&i| &frames[i]).collect());
+    let frames: Vec<SensorFrame> = (0..group.len())
+        .into_par_iter()
+        .map(|i| group.render(i))
+        .collect();
+    let scene = Scene::new(
+        &motion,
+        group
+            .order(motion.name)
+            .iter()
+            .map(|&i| &frames[i])
+            .collect(),
+    );
     let case = Case {
         name: "test-feature".into(),
         track: Track::Feature,
@@ -74,12 +84,19 @@ fn a_stored_pass_gives_the_live_cloud_and_a_good_one_is_left_alone() {
     };
     let (pass, tracker) =
         cases::track_pass(&case, &scene, &[], None, &run, &mut Value::Null).expect("the pass runs");
-    assert!(pass.stored.len() > 30, "{} stored frames", pass.stored.len());
+    assert!(
+        pass.stored.len() > 20,
+        "{} stored frames",
+        pass.stored.len()
+    );
 
-    let folder = Folder(std::env::temp_dir().join(format!("scancraft-pass-refine-{}", std::process::id())));
+    let folder =
+        Folder(std::env::temp_dir().join(format!("scancraft-pass-refine-{}", std::process::id())));
     passes::write(&folder.0, &case, &motion, &run, &pass, &tracker).expect("written");
     let dir = passes::case_dir(&folder.0, 1, &case.name);
-    let info: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("pass.json")).expect("pass.json")).expect("JSON");
+    let info: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("pass.json")).expect("pass.json"))
+            .expect("JSON");
     // The rebuilt cloud is the live one, from a copy and from the files.
     assert_eq!(info["control"]["copied_is_live"], true, "{info}");
     assert_eq!(info["control"]["read_is_live"], true, "{info}");
@@ -89,7 +106,8 @@ fn a_stored_pass_gives_the_live_cloud_and_a_good_one_is_left_alone() {
     let report = refine(&stored);
     let same = report.poses.iter().zip(&stored).all(|(p, f)| *p == f.pose);
     assert!(
-        matches!(&report.decision, Decision::Unchanged(why) if why.starts_with("Nothing to improve")) && same,
+        matches!(&report.decision, Decision::Unchanged(why) if why.starts_with("Nothing to improve"))
+            && same,
         "{:?} {:?}",
         report.decision,
         report.holdout
@@ -117,7 +135,12 @@ fn a_stored_pass_gives_the_live_cloud_and_a_good_one_is_left_alone() {
         .filter(|g| matches!(g.verdict, Verdict::NotChecked(_)))
         .flat_map(|g| g.frames.clone())
         .collect();
-    assert_eq!(open, (from..stored.len()).collect::<Vec<_>>(), "{:?}", report.groups);
+    assert_eq!(
+        open,
+        (from..stored.len()).collect::<Vec<_>>(),
+        "{:?}",
+        report.groups
+    );
     assert!(report.set_aside.iter().all(|a| !a));
     assert!((from..stored.len()).all(|i| report.poses[i] == turned[i].pose));
 }

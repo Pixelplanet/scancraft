@@ -26,7 +26,11 @@ pub struct Link {
 impl Link {
     /// What is left between the poses of both frames and the link (radians, mm).
     pub fn residual(&self, poses: &[Pose]) -> V6 {
-        poses[self.b].inverse().then(&poses[self.a]).then(&self.rel.inverse()).small_of(self.pivot)
+        poses[self.b]
+            .inverse()
+            .then(&poses[self.a])
+            .then(&self.rel.inverse())
+            .small_of(self.pivot)
     }
 
     /// Squared error in units of its predicted size, over all held directions.
@@ -64,7 +68,14 @@ pub struct Solved {
 /// Solves the frames with `free[i]`; the others stay. `held`: the stored poses with the middle of
 /// each frame's surface (its own frame) and how much they count. `None` when cancelled or when
 /// nothing holds a free frame.
-pub fn solve(start: &[Pose], free: &[bool], links: &[Link], held: Option<(&[Pose], &[DVec3], Hold)>, cuts: &[f64], cancel: &AtomicBool) -> Option<Solved> {
+pub fn solve(
+    start: &[Pose],
+    free: &[bool],
+    links: &[Link],
+    held: Option<(&[Pose], &[DVec3], Hold)>,
+    cuts: &[f64],
+    cancel: &AtomicBool,
+) -> Option<Solved> {
     let mut poses = start.to_vec();
     let mut place = vec![usize::MAX; poses.len()];
     let mut n = 0;
@@ -76,7 +87,11 @@ pub fn solve(start: &[Pose], free: &[bool], links: &[Link], held: Option<(&[Pose
     }
     let used: Vec<&Link> = links.iter().filter(|l| free[l.a] || free[l.b]).collect();
     // The middle of everything the links see, to keep turns and shifts apart.
-    let middle = used.iter().map(|l| poses[l.b].apply(l.pivot)).sum::<DVec3>() / used.len().max(1) as f64;
+    let middle = used
+        .iter()
+        .map(|l| poses[l.b].apply(l.pivot))
+        .sum::<DVec3>()
+        / used.len().max(1) as f64;
     let mut rounds = 0;
     for (at, &cut) in cuts.iter().enumerate() {
         let last = at + 1 == cuts.len();
@@ -93,11 +108,16 @@ pub fn solve(start: &[Pose], free: &[bool], links: &[Link], held: Option<(&[Pose
             for l in &used {
                 let x = l.residual(&poses);
                 let info_x = mul(&l.info, &x);
-                let w = if l.firm { 1.0 } else { weight(dot(&x, &info_x), cut) };
+                let w = if l.firm {
+                    1.0
+                } else {
+                    weight(dot(&x, &info_x), cut)
+                };
                 // A turn about `middle` and a shift, both in the world, as the link sees them.
                 let back = DMat3::from_quat(poses[l.b].q.conjugate());
                 let r = poses[l.b].apply(l.pivot) - middle;
-                let cross = DMat3::from_cols(DVec3::X.cross(r), DVec3::Y.cross(r), DVec3::Z.cross(r));
+                let cross =
+                    DMat3::from_cols(DVec3::X.cross(r), DVec3::Y.cross(r), DVec3::Z.cross(r));
                 let lower = back * cross;
                 let j: M6 = std::array::from_fn(|row| {
                     std::array::from_fn(|col| match (row < 3, col < 3) {
@@ -107,7 +127,8 @@ pub fn solve(start: &[Pose], free: &[bool], links: &[Link], held: Option<(&[Pose
                     })
                 });
                 let block = congruent(&j, &l.info, &j);
-                let push: V6 = std::array::from_fn(|c| (0..6).map(|r| j[r][c] * info_x[r]).sum::<f64>() * w);
+                let push: V6 =
+                    std::array::from_fn(|c| (0..6).map(|r| j[r][c] * info_x[r]).sum::<f64>() * w);
                 for (from, sign) in [(l.a, 1.0), (l.b, -1.0)] {
                     if !free[from] {
                         continue;
@@ -133,11 +154,18 @@ pub fn solve(start: &[Pose], free: &[bool], links: &[Link], held: Option<(&[Pose
                 for i in (0..poses.len()).filter(|&i| free[i]) {
                     let at = stored[i].apply(middles[i]);
                     let x = poses[i].then(&stored[i].inverse()).small_of(at);
-                    let size = |r: usize| if r < 3 { (hold.lever / hold.mm).powi(2) } else { hold.mm.powi(-2) };
+                    let size = |r: usize| {
+                        if r < 3 {
+                            (hold.lever / hold.mm).powi(2)
+                        } else {
+                            hold.mm.powi(-2)
+                        }
+                    };
                     let chi2: f64 = (0..6).map(|r| size(r) * x[r] * x[r]).sum();
                     let w = weight(chi2, hold.cut);
                     let r = at - middle;
-                    let cross = DMat3::from_cols(DVec3::X.cross(r), DVec3::Y.cross(r), DVec3::Z.cross(r));
+                    let cross =
+                        DMat3::from_cols(DVec3::X.cross(r), DVec3::Y.cross(r), DVec3::Z.cross(r));
                     let j = |row: usize, col: usize| match (row < 3, col < 3) {
                         (true, true) | (false, false) => f64::from(row % 3 == col % 3),
                         (false, true) => cross.col(col)[row - 3],
@@ -147,7 +175,8 @@ pub fn solve(start: &[Pose], free: &[bool], links: &[Link], held: Option<(&[Pose
                     for a in 0..6 {
                         g[p + a] -= w * (0..6).map(|r| j(r, a) * size(r) * x[r]).sum::<f64>();
                         for b in 0..=a {
-                            h[(p + a) * n + p + b] += w * (0..6).map(|r| j(r, a) * size(r) * j(r, b)).sum::<f64>();
+                            h[(p + a) * n + p + b] +=
+                                w * (0..6).map(|r| j(r, a) * size(r) * j(r, b)).sum::<f64>();
                         }
                     }
                 }
@@ -165,7 +194,11 @@ pub fn solve(start: &[Pose], free: &[bool], links: &[Link], held: Option<(&[Pose
                 if free[i] {
                     let x: V6 = std::array::from_fn(|k| g[place[i] + k]);
                     poses[i] = Pose::small(&x, middle).then(&poses[i]);
-                    largest = x[..3].iter().map(|v| v.abs() * 100.0).chain(x[3..].iter().map(|v| v.abs())).fold(largest, f64::max);
+                    largest = x[..3]
+                        .iter()
+                        .map(|v| v.abs() * 100.0)
+                        .chain(x[3..].iter().map(|v| v.abs()))
+                        .fold(largest, f64::max);
                 }
             }
             if largest < if last { 1e-4 } else { 0.05 } {
@@ -174,8 +207,21 @@ pub fn solve(start: &[Pose], free: &[bool], links: &[Link], held: Option<(&[Pose
         }
     }
     let cut = cuts.last().copied().unwrap_or(1.0);
-    let weights = links.iter().map(|l| if l.firm { 1.0 } else { weight(l.chi2(&poses), cut) }).collect();
-    Some(Solved { poses, weights, rounds })
+    let weights = links
+        .iter()
+        .map(|l| {
+            if l.firm {
+                1.0
+            } else {
+                weight(l.chi2(&poses), cut)
+            }
+        })
+        .collect();
+    Some(Solved {
+        poses,
+        weights,
+        rounds,
+    })
 }
 
 #[cfg(test)]
@@ -184,8 +230,27 @@ mod tests {
     use glam::DQuat;
 
     fn link(a: usize, b: usize, truth: &[Pose]) -> Link {
-        let info = std::array::from_fn(|r| std::array::from_fn(|c| if r != c { 0.0 } else if r < 3 { 1e6 } else { 100.0 }));
-        Link { a, b, rel: truth[b].inverse().then(&truth[a]), pivot: DVec3::new(0.0, 300.0, 0.0), lever: 50.0, info, loose_info: info, firm: false }
+        let info = std::array::from_fn(|r| {
+            std::array::from_fn(|c| {
+                if r != c {
+                    0.0
+                } else if r < 3 {
+                    1e6
+                } else {
+                    100.0
+                }
+            })
+        });
+        Link {
+            a,
+            b,
+            rel: truth[b].inverse().then(&truth[a]),
+            pivot: DVec3::new(0.0, 300.0, 0.0),
+            lever: 50.0,
+            info,
+            loose_info: info,
+            firm: false,
+        }
     }
 
     /// A drifted circle closes, and one wrong link loses its weight.
@@ -193,23 +258,49 @@ mod tests {
     fn a_circle_is_pulled_onto_its_links_and_a_wrong_link_is_switched_off() {
         let turn = |deg: f64| {
             let q = DQuat::from_rotation_z(deg.to_radians());
-            Pose { q, t: q * DVec3::new(0.0, -300.0, 0.0) }
+            Pose {
+                q,
+                t: q * DVec3::new(0.0, -300.0, 0.0),
+            }
         };
         let truth: Vec<Pose> = (0..36).map(|i| turn(i as f64 * 10.0)).collect();
-        let drift = |i: usize| Pose::small(&[0.0, 0.0, 0.002 * i as f64, 0.05 * i as f64, 0.0, 0.0], DVec3::ZERO);
-        let start: Vec<Pose> = truth.iter().enumerate().map(|(i, t)| drift(i).then(t)).collect();
-        let mut links: Vec<Link> = (0..36).flat_map(|i| [1, 2].map(|d| link(i, (i + d) % 36, &truth))).collect();
+        let drift = |i: usize| {
+            Pose::small(
+                &[0.0, 0.0, 0.002 * i as f64, 0.05 * i as f64, 0.0, 0.0],
+                DVec3::ZERO,
+            )
+        };
+        let start: Vec<Pose> = truth
+            .iter()
+            .enumerate()
+            .map(|(i, t)| drift(i).then(t))
+            .collect();
+        let mut links: Vec<Link> = (0..36)
+            .flat_map(|i| [1, 2].map(|d| link(i, (i + d) % 36, &truth)))
+            .collect();
         let mut wrong = link(5, 20, &truth);
-        wrong.rel = Pose::small(&[0.1, 0.0, 0.0, 8.0, 0.0, 0.0], DVec3::new(0.0, 300.0, 0.0)).then(&wrong.rel);
+        wrong.rel = Pose::small(&[0.1, 0.0, 0.0, 8.0, 0.0, 0.0], DVec3::new(0.0, 300.0, 0.0))
+            .then(&wrong.rel);
         links.push(wrong);
         let free: Vec<bool> = (0..36).map(|i| i > 0).collect();
-        let solved = solve(&start, &free, &links, None, &[100.0, 10.0, 3.0], &AtomicBool::new(false)).unwrap();
+        let solved = solve(
+            &start,
+            &free,
+            &links,
+            None,
+            &[100.0, 10.0, 3.0],
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         for (got, want) in solved.poses.iter().zip(&truth) {
             let e = got.then(&want.inverse());
             assert!(e.angle_deg() < 0.01 && e.t.length() < 0.05, "{e:?}");
         }
         assert!(solved.weights[72] < 0.01, "{}", solved.weights[72]);
         assert_eq!(solved.poses[0], start[0]);
-        assert!(solve(&start, &free, &links, None, &[3.0], &AtomicBool::new(true)).is_none(), "cancelled");
+        assert!(
+            solve(&start, &free, &links, None, &[3.0], &AtomicBool::new(true)).is_none(),
+            "cancelled"
+        );
     }
 }

@@ -89,11 +89,16 @@ pub struct Look {
 impl Look {
     /// The larger share of the two directions.
     pub fn conflict(&self) -> f64 {
-        (0..2).map(|k| self.through[k] as f64 / self.judged[k].max(1) as f64).fold(0.0, f64::max)
+        (0..2)
+            .map(|k| self.through[k] as f64 / self.judged[k].max(1) as f64)
+            .fold(0.0, f64::max)
     }
 
     pub fn total(&self) -> (usize, usize) {
-        (self.through[0] + self.through[1], self.judged[0] + self.judged[1])
+        (
+            self.through[0] + self.through[1],
+            self.judged[0] + self.judged[1],
+        )
     }
 }
 
@@ -130,7 +135,12 @@ pub struct Pair {
 
 impl Pair {
     pub fn sound(&self, s: &PairSettings) -> bool {
-        self.partners >= s.min_partners && self.quality >= s.min_quality * s.usual_quality && self.rms_mm <= s.max_rms_mm && self.look.conflict() <= s.max_through && self.lead >= s.clear_lead && self.weak < 4
+        self.partners >= s.min_partners
+            && self.quality >= s.min_quality * s.usual_quality
+            && self.rms_mm <= s.max_rms_mm
+            && self.look.conflict() <= s.max_through
+            && self.lead >= s.clear_lead
+            && self.weak < 4
     }
 
     /// A motion of `a` in `b`'s frame as mm on the shared surface (turns times `lever`).
@@ -180,7 +190,15 @@ struct Normal {
 /// The normal equations at `rel`, about the middle of the shared surface, turns scaled by the lever.
 /// Every partner pair gives one equation with the mean of both normals: exact on a sphere of any
 /// size, where the plane of one partner alone would be off by the bulge between them.
-fn equations(a: &Frame, b: &Frame, rel: &Pose, gate: f32, cut: f64, want: usize, s: &PairSettings) -> Option<Normal> {
+fn equations(
+    a: &Frame,
+    b: &Frame,
+    rel: &Pose,
+    gate: f32,
+    cut: f64,
+    want: usize,
+    s: &PairSettings,
+) -> Option<Normal> {
     let turn = DMat3::from_quat(rel.q);
     let back = rel.inverse();
     let turn_back = DMat3::from_quat(back.q);
@@ -193,7 +211,9 @@ fn equations(a: &Frame, b: &Frame, rel: &Pose, gate: f32, cut: f64, want: usize,
     };
     for i in (0..a.points.len()).step_by(stride(a.points.len(), want)) {
         let p = turn * a.points[i].as_dvec3() + rel.t;
-        let Some((_, j)) = b.near.nearest(p.as_vec3(), gate) else { continue };
+        let Some((_, j)) = b.near.nearest(p.as_vec3(), gate) else {
+            continue;
+        };
         let (n, m) = (turn * a.normals[i].as_dvec3(), b.normals[j].as_dvec3());
         if n.dot(m) >= s.same_normal as f64 {
             let q = b.points[j].as_dvec3();
@@ -204,7 +224,9 @@ fn equations(a: &Frame, b: &Frame, rel: &Pose, gate: f32, cut: f64, want: usize,
     for j in (0..b.points.len()).step_by(stride(b.points.len(), want)) {
         let q = b.points[j].as_dvec3();
         let in_a = turn_back * q + back.t;
-        let Some((_, i)) = a.near.nearest(in_a.as_vec3(), gate) else { continue };
+        let Some((_, i)) = a.near.nearest(in_a.as_vec3(), gate) else {
+            continue;
+        };
         let (n, m) = (turn * a.normals[i].as_dvec3(), b.normals[j].as_dvec3());
         if n.dot(m) >= s.same_normal as f64 {
             let p = turn * a.points[i].as_dvec3() + rel.t;
@@ -217,8 +239,22 @@ fn equations(a: &Frame, b: &Frame, rel: &Pose, gate: f32, cut: f64, want: usize,
         return None;
     }
     let pivot = rows.iter().map(|r| r.0 * r.3).sum::<DVec3>() / weight;
-    let lever = (rows.iter().map(|r| (r.0 - pivot).length_squared() * r.3).sum::<f64>() / weight).sqrt().max(1.0);
-    let mut out = Normal { h: [[0.0; 6]; 6], g: [0.0; 6], weight, squares: 0.0, partners: rows.len(), pivot, lever };
+    let lever = (rows
+        .iter()
+        .map(|r| (r.0 - pivot).length_squared() * r.3)
+        .sum::<f64>()
+        / weight)
+        .sqrt()
+        .max(1.0);
+    let mut out = Normal {
+        h: [[0.0; 6]; 6],
+        g: [0.0; 6],
+        weight,
+        squares: 0.0,
+        partners: rows.len(),
+        pivot,
+        lever,
+    };
     for (p, n, r, w) in rows {
         let c = (p - pivot).cross(n) / lever;
         let j = [c.x, c.y, c.z, n.x, n.y, n.z];
@@ -237,13 +273,30 @@ fn directions(n: &Normal, s: &PairSettings) -> ([(V6, f64); 6], usize, f64) {
     let (values, vectors) = eigen(&n.h);
     let noise = (n.squares / n.weight).sqrt().max(s.min_noise_mm);
     // Both directions of the matching use the same surface twice.
-    let error = |v: f64| if v > 0.0 { s.error_scale * noise * (2.0 / v).sqrt() } else { f64::INFINITY };
+    let error = |v: f64| {
+        if v > 0.0 {
+            s.error_scale * noise * (2.0 / v).sqrt()
+        } else {
+            f64::INFINITY
+        }
+    };
     let held = |v: f64| v / n.weight >= s.min_normal_share && error(v) <= s.max_held_mm;
     let weak = values.iter().take_while(|v| !held(**v)).count();
-    (std::array::from_fn(|k| (vectors[k], error(values[k]))), weak, noise)
+    (
+        std::array::from_fn(|k| (vectors[k], error(values[k]))),
+        weak,
+        noise,
+    )
 }
 
-fn refine(a: &Frame, b: &Frame, start: &Pose, rounds: &[(f32, f64, usize)], want: usize, s: &PairSettings) -> Option<Pose> {
+fn refine(
+    a: &Frame,
+    b: &Frame,
+    start: &Pose,
+    rounds: &[(f32, f64, usize)],
+    want: usize,
+    s: &PairSettings,
+) -> Option<Pose> {
     let mut rel = *start;
     for (at, &(gate, cut, iterations)) in rounds.iter().enumerate() {
         for _ in 0..iterations {
@@ -252,7 +305,11 @@ fn refine(a: &Frame, b: &Frame, start: &Pose, rounds: &[(f32, f64, usize)], want
             // large, so a predicted error would call all of them badly held.
             let (values, vectors) = eigen(&n.h);
             let mut x = [0.0; 6];
-            for (value, d) in values.iter().zip(&vectors).filter(|(v, _)| **v / n.weight >= s.min_normal_share) {
+            for (value, d) in values
+                .iter()
+                .zip(&vectors)
+                .filter(|(v, _)| **v / n.weight >= s.min_normal_share)
+            {
                 let step = -dot(d, &n.g) / value;
                 for k in 0..6 {
                     x[k] += step * d[k];
@@ -273,7 +330,14 @@ fn refine(a: &Frame, b: &Frame, start: &Pose, rounds: &[(f32, f64, usize)], want
 
 /// Free space both ways, and the share of the judged overlap that lies on the other's surface.
 /// `each` gets how well every point fits (0..=1; negative where the overlap cannot be judged).
-fn judge(a: &Frame, b: &Frame, rel: &Pose, want: usize, s: &PairSettings, each: &mut Vec<f32>) -> (Look, f64) {
+fn judge(
+    a: &Frame,
+    b: &Frame,
+    rel: &Pose,
+    want: usize,
+    s: &PairSettings,
+    each: &mut Vec<f32>,
+) -> (Look, f64) {
     each.clear();
     let (gate, cut) = s.rounds.last().map_or((3.0, 0.8), |r| (r.0, r.1));
     let back = rel.inverse();
@@ -300,7 +364,11 @@ fn judge(a: &Frame, b: &Frame, rel: &Pose, want: usize, s: &PairSettings, each: 
             expected += 1;
             let fit = near.map_or(0.0, |(_, j)| {
                 let m = to.normals[j];
-                if n.dot(m) >= s.same_normal { tukey((n + m).normalize().dot(p - to.points[j]) as f64, cut) } else { 0.0 }
+                if n.dot(m) >= s.same_normal {
+                    tukey((n + m).normalize().dot(p - to.points[j]) as f64, cut)
+                } else {
+                    0.0
+                }
             });
             fits += fit;
             each.push(fit as f32);
@@ -319,12 +387,20 @@ pub fn look(a: &Frame, b: &Frame, rel: &Pose, s: &PairSettings) -> (Look, f64) {
 /// every point; the few that hold the direction decide, if they are enough to be no chance.
 fn clearly(best: &[f32], other: &[f32]) -> f64 {
     let (mut sum, mut squares) = (0.0f64, 0.0f64);
-    for (x, y) in best.iter().zip(other).filter(|(x, y)| **x >= 0.0 && **y >= 0.0) {
+    for (x, y) in best
+        .iter()
+        .zip(other)
+        .filter(|(x, y)| **x >= 0.0 && **y >= 0.0)
+    {
         let d = (x - y) as f64;
         sum += d;
         squares += d * d;
     }
-    if squares > 0.0 { sum / squares.sqrt() } else { 0.0 }
+    if squares > 0.0 {
+        sum / squares.sqrt()
+    } else {
+        0.0
+    }
 }
 
 /// Registers `a` to `b` from `start` (`b <- a`). `None` when they share too little surface.
@@ -338,7 +414,11 @@ pub fn register(a: &Frame, b: &Frame, start: &Pose, s: &PairSettings) -> Option<
         let fine = &s.rounds[s.rounds.len().saturating_sub(2)..];
         let n = equations(a, b, &rel, gate, cut, s.points, s)?;
         let (dirs, weak, _) = directions(&n, s);
-        let hardly = dirs.iter().take_while(|(_, error)| *error > s.surely_held_mm).count().max(weak);
+        let hardly = dirs
+            .iter()
+            .take_while(|(_, error)| *error > s.surely_held_mm)
+            .count()
+            .max(weak);
         let (mut mine, mut its) = (Vec::new(), Vec::new());
         judge(a, b, &rel, s.restart_points, s, &mut mine);
         for at in (weak..6.min(hardly + 2)).rev() {
@@ -347,15 +427,25 @@ pub fn register(a: &Frame, b: &Frame, start: &Pose, s: &PairSettings) -> Option<
             let apart = |p: &Pose, from_pose: &Pose| {
                 let x = p.then(&from_pose.inverse()).small_of(n.pivot);
                 let x: V6 = std::array::from_fn(|k| if k < 3 { x[k] * n.lever } else { x[k] });
-                dirs[from..].iter().map(|(d, _)| dot(d, &x).powi(2)).sum::<f64>().sqrt()
+                dirs[from..]
+                    .iter()
+                    .map(|(d, _)| dot(d, &x).powi(2))
+                    .sum::<f64>()
+                    .sqrt()
             };
             let d = &dirs[at].0;
             let mut others: Vec<Pose> = Vec::new();
             for mm in &s.restarts_mm {
                 let x: V6 = std::array::from_fn(|k| d[k] * mm / if k < 3 { n.lever } else { 1.0 });
                 let start = Pose::small(&x, n.pivot).then(&rel);
-                let Some(other) = refine(a, b, &start, fine, s.restart_points, s) else { continue };
-                if apart(&other, &rel) <= s.different_mm || others.iter().any(|o| apart(o, &other) <= s.different_mm * 0.5) {
+                let Some(other) = refine(a, b, &start, fine, s.restart_points, s) else {
+                    continue;
+                };
+                if apart(&other, &rel) <= s.different_mm
+                    || others
+                        .iter()
+                        .any(|o| apart(o, &other) <= s.different_mm * 0.5)
+                {
                     continue;
                 }
                 judge(a, b, &other, s.restart_points, s, &mut its);
@@ -370,13 +460,19 @@ pub fn register(a: &Frame, b: &Frame, start: &Pose, s: &PairSettings) -> Option<
             let mut fine_mine = Vec::new();
             judge(a, b, &rel, s.points, s, &mut fine_mine);
             for other in others {
-                let Some(other) = refine(a, b, &other, &s.rounds[s.rounds.len() - 1..], s.points, s) else { continue };
+                let Some(other) =
+                    refine(a, b, &other, &s.rounds[s.rounds.len() - 1..], s.points, s)
+                else {
+                    continue;
+                };
                 if apart(&other, &rel) <= s.different_mm {
                     continue;
                 }
                 let (look, _) = judge(a, b, &other, s.points, s, &mut its);
                 let ahead = clearly(&fine_mine, &its);
-                let rival = ahead > -s.clear_lead && ahead < s.clear_lead && look.conflict() <= s.max_through;
+                let rival = ahead > -s.clear_lead
+                    && ahead < s.clear_lead
+                    && look.conflict() <= s.max_through;
                 if at < hardly && rival {
                     slides = slides.max(at + 1);
                 } else if ahead <= -s.clear_lead {
@@ -411,12 +507,29 @@ pub fn register(a: &Frame, b: &Frame, start: &Pose, s: &PairSettings) -> Option<
         }
     }
     mirror(&mut loose_info);
-    Some(Pair { loose_info, rel, pivot: n.pivot, lever: n.lever, info, directions, weak, partners: n.partners, quality, rms_mm: noise, look, lead })
+    Some(Pair {
+        loose_info,
+        rel,
+        pivot: n.pivot,
+        lever: n.lever,
+        info,
+        directions,
+        weak,
+        partners: n.partners,
+        quality,
+        rms_mm: noise,
+        look,
+        lead,
+    })
 }
 
 /// The part of `y` (mm on the surface) in the directions `info` knows something about.
 pub(crate) fn held_projection(info: &M6, lever: f64, y: &V6) -> V6 {
-    let scaled: M6 = std::array::from_fn(|r| std::array::from_fn(|c| info[r][c] / if r < 3 { lever } else { 1.0 } / if c < 3 { lever } else { 1.0 }));
+    let scaled: M6 = std::array::from_fn(|r| {
+        std::array::from_fn(|c| {
+            info[r][c] / if r < 3 { lever } else { 1.0 } / if c < 3 { lever } else { 1.0 }
+        })
+    });
     let (values, vectors) = eigen(&scaled);
     let mut out = [0.0; 6];
     for (v, d) in values.iter().zip(&vectors) {

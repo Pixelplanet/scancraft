@@ -47,11 +47,19 @@ impl Predicted {
         pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
         let (before_median, before_p95) = (pairs[at(0.5)].0, pairs[at(0.95)].0);
         pairs.sort_by(|a, b| a.1.total_cmp(&b.1));
-        Self { links: n, before_median, before_p95, after_median: pairs[at(0.5)].1, after_p95: pairs[at(0.95)].1 }
+        Self {
+            links: n,
+            before_median,
+            before_p95,
+            after_median: pairs[at(0.5)].1,
+            after_p95: pairs[at(0.95)].1,
+        }
     }
 
     fn better(&self, s: &Settings) -> bool {
-        self.links >= 10 && self.after_median <= s.gain_median * self.before_median && self.after_p95 <= s.gain_p95 * self.before_p95
+        self.links >= 10
+            && self.after_median <= s.gain_median * self.before_median
+            && self.after_p95 <= s.gain_p95 * self.before_p95
     }
 
     fn not_worse(&self) -> bool {
@@ -67,7 +75,13 @@ impl HoldOut {
     }
 
     pub fn better(&self, s: &Settings) -> bool {
-        !self.small_gain(s) && self.short.better(s) && if self.long.links >= 10 { self.long.better(s) } else { self.long.not_worse() }
+        !self.small_gain(s)
+            && self.short.better(s)
+            && if self.long.links >= 10 {
+                self.long.better(s)
+            } else {
+                self.long.not_worse()
+            }
     }
 }
 
@@ -83,7 +97,11 @@ fn miss_mm(l: &Link, poses: &[Pose]) -> f64 {
 /// The piece every frame belongs to when only `links` hold frames together, by the rule that makes
 /// groups: a single link between two pieces does not hold them.
 fn pieces(n: usize, links: &[Link]) -> Vec<usize> {
-    let pairs: Vec<(usize, usize)> = links.iter().filter(|l| !l.firm).map(|l| (l.a, l.b)).collect();
+    let pairs: Vec<(usize, usize)> = links
+        .iter()
+        .filter(|l| !l.firm)
+        .map(|l| (l.a, l.b))
+        .collect();
     let mut of = vec![0; n];
     for (g, frames) in groups(n, &pairs, &[]).iter().enumerate() {
         frames.iter().for_each(|&i| of[i] = g);
@@ -92,14 +110,34 @@ fn pieces(n: usize, links: &[Link]) -> Vec<usize> {
 }
 
 /// Compares `before` and `after` on hidden links of the `frames` (sorted). `None` when cancelled.
-pub fn holdout(before: &[Pose], after: &[Pose], middles: &[DVec3], frames: &[usize], links: &[Link], s: &Settings, cancel: &AtomicBool) -> Option<HoldOut> {
+pub fn holdout(
+    before: &[Pose],
+    after: &[Pose],
+    middles: &[DVec3],
+    frames: &[usize],
+    links: &[Link],
+    s: &Settings,
+    cancel: &AtomicBool,
+) -> Option<HoldOut> {
     let n = frames.len();
     let mut jobs: Vec<(bool, Vec<usize>)> = Vec::new();
     for first in 0..SHORT_EVERY {
-        jobs.push((false, (0..n).filter(|k| (k / SHORT_BLOCK) % SHORT_EVERY == first).map(|k| frames[k]).collect()));
+        jobs.push((
+            false,
+            (0..n)
+                .filter(|k| (k / SHORT_BLOCK) % SHORT_EVERY == first)
+                .map(|k| frames[k])
+                .collect(),
+        ));
     }
     for q in 0..LONG_BLOCKS {
-        jobs.push((true, (0..n).filter(|k| k * LONG_BLOCKS / n == q).map(|k| frames[k]).collect()));
+        jobs.push((
+            true,
+            (0..n)
+                .filter(|k| k * LONG_BLOCKS / n == q)
+                .map(|k| frames[k])
+                .collect(),
+        ));
     }
     let results: Vec<(bool, Vec<(f64, f64)>)> = jobs
         .par_iter()
@@ -109,28 +147,55 @@ pub fn holdout(before: &[Pose], after: &[Pose], middles: &[DVec3], frames: &[usi
                 return (*long, out);
             }
             let is_hidden = |i: usize| hidden.binary_search(&i).is_ok();
-            let rest: Vec<Link> = links.iter().filter(|l| !is_hidden(l.a) && !is_hidden(l.b)).cloned().collect();
+            let rest: Vec<Link> = links
+                .iter()
+                .filter(|l| !is_hidden(l.a) && !is_hidden(l.b))
+                .cloned()
+                .collect();
             let mut free = vec![false; before.len()];
             let shown: Vec<usize> = frames.iter().copied().filter(|i| !is_hidden(*i)).collect();
             shown[1..].iter().for_each(|&i| free[i] = true);
-            let Some(solved) = solve(after, &free, &rest, Some((before, middles, s.hold)), &s.cuts[s.cuts.len() - 1..], cancel) else {
+            let Some(solved) = solve(
+                after,
+                &free,
+                &rest,
+                Some((before, middles, s.hold)),
+                &s.cuts[s.cuts.len() - 1..],
+                cancel,
+            ) else {
                 return (*long, out);
             };
             let piece = pieces(before.len(), &rest);
             for &h in hidden {
-                let mut own: Vec<&Link> = links.iter().filter(|l| !l.firm && ((l.a == h && !is_hidden(l.b)) || (l.b == h && !is_hidden(l.a)))).collect();
+                let mut own: Vec<&Link> = links
+                    .iter()
+                    .filter(|l| {
+                        !l.firm && ((l.a == h && !is_hidden(l.b)) || (l.b == h && !is_hidden(l.a)))
+                    })
+                    .collect();
                 // Without the hidden block the rest may fall into pieces whose places to each other
                 // nothing tells: only links to one of them can be predicted.
                 let of = |l: &Link| piece[if l.a == h { l.b } else { l.a }];
                 let mut counts = std::collections::BTreeMap::new();
-                own.iter().for_each(|l| *counts.entry(of(l)).or_insert(0usize) += 1);
-                let Some((&most, _)) = counts.iter().max_by_key(|(p, c)| (**c, std::cmp::Reverse(**p))) else { continue };
+                own.iter()
+                    .for_each(|l| *counts.entry(of(l)).or_insert(0usize) += 1);
+                let Some((&most, _)) = counts
+                    .iter()
+                    .max_by_key(|(p, c)| (**c, std::cmp::Reverse(**p)))
+                else {
+                    continue;
+                };
                 own.retain(|l| of(l) == most);
                 if own.len() < 2 {
                     continue;
                 }
                 for half in 0..2 {
-                    let part = |keep: usize| own.iter().enumerate().filter(move |(k, _)| k % 2 == keep).map(|(_, l)| (*l).clone());
+                    let part = |keep: usize| {
+                        own.iter()
+                            .enumerate()
+                            .filter(move |(k, _)| k % 2 == keep)
+                            .map(|(_, l)| (*l).clone())
+                    };
                     let place: Vec<Link> = part(half).collect();
                     let mut only = vec![false; before.len()];
                     only[h] = true;
@@ -141,7 +206,11 @@ pub fn holdout(before: &[Pose], after: &[Pose], middles: &[DVec3], frames: &[usi
                         let mut poses = poses.to_vec();
                         // Both start where the links put the frame, not at a place one side favours.
                         let l = &place[0];
-                        poses[h] = if l.a == h { poses[l.b].then(&l.rel) } else { poses[l.a].then(&l.rel.inverse()) };
+                        poses[h] = if l.a == h {
+                            poses[l.b].then(&l.rel)
+                        } else {
+                            poses[l.a].then(&l.rel.inverse())
+                        };
                         let Some(p) = solve(&poses, &only, &place, None, &[1e6], cancel) else {
                             ok = false;
                             break;
@@ -162,15 +231,37 @@ pub fn holdout(before: &[Pose], after: &[Pose], middles: &[DVec3], frames: &[usi
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
-    let of = |want: bool| Predicted::of(results.iter().filter(|r| r.0 == want).flat_map(|r| r.1.iter().copied()).collect());
-    Some(HoldOut { short: of(false), long: of(true), single: Predicted::default() })
+    let of = |want: bool| {
+        Predicted::of(
+            results
+                .iter()
+                .filter(|r| r.0 == want)
+                .flat_map(|r| r.1.iter().copied())
+                .collect(),
+        )
+    };
+    Some(HoldOut {
+        short: of(false),
+        long: of(true),
+        single: Predicted::default(),
+    })
 }
 
 /// Whether frame `i` alone stands wrong among frames that are right at `poses`: placed by one half
 /// of its links to them, does it predict the other half clearly better than its own pose there?
 /// Gives the errors of the predicted links, before and after.
-pub fn single(poses: &[Pose], i: usize, others: impl Fn(usize) -> bool, links: &[Link], s: &Settings, cancel: &AtomicBool) -> Option<Vec<(f64, f64)>> {
-    let own: Vec<&Link> = links.iter().filter(|l| !l.firm && ((l.a == i && others(l.b)) || (l.b == i && others(l.a)))).collect();
+pub fn single(
+    poses: &[Pose],
+    i: usize,
+    others: impl Fn(usize) -> bool,
+    links: &[Link],
+    s: &Settings,
+    cancel: &AtomicBool,
+) -> Option<Vec<(f64, f64)>> {
+    let own: Vec<&Link> = links
+        .iter()
+        .filter(|l| !l.firm && ((l.a == i && others(l.b)) || (l.b == i && others(l.a))))
+        .collect();
     if own.len() < 6 {
         return None;
     }
@@ -178,14 +269,33 @@ pub fn single(poses: &[Pose], i: usize, others: impl Fn(usize) -> bool, links: &
     free[i] = true;
     let mut out = Vec::new();
     for half in 0..2 {
-        let part = |keep: usize| own.iter().enumerate().filter(move |(k, _)| k % 2 == keep).map(|(_, l)| (*l).clone());
+        let part = |keep: usize| {
+            own.iter()
+                .enumerate()
+                .filter(move |(k, _)| k % 2 == keep)
+                .map(|(_, l)| (*l).clone())
+        };
         let place: Vec<Link> = part(half).collect();
         let mut start = poses.to_vec();
         let l = &place[0];
-        start[i] = if l.a == i { poses[l.b].then(&l.rel) } else { poses[l.a].then(&l.rel.inverse()) };
-        let placed = solve(&start, &free, &place, None, &s.cuts[s.cuts.len() - 1..], cancel)?;
+        start[i] = if l.a == i {
+            poses[l.b].then(&l.rel)
+        } else {
+            poses[l.a].then(&l.rel.inverse())
+        };
+        let placed = solve(
+            &start,
+            &free,
+            &place,
+            None,
+            &s.cuts[s.cuts.len() - 1..],
+            cancel,
+        )?;
         out.extend(part(1 - half).map(|l| (miss_mm(&l, poses), miss_mm(&l, &placed.poses))));
     }
     let p = Predicted::of(out.clone());
-    (p.after_median <= 0.5 * p.before_median && p.after_p95 <= p.before_p95 && p.before_median - p.after_median > 2.0 * s.gain_mm).then_some(out)
+    (p.after_median <= 0.5 * p.before_median
+        && p.after_p95 <= p.before_p95
+        && p.before_median - p.after_median > 2.0 * s.gain_mm)
+        .then_some(out)
 }

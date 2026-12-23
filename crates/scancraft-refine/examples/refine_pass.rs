@@ -29,7 +29,9 @@ fn run() -> Result<(), String> {
         match a.as_str() {
             "--out" => out = Some(PathBuf::from(it.next().ok_or("--out needs a file name")?)),
             "--trace" => trace.live = true,
-            _ if a.starts_with("--") || folder.is_some() => return Err(format!("unexpected argument {a}")),
+            _ if a.starts_with("--") || folder.is_some() => {
+                return Err(format!("unexpected argument {a}"))
+            }
             _ => folder = Some(PathBuf::from(a)),
         }
     }
@@ -41,26 +43,50 @@ fn run() -> Result<(), String> {
     let times = pass_files::read_times(&folder, &frames);
     let unknown = times.iter().filter(|t| t.is_none()).count();
     if unknown > 0 {
-        println!("{unknown} of {} stored frames are not in {}: their number stands for the time.", frames.len(), pass_files::TRACKING);
+        println!(
+            "{unknown} of {} stored frames are not in {}: their number stands for the time.",
+            frames.len(),
+            pass_files::TRACKING
+        );
     }
     let stored: Vec<StoredFrame> = frames
         .iter()
         .zip(&times)
         .map(|(data, t)| {
             let (session, number, time_ms) = t.unwrap_or((0, data.id, 0));
-            StoredFrame { data, session, number, time_ms }
+            StoredFrame {
+                data,
+                session,
+                number,
+                time_ms,
+            }
         })
         .collect();
     let start = std::time::Instant::now();
-    let report = refine_pass_traced(&stored, &Settings::default(), &AtomicBool::new(false), &mut trace).map_err(|_| "cancelled")?;
-    println!("{} stored frames, {:.1} s on {} threads", frames.len(), start.elapsed().as_secs_f64(), std::thread::available_parallelism().map_or(1, usize::from));
+    let report = refine_pass_traced(
+        &stored,
+        &Settings::default(),
+        &AtomicBool::new(false),
+        &mut trace,
+    )
+    .map_err(|_| "cancelled")?;
+    println!(
+        "{} stored frames, {:.1} s on {} threads",
+        frames.len(),
+        start.elapsed().as_secs_f64(),
+        std::thread::available_parallelism().map_or(1, usize::from)
+    );
 
     let aside = report.set_aside.iter().filter(|s| **s).count();
     match &report.decision {
         Decision::Unchanged(why) => println!("Unchanged. {why}"),
         Decision::Changed => println!(
             "Changed. {aside} frames set aside, {}",
-            if report.moved { "the places of the others improved." } else { "the others left exactly where they were." }
+            if report.moved {
+                "the places of the others improved."
+            } else {
+                "the others left exactly where they were."
+            }
         ),
     }
     let l = report.links;
@@ -69,7 +95,10 @@ fn run() -> Result<(), String> {
         println!("{f}");
     }
     if let Some(h) = &report.holdout {
-        for (name, p) in [("blocks of 5 frames", h.short), ("a quarter of the pass", h.long)] {
+        for (name, p) in [
+            ("blocks of 5 frames", h.short),
+            ("a quarter of the pass", h.long),
+        ] {
             println!("Hidden {name}: {} links, median error {:.3} -> {:.3} mm, 95 % below {:.3} -> {:.3} mm", p.links, p.before_median, p.after_median, p.before_p95, p.after_p95);
         }
     }
@@ -89,7 +118,8 @@ fn run() -> Result<(), String> {
         for (name, frames) in [("before", frames.clone()), ("after", report.apply(&frames))] {
             let path = with_suffix(&out, name);
             let cloud = cloud(frames);
-            scancraft_io::ply::save_ply_binary(&cloud, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+            scancraft_io::ply::save_ply_binary(&cloud, &path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
             println!("{} ({} points)", path.display(), cloud.len());
         }
     }
@@ -102,19 +132,31 @@ fn outside(out: &Path, folder: &Path) -> Result<(), String> {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
     };
-    let real = |p: &Path| p.canonicalize().map_err(|e| format!("{}: {e}", p.display()));
+    let real = |p: &Path| {
+        p.canonicalize()
+            .map_err(|e| format!("{}: {e}", p.display()))
+    };
     if real(&parent)?.starts_with(real(folder)?) {
-        return Err("the clouds are never written into the pass folder: choose another place for --out".into());
+        return Err(
+            "the clouds are never written into the pass folder: choose another place for --out"
+                .into(),
+        );
     }
     Ok(())
 }
 
 fn with_suffix(out: &Path, name: &str) -> PathBuf {
-    let stem = out.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "cloud".into());
+    let stem = out
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "cloud".into());
     out.with_file_name(format!("{stem}-{name}.ply"))
 }
 
 fn cloud(frames: Vec<KeyframeData>) -> PointCloud {
-    let tracker = Tracker::from_keyframes(TrackerConfig::default(), frames.into_iter().map(Keyframe::from_data).collect());
+    let tracker = Tracker::from_keyframes(
+        TrackerConfig::default(),
+        frames.into_iter().map(Keyframe::from_data).collect(),
+    );
     PointCloud::from_points(tracker.fused_points())
 }

@@ -11,24 +11,40 @@ pub struct Pose {
 }
 
 impl Pose {
-    pub const IDENTITY: Self = Self { q: DQuat::IDENTITY, t: DVec3::ZERO };
+    pub const IDENTITY: Self = Self {
+        q: DQuat::IDENTITY,
+        t: DVec3::ZERO,
+    };
 
     pub fn of(t: &Transform) -> Self {
-        Self { q: t.rotation.as_dquat().normalize(), t: t.translation.as_dvec3() }
+        Self {
+            q: t.rotation.as_dquat().normalize(),
+            t: t.translation.as_dvec3(),
+        }
     }
 
     pub fn to_transform(&self) -> Transform {
-        Transform { rotation: self.q.as_quat().normalize(), translation: self.t.as_vec3(), scale: Vec3::ONE }
+        Transform {
+            rotation: self.q.as_quat().normalize(),
+            translation: self.t.as_vec3(),
+            scale: Vec3::ONE,
+        }
     }
 
     pub fn inverse(&self) -> Self {
         let q = self.q.conjugate();
-        Self { q, t: -(q * self.t) }
+        Self {
+            q,
+            t: -(q * self.t),
+        }
     }
 
     /// `self` after `b`.
     pub fn then(&self, b: &Pose) -> Self {
-        Self { q: (self.q * b.q).normalize(), t: self.q * b.t + self.t }
+        Self {
+            q: (self.q * b.q).normalize(),
+            t: self.q * b.t + self.t,
+        }
     }
 
     pub fn apply(&self, p: DVec3) -> DVec3 {
@@ -42,7 +58,10 @@ impl Pose {
     /// The motion that turns by `x[0..3]` (radians) about `pivot` and then moves by `x[3..6]`.
     pub fn small(x: &V6, pivot: DVec3) -> Self {
         let q = DQuat::from_scaled_axis(DVec3::new(x[0], x[1], x[2]));
-        Self { q, t: pivot + DVec3::new(x[3], x[4], x[5]) - q * pivot }
+        Self {
+            q,
+            t: pivot + DVec3::new(x[3], x[4], x[5]) - q * pivot,
+        }
     }
 
     /// The inverse of [`Pose::small`]: turn (radians) and shift of `pivot`.
@@ -84,7 +103,8 @@ pub fn dot(a: &V6, b: &V6) -> f64 {
 
 /// `aᵀ m b`.
 pub fn congruent(a: &M6, m: &M6, b: &M6) -> M6 {
-    let mb: M6 = std::array::from_fn(|r| std::array::from_fn(|c| (0..6).map(|k| m[r][k] * b[k][c]).sum()));
+    let mb: M6 =
+        std::array::from_fn(|r| std::array::from_fn(|c| (0..6).map(|k| m[r][k] * b[k][c]).sum()));
     std::array::from_fn(|r| std::array::from_fn(|c| (0..6).map(|k| a[k][r] * mb[k][c]).sum()))
 }
 
@@ -94,7 +114,10 @@ pub fn eigen(m: &M6) -> (V6, [V6; 6]) {
     let mut a = *m;
     let mut v: M6 = std::array::from_fn(|r| std::array::from_fn(|c| f64::from(r == c)));
     for _ in 0..40 {
-        let off: f64 = (0..6).flat_map(|r| (r + 1..6).map(move |c| (r, c))).map(|(r, c)| a[r][c] * a[r][c]).sum();
+        let off: f64 = (0..6)
+            .flat_map(|r| (r + 1..6).map(move |c| (r, c)))
+            .map(|(r, c)| a[r][c] * a[r][c])
+            .sum();
         let scale: f64 = (0..6).map(|r| a[r][r] * a[r][r]).sum();
         if off <= 1e-26 * scale.max(1e-300) {
             break;
@@ -105,7 +128,8 @@ pub fn eigen(m: &M6) -> (V6, [V6; 6]) {
                     continue;
                 }
                 let theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
-                let t = if theta >= 0.0 { 1.0 } else { -1.0 } / (theta.abs() + (theta * theta + 1.0).sqrt());
+                let t = if theta >= 0.0 { 1.0 } else { -1.0 }
+                    / (theta.abs() + (theta * theta + 1.0).sqrt());
                 let c = 1.0 / (t * t + 1.0).sqrt();
                 let s = t * c;
                 for row in &mut a {
@@ -128,7 +152,10 @@ pub fn eigen(m: &M6) -> (V6, [V6; 6]) {
     }
     let mut order = [0, 1, 2, 3, 4, 5];
     order.sort_by(|&x, &y| a[x][x].total_cmp(&a[y][y]));
-    (order.map(|k| a[k][k]), order.map(|k| std::array::from_fn(|r| v[r][k])))
+    (
+        order.map(|k| a[k][k]),
+        order.map(|k| std::array::from_fn(|r| v[r][k])),
+    )
 }
 
 /// Dot product in eight lanes, so that the compiler can use vector instructions.
@@ -148,14 +175,20 @@ fn product(a: &[f64], b: &[f64]) -> f64 {
 pub fn cholesky_solve(a: &mut [f64], b: &mut [f64], n: usize) -> bool {
     debug_assert!(a.len() == n * n && b.len() == n);
     // First column with a value in each row: a pose graph is sparse, and rows stay empty before it.
-    let first: Vec<usize> = (0..n).map(|r| (0..=r).find(|&c| a[r * n + c] != 0.0).unwrap_or(r)).collect();
+    let first: Vec<usize> = (0..n)
+        .map(|r| (0..=r).find(|&c| a[r * n + c] != 0.0).unwrap_or(r))
+        .collect();
     for r in 0..n {
         let (done, rest) = a.split_at_mut(r * n);
         let row = &mut rest[..n];
         for c in first[r]..r {
             let other = &done[c * n..c * n + c + 1];
             let from = first[r].max(first[c]);
-            let s = if from < c { product(&row[from..c], &other[from..c]) } else { 0.0 };
+            let s = if from < c {
+                product(&row[from..c], &other[from..c])
+            } else {
+                0.0
+            };
             row[c] = (row[c] - s) / other[c];
         }
         let s: f64 = row[first[r]..r].iter().map(|x| x * x).sum();
@@ -187,12 +220,20 @@ mod tests {
     #[test]
     fn eigen_and_cholesky_solve_a_known_system() {
         // A = B Bᵀ + I for a made-up B.
-        let b: M6 = std::array::from_fn(|r| std::array::from_fn(|c| ((r * 7 + c * 3) % 5) as f64 - 1.7));
-        let a: M6 = std::array::from_fn(|r| std::array::from_fn(|c| (0..6).map(|k| b[r][k] * b[c][k]).sum::<f64>() + f64::from(r == c)));
+        let b: M6 =
+            std::array::from_fn(|r| std::array::from_fn(|c| ((r * 7 + c * 3) % 5) as f64 - 1.7));
+        let a: M6 = std::array::from_fn(|r| {
+            std::array::from_fn(|c| {
+                (0..6).map(|k| b[r][k] * b[c][k]).sum::<f64>() + f64::from(r == c)
+            })
+        });
         let (values, vectors) = eigen(&a);
         for (value, vector) in values.iter().zip(&vectors) {
             let av = mul(&a, vector);
-            assert!(av.iter().zip(vector).all(|(x, y)| (x - value * y).abs() < 1e-9));
+            assert!(av
+                .iter()
+                .zip(vector)
+                .all(|(x, y)| (x - value * y).abs() < 1e-9));
             assert!((dot(vector, vector) - 1.0).abs() < 1e-12);
         }
         assert!(values.windows(2).all(|w| w[0] <= w[1]));
@@ -200,7 +241,10 @@ mod tests {
         let mut x = mul(&a, &want).to_vec();
         let mut flat: Vec<f64> = a.iter().flatten().copied().collect();
         assert!(cholesky_solve(&mut flat, &mut x, 6));
-        assert!(x.iter().zip(&want).all(|(x, y)| (x - y).abs() < 1e-9), "{x:?}");
+        assert!(
+            x.iter().zip(&want).all(|(x, y)| (x - y).abs() < 1e-9),
+            "{x:?}"
+        );
         let mut bad = vec![0.0; 36];
         assert!(!cholesky_solve(&mut bad, &mut [0.0; 6], 6));
     }
@@ -210,6 +254,9 @@ mod tests {
         let pivot = DVec3::new(10.0, 300.0, -20.0);
         let x = [0.02, -0.01, 0.03, 1.0, -2.0, 0.5];
         let back = Pose::small(&x, pivot).small_of(pivot);
-        assert!(x.iter().zip(&back).all(|(a, b)| (a - b).abs() < 1e-12), "{back:?}");
+        assert!(
+            x.iter().zip(&back).all(|(a, b)| (a - b).abs() < 1e-12),
+            "{back:?}"
+        );
     }
 }

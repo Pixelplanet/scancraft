@@ -47,11 +47,23 @@ impl Near {
             }
         }
         let depth = points.iter().map(|p| p.y).sum::<f32>() / points.len().max(1) as f32;
-        let widest = if points.is_empty() { 0.0 } else { (high[0] - low[0]).max(high[1] - low[1]) };
+        let widest = if points.is_empty() {
+            0.0
+        } else {
+            (high[0] - low[0]).max(high[1] - low[1])
+        };
         // At most 1000 cells across, whatever the points are.
         let size = (CELL_MM / depth.max(1.0)).max(widest / 1000.0);
-        let cells = std::array::from_fn(|k| if points.is_empty() { 1 } else { ((high[k] - low[k]) / size) as usize + 1 });
-        let cell = |r: &[f32; 2]| ((r[1] - low[1]) / size) as usize * cells[0] + ((r[0] - low[0]) / size) as usize;
+        let cells = std::array::from_fn(|k| {
+            if points.is_empty() {
+                1
+            } else {
+                ((high[k] - low[k]) / size) as usize + 1
+            }
+        });
+        let cell = |r: &[f32; 2]| {
+            ((r[1] - low[1]) / size) as usize * cells[0] + ((r[0] - low[0]) / size) as usize
+        };
         let mut start = vec![0u32; cells[0] * cells[1] + 1];
         for r in &rays {
             start[cell(r) + 1] += 1;
@@ -66,7 +78,13 @@ impl Near {
             sorted[*at as usize] = (*p, i as u32);
             *at += 1;
         }
-        Self { points: sorted, start, low, cells, size }
+        Self {
+            points: sorted,
+            start,
+            low,
+            cells,
+            size,
+        }
     }
 
     /// (squared distance, place) of the nearest point no farther than `reach`; of equally near ones
@@ -79,14 +97,20 @@ impl Near {
         // A point within `reach` lies at least this deep, and its ray differs by at most this much.
         let side = |k: usize| reach * (1.0 + r[k].abs()) / (p.y - reach) + 1e-6;
         let range = |k: usize| {
-            let (from, to) = ((r[k] - side(k) - self.low[k]) / self.size, (r[k] + side(k) - self.low[k]) / self.size);
-            (to >= 0.0 && from < self.cells[k] as f32).then(|| (from.max(0.0) as usize, (to as usize).min(self.cells[k] - 1)))
+            let (from, to) = (
+                (r[k] - side(k) - self.low[k]) / self.size,
+                (r[k] + side(k) - self.low[k]) / self.size,
+            );
+            (to >= 0.0 && from < self.cells[k] as f32)
+                .then(|| (from.max(0.0) as usize, (to as usize).min(self.cells[k] - 1)))
         };
         let ((x0, x1), (y0, y1)) = (range(0)?, range(1)?);
         let mut best = (reach * reach, usize::MAX);
         for y in y0..=y1 {
             let row = y * self.cells[0];
-            for (q, i) in &self.points[self.start[row + x0] as usize..self.start[row + x1 + 1] as usize] {
+            for (q, i) in
+                &self.points[self.start[row + x0] as usize..self.start[row + x1 + 1] as usize]
+            {
                 let d = q.distance_squared(p);
                 if d < best.0 || (d == best.0 && (*i as usize) < best.1) {
                     best = (d, *i as usize);
@@ -111,23 +135,43 @@ pub enum Sight {
 impl<'a> Frame<'a> {
     pub fn new(data: &'a KeyframeData) -> Self {
         let unpack = |v: &[([f32; 3], [i8; 3])]| -> Vec<(Vec3, Vec3)> {
-            v.iter().map(|(p, n)| (Vec3::from(*p), Vec3::new(n[0] as f32, n[1] as f32, n[2] as f32).normalize_or_zero())).filter(|(p, n)| p.is_finite() && p.y > 1.0 && *n != Vec3::ZERO).collect()
+            v.iter()
+                .map(|(p, n)| {
+                    (
+                        Vec3::from(*p),
+                        Vec3::new(n[0] as f32, n[1] as f32, n[2] as f32).normalize_or_zero(),
+                    )
+                })
+                .filter(|(p, n)| p.is_finite() && p.y > 1.0 && *n != Vec3::ZERO)
+                .collect()
         };
         // `points` may hold surface of earlier frames, carried along by a guessed pose; the
         // registration sample is the frame's own measurement.
         let sample = if data.registration.is_empty() {
-            VoxelMap::from_points(SAMPLE_MM, unpack(&data.points)).surfels().iter().map(|s| (s.position, s.normal)).collect()
+            VoxelMap::from_points(SAMPLE_MM, unpack(&data.points))
+                .surfels()
+                .iter()
+                .map(|s| (s.position, s.normal))
+                .collect()
         } else {
             unpack(&data.registration)
         };
         let (points, normals): (Vec<Vec3>, Vec<Vec3>) = sample.into_iter().unzip();
         let centre = points.iter().copied().sum::<Vec3>() / points.len().max(1) as f32;
-        Self { near: Near::new(&points), points, normals, view: data.view.as_ref(), centre }
+        Self {
+            near: Near::new(&points),
+            points,
+            normals,
+            view: data.view.as_ref(),
+            centre,
+        }
     }
 
     /// `p` and its normal `n` are in this frame's sensor frame.
     pub fn sight(&self, p: Vec3, n: Vec3, margin: &Margin) -> Sight {
-        let Some(view) = self.view else { return Sight::Unknown };
+        let Some(view) = self.view else {
+            return Sight::Unknown;
+        };
         if p.y <= 1.0 {
             return Sight::Unknown;
         }
@@ -170,7 +214,12 @@ pub struct Margin {
 
 impl Default for Margin {
     fn default() -> Self {
-        Self { base_mm: 2.0, per_mm: 0.003, behind_mm: 6.0, min_facing: 0.3 }
+        Self {
+            base_mm: 2.0,
+            per_mm: 0.003,
+            behind_mm: 6.0,
+            min_facing: 0.3,
+        }
     }
 }
 
@@ -188,18 +237,37 @@ mod tests {
     #[test]
     fn the_nearest_point_is_the_one_a_tree_finds() {
         let mut rng = Rng::new(3);
-        let points: Vec<Vec3> = (0..3000).map(|_| Vec3::new(rng.unit() * 160.0 - 80.0, 250.0 + rng.unit() * 90.0, rng.unit() * 140.0 - 70.0)).collect();
+        let points: Vec<Vec3> = (0..3000)
+            .map(|_| {
+                Vec3::new(
+                    rng.unit() * 160.0 - 80.0,
+                    250.0 + rng.unit() * 90.0,
+                    rng.unit() * 140.0 - 70.0,
+                )
+            })
+            .collect();
         let (near, tree) = (Near::new(&points), Index::new(points.clone()));
         let mut found = 0;
         for reach in [3.0f32, 6.0, 15.0] {
             for _ in 0..3000 {
-                let p = Vec3::new(rng.unit() * 200.0 - 100.0, 240.0 + rng.unit() * 110.0, rng.unit() * 180.0 - 90.0);
+                let p = Vec3::new(
+                    rng.unit() * 200.0 - 100.0,
+                    240.0 + rng.unit() * 110.0,
+                    rng.unit() * 180.0 - 90.0,
+                );
                 let want = tree.nearest(p).filter(|(d, _)| *d <= reach * reach);
-                assert_eq!(near.nearest(p, reach).map(|n| n.0), want.map(|w| w.0), "{p}");
+                assert_eq!(
+                    near.nearest(p, reach).map(|n| n.0),
+                    want.map(|w| w.0),
+                    "{p}"
+                );
                 found += usize::from(want.is_some());
             }
         }
         assert!(found > 1000, "{found}");
-        assert_eq!(Near::new(&[]).nearest(Vec3::new(0.0, 300.0, 0.0), 3.0), None);
+        assert_eq!(
+            Near::new(&[]).nearest(Vec3::new(0.0, 300.0, 0.0), 3.0),
+            None
+        );
     }
 }

@@ -81,7 +81,11 @@ impl Default for Settings {
             cuts: vec![300.0, 60.0, 12.0, 5.0],
             agreeing: 0.3,
             weak_mm: 0.5,
-            hold: Hold { mm: 0.5, cut: 4.0, lever: 50.0 },
+            hold: Hold {
+                mm: 0.5,
+                cut: 4.0,
+                lever: 50.0,
+            },
             group_pairs: 60,
             min_judged: 300,
             contradict_through: 0.01,
@@ -160,7 +164,11 @@ impl Report {
         frames
             .iter()
             .enumerate()
-            .map(|(i, f)| KeyframeData { pose: self.poses[i], discarded: f.discarded || self.set_aside[i], ..f.clone() })
+            .map(|(i, f)| KeyframeData {
+                pose: self.poses[i],
+                discarded: f.discarded || self.set_aside[i],
+                ..f.clone()
+            })
             .collect()
     }
 }
@@ -185,7 +193,13 @@ fn overlap(a: &Frame, b: &Frame, rel: &Pose, s: &Settings) -> f64 {
     let step = a.points.len().div_ceil(80).max(1);
     let (mut shared, mut all) = (0usize, 0usize);
     for k in (0..a.points.len()).step_by(step) {
-        shared += usize::from(b.sight(turn * a.points[k] + shift, turn * a.normals[k], &s.pair.margin) != Sight::Unknown);
+        shared += usize::from(
+            b.sight(
+                turn * a.points[k] + shift,
+                turn * a.normals[k],
+                &s.pair.margin,
+            ) != Sight::Unknown,
+        );
         all += 1;
     }
     shared as f64 / all.max(1) as f64
@@ -196,12 +210,18 @@ fn spread<T: Copy>(list: &[T], count: usize) -> Vec<T> {
     if list.len() <= count {
         return list.to_vec();
     }
-    (0..count).map(|k| list[k * (list.len() - 1) / (count - 1).max(1)]).collect()
+    (0..count)
+        .map(|k| list[k * (list.len() - 1) / (count - 1).max(1)])
+        .collect()
 }
 
 impl Pass<'_> {
     fn cancelled(&self) -> Result<(), Cancelled> {
-        if self.cancel.load(Ordering::Relaxed) { Err(Cancelled) } else { Ok(()) }
+        if self.cancel.load(Ordering::Relaxed) {
+            Err(Cancelled)
+        } else {
+            Ok(())
+        }
     }
 
     fn rel(&self, poses: &[Pose], a: usize, b: usize) -> Pose {
@@ -217,7 +237,9 @@ impl Pass<'_> {
                 (i + 1..n)
                     .filter(|&j| {
                         let rel = self.rel(poses, i, j);
-                        rel.angle_deg() <= self.s.max_turn_deg && overlap(&self.frames[i], &self.frames[j], &rel, self.s) >= self.s.min_overlap
+                        rel.angle_deg() <= self.s.max_turn_deg
+                            && overlap(&self.frames[i], &self.frames[j], &rel, self.s)
+                                >= self.s.min_overlap
                     })
                     .collect()
             })
@@ -231,18 +253,35 @@ impl Pass<'_> {
         for (i, all) in neighbours.iter().enumerate() {
             let near = |j: &&usize| matches!(**j - i, 1 | 2 | 4 | 8);
             pairs.extend(all.iter().filter(near).map(|&j| (i, j)));
-            let far: Vec<usize> = all.iter().copied().filter(|j| j - i > 4 && j - i != 8).collect();
-            pairs.extend(spread(&far, self.s.far_partners).into_iter().map(|j| (i, j)));
+            let far: Vec<usize> = all
+                .iter()
+                .copied()
+                .filter(|j| j - i > 4 && j - i != 8)
+                .collect();
+            pairs.extend(
+                spread(&far, self.s.far_partners)
+                    .into_iter()
+                    .map(|j| (i, j)),
+            );
         }
         pairs
     }
 
-    fn register(&self, poses: &[Pose], pairs: &[(usize, usize)]) -> Result<Vec<Option<Pair>>, Cancelled> {
+    fn register(
+        &self,
+        poses: &[Pose],
+        pairs: &[(usize, usize)],
+    ) -> Result<Vec<Option<Pair>>, Cancelled> {
         let found = pairs
             .par_iter()
             .map(|&(a, b)| {
                 self.cancelled()?;
-                Ok(register(&self.frames[a], &self.frames[b], &self.rel(poses, a, b), &self.s.pair))
+                Ok(register(
+                    &self.frames[a],
+                    &self.frames[b],
+                    &self.rel(poses, a, b),
+                    &self.s.pair,
+                ))
             })
             .collect::<Result<Vec<_>, Cancelled>>()?;
         Ok(found)
@@ -266,11 +305,23 @@ impl Pass<'_> {
             .copied()
             .filter(|&(i, j)| {
                 let rel = self.rel(poses, i, j);
-                overlap(&self.frames[i], &self.frames[j], &rel, self.s) >= self.s.min_overlap || overlap(&self.frames[j], &self.frames[i], &rel.inverse(), self.s) >= self.s.min_overlap
+                overlap(&self.frames[i], &self.frames[j], &rel, self.s) >= self.s.min_overlap
+                    || overlap(&self.frames[j], &self.frames[i], &rel.inverse(), self.s)
+                        >= self.s.min_overlap
             })
             .collect();
         shared = spread(&shared, self.s.group_pairs);
-        let looks: Vec<(Look, f64)> = shared.par_iter().map(|&(i, j)| look(&self.frames[i], &self.frames[j], &self.rel(poses, i, j), &self.s.pair)).collect();
+        let looks: Vec<(Look, f64)> = shared
+            .par_iter()
+            .map(|&(i, j)| {
+                look(
+                    &self.frames[i],
+                    &self.frames[j],
+                    &self.rel(poses, i, j),
+                    &self.s.pair,
+                )
+            })
+            .collect();
         let mut e = Evidence::default();
         for (l, quality) in looks {
             let (through, judged) = l.total();
@@ -303,7 +354,11 @@ impl Evidence {
 
     fn contradicts(&self, s: &Settings, usual: &Usual) -> bool {
         let through = self.conflict() - 2.0 * usual.through;
-        self.judged >= s.min_judged && (through > s.contradict_through_alone || self.quality() < s.contradict_quality_alone * usual.quality || (through > s.contradict_through && self.quality() < s.contradict_quality * usual.quality))
+        self.judged >= s.min_judged
+            && (through > s.contradict_through_alone
+                || self.quality() < s.contradict_quality_alone * usual.quality
+                || (through > s.contradict_through
+                    && self.quality() < s.contradict_quality * usual.quality))
     }
 }
 
@@ -320,7 +375,11 @@ struct Between {
 /// it, and two groups with three agreeing links between different frames are one. Pairs `against`
 /// saw through each other: where there are more than one for every `FOR_ONE_AGAINST` links, the
 /// links are the chance of a part that looks alike from two sides.
-pub(crate) fn groups(n: usize, links: &[(usize, usize)], against: &[(usize, usize)]) -> Vec<Vec<usize>> {
+pub(crate) fn groups(
+    n: usize,
+    links: &[(usize, usize)],
+    against: &[(usize, usize)],
+) -> Vec<Vec<usize>> {
     const FOR_ONE_AGAINST: usize = 4;
     let list = |pairs: &[(usize, usize)]| {
         let mut near: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -338,7 +397,12 @@ pub(crate) fn groups(n: usize, links: &[(usize, usize)], against: &[(usize, usiz
         if of[a] != usize::MAX || of[b] != usize::MAX {
             continue;
         }
-        let Some(&c) = near[a].iter().find(|c| near[b].contains(c) && of[**c] == usize::MAX) else { continue };
+        let Some(&c) = near[a]
+            .iter()
+            .find(|c| near[b].contains(c) && of[**c] == usize::MAX)
+        else {
+            continue;
+        };
         let g = count;
         count += 1;
         let mut open = vec![a, b, c];
@@ -395,7 +459,15 @@ pub(crate) fn groups(n: usize, links: &[(usize, usize)], against: &[(usize, usiz
             }
         }
         // The best linked first.
-        let joined = between.iter().filter(|(_, e)| e.links >= 3 && e.from.len() >= 2 && e.to.len() >= 2 && e.against * FOR_ONE_AGAINST <= e.links).max_by_key(|(k, e)| (e.links, std::cmp::Reverse(**k)));
+        let joined = between
+            .iter()
+            .filter(|(_, e)| {
+                e.links >= 3
+                    && e.from.len() >= 2
+                    && e.to.len() >= 2
+                    && e.against * FOR_ONE_AGAINST <= e.links
+            })
+            .max_by_key(|(k, e)| (e.links, std::cmp::Reverse(**k)));
         let Some((&(g, h), _)) = joined else { break };
         let more = std::mem::take(&mut out[h]);
         out[g].extend(more);
@@ -407,7 +479,16 @@ pub(crate) fn groups(n: usize, links: &[(usize, usize)], against: &[(usize, usiz
 }
 
 fn link_of(pair: &Pair, a: usize, b: usize) -> Link {
-    Link { a, b, rel: pair.rel, pivot: pair.pivot, lever: pair.lever, info: pair.info, loose_info: pair.loose_info, firm: false }
+    Link {
+        a,
+        b,
+        rel: pair.rel,
+        pivot: pair.pivot,
+        lever: pair.lever,
+        info: pair.info,
+        loose_info: pair.loose_info,
+        firm: false,
+    }
 }
 
 /// The stored relative pose of neighbours, only in the directions their surface does not hold.
@@ -418,7 +499,16 @@ fn weak_link(pair: &Pair, a: usize, b: usize, stored: Pose, mm: f64) -> Option<L
         add_outer(&mut info, &v, 1.0 / (mm * mm));
     }
     mirror(&mut info);
-    (pair.weak > 0).then_some(Link { a, b, rel: stored, pivot: pair.pivot, lever: pair.lever, info, loose_info: info, firm: true })
+    (pair.weak > 0).then_some(Link {
+        a,
+        b,
+        rel: stored,
+        pivot: pair.pivot,
+        lever: pair.lever,
+        info,
+        loose_info: info,
+        firm: true,
+    })
 }
 
 /// A link's information about its frames as a motion in the world about `middle`.
@@ -432,7 +522,17 @@ fn in_world(l: &Link, poses: &[Pose], middle: DVec3) -> M6 {
         let (t, v) = (back * turn, back * (shift + turn.cross(r)));
         [t.x, t.y, t.z, v.x, v.y, v.z]
     });
-    std::array::from_fn(|r| std::array::from_fn(|c| (0..6).map(|a| (0..6).map(|b| j[r][a] * l.loose_info[a][b] * j[c][b]).sum::<f64>()).sum()))
+    std::array::from_fn(|r| {
+        std::array::from_fn(|c| {
+            (0..6)
+                .map(|a| {
+                    (0..6)
+                        .map(|b| j[r][a] * l.loose_info[a][b] * j[c][b])
+                        .sum::<f64>()
+                })
+                .sum()
+        })
+    })
 }
 
 /// How far a surface `lever` mm around the pivot moves between two poses of a frame, mm.
@@ -466,7 +566,11 @@ pub struct Trace {
 
 impl Default for Trace {
     fn default() -> Self {
-        Self { lines: Vec::new(), live: false, start: std::time::Instant::now() }
+        Self {
+            lines: Vec::new(),
+            live: false,
+            start: std::time::Instant::now(),
+        }
     }
 }
 
@@ -481,25 +585,55 @@ impl Trace {
 }
 
 /// Checks a finished pass. See the crate's text for what it does and when it refuses.
-pub fn refine_pass(stored: &[StoredFrame], s: &Settings, cancel: &AtomicBool) -> Result<Report, Cancelled> {
+pub fn refine_pass(
+    stored: &[StoredFrame],
+    s: &Settings,
+    cancel: &AtomicBool,
+) -> Result<Report, Cancelled> {
     refine_pass_traced(stored, s, cancel, &mut Trace::default())
 }
 
-pub fn refine_pass_traced(stored: &[StoredFrame], s: &Settings, cancel: &AtomicBool, trace: &mut Trace) -> Result<Report, Cancelled> {
+pub fn refine_pass_traced(
+    stored: &[StoredFrame],
+    s: &Settings,
+    cancel: &AtomicBool,
+    trace: &mut Trace,
+) -> Result<Report, Cancelled> {
     let refuse = |reason: &str| Ok(unchanged(stored, reason));
     if stored.iter().any(|f| !f.data.discarded && !f.data.keyframe) {
         return refuse("This pass holds frames that were placed by markers or laser lines, and only passes placed by shape or colour can be checked.");
     }
-    let kept: Vec<usize> = (0..stored.len()).filter(|&i| !stored[i].data.discarded).collect();
+    let kept: Vec<usize> = (0..stored.len())
+        .filter(|&i| !stored[i].data.discarded)
+        .collect();
     if kept.len() < s.min_frames {
         return refuse("The pass has too few stored frames to check them against each other.");
     }
-    if kept.iter().filter(|&&i| stored[i].data.view.is_none()).count() * 10 > kept.len() {
+    if kept
+        .iter()
+        .filter(|&&i| stored[i].data.view.is_none())
+        .count()
+        * 10
+        > kept.len()
+    {
         return refuse("The pass was saved without the free space its frames saw, so contradictions cannot be found.");
     }
-    let frames: Vec<Frame> = kept.par_iter().map(|&i| Frame::new(stored[i].data)).collect();
-    let poses: Vec<Pose> = kept.iter().map(|&i| Pose::of(&stored[i].data.pose)).collect();
-    let pass = Pass { stored, kept, frames, poses, s, cancel };
+    let frames: Vec<Frame> = kept
+        .par_iter()
+        .map(|&i| Frame::new(stored[i].data))
+        .collect();
+    let poses: Vec<Pose> = kept
+        .iter()
+        .map(|&i| Pose::of(&stored[i].data.pose))
+        .collect();
+    let pass = Pass {
+        stored,
+        kept,
+        frames,
+        poses,
+        s,
+        cancel,
+    };
     run(&pass, trace)
 }
 
@@ -523,13 +657,23 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
         pairs.retain(|p| match done.binary_search(p) {
             Err(_) => true,
             // A pair without a link gets a second try from where the solution put it.
-            Ok(_) => !links.iter().any(|l| (l.a, l.b) == *p) && moved_mm(&pass.rel(&pass.poses, p.0, p.1), &pass.rel(&poses, p.0, p.1), pass.frames[p.0].centre.as_dvec3(), s.hold.lever) > s.pair.different_mm,
+            Ok(_) => {
+                !links.iter().any(|l| (l.a, l.b) == *p)
+                    && moved_mm(
+                        &pass.rel(&pass.poses, p.0, p.1),
+                        &pass.rel(&poses, p.0, p.1),
+                        pass.frames[p.0].centre.as_dvec3(),
+                        s.hold.lever,
+                    ) > s.pair.different_mm
+            }
         });
         pass.cancelled()?;
         trace.say(format!("round {round}: {} pairs chosen", pairs.len()));
         let found = pass.register(&poses, &pairs)?;
         trace.say(format!("round {round}: registered"));
-        let limits = usual.get_or_insert_with(|| Usual::of(&pairs, &found)).limits(&s.pair);
+        let limits = usual
+            .get_or_insert_with(|| Usual::of(&pairs, &found))
+            .limits(&s.pair);
         for (&(a, b), pair) in pairs.iter().zip(&found) {
             let Some(pair) = pair else { continue };
             if pair.look.conflict() > limits.max_through {
@@ -540,7 +684,13 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
                 counts.sound += 1;
                 links.push(link_of(pair, a, b));
                 if b == a + 1 {
-                    links.extend(weak_link(pair, a, b, pass.rel(&pass.poses, a, b), s.weak_mm));
+                    links.extend(weak_link(
+                        pair,
+                        a,
+                        b,
+                        pass.rel(&pass.poses, a, b),
+                        s.weak_mm,
+                    ));
                 }
             }
         }
@@ -563,30 +713,84 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
         done.dedup();
 
         // Solve each part that hangs together, its first frame held.
-        let linked: Vec<(usize, usize)> = links.iter().filter(|l| !l.firm).map(|l| (l.a, l.b)).collect();
+        let linked: Vec<(usize, usize)> = links
+            .iter()
+            .filter(|l| !l.firm)
+            .map(|l| (l.a, l.b))
+            .collect();
         for part in groups(n, &linked, &[]).into_iter().filter(|p| p.len() > 1) {
             let mut free = vec![false; n];
             part[1..].iter().for_each(|&i| free[i] = true);
             let inside = |i: usize| part.binary_search(&i).is_ok();
-            let own: Vec<Link> = links.iter().filter(|l| inside(l.a) && inside(l.b)).cloned().collect();
+            let own: Vec<Link> = links
+                .iter()
+                .filter(|l| inside(l.a) && inside(l.b))
+                .cloned()
+                .collect();
             pass.cancelled()?;
-            trace.say(format!("solving {} frames, {} links", part.len(), own.len()));
-            let Some(solved) = solve(&poses, &free, &own, Some((&pass.poses, &middles, s.hold)), &s.cuts, pass.cancel) else {
+            trace.say(format!(
+                "solving {} frames, {} links",
+                part.len(),
+                own.len()
+            ));
+            let Some(solved) = solve(
+                &poses,
+                &free,
+                &own,
+                Some((&pass.poses, &middles, s.hold)),
+                &s.cuts,
+                pass.cancel,
+            ) else {
                 pass.cancelled()?;
                 continue;
             };
             trace.say(format!("{} rounds", solved.rounds));
             poses = solved.poses;
         }
-        let agreeing: Vec<(usize, usize)> = links.iter().filter(|l| !l.firm && agrees(l, &poses, s)).map(|l| (l.a, l.b)).collect();
+        let agreeing: Vec<(usize, usize)> = links
+            .iter()
+            .filter(|l| !l.firm && agrees(l, &poses, s))
+            .map(|l| (l.a, l.b))
+            .collect();
         counts.agreeing = agreeing.len();
-        let against: Vec<bool> = doubted.par_iter().map(|&(a, b)| look(&pass.frames[a], &pass.frames[b], &pass.rel(&poses, a, b), &s.pair).0.conflict() > limits.max_through).collect();
-        let against: Vec<(usize, usize)> = doubted.iter().zip(against).filter(|(_, a)| *a).map(|(p, _)| *p).collect();
-        trace.say(format!("{} pairs saw through each other, {} still do", doubted.len(), against.len()));
+        let against: Vec<bool> = doubted
+            .par_iter()
+            .map(|&(a, b)| {
+                look(
+                    &pass.frames[a],
+                    &pass.frames[b],
+                    &pass.rel(&poses, a, b),
+                    &s.pair,
+                )
+                .0
+                .conflict()
+                    > limits.max_through
+            })
+            .collect();
+        let against: Vec<(usize, usize)> = doubted
+            .iter()
+            .zip(against)
+            .filter(|(_, a)| *a)
+            .map(|(p, _)| *p)
+            .collect();
+        trace.say(format!(
+            "{} pairs saw through each other, {} still do",
+            doubted.len(),
+            against.len()
+        ));
         parts = groups(n, &agreeing, &against);
-        trace.say(format!("round {round}: {} pairs, {} links, {} agreeing, parts {:?}", pairs.len(), links.len(), agreeing.len(), parts.iter().map(|p| (p[0], p.len())).collect::<Vec<_>>()));
+        trace.say(format!(
+            "round {round}: {} pairs, {} links, {} agreeing, parts {:?}",
+            pairs.len(),
+            links.len(),
+            agreeing.len(),
+            parts.iter().map(|p| (p[0], p.len())).collect::<Vec<_>>()
+        ));
     }
-    let usual = usual.unwrap_or(Usual { quality: 1.0, through: 0.0 });
+    let usual = usual.unwrap_or(Usual {
+        quality: 1.0,
+        through: 0.0,
+    });
     trace.say(format!("{usual:?}"));
     finish(pass, poses, links, parts, counts, usual, trace)
 }
@@ -604,17 +808,29 @@ pub struct Usual {
 impl Usual {
     /// (If most neighbours were wrong, the pass would give few sound links and be refused.)
     pub fn of(pairs: &[(usize, usize)], found: &[Option<Pair>]) -> Self {
-        let near: Vec<&Pair> = pairs.iter().zip(found).filter(|((a, b), _)| b - a == 1).filter_map(|(_, p)| p.as_ref()).collect();
+        let near: Vec<&Pair> = pairs
+            .iter()
+            .zip(found)
+            .filter(|((a, b), _)| b - a == 1)
+            .filter_map(|(_, p)| p.as_ref())
+            .collect();
         let at = |part: f64, f: &dyn Fn(&Pair) -> f64| {
             let mut v: Vec<f64> = near.iter().map(|p| f(p)).collect();
             v.sort_by(f64::total_cmp);
             v.get((v.len() as f64 * part) as usize).copied()
         };
-        Self { quality: at(0.5, &|p| p.quality).unwrap_or(1.0), through: at(0.8, &|p| p.look.conflict()).unwrap_or(0.0).min(0.02) }
+        Self {
+            quality: at(0.5, &|p| p.quality).unwrap_or(1.0),
+            through: at(0.8, &|p| p.look.conflict()).unwrap_or(0.0).min(0.02),
+        }
     }
 
     pub fn limits(&self, s: &PairSettings) -> PairSettings {
-        PairSettings { usual_quality: self.quality, max_through: s.max_through + 2.0 * self.through, ..s.clone() }
+        PairSettings {
+            usual_quality: self.quality,
+            max_through: s.max_through + 2.0 * self.through,
+            ..s.clone()
+        }
     }
 }
 
@@ -624,10 +840,23 @@ fn agrees(l: &Link, poses: &[Pose], s: &Settings) -> bool {
 }
 
 /// Decides about the groups, proves the poses on hidden links, and writes the report.
-fn finish(pass: &Pass, solved: Vec<Pose>, links: Vec<Link>, parts: Vec<Vec<usize>>, counts: LinkCounts, usual: Usual, trace: &mut Trace) -> Result<Report, Cancelled> {
+fn finish(
+    pass: &Pass,
+    solved: Vec<Pose>,
+    links: Vec<Link>,
+    parts: Vec<Vec<usize>>,
+    counts: LinkCounts,
+    usual: Usual,
+    trace: &mut Trace,
+) -> Result<Report, Cancelled> {
     let s = pass.s;
     let n = pass.frames.len();
-    let points = |frames: &[usize]| -> usize { frames.iter().map(|&i| pass.stored[pass.kept[i]].data.points.len()).sum() };
+    let points = |frames: &[usize]| -> usize {
+        frames
+            .iter()
+            .map(|&i| pass.stored[pass.kept[i]].data.points.len())
+            .sum()
+    };
     let all_points = points(&(0..n).collect::<Vec<_>>());
     let mut report = unchanged(pass.stored, "");
     report.links = counts;
@@ -636,7 +865,13 @@ fn finish(pass: &Pass, solved: Vec<Pose>, links: Vec<Link>, parts: Vec<Vec<usize
             let f = &pass.stored[pass.kept[i]];
             (f.session, f.number, f.time_ms)
         };
-        Group { frames: frames.iter().map(|&i| pass.kept[i]).collect(), first: at(frames[0]), last: at(*frames.last().expect("a group has frames")), points: points(frames), verdict }
+        Group {
+            frames: frames.iter().map(|&i| pass.kept[i]).collect(),
+            first: at(frames[0]),
+            last: at(*frames.last().expect("a group has frames")),
+            points: points(frames),
+            verdict,
+        }
     };
     let refuse = |mut report: Report, reason: &str| {
         let all: Vec<usize> = (0..n).collect();
@@ -644,16 +879,26 @@ fn finish(pass: &Pass, solved: Vec<Pose>, links: Vec<Link>, parts: Vec<Vec<usize
         report.decision = Decision::Unchanged(reason.into());
         Ok(report)
     };
-    let Some(main_at) = (0..parts.len()).max_by_key(|&g| (points(&parts[g]), std::cmp::Reverse(g))) else {
-        return refuse(report, "The pass has too few stored frames to check them against each other.");
+    let Some(main_at) = (0..parts.len()).max_by_key(|&g| (points(&parts[g]), std::cmp::Reverse(g)))
+    else {
+        return refuse(
+            report,
+            "The pass has too few stored frames to check them against each other.",
+        );
     };
     let main = parts[main_at].clone();
     if main.len() < s.min_frames.min(n / 4).max(3) {
-        return refuse(report, "Too few frames share enough shape to check the scan.");
+        return refuse(
+            report,
+            "Too few frames share enough shape to check the scan.",
+        );
     }
 
     // Does the shape hold the main part in every direction?
-    let agreeing: Vec<&Link> = links.iter().filter(|l| !l.firm && agrees(l, &solved, s)).collect();
+    let agreeing: Vec<&Link> = links
+        .iter()
+        .filter(|l| !l.firm && agrees(l, &solved, s))
+        .collect();
     let mut free_frames = 0;
     let mut free_turn = 0;
     for &i in &main {
@@ -662,7 +907,11 @@ fn finish(pass: &Pass, solved: Vec<Pose>, links: Vec<Link>, parts: Vec<Vec<usize
             free_frames += 1;
             continue;
         }
-        let middle = own.iter().map(|l| solved[l.b].apply(l.pivot)).sum::<DVec3>() / own.len() as f64;
+        let middle = own
+            .iter()
+            .map(|l| solved[l.b].apply(l.pivot))
+            .sum::<DVec3>()
+            / own.len() as f64;
         let lever = own.iter().map(|l| l.lever).sum::<f64>() / own.len() as f64;
         let mut sum: M6 = [[0.0; 6]; 6];
         for l in own {
@@ -677,15 +926,24 @@ fn finish(pass: &Pass, solved: Vec<Pose>, links: Vec<Link>, parts: Vec<Vec<usize
         let (values, vectors) = eigen(&sum);
         if values[0] * s.max_free_mm * s.max_free_mm < 1.0 {
             free_frames += 1;
-            free_turn += usize::from(DVec3::new(vectors[0][0], vectors[0][1], vectors[0][2]).length_squared() > 0.5);
+            free_turn += usize::from(
+                DVec3::new(vectors[0][0], vectors[0][1], vectors[0][2]).length_squared() > 0.5,
+            );
         }
     }
-    trace.say(format!("main {} frames, {free_frames} with a free direction ({free_turn} turning)", main.len()));
+    trace.say(format!(
+        "main {} frames, {free_frames} with a free direction ({free_turn} turning)",
+        main.len()
+    ));
     if free_frames > 0 {
         report.free.push(format!(
             "{free_frames} of {} frames can {} without changing their fit.",
             main.len(),
-            if free_turn * 2 >= free_frames { "turn" } else { "slide" }
+            if free_turn * 2 >= free_frames {
+                "turn"
+            } else {
+                "slide"
+            }
         ));
     }
     if free_frames as f64 > s.max_free * main.len() as f64 {
@@ -715,9 +973,21 @@ fn finish(pass: &Pass, solved: Vec<Pose>, links: Vec<Link>, parts: Vec<Vec<usize
         let e = pass.between(&poses, part, &main);
         // The main part as it was stored: its own drift must not condemn a group that fitted.
         let stored = pass.between(&pass.poses, part, &main);
-        trace.say(format!("part at {} ({}): {} pairs, through {:.3} of {}, quality {:.2}; stored {:.3} / {:.2}", part[0], part.len(), e.pairs, e.conflict(), e.judged, e.quality(), stored.conflict(), stored.quality()));
+        trace.say(format!(
+            "part at {} ({}): {} pairs, through {:.3} of {}, quality {:.2}; stored {:.3} / {:.2}",
+            part[0],
+            part.len(),
+            e.pairs,
+            e.conflict(),
+            e.judged,
+            e.quality(),
+            stored.conflict(),
+            stored.quality()
+        ));
         verdicts[g] = if e.judged < s.min_judged {
-            Verdict::NotChecked("Too little surface is shared with the rest of the scan to tell.".into())
+            Verdict::NotChecked(
+                "Too little surface is shared with the rest of the scan to tell.".into(),
+            )
         } else if e.contradicts(s, &usual) {
             aside.push(g);
             let fits = 100.0 * (e.quality() / usual.quality).min(1.0);
@@ -737,15 +1007,30 @@ fn finish(pass: &Pass, solved: Vec<Pose>, links: Vec<Link>, parts: Vec<Vec<usize
 
     // New poses only if they predict hidden links better.
     let inside = |i: usize| main.binary_search(&i).is_ok();
-    let own: Vec<Link> = links.iter().filter(|l| inside(l.a) && inside(l.b) && (l.firm || agrees(l, &solved, s))).cloned().collect();
-    let moves: Vec<f64> = main.iter().map(|&i| moved_mm(&pass.poses[i], &poses[i], pass.frames[i].centre.as_dvec3(), 50.0)).collect();
+    let own: Vec<Link> = links
+        .iter()
+        .filter(|l| inside(l.a) && inside(l.b) && (l.firm || agrees(l, &solved, s)))
+        .cloned()
+        .collect();
+    let moves: Vec<f64> = main
+        .iter()
+        .map(|&i| {
+            moved_mm(
+                &pass.poses[i],
+                &poses[i],
+                pass.frames[i].centre.as_dvec3(),
+                50.0,
+            )
+        })
+        .collect();
     let middles: Vec<DVec3> = pass.frames.iter().map(|f| f.centre.as_dvec3()).collect();
     let largest = moves.iter().copied().fold(0.0, f64::max);
     let mut changed: Vec<usize> = Vec::new();
     let mut why = "Nothing to improve: the frames already fit each other.";
     if largest > s.min_move_mm {
         pass.cancelled()?;
-        let h = holdout(&pass.poses, &poses, &middles, &main, &own, s, pass.cancel).ok_or(Cancelled)?;
+        let h =
+            holdout(&pass.poses, &poses, &middles, &main, &own, s, pass.cancel).ok_or(Cancelled)?;
         trace.say(format!("largest move {largest:.2} mm, hold-out {h:?}"));
         report.moved = h.better(s);
         report.holdout = Some(h);
@@ -753,23 +1038,54 @@ fn finish(pass: &Pass, solved: Vec<Pose>, links: Vec<Link>, parts: Vec<Vec<usize
             changed = main[1..].to_vec();
         } else if h.small_gain(s) {
             // The pass as a whole is good. Do single frames stand wrong in it?
-            let odd: Vec<usize> = main.iter().zip(&moves).filter(|(_, mm)| **mm > s.pair.different_mm).map(|(&i, _)| i).collect();
+            let odd: Vec<usize> = main
+                .iter()
+                .zip(&moves)
+                .filter(|(_, mm)| **mm > s.pair.different_mm)
+                .map(|(&i, _)| i)
+                .collect();
             let right = |i: usize| inside(i) && !odd.contains(&i);
-            let proofs: Vec<Option<Vec<(f64, f64)>>> = odd.par_iter().map(|&i| single(&pass.poses, i, right, &own, s, pass.cancel)).collect();
+            let proofs: Vec<Option<Vec<(f64, f64)>>> = odd
+                .par_iter()
+                .map(|&i| single(&pass.poses, i, right, &own, s, pass.cancel))
+                .collect();
             pass.cancelled()?;
-            changed = odd.iter().zip(&proofs).filter(|(i, p)| p.is_some() && **i != main[0]).map(|(&i, _)| i).collect();
-            trace.say(format!("of {} frames that moved, {} are proven wrong on their own", odd.len(), changed.len()));
+            changed = odd
+                .iter()
+                .zip(&proofs)
+                .filter(|(i, p)| p.is_some() && **i != main[0])
+                .map(|(&i, _)| i)
+                .collect();
+            trace.say(format!(
+                "of {} frames that moved, {} are proven wrong on their own",
+                odd.len(),
+                changed.len()
+            ));
             if !changed.is_empty() {
                 // Only they move; every other frame stays bit for bit.
                 let mut free = vec![false; n];
                 changed.iter().for_each(|&i| free[i] = true);
-                let fixed: Vec<Link> = own.iter().filter(|l| [l.a, l.b].iter().all(|&i| free[i] || right(i))).cloned().collect();
+                let fixed: Vec<Link> = own
+                    .iter()
+                    .filter(|l| [l.a, l.b].iter().all(|&i| free[i] || right(i)))
+                    .cloned()
+                    .collect();
                 let mut start = pass.poses.clone();
                 changed.iter().for_each(|&i| start[i] = poses[i]);
-                if let Some(placed) = solve(&start, &free, &fixed, None, &s.cuts[s.cuts.len() - 1..], pass.cancel) {
+                if let Some(placed) = solve(
+                    &start,
+                    &free,
+                    &fixed,
+                    None,
+                    &s.cuts[s.cuts.len() - 1..],
+                    pass.cancel,
+                ) {
                     poses = placed.poses;
                     report.moved = true;
-                    report.holdout = Some(HoldOut { single: Predicted::of(proofs.into_iter().flatten().flatten().collect()), ..h });
+                    report.holdout = Some(HoldOut {
+                        single: Predicted::of(proofs.into_iter().flatten().flatten().collect()),
+                        ..h
+                    });
                 } else {
                     pass.cancelled()?;
                 }
@@ -788,7 +1104,15 @@ fn finish(pass: &Pass, solved: Vec<Pose>, links: Vec<Link>, parts: Vec<Vec<usize
             report.set_aside[pass.kept[i]] = true;
         }
     }
-    report.groups = parts.iter().zip(verdicts).map(|(p, v)| group(p, v)).collect();
-    report.decision = if report.moved || !aside.is_empty() { Decision::Changed } else { Decision::Unchanged(why.into()) };
+    report.groups = parts
+        .iter()
+        .zip(verdicts)
+        .map(|(p, v)| group(p, v))
+        .collect();
+    report.decision = if report.moved || !aside.is_empty() {
+        Decision::Changed
+    } else {
+        Decision::Unchanged(why.into())
+    };
     Ok(report)
 }
