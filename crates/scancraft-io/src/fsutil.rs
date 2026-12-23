@@ -17,7 +17,16 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), IoError> {
 
 /// [`atomic_write`] for content produced by a writer function.
 pub fn atomic_write_with(path: &Path, write: impl FnOnce(&mut BufWriter<OutFile>) -> Result<(), IoError>) -> Result<(), IoError> {
-    let tmp = tmp_path(path);
+    // (Of its own name in a set: it waits there, and another thread may write the same file, as the
+    // scan worker does with a pass's capture files.)
+    let staged = STAGED.with(|s| s.borrow().is_some());
+    let tmp = if staged {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".save");
+        tmp_path(Path::new(&name))
+    } else {
+        tmp_path(path)
+    };
     let result = (|| {
         let mut w = BufWriter::with_capacity(1 << 20, OutFile(File::create(&tmp)?));
         write(&mut w)?;
@@ -445,6 +454,24 @@ mod tests {
         save(atomic_write_optional).expect("the project is saved");
         assert_eq!((fs::read(&needed).unwrap(), fs::read(&last).unwrap()), (b"new".to_vec(), b"new".to_vec()));
         assert!(!is_written(&needed) && !tmp_path(&optional).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A pass's capture files are also written by its scan worker: at any moment of a save.
+    #[test]
+    fn another_thread_writing_the_same_file_does_not_disturb_a_save() {
+        let dir = std::env::temp_dir().join(format!("scancraft-fsutil-two-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (log, project) = (dir.join("log"), dir.join("project"));
+        all_or_nothing(|| {
+            atomic_write(&log, b"of the save").map_err(|e| e.to_string())?;
+            std::thread::scope(|s| s.spawn(|| atomic_write(&log, b"of the worker").unwrap()).join()).unwrap();
+            assert_eq!(fs::read(&log).unwrap(), b"of the worker");
+            atomic_write(&project, b"new").map_err(|e| e.to_string())
+        })
+        .expect("the save works");
+        assert_eq!((fs::read(&log).unwrap(), fs::read(&project).unwrap()), (b"of the save".to_vec(), b"new".to_vec()));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "no temporary file is left");
         let _ = fs::remove_dir_all(&dir);
     }
 }
