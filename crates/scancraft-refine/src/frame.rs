@@ -116,7 +116,7 @@ impl<'a> Frame<'a> {
         // `points` may hold surface of earlier frames, carried along by a guessed pose; the
         // registration sample is the frame's own measurement.
         let sample = if data.registration.is_empty() {
-            VoxelMap::from_points(SAMPLE_MM, unpack(&data.points).into_iter()).surfels().iter().map(|s| (s.position, s.normal)).collect()
+            VoxelMap::from_points(SAMPLE_MM, unpack(&data.points)).surfels().iter().map(|s| (s.position, s.normal)).collect()
         } else {
             unpack(&data.registration)
         };

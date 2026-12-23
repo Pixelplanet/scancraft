@@ -1,5 +1,8 @@
 //! Checks a finished Feature or Color pass and refines the poses of its stored frames.
 
+// Matrices are written by row and column number.
+#![allow(clippy::needless_range_loop)]
+
 pub mod frame;
 pub mod graph;
 pub mod holdout;

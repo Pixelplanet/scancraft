@@ -10,6 +10,7 @@ use glam::DVec3;
 use rayon::prelude::*;
 use scancraft_core::Transform;
 use scancraft_slam::KeyframeData;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// One stored frame and when it was measured. Numbers and times may start again with each session.
@@ -306,6 +307,15 @@ impl Evidence {
     }
 }
 
+/// Links between two groups, their frames on either side, and pairs against.
+#[derive(Default)]
+struct Between {
+    links: usize,
+    from: Vec<usize>,
+    to: Vec<usize>,
+    against: usize,
+}
+
 /// Groups of frames that hold on to each other: every frame of a group has two agreeing links into
 /// it, and two groups with three agreeing links between different frames are one. Pairs `against`
 /// saw through each other: where there are more than one for every `FOR_ONE_AGAINST` links, the
@@ -363,8 +373,7 @@ pub(crate) fn groups(n: usize, links: &[(usize, usize)], against: &[(usize, usiz
                 of[i] = g;
             }
         }
-        // Links between two groups: how many, their frames on either side, and pairs against.
-        let mut between: std::collections::BTreeMap<(usize, usize), (usize, Vec<usize>, Vec<usize>, usize)> = std::collections::BTreeMap::new();
+        let mut between: BTreeMap<(usize, usize), Between> = BTreeMap::new();
         for (pairs, agree) in [(links, true), (against, false)] {
             for &(a, b) in pairs {
                 let (x, y) = if of[a] < of[b] { (a, b) } else { (b, a) };
@@ -373,20 +382,20 @@ pub(crate) fn groups(n: usize, links: &[(usize, usize)], against: &[(usize, usiz
                 }
                 let e = between.entry((of[x], of[y])).or_default();
                 if !agree {
-                    e.3 += 1;
+                    e.against += 1;
                     continue;
                 }
-                e.0 += 1;
-                if !e.1.contains(&x) {
-                    e.1.push(x);
+                e.links += 1;
+                if !e.from.contains(&x) {
+                    e.from.push(x);
                 }
-                if !e.2.contains(&y) {
-                    e.2.push(y);
+                if !e.to.contains(&y) {
+                    e.to.push(y);
                 }
             }
         }
         // The best linked first.
-        let joined = between.iter().filter(|(_, e)| e.0 >= 3 && e.1.len() >= 2 && e.2.len() >= 2 && e.3 * FOR_ONE_AGAINST <= e.0).max_by_key(|(k, e)| (e.0, std::cmp::Reverse(**k)));
+        let joined = between.iter().filter(|(_, e)| e.links >= 3 && e.from.len() >= 2 && e.to.len() >= 2 && e.against * FOR_ONE_AGAINST <= e.links).max_by_key(|(k, e)| (e.links, std::cmp::Reverse(**k)));
         let Some((&(g, h), _)) = joined else { break };
         let more = std::mem::take(&mut out[h]);
         out[g].extend(more);
