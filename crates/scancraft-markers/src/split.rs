@@ -202,8 +202,11 @@ pub struct SceneSplit {
     /// The markers' region, kept to fall back to when a depth region that replaced it fails the
     /// check below.
     marker_region: Option<CarrierRegion>,
-    /// A depth region failed the check and was dropped: no other depth region is taken.
-    depth_region_dropped: bool,
+    /// The depth region that failed the check and was dropped. It is not taken again; a corrected
+    /// one is, and must pass the check too.
+    dropped_region: Option<CarrierRegion>,
+    /// The depth's region in hand is the dropped one.
+    region_refused: bool,
     /// The region was checked against the markers: at least three lie on its top inside it.
     region_checked: bool,
     /// Frames the region failed that check.
@@ -262,12 +265,16 @@ impl SceneSplit {
     /// Sets the turntable region the depth found, in the depth source's sensor frame: where the
     /// scanner stood in the first frames, i.e. the table frame (a held scanner is close to it).
     /// It replaces a region taken from the markers' layers (which may have been a face of the
-    /// object) and is checked against the markers again; one that fails the check is dropped for
-    /// good, and the markers' region (if any) comes back.
+    /// object) and is checked against the markers again; one that fails the check is dropped, and
+    /// the markers' region (if any) comes back. The depth source is told
+    /// ([`region_refused`](Self::region_refused)) and may come with a corrected one.
     pub fn set_region(&mut self, region: Option<CarrierRegion>) {
-        if region.is_none() || self.depth_region_dropped {
+        let Some(new) = region else { return };
+        // (The depth widens its region as more of the object comes into view: the plane counts.)
+        if self.dropped_region.is_some_and(|d| d.normal == new.normal && d.offset == new.offset) {
             return;
         }
+        self.region_refused = false;
         if self.region.is_none() || self.region_from_markers {
             if self.region_from_markers {
                 log::info!("marker tracking: the depth's turntable region replaces the one from the markers' layers");
@@ -277,6 +284,11 @@ impl SceneSplit {
             self.region_checked = false;
             self.region_misses = 0;
         }
+    }
+
+    /// The depth's region was dropped: its top carries none of the markers.
+    pub fn region_refused(&self) -> bool {
+        self.region_refused
     }
 
     /// Whether the tracker should hold off building its map from this frame (sensor frame
@@ -429,7 +441,8 @@ impl SceneSplit {
                 if self.region_misses >= REGION_CHECK_FRAMES {
                     // Only a depth region is ever unchecked (the markers' one is checked by
                     // construction): drop it, and fall back to the markers' region if there was one.
-                    self.depth_region_dropped = true;
+                    self.dropped_region = self.region;
+                    self.region_refused = true;
                     self.region = self.marker_region;
                     self.region_from_markers = self.marker_region.is_some();
                     self.region_checked = self.marker_region.is_some();
@@ -492,6 +505,14 @@ impl SceneSplit {
         let start = self.world_from_table?;
         let now = compose(object_pose, &self.pose.inverse());
         Some(now.translation.distance(start.translation) <= tol_mm && rotation_delta(&now, &start).to_degrees() <= tol_deg)
+    }
+
+    /// How far the object at `object_pose` (world <- sensor) has turned against the scene's markers
+    /// since the start, degrees; `None` while they do not give a pose. About 0 if the "scene" turns
+    /// with the object.
+    pub fn turned_against_scene(&self, object_pose: &Transform) -> Option<f32> {
+        let start = self.world_from_table.filter(|_| self.measured)?;
+        Some(rotation_delta(&compose(object_pose, &self.pose.inverse()), &start).to_degrees())
     }
 
     /// Adds markers to the scene map (table frame), e.g. markers found to be static in the object
@@ -892,6 +913,18 @@ mod tests {
         }
         assert!(split.report().region);
         assert_eq!(split.scene_positions().len(), 5);
+        assert!(split.region_refused(), "the depth source is told");
+
+        // The same region again changes nothing, wider or not; a corrected one is taken and
+        // checked anew.
+        split.set_region(Some(wrong));
+        split.set_region(Some(CarrierRegion { radius_mm: wrong.radius_mm + 10.0, ..wrong }));
+        assert!(split.region_refused() && split.region_from_markers);
+        split.set_region(Some(depth));
+        assert!(!split.region_refused());
+        let zones = split.separate(&turntable_and_table, &cfg, 20, Some(&Transform::default()));
+        assert!(!split.region_from_markers && split.region_checked && !split.region_refused());
+        assert!(zones[..6].iter().all(|z| *z == Zone::Object) && zones[6..].iter().all(|z| *z == Zone::Static), "{zones:?}");
     }
 
     #[test]

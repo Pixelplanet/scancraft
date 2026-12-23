@@ -746,7 +746,7 @@ pub async fn scan_worker_in(
     let mut carried_keyframes: Vec<KeyframeInfo> = Vec::new();
     let mut carried_rgb_keyframes: Vec<scancraft_color::RgbKeyframe> = Vec::new();
     let (mut incoming, mut processed, mut marker) = (RateWindow::default(), RateWindow::default(), RateWindow::default());
-    let mut region_logged = false;
+    let mut logged_region = None;
     let mut previous_turntable_state = None;
     let mut planes_logged = false;
     // Stateless per-frame work (line extraction, marker detection, depth back-projection) runs
@@ -1124,12 +1124,11 @@ pub async fn scan_worker_in(
                         }
                     }
                 }
-                if !region_logged {
-                    if let Some(region) = pipeline.turntable_region() {
-                        region_logged = true;
-                        if let Ok(mut log) = c.lock() {
-                            log.set_turntable_region(&scan_config, Some(region));
-                        }
+                // Markers can correct the region during the pass.
+                if let Some(region) = pipeline.turntable_region().filter(|r| logged_region != Some(*r)) {
+                    logged_region = Some(region);
+                    if let Ok(mut log) = c.lock() {
+                        log.set_turntable_region(&scan_config, Some(region));
                     }
                 }
             }

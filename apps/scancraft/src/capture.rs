@@ -482,6 +482,8 @@ fn turntable_json(config: &ScanConfig, region: Option<scancraft_pipeline::Turnta
             "radius_mm": r.radius_mm,
             "height_mm": r.height_mm,
             "plane_margin_mm": r.plane_margin_mm,
+            // What is kept below the plane (the disc, or the foot of the part).
+            "base": r.base.map(|b| serde_json::json!({ "depth_mm": b.depth_mm, "radius_mm": b.radius_mm })),
         })),
     })
 }

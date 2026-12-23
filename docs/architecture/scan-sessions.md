@@ -173,7 +173,10 @@ Implemented as `scancraft_pipeline::TurntableFilter`, wrapped around any depth s
 `pipeline_for` when `ScanConfig::turntable_mode` is a turntable mode (default is now
 `HandheldFreeform`). It pools the first 3 frames, fits the plane by RANSAC (normal with >= 0.3
 along sensor +Z, i.e. the scanner looks down at less than ~70 degrees), raises it to a turntable disc
-if one stands on the table, picks the nearest sizeable above-plane cluster within 15 degrees of the
+if one stands on the table (Marker and Global Marker on dense depth look for the disc's rim in up to
+60 000 points; a disc under 95 mm radius, or one that only this search finds, may be the round foot
+of a part and stays in the cloud: `TurntableRegion::base`,
+[report](../reports/2026-12-22-turntable-plane.md)), picks the nearest sizeable above-plane cluster within 15 degrees of the
 optical axis as the object, and keeps only points inside a cylinder (radius = 1.5 x object extent +
 25 mm, height = object top + 25 mm; both overridable in `TurntableConfig`). The depth image is passed
 on unfiltered (free-space evidence for visibility check and carving). `DepthSource::sensor_static()`
