@@ -583,12 +583,14 @@ pub struct MeshLayer {
     pub gpu: Arc<GpuMesh>,
     pub generation: u64,
     pub visible: bool,
+    /// What it was made from (`None`: not known, a project saved before this was kept).
+    pub source: Option<crate::app::results::MeshSource>,
 }
 
 impl MeshLayer {
     pub fn new(mesh: Mesh, analysis: MeshAnalysis, generation: u64) -> Self {
         let gpu = Arc::new(GpuMesh::from_mesh(&mesh));
-        MeshLayer { mesh: Arc::new(mesh), analysis, gpu, generation, visible: true }
+        MeshLayer { mesh: Arc::new(mesh), analysis, gpu, generation, visible: true, source: None }
     }
 
     /// Memory held by the mesh (GPU copy estimated from the same counts).
@@ -830,7 +832,7 @@ pub enum JobResult {
     Cleaned { passes: Vec<(u32, PointCloud)>, merged: Option<PointCloud>, message: String, decides_object: bool },
     NoChange(String),
     /// `offsets`: Make Solid's offset summary lines (empty for the other mesh tools).
-    Mesh { mesh: Mesh, analysis: MeshAnalysis, message: String, offsets: Option<Vec<SolidOffsetLine>> },
+    Mesh { mesh: Mesh, analysis: MeshAnalysis, message: String, offsets: Option<Vec<SolidOffsetLine>>, source: Option<crate::app::results::MeshSource> },
     Exported(String),
     Failed(String),
     /// A pass's model rebuilt from its kept keyframes (in the pass's own frame).

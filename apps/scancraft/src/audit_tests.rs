@@ -1014,3 +1014,123 @@ fn notes_typed_during_a_save_are_asked_about() {
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// --------------------------------------------------- U3: what the next result is made from
+
+/// Three passes of different sizes, the third not aligned, all shown.
+fn three_sizes() -> ScanCraftApp {
+    let mut app = app();
+    let slab = |n: usize, z: f32| (0..n * 40).map(|i| Point3D::new([(i % 40) as f32, (i / 40) as f32, z]).with_normal([0.0, 0.0, 1.0])).collect::<Vec<_>>();
+    for (id, n) in [(1, 30), (2, 35), (3, 45)] {
+        add_fixed_pass(&mut app, id, slab(n, id as f32 * 40.0), Transform::default());
+    }
+    app.passes[2].meta.alignment = AlignState::Unaligned;
+    app
+}
+
+fn show_only(app: &mut ScanCraftApp, ids: &[u32]) {
+    for p in &mut app.passes {
+        p.layer.visible = ids.contains(&p.id);
+    }
+}
+
+fn run(app: &mut ScanCraftApp, tool: Tool) {
+    app.run_tool(tool);
+    wait_for_jobs(app, Duration::from_secs(120));
+    assert!(app.mesh.is_some(), "{}", app.status);
+}
+
+/// Reconstruct on one shown pass, then again, after Smooth, and after closing and opening the
+/// project: always that pass, also in the point export; never the ones hidden before.
+#[test]
+fn a_second_reconstruct_and_a_point_export_take_the_passes_of_the_first() {
+    let dir = temp_dir("same-input");
+    let mut app = three_sizes();
+    show_only(&mut app, &[3]);
+    app.settings.mc_cell_mm = 1.5;
+    app.settings.mesh_detail_chosen = true;
+    assert_eq!(app.working_len(), 1800);
+    run(&mut app, Tool::Reconstruct);
+    assert!(app.passes.iter().all(|p| !p.layer.visible));
+    let first = app.mesh.as_ref().unwrap().mesh.bbox;
+    assert_eq!(app.working_len(), 1800, "the next Reconstruct takes the hidden passes too");
+    run(&mut app, Tool::Smooth);
+    run(&mut app, Tool::Decimate);
+    assert_eq!(app.working_len(), 1800, "after Smooth and Decimate");
+    run(&mut app, Tool::Reconstruct);
+    let again = app.mesh.as_ref().unwrap().mesh.bbox;
+    assert_eq!((first.min, first.max), (again.min, again.max));
+    // Undo and Redo keep it with the mesh.
+    app.undo();
+    app.redo();
+    assert_eq!(app.working_len(), 1800);
+    let file = dir.join("cloud.ply");
+    app.settings.export_path = file.display().to_string();
+    app.settings.export_path_chosen = true;
+    app.run_tool(Tool::Export(ExportFormat::PlyCloud));
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    assert_eq!(scancraft_io::load_ply(&file).unwrap().0.points.len(), 1800, "{}", app.status);
+    // A hidden merged model does not take its place either.
+    let g = app.generation();
+    app.merged = Some(MergedLayer::new(PointCloud::from_points(table_and_block()), g, vec![1, 2], "Merged".into()));
+    app.merged.as_mut().unwrap().layer.visible = false;
+    assert_eq!(app.working_len(), 1800, "the hidden merged model is taken");
+    app.merged = None;
+
+    let folder = dir.join("Part");
+    app.save_project(folder.clone());
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    release(&mut app);
+    let mut app = opened(&folder);
+    assert!(app.mesh.is_some() && app.passes.iter().all(|p| !p.layer.visible));
+    assert_eq!(app.working_len(), 1800, "after opening the project");
+    // What the user shows decides again.
+    show_only(&mut app, &[1, 2]);
+    assert_eq!(app.working_len(), 1200 + 1400);
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The cards name the passes, and say when some of several are not aligned.
+#[test]
+fn the_input_is_named_and_unaligned_passes_among_it_are_warned_about() {
+    let mut app = three_sizes();
+    assert_eq!(app.working_label(), "Scan 1, Scan 2, Scan 3");
+    let warning = app.working_warning().expect("Scan 3 lies in its own frame");
+    assert!(warning.starts_with("Scan 3 is not aligned: the passes are put together as they lie."), "{warning}");
+    show_only(&mut app, &[1, 2]);
+    assert_eq!((app.working_label().as_str(), app.working_warning()), ("Scan 1, Scan 2", None));
+    show_only(&mut app, &[3]);
+    assert_eq!((app.working_label().as_str(), app.working_warning()), ("Scan 3", None), "one pass alone needs no place");
+    // A mesh of an older project says nothing about its passes: all of them, by name.
+    let mesh = plane_with_two_holes();
+    let (analysis, g) = (Mesher::analyze(&mesh), app.generation());
+    app.mesh = Some(MeshLayer::new(mesh, analysis, g));
+    show_only(&mut app, &[]);
+    assert_eq!(app.working_label(), "Scan 1, Scan 2, Scan 3");
+    assert!(app.working_warning().is_some());
+    add_fixed_pass(&mut app, 4, table_and_block(), Transform::default());
+    show_only(&mut app, &[]);
+    assert_eq!(app.working_label(), "Scan 1, Scan 2 and 2 more");
+    app.merge_passes();
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    assert_eq!((app.working_label().as_str(), app.working_warning()), ("Merged model", None));
+}
+
+/// An older version that saves another mesh over ours writes no passes with it: our note about the
+/// mesh is not taken for the new one.
+#[test]
+fn a_mesh_written_by_an_older_version_has_no_known_passes() {
+    use crate::app::results::{MadeFrom, MeshSource};
+    let source = MeshSource { from: MadeFrom::ShownPasses, passes: vec![3] };
+    let mut settings = serde_json::json!({ "min_mm": 150.0 });
+    MeshSource::save(Some(&source), &mut settings);
+    let ours = settings.clone();
+    MeshSource::check(&mut settings, Some(&[3]));
+    assert_eq!(MeshSource::saved(&settings), Some(source));
+    MeshSource::check(&mut settings, Some(&[]));
+    assert_eq!(settings, serde_json::json!({ "min_mm": 150.0 }));
+    let mut settings = ours;
+    MeshSource::check(&mut settings, None);
+    assert_eq!(MeshSource::saved(&settings), None);
+}

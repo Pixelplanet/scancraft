@@ -35,6 +35,8 @@ mod tab_ops;
 pub(crate) mod marker_map_ops;
 #[path = "app_history.rs"]
 mod history_ops;
+#[path = "app_results.rs"]
+pub(crate) mod results;
 #[path = "app_view.rs"]
 mod view_ops;
 #[path = "unread.rs"]
@@ -3516,11 +3518,15 @@ impl ScanCraftApp {
         self.passes.iter().map(|p| p.layer.len()).sum()
     }
 
-    /// The passes meshing and export work on: the visible ones, or all when none is visible
-    /// (a result hides the passes it was made from). Cleaning uses `clean_targets` instead.
+    /// The passes meshing and export work on: the visible ones; when none is visible (a result
+    /// hides the passes), those the mesh was made from, else all. Cleaning uses `clean_targets` instead.
     pub fn input_passes(&self) -> impl Iterator<Item = &ScanPass> {
         let any_visible = self.passes.iter().any(|p| p.layer.visible);
-        self.passes.iter().filter(move |p| p.layer.visible || !any_visible)
+        let of_the_mesh = self.passes_of_the_mesh();
+        self.passes.iter().filter(move |p| match &of_the_mesh {
+            Some(ids) => ids.contains(&p.id),
+            None => p.layer.visible || !any_visible,
+        })
     }
 
     /// The visible passes (all when none is visible) put together: what meshing and point export
@@ -3534,9 +3540,9 @@ impl ScanCraftApp {
     }
 
     /// Whether meshing and export take the merged model: it is shown, or nothing is shown and
-    /// it exists.
+    /// it exists (and the mesh was not made from passes).
     fn working_is_merged(&self) -> bool {
-        self.merged.as_ref().is_some_and(|m| m.layer.visible || !self.passes.iter().any(|p| p.layer.visible))
+        self.merged.as_ref().is_some_and(|m| m.layer.visible || !self.passes.iter().any(|p| p.layer.visible) && self.passes_of_the_mesh().is_none())
     }
 
     /// The cloud meshing and point export work on: the merged model when it is shown, else the
@@ -5367,6 +5373,7 @@ impl ScanCraftApp {
             }
             Tool::Reconstruct => {
                 let input = self.working_cloud();
+                let source = Some(self.working_mesh_source());
                 let config = scancraft_mesh::SurfaceConfig { cell_mm: s.mc_cell_mm, detail: s.mesh_smoothness, ..Default::default() };
                 let smoother = (s.mesh_auto_smooth > 0).then(|| smoother(s.mesh_auto_smooth, s.smooth_keep_edges));
                 let prepare = scancraft_mesh::PrepareConfig { suppress_artefacts: s.mesh_suppress_artefacts, remove_markers: s.mesh_remove_markers, ..Default::default() };
@@ -5409,21 +5416,23 @@ impl ScanCraftApp {
                         },
                         if holes > 0 { format!(" · {holes} openings: Fill Holes closes them") } else { String::new() }
                     );
-                    JobResult::Mesh { message, mesh, analysis, offsets: None }
+                    JobResult::Mesh { message, mesh, analysis, offsets: None, source }
                 });
             }
             Tool::Smooth => {
                 let Some(mut mesh) = self.mesh.as_ref().map(|m| (*m.mesh).clone()) else { return };
+                let source = self.mesh.as_ref().and_then(|m| m.source.clone());
                 let sm = smoother(s.smooth_iterations, s.smooth_keep_edges);
                 let it = s.smooth_iterations;
                 self.spawn_undoable("Smoothing", "Smooth", move || {
                     sm.smooth(&mut mesh);
                     let analysis = Mesher::analyze(&mesh);
-                    JobResult::Mesh { mesh, analysis, message: format!("Smoothed (strength {it})"), offsets: None }
+                    JobResult::Mesh { mesh, analysis, message: format!("Smoothed (strength {it})"), offsets: None, source }
                 });
             }
             Tool::FillHoles => {
                 let Some(mut mesh) = self.mesh.as_ref().map(|m| (*m.mesh).clone()) else { return };
+                let source = self.mesh.as_ref().and_then(|m| m.source.clone());
                 let (max_mm, keep_largest) = (s.fill_max_mm, s.fill_keep_largest);
                 self.refresh_holes();
                 // The holes the user chose (the size limit sets them until a hole is picked by
@@ -5453,11 +5462,12 @@ impl ScanCraftApp {
                     let analysis = Mesher::analyze(&mesh);
                     let left = scancraft_mesh::HoleFiller::find_holes(&mesh).len();
                     let message = fill_holes_message(report.filled, planned.saturating_sub(report.filled), report.added_triangles, left, analysis.is_watertight, border_kept);
-                    JobResult::Mesh { mesh, analysis, message, offsets: None }
+                    JobResult::Mesh { mesh, analysis, message, offsets: None, source }
                 });
             }
             Tool::MakeSolid => {
                 let input = self.solid_input();
+                let source = Some(self.solid_mesh_source());
                 let names = input.passes_info().1;
                 let keep_open: Vec<_> = self.solid_keep.iter().map(|s| s.to_mesh_site()).collect();
                 let asked = keep_open.len();
@@ -5475,19 +5485,20 @@ impl ScanCraftApp {
                             message.push_str(&kept_open_message(solid.report.keep_open_cut_sites, asked, solid.report.keep_open_no_axis));
                         }
                         let offsets = solid_offset_lines(&solid.report, &names);
-                        JobResult::Mesh { mesh: solid.mesh, analysis, message, offsets: (!offsets.is_empty()).then_some(offsets) }
+                        JobResult::Mesh { mesh: solid.mesh, analysis, message, offsets: (!offsets.is_empty()).then_some(offsets), source }
                     }
                     Err(e) => JobResult::Failed(e),
                 });
             }
             Tool::Decimate => {
                 let Some(mesh) = self.mesh.as_ref().map(|m| (*m.mesh).clone()) else { return };
+                let source = self.mesh.as_ref().and_then(|m| m.source.clone());
                 let ratio = s.decimate_ratio;
                 self.spawn_undoable("Decimating", "Decimate", move || {
                     let before = mesh.triangles.len();
                     let out = Mesher::decimate(&mesh, ratio);
                     let analysis = Mesher::analyze(&out);
-                    JobResult::Mesh { message: format!("Decimated {} → {} triangles", thousands(before), thousands(out.triangles.len())), mesh: out, analysis, offsets: None }
+                    JobResult::Mesh { message: format!("Decimated {} → {} triangles", thousands(before), thousands(out.triangles.len())), mesh: out, analysis, offsets: None, source }
                 });
             }
             Tool::Export(format) => {
@@ -5724,10 +5735,10 @@ impl ScanCraftApp {
                 JobResult::PlaneCut { cut, isolated, message, choose } => self.finish_plane_cut(cut, isolated, message, choose),
                 JobResult::PlaneCutReady(start) => self.plane_cut_ready(*start),
                 JobResult::NoChange(message) => self.say(Tone::Warning, message),
-                JobResult::Mesh { mesh, analysis, message, offsets } => {
+                JobResult::Mesh { mesh, analysis, message, offsets, source } => {
                     self.solid_offsets = offsets;
                     let g = self.generation();
-                    self.mesh = Some(MeshLayer::new(mesh, analysis, g));
+                    self.mesh = Some(MeshLayer { source, ..MeshLayer::new(mesh, analysis, g) });
                     if let Some(m) = &mut self.merged {
                         m.layer.visible = false;
                     }
@@ -9426,7 +9437,7 @@ mod tests {
     fn mesh_job() -> JobResult {
         let mesh = Mesh::default();
         let analysis = Mesher::analyze(&mesh);
-        JobResult::Mesh { mesh, analysis, message: "Meshed".into(), offsets: None }
+        JobResult::Mesh { mesh, analysis, message: "Meshed".into(), offsets: None, source: None }
     }
 
     #[test]
@@ -12368,7 +12379,7 @@ mod tests {
         let offsets = (!solid_offsets.is_empty()).then(|| solid_offsets.clone());
         let triangles = solid.mesh.triangles.len();
         let mesh = solid.mesh;
-        app.spawn_undoable("Making the solid", "Make Solid", move || JobResult::Mesh { mesh, analysis, message, offsets });
+        app.spawn_undoable("Making the solid", "Make Solid", move || JobResult::Mesh { mesh, analysis, message, offsets, source: None });
         wait_for_jobs(&mut app, Duration::from_secs(60));
         assert!(app.mesh.is_some(), "{}", app.status);
         let project_dir = out.join("project");

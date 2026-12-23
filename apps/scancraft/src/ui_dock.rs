@@ -333,12 +333,17 @@ fn mesh(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 fn export(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     let format = app.settings.export_format;
+    let warning = (!format.needs_mesh()).then(|| app.working_warning()).flatten();
     let source = if format.needs_mesh() {
         app.mesh.as_ref().map(|m| format!("Mesh · {} triangles", thousands(m.analysis.triangle_count))).unwrap_or_else(|| "no mesh".into())
     } else {
-        format!("{} · {} points", app.working_source(), thousands(app.working_len()))
+        format!("{} · {} points", app.working_label(), thousands(app.working_len()))
     };
     line(ui, format!("{} → {}", source, format.label()), t.text, true);
     line(ui, format!("Saves to {}", app.export_target().display()), t.text_dim, false);
+    if let Some(warning) = &warning {
+        reason(ui, warning, t.warning);
+        return;
+    }
     reason(ui, "Next: pick the format with one of the buttons; its card sets the file name and exports.", t.text_dim);
 }

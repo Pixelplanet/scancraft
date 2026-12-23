@@ -931,7 +931,8 @@ fn frame_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, pass: u32, id: u64) {
 fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
     let t = Tokens::get();
     let input = thousands(app.working_len());
-    let source = app.working_source();
+    let source = app.working_label();
+    let input_warning = matches!(tool, Tool::Reconstruct).then(|| app.working_warning()).flatten();
     let marker_count = matches!(tool, Tool::Reconstruct).then(|| app.solid_marker_count());
     if matches!(tool, Tool::Reconstruct) {
         app.follow_mesh_detail_defaults();
@@ -1004,7 +1005,11 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
             kit::note_with_tip(ui, "Drag the dots on the box faces; red points are outside and are deleted.", "The box starts at the bounds of the shown points (project frame). Crop decides the object: Merge, Align and Make Solid then take the pass as it is.");
         }
         Tool::Reconstruct => {
-            kit::row(ui, "Input", |ui| kit::value_field(ui, &format!("{source} · {input} points"), true));
+            let shown = format!("{source} · {input} points");
+            kit::row(ui, "Input", |ui| kit::value_field(ui, &shown, true)).on_hover_text(&shown);
+            if let Some(warning) = &input_warning {
+                kit::status_line(ui, warning, t.warning);
+            }
             if kit::slider_row(ui, "Triangle size", &mut s.mc_cell_mm, 0.3..=3.0, 1, "mm").on_hover_text("Smaller keeps finer detail, takes longer and makes a bigger file. Starts at 0.35 mm for High Detail laser passes, else 0.7 mm.").changed() {
                 s.mesh_detail_chosen = true;
             }
@@ -1034,7 +1039,7 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
             // The placed passes go in as separate scans; without any, the working cloud.
             let placed: Vec<(String, f32)> = app.passes.iter().filter(|p| p.meta.included && p.meta.alignment.is_placed()).map(|p| (p.name.clone(), p.meta.weight)).collect();
             let input = if placed.is_empty() {
-                format!("{} · {} points", app.working_source(), thousands(app.working_len()))
+                format!("{} · {} points", app.working_label(), thousands(app.working_len()))
             } else {
                 format!("{} placed pass{}", placed.len(), if placed.len() == 1 { "" } else { "es" })
             };
@@ -1042,8 +1047,12 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
             let top = placed.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|p| p.0.clone());
             let listed: usize = app.passes.iter().filter(|p| p.meta.included && p.meta.alignment.is_placed()).map(|p| p.markers.len()).sum();
             let (markers, exact) = app.solid_marker_count();
+            let warning = placed.is_empty().then(|| app.working_warning()).flatten();
             let s = &mut app.settings;
-            kit::row(ui, "Input", |ui| kit::value_field(ui, &input, true));
+            kit::row(ui, "Input", |ui| kit::value_field(ui, &input, true)).on_hover_text(&input);
+            if let Some(warning) = &warning {
+                kit::status_line(ui, warning, t.warning);
+            }
             kit::note_with_tip(
                 ui,
                 "Make Solid uses the placed passes as separate scans and corrects offsets between them; the merged model feeds Reconstruct and Export.",
@@ -1694,12 +1703,16 @@ fn export_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         }
     });
     kit::row(ui, "File", |ui| path_field(app, ui, PickPurpose::ExportFile));
+    let warning = (!app.settings.export_format.needs_mesh()).then(|| app.working_warning()).flatten();
     let source = if app.settings.export_format.needs_mesh() {
         app.mesh.as_ref().map(|m| format!("Mesh · {} triangles", thousands(m.analysis.triangle_count))).unwrap_or_else(|| "—".into())
     } else {
-        format!("{} · {} points", app.working_source(), thousands(app.working_len()))
+        format!("{} · {} points", app.working_label(), thousands(app.working_len()))
     };
-    kit::row(ui, "Source", |ui| kit::value_field(ui, &source, true));
+    kit::row(ui, "Source", |ui| kit::value_field(ui, &source, true)).on_hover_text(&source);
+    if let Some(warning) = &warning {
+        kit::status_line(ui, warning, Tokens::get().warning);
+    }
     if app.mesh.is_some() && !app.settings.export_format.needs_mesh() {
         kit::note(ui, "The mesh is not in this export. Choose a mesh format (STL, OBJ, PLY) to export it.");
     }

@@ -12,6 +12,7 @@ use scancraft_io::project::{self as files, AlignmentRecord, KeyframeRecord, Mark
 use scancraft_slam::{Keyframe, KeyframeData, NoiseConfig, SurfaceFilter, Tracker, TrackerConfig, POSE_LED_MIN_VIEW_SPREAD_MM};
 
 use crate::model::{AlignCheck, KeyframeInfo, SharedTracker};
+use crate::app::results::MeshSource;
 use crate::app::unread::{Part, Unread, UnreadPart};
 use scancraft_io::fsutil;
 
@@ -1266,7 +1267,7 @@ fn write_project(dir: &Path, project: &StoredProject, previous: Option<&Path>, u
     }
     if let Some(mesh) = &project.mesh {
         scancraft_io::save_mesh_ply_binary(mesh, dir.join(MESH_FILE)).map_err(e)?;
-        outputs.push(OutputRecord { kind: "mesh".into(), file: MESH_FILE.into(), points: mesh.vertices.len(), passes: Vec::new() });
+        outputs.push(OutputRecord { kind: "mesh".into(), file: MESH_FILE.into(), points: mesh.vertices.len(), passes: MeshSource::saved(&project.settings).map(|s| s.passes).unwrap_or_default() });
     }
     let kept: Vec<OutputRecord> = unread.kept_outputs(&outputs).cloned().collect();
     outputs.extend(kept);
@@ -1320,7 +1321,7 @@ pub fn load(path: &Path) -> Result<StoredProject, String> {
 pub fn load_readable(path: &Path) -> Result<(StoredProject, Unread), String> {
     let location = files::locate(path).map_err(|e| e.to_string())?;
     let dir = location.root.as_path();
-    let (file, mut keyframes) = files::load_readable(dir).map_err(|e| e.to_string())?;
+    let (mut file, mut keyframes) = files::load_readable(dir).map_err(|e| e.to_string())?;
     let mut unread = Unread { deleted: file.deleted_passes(), ..Default::default() };
     let mut why_first = None;
     let mut passes = Vec::new();
@@ -1487,6 +1488,8 @@ pub fn load_readable(path: &Path) -> Result<(StoredProject, Unread), String> {
         return Err(why);
     }
     let merged_table_cut = file.merged_table_cut.as_ref().and_then(known_table);
+    let of_the_mesh = output("mesh").filter(|_| mesh.is_some()).map(|o| o.passes.clone());
+    MeshSource::check(&mut file.settings, of_the_mesh.as_deref());
     let project = StoredProject { name: file.name, reference: file.reference_pass, next_pass_id: file.next_pass_id, passes, merged, merged_table_cut, cleaned, mesh, settings: file.settings, notes: file.notes };
     Ok((project, unread))
 }

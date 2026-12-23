@@ -1611,7 +1611,8 @@ impl ScanCraftApp {
             merged: self.merged.as_ref().map(|m| ((*m.layer.cloud).clone(), m.passes.clone())),
             merged_table_cut: self.merged.as_ref().and_then(|m| m.table_cut),
             mesh: self.mesh.as_ref().map(|m| (*m.mesh).clone()),
-            settings: serde_json::json!({
+            settings: {
+                let mut settings = serde_json::json!({
                 "min_mm": self.settings.min_mm,
                 "max_mm": self.settings.max_mm,
                 "merge_outliers": self.settings.merge_outliers,
@@ -1621,7 +1622,10 @@ impl ScanCraftApp {
                 // were last made with) and the app that saved them.
                 "processing": self.processing_settings(),
                 "saved_by": crate::capture::app_build(),
-            }),
+                });
+                crate::app::results::MeshSource::save(self.mesh.as_ref().and_then(|m| m.source.as_ref()), &mut settings);
+                settings
+            },
             notes: self.project.notes.clone(),
             unread: crate::app::unread::Unread { deleted: self.deleted_passes(), ..self.project.unread.clone() },
             scan_workers: Arc::clone(&self.scan_workers),
@@ -2473,7 +2477,7 @@ impl ScanCraftApp {
         });
         self.mesh = opened.mesh.map(|(m, a)| {
             let g = self.generation();
-            MeshLayer::new(m, a, g)
+            MeshLayer { source: crate::app::results::MeshSource::saved(&opened.settings), ..MeshLayer::new(m, a, g) }
         });
         // The newest result is shown; the inputs stay in the browser.
         if self.mesh.is_some() {

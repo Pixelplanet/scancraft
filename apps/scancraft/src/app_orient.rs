@@ -244,11 +244,12 @@ impl ScanCraftApp {
             for v in &mesh.vertices {
                 mesh.bbox.extend(Vec3::from(v.position));
             }
-            (mesh, m.visible, m.analysis.clone())
+            (mesh, m.visible, m.analysis.clone(), m.source.clone())
         });
-        if let Some((mesh, visible, analysis)) = mesh {
+        if let Some((mesh, visible, analysis, source)) = mesh {
             let mut layer = MeshLayer::new(mesh, analysis, self.generation());
             layer.visible = visible;
+            layer.source = source;
             self.mesh = Some(layer);
         }
         self.holes = None;
