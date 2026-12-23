@@ -43,10 +43,11 @@ pub struct Settings {
     /// Fewest judged points before free space counts as evidence.
     pub min_judged: usize,
     /// Two groups contradict each other when more than this share of the judged points is seen
-    /// through; they agree below `agree_through` if `agree_quality` of the overlap fits.
+    /// through (on top of twice what neighbouring frames of the pass see through each other) and
+    /// less than `contradict_quality` of the usual overlap fits, or when much more is seen through.
     pub contradict_through: f64,
-    pub agree_through: f64,
-    pub agree_quality: f64,
+    pub contradict_quality: f64,
+    pub contradict_through_alone: f64,
     /// Most of the points that may be set aside.
     pub max_set_aside: f64,
     /// Share of the frames that may have a free direction before the pass is refused.
@@ -71,9 +72,9 @@ impl Default for Settings {
             weak_mm: 0.5,
             group_pairs: 60,
             min_judged: 300,
-            contradict_through: 0.04,
-            agree_through: 0.02,
-            agree_quality: 0.6,
+            contradict_through: 0.01,
+            contradict_quality: 0.95,
+            contradict_through_alone: 0.04,
             max_set_aside: 0.5,
             max_free: 0.2,
             min_move_mm: 0.15,
@@ -284,6 +285,11 @@ impl Evidence {
     fn quality(&self) -> f64 {
         self.fits / self.judged.max(1) as f64
     }
+
+    fn contradicts(&self, s: &Settings, usual: &Usual) -> bool {
+        let through = self.conflict() - 2.0 * usual.through;
+        self.judged >= s.min_judged && (through > s.contradict_through_alone || (through > s.contradict_through && self.quality() < s.contradict_quality * usual.quality))
+    }
 }
 
 /// Groups of frames that hold on to each other: every frame of a group has two agreeing links into
@@ -470,7 +476,7 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
     let mut poses = pass.poses.clone();
     let mut links: Vec<Link> = Vec::new();
     let mut parts: Vec<Vec<usize>> = Vec::new();
-    let mut usual = None;
+    let mut usual: Option<Usual> = None;
     // The second round finds the partners the first solution brings together.
     let mut done: Vec<(usize, usize)> = Vec::new();
     for round in 0..2 {
@@ -481,7 +487,7 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
         trace.say(format!("round {round}: {} pairs chosen", pairs.len()));
         let found = pass.register(&poses, &pairs)?;
         trace.say(format!("round {round}: registered"));
-        let limits = PairSettings { usual_quality: *usual.get_or_insert_with(|| usual_quality(&pairs, &found)), ..s.pair.clone() };
+        let limits = usual.get_or_insert_with(|| Usual::of(&pairs, &found)).limits(&s.pair);
         for (&(a, b), pair) in pairs.iter().zip(&found) {
             let Some(pair) = pair else { continue };
             counts.ambiguous += usize::from(pair.rival >= s.pair.rival_quality);
@@ -518,15 +524,36 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
         parts = groups(n, &agreeing);
         trace.say(format!("round {round}: {} pairs, {} links, {} agreeing, parts {:?}", pairs.len(), links.len(), agreeing.len(), parts.iter().map(|p| (p[0], p.len())).collect::<Vec<_>>()));
     }
-    finish(pass, poses, links, parts, counts, trace)
+    let usual = usual.unwrap_or(Usual { quality: 1.0, through: 0.0 });
+    trace.say(format!("{usual:?}"));
+    finish(pass, poses, links, parts, counts, usual, trace)
 }
 
-/// The median quality of neighbouring frames' fits. (If most neighbours were wrong, the pass would
-/// find few sound links and be refused.)
-pub fn usual_quality(pairs: &[(usize, usize)], found: &[Option<Pair>]) -> f64 {
-    let mut q: Vec<f64> = pairs.iter().zip(found).filter(|((a, b), _)| b - a == 1).filter_map(|(_, p)| Some(p.as_ref()?.quality)).collect();
-    q.sort_by(f64::total_cmp);
-    q.get(q.len() / 2).copied().unwrap_or(1.0)
+/// What a right pair looks like in this pass, measured on neighbouring frames, so that no limit
+/// depends on the scanner's noise.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Usual {
+    /// Median quality of the fits.
+    pub quality: f64,
+    /// Median share of the points seen through.
+    pub through: f64,
+}
+
+impl Usual {
+    /// (If most neighbours were wrong, the pass would give few sound links and be refused.)
+    pub fn of(pairs: &[(usize, usize)], found: &[Option<Pair>]) -> Self {
+        let near: Vec<&Pair> = pairs.iter().zip(found).filter(|((a, b), _)| b - a == 1).filter_map(|(_, p)| p.as_ref()).collect();
+        let median = |f: &dyn Fn(&Pair) -> f64| {
+            let mut v: Vec<f64> = near.iter().map(|p| f(p)).collect();
+            v.sort_by(f64::total_cmp);
+            v.get(v.len() / 2).copied()
+        };
+        Self { quality: median(&|p| p.quality).unwrap_or(1.0), through: median(&|p| p.look.conflict()).unwrap_or(0.0).min(0.02) }
+    }
+
+    pub fn limits(&self, s: &PairSettings) -> PairSettings {
+        PairSettings { usual_quality: self.quality, max_through: s.max_through + 2.0 * self.through, ..s.clone() }
+    }
 }
 
 fn agrees(l: &Link, poses: &[Pose], s: &Settings) -> bool {
@@ -535,7 +562,7 @@ fn agrees(l: &Link, poses: &[Pose], s: &Settings) -> bool {
 }
 
 /// Decides about the groups, proves the poses on hidden links, and writes the report.
-fn finish(pass: &Pass, solved: Vec<Pose>, links: Vec<Link>, parts: Vec<Vec<usize>>, counts: LinkCounts, trace: &mut Trace) -> Result<Report, Cancelled> {
+fn finish(pass: &Pass, solved: Vec<Pose>, links: Vec<Link>, parts: Vec<Vec<usize>>, counts: LinkCounts, usual: Usual, trace: &mut Trace) -> Result<Report, Cancelled> {
     let s = pass.s;
     let n = pass.frames.len();
     let points = |frames: &[usize]| -> usize { frames.iter().map(|&i| pass.stored[pass.kept[i]].data.points.len()).sum() };
@@ -616,7 +643,7 @@ fn finish(pass: &Pass, solved: Vec<Pose>, links: Vec<Link>, parts: Vec<Vec<usize
         poses[i] = shift.then(&solved[i]);
     }
     poses[main[0]] = pass.poses[main[0]];
-    let mut aside: Vec<(usize, String)> = Vec::new();
+    let mut aside: Vec<usize> = Vec::new();
     let mut verdicts: Vec<Verdict> = vec![Verdict::Main; parts.len()];
     for (g, part) in parts.iter().enumerate() {
         if g == main_at {
@@ -627,16 +654,16 @@ fn finish(pass: &Pass, solved: Vec<Pose>, links: Vec<Link>, parts: Vec<Vec<usize
         // The main part as it was stored: its own drift must not condemn a group that fitted.
         let stored = pass.between(&pass.poses, part, &main);
         trace.say(format!("part at {} ({}): {} pairs, through {:.3} of {}, quality {:.2}; stored {:.3} / {:.2}", part[0], part.len(), e.pairs, e.conflict(), e.judged, e.quality(), stored.conflict(), stored.quality()));
-        verdicts[g] = if e.judged >= s.min_judged && e.conflict() > s.contradict_through {
-            aside.push((g, String::new()));
-            Verdict::SetAside(format!("Its frames lie where the rest of the scan saw free space ({:.0} % of the compared points).", 100.0 * e.conflict()))
-        } else if e.judged >= s.min_judged && e.conflict() <= s.agree_through && e.quality() >= s.agree_quality {
-            Verdict::NotChecked("It fits the rest of the scan, but too little shape holds its exact place.".into())
-        } else {
+        verdicts[g] = if e.judged < s.min_judged {
             Verdict::NotChecked("Too little surface is shared with the rest of the scan to tell.".into())
+        } else if e.contradicts(s, &usual) {
+            aside.push(g);
+            Verdict::SetAside(format!("Its frames lie where the rest of the scan saw free space ({:.0} % of the compared points), and only {:.0} % of the shared surface fits.", (100.0 * e.conflict()).max(1.0), 100.0 * (e.quality() / usual.quality).min(1.0)))
+        } else {
+            Verdict::NotChecked("It does not contradict the rest of the scan, but too little shape holds its exact place.".into())
         };
     }
-    let lost: usize = aside.iter().map(|(g, _)| points(&parts[*g])).sum();
+    let lost: usize = aside.iter().map(|g| points(&parts[*g])).sum();
     if lost as f64 > s.max_set_aside * all_points as f64 {
         return refuse(report, "The scan falls into parts that contradict each other, and none is clearly the right one.");
     }
@@ -663,7 +690,7 @@ fn finish(pass: &Pass, solved: Vec<Pose>, links: Vec<Link>, parts: Vec<Vec<usize
             report.poses[k] = poses[i].to_transform();
         }
     }
-    for (g, _) in &aside {
+    for g in &aside {
         for &i in &parts[*g] {
             report.set_aside[pass.kept[i]] = true;
         }

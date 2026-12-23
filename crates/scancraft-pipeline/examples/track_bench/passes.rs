@@ -19,7 +19,7 @@ use scancraft_slam::{Keyframe, KeyframeData, Tracker, TrackerConfig};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
 const TRUTH: &str = "truth.bin";
@@ -70,6 +70,30 @@ fn read_numbers(path: &Path) -> Result<Vec<f64>, String> {
     Ok(chunks.iter().map(|c| f64::from_le_bytes(*c)).collect())
 }
 
+/// A handheld pass is 400 MB, and rebuilding its cloud takes 1.5 GB for a moment: only this many
+/// rebuilds run at once, whatever the number of jobs.
+static REBUILDS: (Mutex<usize>, Condvar) = (Mutex::new(2), Condvar::new());
+
+struct Slot;
+
+impl Slot {
+    fn take() -> Self {
+        let mut free = REBUILDS.0.lock().unwrap_or_else(|e| e.into_inner());
+        while *free == 0 {
+            free = REBUILDS.1.wait(free).unwrap_or_else(|e| e.into_inner());
+        }
+        *free -= 1;
+        Self
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        *REBUILDS.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        REBUILDS.1.notify_one();
+    }
+}
+
 /// Writes one finished pass. Also proves the control: the stored frames, copied and written and read
 /// again, give the live cloud bit for bit (`control` in `pass.json`).
 pub fn write(
@@ -83,6 +107,8 @@ pub fn write(
     if !wanted(case) {
         return Ok(());
     }
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let dir = case_dir(dir, run.seed, &case.name);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let frames: Vec<KeyframeData> = tracker.keyframes().iter().map(Keyframe::to_data).collect();
@@ -119,18 +145,18 @@ pub fn write(
     pass_files::write(&dir, &frames, &rows)?;
 
     let live = cloud_hash(&tracker.fused_points());
-    let copied = rebuilt(tracker.config.clone(), frames.clone());
+    let copied = cloud_hash(&rebuilt(tracker.config.clone(), frames));
     let fresh = TrackerConfig {
         fusion_voxel_mm: tracker.config.fusion_voxel_mm,
         ..TrackerConfig::default()
     };
-    let read = rebuilt(fresh, pass_files::read_frames(&dir)?);
+    let read = cloud_hash(&rebuilt(fresh, pass_files::read_frames(&dir)?));
     let control = json!({
         "live": live,
-        "copied_is_live": cloud_hash(&copied) == live,
-        "read_is_live": cloud_hash(&read) == live,
+        "copied_is_live": copied == live,
+        "read_is_live": read == live,
     });
-    if cloud_hash(&copied) != live || cloud_hash(&read) != live {
+    if copied != live || read != live {
         eprintln!("{}: CONTROL FAILED {control}", case.name);
     }
     write_numbers(
@@ -297,7 +323,10 @@ impl SavedPass {
             fusion_voxel_mm: self.pitch_mm,
             ..TrackerConfig::default()
         };
-        let cloud = rebuilt(config.clone(), frames.to_vec());
+        let cloud = {
+            let _slot = Slot::take();
+            rebuilt(config.clone(), frames.to_vec())
+        };
         let points: Vec<Vec3> = cloud.iter().map(|p| Vec3::from(p.position)).collect();
         let Some(best) = self.best_anchor(frames) else {
             return json!({ "error": "no frame is kept" });
@@ -343,6 +372,7 @@ impl SavedPass {
         out["coverage_right"] = if right.iter().zip(frames).all(|(r, f)| *r || f.discarded) {
             out["coverage"].clone()
         } else {
+            let _slot = Slot::take();
             let only: Vec<KeyframeData> = frames
                 .iter()
                 .zip(&right)
