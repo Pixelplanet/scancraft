@@ -959,3 +959,11 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   - **Stored marker map**: the turntable's working volume waits for the first pose on the map. When the
     scanner stood elsewhere than at the map capture it was set up at a guessed place and cut the part
     (benchmark case `global-true-table-normal`, seed 1: coverage 22 -> 100 %).
+- 2026-12-23 (agent pool, branch `agent/j-20261222-212529-1b5a`) — **Automatic isolation finds flat parts
+  and turntables** (`docs/reports/2026-12-23-isolate-flat.md`): `segment_object_checked` first looks for a
+  clear table (`segment/clear_table.rs`: flat, level, seen beyond the part all round, no wall under its
+  edge), cuts 0.5 mm above it and gives the lowest rows back; a disc or board stays with the part and is
+  named (`Unsure::RaisedPlate`), one Shift+click removes it; solid objects of similar size all stay.
+  Saved automatic masks are computed again. Measured with `examples/isolate_truth` (36 catalogue passes:
+  part kept >= 99.4 %, base from 61 %). Plane Cut unchanged. Open: Make Solid
+  genus 14 (was 10) on the real shell; one `scancraft-synth` test expects the old fault (report §10).

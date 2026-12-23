@@ -2,7 +2,11 @@
 
 Branch `agent/j-20261222-212529-1b5a`, base `46057e8` (`dev`). Job `isolate-flat`.
 
-**State: in progress.** This version holds the baseline and the fixed measures.
+**In short:** a flat part on a table is now found by itself with all of its surface, the table and the
+blocks beside it stay out, and a turntable or board under the part is kept and named. 13 of the 15
+measures hold, also on 30 scenes not looked at before. Two fail in one point each: Make Solid gives
+`thin_fins` two pieces instead of five (also with exact labels), and the solid of the three real shell scans has a
+genus of 14 instead of 10. One existing test expects the old fault and needs the change in section 10.
 
 ## 1. The measures, fixed before the work
 
@@ -45,3 +49,305 @@ and the part of the 36 alone), the shell scans S1-S3 and the ice scraper R1-R3.
 | R2 fused / R3 fused | 162 337 / 109 827 (whole) |
 
 These agree with the numbers the job started from.
+
+## 3. What the user sees now
+
+- **A flat part lying on a table is found whole.** A 1-8 mm plate keeps its surface wherever a
+  marker block or a can stands; the table seen through its holes and the blocks stay out. Before,
+  the choice depended on where the clutter stood: the perforated grille lost 39 % of its points, and
+  a 2.4 mm plate and the plates on a bare table came with the whole table, all without a word.
+- **A part on a turntable (or a board) keeps the disc, and Clean says so:** "The object stands on a
+  raised plate (a turntable or board?). The plate is kept. To remove it, Shift+click it in Isolate
+  Object". The desk round the disc goes. A flange with a hub has the same shape, so the app never
+  decides this alone.
+- **One Shift+click on the disc removes it** and leaves the part. Before, the part went with it.
+- **Several solid objects of similar size on one table are all kept**, with the note that another
+  piece was nearly as good a choice. Shift+click the ones that do not belong.
+- **A click no longer brings the old faults back:** clicks start from the same table as the first
+  guess.
+- **When it looks like a table but cannot be confirmed, the pass stays whole** and says so.
+- **Old projects:** a saved automatic choice is computed again when the project is opened. An object
+  the user set stays as it is.
+
+## 4. How it decides
+
+All in `segment_object_checked` (`crates/scancraft-fusion/src/segment/clear_table.rs`), so Align,
+Merge, Make Solid, the click tool and the evaluation use the same rule. `find_table` and Plane Cut
+are unchanged.
+
+1. Take the plane `find_table` gives. When it is not clear, try once more with the side the scan's
+   normals face as "up": a plate that hides more table than is seen round it is taken face down
+   otherwise.
+2. Look for a lower parallel surface beside it. If there is one, that is the table and the first
+   plane is a raised plate. If the lower one cannot be confirmed (only a narrow strip of desk in
+   view), the pass stays whole with the note.
+3. The plane is a table only when it is flat and level, is seen in at least 6 of 16 directions
+   round the part, has at least half of its points outside the convex hull of what stands on it
+   (75 % when that is under 30 % of the pass), and has no wall under its edge. "Level" compares the
+   mean heights of neighbouring 4 mm cells: the strip a tangent plane touches on a cylinder of 30 mm
+   radius slopes 8 degrees, every real and synthetic table 0.1-0.9 degrees (limit 3).
+4. With a wall under 70 % of its edge or more, it is the face of a plate scanned alone: the pass
+   stays whole, no note. With 40-70 % it stays whole with a note.
+5. On a clear table: cut 0.5 mm above it, choose among the pieces as after a Plane Cut, then give
+   back the part's lowest rows and its underside. A point next to a kept one comes back when it
+   stands clear of the table's noise, or leans away from the table's direction and lies above the
+   plane or on the wall itself. When another solid piece has at least 40 % of the part's
+   points, or the best pieces score nearly the same, all of them are kept (`CloseCall`); the clutter
+   of the test scenes has at most 29 %.
+6. A large flat face at least 9 mm above the table, with something standing on it and seen beyond
+   that, is a raised plate: kept, with the note (`Unsure::RaisedPlate`).
+
+Anything else goes through the older code unchanged, with one addition: a plane it refuses although
+it is seen nearly all round the part gives the note "only a plane".
+
+The search for connected pieces was rewritten for speed; a test compares it with the definition.
+
+## 5. The measures at the end
+
+| # | Base | Now | |
+| --- | --- | --- | --- |
+| 1 | two passes lose 1 point, 1 note; S1 and R3 fused whole | the same: two passes lose 1 point, 1 note; S1 292 742 and R3 fused 109 827 whole | held |
+| 2 | 22 828 | 23 418, all of the part (18 935 of 18 935 reference points) | held |
+| 3 | 7 passes below 99 % (60.8-96.1 %) | none; lowest 99.47 % (two domes) | held |
+| 4 | 7 passes | none; largest patch 3 points | held |
+| 5 | 60.8 % | 99.94 % | held |
+| 6 | 22 passes over | none; at most 0.6 % of the table, no block or can | held |
+| 7 | 5 whole, none noted | 1 whole (`cut_join_shell`), noted; it is also the only note | held |
+| 8 | | S2 3 dropped, 847 added; S3 114 dropped, 12 added | held |
+| 9 | 49 091 / 89 504, no note | 49 341 / 89 689 (+0.5 % / +0.2 %), 100 % of the reference part, note on both | held |
+| 10 | part lost with the disc | R1 one click: 22 089 points, 100 % of the part, none outside its box (hand cut 22 083). R3: 48 785 points, 99.99 %, none outside (hand cut 48 754); one click is enough there too | held |
+| 11 | 13 of the 20 scenes with a table over measure 6, 2 more whole without a note; none of the 10 turntables named | lowest part share 99.77 %, no patch over 1 point; 1 scene over measure 6 (allowed 3); none kept whole; no false note | held (section 6) |
+| 12 | | After counts identical on 18 catalogue passes, S1-S3, R1, R3 | held |
+| 13 | 18 table scenes off | nearer to the truth in 16 scenes, `flat_vents` 1 / 5 and `box_edges` 1 / 0 equal to it; `thin_fins` 2 pieces, base 5, truth 5 | **failed in 1 scene** (section 8) |
+| 14 | | `real_data` 4 and `real_data_trim` 1 passed, limits unchanged; Make Solid test passed, but **genus 14, base 10** | **failed in 1 number** (section 8) |
+| 15 | 0.31 s | 0.74 s (median of 5, one pass at a time) | held |
+
+Make Solid without `--truth-isolation`, pieces / genus of the scenes that changed:
+
+| Scene | Truth | Base | Now |
+| --- | --- | --- | --- |
+| `ball_r15_markers` | 1 / 0 | 1 / 2 | 1 / 0 (as the truth) |
+| `box_edges` | 1 / 0 | 5 / 12 | 1 / 0 (as the truth) |
+| `cut_join_table` | 1 / 0 | 1 / 8 | 1 / 0 (as the truth) |
+| `cylinder_r15_markers` | 1 / 0 | 5 / 3 | 1 / 0 (as the truth) |
+| `cylinder_r65_markers` | 1 / 0 | 1 / 1 | 1 / 0 (as the truth) |
+| `flat_laser_strays` | 1 / 0 | 1 / 1 | 1 / 0 (as the truth) |
+| `flat_vents` | 1 / 5 | 8 / 7 | 1 / 5 (as the truth) |
+| `heldout_faces_a` | 1 / 5 | 1 / 70 | 1 / 5 (as the truth) |
+| `heldout_faces_b` | 1 / 5 | 9 / 5 | 1 / 5 (as the truth) |
+| `perforated_grille` | 1 / 141 | 9 / 108 | 1 / 141 (as the truth) |
+| `plate_screws_bosses_ribs` | 2 / 5 | 4 / 5 | 1 / 5 |
+| `relief_fine` | 1 / 0 | 1 / 2 | 1 / 0 (as the truth) |
+| `saddle_markers` | 1 / 0 | 3 / 1 | 1 / 0 (as the truth) |
+| `shell_on_rim` | 1 / 2 | 3 / 2 | 1 / 2 (as the truth) |
+| `shell_three_pass` | 1 / 2 | 6 / 2 | 3 / 2 |
+| `shell_two_pass` | 1 / 2 | 5 / 2 | 3 / 2 |
+| `thin_fins` | 5 / 0 | 5 / 9 | 2 / 9 (**pieces further off**) |
+
+## 6. Held-out scenes
+
+Seeds 101-130, run once with the committed code after every other run; no rule was changed after it.
+10 scenes with a part on a table, 10 with a part on a raised disc over a desk, 10 with the part alone.
+
+- Part kept: 100 % in 22 scenes, at least 99.77 % in the other eight. Largest lost patch: 1 point.
+- All 10 discs are kept and named, no other scene has a note, the 10 parts alone stay whole.
+- **One exception to measure 6:** seed 129 keeps a block that stands on the desk 1.3 mm from the
+  disc. Points closer than 1.5 mm count as one piece (section 8). 3.2 % of the desk and clutter points
+  stay.
+
+Development seeds 1-60: part at least 99.30 %, all discs named, no false note. Over measure 6: seeds 5
+and 44 (one block each, 1.6 and 1.1 mm from the plate).
+
+## 7. Each rule switched off once
+
+Every rule was switched off alone; the tests that then fail (all are in
+`crates/scancraft-fusion/src/segment/tests/clear.rs` unless named otherwise):
+
+| Rule off | What fails |
+| --- | --- |
+| The whole new route | 12 of the first 16 new tests |
+| Lower surface | disc larger than the desk in view, exclude click on the disc |
+| Desk strip seen all round | the same two |
+| Second try with the normals' side | the same two and the thin plate scanned alone; `flat_plate_bare_table` stays whole without a note |
+| Half the plane beyond the part | plate whose sides are not seen, ribs on a plate |
+| Seen in 6 directions | disc larger than the desk in view |
+| Level | half cylinder of 30 mm radius: cut without the rule |
+| Refused table seen all round | the same half cylinder gets a false note |
+| Wall under the edge | cropped part, refused table, keep click on the table, thin plate alone; R2 falls to 2 125 points |
+| Face of a plate alone, and its clicks | thin plate alone (the click version keeps 14 %) |
+| Give-back | several; 23 catalogue passes fall below 99 % |
+| Clear of the noise | lowest rows without normals |
+| Leaning table points stay out | lowest rows (table at the foot of the walls comes back) |
+| Raised plate | part on a disc over a desk, disc larger than the desk |
+| Plate seen beyond what stands on it | tray and lid |
+| Two equal pieces | two equal parts |
+| Several solid objects of similar size | vase, can and block; also the app test of turntable passes aligned with a handheld one |
+| Flat piece beside a part | flat mat |
+| "Not this" skips the marker board | `seeds_select_another_object` (existing test) |
+| Plate click, clicks from the clear table, keep click on a low row | exclude click on the disc, clicks start from the clear table |
+| Note on a refused table | refused table |
+
+Three checks have no test that needs them: the table's flatness (the level rule catches the same
+cases), the "cut deletes its body" net taken over from Plane Cut, and the flatness of a raised plate
+(without it `shell_on_rim` gets a false raised-plate note). They stay as safety nets.
+
+Changed test: `saved_positions_are_quantised_and_version_4_files_are_still_read` in `isolation.rs`
+is now `..._and_older_versions_are_not_read`. It expected an old automatic choice to be used as it
+is; that file holds the old rule's answer, which this job corrects, so it is computed again.
+
+## 8. What did not work, and what is left
+
+- **One existing test fails** because it expects the old fault: section 10 has the change. Its file is
+  off limits for this job.
+- **Measure 13 fails in one scene by its letter:** `thin_fins` (five separate fins) comes out of
+  Make Solid as 2 pieces, the base as 5, the truth is 5. The isolation is not the cause: with the exact
+  labels Make Solid also gives 2 pieces and genus 9. So the
+  difference lies in the mesher. The base's pass still held the marker block and the can, which count
+  as pieces too.
+- **Measure 14 fails in one number:** Make Solid of the three real shell scans has genus 14, the
+  base 10 (small handles at the thin rim and the marker sites; lower is better). All `real_data` tests
+  and the end-to-end test pass, the wall is unchanged and the poses fit the markers within 0.02 mm as
+  well as the base's. It is not chance: the base with 100 random points per scan left out stays at 10
+  or 11. Two changes cause it, and both make the input more correct:
+  - S2 now keeps the stickers M7, M12 and M13 (165, 201 and 185 points), each alone inside a ring
+    without data, and some smaller patches. The old rule cut them out, which `docs/open-issues.md`
+    §2.3 lists as a fault. Make Solid now works on three more marker sites. With the old choice on S2
+    alone the genus is 12. Plane Cut keeps the same points on S2.
+  - S3 loses about 100 points of table beside the part. With the old choice on S3 alone it is 14.
+
+  Giving up real surface for a lower genus would be the worse harm, so the rule stays. What needs
+  work is Make Solid's topology at such marker sites; its "Close tunnels" was not tried here.
+- **The first version broke Align All on one kind of project.** The app's own test of two turntable
+  passes and a handheld one found it: the handheld pass shows a vase, a can and a block, only the
+  vase was kept, and that no longer fitted the passes that hold all three. The rule for several
+  objects came from that.
+- **Without a clear table the older code decides, and it can still cut.** The simulator's turntable pass
+  with Marker tracking keeps 47 440 of 62 262 points, exactly as in the base.
+- **`cut_join_shell` stays whole** (with its note) as before: 40-70 % of the table's edge has a wall
+  under it in that scene, which is also what a cut-off plate looks like.
+- **`align_no_overlap` 1** (not counted; the scene clips the pass on purpose) loses 69 % of its
+  part points, exactly as in the base. The older code decides there.
+- **A block closer than 1.5 mm to the part is taken with it.** That is the distance at which points
+  count as one piece; Plane Cut has the same limit. Two of the 60 development scenes have it (blocks
+  1.1 and 1.6 mm from the plate).
+- **A piece larger than the part is taken instead of it.** One click corrects that.
+- **A flange with a hub is told as "raised plate" too**, as the job asked: the shapes are the same.
+- **A disc whose side is not in view** leaves some points of its foot on the desk out. The part and
+  the top of the disc are complete.
+- **Make Solid is very sensitive at the foot of a wall.** A few dozen table points that came back
+  there closed bubbles inside the part on three scenes. Three versions of the give-back rule were
+  tried until these were gone; a first strict one cost a 1.1 mm plate 2 % of its points (its lowest
+  row looks like table), so the final one keeps the upper half of that band.
+- **Rejected:** a rule that kept the pass whole when a flat sheet was left under the chosen piece
+  (it silenced correct tables); "the plane covers most of the pass" as the only sign of a table
+  (wrong for the scraper's flat face).
+
+## 9. To check in the app (no window was opened)
+
+1. Import a scan of a plate on a table: Clean should show the table and the blocks in red and the
+   plate untouched, with no note.
+2. Import a turntable scan: the note about the raised plate, the disc kept. Isolate Object,
+   Shift+click on the disc: only the part stays.
+3. Open an older project with an automatic choice: it is computed again (under 1 s for a pass of
+   700 000 points) and the pass may show another choice than before.
+4. For a pass with the raised-plate note, Clean shows **no red preview** of the desk that goes, and
+   the pass row says "not sure" and drops "on a table": both treat every note as a doubt
+   (`removal.rs`, `app_clean.rs`). It would be better to show the preview there. Left as it is, as
+   the job asked.
+
+## 10. Changes needed in files this job may not touch
+
+**One test fails on this branch and needs a new expectation**:
+`plane_cut_keeps_the_flat_plate_the_import_isolation_misses` in `crates/scancraft-synth/src/tests.rs`. It
+asserts the old fault (the import isolation keeps less than 10 % of the perforated grille; now 7 057 of
+7 071 points). The file is off limits for this job. With this change it passes, also with the marker
+block 1.8 mm from the plate (tried in a scratch copy):
+
+```diff
+@@ -381,9 +381,9 @@ fn the_reference_mesh_passes_its_own_probes() {
+ }
+ 
+ #[test]
+-fn plane_cut_keeps_the_flat_plate_the_import_isolation_misses() {
+-    // The perforated grille lies on a table with clutter: the import isolation takes the marker
+-    // block (the plate is "plane-like"); after the app's Plane Cut the plate is the object, also
++fn plane_cut_and_the_import_isolation_keep_the_flat_plate() {
++    // The perforated grille lies on a table with clutter: the plate is the object for the import
++    // isolation (it took the marker block until 2026-12-23) and after the app's Plane Cut, also
+     // with its marker block 4 mm nearer (1.8 mm from the plate).
+     use crate::app_pipeline::{isolate, isolate_after_cut, plane_cut, scan_in_memory};
+     for shift in [0.0, -4.0] {
+@@ -395,8 +395,7 @@ fn plane_cut_keeps_the_flat_plate_the_import_isolation_misses() {
+         let total = (0..labels.len()).filter(|&i| part(i)).count();
+         let before = isolate(&pass.points);
+         let before_kept = (0..labels.len()).filter(|&i| part(i) && before.object[i]).count();
+-        // (With the block 4 mm nearer the import isolation joins block and plate.)
+-        assert!(shift != 0.0 || before_kept < total / 10, "the import isolation keeps the plate now: {before_kept} of {total}");
++        assert!(before_kept as f64 >= 0.99 * total as f64, "shift {shift}: the import isolation keeps {before_kept} of {total}");
+         let cut = plane_cut(&pass.points, 0.5);
+         assert!(cut.fit.is_some_and(|f| f.plane.normal.z > 0.9999 && (f.plane.point.z + 2.0).abs() < 0.05), "{:?}", cut.fit);
+         let (after, _) = isolate_after_cut(&pass.points, &cut);
+```
+
+**Code** (small, none is needed for the results above):
+
+- `apps/scancraft/src/removal.rs` (`Part::unsure`) and `app_clean.rs` (`auto_isolation_pill`): treat
+  `Unsure::RaisedPlate` as sure, so the red preview of the desk is drawn and the pill does not say
+  "not sure for ...".
+- `isolation.rs::describe` drops "on a table" for every note. This is this job's file, but
+  existing texts pin it; best changed together with the two above.
+
+**`docs/open-issues.md`, "State" list, item 6** (replace):
+
+> 6. **Automatic isolation** finds flat parts on a table and names a turntable (2026-12-23,
+>    [report](reports/2026-12-23-isolate-flat.md)). Left: clutter closer than 1.5 mm to the part joins
+>    it, clutter larger than the part is taken instead, Clean draws no red preview for a pass on a
+>    turntable: §2.5, §2.9 item 4.
+
+**§2.3, "Isolate Object cut a sticker out of S2"** (replace its last two sentences):
+
+> **Fixed 2026-12-23** ([isolate-flat](reports/2026-12-23-isolate-flat.md)): S2 keeps the stickers M7,
+> M12 and M13. Make Solid of the three scans then has genus 14 (before: 10): a few more small
+> handles, open (§2.9 item 2).
+
+**§2.5, "Before the meshers: object isolation on a table with clutter"** (add after its bullets):
+
+> **Fixed 2026-12-23** ([isolate-flat](reports/2026-12-23-isolate-flat.md)): with a clear table the
+> automatic isolation cuts just above it and gives the part's lowest rows back. All 36 catalogue
+> passes with a table keep at least 99 % of the part (before: 61-96 % on seven), none keeps a block or
+> can (before: 22 did or kept too much table) and one stays whole, with a note (before: five without). The
+> base plate under the ball (`ball_r15_marker_holes`) stays with the ball.
+
+**§2.5, end of "What Plane Cut fixes"** (replace the sentence "Still open: the table pieces at the
+contact ... taken as the table."):
+
+> The table pieces at the contact and the plate under the ball, open here at the time, are fixed
+> for the automatic isolation since 2026-12-23.
+
+**§2.6 item 7** (replace its last point, "Isolate Object keeps only the boss of
+`plate_screws_bosses_ribs` ..."):
+
+> Isolate Object keeps the whole `plate_screws_bosses_ribs` since 2026-12-23.
+
+**§2.8 item 4** (replace from "Open: the thresholds" to "only unit-tested"):
+
+> Open: the thresholds come from synthetic scenes plus S1-S3 and R1-R3. Plates lying on a table are
+> found since 2026-12-23 ([isolate-flat](reports/2026-12-23-isolate-flat.md)).
+
+**§2.9 item 4** (add at its end):
+
+> The automatic isolation has its own route for a clear table since 2026-12-23
+> ([isolate-flat](reports/2026-12-23-isolate-flat.md)); Plane Cut is unchanged, so its points above stay
+> open. Open for the new route: clutter closer than 1.5 mm to the part, clutter larger than the part,
+> no red preview in Clean for `RaisedPlate`.
+
+**`docs/STATUS.md`, item 6** (replace):
+
+> 6. **Isolation:** flat parts on a table and parts on a turntable are found since 2026-12-23. Left:
+>    clutter within 1.5 mm of the part or larger than it, no red preview on a turntable pass; for
+>    Plane Cut, floating clutter within the join gap. §2.5, §2.9 item 4.
+
+**`docs/STATUS.md`, item 3** (Make Solid): "genus 10 on the real shell" becomes "genus 14 on the real
+shell, 10 before S2's stickers were kept".
+
+**`docs/README.md`** (document map): add the report.
