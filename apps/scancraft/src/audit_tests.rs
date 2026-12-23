@@ -480,3 +480,271 @@ fn a_setting_of_a_later_version_does_not_reset_the_others() {
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ------------------------------------------------------- D4 and U1: captures in the undo history
+
+/// Everything of one pass that a history jump must bring back exactly.
+#[derive(Debug, PartialEq)]
+struct PassState {
+    id: u32,
+    name: String,
+    frames: u64,
+    shown_points: Vec<Point3D>,
+    cleaned: Option<Vec<Point3D>>,
+    /// Every stored frame with its points, pose and discarded flag, and the model they make.
+    keyframes: Vec<scancraft_slam::KeyframeData>,
+    listed: Vec<(u64, bool)>,
+    model: Vec<Point3D>,
+    pictures: Vec<(u64, Vec<u8>)>,
+    markers: String,
+}
+
+/// (Placement included.)
+fn state(app: &ScanCraftApp) -> (Vec<PassState>, String) {
+    let passes = app
+        .passes
+        .iter()
+        .map(|p| {
+            let t = p.tracker.lock().unwrap();
+            PassState {
+                id: p.id,
+                name: p.name.clone(),
+                frames: p.frames as u64,
+                shown_points: p.layer.cloud.points.clone(),
+                cleaned: p.edit.as_ref().map(|e| e.points.clone()),
+                keyframes: t.keyframes().iter().map(|k| k.to_data()).collect(),
+                listed: p.keyframes.iter().map(|k| (k.id, k.discarded)).collect(),
+                model: t.fused_points(),
+                pictures: p.rgb_keyframes.iter().map(|k| (k.id, k.jpeg.to_vec())).collect(),
+                markers: format!("{:?}", p.markers),
+            }
+        })
+        .collect();
+    let placed: Vec<String> = app.passes.iter().map(|p| format!("{:?} {:?}", p.meta.alignment, p.meta.transform)).collect();
+    (passes, format!("{placed:?} merged {:?}", app.merged.as_ref().map(|m| m.layer.cloud.points.len())))
+}
+
+fn assert_same(now: &(Vec<PassState>, String), then: &(Vec<PassState>, String), what: &str) {
+    assert_eq!(now.1, then.1, "{what}");
+    assert_eq!(now.0.len(), then.0.len(), "{what}: the passes");
+    for (a, b) in now.0.iter().zip(&then.0) {
+        let brief = |s: &PassState| format!("{}: {} frames, {} points, {:?} cleaned, {:?}, {} in the model, {} pictures", s.name, s.frames, s.shown_points.len(), s.cleaned.as_ref().map(|c| c.len()), s.listed, s.model.len(), s.pictures.len());
+        assert_eq!(brief(a), brief(b), "{what}");
+        assert!(a == b, "{what}: {} is not the same bit for bit", a.name);
+    }
+}
+
+fn plain() -> ScanConfig {
+    ScanConfig { color_texture: false, ..ScanConfig::default() }
+}
+
+fn jump(app: &mut ScanCraftApp, done: usize) {
+    app.jump_to_step(done);
+    wait_for_jobs(app, Duration::from_secs(60));
+}
+
+/// Scan, rename (an ordinary step), scan again: Undo takes back the second scan, says so, and
+/// Redo brings it back. An older step can only be undone together with it, and that is said.
+#[test]
+fn undo_after_a_scan_takes_back_that_scan_and_says_so() {
+    let dir = temp_dir("undo-scan");
+    let mut app = recording_app(&dir);
+    let first = capture_pass(&mut app, plain(), 4);
+    app.rename_pass(first, "Front");
+    let before = state(&app);
+    let second = capture_pass(&mut app, plain(), 4);
+    let after = state(&app);
+    app.undo();
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    assert!(app.passes.iter().any(|p| p.name == "Front"), "the undo took back the rename and the newer scan with it: {} ({:?})", app.status, app.passes.iter().map(|p| &p.name).collect::<Vec<_>>());
+    assert!(app.status.contains("Undid Scan Pass 2") && app.status.contains("Pass 2 is out of the project") && app.status.contains("Redo"), "{}", app.status);
+    assert_same(&state(&app), &before, "after the undo");
+    app.redo();
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    assert!(app.status.contains("Redid Scan Pass 2") && app.status.contains("Pass 2 is back"), "{}", app.status);
+    assert_same(&state(&app), &after, "after the redo");
+    // Back over both: the message names the scan too.
+    let done = app.history.done_count();
+    jump(&mut app, done - 2);
+    assert!(!app.passes.iter().any(|p| p.id == second) && app.passes[0].name == "Pass 1");
+    assert!(app.status.contains("Undid 2 steps") && app.status.contains("Pass 2 is out of the project"), "{}", app.status);
+    // The recording of an undone scan stays, and no later pass gets its number.
+    let staging = app.project.staging.clone().unwrap();
+    assert!(file_len(&staging.join("pass-2/raw.bin")) > 0);
+    let third = capture_pass(&mut app, plain(), 3);
+    assert_eq!(third, 3);
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Undoing Continue Pass: the pass has its old points and frames again, also in a saved project.
+#[test]
+fn undo_of_continue_pass_leaves_none_of_its_frames_in_the_saved_project() {
+    let dir = temp_dir("undo-continue");
+    let mut app = recording_app(&dir);
+    let id = capture_pass(&mut app, plain(), 4);
+    app.rename_pass(id, "Front");
+    let before = state(&app);
+    continue_pass(&mut app, id, 6);
+    let after = state(&app);
+    let (old, new) = (before.0[0].keyframes.len(), after.0[0].keyframes.len());
+    assert!(new > old, "the continued capture added frames ({old} -> {new})");
+    app.undo();
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    let folder = dir.join("Part");
+    app.save_project(folder.clone());
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    let saved = project::load(&folder).unwrap();
+    assert_eq!(saved.passes[0].keyframes.iter().filter(|k| !k.discarded).count(), old, "the undone frames are in the saved project");
+    assert_eq!(saved.passes[0].name, "Front");
+    // (They are stored as discarded frames: Restore brings single ones back even without Redo.)
+    assert_eq!(app.passes[0].layer.len(), before.0[0].shown_points.len());
+    app.undo();
+    app.redo();
+    app.redo();
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    assert!(app.status.contains("Redid Continue Front") && app.status.contains("the frames added to Front are back"), "{}", app.status);
+    assert_same(&state(&app), &after, "after the redo");
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Scan, clean, scan again, continue, discard a frame, undo everything, redo everything: every
+/// pass and frame is back, bit for bit, at every step and also in one jump each way.
+#[test]
+fn undo_and_redo_of_everything_bring_every_pass_and_frame_back() {
+    let dir = temp_dir("round-trip");
+    let mut app = recording_app(&dir);
+    let first = capture_pass(&mut app, ScanConfig::default(), 5);
+    let mut states = vec![(Vec::new(), "[] merged None".to_string()), state(&app)];
+    app.passes[0].layer.visible = true;
+    app.tool = Some(Tool::Downsample);
+    app.run_tool(Tool::Downsample);
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    assert!(app.passes[0].is_cleaned(), "{}", app.status);
+    states.push(state(&app));
+    let second = capture_pass(&mut app, ScanConfig::default(), 5);
+    states.push(state(&app));
+    continue_pass(&mut app, second, 6);
+    states.push(state(&app));
+    let frame = app.passes.iter().find(|p| p.id == second).unwrap().keyframes[1].id;
+    app.set_frame_discarded(second, frame, true);
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    states.push(state(&app));
+    let labels: Vec<String> = app.history.timeline().iter().map(|s| s.label.clone()).collect();
+    assert_eq!(labels.len(), 5, "{labels:?}");
+    assert_eq!((labels[0].as_str(), labels[2].as_str(), labels[3].as_str()), ("Scan Pass 1", "Scan Pass 2", "Continue Pass 2"));
+
+    // Measure 5: what the capture steps hold beyond the live project.
+    let bytes = app.history_memory();
+    let points: usize = states.iter().flat_map(|s| s.0.iter().map(|p| p.shown_points.len())).max().unwrap();
+    println!("history of 5 steps holds {bytes} bytes; the biggest pass has {points} points ({} bytes)", points * std::mem::size_of::<Point3D>());
+
+    for k in (0..5).rev() {
+        app.undo();
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        let mut want = std::mem::take(&mut states[k]);
+        let now = state(&app);
+        // The tracker keeps frames of undone captures, discarded: they are not in the old state.
+        let extra = |s: &(Vec<PassState>, String), w: &(Vec<PassState>, String)| {
+            for (a, b) in s.0.iter().zip(&w.0) {
+                assert!(a.keyframes.len() >= b.keyframes.len());
+                assert!(a.keyframes[b.keyframes.len()..].iter().all(|k| k.discarded), "undo {k}: a frame of an undone capture is still used");
+            }
+        };
+        extra(&now, &want);
+        let mut now = now;
+        for (a, b) in now.0.iter_mut().zip(&mut want.0) {
+            a.keyframes.truncate(b.keyframes.len());
+            a.listed.truncate(b.listed.len());
+        }
+        assert_same(&now, &want, &format!("after undoing {}", labels[k]));
+        states[k] = want;
+    }
+    assert!(app.passes.is_empty());
+    for k in 1..6 {
+        app.redo();
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        let (mut now, mut want) = (state(&app), std::mem::take(&mut states[k]));
+        for (a, b) in now.0.iter_mut().zip(&mut want.0) {
+            assert!(a.keyframes[b.keyframes.len()..].iter().all(|k| k.discarded));
+            a.keyframes.truncate(b.keyframes.len());
+            a.listed.truncate(b.listed.len());
+        }
+        assert_same(&now, &want, &format!("after redoing {}", labels[k - 1]));
+        states[k] = want;
+    }
+    assert_same(&state(&app), &states[5], "after redoing everything");
+    // One jump over all of it, both ways.
+    jump(&mut app, 0);
+    assert!(app.passes.is_empty() && app.status.contains("Pass 1, Pass 2 are out of the project"), "{}", app.status);
+    jump(&mut app, 5);
+    assert_same(&state(&app), &states[5], "after one jump there and back");
+    jump(&mut app, 3);
+    jump(&mut app, 5);
+    assert_same(&state(&app), &states[5], "after a jump over the continued capture");
+    let _ = first;
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A frame discarded while the capture was paused, undone after it went on: the frames,
+/// pictures and points that came later stay.
+#[test]
+fn undoing_a_step_of_a_pause_keeps_what_was_scanned_after_it() {
+    let dir = temp_dir("undo-pause");
+    let mut app = recording_app(&dir);
+    app.scan_config = ScanConfig::default();
+    app.start_scan();
+    pump(&mut app, Duration::from_secs(60), "the capture", &|a| a.capture == Capture::Running);
+    let id = app.active_pass.unwrap();
+    pump(&mut app, Duration::from_secs(60), "frames", &|a| logged(a, id) >= 5);
+    app.toggle_pause();
+    pump(&mut app, Duration::from_secs(60), "the pause", &|a| a.capture == Capture::Paused);
+    let frame = app.passes[0].tracker.lock().unwrap().keyframes()[1].id;
+    app.set_frame_discarded(id, frame, true);
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    let paused = app.passes[0].tracker.lock().unwrap().keyframes().len();
+    app.toggle_pause();
+    pump(&mut app, Duration::from_secs(60), "later frames", &|a| a.passes[0].tracker.lock().unwrap().keyframes().len() >= paused + 3);
+    app.stop_scan();
+    pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
+    settle_capture(&mut app, id);
+    let full = state(&app);
+    app.undo();
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    let now = state(&app);
+    let (a, b) = (&now.0[0], &full.0[0]);
+    assert!(a.keyframes.iter().all(|k| !k.discarded), "{:?}", a.listed);
+    assert_eq!((a.keyframes.len(), a.frames, a.pictures.len(), &a.markers), (b.keyframes.len(), b.frames, b.pictures.len(), &b.markers), "{}", app.status);
+    assert!(a.shown_points == a.model && a.shown_points.len() >= b.shown_points.len(), "the points shown are those of all frames");
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A capture that caught nothing is no step, and what could be redone before it still can. While
+/// the last frames of a capture are worked in, its undo waits.
+#[test]
+fn an_empty_capture_is_no_step_and_undo_waits_for_the_last_frames() {
+    let dir = temp_dir("empty-step");
+    let mut app = recording_app(&dir);
+    app.record_simulator = false;
+    let id = capture_pass(&mut app, plain(), 3);
+    app.rename_pass(id, "Front");
+    app.undo();
+    assert_eq!((app.history.redo_label(), app.history.done_count()), (Some("Rename Pass"), 1));
+    // Continue, stopped before it found its place: no frame was added.
+    app.record_capture(id, true);
+    assert!(!app.history.can_redo() && app.history.undo_label() == Some("Continue Pass 1"));
+    app.settle_capture_step(id);
+    assert_eq!((app.history.redo_label(), app.history.done_count()), (Some("Rename Pass"), 1), "the redo step is back");
+
+    app.scan_workers.begin(id);
+    app.undo();
+    assert!(app.passes.len() == 1 && app.status.contains("still being finished"), "{}", app.status);
+    app.scan_workers.end(id);
+    app.undo();
+    assert!(app.passes.is_empty(), "{}", app.status);
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}

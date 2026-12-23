@@ -33,6 +33,8 @@ pub(crate) mod project_ops;
 mod tab_ops;
 #[path = "app_marker_maps.rs"]
 pub(crate) mod marker_map_ops;
+#[path = "app_history.rs"]
+mod history_ops;
 #[path = "app_view.rs"]
 mod view_ops;
 #[path = "unread.rs"]
@@ -2969,7 +2971,12 @@ impl ScanCraftApp {
                             Err(e) => log::warn!("factory laser model metroExtra.bin could not be parsed: {e}"),
                         }
                     }
-                    let continued = self.continue_pass.take().and_then(|id| self.passes.iter_mut().find(|p| p.id == id));
+                    let continued = self.continue_pass.take().filter(|id| self.passes.iter().any(|p| p.id == *id));
+                    // The capture is a step of the undo history (a marker map capture keeps no pass).
+                    if !self.marker_maps.capturing() {
+                        self.record_capture(continued.or(self.reserved_pass).unwrap_or(self.next_pass_id), continued.is_some());
+                    }
+                    let continued = continued.and_then(|id| self.passes.iter_mut().find(|p| p.id == id));
                     let mut dropped_choice: Option<String> = None;
                     let mut model_basis = None;
                     let mut hid_others: Option<&'static str> = None;
@@ -3036,6 +3043,9 @@ impl ScanCraftApp {
                             let name = if self.marker_maps.capturing() { "Marker map capture".to_string() } else {
                                 crate::imports::unique_name(&format!("Pass {id}"), &self.passes.iter().map(|p| p.name.clone()).collect::<Vec<_>>())
                             };
+                            if !self.marker_maps.capturing() {
+                                self.history.relabel_last(format!("Scan {name}"));
+                            }
                             self.passes.push(ScanPass {
                                 id,
                                 name,
@@ -3617,8 +3627,10 @@ impl ScanCraftApp {
                     edit: p.edit.clone(),
                     rgb_keyframes: p.rgb_keyframes.clone(),
                     markers: p.markers.clone(),
+                    unfinished: self.unfinished(p.id),
                 })
                 .collect(),
+            capture: None,
             solid_keep: self.solid_keep.clone(),
             label: label.to_string(),
             at: std::time::SystemTime::now(),
@@ -3651,7 +3663,7 @@ impl ScanCraftApp {
 
     /// Puts a snapshot's project back. Its layers come back as they were (same points, same GPU
     /// copy); only what is shown or hidden stays as it is now.
-    fn restore(&mut self, s: Snapshot) {
+    fn restore(&mut self, s: Snapshot, message: &str) {
         // Any move through the history (Undo of a toast, Ctrl+Z, the timeline) outdates a toast:
         // its message and its choice (Choose Object, metres → mm) describe the state left.
         self.dismiss_toast();
@@ -3686,21 +3698,14 @@ impl ScanCraftApp {
         let visible: HashMap<u32, bool> = self.passes.iter().map(|p| (p.id, p.layer.visible)).collect();
         // Trackers whose discard flags differ from the restored ones are brought back in line.
         let mut resync = Vec::new();
+        let history = &self.history;
         self.passes = s
             .passes
             .into_iter()
-            .map(|p| {
+            .map(|mut p| {
+                resync.extend(history.resync(&mut p));
                 let mut layer = p.layer;
                 layer.visible = visible.get(&p.id).copied().unwrap_or(true);
-                let flags: Vec<(u64, bool)> = p.keyframes.iter().map(|k| (k.id, k.discarded)).collect();
-                let differs = p
-                    .tracker
-                    .try_lock()
-                    .map(|t| t.keyframes().iter().any(|k| flags.iter().any(|(id, d)| *id == k.id && *d != k.discarded)))
-                    .unwrap_or(true);
-                if differs {
-                    resync.push((p.id, p.tracker.clone(), flags));
-                }
                 ScanPass { id: p.id, name: p.name, layer, frames: p.frames, tracker: p.tracker, keyframes: p.keyframes, meta: p.meta, tinted: None, mask: p.mask, surface: p.surface, edit: p.edit, rgb_keyframes: p.rgb_keyframes, markers: p.markers }
             })
             .collect();
@@ -3728,7 +3733,7 @@ impl ScanCraftApp {
         self.show_something();
         // Several passes may need their frames restored: one job, one pass after the other.
         if !resync.is_empty() {
-            self.spawn_frames_job(resync);
+            self.spawn_frames_job(resync, message);
         }
     }
 
@@ -3795,24 +3800,16 @@ impl ScanCraftApp {
     /// Re-applies discard flags to the trackers of restored passes and takes their rebuilt
     /// models (one job for all of them, so a jump over several steps never collides with a job
     /// still running).
-    fn spawn_frames_job(&mut self, passes: Vec<(u32, SharedTracker, Vec<(u64, bool)>)>) {
+    fn spawn_frames_job(&mut self, passes: Vec<history_ops::Resync>, message: &str) {
         if self.busy.is_some() {
             return;
         }
         self.busy = Some("Restoring frames".to_string());
         let tx = self.job_tx.clone();
+        let message = message.to_string();
         self.rt.spawn_blocking(move || {
             // All rebuilt first, then reported: the first result ends the busy state.
-            let results: Vec<JobResult> = passes
-                .into_iter()
-                .map(|(pass, tracker, flags)| match tracker.lock() {
-                    Ok(mut t) => {
-                        t.set_discarded_many(&flags);
-                        JobResult::Rebuilt { pass, points: t.fused_points(), keyframes: KeyframeInfo::list(&t), message: "Restored the frames".into() }
-                    }
-                    Err(_) => JobResult::Failed("The pass's tracker is unavailable".into()),
-                })
-                .collect();
+            let results: Vec<JobResult> = passes.into_iter().map(|p| p.run(message.clone())).collect();
             for result in results {
                 let _ = tx.blocking_send(result);
             }
@@ -3990,11 +3987,15 @@ impl ScanCraftApp {
         if steps == 0 || !self.can_edit() {
             return;
         }
+        if self.jump_waits(steps) {
+            self.say(Tone::Warning, "The last capture is still being finished: try again in a moment");
+            return;
+        }
+        let captures = self.captures_note(steps);
         let steps_list = self.history.timeline();
         let done = self.history.done_count();
         let current = self.snapshot("");
         let Some(target) = self.history.jump(current, steps) else { return };
-        self.restore(target);
         let message = if steps < 0 {
             let undone: Vec<&str> = steps_list[(done as isize + steps) as usize..done].iter().rev().map(|s| s.label.as_str()).collect();
             if undone.len() == 1 { format!("Undid {}", undone[0]) } else { format!("Undid {} steps (back to before {})", undone.len(), undone.last().copied().unwrap_or_default()) }
@@ -4002,6 +4003,8 @@ impl ScanCraftApp {
             let redone: Vec<&str> = steps_list[done..done + steps as usize].iter().map(|s| s.label.as_str()).collect();
             if redone.len() == 1 { format!("Redid {}", redone[0]) } else { format!("Redid {} steps (up to {})", redone.len(), redone.last().copied().unwrap_or_default()) }
         };
+        let message = captures.map_or(message.clone(), |c| format!("{message} · {c}"));
+        self.restore(target, &message);
         self.say(Tone::Normal, message);
     }
 
@@ -5704,7 +5707,8 @@ impl ScanCraftApp {
                     self.selection = Some(Node::Mesh);
                     self.say(Tone::Success, message);
                 }
-                JobResult::Rebuilt { pass, points, keyframes, message } => {
+                JobResult::Resynced { pass, points: None, keyframes, message } => self.on_resynced(pass, keyframes, message),
+                JobResult::Rebuilt { pass, points, keyframes, message } | JobResult::Resynced { pass, points: Some(points), keyframes, message } => {
                     let g = self.generation();
                     if let Some(p) = self.passes.iter_mut().find(|p| p.id == pass) {
                         // Object isolation and the tinted copy were made from the old surface; a Plane Cut
@@ -6151,6 +6155,7 @@ impl ScanCraftApp {
                 self.pending_final.remove(&id);
             } else if self.scan_workers.running(id) == 0 && self.refresh_finished_pass(id) {
                 self.pending_final.remove(&id);
+                self.settle_capture_step(id);
             }
         }
     }
@@ -6272,6 +6277,9 @@ impl ScanCraftApp {
             self.pending_final.insert(id, hidden);
         } else {
             self.auto_start = None;
+        }
+        if let Some(id) = finished.filter(|id| !self.pending_final.contains_key(id)) {
+            self.settle_capture_step(id);
         }
         // A capture changes the project (also one that caught no point).
         self.next_generation += 1;
@@ -18902,7 +18910,8 @@ mod tests {
         assert_ne!(second, first);
         assert!(!shown(&app, first) && shown(&app, second), "only the new pass is shown while scanning");
         assert!(app.status.contains("earlier passes hidden while scanning"), "{}", app.status);
-        assert_eq!(app.history.timeline().len(), steps, "hiding is no history step");
+        assert_eq!(app.history.timeline().len(), steps + 1, "the scan is one history step, hiding is none");
+        assert_eq!(app.history.undo_label(), Some("Scan Pass 2"));
         stop_after(&mut app, second, 6);
         assert!(!shown(&app, first) && shown(&app, second), "after the stop the passes stay as they are");
 

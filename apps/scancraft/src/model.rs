@@ -835,6 +835,9 @@ pub enum JobResult {
     Failed(String),
     /// A pass's model rebuilt from its kept keyframes (in the pass's own frame).
     Rebuilt { pass: u32, points: Vec<Point3D>, keyframes: Vec<KeyframeInfo>, message: String },
+    /// A restored pass whose tracker has the restored frames again; `points`: its surface, when
+    /// the restored one was not complete.
+    Resynced { pass: u32, points: Option<Vec<Point3D>>, keyframes: Vec<KeyframeInfo>, message: String },
     /// A candidate alignment for a pass, to preview before accepting.
     /// `placements` are the placements to step through, the shown one first (empty for point pairs).
     Aligned { pass: u32, method: AlignMethod, alignment: scancraft_align::Alignment, check: Option<AlignCheck>, placements: Vec<AlignOption>, message: String },
@@ -927,9 +930,21 @@ pub struct Snapshot {
     pub at: std::time::SystemTime,
     /// The view this state was left with: the timeline jumps back to it.
     pub camera: Option<scancraft_render::Camera>,
+    /// The action is a capture (`app_history.rs`).
+    pub capture: Option<CaptureStep>,
     /// Tests only: which state this is.
     #[cfg(test)]
     pub summary_for_test: String,
+}
+
+/// A capture in the undo history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureStep {
+    pub pass: u32,
+    /// The pass's frames from this id on came with the capture.
+    pub from_frame: u64,
+    /// Continue Pass; otherwise the capture made the pass.
+    pub continued: bool,
 }
 
 impl Default for Snapshot {
@@ -942,6 +957,7 @@ impl Default for Snapshot {
             label: String::new(),
             at: std::time::SystemTime::UNIX_EPOCH,
             camera: None,
+            capture: None,
             #[cfg(test)]
             summary_for_test: String::new(),
         }
@@ -993,6 +1009,9 @@ pub struct PassSnapshot {
     pub edit: Option<Arc<PointCloud>>,
     pub rgb_keyframes: Vec<scancraft_color::RgbKeyframe>,
     pub markers: Vec<PassMarker>,
+    /// Recorded while the pass was being captured: the tracker may have more frames than `layer`
+    /// shows.
+    pub unfinished: bool,
 }
 
 /// Undo history: the states before each action (oldest first) and, after an undo, the states
@@ -1000,8 +1019,10 @@ pub struct PassSnapshot {
 /// share unchanged geometry, so only what each action replaced counts (see [`Snapshot`]).
 #[derive(Default)]
 pub struct History {
-    undo: Vec<Snapshot>,
-    redo: Vec<Snapshot>,
+    pub(crate) undo: Vec<Snapshot>,
+    pub(crate) redo: Vec<Snapshot>,
+    /// The steps that could be redone when the running capture started (`push_capture`).
+    pub(crate) set_aside: Vec<Snapshot>,
 }
 
 /// Most steps kept, however small.
@@ -1023,6 +1044,7 @@ impl History {
     /// against the live project afterwards ([`trim`](Self::trim)).
     pub fn push(&mut self, snapshot: Snapshot) {
         self.redo.clear();
+        self.set_aside.clear();
         self.undo.push(snapshot);
         while self.undo.len() > MAX_HISTORY {
             self.undo.remove(0);
@@ -1047,6 +1069,7 @@ impl History {
         self.undo
             .iter()
             .chain(&self.redo)
+            .chain(&self.set_aside)
             .flat_map(|s| s.blocks())
             .filter(|(addr, _)| !live.contains(addr) && seen.insert(*addr))
             .map(|(_, bytes)| bytes)
@@ -1067,12 +1090,14 @@ impl History {
                 // The action between `previous` and `current` is the one being undone.
                 current.label = previous.label.clone();
                 current.at = previous.at;
+                current.capture = previous.capture;
                 self.redo.push(current);
                 current = previous;
             } else {
                 let next = self.redo.pop()?;
                 current.label = next.label.clone();
                 current.at = next.at;
+                current.capture = next.capture;
                 self.undo.push(current);
                 current = next;
             }
@@ -1086,6 +1111,11 @@ impl History {
 
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
+    }
+
+    /// The name of pass `id` in the first state ahead that has it.
+    pub fn redo_pass_name(&self, id: u32) -> Option<String> {
+        self.redo.iter().rev().find_map(|s| s.passes.iter().find(|p| p.id == id)).map(|p| p.name.clone())
     }
 
     pub fn undo_label(&self) -> Option<&str> {
@@ -1244,6 +1274,7 @@ mod tests {
             edit: None,
             rgb_keyframes: Vec::new(),
             markers: Vec::new(),
+            unfinished: false,
         };
         let mut h = History::default();
         for i in 0..5 {
