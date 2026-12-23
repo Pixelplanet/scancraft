@@ -6,7 +6,9 @@
 //!   shell part), the offset between the faces (the wall thickness), how even it is, and how much
 //!   of the moving pass pokes through the other surface;
 //! - visibility: whether it contradicts what either pass's scanner actually saw (surface placed
-//!   in front of a measured surface, where the scanner would have seen it);
+//!   in front of a measured surface, where the scanner would have seen it); for passes without
+//!   views (imported scans) [`crate::align_robust`] estimates it from what either pass shows of the
+//!   side its scanner worked from ([`estimated_conflict`]);
 //! - support: whether it puts one pass below the table the other one stood on;
 //! - slide: whether the matched surfaces pin the pose down in every direction or let it slide
 //!   (a plane, a sphere, a smooth shell).
@@ -36,7 +38,9 @@ pub struct Quality {
     pub rmse_mm: f32,
     /// Of the moved surface points that the other pass's views (and vice versa) can judge, the
     /// fraction lying clearly in front of what was measured. A right alignment has only a few
-    /// percent (silhouettes); a wrong one hides measured surface behind invented surface.
+    /// percent (silhouettes); a wrong one hides measured surface behind invented surface. 0 without
+    /// views, except in the results of [`crate::align_robust`], which estimates it then
+    /// ([`estimated_conflict`]).
     pub visibility_conflict: f32,
     /// Overlapping sample points.
     pub inliers: usize,
@@ -130,6 +134,9 @@ impl Verdict {
     }
 }
 
+/// Highest [`Quality::visibility_conflict`] of a [`Verdict::Good`] placement.
+const CLEAN_CONFLICT: f32 = 0.06;
+
 impl Quality {
     pub const NONE: Quality = Quality { overlap: 0.0, rmse_mm: f32::INFINITY, visibility_conflict: 1.0, inliers: 0, shell: None, below_support: 0.0, slide_mm: 0.0, weak: false, faces: None };
 
@@ -197,7 +204,7 @@ impl Quality {
         }
         let tight = self.rmse_mm <= 0.8 || self.inliers < 100;
         let clean = self.shell.is_none_or(|s| s.piercing <= 0.01);
-        if contact >= 0.12 && self.visibility_conflict <= 0.06 && tight && clean && !self.sliding() && !self.weak && self.faces.is_none() {
+        if contact >= 0.12 && self.visibility_conflict <= CLEAN_CONFLICT && tight && clean && !self.sliding() && !self.weak && self.faces.is_none() {
             Verdict::Good
         } else {
             Verdict::Fair
@@ -751,6 +758,96 @@ pub fn visibility(points: &[Vec3], views: &[View], tolerance_mm: f32) -> (usize,
         .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
 }
 
+/// Cell of the height map of [`stands_over`], mm, or the depth tolerance's half if that is more.
+const COLUMN_MM: f32 = 1.5;
+
+/// How much of `points` (moved by `t`) stands over what `other` shows from `side`, the direction it
+/// was mostly scanned from: (judged, over). A surface that faces the scanner and lies over the
+/// highest one it measured there would have been measured instead. Such a pose lays one scan's part
+/// over the other's bare turntable, or a part that was turned over on its wrong face. Only points
+/// well inside what `other` covers are judged; steps and edges do not count.
+fn stands_over(points: &[Oriented], other: &[Oriented], t: &Transform, side: Vec3, tolerance_mm: f32) -> (usize, usize) {
+    let e1 = side.any_orthonormal_vector();
+    let e2 = side.cross(e1);
+    let cell = COLUMN_MM.max(0.5 * tolerance_mm);
+    let flat = |p: Vec3| (p.dot(e1) / cell, p.dot(e2) / cell);
+    let (mut lo, mut hi) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN));
+    for &(p, _) in other {
+        let (u, v) = flat(p);
+        lo = (lo.0.min(u), lo.1.min(v));
+        hi = (hi.0.max(u), hi.1.max(v));
+    }
+    // One cell of border, so that the neighbours of every covered cell are on the map.
+    let (w, h) = ((hi.0 - lo.0).max(0.0) as usize + 3, (hi.1 - lo.1).max(0.0) as usize + 3);
+    if other.is_empty() || w * h > 4_000_000 {
+        return (0, 0);
+    }
+    let column = |p: Vec3| {
+        let (u, v) = flat(p);
+        let (i, j) = ((u - lo.0).floor() + 1.0, (v - lo.1).floor() + 1.0);
+        (i >= 1.0 && j >= 1.0 && i < (w - 1) as f32 && j < (h - 1) as f32).then_some((i as usize, j as usize))
+    };
+    let mut top = vec![f32::NEG_INFINITY; w * h];
+    for &(p, _) in other {
+        if let Some((i, j)) = column(p) {
+            let cell = &mut top[j * w + i];
+            *cell = cell.max(p.dot(side));
+        }
+    }
+    let m = t.to_mat4();
+    points
+        .par_iter()
+        .filter(|(_, n)| (t.rotation * *n).dot(side) > 0.5)
+        .filter_map(|&(p, _)| {
+            let q = m.transform_point3(p);
+            let (i, j) = column(q)?;
+            let around = (j - 1..=j + 1).flat_map(|j| (i - 1..=i + 1).map(move |i| (i, j))).map(|(i, j)| top[j * w + i]);
+            let (covered, highest) = around.fold((0, f32::NEG_INFINITY), |(n, high), h| (n + (h > f32::NEG_INFINITY) as usize, high.max(h)));
+            (covered >= 7).then_some(q.dot(side) > highest + tolerance_mm)
+        })
+        .fold(|| (0, 0), |(n, over), o| (n + 1, over + o as usize))
+        .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+}
+
+/// Fewest points either pass needs for [`estimated_conflict`] to say anything.
+const MIN_JUDGED: usize = 200;
+
+/// Both passes stand over each other when each puts at least this share over the other one
+/// ([`estimated_conflict`]).
+const MIN_BOTH_OVER: f32 = 0.02;
+/// [`estimated_conflict`] of a placement where only one pass stands over the other is at most this:
+/// not [`Verdict::Good`], but no worse than [`Verdict::Fair`].
+const MAX_ONE_SIDED: f32 = 0.1;
+
+/// [`estimated_conflict`] is at most this: enough for [`Verdict::Poor`], but the score does not drop to
+/// nothing, because the app shows the other placements' scores relative to it.
+const MAX_ESTIMATED: f32 = 0.16;
+
+/// The visibility conflict of `transform` for passes without views, from the surfaces alone: the
+/// larger of the shares either pass puts over what the other one shows of the side it was scanned
+/// from ([`stands_over`]). `sides` are the directions the source and the target were mostly scanned
+/// from; it is 0 unless those are about the same. A part that was turned over between the scans has
+/// the table of one in front of what the other one saw, and rightly so.
+///
+/// Where both passes stand over the other one the placement can be Poor. That is what a part that
+/// moved against the turntable it was scanned with does: each scan has the part where the other has
+/// the bare turntable. One pass alone standing over the other is a doubt, no more: a shelf whose top
+/// only one of them saw also stands over the surface below it. The larger share, not the mean:
+/// a part over a bare turntable is a small share of the scan with the turntable in it. Up to what a
+/// Good placement may have it is 0: this measure is coarse, right placements of real scans reach 0.05.
+pub(crate) fn estimated_conflict(src: &[Oriented], tgt: &[Oriented], transform: &Transform, sides: (Option<Vec3>, Option<Vec3>), tolerance_mm: f32) -> f32 {
+    let (Some(from), Some(to)) = sides else { return 0.0 };
+    if (transform.rotation * from).dot(to) < 0.5 {
+        return 0.0;
+    }
+    let share = |(judged, over): (usize, usize)| if judged < MIN_JUDGED { 0.0 } else { over as f32 / judged as f32 };
+    let back = transform.inverse();
+    let (forward, back) = rayon::join(|| share(stands_over(src, tgt, transform, to, tolerance_mm)), || share(stands_over(tgt, src, &back, from, tolerance_mm)));
+    log::debug!("estimated conflict: {forward:.3} of the source, {back:.3} of the target");
+    let conflict = forward.max(back);
+    if conflict <= CLEAN_CONFLICT { 0.0 } else { conflict.min(if forward.min(back) < MIN_BOTH_OVER { MAX_ONE_SIDED } else { MAX_ESTIMATED }) }
+}
+
 /// Each placed pass (pose `Some`) against the union of the other placed ones, in the project
 /// frame, measured on a `sample_mm` grid. The union carries a table plane only when it is a
 /// single pass. Results are keyed by the caller's id; fewer than two placed passes give none.
@@ -844,6 +941,38 @@ mod tests {
         let index = Index::new(target.iter().map(|p| p.0).collect());
         let grazing = fine_match_grazing(&lifted, &target, &index, &Transform::default(), 1.5, view);
         assert!(grazing.conflict > 0.08, "faces keep the strict tolerance: {grazing:?}");
+    }
+
+    /// A 60 x 60 mm turntable top with a block 12 mm high on it over `x`, seen from above.
+    fn block_on_a_table(x: std::ops::Range<i32>) -> PassCloud {
+        let high = |i: i32, j: i32| x.contains(&i) && (20..40).contains(&j);
+        let points = (0..60).flat_map(|i| (0..60).map(move |j| (i, j))).map(|(i, j)| (Vec3::new(i as f32, j as f32, if high(i, j) { 12.0 } else { 0.0 }), Vec3::Z)).collect();
+        PassCloud { points, views: Vec::new(), support: None }
+    }
+
+    #[test]
+    fn a_part_over_the_other_scans_bare_table_conflicts_without_views() {
+        let conflict = |a: &PassCloud, b: &PassCloud| estimated_conflict(&a.points, &b.points, &Transform::default(), (Some(Vec3::Z), Some(Vec3::Z)), 3.0);
+        let block = block_on_a_table(5..25);
+        assert!(conflict(&block, &block) < 0.01);
+        // The table agrees and the block moved: each scan's block stands over the other's table.
+        let moved = block_on_a_table(32..52);
+        assert!(evaluate(&block, &moved, &Transform::default(), QualityConfig::for_sample(1.0)).overlap > 0.7);
+        assert!(conflict(&block, &moved) > 0.1, "{}", conflict(&block, &moved));
+        // Scans from different sides cannot judge each other.
+        assert_eq!(estimated_conflict(&block.points, &moved.points, &Transform::default(), (Some(Vec3::Z), Some(Vec3::X)), 3.0), 0.0);
+        // What the other scan does not cover says nothing.
+        let mut half = block.clone();
+        half.points.retain(|(p, _)| p.x > 28.0);
+        assert!(conflict(&half, &block) < 0.01 && conflict(&block, &half) < 0.01);
+        // The block in one scan only: the other may have missed it, so this is never more than a doubt.
+        let (tall, bare) = (block_on_a_table(5..55), block_on_a_table(0..0));
+        assert_eq!((conflict(&tall, &bare), conflict(&bare, &tall)), (MAX_ONE_SIDED, MAX_ONE_SIDED));
+        // Such a placement is not Good. In both scans it can be Poor, but not worthless.
+        let doubted = |visibility_conflict: f32| Quality { overlap: 0.7, rmse_mm: 0.1, visibility_conflict, inliers: 5000, slide_mm: 2.0, ..Quality::NONE };
+        assert_eq!((doubted(0.0).verdict(), doubted(conflict(&block, &moved)).verdict()), (Verdict::Good, Verdict::Fair));
+        assert_eq!(doubted(MAX_ONE_SIDED).verdict(), Verdict::Fair);
+        assert!(doubted(MAX_ESTIMATED).verdict() == Verdict::Poor && doubted(MAX_ESTIMATED).score() > 0.02);
     }
 
     const WALL: f32 = 3.0;
