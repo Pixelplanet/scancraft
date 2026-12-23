@@ -25,7 +25,7 @@ use scancraft_synth::run::{run_scene_dir, RunOptions, SceneResult};
 use scancraft_synth::sdf::v3;
 use scancraft_synth::write::Truth;
 
-const RECONSTRUCT_STEPS: [&str; 6] = ["merge: outliers", "prepare: off surface", "prepare: ghost layers", "field: dense layers", "field: outliers", "field: stacked layers"];
+const RECONSTRUCT_STEPS: [&str; 8] = ["merge: outliers", "prepare: off surface", "prepare: ghost layers", "field: strays", "field: dense layers", "field: support radius", "field: outliers", "field: stacked layers"];
 const SOLID_STEPS: [&str; 9] = ["solid: isolated", "solid: off surface", "solid: behind strays", "solid: scan offsets", "solid: rough layers", "solid: ghost layers", "solid: scatter limit", "solid: projection", "solid: hole detection"];
 
 type Cloud = Vec<(Vec3, Vec3)>;

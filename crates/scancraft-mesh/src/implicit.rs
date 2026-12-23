@@ -38,7 +38,7 @@
 //! Normal convention as in [`crate::marching_cubes`]: normals face away from the interior.
 
 use crate::marching_cubes::{filter_components, CORNERS, EDGES};
-use crate::solid::prep::{layer_gap, sheet_noise_range};
+use crate::solid::prep::{behind_strays, layer_gap, sheet_noise_range};
 use crate::solid::trace;
 use crate::tables::{EDGE_TABLE, TRI_TABLE};
 use glam::{IVec3, Vec3};
@@ -1525,6 +1525,9 @@ fn refine_curved_edges(vertices: &mut Vec<Point3D>, tris: &[[u32; 3]], field: &F
 /// Full-field cloud (0.25 mm noise) 2.3 mm instead of 1.9; no change below 0.1 mm of noise.
 const SUPPORT_NOISE: f32 = 14.0;
 
+/// How far behind the surface (mm, from and to) [`behind_strays`] looks for strays, as in Make Solid.
+const STRAY_MM: (f32, f32) = (0.4, 1.6);
+
 /// The oriented points the field is built over (layer filter, normal refit and smoothing, outlier
 /// passes), with the point spacing and the support radius; `None` with too few usable points.
 fn field_points(cloud: &PointCloud, config: &SurfaceConfig, stats: &mut SurfaceStats) -> Option<(PointGrid, f32, f32)> {
@@ -1559,16 +1562,27 @@ fn field_points(cloud: &PointCloud, config: &SurfaceConfig, stats: &mut SurfaceS
         let (pos, normals): (Vec<Vec3>, Vec<Vec3>) = pts.iter().map(|p| (p.0, p.1)).unzip();
         sheet_noise_range(&pos, &normals)
     };
-    let h = reach.max(SUPPORT_NOISE * smooth_noise);
+    let h = if trace::skipped("field: support radius") { reach } else { reach.max(SUPPORT_NOISE * smooth_noise) };
     stats.layer_noise_mm = layer_noise;
     stats.support_radius_mm = h;
     let mut grid = PointGrid::new(pts, h);
+    let given = grid.p.len();
     if config.outlier_sigma > 0.0 {
         trace::step("field: input", || grid.p.iter().copied().zip(grid.n.iter().copied()));
+        // In a rough cloud the layer filter's distances grow past the strays closest behind the
+        // surface: the stray test, which knows the noise, takes those.
+        if layer_gap(STRAY_MM.0, layer_noise) > STRAY_MM.0 && !trace::skipped("field: strays") {
+            let points: Vec<(Vec3, Vec3)> = grid.p.iter().copied().zip(grid.n.iter().copied()).collect();
+            let stray = behind_strays(&points, 2.0, STRAY_MM.0, STRAY_MM.1);
+            if stray.contains(&true) {
+                grid = grid.subset(|i| !stray[i], h);
+            }
+            trace::step("field: strays", || grid.p.iter().copied().zip(grid.n.iter().copied()));
+        }
         let keep = if trace::skipped("field: dense layers") { vec![true; grid.p.len()] } else { dense_layers(&grid, 1.5 * spacing, 1.25 * reach, spacing, layer_noise) };
         let kept: Vec<(Vec3, Vec3, f32)> = (0..grid.p.len()).filter(|&i| keep[i]).map(|i| (grid.p[i], grid.n[i], grid.w[i])).collect();
-        stats.removed_outliers = grid.p.len() - kept.len();
-        if stats.removed_outliers > 0 {
+        stats.removed_outliers = given - kept.len();
+        if kept.len() < grid.p.len() {
             grid = PointGrid::new(kept, h);
         }
         trace::step("field: dense layers", || grid.p.iter().copied().zip(grid.n.iter().copied()));

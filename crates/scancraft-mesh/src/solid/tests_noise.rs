@@ -89,6 +89,45 @@ fn sheet_noise_is_the_noise_not_the_curvature_a_rough_spot_or_the_other_side() {
     assert_eq!(noise_of(&sheet(|_, _| 0.0, 60.0, 1.5, 0.25, 1.0, &mut rng)), 0.0);
 }
 
+/// Round studs `h` high every `pitch` mm, their flanks 0.12 `pitch` wide.
+pub(crate) fn studs(h: f32, pitch: f32) -> impl Fn(f32, f32) -> f32 {
+    move |x, y| {
+        let off = |v: f32| (v / pitch - (v / pitch).round()) * pitch;
+        h * (1.0 - (off(x).hypot(off(y)) - 0.25 * pitch) / (0.12 * pitch)).clamp(0.0, 1.0)
+    }
+}
+
+/// [`sheet`] with normals that follow `f`.
+pub(crate) fn relief(f: impl Fn(f32, f32) -> f32, w: f32, pitch: f32, sigma: f32, rng: &mut Gauss) -> Vec<(Vec3, Vec3)> {
+    let mut out = sheet(&f, w, pitch, sigma, 1.0, rng);
+    for (p, n) in &mut out {
+        let slope = Vec3::new(f(p.x - 0.05, p.y) - f(p.x + 0.05, p.y), f(p.x, p.y - 0.05) - f(p.x, p.y + 0.05), 0.0) / 0.1;
+        *n = (*n + slope).normalize();
+    }
+    out
+}
+
+/// Relief all over a part and a second pass beside the first one scatter about a plane too: neither
+/// is noise.
+#[test]
+fn relief_all_over_and_a_doubled_sheet_are_not_noise() {
+    for sigma in [0.025, 0.09] {
+        for (h, pitch) in [(1.0, 3.0), (0.8, 3.0), (0.8, 2.5), (1.2, 4.0)] {
+            let s = noise_of(&relief(studs(h, pitch), 36.0, 0.3, sigma, &mut Gauss(7)));
+            eprintln!("studs {h} mm every {pitch} mm, {sigma} mm noise: {s}");
+            assert!(s > 0.7 * sigma && s < 1.3 * sigma + 0.01, "studs {h} mm every {pitch} mm read {s} mm at {sigma} mm noise");
+        }
+    }
+    for (gap, pitch) in [(0.4, 0.3), (0.5, 0.3), (0.7, 0.3), (0.5, 0.5), (0.7, 0.5)] {
+        let mut rng = Gauss(9);
+        let mut two = sheet(|_, _| 0.0, 30.0, pitch, 0.025, 1.0, &mut rng);
+        two.extend(sheet(|_, _| -gap, 30.0, pitch, 0.025, 1.0, &mut rng));
+        let s = noise_of(&two);
+        eprintln!("two passes {gap} mm apart, a point every {pitch} mm: {s}");
+        assert!(s < 0.06, "two clean passes {gap} mm apart read {s} mm of noise");
+    }
+}
+
 #[test]
 fn a_clean_cloud_keeps_the_fixed_lengths_exactly() {
     let mut rng = Gauss(3);
@@ -141,6 +180,57 @@ fn stray_lines_still_go() {
             assert!(old.len() == new.len() && old.iter().zip(&new).all(|(a, b)| a.p == b.p), "a clean scan is treated differently");
         }
     }
+}
+
+/// Lines of strays 2 mm wide every 9 mm, `depth` behind a 40 x 40 mm face at z = 0.
+pub(crate) fn stray_lines(depth: f32, sigma: f32, rng: &mut Gauss) -> Vec<(Vec3, Vec3)> {
+    let inside = |v: f32| v > 3.0 && v < 37.0;
+    sheet(|_, _| -depth, 40.0, 0.5, sigma, 1.0, rng).into_iter().filter(|(p, _)| p.x.rem_euclid(9.0) < 2.0 && inside(p.x) && inside(p.y)).collect()
+}
+
+/// Strays 0.8 and 1.2 mm behind a surface as rough as a Full-field scan go as they did with the
+/// fixed distance, which took hundreds of the surface's own points with them.
+#[test]
+fn strays_behind_a_rough_surface_go_and_the_surface_stays() {
+    for (sigma, depth) in [(0.1, 0.5), (0.1, 0.8), (0.23, 0.8), (0.23, 1.2)] {
+        let mut rng = Gauss(23);
+        let mut points = sheet(|_, _| 0.0, 40.0, 0.5, sigma, 1.0, &mut rng);
+        let surface = points.len();
+        points.extend(stray_lines(depth, 0.5 * sigma, &mut rng));
+        let count = |flags: Vec<bool>| (flags[surface..].iter().filter(|f| **f).count(), flags[..surface].iter().filter(|f| **f).count());
+        let old = count(prep::behind_strays_facing(&points, 2.0, 0.4, 1.6, Some(prep::STRAY_FACING_DEG)));
+        let new = count(prep::behind_strays(&points, 2.0, 0.4, 1.6));
+        eprintln!("noise {sigma}, {depth} mm behind: {} strays, (strays, surface points) flagged by the fixed distance {old:?}, now {new:?}", points.len() - surface);
+        assert!(new.0 * 10 >= old.0 * 9 && old.0 > 500, "{sigma} / {depth}: {} strays found, {} before", new.0, old.0);
+        assert!(new.1 * 200 < surface && (sigma < 0.2 || new.1 * 8 < old.1), "{sigma} / {depth}: {} of {surface} surface points flagged", new.1);
+    }
+}
+
+/// Neither face of a rough 2 mm plate in one cloud is a stray layer behind the other.
+#[test]
+fn the_faces_of_a_rough_thin_plate_are_no_strays_behind_each_other() {
+    let mut rng = Gauss(37);
+    let mut plate = sheet(|_, _| 0.0, 40.0, 0.5, 0.26, 1.0, &mut rng);
+    plate.extend(sheet(|_, _| -2.0, 40.0, 0.5, 0.26, -1.0, &mut rng));
+    let flagged = prep::behind_strays(&plate, 2.0, 0.4, 1.6).into_iter().filter(|f| *f).count();
+    eprintln!("{flagged} of {} points of the plate flagged", plate.len());
+    assert!(flagged * 200 < plate.len(), "{flagged} of {} points of a 2 mm plate flagged", plate.len());
+}
+
+/// Such strays do not pull a solid's surface inwards.
+#[test]
+fn strays_behind_a_rough_face_leave_no_dents_in_the_solid() {
+    let mut rng = Gauss(23);
+    let mut points = sheet(|_, _| 0.0, 40.0, 0.5, 0.23, 1.0, &mut rng);
+    points.extend(stray_lines(0.8, 0.115, &mut rng));
+    let bottom = sheet(|_, _| -3.0, 40.0, 0.5, 0.23, -1.0, &mut rng);
+    let input: Vec<SolidPoint> = solid_points(&points, 1).chain(solid_points(&bottom, 1)).collect();
+    let out = build_solid(&input, &[], &SolidConfig { cell_mm: 0.4, detect: None, ..Default::default() });
+    // The top above the lines.
+    let top: Vec<f32> = out.mesh.vertices.iter().map(|v| Vec3::from(v.position)).filter(|p| p.x > 4.0 && p.x < 36.0 && p.y > 4.0 && p.y < 36.0 && p.z > -1.4 && (0.3..1.7).contains(&p.x.rem_euclid(9.0))).map(|p| p.z).collect();
+    let low = top.iter().filter(|z| **z < -0.3).count() as f32 / top.len() as f32;
+    eprintln!("{:.1} % of the top more than 0.3 mm too low, {} strays dropped", 100.0 * low, out.report.dropped_laser_strays);
+    assert!(low < 0.02, "{:.1} % of the top lies more than 0.3 mm too low", 100.0 * low);
 }
 
 /// Points of the scan with a wrong normal (as at the rim of a view, seen at a grazing angle) are

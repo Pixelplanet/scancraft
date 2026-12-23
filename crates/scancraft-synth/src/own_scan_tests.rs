@@ -2,15 +2,16 @@
 //! scanned with ScanCraft's own noise ([`crate::scene::CaptureSpec`]) run end to end.
 
 use glam::{DVec3, Vec3};
-use scancraft_core::{Mesh, Triangle};
+use scancraft_core::{Mesh, PointCloud, Triangle};
 use serde_json::json;
 
+use crate::app_pipeline;
 use crate::eval::{outer, outer_samples, truth_samples, Coverage, Outer};
 use crate::eval_tests::{above, hit_down, print, run_outputs, scene};
 use crate::run::{Outputs, RunOptions, SceneResult};
 use crate::scene::{CaptureSpec, Feature, PassSpec, Region, Scene, Sticker};
 use crate::score::MeshIndex;
-use crate::sdf::Shape;
+use crate::sdf::{HeightFn, Profile2, Shape};
 use crate::truth::reference_mesh;
 use crate::write::Truth;
 
@@ -341,4 +342,30 @@ fn a_laser_pass_and_a_full_field_pass_make_one_surface() {
         // An even mix of the two would lie 0.075 mm deep.
         assert!(both.abs() < 0.05, "{name}: {both} mm off where the laser saw the face");
     }
+}
+
+/// A knurl all over a part, captured at High Detail (its normals are smeared over 1.5 mm): its own
+/// shape is no noise, so Reconstruct keeps to the radius the point spacing asks for.
+#[test]
+fn a_knurl_all_over_a_part_is_not_smoothed_away() {
+    let half = 16.0;
+    let part = Shape::HeightField {
+        footprint: Profile2::RoundRect { center: [0.0, 0.0], half: [half, half], radius: 0.0 },
+        bottom: -5.0,
+        base: 0.0,
+        height: HeightFn::Knurl { center: [0.0, 0.0], pitch: 3.0, depth: 1.0, angle_deg: 0.0 },
+    };
+    let s = scene("knurled", part, [[-half, -half, -5.0], [half, half, 1.0]], Vec::new(), vec![from_above(CaptureSpec::laser_high_detail())], Vec::new());
+    let passes = app_pipeline::scan_in_memory(&s);
+    let whole: Vec<_> = passes.iter().map(|p| app_pipeline::Isolation { object: vec![true; p.points.len()], support: None, kept: p.points.len(), fallback: false, seconds: 0.0 }).collect();
+    let poses: Vec<_> = passes.iter().map(|p| app_pipeline::to_transform(&p.pass_to_part)).collect();
+    let settings = app_pipeline::app_settings(&passes);
+    let merged = app_pipeline::merge_with(&app_pipeline::place(&passes, &whole, &poses, false), &settings);
+    let r = app_pipeline::reconstruct_with(&PointCloud::from_points(merged.points), &[], app_pipeline::defaults::MESH_SMOOTHNESS, &settings);
+    let mut z: Vec<f32> = r.mesh.vertices.iter().map(|v| Vec3::from_array(v.position)).filter(|p| p.x.abs() < 12.0 && p.y.abs() < 12.0 && p.z > -1.0).map(|p| p.z).collect();
+    z.sort_by(f32::total_cmp);
+    let height = z[z.len() * 98 / 100] - z[z.len() * 2 / 100];
+    eprintln!("knurl 1 mm high every 3 mm: {height:.3} mm in the mesh, support radius {:.3} at {:.3} mm spacing", r.support_radius_mm, r.point_spacing_mm);
+    assert!(r.support_radius_mm < 1.1 * app_pipeline::defaults::MESH_SMOOTHNESS * r.point_spacing_mm, "the knurl widens the support radius to {} mm", r.support_radius_mm);
+    assert!(height > 0.88, "the knurl comes out {height} mm high");
 }

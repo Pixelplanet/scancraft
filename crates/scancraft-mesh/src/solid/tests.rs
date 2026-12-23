@@ -1055,7 +1055,7 @@ fn edge_points_with_blended_normals_stay_but_strays_behind_a_face_go() {
     // Premise: without the facing guard (the test as it was) the edge row goes, so the test below
     // is about the guard and nothing else.
     let mut unguarded = pts.clone();
-    prep::drop_behind_strays_facing(&mut unguarded, 2.0, |_| 0.4, 1.6, 0.0);
+    prep::drop_behind_strays_facing(&mut unguarded, 2.0, |_| 0.0, 0.4, 1.6, 0.0);
     let lost = n_row - unguarded.iter().filter(|p| edge_row(p)).count();
     assert!(lost == n_row, "only {lost} of {n_row} edge points go without the guard: the edge does not mimic the failure");
     let dropped = prep::drop_behind_strays(&mut pts, 2.0, 0.4, 1.6);
@@ -1136,7 +1136,7 @@ fn stray_lines_too_thin_for_a_plane_and_lone_strays_fall_back_to_the_plain_test(
     for (name, strays) in [("line", line), ("lone points", lone)] {
         let n = strays.len();
         let mut unguarded = face_with_strays(strays.clone());
-        let off = prep::drop_behind_strays_facing(&mut unguarded, 2.0, |_| 0.4, 1.6, 0.0);
+        let off = prep::drop_behind_strays_facing(&mut unguarded, 2.0, |_| 0.0, 0.4, 1.6, 0.0);
         assert!(off * 10 >= n * 9, "{name}: the plain test drops only {off} of {n}: no premise");
         let mut guarded = face_with_strays(strays);
         let on = prep::drop_behind_strays(&mut guarded, 2.0, 0.4, 1.6);
