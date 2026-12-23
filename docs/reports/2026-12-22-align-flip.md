@@ -501,7 +501,7 @@ Finding 4 is a comment, so it has no test. Four more sweeps are ignored by defau
 The final code is `6204267`. It differs from `ad81ddb` only in which placements the estimate skips (0.3 wall share), so it can
 only lower the verdict of a placement with a smaller wall share.
 
-- On `6204267`: everything in section 6 but the three suites below: unit tests, `near_ties`, all of `real_data_scraper` (same rows as in the tables above), `real_data` (6 of 7), trim, wall, two face, symmetric plate, whole scene, the synthetic checks, `scancraft-synth`, the app, and all timings (which include the three shell pairs and the sheets).
+- On `6204267`: everything in section 6 but the tests below: unit tests, `near_ties`, all of `real_data_scraper` (same rows as in the tables above), `real_data` (6 of 7), trim, wall, two face, symmetric plate, whole scene, the synthetic checks, `scancraft-synth`, the app, and all timings (which include the three shell pairs and the sheets).
 - On `ad81ddb` only: `turned_over_plate`, `thin_wall`, `wall_band`, and `whole_scene_never_places_a_scan_wrongly` of `real_data`. They passed there; time ran out to repeat them.
 
 ### What the corrections cost
