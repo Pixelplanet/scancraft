@@ -1301,7 +1301,7 @@ fn write_project(dir: &Path, project: &StoredProject, previous: Option<&Path>, u
         settings: project.settings.clone(),
         notes: project.notes.clone(),
         merged_table_cut: project.merged_table_cut.as_ref().map(table_cut_record),
-        other: Default::default(),
+        other,
     };
     let keyframes: Vec<(u32, Vec<KeyframeRecord>)> = project.passes.iter().map(|p| (p.id, p.keyframes.iter().map(to_record).collect())).collect();
     files::save_project_carrying(dir, &file, &keyframes, previous).map(|_| ()).map_err(e)

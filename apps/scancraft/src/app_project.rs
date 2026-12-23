@@ -2527,6 +2527,7 @@ impl ScanCraftApp {
             opened.notice = Some(opened.notice.take().map_or(notice.clone(), |n| format!("{n} · {notice}")));
         }
         self.project.unread = std::mem::take(&mut opened.unread);
+        self.project.seen_passes = self.project.unread.deleted.iter().copied().collect();
         // Recovered after a crash: the working folder may hold recordings the bundle never got.
         self.project.raw_not_in_bundle = match &self.project.store {
             Store::Bundle { .. } => self.bundle_lacks_recordings(),
@@ -2535,7 +2536,6 @@ impl ScanCraftApp {
         self.selection = None;
         self.tool = None;
         if let Some(stage) = self.stage_for_project() {
-        self.project.seen_passes = self.project.unread.deleted.iter().copied().collect();
             self.stage = stage;
         }
         self.framed_radius = 0.0;

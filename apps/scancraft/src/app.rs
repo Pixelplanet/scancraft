@@ -4092,7 +4092,7 @@ impl ScanCraftApp {
         if self.selection == Some(Node::Pass(id)) {
             self.selection = None;
         }
-        self.say(Tone::Normal, format!("Deleted {name}"));
+        self.say(Tone::Normal, format!("Deleted {name}{recording}"));
         // The deleted pass may have been the only layer shown.
         self.reveal_something(false);
     }
