@@ -427,8 +427,9 @@ Recording `usb-pop4-v1` (USB, 1280x1024 pairs), `crates/scancraft-laser-sim`, nu
   by +0.2 to +0.5 px on most lines, more on single stretches of lines 2 to 5. Moving section 1 by
   (0.010, -0.023, 0.295) mm and section 0 by (0.083, -0.122, 0.025) mm brings the median miss on paper
   that was not used for the fit from 0.78 to 0.09 px and from 0.34 to 0.08 px. Not known: whether
-  this holds at other distances, and why the light has moved. The pairing accepts 1.5 px, so the outer
-  lines of section 1 are close to being refused.
+  this holds at other distances, and why the light has moved. The pairing accepts 1.5 px off the
+  factory model, so the outer lines of section 1 may be close to being refused (a guess: this was
+  measured against the cones, not line by line against the model).
 - **Single Line** lies on the factory record's fitted curve moved in X by
   `-0.0251 + 0.000463 Y - 0.000408 Z` mm (23 313 points at 171 to 222 mm, 0.006 mm RMS).
 - **Line width** on paper (full width at half maximum): 2.1 to 2.3 px for unclipped Cross Lines,

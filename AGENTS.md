@@ -961,8 +961,9 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
     (benchmark case `global-true-table-normal`, seed 1: coverage 22 -> 100 %).
 - 2026-12-23 (agent pool, branch `agent/j-20261222-212545-c5b7`) — **Laser line simulator, not validated**
   (`docs/reports/2026-12-23-laser-sim.md`, new dev-only crate `crates/scancraft-laser-sim`). Clean plates come
-  back within 0.01 px and 0.013 mm (medians). Against the recording, unclipped Cross Lines on paper agree in
-  every value; Single Line on clipped paper scatters only half as much as recorded (halo and higher noise
-  missing), so no error table was made and `scancraft-laser` is unchanged. Measured on the way: without
-  the raw-peak test in `steger.rs` Cross gives 49-61 % more points, and its 0.5 px gate leaves rows of
-  near-vertical Single lines without a centre (0.6 px: clean plates complete, +22 % Single points; untested as a fix). Next: halo, noise per mode, power per line, then judge on a new recording.
+  back within 0.01 px and 0.013 mm (medians). Against the recording, unclipped Cross Lines on paper agree in all
+  but the share of points (72.5 to 81.5 %, too close to call); Single Line on clipped paper scatters only half as
+  much as recorded (no halo, too little noise). So there is no error table and `scancraft-laser` is unchanged.
+  Measured: the raw-peak test in `steger.rs` costs a third of the Cross points, its 0.5 px gate whole rows of
+  near-vertical Single lines; the recorded Cross light lies up to 1.4 px beside sheets fitted to the factory
+  model (pairing accepts 1.5). Next: halo, noise per mode, power per line, then judge on a new recording with many speckle patterns.

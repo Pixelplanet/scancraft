@@ -11,9 +11,9 @@ The geometry is right (self-check below). The look of the images is only partly 
 
 | Tested against the recording | Result |
 | --- | --- |
-| Cross Lines, other direction than the one tuned on, white paper, peaks 120 to 234 grey | every value within its limit |
+| Cross Lines, other direction than the one tuned on, white paper, peaks 120 to 234 grey | width, centre, depth and repeat scatter and centre yield within their limits; **share of samples that become points too close to call**: 72.5 +- 1.1 % drawn, 81.5 % recorded, limit 10 points |
 | Cross Lines, clipped lines | not drawn: all lines get the same power here, real ones differ |
-| Single Line, clipped, white paper | **misses**: centre scatter 0.54 / 0.64 and repeat scatter 0.49 / 0.47 of the recorded (limit 0.67) |
+| Single Line, clipped, white paper | **misses**: centre scatter 0.57 / 0.60 and repeat scatter 0.47 / 0.48 of the recorded (limit 0.67) |
 | Single Line on the dark textured cover | not drawn alike: the cover's texture is missing |
 
 So do not rank errors of the laser code with it, and do not choose or accept a fix by it, before
@@ -25,6 +25,10 @@ tuning. Numbers and reasons: `docs/reports/2026-12-23-laser-sim.md`.
 - light spread around bright lines (halo of paper and lens; `Optics::halo` is an experiment, off),
 - the higher noise of the Single Line stream (about 1.9 times the variance per grey),
 - different power per line,
+- where the cross light lies away from 190 to 250 mm (`CROSS_SHIFT` is measured there only), and on lines
+  2 to 5 of section 0, where stretches stay up to 1.7 px off,
+- a recording with many speckle patterns: the published one shows a single pattern, and one pattern
+  alone moves the share of points by about 11 points (standard deviation),
 - surface texture, motion blur, the Wi-Fi stream's JPEG, light entering plastic; shiny metal
   (`Look::shine`, `Look::mirror`) was never compared with a recording.
 
