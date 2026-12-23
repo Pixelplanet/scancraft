@@ -3500,12 +3500,14 @@ mod tests {
         let model = scene_wide();
         let depth = depth_without_occluders();
         let last = at_x(156.);
-        for missing in [12, 30, 160] {
+        // After more than a second a 40 mm patch of this surface is flat to within the 4 mm band
+        // and stays lost; 50 mm have enough shape.
+        for (missing, half) in [(12, 20.), (30, 25.), (160, 25.)] {
             let mut tracker = wide_pass_then_lost(missing);
             let mut recovered = false;
             for k in 0..2 {
                 context(&mut tracker, 40 + missing + k, false);
-                let patch = crop(&observe(&model, &last, 100 + k as u32), 20.);
+                let patch = crop(&observe(&model, &last, 100 + k as u32), half);
                 let status = tracker.register_with(&patch, Some(&depth), None);
                 if status.state != TrackingState::Lost {
                     assert!(status.current_pose.translation.distance(last.translation) < 5.);
@@ -3559,6 +3561,70 @@ mod tests {
         assert!(placed, "no start reached the handheld view");
     }
 
+
+    /// A flat table 400 mm wide at 250 mm, and on it a box of three visible faces at x = 100 mm or
+    /// a ramp at x = 0.
+    fn table_with(ramp: bool) -> Vec<(Vec3, Vec3)> {
+        let mut pts = Vec::new();
+        for i in -200..200 {
+            for j in -60..60 {
+                pts.push((Vec3::new(i as f32, 250., j as f32), -Vec3::Y));
+            }
+        }
+        for i in 0..30 {
+            for j in 0..30 {
+                let (a, b) = (i as f32, j as f32);
+                if ramp {
+                    let n = Vec3::new(0.6, -1., 0.6).normalize();
+                    pts.push((Vec3::new(a - 15., 212. + 0.6 * (a + b), b - 15.), n));
+                } else {
+                    pts.push((Vec3::new(100. + a, 220. - 0.1 * a, b - 15.), Vec3::new(-0.1, -1., 0.).normalize()));
+                    pts.push((Vec3::new(100., 220. + a, b - 15.), -Vec3::X));
+                    pts.push((Vec3::new(100. + b, 220. + a, -15.), -Vec3::Z));
+                }
+            }
+        }
+        pts
+    }
+
+    /// Handheld return after 3 s. The table is flat everywhere; only what stands on it says where
+    /// the scanner is. A view of an unknown ramp must stay lost, however well its table fits, and a
+    /// view of the known box must come back although its residual is above the pass's own.
+    #[test]
+    fn a_far_handheld_return_is_not_decided_by_the_table_alone() {
+        let depth = depth_without_occluders();
+        let known = table_with(false);
+        let unknown = table_with(true);
+        for (right, scene, at) in [(false, &unknown, -15.), (true, &known, 110.)] {
+            let mut t = Tracker::new();
+            for k in 0..12 {
+                t.set_frame_context(k, k * 50, false);
+                t.register_with(&observe(&known, &at_x(110. + k as f32), k as u32), Some(&depth), None);
+            }
+            assert_ne!(t.state, TrackingState::Lost);
+            let kept = t.keyframes().len();
+            let mut placed = false;
+            for i in 0..8 {
+                t.set_frame_context(70 + i, 3500 + i * 50, false);
+                let pose = at_x(at + 4. * i as f32);
+                let mut view = observe(scene, &pose, 80 + i as u32);
+                for (j, p) in view.points.iter_mut().enumerate() {
+                    p.position[1] += if j % 2 == 0 { 0.25 } else { -0.25 };
+                }
+                let status = t.register_with(&view, Some(&depth), None);
+                if status.state != TrackingState::Lost {
+                    assert!(right, "placed an unknown view by its table: {status:?}");
+                    // The first frame, at x = 110, is the origin of the pass.
+                    let truth = at_x(pose.translation.x - 110.);
+                    assert!(status.current_pose.translation.distance(truth.translation) < 3., "{status:?}");
+                    placed = true;
+                    break;
+                }
+                assert_eq!(t.keyframes().len(), kept);
+            }
+            assert_eq!(placed, right, "{:?}", t.last_fit().loss_reason);
+        }
+    }
 
     #[test]
     fn recovery_free_space_samples_only_the_retained_views() {

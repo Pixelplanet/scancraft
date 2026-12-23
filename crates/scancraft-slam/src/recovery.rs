@@ -122,8 +122,37 @@ pub(super) fn evidence(r: &AlignResult, conflict: f32, noise: f32) -> f32 {
     r.inlier_ratio / (1. + (r.rmse_mm / noise).powi(2)) - conflict
 }
 
+/// Share of the points off the frame's largest flat piece that a far handheld return must explain:
+/// the same half that [`TrackerConfig::relocalize_min_inlier_ratio`] asks of the whole frame.
+const OFF_PLANE_SHARE: f32 = 0.5;
+/// How far above the residual fence of the pass's last frames such a return may lie. True returns
+/// show other parts from other sides and were measured up to 1.13 times the fence.
+const RETURN_FENCE: f32 = 1.5;
+
+/// The frame without its largest flat piece (a table top, a wall, the lid of a box). A plane fits
+/// a plane anywhere along it and turned any way about its normal, so however many of its points
+/// match, they say nothing about the place: only the points returned here can. `band` is the
+/// distance from the plane that still counts as part of it.
+fn off_plane(source: &[(Vec3, Vec3)], band: f32) -> Vec<(Vec3, Vec3)> {
+    // Every candidate plane is a measured point with its normal. 200 of them spread over the
+    // frame, judged on 800 points, find any plane worth the name.
+    let step = source.len().div_ceil(200).max(1);
+    let judged = source.len().div_ceil(800).max(1);
+    let near = |(p, n): (Vec3, Vec3), (q, m): (Vec3, Vec3)| n.dot(q - p).abs() < band && m.dot(n) > 0.9;
+    let Some((p, n)) = source
+        .iter()
+        .step_by(step)
+        .copied()
+        .max_by_key(|&c| source.iter().step_by(judged).filter(|&&q| near(c, q)).count())
+    else {
+        return Vec::new();
+    };
+    source.iter().filter(|(q, _)| n.dot(*q - p).abs() > band).copied().collect()
+}
+
 pub(super) struct Refusal {
     places: Vec<Fit>,
+    near: Vec<Transform>,
     pub reason: &'static str,
     pub inliers: usize,
     pub rmse: f32,
@@ -134,6 +163,7 @@ impl Default for Refusal {
     fn default() -> Self {
         Self {
             places: Vec::new(),
+            near: Vec::new(),
             reason: "no_fit",
             inliers: 0,
             rmse: f32::INFINITY,
@@ -146,6 +176,7 @@ impl Refusal {
     fn set(&mut self, fit: &AlignResult, conflict: f32, reason: &'static str) {
         *self = Self {
             places: std::mem::take(&mut self.places),
+            near: std::mem::take(&mut self.near),
             reason,
             inliers: fit.inliers,
             rmse: fit.rmse_mm,
@@ -259,6 +290,7 @@ impl Tracker {
         let mut starts = vec![last];
         if stale {
             starts.extend(self.returns.places.iter().map(|p| p.last));
+            starts.extend(self.returns.near.iter().copied());
         }
         starts.extend(self.recent.predict(now, 2));
         starts.extend(self.recent.predict(now, MIN_SUPPORT_HISTORY));
@@ -293,7 +325,11 @@ impl Tracker {
         // bin has sigma = width / sqrt(12). Keep the same three-sigma
         // fence but do not claim precision below that measurement.
         let rounding = 3. * depth.0.scale_mm / 12_f32.sqrt();
-        let fence = self.returns.limit().max(rounding) * if turntable { RETURN_RESIDUAL } else { 1. };
+        let fence = if turntable {
+            self.returns.limit().max(rounding) * RETURN_RESIDUAL
+        } else {
+            (self.returns.limit() * if stale { RETURN_FENCE } else { 1. }).max(rounding)
+        };
         // Places are ranked on the pass's own residual: on the 1 mm rejection
         // ceiling a fit at twice the usual residual loses almost nothing.
         let scale = if turntable { fence.min(noise) } else { noise };
@@ -304,6 +340,11 @@ impl Tracker {
         } else {
             Vec::new()
         };
+        // A handheld scanner that comes back after more than a second may be anywhere: the table
+        // alone then fits hundreds of millimetres away as well as in the right place. Turntable
+        // passes see a cropped part from a fixed camera and keep the narrow residual fence below.
+        let anywhere = stale && self.turn_history.is_none();
+        let sample_off = if anywhere { off_plane(&sample, 2. * gate) } else { Vec::new() };
         // Use the entire gate pyramid, even for a sparse sample. If no
         // start explains the sample, retry from stored camera positions
         // (without centroid translation) and a different group of views.
@@ -369,7 +410,15 @@ impl Tracker {
                         .count();
                     contradictions as f32 / sample.len() as f32
                 };
-                fits.push((evidence(&fit, conflict.max(reverse), scale), fit, reverse));
+                // Rank by what tells places apart, so that a slide along the table neither takes
+                // one of the few full fits nor swallows a better place next to it.
+                let ranked = if sample_off.is_empty() {
+                    fit
+                } else {
+                    let off = align(&sample_off, target, fit.pose, &[gate], 0).inlier_ratio;
+                    AlignResult { inlier_ratio: off.min(fit.inlier_ratio), ..fit }
+                };
+                fits.push((evidence(&ranked, conflict.max(reverse), scale), fit, reverse));
             }
         }
         fits.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -389,6 +438,7 @@ impl Tracker {
         {
             return None;
         }
+        let source_off = if anywhere { off_plane(source, 2. * gate) } else { Vec::new() };
         let mut refined: Vec<Transform> = Vec::new();
         for (_, best, reverse) in fits {
             if !refined.is_empty() && (!stale || refined.len() == if turntable { RETURN_PLACES } else { 3 }) {
@@ -410,6 +460,21 @@ impl Tracker {
                 && (refusal.reason == "ambiguous" || fit.inliers >= refusal.inliers)
             {
                 refusal.set(&fit, c.max(reverse), "conflict");
+            }
+            // The residual hardly judges a handheld return: a slide along a flat table fits smoother
+            // than the true place, which also has edges and parts in view. The wide fence only keeps
+            // out rough fits, which would stand beside the true place as rivals.
+            if anywhere {
+                if fit.inlier_ratio >= self.config.relocalize_min_inlier_ratio && fit.rmse_mm <= noise {
+                    refusal.near.push(fit.pose);
+                }
+                let off = align(&source_off, target, fit.pose, &[gate], 0);
+                if source_off.len() < MIN_ALIGN_SURFELS || off.inlier_ratio < OFF_PLANE_SHARE {
+                    if refusal.places.is_empty() {
+                        refusal.reason = "flat";
+                    }
+                    continue;
+                }
             }
             if stale && fit.rmse_mm > fence {
                 if refusal.places.is_empty() {
@@ -448,7 +513,8 @@ impl Tracker {
                 || self.quick_jump(&fit.pose)
                 || !self.imu_consistent(&fit.pose)
                 || !self.colour_consistent(&fit.pose)
-                || !self.same_fit(&best.pose, &fit.pose)
+                // The full fit passed every gate by itself, wherever the sparse one had stopped.
+                || (!anywhere && !self.same_fit(&best.pose, &fit.pose))
                 || (!stale && self.unconfirmed.is_some() && !self.follows_tentative(&fit.pose))
             {
                 if refusal.places.is_empty() {
@@ -505,6 +571,9 @@ pub(super) struct Returns {
     places: Vec<Place>,
     ready: Vec<(std::sync::Arc<Held>, Fit)>,
     residuals: VecDeque<(f32, usize)>,
+    /// Full fits that explained the last lost frame that had any, accepted or not. The scanner is
+    /// still next to them on the next frame, and the stored views may not lead back there.
+    near: Vec<Transform>,
     pub(super) locate_rivals: Vec<Transform>,
     last_time: Option<u64>,
 }
@@ -516,6 +585,7 @@ impl Returns {
 
     pub(super) fn clear_pending(&mut self) {
         self.places.clear();
+        self.near.clear();
         self.ready.clear();
         self.last_time = None;
     }
@@ -604,6 +674,9 @@ impl Tracker {
             .is_some_and(|then| now <= then || now - then > STALE_POSE_MS)
         {
             self.returns.clear_pending();
+        }
+        if !refusal.near.is_empty() {
+            self.returns.near = std::mem::take(&mut refusal.near);
         }
         let mut old = std::mem::take(&mut self.returns.places);
         self.returns.last_time = Some(now);
