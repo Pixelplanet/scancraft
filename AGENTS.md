@@ -959,3 +959,9 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   - **Stored marker map**: the turntable's working volume waits for the first pose on the map. When the
     scanner stood elsewhere than at the map capture it was set up at a guessed place and cut the part
     (benchmark case `global-true-table-normal`, seed 1: coverage 22 -> 100 %).
+- 2026-12-23 (agent pool, branch `agent/j-20261222-212535-cbdf`, simulator only) — **Check and refine a finished
+  Feature or Color pass** (`docs/reports/2026-12-23-pass-refine-dense.md`): new crate `scancraft-refine`, not used by the
+  app yet. Stored frames are registered to each other directly; groups that contradict the rest are set aside, drift is
+  taken out, new poses are kept only if they predict hidden frames better. Wrong points in the bad benchmark passes
+  27-37 % -> 0-0.2 % on five seeds (4 and 5 held out), no good pass worse, 8 s for 261 frames; a round part is refused.
+  `track_bench --passes / --refine / --study`; `refine_pass PASS_FOLDER` checks a saved pass. Next: run it on real passes.
