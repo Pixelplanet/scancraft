@@ -10,6 +10,8 @@
 use crate::app::{ScanCraftApp, Tone};
 use crate::model::{CaptureStep, History, JobResult, KeyframeInfo, PassSnapshot, Snapshot};
 
+pub(crate) const STILL_FINISHING: &str = "The last capture is still being finished: try again in a moment";
+
 impl History {
     /// Records the state before a capture. The undone steps are set aside instead of dropped:
     /// they come back when the capture turns out to have caught nothing.
@@ -187,6 +189,16 @@ impl ScanCraftApp {
         let reason = format!("{} has new frames", self.pass_name(pass));
         self.passes_changed(&[pass], &reason);
         self.history.drop_results_of_a_pause(pass);
+    }
+
+    /// Refuses to delete pass `pass` (`None`: all) while its last frames are still being worked in:
+    /// the state for Undo would be of a pass that is not finished.
+    pub(crate) fn refuse_unfinished(&mut self, pass: Option<u32>) -> bool {
+        let refuse = self.passes.iter().any(|p| pass.is_none_or(|id| id == p.id) && self.unfinished(p.id));
+        if refuse {
+            self.say(Tone::Warning, STILL_FINISHING);
+        }
+        refuse
     }
 
     /// Why the history cannot move `steps` steps now: one of them is a capture whose last frames

@@ -871,7 +871,8 @@ fn a_deleted_pass_goes_into_no_bundle_and_is_not_called_never_saved() {
     std::fs::create_dir_all(folder.join("pass-9")).unwrap();
     std::fs::write(folder.join("pass-9/raw.bin"), b"crashed").unwrap();
     let mut app = opened(&folder);
-    assert!(app.status.contains("pass-9") && app.status.contains("never saved") && !app.status.contains("pass-1"), "{}", app.status);
+    // (Alone in the list; the folder's own name may hold any number.)
+    assert!(app.status.contains("· pass-9 in ") && app.status.contains("never saved"), "{}", app.status);
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1296,4 +1297,35 @@ fn a_mesh_written_by_an_older_version_has_no_known_passes() {
     let mut settings = ours;
     MeshSource::check(&mut settings, None);
     assert_eq!(MeshSource::saved(&settings), None);
+}
+
+// ------------------------------------------------------ found by a review of the fixes above
+
+/// A pass whose last frames are still being worked in cannot be deleted yet: Undo could not have
+/// brought it back.
+#[test]
+fn a_pass_is_deleted_only_when_its_last_frames_are_in() {
+    let dir = temp_dir("delete-early");
+    let mut app = recording_app(&dir);
+    app.record_simulator = false;
+    let id = capture_pass(&mut app, plain(), 4);
+    let before = state(&app);
+    app.scan_workers.begin(id);
+    app.pending_final.insert(id, Default::default());
+    app.delete_pass(id);
+    app.clear_session();
+    app.scan_workers.end(id);
+    app.refresh_pending_final(None);
+    if app.passes.is_empty() {
+        app.undo();
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+    }
+    assert_eq!(app.passes.len(), 1, "Undo does not bring the deleted pass back: {}", app.status);
+    app.delete_pass(id);
+    assert!(app.passes.is_empty(), "{}", app.status);
+    app.undo();
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    assert_same(&state(&app), &before, "after the undo");
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
 }

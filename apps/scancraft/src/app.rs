@@ -4022,7 +4022,7 @@ impl ScanCraftApp {
             return;
         }
         if self.jump_waits(steps) {
-            self.say(Tone::Warning, "The last capture is still being finished: try again in a moment");
+            self.say(Tone::Warning, history_ops::STILL_FINISHING);
             return;
         }
         let captures = self.captures_note(steps);
@@ -4072,7 +4072,7 @@ impl ScanCraftApp {
     }
 
     pub fn delete_pass(&mut self, id: u32) {
-        if !self.can_edit() {
+        if !self.can_edit() || self.refuse_unfinished(Some(id)) {
             return;
         }
         let name = self.passes.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_default();
@@ -4126,7 +4126,7 @@ impl ScanCraftApp {
     }
 
     pub fn clear_session(&mut self) {
-        if !self.can_edit() || !self.has_geometry() {
+        if !self.can_edit() || !self.has_geometry() || self.refuse_unfinished(None) {
             return;
         }
         self.record(self.snapshot("Clear Session"));
