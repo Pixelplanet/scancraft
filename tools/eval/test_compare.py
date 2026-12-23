@@ -136,6 +136,33 @@ class Compare(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("kept_share", out)
 
+    def test_a_mesh_that_was_not_built_is_worse_whatever_the_options(self):
+        def failed(s):
+            s["scenes"]["relief_fine"]["solid"] = None
+        for options in ((), ("--common",), ("--worse",), ("--common", "--worse")):
+            with self.subTest(options=options):
+                code, out = self.run_compare(failed, *options)
+                self.assertEqual(code, 1, out)
+                self.assertIn("| `scenes.relief_fine.solid` | <built> | <not built> |", out)
+                self.assertNotIn("relief_fine.solid.genus", out)
+        self.assertIn("relief_fine 1 worse", out)
+
+    def test_a_mesh_that_is_built_now_is_a_difference_but_not_worse(self):
+        base = BASE["scenes"]["relief_fine"]
+        mesh, base["solid"] = base["solid"], None
+
+        def built(s):
+            s["scenes"]["relief_fine"]["solid"] = dict(MESH)
+        try:
+            self.assertEqual(self.run_compare(built, "--common", "--worse")[0], 0)
+            code, out = self.run_compare(built, "--common")
+            self.assertEqual(code, 1)
+            self.assertIn("| <not built> | <built> |", out)
+            # Not built in either run: nothing to report.
+            self.assertEqual(self.run_compare(lambda s: None, "--worse")[0], 0)
+        finally:
+            base["solid"] = mesh
+
     def test_an_unknown_option_is_refused(self):
         self.assertEqual(self.run_compare(lambda s: None, "--wrose")[0], 2)
 

@@ -13,7 +13,9 @@ something does, 2 when a summary cannot be read.
 `--common` compares only what every run has: keys missing in one of them are left out (a run of an
 older commit has no number that was added later, nor the newer scenes), and so are the aggregates
 over all scenes, which one new scene can move (`isolation.lowest`, the tools' verdict counts). The
-per-scene and per-pass numbers behind those are compared.
+per-scene and per-pass numbers behind those are compared. A mesh (or any other record) one run has and
+the other tried but did not get (`null` in its summary) is no missing key: it is listed as one row,
+"not built" where the later run lacks it, and counts as worse there.
 
 `--worse` lists only what got worse from A to the last run, by a direction per metric and with a
 tolerance (0.005 mm for lengths, 0.001 for shares, 1 % for areas, none for counts). A number
@@ -81,6 +83,8 @@ def why_worse(key, a, b, truth_genus=None):
         # The list also shows which ones; what counts is every feature that failed in b only.
         new = sorted(set(b or []) - set(a or [])) if isinstance(a, list) and isinstance(b, list) else [b]
         return "newly failed: %s" % ", ".join(map(str, new)) if new else None
+    if NOT_BUILT in (a, b):
+        return "not built" if b == NOT_BUILT else None
     if a == "<missing>" or b == "<missing>":
         return "only in one run"
     if last == "genus" and is_number(a) and is_number(b) and is_number(truth_genus):
@@ -133,6 +137,22 @@ def is_not_comparable(key):
         return True
     return last in ("seconds", "total_seconds", "total_s", "wall_seconds") \
         or last.endswith("_seconds") or last.endswith("_s") or last.endswith("_mb")
+
+
+NOT_BUILT = "<not built>"
+BUILT = "<built>"
+
+
+def lost_records(flat):
+    """Records some run has numbers under while another has only `null` at their name: a mesh that
+    failed. {name: [BUILT or NOT_BUILT or "<missing>" per run]}."""
+    under = [{k[:m.start()] for k in f for m in re.finditer(r"[.\[]", k)} for f in flat]
+    out = {}
+    for f in flat:
+        for k, v in f.items():
+            if v is None and k not in out and any(k in u for u in under):
+                out[k] = [BUILT if k in u else NOT_BUILT if k in g else "<missing>" for g, u in zip(flat, under)]
+    return out
 
 
 def load(path):
@@ -198,6 +218,14 @@ def main():
         f = {}
         flatten(s, "", f)
         flat.append(f)
+
+    # A mesh one run did not build stands for all of its numbers, which that run cannot have.
+    lost = lost_records(flat)
+    for k, states in lost.items():
+        for f, state in zip(flat, states):
+            for inner in [i for i in f if i.startswith((k + ".", k + "["))]:
+                del f[inner]
+            f[k] = state
 
     keys = sorted(set().union(*[set(f) for f in flat]))
     compared = [k for k in keys if not is_not_comparable(k)]
