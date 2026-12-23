@@ -1779,6 +1779,7 @@ impl ScanCraftApp {
         }
         let name = if as_bundle { target.file_stem() } else { target.file_name() }.map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| self.project.name.clone());
         let input = self.save_input();
+        self.project.saving_notes = Some(self.project.notes.clone());
         let mut contents = self.prefs.bundle_contents;
         // Saved because the tab closes or the app quits: the only copy of the raw recordings goes
         // with the staging or working folder, so the bundle takes them whatever the settings say.

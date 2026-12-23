@@ -5821,7 +5821,9 @@ impl ScanCraftApp {
                     }
                     self.project.path = Some(path);
                     self.project.name = name;
-                    self.project.saved_generation = self.next_generation;
+                    // Notes typed while the save ran are not in the file.
+                    let typed = self.project.saving_notes.take().is_some_and(|n| n != self.project.notes);
+                    self.project.saved_generation = if typed { self.next_generation - 1 } else { self.next_generation };
                     self.project.proposed = None;
                     self.project.raw_not_in_bundle = self.bundle_lacks_recordings();
                     // Staged raw recordings moved into the project: the staging folder goes
@@ -5844,6 +5846,14 @@ impl ScanCraftApp {
                             self.quit_confirmed = false;
                         }
                         self.say(Tone::Error, format!("{message} · the raw recordings are still in {}: save again (to a drive with room) before closing", staging.display()));
+                        continue;
+                    }
+                    if typed {
+                        self.say(Tone::Warning, format!("{message} · the notes typed meanwhile are not saved yet"));
+                        self.pending_close = false;
+                        if self.save_all_queue.take().is_some() {
+                            self.quit_confirmed = false;
+                        }
                         continue;
                     }
                     self.say(Tone::Success, message);

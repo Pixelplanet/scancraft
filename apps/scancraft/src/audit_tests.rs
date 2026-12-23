@@ -991,3 +991,26 @@ fn a_pass_stopped_in_its_first_frames_is_empty_only_when_its_worker_says_so() {
     assert!(app.passes.len() == 1 && app.passes[0].layer.visible && app.pending_final.is_empty());
     assert_eq!(app.passes[0].meta.alignment, AlignState::Reference);
 }
+
+/// D13: notes typed while the save runs are not in the file, so the project is not saved.
+#[test]
+fn notes_typed_during_a_save_are_asked_about() {
+    let dir = temp_dir("notes-in-save");
+    let folder = dir.join("Part");
+    let mut app = unsaved_with_recording(&dir);
+    app.passes[0].meta.capture = Some(Arc::new(std::sync::Mutex::new(crate::capture::CaptureLog::default())));
+    app.scan_workers.begin(1);
+    app.save_project(folder.clone());
+    app.project.notes = "typed while it saved".into();
+    let _ = app.generation();
+    app.scan_workers.end(1);
+    finish_job(&mut app);
+    assert_eq!(on_disk(&folder).notes, "");
+    assert!(app.dirty(), "the notes typed during the save are lost without a question: {}", app.status);
+    assert!(app.status.starts_with("Saved") && app.status.contains("notes"), "{}", app.status);
+    app.save_project(folder.clone());
+    finish_job(&mut app);
+    assert!(!app.dirty() && on_disk(&folder).notes == "typed while it saved", "{}", app.status);
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
