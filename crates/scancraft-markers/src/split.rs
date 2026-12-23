@@ -26,6 +26,10 @@
 //!    tripod over a turning turntable whose top was taken for the table from a held scanner
 //!    swaying over a still one (both are one rigid set moving in the sensor frame), and letting
 //!    motion overturn these seeds put table markers into the object's map in held laser passes.
+//!    The depth can take the round foot of a part for the turntable's top; then the turntable
+//!    itself lies below it, and its stickers turn. A region says how far down that is possible
+//!    ([`CarrierRegion::base_mm`]); the markers there are kept out of the object *and* followed as
+//!    if they were the table's until their motion shows which they are ([`BaseLayer`], 2026-12-23).
 //! 3. **Motion over a long baseline decides and can overturn a seed.** A marker that is in neither
 //!    map is followed in both frames (object world and table) from its first sighting; once one of
 //!    the two positions has moved at least [`DECIDE_BASELINE_MM`] while the other stayed put, it
@@ -84,6 +88,9 @@ pub struct CarrierRegion {
     pub height_mm: f32,
     /// Markers within this of the top lie on it, mm.
     pub plane_tol_mm: f32,
+    /// How far the body under the top reaches down, mm, if the top may be the foot of a part instead
+    /// of the turntable's; 0 if everything below the top is known to stand still.
+    pub base_mm: f32,
 }
 
 /// Where a marker lies relative to the turntable ([`CarrierRegion::zone`]).
@@ -93,6 +100,9 @@ pub enum Zone {
     Object,
     /// Clearly below the turntable top: the table it stands on.
     Static,
+    /// Below the top, but not below the body under it ([`CarrierRegion::base_mm`]): on the still
+    /// table if the top is the turntable's, on the turntable if it is a part's foot. Motion decides.
+    Below,
     /// Level with the top (within the plane tolerance) but outside the cylinder: most likely a
     /// big turntable's rim (the cylinder is the object's, not the turntable's). Kept out of the
     /// first map unless the cylinder holds too few markers for a pose; motion decides.
@@ -108,7 +118,8 @@ impl CarrierRegion {
     pub fn zone(&self, p: Vec3) -> Zone {
         let h = self.normal.dot(p) - self.offset;
         if h < -self.plane_tol_mm {
-            return Zone::Static;
+            let under_the_foot = self.base_mm > self.plane_tol_mm && -h <= self.base_mm + self.plane_tol_mm;
+            return if under_the_foot { Zone::Below } else { Zone::Static };
         }
         let radial = (p - self.center) - self.normal * self.normal.dot(p - self.center);
         if radial.length() <= self.radius_mm && h <= self.height_mm.max(self.plane_tol_mm) {
@@ -152,6 +163,8 @@ struct Candidate {
     geometry_static: bool,
     /// ... by the geometry of a top taken from the markers' layers (re-judged by a depth region).
     from_layers: bool,
+    /// ... as long as nothing shows that it turns ([`Zone::Below`]).
+    provisional: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -160,7 +173,64 @@ struct SceneMarker {
     observations: u32,
     /// Seeded static by a top taken from the markers' layers.
     from_layers: bool,
+    /// Lies below the turntable top where the turntable itself may be ([`BaseLayer`]).
+    provisional: bool,
 }
+
+/// What motion says about the markers between the region's top and the bottom of the body under it
+/// ([`Zone::Below`]). Two cases look the same in one frame: a turntable on a still table with
+/// stickers, and a part's round foot on a turntable with stickers. Four or more such markers are
+/// followed as one rigid set in the scene map (a held scanner needs the table's from the first
+/// frames).
+///
+/// - They stand still if the markers on the top move against them.
+/// - In a frame in which the top's markers rest where they were in the set, both are one rigid
+///   body, whichever of them stands still in the room: the set may then give the object's pose
+///   ([`SceneSplit::set_pose`]).
+/// - They turn with the object if that stays so over [`BASE_TURN_DEG`]. Less is no proof: a scanner
+///   held in the hand moves around a turntable that has not started yet by 30 degrees (simulator).
+#[derive(Debug, Clone, Default)]
+struct BaseLayer {
+    /// Markers down to this far below the top turn with the object, mm.
+    turns_to_mm: f32,
+    /// Markers from this far below the top on stand still, mm.
+    still_from_mm: Option<f32>,
+    /// The scene pose when the set was first measured, and the top's markers then or since (table frame).
+    start: Option<Transform>,
+    top: Vec<Vec3>,
+    frames: u32,
+    /// Frames in a row that did not find the set.
+    missed: u32,
+    /// Frames in a row that show the top's markers neither at rest nor moving.
+    unsure: u32,
+    votes_turns: u32,
+    votes_still: u32,
+    /// world <- table frame, from each frame that measured both the object and the set: constant for
+    /// a set that turns with the object.
+    ties: Vec<Transform>,
+    /// The top's markers rest in the set in this frame.
+    at_rest: bool,
+    /// The set's markers (world) once they are known to turn, until the tracker takes them.
+    joining: Vec<Vec3>,
+}
+
+/// The set below the top must have turned this far about the turntable's axis against the sensor,
+/// degrees, ...
+const BASE_TURN_DEG: f32 = 90.0;
+/// ... over at least this many frames, with the top's markers at rest in it.
+const BASE_FRAMES: u32 = 15;
+/// Frames in a row that must agree.
+const BASE_VOTES: u32 = 3;
+/// Markers on the top that must be at rest against the set.
+const TOP_MARKERS: usize = 2;
+/// Markers a rigid set needs for a pose of its own.
+const SET_MARKERS: usize = 4;
+/// An undecided set not found for this many frames starts again with the markers in view.
+const SET_MISSES: u32 = 3;
+/// The set gives the object's pose, or joins its map, if this many frames placed both, ...
+const TIE_FRAMES: usize = 3;
+/// ... each of them within this of their mean, mm.
+const TIE_SPREAD_MM: f32 = 2.5;
 
 /// The split's view of the last frame, for the app and logs.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -219,6 +289,14 @@ pub struct SceneSplit {
     /// The scene pose was measured at least once: from then on it moves the turntable region.
     measured_once: bool,
     frames_without_region: u32,
+    /// The markers between the region's top and the bottom of the body under it.
+    base: BaseLayer,
+    /// The scene pose "still" is judged against: identity, or where the scene started again.
+    anchor: Transform,
+    /// The object's map is given (a stored one, or the set-up's): it says which markers turn.
+    object_known: bool,
+    /// The tracker's pose is old: it has no object map yet, or waits for the verdict on the set below.
+    object_waits: bool,
     /// world <- table at the first object pose: a set whose pose keeps this is the static one.
     world_from_table: Option<Transform>,
     report: SplitReport,
@@ -275,15 +353,44 @@ impl SceneSplit {
             return;
         }
         self.region_refused = false;
-        if self.region.is_none() || self.region_from_markers {
+        // A corrected plane replaces the one it came from.
+        let corrected = !self.region_from_markers && self.region.is_some_and(|r| r.normal != new.normal || r.offset != new.offset);
+        if self.region.is_none() || self.region_from_markers || corrected {
             if self.region_from_markers {
                 log::info!("marker tracking: the depth's turntable region replaces the one from the markers' layers");
             }
             self.region = region;
             self.region_from_markers = false;
             self.region_checked = false;
+            self.base = BaseLayer::default();
             self.region_misses = 0;
         }
+    }
+
+    /// What the tracker knows of the object before a frame: `known`, its map was given; `waits`, its
+    /// pose is old (no map yet, or no pose while [`base_undecided`](Self::base_undecided)).
+    pub fn set_object(&mut self, known: bool, waits: bool) {
+        self.object_known = known;
+        self.object_waits = waits;
+    }
+
+    /// Markers that may lie on the turntable or on the still table are kept out of the object's pose,
+    /// and their motion has not told yet. Until then a frame without a sure pose must not be placed by
+    /// its shape: a round foot slides around.
+    pub fn base_undecided(&self) -> bool {
+        self.scene.iter().any(|m| m.provisional) || self.candidates.iter().any(|c| c.provisional)
+    }
+
+    /// Motion showed that markers below the region's top turn with the object: the top is a face of
+    /// the part, not the turntable.
+    pub fn base_turns(&self) -> bool {
+        self.base.turns_to_mm > 0.0
+    }
+
+    /// world <- sensor of this frame for a tracker that starts only now, after markers below the top
+    /// turned out to turn with it: the turntable's region stays where the first frame had it.
+    pub fn starting_pose(&self) -> Option<Transform> {
+        self.world_from_table.filter(|_| self.base_turns()).map(|w| compose(&w, &self.pose))
     }
 
     /// The depth's region was dropped: its top carries none of the markers.
@@ -358,8 +465,9 @@ impl SceneSplit {
             // near search's gate when they come back: located again in the whole scene map (a few
             // tens of markers). Without this the scene pose froze for good in a held run at the
             // real turntable speed (simulator held-13, Global Marker step 2: 3.5 % of the fused
-            // points table).
-            .or_else(|| (self.moved && scene.len() >= 4).then(|| register_global(markers, &scene, matching)).flatten().filter(|m| m.inliers() >= 4))
+            // points table). The same for an undecided set below the top: it may turn, and further in
+            // its first step than that gate.
+            .or_else(|| ((self.moved || self.base_undecided()) && scene.len() >= 4).then(|| register_global(markers, &scene, matching)).flatten().filter(|m| m.inliers() >= 4))
             // Far table markers triangulate less precisely than near ones: a looser fit limit
             // than the object's, the inliers are within `inlier_mm` anyway.
             .filter(|m| m.rms_mm <= 1.0);
@@ -393,9 +501,10 @@ impl SceneSplit {
         // small tilt of the fit is a large shift there).
         if self.measured {
             self.measured_once = true;
-            let shift = markers.iter().zip(&is_scene).filter(|(_, s)| **s).map(|(p, _)| self.pose.transform_point3(*p).distance(*p)).sum::<f32>()
+            let still = self.anchor;
+            let shift = markers.iter().zip(&is_scene).filter(|(_, s)| **s).map(|(p, _)| self.pose.transform_point3(*p).distance(still.transform_point3(*p))).sum::<f32>()
                 / is_scene.iter().filter(|s| **s).count().max(1) as f32;
-            let turn = rotation_delta(&self.pose, &Transform::default()).to_degrees();
+            let turn = rotation_delta(&self.pose, &still).to_degrees();
             // Entering "moved" takes MOVED_FRAMES frames beyond 3 mm / 1 degree, leaving it as many
             // frames back within 1 mm / 0.3 degrees.
             let flips = if self.moved { shift < STILL_MM && turn < STILL_DEG } else { shift > MOVED_MM || turn > MOVED_DEG };
@@ -411,6 +520,10 @@ impl SceneSplit {
             // sensor frame (moved by the scene pose, identity so far).
             self.world_from_table = Some(compose(g, &self.pose.inverse()));
         }
+        // A tracker that waits still has the pose of an earlier frame. The scene has moved on, and whether
+        // it stands still or turns, the turntable's top and axis stay in place in it.
+        let waiting_guess = self.world_from_table.filter(|_| self.object_waits && self.measured).map(|w| compose(&w, &self.pose));
+        let object_guess = waiting_guess.as_ref().or(object_guess);
         // The region in the object's world, and the markers there.
         let world_region = self.region.zip(self.world_from_table).map(|(r, w)| r.transformed(&w));
         let world: Option<Vec<Vec3>> = object_guess.map(|g| markers.iter().map(|p| g.transform_point3(*p)).collect());
@@ -462,12 +575,15 @@ impl SceneSplit {
         };
         let region = effective.zip(self.world_from_table).map(|(r, w)| r.transformed(&w));
         self.report.region = region.is_some();
+        if let (Some(r), Some(w), Some(guess)) = (&region, world.as_ref(), object_guess) {
+            self.judge_base(markers, &mut is_scene, r, w, guess, matching);
+        }
         for s in 0..markers.len() {
             zones[s] = if is_scene[s] {
                 Zone::Static
             } else {
                 match (&region, world.as_ref()) {
-                    (Some(r), Some(w)) => r.zone(w[s]),
+                    (Some(r), Some(w)) => self.zone_in(r, w[s]),
                     _ => Zone::Unknown,
                 }
             };
@@ -479,16 +595,142 @@ impl SceneSplit {
         let fresh_pose = self.table_frame_valid();
         for (_, p) in markers.iter().enumerate().filter(|(s, _)| fresh_pose && !is_scene[*s] && zones[*s] == Zone::Static) {
             let t = self.pose.transform_point3(*p);
-            self.follow(None, t, frame_no, true, from_layers);
+            self.follow(None, t, frame_no, true, from_layers, false);
+        }
+        self.base.missed = if self.base_undecided() && !self.measured { self.base.missed + 1 } else { 0 };
+        // Undecided ones below the top: enough of them are a rigid set of their own and wait in the
+        // scene map for the verdict. A few, or with the table's own markers to measure against, are
+        // told apart one by one ([`classify`](Self::classify)); so are those a given object map may hold.
+        let below: Vec<usize> = (0..markers.len()).filter(|&s| zones[s] == Zone::Below).collect();
+        let mut waiting = self.scene.iter().filter(|m| m.provisional).count();
+        if self.base.missed >= SET_MISSES && below.len() >= SET_MARKERS {
+            // Its markers turned out of view before others had joined it: nothing can join a set
+            // without a pose, so it would stay undecided for good.
+            self.scene.retain(|m| !m.provisional);
+            self.candidates.retain(|c| !c.provisional);
+            self.base = BaseLayer::default();
+            let here = self.world_from_table.map(|w| compose(&w, &self.pose));
+            self.restart_scene(if self.object_waits { here.as_ref() } else { object_guess });
+            waiting = 0;
+        }
+        let fresh_pose = self.table_frame_valid();
+        let as_a_set = !self.object_known && self.scene.len() - waiting < SET_MARKERS && waiting + below.len() >= SET_MARKERS;
+        if as_a_set {
+            if waiting == 0 && fresh_pose && below.len() >= SET_MARKERS {
+                // The whole set at its first sighting: on a fast turntable its outer markers move
+                // further in one frame than a second sighting is searched for, the set as one is found.
+                self.candidates.retain(|c| !c.provisional);
+                let seeds: Vec<Vec3> = below.iter().map(|&s| self.pose.transform_point3(markers[s])).collect();
+                self.add_scene_seeded(&seeds, 5.0, false, true);
+            }
+            for s in below {
+                if fresh_pose {
+                    self.follow(None, self.pose.transform_point3(markers[s]), frame_no, true, false, true);
+                }
+                zones[s] = Zone::Static;
+            }
         }
         self.promote_static();
         self.forget_old(frame_no);
         self.report.static_markers = zones.iter().filter(|z| **z == Zone::Static).count();
         self.report.object_markers = markers.len() - self.report.static_markers;
         self.report.scene_size = self.scene.len();
-        self.report.scanner_moved = self.moved;
-        self.report.scene_turn_deg = rotation_delta(&self.pose, &Transform::default()).to_degrees();
+        self.report.scanner_moved = self.moved && !self.base_undecided();
+        self.report.scene_turn_deg = rotation_delta(&self.pose, &self.anchor).to_degrees();
         zones
+    }
+
+    /// [`CarrierRegion::zone`] with what motion has shown about the markers below the top.
+    fn zone_in(&self, region: &CarrierRegion, p: Vec3) -> Zone {
+        let zone = region.zone(p);
+        let depth = region.offset - region.normal.dot(p);
+        if zone != Zone::Below {
+            zone
+        } else if self.base_turns() && depth <= self.base.turns_to_mm + region.plane_tol_mm {
+            Zone::Object
+        } else if self.base.still_from_mm.is_some_and(|from| depth >= from - region.plane_tol_mm) {
+            Zone::Static
+        } else {
+            Zone::Below
+        }
+    }
+
+    /// Decides whether the set of markers below the top stands still or turns with the object
+    /// ([`BaseLayer`]). `world`, `region`: in the object's world, `guess` world <- sensor.
+    fn judge_base(&mut self, markers: &[Vec3], is_scene: &mut [bool], region: &CarrierRegion, world: &[Vec3], guess: &Transform, matching: &MatchConfig) {
+        self.base.at_rest = false;
+        if !self.measured || !self.base_undecided() {
+            return;
+        }
+        let on_object = |s: &usize| !is_scene[*s] && matches!(region.zone(world[*s]), Zone::Object | Zone::Rim);
+        let top: Vec<Vec3> = (0..markers.len()).filter(on_object).map(|s| self.pose.transform_point3(markers[s])).collect();
+        let base = &mut self.base;
+        let Some(start) = base.start else {
+            if top.len() >= TOP_MARKERS {
+                base.start = Some(self.pose);
+                base.top = top;
+            }
+            return;
+        };
+        base.frames += 1;
+        let nearest = |p: &Vec3| base.top.iter().map(|q| q.distance(*p)).fold(f32::INFINITY, f32::min);
+        let still = top.iter().filter(|p| nearest(p) <= DECIDE_STILL_MM).count();
+        let moved = top.iter().filter(|p| nearest(p) >= DECIDE_BASELINE_MM).count();
+        let new = top.iter().filter(|p| nearest(p) >= 2.0 * DECIDE_BASELINE_MM).count();
+        base.at_rest = still >= 1 && still + new == top.len() && new <= still;
+        // The turn about the turntable's axis alone: a tilt of the scanner says nothing.
+        let axis = self.pose.rotation * (guess.rotation.conjugate() * region.normal);
+        let turned = turn_about(axis, self.pose.rotation * start.rotation.conjugate()).to_degrees() >= BASE_TURN_DEG && base.frames >= BASE_FRAMES;
+        // At rest against the top's markers: new ones that come into view belong to it as well.
+        let at_rest = still >= TOP_MARKERS && moved < still;
+        base.votes_turns = if at_rest && turned { base.votes_turns + 1 } else { 0 };
+        base.votes_still = if moved >= 3 && still <= 1 { base.votes_still + 1 } else { 0 };
+        if at_rest {
+            let new: Vec<Vec3> = top.iter().copied().filter(|p| nearest(p) >= 2.0 * DECIDE_BASELINE_MM).collect();
+            base.top.extend(new);
+        }
+        base.unsure = if at_rest || base.votes_still > 0 || top.is_empty() { 0 } else { base.unsure + 1 };
+        if base.unsure >= BASE_FRAMES {
+            // Other markers are in view on the top than at the start: compare with those from here on.
+            (base.start, base.frames, base.unsure) = (None, 0, 0);
+            return;
+        }
+        if base.votes_turns < BASE_VOTES && base.votes_still < BASE_VOTES {
+            return;
+        }
+        let turns = base.votes_turns >= BASE_VOTES;
+        // How deep the markers lie that this holds for: those of the set seen in this frame.
+        let set: Vec<Vec3> = self.scene.iter().filter(|m| m.provisional).map(|m| m.position).collect();
+        let of_the_set = |s: usize| set.iter().any(|q| q.distance(self.pose.transform_point3(markers[s])) <= matching.inlier_mm);
+        let depths = (0..markers.len()).filter(|&s| is_scene[s] && of_the_set(s)).map(|s| region.offset - region.normal.dot(world[s]));
+        if turns {
+            self.base.turns_to_mm = depths.fold(0.0, f32::max);
+            // (A marker seen only once or twice more than its seeding may be a false dot.)
+            let seen: Vec<Vec3> = self.scene.iter().filter(|m| m.provisional && m.observations >= SCENE_SIGHTINGS + 3).map(|m| m.position).collect();
+            self.base.joining = placed_by(&self.base.ties, &seen);
+            log::warn!("marker tracking: the markers {:.0} mm below the turntable top turn with the object: that top is a face of the part", self.base.turns_to_mm);
+            (0..markers.len()).filter(|&s| of_the_set(s)).collect::<Vec<_>>().into_iter().for_each(|s| is_scene[s] = false);
+            self.scene.retain(|m| !m.provisional);
+            self.candidates.retain(|c| !c.provisional);
+            self.restart_scene(Some(guess));
+        } else {
+            self.base.still_from_mm = depths.reduce(f32::min);
+            self.scene.iter_mut().for_each(|m| m.provisional = false);
+            self.candidates.iter_mut().for_each(|c| c.provisional = false);
+        }
+    }
+
+    /// The scene map lost its markers: the next ones define the scene pose again. `guess` (world <-
+    /// sensor) keeps the turntable's region in its place for a scanner that has moved since the start.
+    fn restart_scene(&mut self, guess: Option<&Transform>) {
+        self.pose = guess.zip(self.world_from_table).map_or_else(Transform::default, |(g, w)| compose(&w.inverse(), g));
+        self.anchor = self.pose;
+        self.previous = None;
+        self.moved = false;
+        self.moved_frames = 0;
+        self.measured = false;
+        self.measured_once = false;
+        self.report.scene_size = self.scene.len();
     }
 
     /// Notes the object pose of a frame (world <- sensor) the first time one is known: the
@@ -497,6 +739,37 @@ impl SceneSplit {
         if self.world_from_table.is_none() {
             self.world_from_table = Some(compose(object_pose, &self.pose.inverse()));
         }
+    }
+
+    /// A good fit of the object's map (world <- sensor), sure or not. It places the set below the top at
+    /// some spot in the object's world; fits that agree on the spot confirm each other.
+    pub fn note_fit(&mut self, object_pose: &Transform) {
+        if self.base.at_rest {
+            self.base.ties.push(compose(object_pose, &self.pose.inverse()));
+        }
+    }
+
+    /// world <- sensor of this frame from the markers below the top, if the top's rest in them in this
+    /// very frame and earlier frames have placed both ([`BaseLayer`]).
+    pub fn set_pose(&self) -> Option<Transform> {
+        if !self.base.at_rest || !self.base_undecided() {
+            return None;
+        }
+        let set: Vec<Vec3> = self.scene.iter().filter(|m| m.provisional).map(|m| m.position).collect();
+        let placed = placed_by(&self.base.ties, &set);
+        let first = self.base.ties.first().filter(|_| !placed.is_empty())?;
+        let turn = self.base.ties.iter().fold(glam::Quat::from_xyzw(0.0, 0.0, 0.0, 0.0), |sum, t| {
+            sum + if t.rotation.dot(first.rotation) < 0.0 { -t.rotation } else { t.rotation }
+        });
+        let turn = turn.normalize();
+        let mean = |points: &[Vec3]| points.iter().sum::<Vec3>() / points.len() as f32;
+        let tie = Transform::from_rotation_translation(turn, mean(&placed) - turn * mean(&set));
+        Some(compose(&tie, &self.pose))
+    }
+
+    /// Markers (world) that lay below the top and turned out to turn with the object, once.
+    pub fn take_joining(&mut self) -> Vec<Vec3> {
+        std::mem::take(&mut self.base.joining)
     }
 
     /// True if a pose of the object (world <- sensor) keeps the object where it was relative to
@@ -518,13 +791,23 @@ impl SceneSplit {
     /// Adds markers to the scene map (table frame), e.g. markers found to be static in the object
     /// map. Skips those within `merge_mm` of a scene marker.
     pub fn add_scene(&mut self, positions: &[Vec3], merge_mm: f32) {
-        self.add_scene_seeded(positions, merge_mm, false);
+        self.add_scene_seeded(positions, merge_mm, false, false);
     }
 
-    fn add_scene_seeded(&mut self, positions: &[Vec3], merge_mm: f32, from_layers: bool) {
+    /// Markers (sensor frame) below the top that a stored object map does not hold: they are the
+    /// table's.
+    pub fn note_not_on_object(&mut self, sensor: &[Vec3], frame_no: u64) {
+        if self.table_frame_valid() {
+            for p in sensor {
+                self.follow(None, self.pose.transform_point3(*p), frame_no, true, false, false);
+            }
+        }
+    }
+
+    fn add_scene_seeded(&mut self, positions: &[Vec3], merge_mm: f32, from_layers: bool, provisional: bool) {
         for p in positions {
             if !self.scene.iter().any(|m| m.position.distance(*p) <= merge_mm) {
-                self.scene.push(SceneMarker { position: *p, observations: SCENE_SIGHTINGS, from_layers });
+                self.scene.push(SceneMarker { position: *p, observations: SCENE_SIGHTINGS, from_layers, provisional });
             }
         }
         self.report.scene_size = self.scene.len();
@@ -537,19 +820,23 @@ impl SceneSplit {
     /// scene markers left the scene pose starts again from the sensor (it may have followed them).
     /// `world_region`: the region in the object's world, `world_from_table` the relation.
     fn rejudge_layer_seeds(&mut self, world_region: &CarrierRegion, world_from_table: &Transform) {
-        let keep = |p: Vec3| world_region.zone(world_from_table.transform_point3(p)) == Zone::Static;
+        let zone = |p: Vec3| world_region.zone(world_from_table.transform_point3(p));
         let before = self.scene.len();
+        // Those that may lie on the turntable under a part's foot wait for their motion.
+        for m in self.scene.iter_mut().filter(|m| m.from_layers) {
+            m.provisional = zone(m.position) == Zone::Below;
+        }
+        for c in self.candidates.iter_mut().filter(|c| c.from_layers) {
+            c.provisional = zone(c.table) == Zone::Below;
+        }
+        let keep = |p: Vec3| matches!(zone(p), Zone::Static | Zone::Below);
         self.scene.retain(|m| !m.from_layers || keep(m.position));
         self.candidates.retain(|c| !c.from_layers || keep(c.table));
         let dropped = before - self.scene.len();
         if dropped > 0 {
             log::warn!("marker tracking: {dropped} markers taken for the table from the markers' layers lie on the turntable: back to the object");
-            if self.scene.len() < 4 {
-                self.pose = Transform::default();
-                self.previous = None;
-                self.moved = false;
-                self.moved_frames = 0;
-                self.measured_once = false;
+            if self.scene.len() < SET_MARKERS {
+                self.restart_scene(None);
             }
             self.report.scene_size = self.scene.len();
         }
@@ -580,7 +867,7 @@ impl SceneSplit {
                 labels.push(Some(Label::Static));
                 continue;
             }
-            let i = self.follow(Some(w), t, frame_no, false, false);
+            let i = self.follow(Some(w), t, frame_no, false, false, false);
             let label = i.and_then(|i| self.candidates[i].label);
             if let (Some(i), Some(Label::Static)) = (i, label) {
                 let c = self.candidates.swap_remove(i);
@@ -606,7 +893,7 @@ impl SceneSplit {
 
     /// Updates (or starts) the candidate for one sighting; returns its index. `world` is `None`
     /// for a static-by-geometry marker (followed in the table frame only).
-    fn follow(&mut self, world: Option<Vec3>, table: Vec3, frame_no: u64, geometry_static: bool, from_layers: bool) -> Option<usize> {
+    fn follow(&mut self, world: Option<Vec3>, table: Vec3, frame_no: u64, geometry_static: bool, from_layers: bool, provisional: bool) -> Option<usize> {
         const MERGE_MM: f32 = 5.0;
         let near = self
             .candidates
@@ -632,6 +919,7 @@ impl SceneSplit {
                         // world track here.
                         c.geometry_static = false;
                         c.from_layers = false;
+                        c.provisional = false;
                         c.world0 = w;
                         c.world = w;
                         c.table0 = table;
@@ -670,6 +958,7 @@ impl SceneSplit {
                     label: None,
                     geometry_static,
                     from_layers,
+                    provisional,
                 });
                 self.candidates.len() - 1
             }
@@ -682,9 +971,9 @@ impl SceneSplit {
         while i < self.candidates.len() {
             let c = &self.candidates[i];
             if c.geometry_static && c.sightings >= SCENE_SIGHTINGS {
-                let (p, from_layers) = (c.table, c.from_layers);
+                let (p, from_layers, provisional) = (c.table, c.from_layers, c.provisional);
                 self.candidates.swap_remove(i);
-                self.add_scene_seeded(&[p], 5.0, from_layers);
+                self.add_scene_seeded(&[p], 5.0, from_layers, provisional);
             } else {
                 i += 1;
             }
@@ -694,6 +983,23 @@ impl SceneSplit {
     fn forget_old(&mut self, frame_no: u64) {
         self.candidates.retain(|c| frame_no.saturating_sub(c.last_frame) <= CANDIDATE_GAP_FRAMES);
     }
+}
+
+/// The part of `turn` that is about the unit vector `axis`, radians.
+fn turn_about(axis: Vec3, turn: glam::Quat) -> f32 {
+    let half = axis.dot(turn.xyz()).atan2(turn.w).abs();
+    2.0 * half.min(std::f32::consts::PI - half)
+}
+
+/// `points` moved by the mean of `ties`; none if there are too few or they do not agree.
+fn placed_by(ties: &[Transform], points: &[Vec3]) -> Vec<Vec3> {
+    if ties.len() < TIE_FRAMES {
+        return Vec::new();
+    }
+    let mean = |p: &Vec3| ties.iter().map(|t| t.transform_point3(*p)).sum::<Vec3>() / ties.len() as f32;
+    let placed: Vec<Vec3> = points.iter().map(mean).collect();
+    let agree = points.iter().zip(&placed).all(|(p, q)| ties.iter().filter(|t| t.transform_point3(*p).distance(*q) > TIE_SPREAD_MM).count() * 5 <= ties.len());
+    if agree { placed } else { Vec::new() }
 }
 
 /// The turntable top from the markers alone (table frame, the sensor at the origin): two parallel
@@ -720,7 +1026,7 @@ pub fn marker_layers(points: &[Vec3]) -> Option<CarrierRegion> {
     }
     let top = if normal.dot(c1) > normal.dot(c2) { c1 } else { c2 };
     // The cylinder is wide: the height says turntable or table, motion the rest.
-    Some(CarrierRegion { normal, offset: normal.dot(top), center: top, radius_mm: 1000.0, height_mm: 1000.0, plane_tol_mm: (gap / 2.5).min(3.0) })
+    Some(CarrierRegion { normal, offset: normal.dot(top), center: top, radius_mm: 1000.0, height_mm: 1000.0, plane_tol_mm: (gap / 2.5).min(3.0), base_mm: 0.0 })
 }
 
 const LAYER_INLIER_MM: f32 = 1.0;
@@ -773,7 +1079,7 @@ mod tests {
     use super::*;
 
     fn region() -> CarrierRegion {
-        CarrierRegion { normal: Vec3::Z, offset: 0.0, center: Vec3::ZERO, radius_mm: 110.0, height_mm: 150.0, plane_tol_mm: 3.0 }
+        CarrierRegion { normal: Vec3::Z, offset: 0.0, center: Vec3::ZERO, radius_mm: 110.0, height_mm: 150.0, plane_tol_mm: 3.0, base_mm: 0.0 }
     }
 
     #[test]
@@ -783,11 +1089,117 @@ mod tests {
         assert_eq!(r.zone(Vec3::new(10.0, 20.0, 40.0)), Zone::Object, "a sticker on the object");
         assert_eq!(r.zone(Vec3::new(140.0, 0.0, -8.0)), Zone::Static, "the table, 8 mm lower");
         assert_eq!(r.zone(Vec3::new(40.0, 0.0, -8.0)), Zone::Static, "below the top even inside");
+        let foot = CarrierRegion { base_mm: 12.0, ..r };
+        assert_eq!(foot.zone(Vec3::new(140.0, 0.0, -12.5)), Zone::Below, "on the turntable, if the top is a foot's");
+        assert_eq!(foot.zone(Vec3::new(140.0, 0.0, -20.0)), Zone::Static, "below the foot: the table in any case");
         assert_eq!(r.zone(Vec3::new(150.0, 0.0, 0.5)), Zone::Rim, "level with the top, outside the cylinder: a big turntable's rim");
         assert_eq!(r.zone(Vec3::new(150.0, 0.0, 20.0)), Zone::Unclear, "above the top, outside the cylinder");
         let moved = r.transformed(&Transform::from_rotation_translation(glam::Quat::from_rotation_x(0.3), Vec3::new(5.0, 6.0, 7.0)));
         let p = Transform::from_rotation_translation(glam::Quat::from_rotation_x(0.3), Vec3::new(5.0, 6.0, 7.0)).transform_point3(Vec3::new(140.0, 0.0, -8.0));
         assert_eq!(moved.zone(p), Zone::Static, "a moved region keeps its zones");
+    }
+
+    /// Six stickers on a round top (world z = 0) and seven 12 mm below it, further out, seen by a scanner
+    /// 300 mm above. In each frame: how far the top, the low ones and the scanner have turned about
+    /// the axis, degrees.
+    struct Layers {
+        split: SceneSplit,
+        frame: u64,
+    }
+
+    impl Layers {
+        fn top() -> Vec<Vec3> {
+            [(70.0, 0.1), (95.0, 1.2), (80.0, 2.1), (100.0, 3.3), (75.0, 4.4), (90.0, 5.4)].iter().map(|&(r, a): &(f32, f32)| Vec3::new(r * a.cos(), r * a.sin(), 0.0)).collect()
+        }
+
+        fn low() -> Vec<Vec3> {
+            [(130.0, 0.4), (155.0, 1.1), (142.0, 2.3), (170.0, 2.9), (136.0, 4.0), (150.0, 4.9), (163.0, 5.9)].iter().map(|&(r, a): &(f32, f32)| Vec3::new(r * a.cos(), r * a.sin(), -12.0)).collect()
+        }
+
+        fn new() -> Self {
+            let mut split = SceneSplit::new();
+            split.set_region(Some(CarrierRegion { base_mm: 12.0, offset: -300.0, center: Vec3::new(0.0, 0.0, -300.0), ..region() }));
+            Self { split, frame: 0 }
+        }
+
+        /// The zones of the top's and of the low stickers, and the true world <- sensor.
+        fn see(&mut self, top: f32, low: f32, scanner: f32) -> (Vec<Zone>, Vec<Zone>, Transform) {
+            self.frame += 1;
+            let turn = |deg: f32| glam::Quat::from_rotation_z(deg.to_radians());
+            let room = Transform::from_rotation_translation(turn(scanner), Vec3::Z * 300.0);
+            let seen = |points: Vec<Vec3>, deg: f32| points.into_iter().map(move |p| room.inverse().transform_point3(turn(deg) * p)).collect::<Vec<_>>();
+            let truth = compose(&Transform::from_rotation_translation(turn(-top), Vec3::ZERO), &room);
+            let markers = [seen(Self::top(), top), seen(Self::low(), low)].concat();
+            let zones = self.split.separate(&markers, &MatchConfig::default(), self.frame, Some(&truth));
+            self.split.note_object_pose(&truth);
+            self.split.note_fit(&truth);
+            (zones[..6].to_vec(), zones[6..].to_vec(), truth)
+        }
+    }
+
+    /// Review of 2026-12-23: the plane lay on a part's round foot, and the stickers on the turntable
+    /// below it were taken for the still table's for the whole pass.
+    #[test]
+    fn markers_below_a_foot_wait_until_a_long_turn_shows_that_they_turn() {
+        let mut layers = Layers::new();
+        for k in 0..29 {
+            let deg = 3.0 * k as f32;
+            let (top, low, truth) = layers.see(deg, deg, 0.0);
+            assert!(top.iter().all(|z| *z == Zone::Object), "{deg} deg: {top:?}");
+            assert!(low.iter().all(|z| *z == Zone::Static), "{deg} deg, kept out of the object: {low:?}");
+            assert!(layers.split.base_undecided() && !layers.split.base_turns());
+            if k > 5 {
+                // At rest against the top's: they place the object all the same.
+                let pose = layers.split.set_pose().expect("a pose from the set");
+                assert!(pose.translation.distance(truth.translation) < 0.2 && rotation_delta(&pose, &truth).to_degrees() < 0.1, "{deg} deg: {pose:?}");
+            }
+        }
+        for k in 29..36 {
+            layers.see(3.0 * k as f32, 3.0 * k as f32, 0.0);
+        }
+        assert!(layers.split.base_turns() && !layers.split.base_undecided());
+        let joining = layers.split.take_joining();
+        assert_eq!(joining.len(), 7);
+        assert!(Layers::low().iter().all(|p| joining.iter().any(|q| q.distance(*p) < 0.3)), "{joining:?}");
+        let (_, low, _) = layers.see(108.0, 108.0, 0.0);
+        assert!(low.iter().all(|z| *z == Zone::Object), "{low:?}");
+    }
+
+    #[test]
+    fn markers_on_the_still_table_never_belong_to_a_disc_above_them() {
+        let mut layers = Layers::new();
+        for k in 0..60 {
+            let deg = 2.0 * k as f32;
+            let (top, low, _) = layers.see(deg, 0.0, 0.0);
+            assert!(top.iter().all(|z| *z == Zone::Object) && low.iter().all(|z| *z == Zone::Static), "{deg} deg: {top:?} {low:?}");
+            assert!(layers.split.set_pose().is_none() || deg == 0.0, "{deg} deg: the still table must not place the object");
+        }
+        assert!(!layers.split.base_undecided() && !layers.split.base_turns());
+        assert_eq!(layers.split.scene_positions().len(), 7);
+    }
+
+    /// A turntable that has not started yet, and a scanner held in the hand that moves around it by
+    /// 40 degrees: against the sensor everything turns.
+    #[test]
+    fn a_scanner_moving_around_a_turntable_at_rest_proves_nothing() {
+        let mut layers = Layers::new();
+        for k in 0..80 {
+            let scanner = 20.0 * (k as f32 * 0.1).sin();
+            let (_, low, truth) = layers.see(0.0, 0.0, scanner);
+            assert!(low.iter().all(|z| *z == Zone::Static), "frame {k}: {low:?}");
+            if let Some(pose) = layers.split.set_pose() {
+                assert!(rotation_delta(&pose, &truth).to_degrees() < 0.1);
+            }
+        }
+        assert!(layers.split.base_undecided() && !layers.split.base_turns(), "nothing is decided yet");
+        for k in 1..40 {
+            let (_, low, truth) = layers.see(2.0 * k as f32, 0.0, 20.0 * (8.0 + k as f32 * 0.1).sin());
+            assert!(low.iter().all(|z| *z == Zone::Static), "frame {k} of the turn: {low:?}");
+            if let Some(pose) = layers.split.set_pose() {
+                assert!(rotation_delta(&pose, &truth).to_degrees() < 1.0, "frame {k} of the turn");
+            }
+        }
+        assert!(!layers.split.base_undecided() && !layers.split.base_turns(), "the table's");
     }
 
     #[test]
@@ -877,7 +1289,7 @@ mod tests {
 
         // The depth finds the real turntable top (y = 300): it replaces the markers' region, and
         // once its top carries three markers the layer-seeded scene markers on it leave the scene.
-        let depth = CarrierRegion { normal: -Vec3::Y, offset: -300.0, center: Vec3::new(60.0, 300.0, 0.0), radius_mm: 150.0, height_mm: 120.0, plane_tol_mm: 3.0 };
+        let depth = CarrierRegion { normal: -Vec3::Y, offset: -300.0, center: Vec3::new(60.0, 300.0, 0.0), radius_mm: 150.0, height_mm: 120.0, plane_tol_mm: 3.0, base_mm: 0.0 };
         split.set_region(Some(depth));
         let zones = split.separate(&markers, &cfg, 4, Some(&Transform::default()));
         assert!(zones.iter().all(|z| *z == Zone::Object), "turntable and box top are the object's: {zones:?}");
@@ -934,7 +1346,7 @@ mod tests {
         // later 5 mm.
         // (Irregular, as stickers are: a lattice lets a shifted copy of itself match.)
         let table: Vec<Vec3> = [(-62.0, -41.0), (-27.0, -12.0), (4.0, -37.0), (41.0, 3.0), (77.0, -29.0), (118.0, -8.0)].iter().map(|&(x, z)| Vec3::new(x, 310.0, z)).collect();
-        let region = CarrierRegion { normal: -Vec3::Y, offset: -300.0, center: Vec3::new(60.0, 300.0, 0.0), radius_mm: 40.0, height_mm: 120.0, plane_tol_mm: 3.0 };
+        let region = CarrierRegion { normal: -Vec3::Y, offset: -300.0, center: Vec3::new(60.0, 300.0, 0.0), radius_mm: 40.0, height_mm: 120.0, plane_tol_mm: 3.0, base_mm: 0.0 };
         // Three turntable stickers on the top inside the cylinder confirm the region.
         let top = [Vec3::new(50.0, 300.0, 0.0), Vec3::new(75.0, 300.0, 10.0), Vec3::new(60.0, 300.0, -25.0)];
         let cfg = MatchConfig::default();

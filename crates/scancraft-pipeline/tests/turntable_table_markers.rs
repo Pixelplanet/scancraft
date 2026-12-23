@@ -263,6 +263,18 @@ fn assert_follows_from(name: &str, r: &Run, deg: f32, mm: f32, max_lost: usize, 
     assert!(r.map.0 >= 8 && r.map.1 <= 1, "{name}: map {}+{} (turntable stickers + others)", r.map.0, r.map.1);
 }
 
+/// Points off the turntable that are not on the side of its own disc (radius 105 mm, 8 mm high): on the
+/// static table, on the wall. A marker pass on depth images keeps the disc
+/// (`TurntableRegion::base`): it could be the round foot of a part, and it is in its place. Its side
+/// has a limit of its own.
+fn off_the_disc(name: &str, r: &Run) -> f32 {
+    let off = r.points.iter().filter(|p| p.z < -3.0 || p.x.hypot(p.y) > 107.0);
+    let (side, other): (Vec<Vec3>, Vec<Vec3>) = off.copied().partition(|p| (p.x.hypot(p.y) - 105.0).abs() < 2.0 && (-9.0..0.5).contains(&p.z));
+    println!("{name}: {} points, {} on the side of the disc, {} off the disc", r.points.len(), side.len(), other.len());
+    assert!(side.len() * 100 < 3 * r.points.len(), "{name}: {} points on the side of the disc", side.len());
+    other.len() as f32 / r.points.len() as f32
+}
+
 #[test]
 fn review_non_fixed_lines_cannot_start_the_object_model() {
     use scancraft_slam::{PoseHint, HintKind};
@@ -298,7 +310,8 @@ fn auto_restarts_from_a_clean_model_and_follows_the_part() {
         let run = pass(&s, mode, laser, TurntableMode::Auto);
         assert!(run.overlay.as_ref().is_some_and(|o| o.sets.is_some()), "never switched");
         assert_follows("automatic", &run, 1., 5., 2);
-        assert!(run.table_share == 0., "static share {}", run.table_share);
+        let share = if laser { run.table_share } else { off_the_disc("automatic", &run) };
+        assert!(share == 0., "static share {share}");
     }
     let hand = pass(&s, TrackingMode::Marker, false, TurntableMode::HandheldFreeform);
     assert!(hand.overlay.is_some_and(|o| o.sets.is_none()));
@@ -348,7 +361,8 @@ fn marker_tracking_follows_the_turntable_with_more_table_markers_than_turntable_
         for motion in [TurntableMode::TurntableContinuous, TurntableMode::TurntableStep] {
             let r = pass(&s, tracking, false, motion);
             assert_follows(&format!("{tracking:?} {motion:?} Full-field"), &r, 0.8, 5.0, 0);
-            assert!(r.table_share < 0.005, "only the turntable's object is fused ({:.1} % off it)", 100.0 * r.table_share);
+            let share = off_the_disc("Full-field", &r);
+            assert!(share < 0.005, "only the turntable and its object are fused ({:.1} % off it)", 100.0 * share);
             let sets = r.overlay.and_then(|o| o.sets).expect("the overlay reports the marker groups");
             assert!(sets.table >= 5 && sets.table_known >= 8, "table markers recognised: {sets:?}");
             assert!(!sets.scanner_moved, "a tripod does not move");

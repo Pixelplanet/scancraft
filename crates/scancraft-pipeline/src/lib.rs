@@ -510,6 +510,10 @@ impl PoseEstimator for scancraft_markers::MarkerTracker {
         scancraft_markers::MarkerTracker::estimate(self, frame, last_pose)
     }
 
+    fn observe(&mut self, _frame: &SensorFrame, status: &TrackingStatus) {
+        self.note_model((status.state != TrackingState::Idle).then_some(status.state != TrackingState::Lost));
+    }
+
     /// Repeated IR pairs carry no marker information; registering them by geometry alone fails
     /// on the dark, sparse surfaces typical around markers and made the state flicker
     /// Tracking/Lost on every other frame (replay of a real scan, 2026-11-01).
@@ -551,6 +555,7 @@ impl PoseEstimator for scancraft_markers::MarkerTracker {
                 radius_mm: r.radius_mm,
                 height_mm: r.height_mm,
                 plane_tol_mm: r.plane_margin_mm,
+                base_mm: r.base.map_or(0.0, |b| b.depth_mm),
             }),
         );
     }
@@ -1160,6 +1165,15 @@ impl PassPipeline {
         // Locating by markers (Continue Pass, Same Position with the set-up's markers): only a
         // fixed marker pose places the scanner, never a surface fit of a partial view.
         let waits_for_map = waits_for_map || (self.pose_leads && tracker.is_locating() && !fixed);
+        // Turntable capture: stickers in view may turn with the object or stand still beside it. While
+        // that is open they give no pose, and the shape alone would let a round foot slide.
+        let waits_for_map = waits_for_map || (!fixed && self.pose.as_ref().and_then(|p| p.marker_tracker()).is_some_and(|m| m.turntable_undecided()));
+        // What lies under the turntable's plane is in the model too: a round disc, which looks the same
+        // at every angle. A frame that shows no known marker would slide around on it (11.8 degrees
+        // after five dropped frames, review of 2026-12-23): better lost than guessed.
+        let keeps_disc = self.depth.turntable_region().is_some_and(|r| r.base.is_some());
+        let has_map = |m: &scancraft_markers::MarkerTracker| !m.map().lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        let waits_for_map = waits_for_map || (hint.is_none() && keeps_disc && self.pose.as_ref().and_then(|p| p.marker_tracker()).is_some_and(has_map));
         // Turntable capture: a strong fixed pose from colour features must pass the
         // tracker's visibility-conflict check before it is fused, so a pose taken
         // from the static background cannot enter the model as "no motion".

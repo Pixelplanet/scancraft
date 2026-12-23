@@ -592,6 +592,25 @@ pub fn state_name(state: scancraft_slam::TrackingState) -> &'static str {
 mod sanitize_tests {
     use super::*;
 
+    /// The record says what was kept below the turntable's plane, and that nothing was.
+    #[test]
+    fn the_record_names_the_body_kept_under_the_turntable_plane() {
+        let config = ScanConfig { turntable_mode: scancraft_driver::TurntableMode::TurntableContinuous, ..ScanConfig::default() };
+        let region = scancraft_pipeline::TurntableRegion {
+            normal: glam::Vec3::Z,
+            offset: 5.0,
+            center: glam::Vec3::new(0.0, 0.0, 5.0),
+            radius_mm: 80.0,
+            height_mm: 120.0,
+            plane_margin_mm: 3.0,
+            base: Some(scancraft_pipeline::RegionBase { depth_mm: 12.5, radius_mm: 105.0 }),
+        };
+        let json = turntable_json(&config, Some(region));
+        assert_eq!(json["region"]["base"], serde_json::json!({ "depth_mm": 12.5, "radius_mm": 105.0 }));
+        let json = turntable_json(&config, Some(scancraft_pipeline::TurntableRegion { base: None, ..region }));
+        assert!(json["region"]["base"].is_null() && json["region"]["radius_mm"] == 80.0);
+    }
+
     #[test]
     fn a_usb_link_keeps_no_plain_serial() {
         let serial = "D00000000B0S00E1B";
