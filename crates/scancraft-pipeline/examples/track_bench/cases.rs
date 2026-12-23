@@ -1264,6 +1264,11 @@ pub fn run_pass<'a>(
         let start = Instant::now();
         let status = pipeline.process(&frame, &mut tracker);
         times_ms.push((k, start.elapsed().as_secs_f64() * 1000.0));
+        for (frame, _, pose) in tracker.take_settled_frames() {
+            if let Some(previous) = outcomes.get_mut(frame as usize - 1) {
+                *previous = Outcome::Tracked(Pose::of(&pose));
+            }
+        }
         if let Some(s) = &status {
             diagnostics[k] = format!("{},{:.4},{:.4},{}", s.inliers, s.rmse_mm, s.visibility_conflict,
                 tracker.last_fit().loss_reason.unwrap_or_default());

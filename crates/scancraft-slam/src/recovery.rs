@@ -107,6 +107,7 @@ pub(super) fn evidence(r: &AlignResult, conflict: f32, noise: f32) -> f32 {
 }
 
 pub(super) struct Refusal {
+    places: Vec<Fit>,
     pub reason: &'static str,
     pub inliers: usize,
     pub rmse: f32,
@@ -116,6 +117,7 @@ pub(super) struct Refusal {
 impl Default for Refusal {
     fn default() -> Self {
         Self {
+            places: Vec::new(),
             reason: "no_fit",
             inliers: 0,
             rmse: f32::INFINITY,
@@ -127,6 +129,7 @@ impl Default for Refusal {
 impl Refusal {
     fn set(&mut self, fit: &AlignResult, conflict: f32, reason: &'static str) {
         *self = Self {
+            places: std::mem::take(&mut self.places),
             reason,
             inliers: fit.inliers,
             rmse: fit.rmse_mm,
@@ -237,6 +240,9 @@ impl Tracker {
         let now = self.frame_time_ms?;
         let stale = now.saturating_sub(ms) > STALE_POSE_MS;
         let mut starts = vec![last];
+        if stale {
+            starts.extend(self.returns.places.iter().map(|p| p.last));
+        }
         starts.extend(self.recent.predict(now, 2));
         starts.extend(self.recent.predict(now, MIN_SUPPORT_HISTORY));
         starts.extend(self.hint.map(|h| h.pose));
@@ -334,7 +340,7 @@ impl Tracker {
             }
         }
         fits.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let &(score, best, reverse) = fits.first()?;
+        let &(score, best, _) = fits.first()?;
         refusal.set(
             &best,
             self.visibility_conflict(&best.pose, depth.0, depth.1),
@@ -343,58 +349,301 @@ impl Tracker {
         // Never allow multiple starts converging to the same basin to
         // outvote a distinct explanation. Two standard errors at p=0.5.
         let uncertainty = 1. / (sample.len() as f32).sqrt();
-        if fits
-            .iter()
-            .skip(1)
-            .any(|(s, fit, _)| score - s <= uncertainty && !self.same_fit(&best.pose, &fit.pose))
+        if !stale
+            && fits.iter().skip(1).any(|(s, fit, _)| {
+                score - s <= uncertainty && !self.same_fit(&best.pose, &fit.pose)
+            })
         {
             return None;
         }
-        let fit = point_to_plane::settled(
-            source,
-            target,
-            best.pose,
-            &self.config.gates_mm,
-            self.config.iterations_per_gate,
-        );
-        let c = self.visibility_conflict(&fit.pose, depth.0, depth.1);
-        refusal.set(&fit, c.max(reverse), "conflict");
-        if c.max(reverse) > self.return_conflict_limit(now.saturating_sub(ms), sample.len()) {
-            return None;
-        }
-        let floor = if large_pose_step(&last, &fit.pose) {
-            self.registration_limit.max(self.reference_limit())
-        } else {
-            self.registration_limit
-        };
-        refusal.reason =
-            if fit.inliers < floor || fit.inlier_ratio < self.config.relocalize_min_inlier_ratio {
+        let mut refined: Vec<Transform> = Vec::new();
+        for (_, best, reverse) in fits {
+            if !refined.is_empty() && (!stale || refined.len() == 3) {
+                break;
+            }
+            if refined.iter().any(|p| self.same_fit(p, &best.pose)) {
+                continue;
+            }
+            refined.push(best.pose);
+            let fit = point_to_plane::settled(
+                source,
+                target,
+                best.pose,
+                &self.config.gates_mm,
+                self.config.iterations_per_gate,
+            );
+            let c = self.visibility_conflict(&fit.pose, depth.0, depth.1);
+            if refusal.places.is_empty()
+                && (refusal.reason == "ambiguous" || fit.inliers >= refusal.inliers)
+            {
+                refusal.set(&fit, c.max(reverse), "conflict");
+            }
+            if stale && fit.rmse_mm > self.returns.limit() {
+                if refusal.places.is_empty() {
+                    refusal.reason = "residual";
+                }
+                continue;
+            }
+            if c.max(reverse) > self.return_conflict_limit(now.saturating_sub(ms), sample.len()) {
+                continue;
+            }
+            let floor = if large_pose_step(&last, &fit.pose) {
+                self.registration_limit.max(self.reference_limit())
+            } else {
+                self.registration_limit
+            };
+            let reason = if fit.inliers < floor
+                || fit.inlier_ratio < self.config.relocalize_min_inlier_ratio
+            {
                 "support"
             } else if c > self.config.relocalize_max_visibility_conflict {
                 "conflict"
             } else {
                 "inconsistent"
             };
-        if fit.inliers < floor
-            || fit.inlier_ratio
-                < self
+            if fit.inliers < floor
+                || fit.inlier_ratio
+                    < self
+                        .config
+                        .relocalize_min_inlier_ratio
+                        .max(self.config.min_inlier_ratio)
+                || fit.rmse_mm > noise
+                || c > self
                     .config
-                    .relocalize_min_inlier_ratio
-                    .max(self.config.min_inlier_ratio)
-            || fit.rmse_mm > noise
-            || c > self
-                .config
-                .relocalize_max_visibility_conflict
-                .min(self.config.max_visibility_conflict)
-            || self.quick_jump(&fit.pose)
-            || !self.imu_consistent(&fit.pose)
-            || !self.colour_consistent(&fit.pose)
-            || !self.same_fit(&best.pose, &fit.pose)
-            || (self.unconfirmed.is_some() && !self.follows_tentative(&fit.pose))
+                    .relocalize_max_visibility_conflict
+                    .min(self.config.max_visibility_conflict)
+                || self.quick_jump(&fit.pose)
+                || !self.imu_consistent(&fit.pose)
+                || !self.colour_consistent(&fit.pose)
+                || !self.same_fit(&best.pose, &fit.pose)
+                || (!stale && self.unconfirmed.is_some() && !self.follows_tentative(&fit.pose))
+            {
+                if refusal.places.is_empty() {
+                    refusal.reason = reason;
+                }
+                continue;
+            }
+            refusal.places.push(Fit {
+                result: fit,
+                conflict: c,
+                score: evidence(&fit, c.max(reverse), noise),
+            });
+        }
+        refusal.places.sort_by(|a, b| b.score.total_cmp(&a.score));
+        if let Some(first) = refusal.places.first().copied() {
+            // On a partial view the fraction beyond the older map
+            // cannot rule out a second place. Keep every distinct fit
+            // that passed support, visibility and residual checks.
+            Some((first.result, first.conflict))
+        } else {
+            None
+        }
+    }
+}
+// Every branch is evaluated against the unchanged pre-loss model.
+// Only the winning branch can reach store_frame.
+#[derive(Clone, Copy)]
+struct Fit {
+    result: AlignResult,
+    conflict: f32,
+    score: f32,
+}
+
+type Points = Vec<(Vec3, Vec3)>;
+struct Held {
+    frame: Option<u64>,
+    imu: Option<ImuSample>,
+    points: Points,
+    registration: Points,
+    masked: Option<Points>,
+    depth: DepthMap,
+}
+
+struct Place {
+    first: Transform,
+    last: Transform,
+    // At most one observation per distinct keyframe view. Rivals
+    // share sensor data but each owns its pose and fit diagnostics.
+    held: Vec<(std::sync::Arc<Held>, Fit)>,
+}
+
+#[derive(Default)]
+pub(super) struct Returns {
+    places: Vec<Place>,
+    ready: Vec<(std::sync::Arc<Held>, Fit)>,
+    residuals: VecDeque<(f32, usize)>,
+    pub(super) locate_rivals: Vec<Transform>,
+    last_time: Option<u64>,
+}
+
+impl Returns {
+    pub(super) fn cancel_release(&mut self) {
+        self.ready.clear();
+    }
+
+    pub(super) fn clear_pending(&mut self) {
+        self.places.clear();
+        self.ready.clear();
+        self.last_time = None;
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        !self.places.is_empty()
+    }
+
+    pub(super) fn record(&mut self, rmse: f32, count: usize) {
+        if !rmse.is_finite() || count == 0 {
+            return;
+        }
+        if self.residuals.len() == SUPPORT_HISTORY {
+            self.residuals.pop_front();
+        }
+        self.residuals.push_back((rmse, count));
+    }
+
+    fn limit(&self) -> f32 {
+        if self.residuals.len() < MIN_SUPPORT_HISTORY {
+            return f32::INFINITY;
+        }
+        let mut errors: Vec<_> = self.residuals.iter().map(|x| x.0).collect();
+        let mid = errors.len() / 2;
+        let median = *errors.select_nth_unstable_by(mid, f32::total_cmp).1;
+        for v in &mut errors {
+            *v = (*v - median).abs();
+        }
+        let mad = *errors.select_nth_unstable_by(mid, f32::total_cmp).1;
+        // A three-sigma upper fence using robust historical scatter.
+        // Never assume a more precise RMS than its sampling error.
+        let n = self.residuals.iter().map(|x| x.1).min().unwrap_or(1);
+        median + 3. * (1.4826 * mad).max(median / (2. * n as f32).sqrt())
+    }
+}
+
+impl Tracker {
+    fn new_view(&self, first: &Transform, next: &Transform, pivot: Vec3) -> bool {
+        // Require motion at the measured surface, not translation of
+        // a distant coordinate origin. One keyframe baseline is the
+        // minimum separation already used to admit independent views.
+        first
+            .transform_point3(pivot)
+            .distance(next.transform_point3(pivot))
+            >= self.config.keyframe_translation_mm
+            || first.rotation.angle_between(next.rotation) >= self.config.keyframe_rotation_rad
+    }
+
+    pub(super) fn choose_return(
+        &mut self,
+        oriented: &[(Vec3, Vec3)],
+        source: &[(Vec3, Vec3)],
+        depth: &DepthMap,
+        refusal: &mut Refusal,
+    ) -> Option<(AlignResult, f32)> {
+        let now = self.frame_time_ms?;
+        let (_, previous) = self.last_accepted?;
+        if self
+            .returns
+            .last_time
+            .is_some_and(|then| now <= then || now - then > STALE_POSE_MS)
         {
+            self.returns.clear_pending();
+        }
+        let mut old = std::mem::take(&mut self.returns.places);
+        self.returns.last_time = Some(now);
+        let pivot = source.iter().map(|(p, _)| *p).sum::<Vec3>() / source.len() as f32;
+        let mut frame = None;
+        let mut next = Vec::new();
+        let mut winner = None;
+        let mut moved = false;
+        for candidate in refusal.places.drain(..) {
+            let pose = candidate.result.pose;
+            let prior = old.iter().position(|p| self.same_fit(&p.last, &pose));
+            let mut place = if let Some(i) = prior {
+                old.swap_remove(i)
+            } else {
+                Place {
+                    first: pose,
+                    last: pose,
+                    held: Vec::new(),
+                }
+            };
+            if winner.is_none() {
+                // A cropped close-up can re-establish tracking at the old
+                // pose without placing new geometry. The weak-origin hold
+                // still prevents storage until support recovers.
+                let close = !large_pose_step(&previous, &pose)
+                    && candidate.result.inliers < self.reference_limit();
+                moved = prior.is_some() && (close || self.new_view(&place.first, &pose, pivot));
+                winner = Some(candidate);
+            }
+            place.last = pose;
+            if !self.track_only
+                && place.held.len() < MIN_SUPPORT_HISTORY
+                && place
+                    .held
+                    .last()
+                    .is_none_or(|(_, f)| self.new_view(&f.result.pose, &pose, pivot))
+            {
+                let sensor = frame.get_or_insert_with(|| {
+                    std::sync::Arc::new(Held {
+                        frame: self.fusion_frame,
+                        imu: self.latest_imu,
+                        points: oriented.to_vec(),
+                        registration: source.to_vec(),
+                        masked: self.fusion_points.clone(),
+                        depth: depth.clone(),
+                    })
+                });
+                place.held.push((sensor.clone(), candidate));
+            }
+            next.push(place);
+        }
+        self.returns.places = next;
+        let winner = winner?;
+        if self.returns.places.len() > 1 || !moved {
+            refusal.set(
+                &winner.result,
+                winner.conflict,
+                if self.returns.places.len() > 1 {
+                    "ambiguous"
+                } else {
+                    "waiting_for_movement"
+                },
+            );
             return None;
         }
-        Some((fit, c))
+        let mut place = self.returns.places.pop()?;
+        // Never enqueue the current frame twice. The ordinary path
+        // handles it after the final motion and slide checks.
+        if let Some(frame) = frame {
+            place
+                .held
+                .retain(|(f, _)| !std::sync::Arc::ptr_eq(f, &frame));
+        }
+        self.returns.ready = place.held;
+        Some((winner.result, winner.conflict))
+    }
+
+    pub(super) fn release_return(&mut self) {
+        let previous = (self.current_pose, self.latest_imu, self.fusion_frame);
+        for (frame, fit) in std::mem::take(&mut self.returns.ready) {
+            self.current_pose = fit.result.pose;
+            self.latest_imu = frame.imu;
+            self.fusion_frame = frame.frame;
+            let mask = std::mem::replace(&mut self.fusion_points, frame.masked.clone());
+            let id = self.store_frame(
+                &frame.points,
+                &frame.registration,
+                fit.result.rmse_mm,
+                fit.conflict,
+                Some(&frame.depth),
+                true,
+            );
+            self.fusion_points = mask;
+            if let Some(index) = frame.frame {
+                self.settled_frames.push((index, id, fit.result.pose));
+            }
+        }
+        (self.current_pose, self.latest_imu, self.fusion_frame) = previous;
     }
 }
 

@@ -659,6 +659,8 @@ pub struct Tracker {
     /// Pose change between the last two accepted frames (world frame), for prediction.
     velocity: Transform,
     recent: recovery::History,
+    returns: recovery::Returns,
+    settled_frames: Vec<(u64,u64,Transform)>,
     registration_model: VoxelMap,
     /// The display surface, merged on a background thread (`fusion.rs`).
     fused: fusion::Fusion,
@@ -774,6 +776,8 @@ impl Tracker {
             state: TrackingState::Idle,
             velocity: Transform::default(),
             recent: recovery::History::default(),
+            returns: recovery::Returns::default(),
+            settled_frames: Vec::new(),
             lost_frames: 0,
             latest_imu: None,
             imu_at_pose: None,
@@ -939,11 +943,11 @@ impl Tracker {
 
     /// True while the last frame re-located the tracker but the next frame has not confirmed
     /// it yet: `current_pose` (and therefore [`predicted_pose`](Self::predicted_pose)) is the
-    /// re-location, `lost_frames` is not reset yet, and nothing has been fused from it. A
+    /// re-location (or the last accepted pose during a multi-view search), `lost_frames` is not reset yet, and nothing has been fused from it. A
     /// depth source that crops at the predicted pose must use that pose (not dead reckoning
     /// from before the loss) and keep the crop widened, not dropped, for this frame.
     pub fn has_unconfirmed(&self) -> bool {
-        self.unconfirmed.is_some()
+        self.unconfirmed.is_some() || self.returns.pending()
     }
 
     /// Turntable colour hand-over gate: while `on`, a fixed pose with a visibility conflict
@@ -994,13 +998,20 @@ impl Tracker {
             self.weak_origin = None;
             self.slide_hold_ms = None;
             self.last_accepted = None;
+            self.returns = recovery::Returns::default();
         }
+        self.settled_frames.clear();
         self.frame_time_ms = Some(device_ms);
         self.fusion_frame = self.report_fusion_frames.then_some(frame_index);
         self.colour_pose = colour_pose;
         self.registration_limit = 0;
         self.recovery_log = None;
         self.confirmed_relocation = false;
+    }
+
+    /// Poses that became safe to store after their original input.
+    pub fn take_settled_frames(&mut self) -> Vec<(u64,u64,Transform)> {
+        std::mem::take(&mut self.settled_frames)
     }
 
     /// Report completed merges by input frame, independently of display point delivery.
@@ -1025,6 +1036,8 @@ impl Tracker {
     /// support re-location: the registered domain changed (a new session, a seed, a rebuild, the
     /// mask basis), so what the earlier frames gave says nothing about this view.
     fn clear_support(&mut self) {
+        self.returns = recovery::Returns::default();
+        self.recent = recovery::History::default();
         self.rebuilding_support = false;
         self.weak_origin = None;
         self.slide_hold_ms = None;
@@ -1559,6 +1572,7 @@ impl Tracker {
     }
 
     fn reject_registration(&mut self, inliers: usize, rmse: f32, conflict: f32) -> TrackingStatus {
+        self.returns.cancel_release();
         self.last_fit.loss_reason.get_or_insert(if inliers == 0 { "no_fit" }
             else if conflict > self.config.max_visibility_conflict { "conflict" }
             else if inliers < self.registration_limit { "support" } else { "rejected" });
@@ -1762,15 +1776,22 @@ impl Tracker {
         let confirming = self.unconfirmed.is_some();
         let gap_depth = depth.filter(|_| self.missed_input());
         let gap = gap_depth.is_some();
+        let stale_gap = gap && self.last_accepted.zip(self.frame_time_ms)
+            .is_some_and(|((ms,_),now)| now.saturating_sub(ms)>STALE_POSE_MS);
+        if !stale_gap { self.returns.clear_pending(); }
         if let Some(view) = gap_depth {
             let mut refusal = recovery::Refusal::default();
-            let Some((r, c)) = self.recover_gap(&source, &target, view, &mut refusal) else {
+            let found = self.recover_gap(&source, &target, view, &mut refusal);
+            let decision = if stale_gap {
+                self.choose_return(&oriented, &source, view.0, &mut refusal)
+            } else { found };
+            let Some((r, c)) = decision else {
                 self.last_fit.loss_reason = Some(refusal.reason);
                 return self.reject_registration(refusal.inliers, refusal.rmse, refusal.conflict);
             };
             // Turntable recovery-only frames already withhold fusion. A
             // unique, non-stale fit can guide the next frame's crop.
-            let tentative = !confirming && (self.lost_frames != 0 ||
+            let tentative = !stale_gap && !confirming && (self.lost_frames != 0 ||
                 self.last_accepted.zip(self.frame_time_ms).is_some_and(|((ms,p), now)|
                     now.saturating_sub(ms) > STALE_POSE_MS || (!self.recovery_only && large_pose_step(&p, &r.pose))));
             accepted = Some((r, c, tentative, "gap"));
@@ -2089,8 +2110,15 @@ impl Tracker {
             return self.status(result.inliers, result.rmse_mm, conflict, None, true);
         }
 
+        if stale_gap {
+            if result.inliers >= reference_limit { self.release_return(); }
+            self.returns.clear_pending();
+        }
+        if settle && !gap && !confirming && !returning && !self.recovery_only {
+            self.returns.record(result.rmse_mm,result.inliers);
+        }
         let step = compose(&result.pose, &self.current_pose.inverse());
-        let confirming = self.unconfirmed.take().is_some();
+        let confirming = self.unconfirmed.take().is_some() || stale_gap;
         self.confirmed_relocation = confirming;
         self.velocity = if gap && !confirming && self.lost_frames == 0 {
             self.recent.next_step(step, self.frame_time_ms.unwrap() - self.last_accepted.unwrap().0)
@@ -2359,6 +2387,11 @@ impl Tracker {
         guesses.push((self.current_pose, false));
         guesses.extend(self.keyframe_guesses(source, self.locate_attempts).into_iter().map(|p| (p, true)));
         self.locate_attempts += 1;
+        if self.geometry_motion() {
+            // Include the extremes even if several similar keyframes
+            // in the first group occupy all the rotating start slots.
+            guesses.extend(self.relocalization_guesses(source).into_iter().map(|(p,_,_)|(p,true)));
+        }
         let (r, c) = match self.locate_step(source, target, depth, guesses) {
             Located::Lock(r, c) => (r, c),
             Located::Candidate(r, c) => {
@@ -2404,8 +2437,16 @@ impl Tracker {
         let mut accepted: Option<(point_to_plane::AlignResult, f32, Transform, bool)> = None;
         let mut confirming: Option<(point_to_plane::AlignResult, f32)> = None;
         let mut alternatives = Vec::new();
+        let geometry = self.geometry_motion();
+        let mut guesses = guesses;
+        if geometry {
+            // Keep the other places in contention while the keyframe
+            // schedule rotates. They are never independent confirmation.
+            guesses.extend(self.returns.locate_rivals.drain(..).map(|p| (p,false)));
+        }
+        let locate_fit = if geometry { point_to_plane::settled } else { align };
         for (guess, independent) in guesses {
-            let r = align(source, target, guess, &self.config.gates_mm, self.config.iterations_per_gate);
+            let r = locate_fit(source, target, guess, &self.config.gates_mm, self.config.iterations_per_gate);
             let c = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&r.pose, d, k));
             if r.inliers >= self.registration_limit
                 && r.inlier_ratio >= self.config.relocalize_min_inlier_ratio.max(self.config.min_inlier_ratio)
@@ -2425,11 +2466,24 @@ impl Tracker {
                 best = Some((r, c));
             }
         }
+        if geometry {
+            alternatives.sort_by(|(a,ac),(b,bc)| recovery::evidence(b,*bc,self.config.max_rmse_mm)
+                .total_cmp(&recovery::evidence(a,*ac,self.config.max_rmse_mm)));
+            for (r,_) in &alternatives {
+                if !self.returns.locate_rivals.iter().any(|p| self.same_fit(p,&r.pose)) {
+                    self.returns.locate_rivals.push(r.pose);
+                    if self.returns.locate_rivals.len() == 3 { break; }
+                }
+            }
+            if self.returns.locate_rivals.len()>1 { self.last_fit.loss_reason=Some("ambiguous"); }
+        }
         if let Some((r, c)) = confirming.filter(|(fit, conflict)| {
             self.config.dense_marker.is_some() || !self.ambiguous_return(fit, *conflict, &alternatives, source.len())
         }) {
             self.locate_candidate = None;
             self.locate_origin = None;
+            self.returns.locate_rivals.clear();
+            self.last_fit.loss_reason=None;
             return Located::Lock(r, c);
         }
         if let Some((r, c, start, independent)) = accepted {
@@ -3475,6 +3529,82 @@ mod tests {
         assert!(views.last().unwrap().0.translation.distance(t.keyframes[count - 1].pose.inverse().translation) < 0.01);
     }
 
+
+    #[test]
+    fn recovery_needs_a_different_view_before_releasing_held_frames() {
+        let model = scene_wide();
+        let depth = depth_without_occluders();
+        let mut t = wide_pass_then_lost(40);
+        let before = t.keyframes().len();
+        let pose = at_x(60.);
+        for k in 0..3 {
+            context(&mut t, 80 + k, false);
+            let f = t.register_with(&observe(&model,&pose,42),Some(&depth),None);
+            assert_eq!(f.state, TrackingState::Lost);
+            assert_eq!(t.keyframes().len(), before);
+        }
+        let mut returned = false;
+        for i in 1..=8 {
+            context(&mut t, 82 + i, false);
+            let p = at_x(60. + 4. * i as f32);
+            let f = t.register_with(&observe(&model,&p,42+i as u32),Some(&depth),None);
+            if f.state != TrackingState::Lost {
+                assert!(f.current_pose.translation.distance(p.translation) < 5.);
+                returned = true;
+                break;
+            }
+        }
+        assert!(returned);
+        assert!(t.keyframes()[before..].iter().any(|k| k.pose.translation.distance(pose.translation) < 2.));
+    }
+
+    fn two_sites(views: usize) -> Tracker {
+        let mut t = Tracker::new();
+        let model = scene();
+        let mut frame = 0;
+        for offset in [1000., 0.] {
+            for i in 0..views {
+                let local = Transform::from_translation(Vec3::new((i%3) as f32-1., 0., (i/3) as f32-1.) * 16.);
+                let mut pose = local;
+                pose.translation.x += offset;
+                for _ in 0..3 {
+                    t.set_frame_context(frame, frame*1200, false);
+                    t.register_with(&observe(&model,&local,11+i as u32), None, fixed(pose));
+                    frame += 1;
+                }
+            }
+        }
+        t.flush();
+        t
+    }
+
+    #[test]
+    fn recovery_checks_twins_over_multiple_keyframes() {
+        let model = scene();
+        let depth = depth_without_occluders();
+        for views in [1,3,5,8] {
+            for resume in [true,false] {
+                let mut t = two_sites(views);
+                if resume {
+                    assert!(t.begin_locating());
+                } else {
+                    for i in 50..58 {
+                        t.set_frame_context(i,i*1200,false);
+                        t.register_with(&observe(&model,&Transform::default(),11),None,fixed(Transform::default()));
+                    }
+                }
+                let count = t.keyframes().len();
+                for i in 0..12 {
+                    t.set_frame_context(90+i,90000+50*i,false);
+                    let cloud = observe(&model,&at_x((i%4) as f32*3.),80+i as u32);
+                    let f = t.register_with(&cloud,(!resume).then_some(&depth),None);
+                    assert_eq!(f.state,TrackingState::Lost,"{views} views, continue={resume}, frame {i}");
+                    assert_eq!(count,t.keyframes().len());
+                }
+            }
+        }
+    }
+
     /// Depth image of a wall at 300 mm, optionally with a 120 x 100 mm box face at 270 mm.
     fn wall_depth(with_box: bool) -> DepthMap {
         let k = PinholeIntrinsics { fx: 80.0, fy: 80.0, cx: 32.0, cy: 24.0 };
@@ -3977,13 +4107,14 @@ mod tests {
             let kept = tracker.keyframes().len();
             for i in 0..3 {
                 tracker.set_frame_context(50+i, 2500+50*i, false);
-                let status = tracker.register_with(&cloud, Some(&depth), None);
+                let view = observe(&shape, &at_x(i as f32 * 5.), 11);
+                let status = tracker.register_with(&view, Some(&depth), None);
                 if duplicate || i == 0 {
                     assert_eq!(status.state, TrackingState::Lost);
                     assert_eq!(tracker.keyframes().len(), kept);
                 } else {
                     assert_ne!(status.state, TrackingState::Lost);
-                    assert!(status.current_pose.translation.length() < 1.);
+                    assert!(status.current_pose.translation.distance(at_x(i as f32 * 5.).translation) < 1.);
                 }
             }
         }
