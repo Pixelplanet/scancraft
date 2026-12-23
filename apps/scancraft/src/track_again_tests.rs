@@ -271,7 +271,7 @@ fn track_again_link_case_marker_turntable_with_an_auto_switch() {
     println!("Auto switched at {switch:?} ms");
     assert!(switch.is_some(), "the simulator pass must switch: {}", app.status);
     let r = link_case("marker turntable, Auto switch", input(&app, id, as_recorded(&app, id)));
-    assert!(r.new.thrown_away > 0 && r.new.thrown_away + r.new.used + r.new.lost == r.processed, "the new run's own switch: {:?}", r.new);
+    assert!(r.new.thrown_away > 0 && r.new.thrown_away + r.new.used + r.new.lost + r.new.waited == r.processed, "the new run's own switch: {:?}", r.new);
     assert!(r.old.thrown_away > 0 && r.link.report().shared <= r.old.used, "rows before the switch are not compared: {:?} {:?}", r.old, r.link);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -481,8 +481,24 @@ fn track_again_holds_and_leaves_out_what_the_live_scan_did_and_reads_what_a_bad_
     i.log.record.settings["colour_geometry_version"] = 250.into();
     again::run(i, &quiet).unwrap();
 
+    // Frames before the first place wait, they are not lost.
+    let mut rows = made_up(5);
+    rows[0].state = "idle".into();
+    rows[3].state = "lost".into();
+    let c = Counts::of(&CaptureRecord::default(), &rows, 0);
+    assert_eq!((c.used, c.lost, c.waited), (3, 1, 1));
+
     // The recording: cut, damaged in the middle, missing, somebody else's.
     let good = input(&app, id, options);
+    // Without its colour file the pass can still be tracked and replaced; the card names the pictures.
+    let colour = good.pass_dir.join("raw_rgb.bin");
+    std::fs::rename(&colour, colour.with_extension("away")).unwrap();
+    let without = again::check_recordings(&good.log.record, &good.pass_dir);
+    assert!(without.any && !without.colour && without.cut.is_empty() && without.missing.is_empty(), "{without:?}");
+    app.open_track_again(id);
+    assert!(card_texts(&mut app).contains("no colour recording"));
+    app.close_track_again();
+    std::fs::rename(colour.with_extension("away"), &colour).unwrap();
     let file = good.pass_dir.join("raw.bin");
     let bytes = std::fs::read(&file).unwrap();
     assert_eq!(again::check_recordings(&good.log.record, &good.pass_dir), again::Recordings { any: true, colour: true, ..Default::default() });
@@ -757,7 +773,7 @@ fn track_again_changes_nothing_until_decided_and_replace_can_be_undone_saved_and
     unchanged(&app, "a waiting result");
     let card = card_texts(&mut app);
     println!("the card with a result: {card}");
-    for text in ["New", "Old", "Both", "Frames used", "Lost", "Points", "Moved", "Surface gone", "Replace", "Keep Both", "Reject"] {
+    for text in ["New", "Old", "Both", "Frames used", "Lost", "Points", "Poses moved", "Surface gone", "Replace", "Keep Both", "Reject"] {
         assert!(card.contains(text), "{text}: {card}");
     }
     assert!(!app.can_edit() && app.edit_blocked() == Some(TRACK_AGAIN_FIRST) && app.tool_blocked(Tool::Crop) == Some(TRACK_AGAIN_FIRST));

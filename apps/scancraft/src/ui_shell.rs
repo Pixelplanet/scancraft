@@ -731,7 +731,7 @@ fn ribbon_groups_plain(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
                         "start",
                         "play",
                         "Start",
-                        if !connected { Some("Connect a scanner first") } else if !idle { Some("Stop the capture first") } else { None },
+                        if !connected { Some("Connect a scanner first") } else if !idle { Some("Stop the capture first") } else { app.track_again_holds_capture() },
                         matches!(app.capture, Capture::Running | Capture::Starting),
                         "Start a new pass (Space)",
                     ),

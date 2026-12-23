@@ -152,7 +152,7 @@ fn options(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let Some(card) = app.track_again.as_mut() else { return };
     let t = Tokens::get();
     kit::section_heading(ui, "Recorded");
-    let used = card.live.used + card.live.lost + card.live.thrown_away;
+    let used = card.live.used + card.live.lost + card.live.waited + card.live.thrown_away;
     // A crash recording has no count of the frames received.
     let received = (card.received as usize).max(used);
     kit::row(ui, "Frames", |ui| kit::value_text(ui, &format!("{} of {} looked at live", thousands(used), thousands(received)), false)).on_hover_text("The live scan leaves out frames when the computer cannot keep up. Track Again looks at every recorded one.");
@@ -231,6 +231,10 @@ fn comparison(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> Option<Press> {
     };
     pair(ui, "Frames used", r.old.used, r.new.used, r.new.used < r.old.used);
     pair(ui, "Lost", r.old.lost, r.new.lost, false);
+    if r.old.waited + r.new.waited > 0 {
+        let text = format!("{} → {}", thousands(r.old.waited), thousands(r.new.waited));
+        kit::row(ui, "Before start", |ui| kit::value_text(ui, &text, false)).on_hover_text("Frames before the first one with a place, for example until enough markers were seen.");
+    }
     pair(ui, "Points", r.old.points, r.new.points, r.new.points < r.old.points);
     let skipped: usize = r.skipped.values().sum();
     if skipped > 0 {
@@ -239,9 +243,9 @@ fn comparison(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> Option<Press> {
     }
     match &r.link {
         Link::Held { report, .. } => {
-            let text = format!("{:.2} mm · 95 % under {:.2} mm", report.median_mm, report.p95_mm);
-            kit::row(ui, "Moved", |ui| kit::value_text(ui, &text, false)).on_hover_text(format!(
-                "How far the scanner's place moved between the live scan and the new result, over the {} frames both have ({:.2}°, 95 % under {:.2}°). {} of them agree on where the new result lies.",
+            let text = format!("{:.2} mm, 95 % < {:.2}", report.median_mm, report.p95_mm);
+            kit::row(ui, "Poses moved", |ui| kit::value_text(ui, &text, false)).on_hover_text(format!(
+                "How far the poses moved between the live scan and the new result, over the {} frames both have ({:.2}°, 95 % under {:.2}°). {} of them agree on where the new result lies.",
                 thousands(report.shared), report.median_deg, report.p95_deg, thousands(report.agreeing)
             ));
         }

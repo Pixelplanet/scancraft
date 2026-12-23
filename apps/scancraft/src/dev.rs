@@ -72,7 +72,8 @@
 //!   card; a tracking mode the recording does not allow is refused), `trackrun` (its Track Again
 //!   button; `trackcancel`, `wait` and `shot` run meanwhile, other steps wait for the result),
 //!   `trackcancel`, `trackview:<new|old|both>`, `trackreplace`, `trackkeep` (Keep Both),
-//!   `trackreject`, `recover` (the Recover of the question at start about recordings a crash left, or
+//!   `trackreject`, `leftovers` (asks at once about what a crash left, which a scripted run does not
+//!   do at start), `recover` (the Recover of the question at start about recordings a crash left, or
 //!   of the message about an opened project's unsaved passes; `trackcancel` ends it).
 
 use std::collections::VecDeque;
@@ -840,6 +841,7 @@ impl Script {
             "trackreplace" => app.replace_with_tracked(),
             "trackkeep" => app.keep_both_tracked(),
             "trackreject" => app.reject_tracked(),
+            "leftovers" => app.check_leftovers(),
             "recover" => {
                 if app.orphan_captures.is_empty() {
                     app.recover_unsaved_passes();

@@ -19,6 +19,8 @@ pub(crate) const TRACK_AGAIN_FIRST: &str = "Replace, keep or reject the new resu
 
 pub const DETAILS: [AccuracyPreset; 3] = [AccuracyPreset::HighDetail, AccuracyPreset::Standard, AccuracyPreset::FastPreview];
 
+const OF_THIS_PROJECT: &str = " of this project";
+
 /// Which of the two results the view shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TrackView {
@@ -100,6 +102,8 @@ const LOOK_AGAIN_AFTER: Duration = Duration::from_secs(2);
 /// none. `roots`: the project folder, then the working folder of recordings not saved yet.
 pub(super) fn recordings_dir(log: &CaptureLog, id: u32, roots: &[Option<PathBuf>; 2]) -> Result<PathBuf, String> {
     if let Some(source) = &log.record.raw_source {
+        // Beside a pass kept by Keep Both the name says it; the pass number is for other projects.
+        let source = source.find(OF_THIS_PROJECT).map_or(source.as_str(), |i| &source[..i + OF_THIS_PROJECT.len()]);
         return Err(format!("Its recording belongs to {source}: use Track Again there"));
     }
     let names = again::recording_files(&log.record);
@@ -398,7 +402,7 @@ impl ScanCraftApp {
         let mut meta = r.meta(&old.meta);
         meta.tracked_again = Some(note(&r, kept_markers));
         meta.raw_recording = None;
-        meta.capture = old.meta.capture.as_ref().and_then(|c| c.lock().ok().map(|l| l.without_raw(&format!("{} of this project", old.name), id))).map(|l| Arc::new(Mutex::new(l)));
+        meta.capture = old.meta.capture.as_ref().and_then(|c| c.lock().ok().map(|l| l.without_raw(&format!("{}{OF_THIS_PROJECT}", old.name), id))).map(|l| Arc::new(Mutex::new(l)));
         meta.included = false;
         (meta.transform, meta.alignment) = match old.meta.alignment {
             _ if !linked => (Transform::default(), AlignState::Unaligned),
@@ -711,8 +715,8 @@ impl ScanCraftApp {
                 return;
             }
         };
-        if result.keep_only.iter().any(|k| k.contains("session")) {
-            r.notes.push(format!("Pass {id}: the end of its recording may be missing"));
+        if !result.keep_only.is_empty() {
+            r.notes.push(format!("Pass {id}: {}", result.keep_only.join("; ")));
         }
         let root = r.from.root().to_path_buf();
         let Ok(input) = left_pass(&root, id) else {

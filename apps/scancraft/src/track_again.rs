@@ -351,7 +351,8 @@ pub fn check_recordings(record: &CaptureRecord, pass_dir: &Path) -> Recordings {
             }
         };
         check(&s.recording, Some(path), s.raw_offset, "recording");
-        if wants_rgb {
+        // A colour recording that is not there at all costs the pictures (`colour`), not the surface.
+        if wants_rgb && rgb.is_some() {
             check(&s.rgb_recording, rgb.as_ref().map(|(p, ..)| p), s.raw_rgb_offset, "colour recording");
         }
     }
@@ -452,6 +453,8 @@ pub struct Counts {
     /// Tracked: with a place on the surface.
     pub used: usize,
     pub lost: usize,
+    /// Before the first frame with a place (laser lines wait for enough markers): not lost.
+    pub waited: usize,
     /// Tracked before Auto motion started the capture over.
     pub thrown_away: usize,
     pub points: usize,
@@ -465,6 +468,8 @@ impl Counts {
                 c.thrown_away += 1;
             } else if tracked(r) {
                 c.used += 1;
+            } else if r.state == "idle" {
+                c.waited += 1;
             } else if r.state != "near_held" {
                 c.lost += 1;
             }
