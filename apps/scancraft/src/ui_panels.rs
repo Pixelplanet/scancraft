@@ -2385,6 +2385,10 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     kit::row(ui, "Mixed settings", |ui| kit::value_text(ui, &format!("{} sessions differ", lines.len()), false)).on_hover_text(lines.join("\n"));
                 }
                 capture_rows(app, ui, p);
+                if let Some(again) = &p.meta.tracked_again {
+                    let text = format!("{} frames, {} before", thousands(again.frames as usize), thousands(again.frames_before as usize));
+                    kit::row(ui, "Tracked again", |ui| kit::value_text(ui, &text, false)).on_hover_text(again.words());
+                }
             }
             let t = Tokens::get();
             // The doubt has its own line below: the label does not say it twice.
@@ -2396,6 +2400,9 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     kit::status_row(ui, "Verdict", &format!("{} · not measured at this placement", v.label()), verdict_colour(v, &t));
                 }
                 _ => {}
+            }
+            if p.meta.tracked_again.as_ref().is_some_and(|a| a.quality_is_old(p.meta.alignment.quality())) {
+                kit::note(ui, "Measured before Track Again, on the old surface. Align or refine to measure it again.");
             }
             if p.meta.alignment.quality().is_some_and(|q| q.weak) {
                 ui.scope(|ui| kit::status_line(ui, "Weakly held · the overlap does not pin this pass; it is never shown as Good", t.warning)).response.on_hover_text(WEAK_TIP);

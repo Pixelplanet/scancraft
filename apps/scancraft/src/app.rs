@@ -11707,7 +11707,7 @@ pub(crate) mod tests {
     }
 
     /// The painted texts of the selected pass's rows (headless).
-    fn selection_texts(app: &mut ScanCraftApp) -> Vec<String> {
+    pub(super) fn selection_texts(app: &mut ScanCraftApp) -> Vec<String> {
         let ctx = egui::Context::default();
         scancraft_ui::fonts::install(&ctx);
         let out = crate::test_frame::run_ui(&ctx, egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 3000.0))), ..Default::default() }, |ui| {
@@ -11845,7 +11845,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn collect_shape_text(shape: &egui::Shape, out: &mut Vec<String>) {
+    pub(super) fn collect_shape_text(shape: &egui::Shape, out: &mut Vec<String>) {
         match shape {
             egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
             egui::Shape::Vec(v) => v.iter().for_each(|s| collect_shape_text(s, out)),

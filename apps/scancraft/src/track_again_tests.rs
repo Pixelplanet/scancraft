@@ -397,7 +397,7 @@ fn track_again_uses_the_frames_the_live_scan_skipped_and_is_as_accurate() {
 fn track_again_holds_and_leaves_out_what_the_live_scan_did_and_reads_what_a_bad_recording_has() {
     let dir = temp_dir("again-gaps");
     let mut app = recording_app_motion(&dir, MockMotion { period_ms: 50, ..Default::default() });
-    let id = capture_pass(&mut app, plain(TrackingMode::Feature, TurntableMode::HandheldFreeform), 45);
+    let id = capture_pass(&mut app, ScanConfig { color_texture: true, ..plain(TrackingMode::Feature, TurntableMode::HandheldFreeform) }, 45);
     let options = as_recorded(&app, id);
     let quiet = Progress::default();
 
@@ -425,6 +425,28 @@ fn track_again_holds_and_leaves_out_what_the_live_scan_did_and_reads_what_a_bad_
     assert!(r.skipped[again::IN_PAUSE] >= 11, "{:?}", r.skipped);
     assert_eq!(r.decoded, r.processed + r.skipped.values().sum::<usize>());
 
+    // The live object mask: nothing was fused at rows 10 to 20 (held), only followed at 25 to 30, and
+    // the frames between were never looked at.
+    let mut i = input(&app, id, options);
+    use scancraft_io::live_mask::{GateDecision, LiveMaskEvent, NO_MASK_SEQ, TrackBasis};
+    let (w, h) = (64u32, 48u32);
+    let mut events = vec![LiveMaskEvent::Mask { segment: 0, seq: 0, device_index: i.log.rows[0].frame, timestamp_ms: 0, tracking: true, iou: 1.0, width: w, height: h, mask_rle: scancraft_io::live_mask::encode_mask_rle(&vec![255u8; (w * h) as usize]) }];
+    let span = |a: usize, b: usize| i.log.rows[a].device_ms..=i.log.rows[b].device_ms;
+    let (held, followed) = (span(10, 20), span(25, 30));
+    let between = |r: &std::ops::RangeInclusive<u64>, ms: u64| ms > *r.start() && ms < *r.end();
+    i.log.rows.retain(|r| !between(&held, r.device_ms) && !between(&followed, r.device_ms));
+    for r in &i.log.rows {
+        let decision = if held.contains(&r.device_ms) { GateDecision::Hold } else if followed.contains(&r.device_ms) { GateDecision::TrackOnly } else { GateDecision::Masked };
+        events.push(LiveMaskEvent::Gate { segment: 0, frame_index: r.frame, decision, mask_device_index: 0, mask_seq: if decision == GateDecision::Hold { NO_MASK_SEQ } else { 0 }, erode_px: 0, basis: TrackBasis::Scene });
+    }
+    i.log.live_masks = events;
+    let r = again::run(i, &quiet).unwrap();
+    println!("live object mask: {} used, {:?}", r.new.used, r.skipped);
+    assert!(r.rows.iter().all(|r| !held.contains(&r.device_ms) && !followed.contains(&r.device_ms)), "a frame between two that were not fused was fused");
+    assert_eq!(r.skipped["held by the object mask"], 11);
+    assert_eq!(r.skipped["followed without fusing (object mask)"], 6);
+    assert!(r.new.used > 15 && r.decoded == r.processed + r.skipped.values().sum::<usize>());
+
     // Rules of another version in the record are not taken over: an unknown one would end the run.
     let mut i = input(&app, id, options);
     i.log.record.captures[0].settings["colour_geometry_version"] = 250.into();
@@ -435,7 +457,7 @@ fn track_again_holds_and_leaves_out_what_the_live_scan_did_and_reads_what_a_bad_
     let good = input(&app, id, options);
     let file = good.pass_dir.join("raw.bin");
     let bytes = std::fs::read(&file).unwrap();
-    assert_eq!(again::check_recordings(&good.log.record, &good.pass_dir), again::Recordings { any: true, ..Default::default() });
+    assert_eq!(again::check_recordings(&good.log.record, &good.pass_dir), again::Recordings { any: true, colour: true, ..Default::default() });
     let all = again::run(good, &quiet).unwrap();
     std::fs::write(&file, &bytes[..bytes.len() * 6 / 10]).unwrap();
     let i = input(&app, id, options);
@@ -469,7 +491,7 @@ fn track_again_holds_and_leaves_out_what_the_live_scan_did_and_reads_what_a_bad_
     log.lock().unwrap().record.raw_source = None;
     std::fs::rename(&file, file.with_extension("away")).unwrap();
     app.track_files.take();
-    assert!(app.track_again_refusal(id).is_some_and(|w| w.contains("not in this project")), "{:?}", app.track_again_refusal(id));
+    assert!(app.track_again_refusal(id).is_some_and(|w| w.contains("not in this project (a bundle")), "{:?}", app.track_again_refusal(id));
     std::fs::rename(file.with_extension("away"), &file).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -608,6 +630,23 @@ fn track_again_tracks_a_marker_recording_by_features_and_by_colour() {
 
 // ---------------------------------------------------------------------- the decision
 
+/// The texts the card paints, drawn headless.
+fn card_texts(app: &mut ScanCraftApp) -> String {
+    let ctx = egui::Context::default();
+    scancraft_ui::fonts::install(&ctx);
+    let bounds = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 1600.0));
+    let mut texts = Vec::new();
+    // Twice: an area is laid out unseen in its first frame.
+    for _ in 0..2 {
+        texts.clear();
+        let out = crate::test_frame::run_ui(&ctx, egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |_ui| {
+            crate::ui_panels::properties(app, &ctx, bounds);
+        });
+        out.shapes.iter().for_each(|s| collect_shape_text(&s.shape, &mut texts));
+    }
+    texts.join(" | ")
+}
+
 /// Everything of the passes that a decision may change, to the bit.
 fn state(app: &ScanCraftApp) -> String {
     use std::hash::{Hash, Hasher};
@@ -682,6 +721,11 @@ fn track_again_changes_nothing_until_decided_and_replace_can_be_undone_saved_and
     // A waiting result: nothing changed, nothing can, and it stays with its tab.
     track(&mut app, id);
     unchanged(&app, "a waiting result");
+    let card = card_texts(&mut app);
+    println!("the card with a result: {card}");
+    for text in ["New", "Old", "Both", "Frames used", "Lost", "Points", "Moved", "Surface gone", "Replace", "Keep Both", "Reject"] {
+        assert!(card.contains(text), "{text}: {card}");
+    }
     assert!(!app.can_edit() && app.edit_blocked() == Some(TRACK_AGAIN_FIRST) && app.tool_blocked(Tool::Crop) == Some(TRACK_AGAIN_FIRST));
     assert!(app.proposal_blocks().is_some(), "Align is greyed");
     for start in [|a: &mut ScanCraftApp| a.start_scan(), |a: &mut ScanCraftApp| a.start_scan_from_ui(), |a: &mut ScanCraftApp| a.continue_scan(1)] {
@@ -707,12 +751,17 @@ fn track_again_changes_nothing_until_decided_and_replace_can_be_undone_saved_and
 
     // Cancel.
     app.open_track_again(id);
+    let card = card_texts(&mut app);
+    println!("the card before a run: {card}");
+    for text in ["looked at live", "Tracking", "Detail", "Near", "Far", "Track Again", "Cancel", "Undo brings them back"] {
+        assert!(card.contains(text), "{text}: {card}");
+    }
     app.run_track_again();
     let run = app.track_again_run().unwrap();
     pump(&mut app, JOB, "the first frames", &|_| run.frames.load(Ordering::Relaxed) > 3);
     let t0 = Instant::now();
     app.cancel_track_again();
-    assert!(app.status.contains("Cancelling"));
+    assert!(app.status.contains("Cancelling") && card_texts(&mut app).contains("Cancelling"));
     wait_for_jobs(&mut app, JOB);
     println!("Cancel took {:.0} ms", t0.elapsed().as_secs_f32() * 1000.0);
     assert!(!app.track_again_waits() && app.status.contains("Cancelled"), "{}", app.status);
@@ -787,6 +836,18 @@ fn track_again_changes_nothing_until_decided_and_replace_can_be_undone_saved_and
     let app = reopened(&dir, &folder);
     assert_eq!(app.passes.len(), 2);
     assert!(!app.passes[1].meta.included && app.passes[1].meta.tracked_again.is_some());
+
+    // A bundle leaves the recordings out: the reason says where to look.
+    let mut app = app;
+    let bundle = dir.join("Bracket.scancraftz");
+    app.save_project(bundle.clone());
+    wait_for_jobs(&mut app, JOB);
+    release(&mut app);
+    drop(app);
+    let mut app = reopened(&dir, &bundle);
+    let why = app.track_again_refusal(id).expect("no recording in the bundle");
+    assert!(why.contains("a bundle leaves recordings out"), "{why}");
+    release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -800,7 +861,7 @@ fn track_again_on_a_cleaned_placed_pass_keeps_its_place_and_drops_what_was_made_
     // Placed by a guess, cleaned to one half, merged and meshed.
     let place = motion(50.0, [40.0, 10.0, -25.0]);
     let doubt = project::PlacementDoubt { ratio: Some(0.84), alternative: true, weak_wall: false, by_hand: false };
-    let alignment = AlignState::Aligned { method: project::AlignMethod::AllPasses, quality: None, doubt: Some(doubt), check: None, wall: None };
+    let alignment = AlignState::Aligned { method: project::AlignMethod::AllPasses, quality: Some(scancraft_align::Quality { rmse_mm: 0.21, overlap: 0.5, ..scancraft_align::Quality::NONE }), doubt: Some(doubt), check: None, wall: None };
     let own = app.passes[0].tracker.lock().unwrap().fused_points();
     let middle = own.iter().map(|p| p.position[0]).sum::<f32>() / own.len() as f32;
     let kept: Vec<scancraft_core::Point3D> = own.into_iter().filter(|p| p.position[0] < middle).collect();
@@ -834,6 +895,14 @@ fn track_again_on_a_cleaned_placed_pass_keeps_its_place_and_drops_what_was_made_
     assert!(p.edit.is_none() && !p.meta.object_set && p.meta.table_cut.is_none() && !p.is_cleaned());
     assert!(app.merged.is_none() && app.mesh.is_none(), "made from the old points");
     assert!(app.status.contains("clean it again") && app.status.contains("Undo"), "{}", app.status);
+    // The inspector says what was done and that the alignment was measured on the old surface.
+    assert!(p.meta.tracked_again.as_ref().unwrap().quality_is_old(p.meta.alignment.quality()));
+    let texts = selection_texts(&mut app).join(" ");
+    assert!(texts.contains("Tracked again") && texts.contains("Measured before Track Again"), "{texts}");
+    app.passes[0].meta.alignment = AlignState::aligned(project::AlignMethod::Auto, Some(scancraft_align::Quality { rmse_mm: 0.1, ..scancraft_align::Quality::NONE }));
+    assert!(!selection_texts(&mut app).join(" ").contains("Measured before Track Again"), "aligned again: measured on the new one");
+    app.passes[0].meta.alignment = alignment;
+    let p = &app.passes[0];
     // Pictures and markers lie on the new surface: a picture's pose is its frame's, a marker is on it.
     let surface = own_points(&app, id);
     assert!(!p.rgb_keyframes.is_empty() && !p.markers.is_empty());
@@ -935,6 +1004,7 @@ fn track_again_recovers_a_pass_scanned_into_the_project_but_never_saved() {
     app.run_toast_action();
     assert!(app.track_again_run().is_some(), "{}", app.status);
     assert!(app.track_again_holds_capture().is_some() && !app.can_edit());
+    assert!(card_texts(&mut app).contains("Recovering"));
     app.cancel_track_again();
     wait_for_jobs(&mut app, JOB);
     assert!(app.passes.len() == 1 && !app.dirty() && app.unsaved_pass_folders() == [2], "{}", app.status);

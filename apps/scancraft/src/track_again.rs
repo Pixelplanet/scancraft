@@ -728,4 +728,29 @@ pub struct TrackedAgain {
     pub uncovered: Option<f32>,
     /// The markers are the old pass's: this run tracked without markers.
     pub kept_markers: bool,
+    /// The alignment's quality (RMS mm, overlap) was measured on the surface before this one.
+    pub old_quality: Option<(f32, f32)>,
+}
+
+impl TrackedAgain {
+    /// The pass's alignment quality is still the one measured on the old surface (a new alignment
+    /// measures another).
+    pub fn quality_is_old(&self, q: Option<scancraft_align::Quality>) -> bool {
+        self.old_quality.is_some() && q.map(|q| (q.rmse_mm, q.overlap)) == self.old_quality
+    }
+
+    /// What was done, for the inspector's tooltip.
+    pub fn words(&self) -> String {
+        let mut lines = vec![format!("Computed again from its recording on {} by ScanCraft {}", self.date, self.app)];
+        lines.push(format!("{} tracking · {} · {} points, {} before · {} frames lost", self.tracking, self.detail, self.points, self.points_before, self.lost));
+        if let Some((near, far)) = self.window {
+            lines.push(format!("Depth {near:.0} to {far:.0} mm"));
+        }
+        lines.push(if self.unlinked { "Its place against the live scan is not known".into() } else { format!("The poses moved {:.2} mm from the live scan (95 % under {:.2} mm)", self.median_mm, self.p95_mm) });
+        lines.extend(self.uncovered.filter(|u| *u > 0.0).map(|u| format!("{:.1} % of the old surface has no new surface within 2 mm", u * 100.0)));
+        if self.kept_markers {
+            lines.push("The markers are those of the old result".into());
+        }
+        lines.join("\n")
+    }
 }

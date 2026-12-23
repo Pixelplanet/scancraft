@@ -106,13 +106,18 @@ pub(super) fn recordings_dir(log: &CaptureLog, id: u32, roots: &[Option<PathBuf>
     if names.is_empty() {
         return Err("It was captured without a recording".into());
     }
-    let holds = |root: &Path| {
+    // Colour files alone hold nothing to track.
+    let colour: Vec<&String> = log.record.captures.iter().filter_map(|c| c.raw_rgb_file.as_ref()).chain(&log.record.raw_rgb).collect();
+    let holds = |root: &Path, colour_too: bool| {
         let dir = root.join(scancraft_io::project::pass_dir(id));
-        names.iter().filter(|n| std::fs::metadata(dir.join(n)).is_ok_and(|m| m.len() > 0)).count()
+        names.iter().filter(|n| (colour_too || !colour.contains(n)) && std::fs::metadata(dir.join(n)).is_ok_and(|m| m.len() > 0)).count()
     };
-    let counts = [0, 1].map(|i| roots[i].as_deref().map_or(0, holds));
+    let mut counts = [0, 1].map(|i| roots[i].as_deref().map_or(0, |r| holds(r, true)));
+    if roots.iter().flatten().all(|r| holds(r, false) == 0) {
+        counts = [0, 0];
+    }
     match counts {
-        [0, 0] => Err("Its recording is not in this project any more".into()),
+        [0, 0] => Err("Its recording is not in this project (a bundle leaves recordings out unless you include them)".into()),
         [_, 0] => Ok(roots[0].clone().unwrap_or_default()),
         [0, _] => Ok(roots[1].clone().unwrap_or_default()),
         _ => Err("Part of its recording is still in the working folder: save the project first".into()),
@@ -353,7 +358,7 @@ impl ScanCraftApp {
         let name = p.name.clone();
         let mut meta = r.meta(&p.meta);
         let kept_markers = r.markers.is_empty() && !p.markers.is_empty() && had_points;
-        meta.tracked_again = Some(note(&r, kept_markers));
+        meta.tracked_again = Some(TrackedAgain { old_quality: meta.alignment.quality().map(|q| (q.rmse_mm, q.overlap)), ..note(&r, kept_markers) });
         if !had_points && first {
             meta.alignment = AlignState::Reference;
             meta.included = true;
@@ -400,6 +405,9 @@ impl ScanCraftApp {
             AlignState::Reference => (old.meta.transform, AlignState::aligned(project::AlignMethod::SamePosition, None)),
             other => (old.meta.transform, other),
         };
+        if let Some(again) = &mut meta.tracked_again {
+            again.old_quality = meta.alignment.quality().map(|q| (q.rmse_mm, q.overlap));
+        }
         let markers = if kept_markers { old.markers.clone() } else { r.markers };
         let name = crate::imports::unique_name(&format!("{} (tracked again)", old.name), &self.passes.iter().map(|p| p.name.clone()).collect::<Vec<_>>());
         let new_id = self.free_pass_id();
@@ -475,6 +483,7 @@ fn note(r: &TrackResult, kept_markers: bool) -> TrackedAgain {
         unlinked: r.link.transform().is_none(),
         uncovered: r.coverage.map(|c| c.share()),
         kept_markers,
+        old_quality: None,
     }
 }
 
