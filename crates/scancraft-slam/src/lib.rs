@@ -3364,6 +3364,34 @@ mod tests {
         assert!(tracker.current_pose.translation.length() < 0.3);
     }
 
+
+    fn depth_without_occluders() -> DepthMap {
+        let mut depth = wall_depth(false);
+        depth.data.fill(0);
+        depth
+    }
+
+    #[test]
+    fn recovery_uses_the_elapsed_time_after_tracking_only() {
+        let mut t = Tracker::new();
+        let shape = scene_wide();
+        let depth = depth_without_occluders();
+        for i in 0..9 {
+            t.set_frame_context(i, 50 * i, false);
+            let view = observe(&shape, &at_x(i as f32 * 2.), i as u32);
+            t.register_with(&view, Some(&depth), None);
+        }
+        t.set_frame_context(14, 700, false);
+        let status = t.register_recovery(&observe(&shape, &at_x(28.), 14), Some(&depth), None);
+        assert_ne!(status.state, TrackingState::Lost);
+        let predicted = t.predicted_pose();
+        assert!((predicted.translation.x - 30.).abs() < 1., "{predicted:?}");
+        t.set_frame_context(15, 750, false);
+        let next = t.register_with(&observe(&shape, &at_x(30.), 15), Some(&depth), None);
+        assert!(next.current_pose.translation.distance(at_x(30.).translation) < 5.);
+        assert!(next.current_pose.rotation.angle_between(Quat::IDENTITY).to_degrees() < 1.);
+    }
+
     /// Depth image of a wall at 300 mm, optionally with a 120 x 100 mm box face at 270 mm.
     fn wall_depth(with_box: bool) -> DepthMap {
         let k = PinholeIntrinsics { fx: 80.0, fy: 80.0, cx: 32.0, cy: 24.0 };

@@ -83,7 +83,7 @@ fn align_impl(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, g
         let gate_sq = gate * gate;
         // Huber threshold: a fraction of the gate, but never below the sensor noise level.
         let huber = (gate as f64 * 0.25).max(0.5);
-        for iteration in 0..limit {
+        for _ in 0..limit {
             let mut ata = [[0.0f64; 6]; 6];
             let mut atb = [0.0f64; 6];
             let mut used = 0usize;
@@ -129,12 +129,9 @@ fn align_impl(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, g
             let d_rot = if omega.length() > 1e-12 { DQuat::from_scaled_axis(omega) } else { DQuat::IDENTITY };
             rot = (d_rot * rot).normalize();
             trans = d_rot * trans + dt;
-            // The predicted normal displacement RMS falls below the
-            // noise of a mean over the inliers. x' A x = x' b at the
-            // solution. Use the same 0.5 mm noise floor as the robust fit.
-            if fine && iteration + 1 >= iterations && x.iter().zip(atb).map(|(a,b)| a*b).sum::<f64>() < 0.5 * 0.5 {
-                break;
-            }
+            // A small normal residual can hide a large tangential slide.
+            // Test the actual pose update. At 0.4 m this stops below
+            // 0.005 mm, one percent of the Huber noise floor.
             if omega.length() < 1e-5 && dt.length() < 1e-3 {
                 break;
             }
