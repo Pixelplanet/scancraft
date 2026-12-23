@@ -485,6 +485,15 @@ pub fn tracker_config(scan_config: &ScanConfig, device: Option<&DeviceInfo>, den
     config
 }
 
+/// The project as a running save took it: what is changed later is not in the file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Saving {
+    pub notes: String,
+    pub generation: u64,
+    /// The last frames of a stopped capture were still being worked in.
+    pub unfinished: bool,
+}
+
 /// Name, place on disk and save state of the open project.
 pub struct ProjectInfo {
     pub name: String,
@@ -512,8 +521,8 @@ pub struct ProjectInfo {
     /// Every pass the project has had: one that is not there any more was deleted (or its scan
     /// undone), unlike a pass folder of a scan that was never saved.
     pub seen_passes: std::collections::BTreeSet<u32>,
-    /// The notes as a running save writes them (it copies them at its start).
-    pub saving_notes: Option<String>,
+    /// What a running save started from.
+    pub saving: Option<Saving>,
     /// What of the saved project could not be read when it was opened (a save keeps it).
     pub unread: Unread,
     /// The processing history saved with the project before it was opened (the steps of this
@@ -523,7 +532,7 @@ pub struct ProjectInfo {
 
 impl Default for ProjectInfo {
     fn default() -> Self {
-        ProjectInfo { name: "Untitled project".into(), path: None, saved_generation: 0, store: crate::storage::Store::None, proposed: None, notes: String::new(), staging: None, raw_not_in_bundle: false, seen_passes: Default::default(), saving_notes: None, unread: Unread::default(), history_before: Vec::new() }
+        ProjectInfo { name: "Untitled project".into(), path: None, saved_generation: 0, store: crate::storage::Store::None, proposed: None, notes: String::new(), staging: None, raw_not_in_bundle: false, seen_passes: Default::default(), saving: None, unread: Unread::default(), history_before: Vec::new() }
     }
 }
 

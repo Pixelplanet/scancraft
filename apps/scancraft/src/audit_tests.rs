@@ -1522,3 +1522,50 @@ fn a_raw_recording_of_an_unread_pass_is_copied_as_recordings_are() {
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// More frames for the tracker of `pass`, as its worker adds them after Stop.
+fn add_late_frames(app: &ScanCraftApp, pass: usize) {
+    let mut t = app.passes[pass].tracker.lock().unwrap();
+    let mut kfs: Vec<_> = t.keyframes().to_vec();
+    let from = kfs.iter().map(|k| k.id + 1).max().unwrap_or(0);
+    kfs.extend(stored_keyframes(1.0).into_iter().map(|k| scancraft_slam::Keyframe::from_data(scancraft_slam::KeyframeData { id: k.id + from, ..k })));
+    *t = scancraft_slam::Tracker::from_keyframes(project::tracker_config(&ScanConfig::default(), None, false), kfs);
+}
+
+/// Saved while the last frames of a Continue were still being worked in: the file ends up with
+/// them, and without the results they made outdated.
+#[test]
+fn what_comes_in_while_a_save_runs_is_saved_or_still_unsaved() {
+    let dir = temp_dir("late-frames-saved");
+    let mut app = recording_app(&dir);
+    app.record_simulator = false;
+    let id = capture_pass(&mut app, plain(), 4);
+    merge_and_mesh(&mut app);
+    let folder = dir.join("Part");
+    save_to(&mut app, &folder);
+    app.record_capture(id, true);
+    app.scan_workers.begin(id);
+    app.pending_final.insert(id, Default::default());
+    app.next_generation += 1;
+    app.save_project(folder.clone());
+    assert!(app.busy.is_some(), "{}", app.status);
+    add_late_frames(&app, 0);
+    app.scan_workers.end(id);
+    app.refresh_pending_final(None);
+    assert!(app.merged.is_none() && app.mesh.is_none(), "outdated by the new frames");
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    let saved = project::load(&folder).unwrap();
+    assert!((saved.merged.is_none() && saved.mesh.is_none()) || app.dirty(), "the file holds the outdated results and the project counts as saved: {}", app.status);
+    assert!(!app.dirty() && app.status.starts_with("Saved"), "{}", app.status);
+    let frames = app.passes[0].tracker.lock().unwrap().keyframes().len();
+    assert_eq!((saved.passes[0].keyframes.len(), app.passes[0].keyframes.len()), (frames, frames));
+    // Another change meanwhile is not saved, and that is said.
+    app.project.notes = "a".into();
+    app.save_project(folder.clone());
+    app.next_generation += 1;
+    app.pending_close = true;
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    assert!(app.dirty() && app.passes.len() == 1 && app.status.contains("not saved yet"), "{}", app.status);
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}

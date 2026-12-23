@@ -1766,7 +1766,7 @@ impl ScanCraftApp {
         }
         let name = if as_bundle { target.file_stem() } else { target.file_name() }.map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| self.project.name.clone());
         let input = self.save_input();
-        self.project.saving_notes = Some(self.project.notes.clone());
+        self.project.saving = Some(project::Saving { notes: self.project.notes.clone(), generation: self.next_generation, unfinished: self.passes.iter().any(|p| self.unfinished(p.id)) });
         let mut contents = self.prefs.bundle_contents;
         // Saved because the tab closes or the app quits: the only copy of the raw recordings goes
         // with the staging or working folder, so the bundle takes them whatever the settings say.
@@ -2507,17 +2507,17 @@ impl ScanCraftApp {
         if opened.read_only && opened.recovered {
             // A recovered working folder whose bundle cannot be reached: no place on disk, Save
             // proposes one (beside the bundle if its folder is there).
-            self.project = ProjectInfo { name: format!("{} (recovered)", opened.name), path: None, saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, seen_passes: Default::default(), saving_notes: None, unread: Default::default(), history_before: history_before.clone() };
+            self.project = ProjectInfo { name: format!("{} (recovered)", opened.name), path: None, saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, seen_passes: Default::default(), saving: None, unread: Default::default(), history_before: history_before.clone() };
             let free = recovered_copy_place(&opened.path);
             self.settings.project_path = free.display().to_string();
             self.project.proposed = Some((opened.path.clone(), free));
         } else if opened.read_only {
             // A copy with no place on disk: Save proposes a new one beside the original.
-            self.project = ProjectInfo { name: format!("{} (read-only)", opened.name), path: None, saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, seen_passes: Default::default(), saving_notes: None, unread: Default::default(), history_before: history_before.clone() };
+            self.project = ProjectInfo { name: format!("{} (read-only)", opened.name), path: None, saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, seen_passes: Default::default(), saving: None, unread: Default::default(), history_before: history_before.clone() };
             self.propose_beside(&opened.path);
         } else {
             self.settings.project_path = opened.path.display().to_string();
-            self.project = ProjectInfo { name: opened.name, path: Some(opened.path), saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, seen_passes: Default::default(), saving_notes: None, unread: Default::default(), history_before: history_before.clone() };
+            self.project = ProjectInfo { name: opened.name, path: Some(opened.path), saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, seen_passes: Default::default(), saving: None, unread: Default::default(), history_before: history_before.clone() };
         }
         // What could not be read is named, and saves keep it.
         if let Some(notice) = opened.unread.notice() {
