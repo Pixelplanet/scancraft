@@ -21,6 +21,7 @@
 
 use super::gaps::Gaps;
 use super::*;
+use std::collections::BTreeMap;
 
 /// Points the plane search looks at.
 const SEARCH_POINTS: usize = 200_000;
@@ -85,8 +86,9 @@ const PLATE_CELL_MM: f32 = 3.0;
 /// it, in `MIN_SECTORS` directions. The floor of a tray or shell has its walls round it.
 const PLATE_MIN_OUTSIDE: f32 = 0.25;
 
-/// A plane in view over this area is no part's own face...
-const SURE_AREA_MM2: f32 = 30_000.0;
+/// A plane in view over this area is taken for a table whatever stands on it (the app's tests hold a
+/// 140 x 140 mm one with a part of 6 % of the points for sure)...
+const SURE_AREA_MM2: f32 = 18_000.0;
 /// ...a smaller one with less than this share of the pass standing on it may be: the pass stays
 /// whole (a boss or hub on a plate leaves 6-19 %, the parts of the catalogue 24 % and more)...
 const BARE_ABOVE_SHARE: f32 = 0.2;
@@ -311,7 +313,7 @@ fn deep_plate(points: &[Vec3], normals: Option<&[Vec3]>, plane: &SupportPlane) -
     // (The deepest points but 1 %: strays.)
     let Some(deep) = (!depth.is_empty()).then(|| *depth.select_nth_unstable_by(k, |a, b| b.total_cmp(a)).1) else { return false };
     let foot = SupportPlane { point: plane.point - plane.normal * deep, ..*plane };
-    deep >= DEEP_PLATE_MM && raised_plate(points, normals, &vec![SegmentLabel::Object; points.len()], &foot, Some(deep)).is_some()
+    deep >= DEEP_PLATE_MM && raised_plate(points, normals, &vec![SegmentLabel::Object; points.len()], &foot, None).is_some_and(|p| plane.height_of(p.point).abs() <= 1.0)
 }
 
 /// The lowest flat surface parallel to `plane` and well below it, if one is seen beside it.
@@ -474,8 +476,8 @@ pub(super) fn with_clicks(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &Segme
     let evidence = auto.plane?;
     let labels = &auto.segmentation.labels;
     let base = table.as_ref().map(|t| t.1).or(evidence.plane)?;
-    let noted = if auto.unsure == Some(Unsure::RaisedPlate) && table.is_some() { raised_plate(points, normals, labels, &base, None) } else { None };
-    let side_of = |h: f32| noted.filter(|f| h < base.height_of(f.point) - MARGIN_MM);
+    let lowest = if table.is_some() && !seeds.negative.is_empty() { lowest_plate(points, normals, labels, &base) } else { None };
+    let side_of = |h: f32| lowest.filter(|f| h < base.height_of(f.point) + MARGIN_MM);
     let mut rest = Seeds { positive: seeds.positive.clone(), negative: Vec::new() };
     let mut plate: Option<SupportPlane> = None;
     for s in &seeds.negative {
@@ -634,6 +636,24 @@ fn give_back(points: &[Vec3], normals: Option<&[Vec3]>, labels: &mut [SegmentLab
     }
 }
 
+/// The lowest raised plate of the kept object: what everything else stands on. (The largest one may be the
+/// part's own top.)
+fn lowest_plate(points: &[Vec3], normals: Option<&[Vec3]>, labels: &[SegmentLabel], table: &SupportPlane) -> Option<SupportPlane> {
+    const BIN: f32 = 0.5;
+    const TRIES: usize = 12;
+    let mut slices: BTreeMap<i32, usize> = BTreeMap::new();
+    for (i, p) in points.iter().enumerate().filter(|(i, _)| labels[*i] == SegmentLabel::Object) {
+        let h = table.height_of(*p);
+        if h >= PLATE_HEIGHT_MM && faces(normals.map_or(Vec3::ZERO, |n| n[i]), table.normal) {
+            *slices.entry((h / BIN) as i32).or_default() += 1;
+        }
+    }
+    // A plate's slice holds a good part of what the fullest one does.
+    let most = slices.values().copied().max()?;
+    let full = slices.iter().filter(|(_, &n)| 10 * n >= most).map(|(&k, _)| k);
+    full.take(TRIES).find_map(|k| raised_plate(points, normals, labels, table, Some((k as f32 + 0.5) * BIN)))
+}
+
 /// A flat face of the kept object, parallel to the table and well above it, with something
 /// standing on it: a turntable or a board under the part, or a flange with a hub. The largest such
 /// face, or the one at height `at` above the table.
@@ -651,7 +671,9 @@ fn raised_plate(points: &[Vec3], normals: Option<&[Vec3]>, labels: &[SegmentLabe
         Some(h) => h,
         None => (slices.keys().copied().max_by_key(|&k| (window(k), -k))? as f32 + 0.5) * BIN,
     };
-    let near: Vec<(Vec3, Vec3)> = high.iter().filter(|(_, h)| (h - level).abs() < 3.0).map(|(i, _)| (points[*i], normal(*i))).collect();
+    // (Asked for one height: a thin part on the plate must not tilt it.)
+    let reach = if at.is_some() { 1.0 } else { 3.0 };
+    let near: Vec<(Vec3, Vec3)> = high.iter().filter(|(_, h)| (h - level).abs() < reach).map(|(i, _)| (points[*i], normal(*i))).collect();
     let face = refine_facing(&near, Plane { normal: table.normal, d: -table.normal.dot(table.point) - level });
     if face.normal.dot(table.normal) < FACING_COS {
         return None;
@@ -677,7 +699,8 @@ fn raised_plate(points: &[Vec3], normals: Option<&[Vec3]>, labels: &[SegmentLabe
     let (hull, middle) = outline(standing.iter().flat_map(|c| ring(*c)).map(|c| (Vec2::new(c[0] as f32, c[1] as f32) + 0.5) * PLATE_CELL_MM), PLATE_CELL_MM);
     let (beyond, sectors) = beyond(on.iter().map(|p| flat.at(*p)), &hull, middle, 0.0);
     log::debug!("raised plate? {:.1} mm up, {:.2} of it beyond what stands on it in {sectors} directions", table.height_of(on[0]), beyond as f32 / on.len() as f32);
-    if (beyond as f32) < PLATE_MIN_OUTSIDE * on.len() as f32 || sectors < MIN_SECTORS {
+    // (A click on it says enough: a part may cover most of its disc.)
+    if at.is_none() && ((beyond as f32) < PLATE_MIN_OUTSIDE * on.len() as f32 || sectors < MIN_SECTORS) {
         return None;
     }
     let centre = on.iter().sum::<Vec3>() / on.len() as f32;

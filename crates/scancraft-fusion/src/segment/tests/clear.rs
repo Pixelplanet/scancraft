@@ -644,6 +644,28 @@ fn a_click_on_the_side_of_a_plate_removes_the_plate_not_the_part() {
 }
 
 #[test]
+fn a_click_on_the_side_takes_the_lowest_plate_not_the_largest_face() {
+    // A 120 x 90 mm plate with a boss on a smaller disc: the plate's top is the largest face.
+    for thick in [1.3, 6.0] {
+        let mut b = Build::new(56);
+        let on_part = |q: Vec2| (-20.0..=100.0).contains(&q.x) && q.y.abs() <= 45.0;
+        let (r, h, boss) = (60.0, 20.0, Vec2::new(40.0, 10.0));
+        b.level(Part::Board, h, [-r, r], [-r, r], 1.0, |q| q.length() <= r && !on_part(q));
+        b.round(Part::Board, Vec2::ZERO, r, [0.05, h], 1.0);
+        b.level(Part::Table, 0.0, [-110.0, 140.0], [-110.0, 110.0], 1.0, |q| q.length() > r + 0.7 && !on_part(q));
+        b.level(Part::Object, h + thick, [-20.0, 100.0], [-45.0, 45.0], 1.0, |q| q.distance(boss) > 9.0);
+        b.sides(Part::Object, [-20.0, 100.0], [-45.0, 45.0], [h + 0.05, h + thick]);
+        b.round(Part::Object, boss, 9.0, [h + thick, h + 20.0], 1.0);
+        b.level(Part::Object, h + 20.0, [31.0, 49.0], [1.0, 19.0], 1.0, |q| q.distance(boss) <= 9.0);
+        for click in [Vec3::new(-60.0, 0.0, 12.0), Vec3::new(0.0, -60.0, 19.7), Vec3::new(-45.0, 0.0, h)] {
+            let c = check(&b.s, Some(&Seeds { positive: Vec::new(), negative: vec![click] }));
+            assert!(b.s.kept(&c.segmentation, Part::Object) >= 0.99, "{thick} mm, click {click}: part kept {}", b.s.kept(&c.segmentation, Part::Object));
+            assert!(b.s.kept(&c.segmentation, Part::Board) <= 0.02, "{thick} mm, click {click}: disc kept {}", b.s.kept(&c.segmentation, Part::Board));
+        }
+    }
+}
+
+#[test]
 fn a_low_board_is_named_and_one_click_removes_it() {
     for h in [3.5, 5.0, 8.0] {
         let s = on_disc(h, 40.0, true);

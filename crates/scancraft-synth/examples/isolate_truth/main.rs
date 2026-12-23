@@ -14,6 +14,8 @@
 //!   --scraper DIR     R1, R2, R3 of revo-scraper-v1, checked against the cropped cloud of R3
 //!   --click NAME=X,Y,Z  an exclude click in that pass (repeatable; the pass is then isolated with it)
 //!   --keep NAME=X,Y,Z   a keep click
+//!   --disc-clicks     only passes with a disc or board: one exclude click on it, at 4 places of its side
+//!                     and 4 of its top; prints the part and the disc kept after each
 //!   --cut             isolate with Plane Cut at its automatic placement instead (up hint +Z)
 //!   --probe           only the evidence of the plane `find_table` finds (probe.rs)
 //!   --evidence        also print the evidence of the plane the library judged
@@ -88,6 +90,7 @@ struct Args {
     scraper: Option<PathBuf>,
     clicks: Vec<(String, Vec3)>,
     keeps: Vec<(String, Vec3)>,
+    disc_clicks: bool,
     cut: bool,
     probe: bool,
     evidence: bool,
@@ -124,6 +127,7 @@ fn parse() -> Option<Args> {
             "--scraper" => a.scraper = Some(it.next()?.into()),
             "--click" => a.clicks.push(point(&it.next()?)?),
             "--keep" => a.keeps.push(point(&it.next()?)?),
+            "--disc-clicks" => a.disc_clicks = true,
             "--cut" => a.cut = true,
             "--probe" => a.probe = true,
             "--evidence" => a.evidence = true,
@@ -139,7 +143,7 @@ fn parse() -> Option<Args> {
 
 fn main() {
     let Some(args) = parse() else {
-        eprintln!("usage: isolate_truth <out dir> [--scenes LIST] [--part-only] [--seeds A-B] [--cases LIST] [--stripe A,B] [--real NAME=PLY] [--scraper DIR] [--click NAME=X,Y,Z] [--keep NAME=X,Y,Z] [--cut] [--cache DIR] [--against DIR] [--no-catalogue] [--jobs N]");
+        eprintln!("usage: isolate_truth <out dir> [--scenes LIST] [--part-only] [--seeds A-B] [--cases LIST] [--stripe A,B] [--real NAME=PLY] [--scraper DIR] [--click NAME=X,Y,Z] [--keep NAME=X,Y,Z] [--disc-clicks] [--cut] [--cache DIR] [--against DIR] [--no-catalogue] [--jobs N]");
         std::process::exit(2);
     };
     std::fs::create_dir_all(args.out.join("masks")).expect("create the out dir");
@@ -179,6 +183,11 @@ fn main() {
 
     if args.probe {
         let lines: Vec<String> = items.par_iter().map(|i| probe::line(&i.name, &i.points, i.class.as_deref())).collect();
+        println!("{}", lines.join("\n"));
+        return;
+    }
+    if args.disc_clicks {
+        let lines: Vec<String> = items.par_iter().filter_map(disc_clicks).collect();
         println!("{}", lines.join("\n"));
         return;
     }
@@ -247,6 +256,35 @@ fn run(item: &Item, args: &Args) -> Outcome {
     let object: Vec<bool> = checked.segmentation.labels.iter().map(|l| *l == SegmentLabel::Object).collect();
     let kept = object.iter().filter(|k| **k).count();
     Outcome { whole: kept == total, kept, object, unsure: checked.unsure.map(|u| format!("{u:?}")), seconds: t.elapsed().as_secs_f64() }
+}
+
+/// One exclude click on the disc, at 4 places of its side and 4 of its top, each on its own.
+fn disc_clicks(item: &Item) -> Option<String> {
+    let class = item.class.as_ref().filter(|c| c.contains(&DISC))?;
+    let normal = |i: usize| Vec3::from(item.points[i].normal).normalize_or_zero();
+    let disc: Vec<usize> = (0..class.len()).filter(|&i| class[i] == DISC).collect();
+    // The top's direction: that of most of the disc's points.
+    let up = (0..24).map(|k| normal(disc[k * disc.len() / 24])).max_by_key(|u| disc.iter().step_by(50).filter(|&&i| normal(i).dot(*u) > 0.95).count())?;
+    let positions: Vec<Vec3> = item.points.iter().map(position).collect();
+    let normals: Vec<Vec3> = (0..class.len()).map(normal).collect();
+    let mut line = format!("{:<34}", item.name);
+    for (what, at) in [("side", disc.iter().copied().filter(|&i| normal(i).dot(up).abs() < 0.2).collect::<Vec<_>>()), ("top", disc.iter().copied().filter(|&i| normal(i).dot(up) > 0.95).collect())] {
+        line += &format!(" | {what}");
+        if at.len() < 100 {
+            line += " not seen";
+            continue;
+        }
+        for k in 0..4 {
+            let seeds = Seeds { positive: Vec::new(), negative: vec![positions[at[(2 * k + 1) * at.len() / 8]]] };
+            let c = segment_object_checked(&positions, Some(&normals), &SegmentConfig::default(), Some(&seeds), None);
+            let share = |f: &dyn Fn(u8) -> bool| {
+                let all: Vec<usize> = (0..class.len()).filter(|&i| f(class[i])).collect();
+                100.0 * all.iter().filter(|&&i| c.segmentation.labels[i] == SegmentLabel::Object).count() as f64 / all.len().max(1) as f64
+            };
+            line += &format!("  {:.1}/{:.1}", share(&|c| c <= STICKER), share(&|c| c == DISC));
+        }
+    }
+    Some(line + "  (% of the part / of the disc)")
 }
 
 /// What the library found out about its plane.
