@@ -959,3 +959,9 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   - **Stored marker map**: the turntable's working volume waits for the first pose on the map. When the
     scanner stood elsewhere than at the map capture it was set up at a guessed place and cut the part
     (benchmark case `global-true-table-normal`, seed 1: coverage 22 -> 100 %).
+- 2026-12-23 (agent pool, branch `agent/j-20261222-212552-1ed5`) — **Track Again and Recover**
+  (`docs/reports/2026-12-23-track-again.md`, scan-sessions.md §8): a recorded pass is computed again from
+  all recorded frames with today's rules and offered beside the old one (Replace, Keep Both, Reject). A
+  frame link puts it where the old pass is, or there is none and only Keep Both. Crash recordings become
+  passes the same way. Simulator: 0.16 mm worst pose error where a live scan with gaps had 6 mm. The three
+  real USB recordings recover; VCSEL came out worse than live. No real Full-field recording was tried.

@@ -73,12 +73,19 @@ impl Link {
 /// Up to this device time (included) a session's live poses are in a frame that was thrown away
 /// when Auto motion found the turntable.
 fn auto_switch_ms(segment: &CaptureSegment) -> Option<u64> {
-    segment.settings.get("auto_turntable_ms").and_then(serde_json::Value::as_u64)
+    segment
+        .settings
+        .get("auto_turntable_ms")
+        .and_then(serde_json::Value::as_u64)
 }
 
 /// Whether the row belongs to the part before its session's Auto switch.
 pub fn before_auto_switch(record: &CaptureRecord, row: &TrackRow) -> bool {
-    record.captures.get(row.segment as usize).and_then(auto_switch_ms).is_some_and(|ms| row.device_ms <= ms)
+    record
+        .captures
+        .get(row.segment as usize)
+        .and_then(auto_switch_ms)
+        .is_some_and(|ms| row.device_ms <= ms)
 }
 
 fn tracked(row: &TrackRow) -> bool {
@@ -86,7 +93,10 @@ fn tracked(row: &TrackRow) -> bool {
 }
 
 fn pose_of(row: &TrackRow) -> Transform {
-    Transform::from_rotation_translation(Quat::from_array(row.rotation).normalize(), Vec3::from(row.translation))
+    Transform::from_rotation_translation(
+        Quat::from_array(row.rotation).normalize(),
+        Vec3::from(row.translation),
+    )
 }
 
 fn angle_deg(a: Quat, b: Quat) -> f32 {
@@ -96,12 +106,26 @@ fn angle_deg(a: Quat, b: Quat) -> f32 {
 /// The motion old <- new that most frames agree on. `centre`: the middle of the old surface (old
 /// frame), where distances are measured. `on_map`: the pass was tracked against a stored marker map.
 /// `new` holds no frames the new run threw away at an Auto switch of its own.
-pub fn frame_link(record: &CaptureRecord, old: &[TrackRow], new: &[TrackRow], centre: Vec3, on_map: bool) -> Link {
-    let by_key: HashMap<(u32, u64), &TrackRow> = old.iter().filter(|r| tracked(r) && !before_auto_switch(record, r)).map(|r| ((r.segment, r.device_ms), r)).collect();
+pub fn frame_link(
+    record: &CaptureRecord,
+    old: &[TrackRow],
+    new: &[TrackRow],
+    centre: Vec3,
+    on_map: bool,
+) -> Link {
+    let by_key: HashMap<(u32, u64), &TrackRow> = old
+        .iter()
+        .filter(|r| tracked(r) && !before_auto_switch(record, r))
+        .map(|r| ((r.segment, r.device_ms), r))
+        .collect();
     let motions: Vec<Transform> = new
         .iter()
         .filter(|r| tracked(r))
-        .filter_map(|r| by_key.get(&(r.segment, r.device_ms)).map(|l| scancraft_align::compose(&pose_of(l), &pose_of(r).inverse())))
+        .filter_map(|r| {
+            by_key
+                .get(&(r.segment, r.device_ms))
+                .map(|l| scancraft_align::compose(&pose_of(l), &pose_of(r).inverse()))
+        })
         .collect();
     link_of(&motions, centre, on_map)
 }
@@ -111,7 +135,10 @@ fn link_of(motions: &[Transform], centre: Vec3, on_map: bool) -> Link {
     // How far `t` puts the point that `at` puts on the middle of the surface.
     let off = |at: &Transform, t: &Transform| {
         let x = at.inverse().transform_point3(centre);
-        (t.transform_point3(x).distance(centre), angle_deg(at.rotation, t.rotation))
+        (
+            t.transform_point3(x).distance(centre),
+            angle_deg(at.rotation, t.rotation),
+        )
     };
     let agrees = |at: &Transform, t: &Transform| {
         let (mm, deg) = off(at, t);
@@ -122,15 +149,42 @@ fn link_of(motions: &[Transform], centre: Vec3, on_map: bool) -> Link {
         let (mut mm, mut deg): (Vec<f32>, Vec<f32>) = diffs.iter().copied().unzip();
         mm.sort_by(f32::total_cmp);
         deg.sort_by(f32::total_cmp);
-        let q = |v: &[f32], f: f32| v.get(((v.len() as f32 * f) as usize).min(v.len().saturating_sub(1))).copied().unwrap_or(0.0);
-        LinkReport { shared, agreeing: diffs.iter().filter(|(m, d)| *m <= LINK_MM && *d <= LINK_DEG).count(), median_mm: q(&mm, 0.5), p95_mm: q(&mm, 0.95), median_deg: q(&deg, 0.5), p95_deg: q(&deg, 0.95) }
+        let q = |v: &[f32], f: f32| {
+            v.get(((v.len() as f32 * f) as usize).min(v.len().saturating_sub(1)))
+                .copied()
+                .unwrap_or(0.0)
+        };
+        LinkReport {
+            shared,
+            agreeing: diffs
+                .iter()
+                .filter(|(m, d)| *m <= LINK_MM && *d <= LINK_DEG)
+                .count(),
+            median_mm: q(&mm, 0.5),
+            p95_mm: q(&mm, 0.95),
+            median_deg: q(&deg, 0.5),
+            p95_deg: q(&deg, 0.95),
+        }
     };
     if shared < LINK_MIN_FRAMES {
-        return Link::None { why: format!("only {shared} frames have a place in both the live scan and the new result"), report: LinkReport { shared, ..Default::default() } };
+        return Link::None {
+            why: format!(
+                "only {shared} frames have a place in both the live scan and the new result"
+            ),
+            report: LinkReport {
+                shared,
+                ..Default::default()
+            },
+        };
     }
     // The frame most others agree with (at most 400 tried, spread over the pass).
     let step = shared.div_ceil(400);
-    let best = motions.iter().step_by(step).max_by_key(|at| motions.iter().filter(|t| agrees(at, t)).count()).copied().unwrap_or_default();
+    let best = motions
+        .iter()
+        .step_by(step)
+        .max_by_key(|at| motions.iter().filter(|t| agrees(at, t)).count())
+        .copied()
+        .unwrap_or_default();
     // Its group's mean, taken again from the frames that agree with the mean.
     let mut t = best;
     for _ in 0..10 {
@@ -155,14 +209,28 @@ fn link_of(motions: &[Transform], centre: Vec3, on_map: bool) -> Link {
     }
     let r = report(&t);
     if r.agreeing < LINK_MIN_FRAMES || r.agreeing * 2 <= shared {
-        return Link::None { why: format!("only {} of {shared} frames kept their place against each other", r.agreeing), report: r };
+        return Link::None {
+            why: format!(
+                "only {} of {shared} frames kept their place against each other",
+                r.agreeing
+            ),
+            report: r,
+        };
     }
     if on_map {
         let (mm, deg) = off(&Transform::default(), &t);
         if mm > MAP_MM || deg > MAP_DEG {
-            return Link::None { why: format!("the new result lies {mm:.1} mm and {deg:.1}° beside the live scan on the same marker map"), report: r };
+            return Link::None {
+                why: format!(
+                    "the new result lies {mm:.1} mm and {deg:.1}° beside the live scan on the same marker map"
+                ),
+                report: r,
+            };
         }
-        return Link::Held { t: Transform::default(), report: report(&Transform::default()) };
+        return Link::Held {
+            t: Transform::default(),
+            report: report(&Transform::default()),
+        };
     }
     Link::Held { t, report: r }
 }
@@ -207,32 +275,56 @@ pub struct Options {
 
 impl Options {
     pub fn recorded(config: &ScanConfig) -> Self {
-        Options { tracking: config.tracking, window: None, accuracy: config.accuracy }
+        Options {
+            tracking: config.tracking,
+            window: None,
+            accuracy: config.accuracy,
+        }
     }
 
     /// The pass's scan settings with these options.
     pub fn config(&self, pass: &ScanConfig) -> ScanConfig {
-        ScanConfig { tracking: self.tracking, accuracy: self.accuracy, ..pass.clone() }
+        ScanConfig {
+            tracking: self.tracking,
+            accuracy: self.accuracy,
+            ..pass.clone()
+        }
     }
 }
 
 /// The near and far limit the pass's first session was captured with, mm.
 pub fn recorded_window(record: &CaptureRecord) -> (f32, f32) {
-    let settings = record.captures.first().map(|c| &c.settings).filter(|s| !s.is_null()).unwrap_or(&record.settings);
-    let get = |k: &str, d: f64| settings.get(k).and_then(serde_json::Value::as_f64).unwrap_or(d) as f32;
+    let settings = record
+        .captures
+        .first()
+        .map(|c| &c.settings)
+        .filter(|s| !s.is_null())
+        .unwrap_or(&record.settings);
+    let get = |k: &str, d: f64| {
+        settings
+            .get(k)
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(d) as f32
+    };
     (get("min_mm", 150.0), get("max_mm", 450.0))
 }
 
 /// The tracking modes one session's recording allows, the recorded one first.
 fn session_tracking(c: &ScanConfig, colour: bool) -> Vec<TrackingMode> {
     let changeable = match (c.light, c.tracking) {
-        (LightSource::FullFieldHd | LightSource::VcselRapid | LightSource::HybridHd, TrackingMode::Feature | TrackingMode::Color) => true,
+        (
+            LightSource::FullFieldHd | LightSource::VcselRapid | LightSource::HybridHd,
+            TrackingMode::Feature | TrackingMode::Color,
+        ) => true,
         (LightSource::FullFieldHd, TrackingMode::Marker) => true,
         _ => false,
     };
     let mut out = vec![c.tracking];
     if changeable {
-        let also = [Some(TrackingMode::Feature), colour.then_some(TrackingMode::Color)];
+        let also = [
+            Some(TrackingMode::Feature),
+            colour.then_some(TrackingMode::Color),
+        ];
         out.extend(also.into_iter().flatten().filter(|t| *t != c.tracking));
     }
     out
@@ -241,16 +333,31 @@ fn session_tracking(c: &ScanConfig, colour: bool) -> Vec<TrackingMode> {
 /// The tracking modes the recording allows in all its sessions, the first session's first (when no
 /// mode suits all: only that, and [`run`] tracks each session as it was recorded), and why Color is
 /// missing when only that is. `colour`: every session has its colour recording.
-pub fn offered_tracking(configs: &[ScanConfig], colour: bool, colour_calibration: bool) -> (Vec<TrackingMode>, Option<&'static str>) {
-    let Some(first) = configs.first() else { return (Vec::new(), None) };
+pub fn offered_tracking(
+    configs: &[ScanConfig],
+    colour: bool,
+    colour_calibration: bool,
+) -> (Vec<TrackingMode>, Option<&'static str>) {
+    let Some(first) = configs.first() else {
+        return (Vec::new(), None);
+    };
     let shared = |colour: bool| -> Vec<TrackingMode> {
         let mut modes = session_tracking(first, colour);
-        modes.retain(|t| configs.iter().all(|c| session_tracking(c, colour).contains(t)));
+        modes.retain(|t| {
+            configs
+                .iter()
+                .all(|c| session_tracking(c, colour).contains(t))
+        });
         modes
     };
     let mut out = shared(colour && colour_calibration);
-    let no_colour = (!out.contains(&TrackingMode::Color) && shared(true).contains(&TrackingMode::Color))
-        .then_some(if colour { "Color tracking needs the scanner's colour calibration, which this recording does not have" } else { "Color tracking needs a colour recording, which this pass does not have" });
+    let no_colour = (!out.contains(&TrackingMode::Color)
+        && shared(true).contains(&TrackingMode::Color))
+    .then_some(if colour {
+        "Color tracking needs the scanner's colour calibration, which this recording does not have"
+    } else {
+        "Color tracking needs a colour recording, which this pass does not have"
+    });
     if out.is_empty() {
         out.push(first.tracking);
     }
@@ -260,7 +367,10 @@ pub fn offered_tracking(configs: &[ScanConfig], colour: bool, colour_calibration
 /// Whether the calibration files hold the colour camera's.
 pub fn has_colour_calibration(files: &[(String, Vec<u8>)]) -> bool {
     let has = |name: &str| files.iter().any(|(n, _)| n == name);
-    has(scancraft_driver::mock::MOCK_CALIBRATION_FILE) || ["Prgb.bin", "Distort.bin", "LC_RT.bin"].into_iter().all(has)
+    has(scancraft_driver::mock::MOCK_CALIBRATION_FILE)
+        || ["Prgb.bin", "Distort.bin", "LC_RT.bin"]
+            .into_iter()
+            .all(has)
 }
 
 /// The scan settings of every session.
@@ -269,7 +379,15 @@ pub fn session_configs(record: &CaptureRecord) -> Vec<ScanConfig> {
     if record.captures.is_empty() {
         return first.into_iter().collect();
     }
-    record.captures.iter().filter_map(|c| serde_json::from_value(c.scan_config.clone()).ok().or_else(|| first.clone())).collect()
+    record
+        .captures
+        .iter()
+        .filter_map(|c| {
+            serde_json::from_value(c.scan_config.clone())
+                .ok()
+                .or_else(|| first.clone())
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------- the recording
@@ -313,10 +431,15 @@ pub fn recording_files(record: &CaptureRecord) -> Vec<String> {
 /// missing file and about one that ends too early.
 pub fn check_recordings(record: &CaptureRecord, pass_dir: &Path) -> Recordings {
     let spans = crate::replay::session_spans(record, pass_dir);
-    let mut out = Recordings { colour: true, ..Default::default() };
+    let mut out = Recordings {
+        colour: true,
+        ..Default::default()
+    };
     for (i, (main, rgb)) in spans.iter().enumerate() {
         let s = record.captures.get(i);
-        let used = s.is_none_or(|s| s.frames.received > 0 || s.frames.processed > 0 || s.recorded == Some(true));
+        let used = s.is_none_or(|s| {
+            s.frames.received > 0 || s.frames.processed > 0 || s.recorded == Some(true)
+        });
         let Some((path, ..)) = main else {
             if used {
                 out.missing.push(i);
@@ -327,33 +450,46 @@ pub fn check_recordings(record: &CaptureRecord, pass_dir: &Path) -> Recordings {
         out.colour &= rgb.is_some();
         let Some(s) = s else { continue };
         let wants_rgb = s.rgb_recorded == Some(true);
-        let mut check = |stats: &serde_json::Value, path: Option<&PathBuf>, offset: u64, what: &str| {
-            if stats.is_null() {
-                return;
-            }
-            let get = |k: &str| stats.get(k).and_then(serde_json::Value::as_u64).unwrap_or(0);
-            out.dropped += get("records_dropped");
-            let is = |k: &str| stats.get(k).and_then(serde_json::Value::as_bool);
-            let len = path.and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len());
-            let why = if let Some(e) = stats.get("error").and_then(|e| e.as_str()) {
-                format!("the {what} stopped with an error: {e}")
-            } else if is("stopped_early") == Some(true) {
-                format!("the {what} was stopped before the scan ended")
-            } else if len < offset + get("bytes_written") {
-                format!("the {what} file is shorter than what was written")
-            } else if is("finished") == Some(false) {
-                format!("the {what} was not closed")
-            } else {
-                return;
+        let mut check =
+            |stats: &serde_json::Value, path: Option<&PathBuf>, offset: u64, what: &str| {
+                if stats.is_null() {
+                    return;
+                }
+                let get = |k: &str| {
+                    stats
+                        .get(k)
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0)
+                };
+                out.dropped += get("records_dropped");
+                let is = |k: &str| stats.get(k).and_then(serde_json::Value::as_bool);
+                let len = path
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .map_or(0, |m| m.len());
+                let why = if let Some(e) = stats.get("error").and_then(|e| e.as_str()) {
+                    format!("the {what} stopped with an error: {e}")
+                } else if is("stopped_early") == Some(true) {
+                    format!("the {what} was stopped before the scan ended")
+                } else if len < offset + get("bytes_written") {
+                    format!("the {what} file is shorter than what was written")
+                } else if is("finished") == Some(false) {
+                    format!("the {what} was not closed")
+                } else {
+                    return;
+                };
+                if out.cut.last().is_none_or(|(n, _)| *n != i) {
+                    out.cut.push((i, why));
+                }
             };
-            if out.cut.last().is_none_or(|(n, _)| *n != i) {
-                out.cut.push((i, why));
-            }
-        };
         check(&s.recording, Some(path), s.raw_offset, "recording");
         // A colour recording that is not there at all costs the pictures (`colour`), not the surface.
         if wants_rgb && rgb.is_some() {
-            check(&s.rgb_recording, rgb.as_ref().map(|(p, ..)| p), s.raw_rgb_offset, "colour recording");
+            check(
+                &s.rgb_recording,
+                rgb.as_ref().map(|(p, ..)| p),
+                s.raw_rgb_offset,
+                "colour recording",
+            );
         }
     }
     out.colour &= out.any;
@@ -377,13 +513,35 @@ impl LiveGaps {
     pub fn of(log: &CaptureLog) -> Self {
         let mut gaps = LiveGaps::default();
         for (i, s) in log.record.captures.iter().enumerate() {
-            let rows: Vec<&TrackRow> = log.rows.iter().filter(|r| r.segment as usize == i).collect();
-            let near = |r: &TrackRow| r.state == "near_held" || s.near_held_ms.contains(&r.device_ms);
-            gaps.held.push(rows.windows(2).filter(|w| near(w[0]) && near(w[1])).map(|w| (w[0].device_ms, w[1].device_ms)).collect());
+            let rows: Vec<&TrackRow> = log
+                .rows
+                .iter()
+                .filter(|r| r.segment as usize == i)
+                .collect();
+            let near =
+                |r: &TrackRow| r.state == "near_held" || s.near_held_ms.contains(&r.device_ms);
+            gaps.held.push(
+                rows.windows(2)
+                    .filter(|w| near(w[0]) && near(w[1]))
+                    .map(|w| (w[0].device_ms, w[1].device_ms))
+                    .collect(),
+            );
             let mut paused = Vec::new();
             let mut since: Option<u64> = None;
-            let last_before = |t: u64| rows.iter().filter(|r| r.host_ms <= t).map(|r| r.device_ms + 1).max().unwrap_or(0);
-            let first_after = |t: u64| rows.iter().filter(|r| r.host_ms >= t).map(|r| r.device_ms).min().unwrap_or(u64::MAX);
+            let last_before = |t: u64| {
+                rows.iter()
+                    .filter(|r| r.host_ms <= t)
+                    .map(|r| r.device_ms + 1)
+                    .max()
+                    .unwrap_or(0)
+            };
+            let first_after = |t: u64| {
+                rows.iter()
+                    .filter(|r| r.host_ms >= t)
+                    .map(|r| r.device_ms)
+                    .min()
+                    .unwrap_or(u64::MAX)
+            };
             for e in &s.events {
                 match e.what.as_str() {
                     "paused" => since = since.or(Some(last_before(e.t_ms))),
@@ -398,7 +556,10 @@ impl LiveGaps {
     }
 
     pub fn action(&self, f: &ReplayFrame) -> FrameAction {
-        let any = |list: &[Vec<(u64, u64)>], in_it: &dyn Fn(u64, u64) -> bool| list.get(f.segment).is_some_and(|l| l.iter().any(|&(a, b)| in_it(a, b)));
+        let any = |list: &[Vec<(u64, u64)>], in_it: &dyn Fn(u64, u64) -> bool| {
+            list.get(f.segment)
+                .is_some_and(|l| l.iter().any(|&(a, b)| in_it(a, b)))
+        };
         if any(&self.paused, &|a, b| f.device_ms >= a && f.device_ms < b) {
             FrameAction::Skip(IN_PAUSE)
         } else if any(&self.held, &|a, b| f.device_ms >= a && f.device_ms <= b) {
@@ -462,7 +623,10 @@ pub struct Counts {
 
 impl Counts {
     pub fn of(record: &CaptureRecord, rows: &[TrackRow], points: usize) -> Self {
-        let mut c = Counts { points, ..Default::default() };
+        let mut c = Counts {
+            points,
+            ..Default::default()
+        };
         for r in rows {
             if before_auto_switch(record, r) {
                 c.thrown_away += 1;
@@ -531,7 +695,14 @@ impl TrackResult {
     pub fn meta(&self, old: &PassMeta) -> PassMeta {
         let config = self.options.config(&old.scan_config);
         let fresh = PassMeta::new(config.clone(), old.device.clone(), old.start);
-        PassMeta { scan_config: config, dense_marker_fusion: fresh.dense_marker_fusion, marker_line_pieces: fresh.marker_line_pieces, table_cut: None, object_set: false, ..old.clone() }
+        PassMeta {
+            scan_config: config,
+            dense_marker_fusion: fresh.dense_marker_fusion,
+            marker_line_pieces: fresh.marker_line_pieces,
+            table_cut: None,
+            object_set: false,
+            ..old.clone()
+        }
     }
 }
 
@@ -546,13 +717,23 @@ fn sessions(list: &[usize]) -> String {
 
 /// Runs the pass again from every recorded frame. `Err(CANCELLED)` when asked to stop.
 pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> {
-    let RunInput { id, log, pass_dir, meta, options, old, unlinked } = input;
+    let RunInput {
+        id,
+        log,
+        pass_dir,
+        meta,
+        options,
+        old,
+        unlinked,
+    } = input;
     let record = &log.record;
     let recordings = check_recordings(record, &pass_dir);
     let gaps = LiveGaps::of(&log);
     let configs = session_configs(record);
     // Sessions captured in modes that no single one can stand in for keep their own.
-    let one_for_all = configs.iter().all(|c| session_tracking(c, true).contains(&options.tracking));
+    let one_for_all = configs
+        .iter()
+        .all(|c| session_tracking(c, true).contains(&options.tracking));
     let as_recorded = !one_for_all || configs.iter().all(|c| c.tracking == options.tracking);
     let change = |c: &mut ScanConfig| {
         if one_for_all {
@@ -562,9 +743,12 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
     };
     // The rules a new pass would run with today, whatever the record names.
     let line_pieces = |o: &mut scancraft_pipeline::PipelineOptions| {
-        o.marker_line_pieces = scancraft_pipeline::marker_line_pieces_default(&options.config(&meta.scan_config));
+        o.marker_line_pieces =
+            scancraft_pipeline::marker_line_pieces_default(&options.config(&meta.scan_config));
     };
-    let colour_geometry = scancraft_pipeline::ColourGeometryOptions::for_capture_version(crate::worker::COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES)?;
+    let colour_geometry = scancraft_pipeline::ColourGeometryOptions::for_capture_version(
+        crate::worker::COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES,
+    )?;
     let frame = |f: ReplayFrame| {
         if progress.cancelled() {
             return FrameAction::Stop;
@@ -594,18 +778,41 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
     progress.building.store(true, Relaxed);
     let started = std::time::Instant::now();
     let old_points: Vec<Vec3> = old.pass_cloud()?.points.iter().map(|(p, _)| *p).collect();
-    let mut centre = (old_points.iter().fold(glam::DVec3::ZERO, |a, p| a + p.as_dvec3()) / old_points.len().max(1) as f64).as_vec3();
+    let mut centre = (old_points
+        .iter()
+        .fold(glam::DVec3::ZERO, |a, p| a + p.as_dvec3())
+        / old_points.len().max(1) as f64)
+        .as_vec3();
     if old_points.is_empty() {
         // Nothing to keep in place (a pass without points, a crash recording): 300 mm in front of
         // the live scanner's middle frame stands in for the surface.
-        let posed: Vec<&TrackRow> = log.rows.iter().filter(|r| tracked(r) && !before_auto_switch(record, r)).collect();
-        centre = posed.get(posed.len() / 2).map_or(Vec3::ZERO, |r| pose_of(r).transform_point3(Vec3::Y * 300.0));
+        let posed: Vec<&TrackRow> = log
+            .rows
+            .iter()
+            .filter(|r| tracked(r) && !before_auto_switch(record, r))
+            .collect();
+        centre = posed
+            .get(posed.len() / 2)
+            .map_or(Vec3::ZERO, |r| pose_of(r).transform_point3(Vec3::Y * 300.0));
     }
     let on_map = map.is_some() && options.tracking == TrackingMode::GlobalMarker;
     // The run may find the turntable at another frame than the live scan did, or not at all.
-    let kept: Vec<TrackRow> = r.rows.iter().filter(|row| !r.auto_switched.iter().any(|&(s, ms)| row.segment == s && row.device_ms <= ms)).cloned().collect();
+    let kept: Vec<TrackRow> = r
+        .rows
+        .iter()
+        .filter(|row| {
+            !r.auto_switched
+                .iter()
+                .any(|&(s, ms)| row.segment == s && row.device_ms <= ms)
+        })
+        .cloned()
+        .collect();
     let link = if unlinked {
-        Link::None { why: "this pass was itself made from its recording without a link to the live scan".into(), report: LinkReport::default() }
+        Link::None {
+            why: "this pass was itself made from its recording without a link to the live scan"
+                .into(),
+            report: LinkReport::default(),
+        }
     } else {
         frame_link(record, &log.rows, &kept, centre, on_map)
     };
@@ -619,7 +826,10 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         drop(tracker);
         let config = options.config(&meta.scan_config);
         let dense = PassMeta::new(config.clone(), None, meta.start).dense_marker_fusion;
-        tracker = Tracker::from_keyframes(crate::project::tracker_config(&config, meta.device.as_ref(), dense), keyframes);
+        tracker = Tracker::from_keyframes(
+            crate::project::tracker_config(&config, meta.device.as_ref(), dense),
+            keyframes,
+        );
         move_pictures(&mut pictures, &t);
         move_markers(&mut markers, &t);
     }
@@ -630,20 +840,40 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         return Err(crate::replay::CANCELLED.into());
     }
     let points = tracker.fused_points();
-    log::info!("Track Again, pass {id}: {} frames decoded in {frames_s:.1} s, surface built in {:.1} s", r.decoded, started.elapsed().as_secs_f32());
-    let coverage = link.transform().filter(|_| !old_points.is_empty()).map(|_| {
-        let new: Vec<Vec3> = points.iter().map(|p| Vec3::from(p.position)).collect();
-        Coverage { old_points: old_points.len(), uncovered: without_neighbour(&old_points, &new, COVER_MM) }
-    });
+    log::info!(
+        "Track Again, pass {id}: {} frames decoded in {frames_s:.1} s, surface built in {:.1} s",
+        r.decoded,
+        started.elapsed().as_secs_f32()
+    );
+    let coverage = link
+        .transform()
+        .filter(|_| !old_points.is_empty())
+        .map(|_| {
+            let new: Vec<Vec3> = points.iter().map(|p| Vec3::from(p.position)).collect();
+            Coverage {
+                old_points: old_points.len(),
+                uncovered: without_neighbour(&old_points, &new, COVER_MM),
+            }
+        });
     let mut keep_only = Vec::new();
     if !recordings.missing.is_empty() {
-        keep_only.push(format!("{} of the scan was not recorded, or its file is gone", sessions(&recordings.missing)));
+        keep_only.push(format!(
+            "{} of the scan was not recorded, or its file is gone",
+            sessions(&recordings.missing)
+        ));
     }
     for (i, why) in &recordings.cut {
         keep_only.push(format!("{}: {why}", sessions(&[*i])));
     }
-    for (i, why) in r.damaged.iter().filter(|(i, _)| !recordings.cut.iter().any(|(c, _)| c == i)) {
-        keep_only.push(format!("{}: the recording is damaged ({why})", sessions(&[*i])));
+    for (i, why) in r
+        .damaged
+        .iter()
+        .filter(|(i, _)| !recordings.cut.iter().any(|(c, _)| c == i))
+    {
+        keep_only.push(format!(
+            "{}: the recording is damaged ({why})",
+            sessions(&[*i])
+        ));
     }
     if !r.ai_masked_sessions.is_empty() {
         keep_only.push(format!("{} ran with the live object mask, which was not recorded: the background is in the new result", sessions(&r.ai_masked_sessions)));
@@ -651,13 +881,18 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
     // A pass that never had points has nothing to lose its place against.
     if let Link::None { why, .. } = &link {
         if !old_points.is_empty() {
-            keep_only.push(format!("its place against the old pass is not known: {why}"));
+            keep_only.push(format!(
+                "its place against the old pass is not known: {why}"
+            ));
         }
     }
     Ok(TrackResult {
         options,
         old: Counts::of(record, &log.rows, old_points.len()),
-        new: Counts { thrown_away: r.rows.len() - kept.len(), ..Counts::of(&CaptureRecord::default(), &kept, points.len()) },
+        new: Counts {
+            thrown_away: r.rows.len() - kept.len(),
+            ..Counts::of(&CaptureRecord::default(), &kept, points.len())
+        },
         tracker,
         points,
         pictures,
@@ -685,7 +920,9 @@ pub fn without_neighbour(points: &[Vec3], to: &[Vec3], reach: f32) -> usize {
     for q in to {
         grid.entry(key(q)).or_default().push(*q);
     }
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(8);
     let grid = &grid;
     std::thread::scope(|scope| {
         let jobs: Vec<_> = points
@@ -696,8 +933,15 @@ pub fn without_neighbour(points: &[Vec3], to: &[Vec3], reach: f32) -> usize {
                         .filter(|p| {
                             let k = key(p);
                             // Its own cell first: that settles most points.
-                            let near = |d: glam::IVec3| grid.get(&(k + d)).is_some_and(|c| c.iter().any(|q| q.distance_squared(**p) <= reach * reach));
-                            !(near(glam::IVec3::ZERO) || (0..27).filter(|i| *i != 13).any(|i| near(glam::IVec3::new(i % 3 - 1, i / 3 % 3 - 1, i / 9 - 1))))
+                            let near = |d: glam::IVec3| {
+                                grid.get(&(k + d)).is_some_and(|c| {
+                                    c.iter().any(|q| q.distance_squared(**p) <= reach * reach)
+                                })
+                            };
+                            !(near(glam::IVec3::ZERO)
+                                || (0..27).filter(|i| *i != 13).any(|i| {
+                                    near(glam::IVec3::new(i % 3 - 1, i / 3 % 3 - 1, i / 9 - 1))
+                                }))
                         })
                         .count()
                 })
@@ -748,13 +992,31 @@ impl TrackedAgain {
 
     /// What was done, for the inspector's tooltip.
     pub fn words(&self) -> String {
-        let mut lines = vec![format!("Computed again from its recording on {} by ScanCraft {}", self.date, self.app)];
-        lines.push(format!("{} tracking · {} · {} points, {} before · {} frames lost", self.tracking, self.detail, self.points, self.points_before, self.lost));
+        let mut lines = vec![format!(
+            "Computed again from its recording on {} by ScanCraft {}",
+            self.date, self.app
+        )];
+        lines.push(format!(
+            "{} tracking · {} · {} points, {} before · {} frames lost",
+            self.tracking, self.detail, self.points, self.points_before, self.lost
+        ));
         if let Some((near, far)) = self.window {
             lines.push(format!("Depth {near:.0} to {far:.0} mm"));
         }
-        lines.push(if self.unlinked { "Its place against the live scan is not known".into() } else { format!("The poses moved {:.2} mm from the live scan (95 % under {:.2} mm)", self.median_mm, self.p95_mm) });
-        lines.extend(self.uncovered.filter(|u| *u > 0.0).map(|u| format!("{:.1} % of the old surface has no new surface within 2 mm", u * 100.0)));
+        lines.push(if self.unlinked {
+            "Its place against the live scan is not known".into()
+        } else {
+            format!(
+                "The poses moved {:.2} mm from the live scan (95 % under {:.2} mm)",
+                self.median_mm, self.p95_mm
+            )
+        });
+        lines.extend(self.uncovered.filter(|u| *u > 0.0).map(|u| {
+            format!(
+                "{:.1} % of the old surface has no new surface within 2 mm",
+                u * 100.0
+            )
+        }));
         if self.kept_markers {
             lines.push("The markers are those of the old result".into());
         }

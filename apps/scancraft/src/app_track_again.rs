@@ -12,12 +12,18 @@ use scancraft_render::GpuPoint;
 
 use super::*;
 use crate::capture::CaptureLog;
-use crate::track_again::{self as again, Counts, Options, Progress, Recordings, RunInput, TrackResult, TrackedAgain};
+use crate::track_again::{
+    self as again, Counts, Options, Progress, Recordings, RunInput, TrackResult, TrackedAgain,
+};
 
 /// Why nothing else can change the project (or start a capture) while a result waits.
 pub(crate) const TRACK_AGAIN_FIRST: &str = "Replace, keep or reject the new result first";
 
-pub const DETAILS: [AccuracyPreset; 3] = [AccuracyPreset::HighDetail, AccuracyPreset::Standard, AccuracyPreset::FastPreview];
+pub const DETAILS: [AccuracyPreset; 3] = [
+    AccuracyPreset::HighDetail,
+    AccuracyPreset::Standard,
+    AccuracyPreset::FastPreview,
+];
 
 const OF_THIS_PROJECT: &str = " of this project";
 
@@ -65,7 +71,11 @@ pub struct TrackAgainCard {
 impl TrackAgainCard {
     /// Sets one option by name (scripts). `false`: unknown, or the recording does not allow it.
     pub fn set_option(&mut self, what: &str, value: &str) -> bool {
-        let same = |label: &str| label.replace(' ', "").eq_ignore_ascii_case(&value.replace(' ', ""));
+        let same = |label: &str| {
+            label
+                .replace(' ', "")
+                .eq_ignore_ascii_case(&value.replace(' ', ""))
+        };
         match (what, value.parse::<f32>()) {
             ("near", Ok(mm)) => self.window.0 = mm,
             ("far", Ok(mm)) => self.window.1 = mm,
@@ -73,7 +83,10 @@ impl TrackAgainCard {
                 Some(m) => self.options.tracking = *m,
                 None => return false,
             },
-            ("detail", _) => match DETAILS.iter().find(|d| same(d.label()) || same(&format!("{:?}", d))) {
+            ("detail", _) => match DETAILS
+                .iter()
+                .find(|d| same(d.label()) || same(&format!("{:?}", d)))
+            {
                 Some(d) => self.options.accuracy = *d,
                 None => return false,
             },
@@ -100,21 +113,41 @@ const LOOK_AGAIN_AFTER: Duration = Duration::from_secs(2);
 
 /// The folder (of `roots`) that holds every recording the capture record names, or why there is
 /// none. `roots`: the project folder, then the working folder of recordings not saved yet.
-pub(super) fn recordings_dir(log: &CaptureLog, id: u32, roots: &[Option<PathBuf>; 2]) -> Result<PathBuf, String> {
+pub(super) fn recordings_dir(
+    log: &CaptureLog,
+    id: u32,
+    roots: &[Option<PathBuf>; 2],
+) -> Result<PathBuf, String> {
     if let Some(source) = &log.record.raw_source {
         // Beside a pass kept by Keep Both the name says it; the pass number is for other projects.
-        let source = source.find(OF_THIS_PROJECT).map_or(source.as_str(), |i| &source[..i + OF_THIS_PROJECT.len()]);
-        return Err(format!("Its recording belongs to {source}: use Track Again there"));
+        let source = source
+            .find(OF_THIS_PROJECT)
+            .map_or(source.as_str(), |i| &source[..i + OF_THIS_PROJECT.len()]);
+        return Err(format!(
+            "Its recording belongs to {source}: use Track Again there"
+        ));
     }
     let names = again::recording_files(&log.record);
     if names.is_empty() {
         return Err("It was captured without a recording".into());
     }
     // Colour files alone hold nothing to track.
-    let colour: Vec<&String> = log.record.captures.iter().filter_map(|c| c.raw_rgb_file.as_ref()).chain(&log.record.raw_rgb).collect();
+    let colour: Vec<&String> = log
+        .record
+        .captures
+        .iter()
+        .filter_map(|c| c.raw_rgb_file.as_ref())
+        .chain(&log.record.raw_rgb)
+        .collect();
     let holds = |root: &Path, colour_too: bool| {
         let dir = root.join(scancraft_io::project::pass_dir(id));
-        names.iter().filter(|n| (colour_too || !colour.contains(n)) && std::fs::metadata(dir.join(n)).is_ok_and(|m| m.len() > 0)).count()
+        names
+            .iter()
+            .filter(|n| {
+                (colour_too || !colour.contains(n))
+                    && std::fs::metadata(dir.join(n)).is_ok_and(|m| m.len() > 0)
+            })
+            .count()
     };
     let mut counts = [0, 1].map(|i| roots[i].as_deref().map_or(0, |r| holds(r, true)));
     if roots.iter().flatten().all(|r| holds(r, false) == 0) {
@@ -131,7 +164,9 @@ pub(super) fn recordings_dir(log: &CaptureLog, id: u32, roots: &[Option<PathBuf>
 impl ScanCraftApp {
     /// A result of Track Again waits for a decision.
     pub fn track_again_waits(&self) -> bool {
-        self.track_again.as_ref().is_some_and(|c| c.proposal.is_some())
+        self.track_again
+            .as_ref()
+            .is_some_and(|c| c.proposal.is_some())
     }
 
     /// Why no capture can start: a run is reading the recordings, or its result waits.
@@ -140,7 +175,11 @@ impl ScanCraftApp {
             return Some("Recordings are being recovered: wait for it, or cancel it");
         }
         let card = self.track_again.as_ref()?;
-        if card.run.is_some() { Some("Track Again is running: wait for it, or cancel it") } else { card.proposal.as_ref().map(|_| TRACK_AGAIN_FIRST) }
+        if card.run.is_some() {
+            Some("Track Again is running: wait for it, or cancel it")
+        } else {
+            card.proposal.as_ref().map(|_| TRACK_AGAIN_FIRST)
+        }
     }
 
     /// Why Track Again cannot run on pass `id` now. Looks at the disk at most every two seconds.
@@ -151,22 +190,35 @@ impl ScanCraftApp {
         if let Some(why) = self.proposal_blocks() {
             return Some(why.into());
         }
-        let Some(p) = self.passes.iter().find(|p| p.id == id) else { return Some("This pass is gone".into()) };
+        let Some(p) = self.passes.iter().find(|p| p.id == id) else {
+            return Some("This pass is gone".into());
+        };
         if p.is_fixed() {
             return Some("An imported scan has no recording to compute again".into());
         }
-        let Some(capture) = p.meta.capture.clone() else { return Some("It was captured without a recording".into()) };
+        let Some(capture) = p.meta.capture.clone() else {
+            return Some("It was captured without a recording".into());
+        };
         if self.scan_workers.running(id) > 0 || self.pending_final.contains_key(&id) {
             return Some("The recording is still being written".into());
         }
         let roots = [self.project.store.data_dir(), self.project.staging.clone()];
-        let Ok(log) = capture.lock() else { return Some("The pass's record is unavailable".into()) };
+        let Ok(log) = capture.lock() else {
+            return Some("The pass's record is unavailable".into());
+        };
         if !scancraft_driver::recording::wait_finished(&log.recording_stats(), Duration::ZERO) {
             return Some("The recording is still being written".into());
         }
         let mut seen = self.track_files.borrow_mut();
-        if !seen.as_ref().is_some_and(|f| f.pass == id && f.at.elapsed() < LOOK_AGAIN_AFTER) {
-            *seen = Some(FilesSeen { pass: id, at: Instant::now(), dir: recordings_dir(&log, id, &roots) });
+        if !seen
+            .as_ref()
+            .is_some_and(|f| f.pass == id && f.at.elapsed() < LOOK_AGAIN_AFTER)
+        {
+            *seen = Some(FilesSeen {
+                pass: id,
+                at: Instant::now(),
+                dir: recordings_dir(&log, id, &roots),
+            });
         }
         seen.as_ref().and_then(|f| f.dir.as_ref().err().cloned())
     }
@@ -178,13 +230,25 @@ impl ScanCraftApp {
             self.say(Tone::Warning, format!("Track Again: {why}"));
             return;
         }
-        let Some(dir) = self.track_files.borrow().as_ref().and_then(|f| f.dir.clone().ok()) else { return };
+        let Some(dir) = self
+            .track_files
+            .borrow()
+            .as_ref()
+            .and_then(|f| f.dir.clone().ok())
+        else {
+            return;
+        };
         if self.tool.is_some() {
             self.close_tool();
         }
-        let Some(p) = self.passes.iter().find(|p| p.id == id) else { return };
+        let Some(p) = self.passes.iter().find(|p| p.id == id) else {
+            return;
+        };
         let Some(card) = card_for(p, dir) else {
-            self.say(Tone::Warning, "Track Again: the pass's record is unavailable");
+            self.say(
+                Tone::Warning,
+                "Track Again: the pass's record is unavailable",
+            );
             return;
         };
         self.track_again = Some(card);
@@ -205,7 +269,10 @@ impl ScanCraftApp {
 
     /// The card goes when its pass is gone.
     pub fn sync_track_again(&mut self) {
-        let gone = self.track_again.as_ref().is_some_and(|c| c.run.is_none() && !self.passes.iter().any(|p| p.id == c.pass));
+        let gone = self
+            .track_again
+            .as_ref()
+            .is_some_and(|c| c.run.is_none() && !self.passes.iter().any(|p| p.id == c.pass));
         if gone {
             self.track_again = None;
         }
@@ -213,7 +280,10 @@ impl ScanCraftApp {
 
     /// The running job of the card or of a recovery.
     pub fn track_again_run(&self) -> Option<Arc<Progress>> {
-        self.recovering.as_ref().map(|r| r.run.clone()).or_else(|| self.track_again.as_ref().and_then(|c| c.run.clone()))
+        self.recovering
+            .as_ref()
+            .map(|r| r.run.clone())
+            .or_else(|| self.track_again.as_ref().and_then(|c| c.run.clone()))
     }
 
     /// A card whose job runs, without a job.
@@ -222,39 +292,70 @@ impl ScanCraftApp {
         let run = Some(Arc::new(Progress::default()));
         let options = Options::recorded(&ScanConfig::default());
         self.track_again = Some(TrackAgainCard {
-            pass: 1, options, recorded: options, window: (150.0, 450.0), recorded_window: (150.0, 450.0), tracking: vec![options.tracking], no_colour: None,
-            recordings: Recordings::default(), live: Counts::default(), received: 0, notes: Vec::new(), dir: PathBuf::new(), run, proposal: None,
+            pass: 1,
+            options,
+            recorded: options,
+            window: (150.0, 450.0),
+            recorded_window: (150.0, 450.0),
+            tracking: vec![options.tracking],
+            no_colour: None,
+            recordings: Recordings::default(),
+            live: Counts::default(),
+            received: 0,
+            notes: Vec::new(),
+            dir: PathBuf::new(),
+            run,
+            proposal: None,
         });
     }
 
     pub fn run_track_again(&mut self) {
-        let Some(card) = self.track_again.as_ref().filter(|c| c.run.is_none() && c.proposal.is_none()) else { return };
+        let Some(card) = self
+            .track_again
+            .as_ref()
+            .filter(|c| c.run.is_none() && c.proposal.is_none())
+        else {
+            return;
+        };
         let id = card.pass;
         self.track_files.take();
         if let Some(why) = self.track_again_refusal(id) {
             self.say(Tone::Warning, format!("Track Again: {why}"));
             return;
         }
-        let Some(card) = &mut self.track_again else { return };
+        let Some(card) = &mut self.track_again else {
+            return;
+        };
         // A save since the card was opened moved the recording.
         if let Some(Ok(dir)) = self.track_files.borrow().as_ref().map(|f| f.dir.clone()) {
             card.dir = dir;
         }
-        let Some(p) = self.passes.iter().find(|p| p.id == id) else { return };
+        let Some(p) = self.passes.iter().find(|p| p.id == id) else {
+            return;
+        };
         let mut options = card.options;
         options.window = (card.window != card.recorded_window).then_some(card.window);
-        let Some(input) = run_input(p, &card.dir, options) else { return };
+        let Some(input) = run_input(p, &card.dir, options) else {
+            return;
+        };
         let progress = Arc::new(Progress::default());
         card.run = Some(progress.clone());
         card.options = options;
         let name = p.name.clone();
-        self.spawn_job(&format!("Tracking {name} again"), move || JobResult::TrackedAgain(TrackAgainDone { pass: id, result: run_caught(input, &progress) }));
+        self.spawn_job(&format!("Tracking {name} again"), move || {
+            JobResult::TrackedAgain(TrackAgainDone {
+                pass: id,
+                result: run_caught(input, &progress),
+            })
+        });
     }
 
     /// Asks the running job to stop. Building the surface at the end cannot be interrupted: its
     /// result is then dropped.
     pub fn cancel_track_again(&mut self) {
-        let Some(run) = self.track_again_run() else { return };
+        let Some(run) = self.track_again_run() else {
+            return;
+        };
         run.cancel.store(true, Ordering::Relaxed);
         self.say(Tone::Normal, "Cancelling…");
     }
@@ -264,9 +365,16 @@ impl ScanCraftApp {
             self.recovered_pass(done);
             return;
         }
-        let Some(card) = self.track_again.as_mut().filter(|c| c.pass == done.pass) else { return };
+        let Some(card) = self.track_again.as_mut().filter(|c| c.pass == done.pass) else {
+            return;
+        };
         let cancelled = card.run.take().is_some_and(|r| r.cancelled());
-        let name = self.passes.iter().find(|p| p.id == done.pass).map(|p| p.name.clone()).unwrap_or_default();
+        let name = self
+            .passes
+            .iter()
+            .find(|p| p.id == done.pass)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
         let result = match done.result {
             _ if cancelled => {
                 self.say(Tone::Normal, format!("Cancelled: {name} is as it was"));
@@ -274,37 +382,85 @@ impl ScanCraftApp {
             }
             Ok(r) => r,
             Err(e) => {
-                self.say(Tone::Error, format!("{name} could not be tracked again: {e}"));
+                self.say(
+                    Tone::Error,
+                    format!("{name} could not be tracked again: {e}"),
+                );
                 return;
             }
         };
-        let Some(p) = self.passes.iter().find(|p| p.id == done.pass) else { return };
-        let place = if result.link.transform().is_some() { p.meta.transform } else { Transform::default() };
+        let Some(p) = self.passes.iter().find(|p| p.id == done.pass) else {
+            return;
+        };
+        let place = if result.link.transform().is_some() {
+            p.meta.transform
+        } else {
+            Transform::default()
+        };
         let g = self.preview_generation();
         let layer = CloudLayer::from_capture(result.points.clone(), &result.pictures, place, g);
-        let view = if result.points.is_empty() { TrackView::Old } else { TrackView::New };
-        let (tone, message) = if result.points.is_empty() {
-            (Tone::Warning, format!("{name} tracked again: no points came out. The pass is as it was"))
+        let view = if result.points.is_empty() {
+            TrackView::Old
         } else {
-            (Tone::Success, format!("{name} tracked again: {} of {} frames used, {} before · compare, then choose", thousands(result.new.used), thousands(result.decoded), thousands(result.old.used)))
+            TrackView::New
+        };
+        let (tone, message) = if result.points.is_empty() {
+            (
+                Tone::Warning,
+                format!("{name} tracked again: no points came out. The pass is as it was"),
+            )
+        } else {
+            (
+                Tone::Success,
+                format!(
+                    "{name} tracked again: {} of {} frames used, {} before · compare, then choose",
+                    thousands(result.new.used),
+                    thousands(result.decoded),
+                    thousands(result.old.used)
+                ),
+            )
         };
         if let Some(card) = &mut self.track_again {
-            card.proposal = Some(Box::new(TrackProposal { result: *result, layer, view, both: None }));
+            card.proposal = Some(Box::new(TrackProposal {
+                result: *result,
+                layer,
+                view,
+                both: None,
+            }));
         }
         self.say(tone, message);
     }
 
     /// Which result the view shows.
     pub fn set_track_view(&mut self, view: TrackView) {
-        let Some(card) = &self.track_again else { return };
+        let Some(card) = &self.track_again else {
+            return;
+        };
         let Some(prop) = &card.proposal else { return };
         // Side by side means nothing when the new one has no place beside the old.
-        let view = if view == TrackView::Both && prop.result.link.transform().is_none() { TrackView::New } else { view };
+        let view = if view == TrackView::Both && prop.result.link.transform().is_none() {
+            TrackView::New
+        } else {
+            view
+        };
         let both = (view == TrackView::Both && prop.both.is_none()).then(|| {
-            let old = self.passes.iter().find(|p| p.id == card.pass).map(|p| Arc::new(crate::model::tinted_points(&p.layer.cloud, OLD_COLOUR))).unwrap_or_default();
-            (old, Arc::new(crate::model::tinted_points(&prop.layer.cloud, NEW_COLOUR)))
+            let old = self
+                .passes
+                .iter()
+                .find(|p| p.id == card.pass)
+                .map(|p| Arc::new(crate::model::tinted_points(&p.layer.cloud, OLD_COLOUR)))
+                .unwrap_or_default();
+            (
+                old,
+                Arc::new(crate::model::tinted_points(&prop.layer.cloud, NEW_COLOUR)),
+            )
         });
-        let both = both.map(|(old, new)| [(self.preview_generation(), old), (self.preview_generation(), new)]);
+        let both = both.map(|(old, new)| {
+            [
+                (self.preview_generation(), old),
+                (self.preview_generation(), new),
+            ]
+        });
         if let Some(prop) = self.track_again.as_mut().and_then(|c| c.proposal.as_mut()) {
             prop.view = view;
             if both.is_some() {
@@ -319,11 +475,14 @@ impl ScanCraftApp {
         let prop = card.proposal.as_ref()?;
         let old = self.passes.iter().find(|p| p.id == card.pass)?;
         let layer = |l: &CloudLayer| (l.generation, Arc::clone(&l.gpu));
-        Some((card.pass, match (prop.view, &prop.both) {
-            (TrackView::Both, Some(both)) => both.to_vec(),
-            (TrackView::Old, _) => vec![layer(&old.layer)],
-            _ => vec![layer(&prop.layer)],
-        }))
+        Some((
+            card.pass,
+            match (prop.view, &prop.both) {
+                (TrackView::Both, Some(both)) => both.to_vec(),
+                (TrackView::Old, _) => vec![layer(&old.layer)],
+                _ => vec![layer(&prop.layer)],
+            },
+        ))
     }
 
     /// Why the waiting result cannot replace the pass.
@@ -337,13 +496,20 @@ impl ScanCraftApp {
 
     pub fn keep_both_blocked(&self) -> Option<&'static str> {
         let r = &self.track_again.as_ref()?.proposal.as_ref()?.result;
-        r.points.is_empty().then_some("The new result has no points")
+        r.points
+            .is_empty()
+            .then_some("The new result has no points")
     }
 
     /// Drops the waiting result: nothing changes.
     pub fn reject_tracked(&mut self) {
-        let Some(card) = self.track_again.take() else { return };
-        self.say(Tone::Normal, format!("Rejected: {} is as it was", self.pass_name(card.pass)));
+        let Some(card) = self.track_again.take() else {
+            return;
+        };
+        self.say(
+            Tone::Normal,
+            format!("Rejected: {} is as it was", self.pass_name(card.pass)),
+        );
     }
 
     /// The new result takes the pass's place, as one undo step.
@@ -352,17 +518,28 @@ impl ScanCraftApp {
             self.say(Tone::Warning, why);
             return;
         }
-        let Some((id, prop)) = self.take_proposal() else { return };
+        let Some((id, prop)) = self.take_proposal() else {
+            return;
+        };
         self.record(self.snapshot("Track Again"));
         let g = self.generation();
         let first = !self.passes.iter().any(|p| p.meta.alignment.is_placed());
-        let Some(p) = self.passes.iter_mut().find(|p| p.id == id) else { return };
+        let Some(p) = self.passes.iter_mut().find(|p| p.id == id) else {
+            return;
+        };
         let r = prop.result;
-        let (visible, was_cleaned, had_points) = (p.layer.visible, p.is_cleaned() || p.meta.object_set, p.layer.len() > 0);
+        let (visible, was_cleaned, had_points) = (
+            p.layer.visible,
+            p.is_cleaned() || p.meta.object_set,
+            p.layer.len() > 0,
+        );
         let name = p.name.clone();
         let mut meta = r.meta(&p.meta);
         let kept_markers = r.markers.is_empty() && !p.markers.is_empty() && had_points;
-        meta.tracked_again = Some(TrackedAgain { old_quality: meta.alignment.quality().map(|q| (q.rmse_mm, q.overlap)), ..note(&r, kept_markers) });
+        meta.tracked_again = Some(TrackedAgain {
+            old_quality: meta.alignment.quality().map(|q| (q.rmse_mm, q.overlap)),
+            ..note(&r, kept_markers)
+        });
         if !had_points && first {
             meta.alignment = AlignState::Reference;
             meta.included = true;
@@ -382,7 +559,11 @@ impl ScanCraftApp {
         }
         self.selection = Some(Node::Pass(id));
         self.invalidate_after_cleaning(&[id], "Track Again replaced a scan");
-        let cleaning = if was_cleaned { " · clean it again" } else { "" };
+        let cleaning = if was_cleaned {
+            " · clean it again"
+        } else {
+            ""
+        };
         self.say(Tone::Success, format!("Replaced {name} with the new result{cleaning} · Undo brings the old one back until the project is closed"));
     }
 
@@ -392,30 +573,59 @@ impl ScanCraftApp {
             self.say(Tone::Warning, why);
             return;
         }
-        let Some((id, prop)) = self.take_proposal() else { return };
+        let Some((id, prop)) = self.take_proposal() else {
+            return;
+        };
         self.record(self.snapshot("Track Again (keep both)"));
         let g = self.generation();
-        let Some(old) = self.passes.iter().find(|p| p.id == id) else { return };
+        let Some(old) = self.passes.iter().find(|p| p.id == id) else {
+            return;
+        };
         let r = prop.result;
         let linked = r.link.transform().is_some();
         let kept_markers = linked && r.markers.is_empty() && !old.markers.is_empty();
         let mut meta = r.meta(&old.meta);
         meta.tracked_again = Some(note(&r, kept_markers));
         meta.raw_recording = None;
-        meta.capture = old.meta.capture.as_ref().and_then(|c| c.lock().ok().map(|l| l.without_raw(&format!("{}{OF_THIS_PROJECT}", old.name), id))).map(|l| Arc::new(Mutex::new(l)));
+        meta.capture = old
+            .meta
+            .capture
+            .as_ref()
+            .and_then(|c| {
+                c.lock()
+                    .ok()
+                    .map(|l| l.without_raw(&format!("{}{OF_THIS_PROJECT}", old.name), id))
+            })
+            .map(|l| Arc::new(Mutex::new(l)));
         meta.included = false;
         (meta.transform, meta.alignment) = match old.meta.alignment {
             _ if !linked => (Transform::default(), AlignState::Unaligned),
-            AlignState::Reference => (old.meta.transform, AlignState::aligned(project::AlignMethod::SamePosition, None)),
+            AlignState::Reference => (
+                old.meta.transform,
+                AlignState::aligned(project::AlignMethod::SamePosition, None),
+            ),
             other => (old.meta.transform, other),
         };
         if let Some(again) = &mut meta.tracked_again {
             again.old_quality = meta.alignment.quality().map(|q| (q.rmse_mm, q.overlap));
         }
-        let markers = if kept_markers { old.markers.clone() } else { r.markers };
-        let name = crate::imports::unique_name(&format!("{} (tracked again)", old.name), &self.passes.iter().map(|p| p.name.clone()).collect::<Vec<_>>());
+        let markers = if kept_markers {
+            old.markers.clone()
+        } else {
+            r.markers
+        };
+        let name = crate::imports::unique_name(
+            &format!("{} (tracked again)", old.name),
+            &self
+                .passes
+                .iter()
+                .map(|p| p.name.clone())
+                .collect::<Vec<_>>(),
+        );
         let new_id = self.free_pass_id();
-        let Some(i) = self.passes.iter().position(|p| p.id == id) else { return };
+        let Some(i) = self.passes.iter().position(|p| p.id == id) else {
+            return;
+        };
         let mask = fresh_mask(&r.tracker, &meta);
         self.passes.insert(
             i + 1,
@@ -436,8 +646,15 @@ impl ScanCraftApp {
             },
         );
         self.selection = Some(Node::Pass(new_id));
-        let place = if linked { "" } else { " · Not aligned: place it on the Align stage" };
-        self.say(Tone::Success, format!("Kept both: {name} is left out of Merge until you include it{place}"));
+        let place = if linked {
+            ""
+        } else {
+            " · Not aligned: place it on the Align stage"
+        };
+        self.say(
+            Tone::Success,
+            format!("Kept both: {name} is left out of Merge until you include it{place}"),
+        );
     }
 
     fn take_proposal(&mut self) -> Option<(u32, TrackProposal)> {
@@ -450,7 +667,9 @@ impl ScanCraftApp {
 
     /// The next pass id whose folder holds nothing yet.
     pub(super) fn free_pass_id(&mut self) -> u32 {
-        while self.pass_folder_taken(self.next_pass_id) || self.passes.iter().any(|p| p.id == self.next_pass_id) {
+        while self.pass_folder_taken(self.next_pass_id)
+            || self.passes.iter().any(|p| p.id == self.next_pass_id)
+        {
             self.next_pass_id += 1;
         }
         self.next_pass_id += 1;
@@ -463,7 +682,8 @@ const NEW_COLOUR: [u8; 3] = [70, 150, 225];
 
 fn fresh_mask(tracker: &scancraft_slam::Tracker, meta: &PassMeta) -> crate::isolation::MaskCache {
     let pitch = meta.scan_config.accuracy.point_pitch_mm();
-    let key = (!tracker.keyframes().is_empty()).then(|| isolation::tracker_identity(tracker, None, pitch));
+    let key = (!tracker.keyframes().is_empty())
+        .then(|| isolation::tracker_identity(tracker, None, pitch));
     isolation::cache_with_keys(None, None, false, key, None, pitch)
 }
 
@@ -471,8 +691,16 @@ fn note(r: &TrackResult, kept_markers: bool) -> TrackedAgain {
     let report = r.link.report();
     let build = crate::capture::app_build();
     TrackedAgain {
-        date: scancraft_io::fsutil::format_utc(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())),
-        app: format!("{} ({})", build.version, build.git_commit.chars().take(7).collect::<String>()),
+        date: scancraft_io::fsutil::format_utc(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+        ),
+        app: format!(
+            "{} ({})",
+            build.version,
+            build.git_commit.chars().take(7).collect::<String>()
+        ),
         tracking: r.options.tracking.label().into(),
         detail: r.options.accuracy.label().into(),
         window: r.options.window,
@@ -508,40 +736,66 @@ pub(super) fn run_input(p: &ScanPass, root: &Path, options: Options) -> Option<R
 /// [`again::run`], where a panic on a damaged recording is a failed job, not an app that waits
 /// for ever.
 pub(super) fn run_caught(input: RunInput, progress: &Progress) -> Result<Box<TrackResult>, String> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| again::run(input, progress))).unwrap_or_else(|_| Err("the recording could not be worked through (see the app log)".into())).map(Box::new)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| again::run(input, progress)))
+        .unwrap_or_else(|_| {
+            Err("the recording could not be worked through (see the app log)".into())
+        })
+        .map(Box::new)
 }
 
 fn card_for(p: &ScanPass, dir: PathBuf) -> Option<TrackAgainCard> {
     let log = p.meta.capture.as_ref()?.lock().ok()?;
     let record = &log.record;
-    let recordings = again::check_recordings(record, &dir.join(scancraft_io::project::pass_dir(p.id)));
+    let recordings =
+        again::check_recordings(record, &dir.join(scancraft_io::project::pass_dir(p.id)));
     let configs = again::session_configs(record);
-    let (tracking, no_colour) = again::offered_tracking(&configs, recordings.colour, again::has_colour_calibration(&log.calibration));
+    let (tracking, no_colour) = again::offered_tracking(
+        &configs,
+        recordings.colour,
+        again::has_colour_calibration(&log.calibration),
+    );
     let mut recorded = Options::recorded(configs.first().unwrap_or(&p.meta.scan_config));
     // Continued after it was tracked again in another mode: the mode the pass has now.
     if !tracking.contains(&recorded.tracking) {
-        recorded.tracking = Some(p.meta.scan_config.tracking).filter(|t| tracking.contains(t)).or(tracking.first().copied()).unwrap_or(recorded.tracking);
+        recorded.tracking = Some(p.meta.scan_config.tracking)
+            .filter(|t| tracking.contains(t))
+            .or(tracking.first().copied())
+            .unwrap_or(recorded.tracking);
     }
     let window = again::recorded_window(record);
     let live = Counts::of(record, &log.rows, p.layer.len());
     let mut notes = Vec::new();
     if p.is_cleaned() || p.meta.object_set {
-        notes.push("The cleaning is not carried over: the new result starts uncleaned.".to_string());
+        notes
+            .push("The cleaning is not carried over: the new result starts uncleaned.".to_string());
     }
     let discarded = p.keyframes.iter().filter(|k| k.discarded).count();
     if discarded > 0 {
-        notes.push(format!("{discarded} frame{} you discarded come{} back.", if discarded == 1 { "" } else { "s" }, if discarded == 1 { "s" } else { "" }));
+        notes.push(format!(
+            "{discarded} frame{} you discarded come{} back.",
+            if discarded == 1 { "" } else { "s" },
+            if discarded == 1 { "s" } else { "" }
+        ));
     }
     if !p.rgb_keyframes.is_empty() && !recordings.colour {
         notes.push("There is no colour recording: the new result has no colour pictures.".into());
     }
     if recordings.dropped > 0 {
-        notes.push(format!("{} records were never written (the disk was too slow).", thousands(recordings.dropped as usize)));
+        notes.push(format!(
+            "{} records were never written (the disk was too slow).",
+            thousands(recordings.dropped as usize)
+        ));
     }
     if live.thrown_away > 0 {
-        notes.push(format!("{} frames before Auto found the turntable are counted apart.", thousands(live.thrown_away)));
+        notes.push(format!(
+            "{} frames before Auto found the turntable are counted apart.",
+            thousands(live.thrown_away)
+        ));
     }
-    notes.push("Replace drops the merged model and the mesh made from this pass; Undo brings them back.".into());
+    notes.push(
+        "Replace drops the merged model and the mesh made from this pass; Undo brings them back."
+            .into(),
+    );
     Some(TrackAgainCard {
         pass: p.id,
         options: recorded,
@@ -600,7 +854,14 @@ fn recorded_passes(dir: &Path) -> Vec<u32> {
     let mut ids: Vec<u32> = super::raw_files_in(dir)
         .iter()
         .filter(|(_, bytes)| *bytes > 0)
-        .filter_map(|(f, _)| f.parent()?.file_name()?.to_str()?.strip_prefix("pass-")?.parse().ok())
+        .filter_map(|(f, _)| {
+            f.parent()?
+                .file_name()?
+                .to_str()?
+                .strip_prefix("pass-")?
+                .parse()
+                .ok()
+        })
         .collect();
     ids.sort_unstable();
     ids.dedup();
@@ -609,8 +870,13 @@ fn recorded_passes(dir: &Path) -> Vec<u32> {
 
 /// A staging folder name of this process that is not taken.
 fn own_folder(captures: &Path) -> PathBuf {
-    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-    (0..).map(|n| captures.join(format!("{}-{}", std::process::id(), ms + n))).find(|p| !p.exists()).unwrap_or_default()
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    (0..)
+        .map(|n| captures.join(format!("{}-{}", std::process::id(), ms + n)))
+        .find(|p| !p.exists())
+        .unwrap_or_default()
 }
 
 impl ScanCraftApp {
@@ -621,7 +887,9 @@ impl ScanCraftApp {
             return;
         }
         let ids = self.unsaved_pass_folders();
-        let Some(dir) = self.project.store.data_dir().filter(|_| !ids.is_empty()) else { return };
+        let Some(dir) = self.project.store.data_dir().filter(|_| !ids.is_empty()) else {
+            return;
+        };
         self.start_recovery(Source::Project(dir), ids, Default::default());
     }
 
@@ -633,22 +901,40 @@ impl ScanCraftApp {
             self.say(Tone::Warning, format!("Recover: {why}"));
             return;
         }
-        let folders: std::collections::VecDeque<PathBuf> = std::mem::take(&mut self.orphan_captures).into_iter().map(|(d, _)| d).collect();
+        let folders: std::collections::VecDeque<PathBuf> =
+            std::mem::take(&mut self.orphan_captures)
+                .into_iter()
+                .map(|(d, _)| d)
+                .collect();
         self.next_left_folder(folders, Vec::new(), Vec::new());
     }
 
-    fn next_left_folder(&mut self, mut folders: std::collections::VecDeque<PathBuf>, mut failed: Vec<String>, notes: Vec<String>) {
+    fn next_left_folder(
+        &mut self,
+        mut folders: std::collections::VecDeque<PathBuf>,
+        mut failed: Vec<String>,
+        notes: Vec<String>,
+    ) {
         while let Some(old) = folders.pop_front() {
             let ids = recorded_passes(&old);
-            let Some(captures) = old.parent().filter(|_| !ids.is_empty()) else { continue };
+            let Some(captures) = old.parent().filter(|_| !ids.is_empty()) else {
+                continue;
+            };
             let now = own_folder(captures);
             if let Err(e) = std::fs::rename(&old, &now) {
-                failed.push(format!("{} is in use and stays where it is ({e})", old.display()));
+                failed.push(format!(
+                    "{} is in use and stays where it is ({e})",
+                    old.display()
+                ));
                 continue;
             }
             if !self.add_empty_tab() {
                 let _ = std::fs::rename(&now, &old);
-                failed.push(format!("{} waits: {}", old.display(), self.tabs_held().unwrap_or("no new tab")));
+                failed.push(format!(
+                    "{} waits: {}",
+                    old.display(),
+                    self.tabs_held().unwrap_or("no new tab")
+                ));
                 continue;
             }
             self.project.name = "Recovered scan".into();
@@ -661,19 +947,39 @@ impl ScanCraftApp {
             return;
         }
         if !failed.is_empty() {
-            self.say(Tone::Warning, format!("Not recovered: {}", failed.join("; ")));
+            self.say(
+                Tone::Warning,
+                format!("Not recovered: {}", failed.join("; ")),
+            );
         }
     }
 
-    fn start_recovery(&mut self, from: Source, ids: Vec<u32>, folders: std::collections::VecDeque<PathBuf>) {
+    fn start_recovery(
+        &mut self,
+        from: Source,
+        ids: Vec<u32>,
+        folders: std::collections::VecDeque<PathBuf>,
+    ) {
         self.track_again = None;
-        self.recovering = Some(Recovery { run: Default::default(), from, total: ids.len(), queue: ids.into(), current: 0, folders, recovered: Vec::new(), failed: Vec::new(), notes: Vec::new() });
+        self.recovering = Some(Recovery {
+            run: Default::default(),
+            from,
+            total: ids.len(),
+            queue: ids.into(),
+            current: 0,
+            folders,
+            recovered: Vec::new(),
+            failed: Vec::new(),
+            notes: Vec::new(),
+        });
         self.next_recovery();
     }
 
     fn next_recovery(&mut self) {
         loop {
-            let Some(r) = &mut self.recovering else { return };
+            let Some(r) = &mut self.recovering else {
+                return;
+            };
             let Some(id) = r.queue.pop_front() else {
                 self.end_recovery(false);
                 return;
@@ -683,12 +989,19 @@ impl ScanCraftApp {
             match left_pass(&root, id) {
                 Err(why) => r.failed.push(format!("pass-{id}: {why}")),
                 Ok(input) => {
-                    if input.meta.scan_config.tracking == TrackingMode::GlobalMarker && input.meta.marker_map.is_none() {
+                    if input.meta.scan_config.tracking == TrackingMode::GlobalMarker
+                        && input.meta.marker_map.is_none()
+                    {
                         r.notes.push(format!("Pass {id} lost its stored marker map: it was tracked on the markers it saw itself"));
                     }
                     let progress = Arc::new(Progress::default());
                     r.run = progress.clone();
-                    self.spawn_job(&format!("Recovering pass {id}"), move || JobResult::TrackedAgain(TrackAgainDone { pass: id, result: run_caught(input, &progress) }));
+                    self.spawn_job(&format!("Recovering pass {id}"), move || {
+                        JobResult::TrackedAgain(TrackAgainDone {
+                            pass: id,
+                            result: run_caught(input, &progress),
+                        })
+                    });
                     return;
                 }
             }
@@ -696,7 +1009,9 @@ impl ScanCraftApp {
     }
 
     fn recovered_pass(&mut self, done: TrackAgainDone) {
-        let Some(r) = &mut self.recovering else { return };
+        let Some(r) = &mut self.recovering else {
+            return;
+        };
         if r.run.cancelled() {
             self.end_recovery(true);
             return;
@@ -704,7 +1019,8 @@ impl ScanCraftApp {
         let id = done.pass;
         let result = match done.result {
             Ok(result) if result.points.is_empty() => {
-                r.failed.push(format!("pass-{id}: no points came out of its recording"));
+                r.failed
+                    .push(format!("pass-{id}: no points came out of its recording"));
                 self.next_recovery();
                 return;
             }
@@ -716,7 +1032,8 @@ impl ScanCraftApp {
             }
         };
         if !result.keep_only.is_empty() {
-            r.notes.push(format!("Pass {id}: {}", result.keep_only.join("; ")));
+            r.notes
+                .push(format!("Pass {id}: {}", result.keep_only.join("; ")));
         }
         let root = r.from.root().to_path_buf();
         let Ok(input) = left_pass(&root, id) else {
@@ -737,7 +1054,14 @@ impl ScanCraftApp {
         if !self.passes.iter().any(|p| p.meta.alignment.is_placed()) {
             meta.alignment = AlignState::Reference;
         }
-        let name = crate::imports::unique_name(&format!("Pass {id}"), &self.passes.iter().map(|p| p.name.clone()).collect::<Vec<_>>());
+        let name = crate::imports::unique_name(
+            &format!("Pass {id}"),
+            &self
+                .passes
+                .iter()
+                .map(|p| p.name.clone())
+                .collect::<Vec<_>>(),
+        );
         let mask = fresh_mask(&result.tracker, &meta);
         self.passes.push(ScanPass {
             id,
@@ -763,7 +1087,9 @@ impl ScanCraftApp {
     /// The folder is done (or the user cancelled): what became a pass belongs to the tab, everything
     /// else goes back where it was. No recording is deleted here.
     fn end_recovery(&mut self, cancelled: bool) {
-        let Some(mut r) = self.recovering.take() else { return };
+        let Some(mut r) = self.recovering.take() else {
+            return;
+        };
         if let Source::Left { old, now } = &r.from {
             if !r.recovered.is_empty() {
                 let own = own_folder(now.parent().unwrap_or(now));
@@ -771,7 +1097,9 @@ impl ScanCraftApp {
                 for id in &r.recovered {
                     let name = scancraft_io::project::pass_dir(*id);
                     if let Err(e) = std::fs::rename(now.join(&name), own.join(&name)) {
-                        r.failed.push(format!("the recording of pass {id} could not be moved to the new project ({e})"));
+                        r.failed.push(format!(
+                            "the recording of pass {id} could not be moved to the new project ({e})"
+                        ));
                     }
                 }
                 self.project.staging = Some(own);
@@ -779,7 +1107,11 @@ impl ScanCraftApp {
             // Empty now, or it holds what was not recovered: offered again at the next start.
             if std::fs::remove_dir(now).is_err() {
                 if let Err(e) = std::fs::rename(now, old) {
-                    log::warn!("{} could not be renamed back to {}: {e}", now.display(), old.display());
+                    log::warn!(
+                        "{} could not be renamed back to {}: {e}",
+                        now.display(),
+                        old.display()
+                    );
                 }
             }
             if r.recovered.is_empty() {
@@ -796,32 +1128,70 @@ impl ScanCraftApp {
         let n = r.recovered.len();
         let mut message = match (n, cancelled) {
             (0, true) => "Cancelled: the recordings stay where they are".to_string(),
-            (_, true) => format!("Cancelled: {n} recovered, the other recordings stay where they are"),
+            (_, true) => {
+                format!("Cancelled: {n} recovered, the other recordings stay where they are")
+            }
             (0, _) => "No recording could be recovered; they stay where they are".to_string(),
-            _ => format!("Recovered {n} pass{} · not saved yet: Save keeps {}", if n == 1 { "" } else { "es" }, if n == 1 { "it" } else { "them" }),
+            _ => format!(
+                "Recovered {n} pass{} · not saved yet: Save keeps {}",
+                if n == 1 { "" } else { "es" },
+                if n == 1 { "it" } else { "them" }
+            ),
         };
         let more = !r.failed.is_empty() || !r.notes.is_empty();
         for line in r.notes.iter().chain(&r.failed) {
             message.push_str(" · ");
             message.push_str(line);
         }
-        self.say(if n == 0 || more { Tone::Warning } else { Tone::Success }, message);
+        self.say(
+            if n == 0 || more {
+                Tone::Warning
+            } else {
+                Tone::Success
+            },
+            message,
+        );
     }
 }
 
 /// What a run on a pass folder without a pass starts from.
 fn left_pass(root: &Path, id: u32) -> Result<RunInput, String> {
-    let log = crate::capture::read(root, id).ok_or("it has no readable capture record (capture.json)")?;
+    let log =
+        crate::capture::read(root, id).ok_or("it has no readable capture record (capture.json)")?;
     let configs = again::session_configs(&log.record);
-    let first = configs.first().ok_or("its record names no scan settings")?.clone();
+    let first = configs
+        .first()
+        .ok_or("its record names no scan settings")?
+        .clone();
     // The motion the capture ended with (Auto resolves while capturing).
-    let config = scancraft_driver::ScanConfig { turntable_mode: configs.last().map_or(first.turntable_mode, |c| c.turntable_mode), ..first.clone() };
+    let config = scancraft_driver::ScanConfig {
+        turntable_mode: configs
+            .last()
+            .map_or(first.turntable_mode, |c| c.turntable_mode),
+        ..first.clone()
+    };
     let device = serde_json::from_value(log.record.device.clone()).ok();
     let pass_dir = root.join(scancraft_io::project::pass_dir(id));
     let mut meta = PassMeta::new(config, device, PassStart::Moved);
-    meta.marker_map = scancraft_markers::StoredMarkerMap::load(&root.join(project::marker_map_path(id))).ok().map(Arc::new);
-    meta.raw_recording = log.record.raw_main.as_ref().filter(|r| scancraft_io::fsutil::is_safe_relative(r)).map(|r| format!("{}/{r}", scancraft_io::project::pass_dir(id)));
+    meta.marker_map =
+        scancraft_markers::StoredMarkerMap::load(&root.join(project::marker_map_path(id)))
+            .ok()
+            .map(Arc::new);
+    meta.raw_recording = log
+        .record
+        .raw_main
+        .as_ref()
+        .filter(|r| scancraft_io::fsutil::is_safe_relative(r))
+        .map(|r| format!("{}/{r}", scancraft_io::project::pass_dir(id)));
     meta.capture = Some(Arc::new(Mutex::new(log.clone())));
     let options = Options::recorded(&first);
-    Ok(RunInput { id, log, pass_dir, meta, options, old: PassSource::Fixed(Arc::new(PointCloud::new())), unlinked: false })
+    Ok(RunInput {
+        id,
+        log,
+        pass_dir,
+        meta,
+        options,
+        old: PassSource::Fixed(Arc::new(PointCloud::new())),
+        unlinked: false,
+    })
 }
