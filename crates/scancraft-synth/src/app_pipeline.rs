@@ -735,6 +735,42 @@ mod tests {
                 "apps/scancraft/src/{file}: {name} is not what app_pipeline.rs copied. Change `{name}` in crates/scancraft-synth/src/app_pipeline.rs the same way, then the text in this test, and say in the evaluation report that the settings changed"
             );
         }
+        // The numbers of `defaults`, and what Merge and Make Solid are called with.
+        let read = |file: &str| std::fs::read_to_string(app.join(file)).expect(file).split_whitespace().collect::<String>();
+        let (settings, project) = (read("app.rs"), read("app_project.rs"));
+        let block = &settings[settings.find("implDefaultforSettings{").expect("app.rs: no `impl Default for Settings`")..];
+        let block = &block[..block.find("}}}").expect("its end")];
+        for (field, copied) in [
+            ("mc_cell_mm", format!("{:?}", defaults::MC_CELL_MM)),
+            ("mesh_smoothness", format!("{:?}", defaults::MESH_SMOOTHNESS)),
+            ("mesh_auto_smooth", format!("{:?}", defaults::MESH_AUTO_SMOOTH)),
+            ("smooth_keep_edges", format!("{:?}", defaults::SMOOTH_KEEP_EDGES)),
+            ("solid_cell_mm", format!("{:?}", defaults::SOLID_CELL_MM)),
+            ("merge_sigma", format!("{:?}", defaults::MERGE_SIGMA)),
+            ("merge_outliers", "true".into()),
+            ("mesh_suppress_artefacts", "true".into()),
+            ("mesh_remove_markers", "true".into()),
+            ("solid_remove_markers", "true".into()),
+            ("solid_sharp_top", "false".into()),
+            ("solid_close_tunnels", "false".into()),
+        ] {
+            assert!(block.contains(&format!("{field}:{copied},")), "apps/scancraft/src/app.rs: the default of {field} is not the {copied} app_pipeline.rs copied. Change it there too, and say in the evaluation report that the settings changed");
+        }
+        for (file, source, copied) in [
+            ("app_project.rs", &project, "outliers: self.settings.merge_outliers.then_some((12, self.settings.merge_sigma))"),
+            ("app.rs", &settings, "config.anchor_scan = input.passes_info().0;"),
+            (
+                "app_project.rs",
+                &project,
+                "let priority = (weights.iter().any(|w| (w - weights[0]).abs() > 1e-6)).then(|| {
+                     let mut order: Vec<(u8, f32)> = passes.iter().map(|p| (p.0, p.4)).collect();
+                     order.sort_by(|a, b| b.1.total_cmp(&a.1));
+                     order.into_iter().map(|o| o.0).collect()
+                 });",
+            ),
+        ] {
+            assert!(source.contains(&copied.split_whitespace().collect::<String>()), "apps/scancraft/src/{file} no longer has what app_pipeline.rs copied: {copied}");
+        }
         // What an import gets where the app falls back to the default scan settings.
         let default = scancraft_driver::ScanConfig::default();
         assert_eq!(default.accuracy.point_pitch_mm(), defaults::MERGE_PITCH_MM);
