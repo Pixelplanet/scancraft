@@ -7,6 +7,9 @@
 //!   --scenes LIST     catalogue scenes whose name has one of the comma-separated parts (default: all)
 //!   --part-only       also every catalogue pass reduced to the part's own points
 //!   --seeds A-B       random scenes of these seeds (scenes.rs; 1-30 develop, 101-130 held out)
+//!   --cases LIST      hand-made scenes of the review (cases.rs) whose name has one of the parts (all: "")
+//!   --stripe A,B      every pass again with a stripe of A (then B) mm without points across the part, a
+//!                     quarter of its points to one side, for each of its two long axes; only the stripes are measured
 //!   --real NAME=PLY   a real scan without truth (repeatable)
 //!   --scraper DIR     R1, R2, R3 of revo-scraper-v1, checked against the cropped cloud of R3
 //!   --click NAME=X,Y,Z  an exclude click in that pass (repeatable; the pass is then isolated with it)
@@ -28,6 +31,7 @@
 //!
 //! Output: `<out>/results.txt` and one mask per pass in `<out>/masks` (one byte per point).
 
+mod cases;
 mod probe;
 mod scenes;
 
@@ -78,6 +82,8 @@ struct Args {
     no_catalogue: bool,
     part_only: bool,
     seeds: Option<(u64, u64)>,
+    cases: Option<Vec<String>>,
+    stripe: Vec<f32>,
     real: Vec<(String, PathBuf)>,
     scraper: Option<PathBuf>,
     clicks: Vec<(String, Vec3)>,
@@ -108,6 +114,8 @@ fn parse() -> Option<Args> {
                 let (x, y) = v.split_once('-').unwrap_or((&v, &v));
                 a.seeds = Some((x.parse().ok()?, y.parse().ok()?));
             }
+            "--cases" => a.cases = Some(it.next()?.split(',').map(str::to_string).collect()),
+            "--stripe" => a.stripe = it.next()?.split(',').filter_map(|x| x.parse().ok()).collect(),
             "--real" => {
                 let v = it.next()?;
                 let (n, p) = v.split_once('=')?;
@@ -131,7 +139,7 @@ fn parse() -> Option<Args> {
 
 fn main() {
     let Some(args) = parse() else {
-        eprintln!("usage: isolate_truth <out dir> [--scenes LIST] [--part-only] [--seeds A-B] [--real NAME=PLY] [--scraper DIR] [--click NAME=X,Y,Z] [--keep NAME=X,Y,Z] [--cut] [--cache DIR] [--against DIR] [--no-catalogue] [--jobs N]");
+        eprintln!("usage: isolate_truth <out dir> [--scenes LIST] [--part-only] [--seeds A-B] [--cases LIST] [--stripe A,B] [--real NAME=PLY] [--scraper DIR] [--click NAME=X,Y,Z] [--keep NAME=X,Y,Z] [--cut] [--cache DIR] [--against DIR] [--no-catalogue] [--jobs N]");
         std::process::exit(2);
     };
     std::fs::create_dir_all(args.out.join("masks")).expect("create the out dir");
@@ -153,8 +161,14 @@ fn main() {
     if let Some((a, b)) = args.seeds {
         items.extend((a..=b).map(|seed| random(seed, args.cache.as_deref())));
     }
+    if let Some(parts) = &args.cases {
+        items.extend(cases::NAMES.iter().filter(|n| parts.iter().any(|p| n.contains(p.as_str()))).map(|n| case(n, args.cache.as_deref())));
+    }
     for (name, path) in &args.real {
         items.push(real(name, path));
+    }
+    if !args.stripe.is_empty() {
+        items = items.iter().filter(|i| i.counted || i.class.is_none()).flat_map(|i| striped(i, &args.stripe)).collect();
     }
     let reference = args.scraper.as_ref().map(|dir| {
         for r in ["R1", "R2", "R3"] {
@@ -369,6 +383,52 @@ fn random(seed: u64, cache: Option<&Path>) -> Item {
         }
     });
     Item { name: format!("seed {seed:03}"), points, class: Some(class), counted: true, part_only: false, note }
+}
+
+fn case(name: &str, cache: Option<&Path>) -> Item {
+    let (points, class, note) = cached(cache, &format!("case_{name}"), || {
+        let c = cases::build(name);
+        let pass = app_pipeline::scan_in_memory(&c.scene).remove(0);
+        let class = classes(&c.scene, 0, &pass, &c.roles);
+        (pass.points, class, String::new())
+    });
+    Item { name: format!("case {name}"), points, class: Some(class), counted: true, part_only: false, note }
+}
+
+/// `item` without the points of a stripe across its part (across the whole pass without labels), a
+/// quarter of the points to one side, for each width and each of the part's two long axes: a dark
+/// line or a view that was never taken.
+fn striped(item: &Item, widths: &[f32]) -> Vec<Item> {
+    let part: Vec<DVec3> = (0..item.points.len()).filter(|&i| item.class.as_ref().is_none_or(|c| c[i] <= STICKER)).map(|i| position(&item.points[i]).as_dvec3()).collect();
+    let mean = part.iter().sum::<DVec3>() / part.len() as f64;
+    let mut m = [[0.0f64; 3]; 3];
+    for p in &part {
+        let d = (*p - mean).to_array();
+        for i in 0..3 {
+            for j in 0..3 {
+                m[i][j] += d[i] * d[j];
+            }
+        }
+    }
+    let thin = scancraft_synth::scan::smallest_eigenvector(m);
+    let long = scancraft_synth::scan::smallest_eigenvector(m.map(|r| r.map(|v| -v)));
+    let mut out = Vec::new();
+    for (axis, name) in [(long, "a"), (thin.cross(long), "b")] {
+        let mut along: Vec<f64> = part.iter().map(|p| (*p - mean).dot(axis)).collect();
+        let quarter = along.len() / 4;
+        let at = *along.select_nth_unstable_by(quarter, f64::total_cmp).1;
+        for w in widths {
+            let keep: Vec<usize> = (0..item.points.len()).filter(|&i| ((position(&item.points[i]).as_dvec3() - mean).dot(axis) - at).abs() > 0.5 * *w as f64).collect();
+            out.push(Item {
+                name: format!("{} gap {w}{name}", item.name),
+                points: keep.iter().map(|&i| item.points[i]).collect(),
+                class: item.class.as_ref().map(|c| keep.iter().map(|&i| c[i]).collect()),
+                note: String::new(),
+                ..item.clone()
+            });
+        }
+    }
+    out
 }
 
 fn real(name: &str, path: &Path) -> Item {

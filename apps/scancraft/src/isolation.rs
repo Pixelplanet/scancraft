@@ -133,6 +133,7 @@ impl ObjectMask {
             Some(Unsure::CloseCall) => 3,
             Some(Unsure::LyingFlat) => 4,
             Some(Unsure::RaisedPlate) => 5,
+            Some(Unsure::BareTable) => 6,
         });
         let mut byte = 0u8;
         for (i, o) in self.object.iter().enumerate() {
@@ -198,6 +199,7 @@ impl ObjectMask {
             3 => Some(Unsure::CloseCall),
             4 => Some(Unsure::LyingFlat),
             5 => Some(Unsure::RaisedPlate),
+            6 => Some(Unsure::BareTable),
             _ => return None,
         };
         let bit_bytes = len.div_ceil(8);
@@ -517,6 +519,7 @@ pub fn unsure_text(u: Unsure, whole: bool) -> &'static str {
         (Unsure::CloseCall, _) => "Not sure: another piece was nearly as good a choice",
         // The disc and the part are one piece: a flange with a hub has the same shape.
         (Unsure::RaisedPlate, _) => "The object stands on a raised plate (a turntable or board?). The plate is kept. To remove it, Shift+click it in Isolate Object",
+        (Unsure::BareTable, _) => "Cut from a flat surface with nothing else on it. If that is the part's own plate, take it back with Isolate Object",
         (Unsure::LyingFlat, _) => "Not sure: a flat piece lying on the table was taken (a mat beside the part looks the same)",
     }
 }
@@ -919,7 +922,7 @@ mod tests {
     fn a_mask_is_saved_with_its_unsure_state_and_an_old_one_is_computed_again() {
         let object: Vec<bool> = (0..37).map(|i| i % 4 != 0).collect();
         let kept = object.iter().filter(|o| **o).count();
-        for unsure in [None, Some(Unsure::PlateEdge), Some(Unsure::OnlyThePlane), Some(Unsure::CloseCall), Some(Unsure::LyingFlat), Some(Unsure::RaisedPlate)] {
+        for unsure in [None, Some(Unsure::PlateEdge), Some(Unsure::OnlyThePlane), Some(Unsure::CloseCall), Some(Unsure::LyingFlat), Some(Unsure::RaisedPlate), Some(Unsure::BareTable)] {
             let mask = ObjectMask { key: 99, object: object.clone(), support: Some(Plane::through(Vec3::ZERO, Vec3::Z)), kept, fallback: false, unsure, kf_key: None, positions: None };
             assert_eq!(ObjectMask::from_bytes(&mask.to_bytes()), Some(mask));
         }
