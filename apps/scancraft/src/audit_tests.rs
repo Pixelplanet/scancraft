@@ -956,3 +956,38 @@ fn a_pass_stopped_just_before_a_tab_switch_gets_its_last_frames() {
     assert_eq!((app.passes[0].layer.len(), app.passes[0].keyframes.len()), (model, 4), "the pass still shows the state at the stop");
     assert!(app.pending_final.is_empty());
 }
+
+/// D12: stopped in the first frames, with nothing shown yet: whether the pass is empty is known
+/// when the worker has ended.
+#[test]
+fn a_pass_stopped_in_its_first_frames_is_empty_only_when_its_worker_says_so() {
+    let start = |app: &mut ScanCraftApp| {
+        add_pass(app, 2, AlignState::Unaligned);
+        app.passes[1].layer = CloudLayer::new(PointCloud::new(), 1);
+        app.passes[1].meta.capture = Some(Arc::new(std::sync::Mutex::new(crate::capture::CaptureLog::default())));
+        app.scan_workers.begin(2);
+        app.active_pass = Some(2);
+        app.capture = Capture::Running;
+        app.hide_for_new_pass(false);
+        app.finish_capture()
+    };
+    // The worker still had frames to add.
+    let mut app = app();
+    add_pass(&mut app, 1, AlignState::Reference);
+    assert_eq!(start(&mut app), (0, false));
+    assert_eq!(app.passes.len(), 2, "the pass was dropped although its worker still adds frames");
+    let kfs = stored_keyframes(1.0).into_iter().map(scancraft_slam::Keyframe::from_data).collect();
+    *app.passes[1].tracker.lock().unwrap() = scancraft_slam::Tracker::from_keyframes(project::tracker_config(&ScanConfig::default(), None, false), kfs);
+    app.scan_workers.end(2);
+    app.refresh_pending_final(Some(2));
+    assert!(app.passes[1].layer.len() > 0 && app.passes[1].keyframes.len() == 2 && app.passes[1].meta.included);
+    // It had none: no pass, and the view is as before.
+    let mut app = super::app();
+    add_pass(&mut app, 1, AlignState::Reference);
+    start(&mut app);
+    assert!(!app.passes[0].layer.visible);
+    app.scan_workers.end(2);
+    app.refresh_pending_final(Some(2));
+    assert!(app.passes.len() == 1 && app.passes[0].layer.visible && app.pending_final.is_empty());
+    assert_eq!(app.passes[0].meta.alignment, AlignState::Reference);
+}

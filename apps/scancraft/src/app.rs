@@ -6222,22 +6222,33 @@ impl ScanCraftApp {
         let after = self.passes.iter().find(|p| p.id == id).map(|p| p.layer.len());
         // A switch committed just before Stop can be discovered only after the
         // tracker lock is released. Never leave an empty reference in the merge.
-        if taken && after == Some(0) && before.is_some_and(|n| n > 0) {
+        if taken && after == Some(0) {
+            let nothing = before == Some(0);
             if let Some(p) = self.passes.iter_mut().find(|p| p.id == id) {
                 p.meta.alignment = AlignState::Unaligned;
                 p.meta.included = false;
             }
-            if provisional {
+            if provisional || nothing {
                 self.passes.retain(|p| p.id != id || Self::recorded(p));
-                if let Some(hidden) = self.pending_final.remove(&id) {
+                if let Some(hidden) = self.pending_final.remove(&id).filter(|_| self.active_pass.is_none()) {
                     self.restore_hidden(&hidden);
                 }
                 self.reveal_something(false);
+                // A pass captured since is the reference then.
+                if !self.passes.iter().any(|p| p.meta.alignment.is_placed()) {
+                    if let Some(p) = self.passes.iter_mut().find(|p| p.id != id && (p.layer.len() > 0 || self.active_pass == Some(p.id))) {
+                        p.meta.alignment = AlignState::Reference;
+                    }
+                }
+            }
+            if nothing && self.status.starts_with("Capture stopped · ") {
+                let kept = if self.passes.iter().any(|p| p.id == id) { "; the pass is kept for its raw recording (unplaced, not merged)" } else { "" };
+                self.say(Tone::Warning, format!("Capture stopped · no points{kept}"));
             }
         }
         self.next_generation += 1;
         if let (Some(b), Some(a)) = (before, after) {
-            if (a != b || (taken && self.status.ends_with(FINISHING_SURFACE))) && self.status.starts_with("Capture stopped · ") {
+            if a > 0 && (a != b || (taken && self.status.ends_with(FINISHING_SURFACE))) && self.status.starts_with("Capture stopped · ") {
                 self.say(Tone::Normal, format!("Capture stopped · {}", point_count(a)));
             }
         }
@@ -6284,23 +6295,28 @@ impl ScanCraftApp {
         // A pass that caught nothing is not kept, unless it recorded its raw streams: that
         // recording is what re-running the tracking offline needs. It stays as an unplaced pass,
         // out of the merge, so the next pass can be the reference.
+        // While its worker still works in the last frames, that is not known yet: the pass waits
+        // for `refresh_finished_pass` (a marker map capture has no record and keeps no pass).
         let mut kept_empty = false;
-        if let Some(pass) = finished.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)).filter(|p| p.layer.len() == 0) {
+        let undecided = draining && points == 0 && finished.is_some_and(|id| self.passes.iter().any(|p| p.id == id && p.meta.capture.is_some()));
+        if let Some(pass) = finished.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)).filter(|p| p.layer.len() == 0 && !undecided) {
             if Self::recorded(pass) {
                 kept_empty = true;
                 pass.meta.alignment = AlignState::Unaligned;
                 pass.meta.included = false;
             }
         }
-        self.passes.retain(|p| p.layer.len() > 0 || Some(p.id) != finished || kept_empty);
+        self.passes.retain(|p| p.layer.len() > 0 || Some(p.id) != finished || kept_empty || undecided);
         // What the start hid for the new pass stays hidden (the user shows it again when wanted),
         // unless the pass is gone or kept without points for its raw recording: then the view is
         // as it was before the capture (an empty pass alone would leave the view empty).
         let hidden = self.hidden_for_capture.take().unwrap_or_default();
-        if points == 0 {
+        if points == 0 && !undecided {
             self.restore_hidden(&hidden);
         }
-        self.reveal_something(false);
+        if !undecided {
+            self.reveal_something(false);
+        }
         // A pass set aside as empty (or dropped) takes no late frame: it would be a pass with
         // points that the merge ignores and nothing placed.
         if let Some(id) = finished.filter(|id| !kept_empty && draining && self.passes.iter().any(|p| p.id == *id)) {
