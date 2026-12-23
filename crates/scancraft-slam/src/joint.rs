@@ -446,22 +446,27 @@ impl Tracker {
         let followed = (!sure && self.joint.followed < cfg.follow_frames)
             .then(|| found.iter().find(|c| place(&c.fit.geometry.pose) == LED && (rivals(c) || open && usable(c))))
             .flatten();
-        // Too few matches to decide so far from where the motion leads, but nothing else explains the frame:
-        // the next one may prove it.
-        let thin = || {
-            let support = support(best);
-            let least = (cfg.near_share * offered(&rows, &pose, gate) as f32).max(if at <= NEAR { cfg.still_min } else { cfg.strong_min } as f32);
-            at <= AROUND && !self.joint.lost && self.joint.followed < cfg.follow_frames && !contested && !contradicted && support as f32 >= least
-                && self.pinned(&best.fit, &rows, true, false, &cfg) && self.told_apart(&pose, &rows, expected.as_ref())
-        };
-        let thin = !sure && thin();
-        let (verdict, best) = match followed {
+        // Too few matches to decide so far from where the motion leads, but clearly more than any other fit
+        // that explains the frame has: the next one may prove it.
+        let ahead = found.iter().rev().filter(|c| rivals(c)).max_by_key(|c| support(c));
+        let thin = ahead.filter(|c| {
+            let (pose, n) = (&c.fit.geometry.pose, support(c));
+            let (at, offered) = (place(pose), offered(&rows, pose, gate) as f32);
+            let further = if at <= NEAR { 0.0 } else { (cfg.chance_share * offered).min(cfg.strong_min as f32) };
+            let least = (cfg.near_share * offered).max(further).max(cfg.still_min as f32);
+            let alone = found.iter().filter(|r| rivals(r) && apart(&r.fit.geometry.pose, pose, pivot, cfg.same_deg, cfg.same_mm)).all(|r| 2 * support(r) <= n);
+            !sure && !self.joint.lost && self.joint.followed < cfg.follow_frames && at <= AROUND && alone && n as f32 >= least
+                && !(strong && contradicts(c, &rows, proposal, &cfg))
+                && self.pinned(&c.fit, &rows, true, false, &cfg)
+                && self.told_apart(pose, &rows, expected.as_ref())
+        });
+        let weak = thin.is_some() || self.weak(&pose, &rows, backed(&pose), &cfg);
+        let (verdict, best) = match (thin, followed) {
             _ if sure => (self.judge(&pose, expected.as_ref(), &resumed, stopped, pivot, &cfg), best),
-            _ if thin => ((JointVerdict::Tentative, false), best),
-            Some(c) => ((JointVerdict::Followed, false), c),
-            None => ((JointVerdict::Dropped, false), best),
+            (Some(c), _) => ((JointVerdict::Tentative, false), c),
+            (_, Some(c)) => ((JointVerdict::Followed, false), c),
+            _ => ((JointVerdict::Dropped, false), best),
         };
-        let weak = self.weak(&pose, &rows, thin || backed(&pose), &cfg);
         self.last_fit.joint = Some(best.fit.diag);
         self.last_fit.colour_disagreed = contradicted;
         let (best_misfit, pose) = (best.fit.misfit_mm2, best.fit.geometry.pose);
@@ -784,7 +789,10 @@ impl Tracker {
             offered = offered.max(self::offered(all, pose, gate) - against.min(median(&self.joint.background)));
         }
         let needed = match place {
-            far if far > NEAR && self.joint.lost => (cfg.strong_share * offered as f32).max(cfg.strong_min as f32),
+            far if far > NEAR && self.joint.lost => {
+                let many = cfg.beyond_chance(offered).max(cfg.weak_proposal_inliers as f32);
+                (cfg.strong_share * offered as f32).max(cfg.strong_min as f32).min(many)
+            }
             // (Only tentative there.)
             ELSEWHERE => cfg.above_chance(offered, 2.0).clamp(cfg.strong_min as f32, cfg.weak_proposal_inliers as f32),
             AROUND => cfg.beyond_chance(offered).max(cfg.weak_proposal_inliers as f32),
