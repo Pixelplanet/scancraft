@@ -690,8 +690,11 @@ impl ColorTracker {
             return None;
         }
         if let Some(pose) = pose {
-            let (near, near_moved) = (self.explained(corrs, camera, pose), self.explained(&moved, camera, pose));
-            if 2 * near_moved >= near {
+            // (Where features move only a few pixels a frame the still pose is within the gate for them too: one
+            // speaks for a pose that is off by less than half of what it moved.)
+            let off = |c: &&Corr| reprojection(camera, pose, c).is_some_and(|r| 2.0 * r.length() * camera.intrinsics.fx < c.moved_px);
+            let near_moved = moved.iter().filter(off).count();
+            if 2 * near_moved >= self.explained(corrs, camera, pose) {
                 return None;
             }
         }
@@ -1529,12 +1532,16 @@ mod tests {
         assert!(s.iter().zip(x).all(|(a, b)| (a - b).abs() < 1e-9));
     }
 
-    /// Matches on the front of a 30 mm cylinder that turned 3 degrees, and on the platter in front of
-    /// it that did not; the true pose and the turn's centre.
     fn turned_object(on_object: usize, on_desk: usize) -> (Vec<Corr>, Transform, Vec3) {
+        turned_object_by(3.0, on_object, on_desk)
+    }
+
+    /// Matches on the front of a 30 mm cylinder that turned by `deg`, and on the platter in front of
+    /// it that did not; the true pose and the turn's centre.
+    fn turned_object_by(deg: f32, on_object: usize, on_desk: usize) -> (Vec<Corr>, Transform, Vec3) {
         let cam = camera();
         let centre = Vec3::new(0.0, 220.0, 0.0);
-        let turn = Quat::from_rotation_z(3f32.to_radians());
+        let turn = Quat::from_rotation_z(deg.to_radians());
         let truth = Transform::from_rotation_translation(turn, centre - turn * centre);
         let mut seed = 5u32;
         let mut noise = |amp: f32| {
@@ -1551,7 +1558,7 @@ mod tests {
         let mut corrs: Vec<Corr> = (0..on_object)
             .map(|i| {
                 let a = -std::f32::consts::FRAC_PI_2 + (i as f32 * 0.618).fract() * 2.0 - 1.0;
-                corr(centre + Vec3::new(30.0 * a.cos(), 30.0 * a.sin(), (i as f32 * 0.317).fract() * 60.0 - 30.0), &truth, 5.0)
+                corr(centre + Vec3::new(30.0 * a.cos(), 30.0 * a.sin(), (i as f32 * 0.317).fract() * 60.0 - 30.0), &truth, deg * 5.0 / 3.0)
             })
             .collect();
         corrs.extend((0..on_desk).map(|i| corr(centre + Vec3::new((i % 10) as f32 * 4.0 - 18.0, -36.0 - (i / 10) as f32 * 4.0, -32.0), &Transform::default(), 0.0)));
@@ -1702,5 +1709,13 @@ mod tests {
 
         let (corrs, truth, _) = turned_object(50, 10);
         assert!(t.moving_pose(&corrs, &cam, Some(&truth)).is_none());
+
+        // After a small turn the still pose has the object's matches within the gate as well. It does not
+        // rest on them: they are off by all they moved.
+        let (corrs, truth, centre) = turned_object_by(1.2, 50, 40);
+        let still = Transform::default();
+        assert!(t.explained(&corrs, &cam, &still) == corrs.len(), "the turn is not small: this scene shows nothing");
+        let moving = t.moving_pose(&corrs, &cam, Some(&still)).expect("the object's pose");
+        assert!(off(&moving, &truth, centre) < 0.5, "{:.2} deg off", off(&moving, &truth, centre));
     }
 }

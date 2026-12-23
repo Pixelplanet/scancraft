@@ -411,7 +411,8 @@ impl Tracker {
         let mut agreed = false;
         if let Some(best) = found.first().filter(|b| only.is_none() && doubtful(b)) {
             // Without matches that hold the pose the challengers go by the surface alone: when it leads
-            // them back from both sides, it holds the pose.
+            // them back from both sides, it holds the pose - near where the motion leads. (A round part has
+            // hollows elsewhere that do the same.)
             let colour = backed(&best.fit.geometry.pose);
             let none = ColourConstraints::none();
             let weakest = jacobi6(&held_by(&best.fit, cfg.surface_floor, if colour { 1.0 / cfg.fit_weight } else { 0.0 })).1;
@@ -421,7 +422,7 @@ impl Tracker {
             });
             let mut challengers = Vec::with_capacity(2);
             self.fit_starts(source, target, depth, if colour { &rows } else { &none }, unmoved, &cfg, &sides, &mut challengers);
-            agreed = !colour && challengers.len() == 2 && challengers.iter().all(|c| !apart(&c.fit.geometry.pose, &best.fit.geometry.pose, pivot, cfg.same_deg, cfg.same_mm));
+            agreed = !colour && place(&best.fit.geometry.pose) <= NEAR && challengers.len() == 2 && challengers.iter().all(|c| !apart(&c.fit.geometry.pose, &best.fit.geometry.pose, pivot, cfg.same_deg, cfg.same_mm));
             found.append(&mut challengers);
             rank(&mut found);
         }
@@ -574,7 +575,8 @@ impl Tracker {
         let gate = self.config.joint_colour.support_gate_px as f32;
         if let Some(moving) = rows.moving {
             let (n, rms) = rows.support(&moving, gate);
-            if n > rows.proposal.map_or(0, |p| rows.support(&p, gate).0) {
+            // (By cost: after a small turn both poses have all matches within the gate.)
+            if rows.proposal.is_none_or(|p| rows.cost(&moving, gate) < rows.cost(&p, gate)) {
                 (rows.proposal, rows.proposal_support, rows.proposal_rms_px) = (Some(moving), n, rms);
             }
         }

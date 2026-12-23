@@ -720,6 +720,20 @@ fn a_plain_object_does_not_stop_because_the_desk_stands_still() {
     assert!(v.tracked_wrong == 0 && v.fused_wrong == 0, "{v:?}");
 }
 
+/// Far away a turn of a few degrees moves the features by less than the gate, so the still desk's pose
+/// "explains" them too. The first frames of the pass were fused there, as if the object stood.
+#[test]
+fn a_small_turn_far_away_is_not_taken_for_standing_still() {
+    check_rules(&["H_-3.6_320_0.54_9.7_0_0.24_0+clutter=0"], 8, 0, false);
+}
+
+/// Where few matches are left the surface alone holds a pose only near where the motion leads: on a round
+/// part it falls into place 8 degrees off just as well, and that was fused with one match for it.
+#[test]
+fn the_surface_alone_decides_nothing_far_from_the_motion() {
+    check_rules(&["H_7_300_0.34_10.8_55_0.49_1+clutter=0+gap=7"], 14, 6, false);
+}
+
 /// A frame without a colour picture is bridged: the object has then turned two steps from the last
 /// keyframe, too far for the ordinary matching (measure 6).
 #[test]
