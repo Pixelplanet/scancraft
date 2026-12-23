@@ -657,6 +657,7 @@ fn a_click_on_the_side_takes_the_lowest_plate_not_the_largest_face() {
         b.sides(Part::Object, [-20.0, 100.0], [-45.0, 45.0], [h + 0.05, h + thick]);
         b.round(Part::Object, boss, 9.0, [h + thick, h + 20.0], 1.0);
         b.level(Part::Object, h + 20.0, [31.0, 49.0], [1.0, 19.0], 1.0, |q| q.distance(boss) <= 9.0);
+        assert_eq!(check(&b.s, None).unsure, Some(Unsure::RaisedPlate), "{thick} mm");
         for click in [Vec3::new(-60.0, 0.0, 12.0), Vec3::new(0.0, -60.0, 19.7), Vec3::new(-45.0, 0.0, h)] {
             let c = check(&b.s, Some(&Seeds { positive: Vec::new(), negative: vec![click] }));
             assert!(b.s.kept(&c.segmentation, Part::Object) >= 0.99, "{thick} mm, click {click}: part kept {}", b.s.kept(&c.segmentation, Part::Object));

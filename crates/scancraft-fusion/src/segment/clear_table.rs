@@ -14,10 +14,14 @@
 //!    lies under the part's features (10 % of the plane beyond them for the ice scraper's face,
 //!    0 % for plates; 67 % and more for every real or synthetic table). With a wall under most of
 //!    its edge it is the face of a plate scanned alone, and the pass stays whole.
-//! 4. The part's lowest rows come back ([`give_back`]).
-//! 5. A flat face high above the table with something standing on it is kept, with the note.
+//! 4. A plate with a boss whose side was not scanned passes all of that. Where the plane is no larger
+//!    than a part and hardly anything stands on it, the pass stays whole and says so; with a single
+//!    larger object on it the cut is made and noted ([`only_the_plane`]).
+//! 5. The part's lowest rows come back ([`give_back`]), and pieces across a strip that was not seen
+//!    (the module `gaps`).
+//! 6. A flat face above the table with something standing on it is kept, with the note.
 //!
-//! Anything else is left to the older route, unchanged.
+//! Anything else is left to the older route.
 
 use super::gaps::Gaps;
 use super::*;
@@ -476,7 +480,8 @@ pub(super) fn with_clicks(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &Segme
     let evidence = auto.plane?;
     let labels = &auto.segmentation.labels;
     let base = table.as_ref().map(|t| t.1).or(evidence.plane)?;
-    let lowest = if table.is_some() && !seeds.negative.is_empty() { lowest_plate(points, normals, labels, &base) } else { None };
+    let noted = auto.unsure == Some(Unsure::RaisedPlate) && table.is_some();
+    let lowest = if noted && !seeds.negative.is_empty() { lowest_plate(points, normals, labels, &base, true) } else { None };
     let side_of = |h: f32| lowest.filter(|f| h < base.height_of(f.point) + MARGIN_MM);
     let mut rest = Seeds { positive: seeds.positive.clone(), negative: Vec::new() };
     let mut plate: Option<SupportPlane> = None;
@@ -563,7 +568,8 @@ fn low_row(points: &[Vec3], normals: Option<&[Vec3]>, i: usize, clear: &ClearTab
 /// user's `seeds`), every one that may be it when others are close, with the part's lowest rows given back.
 pub(super) fn isolate(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, seeds: &Seeds, clear: ClearTable) -> Checked {
     let ClearTable { table, evidence, noise, sign, doubt, above, mut chosen } = clear;
-    let mut unsure = doubt;
+    // (Clicks are the user's say.)
+    let mut unsure = doubt.filter(|_| seeds.positive.is_empty() && seeds.negative.is_empty());
     let gaps = Gaps::new(normals, Some(table.plane));
     // Every piece that may be the object: chosen again with a point of each, as clicks would.
     let several = Seeds { positive: chosen.close.iter().map(|&i| points[i]).collect(), negative: seeds.negative.clone() };
@@ -593,7 +599,7 @@ pub(super) fn isolate(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentCo
         labels[i] = SegmentLabel::Object;
     }
     give_back(points, normals, &mut labels, &chosen.object, &table, noise, sign);
-    if raised_plate(points, normals, &labels, &table.plane, None).is_some() {
+    if raised_plate(points, normals, &labels, &table.plane, None).or_else(|| lowest_plate(points, normals, &labels, &table.plane, false)).is_some() {
         unsure = Some(Unsure::RaisedPlate);
     }
     Checked { segmentation: Segmentation { labels, support: Some(table.plane) }, plane: Some(evidence), unsure }
@@ -638,7 +644,7 @@ fn give_back(points: &[Vec3], normals: Option<&[Vec3]>, labels: &mut [SegmentLab
 
 /// The lowest raised plate of the kept object: what everything else stands on. (The largest one may be the
 /// part's own top.)
-fn lowest_plate(points: &[Vec3], normals: Option<&[Vec3]>, labels: &[SegmentLabel], table: &SupportPlane) -> Option<SupportPlane> {
+fn lowest_plate(points: &[Vec3], normals: Option<&[Vec3]>, labels: &[SegmentLabel], table: &SupportPlane, clicked: bool) -> Option<SupportPlane> {
     const BIN: f32 = 0.5;
     const TRIES: usize = 12;
     let mut slices: BTreeMap<i32, usize> = BTreeMap::new();
@@ -651,13 +657,18 @@ fn lowest_plate(points: &[Vec3], normals: Option<&[Vec3]>, labels: &[SegmentLabe
     // A plate's slice holds a good part of what the fullest one does.
     let most = slices.values().copied().max()?;
     let full = slices.iter().filter(|(_, &n)| 10 * n >= most).map(|(&k, _)| k);
-    full.take(TRIES).find_map(|k| raised_plate(points, normals, labels, table, Some((k as f32 + 0.5) * BIN)))
+    full.take(TRIES).find_map(|k| plate_at(points, normals, labels, table, Some((k as f32 + 0.5) * BIN), clicked))
 }
 
 /// A flat face of the kept object, parallel to the table and well above it, with something
 /// standing on it: a turntable or a board under the part, or a flange with a hub. The largest such
-/// face, or the one at height `at` above the table.
+/// face, or the one clicked at height `at` above the table.
 fn raised_plate(points: &[Vec3], normals: Option<&[Vec3]>, labels: &[SegmentLabel], table: &SupportPlane, at: Option<f32>) -> Option<SupportPlane> {
+    plate_at(points, normals, labels, table, at, at.is_some())
+}
+
+/// [`raised_plate`]; `clicked`: the user said that the face goes, so it need not look like a plate as much.
+fn plate_at(points: &[Vec3], normals: Option<&[Vec3]>, labels: &[SegmentLabel], table: &SupportPlane, at: Option<f32>, clicked: bool) -> Option<SupportPlane> {
     const BIN: f32 = 0.5;
     let flat = OnPlane::new(*table);
     let normal = |i: usize| normals.map_or(Vec3::ZERO, |n| n[i]);
@@ -691,7 +702,7 @@ fn raised_plate(points: &[Vec3], normals: Option<&[Vec3]>, labels: &[SegmentLabe
     }
     let footprint = filled_silhouette(cells);
     let standing: HashSet<[i32; 2]> = high.iter().map(|(i, _)| points[*i]).filter(|p| face.distance(*p) > PLATE_STANDING_MM).map(|p| flat.cell(p, PLATE_CELL_MM)).filter(|c| footprint.contains(c)).collect();
-    let needed = if level < LOW_PLATE_MM && at.is_none() { LOW_PLATE_STANDING_MM2 } else { PLATE_STANDING_MM2 };
+    let needed = if level < LOW_PLATE_MM && !clicked { LOW_PLATE_STANDING_MM2 } else { PLATE_STANDING_MM2 };
     if (standing.len() as f32) * area < needed {
         return None;
     }
@@ -700,7 +711,7 @@ fn raised_plate(points: &[Vec3], normals: Option<&[Vec3]>, labels: &[SegmentLabe
     let (beyond, sectors) = beyond(on.iter().map(|p| flat.at(*p)), &hull, middle, 0.0);
     log::debug!("raised plate? {:.1} mm up, {:.2} of it beyond what stands on it in {sectors} directions", table.height_of(on[0]), beyond as f32 / on.len() as f32);
     // (A click on it says enough: a part may cover most of its disc.)
-    if at.is_none() && ((beyond as f32) < PLATE_MIN_OUTSIDE * on.len() as f32 || sectors < MIN_SECTORS) {
+    if !clicked && ((beyond as f32) < PLATE_MIN_OUTSIDE * on.len() as f32 || sectors < MIN_SECTORS) {
         return None;
     }
     let centre = on.iter().sum::<Vec3>() / on.len() as f32;

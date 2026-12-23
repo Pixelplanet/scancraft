@@ -1,7 +1,8 @@
 //! Random scenes for the isolation check, one per seed.
 //!
 //! **Split, fixed before any rule was written:** seeds 1-30 are for development. Seeds 101-130 are
-//! held out: they are run once at the end, and no rule is changed afterwards.
+//! held out: they are run once at the end, and no rule is changed afterwards. The review round of
+//! 2026-12-23 used seeds 301-315 the same way.
 //!
 //! `seed % 3` says what the part stands on: 0 a turntable with a desk round it, 1 nothing (no
 //! table in the pass), 2 a table. The rest is drawn: the part (a plate 40-140 mm long, 1-8 mm thick,
