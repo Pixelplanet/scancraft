@@ -68,6 +68,11 @@ pub(crate) fn settled(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Tran
     align_impl(source, target, guess, gates_mm, iterations, true)
 }
 
+/// Also use the final robust scale when comparing two settled fits.
+pub(crate) fn huber_scale(gate: f32) -> f64 {
+    (gate as f64 * 0.25).max(0.5)
+}
+
 fn align_impl(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, gates_mm: &[f32], iterations: usize, settle: bool) -> AlignResult {
     let _al = scancraft_core::prof::span("x.align");
     let mut rot = guess.rotation.as_dquat();
@@ -82,7 +87,7 @@ fn align_impl(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, g
         let limit = if fine { iterations.saturating_add(20) } else { iterations };
         let gate_sq = gate * gate;
         // Huber threshold: a fraction of the gate, but never below the sensor noise level.
-        let huber = (gate as f64 * 0.25).max(0.5);
+        let huber = huber_scale(gate);
         for _ in 0..limit {
             let mut ata = [[0.0f64; 6]; 6];
             let mut atb = [0.0f64; 6];

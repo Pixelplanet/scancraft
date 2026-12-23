@@ -1892,7 +1892,11 @@ impl Tracker {
                     if settle && !confirming && !returning {
                         // Velocity proposes a start only. A pause or reversal
                         // can give the stationary start better evidence.
-                        let noise = self.config.max_rmse_mm.max(f32::EPSILON);
+                        // Rank on the same noise scale as the finest ICP gate.
+                        // The rejection ceiling gives too much weight to a few
+                        // extra correspondences on a partial or moving surface.
+                        let gate = self.config.gates_mm.last().copied().unwrap_or(1.);
+                        let noise = point_to_plane::huber_scale(gate) as f32;
                         if accepted.is_none_or(|(old, oc, ..)| recovery::evidence(&r, c, noise) > recovery::evidence(&old, oc, noise)) {
                             accepted = Some((r, c, false, start));
                         }
