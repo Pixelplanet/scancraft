@@ -425,14 +425,25 @@ const SILHOUETTE_DOUBT_RATIO: f32 = 0.3;
 /// Share of the pass a turned-over start has to bring into contact to be worth settling.
 const MIN_BAND_CONTACT: f32 = 0.02;
 
+/// A placement's fine conflict may be this much above another's and still count as no worse
+/// ([`detail_no_worse`]).
+const DETAIL_SLACK: f32 = 0.005;
+
+/// Whether the fine detail of `a` agrees with the other pass at least as well as that of `b`.
+fn detail_no_worse(a: &Candidate, b: &Candidate) -> bool {
+    let conflict = |c: &Candidate| c.fine_grazing.conflict.max(c.reverse_fine_grazing.conflict);
+    conflict(a) <= conflict(b) + DETAIL_SLACK
+}
+
 /// What the outer silhouettes say about the best of several results ([`silhouette_says`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum SilhouetteSays {
     /// Nothing against the best result.
     Nothing,
-    /// The result at this index scores about as well and its outlines agree clearly better.
+    /// The result at this index scores about as well, agrees no worse in fine detail, and its outlines
+    /// agree while the best one's contradict each other.
     Promote(usize),
-    /// The result at this index scores less, but its outlines agree clearly better: ask.
+    /// The outlines are for the result at this index, the score or the fine detail is not: ask.
     Doubt(usize),
 }
 
@@ -443,19 +454,19 @@ enum SilhouetteSays {
 /// the surface, which the score hardly sees.
 fn silhouette_says(candidates: &[Candidate], silhouettes: &[Option<Silhouette>], promote_ratio: f32) -> SilhouetteSays {
     let (Some(best), Some(Some(seen))) = (candidates.first(), silhouettes.first()) else { return SilhouetteSays::Nothing };
-    let better = |least: f32, below: f32| {
+    let better = |least: f32, promote: bool| {
         candidates
             .iter()
             .enumerate()
             .skip(1)
-            .filter(|(_, c)| c.verdict() != Verdict::Poor && (least..below).contains(&rival_ratio(best, c)))
+            .filter(|(_, c)| c.verdict() != Verdict::Poor && rival_ratio(best, c) >= least && (!promote || detail_no_worse(c, best)))
             .filter_map(|(i, _)| silhouettes[i].filter(|s| s.beats(seen)).map(|s| (i, s)))
-            .min_by(|a, b| a.1.unshared_mm2.total_cmp(&b.1.unshared_mm2))
+            .min_by(|a, b| a.1.contradicting_mm2.total_cmp(&b.1.contradicting_mm2))
             .map(|(i, _)| i)
     };
-    if let Some(i) = better(promote_ratio, f32::INFINITY) {
+    if let Some(i) = better(promote_ratio, true) {
         SilhouetteSays::Promote(i)
-    } else if let Some(i) = better(SILHOUETTE_DOUBT_RATIO, promote_ratio) {
+    } else if let Some(i) = better(SILHOUETTE_DOUBT_RATIO, false) {
         SilhouetteSays::Doubt(i)
     } else {
         SilhouetteSays::Nothing
@@ -538,34 +549,30 @@ pub fn align_ordinary(source: &PassCloud, target: &PassCloud, config: &RobustCon
 pub fn align_walls(source: &PassCloud, target: &PassCloud, config: &RobustConfig, ordinary: Result<RobustAlignment, AlignError>) -> Result<RobustAlignment, AlignError> {
     let Some(wall_config) = &config.thin_wall else { return ordinary };
     if let Ok(o) = &ordinary {
-        let wanted = |o: &RobustAlignment| thin_wall::wanted(source, target, o, wall_config);
-        if !wanted(o) || !wanted(&without_estimated_conflict(source, target, o, config)) {
+        if !thin_wall::wanted(source, target, &without_estimated_conflict(source, target, o), wall_config) {
             return ordinary;
         }
     }
-    robust_impl(source, target, config, Some(ordinary))
+    let plain = ordinary.as_ref().map(|o| without_estimated_conflict(source, target, o)).map_err(Clone::clone);
+    let mut found = robust_impl(source, target, config, Some(plain));
+    // Nothing through a wall was found: the ordinary placement is judged as before.
+    if let (Ok(f), Ok(o)) = (&mut found, &ordinary) {
+        if f.best.through_wall.is_none() {
+            f.best = o.best;
+        }
+    }
+    found
 }
 
 /// The `ordinary` result as it would be without the conflict that is only estimated, for passes
 /// without views ([`crate::quality`]). That conflict mostly means that something moved between the
 /// scans, such as the part on a turntable that was left on them. This is no sign of a thin wall, and
 /// the wall search on two scans with a whole turntable takes a minute.
-fn without_estimated_conflict(source: &PassCloud, target: &PassCloud, ordinary: &RobustAlignment, config: &RobustConfig) -> RobustAlignment {
+fn without_estimated_conflict(source: &PassCloud, target: &PassCloud, ordinary: &RobustAlignment) -> RobustAlignment {
     let mut o = ordinary.clone();
-    if !source.views.is_empty() || !target.views.is_empty() {
-        return o;
-    }
-    for c in std::iter::once(&mut o.best).chain(&mut o.candidates).chain(&mut o.alternatives) {
-        c.alignment.quality.visibility_conflict = 0.0;
-        c.reverse.visibility_conflict = 0.0;
-    }
-    let all = || o.candidates.iter().chain(&o.alternatives).filter(|c| c.verdict() != Verdict::Poor);
-    let Some(best) = all().max_by(|a, b| a.score().total_cmp(&b.score())).copied() else { return o };
-    if best.score() > o.best.score() {
-        let probe = crate::probe(&source.points, 1000);
-        let agrees = |c: &Candidate| Agreement::between(&best.alignment.transform, &c.alignment.transform, &probe).within(config.max_rotation_deg, config.max_offset_mm);
-        o.consistent = all().any(|c| c.reversed != best.reversed && agrees(c));
-        o.best = best;
+    if source.views.is_empty() && target.views.is_empty() {
+        o.best.alignment.quality.visibility_conflict = 0.0;
+        o.best.reverse.visibility_conflict = 0.0;
     }
     o
 }
@@ -615,23 +622,10 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
     let qconfig = QualityConfig::for_sample(grid.max(1.0));
     // The direction each pass mostly faces: walls seen at a grazing angle scatter more.
     let (src_view, tgt_view) = (dominant_direction(&src), dominant_direction(&tgt));
-    // Scans without views cannot say what they would have seen; their surfaces can, to a degree. The
-    // side a pass was scanned from is where its surfaces face, not where its table plane does: that
-    // plane is a guess on cleaned clouds, and one of the shell scans has it upside down.
-    let no_views = source.views.is_empty() && target.views.is_empty();
     let forward_quality = |transform: &Transform| evaluate_sampled(&src, &tgt, &tgt_index, source, target, transform, qconfig);
-    let with_reverse = |transform: &Transform, mut forward: Quality| -> (Quality, Quality) {
-        let mut reverse = evaluate_sampled(&tgt, &src, &src_index, target, source, &transform.inverse(), qconfig);
-        // Two faces of a wall were scanned from opposite sides of it: neither scan can say what the
-        // other one would have seen.
-        if no_views && forward.wall().is_none() {
-            let conflict = estimated_conflict(&src, &tgt, transform, (src_view, tgt_view), qconfig.depth_tolerance_mm);
-            (forward.visibility_conflict, reverse.visibility_conflict) = (conflict, conflict);
-        }
-        (forward, reverse)
-    };
+    let reverse_quality = |transform: &Transform| evaluate_sampled(&tgt, &src, &src_index, target, source, &transform.inverse(), qconfig);
     let make_candidate = |transform: Transform, voxel_mm: f32, reversed: bool| -> Candidate {
-        let (forward, reverse) = with_reverse(&transform, forward_quality(&transform));
+        let (forward, reverse) = (forward_quality(&transform), reverse_quality(&transform));
         let (fine, fine_grazing) = fine_match_both(&src, &tgt, &tgt_index, &transform, qconfig.gate_mm, tgt_view);
         let (reverse_fine, reverse_fine_grazing) = fine_match_both(&tgt, &src, &src_index, &transform.inverse(), qconfig.gate_mm, src_view);
         Candidate { alignment: Alignment { transform, quality: forward }, reverse, voxel_mm, reversed, fine, reverse_fine, fine_grazing, reverse_fine_grazing, symmetry: None, outline: None, through_wall: None }
@@ -665,24 +659,29 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
     // The best result's symmetric alternatives, refined and scored like any other result.
     // Only a result that could be one of several is worth probing: a pass lying (almost) wholly on
     // the other, one that leaves fine disagreement, a flat overlap that lets it slide, or one that is
-    // not clearly Good. A clean partial overlap with every feature run agreeing is not.
+    // not clearly Good, or one that another feature run disputes with a placement of its own. A clean
+    // partial overlap with every feature run agreeing is not.
     let suspicious = !candidates.is_empty() && {
         let best = &candidates[0];
         let q = &best.alignment.quality;
-        best.fine.conflict >= 0.015 || q.overlap >= 0.9 || q.sliding() || best.verdict() != Verdict::Good || candidates.iter().filter(|c| Agreement::between(&best.alignment.transform, &c.alignment.transform, &crate::probe(&src, 500)).within(config.max_rotation_deg, config.max_offset_mm)).count() * 2 < candidates.len()
+        let probe = crate::probe(&src, 500);
+        let elsewhere = |c: &Candidate| !Agreement::between(&best.alignment.transform, &c.alignment.transform, &probe).within(config.max_rotation_deg, config.max_offset_mm);
+        best.fine.conflict >= 0.015 || q.overlap >= 0.9 || q.sliding() || best.verdict() != Verdict::Good || candidates.iter().any(|c| c.verdict() != Verdict::Poor && elsewhere(c)) || candidates.iter().filter(|c| elsewhere(c)).count() * 2 > candidates.len()
     };
-    if config.symmetry && suspicious && !walls_mode {
+    // The part turned over between the passes, which no turn about the overlap reaches. A fold onto the
+    // wrong face can look clean, so these are looked for whatever the best result looks like.
+    let over = if config.symmetry && !walls_mode && !candidates.is_empty() { turned_over(source, target, &src, &tgt, &tgt_index, qconfig.gate_mm) } else { Vec::new() };
+    if config.symmetry && !walls_mode && (suspicious || !over.is_empty()) {
         // The same placement, as far as a result list is concerned.
         let same = |a: &Transform, b: &Transform, probe: &[Vec3]| Agreement::between(a, b, probe).within(1.5, 2.0);
         let probe = crate::probe(&src, 2000);
         let target_plane = PlaneTarget::new(tgt.iter().map(|p| p.0).collect(), tgt.iter().map(|p| p.1).collect());
         let gates = [3.0 * grid, 2.0 * grid, 1.2 * grid];
         let base_pose = candidates[0].alignment.transform;
-        let mut proposals: Vec<(Transform, Symmetry, bool)> = alternates(&src, &tgt, &tgt_index, &base_pose, qconfig.gate_mm).into_iter().map(|(t, what)| (t, what, false)).collect();
-        // The part turned over between the passes, which no turn about the overlap reaches. These
-        // meet in a narrow band only, and are settled as such.
+        let turns = if suspicious { alternates(&src, &tgt, &tgt_index, &base_pose, qconfig.gate_mm) } else { Vec::new() };
+        let mut proposals: Vec<(Transform, Symmetry, bool)> = turns.into_iter().map(|(t, what)| (t, what, false)).collect();
+        // A part turned over meets the other pass in a narrow band only, and is settled as such.
         let facing = tgt_view.unwrap_or(Vec3::Z);
-        let over = turned_over(source, target, &src, &tgt, &tgt_index, qconfig.gate_mm);
         let edges = if over.is_empty() { (Vec::new(), Vec::new()) } else { rayon::join(|| on_the_edge(&src, &src_index, 2.5 * grid), || on_the_edge(&tgt, &tgt_index, 2.5 * grid)) };
         proposals.extend(over.into_iter().map(|t| (t, turn_between(&base_pose, &t, facing), true)));
         let source_plane = PlaneTarget::new(src.iter().map(|p| p.0).collect(), src.iter().map(|p| p.1).collect());
@@ -721,7 +720,7 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
                 kept
             });
         let score = |transform: Transform, forward: Quality, what: Symmetry, reversed: bool| -> Candidate {
-            let (forward, reverse) = with_reverse(&transform, forward);
+            let reverse = reverse_quality(&transform);
             let (fine, fine_grazing) = fine_match_both(&src, &tgt, &tgt_index, &transform, qconfig.gate_mm, tgt_view);
             let (reverse_fine, reverse_fine_grazing) = fine_match_both(&tgt, &src, &src_index, &transform.inverse(), qconfig.gate_mm, src_view);
             Candidate { alignment: Alignment { transform, quality: forward }, reverse, voxel_mm: grid, reversed, fine, reverse_fine, fine_grazing, reverse_fine_grazing, symmetry: Some(what), outline: None, through_wall: None }
@@ -806,7 +805,7 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
         }
         for (c, s) in candidates.iter().zip(&silhouettes) {
             if let Some(s) = s {
-                log::debug!("silhouettes: {:.0} mm² unshared, coverage {:.3} ({} cells) at ratio {:.2}", s.unshared_mm2, s.coverage, s.cells, rival_ratio(&best, c));
+                log::debug!("silhouettes: {:.0} mm² contradicting of {:.0} unshared, coverage {:.3} ({} cells) at ratio {:.2}", s.contradicting_mm2, s.unshared_mm2, s.coverage, s.cells, rival_ratio(&best, c));
             }
         }
         match silhouette_says(&candidates, &silhouettes, config.ambiguity_ratio) {
@@ -829,14 +828,14 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
     // The strongest rival: a distinct pose of a result that is not Poor. A placement that the
     // through-opening check rules out (it demonstrably moves holes and slots off the other
     // face's, by the same margin a promotion needs) is no rival to a placement that keeps them
-    // agreeing: the fine detail decided it. The same goes for one that leaves clearly more of the
-    // outer silhouettes unshared, if the best result itself agrees in fine detail. One that does
+    // agreeing: the fine detail decided it. The same goes for one whose outer silhouettes contradict
+    // each other while the best one's do not, if the best result itself agrees in fine detail. One that does
     // not may be wrong too, whatever its outline: a plate turned over looks the same in outline as
     // its two faces laid onto each other, and only the stickers disagree there.
     let agrees_in_detail = best.agrees_in_detail();
     let ruled_out = |c: &Candidate, seen: &Option<Silhouette>| {
         let openings = matches!((best.outline, c.outline), (Some(b), Some(o)) if openings_rule_out(&b, &o));
-        openings || agrees_in_detail && matches!((silhouettes[0], seen), (Some(b), Some(o)) if b.beats(o))
+        openings || agrees_in_detail && detail_no_worse(&best, c) && matches!((silhouettes[0], seen), (Some(b), Some(o)) if b.beats(o))
     };
     let ambiguity = if config.symmetry {
         candidates
@@ -901,6 +900,18 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
         best.reversed,
         reverse_check
     );
+    // Scans without views cannot say what they would have seen; their surfaces can, to a degree. That
+    // is good enough to doubt the result, but not to choose between placements: it comes last, and
+    // changes neither the ranking nor the flags. The side a pass was scanned from is where its surfaces
+    // face, not where its table plane does: that plane is a guess on cleaned clouds, and one of the
+    // shell scans has it upside down. Two faces of a wall were scanned from opposite sides of it:
+    // neither scan can say what the other one would have seen.
+    let mut best = best;
+    if source.views.is_empty() && target.views.is_empty() && best.alignment.quality.wall().is_none() {
+        let conflict = estimated_conflict(&src, &tgt, &best.alignment.transform, (src_view, tgt_view), qconfig.depth_tolerance_mm);
+        best.alignment.quality.visibility_conflict = conflict;
+        best.reverse.visibility_conflict = conflict;
+    }
     let (alternatives, candidates): (Vec<Candidate>, Vec<Candidate>) = candidates.into_iter().partition(|c| c.symmetry.is_some());
     RobustAlignment { best, candidates, alternatives, agreement, consistency, reverse_check, consistent, agreeing, ambiguity, wall_search: None }
     };
@@ -1246,8 +1257,8 @@ mod tests {
         c
     }
 
-    fn outlines(unshared_mm2: f32) -> Option<Silhouette> {
-        Some(Silhouette { unshared_mm2, coverage: 0.95, cells: 4000 })
+    fn outlines(contradicting_mm2: f32) -> Option<Silhouette> {
+        Some(Silhouette { contradicting_mm2, unshared_mm2: contradicting_mm2, coverage: 0.95, cells: 4000 })
     }
 
     #[test]
@@ -1263,9 +1274,15 @@ mod tests {
         // Not by less than the margin, nor by outlines the passes do not both show.
         assert_eq!(says(&close, outlines(9.0), outlines(2.0)), SilhouetteSays::Nothing);
         assert_eq!(says(&close, outlines(2.0), outlines(137.0)), SilhouetteSays::Nothing);
-        let half = Some(Silhouette { unshared_mm2: 0.0, coverage: 0.5, cells: 4000 });
+        let half = Some(Silhouette { coverage: 0.5, ..outlines(0.0).unwrap() });
         assert_eq!(says(&close, outlines(137.0), half), SilhouetteSays::Nothing);
         assert_eq!(says(&close, outlines(137.0), None), SilhouetteSays::Nothing);
+        // Two outlines that are both contradicted decide nothing.
+        assert_eq!(says(&close, outlines(137.0), outlines(20.0)), SilhouetteSays::Nothing);
+        // A rival that disagrees more in fine detail is not promoted, however good its outline: ask.
+        let mut rough = close;
+        (rough.fine_grazing.conflict, rough.reverse_fine_grazing.conflict) = (0.03, 0.03);
+        assert_eq!(says(&rough, outlines(137.0), outlines(2.0)), SilhouetteSays::Doubt(1));
         // A Poor result contradicts the data, whatever its outline.
         let mut poor = close;
         poor.alignment.quality = Quality::NONE;
@@ -1275,8 +1292,9 @@ mod tests {
     }
 
     /// A bar 10 mm thick with one notched corner, seen from the same side twice: only the notch tells its
-    /// place from half way round. It decides, and the through-opening rules stay switched off
-    /// (they are for pairs seen from both sides).
+    /// place from half way round. It decides, and the through-opening rules stay switched off. That holds
+    /// for parts thicker than a wall can be (8 mm): on a thinner one, half way round can pair the side
+    /// walls as the two faces of a wall, and the opening rules then judge the pair too.
     #[test]
     fn a_notch_decides_without_the_through_opening_rules() {
         let bar = |seed: u64| -> Vec<Oriented> {

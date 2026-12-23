@@ -27,6 +27,7 @@
 
 use glam::{Vec2, Vec3};
 
+use crate::cloud::Index;
 use crate::quality::dominant_direction;
 use crate::{Oriented, Transform};
 
@@ -218,11 +219,16 @@ impl Grid {
     }
 }
 
-/// Rasterises the cells covered by projecting `points` onto the plane normal to `n`.
-fn rasterise(points: &[Oriented], transform: &Transform, n: Vec3, cell: f32, u0: f32, v0: f32, w: usize, h: usize) -> Grid {
+/// The two axes of the raster in the plane normal to `n`.
+fn plane_axes(n: Vec3) -> (Vec3, Vec3) {
     let helper = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
     let e1 = n.cross(helper).normalize();
-    let e2 = n.cross(e1);
+    (e1, n.cross(e1))
+}
+
+/// Rasterises the cells covered by projecting `points` onto the plane normal to `n`.
+fn rasterise(points: &[Oriented], transform: &Transform, n: Vec3, cell: f32, u0: f32, v0: f32, w: usize, h: usize) -> Grid {
+    let (e1, e2) = plane_axes(n);
     let m = transform.to_mat4();
     let mut grid = Grid::new(w, h);
     for &(p, _) in points {
@@ -239,11 +245,10 @@ fn rasterise(points: &[Oriented], transform: &Transform, n: Vec3, cell: f32, u0:
 }
 
 /// The target and the moved source rasterised over their common bounds, projected along `n`, with
-/// `border` mm around them; `None` when the raster would be degenerate or need over `max_cells`.
-fn raster_pair(source: &[Oriented], target: &[Oriented], transform: &Transform, n: Vec3, cell: f32, border: f32, max_cells: usize) -> Option<(Grid, Grid)> {
-    let helper = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
-    let e1 = n.cross(helper).normalize();
-    let e2 = n.cross(e1);
+/// `border` mm around them, and the raster's origin in the plane; `None` when the raster would be
+/// degenerate or need over `max_cells`.
+fn raster_pair(source: &[Oriented], target: &[Oriented], transform: &Transform, n: Vec3, cell: f32, border: f32, max_cells: usize) -> Option<(Grid, Grid, Vec2)> {
+    let (e1, e2) = plane_axes(n);
     let m = transform.to_mat4();
     // Bounds over both projected clouds.
     let mut lo = (f32::MAX, f32::MAX);
@@ -260,7 +265,7 @@ fn raster_pair(source: &[Oriented], target: &[Oriented], transform: &Transform, 
     if w < 8 || h < 8 || w * h > max_cells {
         return None;
     }
-    Some((rasterise(target, &Transform::default(), n, cell, u0, v0, w, h), rasterise(source, transform, n, cell, u0, v0, w, h)))
+    Some((rasterise(target, &Transform::default(), n, cell, u0, v0, w, h), rasterise(source, transform, n, cell, u0, v0, w, h), Vec2::new(u0, v0)))
 }
 
 /// The share of the larger silhouette both passes have to cover before a placement's silhouettes are
@@ -269,16 +274,32 @@ pub const SAME_OUTLINE_COVERAGE: f32 = 0.85;
 /// An edge of one silhouette may lie this far outside the other's, mm: sampling at the rim, noise
 /// and a small error of the placement.
 const SILHOUETTE_SLACK_MM: f32 = 1.5;
+/// Contradicting area up to this counts as none, mm²: the margin the through-openings need too.
+const SILHOUETTE_CLEAN_MM2: f32 = 8.0;
+/// A surface at more than 60 degrees to the viewing direction is a side wall (cosine).
+const WALL_COS: f32 = 0.5;
+/// The side wall that ends an outline lies within this many cells of its edge...
+const WALL_REACH: usize = 3;
+/// ...and covers at least this many cells there.
+const WALL_CELLS: usize = 3;
 
 /// How the *outer* silhouettes of the two passes lie on each other ([`silhouette_match`]).
 ///
 /// [`OutlineMatch`] looks at through-openings and leaves the outer rim out on purpose. Of two
 /// placements that both lay one whole part on the other (a bar as it was and half way round), the
 /// rim is often all that differs: a notch, a rounded corner, a blade off to one side.
+///
+/// Where one pass has surface and the other has none, that alone says nothing: the other may not have
+/// seen the rim there, or the first may still have a piece of the turntable beside the part. It
+/// contradicts the placement only where both passes show how the part ends: the one without surface
+/// has a side wall that ends it there, and the one with surface carries on across that place and ends
+/// at a side wall further out.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Silhouette {
-    /// Area either silhouette has and the other lacks, beyond the slack and without strips a cell
-    /// or two wide, mm².
+    /// Area either silhouette has and the other lacks although the part ends there, beyond the slack
+    /// and without strips a cell or two wide, mm².
+    pub contradicting_mm2: f32,
+    /// All the area either has and the other lacks, seen to end or not, mm².
     pub unshared_mm2: f32,
     /// Shared area over the larger silhouette's.
     pub coverage: f32,
@@ -287,7 +308,7 @@ pub struct Silhouette {
 }
 
 impl Silhouette {
-    pub const NONE: Silhouette = Silhouette { unshared_mm2: 0.0, coverage: 0.0, cells: 0 };
+    pub const NONE: Silhouette = Silhouette { contradicting_mm2: 0.0, unshared_mm2: 0.0, coverage: 0.0, cells: 0 };
 
     /// The placement claims that both passes show the same outline, so what they do not share
     /// counts against it. Passes that overlap by half differ rightly and are not judged.
@@ -295,11 +316,55 @@ impl Silhouette {
         self.coverage >= SAME_OUTLINE_COVERAGE && self.cells >= 500
     }
 
-    /// This placement leaves clearly less unshared than `other`, by the margin the through-openings
-    /// need too (20 % and 8 mm²); never when either is not [`Silhouette::judged`].
+    /// Nothing in the outlines contradicts this placement, and something does contradict `other`;
+    /// never when either is not [`Silhouette::judged`]. Of two placements that are both contradicted
+    /// neither beats the other: something other than the part is on the scans, or neither is right.
     pub fn beats(&self, other: &Silhouette) -> bool {
-        self.judged() && other.judged() && other.unshared_mm2 >= 1.2 * self.unshared_mm2 + 1.0 && other.unshared_mm2 >= self.unshared_mm2 + 8.0
+        self.judged() && other.judged() && self.contradicting_mm2 < SILHOUETTE_CLEAN_MM2 && other.contradicting_mm2 >= self.contradicting_mm2 + SILHOUETTE_CLEAN_MM2
     }
+}
+
+/// The side walls of a pass on the raster of its silhouette: which way they face in the plane, one bit
+/// for each of eight directions.
+struct Walls {
+    w: usize,
+    h: usize,
+    facing: Vec<u8>,
+}
+
+impl Walls {
+    /// `points` (moved by `transform`) as seen along `n`, on the raster of [`raster_pair`].
+    fn new(points: &[Oriented], transform: &Transform, n: Vec3, cell: f32, origin: Vec2, w: usize, h: usize) -> Walls {
+        let (e1, e2) = plane_axes(n);
+        let m = transform.to_mat4();
+        let mut facing = vec![0u8; w * h];
+        for &(p, normal) in points {
+            let out = transform.rotation * normal;
+            if out.dot(n).abs() > WALL_COS {
+                continue;
+            }
+            let q = m.transform_point3(p);
+            let at = ((Vec2::new(q.dot(e1), q.dot(e2)) - origin) / cell).floor();
+            if at.x >= 0.0 && at.y >= 0.0 && (at.x as usize) < w && (at.y as usize) < h {
+                facing[at.y as usize * w + at.x as usize] |= 1 << sector(Vec2::new(out.dot(e1), out.dot(e2)));
+            }
+        }
+        Walls { w, h, facing }
+    }
+
+    /// There is a side wall near `cell` that faces about `towards`.
+    fn end(&self, cell: (usize, usize), towards: Vec2) -> bool {
+        let k = sector(towards);
+        let wanted = 1u8 << k | 1 << ((k + 1) % 8) | 1 << ((k + 7) % 8);
+        let (x0, x1) = (cell.0.saturating_sub(WALL_REACH), (cell.0 + WALL_REACH).min(self.w - 1));
+        let (y0, y1) = (cell.1.saturating_sub(WALL_REACH), (cell.1 + WALL_REACH).min(self.h - 1));
+        (y0..=y1).flat_map(|y| &self.facing[y * self.w + x0..=y * self.w + x1]).filter(|f| **f & wanted != 0).count() >= WALL_CELLS
+    }
+}
+
+/// Which of eight directions 45 degrees apart `v` is closest to.
+fn sector(v: Vec2) -> u8 {
+    (v.to_angle() / std::f32::consts::FRAC_PI_4).round().rem_euclid(8.0) as u8 % 8
 }
 
 /// [`Silhouette`] of `transform` (target <- source), projected along the target's dominant surface
@@ -311,19 +376,56 @@ pub fn silhouette_match(source: &[Oriented], target: &[Oriented], transform: &Tr
         return Silhouette::NONE;
     }
     let cell = config.cell_mm;
-    let Some((target, source)) = raster_pair(source, target, transform, n, cell, config.close_mm + 2.0 * cell, config.max_cells) else { return Silhouette::NONE };
+    let Some((target_occ, source_occ, origin)) = raster_pair(source, target, transform, n, cell, config.close_mm + 2.0 * cell, config.max_cells) else { return Silhouette::NONE };
     let close = (config.close_mm / cell).round() as usize;
-    let (target, source) = (target.close(close), source.close(close));
+    let (t, s) = (target_occ.close(close), source_occ.close(close));
     let slack = (SILHOUETTE_SLACK_MM / cell).round() as usize;
-    let only = |a: &Grid, b: &Grid| -> usize {
+    // What `a` has and `b` lacks, without thin strips.
+    let only = |a: &Grid, b: &Grid| -> Grid {
         let near = b.dilate(slack);
-        let left = Grid { w: a.w, h: a.h, cells: a.cells.iter().zip(&near.cells).map(|(a, b)| *a && !*b).collect() };
-        left.erode(1).dilate(1).count()
+        Grid { w: a.w, h: a.h, cells: a.cells.iter().zip(&near.cells).map(|(a, b)| *a && !*b).collect() }.erode(1).dilate(1)
     };
-    let unshared = only(&source, &target) + only(&target, &source);
-    let shared = source.cells.iter().zip(&target.cells).filter(|(a, b)| **a && **b).count();
-    let (a, b) = (source.count(), target.count());
-    Silhouette { unshared_mm2: unshared as f32 * cell * cell, coverage: shared as f32 / a.max(b).max(1) as f32, cells: a.min(b) }
+    let (only_s, only_t) = (only(&s, &t), only(&t, &s));
+    let (a, b) = (s.count(), t.count());
+    let shared = s.cells.iter().zip(&t.cells).filter(|(a, b)| **a && **b).count();
+    let area = |cells: usize| cells as f32 * cell * cell;
+    let mut seen = Silhouette { contradicting_mm2: 0.0, unshared_mm2: area(only_s.count() + only_t.count()), coverage: shared as f32 / a.max(b).max(1) as f32, cells: a.min(b) };
+    if seen.judged() && seen.unshared_mm2 >= SILHOUETTE_CLEAN_MM2 {
+        let walls = |points: &[Oriented], transform: &Transform| Walls::new(points, transform, n, cell, origin, t.w, t.h);
+        let (s_walls, t_walls) = (walls(source, transform), walls(target, &Transform::default()));
+        seen.contradicting_mm2 = area(contradicting(&only_s, &s, &s_walls, &t, &t_walls) + contradicting(&only_t, &t, &t_walls, &s, &s_walls));
+    }
+    seen
+}
+
+/// How many cells of `extra` (surface of `a` that `b` lacks) contradict that both show one part: `b`
+/// ends at a side wall on the way there, `a` carries on across that place, and `a` itself ends at a
+/// side wall beyond ([`Silhouette`]).
+fn contradicting(extra: &Grid, a: &Grid, a_walls: &Walls, b: &Grid, b_walls: &Walls) -> usize {
+    let (w, h) = (a.w, a.h);
+    let place = |k: usize| Vec3::new((k % w) as f32, (k / w) as f32, 0.0);
+    // The cells of `grid` (or, `outside`, those beside it) along its edge.
+    let edge = |grid: &Grid, outside: bool| -> Index {
+        let on = |k: usize| grid.cells[k] != outside;
+        let beside = |k: usize| {
+            let (x, y) = (k % w, k / w);
+            x > 0 && !on(k - 1) || x + 1 < w && !on(k + 1) || y > 0 && !on(k - w) || y + 1 < h && !on(k + w)
+        };
+        Index::new((0..w * h).filter(|&k| on(k) && beside(k)).map(place).collect())
+    };
+    let (b_edge, a_outside) = (edge(b, false), edge(a, true));
+    let nearest = |index: &Index, c: Vec3| index.nearest(c).map(|(_, i)| index.point(i)).map(|p| ((p.x as usize, p.y as usize), (p - c).truncate()));
+    extra
+        .cells
+        .iter()
+        .enumerate()
+        .filter(|(_, on)| **on)
+        .filter(|&(k, _)| {
+            let c = place(k);
+            let (Some((ends, back)), Some((beyond, out))) = (nearest(&b_edge, c), nearest(&a_outside, c)) else { return false };
+            b_walls.end(ends, -back) && !a_walls.end(ends, -back) && a_walls.end(beyond, out)
+        })
+        .count()
 }
 
 /// The filled footprint of `points` on the plane spanned by the unit vectors `e1`, `e2`: the
@@ -429,7 +531,7 @@ pub fn outline_match(source: &[Oriented], target: &[Oriented], transform: &Trans
     // A generous border so the closing and the erosion never touch the raster edge in a way that
     // would look like coverage.
     let border = config.close_mm + config.margin_mm + 2.0 * cell;
-    let Some((target_occ, source_occ)) = raster_pair(source, target, transform, n, cell, border, config.max_cells) else { return OutlineMatch::NONE };
+    let Some((target_occ, source_occ, _)) = raster_pair(source, target, transform, n, cell, border, config.max_cells) else { return OutlineMatch::NONE };
     let (w, h) = (target_occ.w, target_occ.h);
     let close_r = (config.close_mm / cell).round() as usize;
     let margin_r = (config.margin_mm / cell).round() as usize;
@@ -611,28 +713,44 @@ mod tests {
         assert_eq!(m.comparable, 0);
     }
 
-    /// A bar 120 x 40 mm seen from above with one corner notched 12 x 8 mm, where `keep` is true.
+    /// A bar 120 x 40 mm and 10 mm thick with one corner notched 12 x 8 mm: its top and its side walls,
+    /// where `keep` is true.
     fn notched_bar(keep: impl Fn(f32, f32) -> bool) -> Vec<Oriented> {
         let at = |i: usize| i as f32 * 0.4;
-        (0..=300)
+        let mut points: Vec<Oriented> = (0..=300)
             .flat_map(|i| (0..=100).map(move |j| (at(i) - 60.0, at(j) - 20.0)))
-            .filter(|&(x, y)| !(x > 48.0 && y > 12.0) && keep(x, y))
+            .filter(|&(x, y)| !(x > 48.0 && y > 12.0))
             .map(|(x, y)| (Vec3::new(x, y, 0.0), Vec3::Z))
-            .collect()
+            .collect();
+        let corners = [(-60.0, -20.0), (60.0, -20.0), (60.0, 12.0), (48.0, 12.0), (48.0, 20.0), (-60.0, 20.0)];
+        for (k, &(x, y)) in corners.iter().enumerate() {
+            let next = corners[(k + 1) % corners.len()];
+            let (from, along) = (Vec3::new(x, y, 0.0), Vec3::new(next.0 - x, next.1 - y, 0.0));
+            let out = along.cross(Vec3::Z).normalize();
+            let steps = (along.length() / 0.4) as usize;
+            points.extend((0..=steps).flat_map(|i| (1..=20).map(move |j| (from + along * (i as f32 / steps as f32) - Vec3::Z * at(j), out))));
+        }
+        points.retain(|(p, _)| keep(p.x, p.y));
+        points
     }
 
     fn half_turn() -> Transform {
         crate::rigid(Quat::from_rotation_z(std::f32::consts::PI), Vec3::ZERO)
     }
 
+    /// The silhouettes of `source` on `target` as it belongs, and turned half round.
+    fn both_ways(source: &[Oriented], target: &[Oriented]) -> (Silhouette, Silhouette) {
+        (silhouette_match(source, target, &Transform::default()), silhouette_match(source, target, &half_turn()))
+    }
+
     #[test]
     fn the_silhouettes_tell_a_notched_bar_from_its_half_turn() {
         let bar = notched_bar(|_, _| true);
-        let (right, turned) = (silhouette_match(&bar, &bar, &Transform::default()), silhouette_match(&bar, &bar, &half_turn()));
+        let (right, turned) = both_ways(&bar, &bar);
         assert!(right.judged() && turned.judged(), "{right:?} {turned:?}");
         assert!(right.unshared_mm2 < 8.0, "{right:?}");
         // The slack leaves 10.5 x 6.5 mm of each of the two notches: 137 mm².
-        assert!(turned.unshared_mm2 > 100.0 && turned.unshared_mm2 < 170.0, "{turned:?}");
+        assert!(turned.contradicting_mm2 > 100.0 && turned.contradicting_mm2 < 170.0, "{turned:?}");
         assert!(right.beats(&turned) && !turned.beats(&right));
     }
 
@@ -647,13 +765,42 @@ mod tests {
         assert!(!slid.beats(&placed) && !placed.beats(&slid));
     }
 
+    /// A patch one pass did not see is unshared either way and contradicts neither, inside the outline
+    /// or at its rim; the notch still decides.
     #[test]
     fn a_patch_one_pass_lacks_does_not_change_which_silhouette_is_better() {
-        let (bar, gap) = (notched_bar(|_, _| true), notched_bar(|x, y| !(x > -30.0 && x < -12.0 && y > -9.0 && y < 5.0)));
-        let (right, turned) = (silhouette_match(&bar, &bar, &Transform::default()), silhouette_match(&bar, &bar, &half_turn()));
-        let (right_gap, turned_gap) = (silhouette_match(&gap, &bar, &Transform::default()), silhouette_match(&gap, &bar, &half_turn()));
-        let (a, b) = (right_gap.unshared_mm2 - right.unshared_mm2, turned_gap.unshared_mm2 - turned.unshared_mm2);
-        assert!(a > 100.0 && (a - b).abs() < 8.0, "the patch adds {a} and {b} mm²");
-        assert!(right_gap.judged() && turned_gap.judged() && right_gap.unshared_mm2 < turned_gap.unshared_mm2);
+        let bar = notched_bar(|_, _| true);
+        let inside = notched_bar(|x, y| !(x > -30.0 && x < -12.0 && y > -9.0 && y < 5.0));
+        let strip = notched_bar(|_, y| y > -16.0);
+        for gap in [inside, strip] {
+            let (right, turned) = both_ways(&gap, &bar);
+            assert!(right.unshared_mm2 > 100.0 && right.contradicting_mm2 < 8.0, "{right:?}");
+            assert!(right.beats(&turned) && !turned.beats(&right), "{right:?} {turned:?}");
+        }
+    }
+
+    /// Each pass misses a patch at the rim, at opposite ends: the wrong half turn lays patch on patch
+    /// and leaves less unshared, but only the notch contradicts anything.
+    #[test]
+    fn patches_missing_at_opposite_ends_do_not_favour_the_half_turn() {
+        let target = notched_bar(|x, y| !(x < -40.0 && y > 6.0));
+        let source = notched_bar(|x, y| !(x > 40.0 && y < -6.0));
+        let (right, turned) = both_ways(&source, &target);
+        assert!(right.unshared_mm2 > turned.unshared_mm2 + 100.0, "the premise: {right:?} {turned:?}");
+        assert!(right.beats(&turned) && !turned.beats(&right), "{right:?} {turned:?}");
+    }
+
+    /// A piece of the turntable beside the part has no side wall where it ends, and the part has one
+    /// between them: it says nothing. A scan without side walls shows no end of the part at all.
+    #[test]
+    fn a_leftover_and_a_scan_without_walls_contradict_nothing() {
+        let bar = notched_bar(|_, _| true);
+        let mut left = bar.clone();
+        left.extend((0..=125).flat_map(|i| (1..=20).map(move |j| (Vec3::new(i as f32 * 0.4 - 25.0, 20.0 + j as f32 * 0.4, -10.0), Vec3::Z))));
+        let seen = silhouette_match(&left, &bar, &Transform::default());
+        assert!(seen.judged() && seen.unshared_mm2 > 100.0 && seen.contradicting_mm2 < 8.0, "{seen:?}");
+        let tops: Vec<Oriented> = bar.iter().copied().filter(|(_, n)| n.z > 0.5).collect();
+        let (right, turned) = both_ways(&tops, &tops);
+        assert!(turned.unshared_mm2 > 100.0 && turned.contradicting_mm2 == 0.0 && !right.beats(&turned), "{turned:?}");
     }
 }

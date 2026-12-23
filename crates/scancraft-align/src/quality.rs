@@ -704,14 +704,21 @@ fn stands_over(points: &[Oriented], other: &[Oriented], t: &Transform, side: Vec
 /// Fewest points either pass needs for [`estimated_conflict`] to say anything.
 const MIN_JUDGED: usize = 200;
 
+/// The share each of the two passes has to put over the other one ([`estimated_conflict`]).
+const MIN_BOTH_OVER: f32 = 0.02;
+
 /// The visibility conflict of `transform` for passes without views, from the surfaces alone: the
 /// larger of the shares either pass puts over what the other one shows of the side it was scanned
 /// from ([`stands_over`]). `sides` are the directions the source and the target were mostly scanned
 /// from; it is 0 unless those are about the same. A part that was turned over between the scans has
-/// the table of one in front of what the other one saw, and rightly so. The larger share, not the
-/// mean: a part over a bare turntable is a small share of the scan with the turntable in it. Up to what
-/// a Good placement may have it is 0: this measure is coarse, right placements of real scans reach
-/// 0.05, and that must not rank them against each other.
+/// the table of one in front of what the other one saw, and rightly so.
+///
+/// Both passes have to stand over the other one. That is what a part that moved against the turntable
+/// it was scanned with does: each scan has the part where the other has the bare turntable. One pass
+/// alone standing over the other is no contradiction: a shelf whose top only one of them saw stands
+/// over the surface below it, which the other one saw from the side. The larger share, not the mean:
+/// a part over a bare turntable is a small share of the scan with the turntable in it. Up to what a
+/// Good placement may have it is 0: this measure is coarse, right placements of real scans reach 0.05.
 pub(crate) fn estimated_conflict(src: &[Oriented], tgt: &[Oriented], transform: &Transform, sides: (Option<Vec3>, Option<Vec3>), tolerance_mm: f32) -> f32 {
     let (Some(from), Some(to)) = sides else { return 0.0 };
     if (transform.rotation * from).dot(to) < 0.5 {
@@ -720,8 +727,9 @@ pub(crate) fn estimated_conflict(src: &[Oriented], tgt: &[Oriented], transform: 
     let share = |(judged, over): (usize, usize)| if judged < MIN_JUDGED { 0.0 } else { over as f32 / judged as f32 };
     let back = transform.inverse();
     let (forward, back) = rayon::join(|| share(stands_over(src, tgt, transform, to, tolerance_mm)), || share(stands_over(tgt, src, &back, from, tolerance_mm)));
+    log::debug!("estimated conflict: {forward:.3} of the source, {back:.3} of the target");
     let conflict = forward.max(back);
-    if conflict <= CLEAN_CONFLICT { 0.0 } else { conflict }
+    if conflict <= CLEAN_CONFLICT || forward.min(back) < MIN_BOTH_OVER { 0.0 } else { conflict }
 }
 
 /// Each placed pass (pose `Some`) against the union of the other placed ones, in the project

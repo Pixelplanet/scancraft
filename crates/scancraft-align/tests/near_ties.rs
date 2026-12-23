@@ -222,11 +222,13 @@ const WALL_SEEN: f32 = 8.0;
 /// frame: a 130 x 25 x 12 mm handle standing on z = 0 with a 60 x 40 x 3 mm blade on its +x end,
 /// in the middle of its thickness and 10 mm off to +y. The faces turned to the scanner and the
 /// first 8 mm of the side walls, with the table's plane.
-fn scraper_like(up: f32, seed: u64) -> PassCloud {
+/// `thick` is the handle's thickness; `end` says whether the wall of the handle's end beside the
+/// blade was seen.
+fn scraper_like(up: f32, seed: u64, thick: f32, end: bool) -> PassCloud {
     let mut s = Sampler::new(seed, 0.05);
     let (hx, hy) = (HANDLE.x / 2.0, HANDLE.y / 2.0);
     let (y0, y1) = (BLADE_OFF - BLADE.y / 2.0, BLADE_OFF + BLADE.y / 2.0);
-    let mid = HANDLE.z / 2.0;
+    let mid = thick / 2.0;
     // Heights along the viewing direction, 0 at the middle of the thickness.
     let at = |x: f32, y: f32, h: f32| Vec3::new(x, y, mid + up * h);
     let down = |h: f32| Vec3::Z * (-up * h);
@@ -235,10 +237,10 @@ fn scraper_like(up: f32, seed: u64) -> PassCloud {
     let (top, blade) = (mid, BLADE.z / 2.0);
     // The handle: face, sides, far end, and the end the blade grows out of.
     s.face(at(-hx, -hy, top), Vec3::X * HANDLE.x, Vec3::Y * HANDLE.y, n, |_| true);
-    s.face(at(-hx, -hy, top), Vec3::X * HANDLE.x, down(HANDLE.z), -Vec3::Y, seen);
-    s.face(at(-hx, hy, top), Vec3::X * HANDLE.x, down(HANDLE.z), Vec3::Y, seen);
-    s.face(at(-hx, -hy, top), Vec3::Y * HANDLE.y, down(HANDLE.z), -Vec3::X, seen);
-    s.face(at(hx, -hy, top), Vec3::Y * HANDLE.y, down(HANDLE.z), Vec3::X, |p| seen(p) && !(p.y > y0 && (p.z - mid).abs() < blade) && !(p.y > y0 && up * (p.z - mid) < 0.0));
+    s.face(at(-hx, -hy, top), Vec3::X * HANDLE.x, down(thick), -Vec3::Y, seen);
+    s.face(at(-hx, hy, top), Vec3::X * HANDLE.x, down(thick), Vec3::Y, seen);
+    s.face(at(-hx, -hy, top), Vec3::Y * HANDLE.y, down(thick), -Vec3::X, seen);
+    s.face(at(hx, -hy, top), Vec3::Y * HANDLE.y, down(thick), Vec3::X, |p| end && seen(p) && !(p.y > y0 && (p.z - mid).abs() < blade) && !(p.y > y0 && up * (p.z - mid) < 0.0));
     // The blade: face, and its whole edge.
     let edge = down(BLADE.z);
     s.face(at(hx, y0, blade), Vec3::X * BLADE.x, Vec3::Y * BLADE.y, n, |_| true);
@@ -251,11 +253,15 @@ fn scraper_like(up: f32, seed: u64) -> PassCloud {
 
 /// The bottom pass in its own frame: the part turned over on the table, spun and moved.
 fn turned_over(name: &str, planes: bool) -> Outcome {
-    let (mut top, mut bottom) = (scraper_like(1.0, 81), scraper_like(-1.0, 82));
+    turned_over_with(name, planes, HANDLE.z, true, (81, 82))
+}
+
+fn turned_over_with(name: &str, planes: bool, thick: f32, end: bool, seeds: (u64, u64)) -> Outcome {
+    let (mut top, mut bottom) = (scraper_like(1.0, seeds.0, thick, end), scraper_like(-1.0, seeds.1, thick, end));
     if !planes {
         (top.support, bottom.support) = (None, None);
     }
-    let over = rigid(Quat::from_rotation_x(std::f32::consts::PI), Vec3::new(0.0, 0.0, HANDLE.z));
+    let over = rigid(Quat::from_rotation_x(std::f32::consts::PI), Vec3::new(0.0, 0.0, thick));
     let own = compose(&rigid(Quat::from_rotation_z(0.9), Vec3::new(17.0, -9.0, 4.0)), &over);
     place(name, &top, &bottom, own)
 }
@@ -322,4 +328,275 @@ fn a_perforated_plate_turned_over_is_right_or_asks() {
     let bottom = PassCloud { points: bottom.points.iter().map(|&(p, n)| (m.transform_point3(p), over.rotation * n)).collect(), ..Default::default() };
     let o = place("perforated plate turned over", &perforated_plate(31, &STICKERS[..3]), &bottom, own);
     assert!(o.right() || o.asks(), "{o:?}");
+}
+
+// ------------------------------------- cases 14-17: a rim or a face that one scan did not see
+
+/// The part of the notched bar of case 7 (120 x 40 mm, `thick` mm, a `notch` cut out of its corner
+/// at +x +y) that `keep(x, y)` leaves, with 0.4 mm `stickers`.
+fn bar_seen(seed: u64, thick: f32, notch: (f32, f32), stickers: &[(f32, f32)], keep: impl Fn(f32, f32) -> bool) -> PassCloud {
+    let mut s = Sampler::new(seed, 0.05);
+    let (hx, hy, down) = (60.0, 20.0, -Vec3::Z * thick);
+    let at = |x: f32, y: f32| Vec3::new(x, y, 0.0);
+    let kept = |p: Vec3| keep(p.x, p.y);
+    s.face(at(-hx, -hy), Vec3::X * 2.0 * hx, Vec3::Y * 2.0 * hy, Vec3::Z, |p| kept(p) && !(p.x > hx - notch.0 && p.y > hy - notch.1));
+    for (p, _) in &mut s.points {
+        if stickers.iter().any(|&(x, y)| (p.x - x).hypot(p.y - y) < 4.0) {
+            p.z += 0.4;
+        }
+    }
+    s.face(at(-hx, -hy), Vec3::X * 2.0 * hx, down, -Vec3::Y, kept);
+    s.face(at(-hx, hy), Vec3::X * (2.0 * hx - notch.0), down, Vec3::Y, kept);
+    s.face(at(hx - notch.0, hy - notch.1), Vec3::X * notch.0, down, Vec3::Y, kept);
+    s.face(at(-hx, -hy), Vec3::Y * 2.0 * hy, down, -Vec3::X, kept);
+    s.face(at(hx, -hy), Vec3::Y * (2.0 * hy - notch.1), down, Vec3::X, kept);
+    s.face(at(hx - notch.0, hy - notch.1), Vec3::Y * notch.1, down, Vec3::X, kept);
+    PassCloud { points: s.points, ..Default::default() }
+}
+
+/// Where the moving scans of cases 14 to 18 are.
+fn elsewhere() -> Transform {
+    rigid(Quat::from_rotation_z(2.0) * Quat::from_rotation_x(0.2), Vec3::new(35.0, -20.0, 8.0))
+}
+
+/// Case 14: each pass misses a patch at the rim, at opposite ends (a clamp or putty moved between
+/// the passes). Half way round, patch lies on patch, which must not count as a better outline.
+#[test]
+fn a_patch_missing_at_opposite_ends_does_not_turn_a_bar() {
+    patches_at_opposite_ends(&[((8.0, 6.0), (16.0, 14.0)), ((12.0, 8.0), (20.0, 14.0))]);
+}
+
+#[test]
+#[ignore = "more sizes of case 14; takes a minute"]
+fn more_patches_missing_at_opposite_ends() {
+    patches_at_opposite_ends(&[((8.0, 6.0), (9.0, 8.0)), ((8.0, 6.0), (12.0, 10.0)), ((8.0, 6.0), (20.0, 12.0)), ((12.0, 8.0), (24.0, 14.0))]);
+}
+
+/// (notch, unseen patch), both width x height.
+type Patches = ((f32, f32), (f32, f32));
+
+fn patches_at_opposite_ends(cases: &[Patches]) {
+    let mut wrong = Vec::new();
+    for &(notch, (w, h)) in cases {
+        let target = bar_seen(73, 10.0, notch, &[], |x, y| !(x < -60.0 + w && y > 20.0 - h));
+        let source = bar_seen(74, 10.0, notch, &[], |x, y| !(x > 60.0 - w && y < -20.0 + h));
+        let o = place(&format!("bar, notch {notch:?}, unseen patches {w} x {h}"), &target, &source, elsewhere());
+        // All of them were placed right before the outline had a say.
+        if !o.right() {
+            wrong.push((notch, w, h, o));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Case 14 with stickers: these decide it, and the outline must not raise a doubt.
+#[test]
+fn stickers_beat_patches_missing_at_opposite_ends() {
+    let (notch, w, h) = ((12.0, 8.0), 16.0, 12.0);
+    let stickers = [(-35.0, 6.0), (-8.0, -11.0), (14.0, 9.0), (31.0, -5.0)];
+    let (mut wrong, mut clear) = (Vec::new(), true);
+    for count in [1, 4] {
+        let target = bar_seen(73, 10.0, notch, &stickers[..count], |x, y| !(x < -60.0 + w && y > 20.0 - h));
+        let source = bar_seen(74, 10.0, notch, &stickers[..count], |x, y| !(x > 60.0 - w && y < -20.0 + h));
+        let o = place(&format!("bar, {count} stickers, unseen patches {w} x {h}"), &target, &source, elsewhere());
+        if !o.right() {
+            wrong.push((count, o));
+        }
+        clear &= count < 4 || !o.ambiguous;
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(clear, "four stickers agree: nothing is left to ask");
+}
+
+/// Case 15: one pass lacks a strip along a long edge.
+#[test]
+fn a_strip_missing_along_one_edge_does_not_turn_a_bar() {
+    let o = place("bar, edge strip missing in one pass", &bar_seen(73, 10.0, (12.0, 8.0), &[], |_, _| true), &bar_seen(74, 10.0, (12.0, 8.0), &[], |_, y| y > -16.0), elsewhere());
+    assert!(o.right(), "{o:?}");
+}
+
+/// Case 16: a piece of the turntable, 50 mm long, was left on both scans at the same place, and the part was
+/// turned half round between them, so the pieces lie on each other in the wrong placement.
+#[test]
+fn a_leftover_of_the_turntable_does_not_settle_a_turned_bar() {
+    let mut wrong = Vec::new();
+    for depth in [6.0] {
+        let scan = |seed: u64, side: f32| {
+            let mut scan = bar_seen(seed, 5.0, (12.0, 8.0), &[], |_, _| true);
+            let mut s = Sampler::new(seed + 100, 0.05);
+            s.face(Vec3::new(-25.0, side * 20.0, -5.0), Vec3::X * 50.0, Vec3::Y * side * depth, Vec3::Z, |_| true);
+            scan.points.extend(s.points);
+            scan
+        };
+        let o = place(&format!("bar, leftover turntable 50 x {depth}"), &scan(75, 1.0), &scan(76, -1.0), elsewhere());
+        if !(o.right() || o.asks()) {
+            wrong.push((depth, o));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Case 16 with a block (a marker block, a clamp) that has side walls of its own.
+#[test]
+fn a_block_left_beside_the_part_does_not_settle_a_turned_bar() {
+    blocks_beside_the_part(&[((12.0, 8.0), 6.0), ((4.0, 3.0), -2.0)]);
+}
+
+#[test]
+#[ignore = "more blocks of case 16; takes a minute"]
+fn more_blocks_left_beside_the_part() {
+    blocks_beside_the_part(&[((12.0, 8.0), 0.0), ((12.0, 8.0), -2.0), ((4.0, 3.0), 6.0)]);
+}
+
+/// (notch, height of the block over the part's top).
+fn blocks_beside_the_part(cases: &[((f32, f32), f32)]) {
+    let mut wrong = Vec::new();
+    for &(notch, height) in cases {
+        let scan = |seed: u64, side: f32| {
+            let mut scan = bar_seen(seed, 10.0, notch, &[], |_, _| true);
+            let mut s = Sampler::new(seed + 100, 0.05);
+            let (x, y, top) = (15.0, side * 20.0, height);
+            let down = -Vec3::Z * (10.0 + height);
+            s.face(Vec3::new(-x, y, top), Vec3::X * 2.0 * x, Vec3::Y * side * 12.0, Vec3::Z, |_| true);
+            s.face(Vec3::new(-x, y + side * 12.0, top), Vec3::X * 2.0 * x, down, Vec3::Y * side, |_| true);
+            s.face(Vec3::new(-x, y, top), Vec3::Y * side * 12.0, down, -Vec3::X, |_| true);
+            s.face(Vec3::new(x, y, top), Vec3::Y * side * 12.0, down, Vec3::X, |_| true);
+            scan.points.extend(s.points);
+            scan
+        };
+        let o = place(&format!("bar, notch {notch:?}, block {height:+} mm beside it"), &scan(75, 1.0), &scan(76, -1.0), elsewhere());
+        if !(o.right() || o.asks()) {
+            wrong.push((notch, height, o));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Case 17: a round disc with one flat, a patch at the rim missing on opposite sides.
+#[test]
+fn patches_missing_at_the_rim_do_not_turn_a_disc() {
+    let disc = |seed: u64, keep: &dyn Fn(Vec3) -> bool| {
+        let (r, flat, thick) = (40.0f32, 36.0f32, 10.0f32);
+        let mut s = Sampler::new(seed, 0.05);
+        s.face(Vec3::new(-r, -r, 0.0), Vec3::X * 2.0 * r, Vec3::Y * 2.0 * r, Vec3::Z, |p| p.x.hypot(p.y) < r && p.x < flat && keep(p));
+        for _ in 0..(std::f32::consts::TAU * r * thick / 0.16) as usize {
+            let a = std::f32::consts::TAU * s.rng.unit();
+            let n = Vec3::new(a.cos(), a.sin(), 0.0);
+            let p = n * (r + 0.05 * s.rng.normal()) - Vec3::Z * thick * s.rng.unit();
+            if p.x < flat && keep(p) {
+                s.points.push((p, n));
+            }
+        }
+        let half = (r * r - flat * flat).sqrt();
+        s.face(Vec3::new(flat, -half, 0.0), Vec3::Y * 2.0 * half, -Vec3::Z * thick, Vec3::X, keep);
+        PassCloud { points: s.points, ..Default::default() }
+    };
+    let o = place("disc with a flat, unseen patches", &disc(73, &|p| !(p.y > 26.0 && p.x.abs() < 10.0)), &disc(74, &|p| !(p.y < -26.0 && p.x.abs() < 10.0)), elsewhere());
+    assert!(o.right(), "{o:?}");
+}
+
+/// A 100 x 80 x 12 mm plate without its corner at -x +y, with two blocks and, 25 mm up over its +x
+/// end, a shelf `depth` mm deep. `shelf_seen`: the scan has the shelf's top (and nothing of the
+/// plate below it); otherwise it has the plate below and nothing of the shelf. The same for a
+/// second shelf over the far end.
+fn shelf_plate(seed: u64, depth: f32, shelf_seen: bool, second: Option<(f32, bool)>) -> PassCloud {
+    let mut s = Sampler::new(seed, 0.05);
+    let (hx, hy, down) = (50.0, 40.0, -Vec3::Z * 12.0);
+    let at = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+    let block = |c: (f32, f32), size: (f32, f32), p: Vec3| p.x > c.0 && p.x < c.0 + size.0 && p.y > c.1 && p.y < c.1 + size.1;
+    let blocks = [((-40.0, -30.0), (25.0, 15.0), 9.0), ((-5.0, 5.0), (14.0, 25.0), 6.0)];
+    let far = second.map_or(0.0, |(d, seen)| if seen { d } else { 0.0 });
+    let all = |_: Vec3| true;
+    s.face(at(-hx, -hy, 0.0), Vec3::X * 2.0 * hx, Vec3::Y * 2.0 * hy, Vec3::Z, |p| {
+        !(p.x < -20.0 && p.y > 10.0) && !blocks.iter().any(|&(c, size, _)| block(c, size, p)) && !(shelf_seen && p.x > hx - depth) && !(p.x < -hx + far && p.y < 10.0)
+    });
+    s.face(at(-hx, -hy, 0.0), Vec3::X * 2.0 * hx, down, -Vec3::Y, all);
+    s.face(at(-20.0, hy, 0.0), Vec3::X * (hx + 20.0), down, Vec3::Y, all);
+    s.face(at(-hx, 10.0, 0.0), Vec3::X * 30.0, down, Vec3::Y, all);
+    s.face(at(-hx, -hy, 0.0), Vec3::Y * 50.0, down, -Vec3::X, all);
+    s.face(at(-20.0, 10.0, 0.0), Vec3::Y * 30.0, down, -Vec3::X, all);
+    s.face(at(hx, -hy, 0.0), Vec3::Y * 2.0 * hy, down, Vec3::X, all);
+    for ((x, y), (a, b), h) in blocks {
+        let up = Vec3::Z * h;
+        let shown = |p: Vec3| !(p.x < -hx + far);
+        s.face(at(x, y, h), Vec3::X * a, Vec3::Y * b, Vec3::Z, shown);
+        s.face(at(x, y, 0.0), Vec3::X * a, up, -Vec3::Y, shown);
+        s.face(at(x, y + b, 0.0), Vec3::X * a, up, Vec3::Y, shown);
+        s.face(at(x, y, 0.0), Vec3::Y * b, up, -Vec3::X, shown);
+        s.face(at(x + a, y, 0.0), Vec3::Y * b, up, Vec3::X, shown);
+    }
+    if shelf_seen {
+        s.face(at(hx - depth, -hy, 25.0), Vec3::X * depth, Vec3::Y * 2.0 * hy, Vec3::Z, all);
+        s.face(at(hx - depth, -hy, 25.0), Vec3::Y * 2.0 * hy, -Vec3::Z * 3.0, -Vec3::X, all);
+    }
+    if far > 0.0 {
+        s.face(at(-hx, -hy, 25.0), Vec3::X * far, Vec3::Y * 50.0, Vec3::Z, all);
+        s.face(at(-hx + far, -hy, 25.0), Vec3::Y * 50.0, -Vec3::Z * 3.0, Vec3::X, all);
+    }
+    PassCloud { points: s.points, ..Default::default() }
+}
+
+/// Case 18: one pass saw the plate below a shelf from the side and nothing of the shelf, the other
+/// has the shelf's top. That is no reason to prefer another placement.
+#[test]
+fn a_shelf_only_one_pass_saw_does_not_turn_a_plate() {
+    shelves_seen_once(&[20.0, 30.0]);
+}
+
+#[test]
+#[ignore = "a flatter shelf of case 18, which asks; takes a minute"]
+fn a_narrow_shelf_only_one_pass_saw_asks() {
+    shelves_seen_once(&[10.0]);
+}
+
+fn shelves_seen_once(depths: &[f32]) {
+    let mut wrong = Vec::new();
+    for &depth in depths {
+        let o = place(&format!("plate, shelf {depth} mm deep seen once"), &shelf_plate(81, depth, false, None), &shelf_plate(82, depth, true, None), elsewhere());
+        // Before anything was estimated, the two deeper shelves were placed right and clear.
+        if !(o.right() || o.asks()) || depth >= 20.0 && !(o.right() && o.settled) {
+            wrong.push((depth, o));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Case 18 with a second shelf that only the *other* pass saw: now each scan has something where
+/// the other one shows a bare plate. It may cost the verdict, but not the placement.
+#[test]
+fn two_shelves_each_seen_once_do_not_turn_a_plate() {
+    let mut wrong = Vec::new();
+    for depth in [20.0] {
+        let o = place(&format!("plate, two shelves {depth} mm deep, each seen once"), &shelf_plate(83, depth, false, Some((depth, true))), &shelf_plate(84, depth, true, Some((depth, false))), elsewhere());
+        if !o.right() {
+            wrong.push((depth, o));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Case 19: the turned-over part of case 8 without the end wall of the handle beside the blade. The
+/// fold then looks clean, and nothing used to look any further.
+#[test]
+fn a_clean_looking_fold_of_a_turned_over_part_asks() {
+    clean_folds(&[(12.0, (81, 82), true), (12.0, (91, 92), false)]);
+}
+
+#[test]
+#[ignore = "more seeds and a thin handle of case 19; takes a minute"]
+fn more_clean_looking_folds_ask() {
+    clean_folds(&[(12.0, (91, 92), true), (12.0, (101, 102), true), (12.0, (81, 82), false), (5.0, (81, 82), true), (5.0, (91, 92), true)]);
+}
+
+/// (thickness of the handle, seeds, whether the scans have table planes). The right placement has to
+/// be offered for the thick handle on its table, as in case 8.
+fn clean_folds(cases: &[(f32, (u64, u64), bool)]) {
+    let mut wrong = Vec::new();
+    for &(thick, seeds, planes) in cases {
+        let o = turned_over_with(&format!("scraper-like part, {thick} mm, no end wall, seeds {seeds:?}, planes {planes}"), planes, thick, false, seeds);
+        if !(o.right() || o.asks()) || planes && thick > 10.0 && !o.offered {
+            wrong.push((thick, seeds, planes, o));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
