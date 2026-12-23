@@ -209,7 +209,7 @@ struct SaveInput {
     settings: serde_json::Value,
     notes: String,
     /// What could not be read when the project was opened: kept as it is.
-    unread: crate::unread::Unread,
+    unread: crate::app::unread::Unread,
     /// The scan workers of this tab: a save waits for a stop's worker, which can log one more
     /// frame after the stop (`crate::worker::ScanWorkers`).
     scan_workers: Arc<crate::worker::ScanWorkers>,

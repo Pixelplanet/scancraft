@@ -35,6 +35,8 @@ mod tab_ops;
 pub(crate) mod marker_map_ops;
 #[path = "app_view.rs"]
 mod view_ops;
+#[path = "unread.rs"]
+pub(crate) mod unread;
 pub use view_ops::ViewFollow;
 pub use orient_ops::{DatumKind, DatumPicking, OrientPreview, ScalePicking};
 pub use project_ops::MarkerUse;

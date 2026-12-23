@@ -12,7 +12,7 @@ use scancraft_io::project::{self as files, AlignmentRecord, KeyframeRecord, Mark
 use scancraft_slam::{Keyframe, KeyframeData, NoiseConfig, SurfaceFilter, Tracker, TrackerConfig, POSE_LED_MIN_VIEW_SPREAD_MM};
 
 use crate::model::{AlignCheck, KeyframeInfo, SharedTracker};
-use crate::unread::{Part, Unread, UnreadPart};
+use crate::app::unread::{Part, Unread, UnreadPart};
 use scancraft_io::fsutil;
 
 /// How a pass got its place in the project frame.
@@ -314,7 +314,7 @@ pub struct PassMeta {
     /// are reproduced. `SCANCRAFT_MARKER_LINE_PIECES=keep` makes a new pass start without them.
     pub marker_line_pieces: bool,
     /// Parts of the saved pass that could not be read when the project was opened: a save keeps
-    /// their files and entries (`crate::unread`).
+    /// their files and entries (`crate::app::unread`).
     pub unread: Vec<UnreadPart>,
     /// Entries of the saved `scan_config` this version does not understand (made by a later one):
     /// written back as they are.
@@ -1276,7 +1276,7 @@ fn write_project(dir: &Path, project: &StoredProject, previous: Option<&Path>, u
         let from = files::project_root(previous).unwrap_or_else(|_| previous.to_path_buf());
         let of_passes = project.passes.iter().flat_map(|p| p.meta.unread.iter().flat_map(|u| u.files.iter().cloned()));
         for rel in of_passes.chain(unread.passes.iter().map(|r| files::pass_dir(r.id))).chain(unread.outputs.iter().map(|o| o.file.clone())) {
-            crate::unread::bring_along(&from, dir, &rel)?;
+            crate::app::unread::bring_along(&from, dir, &rel)?;
         }
     }
     let file = ProjectFile {
@@ -1303,7 +1303,7 @@ pub fn load(path: &Path) -> Result<StoredProject, String> {
 }
 
 /// [`load`], with what could not be read: a damaged or missing file costs only the part it holds
-/// (`crate::unread`). A project that names files outside its folder is refused, and so is one of
+/// (`crate::app::unread`). A project that names files outside its folder is refused, and so is one of
 /// which nothing at all can be read.
 pub fn load_readable(path: &Path) -> Result<(StoredProject, Unread), String> {
     let location = files::locate(path).map_err(|e| e.to_string())?;

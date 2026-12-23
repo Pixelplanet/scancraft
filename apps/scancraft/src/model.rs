@@ -385,9 +385,9 @@ impl ScanPass {
     }
 
     /// Why the pass's frames or points must stay as they are: its cleaned surface exists but could
-    /// not be read (`crate::unread`), and would not fit them when it comes back.
+    /// not be read (`crate::app::unread`), and would not fit them when it comes back.
     pub fn cleaning_unread(&self) -> Option<&'static str> {
-        (self.edit.is_none() && self.meta.unread.iter().any(|u| u.part == crate::unread::Part::Cleaned))
+        (self.edit.is_none() && self.meta.unread.iter().any(|u| u.part == crate::app::unread::Part::Cleaned))
             .then_some("The cleaned surface of this pass could not be read: open the project again, or clean the pass anew")
     }
 
@@ -907,8 +907,8 @@ pub struct OpenedProject {
     pub mesh: Option<(Mesh, MeshAnalysis)>,
     pub settings: serde_json::Value,
     pub notes: String,
-    /// What of it could not be read (`crate::unread`).
-    pub unread: crate::unread::Unread,
+    /// What of it could not be read (`crate::app::unread`).
+    pub unread: crate::app::unread::Unread,
 }
 
 /// Restorable geometry for undo: the project as it was before an action. Layers are shared with
