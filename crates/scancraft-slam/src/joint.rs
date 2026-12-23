@@ -1,5 +1,5 @@
 //! Colour + geometry tracking of one frame (stage S4 of the colour-geometry plan,
-//! `docs/reports/2026-12-22-colour-geometry-s2.md`), armed per frame by the pipeline
+//! `docs/reports/2026-12-22-colour-geometry-s2.md` and `2026-12-23-colour-s2-fix.md`), armed per frame by the pipeline
 //! ([`Tracker::set_joint_colour`]).
 //!
 //! The pose comes from the frame's colour matches and its surface, fitted together
@@ -13,8 +13,10 @@
 //! - they pin the pose in every direction ([`Tracker::pinned`]); the spin of a round object
 //!   without colour matches is pinned by nothing, whatever pose a fit returns.
 //!
-//! An undecided frame that agrees with the motion measured so far is followed for a few frames
-//! and not fused; any other is dropped. This holds after a dropped frame as much as before it.
+//! A pose far from where the motion measured so far leads, and any first one after a loss, is only
+//! tentative however well it is measured: shown, not fused, and proven when the next frame's own
+//! measurements continue it. An undecided frame that agrees with the motion is followed for a few
+//! frames and not fused; any other is dropped.
 
 use crate::colour_constraints::ColourConstraints;
 use crate::point_to_plane::{align_joint, jacobi6, moved_about_centre, AlignResult, ColourTerms, JointResult, Mat6, PlaneTarget};
@@ -78,9 +80,11 @@ pub struct JointColourConfig {
     /// held its spin a little.
     pub surface_floor: f64,
     /// How much evidence the matches need to hold a pose depends on where it is. Where the motion so
-    /// far leads (within `same_deg` / `same_mm`) `near_share` of them is enough; near it, more than the
-    /// best of all wrong spins may explain by chance (`chance_share`); anywhere else `strong_share` of
-    /// them and at least `strong_min`: a repeating print or a few dozen wrong matches also agree.
+    /// far leads (within `same_deg` / `same_mm`) `near_share` of them is enough; from there to the edge of
+    /// "near" it rises to more than the best of all wrong spins may explain by chance (`chance_share`).
+    /// After a loss it takes `strong_share` of them and at least `strong_min` (or
+    /// `weak_proposal_inliers` beyond chance), and the pose is still only tentative: a repeating print or a
+    /// few dozen wrong matches also agree.
     pub near_share: f32,
     pub chance_share: f32,
     pub strong_share: f32,
@@ -115,7 +119,7 @@ pub struct JointColourConfig {
     pub still_min: usize,
     pub still_share: f32,
     /// When this share of all matches did not move the object has stopped, whatever its usual support
-    /// (with `strong_min` more of them than the background gives).
+    /// (with `strong_min` more of them than the background gives, and when the depth image agrees).
     pub stopped_share: f32,
 }
 
