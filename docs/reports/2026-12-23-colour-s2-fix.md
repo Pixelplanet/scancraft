@@ -104,3 +104,6 @@ Settings, committed before the run (one pass per seed 501-524, Python's `random.
 `cell = round(uniform(6, 12), 1)`, `off = randrange(0, 61, 5)`, `noise = round(uniform(0.2, 0.5), 2)`, `turn = choice((0, 1, 2))`,
 `cut = choice((None, None, None, dist + 30))`, `gap = choice((0, 0, 0, 7))`, `clutter = choice((0, 1))`.
 
+The run with seeds 501-524 showed two faults (fused frames 8 degrees off in one pass, and at the still desk's
+pose in two). They are fixed, so these passes are no longer unseen. The same generator with **seeds 601-624** is run once
+after that, on rules that do not change any more. (Written down before that run.)
