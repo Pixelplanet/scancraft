@@ -1,7 +1,8 @@
 # Meshes at ScanCraft's own scan noise (2026-12-22)
 
 Branch `agent/j-20261222-090129-4046`, base `dev` at `75af5a9`. The final evaluation ran on `83dbd95`; the
-commits after it touch the app's Remove Strays rule, tests, scene limits and notes, not the meshes.
+commits after it up to the review touch the app's Remove Strays rule, tests, scene limits and notes, not the meshes.
+What changed after the review, measured again, is in section 10.
 
 ## In short
 
@@ -13,7 +14,7 @@ commits after it touch the app's Remove Strays rule, tests, scene limits and not
   tunnels in Make Solid that do not exist; now it is one solid without tunnels. Full-field solids no longer
   sit 0.05 mm too far out.
 - Screw bosses were cut off their plate in Make Solid, also on smooth scans. Fixed for every scan.
-- On the 43 existing test scenes no number got worse (beyond the comparison's small tolerances), and the
+- On the 42 existing test scenes no number got worse (beyond the comparison's small tolerances), and the
   real Revo shell gives exactly the same meshes as before, byte for byte.
 - One target is missed: on the laser box Reconstruct still lacks 1.5 % of the surface (1 % allowed), on steep side
   walls. **Merge** removes those points before the mesher sees them; that code was off limits here.
@@ -245,6 +246,8 @@ everywhere are left out ("isolated" in Merge drops nothing in any scene).
 
 ## 5. The fixes
 
+(Fixes 2 and 6 and the noise number were changed after the review, section 10.)
+
 One number says how rough a cloud (or a scan) is: `prep::sheet_noise`, the median over up to 20 000
 points of the standard deviation of the same-facing points within 1 mm about their own plane. It is
 one number per cloud, never a local one, so a rough spot in a clean cloud is still found. It reads
@@ -256,11 +259,11 @@ mesh, 5 and 6 move vertices.
 | Fix | Commit | What changes | Starts at |
 | --- | --- | --- | --- |
 | 1. Layer filter of Reconstruct | `9369194` | its two distances follow the noise; in such a cloud a dense sticker fill counts for no more points than a sheet of the scan's own density | about 0.06 mm of noise at 0.65 mm spacing, 0.04 mm at 0.4 mm |
-| 2. Strays behind the surface (both tools, Make Solid per scan) | `cbbc3da` | the 0.4 mm follows the noise | 0.095 mm |
+| 2. Strays behind the surface (both tools, Make Solid per scan) | `cbbc3da`, changed in section 10 | the 0.4 mm followed the noise; now it stays, and a depth has to hold more points than the noise puts there | 0.095 mm |
 | 3. Wall thickness | `e501a05` | an opposite-facing point nearer than 4.2 x noise is no other side of a wall (was 0.8 mm); in a rough cloud a wall needs at least 1 % of the places looked at | 0.19 mm |
 | 4. Stickers on a rough ring | `67ef526` | the 0.25 mm limit is at least 2 x noise | 0.125 mm |
 | 5. Make Solid's surface onto the data | `025a146` | scatter limit 0.1 mm or 2 x noise; support radius at least 8 x the smoothest scan's noise | 0.05 mm (limit), 0.1 mm (radius) |
-| 6. Reconstruct's support radius | `a5954dd` | at least 14 x the noise of the cloud's smoother part (its 20th percentile, so a Full-field pass does not cost a laser pass its detail) | about 0.1 mm |
+| 6. Reconstruct's support radius | `a5954dd`, noise measure changed in section 10 | at least 14 x the noise of the cloud's smoother part (its 20th percentile, so a Full-field pass does not cost a laser pass its detail) | about 0.1 mm |
 | 7. The foot of a boss is no sticker | `83dbd95` | a round hole in a face is not patched when a scanned wall stands on its rim, 1-6 mm high and facing outwards | every scan |
 
 The app's **Remove Strays** (Clean stage) uses the same test as fix 2 and follows the noise with it
@@ -468,3 +471,142 @@ The suites ran without link-time optimisation to save time; the evaluation used 
 > - Make Solid at Full-field noise: small holes through 1.2 mm thin ribs, which "Close tunnels" does not close.
 > - Meshing at our own scan noise (0.10 mm laser, 0.23 mm Full-field): fixed on eight synthetic scenes;
 >   check on real recordings open.
+
+## 10. Review
+
+An independent review found eight points. All eight were checked; the high and the four medium ones
+were real and are fixed (finding 2 not completely), each with a test that fails on the reviewed commit (`b725b4b`) or with the fix
+switched off. "Before" below is that commit.
+
+| Finding | Result |
+| --- | --- |
+| 1. Relief all over a part is measured as noise and smoothed away | fixed |
+| 2. Strays 0.4-1.0 mm behind a rough surface stay and pull it inwards | mostly fixed, in Make Solid, Remove Strays and Reconstruct (same fault there); strays closer than about 3 x the noise are still only partly found |
+| 3. Two clean passes beside each other are measured as noise | fixed with 1 |
+| 4. `compare.py --common` hides a mesh that was not built | fixed: one row, "not built", worse with `--worse` |
+| 5. No mesh test guards the support radius | test added |
+| 6. A sticker beside a step is patched across it at Full-field noise | not changed: the price of patching stickers in rough scans at all (fix 4) |
+| 7. Some copied app settings are not pinned | the default numbers, Merge's call, the scan priority and the anchor are pinned now |
+| 8. 42 existing scenes, not 43 | corrected |
+
+### Noise is no longer relief or a second pass (1, 3)
+
+The noise was the scatter of the points about a plane within 1 mm. Studs, a knurl or a second pass
+0.5 mm lower scatter too. Two more measures are taken at the same places: how far the 12 nearest
+neighbours lie off a point along their own normals (lower quartile, so half of them may be of another
+pass), and the scatter about a curved surface. Where one of them reads below 0.9 of the plane's
+(median over the places), the noise is scaled down to it. Plain captured scans read 0.92-1.26, so
+their noise is what it was; a knurl reads at most 0.87, studs and doubled passes 0.13-0.88.
+
+Reconstruct with the app's chain (Merge 0.3 mm, cell 0.35 mm, 2 steps), round studs with flanks 0.12 of
+their pitch wide, and a knurl captured with this report's laser model:
+
+| Part | Cloud noise | Support radius | Height in the mesh | Error p95 |
+| --- | --- | --- | --- | --- |
+| studs 0.8 mm every 2.5 mm | 0.09 mm | 1.98 -> 1.26 mm | 0.756 -> 0.844 mm | 0.271 -> 0.089 mm |
+| studs 0.6 mm every 2 mm | 0.025 mm | 2.00 -> 1.40 mm | 0.202 -> 0.673 mm | 0.430 -> 0.162 mm |
+| studs 0.6 mm every 2 mm | 0.09 mm | 2.46 -> 1.42 mm | 0.049 -> 0.656 mm | 0.482 -> 0.207 mm |
+| knurl 1 mm every 3 mm | laser, High Detail | 1.77 -> 1.39 mm | 0.838 -> 0.925 mm | 0.177 -> 0.179 mm |
+| knurl 0.8 mm every 2.5 mm | laser, High Detail | 1.82 -> 1.47 mm | 0.548 -> 0.705 mm | 0.198 -> 0.172 mm |
+| knurl 0.6 mm every 2 mm | laser, High Detail | 1.75 -> 1.48 mm | 0.349 -> 0.452 mm | 0.203 -> 0.183 mm |
+
+These studs were scanned with true normals and gentler flanks than the reviewer's, so the numbers are
+not the review's; the fault is the same. A 1 mm knurl in a **Full-field** scan stays badly meshed (support radius 3.4 mm,
+before and after): there every measure reads it as noise.
+
+Two clean passes on top of each other, a groove 0.5 mm deep and 1 mm wide:
+
+| Detail, gap between the passes | Support radius | Groove depth |
+| --- | --- | --- |
+| Standard, 0.4 mm | 2.12 -> 1.77 mm | 0.377 -> 0.420 mm |
+| Standard, 0.5 mm | 3.55 -> 1.64 mm | lost -> 0.448 mm |
+| Standard, 0.7 mm | 4.34 -> 1.75 mm | lost -> 0.589 mm |
+| High Detail, 0.3 mm | 2.09 -> 0.99 mm | 0.382 -> 0.598 mm |
+
+"Lost": no mesh was left at the groove. Depths over 0.5 mm are the raggedness of the doubled surface, as on `dev`.
+
+### Strays behind a rough surface (2)
+
+The stray test's 0.4 mm no longer grows with the noise. In a scan where the noise reaches that far, a
+point also has to have company: within one standard deviation of its depth there must be at least twice as
+many points, and eight more, than the surface's own noise puts there. A point that faces away from the
+surface in front is the other face of a thin wall and stays.
+
+A 40 x 40 mm face with 952 strays in lines 2 mm wide (`behind_strays`, which Remove Strays uses):
+
+| Noise, depth | Strays marked: `dev` / before / now | True points marked (of 6400): `dev` / before / now |
+| --- | --- | --- |
+| 0.10 mm, 0.5 mm | 665 / 249 / 648 | 5 / 0 / 0 |
+| 0.10 mm, 0.8 mm | 952 / 952 / 931 | 5 / 0 / 0 |
+| 0.23 mm, 0.5 mm | 165 / 0 / 52 | 218 / 1 / 1 |
+| 0.23 mm, 0.8 mm | 655 / 2 / 620 | 293 / 1 / 5 |
+| 0.23 mm, 1.2 mm | 753 / 222 / 737 | 260 / 1 / 0 |
+
+The same face on a 3 mm plate at 0.23 mm noise. Share of the surface right above the stray lines that lies
+more than 0.3 mm too low:
+
+| Tool, depth | `dev` | Before | Now |
+| --- | --- | --- | --- |
+| Make Solid, 0.65 mm | 0.0 % | 16.8 % | 9.2 % |
+| Make Solid, 0.8 mm | 0.0 % | 3.3 % | 0.7 % |
+| Reconstruct, 0.65 mm | 32.9 % | 23.0 % | 3.1 % |
+| Reconstruct, 0.8 mm | 4.9 % | 16.2 % | 4.2 % |
+| Reconstruct, 1.2 mm | 0.0 % | 2.8 % | 2.8 % |
+
+(For Reconstruct, `dev` is this branch with `dev`'s fixed layer distances.) Reconstruct runs the stray test
+only in clouds rougher than 0.095 mm.
+
+**Still open:** strays closer than about three times the noise. At 0.65 mm `dev` has no dents because it also takes
+240 true points from the inner side of the surface, which is the fault fix 2 cured (surface 0.03 mm too far out);
+of the strays themselves it leaves almost as many (499, now 557). A rule that found more of
+them took up to four times as many true points of the `own_ff_*` scans, so it was not kept.
+Reconstruct at 1.2 mm is worse than `dev`.
+
+### Measured again
+
+Full evaluation (`tools/eval/run.sh --full --real`) on `d6a48d4`, against the reviewed commit's:
+
+- **All 42 old scenes and the four laser scenes:** both meshes of each byte-identical to the reviewed commit's, so sections
+  6 and 7 hold for them unchanged.
+- **The four Full-field scenes** (the only meshes that changed; what is not listed is equal at the shown digits):
+
+  | Scene | Mesh | signed p50 / abs p50 / p95 | no mesh % | invented mm² | failed |
+  | --- | --- | --- | --- | --- | --- |
+  | own_ff_box | Reconstruct | +0.009 / 0.034 / 0.126 -> 0.127 | 0.02 | 5 | 6 |
+  | own_ff_box | Make Solid | +0.021 / 0.042 / 0.158 -> 0.159 | 0.00 | 0 | 5 |
+  | own_ff_dome | both | the same | | | |
+  | own_ff_plate | Reconstruct | +0.005 -> +0.006 / 0.035 / 0.161 | 0.35 -> 0.31 | 34 -> 32 | 6 -> 5 |
+  | own_ff_plate | Make Solid | +0.020 / 0.048 / 0.203 -> 0.200 | 0.08 | 0 | 8 |
+  | own_ff_shell | Reconstruct | +0.000 -> +0.001 / 0.043 / 0.148 | 0.30 -> 0.27 | 14 -> 13 | 11 |
+  | own_ff_shell | Make Solid | +0.007 / 0.046 -> 0.047 / 0.168 -> 0.167 | 0.10 -> 0.09 | 1 | 13 |
+
+  Lost surface, holes, parts and genus did not change.
+- **Slightly worse in them** (`compare.py --worse`): three probes that passed fail now (one each in `own_ff_box`
+  Reconstruct, 12 instead of 13, `own_ff_shell` Reconstruct, 96 instead of 97, and `own_ff_shell` Make Solid, 97 instead of 98),
+  and 0.3 mm² more invented surface in that solid. 0 of 5019 numbers of the old scenes are worse than on `dev`.
+- **Real shell:** both meshes byte-identical to `dev`'s (genus 10, 1 component, watertight, wall 3.018 mm).
+
+Tests on the same commit:
+
+| Suite | Result |
+| --- | --- |
+| `scancraft-mesh` | 184 passed, 0 failed, 3 ignored (7 new) |
+| `scancraft-synth` | 53 passed, 0 failed, 2 ignored (1 new) |
+| `tools/eval/test_compare.py` | 11 passed (2 new) |
+| `scancraft` (app), without the discovery tests | 695 passed, 1 failed, 29 ignored: `locating_is_judged_on_the_settings_the_capture_runs_with`, flaky on `dev` too (section 9); alone it passed 2 of 3 runs |
+| `synth_catalogue` | 38 of 39 scenes within their limits; `relief_fine` is over by one feature (Reconstruct, 6 of at most 5), as on `dev` |
+
+| New test | Fails on |
+| --- | --- |
+| `relief_all_over_and_a_doubled_sheet_are_not_noise`, `relief_all_over_and_doubled_passes_do_not_widen_the_radius` | the reviewed commit (studs read 0.209 mm of noise in a 0.025 mm cloud) |
+| `a_knurl_all_over_a_part_is_not_smoothed_away` (captured scene, end to end) | the reviewed commit (0.796 mm of 1 mm) |
+| `strays_behind_a_rough_surface_go_and_the_surface_stays` | the reviewed commit (284 of 952 strays found) |
+| `strays_behind_a_rough_face_leave_no_dents_in_the_solid` | the reviewed commit (3.1 % of the top above the strays too low, now 0.5 %) |
+| `strays_close_behind_a_rough_surface_are_not_meshed` | Reconstruct without its stray test (15.4 % too low, now 3.5 %) |
+| `the_faces_of_a_rough_thin_plate_are_no_strays_behind_each_other` | the reviewed commit (1003 of 12 800 points marked, now 33) and the new stray test without its rule for the far face (619) |
+| `a_rough_cloud_is_averaged_over_a_wider_radius` | fix 6 switched off (0.180 mm rms, 0.062 with it) |
+| `a_mesh_that_was_not_built_is_worse_whatever_the_options` | the old `compare.py` |
+| the pinned settings | `solid_cell_mm` 0.6 or `merge_sigma` 5 in the app's source (the reviewer's two edits) |
+
+A bug this found on the way: two worktrees sharing one `CARGO_TARGET_DIR` can run the other one's build. The "before"
+numbers here come from a target folder of their own.

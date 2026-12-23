@@ -92,7 +92,7 @@ Two options for judging a change (they can be combined):
   listed.
 - `--common` compares only what both runs have (scenes or numbers one of them lacks are ignored, and
   so are the totals over all scenes, which a new scene changes). Use it when a commit adds scenes
-  or numbers.
+  or numbers. A mesh that one run tried and did not get is listed as "not built" all the same.
 
 `python3 tools/eval/test_compare.py` tests both.
 
