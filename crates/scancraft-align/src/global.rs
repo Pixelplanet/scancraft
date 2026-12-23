@@ -164,6 +164,10 @@ impl Default for RobustConfig {
     }
 }
 
+/// A placement that pairs at least this share of the pass as the two faces of a wall is taken for one
+/// of a pair seen from both sides. Less can be a few side walls that happen to lie close.
+const WALL_PAIR_FRACTION: f32 = 0.3;
+
 /// [`Candidate::agrees_in_detail`]: at least this many overlapping sample pairs...
 const CLEAN_MIN_PAIRS: usize = 1000;
 /// ...of which at most this share is in conflict.
@@ -385,7 +389,7 @@ fn better_through_wall(candidates: &[Candidate]) -> Option<usize> {
         .iter()
         .enumerate()
         .skip(1)
-        .filter(|(_, c)| c.alignment.quality.wall().is_some_and(|w| w.fraction >= 0.3) && c.verdict() != Verdict::Poor)
+        .filter(|(_, c)| c.alignment.quality.wall().is_some_and(|w| w.fraction >= WALL_PAIR_FRACTION) && c.verdict() != Verdict::Poor)
         .filter(|(_, c)| c.score() >= 0.05 * best.score().max(1e-6))
         .filter(|(_, c)| {
             c.outline.is_some_and(|o| {
@@ -489,7 +493,7 @@ fn better_shared_openings(candidates: &[Candidate], source: &[Oriented], target:
         .iter()
         .enumerate()
         .skip(1)
-        .filter(|(_, c)| c.alignment.quality.wall().is_some_and(|w| w.fraction >= 0.3) && c.verdict() != Verdict::Poor)
+        .filter(|(_, c)| c.alignment.quality.wall().is_some_and(|w| w.fraction >= WALL_PAIR_FRACTION) && c.verdict() != Verdict::Poor)
         .filter(|(_, c)| c.score() >= 0.05 * best.score().max(1e-6))
         .map(|(i, _)| i)
         .collect();
@@ -775,7 +779,7 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
     // placement that does show the wall and keeps the openings agreeing over one that does not.
     let finish = |mut candidates: Vec<Candidate>| -> RobustAlignment {
     let mut decided_by_openings = false;
-    let two_sided = candidates.iter().any(|c| c.alignment.quality.wall().is_some_and(|w| w.fraction >= 0.3));
+    let two_sided = candidates.iter().any(|c| c.alignment.quality.wall().is_some_and(|w| w.fraction >= WALL_PAIR_FRACTION));
     if two_sided {
         let outline = OutlineConfig::default();
         // The full clouds, not the ICP's thinned grids: at this raster a thinned cloud has holes
@@ -907,7 +911,7 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
     // shell scans has it upside down. Two faces of a wall were scanned from opposite sides of it:
     // neither scan can say what the other one would have seen.
     let mut best = best;
-    if source.views.is_empty() && target.views.is_empty() && best.alignment.quality.wall().is_none() {
+    if source.views.is_empty() && target.views.is_empty() && !best.alignment.quality.wall().is_some_and(|w| w.fraction >= WALL_PAIR_FRACTION) {
         let conflict = estimated_conflict(&src, &tgt, &best.alignment.transform, (src_view, tgt_view), qconfig.depth_tolerance_mm);
         best.alignment.quality.visibility_conflict = conflict;
         best.reverse.visibility_conflict = conflict;
