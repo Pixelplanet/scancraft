@@ -107,3 +107,7 @@ Settings, committed before the run (one pass per seed 501-524, Python's `random.
 The run with seeds 501-524 showed two faults (fused frames 8 degrees off in one pass, and at the still desk's
 pose in two). They are fixed, so these passes are no longer unseen. The same generator with **seeds 601-624** is run once
 after that, on rules that do not change any more. (Written down before that run.)
+
+The run with seeds 601-624 showed two more (a pass lost with 110 matches for its pose, a first frame fused 3.7 degrees
+off). Fixed as well; after that the rules were frozen. **Seeds 701-724**, same generator, are the last set, and are run once.
+(Written down before that run.)
