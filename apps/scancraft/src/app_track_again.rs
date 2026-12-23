@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use scancraft_core::Transform;
-use scancraft_driver::TrackingMode;
+use scancraft_driver::{AccuracyPreset, TrackingMode};
 use scancraft_render::GpuPoint;
 
 use super::*;
@@ -16,6 +16,8 @@ use crate::track_again::{self as again, Counts, Options, Progress, Recordings, R
 
 /// Why nothing else can change the project (or start a capture) while a result waits.
 pub(crate) const TRACK_AGAIN_FIRST: &str = "Replace, keep or reject the new result first";
+
+pub const DETAILS: [AccuracyPreset; 3] = [AccuracyPreset::HighDetail, AccuracyPreset::Standard, AccuracyPreset::FastPreview];
 
 /// Which of the two results the view shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -56,6 +58,27 @@ pub struct TrackAgainCard {
     /// The running job.
     pub run: Option<Arc<Progress>>,
     pub proposal: Option<Box<TrackProposal>>,
+}
+
+impl TrackAgainCard {
+    /// Sets one option by name (scripts). `false`: unknown, or the recording does not allow it.
+    pub fn set_option(&mut self, what: &str, value: &str) -> bool {
+        let same = |label: &str| label.replace(' ', "").eq_ignore_ascii_case(&value.replace(' ', ""));
+        match (what, value.parse::<f32>()) {
+            ("near", Ok(mm)) => self.window.0 = mm,
+            ("far", Ok(mm)) => self.window.1 = mm,
+            ("tracking", _) => match self.tracking.iter().find(|m| same(m.label())) {
+                Some(m) => self.options.tracking = *m,
+                None => return false,
+            },
+            ("detail", _) => match DETAILS.iter().find(|d| same(d.label()) || same(&format!("{:?}", d))) {
+                Some(d) => self.options.accuracy = *d,
+                None => return false,
+            },
+            _ => return false,
+        }
+        true
+    }
 }
 
 /// What a run gives back to the interface.
@@ -104,6 +127,9 @@ impl ScanCraftApp {
 
     /// Why no capture can start: a run is reading the recordings, or its result waits.
     pub fn track_again_holds_capture(&self) -> Option<&'static str> {
+        if self.recovering.is_some() {
+            return Some("Recordings are being recovered: wait for it, or cancel it");
+        }
         let card = self.track_again.as_ref()?;
         if card.run.is_some() { Some("Track Again is running: wait for it, or cancel it") } else { card.proposal.as_ref().map(|_| TRACK_AGAIN_FIRST) }
     }
@@ -176,6 +202,22 @@ impl ScanCraftApp {
         }
     }
 
+    /// The running job of the card or of a recovery.
+    pub fn track_again_run(&self) -> Option<Arc<Progress>> {
+        self.recovering.as_ref().map(|r| r.run.clone()).or_else(|| self.track_again.as_ref().and_then(|c| c.run.clone()))
+    }
+
+    /// A card whose job runs, without a job.
+    #[cfg(test)]
+    pub fn fake_track_again_run(&mut self) {
+        let run = Some(Arc::new(Progress::default()));
+        let options = Options::recorded(&ScanConfig::default());
+        self.track_again = Some(TrackAgainCard {
+            pass: 1, options, recorded: options, window: (150.0, 450.0), recorded_window: (150.0, 450.0), tracking: vec![options.tracking], no_colour: None,
+            recordings: Recordings::default(), live: Counts::default(), received: 0, notes: Vec::new(), dir: PathBuf::new(), run, proposal: None,
+        });
+    }
+
     pub fn run_track_again(&mut self) {
         let Some(card) = self.track_again.as_ref().filter(|c| c.run.is_none() && c.proposal.is_none()) else { return };
         let id = card.pass;
@@ -203,12 +245,16 @@ impl ScanCraftApp {
     /// Asks the running job to stop. Building the surface at the end cannot be interrupted: its
     /// result is then dropped.
     pub fn cancel_track_again(&mut self) {
-        let Some(run) = self.track_again.as_ref().and_then(|c| c.run.clone()) else { return };
+        let Some(run) = self.track_again_run() else { return };
         run.cancel.store(true, Ordering::Relaxed);
         self.say(Tone::Normal, "Cancelling…");
     }
 
     pub(super) fn tracked_again(&mut self, done: TrackAgainDone) {
+        if self.recovering.is_some() {
+            self.recovered_pass(done);
+            return;
+        }
         let Some(card) = self.track_again.as_mut().filter(|c| c.pass == done.pass) else { return };
         let cancelled = card.run.take().is_some_and(|r| r.cancelled());
         let name = self.passes.iter().find(|p| p.id == done.pass).map(|p| p.name.clone()).unwrap_or_default();
@@ -391,7 +437,7 @@ impl ScanCraftApp {
     }
 
     /// The next pass id whose folder holds nothing yet.
-    fn free_pass_id(&mut self) -> u32 {
+    pub(super) fn free_pass_id(&mut self) -> u32 {
         while self.pass_folder_taken(self.next_pass_id) || self.passes.iter().any(|p| p.id == self.next_pass_id) {
             self.next_pass_id += 1;
         }
@@ -458,7 +504,11 @@ fn card_for(p: &ScanPass, dir: PathBuf) -> Option<TrackAgainCard> {
     let recordings = again::check_recordings(record, &dir.join(scancraft_io::project::pass_dir(p.id)));
     let configs = again::session_configs(record);
     let (tracking, no_colour) = again::offered_tracking(&configs, recordings.colour, again::has_colour_calibration(&log.calibration));
-    let recorded = Options::recorded(configs.first().unwrap_or(&p.meta.scan_config));
+    let mut recorded = Options::recorded(configs.first().unwrap_or(&p.meta.scan_config));
+    // Continued after it was tracked again in another mode: the mode the pass has now.
+    if !tracking.contains(&recorded.tracking) {
+        recorded.tracking = Some(p.meta.scan_config.tracking).filter(|t| tracking.contains(t)).or(tracking.first().copied()).unwrap_or(recorded.tracking);
+    }
     let window = again::recorded_window(record);
     let live = Counts::of(record, &log.rows, p.layer.len());
     let mut notes = Vec::new();
@@ -495,4 +545,264 @@ fn card_for(p: &ScanPass, dir: PathBuf) -> Option<TrackAgainCard> {
         run: None,
         proposal: None,
     })
+}
+
+// ---------------------------------------------------------------------- recordings a crash left
+
+/// Recordings a crash left being made into passes, one after another.
+pub struct Recovery {
+    pub run: Arc<Progress>,
+    /// The folder being worked on, and where it came from.
+    from: Source,
+    /// Passes of that folder still to do.
+    queue: std::collections::VecDeque<u32>,
+    pub current: u32,
+    pub total: usize,
+    /// Further folders of never-saved projects.
+    folders: std::collections::VecDeque<PathBuf>,
+    recovered: Vec<u32>,
+    failed: Vec<String>,
+    notes: Vec<String>,
+}
+
+#[derive(Clone)]
+enum Source {
+    /// Pass folders in the open project's own folder.
+    Project(PathBuf),
+    /// A staging folder of a process that is gone, renamed to this process's id while it is read,
+    /// so another ScanCraft does not offer (or delete) it.
+    Left { old: PathBuf, now: PathBuf },
+}
+
+impl Source {
+    fn root(&self) -> &Path {
+        match self {
+            Source::Project(dir) | Source::Left { now: dir, .. } => dir,
+        }
+    }
+}
+
+/// The pass folders of `dir` that hold a recording.
+fn recorded_passes(dir: &Path) -> Vec<u32> {
+    let mut ids: Vec<u32> = super::raw_files_in(dir)
+        .iter()
+        .filter(|(_, bytes)| *bytes > 0)
+        .filter_map(|(f, _)| f.parent()?.file_name()?.to_str()?.strip_prefix("pass-")?.parse().ok())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// A staging folder name of this process that is not taken.
+fn own_folder(captures: &Path) -> PathBuf {
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    (0..).map(|n| captures.join(format!("{}-{}", std::process::id(), ms + n))).find(|p| !p.exists()).unwrap_or_default()
+}
+
+impl ScanCraftApp {
+    /// Recover of the opened project: its pass folders that the project file does not name.
+    pub fn recover_unsaved_passes(&mut self) {
+        if let Some(why) = self.edit_blocked().or(self.proposal_blocks()) {
+            self.say(Tone::Warning, format!("Recover: {why}"));
+            return;
+        }
+        let ids = self.unsaved_pass_folders();
+        let Some(dir) = self.project.store.data_dir().filter(|_| !ids.is_empty()) else { return };
+        self.start_recovery(Source::Project(dir), ids, Default::default());
+    }
+
+    /// Recover of the question at start: every folder a crash left becomes an unsaved project in a
+    /// tab of its own.
+    pub fn recover_orphan_captures(&mut self) {
+        // The question stays until the app is free.
+        if let Some(why) = self.tabs_held() {
+            self.say(Tone::Warning, format!("Recover: {why}"));
+            return;
+        }
+        let folders: std::collections::VecDeque<PathBuf> = std::mem::take(&mut self.orphan_captures).into_iter().map(|(d, _)| d).collect();
+        self.next_left_folder(folders, Vec::new(), Vec::new());
+    }
+
+    fn next_left_folder(&mut self, mut folders: std::collections::VecDeque<PathBuf>, mut failed: Vec<String>, notes: Vec<String>) {
+        while let Some(old) = folders.pop_front() {
+            let ids = recorded_passes(&old);
+            let Some(captures) = old.parent().filter(|_| !ids.is_empty()) else { continue };
+            let now = own_folder(captures);
+            if let Err(e) = std::fs::rename(&old, &now) {
+                failed.push(format!("{} is in use and stays where it is ({e})", old.display()));
+                continue;
+            }
+            if !self.add_empty_tab() {
+                let _ = std::fs::rename(&now, &old);
+                failed.push(format!("{} waits: {}", old.display(), self.tabs_held().unwrap_or("no new tab")));
+                continue;
+            }
+            self.project.name = "Recovered scan".into();
+            self.settings.project_path = super::default_project_path_for(&self.project.name);
+            self.start_recovery(Source::Left { old, now }, ids, folders);
+            if let Some(r) = &mut self.recovering {
+                r.failed.splice(0..0, failed);
+                r.notes.splice(0..0, notes);
+            }
+            return;
+        }
+        if !failed.is_empty() {
+            self.say(Tone::Warning, format!("Not recovered: {}", failed.join("; ")));
+        }
+    }
+
+    fn start_recovery(&mut self, from: Source, ids: Vec<u32>, folders: std::collections::VecDeque<PathBuf>) {
+        self.track_again = None;
+        self.recovering = Some(Recovery { run: Default::default(), from, total: ids.len(), queue: ids.into(), current: 0, folders, recovered: Vec::new(), failed: Vec::new(), notes: Vec::new() });
+        self.next_recovery();
+    }
+
+    fn next_recovery(&mut self) {
+        loop {
+            let Some(r) = &mut self.recovering else { return };
+            let Some(id) = r.queue.pop_front() else {
+                self.end_recovery(false);
+                return;
+            };
+            r.current = id;
+            let root = r.from.root().to_path_buf();
+            match left_pass(&root, id) {
+                Err(why) => r.failed.push(format!("pass-{id}: {why}")),
+                Ok(input) => {
+                    if input.meta.scan_config.tracking == TrackingMode::GlobalMarker && input.meta.marker_map.is_none() {
+                        r.notes.push(format!("Pass {id} lost its stored marker map: it was tracked on the markers it saw itself"));
+                    }
+                    let progress = Arc::new(Progress::default());
+                    r.run = progress.clone();
+                    self.spawn_job(&format!("Recovering pass {id}"), move || JobResult::TrackedAgain(TrackAgainDone { pass: id, result: run_caught(input, &progress) }));
+                    return;
+                }
+            }
+        }
+    }
+
+    fn recovered_pass(&mut self, done: TrackAgainDone) {
+        let Some(r) = &mut self.recovering else { return };
+        if r.run.cancelled() {
+            self.end_recovery(true);
+            return;
+        }
+        let id = done.pass;
+        let result = match done.result {
+            Ok(result) if result.points.is_empty() => {
+                r.failed.push(format!("pass-{id}: no points came out of its recording"));
+                self.next_recovery();
+                return;
+            }
+            Ok(result) => *result,
+            Err(e) => {
+                r.failed.push(format!("pass-{id}: {e}"));
+                self.next_recovery();
+                return;
+            }
+        };
+        if result.keep_only.iter().any(|k| k.contains("session")) {
+            r.notes.push(format!("Pass {id}: the end of its recording may be missing"));
+        }
+        let root = r.from.root().to_path_buf();
+        let Ok(input) = left_pass(&root, id) else {
+            r.failed.push(format!("pass-{id}: its record is gone"));
+            self.next_recovery();
+            return;
+        };
+        r.recovered.push(id);
+        let g = self.generation();
+        let mut meta = result.meta(&input.meta);
+        meta.tracked_again = Some(note(&result, false));
+        if !self.passes.iter().any(|p| p.meta.alignment.is_placed()) {
+            meta.alignment = AlignState::Reference;
+        }
+        let name = crate::imports::unique_name(&format!("Pass {id}"), &self.passes.iter().map(|p| p.name.clone()).collect::<Vec<_>>());
+        let mask = fresh_mask(&result.tracker, &meta);
+        self.passes.push(ScanPass {
+            id,
+            name,
+            layer: CloudLayer::from_capture(result.points, &result.pictures, meta.transform, g),
+            frames: result.processed as u64,
+            keyframes: KeyframeInfo::list(&result.tracker),
+            tracker: Arc::new(Mutex::new(result.tracker)),
+            meta,
+            tinted: None,
+            mask,
+            surface: None,
+            edit: None,
+            rgb_keyframes: result.pictures,
+            markers: result.markers,
+        });
+        self.next_pass_id = self.next_pass_id.max(id + 1);
+        self.selection = Some(Node::Pass(id));
+        self.fit_view();
+        self.next_recovery();
+    }
+
+    /// The folder is done (or the user cancelled): what became a pass belongs to the tab, everything
+    /// else goes back where it was. No recording is deleted here.
+    fn end_recovery(&mut self, cancelled: bool) {
+        let Some(mut r) = self.recovering.take() else { return };
+        if let Source::Left { old, now } = &r.from {
+            if !r.recovered.is_empty() {
+                let own = own_folder(now.parent().unwrap_or(now));
+                let _ = std::fs::create_dir_all(&own);
+                for id in &r.recovered {
+                    let name = scancraft_io::project::pass_dir(*id);
+                    if let Err(e) = std::fs::rename(now.join(&name), own.join(&name)) {
+                        r.failed.push(format!("the recording of pass {id} could not be moved to the new project ({e})"));
+                    }
+                }
+                self.project.staging = Some(own);
+            }
+            // Empty now, or it holds what was not recovered: offered again at the next start.
+            if std::fs::remove_dir(now).is_err() {
+                if let Err(e) = std::fs::rename(now, old) {
+                    log::warn!("{} could not be renamed back to {}: {e}", now.display(), old.display());
+                }
+            }
+            if r.recovered.is_empty() {
+                self.close_active_tab();
+            }
+        }
+        if self.stage == Stage::Connect && !r.recovered.is_empty() {
+            self.stage = Stage::Align;
+        }
+        if !cancelled && !r.folders.is_empty() {
+            self.next_left_folder(r.folders, r.failed, r.notes);
+            return;
+        }
+        let n = r.recovered.len();
+        let mut message = match (n, cancelled) {
+            (0, true) => "Cancelled: the recordings stay where they are".to_string(),
+            (_, true) => format!("Cancelled: {n} recovered, the other recordings stay where they are"),
+            (0, _) => "No recording could be recovered; they stay where they are".to_string(),
+            _ => format!("Recovered {n} pass{} · not saved yet: Save keeps {}", if n == 1 { "" } else { "es" }, if n == 1 { "it" } else { "them" }),
+        };
+        let more = !r.failed.is_empty() || !r.notes.is_empty();
+        for line in r.notes.iter().chain(&r.failed) {
+            message.push_str(" · ");
+            message.push_str(line);
+        }
+        self.say(if n == 0 || more { Tone::Warning } else { Tone::Success }, message);
+    }
+}
+
+/// What a run on a pass folder without a pass starts from.
+fn left_pass(root: &Path, id: u32) -> Result<RunInput, String> {
+    let log = crate::capture::read(root, id).ok_or("it has no readable capture record (capture.json)")?;
+    let configs = again::session_configs(&log.record);
+    let first = configs.first().ok_or("its record names no scan settings")?.clone();
+    // The motion the capture ended with (Auto resolves while capturing).
+    let config = scancraft_driver::ScanConfig { turntable_mode: configs.last().map_or(first.turntable_mode, |c| c.turntable_mode), ..first.clone() };
+    let device = serde_json::from_value(log.record.device.clone()).ok();
+    let pass_dir = root.join(scancraft_io::project::pass_dir(id));
+    let mut meta = PassMeta::new(config, device, PassStart::Moved);
+    meta.marker_map = scancraft_markers::StoredMarkerMap::load(&root.join(project::marker_map_path(id))).ok().map(Arc::new);
+    meta.raw_recording = log.record.raw_main.as_ref().filter(|r| scancraft_io::fsutil::is_safe_relative(r)).map(|r| format!("{}/{r}", scancraft_io::project::pass_dir(id)));
+    meta.capture = Some(Arc::new(Mutex::new(log.clone())));
+    let options = Options::recorded(&first);
+    Ok(RunInput { id, log, pass_dir, meta, options, old: PassSource::Fixed(Arc::new(PointCloud::new())), unlinked: false })
 }

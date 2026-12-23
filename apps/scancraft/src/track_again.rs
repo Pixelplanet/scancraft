@@ -222,34 +222,36 @@ pub fn recorded_window(record: &CaptureRecord) -> (f32, f32) {
     (get("min_mm", 150.0), get("max_mm", 450.0))
 }
 
-/// The tracking modes the recording allows in all its sessions, the recorded one first, and why Color is
-/// missing when only that is. `colour`: every session has its colour recording.
-pub fn offered_tracking(configs: &[ScanConfig], colour: bool, colour_calibration: bool) -> (Vec<TrackingMode>, Option<&'static str>) {
-    let Some(first) = configs.first() else { return (Vec::new(), None) };
-    let recorded = first.tracking;
-    if configs.iter().any(|c| c.light != first.light || c.tracking != recorded) {
-        return (vec![recorded], None);
-    }
-    let mut out = vec![recorded];
-    let changeable = match (first.light, recorded) {
+/// The tracking modes one session's recording allows, the recorded one first.
+fn session_tracking(c: &ScanConfig, colour: bool) -> Vec<TrackingMode> {
+    let changeable = match (c.light, c.tracking) {
         (LightSource::FullFieldHd | LightSource::VcselRapid | LightSource::HybridHd, TrackingMode::Feature | TrackingMode::Color) => true,
         (LightSource::FullFieldHd, TrackingMode::Marker) => true,
         _ => false,
     };
-    if !changeable {
-        return (out, None);
+    let mut out = vec![c.tracking];
+    if changeable {
+        let also = [Some(TrackingMode::Feature), colour.then_some(TrackingMode::Color)];
+        out.extend(also.into_iter().flatten().filter(|t| *t != c.tracking));
     }
-    let mut add = |t| {
-        if !out.contains(&t) {
-            out.push(t);
-        }
+    out
+}
+
+/// The tracking modes the recording allows in all its sessions, the first session's first (when no
+/// mode suits all: only that, and [`run`] tracks each session as it was recorded), and why Color is
+/// missing when only that is. `colour`: every session has its colour recording.
+pub fn offered_tracking(configs: &[ScanConfig], colour: bool, colour_calibration: bool) -> (Vec<TrackingMode>, Option<&'static str>) {
+    let Some(first) = configs.first() else { return (Vec::new(), None) };
+    let shared = |colour: bool| -> Vec<TrackingMode> {
+        let mut modes = session_tracking(first, colour);
+        modes.retain(|t| configs.iter().all(|c| session_tracking(c, colour).contains(t)));
+        modes
     };
-    add(TrackingMode::Feature);
-    let mut no_colour = None;
-    if colour && colour_calibration {
-        add(TrackingMode::Color);
-    } else if recorded != TrackingMode::Color {
-        no_colour = Some(if colour { "Color tracking needs the scanner's colour calibration, which this recording does not have" } else { "Color tracking needs a colour recording, which this pass does not have" });
+    let mut out = shared(colour && colour_calibration);
+    let no_colour = (!out.contains(&TrackingMode::Color) && shared(true).contains(&TrackingMode::Color))
+        .then_some(if colour { "Color tracking needs the scanner's colour calibration, which this recording does not have" } else { "Color tracking needs a colour recording, which this pass does not have" });
+    if out.is_empty() {
+        out.push(first.tracking);
     }
     (out, no_colour)
 }
@@ -507,10 +509,12 @@ pub struct TrackResult {
     pub recordings: Recordings,
     /// Why the old pass cannot be replaced by this (empty: it can).
     pub keep_only: Vec<String>,
+    /// The new run's own log, in its own frame.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub rows: Vec<TrackRow>,
-    /// Seconds for the frames and for building the surface after them.
-    pub frames_s: f32,
-    pub build_s: f32,
+    /// The run's points before they were moved by the link.
+    #[cfg(test)]
+    pub own_points: Vec<scancraft_core::Point3D>,
 }
 
 impl TrackResult {
@@ -538,9 +542,14 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
     let record = &log.record;
     let recordings = check_recordings(record, &pass_dir);
     let gaps = LiveGaps::of(&log);
-    let recorded_tracking = session_configs(record).first().map_or(meta.scan_config.tracking, |c| c.tracking);
+    let configs = session_configs(record);
+    // Sessions captured in modes that no single one can stand in for keep their own.
+    let one_for_all = configs.iter().all(|c| session_tracking(c, true).contains(&options.tracking));
+    let as_recorded = !one_for_all || configs.iter().all(|c| c.tracking == options.tracking);
     let change = |c: &mut ScanConfig| {
-        c.tracking = options.tracking;
+        if one_for_all {
+            c.tracking = options.tracking;
+        }
         c.accuracy = options.accuracy;
     };
     // The rules a new pass would run with today, whatever the record names.
@@ -562,7 +571,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         config: Some(&change),
         window: options.window,
         own_seeds: true,
-        settled_motion: options.tracking != recorded_tracking,
+        settled_motion: !as_recorded,
         frame: Some(&frame),
         keep_pictures: true,
         keep_readable: true,
@@ -577,15 +586,23 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
     progress.building.store(true, Relaxed);
     let started = std::time::Instant::now();
     let old_points: Vec<Vec3> = old.pass_cloud()?.points.iter().map(|(p, _)| *p).collect();
-    let centre = old_points.iter().fold(glam::DVec3::ZERO, |a, p| a + p.as_dvec3()) / old_points.len().max(1) as f64;
+    let mut centre = (old_points.iter().fold(glam::DVec3::ZERO, |a, p| a + p.as_dvec3()) / old_points.len().max(1) as f64).as_vec3();
+    if old_points.is_empty() {
+        // Nothing to keep in place (a pass without points, a crash recording): 300 mm in front of
+        // the live scanner's middle frame stands in for the surface.
+        let posed: Vec<&TrackRow> = log.rows.iter().filter(|r| tracked(r) && !before_auto_switch(record, r)).collect();
+        centre = posed.get(posed.len() / 2).map_or(Vec3::ZERO, |r| pose_of(r).transform_point3(Vec3::Y * 300.0));
+    }
     let on_map = map.is_some() && options.tracking == TrackingMode::GlobalMarker;
     let link = if unlinked {
         Link::None { why: "this pass was itself made from its recording without a link to the live scan".into(), report: LinkReport::default() }
     } else {
-        frame_link(record, &log.rows, &r.rows, centre.as_vec3(), on_map)
+        frame_link(record, &log.rows, &r.rows, centre, on_map)
     };
     let (mut pictures, mut markers) = (r.pictures, r.markers);
     let mut tracker = r.tracker;
+    #[cfg(test)]
+    let own_points = tracker.fused_points();
     if let Some(t) = link.transform().filter(|t| *t != Transform::default()) {
         let keyframes = moved_keyframes(&tracker, &t);
         // The run's own model is not needed any more: not both at once in memory.
@@ -603,6 +620,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         return Err(crate::replay::CANCELLED.into());
     }
     let points = tracker.fused_points();
+    log::info!("Track Again, pass {id}: {} frames decoded in {frames_s:.1} s, surface built in {:.1} s", r.decoded, started.elapsed().as_secs_f32());
     let coverage = link.transform().filter(|_| !old_points.is_empty()).map(|_| {
         let new: Vec<Vec3> = points.iter().map(|p| Vec3::from(p.position)).collect();
         Coverage { old_points: old_points.len(), uncovered: without_neighbour(&old_points, &new, COVER_MM) }
@@ -629,7 +647,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
     Ok(TrackResult {
         options,
         old: Counts::of(record, &log.rows, old_points.len()),
-        new: Counts { points: points.len(), ..new_counts(record, &r.rows, options.tracking == recorded_tracking) },
+        new: Counts { points: points.len(), ..new_counts(record, &r.rows, as_recorded) },
         tracker,
         points,
         pictures,
@@ -642,8 +660,8 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         recordings,
         keep_only,
         rows: r.rows,
-        frames_s,
-        build_s: started.elapsed().as_secs_f32(),
+        #[cfg(test)]
+        own_points,
     })
 }
 

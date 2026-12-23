@@ -44,7 +44,7 @@ pub use orient_ops::{DatumKind, DatumPicking, OrientPreview, ScalePicking};
 pub use place_ops::{HandPlacing, HandResult, HandStart};
 pub use project_ops::MarkerUse;
 use track_again_ops::TRACK_AGAIN_FIRST;
-pub use track_again_ops::{TrackAgainCard, TrackAgainDone, TrackView};
+pub use track_again_ops::{DETAILS, TrackAgainCard, TrackAgainDone, TrackView};
 pub use tab_ops::{ClosePrompt, ProjectTab};
 
 /// Live capture state.
@@ -680,6 +680,8 @@ pub enum ToastAction {
     MetresToMm(u32),
     /// After Plane Cut: undo the isolation and open Isolate Object on the cut pass.
     ChooseObject(CleanTarget),
+    /// The opened project's folder holds recordings of passes it does not have.
+    RecoverPasses,
 }
 
 impl ToastAction {
@@ -687,6 +689,7 @@ impl ToastAction {
         match self {
             ToastAction::MetresToMm(_) => "Convert to mm",
             ToastAction::ChooseObject(_) => "Choose Object",
+            ToastAction::RecoverPasses => "Recover",
         }
     }
 }
@@ -909,6 +912,8 @@ pub struct ScanCraftApp {
     hand_token: u64,
     /// The open Track Again card, its job and its waiting result (`app_track_again.rs`).
     pub track_again: Option<TrackAgainCard>,
+    /// Recordings a crash left, being made into passes.
+    pub recovering: Option<track_again_ops::Recovery>,
     track_files: std::cell::RefCell<Option<track_again_ops::FilesSeen>>,
     /// Align All or Refine All waiting for Accept / Reject.
     pub poses_preview: Option<PosesPreview>,
@@ -1315,6 +1320,7 @@ impl ScanCraftApp {
             hand: None,
             hand_token: 0,
             track_again: None,
+            recovering: None,
             track_files: Default::default(),
             poses_preview: None,
             orient_preview: None,
@@ -1586,6 +1592,7 @@ impl ScanCraftApp {
         match action {
             ToastAction::MetresToMm(id) => self.scale_pass(id, 1000.0),
             ToastAction::ChooseObject(target) => self.choose_object_after_cut(target),
+            ToastAction::RecoverPasses => self.recover_unsaved_passes(),
         }
         if let Some(note) = note {
             self.say(Tone::Warning, format!("{} · {note}", self.status));
@@ -5935,7 +5942,7 @@ impl ScanCraftApp {
     /// for the window shown meanwhile. `None`: nothing to wait for.
     pub fn begin_shutdown(&mut self, step: Arc<std::sync::Mutex<&'static str>>) -> Option<tokio::task::JoinHandle<()>> {
         // A running Track Again reads the working folders that go now.
-        if let Some(run) = self.track_again.as_ref().and_then(|c| c.run.as_ref()) {
+        if let Some(run) = self.track_again_run() {
             run.cancel.store(true, Ordering::Relaxed);
         }
         let mut staging = Vec::new();
@@ -13570,7 +13577,7 @@ pub(crate) mod tests {
     }
 
     /// A scanner button report: `code`, pressed (`down`) or released, at scanner time `ms`.
-    fn button(code: u8, down: bool, ms: u32) -> scancraft_driver::ScannerKey {
+    pub(super) fn button(code: u8, down: bool, ms: u32) -> scancraft_driver::ScannerKey {
         let t = ms.to_le_bytes();
         scancraft_driver::ScannerKey { code, raw: [code, down as u8, 0, 0, t[0], t[1], t[2], t[3]], device_ms: ms as u64 }
     }

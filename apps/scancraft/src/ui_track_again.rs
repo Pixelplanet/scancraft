@@ -1,17 +1,14 @@
 //! The Track Again card: what to change, the progress, and the comparison with the decision.
 
 use eframe::egui::{self, Margin, Rect, pos2};
-use scancraft_driver::AccuracyPreset;
 use scancraft_ui::Tokens;
 use scancraft_ui::kit::{self, Button, Surface};
 use std::sync::atomic::Ordering::Relaxed;
 
-use crate::app::{ScanCraftApp, TrackView};
+use crate::app::{DETAILS, ScanCraftApp, TrackView};
 use crate::model::thousands;
 use crate::track_again::{Link, UNCOVERED_WARN};
 use crate::ui_panels::PROPERTIES_WIDTH;
-
-const DETAILS: [AccuracyPreset; 3] = [AccuracyPreset::HighDetail, AccuracyPreset::Standard, AccuracyPreset::FastPreview];
 
 /// What was pressed in the card.
 enum Press {
@@ -96,14 +93,46 @@ fn body(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> Option<Press> {
     }
     if app.track_again.as_ref().is_some_and(|c| c.run.is_some()) {
         progress(app, ui);
+        kit::note(ui, "The pass stays as it is until you decide.");
     } else {
         options(app, ui);
     }
     None
 }
 
+/// The card while recordings of a crash are made into passes.
+pub fn recovery_card(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> Rect {
+    let t = Tokens::get();
+    let mut cancel = false;
+    let resp = egui::Area::new(egui::Id::new("recovery_card")).fixed_pos(pos2(bounds.right() - PROPERTIES_WIDTH, bounds.top())).order(egui::Order::Middle).show(ctx, |ui| {
+        kit::frame(Surface::Feature).show(ui, |ui| {
+            ui.set_width(PROPERTIES_WIDTH - 2.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            kit::dialog_header(ui, "capture", "Recovering", false);
+            egui::Frame::NONE.inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 10 }).show(ui, |ui| {
+                kit::scope(ui, |ui| {
+                    if let Some(r) = &app.recovering {
+                        kit::row(ui, "Pass", |ui| kit::value_text(ui, &format!("{} · {} in this folder", r.current, r.total), false));
+                    }
+                    progress(app, ui);
+                    kit::note(ui, "A recording that gives no pass stays where it is.");
+                });
+            });
+            let cancelling = app.recovering.as_ref().is_some_and(|r| r.run.cancelled());
+            let actions = kit::Actions { cancel: Some("Cancel"), cancel_enabled: !cancelling, ..Default::default() };
+            t.secondary_hline(ui.painter(), ui.max_rect().x_range(), ui.cursor().top(), t.dialog_rule);
+            let r = egui::Frame::NONE.fill(t.dialog_footer).corner_radius(egui::CornerRadius { nw: 0, ne: 0, sw: t.radius_xl, se: t.radius_xl }).show(ui, |ui| kit::dialog_footer(ui, &actions)).inner;
+            cancel = r.choice == Some(kit::Choice::Cancel);
+        });
+    });
+    if cancel {
+        app.cancel_track_again();
+    }
+    resp.response.rect
+}
+
 fn progress(app: &ScanCraftApp, ui: &mut egui::Ui) {
-    let Some(run) = app.track_again.as_ref().and_then(|c| c.run.as_ref()) else { return };
+    let Some(run) = app.track_again_run() else { return };
     let t = Tokens::get();
     let line = if run.cancelled() {
         "Cancelling…".to_string()
@@ -115,7 +144,6 @@ fn progress(app: &ScanCraftApp, ui: &mut egui::Ui) {
     kit::status_line(ui, &line, t.text);
     let bar = egui::ProgressBar::new(if run.building.load(Relaxed) { 1.0 } else { run.share() }).desired_height(6.0).fill(t.form_primary);
     ui.add(bar);
-    kit::note(ui, "The pass stays as it is until you decide.");
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
 }
 

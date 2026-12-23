@@ -702,6 +702,9 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
     }
     // Track Again's card stands in for the others until it is decided (also on another stage).
     app.sync_track_again();
+    if app.recovering.is_some() {
+        return crate::ui_track_again::recovery_card(app, ctx, bounds);
+    }
     if app.track_again.is_some() && !app.tool.is_some_and(Tool::is_file) {
         return crate::ui_track_again::card(app, ctx, bounds);
     }

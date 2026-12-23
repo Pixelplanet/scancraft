@@ -66,6 +66,14 @@
 //!   Capture), `space` (the Space key: the first capture opens the setup), `strip:<continue|same|other>`
 //!   (the Scan card's pass strip buttons). `mode:<light>,<tracking>,<object>` still sets the three
 //!   choices as they are.
+//!   Track Again (`app_track_again.rs`): `recordsim[:off]` (the simulator records its raw streams like
+//!   a real scanner; before `start`), `trackagain[:<pass id>]` (opens the card; without an id on the
+//!   last pass), `trackset:<tracking|detail>:<name>` / `trackset:<near|far>:<mm>` (one option of the
+//!   card; a tracking mode the recording does not allow is refused), `trackrun` (its Track Again
+//!   button; `trackcancel`, `wait` and `shot` run meanwhile, other steps wait for the result),
+//!   `trackcancel`, `trackview:<new|old|both>`, `trackreplace`, `trackkeep` (Keep Both),
+//!   `trackreject`, `recover` (the Recover of the question at start about recordings a crash left, or
+//!   of the message about an opened project's unsaved passes; `trackcancel` ends it).
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -78,7 +86,7 @@ use scancraft_core::{ColorCamera, ColorFrame, PinholeIntrinsics, RgbImage, Trans
 use scancraft_driver::ScanConfig;
 use scancraft_slam::{KeyframeData, VoxelMap};
 
-use crate::app::{Capture, ClosePrompt, ScanCraftApp};
+use crate::app::{Capture, ClosePrompt, ScanCraftApp, TrackView};
 use crate::model::{Node, Stage, Tool};
 use crate::scan_modes::Choice;
 use crate::project::{self, AlignState, PassMeta, PassStart, StoredPass, StoredProject};
@@ -810,6 +818,35 @@ impl Script {
             "aimask" => app.ai_mask_open = arg != "off",
             "scannerdetails" => app.scanner_card_open = arg != "off",
             "undo" => app.undo(),
+            "recordsim" => app.record_simulator = arg != "off",
+            "trackagain" => {
+                if let Some(id) = arg.parse().ok().or_else(|| app.passes.last().map(|p| p.id)) {
+                    app.open_track_again(id);
+                }
+            }
+            "trackset" => {
+                let (what, value) = arg.split_once(':').unwrap_or((arg, ""));
+                if !app.track_again.as_mut().is_some_and(|c| c.set_option(what, value)) {
+                    eprintln!("auto: Track Again does not take {arg} here");
+                }
+            }
+            "trackrun" => app.run_track_again(),
+            "trackcancel" => app.cancel_track_again(),
+            "trackview" => app.set_track_view(match arg {
+                "old" => TrackView::Old,
+                "both" => TrackView::Both,
+                _ => TrackView::New,
+            }),
+            "trackreplace" => app.replace_with_tracked(),
+            "trackkeep" => app.keep_both_tracked(),
+            "trackreject" => app.reject_tracked(),
+            "recover" => {
+                if app.orphan_captures.is_empty() {
+                    app.recover_unsaved_passes();
+                } else {
+                    app.recover_orphan_captures();
+                }
+            }
             "removeplane" => {
                 app.stage = Stage::Clean;
                 app.run_tool(Tool::PlaneCut);
@@ -956,10 +993,10 @@ fn setup_tile(app: &mut ScanCraftApp, fix: bool, field: &str, name: &str) -> Res
 
 /// Whether the next script step must wait: input pending, a job, a proposal, a capture (only
 /// `wait` / `shot` / `stop` / `drag` / live mask actions and opening / closing the Scan Setup run then), or discovery / connect /
-/// preview start.
+/// preview start. While Track Again or a recovery runs, `trackcancel`, `wait` and `shot` go on.
 fn step_gate_holds(app: &mut ScanCraftApp, input_pending: bool, capturing: bool, next: &str) -> bool {
     input_pending
-        || app.busy.is_some()
+        || (app.busy.is_some() && !(app.track_again_run().is_some() && matches!(next, "trackcancel" | "wait" | "shot")))
         || app.proposal_pending()
         || app.device_op_pending()
         || (next == "shotdistance" && (!(app.previewing || capturing) || !app.distance_histogram.as_ref().is_some_and(|h| h.has_samples())))
@@ -989,6 +1026,20 @@ mod tests {
         }
         app.preview_starting = false;
         assert!(!super::step_gate_holds(&mut app, false, false, "connect"));
+    }
+
+    #[test]
+    fn track_again_steps_wait_for_the_run_but_cancel_and_screenshots_do_not() {
+        let mut app = crate::app::ScanCraftApp::new(std::sync::Arc::new(tokio::runtime::Runtime::new().unwrap()), crate::app::StartConnection::None, None);
+        app.busy = Some("Tracking Pass 1 again".into());
+        assert!(super::step_gate_holds(&mut app, false, false, "shot"), "another job holds every step");
+        app.fake_track_again_run();
+        for step in ["trackcancel", "wait", "shot"] {
+            assert!(!super::step_gate_holds(&mut app, false, false, step), "{step} runs meanwhile");
+        }
+        for step in ["trackreplace", "trackkeep", "trackreject", "trackview", "start", "undo"] {
+            assert!(super::step_gate_holds(&mut app, false, false, step), "{step} waits for the result");
+        }
     }
 
     #[test]
