@@ -57,12 +57,15 @@ const LOWER_TO_MM: f32 = 150.0;
 const LOWER_POINTS: usize = 150;
 /// Give-back: points of the part's lowest rows lie this near to a kept point...
 const NEAR_MM: f32 = 1.6;
-/// ...and face less up than this, or stand this many times the table's noise above it.
+/// ...and face less up than this and stand clear of the middle of the table's noise (the normals of
+/// the table itself lean over at the foot of a wall), or stand well above the noise.
 const ROW_MAX_UP: f32 = 0.8;
+const ROW_LEANING_NOISE: f32 = 1.5;
+/// At table height only a point facing sideways that lies on the wall above it comes back.
+const WALL_MAX_UP: f32 = 0.2;
+const WALL_NOISE: f32 = 3.0;
 const ROW_NOISE: f32 = 4.0;
 const ROW_MIN_MM: f32 = 0.15;
-/// ...and, at table height, lie on the wall's surface within this many times the noise.
-const ROW_IN_LINE: f32 = 3.0;
 /// How far below the table's plane the part's rows and underside may lie.
 const ROW_BELOW_MM: f32 = 1.5;
 /// A raised plate: a flat face at least this high above the table, this large...
@@ -530,8 +533,7 @@ pub(super) fn isolate(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentCo
 /// The part's lowest rows, which the cut took with the table: points right beside a kept one
 /// that do not face up like the table, or stand clear of its noise; and an underside (facing
 /// down, under the object). Table beside the part or in its holes faces up at table height: it
-/// stays out. Right at the foot of a wall its normals lean over, so a point at table height must
-/// also lie on the wall's own surface.
+/// stays out, and so does the table right at the foot of a wall, where its normals lean over.
 fn give_back(points: &[Vec3], normals: Option<&[Vec3]>, labels: &mut [SegmentLabel], object: &[usize], table: &KnownTable, noise: f32, sign: f32) {
     let plane = &table.plane;
     let flat = OnPlane::new(*plane);
@@ -539,9 +541,9 @@ fn give_back(points: &[Vec3], normals: Option<&[Vec3]>, labels: &mut [SegmentLab
     let upness = |i: usize| normals.map(|n| n[i]).filter(|n| n.length_squared() > 0.25).map(|n| sign * n.dot(plane.normal));
     let sides = ProximityGrid::new(points, low.iter().copied().filter(|&i| upness(i).is_some_and(|u| u.abs() < ROW_MAX_UP)), NEAR_MM);
     let near = ProximityGrid::new(points, low.into_iter(), NEAR_MM);
-    let on_side = |i: usize| match (normals, sides.nearest_within(points, points[i], NEAR_MM)) {
-        (Some(n), Some((_, q))) => (points[i] - points[q]).dot(n[q].normalize_or_zero()).abs() <= ROW_IN_LINE * noise,
-        _ => true,
+    let on_wall = |i: usize| match (normals, sides.nearest_within(points, points[i], NEAR_MM)) {
+        (Some(n), Some((_, q))) => (points[i] - points[q]).dot(n[q].normalize_or_zero()).abs() <= WALL_NOISE * noise,
+        _ => false,
     };
     let footprint: HashSet<[i32; 2]> = object.iter().map(|&i| flat.cell(points[i], 1.5)).collect();
     let clear_of_noise = (ROW_NOISE * noise).max(ROW_MIN_MM);
@@ -556,7 +558,7 @@ fn give_back(points: &[Vec3], normals: Option<&[Vec3]>, labels: &mut [SegmentLab
             if up.is_some_and(|u| u <= -0.5) && footprint.contains(&flat.cell(points[i], 1.5)) {
                 return true;
             }
-            (h > clear_of_noise || up.is_some_and(|u| u < ROW_MAX_UP) && on_side(i)) && near.has_within(points, points[i], NEAR_MM)
+            (h > clear_of_noise || up.is_some_and(|u| u < ROW_MAX_UP && (h > ROW_LEANING_NOISE * noise || u < WALL_MAX_UP && on_wall(i)))) && near.has_within(points, points[i], NEAR_MM)
         })
         .collect();
     for i in back {
