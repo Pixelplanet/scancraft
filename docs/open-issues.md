@@ -877,7 +877,7 @@ point; later merges raised it, see the latest report's test counts).
 
 ### 2.10 Align flips one of the scraper scans by 180° (user, 2026-12-08) — measured 2026-12-22, Align itself open
 
-**Measured** ([report](reports/2026-12-22-manual-align-tools.md) §11,
+**Measured** ([report](reports/2026-12-22-manual-align-tools.md) §11 and §12,
 `crates/scancraft-align/tests/real_data_flip.rs`). With the part cut out cleanly, Align Pass places R1
 and R2 on R3 (and R3 on either) within 0.03° / 0.03 mm. R1 against R2 comes out 179° wrong about the
 long axis, both ways, and **reads Good**: the front of the scraper lies on its back. The right
@@ -889,9 +889,10 @@ tool puts it right to about 1° / 1 mm (Uncertain, as it should be). Two more th
 - **Find Table does not find R1's turntable** once the table is cut away; Pick Surface does.
 
 **Open:** Align's own Good for the fold. The rule that now holds Flip back
-(`FineMatch::same_surface`, scatter over 0.3 mm) does not catch it there: on Align's
+(`Quality::faces`, scatter over 0.3 mm, more for noisy scans) does not catch it there: on Align's
 finer grid the wrong placement scatters by 0.29 to 0.30 mm, right at the limit. The markers cannot serve
-as the reference for this set (`testdata/README.md`).
+as the reference for this set (`testdata/README.md`). Smaller points of the hand tools (a drifted Move / Turn
+fit on a bare perforated plate, folds hidden in noise, slow flips of large passes): report §12, Open.
 
 The original note:
 
