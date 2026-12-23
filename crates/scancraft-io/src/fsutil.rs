@@ -47,6 +47,19 @@ pub fn atomic_write_with(path: &Path, write: impl FnOnce(&mut BufWriter<OutFile>
     result
 }
 
+/// [`atomic_write`] of a file the save can do without: within [`all_or_nothing`] a failure to put it
+/// in place is logged and does not fail the set.
+pub fn atomic_write_optional(path: &Path, bytes: &[u8]) -> Result<(), IoError> {
+    atomic_write(path, bytes)?;
+    STAGED.with(|s| s.borrow_mut().as_mut().map(|set| set.optional.push(path.to_path_buf())));
+    Ok(())
+}
+
+/// Whether the running [`all_or_nothing`] has written `path` (it is not in its place yet).
+pub fn is_written(path: &Path) -> bool {
+    STAGED.with(|s| s.borrow().as_ref().is_some_and(|set| set.written.iter().any(|(_, to)| to == path)))
+}
+
 /// Deletes a file or folder that a save no longer needs; within [`all_or_nothing`] only once
 /// every new file is in place. One that is not there, or cannot be deleted, is no error.
 pub fn remove_after(path: &Path) {
@@ -65,6 +78,8 @@ struct StagedSet {
     /// (temporary file, its place), in the order written.
     written: Vec<(PathBuf, PathBuf)>,
     unused: Vec<PathBuf>,
+    /// Of `written`: those whose failure does not fail the save.
+    optional: Vec<PathBuf>,
 }
 
 thread_local! {
@@ -101,6 +116,11 @@ pub fn all_or_nothing<T>(save: impl FnOnce() -> Result<T, String>) -> Result<T, 
     for i in 0..set.written.len() {
         let (tmp, to) = &set.written[i];
         if let Err(e) = rename_replace(tmp, to) {
+            if set.optional.contains(to) {
+                log::warn!("{} not written: {e}", to.display());
+                let _ = fs::remove_file(tmp);
+                continue;
+            }
             let at = to.display().to_string();
             for (tmp, _) in set.written.drain(i..) {
                 let _ = fs::remove_file(tmp);
@@ -397,5 +417,34 @@ mod tests {
         }
         assert_eq!(format_bytes(1_400_000_000), "1.4 GB");
         assert!(free_space(&std::env::temp_dir().join("does/not/exist")).unwrap() > 0);
+    }
+
+    /// The pointer left in an old `project.json` is optional: when it cannot be put in place the
+    /// save has still worked, and everything else is there.
+    #[test]
+    fn a_file_the_save_can_do_without_does_not_fail_it() {
+        let dir = std::env::temp_dir().join(format!("scancraft-fsutil-optional-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (needed, optional, last) = (dir.join("needed"), dir.join("optional"), dir.join("last"));
+        for p in [&needed, &optional] {
+            fs::write(p, b"old").unwrap();
+        }
+        let save = |optional_write: fn(&Path, &[u8]) -> Result<(), IoError>| {
+            all_or_nothing(|| {
+                atomic_write(&needed, b"new").map_err(|e| e.to_string())?;
+                optional_write(&optional, b"new").map_err(|e| e.to_string())?;
+                atomic_write(&last, b"new").map_err(|e| e.to_string())?;
+                assert!(is_written(&needed) && !is_written(&dir));
+                // Something in the way that a rename cannot replace.
+                let _ = fs::remove_file(&optional);
+                fs::create_dir_all(optional.join("in the way")).unwrap();
+                Ok(())
+            })
+        };
+        assert!(save(atomic_write).is_err());
+        save(atomic_write_optional).expect("the project is saved");
+        assert_eq!((fs::read(&needed).unwrap(), fs::read(&last).unwrap()), (b"new".to_vec(), b"new".to_vec()));
+        assert!(!is_written(&needed) && !tmp_path(&optional).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

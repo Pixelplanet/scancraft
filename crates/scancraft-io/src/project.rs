@@ -823,7 +823,7 @@ fn retire_legacy_file(dir: &Path, target: &Path, project: &ProjectFile) {
         "note": "This project is now saved in the .scancraft file named in moved_to. Open that file with ScanCraft 0.2 or newer.",
     });
     let text = serde_json::to_string_pretty(&stub).unwrap_or_default();
-    if let Err(e) = fsutil::atomic_write(&legacy, text.as_bytes()) {
+    if let Err(e) = fsutil::atomic_write_optional(&legacy, text.as_bytes()) {
         log::warn!("could not replace {} by a pointer to {name}: {e}", legacy.display());
     }
 }
