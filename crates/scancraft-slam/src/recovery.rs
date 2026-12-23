@@ -95,6 +95,35 @@ fn evidence(r: &AlignResult, conflict: f32, noise: f32) -> f32 {
     r.inlier_ratio / (1. + (r.rmse_mm / noise).powi(2)) - conflict
 }
 
+pub(super) struct Refusal {
+    pub reason: &'static str,
+    pub inliers: usize,
+    pub rmse: f32,
+    pub conflict: f32,
+}
+
+impl Default for Refusal {
+    fn default() -> Self {
+        Self {
+            reason: "no_fit",
+            inliers: 0,
+            rmse: f32::INFINITY,
+            conflict: 0.,
+        }
+    }
+}
+
+impl Refusal {
+    fn set(&mut self, fit: &AlignResult, conflict: f32, reason: &'static str) {
+        *self = Self {
+            reason,
+            inliers: fit.inliers,
+            rmse: fit.rmse_mm,
+            conflict,
+        };
+    }
+}
+
 impl Tracker {
     pub(super) fn ambiguous_return(
         &self,
@@ -153,6 +182,7 @@ impl Tracker {
         source: &[(Vec3, Vec3)],
         target: &PlaneTarget,
         depth: (&DepthMap, PinholeIntrinsics),
+        refusal: &mut Refusal,
     ) -> Option<(AlignResult, f32)> {
         let _span = scancraft_core::prof::span("slam.gap");
         let (ms, last) = self.last_accepted?;
@@ -194,6 +224,13 @@ impl Tracker {
         };
         for start in starts {
             let fit = align(&sample, target, start, &[4. * gate, 2. * gate, gate], 3);
+            if fit.inliers > refusal.inliers {
+                refusal.set(
+                    &fit,
+                    self.visibility_conflict(&fit.pose, depth.0, depth.1),
+                    "no_fit",
+                );
+            }
             if fit.inlier_ratio < self.config.min_inlier_ratio
                 || fit.rmse_mm > noise
                 || self.quick_jump(&fit.pose)
@@ -221,6 +258,11 @@ impl Tracker {
         }
         fits.sort_by(|a, b| b.0.total_cmp(&a.0));
         let &(score, best, reverse) = fits.first()?;
+        refusal.set(
+            &best,
+            self.visibility_conflict(&best.pose, depth.0, depth.1),
+            "ambiguous",
+        );
         // Never allow multiple starts converging to the same basin to
         // outvote a distinct explanation. Two standard errors at p=0.5.
         let uncertainty = 1. / (sample.len() as f32).sqrt();
@@ -243,6 +285,7 @@ impl Tracker {
             self.config.iterations_per_gate,
         );
         let c = self.visibility_conflict(&fit.pose, depth.0, depth.1);
+        refusal.set(&fit, c.max(reverse), "conflict");
         // Visibility already excludes depth edges and requires an 8 mm
         // discrepancy. For a stale view require contradictions below the
         // sampling uncertainty of the support fraction.
@@ -259,6 +302,14 @@ impl Tracker {
         } else {
             self.registration_limit
         };
+        refusal.reason =
+            if fit.inliers < floor || fit.inlier_ratio < self.config.relocalize_min_inlier_ratio {
+                "support"
+            } else if c > self.config.relocalize_max_visibility_conflict {
+                "conflict"
+            } else {
+                "inconsistent"
+            };
         if fit.inliers < floor
             || fit.inlier_ratio
                 < self

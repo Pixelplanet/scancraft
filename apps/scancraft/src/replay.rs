@@ -805,6 +805,7 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
                 imu: frame.imu.map(|i| i.orientation.to_array()),
                 color_estimate_ms: pipeline.color_estimate_ms,
                 range_stereo_ms: None,
+                loss_reason: tracker.last_fit().loss_reason.filter(|_| !too_near && status.as_ref().is_some_and(|s| s.state == scancraft_slam::TrackingState::Lost)).unwrap_or_default().into(),
                 proc_ms: started.elapsed().as_secs_f32() * 1000.0,
                 color: ColorPairing::of(frame.color.as_ref().map(|c| c.timestamp_ms)),
             });
@@ -1748,6 +1749,7 @@ mod expectation_tests {
 
     fn row(frame: u64, device_ms: u64, state: &str, relocalized: bool, keyframe: Option<u64>) -> TrackRow {
         TrackRow {
+            loss_reason: String::new(),
             segment: 0, frame, device_ms, host_ms: 0, state: state.into(), relocalized, inliers: 0, rmse_mm: 0.0, conflict: 0.0, keyframe,
             new_points: 0, total_points: 0, rotation: [0.0, 0.0, 0.0, 1.0], translation: [0.0; 3], imu: None, proc_ms: 0.0, color_estimate_ms: None, range_stereo_ms: None, color: ColorPairing::default(),
         }

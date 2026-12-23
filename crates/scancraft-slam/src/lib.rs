@@ -123,6 +123,7 @@ pub struct FitScore {
 /// plan, `docs/reports/2026-12-21-colour-geometry-s1.md`); it changes no decision.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct FitDiag {
+    pub loss_reason: Option<&'static str>,
     /// Label of the start the accepted fit came from: "fixed", "hint", "imu", "velocity",
     /// "current", "colour", "keyframe", "keyframe+imu", "fixed_pose" ([`Tracker::apply_fixed_pose`]
     /// path) or "start_world".
@@ -1558,6 +1559,9 @@ impl Tracker {
     }
 
     fn reject_registration(&mut self, inliers: usize, rmse: f32, conflict: f32) -> TrackingStatus {
+        self.last_fit.loss_reason.get_or_insert(if inliers == 0 { "no_fit" }
+            else if conflict > self.config.max_visibility_conflict { "conflict" }
+            else if inliers < self.registration_limit { "support" } else { "rejected" });
         if let Some((pose, imu)) = self.unconfirmed.take() {
             self.current_pose = pose;
             self.imu_at_pose = imu;
@@ -1757,8 +1761,10 @@ impl Tracker {
         let gap_depth = depth.filter(|_| self.missed_input());
         let gap = gap_depth.is_some();
         if let Some(view) = gap_depth {
-            let Some((r, c)) = self.recover_gap(&source, &target, view) else {
-                return self.reject_registration(0, f32::INFINITY, 0.);
+            let mut refusal = recovery::Refusal::default();
+            let Some((r, c)) = self.recover_gap(&source, &target, view, &mut refusal) else {
+                self.last_fit.loss_reason = Some(refusal.reason);
+                return self.reject_registration(refusal.inliers, refusal.rmse, refusal.conflict);
             };
             // Turntable recovery-only frames already withhold fusion. A
             // unique, non-stale fit can guide the next frame's crop.
@@ -2058,6 +2064,7 @@ impl Tracker {
             self.recovery_log = Some(line);
         }
         if relocalized {
+            self.last_fit.loss_reason = Some("confirming");
             // Take the pose, but fuse nothing until the next frame confirms it.
             self.unconfirmed = Some((self.current_pose, self.imu_at_pose));
             self.tentative_ms = self.frame_time_ms;

@@ -1244,6 +1244,7 @@ pub fn run_pass<'a>(
     let n = scene.frames.len();
     let mut outcomes = vec![Outcome::Dropped; n];
     let mut times_ms = Vec::with_capacity(n);
+    let mut diagnostics = vec![String::new(); n];
     let mut fusion_wait_ms = 0.0;
     let mut wait_for_fusion = |tracker: &Tracker| {
         let start = Instant::now();
@@ -1263,6 +1264,10 @@ pub fn run_pass<'a>(
         let start = Instant::now();
         let status = pipeline.process(&frame, &mut tracker);
         times_ms.push((k, start.elapsed().as_secs_f64() * 1000.0));
+        if let Some(s) = &status {
+            diagnostics[k] = format!("{},{:.4},{:.4},{}", s.inliers, s.rmse_mm, s.visibility_conflict,
+                tracker.last_fit().loss_reason.unwrap_or_default());
+        }
         outcomes[k] = match status {
             _ if motion.covered.contains(&k) => Outcome::Blanked,
             None => Outcome::Skipped,
@@ -1319,6 +1324,7 @@ pub fn run_pass<'a>(
         shape: motion.shape(),
         cells,
         times_ms,
+        diagnostics,
         fusion_wait_ms,
     })
 }

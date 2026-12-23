@@ -165,6 +165,8 @@ pub struct PassRun<'a> {
     pub shape: Shape,
     /// See [`coverage_cells`].
     pub cells: &'a [DVec3],
+    /// CSV fields for the fit and loss reason at each input.
+    pub diagnostics: Vec<String>,
     /// Time around each `process` call with the place of its frame, ms.
     pub times_ms: Vec<(usize, f64)>,
     pub fusion_wait_ms: f64,
@@ -620,7 +622,7 @@ pub fn trace(run: &PassRun) -> String {
     };
     let stored: HashMap<usize, usize> = run.stored.iter().map(|s| (s.frame, s.points)).collect();
     let times: HashMap<usize, f64> = run.times_ms.iter().copied().collect();
-    let mut out = String::from("frame,turn_deg,state,rot_deg,trans_mm,stored_points,ms\n");
+    let mut out = String::from("frame,turn_deg,state,rot_deg,trans_mm,stored_points,ms,inliers,rmse_mm,conflict,loss_reason\n");
     for (k, o) in run.outcomes.iter().enumerate() {
         let (state, error) = match o {
             Outcome::Tracked(p) => ("tracked", Some(pose_error(&a.then(p), &run.truth[k]))),
@@ -636,10 +638,11 @@ pub fn trace(run: &PassRun) -> String {
         let points = stored.get(&k).map_or(String::new(), |n| n.to_string());
         let _ = writeln!(
             out,
-            "{},{:.2},{state},{error},{points},{}",
+            "{},{:.2},{state},{error},{points},{},{}",
             k + 1,
             turns[k],
-            times.get(&k).map_or(String::new(), |t| format!("{t:.1}"))
+            times.get(&k).map_or(String::new(), |t| format!("{t:.1}")),
+            run.diagnostics.get(k).filter(|s| !s.is_empty()).map_or(",,,", String::as_str)
         );
     }
     out
