@@ -323,8 +323,9 @@ Findings for the tracker, nothing fixed here:
 4. The search for a lost pose on the turntable takes seconds per frame.
 5. Global Marker with a map in other coordinates (probably also an imported Revo map) loses most of the object and
    fuses table and wall instead (96 % of the points).
-6. The turntable filter can take the still table 8 mm below the disc for the turntable (one noise seed of five). **Fixed**
-   the same day: `2026-12-22-turntable-plane.md`.
+6. The turntable filter can take the still table 8 mm below the disc for the turntable (one noise seed of five). **Fixed
+   for Marker and Global Marker** (`2026-12-22-turntable-plane.md`). Feature and Color still take it in about two of
+   three simulated starts: with the right plane they place more frames wrongly.
 
 For the benchmark:
 

@@ -41,7 +41,8 @@ fails leaves nothing to compare.
   decides whether the pass gets far enough round for the error at 270° and the drift (`COMES_AND_GOES`).
   There the change is listed under "Came or went" and does not decide; look at the tracked share.
 - **Four seeds do not cover everything.** A fifth one crossed 43 to 53 limits against them, half of them because the
-  turntable filter took the wrong plane, which was a real fault (fixed, `docs/reports/2026-12-22-turntable-plane.md`). So a crossed limit on one seed is a reason to look at
+  turntable filter took the wrong plane, which was a real fault (fixed for the marker modes only,
+  `docs/reports/2026-12-22-turntable-plane.md`). So a crossed limit on one seed is a reason to look at
   that case, not a proof that your change is worse.
 - **Judge a change to Feature or Color on seeds 1, 2 and 3**, not on one. Most of those passes jump between
   "fine" and "lost" depending on where frames are missing. On a single seed a crossed limit there can be
