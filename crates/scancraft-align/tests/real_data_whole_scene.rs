@@ -32,7 +32,7 @@ fn whole_scene(list: &Path, key: &str) -> PassCloud {
 }
 
 #[test]
-#[ignore = "needs the Revo scans (SCANCRAFT_ALIGN_DATA), a minute or two"]
+#[ignore = "needs the Revo scans (SCANCRAFT_ALIGN_DATA), several minutes"]
 fn the_two_faces_of_the_shell_are_placed_with_their_tables_left_in() {
     let Some(list) = std::env::var_os("SCANCRAFT_ALIGN_DATA") else {
         eprintln!("SCANCRAFT_ALIGN_DATA is not set: skipped");
