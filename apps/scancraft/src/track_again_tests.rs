@@ -209,6 +209,19 @@ fn link_measured(name: &str, i: RunInput) -> (again::TrackResult, f32, f32) {
     (r, gone, floor)
 }
 
+/// [`input`] of a pass whose live scan (log and surface) lay elsewhere, moved by `s`.
+fn elsewhere(app: &ScanCraftApp, id: u32, options: Options, s: &Transform) -> RunInput {
+    let mut i = input(app, id, options);
+    for r in &mut i.log.rows {
+        let pose = compose(s, &Transform::from_rotation_translation(glam::Quat::from_array(r.rotation), Vec3::from(r.translation)));
+        (r.rotation, r.translation) = (pose.rotation.to_array(), pose.translation.to_array());
+    }
+    let p = app.passes.iter().find(|p| p.id == id).unwrap();
+    let moved = scancraft_slam::Tracker::from_keyframes(project::tracker_config(&p.meta.scan_config, p.meta.device.as_ref(), p.meta.dense_marker_fusion), again::moved_keyframes(&p.tracker.lock().unwrap(), s));
+    i.old = project::PassSource::Tracked(Arc::new(Mutex::new(moved)));
+    i
+}
+
 fn plain(tracking: TrackingMode, turntable_mode: TurntableMode) -> ScanConfig {
     ScanConfig { tracking, turntable_mode, color_texture: false, ..ScanConfig::default() }
 }
@@ -236,15 +249,8 @@ fn track_again_link_case_handheld_feature_first_frames_skipped_and_seeded() {
 
     // Seeded: the pass was started in the project's frame (records from before 2026-12-12).
     let s = motion(35.0, [80.0, -20.0, 40.0]);
-    let mut i = input(&app, id, options);
+    let mut i = elsewhere(&app, id, options, &s);
     i.log.record.captures[0].seeded = true;
-    for r in &mut i.log.rows {
-        let pose = compose(&s, &Transform::from_rotation_translation(glam::Quat::from_array(r.rotation), Vec3::from(r.translation)));
-        (r.rotation, r.translation) = (pose.rotation.to_array(), pose.translation.to_array());
-    }
-    let p = app.passes.iter().find(|p| p.id == id).unwrap();
-    let moved = scancraft_slam::Tracker::from_keyframes(project::tracker_config(&p.meta.scan_config, p.meta.device.as_ref(), p.meta.dense_marker_fusion), again::moved_keyframes(&p.tracker.lock().unwrap(), &s));
-    i.old = project::PassSource::Tracked(Arc::new(Mutex::new(moved)));
     // The logged floor starts at the origin like the run: `seeded` only says where the live one was.
     let seeded = link_case("seeded", i);
     let want = compose(&s, &r.link.transform().unwrap());
@@ -378,7 +384,11 @@ fn track_again_uses_the_frames_the_live_scan_skipped_and_is_as_accurate() {
     let live = capture_of(&app, id).lock().unwrap().rows.clone();
     // The live scan went wrong over the gaps (its poses are millimetres off, below), and so is part of
     // its surface: how much of that the new one does not repeat is printed, not judged.
-    let (r, ..) = link_measured("live scan skipped frames", input(&app, id, as_recorded(&app, id)));
+    let mut i = elsewhere(&app, id, as_recorded(&app, id), &motion_far());
+    // The live pairs name another frame's picture, as they do for a frame beside a skipped one.
+    let colours: Vec<_> = i.log.rows.iter().map(|r| r.color).collect();
+    i.log.rows.iter_mut().skip(1).zip(colours).for_each(|(r, c)| r.color = c);
+    let (r, ..) = link_measured("live scan skipped frames", i);
     assert!(r.new.used >= r.old.used + 30, "{} frames instead of {}", r.new.used, r.old.used);
     let posed = |rows: &[TrackRow]| rows.iter().filter(|r| r.state == "tracking" || r.state == "slow").map(|r| r.frame).collect::<std::collections::HashSet<u64>>();
     let both: std::collections::HashSet<u64> = posed(&live).intersection(&posed(&r.rows)).copied().collect();
@@ -397,6 +407,8 @@ fn track_again_uses_the_frames_the_live_scan_skipped_and_is_as_accurate() {
         let pose = compose(&place, &Transform::from_rotation_translation(glam::Quat::from_array(row.rotation), Vec3::from(row.translation)));
         let (mm, deg) = differ(&p.sensor_pose, &pose);
         assert!(mm < 0.05 && deg < 0.01, "picture {}: {mm} mm / {deg} deg from its frame", p.id);
+        let (mm, deg) = differ(&p.camera_pose, &p.camera.world_from_color(&p.sensor_pose));
+        assert!(mm < 0.05 && deg < 0.01, "picture {}: its camera is {mm} mm / {deg} deg off", p.id);
     }
     let ids: Vec<u64> = r.pictures.iter().map(|p| p.id).collect();
     assert_eq!(ids, (0..r.pictures.len() as u64).collect::<Vec<_>>());
@@ -525,13 +537,18 @@ fn track_again_places_a_continued_session_on_its_own_first_one_and_stops_in_it()
     // The live scan began elsewhere: its frame of reference, and so the seeds it recorded for the
     // second session, are not the new run's.
     let s = motion_far();
-    let mut i = input(&app, id, options);
+    let mut i = elsewhere(&app, id, options, &s);
     assert!(!i.log.record.captures[1].seed_markers.is_empty());
     for m in &mut i.log.record.captures[1].seed_markers {
         let p = s.transform_point3(Vec3::new(m[0], m[1], m[2]));
         *m = [p.x, p.y, p.z, m[3]];
     }
     let r = again::run(i, &Progress::default()).unwrap();
+    // The markers come along to where the old pass lies.
+    let old = &app.passes[0].markers;
+    let far = r.markers.iter().map(|m| old.iter().map(|o| s.transform_point3(o.centre).distance(m.centre)).fold(f32::MAX, f32::min)).fold(0.0f32, f32::max);
+    println!("{} markers, {} before, at most {far:.2} mm from the old ones", r.markers.len(), old.len());
+    assert!(r.markers.len() >= 4 && far < 2.0, "{far} mm");
     let first: std::collections::HashSet<u64> = r.rows.iter().filter(|r| r.segment == 0).map(|r| r.frame).collect();
     // (The simulator starts its orbit again with every session: frames repeat, the segment tells.)
     let second: Vec<TrackRow> = r.rows.iter().filter(|r| r.segment == 1).cloned().collect();
