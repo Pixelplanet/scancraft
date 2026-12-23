@@ -1531,9 +1531,10 @@ impl ScanCraftApp {
         if self.capture != super::Capture::Idle {
             return Some("Stop the capture first");
         }
-        // The view shows the pass where the card has it, the merge would take it where it was.
-        if self.hand_open() {
-            return Some("Apply or cancel the open tool first");
+        // The view shows the pass where the card or the proposal has it, the merge would take it
+        // where it was.
+        if let Some(why) = self.proposal_blocks() {
+            return Some(why);
         }
         if !self.passes.iter().any(|p| p.meta.included && p.meta.alignment.is_placed() && p.layer.len() > 0) {
             return Some("No aligned pass is included");

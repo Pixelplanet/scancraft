@@ -100,6 +100,12 @@ const DRAFT_POINTS: usize = 150_000;
 /// The numbers count as at rest after this long: then every point is drawn.
 const DRAFT_REST: Duration = Duration::from_millis(200);
 
+/// What to do in an open card, said once it is measured and taken back when it closes
+/// ([`ScanCraftApp::end_hand`]).
+const FLIP_HINT: &str = "Pick the axis to turn the pass over, then Apply";
+const MOVE_HINT: &str = "Type or use the arrow keys to move the pass, then Apply";
+const WALL_HINT: &str = "Give the wall's thickness, then Apply";
+
 /// A pass that a fit moved less than this is where it was.
 const SAME_DEG: f32 = 1.5;
 const SAME_MM: f32 = 2.0;
@@ -357,9 +363,9 @@ impl ScanCraftApp {
         }
         h.axes = Some(axes);
         let message = match self.tool {
-            Some(Tool::Flip(_)) => "Pick the axis to turn the pass over, then Apply",
-            Some(Tool::MoveTurn(_)) => "Type or use the arrow keys to move the pass, then Apply",
-            _ => "Give the wall's thickness, then Apply",
+            Some(Tool::Flip(_)) => FLIP_HINT,
+            Some(Tool::MoveTurn(_)) => MOVE_HINT,
+            _ => WALL_HINT,
         };
         self.say(Tone::Normal, message);
         self.refresh_hand();
@@ -374,6 +380,16 @@ impl ScanCraftApp {
         }
         if self.tool.and_then(Tool::hand_pass).is_some() {
             self.tool = None;
+        }
+        // What to do next in the card is no longer true (a note behind it stays).
+        if let Some(rest) = [FLIP_HINT, MOVE_HINT, WALL_HINT].iter().find_map(|hint| self.status.strip_prefix(hint)) {
+            let note = rest.trim_start_matches(" · ").to_string();
+            if note.is_empty() {
+                self.tone = Tone::Normal;
+                self.status = "Ready".to_string();
+            } else {
+                self.status = note;
+            }
         }
     }
 
@@ -1181,6 +1197,54 @@ mod tests {
         assert!(app.busy.is_none() && app.merged.is_none());
         app.close_tool();
         assert_eq!(app.merge_blocked(), None);
+    }
+
+    /// The same for a fitted placement that waits for Accept or Reject, also behind a card opened
+    /// on it.
+    #[test]
+    fn merge_waits_for_a_proposal() {
+        let (mut app, _) = two_scans(Transform::default());
+        open(&mut app, Tool::MoveTurn(2));
+        app.hand.as_mut().unwrap().move_mm = [3.0, 0.0, 0.0];
+        apply(&mut app);
+        assert!(app.align_preview.is_some() && !app.hand_open(), "premise: a proposal waits, no card is open");
+        let waits = Some("Accept or reject the proposed alignment first");
+        assert_eq!(app.merge_blocked(), waits);
+        app.merge_passes();
+        assert!(app.busy.is_none() && app.merged.is_none());
+        open(&mut app, Tool::MoveTurn(2));
+        app.close_tool();
+        assert_eq!(app.merge_blocked(), waits, "Cancel brings the proposal back");
+        app.discard_preview();
+        assert_eq!(app.merge_blocked(), None);
+    }
+
+    /// The hint of a card goes with the card; any other message stays.
+    #[test]
+    fn the_hint_of_a_card_ends_with_it() {
+        for (tool, hint) in [(Tool::Flip(2), FLIP_HINT), (Tool::MoveTurn(2), MOVE_HINT)] {
+            // Closed with Cancel, and by a tool that replaces it.
+            for replace in [false, true] {
+                let (mut app, _) = two_scans(Transform::default());
+                open(&mut app, tool);
+                assert_eq!(app.status, hint);
+                if replace {
+                    app.open_tool(Tool::SaveProject);
+                } else {
+                    app.close_tool();
+                }
+                assert_eq!(app.status, "Ready", "{tool:?}, replaced: {replace}");
+            }
+            let (mut app, _) = two_scans(Transform::default());
+            open(&mut app, tool);
+            app.say(Tone::Warning, "Something else");
+            app.close_tool();
+            assert_eq!((app.status.as_str(), app.tone), ("Something else", Tone::Warning));
+            open(&mut app, tool);
+            app.status = format!("{hint} · a note");
+            app.close_tool();
+            assert_eq!(app.status, "a note");
+        }
     }
 
     /// The fit uses the numbers it was started with, so the card cannot be changed under it.
