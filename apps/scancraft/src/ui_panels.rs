@@ -360,6 +360,10 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     if kit::menu_item(ui, "Continue Pass", Button::Normal, refusal.is_none(), refusal.as_deref().unwrap_or("")) {
                         actions.push(BrowserAction::Continue(p.id));
                     }
+                    let refusal = app.track_again_refusal(p.id);
+                    if kit::menu_item(ui, "Track Again…", Button::Normal, refusal.is_none(), refusal.as_deref().unwrap_or("")) {
+                        actions.push(BrowserAction::TrackAgain(p.id));
+                    }
                     let reset_why = if !p.has_cleaning_to_reset() { "Not cleaned" } else { app.edit_blocked().unwrap_or("") };
                     if kit::menu_item(ui, "Reset Cleaning", Button::Normal, app.can_edit() && p.has_cleaning_to_reset(), reset_why) {
                         actions.push(BrowserAction::ResetCleaning(p.id));
@@ -516,6 +520,7 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 BrowserAction::Fold(key, open) => {
                     app.folds.insert(key, open);
                 }
+                BrowserAction::TrackAgain(id) => app.open_track_again(id),
                 BrowserAction::ResetCleaning(id) => app.reset_cleaning_of(&[id]),
                 BrowserAction::Continue(id) => {
                     app.stage = Stage::Scan;
@@ -661,6 +666,7 @@ enum BrowserAction {
     TogglePass(u32),
     Fold(String, bool),
     Continue(u32),
+    TrackAgain(u32),
     ResetCleaning(u32),
     DeletePass(u32),
     Discard(u32, u64, bool),
@@ -693,6 +699,11 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
     app.sync_hand();
     if app.tool == Some(Tool::SaveProject) {
         return Rect::NOTHING;
+    }
+    // Track Again's card stands in for the others until it is decided (also on another stage).
+    app.sync_track_again();
+    if app.track_again.is_some() && !app.tool.is_some_and(Tool::is_file) {
+        return crate::ui_track_again::card(app, ctx, bounds);
     }
     let t = Tokens::get();
     let x = bounds.right() - PROPERTIES_WIDTH;

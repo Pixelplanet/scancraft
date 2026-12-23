@@ -352,6 +352,9 @@ pub struct PassMeta {
     /// and keeps detecting (when continued, rebuilt or replayed) as it did, so its recorded poses
     /// are reproduced. `SCANCRAFT_MARKER_LINE_PIECES=keep` makes a new pass start without them.
     pub marker_line_pieces: bool,
+    /// Track Again made this pass's surface from its recording. Saved as the optional pass field
+    /// `tracked_again`.
+    pub tracked_again: Option<crate::track_again::TrackedAgain>,
 }
 
 impl PassMeta {
@@ -391,6 +394,7 @@ impl PassMeta {
             marker_map: None,
             dense_marker_fusion: scancraft_pipeline::marker_depth_defaults(&scan_config, None).1.is_some(),
             marker_line_pieces: scancraft_pipeline::marker_line_pieces_default(&scan_config),
+            tracked_again: None,
             scan_config,
         }
     }
@@ -1087,24 +1091,12 @@ pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path
                 other.insert(PLACEMENT_DOUBT_FIELD.to_string(), placement_doubt_value(p.meta.alignment, &p.meta.transform));
                 other.insert(ALIGN_CHECK_FIELD.to_string(), align_check_value(p.meta.alignment, &p.meta.transform));
                 other.insert(THROUGH_WALL_FIELD.to_string(), through_wall_value(p.meta.alignment, &p.meta.transform));
-                if p.meta.dense_marker_fusion {
-                    other.insert(DENSE_MARKER_FUSION_FIELD.to_string(), serde_json::Value::Bool(true));
-                } else {
-                    other.remove(DENSE_MARKER_FUSION_FIELD);
-                }
-                if p.meta.marker_line_pieces {
-                    other.insert(MARKER_LINE_PIECES_FIELD.to_string(), serde_json::Value::Bool(true));
-                } else {
-                    other.remove(MARKER_LINE_PIECES_FIELD);
-                }
-                match p.meta.track_basis.and_then(track_basis_name) {
-                    Some(name) => {
-                        other.insert(TRACK_BASIS_FIELD.to_string(), serde_json::Value::String(name.into()));
-                    }
-                    None => {
-                        other.remove(TRACK_BASIS_FIELD);
-                    }
-                }
+                // Written also when off: Track Again (and its Undo) can switch them, and a field the
+                // record lacks is carried over from the file it replaces (`carry_unknown_fields`).
+                other.insert(DENSE_MARKER_FUSION_FIELD.to_string(), p.meta.dense_marker_fusion.into());
+                other.insert(MARKER_LINE_PIECES_FIELD.to_string(), p.meta.marker_line_pieces.into());
+                other.insert(TRACK_BASIS_FIELD.to_string(), p.meta.track_basis.and_then(track_basis_name).into());
+                other.insert(TRACKED_AGAIN_FIELD.to_string(), p.meta.tracked_again.as_ref().and_then(|t| serde_json::to_value(t).ok()).unwrap_or_default());
                 other
             },
         })
@@ -1247,6 +1239,7 @@ pub fn load(path: &Path) -> Result<StoredProject, String> {
                 track_basis: record.other.get(TRACK_BASIS_FIELD).and_then(|v| v.as_str()).and_then(track_basis_from_name),
                 dense_marker_fusion: record.other.get(DENSE_MARKER_FUSION_FIELD).and_then(|v| v.as_bool()).unwrap_or(false),
                 marker_line_pieces: record.other.get(MARKER_LINE_PIECES_FIELD).and_then(|v| v.as_bool()).unwrap_or(false),
+                tracked_again: record.other.get(TRACKED_AGAIN_FIELD).and_then(|v| serde_json::from_value(v.clone()).ok()),
                 object_set: record.other.get(OBJECT_SET_FIELD).and_then(|v| v.as_bool()).unwrap_or(false)
                     && match edit.as_deref() {
                         Some(e) => record.other.get(OBJECT_SET_SURFACE_FIELD).and_then(|v| v.as_str()) == Some(surface_fingerprint(e).as_str()),
@@ -1349,6 +1342,10 @@ pub const MARKER_LINE_PIECES_FIELD: &str = "marker_line_pieces";
 /// The pass field that holds what the live mask's tracker model was made on
 /// ([`PassMeta::track_basis`]): `"scene"` or `"object"`. Optional; older files have none.
 pub const TRACK_BASIS_FIELD: &str = "track_basis";
+
+/// The pass field that says Track Again made the pass's surface from its recording
+/// ([`PassMeta::tracked_again`]), or `null`.
+pub const TRACKED_AGAIN_FIELD: &str = "tracked_again";
 
 fn track_basis_name(basis: scancraft_io::live_mask::TrackBasis) -> Option<&'static str> {
     use scancraft_io::live_mask::TrackBasis;
@@ -1960,7 +1957,7 @@ mod tests {
         assert_eq!(flags, vec![true, false]);
         let file = files::locate(&dir).unwrap().file;
         let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        assert!(json["passes"][1].get(DENSE_MARKER_FUSION_FIELD).is_none(), "written only when set");
+        assert_eq!(json["passes"][1][DENSE_MARKER_FUSION_FIELD], false, "written also when off: Track Again can switch it");
         for p in json["passes"].as_array_mut().unwrap() {
             p.as_object_mut().unwrap().remove(DENSE_MARKER_FUSION_FIELD);
         }
@@ -1996,7 +1993,7 @@ mod tests {
         assert_eq!(flags, vec![true, false]);
         let file = files::locate(&dir).unwrap().file;
         let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        assert!(json["passes"][1].get(MARKER_LINE_PIECES_FIELD).is_none(), "written only when set");
+        assert_eq!(json["passes"][1][MARKER_LINE_PIECES_FIELD], false, "written also when off: Track Again can switch it");
         for p in json["passes"].as_array_mut().unwrap() {
             p.as_object_mut().unwrap().remove(MARKER_LINE_PIECES_FIELD);
         }
