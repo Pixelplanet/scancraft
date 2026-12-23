@@ -588,7 +588,7 @@ impl Reference {
     /// Scan frame -> R3's frame.
     fn pose(name: &str) -> Option<(Quat, Vec3)> {
         match name {
-            "R1" => Some((Quat::from_xyzw(0.5271246, 0.0535154, 0.0733215, 0.8449258).normalize(), Vec3::new(-82.4155, 249.9142, 148.2600))),
+            "R1" => Some((Quat::from_xyzw(0.5271246, 0.0535154, 0.0733215, 0.8449258).normalize(), Vec3::new(-82.4155, 249.9142, 148.26))),
             "R2" => Some((Quat::from_xyzw(-0.7368972, 0.0570840, 0.0384245, 0.6724935).normalize(), Vec3::new(-43.7012, -311.8691, 231.7669))),
             "R3" => Some((Quat::IDENTITY, Vec3::ZERO)),
             _ => None,
