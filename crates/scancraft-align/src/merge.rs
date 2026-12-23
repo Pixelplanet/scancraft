@@ -165,23 +165,76 @@ pub fn merge(inputs: &[MergeInput], config: &MergeConfig) -> MergeResult {
     let mut kept: Vec<(Vec3, Vec3, u32)> = fused.into_iter().zip(keep).filter_map(|(f, k)| k.then_some(f)).collect();
 
     // 4. Statistical outliers.
+    // A single global threshold (mean + sigma * sd) drops true points on steep walls scanned at a
+    // lower density than the main faces. Keep a point above the global threshold when it lies on a
+    // coherent same-facing sheet with its neighbours whose spacing matches its own (and is not
+    // wildly far from the cloud).
     let mut outliers = 0;
     if let Some((k, sigma)) = config.outliers {
         if kept.len() > k + 1 {
+            const LOCAL_RATIO: f32 = 1.5;
+            const GLOBAL_CAP_MU: f32 = 6.0;
+            const SAME_FACING_COS: f32 = 0.7;
+            const MIN_SAME_FACING: usize = 6;
+            const MAX_SHEET_SLOPE: f32 = 0.30;
             let index = Index::new(kept.iter().map(|f| f.0).collect());
-            let mean: Vec<f32> = kept
+            let stats: Vec<(f32, Vec<usize>)> = kept
                 .par_iter()
                 .map(|&(p, _, _)| {
                     let nn = index.nearest_n(p, k + 1);
-                    let d: f32 = nn.iter().skip(1).map(|(d, _)| d.sqrt()).sum();
-                    d / (nn.len().max(2) - 1) as f32
+                    let mut d = 0.0f32;
+                    let mut nbrs = Vec::with_capacity(k);
+                    for &(d2, j) in nn.iter().skip(1) {
+                        d += d2.sqrt();
+                        nbrs.push(j);
+                    }
+                    (d / nbrs.len().max(1) as f32, nbrs)
                 })
                 .collect();
+            let mean: Vec<f32> = stats.iter().map(|s| s.0).collect();
             let mu = mean.iter().sum::<f32>() / mean.len() as f32;
             let sd = (mean.iter().map(|m| (m - mu) * (m - mu)).sum::<f32>() / mean.len() as f32).sqrt();
             let limit = mu + sigma * sd;
+            let hard_cap = (GLOBAL_CAP_MU * mu).max(8.0 * pitch);
+            let min_same = MIN_SAME_FACING.min(k.div_ceil(2));
+            let keep_flag: Vec<bool> = stats
+                .par_iter()
+                .enumerate()
+                .map(|(i, (m, nbrs))| {
+                    if *m <= limit {
+                        return true;
+                    }
+                    if *m > hard_cap || nbrs.is_empty() {
+                        return false;
+                    }
+                    let (pi, ni, _) = kept[i];
+                    let mut n_means = Vec::with_capacity(nbrs.len());
+                    let mut slopes = Vec::with_capacity(nbrs.len());
+                    for &j in nbrs {
+                        let (pj, nj, _) = kept[j];
+                        if nj.dot(ni) > SAME_FACING_COS {
+                            let d = pj - pi;
+                            let len = d.length();
+                            if len > 1e-6 {
+                                slopes.push(d.dot(ni).abs() / len);
+                                n_means.push(mean[j]);
+                            }
+                        }
+                    }
+                    if n_means.len() < min_same {
+                        return false;
+                    }
+                    slopes.sort_by(f32::total_cmp);
+                    if slopes[slopes.len() / 2] > MAX_SHEET_SLOPE {
+                        return false;
+                    }
+                    n_means.sort_by(f32::total_cmp);
+                    let local_med = n_means[n_means.len() / 2];
+                    *m <= LOCAL_RATIO * local_med
+                })
+                .collect();
             let before = kept.len();
-            kept = kept.into_iter().zip(mean).filter_map(|(f, m)| (m <= limit).then_some(f)).collect();
+            kept = kept.into_iter().zip(keep_flag).filter_map(|(f, ok)| ok.then_some(f)).collect();
             outliers = before - kept.len();
         }
     }
@@ -249,5 +302,65 @@ mod tests {
         assert!(merged.outweighed > 1000);
         assert!(far <= strays / 20, "{far} strays survived");
         assert!(mean_error(&merged.points) < 0.75 * mean_error(&union.points));
+    }
+
+    #[test]
+    fn sparse_steep_wall_is_kept_while_strays_are_removed() {
+        let build_scene = |with_floating: bool| {
+            let mut pts = Vec::new();
+            // Dense flat top face (0.3 mm pitch, 30 x 30 mm -> 10,000 points, facing +Z).
+            for ix in 0..100 {
+                for iy in 0..100 {
+                    pts.push((Vec3::new(ix as f32 * 0.3, iy as f32 * 0.3, 0.0), Vec3::Z, 3));
+                }
+            }
+            // Sparser steep side wall (0.85 mm pitch, ~595 points, facing +X).
+            // Without far outliers inflating sd, the old global mean+3*sd rule drops 560/595.
+            let mut wall_expected = Vec::new();
+            for iy in 0..35 {
+                for iz in 1..18 {
+                    let p = Vec3::new(29.7, iy as f32 * 0.85, -(iz as f32 * 0.85));
+                    wall_expected.push(p);
+                    pts.push((p, Vec3::X, 3));
+                }
+            }
+            let mut rng = Rng::new(19);
+            let mut floating = Vec::new();
+            if with_floating {
+                for _ in 0..25 {
+                    let p = Vec3::new(rng.unit() * 30.0, rng.unit() * 30.0, 4.0 + rng.unit() * 3.0);
+                    floating.push(p);
+                    pts.push((p, Vec3::Z, 2));
+                }
+            }
+            // Sparse strays behind the dense top face (1.8-3.0 mm below, normal tilted slightly).
+            let mut behind = Vec::new();
+            for i in 0..40 {
+                let p = Vec3::new(3.0 + (i % 10) as f32 * 2.5, 3.0 + (i / 10) as f32 * 6.0, -1.8 - rng.unit() * 1.2);
+                behind.push(p);
+                pts.push((p, Vec3::new(0.2, 0.0, 0.98).normalize(), 2));
+            }
+            (pts, wall_expected, floating, behind)
+        };
+        let cfg = MergeConfig { pitch_mm: 0.25, outliers: Some((12, 3.0)), ..MergeConfig::default() };
+        for with_floating in [false, true] {
+            let (pts, wall, floating, behind) = build_scene(with_floating);
+            let res = merge(&[MergeInput { points: pts, weight: 3.0 }], &cfg);
+            let near = |target: Vec3, tol: f32| {
+                res.points.iter().any(|p| Vec3::from(p.position).distance(target) < tol)
+            };
+            let wall_kept = wall.iter().filter(|&&p| near(p, 0.35)).count();
+            let floating_kept = floating.iter().filter(|&&p| near(p, 0.5)).count();
+            let behind_kept = behind.iter().filter(|&&p| near(p, 0.35)).count();
+            eprintln!(
+                "with_floating={with_floating}: wall {wall_kept}/{}, floating {floating_kept}/{}, behind {behind_kept}/{}",
+                wall.len(),
+                floating.len(),
+                behind.len()
+            );
+            assert!(wall_kept * 20 >= wall.len() * 19, "with_floating={with_floating}: kept only {wall_kept}/{} steep wall points", wall.len());
+            assert!(floating_kept * 20 <= floating.len(), "{floating_kept}/{} floating strays survived", floating.len());
+            assert!(behind_kept * 20 <= behind.len(), "with_floating={with_floating}: {behind_kept}/{} behind-surface strays survived", behind.len());
+        }
     }
 }

@@ -196,3 +196,36 @@ both `ff` and `shell-*`, but:
 2. **Fix 1** lets behind-surface noise blisters poke out the back of rough real laser shells (`shell-5` `inv_scan 47.6 -> 163.9 mm²`, `loops 370 -> 546`; `shell-5+6` `loops 475 -> 755`).
 
 Both belong to Stage 4, after fixing Merge's known outlier-filter fault in Stage 3.
+
+## 5. Stage 3: Merge outlier filter fix (`crates/scancraft-align/src/merge.rs`)
+
+The old filter dropped every point whose mean distance to its `k = 12` nearest neighbours exceeded
+one global limit `mu + sigma * sd`, stripping sparser steep walls (`1,587` points on
+`own_laser_box`, `1,561` on the true surface; Reconstruct `lost = 1.48%`).
+
+Two local replacements were measured:
+
+- **Candidate A (local density ratio):** keep points above the global limit when `mean[i] <= 1.5 * median(mean[j])` over the `k` nearest neighbours and `mean[i] <= max(6 * mu, 8 * pitch)`.
+- **Candidate B (local density + coherent oriented sheet):** same local ratio and global cap, restricted to same-facing neighbours (`n_j · n_i > 0.7`, at least `min(6, ceil(k/2))`) that lie near the point's tangent plane (median `|(p_j - p_i) · n_i| / d_ij <= 0.30`).
+
+| Check / scan | Old (`03562cc`) | Candidate A | **Candidate B (kept)** |
+| --- | --- | --- | --- |
+| `accurate_pass_wins_and_noise_is_removed` | — | `0/295` strays, mean err `0.123 mm` | **`0/295` strays, mean err `0.116 mm`** |
+| `own_laser_box` outliers / Rec `lost` / `holes(ref)` | `1,587` / `1.48%` / `301.9` | `148` / `0.04%` / `56.9` | **`147` / `0.03%` / `55.4 mm²`** |
+| `own_laser_plate` outliers / Rec `lost` / `holes(ref)` | `1,472` / `0.69%` / `53` | `108` / `0.13%` / `108` | **`509` / `0.33%` / `72.9 mm²`** |
+| `flat_laser_strays` Rec probes / `inside_area` | — (checked in §7) | `84/86` / `29.2 mm²` | **`84/86` / `29.2 mm²`, rms `0.049 mm`, p99 `0.454 mm`** |
+| `scraper` Rec `comp` / `lost_scan` / `holes(cloud)` | `6` / `2.95%` / `413.4` | **`7` (+1 loose)** / `2.48%` / `35.8` | **`6` / `2.66%` / `29.6 mm²`** |
+| `shell-3` Rec `outliers` / `lost_scan` / `loops` | `2,630` / `0.21%` / `107` | `46` / `0.13%` / `74` | **`717` / `0.13%` / `74`** |
+| `shell-5` Rec `outliers` / `inv_scan` / `loops` | `2,880` / `163.9` / `546` | `1,609` / `181.4` / `525` | **`2,393` / `98.8 mm²` / `424`** |
+| `shell-6` Rec `outliers` / `inv_scan` / `lost_scan` | `2114` / `25.5` / `0.78%` | `210` / **`98.5` (3.9×)** / `0.46%` | **`1,881` / `26.8 mm²` / `0.66%`** |
+| `ff` Rec `outliers` / `comp` / `support` | `2,281` / `6` / `4.252` | `1,043` / `4` / `4.687` | **`1,877` / `4` / `4.680 mm`** |
+
+Candidate B meets the `own_laser_box <= 0.5%` target (`0.03%`), adds **zero** loose pieces on any
+real scan (Candidate A added one on `scraper`), keeps `shell-6` clean (`inv_scan 26.8` vs A's
+`98.5 mm²`), and cuts `shell-5`'s Reconstruct blisters sharply (`inv_scan 163.9 -> 98.8 mm²`,
+`loops 546 -> 424`). Note `ff` Reconstruct's `support` grew slightly (`4.252 -> 4.680 mm`),
+addressed next in Stage 4.
+
+- **New test:** `merge::tests::sparse_steep_wall_is_kept_while_strays_are_removed` (`with_floating=false`: `wall 595/595`, `behind 0/40`; `with_floating=true`: `wall 595/595`, `floating 0/25`, `behind 0/40`). Without far outliers inflating `sd`, the old global `mu + 3 * sd` threshold drops `560/595` of the steep-wall points (`scipy.spatial.cKDTree` check: `mu=0.498, sd=0.225, limit=1.172 mm`, wall median `1.251 mm`).
+- **Tests:** `cargo test --release -j 6 -p scancraft-align` exit `0` (`96 passed` lib, `3 passed / 4 ignored` `real_data`, `2 passed` `symmetric_plate`, `11 passed` `thin_wall`, `1 passed` `turned_over_plate`, `0 failed`).
+- **App copy (`apps/scancraft/src/removal.rs::outlier_flags`, untouched here):** Yes, it should follow Merge's new rule. Today it is an exact copy of the old global `mu + sigma * sd` rule taking `&[Vec3]` without normals; updating it to accept oriented points (`&[(Vec3, Vec3)]`) lets it reuse Candidate B directly (falling back to Candidate A only when normals are missing).
