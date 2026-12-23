@@ -59,6 +59,16 @@ pub struct AlignResult {
 /// `gates_mm` is the coarse-to-fine schedule of correspondence distances; each stage runs
 /// `iterations` Gauss-Newton steps or until the update is negligible.
 pub fn align(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, gates_mm: &[f32], iterations: usize) -> AlignResult {
+    align_impl(source, target, guess, gates_mm, iterations, false)
+}
+
+/// Geometry-only registration. Budget extra iterations only at the finest
+/// gate, where a premature stop biases the next velocity estimate.
+pub(crate) fn settled(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, gates_mm: &[f32], iterations: usize) -> AlignResult {
+    align_impl(source, target, guess, gates_mm, iterations, true)
+}
+
+fn align_impl(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, gates_mm: &[f32], iterations: usize, settle: bool) -> AlignResult {
     let _al = scancraft_core::prof::span("x.align");
     let mut rot = guess.rotation.as_dquat();
     let mut trans = guess.translation.as_dvec3();
@@ -67,11 +77,13 @@ pub fn align(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, ga
         return empty;
     }
 
-    for &gate in gates_mm {
+    for (stage, &gate) in gates_mm.iter().enumerate() {
+        let fine = settle && stage + 1 == gates_mm.len();
+        let limit = if fine { iterations.saturating_add(20) } else { iterations };
         let gate_sq = gate * gate;
         // Huber threshold: a fraction of the gate, but never below the sensor noise level.
         let huber = (gate as f64 * 0.25).max(0.5);
-        for _ in 0..iterations {
+        for iteration in 0..limit {
             let mut ata = [[0.0f64; 6]; 6];
             let mut atb = [0.0f64; 6];
             let mut used = 0usize;
@@ -117,6 +129,12 @@ pub fn align(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, ga
             let d_rot = if omega.length() > 1e-12 { DQuat::from_scaled_axis(omega) } else { DQuat::IDENTITY };
             rot = (d_rot * rot).normalize();
             trans = d_rot * trans + dt;
+            // The predicted normal displacement RMS falls below the
+            // noise of a mean over the inliers. x' A x = x' b at the
+            // solution. Use the same 0.5 mm noise floor as the robust fit.
+            if fine && iteration + 1 >= iterations && x.iter().zip(atb).map(|(a,b)| a*b).sum::<f64>() < 0.5 * 0.5 {
+                break;
+            }
             if omega.length() < 1e-5 && dt.length() < 1e-3 {
                 break;
             }

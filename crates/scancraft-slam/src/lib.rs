@@ -1745,8 +1745,10 @@ impl Tracker {
             let translation = self.current_pose.transform_point3(pivot) - rotation * pivot;
             guesses.push((Transform { rotation, translation, scale: Vec3::ONE }, false, "imu"));
         }
+        let settle = depth.is_some() && self.geometry_motion();
         if self.state != TrackingState::Lost {
-            guesses.push((compose(&self.velocity, &self.current_pose), false, "velocity"));
+            let prediction = self.frame_time_ms.filter(|_| settle).and_then(|now| self.recent.predict(now, 2));
+            guesses.push((prediction.unwrap_or_else(|| compose(&self.velocity, &self.current_pose)), false, "velocity"));
         }
         guesses.push((self.current_pose, false, "current"));
 
@@ -1804,9 +1806,10 @@ impl Tracker {
         // The pending re-location rests on the colour estimate alone: every start derived from its
         // pose (the pose itself, the IMU or velocity step from it) only repeats it.
         let confirming_colour = confirming && self.unconfirmed_by_colour;
+        let local_fit = if settle { point_to_plane::settled } else { align };
         let fits = fixed_fit
             .into_iter()
-            .chain(guesses.into_iter().map(|(g, colour, start)| (align(&source, &target, g, &self.config.gates_mm, iterations), colour, start)));
+            .chain(guesses.into_iter().map(|(g, colour, start)| (local_fit(&source, &target, g, &self.config.gates_mm, iterations), colour, start)));
         for (r, colour_start, start) in fits {
             let c = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&r.pose, d, k));
             let quick_jump = self.quick_jump(&r.pose);
@@ -1850,6 +1853,15 @@ impl Tracker {
                     keep_best(r, c);
                     continue;
                 } else {
+                    if settle && !confirming && !returning {
+                        // Velocity proposes a start only. A pause or reversal
+                        // can give the stationary start better evidence.
+                        let noise = self.config.max_rmse_mm.max(f32::EPSILON);
+                        if accepted.is_none_or(|(old, oc, ..)| recovery::evidence(&r, c, noise) > recovery::evidence(&old, oc, noise)) {
+                            accepted = Some((r, c, false, start));
+                        }
+                        continue;
+                    }
                     accepted = Some((r, c, false, start));
                     break;
                 }
@@ -2080,7 +2092,7 @@ impl Tracker {
         let step = compose(&result.pose, &self.current_pose.inverse());
         let confirming = self.unconfirmed.take().is_some();
         self.confirmed_relocation = confirming;
-        self.velocity = if gap && !confirming && !self.recovery_only && self.lost_frames == 0 {
+        self.velocity = if gap && !confirming && self.lost_frames == 0 {
             self.recent.next_step(step, self.frame_time_ms.unwrap() - self.last_accepted.unwrap().0)
         } else if confirming || self.recovery_only || self.lost_frames > 0 {
             Transform::default()

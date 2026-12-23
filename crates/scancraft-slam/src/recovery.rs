@@ -30,7 +30,7 @@ impl History {
         Some(*dt[..n].select_nth_unstable(n / 2).1)
     }
 
-    fn predict(&self, now: u64, span_len: usize) -> Option<Transform> {
+    pub(super) fn predict(&self, now: u64, span_len: usize) -> Option<Transform> {
         let &(ms, last) = self.0.back()?;
         let &(first_ms, first) = self.0.get(self.0.len().saturating_sub(span_len))?;
         let span = ms.checked_sub(first_ms)?;
@@ -89,7 +89,7 @@ fn fractional_step(delta: Transform, fraction: f32) -> Transform {
     }
 }
 
-fn evidence(r: &AlignResult, conflict: f32, noise: f32) -> f32 {
+pub(super) fn evidence(r: &AlignResult, conflict: f32, noise: f32) -> f32 {
     // Reward observed support, discount residuals on the accepted noise
     // scale, and count visibility contradictions against the hypothesis.
     r.inlier_ratio / (1. + (r.rmse_mm / noise).powi(2)) - conflict
@@ -139,6 +139,11 @@ impl Tracker {
             !self.same_fit(&fit.pose, &other.pose)
                 && score - evidence(other, *c, noise) <= uncertainty
         })
+    }
+
+    pub(super) fn geometry_motion(&self) -> bool {
+        !self.pose_led && self.config.dense_marker.is_none()
+            && self.hint.is_none_or(|h| self.colour_pose && h.kind != HintKind::Fixed)
     }
 
     pub(super) fn missed_input(&self) -> bool {
@@ -273,7 +278,7 @@ impl Tracker {
         {
             return None;
         }
-        let fit = align(
+        let fit = point_to_plane::settled(
             source,
             target,
             best.pose,
