@@ -3,6 +3,21 @@ use super::*;
 use point_to_plane::AlignResult;
 use std::collections::VecDeque;
 
+/// Turntable passes: residual a stale return may have over the pass's own fence. Consecutive
+/// frames share their viewing direction and with it most of their depth error; after a gap the
+/// frame and the model saw the surface from different directions. Two independent errors double
+/// the variance. Handheld passes keep the plain fence: they have no second check like
+/// [`RETURN_TURN`], and with the wider one a recording came back 92 degrees off.
+const RETURN_RESIDUAL: f32 = std::f32::consts::SQRT_2;
+/// Turntable passes: a stale return must have turned between these shares of what the platter
+/// would have turned at the rate before the loss (plus [`TURN_SLACK_DEG`]). A veto only: it never
+/// places a frame, but shape alone cannot tell the sides of a box or a jar apart once the true
+/// side is one the pass has not seen.
+const RETURN_TURN: (f32, f32) = (0.5, 1.5);
+/// Accepted poses kept for the timed starts, and distinct places refined per stale frame.
+const POSE_HISTORY: usize = 64;
+const RETURN_PLACES: usize = 5;
+
 #[derive(Default)]
 pub(super) struct History(VecDeque<(u64, Transform)>);
 
@@ -11,7 +26,7 @@ impl History {
         if previous.is_none() || self.0.back().is_some_and(|(t, _)| time <= *t) {
             self.0.clear();
         }
-        if self.0.len() == MIN_SUPPORT_HISTORY {
+        if self.0.len() == POSE_HISTORY {
             self.0.pop_front();
         }
         self.0.push_back((time, pose));
@@ -23,10 +38,11 @@ impl History {
             return None;
         }
         let mut dt = [0; MIN_SUPPORT_HISTORY];
-        for i in 1..self.0.len() {
-            dt[i - 1] = self.0[i].0 - self.0[i - 1].0;
+        let n = self.0.len().min(MIN_SUPPORT_HISTORY) - 1;
+        let from = self.0.len() - n;
+        for i in 0..n {
+            dt[i] = self.0[from + i].0 - self.0[from + i - 1].0;
         }
-        let n = self.0.len() - 1;
         Some(*dt[..n].select_nth_unstable(n / 2).1)
     }
 
@@ -246,6 +262,12 @@ impl Tracker {
         }
         starts.extend(self.recent.predict(now, 2));
         starts.extend(self.recent.predict(now, MIN_SUPPORT_HISTORY));
+        let turntable = stale && self.turn_history.is_some();
+        if turntable {
+            // Eight frames are a third of a second: over a gap of five their noise grows to
+            // several degrees, and a round part then settles beside the true turn.
+            starts.extend(self.recent.predict(now, POSE_HISTORY));
+        }
         starts.extend(self.hint.map(|h| h.pose));
         if self.unconfirmed.is_some() {
             starts.push(self.current_pose);
@@ -266,6 +288,15 @@ impl Tracker {
             .copied()
             .collect();
         let noise = self.config.max_rmse_mm.max(f32::EPSILON);
+        // On very clean surfaces the recent scatter can be smaller
+        // than rounding a single depth sample. One uniform quantization
+        // bin has sigma = width / sqrt(12). Keep the same three-sigma
+        // fence but do not claim precision below that measurement.
+        let rounding = 3. * depth.0.scale_mm / 12_f32.sqrt();
+        let fence = self.returns.limit().max(rounding) * if turntable { RETURN_RESIDUAL } else { 1. };
+        // Places are ranked on the pass's own residual: on the 1 mm rejection
+        // ceiling a fit at twice the usual residual loses almost nothing.
+        let scale = if turntable { fence.min(noise) } else { noise };
         let gate = self.config.gates_mm.last().copied()?;
         let mut fits = Vec::new();
         let views = if stale {
@@ -317,6 +348,7 @@ impl Tracker {
                 if fit.inlier_ratio < self.config.min_inlier_ratio
                     || fit.rmse_mm > noise
                     || self.quick_jump(&fit.pose)
+                    || (stale && self.turned_unlike_platter(&fit.pose, now))
                     || !self.imu_consistent(&fit.pose)
                     || !self.colour_consistent(&fit.pose)
                 {
@@ -337,7 +369,7 @@ impl Tracker {
                         .count();
                     contradictions as f32 / sample.len() as f32
                 };
-                fits.push((evidence(&fit, conflict.max(reverse), noise), fit, reverse));
+                fits.push((evidence(&fit, conflict.max(reverse), scale), fit, reverse));
             }
         }
         fits.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -359,7 +391,7 @@ impl Tracker {
         }
         let mut refined: Vec<Transform> = Vec::new();
         for (_, best, reverse) in fits {
-            if !refined.is_empty() && (!stale || refined.len() == 3) {
+            if !refined.is_empty() && (!stale || refined.len() == if turntable { RETURN_PLACES } else { 3 }) {
                 break;
             }
             if refined.iter().any(|p| self.same_fit(p, &best.pose)) {
@@ -379,12 +411,7 @@ impl Tracker {
             {
                 refusal.set(&fit, c.max(reverse), "conflict");
             }
-            // On very clean surfaces the recent scatter can be smaller
-            // than rounding a single depth sample. One uniform quantization
-            // bin has sigma = width / sqrt(12). Keep the same three-sigma
-            // fence but do not claim precision below that measurement.
-            let rounding = 3. * depth.0.scale_mm / 12_f32.sqrt();
-            if stale && fit.rmse_mm > self.returns.limit().max(rounding) {
+            if stale && fit.rmse_mm > fence {
                 if refusal.places.is_empty() {
                     refusal.reason = "residual";
                 }
@@ -432,7 +459,7 @@ impl Tracker {
             refusal.places.push(Fit {
                 result: fit,
                 conflict: c,
-                score: evidence(&fit, c.max(reverse), noise),
+                score: evidence(&fit, c.max(reverse), scale),
             });
         }
         refusal.places.sort_by(|a, b| b.score.total_cmp(&a.score));
@@ -526,6 +553,31 @@ impl Returns {
 }
 
 impl Tracker {
+    /// Turntable passes: whether `pose` would need a turn since the last accepted pose that the
+    /// platter does not explain ([`RETURN_TURN`]): backwards, or far less or more than its own
+    /// rate. Whole turns count. Nothing is refused before the turn has been measured.
+    fn turned_unlike_platter(&self, pose: &Transform, now: u64) -> bool {
+        let (Some(history), Some((then, last))) = (&self.turn_history, self.last_accepted) else {
+            return false;
+        };
+        let (Some(&(t0, q0)), Some(&(t1, q1))) = (history.front(), history.back()) else {
+            return false;
+        };
+        let turn = q1 * q0.inverse();
+        let (axis, turned) = if turn.w < 0. { -turn } else { turn }.to_axis_angle();
+        // The same angle the tracker needs to call two views different.
+        if t1 < t0 + 1000 || turned < self.config.keyframe_rotation_rad {
+            return false;
+        }
+        let expected = turned.to_degrees() * now.saturating_sub(then) as f32 / (t1 - t0) as f32;
+        let step = pose.rotation * last.rotation.inverse();
+        let angle = 2. * step.xyz().dot(axis).atan2(step.w);
+        let angle = angle.to_degrees().rem_euclid(360.);
+        let low = RETURN_TURN.0 * expected - TURN_SLACK_DEG;
+        let high = RETURN_TURN.1 * expected + TURN_SLACK_DEG;
+        !(-1..=(high / 360.) as i32).any(|k| (low..=high).contains(&(angle + 360. * k as f32)))
+    }
+
     fn new_view(&self, first: &Transform, next: &Transform, pivot: Vec3) -> bool {
         // Require motion at the measured surface, not translation of
         // a distant coordinate origin. One keyframe baseline is the
@@ -693,6 +745,50 @@ mod tests {
         assert!(!tracker.missed_input());
         tracker.hint = Some(PoseHint { kind: HintKind::Prior, pose: Transform::default() });
         assert!(!tracker.missed_input());
+    }
+
+    #[test]
+    fn a_return_must_have_turned_like_the_platter() {
+        let mut t = Tracker::new();
+        let at = |deg: f32| Transform {
+            rotation: Quat::from_rotation_y(deg.to_radians()),
+            ..Default::default()
+        };
+        t.set_turntable_turn_limit(true);
+        assert!(!t.turned_unlike_platter(&at(180.), 5000), "no turn measured yet");
+        for i in 0..30u64 {
+            let pose = at(i as f32 * 0.5);
+            t.turn_history.as_mut().unwrap().push_back((i * 100, pose.rotation));
+            t.last_accepted = Some((i * 100, pose));
+        }
+        // 5 degrees per second, last seen at 14.5 degrees and 2.9 s.
+        let refused = |deg: f32, s: u64| t.turned_unlike_platter(&at(14.5 + deg), 2900 + s * 1000);
+        assert!(!refused(30., 6) && !refused(0., 6) && !refused(45., 6), "slower and faster turns are possible");
+        assert!(refused(-60., 6) && refused(120., 6), "the other faces of a box");
+        assert!(!refused(180., 36) && refused(0., 36), "half a turn on, the opposite side looks like the last view");
+        assert!(!refused(0., 72), "a whole turn");
+        t.set_turntable_turn_limit(false);
+        assert!(!t.turned_unlike_platter(&at(134.5), 8900), "handheld passes are not limited");
+    }
+
+    #[test]
+    fn the_timed_starts_keep_their_short_history() {
+        let mut h = History::default();
+        let mut previous = None;
+        for i in 0..100u64 {
+            // Even times until the last frames, which come twice as slowly.
+            let ms = if i < 92 { i * 50 } else { 4550 + (i - 91) * 100 };
+            let pose = Transform::from_translation(Vec3::X * ms as f32 * 0.01);
+            h.push(previous, ms, pose);
+            previous = Some((ms, pose));
+        }
+        assert_eq!(h.0.len(), POSE_HISTORY);
+        assert_eq!(h.interval(), Some(100));
+        let (ms, _) = previous.unwrap();
+        for span in [2, MIN_SUPPORT_HISTORY, POSE_HISTORY] {
+            let x = h.predict(ms + 3000, span).unwrap().translation.x;
+            assert!((x - (ms + 3000) as f32 * 0.01).abs() < 0.01, "{span}: {x}");
+        }
     }
 
     #[test]
