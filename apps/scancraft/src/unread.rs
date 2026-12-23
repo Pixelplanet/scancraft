@@ -27,6 +27,8 @@ pub enum Part {
     MarkerMap,
     /// The capture record (settings, events, tracking log).
     Capture,
+    /// Files beside the capture record: calibration files or the live mask.
+    CaptureFiles,
 }
 
 impl Part {
@@ -38,6 +40,7 @@ impl Part {
             Part::Views => "the depth views",
             Part::MarkerMap => "the marker map",
             Part::Capture => "the capture record",
+            Part::CaptureFiles => "the calibration or live mask",
         }
     }
 
@@ -157,7 +160,7 @@ impl ScanCraftApp {
                 Part::MarkerMap => p.meta.marker_map.is_some(),
                 Part::Capture => p.meta.capture.is_some(),
                 // (Their list is kept, and nothing makes new ones for a pass without them.)
-                Part::Colour | Part::Views => false,
+                Part::Colour | Part::Views | Part::CaptureFiles => false,
             };
             let done: Vec<Part> = p.meta.unread.iter().map(|u| u.part).filter(|part| new(*part)).collect();
             if !done.is_empty() {

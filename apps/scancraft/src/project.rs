@@ -1415,7 +1415,10 @@ pub fn load_readable(path: &Path) -> Result<(StoredProject, Unread), String> {
             parts.push(unread.part(&record.name, Part::MarkerMap, vec![marker_map_path(record.id)], &e));
             None
         });
-        let capture = crate::capture::read(dir, record.id);
+        let (capture, beside) = crate::capture::read_noting(dir, record.id).map_or((None, Vec::new()), |(log, beside)| (Some(log), beside));
+        if !beside.is_empty() {
+            parts.push(unread.part(&record.name, Part::CaptureFiles, beside, "see above"));
+        }
         if capture.is_none() && dir.join(scancraft_io::capture::capture_path(record.id)).exists() {
             let own = vec![scancraft_io::capture::capture_path(record.id), scancraft_io::capture::tracking_log_path(record.id), scancraft_io::capture::calibration_dir(record.id), files::live_mask_path(record.id)];
             parts.push(unread.part(&record.name, Part::Capture, own, "see above"));

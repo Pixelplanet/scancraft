@@ -1676,7 +1676,7 @@ fn an_unreadable_cleaned_model_of_an_older_project_stays() {
 #[test]
 fn unreadable_side_files_are_named_and_kept() {
     let dir = temp_dir("side-files");
-    for (rel, named) in [("pass-1/live_mask.bin", "the capture record of Captured 1"), ("pass-1/calibration/camparam.yaml", "the capture record of Captured 1"), ("pass-2/cleaned_observations.bin", "the cleaned surface of Cleaned 1")] {
+    for (rel, named) in [("pass-1/live_mask.bin", "the calibration or live mask of Captured 1"), ("pass-1/calibration/camparam.yaml", "the calibration or live mask of Captured 1"), ("pass-2/cleaned_observations.bin", "the cleaned surface of Cleaned 1")] {
         let folder = dir.join("Part");
         project::save(&folder, &rich_project(1)).unwrap();
         let path = folder.join(rel);
@@ -1687,6 +1687,7 @@ fn unreadable_side_files_are_named_and_kept() {
             std::fs::create_dir_all(path.join("x")).unwrap();
         }
         let mut app = opened(&folder);
+        assert!(app.passes[0].meta.capture.is_some() && crate::capture::read(&folder, 1).is_some(), "{rel}: the whole capture record is left out (also for a replay)");
         assert!(app.status.contains(named), "{rel}: {}", app.status);
         app.project.notes = "changed".into();
         save_to(&mut app, &folder);
