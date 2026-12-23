@@ -120,12 +120,32 @@ impl Tracker {
         {
             return false;
         }
-        let Some(((ms, _), now)) = self.last_accepted.zip(self.frame_time_ms) else {
+        let Some(((ms, last), now)) = self.last_accepted.zip(self.frame_time_ms) else {
             return false;
         };
-        self.recent
-            .interval()
-            .is_some_and(|dt| now.saturating_sub(ms) > dt + dt / 2)
+        let Some(dt) = self.recent.interval() else {
+            return false;
+        };
+        let elapsed = now.saturating_sub(ms);
+        if elapsed <= dt + dt / 2 {
+            return false;
+        }
+        // A busy capture worker can regularly deliver every second frame.
+        // Keep ordinary ICP for short delays if the extra motion beyond its
+        // one-step start fits inside one keyframe angle and the coarse gate.
+        // This chooses how widely to search, never which pose to accept.
+        if self.lost_frames == 0 && self.unconfirmed.is_none() && elapsed <= MAX_QUICK_STEP_MS {
+            if let Some(prediction) = self.recent.predict(now - dt, MIN_SUPPORT_HISTORY) {
+                if prediction.rotation.angle_between(last.rotation)
+                    < self.config.keyframe_rotation_rad
+                    && prediction.translation.distance(last.translation)
+                        < self.config.gates_mm.first().copied().unwrap_or_default()
+                {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     pub(super) fn recover_gap(
@@ -215,7 +235,11 @@ impl Tracker {
             source,
             target,
             best.pose,
-            &[gate],
+            if self.recovery_only && !stale {
+                &self.config.gates_mm
+            } else {
+                std::slice::from_ref(&gate)
+            },
             self.config.iterations_per_gate,
         );
         let c = self.visibility_conflict(&fit.pose, depth.0, depth.1);
@@ -255,5 +279,43 @@ impl Tracker {
             return None;
         }
         Some((fit, c))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_delay_inside_the_normal_capture_range_keeps_local_tracking() {
+        let mut tracker = Tracker::new();
+        for i in 0..8 {
+            let pose = Transform {
+                rotation: Quat::from_rotation_y((i as f32 * 0.5).to_radians()),
+                ..Default::default()
+            };
+            tracker.recent.push(tracker.last_accepted, i * 47, pose);
+            tracker.last_accepted = Some((i * 47, pose));
+        }
+        tracker.frame_time_ms = Some(9 * 47);
+        assert!(!tracker.missed_input());
+        tracker.lost_frames = 1;
+        assert!(tracker.missed_input());
+        tracker.lost_frames = 0;
+        tracker.frame_time_ms = Some(7 * 47 + STALE_POSE_MS + 1);
+        assert!(tracker.missed_input());
+    }
+
+    #[test]
+    fn two_half_steps_preserve_an_off_axis_orbit_and_axial_travel() {
+        let delta = Transform {
+            rotation: Quat::from_rotation_y(0.7),
+            translation: Vec3::new(33., 2., -10.),
+            scale: Vec3::ONE,
+        };
+        let half = fractional_step(delta, 0.5);
+        let reconstructed = compose(&half, &half);
+        assert!(reconstructed.translation.distance(delta.translation) < 1e-4);
+        assert!(reconstructed.rotation.abs_diff_eq(delta.rotation, 1e-5));
     }
 }

@@ -1760,9 +1760,11 @@ impl Tracker {
             let Some((r, c)) = self.recover_gap(&source, &target, view) else {
                 return self.reject_registration(0, f32::INFINITY, 0.);
             };
+            // Turntable recovery-only frames already withhold fusion. A
+            // unique, non-stale fit can guide the next frame's crop.
             let tentative = !confirming && (self.lost_frames != 0 ||
                 self.last_accepted.zip(self.frame_time_ms).is_some_and(|((ms,p), now)|
-                    now.saturating_sub(ms) > STALE_POSE_MS || large_pose_step(&p, &r.pose)));
+                    now.saturating_sub(ms) > STALE_POSE_MS || (!self.recovery_only && large_pose_step(&p, &r.pose))));
             accepted = Some((r, c, tentative, "gap"));
             guesses.clear();
         }
