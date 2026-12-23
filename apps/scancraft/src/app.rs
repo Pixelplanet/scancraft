@@ -2253,6 +2253,9 @@ impl ScanCraftApp {
             Capture::Stopping => return Some("Wait for the capture to stop".to_string()),
             _ => return Some("A capture is running".to_string()),
         }
+        if self.busy.is_some() {
+            return Some("Another operation is running".to_string());
+        }
         self.mode_blocked().or_else(|| self.locate_blocked(None))
     }
 
@@ -2357,6 +2360,9 @@ impl ScanCraftApp {
         if self.capture != Capture::Idle {
             return Some("Stop the capture first".to_string());
         }
+        if self.busy.is_some() {
+            return Some("Another operation is running".to_string());
+        }
         let p = self.passes.iter().find(|p| p.id == id)?;
         let config = self.new_pass_config(p);
         self.mode_blocked_for(&config).or_else(|| self.locate_blocked_with(&config, None))
@@ -2423,6 +2429,13 @@ impl ScanCraftApp {
             if self.capture == Capture::Stopping {
                 self.say(Tone::Warning, "Wait for the capture to stop, then start again");
             }
+            return;
+        }
+        // A running save moves the raw recordings, an open or merge replaces what the pass would
+        // be added to: a capture started meanwhile would lose its recording or its place.
+        if self.busy.is_some() {
+            self.continue_pass = None;
+            self.say(Tone::Warning, "Another operation is running: start the capture when it is done");
             return;
         }
         if self.engine_replacement_blocks_stream() {

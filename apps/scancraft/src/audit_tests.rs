@@ -782,3 +782,34 @@ fn a_failed_first_bundle_save_keeps_the_raw_recordings() {
     app.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ----------------------------------------------------------- D7: a capture during a save
+
+#[test]
+fn no_capture_starts_while_a_save_runs() {
+    let dir = temp_dir("start-in-save");
+    let folder = dir.join("Part");
+    let mut app = recording_app(&dir);
+    let id = capture_pass(&mut app, plain(), 3);
+    recorded(&app, id);
+    // The save waits (for the pass's scan worker) while Space, the button or New Pass is used.
+    app.scan_workers.begin(id);
+    app.save_project(folder.clone());
+    assert!(app.busy.is_some(), "{}", app.status);
+    app.start_scan();
+    assert_eq!(app.capture, Capture::Idle, "a capture started while the save moves the recordings");
+    assert!(app.status.contains("Another operation is running"), "{}", app.status);
+    app.continue_scan(id);
+    assert_eq!(app.capture, Capture::Idle);
+    assert_eq!(app.start_blocked().as_deref(), Some("Another operation is running"));
+    assert_eq!(app.start_blocked_for_new_pass(id).as_deref(), Some("Another operation is running"));
+    app.scan_workers.end(id);
+    finish_job(&mut app);
+    assert!(app.status.starts_with("Saved"), "{}", app.status);
+    // Afterwards it starts, and records into the project.
+    let next = capture_pass(&mut app, plain(), 3);
+    recorded(&app, next);
+    assert!(file_len(&folder.join("pass-2/raw.bin")) > 0);
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
