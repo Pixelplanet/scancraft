@@ -67,7 +67,7 @@ pub fn placements(r: &RobustAlignment, source: &[scancraft_align::Oriented], obj
     let all: Vec<&Candidate> = r.candidates.iter().chain(&r.alternatives).collect();
     let within = |a: &Agreement| a.within(limits.max_rotation_deg, limits.max_offset_mm);
     let between = |a: &Candidate, b: &Candidate| Agreement::between(&a.alignment.transform, &b.alignment.transform, &probe);
-    let ambiguity = r.ambiguity.map(|a| AlignAmbiguity { ratio: a.ratio, rival: a.rival.alignment, agreement: a.agreement });
+    let ambiguity = r.ambiguity.map(|a| AlignAmbiguity { ratio: a.ratio, rival: a.rival.alignment, agreement: a.agreement, before: false });
     let best_score = r.best.score().max(1e-6);
     let mut kept: Vec<&Candidate> = vec![&r.best];
     let mut others: Vec<&Candidate> = all.iter().copied().filter(|c| c.verdict() != Verdict::Poor).collect();
@@ -266,6 +266,26 @@ pub fn refine_passes(inputs: &[PassInput]) -> Option<RefineOutcome> {
     let clouds: Vec<(u32, &PassCloud, Option<Transform>)> = placed.iter().zip(&result.poses).map(|(p, t)| (p.id, &p.cloud, Some(*t))).collect();
     let qualities = pass_qualities(&clouds).into_iter().filter(|(id, _)| poses.iter().any(|(p, _)| p == id)).collect();
     Some(RefineOutcome { poses, edges, qualities, seconds: t0.elapsed().as_secs_f32() })
+}
+
+/// Whether the passes `ids` show the same surface as the others where the refinement put them
+/// ([`scancraft_align::Quality::faces`]), for those that were in doubt before it: `refine_passes` does
+/// not measure that, and without it they would read Good.
+pub fn measure_faces(inputs: &[PassInput], outcome: &mut RefineOutcome, ids: &[u32]) {
+    let pose = |p: &PassInput| outcome.poses.iter().find(|(id, _)| *id == p.id).map_or(p.pose, |(_, t)| *t);
+    let measured: Vec<(u32, Option<scancraft_align::FaceDoubt>)> = inputs
+        .iter()
+        .filter(|p| p.placed && ids.contains(&p.id))
+        .map(|p| {
+            let others: Vec<PassCloud> = inputs.iter().filter(|o| o.placed && o.id != p.id).map(|o| scancraft_align::quality::moved(&o.cloud, &pose(o))).collect();
+            (p.id, scancraft_align::faces_at(&p.cloud, &others, &pose(p)))
+        })
+        .collect();
+    for (id, faces) in measured {
+        if let Some((_, q)) = outcome.qualities.iter_mut().find(|(q, _)| *q == id) {
+            q.faces = faces;
+        }
+    }
 }
 
 /// `a` moved onto `b`, both placed in the project frame by their poses.

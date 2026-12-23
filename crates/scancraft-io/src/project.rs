@@ -172,6 +172,14 @@ pub struct AlignmentRecord {
     /// harness), which is why it is not part of `Quality`'s measured numbers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weak: Option<bool>,
+    /// A placement by hand whose two scans scatter by this much about each other, mm: they may show
+    /// different faces. Never Good. `weak` is then set too, for versions that do not know this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub faces_differ_mm: Option<f32>,
+    /// A pass turned over by hand that has too little in common with the others to tell the faces
+    /// apart. Never Good; `weak` is set as above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub faces_unseen: Option<bool>,
     /// The two faces of a wall found by the alignment, when it found them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<ShellRecord>,

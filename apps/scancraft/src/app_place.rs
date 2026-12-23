@@ -155,15 +155,15 @@ fn option(c: &Candidate, object_only: bool, ambiguity: Option<AlignAmbiguity>, s
     AlignOption { alignment: c.alignment, check: hand_check(c, object_only, ambiguity), score_ratio, symmetry: None }
 }
 
-fn ambiguity_of(a: &scancraft_align::Ambiguity) -> AlignAmbiguity {
-    AlignAmbiguity { ratio: a.ratio, rival: a.rival.alignment, agreement: a.agreement }
+fn ambiguity_of(a: &scancraft_align::Ambiguity, before: bool) -> AlignAmbiguity {
+    AlignAmbiguity { ratio: a.ratio, rival: a.rival.alignment, agreement: a.agreement, before }
 }
 
 /// With this share of the pass left out of a fit the message says so.
 const LEFT_OUT_SHARE: f32 = 0.05;
 
-/// The job behind Apply of Flip and Move / Turn: the result, its placements (best first, with a rival
-/// when there is one) and the message.
+/// The job behind Apply of Flip and Move / Turn: the result, its placements (best first, then its
+/// rivals) and the message.
 fn fit_job(name: &str, source: &scancraft_align::PassCloud, targets: &[scancraft_align::PassCloud], start: &Transform, before: Option<&Transform>, fit: bool, object_only: bool) -> Result<(HandResult, Vec<AlignOption>, String), String> {
     let t0 = Instant::now();
     let config = if before.is_some() { HandFitConfig::flipped() } else { HandFitConfig::moved() };
@@ -176,10 +176,15 @@ fn fit_job(name: &str, source: &scancraft_align::PassCloud, targets: &[scancraft
     let left_out = if r.left_out >= LEFT_OUT_SHARE { format!(" · {:.0} % of the pass was left out as things on the table", r.left_out * 100.0) } else { String::new() };
     if let Some(c) = r.fitted {
         let moved = r.moved.map(|m| format!(", {:.1}° and {:.1} mm from there", m.rotation_deg, m.offset_mm)).unwrap_or_default();
-        let ambiguity = r.ambiguity.as_ref().map(ambiguity_of);
+        let ambiguity = r.ambiguity.as_ref().map(|a| ambiguity_of(a, r.rival_is_before()));
         let mut placements = vec![option(&c, object_only, ambiguity, 1.0)];
-        placements.extend(r.ambiguity.map(|a| option(&a.rival, object_only, ambiguity, a.ratio)));
-        let rival = r.ambiguity.map(|a| format!(", but another placement {}", crate::project::rival_words(Some(a.ratio)))).unwrap_or_default();
+        // All of them, the strongest first: the place the pass came from can hide the one that is right.
+        placements.extend(r.rivals.iter().map(|o| option(&o.found.rival, object_only, ambiguity, o.found.ratio)));
+        let rival = match (&ambiguity, c.alignment.quality.faces) {
+            (Some(a), _) => format!(", but {}", a.words()),
+            (None, Some(d)) => format!(", but it {}", crate::project::face_doubt_words(d)),
+            (None, None) => String::new(),
+        };
         return Ok((HandResult::Fitted { doubt: None }, placements, format!("Fitted {name} from where you put it in {:.1} s{moved}{rival}{left_out} · check it, then Accept", t0.elapsed().as_secs_f32())));
     }
     let why = match r.outcome {
@@ -195,7 +200,7 @@ fn fit_job(name: &str, source: &scancraft_align::PassCloud, targets: &[scancraft
 fn two_sides_job(name: &str, source: &scancraft_align::PassCloud, target: &scancraft_align::PassCloud, wall: WallThickness, object_only: bool) -> Result<(HandResult, Vec<AlignOption>, String), String> {
     let t0 = Instant::now();
     let r = scancraft_align::align_two_sides(source, target, wall, &TwoSidesConfig::default()).map_err(|e| format!("Could not place {name} as the other side of a wall: {e}. Try another thickness, or Point Pairs."))?;
-    let ambiguity = r.ambiguity.as_ref().map(ambiguity_of);
+    let ambiguity = r.ambiguity.as_ref().map(|a| ambiguity_of(a, false));
     let mut placements = vec![option(&r.best, object_only, ambiguity, 1.0)];
     placements.extend(r.ambiguity.map(|a| option(&a.rival, object_only, ambiguity, a.ratio)));
     let thickness = r.wall().thickness_mm;
@@ -854,6 +859,100 @@ mod tests {
         assert_eq!((pass_state(&back, 2).verdict(), pass_state(&back, 2).doubt()), (Some(Verdict::Poor), Some(BY_HAND)), "reopened");
     }
 
+    /// Nothing speaks against the fit but that the two scans scatter too much for one surface: the card
+    /// says so, Accept is no success, and it is no "weakly held" of Align All. Refine All measures it again.
+    #[test]
+    fn a_doubt_over_the_faces_says_why_and_is_measured_again_by_refine_all() {
+        use scancraft_align::FaceDoubt;
+        for (faces, line, status) in [
+            (FaceDoubt::Differ(0.41), "The scans differ by 0.4 mm where they overlap", "Aligned Scan 2; it differs by 0.4 mm where it overlaps, so it may show a different face · check it before Merge. Next: Scan 3"),
+            (FaceDoubt::TooLittle, "The scans share too little surface to tell the faces apart", "Aligned Scan 2; it shares too little surface with the others to tell the faces apart · check it before Merge. Next: Scan 3"),
+        ] {
+            let (mut app, truth) = two_scans(Transform::default());
+            let third = app.passes[1].surface.as_ref().expect("points").points.clone();
+            add_fixed_pass(&mut app, 3, third, Transform::default());
+            app.passes[2].meta.alignment = AlignState::Unaligned;
+            open(&mut app, Tool::MoveTurn(2));
+            apply(&mut app);
+            let p = app.align_preview.as_mut().expect("a proposal");
+            assert_eq!((p.verdict(), p.alignment.quality.faces), (Verdict::Good, None), "premise: {}", app.status);
+            p.alignment.quality.faces = Some(faces);
+            p.placements.clear();
+            assert_eq!(p.verdict(), Verdict::Fair);
+            let card = card_text(&mut app);
+            assert!(card.contains(line) && !card.contains("Weakly held"), "the card gives the reason: {card}");
+            app.accept_preview();
+            assert_eq!((app.status.as_str(), app.tone), (status, Tone::Warning));
+            app.inspector_open = true;
+            app.selection = Some(Node::Pass(2));
+            let card = card_text(&mut app);
+            assert!(card.contains(line) && !card.contains("Weakly held"), "so does the selected pass: {card}");
+            assert!(app.guesses_status().is_some_and(|g| g.starts_with("Scan 2 ") && !g.contains("held only weakly")), "{:?}", app.guesses_status());
+            let mut back = reopened(&mut app, "faces");
+            assert_eq!((pass_state(&back, 2).quality().unwrap().faces, pass_state(&back, 2).verdict()), (Some(faces), Some(Verdict::Fair)), "reopened");
+            back.settings.whole_scene = true;
+            back.stage = Stage::Align;
+            back.refine_all();
+            finish_job(&mut back);
+            assert!(back.poses_preview.is_some(), "{}", back.status);
+            back.accept_poses();
+            let state = pass_state(&back, 2);
+            assert!(close(&own(&back), &truth, 0.5) && state.quality().unwrap().faces.is_none() && state.verdict() == Some(Verdict::Good), "the scans show the same surface there: {state:?}");
+        }
+        // Where they do not, Refine All keeps the pass in doubt: the two faces of a sheet, turned over.
+        let (mut app, truth) = sheet_app();
+        let q = Quality { overlap: 0.6, rmse_mm: 0.2, visibility_conflict: 0.01, inliers: 5000, faces: Some(FaceDoubt::Differ(0.41)), ..Quality::NONE };
+        app.passes[1].meta.transform = truth;
+        app.passes[1].meta.alignment = AlignState::Aligned { method: AlignMethod::ByHand, quality: Some(q), doubt: None, check: None, wall: None };
+        app.refine_all();
+        finish_job(&mut app);
+        assert!(app.poses_preview.is_some(), "{}", app.status);
+        app.accept_poses();
+        let state = pass_state(&app, 2);
+        assert_eq!(state.quality().unwrap().faces, Some(FaceDoubt::TooLittle), "{state:?}");
+        assert_ne!(state.verdict(), Some(Verdict::Good));
+        assert_eq!(app.tone, Tone::Warning, "{}", app.status);
+    }
+
+    /// A pass that stood right, turned over by mistake: the message and the card name the place it had.
+    #[test]
+    fn a_flip_of_a_pass_that_stood_right_says_it_fitted_where_it_was() {
+        // A flat bar seen from above: turned half round in its plane it looks nearly the same.
+        let bar = |seed: u64| -> Vec<Point3D> {
+            let mut rng = scancraft_align::cloud::Rng::new(seed);
+            let mut out: Vec<Point3D> = Vec::new();
+            for _ in 0..12_000 {
+                let (x, y) = (120.0 * rng.unit() - 60.0, 44.0 * rng.unit() - 22.0);
+                let (angle, slope) = (x / 4.0, 0.15 / 4.0);
+                out.push(Point3D::new([x, y, 0.15 * angle.sin() + 0.03 * rng.normal()]).with_normal(Vec3::new(-slope * angle.cos(), 0.0, 1.0).normalize().to_array()));
+            }
+            for _ in 0..3_000 {
+                let (t, z) = (rng.unit() - 0.5, -8.0 * rng.unit());
+                for (n, half, along) in [(Vec3::X, 60.0, Vec3::Y * 44.0), (-Vec3::X, 60.0, Vec3::Y * 44.0), (Vec3::Y, 22.0, Vec3::X * 120.0), (-Vec3::Y, 22.0, Vec3::X * 120.0)] {
+                    out.push(Point3D::new((n * half + along * t + Vec3::Z * z).to_array()).with_normal(n.to_array()));
+                }
+            }
+            out
+        };
+        let mut app = app();
+        app.settings.whole_scene = true;
+        add_fixed_pass(&mut app, 1, bar(1), Transform::default());
+        add_fixed_pass(&mut app, 2, bar(2), Transform::default());
+        app.stage = Stage::Align;
+        app.selection = Some(Node::Pass(2));
+        open(&mut app, Tool::Flip(2));
+        app.hand.as_mut().unwrap().flip_axis = 2;
+        apply(&mut app);
+        let p = app.align_preview.as_ref().expect("a proposal");
+        assert!(matches!(p.hand, Some(HandResult::Fitted { .. })) && !close(&p.alignment.transform, &Transform::default(), 50.0), "premise: turned over, {}", app.status);
+        assert_ne!(p.verdict(), Verdict::Good);
+        assert!(app.status.contains("where it was") && app.tone == Tone::Warning, "{}", app.status);
+        assert!(card_text(&mut app).contains("where it was"));
+        // Next Placement goes back there.
+        app.next_placement();
+        assert!(close(&app.align_preview.as_ref().unwrap().alignment.transform, &Transform::default(), 1.0));
+    }
+
     /// Item 5: a project written before the new key.
     #[test]
     fn a_project_without_the_by_hand_key_opens_as_before() {
@@ -1041,15 +1140,22 @@ mod tests {
         let p = app.align_preview.as_ref().expect("a proposal");
         assert_eq!(p.hand, Some(HandResult::Fitted { doubt: None }), "{}", app.status);
         assert_ne!(p.alignment.quality.verdict(), Verdict::Poor, "premise: a quarter turn off, and nothing contradicts it");
-        assert!(!close(&p.alignment.transform, &Transform::default(), 20.0) && p.verdict() != Verdict::Good && p.placements.len() == 2);
+        assert!(!close(&p.alignment.transform, &Transform::default(), 20.0) && p.verdict() != Verdict::Good);
+        // Every rival is offered, the strongest first.
+        let (n, ratios) = (p.placements.len(), p.placements[1..].iter().map(|o| o.score_ratio).collect::<Vec<_>>());
+        assert!(n >= 2 && ratios.windows(2).all(|w| w[0] >= w[1]) && ratios.iter().all(|r| *r >= 0.7), "{ratios:?}");
+        eprintln!("{ratios:?}");
         assert!(app.status.contains("another placement fits") && app.tone == Tone::Warning, "{}", app.status);
         let text = card_text(&mut app);
-        assert!(text.contains("Ambiguous · another placement fits") && text.contains("1 of 2 · nearest to yours"), "{text}");
+        assert!(text.contains("Ambiguous · another placement fits") && text.contains(&format!("1 of {n} · nearest to yours")), "{text}");
         app.next_placement();
         let p = app.align_preview.as_ref().unwrap();
         assert!(close(&p.alignment.transform, &Transform::default(), 0.5) && p.verdict() != Verdict::Good, "{}", app.status);
         assert!(card_text(&mut app).contains("Another place that fits"));
-        app.next_placement();
+        for _ in 1..n {
+            app.next_placement();
+        }
+        assert_eq!(app.align_preview.as_ref().unwrap().shown, 0);
         app.accept_preview();
         let state = pass_state(&app, 2);
         assert!(state.doubt().is_some_and(|d| !d.by_hand && d.ratio.is_some()) && state.verdict() != Some(Verdict::Good), "{state:?}");

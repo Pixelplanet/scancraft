@@ -818,6 +818,15 @@ pub struct AlignAmbiguity {
     pub rival: scancraft_align::Alignment,
     /// How far the rival lies from the best placement.
     pub agreement: scancraft_align::Agreement,
+    /// Flip: the rival is the place the pass came from.
+    pub before: bool,
+}
+
+impl AlignAmbiguity {
+    /// "another placement fits almost as well (84 %)", or that it did where it was.
+    pub fn words(&self) -> String {
+        if self.before { crate::project::was_words(self.ratio) } else { format!("another placement {}", crate::project::rival_words(Some(self.ratio))) }
+    }
 }
 
 /// One placement `align_robust` offered for a pass: the best result, a feature run that found

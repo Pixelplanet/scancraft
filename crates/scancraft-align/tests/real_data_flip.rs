@@ -14,7 +14,8 @@
 //! For a closer look: `SCANCRAFT_FLIP_WAY` (how the part is taken out, a comma list of `cleaned`, `fused`,
 //! `cut`, `isolated`; default `cleaned`), `SCANCRAFT_FLIP_ALL=1` (also wrong poses that were fitted first,
 //! and each pass onto the two others), `SCANCRAFT_FLIP_PAIR=2-1` (only R3 onto R2; `0-21`: R1 onto R3 and
-//! R2), `SCANCRAFT_FLIP_LIST=1` (every fit the tool tried).
+//! R2), `SCANCRAFT_FLIP_LIST=1` (every fit the tool tried and
+//! every other placement it offers).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -197,14 +198,16 @@ struct Tally {
     runs: usize,
     right: usize,
     right_good: usize,
-    /// Not right, but the other placement offered is.
+    /// Not right, but the other placement offered first is.
     right_second: usize,
+    /// Not right, but one of the other placements offered is.
+    right_offered: usize,
     wrong_good: usize,
 }
 
 impl Tally {
     fn line(&self, what: &str) -> String {
-        format!("{what}: {} runs, {} right first ({} of them Good), {} right as the other placement, {} wrong but Good", self.runs, self.right, self.right_good, self.right_second, self.wrong_good)
+        format!("{what}: {} runs, {} right first ({} of them Good), {} right as the first other placement and {} among all offered, {} wrong but Good", self.runs, self.right, self.right_good, self.right_second, self.right_offered, self.wrong_good)
     }
 }
 
@@ -224,6 +227,7 @@ fn flip(s: &Setup, from: usize, targets: &[usize], model: &[PassCloud], own: &Pa
     tally.right += usize::from(ok);
     tally.right_good += usize::from(ok && good);
     tally.right_second += usize::from(!ok && rival.is_some_and(|(e, _)| right(&e)));
+    tally.right_offered += usize::from(!ok && r.rivals.iter().any(|o| right(&error(&o.found.rival.alignment.transform))));
     tally.wrong_good += usize::from(!ok && good);
     let kept = match r.outcome {
         HandOutcome::Fitted => String::new(),
@@ -241,6 +245,9 @@ fn flip(s: &Setup, from: usize, targets: &[usize], model: &[PassCloud], own: &Pa
         q.score(),
     );
     if std::env::var_os("SCANCRAFT_FLIP_LIST").is_some() {
+        for o in &r.rivals {
+            eprintln!("        offered {} at {:.2}{}", show(&error(&o.found.rival.alignment.transform)), o.found.ratio, if o.before { " (where it was)" } else { "" });
+        }
         for c in std::iter::once(&r.hand).chain(&r.tried) {
             let q = &c.alignment.quality;
             eprintln!(
@@ -368,6 +375,25 @@ fn flip_from_a_half_turn_about_each_axis() {
                 assert!(10 * same.right >= 8 * same.runs, "{same:?}");
             }
         }
+    }
+}
+
+/// The pass stood right and is flipped away about each axis: every result is wrong, none may read Good.
+#[test]
+#[ignore = "needs the Revo scans (SCANCRAFT_ALIGN_DATA)"]
+fn a_flip_of_a_pass_that_stands_right_is_never_good() {
+    let Some(files) = files() else { return eprintln!("{SKIPPED}") };
+    for (name, s) in setups(&files) {
+        let mut tally = Tally::default();
+        for (from, to) in PAIRS {
+            let own = pass_axes(&s.passes[from].cloud).expect("axes");
+            eprintln!("{} onto {}", s.passes[from].name, s.passes[to].name);
+            for axis in 0..3 {
+                flip(&s, from, &[to], &s.model(&[to]), &own, &s.truth(from, to), axis, "stood right", &mut tally);
+            }
+        }
+        eprintln!("{}", tally.line(&format!("TALLY {name}, stood right")));
+        assert_eq!((tally.right, tally.wrong_good), (0, 0), "{name}: {tally:?}");
     }
 }
 

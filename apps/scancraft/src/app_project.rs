@@ -1185,7 +1185,8 @@ impl ScanCraftApp {
                         let quality = r.qualities.iter().find(|(q, _)| q == id).map(|(_, q)| *q);
                         // A weakness the aligner found is not one of the pairwise numbers Refine
                         // All re-measures: the pass still sits in the same flat valley, so the
-                        // flag survives the re-fit (else it would read Good again).
+                        // flag survives the re-fit (else it would read Good again). A doubt over the
+                        // faces is measured at a pose: the refinement measured it again.
                         let weak = self.passes.iter().find(|p| p.id == *id).and_then(|p| p.meta.alignment.quality()).is_some_and(|q| q.weak);
                         let quality = quality.map(|q| scancraft_align::Quality { weak, ..q });
                         // Refining does not decide between symmetric placements: a doubt stays.
@@ -1248,6 +1249,8 @@ impl ScanCraftApp {
             .filter(|p| p.meta.alignment.doubt().is_none() && p.meta.alignment.quality().is_some_and(|q| q.weak))
             .map(|p| p.name.clone())
             .collect();
+        // Placed by hand where the overlap does not show the same surface.
+        let faces: Vec<(String, scancraft_align::FaceDoubt)> = self.passes.iter().filter(|p| p.meta.alignment.doubt().is_none()).filter_map(|p| Some((p.name.clone(), p.meta.alignment.quality()?.faces?))).collect();
         let mut parts = Vec::new();
         if !ambiguous.is_empty() {
             parts.push(format!("another placement fits almost as well for {}", ambiguous.join(", ")));
@@ -1272,10 +1275,11 @@ impl ScanCraftApp {
             let is = if weak.len() == 1 { "is" } else { "are" };
             parts.push(format!("{} {is} held only weakly by the overlap", weak.join(", ")));
         }
+        parts.extend(faces.iter().map(|(name, d)| format!("{name} {}", crate::project::face_doubt_words(*d))));
         if parts.is_empty() {
             return None;
         }
-        let it = if ambiguous.len() + alternatives.len() + weak.len() + weak_walls.len() + below_weak_walls.len() + by_hand.len() == 1 { "it" } else { "them" };
+        let it = if faces.len() + ambiguous.len() + alternatives.len() + weak.len() + weak_walls.len() + below_weak_walls.len() + by_hand.len() == 1 { "it" } else { "them" };
         Some(format!("{} · check {it} before Merge", parts.join("; ")))
     }
 
@@ -1435,6 +1439,11 @@ impl ScanCraftApp {
                 let then = next.map(|n| format!(". Next: {n}")).unwrap_or_default();
                 self.say(Tone::Warning, format!("{what} · check it before Merge{then}"));
             }
+            // Nothing else fits as well, but the overlap does not show the same surface: no success.
+            (None, Some(next)) if preview.alignment.quality.faces.is_some() => {
+                let what = preview.alignment.quality.faces.map(crate::project::face_doubt_words).unwrap_or_default();
+                self.say(Tone::Warning, format!("Aligned {name}{wall_note}; it {what} · check it before Merge. Next: {next}"));
+            }
             (None, Some(n)) => self.say(Tone::Success, format!("Aligned {name}{wall_note}. Next: {n}")),
             // Every pass is placed, but others may still be guesses: check those before Merge.
             (None, None) => match self.guesses_status() {
@@ -1467,6 +1476,8 @@ impl ScanCraftApp {
             .filter(|p| p.meta.alignment.is_placed())
             .map(|p| (p.id, p.meta.transform, true, p.meta.alignment == AlignState::Reference, p.source(), p.mask.clone()))
             .collect();
+        // The refinement does not judge which face lies on which: measured again where that was in doubt.
+        let faces: Vec<u32> = self.passes.iter().filter(|p| p.meta.alignment.quality().is_some_and(|q| q.faces.is_some())).map(|p| p.id).collect();
         let whole_scene = self.settings.whole_scene;
         self.clear_previews();
         self.spawn_job("Refining all alignments", move || {
@@ -1475,7 +1486,10 @@ impl ScanCraftApp {
                 Err(e) => return JobResult::Failed(e),
             };
             match alignment::refine_passes(&inputs) {
-                Some(outcome) => JobResult::Refined(Box::new(outcome)),
+                Some(mut outcome) => {
+                    alignment::measure_faces(&inputs, &mut outcome, &faces);
+                    JobResult::Refined(Box::new(outcome))
+                }
                 None => JobResult::NoChange("No passes overlap enough to refine".into()),
             }
         });

@@ -29,12 +29,14 @@ pub struct Index {
 /// Search state for [`Index::nearest_n`]: the best `k` so far, nearest first.
 struct Best {
     k: usize,
+    /// Nothing at this squared distance or beyond is of interest.
+    limit: f32,
     found: Vec<(f32, usize)>,
 }
 
 impl Best {
     fn bound(&self) -> f32 {
-        if self.found.len() < self.k { f32::INFINITY } else { self.found[self.k - 1].0 }
+        if self.found.len() < self.k { self.limit } else { self.found[self.k - 1].0 }
     }
 
     fn offer(&mut self, d: f32, i: usize) {
@@ -72,6 +74,17 @@ impl Index {
         self.nearest_n(p, 1).first().copied()
     }
 
+    /// [`Index::nearest`], looking no further than `max_sq` (a squared distance): far quicker for a
+    /// point with nothing near it, which else visits most of the tree.
+    pub fn nearest_within(&self, p: Vec3, max_sq: f32) -> Option<(f32, usize)> {
+        if self.points.is_empty() {
+            return None;
+        }
+        let mut best = Best { k: 1, limit: max_sq.next_up(), found: Vec::with_capacity(2) };
+        self.search(0, self.order.len(), p, &mut best);
+        best.found.first().copied()
+    }
+
     /// Indices of the points within `radius`.
     pub fn within(&self, p: Vec3, radius: f32) -> Vec<usize> {
         let mut out = Vec::new();
@@ -84,7 +97,7 @@ impl Index {
         if k == 0 || self.points.is_empty() {
             return Vec::new();
         }
-        let mut best = Best { k, found: Vec::with_capacity(k + 1) };
+        let mut best = Best { k, limit: f32::INFINITY, found: Vec::with_capacity(k + 1) };
         self.search(0, self.order.len(), p, &mut best);
         best.found
     }
@@ -281,6 +294,9 @@ mod tests {
             let (d, i) = index.nearest(q).expect("non-empty");
             assert_eq!(d, pts[i].distance_squared(q));
             assert_eq!(d, brute[0], "nearest");
+            assert_eq!(index.nearest_within(q, d), Some((d, i)), "the limit itself is within it");
+            assert_eq!(index.nearest_within(q, 2.0 * d + 1.0), Some((d, i)));
+            assert!(d == 0.0 || index.nearest_within(q, 0.99 * d).is_none());
             let knn = index.nearest_n(q, 7);
             assert_eq!(knn.iter().map(|n| n.0).collect::<Vec<_>>(), brute[..7].to_vec(), "7 nearest");
             let r = 1.3;

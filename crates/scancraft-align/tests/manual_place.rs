@@ -16,8 +16,9 @@ use scancraft_align::cloud::Rng;
 use scancraft_align::synthetic::{object, pass, ring, thin_sheet_passes, SheetKind};
 use scancraft_align::{
     align_robust, align_two_sides, compose, fit_from, half_turn, left_placement, measure_placement, nudge, pass_axes, probe, rigid, rotation_angle, Agreement, HandFitConfig, HandLimits, HandOutcome, LeftBecause, Oriented, PassAxes, PassCloud, Plane,
-    RobustConfig, TwoSidesConfig, Verdict, WallThickness,
+    RobustConfig, TwoSidesConfig, Verdict, WallThickness, FaceDoubt,
 };
+use scancraft_align::quality::{SAME_SURFACE_NOISE_MAX_MM, SAME_SURFACE_NOISE_MM};
 use scancraft_core::Transform;
 
 // The plate of `turned_over_plate.rs`.
@@ -525,6 +526,110 @@ fn one_face_laid_on_the_other_is_never_good() {
     assert_eq!(c.verdict(), Verdict::Good);
 }
 
+/// The pass stood right and the flip was a mistake. Whatever comes out is wrong, and the place it came
+/// from has to be named as fitting as well: it is the one placement the other axes do not give.
+#[test]
+fn a_flip_of_a_pass_that_stood_right_is_never_good() {
+    let (source, target, truth) = (bar(81, true, false, 0.15, 0.15), bar(82, true, true, 0.15, 0.15), Transform::default());
+    let own = pass_axes(&source).expect("axes");
+    let mut looks_good = 0;
+    for axis in 0..3 {
+        let r = fit_from(&source, std::slice::from_ref(&target), &half_turn(&truth, own.axes[axis], own.centre), Some(&truth), &HandFitConfig::flipped()).expect("enough points");
+        let c = r.fitted.expect("fitted");
+        let end = error(&c.alignment.transform, &truth, &source);
+        let was = r.rivals.iter().find(|r| r.before).expect("the place it came from is a rival");
+        let was_off = error(&was.found.rival.alignment.transform, &truth, &source);
+        eprintln!("axis {axis}: {end:?} {:?}, where it was {:.2} at {was_off:?}, strongest {:?}", c.verdict(), was.found.ratio, r.ambiguity.map(|a| a.ratio));
+        assert!(end.0 > 170.0, "premise: turned over, {end:?}");
+        assert!(r.ambiguity.is_some() && r.rival_is_before() && was.found.ratio > 0.9 && was_off.0 < 0.5 && was_off.1 < 0.5, "axis {axis}: {was_off:?}");
+        looks_good += usize::from(c.verdict() == Verdict::Good);
+    }
+    assert!(looks_good > 0, "premise: by itself a wrong flip can look Good");
+}
+
+/// The two faces of a sheet fit each other in more than one half turn. After a flip nothing that faces
+/// the same way says which it is; Move / Turn leaves the face to the user, and Two Sides asks for it.
+#[test]
+fn a_flip_held_only_through_the_wall_is_in_doubt_and_a_move_is_not() {
+    let (top, bottom, pose) = thin_sheet_passes(SheetKind::VFold, 3.7, 0.06, 4.0, 11);
+    let truth = pose.inverse();
+    let own = pass_axes(&bottom).expect("axes");
+    let before = half_turn(&truth, own.axes[0], own.centre);
+    let fit = |before: Option<&Transform>, config: &HandFitConfig| fit_from(&bottom, std::slice::from_ref(&top), &truth, before, config).expect("enough points").fitted.expect("fitted");
+    let flipped = fit(Some(&before), &HandFitConfig::flipped());
+    eprintln!("{} / {} pairs, {:?}", flipped.fine.pairs, flipped.reverse_fine.pairs, flipped.alignment.quality);
+    assert_eq!(flipped.alignment.quality.faces, Some(FaceDoubt::TooLittle));
+    assert_ne!(flipped.verdict(), Verdict::Good);
+    let moved = fit(None, &HandFitConfig::moved());
+    assert_eq!(moved.alignment.quality.faces, None);
+}
+
+/// Two scans of the two faces of a sheet also share a bit of its rim, where both are poor. That scatter
+/// says nothing about a placement the faces hold (the real shell: 0.44 mm over 349 rim pairs, 0.6 mm
+/// from the markers).
+#[test]
+fn a_ragged_rim_is_no_doubt_about_a_placement_the_faces_hold() {
+    let r = rim(0.9);
+    assert_eq!(r.0, None);
+    // After a flip it stays in doubt: a rim, ragged or clean, does not tell the half turns apart.
+    assert!(matches!(r.1, Some(FaceDoubt::Differ(_))), "{:?}", r.1);
+    assert_eq!(rim(0.03), (None, Some(FaceDoubt::TooLittle)));
+}
+
+/// [`scancraft_align::Quality::faces`] of a sheet whose two scans share a rim this ragged: (after Move /
+/// Turn, after a flip).
+fn rim(ragged_mm: f32) -> (Option<FaceDoubt>, Option<FaceDoubt>) {
+    let (mut top, mut bottom, pose) = thin_sheet_passes(SheetKind::VFold, 3.7, 0.06, 4.0, 11);
+    let (truth, middle) = (pose.inverse(), pass_axes(&top).expect("axes").centre);
+    let mut rng = Rng::new(5);
+    let edge = top.points.iter().map(|p| p.0.x).fold(f32::NEG_INFINITY, f32::max);
+    for _ in 0..1500 {
+        let mut at = || Vec3::new(edge + ragged_mm * rng.normal(), middle.y + 60.0 * (rng.unit() - 0.5), middle.z + 12.0 * (rng.unit() - 0.5));
+        top.points.push((at(), Vec3::X));
+        bottom.points.push((pose.transform_point3(at()), pose.rotation * Vec3::X));
+    }
+    let own = pass_axes(&bottom).expect("axes");
+    let before = half_turn(&truth, own.axes[0], own.centre);
+    let faces = [None, Some(&before)].map(|before| {
+        let c = fit_from(&bottom, std::slice::from_ref(&top), &truth, before, &if before.is_some() { HandFitConfig::flipped() } else { HandFitConfig::moved() }).expect("enough points").fitted.expect("fitted");
+        let (q, end) = (c.alignment.quality, error(&c.alignment.transform, &truth, &bottom));
+        eprintln!("rim: {end:?} {} pairs {:.3}, wall {:?}, {:?}", c.fine.pairs, c.fine.noise_mm.max(c.reverse_fine.noise_mm), q.wall().map(|w| w.pairs), q.faces);
+        // (The sheet may slide along its crease; the rim holds that only roughly.)
+        assert!(end.0 < 0.5 && end.1 < 4.0, "{end:?}");
+        assert!(c.fine.pairs.min(c.reverse_fine.pairs) >= 100 && q.wall().is_some_and(|w| w.pairs > c.fine.pairs), "premise: a rim beside a wall");
+        assert_eq!(c.fine.noise_mm > 0.5, ragged_mm > 0.5, "premise: {:.3}", c.fine.noise_mm);
+        q.faces
+    });
+    (faces[0], faces[1])
+}
+
+/// Two noisy scans of one face scatter more than two good ones of different faces may. Judged by their
+/// own noise they show the same surface; but no noise excuses more than
+/// `SAME_SURFACE_NOISE_MAX_MM`.
+#[test]
+fn a_noisy_scan_is_judged_by_its_own_noise() {
+    let noisy = |pass: PassCloud, seed: u64| {
+        let mut rng = Rng::new(seed);
+        PassCloud { points: pass.points.into_iter().map(|(p, n)| (p + n * (0.62 * rng.normal()), n)).collect(), ..pass }
+    };
+    let (a, b, other) = (noisy(bar(91, true, false, 1.5, 1.2), 1), noisy(bar(92, true, false, 1.5, 1.2), 2), noisy(bar(93, false, true, 1.5, 1.2), 3));
+    let own = pass_axes(&a).expect("axes");
+    let noise = |pass: &PassCloud| {
+        let points = scancraft_align::cloud::downsample(&pass.points, 1.5);
+        scancraft_align::quality::own_noise(&points, &scancraft_align::cloud::Index::new(points.iter().map(|p| p.0).collect()), 1.5)
+    };
+    eprintln!("own noise {:.3} and {:.3} of a noisy scan, {:.3} of a good one", noise(&a), noise(&b), noise(&bar(91, true, false, 1.5, 1.2)));
+    let right = Transform::default();
+    let moved = |target: &PassCloud, start: &Transform| fit_from(&a, std::slice::from_ref(target), start, None, &HandFitConfig::moved()).expect("enough points").fitted.expect("fitted");
+    let c = moved(&b, &right);
+    eprintln!("same face: {:?} {:.3}/{:.3} {:?}", c.verdict(), c.fine.noise_mm, c.reverse_fine.noise_mm, c.alignment.quality.faces);
+    assert!(c.fine.noise_mm > SAME_SURFACE_NOISE_MM, "premise: noisier than the floor, {:.3}", c.fine.noise_mm);
+    assert_eq!((c.alignment.quality.faces, c.verdict()), (None, Verdict::Good));
+    let c = moved(&other, &half_turn(&right, own.axes[0], Vec3::ZERO));
+    eprintln!("other face: {:?} {:.3}/{:.3} {:?}", c.verdict(), c.fine.noise_mm, c.reverse_fine.noise_mm, c.alignment.quality.faces);
+    assert!(matches!(c.alignment.quality.faces, Some(FaceDoubt::Differ(mm)) if mm > SAME_SURFACE_NOISE_MAX_MM), "{:?}", c.alignment.quality.faces);
+}
+
 /// What the extra starts of a flip are for: the search had also turned the plate in its own plane,
 /// and the middle of its box is a few mm off in height.
 #[test]
@@ -693,6 +798,9 @@ fn the_real_shell_is_placed_as_two_sides() {
     eprintln!("Two Sides:  {:?} from the verified transform, {:?} from the markers, {:?}, {:?}, free {:.2} mm, weak {}, ambiguity {:?}, {hand_s:.1} s", h.0, h.1, r.best.verdict(), r.wall(), r.free_mm, r.weak(), r.ambiguity.map(|a| a.ratio));
     assert!(h.0 .0 < 2.0 && h.0 .1 < 4.0, "{:?} from the verified transform", h.0);
     assert!((2.5..=3.5).contains(&r.wall().thickness_mm), "wall {:.2} mm", r.wall().thickness_mm);
+    // The faces hold it; the few pairs along the rim, where scans are at their worst, are no reason to
+    // doubt it.
+    assert!(r.best.verdict() == Verdict::Good && !r.weak(), "a right placement is called a guess: {:?}", r.best.alignment.quality);
     assert!(h.0 .0 <= a.0 .0 + 0.05 && h.0 .1 <= a.0 .1 + 0.1, "farther off than Align Pass: {:?} against {:?}", h.0, a.0);
 }
 
