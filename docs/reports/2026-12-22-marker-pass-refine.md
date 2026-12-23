@@ -9,6 +9,7 @@ axis, no constant speed, no motion model. The result is refused unless it predic
 has not seen better than the pass's own map does. The app is not changed; section 8 lists what an
 app step needs. The check was made stricter after an independent review (section 12); the numbers here are those after it.
 **Update the same day (section 13):** three recorded passes could not be solved. The solver and the handling of stored frames without sightings were changed.
+**Review of that update, 2026-12-23 (section 14):** all three are solved now, two of them are refined, the third is left as scanned.
 
 ## 1. Result in short
 
@@ -372,16 +373,18 @@ nothing contradicts it. For the app step: show joined stickers to the user befor
 
 ## 13. 2026-12-22, later: why three recorded passes were not solved, and the fix
 
-Branch `agent/refine-converge` (base `ef35582`). Of ten recorded passes the refinement had improved four, left two alone ("no clear improvement") and one with three stickers only, and refused
+Corrected on 2026-12-23 after an independent review; section 14 says what was wrong. Branch `agent/refine-converge` (base `ef35582`). Of ten recorded passes the refinement had improved four, left two alone ("no clear improvement") and one with three stickers only, and refused
 the three that matter most with "The sticker positions could not be solved". The recordings stay private and are called A to J here. A, B and C are the three.
 A to G were scanned by hand, H to J on a turntable. F is Full-field HD, all others are Cross Lines. B shows one side of a thin bent part, C and D the other side.
 
 ### In short
 
 - **Cause:** the outlier rule left a few stickers and frames with almost nothing to hold them, and the solver kept solving for them. They never came to rest, so nothing counted as solved.
-- **Fix:** such stickers and frames are taken out of the solution and follow the rest. All passes now settle in 11 to 19 rounds. The limit of 30 rounds is unchanged, and so is every limit of the hold-out check.
+- **Fix:** such stickers and frames are taken out of the solution and follow the rest. All passes now settle in 11 to 19 rounds. The limit of 30 rounds is unchanged, and so is the hold-out check. A second check was added on top; it can only refuse.
 - **A second fault came to light:** stored frames without sightings on record took over the small errors of their neighbours. That made the surface of B, C and J thicker than before. They now get the middle value of the 21 nearest corrections.
-- **Result:** A, B, C and J are now refined, and each agrees better with an independent scan or list of stickers than before. The gain of C is small.
+- **Result:** A, B and J are now refined. **C is solved, but stays as it was scanned:** the hold-out check refuses it by 0.0025 mm.
+- **Is it better?** A and J agree better with independent scans. For B there is no scan of the same side. Its surface is thinner and it agrees better with the stickers of D, with those of C hardly.
+- **The verdict for J is a close one:** with other cuts of the pass the check would refuse it. The independent scan speaks for it.
 
 ### Cause
 
@@ -401,19 +404,30 @@ taken sightings away. This is no slow but healthy approach, so more rounds would
 - After every outlier step, frames with fewer than 3 kept stickers or with stickers nearly on a line (under 5 mm), and stickers with fewer than 3 kept sightings, are left out.
   From round 8 on they do not come back. Frames follow by their own fit, stickers sit at the middle of their sightings.
 - When a step fails after the first rounds, it is tried once with the full curvature of the weights before the damping rises for all.
-- **The hold-out check also judges the stickers that were left out**, where at least 3 of their sightings agree. Otherwise leaving out what fits badly would look like a gain.
+- **The hold-out check itself is unchanged.** It judges the stickers of the solution. On top of it, the same check is made once more with the stickers
+  judged too that the solution left out, where at least 3 of their sightings agree. Otherwise leaving out what fits badly would look like a gain. **Both must be passed**, so the second can only refuse.
 
 | Pass | rounds before | now | hidden stickers, 5 frames left out, median / 95 % mm | a quarter left out, median / 95 % mm | result |
 | --- | --- | --- | --- | --- | --- |
 | A | 30, not solved | 12 | 0.0611 -> 0.0446 / 0.2569 -> 0.2261 | 0.0611 -> 0.0487 / 0.2574 -> 0.2325 | **refined** |
 | B | 30, not solved | 11 | 0.0463 -> 0.0294 / 0.1530 -> 0.1151 | 0.0464 -> 0.0367 / 0.1542 -> 0.1260 | **refined** |
-| C | 30, not solved | 16 | 0.0396 -> 0.0292 / 0.2387 -> 0.2156 | 0.0405 -> 0.0363 / 0.1820 -> 0.1860 | **refined, only just** (the last value may be 0.1866 at most) |
-| D | 17 | 18 | 0.0655 -> 0.0371 / 0.1934 -> 0.1582 | 0.0665 -> 0.0468 / 0.1853 -> 0.1751 | refined, as before |
+| C | 30, not solved | 16 | 0.0391 -> 0.0288 / 0.2026 -> 0.1836 | 0.0402 -> 0.0362 / 0.1766 -> **0.1836** (0.1811 allowed) | solved, **refused**: no clear improvement |
+| D | 17 | 18 | 0.0654 -> 0.0371 / 0.1921 -> 0.1574 | 0.0662 -> 0.0466 / 0.1832 -> 0.1711 | refined, as before |
 | E | 21 | 19 | 0.0832 -> 0.0405 / 0.2322 -> 0.1669 | 0.0839 -> 0.0491 / 0.2292 -> 0.1846 | refined, as before |
 | F | 17 | 17 | 0.0578 -> 0.0309 / 0.1901 -> 0.1028 | 0.0576 -> 0.0347 / 0.1791 -> 0.1428 | refined, as before |
-| G | 21 | 18 | 0.0754 -> 0.0560 / 0.3239 -> 0.3628 | 0.0753 -> 0.0583 / 0.3140 -> 0.2777 | refused, as before (no clear improvement) |
-| H | 20 | 11 | 0.0937 -> 0.0566 / 0.2854 -> 0.1633 | 0.0971 -> 0.0716 / 0.3113 -> 0.2281 | refined, as before |
-| J | 26 | 16 | 0.1112 -> 0.0567 / 0.4248 -> 0.3085 | 0.1121 -> 0.0704 / 0.4541 -> 0.4562 | **refined** (was "no clear improvement") |
+| G | 21 | 18 | 0.0720 -> 0.0529 / 0.2840 -> 0.2501 | 0.0753 -> 0.0583 / 0.3140 -> 0.2777 | refused, as before, but now only by the second check |
+| H | 20 | 11 | 0.0935 -> 0.0565 / 0.2831 -> 0.1612 | 0.0971 -> 0.0716 / 0.3113 -> 0.2281 | refined, as before |
+| J | 26 | 16 | 0.1112 -> 0.0567 / 0.4248 -> 0.3085 | 0.1071 -> 0.0664 / 0.4634 -> 0.4242 | **refined** (was "no clear improvement") |
+
+With the left-out stickers judged as well, 95 % value in mm, where it differs:
+
+| Pass | 5 frames left out | a quarter left out |
+| --- | --- | --- |
+| C | 0.2387 -> 0.2156 | 0.1820 -> 0.1860 (0.1866 allowed) |
+| D | 0.1934 -> 0.1582 | 0.1853 -> 0.1751 |
+| G | 0.3239 -> **0.3628** (0.3313 allowed) | the same |
+| H | 0.2854 -> 0.1633 | the same |
+| J | the same | 0.4541 -> 0.4562 (0.4642 allowed) |
 
 Pass I has only 3 stickers and is still refused. D, E, F and H get the same stickers as before: 0.0008, 0.0011, below 0.0001 and 0.0002 mm RMS apart, 0.007 mm at most.
 
@@ -435,7 +449,10 @@ They now get the middle value of the 21 nearest corrections in time: the drift s
 | simulator against the truth, every fifth record removed, 15 passes, among them those the rule was chosen with | 0.383 | 0.284 | 0.274 |
 | the same, 14 passes with other noise | 0.300 | 0.202 | 0.196 |
 
-- **Leaving them untouched** would be a little better still in B, C, E and J, but with real drift it is much worse: up to 0.79 instead of 0.24 mm in the simulator.
+- **Leaving them untouched would have been better in four of the five real passes** (B, C, E, J). The new rule only does less harm there than the old one. It stays because with
+  real drift "untouched" is much worse: up to 0.79 instead of 0.24 mm in the simulator, and a pass does not say beforehand which kind it is.
+- **No limit on time.** The 21 corrections can lie seconds away. Such a limit was tried and not taken (section 14). `AppliedReport::far` counts the frames with no solved frame within a second:
+  99 of 340 in J, 15 of 25 in F, 2 in D, 1 in B, none in the others.
 - **Worse with the new rule:** all five simulated circles by hand (for example 0.225 -> 0.288 and 0.258 -> 0.345 mm), where the drift changes quickly.
 - **Tried and dropped:** keeping the sightings of these frames too. Their stickers lie 3 mm (median) from where the stored pose puts them, so they
   are frames the tracker rightly did not trust. In C the median distance to D got better (0.101 -> 0.096 mm), but the 90 % value worse (0.437 -> 0.544 mm).
@@ -448,14 +465,14 @@ Thickness of the surface, median / 90 % in mm:
 | --- | --- | --- | --- |
 | A | 0.084 / 0.209 | (no such frames) | **0.054 / 0.122** |
 | B | 0.097 / 0.178 | 0.102 / 0.200 | **0.079 / 0.156** |
-| C | 0.214 / 0.358 | 0.246 / 0.428 | **0.203 / 0.341** |
+| C, if it were taken | 0.214 / 0.358 | 0.246 / 0.428 | 0.203 / 0.341 |
 | J | 0.388 / 0.619 | 0.410 / 0.639 | **0.371 / 0.614** |
 | D | 0.162 / 0.253 | 0.121 / 0.203 | 0.119 / 0.200 |
 | E | 0.107 / 0.228 | 0.073 / 0.159 | 0.071 / 0.152 |
 | F | 0.465 / 0.646 | 0.460 / 0.645 | 0.460 / 0.645 |
 | H | 0.125 / 0.293 | 0.055 / 0.152 | 0.055 / 0.152 |
 
-A thinner cloud can still be a wrong one, so each newly refined pass was laid on a scan that knows nothing of it. Distances in mm, median / 90 % / RMS:
+A thinner cloud can still be a wrong one, so each newly solved pass was laid on a scan that knows nothing of it. Distances in mm, median / 90 % / RMS:
 
 | Compared | before | after |
 | --- | --- | --- |
@@ -463,30 +480,35 @@ A thinner cloud can still be a wrong one, so each newly refined pass was laid on
 | A on scan 3 (whole scene) | 0.062 / 0.208 / 0.133 | 0.049 / 0.151 / 0.099 |
 | A on scan 2 (fused) | 0.063 / 0.180 / 0.139 | 0.060 / 0.170 / 0.133 |
 | A on scan 3 (fused, part only) | 0.044 / 0.148 / 0.107 | 0.025 / 0.121 / 0.094 |
-| C on D as scanned (same side of the part) | 0.101 / 0.437 / 0.281 | 0.097 / 0.427 / 0.273 |
-| D on C, both as scanned, then both refined | 0.091 / 0.303 / 0.198 | 0.066 / 0.237 / 0.168 |
-| J on H as scanned (same objects) | 0.354 / 0.954 / 0.561 | 0.287 / 0.883 / 0.511 |
-| J on H, both as scanned, then both refined | 0.354 / 0.954 / 0.561 | 0.231 / 0.864 / 0.487 |
+| J on H as scanned (same objects), only J refined | 0.354 / 0.954 / 0.561 | 0.287 / 0.883 / 0.511 |
+| J on H, both refined | 0.354 / 0.954 / 0.561 | 0.231 / 0.864 / 0.487 |
+| D on C as scanned (same side of the part), only D refined: what the check allows | 0.091 / 0.303 / 0.198 | 0.068 / 0.237 / 0.172 |
+| D on C, if C were taken too | 0.091 / 0.303 / 0.198 | 0.066 / 0.237 / 0.168 |
+| C on D as scanned, if C were taken | 0.101 / 0.437 / 0.281 | 0.097 / 0.427 / 0.273 |
 
-Stickers seen by two scans, after one best fit, RMS in mm:
+Stickers seen by two scans, after one best fit, RMS / median in mm. Only the second column shows what refining the first pass does by itself:
 
-| Compared | before | after |
-| --- | --- | --- |
-| A and Revo's marker lists 1 / 2 / 3 (50-55 stickers) | 0.272 / 0.234 / 0.174 | 0.250 / 0.212 / 0.146 |
-| B and C (20) | 0.216 | 0.213 |
-| B and D (29) | 0.228 | 0.192 |
-| C and D (51) | 0.120 | 0.081 |
-| E and F (43) | 0.283 | 0.182 |
-| J and H (11) | 0.514 | 0.215 |
+| Compared | as scanned | only the first refined | only the second refined | both |
+| --- | --- | --- | --- | --- |
+| **B** and D (29 stickers) | 0.228 / 0.139 | 0.213 / 0.115 | 0.205 / 0.081 | 0.192 / 0.076 |
+| **B** and C (20) | 0.216 / 0.098 | **0.229** / 0.091 | 0.204 / 0.092 | 0.213 / 0.085 |
+| **J** and H (11) | 0.514 / 0.455 | 0.371 / 0.245 | 0.363 / 0.371 | 0.215 / 0.161 |
+| C and D (51) | 0.120 / 0.084 | 0.107 / 0.089 | 0.100 / 0.055 | 0.081 / 0.050 |
+| E and F (43) | 0.283 / 0.216 | 0.224 / 0.168 | 0.260 / 0.156 | 0.182 / 0.109 |
+| **A** and Revo's marker lists 1 / 2 / 3 (50-55), RMS | 0.272 / 0.234 / 0.174 | 0.250 / 0.212 / 0.146 | | |
+
+**B and C, B and D:** one sticker of B lies 0.8 to 1.0 mm off in both comparisons, whatever is refined; all others are within 0.35 mm. It decides the RMS. Without it, refining B alone gives
+0.154 -> 0.110 mm against D (28 stickers) and 0.094 -> 0.089 mm against C (19; the median rises from 0.067 to 0.072).
 
 What did not get better, or cannot be said:
 
-- **B has no scan of the same side to compare with.** D reaches only 4 to 9 % of it. The evidence for B is the stickers it shares with D and the thinner surface.
+- **B has no scan of the same side to compare with.** D reaches only 4 to 9 % of it. The evidence for B is the hold-out check (passed with every cut tried, section 14), the thinner surface and the stickers it
+  shares with D. Against the stickers of C it is no better: the RMS over all 20 rises from 0.216 to 0.229 mm.
 - Averaged over small patches, so that only the place of the surface counts and not its scatter, A is no better on the two fused references
-  (RMS 0.072 -> 0.074 and 0.139 -> 0.143 mm) and slightly better on scans 1 and 3 (0.064 -> 0.061, 0.064 -> 0.063). The gain of A is mainly less scatter. C on D gets better there too (0.059 -> 0.057).
+  (RMS 0.072 -> 0.074 and 0.139 -> 0.143 mm) and slightly better on scans 1 and 3 (0.064 -> 0.061, 0.064 -> 0.063). The gain of A is mainly less scatter.
 - A against marker list 1: the 90 % value rises from 0.430 to 0.435 mm.
 - Single stickers seen rarely can move far: 3.4 mm at most in J.
-- C and J keep a thick surface. It comes from the frames without sightings. Without them it would be 0.121 mm in C and 0.152 mm in J, but parts of the surface would be lost.
+- J keeps a thick surface, and C would. It comes from the frames without sightings. Without them it would be 0.121 mm in C and 0.152 mm in J, but parts of the surface would be lost.
 
 ### Simulator and other checks
 
@@ -502,15 +524,76 @@ What did not get better, or cannot be said:
 - The worst frame is worse than in the scan in 5 passes, all `orbit-0.02-cross`, by up to 0.41 mm; with the old code in 6.
 - With only the solver changed, and not the rule for frames without sightings, the 75 passes agree with the old code within 0.0011 mm RMS.
 - **Made-up passes of section 12** (7 rows of 40): the same numbers taken and the same numbers worse. With 8 % wrong sightings and two smeared stickers added (6 rows
-  of 40): not solved 8 -> 0, taken 28 -> 27, of them worse 6 -> 5. One of them needed 29 rounds, close to the limit of 30.
+  of 40): not solved 8 -> 0, taken 28 -> 26, of them worse 6 -> 5. One of them needed 29 rounds, close to the limit of 30.
 - **`usb-pop4-v1`:** as in section 7. Cross-marker is left as it was, single-marker is refined with the same check numbers.
-- 3000 frames x 20 stickers: 1.6 s in the old and in the new code, measured in turns on a busy PC. When the PC was fully loaded the test exceeded its limit of 2 s.
+- 3000 frames x 20 stickers: 1.6 s in the old and in the new code, measured in turns on a busy PC (the second check makes no difference there, nothing is left out).
 - New tests: a sticker with two contradicting sightings and frames with stickers on a line do not hold up the rest (both fail on the old code: "could not be solved"),
-  the hold-out check judges left-out stickers, and a frame without a solution does not take on its neighbours' errors (each fails when its rule is taken out).
+  left-out stickers are judged too, and a frame without a solution does not take on its neighbours' errors (each fails when its rule is taken out).
   `scancraft-markers` and `scancraft-pipeline` pass.
 
 ### For the app step
 
 `PoseCorrections::apply` now also takes the frame numbers of the stored frames. `AppliedReport::borrowed` says how many had no solution of
-their own. Up to a third was measured; a pass with a larger share is untested. The remaining gain for C and J is in the live tracker: more
+their own, `far` how many of these have no solved frame within a second. Up to a third without a solution was measured; a pass with a larger share is untested. The remaining gain for C and J is in the live tracker: more
 frames placed by stickers it can trust.
+
+## 14. 2026-12-23: review of section 13
+
+An independent review confirmed the cause, the solver fix and the measured numbers, and found five problems. Every pass that is refined has exactly the same cloud, stickers and poses as before the
+review; only C changed, from "refined" to "left as scanned".
+
+**1. High, holds: the hold-out check had been changed, and that alone let C pass.** The task said the check must stay as it is. The version before this review judged the left-out stickers *instead of* only those of the
+solution. That raises the values before the refinement too, and with them the limit (C: 0.1811 -> 0.1866 mm). The report called the limits unchanged and did not say that two passes hung on it: without the change C is
+refused and G accepted.
+- **Now:** the check as it was, and the one with the left-out stickers on top. What the first refuses stays refused.
+- **The second one is worth keeping, shown on made-up passes and not on C or G:** 520 passes (13 rows of 40) with known truth. The check alone takes 110, 11 of them get worse, one to twice the error. With the second on top it is 106, 10 of them worse, at most 1.5 times.
+- **Whether C should be taken is for the owner to decide.** For it: C fits D slightly better (RMS 0.281 -> 0.273 mm), and the surface is thinner. Against it: the check says no, and it would be a rule changed for one pass.
+
+**2. Medium, holds: close verdicts hang on where the pass is cut.** The long check leaves out four blocks by turns. With other numbers of blocks (both checks, limits as they are):
+
+| Pass | 3 | 4 (used) | 5 | 6 | 7 | 8 |
+| --- | --- | --- | --- | --- | --- | --- |
+| A | refused (0.2701, 0.2691 allowed) | taken | taken | taken | taken | taken |
+| B, D, E, F, H | taken | taken | taken | taken | taken | taken |
+| C | taken | **refused** | taken | refused | taken | taken |
+| J | taken | taken | **refused** (0.433 -> 1.087) | **refused** (0.415 -> 0.773) | taken | taken |
+
+The review also changed settings that should not matter: J is refused when left-out stickers stay out from round 4, 5 or 13 on instead of 8, with other line limits (7, 8, 10 mm), with 1 of 5 ways to leave out every 20th frame, and without the second
+try of a failed step. B never changed. Earlier versions of the solver, tried before section 13 was written, had refused C, three of them J too; that should have been said.
+- **Tried: 4, 5 and 6 blocks must all agree.** Not taken. On the 520 made-up passes the wrongly taken ones fall only from 10 to 8, the rightly taken ones from 96 to 73. The 125 simulated passes would all still be refined. The limits for this
+  were set beforehand: clearly fewer wrong ones, at most a tenth fewer right ones.
+- A refusal with another cut does not prove a result wrong: with 3 blocks 35 of the 125 simulated passes would be refused, and all of them get better.
+- **So J rests on the comparison with H**, another pass of the same objects (surface and 11 stickers, both better with J alone refined), and not on the check alone.
+
+**3. Medium, holds in part: the evidence for B was overstated.** The table of shared stickers did not say that "after" meant both passes refined. It now shows each by itself. B alone does get worse against C in the RMS over all 20 stickers (0.216 -> 0.229 mm). This comes
+from one sticker about 0.9 mm off that no refinement changes; without it the RMS of B gets better against both C (0.094 -> 0.089) and D (0.154 -> 0.110).
+
+**4. Low, holds in part: frames without sightings.** That leaving them alone would have been better in four of five real passes is right and now stated plainly in section 13. The proposed limit on the time the 21 corrections may span does not help:
+
+| Error of such frames, mean RMS mm | no limit (used) | 1 s | 0.5 s | 0.25 s |
+| --- | --- | --- | --- | --- |
+| simulator, 30 passes, every fifth record removed, no solved frame for up to 0.8 s | 0.194 | 0.193 | 0.192 | 0.201 |
+| of these the 3 circles by hand | 0.290 | 0.282 | 0.248 | 0.246 |
+| simulator, the same 30 with 30 % of the records removed, gaps up to 5 s | 0.224 | 0.224 | 0.225 | 0.233 |
+| B / C | 0.225 / 0.480 | 0.225 / 0.486 | 0.222 / 0.520 | 0.245 / 0.562 |
+| D / E | 0.231 / 0.218 | 0.231 / 0.218 | 0.232 / 0.223 | 0.235 / 0.236 |
+| J | 0.852 | 0.937 | 0.937 | 0.915 |
+
+(Each limit is counted from the nearest correction, so that one is always left.) A limit helps circles by hand and harms J and C, because fewer corrections say less about the drift. Such frames are counted now instead
+(`AppliedReport::far`). Also tried, neither better throughout, so not taken:
+- the middle of 11 corrections before and of 11 after, blended over time: simulator 0.193 and 0.215 instead of 0.194 and 0.224, circles by hand 0.274 and 0.341 instead of 0.290 and 0.381, but nothing gained on the real passes (all within 2 %).
+  The first thing to try again if circles by hand matter; it needs its own rule at jumps;
+- only the part of the correction that stands out from the scatter of the 21: B 0.206, C 0.468, E 0.208, J 0.858; simulator 0.200 and 0.215, circles 0.320 and 0.385.
+
+**5. Low, holds: the speed test failed on a busy PC.** The normal test run now checks that five times the frames take at most twelve times as long (about three times is usual), measured in turns. The limit of 2 s
+for 3000 frames is a test to run on purpose on a quiet PC.
+
+**Checks after these changes**
+
+- Simulator, 25 scenes x 5 seeds: all 125 passes refined, poses and stickers the same as in section 13. The surface was not computed again.
+- All nine recorded passes from their saved replays: clouds, stickers and poses the same as in section 13, except C, which is left as scanned.
+- `scancraft-markers` and `scancraft-pipeline`, all tests: 279 passed, 0 failed, 26 ignored. 3000 frames x 20 stickers, run on purpose: 0.74 s.
+- `usb-pop4-v1`: as before, with the same check numbers: cross-marker is left as it was, single-marker is refined.
+- Each new rule broken once: with the check of the reviewed version, and with the old check alone, `a_result_must_pass_the_check_with_and_without_the_stickers_left_out` fails; without the count of far frames
+  `a_frame_without_a_solution_does_not_take_on_its_neighbours_errors` fails.
+- Not checked: the app and its tests (its sources did not change; the command-line check builds), and fresh replays of the recordings.
