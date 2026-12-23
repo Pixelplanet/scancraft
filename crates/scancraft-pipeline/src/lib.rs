@@ -453,6 +453,10 @@ pub trait PoseEstimator: Send {
     /// predicted pose, given before [`estimate`](Self::estimate) so the estimator can restrict
     /// its features to the object (colour features, the dot pattern). The default ignores it.
     fn set_turntable_volume(&mut self, _volume: Option<(TurntableRegion, Transform)>) {}
+    /// Joint colour fit: where the measured motion puts this frame when the ones before it could not be
+    /// placed, given before [`estimate`](Self::estimate). The colour matching looks there again for
+    /// features that found no partner; no pose comes from it. The default ignores it.
+    fn set_foreseen(&mut self, _pose: Option<Transform>) {}
     /// Colour estimator counters (estimates produced / handed over / withheld), for tests
     /// that assert colour actually carried a pass. `None` for other estimators.
     fn colour_stats(&self) -> Option<color::ColourEstimatorStats> {
@@ -1113,6 +1117,7 @@ impl PassPipeline {
         let hint = self.pose.as_mut().filter(|_| !withheld).and_then(|p| {
             p.set_turntable_region(region.as_ref());
             p.set_turntable_volume(self.depth.turntable_object_volume());
+            p.set_foreseen(self.colour_geometry.joint.then(|| tracker.foreseen_after_gap(frame.timestamp_ms)).flatten());
             let pose_prepared = prepared.as_mut().and_then(|pf| pf.pose.take());
             let start = p.is_colour().then(std::time::Instant::now);
             let result = p.estimate_prepared(frame, &geometry, &tracker.current_pose, pose_prepared);
@@ -1249,7 +1254,9 @@ impl PassPipeline {
                 p.observe(frame, &status);
             }
         }
-        if let Some(c) = self.color.as_mut().filter(|_| fuse && matches!(status.state, TrackingState::Tracking | TrackingState::Slow)) {
+        // A followed or tentative pose is not good enough for the final texture either.
+        let placed = tracker.last_fit().verdict.filter(|_| joint_now).is_none_or(|v| v == JointVerdict::Decided);
+        if let Some(c) = self.color.as_mut().filter(|_| fuse && placed && matches!(status.state, TrackingState::Tracking | TrackingState::Slow)) {
             // The colour camera is calibrated against the dot pair's frame, the pose is the `ir`
             // frame's (`SensorFrame::dots_to_ir`).
             let pose = frame.dots_to_ir.map_or(status.current_pose, |t| compose(&status.current_pose, &t));

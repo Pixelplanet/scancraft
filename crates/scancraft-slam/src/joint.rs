@@ -850,6 +850,17 @@ impl Tracker {
         self.moved_on(self.joint.last?, step, STALE_POSE_MS.max((cfg.follow_frames as u64 + 1) * step.1), pivot)
     }
 
+    /// Where the measured motion puts the frame of `at_ms`, when frames before it could not be placed (or
+    /// are missing): what the colour matching may look for near. A place to search, never a pose.
+    pub fn foreseen_after_gap(&self, at_ms: u64) -> Option<Transform> {
+        let step = self.joint.step?;
+        let from = self.joint.tentative.map(|t| (t.ms, t.pose)).or(self.joint.last)?;
+        if 2 * at_ms.saturating_sub(self.joint.last?.0) <= 3 * step.1 {
+            return None;
+        }
+        self.moved_on_to(at_ms, from, step, STALE_POSE_MS, Vec3::ZERO).map(|e| e.pose)
+    }
+
     /// Where the newest tentative pose leads: by the motion that led to it from the last decided pose or
     /// from the tentative one before it and, when that is too long ago, by the last measured motion.
     fn tentative_paths(&self, pivot: Vec3) -> Vec<Expected> {
@@ -863,7 +874,12 @@ impl Tracker {
 
     /// `from` moved on to this frame by `step`, a motion and the time it took.
     fn moved_on(&self, (then, from): (u64, Transform), (step, step_ms): (Transform, u64), longest_ms: u64, pivot: Vec3) -> Option<Expected> {
-        let since = self.frame_time_ms?.checked_sub(then)?;
+        self.moved_on_to(self.frame_time_ms?, (then, from), (step, step_ms), longest_ms, pivot)
+    }
+
+    fn moved_on_to(&self, now: u64, (then, from): (u64, Transform), (step, step_ms): (Transform, u64), longest_ms: u64, pivot: Vec3) -> Option<Expected> {
+        // (A pose of this very frame leads nowhere: the re-location may find the joint fit's again.)
+        let since = now.checked_sub(then).filter(|&ms| ms > 0)?;
         if since > longest_ms || step_ms == 0 {
             return None;
         }
@@ -885,7 +901,7 @@ impl Tracker {
     }
 
     fn note_tentative(&mut self, pose: Transform) {
-        let Some(ms) = self.frame_time_ms else { return };
+        let Some(ms) = self.frame_time_ms.filter(|&ms| self.joint.tentative.is_none_or(|t| t.ms != ms)) else { return };
         let step = self.joint.tentative.and_then(|t| Some((compose(&pose, &t.pose.inverse()), ms.checked_sub(t.ms).filter(|ms| (1..=STALE_POSE_MS).contains(ms))?)));
         self.joint.tentative = Some(Tentative { ms, pose, step });
     }

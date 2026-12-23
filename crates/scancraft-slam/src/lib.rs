@@ -5571,6 +5571,129 @@ mod joint_s4_tests {
         }
     }
 
+    /// A pass of the round object, `step` degrees a frame, with 60 right matches in each of its 8
+    /// tracked frames; then `lost` frames whose matches say nothing.
+    fn turning(cam: &ColorCamera, step: f32, lost: u64) -> (Tracker, u64) {
+        let scene = cylinder();
+        let mut tracker = tracker_with_model(&scene);
+        for k in 1..=8u64 {
+            let truth = spin(k as f32 * step);
+            let c = constraints(cam, landmarks(&scene, &truth, cam, 60, 0.0), Some(truth), 60, 1.0);
+            assert_ne!(joint_step(&mut tracker, k, &truth, Some(c)).state, TrackingState::Lost);
+        }
+        for k in 9..9 + lost {
+            let truth = spin(k as f32 * step);
+            let c = constraints(cam, scattered(landmarks(&scene, &truth, cam, 40, 0.0), cam), None, 0, 2.0);
+            joint_step(&mut tracker, k, &truth, Some(c));
+        }
+        (tracker, 9 + lost)
+    }
+
+    /// Frames fused more than 3 degrees off when `wrong` of `all` matches agree on a pose `off` degrees
+    /// from the truth, in `frames` frames in a row, with right ones after them. The others are scattered
+    /// or, with `right`, at the truth.
+    fn fused_at_a_wrong_pose(all: usize, wrong: usize, off: f32, lost: u64, frames: u64, right: bool) -> usize {
+        let (scene, cam) = (cylinder(), camera());
+        let (mut tracker, first) = turning(&cam, 5.0, lost);
+        let mut fused = 0;
+        for k in first..first + frames + 4 {
+            let truth = spin(k as f32 * 5.0);
+            let c = if k < first + frames {
+                let agreed = spin(k as f32 * 5.0 + off);
+                let mut obs = landmarks(&scene, &truth, &cam, all - wrong, 0.0);
+                if !right {
+                    obs = scattered(obs, &cam);
+                }
+                obs.extend(landmarks(&scene, &agreed, &cam, wrong, 0.0));
+                constraints(&cam, obs, Some(agreed), wrong, 1.0)
+            } else {
+                constraints(&cam, landmarks(&scene, &truth, &cam, 60, 0.0), Some(truth), 60, 1.0)
+            };
+            let status = joint_step(&mut tracker, k, &truth, Some(c));
+            let (deg, mm) = error(&tracker, &truth);
+            fused += (status.keyframe.is_some() && (deg > 3.0 || mm > 5.0)) as usize;
+        }
+        fused
+    }
+
+    type WrongCase = (usize, usize, f32, u64, bool);
+
+    /// The cases (all matches, wrong ones, degrees off, frames lost before, the others right) in which
+    /// [`fused_at_a_wrong_pose`] is not 0.
+    fn fused_wrong(cases: &[WrongCase], frames: u64) -> Vec<WrongCase> {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        std::thread::scope(|scope| {
+            let part = |t: usize| cases.iter().skip(t).step_by(threads).copied().filter(|&(all, wrong, off, lost, right)| fused_at_a_wrong_pose(all, wrong, off, lost, frames, right) > 0).collect::<Vec<_>>();
+            let parts: Vec<_> = (0..threads).map(|t| scope.spawn(move || part(t))).collect();
+            parts.into_iter().flat_map(|p| p.join().expect("a case does not panic")).collect()
+        })
+    }
+
+    fn cases(all: &[usize], wrong: &[usize], off: &[f32]) -> Vec<WrongCase> {
+        let mut out = Vec::new();
+        for &all in all {
+            for &wrong in wrong.iter().filter(|w| **w < all) {
+                for &off in off {
+                    out.extend([0, 2, 12].into_iter().flat_map(|lost| [(all, wrong, off, lost, false), (all, wrong, off, lost, true)]));
+                }
+            }
+        }
+        out
+    }
+
+    /// Wrong matches that agree with each other place no frame, in a tracked pass and after a loss.
+    #[test]
+    fn wrong_matches_that_agree_are_never_fused() {
+        let wrong = fused_wrong(&cases(&[20, 30, 40], &[8, 13, 21], &[-40.0, -6.0, 9.0]), 1);
+        assert!(wrong.is_empty(), "{} cases (all, wrong, off, lost, others right): {wrong:?}", wrong.len());
+    }
+
+    /// The whole grid, for one frame and for five in a row (about 5 minutes).
+    #[test]
+    #[ignore = "long: the whole grid of wrong matches that agree"]
+    fn wrong_matches_that_agree_whole_grid() {
+        let grid = cases(&[20, 25, 30, 35, 40], &[8, 10, 13, 17, 21], &[-40.0, -20.0, -9.0, -6.0, 6.0, 9.0, 20.0, 40.0]);
+        for frames in [1, 5] {
+            let wrong = fused_wrong(&grid, frames);
+            println!("{frames} frames: {} of {} cases fused wrong: {wrong:?}", wrong.len(), grid.len());
+        }
+        let wrong = fused_wrong(&grid, 1);
+        assert!(wrong.is_empty());
+    }
+
+    /// When the object stops, its matches stop moving in the image; 20 to 60 of them are enough, however
+    /// many the pass usually has and however many still ones the desk gives.
+    #[test]
+    fn an_object_that_stops_is_not_followed_on() {
+        let (scene, cam) = (cylinder(), camera());
+        let mut bad = Vec::new();
+        for step in [3.0, 6.0f32] {
+            for right in [20, 25, 30, 40, 60usize] {
+                for desk in [0, 15usize] {
+                    let mut tracker = tracker_with_model(&scene);
+                    let desk_at = |k: u64| still(landmarks(&scene, &spin(k as f32 * 7.3 + 60.0), &cam, desk.max(1), 0.0)).into_iter().take(desk);
+                    let (mut lost, mut worst) = (0, 0.0f32);
+                    for k in 1..=20u64 {
+                        let truth = spin(k.min(8) as f32 * step);
+                        let mut obs = landmarks(&scene, &truth, &cam, if k > 8 { right } else { 60 }, 0.0);
+                        if k > 8 {
+                            obs = still(obs);
+                        }
+                        let n = obs.len();
+                        obs.extend(desk_at(k));
+                        let status = joint_step(&mut tracker, k, &truth, Some(constraints(&cam, obs, Some(truth), n, 1.0)));
+                        lost += (status.state == TrackingState::Lost) as usize;
+                        worst = worst.max(error(&tracker, &truth).0);
+                    }
+                    if lost > 0 || worst > 1.0 {
+                        bad.push((step, right, desk, lost, worst));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "(step, matches, desk matches, lost frames, degrees off): {bad:?}");
+    }
+
     /// Review finding 3: of two poses with the same surface fit, the one that explains more
     /// matches costs less. (Before, matches outside the gate were left out of the cost, and the
     /// few exact ones won: 0.0147 against 0.0331.)

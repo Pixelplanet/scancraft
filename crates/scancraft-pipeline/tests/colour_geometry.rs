@@ -686,6 +686,34 @@ fn smoke_live_pass_follows_the_turn_at_stage_2() {
     check_joint(&live_even(12), &joint(), 0, 1.0, 1.5);
 }
 
+/// The depth ends behind the objects, so little of the surface holds the turn and few matches are left
+/// (second review, findings 1 and 2: lost after 12 frames, picked up 178 degrees off).
+#[test]
+fn a_cut_depth_window_loses_and_misplaces_nothing() {
+    check_rules(&["BOX+deg=7+cut=262", "BOX+deg=8+cut=270+first=19"], 16, 0, false);
+}
+
+/// A round part on the axis changes no depth pixel when it turns, so the desk was taken for a part of it
+/// and the pass lost after 18 frames (finding 4).
+#[test]
+fn a_centred_round_part_is_not_lost() {
+    check_rules(&["H_6_230_0.3_9_0_0.3_0+off=0"], 24, 0, false);
+}
+
+/// A print that repeats itself looks the same one repeat further: such a pass may be lost, but no frame
+/// may be fused there (finding 3: followed centimetres off with every frame decided).
+#[test]
+fn a_repeating_print_fuses_nothing_wrong() {
+    check_rules(&["H_6_230_0.5_9_40_0.3_0+repeat=1", "H_4_230_0.5_8_40_0.3_0+repeat=3"], 16, 16, false);
+}
+
+/// A frame without a colour picture is bridged: the object has then turned two steps from the last
+/// keyframe, too far for the ordinary matching (measure 6).
+#[test]
+fn missing_colour_frames_lose_no_pass() {
+    check_rules(&["SLE+gap=7"], 24, 0, false);
+}
+
 #[test]
 fn force_no_support_holds_no_support_from_frame_one() {
     // The per-frame assert inside `run_scene` checks the state; this run also shows the forced
@@ -1340,16 +1368,21 @@ fn cg_sc2w_s1_vs_s2() {
 }
 
 /// The live-like passes at stage 1: weak texture and 6-10 degrees a frame. Colour poses with about
-/// 20 inliers start the ICP there and nothing checks them, so single accepted frames jump and the
-/// pass drifts by centimetres, as the owner's slow 60-frame pass did.
+/// 20 inliers start the ICP there and nothing checks them, so the pose stands still or jumps while the
+/// object turns on evenly, and the pass is centimetres off, as the owner's slow 60-frame pass was.
 #[test]
 #[ignore]
 fn cg_live_s1_shows_the_defect() {
     let run = run_scene(&live_even(60), &anchor_edge());
     print_object_errors("SLE s1", &run);
+    // The pose's own steps: against the turn of 7.4 degrees a frame a frozen pose would show as an error
+    // step just like one that jumps.
+    let turned: Vec<f32> = run.recs.windows(2).filter(|w| w[0].tracked() && w[1].tracked()).map(|w| w[0].est.rotation.angle_between(w[1].est.rotation).to_degrees()).collect();
+    let frozen = turned.iter().filter(|deg| **deg < 1.0).count();
+    println!("SLE s1: {frozen} of {} steps under 1 degree, largest {:.1}", turned.len(), turned.iter().fold(0.0f32, |a, b| a.max(*b)));
+    assert!(3 * frozen > turned.len(), "stage 1 must freeze on SLE: {frozen} of {} steps", turned.len());
     let oe = object_errors(&run.recs, &run.points);
-    assert!(oe.max_step_mm > 3.0, "stage 1 must jump on SLE, max step {:.2} mm", oe.max_step_mm);
-    assert!(oe.max_mm > 20.0, "stage 1 must drift on SLE, max {:.2} mm", oe.max_mm);
+    assert!(oe.max_mm > 20.0, "stage 1 must end up far off on SLE, max {:.2} mm", oe.max_mm);
 }
 
 // ---------------------------------------------------------------------------
@@ -1368,6 +1401,28 @@ fn cg_s4_scene_table() {
             print_object_errors(&format!("{} {label}", spec.name), &run);
         }
     }
+}
+
+/// Runs the scenes of these names ([`scene_named`]) at stage 2, at the usual fit weight and at 3, and
+/// checks the owner's rules: at most `max_lost` frames of a pass lost, no pass lost at its end unless
+/// that many may be, and no frame fused at a wrong pose. With `drift`, frames that are off by slow drift
+/// alone (never by a jump) do not count as wrong: that is the known short reading of the turn.
+fn check_rules(names: &[&str], frames: u64, max_lost: usize, drift: bool) {
+    let mut broken = Vec::new();
+    for name in names {
+        for fit_weight in [8.0, 3.0] {
+            let mut spec = scene_named(name, Some(frames));
+            spec.joint.fit_weight = fit_weight;
+            let run = run_scene(&spec, &joint());
+            let v = verdicts(&run);
+            let step = object_errors(&run.recs, &run.points).max_step_mm;
+            println!("{name} weight {fit_weight}: {v:?}, largest error step {step:.2} mm");
+            if v.lost > max_lost || v.fused_wrong > 0 && !(drift && step < 1.0) {
+                broken.push(format!("{name} weight {fit_weight}: {v:?}, largest error step {step:.2} mm"));
+            }
+        }
+    }
+    assert!(broken.is_empty(), "at most {max_lost} lost frames and none fused wrong:\n{}", broken.join("\n"));
 }
 
 /// Runs a scene at stage 2 and checks what the owner needs of it: hardly any frame lost, every
@@ -1554,6 +1609,56 @@ fn cg_live_without_texture_fuses_nothing_wrong() {
     }
 }
 
+/// Measure 1 of the 2026-12-23 fix: every cut depth window, turn and start. (About 15 minutes with the
+/// next three; the numbers of single scenes: [`cg_probe`].)
+#[test]
+#[ignore]
+fn cg_cut_depth_windows() {
+    let mut names = Vec::new();
+    for cut in ["+cut=262", "+cut=266", "+cut=270", "+cut=275", ""] {
+        for deg in [4, 6, 7, 8] {
+            names.extend([0, 7, 19].map(|first| format!("BOX+deg={deg}{cut}+first={first}")));
+        }
+    }
+    check_rules(&names.iter().map(String::as_str).collect::<Vec<_>>(), 30, 2, false);
+}
+
+/// Measure 4: a round part on the axis and up to 5 mm off it, with and without clutter on the desk.
+#[test]
+#[ignore]
+fn cg_centred_parts() {
+    let mut names = Vec::new();
+    for scene in ["H_6_230_0.3_9_0_0.3_0", "H_8_220_0.4_9_0_0.3_0"] {
+        for off in [0, 1, 2, 3, 5] {
+            names.extend([0, 1].map(|clutter| format!("{scene}+off={off}+clutter={clutter}")));
+        }
+    }
+    check_rules(&names.iter().map(String::as_str).collect::<Vec<_>>(), 60, 0, true);
+}
+
+/// Measure 5: prints that repeat every 9, 12, 18 and 24 mm (9 mm twice: every cell and every other one).
+#[test]
+#[ignore]
+fn cg_repeating_prints() {
+    let mut names = Vec::new();
+    for (cell, repeat) in [("9", 1), ("4.5", 2), ("6", 2), ("9", 2), ("8", 3)] {
+        names.extend([4, 5, 6, 7].map(|deg| format!("H_{deg}_230_0.5_{cell}_40_0.3_0+repeat={repeat}")));
+    }
+    check_rules(&names.iter().map(String::as_str).collect::<Vec<_>>(), 40, 40, true);
+}
+
+/// Measure 6: every second, third and seventh frame without colour. Only every seventh must not cost
+/// the pass.
+#[test]
+#[ignore]
+fn cg_missing_colour_frames() {
+    let scenes = ["SLE", "SLO", "SLU", "H_6_230_0.3_9_30_0.3_0", "BOX+deg=6", "SC2W"];
+    for (gap, max_lost) in [(2, 42), (3, 42), (7, 2)] {
+        let names: Vec<String> = scenes.iter().map(|s| format!("{s}+gap={gap}")).collect();
+        check_rules(&names.iter().map(String::as_str).collect::<Vec<_>>(), 42, max_lost, true);
+    }
+}
+
 /// The scene of a name: one of the scenes above or `H_...` ([`live_from`]), changed by any of
 /// `+key=value`: `deg` (turn a frame), `dist` (camera, mm), `off` (vase off the axis, mm), `noise` (depth, mm),
 /// `clutter` (0/1), `repeat` (print repeats every so many cells), `cell` (mm), `contrast`, `cut` (depth reads 0 beyond, mm),
@@ -1680,6 +1785,7 @@ fn joint_settings(text: &str) -> JointColourConfig {
             "trusted_surface" => c.trusted_surface = v,
             "agreed_surface" => c.agreed_surface = v,
             "strong_share" => c.strong_share = v as f32,
+            "surface_floor" => c.surface_floor = v,
             other => panic!("unknown setting {other}"),
         }
     }

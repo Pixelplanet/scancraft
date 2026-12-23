@@ -79,31 +79,33 @@ impl DepthInColor {
     }
 
     /// Colour-camera depth (mm) of the surface at colour pixel `px`: a plane through the samples of
-    /// the 3x3 cells around it, each taken where it really projects. [`depth_at`](Self::depth_at)
-    /// returns the nearest sample whose footprint covers the cell, which on a slanted surface lies
-    /// in front of the pixel's own point - on a round part by the same sign everywhere, so its
-    /// features seem further from the axis than they are and its turn too short.
-    pub fn surface_depth_at(&self, px: Vec2, camera: &ColorCamera) -> Option<f32> {
+    /// `depth` (the map this was made from) around it, each taken where it really projects.
+    /// [`depth_at`](Self::depth_at) returns the nearest sample whose footprint covers the cell: on a
+    /// slanted surface one in front of the pixel's own point, and with noise the one that errs most
+    /// towards the camera. On a round part both have the same sign everywhere, so its features seem
+    /// further from the axis than they are and its turn too short.
+    pub fn surface_depth_at(&self, px: Vec2, camera: &ColorCamera, depth: &DepthMap) -> Option<f32> {
+        // Further behind the nearest sample than this is another surface, not a slope.
+        const BEHIND_MM: f32 = 5.0;
+        const R: i32 = 2;
         let front = self.depth_at(px)?;
-        let (x, y) = (px.x.round() as isize, px.y.round() as isize);
-        let mut samples: [(Vec2, f32); 9] = [(Vec2::ZERO, 0.0); 9];
+        let (Some(k), Some(near)) = (depth.intrinsics, self.point_at(px)) else { return Some(front) };
+        let (u, v) = ((near.x / near.y * k.fx + k.cx).round() as i32, (-near.z / near.y * k.fy + k.cy).round() as i32);
+        let mut samples: [(Vec2, f32); 25] = [(Vec2::ZERO, 0.0); 25];
         let mut n = 0;
-        for i in 0..9 {
-            let (xx, yy) = (x + i % 3 - 1, y + i / 3 - 1);
-            if xx < 0 || yy < 0 || xx as usize >= self.width || yy as usize >= self.height {
+        for i in 0..25 {
+            let (uu, vv) = (u + i % 5 - R, v + i / 5 - R);
+            if uu < 0 || vv < 0 || uu >= depth.width as i32 || vv >= depth.height as i32 {
                 continue;
             }
-            let cell = yy as usize * self.width + xx as usize;
-            if !self.z[cell].is_finite() {
+            let d = depth.data[vv as usize * depth.width as usize + uu as usize] as f32 * depth.scale_mm;
+            if d <= 0.0 || (d - near.y).abs() > BEHIND_MM {
                 continue;
             }
-            // One sample covers several cells: count it once.
-            let Some((at, z)) = camera.project_sensor(self.points[cell]) else { continue };
-            let sample = (at - px, z);
-            if !samples[..n].contains(&sample) {
-                samples[n] = sample;
-                n += 1;
-            }
+            let point = Vec3::new((uu as f32 - k.cx) * d / k.fx, d, -(vv as f32 - k.cy) * d / k.fy);
+            let Some((at, z)) = camera.project_sensor(point) else { continue };
+            samples[n] = (at - px, z);
+            n += 1;
         }
         let samples = &samples[..n];
         let count = n as f32;
@@ -179,8 +181,8 @@ mod tests {
         assert!((p - Vec3::new(4.0 * 300.0 / 50.0, 300.0, 6.0 * 300.0 / 50.0)).length() < 1e-3, "{p}");
     }
 
-    /// On a round part the nearest-sample depth lies in front of the surface nearly everywhere;
-    /// the surface depth does not.
+    /// On a round part the nearest-sample depth lies in front of the surface nearly everywhere, more so
+    /// with noise; the surface depth does not.
     #[test]
     fn surface_depth_has_no_bias_on_a_cylinder() {
         // Radius 35 mm, axis 200 mm away along the image's vertical; both cameras at the origin.
@@ -190,7 +192,12 @@ mod tests {
             let disc = 200.0f32 * 200.0 - a * (200.0 * 200.0 - 35.0 * 35.0);
             (disc > 0.0).then(|| (200.0 - disc.sqrt()) / a)
         };
-        let data = (0..80 * 320).map(|i| depth_on_ray(((i % 320) as f32 - k.cx) / k.fx).map_or(0, |z| (z * 100.0).round() as u16)).collect();
+        let mut seed = 9u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 1.2
+        };
+        let data = (0..80 * 320).map(|i| depth_on_ray(((i % 320) as f32 - k.cx) / k.fx).map_or(0, |z| ((z + noise()) * 100.0).round() as u16)).collect();
         let depth = DepthMap::new(320, 80, 0.01, data).with_intrinsics(k);
         let cam = ColorCamera {
             width: 400,
@@ -203,14 +210,16 @@ mod tests {
         let reg = DepthInColor::new(&depth, &cam, 100.0, 300.0, 2);
         let (mut nearest, mut surface, mut n) = (0.0, 0.0, 0.0);
         for x in 150..=250 {
-            let px = Vec2::new(x as f32 + 0.3, 50.0);
-            let Some(truth) = depth_on_ray((px.x - 200.0) / 320.0).filter(|z| *z < 185.0) else { continue };
-            nearest += reg.depth_at(px).expect("covered") - truth;
-            surface += reg.surface_depth_at(px, &cam).expect("covered") - truth;
-            n += 1.0;
+            let Some(truth) = depth_on_ray((x as f32 + 0.3 - 200.0) / 320.0).filter(|z| *z < 185.0) else { continue };
+            for y in [20.0, 30.0, 40.0, 50.0, 60.0, 70.0] {
+                let px = Vec2::new(x as f32 + 0.3, y);
+                nearest += reg.depth_at(px).expect("covered") - truth;
+                surface += reg.surface_depth_at(px, &cam, &depth).expect("covered") - truth;
+                n += 1.0;
+            }
         }
         let (nearest, surface) = (nearest / n, surface / n);
-        assert!(n > 80.0 && nearest < -0.08, "{n} pixels, nearest sample {nearest:.3} mm");
-        assert!(surface.abs() < 0.02, "surface depth {surface:.3} mm off on average");
+        assert!(n > 480.0 && nearest < -0.3, "{n} pixels, nearest sample {nearest:.3} mm");
+        assert!(surface.abs() < 0.03, "surface depth {surface:.3} mm off on average");
     }
 }

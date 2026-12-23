@@ -177,6 +177,10 @@ impl PoseEstimator for ColorPoseEstimator {
         self.volume = volume;
     }
 
+    fn set_foreseen(&mut self, pose: Option<Transform>) {
+        self.tracker.set_foreseen(pose);
+    }
+
     fn estimate(&mut self, frame: &SensorFrame, geometry: &FrameGeometry, last_pose: &Transform) -> Option<PoseHint> {
         self.last_record = None;
         self.last_constraints = None;
