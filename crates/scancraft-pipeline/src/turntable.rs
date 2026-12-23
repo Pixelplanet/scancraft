@@ -982,11 +982,19 @@ impl DepthSource for TurntableFilter {
         if self.search() != Search::Dense {
             return;
         }
-        if !markers.turntable_region_refused() {
+        let refused = markers.turntable_region_refused();
+        if !refused && !markers.low_markers_turn() {
             self.review = None;
             return;
         }
         let turning: Vec<Vec3> = markers.map().lock().unwrap_or_else(|e| e.into_inner()).markers.iter().map(|m| m.pos()).collect();
+        if !refused {
+            // Stickers lie on the plane, and others that turn as well lie below it: it is the top of
+            // the part's foot.
+            self.review = None;
+            self.lower_region(&turning, &pose);
+            return;
+        }
         let turned = markers.turned_against_scene(&pose).is_some_and(|deg| deg >= STILL_TURN_DEG);
         self.review(&turning, if turned { markers.scene_markers() } else { Vec::new() }.as_slice(), &pose);
     }
@@ -1267,20 +1275,18 @@ impl TurntableFilter {
                 found = all;
             }
         }
-        // This search also finds discs that the strict one of the other passes misses, and more
-        // round feet of parts (review, 2026-12-23). So the disc is cut off only if the strict
-        // search finds it too and it is too wide for most feet; otherwise it stays (`base`).
-        let strict = of(&self.pool, &[], Search::Lines).filter(|e| e.disc_radius_mm.is_some_and(|r| r >= SURE_DISC_RADIUS_MM));
-        match (&mut found, strict) {
-            (Some(f), Some(s)) if f.disc_radius_mm.is_none() => *f = s,
-            (Some(f), Some(s)) => {
-                let same = s.region.height_of(f.region.center).abs() <= f.region.plane_margin_mm
-                    && s.disc_radius_mm.zip(f.disc_radius_mm).is_some_and(|(a, b)| (a - b).abs() <= 2.0 * RIM_TOLERANCE_MM);
-                if same {
-                    f.region.base = None;
+        // The body under a disc's top always stays (`base`), however wide the disc: the round foot of
+        // a part can be as wide as a turntable, and both searches find it (review, 2026-12-23).
+        if let Some(f) = found.as_mut().filter(|f| f.disc_radius_mm.is_none()) {
+            // Now and then only the strict search of the other passes finds a wide disc.
+            if let Some(mut s) = of(&self.pool, &[], Search::Lines).filter(|e| e.disc_radius_mm.is_some_and(|r| r >= WIDE_DISC_RADIUS_MM)) {
+                let depth_mm = f.region.height_of(s.region.center);
+                if depth_mm > s.region.plane_margin_mm {
+                    let disc = s.disc_radius_mm.unwrap_or(0.0) + BASE_MARGIN_MM;
+                    s.region.base = Some(RegionBase { depth_mm, radius_mm: disc.max(f.region.radius_mm) });
                 }
+                *f = s;
             }
-            _ => {}
         }
         found
     }
@@ -1299,8 +1305,7 @@ impl TurntableFilter {
         // (A preset region has no anchor in the tracker frame.)
         let (Some(region), Some(start)) = (self.object_region, self.region) else { return };
         let candidate = self.review.as_mut().and_then(|r| r.candidate.take());
-        if let Some(lower) = lowered_to_markers(region, turning, pose.translation, &self.config) {
-            self.correct_region(region_in_frame(lower, &pose.inverse()), None, pose);
+        if self.lower_region(turning, pose) {
             return;
         }
         let on_support = |p: &&Vec3| (start.height_of(**p) - start.support_height()).abs() <= start.plane_margin_mm;
@@ -1321,6 +1326,16 @@ impl TurntableFilter {
         let radius_mm = found.region.base.map_or(0.0, |b| b.radius_mm).max(found.disc_radius_mm.unwrap_or(0.0) + BASE_MARGIN_MM);
         found.region.base = Some(RegionBase { depth_mm, radius_mm });
         self.correct_region(found.region, Some(&found), pose);
+    }
+
+    /// Moves the plane down to the `turning` stickers below it, if there are enough. Nothing the volume
+    /// held is lost.
+    fn lower_region(&mut self, turning: &[Vec3], pose: &scancraft_core::Transform) -> bool {
+        let lower = self.object_region.and_then(|region| lowered_to_markers(region, turning, pose.translation, &self.config));
+        if let Some(lower) = lower {
+            self.correct_region(region_in_frame(lower, &pose.inverse()), None, pose);
+        }
+        lower.is_some()
     }
 
     /// During a review: looks for the disc again in this frame, for the markers to judge.
@@ -1887,8 +1902,8 @@ fn lowest_disc(heights: &[f32], centroid: Vec2, margin: f32, layer_at: &dyn Fn(f
     disc_rim_fit(&layer_at(top), centroid).map(|circle| DiscLayer { top, circle })
 }
 
-/// A disc of at least this radius is no round foot of a part, mm.
-const SURE_DISC_RADIUS_MM: f32 = 95.0;
+/// A disc that only the strict search finds is used from this radius on, mm.
+const WIDE_DISC_RADIUS_MM: f32 = 95.0;
 /// Added to the radius of the body under a disc's top, mm: enough for the noise of its side, and
 /// little of the still table around it.
 const BASE_MARGIN_MM: f32 = 5.0;
@@ -3247,11 +3262,11 @@ mod tests {
         }
     }
 
-    /// A wide disc that the strict search finds too is the turntable's and leaves the cloud, as it
-    /// always did. A narrower one could be the foot of a part and stays.
+    /// Whatever its size and whichever search finds it, a disc may be the round foot of a part. The
+    /// body under its top stays (review of 2026-12-23: feet of 95 mm radius and more were cut off).
     #[test]
-    fn only_a_wide_disc_that_both_searches_find_is_cut_off() {
-        for (radius, base) in [(100.0, false), (75.0, true)] {
+    fn a_disc_that_both_searches_find_is_kept_whatever_its_size() {
+        for radius in [100.0, 75.0] {
             let mut filter = filter_after(&[], true);
             filter.pool = scene_with_disc(radius);
             filter.rim_pool = filter.pool.clone();
@@ -3259,7 +3274,7 @@ mod tests {
             assert!(strict.is_some_and(|r| (r - radius).abs() < 2.0), "R{radius}: strict search {strict:?}");
             let region = filter.dense_region(0, 0).expect("region").region;
             assert!((region.offset.abs() - 15.0).abs() < 0.5, "R{radius}: {region:?}");
-            assert_eq!(region.base.is_some(), base, "R{radius}: {region:?}");
+            assert!(region.base.is_some_and(|b| (b.depth_mm - 15.0).abs() < 1.0 && b.radius_mm >= radius), "R{radius}: {region:?}");
         }
     }
 
@@ -3267,7 +3282,9 @@ mod tests {
     /// nothing of the part may be left out, in marker passes.
     #[test]
     fn a_round_foot_is_never_cut_off() {
-        let parts: [(&str, Vec<Solid>); 6] = [
+        let parts: [(&str, Vec<Solid>); 8] = [
+            ("foot R98 h12", vec![Solid::Round([0.0; 2], 98.0, 0.0, 12.0), Solid::Round([4.0, 3.0], 48.0, 12.0, 122.0)]),
+            ("foot R105 h12", vec![Solid::Round([0.0; 2], 105.0, 0.0, 12.0), Solid::Round([4.0, 3.0], 48.0, 12.0, 122.0)]),
             ("foot R45 h12", vec![Solid::Round([0.0; 2], 45.0, 0.0, 12.0), Solid::Round([4.0, 3.0], 25.0, 12.0, 67.0)]),
             ("foot R60 h15", vec![Solid::Round([0.0; 2], 60.0, 0.0, 15.0), Solid::Round([4.0, 3.0], 25.0, 15.0, 70.0)]),
             ("foot R75 h20", vec![Solid::Round([0.0; 2], 75.0, 0.0, 20.0), Solid::Round([4.0, 3.0], 30.0, 20.0, 80.0)]),
@@ -3288,6 +3305,32 @@ mod tests {
             }
         }
         assert!(raised > 0, "no foot was taken for a disc: this is no test");
+    }
+
+    /// What is wider than the flat round top it lies under belongs to the part: a skirt, a handle.
+    #[test]
+    fn the_base_reaches_out_to_what_is_wider_than_its_top() {
+        let ring = |r: f32, h: f32| (0..60).map(move |k| (Vec2::from_angle(k as f32 * 0.1047) * r, h));
+        let handle = |r: f32, h: f32| (0..40).map(move |k| (Vec2::new(r, k as f32 - 20.0), h));
+        let circle = (Vec2::ZERO, 60.0);
+        let with = |more: Vec<(Vec2, f32)>| {
+            let points: Vec<_> = ring(55.0, 0.0).chain(ring(60.0, -10.0)).chain(more).collect();
+            body_under(&points, circle, 30.0, 3.0).expect("a body")
+        };
+        assert!((with(Vec::new()).radius_mm - 65.0).abs() < 0.1);
+        assert!(with(ring(80.0, -14.0).collect()).radius_mm >= 84.0, "a skirt");
+        assert!(with(handle(105.0, -12.0).collect()).radius_mm >= 108.0, "a handle");
+        // Lying beside it on the table: no part of it.
+        assert!((with(handle(105.0, -26.0).collect()).radius_mm - 65.0).abs() < 0.1, "a cable");
+
+        let solids = [Solid::Round([0.0; 2], 75.0, 0.0, 30.0), Solid::Block([98.0, -10.0], [50.0, 14.0], 12.0, 24.0), Solid::Round([4.0, 3.0], 34.0, 30.0, 90.0)];
+        for (elevation, seed) in [(35.0, 2), (50.0, 3)] {
+            let (cloud, pose) = table_scene(&solids, elevation, 0.0, seed);
+            let region = region_of(&[cloud.clone()], true).expect("region");
+            assert!((plane_in_world(&region, &pose).0 - 30.0).abs() < 0.5, "{elevation} deg: the lid was not taken for a disc, this is no test: {region:?}");
+            let (all, out) = part_left_out(&region, &cloud, &pose, |q| q.x > 80.0 && q.x < 122.0 && q.y.abs() < 20.0 && q.z > 11.0);
+            assert!(all > 100 && out * 50 <= all, "{elevation} deg: {out} of {all} points of the handle left out ({region:?})");
+        }
     }
 
     /// Feature and Color passes have no stickers that could correct a region later, and cut all that
@@ -3369,6 +3412,11 @@ mod tests {
     /// above the disc's top. Returns the plane's height over the disc's top at the end, and the
     /// share of the fused points that lies off the turntable.
     fn marker_pass_from_a_wrong_region(shift: f32) -> (f32, f32) {
+        marker_pass(shift, scancraft_driver::mock::MockMotion::default().turntable_step_rad)
+    }
+
+    /// The same, `step` radians of turn a frame, 40 frames.
+    fn marker_pass(shift: f32, step: f32) -> (f32, f32) {
         use scancraft_driver::mock::{MockDevice, MockMotion};
         let config = scancraft_driver::ScanConfig {
             turntable_mode: scancraft_driver::TurntableMode::TurntableContinuous,
@@ -3376,7 +3424,7 @@ mod tests {
             color_texture: false,
             ..Default::default()
         };
-        let motion = MockMotion { table_markers: 13, ..Default::default() };
+        let motion = MockMotion { table_markers: 13, turntable_step_rad: step, ..Default::default() };
         let options = crate::PipelineOptions { laser: crate::LaserPlanesChoice::Online, ..Default::default() };
         let mut pipeline = crate::pipeline_with(&config, 250.0, 500.0, &options).unwrap();
         let truth = MockDevice::scan_truth(&config, &motion, 1);
@@ -3411,6 +3459,16 @@ mod tests {
         let (height, off) = marker_pass_from_a_wrong_region(-8.0);
         assert!(height.abs() < 1.0, "plane {height:.2} mm over the disc");
         assert!(off < 0.10, "{:.1} % of the cloud is off the turntable", 100.0 * off);
+    }
+
+    /// Stickers count as still from about 1.5 degrees of turn on. The plane goes up only when the
+    /// object has turned [`STILL_TURN_DEG`] against them: after 4 degrees it is where it was.
+    #[test]
+    fn a_plane_is_not_raised_before_the_object_has_turned_enough() {
+        let (height, _) = marker_pass(-8.0, 0.1f32.to_radians());
+        assert!((height + 8.0).abs() < 1.0, "plane {height:.2} mm over the disc after 4 degrees");
+        let (height, _) = marker_pass(-8.0, 0.25f32.to_radians());
+        assert!(height.abs() < 1.0, "plane {height:.2} mm over the disc after 10 degrees");
     }
 
     /// The same for a region on a flat face of the part: the stickers below it turn too, so what
@@ -3453,6 +3511,20 @@ mod tests {
         for cloud in &clouds[3..] {
             see(&mut filter, cloud).unwrap();
             filter.review(&on_the_part, &stickers(2, 130.0, 0.0, &pose), &Transform::default());
+        }
+        assert_eq!(*filter.region().unwrap(), before);
+    }
+
+    /// Still stickers lie on the plane, and all turning ones but one on a flat face higher up. That one
+    /// sticks to the side of the part under the face: the face is no turntable.
+    #[test]
+    fn a_turning_sticker_below_a_face_keeps_the_plane_down() {
+        let (clouds, pose, mut filter) = flat_round_part();
+        let before = *filter.region().unwrap();
+        let turning = [stickers(6, 70.0, 35.0, &pose), stickers(1, 85.0, 15.0, &pose)].concat();
+        for cloud in &clouds[3..] {
+            see(&mut filter, cloud).unwrap();
+            filter.review(&turning, &stickers(5, 130.0, 0.0, &pose), &Transform::default());
         }
         assert_eq!(*filter.region().unwrap(), before);
     }

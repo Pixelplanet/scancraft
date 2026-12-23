@@ -152,6 +152,11 @@ fn on_static_table(p: Vec3) -> bool {
     p.z < -3.0 || (p.x * p.x + p.y * p.y).sqrt() > 107.0
 }
 
+/// On the side of the simulator's turntable disc (radius 105 mm, 8 mm high).
+fn on_disc_side(p: Vec3) -> bool {
+    (p.x.hypot(p.y) - 105.0).abs() < 2.0 && (-9.0..0.5).contains(&p.z)
+}
+
 fn check(name: &str, r: &Run, frames: u64, motion: &MockMotion) {
     let turn = (frames - 1) as f32 * motion.turntable_step_rad.to_degrees();
     println!(
@@ -171,11 +176,19 @@ fn check(name: &str, r: &Run, frames: u64, motion: &MockMotion) {
     let _ = r.final_turn_deg;
     // Not smeared and the table removed: nothing of the static table, and the object's points
     // stay on the turntable.
-    let table = r.points.iter().filter(|p| on_static_table(**p)).count();
+    // In the marker modes a disc stays in the cloud, side and top (`TurntableRegion::base`): it could
+    // be the round foot of a part, and part surface must not be lost (review of 2026-12-23). It turns
+    // with the object and is in its place. The other modes still remove it.
+    let keeps_disc = r.region.is_some_and(|r| r.base.is_some());
+    assert_eq!(keeps_disc, name == "marker", "{name}: {:?}", r.region);
+    let side = if keeps_disc { r.points.iter().filter(|p| on_static_table(**p) && on_disc_side(**p)).count() } else { 0 };
+    assert!(side * 100 < 3 * r.points.len(), "{name}: {side} of {} fused points lie on the side of the disc", r.points.len());
+    let table = r.points.iter().filter(|p| on_static_table(**p)).count() - side;
     assert!(table * 200 < r.points.len(), "{name}: {table} of {} fused points lie on the static table", r.points.len());
     let disc_top = r.points.iter().filter(|p| p.z.abs() < 1.5).count();
-    assert!(disc_top * 20 < r.points.len(), "{name}: the turntable top is removed ({disc_top} of {})", r.points.len());
-    assert!(r.points.len() > 20_000, "{name}: {} points", r.points.len());
+    println!("{name}: {disc_top} points on the turntable top, {side} on its side");
+    assert!(keeps_disc || disc_top * 20 < r.points.len(), "{name}: the turntable top is removed ({disc_top} of {})", r.points.len());
+    assert!(r.points.len() - if keeps_disc { disc_top + side } else { 0 } > 20_000, "{name}: {} points", r.points.len());
     // Not smeared: the vase's side lies on the simulator's surface (its radius profile).
     let mut off: Vec<f32> = r.points.iter().filter(|p| (15.0..105.0).contains(&p.z) && vase_axis(**p, r.vase_centre).0 < 47.0 && !near_other_object(**p)).map(|p| { let (d, a) = vase_axis(*p, r.vase_centre); (d - vase_radius(p.z, a)).abs() }).collect();
     off.sort_by(f32::total_cmp);
@@ -482,6 +495,32 @@ fn a_full_turn_is_tracked_and_fused_with_markers_on_the_turntable() {
     let frames = 181;
     let r = run(TrackingMode::Marker, frames, motion);
     check("marker", &r, frames, &motion);
+}
+
+/// The disc stays in the model of a marker pass, and it looks the same at every angle. A frame without
+/// a known marker is dropped, not placed by its shape; the next one with markers goes on.
+#[test]
+fn a_frame_without_markers_is_not_placed_on_the_kept_disc() {
+    let motion = MockMotion { turntable_step_rad: 2.0f32.to_radians(), ..MockMotion::default() };
+    let config = ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, tracking: TrackingMode::Marker, color_texture: false, ..ScanConfig::default() };
+    let mut pipeline = scancraft_pipeline::pipeline_for(&config, 150.0, 450.0).unwrap();
+    let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, imu_to_sensor: Some(Quat::IDENTITY), ..TrackerConfig::default() });
+    for i in 1..=40 {
+        let mut frame = MockDevice::scan_frame(&config, &motion, i);
+        let blind = i == 30;
+        if blind {
+            let ir = frame.ir.as_mut().expect("an IR pair");
+            ir.left.data.fill(0);
+            ir.right.as_mut().expect("the right image").data.fill(0);
+        }
+        let status = pipeline.process(&frame, &mut tracker);
+        if i > 10 {
+            assert!(pipeline.turntable_region().is_some_and(|r| r.base.is_some()), "the disc is kept, or this is no test");
+            let status = status.expect("a status");
+            assert_eq!(status.state == TrackingState::Lost, blind, "frame {i}: {status:?}");
+            assert!(!blind || status.keyframe.is_none());
+        }
+    }
 }
 
 #[test]
