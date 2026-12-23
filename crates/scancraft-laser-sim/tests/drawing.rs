@@ -164,3 +164,23 @@ fn the_move_of_a_section_is_found_from_points_with_strays() {
         assert!(miss.abs() < 0.005, "line {line}: {miss:.4} mm (before the move {:.4})", s.distance(t.at(0.05, 210.0)));
     }
 }
+
+/// As on the recording: points of one narrow stretch, 0.015 mm beside the sheets, and a few lines
+/// that are off by more in another place. The move must stay small, or the lines without points
+/// are carried far away.
+#[test]
+fn a_few_odd_stretches_do_not_carry_the_section_away() {
+    let sheets = &Scanner::nominal().lights.cross[0];
+    let mut points = Vec::new();
+    for (line, sheet) in sheets.iter().enumerate().skip(3) {
+        for i in 0..400 {
+            let odd = line < 6 && i % 2 == 0;
+            let (row, beside) = if odd { (-0.12, 0.055) } else { (0.26, 0.015) };
+            points.push((line, sheet.at(row + 0.0001 * i as f64, 205.0 + (i % 9) as f64) + DVec3::X * beside));
+        }
+    }
+    let shift = section_shift(sheets, &points);
+    assert!(shift.length() < 0.3, "moved by {shift}");
+    let miss = sheets[10].moved(shift).distance(sheets[10].at(0.27, 208.0) + DVec3::X * 0.015);
+    assert!(miss.abs() < 0.006, "the many are met: {miss:.4} mm");
+}

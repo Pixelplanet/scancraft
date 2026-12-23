@@ -108,12 +108,22 @@ impl Limit {
 pub struct Ruling {
     /// Mean, smallest and largest over the sets that have the value.
     pub mean: f64,
+    /// Two standard errors of the mean.
+    pub reach: f64,
     pub range: (f64, f64),
     /// Sets within the limit, and sets in all (a set without the value is not within it).
     pub within: usize,
     pub sets: usize,
-    /// The mean is within the limit.
-    pub ok: bool,
+    pub verdict: Verdict,
+}
+
+/// What the mean over the sets says, give or take two of its standard errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Within,
+    Misses,
+    /// The limit lies inside the mean's own uncertainty (always so for a single set).
+    TooClose,
 }
 
 impl Ruling {
@@ -122,7 +132,15 @@ impl Ruling {
         let mean = if have.is_empty() { f64::NAN } else { have.iter().sum::<f64>() / have.len() as f64 };
         let range = have.iter().fold((f64::NAN, f64::NAN), |(a, b), &x| (a.min(x), b.max(x)));
         let within = have.iter().filter(|x| limit.holds(recorded, **x)).count();
-        Ruling { mean, range, within, sets: sets.len(), ok: limit.holds(recorded, mean) }
+        let var = have.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (have.len() as f64 - 1.0);
+        let reach = 2.0 * (var / have.len() as f64).sqrt();
+        let verdict = match [mean, mean - reach, mean + reach].map(|x| limit.holds(recorded, x)) {
+            _ if have.is_empty() => Verdict::Misses,
+            [true, true, true] => Verdict::Within,
+            [false, false, false] => Verdict::Misses,
+            _ => Verdict::TooClose,
+        };
+        Ruling { mean, reach, range, within, sets: sets.len(), verdict }
     }
 }
 
@@ -182,17 +200,20 @@ mod tests {
     use super::*;
 
     /// Shares of points of ten sets of seeds against the recorded 81.5 %, limit 10 points: the
-    /// first set alone passes, and so do six of ten, but the simulator is off by more.
+    /// first set passes, and so do six of ten, but the mean does not.
     #[test]
     fn one_lucky_set_of_seeds_does_not_decide() {
         let sets = [0.751, 0.736, 0.724, 0.693, 0.730, 0.709, 0.635, 0.727, 0.713, 0.727];
         let limit = Limit::Points(0.10);
-        assert!(Ruling::of(limit, 0.815, &sets[..1]).ok);
+        assert!(limit.holds(0.815, sets[0]));
+        assert_eq!(Ruling::of(limit, 0.815, &sets[..1]).verdict, Verdict::TooClose, "one set says nothing");
         let all = Ruling::of(limit, 0.815, &sets);
-        assert!(!all.ok && (all.within, all.sets) == (6, 10), "{all:?}");
-        assert_eq!(all.range, (0.635, 0.751));
-        // Nothing drawn is a miss, not a pass.
-        assert!(!Ruling::of(limit, 0.815, &[f64::NAN]).ok);
+        assert_eq!((all.within, all.sets, all.range, all.verdict), (6, 10, (0.635, 0.751), Verdict::TooClose));
+        // Clear cases, and nothing drawn at all.
+        let near = |x: f64| [x - 0.01, x, x + 0.01];
+        assert_eq!(Ruling::of(limit, 0.815, &near(0.78)).verdict, Verdict::Within);
+        assert_eq!(Ruling::of(limit, 0.815, &near(0.65)).verdict, Verdict::Misses);
+        assert_eq!(Ruling::of(limit, 0.815, &[f64::NAN]).verdict, Verdict::Misses);
     }
 
     #[test]

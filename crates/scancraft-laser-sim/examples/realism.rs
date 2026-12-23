@@ -10,7 +10,9 @@
 //!   brightness (the paper is clipped there: the width tells how bright it is)
 //!
 //! `--sets 20 --seeds 8` (the defaults): so many independent sets of so many speckle seeds. A
-//! value is judged by its mean over the sets; the spread says how much one set can be trusted.
+//! value is judged by its mean over the sets, give or take two standard errors; the spread says
+//! how much one set can be trusted. `--seeds 1` shows the spread of single speckle patterns, and
+//! the still paper of the recording is a single one.
 //! `--factory-sheets`: the cross sheets as fitted to the factory model, not moved to where the
 //! recorded light is (how the first judgements were made).
 
@@ -19,7 +21,7 @@ use scancraft_laser::Pattern;
 use scancraft_laser_sim::measure::{percentile, Measure, Noise, Patch, Plane, Summary, View, CLASS_NAMES};
 use scancraft_laser_sim::pass::Pass;
 use scancraft_laser_sim::patches;
-use scancraft_laser_sim::realism::{line_rows, profile, simulate, Drawn, Limit, Ruling, Simulated, PAPER_FILL};
+use scancraft_laser_sim::realism::{line_rows, profile, simulate, Drawn, Limit, Ruling, Simulated, Verdict, PAPER_FILL};
 use scancraft_laser_sim::render::{Optics, FROZEN};
 use scancraft_laser_sim::run::Scanner;
 use scancraft_laser_sim::scene::Look;
@@ -94,7 +96,7 @@ fn judge(name: &str, rec: &Measure, sim: &Simulated) -> bool {
         }
         let sets: Vec<Summary> = sim.sets.iter().map(|m| m.class[k].summary()).collect();
         println!("\n{name}, class {}: {} recorded samples, {} drawn; peak {:.0} / {:.0}", CLASS_NAMES[k], r.samples, t.samples, r.peak, t.peak);
-        println!("  {:<22} recorded     drawn (smallest to largest set)  ratio  limit       sets within", "");
+        println!("  {:<22} recorded     drawn, mean (smallest to largest set) ratio  limit       sets within", "");
         let mut row = |what: &str, value: &dyn Fn(&Summary) -> f64, limit: Limit| {
             let a = value(&r);
             let j = Ruling::of(limit, a, &sets.iter().map(value).collect::<Vec<_>>());
@@ -104,9 +106,14 @@ fn judge(name: &str, rec: &Measure, sim: &Simulated) -> bool {
                 Limit::Points(x) => format!("{:.0} points", 100.0 * x),
             };
             // No number on the recording: nothing to compare with.
-            let verdict = if a.is_nan() { "not measured" } else if j.ok { "ok" } else { "MISSES" };
-            all &= j.ok || a.is_nan();
-            println!("  {what:<22} {a:8.4}  {:8.4} ({:.4} to {:.4})      {:6.2}  {text:<10}  {:>3} of {:<3} {verdict}", j.mean, j.range.0, j.range.1, j.mean / a, j.within, j.sets);
+            let verdict = match j.verdict {
+                _ if a.is_nan() => "not measured",
+                Verdict::Within => "ok",
+                Verdict::Misses => "MISSES",
+                Verdict::TooClose => "TOO CLOSE TO CALL",
+            };
+            all &= j.verdict == Verdict::Within || a.is_nan();
+            println!("  {what:<22} {a:8.4}  {:8.4} +-{:.4} ({:.4} to {:.4})  {:6.2}  {text:<10}  {:>3} of {:<3} {verdict}", j.mean, j.reach, j.range.0, j.range.1, j.mean / a, j.within, j.sets);
         };
         row("R1 width, px", &|s| s.r1_width, Limit::Share(0.15));
         for (i, side) in ["left", "right"].iter().enumerate() {
@@ -219,7 +226,7 @@ fn main() {
             }
         }
         if args[1] == "judge" {
-            println!("\n{}", if ok { "every value within its limit" } else { "some values miss their limits" });
+            println!("\n{}", if ok { "every value within its limit" } else { "some values miss their limits or are too close to call" });
         }
         return;
     }

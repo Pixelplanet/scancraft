@@ -417,10 +417,18 @@ between the blue (lines) and red (dots) rectified frames is constant and not cor
 Recording `usb-pop4-v1` (USB, 1280x1024 pairs), `crates/scancraft-laser-sim`, numbers and method in
 `docs/reports/2026-12-23-laser-sim.md`. Paper about 200 to 210 mm away, tilted 65 to 69 degrees.
 
-- **Light sheets.** The 15 lines of a direction leave one point: about (50.5, 1.3, 1.3) mm for
-  section 0 (negative image slope) and (53.9, 4.7, 1.4) mm for section 1, rectified blue left
-  frame. A cone per line through that point misses the factory model by 0.05 to 0.51 px (median per
-  line, 180 to 320 mm) and by up to 2.7 px at the ends of the range.
+- **Light sheets, fitted to the factory file** (`metroExtra.bin`, not to the recording): the 15 lines
+  of a direction leave one point, about (50.5, 1.3, 1.3) mm for section 0 (negative image slope) and
+  (53.9, 4.7, 1.4) mm for section 1, rectified blue left frame. A cone per line through that point
+  misses the factory model by 0.05 to 0.51 px (median per line, 180 to 320 mm) and by up to 2.7 px at
+  the ends of the range.
+- **The recorded light lies beside those sheets**, 190 to 250 mm away: in section 1 by an amount that
+  falls steadily from about +1.4 px (lines 0 and 1) to -0.4 px (line 12) in the right image; in section 0
+  by +0.2 to +0.5 px on most lines, more on single stretches of lines 2 to 5. Moving section 1 by
+  (0.010, -0.023, 0.295) mm and section 0 by (0.083, -0.122, 0.025) mm brings the median miss on paper
+  that was not used for the fit from 0.78 to 0.09 px and from 0.34 to 0.08 px. Not known: whether
+  this holds at other distances, and why the light has moved. The pairing accepts 1.5 px, so the outer
+  lines of section 1 are close to being refused.
 - **Single Line** lies on the factory record's fitted curve moved in X by
   `-0.0251 + 0.000463 Y - 0.000408 Z` mm (23 313 points at 171 to 222 mm, 0.006 mm RMS).
 - **Line width** on paper (full width at half maximum): 2.1 to 2.3 px for unclipped Cross Lines,

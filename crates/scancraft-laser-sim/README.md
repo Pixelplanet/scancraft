@@ -34,8 +34,8 @@ Frame: rectified left optical frame, x right, y down, z forward, mm.
 
 | Module | Job |
 | --- | --- |
-| `rig` | camera pair of a recording, or a nominal one from public numbers |
-| `sheets` | the true light sheets: one cone per cross line, fitted to the factory model; the code under test gets the model, never the sheets |
+| `rig` | camera pair of a recording, or a nominal one (rounded numbers of the published calibration) |
+| `sheets` | the true light sheets: one cone per cross line, fitted to the factory model and then moved to where the recorded light lies; the code under test gets the model, never the sheets |
 | `scene` | an exact shape (`scancraft-synth`), its pose and how it reflects |
 | `render` | raw images: 2 x 2 rays per pixel near a line, camera blur, speckle, noise, black level, clipping. `FROZEN` holds the eight tuned numbers |
 | `truth` | where the light falls, followed from the projector (not from the cameras) |
@@ -51,6 +51,7 @@ variable unset (the tools stop otherwise). Write images and clouds outside the r
 
 ```
 cargo test --release -p scancraft-laser-sim
+SCANCRAFT_USB_DATA=<printed folder> cargo test --release -p scancraft-laser-sim --test recording -- --ignored
 cargo run --release -p scancraft-laser-sim --example self_check -- [<pass>]
 cargo run --release -p scancraft-laser-sim --example recording_stats -- <pass> [--patches] [--hashes]
 cargo run --release -p scancraft-laser-sim --example fit_lights -- <pass>
@@ -58,6 +59,11 @@ cargo run --release -p scancraft-laser-sim --example realism -- <cross pass> jud
 cargo run --release -p scancraft-laser-sim --example realism -- <single pass> judge 11000
 ```
 
+`realism ... judge` draws 20 independent sets of 8 speckle patterns (`--sets`, `--seeds`) and judges each
+value by its mean over the sets, give or take two standard errors. Never judge by one set.
+
 `self_check` fails only when the simulator is wrong. It also reports where the laser code loses
-points of a clean plate: Single Line loses 5 to 28 % there (88 % in one case), because its line is
-nearly vertical in the image and the detector's half-pixel gate leaves rows without a centre.
+points of a clean plate, as a share of all samples and of those where the factory model lies within
+1.2 px of the light. Single Line loses 5 to 28 % there (88 % in one case), because its line is nearly
+vertical in the image and the detector's half-pixel gate leaves rows without a centre. Cross Lines
+lose up to 25 %: whole lines whose model is too far from the light.
