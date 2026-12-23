@@ -583,7 +583,7 @@ Full evaluation (`tools/eval/run.sh --full --real`) on `d6a48d4`, against the re
   Lost surface, holes, parts and genus did not change.
 - **Slightly worse in them** (`compare.py --worse`): three probes that passed fail now (one each in `own_ff_box`
   Reconstruct, 12 instead of 13, `own_ff_shell` Reconstruct, 96 instead of 97, and `own_ff_shell` Make Solid, 97 instead of 98),
-  and 0.3 mm² more invented surface in that solid. 0 of 5019 numbers of the old scenes are worse than on `dev`.
+  0.3 mm² more invented surface in that solid, and the 99th percentile of `own_ff_box` Reconstruct is 0.556 mm instead of 0.542. 0 of 5019 numbers of the old scenes are worse than on `dev`.
 - **Real shell:** both meshes byte-identical to `dev`'s (genus 10, 1 component, watertight, wall 3.018 mm).
 
 Tests on the same commit:
