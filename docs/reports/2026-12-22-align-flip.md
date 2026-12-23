@@ -16,7 +16,7 @@ Branch `agent/j-20261222-122929-7011`. Base for every "before" number: `da421f5`
   properly, lets the part rest on the other scan's table, and uses the outer outline to decide between
   placements that fit about equally well. R2 → R1 is now 0.27° / 0.15 mm off.
 - **A second cause.** With the turntable left on the scans, R3 → R1 matched turntable to turntable and
-  was settled at 91.6°. Such a placement is now Poor. It is still not *right*: that needs the
+  was settled at 91.6°. Such a placement is now Poor or Uncertain. It is still not *right*: that needs the
   turntable cut away first (section 6).
 
 ![Before: R2 (blue) folded into R1 (grey)](2026-12-22-align-flip-before.png)
@@ -84,12 +84,13 @@ What each cleaning leaves (`not the part` is turntable and clutter):
 | `symmetry.rs` `settle_band` | Refines those starts without the pairs on the edge of a scan. With them the result depended on the search radius (0.55° to 1.45°). A start that brings less than 2 % of the pass into contact is dropped first |
 | `symmetry.rs` `rested` | Takes tilt and height from the other scan's table. The rim alone holds the tilt only to 1-2°. Used only when the scans fit there at least 0.9 times as well |
 | `global.rs` `robust_impl` | An alternative whose fit is Poor from the source's side is dropped before the reverse and the fine comparison (not the turned-over starts when a pass has a table: resting on it can still improve them). A dense solid part took a quarter longer without this |
-| `outline.rs` `silhouette_match` | Unshared area and coverage of the two outer outlines, as specified in the brief |
-| `global.rs` `finish` | A rival whose outline agrees clearly better replaces the best result (ratio from 0.7) or makes it ambiguous (0.3 to 0.7). A rival with a clearly worse outline no longer counts as ambiguity, if the best result agrees in fine detail. The opening check goes first |
-| `quality.rs` `estimated_conflict` | For passes without views: the share of surface one scan puts above what the other one shows there, seen from the side its surfaces face. From 0.06 on it is the visibility conflict of `align_robust`'s results; less counts as none. Not used when the two scans were taken from different sides, or for a placement through a wall |
+| `outline.rs` `silhouette_match` | Unshared area and coverage of the two outer outlines, as specified in the brief, and the part of that area that *contradicts* the placement: one scan has a side wall that ends the part there, the other carries on across it and ends at a side wall further out |
+| `global.rs` `robust_impl` | The turned-over starts are tried whatever the best result looks like. The other alternatives are now also tried when a feature result that is not Poor lies somewhere else |
+| `global.rs` `finish` | The outline decides only between a placement it does not contradict (below 8 mm²) and one it does. Such a rival replaces the best result from a ratio of 0.7 on, if its fine detail is no worse, and else makes it ambiguous (from 0.3). A contradicted rival no longer counts as ambiguity, if the best result agrees in fine detail and no worse than the rival. The opening check goes first |
+| `quality.rs` `estimated_conflict` | For passes without views: the share of surface one scan puts above what the other one shows there, seen from the side its surfaces face. It never chooses between placements. It only lowers the verdict of the one chosen: from 0.06 on to Uncertain, and to Poor above 0.15 if both scans stand over each other. Not used when the two scans were taken from different sides, or for a placement through a wall |
 
-No fields were added to `Candidate`, `Quality` or `RobustAlignment`, and no `Symmetry` variant. The
-gate (C), `graph.rs` (D) and `isolation.rs` (E) are unchanged: nothing showed a need. Of B, I left out
+No fields were added to `Candidate`, `Quality` or `RobustAlignment`, and no `Symmetry` variant.
+`graph.rs` (D) and `isolation.rs` (E) are unchanged: nothing showed a need. The gate (C) was opened after the review (section 9). Of B, I left out
 the extra turns about the footprint's centre for the same reason: the missing start was the turned-over
 one.
 `estimated_conflict` is not in the brief's list. I added it because "never settled when wrong" fails
@@ -105,33 +106,33 @@ sees the turntable still there. `+sor` is Remove Outliers 12 / 3.
 
 | Run | Base | Now |
 | --- | --- | --- |
-| auto R2 to R1 | 179.74° / 25.28 mm, Good, ambiguous 0.71, not offered, 6.1 s, wrong | 179.35° / 101.72 mm, Uncertain, no flag, not offered, 5.7 s, wrong |
-| auto R3 to R1 | 91.56° / 30.39 mm, Good, no flag, not offered, 8.5 s, **wrong, settled** | 91.58° / 30.52 mm, Poor, no flag, not offered, 7.5 s, wrong |
-| auto R3 to R2 | 103.11° / 63.28 mm, Uncertain, ambiguous 0.86, not offered, 11.7 s, wrong | 132.22° / 69.64 mm, Good, ambiguous 0.72, not offered, 7.2 s, wrong |
-| cut R2 to R1 | 175.20° / 60.51 mm, Uncertain, no flag, not offered, 3.1 s, wrong | 175.20° / 60.51 mm, Uncertain, no flag, not offered, 3.0 s, wrong |
-| cut R3 to R1 | 91.64° / 30.54 mm, Good, no flag, not offered, 8.1 s, **wrong, settled** | 91.69° / 30.74 mm, Poor, no flag, not offered, 7.1 s, wrong |
-| cut R3 to R2 | 172.92° / 109.08 mm, Poor, no flag, not offered, 4.4 s, wrong | 172.92° / 109.08 mm, Poor, no flag, not offered, 4.2 s, wrong |
-| cut+sor R2 to R1 | 179.51° / 79.29 mm, Good, ambiguous 1.00, not offered, 3.1 s, wrong | 179.51° / 79.29 mm, Good, ambiguous 1.00, not offered, 2.8 s, wrong |
-| cut+sor R3 to R1 | 91.49° / 30.31 mm, Good, no flag, not offered, 54.4 s, wrong | 174.68° / 100.71 mm, Poor, no flag, not offered, 55.1 s, wrong |
-| cut+sor R3 to R2 | 106.40° / 48.97 mm, Poor, no flag, not offered, 5.5 s, wrong | 106.40° / 48.97 mm, Poor, no flag, not offered, 5.4 s, wrong |
+| auto R2 to R1 | 179.74° / 25.28 mm, Good, ambiguous 0.71, not offered, 6.1 s, wrong | 179.74° / 25.28 mm, Uncertain, ambiguous 0.71, not offered, 5.0 s, wrong |
+| auto R3 to R1 | 91.56° / 30.39 mm, Good, no flag, not offered, 8.5 s, **wrong, settled** | 91.56° / 30.39 mm, Poor, no flag, not offered, 5.6 s, wrong |
+| auto R3 to R2 | 103.11° / 63.28 mm, Uncertain, ambiguous 0.86, not offered, 11.7 s, wrong | 103.11° / 63.28 mm, Uncertain, ambiguous 0.86, not offered, 9.8 s, wrong |
+| cut R2 to R1 | 175.20° / 60.51 mm, Uncertain, no flag, not offered, 3.1 s, wrong | 175.20° / 60.51 mm, Uncertain, no flag, not offered, 2.9 s, wrong |
+| cut R3 to R1 | 91.64° / 30.54 mm, Good, no flag, not offered, 8.1 s, **wrong, settled** | 91.64° / 30.54 mm, Poor, no flag, not offered, 6.5 s, wrong |
+| cut R3 to R2 | 172.92° / 109.08 mm, Poor, no flag, not offered, 4.4 s, wrong | 172.92° / 109.08 mm, Poor, no flag, not offered, 4.6 s, wrong |
+| cut+sor R2 to R1 | 179.51° / 79.29 mm, Good, ambiguous 1.00, not offered, 3.1 s, wrong | 179.51° / 79.29 mm, Good, ambiguous 1.00, not offered, 2.9 s, wrong |
+| cut+sor R3 to R1 | 91.49° / 30.31 mm, Good, no flag, not offered, 54.4 s, wrong | 91.49° / 30.31 mm, Poor, no flag, not offered, 42.1 s, wrong |
+| cut+sor R3 to R2 | 106.40° / 48.97 mm, Poor, no flag, not offered, 5.5 s, wrong | 106.40° / 48.97 mm, Poor, no flag, not offered, 4.4 s, wrong |
 | part R2 to R1 | 178.99° / 25.27 mm, Good, no flag, not offered, 1.9 s, **wrong, settled** | 0.27° / 0.15 mm, Uncertain, no flag, offered, 2.6 s, **right** |
 | part R3 to R1 | 0.05° / 0.04 mm, Good, no flag, offered, 2.4 s, **right** | 0.05° / 0.04 mm, Good, no flag, offered, 2.1 s, **right** |
-| part R3 to R2 | 0.03° / 0.01 mm, Good, no flag, offered, 2.5 s, **right** | 0.03° / 0.01 mm, Good, no flag, offered, 2.3 s, **right** |
-| part+sor R2 to R1 | 179.88° / 25.27 mm, Good, no flag, not offered, 1.9 s, **wrong, settled** | 0.27° / 0.16 mm, Uncertain, ambiguous 0.76, offered, 2.7 s, **right** |
+| part R3 to R2 | 0.03° / 0.01 mm, Good, no flag, offered, 2.5 s, **right** | 0.03° / 0.01 mm, Good, no flag, offered, 2.4 s, **right** |
+| part+sor R2 to R1 | 179.88° / 25.27 mm, Good, no flag, not offered, 1.9 s, **wrong, settled** | 0.27° / 0.16 mm, Uncertain, ambiguous 0.96, offered, 2.8 s, **right** |
 | part+sor R3 to R1 | 0.08° / 0.04 mm, Good, no flag, offered, 2.2 s, **right** | 0.08° / 0.04 mm, Good, no flag, offered, 2.0 s, **right** |
-| part+sor R3 to R2 | 0.02° / 0.02 mm, Good, no flag, offered, 2.4 s, **right** | 0.02° / 0.02 mm, Good, no flag, offered, 2.4 s, **right** |
-| fused R2_fused to R1 | 178.70° / 58.65 mm, Good, ambiguous 0.87, not offered, 8.0 s, wrong | 179.63° / 27.15 mm, Good, ambiguous 0.97, not offered, 3.6 s, wrong |
-| fused R3_fused to R1 | 12.59° / 6.87 mm, Poor, no flag, not offered, 7.3 s, wrong | 12.59° / 6.87 mm, Poor, no flag, not offered, 6.6 s, wrong |
-| fused R3_fused to R2_fused | 133.86° / 90.81 mm, Uncertain, ambiguous 1.00, not offered, 10.2 s, wrong | 179.49° / 50.70 mm, Uncertain, no flag, not offered, 9.4 s, wrong |
-| auto R1 to R2+R3 | 91.68° / 28.38 mm, Uncertain, no flag, not offered, 22.8 s, wrong | 90.10° / 27.06 mm, Poor, no flag, not offered, 23.5 s, wrong |
+| part+sor R3 to R2 | 0.02° / 0.02 mm, Good, no flag, offered, 2.4 s, **right** | 0.02° / 0.02 mm, Good, no flag, offered, 2.3 s, **right** |
+| fused R2_fused to R1 | 178.70° / 58.65 mm, Good, ambiguous 0.87, not offered, 8.0 s, wrong | 178.70° / 58.65 mm, Poor, ambiguous 0.87, not offered, 7.7 s, wrong |
+| fused R3_fused to R1 | 12.59° / 6.87 mm, Poor, no flag, not offered, 7.3 s, wrong | 12.59° / 6.87 mm, Poor, no flag, not offered, 5.7 s, wrong |
+| fused R3_fused to R2_fused | 133.86° / 90.81 mm, Uncertain, ambiguous 1.00, not offered, 10.2 s, wrong | 133.86° / 90.81 mm, Uncertain, ambiguous 1.00, not offered, 8.0 s, wrong |
+| auto R1 to R2+R3 | 91.68° / 28.38 mm, Uncertain, no flag, not offered, 22.8 s, wrong | 91.68° / 28.38 mm, Poor, no flag, not offered, 23.5 s, wrong |
 | auto R2 to R3+R1 | 134.58° / 71.04 mm, Uncertain, ambiguous 0.82, not offered, 18.7 s, wrong | 134.58° / 71.04 mm, Uncertain, ambiguous 0.82, not offered, 20.5 s, wrong |
 | auto R3 to R1+R2 | 28.16° / 16.33 mm, Poor, no flag, not offered, 20.8 s, wrong | 28.16° / 16.33 mm, Poor, no flag, not offered, 19.3 s, wrong |
 | cut R1 to R2+R3 | 92.22° / 29.10 mm, Uncertain, no flag, not offered, 39.8 s, wrong | 92.22° / 29.10 mm, Poor, no flag, not offered, 39.2 s, wrong |
 | cut R2 to R3+R1 | 39.82° / 65.10 mm, Uncertain, no flag, not offered, 9.3 s, wrong | 39.82° / 65.10 mm, Uncertain, no flag, not offered, 8.5 s, wrong |
 | cut R3 to R1+R2 | 91.56° / 30.45 mm, Good, no flag, not offered, 9.3 s, **wrong, settled** | 91.56° / 30.45 mm, Poor, no flag, not offered, 8.3 s, wrong |
-| cut+sor R1 to R2+R3 | 89.99° / 25.88 mm, Uncertain, ambiguous 0.80, not offered, 31.1 s, wrong | 88.43° / 21.76 mm, Poor, no flag, not offered, 29.8 s, wrong |
-| cut+sor R2 to R3+R1 | 44.05° / 51.07 mm, Good, no flag, not offered, 8.9 s, wrong | 44.05° / 51.07 mm, Poor, no flag, not offered, 7.8 s, wrong |
-| cut+sor R3 to R1+R2 | 91.43° / 30.14 mm, Good, no flag, not offered, 9.5 s, **wrong, settled** | 88.51° / 23.42 mm, Poor, no flag, not offered, 7.7 s, wrong |
+| cut+sor R1 to R2+R3 | 89.99° / 25.88 mm, Uncertain, ambiguous 0.80, not offered, 31.1 s, wrong | 89.99° / 25.88 mm, Poor, ambiguous 0.80, not offered, 29.8 s, wrong |
+| cut+sor R2 to R3+R1 | 44.05° / 51.07 mm, Good, no flag, not offered, 8.9 s, wrong | 44.05° / 51.07 mm, Uncertain, no flag, not offered, 7.8 s, wrong |
+| cut+sor R3 to R1+R2 | 91.43° / 30.14 mm, Good, no flag, not offered, 9.5 s, **wrong, settled** | 91.43° / 30.14 mm, Poor, no flag, not offered, 7.7 s, wrong |
 | part R1 to R2+R3 | 0.17° / 0.06 mm, Uncertain, no flag, offered, 5.4 s, **right** | 0.17° / 0.06 mm, Uncertain, no flag, offered, 5.5 s, **right** |
 | part R2 to R3+R1 | 0.02° / 0.04 mm, Good, no flag, offered, 3.6 s, **right** | 0.02° / 0.04 mm, Good, no flag, offered, 3.7 s, **right** |
 | part R3 to R1+R2 | 0.03° / 0.05 mm, Good, no flag, offered, 3.4 s, **right** | 0.03° / 0.05 mm, Good, no flag, offered, 2.8 s, **right** |
@@ -173,7 +174,7 @@ sees the turntable still there. `+sor` is Remove Outliers 12 / 3.
   scans, and in Align All with each reference. Worst case 0.27° / 0.16 mm. In Align All all three
   placements now confirm each other.
 - R2 → R1 alone is right but "Uncertain": the two scans share a tenth of their surface.
-  With outliers removed it is also flagged ambiguous (0.76).
+  With outliers removed it is also flagged ambiguous (0.96).
 - **All other cleanings: never settled when wrong** (base: 6 settled wrong results here, 10 in the whole table).
   These are isolation problems (table in section 3): the turntable is still on R1 and R3, or `cut` took
   R2's own back for the table and kept 32 % of the part. `R2_fused` keeps 98 843 foreign points.
@@ -184,12 +185,12 @@ sees the turntable still there. `+sor` is Remove Outliers 12 / 3.
 | --- | --- | --- | --- |
 | 1-3 | Scraper R2 → R1, R3 → R1, R3 → R2 (`part`) | right, or ask with the right one offered | 179.0° **settled**; right; right | right; right; right |
 | 4 | Plate halves, noise 0.02 mm | right, not flagged | 0.01° / 0.02 mm, clear | the same |
-| 5 | The same, noise 0.05 mm | ask or right | 180° / 57.6 mm, asks, offered | the same |
+| 5 | The same, noise 0.05 mm | ask or right | 180° / 57.6 mm, asks, offered | 178° / 53.2 mm, asks, offered |
 | 6 | Halves without stickers | ask | 180° / 72.3 mm, asks, not offered | the same |
 | 7 | Notched bar, same face twice | right, not flagged | 0.02°, **flagged 0.94: fails** | 0.02° / 0.01 mm, clear |
 | 8a | Scraper-like part turned over, table planes | ask or right, offered | 180° / 25.9 mm, asks, **not offered: fails** | 180° / 25.9 mm, asks, offered |
 | 8b | The same without table planes | ask or right | 180° / 25.9 mm, asks, not offered | asks, offered |
-| 9 | `box_edges` | ask (right is better) | 180° / 44.0 mm, asks, offered | **right**, 0.01° / 0.03 mm, flagged 0.75 |
+| 9 | `box_edges` | ask (right is better) | 180° / 44.0 mm, asks, offered | the same, and Uncertain |
 | 10 | `shell_three_pass` pass 2 | ask or right | 0.15° / 0.14 mm, flagged 0.95 | the same |
 | 11 | `flat_vents` | right | 0.06° / 0.47 mm, flagged | the same |
 | 12 | `flat_vents_same_side` | right, not flagged | 0.01° / 0.11 mm, clear | the same |
@@ -197,10 +198,11 @@ sees the turntable still there. `+sor` is Remove Outliers 12 / 3.
 
 Expected outcomes of cases 1-12 were committed before the fix (`4d6924f`) and not changed since. Case 13 was added after it.
 
-- **Bar:** the half turn leaves 126 mm² of outline unshared, the right placement 0. That clears the flag.
+- **Bar:** the notch contradicts the half turn and nothing contradicts the right placement. That clears the flag.
 - **Case 13** guards against a mistake of my own. The outline cleared the half turn as a rival, which left a
   wrong placement looking settled (`turned_over_plate`, 3 of 18 variants). The outline now clears a rival
   only when the best result agrees in fine detail.
+- **Case 9** was right on `87141bf` only because the estimated conflict ranked placements. That is gone (section 9).
 - **Case 8** still asks: its best placement is the fold, and the right one is now offered. The outline
   would tell them apart (0 against 2 220 mm² unshared), but the fold covers only 0.79 of the outline,
   under the 0.85 from which two placements are compared. I kept the brief's 0.85: a pass slid too far
@@ -212,7 +214,7 @@ Expected outcomes of cases 1-12 were committed before the fix (`4d6924f`) and no
 | --- | --- | --- |
 | align_no_overlap 2 | 180.00° / 107.78 mm, Poor, not flagged | the same |
 | align_rim_trimmed 2 | 0.51° / 3.30 mm, Uncertain, not flagged | the same |
-| box_edges 2 | 179.96° / 61.96 mm, Good, ambiguous 0.84 | 179.96° / 61.96 mm, Good, ambiguous 0.74 |
+| box_edges 2 | 179.96° / 61.96 mm, Good, ambiguous 0.84 | the same |
 | flat_two_pass_offset 2 | 0.02° / 0.19 mm, Good, not flagged | the same |
 | flat_two_pass_tilt 2 | 0.25° / 0.32 mm, Good, not flagged | the same |
 | flat_vents 2 | 180.00° / 65.15 mm, Good, ambiguous 1.00 | the same |
@@ -222,18 +224,17 @@ Expected outcomes of cases 1-12 were committed before the fix (`4d6924f`) and no
 | perforated_grille 2 | 11.32° / 24.15 mm, Uncertain, not flagged | the same |
 | perforated_grille_same_side 2 | 0.05° / 0.11 mm, Uncertain, not flagged | the same |
 | plate_screws_bosses_ribs 2 | 180.00° / 68.61 mm, Good, ambiguous 0.99 | the same |
-| shell_three_pass 2 | 177.16° / 72.79 mm, Good, not flagged | 0.80° / 1.70 mm, Poor, not flagged |
+| shell_three_pass 2 | 177.16° / 72.79 mm, Good, not flagged | 177.16° / 72.79 mm, **Uncertain**, not flagged |
 | shell_three_pass 3 | 0.15° / 0.13 mm, Good, not flagged | the same |
 | shell_two_pass 2 | 0.24° / 0.18 mm, Good, ambiguous 0.81 | the same |
 
-7 of 15 are more than 5° off (base 8). No right pass became wrong and no clear result became
-ambiguous. `shell_three_pass` 2 was settled at 177° and now lands at 0.8° / 1.7 mm, shown as Poor.
+8 of 15 are more than 5° off, as on the base. No right pass became wrong and no clear result became
+ambiguous. `shell_three_pass` 2 is still wrong, but no longer settled.
 
 ### Does the evidence separate right from wrong?
 
 Every placement with at least 0.3 of the best score, over all test pairs (measured on `5891257`). "Right" includes the
-reference pose itself. "Stands over" is `estimated_conflict`; from 0.06 a result is not Good, from
-0.15 it is Poor.
+reference pose itself. "Stands over" is the larger share `estimated_conflict` measures; section 4 says what follows from it.
 
 | Case | Right: count, unshared mm², coverage, stands over | Wrong: count, unshared mm², coverage, stands over |
 | --- | --- | --- |
@@ -266,28 +267,29 @@ reference pose itself. "Stands over" is `estimated_conflict`; from 0.06 a result
 | shell_two_pass/2 | 3; 811 to 824; 0.92; - | 1; 818; 0.92; - |
 
 - **Outline.** Where a right pose claims the same outline (coverage 0.85 or more), it leaves 0 mm² on
-  the plates and the scraper, and 811 to 4 244 mm² on the shells, whose rims are seen differently. The
-  comparison between two poses is relative, so that offset does not matter. The scraper is not decided by
-  the outline: its fold no longer reaches 0.3 of the best score. The starting values 0.85 and 0.3 were not tuned.
+  the plates and the scraper, and 811 to 4 244 mm² on the shells, whose rims are seen differently. So unshared area
+  alone is no evidence against a pose. Since the review only its contradicting part counts: 0 mm² at every right
+  pose of the scraper. The scraper is not decided by the outline: its fold no longer reaches 0.3 of the best score.
+  The starting values 0.85 and 0.3 were not tuned.
 - **Slid passes.** Two half-overlapping passes slid onto each other reach coverage 1.0 with 0 mm²
   unshared (`flat_two_pass_*`). They cannot win, because the right pose (coverage 0.57) is not judged.
 - **Stands over.** "-" means not judged (scans from different sides, or too few points). Right poses: at
   most 0.01, and 0.06 for `cut` R3-R2, where R2 has lost most of the part. The two settled wrong ones on
-  the base (R3-R1 with `auto` and `cut`): 0.25.
+  the base (R3-R1 with `auto` and `cut`): 0.25, and 0.11 the other way round, so both scans stand over each other.
 
 ## 6. Checks
 
-All on the final code (`87141bf`; the later commits change only this report), release build, with both test sets:
+Release build, with both test sets. Section 9 says which commit each suite ran on.
 
 | Test | Result |
 | --- | --- |
 | `real_data_scraper` (5) | pass; base: 3 of 5 fail |
-| `near_ties` (7) | pass; base: 2 fail |
+| `near_ties` (16, and 4 slow ones ignored by default) | pass; base: 3 fail |
 | `synth_near_ties --check` (4 scenes) | all as expected; the base too |
 | `real_data` (7) | pass. Marker fits as on the base: S1-S3 0.272° / 0.632 mm, S2-S3 0.100° / 0.182 mm |
 | `real_data_trim`, `real_data_wall`, new `real_data_whole_scene` | pass |
 | `symmetric_plate` (3), `turned_over_plate` (2), `thin_wall`, `align_two_face`, `wall_band` | pass |
-| Unit tests of `scancraft-align` | 105 pass |
+| Unit tests of `scancraft-align` | 107 pass |
 | `scancraft-synth` | 34 pass, 2 ignored |
 | `scancraft` (app), `--skip discovery` | 697 pass, 29 ignored. An earlier run on a busy machine had two 60 s time-outs in tracking tests; they pass on a free one |
 
@@ -300,17 +302,16 @@ From `align_robust` on every pair of the test data (18 scraper, 3 shell, 15 synt
 | Pair | Base | Now | Why |
 | --- | --- | --- | --- |
 | `part` R2 → R1 | Good, both directions, no wall search | Uncertain, both directions, wall search | The right pose replaces the fold; its small overlap is not Good, so `wanted` asks for the search |
-| `part+sor` R2 → R1 | Good, reverse ICP, no wall search | Uncertain, both directions, ambiguous 0.76, wall search | The same; the fold stays close enough to be a rival |
+| `part+sor` R2 → R1 | Good, reverse ICP, no wall search | Uncertain, both directions, ambiguous 0.96, wall search | The same; the fold stays close enough to be a rival |
 | `auto` R3 → R1, `cut` R3 → R1 | Good, both directions | Poor, both directions | The part stands over the other scan's bare turntable |
 | `cut+sor` R3 → R1 | Good, unconfirmed | Poor, unconfirmed | The same |
-| `auto` R2 → R1 | Good, unconfirmed, ambiguous | Uncertain, both directions | The fold is Poor now, as the part stands over the turntable; another wrong pose leads, not settled |
-| `auto` R3 → R2 | Uncertain, unconfirmed, ambiguous, wall search | Good, both directions, ambiguous 0.72, no wall search | The wrong best result lost score (stands over); another wrong one leads, flagged |
-| `R2_fused` → R1 | Good, both directions, ambiguous, wall search | Good, unconfirmed, ambiguous, no wall search | Another of several wrong folds leads. The wall search is skipped when only the estimated conflict asks for it |
-| `R3_fused` → `R2_fused` | Uncertain, unconfirmed, ambiguous | Uncertain, unconfirmed | Two wrong poses had the same score; one of them is Poor now, so no rival is left |
-| synth `shell_three_pass` 2 | Good, both directions, no wall search (settled at 177°) | Poor, unconfirmed, wall search (0.8° / 1.7 mm) | The wrong pose stands over the other scan; the feature result near the right one is left |
+| `auto` R2 → R1 | Good, unconfirmed, ambiguous | Uncertain, unconfirmed, ambiguous | The part stands over R1's bare turntable |
+| `R2_fused` → R1 | Good, both directions, ambiguous | Poor, both directions, ambiguous | Both scans stand over each other |
+| synth `shell_three_pass` 2 | Good, both directions (settled at 177°) | Uncertain, both directions | One scan stands over the other |
+| synth `box_edges` 2 (Plane Cut isolation) | Good, ambiguous | Uncertain, ambiguous | The same |
 
-All other 26 pairs, the three shell pairs among them: verdict, direction check, flag and wall search as on the base. No new
-flag switched off a seeded reverse ICP that had confirmed a right pose.
+The placements and flags of all other pairs, the three shell pairs among them, are those of the base. The estimate runs after
+the direction check, so it cannot switch off a seeded reverse ICP.
 
 Align All, scraper: with `part` and `part+sor` the edges were R1-R2 in the tree (the fold) and R1-R3 thrown out by the
 loop check; now R1-R3 and R2-R3 are the tree and R1-R2 closes the loop. With `auto` and `cut`, R1-R3 was in the tree at
@@ -323,6 +324,7 @@ rejected before and still is.
 | --- | --- |
 | `near_ties::a_notched_bar_is_placed_right_and_clear` | `near_ties.rs:209: the notch decides it: … ambiguous: true` |
 | `near_ties::a_part_turned_over_on_its_table_is_right_or_offered` | `near_ties.rs:268: the right placement is not on the list: … offered: false` |
+| `near_ties::a_clean_looking_fold_of_a_turned_over_part_asks` (section 9) | 180.0° / 26.1 mm, settled |
 | `real_data_scraper::align_pass_of_every_pair` | `part R2 to R1: 179.0 deg / 25.3 mm, WRONG AND SETTLED`, `auto R3 to R1: 91.6 deg / 30.4 mm, WRONG AND SETTLED` |
 | `real_data_scraper::align_pass_onto_the_other_two` | `cut R3 to R1+R2: 91.6 deg / 30.4 mm, WRONG AND SETTLED` |
 | `real_data_scraper::align_all_with_each_reference` | `auto all, reference R1: R3: 91.6 deg / 30.4 mm, WRONG AND SETTLED` |
@@ -333,60 +335,52 @@ reference checks of `real_data_scraper` pass on the base: they are guards.
 
 ### Timing
 
-Medians, both sides alternating on an otherwise idle 6-core sandbox; base is `da421f5`, now is `87141bf`.
+Both sides alternating (scraper, medians) or one after the other (`wall_timing`, one run each) on an otherwise idle 6-core sandbox.
+Base is `da421f5`, now is `6204267`.
 
 | Pair | Base s | Now s | Change | CPU change | Samples each |
 | --- | --- | --- | --- | --- | --- |
-| auto R2 R1 | 6.07 | 5.68 | -6 % | -9 % | 3 |
-| auto R3 R1 | 8.52 | 7.49 | -12 % | -14 % | 8 |
-| auto R3 R2 | 11.70 | 7.16 | -39 % | -45 % | 3 |
-| cut+sor R2 R1 | 3.07 | 2.82 | -8 % | -6 % | 5 |
-| cut+sor R3 R1 | 54.42 | 55.14 | +1 % | +1 % | 3 |
-| cut+sor R3 R2 | 5.51 | 5.41 | -2 % | -2 % | 3 |
-| cut R2 R1 | 3.15 | 3.01 | -4 % | -2 % | 5 |
-| cut R3 R1 | 8.08 | 7.14 | -12 % | -13 % | 3 |
-| cut R3 R2 | 4.42 | 4.16 | -6 % | -5 % | 5 |
-| fused R2 R1 | 8.01 | 3.62 | -55 % | -56 % | 3 |
-| fused R3 R1 | 7.30 | 6.61 | -9 % | -7 % | 3 |
-| fused R3 R2 | 10.25 | 9.40 | -8 % | -11 % | 3 |
-| part+sor R2 R1 | 1.88 | 2.71 | +44 % | +65 % | 5 |
-| part+sor R3 R1 | 2.18 | 1.99 | -9 % | -8 % | 5 |
-| part+sor R3 R2 | 2.42 | 2.35 | -3 % | -9 % | 5 |
-| part R2 R1 | 1.90 | 2.58 | +36 % | +40 % | 5 |
-| part R3 R1 | 2.42 | 2.10 | -13 % | -11 % | 5 |
-| part R3 R2 | 2.49 | 2.26 | -9 % | -13 % | 5 |
-| **All scraper pairs** | **143.8** | **131.6** | **-8 %** | | |
-| align pass: solid part, partial overlap (Good, 0.56 of the pass) | 0.69 | 0.69 | +0 % | | 5 |
-| align all: turntable, 5 passes 40 degrees apart (partial overlaps) | 5.10 | 5.19 | +2 % | | 5 |
-| align all: turntable, 4 passes 80 degrees apart | 2.43 | 2.36 | -3 % | | 5 |
-| align pass: VFold sheet 2 mm, bottom -> top | 30.45 | 33.06 | +9 % | | 3 |
-| align pass: VFold sheet 3.7 mm, bottom -> top | 24.27 | 34.96 | +44 % | | 3 |
-| align pass: VFold sheet 6 mm, bottom -> top | 42.44 | 47.40 | +12 % | | 3 |
-| align pass: Dome sheet 3.7 mm, bottom -> top | 30.99 | 33.66 | +9 % | | 3 |
-| align all: V fold sheet, two tops and two bottoms | 92.13 | 96.75 | +5 % | | 3 |
-| align pass: real S2 -> S1 (inside onto outside, rim only) | 123.19 | 120.22 | -2 % | | 3 |
-| align pass: real S3 -> S1 | 13.97 | 12.20 | -13 % | | 3 |
-| align pass: real S3 -> S2 | 15.13 | 9.90 | -35 % | | 3 |
-| align all: real S1, S2, S3 | 100.92 | 98.65 | -2 % | | 3 |
-| align pass: dense solid part, partial overlap | 10.37 | 7.77 | -25 % | | 3 |
-| align all: dense turntable, 5 passes 40 degrees apart | 68.38 | 59.71 | -13 % | | 3 |
-| **All of `wall_timing`** | **560.5** | **562.5** | **+0 %** | | |
-| **Both** | **704.2** | **694.1** | **-1 %** | | |
+| auto R2 R1 | 5.47 | 4.95 | -10 % | -7 % | 3 |
+| auto R3 R1 | 6.01 | 5.64 | -6 % | -6 % | 3 |
+| auto R3 R2 | 9.36 | 9.83 | +5 % | -7 % | 3 |
+| cut R2 R1 | 3.49 | 2.93 | -16 % | -4 % | 5 |
+| cut R3 R1 | 6.72 | 6.54 | -3 % | -8 % | 3 |
+| cut R3 R2 | 4.64 | 4.60 | -1 % | -6 % | 5 |
+| cut+sor R2 R1 | 3.09 | 2.86 | -7 % | -8 % | 5 |
+| cut+sor R3 R1 | 42.47 | 42.07 | -1 % | -3 % | 1 |
+| cut+sor R3 R2 | 4.83 | 4.44 | -8 % | -2 % | 3 |
+| fused R2 R1 | 8.26 | 7.73 | -6 % | -7 % | 5 |
+| fused R3 R1 | 6.21 | 5.73 | -8 % | -6 % | 3 |
+| fused R3 R2 | 8.77 | 8.04 | -8 % | -8 % | 3 |
+| part R2 R1 | 1.94 | 2.59 | +34 % | +45 % | 5 |
+| part R3 R1 | 2.49 | 2.10 | -16 % | -11 % | 5 |
+| part R3 R2 | 2.73 | 2.37 | -13 % | -11 % | 5 |
+| part+sor R2 R1 | 1.94 | 2.81 | +45 % | +60 % | 5 |
+| part+sor R3 R1 | 2.20 | 2.03 | -8 % | -9 % | 5 |
+| part+sor R3 R2 | 2.43 | 2.33 | -4 % | -8 % | 5 |
+| **All scraper pairs** | **123.0** | **119.6** | **-3 %** | | |
+| align pass: solid part, partial overlap (Good, 0.56 of the pass) | 0.46 | 0.60 | +30 % | | 1 |
+| align all: turntable, 5 passes 40 degrees apart (partial overlaps) | 3.35 | 4.53 | +35 % | | 1 |
+| align all: turntable, 4 passes 80 degrees apart | 1.77 | 2.22 | +25 % | | 1 |
+| align pass: VFold sheet 2 mm, bottom -> top | 25.12 | 28.38 | +13 % | | 1 |
+| align pass: VFold sheet 3.7 mm, bottom -> top | 30.62 | 29.45 | -4 % | | 1 |
+| align pass: VFold sheet 6 mm, bottom -> top | 43.64 | 43.20 | -1 % | | 1 |
+| align pass: Dome sheet 3.7 mm, bottom -> top | 30.71 | 29.62 | -4 % | | 1 |
+| align all: V fold sheet, two tops and two bottoms | 93.27 | 76.83 | -18 % | | 1 |
+| align pass: real S2 -> S1 (inside onto outside, rim only) | 120.60 | 113.98 | -5 % | | 1 |
+| align pass: real S3 -> S1 | 15.46 | 11.31 | -27 % | | 1 |
+| align pass: real S3 -> S2 | 15.38 | 10.52 | -32 % | | 1 |
+| align all: real S1, S2, S3 | 95.71 | 103.59 | +8 % | | 1 |
+| align pass: dense solid part, partial overlap | 9.32 | 7.95 | -15 % | | 1 |
+| align all: dense turntable, 5 passes 40 degrees apart | 62.41 | 56.15 | -10 % | | 1 |
+| **All of `wall_timing`** | **547.8** | **518.3** | **-5 %** | | |
+| **Both** | **670.9** | **637.9** | **-5 %** | | |
 
-- **Within 15 %** for every pair of 5 s or more except the `VFold sheet 3.7 mm` row, and for the sum.
-- **That row is noise of the machine.** The same base binary took 24, 24 and 38 s for it, and 30 to 36 s in four earlier
-  rounds. So I timed the sheets again, five times each in close alternation, with CPU seconds:
-
-| Sheet | Base s | Now s | Change | Base CPU s | Now CPU s | CPU change |
-| --- | --- | --- | --- | --- | --- | --- |
-| VFold 2 mm | 35.5 | 34.9 | -2 % | 178 | 174 | -2 % |
-| VFold 3.7 mm | 36.6 | 34.0 | -7 % | 181 | 167 | -8 % |
-| VFold 6 mm | 55.3 | 51.5 | -7 % | 282 | 273 | -3 % |
-| Dome 3.7 mm | 35.5 | 34.4 | -3 % | 177 | 171 | -3 % |
-
-- The part R2 → R1 takes 0.7 to 0.8 s longer (below 5 s), because the wall search now runs for it.
-- An earlier state of the fix (`5891257`) took a quarter to a third longer on the dense solid part. `87141bf` removed that; all
-  placements and verdicts stayed the same.
+- **Within 15 %** for every pair of 5 s or more, and for the sum. The rows with one sample can be off by 10 to 20 %.
+- The part R2 → R1 takes 0.6 to 0.9 s longer (below 5 s), because the wall search now runs for it.
+- The three small `wall_timing` cases took 0.1 to 1.2 s longer in this one run. Before the review, five runs each showed no difference
+  (-3 to +2 %). I did not repeat them, so part of this may be the search that now always runs.
+- An earlier state of the fix (`5891257`) took a quarter to a third longer on the dense solid part. That is gone.
 - The base does not have the branch's newer `scancraft-slam` (it also checks normals); that alone cost about 4 to 5 % on the dense solid part.
 
 Whole shell scenes with their tables left in (one run per pair on `5891257`, CPU seconds, base and now side by side): S1-S2 256 and
@@ -400,7 +394,7 @@ Whole shell scenes with their tables left in (one run per pair on `5891257`, CPU
   score), but the turntable pierces the part there, so it is Poor and not offered. The base does the same.
 - **The manual Flip tool** (§2.10) is not built. It is still useful for parts like near-tie case 8, where the user has to step to the right placement.
 - **The app does not yet say this well:** "another fits almost as well (NN %)" reads oddly for ratios
-  between 30 and 70 %, which the outline can now raise.
+  between 30 and 70 %, which the outline can now raise, and for other placements shown at well over 100 % of a doubted best one.
 - **Not checked:** the app's window; scans recorded by ScanCraft itself (they carry views, so
   `estimated_conflict` is off for them); other turned-over parts than this scraper and the hand-built one.
 
@@ -411,7 +405,7 @@ Proposed text for `docs/open-issues.md`:
 > on scans cleaned to the part are right. Open: Isolate Object and Plane Cut leave the turntable on R1
 > and R3 (Align is then wrong or places nothing, but no longer shows it as settled); the manual Flip tool.
 
-> **§4.15 item 4** Done 2026-12-22: `scancraft-align/tests/near_ties.rs` (7 tests),
+> **§4.15 item 4** Done 2026-12-22: `scancraft-align/tests/near_ties.rs` (20 tests),
 > `scancraft-synth` example `synth_near_ties --check` (4 scenes), `real_data_scraper.rs` (3 pairs).
 > Free space is estimated for scans without views (`quality::estimated_conflict`).
 
@@ -422,3 +416,95 @@ Proposed text for `docs/open-issues.md`:
   but `scancraft-slam/src/point_to_plane.rs` now also checks normals when it counts inliers.
 - I added the `part` cleaning, because none of the cleanings in the brief leaves only the scraper on R1 and R3.
 
+## 9. Review
+
+An independent review of `87141bf` (`da421f5` is the base) had four findings. All four hold. The
+"Now" columns of sections 5 and 6 are measured on the corrected code.
+
+| Finding | What was wrong | What changed |
+| --- | --- | --- |
+| 1, high | The outline counted every area that only one scan has. A patch at the rim that one scan had not seen, or a piece of the turntable beside the part, then made the *wrong* half turn look better, and could clear the flag too | An area counts only where both scans show how the part ends (section 4). A placement also has to have no worse fine detail to replace another one, or to clear its flag |
+| 2, high | The estimated conflict ranked placements. A shelf that only one scan saw from above pushed the right one down to Poor | It no longer ranks. It lowers the verdict of the placement chosen without it, and only to Uncertain when just one scan stands over the other |
+| 3, high | The search for a turned-over part ran only when the best result already looked suspicious. A fold can look clean | It always runs. A feature result that is not Poor and lies elsewhere now opens the search for the other alternatives too |
+| 4, low | A test comment said that pairs seen from one side never use the through-opening rules. True only for parts thicker than a wall can be (8 mm) | Comment corrected. The behaviour is the base's |
+
+Three more changes followed from these:
+
+- **The estimate is capped at 0.16**, just above the Poor limit. A Poor result with score 0 would have made the app show
+  the other placements at millions of percent. They can still read well above 100 %.
+- **Which wall placements the estimate skips.** It skipped every placement with any wall pair, so 6 % of side walls exempted the
+  wrong `shell_three_pass` 2 and it was settled again. Now only a wall share of 0.3 or more is exempt, the limit
+  the code already used elsewhere.
+- **The placement chosen without a through-wall result** is the ordinary one again, estimate included, if the wall search finds nothing.
+
+### The review's cases
+
+Built again from the review's description, so single numbers differ from the review's. "Asks" means wrong, but not settled.
+
+| Case | Base | `87141bf` | Now |
+| --- | --- | --- | --- |
+| plate, shelf 10 mm deep seen once | 179.60° / 55.01 mm, Good, flagged 2.40, asks | 179.96° / 64.67 mm, Good, flagged 0.72, asks | 179.60° / 55.01 mm, Good, flagged 2.40, asks |
+| plate, shelf 20 mm deep seen once | 0.01° / 0.00 mm, Good, right | 179.96° / 67.26 mm, Good, flagged 0.98, asks, not offered | 0.01° / 0.00 mm, Uncertain, right |
+| plate, shelf 30 mm deep seen once | 0.01° / 0.01 mm, Good, right | 180.00° / 107.23 mm, Uncertain, flagged 0.80, asks, not offered | 0.01° / 0.01 mm, Uncertain, right |
+| bar, notch (8, 6), unseen patches 9 x 8 | 0.01° / 0.00 mm, Good, flagged 0.95, right | 179.96° / 80.20 mm, Good, flagged 1.05, asks | 0.01° / 0.00 mm, Good, flagged 0.71, right |
+| bar, notch (8, 6), unseen patches 12 x 10 | 0.01° / 0.00 mm, Good, flagged 0.97, right | 179.96° / 79.18 mm, Good, flagged 1.03, asks | 0.01° / 0.00 mm, Good, right |
+| bar, notch (8, 6), unseen patches 16 x 14 | 0.02° / 0.01 mm, Good, flagged 0.99, right | 180.00° / 78.63 mm, Good, flagged 1.01, asks | 0.02° / 0.01 mm, Good, flagged 0.78, right |
+| bar, notch (8, 6), unseen patches 20 x 12 | 0.01° / 0.00 mm, Good, flagged 1.00, right | 180.00° / 78.46 mm, Good, flagged 1.00, asks | 0.01° / 0.00 mm, Good, right |
+| bar, notch (12, 8), unseen patches 20 x 14 | 0.01° / 0.00 mm, Good, flagged 0.97, right | 180.00° / 77.31 mm, Good, flagged 1.16, asks | 0.01° / 0.00 mm, Good, right |
+| bar, notch (12, 8), unseen patches 24 x 14 | 0.01° / 0.00 mm, Good, right | 0.01° / 0.00 mm, Good, right | 0.01° / 0.00 mm, Good, right |
+| bar, edge strip missing in one pass | 0.01° / 0.01 mm, Good, flagged 0.95, right | 179.91° / 79.60 mm, Uncertain, flagged 1.35, asks | 0.01° / 0.01 mm, Good, flagged 0.73, right |
+| disc with a flat, unseen patches | 0.01° / 0.00 mm, Good, flagged 0.75, right | 176.56° / 63.93 mm, Good, flagged 1.41, asks | 0.01° / 0.00 mm, Good, flagged 0.75, right |
+| bar, 1 sticker, unseen patches 16 x 12 | 0.01° / 0.00 mm, Good, flagged 0.83, right | 180.00° / 77.87 mm, Good, flagged 1.21, asks | 0.01° / 0.00 mm, Good, right |
+| bar, 4 stickers, unseen patches 16 x 12 | 0.01° / 0.00 mm, Good, right | 0.01° / 0.00 mm, Good, flagged 0.52, right | 0.01° / 0.00 mm, Good, right |
+| bar, notch (12, 8), block +6 mm beside it | 179.96° / 78.29 mm, Good, flagged 0.93, asks | 179.96° / 78.29 mm, Good, **wrong, settled** | 0.02° / 0.01 mm, Good, flagged 1.08, right |
+| bar, notch (12, 8), block +0 mm beside it | 180.00° / 78.78 mm, Good, flagged 0.97, asks | 180.00° / 78.78 mm, Good, **wrong, settled** | 0.01° / 0.00 mm, Good, flagged 1.03, right |
+| bar, notch (12, 8), block -2 mm beside it | 180.00° / 78.95 mm, Good, flagged 0.99, asks | 180.00° / 78.95 mm, Good, **wrong, settled** | 0.02° / 0.01 mm, Good, flagged 1.01, right |
+| bar, notch (4, 3), block +6 mm beside it | 180.00° / 78.86 mm, Good, flagged 0.90, asks | 180.00° / 78.86 mm, Good, **wrong, settled** | 180.00° / 78.86 mm, Good, flagged 0.90, asks |
+| bar, notch (4, 3), block -2 mm beside it | 180.00° / 79.18 mm, Good, flagged 0.95, asks | 180.00° / 79.18 mm, Good, **wrong, settled** | 180.00° / 79.18 mm, Good, flagged 0.95, asks |
+| scraper-like part, 12 mm, no end wall, seeds (81, 82), with table planes | 180.00° / 26.13 mm, Good, **wrong, settled**, not offered | 180.00° / 26.13 mm, Good, **wrong, settled**, not offered | 180.00° / 26.13 mm, Good, flagged 0.83, asks |
+| scraper-like part, 12 mm, no end wall, seeds (91, 92), with table planes | 180.00° / 25.85 mm, Good, **wrong, settled**, not offered | 180.00° / 25.85 mm, Good, **wrong, settled**, not offered | 180.00° / 25.85 mm, Good, flagged 0.86, asks |
+| scraper-like part, 12 mm, no end wall, seeds (101, 102), with table planes | 180.00° / 25.93 mm, Good, flagged 0.86, asks | 180.00° / 25.93 mm, Good, flagged 0.86, asks | 180.00° / 25.93 mm, Good, flagged 0.86, asks |
+| scraper-like part, 12 mm, no end wall, seeds (81, 82), no table planes | 180.00° / 26.13 mm, Good, **wrong, settled**, not offered | 180.00° / 26.13 mm, Good, **wrong, settled**, not offered | 180.00° / 26.13 mm, Good, flagged 0.83, asks, not offered |
+| scraper-like part, 12 mm, no end wall, seeds (91, 92), no table planes | 180.00° / 25.85 mm, Good, **wrong, settled**, not offered | 180.00° / 25.85 mm, Good, **wrong, settled**, not offered | 180.00° / 25.85 mm, Good, flagged 0.86, asks |
+| scraper-like part, 5 mm, no end wall, seeds (81, 82), with table planes | 180.00° / 25.10 mm, Good, flagged 0.78, asks, not offered | 180.00° / 25.10 mm, Good, flagged 0.78, asks, not offered | 180.00° / 25.10 mm, Good, flagged 0.78, asks, not offered |
+| scraper-like part, 5 mm, no end wall, seeds (91, 92), with table planes | 180.00° / 24.92 mm, Good, flagged 0.78, asks, not offered | 180.00° / 24.92 mm, Good, flagged 0.78, asks, not offered | 180.00° / 24.92 mm, Good, flagged 0.78, asks, not offered |
+| bar, leftover turntable 50 x 6 | 180.00° / 76.33 mm, Good, flagged 1.00, asks | 180.00° / 76.33 mm, Good, **wrong, settled** | 0.01° / 0.01 mm, Good, flagged 1.00, right |
+| plate, two shelves 20 mm deep, each seen once | 0.00° / 0.00 mm, Good, right | 180.00° / 55.42 mm, Good, flagged 0.90, asks, not offered | 0.00° / 0.00 mm, Poor, right |
+
+- **Not solved, but asking:** the turned-over part without the end wall still lands on the fold. The right placement
+  is offered for the 12 mm handle on its table; not always without table planes, and not for the 5 mm handle. The same goes for the bar with
+  a 4 x 3 mm notch, whose notch is smaller than the outline can see.
+- **The 10 mm shelf** asks on the base as well. There the older through-opening rule picks a placement with a lower score than the right one (ratio 2.40).
+- **A shelf seen by one scan only** is now right but "Uncertain" instead of Good. I accept that: the same evidence is what
+  keeps a part folded onto a bare turntable from being settled (`auto` R2 → R1).
+
+### Tests
+
+New in `near_ties.rs`. All nine fail on `87141bf`:
+
+| Test | `87141bf` | Now |
+| --- | --- | --- |
+| `a_patch_missing_at_opposite_ends_does_not_turn_a_bar` | fails | passes |
+| `a_strip_missing_along_one_edge_does_not_turn_a_bar` | fails | passes |
+| `patches_missing_at_the_rim_do_not_turn_a_disc` | fails | passes |
+| `stickers_beat_patches_missing_at_opposite_ends` | fails | passes |
+| `a_leftover_of_the_turntable_does_not_settle_a_turned_bar` | fails | passes |
+| `a_block_left_beside_the_part_does_not_settle_a_turned_bar` | fails | passes |
+| `a_shelf_only_one_pass_saw_does_not_turn_a_plate` | fails | passes |
+| `two_shelves_each_seen_once_do_not_turn_a_plate` | fails | passes |
+| `a_clean_looking_fold_of_a_turned_over_part_asks` | fails | passes |
+
+Finding 4 is a comment, so it has no test. Four more sweeps are ignored by default; they pass too.
+
+### Which commit was tested
+
+The final code is `6204267`. It differs from `ad81ddb` only in which placements the estimate skips (0.3 wall share), so it can
+only lower the verdict of a placement with a smaller wall share.
+
+- On `6204267`: unit tests, `near_ties`, `synth_near_ties`, `synth_align`, `real_data_whole_scene`, `scancraft-synth`, the app, all timings (which include the three shell pairs and the sheets), Align All of the scraper.
+- On `ad81ddb` only: the other suites of section 6.
+
+### What the corrections cost
+
+Nothing that matters in time (section 6): the scraper pairs take 3 % less than the base, `wall_timing` 5 % less. The results in `wall_timing`
+are the same as the base's in every row.
