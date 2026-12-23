@@ -8,6 +8,8 @@
 //! `--passes DIR` also writes every finished Feature and Color pass to `DIR/seed-N/CASE/`.
 //! `track_bench --refine DIR --out FILE [--cases A,B] [--jobs N]` tracks nothing: it reads such
 //! passes, refines them with `scancraft-refine` and writes the scores before and after.
+//! `--study DIR --out CSV` measures on such passes how far the registration of two frames can be
+//! trusted.
 
 #[allow(dead_code)]
 mod cases;
@@ -19,6 +21,7 @@ mod noise;
 mod pass_files;
 #[allow(dead_code)]
 mod passes;
+mod study;
 
 use cases::{CapturedMap, Case, Fault, Group, Motion, RunSettings, Scene, SceneFacts, Track};
 use scancraft_core::SensorFrame;
@@ -36,6 +39,7 @@ struct Args {
     trace: Option<PathBuf>,
     passes: Option<PathBuf>,
     refine: Option<PathBuf>,
+    study: Option<PathBuf>,
     settings: RunSettings,
 }
 
@@ -53,6 +57,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         trace: None,
         passes: None,
         refine: None,
+        study: None,
         settings: RunSettings {
             seed: 1,
             ..Default::default()
@@ -84,6 +89,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--trace" => args.trace = Some(PathBuf::from(value()?)),
             "--passes" => args.passes = Some(PathBuf::from(value()?)),
             "--refine" => args.refine = Some(PathBuf::from(value()?)),
+            "--study" => args.study = Some(PathBuf::from(value()?)),
             "--list" => {
                 for c in cases::all_cases().iter().chain(&cases::extra_cases()) {
                     println!("{}{}", c.name, if c.quick { " (quick)" } else { "" });
@@ -141,6 +147,18 @@ fn main() {
             ..
         })) => {
             if let Err(e) = refine_saved(&dir, &out, only.as_deref(), jobs) {
+                eprintln!("track_bench: {e}");
+                std::process::exit(2);
+            }
+            return;
+        }
+        Ok(Some(Args {
+            study: Some(dir),
+            out,
+            only,
+            ..
+        })) => {
+            if let Err(e) = study::study(&dir, &out, only.as_deref()) {
                 eprintln!("track_bench: {e}");
                 std::process::exit(2);
             }
