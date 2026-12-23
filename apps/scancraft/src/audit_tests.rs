@@ -929,3 +929,30 @@ fn an_opened_project_does_not_inherit_the_undo_steps_of_the_tab() {
     app.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ------------------------------------------------------------- D10, D12, D13: the smaller ones
+
+/// D10: stop, then look at another tab: the stopped pass still gets its last frames.
+#[test]
+fn a_pass_stopped_just_before_a_tab_switch_gets_its_last_frames() {
+    let mut app = app();
+    add_pass(&mut app, 1, AlignState::Reference);
+    let more = stored_keyframes(1.0).into_iter().map(|k| scancraft_slam::KeyframeData { id: k.id + 2, ..k });
+    let kfs = stored_keyframes(1.0).into_iter().chain(more).map(scancraft_slam::Keyframe::from_data).collect();
+    let first = stored_keyframes(1.0).into_iter().map(scancraft_slam::Keyframe::from_data).collect();
+    *app.passes[0].tracker.lock().unwrap() = scancraft_slam::Tracker::from_keyframes(project::tracker_config(&ScanConfig::default(), None, false), first);
+    app.scan_workers.begin(1);
+    app.active_pass = Some(1);
+    app.capture = Capture::Running;
+    app.finish_capture();
+    assert!(app.pending_final.contains_key(&1));
+    app.new_tab();
+    // The worker adds its last frames and ends while the other tab is shown.
+    *app.tabs[0].passes_for_test()[0].tracker.lock().unwrap() = scancraft_slam::Tracker::from_keyframes(project::tracker_config(&ScanConfig::default(), None, false), kfs);
+    app.scan_workers.end(1);
+    app.refresh_pending_final(Some(1));
+    app.switch_tab(0);
+    let model = app.passes[0].tracker.lock().unwrap().fused_points().len();
+    assert_eq!((app.passes[0].layer.len(), app.passes[0].keyframes.len()), (model, 4), "the pass still shows the state at the stop");
+    assert!(app.pending_final.is_empty());
+}

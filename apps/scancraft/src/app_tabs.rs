@@ -27,6 +27,8 @@ pub struct ProjectTab {
     holes: Option<HolePreview>,
     solid_keep: Vec<crate::model::SolidKeepSite>,
     history: History,
+    /// Passes stopped just before the switch, whose scan worker was still working.
+    pending_final: std::collections::HashMap<u32, super::HiddenForCapture>,
     pub project: ProjectInfo,
     align_preview: Option<AlignPreview>,
     poses_preview: Option<PosesPreview>,
@@ -49,6 +51,11 @@ pub struct ProjectTab {
 }
 
 impl ProjectTab {
+    #[cfg(test)]
+    pub(super) fn passes_for_test(&self) -> &[ScanPass] {
+        &self.passes
+    }
+
     /// An empty project called `name`.
     pub fn empty(name: String) -> Self {
         let mut camera = Camera::default();
@@ -64,6 +71,7 @@ impl ProjectTab {
             holes: None,
             solid_keep: Vec::new(),
             history: History::default(),
+            pending_final: Default::default(),
             project: ProjectInfo { name, ..ProjectInfo::default() },
             align_preview: None,
             poses_preview: None,
@@ -141,7 +149,7 @@ impl ScanCraftApp {
         self.view_follow = super::ViewFollow::default();
         swap(&mut self.settings.project_path, &mut tab.project_path);
         // A stopped pass waiting for its worker belongs to the project it was captured in.
-        self.pending_final.clear();
+        swap(&mut self.pending_final, &mut tab.pending_final);
         // The pass strip shows the last capture of the project it was made in; pass ids repeat
         // between projects, so it must not follow a tab switch.
         self.last_capture = None;
@@ -177,6 +185,8 @@ impl ScanCraftApp {
         self.active_tab = i;
         // The parked project's change state carries over: `dirty()` compares generations.
         self.project.saved_generation = if dirty { 0 } else { self.next_generation };
+        // Passes whose scan worker ended while another tab was shown get their final points now.
+        self.refresh_pending_final(None);
         if self.settings.project_path.is_empty() {
             self.settings.project_path = super::default_project_path_for(&self.project.name);
         }
