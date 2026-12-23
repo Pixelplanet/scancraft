@@ -1872,8 +1872,16 @@ impl ScanCraftApp {
                     match saved {
                         Ok((report, note)) => JobResult::Saved { message: format!("{}{}", bundle_message(&passes, &report), note.unwrap_or_default()), path: target, name, store: Some(Store::bundle(work)) },
                         Err(e) => {
-                            let _ = work.close();
-                            JobResult::Failed(format!("Could not save the bundle: {e}"))
+                            // The tab keeps its staging folder: the recordings moved out of it go
+                            // back first. If that fails, the working folder with them stays.
+                            let kept = match staging.as_deref().map_or(Ok(0), |st| move_raw_files(work.dir(), st)) {
+                                Ok(_) => {
+                                    let _ = work.close();
+                                    String::new()
+                                }
+                                Err(back) => format!(" · the raw recordings are in {} ({back})", work.dir().display()),
+                            };
+                            JobResult::Failed(format!("Could not save the bundle: {e}{kept}"))
                         }
                     }
                 });

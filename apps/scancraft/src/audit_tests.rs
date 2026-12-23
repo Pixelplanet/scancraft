@@ -748,3 +748,37 @@ fn an_empty_capture_is_no_step_and_undo_waits_for_the_last_frames() {
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ----------------------------------------------------------- D5: a failed first bundle save
+
+#[test]
+fn a_failed_first_bundle_save_keeps_the_raw_recordings() {
+    let dir = temp_dir("failed-bundle");
+    let bundle = dir.join("Part.scancraftz");
+    let mut app = unsaved_with_recording(&dir);
+    app.prefs.bundle_contents.set(scancraft_io::bundle::Item::RawRecordings, true);
+    let staged = app.project.staging.clone().unwrap().join("pass-1/raw.bin");
+    // The save waits for the pass's scan worker; once it has made its working folder, the bundle
+    // file can no longer be put in place (as when the drive goes away or is full).
+    app.passes[0].meta.capture = Some(Arc::new(std::sync::Mutex::new(crate::capture::CaptureLog::default())));
+    app.scan_workers.begin(1);
+    app.save_project(bundle.clone());
+    let made = |d: &std::path::Path| std::fs::read_dir(d.join("work")).into_iter().flatten().flatten().any(|e| e.file_name() != "captures");
+    let t0 = Instant::now();
+    while !made(&dir) && t0.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    std::fs::create_dir_all(bundle.join("in the way")).unwrap();
+    app.scan_workers.end(1);
+    finish_job(&mut app);
+    assert!(app.status.contains("Could not save the bundle"), "{}", app.status);
+    assert!(app.dirty() && app.project.path.is_none());
+    assert_eq!(std::fs::read(&staged).ok().as_deref(), Some(b"the only recording".as_slice()), "the only copy of the raw recording is gone: {}", app.status);
+    // The next save, to a place that works, takes it along.
+    std::fs::remove_dir_all(&bundle).unwrap();
+    app.save_project(bundle.clone());
+    finish_job(&mut app);
+    assert!(bundle_has_raw(&bundle), "{}", app.status);
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
