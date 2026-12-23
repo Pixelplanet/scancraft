@@ -207,6 +207,14 @@ pub struct PassReplay {
     /// frames of session `n` are `session_frames[n - 1]..session_frames[n]`.
     #[cfg_attr(not(test), allow(dead_code))]
     pub session_frames: Vec<usize>,
+    /// The markers of the run's own marker map, in its own frame (empty without marker tracking).
+    pub markers: Vec<crate::project::PassMarker>,
+    /// The colour pictures, numbered across the sessions ([`ReplayTuning::keep_pictures`]).
+    pub pictures: Vec<scancraft_color::RgbKeyframe>,
+    /// Decoded frames that got no row, by reason: `decoded` = rows + these.
+    pub skipped: std::collections::BTreeMap<&'static str, usize>,
+    /// Sessions whose recording could not be read to its end ([`ReplayTuning::keep_readable`]).
+    pub damaged: Vec<(usize, String)>,
     /// Per-row registration gates and successful second-frame relocations for the audit.
     #[cfg(test)]
     registration_audit: Vec<(usize, bool)>,
@@ -232,10 +240,55 @@ fn segment_reader(path: &std::path::Path, offset: u64, len: u64) -> Result<Box<d
     Ok(r)
 }
 
-fn read_all(mut r: Box<dyn std::io::Read>) -> Result<Vec<u8>, String> {
+/// The whole stream; with `keep`, the readable part of a damaged one and what is wrong with it.
+fn read_all(mut r: Box<dyn std::io::Read>, keep: bool) -> Result<(Vec<u8>, Option<String>), String> {
     let mut v = Vec::new();
-    r.read_to_end(&mut v).map_err(|e| e.to_string())?;
-    Ok(v)
+    match r.read_to_end(&mut v) {
+        Ok(_) => Ok((v, None)),
+        Err(e) if keep => Ok((v, Some(e.to_string()))),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Counts the bytes read, for a progress display.
+struct Counted {
+    inner: Box<dyn std::io::Read>,
+    bytes: std::rc::Rc<std::cell::Cell<u64>>,
+}
+
+impl std::io::Read for Counted {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.bytes.set(self.bytes.get() + n as u64);
+        Ok(n)
+    }
+}
+
+/// Why a frame was left out: the live AI mask had no object then.
+const HELD_BY_MASK: &str = "held by the object mask";
+
+/// A run ended by [`FrameAction::Stop`]: never a result.
+pub const CANCELLED: &str = "cancelled";
+
+/// A recorded frame the replay is about to look at ([`ReplayTuning::frame`]).
+#[derive(Debug, Clone, Copy)]
+pub struct ReplayFrame {
+    pub segment: usize,
+    pub device_ms: u64,
+    /// How much of all recordings has been read, 0..1; never goes back.
+    pub done: f32,
+}
+
+/// What to do with a recorded frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameAction {
+    Process,
+    /// Follow the scanner, fuse nothing (as the live near hold).
+    Hold,
+    /// Leave the frame out, for this reason.
+    Skip(&'static str),
+    /// End the run with [`CANCELLED`].
+    Stop,
 }
 
 /// One capture session's part of a raw recording: file, first byte, end.
@@ -359,6 +412,26 @@ pub struct ReplayTuning<'a> {
     /// `None` replays each session with the options its recorded `colour_geometry_version` maps
     /// to (a record without the field: off).
     pub colour_geometry: Option<scancraft_pipeline::ColourGeometryOptions>,
+    /// Changes the scan settings the tracker and the pipelines run with. The recording is still
+    /// decoded with the recorded ones: they pick the byte layout.
+    pub config: Option<&'a dyn Fn(&mut ScanConfig)>,
+    /// The depth window of every session, instead of the recorded ones.
+    pub window: Option<(f32, f32)>,
+    /// A continued session locates against the markers this run's previous session ended with, not
+    /// the recorded seed, which is in the live run's frame.
+    pub own_seeds: bool,
+    /// An Auto capture that became a turntable one runs as that from its first frame.
+    pub settled_motion: bool,
+    /// Asked for every decoded frame before anything is done with it.
+    pub frame: Option<&'a dyn Fn(ReplayFrame) -> FrameAction>,
+    /// Fill [`PassReplay::pictures`].
+    pub keep_pictures: bool,
+    /// Keep what was tracked before a damaged part of a recording ([`PassReplay::damaged`]).
+    pub keep_readable: bool,
+    /// Pair every frame with its colour picture by the driver's rule, not as the live run did.
+    pub pair_by_rule: bool,
+    /// Live AI mask: a frame between two that were not fused is not fused either.
+    pub fill_gates: bool,
 }
 
 /// One `colour_diag.csv` row (see [`ReplayTuning::colour_diag`]).
@@ -400,9 +473,23 @@ const COLOUR_DIAG_HEADER: &str = "frame,device_ms,turntable_state,colour_qx,colo
 /// (e.g. the Full-field HD + Marker timing and fusion rules), never for the app's own replays.
 pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tuning: &ReplayTuning) -> Result<PassReplay, String> {
     let log = crate::capture::read(dir, id).ok_or_else(|| format!("pass {id} has no capture record (pass-{id}/capture.json)"))?;
-    let record = &log.record;
     let pass_dir = dir.join(scancraft_io::project::pass_dir(id));
-    let spans = session_spans(record, &pass_dir);
+    let marker_map = scancraft_markers::StoredMarkerMap::load(&dir.join(crate::project::marker_map_path(id))).ok().map(|m| m.map);
+    replay_log(&log, &pass_dir, id, marker_map.as_ref(), which, tuning)
+}
+
+/// [`replay_pass_tuned`] with the capture log in hand (a pass of an open project, saved or not),
+/// the folder its recordings are in and the stored marker map it was tracked against.
+pub(crate) fn replay_log(
+    log: &crate::capture::CaptureLog,
+    pass_dir: &std::path::Path,
+    id: u32,
+    marker_map: Option<&scancraft_markers::MarkerMap>,
+    which: ReplayFrames,
+    tuning: &ReplayTuning,
+) -> Result<PassReplay, String> {
+    let record = &log.record;
+    let spans = session_spans(record, pass_dir);
     if spans.iter().all(|(m, _)| m.is_none()) {
         return Err(match &record.raw_source {
             Some(source) => format!("pass {id} has no raw recording here: it was added from {source}, replay it there"),
@@ -415,7 +502,11 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
         (get("min_mm", 150.0), get("max_mm", 450.0))
     };
     let first_config: ScanConfig = serde_json::from_value(record.scan_config.clone()).map_err(|e| format!("the scan settings of pass {id}: {e}"))?;
-    let mut tracker_settings = crate::project::tracker_config(&first_config, device.as_ref(), true);
+    let mut run_config = first_config.clone();
+    if let Some(change) = tuning.config {
+        change(&mut run_config);
+    }
+    let mut tracker_settings = crate::project::tracker_config(&run_config, device.as_ref(), true);
     if let Some(tune) = tuning.tracker {
         tune(&mut tracker_settings);
     }
@@ -428,6 +519,14 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
     let mut rows: Vec<TrackRow> = Vec::new();
     let (mut decoded, mut missing) = (0usize, 0usize);
     let (mut color_logged, mut color_by_rule) = (0usize, 0usize);
+    let mut skipped: std::collections::BTreeMap<&'static str, usize> = std::collections::BTreeMap::new();
+    let mut damaged: Vec<(usize, String)> = Vec::new();
+    let mut pictures: Vec<scancraft_color::RgbKeyframe> = Vec::new();
+    let mut markers: Vec<crate::project::PassMarker> = Vec::new();
+    // For the progress: the bytes of every session's recording, read so far.
+    let total_bytes: u64 = spans.iter().filter_map(|(m, _)| m.as_ref()).map(|(_, a, b)| b - a).sum();
+    let mut bytes_before = 0u64;
+    let mut done = 0.0f32;
 
     // Optional per-session recorded live masks from `pass-<id>/live_mask.bin`. The events are
     // read in the order they were recorded: a mask is found by its number (two masks may answer
@@ -445,6 +544,22 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
         fn basis_at(&self, frame: u64) -> scancraft_io::live_mask::TrackBasis {
             let at = self.bases.iter().rev().find(|&&(f, _)| f <= frame).or_else(|| self.bases.first());
             at.map_or(scancraft_io::live_mask::TrackBasis::Object, |&(_, b)| b)
+        }
+
+        /// The gate of a `frame` without one of its own, between two that fused nothing: the
+        /// first one's when both only moved the tracker, else held. `None`: one of them fused.
+        fn between_unfused(&self, frame: u64) -> Option<GateRecord> {
+            use scancraft_io::live_mask::GateDecision;
+            let i = self.bases.partition_point(|&(f, _)| f <= frame);
+            let gate = |i: usize| self.bases.get(i).and_then(|(f, _)| self.gates.get(f)).copied();
+            let (before, after) = (gate(i.checked_sub(1)?)?, gate(i)?);
+            if before.decision == GateDecision::Masked || after.decision == GateDecision::Masked {
+                None
+            } else if before.decision == GateDecision::TrackOnly && after.decision == GateDecision::TrackOnly {
+                Some(before)
+            } else {
+                Some(GateRecord { decision: GateDecision::Hold, ..before })
+            }
         }
     }
     #[derive(Clone, Copy)]
@@ -514,13 +629,17 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
             continue;
         };
         let mut config: ScanConfig = s.and_then(|s| serde_json::from_value(s.scan_config.clone()).ok()).unwrap_or_else(|| first_config.clone());
-        let (min_mm, max_mm) = window(s.map(|s| &s.settings).filter(|v| !v.is_null()).unwrap_or(&record.settings));
+        let (min_mm, max_mm) = tuning.window.unwrap_or_else(|| window(s.map(|s| &s.settings).filter(|v| !v.is_null()).unwrap_or(&record.settings)));
         // A pass tracked against a stored marker map (Global Marker step 2) replays against it.
-        let global_markers = match scancraft_markers::StoredMarkerMap::load(&dir.join(crate::project::marker_map_path(id))) {
-            Ok(map) if config.tracking == scancraft_driver::TrackingMode::GlobalMarker => scancraft_pipeline::GlobalMarkerStep::Track(map.map),
+        let global_markers = match marker_map {
+            Some(map) if config.tracking == scancraft_driver::TrackingMode::GlobalMarker => scancraft_pipeline::GlobalMarkerStep::Track(map.clone()),
             _ => scancraft_pipeline::GlobalMarkerStep::Build,
         };
-        let marker_seed = session_marker_seed(s, previous_map.as_ref(), seeded_pass);
+        let marker_seed = if tuning.own_seeds {
+            previous_map.as_ref().filter(|m| s.is_some_and(|s| s.continued) && m.len() >= crate::app::marker_map_ops::LOCATE_MIN_MARKERS).cloned()
+        } else {
+            session_marker_seed(s, previous_map.as_ref(), seeded_pass)
+        };
         let mut options = scancraft_pipeline::PipelineOptions {
             laser: laser_choice(s, &log.calibration),
             laser_metro: metro.clone(),
@@ -542,8 +661,12 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
         if let Some(tune) = tuning.pipeline {
             tune(&mut options);
         }
-        if s.and_then(|s| s.settings.get("auto_turntable_ms")).is_some_and(|ms| ms.is_u64()) {
+        if !tuning.settled_motion && s.and_then(|s| s.settings.get("auto_turntable_ms")).is_some_and(|ms| ms.is_u64()) {
             config.turntable_mode = scancraft_driver::TurntableMode::Auto;
+        }
+        let recorded_config = config.clone();
+        if let Some(change) = tuning.config {
+            change(&mut config);
         }
         let mut pipeline = scancraft_pipeline::pipeline_with(&config, min_mm, max_mm, &options)?;
         // Optional serial-stage benchmark. Preparation still runs on this
@@ -576,6 +699,10 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
         for &(dev, col) in s.map_or(&[][..], |s| &s.track_only_color[..]) {
             pairs.insert(dev, col.map_or(scancraft_driver::ColorPick::NoColor, scancraft_driver::ColorPick::Frame));
         }
+        // Every frame by the driver's rule: with extra frames a logged pair can be another's picture.
+        if tuning.pair_by_rule {
+            pairs.clear();
+        }
         let pairing = |ts: u64| pairs.get(&ts).copied().unwrap_or_default();
         let has_rgb = rgb_span.is_some();
         let format = s.and_then(|s| s.stream.get("format")).and_then(|f| f.as_str()).unwrap_or(scancraft_driver_revopoint::offline::STREAM_FORMAT).to_string();
@@ -585,10 +712,34 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
         let mut depth_history: std::collections::VecDeque<(u64, scancraft_core::DepthMap)> = std::collections::VecDeque::with_capacity(24);
         let mut eroded_cache: Option<(u64, u8, std::sync::Arc<scancraft_segment::Mask2D>)> = None;
         let mut last_cut_replaces: Option<bool> = None;
+        let pictures_before = pictures.len();
+        let read = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let main_bytes = end - start;
+        let decoded_bytes = s.and_then(|s| s.recording.get("bytes_in")).and_then(serde_json::Value::as_u64).filter(|b| *b > 0).unwrap_or(main_bytes);
+        let packets = s.and_then(|s| s.recording.get("records_written")).and_then(serde_json::Value::as_u64).unwrap_or(0);
+        let mut seen = 0u64;
+        let simulator = format == scancraft_driver::mock::MOCK_STREAM_FORMAT;
+        let mut stopped = false;
 
         let mut each = |mut frame: SensorFrame| -> bool {
             use scancraft_io::live_mask::GateDecision;
+            let mut action = FrameAction::Process;
+            if let Some(ask) = tuning.frame {
+                seen += 1;
+                // The simulator's recording is read at once: its records are counted instead.
+                let part = if simulator { seen as f32 / packets.max(seen) as f32 } else { read.get() as f32 / decoded_bytes.max(1) as f32 };
+                done = done.max((bytes_before as f32 + part.min(1.0) * main_bytes as f32) / total_bytes.max(1) as f32);
+                action = ask(ReplayFrame { segment: seg, device_ms: frame.timestamp_ms, done });
+                if action == FrameAction::Stop {
+                    stopped = true;
+                    return false;
+                }
+            }
             decoded += 1;
+            if let FrameAction::Skip(why) = action {
+                *skipped.entry(why).or_default() += 1;
+                return true;
+            }
             let session_masks = all_masks.filter(|_| mask_off_from.is_none_or(|from| frame.frame_index < from));
             if has_rgb {
                 if pairs.contains_key(&frame.timestamp_ms) {
@@ -629,6 +780,7 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
                         return false;
                     }
                     if logged[next] != frame.timestamp_ms {
+                        *skipped.entry("not used live").or_default() += 1;
                         return true;
                     }
                     next += 1;
@@ -641,7 +793,7 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
             if let Some(sm) = session_masks {
                 let gate = match recorded_gate {
                     Some(g) => g,
-                    None => {
+                    None => if let Some(g) = tuning.fill_gates.then(|| sm.between_unfused(frame.frame_index)).flatten() { g } else {
                         // ReplayFrames::All on a frame skipped as newer live: the latest prior mask,
                         // on the basis the live pass was on at that point (the latest gate at or
                         // before the frame; before the first gate, the first one's) and eroded by
@@ -661,10 +813,14 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
                     }
                 };
                 if gate.decision == GateDecision::Hold {
+                    *skipped.entry(HELD_BY_MASK).or_default() += 1;
                     return true;
                 }
                 is_track_only = gate.decision == GateDecision::TrackOnly;
-                let Some(raw_mask) = sm.masks.get(&gate.mask_seq) else { return true };
+                let Some(raw_mask) = sm.masks.get(&gate.mask_seq) else {
+                    *skipped.entry(HELD_BY_MASK).or_default() += 1;
+                    return true;
+                };
                 let mask_dev = sm.in_order.iter().rfind(|&&(_, seq)| seq == gate.mask_seq).map_or(frame.frame_index, |&(dev, _)| dev);
                 let erode_px = gate.erode_px;
                 let eff_mask = if erode_px > 0 {
@@ -680,8 +836,14 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
                 };
                 let rel = (mask_dev != frame.frame_index).then(|| history.predict_rel(mask_dev, frame.frame_index)).flatten();
                 let md = depth_history.iter().rfind(|&&(idx, _)| idx == mask_dev).map(|(_, d)| d);
-                let (Some(d), Some(cam)) = (frame.depth.as_ref(), frame.color.as_ref().and_then(|c| c.camera.as_deref())) else { return true };
-                let Some(cut) = crate::live_ai::mask_depth_map_warped(d, cam, &eff_mask, rel, md) else { return true };
+                let (Some(d), Some(cam)) = (frame.depth.as_ref(), frame.color.as_ref().and_then(|c| c.camera.as_deref())) else {
+                    *skipped.entry("no colour picture for the object mask").or_default() += 1;
+                    return true;
+                };
+                let Some(cut) = crate::live_ai::mask_depth_map_warped(d, cam, &eff_mask, rel, md) else {
+                    *skipped.entry(HELD_BY_MASK).or_default() += 1;
+                    return true;
+                };
                 // As the worker did: the cut replaces the depth (object basis), or only narrows what is
                 // fused (scene basis, turntable). A track-only frame that keeps the whole frame
                 // never looks at the mask.
@@ -697,6 +859,7 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
                 tracker.reset_support_history();
             }
             if is_track_only {
+                *skipped.entry("followed without fusing (object mask)").or_default() += 1;
                 let status = pipeline.track_only(&frame, &mut tracker);
                 history.observe(frame.frame_index, status.as_ref());
                 if tuning.colour_diag.is_some() {
@@ -719,7 +882,7 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
             });
             let started = std::time::Instant::now();
             let was_volume = pipeline.selects_volume();
-            let too_near = held.contains(&frame.timestamp_ms);
+            let too_near = held.contains(&frame.timestamp_ms) || action == FrameAction::Hold;
             let status = match fuse_depth.as_ref() {
                 _ if too_near => Some(pipeline.track_only(&frame, &mut tracker).unwrap_or_else(|| tracker.skip_frame_as_lost())),
                 Some(cut) => pipeline.process_split(&frame, cut, &mut tracker),
@@ -733,6 +896,7 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
                 eprintln!("Auto selected Turntable at device time {} ms", frame.timestamp_ms);
                 history = crate::worker::PoseHistory::new();
                 depth_history.clear();
+                pictures.truncate(pictures_before);
                 for row in rows.iter_mut().filter(|r| r.segment == seg as u32) {
                     row.keyframe = None;
                     row.new_points = 0;
@@ -741,6 +905,12 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
                 merged_frames.retain(|&(s, _)| s != seg as u32);
             }
             let _ = tracker.take_new_points();
+            if tuning.keep_pictures {
+                for mut picture in pipeline.take_new_rgb_keyframes() {
+                    picture.id = pictures.len() as _;
+                    pictures.push(picture);
+                }
+            }
             if let Some(line) = tracker.recovery_log() {
                 eprintln!("{line}");
             }
@@ -800,7 +970,10 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
             }
             true
         };
-        let main_reader = segment_reader(main, *start, end - start)?;
+        let mut main_reader = segment_reader(main, *start, end - start)?;
+        if tuning.frame.is_some() && !simulator {
+            main_reader = Box::new(Counted { inner: main_reader, bytes: read.clone() });
+        }
         let rgb_reader = match rgb_span {
             Some((p, a, b)) => Some(segment_reader(p, *a, b - a)?),
             None => None,
@@ -808,16 +981,26 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
         match format.as_str() {
             scancraft_driver::mock::MOCK_STREAM_FORMAT => {
                 let cal = log.calibration.iter().find(|(n, _)| n == scancraft_driver::mock::MOCK_CALIBRATION_FILE).map(|(_, b)| b.clone()).ok_or("the simulator's calibration file is missing")?;
-                let main_bytes = read_all(main_reader)?;
-                let rgb_bytes = rgb_reader.map(read_all).transpose()?;
-                scancraft_driver::mock::decode_recording_paired(&cal, &main_bytes, rgb_bytes.as_deref(), &pairing, &mut each)?;
+                let (main_bytes, broken) = read_all(main_reader, tuning.keep_readable)?;
+                let rgb_bytes = rgb_reader.map(|r| read_all(r, tuning.keep_readable)).transpose()?;
+                scancraft_driver::mock::decode_recording_paired(&cal, &main_bytes, rgb_bytes.as_ref().map(|(b, _)| b.as_slice()), &pairing, &mut each)?;
+                damaged.extend(broken.or(rgb_bytes.and_then(|(_, e)| e)).map(|e| (seg, e)));
             }
             scancraft_driver_revopoint::offline::STREAM_FORMAT => {
                 let calibration = Arc::new(scancraft_driver_revopoint::offline::calibration_from_files(&log.calibration)?);
-                scancraft_driver_revopoint::offline::decode_recording_paired(&config, calibration, main_reader, rgb_reader, &pairing, &mut each)?;
+                match scancraft_driver_revopoint::offline::decode_recording_paired(&recorded_config, calibration, main_reader, rgb_reader, &pairing, &mut each) {
+                    Err(e) if tuning.keep_readable => damaged.push((seg, e)),
+                    other => {
+                        other?;
+                    }
+                }
             }
             other => return Err(format!("pass {id}: recorded stream format {other} is not known to this version")),
         }
+        if stopped {
+            return Err(CANCELLED.into());
+        }
+        bytes_before += main_bytes;
         // Same ending as the live pass (`worker::flush_late_fusion`); a replay's `Given` / `Online`
         // planes never write.
         if pipeline.flush_deferred(&mut tracker) {
@@ -831,6 +1014,10 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
         let _ = tracker.take_new_points();
         if pipeline.depth.registration_subsets() > 0 { eprintln!("Registration subsets: {}", pipeline.depth.registration_subsets()); }
         pipeline.finish();
+        if let Some(overlay) = pipeline.overlay().filter(|o| !o.map.is_empty()) {
+            markers = crate::project::PassMarker::merged(&markers, &overlay.map);
+            markers.iter_mut().for_each(|m| m.matched = false);
+        }
         if let Some((map, _)) = pipeline.marker_handles() {
             previous_map = Some(map.lock().unwrap_or_else(|e| e.into_inner()).clone());
         }
@@ -858,7 +1045,7 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
         .collect();
     session_frames.resize(spans.len(), tracker.keyframes().len());
     Ok(PassReplay {
-        rows, tracker, decoded, missing, comparison, ai_masked_sessions, color_logged, color_by_rule, session_frames,
+        rows, tracker, decoded, missing, comparison, ai_masked_sessions, color_logged, color_by_rule, session_frames, markers, pictures, skipped, damaged,
         #[cfg(test)]
         registration_audit,
         #[cfg(test)]
