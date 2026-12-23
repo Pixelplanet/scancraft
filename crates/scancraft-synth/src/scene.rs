@@ -293,6 +293,103 @@ fn default_window() -> u32 {
     1
 }
 
+/// A pass as ScanCraft itself captures it: fused from many frames that do not quite agree
+/// (`scan_pass`, steps "frames" and "fuse"). The point pitch is [`PassSpec::spacing_mm`] (the
+/// accuracy's pitch, scaled with it in coarse test scenes). The pass's own `noise_mm`, `noise`,
+/// `normal_window` and `fusion.duplicates` are not used; `grazing_noise` and the clips are.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CaptureSpec {
+    pub light: scancraft_driver::LightSource,
+    pub accuracy: scancraft_driver::AccuracyPreset,
+    pub frames: FrameModel,
+}
+
+/// How the frames of a [`CaptureSpec`] differ and how they are fused. Every error has zero mean.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrameModel {
+    /// Frames taken from every view.
+    pub per_view: u32,
+    /// Pose error of a frame: standard deviation of the translation per axis ...
+    pub translation_mm: f64,
+    /// ... and of the rotation per axis, about the middle of the scene's bounds.
+    pub rotation_deg: f64,
+    /// Depth noise of its own for every point of every frame (at normal incidence, along the ray).
+    pub white_mm: f64,
+    /// Depth error locked to the view: the same in all of its frames, so averaging them does not
+    /// remove it (at normal incidence, along the ray; a field of its own per view).
+    pub locked_mm: f64,
+    /// Correlation length of the locked part (Gaussian correlation exp(-r^2 / L^2)).
+    pub locked_correlation_mm: f64,
+    /// Radius of the plane fit in one frame's depth image that gives a point its normal.
+    pub normal_radius_mm: f64,
+    /// An observation joins a surfel at most this far away along the surfel's normal (and less
+    /// than the point pitch across, with a normal within 60 degrees).
+    pub merge_normal_mm: f64,
+    /// Surfels seen fewer times than this are not output.
+    pub min_observations: u32,
+    /// Laser light: a frame measures only within `width_mm` of these lines, which move from frame
+    /// to frame. `None`: every frame measures everything it sees.
+    pub lines: Option<FrameLines>,
+}
+
+/// The laser lines of one frame.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrameLines {
+    pub families: Vec<LineFamily>,
+    pub width_mm: f64,
+}
+
+impl CaptureSpec {
+    /// A Cross Lines pass at High Detail (0.3 mm). Calibrated on `own_laser_plate` and
+    /// `own_laser_dome` (docs/reports/2026-12-22-mesh-own-scan-noise.md) and frozen there.
+    pub fn laser_high_detail() -> Self {
+        let (n1, n2) = (glam::DVec2::from_angle(20f64.to_radians()), glam::DVec2::from_angle(90f64.to_radians()));
+        CaptureSpec {
+            light: scancraft_driver::LightSource::CrossLines,
+            accuracy: scancraft_driver::AccuracyPreset::HighDetail,
+            frames: FrameModel {
+                per_view: 3,
+                translation_mm: 0.09,
+                rotation_deg: 0.03,
+                white_mm: 0.016,
+                locked_mm: 0.11,
+                locked_correlation_mm: 0.55,
+                normal_radius_mm: 1.5,
+                merge_normal_mm: 0.5,
+                min_observations: 2,
+                lines: Some(FrameLines {
+                    families: vec![
+                        LineFamily { normal: [n1.x, n1.y, 0.3], spacing_mm: 9.0, phase: 0.13 },
+                        LineFamily { normal: [n2.x, n2.y, 0.3], spacing_mm: 11.0, phase: 0.41 },
+                    ],
+                    width_mm: 0.3,
+                }),
+            },
+        }
+    }
+
+    /// A Full-field HD pass at Standard (0.5 mm). Calibrated on `own_ff_plate` and `own_ff_dome`
+    /// (docs/reports/2026-12-22-mesh-own-scan-noise.md) and frozen there.
+    pub fn full_field_standard() -> Self {
+        CaptureSpec {
+            light: scancraft_driver::LightSource::FullFieldHd,
+            accuracy: scancraft_driver::AccuracyPreset::Standard,
+            frames: FrameModel {
+                per_view: 6,
+                translation_mm: 0.10,
+                rotation_deg: 0.03,
+                white_mm: 0.25,
+                locked_mm: 0.28,
+                locked_correlation_mm: 0.55,
+                normal_radius_mm: 1.5,
+                merge_normal_mm: 2.0,
+                min_observations: 3,
+                lines: None,
+            },
+        }
+    }
+}
+
 /// One pass: where the scanner looked from and what went wrong in it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PassSpec {
@@ -335,6 +432,10 @@ pub struct PassSpec {
     pub noise: NoiseModel,
     #[serde(default)]
     pub fusion: Fusion,
+    /// Fused from many frames as ScanCraft captures it; `None`: the thinned single depth images
+    /// above (the Revo-like passes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<CaptureSpec>,
 }
 
 impl PassSpec {
@@ -360,7 +461,30 @@ impl PassSpec {
             normal_window: 1,
             noise: NoiseModel::default(),
             fusion: Fusion::default(),
+            capture: None,
         }
+    }
+
+    /// The same views and clips as one of ScanCraft's own passes ([`CaptureSpec`]), without any
+    /// pass fault: no table, strays, streaks, dropout, density steps, depth bias, offset or pose
+    /// error.
+    pub fn captured(mut self, capture: CaptureSpec) -> Self {
+        let clean = PassSpec::new(self.name.clone(), Vec::new());
+        self.spacing_mm = f64::from((capture.accuracy.point_pitch_mm() * 1000.0).round()) / 1000.0;
+        self.noise_mm = capture.frames.white_mm;
+        self.grazing_noise = clean.grazing_noise;
+        self.depth_bias_mm = 0.0;
+        self.offset_mm = clean.offset_mm;
+        self.pose_error = clean.pose_error;
+        self.table = None;
+        self.dropout = None;
+        self.density = Vec::new();
+        self.strays = None;
+        self.streaks = None;
+        // The frames' own fusion decides which points stay.
+        self.fusion = Fusion { keep: 1.0, duplicates: 0.0 };
+        self.capture = Some(capture);
+        self
     }
 
     /// A pass as Revo's Fused export gives it (the "marker holes" scenes): denser (0.23 mm,

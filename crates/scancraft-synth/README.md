@@ -186,6 +186,40 @@ export gives them.
 | `relief_fine` | plate on a table: embossed strokes 0.8 x 0.3, engraved 0.6 x 0.4, knurl 1.2 / 0.25, bumps 0.2, stripe 0.1; 0.25 mm spacing (ScanCraft's own density) | top | relief kept |
 | `plate_screws_bosses_ribs` | plate 100 x 70 x 2, screw holes 3.2 and 4.5, 3 bosses with pilot recesses (one through), 2 ribs; standing on its bosses, then on its face | top, turned over (+0.05 mm) | holes open, recesses, ribs |
 | `thin_fins` | plate on a table, fins 0.6 / 1.0 / 1.5 / 2.5 mm thick, 12 mm high | all round | both faces of each fin |
+| `own_laser_plate`, `_dome`, `_box`, `_shell` | the parts, views, stickers and checks of `plate_screws_bosses_ribs`, the dome, `box_edges` and `shell_two_pass` as ScanCraft captures them itself: Cross Lines at High Detail (0.3 mm), no table, strays, bias or pass error | dome 1, others 2 | as the original scene, plus the outer-surface numbers |
+| `own_ff_plate`, `_dome`, `_box`, `_shell` | the same with Full-field HD at Standard (0.5 mm) | dome 1, others 2 | as above |
+
+### Passes as ScanCraft captures them (`own_*`)
+
+The passes above imitate Revo Scan's smoothed clouds. A pass with `PassSpec::capture`
+(`CaptureSpec`: light source, accuracy, frame model) is made the way ScanCraft builds one instead:
+
+1. every view is ray-marched once and seen in several frames; frame k sees a point at
+   `T_k · (p + ray · e)`. `T_k` is a small rigid error (its mean over the pass is removed), `e` is
+   white noise per point and frame plus a part that is the same in every frame of a view (without
+   it, averaging would make the cloud far too smooth). A laser frame sees only what is near its
+   lines, which move from frame to frame;
+2. normals are fitted over 1.5 mm of one frame's noisy depth;
+3. the frames are fused into surfels at the capture pitch: running means of position and normal
+   (normals within 60°, laterally within the pitch, along the normal within 0.5 mm laser / 2 mm
+   Full-field). Surfels with too few observations (laser 2, Full-field 3) are dropped; the count
+   goes into the PLY (`quality`).
+
+| | Laser High Detail | Full-field Standard |
+| --- | --- | --- |
+| Pitch / frames per view | 0.3 mm / 3 | 0.5 mm / 6 |
+| Frame pose error (per axis) | 0.09 mm, 0.03° | 0.10 mm, 0.03° |
+| White / view-locked noise | 0.016 / 0.11 mm | 0.25 / 0.28 mm |
+| Patch std (`realism::patch_spread`) | 0.10 mm (the target is an assumption) | 0.23 mm (published: 0.21-0.26) |
+
+`examples/synth_own_noise.rs` prints these numbers per pass. These scenes run with the settings the
+app would choose for the capture (`app_pipeline::app_settings`: cell, smoothing, merge pitch and
+weights, scan priority, observation counts); all others keep the settings of imported scans.
+
+`examples/synth_own_cause.rs` finds out which step is to blame when a mesh loses surface: how many
+points each step of Merge, Reconstruct and Make Solid drops and how many of them were on the true
+surface, and the outer-surface numbers with one step left out (`-- <data dir> own_laser_box
+"merge: outliers"`, about a minute per scene; the names are those of `solid::trace`).
 
 ## Evaluation as the app runs it (`synth_eval`)
 
@@ -203,7 +237,7 @@ app is a binary crate with a GPU interface, so the pipeline is copied on library
    pose error, strays) stay;
 4. an alignment check: the app's Auto Align (`align_robust`) of every further pass against pass
    1, compared with the true pose (`--no-align` skips it);
-5. Merge (pitch 0.5 mm, outliers 12 / 3.0), Reconstruct (listed markers on the surface, prepare,
+5. (own_* scenes: with `app_settings` instead of the numbers here) Merge (pitch 0.5 mm, outliers 12 / 3.0), Reconstruct (listed markers on the surface, prepare,
    cell 0.7, detail 3, smoother 4 / 0.7, marker fairing), Make Solid (cell 0.4, markers removed).
 
 Each scene runs in a child process (its own peak memory). `--jobs N` runs N scenes at once
@@ -224,6 +258,13 @@ What is measured (`src/eval.rs`), always against the exact true shape:
   (mean, rms, p50/p95/p99, max, share with no mesh within 1 mm), area outside the part (tables)
   and 0.3–2 mm inside the material (stray layers), topology (watertight, manifold, components,
   genus against the truth's genus, boundary loops), run time and peak working set per stage;
+- **outer surface** (`Outer`; `p` a true sample, `n` its normal, a sample is *scanned* when 3
+  part or sticker points facing the same way lie within 0.75 mm, sticker sites left out): the
+  outermost mesh crossing facing like `n` within ±1 mm (signed median, median and p95 of the
+  absolute value, share without one), `lost_share` (scanned samples with no triangle facing the
+  same way within 1 mm, so the other face of a thin wall does not hide a loss), a second layer
+  0.25 mm or more behind the outer one, mesh more than 0.75 mm off the truth, the area of the
+  holes left in measured surface, and the data's own error there;
 - **marker sites / cut-outs**: over the whole site (disc, cut-out or halo): centre deviation, rms
   and max, share left open, radial profile, the largest ring against the surrounding surface and
   the largest step between 0.5 mm rings, and how much of the true curvature the fill follows
@@ -311,7 +352,10 @@ Per-scene numbers: `E:\Claude\eval\synth\compact.txt` (app isolation) and
 
 ## Limits
 
-- Each pass is one fused cloud: no per-frame tracking jitter; misregistration is one rigid error
+- `own_*` scenes: all errors have zero mean and there is no pass error, no table and no stray, so
+  they show what the noise alone does. The laser's 0.10 mm patch std is an assumption. The frame
+  numbers were set to reach the published spread, not measured one by one.
+- Every other pass is one fused cloud: no per-frame tracking jitter; misregistration is one rigid error
   per pass (`offset_mm`, `pose_error`, `depth_bias_mm`), not a drift along the pass.
 - Strays are placed only along the view ray behind part points; there are no strays in front of
   the surface and no ghost layers of whole frames.

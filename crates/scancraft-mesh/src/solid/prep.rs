@@ -9,6 +9,290 @@ use super::{PointKind, WorkPoint};
 use glam::{IVec3, Vec3};
 use rayon::prelude::*;
 
+/// For measuring tools: which cleaning step of [`super::build_solid`],
+/// [`crate::prepare_points`] and Reconstruct's field drops which points, and what a mesh looks
+/// like without one of them. Off (no cost, no effect) unless [`trace::run`] is used; only what
+/// runs on the calling thread is seen.
+#[doc(hidden)]
+pub mod trace {
+    use glam::Vec3;
+    use std::cell::RefCell;
+
+    /// A step's name and the measured points (position, normal) left after it.
+    pub type Step = (String, Vec<(Vec3, Vec3)>);
+
+    #[derive(Default)]
+    struct Run {
+        skip: Vec<String>,
+        steps: Vec<Step>,
+    }
+
+    thread_local! {
+        static RUN: RefCell<Option<Run>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `f` without the steps named in `skip`; returns also what every step left.
+    pub fn run<R>(skip: &[&str], f: impl FnOnce() -> R) -> (R, Vec<Step>) {
+        RUN.with(|r| *r.borrow_mut() = Some(Run { skip: skip.iter().map(|s| s.to_string()).collect(), steps: Vec::new() }));
+        let out = f();
+        (out, RUN.with(|r| r.borrow_mut().take()).map(|r| r.steps).unwrap_or_default())
+    }
+
+    /// Whether the running tool switched `step` off.
+    pub(crate) fn skipped(step: &str) -> bool {
+        RUN.with(|r| r.borrow().as_ref().is_some_and(|r| r.skip.iter().any(|s| s == step)))
+    }
+
+    /// Records what `step` left.
+    pub(crate) fn step<I: Iterator<Item = (Vec3, Vec3)>>(step: &str, points: impl FnOnce() -> I) {
+        RUN.with(|r| {
+            if let Some(r) = r.borrow_mut().as_mut() {
+                r.steps.push((step.to_string(), points().collect()));
+            }
+        });
+    }
+
+    pub(crate) fn measured(pts: &[super::WorkPoint]) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+        pts.iter().filter(|p| p.kind == super::PointKind::Measured).map(|p| (p.p, p.n))
+    }
+}
+
+/// How rough one cloud is: the median, over up to [`NOISE_SAMPLES`] of the points, of the standard
+/// deviation of the points facing the same way within [`NOISE_RADIUS_MM`] (across their mean
+/// normal) about the plane fitted to them. Curvature hardly counts at that radius (0.01 mm at
+/// R 15), and the median leaves edges, relief and strays out. 0 where the cloud is too sparse to
+/// tell (fewer than [`NOISE_MIN_POINTS`] points per patch), so a length that follows the noise then
+/// keeps its fixed value. Where a second layer lies behind the sheet, the sheet alone is measured.
+///
+/// Relief over most of a part (studs, a knurl) and two passes laid down beside each other scatter
+/// about a plane too without being noise. Two other measures tell: how far neighbours lie off each
+/// other along their own normals ([`neighbour_scatter`]: a flank's normal explains its height, and
+/// half the neighbours are of the same pass), and the scatter about a curved surface instead of a
+/// plane ([`curved_scatter`]: relief whose normals are smeared by the scan). On a plain scan both
+/// agree with the plane's; where one reads clearly less ([`NOISE_AGREES`]), it is taken.
+///
+/// One number for the whole cloud (or scan), never a local one: a rough spot in a clean cloud must
+/// not relax the tests that are there to find it.
+pub(crate) fn sheet_noise(pos: &[Vec3], normals: &[Vec3]) -> f32 {
+    sheet_noise_range(pos, normals).1
+}
+
+/// [`sheet_noise`], and before it the noise of the cloud's smoother part (the 20th percentile
+/// instead of the median: in one scan about three quarters of it). In a cloud of a laser and a Full-field
+/// pass that part is the laser's: what smooths follows it, so that the rough pass does not cost
+/// the fine one its detail.
+pub(crate) fn sheet_noise_range(pos: &[Vec3], normals: &[Vec3]) -> (f32, f32) {
+    if pos.len() < 100 {
+        return (0.0, 0.0);
+    }
+    let grid = PointGrid::new(pos, NOISE_RADIUS_MM);
+    let step = pos.len().div_ceil(NOISE_SAMPLES);
+    let reach = NOISE_RADIUS_MM.hypot(NOISE_HEIGHT_MM);
+    // Per patch: the scatter about its plane, and what the other two measures say.
+    type Patch = (f32, Option<f32>, Option<f32>);
+    let patches: Vec<Patch> = (0..pos.len())
+        .into_par_iter()
+        .step_by(step)
+        .filter_map(|i| {
+            let mut near: Vec<(Vec3, Vec3)> = Vec::new();
+            grid.for_each_within(pos, pos[i], reach, |j, _| {
+                let j = j as usize;
+                if normals[j].dot(normals[i]) > 0.5 {
+                    near.push((pos[j] - pos[i], normals[j]));
+                }
+            });
+            // The patch's own direction, not the point's: single normals are noisy too.
+            let n = near.iter().map(|e| e.1).sum::<Vec3>().normalize_or_zero();
+            if n == Vec3::ZERO {
+                return None;
+            }
+            let (u, v) = n.any_orthonormal_pair();
+            let mut rows: Vec<(f64, f64, f64)> = near
+                .iter()
+                .map(|(d, _)| (d.dot(u) as f64, d.dot(v) as f64, d.dot(n) as f64))
+                .filter(|(a, b, z)| a * a + b * b <= (NOISE_RADIUS_MM * NOISE_RADIUS_MM) as f64 && z.abs() <= NOISE_HEIGHT_MM as f64)
+                .collect();
+            let curved = curved_scatter(&rows);
+            let neighbours = neighbour_scatter(&near, normals[i]);
+            // A patch with a second layer behind the sheet (strays, a pass laid down beside
+            // another) is not as rough as the gap between them: where the middle half of the
+            // points lies much closer together than the standard deviation says, only the points
+            // near that half are looked at.
+            let mut plane = None;
+            for _ in 0..3 {
+                let (std, mut off) = plane_scatter(&rows)?;
+                let mid = median_of(&mut off.clone());
+                off.iter_mut().for_each(|o| *o = (*o - mid).abs());
+                let half = 1.4826 * median_of(&mut off.clone());
+                if half >= 0.6 * std {
+                    plane = Some(std);
+                    break;
+                }
+                let mut k = 0;
+                rows.retain(|_| {
+                    k += 1;
+                    off[k - 1] <= 3.0 * half
+                });
+            }
+            let plane = plane.or_else(|| plane_scatter(&rows).map(|s| s.0))?;
+            (plane >= NOISE_COMPUTED_MM).then_some((plane, neighbours, curved))
+        })
+        .collect();
+    if patches.len() < 50 {
+        return (0.0, 0.0);
+    }
+    let mut rms: Vec<f32> = patches.iter().map(|p| p.0).collect();
+    rms.sort_unstable_by(f32::total_cmp);
+    let median = rms[rms.len() / 2];
+    // Whether a measure disagrees is asked patch by patch (the medians of a cloud that is half
+    // smooth and half rough need not come from the same patches), how much over the whole cloud.
+    let mut share = 1f32;
+    for other in [|p: &Patch| p.1, |p: &Patch| p.2] {
+        let (mut ratio, mut value): (Vec<f32>, Vec<f32>) = patches.iter().filter_map(|p| other(p).map(|o| (o / p.0, o))).unzip();
+        if ratio.len() >= 50 && median_of(&mut ratio) < NOISE_AGREES {
+            share = share.min(median_of(&mut value) / median);
+        }
+    }
+    (share * rms[rms.len() / 5], share * median)
+}
+
+/// Noise by how far the points `near` (offset, normal) lie off the patch's own point (offset 0,
+/// normal `n0`) along the mean of both normals: the lower quartile over the [`NEIGHBOURS`] nearest
+/// across, so half of them may belong to another sheet.
+fn neighbour_scatter(near: &[(Vec3, Vec3)], n0: Vec3) -> Option<f32> {
+    let mut off: Vec<(f32, f32)> = near
+        .iter()
+        .filter(|(d, _)| *d != Vec3::ZERO)
+        .filter_map(|(d, n)| {
+            let h = d.dot((*n + n0).normalize_or_zero()).abs();
+            let across = d.length_squared() - h * h;
+            (across <= NOISE_RADIUS_MM * NOISE_RADIUS_MM).then_some((across, h))
+        })
+        .collect();
+    if off.len() < NOISE_MIN_POINTS {
+        return None;
+    }
+    off.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    off.truncate(NEIGHBOURS);
+    off.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+    // Linear between the two ranks round the quartile.
+    let at = 0.25 * (off.len() - 1) as f32;
+    let (lo, hi) = (off[at as usize].1, off[at as usize + 1].1);
+    Some(NEIGHBOUR_SCALE * (lo + (hi - lo) * at.fract()))
+}
+
+/// The standard deviation of the points (u, v, z) about their least-squares quadric; `None` with
+/// fewer than 8 points.
+fn curved_scatter(rows: &[(f64, f64, f64)]) -> Option<f32> {
+    const TERMS: usize = 6;
+    if rows.len() < TERMS + 2 {
+        return None;
+    }
+    let terms = |r: &(f64, f64, f64)| [1.0, r.0, r.1, r.0 * r.0, r.0 * r.1, r.1 * r.1];
+    // Normal equations, solved by elimination with pivoting.
+    let mut m = [[0f64; TERMS + 1]; TERMS];
+    for r in rows {
+        let t = terms(r);
+        for a in 0..TERMS {
+            for b in 0..TERMS {
+                m[a][b] += t[a] * t[b];
+            }
+            m[a][TERMS] += t[a] * r.2;
+        }
+    }
+    for c in 0..TERMS {
+        let best = (c..TERMS).max_by(|&a, &b| m[a][c].abs().total_cmp(&m[b][c].abs()))?;
+        m.swap(c, best);
+        if m[c][c].abs() < 1e-9 {
+            return None;
+        }
+        let row = m[c];
+        for (k, other) in m.iter_mut().enumerate() {
+            if k != c {
+                let f = other[c] / row[c];
+                other.iter_mut().zip(&row).for_each(|(o, r)| *o -= f * r);
+            }
+        }
+    }
+    let sum: f64 = rows
+        .iter()
+        .map(|r| {
+            let t = terms(r);
+            let fit: f64 = (0..TERMS).map(|k| t[k] * m[k][TERMS] / m[k][k]).sum();
+            (r.2 - fit).powi(2)
+        })
+        .sum();
+    Some((sum / (rows.len() - TERMS) as f64).sqrt() as f32)
+}
+
+/// The standard deviation of the points (u, v, z) about their least-squares plane z = a + b u + c v
+/// and every point's offset from it; `None` with fewer than [`NOISE_MIN_POINTS`] points.
+fn plane_scatter(rows: &[(f64, f64, f64)]) -> Option<(f32, Vec<f32>)> {
+    if rows.len() < NOISE_MIN_POINTS {
+        return None;
+    }
+    let k = rows.len() as f64;
+    let mean = rows.iter().fold((0.0, 0.0, 0.0), |m, r| (m.0 + r.0 / k, m.1 + r.1 / k, m.2 + r.2 / k));
+    let (mut uu, mut uv, mut vv, mut uz, mut vz) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for r in rows {
+        let (a, b, z) = (r.0 - mean.0, r.1 - mean.1, r.2 - mean.2);
+        uu += a * a;
+        uv += a * b;
+        vv += b * b;
+        uz += a * z;
+        vz += b * z;
+    }
+    let det = uu * vv - uv * uv;
+    if det < 1e-9 {
+        return None;
+    }
+    let (sb, sc) = ((uz * vv - vz * uv) / det, (vz * uu - uz * uv) / det);
+    let off: Vec<f32> = rows.iter().map(|r| ((r.2 - mean.2) - sb * (r.0 - mean.0) - sc * (r.1 - mean.1)) as f32).collect();
+    let std = (off.iter().map(|o| (o * o) as f64).sum::<f64>() / (k - 3.0)).sqrt() as f32;
+    Some((std, off))
+}
+
+/// Points looked at by [`sheet_noise`], the radius and half height of a patch (mm) and the points
+/// it needs.
+const NOISE_SAMPLES: usize = 20_000;
+const NOISE_RADIUS_MM: f32 = 1.0;
+const NOISE_HEIGHT_MM: f32 = 1.5;
+const NOISE_MIN_POINTS: usize = 6;
+/// No scan is this smooth: such a patch was computed (the fill of a removed sticker, a dense
+/// lattice that is a third of a small part's points) and says nothing about the scan.
+const NOISE_COMPUTED_MM: f32 = 0.005;
+
+/// The other two measures of [`sheet_noise`] count as agreeing with the plane's above this share of
+/// it, as the median over the patches. Plain captured scans read 0.92-1.26 of it (a laser and a
+/// Full-field pass in one cloud 0.91 or more), a knurl all over a part at most 0.87, studs and
+/// doubled sheets 0.13-0.88 (docs/reports/2026-12-22-mesh-own-scan-noise.md, "Review").
+const NOISE_AGREES: f32 = 0.9;
+/// Neighbours [`neighbour_scatter`] looks at, and what makes its quartile a standard deviation
+/// (set on the Full-field `own_*` clouds).
+const NEIGHBOURS: usize = 12;
+const NEIGHBOUR_SCALE: f32 = 1.76;
+
+/// Two points of one sheet stand this many times its noise apart at most (three standard
+/// deviations of a difference, 3 x sqrt 2): a length that tells layers apart is never shorter.
+pub(crate) const LAYER_GAP_NOISE: f32 = 4.2;
+
+/// `fixed` (mm), or [`LAYER_GAP_NOISE`] times the cloud's `noise` where that is longer.
+pub(crate) fn layer_gap(fixed: f32, noise: f32) -> f32 {
+    fixed.max(LAYER_GAP_NOISE * noise)
+}
+
+/// [`sheet_noise`] of every scan.
+pub(crate) fn scan_noise(pts: &[WorkPoint]) -> Vec<(u8, f32)> {
+    let scans: std::collections::BTreeSet<u8> = pts.iter().map(|p| p.scan).collect();
+    scans
+        .into_iter()
+        .map(|s| {
+            let (p, n): (Vec<Vec3>, Vec<Vec3>) = pts.iter().filter(|p| p.scan == s && p.kind == PointKind::Measured).map(|p| (p.p, p.n)).unzip();
+            (s, sheet_noise(&p, &n))
+        })
+        .collect()
+}
+
 /// Drops points with fewer than `min_neighbours` other points within `radius`.
 pub fn drop_isolated(pts: &mut Vec<WorkPoint>, radius: f32, min_neighbours: usize) -> usize {
     let pos: Vec<Vec3> = pts.iter().map(|p| p.p).collect();
@@ -180,20 +464,33 @@ pub struct ThicknessMap {
     pub hi: f32,
 }
 
+/// Fewer measurements than this are no wall. In a rough cloud, where a few pairs of points with
+/// wrong normals still stand further apart than [`layer_gap`], nor are those of less than 1 % of
+/// the places looked at.
+pub(crate) const MIN_WALL_MEASUREMENTS: usize = 20;
+
 impl ThicknessMap {
-    /// Measures the thickness at a subsample of the points (one per `sample_mm` cell).
-    pub fn build(pts: &[WorkPoint], pos: &[Vec3], grid: &PointGrid, max_t: f32, default_t: Option<f32>) -> Self {
+    /// Measures the thickness at a subsample of the points (one per 0.75 mm cell). `noise` is the
+    /// points' own ([`sheet_noise`]): a point facing the other way nearer than [`layer_gap`] is a
+    /// surface point with a wrong normal, not the other side of a wall. (A Full-field scan of a
+    /// dome from one side measured a 0.92 mm "wall" that way, and the solid came out as a sheet of
+    /// that thickness with 16 tunnels.)
+    pub fn build(pts: &[WorkPoint], pos: &[Vec3], grid: &PointGrid, max_t: f32, default_t: Option<f32>, noise: f32) -> Self {
+        let min_t = layer_gap(0.8, noise);
         let sub = PointGrid::new(pos, 0.75).representatives();
-        let meas: Vec<(Vec3, f32)> = sub
+        let mut meas: Vec<(Vec3, f32)> = sub
             .par_iter()
             .filter_map(|&i| {
                 let p = &pts[i as usize];
                 if p.kind != PointKind::Measured {
                     return None;
                 }
-                opposite_depth(p.p, p.n, pts, pos, grid, 0.6, 0.8, max_t, -0.85).map(|t| (p.p - p.n * (0.5 * t), t))
+                opposite_depth(p.p, p.n, pts, pos, grid, 0.6, min_t, max_t, -0.85).map(|t| (p.p - p.n * (0.5 * t), t))
             })
             .collect();
+        if min_t > 0.8 && meas.len() < MIN_WALL_MEASUREMENTS.max(sub.len() / 100) {
+            meas.clear();
+        }
         let mut all: Vec<f32> = meas.iter().map(|m| m.1).collect();
         let global = if let Some(t) = default_t {
             t
@@ -287,14 +584,27 @@ pub const STRAY_FACING_DEG: f32 = 20.0;
 /// - the layer behind the sheet is the other face of a thin wall seen from both sides: it lies
 ///   behind nearly all of the face in front, not in lines, however much sparser it is sampled
 ///   ([`behind_layer_is_a_face`]).
+#[cfg(test)]
 pub fn drop_behind_strays(pts: &mut Vec<WorkPoint>, radius: f32, min_mm: f32, max_mm: f32) -> usize {
-    drop_behind_strays_facing(pts, radius, min_mm, max_mm, STRAY_FACING_DEG.to_radians().cos())
+    drop_behind_strays_noise(pts, radius, min_mm, max_mm, &[])
+}
+
+/// [`drop_behind_strays`] for scans of the given noise ([`scan_noise`]). At 0.23 mm noise
+/// (Full-field HD) a point 0.4 mm behind its neighbours can be one of the surface itself; dropping
+/// those (5 % of a scan, all on the inner side) moved the surface outwards by 0.03 mm. So where
+/// [`layer_gap`] says the noise reaches `min_mm`, a point also stays unless its depth holds more
+/// points than the surface's noise puts there ([`is_a_layer`]). A longer `min_mm` instead kept real
+/// strays 0.4-1.0 mm behind a rough surface, which then pulled the solid inwards.
+pub fn drop_behind_strays_noise(pts: &mut Vec<WorkPoint>, radius: f32, min_mm: f32, max_mm: f32, noise: &[(u8, f32)]) -> usize {
+    let facing_cos = STRAY_FACING_DEG.to_radians().cos();
+    drop_behind_strays_facing(pts, radius, |scan| noise.iter().find(|n| n.0 == scan).map_or(0.0, |n| n.1), min_mm, max_mm, facing_cos)
 }
 
 /// [`drop_behind_strays`] with the facing guard's cosine given: a point stays when
 /// `|n . f| < facing_cos`, `n` the plane of its layer ([`layer_normal`]). `0.0` switches the guard
 /// off (the test as it was before the guard, which the unit tests use to show what it changes).
-pub(super) fn drop_behind_strays_facing(pts: &mut Vec<WorkPoint>, radius: f32, min_mm: f32, max_mm: f32, facing_cos: f32) -> usize {
+/// `noise` is asked per scan; 0 = the fixed distance alone.
+pub(super) fn drop_behind_strays_facing(pts: &mut Vec<WorkPoint>, radius: f32, noise: impl Fn(u8) -> f32 + Sync, min_mm: f32, max_mm: f32, facing_cos: f32) -> usize {
     let pos: Vec<Vec3> = pts.iter().map(|p| p.p).collect();
     let grid = PointGrid::new(&pos, radius.max(0.5));
     let reach = (radius * radius + max_mm * max_mm).sqrt();
@@ -366,6 +676,11 @@ pub(super) fn drop_behind_strays_facing(pts: &mut Vec<WorkPoint>, radius: f32, m
             if blocked > 1 || behind_layer_is_a_face(p, i, f, &pts[..], &pos, &grid, min_mm, max_mm, radius) {
                 return false;
             }
+            // In a rough scan the surface's own inner points lie that far behind it too.
+            let noise = noise(p.scan);
+            if layer_gap(min_mm, noise) > min_mm && !is_a_layer(p, f, &pts[..], &pos, &grid, (radius, max_mm), noise) {
+                return false;
+            }
             // Facing guard (last, it is the dearest test): a stray layer lies parallel to the
             // surface in front of it, so the plane of its own layer faces that sheet. A surface
             // point whose "sheet in front" is the other face of an edge, or the same surface seen
@@ -384,6 +699,54 @@ pub(super) fn drop_behind_strays_facing(pts: &mut Vec<WorkPoint>, radius: f32, m
         r
     });
     before - pts.len()
+}
+
+/// Whether clearly more points lie as deep as `p` behind the sheet in front of it (direction `f`)
+/// than that sheet's own `noise` puts there: twice as many and eight more, within one standard
+/// deviation of `p`'s depth and `range.0` across (`range` is `(radius, max_mm)` of the test).
+fn is_a_layer(p: &WorkPoint, f: Vec3, pts: &[WorkPoint], pos: &[Vec3], grid: &PointGrid, range: (f32, f32), noise: f32) -> bool {
+    let (radius, max_mm) = range;
+    // A scan's strays face its scanner like the surface before them. What faces the other way is
+    // the far face of a wall: its inner points see this face `max_mm` away.
+    const AWAY: f32 = -0.5;
+    if p.n.dot(f) < AWAY {
+        return false;
+    }
+    let top = max_mm + 3.0 * noise;
+    let mut heights: Vec<f32> = Vec::new();
+    grid.for_each_within(pos, p.p, radius.hypot(top), |j, _| {
+        let q = &pts[j as usize];
+        if q.scan != p.scan || q.kind != PointKind::Measured {
+            return;
+        }
+        let d = q.p - p.p;
+        let t = d.dot(f);
+        if q.n.dot(f) >= AWAY && t >= -noise && t <= top && (d - f * t).length_squared() <= radius * radius {
+            heights.push(t);
+        }
+    });
+    heights.sort_unstable_by(f32::total_cmp);
+    // The sheet's height: where most points lie within one standard deviation, then their mean.
+    let within = |lo: f32, hi: f32| &heights[heights.partition_point(|t| *t < lo)..heights.partition_point(|t| *t <= hi)];
+    let Some(mut sheet) = heights.iter().copied().max_by_key(|t| within(t - noise, t + noise).len()) else {
+        return false;
+    };
+    for _ in 0..2 {
+        let near = within(sheet - 1.5 * noise, sheet + 1.5 * noise);
+        sheet = near.iter().sum::<f32>() / near.len().max(1) as f32;
+    }
+    // 87 % of a normal distribution lies within 1.5 standard deviations.
+    let all = within(sheet - 1.5 * noise, sheet + 1.5 * noise).len() as f32 / 0.866;
+    let expected = all * (normal_share(1.0 - sheet / noise) - normal_share(-1.0 - sheet / noise));
+    within(-noise, noise).len() as f32 >= 2.0 * expected + 8.0
+}
+
+/// The share of a normal distribution below `z` standard deviations.
+fn normal_share(z: f32) -> f32 {
+    // Abramowitz and Stegun 26.2.17, off by less than 1e-5.
+    let t = 1.0 / (1.0 + 0.231_641_9 * z.abs());
+    let tail = 0.398_942_3 * (-0.5 * z * z).exp() * t * (0.319_381_53 + t * (-0.356_563_78 + t * (1.781_477_9 + t * (-1.821_255_9 + t * 1.330_274_4))));
+    if z < 0.0 { tail } else { 1.0 - tail }
 }
 
 /// The plane of the layer through `p` with the sheet in front of it (direction `f`) left out:
@@ -452,15 +815,21 @@ const LAYER_MIN_SPREAD_MM: f32 = 0.3;
 
 /// [`drop_behind_strays`] for callers outside the crate (the Clean stage's Remove Strays): the
 /// oriented points of one scan in, per point whether it is a laser stray out. The same test with
-/// the same numbers; points come in as measured points of one scan.
+/// the same numbers, allowing for the scan's noise as in [`drop_behind_strays_noise`]; points come
+/// in as measured points of one scan.
 pub fn behind_strays(points: &[(Vec3, Vec3)], radius: f32, min_mm: f32, max_mm: f32) -> Vec<bool> {
-    behind_strays_facing(points, radius, min_mm, max_mm, Some(STRAY_FACING_DEG))
+    let (pos, normals): (Vec<Vec3>, Vec<Vec3>) = points.iter().map(|(p, n)| (*p, n.normalize_or_zero())).unzip();
+    flag_strays(points, radius, sheet_noise(&pos, &normals), min_mm, max_mm, Some(STRAY_FACING_DEG))
 }
 
 /// [`behind_strays`] with the facing guard's angle given (`None`: no guard, the test as it was
 /// before [`STRAY_FACING_DEG`]). For measuring tools; callers use [`behind_strays`].
 #[doc(hidden)]
 pub fn behind_strays_facing(points: &[(Vec3, Vec3)], radius: f32, min_mm: f32, max_mm: f32, facing_deg: Option<f32>) -> Vec<bool> {
+    flag_strays(points, radius, 0.0, min_mm, max_mm, facing_deg)
+}
+
+fn flag_strays(points: &[(Vec3, Vec3)], radius: f32, noise: f32, min_mm: f32, max_mm: f32, facing_deg: Option<f32>) -> Vec<bool> {
     // Clamped to 1..89 degrees: 0 or less would keep every point, 90 or more would never keep one.
     let facing_cos = facing_deg.map_or(0.0, |d| d.clamp(1.0, 89.0).to_radians().cos());
     // The index of each point rides in `area` (not read by the test) as a bit pattern.
@@ -469,7 +838,7 @@ pub fn behind_strays_facing(points: &[(Vec3, Vec3)], radius: f32, min_mm: f32, m
         .enumerate()
         .map(|(i, (p, n))| WorkPoint { p: *p, n: n.normalize_or_zero(), scan: 0, kind: PointKind::Measured, area: f32::from_bits(i as u32) })
         .collect();
-    drop_behind_strays_facing(&mut pts, radius, min_mm, max_mm, facing_cos);
+    drop_behind_strays_facing(&mut pts, radius, |_| noise, min_mm, max_mm, facing_cos);
     let mut stray = vec![true; points.len()];
     for w in &pts {
         stray[w.area.to_bits() as usize] = false;

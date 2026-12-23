@@ -43,9 +43,13 @@ mod tests;
 pub(crate) mod tests_openings;
 #[cfg(test)]
 mod tests_offsets;
+#[cfg(test)]
+pub(crate) mod tests_noise;
 
 pub use holes::{free_radius_mm, keep_open_site, HoleConfig, KeepOpenSite};
 pub use markers::{DetectConfig, FairOutcome, Marker, MarkerConfig, MarkerOutcome, MarkerSource};
+#[doc(hidden)]
+pub use prep::trace;
 pub use prep::{behind_strays, behind_strays_facing, CompletionConfig, PairOffset, ScanCorrection, STRAY_FACING_DEG};
 pub use sites::{marker_sites, ListedMarker};
 pub use surgery::{SurgeryConfig, SurgeryReport};
@@ -348,6 +352,8 @@ pub struct SolidReport {
     pub dropped_covered_layers: usize,
     pub dropped_ghosts: usize,
     pub dropped_laser_strays: usize,
+    /// How rough each scan is ([`prep::sheet_noise`], mm; 0 = too sparse to tell).
+    pub scan_noise: Vec<(u8, f32)>,
     /// Mean shift applied per scan along its normals (mm) by the offset equalisation.
     pub scan_shifts: Vec<(u8, f32)>,
     /// The correction (rotation, translation, depth bias) applied per scan by the equalisation.
@@ -663,6 +669,10 @@ pub(crate) fn marker_stage(
     detect: Option<&DetectConfig>,
     dedupe_mm: f32,
 ) -> (Vec<Marker>, Vec<Marker>, Vec<MarkerOutcome>) {
+    let cfg = &{
+        let (pos, normals): (Vec<Vec3>, Vec<Vec3>) = pts.iter().map(|p| (p.p, p.n)).unzip();
+        cfg.for_noise(prep::sheet_noise(&pos, &normals))
+    };
     let mut sites: Vec<Marker> = markers.to_vec();
     {
         let pos: Vec<Vec3> = pts.iter().map(|p| p.p).collect();
@@ -870,25 +880,38 @@ fn refine_to_data(pos: &mut [Vec3], vn: &[Vec3], origin: &[VertexOrigin], data: 
     count
 }
 
-/// [`project_to_data`] leaves a vertex where the data round it scatters more than this (RMS, mm).
+/// [`project_to_data`] leaves a vertex where the data round it scatters more than this (RMS, mm),
+/// or, in a rougher scan, more than [`PROJECT_SCATTER_NOISE`] times its noise: with 0.1 mm alone
+/// not one vertex of a Full-field solid (0.23 mm noise) was put onto its data.
 const PROJECT_MAX_SCATTER_MM: f32 = 0.1;
+const PROJECT_SCATTER_NOISE: f32 = 2.0;
+/// Support radius of the surface [`project_to_data`] moves onto, at least this many times the
+/// noise (Full-field HD: 2 mm; no change below 0.1 mm of noise at the default cell).
+const PROJECT_RADIUS_NOISE: f32 = 8.0;
 /// Floor of the local noise [`project_to_data`] compares a move with (mm).
 const PROJECT_MIN_NOISE_MM: f32 = 0.005;
 
 /// Moves the measured vertices onto the RIMLS surface of the measured samples where the solve is
 /// off it by more than the data's noise ([`SolidConfig::project_detail`]). Returns the number
 /// moved.
-/// `skip`: vertices left as they are (put onto the sharp scans' points already).
-fn project_to_data(pos: &mut [Vec3], tris: &[[u32; 3]], origin: &[VertexOrigin], pts: &[WorkPoint], sites: &[Marker], skip: &[bool], cfg: &SolidConfig) -> usize {
+/// `skip`: vertices left as they are (put onto the sharp scans' points already). `scan_noise`: how
+/// rough the scans are ([`prep::sheet_noise`]).
+#[allow(clippy::too_many_arguments)]
+fn project_to_data(pos: &mut [Vec3], tris: &[[u32; 3]], origin: &[VertexOrigin], pts: &[WorkPoint], sites: &[Marker], skip: &[bool], scan_noise: &[(u8, f32)], cfg: &SolidConfig) -> usize {
     // Measured samples only: marker fill is a guess the fairing puts the sites onto anyway.
     let data: Vec<(Vec3, Vec3)> = pts.iter().filter(|p| p.kind == PointKind::Measured).map(|p| (p.p, p.n)).collect();
-    // At least the solve's own resolution: a finer surface would follow the noise.
-    let Some(surface) = crate::implicit::DataSurface::new(&data, cfg.project_detail, 2.0 * cfg.cell_mm) else { return 0 };
+    // At least the solve's own resolution, and enough points to average a rough scan's noise out: a
+    // finer surface would follow the noise. The smoothest scan sets it, so that a rough pass does
+    // not cost a fine one its detail.
+    let (smoothest, roughest) = scan_noise.iter().fold((f32::MAX, 0f32), |(a, b), n| (a.min(n.1), b.max(n.1)));
+    let min_radius = (2.0 * cfg.cell_mm).max(PROJECT_RADIUS_NOISE * smoothest.min(roughest));
+    let Some(surface) = crate::implicit::DataSurface::new(&data, cfg.project_detail, min_radius) else { return 0 };
     // Round a marker site the move can fade in from the edge of the cut (`project_site_fade_mm`).
     // A sticker left in the data (a site too rough to cut) is not brought back: its ring is rough
     // and the scatter test leaves it as the solve smoothed it, for the fairing.
     let sites: Vec<(Vec3, f32)> = if cfg.project_site_fade_mm > 0.0 { sites.iter().map(|m| (m.center, markers::cut_radius(m, &cfg.markers))).collect() } else { Vec::new() };
     let vn = vertex_normals(pos, tris);
+    let max_scatter = if trace::skipped("solid: scatter limit") { f32::MAX } else { PROJECT_MAX_SCATTER_MM.max(PROJECT_SCATTER_NOISE * roughest) };
     let moved: Vec<Option<Vec3>> = (0..pos.len())
         .into_par_iter()
         .map(|i| {
@@ -902,12 +925,13 @@ fn project_to_data(pos: &mut [Vec3], tris: &[[u32; 3]], origin: &[VertexOrigin],
             if skip[i] {
                 return None;
             }
-            let (q, rms) = surface.project(pos[i], vn[i], 2, cfg.project_max_mm, PROJECT_MAX_SCATTER_MM)?;
+            let (q, rms) = surface.project(pos[i], vn[i], 2, cfg.project_max_mm, max_scatter)?;
             // Only where the solve is off by more than the data's own noise: a smaller difference
             // is that noise (following it would put the scanner's grain back on plain areas), a
             // larger one the solve's bias (0.1-0.25 mm at a bore). The move fades in from one to
-            // two times the local scatter.
-            let noise = rms.max(PROJECT_MIN_NOISE_MM);
+            // two times the local scatter, and in a rougher scan from PROJECT_MAX_SCATTER_MM: the
+            // surface through its points is far more exact than any one of them.
+            let noise = rms.clamp(PROJECT_MIN_NOISE_MM, PROJECT_MAX_SCATTER_MM);
             let sig = ((q.distance(pos[i]) - noise) / noise).clamp(0.0, 1.0);
             let w = fade * fade * (3.0 - 2.0 * fade) * sig * sig * (3.0 - 2.0 * sig);
             (w > 0.0).then(|| pos[i] + (q - pos[i]) * w)
@@ -1005,17 +1029,25 @@ pub fn build_solid(input: &[SolidPoint], markers: &[Marker], cfg: &SolidConfig) 
     let mut pts = measured(input);
 
     // ---- 1. clean ---------------------------------------------------------------------------
-    rep.dropped_outliers = prep::drop_isolated(&mut pts, cfg.outlier_radius_mm, cfg.outlier_min_neighbours);
-    if cfg.off_surface_mm > 0.0 {
+    let keep = |step: &str| !trace::skipped(step);
+    trace::step("solid: input", || trace::measured(&pts));
+    if keep("solid: isolated") {
+        rep.dropped_outliers = prep::drop_isolated(&mut pts, cfg.outlier_radius_mm, cfg.outlier_min_neighbours);
+    }
+    trace::step("solid: isolated", || trace::measured(&pts));
+    rep.scan_noise = prep::scan_noise(&pts);
+    if cfg.off_surface_mm > 0.0 && keep("solid: off surface") {
         rep.dropped_off_surface = prep::drop_off_surface(&mut pts, 1.0, cfg.off_surface_mm, 4.0);
     }
-    if cfg.laser_strays {
-        rep.dropped_laser_strays = prep::drop_behind_strays(&mut pts, 2.0, 0.4, 1.6);
+    trace::step("solid: off surface", || trace::measured(&pts));
+    if cfg.laser_strays && keep("solid: behind strays") {
+        rep.dropped_laser_strays = prep::drop_behind_strays_noise(&mut pts, 2.0, 0.4, 1.6, &rep.scan_noise);
     }
+    trace::step("solid: behind strays", || trace::measured(&pts));
     // Listed markers of a corrected scan move with it (their centres sit on that scan's surface).
     let moved_markers: Vec<Marker>;
     let mut markers = markers;
-    if cfg.equalise_offsets {
+    if cfg.equalise_offsets && keep("solid: scan offsets") {
         let scans: std::collections::BTreeSet<u8> = pts.iter().map(|p| p.scan).collect();
         let anchor = prep::resolve_anchor(&scans, cfg.anchor_scan, &cfg.scan_priority);
         let mut oc = prep::OffsetConfig { anchor, tilt: cfg.equalise_tilt, bias: cfg.equalise_bias, ..Default::default() };
@@ -1037,28 +1069,35 @@ pub fn build_solid(input: &[SolidPoint], markers: &[Marker], cfg: &SolidConfig) 
             markers = &moved_markers;
         }
     }
+    trace::step("solid: scan offsets", || trace::measured(&pts));
     rep.dropped_covered_layers = prep::drop_covered_layers(&mut pts, &cfg.scan_priority, cfg.layer_radius_mm, cfg.layer_tolerance_mm);
-    if cfg.rough_layer_ratio > 0.0 {
+    trace::step("solid: covered layers", || trace::measured(&pts));
+    if cfg.rough_layer_ratio > 0.0 && keep("solid: rough layers") {
         rep.dropped_rough_layers = prep::drop_rough_layers(&mut pts, 1.5, cfg.rough_layer_ratio, 0.06);
     }
+    trace::step("solid: rough layers", || trace::measured(&pts));
+    // The roughest scan's: what is within its noise is no evidence of another layer.
+    let noise = rep.scan_noise.iter().map(|n| n.1).fold(0.0, f32::max);
     let map = {
         let pos: Vec<Vec3> = pts.iter().map(|p| p.p).collect();
         let grid = grid::PointGrid::new(&pos, 1.0);
-        prep::ThicknessMap::build(&pts, &pos, &grid, cfg.wall_search_mm, cfg.wall_mm)
+        prep::ThicknessMap::build(&pts, &pos, &grid, cfg.wall_search_mm, cfg.wall_mm, noise)
     };
     rep.wall_median_mm = map.global_median;
     rep.wall_measurements = map.measurements;
-    if cfg.ghost_filter {
+    if cfg.ghost_filter && keep("solid: ghost layers") {
         rep.dropped_ghosts = prep::drop_ghost_layers(&mut pts, &map, cfg.wall_search_mm);
     }
+    trace::step("solid: ghost layers", || trace::measured(&pts));
     lap(&mut rep, "clean");
 
     // ---- 2. markers -------------------------------------------------------------------------
-    let (sites, detected, outcomes) = marker_stage(&mut pts, markers, &cfg.markers, cfg.detect.as_ref(), cfg.detect_dedupe_mm);
+    let (sites, detected, outcomes) = marker_stage(&mut pts, markers, &cfg.markers, cfg.detect.as_ref().filter(|_| keep("solid: hole detection")), cfg.detect_dedupe_mm);
     rep.markers_detected = detected;
     rep.marker_cut_points = outcomes.iter().map(|o| o.cut_points).sum();
     rep.marker_fill_points = outcomes.iter().map(|o| o.fill_points).sum();
     rep.marker_outcomes = outcomes;
+    trace::step("solid: marker cut", || trace::measured(&pts));
     lap(&mut rep, "markers");
 
     // ---- 3. completion and holes ------------------------------------------------------------
@@ -1198,8 +1237,8 @@ pub fn build_solid(input: &[SolidPoint], markers: &[Marker], cfg: &SolidConfig) 
         let sm = crate::FeatureSmoother { iterations: cfg.smooth_surface, sigma_normal: cfg.smooth_surface_sigma, ..Default::default() };
         sm.smooth_positions(&mut pos, &tris);
     }
-    if cfg.project_detail > 0.0 && cfg.project_max_mm > 0.0 {
-        rep.projected_vertices = project_to_data(&mut pos, &tris, &origin, &pts, &sites, &refined, cfg);
+    if cfg.project_detail > 0.0 && cfg.project_max_mm > 0.0 && keep("solid: projection") {
+        rep.projected_vertices = project_to_data(&mut pos, &tris, &origin, &pts, &sites, &refined, &rep.scan_noise, cfg);
     }
     let mut outcomes = std::mem::take(&mut rep.marker_outcomes);
     if cfg.markers.fair_mesh && !sites.is_empty() {

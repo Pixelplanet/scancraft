@@ -38,6 +38,8 @@
 //! Normal convention as in [`crate::marching_cubes`]: normals face away from the interior.
 
 use crate::marching_cubes::{filter_components, CORNERS, EDGES};
+use crate::solid::prep::{behind_strays, layer_gap, sheet_noise_range};
+use crate::solid::trace;
 use crate::tables::{EDGE_TABLE, TRI_TABLE};
 use glam::{IVec3, Vec3};
 use rayon::prelude::*;
@@ -181,6 +183,8 @@ pub struct SurfaceStats {
     pub known_corners: usize,
     pub dropped_components: usize,
     pub removed_outliers: usize,
+    /// How rough the input is (mm; what the layer filter's distances follow, 0 = not measured).
+    pub layer_noise_mm: f32,
 }
 
 /// Oriented points sorted into a uniform grid of side `cell` for radius queries.
@@ -858,8 +862,19 @@ const REFIT_FACING: f32 = 0.5;
 /// has at most `STRAY_LAYER_RATIO` as many points as the layer right above or below it within
 /// `reach`. Both faces of a thin wall are equally dense and stay; so does relief, whose points
 /// have the rest of the surface beside them, not above or below. Returns one flag per point: keep.
-fn dense_layers(grid: &PointGrid, radius: f32, reach: f32, spacing: f32) -> Vec<bool> {
+///
+/// A sheet is as thick as its noise: where [`layer_gap`] of the cloud's `noise` is longer than the
+/// distances below (0.4 and 0.6 spacings), it takes their place. With them alone a Full-field cloud
+/// (0.23 mm noise, 0.65 mm spacing) counted the outer points of a point's own sheet as another
+/// layer, and a third of a 2 mm plate went. In such a cloud another layer also counts for no more
+/// points than a sheet of the cloud's own density has: the 0.3 mm lattice that fills a removed
+/// sticker is five times as dense as a Full-field scan, and took the plate's other face with it.
+fn dense_layers(grid: &PointGrid, radius: f32, reach: f32, spacing: f32, noise: f32) -> Vec<bool> {
     const STRAY_LAYER_RATIO: f32 = 0.6;
+    let same_sheet = layer_gap(0.4 * spacing, noise);
+    let other_layer = layer_gap(0.6 * spacing, noise);
+    let rough = other_layer > 0.6 * spacing;
+    let full_sheet = if rough { std::f32::consts::PI * (radius / spacing).powi(2) } else { f32::INFINITY };
     let mut keep = vec![true; grid.p.len()];
     for _ in 0..2 {
         let next: Vec<bool> = (0..grid.p.len())
@@ -906,9 +921,9 @@ fn dense_layers(grid: &PointGrid, radius: f32, reach: f32, spacing: f32) -> Vec<
                     }
                     // The same sheet: near the tangent plane (slopes up to 1:2 count) and
                     // facing the same way.
-                    if s.abs() < (0.4 * spacing).max(0.5 * lateral2.max(0.0).sqrt()) && grid.n[j].dot(n) > 0.3 {
+                    if s.abs() < same_sheet.max(0.5 * lateral2.max(0.0).sqrt()) && grid.n[j].dot(n) > 0.3 {
                         own += 1;
-                    } else if s.abs() > 0.6 * spacing && grid.n[j].dot(axis).abs() >= 0.5 {
+                    } else if s.abs() > other_layer && grid.n[j].dot(axis).abs() >= 0.5 {
                         let o = &mut other[(s < 0.0) as usize];
                         o.0 += 1;
                         o.1 += d - axis * s;
@@ -918,7 +933,7 @@ fn dense_layers(grid: &PointGrid, radius: f32, reach: f32, spacing: f32) -> Vec<
                 // A layer right above or below surrounds the point's position; the foot or the
                 // top of a step next to it lies to one side (a half disc: 0.42 radius off).
                 let stacked = count >= 4 && (offset / count as f32).length() < 0.35 * radius;
-                !(stacked && own as f32 <= STRAY_LAYER_RATIO * count as f32)
+                !(stacked && own as f32 <= STRAY_LAYER_RATIO * (count as f32).min(full_sheet))
             })
             .collect();
         if next == keep {
@@ -1316,6 +1331,9 @@ pub fn reconstruct(cloud: &PointCloud, config: &SurfaceConfig) -> (Mesh, Surface
 /// strays (0.6-1.0 mm behind the surface) and ghost layers are such layers, relief is not: its top
 /// and its floor lie side by side, at most [`STACK_GAP`]`.0` apart where a flank has no points.
 fn stacked_layers(grid: &PointGrid, spacing: f32) -> Vec<bool> {
+    if trace::skipped("field: stacked layers") {
+        return vec![false; grid.p.len()];
+    }
     let lateral = 0.5 * spacing;
     (0..grid.p.len())
         .into_par_iter()
@@ -1502,6 +1520,14 @@ fn refine_curved_edges(vertices: &mut Vec<Point3D>, tris: &[[u32; 3]], field: &F
     out
 }
 
+/// The support radius is at least this many times the noise of the cloud's smoother part
+/// ([`sheet_noise_range`]): a point's own error has to average out over the points within it. In a
+/// Full-field cloud (0.25 mm noise) 2.3 mm instead of 1.9; no change below 0.1 mm of noise.
+const SUPPORT_NOISE: f32 = 14.0;
+
+/// How far behind the surface (mm, from and to) [`behind_strays`] looks for strays, as in Make Solid.
+const STRAY_MM: (f32, f32) = (0.4, 1.6);
+
 /// The oriented points the field is built over (layer filter, normal refit and smoothing, outlier
 /// passes), with the point spacing and the support radius; `None` with too few usable points.
 fn field_points(cloud: &PointCloud, config: &SurfaceConfig, stats: &mut SurfaceStats) -> Option<(PointGrid, f32, f32)> {
@@ -1531,16 +1557,35 @@ fn field_points(cloud: &PointCloud, config: &SurfaceConfig, stats: &mut SurfaceS
     };
     let spacing = point_spacing(&PointGrid::new(pts.clone(), probe_cell));
     stats.point_spacing_mm = spacing;
-    let h = (config.detail * spacing).max(1.5 * config.cell_mm).max(1e-3);
+    let reach = (config.detail * spacing).max(1.5 * config.cell_mm).max(1e-3);
+    let (smooth_noise, layer_noise) = {
+        let (pos, normals): (Vec<Vec3>, Vec<Vec3>) = pts.iter().map(|p| (p.0, p.1)).unzip();
+        sheet_noise_range(&pos, &normals)
+    };
+    let h = if trace::skipped("field: support radius") { reach } else { reach.max(SUPPORT_NOISE * smooth_noise) };
+    stats.layer_noise_mm = layer_noise;
     stats.support_radius_mm = h;
     let mut grid = PointGrid::new(pts, h);
+    let given = grid.p.len();
     if config.outlier_sigma > 0.0 {
-        let keep = dense_layers(&grid, 1.5 * spacing, 1.25 * h, spacing);
+        trace::step("field: input", || grid.p.iter().copied().zip(grid.n.iter().copied()));
+        // In a rough cloud the layer filter's distances grow past the strays closest behind the
+        // surface: the stray test, which knows the noise, takes those.
+        if layer_gap(STRAY_MM.0, layer_noise) > STRAY_MM.0 && !trace::skipped("field: strays") {
+            let points: Vec<(Vec3, Vec3)> = grid.p.iter().copied().zip(grid.n.iter().copied()).collect();
+            let stray = behind_strays(&points, 2.0, STRAY_MM.0, STRAY_MM.1);
+            if stray.contains(&true) {
+                grid = grid.subset(|i| !stray[i], h);
+            }
+            trace::step("field: strays", || grid.p.iter().copied().zip(grid.n.iter().copied()));
+        }
+        let keep = if trace::skipped("field: dense layers") { vec![true; grid.p.len()] } else { dense_layers(&grid, 1.5 * spacing, 1.25 * reach, spacing, layer_noise) };
         let kept: Vec<(Vec3, Vec3, f32)> = (0..grid.p.len()).filter(|&i| keep[i]).map(|i| (grid.p[i], grid.n[i], grid.w[i])).collect();
-        stats.removed_outliers = grid.p.len() - kept.len();
-        if stats.removed_outliers > 0 {
+        stats.removed_outliers = given - kept.len();
+        if kept.len() < grid.p.len() {
             grid = PointGrid::new(kept, h);
         }
+        trace::step("field: dense layers", || grid.p.iter().copied().zip(grid.n.iter().copied()));
     }
     if config.relief_kernel > 0.0 && config.outlier_sigma > 0.0 {
         // The refit fits a plane over 2.5 spacings, which straddles the levels of relief narrower
@@ -1573,7 +1618,7 @@ fn field_points(cloud: &PointCloud, config: &SurfaceConfig, stats: &mut SurfaceS
             sorted.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
             // 1.4826 × median |offset| estimates the standard deviation of the noise.
             noise = 1.4826 * sorted[mid];
-            let limit = (config.outlier_sigma * noise).max(0.25 * spacing);
+            let limit = if trace::skipped("field: outliers") { f32::INFINITY } else { (config.outlier_sigma * noise).max(0.25 * spacing) };
             // A point of relief narrower than the kernel (the floor of an engraving, the top of a
             // stroke) lies off the plain field by a good part of the relief's height: measured
             // again with the relief field, it is on its surface. A point off on its own (a stray,
@@ -1588,6 +1633,7 @@ fn field_points(cloud: &PointCloud, config: &SurfaceConfig, stats: &mut SurfaceS
                 grid = grid.subset(|i| offs[i] <= limit, h);
             }
         }
+        trace::step("field: outliers", || grid.p.iter().copied().zip(grid.n.iter().copied()));
     }
     grid.noise = noise;
     if config.relief_kernel > 0.0 && noise > 0.0 {

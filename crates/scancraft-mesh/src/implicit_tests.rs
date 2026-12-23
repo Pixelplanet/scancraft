@@ -778,3 +778,144 @@ fn stacked_layers_marks_stray_sheets_and_not_relief() {
     assert!(relief < 0.03, "relief marked as stacked layers: {relief}");
     assert!(both > 0.9, "a sheet 0.8 mm behind another is not marked: {both}");
 }
+
+/// The layer filter on both faces of a 2 mm plate as rough as a Full-field scan: they stay whole
+/// and in place; a clean cloud keeps the fixed distances and loses a sparse layer behind the
+/// surface as before.
+#[test]
+fn the_layer_filter_keeps_a_rough_plate_and_drops_a_stray_layer() {
+    use crate::solid::tests_noise::{sheet, Gauss};
+    let filter = |points: &[(Vec3, Vec3)], follow: bool| -> (Vec<bool>, PointGrid) {
+        let pts: Vec<(Vec3, Vec3, f32)> = points.iter().map(|&(p, n)| (p, n, 1.0)).collect();
+        let spacing = point_spacing(&PointGrid::new(pts.clone(), 2.0));
+        let h = 3.0 * spacing;
+        let grid = PointGrid::new(pts, h);
+        let noise = if follow { crate::solid::prep::sheet_noise(&grid.p, &grid.n) } else { 0.0 };
+        (dense_layers(&grid, 1.5 * spacing, 1.25 * h, spacing, noise), grid)
+    };
+    let mut rng = Gauss(41);
+    // The back is seen by fewer rays than the top.
+    let mut plate = sheet(|_, _| 0.0, 40.0, 0.5, 0.25, 1.0, &mut rng);
+    plate.extend(sheet(|_, _| -2.0, 40.0, 0.57, 0.25, -1.0, &mut rng));
+    let left = |follow: bool| {
+        let (keep, grid) = filter(&plate, follow);
+        let back: Vec<f32> = (0..keep.len()).filter(|&i| keep[i] && grid.n[i].z < 0.0).map(|i| grid.p[i].z + 2.0).collect();
+        (back.len(), back.iter().sum::<f32>() / back.len() as f32)
+    };
+    let all: Vec<f32> = plate.iter().filter(|e| e.1.z < 0.0).map(|e| e.0.z + 2.0).collect();
+    let mean = all.iter().sum::<f32>() / all.len() as f32;
+    let (was, now) = (left(false), left(true));
+    eprintln!("back of the plate: {} points, fixed distances keep {was:?}, now {now:?} (all: mean {mean:+.4})", all.len());
+    assert!(was.0 * 10 < all.len() * 8, "the fixed distances do not show the fault: {was:?} of {}", all.len());
+    assert!(now.0 * 100 > all.len() * 99, "{} of {} points of the back dropped", all.len() - now.0, all.len());
+    assert!((now.1 - mean).abs() < 0.01, "the back moves by {} mm", now.1 - mean);
+
+    // The fill of a removed sticker, five times as dense as the scan, is on the top face.
+    let evenly = |rng: &mut Gauss| {
+        let mut p = sheet(|_, _| 0.0, 40.0, 0.62, 0.25, 1.0, rng);
+        p.retain(|e| Vec2::new(e.0.x - 20.0, e.0.y - 20.0).length() > 4.0);
+        p.extend(sheet(|_, _| 0.0, 40.0, 0.3, 0.0, 1.0, rng).into_iter().filter(|e| Vec2::new(e.0.x - 20.0, e.0.y - 20.0).length() <= 4.0));
+        p.extend(sheet(|_, _| -2.0, 40.0, 0.62, 0.25, -1.0, rng));
+        p
+    };
+    let filled = evenly(&mut rng);
+    let (keep, grid) = filter(&filled, true);
+    let under = |i: &usize| grid.n[*i].z < 0.0 && Vec2::new(grid.p[*i].x - 20.0, grid.p[*i].y - 20.0).length() < 3.5;
+    let (all, left) = ((0..keep.len()).filter(under).count(), (0..keep.len()).filter(under).filter(|&i| keep[i]).count());
+    eprintln!("under the sticker fill: {left} of {all} points of the back left");
+    assert!(all > 60 && left * 100 >= all * 95, "{left} of {all} points under a sticker's fill left");
+
+    for sigma in [0.025, 0.1] {
+        let mut cloud = sheet(|_, _| 0.0, 40.0, 0.5, sigma, 1.0, &mut rng);
+        let strays: Vec<_> = sheet(|_, _| -1.0, 40.0, 0.9, sigma, 1.0, &mut rng).into_iter().filter(|(p, _)| p.x > 5.0 && p.x < 35.0 && p.y > 5.0 && p.y < 35.0).collect();
+        cloud.extend(&strays);
+        let (keep, grid) = filter(&cloud, true);
+        let stay = (0..keep.len()).filter(|&i| keep[i] && grid.p[i].z < -0.6).count();
+        assert!(stay * 20 < strays.len(), "noise {sigma}: {stay} of {} strays stay", strays.len());
+        if sigma < 0.05 {
+            assert_eq!(keep, filter(&cloud, false).0, "a clean cloud is treated differently");
+        }
+    }
+}
+
+fn cloud_of(points: &[(Vec3, Vec3)]) -> PointCloud {
+    PointCloud::from_points(points.iter().map(|(p, n)| Point3D { position: p.to_array(), normal: n.to_array(), color: ColorRgba::new(176, 176, 170, 255), confidence: 2.0 }).collect())
+}
+
+/// Reconstruct with the noise's support radius and without it: (rms or height by `measure`, radius).
+fn with_and_without_the_wide_radius(points: &[(Vec3, Vec3)], cell_mm: f32, measure: impl Fn(&[Vec3]) -> f32) -> [(f32, SurfaceStats); 2] {
+    let cloud = cloud_of(points);
+    [&[][..], &["field: support radius"]].map(|skip| {
+        let ((mesh, stats), _) = trace::run(skip, || reconstruct(&cloud, &SurfaceConfig { cell_mm, ..Default::default() }));
+        (measure(&mesh.vertices.iter().map(|v| Vec3::from(v.position)).collect::<Vec<_>>()), stats)
+    })
+}
+
+/// A rough cloud is averaged over a wider radius, which makes the surface smoother; a clean one
+/// is not.
+#[test]
+fn a_rough_cloud_is_averaged_over_a_wider_radius() {
+    use crate::solid::tests_noise::{sheet, Gauss};
+    let rms = |v: &[Vec3]| {
+        let z: Vec<f32> = v.iter().filter(|p| p.x > 4.0 && p.x < 26.0 && p.y > 4.0 && p.y < 26.0).map(|p| p.z).collect();
+        (z.iter().map(|z| z * z).sum::<f32>() / z.len() as f32).sqrt()
+    };
+    let [with, without] = with_and_without_the_wide_radius(&sheet(|_, _| 0.0, 30.0, 0.5, 0.25, 1.0, &mut Gauss(13)), 0.7, rms);
+    eprintln!("rough sheet: {:.4} mm rms at a {:.2} mm radius, {:.4} at {:.2}", with.0, with.1.support_radius_mm, without.0, without.1.support_radius_mm);
+    assert!(with.1.support_radius_mm > 1.15 * without.1.support_radius_mm, "{:?}", with.1);
+    assert!(with.0 < 0.9 * without.0, "{} mm rms, {} without the wider radius", with.0, without.0);
+    let [with, without] = with_and_without_the_wide_radius(&sheet(|_, _| 0.0, 30.0, 0.5, 0.025, 1.0, &mut Gauss(13)), 0.7, rms);
+    assert!(with.1.support_radius_mm == without.1.support_radius_mm && with.0 == without.0);
+}
+
+/// Studs all over a part, and a groove in two passes laid 0.5 mm beside each other, are meshed as
+/// with the radius the point spacing asks for.
+#[test]
+fn relief_all_over_and_doubled_passes_do_not_widen_the_radius() {
+    use crate::solid::tests_noise::{relief, studs, Gauss};
+    for sigma in [0.025, 0.09] {
+        for (h, pitch) in [(0.8, 2.5), (0.6, 2.0)] {
+            let off = |v: f32| (v / pitch - (v / pitch).round()) * pitch;
+            let height = |v: &[Vec3]| {
+                let mean = |from: f32, to: f32| {
+                    let z: Vec<f32> = v.iter().filter(|p| p.x > 4.0 && p.x < 26.0 && p.y > 4.0 && p.y < 26.0 && (from..to).contains(&(off(p.x).hypot(off(p.y)) / pitch))).map(|p| p.z).collect();
+                    z.iter().sum::<f32>() / z.len().max(1) as f32
+                };
+                mean(0.0, 0.15) - mean(0.55, 1.0)
+            };
+            let cloud = relief(studs(h, pitch), 30.0, 0.42, sigma, &mut Gauss(7));
+            let [with, without] = with_and_without_the_wide_radius(&cloud, 0.35, height);
+            eprintln!("studs {h} mm every {pitch} mm at {sigma} mm noise: {:.3} mm high at a {:.2} mm radius ({:.3} at {:.2})", with.0, with.1.support_radius_mm, without.0, without.1.support_radius_mm);
+            assert!(with.1.support_radius_mm < 1.1 * without.1.support_radius_mm, "the studs widen the radius: {:?}", with.1);
+            assert!(with.0 > 0.95 * without.0 && with.0 > 0.75 * h, "studs {h} mm high come out {} mm", with.0);
+        }
+    }
+    let groove = |x: f32| if (x - 15.0).abs() < 0.5 { -0.5 } else { 0.0 };
+    let mut rng = Gauss(9);
+    let mut two = relief(|x, _| groove(x), 30.0, 0.6, 0.025, &mut rng);
+    two.extend(relief(|x, _| groove(x) - 0.5, 30.0, 0.6, 0.025, &mut rng));
+    let [with, without] = with_and_without_the_wide_radius(&two, 0.7, |_| 0.0);
+    assert!(with.1.support_radius_mm < 1.05 * without.1.support_radius_mm, "two clean passes 0.5 mm apart widen the radius: {:?}", with.1);
+}
+
+/// Lines of strays 0.65 mm behind the top of a 3 mm plate as rough as a Full-field scan do not
+/// pull the surface inwards: the layer filter's distances reach past them at that noise.
+#[test]
+fn strays_close_behind_a_rough_surface_are_not_meshed() {
+    use crate::solid::tests_noise::{sheet, stray_lines, Gauss};
+    let mut rng = Gauss(23);
+    let mut points = sheet(|_, _| 0.0, 40.0, 0.5, 0.23, 1.0, &mut rng);
+    points.extend(stray_lines(0.65, 0.115, &mut rng));
+    points.extend(sheet(|_, _| -3.0, 40.0, 0.5, 0.23, -1.0, &mut rng));
+    // As in the app, after the artefact clean-up.
+    let (cloud, _) = crate::prepare_points(&cloud_of(&points), &[], &crate::PrepareConfig::default());
+    let low = |skip: &[&str]| {
+        let ((mesh, _), _) = trace::run(skip, || reconstruct(&cloud, &SurfaceConfig { cell_mm: 0.7, ..Default::default() }));
+        // The top above the lines.
+        let z: Vec<f32> = mesh.vertices.iter().map(|v| Vec3::from(v.position)).filter(|p| p.x > 4.0 && p.x < 36.0 && p.y > 4.0 && p.y < 36.0 && p.z > -1.5 && (0.3..1.7).contains(&p.x.rem_euclid(9.0))).map(|p| p.z).collect();
+        z.iter().filter(|z| **z < -0.3).count() as f32 / z.len() as f32
+    };
+    let (was, now) = (low(&["field: strays"]), low(&[]));
+    eprintln!("above the strays {:.1} % of the surface is more than 0.3 mm too low, {:.1} % without the stray test", 100.0 * now, 100.0 * was);
+    assert!(was > 0.1 && now < 0.06, "{now} of the surface too low, {was} without the stray test");
+}
