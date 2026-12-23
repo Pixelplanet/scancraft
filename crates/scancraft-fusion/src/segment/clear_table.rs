@@ -406,7 +406,8 @@ pub(super) fn with_clicks(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &Segme
             (isolate(points, normals, cfg, &Seeds::default(), t.clone()), Some((t, plane)))
         }
         Verdict::Whole(e, why) => (keep_whole(points, Some(e), why), None),
-        Verdict::Plate(_) | Verdict::Unclear => return None,
+        Verdict::Plate(e) => return plate_with_clicks(points, cfg, seeds, e),
+        Verdict::Unclear => return None,
     };
     let evidence = auto.plane?;
     let labels = &auto.segmentation.labels;
@@ -448,6 +449,36 @@ pub(super) fn with_clicks(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &Segme
         return None;
     }
     Some(isolate(points, normals, cfg, &rest, clear))
+}
+
+/// Clicks on a pass that holds a plate alone: everything stays but the loose pieces excluded. `None`
+/// (the older route, where the plate may be the table) when a click excludes the plate itself or
+/// keeps something that stands on it.
+fn plate_with_clicks(points: &[Vec3], cfg: &SegmentConfig, seeds: &Seeds, e: PlaneEvidence) -> Option<Checked> {
+    let plane = e.plane?;
+    let all: Vec<usize> = (0..points.len()).filter(|&i| usable(points[i])).collect();
+    let (piece, sizes) = linked_pieces(points, &all, cfg.cut_link_mm.max(0.05));
+    let grid = PointGrid::new(points, all.iter().copied(), 1.5);
+    let hit = |s: &Vec3| grid.nearest(points, *s, SEED_REACH_MM).and_then(|i| all.binary_search(&i).ok());
+    let mut on = vec![0usize; sizes.len()];
+    for (k, &i) in all.iter().enumerate() {
+        on[piece[k]] += (plane.height_of(points[i]).abs() <= BAND_MM) as usize;
+    }
+    let plate = (0..sizes.len()).max_by_key(|&c| on[c])?;
+    if !seeds.positive.iter().all(|s| hit(s).is_some_and(|k| piece[k] == plate && plane.height_of(points[all[k]]) <= BAND_MM)) {
+        return None;
+    }
+    let out: HashSet<usize> = seeds.negative.iter().filter_map(hit).map(|k| piece[k]).collect();
+    if out.contains(&plate) {
+        return None;
+    }
+    let mut labels = vec![SegmentLabel::Other; points.len()];
+    for (&i, c) in all.iter().zip(&piece) {
+        if !out.contains(c) {
+            labels[i] = SegmentLabel::Object;
+        }
+    }
+    Some(Checked { segmentation: Segmentation { labels, support: None }, plane: Some(e), unsure: None })
 }
 
 /// Whether point `i`, below the cut, looks like a part's lowest row rather than the table.

@@ -495,5 +495,15 @@ fn a_thin_plate_with_bosses_alone_is_kept_whole() {
             let c = check(&s, None);
             assert_eq!((c.segmentation.count(SegmentLabel::Object), c.unsure), (s.points.len(), None), "{t} mm: {:?}", c.plane);
         }
+        // A loose clump beside it, excluded with a click (and the plate kept with one): only that goes.
+        b.block(Part::Clutter, [70.0, 80.0], [-5.0, 5.0], [0.0, 10.0]);
+        let clump = vec![Vec3::new(75.0, 0.0, 10.0)];
+        for keep in [Vec::new(), vec![Vec3::new(0.0, 15.0, t)]] {
+            let c = check(&b.s, Some(&Seeds { positive: keep, negative: clump.clone() }));
+            assert!(b.s.kept(&c.segmentation, Part::Object) == 1.0 && b.s.kept(&c.segmentation, Part::Clutter) == 0.0, "{t} mm: plate kept {}", b.s.kept(&c.segmentation, Part::Object));
+        }
+        // Excluding the plate itself still takes it for the table: the bosses stay.
+        let c = check(&b.s, Some(&Seeds { positive: Vec::new(), negative: vec![Vec3::new(0.0, 15.0, t)] }));
+        assert!(b.s.kept(&c.segmentation, Part::Object) < 0.5, "{t} mm");
     }
 }

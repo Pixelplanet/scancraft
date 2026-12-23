@@ -36,7 +36,7 @@ and the part of the 36 alone), the shell scans S1-S3 and the ice scraper R1-R3.
 | --- | --- |
 | Part kept below 99 % | 7 passes: `perforated_grille` 1 60.8 %, six dome passes 95.7-96.1 % |
 | Lost patch of 20 or more points | the same 7 (8 945 points on the grille, 23-45 on the domes) |
-| Table or clutter over the limit | 22 passes (5-26 % of the kept points, up to 3 blocks or cans) |
+| Table or clutter over the limit | 22 passes (5-26 % of the table and clutter points kept, up to 3 blocks or cans) |
 | Kept whole although there is a table | 5, none with a note: `flat_markers`, `heldout_faces_a` 1, `flat_laser_strays`, `flat_plate_bare_table`, `cut_join_shell` |
 | Part-only passes that lose points | 2, one point each (`dome_r60_noise_010`, `dome_bare_table`) |
 | Part-only passes with a note | 1 (`perforated_grille` 1) |
