@@ -16,11 +16,19 @@
 //! - `folded`: every pass put half a turn wrong about each axis of its own box and fitted there,
 //!   then flipped back: how Flip does when the wrong placement is a half turn about such an axis.
 //!   `--all`: also flipped about the two other axes (the user picks the wrong one).
+//! - `mistaken`: every pass flipped away from its right place about each axis: whatever comes out is
+//!   wrong, so nothing may read Good.
+//! - `right`: Move / Turn from the exact truth: how a right placement reads.
 //! - `nudge`: Move / Turn. The first five scenes of a fixed list whose fit from the exact truth ends
 //!   within 0.5 degrees / 1 mm; each trial turns the true pose about a random axis through the
 //!   pass's centre by 0-10 degrees and moves it 0-10 mm.
 //! - `range`: the success rate at fixed start errors of 2 to 30 degrees and mm, the raw fit beside the
 //!   fit after the "left the placement" limits.
+//!
+//! For `folded`, `mistaken` and `right` the scenes can be made worse than the scanner model has them:
+//! `--noise 0.23` moves the points along their normals by that much more (standard deviation, mm; it
+//! changes over `--cell` mm, 6 by default, as the surface of a dense Full-field scan does), `--no-sides`
+//! leaves out what faces sideways, and `--detail` prints what the verdict rests on.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -48,6 +56,45 @@ const NUDGE_SCENES: [(&str, usize); 11] = [
     ("heldout_faces_b", 2),
 ];
 
+/// How the scenes are made worse than they were written.
+#[derive(Clone, Copy)]
+struct Worse {
+    noise_mm: f32,
+    cell_mm: f32,
+    no_sides: bool,
+}
+
+/// `pass` with noise along its normals that changes smoothly over `cell_mm`, and without what faces
+/// sideways (more than 60 degrees off its thinnest axis).
+fn made_worse(pass: &PassCloud, worse: Worse, seed: u64) -> PassCloud {
+    let mut out = pass.clone();
+    if worse.no_sides {
+        let up = pass_axes(pass).expect("axes").axes[2];
+        out.points.retain(|p| p.1.dot(up).abs() > 0.5);
+    }
+    if worse.noise_mm > 0.0 {
+        let at = |c: glam::IVec3| -> f32 {
+            let key = [c.x, c.y, c.z].iter().fold(seed.wrapping_add(1), |h, v| (h ^ (*v as i64 as u64)).wrapping_mul(0x100_0000_01b3).rotate_left(23));
+            let mut rng = Rng::new(key);
+            rng.next_u64();
+            rng.normal()
+        };
+        for (p, n) in &mut out.points {
+            let q = *p / worse.cell_mm;
+            let (c, f) = (q.floor().as_ivec3(), q - q.floor());
+            let (mut sum, mut squares) = (0.0f32, 0.0f32);
+            for k in 0..8 {
+                let corner = glam::IVec3::new(k & 1, k >> 1 & 1, k >> 2 & 1);
+                let w = (0..3).map(|i| if corner[i] == 1 { f[i] } else { 1.0 - f[i] }).product::<f32>();
+                sum += w * at(c + corner);
+                squares += w * w;
+            }
+            *p += *n * (worse.noise_mm * sum / squares.sqrt());
+        }
+    }
+    out
+}
+
 /// One moving pass against pass 1.
 struct Pair {
     id: usize,
@@ -59,6 +106,10 @@ struct Pair {
 }
 
 impl Pair {
+    fn made_worse(self, worse: Worse) -> Pair {
+        Pair { source: made_worse(&self.source, worse, 2 * self.id as u64), target: made_worse(&self.target, worse, 1), ..self }
+    }
+
     fn error(&self, t: &Transform) -> (f32, f32) {
         let probe = scancraft_align::probe(&self.source.points, 5000);
         (scancraft_align::rotation_angle(t.rotation, self.truth.rotation).to_degrees(), scancraft_align::rms_displacement_on(t, &self.truth, &probe))
@@ -113,7 +164,7 @@ fn scenes(data: &str, filter: &str) -> Vec<(String, PathBuf)> {
         .expect("read the data dir")
         .flatten()
         .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
-        .filter(|(n, p)| p.join("truth.json").is_file() && n.contains(filter))
+        .filter(|(n, p)| p.join("truth.json").is_file() && filter.split(',').any(|f| n.contains(f)))
         .collect();
     s.sort();
     s
@@ -122,11 +173,12 @@ fn scenes(data: &str, filter: &str) -> Vec<(String, PathBuf)> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let option = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<u64>().ok());
-    let taken: Vec<usize> = ["--seed", "--trials"].iter().filter_map(|n| args.iter().position(|a| a == n)).map(|i| i + 1).collect();
+    let number = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<f32>().ok());
+    let taken: Vec<usize> = ["--seed", "--trials", "--noise", "--cell"].iter().filter_map(|n| args.iter().position(|a| a == n)).map(|i| i + 1).collect();
     let positional: Vec<&String> = args.iter().enumerate().filter(|(i, a)| !a.starts_with("--") && !taken.contains(i)).map(|(_, a)| a).collect();
     let flag = |name: &str| args.iter().any(|a| a == name);
     let (Some(data), Some(mode)) = (positional.first(), positional.get(1)) else {
-        eprintln!("usage: synth_manual_place <data dir> flip|held|folded|nudge|range [filter] [--truth-isolation] [--all] [--seed N] [--trials N]");
+        eprintln!("usage: synth_manual_place <data dir> flip|held|folded|mistaken|right|nudge|range [filter] [--truth-isolation] [--all] [--seed N] [--trials N] [--noise MM] [--cell MM] [--no-sides] [--detail]");
         std::process::exit(2);
     };
     let filter = positional.get(2).map_or("", |s| s.as_str());
@@ -134,7 +186,14 @@ fn main() {
     match mode.as_str() {
         "flip" => flip(data, filter, flag("--truth-isolation"), flag("--all"), flag("--list")),
         "held" => held(data, filter, flag("--truth-isolation"), flag("--list")),
-        "folded" => folded(data, filter, flag("--truth-isolation"), flag("--all")),
+        "folded" | "mistaken" | "right" => {
+            let worse = Worse { noise_mm: number("--noise").unwrap_or(0.0), cell_mm: number("--cell").unwrap_or(6.0), no_sides: flag("--no-sides") };
+            match mode.as_str() {
+                "folded" => folded(data, filter, flag("--truth-isolation"), flag("--all"), worse, flag("--detail")),
+                "mistaken" => mistaken(data, filter, flag("--truth-isolation"), worse, flag("--detail")),
+                _ => right(data, filter, flag("--truth-isolation"), worse, flag("--detail")),
+            }
+        }
         "nudge" => nudge(data, seed, trials, flag("--list")),
         "range" => range(data, seed, trials),
         other => eprintln!("unknown mode {other}"),
@@ -256,11 +315,12 @@ fn flip(data: &str, filter: &str, truth_isolation: bool, all: bool, show: bool) 
 
 /// Every pass put half a turn wrong about each axis of its box, fitted there (the wrong placement
 /// a search settles on), then flipped back by the tool.
-fn folded(data: &str, filter: &str, truth_isolation: bool, all: bool) {
+fn folded(data: &str, filter: &str, truth_isolation: bool, all: bool, worse: Worse, details: bool) {
     let (mut checked, mut good, mut wrong_good) = (0, 0, 0);
     println!("{:30} {:>4} {:6} {:>17} {:>17} {:>17}", "scene", "pass", "axis", "wrong placement", "after the flip", "after the fit");
     for (name, dir) in scenes(data, filter) {
         for p in load(&dir, truth_isolation) {
+            let p = p.made_worse(worse);
             let axes = pass_axes(&p.source).expect("axes");
             for (k, flip) in (0..3).flat_map(|k| (0..3).map(move |j| (k, j))).filter(|(k, j)| all || k == j) {
                 let wrong = scancraft_align::global::refine_fine(&p.source, &p.target, half_turn(&p.truth, axes.axes[k], axes.centre), 1.0).transform;
@@ -282,10 +342,67 @@ fn folded(data: &str, filter: &str, truth_isolation: bool, all: bool) {
                 }
                 let show = |e: (f32, f32)| format!("{:7.2} {:7.2}", e.0, e.1);
                 println!("{name:30} {:>4} {:6} {:>17} {:>17} {:>17} {} {}{}", p.id, ["long", "middle", "short"][k], show(p.error(&wrong)), show(p.error(&hand)), end.map_or("-".into(), show), outcome(&r), if ok { "" } else if bad { "WRONG BUT GOOD" } else { "missed" }, if all { format!(" (flipped about {}; noise {:.3} mm)", ["long", "middle", "short"][flip], r.fitted.map_or(0.0, |c| c.fine.noise_mm)) } else { String::new() });
+                if details {
+                    detail(&p, &r);
+                }
             }
         }
     }
     println!("\n{good} of {checked} flips back end within 1 deg / 1.5 mm, {wrong_good} wrong but Good");
+}
+
+/// What the verdict rests on: the fit's own, how the two scans lie on each other, and the rivals.
+fn detail(p: &Pair, r: &scancraft_align::HandFit) {
+    let Some(c) = r.fitted else { return };
+    let q = c.alignment.quality;
+    let own = scancraft_align::Candidate { alignment: scancraft_align::Alignment { quality: scancraft_align::Quality { faces: None, ..q }, ..c.alignment }, ..c };
+    println!("      by itself {}, faces {:?}, scatter {:.3}/{:.3} mm of {}/{} pairs, wall {} pairs, score {:.4}", own.verdict().label(), q.faces, c.fine.noise_mm, c.reverse_fine.noise_mm, c.fine.pairs, c.reverse_fine.pairs, q.wall().map_or(0, |w| w.pairs), c.score());
+    for rival in &r.rivals {
+        let e = p.error(&rival.found.rival.alignment.transform);
+        println!("      rival {:.2}{} {:.2} deg {:.2} mm", rival.found.ratio, if rival.before { " where it was" } else { "" }, e.0, e.1);
+    }
+}
+
+/// Every pass flipped away from its right place.
+fn mistaken(data: &str, filter: &str, truth_isolation: bool, worse: Worse, details: bool) {
+    let (mut n, mut wrong_good) = (0, 0);
+    for (name, dir) in scenes(data, filter) {
+        for p in load(&dir, truth_isolation) {
+            let p = p.made_worse(worse);
+            let axes = pass_axes(&p.source).expect("axes");
+            for k in 0..3 {
+                let hand = half_turn(&p.truth, axes.axes[k], axes.centre);
+                let r = fit_from(&p.source, std::slice::from_ref(&p.target), &hand, Some(&p.truth), &HandFitConfig::flipped()).expect("enough points");
+                let end = r.fitted.map(|c| p.error(&c.alignment.transform));
+                let bad = shown_good(&r) && end.is_some_and(|e| e.0 > 1.0 || e.1 > 1.5);
+                (n, wrong_good) = (n + 1, wrong_good + usize::from(bad));
+                println!("{name:30} {:>4} {:6} -> {} {}{}", p.id, ["long", "middle", "short"][k], end.map_or("kept".into(), |e| format!("{:.2} deg {:.2} mm", e.0, e.1)), outcome(&r), if bad { " WRONG BUT GOOD" } else { "" });
+                if details {
+                    detail(&p, &r);
+                }
+            }
+        }
+    }
+    println!("\n{wrong_good} of {n} flips away from the right place read Good");
+}
+
+/// Move / Turn of every pass from its right place.
+fn right(data: &str, filter: &str, truth_isolation: bool, worse: Worse, details: bool) {
+    let (mut n, mut held, mut good) = (0, 0, 0);
+    for (name, dir) in scenes(data, filter) {
+        for p in load(&dir, truth_isolation) {
+            let p = p.made_worse(worse);
+            let r = fit_from(&p.source, std::slice::from_ref(&p.target), &p.truth, None, &HandFitConfig::moved()).expect("enough points");
+            let end = r.fitted.map(|c| p.error(&c.alignment.transform));
+            let ok = end.is_some_and(|e| e.0 <= 1.0 && e.1 <= 1.5);
+            (n, held, good) = (n + 1, held + usize::from(ok), good + usize::from(ok && shown_good(&r)));
+            println!("{name:30} {:>4} move   -> {} {}{}", p.id, end.map_or("kept".into(), |e| format!("{:.2} deg {:.2} mm", e.0, e.1)), outcome(&r), if ok { "" } else { " missed" });
+            if details {
+                detail(&p, &r);
+            }
+        }
+    }
+    println!("\n{held} of {n} hold at the right place, {good} of them read Good");
 }
 
 /// The five scenes of `nudge` and `range`: the first of the list whose fit from the exact truth

@@ -10,6 +10,8 @@ needed). Of all 7 passes, 4 end on the truth.
 
 Two reviews followed. Sections 2 to 9 describe the state after their fixes; section 10 lists the
 findings. Section 11 (later the same day) tries Flip on real scans and changes when a flip reads Good.
+Section 12 (2026-12-23) is a third review: it changes when a flip, a noisy scan and Two Sides read Good.
+Where sections 2 to 11 say something else about Good, section 12 counts.
 
 ## 1. What was built
 
@@ -81,8 +83,8 @@ two: box_edges, where Flip then ends at 0.03° / 0.08 mm, and align_no_overlap. 
 first helps more than flipping it**, and the Flip card says so.
 
 **The wrong axis can still look right.** Of the 14 flips about an axis that is not the matching one,
-one is shown as Good without a warning: plate_screws_bosses_ribs, short axis, 43 mm off. (Section 11
-adds a check for this.)
+one is shown as Good without a warning: plate_screws_bosses_ribs, short axis, 43 mm off. (Sections 11
+and 12 add checks for this.)
 
 **More flips** (`folded`): each of the 15 passes was put half a turn wrong about each axis of its
 box, fitted there, then flipped back. 38 of 45 end within 1° / 1.5 mm, none is wrong but Good. This
@@ -149,6 +151,9 @@ All Good, solid, without a thickness warning (limits 0.1° / 0.35 mm), 7-14 s ea
 
 The two references are themselves 1.15° / 2.41 mm apart; the markers are the better one.
 
+The word for the Two Sides placement was Good when this was measured. The change of section 11 turned it into
+a guess, which that section did not say; since section 12 it is Good again.
+
 ## 5. Limits and what they rest on
 
 | Limit | Value | Measurement |
@@ -169,7 +174,8 @@ preview of a 680 000 point pass: 66 ms with every point (slowest 95), 12.5 ms th
 
 `synth_align --truth` and `--truth --truth-isolation` over all 15 passes, base binary against this
 branch: every line is the same apart from the seconds. None of the search modules (`global.rs`,
-`graph.rs`, `thin_wall.rs`, `quality.rs`, ...) was changed.
+`graph.rs`, `thin_wall.rs`, `quality.rs`, ...) was changed. (Section 12 did change `quality.rs`,
+`refine.rs` and `cloud.rs`: how a nearest point is looked up, not which one is found.)
 
 **Hand-placed passes later:** Refine All refits them and keeps the "by hand" doubt. Align All places
 every pass anew and does not start from the hand placement, so it can propose the old wrong
@@ -228,8 +234,8 @@ Each new test was made to fail by breaking its rule on purpose, except where not
 
 - **Flip on cluttered passes** (3 of 7 missed). Next step: offer a quarter turn next to the three half
   turns (box_edges).
-- **A wrong fit can still look Good:** after a flip about the wrong axis, and after Move / Turn starts of
-  about 20° / 20 mm. The ambiguity check only knows the rivals it tried.
+- **A wrong fit can still look Good** after Move / Turn starts of about 20° / 20 mm. The ambiguity check
+  only knows the rivals it tried. (After a flip: none left in what was measured, sections 11 and 12.)
 - **A plate with nothing but its edges in common:** two faces of a plain plate (no holes) turned 32° in
   the plane were fitted 32° off with surfaces that read Good, because flat faces pair at any turn. Seen in one
   synthetic trial while writing the tests (not checked for the ambiguity warning); not solved.
@@ -373,7 +379,8 @@ Poor or Uncertain, and the tool does not say that another axis would fit.
 2. **Good did not look at the fine detail.** Front on back overlaps by up to 65 % and stays inside the
    1.5 mm limit, but half of the points are more than 0.2 mm apart. Two scans of the same face differ by a
    tenth of that. The tolerance that should notice this grows with the misfit, up to 0.8 mm. Now
-   a hand placement whose scans scatter by more than 0.3 mm is never Good. 0.3 mm is three times the
+   a hand placement whose scans scatter by more than 0.3 mm is never Good (changed for noisy scans in
+   section 12). 0.3 mm is three times the
    0.1 mm that `FineMatch` already uses as its smallest tolerance; it was not fitted to these scans.
    Measured: placements that were wrong but Good 0.34 to 0.49 mm; right ones 0.04 to 0.12 mm (R2 with
    R3) and 0.13 to 0.18 mm (R1 with R2). The distance from 0.34 to the limit is small.
@@ -397,7 +404,10 @@ half turn scores 0.94 to 3.8 times as much as the right one. Before, both read G
 nothing there. Now both carry the warning. The tool cannot tell them apart; the user can, in the view.
 
 **Still wrong but Good:** 2 of 90 on synthetic scenes, both box_edges, a plain box of which the two scans
-share the edges.
+share the edges. (Section 12: 0 of 90.)
+
+**Not tested here, and wrong:** every flip above starts from a wrong place. A pass that stood **right** and is
+flipped by mistake could still read Good, and Two Sides lost its Good. Section 12 has both.
 
 The synthetic numbers are `synth_manual_place <scenes> folded --all` (new: also the two wrong axes). After
 the change only the 24 rows that read Good before were run again, plus 4 others, because the change can
@@ -421,3 +431,108 @@ Not run: the rest of the workspace, and the ignored tests of the other real-data
 - **When no fit holds**, name the axis that would fit.
 - **Find Table misses R1's turntable** after the table has been cut away.
 - Not checked: the app's window and the messages on the card.
+
+## 12. Third review: when a placement may read Good (2026-12-23)
+
+An independent review of the state of section 11. Six findings, each checked in the code and in the measurements
+before anything was changed; all held.
+
+| Finding | Severity | Fix | Test that fails without it |
+| --- | --- | --- | --- |
+| A pass that stood **right** and is flipped by mistake could read Good: the place it came from was never looked at | high | That place, as it stood and fitted there, is a rival like the other axes (same 70 % rule): "it fitted better where it was". Next Placement leads back | `a_flip_of_a_pass_that_stood_right_is_never_good`; app: `a_flip_of_a_pass_that_stood_right_says_it_fitted_where_it_was`; real scans: `a_flip_of_a_pass_that_stands_right_is_never_good` |
+| The same after a flip that is held only through a wall: nothing that faces the same way says which face is which | high | After a flip, fewer than 100 pairs that face the same way, or fewer than pairs through the wall: never Good, "The scans share too little surface to tell the faces apart" | `a_flip_held_only_through_the_wall_is_in_doubt_and_a_move_is_not`, `a_ragged_rim_is_no_doubt_about_a_placement_the_faces_hold` |
+| The fixed 0.3 mm limit took Good from right placements of noisy Full-field scans, in Move / Turn too | medium | The limit follows the scans' own noise (below) | `a_noisy_scan_is_judged_by_its_own_noise` |
+| Two Sides on the real shell was a guess because of a few hundred pairs along the rim | medium | A placement that is held through the wall is not judged by its rim (Two Sides, Move / Turn; a flip still is) | `a_ragged_rim_is_no_doubt_about_a_placement_the_faces_hold`; real scans: `the_real_shell_is_placed_as_two_sides` now asks for Good |
+| The app gave no reason, or a wrong one ("Weakly held", Align All's word), and Accept reported success | medium | A doubt of its own (`Quality::faces`), saved with the project. Card and inspector: "The scans differ by 0.4 mm where they overlap · they may show different faces". Accept warns with the same reason | `a_doubt_over_the_faces_says_why_and_is_measured_again_by_refine_all`, `a_weakly_held_alignment_stays_flagged_across_a_save_and_reopen` |
+| Refine All could never clear it | low | It is measured again where Refine All puts the pass; "weakly held" from Align All stays as before | the same app test |
+| A flip of a large pass far from the other scan takes many minutes | low | Partly: a nearest point is looked for only as far as it counts. The fine fits themselves still look at any distance | `cloud.rs`, index test; all 135 synthetic poses unchanged |
+
+### The scatter limit now
+
+Each scan's own noise is measured (`own_noise`): how far a point lies from the curved sheet through its
+neighbours within about 4 mm. Two scans of one surface may scatter by both noises together, but never less than
+0.3 mm (the old limit, so good scans are judged as before) and never more than 0.42 mm.
+
+| Scan | Own noise |
+| --- | --- |
+| Revo scans of the scraper | 0.01 to 0.03 mm |
+| Laser passes of the POP 4 | 0.03 and 0.07 mm |
+| Dense Full-field passes of the POP 4 | 0.15 to 0.55 mm |
+
+0.42 mm is the safer side of a trade-off. It was set from the noisiest right pair measured (0.41 mm). Twelve
+folded placements of the Full-field passes that a fit held scatter by 0.55 to 1.23 mm. **The price:** in a test with
+very noisy synthetic scans (0.6 mm on every point), ribs of 0.6 to 0.8 mm laid on other ribs scatter by 0.41 mm, and Move /
+Turn calls that Good. A fold whose relief is no larger than the noise cannot be seen this way. After a flip the
+rivals still catch it.
+
+### Numbers
+
+"Before" is the state of section 11, "now" the final code.
+
+| Measurement | Before | Now |
+| --- | --- | --- |
+| Pass stood right, flipped, all 15 synthetic passes (45 flips), wrong but Good | - | **0** |
+| The same, 10 flat scenes with the exact object, wrong but Good: as they are / with 0.1 mm more noise / 0.23 mm / without side walls (30 flips each) | 0 / 1 / 0 / 2 | **0 / 0 / 0 / 0** |
+| The same on the synthetic shells (exact object), wrong but Good | at least 1 of 9 | **0 of 9** |
+| Pass stood right, real scraper, cleaned / denser clouds (18 flips each) | - | **0 / 0** |
+| Synthetic, wrong place, flipped about a wrong axis (section 11's 90), wrong but Good | 2 | **0** |
+| Synthetic, right axis: right / right and Good, of 45 | 38 / 7 | 38 / **6** |
+| Real scraper, all 162 flips: right axis right / Good, of 54 | 50 / 30 | 50 / 30 |
+| Real scraper, all 162 flips: wrong but Good | 0 | 0 |
+| Real scraper, wrong axis, the right placement is offered, of 108 | 58, the only one offered | **66**, 54 of them as the first |
+| Real scraper, denser clouds, right axis: right / Good, of 18 | 18 / 10 | 18 / **9** |
+| Move / Turn, 7 pairs of private Full-field and laser passes from the right place, Good | 2 | **6** |
+| Move / Turn, flat scenes with 0.23 mm more noise, right and Good | 0 of 7 | **4 of 7** |
+| Two Sides on the real shell | a guess | **Good**, same pose |
+
+- "Before" on the noisy scenes, the scenes without side walls and the 10 flat scenes was worked out from the same
+  runs with the old rules, not run with the old program. The "at least 1 of 9" and the 2 of 7 are the
+  reviewer's numbers.
+- All 135 poses of the synthetic table are the same as before section 11. Only the word and the offers changed.
+- The place the pass came from can now be the strongest rival and push the right axis to second place, so
+  **Next Placement now steps through all rivals**, not only the strongest.
+- **The price:** right flips lose Good where the other place fits as well. Synthetic 7 to 6 (exact object with 0.1 mm more
+  noise 5 to 3, without side walls 2 to 0), denser scraper 10 to 9. A right flip that is held only through a wall is
+  never Good; compare the faces in the view, or use Two Sides.
+- One flip of `shell_three_pass` (59 mm wrong) was still Good with the first version of this fix, because 102 pairs
+  along the rim passed the 100-pair rule. That is why pairs through the wall now count against it.
+- Time for the 162 flips of the scraper: 1526 s before, 1382 s now, both with three threads and the PC in use by
+  others. The large shell flip that took the reviewer 2499 s was not run again.
+
+### Tests
+
+| Suite | Passed | Failed | Ignored |
+| --- | --- | --- | --- |
+| `scancraft-align` | 137 (4 new) | 0 | 18 (1 new) |
+| `scancraft-io` | 81 | 0 | 1 |
+| `scancraft-synth` | 34 | 0 | 3 |
+| `scancraft` (`--skip discovery`) | 723 (2 new) | 0 | 30 |
+| `manual_place`, its three ignored tests (two on the real shell scans) | 3 | 0 | - |
+| `real_data_flip`, its four ignored tests (one new) | 4 | 0 | - |
+
+In the full app run one older test failed, `a_flip_that_ends_a_quarter_turn_off_offers_the_other_placement`: it
+asked for exactly two placements, and now every rival is offered (six there). It was changed to accept that, still asks
+that the first rival is the right one, and passed when the placement tests were run again (26 of 26). The app
+tests were not run a third time as a whole. Not run: the driver crate, the rest of the workspace, and the ignored
+tests of `real_data`, `real_data_trim` and `real_data_wall`.
+
+Twelve rules were taken out one at a time (the place it came from, the own noise, its upper limit, the rim, the
+two rules after a flip, the scatter rule, and in the app the card line, the warning on Accept, the measuring in Refine
+All, the words and the saving): each time the test named above failed.
+
+`synth_align --truth`, with and without `--truth-isolation`, on all 15 passes: apart from the seconds and the
+new field in the printout every line is the same as before these tools, so the automatic search is unchanged.
+
+### Open
+
+- **Move / Turn can still call a drifted fit Good** on a flat perforated plate whose hole walls were removed
+  (`right perforated_grille_same_side --no-sides`): 1.6° / 4.7 mm off from the exact truth, no rival, scatter
+  0.05 mm. Not new, and not one of the findings.
+- **A fold hidden in noise** (above), in Move / Turn only.
+- **Flips of large passes are still slow.** Next: drop starts that touch almost nothing before the fine fits, and
+  give their nearest-point search a limit too (it is shared with live tracking, so it was left alone).
+- The open points of section 11 stand. The window was not opened: the new lines on the card, the inspector and
+  the tooltips were only read back from the drawn text in tests.
+
+Repeat with `synth_manual_place <scenes> mistaken | right | folded --all`, options `--noise`, `--no-sides`,
+`--truth-isolation`, `--detail`.

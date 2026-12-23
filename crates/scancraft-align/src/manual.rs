@@ -22,7 +22,7 @@ use scancraft_slam::point_to_plane::{align, PlaneTarget};
 
 use crate::cloud::{downsample, downsample_to, Index};
 use crate::global::{auto_voxel, refine_fine, rival_ratio, shared_grid, Ambiguity, Candidate, GlobalConfig};
-use crate::quality::{dominant_direction, evaluate_sampled, fine_match, fine_match_both, FineMatch, QualityConfig, WALL_MAX_MM, WALL_MIN_MM};
+use crate::quality::{dominant_direction, evaluate_sampled, fine_match, fine_match_both, own_noise, same_surface_limit, FaceDoubt, FineMatch, Quality, QualityConfig, FINE_MIN_PAIRS, WALL_MAX_MM, WALL_MIN_MM};
 use crate::refine::{refine_shell, ShellConfig};
 use crate::symmetry::{alternates, Symmetry};
 use crate::thin_wall::{self, ThinWallConfig, ThroughWall};
@@ -350,10 +350,13 @@ pub struct HandFit {
     /// How far the fit moved the pass from the hand placement.
     pub moved: Option<Agreement>,
     pub outcome: HandOutcome,
-    /// Another placement that fits almost as well as `fitted`: a quarter turn or one feature
-    /// further along, and after a flip the half turns about the pass's other two axes (the user may
-    /// have taken the wrong one).
+    /// Another placement that fits almost as well as `fitted` (or better): the strongest of
+    /// [`HandFit::rivals`].
     pub ambiguity: Option<Ambiguity>,
+    /// Every placement that scores at least 70 % of `fitted`, best first: a quarter turn or one
+    /// feature further along, and after a flip the half turns about the pass's other two axes (the
+    /// user may have taken the wrong one) and the place the pass came from (it may have been right).
+    pub rivals: Vec<Rival>,
     /// Share of the moving pass's points left out as things that stood on the table beside the part.
     pub left_out: f32,
     /// Every fit that found enough surface, best first, whether or not it stayed near the hand
@@ -361,7 +364,20 @@ pub struct HandFit {
     pub tried: Vec<Candidate>,
 }
 
+/// A placement that fits almost as well as the one shown.
+#[derive(Debug, Clone, Copy)]
+pub struct Rival {
+    pub found: Ambiguity,
+    /// It is where the pass was before the flip.
+    pub before: bool,
+}
+
 impl HandFit {
+    /// The strongest rival is the place the pass came from.
+    pub fn rival_is_before(&self) -> bool {
+        self.rivals.first().is_some_and(|r| r.before)
+    }
+
     /// The best fit whether or not it stayed near the hand placement.
     pub fn unlimited(&self) -> Option<&Candidate> {
         self.tried.first()
@@ -408,13 +424,37 @@ struct Bench<'a> {
     quality: QualityConfig,
     src_view: Option<Vec3>,
     tgt_view: Option<Vec3>,
+    /// Two scans of one surface scatter no more than this about each other ([`same_surface_limit`]).
+    same_surface_mm: f32,
+    /// The user turned the pass over: which face lies on which is the question.
+    turned_over: bool,
 }
 
 impl<'a> Bench<'a> {
-    fn new(source: &'a PassCloud, target: &'a PassCloud, grid_mm: f32) -> Self {
+    fn new(source: &'a PassCloud, target: &'a PassCloud, grid_mm: f32, turned_over: bool) -> Self {
         let (src, tgt, grid) = shared_grid(&source.points, &target.points, grid_mm, 60_000);
         let index = |p: &[Oriented]| Index::new(p.iter().map(|p| p.0).collect());
-        Bench { source, target, src_index: index(&src), tgt_index: index(&tgt), quality: QualityConfig::for_sample(grid.max(1.0)), src_view: dominant_direction(&src), tgt_view: dominant_direction(&tgt), src, tgt }
+        let (src_index, tgt_index) = (index(&src), index(&tgt));
+        let same_surface_mm = same_surface_limit(own_noise(&src, &src_index, grid), own_noise(&tgt, &tgt_index, grid));
+        Bench { source, target, src_index, tgt_index, quality: QualityConfig::for_sample(grid.max(1.0)), src_view: dominant_direction(&src), tgt_view: dominant_direction(&tgt), src, tgt, same_surface_mm, turned_over }
+    }
+
+    /// Whether the overlap shows that both scans measured the same surface.
+    ///
+    /// A pass held through a wall touches the other scan only along the rim, where scans are at their
+    /// worst: that scatter says nothing about the hold. After a flip it is in doubt all the same: the two
+    /// faces of a wall fit each other in more than one of the half turns, and a rim does not say which.
+    fn faces(&self, quality: &Quality, fine: &FineMatch, reverse: &FineMatch) -> Option<FaceDoubt> {
+        let few = |f: &FineMatch| f.pairs < FINE_MIN_PAIRS;
+        let through_wall = quality.wall().is_some_and(|w| w.pairs > fine.pairs);
+        if through_wall && !self.turned_over {
+            return None;
+        }
+        let scatter = [fine, reverse].into_iter().filter(|f| !few(f)).map(|f| f.noise_mm).fold(0.0, f32::max);
+        if scatter > self.same_surface_mm {
+            return Some(FaceDoubt::Differ(scatter));
+        }
+        (self.turned_over && (through_wall || few(fine) || few(reverse))).then_some(FaceDoubt::TooLittle)
     }
 
     /// `global.rs`, `robust_impl`, `make_candidate`.
@@ -424,8 +464,7 @@ impl<'a> Bench<'a> {
         let reverse = evaluate_sampled(&self.tgt, &self.src, &self.src_index, self.target, self.source, &back, self.quality);
         let (fine, fine_grazing) = fine_match_both(&self.src, &self.tgt, &self.tgt_index, &transform, self.quality.gate_mm, self.tgt_view);
         let (reverse_fine, reverse_fine_grazing) = fine_match_both(&self.tgt, &self.src, &self.src_index, &back, self.quality.gate_mm, self.src_view);
-        // One face laid on another one: never Good.
-        quality.weak = !(fine.same_surface() && reverse_fine.same_surface());
+        quality.faces = self.faces(&quality, &fine, &reverse_fine);
         Candidate { alignment: Alignment { transform, quality }, reverse, voxel_mm, reversed, fine, reverse_fine, fine_grazing, reverse_fine_grazing, symmetry: None, outline: None, through_wall: None }
     }
 }
@@ -580,7 +619,7 @@ pub fn fit_from(source: &PassCloud, targets: &[PassCloud], start: &Transform, be
     if target.points.len() < 100 {
         return Err(AlignError::TooFewPoints("reference model"));
     }
-    let bench = Bench::new(source, target, config.measure_mm);
+    let bench = Bench::new(source, target, config.measure_mm, before.is_some());
     let probe = crate::probe(&bench.src, 2000);
     // The coarse ICP of `pairs.rs`, `align_point_pairs`.
     let coarse_mm = 3.0f32.max(config.fine_mm);
@@ -691,13 +730,19 @@ pub fn fit_from(source: &PassCloud, targets: &[PassCloud], start: &Transform, be
             .collect(),
         _ => Vec::new(),
     };
-    let ambiguity = fitted.and_then(|best| {
+    // And so is the place the pass came from, as it stood and fitted there: it may have been right, and
+    // the flip a mistake.
+    let came_from: Vec<Candidate> = match (&fitted, before) {
+        (Some(_), Some(before)) => std::iter::once(bench.candidate(*before, fine_mm, false)).chain(fine(std::slice::from_ref(before))).filter(enough).collect(),
+        _ => Vec::new(),
+    };
+    let mut rivals: Vec<Rival> = fitted.map_or_else(Vec::new, |best| {
         held.iter()
             .zip(&why)
             // After a flip a quarter turn further is a rival though it is too far to be the fit.
             .filter(|(c, why)| why.is_none() || (before.is_some() && **why == Some(LeftBecause::TooFar) && same_side_up(&best, c, own.as_ref())))
             .map(|(c, _)| (*c, rival_ratio(&best, c)))
-            .chain(other_axes.iter().map(|c| {
+            .chain(other_axes.iter().chain(&came_from).map(|c| {
                 let tolerance = FineMatch::shared_tolerance([&best.fine, &c.fine].into_iter());
                 let c = c.at_tolerance(tolerance);
                 (c, rival_ratio(&best.at_tolerance(tolerance), &c))
@@ -705,10 +750,23 @@ pub fn fit_from(source: &PassCloud, targets: &[PassCloud], start: &Transform, be
             .filter(|(c, _)| c.verdict() != Verdict::Poor)
             .map(|(c, ratio)| (c, ratio, Agreement::between(&best.alignment.transform, &c.alignment.transform, &probe)))
             .filter(|(_, ratio, a)| *ratio >= RIVAL_RATIO && !a.within(RIVAL_DEG, RIVAL_MM))
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(c, ratio, agreement)| Ambiguity { rival: c, ratio, agreement })
+            .map(|(c, ratio, agreement)| Rival {
+                found: Ambiguity { rival: c, ratio, agreement },
+                before: before.is_some_and(|b| Agreement::between(b, &c.alignment.transform, &probe).within(HandLimits::MOVED.turn_deg, HandLimits::MOVED.move_mm)),
+            })
+            .collect()
     });
-    Ok(HandFit { hand, fitted, moved, outcome, ambiguity, left_out, tried: held })
+    rivals.sort_by(|a, b| b.found.ratio.total_cmp(&a.found.ratio));
+    // Several starts end at one place: it counts once.
+    let mut kept: Vec<Rival> = Vec::new();
+    for r in rivals {
+        let same = |k: &Rival| Agreement::between(&k.found.rival.alignment.transform, &r.found.rival.alignment.transform, &probe).within(SAME_DEG, SAME_MM);
+        if !kept.iter().any(same) {
+            kept.push(r);
+        }
+    }
+    let rivals = kept;
+    Ok(HandFit { hand, fitted, moved, outcome, ambiguity: rivals.first().map(|r| r.found), rivals, left_out, tried: held })
 }
 
 /// Both placements have the same end of the pass's thinnest axis up.
@@ -726,8 +784,20 @@ pub fn measure_placement(source: &PassCloud, targets: &[PassCloud], transform: &
     if target.points.len() < 100 {
         return Err(AlignError::TooFewPoints("reference model"));
     }
-    let c = Bench::new(&source, &target, config.measure_mm).candidate(*transform, config.measure_mm, false);
+    let c = Bench::new(&source, &target, config.measure_mm, false).candidate(*transform, config.measure_mm, false);
     Ok(c.at_tolerance(FineMatch::shared_tolerance(std::iter::once(&c.fine))))
+}
+
+/// [`Quality::faces`] of `source` at `transform`, for a placement whose fit had that doubt and that has
+/// been moved since (Refine All): `None` when the scans show there that they measured the same surface.
+/// As strict as after a flip.
+pub fn faces_at(source: &PassCloud, targets: &[PassCloud], transform: &Transform) -> Option<FaceDoubt> {
+    let config = HandFitConfig::moved();
+    let (source, target) = (without_clutter(source).0, joined(targets));
+    if source.points.len() < FINE_MIN_PAIRS || target.points.len() < FINE_MIN_PAIRS {
+        return Some(FaceDoubt::TooLittle);
+    }
+    Bench::new(&source, &target, config.measure_mm, true).candidate(*transform, config.measure_mm, false).alignment.quality.faces
 }
 
 // ------------------------------------------------------------------ the two sides of a wall
@@ -839,7 +909,7 @@ pub fn align_two_sides(source: &PassCloud, target: &PassCloud, thickness: WallTh
     let (thicknesses_mm, range) = thickness.search();
     let wall_config = ThinWallConfig { thicknesses_mm, range_mm: range, ..config.wall.clone() };
     let base = auto_voxel(&source.points, &target.points);
-    let bench = Bench::new(source, target, config.global.fine_voxel_mm);
+    let bench = Bench::new(source, target, config.global.fine_voxel_mm, false);
     let probe = crate::probe(&bench.src, 1000);
     // From here on as `global.rs`, `robust_impl`, does it.
     let poses = thin_wall::find_poses(source, target, base, &config.global, true, &wall_config);

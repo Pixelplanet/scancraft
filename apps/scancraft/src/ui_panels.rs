@@ -19,7 +19,7 @@ pub(crate) fn align_colour(state: AlignState, t: &Tokens) -> egui::Color32 {
     match state {
         AlignState::Reference => t.accent,
         AlignState::Aligned { doubt: Some(_), .. } => t.warning,
-        AlignState::Aligned { quality: Some(q), .. } if q.weak => t.warning,
+        AlignState::Aligned { quality: Some(q), .. } if q.weak || q.faces.is_some() => t.warning,
         AlignState::Aligned { .. } => t.agent_ok,
         AlignState::Unaligned => t.warning,
     }
@@ -30,11 +30,17 @@ pub(crate) fn align_dot_tip(state: AlignState) -> &'static str {
     match state {
         AlignState::Reference => "This pass defines the project frame: it does not move",
         AlignState::Aligned { doubt: Some(_), .. } => "Aligned, but the placement is a guess: check it before Merge",
+        AlignState::Aligned { quality: Some(q), .. } if q.faces.is_some() => "Aligned, but the overlap does not show the same surface in both scans: check it before Merge",
         AlignState::Aligned { quality: Some(q), .. } if q.weak => "Aligned, but the overlap holds the pass weakly: check it before Merge",
         AlignState::Aligned { .. } => "Aligned: placed relative to the other passes",
         AlignState::Unaligned => "Not aligned yet: Align Pass or Align All places it",
     }
 }
+
+/// The tooltip of the line about the faces ([`crate::project::face_doubt_line`]).
+const FACES_TIP: &str = "Two scans of the same surface lie on each other as closely as the scanner measures. These do not, or they have too little surface in common to say. \
+                         It looks like this when the front of a flat part lies on its back, and also when a scan is noisy. Check in the view that the right face is up; Flip or Point Pairs places the pass another way. \
+                         Refine All measures it again.";
 
 /// The tooltip of a "Weakly held" line.
 const WEAK_TIP: &str = "The pass meets the other passes only in a narrow band (a rim), and the same surfaces fit as well millimetres along it: the overlap does not say where the pass belongs. \
@@ -112,6 +118,9 @@ fn quality_rows(ui: &mut egui::Ui, q: &scancraft_align::Quality, verdict: scancr
     kit::row(ui, "See-through", |ui| kit::value_text(ui, &format!("{:.1} %", q.visibility_conflict * 100.0), false));
     if q.below_support > 0.005 {
         kit::row(ui, "Under table", |ui| kit::value_text(ui, &format!("{:.1} % of the object", q.below_support * 100.0), false));
+    }
+    if let Some(d) = q.faces {
+        ui.scope(|ui| kit::status_line(ui, &crate::project::face_doubt_line(d), t.warning)).response.on_hover_text(FACES_TIP);
     }
     if q.sliding() {
         kit::status_line(ui, &format!("May slide: the surfaces do not pin the fit down in one direction (about {:.0} mm of play)", q.slide_mm.min(999.0)), t.warning);
@@ -853,7 +862,7 @@ pub const INSPECTOR_WIDTH: f32 = 280.0;
 pub fn inspector(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> Rect {
     if app.stage == Stage::Align && app.tool.is_none() && app.inspector_auto_for != app.selection {
         if let Some(Node::Pass(id)) = app.selection {
-            let problem = app.passes.iter().find(|p| p.id == id).is_some_and(|p| p.meta.alignment.doubt().is_some() || p.meta.alignment.quality().is_some_and(|q| q.weak));
+            let problem = app.passes.iter().find(|p| p.id == id).is_some_and(|p| p.meta.alignment.doubt().is_some() || p.meta.alignment.quality().is_some_and(|q| q.weak || q.faces.is_some()));
             if problem {
                 app.inspector_open = true;
                 app.inspector_auto_for = app.selection;
@@ -2241,13 +2250,18 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             if let Some(a) = c.ambiguity {
                 // The headline says what is wrong; the tooltip what to do about it.
                 let rival_rms = if a.rival.quality.rmse_mm.is_finite() { format!(", RMS {:.2} mm", a.rival.quality.rmse_mm) } else { String::new() };
+                let why = if a.before {
+                    "The pass fits as well where it was before you turned it over, so it may have been right. "
+                } else {
+                    "The part looks the same from more than one side (a plate, a box, a repeated pattern), so the best placement is a guess between them. "
+                };
                 let tip = format!(
-                    "The part looks the same from more than one side (a plate, a box, a repeated pattern), so the best placement is a guess between them. \
+                    "{why}\
                      The strongest rival is {:.0}° and {:.0} mm away{rival_rms}. Step through the placements and check each in the view. \
                      Markers or a table cue (a pass scanned on the same table) decide it; Point Pairs places the pass by hand.",
                     a.agreement.rotation_deg, a.agreement.offset_mm
                 );
-                ui.scope(|ui| kit::status_line(ui, &format!("Ambiguous · another placement {}", crate::project::rival_words(Some(a.ratio))), t.warning)).response.on_hover_text(tip);
+                ui.scope(|ui| kit::status_line(ui, &format!("Ambiguous · {}", a.words()), t.warning)).response.on_hover_text(tip);
             }
             if hand.is_some() && verdict != scancraft_align::Verdict::Good {
                 if let Some(d) = crate::app::project_ops::preview_doubt(preview).filter(|d| d.by_hand || d.weak_wall || (c.ambiguity.is_none() && preview.shown == 0)) {

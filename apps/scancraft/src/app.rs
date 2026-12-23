@@ -10806,7 +10806,7 @@ pub(crate) mod tests {
         let q = Quality { overlap: 0.4, rmse_mm: 0.3, visibility_conflict: 0.01, inliers: 5000, slide_mm: 2.0, ..Quality::NONE };
         let check = |ambiguity| AlignCheck { reverse: q, agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, consistent: false, runs: 3, agreeing: 3, object_only: true, ambiguity, through_wall: None };
         assert_eq!(alignment::checked_verdict(&q, Some(&check(None))), Verdict::Good);
-        let rival = crate::model::AlignAmbiguity { ratio: 0.87, rival: Alignment { transform: Transform::default(), quality: q }, agreement: scancraft_align::Agreement { rotation_deg: 180.0, offset_mm: 40.0 } };
+        let rival = crate::model::AlignAmbiguity { ratio: 0.87, rival: Alignment { transform: Transform::default(), quality: q }, agreement: scancraft_align::Agreement { rotation_deg: 180.0, offset_mm: 40.0 }, before: false };
         assert_eq!(alignment::checked_verdict(&q, Some(&check(Some(rival)))), Verdict::Fair);
     }
 
@@ -10819,7 +10819,7 @@ pub(crate) mod tests {
         app.passes[1].meta.alignment = AlignState::Unaligned;
         let poses = vec![rt(glam::Quat::IDENTITY, Vec3::ZERO), rt(glam::Quat::from_rotation_z(std::f32::consts::PI), Vec3::new(5.0, 0.0, 0.0)), rt(glam::Quat::from_rotation_x(std::f32::consts::PI), Vec3::new(0.0, 0.0, -4.0))];
         let q = |rms: f32| Quality { overlap: 0.5, rmse_mm: rms, visibility_conflict: 0.01, inliers: 5000, slide_mm: 2.0, ..Quality::NONE };
-        let amb = crate::model::AlignAmbiguity { ratio: 0.9, rival: Alignment { transform: poses[1], quality: q(0.3) }, agreement: scancraft_align::Agreement { rotation_deg: 180.0, offset_mm: 40.0 } };
+        let amb = crate::model::AlignAmbiguity { ratio: 0.9, rival: Alignment { transform: poses[1], quality: q(0.3) }, agreement: scancraft_align::Agreement { rotation_deg: 180.0, offset_mm: 40.0 }, before: false };
         let options: Vec<AlignOption> = poses
             .iter()
             .enumerate()

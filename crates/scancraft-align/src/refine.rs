@@ -535,13 +535,10 @@ fn shell_pairs(src: &[Oriented], tgt: &[Oriented], index: &Index, rot: DQuat, tr
         .filter_map(|&(p, n)| {
             let pw = rot * p.as_dvec3() + trans;
             let (pf, nw) = (pw.as_vec3(), (rot * n.as_dvec3()).as_vec3());
-            let (d, i) = index.nearest(pf)?;
+            let (d, i) = index.nearest_within(pf, gate_sq + range * range)?;
             let (q, nt) = tgt[i];
             if d <= gate_sq && nw.dot(nt) > 0.5 {
                 return Some((pw, q.as_dvec3(), nt.as_dvec3(), false));
-            }
-            if d > gate_sq + range * range {
-                return None;
             }
             index
                 .nearest_n(pf, 8)

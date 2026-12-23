@@ -55,9 +55,25 @@ pub struct Quality {
     /// pass alone against the union of the other placed passes, with those held, moved it further
     /// than `crate::refine::SLID_LIMIT_MM` while fitting at least as well: the surfaces do not say
     /// where the pass belongs, so the placement is a point in a flat valley, not a measured one
-    /// (`docs/reports/2026-12-03-align-rim-slide.md`). Also set by a hand fit whose two scans do not
-    /// lie on each other as one surface ([`FineMatch::same_surface`]). Such a fit is never Good.
+    /// (`docs/reports/2026-12-03-align-rim-slide.md`). Such a fit is never Good.
     pub weak: bool,
+    /// Set by the hand fits (never by [`evaluate`]): where the two scans overlap they do not show that
+    /// they measured the same surface. Such a fit is never Good.
+    pub faces: Option<FaceDoubt>,
+}
+
+/// Why the overlap of two scans does not show that they measured the same surface
+/// ([`Quality::faces`]). Unlike [`Quality::weak`] it is measured at one pose, and can be measured again
+/// at another ([`crate::manual::faces_at`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FaceDoubt {
+    /// They scatter by this much about each other, mm: more than one surface scanned twice does. That
+    /// is how it looks when the front of a flat part is laid on its back: the outlines meet and nearly
+    /// everything is within the gate.
+    Differ(f32),
+    /// The pass was turned over and hardly any of it faces the same way as the other scan, or most of what
+    /// holds it is the other side of a wall: nothing tells one face from the other.
+    TooLittle,
 }
 
 /// Opposite-facing pairs: moved source points with a target surface facing the other way within
@@ -115,7 +131,7 @@ impl Verdict {
 }
 
 impl Quality {
-    pub const NONE: Quality = Quality { overlap: 0.0, rmse_mm: f32::INFINITY, visibility_conflict: 1.0, inliers: 0, shell: None, below_support: 0.0, slide_mm: 0.0, weak: false };
+    pub const NONE: Quality = Quality { overlap: 0.0, rmse_mm: f32::INFINITY, visibility_conflict: 1.0, inliers: 0, shell: None, below_support: 0.0, slide_mm: 0.0, weak: false, faces: None };
 
     /// The shell pairs, when they describe a wall (see [`Shell::is_wall`]).
     pub fn wall(&self) -> Option<Shell> {
@@ -181,7 +197,7 @@ impl Quality {
         }
         let tight = self.rmse_mm <= 0.8 || self.inliers < 100;
         let clean = self.shell.is_none_or(|s| s.piercing <= 0.01);
-        if contact >= 0.12 && self.visibility_conflict <= 0.06 && tight && clean && !self.sliding() && !self.weak {
+        if contact >= 0.12 && self.visibility_conflict <= 0.06 && tight && clean && !self.sliding() && !self.weak && self.faces.is_none() {
             Verdict::Good
         } else {
             Verdict::Fair
@@ -250,13 +266,10 @@ fn match_surfaces(src: &[Oriented], tgt: &[Oriented], index: &Index, transform: 
         .filter_map(|&(p, n)| {
             let pw = m.transform_point3(p);
             let nw = transform.rotation * n;
-            let (d, i) = index.nearest(pw)?;
+            let (d, i) = index.nearest_within(pw, reach_sq)?;
             let (q, nt) = tgt[i];
             if d <= gate_sq && nw.dot(nt) > 0.5 {
                 return Some((pw, nt, Match::Same(nt.dot(pw - q))));
-            }
-            if d > reach_sq {
-                return None;
             }
             // The other face of a wall: the opposite-facing target point most nearly along the
             // target normal.
@@ -315,6 +328,7 @@ pub fn evaluate_sampled(src: &[Oriented], tgt: &[Oriented], index: &Index, sourc
         below_support,
         slide_mm,
         weak: false,
+        faces: None,
     }
 }
 
@@ -384,9 +398,15 @@ pub struct FineMatch {
 pub const FINE_FLOOR_MM: f32 = 0.1;
 /// Tolerance in noise levels of the placement itself.
 pub const FINE_NOISE_FACTOR: f32 = 3.0;
-/// Two scans that scatter more than this about each other do not show the same surface, mm
-/// ([`FineMatch::same_surface`]).
+/// Two scans of one surface scatter up to this much about each other whatever their own noise is, mm
+/// ([`same_surface_limit`]).
 pub const SAME_SURFACE_NOISE_MM: f32 = FINE_NOISE_FACTOR * FINE_FLOOR_MM;
+/// However noisy the scans, a larger scatter than this is not put down to their noise, mm. The noisiest
+/// two passes measured (dense Full-field on laser, 0.4 to 0.55 mm of own noise) scatter 0.41 mm about each
+/// other at the right place; folded, from 0.55 mm.
+pub const SAME_SURFACE_NOISE_MAX_MM: f32 = 0.42;
+/// Fewer overlapping pairs than this say nothing.
+pub const FINE_MIN_PAIRS: usize = 100;
 /// The tolerances [`FineMatch::ladder`] is measured at, mm.
 pub const FINE_LADDER_MM: [f32; 10] = [0.08, 0.1, 0.12, 0.15, 0.2, 0.25, 0.3, 0.4, 0.55, 0.8];
 
@@ -396,18 +416,10 @@ impl FineMatch {
     /// A factor in 0..=1 for [`Quality::score`]-like rankings: 1 without conflicts, one half at
     /// 5 % conflicts. Too few pairs to judge: 1.
     pub fn factor(&self) -> f32 {
-        if self.pairs < 100 {
+        if self.pairs < FINE_MIN_PAIRS {
             return 1.0;
         }
         1.0 / (1.0 + (self.conflict / 0.05).powi(2))
-    }
-
-    /// The overlap lies on itself as two scans of one surface do. It does not when the front of a
-    /// flat part is laid on its back: the outlines meet and nearly everything is within the gate,
-    /// but the pairs scatter many times more than the scanner does. The tolerance above cannot
-    /// tell, because it grows with that scatter. Too few pairs to judge: true.
-    pub fn same_surface(&self) -> bool {
-        self.pairs < 100 || self.noise_mm <= SAME_SURFACE_NOISE_MM
     }
 
     /// The tolerance several placements of the same pair share: the larger of
@@ -425,6 +437,90 @@ impl FineMatch {
         let step = FINE_LADDER_MM.iter().position(|&t| t >= tolerance_mm - 1e-6).unwrap_or(FINE_LADDER_MM.len() - 1);
         FineMatch { tolerance_mm: FINE_LADDER_MM[step], conflict: self.ladder[step], ..*self }
     }
+}
+
+/// Neighbours a point's own noise is measured against lie within this many grid steps, at least
+/// [`OWN_NOISE_RADIUS_MM`].
+const OWN_NOISE_STEPS: f32 = 2.7;
+const OWN_NOISE_RADIUS_MM: f32 = 4.0;
+/// Points it is measured at.
+const OWN_NOISE_SAMPLES: usize = 1500;
+
+/// How much one scan scatters about its own surface, mm (1.4826 times the median): the distance of a
+/// point from the curved sheet (a quadric) through its neighbours that face the same way. `points` are
+/// sampled on a `grid_mm` grid. Two laser scans give 0.03 to 0.08 mm, a dense Full-field scan 0.15 to
+/// 0.5 mm. 0 when too few points have enough neighbours.
+pub fn own_noise(points: &[Oriented], index: &Index, grid_mm: f32) -> f32 {
+    const TERMS: usize = 6;
+    let radius = OWN_NOISE_RADIUS_MM.max(OWN_NOISE_STEPS * grid_mm);
+    let mut residuals: Vec<f32> = points
+        .par_iter()
+        .step_by(points.len().div_ceil(OWN_NOISE_SAMPLES).max(1))
+        .filter_map(|&(p, n)| {
+            let near: Vec<Oriented> = index.within(p, radius).into_iter().map(|i| points[i]).filter(|&(q, m)| q != p && m.dot(n) > 0.5).collect();
+            if near.len() < 2 * TERMS {
+                return None;
+            }
+            let up = near.iter().map(|q| q.1).sum::<Vec3>().try_normalize()?;
+            let (a, b) = up.any_orthonormal_pair();
+            let mut h = [[0.0f64; TERMS]; TERMS];
+            let mut g = [0.0f64; TERMS];
+            for (q, _) in &near {
+                let d = (*q - p) / radius;
+                let (u, v, w) = (d.dot(a) as f64, d.dot(b) as f64, d.dot(up) as f64);
+                let row = [1.0, u, v, u * u, u * v, v * v];
+                for i in 0..TERMS {
+                    g[i] += row[i] * w;
+                    for j in 0..TERMS {
+                        h[i][j] += row[i] * row[j];
+                    }
+                }
+            }
+            // The height of the sheet at the point, and how uncertain the neighbours leave it (in their
+            // own noise): with that taken off, what is left is the noise of one point.
+            let height = solve_spd(h, g)?[0];
+            let share = solve_spd(h, std::array::from_fn(|i| if i == 0 { 1.0 } else { 0.0 }))?[0];
+            Some((height.abs() * radius as f64 / (1.0 + share.max(0.0)).sqrt()) as f32)
+        })
+        .collect();
+    if residuals.len() < FINE_MIN_PAIRS {
+        return 0.0;
+    }
+    residuals.sort_by(f32::total_cmp);
+    1.4826 * residuals[residuals.len() / 2]
+}
+
+/// `h x = g` for a symmetric positive definite `h` (Cholesky); `None` when it is not (neighbours in a
+/// line).
+fn solve_spd<const N: usize>(mut h: [[f64; N]; N], mut g: [f64; N]) -> Option<[f64; N]> {
+    for i in 0..N {
+        for j in 0..=i {
+            let s = h[i][j] - (0..j).map(|k| h[i][k] * h[j][k]).sum::<f64>();
+            if i == j {
+                if s <= 1e-9 {
+                    return None;
+                }
+                h[i][i] = s.sqrt();
+            } else {
+                h[i][j] = s / h[j][j];
+            }
+        }
+    }
+    for i in 0..N {
+        g[i] = (g[i] - (0..i).map(|k| h[i][k] * g[k]).sum::<f64>()) / h[i][i];
+    }
+    for i in (0..N).rev() {
+        g[i] = (g[i] - (i + 1..N).map(|k| h[k][i] * g[k]).sum::<f64>()) / h[i][i];
+    }
+    Some(g)
+}
+
+/// The most two scans with the own noise `a_mm` and `b_mm` scatter about each other where they measured
+/// the same surface, mm: their noise together, between [`SAME_SURFACE_NOISE_MM`] (three times the
+/// smallest tolerance, for scans that say they are nearly perfect) and [`SAME_SURFACE_NOISE_MAX_MM`].
+/// The tolerance of a [`FineMatch`] cannot tell, because it grows with the scatter itself.
+pub fn same_surface_limit(a_mm: f32, b_mm: f32) -> f32 {
+    a_mm.hypot(b_mm).clamp(SAME_SURFACE_NOISE_MM, SAME_SURFACE_NOISE_MAX_MM)
 }
 
 /// [`FineMatch`] of `transform` (target <- source) on already subsampled surfaces: same-facing
@@ -469,9 +565,9 @@ pub fn fine_match_both(src: &[Oriented], tgt: &[Oriented], index: &Index, transf
         .filter_map(|&(p, n)| {
             let pw = m.transform_point3(p);
             let nw = transform.rotation * n;
-            let (d, i) = index.nearest(pw)?;
+            let (_, i) = index.nearest_within(pw, gate_sq)?;
             let (q, nt) = tgt[i];
-            (d <= gate_sq && nw.dot(nt) > 0.5).then(|| {
+            (nw.dot(nt) > 0.5).then(|| {
                 let factor = view.map_or(1.0, |v| 1.0 / nt.dot(v).abs().max(1.0 / GRAZING_FACTOR_MAX));
                 (nt.dot(pw - q).abs(), factor)
             })

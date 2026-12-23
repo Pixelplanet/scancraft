@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use glam::{Quat, Vec3};
-use scancraft_align::{PassCloud, Quality, View};
+use scancraft_align::{FaceDoubt, PassCloud, Quality, View};
 use scancraft_core::{Mesh, Point3D, PointCloud, Transform};
 use scancraft_driver::{DeviceInfo, LightSource, ScanConfig};
 use scancraft_io::project::{self as files, AlignmentRecord, KeyframeRecord, MarkerRecord, OutputRecord, PassRecord, ProjectFile};
@@ -104,6 +104,28 @@ pub fn rival_words(ratio: Option<f32>) -> String {
         Some(r) if r > SAME_SCORE => "fits better".to_string(),
         Some(r) => format!("fits almost as well ({:.0} %)", r * 100.0),
         None => "fits almost as well".to_string(),
+    }
+}
+
+/// The same when the rival is the place a pass was flipped away from.
+pub fn was_words(ratio: f32) -> String {
+    if ratio > SAME_SCORE { "it fitted better where it was".to_string() } else { format!("it fitted almost as well where it was ({:.0} %)", ratio * 100.0) }
+}
+
+/// Why the overlap does not show that two scans measured the same surface, for the card and the
+/// inspector.
+pub fn face_doubt_line(d: FaceDoubt) -> String {
+    match d {
+        FaceDoubt::Differ(mm) => format!("The scans differ by {mm:.1} mm where they overlap · they may show different faces"),
+        FaceDoubt::TooLittle => "The scans share too little surface to tell the faces apart".to_string(),
+    }
+}
+
+/// The same after the pass's name, for a status line: "Scan 2 …".
+pub fn face_doubt_words(d: FaceDoubt) -> String {
+    match d {
+        FaceDoubt::Differ(mm) => format!("differs by {mm:.1} mm where it overlaps, so it may show a different face"),
+        FaceDoubt::TooLittle => "shares too little surface with the others to tell the faces apart".to_string(),
     }
 }
 
@@ -806,7 +828,12 @@ fn alignment_record(a: AlignState) -> AlignmentRecord {
                 r.inliers = Some(q.inliers as u64);
                 r.below_support = Some(q.below_support);
                 r.slide_mm = finite(q.slide_mm);
-                r.weak = q.weak.then_some(true);
+                r.weak = (q.weak || q.faces.is_some()).then_some(true);
+                match q.faces {
+                    Some(FaceDoubt::Differ(mm)) => r.faces_differ_mm = Some(mm),
+                    Some(FaceDoubt::TooLittle) => r.faces_unseen = Some(true),
+                    None => {}
+                }
                 r.shell = q.shell.map(|s| files::ShellRecord { pairs: s.pairs as u64, fraction: s.fraction, offset_mm: s.offset_mm, iqr_mm: s.iqr_mm, piercing: s.piercing });
             }
             r
@@ -821,6 +848,7 @@ fn alignment_state(r: &AlignmentRecord) -> AlignState {
         "aligned" => {
             // Projects saved before 2026-11-25 store only overlap, RMS and see-through; what is
             // missing reads as not measured (no wall, no table violation, slide 0 = not judged).
+            let faces = r.faces_differ_mm.map(FaceDoubt::Differ).or(r.faces_unseen.unwrap_or(false).then_some(FaceDoubt::TooLittle));
             let quality = r.overlap.map(|overlap| Quality {
                 overlap,
                 rmse_mm: r.rmse_mm.unwrap_or(f32::INFINITY),
@@ -831,7 +859,10 @@ fn alignment_state(r: &AlignmentRecord) -> AlignState {
                 shell: r.shell.map(|s| scancraft_align::quality::Shell { pairs: s.pairs as usize, fraction: s.fraction, offset_mm: s.offset_mm, iqr_mm: s.iqr_mm, piercing: s.piercing }),
                 // A weakness found by the aligner is kept with the quality: reopening the project
                 // must not show a rim-slid pass as Good again.
-                weak: r.weak.unwrap_or(false),
+                // With a doubt over the faces it stands for that doubt (older versions read only it):
+                // Align All sets the one, a hand tool the other, and each measures the pass anew.
+                weak: r.weak.unwrap_or(false) && faces.is_none(),
+                faces,
             });
             AlignState::aligned(AlignMethod::from_key(r.method.as_deref().unwrap_or("auto")), quality)
         }
@@ -2094,6 +2125,7 @@ mod tests {
             below_support: 0.004,
             slide_mm: 1.7,
             weak: false,
+            faces: None,
         };
         let mut aligned = PassMeta::imported("b.ply".into());
         aligned.alignment = AlignState::aligned(AlignMethod::AllPasses, Some(quality));
@@ -2229,6 +2261,15 @@ mod tests {
         let AlignState::Aligned { quality: Some(q), .. } = alignment_state(&back) else { panic!() };
         assert!(q.weak, "the saved weakness reads back");
         assert_ne!(q.verdict(), scancraft_align::Verdict::Good);
+        // So is a doubt over the faces, as its own thing. An older version finds `weak` in the file.
+        for faces in [FaceDoubt::Differ(0.41), FaceDoubt::TooLittle] {
+            let doubted = Quality { weak: false, faces: Some(faces), ..weak };
+            let json = serde_json::to_string(&alignment_record(AlignState::aligned(AlignMethod::ByHand, Some(doubted)))).unwrap();
+            assert!(json.contains("\"weak\":true"), "{json}");
+            let q = alignment_state(&serde_json::from_str::<AlignmentRecord>(&json).unwrap()).quality().unwrap();
+            assert_eq!((q.faces, q.weak), (Some(faces), false), "{json}");
+            assert_ne!(q.verdict(), scancraft_align::Verdict::Good);
+        }
         // A confident pass writes no field, so older versions read it as before.
         let json = serde_json::to_string(&alignment_record(AlignState::aligned(AlignMethod::AllPasses, Some(weak)))).unwrap();
         let confident = Quality { weak: false, ..weak };
