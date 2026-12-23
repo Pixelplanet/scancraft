@@ -158,8 +158,12 @@ impl JointColourConfig {
     /// How many of `n` matches chance does not explain: three standard deviations above
     /// `chance_share` of them (9 of 12, 13 of 20, 21 of 40, 44 of 100).
     fn beyond_chance(&self, n: usize) -> f32 {
+        self.above_chance(n, 3.0)
+    }
+
+    fn above_chance(&self, n: usize, deviations: f32) -> f32 {
         let (n, p) = (n as f32, self.chance_share);
-        p * n + 3.0 * (p * (1.0 - p) * n).sqrt()
+        p * n + deviations * (p * (1.0 - p) * n).sqrt()
     }
 
     /// [`Self::terms`] for a fit on every `step`th surface point.
@@ -229,6 +233,8 @@ struct Tentative {
     pose: Transform,
     /// The motion that led to it from the tentative pose before it.
     step: Option<(Transform, u64)>,
+    /// Its matches were too few to rule out chance: the frame that continues it has to do that.
+    weak: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -237,6 +243,8 @@ struct Pending {
     verdict: JointVerdict,
     /// The decided pose continues the tentative one, not the last decided one.
     continues: bool,
+    /// See [`Tentative::weak`].
+    weak: bool,
     /// Matches that support the pose, unmoved ones that contradict it, and the surface misfit.
     support: Option<(usize, usize)>,
     misfit: usize,
@@ -434,24 +442,24 @@ impl Tracker {
             Some(c) => ((JointVerdict::Followed, false), c),
             None => ((JointVerdict::Dropped, false), best),
         };
-        let (verdict, continues) = verdict;
+        let weak = self.weak(&pose, &rows, backed(&pose), &cfg);
         self.last_fit.joint = Some(best.fit.diag);
         self.last_fit.colour_disagreed = contradicted;
         let (best_misfit, pose) = (best.fit.misfit_mm2, best.fit.geometry.pose);
         let accepted = (best.fit.geometry, best.conflict, best.label);
-        let accept = self.conclude(verdict, continues, sure, pose, best_misfit, all.as_ref());
+        let accept = self.conclude(verdict, sure, weak, pose, best_misfit, all.as_ref());
         self.colour_constraints = all;
         accept.then_some(accepted)
     }
 
     /// Keeps what the frame says for [`Self::joint_accepted`]; whether the tracker may take the pose.
-    fn conclude(&mut self, verdict: JointVerdict, continues: bool, sure: bool, pose: Transform, misfit_mm2: f64, all: Option<&ColourConstraints>) -> bool {
+    fn conclude(&mut self, (verdict, continues): (JointVerdict, bool), sure: bool, weak: bool, pose: Transform, misfit_mm2: f64, all: Option<&ColourConstraints>) -> bool {
         let gate = self.config.joint_colour.support_gate_px as f32;
         self.last_fit.verdict = Some(verdict);
         self.joint.pending = None;
         if verdict == JointVerdict::Dropped {
             if sure {
-                self.note_tentative(pose);
+                self.note_tentative(pose, weak);
             }
             return false;
         }
@@ -459,7 +467,7 @@ impl Tracker {
             let background = c.obs.iter().filter(|o| o.is_still() && c.residual_px(&pose, o).is_none_or(|r| r.length() > gate)).count();
             (c.support(&pose, gate).0, background)
         });
-        self.joint.pending = Some(Pending { pose, verdict, continues, support, misfit: (misfit_mm2 * 1e3).round() as usize });
+        self.joint.pending = Some(Pending { pose, verdict, continues, weak, support, misfit: (misfit_mm2 * 1e3).round() as usize });
         true
     }
 
@@ -471,7 +479,7 @@ impl Tracker {
             JointVerdict::Followed | JointVerdict::Tentative => {
                 self.joint.followed += 1;
                 if p.verdict == JointVerdict::Tentative {
-                    self.note_tentative(p.pose);
+                    self.note_tentative(p.pose, p.weak);
                 }
             }
             JointVerdict::Dropped => {}
@@ -517,8 +525,9 @@ impl Tracker {
         let at = self.placed(pose, expected.as_ref(), &resumed, pivot);
         let backed = self.backed(pose, &rows, all.as_ref(), at, &cfg) && self.told_apart(pose, &rows, expected.as_ref());
         let sure = self.pinned(&fit, &rows, backed, false, &cfg) && strong.is_none_or(|n| kept as f64 >= cfg.keep_share * n as f64);
-        let (verdict, continues) = if sure { self.judge(pose, expected.as_ref(), &resumed, stopped, pivot, &cfg) } else { (JointVerdict::Dropped, false) };
-        let ok = self.conclude(verdict, continues, sure, *pose, fit.misfit_mm2, all.as_ref());
+        let verdict = if sure { self.judge(pose, expected.as_ref(), &resumed, stopped, pivot, &cfg) } else { (JointVerdict::Dropped, false) };
+        let weak = self.weak(pose, &rows, backed, &cfg);
+        let ok = self.conclude(verdict, sure, weak, *pose, fit.misfit_mm2, all.as_ref());
         self.colour_constraints = all;
         ok
     }
@@ -730,21 +739,28 @@ impl Tracker {
     /// still background usually gives are taken off.
     fn backed(&self, pose: &Transform, rows: &ColourConstraints, all: Option<&ColourConstraints>, place: Place, cfg: &JointColourConfig) -> bool {
         let gate = cfg.support_gate_px as f32;
-        let mut offered = rows.obs.len();
+        let mut offered = offered(rows, pose, gate);
         if let Some(all) = all.filter(|_| self.joint.lost) {
             let against = all.obs.iter().filter(|o| o.is_still() && all.residual_px(pose, o).is_none_or(|r| r.length() > gate)).count();
-            offered = offered.max(all.obs.len() - against.min(median(&self.joint.background)));
+            offered = offered.max(self::offered(all, pose, gate) - against.min(median(&self.joint.background)));
         }
         let needed = match place {
             ELSEWHERE if self.joint.lost => (cfg.strong_share * offered as f32).max(cfg.strong_min as f32),
-            ELSEWHERE => cfg.beyond_chance(offered).max(cfg.strong_min as f32),
+            // (Only tentative there.)
+            ELSEWHERE => cfg.above_chance(offered, 2.0).max(cfg.strong_min as f32),
             near => {
                 let chance = cfg.beyond_chance(offered);
-                let least = if self.joint.lost { chance } else { cfg.near_share * offered as f32 };
+                let least = if self.joint.lost || self.joint.tentative.is_some_and(|t| t.weak) { chance } else { cfg.near_share * offered as f32 };
                 (least + near * (chance - least)).max(cfg.still_min as f32)
             }
         };
         rows.support(pose, gate).0 as f32 >= needed
+    }
+
+    /// See [`Tentative::weak`].
+    fn weak(&self, pose: &Transform, rows: &ColourConstraints, backed: bool, cfg: &JointColourConfig) -> bool {
+        let gate = cfg.support_gate_px as f32;
+        backed && (rows.support(pose, gate).0 as f32) < cfg.beyond_chance(offered(rows, pose, gate))
     }
 
     /// A print can repeat itself too far apart to show within one keyframe. It shows when the matches
@@ -759,7 +775,9 @@ impl Tracker {
         if let Some((pose, now)) = rows.proposal.zip(self.frame_time_ms).filter(|_| agree) {
             let on = before.zip(self.joint.step).and_then(|(far, step)| self.moved_on(far, step, STALE_POSE_MS, pivot)).is_some_and(|e| place(&pose, &e, pivot, cfg) <= NEAR);
             let recent = self.joint.last.is_some_and(|(then, _)| now.saturating_sub(then) <= STALE_POSE_MS);
-            if on || recent && !self.in_reach(&pose, pivot) {
+            // (What continues a tentative pose was within reach when that was found.)
+            let goes_on = self.tentative_paths(pivot).iter().any(|e| place(&pose, e, pivot, cfg) <= NEAR);
+            if on || recent && !goes_on && !self.in_reach(&pose, pivot) {
                 self.joint.far = Some((now, pose));
                 let led = self.expected_pose(pivot).map(|e| e.pose).or(self.joint.last.map(|(_, last)| last));
                 if let Some(led) = led.filter(|_| on || support as f32 >= cfg.strong_share * rows.obs.len() as f32) {
@@ -900,10 +918,10 @@ impl Tracker {
         Some(Expected { pose: Transform::from_rotation_translation(rotation, centre - rotation * pivot), near })
     }
 
-    fn note_tentative(&mut self, pose: Transform) {
+    fn note_tentative(&mut self, pose: Transform, weak: bool) {
         let Some(ms) = self.frame_time_ms.filter(|&ms| self.joint.tentative.is_none_or(|t| t.ms != ms)) else { return };
         let step = self.joint.tentative.and_then(|t| Some((compose(&pose, &t.pose.inverse()), ms.checked_sub(t.ms).filter(|ms| (1..=STALE_POSE_MS).contains(ms))?)));
-        self.joint.tentative = Some(Tentative { ms, pose, step });
+        self.joint.tentative = Some(Tentative { ms, pose, step, weak });
     }
 
     fn note_decided(&mut self, p: Pending) {
@@ -948,6 +966,12 @@ fn held_by(fit: &JointResult, surface_floor: f64, colour: f64) -> Mat6 {
 
 fn centre(points: &[(Vec3, Vec3)]) -> Vec3 {
     points.iter().map(|(p, _)| *p).sum::<Vec3>() / points.len().max(1) as f32
+}
+
+/// The matches a pose is judged by: all but the ones that were only searched for and do not fit
+/// ([`crate::ColourObservation::searched`]).
+fn offered(rows: &ColourConstraints, pose: &Transform, gate: f32) -> usize {
+    rows.obs.iter().filter(|o| !o.searched || rows.residual_px(pose, o).is_some_and(|r| r.length() <= gate)).count()
 }
 
 /// Whether the depth images `then` and `now` show the same around the sensor-frame point `p` of
@@ -1022,3 +1046,60 @@ fn contradicts(c: &Candidate, rows: &ColourConstraints, proposal: Option<(Transf
     proposal.is_some_and(|(_, n)| (rows.support(&c.fit.geometry.pose, cfg.support_gate_px as f32).0 as f64) < cfg.keep_share * n as f64)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn turned(deg: f32) -> Transform {
+        Transform::from_rotation_translation(Quat::from_rotation_z(deg.to_radians()), Vec3::ZERO)
+    }
+
+    /// Two decided frames, 5 degrees and 100 ms apart; the third is at 200 ms.
+    fn tracker() -> Tracker {
+        let mut t = Tracker::default();
+        t.set_joint_colour(true);
+        for k in 0..2 {
+            t.frame_time_ms = Some(k * 100);
+            assert!(t.conclude((JointVerdict::Decided, false), true, false, turned(5.0 * k as f32), 0.01, None));
+            t.joint_accepted();
+        }
+        t.frame_time_ms = Some(200);
+        t
+    }
+
+    fn led(t: &Tracker) -> f32 {
+        t.expected_pose(Vec3::ZERO).expect("a measured motion").pose.rotation.to_axis_angle().1.to_degrees()
+    }
+
+    /// The joint fit decides, then a later check of the tracker loses the frame: the motion measured so
+    /// far must not have taken its pose, and the record must not say decided.
+    #[test]
+    fn a_pose_refused_later_stays_out_of_the_history() {
+        let mut t = tracker();
+        assert!((led(&t) - 10.0).abs() < 0.01);
+        t.conclude((JointVerdict::Decided, false), true, false, turned(40.0), 0.01, None);
+        t.joint_lost();
+        t.joint_accepted();
+        assert!((led(&t) - 10.0).abs() < 0.01, "led to {} degrees", led(&t));
+        assert_eq!(t.last_fit.verdict, Some(JointVerdict::Dropped));
+    }
+
+    /// A tentative pose is confirmed by the next frame, not by a second fit of its own.
+    #[test]
+    fn a_frame_does_not_confirm_itself() {
+        let mut t = tracker();
+        let cfg = t.config.joint_colour.clone();
+        t.joint.lost = true;
+        let judged = |t: &Tracker, deg: f32| t.judge(&turned(deg), None, &t.tentative_paths(Vec3::ZERO), false, Vec3::ZERO, &cfg).0;
+        assert_ne!(judged(&t, 12.0), JointVerdict::Decided);
+        for _ in 0..2 {
+            t.conclude((JointVerdict::Tentative, false), true, false, turned(12.0), 0.01, None);
+            t.joint_accepted();
+            assert_ne!(judged(&t, 12.0), JointVerdict::Decided);
+        }
+        t.frame_time_ms = Some(300);
+        assert_eq!(judged(&t, 18.0), JointVerdict::Decided);
+        assert_ne!(judged(&t, 50.0), JointVerdict::Decided);
+    }
+}

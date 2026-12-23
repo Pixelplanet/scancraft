@@ -101,6 +101,8 @@ struct SceneRun {
     /// Hash of the fused cloud's coordinates.
     cloud_bits: u64,
     points: [[f32; 3]; 8],
+    /// The frames whose pictures were kept for the final texture.
+    texture: Vec<u64>,
 }
 
 fn hash_bits(words: impl Iterator<Item = u32>) -> u64 {
@@ -478,7 +480,8 @@ fn run_scene_from(spec: &SceneSpec, options: &PipelineOptions, at_truth: bool) -
     let metrics = compute(&recs);
     dump_frames(spec, options, &recs);
     let cloud_bits = hash_bits(tracker.fused_points().iter().flat_map(|p| p.position.map(f32::to_bits)));
-    SceneRun { recs, metrics, counters, stats, cloud_bits, points: vase_points(spec) }
+    let texture = pipeline.rgb_keyframes().iter().map(|k| k.depth_frame_index).collect();
+    SceneRun { recs, metrics, counters, stats, cloud_bits, points: vase_points(spec), texture }
 }
 
 /// Appends the `k`-byte pixels of `data` as runs (count, pixel): halves the frames on disk.
@@ -1417,6 +1420,10 @@ fn check_rules(names: &[&str], frames: u64, max_lost: usize, drift: bool) {
             let v = verdicts(&run);
             let step = object_errors(&run.recs, &run.points).max_step_mm;
             println!("{name} weight {fit_weight}: {v:?}, largest error step {step:.2} mm");
+            let undecided = |r: &&FrameRec| r.verdict.is_some_and(|v| v != JointVerdict::Decided) && run.texture.contains(&r.index);
+            if let Some(r) = run.recs.iter().find(undecided) {
+                broken.push(format!("{name} weight {fit_weight}: frame {} ({:?}) kept for the texture", r.index, r.verdict));
+            }
             if v.lost > max_lost || v.fused_wrong > 0 && !(drift && step < 1.0) {
                 broken.push(format!("{name} weight {fit_weight}: {v:?}, largest error step {step:.2} mm"));
             }

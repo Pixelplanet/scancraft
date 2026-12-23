@@ -891,7 +891,7 @@ mod joint_tests {
                 world: *w,
                 norm: Vec2::new(c.x / c.z, c.y / c.z) + noise,
                 keyframe: 0,
-                moved_px: 10.0, sensor: None,
+                moved_px: 10.0, searched: false, sensor: None,
             });
         }
         let _ = truth;

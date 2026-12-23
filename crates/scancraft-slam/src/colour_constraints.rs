@@ -25,6 +25,9 @@ pub struct ColourObservation {
     /// that did not move ([`STILL_PX`]) says nothing by itself: an object that stands still looks
     /// like this, and so does the static desk behind an object that turns.
     pub moved_px: f32,
+    /// Found only by looking close to where the feature was thought to be. When it fits a pose it speaks for
+    /// it like any other, but it was the best of the few there, so that it does not fit says nothing.
+    pub searched: bool,
 }
 
 /// A feature that moved less than this since its keyframe counts as not moved, px (about three

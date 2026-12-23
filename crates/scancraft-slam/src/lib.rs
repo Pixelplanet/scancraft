@@ -5335,7 +5335,7 @@ mod joint_s4_tests {
                 world: *p,
                 norm: Vec2::new(c.x / c.z + shift_px / cam.intrinsics.fx, c.y / c.z),
                 keyframe: 0,
-                moved_px: 10.0, sensor: None,
+                moved_px: 10.0, searched: false, sensor: None,
             });
         }
         obs
@@ -5659,6 +5659,40 @@ mod joint_s4_tests {
         }
         let wrong = fused_wrong(&grid, 1);
         assert!(wrong.is_empty());
+    }
+
+    /// The object stood still and turns on. Its first pose is tentative; the next frame decides, but not on
+    /// a handful of matches when the first had few itself.
+    #[test]
+    fn a_turn_that_goes_on_is_taken_up_by_the_second_frame() {
+        let (scene, cam) = (cylinder(), camera());
+        // The matches (all, right ones, of the wrong ones only searched for) of the two frames.
+        let run = |frames: [(usize, usize, usize); 2]| {
+            let mut tracker = tracker_with_model(&scene);
+            for k in 1..=8 {
+                let c = constraints(&cam, still(landmarks(&scene, &spin(0.0), &cam, 60, 0.0)), Some(spin(0.0)), 60, 1.0);
+                joint_step(&mut tracker, k, &spin(0.0), Some(c));
+            }
+            let mut said = Vec::new();
+            for (k, (all, right, searched)) in (9u64..).zip(frames) {
+                let truth = spin((k - 8) as f32 * 6.0);
+                let mut obs = scattered(landmarks(&scene, &truth, &cam, all - right, 0.0), &cam);
+                obs.iter_mut().take(searched).for_each(|o| o.searched = true);
+                obs.extend(landmarks(&scene, &truth, &cam, right, 0.0));
+                let status = joint_step(&mut tracker, k, &truth, Some(constraints(&cam, obs, Some(truth), right, 1.0)));
+                assert!(status.keyframe.is_none() || error(&tracker, &truth).0 < 1.0);
+                said.push(tracker.last_fit().verdict.expect("a verdict"));
+            }
+            (said[0], said[1])
+        };
+        use JointVerdict::{Decided, Tentative};
+        assert_eq!(run([(60, 40, 0), (60, 40, 0)]), (Tentative, Decided));
+        // 35 of 82 rule out chance only together with the next frame.
+        assert_eq!(run([(82, 35, 0), (60, 40, 0)]), (Tentative, Decided));
+        assert_ne!(run([(82, 35, 0), (60, 14, 0)]).1, Decided);
+        // Matches that were only searched for and do not fit say nothing against the pose.
+        assert_eq!(run([(82, 35, 0), (100, 27, 55)]), (Tentative, Decided));
+        assert_ne!(run([(82, 35, 0), (100, 27, 0)]).1, Decided);
     }
 
     /// When the object stops, its matches stop moving in the image; 20 to 60 of them are enough, however

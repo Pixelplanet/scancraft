@@ -304,6 +304,8 @@ pub struct ColorTracker {
     moving: Option<Transform>,
     /// See [`set_foreseen`](Self::set_foreseen).
     foreseen: Option<Transform>,
+    /// See [`keep_bridge`](Self::keep_bridge).
+    bridge: Option<TrackKeyframe>,
     pending: Option<Observation>,
     /// Whether the pending frame's pose came from colour (only those may become keyframes).
     proposal: Option<Transform>,
@@ -342,6 +344,8 @@ struct Corr {
     keyframe: u32,
     /// Image distance to the feature it matched in that keyframe, full-resolution pixels.
     moved_px: f32,
+    /// See [`scancraft_slam::ColourObservation::searched`].
+    searched: bool,
 }
 
 // Require angular support in two directions. A single line of print can
@@ -374,6 +378,7 @@ impl ColorTracker {
             last_camera: None,
             moving: None,
             foreseen: None,
+            bridge: None,
             pending: None,
             proposal: None,
             failures: 0,
@@ -404,7 +409,7 @@ impl ColorTracker {
         let obs = self
             .last_corrs
             .iter()
-            .map(|c| scancraft_slam::ColourObservation { world: c.world, norm: c.norm, sensor: c.sensor, keyframe: c.keyframe, moved_px: c.moved_px })
+            .map(|c| scancraft_slam::ColourObservation { world: c.world, norm: c.norm, sensor: c.sensor, keyframe: c.keyframe, moved_px: c.moved_px, searched: c.searched })
             .collect();
         let posed = self.proposal.is_some();
         Some(scancraft_slam::ColourConstraints {
@@ -435,6 +440,38 @@ impl ColorTracker {
     /// [`ColorTrackerConfig::refine_matches`]; used once.
     pub fn set_foreseen(&mut self, pose: Option<Transform>) {
         self.foreseen = pose;
+    }
+
+    /// A frame whose pose the evidence did not decide is no keyframe, and nothing may be placed by it. But
+    /// the next frame has turned less since then than since the last keyframe, so its matches with this one
+    /// say where its features are to be looked for in the keyframes (as [`Self::set_foreseen`] does by the
+    /// motion so far). `pose` is where the frame was followed to; `None`: where its own matches put it.
+    pub fn keep_bridge(&mut self, pose: Option<&Transform>) {
+        let Some(obs) = self.pending.take().filter(|_| self.config.refine_matches) else { return };
+        let Some(pose) = pose.copied().or(self.moving).or(self.proposal) else { return };
+        let (features, world) = Self::keyframe_points(&obs, &pose);
+        if features.len() >= self.config.min_inliers {
+            self.bridge = Some(TrackKeyframe { id: u32::MAX, pose, features, world, image: obs.image, repeat_mm: None });
+        }
+    }
+
+    /// Where the matches with the frame of [`Self::keep_bridge`] put this one: a place to search.
+    fn over_bridge(&self, obs: &Observation, camera: &ColorCamera) -> Option<Transform> {
+        let from = self.bridge.as_ref()?;
+        let k = camera.intrinsics;
+        let corrs: Vec<Corr> = match_features(&obs.features, &from.features, self.config.max_hamming, self.config.ratio, |_, _| true)
+            .into_iter()
+            .map(|(qi, ti, _)| {
+                let px = obs.pixels[qi];
+                let (x, y) = camera.undistort((px.x - k.cx) / k.fx, (px.y - k.cy) / k.fy);
+                Corr { norm: Vec2::new(x, y), sensor: obs.points[qi], world: from.world[ti], keyframe: from.id, moved_px: 2.0 * obs.features[qi].pos.distance(from.features[ti].pos), searched: false }
+            })
+            .collect();
+        let pairs: Vec<(Vec3, Vec3)> = corrs.iter().filter_map(|c| c.sensor.map(|s| (s, c.world))).collect();
+        let pose = solve_robust(&corrs, &pairs, camera, self.config.ransac_iterations, self.config.inlier_px / k.fx);
+        // The still desk around the object may outnumber it.
+        let pose = self.moving_pose(&corrs, camera, pose.as_ref()).or(pose)?;
+        (self.explained(&corrs, camera, &pose) >= self.config.min_inliers).then_some(pose)
     }
 
     /// Matches near `foreseen` for the features not `taken`: `(query, distance, train, keyframe)`.
@@ -545,11 +582,14 @@ impl ColorTracker {
                 }
             }
         }
-        if let Some(foreseen) = self.foreseen.take().filter(|_| self.config.refine_matches) {
+        let mut searched = vec![false; best.len()];
+        let foreseen = self.foreseen.take();
+        if let Some(foreseen) = self.over_bridge(&obs, &camera).or(foreseen).filter(|_| self.config.refine_matches) {
             let taken: Vec<bool> = best.iter().map(Option::is_some).collect();
             let found = self.guided(&obs, &camera, &foreseen, &taken, require_depth);
             for (qi, d, ti, ki) in found {
                 best[qi] = Some((d, ti, ki));
+                searched[qi] = true;
             }
         }
         let k = camera.intrinsics;
@@ -570,7 +610,7 @@ impl ColorTracker {
                 }
             }
             let (x, y) = camera.undistort((px.x - k.cx) / k.fx, (px.y - k.cy) / k.fy);
-            corrs.push(Corr { norm: Vec2::new(x, y), sensor: obs.points[qi], world, keyframe: kf.id, moved_px });
+            corrs.push(Corr { norm: Vec2::new(x, y), sensor: obs.points[qi], world, keyframe: kf.id, moved_px, searched: searched[qi] });
         }
         stats.matches = corrs.len();
         // Stage S3: keep the matches for the joint fit's colour rows (with or without a pose).
@@ -731,8 +771,7 @@ impl ColorTracker {
             self.last_accept = event(AcceptKind::RefusedClose);
             return;
         }
-        let (features, world): (Vec<Feature>, Vec<Vec3>) =
-            obs.features.iter().zip(&obs.points).filter_map(|(f, p)| p.map(|p| (*f, pose.transform_point3(p)))).unzip();
+        let (features, world) = Self::keyframe_points(&obs, pose);
         if features.len() < self.config.min_inliers {
             self.counters.refused_weak += 1;
             self.last_accept = event(AcceptKind::RefusedWeak);
@@ -804,6 +843,7 @@ impl ColorTracker {
     /// Adds `obs` as a keyframe at `q` (which explains `inliers` matches) when it sees new ground
     /// or, below the inlier floor, moved far enough from the newest keyframe.
     fn store_spaced(&mut self, obs: Observation, q: Transform, inliers: usize, event: impl Fn(AcceptKind) -> AcceptEvent) {
+        self.bridge = None;
         let pivot = ColorTracker::pending_pivot(&obs).unwrap_or(Vec3::ZERO);
         // The new-ground test compares the proposal against the keyframes' stored poses.
         let far_from_all = self.keyframes.iter().all(|k| {
@@ -816,8 +856,7 @@ impl ColorTracker {
             self.last_accept = event(AcceptKind::RefusedClose);
             return;
         }
-        let (features, world): (Vec<Feature>, Vec<Vec3>) =
-            obs.features.iter().zip(&obs.points).filter_map(|(f, p)| p.map(|p| (*f, q.transform_point3(p)))).unzip();
+        let (features, world) = Self::keyframe_points(&obs, &q);
         if features.len() < self.config.min_inliers {
             self.counters.refused_weak += 1;
             self.last_accept = event(AcceptKind::RefusedWeak);
@@ -835,6 +874,11 @@ impl ColorTracker {
             self.counters.forced_low_inliers += 1;
         }
         self.last_accept = event(if forced { AcceptKind::Forced } else { AcceptKind::Added });
+    }
+
+    /// The features of a frame that have depth, and where they lie when it is at `pose`.
+    fn keyframe_points(obs: &Observation, pose: &Transform) -> (Vec<Feature>, Vec<Vec3>) {
+        obs.features.iter().zip(&obs.points).filter_map(|(f, p)| p.map(|p| (*f, pose.transform_point3(p)))).unzip()
     }
 
     /// Whether the proposal moved at least `forced_keyframe_min_step` (degrees or mm, pivot
@@ -864,6 +908,7 @@ impl ColorTracker {
         self.last_camera = None;
         self.moving = None;
         self.foreseen = None;
+        self.bridge = None;
     }
 }
 
@@ -1501,7 +1546,7 @@ mod tests {
             let c = cam.sensor_to_color(sensor);
             // Features sit on a 2 px grid.
             let norm = Vec2::new(c.x / c.z + noise(1.0) / cam.intrinsics.fx, c.y / c.z + noise(1.0) / cam.intrinsics.fx);
-            Corr { norm, sensor: Some(sensor + Vec3::new(noise(0.3), noise(0.3), noise(0.3))), world, keyframe: 0, moved_px }
+            Corr { norm, sensor: Some(sensor + Vec3::new(noise(0.3), noise(0.3), noise(0.3))), world, keyframe: 0, moved_px, searched: false }
         };
         let mut corrs: Vec<Corr> = (0..on_object)
             .map(|i| {
@@ -1578,6 +1623,48 @@ mod tests {
         println!("right matches {alone} -> {guided}, {off:.2} deg off");
         assert!(guided >= alone + 15, "right matches {alone} -> {guided}");
         assert!(off < 0.3, "{off} degrees off");
+    }
+
+    /// A frame between, whose pose nothing decided, leads the search as the foreseen pose does - also when
+    /// it was followed to a wrong place: only the keyframes place anything.
+    #[test]
+    fn a_frame_between_leads_the_matching_but_places_nothing() {
+        let cam = camera();
+        let texture = crate::features::blob_texture(900, 700, 3);
+        let mut config = ColorTrackerConfig::colour_geometry();
+        config.apply_joint();
+        config.features.max_features = 150;
+        let tipped = |deg: f32| {
+            let (turn, at) = (Quat::from_rotation_z(deg.to_radians()), Vec3::new(0.0, 300.0, 0.0));
+            Transform::from_rotation_translation(turn, at - turn * at)
+        };
+        let matched = |followed_to: Option<f32>| {
+            let mut tracker = ColorTracker::new(config.clone());
+            let start = Transform::default();
+            let (c, d) = render_plane(&start, &texture, &cam);
+            tracker.estimate(&c, Some(&d), &start);
+            tracker.accept_joint(&start);
+            let (c, d) = render_plane(&tipped(17.0), &texture, &cam);
+            tracker.estimate(&c, Some(&d), &start);
+            match followed_to {
+                Some(deg) => tracker.keep_bridge(Some(&tipped(deg))),
+                None => tracker.reject(),
+            }
+            let (c, d) = render_plane(&tipped(34.0), &texture, &cam);
+            let pose = tracker.estimate(&c, Some(&d), &start);
+            assert!(tracker.last_corrs.iter().all(|m| m.keyframe == tracker.keyframes[0].id));
+            (tracker.last_corrs.iter().filter(|m| reprojection(&cam, &tipped(34.0), m).is_some_and(|r| r.length() * cam.intrinsics.fx < 4.0)).count(), pose)
+        };
+        let (alone, _) = matched(None);
+        let (led, pose) = matched(Some(17.0));
+        let off = pose.expect("a pose").rotation.angle_between(tipped(34.0).rotation).to_degrees();
+        println!("right matches {alone} -> {led}, {off:.2} deg off");
+        assert!(led >= alone + 15, "right matches {alone} -> {led}");
+        assert!(off < 0.3, "{off} degrees off");
+        let (misled, pose) = matched(Some(29.0));
+        let off = pose.map_or(0.0, |p| p.rotation.angle_between(tipped(34.0).rotation).to_degrees());
+        println!("misled: {misled} right matches, {off:.2} deg off");
+        assert!(misled + 5 >= alone && off < 1.0, "{misled} right matches, {off} degrees off");
     }
 
     /// Matches on the static desk behind a turning object (as many as a fifth of the object's own)

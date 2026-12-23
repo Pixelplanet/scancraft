@@ -297,7 +297,7 @@ impl PoseEstimator for ColorPoseEstimator {
             match self.joint_decided {
                 Some(true) => self.tracker.accept_joint(&status.current_pose),
                 // Followed, but nothing measured pins the pose: it must not anchor colour either.
-                Some(false) => self.tracker.reject(),
+                Some(false) => self.tracker.keep_bridge(Some(&status.current_pose)),
                 None => self.tracker.accept(&status.current_pose),
             }
             if let Some(r) = self.last_record.as_mut() {
@@ -305,6 +305,8 @@ impl PoseEstimator for ColorPoseEstimator {
             }
             // The first accepted step spends the first-step allowance (see the field).
             self.first_step = false;
+        } else if self.joint_decided.is_some() {
+            self.tracker.keep_bridge(None);
         } else {
             self.tracker.reject();
         }
