@@ -1245,6 +1245,12 @@ pub fn run_pass<'a>(
     let mut outcomes = vec![Outcome::Dropped; n];
     let mut times_ms = Vec::with_capacity(n);
     let mut diagnostics = vec![String::new(); n];
+    // Use only with --jobs 1. Profiling counters are process-wide.
+    let profile = std::env::var_os("TRACK_BENCH_PROFILE").is_some();
+    if profile {
+        scancraft_core::prof::set_enabled(true);
+        scancraft_core::prof::take_report();
+    }
     let mut fusion_wait_ms = 0.0;
     let mut wait_for_fusion = |tracker: &Tracker| {
         let start = Instant::now();
@@ -1264,6 +1270,13 @@ pub fn run_pass<'a>(
         let start = Instant::now();
         let status = pipeline.process(&frame, &mut tracker);
         times_ms.push((k, start.elapsed().as_secs_f64() * 1000.0));
+        if profile {
+            for (name, calls, ms) in scancraft_core::prof::take_report() {
+                if matches!(name, "slam.register" | "slam.gap") {
+                    eprintln!("profile {} {} {name} {calls} {ms:.4}", case.name, k + 1);
+                }
+            }
+        }
         for (frame, _, pose) in tracker.take_settled_frames() {
             if let Some(previous) = outcomes.get_mut(frame as usize - 1) {
                 *previous = Outcome::Tracked(Pose::of(&pose));
