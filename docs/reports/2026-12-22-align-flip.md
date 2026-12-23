@@ -83,6 +83,7 @@ What each cleaning leaves (`not the part` is turntable and clutter):
 | `symmetry.rs` `turned_over` | Starts for a part turned over: outlines on each other in up to 4 in-plane angles; the height from a table plane, else where most side wall meets. None for parts thinner than 3 mm |
 | `symmetry.rs` `settle_band` | Refines those starts without the pairs on the edge of a scan. With them the result depended on the search radius (0.55° to 1.45°). A start that brings less than 2 % of the pass into contact is dropped first |
 | `symmetry.rs` `rested` | Takes tilt and height from the other scan's table. The rim alone holds the tilt only to 1-2°. Used only when the scans fit there at least 0.9 times as well |
+| `global.rs` `robust_impl` | An alternative whose fit is Poor from the source's side is dropped before the reverse and the fine comparison (not the turned-over starts when a pass has a table: resting on it can still improve them). A dense solid part took a quarter longer without this |
 | `outline.rs` `silhouette_match` | Unshared area and coverage of the two outer outlines, as specified in the brief |
 | `global.rs` `finish` | A rival whose outline agrees clearly better replaces the best result (ratio from 0.7) or makes it ambiguous (0.3 to 0.7). A rival with a clearly worse outline no longer counts as ambiguity, if the best result agrees in fine detail. The opening check goes first |
 | `quality.rs` `estimated_conflict` | For passes without views: the share of surface one scan puts above what the other one shows there, seen from the side its surfaces face. From 0.06 on it is the visibility conflict of `align_robust`'s results; less counts as none. Not used when the two scans were taken from different sides, or for a placement through a wall |
@@ -104,69 +105,69 @@ sees the turntable still there. `+sor` is Remove Outliers 12 / 3.
 
 | Run | Base | Now |
 | --- | --- | --- |
-| auto R2 to R1 | 179.74° / 25.28 mm, Good, ambiguous 0.71, not offered, wrong | 179.35° / 101.72 mm, Uncertain, no flag, not offered, wrong |
-| auto R3 to R1 | 91.56° / 30.39 mm, Good, no flag, not offered, **wrong, settled** | 91.58° / 30.52 mm, Poor, no flag, not offered, wrong |
-| auto R3 to R2 | 103.11° / 63.28 mm, Uncertain, ambiguous 0.86, not offered, wrong | 132.22° / 69.64 mm, Good, ambiguous 0.72, not offered, wrong |
-| cut R2 to R1 | 175.20° / 60.51 mm, Uncertain, no flag, not offered, 4.2 s, wrong | 175.20° / 60.51 mm, Uncertain, no flag, not offered, wrong |
-| cut R3 to R1 | 91.64° / 30.54 mm, Good, no flag, not offered, **wrong, settled** | 91.69° / 30.74 mm, Poor, no flag, not offered, wrong |
-| cut R3 to R2 | 172.92° / 109.08 mm, Poor, no flag, not offered, 5.3 s, wrong | 172.92° / 109.08 mm, Poor, no flag, not offered, wrong |
-| cut+sor R2 to R1 | 179.51° / 79.29 mm, Good, ambiguous 1.00, not offered, 3.9 s, wrong | 179.51° / 79.29 mm, Good, ambiguous 1.00, not offered, wrong |
-| cut+sor R3 to R1 | 91.49° / 30.31 mm, Good, no flag, not offered, wrong | 174.68° / 100.71 mm, Poor, no flag, not offered, wrong |
-| cut+sor R3 to R2 | 106.40° / 48.97 mm, Poor, no flag, not offered, wrong | 106.40° / 48.97 mm, Poor, no flag, not offered, wrong |
-| part R2 to R1 | 178.99° / 25.27 mm, Good, no flag, not offered, 2.4 s, **wrong, settled** | 0.27° / 0.15 mm, Uncertain, no flag, offered, **right** |
-| part R3 to R1 | 0.05° / 0.04 mm, Good, no flag, offered, 2.8 s, **right** | 0.05° / 0.04 mm, Good, no flag, offered, **right** |
-| part R3 to R2 | 0.03° / 0.01 mm, Good, no flag, offered, 3.0 s, **right** | 0.03° / 0.01 mm, Good, no flag, offered, **right** |
-| part+sor R2 to R1 | 179.88° / 25.27 mm, Good, no flag, not offered, 2.1 s, **wrong, settled** | 0.27° / 0.16 mm, Uncertain, ambiguous 0.76, offered, **right** |
-| part+sor R3 to R1 | 0.08° / 0.04 mm, Good, no flag, offered, 2.8 s, **right** | 0.08° / 0.04 mm, Good, no flag, offered, **right** |
-| part+sor R3 to R2 | 0.02° / 0.02 mm, Good, no flag, offered, 3.1 s, **right** | 0.02° / 0.02 mm, Good, no flag, offered, **right** |
-| fused R2_fused to R1 | 178.70° / 58.65 mm, Good, ambiguous 0.87, not offered, wrong | 179.63° / 27.15 mm, Good, ambiguous 0.97, not offered, wrong |
-| fused R3_fused to R1 | 12.59° / 6.87 mm, Poor, no flag, not offered, wrong | 12.59° / 6.87 mm, Poor, no flag, not offered, wrong |
-| fused R3_fused to R2_fused | 133.86° / 90.81 mm, Uncertain, ambiguous 1.00, not offered, wrong | 179.49° / 50.70 mm, Uncertain, no flag, not offered, wrong |
-| auto R1 to R2+R3 | 91.68° / 28.38 mm, Uncertain, no flag, not offered, wrong | 90.10° / 27.06 mm, Poor, no flag, not offered, wrong |
-| auto R2 to R3+R1 | 134.58° / 71.04 mm, Uncertain, ambiguous 0.82, not offered, wrong | 134.58° / 71.04 mm, Uncertain, ambiguous 0.82, not offered, wrong |
-| auto R3 to R1+R2 | 28.16° / 16.33 mm, Poor, no flag, not offered, wrong | 28.16° / 16.33 mm, Poor, no flag, not offered, wrong |
-| cut R1 to R2+R3 | 92.22° / 29.10 mm, Uncertain, no flag, not offered, wrong | 92.22° / 29.10 mm, Poor, no flag, not offered, wrong |
-| cut R2 to R3+R1 | 39.82° / 65.10 mm, Uncertain, no flag, not offered, wrong | 39.82° / 65.10 mm, Uncertain, no flag, not offered, wrong |
-| cut R3 to R1+R2 | 91.56° / 30.45 mm, Good, no flag, not offered, **wrong, settled** | 91.56° / 30.45 mm, Poor, no flag, not offered, wrong |
-| cut+sor R1 to R2+R3 | 89.99° / 25.88 mm, Uncertain, ambiguous 0.80, not offered, wrong | 88.43° / 21.76 mm, Poor, no flag, not offered, wrong |
-| cut+sor R2 to R3+R1 | 44.05° / 51.07 mm, Good, no flag, not offered, wrong | 44.05° / 51.07 mm, Poor, no flag, not offered, wrong |
-| cut+sor R3 to R1+R2 | 91.43° / 30.14 mm, Good, no flag, not offered, **wrong, settled** | 88.51° / 23.42 mm, Poor, no flag, not offered, wrong |
-| part R1 to R2+R3 | 0.17° / 0.06 mm, Uncertain, no flag, offered, **right** | 0.17° / 0.06 mm, Uncertain, no flag, offered, **right** |
-| part R2 to R3+R1 | 0.02° / 0.04 mm, Good, no flag, offered, **right** | 0.02° / 0.04 mm, Good, no flag, offered, **right** |
-| part R3 to R1+R2 | 0.03° / 0.05 mm, Good, no flag, offered, **right** | 0.03° / 0.05 mm, Good, no flag, offered, **right** |
-| part+sor R1 to R2+R3 | 0.19° / 0.09 mm, Uncertain, no flag, offered, **right** | 0.19° / 0.09 mm, Uncertain, no flag, offered, **right** |
-| part+sor R2 to R3+R1 | 0.04° / 0.04 mm, Good, no flag, offered, **right** | 0.04° / 0.04 mm, Good, no flag, offered, **right** |
-| part+sor R3 to R1+R2 | 0.06° / 0.04 mm, Good, no flag, offered, **right** | 0.06° / 0.04 mm, Good, no flag, offered, **right** |
-| auto; Align All, reference R1: R2 | not placed | not placed |
-| auto; Align All, reference R1: R3 | 91.56° / 30.39 mm, Good, no flag, not offered, **wrong, settled** | not placed |
-| auto; Align All, reference R2: R1 | not placed | not placed |
-| auto; Align All, reference R2: R3 | not placed | not placed |
-| auto; Align All, reference R3: R1 | 91.56° / 28.46 mm, Uncertain, no flag, not offered, wrong | not placed |
-| auto; Align All, reference R3: R2 | not placed | not placed |
-| cut; Align All, reference R1: R2 | not placed | not placed |
-| cut; Align All, reference R1: R3 | 91.61° / 30.29 mm, Good, no flag, not offered, **wrong, settled** | not placed |
-| cut; Align All, reference R2: R1 | not placed | not placed |
-| cut; Align All, reference R2: R3 | not placed | not placed |
-| cut; Align All, reference R3: R1 | 91.61° / 28.33 mm, Uncertain, no flag, not offered, wrong | not placed |
-| cut; Align All, reference R3: R2 | not placed | not placed |
-| cut+sor; Align All, reference R1: R2 | not placed | not placed |
-| cut+sor; Align All, reference R1: R3 | not placed | not placed |
-| cut+sor; Align All, reference R2: R1 | not placed | not placed |
-| cut+sor; Align All, reference R2: R3 | not placed | not placed |
-| cut+sor; Align All, reference R3: R1 | not placed | not placed |
-| cut+sor; Align All, reference R3: R2 | not placed | not placed |
-| part; Align All, reference R1: R2 | 178.99° / 25.27 mm, Good, no flag, not offered, **wrong, settled** | 0.09° / 0.04 mm, Good, no flag, offered, **right** |
-| part; Align All, reference R1: R3 | 179.02° / 22.47 mm, Uncertain, no flag, not offered, wrong | 0.05° / 0.04 mm, Good, no flag, offered, **right** |
-| part; Align All, reference R2: R1 | 178.99° / 24.66 mm, Poor, no flag, not offered, wrong | 0.09° / 0.04 mm, Uncertain, no flag, offered, **right** |
-| part; Align All, reference R2: R3 | 0.03° / 0.01 mm, Uncertain, no flag, offered, **right** | 0.03° / 0.01 mm, Good, no flag, offered, **right** |
-| part; Align All, reference R3: R1 | 179.02° / 24.66 mm, Poor, no flag, not offered, wrong | 0.05° / 0.05 mm, Uncertain, no flag, offered, **right** |
-| part; Align All, reference R3: R2 | 0.03° / 0.01 mm, Good, no flag, offered, **right** | 0.03° / 0.01 mm, Good, no flag, offered, **right** |
-| part+sor; Align All, reference R1: R2 | 179.88° / 25.27 mm, Good, no flag, not offered, **wrong, settled** | 0.10° / 0.04 mm, Good, no flag, offered, **right** |
-| part+sor; Align All, reference R1: R3 | 179.90° / 22.46 mm, Uncertain, no flag, not offered, wrong | 0.08° / 0.04 mm, Good, no flag, offered, **right** |
-| part+sor; Align All, reference R2: R1 | 179.88° / 24.67 mm, Poor, no flag, not offered, wrong | 0.10° / 0.04 mm, Uncertain, no flag, offered, **right** |
-| part+sor; Align All, reference R2: R3 | 0.02° / 0.02 mm, Uncertain, no flag, offered, **right** | 0.02° / 0.02 mm, Good, no flag, offered, **right** |
-| part+sor; Align All, reference R3: R1 | 179.90° / 24.68 mm, Poor, no flag, not offered, wrong | 0.08° / 0.05 mm, Uncertain, no flag, offered, **right** |
-| part+sor; Align All, reference R3: R2 | 0.02° / 0.02 mm, Good, no flag, offered, **right** | 0.02° / 0.02 mm, Good, no flag, offered, **right** |
+| auto R2 to R1 | 179.74° / 25.28 mm, Good, ambiguous 0.71, not offered, 6.1 s, wrong | 179.35° / 101.72 mm, Uncertain, no flag, not offered, 5.7 s, wrong |
+| auto R3 to R1 | 91.56° / 30.39 mm, Good, no flag, not offered, 8.5 s, **wrong, settled** | 91.58° / 30.52 mm, Poor, no flag, not offered, 7.5 s, wrong |
+| auto R3 to R2 | 103.11° / 63.28 mm, Uncertain, ambiguous 0.86, not offered, 11.7 s, wrong | 132.22° / 69.64 mm, Good, ambiguous 0.72, not offered, 7.2 s, wrong |
+| cut R2 to R1 | 175.20° / 60.51 mm, Uncertain, no flag, not offered, 3.1 s, wrong | 175.20° / 60.51 mm, Uncertain, no flag, not offered, 3.0 s, wrong |
+| cut R3 to R1 | 91.64° / 30.54 mm, Good, no flag, not offered, 8.1 s, **wrong, settled** | 91.69° / 30.74 mm, Poor, no flag, not offered, 7.1 s, wrong |
+| cut R3 to R2 | 172.92° / 109.08 mm, Poor, no flag, not offered, 4.4 s, wrong | 172.92° / 109.08 mm, Poor, no flag, not offered, 4.2 s, wrong |
+| cut+sor R2 to R1 | 179.51° / 79.29 mm, Good, ambiguous 1.00, not offered, 3.1 s, wrong | 179.51° / 79.29 mm, Good, ambiguous 1.00, not offered, 2.8 s, wrong |
+| cut+sor R3 to R1 | 91.49° / 30.31 mm, Good, no flag, not offered, 54.4 s, wrong | 174.68° / 100.71 mm, Poor, no flag, not offered, 55.1 s, wrong |
+| cut+sor R3 to R2 | 106.40° / 48.97 mm, Poor, no flag, not offered, 5.5 s, wrong | 106.40° / 48.97 mm, Poor, no flag, not offered, 5.4 s, wrong |
+| part R2 to R1 | 178.99° / 25.27 mm, Good, no flag, not offered, 1.9 s, **wrong, settled** | 0.27° / 0.15 mm, Uncertain, no flag, offered, 2.6 s, **right** |
+| part R3 to R1 | 0.05° / 0.04 mm, Good, no flag, offered, 2.4 s, **right** | 0.05° / 0.04 mm, Good, no flag, offered, 2.1 s, **right** |
+| part R3 to R2 | 0.03° / 0.01 mm, Good, no flag, offered, 2.5 s, **right** | 0.03° / 0.01 mm, Good, no flag, offered, 2.3 s, **right** |
+| part+sor R2 to R1 | 179.88° / 25.27 mm, Good, no flag, not offered, 1.9 s, **wrong, settled** | 0.27° / 0.16 mm, Uncertain, ambiguous 0.76, offered, 2.7 s, **right** |
+| part+sor R3 to R1 | 0.08° / 0.04 mm, Good, no flag, offered, 2.2 s, **right** | 0.08° / 0.04 mm, Good, no flag, offered, 2.0 s, **right** |
+| part+sor R3 to R2 | 0.02° / 0.02 mm, Good, no flag, offered, 2.4 s, **right** | 0.02° / 0.02 mm, Good, no flag, offered, 2.4 s, **right** |
+| fused R2_fused to R1 | 178.70° / 58.65 mm, Good, ambiguous 0.87, not offered, 8.0 s, wrong | 179.63° / 27.15 mm, Good, ambiguous 0.97, not offered, 3.6 s, wrong |
+| fused R3_fused to R1 | 12.59° / 6.87 mm, Poor, no flag, not offered, 7.3 s, wrong | 12.59° / 6.87 mm, Poor, no flag, not offered, 6.6 s, wrong |
+| fused R3_fused to R2_fused | 133.86° / 90.81 mm, Uncertain, ambiguous 1.00, not offered, 10.2 s, wrong | 179.49° / 50.70 mm, Uncertain, no flag, not offered, 9.4 s, wrong |
+| auto R1 to R2+R3 | 91.68° / 28.38 mm, Uncertain, no flag, not offered, 22.8 s, wrong | 90.10° / 27.06 mm, Poor, no flag, not offered, 23.5 s, wrong |
+| auto R2 to R3+R1 | 134.58° / 71.04 mm, Uncertain, ambiguous 0.82, not offered, 18.7 s, wrong | 134.58° / 71.04 mm, Uncertain, ambiguous 0.82, not offered, 20.5 s, wrong |
+| auto R3 to R1+R2 | 28.16° / 16.33 mm, Poor, no flag, not offered, 20.8 s, wrong | 28.16° / 16.33 mm, Poor, no flag, not offered, 19.3 s, wrong |
+| cut R1 to R2+R3 | 92.22° / 29.10 mm, Uncertain, no flag, not offered, 39.8 s, wrong | 92.22° / 29.10 mm, Poor, no flag, not offered, 39.2 s, wrong |
+| cut R2 to R3+R1 | 39.82° / 65.10 mm, Uncertain, no flag, not offered, 9.3 s, wrong | 39.82° / 65.10 mm, Uncertain, no flag, not offered, 8.5 s, wrong |
+| cut R3 to R1+R2 | 91.56° / 30.45 mm, Good, no flag, not offered, 9.3 s, **wrong, settled** | 91.56° / 30.45 mm, Poor, no flag, not offered, 8.3 s, wrong |
+| cut+sor R1 to R2+R3 | 89.99° / 25.88 mm, Uncertain, ambiguous 0.80, not offered, 31.1 s, wrong | 88.43° / 21.76 mm, Poor, no flag, not offered, 29.8 s, wrong |
+| cut+sor R2 to R3+R1 | 44.05° / 51.07 mm, Good, no flag, not offered, 8.9 s, wrong | 44.05° / 51.07 mm, Poor, no flag, not offered, 7.8 s, wrong |
+| cut+sor R3 to R1+R2 | 91.43° / 30.14 mm, Good, no flag, not offered, 9.5 s, **wrong, settled** | 88.51° / 23.42 mm, Poor, no flag, not offered, 7.7 s, wrong |
+| part R1 to R2+R3 | 0.17° / 0.06 mm, Uncertain, no flag, offered, 5.4 s, **right** | 0.17° / 0.06 mm, Uncertain, no flag, offered, 5.5 s, **right** |
+| part R2 to R3+R1 | 0.02° / 0.04 mm, Good, no flag, offered, 3.6 s, **right** | 0.02° / 0.04 mm, Good, no flag, offered, 3.7 s, **right** |
+| part R3 to R1+R2 | 0.03° / 0.05 mm, Good, no flag, offered, 3.4 s, **right** | 0.03° / 0.05 mm, Good, no flag, offered, 2.8 s, **right** |
+| part+sor R1 to R2+R3 | 0.19° / 0.09 mm, Uncertain, no flag, offered, 5.4 s, **right** | 0.19° / 0.09 mm, Uncertain, no flag, offered, 5.2 s, **right** |
+| part+sor R2 to R3+R1 | 0.04° / 0.04 mm, Good, no flag, offered, 3.6 s, **right** | 0.04° / 0.04 mm, Good, no flag, offered, 3.3 s, **right** |
+| part+sor R3 to R1+R2 | 0.06° / 0.04 mm, Good, no flag, offered, 3.6 s, **right** | 0.06° / 0.04 mm, Good, no flag, offered, 2.8 s, **right** |
+| auto; Align All, reference R1: R2 | not placed, 57.5 s | not placed, 54.2 s |
+| auto; Align All, reference R1: R3 | 91.56° / 30.39 mm, Good, no flag, not offered, 57.5 s, **wrong, settled** | not placed, 54.2 s |
+| auto; Align All, reference R2: R1 | not placed, 56.2 s | not placed, 50.7 s |
+| auto; Align All, reference R2: R3 | not placed, 56.2 s | not placed, 50.7 s |
+| auto; Align All, reference R3: R1 | 91.56° / 28.46 mm, Uncertain, no flag, not offered, 57.0 s, wrong | not placed, 52.7 s |
+| auto; Align All, reference R3: R2 | not placed, 57.0 s | not placed, 52.7 s |
+| cut; Align All, reference R1: R2 | not placed, 50.2 s | not placed, 45.5 s |
+| cut; Align All, reference R1: R3 | 91.61° / 30.29 mm, Good, no flag, not offered, 50.2 s, **wrong, settled** | not placed, 45.5 s |
+| cut; Align All, reference R2: R1 | not placed, 48.6 s | not placed, 45.6 s |
+| cut; Align All, reference R2: R3 | not placed, 48.6 s | not placed, 45.6 s |
+| cut; Align All, reference R3: R1 | 91.61° / 28.33 mm, Uncertain, no flag, not offered, 48.7 s, wrong | not placed, 45.9 s |
+| cut; Align All, reference R3: R2 | not placed, 48.7 s | not placed, 45.9 s |
+| cut+sor; Align All, reference R1: R2 | not placed, 50.9 s | not placed, 47.0 s |
+| cut+sor; Align All, reference R1: R3 | not placed, 50.9 s | not placed, 47.0 s |
+| cut+sor; Align All, reference R2: R1 | not placed, 50.2 s | not placed, 45.9 s |
+| cut+sor; Align All, reference R2: R3 | not placed, 50.2 s | not placed, 45.9 s |
+| cut+sor; Align All, reference R3: R1 | not placed, 52.2 s | not placed, 48.1 s |
+| cut+sor; Align All, reference R3: R2 | not placed, 52.2 s | not placed, 48.1 s |
+| part; Align All, reference R1: R2 | 178.99° / 25.27 mm, Good, no flag, not offered, 9.3 s, **wrong, settled** | 0.09° / 0.04 mm, Good, no flag, offered, 9.4 s, **right** |
+| part; Align All, reference R1: R3 | 179.02° / 22.47 mm, Uncertain, no flag, not offered, 9.3 s, wrong | 0.05° / 0.04 mm, Good, no flag, offered, 9.4 s, **right** |
+| part; Align All, reference R2: R1 | 178.99° / 24.66 mm, Poor, no flag, not offered, 9.3 s, wrong | 0.09° / 0.04 mm, Uncertain, no flag, offered, 9.7 s, **right** |
+| part; Align All, reference R2: R3 | 0.03° / 0.01 mm, Uncertain, no flag, offered, 9.3 s, **right** | 0.03° / 0.01 mm, Good, no flag, offered, 9.7 s, **right** |
+| part; Align All, reference R3: R1 | 179.02° / 24.66 mm, Poor, no flag, not offered, 9.4 s, wrong | 0.05° / 0.05 mm, Uncertain, no flag, offered, 8.9 s, **right** |
+| part; Align All, reference R3: R2 | 0.03° / 0.01 mm, Good, no flag, offered, 9.4 s, **right** | 0.03° / 0.01 mm, Good, no flag, offered, 8.9 s, **right** |
+| part+sor; Align All, reference R1: R2 | 179.88° / 25.27 mm, Good, no flag, not offered, 10.1 s, **wrong, settled** | 0.10° / 0.04 mm, Good, no flag, offered, 9.9 s, **right** |
+| part+sor; Align All, reference R1: R3 | 179.90° / 22.46 mm, Uncertain, no flag, not offered, 10.1 s, wrong | 0.08° / 0.04 mm, Good, no flag, offered, 9.9 s, **right** |
+| part+sor; Align All, reference R2: R1 | 179.88° / 24.67 mm, Poor, no flag, not offered, 9.8 s, wrong | 0.10° / 0.04 mm, Uncertain, no flag, offered, 9.5 s, **right** |
+| part+sor; Align All, reference R2: R3 | 0.02° / 0.02 mm, Uncertain, no flag, offered, 9.8 s, **right** | 0.02° / 0.02 mm, Good, no flag, offered, 9.5 s, **right** |
+| part+sor; Align All, reference R3: R1 | 179.90° / 24.68 mm, Poor, no flag, not offered, 9.6 s, wrong | 0.08° / 0.05 mm, Uncertain, no flag, offered, 9.2 s, **right** |
+| part+sor; Align All, reference R3: R2 | 0.02° / 0.02 mm, Good, no flag, offered, 9.6 s, **right** | 0.02° / 0.02 mm, Good, no flag, offered, 9.2 s, **right** |
 
 - **Cleaned to the part (`part`, `part+sor`): every run is right**, in Align Pass, onto the other two
   scans, and in Align All with each reference. Worst case 0.27° / 0.16 mm. In Align All all three
@@ -230,7 +231,7 @@ ambiguous. `shell_three_pass` 2 was settled at 177° and now lands at 0.8° / 1.
 
 ### Does the evidence separate right from wrong?
 
-Every placement with at least 0.3 of the best score, over all test pairs. "Right" includes the
+Every placement with at least 0.3 of the best score, over all test pairs (measured on `5891257`). "Right" includes the
 reference pose itself. "Stands over" is `estimated_conflict`; from 0.06 a result is not Good, from
 0.15 it is Poor.
 
@@ -276,7 +277,7 @@ reference pose itself. "Stands over" is `estimated_conflict`; from 0.06 a result
 
 ## 6. Checks
 
-All on the final code (`5891257`; the later commits change one test label and this report), release build, with both test sets:
+All on the final code (`87141bf`; the later commits change only this report), release build, with both test sets:
 
 | Test | Result |
 | --- | --- |
@@ -332,9 +333,63 @@ reference checks of `real_data_scraper` pass on the base: they are guards.
 
 ### Timing
 
-Being measured on a quiet machine; follows.
+Medians, both sides alternating on an otherwise idle 6-core sandbox; base is `da421f5`, now is `87141bf`.
 
-Whole shell scenes with their tables left in (one run per pair, CPU seconds, base and now side by side): S1-S2 256 and
+| Pair | Base s | Now s | Change | CPU change | Samples each |
+| --- | --- | --- | --- | --- | --- |
+| auto R2 R1 | 6.07 | 5.68 | -6 % | -9 % | 3 |
+| auto R3 R1 | 8.52 | 7.49 | -12 % | -14 % | 8 |
+| auto R3 R2 | 11.70 | 7.16 | -39 % | -45 % | 3 |
+| cut+sor R2 R1 | 3.07 | 2.82 | -8 % | -6 % | 5 |
+| cut+sor R3 R1 | 54.42 | 55.14 | +1 % | +1 % | 3 |
+| cut+sor R3 R2 | 5.51 | 5.41 | -2 % | -2 % | 3 |
+| cut R2 R1 | 3.15 | 3.01 | -4 % | -2 % | 5 |
+| cut R3 R1 | 8.08 | 7.14 | -12 % | -13 % | 3 |
+| cut R3 R2 | 4.42 | 4.16 | -6 % | -5 % | 5 |
+| fused R2 R1 | 8.01 | 3.62 | -55 % | -56 % | 3 |
+| fused R3 R1 | 7.30 | 6.61 | -9 % | -7 % | 3 |
+| fused R3 R2 | 10.25 | 9.40 | -8 % | -11 % | 3 |
+| part+sor R2 R1 | 1.88 | 2.71 | +44 % | +65 % | 5 |
+| part+sor R3 R1 | 2.18 | 1.99 | -9 % | -8 % | 5 |
+| part+sor R3 R2 | 2.42 | 2.35 | -3 % | -9 % | 5 |
+| part R2 R1 | 1.90 | 2.58 | +36 % | +40 % | 5 |
+| part R3 R1 | 2.42 | 2.10 | -13 % | -11 % | 5 |
+| part R3 R2 | 2.49 | 2.26 | -9 % | -13 % | 5 |
+| **All scraper pairs** | **143.8** | **131.6** | **-8 %** | | |
+| align pass: solid part, partial overlap (Good, 0.56 of the pass) | 0.69 | 0.69 | +0 % | | 5 |
+| align all: turntable, 5 passes 40 degrees apart (partial overlaps) | 5.10 | 5.19 | +2 % | | 5 |
+| align all: turntable, 4 passes 80 degrees apart | 2.43 | 2.36 | -3 % | | 5 |
+| align pass: VFold sheet 2 mm, bottom -> top | 30.45 | 33.06 | +9 % | | 3 |
+| align pass: VFold sheet 3.7 mm, bottom -> top | 24.27 | 34.96 | +44 % | | 3 |
+| align pass: VFold sheet 6 mm, bottom -> top | 42.44 | 47.40 | +12 % | | 3 |
+| align pass: Dome sheet 3.7 mm, bottom -> top | 30.99 | 33.66 | +9 % | | 3 |
+| align all: V fold sheet, two tops and two bottoms | 92.13 | 96.75 | +5 % | | 3 |
+| align pass: real S2 -> S1 (inside onto outside, rim only) | 123.19 | 120.22 | -2 % | | 3 |
+| align pass: real S3 -> S1 | 13.97 | 12.20 | -13 % | | 3 |
+| align pass: real S3 -> S2 | 15.13 | 9.90 | -35 % | | 3 |
+| align all: real S1, S2, S3 | 100.92 | 98.65 | -2 % | | 3 |
+| align pass: dense solid part, partial overlap | 10.37 | 7.77 | -25 % | | 3 |
+| align all: dense turntable, 5 passes 40 degrees apart | 68.38 | 59.71 | -13 % | | 3 |
+| **All of `wall_timing`** | **560.5** | **562.5** | **+0 %** | | |
+| **Both** | **704.2** | **694.1** | **-1 %** | | |
+
+- **Within 15 %** for every pair of 5 s or more except the `VFold sheet 3.7 mm` row, and for the sum.
+- **That row is noise of the machine.** The same base binary took 24, 24 and 38 s for it, and 30 to 36 s in four earlier
+  rounds. So I timed the sheets again, five times each in close alternation, with CPU seconds:
+
+| Sheet | Base s | Now s | Change | Base CPU s | Now CPU s | CPU change |
+| --- | --- | --- | --- | --- | --- | --- |
+| VFold 2 mm | 35.5 | 34.9 | -2 % | 178 | 174 | -2 % |
+| VFold 3.7 mm | 36.6 | 34.0 | -7 % | 181 | 167 | -8 % |
+| VFold 6 mm | 55.3 | 51.5 | -7 % | 282 | 273 | -3 % |
+| Dome 3.7 mm | 35.5 | 34.4 | -3 % | 177 | 171 | -3 % |
+
+- The part R2 → R1 takes 0.7 to 0.8 s longer (below 5 s), because the wall search now runs for it.
+- An earlier state of the fix (`5891257`) took a quarter to a third longer on the dense solid part. `87141bf` removed that; all
+  placements and verdicts stayed the same.
+- The base does not have the branch's newer `scancraft-slam` (it also checks normals); that alone cost about 4 to 5 % on the dense solid part.
+
+Whole shell scenes with their tables left in (one run per pair on `5891257`, CPU seconds, base and now side by side): S1-S2 256 and
 258, S1-S3 861 and 875, S2-S3 620 and 630.
 
 ## 7. Open
