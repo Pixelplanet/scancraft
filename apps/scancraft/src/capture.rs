@@ -516,7 +516,16 @@ pub fn read(dir: &Path, id: u32) -> Option<CaptureLog> {
             return None;
         }
     };
-    let rows = files::read_tracking_log(&dir.join(files::tracking_log_path(id))).unwrap_or_default();
+    let log_path = dir.join(files::tracking_log_path(id));
+    let rows = match files::read_tracking_log(&log_path) {
+        Ok(rows) => rows,
+        // (Used without its rows, the next save would write an empty log over the file.)
+        Err(e) if log_path.exists() => {
+            log::warn!("the capture record of pass {id} is not used: {}: {e}", log_path.display());
+            return None;
+        }
+        Err(_) => Vec::new(),
+    };
     let calibration = files::read_calibration(&dir.join(files::calibration_dir(id)), &record.calibration);
     let live_masks_path = dir.join(scancraft_io::project::live_mask_path(id));
     let live_masks = if live_masks_path.is_file() {

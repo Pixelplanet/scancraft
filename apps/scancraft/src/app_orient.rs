@@ -661,7 +661,7 @@ impl ScanCraftApp {
         }
         let Some(id) = id else { return Some("Select an imported pass") };
         match self.passes.iter().find(|p| p.id == id) {
-            Some(p) if p.meta.origin.is_imported() && p.surface.is_some() => None,
+            Some(p) if p.meta.origin.is_imported() && p.surface.is_some() => p.cleaning_unread(),
             Some(_) => Some("Only an imported pass can be scaled: a captured pass has its true size"),
             None => Some("Select an imported pass"),
         }

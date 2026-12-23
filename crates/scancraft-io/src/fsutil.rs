@@ -10,25 +10,140 @@ use crate::IoError;
 
 /// Writes `bytes` to `<path>.tmp`, flushes it to disk and renames it over `path`. An interrupted
 /// or failed write leaves the previous `path` untouched (at worst a stray `.tmp` beside it).
+/// Within [`all_or_nothing`] the rename waits until every file of the set is written.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), IoError> {
     atomic_write_with(path, |w| w.write_all(bytes).map_err(IoError::from))
 }
 
 /// [`atomic_write`] for content produced by a writer function.
-pub fn atomic_write_with(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> Result<(), IoError>) -> Result<(), IoError> {
+pub fn atomic_write_with(path: &Path, write: impl FnOnce(&mut BufWriter<OutFile>) -> Result<(), IoError>) -> Result<(), IoError> {
     let tmp = tmp_path(path);
     let result = (|| {
-        let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
+        let mut w = BufWriter::with_capacity(1 << 20, OutFile(File::create(&tmp)?));
         write(&mut w)?;
         let f = w.into_inner().map_err(|e| e.into_error())?;
-        f.sync_all()?;
+        f.0.sync_all()?;
+        if FAIL_AFTER.with(|l| l.get()).is_some() {
+            let len = f.0.metadata()?.len();
+            WRITTEN.with(|w| w.borrow_mut().push((path.to_path_buf(), len)));
+        }
         drop(f);
+        let waits = STAGED.with(|s| match s.borrow_mut().as_mut() {
+            Some(set) => {
+                set.written.retain(|(_, to)| to != path);
+                set.written.push((tmp.clone(), path.to_path_buf()));
+                true
+            }
+            None => false,
+        });
+        if waits {
+            return Ok(());
+        }
         rename_replace(&tmp, path).map_err(IoError::from)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+/// Deletes a file or folder that a save no longer needs; within [`all_or_nothing`] only once
+/// every new file is in place. One that is not there, or cannot be deleted, is no error.
+pub fn remove_after(path: &Path) {
+    let waits = STAGED.with(|s| s.borrow_mut().as_mut().map(|set| set.unused.push(path.to_path_buf())).is_some());
+    if !waits {
+        remove_any(path);
+    }
+}
+
+fn remove_any(path: &Path) {
+    let _ = if path.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
+}
+
+#[derive(Default)]
+struct StagedSet {
+    /// (temporary file, its place), in the order written.
+    written: Vec<(PathBuf, PathBuf)>,
+    unused: Vec<PathBuf>,
+}
+
+thread_local! {
+    static STAGED: std::cell::RefCell<Option<StagedSet>> = const { std::cell::RefCell::new(None) };
+    static FAIL_AFTER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static WRITTEN: std::cell::RefCell<Vec<(PathBuf, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `save`, whose [`atomic_write`]s (on this thread) are all written and flushed beside their
+/// places first and only then renamed into them, in the order written, and whose
+/// [`remove_after`]s come last. A save that fails (a full disk, a lost network drive) or is cut
+/// off while writing leaves every file as it was. A folder made meanwhile stays.
+pub fn all_or_nothing<T>(save: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    // Within another set: part of that one.
+    if STAGED.with(|s| s.borrow().is_some()) {
+        return save();
+    }
+    /// Ends the set on every way out, also a panic: what was not renamed is deleted.
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            if let Some(set) = STAGED.with(|s| s.borrow_mut().take()) {
+                for (tmp, _) in set.written {
+                    let _ = fs::remove_file(tmp);
+                }
+            }
+        }
+    }
+    STAGED.with(|s| *s.borrow_mut() = Some(StagedSet::default()));
+    let clear = Clear;
+    let out = save()?;
+    let mut set = STAGED.with(|s| s.borrow_mut().take()).unwrap_or_default();
+    drop(clear);
+    for i in 0..set.written.len() {
+        let (tmp, to) = &set.written[i];
+        if let Err(e) = rename_replace(tmp, to) {
+            let at = to.display().to_string();
+            for (tmp, _) in set.written.drain(i..) {
+                let _ = fs::remove_file(tmp);
+            }
+            return Err(format!("{at}: {e}"));
+        }
+    }
+    for path in &set.unused {
+        // (Not one that was written after all.)
+        if !set.written.iter().any(|(_, to)| to == path) {
+            remove_any(path);
+        }
+    }
+    Ok(out)
+}
+
+/// The file [`atomic_write_with`] writes to.
+pub struct OutFile(File);
+
+impl Write for OutFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let room = FAIL_AFTER.with(|f| f.get());
+        let Some(room) = room else { return self.0.write(buf) };
+        if room == 0 && !buf.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::StorageFull, "No space left on device (test)"));
+        }
+        let n = self.0.write(&buf[..buf.len().min(room as usize)])?;
+        FAIL_AFTER.with(|f| f.set(Some(room - n as u64)));
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// For tests of saving: [`atomic_write`]s of this thread fail as on a full disk once `bytes` are
+/// written (`None`: never). Returns the files (and their sizes) written completely under the
+/// previous limit, in order.
+#[doc(hidden)]
+pub fn fail_writes_after(bytes: Option<u64>) -> Vec<(PathBuf, u64)> {
+    FAIL_AFTER.with(|f| f.set(bytes));
+    WRITTEN.with(|w| std::mem::take(&mut *w.borrow_mut()))
 }
 
 /// `<path>.tmp`.
@@ -235,6 +350,41 @@ pub fn is_safe_relative(rel: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_set_of_files_is_written_whole_or_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("scancraft-fsutil-set-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("old")).unwrap();
+        fs::write(dir.join("a"), b"old a").unwrap();
+        fs::write(dir.join("old/x"), b"x").unwrap();
+        let save = || {
+            all_or_nothing(|| {
+                atomic_write(&dir.join("a"), b"new a").map_err(|e| e.to_string())?;
+                remove_after(&dir.join("old"));
+                assert_eq!(fs::read(dir.join("a")).unwrap(), b"old a", "nothing is replaced before all is written");
+                assert!(dir.join("old/x").exists());
+                atomic_write(&dir.join("b"), b"new b").map_err(|e| e.to_string())
+            })
+        };
+        for limit in 0..10 {
+            fail_writes_after(Some(limit));
+            let result = save();
+            fail_writes_after(None);
+            assert!(result.is_err(), "{limit} bytes are not enough");
+            let mut names: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+            names.sort();
+            assert_eq!(names, ["a", "old"], "no temporary file is left");
+            assert_eq!(fs::read(dir.join("a")).unwrap(), b"old a");
+        }
+        save().unwrap();
+        assert_eq!((fs::read(dir.join("a")).unwrap(), fs::read(dir.join("b")).unwrap()), (b"new a".to_vec(), b"new b".to_vec()));
+        assert!(!dir.join("old").exists() && !dir.join("b.tmp").exists());
+        // Outside a set each file is in place at once.
+        atomic_write(&dir.join("a"), b"later").unwrap();
+        assert_eq!(fs::read(dir.join("a")).unwrap(), b"later");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn calendar_and_paths() {

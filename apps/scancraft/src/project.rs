@@ -12,6 +12,8 @@ use scancraft_io::project::{self as files, AlignmentRecord, KeyframeRecord, Mark
 use scancraft_slam::{Keyframe, KeyframeData, NoiseConfig, SurfaceFilter, Tracker, TrackerConfig, POSE_LED_MIN_VIEW_SPREAD_MM};
 
 use crate::model::{AlignCheck, KeyframeInfo, SharedTracker};
+use crate::unread::{Part, Unread, UnreadPart};
+use scancraft_io::fsutil;
 
 /// How a pass got its place in the project frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,9 +313,20 @@ pub struct PassMeta {
     /// and keeps detecting (when continued, rebuilt or replayed) as it did, so its recorded poses
     /// are reproduced. `SCANCRAFT_MARKER_LINE_PIECES=keep` makes a new pass start without them.
     pub marker_line_pieces: bool,
+    /// Parts of the saved pass that could not be read when the project was opened: a save keeps
+    /// their files and entries (`crate::unread`).
+    pub unread: Vec<UnreadPart>,
+    /// Entries of the saved `scan_config` this version does not understand (made by a later one):
+    /// written back as they are.
+    pub kept_config: Vec<(String, serde_json::Value)>,
 }
 
 impl PassMeta {
+    /// The unread part `part` of the pass, if it has one.
+    fn unread_part(&self, part: Part) -> Option<&UnreadPart> {
+        self.unread.iter().find(|u| u.part == part)
+    }
+
     /// What a capture that continues this pass starts its model basis from: the saved field and,
     /// on top of it, the masked frames of the pass's recorded gates (a pass saved before the
     /// field has only those; the last update of a worker may also not have reached the field).
@@ -350,6 +363,8 @@ impl PassMeta {
             marker_map: None,
             dense_marker_fusion: scancraft_pipeline::marker_depth_defaults(&scan_config, None).1.is_some(),
             marker_line_pieces: scancraft_pipeline::marker_line_pieces_default(&scan_config),
+            unread: Vec::new(),
+            kept_config: Vec::new(),
             scan_config,
         }
     }
@@ -493,6 +508,8 @@ pub struct ProjectInfo {
     /// out, or the folder was recovered after a crash): closing the tab would delete them, so the
     /// project counts as unsaved until they are in the bundle.
     pub raw_not_in_bundle: bool,
+    /// What of the saved project could not be read when it was opened (a save keeps it).
+    pub unread: Unread,
     /// The processing history saved with the project before it was opened (the steps of this
     /// session are added on save; `ScanCraftApp::history_log`).
     pub history_before: Vec<serde_json::Value>,
@@ -500,7 +517,7 @@ pub struct ProjectInfo {
 
 impl Default for ProjectInfo {
     fn default() -> Self {
-        ProjectInfo { name: "Untitled project".into(), path: None, saved_generation: 0, store: crate::storage::Store::None, proposed: None, notes: String::new(), staging: None, raw_not_in_bundle: false, history_before: Vec::new() }
+        ProjectInfo { name: "Untitled project".into(), path: None, saved_generation: 0, store: crate::storage::Store::None, proposed: None, notes: String::new(), staging: None, raw_not_in_bundle: false, unread: Unread::default(), history_before: Vec::new() }
     }
 }
 
@@ -819,18 +836,12 @@ pub fn mask_path(id: u32) -> String {
 }
 
 /// A pass's marker map: [`files::markers_path`] (optional, like the object labels).
-fn read_markers(dir: &Path, id: u32) -> Vec<PassMarker> {
+fn read_markers(dir: &Path, id: u32) -> Result<Vec<PassMarker>, String> {
     let path = dir.join(files::markers_path(id));
-    if !path.is_file() {
-        return Vec::new();
+    if !path.exists() {
+        return Ok(Vec::new());
     }
-    match files::read_markers(&path) {
-        Ok(records) => records.iter().map(PassMarker::from_record).collect(),
-        Err(e) => {
-            log::warn!("the marker map of pass {id} is not used: {e}");
-            Vec::new()
-        }
-    }
+    files::read_markers(&path).map(|records| records.iter().map(PassMarker::from_record).collect()).map_err(|e| e.to_string())
 }
 
 pub fn cleaned_counts_path(id: u32) -> String {
@@ -866,19 +877,45 @@ struct RgbKeyframeManifestEntry {
     depth_frame_index: u64,
 }
 
-fn write_rgb_keyframes(dir: &Path, id: u32, kfs: &[scancraft_color::RgbKeyframe]) -> Result<(), String> {
+/// The number of a colour picture file written by this app (`view-000012.jpg`, `kf-3.jpg`).
+fn picture_number(name: &str) -> Option<usize> {
+    let digits = name.strip_prefix("kf-").or_else(|| name.strip_prefix("view-"))?.strip_suffix(".jpg")?;
+    digits.bytes().all(|b| b.is_ascii_digit()).then(|| digits.parse().ok())?
+}
+
+/// Writes a pass's colour pictures and their list. A picture that is there already is not
+/// written again, and one with other content is never written over (the list on disk still
+/// names it until the save is complete): the new one gets a free number. `unread`: pictures (or
+/// the whole list) that could not be read; they stay.
+fn write_rgb_keyframes(dir: &Path, id: u32, kfs: &[scancraft_color::RgbKeyframe], unread: Option<&UnreadPart>) -> Result<(), String> {
     let rgb_dir = dir.join(rgb_dir_rel(id));
-    if kfs.is_empty() {
-        let _ = std::fs::remove_dir_all(&rgb_dir);
+    let list_unread = unread.is_some_and(|u| u.entries.is_empty());
+    let kept = unread.map(|u| u.entries.as_slice()).unwrap_or_default();
+    if kfs.is_empty() && kept.is_empty() {
+        if !list_unread {
+            fsutil::remove_after(&rgb_dir);
+        }
         return Ok(());
     }
     std::fs::create_dir_all(&rgb_dir).map_err(|e| e.to_string())?;
-    let mut entries = Vec::with_capacity(kfs.len());
+    let on_disk: Vec<String> = std::fs::read_dir(&rgb_dir).map_err(|e| e.to_string())?.flatten().filter_map(|f| f.file_name().to_str().map(str::to_string)).collect();
+    let mut active: std::collections::HashSet<String> = kept.iter().filter_map(|e| e.get("jpeg_file")?.as_str().map(str::to_string)).collect();
+    let mut free = on_disk.iter().chain(&active).filter_map(|n| picture_number(n)).max().map_or(0, |n| n + 1).max(kfs.len());
+    let mut entries = Vec::with_capacity(kfs.len() + kept.len());
     // Recorder ids restart at zero on Continue. The manifest index is pass-wide.
     for (index, kf) in kfs.iter().enumerate() {
-        let jpeg_file = format!("view-{index:06}.jpg");
-        std::fs::write(rgb_dir.join(&jpeg_file), &*kf.jpeg).map_err(|e| e.to_string())?;
-        entries.push(RgbKeyframeManifestEntry {
+        let mut jpeg_file = format!("view-{index:06}.jpg");
+        let path = rgb_dir.join(&jpeg_file);
+        let same = std::fs::metadata(&path).is_ok_and(|m| m.len() == kf.jpeg.len() as u64) && std::fs::read(&path).is_ok_and(|b| b == **kf.jpeg);
+        if !same {
+            if path.exists() || active.contains(&jpeg_file) {
+                jpeg_file = format!("view-{free:06}.jpg");
+                free += 1;
+            }
+            fsutil::atomic_write(&rgb_dir.join(&jpeg_file), &kf.jpeg).map_err(|e| e.to_string())?;
+        }
+        active.insert(jpeg_file.clone());
+        let entry = RgbKeyframeManifestEntry {
             id: kf.id,
             timestamp_ms: kf.timestamp_ms,
             jpeg_file,
@@ -889,41 +926,57 @@ fn write_rgb_keyframes(dir: &Path, id: u32, kfs: &[scancraft_color::RgbKeyframe]
             camera_pose: kf.camera_pose,
             sharpness: kf.sharpness,
             depth_frame_index: kf.depth_frame_index,
-        });
+        };
+        entries.push(serde_json::to_value(entry).map_err(|e| e.to_string())?);
     }
+    entries.extend(kept.iter().cloned());
     let json = serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join(rgb_manifest_rel(id)), json).map_err(|e| e.to_string())?;
+    fsutil::atomic_write(&dir.join(rgb_manifest_rel(id)), json.as_bytes()).map_err(|e| e.to_string())?;
     // Only retire recorder-owned names after the replacement manifest exists.
-    let active: std::collections::HashSet<_> = entries.iter().map(|e| e.jpeg_file.as_str()).collect();
-    for file in std::fs::read_dir(&rgb_dir).map_err(|e| e.to_string())? {
-        let file = file.map_err(|e| e.to_string())?;
-        let name = file.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let number = name.strip_prefix("kf-").or_else(|| name.strip_prefix("view-")).and_then(|s| s.strip_suffix(".jpg"));
-        if number.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) && !active.contains(name) {
-            std::fs::remove_file(file.path()).map_err(|e| e.to_string())?;
-        }
+    for name in on_disk.iter().filter(|n| !list_unread && picture_number(n).is_some() && !active.contains(*n)) {
+        fsutil::remove_after(&rgb_dir.join(name));
     }
     Ok(())
 }
 
-fn read_rgb_keyframes(dir: &Path, manifest_rel: &str) -> Result<Vec<scancraft_color::RgbKeyframe>, String> {
-    let manifest_path = files::resolve(dir, manifest_rel).map_err(|e| e.to_string())?;
-    let rgb_dir = manifest_path.parent().ok_or_else(|| "invalid RGB manifest path".to_string())?;
-    let json = std::fs::read_to_string(&manifest_path).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
-    let entries: Vec<RgbKeyframeManifestEntry> = serde_json::from_str(&json).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+/// Why colour pictures were not read.
+enum ColourError {
+    /// The project names a file outside its folder: it is not opened.
+    Outside(String),
+    Unread(String),
+}
+
+/// The pass's colour pictures, and the list entries of those that could not be read.
+fn read_rgb_keyframes(dir: &Path, manifest_rel: &str) -> Result<(Vec<scancraft_color::RgbKeyframe>, Vec<serde_json::Value>), ColourError> {
+    let outside = |e: scancraft_io::IoError| ColourError::Outside(e.to_string());
+    let manifest_path = files::resolve(dir, manifest_rel).map_err(outside)?;
+    let rgb_dir = manifest_path.parent().ok_or_else(|| ColourError::Outside("invalid RGB manifest path".to_string()))?;
+    let json = std::fs::read_to_string(&manifest_path).map_err(|e| ColourError::Unread(format!("{}: {e}", manifest_path.display())))?;
+    let entries: Vec<serde_json::Value> = serde_json::from_str(&json).map_err(|e| ColourError::Unread(format!("{}: {e}", manifest_path.display())))?;
+    let mut unread = Vec::new();
     let mut out = Vec::with_capacity(entries.len());
     // A previous writer reused filenames. Only the last pose can belong
     // to the JPEG left on disk. Keep the geometry usable without ghost views.
     let mut seen = std::collections::HashSet::new();
-    for e in entries.into_iter().rev() {
+    for value in entries.into_iter().rev() {
+        let Ok(e) = serde_json::from_value::<RgbKeyframeManifestEntry>(value.clone()) else {
+            unread.push(value);
+            continue;
+        };
         if !seen.insert(e.jpeg_file.clone()) {
             log::warn!("Duplicate RGB file in a continued pass. Skipping an overwritten view.");
             continue;
         }
         // (Inside the pass's colour folder, as the manifest itself.)
-        let jpeg_path = files::resolve(rgb_dir, &e.jpeg_file).map_err(|e| e.to_string())?;
-        let jpeg = std::fs::read(&jpeg_path).map_err(|err| format!("{}: {err}", jpeg_path.display()))?;
+        let jpeg_path = files::resolve(rgb_dir, &e.jpeg_file).map_err(outside)?;
+        let jpeg = match std::fs::read(&jpeg_path) {
+            Ok(b) if !b.is_empty() => b,
+            other => {
+                log::warn!("{} not read: {}", jpeg_path.display(), other.err().map_or("it is empty".into(), |e| e.to_string()));
+                unread.push(value);
+                continue;
+            }
+        };
         out.push(scancraft_color::RgbKeyframe {
             id: e.id,
             timestamp_ms: e.timestamp_ms,
@@ -938,7 +991,8 @@ fn read_rgb_keyframes(dir: &Path, manifest_rel: &str) -> Result<Vec<scancraft_co
         });
     }
     out.reverse();
-    Ok(out)
+    unread.reverse();
+    Ok((out, unread))
 }
 
 /// Key in a pass's free-form `scan_config` JSON that says where the pass came from. Projects
@@ -956,25 +1010,72 @@ fn scan_config_json(p: &StoredPass) -> serde_json::Value {
     if let (Some(origin), Some(map)) = (origin, value.as_object_mut()) {
         map.insert(ORIGIN_KEY.into(), origin);
     }
-    if let (true, Some(map)) = (p.edit.is_some(), value.as_object_mut()) {
-        map.insert(CLEANED_KEY.into(), serde_json::json!(cleaned_path(p.id)));
-    }
-    if let (false, Some(map)) = (p.rgb_keyframes.is_empty(), value.as_object_mut()) {
-        map.insert(RGB_KEYFRAMES_KEY.into(), serde_json::json!(rgb_manifest_rel(p.id)));
+    if let Some(map) = value.as_object_mut() {
+        for (key, stored) in &p.meta.kept_config {
+            // A value this version cannot read goes back in place of the default used for it; a
+            // setting it does not know is added.
+            let understood = || {
+                let mut with = map.clone();
+                with.insert(key.clone(), stored.clone());
+                serde_json::from_value::<ScanConfig>(with.into()).is_ok()
+            };
+            if !map.contains_key(key) || !understood() {
+                map.insert(key.clone(), stored.clone());
+            }
+        }
+        // (Entries of files that could not be read first: a new file replaces its entry.)
+        for (key, stored) in p.meta.unread.iter().filter_map(|u| u.entry.clone()) {
+            map.insert(key, stored);
+        }
+        if p.edit.is_some() {
+            map.insert(CLEANED_KEY.into(), serde_json::json!(cleaned_path(p.id)));
+        }
+        if !p.rgb_keyframes.is_empty() {
+            map.insert(RGB_KEYFRAMES_KEY.into(), serde_json::json!(rgb_manifest_rel(p.id)));
+        }
     }
     value
+}
+
+/// A pass's saved settings, read one by one when they cannot be read as a whole (made by a later
+/// version): what this version does not understand keeps its default and is returned with the
+/// settings it does not know, to be saved again as it is ([`PassMeta::kept_config`]).
+fn read_scan_config(stored: &serde_json::Value) -> (ScanConfig, Vec<(String, serde_json::Value)>, Vec<String>) {
+    let (Some(map), Ok(serde_json::Value::Object(mut known))) = (stored.as_object(), serde_json::to_value(ScanConfig::default())) else {
+        return (serde_json::from_value(stored.clone()).unwrap_or_default(), Vec::new(), Vec::new());
+    };
+    let own = [ORIGIN_KEY, CLEANED_KEY, RGB_KEYFRAMES_KEY];
+    let mut kept: Vec<(String, serde_json::Value)> = map.iter().filter(|(k, _)| !known.contains_key(*k) && !own.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+    if let Ok(config) = serde_json::from_value(stored.clone()) {
+        return (config, kept, Vec::new());
+    }
+    let mut odd = Vec::new();
+    for (k, v) in map {
+        let before = known.insert(k.clone(), v.clone());
+        if serde_json::from_value::<ScanConfig>(known.clone().into()).is_err() {
+            match before {
+                Some(b) => known.insert(k.clone(), b),
+                None => known.remove(k),
+            };
+            odd.push(k.clone());
+            if !kept.iter().any(|(q, _)| q == k) {
+                kept.push((k.clone(), v.clone()));
+            }
+        }
+    }
+    (serde_json::from_value(known.into()).unwrap_or_default(), kept, odd)
 }
 
 /// Writes a cleaned surface and its observation counts.
 fn write_cleaned(dir: &Path, id: u32, edit: &PointCloud) -> Result<(), String> {
     write_surface(&dir.join(cleaned_path(id)), edit)?;
     let bytes: Vec<u8> = edit.points.iter().flat_map(|p| observations(p).to_le_bytes()).collect();
-    std::fs::write(dir.join(cleaned_counts_path(id)), bytes).map_err(|e| e.to_string())
+    fsutil::atomic_write(&dir.join(cleaned_counts_path(id)), &bytes).map_err(|e| e.to_string())
 }
 
 /// Reads a cleaned surface; without a matching counts file every point counts as a fused one.
 fn read_cleaned(dir: &Path, id: u32, file: &str) -> Result<PointCloud, String> {
-    let mut cloud = read_surface(&files::resolve(dir, file).map_err(|e| e.to_string())?)?;
+    let mut cloud = read_surface(&dir.join(file))?;
     let counts = std::fs::read(dir.join(cleaned_counts_path(id))).ok().filter(|b| b.len() == cloud.len() * 4);
     for (i, p) in cloud.points.iter_mut().enumerate() {
         p.confidence = match &counts {
@@ -1022,8 +1123,20 @@ pub fn save(dir: &Path, project: &StoredProject) -> Result<(), String> {
 /// [`save`]; when `dir` holds no project yet (the project moves there), the fields this version
 /// does not know come from the project at `previous` (where it was until now).
 pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path>) -> Result<(), String> {
+    save_keeping(dir, project, previous, &Unread::default())
+}
+
+/// [`save_carrying`] of a project of which `unread` could not be read when it was opened: those
+/// files and their entries stay (and are copied from `previous` into another folder). All files
+/// are written first and put in place together, the ones no longer used are removed last: a save
+/// that fails leaves the project in `dir` as it was.
+pub fn save_keeping(dir: &Path, project: &StoredProject, previous: Option<&Path>, unread: &Unread) -> Result<(), String> {
+    fsutil::all_or_nothing(|| write_project(dir, project, previous, unread))
+}
+
+fn write_project(dir: &Path, project: &StoredProject, previous: Option<&Path>, unread: &Unread) -> Result<(), String> {
     let e = |e: scancraft_io::IoError| e.to_string();
-    let passes = project
+    let mut passes: Vec<PassRecord> = project
         .passes
         .iter()
         .map(|p| PassRecord {
@@ -1046,7 +1159,12 @@ pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path
             raw_recording: p.meta.raw_recording.clone(),
             table_cut: p.meta.table_cut.as_ref().map(table_cut_record),
             other: {
-                let mut other = object_set_fields(p.meta.object_set, p.edit.as_deref(), &whole_pass_basis(p.frames, p.keyframes.iter().filter(|k| !k.discarded).count(), p.surface.as_ref().map_or(0, |s| s.points.len())));
+                let mut other = if p.edit.is_none() && p.meta.unread_part(Part::Cleaned).is_some() {
+                    // They belong to the cleaned surface that was not read: carried over with it.
+                    serde_json::Map::new()
+                } else {
+                    object_set_fields(p.meta.object_set, p.edit.as_deref(), &whole_pass_basis(p.frames, p.keyframes.iter().filter(|k| !k.discarded).count(), p.surface.as_ref().map_or(0, |s| s.points.len())))
+                };
                 other.insert(PLACEMENT_DOUBT_FIELD.to_string(), placement_doubt_value(p.meta.alignment, &p.meta.transform));
                 other.insert(ALIGN_CHECK_FIELD.to_string(), align_check_value(p.meta.alignment, &p.meta.transform));
                 other.insert(THROUGH_WALL_FIELD.to_string(), through_wall_value(p.meta.alignment, &p.meta.transform));
@@ -1072,22 +1190,30 @@ pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path
             },
         })
         .collect();
+    for r in unread.passes.iter().filter(|r| !project.passes.iter().any(|p| p.id == r.id)) {
+        let at = passes.iter().position(|p| p.id > r.id).unwrap_or(passes.len());
+        passes.insert(at, r.clone());
+    }
     for p in &project.passes {
+        let missing = |part: Part| p.meta.unread_part(part).is_some();
         if let Some(surface) = &p.surface {
             write_surface(&dir.join(surface_path(p.id)), surface)?;
         }
         match &p.edit {
             Some(edit) => write_cleaned(dir, p.id, edit)?,
+            None if missing(Part::Cleaned) => {}
             None => {
-                let _ = std::fs::remove_file(dir.join(cleaned_path(p.id)));
-                let _ = std::fs::remove_file(dir.join(cleaned_counts_path(p.id)));
+                fsutil::remove_after(&dir.join(cleaned_path(p.id)));
+                fsutil::remove_after(&dir.join(cleaned_counts_path(p.id)));
             }
         }
-        write_rgb_keyframes(dir, p.id, &p.rgb_keyframes)?;
+        write_rgb_keyframes(dir, p.id, &p.rgb_keyframes, p.meta.unread_part(Part::Colour))?;
         let views_file = dir.join(files::views_path(p.id));
         let views: Vec<files::KeyframeViewRecord> = p.keyframes.iter().filter_map(to_view_record).collect();
-        if views.is_empty() {
-            let _ = std::fs::remove_file(&views_file);
+        if missing(Part::Views) && !p.keyframes.iter().any(|k| k.view.is_some()) {
+            // Left as it is: nothing newer to put in its place.
+        } else if views.is_empty() {
+            fsutil::remove_after(&views_file);
         } else {
             if let Some(parent) = views_file.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -1101,10 +1227,10 @@ pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path
                     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
                 // Atomic (a crash keeps the old file): the mask holds the surfel positions and is large.
-                scancraft_io::fsutil::atomic_write(&path, &mask.to_bytes()).map_err(|e| e.to_string())?;
+                fsutil::atomic_write(&path, &mask.to_bytes()).map_err(|e| e.to_string())?;
             }
             None => {
-                let _ = std::fs::remove_file(dir.join(mask_path(p.id)));
+                fsutil::remove_after(&dir.join(mask_path(p.id)));
             }
         }
         if let Some(capture) = &p.meta.capture {
@@ -1114,13 +1240,14 @@ pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path
         let marker_map = dir.join(marker_map_path(p.id));
         match &p.meta.marker_map {
             Some(map) => write_marker_map(&marker_map, map)?,
-            None => {
-                let _ = std::fs::remove_file(&marker_map);
-            }
+            None if missing(Part::MarkerMap) => {}
+            None => fsutil::remove_after(&marker_map),
         }
         let markers = dir.join(files::markers_path(p.id));
         if p.markers.is_empty() {
-            let _ = std::fs::remove_file(markers);
+            if !missing(Part::Markers) {
+                fsutil::remove_after(&markers);
+            }
         } else {
             let records: Vec<MarkerRecord> = p.markers.iter().map(PassMarker::record).collect();
             files::write_markers(&markers, &records).map_err(|e| e.to_string())?;
@@ -1128,13 +1255,6 @@ pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path
     }
     let mut outputs = Vec::new();
     std::fs::create_dir_all(dir.join("outputs")).map_err(|e| e.to_string())?;
-    // Outputs that no longer exist are removed so an opened project shows what was saved.
-    // The old project-wide cleaned cloud is never written again.
-    for (file, present) in [(MERGED_FILE, project.merged.is_some()), (CLEANED_FILE, false), (MESH_FILE, project.mesh.is_some())] {
-        if !present {
-            let _ = std::fs::remove_file(dir.join(file));
-        }
-    }
     if let Some((cloud, from)) = &project.merged {
         scancraft_io::save_ply_binary(cloud, dir.join(MERGED_FILE)).map_err(e)?;
         outputs.push(OutputRecord { kind: "merged".into(), file: MERGED_FILE.into(), points: cloud.len(), passes: from.clone() });
@@ -1143,10 +1263,26 @@ pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path
         scancraft_io::save_mesh_ply_binary(mesh, dir.join(MESH_FILE)).map_err(e)?;
         outputs.push(OutputRecord { kind: "mesh".into(), file: MESH_FILE.into(), points: mesh.vertices.len(), passes: Vec::new() });
     }
+    let kept: Vec<OutputRecord> = unread.kept_outputs(&outputs).cloned().collect();
+    outputs.extend(kept);
+    // Outputs that no longer exist are removed so an opened project shows what was saved.
+    // The old project-wide cleaned cloud is never written again.
+    for file in [MERGED_FILE, CLEANED_FILE, MESH_FILE] {
+        if !outputs.iter().any(|o| o.file == file) {
+            fsutil::remove_after(&dir.join(file));
+        }
+    }
+    if let Some(previous) = previous.filter(|_| !unread.is_empty()) {
+        let from = files::project_root(previous).unwrap_or_else(|_| previous.to_path_buf());
+        let of_passes = project.passes.iter().flat_map(|p| p.meta.unread.iter().flat_map(|u| u.files.iter().cloned()));
+        for rel in of_passes.chain(unread.passes.iter().map(|r| files::pass_dir(r.id))).chain(unread.outputs.iter().map(|o| o.file.clone())) {
+            crate::unread::bring_along(&from, dir, &rel)?;
+        }
+    }
     let file = ProjectFile {
         format: files::FORMAT_VERSION,
         name: project.name.clone(),
-        reference_pass: project.reference,
+        reference_pass: project.reference.or(unread.passes.iter().find(|r| r.alignment.status == "reference").map(|r| r.id)),
         next_pass_id: project.next_pass_id,
         passes,
         outputs,
@@ -1160,29 +1296,104 @@ pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path
 }
 
 /// Reads a project: its folder, its `.scancraft` file, or an older folder with `project.json`.
+/// Parts that cannot be read are left out ([`load_readable`] says which).
+#[cfg(test)]
 pub fn load(path: &Path) -> Result<StoredProject, String> {
+    load_readable(path).map(|(project, _)| project)
+}
+
+/// [`load`], with what could not be read: a damaged or missing file costs only the part it holds
+/// (`crate::unread`). A project that names files outside its folder is refused, and so is one of
+/// which nothing at all can be read.
+pub fn load_readable(path: &Path) -> Result<(StoredProject, Unread), String> {
     let location = files::locate(path).map_err(|e| e.to_string())?;
     let dir = location.root.as_path();
-    let (file, mut keyframes) = files::load_project(dir).map_err(|e| e.to_string())?;
+    let (file, mut keyframes) = files::load_readable(dir).map_err(|e| e.to_string())?;
+    let mut unread = Unread::default();
+    let mut why_first = None;
     let mut passes = Vec::new();
     for record in &file.passes {
-        let kfs = keyframes.iter_mut().find(|(id, _)| *id == record.id).map(|(_, k)| std::mem::take(k)).unwrap_or_default();
-        let scan_config: ScanConfig = serde_json::from_value(record.scan_config.clone()).unwrap_or_default();
+        let mut leave_out = |why: String| {
+            log::warn!("pass {} ({}) not read: {why}", record.id, record.name);
+            unread.names.push(record.name.clone());
+            unread.passes.push(record.clone());
+            why_first.get_or_insert(why);
+        };
+        let kfs = match keyframes.iter_mut().find(|(id, _)| *id == record.id).map(|(_, k)| std::mem::replace(k, Ok(Vec::new()))) {
+            Some(Err(e)) => {
+                leave_out(e.to_string());
+                continue;
+            }
+            Some(Ok(k)) => k,
+            None => Vec::new(),
+        };
         let device: Option<DeviceInfo> = serde_json::from_value(record.device.clone()).ok();
         let (origin, surface_file) = origin_of(&record.scan_config);
         let surface = match (&origin, surface_file) {
-            (PassOrigin::File { .. }, Some(file)) => Some(Arc::new(files::resolve(dir, &file).map_err(|e| e.to_string()).and_then(|f| read_surface(&f)).map_err(|e| format!("the surface of {} cannot be read ({e})", record.name))?)),
+            (PassOrigin::File { .. }, Some(file)) => {
+                let file = files::resolve(dir, &file).map_err(|e| format!("the surface of {} cannot be read ({e})", record.name))?;
+                match read_surface(&file) {
+                    Ok(s) => Some(Arc::new(s)),
+                    Err(e) => {
+                        leave_out(format!("the surface of {} cannot be read ({e})", record.name));
+                        continue;
+                    }
+                }
+            }
             (PassOrigin::File { .. }, None) => return Err(format!("{} is an imported pass without a surface file", record.name)),
             _ => None,
         };
-        let edit = match record.scan_config.get(CLEANED_KEY).and_then(|v| v.as_str()) {
-            Some(file) => Some(Arc::new(read_cleaned(dir, record.id, file).map_err(|e| format!("the cleaned surface of {} cannot be read ({e})", record.name))?)),
-            None => None,
-        };
-        let rgb_keyframes = match record.scan_config.get(RGB_KEYFRAMES_KEY).and_then(|v| v.as_str()) {
-            Some(file) => read_rgb_keyframes(dir, file).map_err(|e| format!("the colour keyframes of {} cannot be read ({e})", record.name))?,
-            None => Vec::new(),
-        };
+        let mut parts: Vec<UnreadPart> = Vec::new();
+        let (scan_config, kept_config, odd) = read_scan_config(&record.scan_config);
+        unread.names.extend(odd.iter().map(|k| format!("the setting {k} of {}", record.name)));
+        let mut edit = None;
+        if let Some(stored) = record.scan_config.get(CLEANED_KEY).and_then(|v| v.as_str()) {
+            files::resolve(dir, stored).map_err(|e| format!("the cleaned surface of {} cannot be read ({e})", record.name))?;
+            match read_cleaned(dir, record.id, stored) {
+                Ok(c) => edit = Some(Arc::new(c)),
+                Err(e) => {
+                    let mut part = unread.part(&record.name, Part::Cleaned, vec![stored.to_string(), cleaned_counts_path(record.id)], &e);
+                    part.entry = Some((CLEANED_KEY.into(), stored.into()));
+                    parts.push(part);
+                }
+            }
+        }
+        let mut rgb_keyframes = Vec::new();
+        if let Some(stored) = record.scan_config.get(RGB_KEYFRAMES_KEY).and_then(|v| v.as_str()) {
+            let missing = match read_rgb_keyframes(dir, stored) {
+                Ok((kfs, left)) => {
+                    rgb_keyframes = kfs;
+                    (!left.is_empty()).then(|| (format!("{} of the listed pictures", left.len()), left))
+                }
+                Err(ColourError::Unread(e)) => Some((e, Vec::new())),
+                Err(ColourError::Outside(e)) => return Err(format!("the colour keyframes of {} cannot be read ({e})", record.name)),
+            };
+            if let Some((why, entries)) = missing {
+                let mut part = unread.part(&record.name, Part::Colour, vec![rgb_dir_rel(record.id)], &why);
+                part.entry = Some((RGB_KEYFRAMES_KEY.into(), stored.into()));
+                part.entries = entries;
+                parts.push(part);
+            }
+        }
+        let markers = read_markers(dir, record.id).unwrap_or_else(|e| {
+            parts.push(unread.part(&record.name, Part::Markers, vec![files::markers_path(record.id)], &e));
+            Vec::new()
+        });
+        let marker_map = read_marker_map(dir, record.id).unwrap_or_else(|e| {
+            parts.push(unread.part(&record.name, Part::MarkerMap, vec![marker_map_path(record.id)], &e));
+            None
+        });
+        let capture = crate::capture::read(dir, record.id);
+        if capture.is_none() && dir.join(scancraft_io::capture::capture_path(record.id)).exists() {
+            let own = vec![scancraft_io::capture::capture_path(record.id), scancraft_io::capture::tracking_log_path(record.id), scancraft_io::capture::calibration_dir(record.id), files::live_mask_path(record.id)];
+            parts.push(unread.part(&record.name, Part::Capture, own, "see above"));
+        }
+        let views_file = dir.join(files::views_path(record.id));
+        let views = if views_file.is_file() { files::read_keyframe_views(&views_file).map_err(|e| e.to_string()) } else { Ok(Vec::new()) };
+        let views = views.unwrap_or_else(|e| {
+            parts.push(unread.part(&record.name, Part::Views, vec![files::views_path(record.id)], &e));
+            Vec::new()
+        });
         let whole_basis_now = whole_pass_basis(record.frames, kfs.iter().filter(|k| !k.discarded).count(), surface.as_ref().map_or(0, |s| s.points.len()));
         passes.push(StoredPass {
             id: record.id,
@@ -1200,7 +1411,7 @@ pub fn load(path: &Path) -> Result<StoredProject, String> {
                 raw_recording: record.raw_recording.clone(),
                 origin,
                 // Optional (passes captured before capture records existed have none).
-                capture: crate::capture::read(dir, record.id).map(|c| std::sync::Arc::new(std::sync::Mutex::new(c))),
+                capture: capture.map(|c| std::sync::Arc::new(std::sync::Mutex::new(c))),
                 table_cut: record.table_cut.as_ref().and_then(known_table),
                 // Only for the cleaned surface it was set on: an older version keeps the fields
                 // when it resets or cleans the pass again, and they then mean nothing. An object
@@ -1216,17 +1427,13 @@ pub fn load(path: &Path) -> Result<StoredProject, String> {
                         // Empty: written by a build that did not record the basis; kept.
                         None => record.other.get(OBJECT_SET_SURFACE_FIELD).and_then(|v| v.as_str()).is_none_or(|f| f.is_empty() || f == whole_basis_now),
                     },
-                marker_map: read_marker_map(dir, record.id),
+                marker_map,
+                unread: parts,
+                kept_config,
             },
             keyframes: {
                 let mut kf: Vec<KeyframeData> = kfs.into_iter().map(from_record).collect();
-                let views_file = dir.join(files::views_path(record.id));
-                if views_file.is_file() {
-                    match files::read_keyframe_views(&views_file) {
-                        Ok(views) => apply_views(&mut kf, views),
-                        Err(e) => log::warn!("the keyframe views of pass {} are ignored: {e}", record.id),
-                    }
-                }
+                apply_views(&mut kf, views);
                 kf
             },
             surface,
@@ -1234,17 +1441,42 @@ pub fn load(path: &Path) -> Result<StoredProject, String> {
             rgb_keyframes,
             // Optional: a missing or unreadable file only means it is computed again.
             mask: std::fs::read(dir.join(mask_path(record.id))).ok().and_then(|b| crate::isolation::ObjectMask::from_bytes(&b)).map(Arc::new),
-            markers: read_markers(dir, record.id),
+            markers,
         });
     }
+    // One reference: a pass that could not be read earlier may come back as a second one.
+    let reference = file.reference_pass.filter(|id| passes.iter().any(|p| p.id == *id)).or_else(|| passes.iter().find(|p| p.meta.alignment == AlignState::Reference).map(|p| p.id));
+    for p in passes.iter_mut().filter(|p| Some(p.id) != reference && p.meta.alignment == AlignState::Reference) {
+        p.meta.alignment = AlignState::aligned(AlignMethod::Auto, None);
+    }
     let output = |kind: &str| file.outputs.iter().find(|o| o.kind == kind);
-    // (An output that cannot be read, also one named outside the folder, is left out.)
-    let cloud = |o: &OutputRecord| files::resolve(dir, &o.file).ok().and_then(|f| scancraft_io::load_ply(f).ok()).map(|(c, _)| c);
-    let merged = output("merged").and_then(|o| cloud(o).map(|c| (c, o.passes.clone())));
-    let cleaned = output("cleaned").and_then(cloud);
-    let mesh = output("mesh").and_then(|o| files::resolve(dir, &o.file).ok()).and_then(|f| scancraft_io::load_ply(f).ok()).and_then(|(_, m)| m);
+    // (An output that cannot be read is left out, also one named outside the folder; that one is
+    // not kept either.)
+    let mut read = |o: &OutputRecord| {
+        let path = files::resolve(dir, &o.file).ok()?;
+        match scancraft_io::load_ply(&path) {
+            Ok(got) => Some(got),
+            Err(e) => {
+                log::warn!("{} not read: {e}", path.display());
+                unread.names.push(match o.kind.as_str() {
+                    "mesh" => "the mesh".into(),
+                    "merged" => "the merged model".into(),
+                    kind => format!("the {kind} model"),
+                });
+                unread.outputs.push(o.clone());
+                None
+            }
+        }
+    };
+    let merged = output("merged").and_then(|o| read(o).map(|(c, _)| (c, o.passes.clone())));
+    let cleaned = output("cleaned").and_then(&mut read).map(|(c, _)| c);
+    let mesh = output("mesh").and_then(&mut read).and_then(|(_, m)| m);
+    if let (Some(why), true) = (why_first, passes.is_empty() && merged.is_none() && cleaned.is_none() && mesh.is_none()) {
+        return Err(why);
+    }
     let merged_table_cut = file.merged_table_cut.as_ref().and_then(known_table);
-    Ok(StoredProject { name: file.name, reference: file.reference_pass, next_pass_id: file.next_pass_id, passes, merged, merged_table_cut, cleaned, mesh, settings: file.settings, notes: file.notes })
+    let project = StoredProject { name: file.name, reference: file.reference_pass, next_pass_id: file.next_pass_id, passes, merged, merged_table_cut, cleaned, mesh, settings: file.settings, notes: file.notes };
+    Ok((project, unread))
 }
 
 /// Where a pass keeps the stored marker map it was tracked against (Global Marker step 2).
@@ -1256,25 +1488,16 @@ fn write_marker_map(path: &Path, map: &scancraft_markers::StoredMarkerMap) -> Re
     let parent = path.parent().ok_or_else(|| format!("{} has no folder", path.display()))?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let json = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    fsutil::atomic_write(path, json.as_bytes()).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
-/// A pass's stored marker map; a missing or unreadable file means none (the pass keeps its
-/// placement, which is all the project needs; the map only matters for continuing the pass).
-fn read_marker_map(dir: &Path, id: u32) -> Option<Arc<scancraft_markers::StoredMarkerMap>> {
+/// A pass's stored marker map, if it has one (it only matters for continuing the pass).
+fn read_marker_map(dir: &Path, id: u32) -> Result<Option<Arc<scancraft_markers::StoredMarkerMap>>, String> {
     let path = dir.join(marker_map_path(id));
-    if !path.is_file() {
-        return None;
+    if !path.exists() {
+        return Ok(None);
     }
-    match scancraft_markers::StoredMarkerMap::load(&path) {
-        Ok(m) => Some(Arc::new(m)),
-        Err(e) => {
-            log::warn!("the marker map of pass {id} is ignored: {e}");
-            None
-        }
-    }
+    scancraft_markers::StoredMarkerMap::load(&path).map(|m| Some(Arc::new(m))).map_err(|e| e.to_string())
 }
 
 /// A Plane Cut as the project file keeps it.
@@ -1739,9 +1962,11 @@ mod tests {
         assert!(rebuilt.tracker.keyframes().is_empty() && rebuilt.keyframes.is_empty());
         let expected = place(s.points.clone(), &imported.transform);
         assert!((Vec3::from(rebuilt.points[7].position) - Vec3::from(expected[7].position)).length() < 1e-4);
-        // A missing surface file is reported, not opened as an empty pass.
+        // A missing surface file is reported, not opened as an empty pass; the other pass opens.
         std::fs::remove_file(dir.join(surface_path(2))).unwrap();
-        assert!(load(&dir).err().is_some_and(|e| e.contains("shell.ply")));
+        let (rest, unread) = load_readable(&dir).unwrap();
+        assert_eq!(rest.passes.iter().map(|p| p.id).collect::<Vec<_>>(), [1]);
+        assert!(unread.notice().is_some_and(|n| n.contains("shell.ply")) && unread.passes[0].id == 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

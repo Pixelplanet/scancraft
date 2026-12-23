@@ -816,8 +816,23 @@ fn retire_legacy_file(dir: &Path, target: &Path, project: &ProjectFile) {
 }
 
 /// Reads the project of `path` ([`locate`]: a `.scancraft` file, its folder, or an older folder
-/// with `project.json`) and every pass's keyframes.
+/// with `project.json`) and every pass's keyframes. One pass that cannot be read is an error
+/// ([`load_readable`] leaves it out instead).
 pub fn load_project(path: &Path) -> Result<(ProjectFile, PassKeyframes), IoError> {
+    let (project, passes) = load_readable(path)?;
+    let mut keyframes = Vec::with_capacity(passes.len());
+    for (id, kfs) in passes {
+        keyframes.push((id, kfs?));
+    }
+    Ok((project, keyframes))
+}
+
+/// Each pass's keyframes, or why they could not be read, by pass id.
+pub type ReadablePasses = Vec<(u32, Result<Vec<KeyframeRecord>, IoError>)>;
+
+/// [`load_project`], but a pass whose keyframes are missing or damaged only has an error in its
+/// place. A project that names a file outside its folder is refused all the same.
+pub fn load_readable(path: &Path) -> Result<(ProjectFile, ReadablePasses), IoError> {
     let location = locate(path)?;
     let project = read_project_file(&location.file)?;
     let mut keyframes = Vec::with_capacity(project.passes.len());
@@ -826,7 +841,7 @@ pub fn load_project(path: &Path) -> Result<(ProjectFile, PassKeyframes), IoError
         let kfs = read_keyframes(&file).map_err(|e| match e {
             IoError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => IoError::Parse(format!("{}: the keyframes of {} ({}) are missing", location.root.display(), p.name, p.keyframes)),
             other => other,
-        })?;
+        });
         keyframes.push((p.id, kfs));
     }
     Ok((project, keyframes))

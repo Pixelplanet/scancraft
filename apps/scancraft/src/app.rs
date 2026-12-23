@@ -2174,6 +2174,9 @@ impl ScanCraftApp {
         if pass.is_cleaned() {
             return Some("A cleaned pass cannot be continued: reset its cleaning first".into());
         }
+        if let Some(why) = pass.cleaning_unread() {
+            return Some(why.into());
+        }
         let Some(conn) = &self.connection else { return Some("Connect a scanner first".into()) };
         if self.capture != Capture::Idle {
             return Some("Stop the capture first".into());
@@ -3877,6 +3880,10 @@ impl ScanCraftApp {
             self.say(Tone::Warning, "This pass is cleaned: reset its cleaning before discarding or restoring frames");
             return;
         }
+        if let Some(why) = self.passes.iter().find(|p| p.id == pass).and_then(|p| p.cleaning_unread()) {
+            self.say(Tone::Warning, why);
+            return;
+        }
         let Some(tracker) = self.passes.iter().find(|p| p.id == pass).map(|p| p.tracker.clone()) else { return };
         let verb = if discarded { "Discarded" } else { "Restored" };
         self.record(self.snapshot(&format!("{} Frame {frame}", if discarded { "Discard" } else { "Restore" })));
@@ -3898,6 +3905,10 @@ impl ScanCraftApp {
         let Some(p) = self.passes.iter().find(|p| p.id == pass) else { return };
         if p.is_cleaned() {
             self.say(Tone::Warning, "This pass is cleaned: reset its cleaning before discarding frames");
+            return;
+        }
+        if let Some(why) = p.cleaning_unread() {
+            self.say(Tone::Warning, why);
             return;
         }
         let tracker = p.tracker.clone();

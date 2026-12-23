@@ -208,6 +208,8 @@ struct SaveInput {
     mesh: Option<scancraft_core::Mesh>,
     settings: serde_json::Value,
     notes: String,
+    /// What could not be read when the project was opened: kept as it is.
+    unread: crate::unread::Unread,
     /// The scan workers of this tab: a save waits for a stop's worker, which can log one more
     /// frame after the stop (`crate::worker::ScanWorkers`).
     scan_workers: Arc<crate::worker::ScanWorkers>,
@@ -234,6 +236,12 @@ impl SaveInput {
         }
         let stats: Vec<_> = self.passes.iter().filter_map(|p| p.4.capture.as_ref()).filter_map(|c| c.lock().ok().map(|l| l.recording_stats())).flatten().collect();
         done & scancraft_driver::recording::wait_finished(&stats, deadline.saturating_duration_since(std::time::Instant::now()))
+    }
+
+    /// Writes the project, named `name`, into `dir` ([`project::save_keeping`]).
+    fn write(mut self, name: String, dir: &std::path::Path, previous: Option<&std::path::Path>) -> Result<(), String> {
+        let unread = std::mem::take(&mut self.unread);
+        project::save_keeping(dir, &self.into_project(name)?, previous, &unread)
     }
 
     /// The project to write, named `name` (runs in the job: it locks the passes' trackers).
@@ -324,7 +332,7 @@ fn bundle_message(passes: &str, report: &scancraft_io::bundle::BundleReport) -> 
 /// Reads the project in `dir` and rebuilds its passes (runs in a job). The caller fills in the
 /// path shown and the store.
 fn read_opened(dir: &std::path::Path) -> Result<OpenedProject, String> {
-    let stored = project::load(dir)?;
+    let (stored, unread) = project::load_readable(dir)?;
     let passes: Vec<LoadedPass> = {
         use rayon::prelude::*;
         // A colour pass parallelises over views internally. Avoid multiplying
@@ -354,6 +362,7 @@ fn read_opened(dir: &std::path::Path) -> Result<OpenedProject, String> {
         mesh,
         settings: stored.settings,
         notes: stored.notes,
+        unread,
     })
 }
 
@@ -1610,6 +1619,7 @@ impl ScanCraftApp {
                 "saved_by": crate::capture::app_build(),
             }),
             notes: self.project.notes.clone(),
+            unread: self.project.unread.clone(),
             scan_workers: Arc::clone(&self.scan_workers),
         }
     }
@@ -1807,7 +1817,7 @@ impl ScanCraftApp {
                 self.spawn_job("Saving the bundle", move || {
                     let saved = (|| {
                         let flushed = input.wait_for_recordings(RECORDING_FLUSH);
-                        project::save(&dir, &input.into_project(name.clone())?)?;
+                        input.write(name.clone(), &dir, None)?;
                         if !flushed {
                             log::warn!("a raw recording was still being written while saving");
                         }
@@ -1845,7 +1855,7 @@ impl ScanCraftApp {
                     };
                     let saved = (|| {
                         input.wait_for_recordings(RECORDING_FLUSH);
-                        project::save_carrying(work.dir(), &input.into_project(name.clone())?, old_dir.as_deref())?;
+                        input.write(name.clone(), work.dir(), old_dir.as_deref())?;
                         // From now on the folder holds the project (for a new one, its only copy
                         // on disk): a crash while the bundle is written leaves it recoverable.
                         work.project_written().map_err(|e| e.to_string())?;
@@ -1931,7 +1941,7 @@ impl ScanCraftApp {
         self.spawn_job("Saving the project", move || {
             let saved = (|| {
                 let flushed = input.wait_for_recordings(RECORDING_FLUSH);
-                project::save_carrying(&target, &input.into_project(name.clone())?, old_dir.as_deref())?;
+                input.write(name.clone(), &target, old_dir.as_deref())?;
                 // From a bundle (or another folder): bring the files the app does not hold.
                 if let (Some(_), Some(old)) = (&lock, &old_dir) {
                     workdir::copy_item_files(old, &target, Item::RawRecordings).map_err(|e| e.to_string())?;
@@ -2488,18 +2498,23 @@ impl ScanCraftApp {
         if opened.read_only && opened.recovered {
             // A recovered working folder whose bundle cannot be reached: no place on disk, Save
             // proposes one (beside the bundle if its folder is there).
-            self.project = ProjectInfo { name: format!("{} (recovered)", opened.name), path: None, saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, history_before: history_before.clone() };
+            self.project = ProjectInfo { name: format!("{} (recovered)", opened.name), path: None, saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, unread: Default::default(), history_before: history_before.clone() };
             let free = recovered_copy_place(&opened.path);
             self.settings.project_path = free.display().to_string();
             self.project.proposed = Some((opened.path.clone(), free));
         } else if opened.read_only {
             // A copy with no place on disk: Save proposes a new one beside the original.
-            self.project = ProjectInfo { name: format!("{} (read-only)", opened.name), path: None, saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, history_before: history_before.clone() };
+            self.project = ProjectInfo { name: format!("{} (read-only)", opened.name), path: None, saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, unread: Default::default(), history_before: history_before.clone() };
             self.propose_beside(&opened.path);
         } else {
             self.settings.project_path = opened.path.display().to_string();
-            self.project = ProjectInfo { name: opened.name, path: Some(opened.path), saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, history_before: history_before.clone() };
+            self.project = ProjectInfo { name: opened.name, path: Some(opened.path), saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, unread: Default::default(), history_before: history_before.clone() };
         }
+        // What could not be read is named, and saves keep it.
+        if let Some(notice) = opened.unread.notice() {
+            opened.notice = Some(opened.notice.take().map_or(notice.clone(), |n| format!("{n} · {notice}")));
+        }
+        self.project.unread = std::mem::take(&mut opened.unread);
         // Recovered after a crash: the working folder may hold recordings the bundle never got.
         self.project.raw_not_in_bundle = match &self.project.store {
             Store::Bundle { .. } => self.bundle_lacks_recordings(),
@@ -2536,6 +2551,8 @@ impl ScanCraftApp {
                 Some(notice) => self.say(Tone::Warning, format!("Recovered {} · {passes} · {notice}", self.project.name)),
                 None => self.say(Tone::Success, format!("Recovered {} · {passes} · Save writes the changes into the bundle", self.project.name)),
             }
+        } else if let (true, Some(notice)) = (opened.read_only, &opened.notice) {
+            self.say(Tone::Warning, format!("Opened {} · {passes} · nothing is written where it is: Save asks for a new place · {notice}", self.project.name));
         } else if opened.read_only {
             self.say(Tone::Warning, format!("Opened {} · {passes} · nothing is written where it is: Save asks for a new place", self.project.name));
         } else if let Some(notice) = opened.notice {
@@ -2714,6 +2731,10 @@ impl ScanCraftApp {
     /// aligned pass goes back to its own frame, as its alignment no longer fits.
     pub fn scale_pass(&mut self, id: u32, factor: f32) {
         if !self.can_edit() {
+            return;
+        }
+        if let Some(why) = self.passes.iter().find(|p| p.id == id).and_then(|p| p.cleaning_unread()) {
+            self.say(Tone::Warning, why);
             return;
         }
         let Some(surface) = self.passes.iter().find(|p| p.id == id).and_then(|p| p.surface.clone()) else { return };
