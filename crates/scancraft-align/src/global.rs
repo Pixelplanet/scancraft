@@ -619,8 +619,8 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
     // side a pass was scanned from is where its surfaces face, not where its table plane does: that
     // plane is a guess on cleaned clouds, and one of the shell scans has it upside down.
     let no_views = source.views.is_empty() && target.views.is_empty();
-    let qualities = |transform: &Transform| -> (Quality, Quality) {
-        let mut forward = evaluate_sampled(&src, &tgt, &tgt_index, source, target, transform, qconfig);
+    let forward_quality = |transform: &Transform| evaluate_sampled(&src, &tgt, &tgt_index, source, target, transform, qconfig);
+    let with_reverse = |transform: &Transform, mut forward: Quality| -> (Quality, Quality) {
         let mut reverse = evaluate_sampled(&tgt, &src, &src_index, target, source, &transform.inverse(), qconfig);
         // Two faces of a wall were scanned from opposite sides of it: neither scan can say what the
         // other one would have seen.
@@ -631,7 +631,7 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
         (forward, reverse)
     };
     let make_candidate = |transform: Transform, voxel_mm: f32, reversed: bool| -> Candidate {
-        let (forward, reverse) = qualities(&transform);
+        let (forward, reverse) = with_reverse(&transform, forward_quality(&transform));
         let (fine, fine_grazing) = fine_match_both(&src, &tgt, &tgt_index, &transform, qconfig.gate_mm, tgt_view);
         let (reverse_fine, reverse_fine_grazing) = fine_match_both(&tgt, &src, &src_index, &transform.inverse(), qconfig.gate_mm, src_view);
         Candidate { alignment: Alignment { transform, quality: forward }, reverse, voxel_mm, reversed, fine, reverse_fine, fine_grazing, reverse_fine_grazing, symmetry: None, outline: None, through_wall: None }
@@ -720,19 +720,30 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
                 }
                 kept
             });
-        let evaluate = |transform: Transform, what: Symmetry, reversed: bool| -> Candidate {
-            let (forward, reverse) = qualities(&transform);
+        let score = |transform: Transform, forward: Quality, what: Symmetry, reversed: bool| -> Candidate {
+            let (forward, reverse) = with_reverse(&transform, forward);
             let (fine, fine_grazing) = fine_match_both(&src, &tgt, &tgt_index, &transform, qconfig.gate_mm, tgt_view);
             let (reverse_fine, reverse_fine_grazing) = fine_match_both(&tgt, &src, &src_index, &transform.inverse(), qconfig.gate_mm, src_view);
             Candidate { alignment: Alignment { transform, quality: forward }, reverse, voxel_mm: grid, reversed, fine, reverse_fine, fine_grazing, reverse_fine_grazing, symmetry: Some(what), outline: None, through_wall: None }
         };
+        let evaluate = |transform: Transform, what: Symmetry, reversed: bool| score(transform, forward_quality(&transform), what, reversed);
         // A part turned over rests on the table of the other pass, unless the scans fit clearly worse there.
         let settle_down = |c: Candidate, band: bool| -> Candidate {
             let down = band.then(|| rested(&c.alignment.transform, source, target, &src, &tgt)).flatten().map(|t| evaluate(t, c.symmetry.unwrap_or(Symmetry::Slide), c.reversed));
             down.filter(|d| d.verdict() != Verdict::Poor && d.at_tolerance(tolerance).score() >= 0.9 * c.at_tolerance(tolerance).score()).unwrap_or(c)
         };
-        // Alternatives that contradict the data are of no interest.
-        let forward: Vec<(Candidate, bool)> = refined.par_iter().map(|&(t, what, band)| (settle_down(evaluate(t, what, false), band), band)).filter(|(c, _)| c.verdict() != Verdict::Poor).collect();
+        // Alternatives that contradict the data are of no interest. Most show it from this side
+        // alone, and the rest of their score, which takes most of the time, is not needed; only a
+        // table may still move such a one to a better place.
+        let has_table = source.support.is_some() || target.support.is_some();
+        let forward: Vec<(Candidate, bool)> = refined
+            .par_iter()
+            .filter_map(|&(t, what, band)| {
+                let seen = forward_quality(&t);
+                (seen.verdict() != Verdict::Poor || band && has_table).then(|| (settle_down(score(t, seen, what, false), band), band))
+            })
+            .filter(|(c, _)| c.verdict() != Verdict::Poor)
+            .collect();
         // Each survivor once more the other way round (target moved onto the source, then
         // inverted), so that it can be checked the way feature results are.
         let twins: Vec<Candidate> = forward

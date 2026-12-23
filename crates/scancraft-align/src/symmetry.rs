@@ -290,6 +290,12 @@ const MIN_THICKNESS_MM: f32 = 3.0;
 /// Heights are tried this far apart when no table plane gives the thickness, mm.
 const HEIGHT_STEP_MM: f32 = 1.0;
 
+/// The point of `tgt` nearest to `q`, if it is within `reach_mm`. [`Index::nearest`] finds the same
+/// one, but takes long for points far from the target, and in a part turned over most of them are.
+fn nearest_within(tgt: &[Oriented], index: &Index, q: Vec3, reach_mm: f32) -> Option<usize> {
+    index.within(q, reach_mm).into_iter().min_by(|&i, &j| tgt[i].0.distance_squared(q).total_cmp(&tgt[j].0.distance_squared(q)))
+}
+
 /// Height above the table (or along `up`) that `share` of `points` stay below.
 fn height_quantile(points: &[Oriented], up: Vec3, share: f32) -> f32 {
     let mut h: Vec<f32> = points.iter().step_by((points.len() / 20_000).max(1)).map(|(p, _)| p.dot(up)).collect();
@@ -368,10 +374,9 @@ pub fn turned_over(source: &PassCloud, target: &PassCloud, src: &[Oriented], tgt
 
     // The surface that meets at a start: same-facing neighbours of a sample of the source.
     let probe: Vec<Oriented> = src.iter().step_by((src.len() / 1500).max(1)).copied().collect();
-    let reach_sq = (2.0 * gate_mm).powi(2);
     let meets = |t: &Transform| {
         let m = t.to_mat4();
-        probe.iter().filter(|(p, n)| index.nearest(m.transform_point3(*p)).is_some_and(|(d, i)| d <= reach_sq && (t.rotation * *n).dot(tgt[i].1) > 0.5)).count()
+        probe.iter().filter(|(p, n)| nearest_within(tgt, index, m.transform_point3(*p), 2.0 * gate_mm).is_some_and(|i| (t.rotation * *n).dot(tgt[i].1) > 0.5)).count()
     };
     angles
         .into_par_iter()
@@ -426,11 +431,7 @@ pub(crate) fn settle_band(src: &[Oriented], tgt: &[Oriented], index: &Index, edg
         let inside: Vec<Oriented> = src
             .par_iter()
             .filter(|(p, n)| {
-                // The nearest point within the gate. `Index::nearest` finds the same one, but takes
-                // long for points far from the target, and most of them are.
-                let q = m.transform_point3(*p);
-                let near = index.within(q, gate).into_iter().min_by(|&i, &j| tgt[i].0.distance_squared(q).total_cmp(&tgt[j].0.distance_squared(q)));
-                near.is_some_and(|i| !edge[i] && (pose.rotation * *n).dot(tgt[i].1) > 0.5)
+                nearest_within(tgt, index, m.transform_point3(*p), gate).is_some_and(|i| !edge[i] && (pose.rotation * *n).dot(tgt[i].1) > 0.5)
             })
             .copied()
             .collect();
