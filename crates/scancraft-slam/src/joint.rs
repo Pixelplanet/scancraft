@@ -837,7 +837,8 @@ impl Tracker {
                 if let Some(led) = led.filter(|_| on || support as f32 >= cfg.strong_share * rows.obs.len() as f32) {
                     let moved: Vec<f32> = rows.obs.iter().filter_map(|o| o.sensor).map(|p| pose.transform_point3(p).distance(led.transform_point3(p))).collect();
                     let mm = moved.iter().sum::<f32>() / moved.len().max(1) as f32;
-                    self.joint.repeat_mm = self.joint.repeat_mm.into_iter().chain([mm]).reduce(f32::min);
+                    // (Less than any print repeats at is a jerk of a slow turn.)
+                    self.joint.repeat_mm = self.joint.repeat_mm.into_iter().chain((mm >= LEAST_REPEAT_MM).then_some(mm)).reduce(f32::min);
                 }
             }
         }
@@ -1004,6 +1005,9 @@ impl Tracker {
     }
 }
 
+/// The finest print that counts as repeating (the keyframes are searched from here on as well).
+const LEAST_REPEAT_MM: f32 = 5.0;
+
 /// The information that holds a fit: its colour rows, weighted by `colour`, and what its surface has
 /// above the floor.
 fn held_by(fit: &JointResult, surface_floor: f64, colour: f64) -> Mat6 {
@@ -1056,7 +1060,7 @@ fn unchanged(then: &DepthMap, now: &DepthMap, k: PinholeIntrinsics, p: Vec3, mm:
 fn cell(map: &DepthMap, k: PinholeIntrinsics, p: Vec3) -> u32 {
     const PIXELS: f32 = 4.0;
     let at = |v: f32, n: u32| (v / PIXELS).clamp(0.0, n as f32 / PIXELS) as u32;
-    at(k.fy * -p.z / p.y + k.cy, map.height as u32) * map.width as u32 + at(k.fx * p.x / p.y + k.cx, map.width as u32)
+    at(k.fy * -p.z / p.y + k.cy, map.height) * map.width + at(k.fx * p.x / p.y + k.cx, map.width)
 }
 
 /// The colour pose when enough matches that moved in the image support it to say what turned.

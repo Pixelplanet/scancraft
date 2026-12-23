@@ -5720,6 +5720,24 @@ mod joint_s4_tests {
         assert_ne!(run(&[(60, 20), (60, 10)])[1], Decided);
     }
 
+    /// A slow turn jerks on by 7 degrees (4.7 mm) and goes on slowly. That is no print that repeats every
+    /// 5 mm: taken for one, no later frame could be placed and the pass was lost for good.
+    #[test]
+    fn a_jerk_of_a_slow_turn_is_no_repeating_print() {
+        let (scene, cam) = (cylinder(), camera());
+        let (mut tracker, first) = turning(&cam, 0.3, 0);
+        for k in 0..10u64 {
+            let truth = spin((first + k) as f32 * 0.3 + 6.8);
+            let mut obs = landmarks(&scene, &truth, &cam, 40, 0.0);
+            obs.iter_mut().for_each(|o| o.sensor = Some(truth.inverse().transform_point3(o.world)));
+            let status = joint_step(&mut tracker, first + k, &truth, Some(constraints(&cam, obs, Some(truth), 40, 1.0)));
+            if k > 1 {
+                assert_ne!(status.state, TrackingState::Lost, "frame {k} after the jerk");
+                assert!(error(&tracker, &truth).0 < 0.5, "frame {k} after the jerk");
+            }
+        }
+    }
+
     /// When the object stops, its matches stop moving in the image; 20 to 60 of them are enough, however
     /// many the pass usually has and however many still ones the desk gives.
     #[test]
