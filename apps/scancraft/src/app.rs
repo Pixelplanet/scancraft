@@ -4162,6 +4162,10 @@ impl ScanCraftApp {
                 }
             }
             _ if self.capture != Capture::Idle => Some("Stop the capture first"),
+            // Their last frames would be missing from the result, unseen.
+            Tool::Strays | Tool::PlaneCut | Tool::Outliers | Tool::Downsample | Tool::Crop | Tool::IsolateObject | Tool::AiSegment if self.passes.iter().any(|p| p.layer.visible && self.unfinished(p.id)) => {
+                Some(history_ops::STILL_FINISHING)
+            }
             Tool::Strays => self.strays_blocked(),
             Tool::PlaneCut | Tool::Outliers | Tool::Downsample | Tool::Crop => {
                 if !self.has_geometry() {
@@ -4178,6 +4182,7 @@ impl ScanCraftApp {
             {
                 Some("Waiting for scanner colour")
             }
+            Tool::Reconstruct | Tool::MakeSolid | Tool::Export(ExportFormat::PlyCloud) if self.solid_or_working_unfinished(tool) => Some(history_ops::STILL_FINISHING),
             Tool::Reconstruct | Tool::MakeSolid => (self.working_len() == 0).then_some("No points to work on: scan first"),
             Tool::IsolateObject => {
                 if let Some(why) = self.isolate_blocked() {

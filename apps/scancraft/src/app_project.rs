@@ -1488,6 +1488,9 @@ impl ScanCraftApp {
         if !self.passes.iter().any(|p| p.meta.included && p.meta.alignment.is_placed() && p.layer.len() > 0) {
             return Some("No aligned pass is included");
         }
+        if self.passes.iter().any(|p| p.meta.included && p.meta.alignment.is_placed() && self.unfinished(p.id)) {
+            return Some(super::history_ops::STILL_FINISHING);
+        }
         None
     }
 

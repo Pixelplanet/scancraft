@@ -947,10 +947,11 @@ fn a_pass_stopped_just_before_a_tab_switch_gets_its_last_frames() {
     app.capture = Capture::Running;
     app.finish_capture();
     assert!(app.pending_final.contains_key(&1));
+    let workers = app.scan_workers.clone();
     app.new_tab();
     // The worker adds its last frames and ends while the other tab is shown.
     *app.tabs[0].passes_for_test()[0].tracker.lock().unwrap() = scancraft_slam::Tracker::from_keyframes(project::tracker_config(&ScanConfig::default(), None, false), kfs);
-    app.scan_workers.end(1);
+    workers.end(1);
     app.refresh_pending_final(Some(1));
     app.switch_tab(0);
     let model = app.passes[0].tracker.lock().unwrap().fused_points().len();
@@ -1568,4 +1569,26 @@ fn what_comes_in_while_a_save_runs_is_saved_or_still_unsaved() {
     assert!(app.dirty() && app.passes.len() == 1 && app.status.contains("not saved yet"), "{}", app.status);
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Merge, meshing, cleaning and the point export wait for the last frames of what goes in.
+#[test]
+fn no_result_is_made_of_a_pass_that_is_not_finished() {
+    let mut app = three_sizes();
+    app.scan_workers.begin(2);
+    app.pending_final.insert(2, Default::default());
+    let point = Tool::Export(ExportFormat::PlyCloud);
+    for tool in [Tool::Reconstruct, Tool::MakeSolid, point, Tool::Downsample, Tool::PlaneCut] {
+        assert!(app.tool_blocked(tool).is_some_and(|w| w.contains("still being finished")), "{tool:?} takes a pass that lacks its last frames");
+    }
+    assert!(app.merge_blocked().is_some_and(|w| w.contains("still being finished")));
+    // Not for the others.
+    show_only(&mut app, &[1]);
+    for tool in [Tool::Reconstruct, point, Tool::Downsample] {
+        assert_eq!(app.tool_blocked(tool), None, "{tool:?}");
+    }
+    app.scan_workers.end(2);
+    app.pending_final.clear();
+    show_only(&mut app, &[1, 2, 3]);
+    assert_eq!((app.tool_blocked(Tool::MakeSolid), app.merge_blocked()), (None, None));
 }
