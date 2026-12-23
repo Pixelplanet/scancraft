@@ -65,6 +65,8 @@ pub struct Settings {
     /// Most the hidden links' median and 95 % error may be, as a share of the error before.
     pub gain_median: f64,
     pub gain_p95: f64,
+    /// ... or the 95 % error alone, when the median is only no worse.
+    pub gain_p95_alone: f64,
     /// Least fall of the hidden links' median, or twice that of their 95 % error, mm. Even exact
     /// poses are "improved" by a little: a solution also follows each frame's own noise.
     pub gain_mm: f64,
@@ -98,6 +100,7 @@ impl Default for Settings {
             min_move_mm: 0.15,
             gain_median: 0.9,
             gain_p95: 1.0,
+            gain_p95_alone: 0.5,
             gain_mm: 0.03,
         }
     }
@@ -834,7 +837,7 @@ impl Usual {
     }
 }
 
-fn agrees(l: &Link, poses: &[Pose], s: &Settings) -> bool {
+pub(crate) fn agrees(l: &Link, poses: &[Pose], s: &Settings) -> bool {
     let cut = s.cuts.last().copied().unwrap_or(1.0);
     (cut * cut / (cut * cut + l.chi2(poses))).powi(2) >= s.agreeing
 }

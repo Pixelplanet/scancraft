@@ -486,6 +486,43 @@ fn the_hold_out_refuses_a_wrong_solution_that_fits_its_own_links_better() {
 }
 
 #[test]
+fn a_hidden_quarter_does_not_blame_poses_for_two_pieces_nothing_holds_together() {
+    // An open pass whose stored poses bend by 3 mm in the second quarter. Three links reach across the
+    // hidden second quarter: too few against the stored poses, so the rest falls into two pieces.
+    let bend = |i: usize| 3.0 * (i as f64 / 7.5 - 2.0).clamp(0.0, 1.0);
+    let truth: Vec<Pose> = (0..60)
+        .map(|i| orbit(CENTRE, 300.0, i as f64 * 3.0, 30.0))
+        .collect();
+    let stored: Vec<Pose> = truth
+        .iter()
+        .enumerate()
+        .map(|(i, t)| motion(CENTRE, 0.0, DVec3::new(0.0, 0.0, bend(i))).then(t))
+        .collect();
+    let mut links = noisy_links(&truth, 0.1);
+    let info = links[0].info;
+    for (a, b) in [(13, 30), (14, 30), (14, 31)] {
+        links.push(Link {
+            a,
+            b,
+            rel: between(&truth[a], &truth[b]),
+            info,
+            loose_info: info,
+            ..links[0].clone()
+        });
+    }
+    let (s, cancel) = (Settings::default(), AtomicBool::new(false));
+    let all: Vec<usize> = (0..60).collect();
+    let middles = vec![DVec3::new(0.0, 300.0, 0.0); 60];
+    let free: Vec<bool> = (0..60).map(|i| i > 0).collect();
+    let hold = Some((&stored[..], &middles[..], s.hold));
+    let solved = solve(&stored, &free, &links, hold, &s.cuts, &cancel)
+        .expect("solvable")
+        .poses;
+    let h = holdout(&stored, &solved, &middles, &all, &links, &s, &cancel).expect("not cancelled");
+    assert!(h.better(&s), "{h:?}");
+}
+
+#[test]
 fn frames_the_user_discarded_stay_so_and_give_no_evidence() {
     let (truth, good) = round_trip();
     let mut frames = good.clone();

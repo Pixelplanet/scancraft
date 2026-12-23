@@ -7,7 +7,7 @@
 
 use crate::graph::{solve, Link};
 use crate::math::{Pose, V6};
-use crate::refine::{groups, Settings};
+use crate::refine::{agrees, groups, Settings};
 use glam::DVec3;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,10 +56,14 @@ impl Predicted {
         }
     }
 
+    /// Most links are predicted better; or, where only some frames stood wrong, the median is no worse
+    /// and the badly predicted ones are far better.
     fn better(&self, s: &Settings) -> bool {
-        self.links >= 10
-            && self.after_median <= s.gain_median * self.before_median
-            && self.after_p95 <= s.gain_p95 * self.before_p95
+        let (median, p95) = (self.before_median, self.before_p95);
+        let most =
+            self.after_median <= s.gain_median * median && self.after_p95 <= s.gain_p95 * p95;
+        let some = self.after_median <= median && self.after_p95 <= s.gain_p95_alone * p95;
+        self.links >= 10 && (most || some)
     }
 
     fn not_worse(&self) -> bool {
@@ -165,7 +169,11 @@ pub fn holdout(
             ) else {
                 return (*long, out);
             };
-            let piece = pieces(before.len(), &rest);
+            // A link the solution of the rest gave up does not hold two pieces together.
+            let holding: Vec<Link> = (rest.iter().filter(|l| agrees(l, &solved.poses, s)))
+                .cloned()
+                .collect();
+            let piece = pieces(before.len(), &holding);
             for &h in hidden {
                 let mut own: Vec<&Link> = links
                     .iter()
