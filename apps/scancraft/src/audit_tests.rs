@@ -1640,3 +1640,32 @@ fn a_read_only_project_saved_over_its_source_keeps_its_recordings() {
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An older project has one cleaned cloud beside its merged model. Unread, it stays until the user
+/// merges anew.
+#[test]
+fn an_unreadable_cleaned_model_of_an_older_project_stays() {
+    let dir = temp_dir("old-cleaned");
+    let folder = dir.join("Part");
+    let mut stored = rich_project(1);
+    stored.passes[1].edit = None;
+    project::save(&folder, &stored).unwrap();
+    let file = scancraft_io::project::locate(&folder).unwrap().file;
+    let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let mut entry = json["outputs"][0].clone();
+    (entry["kind"], entry["file"]) = ("cleaned".into(), "outputs/cleaned.ply".into());
+    json["outputs"].as_array_mut().unwrap().push(entry);
+    std::fs::write(&file, serde_json::to_vec(&json).unwrap()).unwrap();
+    std::fs::write(folder.join("outputs/cleaned.ply"), b"ply cut").unwrap();
+    let mut app = opened(&folder);
+    assert!(app.merged.is_some() && app.status.contains("the cleaned model"), "{}", app.status);
+    app.rename_pass(1, "Front");
+    save_to(&mut app, &folder);
+    assert!(folder.join("outputs/cleaned.ply").exists() && on_disk(&folder).outputs.iter().any(|o| o.kind == "cleaned"), "the cleaned model was deleted");
+    app.merged = Some(MergedLayer::new(PointCloud::from_points(table_and_block()), app.next_generation + 1, vec![1, 2], "Merged".into()));
+    app.next_generation += 2;
+    save_to(&mut app, &folder);
+    assert!(!on_disk(&folder).outputs.iter().any(|o| o.kind == "cleaned"));
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}

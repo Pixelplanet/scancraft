@@ -1613,7 +1613,7 @@ impl ScanCraftApp {
                 settings
             },
             notes: self.project.notes.clone(),
-            unread: crate::app::unread::Unread { deleted: self.deleted_passes(), ..self.project.unread.clone() },
+            unread: self.unread_now(),
             scan_workers: Arc::clone(&self.scan_workers),
         }
     }
@@ -2530,6 +2530,7 @@ impl ScanCraftApp {
             opened.notice = Some(opened.notice.take().map_or(notice.clone(), |n| format!("{n} · {notice}")));
         }
         self.project.unread = std::mem::take(&mut opened.unread);
+        self.project.unread.opened_merged = self.merged.as_ref().map(|m| m.layer.generation);
         self.project.seen_passes = self.project.unread.deleted.iter().copied().collect();
         // Recovered after a crash: the working folder may hold recordings the bundle never got.
         self.project.raw_not_in_bundle = match &self.project.store {

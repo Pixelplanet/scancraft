@@ -79,6 +79,8 @@ pub struct Unread {
     /// in the project file, kept with them.
     pub mesh_source: Option<MeshSource>,
     pub merged_table_cut: Option<TableCutRecord>,
+    /// The merged model the project was opened with (its layer's generation).
+    pub opened_merged: Option<u64>,
     /// Everything not read, for the message: "the mesh", "the cleaned surface of Pass 1".
     pub names: Vec<String>,
 }
@@ -110,7 +112,7 @@ impl Unread {
 
     /// The project's outputs that were not read and that the project has no new one for.
     pub fn kept_outputs<'a>(&'a self, now: &'a [OutputRecord]) -> impl Iterator<Item = &'a OutputRecord> {
-        self.outputs.iter().filter(|o| !now.iter().any(|n| replaces(&n.kind, &o.kind)))
+        self.outputs.iter().filter(|o| !now.iter().any(|n| n.kind == o.kind))
     }
 
     /// The entries of the passes left out, for a save in which the passes `now` (id, transform) are
@@ -128,12 +130,6 @@ impl Unread {
     }
 }
 
-/// Whether a new output `new` takes the place of the unread `old`. (A "cleaned" cloud of an older
-/// project is its merged model.)
-fn replaces(new: &str, old: &str) -> bool {
-    new == old || (new, old) == ("merged", "cleaned")
-}
-
 /// What of `passes` was not read and would be missing without a word where they are added.
 pub fn incomplete<'a>(passes: impl Iterator<Item = &'a StoredPass>) -> Vec<String> {
     let missing = |p: &StoredPass, part: Part| (part == Part::Cleaned && p.edit.is_none()) || part == Part::Colour;
@@ -141,6 +137,16 @@ pub fn incomplete<'a>(passes: impl Iterator<Item = &'a StoredPass>) -> Vec<Strin
 }
 
 impl ScanCraftApp {
+    /// What of the project a save has to keep. An older project's cleaned model stands for its
+    /// merged model, and beside the one it was opened with it stays; a newer one replaces it.
+    pub(crate) fn unread_now(&self) -> Unread {
+        let mut unread = Unread { deleted: self.deleted_passes(), ..self.project.unread.clone() };
+        if self.merged.as_ref().is_some_and(|m| Some(m.layer.generation) != unread.opened_merged) {
+            unread.outputs.retain(|o| o.kind != "cleaned");
+        }
+        unread
+    }
+
     /// A save has written new files in the place of some that could not be read: those are no longer
     /// kept, also not by an Undo to before the new ones.
     pub(crate) fn unread_replaced(&mut self) {
@@ -160,7 +166,8 @@ impl ScanCraftApp {
             }
         }
         let new = [self.merged.is_some().then_some("merged"), self.mesh.is_some().then_some("mesh")];
-        self.project.unread.outputs.retain(|o| !new.iter().flatten().any(|n| replaces(n, &o.kind)));
+        self.project.unread = self.unread_now();
+        self.project.unread.outputs.retain(|o| !new.iter().flatten().any(|n| *n == o.kind));
     }
 }
 
