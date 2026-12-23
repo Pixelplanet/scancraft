@@ -7135,15 +7135,32 @@ version = "0.4.0"
 dependencies = [
  "glam 0.29.3",
  "log",
+ "rayon",
  "scancraft-color",
  "scancraft-core",
  "scancraft-driver",
  "scancraft-fusion",
  "scancraft-hybrid",
+ "scancraft-io",
  "scancraft-laser",
  "scancraft-markers",
+ "scancraft-refine",
  "scancraft-slam",
  "scancraft-stereo",
+ "serde_json",
+]
+
+[[package]]
+name = "scancraft-refine"
+version = "0.4.0"
+dependencies = [
+ "glam 0.29.3",
+ "rayon",
+ "scancraft-align",
+ "scancraft-core",
+ "scancraft-io",
+ "scancraft-slam",
+ "scancraft-synth",
  "serde_json",
 ]
 

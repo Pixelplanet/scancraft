@@ -1124,10 +1124,25 @@ pub fn run_case(
     map: Option<&CapturedMap>,
     run: &RunSettings,
 ) -> CaseResult {
+    run_case_with(case, scene, facts, map, run, &mut |_, _| Ok(()))
+}
+
+/// [`run_case`], and hands the finished pass with its tracker to `finished` (its error is the
+/// case's result).
+pub fn run_case_with(
+    case: &Case,
+    scene: &Scene,
+    facts: &SceneFacts,
+    map: Option<&CapturedMap>,
+    run: &RunSettings,
+    finished: &mut dyn FnMut(&PassRun, &Tracker) -> Result<(), String>,
+) -> CaseResult {
     let mut settings = json!({});
     // A crash in the pipeline is this case's result, not the end of the benchmark.
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_pass(case, scene, &facts.cells, map, run, &mut settings)
+    let outcome: Result<PassRun, String> = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (pass, tracker) = track_pass(case, scene, &facts.cells, map, run, &mut settings)?;
+        finished(&pass, &tracker)?;
+        Ok(pass)
     }))
     .unwrap_or_else(|_| Err("the pass panicked".into()));
     let (metrics, error, trace) = match outcome {
@@ -1160,6 +1175,18 @@ pub fn run_pass<'a>(
     run: &RunSettings,
     settings: &mut Value,
 ) -> Result<PassRun<'a>, String> {
+    track_pass(case, scene, cells, map, run, settings).map(|(pass, _)| pass)
+}
+
+/// [`run_pass`] that also hands out the finished tracker.
+pub fn track_pass<'a>(
+    case: &Case,
+    scene: &'a Scene,
+    cells: &'a [DVec3],
+    map: Option<&CapturedMap>,
+    run: &RunSettings,
+    settings: &mut Value,
+) -> Result<(PassRun<'a>, Tracker), String> {
     let motion = scene.motion;
     let (stored_map, anchor) = match (case.track, map) {
         (Track::GlobalTrue, _) => (Some(true_map()), Anchor::Known(Pose::IDENTITY)),
@@ -1242,7 +1269,7 @@ pub fn run_pass<'a>(
     pipeline.finish();
     wait_for_fusion(&tracker);
 
-    Ok(PassRun {
+    let pass = PassRun {
         outcomes,
         truth: &scene.truth,
         step_deg: motion.step_deg,
@@ -1261,7 +1288,8 @@ pub fn run_pass<'a>(
         cells,
         times_ms,
         fusion_wait_ms,
-    })
+    };
+    Ok((pass, tracker))
 }
 
 /// The kept stored frames with the frame each was measured in, as the tracker itself reports it (a
