@@ -57,12 +57,11 @@ const LOWER_TO_MM: f32 = 150.0;
 const LOWER_POINTS: usize = 150;
 /// Give-back: points of the part's lowest rows lie this near to a kept point...
 const NEAR_MM: f32 = 1.6;
-/// ...and face less up than this and stand clear of the middle of the table's noise (the normals of
-/// the table itself lean over at the foot of a wall), or stand well above the noise.
+/// ...and face less up than this and lie above the table's plane, or stand well above its noise.
 const ROW_MAX_UP: f32 = 0.8;
-const ROW_LEANING_NOISE: f32 = 1.5;
-/// At table height only a point facing sideways that lies on the wall above it comes back.
-const WALL_MAX_UP: f32 = 0.2;
+/// In the lower half of the noise only a point that faces sideways and lies on the wall above it
+/// comes back: the normals of the table itself lean over at the foot of a wall.
+const WALL_MAX_UP: f32 = 0.6;
 const WALL_NOISE: f32 = 3.0;
 const ROW_NOISE: f32 = 4.0;
 const ROW_MIN_MM: f32 = 0.15;
@@ -533,7 +532,8 @@ pub(super) fn isolate(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentCo
 /// The part's lowest rows, which the cut took with the table: points right beside a kept one
 /// that do not face up like the table, or stand clear of its noise; and an underside (facing
 /// down, under the object). Table beside the part or in its holes faces up at table height: it
-/// stays out, and so does the table right at the foot of a wall, where its normals lean over.
+/// stays out. Right at the foot of a wall the table's normals lean over: such a point comes back
+/// only when it lies above the plane or on the wall itself.
 fn give_back(points: &[Vec3], normals: Option<&[Vec3]>, labels: &mut [SegmentLabel], object: &[usize], table: &KnownTable, noise: f32, sign: f32) {
     let plane = &table.plane;
     let flat = OnPlane::new(*plane);
@@ -558,7 +558,7 @@ fn give_back(points: &[Vec3], normals: Option<&[Vec3]>, labels: &mut [SegmentLab
             if up.is_some_and(|u| u <= -0.5) && footprint.contains(&flat.cell(points[i], 1.5)) {
                 return true;
             }
-            (h > clear_of_noise || up.is_some_and(|u| u < ROW_MAX_UP && (h > ROW_LEANING_NOISE * noise || u < WALL_MAX_UP && on_wall(i)))) && near.has_within(points, points[i], NEAR_MM)
+            (h > clear_of_noise || up.is_some_and(|u| u < ROW_MAX_UP && (h > 0.0 || u < WALL_MAX_UP && on_wall(i)))) && near.has_within(points, points[i], NEAR_MM)
         })
         .collect();
     for i in back {

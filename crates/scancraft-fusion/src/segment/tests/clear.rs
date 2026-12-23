@@ -353,18 +353,23 @@ fn the_lowest_rows_and_an_underside_come_back_and_the_table_beside_them_does_not
     assert!(low > 150 && kept == low, "{kept} of {low} points of the lowest rows");
     assert!(b.s.kept(&c.segmentation, Part::Base) >= 0.99, "underside kept {}", b.s.kept(&c.segmentation, Part::Base));
     assert_eq!(b.s.kept(&c.segmentation, Part::Table), 0.0, "table right beside the walls");
-    // A scanner's normals lean over at the foot of a wall: such table points stay out as well (they
-    // came back at first, and Make Solid closed a bubble inside the part on three scenes).
+    // A scanner's normals lean over at the foot of a wall: such table points stay out unless they
+    // lie above the table's plane and so could be the wall (all of them came back at first, and Make
+    // Solid closed a bubble inside the part on three scenes).
     let mut leaning = b.s;
+    let mut foot = Vec::new();
     for i in 0..leaning.points.len() {
         let p = leaning.points[i];
         if leaning.parts[i] == Part::Table && p.x.abs() < 21.4 && p.y.abs() < 16.4 {
             let out = if p.x.abs() - 20.0 > p.y.abs() - 15.0 { Vec3::X * p.x.signum() } else { Vec3::Y * p.y.signum() };
             leaning.normals[i] = (out + Vec3::Z * 0.4).normalize();
+            foot.push(i);
         }
     }
     let c = check(&leaning, None);
-    assert!(leaning.kept(&c.segmentation, Part::Object) == 1.0 && leaning.kept(&c.segmentation, Part::Table) <= 0.0005, "kept {}, table {}", leaning.kept(&c.segmentation, Part::Object), leaning.kept(&c.segmentation, Part::Table));
+    assert_eq!(leaning.kept(&c.segmentation, Part::Object), 1.0);
+    let back = |low: bool| foot.iter().filter(|&&i| (leaning.points[i].z < -0.02) == low && c.segmentation.labels[i] == SegmentLabel::Object).count();
+    assert!(foot.len() > 100 && back(true) == 0 && 2 * back(false) < foot.len(), "{} + {} of {} table points at the foot", back(true), back(false), foot.len());
     // Without normals the rows clear of the table's noise still come back.
     let mut b = Build::new(14);
     b.level(Part::Table, 0.0, [-60.0, 60.0], [-60.0, 60.0], 1.0, |q| q.x.abs() > 20.3 || q.y.abs() > 15.3);
