@@ -452,14 +452,12 @@ impl Tracker {
             .flatten();
         // Too few matches to decide so far from where the motion leads, but clearly more than any other fit
         // that explains the frame has: the next one may prove it.
-        let ahead = found.iter().rev().filter(|c| rivals(c)).max_by_key(|c| support(c));
+        let ahead = found.iter().rev().filter(|c| rivals(c) || open && usable(c)).max_by_key(|c| support(c));
         let thin = ahead.filter(|c| {
             let (pose, n) = (&c.fit.geometry.pose, support(c));
-            let (at, offered) = (place(pose), offered(&rows, pose, gate) as f32);
-            let further = if at <= NEAR { 0.0 } else { (cfg.chance_share * offered).min(cfg.strong_min as f32) };
-            let least = (cfg.near_share * offered).max(further).max(cfg.still_min as f32);
+            let least = (cfg.near_share * offered(&rows, pose, gate) as f32).max(cfg.still_min as f32);
             let alone = found.iter().filter(|r| rivals(r) && apart(&r.fit.geometry.pose, pose, pivot, cfg.same_deg, cfg.same_mm)).all(|r| 2 * support(r) <= n);
-            !sure && !self.joint.lost && self.joint.followed < cfg.follow_frames && at <= AROUND && alone && n as f32 >= least
+            !sure && !self.joint.lost && self.joint.followed < cfg.follow_frames && place(pose) <= AROUND && alone && n as f32 >= least
                 && !(strong && contradicts(c, &rows, proposal, &cfg))
                 && self.pinned(&c.fit, &rows, true, false, &cfg)
                 && self.told_apart(pose, &rows, expected.as_ref())
