@@ -82,6 +82,7 @@ A disabled button, ribbon button or menu entry always says why in its tooltip.
 | **Reference** | The pass that defines the project frame; the other passes are placed relative to it. Make Reference (a pass's context menu) changes it. | "base", "anchor" |
 | **Accept / Keep Whole Pass** (Clean) | The automatic object choice Clean previews: Accept makes exactly the points it keeps the pass's object, Keep Whole Pass says the pass holds only the object (Merge takes every point). Merge uses the automatic choice if nothing is pressed. | "Confirm", "OK" |
 | **Take Over / Open Read-Only** | The answers when another computer has the project open ("Project in Use"): Take Over (destructive) takes its lock, Open Read-Only opens a copy that is saved only to a new place; the tab is named "… (read-only)". Never offered for a ScanCraft running on this computer. | "Break lock", "Steal" |
+| **Another Project Is There** | The question when a new project is saved where another one already is: Save Anyway renames the other project's folder and keeps it (another bundle is replaced; the question says that), Save As… proposes a free name. | |
 | **Close / Quit** | Close a tab; quit the app. | |
 | **Include in Merge / Leave Out of Merge** | Whether Merge uses a pass. | |
 | **Shown / hidden** | The eye in the browser. Tools work on shown passes. | "visible" |
@@ -98,6 +99,13 @@ Fixed phrases for why something is disabled:
   do next.
 - What a single setting does goes into that setting's tooltip.
 - Do not write "undoable" in notes: every edit is.
+- An input or source names what goes in: "Merged model", "Pass 3", "Pass 1, Pass 2 and 2 more"; never
+  "Scan passes" alone. Several passes of which some are not aligned: "Pass 2 is not aligned: the passes
+  are put together as they lie. Align them first, or show only one."
+- A step that makes a result outdated says what it deleted and why: "Pass 2 was deleted: deleted the
+  merged model and mesh, which no longer match. Undo restores them." The reason names the pass.
+- Undo and Redo of a capture say what became of the scan: "Undid Scan Pass 2 · Pass 2 is out of the
+  project · Redo brings it back".
 - Values carry their unit; a size says what is measured ("mm rim" for the length around a hole).
 - Make Solid's offset summary says what it did with each pass in one line: "Scan 3 moved 0.15 mm
   along its surface". A correction it did not apply is one short line — "correction refused",

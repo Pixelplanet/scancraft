@@ -34,9 +34,9 @@
 //! Should a save stop between the two steps, both files are real; the `.scancraft` file is the
 //! newer one and is the one used ([`locate`]).
 //!
-//! Every file of a save is written to a temporary file that is flushed and renamed over the old
-//! one, and the project file comes last, so an interrupted save leaves the previous project
-//! description in place.
+//! Every file of a save is written to a temporary file that is flushed; once all are written they
+//! are renamed over the old ones, the project file last ([`fsutil::all_or_nothing`]). A save that
+//! fails or is cut off while writing leaves the previous project as it was.
 //!
 //! A bundle (`<name>.scancraftz`, [`crate::bundle`]) is the same layout in one ZIP file.
 
