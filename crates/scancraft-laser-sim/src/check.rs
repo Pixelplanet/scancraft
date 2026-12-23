@@ -30,6 +30,11 @@ pub struct PlateCheck {
     pub samples: usize,
     /// Share of them that become points.
     pub points: f64,
+    /// Share of the samples more than 10 rows from a line end that are "model edge" and so left
+    /// out of `points`.
+    pub left_out: f64,
+    /// Share of *all* samples more than 10 rows from a line end that become points.
+    pub points_all: f64,
     /// Share of them where a plain detector finds the line in both images.
     pub drawn: f64,
     pub peak: f32,
@@ -41,9 +46,14 @@ impl PlateCheck {
         self.shift.iter().all(|s| s.abs() < 0.02) && self.centre.iter().all(|c| *c < 0.02) && self.depth[0] < 0.02 && self.depth[1] < 0.05 && self.wrong_pairs == 0 && self.drawn >= 0.95
     }
 
-    /// The code makes points of nearly all of it.
+    /// The code makes points of nearly all of it where the factory model fits the light.
     pub fn code_keeps(&self) -> bool {
         self.points >= 0.95
+    }
+
+    /// The code makes points of nearly all of it, also where the model is off.
+    pub fn code_keeps_all(&self) -> bool {
+        self.points_all >= 0.95
     }
 }
 
@@ -89,8 +99,10 @@ pub fn check_plate(scanner: &Scanner, z: f64, tilt: f64, shot: Shot, shift_px: f
     let mut depth: Vec<f64> = score.samples.iter().filter_map(|s| if let Outcome::Point(e) = s.1.outcome { Some(e) } else { None }).collect();
     // Ten rows are about 2 mm of the line at these distances.
     let ten_rows = 10.0 * z / 1482.0 * 1.3;
-    let inner: Vec<_> = score.samples.iter().filter(|s| s.0.to_end > ten_rows && !s.1.model_edge).collect();
+    let (edge, inner): (Vec<_>, Vec<_>) = score.samples.iter().filter(|s| s.0.to_end > ten_rows).partition(|s| s.1.model_edge);
     let share = |n: usize| n as f64 / inner.len() as f64;
+    let points = |v: &[&(crate::truth::Lit, crate::score::Scored)]| v.iter().filter(|s| matches!(s.1.outcome, Outcome::Point(_))).count();
+    let all = (edge.len() + inner.len()) as f64;
     PlateCheck {
         shift: [0, 1].map(|s| percentile(&mut centre[s].clone(), 0.5)),
         centre: [0, 1].map(|s| percentile(&mut centre[s].iter().map(|x| x.abs()).collect::<Vec<_>>(), 0.5)),
@@ -98,7 +110,9 @@ pub fn check_plate(scanner: &Scanner, z: f64, tilt: f64, shot: Shot, shift_px: f
         wrong_pairs: score.samples.iter().filter(|s| s.1.outcome == Outcome::WrongPair).count(),
         ghosts: score.ghosts,
         samples: inner.len(),
-        points: share(inner.iter().filter(|s| matches!(s.1.outcome, Outcome::Point(_))).count()),
+        points: share(points(&inner)),
+        left_out: edge.len() as f64 / all,
+        points_all: (points(&edge) + points(&inner)) as f64 / all,
         drawn: share(inner.iter().filter(|s| (0..2).all(|k| plain_rows[k][row(s.0.raw[k].1)].iter().any(|u| (u - s.0.raw[k].0).abs() < 1.0))).count()),
         peak,
     }

@@ -1,7 +1,8 @@
 //! The light sheets of the projector: the truth the images are drawn from.
 //!
 //! The factory model the code pairs lines with is a fit per image band; the sheets here are
-//! smooth surfaces fitted to it once ([`Lights::fit`]), so the code under test never sees them.
+//! smooth surfaces fitted to it once ([`Lights::fit`]), then moved to where the recorded light
+//! lies ([`CROSS_SHIFT`], [`SINGLE_OFFSET`]). The code under test never sees them.
 
 use crate::rig::SimRig;
 use glam::DVec3;
@@ -22,6 +23,21 @@ impl Sheet {
     pub fn apex(&self) -> DVec3 {
         match self {
             Sheet::Cone { apex, .. } | Sheet::Quadric { apex, .. } => *apex,
+        }
+    }
+
+    /// The sheet moved by `d` mm, light source included.
+    pub fn moved(&self, d: DVec3) -> Sheet {
+        match self {
+            Sheet::Cone { apex, c } => Sheet::Cone { apex: *apex + d, c: *c },
+            Sheet::Quadric { apex, q } => {
+                let mut m = *q;
+                // X(Y, Z) = d.x + X0(Y - d.y, Z - d.z), written out.
+                m[3] -= 2.0 * q[0] * d.y + q[1] * d.z;
+                m[4] -= 2.0 * q[2] * d.z + q[1] * d.y;
+                m[5] += d.x + q[0] * d.y * d.y + q[1] * d.y * d.z + q[2] * d.z * d.z - q[3] * d.y - q[4] * d.z;
+                Sheet::Quadric { apex: *apex + d, q: m }
+            }
         }
     }
 
@@ -87,7 +103,23 @@ pub struct FitQuality {
 /// by `a + b Y + c Z` mm (`examples/fit_lights.rs`: 23 313 points, 0.006 mm RMS).
 pub const SINGLE_OFFSET: [f64; 3] = [-0.0251, 0.000463, -0.000408];
 
+/// Measured on the Cross Lines recording: the recorded light of a section lies where the sheets
+/// fitted to the factory model lie after this move, mm (`examples/fit_lights.rs`, [`section_shift`]).
+/// Fitted to the points off the judged paper; on the paper it brings the median miss from 0.34 to
+/// 0.08 px (section 0) and from 0.78 to 0.09 px (section 1). Not caught: lines 2 to 5 of section 0,
+/// where single stretches stay up to 1.7 px off. Nearly all points are 190 to 250 mm away; further
+/// off the move is an assumption.
+pub const CROSS_SHIFT: [DVec3; 2] = [DVec3::new(0.083, -0.122, 0.025), DVec3::new(0.010, -0.023, 0.295)];
+
 impl Lights {
+    /// The lights with each cross section moved.
+    pub fn moved(mut self, by: [DVec3; 2]) -> Lights {
+        for (sheets, d) in self.cross.iter_mut().zip(by) {
+            sheets.iter_mut().for_each(|s| *s = s.moved(d));
+        }
+        self
+    }
+
     /// Sheets through the points of a factory model between 180 and 380 mm.
     pub fn fit(model: &MetroModel, rig: &SimRig) -> (Lights, FitQuality) {
         let starts = [DVec3::new(50.0, 2.2, 1.5), DVec3::new(54.0, 5.0, 1.0)];
@@ -130,6 +162,12 @@ pub enum Shot {
 pub fn model_miss(model: &MetroModel, rig: &SimRig, section: usize, line: usize, sheet: &Sheet, p: DVec3) -> f64 {
     let (u, v) = rig.project(0, p);
     let Some(predicted) = model.line(section, line).and_then(|b| b.right_from_left_refined(u, v)) else { return f64::NAN };
+    predicted - sheet_column(rig, sheet, p)
+}
+
+/// Right column where the sheet would be seen at the left position of a point near it.
+pub fn sheet_column(rig: &SimRig, sheet: &Sheet, p: DVec3) -> f64 {
+    let (u, v) = rig.project(0, p);
     let ray = rig.ray(0, u, v);
     // The depth where the left ray meets the sheet, by secant steps.
     let (mut a, mut b) = (p.z, p.z + 0.5);
@@ -142,7 +180,7 @@ pub fn model_miss(model: &MetroModel, rig: &SimRig, section: usize, line: usize,
         (a, fa, b) = (b, fb, c);
         fb = sheet.distance(ray * b);
     }
-    predicted - rig.right_column(u, b)
+    rig.right_column(u, b)
 }
 
 /// Points of a model line seen by both cameras, `180 <= z <= z_max`.
@@ -223,6 +261,31 @@ pub fn single_offset(model: &MetroModel, points: &[DVec3]) -> ([f64; 3], f64) {
         rms = (pts.iter().map(|(p, d)| miss(p, *d).powi(2)).sum::<f64>() / pts.len() as f64).sqrt();
     }
     ([c[0], c[1] / 100.0, c[2] / 100.0], rms)
+}
+
+/// The smallest move that brings a section's sheets onto recorded points (line, position), mm.
+/// Points far off (reflections, wrong partners) count little: weights `1 / (1 + (miss / 0.01 mm)^2)`.
+/// Moving a sheet within itself cannot be seen, and all sheets of a section run nearly the same
+/// way, so the points leave one direction almost open: there a small penalty (a move of 1 mm costs
+/// as much as a miss of 0.01 mm at every point) keeps the move near 0. Without it section 0 would
+/// move by 2 mm and take the lines nobody recorded far away.
+pub fn section_shift(sheets: &[Sheet], points: &[(usize, DVec3)]) -> DVec3 {
+    let mut shift = DVec3::ZERO;
+    for _ in 0..30 {
+        // Moving the sheet by `d` is moving the point by `-d`.
+        let miss = |l: usize, p: DVec3| sheets[l].distance(p - shift);
+        let rows = points.iter().map(|&(l, p)| {
+            let d = miss(l, p);
+            let w = 1.0 / (1.0 + (d / 0.01).powi(2)).sqrt();
+            let g = [DVec3::X, DVec3::Y, DVec3::Z].map(|a| (miss(l, p + a * 0.05) - miss(l, p - a * 0.05)) / 0.1);
+            (g.iter().map(|g| g * w).collect::<Vec<_>>(), d * w)
+        });
+        let hold = 0.01 * (points.len() as f64).sqrt();
+        let small = [DVec3::X, DVec3::Y, DVec3::Z].map(|a| ((a * hold).to_array().to_vec(), -hold * shift.dot(a)));
+        let step = least_squares(rows.chain(small), 3);
+        shift += DVec3::from_slice(&step);
+    }
+    shift
 }
 
 /// Linear least squares by the normal equations (Gaussian elimination with pivoting).

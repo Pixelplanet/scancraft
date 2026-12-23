@@ -113,7 +113,10 @@ impl SimRig {
     }
 }
 
-/// A device calibration like the POP 4's, from the public numbers in `docs/protocol/laser.md`.
+/// A device calibration like the POP 4's. Rectified focal length, principal points and baseline are
+/// those of `docs/protocol/laser.md`; the raw cameras' centres and lens numbers are the rounded
+/// ones of the calibration published with the recording `usb-pop4-v1` (not in that document);
+/// the yaw is rounded to 10 degrees.
 pub fn nominal_calibration() -> Arc<DeviceCalibration> {
     let (f, cy, cx, baseline) = (1482.67, 485.67, [340.44, 950.01], 118.63);
     let camera = |cx_raw: f64, cy_raw: f64, cx: f64, yaw_deg: f64, k: [f64; 5]| {

@@ -82,14 +82,78 @@ pub struct Drawn {
     pub look: Look,
 }
 
-/// The recording's numbers for drawn pairs of the same patches: every speckle seed gives two
-/// frames that differ only in sensor noise.
-pub fn simulate(scanner: &Scanner, patches: &[Drawn], shot: Shot, optics: &Optics, seeds: u64, fill: f64) -> (Measure, Noise, Vec<View>) {
-    let mut total = (Measure::default(), Noise::default(), Vec::new());
+/// How far a drawn value may be from the recorded one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Limit {
+    /// Relative, both ways.
+    Share(f64),
+    Factor(f64),
+    /// Difference of two shares.
+    Points(f64),
+}
+
+impl Limit {
+    pub fn holds(&self, recorded: f64, drawn: f64) -> bool {
+        match *self {
+            Limit::Share(x) => (drawn / recorded - 1.0).abs() <= x,
+            Limit::Factor(x) => drawn / recorded <= x && recorded / drawn <= x,
+            Limit::Points(x) => (recorded - drawn).abs() <= x,
+        }
+    }
+}
+
+/// One value judged over many independent sets of speckle and noise seeds. A single set is one
+/// throw of the dice: the share of points of one set can be off by several points.
+#[derive(Debug, Clone, Copy)]
+pub struct Ruling {
+    /// Mean, smallest and largest over the sets that have the value.
+    pub mean: f64,
+    pub range: (f64, f64),
+    /// Sets within the limit, and sets in all (a set without the value is not within it).
+    pub within: usize,
+    pub sets: usize,
+    /// The mean is within the limit.
+    pub ok: bool,
+}
+
+impl Ruling {
+    pub fn of(limit: Limit, recorded: f64, sets: &[f64]) -> Ruling {
+        let have: Vec<f64> = sets.iter().copied().filter(|x| x.is_finite()).collect();
+        let mean = if have.is_empty() { f64::NAN } else { have.iter().sum::<f64>() / have.len() as f64 };
+        let range = have.iter().fold((f64::NAN, f64::NAN), |(a, b), &x| (a.min(x), b.max(x)));
+        let within = have.iter().filter(|x| limit.holds(recorded, **x)).count();
+        Ruling { mean, range, within, sets: sets.len(), ok: limit.holds(recorded, mean) }
+    }
+}
+
+/// What is measured on drawn pairs.
+#[derive(Default)]
+pub struct Simulated {
+    /// One entry per set of seeds; no two sets share a seed.
+    pub sets: Vec<Measure>,
+    pub noise: Noise,
+    /// The first frame of every seed of the first set.
+    pub views: Vec<View>,
+}
+
+impl Simulated {
+    /// All sets together.
+    pub fn total(&self) -> Measure {
+        let mut m = Measure::default();
+        self.sets.iter().for_each(|s| m.merge(s));
+        m
+    }
+}
+
+/// The recording's numbers for drawn pairs of the same patches: `sets` times `seeds` speckle
+/// seeds, each with two frames that differ only in sensor noise.
+pub fn simulate(scanner: &Scanner, patches: &[Drawn], shot: Shot, optics: &Optics, sets: u64, seeds: u64, fill: f64) -> Simulated {
+    let mut total = Simulated::default();
+    total.sets.resize_with(sets as usize, Measure::default);
     for (i, Drawn { patch, rows, look }) in patches.iter().enumerate() {
         let scene = patch_scene(&scanner.rig, patch, patch.plane.expect("a patch with a plane"), *rows, *look);
         let clean = scanner.draw(&scene, shot, optics, fill);
-        let runs: Vec<(Measure, Noise, View)> = (0..seeds)
+        let runs: Vec<(Measure, Noise, Option<View>)> = (0..sets * seeds)
             .into_par_iter()
             .map(|seed| {
                 let view = |frame: u64| {
@@ -101,14 +165,39 @@ pub fn simulate(scanner: &Scanner, patches: &[Drawn], shot: Shot, optics: &Optic
                 let (mut m, mut n) = (Measure::default(), Noise::default());
                 m.add(&b, Some(&a), patch);
                 n.add(&a, &b, patch);
-                (m, n, a)
+                (m, n, (seed < seeds).then_some(a))
             })
             .collect();
-        for (m, n, view) in runs {
-            total.0.merge(&m);
-            total.1.merge(&n);
-            total.2.push(view);
+        for (k, (m, n, view)) in runs.into_iter().enumerate() {
+            total.sets[k / seeds as usize].merge(&m);
+            total.noise.merge(&n);
+            total.views.extend(view);
         }
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Shares of points of ten sets of seeds against the recorded 81.5 %, limit 10 points: the
+    /// first set alone passes, and so do six of ten, but the simulator is off by more.
+    #[test]
+    fn one_lucky_set_of_seeds_does_not_decide() {
+        let sets = [0.751, 0.736, 0.724, 0.693, 0.730, 0.709, 0.635, 0.727, 0.713, 0.727];
+        let limit = Limit::Points(0.10);
+        assert!(Ruling::of(limit, 0.815, &sets[..1]).ok);
+        let all = Ruling::of(limit, 0.815, &sets);
+        assert!(!all.ok && (all.within, all.sets) == (6, 10), "{all:?}");
+        assert_eq!(all.range, (0.635, 0.751));
+        // Nothing drawn is a miss, not a pass.
+        assert!(!Ruling::of(limit, 0.815, &[f64::NAN]).ok);
+    }
+
+    #[test]
+    fn limits_hold_both_ways() {
+        assert!(Limit::Share(0.15).holds(2.0, 2.29) && !Limit::Share(0.15).holds(2.0, 1.69));
+        assert!(Limit::Factor(1.5).holds(1.0, 0.67) && !Limit::Factor(1.5).holds(1.0, 0.66) && !Limit::Factor(1.5).holds(1.0, 1.51));
+    }
 }

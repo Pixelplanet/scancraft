@@ -4,7 +4,7 @@ use crate::render::{Clean, REFLECTED};
 use crate::rig::{SimRig, HEIGHT, WIDTH};
 use crate::scene::Scene;
 use crate::sheets::{model_miss, Sheet, Shot};
-use crate::trace::{Fate, Trace};
+use crate::trace::{Fate, Sample};
 use crate::truth::Lit;
 use scancraft_laser::metro::MetroModel;
 use scancraft_laser::steger::LinePoint;
@@ -78,7 +78,7 @@ pub struct Scored {
     pub cause: Cause,
     /// The model given to the code is far from the truth here.
     pub model_edge: bool,
-    /// Position of the matched chain sample in [`Trace::samples`].
+    /// Position of the matched chain sample in [`crate::trace::Trace::samples`].
     pub sample: Option<usize>,
 }
 
@@ -91,7 +91,8 @@ impl Scored {
 pub struct Score {
     /// Truth samples ([`Lit::counts`]) with what became of them.
     pub samples: Vec<(Lit, Scored)>,
-    /// Points further than 2 px from every lit point the left camera sees.
+    /// Points further than 2 px from every lit point the left camera sees in their row or the next, also at the border of the
+    /// image, where a lit point is no truth sample but the code still finds lines.
     pub ghosts: usize,
     pub points: usize,
 }
@@ -166,9 +167,10 @@ impl Judge<'_> {
         e
     }
 
+    /// `traced`: the left chain samples of the real code ([`crate::trace::Trace::samples`]);
     /// `centres`: the raw line centres the code finds in the left and right image.
-    pub fn score(&self, lit: Vec<Lit>, trace: &Trace, centres: &[Vec<LinePoint>; 2]) -> Score {
-        let samples = Rows::new(trace.samples.iter().enumerate().map(|(i, s)| (s.v as f64, i)));
+    pub fn score(&self, lit: Vec<Lit>, traced: &[Sample], centres: &[Vec<LinePoint>; 2]) -> Score {
+        let samples = Rows::new(traced.iter().enumerate().map(|(i, s)| (s.v as f64, i)));
         let rectified = [0, 1].map(|side| {
             Rows::new(centres[side].iter().map(|c| {
                 let (u, v) = self.rig.rectify(side, c.u as f64, c.v as f64);
@@ -178,8 +180,8 @@ impl Judge<'_> {
         let has_centre = |l: &Lit, side: usize| rectified[side].near(l.v).any(|(u, v)| (v - l.v).abs() <= 0.75 && (u - l.u[side]).abs() <= 1.5);
 
         // Ghosts: points away from every lit point.
-        let all = Rows::new(lit.iter().filter(|l| l.seen[0]).map(|l| (l.v, l.u[0])));
-        let points: Vec<_> = trace.samples.iter().filter(|s| s.fate == Fate::Point).collect();
+        let all = Rows::new(lit.iter().filter(|l| l.open[0]).map(|l| (l.v, l.u[0])));
+        let points: Vec<_> = traced.iter().filter(|s| s.fate == Fate::Point).collect();
         let ghosts = points.iter().filter(|s| !all.near(s.v as f64).any(|u| (u - s.u as f64).abs() <= 2.0)).count();
 
         let counted: Vec<Lit> = lit.into_iter().filter(Lit::counts).collect();
@@ -213,19 +215,19 @@ impl Judge<'_> {
                 let matched = samples
                     .near(l.v)
                     .filter(|&k| {
-                        let s = &trace.samples[k];
+                        let s = &traced[k];
                         let close = (s.v as f64 - l.v).abs() <= 0.75 && (s.u as f64 - l.u[0]).abs() <= 2.0;
                         close && (line_at(&self.clean[0], s.raw) & !REFLECTED == l.line as u8 + 1 || line_at(&self.clean[0], s.raw) == 0)
                     })
                     .min_by(|&a, &b| {
                         let d = |k: usize| {
-                            let s = &trace.samples[k];
+                            let s = &traced[k];
                             // A sample that became a point wins over one that did not.
                             (s.fate != Fate::Point, (s.u as f64 - l.u[0]).abs())
                         };
                         d(a).partial_cmp(&d(b)).unwrap()
                     });
-                let outcome = match matched.map(|k| &trace.samples[k]) {
+                let outcome = match matched.map(|k| &traced[k]) {
                     Some(s) if s.fate == Fate::Point => {
                         let right = line_at(&self.clean[1], s.raw_right.expect("a point has a partner"));
                         if right != 0 && right != l.line as u8 + 1 {

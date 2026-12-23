@@ -8,13 +8,18 @@
 //!   other numbers would do, with line profiles; an experiment, not a judgement
 //! `... realism -- <single pass> light <brightness>`: peak and line width alone, to set that
 //!   brightness (the paper is clipped there: the width tells how bright it is)
+//!
+//! `--sets 20 --seeds 8` (the defaults): so many independent sets of so many speckle seeds. A
+//! value is judged by its mean over the sets; the spread says how much one set can be trusted.
+//! `--factory-sheets`: the cross sheets as fitted to the factory model, not moved to where the
+//! recorded light is (how the first judgements were made).
 
 use rayon::prelude::*;
 use scancraft_laser::Pattern;
 use scancraft_laser_sim::measure::{percentile, Measure, Noise, Patch, Plane, Summary, View, CLASS_NAMES};
 use scancraft_laser_sim::pass::Pass;
 use scancraft_laser_sim::patches;
-use scancraft_laser_sim::realism::{line_rows, profile, simulate, Drawn, PAPER_FILL};
+use scancraft_laser_sim::realism::{line_rows, profile, simulate, Drawn, Limit, Ruling, Simulated, PAPER_FILL};
 use scancraft_laser_sim::render::{Optics, FROZEN};
 use scancraft_laser_sim::run::Scanner;
 use scancraft_laser_sim::scene::Look;
@@ -78,40 +83,45 @@ fn tuned(name: &str, m: &Measure, n: &Noise) {
     println!("{name:<10} variance / grey at grey: {}", n.curve().iter().map(|(g, s, c)| format!("{:.0}: {:.4} ({c})", g - 16.0, s * s / (g - 16.0))).collect::<Vec<_>>().join(", "));
 }
 
-/// The classes with at least 500 recorded samples against the limits.
-fn judge(name: &str, rec: &Measure, sim: &Measure) -> bool {
+/// The classes with at least 500 recorded samples against the limits, over every set of seeds.
+fn judge(name: &str, rec: &Measure, sim: &Simulated) -> bool {
     let mut all = true;
+    let total = sim.total();
     for k in 0..4 {
-        let (r, s) = (rec.class[k].summary(), sim.class[k].summary());
+        let (r, t) = (rec.class[k].summary(), total.class[k].summary());
         if r.samples < 500 {
             continue;
         }
-        println!("\n{name}, class {}: {} recorded samples, {} drawn; peak {:.0} / {:.0}", CLASS_NAMES[k], r.samples, s.samples, r.peak, s.peak);
-        let mut row = |what: &str, a: f64, b: f64, rule: u8| {
-            let ok = match rule {
-                0 => (b / a - 1.0).abs() <= 0.15,
-                1 => b / a <= 1.5 && a / b <= 1.5,
-                _ => (a - b).abs() <= 0.10,
+        let sets: Vec<Summary> = sim.sets.iter().map(|m| m.class[k].summary()).collect();
+        println!("\n{name}, class {}: {} recorded samples, {} drawn; peak {:.0} / {:.0}", CLASS_NAMES[k], r.samples, t.samples, r.peak, t.peak);
+        println!("  {:<22} recorded     drawn (smallest to largest set)  ratio  limit       sets within", "");
+        let mut row = |what: &str, value: &dyn Fn(&Summary) -> f64, limit: Limit| {
+            let a = value(&r);
+            let j = Ruling::of(limit, a, &sets.iter().map(value).collect::<Vec<_>>());
+            let text = match limit {
+                Limit::Share(x) => format!("{:.0} %", 100.0 * x),
+                Limit::Factor(x) => format!("factor {x}"),
+                Limit::Points(x) => format!("{:.0} points", 100.0 * x),
             };
-            let limit = ["15 %", "factor 1.5", "10 points"][rule as usize];
             // No number on the recording: nothing to compare with.
-            let verdict = if a.is_nan() { "not measured" } else if ok { "ok" } else { "MISSES" };
-            all &= ok || a.is_nan();
-            println!("  {what:<22} {a:8.4}  {b:8.4}  {:6.2}  {limit:<10} {verdict}", b / a);
+            let verdict = if a.is_nan() { "not measured" } else if j.ok { "ok" } else { "MISSES" };
+            all &= j.ok || a.is_nan();
+            println!("  {what:<22} {a:8.4}  {:8.4} ({:.4} to {:.4})      {:6.2}  {text:<10}  {:>3} of {:<3} {verdict}", j.mean, j.range.0, j.range.1, j.mean / a, j.within, j.sets);
         };
-        row("R1 width, px", r.r1_width, s.r1_width, 0);
+        row("R1 width, px", &|s| s.r1_width, Limit::Share(0.15));
         for (i, side) in ["left", "right"].iter().enumerate() {
-            row(&format!("R3 centre {side}, px"), r.r3_centre[i], s.r3_centre[i], 1);
+            row(&format!("R3 centre {side}, px"), &|s| s.r3_centre[i], Limit::Factor(1.5));
         }
-        row("R5 depth, mm", r.r5_depth, s.r5_depth, 1);
+        row("R5 depth, mm", &|s| s.r5_depth, Limit::Factor(1.5));
         for (i, side) in ["left", "right"].iter().enumerate() {
-            row(&format!("R6 repeat {side}, px"), r.r6_repeat[i], s.r6_repeat[i], 1);
+            row(&format!("R6 repeat {side}, px"), &|s| s.r6_repeat[i], Limit::Factor(1.5));
         }
-        row("R7 points", r.r7_points, s.r7_points, 2);
+        row("R7 points", &|s| s.r7_points, Limit::Points(0.10));
         for (i, side) in ["left", "right"].iter().enumerate() {
-            row(&format!("R8 yield {side}"), r.r8_yield[i], s.r8_yield[i], 2);
+            row(&format!("R8 yield {side}"), &|s| s.r8_yield[i], Limit::Points(0.10));
         }
-        println!("  (R4 contrast {:.3} / {:.3}, along {:.2} / {:.2}, across {:.2} / {:.2}; model residual {:.2?} / {:.2?})", r.r4_contrast, s.r4_contrast, r.r4_along, s.r4_along, r.r4_across, s.r4_across, r.residual, s.residual);
+        println!("  (R4 contrast {:.3} / {:.3}, along {:.2} / {:.2}, across {:.2} / {:.2})", r.r4_contrast, t.r4_contrast, r.r4_along, t.r4_along, r.r4_across, t.r4_across);
+        println!("  accepted pairs off the factory model, px, 10 / 50 / 90 %: recorded {:.2?}, drawn {:.2?}", r.residual, t.residual);
     }
     all
 }
@@ -138,9 +148,19 @@ fn cover_plane(pass: &Pass, cover: &Patch) -> Plane {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut option = |name: &str, default: u64| match args.iter().position(|a| a == name) {
+        Some(i) => {
+            let v = args[i + 1].parse().expect("a whole number");
+            args.drain(i..i + 2);
+            v
+        }
+        None => default,
+    };
+    let (sets, seeds) = (option("--sets", 20), option("--seeds", 8));
+    let factory = args.iter().position(|a| a == "--factory-sheets").map(|i| args.remove(i)).is_some();
     let pass = Pass::open(std::path::Path::new(&args[0])).expect("the pass opens");
-    let scanner = Scanner::of(&pass);
+    let scanner = if factory { Scanner::with_factory_sheets(&pass) } else { Scanner::of(&pass) };
     let paper: Vec<Patch> = patches::paper().into_iter().map(|mut p| {
         p.plane = patches::known_plane(&p.name);
         p
@@ -176,13 +196,13 @@ fn main() {
             let group = drawn(&group, &rows, albedo);
             println!("{name}: lines cover raw rows {}", group.iter().map(|g| format!("{:.0}-{:.0} ({})", g.rows.0, g.rows.1, g.patch.name)).collect::<Vec<_>>().join(", "));
             println!("{name}: {ground:.1} grey between the lines, reflectance {:.2}", ground / paper_fill);
-            let (sim, sim_noise, drawn_views) = simulate(&scanner, &group, shot, &optics, 8, paper_fill);
+            let sim = simulate(&scanner, &group, shot, &optics, if args[1] == "light" { 1 } else { sets }, seeds, paper_fill);
             if args[1] == "explain" {
-                let (a, b) = (noise.fit(), sim_noise.fit());
+                let (a, b) = (noise.fit(), sim.noise.fit());
                 println!("noise variance: recorded {:.2} + {:.4} x grey, drawn {:.2} + {:.4} x grey", a.0, a.1, b.0, b.1);
                 for g in &group {
                     for clipped in [true, false] {
-                        for (what, v) in [("recorded", &seen), ("drawn", &drawn_views)] {
+                        for (what, v) in [("recorded", &seen), ("drawn", &sim.views)] {
                             println!("  {} {}, grey at 0 to 12 px, {what:<8}: {:.0?}", g.patch.name, if clipped { "clipped" } else { "not clipped" }, profile(v, &g.patch, 0, clipped));
                         }
                     }
@@ -193,7 +213,7 @@ fn main() {
                     let s = m.total().summary();
                     format!("median peak {:.0}, R1 {:.2}", s.peak, s.r1_width)
                 };
-                println!("{name}: recorded {}; drawn {}", light(&rec), light(&sim));
+                println!("{name}: recorded {}; drawn {}", light(&rec), light(&sim.total()));
             } else {
                 ok &= judge(name, &rec, &sim);
             }
@@ -210,7 +230,7 @@ fn main() {
     for x in x.chunks_exact(8) {
         println!("{x:?}");
         let o = Optics { sheet_mm: x[0], blur_px: x[1], brightness: x[2], noise: [x[3], x[4]], speckle: x[5], grain: [x[6], x[7]], halo: 0.0 };
-        let (m, n, _) = simulate(&scanner, &white, Shot::Cross(0), &o, 4, PAPER_FILL);
-        tuned("drawn", &m, &n);
+        let s = simulate(&scanner, &white, Shot::Cross(0), &o, 1, 4, PAPER_FILL);
+        tuned("drawn", &s.total(), &s.noise);
     }
 }

@@ -110,7 +110,7 @@ fn the_scorer_names_moved_mispaired_and_missing_points() {
     let none = [Vec::new(), Vec::new()];
 
     let share = |t: &scancraft_laser_sim::trace::Trace, what: &dyn Fn(&Outcome) -> bool| {
-        let s = judge.score(lit.clone(), t, &none);
+        let s = judge.score(lit.clone(), &t.samples, &none);
         s.samples.iter().filter(|s| what(&s.1.outcome)).count() as f64 / s.samples.len() as f64
     };
     let good = |o: &Outcome| matches!(o, Outcome::Point(e) if *e <= 0.10);
@@ -144,7 +144,7 @@ fn the_scorer_names_moved_mispaired_and_missing_points() {
     for s in trace.samples.iter_mut().filter(|s| (600.0..700.0).contains(&s.v)) {
         (s.fate, s.point) = (Fate::NoPartner, None);
     }
-    let score = judge.score(lit.clone(), &trace, &none);
+    let score = judge.score(lit.clone(), &trace.samples, &none);
     for (l, s) in &score.samples {
         if (302.0..398.0).contains(&l.v) {
             assert_eq!(s.outcome, Outcome::Lost(Stage::NoCentre), "row {:.1}", l.v);
