@@ -141,16 +141,29 @@ fn describe(smooth: &Gray, pos: Vec2, angle: f32) -> [u64; 4] {
 
 /// Detects and describes features.
 pub fn detect(img: &Gray, config: &FeatureConfig) -> Vec<Feature> {
+    let _prof = scancraft_core::prof::span("color.detect");
+    detect_rows(img, config, img.data.len() >= 64 * 1024)
+}
+
+fn detect_rows(img: &Gray, config: &FeatureConfig, parallel: bool) -> Vec<Feature> {
+    use rayon::prelude::*;
     let (w, h) = (img.width, img.height);
     if w <= 2 * BORDER || h <= 2 * BORDER {
         return Vec::new();
     }
     let t = config.fast_threshold as i16;
     let mut scores = vec![0f32; w * h];
-    for y in BORDER..h - BORDER {
-        for x in BORDER..w - BORDER {
-            scores[y * w + x] = fast_score(img, x, y, t);
+    let score_row = |(y, row): (usize, &mut [f32])| {
+        if y >= BORDER && y < h - BORDER {
+            for x in BORDER..w - BORDER {
+                row[x] = fast_score(img, x, y, t);
+            }
         }
+    };
+    if parallel {
+        scores.par_chunks_mut(w).with_min_len(16).enumerate().for_each(score_row);
+    } else {
+        scores.chunks_mut(w).enumerate().for_each(score_row);
     }
     // 3x3 non-maximum suppression, then best Harris response per grid cell.
     let cells_x = w.div_ceil(config.cell_px);
@@ -183,14 +196,17 @@ pub fn detect(img: &Gray, config: &FeatureConfig) -> Vec<Feature> {
     chosen.truncate(config.max_features);
 
     let smooth = blur3(&blur3(img));
-    chosen
-        .into_iter()
-        .map(|(score, x, y)| {
-            let angle = orientation(&smooth, x, y);
-            let pos = Vec2::new(x as f32, y as f32);
-            Feature { pos, angle, score, descriptor: describe(&smooth, pos, angle) }
-        })
-        .collect()
+    let feature = |(score, x, y): (f32, usize, usize)| {
+        let angle = orientation(&smooth, x, y);
+        let pos = Vec2::new(x as f32, y as f32);
+        Feature { pos, angle, score, descriptor: describe(&smooth, pos, angle) }
+    };
+    // Indexed collection keeps the stable Harris ranking and all tie breaks.
+    if parallel && chosen.len() >= 128 {
+        chosen.into_par_iter().with_min_len(32).map(feature).collect()
+    } else {
+        chosen.into_iter().map(feature).collect()
+    }
 }
 
 #[inline]
@@ -208,6 +224,7 @@ pub fn match_features(
     ratio: f32,
     allowed: impl Fn(usize, usize) -> bool + Sync,
 ) -> Vec<(usize, usize, u32)> {
+    let _prof = scancraft_core::prof::span("color.match");
     use rayon::prelude::*;
     let best_for = |a: &[Feature], b: &[Feature], swap: bool| -> Vec<Option<(usize, u32)>> {
         a.par_iter()
@@ -278,6 +295,24 @@ pub fn blob_texture(w: usize, h: usize, seed: u64) -> Gray {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_detection_keeps_order_and_ties() {
+        for threads in [1, 4] {
+            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+                for (width, height) in [(0, 0), (12, 8), (433, 291)] {
+                    let mut image = Gray::new(width, height);
+                    let mut seed = 134u32;
+                    for p in &mut image.data {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        *p = ((seed >> 24) & 0xc0) as u8;
+                    }
+                    let cfg = FeatureConfig::default();
+                    assert_eq!(detect_rows(&image, &cfg, true), detect_rows(&image, &cfg, false));
+                }
+            });
+        }
+    }
 
     #[test]
     fn matches_a_shifted_image() {

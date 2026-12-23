@@ -1584,3 +1584,13 @@ never copy or translate their code. The owner sees the most gain in item 1.
    when the margin is weak (related: §2.10 scraper flip, §4.14).
 5. Later, only with demand: a guided inspection / repair workflow (measurements, primitive fits,
    parametric parts) and a read-only phone status view of a running scan.
+
+### 4.16 Found by the tracking benchmark and the live speed review (2026-12-22) — open
+
+- **Table taken for the turntable** (benchmark noise seed 5, all five `table-normal` marker cases): the plane lies
+  8 mm below the disc, a quarter of the cloud is background. Code: `turntable.rs`, `estimate_region_detailed`.
+- **Feature and Color after missing frames:** they often accept a wrong pose or stay lost
+  ([tracking-benchmark](reports/2026-12-22-tracking-benchmark.md)). After colour tracking stage 2.
+- **A capture stopped within its first frames may lose its pass** when the worker holds the tracker at that moment.
+  Read in `finish_capture`, not seen ([live-speed](reports/2026-12-22-live-speed.md), Review).
+- **Live speed on the scanner:** only recordings were used so far.

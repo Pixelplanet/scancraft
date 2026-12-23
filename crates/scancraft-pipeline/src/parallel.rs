@@ -21,6 +21,8 @@ use std::sync::{Arc, Condvar, Mutex};
 struct Job {
     seq: u64,
     frame: SensorFrame,
+    /// `false`: only keep the frame's place in the order.
+    prepare: bool,
 }
 
 struct Done {
@@ -108,7 +110,17 @@ impl ParallelFrames {
                     .name(format!("{thread_name}-{i}"))
                     .spawn(move || {
                         while let Some(job) = queue.pop() {
-                            let prepared = preparer.prepare(&job.frame);
+                            // A panic here must not take the frame with it: its number would never
+                            // come back and the caller would wait for it for good. Handed back
+                            // unprepared, the sequential stage does the work itself, and if it
+                            // panics too, it does so where the end of the pass is reported.
+                            let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                job.prepare.then(|| preparer.prepare(&job.frame)).flatten()
+                            }))
+                            .unwrap_or_else(|_| {
+                                log::error!("frame pool: preparing frame {} panicked", job.frame.frame_index);
+                                None
+                            });
                             if done_tx.send(Done { seq: job.seq, frame: job.frame, prepared }).is_err() {
                                 break;
                             }
@@ -140,13 +152,23 @@ impl ParallelFrames {
     /// Queues a frame if the window has room. Returns the sequence number, or `None` when the
     /// window is full (the caller drops the frame; the newest-frame policy).
     pub fn try_submit(&mut self, frame: SensorFrame) -> Option<u64> {
+        self.submit(frame, true)
+    }
+
+    /// [`try_submit`](Self::try_submit) for a frame nobody will process (a paused capture): it
+    /// comes back in its place in the order, unprepared, at no cost.
+    pub fn try_submit_unprepared(&mut self, frame: SensorFrame) -> Option<u64> {
+        self.submit(frame, false)
+    }
+
+    fn submit(&mut self, frame: SensorFrame, prepare: bool) -> Option<u64> {
         if self.inflight >= self.window {
             return None;
         }
         let seq = self.next_submit;
         self.next_submit += 1;
         self.inflight += 1;
-        self.queue.push(Job { seq, frame });
+        self.queue.push(Job { seq, frame, prepare });
         Some(seq)
     }
 
@@ -249,5 +271,48 @@ mod tests {
         assert_eq!(first.seq, 0);
         assert!(pool.try_submit(frame(2)).is_some(), "a returned frame makes room");
         assert_eq!((pool.next().unwrap().seq, pool.next().unwrap().seq), (1, 2));
+    }
+
+    /// Panics on every third frame.
+    struct Panicking(Jittery);
+
+    impl FramePreparer for Panicking {
+        fn prepare(&self, frame: &SensorFrame) -> Option<PreparedFrame> {
+            assert!(frame.frame_index % 3 != 1, "a preparer panic (expected in this test)");
+            self.0.prepare(frame)
+        }
+    }
+
+    #[test]
+    fn a_panic_while_preparing_returns_the_frame_unprepared_and_the_pool_goes_on() {
+        let preparer = Panicking(Jittery { calls: Arc::default() });
+        let (tx, rx) = mpsc::channel();
+        // On a thread of its own: without its frame `next` waits for good.
+        std::thread::spawn(move || {
+            let mut pool = ParallelFrames::new(Box::new(preparer), 2, 2, "test-prep");
+            let mut back = Vec::new();
+            for i in 0..9 {
+                pool.try_submit(frame(i)).expect("room");
+                if i > 0 {
+                    back.extend(pool.next().map(|f| (f.frame.frame_index, f.prepared.is_some())));
+                }
+            }
+            back.extend(pool.next().map(|f| (f.frame.frame_index, f.prepared.is_some())));
+            let _ = tx.send(back);
+        });
+        let back = rx.recv_timeout(Duration::from_secs(60)).expect("the pool lost a frame");
+        assert_eq!(back, (0..9).map(|i| (i, i % 3 != 1)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn an_unprepared_frame_keeps_its_place_and_costs_no_preparation() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let mut pool = ParallelFrames::new(Box::new(Jittery { calls: Arc::clone(&calls) }), 2, 4, "test-prep");
+        pool.try_submit(frame(3)).unwrap();
+        pool.try_submit_unprepared(frame(4)).unwrap();
+        pool.try_submit(frame(5)).unwrap();
+        let back: Vec<_> = (0..3).map(|_| pool.next().unwrap()).map(|f| (f.frame.frame_index, f.prepared.is_some())).collect();
+        assert_eq!(back, [(3, true), (4, false), (5, true)]);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 }

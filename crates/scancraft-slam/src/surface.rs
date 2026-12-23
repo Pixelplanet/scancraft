@@ -21,9 +21,10 @@
 //! surfel, not over the neighbourhood: real surface next to a stray sheet vouches for itself
 //! only, not for the sheet.
 
+use crate::voxel_index::{CellMap, VoxelIndex};
 use crate::voxel_map::Surfel;
 use glam::Vec3;
-use std::collections::{HashMap, HashSet};
+use rayon::prelude::*;
 
 /// Output filtering of the fused surface (see the module docs).
 #[derive(Debug, Clone, PartialEq)]
@@ -98,7 +99,8 @@ struct Info {
     /// Confidence currently counted in the coarse cell.
     confidence: f32,
     key: [i32; 3],
-    coarse: [i32; 3],
+    /// Index of its coarse cell in [`SurfaceModel::coarse`].
+    cell: u32,
     carved: bool,
     visible: bool,
     reported: bool,
@@ -153,11 +155,24 @@ impl ViewSpread {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+/// One occupied cell of the coarse support grid.
+#[derive(Debug, Clone)]
 struct Coarse {
     members: Vec<u32>,
     confidence: f32,
+    /// Indices of the 3 x 3 x 3 cells around this one (itself in the middle) in x, y, z order,
+    /// [`NO_CELL`] where nothing was ever stored. Kept as links so that [`SurfaceModel::refresh`]
+    /// needs no lookups.
+    around: [u32; 27],
+    /// Something about a member changed since the last refresh.
+    dirty: bool,
+    /// Listed for evaluation by the refresh in progress.
+    listed: bool,
+    /// The neighbourhood had [`SurfaceFilter::min_support`] when it was last evaluated.
+    supported: bool,
 }
+
+const NO_CELL: u32 = u32::MAX;
 
 /// What changed in the output surface since the consumer last asked
 /// ([`Tracker::take_update`](crate::Tracker::take_update)).
@@ -175,12 +190,17 @@ pub struct SurfaceModel {
     filter: SurfaceFilter,
     surfels: Vec<Surfel>,
     info: Vec<Info>,
+    // Bounds of consecutive insertion-order blocks in coarse-key space.
+    // Membership is fixed even if the surfel moves or is carved.
+    carve_blocks: Vec<([i32; 3], [i32; 3])>,
     /// Per-surfel viewpoint spread, one entry per surfel, allocated only once an observation
     /// carries a [`View`] (pose-led passes). `None` otherwise: dense depth models pay nothing.
     views: Option<Vec<ViewSpread>>,
-    cells: HashMap<[i32; 3], u32>,
-    coarse: HashMap<[i32; 3], Coarse>,
-    dirty: HashSet<[i32; 3]>,
+    cells: VoxelIndex,
+    coarse: Vec<Coarse>,
+    coarse_index: CellMap<u32>,
+    /// The cells with [`Coarse::dirty`] set.
+    dirty: Vec<u32>,
     /// Surfels that became visible and were not handed out yet.
     unreported: Vec<u32>,
     visible: usize,
@@ -192,6 +212,8 @@ pub struct SurfaceModel {
     withdrawn_pending: usize,
 }
 
+const CARVE_BLOCK: usize = 256;
+
 impl SurfaceModel {
     pub fn new(voxel_mm: f32, filter: SurfaceFilter) -> Self {
         Self {
@@ -199,10 +221,12 @@ impl SurfaceModel {
             filter,
             surfels: Vec::new(),
             info: Vec::new(),
+            carve_blocks: Vec::new(),
             views: None,
-            cells: HashMap::new(),
-            coarse: HashMap::new(),
-            dirty: HashSet::new(),
+            cells: VoxelIndex::default(),
+            coarse: Vec::new(),
+            coarse_index: CellMap::default(),
+            dirty: Vec::new(),
             unreported: Vec::new(),
             visible: 0,
             revision: 0,
@@ -250,7 +274,7 @@ impl SurfaceModel {
             return;
         }
         self.filter.min_view_spread_mm = mm;
-        self.dirty.extend(self.coarse.keys().copied());
+        self.mark_all_dirty();
         self.refresh();
     }
 
@@ -265,8 +289,44 @@ impl SurfaceModel {
         }
         self.filter.merge_along_normal_mm = merge;
         self.filter.min_observations = min_observations;
-        self.dirty.extend(self.coarse.keys().copied());
+        self.mark_all_dirty();
         self.refresh();
+    }
+
+    fn mark_dirty(&mut self, cell: u32) {
+        let c = &mut self.coarse[cell as usize];
+        if !c.dirty {
+            c.dirty = true;
+            self.dirty.push(cell);
+        }
+    }
+
+    fn mark_all_dirty(&mut self) {
+        for cell in 0..self.coarse.len() as u32 {
+            self.mark_dirty(cell);
+        }
+    }
+
+    /// The coarse cell at `key`, created and linked to its neighbours if it is new.
+    fn coarse_cell(&mut self, key: [i32; 3]) -> u32 {
+        if let Some(&cell) = self.coarse_index.get(&key) {
+            return cell;
+        }
+        let cell = self.coarse.len() as u32;
+        self.coarse_index.insert(key, cell);
+        let mut around = [NO_CELL; 27];
+        for (n, slot) in around.iter_mut().enumerate() {
+            let d = n as i32;
+            if let Some(&other) = self.coarse_index.get(&[key[0] + d / 9 - 1, key[1] + d / 3 % 3 - 1, key[2] + d % 3 - 1]) {
+                *slot = other;
+                if other != cell {
+                    // Seen from there this cell lies the opposite way.
+                    self.coarse[other as usize].around[26 - n] = cell;
+                }
+            }
+        }
+        self.coarse.push(Coarse { members: Vec::new(), confidence: 0.0, around, dirty: false, listed: false, supported: false });
+        cell
     }
 
     /// Removes everything. Points handed out so far are withdrawn (the revision increases) and
@@ -313,23 +373,16 @@ impl SurfaceModel {
     /// behaves exactly like [`insert`](Self::insert) (dense depth sources do not need the rule).
     pub fn insert_observed(&mut self, position: Vec3, normal: Vec3, view_cos: f32, view: Option<View>) -> Option<usize> {
         let key = self.key(position);
-        let [kx, ky, kz] = key;
         let mut best: Option<(f32, u32)> = None;
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    if let Some(&i) = self.cells.get(&[kx + dx, ky + dy, kz + dz]) {
-                        let d = self.surfels[i as usize].position.distance_squared(position);
-                        if best.is_none_or(|(bd, _)| d < bd) {
-                            best = Some((d, i));
-                        }
-                    }
-                }
+        for i in self.cells.around(key).into_iter().flatten() {
+            let d = self.surfels[i as usize].position.distance_squared(position);
+            if best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, i));
             }
         }
         let target = match best {
             Some((d, i)) if d <= self.voxel_mm * self.voxel_mm => Some(i),
-            _ => self.merge_along_normal(position, normal).or_else(|| self.cells.get(&key).copied()),
+            _ => self.merge_along_normal(position, normal).or_else(|| self.cells.get(key)),
         };
         if let Some(i) = target {
             self.merge(i as usize, position, normal, view_cos, view);
@@ -337,7 +390,17 @@ impl SurfaceModel {
         }
         let i = self.surfels.len();
         let coarse = self.coarse_key(key);
+        if i % CARVE_BLOCK == 0 {
+            self.carve_blocks.push((coarse, coarse));
+        } else {
+            let (lo, hi) = self.carve_blocks.last_mut().unwrap();
+            for a in 0..3 {
+                lo[a] = lo[a].min(coarse[a]);
+                hi[a] = hi[a].max(coarse[a]);
+            }
+        }
         self.cells.insert(key, i as u32);
+        let cell = self.coarse_cell(coarse);
         self.surfels.push(Surfel { position, normal, count: 1 });
         self.info.push(Info {
             view_weight: view_cos,
@@ -345,7 +408,7 @@ impl SurfaceModel {
             misses: 0,
             confidence: 0.0,
             key,
-            coarse,
+            cell,
             carved: false,
             visible: false,
             reported: false,
@@ -361,7 +424,7 @@ impl SurfaceModel {
                 views[i].note(view);
             }
         }
-        self.coarse.entry(coarse).or_default().members.push(i as u32);
+        self.coarse[cell as usize].members.push(i as u32);
         self.update_confidence(i);
         Some(i)
     }
@@ -406,20 +469,15 @@ impl SurfaceModel {
         };
         const CROSS: [[i32; 3]; 7] = [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
         for k in -steps..=steps {
-            let [kx, ky, kz] = self.key(position + n * (k as f32 * self.voxel_mm));
+            let key = self.key(position + n * (k as f32 * self.voxel_mm));
             if k == 0 {
-                for dx in -1..=1 {
-                    for dy in -1..=1 {
-                        for dz in -1..=1 {
-                            if let Some(&i) = self.cells.get(&[kx + dx, ky + dy, kz + dz]) {
-                                consider(i, &mut best);
-                            }
-                        }
-                    }
+                for i in self.cells.around(key).into_iter().flatten() {
+                    consider(i, &mut best);
                 }
             } else {
+                let [kx, ky, kz] = key;
                 for [dx, dy, dz] in CROSS {
-                    if let Some(&i) = self.cells.get(&[kx + dx, ky + dy, kz + dz]) {
+                    if let Some(i) = self.cells.get([kx + dx, ky + dy, kz + dz]) {
                         consider(i, &mut best);
                     }
                 }
@@ -460,11 +518,9 @@ impl SurfaceModel {
         let info = &mut self.info[i];
         let delta = c - info.confidence;
         info.confidence = c;
-        let coarse = info.coarse;
-        if let Some(cell) = self.coarse.get_mut(&coarse) {
-            cell.confidence += delta;
-        }
-        self.dirty.insert(coarse);
+        let cell = info.cell;
+        self.coarse[cell as usize].confidence += delta;
+        self.mark_dirty(cell);
     }
 
     /// Free-space carving with one view: surfels for which `seen_through` holds collect a miss and
@@ -477,17 +533,39 @@ impl SurfaceModel {
     /// [`carve`](Self::carve) limited to surfels whose coarse cell overlaps the box `[min, max]`
     /// (e.g. the space one view saw). Equivalent to `carve` when nothing outside the box can be
     /// seen through, but costs only the surfels near the view instead of the whole model.
-    pub fn carve_within(&mut self, min: Vec3, max: Vec3, seen_through: impl FnMut(Vec3) -> bool) -> usize {
+    pub fn carve_within(&mut self, min: Vec3, max: Vec3, seen_through: impl Fn(Vec3) -> bool + Sync) -> usize {
         let size = self.voxel_mm * self.filter.coarse_voxels.max(1) as f32;
         let lo = (min / size).floor();
         let hi = (max / size).floor();
         let inside = |k: &[i32; 3]| {
             (0..3).all(|a| (k[a] as f32) >= lo[a] && (k[a] as f32) <= hi[a])
         };
-        let mut indices: Vec<usize> =
-            self.coarse.iter().filter(|(k, _)| inside(k)).flat_map(|(_, c)| c.members.iter().map(|&i| i as usize)).collect();
-        indices.sort_unstable();
-        self.carve_indices(indices.into_iter(), seen_through)
+        // Blocks wholly outside are skipped, and only blocks across the border look at each
+        // surfel's own cell (its original one, never the moving mean).
+        let blocks: Vec<(usize, bool)> = self
+            .carve_blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, (first, last))| !(0..3).any(|a| (first[a] as f32) > hi[a] || (last[a] as f32) < lo[a]))
+            .map(|(block, (first, last))| (block, inside(first) && inside(last)))
+            .collect();
+        // Testing the surfels reads only what carving another one leaves alone (position, own
+        // state), so it runs in parallel; the misses are counted one by one in insertion order.
+        let this = &*self;
+        let hits: Vec<usize> = blocks
+            .par_iter()
+            .with_min_len(16)
+            .flat_map_iter(|&(block, whole)| {
+                let start = block * CARVE_BLOCK;
+                let end = (start + CARVE_BLOCK).min(this.info.len());
+                let (inside, seen_through) = (&inside, &seen_through);
+                (start..end).filter(move |&i| {
+                    let info = &this.info[i];
+                    !info.carved && (whole || inside(&this.coarse_key(info.key))) && seen_through(this.surfels[i].position)
+                })
+            })
+            .collect();
+        self.carve_indices(hits.into_iter(), |_| true)
     }
 
     fn carve_indices(&mut self, indices: impl Iterator<Item = usize>, mut seen_through: impl FnMut(Vec3) -> bool) -> usize {
@@ -500,8 +578,8 @@ impl SurfaceModel {
             if self.info[i].misses as f32 >= self.info[i].confidence.max(1.0) {
                 self.info[i].carved = true;
                 let key = self.info[i].key;
-                if self.cells.get(&key) == Some(&(i as u32)) {
-                    self.cells.remove(&key);
+                if self.cells.get(key) == Some(i as u32) {
+                    self.cells.remove(key);
                 }
                 self.update_confidence(i);
                 removed += 1;
@@ -515,34 +593,36 @@ impl SurfaceModel {
         if self.dirty.is_empty() {
             return;
         }
-        let mut region: HashSet<[i32; 3]> = HashSet::with_capacity(self.dirty.len() * 4);
-        for c in self.dirty.drain() {
-            for dx in -1..=1 {
-                for dy in -1..=1 {
-                    for dz in -1..=1 {
-                        let n = [c[0] + dx, c[1] + dy, c[2] + dz];
-                        if self.coarse.contains_key(&n) {
-                            region.insert(n);
-                        }
-                    }
+        // The changed cells and their neighbours: a cell's support is its neighbourhood's.
+        let mut region: Vec<u32> = Vec::with_capacity(self.dirty.len() * 2);
+        for &c in &self.dirty {
+            for n in self.coarse[c as usize].around {
+                if n != NO_CELL && !std::mem::replace(&mut self.coarse[n as usize].listed, true) {
+                    region.push(n);
                 }
             }
         }
+        self.dirty.clear();
         let min_spread = self.filter.min_view_spread_mm;
         let min_observations = self.filter.min_observations;
         let mut withdrawn = false;
         for c in region {
             let mut support = 0.0;
-            for dx in -1..=1 {
-                for dy in -1..=1 {
-                    for dz in -1..=1 {
-                        if let Some(cell) = self.coarse.get(&[c[0] + dx, c[1] + dy, c[2] + dz]) {
-                            support += cell.confidence;
-                        }
-                    }
+            for n in self.coarse[c as usize].around {
+                if n != NO_CELL {
+                    support += self.coarse[n as usize].confidence;
                 }
             }
-            let cell = &self.coarse[&c];
+            let cell = &mut self.coarse[c as usize];
+            cell.listed = false;
+            let supported = support >= self.filter.min_support;
+            let changed = std::mem::take(&mut cell.dirty) | (cell.supported != supported);
+            cell.supported = supported;
+            // Nothing about the members changed, and the support still says the same: neither can
+            // their visibility.
+            if !changed {
+                continue;
+            }
             for &i in &cell.members {
                 let info = &mut self.info[i as usize];
                 // The spread is the surfel's own (real surface next to a sheet does not vouch
@@ -558,7 +638,7 @@ impl SurfaceModel {
                     (true, info.confidence >= self.filter.min_confidence)
                 };
                 let show = !info.carved
-                    && (!self.filter.enabled || (spread_ok && observed_ok && (alone_ok || support >= self.filter.min_support)));
+                    && (!self.filter.enabled || (spread_ok && observed_ok && (alone_ok || supported)));
                 if show && !info.visible {
                     info.visible = true;
                     self.visible += 1;
@@ -629,6 +709,191 @@ impl SurfaceModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn carving_visits_exactly_the_coarse_members() {
+        for size in [0, 1, 255, 256, 257, 12000] {
+            let mut model = SurfaceModel::new(0.5, SurfaceFilter::default());
+            let mut seed = 43u32;
+            let mut coord = || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed % 120) as f32 - 60.0
+            };
+            for _ in 0..size {
+                let p = Vec3::new(coord(), coord(), coord());
+                model.insert(p, Vec3::Y, 1.);
+                model.insert(p, Vec3::Y, 1.);
+            }
+            for b in [10.0f32, 25., 70.] {
+                let width = model.voxel_mm * model.filter.coarse_voxels as f32;
+                let mut sorted: Vec<_> = model.coarse_index.iter().map(|(k, &c)| (k, &model.coarse[c as usize]))
+                    .filter(|(k,_)| k.iter().all(|&x| ((-b/width).floor()..=(b/width).floor()).contains(&(x as f32))))
+                    .flat_map(|(_,c)| c.members.iter().map(|&i| i as usize)).collect();
+                sorted.sort_unstable();
+                let bits = |p: Vec3| p.to_array().map(f32::to_bits);
+                let mut expected: Vec<_> = sorted.into_iter().filter(|&i| !model.info[i].carved)
+                    .map(|i| bits(model.surfels[i].position)).collect();
+                expected.sort_unstable();
+                let visited = std::sync::Mutex::new(Vec::new());
+                model.carve_within(Vec3::splat(-b), Vec3::splat(b), |p| { visited.lock().unwrap().push(bits(p)); p.x > 0. });
+                let mut visited = visited.into_inner().unwrap();
+                visited.sort_unstable();
+                assert_eq!(visited, expected);
+            }
+        }
+    }
+
+    /// The model's rules without its shortcuts: one hash map entry per voxel, every surfel looked
+    /// at by every carve, every surfel's visibility worked out afresh at every refresh.
+    struct Plain {
+        voxel_mm: f32,
+        filter: SurfaceFilter,
+        surfels: Vec<(Surfel, Info)>,
+        cells: HashMap<[i32; 3], usize>,
+        support: HashMap<[i32; 3], f32>,
+        shown: Vec<bool>,
+    }
+
+    impl Plain {
+        fn new(voxel_mm: f32, filter: SurfaceFilter) -> Self {
+            Self { voxel_mm, filter, surfels: Vec::new(), cells: HashMap::new(), support: HashMap::new(), shown: Vec::new() }
+        }
+
+        fn note_confidence(&mut self, i: usize) {
+            let (s, info) = &mut self.surfels[i];
+            let c = if info.carved { 0.0 } else { info.view_weight * (info.normal_sum.length() / s.count as f32) };
+            *self.support.entry(info.key.map(|v| v.div_euclid(self.filter.coarse_voxels))).or_default() += c - info.confidence;
+            info.confidence = c;
+        }
+
+        fn insert(&mut self, p: Vec3, n: Vec3, view_cos: f32) {
+            let k = (p / self.voxel_mm).floor();
+            let key = [k.x as i32, k.y as i32, k.z as i32];
+            let mut best: Option<(f32, usize)> = None;
+            for i in neighbours(key).filter_map(|k| self.cells.get(&k).copied()) {
+                let d = self.surfels[i].0.position.distance_squared(p);
+                if best.is_none_or(|(b, _)| d < b) {
+                    best = Some((d, i));
+                }
+            }
+            let near = best.filter(|&(d, _)| d <= self.voxel_mm * self.voxel_mm).map(|(_, i)| i);
+            let i = if let Some(i) = near.or_else(|| self.cells.get(&key).copied()) {
+                let (s, info) = &mut self.surfels[i];
+                s.count += 1;
+                let w = 1.0 / s.count as f32;
+                s.position += (p - s.position) * w;
+                let n = if n.dot(s.normal) < 0.0 { -n } else { n };
+                s.normal = (s.normal + (n - s.normal) * w).normalize_or(s.normal);
+                info.view_weight += view_cos;
+                info.normal_sum += n;
+                i
+            } else {
+                let info = Info { view_weight: view_cos, normal_sum: n, misses: 0, confidence: 0.0, key, cell: 0, carved: false, visible: false, reported: false };
+                self.surfels.push((Surfel { position: p, normal: n, count: 1 }, info));
+                self.cells.insert(key, self.surfels.len() - 1);
+                self.surfels.len() - 1
+            };
+            self.note_confidence(i);
+        }
+
+        fn carve_within(&mut self, min: Vec3, max: Vec3, seen_through: impl Fn(Vec3) -> bool) -> usize {
+            let size = self.voxel_mm * self.filter.coarse_voxels as f32;
+            let (lo, hi) = ((min / size).floor(), (max / size).floor());
+            let mut removed = 0;
+            for i in 0..self.surfels.len() {
+                let (s, info) = &mut self.surfels[i];
+                let coarse = info.key.map(|v| v.div_euclid(self.filter.coarse_voxels));
+                if info.carved || (0..3).any(|a| (coarse[a] as f32) < lo[a] || coarse[a] as f32 > hi[a]) || !seen_through(s.position) {
+                    continue;
+                }
+                info.misses += 1;
+                if info.misses as f32 >= info.confidence.max(1.0) {
+                    info.carved = true;
+                    if self.cells.get(&info.key) == Some(&i) {
+                        self.cells.remove(&info.key);
+                    }
+                    self.note_confidence(i);
+                    removed += 1;
+                }
+            }
+            removed
+        }
+
+        fn refresh(&mut self) {
+            let f = &self.filter;
+            self.shown = self.surfels.iter().map(|(s, info)| {
+                let mut support = 0.0;
+                for c in neighbours(info.key.map(|v| v.div_euclid(f.coarse_voxels))).filter_map(|k| self.support.get(&k)) {
+                    support += c;
+                }
+                let (seen_enough, alone) = if f.min_observations > 1 { (s.count >= f.min_observations, false) } else { (true, info.confidence >= f.min_confidence) };
+                !info.carved && seen_enough && (alone || support >= f.min_support)
+            }).collect();
+        }
+
+        fn points(&self) -> Vec<scancraft_core::Point3D> {
+            self.surfels.iter().zip(&self.shown).filter(|(_, &shown)| shown).map(|((s, _), _)| crate::surfel_point(s)).collect()
+        }
+    }
+
+    fn neighbours(k: [i32; 3]) -> impl Iterator<Item = [i32; 3]> {
+        (0..27).map(move |n| [k[0] + n / 9 - 1, k[1] + n / 3 % 3 - 1, k[2] + n % 3 - 1])
+    }
+
+    #[test]
+    fn the_surface_is_that_of_the_plain_rules_through_merging_carving_clearing_and_wider_cells() {
+        let mut seed = 11u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let same = |model: &SurfaceModel, plain: &Plain, step: usize| {
+            let bits = |points: Vec<scancraft_core::Point3D>| -> Vec<[u32; 6]> {
+                points.iter().map(|p| { let (a, n) = (p.position, p.normal); [a[0], a[1], a[2], n[0], n[1], n[2]].map(f32::to_bits) }).collect()
+            };
+            let (a, b) = (bits(model.points()), bits(plain.points()));
+            assert_eq!((a.len(), model.len()), (b.len(), b.len()), "step {step}");
+            assert!(a == b, "step {step}: the points differ");
+        };
+        let (mut carved, mut shown) = (0, 0);
+        for round in 0..6 {
+            let filter = SurfaceFilter { min_observations: if round % 3 == 2 { 2 } else { 0 }, ..SurfaceFilter::default() };
+            let mut model = SurfaceModel::new(0.5, filter.clone());
+            let mut plain = Plain::new(0.5, filter);
+            for step in 0..40 {
+                if step == 20 {
+                    // A cleared model starts over, here with wider support cells.
+                    model.clear();
+                    model.set_point_spacing(0.5 + round as f32 * 0.3);
+                    plain = Plain::new(0.5, model.filter().clone());
+                }
+                // One view of a wavy sheet, off by up to half a voxel: surfels drift as they merge.
+                let (ox, oz) = (next() * 16.0 - 10.0, next() * 16.0 - 10.0);
+                let off = next() * 0.5 - 0.25;
+                for i in 0..400 {
+                    let (x, z) = (ox + (i % 20) as f32 * 0.4 + next() * 0.1, oz + (i / 20) as f32 * 0.4 + next() * 0.1);
+                    let p = Vec3::new(x, (x * 0.4).sin() + off + if i % 37 == 0 { next() * 8.0 } else { 0.0 }, z);
+                    let n = Vec3::new(next() * 0.4 - 0.2, -1.0, next() * 0.4 - 0.2).normalize();
+                    let cos = 0.4 + next() * 0.6;
+                    model.insert(p, n, cos);
+                    plain.insert(p, n, cos);
+                }
+                let centre = Vec3::new(next() * 20.0 - 10.0, next() * 4.0, next() * 20.0 - 10.0);
+                let reach = Vec3::splat(2.0 + next() * 9.0);
+                let front = next() * 3.0 - 1.0;
+                let through = |p: Vec3| p.y > front + 0.05 * p.x;
+                let removed = model.carve_within(centre - reach, centre + reach, through);
+                assert_eq!(removed, plain.carve_within(centre - reach, centre + reach, through), "step {step}");
+                carved += removed;
+                model.refresh();
+                plain.refresh();
+                same(&model, &plain, step);
+                shown += model.len();
+            }
+        }
+        assert!(carved > 1000 && shown > 10_000, "the test must carve and show surface: {carved}, {shown}");
+    }
 
     fn patch(model: &mut SurfaceModel, origin: Vec3, n: i32, pitch: f32) {
         for i in 0..n {
@@ -662,7 +927,7 @@ mod tests {
         // 32 bytes per surfel, allocated only while the pose-spread rule is on (see the module
         // docs and result notes); dense depth models do not carry it at all.
         assert_eq!(std::mem::size_of::<ViewSpread>(), 32);
-        assert_eq!(std::mem::size_of::<Info>(), 52, "the dense-source per-surfel state is unchanged");
+        assert_eq!(std::mem::size_of::<Info>(), 44, "the dense-source per-surfel state");
     }
 
     #[test]

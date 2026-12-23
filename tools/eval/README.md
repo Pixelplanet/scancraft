@@ -9,6 +9,9 @@ Everything is outside the repository: point `--out` at a folder on a drive with 
 in a sandbox). The scenes (`$SCANCRAFT_SYNTH_DATA`, default `$HOME/synth`, about 360 MB) and the
 Revo scans (`tools/testdata/fetch.sh`, 46.5 MB) are fetched/generated once per machine.
 
+For tracking (poses, lost frames, background in the cloud) there is a benchmark of its own:
+[`track.sh`](track.sh), guide in [`TRACKING.md`](TRACKING.md).
+
 ## A pass
 
 ```bash

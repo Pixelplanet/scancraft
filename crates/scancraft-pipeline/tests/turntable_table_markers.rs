@@ -463,6 +463,22 @@ fn a_marker_map_captured_on_the_turning_turntable_holds_only_the_turntable() {
     let options = PipelineOptions { global_markers: GlobalMarkerStep::Track(stored.map.clone()), ..PipelineOptions::default() };
     let r = run_pipeline(pipeline_with(&config, MIN_MM, MAX_MM, &options).unwrap(), &s);
     assert_follows("GM step 2 on the captured map", &r, 0.8, 5.0, 0);
+
+    // The same stickers in coordinates of their own, as in a map imported from another program or
+    // captured from another place: the scanner does not start at the map's origin, and the
+    // turntable volume has to land on the object all the same.
+    let moved = Transform::from_rotation_translation(Quat::from_rotation_x(1.2) * Quat::from_rotation_z(0.7), Vec3::new(180.0, -90.0, 260.0));
+    let elsewhere = StoredMarkerMap::from_markers(
+        "elsewhere",
+        scancraft_markers::MapOrigin::Imported { file: "x.mkf".into() },
+        stored.map.markers.iter().map(|m| (moved.transform_point3(m.pos()), m.diameter_mm)),
+    );
+    let options = PipelineOptions { global_markers: GlobalMarkerStep::Track(elsewhere.map.clone()), ..PipelineOptions::default() };
+    let e = run_pipeline(pipeline_with(&config, MIN_MM, MAX_MM, &options).unwrap(), &s);
+    assert_follows("GM step 2 on the map in other coordinates", &e, 0.8, 5.0, 0);
+    println!("fused points {} / {}, off the turntable {:.3} / {:.3}", r.points.len(), e.points.len(), r.table_share, e.table_share);
+    assert!(e.points.len() as f32 > 0.95 * r.points.len() as f32, "{} points against {}", e.points.len(), r.points.len());
+    assert!(e.table_share <= r.table_share + 0.01, "{:.3} of the points off the turntable, {:.3} on the captured map", e.table_share, r.table_share);
 }
 
 #[test]

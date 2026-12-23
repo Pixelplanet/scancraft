@@ -64,6 +64,10 @@ pub enum PreparedGeometry {
     Paired(scancraft_laser::PairedFrame),
     /// Dense depth back-projected to a point cloud.
     Cloud(PointCloud),
+    /// Host stereo produces both the registration cloud and the depth
+    /// used by visibility checks, colour association and free-space carving. `None`: matched, and
+    /// nothing lies in the depth window; the sequential stage must not match the frame again.
+    Stereo(Option<FrameGeometry>),
 }
 
 /// What a [`PosePreparer`] extracted from a frame.
@@ -723,7 +727,7 @@ impl DepthSource for LaserLines {
         let result = match prepared {
             PreparedGeometry::Lines(lines) => self.0.process_prepared(frame, lines)?,
             PreparedGeometry::Paired(paired) => self.0.process_paired(frame, paired)?,
-            PreparedGeometry::Cloud(_) => return self.process(frame),
+            PreparedGeometry::Cloud(_) | PreparedGeometry::Stereo(_) => return self.process(frame),
         };
         (!result.cloud.is_empty()).then_some(FrameGeometry { cloud: result.cloud, depth: None, depth_cropped: false })
     }
@@ -766,9 +770,39 @@ impl StereoMatchDepth {
     }
 }
 
+struct StereoPrepare(scancraft_stereo::StereoDepthConfig);
+
+impl GeometryPreparer for StereoPrepare {
+    fn prepare(&self, frame: &SensorFrame) -> Option<PreparedGeometry> {
+        // Reuse the large scratch buffers without sharing mutable matcher
+        // state between workers. A different configuration starts fresh.
+        thread_local! {
+            static LOCAL: std::cell::RefCell<Option<StereoMatchDepth>> = const { std::cell::RefCell::new(None) };
+        }
+        LOCAL.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.as_ref().is_none_or(|m| m.stereo.config != self.0) {
+                *slot = Some(StereoMatchDepth { stereo: scancraft_stereo::StereoDepth::new(self.0.clone()) });
+            }
+            Some(PreparedGeometry::Stereo(slot.as_mut()?.process(frame)))
+        })
+    }
+}
+
 impl DepthSource for StereoMatchDepth {
     fn name(&self) -> &'static str {
         "stereo matching"
+    }
+
+    fn preparer(&self, _: bool) -> Option<Box<dyn crate::GeometryPreparer>> {
+        Some(Box::new(StereoPrepare(self.stereo.config.clone())))
+    }
+
+    fn process_prepared(&mut self, frame: &SensorFrame, work: crate::PreparedGeometry) -> Option<FrameGeometry> {
+        match work {
+            crate::PreparedGeometry::Stereo(geometry) => geometry,
+            _ => self.process(frame),
+        }
     }
 
     fn process(&mut self, frame: &SensorFrame) -> Option<FrameGeometry> {
@@ -1023,7 +1057,7 @@ impl PassPipeline {
         // locates in an existing model that pose is not in the model's frame yet.
         self.depth.set_tracker_lost(tracker.lost_frames());
         self.depth.set_tracker_unconfirmed(tracker.has_unconfirmed());
-        self.depth.set_predicted_pose(if tracker.is_locating() { None } else { Some(tracker.predicted_pose()) });
+        self.depth.set_predicted_pose(self.trusted_prediction(tracker));
         let mut prepared = prepared;
         let had_turntable_volume = self.depth.turntable_object_volume().is_some();
         let _s = scancraft_core::prof::span("pl.geometry");
@@ -1340,7 +1374,7 @@ impl PassPipeline {
         if self.depth.selects_volume() && self.depth.turntable_region().is_none() {
             self.depth.set_tracker_lost(tracker.lost_frames());
             self.depth.set_tracker_unconfirmed(tracker.has_unconfirmed());
-            self.depth.set_predicted_pose(if tracker.is_locating() { None } else { Some(tracker.predicted_pose()) });
+            self.depth.set_predicted_pose(self.trusted_prediction(tracker));
             let _ = self.depth.process(frame);
         }
         let region = self.depth.turntable_region();
@@ -1358,6 +1392,17 @@ impl PassPipeline {
     /// True if this pipeline tracks against a stored marker map (a fixed map).
     pub fn tracks_marker_map(&self) -> bool {
         self.pose.as_ref().and_then(|p| p.marker_tracker()).is_some_and(|m| m.mode() == scancraft_markers::MapMode::Fixed)
+    }
+
+    /// Where the tracker expects the next frame, or `None` while that is not known in the pass's
+    /// world: the tracker still locates in a model it holds, or the pass tracks against a stored
+    /// marker map and no frame has been placed on it yet. A tracker without a model stands at
+    /// identity, which is the first frame's own frame but not the map's: the turntable volume
+    /// anchored there would lie beside the object for a map that was imported, or captured from
+    /// another place.
+    fn trusted_prediction(&self, tracker: &Tracker) -> Option<Transform> {
+        let unplaced = tracker.is_locating() || (self.tracks_marker_map() && !tracker.has_model());
+        (!unplaced).then(|| tracker.predicted_pose())
     }
 
     /// The marker tracker's map and recorded observations (Marker / Global Marker tracking), for

@@ -18,6 +18,7 @@ pub mod joint;
 pub mod kabsch;
 pub mod point_to_plane;
 pub mod surface;
+mod voxel_index;
 pub mod voxel_map;
 
 use glam::{Quat, Vec3};
@@ -1719,10 +1720,20 @@ impl Tracker {
             return self.start_world(&oriented, &source, depth);
         }
 
+        let _pt = scancraft_core::prof::span("x.plane_target_new");
         let target = PlaneTarget::new(
             self.registration_model.surfels().iter().map(|s| s.position).collect(),
             self.registration_model.surfels().iter().map(|s| s.normal).collect(),
         );
+        drop(_pt);
+        if scancraft_core::prof::enabled() {
+            use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let n = N.fetch_add(1, Relaxed);
+            if n % 200 == 0 {
+                eprintln!("MODEL frame {n}: source {} surfels, model {} surfels", source.len(), self.registration_model.surfels().len());
+            }
+        }
 
         // Candidate starting poses, best first: the IMU rotation applied as an orbit around the
         // observed surface (the object stays where it was in view), constant velocity, and the
@@ -2817,6 +2828,7 @@ impl Tracker {
     /// [`Self::visibility_conflict`], where only model points (world) that `counts` holds for can
     /// contradict the pose.
     fn visibility_conflict_of(&self, pose: &Transform, depth: &DepthMap, k: PinholeIntrinsics, counts: impl Fn(Vec3) -> bool) -> f32 {
+        let _vc = scancraft_core::prof::span("x.visibility_conflict");
         const AGREE_MM: f32 = 4.0;
         const IN_FRONT_MM: f32 = 8.0;
         const EDGE_MM: f32 = 10.0;
