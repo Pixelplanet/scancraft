@@ -129,6 +129,8 @@ pub struct ColorPoseEstimator {
     /// Whether the joint fit's evidence decided the pose of the frame about to be observed;
     /// `None` when the joint fit was not armed for it.
     joint_decided: Option<bool>,
+    /// What the surface alone said about that pose.
+    surface_hold: Option<scancraft_slam::SurfaceHold>,
 }
 
 impl ColorPoseEstimator {
@@ -155,6 +157,7 @@ impl ColorPoseEstimator {
             last_constraints: None,
             joint_export: false,
             joint_decided: None,
+            surface_hold: None,
         }
     }
 
@@ -272,6 +275,10 @@ impl PoseEstimator for ColorPoseEstimator {
         self.joint_decided = decided;
     }
 
+    fn set_surface_hold(&mut self, hold: Option<scancraft_slam::SurfaceHold>) {
+        self.surface_hold = hold;
+    }
+
     fn colour_stats(&self) -> Option<ColourEstimatorStats> {
         Some(self.stats)
     }
@@ -291,7 +298,7 @@ impl PoseEstimator for ColorPoseEstimator {
     fn observe(&mut self, _frame: &SensorFrame, status: &TrackingStatus) {
         if matches!(status.state, TrackingState::Tracking | TrackingState::Slow) {
             match self.joint_decided {
-                Some(true) => self.tracker.accept_joint(&status.current_pose),
+                Some(true) => self.tracker.accept_joint(&status.current_pose, self.surface_hold.as_ref()),
                 // Followed, but nothing measured pins the pose: it must not anchor colour either.
                 Some(false) => self.tracker.reject(),
                 None => self.tracker.accept(&status.current_pose),

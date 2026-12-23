@@ -276,6 +276,23 @@ fn live_from(name: &'static str, frames: u64) -> SceneSpec {
     spec
 }
 
+/// SC2 with features that do not move with the surface point the depth camera sees them on, spelled
+/// out in its name: `P_<shiny posts on the vase>_<thickness of its clear foot mm>_<vase x>_<vase y
+/// from the axis mm>_<degrees per frame>`.
+fn off_surface(name: &'static str, frames: u64) -> SceneSpec {
+    let v: Vec<f32> = name.split('_').skip(1).map(|x| x.parse().expect("a number")).collect();
+    let motion = MockMotion { shiny_stems: v[0] as usize, clear_foot_mm: v[1], vase_offset_mm: [v[2], v[3]], ..sc2_motion(v[4]) };
+    forced(name, color_config(TurntableMode::TurntableContinuous), motion, frames, VASE_NEAR_MM).with_far(VASE_FAR_MM)
+}
+
+/// A thin shiny post on the vase, cut off at 70 mm: its highlights stay with its axis, 5 mm behind the
+/// surface the depth camera sees. The post stands further from the camera than the vase's front;
+/// there a feature that lies deeper than thought moves too far in the image, and the turn comes out
+/// too large.
+const STEM: &str = "P_1_0_20_0_0.75";
+/// The vase in a clear foot 6 mm thick, through which its print is seen.
+const FOOT: &str = "P_0_6_34.6_20_0.5";
+
 fn sht(frames: u64) -> SceneSpec {
     let mut motion = sc2_motion(0.25);
     motion.turn_profile = TurnProfile::Switch { at: 240, before: &SHT_BEFORE, after: &SHT_AFTER };
@@ -328,12 +345,12 @@ impl SceneSpec {
 
 /// One scene run: every frame's pose, truth, colour record, fit diagnostic and span timings.
 fn run_scene(spec: &SceneSpec, options: &PipelineOptions) -> SceneRun {
-    run_scene_from(spec, options, false)
+    run_scene_from(spec, options, false, None)
 }
 
 /// `run_scene`; with `at_truth` every joint fit starts at the last pose moved on by the true
-/// motion since, and nowhere else.
-fn run_scene_from(spec: &SceneSpec, options: &PipelineOptions, at_truth: bool) -> SceneRun {
+/// motion since, and nowhere else. `fit_weight`: another weight of the colour matches than the default.
+fn run_scene_from(spec: &SceneSpec, options: &PipelineOptions, at_truth: bool, fit_weight: Option<f64>) -> SceneRun {
     let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut pipeline = pipeline_with(&spec.config, spec.near, spec.far, options).expect("pipeline builds");
     if spec.force_no_support {
@@ -345,6 +362,9 @@ fn run_scene_from(spec: &SceneSpec, options: &PipelineOptions, at_truth: bool) -
         imu_to_sensor: Some(Quat::IDENTITY),
         ..TrackerConfig::default()
     });
+    if let Some(weight) = fit_weight {
+        tracker.config.joint_colour.fit_weight = weight;
+    }
     scancraft_core::prof::set_enabled(true);
     let mut recs = Vec::with_capacity(spec.frames as usize);
     let mut states: Vec<Option<TurntableState>> = Vec::new();
@@ -1371,7 +1391,7 @@ fn cg_s2_plan_error_bounds() {
 fn cg_the_truth_as_start_changes_nothing() {
     for spec in [sc2(480), sc3(520), live_even(60)] {
         let ours = run_scene(&spec, &joint());
-        let from_truth = run_scene_from(&spec, &joint(), true);
+        let from_truth = run_scene_from(&spec, &joint(), true, None);
         print_object_errors(&format!("{} s2", spec.name), &ours);
         print_object_errors(&format!("{} s2 from the truth", spec.name), &from_truth);
         assert!(from_truth.metrics.fit_start.contains_key("joint-test"), "the start was not used");
@@ -1456,8 +1476,28 @@ fn cg_live_without_texture_fuses_nothing_wrong() {
     }
 }
 
+/// Features that move as if they lay behind the surface point stored for them: a shiny post's
+/// highlights, print under a clear foot. With all depths taken as given the turn comes out more than
+/// 1 % too large, with the landmark depths within 0.3 %, and no frame is fused at a wrong pose. At a
+/// colour weight of 32, where the surface can hide little of colour's own error.
+#[test]
+#[ignore]
+fn cg_landmarks_off_the_surface() {
+    for name in [STEM, FOOT] {
+        let run = |spec: &str| run_scene_from(&off_surface(name, 240), &only(spec), false, Some(32.0));
+        let (given, now) = (run("anchor,edge,joint,given-depths"), run("anchor,edge,joint"));
+        print_object_errors(&format!("{name} given depths"), &given);
+        print_object_errors(&format!("{name} landmark depths"), &now);
+        assert!(given.metrics.turn_ratio >= 1.01, "{name}: {:.4} without the rule", given.metrics.turn_ratio);
+        assert!((now.metrics.turn_ratio - 1.0).abs() <= 0.003, "{name}: {:.4}", now.metrics.turn_ratio);
+        assert_eq!(now.metrics.lost, 0, "{name}");
+        let error = object_errors(&now.recs, &VASE_POINTS).max_mm;
+        assert!(error <= 5.0 && now.metrics.max_rot_err_deg <= 3.0, "{name}: {error:.2} mm, {:.2} deg", now.metrics.max_rot_err_deg);
+    }
+}
+
 /// One scene at one option set, chosen by environment, so scenes can run side by side as separate
-/// processes: `CG_SCENE=SC2 CG_SPEC=anchor,edge,joint [CG_FRAMES=n] [CG_DUMP=dir]`.
+/// processes: `CG_SCENE=SC2 CG_SPEC=anchor,edge,joint [CG_FRAMES=n] [CG_DUMP=dir] [CG_FIT_WEIGHT=32]`.
 #[test]
 #[ignore]
 fn cg_probe() {
@@ -1478,6 +1518,8 @@ fn cg_probe() {
         "SXC" => sxc(n(480)),
         // Marker tracking, handheld: the other mode with hints and fixed poses.
         "M-SHH" => SceneSpec { config: ScanConfig { tracking: TrackingMode::Marker, ..shh(1).config }, motion: MockMotion::default(), near: 150.0, far: 450.0, ..shh(n(120)) }.with_name("M-SHH"),
+        "STEM" => off_surface(STEM, n(240)),
+        "FOOT" => off_surface(FOOT, n(240)),
         "SLE" => live_even(n(60)),
         "SLU" => live_uneven(n(60)),
         "SLS" => live_stops(n(60)),
@@ -1485,10 +1527,12 @@ fn cg_probe() {
         "SLF" => live_fast(n(60)),
         "SLB" => live("SLB", 6.0, 240.0, 0.15, 9.0, TurnProfile::Constant, n(60)),
         "SLC" => live("SLC", 10.0, 220.0, 0.2, 12.0, TurnProfile::Constant, n(60)),
+        h if h.starts_with("P_") => off_surface(Box::leak(name.clone().into_boxed_str()), n(240)),
         h if h.starts_with("H_") => live_from(Box::leak(name.clone().into_boxed_str()), n(60)),
         other => panic!("unknown scene {other}"),
     };
-    let run = run_scene_from(&spec, &options, std::env::var_os("CG_TRUTH").is_some());
+    let fit_weight = std::env::var("CG_FIT_WEIGHT").ok().and_then(|w| w.parse().ok());
+    let run = run_scene_from(&spec, &options, std::env::var_os("CG_TRUTH").is_some(), fit_weight);
     print_object_errors(&format!("{name} [{}]", std::env::var("CG_SPEC").unwrap_or_default()), &run);
     println!("  disagreed {} | accept {}", run.metrics.colour_disagreed, run.metrics.accept_kind_str());
     // Two builds that give the same line gave the same poses, bit for bit.

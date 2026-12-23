@@ -416,6 +416,9 @@ pub trait PoseEstimator: Send {
     /// Before [`observe`](Self::observe): whether the joint colour + geometry fit's evidence
     /// decided this frame's pose (`None`: the joint fit was not armed).
     fn set_joint_decided(&mut self, _decided: Option<bool>) {}
+    /// Before [`observe`](Self::observe) of a frame the joint fit decided: what the surface alone
+    /// said about its pose.
+    fn set_surface_hold(&mut self, _hold: Option<scancraft_slam::SurfaceHold>) {}
     /// Markers found in the frame last passed to `estimate`: centre in the rectified left image
     /// and depth (empty for estimators without markers).
     fn marker_hints(&self) -> Vec<scancraft_laser::MarkerHint> {
@@ -1246,6 +1249,7 @@ impl PassPipeline {
                 p.observe_recovery(frame, &status);
             } else {
                 p.set_joint_decided(tracker.last_fit().verdict.filter(|_| joint_now).map(|v| v == JointVerdict::Decided));
+                p.set_surface_hold(tracker.surface_hold().filter(|_| joint_now));
                 p.observe(frame, &status);
             }
         }
@@ -1543,6 +1547,9 @@ pub struct ColourGeometryOptions {
     /// S3/S4: the joint colour+geometry fit in steady tracking (the frame's colour matches
     /// enter the ICP normal equations; acceptance is validated against colour).
     pub joint: bool,
+    /// For comparisons: the joint fit takes every colour landmark's stored depth as given, without
+    /// the landmark depths of [`scancraft_slam::landmark_depth`].
+    pub given_depths: bool,
 }
 
 impl ColourGeometryOptions {
@@ -1560,7 +1567,7 @@ impl ColourGeometryOptions {
         Self { scope: ColourGeometryScope::Turntable, anchor_at_proposal: true, edge_reject: true, ..Self::off() }
     }
 
-    /// Parses a comma list: `anchor`, `edge`, `joint`, `all-scope`, `off`. The scope is
+    /// Parses a comma list: `anchor`, `edge`, `joint`, `given-depths`, `all-scope`, `off`. The scope is
     /// Turntable when any option is on, unless `all-scope` is given. Tokens of stages not built
     /// yet (`guard`, `cgate`, `db`) are refused: silently ignoring one would run a pass with
     /// less than its name says.
@@ -1581,6 +1588,7 @@ impl ColourGeometryOptions {
                     out.joint = true;
                     any = true;
                 }
+                "given-depths" => out.given_depths = true,
                 "veto" => return Err("'veto' is gone: a pose the colour matches contradict is always refused with 'joint'".to_owned()),
                 "all-scope" => {
                     out.scope = ColourGeometryScope::All;
@@ -1760,6 +1768,7 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
             }
             if cg.joint {
                 tracker_config.apply_joint();
+                tracker_config.landmark_depths = !cg.given_depths;
             }
             let mut estimator = color::ColorPoseEstimator::with_config(min_mm, max_mm, tracker_config);
             estimator.set_joint_export(cg.joint);

@@ -138,6 +138,8 @@ enum SceneMaterial {
     /// Static clutter in the world frame ([`MockMotion::static_clutter`]): a box and a rim arc
     /// that never turn with the turntable.
     Clutter,
+    /// A thin round shiny post on the turntable ([`MockMotion::shiny_stems`]).
+    Stem,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -288,6 +290,10 @@ struct SceneState {
     depth_noise_mm: f32,
     /// The veiling-glare washout profile ([`MockMotion::weak_texture`]).
     weak_texture: Option<WeakTexture>,
+    /// Shiny posts around the vase ([`MockMotion::shiny_stems`]).
+    shiny_stems: usize,
+    /// Thickness of the clear foot, mm ([`MockMotion::clear_foot_mm`]).
+    clear_foot_mm: f32,
 }
 
 impl Default for SceneState {
@@ -306,6 +312,8 @@ impl Default for SceneState {
             view_yaw: 0.0,
             depth_noise_mm: 0.0,
             weak_texture: None,
+            shiny_stems: 0,
+            clear_foot_mm: 0.0,
         }
     }
 }
@@ -454,17 +462,17 @@ fn vase_radius(z: f32, angle: f32, smooth: bool) -> f32 {
 }
 
 #[inline]
-fn vase_sdf_eval(p: Vec3, smooth: bool) -> f32 {
+fn vase_sdf_eval(p: Vec3, smooth: bool, grown: f32) -> f32 {
     let angle = p.y.atan2(p.x);
     let r = (p.x * p.x + p.y * p.y).sqrt();
-    r - vase_radius(p.z, angle, smooth)
+    r - vase_radius(p.z, angle, smooth) - grown
 }
 
-fn vase_normal(p: Vec3, smooth: bool) -> Vec3 {
+fn vase_normal(p: Vec3, smooth: bool, grown: f32) -> Vec3 {
     let eps = 0.25f32;
-    let gx = vase_sdf_eval(p + Vec3::X * eps, smooth) - vase_sdf_eval(p - Vec3::X * eps, smooth);
-    let gy = vase_sdf_eval(p + Vec3::Y * eps, smooth) - vase_sdf_eval(p - Vec3::Y * eps, smooth);
-    let gz = vase_sdf_eval(p + Vec3::Z * eps, smooth) - vase_sdf_eval(p - Vec3::Z * eps, smooth);
+    let gx = vase_sdf_eval(p + Vec3::X * eps, smooth, grown) - vase_sdf_eval(p - Vec3::X * eps, smooth, grown);
+    let gy = vase_sdf_eval(p + Vec3::Y * eps, smooth, grown) - vase_sdf_eval(p - Vec3::Y * eps, smooth, grown);
+    let gz = vase_sdf_eval(p + Vec3::Z * eps, smooth, grown) - vase_sdf_eval(p - Vec3::Z * eps, smooth, grown);
     Vec3::new(gx, gy, gz).normalize_or_zero()
 }
 
@@ -521,9 +529,14 @@ fn intersect_cylinder_finite(
     best
 }
 
-fn intersect_vase(orig: Vec3, dir: Vec3, smooth: bool) -> Option<RayHit> {
+const VASE_HEIGHT_MM: f32 = 115.0;
+/// Height of the clear foot ([`MockMotion::clear_foot_mm`]).
+const CLEAR_FOOT_HEIGHT_MM: f32 = 40.0;
+
+/// The vase (`grown` 0, `z_max` [`VASE_HEIGHT_MM`]), or a shell `grown` mm thick around it up to
+/// `z_max`.
+fn intersect_vase(orig: Vec3, dir: Vec3, smooth: bool, grown: f32, z_max: f32) -> Option<RayHit> {
     const MAX_R: f32 = 46.0;
-    const Z_MAX: f32 = 115.0;
 
     let mut t_enter = 0.0f32;
     let mut t_exit = f32::INFINITY;
@@ -545,13 +558,13 @@ fn intersect_vase(orig: Vec3, dir: Vec3, smooth: bool) -> Option<RayHit> {
         return None;
     }
 
-    // Intersect with z slab [0, Z_MAX].
+    // Intersect with z slab [0, z_max].
     if dir.z.abs() > 1e-6 {
         let tz0 = (0.0 - orig.z) / dir.z;
-        let tz1 = (Z_MAX - orig.z) / dir.z;
+        let tz1 = (z_max - orig.z) / dir.z;
         t_enter = t_enter.max(tz0.min(tz1));
         t_exit = t_exit.min(tz0.max(tz1));
-    } else if orig.z < 0.0 || orig.z > Z_MAX {
+    } else if orig.z < 0.0 || orig.z > z_max {
         return None;
     }
 
@@ -560,12 +573,12 @@ fn intersect_vase(orig: Vec3, dir: Vec3, smooth: bool) -> Option<RayHit> {
     }
     t_enter = t_enter.max(1e-3);
 
-    // Check top cap first if the ray enters at z = Z_MAX.
+    // Check top cap first if the ray enters at z = z_max.
     if dir.z < -1e-6 {
-        let t_top = (Z_MAX - orig.z) / dir.z;
+        let t_top = (z_max - orig.z) / dir.z;
         if t_top >= t_enter - 1e-3 && t_top <= t_exit + 1e-3 {
             let p_top = orig + dir * t_top;
-            if vase_sdf_eval(p_top, smooth) <= 0.0 {
+            if vase_sdf_eval(p_top, smooth, grown) <= 0.0 {
                 return Some(RayHit {
                     t: t_top,
                     pos: p_top,
@@ -579,20 +592,20 @@ fn intersect_vase(orig: Vec3, dir: Vec3, smooth: bool) -> Option<RayHit> {
     const STEPS: usize = 16;
     let dt = (t_exit - t_enter) / STEPS as f32;
     let mut prev_t = t_enter;
-    let mut prev_f = vase_sdf_eval(orig + dir * prev_t, smooth);
+    let mut prev_f = vase_sdf_eval(orig + dir * prev_t, smooth, grown);
     if prev_f <= 0.0 {
         let pos = orig + dir * prev_t;
-        return Some(RayHit { t: prev_t, pos, normal: vase_normal(pos, smooth), material: SceneMaterial::Vase });
+        return Some(RayHit { t: prev_t, pos, normal: vase_normal(pos, smooth, grown), material: SceneMaterial::Vase });
     }
 
     for step in 1..=STEPS {
         let curr_t = t_enter + dt * step as f32;
-        let curr_f = vase_sdf_eval(orig + dir * curr_t, smooth);
+        let curr_f = vase_sdf_eval(orig + dir * curr_t, smooth, grown);
         if curr_f <= 0.0 {
             let (mut lo, mut hi) = (prev_t, curr_t);
             for _ in 0..5 {
                 let mid = 0.5 * (lo + hi);
-                if vase_sdf_eval(orig + dir * mid, smooth) <= 0.0 {
+                if vase_sdf_eval(orig + dir * mid, smooth, grown) <= 0.0 {
                     hi = mid;
                 } else {
                     lo = mid;
@@ -603,7 +616,7 @@ fn intersect_vase(orig: Vec3, dir: Vec3, smooth: bool) -> Option<RayHit> {
             return Some(RayHit {
                 t,
                 pos,
-                normal: vase_normal(pos, smooth),
+                normal: vase_normal(pos, smooth, grown),
                 material: SceneMaterial::Vase,
             });
         }
@@ -813,7 +826,7 @@ fn trace_scene_at(orig: Vec3, dir: Vec3, scene: &SceneState) -> Option<RayHit> {
         // The vase stands at its offset: trace it in a frame shifted by the offset and put
         // the hit position back into the turntable frame (texture and AO look up the offset
         // axis themselves).
-        intersect_vase(o - vase_offset, d, scene.smooth_textured_vase).map(|h| RayHit { pos: h.pos + vase_offset, ..h }),
+        intersect_vase(o - vase_offset, d, scene.smooth_textured_vase, 0.0, if scene.shiny_stems > 0 { STEM_Z_MM.0 } else { VASE_HEIGHT_MM }).map(|h| RayHit { pos: h.pos + vase_offset, ..h }),
         // The smooth scene has the vase alone: the canister and block would give geometry
         // their absolute angle as they turn.
         if scene.smooth_textured_vase { None } else { intersect_cylinder_finite(o, d, 66.0, 14.0, 21.0, 0.0, 76.0, SceneMaterial::Canister) },
@@ -822,6 +835,19 @@ fn trace_scene_at(orig: Vec3, dir: Vec3, scene: &SceneState) -> Option<RayHit> {
     for hit in candidates.into_iter().flatten() {
         if best.is_none_or(|b| hit.t < b.t) {
             best = Some(hit);
+        }
+    }
+    if scene.clear_foot_mm > 0.0 {
+        let foot = intersect_vase(o - vase_offset, d, scene.smooth_textured_vase, scene.clear_foot_mm, CLEAR_FOOT_HEIGHT_MM);
+        if let Some(h) = foot.filter(|h| best.is_none_or(|b| h.t < b.t)) {
+            best = Some(RayHit { pos: h.pos + vase_offset, ..h });
+        }
+    }
+    for stem in 0..scene.shiny_stems {
+        let at = stem_axis(stem, scene);
+        let hit = intersect_cylinder_finite(o, d, at.x, at.y, STEM_RADIUS_MM, STEM_Z_MM.0, STEM_Z_MM.1, SceneMaterial::Stem);
+        if let Some(h) = hit.filter(|h| best.is_none_or(|b| h.t < b.t)) {
+            best = Some(h);
         }
     }
     // (The ray parameter is the same in both frames: the rotation keeps lengths.)
@@ -869,6 +895,41 @@ fn trace_scene_at(orig: Vec3, dir: Vec3, scene: &SceneState) -> Option<RayHit> {
         }
     }
     best
+}
+
+const STEM_RADIUS_MM: f32 = 5.0;
+/// The posts stand on the cut-off vase between these heights.
+const STEM_Z_MM: (f32, f32) = (70.0, 98.0);
+
+/// Where the axis of a shiny post stands (turntable frame): in a ring around the vase's axis.
+fn stem_axis(stem: usize, scene: &SceneState) -> glam::Vec2 {
+    let (s, c) = (stem as f32 * std::f32::consts::TAU / scene.shiny_stems.max(1) as f32).sin_cos();
+    glam::Vec2::new(scene.vase_offset_mm[0], scene.vase_offset_mm[1]) + glam::Vec2::new(c, s) * 11.0
+}
+
+/// The colour of a shiny post along the ray `orig` + t `dir` (world), which hits it at `h`: bright
+/// spots on grey that keep their place on the plane through the axis that faces the camera.
+fn shade_stem(orig: Vec3, dir: Vec3, h: &RayHit, scene: &SceneState) -> [u8; 3] {
+    let (o, d) = (scene.to_turntable(orig), scene.to_turntable(dir));
+    let nearest = |stem: usize| (h.pos.truncate() - stem_axis(stem, scene)).length_squared();
+    let stem = (0..scene.shiny_stems).min_by(|&a, &b| nearest(a).total_cmp(&nearest(b))).unwrap_or(0);
+    let axis = stem_axis(stem, scene);
+    // Where the ray passes the axis: sideways distance and height.
+    let across = glam::Vec2::new(d.y, -d.x).normalize_or_zero();
+    let side = (o.truncate() - axis).dot(across);
+    let t = (axis - o.truncate()).dot(d.truncate()) / d.truncate().length_squared().max(1e-9);
+    let z = o.z + t * d.z;
+    const CELL_MM: f32 = 7.0;
+    let cell = (z / CELL_MM).floor();
+    let mut hash = (cell as i64 as u64).wrapping_mul(0x9E37_79B9) ^ (stem as u64 + 1).wrapping_mul(0x85EB_CA6B);
+    hash ^= hash >> 13;
+    hash = hash.wrapping_mul(0xC2B2_AE35);
+    hash ^= hash >> 16;
+    let part = |shift: u64| ((hash / shift) % 1000) as f32 / 1000.0;
+    let (spot_side, spot_z) = (3.0 * part(1) - 1.5, (cell + 0.25 + 0.5 * part(1000)) * CELL_MM);
+    let on = (side - spot_side).powi(2) + (z - spot_z).powi(2) < (1.2 + 0.8 * part(1_000_000)).powi(2);
+    let grey = if on { 240.0 } else { 70.0 + 40.0 * (1.0 - (side / STEM_RADIUS_MM).powi(2)).max(0.0).sqrt() };
+    [grey as u8, grey as u8, (grey * 1.02).min(255.0) as u8]
 }
 
 /// The static wall of the turntable scene: the plane y = 160 mm (world) behind the turntable.
@@ -956,6 +1017,7 @@ fn shade_rgb(hit: Option<RayHit>, y: u32, height: u32, scene: &SceneState) -> [u
             }
         }
         SceneMaterial::Block => Vec3::new(68.0, 174.0, 98.0),
+        SceneMaterial::Stem => Vec3::splat(110.0),
         SceneMaterial::Clutter => {
             // Non-periodic grey texture: hash-based 6 mm cells of the world position, so
             // colour features can lock onto the static structure.
@@ -1006,6 +1068,7 @@ fn shade_ir(hit: Option<RayHit>, scene: &SceneState) -> u8 {
         SceneMaterial::Canister => 165.0,
         SceneMaterial::Block => 175.0,
         SceneMaterial::Clutter => 130.0,
+        SceneMaterial::Stem => 150.0,
         SceneMaterial::Table | SceneMaterial::MarkedTable => 120.0,
     };
     (albedo * (0.30 + 0.70 * key)).clamp(24.0, 255.0) as u8
@@ -1050,7 +1113,7 @@ impl MockObject {
     fn of(material: SceneMaterial) -> Self {
         match material {
             SceneMaterial::Turntable => Self::Turntable,
-            SceneMaterial::Vase => Self::Vase,
+            SceneMaterial::Vase | SceneMaterial::Stem => Self::Vase,
             SceneMaterial::Canister => Self::Canister,
             SceneMaterial::Block => Self::Block,
             // Static clutter counts as the static table for truth masks.
@@ -1203,6 +1266,15 @@ pub struct MockMotion {
     /// ([`WeakTexture`]): the smooth vase's dot contrast scaled down while the turntable angle
     /// is inside a profile window. `None` (default): no profile, bit-identical rendering.
     pub weak_texture: Option<WeakTexture>,
+    /// Tests: the vase is cut off at 70 mm and this many thin round posts that shine like polished
+    /// metal stand on it, as the thumb sticks on a game controller or a cap on a bottle.
+    /// The depth camera sees their surface; the highlights the colour camera sees stay with the
+    /// post's axis instead of turning with its surface, so they move as if they lay a radius
+    /// (5 mm) deeper. 0 (none) by default.
+    pub shiny_stems: usize,
+    /// Tests: the lowest 40 mm of the vase stand in a clear shell this thick, mm. The depth camera
+    /// sees the shell, the colour camera the print on the vase behind it. 0 (none) by default.
+    pub clear_foot_mm: f32,
 }
 
 /// How the simulated turntable's turn rate varies from frame to frame
@@ -1341,6 +1413,8 @@ impl Default for MockMotion {
             depth_noise_mm: 0.0,
             camera_distance_mm: None,
             weak_texture: None,
+            shiny_stems: 0,
+            clear_foot_mm: 0.0,
         }
     }
 }
@@ -1544,12 +1618,17 @@ impl MockDevice {
         let (w, h) = (rig.width, rig.height);
         let mut rgb_data = vec![0u8; (w * h * 3) as usize];
         let orig = rig.color_origin;
+        // The colour camera looks through the clear foot.
+        let scene = &SceneState { clear_foot_mm: 0.0, ..*scene };
 
         for y in 0..h {
             for x in 0..w {
                 let dir = rig.ray_dir(x, y);
                 let hit = trace_scene_at(orig, dir, scene);
-                let px = shade_rgb(hit, y, h, scene);
+                let px = match &hit {
+                    Some(s) if s.material == SceneMaterial::Stem => shade_stem(orig, dir, s, scene),
+                    _ => shade_rgb(hit, y, h, scene),
+                };
                 let off = ((y * w + x) * 3) as usize;
                 rgb_data[off] = px[0];
                 rgb_data[off + 1] = px[1];
@@ -1610,6 +1689,8 @@ impl MockDevice {
             view_yaw,
             depth_noise_mm: motion.depth_noise_mm,
             weak_texture: motion.weak_texture,
+            shiny_stems: motion.shiny_stems,
+            clear_foot_mm: motion.clear_foot_mm,
         };
         let (mut rig, scene, turntable) = if !config.turntable_mode.is_turntable() {
             match motion.hand_turn {

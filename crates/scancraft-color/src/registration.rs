@@ -126,6 +126,20 @@ impl DepthInColor {
         Some(mean_z - slope.dot(mean))
     }
 
+    /// Whether a depth is missing, or steps by more than `step_mm` between neighbours, within `reach`
+    /// cells of `at`: there the depth of a feature may be another surface's.
+    pub fn near_gap(&self, at: Vec2, reach: isize, step_mm: f32) -> bool {
+        let (x, y) = (at.x.round() as isize, at.y.round() as isize);
+        let z = |x: isize, y: isize| {
+            let inside = x >= 0 && y >= 0 && (x as usize) < self.width && (y as usize) < self.height;
+            if inside { self.z[y as usize * self.width + x as usize] } else { f32::INFINITY }
+        };
+        (-reach..=reach).flat_map(|dy| (-reach..=reach).map(move |dx| (dx, dy))).filter(|(dx, dy)| dx * dx + dy * dy <= reach * reach).any(|(dx, dy)| {
+            let c = z(x + dx, y + dy);
+            !c.is_finite() || (z(x + dx + 1, y + dy) - c).abs() > step_mm || (z(x + dx, y + dy + 1) - c).abs() > step_mm
+        })
+    }
+
     /// Min and max depth (mm) over the finite cells of the 3x3 neighbourhood of the cell
     /// nearest to `px`, or `None` when no cell in it has depth. A wide range means the pixel
     /// sits on a depth discontinuity (a silhouette edge).
@@ -177,6 +191,18 @@ mod tests {
         assert!(reg.coverage() > 0.99);
         let p = reg.point_at(Vec2::new(20.0, 6.0)).unwrap();
         assert!((p - Vec3::new(4.0 * 300.0 / 50.0, 300.0, 6.0 * 300.0 / 50.0)).length() < 1e-3, "{p}");
+    }
+
+    #[test]
+    fn a_missing_depth_or_a_step_is_near_within_reach_only() {
+        let k = PinholeIntrinsics { fx: 50.0, fy: 50.0, cx: 20.0, cy: 20.0 };
+        let cam = ColorCamera { width: 40, height: 40, intrinsics: k, distortion: [0.0; 5], rotation: Mat3::IDENTITY, translation: Vec3::ZERO };
+        // Smooth ground at 300 mm, 3 mm nearer from column 30 on, a hole at (10, 20).
+        let data = (0..40 * 40).map(|i| if i == 20 * 40 + 10 { 0 } else if i % 40 >= 30 { 2970 } else { 3000 }).collect();
+        let reg = DepthInColor::new(&DepthMap::new(40, 40, 0.1, data).with_intrinsics(k), &cam, 100.0, 500.0, 1);
+        assert!(!reg.near_gap(Vec2::new(20.0, 20.0), 4, 2.0));
+        assert!(reg.near_gap(Vec2::new(27.0, 20.0), 4, 2.0) && !reg.near_gap(Vec2::new(27.0, 20.0), 4, 5.0), "a step of 3 mm");
+        assert!(reg.near_gap(Vec2::new(13.0, 21.0), 4, 2.0) && !reg.near_gap(Vec2::new(16.0, 20.0), 4, 2.0), "a hole");
     }
 
     /// On a round part the nearest-sample depth lies in front of the surface nearly everywhere;

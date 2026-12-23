@@ -14,6 +14,7 @@
 
 use crate::features::{detect, match_features, Feature, FeatureConfig};
 use crate::image_ops::{align_patch, blur3, downsample2, to_gray, Gray};
+use crate::landmarks::{Landmark, Landmarks};
 use crate::registration::DepthInColor;
 use glam::{Quat, Vec2, Vec3};
 use scancraft_core::{ColorCamera, ColorFrame, DepthMap, Transform};
@@ -107,6 +108,9 @@ pub struct ColorTrackerConfig {
     /// is less than this above the best (0, the default: the best). The pose then hangs on fewer
     /// links of the keyframe chain, and drifts less.
     pub older_match_margin: u32,
+    /// Every landmark carries how sure its depth is, and its later sightings correct it
+    /// (`false`, the default: all depths count as given). See [`scancraft_slam::landmark_depth`].
+    pub landmark_depths: bool,
 }
 
 impl ColorTrackerConfig {
@@ -137,6 +141,7 @@ impl ColorTrackerConfig {
         self.surface_depth = true;
         self.refine_matches = true;
         self.older_match_margin = 16;
+        self.landmark_depths = true;
         self.match_keyframes = 5;
         self.forced_keyframe_min_step = Some((1.0, 3.0));
     }
@@ -181,6 +186,7 @@ impl Default for ColorTrackerConfig {
             surface_depth: false,
             refine_matches: false,
             older_match_margin: 0,
+            landmark_depths: false,
         }
     }
 }
@@ -277,6 +283,8 @@ struct Observation {
     points: Vec<Option<Vec3>>,
     /// The smoothed half-resolution image, with [`ColorTrackerConfig::refine_matches`].
     image: Option<Arc<Gray>>,
+    /// Nothing vouches for the feature's depth (with [`ColorTrackerConfig::landmark_depths`]).
+    unsure: Vec<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -288,12 +296,15 @@ struct TrackKeyframe {
     features: Vec<Feature>,
     world: Vec<Vec3>,
     image: Option<Arc<Gray>>,
+    /// The landmark of every feature; empty without [`ColorTrackerConfig::landmark_depths`].
+    landmarks: Vec<Landmark>,
 }
 
 pub struct ColorTracker {
     pub config: ColorTrackerConfig,
     keyframes: VecDeque<TrackKeyframe>,
     next_keyframe_id: u32,
+    landmarks: Landmarks,
     /// The last estimate's correspondences and camera, for the joint fit's colour rows
     /// (stage S3; kept whether or not the estimate found a pose - brief item 1).
     last_corrs: Vec<Corr>,
@@ -301,6 +312,8 @@ pub struct ColorTracker {
     /// See [`scancraft_slam::ColourConstraints::moving`].
     moving: Option<Transform>,
     pending: Option<Observation>,
+    /// Per feature of the frame being accepted: the landmark it is a sighting of.
+    seen_again: Vec<Option<Landmark>>,
     /// Whether the pending frame's pose came from colour (only those may become keyframes).
     proposal: Option<Transform>,
     /// Consecutive frames without a colour pose.
@@ -324,7 +337,15 @@ struct Corr {
     /// Undistorted normalised image coordinates of the current feature.
     norm: Vec2,
     sensor: Option<Vec3>,
+    /// Where the landmark lies as far as its sightings tell, and the surface point it was stored at.
     world: Vec3,
+    surface: Vec3,
+    /// Its viewing ray and depth uncertainty (see [`scancraft_slam::ColourObservation`]).
+    ray: Vec3,
+    depth_sigma: f32,
+    /// The current feature, and the landmark it matched (with `landmark_depths`).
+    query: usize,
+    landmark: Option<Landmark>,
     /// Id of the keyframe the world point came from (for [`ColorTrackCounters::static_consistent_matches`]
     /// and the joint fit's colour rows).
     keyframe: u32,
@@ -358,10 +379,12 @@ impl ColorTracker {
             config,
             keyframes: VecDeque::new(),
             next_keyframe_id: 0,
+            landmarks: Landmarks::default(),
             last_corrs: Vec::new(),
             last_camera: None,
             moving: None,
             pending: None,
+            seen_again: Vec::new(),
             proposal: None,
             failures: 0,
             last_stats: ColorTrackStats::default(),
@@ -391,7 +414,7 @@ impl ColorTracker {
         let obs = self
             .last_corrs
             .iter()
-            .map(|c| scancraft_slam::ColourObservation { world: c.world, norm: c.norm, sensor: c.sensor, keyframe: c.keyframe, moved_px: c.moved_px })
+            .map(|c| scancraft_slam::ColourObservation { world: c.world, norm: c.norm, sensor: c.sensor, keyframe: c.keyframe, moved_px: c.moved_px, ray: c.ray, depth_sigma: c.depth_sigma })
             .collect();
         let posed = self.proposal.is_some();
         Some(scancraft_slam::ColourConstraints {
@@ -420,6 +443,7 @@ impl ColorTracker {
         let features = detect(&gray, &detector);
         // Half-resolution pixel x covers full-resolution pixels 2x and 2x + 1.
         let pixels: Vec<Vec2> = features.iter().map(|f| f.pos * 2.0 + Vec2::splat(0.5)).collect();
+        let mut unsure = vec![false; features.len()];
         let points = match depth {
             Some(d) if d.intrinsics.is_some() => {
                 let half = camera.scaled(gray.width as u32, gray.height as u32);
@@ -432,6 +456,11 @@ impl ColorTracker {
                 // `require_depth`, 2D-only otherwise — so the rejection is applied only without
                 // `require_depth` (review finding F4: under `require_depth` it dropped silhouette
                 // features outright and cost cropped passes most of their colour estimates).
+                if self.config.landmark_depths {
+                    for (u, f) in unsure.iter_mut().zip(&features) {
+                        *u = reg.near_gap(f.pos, GAP_REACH, GAP_STEP_MM);
+                    }
+                }
                 let edge_mm = if cropped { None } else { self.config.edge_reject_mm };
                 features.iter().zip(&pixels).map(|(f, px)| {
                     let z = if self.config.surface_depth { reg.surface_depth_at(f.pos, &half) } else { reg.depth_at(f.pos) };
@@ -447,7 +476,7 @@ impl ColorTracker {
             _ => vec![None; features.len()],
         };
         let image = self.config.refine_matches.then(|| Arc::new(blur3(&gray)));
-        Observation { features, pixels, points, image }
+        Observation { features, pixels, points, image, unsure }
     }
 
     /// Estimates the sensor pose (world <- scanner frame) of `color` + `depth` from feature
@@ -492,7 +521,10 @@ impl ColorTracker {
         for (qi, hit) in best.into_iter().enumerate() {
             let Some((_, ti, ki)) = hit else { continue };
             let kf = &self.keyframes[ki];
-            let world = kf.world[ti];
+            let surface = kf.world[ti];
+            let landmark = kf.landmarks.get(ti).copied();
+            let (offset, depth_sigma) = landmark.map_or((0.0, 0.0), |l| self.landmarks.belief(&l));
+            let ray = landmark.map_or(Vec3::ZERO, |l| l.ray);
             let mut px = obs.pixels[qi];
             // Positions are on the half-resolution grid.
             let (at, was) = (obs.features[qi].pos, kf.features[ti].pos);
@@ -505,7 +537,18 @@ impl ColorTracker {
                 }
             }
             let (x, y) = camera.undistort((px.x - k.cx) / k.fx, (px.y - k.cy) / k.fy);
-            corrs.push(Corr { norm: Vec2::new(x, y), sensor: obs.points[qi], world, keyframe: kf.id, moved_px });
+            corrs.push(Corr {
+                norm: Vec2::new(x, y),
+                sensor: obs.points[qi],
+                world: surface + ray * offset,
+                surface,
+                ray,
+                depth_sigma,
+                query: qi,
+                landmark,
+                keyframe: kf.id,
+                moved_px,
+            });
         }
         stats.matches = corrs.len();
         // Stage S3: keep the matches for the joint fit's colour rows (with or without a pose).
@@ -527,7 +570,7 @@ impl ColorTracker {
         if corrs.len() < self.config.min_inliers {
             return None;
         }
-        let with_depth: Vec<(Vec3, Vec3)> = corrs.iter().filter_map(|c| c.sensor.map(|s| (s, c.world))).collect();
+        let with_depth: Vec<(Vec3, Vec3)> = corrs.iter().filter_map(|c| c.sensor.map(|s| (s, c.surface))).collect();
         let f = camera.intrinsics.fx;
         let px_tol = self.config.inlier_px / f;
         let pose = if self.config.robust_solve {
@@ -549,7 +592,7 @@ impl ColorTracker {
         let mut sum_sq = 0.0;
         for c in corrs {
             if let Some(r) = reprojection(camera, &pose, c).filter(|r| r.length() < px_tol) {
-                if c.sensor.is_some_and(|s| (pose.rotation * s + pose.translation).distance(c.world) <= self.config.inlier_mm) {
+                if c.sensor.is_some_and(|s| (pose.rotation * s + pose.translation).distance(c.surface) <= self.config.inlier_mm) {
                     stats.depth_inliers += 1;
                 }
                 // S0 diagnostics: a feature that sits within 1.5 px of where its matched world
@@ -590,7 +633,7 @@ impl ColorTracker {
                 return None;
             }
         }
-        let pairs: Vec<(Vec3, Vec3)> = moved.iter().filter_map(|c| c.sensor.map(|s| (s, c.world))).collect();
+        let pairs: Vec<(Vec3, Vec3)> = moved.iter().filter_map(|c| c.sensor.map(|s| (s, c.surface))).collect();
         solve_robust(&moved, &pairs, camera, self.config.ransac_iterations, self.config.inlier_px / camera.intrinsics.fx)
     }
 
@@ -674,7 +717,7 @@ impl ColorTracker {
             return;
         }
         let forced = self.last_stats.inliers < self.config.keyframe_min_inliers && !self.keyframes.is_empty() && !far_from_all;
-        self.keyframes.push_back(TrackKeyframe { id: self.next_keyframe_id, pose: *pose, features, world, image: obs.image });
+        self.keyframes.push_back(TrackKeyframe { id: self.next_keyframe_id, pose: *pose, features, world, image: obs.image, landmarks: Vec::new() });
         self.next_keyframe_id += 1;
         while self.keyframes.len() > self.config.max_keyframes {
             self.keyframes.pop_front();
@@ -722,11 +765,15 @@ impl ColorTracker {
     /// frame's colour matches as much as the proposal does, and on the surface as well, so the
     /// proposal's own error (a degree or more from 20-30 matches) does not go into the map. No
     /// restart: the map is never replaced, every keyframe in it was placed on evidence.
-    pub fn accept_joint(&mut self, pose: &Transform) {
+    ///
+    /// The frame's matches also say how deep their landmarks lie, judged against `hold` (what the
+    /// surface alone said about the pose) and each other.
+    pub fn accept_joint(&mut self, pose: &Transform, hold: Option<&scancraft_slam::SurfaceHold>) {
         let Some(obs) = self.pending.take() else {
             self.last_accept = AcceptEvent::default();
             return;
         };
+        self.seen_again = if self.config.landmark_depths { self.read_landmarks(pose, hold, obs.features.len()) } else { Vec::new() };
         let dev = match (self.proposal, Self::pending_pivot(&obs)) {
             (Some(q), Some(p)) => scancraft_slam::pivot_diff(pose, &q, p),
             _ => (f32::NAN, f32::NAN),
@@ -734,6 +781,21 @@ impl ColorTracker {
         // The colour pose's own inliers may be the desk's.
         let inliers = self.last_camera.as_ref().map_or(0, |camera| self.explained(&self.last_corrs, camera, pose));
         self.store_spaced(obs, *pose, inliers, |kind| AcceptEvent { kind, dev_deg: dev.0, dev_mm: dev.1 });
+    }
+
+    /// Notes what the matches of a frame placed at `pose` say about the depth of their landmarks.
+    /// Returns, per feature, the landmark it is a sighting of.
+    fn read_landmarks(&mut self, pose: &Transform, hold: Option<&scancraft_slam::SurfaceHold>, features: usize) -> Vec<Option<Landmark>> {
+        let _span = scancraft_core::prof::span("color.landmarks");
+        let mut again = vec![None; features];
+        let Some(camera) = self.last_camera.as_ref() else { return again };
+        // One that did not move in the image shows no depth.
+        let seen: Vec<(usize, Landmark, Vec2)> =
+            self.last_corrs.iter().filter(|c| c.moved_px >= scancraft_slam::STILL_PX).filter_map(|c| Some((c.query, c.landmark?, c.norm))).collect();
+        for (query, landmark) in self.landmarks.read(camera, pose, hold, &seen) {
+            again[query] = Some(landmark);
+        }
+        again
     }
 
     /// Adds `obs` as a keyframe at `q` (which explains `inliers` matches) when it sees new ground
@@ -759,10 +821,22 @@ impl ColorTracker {
             return;
         }
         let forced = low_inliers && !self.keyframes.is_empty() && !far_from_all;
-        self.keyframes.push_back(TrackKeyframe { id: self.next_keyframe_id, pose: q, features, world, image: obs.image });
+        let mut landmarks = Vec::new();
+        if let Some(camera) = self.last_camera.as_ref().filter(|_| self.config.landmark_depths) {
+            let eye = q.transform_point3(camera.color_to_sensor(Vec3::ZERO));
+            let axis = q.rotation * (camera.color_to_sensor(Vec3::Z) - camera.color_to_sensor(Vec3::ZERO));
+            let of: Vec<usize> = (0..obs.points.len()).filter(|&i| obs.points[i].is_some()).collect();
+            let known: Vec<Option<Landmark>> = of.iter().map(|&i| self.seen_again.get(i).copied().flatten()).collect();
+            let unsure: Vec<bool> = of.iter().map(|&i| obs.unsure[i]).collect();
+            landmarks = self.landmarks.store(eye, axis, &world, &unsure, &known);
+        }
+        self.keyframes.push_back(TrackKeyframe { id: self.next_keyframe_id, pose: q, features, world, image: obs.image, landmarks });
         self.next_keyframe_id += 1;
         while self.keyframes.len() > self.config.max_keyframes {
             self.keyframes.pop_front();
+        }
+        if self.config.landmark_depths {
+            self.landmarks.keep_only(self.keyframes.iter().flat_map(|k| k.landmarks.iter()));
         }
         self.counters.added += 1;
         if forced {
@@ -790,6 +864,8 @@ impl ColorTracker {
 
     pub fn reset(&mut self) {
         self.keyframes.clear();
+        self.landmarks = Landmarks::default();
+        self.seen_again.clear();
         self.proposal = None;
         self.failures = 0;
         self.last_stats = ColorTrackStats::default();
@@ -850,6 +926,12 @@ fn for_each_triad(pairs: &[(Vec3, Vec3)], iterations: usize, mut each: impl FnMu
         }
     }
 }
+
+/// A feature within this many half-resolution pixels of a missing depth or a step of this many mm
+/// starts with an unsure depth: a depth pixel covers one to two of them, and the scanner's own
+/// smoothing of the depth map a few more.
+const GAP_REACH: isize = 4;
+const GAP_STEP_MM: f32 = 2.0;
 
 /// Moved matches needed to look for their pose ([`ColorTracker::moving_pose`]): it is only a start for
 /// the joint fit, which judges it.
@@ -1373,7 +1455,7 @@ mod tests {
             let c = cam.sensor_to_color(sensor);
             // Features sit on a 2 px grid.
             let norm = Vec2::new(c.x / c.z + noise(1.0) / cam.intrinsics.fx, c.y / c.z + noise(1.0) / cam.intrinsics.fx);
-            Corr { norm, sensor: Some(sensor + Vec3::new(noise(0.3), noise(0.3), noise(0.3))), world, keyframe: 0, moved_px }
+            Corr { surface: world, ray: Vec3::ZERO, depth_sigma: 0.0, query: 0, landmark: None, norm, sensor: Some(sensor + Vec3::new(noise(0.3), noise(0.3), noise(0.3))), world, keyframe: 0, moved_px }
         };
         let mut corrs: Vec<Corr> = (0..on_object)
             .map(|i| {

@@ -17,6 +17,7 @@
 //! and not fused; any other is dropped. This holds after a dropped frame as much as before it.
 
 use crate::colour_constraints::ColourConstraints;
+use crate::landmark_depth::SurfaceHold;
 use crate::point_to_plane::{align_joint, jacobi6, moved_about_centre, AlignResult, ColourTerms, JointResult, Mat6, PlaneTarget};
 use crate::{compose, pivot_diff, Tracker, STALE_POSE_MS};
 use glam::{Quat, Vec3};
@@ -187,6 +188,8 @@ pub(crate) struct JointHistory {
     references: VecDeque<(Transform, DepthMap)>,
     /// See [`Tracker::start_next_joint_fit_only_at`].
     only_start: Option<Transform>,
+    /// See [`Tracker::surface_hold`].
+    hold: Option<SurfaceHold>,
 }
 
 const HISTORY: usize = 50;
@@ -246,6 +249,7 @@ impl Tracker {
         depth: Option<(&DepthMap, PinholeIntrinsics)>,
     ) -> Option<(AlignResult, f32, &'static str)> {
         let _span = scancraft_core::prof::span("cg.joint");
+        self.joint.hold = None;
         let cfg = self.config.joint_colour.clone();
         let all = self.colour_constraints.take();
         let only = self.joint.only_start.take();
@@ -337,6 +341,8 @@ impl Tracker {
         self.last_fit.verdict = Some(verdict);
         self.last_fit.joint = Some(best.fit.diag);
         self.last_fit.colour_disagreed = contradicted;
+        let hold = best.fit.surface_hold(cfg.surface_floor, cfg.fit_weight * cfg.kappa * cfg.sigma_geo_mm * cfg.sigma_geo_mm);
+        self.joint.hold = (verdict == JointVerdict::Decided).then_some(hold);
         let best_misfit = best.fit.misfit_mm2;
         let accepted = (best.fit.geometry, best.conflict, best.label);
         match verdict {
@@ -346,6 +352,12 @@ impl Tracker {
         }
         self.colour_constraints = all;
         (verdict != JointVerdict::Dropped).then_some(accepted)
+    }
+
+    /// What the surface alone said about the pose of the last frame, when the joint fit decided it:
+    /// the colour tracker judges its landmarks against that and each other ([`crate::read_depths`]).
+    pub fn surface_hold(&self) -> Option<SurfaceHold> {
+        self.joint.hold
     }
 
     /// For tests: the next joint fit starts at this pose and nowhere else (the truth, to tell a

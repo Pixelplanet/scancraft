@@ -95,7 +95,7 @@ fn main() {
             c.x / c.z + rng.range(-0.002, 0.002) as f32,
             c.y / c.z + rng.range(-0.002, 0.002) as f32,
         );
-        obs.push(ColourObservation { world: *p, norm, keyframe: i as u32, moved_px: 10.0, sensor: None });
+        obs.push(ColourObservation { world: *p, norm, keyframe: i as u32, moved_px: 10.0, sensor: None, ray: Vec3::ZERO, depth_sigma: 0.0 });
     }
     let constraints = ColourConstraints {
         obs,

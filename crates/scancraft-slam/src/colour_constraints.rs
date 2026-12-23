@@ -8,6 +8,7 @@
 //! All pose comparisons use the pivot distance ([`crate::pivot_diff`]), never the world-origin
 //! translation.
 
+use crate::landmark_depth::{depth_direction, depth_discount};
 use glam::{Vec2, Vec3};
 use scancraft_core::{ColorCamera, Transform};
 
@@ -25,6 +26,10 @@ pub struct ColourObservation {
     /// that did not move ([`STILL_PX`]) says nothing by itself: an object that stands still looks
     /// like this, and so does the static desk behind an object that turns.
     pub moved_px: f32,
+    /// The landmark's viewing ray in that keyframe (world motion per mm of depth) and how unsure
+    /// its depth is, mm (1 sigma, see [`crate::landmark_depth`]). Zero: as sure as the depth map.
+    pub ray: Vec3,
+    pub depth_sigma: f32,
 }
 
 /// A feature that moved less than this since its keyframe counts as not moved, px (about three
@@ -69,14 +74,21 @@ impl ColourConstraints {
 
     /// The reprojection residual of one observation under `pose` (world <- sensor), in pixels of
     /// `camera`: `fx * (c.xy / c.z - norm)` with `c = camera.sensor_to_color(pose^-1 * world)`.
-    /// `None` when the point lies behind the colour camera (c.z <= 1 mm).
+    /// `None` when the point lies behind the colour camera (c.z <= 1 mm). The part of it that an
+    /// unsure depth of the landmark explains counts for less.
     pub fn residual_px(&self, pose: &Transform, o: &ColourObservation) -> Option<Vec2> {
         let sensor = pose.rotation.inverse() * (o.world - pose.translation);
         let c = self.camera.sensor_to_color(sensor);
         if c.z <= 1.0 {
             return None;
         }
-        Some((Vec2::new(c.x / c.z, c.y / c.z) - o.norm) * self.camera.intrinsics.fx)
+        let r = (Vec2::new(c.x / c.z, c.y / c.z) - o.norm) * self.camera.intrinsics.fx;
+        let g = if o.depth_sigma > 0.0 { depth_direction(&self.camera, pose, o.world, o.ray) } else { None };
+        Some(g.map_or(r, |g| {
+            // The vector whose square is r^T (I - k g g^T) r.
+            let (g2, k) = (g.length_squared(), depth_discount(g.as_dvec2(), o.depth_sigma) as f32);
+            if g2 < 1e-12 { r } else { r - g * (g.dot(r) / g2 * (1.0 - (1.0 - k * g2).max(0.0).sqrt())) }
+        }))
     }
 
     /// How many observations reproject within `gate_px` of `pose`, and their RMS residual (px).

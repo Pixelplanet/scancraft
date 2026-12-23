@@ -131,6 +131,21 @@ pub struct JointResult {
     /// RMS radius, so all six directions read in mm of motion at the surface.
     pub surface_info: Mat6,
     pub colour_info: Mat6,
+    /// The surface's pull at the pose, in the units of `surface_info`: `surface_info y = surface_pull`
+    /// is the motion the surface alone asks for. With the centre (world) and radius of those units.
+    pub surface_pull: [f64; 6],
+    pub centre: Vec3,
+    pub radius: f64,
+}
+
+impl JointResult {
+    /// What the surface says about the pose without the share that is noise of its normals (see
+    /// [`drop_surface_noise`]); `mm2` is the variance of one surface point.
+    pub(crate) fn surface_hold(&self, floor: f64, mm2: f64) -> crate::landmark_depth::SurfaceHold {
+        let (mut info, mut pull) = (self.surface_info, self.surface_pull);
+        drop_surface_noise(&mut info, &mut pull, &self.surface_info, &self.surface_pull, floor);
+        crate::landmark_depth::SurfaceHold { centre: self.centre, radius: self.radius, info: info.map(|r| r.map(|v| v / mm2)), pull: pull.map(|v| v / mm2) }
+    }
 }
 
 /// Row-major 6x6 f64 matrix.
@@ -258,6 +273,16 @@ fn colour_row(b: &Mat3, cam_t: DVec3, trans: DVec3, fx: f64, m: DVec3, skew_m: &
     Some((r, j))
 }
 
+/// [`colour_row`] in the units of [`JointResult::surface_info`]: the small motion `y` turns the
+/// frame about `centre` (times `radius`) and shifts it.
+pub(crate) fn centred_colour_row(camera: &ColorCamera, pose: &Transform, world: Vec3, norm: Vec2, centre: Vec3, radius: f64) -> Option<(DVec2, [[f64; 6]; 2])> {
+    let (m, rot, trans) = (world.as_dvec3(), pose.rotation.as_dquat(), pose.translation.as_dvec3());
+    let b = mat3_mul(&colour_lc(camera), &mat3_transpose(&mat3_from_dmat(DMat3::from_quat(rot))));
+    let (r, j) = colour_row(&b, camera.translation.as_dvec3(), trans, camera.intrinsics.fx as f64, m, &skew(m), norm)?;
+    let to = recentre_matrix(centre.as_dvec3(), radius);
+    Some((r, j.map(|row| std::array::from_fn(|c| (0..6).map(|a| row[a] * to[a][c]).sum()))))
+}
+
 /// Per-frame prepared constants of the colour rows.
 struct ColourRows<'a> {
     terms: &'a ColourTerms<'a>,
@@ -305,6 +330,9 @@ fn align_impl(
         comparable: 0,
         surface_info: [[0.0; 6]; 6],
         colour_info: [[0.0; 6]; 6],
+        surface_pull: [0.0; 6],
+        centre: Vec3::ZERO,
+        radius: 1.0,
     };
     if source.is_empty() || target.is_empty() {
         return empty(JointDiag::default());
@@ -323,6 +351,8 @@ fn align_impl(
     let mut last_col_h: [[f64; 6]; 6] = [[0.0; 6]; 6];
     // The share of the unmoved points in it: they may hold the background, not the object.
     let mut unmoved_h: [[f64; 6]; 6] = [[0.0; 6]; 6];
+    // The right-hand side of the moved points alone.
+    let mut moved_b = [0.0f64; 6];
 
     for (gi, &gate) in gates_mm.iter().enumerate() {
         let gate_sq = gate * gate;
@@ -331,6 +361,7 @@ fn align_impl(
         for _ in 0..iterations {
             let mut ata = [[0.0f64; 6]; 6];
             unmoved_h = [[0.0; 6]; 6];
+            let mut unmoved_b = [0.0f64; 6];
             let mut atb = [0.0f64; 6];
             let mut used = 0usize;
             for (si, &(p, n_src)) in source.iter().enumerate() {
@@ -361,6 +392,7 @@ fn align_impl(
                 }
                 if still {
                     for a in 0..6 {
+                        unmoved_b[a] -= w * j[a] * r;
                         for b in a..6 {
                             unmoved_h[a][b] += w * j[a] * j[b];
                         }
@@ -374,6 +406,7 @@ fn align_impl(
             let geo_b = atb;
             if colour.is_some() {
                 last_geo_h = Some(ata);
+                moved_b = std::array::from_fn(|a| atb[a] - unmoved_b[a]);
                 last_col_h = [[0.0; 6]; 6];
             }
             // Colour rows (stage S3): a separate block after the geometry loop, so with no
@@ -392,7 +425,23 @@ fn align_impl(
                     if r2 > gate_px_sq {
                         continue;
                     }
-                    let rlen = r2.sqrt();
+                    // Along the direction in which an unsure depth of the landmark moves it, it
+                    // counts for less: weighted with I - k g g^T.
+                    let (mut r, mut rlen) = (r, r2.sqrt());
+                    let mut jw = j;
+                    if o.depth_sigma > 0.0 {
+                        let ray = o.ray.as_dvec3();
+                        let g = DVec2::new(-(j[0][3] * ray.x + j[0][4] * ray.y + j[0][5] * ray.z), -(j[1][3] * ray.x + j[1][4] * ray.y + j[1][5] * ray.z));
+                        let k = crate::landmark_depth::depth_discount(g, o.depth_sigma);
+                        let gr = g.dot(r);
+                        rlen = (r2 - k * gr * gr).max(0.0).sqrt();
+                        r -= g * (k * gr);
+                        for a in 0..6 {
+                            let gj = g.x * j[0][a] + g.y * j[1][a];
+                            jw[0][a] -= g.x * (k * gj);
+                            jw[1][a] -= g.y * (k * gj);
+                        }
+                    }
                     let w = if rlen <= col.huber_px { 1.0 } else { col.huber_px / rlen };
                     let lw = col.lambda * w;
                     for row in 0..2 {
@@ -400,7 +449,7 @@ fn align_impl(
                         for a in 0..6 {
                             atb[a] -= lw * j[row][a] * rr;
                             for b in a..6 {
-                                let add = lw * j[row][a] * j[row][b];
+                                let add = lw * j[row][a] * jw[row][b];
                                 ata[a][b] += add;
                                 last_col_h[a][b] += add;
                             }
@@ -489,6 +538,7 @@ fn align_impl(
     };
     let mut diag = JointDiag::default();
     let (mut surface_info, mut colour_info) = ([[0.0; 6]; 6], [[0.0; 6]; 6]);
+    let (mut surface_pull, mut centre, mut radius) = ([0.0; 6], Vec3::ZERO, 1.0);
     if let Some(cr) = colour_rows.as_ref() {
         let col = cr.terms;
         let (s, rms) = col.c.support(&pose, col.support_gate_px as f32);
@@ -513,6 +563,7 @@ fn align_impl(
                     *v -= s;
                 }
             }
+            (surface_pull, centre, radius) = (mat6_vec(&mat6_transpose(&m), &moved_b), centroid.as_vec3(), rms_radius);
             (surface_info, colour_info) = (mat6_mul(&mat6_transpose(&m), &mat6_mul(&moved_h, &m)), hcy);
             let (evals, evecs) = jacobi6(&hy);
             diag.weak_ratio = if evals[5] > 0.0 { (evals[0] / evals[5]) as f32 } else { 0.0 };
@@ -532,7 +583,7 @@ fn align_impl(
         }
     }
     let misfit_mm2 = if comparable > 0 { misfit / comparable as f64 } else { f64::INFINITY };
-    JointResult { geometry, diag, misfit_mm2, comparable, surface_info, colour_info }
+    JointResult { geometry, diag, misfit_mm2, comparable, surface_info, colour_info, surface_pull, centre, radius }
 }
 
 /// Centre (world) and RMS radius (mm, clamped) of the frame placed at `rot`, `trans`; without the
@@ -721,7 +772,7 @@ pub(crate) fn jacobi6(a: &[[f64; 6]; 6]) -> ([f64; 6], [[f64; 6]; 6]) {
 }
 
 /// Solves the symmetric 6x6 system by Gaussian elimination with partial pivoting.
-fn solve6(mut a: [[f64; 6]; 6], mut b: [f64; 6]) -> Option<[f64; 6]> {
+pub(crate) fn solve6(mut a: [[f64; 6]; 6], mut b: [f64; 6]) -> Option<[f64; 6]> {
     for col in 0..6 {
         let pivot = (col..6).max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs()))?;
         if a[pivot][col].abs() < 1e-9 {
@@ -888,6 +939,8 @@ mod joint_tests {
             assert!(c.z > 1.0, "landmark behind the camera");
             let noise = Vec2::new(rng.gauss() as f32, rng.gauss() as f32) * (noise_px as f32 / cam.intrinsics.fx);
             obs.push(ColourObservation {
+                ray: Vec3::ZERO,
+                depth_sigma: 0.0,
                 world: *w,
                 norm: Vec2::new(c.x / c.z, c.y / c.z) + noise,
                 keyframe: 0,
@@ -973,6 +1026,40 @@ mod joint_tests {
                 assert_eq!(a.inlier_ratio.to_bits(), j.geometry.inlier_ratio.to_bits(), "scene {si} trial {trial}: ratio");
             }
         }
+    }
+
+    /// Landmarks whose stored depth is 4 mm short pull the spin of a cylinder; said to be unsure they do
+    /// so much less, and still hold the pose across the direction their depth moves them in.
+    #[test]
+    fn an_unsure_landmark_does_not_pull_along_its_depth() {
+        let (source, target, truth, visible) = cylinder_scene();
+        let cam = camera(780.0);
+        let mut rng = Rng(0x55aa);
+        let eye = cam.color_to_sensor(Vec3::ZERO);
+        let mut obs = landmarks(&cam, &truth, &visible, 60, 0.3, &mut rng);
+        for (i, o) in obs.iter_mut().enumerate() {
+            // Seen first from the world's origin; every fourth one really lies 4 mm deeper.
+            o.ray = (o.world - eye) / (o.world - eye).y;
+            if i % 4 == 0 {
+                let c = cam.sensor_to_color(truth.inverse().transform_point3(o.world + o.ray * 4.0));
+                o.norm = Vec2::new(c.x / c.z, c.y / c.z);
+            }
+        }
+        let error = |sigma: f32, only_unsure: bool| {
+            let mut obs = obs.clone();
+            obs.iter_mut().step_by(4).for_each(|o| o.depth_sigma = sigma);
+            if only_unsure {
+                obs = obs.into_iter().step_by(4).collect();
+            }
+            let c = constraints(cam.clone(), obs, None, 0, 2.0);
+            let fit = align_joint(&source, &target, truth, &[4.0, 2.0], 20, Some(&terms(&c, 1.0, 1.5)));
+            (spin_about_z(fit.geometry.pose.rotation, truth.rotation).abs(), fit.colour_info)
+        };
+        let (given, unsure) = (error(0.0, false).0, error(3.0, false).0);
+        assert!(given > 0.05 && unsure < 0.5 * given, "spin off by {given:.3} deg, {unsure:.3} when unsure");
+        // On their own they still hold the height, which their depth does not touch.
+        let (sure, unsure) = (error(0.0, true).1, error(3.0, true).1);
+        assert!(unsure[5][5] > 0.9 * sure[5][5] && unsure[3][3] < 0.6 * sure[3][3], "height {:.1} of {:.1}, sideways {:.1} of {:.1}", unsure[5][5], sure[5][5], unsure[3][3], sure[3][3]);
     }
 
     /// (b) The colour Jacobian against central differences of the residual under the update

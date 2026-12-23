@@ -16,6 +16,7 @@ mod fusion;
 pub mod icp;
 pub mod joint;
 pub mod kabsch;
+pub mod landmark_depth;
 pub mod point_to_plane;
 pub mod surface;
 mod voxel_index;
@@ -25,6 +26,7 @@ use glam::{Quat, Vec3};
 pub use colour_constraints::{ColourConstraints, ColourObservation, STILL_PX};
 pub use icp::{Icp, IcpConfig, IcpResult};
 pub use joint::{JointColourConfig, JointVerdict};
+pub use landmark_depth::{read_depths, DepthReading, DepthSighting, LandmarkDepth, SurfaceHold};
 use point_to_plane::{align, PlaneTarget};
 pub use carve::FreeSpaceView;
 pub use point_to_plane::{align_joint, AlignResult, ColourTerms, JointDiag, JointResult};
@@ -5328,6 +5330,8 @@ mod joint_s4_tests {
             let c = cam.sensor_to_color(inv.transform_point3(*p));
             assert!(c.z > 1.0, "landmark behind the colour camera");
             obs.push(ColourObservation {
+                ray: Vec3::ZERO,
+                depth_sigma: 0.0,
                 world: *p,
                 norm: Vec2::new(c.x / c.z + shift_px / cam.intrinsics.fx, c.y / c.z),
                 keyframe: 0,
