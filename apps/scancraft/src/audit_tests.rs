@@ -813,3 +813,65 @@ fn no_capture_starts_while_a_save_runs() {
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ------------------------------------------------------------------- D8: deleted passes
+
+/// A deleted pass keeps its files in the project folder (Undo works after a save too), but a
+/// bundle does not hand them on, and nothing calls it "never saved".
+#[test]
+fn a_deleted_pass_goes_into_no_bundle_and_is_not_called_never_saved() {
+    let dir = temp_dir("deleted-pass");
+    let folder = dir.join("Part");
+    let mut project = rich_project(1);
+    project.passes[0].meta.alignment = AlignState::Unaligned;
+    project.passes[1].meta.alignment = AlignState::Reference;
+    project.reference = Some(2);
+    project::save(&folder, &project).unwrap();
+    std::fs::write(folder.join("pass-1/raw.bin"), b"the deleted scan").unwrap();
+    let mut app = opened(&folder);
+    app.prefs.work_root = Some(dir.join("work"));
+    app.prefs.bundle_contents = scancraft_io::bundle::BundleContents::everything();
+    // Undo after a save: still possible, and the pass is not listed as deleted then.
+    app.delete_pass(1);
+    app.save_project(folder.clone());
+    finish_job(&mut app);
+    assert!(folder.join("pass-1/raw.bin").exists() && folder.join("pass-1/keyframes.bin").exists());
+    assert_eq!(on_disk(&folder).deleted_passes(), vec![1]);
+    app.undo();
+    app.save_project(folder.clone());
+    finish_job(&mut app);
+    assert_eq!((on_disk(&folder).passes.len(), on_disk(&folder).deleted_passes()), (2, vec![]));
+    app.delete_pass(1);
+    app.save_project(folder.clone());
+    finish_job(&mut app);
+    release(&mut app);
+
+    let mut app = opened(&folder);
+    app.prefs.work_root = Some(dir.join("work"));
+    app.prefs.bundle_contents = scancraft_io::bundle::BundleContents::everything();
+    assert!(!app.status.contains("never saved"), "{}", app.status);
+    // Into a bundle, and a second save of the same bundle tab with another pass deleted.
+    let bundle = dir.join("Part.scancraftz");
+    app.save_project(bundle.clone());
+    finish_job(&mut app);
+    let entries = || -> Vec<String> { scancraft_io::bundle::Bundle::open(&bundle).unwrap().entries().iter().map(|e| e.name.clone()).collect() };
+    assert!(!entries().iter().any(|n| n.starts_with("pass-1/")), "the deleted scan is in the bundle: {:?}", entries());
+    add_fixed_pass(&mut app, 7, table_and_block(), Transform::default());
+    app.save_project(bundle.clone());
+    finish_job(&mut app);
+    assert!(entries().iter().any(|n| n.starts_with("pass-7/")));
+    app.delete_pass(7);
+    app.save_project(bundle.clone());
+    finish_job(&mut app);
+    assert!(!entries().iter().any(|n| n.starts_with("pass-7/")), "the deleted scan is in the bundle: {:?}", entries());
+    assert!(entries().iter().any(|n| n.starts_with("pass-2/")) && app.status.contains("without the files of deleted scans") && app.status.contains("Pass 7"), "{}", app.status);
+    assert!(!app.dirty(), "nothing is left to ask about");
+    app.shutdown();
+    // A pass folder of a scan that really was never saved is still named.
+    std::fs::create_dir_all(folder.join("pass-9")).unwrap();
+    std::fs::write(folder.join("pass-9/raw.bin"), b"crashed").unwrap();
+    let mut app = opened(&folder);
+    assert!(app.status.contains("pass-9") && app.status.contains("never saved") && !app.status.contains("pass-1"), "{}", app.status);
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}

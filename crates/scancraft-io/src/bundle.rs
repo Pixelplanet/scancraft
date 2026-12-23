@@ -297,6 +297,8 @@ pub struct BundleReport {
     pub placeholders: Vec<String>,
     /// Files of a left-out item kept because the project cannot open without them.
     pub kept: Vec<String>,
+    /// Passes deleted from the project whose folders are still there: not in the bundle.
+    pub deleted_passes: Vec<u32>,
 }
 
 /// What [`Bundle::verify`] found.
@@ -679,6 +681,7 @@ fn write(
     let file_name = project_file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let parsed = project::read_project_file(project_file)?;
     let raw_paths = raw_recording_paths(&parsed);
+    let deleted = parsed.deleted_passes();
     let project_entry = if legacy {
         let stem = project::file_stem_for(&parsed.name).or_else(|| root.file_name().and_then(|n| project::file_stem_for(&n.to_string_lossy()))).unwrap_or_else(|| "Project".into());
         format!("{stem}.{PROJECT_EXTENSION}")
@@ -727,6 +730,13 @@ fn write(
             continue;
         }
         let Some(item) = classify(&f.rel, &raw_paths) else { continue };
+        // Whoever gets the bundle does not get the scans and pictures that were deleted.
+        if let Some(id) = f.rel.split_once('/').and_then(|(first, _)| pass_id(first)).filter(|id| deleted.contains(id)) {
+            if !report.deleted_passes.contains(&id) {
+                report.deleted_passes.push(id);
+            }
+            continue;
+        }
         if !contents.includes(item) {
             let leave = leave_out(item, &f.rel, &present);
             if !matches!(leave, Leave::Keep) {

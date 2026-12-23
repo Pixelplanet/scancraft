@@ -94,6 +94,19 @@ pub struct ProjectFile {
     pub other: serde_json::Map<String, serde_json::Value>,
 }
 
+/// Key in [`ProjectFile::other`] with the ids of passes deleted from the project. Their folders stay
+/// on disk (a delete can be undone after a save); this tells them from a pass recorded but never
+/// saved, and a bundle leaves them out. Older versions keep it as an unknown field.
+pub const DELETED_PASSES_FIELD: &str = "deleted_passes";
+
+impl ProjectFile {
+    /// The passes deleted from the project ([`DELETED_PASSES_FIELD`]) that it does not have again.
+    pub fn deleted_passes(&self) -> Vec<u32> {
+        let ids = self.other.get(DELETED_PASSES_FIELD).and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()));
+        ids.filter(|id| !self.passes.iter().any(|p| p.id == *id)).collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PassRecord {
     pub id: u32,

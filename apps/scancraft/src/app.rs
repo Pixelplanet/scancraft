@@ -2638,7 +2638,9 @@ impl ScanCraftApp {
     /// Whether this bundle tab's working folder holds raw recordings its bundle does not.
     pub(crate) fn bundle_lacks_recordings(&self) -> bool {
         let crate::storage::Store::Bundle { work, dir } = &self.project.store else { return false };
-        !raw_files_in(dir).is_empty() && work.lock().is_ok_and(|w| !w.held_contents().includes(scancraft_io::bundle::Item::RawRecordings))
+        let deleted: Vec<String> = self.deleted_passes().into_iter().map(scancraft_io::project::pass_dir).collect();
+        let of_deleted = |f: &std::path::Path| f.parent().and_then(|p| p.file_name()).is_some_and(|n| deleted.iter().any(|d| n == d.as_str()));
+        raw_files_in(dir).iter().any(|f| !of_deleted(&f.0)) && work.lock().is_ok_and(|w| !w.held_contents().includes(scancraft_io::bundle::Item::RawRecordings))
     }
 
     /// "raw scan recordings (1.2 GB in <folder>)" when this tab's staging folder holds some (they
@@ -2650,6 +2652,12 @@ impl ScanCraftApp {
         (bytes > 0).then(|| format!("raw scan recordings ({} in {})", scancraft_io::fsutil::format_bytes(bytes), dir.display()))
     }
 
+    /// The passes that were in this project and are no longer.
+    pub(crate) fn deleted_passes(&self) -> Vec<u32> {
+        let here = |id: u32| self.passes.iter().any(|p| p.id == id) || self.project.unread.passes.iter().any(|r| r.id == id);
+        self.project.seen_passes.iter().copied().filter(|id| !here(*id)).collect()
+    }
+
     /// Pass folders in the project folder with a recording or capture record of a pass the
     /// project does not have (scanned, never saved).
     pub fn unsaved_pass_folders(&self) -> Vec<u32> {
@@ -2659,7 +2667,7 @@ impl ScanCraftApp {
             .flatten()
             .flatten()
             .filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_prefix("pass-")).and_then(|n| n.parse::<u32>().ok()).map(|id| (id, e.path())))
-            .filter(|(id, _)| !self.passes.iter().any(|p| p.id == *id))
+            .filter(|(id, _)| !self.passes.iter().any(|p| p.id == *id) && !self.project.seen_passes.contains(id))
             .filter(|(_, path)| std::fs::read_dir(path).into_iter().flatten().flatten().any(|f| f.file_name().to_str().is_some_and(|n| n == "capture.json" || scancraft_io::capture::is_raw_stream_name(n))))
             .map(|(id, _)| id)
             .collect();
@@ -3655,6 +3663,7 @@ impl ScanCraftApp {
     /// Records the state before an action in the undo history, then drops the oldest steps if
     /// the history holds too much memory of its own.
     fn record(&mut self, snapshot: Snapshot) {
+        self.project.seen_passes.extend(snapshot.passes.iter().map(|p| p.id));
         self.history.push(snapshot);
         let live = self.snapshot("").blocks();
         self.history.trim(&live);
@@ -4008,6 +4017,7 @@ impl ScanCraftApp {
         let steps_list = self.history.timeline();
         let done = self.history.done_count();
         let current = self.snapshot("");
+        self.project.seen_passes.extend(current.passes.iter().map(|p| p.id));
         let Some(target) = self.history.jump(current, steps) else { return };
         let message = if steps < 0 {
             let undone: Vec<&str> = steps_list[(done as isize + steps) as usize..done].iter().rev().map(|s| s.label.as_str()).collect();
@@ -4054,6 +4064,12 @@ impl ScanCraftApp {
             return;
         }
         let name = self.passes.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_default();
+        let recording = match &self.project.store {
+            _ if !self.passes.iter().any(|p| p.id == id && Self::recorded(p)) => "",
+            crate::storage::Store::Folder { .. } => " · its raw recording stays in the project folder",
+            crate::storage::Store::Bundle { .. } => " · saving leaves its raw recording out of the bundle",
+            _ => "",
+        };
         self.record(self.snapshot(&format!("Delete {name}")));
         let was_reference = self.passes.iter().any(|p| p.id == id && p.meta.alignment == AlignState::Reference);
         self.passes.retain(|p| p.id != id);

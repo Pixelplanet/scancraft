@@ -57,6 +57,8 @@ pub struct Unread {
     pub passes: Vec<PassRecord>,
     /// The merged model or the mesh.
     pub outputs: Vec<OutputRecord>,
+    /// Passes deleted from the project: their folders stay on disk, a bundle leaves them out.
+    pub deleted: Vec<u32>,
     /// Everything not read, for the message: "the mesh", "the cleaned surface of Pass 1".
     pub names: Vec<String>,
 }

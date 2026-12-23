@@ -322,6 +322,10 @@ fn staging_note(staging: &std::path::Path, moved: std::io::Result<usize>) -> Opt
 /// The status message of a bundle save.
 fn bundle_message(passes: &str, report: &scancraft_io::bundle::BundleReport) -> String {
     let mut message = format!("Saved {passes} to {} ({})", report.path.display(), scancraft_io::fsutil::format_bytes(report.bytes));
+    if !report.deleted_passes.is_empty() {
+        let names: Vec<String> = report.deleted_passes.iter().map(|id| format!("Pass {id}")).collect();
+        message.push_str(&format!(" · without the files of deleted scans ({})", names.join(", ")));
+    }
     if !report.left_out.is_empty() {
         let items: Vec<&str> = report.left_out.iter().map(|l| l.item.label()).collect();
         message.push_str(&format!(" · left out: {}", items.join(", ")));
@@ -1619,7 +1623,7 @@ impl ScanCraftApp {
                 "saved_by": crate::capture::app_build(),
             }),
             notes: self.project.notes.clone(),
-            unread: self.project.unread.clone(),
+            unread: crate::app::unread::Unread { deleted: self.deleted_passes(), ..self.project.unread.clone() },
             scan_workers: Arc::clone(&self.scan_workers),
         }
     }
@@ -2506,17 +2510,17 @@ impl ScanCraftApp {
         if opened.read_only && opened.recovered {
             // A recovered working folder whose bundle cannot be reached: no place on disk, Save
             // proposes one (beside the bundle if its folder is there).
-            self.project = ProjectInfo { name: format!("{} (recovered)", opened.name), path: None, saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, unread: Default::default(), history_before: history_before.clone() };
+            self.project = ProjectInfo { name: format!("{} (recovered)", opened.name), path: None, saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, seen_passes: Default::default(), saving_notes: None, unread: Default::default(), history_before: history_before.clone() };
             let free = recovered_copy_place(&opened.path);
             self.settings.project_path = free.display().to_string();
             self.project.proposed = Some((opened.path.clone(), free));
         } else if opened.read_only {
             // A copy with no place on disk: Save proposes a new one beside the original.
-            self.project = ProjectInfo { name: format!("{} (read-only)", opened.name), path: None, saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, unread: Default::default(), history_before: history_before.clone() };
+            self.project = ProjectInfo { name: format!("{} (read-only)", opened.name), path: None, saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, seen_passes: Default::default(), saving_notes: None, unread: Default::default(), history_before: history_before.clone() };
             self.propose_beside(&opened.path);
         } else {
             self.settings.project_path = opened.path.display().to_string();
-            self.project = ProjectInfo { name: opened.name, path: Some(opened.path), saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, unread: Default::default(), history_before: history_before.clone() };
+            self.project = ProjectInfo { name: opened.name, path: Some(opened.path), saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, seen_passes: Default::default(), saving_notes: None, unread: Default::default(), history_before: history_before.clone() };
         }
         // What could not be read is named, and saves keep it.
         if let Some(notice) = opened.unread.notice() {
@@ -2531,6 +2535,7 @@ impl ScanCraftApp {
         self.selection = None;
         self.tool = None;
         if let Some(stage) = self.stage_for_project() {
+        self.project.seen_passes = self.project.unread.deleted.iter().copied().collect();
             self.stage = stage;
         }
         self.framed_radius = 0.0;

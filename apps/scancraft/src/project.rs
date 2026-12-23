@@ -508,6 +508,11 @@ pub struct ProjectInfo {
     /// out, or the folder was recovered after a crash): closing the tab would delete them, so the
     /// project counts as unsaved until they are in the bundle.
     pub raw_not_in_bundle: bool,
+    /// Every pass the project has had: one that is not there any more was deleted (or its scan
+    /// undone), unlike a pass folder of a scan that was never saved.
+    pub seen_passes: std::collections::BTreeSet<u32>,
+    /// The notes as a running save writes them (it copies them at its start).
+    pub saving_notes: Option<String>,
     /// What of the saved project could not be read when it was opened (a save keeps it).
     pub unread: Unread,
     /// The processing history saved with the project before it was opened (the steps of this
@@ -517,7 +522,7 @@ pub struct ProjectInfo {
 
 impl Default for ProjectInfo {
     fn default() -> Self {
-        ProjectInfo { name: "Untitled project".into(), path: None, saved_generation: 0, store: crate::storage::Store::None, proposed: None, notes: String::new(), staging: None, raw_not_in_bundle: false, unread: Unread::default(), history_before: Vec::new() }
+        ProjectInfo { name: "Untitled project".into(), path: None, saved_generation: 0, store: crate::storage::Store::None, proposed: None, notes: String::new(), staging: None, raw_not_in_bundle: false, seen_passes: Default::default(), saving_notes: None, unread: Unread::default(), history_before: Vec::new() }
     }
 }
 
@@ -1279,6 +1284,13 @@ fn write_project(dir: &Path, project: &StoredProject, previous: Option<&Path>, u
             crate::app::unread::bring_along(&from, dir, &rel)?;
         }
     }
+    let mut other = serde_json::Map::new();
+    let deleted: Vec<u32> = unread.deleted.iter().copied().filter(|id| !passes.iter().any(|p| p.id == *id)).collect();
+    // (Unknown fields are carried over from the project file replaced: an old list is emptied.)
+    let had = |d: &Path| files::locate(d).and_then(|l| files::read_project_file(&l.file)).is_ok_and(|f| f.other.contains_key(files::DELETED_PASSES_FIELD));
+    if !deleted.is_empty() || had(dir) || previous.is_some_and(had) {
+        other.insert(files::DELETED_PASSES_FIELD.into(), deleted.into());
+    }
     let file = ProjectFile {
         format: files::FORMAT_VERSION,
         name: project.name.clone(),
@@ -1309,7 +1321,7 @@ pub fn load_readable(path: &Path) -> Result<(StoredProject, Unread), String> {
     let location = files::locate(path).map_err(|e| e.to_string())?;
     let dir = location.root.as_path();
     let (file, mut keyframes) = files::load_readable(dir).map_err(|e| e.to_string())?;
-    let mut unread = Unread::default();
+    let mut unread = Unread { deleted: file.deleted_passes(), ..Default::default() };
     let mut why_first = None;
     let mut passes = Vec::new();
     for record in &file.passes {
