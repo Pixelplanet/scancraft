@@ -353,6 +353,12 @@ fn the_lowest_rows_and_an_underside_come_back_and_the_table_beside_them_does_not
     assert!(low > 150 && kept == low, "{kept} of {low} points of the lowest rows");
     assert!(b.s.kept(&c.segmentation, Part::Base) >= 0.99, "underside kept {}", b.s.kept(&c.segmentation, Part::Base));
     assert_eq!(b.s.kept(&c.segmentation, Part::Table), 0.0, "table right beside the walls");
+    // Without normals the rows clear of the table's noise still come back.
+    let mut b = Build::new(14);
+    b.level(Part::Table, 0.0, [-60.0, 60.0], [-60.0, 60.0], 1.0, |q| q.x.abs() > 20.3 || q.y.abs() > 15.3);
+    b.block(Part::Object, [-20.0, 20.0], [-15.0, 15.0], [0.3, 20.0]);
+    let c = segment_object_checked(&b.s.points, None, &SegmentConfig::default(), None, None);
+    assert!(b.s.kept(&c.segmentation, Part::Object) == 1.0 && b.s.kept(&c.segmentation, Part::Table) <= 0.001, "kept {}, table {}", b.s.kept(&c.segmentation, Part::Object), b.s.kept(&c.segmentation, Part::Table));
 }
 
 #[test]
@@ -454,13 +460,15 @@ fn the_floor_of_a_tray_and_a_curved_top_are_no_raised_plate() {
 fn a_thin_plate_that_hides_most_of_the_table_is_not_taken_for_it() {
     // 1.2 mm thick, larger than the table in view, with two bosses: its top is the largest plane,
     // and the real table lies nearer under it than any search for a lower surface looks.
-    for (t, margin) in [(1.0, 12.0), (1.2, 12.0), (1.2, 25.0), (1.4, 18.0)] {
+    for (t, margin, side) in [(1.0, 12.0, true), (1.2, 12.0, true), (1.2, 25.0, true), (1.4, 18.0, true), (1.2, 12.0, false), (1.4, 18.0, false)] {
         let mut b = Build::new(41);
         let bosses = [Vec2::new(-20.0, 8.0), Vec2::new(24.0, -12.0)];
         let (hx, hy) = (60.0f32, 50.0f32);
         b.level(Part::Table, 0.0, [-hx - margin, hx + margin], [-hy - margin, hy + margin], 1.0, |q| q.x.abs() > hx || q.y.abs() > hy);
         b.level(Part::Object, t, [-hx, hx], [-hy, hy], 1.0, |q| bosses.iter().all(|c| c.distance(q) > 6.0));
-        b.sides(Part::Object, [-hx, hx], [-hy, hy], [0.05, t]);
+        if side {
+            b.sides(Part::Object, [-hx, hx], [-hy, hy], [0.05, t]);
+        }
         for c in bosses {
             b.round(Part::Object, c, 6.0, [t, 10.0], 1.0);
             b.level(Part::Object, 10.0, [c.x - 6.0, c.x + 6.0], [c.y - 6.0, c.y + 6.0], 1.0, |q| c.distance(q) <= 6.0);
@@ -468,7 +476,7 @@ fn a_thin_plate_that_hides_most_of_the_table_is_not_taken_for_it() {
         for (r, m) in frames().into_iter().take(3) {
             let s = Scene { points: b.s.points.clone(), normals: b.s.normals.clone(), parts: b.s.parts.clone() }.transformed(r, m);
             let c = check(&s, None);
-            assert!(s.kept(&c.segmentation, Part::Object) >= 0.99, "{t} mm, table {margin} mm round it: kept {} ({:?}, {:?})", s.kept(&c.segmentation, Part::Object), c.unsure, c.plane);
+            assert!(s.kept(&c.segmentation, Part::Object) >= 0.99, "{t} mm, table {margin} mm round it, side {side}: kept {} ({:?}, {:?})", s.kept(&c.segmentation, Part::Object), c.unsure, c.plane);
         }
     }
 }

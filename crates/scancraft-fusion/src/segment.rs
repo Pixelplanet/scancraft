@@ -23,6 +23,13 @@
 //!    of the pass and the plane does not reach beyond the part's convex hull. The app can show
 //!    it before the choice is used.
 //!
+//! [`segment_object_checked`] first looks for a **clear table** (the module `clear_table`): the plane
+//! [`find_table`] gives, when it is flat, has no wall under its edge and is seen all round beyond
+//! what stands on it. Then the pass is split as after a Plane Cut, 0.5 mm above the table, and the
+//! part's lowest rows are given back. A raised plate (a turntable or a board over the table) is
+//! kept with the part and named ([`Unsure::RaisedPlate`]); an exclude click on it removes it. The
+//! steps above decide only where that finds no clear table.
+//!
 //! In step 4 a flat piece lying on the support plane (a plate on the table) can be the object, as
 //! it can after a Plane Cut ([`segment_on_table`]).
 

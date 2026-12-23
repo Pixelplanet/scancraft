@@ -9,10 +9,11 @@
 //!    a flange): the lower surface is the table then. When it cannot be confirmed the pass is
 //!    kept whole and says so ([`Unsure::RaisedPlate`]): a turntable with a part and a flange with a
 //!    hub are the same shape, so a raised plate is never cut away without the user.
-//! 3. The plane is a table only when it is flat, has no wall under its edge, and is mostly seen
-//!    beyond the convex hull of the piece chosen on it, in many directions: a part's own face lies
-//!    under the part's features (10 % of the plane beyond them for the ice scraper's face, 0 % for
-//!    plates; 67 % and more for every real or synthetic table).
+//! 3. The plane is a table only when it is flat and level, has no wall under its edge, and is mostly
+//!    seen beyond the convex hull of the piece chosen on it, in many directions: a part's own face
+//!    lies under the part's features (10 % of the plane beyond them for the ice scraper's face,
+//!    0 % for plates; 67 % and more for every real or synthetic table). With a wall under most of
+//!    its edge it is the face of a plate scanned alone, and the pass stays whole.
 //! 4. The part's lowest rows come back ([`give_back`]).
 //! 5. A flat face high above the table with something standing on it is kept, with the note.
 //!
