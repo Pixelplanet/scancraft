@@ -8,6 +8,7 @@
 use crate::graph::{solve, Link};
 use crate::math::{Pose, V6};
 use crate::refine::Settings;
+use glam::DVec3;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -57,8 +58,14 @@ impl Predicted {
 }
 
 impl HoldOut {
+    /// The poses are nearly right already: what is gained is less than a frame's own noise.
+    pub fn small_gain(&self, s: &Settings) -> bool {
+        let p = &self.short;
+        p.before_median - p.after_median < s.gain_mm && p.before_p95 - p.after_p95 < 2.0 * s.gain_mm
+    }
+
     pub fn better(&self, s: &Settings) -> bool {
-        self.short.better(s) && if self.long.links >= 10 { self.long.better(s) } else { self.long.not_worse() }
+        !self.small_gain(s) && self.short.better(s) && if self.long.links >= 10 { self.long.better(s) } else { self.long.not_worse() }
     }
 }
 
@@ -72,7 +79,7 @@ fn miss_mm(l: &Link, poses: &[Pose]) -> f64 {
 }
 
 /// Compares `before` and `after` on hidden links of the `frames` (sorted). `None` when cancelled.
-pub fn holdout(before: &[Pose], after: &[Pose], frames: &[usize], links: &[Link], s: &Settings, cancel: &AtomicBool) -> Option<HoldOut> {
+pub fn holdout(before: &[Pose], after: &[Pose], middles: &[DVec3], frames: &[usize], links: &[Link], s: &Settings, cancel: &AtomicBool) -> Option<HoldOut> {
     let n = frames.len();
     let mut jobs: Vec<(bool, Vec<usize>)> = Vec::new();
     for first in 0..SHORT_EVERY {
@@ -93,7 +100,7 @@ pub fn holdout(before: &[Pose], after: &[Pose], frames: &[usize], links: &[Link]
             let mut free = vec![false; before.len()];
             let shown: Vec<usize> = frames.iter().copied().filter(|i| !is_hidden(*i)).collect();
             shown[1..].iter().for_each(|&i| free[i] = true);
-            let Some(solved) = solve(after, &free, &rest, &s.cuts[s.cuts.len() - 1..], cancel) else {
+            let Some(solved) = solve(after, &free, &rest, Some((before, middles, s.hold)), &s.cuts[s.cuts.len() - 1..], cancel) else {
                 return (*long, out);
             };
             for &h in hidden {
@@ -114,7 +121,7 @@ pub fn holdout(before: &[Pose], after: &[Pose], frames: &[usize], links: &[Link]
                         // Both start where the links put the frame, not at a place one side favours.
                         let l = &place[0];
                         poses[h] = if l.a == h { poses[l.b].then(&l.rel) } else { poses[l.a].then(&l.rel.inverse()) };
-                        let Some(p) = solve(&poses, &only, &place, &[1e6], cancel) else {
+                        let Some(p) = solve(&poses, &only, &place, None, &[1e6], cancel) else {
                             ok = false;
                             break;
                         };

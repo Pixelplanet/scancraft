@@ -17,6 +17,8 @@ pub struct Link {
     pub pivot: DVec3,
     pub lever: f64,
     pub info: M6,
+    /// [`crate::pair::Pair::loose_info`]: only to tell whether a frame is free, not to move it.
+    pub loose_info: M6,
     /// Taken as it is, without a robust weight (the stored relative pose in weak directions).
     pub firm: bool,
 }
@@ -34,6 +36,18 @@ impl Link {
     }
 }
 
+/// The stored pose of a frame as weak evidence. Where links hardly hold a direction, many small
+/// errors add up over a long chain and would shift half the pass by more than the tracker was off:
+/// there the stored pose decides. Where links hold, it has no say, and beyond `cut` times `mm` it
+/// loses its weight.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hold {
+    pub mm: f64,
+    pub cut: f64,
+    /// RMS distance of a frame's surface from its middle, for the size of turns, mm.
+    pub lever: f64,
+}
+
 /// Geman-McClure: 1 for a good link, towards 0 beyond `cut` predicted errors.
 fn weight(chi2: f64, cut: f64) -> f64 {
     let c = cut * cut;
@@ -47,9 +61,10 @@ pub struct Solved {
     pub rounds: usize,
 }
 
-/// Solves the frames with `free[i]`; the others stay. `None` when cancelled or when the links do
-/// not hold every free frame.
-pub fn solve(start: &[Pose], free: &[bool], links: &[Link], cuts: &[f64], cancel: &AtomicBool) -> Option<Solved> {
+/// Solves the frames with `free[i]`; the others stay. `held`: the stored poses with the middle of
+/// each frame's surface (its own frame) and how much they count. `None` when cancelled or when
+/// nothing holds a free frame.
+pub fn solve(start: &[Pose], free: &[bool], links: &[Link], held: Option<(&[Pose], &[DVec3], Hold)>, cuts: &[f64], cancel: &AtomicBool) -> Option<Solved> {
     let mut poses = start.to_vec();
     let mut place = vec![usize::MAX; poses.len()];
     let mut n = 0;
@@ -114,6 +129,29 @@ pub fn solve(start: &[Pose], free: &[bool], links: &[Link], cuts: &[f64], cancel
                     }
                 }
             }
+            if let Some((stored, middles, hold)) = held {
+                for i in (0..poses.len()).filter(|&i| free[i]) {
+                    let at = stored[i].apply(middles[i]);
+                    let x = poses[i].then(&stored[i].inverse()).small_of(at);
+                    let size = |r: usize| if r < 3 { (hold.lever / hold.mm).powi(2) } else { hold.mm.powi(-2) };
+                    let chi2: f64 = (0..6).map(|r| size(r) * x[r] * x[r]).sum();
+                    let w = weight(chi2, hold.cut);
+                    let r = at - middle;
+                    let cross = DMat3::from_cols(DVec3::X.cross(r), DVec3::Y.cross(r), DVec3::Z.cross(r));
+                    let j = |row: usize, col: usize| match (row < 3, col < 3) {
+                        (true, true) | (false, false) => f64::from(row % 3 == col % 3),
+                        (false, true) => cross.col(col)[row - 3],
+                        (true, false) => 0.0,
+                    };
+                    let p = place[i];
+                    for a in 0..6 {
+                        g[p + a] -= w * (0..6).map(|r| j(r, a) * size(r) * x[r]).sum::<f64>();
+                        for b in 0..=a {
+                            h[(p + a) * n + p + b] += w * (0..6).map(|r| j(r, a) * size(r) * j(r, b)).sum::<f64>();
+                        }
+                    }
+                }
+            }
             // A trace of damping keeps a hardly held frame from jumping; it does not move the
             // solution, because it acts on the step only.
             for k in 0..n {
@@ -147,7 +185,7 @@ mod tests {
 
     fn link(a: usize, b: usize, truth: &[Pose]) -> Link {
         let info = std::array::from_fn(|r| std::array::from_fn(|c| if r != c { 0.0 } else if r < 3 { 1e6 } else { 100.0 }));
-        Link { a, b, rel: truth[b].inverse().then(&truth[a]), pivot: DVec3::new(0.0, 300.0, 0.0), lever: 50.0, info, firm: false }
+        Link { a, b, rel: truth[b].inverse().then(&truth[a]), pivot: DVec3::new(0.0, 300.0, 0.0), lever: 50.0, info, loose_info: info, firm: false }
     }
 
     /// A drifted circle closes, and one wrong link loses its weight.
@@ -165,13 +203,13 @@ mod tests {
         wrong.rel = Pose::small(&[0.1, 0.0, 0.0, 8.0, 0.0, 0.0], DVec3::new(0.0, 300.0, 0.0)).then(&wrong.rel);
         links.push(wrong);
         let free: Vec<bool> = (0..36).map(|i| i > 0).collect();
-        let solved = solve(&start, &free, &links, &[100.0, 10.0, 3.0], &AtomicBool::new(false)).unwrap();
+        let solved = solve(&start, &free, &links, None, &[100.0, 10.0, 3.0], &AtomicBool::new(false)).unwrap();
         for (got, want) in solved.poses.iter().zip(&truth) {
             let e = got.then(&want.inverse());
             assert!(e.angle_deg() < 0.01 && e.t.length() < 0.05, "{e:?}");
         }
         assert!(solved.weights[72] < 0.01, "{}", solved.weights[72]);
         assert_eq!(solved.poses[0], start[0]);
-        assert!(solve(&start, &free, &links, &[3.0], &AtomicBool::new(true)).is_none(), "cancelled");
+        assert!(solve(&start, &free, &links, None, &[3.0], &AtomicBool::new(true)).is_none(), "cancelled");
     }
 }

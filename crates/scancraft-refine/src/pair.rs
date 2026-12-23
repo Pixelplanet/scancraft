@@ -8,7 +8,7 @@
 //! all three: residual, share of the overlap with a partner, and free space both ways.
 
 use crate::frame::{Frame, Margin, Sight};
-use crate::math::{add_outer, dot, eigen, mirror, mul, Pose, M6, V6};
+use crate::math::{add_outer, dot, eigen, mirror, Pose, M6, V6};
 use glam::{DMat3, DVec3, Vec3};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -34,8 +34,9 @@ pub struct PairSettings {
     pub restarts_mm: Vec<f64>,
     /// Two fits farther apart than this are different poses, mm on the surface.
     pub different_mm: f64,
-    /// Another pose with at least this share of the best quality makes the pair ambiguous.
-    pub rival_quality: f64,
+    /// A pose must fit better than any other close by with at least this many times what chance
+    /// gives, or the pair is ambiguous.
+    pub clear_lead: f64,
     pub margin: Margin,
     // Limits of a sound link.
     pub min_partners: usize,
@@ -57,12 +58,12 @@ impl Default for PairSettings {
             restart_points: 300,
             same_normal: 0.8,
             min_normal_share: 0.004,
-            max_held_mm: 0.35,
+            max_held_mm: 0.1,
             error_scale: 1.5,
             min_noise_mm: 0.05,
             restarts_mm: vec![-6.0, -3.0, 3.0, 6.0],
             different_mm: 1.0,
-            rival_quality: 0.93,
+            clear_lead: 3.0,
             margin: Margin::default(),
             min_partners: 150,
             min_quality: 0.95,
@@ -104,6 +105,9 @@ pub struct Pair {
     /// Information about the motion [`Pose::small`] of `a` about `pivot` in `b`'s frame, scaled to
     /// real noise; zero in weak directions.
     pub info: M6,
+    /// The same with the directions that are hardly held, but not free: many such links together
+    /// may hold a frame.
+    pub loose_info: M6,
     /// Directions in units of mm on the surface (turns times `lever`), least held first, with
     /// their predicted standard deviation, mm.
     pub directions: [(V6, f64); 6],
@@ -115,13 +119,14 @@ pub struct Pair {
     /// Weighted RMS of the residuals, mm.
     pub rms_mm: f64,
     pub look: Look,
-    /// Quality of the best other pose close by, relative to this one (0: none found).
-    pub rival: f64,
+    /// How clearly this pose fits better than the best other one close by, in units of chance
+    /// (infinite: no other found).
+    pub lead: f64,
 }
 
 impl Pair {
     pub fn sound(&self, s: &PairSettings) -> bool {
-        self.partners >= s.min_partners && self.quality >= s.min_quality * s.usual_quality && self.rms_mm <= s.max_rms_mm && self.look.conflict() <= s.max_through && self.rival < s.rival_quality && self.weak < 4
+        self.partners >= s.min_partners && self.quality >= s.min_quality * s.usual_quality && self.rms_mm <= s.max_rms_mm && self.look.conflict() <= s.max_through && self.lead >= s.clear_lead && self.weak < 4
     }
 
     /// A motion of `a` in `b`'s frame as mm on the shared surface (turns times `lever`).
@@ -239,10 +244,12 @@ fn refine(a: &Frame, b: &Frame, start: &Pose, rounds: &[(f32, f64, usize)], want
     for (at, &(gate, cut, iterations)) in rounds.iter().enumerate() {
         for _ in 0..iterations {
             let n = equations(a, b, &rel, gate, cut, want, s)?;
-            let (directions, weak, _) = directions(&n, s);
+            // Only free directions stay where they were: far from the solution every residual is
+            // large, so a predicted error would call all of them badly held.
+            let (values, vectors) = eigen(&n.h);
             let mut x = [0.0; 6];
-            for (d, _) in &directions[weak..] {
-                let step = -dot(d, &n.g) / dot(d, &mul(&n.h, d));
+            for (value, d) in values.iter().zip(&vectors).filter(|(v, _)| **v / n.weight >= s.min_normal_share) {
+                let step = -dot(d, &n.g) / value;
                 for k in 0..6 {
                     x[k] += step * d[k];
                 }
@@ -261,7 +268,9 @@ fn refine(a: &Frame, b: &Frame, start: &Pose, rounds: &[(f32, f64, usize)], want
 }
 
 /// Free space both ways, and the share of the judged overlap that lies on the other's surface.
-fn judge(a: &Frame, b: &Frame, rel: &Pose, want: usize, s: &PairSettings) -> (Look, f64) {
+/// `each` gets how well every point fits (0..=1; negative where the overlap cannot be judged).
+fn judge(a: &Frame, b: &Frame, rel: &Pose, want: usize, s: &PairSettings, each: &mut Vec<f32>) -> (Look, f64) {
+    each.clear();
     let (gate, cut) = s.rounds.last().map_or((3.0, 0.8), |r| (r.0, r.1));
     let back = rel.inverse();
     let mut look = Look::default();
@@ -276,16 +285,21 @@ fn judge(a: &Frame, b: &Frame, rel: &Pose, want: usize, s: &PairSettings) -> (Lo
             look.through[k] += usize::from(sight == Sight::Through);
             // Without a view only the partners themselves tell where the overlap is.
             if sight == Sight::Unknown && to.view.is_some() {
+                each.push(-1.0);
                 continue;
             }
             let near = to.near.nearest(p, gate);
-            expected += usize::from(near.is_some() || sight != Sight::Unknown);
-            if let Some((_, j)) = near {
-                let m = to.normals[j];
-                if n.dot(m) >= s.same_normal {
-                    fits += tukey((n + m).normalize().dot(p - to.points[j]) as f64, cut);
-                }
+            if near.is_none() && sight == Sight::Unknown {
+                each.push(-1.0);
+                continue;
             }
+            expected += 1;
+            let fit = near.map_or(0.0, |(_, j)| {
+                let m = to.normals[j];
+                if n.dot(m) >= s.same_normal { tukey((n + m).normalize().dot(p - to.points[j]) as f64, cut) } else { 0.0 }
+            });
+            fits += fit;
+            each.push(fit as f32);
         }
     }
     (look, fits / expected.max(1) as f64)
@@ -293,49 +307,76 @@ fn judge(a: &Frame, b: &Frame, rel: &Pose, want: usize, s: &PairSettings) -> (Lo
 
 /// How frames `a` and `b` see each other at `rel` (`b <- a`), without any fit.
 pub fn look(a: &Frame, b: &Frame, rel: &Pose, s: &PairSettings) -> (Look, f64) {
-    judge(a, b, rel, s.points, s)
+    judge(a, b, rel, s.points, s, &mut Vec::new())
+}
+
+/// How clearly the first of two poses fits better, judged point by point: the summed difference in
+/// units of its own scatter. A flat face fits wherever it slides, so another pose may explain nearly
+/// every point; the few that hold the direction decide, if they are enough to be no chance.
+fn clearly(best: &[f32], other: &[f32]) -> f64 {
+    let (mut sum, mut squares) = (0.0f64, 0.0f64);
+    for (x, y) in best.iter().zip(other).filter(|(x, y)| **x >= 0.0 && **y >= 0.0) {
+        let d = (x - y) as f64;
+        sum += d;
+        squares += d * d;
+    }
+    if squares > 0.0 { sum / squares.sqrt() } else { 0.0 }
 }
 
 /// Registers `a` to `b` from `start` (`b <- a`). `None` when they share too little surface.
 pub fn register(a: &Frame, b: &Frame, start: &Pose, s: &PairSettings) -> Option<Pair> {
     let mut rel = refine(a, b, start, &s.rounds, s.points, s)?;
     let (gate, cut) = s.rounds.last().map(|r| (r.0, r.1))?;
-    let mut rival = 0.0f64;
+    let mut lead = f64::INFINITY;
     if !s.restarts_mm.is_empty() {
         let fine = &s.rounds[s.rounds.len().saturating_sub(2)..];
-        let quality = |rel: &Pose| judge(a, b, rel, s.restart_points, s).1;
         let n = equations(a, b, &rel, gate, cut, s.points, s)?;
         let (dirs, weak, _) = directions(&n, s);
-        let mut fits = vec![(rel, quality(&rel))];
+        let apart = |p: &Pose, from: &Pose| {
+            let x = p.then(&from.inverse()).small_of(n.pivot);
+            let x: V6 = std::array::from_fn(|k| if k < 3 { x[k] * n.lever } else { x[k] });
+            dirs[weak..].iter().map(|(d, _)| dot(d, &x).powi(2)).sum::<f64>().sqrt()
+        };
+        let (mut mine, mut its) = (Vec::new(), Vec::new());
+        judge(a, b, &rel, s.restart_points, s, &mut mine);
+        let mut others: Vec<Pose> = Vec::new();
         for (d, _) in dirs.iter().skip(weak).take(2) {
             for mm in &s.restarts_mm {
                 let x: V6 = std::array::from_fn(|k| d[k] * mm / if k < 3 { n.lever } else { 1.0 });
                 let start = Pose::small(&x, n.pivot).then(&rel);
-                if let Some(other) = refine(a, b, &start, fine, s.restart_points, s) {
-                    fits.push((other, quality(&other)));
+                let Some(other) = refine(a, b, &start, fine, s.restart_points, s) else { continue };
+                if apart(&other, &rel) <= s.different_mm || others.iter().any(|o| apart(o, &other) <= s.different_mm * 0.5) {
+                    continue;
+                }
+                judge(a, b, &other, s.restart_points, s, &mut its);
+                // Far worse even on few points: no need to look closer.
+                if clearly(&mine, &its) < s.clear_lead {
+                    others.push(other);
                 }
             }
         }
-        // Another pose must be clearly better to replace the one started at the stored pose.
-        let first = fits[0].1;
-        let best = fits.iter().fold(fits[0], |m, f| if f.1 > m.1.max(first * 1.03) { *f } else { m });
-        if best.0 != rel {
-            rel = refine(a, b, &best.0, fine, s.points, s)?;
-        }
-        let apart = |p: &Pose| {
-            let x = p.then(&rel.inverse()).small_of(n.pivot);
-            let x: V6 = std::array::from_fn(|k| if k < 3 { x[k] * n.lever } else { x[k] });
-            dirs[weak..].iter().map(|(d, _)| dot(d, &x).powi(2)).sum::<f64>().sqrt()
-        };
-        for (p, q) in &fits {
-            if apart(p) > s.different_mm {
-                rival = rival.max(q / best.1.max(1e-9));
+        judge(a, b, &rel, s.points, s, &mut mine);
+        for other in others {
+            let Some(other) = refine(a, b, &other, &s.rounds[s.rounds.len() - 1..], s.points, s) else { continue };
+            if apart(&other, &rel) <= s.different_mm {
+                continue;
+            }
+            let (look, _) = judge(a, b, &other, s.points, s, &mut its);
+            let ahead = clearly(&mine, &its);
+            if ahead <= -s.clear_lead {
+                // Clearly better than what the stored pose led to.
+                lead = lead.min(-ahead);
+                rel = other;
+                std::mem::swap(&mut mine, &mut its);
+            } else if look.conflict() <= s.max_through {
+                lead = lead.min(ahead);
             }
         }
     }
     let n = equations(a, b, &rel, gate, cut, s.points, s)?;
+    let shares = eigen(&n.h).0.map(|v| v / n.weight);
     let (directions, weak, noise) = directions(&n, s);
-    let (look, quality) = judge(a, b, &rel, s.points, s);
+    let (look, quality) = judge(a, b, &rel, s.points, s, &mut Vec::new());
     // Information about [`Pose::small`]: x in radians and mm, so turns get the lever back.
     let mut info: M6 = [[0.0; 6]; 6];
     for (d, error) in &directions[weak..] {
@@ -343,7 +384,15 @@ pub fn register(a: &Frame, b: &Frame, start: &Pose, s: &PairSettings) -> Option<
         add_outer(&mut info, &v, 1.0 / (error * error));
     }
     mirror(&mut info);
-    Some(Pair { rel, pivot: n.pivot, lever: n.lever, info, directions, weak, partners: n.partners, quality, rms_mm: noise, look, rival })
+    let mut loose_info = info;
+    for (k, (d, error)) in directions[..weak].iter().enumerate() {
+        if shares[k] >= s.min_normal_share && error.is_finite() {
+            let v: V6 = std::array::from_fn(|k| if k < 3 { d[k] * n.lever } else { d[k] });
+            add_outer(&mut loose_info, &v, 1.0 / (error * error));
+        }
+    }
+    mirror(&mut loose_info);
+    Some(Pair { loose_info, rel, pivot: n.pivot, lever: n.lever, info, directions, weak, partners: n.partners, quality, rms_mm: noise, look, lead })
 }
 
 /// The part of `y` (mm on the surface) in the directions `info` knows something about.

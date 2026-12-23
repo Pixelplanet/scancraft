@@ -2,7 +2,7 @@
 //! the proof on hidden links. See [`refine_pass`].
 
 use crate::frame::{Frame, Sight};
-use crate::graph::{solve, Link};
+use crate::graph::{solve, Hold, Link};
 use crate::holdout::{holdout, HoldOut};
 use crate::math::{add_outer, eigen, mirror, Pose, M6, V6};
 use crate::pair::{look, register, Look, Pair, PairSettings};
@@ -38,6 +38,8 @@ pub struct Settings {
     pub agreeing: f64,
     /// Predicted error of the stored relative pose in directions the shape does not hold, mm.
     pub weak_mm: f64,
+    /// How much the stored poses count where links hardly hold.
+    pub hold: Hold,
     /// Pairs compared between two groups, at most.
     pub group_pairs: usize,
     /// Fewest judged points before free space counts as evidence.
@@ -48,8 +50,13 @@ pub struct Settings {
     pub contradict_through: f64,
     pub contradict_quality: f64,
     pub contradict_through_alone: f64,
+    /// ... or when less than this share of the usual overlap fits, although both saw surface there.
+    pub contradict_quality_alone: f64,
     /// Most of the points that may be set aside.
     pub max_set_aside: f64,
+    /// A frame can move freely in a direction that all its links together hold no better than this,
+    /// mm on the surface.
+    pub max_free_mm: f64,
     /// Share of the frames that may have a free direction before the pass is refused.
     pub max_free: f64,
     /// A solution that moves no frame by more than this (mm on the surface) is nothing to improve.
@@ -57,6 +64,9 @@ pub struct Settings {
     /// Most the hidden links' median and 95 % error may be, as a share of the error before.
     pub gain_median: f64,
     pub gain_p95: f64,
+    /// Least fall of the hidden links' median, or twice that of their 95 % error, mm. Even exact
+    /// poses are "improved" by a little: a solution also follows each frame's own noise.
+    pub gain_mm: f64,
 }
 
 impl Default for Settings {
@@ -70,16 +80,20 @@ impl Default for Settings {
             cuts: vec![300.0, 60.0, 12.0, 5.0],
             agreeing: 0.3,
             weak_mm: 0.5,
+            hold: Hold { mm: 0.5, cut: 4.0, lever: 50.0 },
             group_pairs: 60,
             min_judged: 300,
             contradict_through: 0.01,
             contradict_quality: 0.95,
             contradict_through_alone: 0.04,
+            contradict_quality_alone: 0.7,
             max_set_aside: 0.5,
+            max_free_mm: 0.35,
             max_free: 0.2,
             min_move_mm: 0.15,
             gain_median: 0.9,
             gain_p95: 1.0,
+            gain_mm: 0.03,
         }
     }
 }
@@ -288,7 +302,7 @@ impl Evidence {
 
     fn contradicts(&self, s: &Settings, usual: &Usual) -> bool {
         let through = self.conflict() - 2.0 * usual.through;
-        self.judged >= s.min_judged && (through > s.contradict_through_alone || (through > s.contradict_through && self.quality() < s.contradict_quality * usual.quality))
+        self.judged >= s.min_judged && (through > s.contradict_through_alone || self.quality() < s.contradict_quality_alone * usual.quality || (through > s.contradict_through && self.quality() < s.contradict_quality * usual.quality))
     }
 }
 
@@ -373,7 +387,7 @@ fn groups(n: usize, links: &[(usize, usize)]) -> Vec<Vec<usize>> {
 }
 
 fn link_of(pair: &Pair, a: usize, b: usize) -> Link {
-    Link { a, b, rel: pair.rel, pivot: pair.pivot, lever: pair.lever, info: pair.info, firm: false }
+    Link { a, b, rel: pair.rel, pivot: pair.pivot, lever: pair.lever, info: pair.info, loose_info: pair.loose_info, firm: false }
 }
 
 /// The stored relative pose of neighbours, only in the directions their surface does not hold.
@@ -384,7 +398,7 @@ fn weak_link(pair: &Pair, a: usize, b: usize, stored: Pose, mm: f64) -> Option<L
         add_outer(&mut info, &v, 1.0 / (mm * mm));
     }
     mirror(&mut info);
-    (pair.weak > 0).then_some(Link { a, b, rel: stored, pivot: pair.pivot, lever: pair.lever, info, firm: true })
+    (pair.weak > 0).then_some(Link { a, b, rel: stored, pivot: pair.pivot, lever: pair.lever, info, loose_info: info, firm: true })
 }
 
 /// A link's information about its frames as a motion in the world about `middle`.
@@ -398,7 +412,7 @@ fn in_world(l: &Link, poses: &[Pose], middle: DVec3) -> M6 {
         let (t, v) = (back * turn, back * (shift + turn.cross(r)));
         [t.x, t.y, t.z, v.x, v.y, v.z]
     });
-    std::array::from_fn(|r| std::array::from_fn(|c| (0..6).map(|a| (0..6).map(|b| j[r][a] * l.info[a][b] * j[c][b]).sum::<f64>()).sum()))
+    std::array::from_fn(|r| std::array::from_fn(|c| (0..6).map(|a| (0..6).map(|b| j[r][a] * l.loose_info[a][b] * j[c][b]).sum::<f64>()).sum()))
 }
 
 /// How far a surface `lever` mm around the pivot moves between two poses of a frame, mm.
@@ -473,6 +487,7 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
     let s = pass.s;
     let n = pass.frames.len();
     let mut counts = LinkCounts::default();
+    let middles: Vec<DVec3> = pass.frames.iter().map(|f| f.centre.as_dvec3()).collect();
     let mut poses = pass.poses.clone();
     let mut links: Vec<Link> = Vec::new();
     let mut parts: Vec<Vec<usize>> = Vec::new();
@@ -490,7 +505,7 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
         let limits = usual.get_or_insert_with(|| Usual::of(&pairs, &found)).limits(&s.pair);
         for (&(a, b), pair) in pairs.iter().zip(&found) {
             let Some(pair) = pair else { continue };
-            counts.ambiguous += usize::from(pair.rival >= s.pair.rival_quality);
+            counts.ambiguous += usize::from(pair.lead < s.pair.clear_lead);
             if pair.sound(&limits) {
                 counts.sound += 1;
                 links.push(link_of(pair, a, b));
@@ -499,6 +514,19 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
                 }
             }
         }
+        let failed = |f: &dyn Fn(&Pair) -> bool| found.iter().flatten().filter(|p| f(p)).count();
+        trace.say(format!(
+            "of {} fits: {} few partners, {} poor fit, {} residual, {} seen through, {} rival, {} weak; limits {:.3} {:.4}",
+            found.iter().flatten().count(),
+            failed(&|p| p.partners < limits.min_partners),
+            failed(&|p| p.quality < limits.min_quality * limits.usual_quality),
+            failed(&|p| p.rms_mm > limits.max_rms_mm),
+            failed(&|p| p.look.conflict() > limits.max_through),
+            failed(&|p| p.lead < limits.clear_lead),
+            failed(&|p| p.weak >= 4),
+            limits.min_quality * limits.usual_quality,
+            limits.max_through,
+        ));
         counts.tried += pairs.len();
         done.extend(&pairs);
         done.sort_unstable();
@@ -512,7 +540,7 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
             let own: Vec<Link> = links.iter().filter(|l| inside(l.a) && inside(l.b)).cloned().collect();
             pass.cancelled()?;
             trace.say(format!("solving {} frames, {} links", part.len(), own.len()));
-            let Some(solved) = solve(&poses, &free, &own, &s.cuts, pass.cancel) else {
+            let Some(solved) = solve(&poses, &free, &own, Some((&pass.poses, &middles, s.hold)), &s.cuts, pass.cancel) else {
                 pass.cancelled()?;
                 continue;
             };
@@ -613,7 +641,7 @@ fn finish(pass: &Pass, solved: Vec<Pose>, links: Vec<Link>, parts: Vec<Vec<usize
             }
         }
         let (values, vectors) = eigen(&sum);
-        if values[0] * s.pair.max_held_mm * s.pair.max_held_mm < 1.0 {
+        if values[0] * s.max_free_mm * s.max_free_mm < 1.0 {
             free_frames += 1;
             free_turn += usize::from(DVec3::new(vectors[0][0], vectors[0][1], vectors[0][2]).length_squared() > 0.5);
         }
@@ -658,7 +686,12 @@ fn finish(pass: &Pass, solved: Vec<Pose>, links: Vec<Link>, parts: Vec<Vec<usize
             Verdict::NotChecked("Too little surface is shared with the rest of the scan to tell.".into())
         } else if e.contradicts(s, &usual) {
             aside.push(g);
-            Verdict::SetAside(format!("Its frames lie where the rest of the scan saw free space ({:.0} % of the compared points), and only {:.0} % of the shared surface fits.", (100.0 * e.conflict()).max(1.0), 100.0 * (e.quality() / usual.quality).min(1.0)))
+            let fits = 100.0 * (e.quality() / usual.quality).min(1.0);
+            Verdict::SetAside(if e.conflict() > s.contradict_through {
+                format!("It lies where the rest of the scan saw free space ({:.0} % of the compared points), and only {fits:.0} % of the shared surface fits.", 100.0 * e.conflict())
+            } else {
+                format!("Only {fits:.0} % of the surface it shares with the rest of the scan fits.")
+            })
         } else {
             Verdict::NotChecked("It does not contradict the rest of the scan, but too little shape holds its exact place.".into())
         };
@@ -672,15 +705,20 @@ fn finish(pass: &Pass, solved: Vec<Pose>, links: Vec<Link>, parts: Vec<Vec<usize
     let inside = |i: usize| main.binary_search(&i).is_ok();
     let own: Vec<Link> = links.iter().filter(|l| inside(l.a) && inside(l.b) && (l.firm || agrees(l, &solved, s))).cloned().collect();
     let moves: Vec<f64> = main.iter().map(|&i| moved_mm(&pass.poses[i], &poses[i], pass.frames[i].centre.as_dvec3(), 50.0)).collect();
+    let middles: Vec<DVec3> = pass.frames.iter().map(|f| f.centre.as_dvec3()).collect();
     let largest = moves.iter().copied().fold(0.0, f64::max);
     let mut why = "Nothing to improve: the frames already fit each other.";
     if largest > s.min_move_mm {
         pass.cancelled()?;
-        let h = holdout(&pass.poses, &poses, &main, &own, s, pass.cancel).ok_or(Cancelled)?;
+        let h = holdout(&pass.poses, &poses, &middles, &main, &own, s, pass.cancel).ok_or(Cancelled)?;
         trace.say(format!("largest move {largest:.2} mm, hold-out {h:?}"));
         report.moved = h.better(s);
         report.holdout = Some(h);
-        why = "No clear gain: new places for the frames did not predict hidden frames better.";
+        why = if h.small_gain(s) {
+            why
+        } else {
+            "No clear gain: new places for the frames did not predict hidden frames better."
+        };
     }
     if !report.moved {
         poses = pass.poses.clone();

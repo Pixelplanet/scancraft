@@ -56,7 +56,7 @@ fn pairs(frames: &[Frame], poses: &[RPose]) -> Vec<(usize, usize)> {
 
 pub fn study(dir: &Path, out: &Path, only: Option<&[String]>) -> Result<(), String> {
     let s = PairSettings::default();
-    let mut text = String::from("case,seed,i,j,frame_i,frame_j,turn,stored_deg,stored_mm,stored_conflict,stored_quality,usual,stored_through,stored_judged,fit,sound,deg,mm,held_deg,held_mm,weak,partners,quality,rms,conflict,through,judged,rival,moved_deg,moved_mm,z0,z1,z2,z3,z4,z5,s0,s1,s2,s3,s4,s5\n");
+    let mut text = String::from("case,seed,i,j,frame_i,frame_j,turn,stored_deg,stored_mm,stored_conflict,stored_quality,usual,stored_through,stored_judged,fit,sound,deg,mm,held_deg,held_mm,weak,partners,quality,rms,conflict,through,judged,lead,moved_deg,moved_mm,z0,z1,z2,z3,z4,z5,s0,s1,s2,s3,s4,s5\n");
     for folder in passes::find(dir, only)? {
         let start = std::time::Instant::now();
         let pass = SavedPass::read(&folder)?;
@@ -92,7 +92,7 @@ pub fn study(dir: &Path, out: &Path, only: Option<&[String]>) -> Result<(), Stri
                 let _ = write!(
                     line,
                     ",1,{},{deg:.4},{mm:.3},{held_deg:.4},{held_mm:.3},{},{},{:.3},{:.4},{:.4},{},{},{:.3},{:.3},{:.3}",
-                    u8::from(f.sound(&s)), f.weak, f.partners, f.quality, f.rms_mm, f.look.conflict(), f.look.total().0, f.look.total().1, f.rival, moved.0, moved.1
+                    u8::from(f.sound(&s)), f.weak, f.partners, f.quality, f.rms_mm, f.look.conflict(), f.look.total().0, f.look.total().1, f.lead.min(999.0), moved.0, moved.1
                 );
                 for (k, (d, e)) in f.directions.iter().enumerate() {
                     let _ = if k < f.weak { write!(line, ",") } else { write!(line, ",{:.3}", dot(d, &x) / e) };
