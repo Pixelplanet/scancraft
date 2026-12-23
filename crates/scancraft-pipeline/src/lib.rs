@@ -21,7 +21,7 @@ pub use parallel::{ParallelFrames, PreparedInput};
 use scancraft_core::{BackProjection, DepthMap, EdgeFilter, Point3D, PointCloud, SensorFrame, Transform};
 use scancraft_driver::{LightSource, ScanConfig, TrackingMode, TurntableMode};
 use scancraft_slam::{HintKind, PoseHint, Tracker, TrackingState, TrackingStatus};
-pub use turntable::{TurntableConfig, TurntableFilter, TurntableRegion, TurntableState};
+pub use turntable::{RegionBase, TurntableConfig, TurntableFilter, TurntableRegion, TurntableState};
 
 fn sample_point_distances(cloud: &PointCloud) -> Vec<f32> {
     let step = cloud.len().div_ceil(1024).max(1);
@@ -201,6 +201,10 @@ pub trait DepthSource: Send {
     fn pose_led(&self) -> bool {
         false
     }
+    /// Leaves what lies under the plane of the turntable region ([`turntable::RegionBase`]) out of a
+    /// cloud that has to find its own pose: a round disc looks the same at every angle, and a fit
+    /// slides around on it.
+    fn drop_base(&self, _cloud: &mut PointCloud) {}
     /// The markers the pose estimator found in the frame just processed (marker passes). Laser
     /// lines calibrate and check their light planes with them.
     fn observe_markers(&mut self, _markers: &[scancraft_laser::MarkerHint]) {}
@@ -1115,6 +1119,9 @@ impl PassPipeline {
         // map's frame, so the model starts only on a pose the map fixes. A prior (a far pose not
         // confirmed yet) or a frame without markers would start a world of its own.
         let fixed = hint.is_some_and(|h| h.kind == HintKind::Fixed);
+        if !fixed {
+            self.depth.drop_base(&mut geometry.cloud);
+        }
         let waits_for_map = self.tracks_marker_map() && !tracker.has_model() && !fixed;
         // Locating by markers (Continue Pass, Same Position with the set-up's markers): only a
         // fixed marker pose places the scanner, never a surface fit of a partial view.

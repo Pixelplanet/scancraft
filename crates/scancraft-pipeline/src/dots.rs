@@ -418,7 +418,7 @@ mod tests {
     }
 
     fn test_region() -> crate::TurntableRegion {
-        crate::TurntableRegion { normal: Vec3::Z, offset: 0.0, center: Vec3::new(0.0, 300.0, 0.0), radius_mm: 50.0, height_mm: 100.0, plane_margin_mm: 3.0 }
+        crate::TurntableRegion { normal: Vec3::Z, offset: 0.0, center: Vec3::new(0.0, 300.0, 0.0), radius_mm: 50.0, height_mm: 100.0, plane_margin_mm: 3.0, base: None }
     }
 
     /// The start gate counts the whole (uncropped) frame: a cloud of 2000 points with only

@@ -278,7 +278,7 @@ fn review_non_fixed_lines_cannot_start_the_object_model() {
         let config = ScanConfig { tracking: TrackingMode::Marker, turntable_mode: TurntableMode::TurntableContinuous, ..Default::default() };
         let mut p = pipeline_with(&config, MIN_MM, MAX_MM, &PipelineOptions::default()).unwrap();
         let mut filter = TurntableFilter::new(Box::new(CrossStandIn), Default::default()).with_region(scancraft_pipeline::TurntableRegion {
-            normal: Vec3::Z, offset: 1000., center: Vec3::Z * 1000., radius_mm: 80., height_mm: 100., plane_margin_mm: 3.,
+            normal: Vec3::Z, offset: 1000., center: Vec3::Z * 1000., radius_mm: 80., height_mm: 100., plane_margin_mm: 3., base: None,
         });
         filter.defer_lines();
         p.depth = Box::new(filter);
@@ -395,7 +395,7 @@ fn raised_platter_lowers_to_the_table_and_keeps_the_part_whole() {
     let normal = sensor.rotation * Vec3::Z;
     let center = sensor.translation;
     let top = scancraft_pipeline::TurntableRegion { center, normal, offset: normal.dot(center),
-        radius_mm: 100., height_mm: 130., plane_margin_mm: 3. };
+        radius_mm: 100., height_mm: 130., plane_margin_mm: 3., base: None };
     let mut filter = TurntableFilter::new(Box::new(CrossStandIn), Default::default()).with_region(top);
     filter.defer_lines();
     pipeline.depth = Box::new(filter);

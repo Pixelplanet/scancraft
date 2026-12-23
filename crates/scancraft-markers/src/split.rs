@@ -269,7 +269,9 @@ impl SceneSplit {
     /// the markers' region (if any) comes back. The depth source is told
     /// ([`region_refused`](Self::region_refused)) and may come with a corrected one.
     pub fn set_region(&mut self, region: Option<CarrierRegion>) {
-        if region.is_none() || region == self.dropped_region {
+        let Some(new) = region else { return };
+        // (The depth widens its region as more of the object comes into view: the plane counts.)
+        if self.dropped_region.is_some_and(|d| d.normal == new.normal && d.offset == new.offset) {
             return;
         }
         self.region_refused = false;
@@ -503,6 +505,14 @@ impl SceneSplit {
         let start = self.world_from_table?;
         let now = compose(object_pose, &self.pose.inverse());
         Some(now.translation.distance(start.translation) <= tol_mm && rotation_delta(&now, &start).to_degrees() <= tol_deg)
+    }
+
+    /// How far the object at `object_pose` (world <- sensor) has turned against the scene's markers
+    /// since the start, degrees; `None` while they do not give a pose. About 0 if the "scene" turns
+    /// with the object.
+    pub fn turned_against_scene(&self, object_pose: &Transform) -> Option<f32> {
+        let start = self.world_from_table.filter(|_| self.measured)?;
+        Some(rotation_delta(&compose(object_pose, &self.pose.inverse()), &start).to_degrees())
     }
 
     /// Adds markers to the scene map (table frame), e.g. markers found to be static in the object
@@ -905,8 +915,10 @@ mod tests {
         assert_eq!(split.scene_positions().len(), 5);
         assert!(split.region_refused(), "the depth source is told");
 
-        // The same region again changes nothing; a corrected one is taken and checked anew.
+        // The same region again changes nothing, wider or not; a corrected one is taken and
+        // checked anew.
         split.set_region(Some(wrong));
+        split.set_region(Some(CarrierRegion { radius_mm: wrong.radius_mm + 10.0, ..wrong }));
         assert!(split.region_refused() && split.region_from_markers);
         split.set_region(Some(depth));
         assert!(!split.region_refused());

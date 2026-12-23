@@ -293,7 +293,7 @@ mod tests {
     }
 
     fn region() -> crate::TurntableRegion {
-        crate::TurntableRegion { normal: Vec3::Z, offset: 0.0, center: Vec3::ZERO, radius_mm: 100.0, height_mm: 100.0, plane_margin_mm: 3.0 }
+        crate::TurntableRegion { normal: Vec3::Z, offset: 0.0, center: Vec3::ZERO, radius_mm: 100.0, height_mm: 100.0, plane_margin_mm: 3.0, base: None }
     }
 
     fn rz(deg: f32) -> Transform {
