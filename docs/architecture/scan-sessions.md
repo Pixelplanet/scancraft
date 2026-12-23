@@ -174,8 +174,8 @@ Implemented as `scancraft_pipeline::TurntableFilter`, wrapped around any depth s
 `HandheldFreeform`). It pools the first 3 frames, fits the plane by RANSAC (normal with >= 0.3
 along sensor +Z, i.e. the scanner looks down at less than ~70 degrees), raises it to a turntable disc
 if one stands on the table (Marker and Global Marker on dense depth look for the disc's rim in up to
-60 000 points; a disc under 95 mm radius, or one that only this search finds, may be the round foot
-of a part and stays in the cloud: `TurntableRegion::base`,
+60 000 points; a disc may be the round foot of a part, so there it always stays in the cloud:
+`TurntableRegion::base`,
 [report](../reports/2026-12-22-turntable-plane.md)), picks the nearest sizeable above-plane cluster within 15 degrees of the
 optical axis as the object, and keeps only points inside a cylinder (radius = 1.5 x object extent +
 25 mm, height = object top + 25 mm; both overridable in `TurntableConfig`). The depth image is passed
@@ -190,7 +190,8 @@ table 8 mm below the disc top and a static wall behind; its IMU reports a scanne
 Results (`crates/scancraft-pipeline/tests/mock_turntable.rs`, 2 degrees per frame, a full turn):
 Feature tracking 179/179 frames tracked, pose error max 0.51 deg / 2.2 mm, vase surface median
 0.06 mm / 95 % 0.21 mm from the true one; Marker tracking (markers on the turntable) 0.49 deg /
-2.1 mm, 0.15 / 0.39 mm; no point of the static table or the disc top fused. Without the turntable
+2.1 mm, 0.15 / 0.39 mm; no point of the static table fused, and none of the disc's top (since 2026-12-23 a
+marker pass keeps the disc). Without the turntable
 mode the static table and wall hold the pose still (0 of 30 degrees). Through the app (`app.rs`
 test `turntable_passes_…`, 2.5 degrees per frame at 7 fps): both modes track, the capture record
 stores the mode, the filter settings and the region, replays reproduce the live poses, and Align
