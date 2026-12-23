@@ -707,6 +707,10 @@ const MIN_JUDGED: usize = 200;
 /// The share each of the two passes has to put over the other one ([`estimated_conflict`]).
 const MIN_BOTH_OVER: f32 = 0.02;
 
+/// [`estimated_conflict`] is at most this: enough for [`Verdict::Poor`], but the score does not drop to
+/// nothing, because the app shows the other placements' scores relative to it.
+const MAX_ESTIMATED: f32 = 0.16;
+
 /// The visibility conflict of `transform` for passes without views, from the surfaces alone: the
 /// larger of the shares either pass puts over what the other one shows of the side it was scanned
 /// from ([`stands_over`]). `sides` are the directions the source and the target were mostly scanned
@@ -729,7 +733,7 @@ pub(crate) fn estimated_conflict(src: &[Oriented], tgt: &[Oriented], transform: 
     let (forward, back) = rayon::join(|| share(stands_over(src, tgt, transform, to, tolerance_mm)), || share(stands_over(tgt, src, &back, from, tolerance_mm)));
     log::debug!("estimated conflict: {forward:.3} of the source, {back:.3} of the target");
     let conflict = forward.max(back);
-    if conflict <= CLEAN_CONFLICT || forward.min(back) < MIN_BOTH_OVER { 0.0 } else { conflict }
+    if conflict <= CLEAN_CONFLICT || forward.min(back) < MIN_BOTH_OVER { 0.0 } else { conflict.min(MAX_ESTIMATED) }
 }
 
 /// Each placed pass (pose `Some`) against the union of the other placed ones, in the project
@@ -849,6 +853,14 @@ mod tests {
         let mut half = block.clone();
         half.points.retain(|(p, _)| p.x > 28.0);
         assert!(conflict(&half, &block) < 0.01 && conflict(&block, &half) < 0.01);
+        // The block in one scan only: that scan may have missed it. Only when both have something over
+        // what the other shows has something moved.
+        let bare = block_on_a_table(0..0);
+        assert_eq!((conflict(&block, &bare), conflict(&bare, &block)), (0.0, 0.0));
+        // Then the placement is not Good, and at the most it is Poor but not worthless.
+        let doubted = |visibility_conflict: f32| Quality { overlap: 0.7, rmse_mm: 0.1, visibility_conflict, inliers: 5000, slide_mm: 2.0, ..Quality::NONE };
+        assert_eq!((doubted(0.0).verdict(), doubted(conflict(&block, &moved)).verdict()), (Verdict::Good, Verdict::Fair));
+        assert!(doubted(MAX_ESTIMATED).verdict() == Verdict::Poor && doubted(MAX_ESTIMATED).score() > 0.02);
     }
 
     const WALL: f32 = 3.0;
