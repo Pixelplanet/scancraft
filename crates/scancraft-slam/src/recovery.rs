@@ -379,7 +379,12 @@ impl Tracker {
             {
                 refusal.set(&fit, c.max(reverse), "conflict");
             }
-            if stale && fit.rmse_mm > self.returns.limit() {
+            // On very clean surfaces the recent scatter can be smaller
+            // than rounding a single depth sample. One uniform quantization
+            // bin has sigma = width / sqrt(12). Keep the same three-sigma
+            // fence but do not claim precision below that measurement.
+            let rounding = 3. * depth.0.scale_mm / 12_f32.sqrt();
+            if stale && fit.rmse_mm > self.returns.limit().max(rounding) {
                 if refusal.places.is_empty() {
                     refusal.reason = "residual";
                 }
