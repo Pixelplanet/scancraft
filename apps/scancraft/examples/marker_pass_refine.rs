@@ -339,9 +339,12 @@ fn run(o: &Options) -> Result<(), String> {
     println!("\nStickers: {} in the map, {} seen often enough to be solved for.", r.stickers, r.stickers_used);
     println!("Sightings: {} in {} of {} recorded frames; {} did not fit and were left out.", r.sightings, r.frames_used, r.frames, r.outliers);
     if r.holdout.sightings > 0 {
-        for (h, what) in [(&r.holdout, "5 frames left out at a time"), (&r.holdout_long, "a quarter of the scan left out at a time")] {
+        for (h, all, what) in [(&r.holdout, &r.with_left_out[0], "5 frames left out at a time"), (&r.holdout_long, &r.with_left_out[1], "a quarter of the scan left out at a time")] {
             println!("Check on frames the solution did not use ({what}): a sticker sits {:.4} -> {:.4} mm (median), {:.4} -> {:.4} mm (95 %) off.", h.median_before, h.median_after, h.p95_before, h.p95_after);
             println!("    With the new weights on the old stickers: {:.4} mm (median), {:.4} mm (95 %).", h.median_reweighted, h.p95_reweighted);
+            if all != h {
+                println!("    With the stickers judged too that the solution left out: {:.4} -> {:.4} mm (median), {:.4} -> {:.4} mm (95 %).", all.median_before, all.median_after, all.p95_before, all.p95_after);
+            }
         }
     }
     println!("Solved in {:.3} s ({} rounds, weights: {}).", solve.as_secs_f64(), r.iterations, o.baseline_mm.map_or("equal".into(), |b| format!("{b} mm camera distance")));
@@ -364,8 +367,8 @@ fn run(o: &Options) -> Result<(), String> {
             println!("Stickers listed twice and joined: {}. Largest sticker shift {:.3} mm (RMS {:.3} mm).", r.joined, r.max_sticker_shift_mm, r.rms_sticker_shift_mm);
             println!("Surface moved {:.3} mm (median frame), {:.3} mm (largest); largest turn {turn:.3} deg.", applied.median_shift_mm, applied.max_shift_mm);
             println!(
-                "Of {} stored frames: {} got the correction worked out for their time, {} were at a jump (that of the nearer frame used), {} before the first or after the last solved frame, {} had too few sticker sightings on record and moved like the frames around them (an error of their own stays); {} were in gaps over 0.4 s.",
-                applied.frames, applied.between, applied.jumps, applied.ends, applied.borrowed, applied.long_gaps
+                "Of {} stored frames: {} got the correction worked out for their time, {} were at a jump (that of the nearer frame used), {} before the first or after the last solved frame, {} had too few sticker sightings on record and moved like the frames around them (an error of their own stays; {} of them are over 1 s from any solved frame); {} were in gaps over 0.4 s.",
+                applied.frames, applied.between, applied.jumps, applied.ends, applied.borrowed, applied.far, applied.long_gaps
             );
             if corrections.disagreeing > 0 {
                 println!("{} frames with only three stickers disagreed with their neighbours and got the neighbours' correction.", corrections.disagreeing);
