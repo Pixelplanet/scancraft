@@ -2434,6 +2434,8 @@ impl ScanCraftApp {
         if !self.passes.iter().any(|p| p.meta.alignment == AlignState::Reference) {
             match self.passes.iter().find(|p| p.meta.alignment.is_placed()).map(|p| p.id) {
                 Some(id) => self.rebase_project(id),
+                // (The reference may be a pass that could not be read: it keeps its place.)
+                None if opened.unread.passes.iter().any(|r| r.alignment.status != "unaligned") => {}
                 None => {
                     if let Some(id) = self.passes.first().map(|p| p.id) {
                         self.place_pass(id, Transform::default(), AlignState::Reference);
@@ -2741,7 +2743,7 @@ impl ScanCraftApp {
         if !self.can_edit() {
             return;
         }
-        if let Some(why) = self.passes.iter().find(|p| p.id == id).and_then(|p| p.cleaning_unread()) {
+        if let Some(why) = self.passes.iter().find(|p| p.id == id).and_then(|p| p.scale_unread()) {
             self.say(Tone::Warning, why);
             return;
         }

@@ -378,6 +378,12 @@ impl ScanCraftApp {
                 markers: p.markers.clone(),
             });
         }
+        let mut missing: Vec<String> = tab.project.unread.passes.iter().map(|r| r.name.clone()).collect();
+        missing.extend(crate::app::unread::incomplete(stored.iter()));
+        if !missing.is_empty() {
+            self.say(Tone::Error, format!("Not added: {name} was opened without {}. Open it again first", missing.join(", ")));
+            return;
+        }
         let label = name.clone();
         self.spawn_undoable(&format!("Adding the passes of {label}"), &format!("Add Passes of {label}"), move || {
             let passes = crate::imports::prepare_added(&name, stored);

@@ -5,7 +5,13 @@
 
 use std::path::Path;
 
-use scancraft_io::project::{OutputRecord, PassRecord};
+use scancraft_core::Transform;
+use scancraft_io::fsutil;
+use scancraft_io::project::{AlignmentRecord, OutputRecord, PassRecord, TableCutRecord};
+
+use crate::app::results::MeshSource;
+use crate::app::ScanCraftApp;
+use crate::project::StoredPass;
 
 /// What of a pass could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +40,14 @@ impl Part {
             Part::Capture => "the capture record",
         }
     }
+
+    /// The label at the start of a sentence.
+    pub fn title(self) -> String {
+        match self.label().strip_prefix("the ") {
+            Some(rest) => format!("The {rest}"),
+            None => "The list of the colour pictures".into(),
+        }
+    }
 }
 
 /// One unread part of a pass (`PassMeta::unread`: it goes with the pass through undo).
@@ -59,6 +73,12 @@ pub struct Unread {
     pub outputs: Vec<OutputRecord>,
     /// Passes deleted from the project: their folders stay on disk, a bundle leaves them out.
     pub deleted: Vec<u32>,
+    /// Where the passes that were read and placed lay: the frame `passes` are placed in.
+    pub placed: Vec<(u32, Transform)>,
+    /// What an unread mesh was made from, and an unread merged model's Plane Cut: stored elsewhere
+    /// in the project file, kept with them.
+    pub mesh_source: Option<MeshSource>,
+    pub merged_table_cut: Option<TableCutRecord>,
     /// Everything not read, for the message: "the mesh", "the cleaned surface of Pass 1".
     pub names: Vec<String>,
 }
@@ -90,15 +110,66 @@ impl Unread {
 
     /// The project's outputs that were not read and that the project has no new one for.
     pub fn kept_outputs<'a>(&'a self, now: &'a [OutputRecord]) -> impl Iterator<Item = &'a OutputRecord> {
-        self.outputs.iter().filter(|o| !now.iter().any(|n| n.kind == o.kind))
+        self.outputs.iter().filter(|o| !now.iter().any(|n| replaces(&n.kind, &o.kind)))
+    }
+
+    /// The entries of the passes left out, for a save in which the passes `now` (id, transform) are
+    /// placed. When none of those lies where it was, the project has another frame than the one
+    /// these were placed in: they are not aligned to it.
+    pub fn kept_passes(&self, now: &[(u32, Transform)]) -> Vec<PassRecord> {
+        let other_frame = !now.is_empty() && !now.iter().any(|p| self.placed.contains(p));
+        let mut kept = self.passes.clone();
+        for r in kept.iter_mut().filter(|r| other_frame && r.alignment.status != "unaligned") {
+            log::warn!("{} was placed in a frame the project no longer has: kept as not aligned", r.name);
+            r.alignment = AlignmentRecord { status: "unaligned".into(), ..Default::default() };
+            r.transform = Transform::default();
+        }
+        kept
+    }
+}
+
+/// Whether a new output `new` takes the place of the unread `old`. (A "cleaned" cloud of an older
+/// project is its merged model.)
+fn replaces(new: &str, old: &str) -> bool {
+    new == old || (new, old) == ("merged", "cleaned")
+}
+
+/// What of `passes` was not read and would be missing without a word where they are added.
+pub fn incomplete<'a>(passes: impl Iterator<Item = &'a StoredPass>) -> Vec<String> {
+    let missing = |p: &StoredPass, part: Part| (part == Part::Cleaned && p.edit.is_none()) || part == Part::Colour;
+    passes.flat_map(|p| p.meta.unread.iter().filter(move |u| missing(p, u.part)).map(|u| format!("{} of {}", u.part.label(), p.name))).collect()
+}
+
+impl ScanCraftApp {
+    /// A save has written new files in the place of some that could not be read: those are no longer
+    /// kept, also not by an Undo to before the new ones.
+    pub(crate) fn unread_replaced(&mut self) {
+        for p in &mut self.passes {
+            let new = |part: Part| match part {
+                Part::Cleaned => p.edit.is_some(),
+                Part::Markers => !p.markers.is_empty(),
+                Part::MarkerMap => p.meta.marker_map.is_some(),
+                Part::Capture => p.meta.capture.is_some(),
+                // (Their list is kept, and nothing makes new ones for a pass without them.)
+                Part::Colour | Part::Views => false,
+            };
+            let done: Vec<Part> = p.meta.unread.iter().map(|u| u.part).filter(|part| new(*part)).collect();
+            if !done.is_empty() {
+                p.meta.unread.retain(|u| !done.contains(&u.part));
+                self.history.forget_unread(p.id, &done);
+            }
+        }
+        let new = [self.merged.is_some().then_some("merged"), self.mesh.is_some().then_some("mesh")];
+        self.project.unread.outputs.retain(|o| !new.iter().flatten().any(|n| replaces(n, &o.kind)));
     }
 }
 
 /// Copies `rel` (a file or folder of the project in `from`) into `to` unless it is there. What is
-/// not there to copy is skipped; one that cannot be read is an error: the save must not leave it
-/// behind without a word.
+/// not there to copy is skipped, and so are files the running save has written anew and raw
+/// recordings (of any size, copied with the others); one that cannot be read is an error: the save
+/// must not leave it behind without a word.
 pub fn bring_along(from: &Path, to: &Path, rel: &str) -> Result<(), String> {
-    if !scancraft_io::fsutil::is_safe_relative(rel) {
+    if !fsutil::is_safe_relative(rel) {
         return Ok(());
     }
     let (src, dest) = (from.join(rel), to.join(rel));
@@ -110,12 +181,13 @@ pub fn bring_along(from: &Path, to: &Path, rel: &str) -> Result<(), String> {
         }
         return Ok(());
     }
-    if !src.exists() || dest.exists() {
+    let raw = src.file_name().and_then(|n| n.to_str()).is_some_and(scancraft_io::capture::is_raw_stream_name);
+    if raw || !src.exists() || dest.exists() || fsutil::is_written(&dest) {
         return Ok(());
     }
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let bytes = std::fs::read(&src).map_err(|e| format!("{} cannot be read, so it cannot be brought along ({e})", src.display()))?;
-    scancraft_io::fsutil::atomic_write(&dest, &bytes).map_err(|e| e.to_string())
+    let mut file = std::fs::File::open(&src).map_err(|e| format!("{} cannot be read, so it cannot be brought along ({e})", src.display()))?;
+    fsutil::atomic_write_with(&dest, |w| std::io::copy(&mut file, w).map(|_| ()).map_err(Into::into)).map_err(|e| format!("{}: {e}", src.display()))
 }

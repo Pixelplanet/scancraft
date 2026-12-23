@@ -1301,6 +1301,180 @@ fn a_mesh_written_by_an_older_version_has_no_known_passes() {
 
 // ------------------------------------------------------ found by a review of the fixes above
 
+/// `rich_project` saved into `dir`/Part, with `rel` cut in half.
+fn damaged_project(dir: &std::path::Path, rel: &str) -> (std::path::PathBuf, Vec<u8>) {
+    let folder = dir.join("Part");
+    project::save(&folder, &rich_project(1)).unwrap();
+    let good = std::fs::read(folder.join(rel)).unwrap();
+    std::fs::write(folder.join(rel), &good[..good.len() / 2]).unwrap();
+    (folder, good)
+}
+
+fn save_to(app: &mut ScanCraftApp, folder: &std::path::Path) {
+    app.save_project(folder.to_path_buf());
+    wait_for_jobs(app, Duration::from_secs(60));
+    assert!(app.status.starts_with("Saved") && !app.dirty(), "{}", app.status);
+}
+
+fn clean_anew(app: &mut ScanCraftApp, pass: u32, points: usize) {
+    app.record_step("Clean");
+    let cloud = PointCloud::from_points((0..points).map(|i| Point3D::new([i as f32, 0.0, 1.0]).with_normal([0.0, 0.0, 1.0])).collect());
+    app.apply_cleaned(vec![(pass, cloud)], None);
+}
+
+/// Work redone after a file could not be read is what a save to a new place holds, not the old
+/// damaged file; and once it is saved, taking it back does not bring that file's entry back.
+#[test]
+fn work_redone_after_an_unreadable_file_replaces_it_for_good() {
+    let dir = temp_dir("redone");
+    for (rel, name) in [("outputs/mesh.ply", "Copy"), ("outputs/mesh.ply", "Part"), ("pass-2/cleaned.ply", "Copy"), ("pass-2/cleaned.ply", "Part")] {
+        let (folder, _) = damaged_project(&dir, rel);
+        let mut app = opened(&folder);
+        clean_anew(&mut app, 2, 77);
+        let mesh = plane_with_two_holes();
+        let (vertices, analysis, g) = (mesh.vertices.len(), Mesher::analyze(&mesh), app.generation());
+        app.mesh = Some(MeshLayer::new(mesh, analysis, g));
+        let folder = dir.join(name);
+        save_to(&mut app, &folder);
+        let (back, unread) = project::load_readable(&folder).unwrap();
+        assert!(unread.is_empty(), "{name}: the new {rel} was replaced by the damaged one: {:?}", unread.names);
+        assert_eq!((back.passes[1].edit.as_ref().unwrap().len(), back.mesh.unwrap().vertices.len()), (77, vertices), "{name}: {rel}");
+        // Taken back: gone, also after an Undo to before the cleaning.
+        app.reset_cleaning_of(&[2]);
+        assert!(app.mesh.is_none());
+        save_to(&mut app, &folder);
+        let (back, unread) = project::load_readable(&folder).unwrap();
+        assert!(unread.is_empty() && back.passes[1].edit.is_none() && back.mesh.is_none(), "{name}: what was taken back is there again ({rel})");
+        while app.history.can_undo() {
+            app.undo();
+            wait_for_jobs(&mut app, Duration::from_secs(60));
+        }
+        app.mesh = None;
+        app.next_generation += 1;
+        save_to(&mut app, &folder);
+        // (With the cleaning readable at the start, the undone state has that one.)
+        let edit = project::load(&folder).unwrap().passes[1].edit.as_ref().map(|e| e.len());
+        assert_eq!(edit, (rel == "outputs/mesh.ply").then_some(201), "{name}: {rel}");
+        release(&mut app);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Continue would write a new record, picture list, marker list over the ones that could not be
+/// read: it is refused. Single unreadable pictures do not stand in the way.
+#[test]
+fn a_pass_with_an_unreadable_record_is_not_continued_over_it() {
+    let dir = temp_dir("continue-unread");
+    let refused = |rel: &str| {
+        let (folder, _) = damaged_project(&dir, rel);
+        let mut app = opened(&folder);
+        assert!(app.status.contains("Could not read"), "{}", app.status);
+        let why = app.continue_refusal(1).unwrap_or_default();
+        release(&mut app);
+        std::fs::remove_dir_all(&folder).unwrap();
+        why
+    };
+    for rel in ["pass-1/capture.json", "pass-1/rgb/keyframes.json", "pass-1/markers.json", "pass-1/marker_map.json", "pass-1/views.bin"] {
+        let why = refused(rel);
+        assert!(why.contains("ould not be read"), "Continue would replace {rel}: {why:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// While the reference pass cannot be read, no unaligned pass takes its place; and a pass that is
+/// the reference of a new frame does not make the old one look aligned when it comes back.
+#[test]
+fn an_unreadable_reference_does_not_come_back_as_aligned_to_a_stranger() {
+    let dir = temp_dir("unread-reference");
+    let status = |folder: &std::path::Path| {
+        let mut app = opened(folder);
+        let s = app.passes.iter().map(|p| (p.id, p.meta.alignment.is_placed(), p.meta.alignment == AlignState::Reference)).collect::<Vec<_>>();
+        release(&mut app);
+        s
+    };
+    for (aligned, new_reference) in [(false, false), (false, true), (true, false), (true, true)] {
+        let folder = dir.join("Part");
+        let mut stored = rich_project(1);
+        if !aligned {
+            stored.passes[1].meta.alignment = AlignState::Unaligned;
+        }
+        project::save(&folder, &stored).unwrap();
+        let file = folder.join("pass-1/keyframes.bin");
+        let good = std::fs::read(&file).unwrap();
+        std::fs::write(&file, &good[..good.len() / 2]).unwrap();
+        let mut app = opened(&folder);
+        assert_eq!(app.passes.len(), 1, "{}", app.status);
+        assert_eq!(app.passes[0].meta.alignment == AlignState::Reference, aligned, "an unaligned pass took the unread reference's place");
+        if new_reference {
+            if aligned {
+                app.passes[0].meta.alignment = AlignState::Unaligned;
+            }
+            add_fixed_pass(&mut app, 5, table_and_block(), Transform::default());
+            app.passes[1].meta.alignment = AlignState::Reference;
+        }
+        app.project.notes = "changed".into();
+        save_to(&mut app, &folder);
+        release(&mut app);
+        std::fs::write(&file, &good).unwrap();
+        let want = match (aligned, new_reference) {
+            (_, true) => vec![(1, false, false), (2, false, false), (5, true, true)],
+            (false, false) => vec![(1, true, true), (2, false, false)],
+            (true, false) => vec![(1, true, false), (2, true, true)],
+        };
+        assert_eq!(status(&folder), want, "aligned {aligned}, a new reference {new_reference}");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What is stored beside an unreadable mesh or merged model stays with it.
+#[test]
+fn an_unreadable_result_keeps_what_it_was_made_from() {
+    let dir = temp_dir("unread-source");
+    let folder = dir.join("Part");
+    let mut stored = rich_project(1);
+    let source = crate::app::results::MeshSource { from: crate::app::results::MadeFrom::ShownPasses, passes: vec![2] };
+    crate::app::results::MeshSource::save(Some(&source), &mut stored.settings);
+    stored.merged_table_cut = Some(scancraft_fusion::KnownTable { plane: scancraft_fusion::SupportPlane { point: Vec3::new(1.0, 2.0, 3.0), normal: Vec3::Z }, centre: Vec3::new(4.0, 5.0, 6.0), margin_mm: 1.0 });
+    project::save(&folder, &stored).unwrap();
+    let results = ["outputs/mesh.ply", "outputs/merged.ply"].map(|rel| (folder.join(rel), std::fs::read(folder.join(rel)).unwrap()));
+    for (path, bytes) in &results {
+        std::fs::write(path, &bytes[..bytes.len() / 2]).unwrap();
+    }
+    let mut app = opened(&folder);
+    assert!(app.mesh.is_none() && app.merged.is_none());
+    app.project.notes = "changed".into();
+    save_to(&mut app, &folder);
+    release(&mut app);
+    for (path, bytes) in &results {
+        std::fs::write(path, bytes).unwrap();
+    }
+    let mut app = opened(&folder);
+    assert_eq!(app.mesh.as_ref().unwrap().source, Some(source), "the mesh no longer knows its passes");
+    assert!(app.merged.as_ref().unwrap().table_cut.is_some(), "the merged model no longer knows its table");
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A pass whose cleaned surface could not be read is not added to another tab as if it were whole.
+#[test]
+fn passes_of_a_tab_that_could_not_be_read_whole_are_not_added_to_another() {
+    let dir = temp_dir("unread-tab");
+    let (folder, _) = damaged_project(&dir, "pass-2/cleaned.ply");
+    let mut app = opened(&folder);
+    app.new_tab();
+    let from = (0..2).find(|i| *i != app.active_tab).unwrap();
+    app.add_tab_passes(from);
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    assert!(app.passes.is_empty() && app.status.contains("the cleaned surface of Cleaned 1"), "added without its cleaning: {}", app.status);
+    release(&mut app);
+    app.switch_tab(from);
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A pass whose last frames are still being worked in cannot be deleted yet: Undo could not have
 /// brought it back.
 #[test]
@@ -1326,6 +1500,25 @@ fn a_pass_is_deleted_only_when_its_last_frames_are_in() {
     app.undo();
     wait_for_jobs(&mut app, Duration::from_secs(60));
     assert_same(&state(&app), &before, "after the undo");
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Saved to a new place with a pass that could not be read: its files go along, the raw recording
+/// by the way that copies recordings.
+#[test]
+fn a_raw_recording_of_an_unread_pass_is_copied_as_recordings_are() {
+    let dir = temp_dir("unread-raw");
+    let (folder, _) = damaged_project(&dir, "pass-1/keyframes.bin");
+    std::fs::write(folder.join("pass-1/raw.bin"), b"the recording").unwrap();
+    std::fs::write(folder.join("pass-1/raw-2.bin"), b"more").unwrap();
+    let only = dir.join("Only");
+    crate::app::unread::bring_along(&folder, &only, "pass-1").unwrap();
+    assert!(only.join("pass-1/keyframes.bin").exists() && !only.join("pass-1/raw.bin").exists() && !only.join("pass-1/raw-2.bin").exists(), "a recording of any size is read into memory");
+    let mut app = opened(&folder);
+    let copy = dir.join("Copy");
+    save_to(&mut app, &copy);
+    assert_eq!((std::fs::read(copy.join("pass-1/raw.bin")).unwrap(), std::fs::read(copy.join("pass-1/raw-2.bin")).unwrap()), (b"the recording".to_vec(), b"more".to_vec()));
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }

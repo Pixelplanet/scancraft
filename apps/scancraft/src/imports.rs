@@ -123,8 +123,7 @@ pub fn read_project(dir: &Path) -> Result<(String, Vec<LoadedPass>), String> {
     let (stored, unread) = project::load_readable(dir).map_err(|e| format!("Could not add the project: {e}"))?;
     // Added passes are saved with this project, without the files that could not be read there: a
     // pass missing, or without its cleaned surface or pictures, is not added as if it were whole.
-    let partial = |p: &project::StoredPass| p.meta.unread.iter().any(|u| matches!(u.part, crate::app::unread::Part::Cleaned | crate::app::unread::Part::Colour));
-    if !unread.passes.is_empty() || stored.passes.iter().any(partial) {
+    if !unread.passes.is_empty() || !crate::app::unread::incomplete(stored.passes.iter()).is_empty() {
         return Err(format!("Could not add the project: could not read {}", unread.names.join(", ")));
     }
     let name = stored.name.clone();

@@ -391,6 +391,22 @@ impl ScanPass {
             .then_some("The cleaned surface of this pass could not be read: open the project again, or clean the pass anew")
     }
 
+    /// Why an imported pass cannot be scaled: a part that would not fit the new size could not be
+    /// read.
+    pub fn scale_unread(&self) -> Option<&'static str> {
+        let markers = self.meta.unread.iter().any(|u| u.part == crate::app::unread::Part::Markers);
+        self.cleaning_unread().or(markers.then_some("The markers of this pass could not be read: open the project again before scaling it"))
+    }
+
+    /// Why the pass cannot be continued: a record of it exists but could not be read, and the
+    /// continued capture would write a new one in its place. (Pictures missing from the list are
+    /// no reason: the list keeps their entries.)
+    pub fn continue_unread(&self) -> Option<String> {
+        let blocks = |u: &&crate::app::unread::UnreadPart| u.part != crate::app::unread::Part::Colour || u.entries.is_empty();
+        let part = self.meta.unread.iter().filter(|u| u.part != crate::app::unread::Part::Cleaned).find(blocks);
+        self.cleaning_unread().map(String::from).or(part.map(|u| format!("{} could not be read: open the project again before continuing this pass, or start a new pass", u.part.title())))
+    }
+
     /// Whether Reset Cleaning has something to take back: a cleaned surface, or an object the
     /// user accepted for the whole pass (it has no cleaned surface, because nothing was removed,
     /// but the choice is still theirs to reset).

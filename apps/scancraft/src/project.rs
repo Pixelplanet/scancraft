@@ -1196,9 +1196,10 @@ fn write_project(dir: &Path, project: &StoredProject, previous: Option<&Path>, u
             },
         })
         .collect();
-    for r in unread.passes.iter().filter(|r| !project.passes.iter().any(|p| p.id == r.id)) {
+    let placed: Vec<(u32, Transform)> = project.passes.iter().filter(|p| p.meta.alignment.is_placed()).map(|p| (p.id, p.meta.transform)).collect();
+    for r in unread.kept_passes(&placed).into_iter().filter(|r| !project.passes.iter().any(|p| p.id == r.id)) {
         let at = passes.iter().position(|p| p.id > r.id).unwrap_or(passes.len());
-        passes.insert(at, r.clone());
+        passes.insert(at, r);
     }
     for p in &project.passes {
         let missing = |part: Part| p.meta.unread_part(part).is_some();
@@ -1270,6 +1271,12 @@ fn write_project(dir: &Path, project: &StoredProject, previous: Option<&Path>, u
         outputs.push(OutputRecord { kind: "mesh".into(), file: MESH_FILE.into(), points: mesh.vertices.len(), passes: MeshSource::saved(&project.settings).map(|s| s.passes).unwrap_or_default() });
     }
     let kept: Vec<OutputRecord> = unread.kept_outputs(&outputs).cloned().collect();
+    let keeps = |kind: &str| kept.iter().any(|o| o.kind == kind);
+    let (keeps_mesh, keeps_merged) = (keeps("mesh"), keeps("merged"));
+    let mut settings = project.settings.clone();
+    if keeps_mesh {
+        MeshSource::save(unread.mesh_source.as_ref(), &mut settings);
+    }
     outputs.extend(kept);
     // Outputs that no longer exist are removed so an opened project shows what was saved.
     // The old project-wide cleaned cloud is never written again.
@@ -1281,7 +1288,7 @@ fn write_project(dir: &Path, project: &StoredProject, previous: Option<&Path>, u
     if let Some(previous) = previous.filter(|_| !unread.is_empty()) {
         let from = files::project_root(previous).unwrap_or_else(|_| previous.to_path_buf());
         let of_passes = project.passes.iter().flat_map(|p| p.meta.unread.iter().flat_map(|u| u.files.iter().cloned()));
-        for rel in of_passes.chain(unread.passes.iter().map(|r| files::pass_dir(r.id))).chain(unread.outputs.iter().map(|o| o.file.clone())) {
+        for rel in of_passes.chain(unread.passes.iter().map(|r| files::pass_dir(r.id))).chain(outputs.iter().filter(|o| unread.outputs.contains(o)).map(|o| o.file.clone())) {
             crate::app::unread::bring_along(&from, dir, &rel)?;
         }
     }
@@ -1299,9 +1306,9 @@ fn write_project(dir: &Path, project: &StoredProject, previous: Option<&Path>, u
         next_pass_id: project.next_pass_id,
         passes,
         outputs,
-        settings: project.settings.clone(),
+        settings,
         notes: project.notes.clone(),
-        merged_table_cut: project.merged_table_cut.as_ref().map(table_cut_record),
+        merged_table_cut: if keeps_merged { unread.merged_table_cut } else { project.merged_table_cut.as_ref().map(table_cut_record) },
         other,
     };
     let keyframes: Vec<(u32, Vec<KeyframeRecord>)> = project.passes.iter().map(|p| (p.id, p.keyframes.iter().map(to_record).collect())).collect();
@@ -1488,8 +1495,14 @@ pub fn load_readable(path: &Path) -> Result<(StoredProject, Unread), String> {
         return Err(why);
     }
     let merged_table_cut = file.merged_table_cut.as_ref().and_then(known_table);
-    let of_the_mesh = output("mesh").filter(|_| mesh.is_some()).map(|o| o.passes.clone());
-    MeshSource::check(&mut file.settings, of_the_mesh.as_deref());
+    MeshSource::check(&mut file.settings, output("mesh").map(|o| &o.passes[..]));
+    if mesh.is_none() {
+        unread.mesh_source = MeshSource::saved(&file.settings);
+    }
+    if merged.is_none() {
+        unread.merged_table_cut = file.merged_table_cut;
+    }
+    unread.placed = passes.iter().filter(|p| p.meta.alignment.is_placed()).map(|p| (p.id, p.meta.transform)).collect();
     let project = StoredProject { name: file.name, reference: file.reference_pass, next_pass_id: file.next_pass_id, passes, merged, merged_table_cut, cleaned, mesh, settings: file.settings, notes: file.notes };
     Ok((project, unread))
 }

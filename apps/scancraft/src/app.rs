@@ -2186,8 +2186,8 @@ impl ScanCraftApp {
         if pass.is_cleaned() {
             return Some("A cleaned pass cannot be continued: reset its cleaning first".into());
         }
-        if let Some(why) = pass.cleaning_unread() {
-            return Some(why.into());
+        if let Some(why) = pass.continue_unread() {
+            return Some(why);
         }
         let Some(conn) = &self.connection else { return Some("Connect a scanner first".into()) };
         if self.capture != Capture::Idle {
@@ -5844,6 +5844,7 @@ impl ScanCraftApp {
                     self.project.saved_generation = if typed { self.next_generation - 1 } else { self.next_generation };
                     self.project.proposed = None;
                     self.project.raw_not_in_bundle = self.bundle_lacks_recordings();
+                    self.unread_replaced();
                     // Staged raw recordings moved into the project: the staging folder goes
                     // (it stays while one of them could not be moved).
                     if self.project.store.data_dir().is_some() {

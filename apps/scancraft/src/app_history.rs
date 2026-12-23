@@ -74,6 +74,13 @@ impl History {
         }
     }
 
+    /// The unread `parts` of pass `pass` have been replaced on disk: no state keeps them.
+    pub fn forget_unread(&mut self, pass: u32, parts: &[crate::app::unread::Part]) {
+        for p in self.undo.iter_mut().chain(&mut self.redo).chain(&mut self.set_aside).flat_map(|s| &mut s.passes).filter(|p| p.id == pass) {
+            p.meta.unread.retain(|u| !parts.contains(&u.part));
+        }
+    }
+
     /// The captures between the current state and the one `steps` away.
     fn captures_crossed(&self, steps: isize) -> Vec<CaptureStep> {
         let list = if steps < 0 { &self.undo } else { &self.redo };
