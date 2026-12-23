@@ -290,12 +290,15 @@ pub fn segment_object_checked(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &S
     let seeds = seeds.unwrap_or(&none);
     let normals = normals.filter(|n| n.len() == points.len());
     let up = up_hint.and_then(|u| u.try_normalize());
+    let clear = clear_table::find(points, normals, cfg, up);
     if seeds.positive.is_empty() && seeds.negative.is_empty() {
-        match clear_table::find(points, normals, cfg, up) {
+        match clear {
             clear_table::Verdict::Table(t) => return clear_table::isolate(points, normals, cfg, seeds, t),
-            clear_table::Verdict::RaisedPlate(e) => return keep_whole(points, Some(e), Unsure::RaisedPlate),
+            clear_table::Verdict::Whole(e, why) => return keep_whole(points, Some(e), why),
             clear_table::Verdict::Unclear => {}
         }
+    } else if let Some(c) = clear_table::with_clicks(points, normals, cfg, seeds, clear) {
+        return c;
     }
     let mut evidence = None;
     if let Some(plane) = find_support(points, normals, cfg, up, seeds) {
@@ -318,6 +321,12 @@ pub fn segment_object_checked(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &S
                 .or(split.flat_rival.then_some(Unsure::LyingFlat))
                 .or((split.margin < CLOSE_CALL_SIZE_RATIO).then_some(Unsure::CloseCall));
             return Checked { segmentation: split.segmentation, plane: evidence, unsure };
+        }
+        // Refused, but not because it looks like the part's own face: it reaches far beyond what
+        // stands on it and has no wall under its edge (a table that is not flat, for example).
+        // Then the table is still in the pass, and the result says so.
+        if !seeded && e.outside_share() >= TABLE_OUTSIDE_SHARE && e.walled < UNSURE_WALLED && e.boundary_cells >= MIN_WALL_CELLS && 5 * split.band_points >= points.len() && clear_table::seen_all_round(points, &plane, &split.segmentation.labels, cfg.plane_band_mm, cfg.silhouette_cell_mm) {
+            return keep_whole(points, evidence, Unsure::OnlyThePlane);
         }
         log::debug!(
             "segment: plane is not a support ({} band points, {} outside the object, {} below, flat {:.2}, walled {:.2})",

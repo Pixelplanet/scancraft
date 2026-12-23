@@ -34,6 +34,8 @@ const MIN_OUTSIDE: f32 = 0.5;
 /// `SECTOR_POINTS` points each.
 const MIN_SECTORS: usize = 6;
 const SECTOR_POINTS: usize = 10;
+/// ...and nearly all round is this many.
+const ALL_ROUND_SECTORS: usize = 12;
 /// A table is flat: of the points facing its way from 1.5 mm under it to `BAND_MM` over it, this
 /// share lies within `FLAT_MM` of it. A tangent or chord plane of a curved part has them spread
 /// over the whole range.
@@ -42,8 +44,11 @@ const FLAT_MM: f32 = 0.35;
 /// A sheet-like piece left out that has at least this share of the chosen piece's points: the other
 /// flank of a part cut by a chord plane, not something beside the part.
 const MAX_SHEET_LEFT: f32 = 0.5;
-/// From this share of the plane's outer edge with a wall under it on it is no table.
+/// From this share of the plane's outer edge with a wall under it on it may be the face of a plate:
+/// the pass is kept whole and says so ([`Unsure::PlateEdge`]). From `PLATE_WALLED` on it is taken
+/// for one (plates scanned alone show 84 % and more, a slab with parts of its edge in view 57 %).
 const MAX_EDGE_WALLED: f32 = 0.4;
+const PLATE_WALLED: f32 = 0.7;
 /// A lower parallel surface: this deep under the plane found, this many points.
 const LOWER_FROM_MM: f32 = 3.0;
 const LOWER_TO_MM: f32 = 150.0;
@@ -68,6 +73,7 @@ const PLATE_CELL_MM: f32 = 3.0;
 const PLATE_MIN_OUTSIDE: f32 = 0.25;
 
 /// A plane taken for the table, with what stands on it.
+#[derive(Clone)]
 pub(super) struct ClearTable {
     pub table: KnownTable,
     pub evidence: PlaneEvidence,
@@ -82,9 +88,10 @@ pub(super) struct ClearTable {
 
 pub(super) enum Verdict {
     Table(ClearTable),
-    /// The plane found has another surface beside and below it, which cannot be confirmed as a
-    /// table: a raised plate, nothing may be cut.
-    RaisedPlate(PlaneEvidence),
+    /// Nothing may be cut, and the pass says why: the plane found has another surface beside and
+    /// below it that cannot be confirmed as a table ([`Unsure::RaisedPlate`]), or a wall under part of
+    /// its edge ([`Unsure::PlateEdge`]).
+    Whole(PlaneEvidence, Unsure),
     /// No clear table.
     Unclear,
 }
@@ -111,6 +118,37 @@ impl OnPlane {
     }
 }
 
+/// How much of a surface is seen beyond what stands on it: the points of `on` outside the convex
+/// `hull` (with `slack`), and in how many of 16 directions from `middle`.
+fn beyond(on: impl Iterator<Item = Vec2>, hull: &[(f32, f32)], middle: Vec2, slack: f32) -> (usize, usize) {
+    let mut sector = [0usize; 16];
+    for q in on.filter(|q| !inside_hull(hull, (q.x, q.y), slack)) {
+        let turn = (q - middle).to_angle() / std::f32::consts::TAU + 0.5;
+        sector[((turn * 16.0) as usize).min(15)] += 1;
+    }
+    (sector.iter().sum(), sector.iter().filter(|n| **n >= SECTOR_POINTS).count())
+}
+
+/// The outline (convex) and the middle of points on a plane; `cell` thins them.
+fn outline(q: impl Iterator<Item = Vec2>, cell: f32) -> (Vec<(f32, f32)>, Vec2) {
+    let (mut cells, mut sum, mut n): (HashSet<[i32; 2]>, Vec2, usize) = (HashSet::new(), Vec2::ZERO, 0);
+    for q in q {
+        cells.insert((q / cell).floor().as_ivec2().to_array());
+        sum += q;
+        n += 1;
+    }
+    (convex_hull_2d(cells.iter().map(|c| ((c[0] as f32 + 0.5) * cell, (c[1] as f32 + 0.5) * cell)).collect()), sum / n.max(1) as f32)
+}
+
+/// Whether the points within `band` of `plane` are seen beyond the labelled object nearly all
+/// round, as a table is (a flank of the object itself is seen to one side).
+pub(super) fn seen_all_round(points: &[Vec3], plane: &SupportPlane, labels: &[SegmentLabel], band: f32, slack: f32) -> bool {
+    let flat = OnPlane::new(*plane);
+    let (hull, middle) = outline(points.iter().zip(labels).filter(|(p, l)| **l == SegmentLabel::Object && usable(**p)).map(|(p, _)| flat.at(*p)), 1.0);
+    let on = points.iter().filter(|p| usable(**p) && plane.height_of(**p).abs() <= band).map(|p| flat.at(*p));
+    beyond(on, &hull, middle, slack).1 >= ALL_ROUND_SECTORS
+}
+
 /// Whether normal `n` (zero: unknown) is within 25 degrees of `up`, either way.
 fn faces(n: Vec3, up: Vec3) -> bool {
     n.length_squared() < 0.25 || n.dot(up).abs() >= FACING_COS
@@ -120,30 +158,57 @@ fn ring(c: [i32; 2]) -> impl Iterator<Item = [i32; 2]> {
     (-1..=1).flat_map(move |x| (-1..=1).map(move |y| [c[0] + x, c[1] + y]))
 }
 
-/// Looks for a clear table under the scan (see the module docs).
+/// Looks for a clear table under the scan (see the module docs): first as [`find_table`] sees it,
+/// then, when that is not clear, with the side the largest plane's own normals face as "up". A
+/// plate that hides more table than is seen round it is taken face down without that, because
+/// more points lie on the table under it than stand above it.
 pub(super) fn find(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, up: Option<Vec3>) -> Verdict {
     // A big pass: every nth point is enough to find a plane (Plane Cut does the same).
     let stride = (points.len() / SEARCH_POINTS).max(1);
-    let fit = if stride == 1 {
-        find_table(points, normals, cfg, up)
-    } else {
-        let every = |v: &[Vec3]| v.iter().step_by(stride).copied().collect::<Vec<_>>();
-        find_table(&every(points), normals.map(every).as_deref(), cfg, up)
+    let every = |v: &[Vec3]| v.iter().step_by(stride).copied().collect::<Vec<_>>();
+    let (sample, sample_normals) = (every(points), normals.map(every));
+    let mut tried: Option<SupportPlane> = None;
+    let mut attempt = |up: Option<Vec3>| {
+        let Some(fit) = find_table(&sample, sample_normals.as_deref(), cfg, up) else { return Verdict::Unclear };
+        if tried.is_some_and(|t| t.normal.dot(fit.plane.normal) > 0.999 && t.height_of(fit.plane.point).abs() < 0.2) {
+            return Verdict::Unclear;
+        }
+        tried = Some(fit.plane);
+        verdict(points, normals, cfg, fit.plane)
     };
-    let Some(fit) = fit else { return Verdict::Unclear };
-    let upper = judge(points, normals, cfg, fit.plane);
-    let Some(lower) = lower_surface(points, normals, fit.plane) else {
+    match attempt(up) {
+        Verdict::Unclear if up.is_none() => {}
+        v => return v,
+    }
+    match sample_normals.as_deref().and_then(|n| facing_of_largest_plane(&sample, n, cfg)) {
+        Some(up) => attempt(Some(up)),
+        None => Verdict::Unclear,
+    }
+}
+
+/// The side the points on the largest plane face by their normals (a scanner's normals face it).
+fn facing_of_largest_plane(points: &[Vec3], normals: &[Vec3], cfg: &SegmentConfig) -> Option<Vec3> {
+    let plane = find_support(points, Some(normals), cfg, None, &Seeds::default())?;
+    let sum: f32 = points.iter().zip(normals).filter(|(p, _)| usable(**p) && plane.height_of(**p).abs() <= BAND_MM).map(|(_, n)| n.dot(plane.normal)).sum();
+    (sum != 0.0).then(|| plane.normal * sum.signum())
+}
+
+/// Is `plane` the table, or a raised plate with a table beside and below it?
+fn verdict(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, plane: SupportPlane) -> Verdict {
+    let upper = judge(points, normals, cfg, plane);
+    let Some(lower) = lower_surface(points, normals, plane) else {
         return match upper {
             Ok(t) => Verdict::Table(t),
+            Err(r) if r.edge_only => Verdict::Whole(r.evidence, Unsure::PlateEdge),
             Err(_) => Verdict::Unclear,
         };
     };
     match (judge(points, normals, cfg, lower), upper) {
         (Ok(t), _) => Verdict::Table(t),
-        (Err(_), Ok(t)) => Verdict::RaisedPlate(t.evidence),
+        (Err(_), Ok(t)) => Verdict::Whole(t.evidence, Unsure::RaisedPlate),
         // The plane found is no table for another reason. A wall under its edge is what a raised
         // plate with its side in view has.
-        (Err(_), Err(e)) if e.boundary_cells >= MIN_WALL_CELLS && e.walled >= MAX_EDGE_WALLED && e.outside_share() >= MIN_OUTSIDE => Verdict::RaisedPlate(e),
+        (Err(_), Err(Refused { evidence: e, .. })) if e.boundary_cells >= MIN_WALL_CELLS && e.walled >= MAX_EDGE_WALLED && e.outside_share() >= MIN_OUTSIDE => Verdict::Whole(e, Unsure::RaisedPlate),
         _ => Verdict::Unclear,
     }
 }
@@ -179,8 +244,15 @@ fn lower_surface(points: &[Vec3], normals: Option<&[Vec3]>, plane: SupportPlane)
     Some(SupportPlane { point: centre - fitted.normal * fitted.distance(centre), normal: fitted.normal })
 }
 
+/// Why a plane is no clear table.
+struct Refused {
+    evidence: PlaneEvidence,
+    /// Only because a part of its edge is walled: a slab in view to its edge, or a plate.
+    edge_only: bool,
+}
+
 /// Is `plane` a table? Its evidence either way.
-fn judge(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, plane: SupportPlane) -> Result<ClearTable, PlaneEvidence> {
+fn judge(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, plane: SupportPlane) -> Result<ClearTable, Refused> {
     let table = KnownTable::around(plane, MARGIN_MM, points.iter().copied());
     let above: Vec<usize> = (0..points.len()).filter(|&i| usable(points[i]) && plane.height_of(points[i]) >= MARGIN_MM).collect();
     let chosen = choose_on_table(points, &above, cfg, &Seeds::default(), &table);
@@ -189,10 +261,8 @@ fn judge(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, plane: 
     let size = cfg.silhouette_cell_mm;
     let mut e = PlaneEvidence { plane: Some(plane), ..Default::default() };
     let mut on: Vec<usize> = Vec::new();
-    // The piece's outline from its extreme points per cell row would do; cells keep it small.
-    let mut piece: HashSet<[i32; 2]> = HashSet::new();
     let (mut covered, mut wall): (HashSet<[i32; 2]>, HashSet<[i32; 2]>) = (HashSet::new(), HashSet::new());
-    let (mut in_range, mut close, mut middle, mut kept) = (0usize, 0usize, Vec2::ZERO, 0usize);
+    let (mut in_range, mut close) = (0usize, 0usize);
     for (i, p) in points.iter().enumerate().filter(|(_, p)| usable(**p)) {
         let h = plane.height_of(*p);
         if h > -3.0 * BAND_MM && h <= BAND_MM && faces(normal(i), up) {
@@ -212,38 +282,24 @@ fn judge(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, plane: 
             e.below_points += (h < -cfg.plane_band_mm) as usize;
         }
     }
-    for &i in &chosen.object {
-        piece.insert(flat.cell(points[i], 1.0));
-        middle += flat.at(points[i]);
-        kept += 1;
-    }
+    let kept = chosen.object.len();
     e.band_points = on.len();
     e.flat_share = close as f32 / in_range.max(1) as f32;
     if kept == 0 || on.is_empty() {
-        return Err(e);
+        return Err(Refused { evidence: e, edge_only: false });
     }
-    middle /= kept as f32;
-    let hull = convex_hull_2d(piece.iter().map(|c| (c[0] as f32 + 0.5, c[1] as f32 + 0.5)).collect());
-    let mut sector = [0usize; 16];
-    for &i in &on {
-        let q = flat.at(points[i]);
-        if !inside_hull(&hull, (q.x, q.y), size) {
-            e.band_outside_hull += 1;
-            let turn = (q - middle).to_angle() / std::f32::consts::TAU + 0.5;
-            sector[((turn * 16.0) as usize).min(15)] += 1;
-        }
-    }
+    let (hull, middle) = outline(chosen.object.iter().map(|&i| flat.at(points[i])), 1.0);
+    let (outside, sectors) = beyond(on.iter().map(|&i| flat.at(points[i])), &hull, middle, size);
+    e.band_outside_hull = outside;
     e.band_outside = e.band_outside_hull;
     let region: HashSet<[i32; 2]> = on.iter().map(|&i| flat.cell(points[i], size)).collect();
     let edge: Vec<[i32; 2]> = region.iter().copied().filter(|&c| ring(c).any(|n| !region.contains(&n) && !covered.contains(&n))).collect();
     e.boundary_cells = edge.len();
     e.walled = edge.iter().filter(|&&c| ring(c).any(|n| wall.contains(&n))).count() as f32 / edge.len().max(1) as f32;
-    let sectors = sector.iter().filter(|n| **n >= SECTOR_POINTS).count();
     let clear = on.len() >= cfg.min_support_points
         && e.outside_share() >= if (kept as f32) < UNSURE_KEPT_SHARE * points.len() as f32 { TABLE_OUTSIDE_SHARE } else { MIN_OUTSIDE }
         && sectors >= MIN_SECTORS
         && e.flat_share >= MIN_FLAT
-        && !(e.boundary_cells >= MIN_WALL_CELLS && e.walled >= MAX_EDGE_WALLED)
         && chosen.sheet_left < MAX_SHEET_LEFT
         && !cut_deletes_its_body(points, normals, &plane, MARGIN_MM);
     log::debug!(
@@ -255,14 +311,89 @@ fn judge(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, plane: 
         e.walled,
         e.boundary_cells
     );
-    if !clear {
-        return Err(e);
+    if !clear || e.boundary_cells >= MIN_WALL_CELLS && e.walled >= MAX_EDGE_WALLED {
+        return Err(Refused { edge_only: clear && e.walled < PLATE_WALLED, evidence: e });
     }
+    let (noise, sign) = noise_and_sign(points, normals, &plane, &on);
+    Ok(ClearTable { table, evidence: e, noise, sign, above, chosen })
+}
+
+/// The noise of the points `on` a table about its plane (robust), and +1 when their normals point
+/// up, -1 when the scan's normals are the other way round.
+fn noise_and_sign(points: &[Vec3], normals: Option<&[Vec3]>, plane: &SupportPlane, on: &[usize]) -> (f32, f32) {
     let mut heights: Vec<f32> = on.iter().map(|&i| plane.height_of(points[i]).abs()).collect();
+    if heights.is_empty() {
+        return (0.0, 1.0);
+    }
     let mid = heights.len() / 2;
     let noise = 1.4826 * *heights.select_nth_unstable_by(mid, f32::total_cmp).1;
-    let facing_up: f32 = on.iter().map(|&i| normal(i).dot(up)).sum();
-    Ok(ClearTable { table, evidence: e, noise, sign: if facing_up < 0.0 { -1.0 } else { 1.0 }, above, chosen })
+    let facing_up: f32 = normals.map_or(0.0, |n| on.iter().map(|&i| n[i].dot(plane.normal)).sum());
+    (noise, if facing_up < 0.0 { -1.0 } else { 1.0 })
+}
+
+/// What the user's clicks make of a clear table ([`segment_object_checked`] with seeds).
+///
+/// - An exclude click on the face of a raised plate takes that face for the table: everything at
+///   or below it goes, and the object is what stands on it.
+/// - An exclude click on the table itself says nothing new (the table is gone anyway).
+/// - A keep click on something the table takes away says the table is wrong: `None`, the older
+///   route decides.
+pub(super) fn with_clicks(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, seeds: &Seeds, verdict: Verdict) -> Option<Checked> {
+    let grid = PointGrid::new(points, 0..points.len(), 1.5);
+    let hit = |s: &Vec3| grid.nearest(points, *s, SEED_REACH_MM);
+    let (auto, table) = match verdict {
+        Verdict::Table(t) => {
+            let plane = t.table.plane;
+            (isolate(points, normals, cfg, &Seeds::default(), t.clone()), Some((t, plane)))
+        }
+        Verdict::Whole(e, why) => (keep_whole(points, Some(e), why), None),
+        Verdict::Unclear => return None,
+    };
+    let evidence = auto.plane?;
+    let labels = &auto.segmentation.labels;
+    let base = table.as_ref().map(|t| t.1).or(evidence.plane)?;
+    let mut rest = Seeds { positive: seeds.positive.clone(), negative: Vec::new() };
+    let mut plate: Option<SupportPlane> = None;
+    for s in &seeds.negative {
+        let on_object = hit(s).filter(|&i| labels[i] == SegmentLabel::Object);
+        // The lowest face clicked is the one everything stands on; the others go with it.
+        let face = on_object.filter(|&i| normals.is_none_or(|n| faces(n[i], base.normal))).and_then(|i| match &table {
+            Some(_) => raised_plate(points, normals, labels, &base, Some(base.height_of(points[i]))),
+            // No table was confirmed below: the plane found is the raised plate.
+            None => (base.height_of(points[i]).abs() <= 1.0).then_some(base),
+        });
+        match face {
+            Some(f) if plate.is_none_or(|p| p.height_of(f.point) > 0.0) => plate = Some(f),
+            Some(_) => {}
+            None if on_object.is_some() || hit(s).is_none_or(|i| labels[i] == SegmentLabel::Other) => rest.negative.push(*s),
+            None => {}
+        }
+    }
+    let clear = match (plate, table) {
+        (Some(face), _) => {
+            let above: Vec<usize> = (0..points.len()).filter(|&i| usable(points[i]) && face.height_of(points[i]) >= MARGIN_MM).collect();
+            let on: Vec<usize> = (0..points.len()).filter(|&i| usable(points[i]) && face.height_of(points[i]).abs() <= BAND_MM && normals.is_none_or(|n| faces(n[i], face.normal))).collect();
+            let (noise, sign) = noise_and_sign(points, normals, &face, &on);
+            let table = KnownTable::around(face, MARGIN_MM, on.iter().map(|&i| points[i]));
+            let chosen = choose_on_table(points, &above, cfg, &Seeds::default(), &table);
+            ClearTable { table, evidence: PlaneEvidence { plane: Some(face), ..evidence }, noise, sign, above, chosen }
+        }
+        (None, Some((t, _))) => t,
+        (None, None) => return None,
+    };
+    // Keep clicks: on the part's lowest rows they mean the part; on what goes with the table they
+    // say the table is wrong.
+    if rest.positive.iter().any(|s| hit(s).is_none_or(|i| clear.table.plane.height_of(points[i]) < MARGIN_MM && !low_row(points, normals, i, &clear))) {
+        return None;
+    }
+    Some(isolate(points, normals, cfg, &rest, clear))
+}
+
+/// Whether point `i`, below the cut, looks like a part's lowest row rather than the table.
+fn low_row(points: &[Vec3], normals: Option<&[Vec3]>, i: usize, clear: &ClearTable) -> bool {
+    let h = clear.table.plane.height_of(points[i]);
+    let up = normals.map(|n| n[i]).filter(|n| n.length_squared() > 0.25).map(|n| clear.sign * n.dot(clear.table.plane.normal));
+    h >= -ROW_BELOW_MM && (h > (ROW_NOISE * clear.noise).max(ROW_MIN_MM) || up.is_some_and(|u| u < ROW_MAX_UP))
 }
 
 /// The object on a clear table: the pieces standing on it chosen as after a Plane Cut (with the
@@ -290,7 +421,7 @@ pub(super) fn isolate(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentCo
         labels[i] = SegmentLabel::Object;
     }
     give_back(points, normals, &mut labels, &chosen.object, &table, noise, sign);
-    if raised_plate(points, normals, &labels, &table.plane).is_some() {
+    if raised_plate(points, normals, &labels, &table.plane, None).is_some() {
         unsure = Some(Unsure::RaisedPlate);
     }
     Checked { segmentation: Segmentation { labels, support: Some(table.plane) }, plane: Some(evidence), unsure }
@@ -327,8 +458,9 @@ fn give_back(points: &[Vec3], normals: Option<&[Vec3]>, labels: &mut [SegmentLab
 }
 
 /// A flat face of the kept object, parallel to the table and well above it, with something
-/// standing on it: a turntable or a board under the part, or a flange with a hub.
-pub(super) fn raised_plate(points: &[Vec3], normals: Option<&[Vec3]>, labels: &[SegmentLabel], table: &SupportPlane) -> Option<SupportPlane> {
+/// standing on it: a turntable or a board under the part, or a flange with a hub. The largest such
+/// face, or the one at height `at` above the table.
+fn raised_plate(points: &[Vec3], normals: Option<&[Vec3]>, labels: &[SegmentLabel], table: &SupportPlane, at: Option<f32>) -> Option<SupportPlane> {
     const BIN: f32 = 0.5;
     let flat = OnPlane::new(*table);
     let normal = |i: usize| normals.map_or(Vec3::ZERO, |n| n[i]);
@@ -338,8 +470,10 @@ pub(super) fn raised_plate(points: &[Vec3], normals: Option<&[Vec3]>, labels: &[
         *slices.entry((h / BIN) as i32).or_default() += 1;
     }
     let window = |k: i32| (k - 1..=k + 1).map(|j| slices.get(&j).copied().unwrap_or(0)).sum::<usize>();
-    let peak = slices.keys().copied().max_by_key(|&k| (window(k), -k))?;
-    let level = (peak as f32 + 0.5) * BIN;
+    let level = match at {
+        Some(h) => h,
+        None => (slices.keys().copied().max_by_key(|&k| (window(k), -k))? as f32 + 0.5) * BIN,
+    };
     let near: Vec<(Vec3, Vec3)> = high.iter().filter(|(_, h)| (h - level).abs() < 3.0).map(|(i, _)| (points[*i], normal(*i))).collect();
     let face = refine_facing(&near, Plane { normal: table.normal, d: -table.normal.dot(table.point) - level });
     if face.normal.dot(table.normal) < FACING_COS {
@@ -361,19 +495,9 @@ pub(super) fn raised_plate(points: &[Vec3], normals: Option<&[Vec3]>, labels: &[
     if (standing.len() as f32) * area < PLATE_STANDING_MM2 {
         return None;
     }
-    let middle = standing.iter().map(|c| Vec2::new(c[0] as f32 + 0.5, c[1] as f32 + 0.5)).sum::<Vec2>() / standing.len() as f32 * PLATE_CELL_MM;
-    let hull = convex_hull_2d(standing.iter().flat_map(|c| ring(*c)).map(|c| (c[0] as f32 * PLATE_CELL_MM, c[1] as f32 * PLATE_CELL_MM)).collect());
-    let mut sector = [0usize; 16];
-    let mut beyond = 0usize;
-    for p in &on {
-        let q = flat.at(*p);
-        if !inside_hull(&hull, (q.x, q.y), 0.0) {
-            beyond += 1;
-            let turn = (q - middle).to_angle() / std::f32::consts::TAU + 0.5;
-            sector[((turn * 16.0) as usize).min(15)] += 1;
-        }
-    }
-    let sectors = sector.iter().filter(|n| **n >= SECTOR_POINTS).count();
+    // Its outline, one cell wider: the cells next to it are its foot and its shadow.
+    let (hull, middle) = outline(standing.iter().flat_map(|c| ring(*c)).map(|c| (Vec2::new(c[0] as f32, c[1] as f32) + 0.5) * PLATE_CELL_MM), PLATE_CELL_MM);
+    let (beyond, sectors) = beyond(on.iter().map(|p| flat.at(*p)), &hull, middle, 0.0);
     log::debug!("raised plate? {:.1} mm up, {:.2} of it beyond what stands on it in {sectors} directions", table.height_of(on[0]), beyond as f32 / on.len() as f32);
     if (beyond as f32) < PLATE_MIN_OUTSIDE * on.len() as f32 || sectors < MIN_SECTORS {
         return None;
