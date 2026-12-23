@@ -553,8 +553,9 @@ fn shelves_seen_once(depths: &[f32]) {
     let mut wrong = Vec::new();
     for &depth in depths {
         let o = place(&format!("plate, shelf {depth} mm deep seen once"), &shelf_plate(81, depth, false, None), &shelf_plate(82, depth, true, None), elsewhere());
-        // Before anything was estimated, the two deeper shelves were placed right and clear.
-        if !(o.right() || o.asks()) || depth >= 20.0 && !(o.right() && o.settled) {
+        // The two deeper ones have to be placed right without a rival. "Uncertain" is allowed: a scan
+        // that shows the plate where the other has a shelf is a reason to look.
+        if !(o.right() || o.asks()) || depth >= 20.0 && !(o.right() && !o.ambiguous && o.verdict != Verdict::Poor) {
             wrong.push((depth, o));
         }
     }

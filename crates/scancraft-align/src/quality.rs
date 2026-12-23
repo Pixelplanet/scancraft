@@ -704,8 +704,12 @@ fn stands_over(points: &[Oriented], other: &[Oriented], t: &Transform, side: Vec
 /// Fewest points either pass needs for [`estimated_conflict`] to say anything.
 const MIN_JUDGED: usize = 200;
 
-/// The share each of the two passes has to put over the other one ([`estimated_conflict`]).
+/// Both passes stand over each other when each puts at least this share over the other one
+/// ([`estimated_conflict`]).
 const MIN_BOTH_OVER: f32 = 0.02;
+/// [`estimated_conflict`] of a placement where only one pass stands over the other is at most this:
+/// not [`Verdict::Good`], but no worse than [`Verdict::Fair`].
+const MAX_ONE_SIDED: f32 = 0.1;
 
 /// [`estimated_conflict`] is at most this: enough for [`Verdict::Poor`], but the score does not drop to
 /// nothing, because the app shows the other placements' scores relative to it.
@@ -717,10 +721,10 @@ const MAX_ESTIMATED: f32 = 0.16;
 /// from; it is 0 unless those are about the same. A part that was turned over between the scans has
 /// the table of one in front of what the other one saw, and rightly so.
 ///
-/// Both passes have to stand over the other one. That is what a part that moved against the turntable
-/// it was scanned with does: each scan has the part where the other has the bare turntable. One pass
-/// alone standing over the other is no contradiction: a shelf whose top only one of them saw stands
-/// over the surface below it, which the other one saw from the side. The larger share, not the mean:
+/// Where both passes stand over the other one the placement can be Poor. That is what a part that
+/// moved against the turntable it was scanned with does: each scan has the part where the other has
+/// the bare turntable. One pass alone standing over the other is a doubt, no more: a shelf whose top
+/// only one of them saw also stands over the surface below it. The larger share, not the mean:
 /// a part over a bare turntable is a small share of the scan with the turntable in it. Up to what a
 /// Good placement may have it is 0: this measure is coarse, right placements of real scans reach 0.05.
 pub(crate) fn estimated_conflict(src: &[Oriented], tgt: &[Oriented], transform: &Transform, sides: (Option<Vec3>, Option<Vec3>), tolerance_mm: f32) -> f32 {
@@ -733,7 +737,7 @@ pub(crate) fn estimated_conflict(src: &[Oriented], tgt: &[Oriented], transform: 
     let (forward, back) = rayon::join(|| share(stands_over(src, tgt, transform, to, tolerance_mm)), || share(stands_over(tgt, src, &back, from, tolerance_mm)));
     log::debug!("estimated conflict: {forward:.3} of the source, {back:.3} of the target");
     let conflict = forward.max(back);
-    if conflict <= CLEAN_CONFLICT || forward.min(back) < MIN_BOTH_OVER { 0.0 } else { conflict.min(MAX_ESTIMATED) }
+    if conflict <= CLEAN_CONFLICT { 0.0 } else { conflict.min(if forward.min(back) < MIN_BOTH_OVER { MAX_ONE_SIDED } else { MAX_ESTIMATED }) }
 }
 
 /// Each placed pass (pose `Some`) against the union of the other placed ones, in the project
@@ -853,13 +857,13 @@ mod tests {
         let mut half = block.clone();
         half.points.retain(|(p, _)| p.x > 28.0);
         assert!(conflict(&half, &block) < 0.01 && conflict(&block, &half) < 0.01);
-        // The block in one scan only: that scan may have missed it. Only when both have something over
-        // what the other shows has something moved.
-        let bare = block_on_a_table(0..0);
-        assert_eq!((conflict(&block, &bare), conflict(&bare, &block)), (0.0, 0.0));
-        // Then the placement is not Good, and at the most it is Poor but not worthless.
+        // The block in one scan only: the other may have missed it, so this is never more than a doubt.
+        let (tall, bare) = (block_on_a_table(5..55), block_on_a_table(0..0));
+        assert_eq!((conflict(&tall, &bare), conflict(&bare, &tall)), (MAX_ONE_SIDED, MAX_ONE_SIDED));
+        // Such a placement is not Good. In both scans it can be Poor, but not worthless.
         let doubted = |visibility_conflict: f32| Quality { overlap: 0.7, rmse_mm: 0.1, visibility_conflict, inliers: 5000, slide_mm: 2.0, ..Quality::NONE };
         assert_eq!((doubted(0.0).verdict(), doubted(conflict(&block, &moved)).verdict()), (Verdict::Good, Verdict::Fair));
+        assert_eq!(doubted(MAX_ONE_SIDED).verdict(), Verdict::Fair);
         assert!(doubted(MAX_ESTIMATED).verdict() == Verdict::Poor && doubted(MAX_ESTIMATED).score() > 0.02);
     }
 
