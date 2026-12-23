@@ -562,6 +562,7 @@ pub fn settle_rows(rows: &mut [TrackRow], segment: u32, frames: &[(u64, u64, sca
         {
             row.keyframe = Some(id);
             row.state = "tracking".into();
+            row.relocalized = false;
             row.rotation = pose.rotation.to_array();
             row.translation = pose.translation.to_array();
             row.loss_reason.clear();

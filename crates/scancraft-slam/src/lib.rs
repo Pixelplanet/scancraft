@@ -60,8 +60,8 @@ pub struct TrackingStatus {
     pub visibility_conflict: f32,
     /// Id of the keyframe this frame was stored as, if it was.
     pub keyframe: Option<u64>,
-    /// A tentative pose found against stored keyframes. This row cannot be fused; the next
-    /// accepted frame confirms the pose.
+    /// A tentative place found against stored keyframes. The live frame is
+    /// lost until confirmed. A held Feature view can later be released.
     pub relocalized: bool,
     /// The pose source (markers, dot pattern) placed the frame, but it had too few points to
     /// start the model (laser lines: plane calibration still running, the line on a dark patch
@@ -1802,7 +1802,11 @@ impl Tracker {
             } else { found };
             let Some((r, c)) = decision else {
                 self.last_fit.loss_reason = Some(refusal.reason);
-                return self.reject_registration(refusal.inliers, refusal.rmse, refusal.conflict);
+                let mut status = self.reject_registration(refusal.inliers, refusal.rmse, refusal.conflict);
+                // A unique place is tentative. Keep the tracker's own pose at
+                // the last accepted view until movement confirms the return.
+                status.relocalized = refusal.reason == "waiting_for_movement";
+                return status;
             };
             // Turntable recovery-only frames already withhold fusion. A
             // unique, non-stale fit can guide the next frame's crop.
