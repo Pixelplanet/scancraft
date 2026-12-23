@@ -1651,7 +1651,7 @@ fn verdicts(run: &SceneRun) -> Verdicts {
     let Some(first) = run.recs.iter().find(|r| r.tracked()).copied() else { return v };
     for r in &run.recs {
         v.lost += r.lost as usize;
-        v.followed += (r.verdict == Some(JointVerdict::Followed) && r.tracked()) as usize;
+        v.followed += (matches!(r.verdict, Some(JointVerdict::Followed | JointVerdict::Tentative)) && r.tracked()) as usize;
         if !r.tracked() {
             continue;
         }
@@ -1678,6 +1678,8 @@ fn joint_settings(text: &str) -> JointColourConfig {
         match key {
             "fit_weight" => c.fit_weight = v,
             "trusted_surface" => c.trusted_surface = v,
+            "agreed_surface" => c.agreed_surface = v,
+            "strong_share" => c.strong_share = v as f32,
             other => panic!("unknown setting {other}"),
         }
     }

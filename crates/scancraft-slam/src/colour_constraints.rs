@@ -57,6 +57,8 @@ pub struct ColourConstraints {
     /// Reprojection RMS of the proposal in pixels; 2.0 (the middle of the sigma clamp range)
     /// without a proposal, where no RMS exists.
     pub proposal_rms_px: f32,
+    /// The print repeats itself this far apart, mm: the matches fit one pose per repeat alike.
+    pub repeat_mm: Option<f32>,
 }
 
 impl ColourConstraints {
@@ -64,7 +66,7 @@ impl ColourConstraints {
     pub fn none() -> Self {
         let k = scancraft_core::PinholeIntrinsics { fx: 1.0, fy: 1.0, cx: 0.0, cy: 0.0 };
         let camera = ColorCamera { width: 1, height: 1, intrinsics: k, distortion: [0.0; 5], rotation: glam::Mat3::IDENTITY, translation: Vec3::ZERO };
-        Self { obs: Vec::new(), camera, proposal: None, moving: None, proposal_support: 0, proposal_rms_px: 2.0 }
+        Self { obs: Vec::new(), camera, proposal: None, moving: None, proposal_support: 0, proposal_rms_px: 2.0, repeat_mm: None }
     }
 
     /// The reprojection residual of one observation under `pose` (world <- sensor), in pixels of

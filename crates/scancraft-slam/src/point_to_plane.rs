@@ -824,7 +824,7 @@ mod joint_tests {
     }
 
     fn constraints(camera: ColorCamera, obs: Vec<ColourObservation>, proposal: Option<Transform>, support: usize, rms_px: f32) -> ColourConstraints {
-        ColourConstraints { obs, camera, proposal, moving: None, proposal_support: support, proposal_rms_px: rms_px }
+        ColourConstraints { obs, camera, proposal, moving: None, proposal_support: support, proposal_rms_px: rms_px, repeat_mm: None }
     }
 
     fn terms<'a>(c: &'a ColourConstraints, lambda: f64, huber_px: f64) -> ColourTerms<'a> {

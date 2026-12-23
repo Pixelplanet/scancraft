@@ -161,7 +161,7 @@ pub fn compute(frames: &[FrameRec]) -> Metrics {
         }
         m.max_conflict = m.max_conflict.max(f.conflict);
         *m.fit_start.entry(f.fit_start.unwrap_or("none").to_string()).or_insert(0) += 1;
-        m.followed += (f.verdict == Some(scancraft_slam::JointVerdict::Followed)) as usize;
+        m.followed += matches!(f.verdict, Some(scancraft_slam::JointVerdict::Followed | scancraft_slam::JointVerdict::Tentative)) as usize;
         m.dropped += (f.verdict == Some(scancraft_slam::JointVerdict::Dropped)) as usize;
         if f.colour_disagreed {
             m.colour_disagreed += 1;

@@ -1008,7 +1008,6 @@ impl Tracker {
         self.last_fit
     }
 
-    /// Device time and pose source of the frame about to be registered.
     /// The frame's colour matches for the joint fit (stage S3). Cleared like the hint after
     /// each registration and in [`set_frame_context`](Self::set_frame_context).
     pub fn set_colour_constraints(&mut self, constraints: Option<ColourConstraints>) {
@@ -1020,6 +1019,7 @@ impl Tracker {
         self.joint_colour = enabled;
     }
 
+    /// Device time and pose source of the frame about to be registered.
     pub fn set_frame_context(&mut self, frame_index: u64, device_ms: u64, colour_pose: bool) {
         self.last_fit = FitDiag::default();
         self.colour_constraints = None;
@@ -1607,6 +1607,7 @@ impl Tracker {
     fn note_lost_frame(&mut self) {
         self.lost_frames += 1;
         self.state = TrackingState::Lost;
+        self.joint_lost();
     }
 
     /// A frame too sparse to register with (fewer surfels than the support limit). While locating
@@ -2000,6 +2001,8 @@ impl Tracker {
         if joint && !start.starts_with("joint") && !self.joint_vouches(&source, &target, depth, &result.pose) {
             return self.reject_registration(result.inliers, result.rmse_mm, conflict);
         }
+        // The joint fit has its own confirmation (`JointVerdict::Tentative`).
+        let relocalized = relocalized && !joint;
 
         // The fit seeded by a tentative pose can reproduce the same false minimum.
         // Challenge it from the saved pre-loss pose, even without colour or an IMU.
@@ -2136,6 +2139,7 @@ impl Tracker {
             self.weak_origin = (result.inliers < reference_limit).then_some(result.pose);
         }
         self.record_acceptance(Some(result.inliers));
+        self.joint_accepted();
         if self.support_history.len() >= SUPPORT_HISTORY {
             self.weak_origin = None;
         }
@@ -2145,7 +2149,7 @@ impl Tracker {
         // is still unsafe to use as an anchor. Keep the model unchanged
         // until a view reaches the support of the settled reference.
         // A followed frame's pose agrees with the motion so far, but nothing measured pins it.
-        let followed = self.last_fit.verdict == Some(JointVerdict::Followed);
+        let followed = matches!(self.last_fit.verdict, Some(JointVerdict::Followed | JointVerdict::Tentative));
         let hold = followed || !self.pose_led && self.weak_origin.is_some() && result.inliers < reference_limit;
         let is_keyframe = !self.track_only && !hold && self.is_new_keyframe();
         if is_keyframe {
@@ -5365,7 +5369,7 @@ mod joint_s4_tests {
     }
 
     fn constraints(cam: &ColorCamera, obs: Vec<ColourObservation>, proposal: Option<Transform>, support: usize, rms_px: f32) -> ColourConstraints {
-        ColourConstraints { obs, camera: cam.clone(), proposal, moving: None, proposal_support: support, proposal_rms_px: rms_px }
+        ColourConstraints { obs, camera: cam.clone(), proposal, moving: None, proposal_support: support, proposal_rms_px: rms_px, repeat_mm: None }
     }
 
     /// A tracker that has seen frame 0 (the unspun cylinder) and holds its model.

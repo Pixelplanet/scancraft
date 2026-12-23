@@ -104,6 +104,7 @@ fn main() {
         proposal_support: 180,
         moving: None,
         proposal_rms_px: 1.5,
+        repeat_mm: None,
     };
     let gates_px = [16.0f64, 16.0, 8.0, 4.0, 4.0];
     let terms = ColourTerms { c: &constraints, lambda: 4.0 * 0.25 / 2.25, huber_px: 1.5 * 1.5, gates_px: &gates_px, support_gate_px: 4.0, surface_floor: 0.01, unmoved: None };

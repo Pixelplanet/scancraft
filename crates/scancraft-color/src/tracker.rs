@@ -12,7 +12,7 @@
 //! Works where geometry alone is ambiguous (planes, revolving bodies) as long as the surface is
 //! textured; fails on uniform colour, where geometric tracking still applies.
 
-use crate::features::{detect, match_features, Feature, FeatureConfig};
+use crate::features::{detect, hamming, match_features, Feature, FeatureConfig};
 use crate::image_ops::{align_patch, blur3, downsample2, to_gray, Gray};
 use crate::registration::DepthInColor;
 use glam::{Quat, Vec2, Vec3};
@@ -288,6 +288,8 @@ struct TrackKeyframe {
     features: Vec<Feature>,
     world: Vec<Vec3>,
     image: Option<Arc<Gray>>,
+    /// See [`repeat_distance`].
+    repeat_mm: Option<f32>,
 }
 
 pub struct ColorTracker {
@@ -403,7 +405,17 @@ impl ColorTracker {
             // Without a pose there is no measured RMS: 2.0 px, the middle of the sigma clamp
             // range [1, 3] the joint terms apply.
             proposal_rms_px: if posed { self.last_stats.rms_px } else { 2.0 },
+            repeat_mm: self.repeat_mm(),
         })
+    }
+
+    /// How far apart the print of the matched keyframes repeats itself, when most matches of the last
+    /// frame come from such keyframes.
+    fn repeat_mm(&self) -> Option<f32> {
+        let of = |c: &Corr| self.keyframes.iter().find(|k| k.id == c.keyframe).and_then(|k| k.repeat_mm);
+        let mut mm: Vec<f32> = self.last_corrs.iter().filter_map(of).collect();
+        mm.sort_by(f32::total_cmp);
+        mm.first().copied().filter(|_| 2 * mm.len() > self.last_corrs.len())
     }
 
     fn observe(&self, color: &ColorFrame, camera: &ColorCamera, depth: Option<&DepthMap>, cropped: bool) -> Observation {
@@ -674,7 +686,7 @@ impl ColorTracker {
             return;
         }
         let forced = self.last_stats.inliers < self.config.keyframe_min_inliers && !self.keyframes.is_empty() && !far_from_all;
-        self.keyframes.push_back(TrackKeyframe { id: self.next_keyframe_id, pose: *pose, features, world, image: obs.image });
+        self.keyframes.push_back(TrackKeyframe { id: self.next_keyframe_id, pose: *pose, features, world, image: obs.image, repeat_mm: None });
         self.next_keyframe_id += 1;
         while self.keyframes.len() > self.config.max_keyframes {
             self.keyframes.pop_front();
@@ -759,7 +771,8 @@ impl ColorTracker {
             return;
         }
         let forced = low_inliers && !self.keyframes.is_empty() && !far_from_all;
-        self.keyframes.push_back(TrackKeyframe { id: self.next_keyframe_id, pose: q, features, world, image: obs.image });
+        let repeat_mm = if self.config.refine_matches { repeat_distance(&features, &world) } else { None };
+        self.keyframes.push_back(TrackKeyframe { id: self.next_keyframe_id, pose: q, features, world, image: obs.image, repeat_mm });
         self.next_keyframe_id += 1;
         while self.keyframes.len() > self.config.max_keyframes {
             self.keyframes.pop_front();
@@ -798,6 +811,66 @@ impl ColorTracker {
         self.last_camera = None;
         self.moving = None;
     }
+}
+
+/// How far (mm) a keyframe's print can be moved over the surface and lie on itself again, if it can: a
+/// pattern that repeats. The matches of a frame then fit several poses equally well, one per repeat,
+/// and nothing in a single frame tells which is right.
+///
+/// Looks for the motion that takes the most features onto other, similar ones near by. On an ordinary
+/// print a motion of 5-40 mm takes 4-12 of 60-90 features onto a similar one, on repeating ones 27-70.
+fn repeat_distance(features: &[Feature], world: &[Vec3]) -> Option<f32> {
+    const SIMILAR: u32 = 64;
+    const NEAR_MM: f32 = 5.0;
+    const FAR_MM: f32 = 40.0;
+    const TOL_MM: f32 = 1.5;
+    const LEAST: usize = 20;
+    const TRIES: usize = 300;
+    let mut pairs: Vec<(Vec3, Vec3, usize)> = Vec::new();
+    for (i, a) in features.iter().enumerate() {
+        for (j, b) in features.iter().enumerate() {
+            let d = world[i].distance_squared(world[j]);
+            if i != j && d > NEAR_MM * NEAR_MM && d < FAR_MM * FAR_MM && hamming(&a.descriptor, &b.descriptor) <= SIMILAR {
+                pairs.push((world[i], world[j], i));
+            }
+        }
+    }
+    if pairs.len() < LEAST {
+        return None;
+    }
+    let mut random = 0x9e37_79b9_7f4a_7c15u64 ^ pairs.len() as u64;
+    let mut any = || {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        pairs[(random % pairs.len() as u64) as usize]
+    };
+    // Two pairs one rigid motion can have made: as far apart before as after.
+    let alike = |p: &(Vec3, Vec3, usize), q: &(Vec3, Vec3, usize)| {
+        let (before, after) = (p.0.distance(q.0), p.1.distance(q.1));
+        before > 8.0 && (before - after).abs() < 1.0
+    };
+    let mut best = (0, 0.0);
+    let mut hit = vec![usize::MAX; features.len()];
+    for t in 0..TRIES {
+        let a = any();
+        let Some(b) = (0..40).map(|_| any()).find(|b| alike(&a, b)) else { continue };
+        let wide = |c: &(Vec3, Vec3, usize)| (b.0 - a.0).cross(c.0 - a.0).length() > 50.0;
+        let Some(c) = (0..80).map(|_| any()).find(|c| alike(&a, c) && alike(&b, c) && wide(c)) else { continue };
+        let Some(motion) = triad_pose([a.0, b.0, c.0], [a.1, b.1, c.1]) else { continue };
+        let (mut n, mut mm) = (0, 0.0);
+        for (from, to, i) in &pairs {
+            if hit[*i] != t && motion.transform_point3(*from).distance_squared(*to) < TOL_MM * TOL_MM {
+                hit[*i] = t;
+                n += 1;
+                mm += from.distance(*to);
+            }
+        }
+        if n > best.0 {
+            best = (n, mm / n as f32);
+        }
+    }
+    (best.0 >= LEAST).then_some(best.1)
 }
 
 /// Normalised-coordinate reprojection residual of a correspondence under `pose`.
