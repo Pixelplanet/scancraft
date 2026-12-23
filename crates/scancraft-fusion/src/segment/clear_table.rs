@@ -493,23 +493,25 @@ fn low_row(points: &[Vec3], normals: Option<&[Vec3]>, i: usize, clear: &ClearTab
 }
 
 /// The object on a clear table: the pieces standing on it chosen as after a Plane Cut (with the
-/// user's `seeds`), both when the best two are close, with the part's lowest rows given back.
+/// user's `seeds`), every one that may be it when others are close, with the part's lowest rows given back.
 pub(super) fn isolate(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, seeds: &Seeds, clear: ClearTable) -> Checked {
     let ClearTable { table, evidence, noise, sign, above, mut chosen } = clear;
     let mut unsure = None;
+    // Every piece that may be the object: chosen again with a point of each, as clicks would.
+    let several = Seeds { positive: chosen.close.iter().map(|&i| points[i]).collect(), negative: seeds.negative.clone() };
     if !seeds.positive.is_empty() || !seeds.negative.is_empty() {
-        chosen = choose_on_table(points, &above, cfg, seeds, &table);
+        // An exclude click on one of them leaves the others.
+        let rest = seeds.positive.is_empty() && several.positive.len() > 1;
+        chosen = choose_on_table(points, &above, cfg, if rest { &several } else { seeds }, &table);
         // "Not this": the next object, not the marker board beside it.
         if seeds.positive.is_empty() && chosen.flat_rival {
             let mut also = seeds.clone();
             also.negative.push(points[chosen.object[0]]);
             chosen = choose_on_table(points, &above, cfg, &also, &table);
         }
-    } else if chosen.margin < CLOSE_CALL_SIZE_RATIO {
+    } else if chosen.close.len() > 1 {
         unsure = Some(Unsure::CloseCall);
-        // Both: chosen again with a point of each, as the user's clicks would.
-        let both = Seeds { positive: chosen.close.iter().map(|&i| points[i]).collect(), negative: Vec::new() };
-        chosen = choose_on_table(points, &above, cfg, &both, &table);
+        chosen = choose_on_table(points, &above, cfg, &several, &table);
     } else if chosen.flat_rival {
         unsure = Some(Unsure::LyingFlat);
     }

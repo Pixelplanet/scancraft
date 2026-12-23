@@ -1096,8 +1096,9 @@ struct Chosen {
     object: Vec<usize>,
     /// Without seeds: the winner's score over the runner-up's (infinite with one candidate).
     margin: f32,
-    /// Without seeds: one point (an index) of each piece whose score is within
-    /// `CLOSE_CALL_SIZE_RATIO` of the winner's, the winner first.
+    /// Without seeds: one point (an index) of each piece that may be the object as well, the winner
+    /// first: its score is within `CLOSE_CALL_SIZE_RATIO` of the winner's, or both are solid (not
+    /// like a sheet) and it has at least `CUT_RIVAL_SHARE` of the winner's points.
     close: Vec<usize>,
     /// A thin piece lying flat was chosen and a piece that is not thin and has at least
     /// `CUT_RIVAL_SHARE` of its size was left out.
@@ -1334,13 +1335,16 @@ fn choose_on_table(points: &[Vec3], above: &[usize], cfg: &SegmentConfig, seeds:
         _ => f32::INFINITY,
     };
     let left_out = |c: usize| !chosen.contains(&c);
+    let solid_rival = |c: usize, best: usize| left_out(c) && sizes[c] as f32 >= CUT_RIVAL_SHARE * sizes[best] as f32 && !thin(c);
     let close = match ranked.first() {
-        Some(&(best, first)) => std::iter::once(first).chain(ranked.iter().skip(1).filter(|r| left_out(r.1) && best < CLOSE_CALL_SIZE_RATIO * r.0).map(|r| r.1)).map(|c| members[c][0]).collect(),
+        Some(&(score, best)) => {
+            let solid = !thin(best);
+            let as_good = |r: &&(f32, usize)| left_out(r.1) && score < CLOSE_CALL_SIZE_RATIO * r.0 || solid && solid_rival(r.1, best);
+            std::iter::once(best).chain(ranked.iter().skip(1).filter(as_good).map(|r| r.1)).map(|c| members[c][0]).collect()
+        }
         None => Vec::new(),
     };
-    let flat_rival = ranked.first().is_some_and(|&(_, best)| {
-        thin(best) && ranked.iter().any(|&(_, c)| left_out(c) && sizes[c] as f32 >= CUT_RIVAL_SHARE * sizes[best] as f32 && !thin(c))
-    });
+    let flat_rival = ranked.first().is_some_and(|&(_, best)| thin(best) && ranked.iter().any(|r| solid_rival(r.1, best)));
     let mut object: Vec<usize> = chosen.iter().flat_map(|&c| members[c].iter().copied()).collect();
     object.sort_unstable();
     Chosen { object, margin, close, flat_rival }

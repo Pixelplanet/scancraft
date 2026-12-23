@@ -337,6 +337,29 @@ fn two_equal_parts_are_both_kept_as_a_close_call() {
     assert_eq!(b.s.kept(&c.segmentation, Part::Marker), 0.0);
 }
 
+/// Three objects of different size on a table (the simulator's desk scene, scanned by hand): none is
+/// clearly the part, and the other passes of the project hold all three.
+#[test]
+fn solid_objects_of_similar_size_are_all_kept_and_one_click_drops_one() {
+    let mut b = Build::new(9);
+    let size = [([-50.0, -10.0], 40.0), ([2.0, 32.0], 28.0), ([44.0, 66.0], 20.0)];
+    b.level(Part::Table, 0.0, [-90.0, 90.0], [-60.0, 60.0], 1.0, |q| !(q.y.abs() <= 15.0 && size.iter().any(|(x, _)| (x[0]..=x[1]).contains(&q.x))));
+    for ((x, h), part) in size.into_iter().zip([Part::Object, Part::Clutter, Part::Clutter]) {
+        b.block(part, x, [-15.0, 15.0], [0.05, h]);
+    }
+    b.block(Part::Marker, [60.0, 72.0], [30.0, 42.0], [0.05, 10.0]);
+    let c = check(&b.s, None);
+    assert_eq!(c.unsure, Some(Unsure::CloseCall));
+    for part in [Part::Object, Part::Clutter] {
+        assert!(b.s.kept(&c.segmentation, part) >= 0.99, "{part:?} kept {}", b.s.kept(&c.segmentation, part));
+    }
+    assert_eq!((b.s.kept(&c.segmentation, Part::Marker), b.s.kept(&c.segmentation, Part::Table)), (0.0, 0.0));
+    let c = check(&b.s, Some(&Seeds { positive: Vec::new(), negative: vec![Vec3::new(55.0, 0.0, 20.0)] }));
+    assert_eq!(b.s.kept(&c.segmentation, Part::Object), 1.0);
+    let clutter = |x: f32| (0..b.s.points.len()).filter(|&i| b.s.parts[i] == Part::Clutter && (b.s.points[i].x > 40.0) == (x > 40.0) && c.segmentation.labels[i] == SegmentLabel::Object).count();
+    assert!(clutter(20.0) > 1000 && clutter(55.0) == 0, "{} / {}", clutter(20.0), clutter(55.0));
+}
+
 #[test]
 fn the_lowest_rows_and_an_underside_come_back_and_the_table_beside_them_does_not() {
     // A box whose walls reach the table, its underside seen in another view (a merged scan).
