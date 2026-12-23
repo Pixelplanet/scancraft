@@ -526,13 +526,23 @@ pub fn read(dir: &Path, id: u32) -> Option<CaptureLog> {
         }
         Err(_) => Vec::new(),
     };
-    let calibration = files::read_calibration(&dir.join(files::calibration_dir(id)), &record.calibration);
+    // (Nor without a calibration file or its live mask, when they are there.)
+    let calibration_dir = dir.join(files::calibration_dir(id));
+    let there = |n: &String| scancraft_io::fsutil::is_safe_relative(n) && calibration_dir.join(n).exists();
+    let calibration = files::read_calibration(&calibration_dir, &record.calibration);
+    if let Some(n) = record.calibration.iter().filter(|n| there(n)).find(|n| !calibration.iter().any(|(c, _)| c == *n)) {
+        log::warn!("the capture record of pass {id} is not used: its calibration file {n} cannot be read");
+        return None;
+    }
     let live_masks_path = dir.join(scancraft_io::project::live_mask_path(id));
     let live_masks = if live_masks_path.is_file() {
-        scancraft_io::live_mask::read_live_masks(&live_masks_path).unwrap_or_else(|e| {
-            log::warn!("live mask log of pass {id} is not used: {e}");
-            Vec::new()
-        })
+        match scancraft_io::live_mask::read_live_masks(&live_masks_path) {
+            Ok(masks) => masks,
+            Err(e) => {
+                log::warn!("the capture record of pass {id} is not used: {}: {e}", live_masks_path.display());
+                return None;
+            }
+        }
     } else {
         Vec::new()
     };

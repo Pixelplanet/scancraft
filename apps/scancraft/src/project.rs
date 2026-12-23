@@ -1089,9 +1089,12 @@ fn write_cleaned(dir: &Path, id: u32, edit: &PointCloud) -> Result<(), String> {
 }
 
 /// Reads a cleaned surface; without a matching counts file every point counts as a fused one.
+/// (One that is there and cannot be read is an error: the next save would write other counts.)
 fn read_cleaned(dir: &Path, id: u32, file: &str) -> Result<PointCloud, String> {
     let mut cloud = read_surface(&dir.join(file))?;
-    let counts = std::fs::read(dir.join(cleaned_counts_path(id))).ok().filter(|b| b.len() == cloud.len() * 4);
+    let path = dir.join(cleaned_counts_path(id));
+    let counts = if path.exists() { Some(std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?) } else { None };
+    let counts = counts.filter(|b| b.len() == cloud.len() * 4);
     for (i, p) in cloud.points.iter_mut().enumerate() {
         p.confidence = match &counts {
             Some(b) => u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]) as f32,

@@ -233,6 +233,7 @@ fn rich_project(v: u32) -> project::StoredProject {
     let mut log = crate::capture::CaptureLog::default();
     log.record.settings = serde_json::json!({ "version": v });
     log.calibration = vec![("camparam.yaml".into(), format!("calibration {v}").into_bytes())];
+    log.record.calibration = vec!["camparam.yaml".into()];
     captured.capture = Some(Arc::new(std::sync::Mutex::new(log)));
     let mut imported = PassMeta::imported("part.ply".into());
     imported.transform = Transform::from_translation(Vec3::new(v as f32, 0.0, 0.0));
@@ -1667,5 +1668,31 @@ fn an_unreadable_cleaned_model_of_an_older_project_stays() {
     save_to(&mut app, &folder);
     assert!(!on_disk(&folder).outputs.iter().any(|o| o.kind == "cleaned"));
     release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The files beside a capture record and a cleaned surface count as parts of them: one that cannot
+/// be read is named and kept. (A folder in their place cannot be read as a file.)
+#[test]
+fn unreadable_side_files_are_named_and_kept() {
+    let dir = temp_dir("side-files");
+    for (rel, named) in [("pass-1/live_mask.bin", "the capture record of Captured 1"), ("pass-1/calibration/camparam.yaml", "the capture record of Captured 1"), ("pass-2/cleaned_observations.bin", "the cleaned surface of Cleaned 1")] {
+        let folder = dir.join("Part");
+        project::save(&folder, &rich_project(1)).unwrap();
+        let path = folder.join(rel);
+        if rel.ends_with("live_mask.bin") {
+            std::fs::write(&path, b"half a mask").unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir_all(path.join("x")).unwrap();
+        }
+        let mut app = opened(&folder);
+        assert!(app.status.contains(named), "{rel}: {}", app.status);
+        app.project.notes = "changed".into();
+        save_to(&mut app, &folder);
+        assert!(path.exists() && (path.is_dir() || std::fs::read(&path).unwrap() == b"half a mask"), "{rel}");
+        release(&mut app);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

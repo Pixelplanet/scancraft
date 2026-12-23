@@ -209,7 +209,6 @@ impl ScanCraftApp {
         refuse
     }
 
-    /// Why the history cannot move `steps` steps now: one of them is a capture whose last frames
     /// Whether `tool` (Reconstruct, Make Solid, the point export) would take a pass whose last
     /// frames are still being worked in.
     pub(crate) fn solid_or_working_unfinished(&self, tool: crate::model::Tool) -> bool {
@@ -217,6 +216,7 @@ impl ScanCraftApp {
         source.from != crate::app::results::MadeFrom::MergedModel && source.passes.iter().any(|id| self.unfinished(*id))
     }
 
+    /// Why the history cannot move `steps` steps now: one of them is a capture whose last frames
     /// are still being worked in.
     pub(crate) fn jump_waits(&self, steps: isize) -> bool {
         self.history.captures_crossed(steps).iter().any(|c| self.unfinished(c.pass))
