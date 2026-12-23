@@ -7,6 +7,8 @@ blocks beside it stay out, and a turntable or board under the part is kept and n
 measures hold, also on 30 scenes not looked at before. Two fail in one point each: Make Solid gives
 `thin_fins` two pieces instead of five (also with exact labels), and the solid of the three real shell scans has a
 genus of 14 instead of 10. One existing test expects the old fault and needs the change in section 10.
+An independent review then found cases outside the catalogue where a part was still cut: section 11 has
+them, what was changed and the numbers after it. Sections 1-9 describe the version before the review.
 
 ## 1. The measures, fixed before the work
 
@@ -351,3 +353,81 @@ contact ... taken as the table."):
 shell, 10 before S2's stickers were kept".
 
 **`docs/README.md`** (document map): add the report.
+
+## 11. Review
+
+An independent review (13 findings) checked the first version. Every high and medium finding was
+reproduced. Findings 1-5 are fixed, 6 and 7 are not (below).
+
+**New rules** (`segment/clear_table.rs`, `segment/gaps.rs`; Plane Cut does not use them):
+
+- **A part crossed by a strip the scanner did not see stays whole.** Pieces standing on the table join
+  when the surface goes on across the strip: same height, same direction, or bending on as a circle
+  does, up to 10 mm. A marker block or a can beside the part never matched at a single place in the
+  catalogue. The strip may be a dark line or a view never taken. The same holds without a table.
+- **A plate with a boss, scanned without its side, is no longer cut silently.** It looks like a small table
+  with a small part. When the flat surface is under 180 cm² and less than 20 % of the pass stands on it,
+  the pass stays whole with the note "only a plane". With one larger object on it the cut is made and
+  noted (new `Unsure::BareTable`: "Cut from a flat surface with nothing else on it ...").
+- **The older route never cuts silently on a plane it does not see all round.**
+- **Boards from 3 mm on are named** (was 9 mm). Under 9 mm, what stands on the board must cover 4 cm²,
+  so a thin plate with bosses stays a part.
+- **A turntable or board of 15 mm or more without a desk in view is named** when its side is seen.
+- **A click on the side of a plate removes the plate.** It takes the lowest raised plate. The first fix
+  took the largest flat face, which is often the part's own top; the unit test did not show that, the
+  click check on the random discs did.
+
+| Finding | Before | After |
+| --- | --- | --- |
+| 1. Strip of 2.5 or 8 mm across the part, 144 passes: part kept below 99 % | 127 | 2 (see below) |
+| 2. Plate with boss or hub without its table, 5 scenes: part kept | 6-16 %, 4 of 5 without a note | 100 %, noted |
+| 3. One Shift+click on a disc or board, 208 clicks (26 passes, side and top): clicks that lose part | 106 | 0 |
+| 4. Boards of 3.5, 5 and 8 mm | no note | noted, one click removes them |
+| 5. Turntable without a desk (side seen / not seen) | whole without a note / disc cut | whole, both noted |
+| 5. Table on one side of a box; plate at the scan's edge | no note; plate lost (3 % kept) | noted; whole, noted |
+| 5. Table curved with R 1000 mm | whole, wrong note (raised plate) | whole, "only a plane" |
+
+The commands: `isolate_truth <out> --stripe 2.5,8`, `--cases ""` (hand-made scenes in `cases.rs`) and
+`--seeds 1-60 --disc-clicks`. The strips lie a quarter of the part's points to one side, along each of
+its two long axes.
+
+**Unchanged by this:** the masks of every counted catalogue pass, S1-S3 and R1-R3, point for point.
+Catalogue passes with a note: 6 (was 1; limit 6): `cut_join_shell`, the raised plate under `ball_r15`
+and `thin_fins`, and "nothing else on it" for `dome_bare_table`, `cylinder_r15_bare_table` and
+`flat_plate_bare_table`.
+
+**Fresh held-out scenes**, seeds 301-315, chosen before they were looked at and run once with the final
+rules: part kept 99.55 % or more, no patch over 1 point, all 5 discs named, no other note, none of 40
+clicks on the discs loses the part. Two scenes (305, 311) keep a block 1.3 mm from the part, the known
+limit of 1.5 mm.
+
+**Suites on the final rules** (`5c1b1db`, only documents changed after it): app 705, align 112,
+fusion 78 (also without `--release`), segment 25,
+`scancraft-synth` 33 passed and the one of section 10 failed. `real_data` 4 and `real_data_trim` 1 passed
+with unchanged limits. Make Solid: the solids of all scenes are byte for byte those from before the review,
+except `align_no_overlap`, whose pass 1 now stays whole; S1-S3 genus 14. Plane Cut "After" is identical
+to the base on S1-S3, R1, R3 and the catalogue. Time on S2: 1.03 s, base 0.43 s (median of 5, in turn; largest difference 0.67 s, limit 1 s).
+
+**Not fixed:**
+
+- **Finding 6, `shell_on_rim` after Make Solid (0.098 mm RMS, base 0.046).** 169 table points come back
+  at the foot of the wall, 0.3 mm from it. Ten stricter versions of the give-back rule were
+  measured. They reach 0.087-0.099 mm at best and lose part surface for it: the lowest catalogue pass
+  falls from 99.47 % to 98.1-99.4 % of the part. Leaving half of these points out changes nothing in the
+  solid. The rule stays.
+- **Finding 7, genus 14 on S1-S3.** The masks of the three scans are the same as before the review, so this
+  stays as section 8 describes it. The owner has to accept or refuse it.
+- **Two of the 144 strips still cost surface**, without a note: `cylinder_r15_markers` (8 mm, 14.6 %) and
+  `cut_join_table` (8 mm, 1.3 %). The strip runs along the flank, where the surface turns too far.
+- **A plate of more than 180 cm² with a boss, its side unseen and no table, is still cut without a note.**
+  The app's own tests hold a 140 x 140 mm table with a part of 6 % of the points for sure, and the two
+  have the same shape.
+- **A strip wider than 10 mm** still separates the part. So does a strip along a step.
+- **Low findings:** 8 is the test in section 10. 9: a board height above 3.5 mm now fails a test, the other
+  values are still not pinned. 10 to 12 are open and as described there: sheets of 1.5 mm and less on a
+  table, a plate with only 2-7 mm of table round it, a stool on legs. 13 is right: the table of measures was
+  committed after the first rules.
+
+**Tests:** 7 of the tests in `tests/clear.rs` fail on the version before the review: six new ones (strip,
+plate without its side, side click, side click with a larger part on top, low boards, tables that stay in)
+and `table_seen_through_holes_stays_out`, which now expects the "nothing else on it" note.

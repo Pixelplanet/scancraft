@@ -961,9 +961,9 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
     (benchmark case `global-true-table-normal`, seed 1: coverage 22 -> 100 %).
 - 2026-12-23 (agent pool, branch `agent/j-20261222-212529-1b5a`) — **Automatic isolation finds flat parts
   and turntables** (`docs/reports/2026-12-23-isolate-flat.md`): `segment_object_checked` first looks for a
-  clear table (`segment/clear_table.rs`: flat, level, seen beyond the part all round, no wall under its
-  edge), cuts 0.5 mm above it and gives the lowest rows back; a disc or board stays with the part and is
-  named (`Unsure::RaisedPlate`), one Shift+click removes it; solid objects of similar size all stay.
-  Saved automatic masks are computed again. Measured with `examples/isolate_truth` (36 catalogue passes:
-  part kept >= 99.4 %, base from 61 %). Plane Cut unchanged. Open: Make Solid
-  genus 14 (was 10) on the real shell; one `scancraft-synth` test expects the old fault (report §10).
+  clear table (`segment/clear_table.rs`), cuts 0.5 mm above it and gives the lowest rows back; a disc or
+  board from 3 mm on stays, is named (`Unsure::RaisedPlate`) and goes with one Shift+click. After a review
+  (report §11) a part crossed by an unseen strip stays whole (`segment/gaps.rs`) and a plate with a boss
+  seen without its side is not cut silently. Check: `examples/isolate_truth` (part kept >= 99.4 %, base from
+  61 %). Plane Cut unchanged. Open: Make Solid genus 14 (was 10) on the real shell; one `scancraft-synth`
+  test expects the old fault (report §10).
