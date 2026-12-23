@@ -39,7 +39,12 @@ pub struct PairSettings {
     pub margin: Margin,
     // Limits of a sound link.
     pub min_partners: usize,
+    /// Smallest share of the overlap with a partner, relative to that of a typical right pair of
+    /// the same pass ([`PairSettings::usual_quality`]).
     pub min_quality: f64,
+    /// Share of the overlap that finds a partner in a right pair: 1 without noise. A pass measures
+    /// it on its own neighbouring frames, so that the limit does not depend on the scanner's noise.
+    pub usual_quality: f64,
     pub max_rms_mm: f64,
     pub max_through: f64,
 }
@@ -53,16 +58,17 @@ impl Default for PairSettings {
             same_normal: 0.8,
             min_normal_share: 0.004,
             max_held_mm: 0.35,
-            error_scale: 3.0,
+            error_scale: 1.5,
             min_noise_mm: 0.05,
             restarts_mm: vec![-6.0, -3.0, 3.0, 6.0],
             different_mm: 1.0,
             rival_quality: 0.93,
             margin: Margin::default(),
             min_partners: 150,
-            min_quality: 0.7,
-            max_rms_mm: 0.3,
-            max_through: 0.03,
+            min_quality: 0.95,
+            usual_quality: 1.0,
+            max_rms_mm: 0.4,
+            max_through: 0.01,
         }
     }
 }
@@ -115,7 +121,7 @@ pub struct Pair {
 
 impl Pair {
     pub fn sound(&self, s: &PairSettings) -> bool {
-        self.partners >= s.min_partners && self.quality >= s.min_quality && self.rms_mm <= s.max_rms_mm && self.look.conflict() <= s.max_through && self.rival < s.rival_quality && self.weak < 4
+        self.partners >= s.min_partners && self.quality >= s.min_quality * s.usual_quality && self.rms_mm <= s.max_rms_mm && self.look.conflict() <= s.max_through && self.rival < s.rival_quality && self.weak < 4
     }
 
     /// A motion of `a` in `b`'s frame as mm on the shared surface (turns times `lever`).

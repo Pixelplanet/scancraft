@@ -7,7 +7,7 @@ use glam::DVec3;
 use rayon::prelude::*;
 use scancraft_refine::frame::{Frame, Sight};
 use scancraft_refine::math::{dot, Pose as RPose};
-use scancraft_refine::pair::{look, register, PairSettings};
+use scancraft_refine::pair::{look, register, Pair, PairSettings};
 use std::fmt::Write;
 use std::path::Path;
 
@@ -56,7 +56,7 @@ fn pairs(frames: &[Frame], poses: &[RPose]) -> Vec<(usize, usize)> {
 
 pub fn study(dir: &Path, out: &Path, only: Option<&[String]>) -> Result<(), String> {
     let s = PairSettings::default();
-    let mut text = String::from("case,seed,i,j,frame_i,frame_j,turn,stored_deg,stored_mm,stored_conflict,stored_quality,fit,sound,deg,mm,held_deg,held_mm,weak,partners,quality,rms,conflict,through,judged,rival,moved_deg,moved_mm,z0,z1,z2,z3,z4,z5,s0,s1,s2,s3,s4,s5\n");
+    let mut text = String::from("case,seed,i,j,frame_i,frame_j,turn,stored_deg,stored_mm,stored_conflict,stored_quality,usual,fit,sound,deg,mm,held_deg,held_mm,weak,partners,quality,rms,conflict,through,judged,rival,moved_deg,moved_mm,z0,z1,z2,z3,z4,z5,s0,s1,s2,s3,s4,s5\n");
     for folder in passes::find(dir, only)? {
         let start = std::time::Instant::now();
         let pass = SavedPass::read(&folder)?;
@@ -65,17 +65,22 @@ pub fn study(dir: &Path, out: &Path, only: Option<&[String]>) -> Result<(), Stri
         let truth: Vec<RPose> = (0..frames.len()).map(|i| other(&pass.true_pose(i))).collect();
         let pairs = pairs(&frames, &poses);
         let read = start.elapsed().as_secs_f64();
+        let fits: Vec<Option<Pair>> = pairs
+            .par_iter()
+            .map(|&(i, j)| register(&frames[i], &frames[j], &poses[j].inverse().then(&poses[i]), &s))
+            .collect();
+        let s = PairSettings { usual_quality: scancraft_refine::usual_quality(&pairs, &fits), ..s.clone() };
         let lines: Vec<String> = pairs
             .par_iter()
-            .map(|&(i, j)| {
+            .zip(fits)
+            .map(|(&(i, j), fit)| {
                 let stored = poses[j].inverse().then(&poses[i]);
                 let want = truth[j].inverse().then(&truth[i]);
                 let (at_stored, stored_quality) = look(&frames[i], &frames[j], &stored, &s);
                 let mut line = format!("{},{},{i},{j},{},{},{:.2}", pass.name, pass.seed, pass.places[i], pass.places[j], want.angle_deg());
-                let fit = register(&frames[i], &frames[j], &stored, &s);
                 let pivot = fit.as_ref().map_or(stored.apply(frames[i].centre.as_dvec3()), |f| f.pivot);
                 let (deg, mm) = error_at(&stored, &want, pivot);
-                let _ = write!(line, ",{deg:.4},{mm:.3},{:.4},{stored_quality:.3}", at_stored.conflict());
+                let _ = write!(line, ",{deg:.4},{mm:.3},{:.4},{stored_quality:.3},{:.3}", at_stored.conflict(), s.usual_quality);
                 let Some(f) = fit else {
                     return line + ",0,0,,,,,,,,,,,,,,,,,,,,,,,,,,\n";
                 };

@@ -419,18 +419,24 @@ fn unchanged(stored: &[StoredFrame], reason: &str) -> Report {
 #[derive(Clone, Debug)]
 pub struct Trace {
     pub lines: Vec<String>,
+    /// Also print each line to the error output at once.
+    pub live: bool,
     start: std::time::Instant,
 }
 
 impl Default for Trace {
     fn default() -> Self {
-        Self { lines: Vec::new(), start: std::time::Instant::now() }
+        Self { lines: Vec::new(), live: false, start: std::time::Instant::now() }
     }
 }
 
 impl Trace {
     fn say(&mut self, line: String) {
-        self.lines.push(format!("{:6.1} s  {line}", self.start.elapsed().as_secs_f64()));
+        let line = format!("{:6.1} s  {line}", self.start.elapsed().as_secs_f64());
+        if self.live {
+            eprintln!("{line}");
+        }
+        self.lines.push(line);
     }
 }
 
@@ -464,6 +470,7 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
     let mut poses = pass.poses.clone();
     let mut links: Vec<Link> = Vec::new();
     let mut parts: Vec<Vec<usize>> = Vec::new();
+    let mut usual = None;
     // The second round finds the partners the first solution brings together.
     let mut done: Vec<(usize, usize)> = Vec::new();
     for round in 0..2 {
@@ -474,10 +481,11 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
         trace.say(format!("round {round}: {} pairs chosen", pairs.len()));
         let found = pass.register(&poses, &pairs)?;
         trace.say(format!("round {round}: registered"));
+        let limits = PairSettings { usual_quality: *usual.get_or_insert_with(|| usual_quality(&pairs, &found)), ..s.pair.clone() };
         for (&(a, b), pair) in pairs.iter().zip(&found) {
             let Some(pair) = pair else { continue };
             counts.ambiguous += usize::from(pair.rival >= s.pair.rival_quality);
-            if pair.sound(&s.pair) {
+            if pair.sound(&limits) {
                 counts.sound += 1;
                 links.push(link_of(pair, a, b));
                 if b == a + 1 {
@@ -497,10 +505,12 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
             let inside = |i: usize| part.binary_search(&i).is_ok();
             let own: Vec<Link> = links.iter().filter(|l| inside(l.a) && inside(l.b)).cloned().collect();
             pass.cancelled()?;
+            trace.say(format!("solving {} frames, {} links", part.len(), own.len()));
             let Some(solved) = solve(&poses, &free, &own, &s.cuts, pass.cancel) else {
                 pass.cancelled()?;
                 continue;
             };
+            trace.say(format!("{} rounds", solved.rounds));
             poses = solved.poses;
         }
         let agreeing: Vec<(usize, usize)> = links.iter().filter(|l| !l.firm && agrees(l, &poses, s)).map(|l| (l.a, l.b)).collect();
@@ -509,6 +519,14 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
         trace.say(format!("round {round}: {} pairs, {} links, {} agreeing, parts {:?}", pairs.len(), links.len(), agreeing.len(), parts.iter().map(|p| (p[0], p.len())).collect::<Vec<_>>()));
     }
     finish(pass, poses, links, parts, counts, trace)
+}
+
+/// The median quality of neighbouring frames' fits. (If most neighbours were wrong, the pass would
+/// find few sound links and be refused.)
+pub fn usual_quality(pairs: &[(usize, usize)], found: &[Option<Pair>]) -> f64 {
+    let mut q: Vec<f64> = pairs.iter().zip(found).filter(|((a, b), _)| b - a == 1).filter_map(|(_, p)| Some(p.as_ref()?.quality)).collect();
+    q.sort_by(f64::total_cmp);
+    q.get(q.len() / 2).copied().unwrap_or(1.0)
 }
 
 fn agrees(l: &Link, poses: &[Pose], s: &Settings) -> bool {

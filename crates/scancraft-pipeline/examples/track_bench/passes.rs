@@ -24,6 +24,8 @@ use std::time::Instant;
 
 const TRUTH: &str = "truth.bin";
 const PASS: &str = "pass.json";
+/// The scores of the pass as stored, once made.
+const BEFORE: &str = "before.json";
 /// Time between two frames, ms (as in `cases.rs`).
 const PERIOD_MS: u64 = 66;
 
@@ -430,16 +432,28 @@ fn refine_one(folder: &Path) -> Result<Value, String> {
         })
         .collect();
     let mut trace = Trace::default();
+    trace.live = std::env::var_os("TRACK_BENCH_LIVE").is_some();
     let start = Instant::now();
     let settings = Settings::default();
     let report = refine_pass_traced(&stored, &settings, &AtomicBool::new(false), &mut trace)
         .map_err(|_| "cancelled")?;
     let seconds = start.elapsed().as_secs_f64();
     let frames = report.apply(&pass.frames);
-    let before = pass.score(&pass.frames);
+    // Rebuilding the cloud takes longer than the check: the stored pass is scored once.
+    let known = folder.join(BEFORE);
+    let score_before = || match std::fs::read_to_string(&known) {
+        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+        Err(_) => {
+            let v = pass.score(&pass.frames);
+            // (Only a saving of time: a folder that cannot be written is scored again.)
+            let _ = std::fs::write(&known, v.to_string());
+            v
+        }
+    };
     let changed = report.decision == Decision::Changed;
-    let after = if changed {
-        pass.score(&frames)
+    let (before, after) = rayon::join(score_before, || changed.then(|| pass.score(&frames)));
+    let after = if let Some(after) = after {
+        after
     } else {
         let same = frames
             .iter()
