@@ -27,6 +27,8 @@ use crate::worker::{self, WorkerConfig};
 #[path = "app_orient.rs"]
 mod orient_ops;
 pub(crate) use orient_ops::with_real_normals;
+#[path = "app_place.rs"]
+pub(crate) mod place_ops;
 #[path = "app_project.rs"]
 pub(crate) mod project_ops;
 #[path = "app_tabs.rs"]
@@ -37,6 +39,7 @@ pub(crate) mod marker_map_ops;
 mod view_ops;
 pub use view_ops::ViewFollow;
 pub use orient_ops::{DatumKind, DatumPicking, OrientPreview, ScalePicking};
+pub use place_ops::{HandPlacing, HandResult, HandStart};
 pub use project_ops::MarkerUse;
 pub use tab_ops::{ClosePrompt, ProjectTab};
 
@@ -626,6 +629,26 @@ pub struct AlignPreview {
     pub shown: usize,
     /// The pass placed by the candidate, in its colour.
     pub layer: CloudLayer,
+    /// For a pass placed by hand: how, or that this is only the live preview of the open card
+    /// (`app_place.rs`).
+    pub hand: Option<HandResult>,
+}
+
+impl AlignPreview {
+    /// The verdict shown for the proposal: a placement by hand that no fit confirmed, or a weak one
+    /// through a wall, is never Good.
+    pub fn verdict(&self) -> scancraft_align::Verdict {
+        match crate::alignment::placement_verdict(&self.alignment.quality, self.check.as_ref(), self.shown) {
+            scancraft_align::Verdict::Good if self.hand.is_some() && project_ops::preview_doubt(self).is_some() => scancraft_align::Verdict::Fair,
+            v => v,
+        }
+    }
+
+    /// What the first of the placements is: the best one, or after a fit from where the user put the
+    /// pass the one nearest to that.
+    pub fn first_placement(&self) -> &'static str {
+        if matches!(self.hand, Some(HandResult::Fitted { .. })) { "nearest to yours" } else { "best" }
+    }
 }
 
 /// New placements for several passes at once, shown before they are accepted.
@@ -877,6 +900,9 @@ pub struct ScanCraftApp {
     pub settings: Settings,
     pub project: ProjectInfo,
     pub align_preview: Option<AlignPreview>,
+    /// The open Flip, Move / Turn or Two Sides card.
+    pub hand: Option<HandPlacing>,
+    hand_token: u64,
     /// Align All or Refine All waiting for Accept / Reject.
     pub poses_preview: Option<PosesPreview>,
     /// Auto Orient's candidate project frame waiting for Accept / Reject.
@@ -1279,6 +1305,8 @@ impl ScanCraftApp {
             settings: Settings::default(),
             project: ProjectInfo::default(),
             align_preview: None,
+            hand: None,
+            hand_token: 0,
             poses_preview: None,
             orient_preview: None,
             picking: None,
@@ -1603,6 +1631,8 @@ impl ScanCraftApp {
 
     /// Forgets every proposal waiting for a decision.
     pub fn clear_previews(&mut self) {
+        // A hand tool's card goes with its live preview.
+        self.end_hand();
         self.align_preview = None;
         self.poses_preview = None;
         self.orient_preview = None;
@@ -4017,6 +4047,10 @@ impl ScanCraftApp {
             return;
         }
         let name = self.passes.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_default();
+        // An open hand tool on this pass, or fitting against it, has lost what it was opened for.
+        if self.hand.as_ref().is_some_and(|h| h.pass == id || h.onto == Some(id)) || self.passes.iter().any(|p| p.id == id && p.meta.alignment.is_placed()) {
+            self.end_hand();
+        }
         self.record(self.snapshot(&format!("Delete {name}")));
         let was_reference = self.passes.iter().any(|p| p.id == id && p.meta.alignment == AlignState::Reference);
         self.passes.retain(|p| p.id != id);
@@ -4130,6 +4164,7 @@ impl ScanCraftApp {
                 Some(_) => None,
             },
             Tool::PointPairs(id) => self.pairs_blocked(id),
+            Tool::Flip(id) | Tool::MoveTurn(id) | Tool::TwoSides(id) => self.hand_blocked(Some(id)),
             Tool::Datums => self.datums_blocked(),
             Tool::Scale(id) => self.scale_blocked(Some(id)),
             Tool::SaveProject => (!self.has_geometry()).then_some("Nothing to save yet"),
@@ -4144,6 +4179,10 @@ impl ScanCraftApp {
     }
 
     pub fn open_tool(&mut self, tool: Tool) {
+        // Whatever opens now, an open hand tool closes (its proposal comes back first).
+        if self.hand_open() {
+            self.end_hand();
+        }
         if let Tool::Export(format) = tool {
             // A ribbon button or menu entry is a choice of its own.
             self.settings.export_format_chosen = true;
@@ -4159,6 +4198,9 @@ impl ScanCraftApp {
             if !self.start_picking(id) {
                 return;
             }
+        }
+        if tool.hand_pass().is_some() && !self.start_hand(tool) {
+            return;
         }
         if tool == Tool::IsolateObject && !self.start_object_picking() {
             return;
@@ -4217,6 +4259,7 @@ impl ScanCraftApp {
         if self.tool == Some(Tool::SaveProject) {
             self.pending_close = false;
         }
+        self.end_hand();
         self.tool = None;
         self.picking = None;
         self.object_picking = None;
@@ -5281,6 +5324,10 @@ impl ScanCraftApp {
                 self.align_point_pairs(id);
                 return;
             }
+            Tool::Flip(_) | Tool::MoveTurn(_) | Tool::TwoSides(_) => {
+                self.apply_hand();
+                return;
+            }
             Tool::Datums => {
                 self.apply_datums();
                 return;
@@ -5699,6 +5746,8 @@ impl ScanCraftApp {
                     self.say(Tone::Success, message);
                 }
                 JobResult::Aligned { pass, method, alignment, check, placements, message } => self.show_preview(pass, method, alignment, check, placements, message),
+                JobResult::HandAxes { token, axes, onto } => self.hand_axes_ready(token, axes, onto),
+                JobResult::Placed { token, hand, alignment, check, placements, message } => self.show_hand_result(token, hand, alignment, check, placements, message),
                 JobResult::Oriented(result, source) => self.show_orient(*result, source),
                 JobResult::AlignedAll(outcome) => self.show_align_all(*outcome),
                 JobResult::Refined(outcome) => self.show_refinement(*outcome),
@@ -6404,7 +6453,7 @@ fn download_result_message(status: &crate::ai_pack::AiPackStatus) -> (bool, Stri
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::alignment::{self, EdgeChange, RefineOutcome};
     use crate::project::PassMarker;
@@ -6413,7 +6462,7 @@ mod tests {
     use scancraft_io::capture::ColorPairing;
     use scancraft_core::{Mesh, Point3D, Transform};
 
-    fn app() -> ScanCraftApp {
+    pub(crate) fn app() -> ScanCraftApp {
         let rt = Arc::new(Runtime::new().unwrap());
         ScanCraftApp::new(rt, StartConnection::None, None)
     }
@@ -8837,7 +8886,7 @@ mod tests {
 
     /// Lets go of the project's lock (as closing its tab does), so a second app in this test
     /// process can open it: a project open in this process is otherwise refused as open already.
-    fn release(app: &mut ScanCraftApp) {
+    pub(crate) fn release(app: &mut ScanCraftApp) {
         std::mem::take(&mut app.project.store).close();
     }
 
@@ -8847,7 +8896,7 @@ mod tests {
     const JOB_LIMIT: Duration = Duration::from_secs(300);
 
     /// Waits for the running job and takes its result.
-    fn finish_job(app: &mut ScanCraftApp) {
+    pub(crate) fn finish_job(app: &mut ScanCraftApp) {
         let t0 = Instant::now();
         while app.busy.is_some() && t0.elapsed() < JOB_LIMIT {
             app.poll_jobs();
@@ -9510,7 +9559,7 @@ mod tests {
         let t = scancraft_align::rigid(glam::Quat::from_rotation_z(0.5), glam::Vec3::new(30.0, 0.0, 0.0));
         let g = app.generation();
         let quality = Quality { overlap: 0.5, rmse_mm: 0.2, visibility_conflict: 0.0, inliers: 1000, ..Quality::NONE };
-        app.align_preview = Some(AlignPreview { pass: 2, method: AlignMethod::Auto, alignment: Alignment { transform: t, quality }, check: None, placements: Vec::new(), shown: 0, layer: CloudLayer::new(PointCloud::new(), g) });
+        app.align_preview = Some(AlignPreview { pass: 2, method: AlignMethod::Auto, alignment: Alignment { transform: t, quality }, check: None, placements: Vec::new(), shown: 0, layer: CloudLayer::new(PointCloud::new(), g), hand: None });
         let after = app.marker_points(&app.passes[0]);
         assert_eq!(after, vec![t.transform_point3(glam::Vec3::new(10.0, 0.0, 0.0))]);
         assert_ne!(before, after, "the dot no longer floats at the old pose");
@@ -9638,7 +9687,7 @@ mod tests {
         let g = app.generation();
         let quality = Quality { overlap: 0.5, rmse_mm: 0.2, visibility_conflict: 0.0, inliers: 1000, ..Quality::NONE };
         let transform = scancraft_align::rigid(glam::Quat::from_rotation_z(0.3), glam::Vec3::new(5.0, 0.0, 0.0));
-        app.align_preview = Some(AlignPreview { pass: 2, method: AlignMethod::Auto, alignment: Alignment { transform, quality }, check: None, placements: Vec::new(), shown: 0, layer: CloudLayer::new(PointCloud::new(), g) });
+        app.align_preview = Some(AlignPreview { pass: 2, method: AlignMethod::Auto, alignment: Alignment { transform, quality }, check: None, placements: Vec::new(), shown: 0, layer: CloudLayer::new(PointCloud::new(), g), hand: None });
         app.accept_preview();
         assert!(app.merged.is_none(), "the merged model was made before the pass moved");
         assert!(app.passes.iter().any(|p| p.layer.visible), "the view is not left empty: {:?}", app.status);
@@ -9663,7 +9712,7 @@ mod tests {
         let g = app.generation();
         let quality = Quality { overlap: 0.5, rmse_mm: 0.2, visibility_conflict: 0.0, inliers: 1000, ..Quality::NONE };
         let transform = scancraft_align::rigid(glam::Quat::from_rotation_z(0.3), glam::Vec3::new(5.0, 0.0, 0.0));
-        app.align_preview = Some(AlignPreview { pass: 2, method: AlignMethod::Auto, alignment: Alignment { transform, quality }, check: None, placements: Vec::new(), shown: 0, layer: CloudLayer::new(PointCloud::new(), g) });
+        app.align_preview = Some(AlignPreview { pass: 2, method: AlignMethod::Auto, alignment: Alignment { transform, quality }, check: None, placements: Vec::new(), shown: 0, layer: CloudLayer::new(PointCloud::new(), g), hand: None });
         app.accept_preview();
         assert!(app.mesh.is_none(), "the mesh was made before the pass moved");
         assert!(app.working_source() == "Scan passes");
@@ -9784,7 +9833,7 @@ mod tests {
     }
 
     /// A temporary folder for one test.
-    fn temp_dir(name: &str) -> std::path::PathBuf {
+    pub(crate) fn temp_dir(name: &str) -> std::path::PathBuf {
         // The running test's name goes into the folder too: two tests that pick the same `name`
         // run in parallel and each deletes the folder first, so a shared folder made tests fail
         // under load (2026-12-03). Within one test the same `name` still gives the same folder.
@@ -9887,7 +9936,7 @@ mod tests {
     }
 
     /// An imported pass with a fixed surface, placed by `transform`.
-    fn add_fixed_pass(app: &mut ScanCraftApp, id: u32, points: Vec<Point3D>, transform: Transform) {
+    pub(crate) fn add_fixed_pass(app: &mut ScanCraftApp, id: u32, points: Vec<Point3D>, transform: Transform) {
         let g = app.generation();
         let surface = Arc::new(PointCloud::from_points(points));
         let mut meta = PassMeta::imported(format!("scan{id}.ply"));
@@ -10762,7 +10811,7 @@ mod tests {
     }
 
     /// An open alignment proposal for pass 2 (pass 1 is the reference) with three placements.
-    fn app_with_placements() -> (ScanCraftApp, Vec<Transform>) {
+    pub(crate) fn app_with_placements() -> (ScanCraftApp, Vec<Transform>) {
         let mut app = app();
         let plate: Vec<Point3D> = bare_plate(|_| true, 5).into_iter().map(|(p, n)| Point3D::new(p.to_array()).with_normal(n.to_array())).collect();
         add_fixed_pass(&mut app, 1, plate.clone(), Transform::default());
@@ -11012,7 +11061,7 @@ mod tests {
         app.poses_preview = Some(crate::app::PosesPreview { proposal: crate::app::Proposal::AlignAll(Box::new(outcome)), layers: Vec::new() });
     }
 
-    fn pass_state(app: &ScanCraftApp, id: u32) -> AlignState {
+    pub(crate) fn pass_state(app: &ScanCraftApp, id: u32) -> AlignState {
         app.passes.iter().find(|p| p.id == id).unwrap().meta.alignment
     }
 
@@ -11067,7 +11116,7 @@ mod tests {
         propose(&mut app, ambiguous_outcome());
         app.accept_poses();
         let state = pass_state(&app, 2);
-        assert_eq!(state.doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.98), alternative: false, weak_wall: false }), "{state:?}");
+        assert_eq!(state.doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.98), alternative: false, weak_wall: false, by_hand: false }), "{state:?}");
         assert_eq!(state.verdict(), Some(Verdict::Fair), "a Good fit placed through an ambiguous pair is Uncertain");
         assert!(state.label().contains("ambiguous"), "{}", state.label());
         assert_ne!(dot(&app, 2), t.agent_ok, "not the green of a confident placement");
@@ -11086,7 +11135,7 @@ mod tests {
         app.redo();
         assert!(pass_state(&app, 2).doubt().is_some());
         app.move_project_frame(rt(glam::Quat::from_rotation_z(0.3), Vec3::new(5.0, 0.0, 0.0)), "Move");
-        assert_eq!(pass_state(&app, 2).doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.98), alternative: false, weak_wall: false }));
+        assert_eq!(pass_state(&app, 2).doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.98), alternative: false, weak_wall: false, by_hand: false }));
     }
 
     #[test]
@@ -11114,7 +11163,7 @@ mod tests {
         app.accept_poses();
         let state = pass_state(&app, 2);
         assert!(matches!(state, AlignState::Aligned { quality: None, .. }), "nothing measured it there: {state:?}");
-        assert_eq!(state.doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.98), alternative: true, weak_wall: false }));
+        assert_eq!(state.doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.98), alternative: true, weak_wall: false, by_hand: false }));
         assert_eq!(state.verdict(), Some(Verdict::Fair), "an explicit Uncertain, not no verdict");
         assert!(state.label().contains("alternative placement"), "{}", state.label());
         assert!(!state.label_without_doubt().contains("alternative"), "Selected pass says it once, on the doubt's own line: {}", state.label_without_doubt());
@@ -11145,8 +11194,8 @@ mod tests {
         propose(&mut app, o);
         app.switch_align_all_placement(2);
         app.accept_poses();
-        assert_eq!(pass_state(&app, 2).doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.75), alternative: true, weak_wall: false }));
-        assert_eq!(pass_state(&app, 3).doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.75), alternative: true, weak_wall: false }), "the alternative that moved it, not the 85 % pair");
+        assert_eq!(pass_state(&app, 2).doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.75), alternative: true, weak_wall: false, by_hand: false }));
+        assert_eq!(pass_state(&app, 3).doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.75), alternative: true, weak_wall: false, by_hand: false }), "the alternative that moved it, not the 85 % pair");
     }
 
     #[test]
@@ -11187,7 +11236,7 @@ mod tests {
         // The best, with a rival at 90 %.
         app.accept_preview();
         let state = pass_state(&app, 2);
-        assert_eq!(state.doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.9), alternative: false, weak_wall: false }), "{state:?}");
+        assert_eq!(state.doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.9), alternative: false, weak_wall: false, by_hand: false }), "{state:?}");
         assert_eq!(state.verdict(), Some(Verdict::Fair));
         assert_ne!(dot(&app, 2), t.agent_ok);
         assert_eq!(app.tone, Tone::Warning, "{}", app.status);
@@ -11378,7 +11427,7 @@ mod tests {
     #[test]
     fn point_pairs_a_clear_align_pass_result_and_make_reference_decide_a_doubtful_placement_and_refine_keeps_it() {
         let ambiguous = |app: &mut ScanCraftApp| {
-            let doubt = Some(crate::project::PlacementDoubt { ratio: Some(0.95), alternative: false, weak_wall: false });
+            let doubt = Some(crate::project::PlacementDoubt { ratio: Some(0.95), alternative: false, weak_wall: false, by_hand: false });
             if let Some(p) = app.passes.iter_mut().find(|p| p.id == 2) {
                 p.meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(good_fit()), doubt, check: None, wall: None };
             }
@@ -12034,7 +12083,7 @@ mod tests {
     }
 
     /// Runs the app's jobs until none is busy.
-    fn wait_for_jobs(app: &mut ScanCraftApp, limit: Duration) {
+    pub(crate) fn wait_for_jobs(app: &mut ScanCraftApp, limit: Duration) {
         let t0 = Instant::now();
         while app.busy.is_some() && t0.elapsed() < limit {
             app.poll_jobs();
@@ -14750,6 +14799,7 @@ mod tests {
             check: None,
             placements: Vec::new(),
             shown: 0,
+            hand: None,
             layer: CloudLayer::new(PointCloud::new(), g),
         });
         assert_eq!(app.orient_blocked(), Some("Accept or reject the proposed alignment first"));

@@ -11,7 +11,7 @@
 
 use scancraft_render::{Camera, CameraPreset};
 
-use super::{AlignPreview, DatumPicking, Highlight, OrientPreview, PairPicking, PosesPreview, ScalePicking, ScanCraftApp, Tone};
+use super::{AlignPreview, DatumPicking, HandPlacing, Highlight, OrientPreview, PairPicking, PosesPreview, ScalePicking, ScanCraftApp, Tone};
 use crate::ai_segment::AiPicking;
 use crate::isolation::ObjectPicking;
 use crate::model::*;
@@ -29,6 +29,7 @@ pub struct ProjectTab {
     history: History,
     pub project: ProjectInfo,
     align_preview: Option<AlignPreview>,
+    hand: Option<HandPlacing>,
     poses_preview: Option<PosesPreview>,
     orient_preview: Option<OrientPreview>,
     picking: Option<PairPicking>,
@@ -66,6 +67,7 @@ impl ProjectTab {
             history: History::default(),
             project: ProjectInfo { name, ..ProjectInfo::default() },
             align_preview: None,
+            hand: None,
             poses_preview: None,
             orient_preview: None,
             picking: None,
@@ -123,6 +125,7 @@ impl ScanCraftApp {
         swap(&mut self.history, &mut tab.history);
         swap(&mut self.project, &mut tab.project);
         swap(&mut self.align_preview, &mut tab.align_preview);
+        swap(&mut self.hand, &mut tab.hand);
         swap(&mut self.poses_preview, &mut tab.poses_preview);
         swap(&mut self.orient_preview, &mut tab.orient_preview);
         swap(&mut self.picking, &mut tab.picking);

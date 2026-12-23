@@ -813,7 +813,12 @@ fn ribbon_groups_plain(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
             let blocked = app.align_blocked(target);
             let picking = matches!(app.tool, Some(Tool::PointPairs(_)));
             let scaling = matches!(app.tool, Some(Tool::Scale(_)));
-            let proposed = app.align_preview.is_some() || app.poses_preview.is_some();
+            let proposed = app.proposal_blocks();
+            let hand = app.hand_blocked(app.hand_target());
+            let by_hand = |id, tool: fn(u32) -> Tool, label, tip| {
+                let on = app.tool.is_some() && app.tool == app.tool.and_then(Tool::hand_pass).map(tool);
+                rb(id, tool(0).icon(), label, hand.filter(|_| !on), on, tip)
+            };
             let all_blocked = app.align_all_blocked();
             vec![
                 RibbonGroup {
@@ -831,7 +836,7 @@ fn ribbon_groups_plain(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
                             "align_auto",
                             "checkpoint",
                             "Align Pass",
-                            if proposed { Some("Accept or reject the proposed alignment first") } else { blocked },
+                            proposed.or(blocked),
                             app.busy.as_deref().is_some_and(|b| b.starts_with("Aligning") && !b.starts_with("Aligning all")),
                             "Find the selected (or next unaligned) pass's place in the project automatically",
                         ),
@@ -843,6 +848,14 @@ fn ribbon_groups_plain(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
                             picking,
                             "Click three or more matching points on the model and the pass, side by side",
                         ),
+                    ],
+                },
+                RibbonGroup {
+                    label: "By Hand",
+                    buttons: vec![
+                        by_hand("hand_flip", Tool::Flip, "Flip", "Turn the selected pass half way round about one of its own axes, then fit it from there"),
+                        by_hand("hand_move", Tool::MoveTurn, "Move / Turn", "Move and turn the selected pass by numbers or arrow keys, then fit it from there"),
+                        by_hand("hand_sides", Tool::TwoSides, "Two Sides", "Place the selected pass as the other side of a thin wall whose thickness you know"),
                     ],
                 },
                 RibbonGroup {
@@ -1027,6 +1040,18 @@ pub fn ribbon(app: &mut ScanCraftApp, ui: &mut egui::Ui, rect: Rect) {
                 app.picking = None;
             } else if let Some(id) = app.align_target() {
                 app.open_tool(Tool::PointPairs(id));
+            }
+        }
+        "hand_flip" | "hand_move" | "hand_sides" => {
+            let tool = match id.as_str() {
+                "hand_flip" => Tool::Flip,
+                "hand_move" => Tool::MoveTurn,
+                _ => Tool::TwoSides,
+            };
+            if app.tool.is_some() && app.tool == app.tool.and_then(Tool::hand_pass).map(tool) {
+                app.close_tool();
+            } else if let Some(pass) = app.hand_target() {
+                app.open_tool(tool(pass));
             }
         }
         "refine" => app.refine_all(),

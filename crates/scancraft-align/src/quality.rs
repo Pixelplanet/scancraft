@@ -55,7 +55,8 @@ pub struct Quality {
     /// pass alone against the union of the other placed passes, with those held, moved it further
     /// than `crate::refine::SLID_LIMIT_MM` while fitting at least as well: the surfaces do not say
     /// where the pass belongs, so the placement is a point in a flat valley, not a measured one
-    /// (`docs/reports/2026-12-03-align-rim-slide.md`). Such a fit is never Good.
+    /// (`docs/reports/2026-12-03-align-rim-slide.md`). Also set by a hand fit whose two scans do not
+    /// lie on each other as one surface ([`FineMatch::same_surface`]). Such a fit is never Good.
     pub weak: bool,
 }
 
@@ -383,6 +384,9 @@ pub struct FineMatch {
 pub const FINE_FLOOR_MM: f32 = 0.1;
 /// Tolerance in noise levels of the placement itself.
 pub const FINE_NOISE_FACTOR: f32 = 3.0;
+/// Two scans that scatter more than this about each other do not show the same surface, mm
+/// ([`FineMatch::same_surface`]).
+pub const SAME_SURFACE_NOISE_MM: f32 = FINE_NOISE_FACTOR * FINE_FLOOR_MM;
 /// The tolerances [`FineMatch::ladder`] is measured at, mm.
 pub const FINE_LADDER_MM: [f32; 10] = [0.08, 0.1, 0.12, 0.15, 0.2, 0.25, 0.3, 0.4, 0.55, 0.8];
 
@@ -396,6 +400,14 @@ impl FineMatch {
             return 1.0;
         }
         1.0 / (1.0 + (self.conflict / 0.05).powi(2))
+    }
+
+    /// The overlap lies on itself as two scans of one surface do. It does not when the front of a
+    /// flat part is laid on its back: the outlines meet and nearly everything is within the gate,
+    /// but the pairs scatter many times more than the scanner does. The tolerance above cannot
+    /// tell, because it grows with that scatter. Too few pairs to judge: true.
+    pub fn same_surface(&self) -> bool {
+        self.pairs < 100 || self.noise_mm <= SAME_SURFACE_NOISE_MM
     }
 
     /// The tolerance several placements of the same pair share: the larger of

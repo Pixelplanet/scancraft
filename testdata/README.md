@@ -77,9 +77,18 @@ the three scans by 180째 after cleaning ([open-issues](../docs/open-issues.md) �
 The formats are as in `revo-shell-v1`: each scan is in its own frame, a fused cloud is in its
 scan's frame, and the `.mkf` is Revo's marker list in that frame. `preview.png` is Revo's
 thumbnail. `list.txt` (keys `R1`-`R3`, `R2_fused`, `R3_fused`) is ready for
-`SCANCRAFT_ALIGN_DATA`. There is no ground truth: the markers are the reference. Left out of the
-set: Revo's frame cache, its project file and the `param/` folder (they hold the device serial),
-and Revo's meshes. No test reads the set yet.
+`SCANCRAFT_ALIGN_DATA`. Left out of the set: Revo's frame cache, its project file and the `param/`
+folder (they hold the device serial), and Revo's meshes.
+
+**The markers are no reference for the part**, although the set's own README says so. Every sticker
+is on the turntable, the table or a block, and the scraper was laid down differently for each scan
+(front up, back up, standing on its long edge). The marker transform puts the part 91째 (R1 to R3) and
+92째 (R2 to R3) off. The reference is the part itself: `R1_TO_R3` and `R2_TO_R3` in
+`crates/scancraft-align/tests/real_data_flip.rs`, from an independent fit, good to about 0.05째 /
+0.05 mm. R1 and R2 have little more than their edges in common, so a fit of these two alone can end
+about 1째 off. `R2_fused` is **not** cropped to the part (it has the table), `R3_fused` is.
+
+Used by `real_data_flip.rs` (ignored tests: Flip and Align Pass on the three scans).
 
 ## Fetching
 

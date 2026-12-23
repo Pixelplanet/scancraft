@@ -28,6 +28,9 @@ pub enum AlignMethod {
     /// Tracked against the same stored marker map as a placed pass (Global Marker step 2): it is
     /// in that pass's frame from its first frame on, no alignment ran.
     MarkerMap,
+    /// Placed by hand: Flip, Move / Turn or Two Sides. (A version that does not know the key reads
+    /// it as Automatic.)
+    ByHand,
 }
 
 impl AlignMethod {
@@ -40,6 +43,7 @@ impl AlignMethod {
             AlignMethod::Refined => "Refined",
             AlignMethod::AllPasses => "Align all",
             AlignMethod::MarkerMap => "Marker map",
+            AlignMethod::ByHand => "By hand",
         }
     }
 
@@ -52,6 +56,7 @@ impl AlignMethod {
             AlignMethod::Refined => "refined",
             AlignMethod::AllPasses => "align_all",
             AlignMethod::MarkerMap => "marker_map",
+            AlignMethod::ByHand => "by_hand",
         }
     }
 
@@ -63,6 +68,7 @@ impl AlignMethod {
             "refined" => AlignMethod::Refined,
             "align_all" => AlignMethod::AllPasses,
             "marker_map" => AlignMethod::MarkerMap,
+            "by_hand" => AlignMethod::ByHand,
             _ => AlignMethod::Auto,
         }
     }
@@ -86,9 +92,39 @@ pub struct PlacementDoubt {
     /// and share no surface) on weak evidence: few of the thicknesses tried found it, or the wall
     /// pairs cover little of the passes.
     pub weak_wall: bool,
+    /// The user put the pass there and no fit confirmed it: the fit was off, left the placement
+    /// or found nothing to hold, or the other pass contradicts it.
+    pub by_hand: bool,
 }
 
+/// How a rival placement compares, for "another placement …". From a hand placement the fit goes to
+/// the nearest place, so a rival can also score higher; how much says nothing then.
+pub fn rival_words(ratio: Option<f32>) -> String {
+    match ratio {
+        Some(r) if r > SAME_SCORE => "fits better".to_string(),
+        Some(r) => format!("fits almost as well ({:.0} %)", r * 100.0),
+        None => "fits almost as well".to_string(),
+    }
+}
+
+/// A placement's score over the first one's, for the "Placement" row.
+pub fn share_words(ratio: f32) -> String {
+    if ratio > SAME_SCORE { "scores higher".to_string() } else { format!("{:.0} %", ratio * 100.0) }
+}
+
+/// Shown as 100 % up to here.
+const SAME_SCORE: f32 = 1.005;
+
 impl PlacementDoubt {
+    /// " (84 % of the best)" for an alternative.
+    pub fn of_the_best(self) -> String {
+        match self.ratio {
+            Some(r) if r > SAME_SCORE => " (it scores higher)".to_string(),
+            Some(r) => format!(" ({:.0} % of the best)", r * 100.0),
+            None => String::new(),
+        }
+    }
+
     /// A few words for the alignment label.
     #[cfg(test)]
     pub fn label(self) -> &'static str {
@@ -104,6 +140,8 @@ impl PlacementDoubt {
             "hangs on a weak wall placement"
         } else if self.weak_wall {
             "weak match through a wall"
+        } else if self.by_hand {
+            "check it in the view"
         } else {
             "ambiguous"
         }
@@ -117,15 +155,16 @@ impl PlacementDoubt {
 
     /// A headline for a pass that is (`own_wall`) or is not itself placed through a wall.
     pub fn headline_for(self, own_wall: bool) -> String {
-        let pct = |r: f32| format!(" ({:.0} %)", r * 100.0);
         if self.alternative {
-            format!("Alternative placement{} · not a confident result", self.ratio.map(|r| format!(" ({:.0} % of the best)", r * 100.0)).unwrap_or_default())
+            format!("Alternative placement{} · not a confident result", self.of_the_best())
         } else if self.weak_wall && !own_wall {
             "Hangs on a pass placed through a wall on weak evidence · not a confident result".to_string()
         } else if self.weak_wall {
             "Weak match through a wall · not a confident result".to_string()
+        } else if self.by_hand {
+            "Placed by hand · check it in the view".to_string()
         } else {
-            format!("Ambiguous · another placement fits almost as well{}", self.ratio.map(pct).unwrap_or_default())
+            format!("Ambiguous · another placement {}", rival_words(self.ratio))
         }
     }
 }
@@ -193,6 +232,8 @@ impl AlignState {
     /// measured (a rival accepted in Align All). `None` when there is nothing to judge.
     pub fn verdict(self) -> Option<scancraft_align::Verdict> {
         match self {
+            // Poor on the proposal's card, and still Poor once it is accepted.
+            AlignState::Aligned { method: AlignMethod::ByHand, quality: Some(_), check: Some(c), .. } if c.reverse.contradicted() => Some(scancraft_align::Verdict::Poor),
             AlignState::Aligned { quality: Some(q), doubt, .. } => Some(crate::alignment::placed_verdict(&q, doubt.is_some())),
             AlignState::Aligned { quality: None, doubt: Some(_), .. } => Some(scancraft_align::Verdict::Fair),
             _ => None,
@@ -1434,7 +1475,7 @@ fn align_check_from(record: &PassRecord) -> Option<AlignCheck> {
 fn placement_doubt_value(alignment: AlignState, pose: &Transform) -> serde_json::Value {
     let Some(d) = alignment.doubt() else { return serde_json::Value::Null };
     let (t, q) = (pose.translation, pose.rotation);
-    serde_json::json!({ "ratio": d.ratio, "alternative": d.alternative, "weak_wall": d.weak_wall, "pose": [t.x, t.y, t.z, q.x, q.y, q.z, q.w] })
+    serde_json::json!({ "ratio": d.ratio, "alternative": d.alternative, "weak_wall": d.weak_wall, "by_hand": d.by_hand, "pose": [t.x, t.y, t.z, q.x, q.y, q.z, q.w] })
 }
 
 /// The pass field for the wall `alignment` was found through, at `pose` ([`THROUGH_WALL_FIELD`]).
@@ -1473,7 +1514,7 @@ fn with_doubt(state: AlignState, record: &PassRecord) -> AlignState {
         if !saved_at_the_pose(v, record) {
             return None;
         }
-        Some(PlacementDoubt { ratio: v.get("ratio").and_then(|r| r.as_f64()).map(|r| r as f32), alternative: v.get("alternative").and_then(|a| a.as_bool()).unwrap_or(false), weak_wall: v.get("weak_wall").and_then(|a| a.as_bool()).unwrap_or(false) })
+        Some(PlacementDoubt { ratio: v.get("ratio").and_then(|r| r.as_f64()).map(|r| r as f32), alternative: v.get("alternative").and_then(|a| a.as_bool()).unwrap_or(false), weak_wall: v.get("weak_wall").and_then(|a| a.as_bool()).unwrap_or(false), by_hand: v.get("by_hand").and_then(|a| a.as_bool()).unwrap_or(false) })
     });
     let check = align_check_from(record);
     AlignState::Aligned { method, quality, doubt, check, wall }
@@ -1790,7 +1831,7 @@ mod tests {
         let mut reference = PassMeta::imported("a.ply".into());
         reference.alignment = AlignState::Reference;
         let wall = scancraft_align::ThroughWall { thickness_mm: 3.7, spread_mm: 0.12, fraction: 0.97, reverse_fraction: 0.93, supporting: 2, tried: 3 };
-        let weak = PlacementDoubt { ratio: None, alternative: false, weak_wall: true };
+        let weak = PlacementDoubt { ratio: None, alternative: false, weak_wall: true, by_hand: false };
         let mut through = PassMeta::imported("b.ply".into());
         through.transform = Transform { rotation: Quat::from_rotation_x(3.0), translation: Vec3::new(10.0, 20.0, -5.0), scale: Vec3::ONE };
         through.alignment = AlignState::Aligned { method: AlignMethod::Auto, quality: None, doubt: Some(weak), check: None, wall: Some(wall) };
@@ -1830,7 +1871,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut reference = PassMeta::imported("a.ply".into());
         reference.alignment = AlignState::Reference;
-        let doubt = PlacementDoubt { ratio: Some(0.84), alternative: true, weak_wall: false };
+        let doubt = PlacementDoubt { ratio: Some(0.84), alternative: true, weak_wall: false, by_hand: false };
         let mut guess = PassMeta::imported("b.ply".into());
         guess.transform = Transform { rotation: Quat::from_rotation_z(2.0), translation: Vec3::new(12.5, -30.25, 4.0), scale: Vec3::ONE };
         guess.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: None, doubt: Some(doubt), check: None, wall: None };
