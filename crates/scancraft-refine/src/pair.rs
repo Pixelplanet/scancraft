@@ -58,7 +58,7 @@ impl Default for PairSettings {
             restart_points: 300,
             same_normal: 0.8,
             min_normal_share: 0.004,
-            max_held_mm: 0.1,
+            max_held_mm: 0.25,
             error_scale: 1.5,
             min_noise_mm: 0.05,
             restarts_mm: vec![-6.0, -3.0, 3.0, 6.0],

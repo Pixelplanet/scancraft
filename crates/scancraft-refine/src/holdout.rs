@@ -7,7 +7,7 @@
 
 use crate::graph::{solve, Link};
 use crate::math::{Pose, V6};
-use crate::refine::Settings;
+use crate::refine::{groups, Settings};
 use glam::DVec3;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -78,6 +78,17 @@ fn miss_mm(l: &Link, poses: &[Pose]) -> f64 {
     held.iter().map(|v| v * v).sum::<f64>().sqrt()
 }
 
+/// The piece every frame belongs to when only `links` hold frames together, by the rule that makes
+/// groups: a single link between two pieces does not hold them.
+fn pieces(n: usize, links: &[Link]) -> Vec<usize> {
+    let pairs: Vec<(usize, usize)> = links.iter().filter(|l| !l.firm).map(|l| (l.a, l.b)).collect();
+    let mut of = vec![0; n];
+    for (g, frames) in groups(n, &pairs).iter().enumerate() {
+        frames.iter().for_each(|&i| of[i] = g);
+    }
+    of
+}
+
 /// Compares `before` and `after` on hidden links of the `frames` (sorted). `None` when cancelled.
 pub fn holdout(before: &[Pose], after: &[Pose], middles: &[DVec3], frames: &[usize], links: &[Link], s: &Settings, cancel: &AtomicBool) -> Option<HoldOut> {
     let n = frames.len();
@@ -103,8 +114,16 @@ pub fn holdout(before: &[Pose], after: &[Pose], middles: &[DVec3], frames: &[usi
             let Some(solved) = solve(after, &free, &rest, Some((before, middles, s.hold)), &s.cuts[s.cuts.len() - 1..], cancel) else {
                 return (*long, out);
             };
+            let piece = pieces(before.len(), &rest);
             for &h in hidden {
-                let own: Vec<&Link> = links.iter().filter(|l| !l.firm && ((l.a == h && !is_hidden(l.b)) || (l.b == h && !is_hidden(l.a)))).collect();
+                let mut own: Vec<&Link> = links.iter().filter(|l| !l.firm && ((l.a == h && !is_hidden(l.b)) || (l.b == h && !is_hidden(l.a)))).collect();
+                // Without the hidden block the rest may fall into pieces whose places to each other
+                // nothing tells: only links to one of them can be predicted.
+                let of = |l: &Link| piece[if l.a == h { l.b } else { l.a }];
+                let mut counts = std::collections::BTreeMap::new();
+                own.iter().for_each(|l| *counts.entry(of(l)).or_insert(0usize) += 1);
+                let Some((&most, _)) = counts.iter().max_by_key(|(p, c)| (**c, std::cmp::Reverse(**p))) else { continue };
+                own.retain(|l| of(l) == most);
                 if own.len() < 2 {
                     continue;
                 }
@@ -134,6 +153,12 @@ pub fn holdout(before: &[Pose], after: &[Pose], middles: &[DVec3], frames: &[usi
                         out.extend(each.iter().map(|m| (m[0], m[1])));
                     }
                 }
+            }
+            if std::env::var_os("DBG").is_some() {
+                let p = Predicted::of(out.clone());
+                let ps: std::collections::BTreeSet<usize> = shown.iter().map(|&i| piece[i]).collect();
+                let cross = rest.iter().filter(|l| !l.firm && l.a < hidden[0] && l.b > *hidden.last().unwrap()).count();
+                eprintln!("{long} {}..{} pieces {ps:?} across {cross} {p:?} ", hidden[0], hidden.last().unwrap());
             }
             (*long, out)
         })

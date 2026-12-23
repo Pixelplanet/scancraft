@@ -308,7 +308,7 @@ impl Evidence {
 
 /// Groups of frames that hold on to each other: every frame of a group has two agreeing links into
 /// it, and two groups with three agreeing links between different frames are one.
-fn groups(n: usize, links: &[(usize, usize)]) -> Vec<Vec<usize>> {
+pub(crate) fn groups(n: usize, links: &[(usize, usize)]) -> Vec<Vec<usize>> {
     let mut near: Vec<Vec<usize>> = vec![Vec::new(); n];
     for &(a, b) in links {
         near[a].push(b);
