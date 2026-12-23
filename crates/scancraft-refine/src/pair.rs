@@ -57,7 +57,7 @@ impl Default for PairSettings {
             min_noise_mm: 0.05,
             restarts_mm: vec![-6.0, -3.0, 3.0, 6.0],
             different_mm: 1.0,
-            rival_quality: 0.85,
+            rival_quality: 0.93,
             margin: Margin::default(),
             min_partners: 150,
             min_quality: 0.7,
@@ -178,9 +178,9 @@ fn equations(a: &Frame, b: &Frame, rel: &Pose, gate: f32, cut: f64, want: usize,
     };
     for i in (0..a.points.len()).step_by(stride(a.points.len(), want)) {
         let p = turn * a.points[i].as_dvec3() + rel.t;
-        let Some((d, j)) = b.index.nearest(p.as_vec3()) else { continue };
+        let Some((_, j)) = b.near.nearest(p.as_vec3(), gate) else { continue };
         let (n, m) = (turn * a.normals[i].as_dvec3(), b.normals[j].as_dvec3());
-        if d <= gate * gate && n.dot(m) >= s.same_normal as f64 {
+        if n.dot(m) >= s.same_normal as f64 {
             let q = b.points[j].as_dvec3();
             let mean = (n + m).normalize();
             add((p + q) * 0.5, mean, mean.dot(p - q));
@@ -189,9 +189,9 @@ fn equations(a: &Frame, b: &Frame, rel: &Pose, gate: f32, cut: f64, want: usize,
     for j in (0..b.points.len()).step_by(stride(b.points.len(), want)) {
         let q = b.points[j].as_dvec3();
         let in_a = turn_back * q + back.t;
-        let Some((d, i)) = a.index.nearest(in_a.as_vec3()) else { continue };
+        let Some((_, i)) = a.near.nearest(in_a.as_vec3(), gate) else { continue };
         let (n, m) = (turn * a.normals[i].as_dvec3(), b.normals[j].as_dvec3());
-        if d <= gate * gate && n.dot(m) >= s.same_normal as f64 {
+        if n.dot(m) >= s.same_normal as f64 {
             let p = turn * a.points[i].as_dvec3() + rel.t;
             let mean = (n + m).normalize();
             add((p + q) * 0.5, mean, mean.dot(p - q));
@@ -272,7 +272,7 @@ fn judge(a: &Frame, b: &Frame, rel: &Pose, want: usize, s: &PairSettings) -> (Lo
             if sight == Sight::Unknown && to.view.is_some() {
                 continue;
             }
-            let near = to.index.nearest(p).filter(|(d, _)| *d <= gate * gate);
+            let near = to.near.nearest(p, gate);
             expected += usize::from(near.is_some() || sight != Sight::Unknown);
             if let Some((_, j)) = near {
                 let m = to.normals[j];
@@ -338,4 +338,20 @@ pub fn register(a: &Frame, b: &Frame, start: &Pose, s: &PairSettings) -> Option<
     }
     mirror(&mut info);
     Some(Pair { rel, pivot: n.pivot, lever: n.lever, info, directions, weak, partners: n.partners, quality, rms_mm: noise, look, rival })
+}
+
+/// The part of `y` (mm on the surface) in the directions `info` knows something about.
+pub(crate) fn held_projection(info: &M6, lever: f64, y: &V6) -> V6 {
+    let scaled: M6 = std::array::from_fn(|r| std::array::from_fn(|c| info[r][c] / if r < 3 { lever } else { 1.0 } / if c < 3 { lever } else { 1.0 }));
+    let (values, vectors) = eigen(&scaled);
+    let mut out = [0.0; 6];
+    for (v, d) in values.iter().zip(&vectors) {
+        if *v > 1e-9 * values[5] {
+            let along = dot(d, y);
+            for k in 0..6 {
+                out[k] += along * d[k];
+            }
+        }
+    }
+    out
 }

@@ -14,9 +14,11 @@ use crate::pass_files;
 use glam::{DQuat, DVec3, Vec3};
 use scancraft_core::Point3D;
 use scancraft_io::capture::{ColorPairing, TrackRow};
+use scancraft_refine::{refine_pass_traced, Decision, Settings, StoredFrame, Trace};
 use scancraft_slam::{Keyframe, KeyframeData, Tracker, TrackerConfig};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -412,17 +414,122 @@ pub fn refine_all(dir: &Path, only: Option<&[String]>, jobs: usize) -> Result<Va
 
 fn refine_one(folder: &Path) -> Result<Value, String> {
     let pass = SavedPass::read(folder)?;
-    let before = pass.score(&pass.frames);
+    let times = pass_files::read_times(folder, &pass.frames);
+    let stored: Vec<StoredFrame> = pass
+        .frames
+        .iter()
+        .zip(times)
+        .map(|(data, t)| {
+            let (session, number, time_ms) = t.unwrap_or_default();
+            StoredFrame {
+                data,
+                session,
+                number,
+                time_ms,
+            }
+        })
+        .collect();
+    let mut trace = Trace::default();
     let start = Instant::now();
+    let settings = Settings::default();
+    let report = refine_pass_traced(&stored, &settings, &AtomicBool::new(false), &mut trace)
+        .map_err(|_| "cancelled")?;
     let seconds = start.elapsed().as_secs_f64();
+    let frames = report.apply(&pass.frames);
+    let before = pass.score(&pass.frames);
+    let changed = report.decision == Decision::Changed;
+    let after = if changed {
+        pass.score(&frames)
+    } else {
+        let same = frames
+            .iter()
+            .zip(&pass.frames)
+            .all(|(a, b)| a.pose == b.pose && a.discarded == b.discarded);
+        if !same {
+            return Err("an unchanged pass was changed".into());
+        }
+        before.clone()
+    };
+
+    // Frame by frame at the best anchor of each side.
+    let anchors = (pass.best_anchor(&pass.frames), pass.best_anchor(&frames));
+    let (mut lost_right, mut lost_right_frames, mut spoiled, mut kept_right) = (0, 0, 0, 0);
+    let mut per_frame = Vec::new();
+    if let (Some(a), Some(b)) = anchors {
+        let (was, is) = (pass.right(&pass.frames, &a), pass.right(&frames, &b));
+        for i in 0..frames.len() {
+            let n = frames[i].points.len();
+            if was[i] && frames[i].discarded {
+                lost_right += n;
+                lost_right_frames += 1;
+            }
+            if was[i] && is[i] {
+                kept_right += n;
+            }
+            let (from, to) = (Pose::of(&pass.frames[i].pose), Pose::of(&frames[i].pose));
+            let (deg, mm) = metrics::pose_error(&to, &from);
+            if was[i] && !is[i] && !frames[i].discarded && (deg > 0.3 || mm > 2.0) {
+                spoiled += 1;
+            }
+            let e = (
+                metrics::pose_error(&a.then(&from), &pass.true_pose(i)),
+                metrics::pose_error(&b.then(&to), &pass.true_pose(i)),
+            );
+            per_frame.push(json!([
+                pass.places[i],
+                e.0 .0,
+                e.0 .1,
+                e.1 .0,
+                e.1 .1,
+                u8::from(frames[i].discarded)
+            ]));
+        }
+    }
+    let groups: Vec<Value> = report
+        .groups
+        .iter()
+        .map(|g| {
+            json!({
+                "frames": g.frames.len(),
+                "first": g.first.1,
+                "last": g.last.1,
+                "points": g.points,
+                "verdict": format!("{:?}", g.verdict),
+                "wrong_before": per_frame_wrong(&per_frame, &g.frames, 1),
+            })
+        })
+        .collect();
     Ok(json!({
         "case": pass.name,
         "seed": pass.seed,
         "stored": pass.frames.len(),
         "control": pass.control,
         "seconds": seconds,
+        "decision": format!("{:?}", report.decision),
+        "changed": changed,
+        "moved": report.moved,
+        "holdout": format!("{:?}", report.holdout),
+        "links": format!("{:?}", report.links),
+        "free": report.free,
+        "groups": groups,
+        "trace": trace.lines,
         "before": before,
+        "after": after,
+        "right_points_set_aside": lost_right,
+        "right_frames_set_aside": lost_right_frames,
+        "right_points_kept": kept_right,
+        "spoiled_frames": spoiled,
+        "frame_errors": per_frame,
     }))
+}
+
+/// How many of `frames` are off by more than the limits (`at`: 1 = before, 3 = after).
+fn per_frame_wrong(errors: &[Value], frames: &[usize], at: usize) -> usize {
+    let off = |i: usize, k: usize| errors.get(i).and_then(|e| e[k].as_f64()).unwrap_or(0.0);
+    frames
+        .iter()
+        .filter(|&&i| off(i, at) > metrics::BAD_DEG || off(i, at + 1) > metrics::BAD_MM)
+        .count()
 }
 
 fn line(r: &Value) -> String {
@@ -447,10 +554,16 @@ fn line(r: &Value) -> String {
         )
     };
     format!(
-        "{:<28} s{} n{:<3} {}",
+        "{:<28} s{} n{:<3} {:.0} s {}\n    before {}\n    after  {}\n    right set aside {} ({} points), spoiled {}",
         r["case"].as_str().unwrap_or("?"),
         r["seed"],
         r["stored"],
+        r["seconds"].as_f64().unwrap_or(0.0),
+        r["decision"].as_str().unwrap_or("?"),
         half(&r["before"]),
+        half(&r["after"]),
+        r["right_frames_set_aside"],
+        r["right_points_set_aside"],
+        r["spoiled_frames"],
     )
 }

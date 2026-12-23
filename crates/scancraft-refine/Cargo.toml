@@ -9,12 +9,12 @@ license.workspace = true
 [dependencies]
 scancraft-core.workspace = true
 scancraft-slam.workspace = true
-scancraft-align.workspace = true
 glam.workspace = true
 rayon.workspace = true
 
 [dev-dependencies]
 # examples/refine_pass.rs and the made-up parts of examples/other_objects.rs.
+scancraft-align.workspace = true
 scancraft-io.workspace = true
 serde_json.workspace = true
 scancraft-synth = { path = "../scancraft-synth" }

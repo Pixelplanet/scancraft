@@ -1,0 +1,656 @@
+//! The whole check of a finished pass: links between frames, groups, contradictions, drift, and
+//! the proof on hidden links. See [`refine_pass`].
+
+use crate::frame::{Frame, Sight};
+use crate::graph::{solve, Link};
+use crate::holdout::{holdout, HoldOut};
+use crate::math::{add_outer, eigen, mirror, Pose, M6, V6};
+use crate::pair::{look, register, Look, Pair, PairSettings};
+use glam::DVec3;
+use rayon::prelude::*;
+use scancraft_core::Transform;
+use scancraft_slam::KeyframeData;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// One stored frame and when it was measured. Numbers and times may start again with each session.
+#[derive(Clone, Copy, Debug)]
+pub struct StoredFrame<'a> {
+    pub data: &'a KeyframeData,
+    pub session: u32,
+    pub number: u64,
+    pub time_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub pair: PairSettings,
+    /// Fewest kept frames a pass is judged with.
+    pub min_frames: usize,
+    /// Two frames are compared when they look at most this far apart, degrees, and at least this
+    /// share of one lies where the other could measure.
+    pub max_turn_deg: f64,
+    pub min_overlap: f64,
+    /// Partners farther away in the pass, per frame.
+    pub far_partners: usize,
+    /// Predicted errors at which a link loses most of its weight, from coarse to fine.
+    pub cuts: Vec<f64>,
+    /// A link with at least this weight agrees with the solution.
+    pub agreeing: f64,
+    /// Predicted error of the stored relative pose in directions the shape does not hold, mm.
+    pub weak_mm: f64,
+    /// Pairs compared between two groups, at most.
+    pub group_pairs: usize,
+    /// Fewest judged points before free space counts as evidence.
+    pub min_judged: usize,
+    /// Two groups contradict each other when more than this share of the judged points is seen
+    /// through; they agree below `agree_through` if `agree_quality` of the overlap fits.
+    pub contradict_through: f64,
+    pub agree_through: f64,
+    pub agree_quality: f64,
+    /// Most of the points that may be set aside.
+    pub max_set_aside: f64,
+    /// Share of the frames that may have a free direction before the pass is refused.
+    pub max_free: f64,
+    /// A solution that moves no frame by more than this (mm on the surface) is nothing to improve.
+    pub min_move_mm: f64,
+    /// Most the hidden links' median and 95 % error may be, as a share of the error before.
+    pub gain_median: f64,
+    pub gain_p95: f64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            pair: PairSettings::default(),
+            min_frames: 12,
+            max_turn_deg: 50.0,
+            min_overlap: 0.25,
+            far_partners: 6,
+            cuts: vec![300.0, 60.0, 12.0, 5.0],
+            agreeing: 0.3,
+            weak_mm: 0.5,
+            group_pairs: 60,
+            min_judged: 300,
+            contradict_through: 0.04,
+            agree_through: 0.02,
+            agree_quality: 0.6,
+            max_set_aside: 0.5,
+            max_free: 0.2,
+            min_move_mm: 0.15,
+            gain_median: 0.9,
+            gain_p95: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Decision {
+    /// Nothing was changed; why, in one plain sentence.
+    Unchanged(String),
+    Changed,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Verdict {
+    /// Belongs to the pass's main part.
+    Main,
+    /// Contradicts the main part; why.
+    SetAside(String),
+    /// Neither supported nor contradicted: left where it was; why.
+    NotChecked(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Group {
+    /// Places in the list of stored frames.
+    pub frames: Vec<usize>,
+    /// Session, frame number and time (ms) of the first and last frame.
+    pub first: (u32, u64, u64),
+    pub last: (u32, u64, u64),
+    pub points: usize,
+    pub verdict: Verdict,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinkCounts {
+    /// Pairs of frames compared, those that gave a sound link, and those left out because another
+    /// pose close by fits as well.
+    pub tried: usize,
+    pub sound: usize,
+    pub ambiguous: usize,
+    /// Sound links the result agrees with.
+    pub agreeing: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Report {
+    pub decision: Decision,
+    /// The new pose of every frame (bit for bit the stored one where nothing changed).
+    pub poses: Vec<Transform>,
+    /// Frames set aside by this check (not those the user had discarded).
+    pub set_aside: Vec<bool>,
+    /// Whether poses were improved, not only frames set aside.
+    pub moved: bool,
+    pub groups: Vec<Group>,
+    pub holdout: Option<HoldOut>,
+    pub links: LinkCounts,
+    /// Motions the shape does not hold, one plain sentence each.
+    pub free: Vec<String>,
+}
+
+impl Report {
+    /// The frames with the new poses, those set aside marked as discarded. Points are untouched.
+    pub fn apply(&self, frames: &[KeyframeData]) -> Vec<KeyframeData> {
+        frames
+            .iter()
+            .enumerate()
+            .map(|(i, f)| KeyframeData { pose: self.poses[i], discarded: f.discarded || self.set_aside[i], ..f.clone() })
+            .collect()
+    }
+}
+
+/// The check was cancelled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cancelled;
+
+struct Pass<'a> {
+    stored: &'a [StoredFrame<'a>],
+    /// Places of the kept frames; everything below counts in kept frames.
+    kept: Vec<usize>,
+    frames: Vec<Frame<'a>>,
+    poses: Vec<Pose>,
+    s: &'a Settings,
+    cancel: &'a AtomicBool,
+}
+
+/// How much of frame `a` lies where `b` could measure surface, 0..=1.
+fn overlap(a: &Frame, b: &Frame, rel: &Pose, s: &Settings) -> f64 {
+    let (turn, shift) = (rel.q.as_quat(), rel.t.as_vec3());
+    let step = a.points.len().div_ceil(80).max(1);
+    let (mut shared, mut all) = (0usize, 0usize);
+    for k in (0..a.points.len()).step_by(step) {
+        shared += usize::from(b.sight(turn * a.points[k] + shift, turn * a.normals[k], &s.pair.margin) != Sight::Unknown);
+        all += 1;
+    }
+    shared as f64 / all.max(1) as f64
+}
+
+/// `count` values spread evenly over `list`.
+fn spread<T: Copy>(list: &[T], count: usize) -> Vec<T> {
+    if list.len() <= count {
+        return list.to_vec();
+    }
+    (0..count).map(|k| list[k * (list.len() - 1) / (count - 1).max(1)]).collect()
+}
+
+impl Pass<'_> {
+    fn cancelled(&self) -> Result<(), Cancelled> {
+        if self.cancel.load(Ordering::Relaxed) { Err(Cancelled) } else { Ok(()) }
+    }
+
+    fn rel(&self, poses: &[Pose], a: usize, b: usize) -> Pose {
+        poses[b].inverse().then(&poses[a])
+    }
+
+    /// For every frame, the later frames that share surface with it at `poses`.
+    fn neighbours(&self, poses: &[Pose]) -> Vec<Vec<usize>> {
+        let n = self.frames.len();
+        (0..n)
+            .into_par_iter()
+            .map(|i| {
+                (i + 1..n)
+                    .filter(|&j| {
+                        let rel = self.rel(poses, i, j);
+                        rel.angle_deg() <= self.s.max_turn_deg && overlap(&self.frames[i], &self.frames[j], &rel, self.s) >= self.s.min_overlap
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The pairs to register: the next frames, and some farther away spread over all that share
+    /// surface.
+    fn choose(&self, neighbours: &[Vec<usize>]) -> Vec<(usize, usize)> {
+        let mut pairs = Vec::new();
+        for (i, all) in neighbours.iter().enumerate() {
+            let near = |j: &&usize| matches!(**j - i, 1 | 2 | 4 | 8);
+            pairs.extend(all.iter().filter(near).map(|&j| (i, j)));
+            let far: Vec<usize> = all.iter().copied().filter(|j| j - i > 4 && j - i != 8).collect();
+            pairs.extend(spread(&far, self.s.far_partners).into_iter().map(|j| (i, j)));
+        }
+        pairs
+    }
+
+    fn register(&self, poses: &[Pose], pairs: &[(usize, usize)]) -> Result<Vec<Option<Pair>>, Cancelled> {
+        let found = pairs
+            .par_iter()
+            .map(|&(a, b)| {
+                self.cancelled()?;
+                Ok(register(&self.frames[a], &self.frames[b], &self.rel(poses, a, b), &self.s.pair))
+            })
+            .collect::<Result<Vec<_>, Cancelled>>()?;
+        Ok(found)
+    }
+
+    /// Looks at the pairs between two sets of frames: free space and fit, summed up.
+    fn between(&self, poses: &[Pose], a: &[usize], b: &[usize]) -> Evidence {
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for &i in a {
+            for &j in b {
+                let rel = self.rel(poses, i, j);
+                if i != j && rel.angle_deg() <= self.s.max_turn_deg {
+                    pairs.push((i, j));
+                }
+            }
+        }
+        // Of many pairs an even spread, then those that share surface.
+        let pairs = spread(&pairs, self.s.group_pairs * 8);
+        let mut shared: Vec<(usize, usize)> = pairs
+            .par_iter()
+            .copied()
+            .filter(|&(i, j)| {
+                let rel = self.rel(poses, i, j);
+                overlap(&self.frames[i], &self.frames[j], &rel, self.s) >= self.s.min_overlap || overlap(&self.frames[j], &self.frames[i], &rel.inverse(), self.s) >= self.s.min_overlap
+            })
+            .collect();
+        shared = spread(&shared, self.s.group_pairs);
+        let looks: Vec<(Look, f64)> = shared.par_iter().map(|&(i, j)| look(&self.frames[i], &self.frames[j], &self.rel(poses, i, j), &self.s.pair)).collect();
+        let mut e = Evidence::default();
+        for (l, quality) in looks {
+            let (through, judged) = l.total();
+            e.pairs += 1;
+            e.through += through;
+            e.judged += judged;
+            e.fits += quality * judged as f64;
+        }
+        e
+    }
+}
+
+/// What the pairs between two groups say together.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Evidence {
+    pub pairs: usize,
+    pub through: usize,
+    pub judged: usize,
+    pub fits: f64,
+}
+
+impl Evidence {
+    fn conflict(&self) -> f64 {
+        self.through as f64 / self.judged.max(1) as f64
+    }
+
+    fn quality(&self) -> f64 {
+        self.fits / self.judged.max(1) as f64
+    }
+}
+
+/// Groups of frames that hold on to each other: every frame of a group has two agreeing links into
+/// it, and two groups with three agreeing links between different frames are one.
+fn groups(n: usize, links: &[(usize, usize)]) -> Vec<Vec<usize>> {
+    let mut near: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &(a, b) in links {
+        near[a].push(b);
+        near[b].push(a);
+    }
+    let mut of = vec![usize::MAX; n];
+    let mut count = 0;
+    for &(a, b) in links {
+        // Two linked frames with a common partner start a group.
+        if of[a] != usize::MAX || of[b] != usize::MAX {
+            continue;
+        }
+        let Some(&c) = near[a].iter().find(|c| near[b].contains(c) && of[**c] == usize::MAX) else { continue };
+        let g = count;
+        count += 1;
+        let mut open = vec![a, b, c];
+        for &i in &open {
+            of[i] = g;
+        }
+        while let Some(i) = open.pop() {
+            for &j in &near[i] {
+                if of[j] == usize::MAX && near[j].iter().filter(|k| of[**k] == g).count() >= 2 {
+                    of[j] = g;
+                    open.push(j);
+                }
+            }
+        }
+    }
+    for g in &mut of {
+        if *g == usize::MAX {
+            *g = count;
+            count += 1;
+        }
+    }
+    let mut out: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for (i, g) in of.iter().enumerate() {
+        out[*g].push(i);
+    }
+    loop {
+        let mut of = vec![0; n];
+        for (g, frames) in out.iter().enumerate() {
+            for &i in frames {
+                of[i] = g;
+            }
+        }
+        let mut joined = false;
+        'search: for g in 0..out.len() {
+            for h in g + 1..out.len() {
+                let (mut from, mut to, mut links_between) = (Vec::new(), Vec::new(), 0);
+                for &(a, b) in links {
+                    let (x, y) = if of[a] == g && of[b] == h { (a, b) } else if of[a] == h && of[b] == g { (b, a) } else { continue };
+                    links_between += 1;
+                    if !from.contains(&x) {
+                        from.push(x);
+                    }
+                    if !to.contains(&y) {
+                        to.push(y);
+                    }
+                }
+                if links_between >= 3 && from.len() >= 2 && to.len() >= 2 {
+                    let more = std::mem::take(&mut out[h]);
+                    out[g].extend(more);
+                    out[g].sort_unstable();
+                    out.remove(h);
+                    joined = true;
+                    break 'search;
+                }
+            }
+        }
+        if !joined {
+            break;
+        }
+    }
+    out.sort_by_key(|g| g[0]);
+    out
+}
+
+fn link_of(pair: &Pair, a: usize, b: usize) -> Link {
+    Link { a, b, rel: pair.rel, pivot: pair.pivot, lever: pair.lever, info: pair.info, firm: false }
+}
+
+/// The stored relative pose of neighbours, only in the directions their surface does not hold.
+fn weak_link(pair: &Pair, a: usize, b: usize, stored: Pose, mm: f64) -> Option<Link> {
+    let mut info: M6 = [[0.0; 6]; 6];
+    for (d, _) in &pair.directions[..pair.weak] {
+        let v: V6 = std::array::from_fn(|k| if k < 3 { d[k] * pair.lever } else { d[k] });
+        add_outer(&mut info, &v, 1.0 / (mm * mm));
+    }
+    mirror(&mut info);
+    (pair.weak > 0).then_some(Link { a, b, rel: stored, pivot: pair.pivot, lever: pair.lever, info, firm: true })
+}
+
+/// A link's information about its frames as a motion in the world about `middle`.
+fn in_world(l: &Link, poses: &[Pose], middle: DVec3) -> M6 {
+    let j: [V6; 6] = std::array::from_fn(|k| {
+        let mut x = [0.0; 6];
+        x[k] = 1.0;
+        let (turn, shift) = (DVec3::new(x[0], x[1], x[2]), DVec3::new(x[3], x[4], x[5]));
+        let back = poses[l.b].q.conjugate();
+        let r = poses[l.b].apply(l.pivot) - middle;
+        let (t, v) = (back * turn, back * (shift + turn.cross(r)));
+        [t.x, t.y, t.z, v.x, v.y, v.z]
+    });
+    std::array::from_fn(|r| std::array::from_fn(|c| (0..6).map(|a| (0..6).map(|b| j[r][a] * l.info[a][b] * j[c][b]).sum::<f64>()).sum()))
+}
+
+/// How far a surface `lever` mm around the pivot moves between two poses of a frame, mm.
+pub(crate) fn moved_mm(from: &Pose, to: &Pose, pivot: DVec3, lever: f64) -> f64 {
+    let x = to.then(&from.inverse()).small_of(from.apply(pivot));
+    let turn = DVec3::new(x[0], x[1], x[2]).length() * lever;
+    turn.hypot(DVec3::new(x[3], x[4], x[5]).length())
+}
+
+fn unchanged(stored: &[StoredFrame], reason: &str) -> Report {
+    Report {
+        decision: Decision::Unchanged(reason.into()),
+        poses: stored.iter().map(|f| f.data.pose).collect(),
+        set_aside: vec![false; stored.len()],
+        moved: false,
+        groups: Vec::new(),
+        holdout: None,
+        links: LinkCounts::default(),
+        free: Vec::new(),
+    }
+}
+
+/// What the steps found and how long they took, for diagnosis.
+#[derive(Clone, Debug)]
+pub struct Trace {
+    pub lines: Vec<String>,
+    start: std::time::Instant,
+}
+
+impl Default for Trace {
+    fn default() -> Self {
+        Self { lines: Vec::new(), start: std::time::Instant::now() }
+    }
+}
+
+impl Trace {
+    fn say(&mut self, line: String) {
+        self.lines.push(format!("{:6.1} s  {line}", self.start.elapsed().as_secs_f64()));
+    }
+}
+
+/// Checks a finished pass. See the crate's text for what it does and when it refuses.
+pub fn refine_pass(stored: &[StoredFrame], s: &Settings, cancel: &AtomicBool) -> Result<Report, Cancelled> {
+    refine_pass_traced(stored, s, cancel, &mut Trace::default())
+}
+
+pub fn refine_pass_traced(stored: &[StoredFrame], s: &Settings, cancel: &AtomicBool, trace: &mut Trace) -> Result<Report, Cancelled> {
+    let refuse = |reason: &str| Ok(unchanged(stored, reason));
+    if stored.iter().any(|f| !f.data.discarded && !f.data.keyframe) {
+        return refuse("This pass holds frames that were placed by markers or laser lines, and only passes placed by shape or colour can be checked.");
+    }
+    let kept: Vec<usize> = (0..stored.len()).filter(|&i| !stored[i].data.discarded).collect();
+    if kept.len() < s.min_frames {
+        return refuse("The pass has too few stored frames to check them against each other.");
+    }
+    if kept.iter().filter(|&&i| stored[i].data.view.is_none()).count() * 10 > kept.len() {
+        return refuse("The pass was saved without the free space its frames saw, so contradictions cannot be found.");
+    }
+    let frames: Vec<Frame> = kept.par_iter().map(|&i| Frame::new(stored[i].data)).collect();
+    let poses: Vec<Pose> = kept.iter().map(|&i| Pose::of(&stored[i].data.pose)).collect();
+    let pass = Pass { stored, kept, frames, poses, s, cancel };
+    run(&pass, trace)
+}
+
+fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
+    let s = pass.s;
+    let n = pass.frames.len();
+    let mut counts = LinkCounts::default();
+    let mut poses = pass.poses.clone();
+    let mut links: Vec<Link> = Vec::new();
+    let mut parts: Vec<Vec<usize>> = Vec::new();
+    // The second round finds the partners the first solution brings together.
+    let mut done: Vec<(usize, usize)> = Vec::new();
+    for round in 0..2 {
+        let near = pass.neighbours(&poses);
+        let mut pairs = pass.choose(&near);
+        pairs.retain(|p| done.binary_search(p).is_err());
+        pass.cancelled()?;
+        trace.say(format!("round {round}: {} pairs chosen", pairs.len()));
+        let found = pass.register(&poses, &pairs)?;
+        trace.say(format!("round {round}: registered"));
+        for (&(a, b), pair) in pairs.iter().zip(&found) {
+            let Some(pair) = pair else { continue };
+            counts.ambiguous += usize::from(pair.rival >= s.pair.rival_quality);
+            if pair.sound(&s.pair) {
+                counts.sound += 1;
+                links.push(link_of(pair, a, b));
+                if b == a + 1 {
+                    links.extend(weak_link(pair, a, b, pass.rel(&pass.poses, a, b), s.weak_mm));
+                }
+            }
+        }
+        counts.tried += pairs.len();
+        done.extend(&pairs);
+        done.sort_unstable();
+
+        // Solve each part that hangs together, its first frame held.
+        let linked: Vec<(usize, usize)> = links.iter().filter(|l| !l.firm).map(|l| (l.a, l.b)).collect();
+        for part in groups(n, &linked).into_iter().filter(|p| p.len() > 1) {
+            let mut free = vec![false; n];
+            part[1..].iter().for_each(|&i| free[i] = true);
+            let inside = |i: usize| part.binary_search(&i).is_ok();
+            let own: Vec<Link> = links.iter().filter(|l| inside(l.a) && inside(l.b)).cloned().collect();
+            pass.cancelled()?;
+            let Some(solved) = solve(&poses, &free, &own, &s.cuts, pass.cancel) else {
+                pass.cancelled()?;
+                continue;
+            };
+            poses = solved.poses;
+        }
+        let agreeing: Vec<(usize, usize)> = links.iter().filter(|l| !l.firm && agrees(l, &poses, s)).map(|l| (l.a, l.b)).collect();
+        counts.agreeing = agreeing.len();
+        parts = groups(n, &agreeing);
+        trace.say(format!("round {round}: {} pairs, {} links, {} agreeing, parts {:?}", pairs.len(), links.len(), agreeing.len(), parts.iter().map(|p| (p[0], p.len())).collect::<Vec<_>>()));
+    }
+    finish(pass, poses, links, parts, counts, trace)
+}
+
+fn agrees(l: &Link, poses: &[Pose], s: &Settings) -> bool {
+    let cut = s.cuts.last().copied().unwrap_or(1.0);
+    (cut * cut / (cut * cut + l.chi2(poses))).powi(2) >= s.agreeing
+}
+
+/// Decides about the groups, proves the poses on hidden links, and writes the report.
+fn finish(pass: &Pass, solved: Vec<Pose>, links: Vec<Link>, parts: Vec<Vec<usize>>, counts: LinkCounts, trace: &mut Trace) -> Result<Report, Cancelled> {
+    let s = pass.s;
+    let n = pass.frames.len();
+    let points = |frames: &[usize]| -> usize { frames.iter().map(|&i| pass.stored[pass.kept[i]].data.points.len()).sum() };
+    let all_points = points(&(0..n).collect::<Vec<_>>());
+    let mut report = unchanged(pass.stored, "");
+    report.links = counts;
+    let group = |frames: &[usize], verdict: Verdict| {
+        let at = |i: usize| {
+            let f = &pass.stored[pass.kept[i]];
+            (f.session, f.number, f.time_ms)
+        };
+        Group { frames: frames.iter().map(|&i| pass.kept[i]).collect(), first: at(frames[0]), last: at(*frames.last().expect("a group has frames")), points: points(frames), verdict }
+    };
+    let refuse = |mut report: Report, reason: &str| {
+        let all: Vec<usize> = (0..n).collect();
+        report.groups = vec![group(&all, Verdict::NotChecked(reason.into()))];
+        report.decision = Decision::Unchanged(reason.into());
+        Ok(report)
+    };
+    let Some(main_at) = (0..parts.len()).max_by_key(|&g| (points(&parts[g]), std::cmp::Reverse(g))) else {
+        return refuse(report, "The pass has too few stored frames to check them against each other.");
+    };
+    let main = parts[main_at].clone();
+    if main.len() < s.min_frames.min(n / 4).max(3) {
+        return refuse(report, "Too few frames share enough shape to check the scan.");
+    }
+
+    // Does the shape hold the main part in every direction?
+    let agreeing: Vec<&Link> = links.iter().filter(|l| !l.firm && agrees(l, &solved, s)).collect();
+    let mut free_frames = 0;
+    let mut free_turn = 0;
+    for &i in &main {
+        let own: Vec<&&Link> = agreeing.iter().filter(|l| l.a == i || l.b == i).collect();
+        if own.is_empty() {
+            free_frames += 1;
+            continue;
+        }
+        let middle = own.iter().map(|l| solved[l.b].apply(l.pivot)).sum::<DVec3>() / own.len() as f64;
+        let lever = own.iter().map(|l| l.lever).sum::<f64>() / own.len() as f64;
+        let mut sum: M6 = [[0.0; 6]; 6];
+        for l in own {
+            let m = in_world(l, &solved, middle);
+            for r in 0..6 {
+                for c in 0..6 {
+                    let scale = |k: usize| if k < 3 { 1.0 / lever } else { 1.0 };
+                    sum[r][c] += m[r][c] * scale(r) * scale(c);
+                }
+            }
+        }
+        let (values, vectors) = eigen(&sum);
+        if values[0] * s.pair.max_held_mm * s.pair.max_held_mm < 1.0 {
+            free_frames += 1;
+            free_turn += usize::from(DVec3::new(vectors[0][0], vectors[0][1], vectors[0][2]).length_squared() > 0.5);
+        }
+    }
+    trace.say(format!("main {} frames, {free_frames} with a free direction ({free_turn} turning)", main.len()));
+    if free_frames > 0 {
+        report.free.push(format!(
+            "{free_frames} of {} frames can {} without changing their fit.",
+            main.len(),
+            if free_turn * 2 >= free_frames { "turn" } else { "slide" }
+        ));
+    }
+    if free_frames as f64 > s.max_free * main.len() as f64 {
+        let reason = if free_turn * 2 >= free_frames {
+            "The shape does not hold the scan: the part looks the same when it turns, so wrong turns cannot be told from right ones."
+        } else {
+            "The shape does not hold the scan: the surface can slide along itself, so wrong places cannot be told from right ones."
+        };
+        return refuse(report, reason);
+    }
+
+    // Every other group against the main part. A group's own solution hangs on its first frame, so
+    // it is judged where it was stored, seen from the main part's own first frame.
+    let mut poses = pass.poses.clone();
+    let shift = pass.poses[main[0]].then(&solved[main[0]].inverse());
+    for &i in &main {
+        poses[i] = shift.then(&solved[i]);
+    }
+    poses[main[0]] = pass.poses[main[0]];
+    let mut aside: Vec<(usize, String)> = Vec::new();
+    let mut verdicts: Vec<Verdict> = vec![Verdict::Main; parts.len()];
+    for (g, part) in parts.iter().enumerate() {
+        if g == main_at {
+            continue;
+        }
+        pass.cancelled()?;
+        let e = pass.between(&poses, part, &main);
+        // The main part as it was stored: its own drift must not condemn a group that fitted.
+        let stored = pass.between(&pass.poses, part, &main);
+        trace.say(format!("part at {} ({}): {} pairs, through {:.3} of {}, quality {:.2}; stored {:.3} / {:.2}", part[0], part.len(), e.pairs, e.conflict(), e.judged, e.quality(), stored.conflict(), stored.quality()));
+        verdicts[g] = if e.judged >= s.min_judged && e.conflict() > s.contradict_through {
+            aside.push((g, String::new()));
+            Verdict::SetAside(format!("Its frames lie where the rest of the scan saw free space ({:.0} % of the compared points).", 100.0 * e.conflict()))
+        } else if e.judged >= s.min_judged && e.conflict() <= s.agree_through && e.quality() >= s.agree_quality {
+            Verdict::NotChecked("It fits the rest of the scan, but too little shape holds its exact place.".into())
+        } else {
+            Verdict::NotChecked("Too little surface is shared with the rest of the scan to tell.".into())
+        };
+    }
+    let lost: usize = aside.iter().map(|(g, _)| points(&parts[*g])).sum();
+    if lost as f64 > s.max_set_aside * all_points as f64 {
+        return refuse(report, "The scan falls into parts that contradict each other, and none is clearly the right one.");
+    }
+
+    // New poses only if they predict hidden links better.
+    let inside = |i: usize| main.binary_search(&i).is_ok();
+    let own: Vec<Link> = links.iter().filter(|l| inside(l.a) && inside(l.b) && (l.firm || agrees(l, &solved, s))).cloned().collect();
+    let moves: Vec<f64> = main.iter().map(|&i| moved_mm(&pass.poses[i], &poses[i], pass.frames[i].centre.as_dvec3(), 50.0)).collect();
+    let largest = moves.iter().copied().fold(0.0, f64::max);
+    let mut why = "Nothing to improve: the frames already fit each other.";
+    if largest > s.min_move_mm {
+        pass.cancelled()?;
+        let h = holdout(&pass.poses, &poses, &main, &own, s, pass.cancel).ok_or(Cancelled)?;
+        trace.say(format!("largest move {largest:.2} mm, hold-out {h:?}"));
+        report.moved = h.better(s);
+        report.holdout = Some(h);
+        why = "No clear gain: new places for the frames did not predict hidden frames better.";
+    }
+    if !report.moved {
+        poses = pass.poses.clone();
+    }
+    for (i, &k) in pass.kept.iter().enumerate() {
+        if report.moved && inside(i) && i != main[0] {
+            report.poses[k] = poses[i].to_transform();
+        }
+    }
+    for (g, _) in &aside {
+        for &i in &parts[*g] {
+            report.set_aside[pass.kept[i]] = true;
+        }
+    }
+    report.groups = parts.iter().zip(verdicts).map(|(p, v)| group(p, v)).collect();
+    report.decision = if report.moved || !aside.is_empty() { Decision::Changed } else { Decision::Unchanged(why.into()) };
+    Ok(report)
+}

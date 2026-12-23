@@ -1,0 +1,139 @@
+//! The proof that new poses are better: links they have not seen are predicted better.
+//!
+//! The residual of links used in a solution always falls. So blocks of neighbouring frames are
+//! hidden (neighbours share the same error), the rest is solved without them, each hidden frame is
+//! placed by one half of its links to the rest, and the other half is predicted. "Before" does the
+//! same on the stored poses, with the same links and the same weights.
+
+use crate::graph::{solve, Link};
+use crate::math::{Pose, V6};
+use crate::refine::Settings;
+use rayon::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const SHORT_BLOCK: usize = 5;
+const LONG_BLOCKS: usize = 4;
+/// Every this many short blocks one is hidden at a time.
+const SHORT_EVERY: usize = 5;
+
+/// Errors of predicted links, mm on the surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Predicted {
+    pub links: usize,
+    pub before_median: f64,
+    pub before_p95: f64,
+    pub after_median: f64,
+    pub after_p95: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HoldOut {
+    /// Blocks of five frames hidden.
+    pub short: Predicted,
+    /// A quarter of the pass hidden.
+    pub long: Predicted,
+}
+
+impl Predicted {
+    fn of(mut pairs: Vec<(f64, f64)>) -> Self {
+        let n = pairs.len();
+        if n == 0 {
+            return Self::default();
+        }
+        let at = |q: f64| ((n - 1) as f64 * q).round() as usize;
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (before_median, before_p95) = (pairs[at(0.5)].0, pairs[at(0.95)].0);
+        pairs.sort_by(|a, b| a.1.total_cmp(&b.1));
+        Self { links: n, before_median, before_p95, after_median: pairs[at(0.5)].1, after_p95: pairs[at(0.95)].1 }
+    }
+
+    fn better(&self, s: &Settings) -> bool {
+        self.links >= 10 && self.after_median <= s.gain_median * self.before_median && self.after_p95 <= s.gain_p95 * self.before_p95
+    }
+
+    fn not_worse(&self) -> bool {
+        self.after_median <= self.before_median * 1.02 && self.after_p95 <= self.before_p95 * 1.02
+    }
+}
+
+impl HoldOut {
+    pub fn better(&self, s: &Settings) -> bool {
+        self.short.better(s) && if self.long.links >= 10 { self.long.better(s) } else { self.long.not_worse() }
+    }
+}
+
+/// A link's error in its held directions, mm on the surface.
+fn miss_mm(l: &Link, poses: &[Pose]) -> f64 {
+    let x = l.residual(poses);
+    let y: V6 = std::array::from_fn(|k| if k < 3 { x[k] * l.lever } else { x[k] });
+    // Only what the link holds: directions without information carry none of its error.
+    let held = crate::pair::held_projection(&l.info, l.lever, &y);
+    held.iter().map(|v| v * v).sum::<f64>().sqrt()
+}
+
+/// Compares `before` and `after` on hidden links of the `frames` (sorted). `None` when cancelled.
+pub fn holdout(before: &[Pose], after: &[Pose], frames: &[usize], links: &[Link], s: &Settings, cancel: &AtomicBool) -> Option<HoldOut> {
+    let n = frames.len();
+    let mut jobs: Vec<(bool, Vec<usize>)> = Vec::new();
+    for first in 0..SHORT_EVERY {
+        jobs.push((false, (0..n).filter(|k| (k / SHORT_BLOCK) % SHORT_EVERY == first).map(|k| frames[k]).collect()));
+    }
+    for q in 0..LONG_BLOCKS {
+        jobs.push((true, (0..n).filter(|k| k * LONG_BLOCKS / n == q).map(|k| frames[k]).collect()));
+    }
+    let results: Vec<(bool, Vec<(f64, f64)>)> = jobs
+        .par_iter()
+        .map(|(long, hidden)| {
+            let mut out = Vec::new();
+            if cancel.load(Ordering::Relaxed) {
+                return (*long, out);
+            }
+            let is_hidden = |i: usize| hidden.binary_search(&i).is_ok();
+            let rest: Vec<Link> = links.iter().filter(|l| !is_hidden(l.a) && !is_hidden(l.b)).cloned().collect();
+            let mut free = vec![false; before.len()];
+            let shown: Vec<usize> = frames.iter().copied().filter(|i| !is_hidden(*i)).collect();
+            shown[1..].iter().for_each(|&i| free[i] = true);
+            let Some(solved) = solve(after, &free, &rest, &s.cuts[s.cuts.len() - 1..], cancel) else {
+                return (*long, out);
+            };
+            for &h in hidden {
+                let own: Vec<&Link> = links.iter().filter(|l| !l.firm && ((l.a == h && !is_hidden(l.b)) || (l.b == h && !is_hidden(l.a)))).collect();
+                if own.len() < 2 {
+                    continue;
+                }
+                for half in 0..2 {
+                    let part = |keep: usize| own.iter().enumerate().filter(move |(k, _)| k % 2 == keep).map(|(_, l)| (*l).clone());
+                    let place: Vec<Link> = part(half).collect();
+                    let mut only = vec![false; before.len()];
+                    only[h] = true;
+                    let mut miss = [0.0; 2];
+                    let mut each: Vec<[f64; 2]> = part(1 - half).map(|_| miss).collect();
+                    let mut ok = true;
+                    for (at, poses) in [before, &solved.poses].into_iter().enumerate() {
+                        let mut poses = poses.to_vec();
+                        // Both start where the links put the frame, not at a place one side favours.
+                        let l = &place[0];
+                        poses[h] = if l.a == h { poses[l.b].then(&l.rel) } else { poses[l.a].then(&l.rel.inverse()) };
+                        let Some(p) = solve(&poses, &only, &place, &[1e6], cancel) else {
+                            ok = false;
+                            break;
+                        };
+                        for (k, l) in part(1 - half).enumerate() {
+                            each[k][at] = miss_mm(&l, &p.poses);
+                        }
+                        miss[at] = 0.0;
+                    }
+                    if ok {
+                        out.extend(each.iter().map(|m| (m[0], m[1])));
+                    }
+                }
+            }
+            (*long, out)
+        })
+        .collect();
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let of = |want: bool| Predicted::of(results.iter().filter(|r| r.0 == want).flat_map(|r| r.1.iter().copied()).collect());
+    Some(HoldOut { short: of(false), long: of(true) })
+}
