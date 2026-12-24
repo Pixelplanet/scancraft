@@ -10,15 +10,71 @@ timing. Run 5 tried a matrix-driver classification change and one further grid-l
 both were reverted. The final verification uses the strict driver, so the known target misses
 still fail.
 
-## Independent-review addendum (current run)
+## Independent-review addendum (current status, 2026-12-24)
 
 An independent review found that several proof claims were stronger than the harness supported.
 The unrecorded-setup percentages were computed over zero points, and supplied normals came from
-exact hit normals plus noise rather than estimation from measured points. The target table above
-is therefore historical, not current proof; the affected rows are marked here until replacement
-measurements land. Direct regressions also reproduce whole removal of a 1 mm sheet and false
-refusal of a large 3 mm plate when the pass lies 0.3–0.6 mm low. See the final run report for the
-fixed cases and any remaining open findings.
+exact hit normals plus noise rather than estimation from measured points. The historical target
+table above is therefore not current proof.
+
+Fixes already pushed in this review series include explicit matrix seeds (`SETUP_SEEDS`), f64
+small-angle measurement, normals estimated from the noisy depth images, opposite-side pass views
+with nonempty unrecorded-surface denominators, pivot-relative correction limits, held-direction
+refusal limits, invalid-normal filtering, nearly-placeholder normal detection, result counts and
+check state on every exit, and full-cloud poison/cancel diagnostics. Flat-board and round-
+turntable regressions pass without the former false refusals.
+
+**Not all review findings are fixed.** Direct regressions still reproduce whole removal of a
+1 mm sheet without a warning and false refusal of a large 3 mm plate when the pass lies low.
+With estimated normals, the strict seed-1 matrix has substantial classification and correction
+failures; the earlier wall and unrecorded-setup percentages must not be quoted as current
+results. The sideways 1 mm reach beside a recorded block and the visible-feature wrong-setup
+check also remain open. Layer-tracking, multi-start, histogram, patch-guard and reduced-reach
+experiments were measured and reverted because they either left the original failure or broke
+other targets. Details and exact counts are in the run-9 review addendum below. The library is
+not wired into the app; these are reasons not to use it as an automatic Clean operation yet.
+
+### Run-9 review addendum
+
+| review point | status at `a633196` | measured evidence |
+|---|---|---|
+| setup-1 thin sheet | **Open, reproduced** | 100x36x1 mm, noise 0.05, Low: 10,852 of 10,928 top points removed; correction z = -0.499 mm, reported noise 0.734 mm, `refused = None` (`/tmp/review9-current-sheet-red.log`). |
+| setup-2 low large plate | **Open, reproduced** | 120x80x3 mm, noise 0.15, Low: pass 0.5/0.3 mm low refused with invented 2.50/2.70 mm offsets; pass 0.3/0.5 mm high lost 68/67 of 20,023 top points (`/tmp/review9-current-plate-red.log`). |
+| setup-3 flat fit drift | Fixed for tested regressions | Flat-board and round-turntable tests over seeds 1–3 and both noises pass; worst held rotation 0.0116°, displacement within 0.0055 mm of the known shift. |
+| setup-4 origin-relative limit | Fixed | Correction is judged at the matched pivot; the 350 mm map-frame regression passes. |
+| setup-5 true normals in harness | Harness fixed; targets **open** | Normals are now estimated from noisy depth images. The strict matrix is red; no replacement “walls 100%” claim is made. |
+| setup-6 zero unrecorded denominator | Harness fixed; targets **open** | Opposite-side views give nonempty denominators and empty sets fail. Estimated-normal classification still loses unrecorded points in measured cases. |
+| setup-7 visible features / wrong setup | **Open** | A full-cloud foot-contradiction prototype refused the mirrored setup but accepted a 3 mm shift (181/3,269 = 5.54% contradicted feet); the correct close-up had 35/397 = 8.82%. A 5% threshold refused the correct setup and 10% accepted the shift, so it was reverted. |
+| setup-8 missing/placeholder normals | Fixed for tested regressions | Nearly-placeholder clouds are rejected and the missing-normal -z tests pass; this is not a proof for every imported cloud. |
+| setup-9 sideways block reach | **Open** | `tang_cap = search_slack_mm = 1.0 mm` still permits the reported strip. Reducing it to 0.35 mm lowered recorded removal to 88.77%; patch guards also regressed recorded removal. |
+| setup-10 matrix seeds | Fixed | Seeds come from `SETUP_SEEDS`; missing seeds fail instead of silently running 1–3. |
+| setup-11 weak poison/cancel tests | Diagnostics added; classification **open** | Full-cloud poison and second-thread cancel tests exist, but poison diagnostics remain ignored while the underlying classification targets are red. |
+| setup-12 NaN disables check | Fixed | Invalid normals are excluded from the dominant-normal sums; the poisoned-normal wrong-setup regression passes. |
+| setup-13 angle resolution | Fixed | Quaternion vector-part asin in f64 resolves the 0.03° target. |
+| setup-14 result/API/probe | Partly fixed | Counts/check state are reported on every exit and probe cancellation is propagated. The find-correction/flag-points API split is not done. New `refusal_probe_is_bounded_and_cancellable` passes without a library change: synthetic refusal 0.193–0.227 s, rendered 206,477-point refusal 0.943 s, cancel reported correctly (`a633196`). The review's 76.6 s case did not reproduce on current HEAD. |
+
+Negative fit experiments in this continuation (all reverted):
+
+| experiment | result |
+|---|---|
+| Fixed-band residual-layer tracking | Low-noise sheet improved to 0/10,928 top points removed and noise 0.055 mm, but the high-noise sheet still lost 45 points; strict seed 1 became 105/108 failing, worst recorded removal 19.50% (`/tmp/review9-mode-matrix2.log`). |
+| Five z starts selected by residual scale | Low-plate refusals worsened and the sheet was unchanged (`/tmp/review9-multi-plate3.log`). |
+| Bin-mode and largest-gap ambiguity refusal | Missed real layers or would refuse ordinary plates; not adopted. |
+| Visible-feature coverage/foot contradictions | Correct-close-up and shifted-setup contradiction ranges overlap; not adopted. |
+
+No target, threshold, reserved seed or existing test was loosened. Seeds 4–6 were not used for
+these experiments.
+
+Final verification on the documented tree (`a633196`, before the documentation-only commit):
+
+| command | outcome |
+|---|---|
+| `cargo test --release -j 4 -p scancraft-fusion -p scancraft-synth -- --skip discovery` | **Exit 101.** Fusion lib 61/61 passed; setup integration 21 passed, 1 failed, 4 ignored. `classification_targets_hold_across_parts_noises_and_visibilities` failed immediately: Box, noise 0.05, offset 0.3 mm, Full, seed 1 kept only 8,160 of 8,263 unrecorded setup points. The remaining `correction_within_target_when_the_whole_setup_is_seen` passed. Synth did not run in that combined invocation after the fusion failure. |
+| `cargo test --release -j 4 -p scancraft-synth -- --skip discovery` | Exit 0: 34 passed, 0 failed, 2 ignored; separate `align_two_face` target 0 passed, 1 ignored. |
+
+The red fusion result is intentional evidence of the open review findings, not a loosened or
+skipped test. Seeds 4–6 were not run after these changes; running them now would not turn the
+known seed-1 failures into a passing final check.
 
 ## What was built
 

@@ -1000,3 +1000,13 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   measurements are in progress; the earlier classification summary is not current proof. The
   matrix now requires explicit `SETUP_SEEDS`, and its old rotation metric uses an f64 vector-part
   angle that resolves the 0.03 degree target (`87665d7`).
+- 2026-12-24 (agent pool, review-fix continuation, branch `agent/j-20261224-083528-f594`) —
+  Remove-setup review status corrected through `a633196`: explicit seeds, f64 angles,
+  estimated-normal inputs, nonempty unrecorded denominators, pivot/held-direction limits,
+  invalid/placeholder normal handling, result state and flat-board/turntable regressions are
+  pushed. **Not ready for app integration:** the 1 mm sheet removal and low 3 mm plate refusal
+  still reproduce, the estimated-normal matrix is red, and sideways block reach and visible-
+  feature wrong-setup detection remain open. Layer/multi-start/histogram/patch experiments were
+  reverted for regressions. A refusal-probe regression measured 0.943 s on 206,477 points with
+  correct cancellation. Exact evidence and negative results:
+  `docs/reports/2026-12-24-remove-setup.md` run-9 addendum; open-issues §4.9.

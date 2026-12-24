@@ -1459,7 +1459,16 @@ built on the simulator, §4.10). Two additions for later:
   denominator was zero, so those two claims were not proven. Direct review regressions also show
   a 1 mm sheet can be removed whole and a large 3 mm plate can be falsely refused when the pass
   lies low. These findings are being fixed and re-measured; do not rely on the earlier summary as
-  current proof.
+  current proof. **Status at `a633196`: not ready for app integration.** The thin-sheet and
+  low-plate regressions still fail, the estimated-normal matrix is red, and the sideways block
+  reach and visible-feature wrong-setup check remain open. Layer-tracking, multi-start,
+  histogram, patch-guard and reduced-reach experiments were measured and reverted for regressions.
+  Fixes already pushed cover explicit seeds, f64 angles, estimated-normal inputs, nonempty
+  unrecorded denominators, pivot/held-direction limits, invalid/placeholder normals, result state,
+  and flat-board/turntable drift regressions. A new refusal-probe test measured 0.943 s for a
+  rendered 206,477-point refusal and correct cancellation; the find-correction/flag-points API
+  split is still open. See the run-9 addendum in `docs/reports/2026-12-24-remove-setup.md` for
+  exact counts and negative results.
   Open: 21 of 108 Low-visibility (20 %) cases per seed miss the held-direction correction
   target (measure b). Run 4 tested three fix families (~16 configs on seeds 1-3): noise-floor
   ICP stop (net zero), soft assignment of the fit's matching (21 -> 15 failing at best, but
