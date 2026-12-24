@@ -53,7 +53,8 @@ const FLAT_MM: f32 = 0.35;
 const MAX_TILT_DEG: f32 = 3.0;
 const TILT_CELL_MM: f32 = 4.0;
 /// From this share of the plane's outer edge with a wall under it on it may be the face of a plate:
-/// the pass is kept whole and says so ([`Unsure::PlateEdge`]). From `PLATE_WALLED` on it is taken
+/// the pass is kept whole and says so ([`Unsure::PlateEdge`]). (A real table fades out up to 1.5 mm low
+/// at the border of the scan: what faces up there is no wall.) From `PLATE_WALLED` on it is taken
 /// for one (plates scanned alone show 84 % and more, a slab with parts of its edge in view 57 %).
 const MAX_EDGE_WALLED: f32 = 0.4;
 const PLATE_WALLED: f32 = 0.7;
@@ -378,7 +379,8 @@ fn judge(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, plane: 
     let size = cfg.silhouette_cell_mm;
     let mut e = PlaneEvidence { plane: Some(plane), ..Default::default() };
     let mut on: Vec<usize> = Vec::new();
-    let (mut covered, mut wall): (HashSet<[i32; 2]>, HashSet<[i32; 2]>) = (HashSet::new(), HashSet::new());
+    // (`side`: the wall without what may be the table itself, sagging at its edge.)
+    let [mut covered, mut wall, mut side]: [HashSet<[i32; 2]>; 3] = Default::default();
     let (mut in_range, mut close) = (0usize, 0usize);
     for (i, p) in points.iter().enumerate().filter(|(_, p)| usable(**p)) {
         let h = plane.height_of(*p);
@@ -394,7 +396,11 @@ fn judge(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, plane: 
             covered.insert(flat.cell(*p, size));
         } else {
             if h > -WALL_DEPTH_MM {
-                wall.insert(flat.cell(*p, size));
+                let cell = flat.cell(*p, size);
+                wall.insert(cell);
+                if h <= -cfg.plane_band_mm || normal(i).length_squared() < 0.25 || !faces(normal(i), up) {
+                    side.insert(cell);
+                }
             }
             e.below_points += (h < -cfg.plane_band_mm) as usize;
         }
@@ -412,7 +418,9 @@ fn judge(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, plane: 
     let region: HashSet<[i32; 2]> = on.iter().map(|&i| flat.cell(points[i], size)).collect();
     let edge: Vec<[i32; 2]> = region.iter().copied().filter(|&c| ring(c).any(|n| !region.contains(&n) && !covered.contains(&n))).collect();
     e.boundary_cells = edge.len();
-    e.walled = edge.iter().filter(|&&c| ring(c).any(|n| wall.contains(&n))).count() as f32 / edge.len().max(1) as f32;
+    let share = |of: &HashSet<[i32; 2]>| edge.iter().filter(|&&c| ring(c).any(|n| of.contains(&n))).count() as f32 / edge.len().max(1) as f32;
+    e.walled = share(&wall);
+    let sided = share(&side);
     let level = e.flat_share >= MIN_FLAT && tilt(points, &flat, &on) < MAX_TILT_DEG;
     let clear = level
         && on.len() >= cfg.min_support_points
@@ -420,7 +428,7 @@ fn judge(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, plane: 
         && sectors >= MIN_SECTORS
         && !cut_deletes_its_body(points, normals, &plane, MARGIN_MM);
     log::debug!(
-        "clear table: {} ({} points on it, {:.2} beyond the piece in {sectors} of 16 directions, flat {:.2}, walled {:.2} of {} cells, {kept} kept)",
+        "clear table: {} ({} points on it, {:.2} beyond the piece in {sectors} of 16 directions, flat {:.2}, walled {:.2} ({sided:.2} without the table's own edge) of {} cells, {kept} kept)",
         if clear { "yes" } else { "no" },
         on.len(),
         e.outside_share(),
@@ -429,7 +437,7 @@ fn judge(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, plane: 
         e.boundary_cells
     );
     let walled = |share: f32| e.boundary_cells >= MIN_WALL_CELLS && e.walled >= share;
-    if !clear || walled(MAX_EDGE_WALLED) {
+    if !clear || walled(MAX_EDGE_WALLED) && sided >= MAX_EDGE_WALLED {
         return Err(Refused { edge_only: clear && e.walled < PLATE_WALLED, plate: level && walled(PLATE_WALLED), evidence: e });
     }
     let (noise, sign) = noise_and_sign(points, normals, &plane, &on);
@@ -470,6 +478,8 @@ fn noise_and_sign(points: &[Vec3], normals: Option<&[Vec3]>, plane: &SupportPlan
 /// - An exclude click on the face or side of a raised plate takes that face for the table: what lies at
 ///   or below it goes, and the object is what stands on it. That holds for the connected piece
 ///   clicked, and what stands on it; every other piece of the object stays as it was.
+/// - An exclude click on something that stands on a raised plate takes that thing alone (a second part on
+///   the turntable); the plate and what else stands on it stay.
 /// - An exclude click on the table itself says nothing new (the table is gone anyway).
 /// - A keep click on something the table takes away says the table is wrong: `None`, the older
 ///   route decides.
@@ -479,7 +489,11 @@ pub(super) fn with_clicks(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &Segme
     let (auto, table, foot) = match verdict {
         Verdict::Table(t) => (isolate(points, normals, cfg, &Seeds::default(), t.clone()), Some(t.clone()), Some(t.table.plane)),
         Verdict::Whole(e, why, lower) => (keep_whole(points, Some(e), why), None, lower),
-        Verdict::Plate(e) => return plate_with_clicks(points, cfg, seeds, e),
+        // A click on that plate or on what stands on it says that it is no part: a board without its desk.
+        Verdict::Plate(e) => match plate_with_clicks(points, cfg, seeds, e) {
+            Some(c) => return Some(c),
+            None => (keep_whole(points, Some(e), Unsure::RaisedPlate), None, None),
+        },
         Verdict::Unclear => return None,
     };
     let evidence = auto.plane?;
@@ -489,8 +503,19 @@ pub(super) fn with_clicks(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &Segme
     // Per clicked piece: what is clicked with it, and the lowest face clicked (the one everything on it
     // stands on; the others go with it).
     let mut plates: BTreeMap<usize, (Vec<usize>, SupportPlane)> = BTreeMap::new();
+    // What goes of the things clicked that stand on a raised plate.
+    let mut gone = vec![false; points.len()];
     for s in &seeds.negative {
         let on_object = hit(s).filter(|&i| auto.segmentation.labels[i] == SegmentLabel::Object);
+        // A thing on the turntable goes alone: the turntable connects it with the part, whose own height says
+        // nothing about it.
+        let raised = auto.unsure == Some(Unsure::RaisedPlate);
+        if let Some(thing) = on_object.filter(|_| raised).and_then(|i| pieces.on_plate(points, normals, cfg, i, table.is_none().then_some(base), foot)) {
+            for i in thing {
+                gone[i] = true;
+            }
+            continue;
+        }
         let face = on_object.and_then(|i| {
             let (h, flat) = (base.height_of(points[i]), normals.is_none_or(|n| faces(n[i], base.normal)));
             let piece = pieces.at(points, i)?;
@@ -519,6 +544,16 @@ pub(super) fn with_clicks(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &Segme
             None => {}
         }
     }
+    // "Not this" where nothing else is left of the object: the next one on the table.
+    let finish = |mut c: Checked, gone: &[bool]| {
+        for (l, _) in c.segmentation.labels.iter_mut().zip(gone).filter(|(_, g)| **g) {
+            *l = SegmentLabel::Other;
+        }
+        match &table {
+            Some(clear) if seeds.positive.is_empty() && c.segmentation.count(SegmentLabel::Object) == 0 => isolate(points, normals, cfg, seeds, clear.clone()),
+            _ => c,
+        }
+    };
     // Keep clicks: on the part's lowest rows or right beside it they mean the part; on what goes
     // with the table they say the table is wrong.
     let table_wrong = |clear: &ClearTable, stays: &dyn Fn(usize) -> bool| {
@@ -527,7 +562,7 @@ pub(super) fn with_clicks(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &Segme
         rest.positive.iter().any(|s| hit(s).is_none_or(at_table) && kept.nearest(points, *s, NEAR_MM).is_none())
     };
     if let (true, Some(clear)) = (plates.is_empty(), &table) {
-        return (!table_wrong(clear, &|_| false)).then(|| isolate(points, normals, cfg, &rest, clear.clone()));
+        return (!table_wrong(clear, &|_| false)).then(|| finish(isolate(points, normals, cfg, &rest, clear.clone()), &gone));
     }
     // The pieces no click touched stay, whatever was clicked beside them.
     let excluded: HashSet<usize> = rest.negative.iter().filter_map(|s| pieces.at(points, hit(s)?)).collect();
@@ -535,13 +570,23 @@ pub(super) fn with_clicks(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &Segme
     let stays: Vec<bool> = (0..pieces.members.len()).map(|c| !clicked.contains(&c) && !excluded.contains(&c) && (table.is_some() || pieces.is_object(points, c, foot, cfg))).collect();
     let stay_at = |i: usize| auto.segmentation.labels[i] == SegmentLabel::Object && pieces.at(points, i).is_some_and(|c| stays[c]);
     // Without a table and a plate the pieces clicked go; where that is everything the older route decides.
-    let mut out = (plates.is_empty() && rest.positive.is_empty() && stays.contains(&true)).then(|| Checked { segmentation: Segmentation { labels: vec![SegmentLabel::Other; points.len()], support: None }, plane: Some(evidence), unsure: auto.unsure });
+    // (Keep clicks alone choose, which is for the older route as well; beside a thing that goes they agree with what stays.)
+    let mut out = (plates.is_empty() && (rest.positive.is_empty() || gone.contains(&true)) && stays.contains(&true)).then(|| Checked { segmentation: Segmentation { labels: vec![SegmentLabel::Other; points.len()], support: None }, plane: Some(evidence), unsure: auto.unsure });
     for (stack, face) in plates.into_values() {
         // On this plate: the object but for the pieces that stay and the other plates clicked. What was left
         // out of the object at first comes in only with a keep click.
         let mine: HashSet<usize> = stack.into_iter().collect();
+        // The things clicked go when something else stands there; the only one is the part, whatever of it was clicked.
+        let standing: Vec<usize> = (0..points.len()).filter(|&i| pieces.of[i].is_some_and(|c| mine.contains(&c)) && face.height_of(points[i]) >= MARGIN_MM).collect();
+        if standing.iter().any(|&i| gone[i]) {
+            let (thing, sizes) = linked_pieces(points, &standing, cfg.cut_link_mm.max(0.05));
+            let clicked: HashSet<usize> = standing.iter().zip(&thing).filter(|(i, _)| gone[**i]).map(|(_, t)| *t).collect();
+            if !(0..sizes.len()).any(|t| !clicked.contains(&t) && sizes[t] >= cfg.min_object_points) {
+                standing.iter().for_each(|&i| gone[i] = false);
+            }
+        }
         let not_here = |i: usize| pieces.of[i].map_or(rest.positive.is_empty(), |c| stays[c] || clicked.contains(&c) && !mine.contains(&c));
-        let above: Vec<usize> = (0..points.len()).filter(|&i| usable(points[i]) && face.height_of(points[i]) >= MARGIN_MM && !not_here(i)).collect();
+        let above: Vec<usize> = (0..points.len()).filter(|&i| usable(points[i]) && !gone[i] && face.height_of(points[i]) >= MARGIN_MM && !not_here(i)).collect();
         let on: Vec<usize> = (0..points.len()).filter(|&i| usable(points[i]) && face.height_of(points[i]).abs() <= BAND_MM && !not_here(i) && normals.is_none_or(|n| faces(n[i], face.normal))).collect();
         let (noise, sign) = noise_and_sign(points, normals, &face, &on);
         let table = KnownTable::around(face, MARGIN_MM, on.iter().map(|&i| points[i]));
@@ -586,9 +631,29 @@ pub(super) fn with_clicks(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &Segme
             }
         }
         // The table under all of them, when it is known.
-        out.segmentation.support = table.map(|t| t.table.plane);
+        out.segmentation.support = table.as_ref().map(|t| t.table.plane);
     }
-    Some(out)
+    Some(finish(out, &gone))
+}
+
+/// Clicks never empty a pass: the connected pieces with a keep click, or without one every piece but the
+/// ones excluded. `None` when that leaves nothing. (Two plates scanned without a table: their common
+/// top is no table.)
+pub(super) fn pieces_clicked(points: &[Vec3], cfg: &SegmentConfig, seeds: &Seeds) -> Option<Checked> {
+    let all: Vec<usize> = (0..points.len()).filter(|&i| usable(points[i])).collect();
+    let (piece, _) = linked_pieces(points, &all, cfg.cut_link_mm.max(0.05));
+    let grid = PointGrid::new(points, all.iter().copied(), 1.5);
+    let hit = |s: &[Vec3]| s.iter().filter_map(|s| all.binary_search(&grid.nearest(points, *s, SEED_REACH_MM)?).ok()).map(|k| piece[k]).collect::<HashSet<usize>>();
+    let out = hit(&seeds.negative);
+    // A piece that was excluded too says nothing about the others.
+    let keep: HashSet<usize> = hit(&seeds.positive).difference(&out).copied().collect();
+    let mut labels = vec![SegmentLabel::Other; points.len()];
+    let mut kept = 0;
+    for (&i, _) in all.iter().zip(&piece).filter(|(_, c)| !out.contains(c) && (keep.is_empty() || keep.contains(c))) {
+        labels[i] = SegmentLabel::Object;
+        kept += 1;
+    }
+    (kept >= cfg.min_object_points).then_some(Checked { segmentation: Segmentation { labels, support: None }, plane: None, unsure: None })
 }
 
 /// Outline on the base plane, middle there, and lowest height over it (but for 1 %).
@@ -646,6 +711,26 @@ impl Pieces {
         (0..self.members.len()).filter(|c| !stack.contains(c) && 20 * self.members[*c].iter().filter(|&&i| part_of(i)).count() >= 19 * self.members[*c].len()).collect()
     }
 
+    /// What a click on point `i` takes away when `i` stands on a raised plate of its piece (`plate` when that is
+    /// known, else the lowest one): the points connected with `i` above that plate, or, where `i` is the
+    /// face or side of a smaller plate with something on it, those up to its face.
+    fn on_plate(&self, points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, i: usize, plate: Option<SupportPlane>, foot: Option<SupportPlane>) -> Option<Vec<usize>> {
+        let c = self.of[i]?;
+        let mut labels = self.labels(points.len(), &[c]);
+        let plate = plate.or_else(|| lowest_plate(points, normals, &labels, &foot?, false).or_else(|| raised_plate(points, normals, &labels, &foot?, None)))?;
+        let above: Vec<usize> = self.members[c].iter().copied().filter(|&k| plate.height_of(points[k]) >= MARGIN_MM).collect();
+        let (label, _) = linked_pieces(points, &above, cfg.cut_link_mm.max(0.05));
+        let clicked = label[above.binary_search(&i).ok()?];
+        let thing: Vec<usize> = above.into_iter().zip(label).filter(|(_, l)| *l == clicked).map(|(k, _)| k).collect();
+        labels.fill(SegmentLabel::Other);
+        thing.iter().for_each(|&k| labels[k] = SegmentLabel::Object);
+        let h = plate.height_of(points[i]);
+        let side = || lowest_plate(points, normals, &labels, &plate, true).filter(|f| h < plate.height_of(f.point) + MARGIN_MM);
+        let flat = normals.is_none_or(|n| faces(n[i], plate.normal));
+        let face = if flat { raised_plate(points, normals, &labels, &plate, Some(h)).or_else(side) } else { side() };
+        Some(thing.into_iter().filter(|&k| face.is_none_or(|f| f.height_of(points[k]) < MARGIN_MM)).collect())
+    }
+
     /// Without a confirmed table: whether piece `c` is an object, not a crumb or a strip of that table.
     fn is_object(&self, points: &[Vec3], c: usize, foot: Option<SupportPlane>, cfg: &SegmentConfig) -> bool {
         let m = &self.members[c];
@@ -662,8 +747,7 @@ impl Pieces {
 }
 
 /// Clicks on a pass that holds a plate alone: everything stays but the loose pieces excluded. `None`
-/// (the older route, where the plate may be the table) when a click excludes the plate itself or
-/// keeps something that stands on it.
+/// when a click excludes the plate itself or something on it, or keeps something that stands on it.
 fn plate_with_clicks(points: &[Vec3], cfg: &SegmentConfig, seeds: &Seeds, e: PlaneEvidence) -> Option<Checked> {
     let plane = e.plane?;
     let all: Vec<usize> = (0..points.len()).filter(|&i| usable(points[i])).collect();

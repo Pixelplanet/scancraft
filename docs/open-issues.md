@@ -69,9 +69,9 @@ is kept for its details, with items 1 and 8 superseded.
    [align-consistency report](reports/2026-12-02-align-consistency.md).
 6. **Automatic isolation** finds flat parts on a table and names a turntable or board under the part
    (2026-12-23, [report](reports/2026-12-23-isolate-flat.md)). Left: clutter closer than 1.5 mm to the
-   part joins it, clutter larger than the part is taken
-   instead, a plate whose side was not seen can still be taken for a table without a note: §2.5, §2.8
-   item 4, §2.9 item 4.
+   part joins it (a Shift+click on it then takes the part too), clutter larger than the part is taken
+   instead, a plate whose side was not seen can still be taken for a table without a note, and without a
+   table the largest piece is a guess (with a note when over a quarter is left out): §2.5, §2.8 item 4, §2.9 item 4, report §13.
 7. **Live AI masking in the Scan stage + fast 512 / cached post-scan AI Segment (`agent/ai-live-mask`, 2026-12-06):**
    Tested end-to-end on real GPU (`AMD Radeon(TM) 890M Graphics`, DirectML) and simulator/test projects (`reports/2026-12-06-ai-live-mask.md`). Fixed Turntable `NoDepth` bug, added pose-warping + Z-buffer occlusion check + separable age erosion + 800 ms lag cap (`1024-fp32` `0.0%` leak across all 7 simulator scenarios; `512-mem2-fp16` `110–121 ms/f`, `0.0%` leak on Vase orbit & turntable), wired GitHub pre-release `ai-models-sam21-v1` `.tar.gz` downloads (`1024 + mem2-fp16 + mem2-fp32` + ORT/DirectML `"about 600 MB"` default, `mem4` on request, exact size + SHA-256 + same-volume staging + atomic swap, Hugging Face fallback for `1024 px`), cached variant selection & file mtimes (`90.6×` inspect speedup, `2.5–2.8 s` warm loads), recorded `pass-<id>/live_mask.bin` with deterministic `--replay-pass` replay, added vision-encoder feature caching (`4.8×`–`12.8×` faster follow-up clicks), background keyframe decode, click queueing, live-mask seeding, 512/1024 toggle, and Propagate All Cancel + progress. Still open: POP 4 hardware scan with colour enabled, and host-depth modes (VCSEL/Hybrid/Laser; design documented): §3.4, §4.6.
 8. **USB: phase 3 is built and merged (Full-field HD on Windows, with a scripted app run over
@@ -866,7 +866,10 @@ point; later merges raised it, see the latest report's test counts).
    ([isolate-flat](reports/2026-12-23-isolate-flat.md)); Plane Cut is unchanged, so its points above stay
    open. Open for the new route: clutter closer than 1.5 mm to the part, clutter larger than the
    part, a small flange with a hub and bosses or a plate over 180 cm² whose side was not seen (both cut
-   without a note), a part crossed by an unseen strip wider than 10 mm or running along a flank.
+   without a note), a part crossed by an unseen strip wider than 10 mm or running along a flank. From the
+   check on private scans (report §13): an exclude click wins over a later keep click on the same piece;
+   turntable passes with smeared surroundings stay whole and need a click; passes of 3-5 million points
+   take 15-32 s on a loaded PC (3-7 s before the new route).
 5. **Evaluation coverage and the scanner guide** ([eval-coverage](reports/2026-12-03-eval-coverage.md),
    [scanner guide](reports/2026-12-03-scanner-guide.md)). New: Plane Cut join scenes
    (`cut_join_shell`, `cut_join_table`; `synth_plane_cut` 16 → 18 passes) and the Align All

@@ -13408,6 +13408,101 @@ pub(crate) mod tests {
         assert!(!app.passes[1].is_cleaned() && app.passes[1].layer.len() == total);
     }
 
+    /// The tool's own path, one click after another: excluding a second flat piece never costs the part, on a
+    /// turntable and on a table where the two were joined across a strip the scan does not show.
+    #[test]
+    fn exclude_clicks_on_a_second_flat_piece_leave_the_part_whole() {
+        let p3 = |p: [f32; 3], n: [f32; 3]| Point3D::new(p).with_normal(n);
+        let n = |len: f32| (len / 0.8).round() as i32;
+        // A box from z0 to z1 seen from above, or an upright cylinder round (x, y); the part with a boss.
+        let block = |c: &mut Vec<Point3D>, [x0, x1, y0, y1]: [f32; 4], z0: f32, z1: f32, hole: Option<[f32; 3]>| {
+            for i in 0..=n(x1 - x0) {
+                for j in 0..=n(y1 - y0) {
+                    let (x, y) = (x0 + 0.8 * i as f32, y0 + 0.8 * j as f32);
+                    if hole.is_none_or(|[a, b, r]| (x - a).hypot(y - b) > r) {
+                        c.push(p3([x, y, z1], [0.0, 0.0, 1.0]));
+                    }
+                }
+            }
+            for k in 0..=n(z1 - z0) {
+                let z = (z0 + 0.8 * k as f32).min(z1);
+                (0..=n(x1 - x0)).map(|i| x0 + 0.8 * i as f32).for_each(|x| c.extend([p3([x, y0, z], [0.0, -1.0, 0.0]), p3([x, y1, z], [0.0, 1.0, 0.0])]));
+                (0..=n(y1 - y0)).map(|j| y0 + 0.8 * j as f32).for_each(|y| c.extend([p3([x0, y, z], [-1.0, 0.0, 0.0]), p3([x1, y, z], [1.0, 0.0, 0.0])]));
+            }
+        };
+        let round = |c: &mut Vec<Point3D>, [x, y, r]: [f32; 3], z0: f32, z1: f32, top: &dyn Fn(f32, f32) -> bool| {
+            for k in 0..n(std::f32::consts::TAU * r) {
+                let (sin, cos) = (0.8 * k as f32 / r).sin_cos();
+                (0..=n(z1 - z0)).for_each(|h| c.push(p3([x + r * cos, y + r * sin, z0 + 0.8 * h as f32], [cos, sin, 0.0])));
+            }
+            for i in -n(r)..=n(r) {
+                for j in -n(r)..=n(r) {
+                    let (dx, dy) = (0.8 * i as f32, 0.8 * j as f32);
+                    if dx.hypot(dy) <= r && top(x + dx, y + dy) {
+                        c.push(p3([x + dx, y + dy, z1], [0.0, 0.0, 1.0]));
+                    }
+                }
+            }
+        };
+        let inside = |[x0, x1, y0, y1]: [f32; 4], x: f32, y: f32| (x0..=x1).contains(&x) && (y0..=y1).contains(&y);
+        for disc in [true, false] {
+            // On the disc 7 mm apart; on the table 6 mm, and the strip between them not seen.
+            let z = if disc { 20.0 } else { 0.0 };
+            let (part, other) = ([-50.0, 5.0, -25.0, 25.0], if disc { [12.0, 45.0, -25.0, 25.0] } else { [11.0, 45.0, -25.0, 25.0] });
+            let mut own = Vec::new();
+            block(&mut own, part, z, z + 4.0, Some([-22.0, 0.0, 8.0]));
+            round(&mut own, [-22.0, 0.0, 8.0], z + 4.0, z + 14.0, &|_, _| true);
+            let mut second = Vec::new();
+            block(&mut second, other, z, z + 4.0, None);
+            let mut rest = Vec::new();
+            let free = |x: f32, y: f32| !inside(part, x, y) && !inside(other, x, y);
+            if disc {
+                round(&mut rest, [0.0, 0.0, 75.0], 0.0, z, &free);
+            }
+            for i in 0..275 {
+                for j in 0..275 {
+                    let (x, y) = (-110.0 + 0.8 * i as f32, -110.0 + 0.8 * j as f32);
+                    if if disc { x.hypot(y) > 75.5 } else { free(x, y) } {
+                        rest.push(p3([x, y, 0.0], [0.0, 0.0, 1.0]));
+                    }
+                }
+            }
+            let seen = |p: &Point3D| disc || !((5.0 - 0.4..=11.0 + 0.4).contains(&p.position[0]) && p.position[1].abs() < 32.0);
+            own.retain(seen);
+            second.retain(seen);
+            rest.retain(seen);
+            let (parts, seconds) = (own.len(), second.len());
+            let cloud: Vec<Point3D> = own.into_iter().chain(second).chain(rest).collect();
+            let auto = isolation::segment(&cloud.iter().map(|p| (p.position.into(), p.normal.into())).collect::<Vec<_>>(), None).unsure;
+            assert_eq!(auto, Some(if disc { scancraft_fusion::Unsure::RaisedPlate } else { scancraft_fusion::Unsure::Joined }), "disc {disc}");
+            let mut app = app();
+            let moved = scancraft_align::rigid(glam::Quat::from_rotation_y(2.1), glam::Vec3::new(30.0, -45.0, 12.0));
+            add_fixed_pass(&mut app, 1, cloud, moved);
+            app.open_tool(Tool::IsolateObject);
+            finish_job(&mut app);
+            let kept = |app: &ScanCraftApp| {
+                let (seg, _) = app.object_picking.as_ref().and_then(|o| o.result.clone()).expect("a result");
+                let share = |r: std::ops::Range<usize>| r.clone().filter(|&i| seg.labels[i] == scancraft_fusion::SegmentLabel::Object).count() as f32 / r.len() as f32;
+                [share(0..parts), share(parts..parts + seconds)]
+            };
+            let at = |x: f32, y: f32, z: f32| moved.to_mat4().transform_point3(glam::Vec3::new(x, y, z));
+            let step = |app: &mut ScanCraftApp, p: glam::Vec3, keep: bool| {
+                app.add_object_pick(p, keep);
+                finish_job(app);
+                kept(app)
+            };
+            let k = step(&mut app, at(30.0, 15.0, z + 4.0), false);
+            assert!(k[0] >= 0.99 && k[1] <= 0.25, "disc {disc}: the second piece excluded: {k:?}");
+            let k = step(&mut app, at(-40.0, 18.0, z + 4.0), true);
+            assert!(k[0] >= 0.99 && k[1] <= 0.25, "disc {disc}: and the part kept: {k:?}");
+            // The turntable, or a miss on the table.
+            let k = step(&mut app, if disc { at(0.0, 60.0, z) } else { at(0.0, 80.0, 0.0) }, false);
+            assert!(k[0] >= 0.99 && k[1] <= 0.02, "disc {disc}: and the plate under them excluded: {k:?}");
+            app.run_tool(Tool::IsolateObject);
+            assert!(app.passes[0].is_cleaned() && app.passes[0].layer.len() as f32 >= 0.99 * parts as f32, "disc {disc}: {} of {parts}", app.passes[0].layer.len());
+        }
+    }
+
     #[test]
     fn connecting_and_stopping_a_capture_start_the_live_preview_on_their_own() {
         // The camera views and the live AI mask show the scanner working without a click.

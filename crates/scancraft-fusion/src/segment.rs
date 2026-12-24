@@ -224,7 +224,8 @@ pub enum Unsure {
     /// under it looks the same as a table.
     OnlyThePlane,
     /// Another piece was nearly as good a choice for the object (without seeds): a clean part
-    /// of several pieces, or a second object on the table.
+    /// of several pieces, or a second object on the table. Also when no table was found and more
+    /// than `UNSURE_LEFT_OUT` of the pass was left out all the same.
     CloseCall,
     /// A flat piece lying on the table was taken for the object (a plate), and a piece that is not
     /// flat was left out: a mat or board beside the part looks the same.
@@ -266,6 +267,13 @@ pub const UNSURE_WALLED: f32 = 0.4;
 /// The best piece must beat the best piece left out by this factor in size for the choice to be
 /// sure (a size ratio; the app's `isolation::UNSURE_MARGIN` is a score ratio after a cut).
 const CLOSE_CALL_SIZE_RATIO: f32 = 1.5;
+/// Without a table the largest piece is a guess: with more than this share of the points outside it
+/// (a second object, or a table that could not be told from one) it is not taken silently.
+const UNSURE_LEFT_OUT: f32 = 0.25;
+/// ...and when a piece with at least this share of its points stands inside it (`left_inside`), by at least
+/// this share of its size from every side, the pass stays whole.
+const INSIDE_SHARE: f32 = 0.01;
+const INSIDE_DEPTH: f32 = 0.15;
 /// A flat piece lying on the support plane is taken as the object (a plate on the table), but
 /// marked unsure when a piece that is not flat and not part of it has at least this share of its
 /// size: it may be the part, and the flat piece a mat or board beside it.
@@ -304,6 +312,15 @@ pub fn whole_by_default(unsure: Option<Unsure>, kept: usize, total: usize) -> bo
 pub fn segment_object_checked(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, seeds: Option<&Seeds>, up_hint: Option<Vec3>) -> Checked {
     let none = Seeds::default();
     let seeds = seeds.unwrap_or(&none);
+    let found = checked(points, normals, cfg, seeds, up_hint);
+    // "Not this" is not "nothing", and "this" is something.
+    if !(seeds.positive.is_empty() && seeds.negative.is_empty()) && found.segmentation.count(SegmentLabel::Object) == 0 {
+        return clear_table::pieces_clicked(points, cfg, seeds).unwrap_or(found);
+    }
+    found
+}
+
+fn checked(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, seeds: &Seeds, up_hint: Option<Vec3>) -> Checked {
     let normals = normals.filter(|n| n.len() == points.len());
     let up = up_hint.and_then(|u| u.try_normalize());
     let clear = clear_table::find(points, normals, cfg, up);
@@ -360,8 +377,40 @@ pub fn segment_object_checked(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &S
         );
     }
     let whole = split(points, normals, cfg, seeds, None);
-    let unsure = (whole.margin < CLOSE_CALL_SIZE_RATIO).then_some(Unsure::CloseCall).or(whole.joined.then_some(Unsure::Joined));
+    let clicked = !seeds.positive.is_empty() || !seeds.negative.is_empty();
+    if !clicked && left_inside(points, &whole.segmentation.labels, cfg) {
+        return keep_whole(points, evidence, Unsure::CloseCall);
+    }
+    let (kept, seen) = (whole.segmentation.count(SegmentLabel::Object), points.iter().filter(|p| usable(**p)).count());
+    let much_left_out = !clicked && kept > 0 && ((seen - kept) as f32) > UNSURE_LEFT_OUT * seen as f32;
+    let unsure = (whole.margin < CLOSE_CALL_SIZE_RATIO || much_left_out).then_some(Unsure::CloseCall).or(whole.joined.then_some(Unsure::Joined));
     Checked { segmentation: whole.segmentation, plane: evidence, unsure }
+}
+
+/// Whether a piece that was left out stands inside the kept one. In a turntable pass the still surroundings
+/// are smeared to a ring with far more points than the object in its middle.
+fn left_inside(points: &[Vec3], labels: &[SegmentLabel], cfg: &SegmentConfig) -> bool {
+    let axes: Vec<Vec3> = (0..27).map(|k| Vec3::new((k / 9 - 1) as f32, (k / 3 % 3 - 1) as f32, (k % 3 - 1) as f32)).skip(14).map(Vec3::normalize).collect();
+    let mut reach = vec![(f32::INFINITY, f32::NEG_INFINITY); axes.len()];
+    let (mut kept, mut out) = (0, Vec::new());
+    for (i, p) in points.iter().enumerate().filter(|(_, p)| usable(**p)) {
+        if labels[i] != SegmentLabel::Object {
+            out.push(i);
+            continue;
+        }
+        kept += 1;
+        for (r, a) in reach.iter_mut().zip(&axes) {
+            let h = a.dot(*p);
+            *r = (r.0.min(h), r.1.max(h));
+        }
+    }
+    let (label, sizes) = linked_pieces(points, &out, cfg.cut_link_mm.max(0.05));
+    let mut centre = vec![Vec3::ZERO; sizes.len()];
+    out.iter().zip(&label).for_each(|(&i, &c)| centre[c] += points[i] / sizes[c] as f32);
+    let least = cfg.min_object_points.max((INSIDE_SHARE * kept as f32) as usize);
+    // Well inside: not beside a flat face, where a slab of a few directions reaches past the surface.
+    let inside = |c: Vec3| axes.iter().zip(&reach).all(|(a, r)| (a.dot(c) - r.0).min(r.1 - a.dot(c)) > INSIDE_DEPTH * (r.1 - r.0));
+    (0..sizes.len()).any(|c| sizes[c] >= least && inside(centre[c]))
 }
 
 /// The whole pass as the object, with the reason.
@@ -1391,6 +1440,9 @@ fn choose_on_table(points: &[Vec3], above: &[usize], cfg: &SegmentConfig, seeds:
 /// Connected pieces of the points `subset` (indices into `points`): points closer than `link`
 /// are linked. Returns each subset point's piece id (ids in order of their first point) and the
 /// pieces' sizes.
+///
+/// The points are sorted by cell and neighbouring cells found by walking that order: a pass of a few million
+/// points spent a minute on looking up the 62 neighbours of every cell in a hash map.
 fn linked_pieces(points: &[Vec3], subset: &[usize], link: f32) -> (Vec<usize>, Vec<usize>) {
     fn root(parent: &mut [usize], mut i: usize) -> usize {
         while parent[i] != i {
@@ -1399,48 +1451,59 @@ fn linked_pieces(points: &[Vec3], subset: &[usize], link: f32) -> (Vec<usize>, V
         }
         i
     }
-    let n = subset.len();
-    let mut parent: Vec<usize> = (0..n).collect();
     // Cells whose diagonal is just under `link`: all points of a cell are one piece, and two cells
     // are linked by the first pair found.
     let cell = link * 0.577;
-    let mut cells: VoxelMap<Vec<u32>> = VoxelMap::default();
-    for (k, &i) in subset.iter().enumerate() {
-        let list = cells.entry(voxel_key(points[i], cell)).or_default();
-        if let Some(&first) = list.first() {
-            let (a, b) = (root(&mut parent, k), root(&mut parent, first as usize));
-            parent[a.max(b)] = a.min(b);
+    let mut order: Vec<([i32; 3], usize)> = subset.iter().enumerate().map(|(k, &i)| (voxel_key(points[i], cell), k)).collect();
+    order.sort_unstable();
+    let sorted: Vec<Vec3> = order.iter().map(|&(_, k)| points[subset[k]]).collect();
+    // Per cell its key and where its points start in `sorted`; per subset point its cell.
+    let mut cells: Vec<([i32; 3], usize)> = Vec::new();
+    let mut cell_of = vec![0usize; subset.len()];
+    for (at, &(key, k)) in order.iter().enumerate() {
+        if cells.last().is_none_or(|c| c.0 != key) {
+            cells.push((key, at));
         }
-        list.push(k as u32);
+        cell_of[k] = cells.len() - 1;
     }
+    let inside = |c: usize| &sorted[cells[c].1..cells.get(c + 1).map_or(sorted.len(), |next| next.1)];
+    let mut parent: Vec<usize> = (0..cells.len()).collect();
     let r2 = link * link;
-    // Half of the neighbours (the other half sees this cell as its neighbour).
-    let half: Vec<[i32; 3]> = (-2..=2).flat_map(|x| (-2..=2).flat_map(move |y| (-2..=2).map(move |z| [x, y, z]))).filter(|d| *d > [0, 0, 0]).collect();
-    for (c, list) in &cells {
-        for d in &half {
-            let Some(other) = cells.get(&[c[0].saturating_add(d[0]), c[1].saturating_add(d[1]), c[2].saturating_add(d[2])]) else { continue };
-            let (a, b) = (root(&mut parent, list[0] as usize), root(&mut parent, other[0] as usize));
-            if a == b {
-                continue;
+    // Half of the neighbours (the other half sees this cell as its neighbour), the nearest columns first: they
+    // link most cells, and linked ones need no look at their points.
+    let mut columns: Vec<[i32; 2]> = (0..=2).flat_map(|x| (-2..=2).map(move |y| [x, y])).filter(|c| *c >= [0, 0]).collect();
+    columns.sort_by_key(|c| c[0] * c[0] + c[1] * c[1]);
+    for [dx, dy] in columns {
+        let from = if [dx, dy] == [0, 0] { 1 } else { -2 };
+        let mut next = 0;
+        for c in 0..cells.len() {
+            let [x, y, z] = cells[c].0;
+            let (column, lowest, highest) = ([x.saturating_add(dx), y.saturating_add(dy)], z.saturating_add(from), z.saturating_add(2));
+            while next < cells.len() && cells[next].0 < [column[0], column[1], lowest] {
+                next += 1;
             }
-            if list.iter().any(|&k| other.iter().any(|&m| points[subset[m as usize]].distance_squared(points[subset[k as usize]]) < r2)) {
-                parent[a.max(b)] = a.min(b);
+            for (o, _) in cells[next..].iter().enumerate().take_while(|(_, (k, _))| [k[0], k[1]] == column && k[2] <= highest) {
+                let (a, b) = (root(&mut parent, c), root(&mut parent, next + o));
+                if a != b && inside(c).iter().any(|p| inside(next + o).iter().any(|q| p.distance_squared(*q) < r2)) {
+                    parent[a.max(b)] = a.min(b);
+                }
             }
         }
     }
-    let mut id: HashMap<usize, usize> = HashMap::new();
-    let mut label = vec![0usize; n];
+    let mut id: Vec<usize> = vec![usize::MAX; cells.len()];
     let mut sizes = Vec::new();
-    for (k, l) in label.iter_mut().enumerate() {
-        let r = root(&mut parent, k);
-        let next = id.len();
-        let piece = *id.entry(r).or_insert(next);
-        if piece == sizes.len() {
-            sizes.push(0);
-        }
-        sizes[piece] += 1;
-        *l = piece;
-    }
+    let label = cell_of
+        .into_iter()
+        .map(|c| {
+            let r = root(&mut parent, c);
+            if id[r] == usize::MAX {
+                id[r] = sizes.len();
+                sizes.push(0);
+            }
+            sizes[id[r]] += 1;
+            id[r]
+        })
+        .collect();
     (label, sizes)
 }
 

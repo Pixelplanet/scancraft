@@ -532,7 +532,8 @@ pub fn unsure_text(u: Unsure, whole: bool) -> &'static str {
         // Not reached by the default (an unsure plane keeping under half the pass keeps all of it),
         // kept for a mask that was cut by hand.
         (Unsure::OnlyThePlane, false) => "Not sure: only a plane is left out, it may be the part's own base",
-        (Unsure::CloseCall, _) => "Not sure: another piece was nearly as good a choice",
+        (Unsure::CloseCall, true) => "Not sure which piece is the object, so Merge takes the whole pass. Click the object in Isolate Object",
+        (Unsure::CloseCall, false) => "Not sure which piece is the object: another one may be it",
         // The disc and the part are one piece: a flange with a hub has the same shape.
         (Unsure::RaisedPlate, _) => "The object stands on a raised plate, which is kept. If it is a turntable or board and not the part's own base, Shift+click it in Isolate Object to remove it",
         (Unsure::BareTable, _) => "Cut from a flat surface no larger than a part. If that is the part's own plate, take it back with Isolate Object",

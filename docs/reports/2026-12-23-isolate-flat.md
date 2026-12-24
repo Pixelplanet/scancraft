@@ -271,7 +271,7 @@ is; that file holds the old rule's answer, which this job corrects, so it is com
 
 ## 10. Changes needed in files this job may not touch
 
-**Applied on 2026-12-24**, with the texts brought up to the final state. The list below is kept as it was.
+**Applied on 2026-12-24** (section 13), with the texts brought up to the final state. The list below is kept as it was.
 
 **One test fails on this branch and needs a new expectation**:
 `plane_cut_keeps_the_flat_plate_the_import_isolation_misses` in `crates/scancraft-synth/src/tests.rs`. It
@@ -511,3 +511,52 @@ least one test. One mutant survives: the order of the notes in the older route.
 
 New options of `isolate_truth`: `--piece-clicks`, and 29 scenes in `cases.rs` (`pair_*`, `steep_*`, `bossed_table_*`,
 `ribbed_table_5`, `hub_table_*`, `flange_*`).
+
+## 13. Own click scenes and private real scans
+
+Checked on 2026-12-24 on the merged branch, old (`dev`, 46057e88) against new, with scenes written for this
+check and 52 private scans (38 of up to 0.7 million points, 14 turntable passes of 3-5.6 million). The scans
+have no exact truth: they were judged by counts, by comparing the masks and by pictures of 39 of them.
+
+**Faults found and fixed** (tests in `tests/clear.rs` and in the app):
+
+| Fault | Before | Now |
+| --- | --- | --- |
+| Shift+click on a second flat piece on a **turntable or board**, 60 random scenes, 171 clicks | 27 clicks cost a part that was there (`dev`: 46) | 0 |
+| The same without a desk in view, or a click that would empty the pass | everything gone | only the clicked piece goes |
+| A real table that sags 0.5-1.5 mm at the border of the scan | whole pass, "a plate's side shows" (`dev` isolated it) | isolated, the same mask as `dev` |
+| Turntable pass with the still surroundings smeared to a ring round the object, 14 scans | ring kept and **object dropped**, 11 without a note (as on `dev`) | whole pass with a note; one click on the object isolates it (tried on 2) |
+| No table found and more than a quarter of the pass left out, 9 scans | no note (as on `dev`) | the same mask, with the note |
+| Run time on the turntable passes | 75-150 s (4 timed) | 15-32 s (`dev` 3.4-7 s) |
+
+- **The rules:** a click on something that stands on a kept plate takes that alone, and the plate only when it
+  is clicked itself; clicks empty a pass only when every piece of it was excluded. What lies up to 1.5 mm under the plane and faces up is
+  the table's own edge, unless the plane is walled without it too. Without a table, a left-out piece
+  with 1 % of the kept points that stands well inside the kept piece keeps the pass whole (`left_inside`).
+- **Run time:** nearly all of it was `linked_pieces`, which looked up 62 neighbour cells per cell in a hash
+  map. It now walks a sorted list; the pieces are the same. The PC was shared and loaded, so the times
+  only compare with each other.
+
+**Real scans, new against `dev`:** no scan loses part surface that `dev` kept. The few hundred points that go in
+addition (at most 438 in a scan) lie on the table plane, median height within 0.1 mm, beside the part. Eight
+scans that `dev` cut stay whole with a note, which costs one click where `dev` was right. On the five of them that
+were tried, one keep click gives the mask of `dev` (3), 1 % more than it, or the object without the desk `dev` kept.
+
+**Still open:**
+
+- **Pieces closer than 1.5 mm are one piece:** an exclude click on one of two touching plates takes most of the
+  part with it (0-86 % left; `dev` 0 %). Clean paints it red.
+- **An exclude click wins over a later keep click on the same piece;** only Undo Pick takes it back (as on `dev`).
+- **Without a table the largest piece is still a guess.** It has a note when more than a quarter is left out, but the
+  choice can be wrong: a desk box instead of the object on the turntable, or one of two boxes.
+- **A pass without normals** whose table is not found is one piece: an exclude click takes everything (as on `dev`).
+- **A frame with a block on it, larger than the part inside:** one click on the frame leaves the block, a second one on the
+  block gives the part (`dev`: the first click).
+- **Two blocks of the same height without a table** lose their top faces, with a note (as on `dev`).
+- **A table with legs** (four thin posts under a plate) keeps 79 % with a note; `dev` kept it whole.
+
+**Checks:** fusion 93 tests, the app's isolation, Clean and Plane Cut tests (96) and the changed `scancraft-synth` test pass,
+also the reopen test on the real shell scans. Five new tests in `tests/clear.rs` and one through the app's
+click path; all six fail on the version before this check. Masks and notes of the synthetic catalogue, seeds
+1-30 and the hand-made cases (172 passes) are the same as before it. No whole suites, no window opened;
+Make Solid was not run again, as the masks of the three shell scans did not change.
