@@ -959,6 +959,16 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   - **Stored marker map**: the turntable's working volume waits for the first pose on the map. When the
     scanner stood elsewhere than at the map capture it was set up at a guessed place and cut the part
     (benchmark case `global-true-table-normal`, seed 1: coverage 22 -> 100 %).
+- 2026-12-24 (agent pool, branch `agent/j-20261224-120333-dc47`, run 6) — **Window-close review
+  fixed** (`217f9b5`, report §7): the scanner tests' window now runs as eframe 0.36.2 does
+  (logic then ui in one pass when visible, logic only when minimised, events cleared after each
+  pass, CancelClose honoured), which showed four faults the hand-set close requests hid: one
+  click on the idle app did nothing and left it shut down (the next close dropped unsaved passes
+  without asking), a minimised window's close was lost (only restored, no question), a quit after
+  a failed disconnect skipped the 'Check the Scanner' question, and a minimised app did not end
+  for an installer or a quit under way. Fixed in `logic`/`begin_quit`/`ui`; 8 new tests, each
+  failing without its fix (rule off: 12 of 21 scanner tests fail). App suite 726 passed. No
+  scanner, no Windows here.
 - 2026-12-24 (agent pool, branch `agent/j-20261224-120333-dc47`) — **Second review of the
   start/stop/close fixes** (`docs/reports/2026-12-23-audit-fix-device.md` §6): the alert on every
   stage and for a preview's stop, an unconfirmed stop belongs to its scanner, minimised-window

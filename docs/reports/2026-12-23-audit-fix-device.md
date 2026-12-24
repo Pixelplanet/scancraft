@@ -182,3 +182,43 @@ rerunning the test. No scanner, no Windows here, as above.
 
 The normal start and stop messages are unchanged: `request_sequence_tests.rs` still compares with the
 recorded fixture `tests/fixtures/request_sequences.txt`, which was not recorded again.
+
+## 7. Window-close review (2026-12-24, run 6)
+
+An independent review of the window close (commit 1327a21, run on Windows with a fake scanner; a
+second reader confirmed every finding) found four faults. All four are fixed in `217f9b5`, each
+with a test that fails without the fix. No scanner and no Windows here: the tests drive the app's
+window through a harness that follows eframe 0.36.2 (`wgpu_integration.rs`) — `logic` and then
+`ui` in the same pass when the window is visible, only `logic` (no egui pass) when it is
+minimised, the window's events cleared after every pass, `CancelClose` honoured, a `Close` command
+coming back as a close event of a later pass, and the window manager restoring a window the app
+asked to be restored. The old tests set the close request by hand and could not see these faults;
+the two minimised-close tests now run through the harness without setting the request a second
+time.
+
+| Finding | Fault | Fix | Test (fails without the fix) |
+|---|---|---|---|
+| scanner-1 (high) | One click on the idle app (no scanner connected) did nothing: `logic` cancelled the close of the visible window too, and `begin_quit` set `shut_down` without asking the window to close. The app stayed open, shut down; the next close dropped unsaved passes without the question; an installer's end request and 'Quit Without Saving' left the window open | `logic` cancels only a hidden window's close; `begin_quit`'s nothing-to-do branch sends `Close` (a second `Close` in a pass that already closes does no harm) | `one_click_closes_the_idle_app`, `a_close_after_a_swallowed_first_click_still_asks`, `quit_without_saving_closes_the_idle_app`, `an_installer_end_request_closes_the_idle_app` |
+| scanner-3 (medium) | Closing a minimised window only restored it: the close event is lost between the logic-only pass and the next drawn pass (eframe clears the events; the next input's viewport information replaces the old), so no question and no quit | The request is remembered (`close_asked_hidden`); the next drawn pass asks the window to close again (`send_close`), so the normal flow runs with a real close event — calling the close flow directly would set `shut_down` without closing (the scanner-1 trap) | `a_close_of_a_minimised_window_is_not_lost` (with and without an unsaved pass, 6 s, no second close request); the two older minimised-close tests migrated to the harness |
+| scanner-6 (low) | A quit after a failed disconnect (stop unconfirmed, alert showing) closed without the 'Check the Scanner' question: `begin_shutdown` had nothing to do and returned None | `begin_quit`'s None branch, when a stop is unconfirmed, cancels the close and creates the quitting state with an already-finished task; `quitting_window` asks and closes after the answer or its 60 s limit | `a_quit_after_a_failed_disconnect_asks_about_the_scanner` |
+| second reader (medium) | A minimised app did not end: an installer's end request or a quit under way are handled only in `ui`, which eframe does not call for a minimised window; a refused request did not bring the window forward | `logic`, while the window is hidden and a session request is pending (`SessionClose::request_pending`) or a quit runs, brings the window forward and asks for a repaint; a quit whose background part is done is finished directly in `logic` (unconfirmed stop: the window comes forward for the warning instead) | `a_minimised_app_ends_for_an_installer` (end request; refused request brings the window forward), `a_minimised_app_finishes_a_quit_under_way` |
+
+Also fixed on the way: `logic` now keeps the stops' closing state current before polling device
+events, so a connect it handles (a hidden window) starts no live preview while the app is closing
+— without it, four older tests failed under the faithful harness because the auto preview started
+inside `poll_device_events` before `ui` had fed the closing state.
+
+**Rule-off check** (the production fixes reverted, harness and tests kept): 12 of the 21 scanner
+tests fail — all eight new tests above plus `a_close_of_a_minimised_window_is_cancelled_and_the_window_comes_forward`,
+`a_close_of_a_minimised_window_with_an_unconfirmed_stop_still_warns`,
+`a_preview_stop_nobody_took_is_said_on_every_stage` and `a_session_end_waits_for_stops_that_still_run`
+(the last two because the quit at their end never closed the window). With the fixes: 21 passed,
+0 failed.
+
+**Verification** (this machine, Linux, no scanner): `cargo test --release -j 4 -p scancraft --bin
+scancraft -- --skip discovery` — 726 passed, 0 failed, 32 ignored; `scancraft-driver` and
+`scancraft-driver-revopoint` suites unchanged by this commit (run for the record, see result.md).
+The normal start and stop messages are untouched: no driver file changed, and
+`request_sequence_tests.rs` still compares with the recorded fixture, which was not recorded again.
+Not covered: a real Windows window (the harness models eframe's pass order from its source, not
+from a running window); the live checks of section 5 still stand.
