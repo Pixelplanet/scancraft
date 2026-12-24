@@ -34,7 +34,10 @@ pub mod math;
 pub mod pair;
 mod refine;
 
-pub use closure::{close_pass, Closure, ClosureSettings, LoopReport, Outcome, Picture, Proof, Reason};
+pub use closure::{
+    close_pass, AfterPassReport, Closure, ClosureSettings, LoopReport, Outcome, Picture, Proof,
+    Reason,
+};
 pub use refine::{
     refine_pass, refine_pass_traced, Cancelled, Decision, Group, LinkCounts, Report, Settings,
     StoredFrame, Trace, Usual, Verdict,

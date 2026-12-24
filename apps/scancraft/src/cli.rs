@@ -6,6 +6,7 @@
 //! scancraft --demo-project <dir>
 //! scancraft --replay-pass <project> <pass id> [--all-frames] [--out <folder>]
 //!     [--colour-geometry <spec>] [--colour-diag <csv>] [--cg-tracker <key=value,...>]
+//!     [--after-pass]
 //! ```
 //!
 //! `--replay-pass` replays a pass of a project (folder, `.scancraft` file or bundle) from its raw
@@ -61,6 +62,10 @@ pub struct Cli {
     /// With `--replay-pass`: overrides tracker weights of the colour-geometry joint fit
     /// (`key=value,...`: `kappa`, `keep_share`, `fit_weight`; see `scancraft_slam::JointColourConfig`).
     pub cg_tracker: Option<String>,
+    /// With `--replay-pass`: runs after-stop loop closure (`scancraft_refine::close_pass`) on
+    /// the replay's stored frames and RGB pictures, and (with `--out`) writes the closed poses CSV,
+    /// rebuilt cloud PLY, and `after-pass.json`.
+    pub after_pass: bool,
 }
 
 impl Cli {
@@ -87,6 +92,7 @@ pub fn parse(args: &[String]) -> Cli {
         colour_geometry: None,
         colour_diag: None,
         cg_tracker: None,
+        after_pass: false,
     };
     let (mut replay, mut mock, mut connect) = (None, false, None);
     let mut it = args.iter();
@@ -128,6 +134,7 @@ pub fn parse(args: &[String]) -> Cli {
             "--colour-geometry" => cli.colour_geometry = value(),
             "--colour-diag" => cli.colour_diag = value().map(PathBuf::from),
             "--cg-tracker" => cli.cg_tracker = value(),
+            "--after-pass" => cli.after_pass = true,
             a if a.starts_with("--") => cli.unknown.push(a.to_string()),
             a if cli.project.is_none() && !a.is_empty() => cli.project = Some(PathBuf::from(a)),
             a => cli.unknown.push(a.to_string()),
@@ -194,9 +201,10 @@ mod tests {
         assert!(cli.single_instance(), "options alone still hand over (and are reported)");
         assert!(parse(&args(&["Part.scancraft"])).new_app_options.is_empty());
 
-        let cli = parse(&args(&["--replay-pass", "Part", "3", "--all-frames", "--out", "E:/r"]));
+        let cli = parse(&args(&["--replay-pass", "Part", "3", "--all-frames", "--out", "E:/r", "--after-pass"]));
         assert_eq!(cli.replay_pass, Some((std::path::absolute("Part").unwrap(), 3)));
-        assert!(cli.all_frames && cli.out == Some(PathBuf::from("E:/r")) && !cli.single_instance());
+        assert!(cli.all_frames && cli.after_pass && cli.out == Some(PathBuf::from("E:/r")) && !cli.single_instance());
+        assert!(cli.unknown.is_empty());
         assert!(parse(&args(&["--replay-pass", "Part"])).replay_pass.is_none());
 
         let cli = parse(&args(&["--demo-project", "E:/demo"]));

@@ -6925,6 +6925,7 @@ dependencies = [
  "scancraft-markers",
  "scancraft-mesh",
  "scancraft-pipeline",
+ "scancraft-refine",
  "scancraft-render",
  "scancraft-segment",
  "scancraft-slam",

@@ -99,6 +99,115 @@ pub struct Closure {
     pub loop_reports: Vec<LoopReport>,
 }
 
+/// JSON summary written as `after-pass.json` by headless tools.
+#[derive(Clone, Debug, Serialize)]
+pub struct AfterPassReport {
+    pub outcome: &'static str,
+    pub reason: Option<String>,
+    pub frames: usize,
+    pub pictures: usize,
+    pub loops: usize,
+    pub gap_before_mm: f64,
+    pub gap_after_mm: f64,
+    pub moved_max_mm: f64,
+    pub proof: Proof,
+    pub loop_reports: Vec<LoopReport>,
+}
+
+impl Closure {
+    /// Builds the serializable summary written to `after-pass.json`.
+    pub fn report(&self) -> AfterPassReport {
+        let (outcome, reason) = match self.outcome {
+            Outcome::Corrected => ("Corrected", None),
+            Outcome::Unchanged(r) => (
+                "Unchanged",
+                Some(match r {
+                    Reason::TooFewPictures => "TooFewPictures".into(),
+                    Reason::NeverCameBack => "NeverCameBack".into(),
+                    Reason::LoopsUnclear => "LoopsUnclear".into(),
+                    Reason::AlreadyFits => "AlreadyFits".into(),
+                    Reason::NotProven(rule) => format!("NotProven({rule})"),
+                }),
+            ),
+        };
+        AfterPassReport {
+            outcome,
+            reason,
+            frames: self.frames.len(),
+            pictures: self.pictures.len(),
+            loops: self.loops,
+            gap_before_mm: self.gap_before_mm,
+            gap_after_mm: self.gap_after_mm,
+            moved_max_mm: self.moved_max_mm,
+            proof: self.proof.clone(),
+            loop_reports: self.loop_reports.clone(),
+        }
+    }
+
+    /// Returns a copy of `keyframes` with the closed poses applied (keeping `discarded` intact;
+    /// bit-for-bit identical when `Unchanged`).
+    pub fn apply_to_keyframes(
+        &self,
+        keyframes: &[scancraft_slam::KeyframeData],
+    ) -> Vec<scancraft_slam::KeyframeData> {
+        keyframes
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let mut out = k.clone();
+                if let Some(&p) = self.frames.get(i) {
+                    out.pose = p;
+                }
+                out
+            })
+            .collect()
+    }
+
+    /// Applies this closure's blended correction to an arbitrary pose at `(session, time_ms)`
+    /// (for non-keyframe rows of `tracking.csv`), using the stored frames as anchors.
+    /// Returns `live_pose` unchanged when `self.outcome != Outcome::Corrected` or `stored` is empty.
+    pub fn apply_to_row_pose(
+        &self,
+        stored: &[StoredFrame],
+        session: u32,
+        time_ms: u64,
+        live_pose: Transform,
+    ) -> Transform {
+        if self.outcome != Outcome::Corrected
+            || stored.is_empty()
+            || self.frames.len() != stored.len()
+        {
+            return live_pose;
+        }
+        let mut sum = DVec3::ZERO;
+        let mut cnt = 0usize;
+        for sf in stored {
+            if !sf.data.discarded {
+                let (c, _) = stored_centre_lever(sf);
+                sum += Pose::of(&sf.data.pose).apply(c);
+                cnt += 1;
+            }
+        }
+        let part_mid = if cnt > 0 { sum / cnt as f64 } else { DVec3::ZERO };
+        let anchors: Vec<ViewAnchor> = stored
+            .iter()
+            .enumerate()
+            .map(|(i, sf)| ViewAnchor {
+                session: sf.session,
+                time_ms: sf.time_ms,
+                index: i,
+            })
+            .collect();
+        let corrs: Vec<Pose> = stored
+            .iter()
+            .zip(&self.frames)
+            .map(|(sf, new_t)| Pose::of(new_t).then(&Pose::of(&sf.data.pose).inverse()))
+            .collect();
+        let c = eval_correction(&anchors, &corrs, part_mid, session, time_ms, 0);
+        c.then(&Pose::of(&live_pose)).to_transform()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClosureSettings {
     /// Maximum timestamp gap when matching a picture without an exact `depth_frame_index`, ms.
