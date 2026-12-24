@@ -1056,7 +1056,7 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
                 s.mesh_detail_chosen = true;
             }
             kit::slider_row(ui, "Smoothness", &mut s.mesh_smoothness, 2.0..=6.0, 1, "").on_hover_text(
-                "How far the surface averages over neighbouring points, in point spacings. More hides noise and small misalignment between passes; less keeps fine detail.",
+                "How far the surface averages over neighbouring points, in point spacings. More hides noise and small misalignment between passes; less keeps fine detail. A rough scan is averaged further than set here, up to about twice; the message after Reconstruct says how far.",
             );
             if kit::slider_row(ui, "Then smooth", &mut s.mesh_auto_smooth, 0..=10, 0, "").on_hover_text("Edge-preserving smoothing steps right after reconstruction (0 = off). Starts at 2 for High Detail laser passes, else 4.").changed() {
                 s.mesh_detail_chosen = true;

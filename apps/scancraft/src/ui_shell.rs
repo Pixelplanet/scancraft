@@ -924,7 +924,7 @@ fn ribbon_groups_plain(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
                             crate::ai_pack::INSTALL_TOOLTIP
                         },
                     ),
-                    rb("outliers", "filter", "Outliers", app.tool_blocked(Tool::Outliers), pressed(Tool::Outliers), "Delete points far from their neighbours (Merge's statistical outlier test)"),
+                    rb("outliers", "filter", "Outliers", app.tool_blocked(Tool::Outliers), pressed(Tool::Outliers), "Delete points far from their neighbours. Faces scanned more sparsely than the rest go too; Merge's own test keeps those"),
                     rb("strays", "section", "Remove Strays", app.tool_blocked(Tool::Strays).filter(|_| !pressed(Tool::Strays)), pressed(Tool::Strays), "Delete the laser-line strays just behind the surface, on each shown pass"),
                     rb("crop", "box", "Crop Box", app.tool_blocked(Tool::Crop), pressed(Tool::Crop), "Keep only the points inside a box"),
                     rb("downsample", "snap", "Downsample", app.tool_blocked(Tool::Downsample), pressed(Tool::Downsample), "Merge points into a voxel grid"),

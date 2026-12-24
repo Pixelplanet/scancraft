@@ -35,9 +35,9 @@ pub const STRAY_MAX_MM: f32 = 1.6;
 /// What a proposal decides.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Spec {
-    /// Statistical outliers, as Merge removes them: a point goes when its mean distance to its
-    /// `k` nearest neighbours is above the mean of that over the surface plus `sigma` standard
-    /// deviations.
+    /// Statistical outliers: a point goes when its mean distance to its `k` nearest neighbours is
+    /// above the mean of that over the surface plus `sigma` standard deviations. (Merge has the same
+    /// limit, but keeps the points of sparse faces.)
     Outliers { k: usize, sigma: f32 },
     /// Laser-line strays behind the surface, on each pass's own points (passes only).
     Strays,

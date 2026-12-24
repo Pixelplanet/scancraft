@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::app::results::{MadeFrom, MeshSource};
+use scancraft_core::Point3D;
 
 fn small(dir: &std::path::Path) -> ScanCraftApp {
     recording_app_motion(dir, MockMotion { period_ms: 60, ..Default::default() })
@@ -555,4 +556,80 @@ fn the_automatic_object_follows_a_pass_through_track_again_undo_and_saves() {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Points about `pitch` apart over `w` x `h` mm on the plane through `at` spanned by `u` and `v`,
+/// scattered by `noise` along its normal.
+fn face(at: Vec3, (u, v): (Vec3, Vec3), (w, h): (f32, f32), pitch: f32, noise: f32) -> Vec<Point3D> {
+    let normal = u.cross(v);
+    let mut seed = 0x2545_F491u32;
+    let mut unit = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as f32 / u32::MAX as f32 - 0.5
+    };
+    let mut out = Vec::new();
+    for i in 0..(w / pitch) as i32 {
+        for j in 0..(h / pitch) as i32 {
+            let along = (u * (i as f32 + 0.5 * unit()) + v * (j as f32 + 0.5 * unit())) * pitch;
+            let off = (0..12).map(|_| unit()).sum::<f32>() * noise;
+            out.push(Point3D::new((at + along + normal * off).to_array()).with_normal(normal.to_array()));
+        }
+    }
+    out
+}
+
+/// Merge keeps a face that was scanned more sparsely than the rest of the part, wherever the pass
+/// lies, and its message counts what it really took out: the strays.
+#[test]
+fn merge_keeps_a_sparse_face_and_counts_only_the_strays() {
+    let mut app = app();
+    let top = face(Vec3::ZERO, (Vec3::X, Vec3::Y), (48.0, 48.0), 0.3, 0.0);
+    let wall = face(Vec3::new(50.0, 0.0, -20.0), (Vec3::Y, Vec3::Z), (48.0, 19.0), 0.95, 0.0);
+    let strays: Vec<Point3D> = (0..12).map(|i| Point3D::new([4.0 * i as f32, 20.0, 9.0 + (i % 3) as f32 * 3.0]).with_normal([0.0, 0.0, 1.0])).collect();
+    let (all, few) = (top.len() + wall.len() + strays.len(), strays.len());
+    let place = motion(35.0, [12.0, -8.0, 30.0]);
+    add_fixed_pass(&mut app, 1, top.into_iter().chain(wall.clone()).chain(strays.clone()).collect(), place);
+    app.settings.whole_scene = true;
+    app.merge_passes();
+    wait_for_jobs(&mut app, JOB);
+    let m = app.merged.as_ref().unwrap_or_else(|| panic!("{}", app.status));
+    let merged: Vec<Vec3> = m.layer.cloud.points.iter().map(|p| p.position.into()).collect();
+    let there = |p: &&Point3D| {
+        let p = place.to_mat4().transform_point3(p.position.into());
+        merged.iter().any(|q| q.distance(p) < 0.4)
+    };
+    let (kept, stray) = (wall.iter().filter(there).count(), strays.iter().filter(there).count());
+    assert!(kept * 100 >= wall.len() * 97 && stray == 0, "{kept} of {} wall points, {stray} strays: {}", wall.len(), app.status);
+    let outliers: usize = app.status.split(" outliers removed").next().and_then(|t| t.rsplit(' ').next()).and_then(|n| n.replace(['.', ',', ' ', '\u{202f}', '\u{a0}'], "").parse().ok()).unwrap_or_else(|| panic!("{}", app.status));
+    assert!((few..few + all / 100).contains(&outliers), "{outliers} of {all}: {}", app.status);
+}
+
+/// Reconstruct averages a rough scan further than Smoothness says, but at most about twice as far,
+/// and its message says how far.
+#[test]
+fn reconstruct_says_how_far_it_averages_a_rough_scan() {
+    let mut factors = Vec::new();
+    for (noise, smoothness) in [(0.02, 3.0), (0.3, 3.0), (0.9, 3.0), (0.3, 6.0)] {
+        let mut app = app();
+        let sheet = face(Vec3::ZERO, (Vec3::X, Vec3::Y), (60.0, 60.0), 0.5, noise);
+        let g = app.generation();
+        app.merged = Some(crate::model::MergedLayer::new(PointCloud::from_points(sheet), g, Vec::new(), "1 pass".into()));
+        app.settings.mesh_smoothness = smoothness;
+        app.settings.mesh_suppress_artefacts = false;
+        app.run_tool(Tool::Reconstruct);
+        wait_for_jobs(&mut app, JOB);
+        assert!(app.mesh.is_some(), "{}", app.status);
+        let number = |after: &str| -> f32 {
+            let t = app.status.split(after).nth(1).unwrap_or_else(|| panic!("{}", app.status));
+            t.trim().split(' ').next().unwrap().replace(',', ".").parse().unwrap()
+        };
+        let set = (smoothness * number("point spacing")).max(1.5 * app.settings.mc_cell_mm);
+        factors.push(number("smoothing radius") / set);
+    }
+    println!("{factors:.2?}");
+    assert!((factors[0] - 1.0).abs() < 0.06, "a smooth scan: as set: {factors:?}");
+    assert!(factors[1] > 1.3 && factors[1..].iter().all(|f| *f < 2.2), "{factors:?}");
+    assert!(factors[3] < 0.8 * factors[1], "Smoothness still counts on a rough scan: {factors:?}");
 }
