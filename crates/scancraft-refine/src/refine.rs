@@ -978,8 +978,7 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
                 if g == largest || parts[largest].len() < 3 {
                     continue;
                 }
-                let pu = part_usual(part, &frame_q, &usual);
-                let places = pass.places(part, &parts[largest], &poses, &pu);
+                let places = pass.places(part, &parts[largest], &poses, &usual);
                 if let Some(motion) = places[0].motion {
                     part.iter().for_each(|&i| poses[i] = motion.then(&poses[i]));
                 }
@@ -1035,7 +1034,7 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
     }
     let usual = usual.unwrap_or(Usual::NONE);
     trace.say(format!("{usual:?}"));
-    finish(pass, poses, links, parts, counts, usual, &frame_q, trace)
+    finish(pass, poses, links, parts, counts, usual, trace)
 }
 
 /// For each frame `a`, pick its closest pair `(a, b)` with `b > a && b - a <= 8` that turns at
@@ -1100,21 +1099,6 @@ fn local_quality(
     out
 }
 
-fn part_usual(part: &[usize], frame_q: &[f64], usual: &Usual) -> Usual {
-    if part.is_empty() || frame_q.is_empty() {
-        return *usual;
-    }
-    let mut v: Vec<f64> = part
-        .iter()
-        .map(|&i| frame_q.get(i).copied().unwrap_or(usual.quality))
-        .collect();
-    v.sort_by(f64::total_cmp);
-    Usual {
-        quality: v[v.len() / 2],
-        ..*usual
-    }
-}
-
 /// What a right pair looks like in this pass, measured on neighbouring frames, so that no limit
 /// depends on the scanner's noise.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1173,7 +1157,6 @@ fn finish(
     parts: Vec<Vec<usize>>,
     counts: LinkCounts,
     usual: Usual,
-    frame_q: &[f64],
     trace: &mut Trace,
 ) -> Result<Report, Cancelled> {
     let s = pass.s;
@@ -1429,14 +1412,13 @@ fn finish(
             continue;
         }
         pass.cancelled()?;
-        let pu = part_usual(part, frame_q, &usual);
-        let mut places = pass.places(part, &main, &poses, &pu);
+        let mut places = pass.places(part, &main, &poses, &usual);
         // Poses that could not be proven may still be right: a group that fits them is not
         // condemned for the main part's own drift.
         let excused = !report.moved
             && largest > s.min_move_mm
             && places.iter().all(|p| p.contradicts)
-            && (pass.places(part, &main, &solved, &pu).iter()).any(|p| !p.contradicts);
+            && (pass.places(part, &main, &solved, &usual).iter()).any(|p| !p.contradicts);
         for p in &places {
             trace.say(format!(
                 "part at {} ({}), as seen from frame {}: {} pairs, through {:.3} of {}, quality {:.2} of {}{}",
@@ -1455,7 +1437,7 @@ fn finish(
         let e = place.evidence;
         verdicts[g] = if place.contradicts && !excused {
             aside.push(g);
-            let fits = 100.0 * (e.quality() / pu.quality).min(1.0);
+            let fits = 100.0 * (e.quality() / usual.quality).min(1.0);
             Verdict::SetAside(
                 if e.judged >= s.min_judged && e.conflict() > s.contradict_through_alone {
                     format!("It lies where the rest of the scan saw free space ({:.1} % of the compared points), and {fits:.0} % of the shared surface fits.", 100.0 * e.conflict())
