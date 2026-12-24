@@ -1,6 +1,31 @@
 # Finding the part after a gap, 23 December 2026
 
+**Corrected on 24 December 2026** ([part 3](2026-12-24-recover-after-loss-3.md) has the finished work): totals added at the top, one Color
+turntable pass is no miss, the handheld passes are now scored against marker dots, and one sentence about the checks was wrong. The build described here
+was not merged in this form.
+
 **Keep this branch under review.** It fixes the repeated wrong-side lock in the covered and knock tests. It still accepts some bad poses and can lose the rest of a handheld scan. The private recordings do not support enabling it as a general fix.
+
+## All errors together
+
+The first row of the table under "Targets" counts only errors that begin on the first frame after a gap. A pass can also go wrong a few
+frames later. With everything counted, the 12 default Feature cases on seeds 6–10 (60 passes) give:
+
+| | Before | After |
+|---|---:|---:|
+| Passes with at most 1 % wrong points, whatever the cause | 15 of 60 | 28 of 60 |
+| Wrong points of all stored | 24.4 % | 4.4 % |
+| Frames placed right / wrong / lost | 7,126 / 2,089 / 2,024 | 8,451 / 767 / 2,021 |
+| Passes lost for good (at least the last 15 frames) | 18 | 18 |
+
+Handheld recordings against marker dots, right within 3° and 15 mm of the truth, all five gap lengths together:
+
+| | Before: right / wrong / lost frames | After |
+|---|---:|---:|
+| Feature | 1,693 / 152 / 1,289 | 1,210 / 163 / 1,770 |
+| Color | 1,233 / 0 / 454 | 790 / 440 / 457 |
+
+By hand this build was worse than the old one. After losses of more than a second it came back in the wrong place seven times on Color and once on Feature, the old one never.
 
 ## Targets
 
@@ -17,7 +42,7 @@ Noise seeds 6–10 were reserved for the final comparison. A stored frame is wro
 | Clean and handheld cases on seeds 1–3 | Reference | No flagged regression | Pass by the comparison tool, with additional single lost frames on fast handheld |
 | Marker and Global Marker | Reference | Identical non-time trace fields and non-time benchmark metrics on all eight seeds | Cross and Single laser surface hashes also match. No blanket bitwise claim for unrecorded modes |
 | Private returns within 1° and 5 mm of uninterrupted replay | 48/144 | 66/144 | Improved, with substantial errors remaining |
-| Ten uninterrupted turntable recordings | Reference | Nine identical, C60 loses 124 more frames | Miss |
+| Ten uninterrupted turntable recordings | Reference | Nine identical, C60 loses 124 more frames | Pass. The 124 frames that the old build kept are 91–92° wrong |
 
 The same-view seed 6 first return was off by 2.13° and 9.48 mm. Four frames were stored outside tolerance before convergence. The opposite-side scene used to accept the wrong side immediately in every held-out run. Now it waits 18–19 slots. Seed 7 first returned 1.25° and 5.82 mm off, improving to 0.03° and 0.09 mm on the next frame. That first error counts. The largest remaining default wrong-return shares were on fast held seed 9 and stepped seed 10. Several passes also drifted badly without a new loss. The per-seed tables show both error types and the loss cost, including changes below the comparison tool's reporting threshold.
 
@@ -35,15 +60,15 @@ The app binary passed 703 tests, SLAM 118, Color 16, core 9 and pipeline 157. Di
 
 ## Uninterrupted recordings
 
-Nine of ten turntable passes had identical replay rows apart from timing and asynchronous totals, and byte-identical clouds. C60 changed after the first lost frame. It lost 174 → 298 of 892 rows. The median dot-based object error over accepted views fell from 7.38 to 6.89 mm and rotation RMS from 37.86° to 3.16°. Different subsets of frames contribute to those errors. The next four proposed fits had 87–89% support but 15.6–17.6% visibility conflict. I kept the visibility veto. This pass fails the no-regression requirement for loss.
+Nine of ten turntable passes had identical replay rows apart from timing and asynchronous totals, and byte-identical clouds. C60 changed after the first lost frame. It lost 174 → 298 of 892 rows. The median dot-based object error over accepted views fell from 7.38 to 6.89 mm and rotation RMS from 37.86° to 3.16°. Different subsets of frames contribute to those errors. The next four proposed fits had 87–89% support but 15.6–17.6% visibility conflict. I kept the visibility veto. This is no regression: measured against the platter, the 124 frames that the old build kept are 91–92° wrong.
 
-Handheld Color lost 104 → 112 of 391. Handheld Feature lost 205 → 371 of 701. At the 3,111 ms stall the original replay lost one row and resumed. The revised tracker found no viable sampled fit and never resumed. At the 3,583 ms stall the old tracker lost the remainder and the new one was still lost. These are replay states, with no independent handheld truth.
+Handheld Color lost 104 → 112 of 391. Handheld Feature lost 205 → 371 of 701. At the 3,111 ms stall the original replay lost one row and resumed. The revised tracker found no viable sampled fit and never resumed. At the 3,583 ms stall the old tracker lost the remainder and the new one was still lost. These are replay states. The table "All errors together" has the score against marker dots.
 
 An offline experiment retried empty stale searches with the full gate sequence on the sample. The first fit at the earlier stall had 62% support but contradicted 4% of older free space. The eventual return after 29 rows differed from the uninterrupted original by 2.77° and 21.69 mm. Loss fell to 237 on Feature and 67 on Color, but the last Color pose differed by 38.62° and 149.72 mm. The experiment is excluded because there is no evidence that the extra locks are correct.
 
 ## Gaps in private recordings
 
-Each cell gives counts in order **within tolerance / outside tolerance / still lost / missing uninterrupted reference**. Wait counts delivered rows before a return and excludes failures to return. The last columns measure the relative turn against dots where available. Rows HF and HC are handheld Feature and Color.
+Each cell gives counts in order **within tolerance / outside tolerance / still lost / missing uninterrupted reference**. Wait counts delivered rows before a return and excludes failures to return. The last columns measure the relative turn against dots where available. Rows HF and HC are handheld Feature and Color. **Agreement here is with the uninterrupted replay of the same build, which has drifted itself on five of the ten turntable passes. It is not accuracy.** The step across each gap measured against the platter is right (1°, 5 mm) in 50 of 120 cases before and 86 of 120 after. For the handheld rows use the table at the top.
 
 The change gave 66 instead of 48 returns within tolerance out of 144. Wrong comparisons fell from 80 to 63. Non-returns went from 9 to 8, missing references stayed at 7. Single-frame totals were unchanged. At five frames the extra correct returns on XF and XC were offset by fewer on C3 and HF. At 20 frames the biggest gains were on F75, XF, XFs and XCs. At 60 frames HC lost both of its former correct returns. Direct dot comparisons over 1° fell from 30/59 to 18/59, but C2, C3 and C60 had larger worst errors. A 176.82° error on C3 is a serious remaining failure.
 
@@ -101,7 +126,7 @@ The tracker now remembers up to eight accepted poses with device times. After th
 
 The search starts at the last pose, short and longer estimates of the rigid step, any available prior and the tentative pose. A stale or lost view adds stored starts. Device time changes the starts only. Rotation and translation advance as one rigid motion, so a curved path stays curved. After a direct return, the next prediction uses one normal interval instead of repeating the entire jump.
 
-At most 400 sampled points per start give a worst-case binomial standard error of 2.5 percentage points under independent sampling. Nearby depth samples are correlated, so this is a heuristic. The score discounts support by one plus squared residual in units of the configured error limit, then subtracts the larger visibility contradiction in either direction. A stale pose also has to agree with free space in older views. A distinct fit within twice the worst-case standard error blocks fusion. The full sample checks the winner again. The existing support, motion and colour checks still apply. Continue also checks competing fits before locking.
+At most 400 sampled points per start give a worst-case binomial standard error of 2.5 percentage points under independent sampling. Nearby depth samples are correlated, so this is a heuristic. The score discounts support by one plus squared residual in units of the configured error limit, then subtracts the larger visibility contradiction in either direction. A stale pose also has to agree with free space in older views. A distinct fit within twice the worst-case standard error blocks fusion. The full sample checks the winner again. The existing support and colour checks still apply. The motion check does not: the search starts at the tentative pose and only asks the next frame to follow it, so a return confirms itself 47 to 190 ms later with the same view. Continue also checks competing fits before locking.
 
 A stale return needs a second view. A non-stale turntable view already restricted to tracking alone can guide the next crop after full refinement. The first implementation withheld a second frame as well, pushing fusion from frame 70 to 71 in both existing nine-frame loss tests. Another early version ran the full search on routine 47 to 94 ms cadence changes. On F3 it raised estimated median object error from 9.00 to 20.54 mm. A version without the older-view check could still accept a 179° opposite-side match.
 

@@ -1589,8 +1589,18 @@ never copy or translate their code. The owner sees the most gain in item 1.
 
 - **Table taken for the turntable** (benchmark noise seed 5, all five `table-normal` marker cases): the plane lies
   8 mm below the disc, a quarter of the cloud is background. Code: `turntable.rs`, `estimate_region_detailed`.
-- **Feature and Color after missing frames:** they often accept a wrong pose or stay lost
-  ([tracking-benchmark](reports/2026-12-22-tracking-benchmark.md)). After colour tracking stage 2.
+- **Feature after missing frames:** finished on branch `agent/tracking-recovery-3`, not merged
+  ([part 3](reports/2026-12-24-recover-after-loss-3.md)). By hand no wrong frame is left on two private recordings with marker truth; on the
+  turntable the first frame after a gap is right 51 times of 60 (before 21). Open:
+  - Two targets on the unseen handheld passes are missed: 6,258 frames lost (5,900 allowed) and 303 far off (200 allowed).
+  - A round smooth part still drifts, and the pass stays lost on a side it has not seen or on a flat view. This needs colour.
+  - 22 of 35 simulated turntable passes with missing frames still end lost.
+  - Owner to decide: may the turn check keep refusing places by the platter's speed from before the loss? If the platter is stopped
+    during a loss, the pass can stay lost for up to about a turn.
+  - Milliseconds per frame on a quiet PC. The counted fitting work is 1.45 to 1.59 times that of `dev`.
+  - Not seen in the window or on a scanner: the alert after two seconds and "aim at the object, not only the table".
+- **Color after missing frames:** still accepts wrong poses or stays lost. The new search is off for Color. Switched on in the tests it
+  placed more frames right and lost fewer, by hand and on the turntable; it should come together with a colour check.
 - **A capture stopped within its first frames may lose its pass** when the worker holds the tracker at that moment.
   Read in `finish_capture`, not seen ([live-speed](reports/2026-12-22-live-speed.md), Review).
 - **Live speed on the scanner:** only recordings were used so far.

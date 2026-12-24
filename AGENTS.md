@@ -959,3 +959,9 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   - **Stored marker map**: the turntable's working volume waits for the first pose on the map. When the
     scanner stood elsewhere than at the map capture it was set up at a guessed place and cut the part
     (benchmark case `global-true-table-normal`, seed 1: coverage 22 -> 100 %).
+- 2026-12-24 (branch `agent/tracking-recovery-3`, not merged) — **Feature finds its place again
+  after a loss** (`docs/reports/2026-12-24-recover-after-loss-3.md`): a return needs a second
+  agreeing frame, must explain the points off the largest plane (handheld) and may not be more than
+  75° from the platter's turn (turntable). Private handheld passes 152 -> 0 wrong frames, turntable
+  steps after a gap 21 -> 51 of 60 right; on unseen passes two of four targets missed (lost and
+  far-off frames). Color, Marker and laser unchanged. No scanner used.
