@@ -298,8 +298,8 @@ const REPEAT_MM: f32 = 5.0;
 /// How far round (mm) from where the motion leads [`ColorTracker::repeat_near`] looks, and how many of the matches
 /// there have to agree.
 const REPEAT_NEAR_MM: [f32; 5] = [0.0, 6.0, -6.0, 12.0, -12.0];
-const REPEAT_LEAST: usize = 25;
-const REPEAT_SHARE: f32 = 0.55;
+const REPEAT_LEAST: usize = 20;
+const REPEAT_SHARE: f32 = 0.38;
 
 pub struct ColorTracker {
     pub config: ColorTrackerConfig,
@@ -628,7 +628,9 @@ impl ColorTracker {
         // (Most matches may be the still desk's.)
         let object = self.led.take().zip(self.moving.or(pose));
         if let Some((led, pose)) = object.filter(|_| self.config.refine_matches && self.repeat_seen.is_none()) {
-            self.repeat_seen = self.repeat_near(&obs, &camera, &led, &pose, require_depth);
+            // (What the keyframes matched in one frame after the loss show holds for the ones after it, whichever
+            // keyframes those match.)
+            self.repeat_seen = self.repeat_mm().or_else(|| self.repeat_near(&obs, &camera, &led, &pose, require_depth));
         }
         self.pending = Some(obs);
         self.failures = if pose.is_some() { 0 } else { self.failures + 1 };
@@ -654,7 +656,7 @@ impl ColorTracker {
     }
 
     /// After frames that could not be placed the matches put this one at `pose`, the motion before at `led`,
-    /// somewhere else. When its features find partners about there too and most of those agree, the print repeats
+    /// somewhere else. When its features find partners about there too and many of those agree, the print repeats
     /// itself: how far apart, mm. (On an ordinary print hardly a third of them agree by chance.)
     fn repeat_near(&self, obs: &Observation, camera: &ColorCamera, led: &Transform, pose: &Transform, require_depth: bool) -> Option<f32> {
         let points: Vec<Vec3> = obs.points.iter().flatten().copied().collect();

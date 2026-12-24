@@ -1742,6 +1742,8 @@ fn cg_review_stops() {
 #[ignore]
 fn cg_review_repeating_print_after_a_loss() {
     check_rules(&["H_5_230_0.5_8_40_0.3_0+repeat=3+covered=8-9", "H_5_230_0.5_9_40_0.3_0+repeat=3+covered=8-9", "H_5_230_0.5_8_40_0.3_0+shape=1+repeat=3+around=1+covered=10-11", "H_6_240_0.5_8_40_0.3_0+shape=1+repeat=2+around=1+covered=9-11"], 30, 30, false);
+    // Covered longer, and a box that looks the same from four sides.
+    check_rules(&["H_7_230_0.56_8_50_0.3_0+shape=1+repeat=4+around=1+covered=10-13", "H_8_240_0.50_7_50_0.3_0+repeat=4+around=1+covered=10-11", "H_7_260_0.45_8_20_0.3_0+shape=2+repeat=2+covered=12-15"], 32, 32, false);
 }
 
 /// A hand covers the view right at the start of the pass (finding 4), before a motion is known.

@@ -245,6 +245,8 @@ pub(crate) struct JointHistory {
     turning: bool,
     /// The last frame's colour pose, when it was out of reach.
     far: Option<(u64, Transform)>,
+    /// While lost: where the last frame with enough moved matches put the object.
+    put: Option<(u64, Transform)>,
     /// See [`Tracker::start_next_joint_fit_only_at`].
     only_start: Option<Transform>,
 }
@@ -486,7 +488,7 @@ impl Tracker {
             && others.all(|r| points * (r.fit.misfit_mm2 - best.fit.misfit_mm2) >= DISTINCT * margin);
         let few = |pose: &Transform| (cfg.near_share * offered(&rows, pose, gate) as f32).max(cfg.still_min as f32);
         let held = backed(&pose) || distinct && support(best) as f32 >= few(&pose) && self.told_apart(&pose, &rows, expected.as_ref());
-        let sure = !contested && !contradicted && !refuted(best) && self.pinned(&best.fit, &rows, held, agreed, &cfg);
+        let sure = !contested && !contradicted && !refuted(best) && !self.astray(&pose, &rows, expected.as_ref(), pivot) && self.pinned(&best.fit, &rows, held, agreed, &cfg);
         // Undecided: of the fits that explain the frame as well as the best, the one that agrees
         // with the motion so far may be followed for a while.
         // Where nothing else is backed by matches either, a better surface alone says nothing against it.
@@ -607,7 +609,7 @@ impl Tracker {
         let at = self.placed(pose, expected.as_ref(), &resumed, pivot);
         let backed = self.backed(pose, &rows, all.as_ref(), at, &cfg) && self.told_apart(pose, &rows, expected.as_ref());
         let sure = self.pinned(&fit, &rows, backed, false, &cfg) && strong.is_none_or(|n| kept as f64 >= cfg.keep_share * n as f64)
-            && !self.refuted(pose, rows.obs.iter().any(|o| o.is_still()), all.as_ref(), turned.as_ref(), pivot);
+            && !self.astray(pose, &rows, expected.as_ref(), pivot) && !self.refuted(pose, rows.obs.iter().any(|o| o.is_still()), all.as_ref(), turned.as_ref(), pivot);
         let alone = self.majority(pose, &rows, &cfg);
         let verdict = if sure { self.judge(pose, expected.as_ref(), &resumed, stopped, alone, fit.misfit_mm2, pivot, &cfg) } else { (JointVerdict::Dropped, false) };
         let weak = self.weak(pose, &rows, backed, &cfg);
@@ -935,7 +937,42 @@ impl Tracker {
                 }
             }
         }
+        self.learn_repeat_while_lost(rows, pivot);
         rows.repeat_mm = rows.repeat_mm.into_iter().chain(self.joint.repeat_mm).reduce(f32::min);
+    }
+
+    /// While the pass is lost, the matches of one frame put the object somewhere and those of another where it cannot
+    /// have come to since: they mean different repeats. (One of the two can be chance on an ordinary print, but
+    /// hardly with so many matches.)
+    fn learn_repeat_while_lost(&mut self, rows: &ColourConstraints, pivot: Vec3) {
+        let cfg = &self.config.joint_colour;
+        let Some((pose, now)) = rows.proposal.zip(self.frame_time_ms).filter(|_| self.joint.lost) else {
+            self.joint.put = self.joint.put.filter(|_| self.joint.lost);
+            return;
+        };
+        // (The still desk has a pose of its own.)
+        let moved = rows.obs.iter().filter(|o| !o.is_still()).count();
+        let support = moved_support(rows, &pose, cfg.support_gate_px as f32);
+        if support < cfg.weak_proposal_inliers || (support as f32) < PUT_SHARE * moved as f32 {
+            return;
+        }
+        if let Some((then, before)) = self.joint.put.replace((now, pose)).filter(|(then, _)| *then < now) {
+            let (deg, mm) = self.pace(pivot);
+            let (deg, mm) = reach(now - then, deg, mm);
+            if apart(&before, &pose, pivot, deg, mm) {
+                let moved: Vec<f32> = rows.obs.iter().filter_map(|o| o.sensor).map(|p| pose.transform_point3(p).distance(before.transform_point3(p))).collect();
+                let mm = moved.iter().sum::<f32>() / moved.len().max(1) as f32;
+                self.joint.repeat_mm = self.joint.repeat_mm.into_iter().chain((mm >= LEAST_REPEAT_MM).then_some(mm)).reduce(f32::min);
+            }
+        }
+    }
+
+    /// How fast the object last moved, degrees and mm a millisecond.
+    fn pace(&self, pivot: Vec3) -> (f32, f32) {
+        self.joint.step.zip(self.joint.last).map_or((0.0, 0.0), |((step, ms), (_, last))| {
+            let (deg, mm) = pivot_diff(&compose(&step, &last), &last, pivot);
+            (deg / ms as f32, mm / ms as f32)
+        })
     }
 
     /// Whether the matches can mean only this pose. On a print that repeats itself they fit one pose per
@@ -948,6 +985,12 @@ impl Tracker {
         let near = rows.obs.iter().filter(|o| rows.residual_px(pose, o).is_some_and(|r| r.length() <= gate));
         let (sum, n) = near.filter_map(|o| o.sensor).fold((0.0, 0), |(sum, n), p| (sum + pose.transform_point3(p).distance(from.transform_point3(p)), n + 1));
         n > 0 && sum / n as f32 <= repeat / 4.0
+    }
+
+    /// After a loss on a print that repeats itself the surface has to decide alone, and that of a box looks the same
+    /// from four sides: only a pose around where the motion led will do.
+    fn astray(&self, pose: &Transform, rows: &ColourConstraints, expected: Option<&Expected>, pivot: Vec3) -> bool {
+        self.joint.lost && rows.repeat_mm.is_some() && self.place_led(pose, expected, pivot) > AROUND
     }
 
     /// What a pose the measurements hold is worth: decided where the motion of the decided frames
@@ -998,10 +1041,7 @@ impl Tracker {
     fn in_reach(&self, pose: &Transform, pivot: Vec3) -> bool {
         let Some(((then, last), now)) = self.joint.last.zip(self.frame_time_ms) else { return false };
         let Some(ms) = now.checked_sub(then).filter(|&ms| ms <= STALE_POSE_MS) else { return false };
-        let (deg, mm) = self.joint.step.map_or((0.0, 0.0), |(step, step_ms)| {
-            let (deg, mm) = pivot_diff(&compose(&step, &last), &last, pivot);
-            (deg / step_ms as f32, mm / step_ms as f32)
-        });
+        let (deg, mm) = self.pace(pivot);
         let (deg, mm) = reach(ms, deg, mm);
         !apart(&last, pose, pivot, deg, mm)
     }
@@ -1137,6 +1177,8 @@ const CLEAR_CONFLICT: f32 = 2.0;
 
 /// The finest print that counts as repeating (the keyframes are searched from here on as well).
 const LEAST_REPEAT_MM: f32 = 5.0;
+/// See [`Tracker::learn_repeat_while_lost`].
+const PUT_SHARE: f32 = 0.2;
 
 /// The information that holds a fit: its colour rows, weighted by `colour`, and what its surface has
 /// above the floor.
@@ -1200,7 +1242,6 @@ fn unchanged(then: &DepthMap, now: &DepthMap, k: PinholeIntrinsics, p: Vec3, mm:
     n == 0 || (sum / n as f32).abs() <= mm
 }
 
-
 /// Whether the model point `w` is background: the frame `then`, placed at `pose`, saw it, and `now`
 /// still shows it in the same place.
 fn background(pose: &Transform, then: &DepthMap, now: &DepthMap, k: PinholeIntrinsics, w: Vec3, mm: f32) -> bool {
@@ -1242,7 +1283,6 @@ fn apart(a: &Transform, b: &Transform, pivot: Vec3, deg: f32, mm: f32) -> bool {
 fn contradicts(c: &Candidate, rows: &ColourConstraints, proposal: Option<(Transform, usize)>, cfg: &JointColourConfig) -> bool {
     proposal.is_some_and(|(_, n)| (rows.support(&c.fit.geometry.pose, cfg.support_gate_px as f32).0 as f64) < cfg.keep_share * n as f64)
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -1358,6 +1398,41 @@ mod tests {
         t.conclude((JointVerdict::Tentative, false), true, false, turned(5.0 + step), 0.01, None);
         t.joint_accepted();
         assert_eq!(repeat(t), None);
+    }
+
+    /// While the pass is lost the matches put the object where it cannot have come to since the frame before: the print
+    /// repeats itself. Then a pose the surface alone could hold (a box looks the same from four sides) is only
+    /// believed around where the motion leads.
+    #[test]
+    fn a_print_that_puts_the_object_here_and_there_after_a_loss_repeats_itself() {
+        let put = |degs: [(u64, f32, usize); 2], lost: bool| {
+            let mut t = tracker();
+            t.joint.lost = lost;
+            for (ms, deg, n) in degs {
+                t.frame_time_ms = Some(ms);
+                let mut rows = matches(deg, n);
+                // Matches that fit no pose; the still desk counts for nothing.
+                rows.obs.extend(matches(170.0, 45).obs);
+                rows.obs.extend(seen(0.0, 60, 0.0));
+                t.learn_repeat_while_lost(&rows, Vec3::ZERO);
+            }
+            t
+        };
+        let mut t = put([(5_000, 60.0, 30), (5_100, 150.0, 30)], true);
+        assert!(t.joint.repeat_mm.is_some());
+        // Too few matches, a turn that goes on, a pass that is not lost.
+        assert_eq!(put([(5_000, 60.0, 30), (5_100, 150.0, 20)], true).joint.repeat_mm, None);
+        assert_eq!(put([(5_000, 60.0, 30), (5_100, 65.0, 30)], true).joint.repeat_mm, None);
+        assert_eq!(put([(5_000, 60.0, 30), (5_100, 150.0, 30)], false).joint.repeat_mm, None);
+
+        let mut rows = matches(150.0, 30);
+        t.frame_time_ms = Some(200);
+        let led = t.expected_pose(Vec3::ZERO);
+        assert!(led.is_some() && !t.astray(&turned(150.0), &rows, led.as_ref(), Vec3::ZERO));
+        rows.repeat_mm = t.joint.repeat_mm;
+        assert!(t.astray(&turned(150.0), &rows, led.as_ref(), Vec3::ZERO));
+        assert!(!t.astray(&led.expect("a motion").pose, &rows, led.as_ref(), Vec3::ZERO));
+        assert!(t.astray(&turned(10.0), &rows, None, Vec3::ZERO));
     }
 
     /// However many matches a pose has: far from where the motion leads one frame does not decide it.
