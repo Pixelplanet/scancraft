@@ -229,7 +229,9 @@ fn check_sparse_distant_relocation_after_lost_frames(tracking: TrackingMode, los
     ret1.timestamp_ms = (next_idx * motion.period_ms).max(30 * motion.period_ms + 1100);
     let s1 = pipeline.process(&ret1, &mut tracker).expect("return frame 1");
     assert_eq!(s1.state, TrackingState::Lost, "{tracking:?} tentative relock must still report Lost: {s1:?}");
-    assert!(s1.relocalized && tracker.has_unconfirmed(), "{tracking:?} genuine return should tentatively relocalise: {s1:?}");
+    // Feature: the place is remembered, the pose stays where it was until a second frame agrees.
+    let pending = |t: &Tracker| if tracking == TrackingMode::Feature { t.has_pending_return() && !t.has_unconfirmed() } else { t.has_unconfirmed() };
+    assert!(s1.relocalized && pending(&tracker), "{tracking:?} genuine return should tentatively relocalise: {s1:?}");
     assert!(s1.keyframe.is_none(), "{tracking:?} tentative relock must not store a keyframe");
     tracker.flush();
     assert!(tracker.take_frame_fusion().is_empty(), "{tracking:?} tentative relock must fuse nothing");
@@ -239,7 +241,7 @@ fn check_sparse_distant_relocation_after_lost_frames(tracking: TrackingMode, los
     ret2.timestamp_ms = ret1.timestamp_ms + motion.period_ms;
     let confirmed = pipeline.process(&ret2, &mut tracker).expect("return frame 2");
     assert_ne!(confirmed.state, TrackingState::Lost, "{tracking:?} changed view should confirm relock: {confirmed:?}");
-    assert!(!confirmed.relocalized && !tracker.has_unconfirmed(), "{tracking:?} confirmation clears unconfirmed");
+    assert!(!confirmed.relocalized && !tracker.has_unconfirmed() && !tracker.has_pending_return(), "{tracking:?} confirmation clears unconfirmed");
     let pos_err = confirmed.current_pose.translation.distance(poses[1].translation);
     let rot_err = confirmed.current_pose.rotation.angle_between(poses[1].rotation).to_degrees();
     assert!(pos_err < 1.5 && rot_err < 0.6, "{tracking:?} relock pose mismatch: {pos_err:.2} mm / {rot_err:.2} deg");

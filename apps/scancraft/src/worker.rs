@@ -1987,6 +1987,7 @@ mod tests {
             laser_progress: None,
             room_light: false,
             too_fast_to_fuse: false,
+            only_flat: false,
             locating: false,
         }
     }

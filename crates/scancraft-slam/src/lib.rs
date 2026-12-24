@@ -60,8 +60,8 @@ pub struct TrackingStatus {
     pub visibility_conflict: f32,
     /// Id of the keyframe this frame was stored as, if it was.
     pub keyframe: Option<u64>,
-    /// A tentative place found against stored keyframes. The live frame is
-    /// lost until confirmed. A held Feature view can later be released.
+    /// A tentative place was found against stored keyframes. The frame is lost, and nothing is
+    /// stored, until another frame confirms the place.
     pub relocalized: bool,
     /// The pose source (markers, dot pattern) placed the frame, but it had too few points to
     /// start the model (laser lines: plane calibration still running, the line on a dark patch
@@ -81,6 +81,10 @@ pub struct TrackingStatus {
     /// in the pipeline): the pose is followed but the frame adds no points (set by the
     /// pipeline; the state is `Slow`, or `Idle` while nothing has been fused yet).
     pub too_fast_to_fuse: bool,
+    /// Lost for a while, and the frame matches the model on flat surface at most (a table, a
+    /// wall). That fits anywhere along itself, so the tracker cannot say where the scanner is
+    /// until the object is in view.
+    pub only_flat: bool,
     /// The tracker is still finding its place in a model it holds or was seeded with
     /// ([`Tracker::is_locating`]): nothing is fused until it has.
     pub locating: bool,
@@ -945,11 +949,19 @@ impl Tracker {
 
     /// True while the last frame re-located the tracker but the next frame has not confirmed
     /// it yet: `current_pose` (and therefore [`predicted_pose`](Self::predicted_pose)) is the
-    /// re-location (or the last accepted pose during a multi-view search), `lost_frames` is not reset yet, and nothing has been fused from it. A
+    /// re-location, `lost_frames` is not reset yet, and nothing has been fused from it. A
     /// depth source that crops at the predicted pose must use that pose (not dead reckoning
     /// from before the loss) and keep the crop widened, not dropped, for this frame.
     pub fn has_unconfirmed(&self) -> bool {
-        self.unconfirmed.is_some() || self.returns.pending()
+        self.unconfirmed.is_some()
+    }
+
+    /// True while the frames after a longer loss fit somewhere, but no place is confirmed yet
+    /// (Feature passes). Unlike [`has_unconfirmed`](Self::has_unconfirmed) the pose is still the
+    /// one before the loss: a depth source that crops at the predicted pose must go on as for any
+    /// lost frame.
+    pub fn has_pending_return(&self) -> bool {
+        self.returns.pending()
     }
 
     /// Turntable colour hand-over gate: while `on`, a fixed pose with a visibility conflict
@@ -1795,6 +1807,7 @@ impl Tracker {
             let Some(recovery::Fit { result: r, conflict: c, .. }) = found else {
                 self.last_fit.loss_reason = Some(search.reason);
                 let mut status = self.reject_registration(search.inliers, search.rmse, search.conflict);
+                status.only_flat = search.reason == "flat";
                 // Found, but only by this frame: the tracker's own pose stays at the last accepted
                 // view until a second frame agrees.
                 status.relocalized = search.reason == "confirming";
@@ -2871,6 +2884,7 @@ impl Tracker {
             laser_progress: None,
             room_light: false,
             too_fast_to_fuse: false,
+            only_flat: false,
             locating: self.is_locating(),
         }
     }

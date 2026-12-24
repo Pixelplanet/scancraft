@@ -1298,7 +1298,7 @@ pub fn run_pass<'a>(
             _ => {}
         }
         // (A re-located pose has to be confirmed by the very next frame.)
-        if lost_run >= LOST_PATIENCE && !tracker.has_unconfirmed() {
+        if lost_run >= LOST_PATIENCE && !tracker.has_unconfirmed() && !tracker.has_pending_return() {
             leave_out = LOST_STRIDE - 1;
         }
         if !volume_before && pipeline.selects_volume() {

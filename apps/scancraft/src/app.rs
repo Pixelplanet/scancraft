@@ -1032,6 +1032,10 @@ pub struct ScanCraftApp {
     pub highlight: Option<Highlight>,
     /// When the tracker last reported a re-location.
     pub relocated_at: Option<Instant>,
+    /// Since when tracking has been lost without a break, and when a lost frame last showed only
+    /// flat surface (`TrackingStatus::only_flat`).
+    pub(crate) lost_since: Option<Instant>,
+    flat_at: Option<Instant>,
     /// Since when the capture has been locating (Continue Pass), and whether the
     /// status line has said what to do after it took long.
     locating_since: Option<Instant>,
@@ -1355,6 +1359,8 @@ impl ScanCraftApp {
             marker_use: Default::default(),
             highlight: None,
             relocated_at: None,
+            lost_since: None,
+            flat_at: None,
             locating_since: None,
             locating_hint_said: false,
             locate_by_markers: false,
@@ -2964,6 +2970,8 @@ impl ScanCraftApp {
                     // its frame; a new pass has none: it is a fresh scan).
                     let mut marker_seed: Option<scancraft_markers::MarkerMap> = None;
                     self.hidden_for_capture = None;
+                    self.lost_since = None;
+                    self.flat_at = None;
                     self.locating_since = None;
                     self.locating_hint_said = false;
                     let (id, tracker, verb) = match continued {
@@ -3198,8 +3206,27 @@ impl ScanCraftApp {
         }
     }
 
-    /// The running capture's marker tracker map (pass frame), merged into the markers its pass had
-    /// when the capture started (see [`project::PassMarker::merged`]).
+    /// Takes a frame's tracking status over for the interface.
+    pub(crate) fn show_tracking(&mut self, mut status: scancraft_slam::TrackingStatus, now: Instant) {
+        if status.relocalized && !status.locating {
+            self.relocated_at = Some(now);
+        }
+        if status.state == scancraft_slam::TrackingState::Lost {
+            self.lost_since.get_or_insert(now);
+        } else {
+            self.lost_since = None;
+            self.flat_at = None;
+        }
+        if status.only_flat {
+            self.flat_at = Some(now);
+        }
+        // Single frames in between are refused for other reasons: the alert's advice stays for a
+        // second instead of changing with every frame.
+        status.only_flat = self.flat_at.is_some_and(|at| now.duration_since(at) < Duration::from_secs(1));
+        self.locating_progress(status.locating, status.state);
+        self.tracking = Some(status);
+    }
+
     /// Continue Pass: says when the capture found its place, and what to do when
     /// it takes long (nothing is fused meanwhile).
     fn locating_progress(&mut self, locating: bool, state: scancraft_slam::TrackingState) {
@@ -3222,6 +3249,8 @@ impl ScanCraftApp {
         }
     }
 
+    /// The running capture's marker tracker map (pass frame), merged into the markers its pass had
+    /// when the capture started (see [`project::PassMarker::merged`]).
     fn apply_capture_marker_map(&mut self, map: &[([f32; 3], bool)]) {
         if map.is_empty() {
             return;
@@ -3411,14 +3440,8 @@ impl ScanCraftApp {
                     }
                 }
             }
-            if let Some(t) = &u.tracking {
-                if t.relocalized && !t.locating {
-                    self.relocated_at = Some(Instant::now());
-                }
-                self.locating_progress(t.locating, t.state);
-            }
-            if u.tracking.is_some() {
-                self.tracking = u.tracking;
+            if let Some(t) = u.tracking {
+                self.show_tracking(t, Instant::now());
             }
             if u.rates.is_some() {
                 self.rates = u.rates;
@@ -7593,6 +7616,7 @@ mod tests {
             laser_progress: None,
             room_light: false,
             too_fast_to_fuse: false,
+            only_flat: false,
             locating: false,
         }
     }
@@ -7679,6 +7703,38 @@ mod tests {
         assert!(app.viewport_alert.is_none());
         assert!(matches!(crate::ui_viewport::viewport_notice(&app, &t), Some(crate::ui_viewport::Notice::Pill(_, text)) if text == "Live preview"));
         app.previewing = false;
+    }
+
+    /// A place found but never confirmed reports a re-location with every frame. After two seconds
+    /// the user has to see that tracking is lost, and what to aim at.
+    #[test]
+    fn a_long_loss_shows_the_alert_whatever_the_search_reports() {
+        use crate::ui_viewport::{LOST_ON_FLAT, Notice, viewport_notice};
+        use scancraft_slam::{TrackingState, TrackingStatus};
+        let t = scancraft_ui::Tokens::get();
+        let (mut app, _) = capturing_app();
+        let found = || TrackingStatus { relocalized: true, ..tracking_status(TrackingState::Lost) };
+        let flat = || TrackingStatus { only_flat: true, ..tracking_status(TrackingState::Lost) };
+        let now = Instant::now();
+        let ago = |ms| now.checked_sub(Duration::from_millis(ms)).expect("the clock runs longer than a few seconds");
+        app.show_tracking(found(), ago(500));
+        assert!(matches!(viewport_notice(&app, &t), Some(Notice::Pill(_, text)) if text == "Re-locating…"));
+        // Lost for three seconds, a place found just now.
+        app.show_tracking(tracking_status(TrackingState::Tracking), ago(3500));
+        app.show_tracking(tracking_status(TrackingState::Lost), ago(3000));
+        app.show_tracking(found(), now);
+        assert!(matches!(viewport_notice(&app, &t), Some(Notice::Alert(_, text)) if text.starts_with("Tracking lost")));
+        // Only the table in view: the advice stays while single frames give another reason.
+        app.show_tracking(flat(), ago(400));
+        app.show_tracking(tracking_status(TrackingState::Lost), now);
+        assert!(matches!(viewport_notice(&app, &t), Some(Notice::Alert(_, text)) if text == LOST_ON_FLAT));
+        app.show_tracking(flat(), ago(1500));
+        app.show_tracking(tracking_status(TrackingState::Lost), now);
+        assert!(matches!(viewport_notice(&app, &t), Some(Notice::Alert(_, text)) if text != LOST_ON_FLAT));
+        // Back: the pill says so for a moment.
+        app.show_tracking(found(), ago(200));
+        app.show_tracking(tracking_status(TrackingState::Tracking), now);
+        assert!(matches!(viewport_notice(&app, &t), Some(Notice::Pill(_, text)) if text == "Re-locating…"));
     }
 
     #[test]
