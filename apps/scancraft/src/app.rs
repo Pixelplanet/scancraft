@@ -18504,9 +18504,10 @@ mod tests {
         assert!(app.status.starts_with("Not imported"), "{}", app.status);
         app.import_revo_markers(&file);
         assert_eq!(app.marker_maps.maps.last().unwrap().name, "Wall");
-        // Delete Marker Map removes the chosen one from the library folder.
+        // Delete Marker Map removes the chosen one from the library folder (its file found by
+        // the id inside, the same expression the app uses).
         let wall = app.marker_maps.chosen.clone().unwrap();
-        let path = app.marker_maps.dir.join(app.marker_maps.get(&wall).unwrap().file_name());
+        let path = scancraft_markers::StoredMarkerMap::find_file(&app.marker_maps.dir, &wall).unwrap();
         app.delete_marker_map(&wall);
         assert!(!path.exists() && app.marker_maps.get(&wall).is_none() && app.marker_maps.chosen.is_none());
         // A map chosen for Global Marker tracking makes a capture track against it; other modes
@@ -18517,6 +18518,92 @@ mod tests {
         assert!(app.marker_map_for_capture(&ScanConfig { tracking: scancraft_driver::TrackingMode::Marker, ..ScanConfig::default() }).is_none());
         app.choose_marker_map(None);
         assert!(app.marker_map_for_capture(&gm).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review map-code-3 (app side): an old map stored by 0.4.0 or earlier (file named after its
+    /// id) and a new map of the same name are both listed; deleting the old one removes the old
+    /// file, not the new map's. With name-based file names the delete removed the new map's
+    /// file and the old one came back after a restart.
+    #[test]
+    fn deleting_an_old_id_named_map_removes_its_own_file_not_a_same_named_new_one() {
+        let dir = temp_dir("review-delete-old");
+        let mut app = app();
+        app.marker_maps = marker_map_ops::MarkerMaps::open(dir.join("library"));
+        std::fs::create_dir_all(&app.marker_maps.dir).unwrap();
+        // An old map: the file is named after its id, as 0.4.0 wrote it.
+        let centres = [[10.0, 0.0, 0.0], [60.0, 5.0, 1.0], [30.0, 50.0, 0.0], [-20.0, 40.0, 2.0], [-35.0, -10.0, 0.5], [5.0, -45.0, 0.0]];
+        let old = scancraft_markers::StoredMarkerMap::from_markers(
+            "Desk",
+            scancraft_markers::MapOrigin::Imported { file: "marker_framework.mkf".into() },
+            centres.iter().map(|c| (Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32), 6.0)),
+        );
+        let old_path = app.marker_maps.dir.join(format!("{}{}", old.id, scancraft_markers::library::STORED_MAP_SUFFIX));
+        std::fs::write(&old_path, serde_json::to_string_pretty(&old).unwrap()).unwrap();
+        // A new map of the same name, saved now (id-based file name).
+        let file = dir.join("Bracket").join("marker_framework.mkf");
+        write_mkf(&file, &centres);
+        app.marker_maps.next_name = "Desk".into();
+        app.import_revo_markers(&file);
+        let new = app.marker_maps.maps.iter().find(|m| m.id != old.id).unwrap().clone();
+        assert_eq!(new.name, "Desk");
+        assert_ne!(old.id, new.id);
+        // Both are listed and both are in the library (the old one found by the id inside its
+        // file, not by a name-based path).
+        app.marker_maps.know(&Arc::new(old.clone()));
+        assert_eq!(app.marker_maps.maps.len(), 2);
+        assert!(app.marker_maps.in_library(&old), "the old id-named file is found by its id");
+        assert!(app.marker_maps.in_library(&new));
+        // Deleting the old one removes the old file; the new map and its file stay.
+        app.delete_marker_map(&old.id);
+        assert!(!old_path.exists(), "the old id-named file is gone");
+        assert!(app.marker_maps.get(&new.id).is_some(), "the new map is still listed");
+        assert!(scancraft_markers::StoredMarkerMap::find_file(&app.marker_maps.dir, &new.id).is_some(), "the new map's file is still there");
+        assert!(app.marker_maps.in_library(&new));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review map-code-3b (app side): a project from another PC brings its own map named like a
+    /// library map ("Marker map 1", the default name). Deleting the project's map must not
+    /// remove the user's library map of the same name.
+    #[test]
+    fn deleting_a_project_map_does_not_remove_a_library_map_of_the_same_name() {
+        let dir = temp_dir("review-project-map");
+        let mut app = app();
+        app.marker_maps = marker_map_ops::MarkerMaps::open(dir.join("library"));
+        let centres = [[10.0, 0.0, 0.0], [60.0, 5.0, 1.0], [30.0, 50.0, 0.0], [-20.0, 40.0, 2.0], [-35.0, -10.0, 0.5], [5.0, -45.0, 0.0]];
+        // The user's own library map, named "Marker map 1" (the default name).
+        let file = dir.join("A").join("marker_framework.mkf");
+        write_mkf(&file, &centres);
+        app.import_revo_markers(&file);
+        let library_map = app.marker_maps.maps[0].clone();
+        assert_eq!(library_map.name, "A");
+        app.marker_maps.maps[0] = Arc::new(scancraft_markers::StoredMarkerMap {
+            name: "Marker map 1".into(),
+            ..(*library_map).clone()
+        });
+        let library_map = app.marker_maps.maps[0].clone();
+        library_map.save_in(&app.marker_maps.dir).unwrap();
+        assert!(app.marker_maps.in_library(&library_map));
+        // A project from another PC brings its own map, also named "Marker map 1" (a different
+        // id, no library file).
+        let project_map = Arc::new(scancraft_markers::StoredMarkerMap::from_markers(
+            "Marker map 1",
+            scancraft_markers::MapOrigin::Imported { file: "marker_framework.mkf".into() },
+            centres.iter().map(|c| (Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32), 6.0)),
+        ));
+        assert_ne!(project_map.id, library_map.id);
+        app.marker_maps.know(&project_map);
+        assert_eq!(app.marker_maps.maps.len(), 2);
+        // The project map is not in the library (no file holds its id).
+        assert!(!app.marker_maps.in_library(&project_map));
+        assert!(app.marker_maps.in_library(&library_map));
+        // Deleting the project map removes nothing from disk; the library map and its file stay.
+        app.delete_marker_map(&project_map.id);
+        assert!(app.marker_maps.get(&library_map.id).is_some(), "the library map is still listed");
+        assert!(scancraft_markers::StoredMarkerMap::find_file(&app.marker_maps.dir, &library_map.id).is_some(), "the library map's file is still there");
+        assert!(app.marker_maps.in_library(&library_map));
+        assert_eq!(scancraft_markers::StoredMarkerMap::list(&app.marker_maps.dir).len(), 1, "one map on disk");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

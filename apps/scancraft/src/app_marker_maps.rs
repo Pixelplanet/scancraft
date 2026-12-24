@@ -117,9 +117,12 @@ impl MarkerMaps {
         (1..).map(|n| format!("Marker map {n}")).find(|name| !self.maps.iter().any(|m| &m.name == name)).unwrap_or_default()
     }
 
-    /// Whether the library file of `map` exists (maps from an opened project may not).
+    /// Whether the library file of `map` exists (maps from an opened project may not). Found by
+    /// the id inside the files, so an old id-named file (0.4.0 or earlier) and a file written
+    /// under a plain name by a test build are found too — a name-based lookup misses them and
+    /// can point at another map's file (review map-code-3).
     pub fn in_library(&self, map: &StoredMarkerMap) -> bool {
-        self.dir.join(map.file_name()).is_file()
+        StoredMarkerMap::find_file(&self.dir, &map.id).is_some()
     }
 }
 
@@ -295,11 +298,11 @@ impl ScanCraftApp {
     }
 
     /// Delete Marker Map: removes a map from the library (passes already tracked against it keep
-    /// their copy in the project).
+    /// their copy in the project). The file is found by the id inside it, so the map's own file
+    /// is removed, never another map's of the same name (review map-code-3).
     pub fn delete_marker_map(&mut self, id: &str) {
         let Some(map) = self.marker_maps.get(id).cloned() else { return };
-        let path = self.marker_maps.dir.join(map.file_name());
-        if path.is_file() {
+        if let Some(path) = StoredMarkerMap::find_file(&self.marker_maps.dir, id) {
             if let Err(e) = std::fs::remove_file(&path) {
                 self.say(Tone::Error, format!("{} could not be deleted: {e}", map.name));
                 return;
