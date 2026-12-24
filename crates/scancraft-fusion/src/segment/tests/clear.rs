@@ -1239,3 +1239,102 @@ fn scenery_smeared_round_the_object_does_not_replace_it() {
     let c = check(&b.s, None);
     assert_eq!((c.unsure, b.s.kept(&c.segmentation, Part::Object), b.s.kept(&c.segmentation, Part::Clutter)), (None, 1.0, 0.0));
 }
+
+// ---- Plate pass without the loose clutter beside it (2026-12-24, R2 of revo-scraper-v1).
+
+/// A 100 x 60 mm plate, `t` mm thick, scanned alone (no table): its top and its four sides. With
+/// `bosses`, round bosses on the top. The side in view all round is what makes the plane the
+/// face of a plate ([`Verdict::Plate`]).
+fn plate_alone(t: f32, bosses: &[(Vec2, f32, f32)]) -> Scene {
+    let mut b = Build::new(95);
+    let r = ([-50.0, 50.0], [-30.0, 30.0]);
+    b.level(Part::Object, t, r.0, r.1, 1.0, |q| bosses.iter().all(|(c, radius, _)| c.distance(q) > *radius));
+    b.sides(Part::Object, r.0, r.1, [0.05, t]);
+    for &(c, radius, top) in bosses {
+        b.round(Part::Object, c, radius, [t, top], 1.0);
+        b.level(Part::Object, top, [c.x - radius, c.x + radius], [c.y - radius, c.y + radius], 1.0, |q| c.distance(q) <= radius);
+    }
+    b.s
+}
+
+/// The bossed plate of [`plate_alone`] with one extra block beside it.
+fn plate_with_block(x: [f32; 2], y: [f32; 2], z: [f32; 2]) -> Scene {
+    let bosses = [(Vec2::new(10.0, 5.0), 6.0, 15.0)];
+    let mut b = Build::new(95);
+    b.s = plate_alone(3.0, &bosses);
+    b.block(Part::Clutter, x, y, z);
+    b.s
+}
+
+#[test]
+fn a_plate_alone_drops_loose_clutter_beside_it() {
+    // R2 of revo-scraper-v1: the plate verdict kept all 23 418 points, 590 of them loose pieces
+    // 40-96 mm beside the part. The plate's own piece stays; small pieces clearly apart go.
+    let bosses = [(Vec2::new(10.0, 5.0), 6.0, 15.0)];
+    let s = plate_with_block([95.0, 105.0], [-5.0, 5.0], [0.0, 10.0]);
+    let c = check(&s, None);
+    assert_eq!(c.unsure, None, "no note: the clutter is clearly apart");
+    assert_eq!(s.kept(&c.segmentation, Part::Object), 1.0, "the plate stays whole");
+    assert_eq!(s.kept(&c.segmentation, Part::Clutter), 0.0, "the loose block 40 mm beside it goes");
+    // Without the rule (the old keep-whole), the clutter stayed: 17 235 points kept, not 16 050.
+    assert!(c.segmentation.count(SegmentLabel::Object) < s.points.len(), "not the old keep-whole");
+    // The plate alone, no clutter: everything stays, as before.
+    let alone = plate_alone(3.0, &bosses);
+    let c = check(&alone, None);
+    assert_eq!((c.segmentation.count(SegmentLabel::Object), c.unsure), (alone.points.len(), None));
+}
+
+#[test]
+fn a_plate_alone_keeps_a_small_piece_near_it() {
+    // A piece within `cut_join_gap_mm` (2 mm) of the plate stays: losing part surface is worse
+    // than keeping clutter. Beyond it, the piece goes.
+    let near = plate_with_block([51.8, 58.8], [-5.0, 5.0], [0.0, 10.0]);
+    let c = check(&near, None);
+    assert_eq!(near.kept(&c.segmentation, Part::Object), 1.0, "the plate stays");
+    assert_eq!(near.kept(&c.segmentation, Part::Clutter), 1.0, "the piece 1.8 mm away stays");
+    let far = plate_with_block([53.0, 60.0], [-5.0, 5.0], [0.0, 10.0]);
+    let c = check(&far, None);
+    assert_eq!(far.kept(&c.segmentation, Part::Clutter), 0.0, "the piece 3 mm away goes");
+}
+
+#[test]
+fn a_plate_in_two_large_patches_is_kept_whole() {
+    // Both ends of a flat bar scanned with nothing between: neither patch may go without a note.
+    // Each patch has points on the plane, so both stay.
+    let bosses = [(Vec2::new(10.0, 5.0), 6.0, 15.0)];
+    for gap in [4.0f32, 20.0] {
+        let whole = plate_alone(3.0, &bosses);
+        let s = only(&whole, |i| (whole.points[i].x).abs() > gap / 2.0);
+        let c = check(&s, None);
+        assert_eq!(s.kept(&c.segmentation, Part::Object), 1.0, "gap {gap} mm: both patches stay");
+    }
+    // A small fragment of the plate's own face, far from the main piece: on the plane, so it
+    // stays (it is part surface, not clutter).
+    let mut b = Build::new(95);
+    b.s = plate_alone(3.0, &bosses);
+    b.level(Part::Object, 3.0, [80.0, 90.0], [-5.0, 5.0], 1.0, |_| true);
+    let s = b.s;
+    let c = check(&s, None);
+    assert_eq!(s.kept(&c.segmentation, Part::Object), 1.0, "the on-plane fragment stays");
+    // A second large piece (a rival part) stays too, with the usual note.
+    let s = plate_with_block([70.0, 110.0], [-25.0, 25.0], [0.0, 20.0]);
+    let c = check(&s, None);
+    assert_eq!(s.kept(&c.segmentation, Part::Object), 1.0, "the plate stays");
+    assert_eq!(s.kept(&c.segmentation, Part::Clutter), 1.0, "the large rival stays");
+    assert_eq!(c.unsure, Some(Unsure::CloseCall), "a large second piece is noted");
+}
+
+#[test]
+fn clicks_on_a_plate_pass_win_over_the_clutter_rule() {
+    // With seeds the rule never runs ([`checked`] calls it only without clicks), so the user's
+    // keep and exclude clicks win as before.
+    let s = plate_with_block([95.0, 105.0], [-5.0, 5.0], [0.0, 10.0]);
+    let block = Vec3::new(100.0, 0.0, 10.0);
+    let on_plate = Vec3::new(0.0, 15.0, 3.0);
+    // An exclude click on the loose block: only it goes.
+    for keep in [Vec::new(), vec![on_plate]] {
+        let c = check(&s, Some(&Seeds { positive: keep, negative: vec![block] }));
+        assert_eq!(s.kept(&c.segmentation, Part::Object), 1.0, "the plate stays");
+        assert_eq!(s.kept(&c.segmentation, Part::Clutter), 0.0, "the clicked block goes");
+    }
+}

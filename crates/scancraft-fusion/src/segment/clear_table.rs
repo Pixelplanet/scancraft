@@ -746,6 +746,76 @@ impl Pieces {
     }
 }
 
+/// A pass that holds a plate alone ([`Verdict::Plate`]: the plane is its face, its side in view
+/// all round), without the loose clutter beside it: the plate's own piece and what belongs to it.
+/// Before, the whole pass was kept without a note, and loose points tens of millimetres beside
+/// the part stayed in (R2 of `revo-scraper-v1` kept 23 418 instead of 22 828 points, which turned
+/// Align round by 177 degrees and read Good).
+///
+/// Pieces are found over all points, the plane's included, so the plate is never cut
+/// ([`linked_pieces`], as in [`plate_with_clicks`]); the plate is the piece with the most points
+/// on the plane. A piece beside it is clutter only when it is **small** against the plate (under
+/// `LYING_RIVAL_SHARE` of its points, the share at which the lying-flat rule takes a piece for
+/// possibly the part), **clearly apart** (further than `cfg.cut_join_gap_mm`, the tight gap the
+/// module keeps near a cut plane so a marker block or table speckle is not taken with the part)
+/// and **off the plane** (no point within `BAND_MM` facing the plane's way: a patch of the part's
+/// own face or a sticker on it stays, the side of a block that only crosses the plane's height
+/// does not). A near piece joins silently, as pieces within the join gap do elsewhere in the
+/// module; a large piece (a second part, or a patch of the part scanned separately) stays with
+/// the `CloseCall` note. `None` when no piece lies on the
+/// plane, and the pass is kept whole as before.
+pub(super) fn plate_pieces(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, e: PlaneEvidence) -> Option<Checked> {
+    let plane = e.plane?;
+    let all: Vec<usize> = (0..points.len()).filter(|&i| usable(points[i])).collect();
+    let (piece, sizes) = linked_pieces(points, &all, cfg.cut_link_mm.max(0.05));
+    let mut members: Vec<Vec<usize>> = vec![Vec::new(); sizes.len()];
+    let mut on = vec![0usize; sizes.len()];
+    for (k, &i) in all.iter().enumerate() {
+        members[piece[k]].push(i);
+        on[piece[k]] += (plane.height_of(points[i]).abs() <= BAND_MM && faces(normals.map_or(Vec3::ZERO, |n| n[i]), plane.normal)) as usize;
+    }
+    let plate = (0..sizes.len()).max_by_key(|&c| on[c])?;
+    (on[plate] > 0).then_some(())?;
+    // Near: within `cut_join_gap_mm` of the plate's points — the tight gap the module uses near a
+    // cut plane, so a marker block or table speckle beside the part is not taken with it. The
+    // grid's cell is that reach, so one ring of cells covers it; with the gap 0 nothing is near.
+    let reach = cfg.cut_join_gap_mm.max(0.0);
+    let near = PointGrid::new(points, members[plate].iter().copied(), reach.max(0.05));
+    let mut labels = vec![SegmentLabel::Other; points.len()];
+    let mut large = false;
+    let (mut dropped, mut dropped_points) = (0usize, 0usize);
+    for c in 0..sizes.len() {
+        let keep = c == plate
+            || on[c] > 0
+            || {
+                if sizes[c] as f32 >= LYING_RIVAL_SHARE * sizes[plate] as f32 {
+                    large = true;
+                    true
+                } else {
+                    // Small and off the plane: clutter only when clearly apart.
+                    let apart = reach <= 0.0 || !members[c].iter().any(|&i| near.nearest(points, points[i], reach).is_some());
+                    if apart {
+                        dropped += 1;
+                        dropped_points += sizes[c];
+                    }
+                    !apart
+                }
+            };
+        if keep {
+            for &i in &members[c] {
+                labels[i] = SegmentLabel::Object;
+            }
+        }
+    }
+    log::debug!(
+        "plate pass: {} pieces, the plate's {} points, {} on the plane; dropped {dropped} pieces / {dropped_points} points; large piece kept: {large}",
+        sizes.len(),
+        sizes[plate],
+        on[plate]
+    );
+    Some(Checked { segmentation: Segmentation { labels, support: None }, plane: Some(e), unsure: large.then_some(Unsure::CloseCall) })
+}
+
 /// Clicks on a pass that holds a plate alone: everything stays but the loose pieces excluded. `None`
 /// when a click excludes the plate itself or something on it, or keeps something that stands on it.
 fn plate_with_clicks(points: &[Vec3], cfg: &SegmentConfig, seeds: &Seeds, e: PlaneEvidence) -> Option<Checked> {

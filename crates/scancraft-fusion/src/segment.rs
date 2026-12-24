@@ -328,7 +328,11 @@ fn checked(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, seeds
         match clear {
             clear_table::Verdict::Table(t) => return clear_table::isolate(points, normals, cfg, seeds, t),
             clear_table::Verdict::Whole(e, why, _) => return keep_whole(points, Some(e), why),
-            clear_table::Verdict::Plate(e) => return Checked { unsure: None, ..keep_whole(points, Some(e), Unsure::PlateEdge) },
+            clear_table::Verdict::Plate(e) => {
+                // The plane is the part's own face, so nothing is cut; but the pass does not hold
+                // the part alone: loose clutter beside it stays out ([`clear_table::plate_pieces`]).
+                return clear_table::plate_pieces(points, normals, cfg, e).unwrap_or_else(|| Checked { unsure: None, ..keep_whole(points, Some(e), Unsure::PlateEdge) });
+            }
             clear_table::Verdict::Unclear => {}
         }
     } else if let Some(c) = clear_table::with_clicks(points, normals, cfg, seeds, clear) {
