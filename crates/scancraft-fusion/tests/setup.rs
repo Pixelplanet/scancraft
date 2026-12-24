@@ -220,6 +220,78 @@ fn cancel_flags_nothing() {
     assert!(r.setup.iter().all(|&f| !f), "cancelled run flagged points");
 }
 
+/// The facing rule on the case the brief asks for: noise 0.15 mm, a part whose side wall starts
+/// in the table's plane, and a low 2 mm step on the part. The wall's lowest points lie within the
+/// removal limit of the table (measured along the table's normal), so only the facing test keeps
+/// them: without it they match the table (the pass normal is ignored for the residual direction)
+/// and are removed. Numbers with and without the rule are printed by the test.
+#[test]
+fn facing_rule_matters_on_a_wall_starting_in_the_table_plane() {
+    // The part: a 20 mm wall standing on the table (its side faces start at z = 0, in the
+    // table's plane) with a 2 mm step on top.
+    let mut pass_scene = setup_scene();
+    pass_scene.shapes.push((
+        bx(Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 20.0)),
+        Kind::Part,
+    ));
+    pass_scene.shapes.push((
+        bx(Vec3::new(-10.0, -10.0, 20.0), Vec3::new(0.0, 10.0, 22.0)),
+        Kind::Part,
+    ));
+    let noise = 0.15f32;
+    let mut rng = Rng::new(1u64.wrapping_mul(7919).wrapping_add(17));
+    let setup_cloud = render_full(&setup_scene(), &setup_views(), 0.7, noise, 0.8, 0.0, &mut rng);
+    let mut pass_cloud = render_full(&pass_scene, &setup_views(), 0.7, noise, 0.8, 0.0, &mut rng);
+    let (rot, trans) = offset(0.3, 0.0);
+    apply_offset(&mut pass_cloud, rot, trans);
+
+    // Wall points: part points on a vertical face in the lowest 1 mm (z in [0, 1] in truth).
+    let wall: Vec<usize> = (0..pass_cloud.len())
+        .filter(|&i| {
+            pass_cloud.kinds[i] == Kind::Part
+                && pass_cloud.truth[i].z >= -0.5
+                && pass_cloud.truth[i].z <= 1.0
+                && pass_cloud.truth_normals[i].z.abs() < 0.5
+        })
+        .collect();
+    assert!(!wall.is_empty(), "no wall points rendered");
+
+    let run = |cfg: &SetupConfig| {
+        let r = remove_setup(
+            &pass_cloud.points,
+            Some(&pass_cloud.normals),
+            &setup_cloud.points,
+            Some(&setup_cloud.normals),
+            cfg,
+            None,
+        );
+        assert!(r.refused.is_none(), "refused: {:?}", r.refused);
+        let kept = wall.iter().filter(|&&i| !r.removed(i) && !r.crumb[i]).count();
+        kept as f32 / wall.len() as f32
+    };
+    let with = run(&SetupConfig::default());
+    let mut no_facing = SetupConfig::default();
+    no_facing.facing_cos_min = -1.0; // facing test off
+    let without = run(&no_facing);
+    eprintln!(
+        "facing case (noise 0.15, wall from the table plane, 2 mm step): wall points {} kept with the facing rule {:.1} %, without {:.1} %",
+        wall.len(),
+        with * 100.0,
+        without * 100.0
+    );
+    assert!(
+        with >= 0.70,
+        "with the facing rule only {:.1} % of the wall's lowest 1 mm kept",
+        with * 100.0
+    );
+    assert!(
+        without < with,
+        "the facing rule made no difference ({:.1} % vs {:.1} %); it does not matter on this case",
+        with * 100.0,
+        without * 100.0
+    );
+}
+
 /// The facing rule: with the facing test disabled, side walls of a part standing on the table
 /// are matched onto the table and removed. With it (default), the lowest 1 mm of the walls
 /// stays. This test fails when the facing rule is switched off.

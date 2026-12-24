@@ -1499,6 +1499,11 @@ fn feature_coverage(
 /// is refused (wrong setup, an offset beyond [`SetupConfig::max_correction_mm`] /
 /// [`SetupConfig::max_correction_deg`], too little of the setup visible). A refusal flags
 /// nothing. Empty, NaN or duplicate input never panics.
+///
+/// A moved fixture is not detected as such: the rule removes what lies on the RECORDED setup
+/// surface, so the part of a moved block that still lies on the old surface (its bottom face on
+/// the recorded table strip, its top where it is coplanar with the old block's top) is removed
+/// with the rest; only its points away from every recorded surface stay.
 pub fn remove_setup(
     points: &[Vec3],
     normals: Option<&[Vec3]>,
