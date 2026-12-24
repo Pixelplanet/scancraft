@@ -591,14 +591,16 @@ pub(super) fn with_clicks(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &Segme
     Some(out)
 }
 
+/// Outline on the base plane, middle there, and lowest height over it (but for 1 %).
+type Shape = (Vec<(f32, f32)>, Vec2, f32);
+
 /// The connected pieces of the kept object above the surface it stands on.
 struct Pieces {
     members: Vec<Vec<usize>>,
     /// The piece of every point of theirs.
     of: Vec<Option<usize>>,
     near: PointGrid,
-    /// Outline on the base plane, middle there, and lowest height over it (but for 1 %).
-    shape: Vec<(Vec<(f32, f32)>, Vec2, f32)>,
+    shape: Vec<Shape>,
     flat: OnPlane,
 }
 
