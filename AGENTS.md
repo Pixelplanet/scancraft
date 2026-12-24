@@ -963,5 +963,6 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   Feature or Color pass** (`docs/reports/2026-12-23-pass-refine-dense.md`): new crate `scancraft-refine`, not used by the
   app yet. Stored frames are registered to each other directly; groups that contradict the rest are set aside, drift is
   taken out, new poses are kept only if they predict hidden frames better. Wrong points in the bad benchmark passes
-  27-37 % -> 0-0.2 % on five seeds (4 and 5 held out), no good pass worse, 8 s for 261 frames; a round part is refused.
+  27-38 % -> 0-1.4 % on six seeds (4 to 6 held out), no good pass worse, 8 s for 249 frames; round and flat parts are refused.
+  Reworked on 2026-12-24 after a review (report section 10; `hard_passes` makes the review's passes).
   `track_bench --passes / --refine / --study`; `refine_pass PASS_FOLDER` checks a saved pass. Next: run it on real passes.
