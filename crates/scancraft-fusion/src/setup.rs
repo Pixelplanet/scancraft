@@ -127,6 +127,11 @@ pub struct SetupConfig {
     pub feature_plane_mm: f32,
     /// Fewer feature points than this skip the wrong-setup check.
     pub min_feature_points: usize,
+    /// Observability: a correction direction is held when the noise over the square root of its
+    /// eigenvalue of the scaled normal matrix is at most this (mm, in the scaled space where
+    /// rotation lever arms are multiplied by the seen area's size). Directions the data do not
+    /// hold are left at zero instead of following noise.
+    pub held_std_mm: f32,
 }
 
 impl Default for SetupConfig {
@@ -159,6 +164,7 @@ impl Default for SetupConfig {
             min_feature_coverage: 0.10,
             feature_plane_mm: 2.0,
             min_feature_points: 500,
+            held_std_mm: 0.02,
         }
     }
 }
@@ -184,6 +190,29 @@ pub struct SetupCounts {
     pub kept: usize,
 }
 
+/// Which correction directions the seen setup data hold, from the eigenvalues of the scaled
+/// 6x6 normal matrix of the point-to-plane fit (rotation lever arms scaled by [`Observability::scale_mm`],
+/// the RMS distance of the matched points from the pivot, so rotation and translation directions
+/// are comparable). A direction is held when the measured noise over the square root of its
+/// eigenvalue is at most [`SetupConfig::held_std_mm`]; unheld directions are left at zero
+/// instead of following noise (a pass that sees only a flat table cannot measure a shift along
+/// the table or a turn about its normal, and must not pretend to).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Observability {
+    /// The point the linearised rotation is taken about (the matched points' centroid).
+    pub pivot: Vec3,
+    /// RMS distance of the matched points from the pivot (mm); rotation directions are scaled
+    /// by this to compare them with translation directions.
+    pub scale_mm: f32,
+    /// Held unit directions in the scaled space (first three components: rotation about x, y, z
+    /// multiplied by `scale_mm`; last three: translation x, y, z in mm). An update projected onto
+    /// these keeps only what the data hold.
+    pub held: Vec<[f32; 6]>,
+    /// Expected error of the correction per axis from the noise: rotation about x, y, z in
+    /// degrees, translation x, y, z in mm (marginal, from the diagonal of the scaled covariance).
+    pub axis_std: [f32; 6],
+}
+
 /// What [`remove_setup`] decided for every pass point.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SetupRemoval {
@@ -205,6 +234,8 @@ pub struct SetupRemoval {
     pub noise_mm: f32,
     /// The removal limit that follows the measured noise (mm); 0 when the fit did not run.
     pub limit_mm: f32,
+    /// Which correction directions the seen data hold; `None` when the fit did not run.
+    pub observability: Option<Observability>,
 }
 
 impl SetupRemoval {
@@ -608,7 +639,11 @@ fn matched_pivot(matches: &[&Match], weights: &[f32]) -> Vec3 {
     if wsum > 0.0 { csum / wsum as f32 } else { Vec3::ZERO }
 }
 
-fn solve_update(matches: &[&Match], weights: Option<&[f32]>, point_to_plane: bool) -> (Vec3, Vec3) {
+fn solve_update(
+    matches: &[&Match],
+    weights: Option<&[f32]>,
+    point_to_plane: bool,
+) -> (Vec3, Vec3, [[f64; 6]; 6]) {
     // The linearised rotation is taken about the centroid of the matched pass points. About the
     // world origin the lever arms are tens of millimetres, which scales the rotation block of the
     // normal equations by ~1000 against the translation block; the tiny Tikhonov term then damps
@@ -660,18 +695,191 @@ fn solve_update(matches: &[&Match], weights: Option<&[f32]>, point_to_plane: boo
             }
         }
     }
+    let raw = ata;
     let trace: f64 = (0..6).map(|i| ata[i][i]).sum();
     let lambda = trace * 1e-9 + 1e-12;
     for i in 0..6 {
         ata[i][i] += lambda;
     }
-    match solve6(ata, atb) {
+    let step = match solve6(ata, atb) {
         Some(x) => (
             Vec3::new(x[0] as f32, x[1] as f32, x[2] as f32),
             Vec3::new(x[3] as f32, x[4] as f32, x[5] as f32),
         ),
         None => (Vec3::ZERO, Vec3::ZERO),
+    };
+    (step.0, step.1, raw)
+}
+
+/// Eigen-decomposition of a symmetric 6x6 matrix by cyclic Jacobi rotations. Returns the
+/// eigenvalues and the eigenvectors as columns of `vecs` (`vecs[row][col]` = row `row` of
+/// eigenvector `col`).
+fn jacobi_eigen_6(mut a: [[f64; 6]; 6]) -> ([f64; 6], [[f64; 6]; 6]) {
+    let mut vecs = [[0f64; 6]; 6];
+    for i in 0..6 {
+        vecs[i][i] = 1.0;
     }
+    for _ in 0..100 {
+        let mut off = 0f64;
+        for i in 0..6 {
+            for j in (i + 1)..6 {
+                off += a[i][j] * a[i][j];
+            }
+        }
+        if off < 1e-20 {
+            break;
+        }
+        for p in 0..6 {
+            for q in (p + 1)..6 {
+                if a[p][q].abs() < 1e-18 {
+                    continue;
+                }
+                let theta = 0.5 * (a[q][q] - a[p][p]).atan2(2.0 * a[p][q]);
+                let c = theta.cos();
+                let sn = theta.sin();
+                for k in 0..6 {
+                    let akp = a[k][p];
+                    let akq = a[k][q];
+                    a[k][p] = c * akp - sn * akq;
+                    a[k][q] = sn * akp + c * akq;
+                }
+                for k in 0..6 {
+                    let apk = a[p][k];
+                    let aqk = a[q][k];
+                    a[p][k] = c * apk - sn * aqk;
+                    a[q][k] = sn * apk + c * aqk;
+                }
+                for k in 0..6 {
+                    let vkp = vecs[k][p];
+                    let vkq = vecs[k][q];
+                    vecs[k][p] = c * vkp - sn * vkq;
+                    vecs[k][q] = sn * vkp + c * vkq;
+                }
+            }
+        }
+    }
+    let mut values = [0f64; 6];
+    for i in 0..6 {
+        values[i] = a[i][i];
+    }
+    (values, vecs)
+}
+
+/// The observability of the correction from the normal matrix of the fit: which directions the
+/// seen data hold, and the expected error per axis. `ata` is the raw (unregularised) normal
+/// matrix of the linearised point-to-plane fit about `pivot`, `sigma` the measured noise (mm).
+///
+/// The rotation lever arms are scaled by `L`, the RMS distance of the matched points from the
+/// pivot (the size of the seen area), so rotation and translation directions are comparable in
+/// the scaled space. A direction is held when `sigma / sqrt(eigenvalue)` is at most
+/// `cfg.held_std_mm`; the update is then projected onto the held directions, leaving what the
+/// data do not hold at zero instead of following noise.
+fn observability(
+    ata: &[[f64; 6]; 6],
+    pivot: Vec3,
+    matches: &[&Match],
+    weights: &[f32],
+    sigma: f32,
+    cfg: &SetupConfig,
+) -> Observability {
+    // RMS distance of the matched points from the pivot: the size of the seen area.
+    let mut wsum = 0f64;
+    let mut r2 = 0f64;
+    for (mi, m) in matches.iter().enumerate() {
+        let w = weights[mi] as f64;
+        if w <= 0.0 {
+            continue;
+        }
+        wsum += w;
+        r2 += w * (m.pc - pivot).length_squared() as f64;
+    }
+    let scale = if wsum > 0.0 { (r2 / wsum).sqrt() as f32 } else { 1.0 };
+    let scale = scale.max(1e-3);
+    // Scaled normal matrix: rotation rows multiplied by 1/scale... the update vector is
+    // x' = (scale * omega, dt), so the rows scale by (1/scale, 1) and M' = D^-1 M D^-1 with
+    // D = diag(scale, scale, scale, 1, 1, 1).
+    let mut m = [[0f64; 6]; 6];
+    for i in 0..6 {
+        for j in 0..6 {
+            let di = if i < 3 { scale as f64 } else { 1.0 };
+            let dj = if j < 3 { scale as f64 } else { 1.0 };
+            m[i][j] = ata[i][j] / (di * dj);
+        }
+    }
+    let (values, vecs) = jacobi_eigen_6(m);
+    let sigma = sigma.max(1e-6) as f64;
+    let mut held: Vec<[f32; 6]> = Vec::new();
+    for col in 0..6 {
+        let lambda = values[col].max(0.0);
+        if lambda <= 0.0 {
+            continue;
+        }
+        let std = sigma / lambda.sqrt();
+        if std <= cfg.held_std_mm as f64 {
+            let mut v = [0f32; 6];
+            let mut norm = 0f64;
+            for row in 0..6 {
+                norm += vecs[row][col] * vecs[row][col];
+            }
+            let norm = norm.sqrt().max(1e-12);
+            for row in 0..6 {
+                v[row] = (vecs[row][col] / norm) as f32;
+            }
+            held.push(v);
+        }
+    }
+    // Expected error per axis, marginal from the diagonal of the scaled covariance sigma^2 M'^-1.
+    // Computed by solving M' x = e_k for each axis (cheap 6x6 solves).
+    let mut axis_std = [0f32; 6];
+    for k in 0..6 {
+        let mut e = [0f64; 6];
+        e[k] = 1.0;
+        let mut mm = m;
+        let trace: f64 = (0..6).map(|i| mm[i][i]).sum();
+        for i in 0..6 {
+            mm[i][i] += trace * 1e-12 + 1e-18;
+        }
+        if let Some(x) = solve6(mm, e) {
+            let var = sigma * sigma * x[k].max(0.0);
+            let std = var.sqrt() as f32;
+            axis_std[k] = if k < 3 {
+                // rotation axis: scaled std is scale * omega, so omega std = std / scale (rad)
+                (std / scale).to_degrees()
+            } else {
+                std
+            };
+        } else {
+            axis_std[k] = f32::INFINITY;
+        }
+    }
+    Observability { pivot, scale_mm: scale, held, axis_std }
+}
+
+/// Project a linearised update (rotation vector about the pivot, translation) onto the held
+/// directions of `obs`, in the scaled space. Unheld directions are left at zero.
+fn project_held(x: [f64; 6], obs: &Observability) -> [f64; 6] {
+    if obs.held.is_empty() {
+        return x;
+    }
+    let scale = obs.scale_mm as f64;
+    let mut xs = [0f64; 6];
+    for i in 0..6 {
+        xs[i] = if i < 3 { x[i] * scale } else { x[i] };
+    }
+    let mut out = [0f64; 6];
+    for v in &obs.held {
+        let mut dot = 0f64;
+        for i in 0..6 {
+            dot += v[i] as f64 * xs[i];
+        }
+        for i in 0..6 {
+            out[i] += dot * v[i] as f64;
+        }
+    }
+    for i in 0..6 {
+        out[i] = if i < 3 { out[i] / scale } else { out[i] };
+    }
+    out
 }
 
 /// Solve a 6x6 system by Gaussian elimination with partial pivoting.
@@ -718,6 +926,7 @@ struct FitOutcome {
     sigma: f32,
     correspondences: usize,
     inliers: usize,
+    observability: Observability,
 }
 
 /// Trimmed ICP of the pass sample onto the setup cloud. `coarse_gate`/`fine_gate` schedule the
@@ -820,15 +1029,24 @@ fn fit_correction(
                 }
             })
             .collect();
-        let (omega, dt) = solve_update(&inliers, Some(&weights), ctx.setup_normals.is_some());
+        let (omega, dt, ata) = solve_update(&inliers, Some(&weights), ctx.setup_normals.is_some());
+        // The solver linearised about the matched centroid; apply the rotation about the same
+        // point so the applied step is the solved step.
+        let pivot = matched_pivot(&inliers, &weights);
+        // Leave the directions the data do not hold at zero instead of following noise: project
+        // the update onto the held eigen-directions of the scaled normal matrix.
+        let obs = observability(&ata, pivot, &inliers, &weights, sigma, cfg);
+        let x = project_held(
+            [omega.x as f64, omega.y as f64, omega.z as f64, dt.x as f64, dt.y as f64, dt.z as f64],
+            &obs,
+        );
+        let omega = Vec3::new(x[0] as f32, x[1] as f32, x[2] as f32);
+        let dt = Vec3::new(x[3] as f32, x[4] as f32, x[5] as f32);
         let dq = if omega.length_squared() < 1e-24 {
             Quat::IDENTITY
         } else {
             Quat::from_scaled_axis(omega)
         };
-        // The solver linearised about the matched centroid; apply the rotation about the same
-        // point so the applied step is the solved step.
-        let pivot = matched_pivot(&inliers, &weights);
         rot = dq * rot;
         trans = dq * (trans - pivot) + pivot + dt;
         // Convergence: the probe runs reach the true correction within ~6 iterations; continuing
@@ -855,12 +1073,82 @@ fn fit_correction(
     // Noise of the whole correspondence set (the trimmed head underestimates it, which made
     // the removal limit too tight at high noise).
     let (_, sigma, _) = robust_scale(&rs, 1.0, cfg.trim_sigma, cfg.min_trim_mm);
+    // Final observability from the converged transform's normal matrix, and the correction
+    // projected onto the held directions (the loop already projected every step; this also
+    // covers the case where the loop broke before any projection).
+    let hard = (cfg.trim_sigma * sigma).max(cfg.min_trim_mm);
+    let inliers: Vec<&Match> = matches
+        .iter()
+        .filter(|m| (m.r - center).abs() <= hard)
+        .collect();
+    if inliers.len() < cfg.min_correspondences {
+        return Err(too_few(inliers.len()));
+    }
+    let huber = (1.5 * sigma).max(1e-4);
+    let weights: Vec<f32> = inliers
+        .iter()
+        .map(|m| {
+            let a = (m.r - center).abs();
+            if a <= huber {
+                1.0
+            } else {
+                huber / a
+            }
+        })
+        .collect();
+    let pivot = matched_pivot(&inliers, &weights);
+    let (_, _, ata) = solve_update(&inliers, Some(&weights), ctx.setup_normals.is_some());
+    let obs = observability(&ata, pivot, &inliers, &weights, sigma, cfg);
+    if obs.held.is_empty() {
+        return Err(FitError::Refused(
+            "the seen setup does not constrain the correction in any direction; nothing was removed"
+                .to_string(),
+        ));
+    }
+    // Project the accumulated correction onto the held directions: decompose the correction's
+    // error from identity about the pivot, keep the held part.
+    let corr = SetupCorrection { rotation: rot, translation: trans };
+    let x = correction_vector(&corr, pivot);
+    let xh = project_held(x, &obs);
+    let corr = correction_from_vector(xh, pivot);
     Ok(FitOutcome {
-        correction: SetupCorrection { rotation: rot, translation: trans },
+        correction: corr,
         sigma,
         correspondences: matches.len(),
         inliers: inlier_rs.len(),
+        observability: obs,
     })
+}
+
+/// The linearised 6-vector of a correction about `pivot`: rotation vector, and the translation
+/// that together with the rotation about the pivot reproduces the correction.
+fn correction_vector(c: &SetupCorrection, pivot: Vec3) -> [f64; 6] {
+    let omega = c.rotation.to_scaled_axis();
+    // c.apply(p) = R p + t = pivot + R (p - pivot) + [t + (R - I) pivot]
+    let dt = c.translation + (c.rotation * pivot - pivot);
+    [
+        omega.x as f64,
+        omega.y as f64,
+        omega.z as f64,
+        dt.x as f64,
+        dt.y as f64,
+        dt.z as f64,
+    ]
+}
+
+/// The correction back from its linearised 6-vector about `pivot` (inverse of
+/// [`correction_vector`]).
+fn correction_from_vector(x: [f64; 6], pivot: Vec3) -> SetupCorrection {
+    let omega = Vec3::new(x[0] as f32, x[1] as f32, x[2] as f32);
+    let rot = if omega.length_squared() < 1e-24 {
+        Quat::IDENTITY
+    } else {
+        Quat::from_scaled_axis(omega)
+    };
+    let dt = Vec3::new(x[3] as f32, x[4] as f32, x[5] as f32);
+    // t = dt - (R - I) pivot
+    let translation = dt - (rot * pivot - pivot);
+    SetupCorrection { rotation: rot, translation }
 }
 
 /// Flags per pass point of the main rule, and the limit used.
@@ -1230,6 +1518,7 @@ pub fn remove_setup(
     let correction = fit.correction;
     result.counts.correspondences = fit.correspondences;
     result.counts.fit_inliers = fit.inliers;
+    result.observability = Some(fit.observability);
     if correction.translation.length() > config.max_correction_mm
         || correction.angle_deg() > config.max_correction_deg
     {

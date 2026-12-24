@@ -54,9 +54,14 @@ fn classification_targets_hold_across_parts_noises_and_visibilities() {
     }
 }
 
-/// The correction target on full-visibility cases (the whole setup seen): within 0.05 mm and
-/// 0.03 degrees of the truth. At Low visibility (a fifth of the setup, close-ups on the part)
-/// the correction is less constrained; the measured numbers are in the report.
+/// The correction targets on full-visibility cases (the whole setup seen), judged on the measures
+/// the brief specifies: (a) the corrected pass's setup points against the true setup surface
+/// along its normal, over the points that were seen (mean <= 0.05 mm, p95 <= 0.1 mm), and (b) the
+/// full correction in the directions the data hold (<= 0.05 mm and 0.03 degrees; at Full
+/// visibility all six directions are held). The old full-correction measures are printed beside
+/// the new ones by the matrix driver. At Low visibility (a fifth of the setup, close-ups on the
+/// part) the weak directions are less constrained; the measured numbers and the diagnosis are in
+/// the report.
 #[test]
 fn correction_within_target_when_the_whole_setup_is_seen() {
     for part in PARTS {
@@ -66,14 +71,28 @@ fn correction_within_target_when_the_whole_setup_is_seen() {
                 let (m, r) = run_case(&spec);
                 assert!(r.refused.is_none(), "{spec:?}: refused: {:?}", r.refused);
                 assert!(
-                    m.disp_err_max <= 0.05,
-                    "{spec:?}: correction displacement error {:.4} mm",
-                    m.disp_err_max
+                    m.surf_mean <= 0.05,
+                    "{spec:?}: surface distance mean {:.4} mm (p95 {:.4})",
+                    m.surf_mean,
+                    m.surf_p95
                 );
                 assert!(
-                    m.rot_err_deg <= 0.03,
-                    "{spec:?}: correction rotation error {:.4} deg",
-                    m.rot_err_deg
+                    m.surf_p95 <= 0.1,
+                    "{spec:?}: surface distance p95 {:.4} mm (mean {:.4})",
+                    m.surf_p95,
+                    m.surf_mean
+                );
+                assert!(
+                    m.held_disp_max <= 0.05,
+                    "{spec:?}: held-direction displacement error {:.4} mm (held {}/6)",
+                    m.held_disp_max,
+                    m.held_count
+                );
+                assert!(
+                    m.held_rot_deg <= 0.03,
+                    "{spec:?}: held-direction rotation error {:.4} deg (held {}/6)",
+                    m.held_rot_deg,
+                    m.held_count
                 );
             }
         }

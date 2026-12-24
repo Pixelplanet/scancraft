@@ -612,6 +612,35 @@ impl PointGrid {
         self.any_within_facing(p, Vec3::ZERO, r, -2.0)
     }
 
+    /// The nearest point within `r` of `p`, with its normal.
+    pub fn nearest_within(&self, p: Vec3, r: f32) -> Option<(Vec3, Vec3)> {
+        let reach = (r / self.cell).ceil() as i32;
+        let base = [
+            (p.x / self.cell).floor() as i32,
+            (p.y / self.cell).floor() as i32,
+            (p.z / self.cell).floor() as i32,
+        ];
+        let r2 = r * r;
+        let mut best: Option<(f32, usize)> = None;
+        for dx in -reach..=reach {
+            for dy in -reach..=reach {
+                for dz in -reach..=reach {
+                    let key = [base[0] + dx, base[1] + dy, base[2] + dz];
+                    if let Some(list) = self.cells.get(&key) {
+                        for &i in list {
+                            let q = self.pts[i as usize];
+                            let d2 = q.distance_squared(p);
+                            if d2 <= r2 && best.map(|(b, _)| d2 < b).unwrap_or(true) {
+                                best = Some((d2, i as usize));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|(_, i)| (self.pts[i], self.nrm[i]))
+    }
+
     /// Any point within `r` of `p` whose normal agrees with `n` by at least `cos`.
     pub fn any_within_facing(&self, p: Vec3, n: Vec3, r: f32, cos: f32) -> bool {
         let reach = (r / self.cell).ceil() as i32;
@@ -659,6 +688,18 @@ pub struct Metrics {
     pub rot_err_deg: f32,
     pub disp_err_max: f32,
     pub disp_err_mean: f32,
+    /// New measure (a): along-normal distance of the corrected pass's setup points to the true
+    /// setup surface, over the points that were seen. Mean and 95th percentile (mm).
+    pub surf_mean: f32,
+    pub surf_p95: f32,
+    /// New measure (b): the correction error in the directions the data hold. Displacement over
+    /// the setup's true points (max, mm) and rotation (deg).
+    pub held_disp_max: f32,
+    pub held_rot_deg: f32,
+    /// How many of the 6 correction directions the data hold, and the expected per-axis error
+    /// (rotation x/y/z in deg, translation x/y/z in mm).
+    pub held_count: usize,
+    pub axis_std: [f32; 6],
     pub visibility: f32,
     pub refused: Option<String>,
     pub removed: usize,
@@ -809,10 +850,95 @@ pub fn evaluate(
         if n > 0 {
             m.disp_err_mean = sum / n as f32;
         }
+
+        // New measure (a): along-normal distance of the corrected pass's setup points to the
+        // true setup surface, over the points that were seen. Measured on the exact truth
+        // points (where the correction puts the pass's true setup points), not on the noisy
+        // measurements: the per-point scanner noise (up to 0.15 mm here) would otherwise
+        // dominate the distance and hide the correction error the target is about.
+        let truth_grid = PointGrid::build(&setup_cloud.truth, &setup_cloud.truth_normals, 2.0);
+        let mut dists: Vec<f32> = Vec::new();
+        for i in 0..cloud.len() {
+            if cloud.kinds[i] == Kind::Part {
+                continue;
+            }
+            // Where the correction puts this point's true position: truth is in the setup
+            // frame, the pass applied (true_rot, true_trans), the correction undoes it.
+            let p_pass = true_rot * cloud.truth[i] + true_trans;
+            let corrected = c.apply(p_pass);
+            if let Some((q, nq)) = truth_grid.nearest_within(corrected, 3.0) {
+                dists.push((corrected - q).dot(nq).abs());
+            }
+        }
+        if !dists.is_empty() {
+            dists.sort_by(f32::total_cmp);
+            m.surf_mean = dists.iter().sum::<f32>() / dists.len() as f32;
+            m.surf_p95 = dists[(dists.len() * 95 / 100).min(dists.len() - 1)];
+        } else {
+            m.surf_mean = f32::INFINITY;
+            m.surf_p95 = f32::INFINITY;
+        }
+
+        // New measure (b): the correction error in the directions the data hold. The error
+        // transform (found correction after the true one) is linearised about the observability
+        // pivot, projected onto the held directions, and measured as a displacement over the
+        // setup's true points plus a rotation angle.
+        if let Some(obs) = &removal.observability {
+            m.held_count = obs.held.len();
+            m.axis_std = obs.axis_std;
+            // Error transform: p -> R_e p + t_e with R_e = c.rotation * true_rot,
+            // t_e = c.rotation * true_trans + c.translation.
+            let r_e = c.rotation * true_rot;
+            let t_e = c.rotation * true_trans + c.translation;
+            let omega = r_e.to_scaled_axis();
+            let pivot = obs.pivot;
+            let delta = t_e + (r_e * pivot - pivot);
+            let scale = obs.scale_mm.max(1e-3);
+            let mut xs = [0f64; 6];
+            xs[0] = omega.x as f64 * scale as f64;
+            xs[1] = omega.y as f64 * scale as f64;
+            xs[2] = omega.z as f64 * scale as f64;
+            xs[3] = delta.x as f64;
+            xs[4] = delta.y as f64;
+            xs[5] = delta.z as f64;
+            let mut out = [0f64; 6];
+            for v in &obs.held {
+                let mut dot = 0f64;
+                for k in 0..6 {
+                    dot += v[k] as f64 * xs[k];
+                }
+                for k in 0..6 {
+                    out[k] += dot * v[k] as f64;
+                }
+            }
+            let omega_h = Vec3::new(
+                (out[0] / scale as f64) as f32,
+                (out[1] / scale as f64) as f32,
+                (out[2] / scale as f64) as f32,
+            );
+            let delta_h = Vec3::new(out[3] as f32, out[4] as f32, out[5] as f32);
+            m.held_rot_deg = omega_h.length().to_degrees();
+            let mut worst = 0.0f32;
+            for (i, p) in setup_cloud.truth.iter().enumerate() {
+                if i % 13 != 0 {
+                    continue;
+                }
+                let e = omega_h.cross(*p - pivot) + delta_h;
+                worst = worst.max(e.length());
+            }
+            m.held_disp_max = worst;
+        } else {
+            m.held_disp_max = f32::INFINITY;
+            m.held_rot_deg = f32::INFINITY;
+        }
     } else {
         m.rot_err_deg = f32::INFINITY;
         m.disp_err_max = f32::INFINITY;
         m.disp_err_mean = f32::INFINITY;
+        m.surf_mean = f32::INFINITY;
+        m.surf_p95 = f32::INFINITY;
+        m.held_disp_max = f32::INFINITY;
+        m.held_rot_deg = f32::INFINITY;
     }
     m
 }
@@ -950,13 +1076,32 @@ pub fn check_targets(spec: &CaseSpec, m: &Metrics) -> Vec<String> {
             m.unrec_kept_share() * 100.0
         ));
     }
-    if m.rot_err_deg > 0.03 {
-        bad.push(format!("{tag}: rotation error {:.4} deg", m.rot_err_deg));
-    }
-    if m.disp_err_max > 0.05 {
+    // The correction is judged on the new measures: (a) the corrected pass's setup points
+    // against the true setup surface along its normal, over the points that were seen, and
+    // (b) the full correction in the directions the data hold. The old full-correction measures
+    // stay in the printout beside them.
+    if m.surf_mean > 0.05 {
         bad.push(format!(
-            "{tag}: correction displacement error max {:.4} mm (mean {:.4})",
-            m.disp_err_max, m.disp_err_mean
+            "{tag}: surface distance mean {:.4} mm (p95 {:.4})",
+            m.surf_mean, m.surf_p95
+        ));
+    }
+    if m.surf_p95 > 0.1 {
+        bad.push(format!(
+            "{tag}: surface distance p95 {:.4} mm (mean {:.4})",
+            m.surf_p95, m.surf_mean
+        ));
+    }
+    if m.held_rot_deg > 0.03 {
+        bad.push(format!(
+            "{tag}: held-direction rotation error {:.4} deg (held {}/6)",
+            m.held_rot_deg, m.held_count
+        ));
+    }
+    if m.held_disp_max > 0.05 {
+        bad.push(format!(
+            "{tag}: held-direction displacement error max {:.4} mm (held {}/6)",
+            m.held_disp_max, m.held_count
         ));
     }
     bad

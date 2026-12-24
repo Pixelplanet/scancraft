@@ -14,10 +14,10 @@ use support::*;
 #[ignore]
 fn print_matrix() {
     let args: Vec<String> = std::env::args().collect();
-    let seeds: Vec<u64> = if args.len() > 2 && args[1] == "--" {
-        args[2..].iter().filter_map(|a| a.parse().ok()).collect()
-    } else {
-        vec![1, 2, 3]
+    // Seeds are the arguments after a `--` (cargo test passes its own flags before them).
+    let seeds: Vec<u64> = match args.iter().position(|a| a == "--") {
+        Some(i) => args[i + 1..].iter().filter_map(|a| a.parse().ok()).collect(),
+        None => Vec::new(),
     };
     let seeds: Vec<u64> = if seeds.is_empty() { vec![1, 2, 3] } else { seeds };
     let mut all_fail = 0usize;
@@ -27,6 +27,10 @@ fn print_matrix() {
     let mut worst_unrec = 1.0f32;
     let mut worst_rot = 0.0f32;
     let mut worst_disp = 0.0f32;
+    let mut worst_surf_mean = 0.0f32;
+    let mut worst_surf_p95 = 0.0f32;
+    let mut worst_held_rot = 0.0f32;
+    let mut worst_held_disp = 0.0f32;
     for seed in seeds {
         let start = std::time::Instant::now();
         let mut fails = 0usize;
@@ -39,7 +43,7 @@ fn print_matrix() {
                 fails += 1;
             }
             println!(
-                "{} {:?} n={} off={}/{} {:?} pts={} vis={:.2} far={:.4}% wall={:.1}% rec={:.2}% unrec={:.2}% rot={:.4} disp={:.4}/{:.4} noise={:.3} lim={:.2} rem={} crumb={} ref={:?}",
+                "{} {:?} n={} off={}/{} {:?} pts={} vis={:.2} far={:.4}% wall={:.1}% rec={:.2}% unrec={:.2}% | old rot={:.4} disp={:.4}/{:.4} | new surf={:.4}/{:.4} held_rot={:.4} held_disp={:.4} held={}/6 axis_std=[{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}] noise={:.3} lim={:.2} rem={} crumb={} ref={:?}",
                 status,
                 spec.part,
                 spec.noise,
@@ -55,6 +59,17 @@ fn print_matrix() {
                 m.rot_err_deg,
                 m.disp_err_max,
                 m.disp_err_mean,
+                m.surf_mean,
+                m.surf_p95,
+                m.held_rot_deg,
+                m.held_disp_max,
+                m.held_count,
+                m.axis_std[0],
+                m.axis_std[1],
+                m.axis_std[2],
+                m.axis_std[3],
+                m.axis_std[4],
+                m.axis_std[5],
                 m.noise_mm,
                 m.limit_mm,
                 m.removed,
@@ -71,6 +86,10 @@ fn print_matrix() {
                 worst_unrec = worst_unrec.min(m.unrec_kept_share());
                 worst_rot = worst_rot.max(m.rot_err_deg);
                 worst_disp = worst_disp.max(m.disp_err_max);
+                worst_surf_mean = worst_surf_mean.max(m.surf_mean);
+                worst_surf_p95 = worst_surf_p95.max(m.surf_p95);
+                worst_held_rot = worst_held_rot.max(m.held_rot_deg);
+                worst_held_disp = worst_held_disp.max(m.held_disp_max);
             }
         }
         // Moved block and wrong setup.
@@ -127,13 +146,17 @@ fn print_matrix() {
         all_fail += fails;
     }
     println!(
-        "worst over non-refused cases: part_far={:.4}% wall_low_kept={:.1}% rec={:.2}% unrec_kept={:.2}% rot_err={:.4} disp_err={:.4}",
+        "worst over non-refused cases: part_far={:.4}% wall_low_kept={:.1}% rec={:.2}% unrec_kept={:.2}% | old rot_err={:.4} disp_err={:.4} | new surf_mean={:.4} surf_p95={:.4} held_rot={:.4} held_disp={:.4}",
         worst_part * 100.0,
         worst_wall * 100.0,
         worst_rec * 100.0,
         worst_unrec * 100.0,
         worst_rot,
-        worst_disp
+        worst_disp,
+        worst_surf_mean,
+        worst_surf_p95,
+        worst_held_rot,
+        worst_held_disp
     );
     assert_eq!(all_fail, 0, "{all_fail} failing cases");
 }
