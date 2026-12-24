@@ -236,8 +236,6 @@ pub(crate) struct JointHistory {
     references: VecDeque<(Transform, DepthMap)>,
     /// The depth image of the last decided frame.
     seen: Option<DepthMap>,
-    /// Places in the depth image ([`cell`]) that showed the background.
-    still: HashSet<u32>,
     /// The print was seen to repeat this far apart, mm ([`Tracker::learn_repeat`]).
     repeat_mm: Option<f32>,
     /// The last frame's colour pose, when it was out of reach.
@@ -354,7 +352,6 @@ impl Tracker {
         let cfg = self.config.joint_colour.clone();
         let all = self.colour_constraints.take();
         let only = self.joint.only_start.take();
-        self.learn_background(source, depth, all.as_ref().and_then(|c| moving_pose(c, &cfg)));
         let unmoved = self.unmoved_points(source, depth);
         let unmoved = unmoved.as_deref();
         let (mut rows, stopped) = self.frame_rows(all.as_ref(), source, depth, unmoved.is_some());
@@ -636,41 +633,14 @@ impl Tracker {
     }
 
     /// Per point whether its depth pixel shows the same as at an earlier keyframe; `None` when
-    /// hardly any changed (or nothing is known), so that all points count alike - but for those known to
-    /// be background ([`Self::learn_background`]).
+    /// hardly any changed (or nothing is known), so that all points count alike.
     fn unmoved_points(&self, source: &[(Vec3, Vec3)], depth: Option<(&DepthMap, PinholeIntrinsics)>) -> Option<Vec<bool>> {
         let cfg = &self.config.joint_colour;
         let (now, k) = depth?;
         let (_, then) = self.reference(centre(source), now)?;
         let unmoved: Vec<bool> = source.iter().map(|(p, _)| unchanged(then, now, k, *p, cfg.moved_mm)).collect();
         let moved = unmoved.iter().filter(|u| !**u).count();
-        if moved as f32 > cfg.moved_share * source.len() as f32 {
-            return Some(unmoved);
-        }
-        let known = |p| self.joint.still.contains(&cell(now, k, p));
-        let background: Vec<bool> = source.iter().zip(unmoved).map(|((p, _), still)| still && known(*p)).collect();
-        background.contains(&true).then_some(background)
-    }
-
-    /// A round part turning about its own axis changes no depth pixel, so the depth images alone cannot
-    /// tell the desk around it. Matches that moved can: where the depth stayed the same although the
-    /// object, with the desk as a part of it, moved to `pose`, there is background. It stays where it is
-    /// in the image, so the places are kept for the frames whose matches are too few to say it.
-    fn learn_background(&mut self, source: &[(Vec3, Vec3)], depth: Option<(&DepthMap, PinholeIntrinsics)>, pose: Option<Transform>) {
-        let Some(((now, k), pose)) = depth.zip(pose) else { return };
-        let pivot = centre(source);
-        let Some((before, then)) = self.reference(pivot, now).filter(|(before, _)| apart(before, &pose, pivot, REFERENCE_DEG, REFERENCE_MM)) else { return };
-        let back = compose(&before.inverse(), &pose);
-        let mm = self.config.joint_colour.moved_mm;
-        let still: Vec<u32> = source
-            .iter()
-            .filter(|(p, _)| {
-                let was = back.transform_point3(*p);
-                unchanged(then, now, k, *p, mm) && was.y > 1.0 && depth_at(then, k, was).is_some_and(|d| (d - was.y).abs() > SAME_SURFACE_MM)
-            })
-            .map(|(p, _)| cell(now, k, *p))
-            .collect();
-        self.joint.still.extend(still);
+        (moved as f32 > cfg.moved_share * source.len() as f32).then_some(unmoved)
     }
 
     /// A frame becomes a keyframe at the current pose: remembers its depth image, and takes the
@@ -1077,20 +1047,6 @@ fn unchanged(then: &DepthMap, now: &DepthMap, k: PinholeIntrinsics, p: Vec3, mm:
     n == 0 || (sum / n as f32).abs() <= mm
 }
 
-/// The place (a few pixels wide) of the depth image the sensor-frame point `p` falls into.
-fn cell(map: &DepthMap, k: PinholeIntrinsics, p: Vec3) -> u32 {
-    const PIXELS: f32 = 4.0;
-    let at = |v: f32, n: u32| (v / PIXELS).clamp(0.0, n as f32 / PIXELS) as u32;
-    at(k.fy * -p.z / p.y + k.cy, map.height) * map.width + at(k.fx * p.x / p.y + k.cx, map.width)
-}
-
-/// The colour pose when enough matches that moved in the image support it to say what turned.
-fn moving_pose(c: &ColourConstraints, cfg: &JointColourConfig) -> Option<Transform> {
-    let gate = cfg.support_gate_px as f32;
-    let moved = |pose: &Transform| c.obs.iter().filter(|o| !o.is_still() && c.residual_px(pose, o).is_some_and(|r| r.length() <= gate)).count();
-    let offered = c.obs.iter().filter(|o| !o.is_still()).count();
-    [c.moving, c.proposal].into_iter().flatten().find(|p| moved(p) as f32 >= cfg.clear(offered))
-}
 
 /// Whether the model point `w` is background: the frame `then`, placed at `pose`, saw it, and `now`
 /// still shows it in the same place.
@@ -1170,42 +1126,15 @@ mod tests {
         assert_eq!(t.last_fit.verdict, Some(JointVerdict::Dropped));
     }
 
-    fn seen_by_a_camera(obs: Vec<crate::ColourObservation>) -> ColourConstraints {
-        let mut c = ColourConstraints { obs, ..ColourConstraints::none() };
-        c.camera.intrinsics.fx = 600.0;
-        for o in &mut c.obs {
-            let p = c.camera.sensor_to_color(o.sensor.expect("a point"));
-            o.norm = glam::Vec2::new(p.x / p.z, p.y / p.z);
-        }
-        c
-    }
-
-    /// Matches with points 300 mm away on an object that `turned` by `deg`.
-    fn matches(n: usize, deg: f32, moved_px: f32) -> Vec<crate::ColourObservation> {
-        let turn = turned(deg);
-        (0..n)
-            .map(|i| {
-                let a = i as f32 * 2.4;
-                let sensor = Vec3::new(30.0 * a.cos(), 300.0 + 30.0 * a.sin(), (i % 7) as f32 * 8.0);
-                crate::ColourObservation { world: turn.transform_point3(sensor), norm: glam::Vec2::ZERO, sensor: Some(sensor), keyframe: 0, moved_px, searched: false }
-            })
-            .collect()
-    }
-
-    /// What turned is known from most of the moved matches when there are few (24 of 27; it took 25, and the
-    /// first frame was fused as a compromise with the still desk), not from a handful.
+    /// However many matches a pose has: far from where the motion leads one frame does not decide it.
     #[test]
-    fn most_of_the_moved_matches_say_what_turned() {
-        let cfg = JointColourConfig::default();
-        let found = |right: usize, wrong: usize| {
-            let mut obs = matches(right, 4.0, 5.0);
-            obs.extend(matches(wrong, 40.0, 5.0));
-            obs.extend(matches(12, 0.0, 0.0));
-            let c = ColourConstraints { moving: Some(turned(4.0)), ..seen_by_a_camera(obs) };
-            moving_pose(&c, &cfg).is_some()
-        };
-        assert!(found(24, 3));
-        assert!(!found(14, 13));
+    fn a_pose_far_from_the_motion_is_not_decided_by_one_frame() {
+        let t = tracker();
+        let cfg = t.config.joint_colour.clone();
+        let judged = |deg: f32| t.judge(&turned(deg), t.expected_pose(Vec3::ZERO).as_ref(), &[], false, 0.01, Vec3::ZERO, &cfg).0;
+        assert_eq!(judged(11.0), JointVerdict::Decided);
+        assert_ne!(judged(30.0), JointVerdict::Decided);
+        assert_ne!(judged(-20.0), JointVerdict::Decided);
     }
 
     /// A pose whose surface fits far worse than usual needs the next frame, wherever it lies; then it is taken
