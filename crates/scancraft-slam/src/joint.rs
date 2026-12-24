@@ -481,8 +481,9 @@ impl Tracker {
         // The surface tells this pose from every other one tried, from both sides too. A few matches that agree
         // with it are then enough up to where an uneven turn can lead: they and the surface do not know of
         // each other.
-        let distinct = challenged && usable(best) && !self.joint.lost && at <= AROUND
-            && found[1..].iter().filter(|r| apart(&r.fit.geometry.pose, &pose, pivot, cfg.same_deg, cfg.same_mm)).all(|r| points * (r.fit.misfit_mm2 - best.fit.misfit_mm2) >= DISTINCT * margin);
+        let mut others = found[1..].iter().filter(|r| apart(&r.fit.geometry.pose, &pose, pivot, cfg.same_deg, cfg.same_mm)).peekable();
+        let distinct = challenged && usable(best) && !self.joint.lost && at <= AROUND && others.peek().is_some()
+            && others.all(|r| points * (r.fit.misfit_mm2 - best.fit.misfit_mm2) >= DISTINCT * margin);
         let few = |pose: &Transform| (cfg.near_share * offered(&rows, pose, gate) as f32).max(cfg.still_min as f32);
         let held = backed(&pose) || distinct && support(best) as f32 >= few(&pose) && self.told_apart(&pose, &rows, expected.as_ref());
         let sure = !contested && !contradicted && !refuted(best) && self.pinned(&best.fit, &rows, held, agreed, &cfg);
@@ -899,7 +900,7 @@ impl Tracker {
     fn majority(&self, pose: &Transform, rows: &ColourConstraints, cfg: &JointColourConfig) -> bool {
         let gate = cfg.support_gate_px as f32;
         let n = offered(rows, pose, gate);
-        let most = (cfg.strong_share * n as f32).max(cfg.weak_proposal_inliers as f32);
+        let most = (MAJORITY * n as f32).max(cfg.weak_proposal_inliers as f32);
         rows.support(pose, gate).0 as f32 >= most.min(cfg.many(n).max(MANY))
     }
 
@@ -951,15 +952,17 @@ impl Tracker {
 
     /// What a pose the measurements hold is worth: decided where the motion of the decided frames
     /// leads, or where it continues a tentative one (`resumed`; the second value); tentative elsewhere
-    /// and for the first frame after a loss. Around where the motion leads one frame decides when its evidence
-    /// stands `alone` ([`Self::majority`], or a surface that fits nowhere else).
+    /// and for the first frame after a loss. Further than [`CLOSE_DEG`] / [`CLOSE_MM`] from where the motion
+    /// leads one frame decides only when its evidence stands `alone` ([`Self::majority`], or a surface that fits
+    /// nowhere else).
     #[allow(clippy::too_many_arguments)]
     fn judge(&self, pose: &Transform, expected: Option<&Expected>, resumed: &[Expected], stopped: bool, alone: bool, misfit_mm2: f64, pivot: Vec3, cfg: &JointColourConfig) -> (JointVerdict, bool) {
         // (A few matches can fit a pose some degrees off as well as the right one. The surface shows it, but noisy
         // depth looks the same: the next frame tells.)
         let fits = misfit_mm2 <= self.most_misfit(cfg).max(cfg.misfit_factor * cfg.sigma_geo_mm * cfg.sigma_geo_mm);
         let led = self.place_led(pose, expected, pivot);
-        if fits && !self.joint.lost && (led <= NEAR || led <= AROUND && alone) {
+        let close = expected.is_none_or(|e| !apart(&e.pose, pose, pivot, CLOSE_DEG, CLOSE_MM));
+        if fits && !self.joint.lost && (led <= NEAR && close || led <= AROUND && alone) {
             return (JointVerdict::Decided, false);
         }
         let here = |other: &Transform| !apart(other, pose, pivot, cfg.same_deg, cfg.same_mm);
@@ -1120,8 +1123,13 @@ impl Tracker {
 /// See `distinct` in [`Tracker::joint_frame`]: how many margins the surface alone has to be worse elsewhere.
 const DISTINCT: f64 = 4.0;
 
+/// A pose further than this from where the motion leads would be fused visibly wrong if its matches are.
+const CLOSE_DEG: f32 = 3.0;
+const CLOSE_MM: f32 = 5.0;
+
 /// See [`Tracker::majority`].
-const MANY: f32 = 40.0;
+const MAJORITY: f32 = 0.7;
+const MANY: f32 = 48.0;
 
 /// How much further the visibility conflict may go for a pose that many matches hold. (Desk that got into
 /// the model turns with it and hides more and more.)

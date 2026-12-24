@@ -5648,6 +5648,16 @@ mod joint_s4_tests {
         assert!(wrong.is_empty(), "{} cases (all, wrong, off, lost, others right): {wrong:?}", wrong.len());
     }
 
+    /// Larger numbers of them, up to three in five, do not either in one frame (third review, finding 9: from 22
+    /// of 40 on they were fused at once where an uneven turn could lead).
+    #[test]
+    fn wrong_matches_that_agree_in_larger_numbers_are_not_fused_by_one_frame() {
+        let mut cases = cases(&[40, 55, 70], &[22, 28, 35], &[-8.0, -4.5, 5.5]);
+        cases.retain(|&(all, wrong, ..)| 5 * wrong <= 3 * all);
+        let wrong = fused_wrong(&cases, 1);
+        assert!(wrong.is_empty(), "{} of {} cases (all, wrong, off, lost, others right): {wrong:?}", wrong.len(), cases.len());
+    }
+
     /// The whole grid, for one frame and for five in a row (about 5 minutes).
     #[test]
     #[ignore = "long: the whole grid of wrong matches that agree"]
@@ -5686,7 +5696,7 @@ mod joint_s4_tests {
             (said[0], said[1])
         };
         use JointVerdict::{Decided, Tentative};
-        assert_eq!(run([(60, 40, 0), (60, 40, 0)]), (Decided, Decided));
+        assert_eq!(run([(60, 45, 0), (60, 45, 0)]), (Decided, Decided));
         // 35 of 82 rule out chance only together with the next frame.
         assert_eq!(run([(82, 35, 0), (60, 40, 0)]), (Tentative, Decided));
         assert_ne!(run([(82, 35, 0), (60, 14, 0)]).1, Decided);
