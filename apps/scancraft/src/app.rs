@@ -1615,7 +1615,8 @@ impl ScanCraftApp {
         if dropped.is_empty() {
             return false;
         }
-        self.show_toast(format!("{reason}: deleted the {}, which no longer match. Undo restores them.", dropped.join(" and ")));
+        let (matches, them) = if dropped.len() == 1 { ("matches", "it") } else { ("match", "them") };
+        self.show_toast(format!("{reason}: deleted the {}, which no longer {matches}. Undo restores {them}.", dropped.join(" and ")));
         true
     }
 
@@ -9799,7 +9800,7 @@ mod tests {
         app.accept_preview();
         assert!(app.mesh.is_none(), "the mesh was made before the pass moved");
         assert!(app.working_source() == "Scan passes");
-        assert!(app.current_toast().is_some_and(|t| t.contains("Undo restores them")));
+        assert!(app.current_toast().is_some_and(|t| t.ends_with("deleted the mesh, which no longer matches. Undo restores it.")));
         app.undo();
         assert!(app.mesh.is_some());
         assert_eq!(app.passes[1].meta.alignment, AlignState::Unaligned);

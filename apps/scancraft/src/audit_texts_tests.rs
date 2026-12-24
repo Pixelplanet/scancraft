@@ -338,3 +338,39 @@ fn setup_dialog(app: &mut ScanCraftApp) -> String {
     }
     texts.join(" | ")
 }
+
+// ------------------------------------------------------------------ rank 7: moved passes
+
+/// With a merged model and no mesh, every way to move or scale a pass deletes the model with a
+/// message, and Undo brings it back (with a mesh: `a_moved_or_scaled_pass_says_…`).
+#[test]
+fn moving_or_scaling_a_pass_says_that_it_deletes_the_merged_model() {
+    let quality = Quality { overlap: 0.5, rmse_mm: 0.2, visibility_conflict: 0.0, inliers: 1000, ..Quality::NONE };
+    type Change = fn(&mut ScanCraftApp, Quality);
+    fn shifted() -> Transform { scancraft_align::rigid(glam::Quat::IDENTITY, glam::Vec3::new(5.0, 0.0, 0.0)) }
+    let changes: [(&str, Change); 4] = [
+        ("Scan 2 was moved", |a, _| a.reset_alignment(2)),
+        ("Scan 2 was aligned", |a, quality| {
+            let g = a.generation();
+            a.align_preview = Some(AlignPreview { pass: 2, method: AlignMethod::Auto, alignment: Alignment { transform: shifted(), quality }, check: None, placements: Vec::new(), shown: 0, layer: CloudLayer::new(PointCloud::new(), g) });
+            a.accept_preview();
+        }),
+        ("The alignment changed", |a, quality| {
+            let refined = RefineOutcome { poses: vec![(2, shifted())], edges: Vec::new(), qualities: vec![(2, quality)], seconds: 0.0 };
+            a.poses_preview = Some(crate::app::PosesPreview { proposal: crate::app::Proposal::Refine(Box::new(refined)), layers: Vec::new() });
+            a.accept_poses();
+        }),
+        ("Scan 2 was scaled", |a, _| a.scale_pass(2, 2.0)),
+    ];
+    for (reason, change) in changes {
+        let mut app = merged_and_meshed(&[]);
+        app.mesh = None;
+        change(&mut app, quality.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        assert_eq!(results(&app), (false, false), "{reason}: {}", app.status);
+        let toast = app.current_toast().unwrap_or_default().to_string();
+        assert!(toast.contains(&format!("{reason}: deleted the merged model, which no longer matches. Undo restores it.")), "{toast}");
+        app.undo();
+        assert_eq!(results(&app), (true, false));
+    }
+}
