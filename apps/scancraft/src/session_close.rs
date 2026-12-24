@@ -1037,6 +1037,7 @@ mod win32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     const LOGOFF: usize = 0x8000_0000;
     const CRITICAL: usize = 0x4000_0000;
@@ -1372,6 +1373,114 @@ mod tests {
         let warning = stops.warning(false).expect("both open");
         assert!(warning.contains("POP 4 (Wi-Fi 192.168.1.20)") && warning.contains("POP 4 (USB)"), "{warning}");
     }
+
+/// Second review, finding 12: "a disconnect waits for the stops asked for before it" had no
+/// test — taking the rule out left every test green. A later stop's disconnect must not touch
+/// its scanner while an earlier stop still runs (here: on another scanner, whose device lock
+/// would not serialize them).
+#[test]
+fn a_disconnect_waits_for_the_stops_asked_before_it() {
+    /// A simulator that logs every call and whose first `stop_scan` blocks until released.
+    struct LoggingDevice {
+        inner: scancraft_driver::MockDevice,
+        log: Arc<std::sync::Mutex<Vec<String>>>,
+        label: String,
+        release: Arc<tokio::sync::Notify>,
+        block_first_stop: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl scancraft_driver::ScannerDevice for LoggingDevice {
+        fn info(&self) -> &scancraft_driver::DeviceInfo {
+            self.inner.info()
+        }
+        fn capabilities(&self) -> &scancraft_driver::ScannerCapabilities {
+            self.inner.capabilities()
+        }
+        async fn start_preview(&mut self) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::PreviewFrame>, DriverError> {
+            self.inner.start_preview().await
+        }
+        async fn stop_preview(&mut self) -> Result<(), DriverError> {
+            self.log.lock().unwrap().push(format!("{}:stop_preview", self.label));
+            self.inner.stop_preview().await
+        }
+        async fn start_scan(&mut self, c: &scancraft_driver::ScanConfig) -> Result<scancraft_driver::ScanFrames, DriverError> {
+            self.inner.start_scan(c).await
+        }
+        async fn pause_scan(&mut self) -> Result<(), DriverError> {
+            self.inner.pause_scan().await
+        }
+        async fn resume_scan(&mut self) -> Result<(), DriverError> {
+            self.inner.resume_scan().await
+        }
+        async fn stop_scan(&mut self) -> Result<(), DriverError> {
+            self.log.lock().unwrap().push(format!("{}:stop_scan", self.label));
+            if self.block_first_stop.swap(false, Ordering::SeqCst) {
+                self.release.notified().await;
+            }
+            self.inner.stop_scan().await
+        }
+        fn imu_stream(&mut self) -> Option<tokio::sync::broadcast::Receiver<scancraft_core::ImuSample>> {
+            self.inner.imu_stream()
+        }
+        async fn set_parameter(&mut self, p: scancraft_driver::DeviceParam) -> Result<(), DriverError> {
+            self.inner.set_parameter(p).await
+        }
+        async fn disconnect(&mut self) -> Result<(), DriverError> {
+            self.log.lock().unwrap().push(format!("{}:disconnect", self.label));
+            self.inner.disconnect().await
+        }
+    }
+
+    fn logging_device(label: &str, block_first_stop: bool) -> (SharedDevice, Arc<std::sync::Mutex<Vec<String>>>, Arc<tokio::sync::Notify>) {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let inner = scancraft_driver::MockDevice::new(scancraft_driver::DeviceTransport::Virtual { name: label.into() });
+        let dev = LoggingDevice { inner, log: log.clone(), label: label.into(), release: release.clone(), block_first_stop: Arc::new(AtomicBool::new(block_first_stop)) };
+        (Arc::new(tokio::sync::Mutex::new(Box::new(dev) as Box<dyn scancraft_driver::ScannerDevice>)), log, release)
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let stops = ScannerStops::default();
+    let report = |scanner: &str| StopReport { shared: stops.shared.clone(), scanner: scanner.into(), name: scanner.into() };
+    let (device_a, log_a, release_a) = logging_device("A", true);
+    let (device_b, log_b, _) = logging_device("B", false);
+    // The first stop runs and blocks inside scanner A's stop.
+    let first = report("A").begin();
+    let a_done = Arc::new(AtomicBool::new(false));
+    let task_a = {
+        let (device, done) = (device_a.clone(), a_done.clone());
+        rt.spawn(async move {
+            first.disconnect(&device).await;
+            done.store(true, Ordering::SeqCst);
+        })
+    };
+    let t0 = Instant::now();
+    while log_a.lock().unwrap().is_empty() {
+        assert!(t0.elapsed() < Duration::from_secs(10), "the first stop never reached the scanner");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // A later stop's disconnect (scanner B) must wait for it, not touch B meanwhile.
+    let second = report("B").begin();
+    let b_done = Arc::new(AtomicBool::new(false));
+    let task_b = {
+        let (device, done) = (device_b.clone(), b_done.clone());
+        rt.spawn(async move {
+            second.disconnect(&device).await;
+            done.store(true, Ordering::SeqCst);
+        })
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(log_b.lock().unwrap().is_empty(), "B's disconnect overtook the earlier stop: {:?}", log_b.lock().unwrap());
+    assert!(!b_done.load(Ordering::SeqCst));
+    // The first stop ends: B's disconnect runs now, after it.
+    release_a.notify_one();
+    rt.block_on(task_a).unwrap();
+    rt.block_on(task_b).unwrap();
+    assert!(a_done.load(Ordering::SeqCst) && b_done.load(Ordering::SeqCst));
+    assert_eq!(log_a.lock().unwrap().as_slice(), &["A:stop_scan", "A:stop_preview", "A:disconnect"]);
+    assert_eq!(log_b.lock().unwrap().as_slice(), &["B:stop_scan", "B:stop_preview", "B:disconnect"]);
+}
 
     #[test]
     fn only_winits_helper_window_is_subclassed_next_to_the_app_window() {
