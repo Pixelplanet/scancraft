@@ -44,7 +44,7 @@ pub(crate) mod results;
 #[path = "app_hints.rs"]
 mod hints;
 #[path = "app_scan_window.rs"]
-mod scan_window;
+pub(crate) mod scan_window;
 #[path = "app_view.rs"]
 mod view_ops;
 #[path = "unread.rs"]

@@ -485,3 +485,20 @@ fn quitting_during_a_recovery_deletes_no_recording() {
     assert_eq!(recordings(), all, "quitting deleted a recording that is nowhere else");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The laser lines are measured over a fixed range: the card shows it, as the Camera View does,
+/// instead of a window that changes nothing.
+#[test]
+fn the_card_shows_the_fixed_range_of_the_laser_modes() {
+    let mut app = app();
+    add_pass(&mut app, 1, AlignState::Reference);
+    app.fake_track_again_run();
+    app.track_again.as_mut().unwrap().run = None;
+    assert!(!card_texts(&mut app).contains("fixed range"));
+    app.passes[0].meta.scan_config.light = LightSource::CrossLines;
+    for (tracking, fixed) in [(TrackingMode::Marker, true), (TrackingMode::Color, false)] {
+        app.track_again.as_mut().unwrap().options.tracking = tracking;
+        let card = card_texts(&mut app);
+        assert_eq!(card.contains("fixed range of 150–450 mm"), fixed, "{tracking:?}: {card}");
+    }
+}

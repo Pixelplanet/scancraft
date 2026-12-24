@@ -196,6 +196,7 @@ fn progress(app: &ScanCraftApp, ui: &mut egui::Ui) {
 
 fn options(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let blocked = app.edit_blocked().is_some();
+    let fixed = app.track_again_fixed_range();
     let Some(card) = app.track_again.as_mut() else {
         return;
     };
@@ -260,10 +261,19 @@ fn options(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             card.options.accuracy = DETAILS[i];
         }
     });
-    let (near, far) = &mut card.window;
-    kit::slider_row(ui, "Near", near, 50.0..=1000.0, 0, "mm");
-    kit::slider_row(ui, "Far", far, 60.0..=1500.0, 0, "mm");
-    *far = far.max(*near + 10.0);
+    if let Some((mut near, mut far)) = fixed {
+        // As in the Camera View: the laser lines take no window.
+        ui.add_enabled_ui(false, |ui| {
+            kit::slider_row(ui, "Near", &mut near, 50.0..=1000.0, 0, "mm");
+            kit::slider_row(ui, "Far", &mut far, 60.0..=1500.0, 0, "mm");
+        });
+        kit::note(ui, &crate::app::scan_window::fixed_range_text((near, far)));
+    } else {
+        let (near, far) = &mut card.window;
+        kit::slider_row(ui, "Near", near, 50.0..=1000.0, 0, "mm");
+        kit::slider_row(ui, "Far", far, 60.0..=1500.0, 0, "mm");
+        *far = far.max(*near + 10.0);
+    }
     if card.options.tracking != card.recorded.tracking
         || card.options.accuracy != card.recorded.accuracy
         || card.window != card.recorded_window

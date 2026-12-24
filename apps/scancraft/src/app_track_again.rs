@@ -270,6 +270,13 @@ impl ScanCraftApp {
         }
     }
 
+    /// The range of the open card's pass where Near and Far change nothing (the laser lines).
+    pub fn track_again_fixed_range(&self) -> Option<(f32, f32)> {
+        let card = self.track_again.as_ref()?;
+        let p = self.passes.iter().find(|p| p.id == card.pass)?;
+        super::scan_window::fixed_range_of(p.meta.scan_config.light, card.options.tracking)
+    }
+
     /// The card goes when its pass is gone.
     pub fn sync_track_again(&mut self) {
         let gone = self

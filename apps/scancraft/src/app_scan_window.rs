@@ -99,7 +99,7 @@ impl ScanCraftApp {
     /// Cross Lines + Color uses the window, for the dots it is tracked by.
     pub(crate) fn fixed_range(&self) -> Option<(f32, f32)> {
         let (light, tracking) = self.settings_mode();
-        (crate::scanner_buttons::is_laser_light(light) && tracking != TrackingMode::Color).then(laser_range)
+        fixed_range_of(light, tracking)
     }
 
     /// Near and Far as they count in the scan mode: the fixed range or the depth window.
@@ -109,7 +109,7 @@ impl ScanCraftApp {
 
     /// Why Near and Far are grey in the laser modes.
     pub(crate) fn fixed_range_reason(&self) -> Option<String> {
-        self.fixed_range().map(|(near, far)| format!("The laser modes use a fixed range of {near:.0}–{far:.0} mm"))
+        self.fixed_range().map(fixed_range_text)
     }
 
     /// What Near and Far do in Cross Lines + Color.
@@ -117,6 +117,15 @@ impl ScanCraftApp {
         let (near, far) = laser_range();
         format!("Limits the dots the scan is tracked by; the laser lines use a fixed range of {near:.0}–{far:.0} mm")
     }
+}
+
+/// The fixed range of a scan mode in which Near and Far change nothing.
+pub(crate) fn fixed_range_of(light: LightSource, tracking: TrackingMode) -> Option<(f32, f32)> {
+    (crate::scanner_buttons::is_laser_light(light) && tracking != TrackingMode::Color).then(laser_range)
+}
+
+pub(crate) fn fixed_range_text((near, far): (f32, f32)) -> String {
+    format!("The laser modes use a fixed range of {near:.0}–{far:.0} mm")
 }
 
 /// The range the laser line source measures in (`scancraft_laser`; it is given no window).
