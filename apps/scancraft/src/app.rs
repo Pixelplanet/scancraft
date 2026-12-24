@@ -4211,6 +4211,9 @@ impl ScanCraftApp {
         self.record(self.snapshot(&format!("Delete {name}")));
         let was_reference = self.passes.iter().any(|p| p.id == id && p.meta.alignment == AlignState::Reference);
         self.passes.retain(|p| p.id != id);
+        // SR-2: a Track Again refusal can name the deleted pass as the recording's owner; the
+        // cached answer must not outlive it.
+        self.track_files.take();
         if self.align_preview.as_ref().is_some_and(|a| a.pass == id) {
             self.align_preview = None;
         }

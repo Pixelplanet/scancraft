@@ -113,18 +113,32 @@ const LOOK_AGAIN_AFTER: Duration = Duration::from_secs(2);
 
 /// The folder (of `roots`) that holds every recording the capture record names, or why there is
 /// none. `roots`: the project folder, then the working folder of recordings not saved yet.
+/// `live_passes`: the ids of the passes that exist now, to check that a `raw_source` pass is
+/// still there (SR-2, 2026-12-24 review: the advice must not point to a deleted pass).
 pub(super) fn recordings_dir(
     log: &CaptureLog,
     id: u32,
     roots: &[Option<PathBuf>; 2],
+    live_passes: &[u32],
 ) -> Result<PathBuf, String> {
     if let Some(source) = &log.record.raw_source {
         // Beside a pass kept by Keep Both the name says it; the pass number is for other projects.
-        let source = source
+        let short = source
             .find(OF_THIS_PROJECT)
             .map_or(source.as_str(), |i| &source[..i + OF_THIS_PROJECT.len()]);
+        // The source pass's id is the ", pass N" suffix without_raw wrote.
+        let source_id = source
+            .rsplit_once(", pass ")
+            .and_then(|(_, n)| n.trim().parse::<u32>().ok());
+        if let Some(sid) = source_id {
+            if source.contains(OF_THIS_PROJECT) && !live_passes.contains(&sid) {
+                return Err(format!(
+                    "Its recording belongs to {short}, which is deleted: the recording stays in the project folder (pass-{sid}); add the pass back from its recording to track it again"
+                ));
+            }
+        }
         return Err(format!(
-            "Its recording belongs to {source}: use Track Again there"
+            "Its recording belongs to {short}: use Track Again there"
         ));
     }
     let names = again::recording_files(&log.record);
@@ -220,7 +234,7 @@ impl ScanCraftApp {
             *seen = Some(FilesSeen {
                 pass: id,
                 at: Instant::now(),
-                dir: recordings_dir(&log, id, &roots),
+                dir: recordings_dir(&log, id, &roots, &self.passes.iter().map(|p| p.id).collect::<Vec<_>>()),
             });
         }
         seen.as_ref().and_then(|f| f.dir.as_ref().err().cloned())

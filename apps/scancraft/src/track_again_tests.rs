@@ -364,7 +364,7 @@ fn input(app: &ScanCraftApp, id: u32, options: Options) -> RunInput {
     let p = app.passes.iter().find(|p| p.id == id).unwrap();
     let roots = [app.project.store.data_dir(), app.project.staging.clone()];
     let log = p.meta.capture.as_ref().unwrap().lock().unwrap().clone();
-    let root = track_again_ops::recordings_dir(&log, id, &roots).unwrap();
+    let root = track_again_ops::recordings_dir(&log, id, &roots, &app.passes.iter().map(|p| p.id).collect::<Vec<_>>()).unwrap();
     track_again_ops::run_input(p, &root, options).unwrap()
 }
 
@@ -2473,6 +2473,46 @@ fn track_again_changes_nothing_until_decided_and_replace_can_be_undone_saved_and
         .expect("no recording in the bundle");
     assert!(why.contains("a bundle leaves recordings out"), "{why}");
     release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SR-2 (2026-12-24 review): after Keep Both, deleting the old pass left the kept pass's refusal
+/// pointing to a pass that is gone ("use Track Again there"). Now the refusal says the source
+/// pass is deleted and how to get the recording back.
+#[test]
+fn track_again_refusal_after_the_source_pass_was_deleted_says_how_to_get_it_back() {
+    let dir = temp_dir("again-source-deleted");
+    let folder = dir.join("Bracket");
+    let mut app = recording_app_motion(&dir, MockMotion::default());
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform);
+    let id = capture_pass(&mut app, config, 20);
+    recorded(&app, id);
+    saved(&mut app, &folder);
+
+    // Keep Both: the new pass's recording belongs to the old pass.
+    track(&mut app, id);
+    app.keep_both_tracked();
+    assert_eq!(app.passes.len(), 2);
+    let new_id = app.passes[1].id;
+    let why = app.track_again_refusal(new_id).unwrap();
+    assert!(
+        why.contains("use Track Again there"),
+        "while the old pass exists, the advice points to it: {why}"
+    );
+
+    // Delete the old pass: the advice must not point to a pass that is gone.
+    app.delete_pass(id);
+    assert_eq!(app.passes.len(), 1);
+    let why = app.track_again_refusal(new_id).unwrap();
+    println!("refusal after delete: {why}");
+    assert!(
+        why.contains("deleted"),
+        "the refusal says the source pass is deleted: {why}"
+    );
+    assert!(
+        !why.contains("use Track Again there"),
+        "the refusal must not point to the deleted pass: {why}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
