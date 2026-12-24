@@ -50,6 +50,11 @@ impl SetupCorrection {
     pub fn apply(&self, p: Vec3) -> Vec3 {
         self.rotation * p + self.translation
     }
+
+    /// Where a pass direction lies in the setup's frame (translation does not affect it).
+    pub fn apply_direction(&self, v: Vec3) -> Vec3 {
+        self.rotation * v
+    }
 }
 
 /// Angle of a rotation in degrees, safe for the small rotations used here.
@@ -1117,6 +1122,7 @@ fn fit_correction(
     }
     let mut rot = Quat::IDENTITY;
     let mut trans = Vec3::ZERO;
+    let correction = |rot: Quat, trans: Vec3| SetupCorrection { rotation: rot, translation: trans };
     // The first two iterations use the coarse gate; from the fine gate on, the residual is
     // the point-to-plane distance to the local surface.
     let coarse_iters = 2;
@@ -1139,8 +1145,8 @@ fn fit_correction(
                 for &pi in chunk {
                     let p = ctx.points[pi as usize];
                     let pc = rot * p + trans;
-                    let n_p = ctx.pass_normal(pi as usize);
-                    let np = n_p.map(|n| rot * n).unwrap_or(Vec3::ZERO);
+                    let n_p = ctx.pass_normal(pi as usize).map(|n| correction(rot, trans).apply_direction(n));
+                    let np = n_p.unwrap_or(Vec3::ZERO);
                     let Some((oi, c, nq)) = ctx.match_surface(fit_grid, plane_grid, &mut cache, pc, n_p, gate) else {
                         continue;
                     };
@@ -1368,7 +1374,7 @@ fn classify(
                     continue;
                 }
                 let pc = correction.apply(p);
-                let n_p = ctx.pass_normal(i);
+                let n_p = ctx.pass_normal(i).map(|n| correction.apply_direction(n));
                 if let Some(along) = ctx.match_on(grid, planes, pc, n_p, radius, tang_cap) {
                     *f = along <= limit;
                 }
@@ -1821,7 +1827,12 @@ pub fn remove_setup(
     let flagged_sample: Vec<(Vec3, Option<Vec3>)> = sample
         .iter()
         .filter(|&&i| main[i as usize])
-        .map(|&i| (correction.apply(points[i as usize]), ctx.pass_normal(i as usize)))
+        .map(|&i| {
+            (
+                correction.apply(points[i as usize]),
+                ctx.pass_normal(i as usize).map(|n| correction.apply_direction(n)),
+            )
+        })
         .collect();
     let feature_radius = (2.5 * config.fit_sample_mm).max(limit + config.search_slack_mm);
     if let Some(coverage) = feature_coverage(&ctx, &setup_usable, &flagged_sample, feature_radius, config) {
@@ -1911,6 +1922,17 @@ mod tests {
             axis_std: [f32::INFINITY; 6],
         };
         assert_eq!(project_held([1.0; 6], &obs), [0.0; 6]);
+    }
+
+    #[test]
+    fn corrected_pass_normal_is_in_the_setup_frame() {
+        let correction = SetupCorrection {
+            rotation: Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+            translation: Vec3::ZERO,
+        };
+        let rotated = correction.apply_direction(Vec3::X);
+        assert!(rotated.dot(Vec3::Y) > 0.999);
+        assert!(Vec3::X.dot(Vec3::Y) < 0.001);
     }
 
     #[test]
