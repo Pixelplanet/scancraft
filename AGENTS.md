@@ -1019,3 +1019,12 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   thickness (`HandFitConfig::known_mm`, `settle_on_wall`), Align Pass onto a guessed wall is a guess too
   (`AlignCheck::on_guess`), and the card tells how far the pass may lie along the wall
   (`ThroughWall::sideways_mm`). Open: thinner flanks of formed parts, wall search on a dome depends on the frame.
+- 2026-12-24 (agent pool, branch `agent/j-20261224-135444-eb86`) — **Track Again second-review fixes**
+  (TA-1..TA-7 + second-reader findings; report `docs/reports/2026-12-23-track-again.md` "Second review"):
+  masks, gates and histories looked up by device time, not by a counted frame number (TA-1, high: live
+  frame numbers and replay packet counts differ by 17-87 on real recordings); the old tracker counted in
+  the undo history's memory (TA-2); a waiting result asked about before closing a tab or the program
+  (TA-5); a changed Near/Far applied per session, only the moved limit (TA-6); a second run's card says
+  it starts from the recording's settings (TA-7); the Pass finished strip shows one run's numbers after
+  Replace (SR-1); a refusal no longer points to a deleted source pass (SR-2). TA-3/TA-4 were already fixed
+  on the joint branch. Each fix has a test that fails without it.

@@ -302,7 +302,8 @@ impl ScanCraftApp {
     }
 
     /// Closes tab `i`: at once if it has no unsaved changes, otherwise after asking (it becomes
-    /// the active tab so the question is about what is on screen).
+    /// the active tab so the question is about what is on screen). A waiting Track Again result
+    /// asks too: closing drops it without a word otherwise.
     pub fn request_close_tab(&mut self, i: usize) {
         if i >= self.tabs.len() || self.tabs_blocked().is_some() {
             return;
@@ -310,7 +311,7 @@ impl ScanCraftApp {
         if i != self.active_tab {
             self.switch_tab(i);
         }
-        if self.dirty() {
+        if self.dirty() || self.track_again_waits() {
             self.close_prompt = Some(ClosePrompt::Tab);
         } else {
             self.close_active_tab();
@@ -360,12 +361,17 @@ impl ScanCraftApp {
     pub fn close_question(&self) -> (String, Option<&'static str>) {
         let name = &self.project.name;
         let raw = self.staged_raw_note();
+        // A waiting Track Again result is dropped by closing: say so.
+        let again = self
+            .track_again_waits()
+            .then(|| " A Track Again result is waiting: closing drops it.")
+            .unwrap_or_default();
         if self.emptied() {
             let deletes = raw.map(|n| format!(" Discard Changes deletes its {n}.")).unwrap_or_default();
-            return (format!("{name} has no scans left, so there is nothing to save{}.{deletes}", self.way_back()), None);
+            return (format!("{name} has no scans left, so there is nothing to save{}.{again}{deletes}", self.way_back()), None);
         }
         let raw = raw.map(|n| format!(", among them {n}, which Discard deletes")).unwrap_or_default();
-        (format!("{name} has unsaved changes{raw}. Save them before closing?"), Some(if self.project.path.is_some() { "Save" } else { "Save As…" }))
+        (format!("{name} has unsaved changes{raw}.{again} Save them before closing?"), Some(if self.project.path.is_some() { "Save" } else { "Save As…" }))
     }
 
     /// An open project (of any tab) whose folder, bundle or recordings lie inside `folder`.
@@ -558,6 +564,16 @@ impl ScanCraftApp {
     /// Whether any open project has unsaved changes.
     pub fn any_dirty(&self) -> bool {
         self.tab_labels().iter().any(|t| t.dirty)
+    }
+
+    /// Whether any tab (active or parked) holds a Track Again result waiting for a decision.
+    pub fn any_track_again_waits(&self) -> bool {
+        self.track_again_waits()
+            || self
+                .tabs
+                .iter()
+                .enumerate()
+                .any(|(i, t)| i != self.active_tab && t.track_again.as_ref().is_some_and(|c| c.proposal.is_some()))
     }
 
     /// Names of the projects with unsaved changes.

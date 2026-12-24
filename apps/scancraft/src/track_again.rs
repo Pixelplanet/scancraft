@@ -271,6 +271,11 @@ pub struct Options {
     pub tracking: TrackingMode,
     /// Near and far limit, mm. `None`: each session's recorded one.
     pub window: Option<(f32, f32)>,
+    /// Which of near and far the user moved (`window` is `Some` then). With sessions recorded at
+    /// different limits, only the moved limit is overridden, per session; the other keeps each
+    /// session's recorded value. Both `false` with `window = Some`: both limits are overridden
+    /// (the historical meaning, and what `Options` built outside the card means).
+    pub window_moved: (bool, bool),
     pub accuracy: AccuracyPreset,
 }
 
@@ -279,6 +284,7 @@ impl Options {
         Options {
             tracking: config.tracking,
             window: None,
+            window_moved: (false, false),
             accuracy: config.accuracy,
         }
     }
@@ -291,16 +297,31 @@ impl Options {
             ..pass.clone()
         }
     }
+
+    /// The window a session recorded at `recorded` runs with under these options: the moved
+    /// limits from `window`, the others the session's own.
+    pub fn window_for(&self, recorded: (f32, f32)) -> (f32, f32) {
+        match self.window {
+            None => recorded,
+            Some((near, far)) => {
+                let (moved_near, moved_far) = self.window_moved;
+                let both = !moved_near && !moved_far;
+                (
+                    if moved_near || both { near } else { recorded.0 },
+                    if moved_far || both { far } else { recorded.1 },
+                )
+            }
+        }
+    }
 }
 
 /// The near and far limit the pass's first session was captured with, mm.
 pub fn recorded_window(record: &CaptureRecord) -> (f32, f32) {
-    let settings = record
-        .captures
-        .first()
-        .map(|c| &c.settings)
-        .filter(|s| !s.is_null())
-        .unwrap_or(&record.settings);
+    session_window(record.captures.first().map(|c| &c.settings).filter(|s| !s.is_null()).unwrap_or(&record.settings))
+}
+
+/// The near and far limit one session's settings name, mm.
+fn session_window(settings: &serde_json::Value) -> (f32, f32) {
     let get = |k: &str, d: f64| {
         settings
             .get(k)
@@ -308,6 +329,29 @@ pub fn recorded_window(record: &CaptureRecord) -> (f32, f32) {
             .unwrap_or(d) as f32
     };
     (get("min_mm", 150.0), get("max_mm", 450.0))
+}
+
+/// The near and far limit of every capture session, mm (the record's own settings without one).
+pub fn session_windows(record: &CaptureRecord) -> Vec<(f32, f32)> {
+    if record.captures.is_empty() {
+        return vec![session_window(&record.settings)];
+    }
+    record
+        .captures
+        .iter()
+        .map(|c| {
+            session_window(
+                if c.settings.is_null() { &record.settings } else { &c.settings },
+            )
+        })
+        .collect()
+}
+
+/// Whether the capture sessions were recorded with different near or far limits. A changed window
+/// then applies per session (only the limit the user moved), not to every session at once.
+pub fn windows_differ(record: &CaptureRecord) -> bool {
+    let w = session_windows(record);
+    w.iter().any(|&x| x != w[0])
 }
 
 /// The tracking modes one session's recording allows, the recorded one first.
@@ -911,6 +955,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         colour_geometry: Some(colour_geometry),
         config: Some(&change),
         window: options.window,
+        window_moved: options.window_moved,
         own_seeds: true,
         settled_motion: !as_recorded,
         frame: Some(&frame),
@@ -1033,6 +1078,9 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
     }
     if !r.ai_masked_sessions.is_empty() {
         keep_only.push(format!("{} ran with the live object mask, which was not recorded: the background is in the new result", sessions(&r.ai_masked_sessions)));
+    }
+    if !r.unmappable_mask_sessions.is_empty() {
+        keep_only.push(format!("{} has a recorded live object mask whose frame numbers cannot be brought together with the recording: the masks would cut the wrong frames", sessions(&r.unmappable_mask_sessions)));
     }
     // A pass that never had points has nothing to lose its place against.
     if let Link::None { why, .. } = &link {

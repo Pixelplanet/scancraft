@@ -1057,6 +1057,25 @@ impl Snapshot {
             if let Some(e) = &p.edit {
                 out.push((Arc::as_ptr(e) as usize, e.len() * std::mem::size_of::<Point3D>()));
             }
+            // The tracker holds the pass's stored frames (points, registration samples, free-space
+            // views) and its fused surface. After Replace the undo step is the only owner of the
+            // old tracker, so it must count towards the history's memory limit. The estimate uses
+            // the keyframe list the snapshot already holds (no lock on a busy tracker): each
+            // stored frame's points and registration sample are `PackedPoint` ([f32;3] + [i8;3],
+            // 16 bytes with padding) each, plus a free-space view (u16 per cell at a quarter
+            // resolution, so about 1/16 of the point count * 2 bytes), plus the frame struct.
+            let tracker_bytes = p
+                .keyframes
+                .iter()
+                .map(|k| {
+                    std::mem::size_of::<scancraft_slam::Keyframe>()
+                        + k.points * 16 * 2
+                        + k.points / 16 * 2
+                })
+                .sum::<usize>();
+            if tracker_bytes > 0 {
+                out.push((Arc::as_ptr(&p.tracker) as usize, tracker_bytes));
+            }
         }
         if let Some(m) = &self.merged {
             out.push((Arc::as_ptr(&m.layer.cloud) as usize, m.layer.bytes()));

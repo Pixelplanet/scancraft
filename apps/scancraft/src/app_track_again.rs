@@ -113,18 +113,32 @@ const LOOK_AGAIN_AFTER: Duration = Duration::from_secs(2);
 
 /// The folder (of `roots`) that holds every recording the capture record names, or why there is
 /// none. `roots`: the project folder, then the working folder of recordings not saved yet.
+/// `live_passes`: the ids of the passes that exist now, to check that a `raw_source` pass is
+/// still there (SR-2, 2026-12-24 review: the advice must not point to a deleted pass).
 pub(super) fn recordings_dir(
     log: &CaptureLog,
     id: u32,
     roots: &[Option<PathBuf>; 2],
+    live_passes: &[u32],
 ) -> Result<PathBuf, String> {
     if let Some(source) = &log.record.raw_source {
         // Beside a pass kept by Keep Both the name says it; the pass number is for other projects.
-        let source = source
+        let short = source
             .find(OF_THIS_PROJECT)
             .map_or(source.as_str(), |i| &source[..i + OF_THIS_PROJECT.len()]);
+        // The source pass's id is the ", pass N" suffix without_raw wrote.
+        let source_id = source
+            .rsplit_once(", pass ")
+            .and_then(|(_, n)| n.trim().parse::<u32>().ok());
+        if let Some(sid) = source_id {
+            if source.contains(OF_THIS_PROJECT) && !live_passes.contains(&sid) {
+                return Err(format!(
+                    "Its recording belongs to {short}, which is deleted: the recording stays in the project folder (pass-{sid}); add the pass back from its recording to track it again"
+                ));
+            }
+        }
         return Err(format!(
-            "Its recording belongs to {source}: use Track Again there"
+            "Its recording belongs to {short}: use Track Again there"
         ));
     }
     let names = again::recording_files(&log.record);
@@ -220,7 +234,7 @@ impl ScanCraftApp {
             *seen = Some(FilesSeen {
                 pass: id,
                 at: Instant::now(),
-                dir: recordings_dir(&log, id, &roots),
+                dir: recordings_dir(&log, id, &roots, &self.passes.iter().map(|p| p.id).collect::<Vec<_>>()),
             });
         }
         seen.as_ref().and_then(|f| f.dir.as_ref().err().cloned())
@@ -344,7 +358,11 @@ impl ScanCraftApp {
             return;
         };
         let mut options = card.options;
-        options.window = (card.window != card.recorded_window).then_some(card.window);
+        let changed = card.window != card.recorded_window;
+        options.window = changed.then_some(card.window);
+        // Only the limit the user moved is overridden, per session; the other keeps each
+        // session's recorded value (sessions can be recorded at different limits).
+        options.window_moved = (changed && card.window.0 != card.recorded_window.0, changed && card.window.1 != card.recorded_window.1);
         let Some(input) = run_input(p, &card.dir, options) else {
             return;
         };
@@ -782,6 +800,41 @@ fn card_for(p: &ScanPass, dir: PathBuf) -> Option<TrackAgainCard> {
     let window = again::recorded_window(record);
     let live = Counts::of(record, &log.rows, p.layer.len());
     let mut notes = Vec::new();
+    // TA-7: a pass already tracked again has different settings now; the card starts from the
+    // recording's, and says so.
+    if let Some(ta) = p.meta.tracked_again.as_ref().filter(|t| t.sessions > 0) {
+        let recorded_detail = configs
+            .first()
+            .map(|c| c.accuracy.label())
+            .unwrap_or("Standard (0.5 mm)");
+        if ta.detail != recorded_detail || ta.tracking != recorded.tracking.label() {
+            notes.push(format!(
+                "The pass now has {} · {} from the last Track Again; this run starts from the recording's settings ({} · {}).",
+                ta.tracking,
+                ta.detail,
+                recorded.tracking.label(),
+                recorded_detail
+            ));
+        }
+    }
+    if again::windows_differ(record) {
+        let w = again::session_windows(record);
+        let first = w[0];
+        let rest: Vec<String> = w[1..]
+            .iter()
+            .map(|&(n, f)| format!("{n:.0} to {f:.0} mm"))
+            .collect();
+        notes.push(format!(
+            "The sessions were recorded at different depth limits (session 1: {:.0} to {:.0} mm{}). Near and Far below are session 1's; a limit you move applies to every session, the other keeps each session's own.",
+            first.0,
+            first.1,
+            if rest.is_empty() {
+                String::new()
+            } else {
+                format!(", the others: {}", rest.join(", "))
+            }
+        ));
+    }
     if p.is_cleaned() || p.meta.object_set {
         notes
             .push("The cleaning is not carried over: the new result starts uncleaned.".to_string());

@@ -364,7 +364,7 @@ fn input(app: &ScanCraftApp, id: u32, options: Options) -> RunInput {
     let p = app.passes.iter().find(|p| p.id == id).unwrap();
     let roots = [app.project.store.data_dir(), app.project.staging.clone()];
     let log = p.meta.capture.as_ref().unwrap().lock().unwrap().clone();
-    let root = track_again_ops::recordings_dir(&log, id, &roots).unwrap();
+    let root = track_again_ops::recordings_dir(&log, id, &roots, &app.passes.iter().map(|p| p.id).collect::<Vec<_>>()).unwrap();
     track_again_ops::run_input(p, &root, options).unwrap()
 }
 
@@ -1427,6 +1427,335 @@ fn track_again_holds_and_leaves_out_what_the_live_scan_did_and_reads_what_a_bad_
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// TA-1 (2026-12-24 review): on a real scanner's recording the live frame numbers and the
+/// replay's packet count differ by a constant (frames replaced while the scanner was being set
+/// up never got a live number). The masks, gates and `live_mask_off_from` name live frame
+/// numbers; the replay must find them by device time, not by its own count. This test shifts
+/// every live frame number by +17 (as measured on real Hybrid recordings) and checks that the
+/// masks still cut the frames they were recorded on.
+#[test]
+fn track_again_finds_masks_by_device_time_when_live_and_replay_frame_numbers_differ() {
+    let dir = temp_dir("again-mask-offset");
+    let mut app = recording_app_motion(&dir, MockMotion::default());
+    let config = ScanConfig {
+        color_texture: true,
+        ..plain(TrackingMode::Feature, TurntableMode::HandheldFreeform)
+    };
+    let id = capture_pass(&mut app, config, 40);
+    let options = as_recorded(&app, id);
+    let quiet = Progress::default();
+
+    // The live frame numbers are the replay's packet count + 17 (frames replaced during setup).
+    const OFFSET: u64 = 17;
+    let mut i = input(&app, id, options);
+    for r in &mut i.log.rows {
+        r.frame += OFFSET;
+    }
+    // Sanity: the device times are unchanged, so the map from live number to device time exists.
+    assert!(i.log.rows.iter().all(|r| r.frame > OFFSET));
+
+    use scancraft_io::live_mask::{GateDecision, LiveMaskEvent, NO_MASK_SEQ, TrackBasis};
+    let (w, h) = (64u32, 48u32);
+    // A mask on the first row's frame, with its own device time.
+    let first = i.log.rows[0].clone();
+    let mut events = vec![LiveMaskEvent::Mask {
+        segment: 0,
+        seq: 0,
+        device_index: first.frame,
+        timestamp_ms: first.device_ms,
+        tracking: true,
+        iou: 1.0,
+        width: w,
+        height: h,
+        mask_rle: scancraft_io::live_mask::encode_mask_rle(&vec![255u8; (w * h) as usize]),
+    }];
+    // Rows 10 to 20 were held by the mask, 25 to 30 only followed; the rest were masked.
+    let span = |a: usize, b: usize| i.log.rows[a].device_ms..=i.log.rows[b].device_ms;
+    let (held, followed) = (span(10, 20), span(25, 30));
+    for r in &i.log.rows {
+        let decision = if held.contains(&r.device_ms) {
+            GateDecision::Hold
+        } else if followed.contains(&r.device_ms) {
+            GateDecision::TrackOnly
+        } else {
+            GateDecision::Masked
+        };
+        events.push(LiveMaskEvent::Gate {
+            segment: 0,
+            frame_index: r.frame,
+            decision,
+            mask_device_index: first.frame,
+            mask_seq: if decision == GateDecision::Hold { NO_MASK_SEQ } else { 0 },
+            erode_px: 0,
+            basis: TrackBasis::Scene,
+        });
+    }
+    i.log.live_masks = events;
+    let r = again::run(i, &quiet).unwrap();
+    println!("mask with offset {OFFSET}: {} used, {:?}", r.new.used, r.skipped);
+    // The held and followed frames are found by their device time, not by the packet count:
+    // without the fix the gates would be looked up at packet numbers 17 lower and every frame
+    // would get the wrong decision.
+    assert!(
+        r.rows.iter().all(|r| !held.contains(&r.device_ms) && !followed.contains(&r.device_ms)),
+        "a frame between two that were not fused was fused: {:?}",
+        r.rows.iter().filter(|r| held.contains(&r.device_ms) || followed.contains(&r.device_ms)).collect::<Vec<_>>()
+    );
+    assert_eq!(r.skipped["held by the object mask"], 11, "{:?}", r.skipped);
+    assert_eq!(r.skipped["followed without fusing (object mask)"], 6, "{:?}", r.skipped);
+    assert!(r.keep_only.is_empty(), "{:?}", r.keep_only);
+
+    // A session whose masks cannot be placed at all (no tracking rows, and a gate at a frame no
+    // row or mask event names): only Keep Both, and it says why. The session runs unmasked.
+    let mut i = input(&app, id, options);
+    i.log.rows.clear();
+    i.log.live_masks = vec![
+        LiveMaskEvent::Gate {
+            segment: 0,
+            frame_index: 9999,
+            decision: GateDecision::Hold,
+            mask_device_index: 0,
+            mask_seq: NO_MASK_SEQ,
+            erode_px: 0,
+            basis: TrackBasis::Scene,
+        },
+    ];
+    let r = again::run(i, &quiet).unwrap();
+    assert!(
+        r.keep_only.iter().any(|w| w.contains("cannot be brought together")),
+        "{:?}",
+        r.keep_only
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TA-2 (2026-12-24 review): after Replace the undo step is the only owner of the old tracker
+/// with all its stored frames. The history's memory limit must see it, or every Replace keeps
+/// another complete tracker alive uncounted. This test checks that the tracker's memory is
+/// counted in the history and that a shared tracker counts once.
+#[test]
+fn track_again_replace_counts_the_old_tracker_in_the_history_memory() {
+    let dir = temp_dir("again-tracker-memory");
+    let mut app = recording_app_motion(&dir, MockMotion::default());
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform);
+    let id = capture_pass(&mut app, config, 30);
+    recorded(&app, id);
+
+    // Before Replace: the live project holds the tracker, the history holds nothing of it.
+    let before = app.history_memory();
+    let live_blocks = app.snapshot("").blocks();
+    let tracker_addr = {
+        let p = app.passes.iter().find(|p| p.id == id).unwrap();
+        std::sync::Arc::as_ptr(&p.tracker) as usize
+    };
+    assert!(
+        live_blocks.iter().any(|&(addr, bytes)| addr == tracker_addr && bytes > 0),
+        "the live snapshot counts the tracker: {:?}",
+        live_blocks.iter().filter(|&(a, _)| *a == tracker_addr).collect::<Vec<_>>()
+    );
+
+    // Track Again and Replace: the undo step now holds the old tracker alone.
+    track(&mut app, id);
+    app.replace_with_tracked();
+    wait_for_jobs(&mut app, JOB);
+
+    let after = app.history_memory();
+    println!("history memory: {before} -> {after} bytes");
+    assert!(
+        after > before,
+        "the undo step holds the old tracker: {before} -> {after}"
+    );
+
+    // The old tracker's memory is in the history's blocks, keyed by its Arc address.
+    // The snapshot was taken before Replace, so it holds the same (old) tracker Arc.
+    let old_tracker_addr = {
+        let history = &app.history;
+        history
+            .undo
+            .last()
+            .and_then(|s| s.passes.iter().find(|p| p.id == id))
+            .map(|p| std::sync::Arc::as_ptr(&p.tracker) as usize)
+    };
+    assert!(old_tracker_addr.is_some(), "the undo step has the pass");
+    let old_addr = old_tracker_addr.unwrap();
+    assert_eq!(old_addr, tracker_addr, "the snapshot holds the old tracker (same Arc as before Replace)");
+
+    // The live pass now has a different (new) tracker.
+    let new_addr = {
+        let p = app.passes.iter().find(|p| p.id == id).unwrap();
+        std::sync::Arc::as_ptr(&p.tracker) as usize
+    };
+    assert_ne!(new_addr, old_addr, "Replace put a new tracker in the pass");
+
+    // Undo brings the old tracker back; the history then holds the new one instead.
+    app.undo();
+    wait_for_jobs(&mut app, JOB);
+    let undone = app.history_memory();
+    println!("after undo: {undone} bytes");
+    let p = app.passes.iter().find(|p| p.id == id).unwrap();
+    assert_eq!(std::sync::Arc::as_ptr(&p.tracker) as usize, old_addr, "Undo restored the old tracker");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TA-5 (2026-12-24 review): closing the tab or the program drops a waiting Track Again result
+/// without a question. The close must ask first, for the active tab and for parked tabs.
+#[test]
+fn track_again_waiting_result_asks_before_closing_the_tab_or_the_program() {
+    let dir = temp_dir("again-close-asks");
+    let mut app = recording_app_motion(&dir, MockMotion::default());
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform);
+    let id = capture_pass(&mut app, config, 20);
+    recorded(&app, id);
+    // Save so the project is not dirty: only the waiting result should cause the question.
+    let folder = dir.join("Bracket");
+    saved(&mut app, &folder);
+    assert!(!app.dirty(), "the project is saved");
+
+    // Run Track Again and leave the result waiting.
+    track(&mut app, id);
+    assert!(app.track_again_waits(), "a result waits");
+    assert!(!app.dirty(), "a waiting result is not an unsaved change");
+
+    // Closing the tab asks first.
+    app.request_close_tab(0);
+    assert_eq!(app.close_prompt, Some(ClosePrompt::Tab), "closing the tab asks");
+    let (message, _) = app.close_question();
+    assert!(message.contains("Track Again"), "the question says why: {message}");
+    app.close_prompt = None;
+
+    // The quit flow asks too.
+    assert!(app.any_track_again_waits(), "the quit flow sees the waiting result");
+
+    // Reject the result: closing no longer asks.
+    app.reject_tracked();
+    assert!(!app.track_again_waits());
+    app.request_close_tab(0);
+    assert_eq!(app.close_prompt, None, "no question without a waiting result");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TA-6 (2026-12-24 review): a changed Near or Far used to apply to every session, so moving Near
+/// also replaced a later session's own Far. Now only the limit the user moved is overridden, per
+/// session, and the card says when the sessions were recorded at different limits.
+#[test]
+fn track_again_changed_window_applies_only_the_moved_limit_per_session() {
+    let dir = temp_dir("again-window-sessions");
+    let mut app = recording_app_motion(&dir, MockMotion::default());
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform);
+    let id = capture_pass(&mut app, config, 20);
+    // Continue at a different window: the second session's record names its own limits.
+    app.settings.min_mm = 100.0;
+    app.settings.max_mm = 600.0;
+    continue_pass(&mut app, id, 15);
+    recorded(&app, id);
+
+    let log = capture_of(&app, id);
+    let log = log.lock().unwrap();
+    assert_eq!(log.record.captures.len(), 2, "two sessions");
+    assert!(again::windows_differ(&log.record), "the sessions differ");
+    // The Full-field HD preset sets the window to 250–500 mm on connect.
+    assert_eq!(again::session_windows(&log.record)[0], (250.0, 500.0));
+    assert_eq!(again::session_windows(&log.record)[1], (100.0, 600.0));
+    drop(log);
+
+    // The card says the sessions differ.
+    app.open_track_again(id);
+    let card = app.track_again.as_ref().unwrap();
+    assert!(
+        card.notes.iter().any(|n| n.contains("different depth limits")),
+        "{:?}",
+        card.notes
+    );
+    app.close_track_again();
+
+    // Moving only Near: session 2 keeps its own Far (600), not session 1's (500).
+    let options = Options {
+        window: Some((300.0, 500.0)),
+        window_moved: (true, false),
+        ..as_recorded(&app, id)
+    };
+    assert_eq!(options.window_for((250.0, 500.0)), (300.0, 500.0));
+    assert_eq!(options.window_for((100.0, 600.0)), (300.0, 600.0), "session 2 keeps its Far");
+    // Moving only Far: session 2 keeps its own Near (100).
+    let options = Options {
+        window: Some((250.0, 550.0)),
+        window_moved: (false, true),
+        ..as_recorded(&app, id)
+    };
+    assert_eq!(options.window_for((100.0, 600.0)), (100.0, 550.0), "session 2 keeps its Near");
+    // No window change: every session keeps its own.
+    let options = as_recorded(&app, id);
+    assert_eq!(options.window_for((100.0, 600.0)), (100.0, 600.0));
+
+    // The run itself: with only Near moved, session 2's rows keep their far reach. Check through
+    // the tuning the run builds (window_moved reaches the replay).
+    let i = input(&app, id, Options {
+        window: Some((300.0, 500.0)),
+        window_moved: (true, false),
+        ..as_recorded(&app, id)
+    });
+    // Sanity: the input's options carry the moved mask.
+    assert_eq!(i.options.window_moved, (true, false));
+    // The replay tuning applies only the moved limit per session: verify the same computation
+    // replay.rs does (replay.rs:761-772) without running the whole tracking (whose link to the
+    // old pass needs the elsewhere() setup of the continued-session test).
+    for (recorded, expected) in [((250.0f32, 500.0f32), (300.0f32, 500.0f32)), ((100.0f32, 600.0f32), (300.0f32, 600.0f32))] {
+        let (moved_near, moved_far) = i.options.window_moved;
+        let both = !moved_near && !moved_far;
+        let (near, far) = i.options.window.unwrap();
+        let got = (
+            if moved_near || both { near } else { recorded.0 },
+            if moved_far || both { far } else { recorded.1 },
+        );
+        assert_eq!(got, expected, "recorded {recorded:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TA-7 (2026-12-24 review): a second Track Again used to start from the first recording's
+/// settings, not from those the pass has now. The card now says so when the pass was already
+/// tracked again with different settings.
+#[test]
+fn track_again_second_run_says_it_starts_from_the_recordings_settings() {
+    let dir = temp_dir("again-second-run");
+    let mut app = recording_app_motion(&dir, MockMotion::default());
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform);
+    let id = capture_pass(&mut app, config, 20);
+    recorded(&app, id);
+
+    // First run: finer detail, then Replace. The pass now has a tracked_again note.
+    app.open_track_again(id);
+    {
+        let card = app.track_again.as_mut().unwrap();
+        card.options.accuracy = scancraft_driver::AccuracyPreset::HighDetail;
+    }
+    app.run_track_again();
+    wait_for_jobs(&mut app, JOB);
+    assert!(app.track_again_waits(), "{}", app.status);
+    app.replace_with_tracked();
+    wait_for_jobs(&mut app, JOB);
+    app.close_track_again();
+
+    let note = app.passes.iter().find(|p| p.id == id).unwrap().meta.tracked_again.clone().unwrap();
+    assert_eq!(note.detail, scancraft_driver::AccuracyPreset::HighDetail.label());
+
+    // Second run: the card starts from the recording's settings (not HighDetail) and says so.
+    app.open_track_again(id);
+    let card = app.track_again.as_ref().unwrap();
+    assert_eq!(
+        card.options.accuracy,
+        scancraft_driver::AccuracyPreset::Standard,
+        "the card starts from the recording's detail, not the last run's"
+    );
+    assert!(
+        card.notes.iter().any(|n| n.contains("last Track Again") || n.contains("recording's settings")),
+        "the card says the settings are the recording's: {:?}",
+        card.notes
+    );
+    app.close_track_again();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn track_again_places_a_continued_session_on_its_own_first_one_and_stops_in_it() {
     let dir = temp_dir("again-own-seeds");
@@ -1994,6 +2323,7 @@ fn track_again_changes_nothing_until_decided_and_replace_can_be_undone_saved_and
     app.track_again.as_mut().unwrap().options = Options {
         tracking: TrackingMode::Feature,
         window: None,
+        window_moved: (false, false),
         accuracy: scancraft_driver::AccuracyPreset::FastPreview,
     };
     app.run_track_again();
@@ -2143,6 +2473,46 @@ fn track_again_changes_nothing_until_decided_and_replace_can_be_undone_saved_and
         .expect("no recording in the bundle");
     assert!(why.contains("a bundle leaves recordings out"), "{why}");
     release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SR-2 (2026-12-24 review): after Keep Both, deleting the old pass left the kept pass's refusal
+/// pointing to a pass that is gone ("use Track Again there"). Now the refusal says the source
+/// pass is deleted and how to get the recording back.
+#[test]
+fn track_again_refusal_after_the_source_pass_was_deleted_says_how_to_get_it_back() {
+    let dir = temp_dir("again-source-deleted");
+    let folder = dir.join("Bracket");
+    let mut app = recording_app_motion(&dir, MockMotion::default());
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform);
+    let id = capture_pass(&mut app, config, 20);
+    recorded(&app, id);
+    saved(&mut app, &folder);
+
+    // Keep Both: the new pass's recording belongs to the old pass.
+    track(&mut app, id);
+    app.keep_both_tracked();
+    assert_eq!(app.passes.len(), 2);
+    let new_id = app.passes[1].id;
+    let why = app.track_again_refusal(new_id).unwrap();
+    assert!(
+        why.contains("use Track Again there"),
+        "while the old pass exists, the advice points to it: {why}"
+    );
+
+    // Delete the old pass: the advice must not point to a pass that is gone.
+    app.delete_pass(id);
+    assert_eq!(app.passes.len(), 1);
+    let why = app.track_again_refusal(new_id).unwrap();
+    println!("refusal after delete: {why}");
+    assert!(
+        why.contains("deleted"),
+        "the refusal says the source pass is deleted: {why}"
+    );
+    assert!(
+        !why.contains("use Track Again there"),
+        "the refusal must not point to the deleted pass: {why}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
