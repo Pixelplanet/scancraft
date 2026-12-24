@@ -58,8 +58,10 @@ prev=$start
                 'BEGIN { printf "%s\t%.3f\n", n, b - a >> out }'
             prev=$now
             ;;
-        "test "*" ... ignored")
-            name=${line#test }; name=${name%" ... ignored"}
+        "test "*" ... ignored"*)
+            # libtest prints "test <name> ... ignored" and, for #[ignore = "reason"],
+            # "test <name> ... ignored, <reason>" — both end up here.
+            name=${line#test }; name=${name%%" ... ignored"*}
             printf '%s\tignored\n' "$name" >> "$times_file"
             ;;
         "test "*" ... FAILED")
