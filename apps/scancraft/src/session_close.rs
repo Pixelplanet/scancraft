@@ -288,20 +288,28 @@ struct StopsShared {
     next: AtomicU64,
     /// The cancel flags of starts, set to call them off.
     starts: Mutex<Vec<Weak<AtomicBool>>>,
-    /// Serial number of the scanner whose light may still be on.
-    unconfirmed: Mutex<Option<String>>,
+    /// The scanners whose last stop was not confirmed: identity (serial, never shown) -> the name
+    /// the app shows (model and link). One scanner's confirmed stop clears only its own entry.
+    unconfirmed: Mutex<std::collections::BTreeMap<String, String>>,
 }
 
 /// The scanner of a connection, as a stop needs it.
 #[derive(Clone)]
 pub struct Scanner {
     device: SharedDevice,
+    /// Identity only (which scanner a stop belongs to); never shown to the user.
     serial: String,
+    /// The name the app shows (model and link, never the serial number).
+    name: String,
 }
 
 impl From<&Connection> for Scanner {
     fn from(conn: &Connection) -> Self {
-        Self { device: conn.device.clone(), serial: conn.info.serial_number.clone() }
+        Self {
+            device: conn.device.clone(),
+            serial: conn.info.serial_number.clone(),
+            name: format!("{} ({})", conn.info.model, conn.info.active_transport.description()),
+        }
     }
 }
 
@@ -309,26 +317,27 @@ impl From<&Connection> for Scanner {
 pub struct StopReport {
     shared: Arc<StopsShared>,
     scanner: String,
+    name: String,
 }
 
 impl StopReport {
     /// A stop that starts now; it runs until the returned value is dropped.
     pub fn begin(&self) -> RunningStop {
-        self.shared.begin(self.scanner.clone())
+        self.shared.begin(self.scanner.clone(), self.name.clone())
     }
 
     /// `Err`: the scanner did not confirm that its light is off. `Ok`: it did, or it streams for
-    /// us again, so the next stop decides.
+    /// us again, so the next stop decides. Only this scanner's entry changes.
     pub fn done(&self, result: Result<(), DriverError>) {
         let mut unconfirmed = lock(&self.shared.unconfirmed);
         match result {
             Err(e) => {
                 log::error!("the scanner did not confirm its stop, its light may still be on: {e}");
-                *unconfirmed = Some(self.scanner.clone());
+                unconfirmed.insert(self.scanner.clone(), self.name.clone());
             }
-            Ok(()) if unconfirmed.as_ref() == Some(&self.scanner) => {
+            Ok(()) if unconfirmed.contains_key(&self.scanner) => {
                 log::info!("the scanner has taken its stop now");
-                *unconfirmed = None;
+                unconfirmed.remove(&self.scanner);
             }
             Ok(()) => {}
         }
@@ -351,7 +360,7 @@ impl RunningStop {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let mut dev = device.lock().await;
-        let failed_before = lock(&self.report.shared.unconfirmed).as_ref() == Some(&self.report.scanner);
+        let failed_before = lock(&self.report.shared.unconfirmed).contains_key(&self.report.scanner);
         if !failed_before {
             match dev.stop_scan().await {
                 Ok(()) => {
@@ -382,10 +391,10 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl StopsShared {
-    fn begin(self: &Arc<Self>, scanner: String) -> RunningStop {
+    fn begin(self: &Arc<Self>, scanner: String, name: String) -> RunningStop {
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         lock(&self.running).push(id);
-        RunningStop { report: StopReport { shared: self.clone(), scanner }, id }
+        RunningStop { report: StopReport { shared: self.clone(), scanner, name }, id }
     }
 
     fn cancel_starts(&self) {
@@ -401,10 +410,10 @@ pub struct QuitStop {
 
 impl QuitStop {
     /// Stops and disconnects the scanner after `first` and waits for the stops that run, at most
-    /// [`SCANNER_STOP_WAIT`]; true when the scanner confirmed that its light is off.
+    /// [`SCANNER_STOP_WAIT`]; true when no scanner's stop is still unconfirmed.
     pub async fn stop_all(self, first: impl Future<Output = ()>) -> bool {
         let (shared, scanner) = (self.shared, self.scanner);
-        let name = scanner.as_ref().map(|(_, stop)| stop.scanner.clone()).unwrap_or_default();
+        let name = scanner.as_ref().map(|(_, stop)| (stop.scanner.clone(), stop.name.clone()));
         let all = async {
             first.await;
             if let Some((device, stop)) = scanner {
@@ -416,9 +425,11 @@ impl QuitStop {
         };
         if tokio::time::timeout(SCANNER_STOP_WAIT, all).await.is_err() {
             log::error!("the scanner did not stop within {} s; its light may still be on", SCANNER_STOP_WAIT.as_secs());
-            *lock(&shared.unconfirmed) = Some(name);
+            if let Some((serial, name)) = name {
+                lock(&shared.unconfirmed).insert(serial, name);
+            }
         }
-        let confirmed = lock(&shared.unconfirmed).is_none();
+        let confirmed = lock(&shared.unconfirmed).is_empty();
         confirmed
     }
 }
@@ -431,18 +442,20 @@ impl StopsHandle {
     /// The scanner's part of a quit: starts are called off now, the rest is [`QuitStop::stop_all`].
     pub fn quit(&self, scanner: Option<Scanner>) -> QuitStop {
         self.0.cancel_starts();
-        QuitStop { shared: self.0.clone(), scanner: scanner.map(|s| (s.device, self.0.begin(s.serial))) }
+        QuitStop { shared: self.0.clone(), scanner: scanner.map(|s| (s.device, self.0.begin(s.serial, s.name))) }
     }
 }
 
 impl ScannerStops {
     /// A stop of `conn` that starts now; it runs until the returned value is dropped.
     pub fn begin(&self, conn: &Connection) -> RunningStop {
-        self.shared.begin(conn.info.serial_number.clone())
+        let scanner = Scanner::from(conn);
+        self.shared.begin(scanner.serial, scanner.name)
     }
 
     pub fn report(&self, conn: &Connection) -> StopReport {
-        StopReport { shared: self.shared.clone(), scanner: conn.info.serial_number.clone() }
+        let scanner = Scanner::from(conn);
+        StopReport { shared: self.shared.clone(), scanner: scanner.serial, name: scanner.name }
     }
 
     /// Whether a stop still runs.
@@ -495,22 +508,33 @@ impl ScannerStops {
 
     /// A stop was not confirmed, and none since.
     pub fn unconfirmed(&self) -> bool {
-        lock(&self.shared.unconfirmed).is_some()
+        !lock(&self.shared.unconfirmed).is_empty()
+    }
+
+    /// The names (as the app shows them, never serial numbers) of the scanners whose stop is
+    /// still unconfirmed.
+    pub fn unconfirmed_names(&self) -> Vec<String> {
+        lock(&self.shared.unconfirmed).values().cloned().collect()
     }
 
     /// Marks a stop of `scanner` unconfirmed (tests; a failed stop does it through
-    /// [`StopReport::done`]).
+    /// [`StopReport::done`]). `scanner` is the identity, `name` what the app shows.
     #[cfg(test)]
-    pub fn set_unconfirmed_for_test(&self, scanner: &str) {
-        *lock(&self.shared.unconfirmed) = Some(scanner.to_string());
+    pub fn set_unconfirmed_for_test(&self, scanner: &str, name: &str) {
+        lock(&self.shared.unconfirmed).insert(scanner.to_string(), name.to_string());
     }
 
-    /// What to tell the user about an unconfirmed stop.
-    pub fn warning(&self, connected: bool) -> Option<&'static str> {
-        self.unconfirmed().then_some(if connected {
-            "The scanner did not confirm the stop: its light may still be on. Disconnect to send the stop again, or switch the scanner off"
+    /// What to tell the user about an unconfirmed stop; names the scanner it belongs to.
+    pub fn warning(&self, connected: bool) -> Option<String> {
+        let names = self.unconfirmed_names();
+        if names.is_empty() {
+            return None;
+        }
+        let who = names.join(", ");
+        Some(if connected {
+            format!("{who} did not confirm the stop: its light may still be on. Disconnect to send the stop again, or switch the scanner off")
         } else {
-            "The scanner did not confirm the stop: its light may still be on. Connect to it to send the stop again, or switch the scanner off"
+            format!("{who} did not confirm the stop: its light may still be on. Connect to it to send the stop again, or switch the scanner off")
         })
     }
 }
@@ -1318,6 +1342,35 @@ mod tests {
         state.publish(st(false, false, false, true));
         assert!(!state.on_query_end_session(0x10, ENDSESSION_CLOSEAPP));
         assert!(!state.session_waits());
+    }
+
+    /// Second review, finding 2: the warning belongs to its scanner. Scanner A's unconfirmed stop
+    /// is not cleared by scanner B's confirmed stop, and the text names the scanner (never its
+    /// serial number).
+    #[test]
+    fn an_unconfirmed_stop_belongs_to_its_scanner() {
+        let stops = ScannerStops::default();
+        // Scanner A's stop is not confirmed.
+        let a = StopReport { shared: stops.shared.clone(), scanner: "serial-A".into(), name: "POP 4 (Wi-Fi 192.168.1.20)".into() };
+        a.done(Err(DriverError::Other("no answer".into())));
+        assert!(stops.unconfirmed());
+        let warning = stops.warning(true).expect("A's stop is open");
+        assert!(warning.contains("POP 4 (Wi-Fi 192.168.1.20)"), "it names the scanner: {warning}");
+        assert!(!warning.contains("serial-A"), "never the serial number: {warning}");
+        // Scanner B is connected, used and stopped correctly: A's warning stays.
+        let b = StopReport { shared: stops.shared.clone(), scanner: "serial-B".into(), name: "POP 4 (USB)".into() };
+        b.done(Ok(()));
+        assert!(stops.unconfirmed(), "B's stop does not clear A's");
+        assert_eq!(stops.unconfirmed_names(), vec!["POP 4 (Wi-Fi 192.168.1.20)".to_string()]);
+        // A's own confirmed stop clears only A's entry.
+        a.done(Ok(()));
+        assert!(!stops.unconfirmed());
+        assert!(stops.warning(true).is_none());
+        // Both open: both are named.
+        a.done(Err(DriverError::Other("no answer".into())));
+        b.done(Err(DriverError::Other("no answer".into())));
+        let warning = stops.warning(false).expect("both open");
+        assert!(warning.contains("POP 4 (Wi-Fi 192.168.1.20)") && warning.contains("POP 4 (USB)"), "{warning}");
     }
 
     #[test]

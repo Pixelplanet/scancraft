@@ -7724,7 +7724,7 @@ mod tests {
         let (mut app, _) = camera_view_app();
         app.previewing = false;
         app.capture = Capture::Idle;
-        app.stops.set_unconfirmed_for_test("POP 4");
+        app.stops.set_unconfirmed_for_test("POP 4", "POP 4 (Wi-Fi)");
         for stage in Stage::ALL {
             app.stage = stage;
             assert!(

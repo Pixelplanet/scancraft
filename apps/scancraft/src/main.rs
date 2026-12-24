@@ -371,11 +371,18 @@ impl ScanCraft {
         let mut done = q.task.is_finished() || q.started.elapsed() > session_close::SCANNER_STOP_WAIT + app::REMOVE_WAIT;
         let step = *q.step.lock().unwrap();
         // The app is about to be gone, so this is the last chance to say it: until OK, or a while.
-        if done && self.app.stops.unconfirmed() {
+        // Only while a scanner's stop is really open, and it names the scanner (never its serial).
+        let unconfirmed = self.app.stops.unconfirmed_names();
+        if done && !unconfirmed.is_empty() {
             let since = *q.warned.get_or_insert_with(std::time::Instant::now);
             let actions = scancraft_ui::kit::Actions { primary: Some(("Close ScanCraft", true)), ..Default::default() };
-            let message = "The scanner did not confirm the stop: its light may still be on.\nSwitch the scanner off, or start ScanCraft again and connect to it.";
-            let choice = scancraft_ui::kit::confirm_modal(ctx, egui::Id::new("light_on_modal"), ui_shell::warning_icon(), "Check the Scanner", message, &actions);
+            // Connecting alone sends no stop in a new process: what helps is a preview started
+            // and stopped, or switching the scanner off (second review, finding 10).
+            let message = format!(
+                "{} did not confirm the stop: its light may still be on.\nSwitch the scanner off, or start ScanCraft again, start and stop a preview.",
+                unconfirmed.join(", ")
+            );
+            let choice = scancraft_ui::kit::confirm_modal(ctx, egui::Id::new("light_on_modal"), ui_shell::warning_icon(), "Check the Scanner", &message, &actions);
             done = choice.is_some() || since.elapsed() > WARNING_WAIT;
             if !done {
                 ctx.request_repaint_after(std::time::Duration::from_millis(500));
