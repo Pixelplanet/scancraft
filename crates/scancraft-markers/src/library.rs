@@ -146,8 +146,12 @@ impl StoredMarkerMap {
     /// Writes the map into `dir` as [`file_name`](Self::file_name) (via a temporary file, so a
     /// crash never leaves half a map). The id is the file name, so maps of the same name are
     /// both stored; saving a map again replaces its own file. A file at the target path whose
-    /// id inside is a different map is refused, never overwritten.
-    pub fn save_in(&self, dir: &Path) -> std::io::Result<PathBuf> {
+    /// id inside is a different map is refused, never overwritten. A file written under a plain
+    /// name by an earlier test build that holds this id is replaced too: found before the
+    /// write, removed only after the id-named file is complete, so one id is never listed
+    /// twice (second review, finding 5: `rename_in` missed the overwrite guard and destroyed a
+    /// foreign map's file, and both wrote a second file beside a plain-named one).
+    fn store_in(&self, dir: &Path) -> std::io::Result<PathBuf> {
         std::fs::create_dir_all(dir)?;
         let path = dir.join(self.file_name());
         if path.exists() {
@@ -161,16 +165,40 @@ impl StoredMarkerMap {
                 }
             }
         }
+        // Other files holding this id (plain-named ones from an earlier test build).
+        let mut old = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for p in entries.flatten().map(|e| e.path()) {
+                if p == path {
+                    continue;
+                }
+                if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(STORED_MAP_SUFFIX)) && Self::load(&p).is_ok_and(|m| m.id == self.id) {
+                    old.push(p);
+                }
+            }
+        }
         let tmp = dir.join(format!("{}.tmp", self.file_name()));
         std::fs::write(&tmp, serde_json::to_string_pretty(self).map_err(std::io::Error::other)?)?;
         std::fs::rename(&tmp, &path)?;
+        for p in old {
+            if let Err(e) = std::fs::remove_file(&p) {
+                log::warn!("marker map {}: the old file {} could not be removed: {e}", self.id, p.display());
+            }
+        }
         Ok(path)
+    }
+
+    /// Writes the map into `dir` as [`file_name`](Self::file_name); see [`store_in`](Self::store_in).
+    pub fn save_in(&self, dir: &Path) -> std::io::Result<PathBuf> {
+        self.store_in(dir)
     }
 
     /// Gives the map a new name in the library `dir` and returns the renamed map. The id stays
     /// (projects and passes remember a map by its id) and so does the file: the id is the file
     /// name, so the rename only rewrites the name inside the same file — written completely
     /// first (a temporary name, then a rename), so an error or a power cut never loses the map.
+    /// The same guards as [`save_in`](Self::save_in) apply: a foreign file at the id-named path
+    /// is refused, never overwritten, and a plain-named file holding this id is replaced.
     ///
     /// Names may repeat (two maps of the same name are two files); an empty or only-spaces name
     /// is an error. A map without a library file yet gets one written.
@@ -181,11 +209,7 @@ impl StoredMarkerMap {
         }
         let mut updated = self.clone();
         updated.name = name.to_string();
-        std::fs::create_dir_all(dir)?;
-        let path = dir.join(self.file_name());
-        let tmp = dir.join(format!("{}.tmp", self.file_name()));
-        std::fs::write(&tmp, serde_json::to_string_pretty(&updated).map_err(std::io::Error::other)?)?;
-        std::fs::rename(&tmp, &path)?;
+        updated.store_in(dir)?;
         Ok(updated)
     }
 
@@ -526,6 +550,69 @@ mod tests {
         assert_eq!(updated.name, longer.trim());
         assert_eq!(StoredMarkerMap::list(&dir).len(), 1);
         assert_eq!(map_files(&dir).len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ------------------------------------------------------ second review (2026-12-24)
+
+    /// Second review, finding 5 (medium): `rename_in` wrote straight to the id-named path
+    /// without `save_in`'s guard, so a foreign map's file sitting at that path was silently
+    /// overwritten and destroyed. The rename must refuse it exactly like `save_in` does.
+    #[test]
+    fn rename_in_never_overwrites_another_maps_file() {
+        let dir = temp_library("review2-renameguard");
+        let a = test_map("Desk", 3);
+        let b = test_map("Wall", 9);
+        assert_ne!(a.id, b.id);
+        // A foreign map B sits at A's id-named path (copied files, an old build, ...).
+        std::fs::create_dir_all(&dir).unwrap();
+        let foreign = dir.join(a.file_name());
+        std::fs::write(&foreign, serde_json::to_string_pretty(&b).unwrap()).unwrap();
+        let err = a.rename_in(&dir, "Bench").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "the rename refuses the foreign file");
+        assert_eq!(StoredMarkerMap::load(&foreign).unwrap().id, b.id, "the foreign file is intact");
+        assert_eq!(StoredMarkerMap::list(&dir).len(), 1, "only the foreign map is listed");
+        // On a free path (or its own file) the rename still works.
+        std::fs::remove_file(&foreign).unwrap();
+        a.save_in(&dir).unwrap();
+        let updated = a.rename_in(&dir, "Bench").unwrap();
+        assert_eq!(updated.name, "Bench");
+        assert_eq!(updated.id, a.id);
+        assert_eq!(StoredMarkerMap::list(&dir).len(), 1);
+        assert_eq!(map_files(&dir).len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Second review, finding 5 (medium), the duplicate listing: a map stored under a plain
+    /// name by an earlier test build (`Desk.markermap.json` holding its id) is written again
+    /// under its id name on save or rename without removing the old file, and the library then
+    /// lists the same id twice (and delete removes only one of the two files). Saving and
+    /// renaming must leave exactly one file per id: the id-named file is written first and the
+    /// plain-named one removed only after it is complete.
+    #[test]
+    fn saving_or_renaming_a_plain_named_file_leaves_one_file() {
+        let dir = temp_library("review2-plainname");
+        let map = test_map("Desk", 3);
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join(format!("Desk{STORED_MAP_SUFFIX}"));
+        std::fs::write(&plain, serde_json::to_string_pretty(&map).unwrap()).unwrap();
+        assert_eq!(StoredMarkerMap::list(&dir).len(), 1, "the plain-named file is found by its id");
+        // Save: the id-named file replaces the plain-named one.
+        map.save_in(&dir).unwrap();
+        assert_eq!(map_files(&dir).len(), 1, "one file after save: {:?}", map_files(&dir));
+        assert_eq!(StoredMarkerMap::list(&dir).len(), 1, "one entry after save");
+        assert!(dir.join(map.file_name()).is_file(), "the id-named file holds the map");
+        // Rename from a plain-named file: the same.
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&plain, serde_json::to_string_pretty(&map).unwrap()).unwrap();
+        let updated = map.rename_in(&dir, "Bench").unwrap();
+        assert_eq!(updated.name, "Bench");
+        assert_eq!(map_files(&dir).len(), 1, "one file after rename: {:?}", map_files(&dir));
+        let listed = StoredMarkerMap::list(&dir);
+        assert_eq!(listed.len(), 1, "one entry after rename");
+        assert_eq!(listed[0].name, "Bench");
+        assert_eq!(listed[0].id, map.id);
         std::fs::remove_dir_all(&dir).ok();
     }
 
