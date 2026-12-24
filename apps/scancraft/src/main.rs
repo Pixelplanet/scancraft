@@ -1079,6 +1079,224 @@ mod scanner_tests {
         w.until("the end", 30, |w| w.closed);
     }
 
+    /// What the user does in a sweep case.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Act {
+        Preview,
+        StopPreview,
+        /// Start with the live preview on.
+        Capture,
+        StopCapture,
+        Pause,
+        Disconnect,
+        QuitDuringPreviewStart,
+        QuitDuringCapture,
+    }
+
+    /// Longest a start and a stop may take in the app; a quit has [`session_close::SCANNER_STOP_WAIT`].
+    const START_LIMIT: Duration = Duration::from_secs(80);
+    const STOP_LIMIT: Duration = Duration::from_secs(40);
+
+    /// `act` while the scanner has `fault`, then a quit while it still has it. Returns the control
+    /// requests `act` made, how long it took and how long the quit took, whether the app warned
+    /// about the light, and what went wrong.
+    fn sweep_case(act: Act, fault: Option<(When, Fault)>) -> (usize, Duration, Duration, bool, Vec<String>) {
+        let name = format!("sweep-{act:?}-{fault:?}").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect::<String>();
+        let mut w = Window::with(&name, Duration::from_millis(100), Duration::from_millis(500));
+        w.pace = Duration::from_millis(40);
+        let starts = matches!(act, Act::Preview | Act::QuitDuringPreviewStart);
+        if starts {
+            // The connection's own preview out of the way.
+            w.until("the live preview", 60, |w| w.main.app.previewing);
+            w.main.app.stop_preview();
+            w.until("the preview's stop", 60, |w| !w.main.app.stops.running());
+        } else if matches!(act, Act::Capture | Act::StopPreview) {
+            w.until("the live preview", 60, |w| w.main.app.previewing);
+        } else {
+            w.capture();
+        }
+        let (when, fault) = fault.unwrap_or((When::Nth(usize::MAX), Fault::Fails));
+        let at = match when {
+            When::Nth(i) | When::From(i) if i < usize::MAX => i,
+            _ => 0,
+        };
+        w.fake.arm(when, fault);
+        let mut wrong = Vec::new();
+        let t = Instant::now();
+        let quits = matches!(act, Act::QuitDuringPreviewStart | Act::QuitDuringCapture);
+        match act {
+            Act::Preview => w.main.app.start_preview(),
+            Act::StopPreview => w.main.app.stop_preview(),
+            Act::Capture => w.main.app.start_scan(),
+            Act::StopCapture => w.main.app.stop_scan(),
+            Act::Pause => {
+                w.main.app.toggle_pause();
+                w.frames(Duration::from_millis(200));
+                w.main.app.toggle_pause();
+                w.frames(Duration::from_millis(200));
+            }
+            Act::Disconnect => w.main.app.disconnect(),
+            Act::QuitDuringPreviewStart => {
+                // The quit comes when the request with the fault does, or with the preview on.
+                w.main.app.start_preview();
+                while w.fake.count() <= at && w.main.app.preview_starting {
+                    w.frame();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            Act::QuitDuringCapture => {}
+        }
+        let mut settle = |w: &mut Window, limit: Duration, done: &dyn Fn(&ScanCraftApp) -> bool| {
+            let t = Instant::now();
+            while !done(&w.main.app) && t.elapsed() < limit + Duration::from_secs(10) {
+                w.frame();
+                std::thread::sleep(w.pace);
+            }
+            if t.elapsed() > limit {
+                wrong.push(format!("took {:.1} s", t.elapsed().as_secs_f32()));
+            }
+        };
+        let busy = |app: &ScanCraftApp| app.stops.running() || matches!(app.capture, Capture::Starting | Capture::Stopping);
+        if matches!(act, Act::Preview | Act::Capture) {
+            settle(&mut w, START_LIMIT, &|app| !busy(app) && !app.preview_starting);
+        } else if !quits {
+            settle(&mut w, STOP_LIMIT, &|app| !busy(app));
+        }
+        let took = t.elapsed();
+        // The live preview that follows a capture's stop.
+        if !quits {
+            settle(&mut w, START_LIMIT, &|app| !busy(app) && !app.preview_starting);
+        }
+        w.frames(Duration::from_millis(200));
+        // Nothing streams for the app and the light may be on: the picture says so, and the status
+        // line claims nothing else.
+        let app = &w.main.app;
+        let idle = app.capture == Capture::Idle && !app.previewing && !app.preview_starting && !app.stops.running();
+        let mut warned = app.stops.unconfirmed();
+        if idle && w.fake.may_be_lit() {
+            if !matches!(ui_viewport::viewport_notice(app, &scancraft_ui::theme::Tokens::get()), Some(ui_viewport::Notice::Alert(_, text)) if text == session_close::LIGHT_MAY_BE_ON) {
+                wrong.push("the light may be on and the picture does not say so".into());
+            }
+            if app.status == "Disconnected" || app.status.starts_with("Capture stopped") {
+                wrong.push(format!("the light may be on and the status says {:?}", app.status));
+            }
+        }
+        if act == Act::Pause && w.fake.count() > 0 {
+            wrong.push("a pause sent something".into());
+        }
+        let requests = w.fake.count();
+        let t = Instant::now();
+        w.main.app.quit_without_saving();
+        let limit = session_close::SCANNER_STOP_WAIT + STOP_LIMIT;
+        while !w.closed && t.elapsed() < limit {
+            if let Some(q) = w.main.quitting.as_mut().filter(|q| q.warned.is_some()) {
+                q.warned = Instant::now().checked_sub(WARNING_WAIT);
+                warned = true;
+            }
+            w.frame();
+            std::thread::sleep(w.pace);
+        }
+        let quit = t.elapsed();
+        if !w.closed {
+            wrong.push("the window did not close in time".into());
+        }
+        if !w.fake.wait_closed(Duration::from_secs(2)) || w.main.app.stops.running() || w.lock.exists() {
+            wrong.push("a stream, a stop or the scanner lock is left".into());
+        }
+        if w.awake.lock().unwrap().last() != Some(&false) {
+            wrong.push("Windows is still kept awake".into());
+        }
+        if w.fake.may_be_lit() && !warned {
+            wrong.push("the light may be on after the quit and nothing said so".into());
+        }
+        if w.fake.cut_off() > 0 {
+            wrong.push("a stream was cut off without a try to stop it".into());
+        }
+        if !wrong.is_empty() {
+            wrong.push(format!("status {:?}\n{}", w.main.app.status, w.fake.text(0)));
+        }
+        (requests, took, quit, warned, wrong)
+    }
+
+    const ACTS: [Act; 6] = [Act::Preview, Act::StopPreview, Act::Capture, Act::StopCapture, Act::Pause, Act::Disconnect];
+    const QUITS: [Act; 2] = [Act::QuitDuringPreviewStart, Act::QuitDuringCapture];
+    const FAULTS: [Fault; 5] = [Fault::Fails, Fault::Refused, Fault::Busy, Fault::Hangs, Fault::Late(Duration::from_millis(2500))];
+
+    fn sweep(acts: &[Act], faults: &[Fault], take: impl Fn(&When) -> bool, at_once: usize) {
+        let mut cases = Vec::new();
+        // How many requests each action makes when nothing goes wrong.
+        let normal: Vec<usize> = std::thread::scope(|s| {
+            let run = |act: Act| {
+                s.spawn(move || {
+                    let (requests, _, _, warned, wrong) = sweep_case(act, None);
+                    assert!(wrong.is_empty() && !warned, "{act:?} without a fault: {}", wrong.join("; "));
+                    requests
+                })
+            };
+            let runs: Vec<_> = acts.iter().map(|act| run(*act)).collect();
+            runs.into_iter().map(|r| r.join().expect("a case without a fault")).collect()
+        });
+        for (act, requests) in acts.iter().copied().zip(normal) {
+            // (What a quit sends is not counted: the requests of the start or stop it meets.)
+            let requests = match act {
+                Act::QuitDuringPreviewStart => 28,
+                Act::QuitDuringCapture => 5,
+                _ => requests.max(1),
+            };
+            for fault in faults {
+                let whens = (0..requests).flat_map(|i| [When::Nth(i), When::From(i)]);
+                cases.extend(whens.filter(&take).map(|when| (act, when, *fault)));
+            }
+        }
+        let total = cases.len();
+        let queue = Mutex::new(cases.into_iter());
+        type Row = (usize, usize, Duration, Duration);
+        let rows: Mutex<std::collections::BTreeMap<(usize, String), Row>> = Mutex::default();
+        let bad: Mutex<Vec<String>> = Mutex::default();
+        std::thread::scope(|s| {
+            for _ in 0..at_once {
+                s.spawn(|| loop {
+                    let Some((act, when, fault)) = queue.lock().unwrap().next() else { return };
+                    let (_, took, quit, warned, wrong) = sweep_case(act, Some((when.clone(), fault)));
+                    let key = (acts.iter().position(|a| *a == act).unwrap(), format!("{fault:?}"));
+                    let mut rows = rows.lock().unwrap();
+                    let row = rows.entry(key).or_default();
+                    *row = (row.0 + 1, row.1 + usize::from(warned), row.2.max(took), row.3.max(quit));
+                    if !wrong.is_empty() {
+                        bad.lock().unwrap().push(format!("{act:?} {fault:?} {when:?}: {}", wrong.join("; ")));
+                    }
+                });
+            }
+        });
+        println!("| Action | Fault | Cases | App warned about the light | Longest action | Longest quit after it |\n|---|---|---|---|---|---|");
+        for ((act, fault), (n, warned, took, quit)) in rows.into_inner().unwrap() {
+            println!("| {:?} | {fault} | {n} | {warned} | {:.1} s | {:.1} s |", acts[act], took.as_secs_f32(), quit.as_secs_f32());
+        }
+        let bad = bad.into_inner().unwrap();
+        assert!(bad.is_empty(), "{} of {total} cases went wrong:\n{}", bad.len(), bad[..bad.len().min(6)].join("\n"));
+    }
+
+    /// The sweep's cases where the scanner is gone for good: from the first request of the action,
+    /// and from the first message of a stop on.
+    #[test]
+    fn whatever_the_user_does_a_scanner_that_is_gone_is_reported() {
+        sweep(&[ACTS.as_slice(), &QUITS].concat(), &[Fault::Fails], |when| *when == When::From(0), 8);
+    }
+
+    /// All of it (ten minutes, one after the other): `cargo test --release -p scancraft --bin
+    /// scancraft -- --ignored --nocapture --test-threads=1 scanner_tests::the_whole_sweep`.
+    #[test]
+    #[ignore = "takes minutes; prints the report's table"]
+    fn the_whole_sweep_of_quits() {
+        sweep(&QUITS, &FAULTS, |_| true, 40);
+    }
+
+    #[test]
+    #[ignore = "takes minutes; prints the report's table"]
+    fn the_whole_sweep() {
+        sweep(&ACTS, &FAULTS, |_| true, 40);
+    }
+
     /// Finding 9: with the preview's stop still under way, a logoff found nothing to stop and
     /// Windows ended the program in the middle of it; the same after Disconnect.
     #[test]
