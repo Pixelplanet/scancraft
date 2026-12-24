@@ -133,3 +133,162 @@ fn reconstruct_removes_no_marker_sites_of_another_frame() {
     let text = card(&mut app, Tool::Reconstruct);
     assert!(!text.contains("Remove marker stickers"), "{text}");
 }
+
+// ------------------------------------------------------------------ rank 5: the depth window
+
+fn pick_light(app: &mut ScanCraftApp, light: scancraft_driver::LightSource) {
+    app.choose_mode(crate::scan_modes::Field::Light, Choice { light, ..app.mode_choice() });
+    assert_eq!(app.scan_config.light, light);
+}
+
+fn window(app: &ScanCraftApp) -> (f32, f32) {
+    (app.settings.min_mm, app.settings.max_mm)
+}
+
+#[test]
+fn an_untouched_depth_window_follows_the_scan_mode_and_says_so() {
+    use scancraft_driver::LightSource::{CrossLines, FullFieldHd, VcselRapid};
+    let mut app = pop4_app();
+    pick_light(&mut app, CrossLines);
+    assert_eq!(window(&app), (200.0, 350.0));
+    pick_light(&mut app, VcselRapid);
+    assert_eq!(window(&app), (200.0, 600.0), "Cross Lines' window cuts what VCSEL Rapid sees beyond 350 mm");
+    let notice = app.setup_notice.clone().expect("it is said").text;
+    assert!(notice.contains("Depth window set to 200–600 mm for VCSEL Rapid."), "{notice}");
+    // Also when the user's exposure is kept.
+    pick_light(&mut app, CrossLines);
+    app.change_camera(scancraft_driver::DeviceParam::DepthExposure(4321));
+    pick_light(&mut app, FullFieldHd);
+    assert_eq!((window(&app), app.scan_config.depth_exposure_us), ((250.0, 500.0), 4321));
+    let notice = app.setup_notice.clone().expect("it is said").text;
+    assert!(notice.contains("Exposure kept") && notice.contains("Depth window set to 250–500 mm for Full-field HD."), "{notice}");
+    // A window the user set stays where the new mode can use it.
+    app.settings.min_mm = 260.0;
+    app.settings.max_mm = 420.0;
+    pick_light(&mut app, VcselRapid);
+    assert_eq!(window(&app), (260.0, 420.0));
+    assert!(app.setup_notice.as_ref().is_none_or(|n| !n.text.contains("Depth window")), "{:?}", app.setup_notice);
+}
+
+#[test]
+fn a_new_pass_with_the_same_settings_takes_window_and_exposure_from_the_pass() {
+    use scancraft_driver::{DeviceParam, LightSource};
+    let last = |app: &ScanCraftApp, id: u32| {
+        let p = app.passes.iter().find(|p| p.id == id).unwrap();
+        let log = p.meta.capture.as_ref().unwrap().lock().unwrap();
+        let c = log.record.captures.last().unwrap();
+        let mm = |f: &str| c.settings[f].as_f64().unwrap();
+        (c.scan_config["light"].clone(), mm("min_mm"), mm("max_mm"), c.scan_config["depth_exposure_us"].clone(), c.scan_config["depth_gain"].clone(), c.scan_config["camera_override"].clone())
+    };
+    let mut app = pop4_app();
+    app.change_camera(DeviceParam::DepthExposure(2500));
+    app.settings.max_mm = 480.0;
+    let plain = plain();
+    let first = capture_pass(&mut app, plain, 3);
+    // The user looks at another mode and goes on with the strip's button.
+    pick_light(&mut app, LightSource::CrossLines);
+    app.apply_preset();
+    app.change_camera(DeviceParam::DepthGain(7));
+    app.new_pass_same_settings();
+    pump(&mut app, Duration::from_secs(60), "the new pass", &|a| a.capture == Capture::Running);
+    let second = app.active_pass.unwrap();
+    assert_ne!(first, second);
+    assert_eq!(last(&app, second), last(&app, first), "the new pass runs with other settings than the first");
+    // What the user changes while a pass runs is the pass's too.
+    app.change_camera(DeviceParam::DepthExposure(3700));
+    pump(&mut app, Duration::from_secs(60), "frames", &|a| logged(a, second) >= 3);
+    app.stop_scan();
+    pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
+    settle_capture(&mut app, second);
+    let gain = app.scan_config.depth_gain;
+    pick_light(&mut app, LightSource::CrossLines);
+    app.change_camera(DeviceParam::DepthExposure(900));
+    app.new_pass_other_settings();
+    assert_eq!((app.scan_config.light, app.scan_config.depth_exposure_us, app.scan_config.depth_gain, window(&app)), (LightSource::FullFieldHd, 3700, gain, (250.0, 480.0)));
+    app.shutdown();
+}
+
+#[test]
+fn continue_says_which_settings_come_from_the_setup() {
+    let mut app = pop4_app();
+    add_pass(&mut app, 1, AlignState::Reference);
+    app.passes[0].meta.scan_config = plain();
+    app.selection = Some(Node::Pass(1));
+    pick_light(&mut app, scancraft_driver::LightSource::VcselRapid);
+    let tip = tooltip(&mut app, "Continue Pass", |app, ui| crate::ui_panels::selection_for_test(app, ui));
+    assert!(tip.contains("Runs on this pass's scan mode, tracking, object, motion and detail"), "{tip}");
+    assert!(tip.contains("exposure and depth window come from the setup"), "{tip}");
+}
+
+/// What a start sends (the scan settings given to the driver, and the depth window of the scan
+/// worker) for a user who picks a mode and changes nothing else, for every combination of scan
+/// mode, tracking and object, and on the way from every scan mode to every other.
+fn start_settings() -> Vec<String> {
+    let modes = scancraft_driver_revopoint::modes::pop4_modes();
+    let line = |app: &ScanCraftApp, from: &str| {
+        let c = app.capture_config();
+        let w = app.worker_config(c.accuracy.point_pitch_mm());
+        format!(
+            "{from}{:?} {:?} {:?}: {} us gain {} kept {} · laser {} {:?} · {:?} {:?} colour {} · {:.0}-{:.0} mm",
+            c.light, c.tracking, c.object, c.depth_exposure_us, c.depth_gain, c.camera_override, c.laser_power, c.laser_exposure_us, c.turntable_mode, c.accuracy, c.color_texture, w.min_mm, w.max_mm
+        )
+    };
+    let mut choices = Vec::new();
+    for (light, _) in &modes.light_sources {
+        for (tracking, _) in &modes.tracking_modes {
+            for (object, _) in &modes.object_types {
+                if modes.can_scan(*light, *tracking, *object) {
+                    choices.push(Choice { light: *light, tracking: *tracking, object: *object });
+                }
+            }
+        }
+    }
+    let mut app = pop4_app();
+    let start = app.mode_choice();
+    let window = (app.settings.min_mm, app.settings.max_mm);
+    let config = app.scan_config.clone();
+    let mut reset = |app: &mut ScanCraftApp| {
+        app.scan_config = config.clone();
+        (app.settings.min_mm, app.settings.max_mm) = window;
+    };
+    let mut out = vec![line(&app, "connected: ")];
+    assert_eq!(app.mode_choice(), start);
+    for c in &choices {
+        reset(&mut app);
+        app.set_mode_choice(*c);
+        out.push(line(&app, ""));
+    }
+    let mut lights: Vec<Choice> = Vec::new();
+    for c in &choices {
+        if !lights.iter().any(|l| l.light == c.light) {
+            lights.push(*c);
+        }
+    }
+    for from in &lights {
+        for to in lights.iter().filter(|to| to.light != from.light) {
+            reset(&mut app);
+            app.set_mode_choice(*from);
+            app.set_mode_choice(*to);
+            out.push(line(&app, &format!("{:?} -> ", from.light)));
+        }
+    }
+    out
+}
+
+/// The settings above as they were before these fixes (`audit_start_settings.txt`), but for the
+/// depth window that now follows the mode (rank 5).
+#[test]
+fn a_user_who_changes_nothing_scans_with_the_same_settings_as_before() {
+    let now = start_settings();
+    if let Some(file) = std::env::var_os("SCANCRAFT_START_SETTINGS") {
+        std::fs::write(file, now.join("\n") + "\n").unwrap();
+    }
+    let before: Vec<&str> = include_str!("audit_start_settings.txt").lines().collect();
+    assert_eq!(now.len(), before.len());
+    let changed: Vec<String> = before.iter().zip(&now).filter(|(b, n)| *b != n).map(|(b, n)| format!("{b} => {}", n.rsplit(" · ").next().unwrap())).collect();
+    let same_but_window = before.iter().zip(&now).all(|(b, n)| b.rsplit_once(" · ").unwrap().0 == n.rsplit_once(" · ").unwrap().0);
+    assert!(same_but_window, "{changed:#?}");
+    // VCSEL Rapid used to keep the window of the mode before it.
+    assert!(changed.iter().all(|c| c.contains("VcselRapid ") && c.ends_with(" => 200-600 mm")), "{changed:#?}");
+    assert_eq!(changed.len(), 11, "{changed:#?}");
+}

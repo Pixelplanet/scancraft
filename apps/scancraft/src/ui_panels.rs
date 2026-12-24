@@ -2279,7 +2279,7 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 let refusal = app.continue_refusal(id);
                 // A continue runs on the pass's own settings: say so when the card shows others.
                 let hover = refusal.clone().unwrap_or_else(|| match app.setup_differs_from_pass(id) {
-                    Some(own) => format!("{CONTINUE_HELP}\n\nRuns on this pass's own settings ({own}), not the setup's."),
+                    Some(own) => format!("{CONTINUE_HELP}\n\nRuns on this pass's scan mode, tracking, object, motion and detail ({own}); exposure and depth window come from the setup."),
                     None => CONTINUE_HELP.to_string(),
                 });
                 if kit::wide_button(ui, "Continue Pass", Button::Normal, refusal.is_none()).on_hover_text(hover).clicked() {

@@ -37,6 +37,8 @@ pub(crate) mod marker_map_ops;
 mod history_ops;
 #[path = "app_results.rs"]
 pub(crate) mod results;
+#[path = "app_scan_window.rs"]
+mod scan_window;
 #[path = "app_view.rs"]
 mod view_ops;
 #[path = "unread.rs"]
@@ -994,6 +996,8 @@ pub struct ScanCraftApp {
     /// start: `continue_pass` is used up once the capture runs, and the card may show another
     /// mode (`settings_mode`). `None` while no capture runs.
     pub(crate) capture_mode: Option<(scancraft_driver::LightSource, scancraft_driver::TrackingMode)>,
+    /// The Camera View's settings as last changed during the last capture (`app_scan_window.rs`).
+    camera_in_capture: Option<scan_window::CameraSettings>,
     /// What the last change of the Scan Setup moved ("Object changed to Everyday object: ...").
     pub setup_notice: Option<SetupNotice>,
     /// The Scan Setup dialog is open.
@@ -1343,6 +1347,7 @@ impl ScanCraftApp {
             paused_flag: Arc::new(AtomicBool::new(false)),
             continue_pass: None,
             capture_mode: None,
+            camera_in_capture: None,
             setup_notice: None,
             setup_open: false,
             inspector_open: false,
@@ -2024,8 +2029,9 @@ impl ScanCraftApp {
     /// moves the other two choices to a combination the scanner can scan.
     pub fn set_mode_choice(&mut self, c: Choice) {
         let preset_changed = c.light != self.scan_config.light || c.object != self.scan_config.object;
-        let previous_light = self.scan_config.light;
-        let light_changed = c.light != previous_light;
+        let previous = (self.scan_config.light, self.scan_config.object);
+        let window = (self.settings.min_mm, self.settings.max_mm);
+        let light_changed = c.light != previous.0;
         let tracking_changed = c.tracking != self.scan_config.tracking;
         self.scan_config.light = c.light;
         self.scan_config.tracking = c.tracking;
@@ -2043,7 +2049,7 @@ impl ScanCraftApp {
             }
         }
         if light_changed {
-            self.fit_depth_window_to_mode(previous_light);
+            self.fit_depth_window_to_mode(previous, window);
         }
         if light_changed || tracking_changed {
             // + / − change the new mode's own setting (what captures its points), not M's
@@ -2052,38 +2058,24 @@ impl ScanCraftApp {
         }
     }
 
-    /// Fit the depth window when entering a light source. Hybrid's stereo window follows the
-    /// preset even when the user's camera exposure and gain are carried over from another mode.
-    /// Full-field restores its own window if the outgoing window was the default Hybrid range.
-    fn fit_depth_window_to_mode(&mut self, previous_light: scancraft_driver::LightSource) {
-        use scancraft_driver::LightSource::{FullFieldHd, HybridHd};
-        let preset = scan_modes::preset(self.scan_config.light, self.scan_config.object);
-        let (hybrid_near, hybrid_far) = scancraft_driver_revopoint::streams::hybrid::WINDOW_MM;
-        let hybrid_window = (hybrid_near as f32, hybrid_far as f32);
-        let current = (self.settings.min_mm, self.settings.max_mm);
-        let (lo, hi) = if self.scan_config.light == HybridHd {
-            hybrid_window
-        } else if previous_light == HybridHd && self.scan_config.light == FullFieldHd && current == hybrid_window {
-            let Some((_, _, range)) = preset else { return };
-            range
-        } else {
-            if preset.is_some() {
-                return;
-            }
-            let Some((lo, hi)) = self.modes().and_then(|m| m.info.light(self.scan_config.light)).and_then(|t| t.distance_mm) else { return };
-            let (lo, hi) = (lo as f32, hi as f32);
-            if current.0 >= lo && current.1 <= hi {
-                return;
-            }
-            (lo, hi)
-        };
-        if current == (lo, hi) {
+    /// Fit the depth window when entering a light source from `previous` with the window `before`
+    /// (a preset may have moved it since). A window that was still the old mode's own becomes the
+    /// new mode's; one the user set stays where it fits. Hybrid's stereo window always follows
+    /// the preset, also when the camera exposure and gain are carried over from another mode.
+    fn fit_depth_window_to_mode(&mut self, previous: (scancraft_driver::LightSource, scancraft_driver::ObjectType), before: (f32, f32)) {
+        let (light, object) = (self.scan_config.light, self.scan_config.object);
+        let Some((lo, hi)) = self.default_window(light, object) else { return };
+        let follows = light == scancraft_driver::LightSource::HybridHd || self.default_window(previous.0, previous.1) == Some(before);
+        let fits = scan_modes::preset(light, object).is_some() || before.0 >= lo && before.1 <= hi;
+        if !follows && fits && (self.settings.min_mm, self.settings.max_mm) == before {
             return;
         }
         self.settings.min_mm = lo;
         self.settings.max_mm = hi;
-        // No Reset: the window follows the mode's distance, there is no earlier value to go back to.
-        self.note_setup(&format!("Depth window set to {lo:.0}–{hi:.0} mm for {}.", self.scan_config.light.label()), false);
+        if before != (lo, hi) {
+            // No Reset: the window follows the mode's distance, there is no earlier value to go back to.
+            self.note_setup(&format!("Depth window set to {lo:.0}–{hi:.0} mm for {}.", light.label()), false);
+        }
     }
 
     /// The user picked `value` of `field` in the Scan Setup (`c` is the choice with it set): the
@@ -2148,6 +2140,7 @@ impl ScanCraftApp {
         if kept.is_some() {
             self.scan_config.laser_exposure_us = kept;
         }
+        self.note_camera_in_capture();
     }
 
     /// Why the current choice cannot be scanned, if it cannot.
@@ -2387,18 +2380,14 @@ impl ScanCraftApp {
     /// New Pass, Same Settings: the setup of the pass just captured (it already is the card's
     /// unless the user changed it since), a new pass.
     pub fn new_pass_same_settings(&mut self) {
-        if let Some(p) = self.strip_pass() {
-            self.scan_config = self.new_pass_config(p);
-        }
+        self.take_setup_of_strip_pass();
         self.stage = Stage::Scan;
         self.start_scan();
     }
 
     /// New Pass, Other Settings…: the dialog, starting from the pass just captured.
     pub fn new_pass_other_settings(&mut self) {
-        if let Some(p) = self.strip_pass() {
-            self.scan_config = self.new_pass_config(p);
-        }
+        self.take_setup_of_strip_pass();
         self.open_setup();
     }
 
@@ -2478,6 +2467,7 @@ impl ScanCraftApp {
         self.capture = Capture::Starting;
         self.capture_mode = Some((config.light, config.tracking));
         self.last_capture = None;
+        self.camera_in_capture = None;
         // Global Marker: say which of the three starts this is (a chosen map, a map built while
         // capturing, a marker map capture), never silently (R13).
         match (self.global_marker_plan(), self.continue_pass) {
@@ -2839,6 +2829,7 @@ impl ScanCraftApp {
         }
         self.camera_from_preset = false;
         self.scan_config.camera_override = true;
+        self.note_camera_in_capture();
         if self.capture != Capture::Idle && self.camera_control() == scancraft_driver::CameraControl::Live {
             self.set_parameter(param);
         }
@@ -2860,6 +2851,7 @@ impl ScanCraftApp {
             }
             _ => return,
         };
+        self.note_camera_in_capture();
         if self.capture != Capture::Idle && self.step_control(kind) == Some(scancraft_driver::CameraControl::Live) {
             self.set_parameter(param);
         }
