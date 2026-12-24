@@ -427,6 +427,15 @@ impl ScanPass {
         self.cleaning_unread().map(String::from).or(part.map(|u| format!("{} could not be read: open the project again before continuing this pass, or start a new pass", u.part.title())))
     }
 
+    /// Why the pass cannot be tracked again: that makes all of it anew, so a part that could not
+    /// be read would be missing in the run, or be put back over the new result by a save.
+    pub fn track_again_unread(&self) -> Option<String> {
+        self.meta.unread.first().map(|u| {
+            let what = if u.entries.is_empty() { u.part.title() } else { "Some colour pictures".into() };
+            format!("{what} could not be read: open the project again before tracking this pass again")
+        })
+    }
+
     /// Whether Reset Cleaning has something to take back: a cleaned surface, or an object the
     /// user accepted for the whole pass (it has no cleaned surface, because nothing was removed,
     /// but the choice is still theirs to reset).

@@ -196,6 +196,9 @@ impl ScanCraftApp {
         if p.is_fixed() {
             return Some("An imported scan has no recording to compute again".into());
         }
+        if let Some(why) = p.track_again_unread() {
+            return Some(why);
+        }
         let Some(capture) = p.meta.capture.clone() else {
             return Some("It was captured without a recording".into());
         };

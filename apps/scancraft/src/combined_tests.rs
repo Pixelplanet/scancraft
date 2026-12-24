@@ -83,6 +83,42 @@ fn a_recover_taken_back_leaves_the_recording_never_saved_and_a_deleted_pass_is_d
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Track Again makes everything a pass consists of anew, so it does not run while a part of the pass
+/// could not be read: the reason says so, and not that there is no recording.
+#[test]
+fn a_pass_that_could_not_be_read_whole_is_not_tracked_again() {
+    use scancraft_io::project as files;
+    let dir = temp_dir("combined-unread");
+    let folder = dir.join("Bracket");
+    let mut app = small(&dir);
+    let id = capture_pass(&mut app, ScanConfig { color_texture: true, ..plain(TrackingMode::Marker, TurntableMode::HandheldFreeform) }, 15);
+    recorded(&app, id);
+    assert!(!app.passes[0].markers.is_empty() && !app.passes[0].rgb_keyframes.is_empty());
+    saved(&mut app, &folder);
+    release(&mut app);
+    app.disconnect();
+    drop(app);
+    for rel in [format!("{}/capture.json", files::pass_dir(id)), files::markers_path(id), files::rgb_manifest_path(id), files::views_path(id)] {
+        let file = folder.join(&rel);
+        let whole = std::fs::read(&file).unwrap_or_else(|e| panic!("{rel}: {e}"));
+        std::fs::write(&file, b"cut").unwrap();
+        let mut app = next_app(&dir);
+        open(&mut app, &folder);
+        assert!(app.status.contains("Could not read"), "{rel}: {}", app.status);
+        let why = app.track_again_refusal(id).unwrap_or_else(|| panic!("{rel}: Track Again runs without it"));
+        assert!(why.contains("could not be read") && why.contains("open the project again"), "{rel}: {why}");
+        app.open_track_again(id);
+        assert!(app.track_again.is_none());
+        release(&mut app);
+        std::fs::write(&file, whole).unwrap();
+    }
+    let mut app = next_app(&dir);
+    open(&mut app, &folder);
+    assert_eq!(app.track_again_refusal(id), None);
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What the user decided about a pass: where it lies and how sure that is, its part in Merge, the
 /// object, the table cut.
 fn decided(app: &ScanCraftApp, id: u32) -> String {
