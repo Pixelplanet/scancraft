@@ -221,8 +221,7 @@ fn check_sparse_distant_relocation_after_lost_frames(tracking: TrackingMode, los
     }
 
     // (c) Genuine full-view return to frame 1 (tentative relocalisation, nothing fused) followed by
-    // a changed view. Color keeps its second-frame confirmation. Feature
-    // needs a keyframe baseline before releasing a held view.
+    // a changed view that confirms it.
     let mut ret1 = MockDevice::scan_frame(&config, &motion, 1);
     ret1.frame_index = next_idx;
     // Allow time to physically travel the >150 mm back to the start.
@@ -238,25 +237,11 @@ fn check_sparse_distant_relocation_after_lost_frames(tracking: TrackingMode, los
     let mut ret2 = MockDevice::scan_frame(&config, &motion, 2);
     ret2.frame_index = next_idx + 1;
     ret2.timestamp_ms = ret1.timestamp_ms + motion.period_ms;
-    let s2 = pipeline.process(&ret2, &mut tracker).expect("return frame 2");
-    let (confirmed, expected) = if tracking == TrackingMode::Feature {
-        // The camera orbits about the visible surface. At 1.43 degrees
-        // the pivot has barely moved and the angular baseline is below 2°.
-        assert_eq!(s2.state, TrackingState::Lost);
-        assert!(s2.relocalized && tracker.has_unconfirmed());
-        tracker.flush();
-        assert!(tracker.take_frame_fusion().is_empty());
-        let mut ret3 = MockDevice::scan_frame(&config, &motion, 3);
-        ret3.frame_index = next_idx + 2;
-        ret3.timestamp_ms = ret2.timestamp_ms + motion.period_ms;
-        (pipeline.process(&ret3, &mut tracker).expect("return frame 3"), poses[2])
-    } else {
-        (s2, poses[1])
-    };
+    let confirmed = pipeline.process(&ret2, &mut tracker).expect("return frame 2");
     assert_ne!(confirmed.state, TrackingState::Lost, "{tracking:?} changed view should confirm relock: {confirmed:?}");
     assert!(!confirmed.relocalized && !tracker.has_unconfirmed(), "{tracking:?} confirmation clears unconfirmed");
-    let pos_err = confirmed.current_pose.translation.distance(expected.translation);
-    let rot_err = confirmed.current_pose.rotation.angle_between(expected.rotation).to_degrees();
+    let pos_err = confirmed.current_pose.translation.distance(poses[1].translation);
+    let rot_err = confirmed.current_pose.rotation.angle_between(poses[1].rotation).to_degrees();
     assert!(pos_err < 1.5 && rot_err < 0.6, "{tracking:?} relock pose mismatch: {pos_err:.2} mm / {rot_err:.2} deg");
 }
 

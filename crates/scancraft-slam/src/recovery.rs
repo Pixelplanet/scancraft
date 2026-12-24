@@ -587,34 +587,19 @@ pub(super) fn contended(places: &[Place]) -> bool {
     places.iter().skip(1).any(|p| p.weak < WEAK_FRAMES)
 }
 
-type Points = Vec<(Vec3, Vec3)>;
-struct Held {
-    frame: Option<u64>,
-    imu: Option<ImuSample>,
-    points: Points,
-    registration: Points,
-    masked: Option<Points>,
-    depth: DepthMap,
-}
-
 /// A place where one of the last frames fitted.
 pub(super) struct Place {
-    first: Transform,
     pub last: Transform,
     /// Device time of the last frame that fitted here, and how many did.
     seen: u64,
     frames: usize,
     /// Frames in a row in which it was clearly weaker than the best place, or not found.
     weak: usize,
-    // At most one observation per distinct keyframe view. Rivals
-    // share sensor data but each owns its pose and fit diagnostics.
-    held: Vec<(std::sync::Arc<Held>, Fit)>,
 }
 
 #[derive(Default)]
 pub(super) struct Returns {
     places: Vec<Place>,
-    ready: Vec<(std::sync::Arc<Held>, Fit)>,
     residuals: VecDeque<(f32, usize)>,
     /// Full fits that explained the last lost frame that had any, accepted or not. The scanner is
     /// still next to them on the next frame, and the stored views may not lead back there.
@@ -624,14 +609,9 @@ pub(super) struct Returns {
 }
 
 impl Returns {
-    pub(super) fn cancel_release(&mut self) {
-        self.ready.clear();
-    }
-
     pub(super) fn clear_pending(&mut self) {
         self.places.clear();
         self.near.clear();
-        self.ready.clear();
     }
 
     pub(super) fn pending(&self) -> bool {
@@ -724,12 +704,10 @@ impl Tracker {
                 // A place that starts clearly weaker than the best one is watched, but does not
                 // stand in the way.
                 None => Place {
-                    first: pose,
                     last: pose,
                     seen: now,
                     frames: 0,
                     weak: WEAK_FRAMES,
-                    held: Vec::new(),
                 },
             };
             place.last = pose;
@@ -752,25 +730,10 @@ impl Tracker {
         places
     }
 
-    fn new_view(&self, first: &Transform, next: &Transform, pivot: Vec3) -> bool {
-        // Require motion at the measured surface, not translation of
-        // a distant coordinate origin. One keyframe baseline is the
-        // minimum separation already used to admit independent views.
-        first
-            .transform_point3(pivot)
-            .distance(next.transform_point3(pivot))
-            >= self.config.keyframe_translation_mm
-            || first.rotation.angle_between(next.rotation) >= self.config.keyframe_rotation_rad
-    }
-
-    pub(super) fn choose_return(
-        &mut self,
-        oriented: &[(Vec3, Vec3)],
-        source: &[(Vec3, Vec3)],
-        depth: &DepthMap,
-        search: &mut Search,
-    ) -> Option<Fit> {
-        let (_, previous) = self.last_accepted?;
+    /// Whether the scanner is back, and where. A lost frame that fits somewhere only remembers the
+    /// place: the pose and the model stay as they are until a second frame agrees and no other
+    /// place is left in question.
+    pub(super) fn choose_return(&mut self, search: &mut Search) -> Option<Fit> {
         if !search.near.is_empty() {
             self.returns.near = std::mem::take(&mut search.near);
         }
@@ -779,82 +742,21 @@ impl Tracker {
             .into_iter()
             .zip(refuted)
             .collect();
-        let mut places = self.follow_places(before, &search.places, search.margin);
-        let pivot = source.iter().map(|(p, _)| *p).sum::<Vec3>() / source.len() as f32;
-        let mut frame = None;
-        for (place, fit) in places.iter_mut().zip(&search.places) {
-            let far = |(_, f): &(_, Fit)| self.new_view(&f.result.pose, &place.last, pivot);
-            if !self.track_only
-                && place.held.len() < MIN_SUPPORT_HISTORY
-                && place.held.last().is_none_or(far)
-            {
-                let sensor = frame.get_or_insert_with(|| {
-                    std::sync::Arc::new(Held {
-                        frame: self.fusion_frame,
-                        imu: self.latest_imu,
-                        points: oriented.to_vec(),
-                        registration: source.to_vec(),
-                        masked: self.fusion_points.clone(),
-                        depth: depth.clone(),
-                    })
-                });
-                place.held.push((sensor.clone(), *fit));
-            }
-        }
+        let places = self.follow_places(before, &search.places, search.margin);
         let Some(&winner) = search.places.first() else {
             self.returns.places = places;
             return None;
         };
-        // Back where the pass was lost (Resume after a pause, a stream stall): a second frame that
-        // agrees is enough, the scanner may be held still. With little support the weak-origin
-        // hold still prevents storage.
-        let place = &places[0];
-        let close = !large_pose_step(&previous, &place.last);
-        let moved = place.frames > 1 && (close || self.new_view(&place.first, &place.last, pivot));
+        // The second frame need not come from elsewhere: the scanner may be held still. With
+        // little support the weak-origin hold still prevents storage.
         let rival = contended(&places);
-        if rival || !moved {
-            let reason = if rival {
-                "ambiguous"
-            } else {
-                "waiting_for_movement"
-            };
+        if rival || places[0].frames < 2 {
+            let reason = if rival { "ambiguous" } else { "confirming" };
             search.refuse(&winner.result, winner.conflict, reason);
             self.returns.places = places;
             return None;
         }
-        let mut place = places.swap_remove(0);
-        // Never enqueue the current frame twice. The ordinary path
-        // handles it after the final motion and slide checks.
-        if let Some(frame) = frame {
-            place
-                .held
-                .retain(|(f, _)| !std::sync::Arc::ptr_eq(f, &frame));
-        }
-        self.returns.ready = place.held;
         Some(winner)
-    }
-
-    pub(super) fn release_return(&mut self) {
-        let previous = (self.current_pose, self.latest_imu, self.fusion_frame);
-        for (frame, fit) in std::mem::take(&mut self.returns.ready) {
-            self.current_pose = fit.result.pose;
-            self.latest_imu = frame.imu;
-            self.fusion_frame = frame.frame;
-            let mask = std::mem::replace(&mut self.fusion_points, frame.masked.clone());
-            let id = self.store_frame(
-                &frame.points,
-                &frame.registration,
-                fit.result.rmse_mm,
-                fit.conflict,
-                Some(&frame.depth),
-                true,
-            );
-            self.fusion_points = mask;
-            if let Some(index) = frame.frame {
-                self.settled_frames.push((index, id, fit.result.pose));
-            }
-        }
-        (self.current_pose, self.latest_imu, self.fusion_frame) = previous;
     }
 }
 
@@ -1005,15 +907,11 @@ mod tests {
     fn first_return(dt: u64, frames: &[Vec<(f32, f32)>]) -> Option<(usize, f32)> {
         let mut t = Tracker::new();
         t.last_accepted = Some((0, Transform::default()));
-        let cloud: Vec<_> = (0..500)
-            .map(|i| (Vec3::new(i as f32 * 0.1, 300., 0.), -Vec3::Y))
-            .collect();
-        let depth = DepthMap::new(2, 2, 0.1, vec![0; 4]);
         frames.iter().enumerate().find_map(|(i, places)| {
             t.frame_time_ms = Some(5000 + dt * i as u64);
             let mut search = found(places);
             search.refuted = vec![false; t.returns.places.len()];
-            let fit = t.choose_return(&cloud, &cloud, &depth, &mut search)?;
+            let fit = t.choose_return(&mut search)?;
             Some((i, fit.result.pose.translation.x))
         })
     }

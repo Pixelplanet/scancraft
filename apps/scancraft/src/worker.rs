@@ -1113,7 +1113,7 @@ pub async fn scan_worker_in(
                     if map_capture { None } else { pipeline.color_estimate_ms }, range_stereo_ms, near_hold.0, tracker.last_fit().loss_reason);
             }
             // Marker-placed depth fused one frame late: its keyframe goes on its own frame's row.
-            carried_keyframes.extend(log_late_keyframes(&mut pipeline, &mut tracker, capture.as_ref()));
+            carried_keyframes.extend(log_late_keyframes(&mut pipeline, &tracker, capture.as_ref()));
             if let Some((c, seg)) = capture.as_ref() {
                 // Laser lines: where the planes came from (known after the first frame).
                 if !planes_logged {
@@ -1257,26 +1257,22 @@ pub async fn scan_worker_in(
 /// into the session's keyframe count. Returns them for the interface.
 fn log_late_keyframes(
     pipeline: &mut scancraft_pipeline::PassPipeline,
-    tracker: &mut scancraft_slam::Tracker,
+    tracker: &scancraft_slam::Tracker,
     capture: Option<&(crate::capture::SharedCapture, usize)>,
 ) -> Vec<KeyframeInfo> {
     let late = pipeline.take_deferred_keyframes();
-    let settled = tracker.take_settled_frames();
-    if late.is_empty() && settled.is_empty() {
+    if late.is_empty() {
         return Vec::new();
     }
     if let Some((c, seg)) = capture {
         if let Ok(mut log) = c.lock() {
             let put = crate::capture::put_late_keyframes(&mut log.rows, *seg as u32, &late);
-            let placed = crate::capture::settle_rows(&mut log.rows, *seg as u32, &settled);
             if let Some(s) = log.record.captures.get_mut(*seg) {
-                s.frames.lost = s.frames.lost.saturating_sub(placed);
-                s.frames.tracking += placed;
-                s.frames.keyframes += put + placed;
+                s.frames.keyframes += put;
             }
         }
     }
-    late.iter().map(|x| x.1).chain(settled.iter().map(|x| x.1)).filter_map(|id| tracker.keyframes().iter().find(|k| k.id == id)).map(KeyframeInfo::of).collect()
+    late.iter().filter_map(|&(_, id)| tracker.keyframes().iter().find(|k| k.id == id)).map(KeyframeInfo::of).collect()
 }
 
 /// Fuses marker-placed depth still waiting for the next marker pose (`PassPipeline::flush_deferred`,

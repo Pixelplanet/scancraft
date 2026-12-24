@@ -552,26 +552,6 @@ pub fn put_frame_fusion(rows: &mut [scancraft_io::capture::TrackRow], segment: u
     counts.iter().map(|&(_, count)| count as u64).sum()
 }
 
-/// A delayed geometric return must be scored at its settled pose, on
-/// the frame that supplied the points. Leave unresolved rows untouched.
-pub fn settle_rows(rows: &mut [TrackRow], segment: u32, frames: &[(u64, u64, scancraft_core::Transform)]) -> u64 {
-    let mut placed = 0;
-    for &(frame, id, pose) in frames {
-        if let Some(row) = rows.iter_mut().rev().take_while(|r| r.segment == segment)
-            .find(|r| r.frame == frame && r.state == "lost")
-        {
-            row.keyframe = Some(id);
-            row.state = "tracking".into();
-            row.relocalized = false;
-            row.rotation = pose.rotation.to_array();
-            row.translation = pose.translation.to_array();
-            row.loss_reason.clear();
-            placed += 1;
-        }
-    }
-    placed
-}
-
 /// Puts keyframes made after their frame's row was written (`PassPipeline::take_deferred_keyframes`:
 /// marker-placed depth fused when the next marker pose came) on that frame's row of `segment`;
 /// returns how many rows got one. Rows are searched from the end (the frame is recent).

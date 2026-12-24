@@ -812,7 +812,6 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
                 color: ColorPairing::of(frame.color.as_ref().map(|c| c.timestamp_ms)),
             });
             // As live: a keyframe made one frame late goes on its own frame's row.
-            crate::capture::settle_rows(&mut rows, seg as u32, &tracker.take_settled_frames());
             crate::capture::put_late_keyframes(&mut rows, seg as u32, &pipeline.take_deferred_keyframes());
             let completed = tracker.take_frame_fusion();
             #[cfg(test)]

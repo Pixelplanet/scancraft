@@ -660,7 +660,6 @@ pub struct Tracker {
     velocity: Transform,
     recent: recovery::History,
     returns: recovery::Returns,
-    settled_frames: Vec<(u64,u64,Transform)>,
     registration_model: VoxelMap,
     /// The display surface, merged on a background thread (`fusion.rs`).
     fused: fusion::Fusion,
@@ -779,7 +778,6 @@ impl Tracker {
             velocity: Transform::default(),
             recent: recovery::History::default(),
             returns: recovery::Returns::default(),
-            settled_frames: Vec::new(),
             lost_frames: 0,
             latest_imu: None,
             imu_at_pose: None,
@@ -1004,18 +1002,12 @@ impl Tracker {
             self.last_accepted = None;
             self.returns = recovery::Returns::default();
         }
-        self.settled_frames.clear();
         self.frame_time_ms = Some(device_ms);
         self.fusion_frame = self.report_fusion_frames.then_some(frame_index);
         self.colour_pose = colour_pose;
         self.registration_limit = 0;
         self.recovery_log = None;
         self.confirmed_relocation = false;
-    }
-
-    /// Poses that became safe to store after their original input.
-    pub fn take_settled_frames(&mut self) -> Vec<(u64,u64,Transform)> {
-        std::mem::take(&mut self.settled_frames)
     }
 
     /// Report completed merges by input frame, independently of display point delivery.
@@ -1587,7 +1579,6 @@ impl Tracker {
     }
 
     fn reject_registration(&mut self, inliers: usize, rmse: f32, conflict: f32) -> TrackingStatus {
-        self.returns.cancel_release();
         self.last_fit.loss_reason.get_or_insert(if inliers == 0 { "no_fit" }
             else if conflict > self.config.max_visibility_conflict { "conflict" }
             else if inliers < self.registration_limit { "support" } else { "rejected" });
@@ -1797,16 +1788,16 @@ impl Tracker {
         if let Some(view) = gap_depth {
             let mut search = self.recover_gap(&source, &target, view);
             let found = if stale_gap {
-                self.choose_return(&oriented, &source, view.0, &mut search)
+                self.choose_return(&mut search)
             } else {
                 search.places.first().copied()
             };
             let Some(recovery::Fit { result: r, conflict: c, .. }) = found else {
                 self.last_fit.loss_reason = Some(search.reason);
                 let mut status = self.reject_registration(search.inliers, search.rmse, search.conflict);
-                // A unique place is tentative. Keep the tracker's own pose at
-                // the last accepted view until movement confirms the return.
-                status.relocalized = search.reason == "waiting_for_movement";
+                // Found, but only by this frame: the tracker's own pose stays at the last accepted
+                // view until a second frame agrees.
+                status.relocalized = search.reason == "confirming";
                 return status;
             };
             // Turntable recovery-only frames already withhold fusion. A
@@ -2135,7 +2126,6 @@ impl Tracker {
         }
 
         if stale_gap {
-            if result.inliers >= reference_limit { self.release_return(); }
             self.returns.clear_pending();
         }
         if settle && !gap && !confirming && !returning && !self.recovery_only {
@@ -3681,32 +3671,25 @@ mod tests {
     }
 
 
+    /// Back far from where the pass was lost: the first frame that fits is only remembered, the
+    /// second one that agrees counts, also when the scanner is held still.
     #[test]
-    fn recovery_needs_a_different_view_before_releasing_held_frames() {
+    fn a_return_needs_a_second_frame_that_agrees() {
         let model = scene_wide();
         let depth = depth_without_occluders();
-        let mut t = wide_pass_then_lost(40);
-        let before = t.keyframes().len();
-        let pose = at_x(60.);
-        for k in 0..3 {
-            context(&mut t, 80 + k, false);
-            let f = t.register_with(&observe(&model,&pose,42),Some(&depth),None);
-            assert_eq!(f.state, TrackingState::Lost);
+        for step in [0., 4.] {
+            let mut t = wide_pass_then_lost(40);
+            let before = t.keyframes().len();
+            context(&mut t, 80, false);
+            let first = t.register_with(&observe(&model, &at_x(60.), 42), Some(&depth), None);
+            assert_eq!((first.state, first.relocalized), (TrackingState::Lost, true), "{first:?}");
             assert_eq!(t.keyframes().len(), before);
+            context(&mut t, 81, false);
+            let pose = at_x(60. + step);
+            let second = t.register_with(&observe(&model, &pose, 43), Some(&depth), None);
+            assert_ne!(second.state, TrackingState::Lost, "{:?}", t.last_fit().loss_reason);
+            assert!(second.current_pose.translation.distance(pose.translation) < 2., "{second:?}");
         }
-        let mut returned = false;
-        for i in 1..=8 {
-            context(&mut t, 82 + i, false);
-            let p = at_x(60. + 4. * i as f32);
-            let f = t.register_with(&observe(&model,&p,42+i as u32),Some(&depth),None);
-            if f.state != TrackingState::Lost {
-                assert!(f.current_pose.translation.distance(p.translation) < 5.);
-                returned = true;
-                break;
-            }
-        }
-        assert!(returned);
-        assert!(t.keyframes()[before..].iter().any(|k| k.pose.translation.distance(pose.translation) < 2.));
     }
 
     fn two_sites(views: usize) -> Tracker {
