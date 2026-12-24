@@ -11,6 +11,9 @@
 //! | entries | markers in the refined map |
 //! | doubles | entries whose nearest true sticker is also another entry's nearest (the same sticker twice) |
 //! | off | entries farther than 1 mm from every true sticker (after the best rigid fit) |
+//! | seen10 | true stickers the capture recorded an observation of in at least 10 frames |
+//! | missing | of those, stickers with no stored entry within 8 mm (review map-measure-benchmark-hides-missing-stickers: score() only goes from entries to stickers, so leaving a correct sticker out could never look worse without this column) |
+//! | miss_raw | of the missing, how many the growing map (as captured, before refining) still held |
 //! | med / worst | median and worst entry error in mm after the best rigid fit onto the true stickers |
 //! | lost | frames of the capture without a fixed marker pose (a `Prior` or no hint) |
 //! | ms/f | mean time per frame of the capture, ms |
@@ -105,27 +108,29 @@ fn main() {
         // rad/frame, seeds 1-4, stickers all round (the simulator's 16 on the platter ring), so
         // the map drifts before it sees the first stickers again. Doubles are counted before
         // joining (the growing map as captured) and after (the refined, stored map).
-        println!("speed seed frames stickers entries_raw doubles_raw entries doubles off med_mm worst_mm lost ms_per_frame joined");
+        println!("speed seed frames stickers entries_raw doubles_raw entries doubles off seen10 missing miss_raw med_mm worst_mm lost ms_per_frame joined");
         for (name, rad, frames) in ORBIT_SPEEDS {
             for &seed in &seeds {
                 let row = run_case_rad(name, rad, frames, seed);
                 println!(
-                    "{} {} {} {} {} {} {} {} {} {:.3} {:.3} {} {:.2} {}",
+                    "{} {} {} {} {} {} {} {} {} {} {} {} {:.3} {:.3} {} {:.2} {}",
                     name, seed, row.frames, row.stickers, row.entries_raw, row.doubles_raw, row.entries, row.doubles, row.off,
+                    row.seen10, row.missing, row.missing_raw_held,
                     row.median_mm, row.worst_mm, row.lost, row.ms_per_frame, row.joined
                 );
             }
         }
         return;
     }
-    println!("speed seed frames stickers entries doubles off med_mm worst_mm lost lost_share ms_per_frame");
+    println!("speed seed frames stickers entries doubles off seen10 missing miss_raw med_mm worst_mm lost lost_share ms_per_frame");
     for &si in &speeds {
         let (name, deg, frames) = SPEEDS[si];
         for &seed in &seeds {
             let row = run_case(name, deg, frames, seed);
             println!(
-                "{} {} {} {} {} {} {} {:.3} {:.3} {} {:.3} {:.2}",
-                name, seed, row.frames, row.stickers, row.entries, row.doubles, row.off, row.median_mm, row.worst_mm, row.lost,
+                "{} {} {} {} {} {} {} {} {} {} {:.3} {:.3} {} {:.3} {:.2}",
+                name, seed, row.frames, row.stickers, row.entries, row.doubles, row.off, row.seen10, row.missing, row.missing_raw_held,
+                row.median_mm, row.worst_mm, row.lost,
                 row.lost as f64 / row.frames as f64, row.ms_per_frame
             );
         }
@@ -145,6 +150,12 @@ struct Row {
     entries: usize,
     doubles: usize,
     off: usize,
+    /// True stickers the capture recorded an observation of in at least 10 frames.
+    seen10: usize,
+    /// Of those, stickers with no stored entry within 8 mm.
+    missing: usize,
+    /// Of the missing, how many the growing map (as captured) still held.
+    missing_raw_held: usize,
     median_mm: f64,
     worst_mm: f64,
     lost: usize,
@@ -241,19 +252,38 @@ fn run_case_rad(name: &'static str, rad: f32, frames: usize, seed: u64) -> Row {
     }
     // Score the growing map as captured (before joining and refining): doubles of the raw map.
     let truth: Vec<Vec3> = MOCK_MARKERS.iter().map(|m| Vec3::new(m[0], m[1], 0.0)).collect();
-    let (entries_raw, doubles_raw) = match guess {
-        Some(guess) => {
-            let raw_positions = map.lock().unwrap().positions();
-            match metrics::map_anchor(&raw_positions, &guess) {
-                Ok(anchor) => {
-                    let (n, d, _, _, _) = score(&raw_positions, &anchor, &truth);
-                    (n, d)
+    let raw_positions = map.lock().unwrap().positions();
+    let raw_anchor = guess.and_then(|g| metrics::map_anchor(&raw_positions, &g).ok());
+    let (entries_raw, doubles_raw) = match raw_anchor {
+        Some(anchor) => {
+            let (n, d, _, _, _) = score(&raw_positions, &anchor, &truth);
+            (n, d)
+        }
+        None => (raw_positions.len(), 0),
+    };
+    // Review map-measure-benchmark-hides-missing-stickers: how many recorded frames see each
+    // true sticker (an observation mapping within 8 mm of it, through the recorded pose and the
+    // anchor). Counted BEFORE StoredMarkerMap::captured takes the observations.
+    let mut seen = vec![0usize; truth.len()];
+    if let Some(anchor) = guess {
+        let obs = observations.lock().unwrap();
+        for f in obs.iter() {
+            let mut hit = vec![false; truth.len()];
+            for (_, p) in &f.markers {
+                let w = anchor.apply(f.pose.transform_point3(*p).as_dvec3()).as_vec3();
+                if let Some((i, d)) = truth.iter().enumerate().map(|(i, t)| (i, w.distance(*t))).min_by(|a, b| a.1.total_cmp(&b.1)) {
+                    if d <= 8.0 {
+                        hit[i] = true;
+                    }
                 }
-                Err(_) => (raw_positions.len(), 0),
+            }
+            for (i, h) in hit.iter().enumerate() {
+                if *h {
+                    seen[i] += 1;
+                }
             }
         }
-        None => (map.lock().unwrap().len(), 0),
-    };
+    }
     let (stored, report) = StoredMarkerMap::captured("measure", &map, &observations);
     let (entries, doubles, off, median_mm, worst_mm) = match guess {
         Some(guess) => {
@@ -262,6 +292,36 @@ fn run_case_rad(name: &'static str, rad: f32, frames: usize, seed: u64) -> Row {
         }
         None => (stored.len(), 0, stored.len(), f64::NAN, f64::NAN),
     };
+    // Missing stickers: seen in at least 10 frames but with no stored entry within 8 mm (the
+    // stored map in the world through its own best rigid fit), and of those how many the growing
+    // map still held (through the raw map's own fit).
+    let stored_world: Vec<Vec3> = match guess {
+        Some(guess) => {
+            let anchor = metrics::map_anchor(&stored.map.positions(), &guess).expect("the map fits the true stickers");
+            stored.map.positions().iter().map(|p| anchor.apply(p.as_dvec3()).as_vec3()).collect()
+        }
+        None => Vec::new(),
+    };
+    let raw_world: Vec<Vec3> = match raw_anchor {
+        Some(anchor) => raw_positions.iter().map(|p| anchor.apply(p.as_dvec3()).as_vec3()).collect(),
+        None => Vec::new(),
+    };
+    let nearest_within = |world: &[Vec3], t: &Vec3| -> bool { world.iter().any(|w| w.distance(*t) <= 8.0) };
+    let mut seen10 = 0usize;
+    let mut missing = 0usize;
+    let mut missing_raw_held = 0usize;
+    for (i, t) in truth.iter().enumerate() {
+        if seen[i] < 10 {
+            continue;
+        }
+        seen10 += 1;
+        if !nearest_within(&stored_world, t) {
+            missing += 1;
+            if nearest_within(&raw_world, t) {
+                missing_raw_held += 1;
+            }
+        }
+    }
     eprintln!(
         "{name} seed {seed}: refine {:.3} -> {:.3} mm, {} pruned, {} outliers, {} iterations, {} joined",
         report.rms_before_mm, report.rms_after_mm, report.pruned, report.outliers, report.iterations, report.joined
@@ -272,6 +332,9 @@ fn run_case_rad(name: &'static str, rad: f32, frames: usize, seed: u64) -> Row {
         entries,
         doubles,
         off,
+        seen10,
+        missing,
+        missing_raw_held,
         median_mm,
         worst_mm,
         lost,
