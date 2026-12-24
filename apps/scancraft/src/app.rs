@@ -29,6 +29,8 @@ mod orient_ops;
 pub(crate) use orient_ops::with_real_normals;
 #[path = "app_place.rs"]
 pub(crate) mod place_ops;
+#[path = "app_track_again.rs"]
+pub(crate) mod track_again_ops;
 #[path = "app_project.rs"]
 pub(crate) mod project_ops;
 #[path = "app_tabs.rs"]
@@ -41,6 +43,8 @@ pub use view_ops::ViewFollow;
 pub use orient_ops::{DatumKind, DatumPicking, OrientPreview, ScalePicking};
 pub use place_ops::{HandPlacing, HandResult, HandStart};
 pub use project_ops::MarkerUse;
+use track_again_ops::TRACK_AGAIN_FIRST;
+pub use track_again_ops::{DETAILS, TrackAgainCard, TrackAgainDone, TrackView};
 pub use tab_ops::{ClosePrompt, ProjectTab};
 
 /// Live capture state.
@@ -676,6 +680,8 @@ pub enum ToastAction {
     MetresToMm(u32),
     /// After Plane Cut: undo the isolation and open Isolate Object on the cut pass.
     ChooseObject(CleanTarget),
+    /// The opened project's folder holds recordings of passes it does not have.
+    RecoverPasses,
 }
 
 impl ToastAction {
@@ -683,6 +689,7 @@ impl ToastAction {
         match self {
             ToastAction::MetresToMm(_) => "Convert to mm",
             ToastAction::ChooseObject(_) => "Choose Object",
+            ToastAction::RecoverPasses => "Recover",
         }
     }
 }
@@ -903,6 +910,11 @@ pub struct ScanCraftApp {
     /// The open Flip, Move / Turn or Two Sides card.
     pub hand: Option<HandPlacing>,
     hand_token: u64,
+    /// The open Track Again card, its job and its waiting result (`app_track_again.rs`).
+    pub track_again: Option<TrackAgainCard>,
+    /// Recordings a crash left, being made into passes.
+    pub recovering: Option<track_again_ops::Recovery>,
+    track_files: std::cell::RefCell<Option<track_again_ops::FilesSeen>>,
     /// Align All or Refine All waiting for Accept / Reject.
     pub poses_preview: Option<PosesPreview>,
     /// Auto Orient's candidate project frame waiting for Accept / Reject.
@@ -1307,6 +1319,9 @@ impl ScanCraftApp {
             align_preview: None,
             hand: None,
             hand_token: 0,
+            track_again: None,
+            recovering: None,
+            track_files: Default::default(),
             poses_preview: None,
             orient_preview: None,
             picking: None,
@@ -1577,6 +1592,7 @@ impl ScanCraftApp {
         match action {
             ToastAction::MetresToMm(id) => self.scale_pass(id, 1000.0),
             ToastAction::ChooseObject(target) => self.choose_object_after_cut(target),
+            ToastAction::RecoverPasses => self.recover_unsaved_passes(),
         }
         if let Some(note) = note {
             self.say(Tone::Warning, format!("{} · {note}", self.status));
@@ -2210,6 +2226,9 @@ impl ScanCraftApp {
         if self.busy.is_some() {
             return Some("Another operation is running".into());
         }
+        if self.track_again_waits() {
+            return Some(TRACK_AGAIN_FIRST.into());
+        }
         // The same scanner: calibration and laser planes belong to one device. A pass of this
         // session keeps the plain serial; one from a saved project keeps an anonymous hash made
         // with the key of the PC that saved it. A hash cannot be compared with a plain serial (and
@@ -2274,6 +2293,9 @@ impl ScanCraftApp {
             Capture::Idle => {}
             Capture::Stopping => return Some("Wait for the capture to stop".to_string()),
             _ => return Some("A capture is running".to_string()),
+        }
+        if let Some(why) = self.track_again_holds_capture() {
+            return Some(why.to_string());
         }
         self.mode_blocked().or_else(|| self.locate_blocked(None))
     }
@@ -2448,6 +2470,11 @@ impl ScanCraftApp {
             return;
         }
         if self.engine_replacement_blocks_stream() {
+            return;
+        }
+        if let Some(why) = self.track_again_holds_capture() {
+            self.continue_pass = None;
+            self.say(Tone::Warning, why);
             return;
         }
         let Some(conn) = &self.connection else { return };
@@ -3837,7 +3864,7 @@ impl ScanCraftApp {
     }
 
     pub fn can_edit(&self) -> bool {
-        self.capture == Capture::Idle && self.busy.is_none()
+        self.capture == Capture::Idle && self.busy.is_none() && !self.track_again_waits()
     }
 
     /// Why editing the project is blocked right now (for a disabled button's tooltip).
@@ -3846,6 +3873,8 @@ impl ScanCraftApp {
             Some("Another operation is running")
         } else if self.capture != Capture::Idle {
             Some("Stop the capture first")
+        } else if self.track_again_waits() {
+            Some(TRACK_AGAIN_FIRST)
         } else {
             None
         }
@@ -3853,7 +3882,7 @@ impl ScanCraftApp {
 
     /// Frames can be discarded while idle or paused (the worker is not registering then).
     pub fn can_edit_frames(&self) -> bool {
-        matches!(self.capture, Capture::Idle | Capture::Paused) && self.busy.is_none()
+        matches!(self.capture, Capture::Idle | Capture::Paused) && self.busy.is_none() && !self.track_again_waits()
     }
 
     /// Run `op` on a pass's tracker off the UI thread, then take its rebuilt model.
@@ -4119,6 +4148,10 @@ impl ScanCraftApp {
         if self.busy.is_some() {
             return Some("Another operation is running");
         }
+        // The old project can be saved and exported while a new result waits, not changed.
+        if self.track_again_waits() && !tool.is_file() {
+            return Some(TRACK_AGAIN_FIRST);
+        }
         match tool {
             Tool::ConnectIp => {
                 if self.connection.is_some() {
@@ -4182,6 +4215,10 @@ impl ScanCraftApp {
         // Whatever opens now, an open hand tool closes (its proposal comes back first).
         if self.hand_open() {
             self.end_hand();
+        }
+        // An open Track Again card without a run or a result closes too.
+        if self.track_again.as_ref().is_some_and(|c| c.run.is_none() && c.proposal.is_none()) {
+            self.track_again = None;
         }
         if let Tool::Export(format) = tool {
             // A ribbon button or menu entry is a choice of its own.
@@ -5680,7 +5717,7 @@ impl ScanCraftApp {
             let _ = ai.drain_decoded();
         }
         self.next_import();
-        if self.can_edit() && self.tabs_held().is_none() {
+        if self.tabs_held().is_none() {
             match self.pending_open.pop_front() {
                 Some(crate::storage::OpenRequest::Path(p)) => self.open_project(p),
                 Some(crate::storage::OpenRequest::Recover(d)) => self.recover_project(d),
@@ -5845,6 +5882,7 @@ impl ScanCraftApp {
                         self.save_next_for_quit();
                     }
                 }
+                JobResult::TrackedAgain(done) => self.tracked_again(done),
                 JobResult::Opened(opened) => self.install_project(*opened),
                 JobResult::Imported(scan) => self.install_imported(*scan),
                 JobResult::AddedProject { name, passes } => self.install_added(name, passes),
@@ -5903,6 +5941,10 @@ impl ScanCraftApp {
     /// removed (the user saved or chose to quit without saving). `step` says what it is doing,
     /// for the window shown meanwhile. `None`: nothing to wait for.
     pub fn begin_shutdown(&mut self, step: Arc<std::sync::Mutex<&'static str>>) -> Option<tokio::task::JoinHandle<()>> {
+        // A running Track Again reads the working folders that go now.
+        if let Some(run) = self.track_again_run() {
+            run.cancel.store(true, Ordering::Relaxed);
+        }
         let mut staging = Vec::new();
         std::mem::take(&mut self.project.store).close();
         staging.extend(self.project.staging.take());
@@ -6451,6 +6493,10 @@ fn download_result_message(status: &crate::ai_pack::AiPackStatus) -> (bool, Stri
         None => (true, format!("AI models verified and ready ({:.0} MB)", status.total_mb())),
     }
 }
+
+#[cfg(test)]
+#[path = "track_again_tests.rs"]
+mod track_again_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -7182,7 +7228,7 @@ pub(crate) mod tests {
     }
 
     /// A pass with a few points and an empty tracker.
-    fn add_pass(app: &mut ScanCraftApp, id: u32, alignment: AlignState) {
+    pub(super) fn add_pass(app: &mut ScanCraftApp, id: u32, alignment: AlignState) {
         let g = app.generation();
         let cloud = PointCloud::from_points((0..300).map(|i| Point3D::new([i as f32, 0.0, 0.0])).collect());
         let mut meta = PassMeta::new(ScanConfig::default(), None, crate::project::PassStart::Moved);
@@ -11661,7 +11707,7 @@ pub(crate) mod tests {
     }
 
     /// The painted texts of the selected pass's rows (headless).
-    fn selection_texts(app: &mut ScanCraftApp) -> Vec<String> {
+    pub(super) fn selection_texts(app: &mut ScanCraftApp) -> Vec<String> {
         let ctx = egui::Context::default();
         scancraft_ui::fonts::install(&ctx);
         let out = crate::test_frame::run_ui(&ctx, egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 3000.0))), ..Default::default() }, |ui| {
@@ -11799,7 +11845,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn collect_shape_text(shape: &egui::Shape, out: &mut Vec<String>) {
+    pub(super) fn collect_shape_text(shape: &egui::Shape, out: &mut Vec<String>) {
         match shape {
             egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
             egui::Shape::Vec(v) => v.iter().for_each(|s| collect_shape_text(s, out)),
@@ -13531,7 +13577,7 @@ pub(crate) mod tests {
     }
 
     /// A scanner button report: `code`, pressed (`down`) or released, at scanner time `ms`.
-    fn button(code: u8, down: bool, ms: u32) -> scancraft_driver::ScannerKey {
+    pub(super) fn button(code: u8, down: bool, ms: u32) -> scancraft_driver::ScannerKey {
         let t = ms.to_le_bytes();
         scancraft_driver::ScannerKey { code, raw: [code, down as u8, 0, 0, t[0], t[1], t[2], t[3]], device_ms: ms as u64 }
     }
@@ -14952,7 +14998,7 @@ pub(crate) mod tests {
     /// A process id that can never belong to a live process on Windows or Unix.
     const NEVER_A_PID: u32 = 0xFFFF_FFFC;
 
-    fn dead_pid() -> u32 {
+    pub(super) fn dead_pid() -> u32 {
         NEVER_A_PID
     }
 
@@ -16177,7 +16223,7 @@ pub(crate) mod tests {
     // ------------------------------------------------------------ capture records and replay
 
     /// Runs the app's event loop until `done`, at most `limit`.
-    fn pump(app: &mut ScanCraftApp, limit: Duration, what: &str, done: &dyn Fn(&ScanCraftApp) -> bool) {
+    pub(super) fn pump(app: &mut ScanCraftApp, limit: Duration, what: &str, done: &dyn Fn(&ScanCraftApp) -> bool) {
         let t0 = Instant::now();
         let ctx = egui::Context::default();
         while !done(app) {
@@ -16190,13 +16236,13 @@ pub(crate) mod tests {
     }
 
     /// Rows of the pass's tracking log.
-    fn logged(app: &ScanCraftApp, id: u32) -> usize {
+    pub(super) fn logged(app: &ScanCraftApp, id: u32) -> usize {
         app.passes.iter().find(|p| p.id == id).and_then(|p| p.meta.capture.as_ref()).map_or(0, |c| c.lock().unwrap().rows.len())
     }
 
     /// One capture of `frames` processed frames with the simulator (`config`'s mode), stopped
     /// cleanly. Returns the pass id.
-    fn capture_pass(app: &mut ScanCraftApp, config: ScanConfig, frames: usize) -> u32 {
+    pub(super) fn capture_pass(app: &mut ScanCraftApp, config: ScanConfig, frames: usize) -> u32 {
         app.scan_config.turntable_mode = config.turntable_mode;
         app.scan_config.tracking = config.tracking;
         app.scan_config.color_texture = config.color_texture;
@@ -16210,7 +16256,7 @@ pub(crate) mod tests {
         id
     }
 
-    fn simulator(app: &mut ScanCraftApp, motion: scancraft_driver::mock::MockMotion) {
+    pub(super) fn simulator(app: &mut ScanCraftApp, motion: scancraft_driver::mock::MockMotion) {
         let device = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() }).with_motion(motion);
         app.connect_device(Box::new(device), "mock");
         pump(app, Duration::from_secs(60), "the simulator", &|a| a.connection.is_some());
@@ -16355,7 +16401,7 @@ pub(crate) mod tests {
         pump(&mut app, Duration::from_secs(60), "Live Preview again", &|a| a.previewing || a.status.contains("Live preview ended"));
     }
 
-    fn capture_of(app: &ScanCraftApp, id: u32) -> crate::capture::SharedCapture {
+    pub(super) fn capture_of(app: &ScanCraftApp, id: u32) -> crate::capture::SharedCapture {
         app.passes.iter().find(|p| p.id == id).and_then(|p| p.meta.capture.clone()).expect("a capture record")
     }
 
@@ -17097,7 +17143,7 @@ pub(crate) mod tests {
     }
 
     /// Disconnects and connects a fresh simulator (another motion).
-    fn simulator_reconnect(app: &mut ScanCraftApp, motion: scancraft_driver::mock::MockMotion) {
+    pub(super) fn simulator_reconnect(app: &mut ScanCraftApp, motion: scancraft_driver::mock::MockMotion) {
         app.disconnect();
         pump(app, Duration::from_secs(60), "the disconnect", &|a| a.connection.is_none() && !a.connecting);
         simulator(app, motion);
@@ -17106,7 +17152,7 @@ pub(crate) mod tests {
     // ------------------------------------------------------------------ recordings kept safe
 
     /// A simulator app that records its raw streams like a real scanner.
-    fn recording_app(dir: &std::path::Path) -> ScanCraftApp {
+    pub(super) fn recording_app(dir: &std::path::Path) -> ScanCraftApp {
         let mut app = app();
         app.prefs.work_root = Some(dir.join("work"));
         app.record_simulator = true;
@@ -17116,7 +17162,7 @@ pub(crate) mod tests {
     }
 
     /// Waits until the recorders of pass `id` have written everything out.
-    fn recorded(app: &ScanCraftApp, id: u32) {
+    pub(super) fn recorded(app: &ScanCraftApp, id: u32) {
         let stats = capture_of(app, id).lock().unwrap().recording_stats();
         assert!(scancraft_driver::recording::wait_finished(&stats, Duration::from_secs(30)), "the recording of pass {id} is still being written");
     }
@@ -17126,7 +17172,7 @@ pub(crate) mod tests {
     /// interface channel closes with the stop, which ends it after that frame); the worker logs
     /// that frame's row and then writes the pass's capture files itself, so when this returns the
     /// files match the log (the app's own stop write may have come first).
-    fn settle_capture(app: &mut ScanCraftApp, id: u32) {
+    pub(super) fn settle_capture(app: &mut ScanCraftApp, id: u32) {
         let t0 = Instant::now();
         while (app.scan_workers.running(id) > 0 || app.pending_final.contains_key(&id) || app.passes.iter().any(|p| p.id == id && p.layer.pending_colour.is_some())) && t0.elapsed() < Duration::from_secs(120) {
             app.poll_device_events();
@@ -17136,7 +17182,7 @@ pub(crate) mod tests {
     }
 
     /// Continues pass `id` for `frames` more processed frames, stopped cleanly.
-    fn continue_pass(app: &mut ScanCraftApp, id: u32, frames: usize) {
+    pub(super) fn continue_pass(app: &mut ScanCraftApp, id: u32, frames: usize) {
         let before = logged(app, id);
         app.continue_scan(id);
         pump(app, Duration::from_secs(60), "the capture to continue", &|a| a.capture == Capture::Running);
@@ -17146,7 +17192,7 @@ pub(crate) mod tests {
         settle_capture(app, id);
     }
 
-    fn file_len(p: &std::path::Path) -> u64 {
+    pub(super) fn file_len(p: &std::path::Path) -> u64 {
         std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
     }
 
@@ -17271,7 +17317,7 @@ pub(crate) mod tests {
 
     /// Copies a folder tree; `false` when a file or folder vanished while it was copied (a writer
     /// replaced it under a temporary name), so the caller can copy again.
-    fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> bool {
+    pub(super) fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> bool {
         std::fs::create_dir_all(to).unwrap();
         let mut complete = true;
         let entries = match std::fs::read_dir(from) {
@@ -18082,7 +18128,7 @@ pub(crate) mod tests {
 
     /// A recording simulator app with `motion` (period_ms 200: slow enough that the frame
     /// channel never fills while a test holds the pass's tracker).
-    fn recording_app_motion(dir: &std::path::Path, motion: scancraft_driver::mock::MockMotion) -> ScanCraftApp {
+    pub(super) fn recording_app_motion(dir: &std::path::Path, motion: scancraft_driver::mock::MockMotion) -> ScanCraftApp {
         let mut app = app();
         app.prefs.work_root = Some(dir.join("work"));
         app.record_simulator = true;
@@ -18091,7 +18137,7 @@ pub(crate) mod tests {
         app
     }
 
-    fn recording_app_motion_on_runtime(
+    pub(super) fn recording_app_motion_on_runtime(
         dir: &std::path::Path,
         motion: scancraft_driver::mock::MockMotion,
         rt: Arc<Runtime>,
@@ -18570,7 +18616,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn simulator_device(app: &mut ScanCraftApp, device: scancraft_driver::MockDevice) {
+    pub(super) fn simulator_device(app: &mut ScanCraftApp, device: scancraft_driver::MockDevice) {
         app.connect_device(Box::new(device), "mock");
         pump(app, Duration::from_secs(60), "the simulator", &|a| a.connection.is_some());
     }

@@ -907,6 +907,8 @@ pub enum JobResult {
     Opened(Box<OpenedProject>),
     /// A scan file read as a new pass.
     Imported(Box<crate::imports::ImportedScan>),
+    /// Track Again: a recorded pass computed again, to compare before anything changes.
+    TrackedAgain(crate::app::TrackAgainDone),
     /// The passes of another project (ids still those of that project).
     AddedProject { name: String, passes: Vec<crate::project::LoadedPass> },
 }

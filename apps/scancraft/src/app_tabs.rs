@@ -30,6 +30,8 @@ pub struct ProjectTab {
     pub project: ProjectInfo,
     align_preview: Option<AlignPreview>,
     hand: Option<HandPlacing>,
+    /// An open Track Again card and its result belong to the project.
+    track_again: Option<super::TrackAgainCard>,
     poses_preview: Option<PosesPreview>,
     orient_preview: Option<OrientPreview>,
     picking: Option<PairPicking>,
@@ -68,6 +70,7 @@ impl ProjectTab {
             project: ProjectInfo { name, ..ProjectInfo::default() },
             align_preview: None,
             hand: None,
+            track_again: None,
             poses_preview: None,
             orient_preview: None,
             picking: None,
@@ -126,6 +129,8 @@ impl ScanCraftApp {
         swap(&mut self.project, &mut tab.project);
         swap(&mut self.align_preview, &mut tab.align_preview);
         swap(&mut self.hand, &mut tab.hand);
+        swap(&mut self.track_again, &mut tab.track_again);
+        self.track_files.take();
         swap(&mut self.poses_preview, &mut tab.poses_preview);
         swap(&mut self.orient_preview, &mut tab.orient_preview);
         swap(&mut self.picking, &mut tab.picking);

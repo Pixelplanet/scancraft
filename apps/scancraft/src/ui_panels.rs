@@ -369,6 +369,10 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     if kit::menu_item(ui, "Continue Pass", Button::Normal, refusal.is_none(), refusal.as_deref().unwrap_or("")) {
                         actions.push(BrowserAction::Continue(p.id));
                     }
+                    let refusal = app.track_again_refusal(p.id);
+                    if kit::menu_item(ui, "Track Again…", Button::Normal, refusal.is_none(), refusal.as_deref().unwrap_or("")) {
+                        actions.push(BrowserAction::TrackAgain(p.id));
+                    }
                     let reset_why = if !p.has_cleaning_to_reset() { "Not cleaned" } else { app.edit_blocked().unwrap_or("") };
                     if kit::menu_item(ui, "Reset Cleaning", Button::Normal, app.can_edit() && p.has_cleaning_to_reset(), reset_why) {
                         actions.push(BrowserAction::ResetCleaning(p.id));
@@ -525,6 +529,7 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 BrowserAction::Fold(key, open) => {
                     app.folds.insert(key, open);
                 }
+                BrowserAction::TrackAgain(id) => app.open_track_again(id),
                 BrowserAction::ResetCleaning(id) => app.reset_cleaning_of(&[id]),
                 BrowserAction::Continue(id) => {
                     app.stage = Stage::Scan;
@@ -670,6 +675,7 @@ enum BrowserAction {
     TogglePass(u32),
     Fold(String, bool),
     Continue(u32),
+    TrackAgain(u32),
     ResetCleaning(u32),
     DeletePass(u32),
     Discard(u32, u64, bool),
@@ -702,6 +708,14 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
     app.sync_hand();
     if app.tool == Some(Tool::SaveProject) {
         return Rect::NOTHING;
+    }
+    // Track Again's card stands in for the others until it is decided (also on another stage).
+    app.sync_track_again();
+    if app.recovering.is_some() {
+        return crate::ui_track_again::recovery_card(app, ctx, bounds);
+    }
+    if app.track_again.is_some() && !app.tool.is_some_and(Tool::is_file) {
+        return crate::ui_track_again::card(app, ctx, bounds);
     }
     let t = Tokens::get();
     let x = bounds.right() - PROPERTIES_WIDTH;
@@ -2385,6 +2399,10 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     kit::row(ui, "Mixed settings", |ui| kit::value_text(ui, &format!("{} sessions differ", lines.len()), false)).on_hover_text(lines.join("\n"));
                 }
                 capture_rows(app, ui, p);
+                if let Some(again) = &p.meta.tracked_again {
+                    let text = format!("{} frames, {} before", thousands(again.frames as usize), thousands(again.frames_before as usize));
+                    kit::row(ui, "Tracked again", |ui| kit::value_text(ui, &text, false)).on_hover_text(again.words());
+                }
             }
             let t = Tokens::get();
             // The doubt has its own line below: the label does not say it twice.
@@ -2396,6 +2414,9 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     kit::status_row(ui, "Verdict", &format!("{} · not measured at this placement", v.label()), verdict_colour(v, &t));
                 }
                 _ => {}
+            }
+            if p.meta.tracked_again.as_ref().is_some_and(|a| a.quality_is_old(p.meta.alignment.quality())) {
+                kit::note(ui, "Measured before Track Again, on the old surface. Align or refine to measure it again.");
             }
             if p.meta.alignment.quality().is_some_and(|q| q.weak) {
                 ui.scope(|ui| kit::status_line(ui, "Weakly held · the overlap does not pin this pass; it is never shown as Good", t.warning)).response.on_hover_text(WEAK_TIP);

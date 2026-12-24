@@ -32,6 +32,9 @@ A disabled button, ribbon button or menu entry always says why in its tooltip.
 | **Scan** | The activity and the Scan stage; the scanner; a scan *file* from outside ("Import Scan… adds a scan file as a new pass"). | |
 | **Capture** | Recording frames into a pass: the ribbon's **Start** / **Stop**, "Stop the capture first". | "scanning", "recording" |
 | **Frame** | One stored keyframe of a pass. | |
+| **Track Again** | Computing a pass again from every recorded frame, with today's tracking ("Track Again…" in the pass menu). The outcome waits as the **new result** until the user decides. | "replay", "re-track", "reprocess" |
+| **Replace** / **Keep Both** / **Reject** | The decision on a new result: it takes the pass's place (one undo step), becomes a pass of its own beside the old one, or is dropped. | "accept", "overwrite", "discard" |
+| **Recover** | Making passes of recordings that a crash or an unsaved project left. "Keep" leaves them on disk for later. | "import", "restore" |
 | **Merged model** | The point cloud Merge makes from the included passes. | "merge result", "project model" (that is what a pass is aligned onto) |
 | **Mesh** | The triangle surface from Reconstruct or Make Solid. | "model", "surface" as a noun for the result |
 | **Flat surface** | A planar patch of the scan the plane can be put on: the table, a turntable's top, or a face of the object ("Lowest flat surface found", "A flat surface was found, but it is no table"). | "plane" for the patch itself (the plane is what Plane Cut places), "face" alone |
@@ -98,6 +101,7 @@ Fixed phrases for why something is disabled:
 - "Stop the capture first"
 - "Connect a scanner first"
 - "Accept or reject the proposed alignment first" (a proposal waits)
+- "Replace, keep or reject the new result first" (a result of Track Again waits)
 - "Apply or cancel the open tool first" (the live preview of Flip, Move / Turn or Two Sides is no
   proposal)
 

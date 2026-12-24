@@ -50,6 +50,7 @@ mod session_close;
 mod single_instance;
 mod storage;
 mod stream_status;
+mod track_again;
 mod ui_ai;
 mod ui_dock;
 mod ui_history;
@@ -58,6 +59,7 @@ mod ui_orient;
 mod ui_panels;
 mod ui_setup;
 mod ui_shell;
+mod ui_track_again;
 mod ui_viewport;
 mod worker;
 #[cfg(test)]

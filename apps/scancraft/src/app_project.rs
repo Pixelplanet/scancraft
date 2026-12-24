@@ -2284,7 +2284,7 @@ impl ScanCraftApp {
         for (dir, bytes) in &self.orphan_captures {
             lines.push(format!("• {} ({})", dir.display(), scancraft_io::fsutil::format_bytes(*bytes)));
         }
-        lines.push("Each pass-<n> folder can be replayed with scancraft --replay-pass <folder> <n>. Keep leaves them for later (asked again at the next start); Delete removes them.".to_string());
+        lines.push("Recover makes passes of them, each folder an unsaved project in a tab of its own. Keep leaves them for later (asked again at the next start); Delete removes them.".to_string());
         lines.join("\n")
     }
 
@@ -2522,7 +2522,7 @@ impl ScanCraftApp {
         if let (Some(dir), false) = (self.project.store.data_dir(), unsaved.is_empty()) {
             let names: Vec<String> = unsaved.iter().map(|id| scancraft_io::project::pass_dir(*id)).collect();
             let notice = format!(
-                "{} in {} hold{} a recording that is not in the project (scanned, never saved); it is kept, replay it with --replay-pass",
+                "{} in {} hold{} a recording that is not in the project (scanned, never saved); Recover makes it a pass, and it stays there otherwise",
                 names.join(", "),
                 dir.display(),
                 if names.len() == 1 { "s" } else { "" }
@@ -2532,6 +2532,7 @@ impl ScanCraftApp {
                 Some(n) => format!("{n} · {notice}"),
                 None => notice,
             });
+            self.show_choice_toast(format!("{} scanned but never saved", names.join(", ")), ToastAction::RecoverPasses);
         }
         self.know_project_marker_maps();
         if opened.recovered {

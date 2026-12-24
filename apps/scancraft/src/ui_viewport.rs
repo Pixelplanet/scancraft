@@ -127,6 +127,13 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         if let Some(pp) = &app.poses_preview {
             previewed.extend(pp.layers.iter().map(|(id, _)| *id));
         }
+        // Track Again's result stands in for its pass until it is decided.
+        let tracked_again = app.track_again_layers();
+        previewed.extend(tracked_again.iter().map(|(id, _)| *id));
+        if tracked_again.as_ref().is_some_and(|(_, layers)| layers.len() > 1) {
+            // Old and new in two colours.
+            frame.point_shading = PointShading::Vertex;
+        }
         // Isolate Object or AI Segment preview shows points coloured by object / background label.
         let isolating = app.tool == Some(crate::model::Tool::IsolateObject) && app.object_picking.is_some();
         let ai_picking = app.tool == Some(crate::model::Tool::AiSegment) && app.ai_picking.is_some();
@@ -212,6 +219,9 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             frame.removal_see_through_mm = if strays { scancraft_render::REMOVAL_SEE_THROUGH_MM } else { 0.0 };
         }
         if !isolating && !ai_has_preview && !exclusive {
+            for (generation, points) in tracked_again.into_iter().flat_map(|(_, layers)| layers) {
+                frame.points.push(PointLayer { generation, points, overlay: false });
+            }
             if let Some(a) = &app.align_preview {
                 frame.points.push(PointLayer { generation: a.layer.generation, points: Arc::clone(&a.layer.gpu), overlay: false });
             }

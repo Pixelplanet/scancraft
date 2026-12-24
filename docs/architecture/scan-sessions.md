@@ -258,7 +258,7 @@ bytes, a fresh pipeline with its own settings, and the pass's one tracker, as li
 recording never replaces a file that holds data, and a pass id whose folder exists on disk is not
 used again. Writers flush whenever their queue runs empty; the capture files are written at the
 start of a capture and every 30 s, so a recording survives a crash with what it needs. Staging
-folders of a crashed, never-saved project are offered at the next start.
+folders of a crashed, never-saved project are offered at the next start (Recover, Keep or Delete).
 
 A Stop reaches `Capture::Idle` before the pass's scan worker has necessarily ended: the worker can
 still be processing the frame it had queued (at most one), and that frame's row reaches
@@ -287,6 +287,41 @@ processing parameters, the processing history (the steps of each session, oldest
 build that saved it. Every addition is optional: older projects open as before, and the previous
 build opens these projects (it keeps `notes` as an unknown field and ignores the new files; it
 does not copy them when saving elsewhere). Replay: HANDOFF §4 "Replaying a pass".
+
+### Track Again and Recover (2026-12-23)
+
+"Track Again…" in the pass menu runs a recorded pass again from **every** recorded frame, with the
+rules a new pass would get today, and offers the outcome beside the old one: Replace, Keep Both or
+Reject. Code: `apps/scancraft/src/track_again.rs` (options, frame link, run, comparison),
+`app_track_again.rs` (card, job, decision, recovery), `ui_track_again.rs`. Report:
+`docs/reports/2026-12-23-track-again.md`.
+
+- **Decoded as recorded, tracked as chosen.** The recorded settings pick the byte layout. Tracking
+  mode, detail and depth window reach only the pipeline and the tracker (`ReplayTuning`). Without
+  these hooks a replay is what it was.
+- **Frame link.** The new run starts at the first recorded frame, so it has a frame of reference of
+  its own. `frame_link` finds the motion most frames posed in both runs agree on (at least 10, more
+  than half, within 2 mm and 1 degree) and moves stored frames, pictures and markers by it. The
+  pass's placement, its live log and Continue stay valid. Without a link only Keep Both is offered,
+  not aligned. On a stored marker map the link must be nothing.
+- **Left out as live:** frames recorded during a pause, between two frames held for being too near,
+  and between two that the object mask held. Every decoded frame is counted.
+- **Unreadable frames.** The decoders pass over a damaged packet. When a session gives fewer frames than
+  `records_written`, `unreadable_frames` reads it again and counts them; Replace is then not offered.
+- **Motion.** The new pass gets the motion the run ended with. A crash record of an Auto capture that
+  does not name the turntable yet is run with Auto again.
+- **Never changed:** `capture.json` and `tracking.csv`. They stay the live scan's.
+
+The pass record gains the optional field `tracked_again` (date, version, options, counts, how far
+the poses moved, `unlinked`), `null` when Track Again did not make the surface. It and
+`dense_marker_fusion`, `marker_line_pieces` and `track_basis` are written even when off, because a
+missing field is carried over from the file being replaced.
+
+**Recover** runs the same job on recordings without a pass: pass folders of an opened project that its
+project file does not name, and the staging folders a crash left. A staging folder is renamed to this
+process's id while it is read, so that another ScanCraft does not offer it for deletion. What becomes
+a pass moves to the new tab's staging folder; everything else goes back under the old name. A
+recording is never deleted here.
 
 ### Compressed raw recordings (2026-12-10)
 
