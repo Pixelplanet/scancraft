@@ -4,6 +4,8 @@ pub mod control;
 pub mod device;
 pub mod discovery;
 pub mod driver;
+#[cfg(test)]
+mod fake_http;
 pub mod framing;
 pub mod imu;
 pub(crate) mod keys;

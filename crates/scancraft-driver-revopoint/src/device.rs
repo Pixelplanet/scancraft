@@ -35,6 +35,8 @@ pub struct RevopointDevice {
     last_config: ScanConfig,
     /// Held while streaming so no other process reconfigures the scanner under us.
     lock: Option<crate::scanner_lock::ScannerLock>,
+    /// The file of that lock; each test device has its own.
+    lock_path: std::path::PathBuf,
     /// The calibration files as downloaded (name in a pass's calibration folder, bytes).
     calibration_files: Vec<(String, Vec<u8>)>,
     /// Algorithm version from the scanner's announcement.
@@ -453,6 +455,7 @@ impl RevopointDevice {
             key_tx: broadcast::channel(16).0,
             applied_format: None,
             open_light: None,
+            lock_path: crate::scanner_lock::lock_path(),
         })
     }
 
@@ -484,7 +487,7 @@ impl RevopointDevice {
         self.media.supports(&mode.spec()).map_err(DriverError::InvalidParameter)?;
         if self.lock.is_none() {
             let owner = format!("ScanCraft streaming {} {}", self.info.model, self.info.serial_number);
-            self.lock = Some(crate::scanner_lock::ScannerLock::try_acquire(&owner).map_err(DriverError::Other)?);
+            self.lock = Some(crate::scanner_lock::ScannerLock::try_acquire_at(&self.lock_path, &owner).map_err(DriverError::Other)?);
         }
         // Revo's SDK order, the only one that works for every mode (docs/protocol/session.md):
         // close streams, display geometry, output format (the DSP powers off and reloads here,
@@ -693,7 +696,7 @@ impl RevopointDevice {
             return Ok(None);
         }
         let owner = format!("ScanCraft changing settings of {} {}", self.info.model, self.info.serial_number);
-        crate::scanner_lock::ScannerLock::try_acquire(&owner)
+        crate::scanner_lock::ScannerLock::try_acquire_at(&self.lock_path, &owner)
             .map(Some)
             .map_err(|holder| DriverError::Other(format!("cannot {what} over USB: {holder}")))
     }
@@ -1199,6 +1202,10 @@ fn color_off(safe_during_stream: bool) -> Vec<(LightSource, TrackingMode, String
         .map(|(light, tracking)| (light, tracking, format!("{} + {} over USB sends no colour", light.label(), tracking.label())))
         .collect()
 }
+
+#[cfg(test)]
+#[path = "stop_tests.rs"]
+mod stop_tests;
 
 #[cfg(test)]
 mod fake_scanner_tests {
