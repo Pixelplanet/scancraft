@@ -82,6 +82,9 @@ pub struct Unread {
     /// in the project file, kept with them.
     pub mesh_source: Option<MeshSource>,
     pub merged_table_cut: Option<TableCutRecord>,
+    /// Whether an unread merged model was cleaned (the mark lives in the settings, which a save
+    /// rebuilds; kept here so it survives the save).
+    pub merged_cleaned: bool,
     /// The merged model the project was opened with (its layer's generation).
     pub opened_merged: Option<u64>,
     /// Everything not read, for the message: "the mesh", "the cleaned surface of Pass 1".
@@ -146,6 +149,8 @@ impl ScanCraftApp {
         let mut unread = Unread { deleted: self.deleted_passes(), ..self.project.unread.clone() };
         if self.merged.as_ref().is_some_and(|m| Some(m.layer.generation) != unread.opened_merged) {
             unread.outputs.retain(|o| o.kind != "cleaned");
+            // A new merged model replaces the unread one: its own cleaned mark counts now.
+            unread.merged_cleaned = false;
         }
         unread
     }
@@ -171,6 +176,9 @@ impl ScanCraftApp {
         let new = [self.merged.is_some().then_some("merged"), self.mesh.is_some().then_some("mesh")];
         self.project.unread = self.unread_now();
         self.project.unread.outputs.retain(|o| !new.iter().flatten().any(|n| *n == o.kind));
+        if self.merged.is_some() {
+            self.project.unread.merged_cleaned = false;
+        }
         self.history.forget_unread_outputs(&self.project.unread.outputs);
     }
 }

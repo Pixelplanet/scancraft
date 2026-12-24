@@ -1460,6 +1460,34 @@ fn an_unreadable_result_keeps_what_it_was_made_from() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The "cleaned" mark of a merged model that could not be read survives a save (SAVE-6): it
+/// lives in the settings, which a save rebuilds, so it is kept in `Unread` beside the Plane Cut
+/// and written back when the merged model is kept. Without a Plane Cut, only the settings mark
+/// says it was cleaned.
+#[test]
+fn an_unreadable_cleaned_merged_model_keeps_its_mark() {
+    let dir = temp_dir("unread-cleaned-mark");
+    let folder = dir.join("Part");
+    let mut stored = rich_project(1);
+    // Cleaned, but no Plane Cut: only the settings mark says so.
+    crate::app::results::save_merged_cleaned(true, &mut stored.settings);
+    assert!(stored.merged_table_cut.is_none());
+    project::save(&folder, &stored).unwrap();
+    let merged = folder.join("outputs/merged.ply");
+    let good = std::fs::read(&merged).unwrap();
+    std::fs::write(&merged, &good[..good.len() / 2]).unwrap();
+    let mut app = opened(&folder);
+    assert!(app.merged.is_none(), "the merged model could not be read");
+    app.project.notes = "changed".into();
+    save_to(&mut app, &folder);
+    release(&mut app);
+    std::fs::write(&merged, &good).unwrap();
+    let mut app = opened(&folder);
+    assert!(app.merged.as_ref().is_some_and(|m| m.cleaned), "the cleaned mark was lost at the save");
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A pass whose cleaned surface could not be read is not added to another tab as if it were whole.
 #[test]
 fn passes_of_a_tab_that_could_not_be_read_whole_are_not_added_to_another() {

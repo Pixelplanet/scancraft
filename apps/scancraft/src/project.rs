@@ -1353,6 +1353,9 @@ fn write_project(dir: &Path, project: &StoredProject, previous: Option<&Path>, u
     if keeps_mesh {
         MeshSource::save(unread.mesh_source.as_ref(), &mut settings);
     }
+    if keeps_merged && unread.merged_cleaned {
+        crate::app::results::save_merged_cleaned(true, &mut settings);
+    }
     outputs.extend(kept);
     // Outputs that no longer exist are removed so an opened project shows what was saved.
     // The old project-wide cleaned cloud is never written again.
@@ -1581,6 +1584,7 @@ pub fn load_readable(path: &Path) -> Result<(StoredProject, Unread), String> {
     }
     if merged.is_none() {
         unread.merged_table_cut = file.merged_table_cut;
+        unread.merged_cleaned = crate::app::results::merged_was_cleaned(&file.settings);
     }
     unread.placed = passes.iter().filter(|p| p.meta.alignment.is_placed()).map(|p| (p.id, p.meta.transform)).collect();
     let project = StoredProject { name: file.name, reference: file.reference_pass, next_pass_id: file.next_pass_id, passes, merged, merged_table_cut, cleaned, mesh, settings: file.settings, notes: file.notes };
