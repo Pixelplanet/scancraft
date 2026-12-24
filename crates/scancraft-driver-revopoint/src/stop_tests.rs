@@ -249,6 +249,46 @@ fn a_restart_that_reached_nobody_is_an_error() {
     assert_all_ended(&dev, &fake);
 }
 
+/// Audit §5.3 no. 8: Stop during a start was acted on only after the light had come on.
+#[test]
+fn a_start_that_is_called_off_does_not_light_the_scanner_up() {
+    let (fake, rt) = (fake(Duration::from_millis(1500)), runtime());
+    let mut dev = device(&rt, &fake);
+    // Starts a scan and calls it off once the fake has got `at` (at once for "").
+    let start = |dev: &mut RevopointDevice, at: &str| {
+        let cancel = Arc::new(AtomicBool::new(at.is_empty()));
+        dev.set_start_cancel(Some(cancel.clone()));
+        std::thread::sleep(Duration::from_millis(5));
+        let from = fake.now();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !fake.got(from, at) && !cancel.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                cancel.store(true, Ordering::SeqCst);
+            });
+            rt.block_on(dev.start_scan(&ScanConfig { color_texture: false, ..Default::default() })).err().expect("called off");
+        });
+        from
+    };
+    // Before anything is sent: nothing is.
+    let from = start(&mut dev, "");
+    assert_eq!(fake.text(from), "");
+    // While the first frame is waited for.
+    let from = start(&mut dev, "set_trigger_mode");
+    assert!(!fake.got(from, "0xb04 1") && LIGHT_OFF.iter().all(|m| fake.got(from, m)), "{}", fake.text(from));
+    assert!(fake.wait_closed(Duration::from_secs(2)));
+    assert_all_ended(&dev, &fake);
+    // Before the media stream is opened: only the format is set, no stream and no light.
+    let from = start(&mut dev, "set_depth_output_fmt");
+    assert!(!fake.got(from, crate::fake_http::OPEN) && !fake.got(from, "0xb04"), "{}", fake.text(from));
+    assert_all_ended(&dev, &fake);
+    // The flag was for those starts only.
+    let _frames = scan(&rt, &mut dev);
+    rt.block_on(dev.stop_scan()).unwrap();
+    assert_all_ended(&dev, &fake);
+}
+
 /// Audit §5.3 no. 4, the start itself: the lock of a crashed ScanCraft refuses nothing.
 #[test]
 fn a_start_takes_the_lock_of_a_crashed_program_over() {

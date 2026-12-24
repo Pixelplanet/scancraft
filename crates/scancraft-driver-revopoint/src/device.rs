@@ -45,6 +45,8 @@ pub struct RevopointDevice {
     abandoned: Option<Abandoned>,
     /// How long such a stream is read on ([`ABANDONED_WAIT`]; shorter in tests).
     abandoned_wait: Duration,
+    /// Set by the app when the start that runs (or the next one) is not wanted any more.
+    start_cancel: Option<Arc<AtomicBool>>,
     /// The calibration files as downloaded (name in a pass's calibration folder, bytes).
     calibration_files: Vec<(String, Vec<u8>)>,
     /// Algorithm version from the scanner's announcement.
@@ -492,6 +494,7 @@ impl RevopointDevice {
             stop_owed: Arc::new(AtomicBool::new(owed)),
             abandoned: None,
             abandoned_wait: ABANDONED_WAIT,
+            start_cancel: None,
         };
         if owed {
             log::info!("the last stop of this scanner was not confirmed; sending it again");
@@ -521,6 +524,12 @@ impl RevopointDevice {
     where
         F: FnMut(SensorFrame) -> bool + Send + 'static,
     {
+        // Stop pressed before the start got here: nothing has been sent.
+        let cancel = self.start_cancel.take();
+        let cancelled = || cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst));
+        if cancelled() {
+            return Err(start_cancelled());
+        }
         // A start while a stream runs ends that stream the safe way first: emitters off and
         // `close_stream_all` while the media stream is still held, then the connections
         // (dropping a live stream first is what hangs the media server). The lock stays held.
@@ -568,6 +577,10 @@ impl RevopointDevice {
             return Err(e);
         }
         self.applied_format = Some(format);
+        if cancelled() {
+            self.let_go();
+            return Err(start_cancelled());
+        }
         // Verify the switch took effect (another client reconfiguring the device shows up here).
         let fmt = self.ctl.cgi_once("cam_type=mipi&get_depth_output_fmt").await.ok().flatten().unwrap_or_default();
         let reso = self.ctl.cgi_once("cam_type=mipi&get_display_reso").await.ok().flatten().unwrap_or_default();
@@ -663,6 +676,11 @@ impl RevopointDevice {
         } else {
             log::info!("first frame {} ms after the trigger mode was set (the call took {} ms)", waiting.elapsed().as_millis(), trigger_took.as_millis());
         }
+        // Stop pressed meanwhile: ended here, where a stop sequence is known to be safe (the
+        // DSP takes messages only once frames flow), instead of lighting the scanner up first.
+        if cancelled() {
+            return Err(self.give_up_start(start_cancelled()).await);
+        }
         let what = mode.lock().await.setup_label();
         self.progress.report(StartStage::SettingUp { what: what.to_string() });
         let configured = async {
@@ -684,6 +702,9 @@ impl RevopointDevice {
         });
         if let Err(e) = configured {
             return Err(self.give_up_start(e).await);
+        }
+        if cancelled() {
+            return Err(self.give_up_start(start_cancelled()).await);
         }
         Ok(())
     }
@@ -918,6 +939,11 @@ async fn wait_for_readers(media: Arc<dyn MediaTransport>) {
     if !idle {
         log::warn!("a stream reader was still running {} s after the stop", STREAM_END_WAIT.as_secs());
     }
+}
+
+/// The end of a start the app called off ([`ScannerDevice::set_start_cancel`]).
+fn start_cancelled() -> DriverError {
+    DriverError::Other("the start was stopped".into())
 }
 
 /// The DSP messages a Full-field exposure change sends into a running plain Full-field USB
@@ -1317,6 +1343,10 @@ impl ScannerDevice for RevopointDevice {
             (Err(e), Ok(())) => Err(e),
             (Err(e), Err(stop)) => Err(DriverError::Other(format!("{e}; {stop}"))),
         }
+    }
+
+    fn set_start_cancel(&mut self, cancel: Option<Arc<AtomicBool>>) {
+        self.start_cancel = cancel;
     }
 
     fn set_recording(&mut self, target: Option<scancraft_driver::RecordingTarget>) -> bool {

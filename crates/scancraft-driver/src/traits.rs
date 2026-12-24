@@ -125,6 +125,12 @@ pub trait ScannerDevice: Send + Sync {
     /// The default reports nothing.
     fn set_progress(&mut self, _progress: Option<crate::events::ProgressSink>) {}
 
+    /// Calls the next preview or scan start off when `cancel` is set while it runs (Stop during a
+    /// start): the device ends the start with an error as soon as that is safe for the scanner,
+    /// its light off. A start takes the flag; without a new one the start after it runs through.
+    /// The default ignores it, and the caller stops the stream once the start has returned.
+    fn set_start_cancel(&mut self, _cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {}
+
     /// Presses of the scanner's own buttons during a stream ([`crate::events::ScannerKey`]),
     /// `None` when this device cannot report them. Information only: the driver does nothing on
     /// a press.
