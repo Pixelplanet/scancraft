@@ -101,8 +101,8 @@ pub struct SetupConfig {
     pub max_correction_mm: f32,
     /// A correction beyond this rotation (degrees) refuses.
     pub max_correction_deg: f32,
-    /// Share of the best-matching points the fit's noise scale is measured on. The part must not
-    /// reach this share of the matches.
+    /// Share of the best-matching residuals used for the final correspondence count. This does
+    /// not set the noise scale; the robust scale is measured over all matches.
     pub trim_share: f32,
     /// Matches this many robust sigmas off the fit are dropped from it.
     pub trim_sigma: f32,
@@ -200,14 +200,19 @@ pub struct SetupCounts {
     pub setup_points: usize,
     /// Matches the fine placement ended with.
     pub correspondences: usize,
-    /// Matches the fine placement fitted on (after trimming).
+    /// Matches inside the final robust residual threshold (the reported correspondence subset,
+    /// not necessarily the exact weighted set of the last solved iteration).
     pub fit_inliers: usize,
     /// Points flagged as setup ([`SetupRemoval::setup`]).
     pub removed: usize,
     /// Points flagged as crumbs ([`SetupRemoval::crumb`]).
     pub crumbs: usize,
-    /// Points with no flag.
+    /// Points with no flag. Filled on every return, including refusals and cancellation.
     pub kept: usize,
+    /// Whether the classification used the facing test (both clouds had usable normals).
+    pub facing_test_used: bool,
+    /// Whether the wrong-setup feature check ran; `false` means it was not possible, not passed.
+    pub setup_check_done: bool,
 }
 
 /// Which correction directions the seen setup data hold, from the eigenvalues of the scaled
@@ -1674,6 +1679,7 @@ pub fn remove_setup(
     };
     result.counts.pass_points = n;
     result.counts.setup_points = setup_points.len();
+    result.counts.kept = n;
     let cancelled = |c: Option<&AtomicBool>| c.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false);
     if n == 0 {
         return result;
@@ -1698,11 +1704,14 @@ pub fn remove_setup(
         result.refused = Some("the setup cloud has no usable points; nothing was removed".to_string());
         return result;
     }
+    let pass_normals = usable_normals(normals, n);
+    let setup_normals = usable_normals(setup_normals, setup_points.len());
+    result.counts.facing_test_used = pass_normals.is_some() && setup_normals.is_some();
     let ctx = Ctx {
         points,
         setup_points,
-        pass_normals: usable_normals(normals, n),
-        setup_normals: usable_normals(setup_normals, setup_points.len()),
+        pass_normals,
+        setup_normals,
         facing_cos_min: config.facing_cos_min,
         plane_fit_mm: config.plane_fit_mm,
         class_plane_mm: config.class_plane_mm,
@@ -1757,8 +1766,14 @@ pub fn remove_setup(
                 config.probe_gate_mm,
                 config.probe_gate_mm,
                 cancel,
-            )
-            .ok();
+            );
+            let probe = match probe {
+                Err(FitError::Cancelled) => {
+                    result.cancelled = true;
+                    return result;
+                }
+                other => other.ok(),
+            };
             result.refused = Some(match probe {
                 Some(pf)
                     if pf.correction.displacement_at(pf.observability.pivot).length() > config.max_correction_mm
@@ -1858,6 +1873,7 @@ pub fn remove_setup(
         .collect();
     let feature_radius = (2.5 * config.fit_sample_mm).max(limit + config.search_slack_mm);
     if let Some(coverage) = feature_coverage(&ctx, &setup_usable, &flagged_sample, feature_radius, config) {
+        result.counts.setup_check_done = true;
         if coverage < config.min_feature_coverage {
             result.refused = Some(format!(
                 "the setup's features (blocks, fixtures) are not where the pass sees them (covered {:.0} %); wrong setup? nothing was removed",

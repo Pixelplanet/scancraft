@@ -489,6 +489,28 @@ fn cancel_during_the_refusal_probe_reports_cancelled_not_refused() {
     assert!(r.crumb.iter().all(|&f| !f), "cancelled run left crumb flags set");
 }
 
+/// Review setup-14: every exit reports all points kept when none are flagged, and says whether
+/// the facing test and wrong-setup check actually ran.
+#[test]
+fn result_counts_and_check_state_are_reported_on_every_exit() {
+    let spec = CaseSpec { part: Part::Box, noise: 0.05, off_mm: 2.0, off_deg: 1.0, vis: Vis::Full, seed: 1 };
+    let (m, r) = run_case(&spec);
+    assert!(r.refused.is_some());
+    assert_eq!(r.counts.kept, m.pass_points, "refusal reported zero kept points");
+    assert_eq!(r.counts.removed + r.counts.crumbs + r.counts.kept, m.pass_points);
+
+    let spec = CaseSpec { part: Part::Box, noise: 0.05, off_mm: 0.3, off_deg: 0.0, vis: Vis::Full, seed: 1 };
+    let rendered = render_case_scenes(&spec, &setup_scene(), &setup_scene(), None);
+    let with = remove_setup(&rendered.pass.points, Some(&rendered.pass.normals), &rendered.setup.points, Some(&rendered.setup.normals), &SetupConfig::default(), None);
+    assert!(with.counts.facing_test_used);
+    assert!(with.counts.setup_check_done);
+    assert_eq!(with.counts.removed + with.counts.crumbs + with.counts.kept, rendered.pass.len());
+    let without = remove_setup(&rendered.pass.points, None, &rendered.setup.points, None, &SetupConfig::default(), None);
+    assert!(!without.counts.facing_test_used, "missing normals still claim a facing test");
+    assert!(!without.counts.setup_check_done, "missing normals still claim a setup check");
+    assert_eq!(without.counts.removed + without.counts.crumbs + without.counts.kept, rendered.pass.len());
+}
+
 /// The facing rule on the case the brief asks for: noise 0.15 mm, a part whose side wall starts
 /// in the table's plane, and a low 2 mm step on the part. The wall's lowest points lie within the
 /// removal limit of the table (measured along the table's normal), so only the facing test keeps
