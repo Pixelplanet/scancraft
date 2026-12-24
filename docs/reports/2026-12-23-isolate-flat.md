@@ -560,3 +560,101 @@ also the reopen test on the real shell scans. Five new tests in `tests/clear.rs`
 click path; all six fail on the version before this check. Masks and notes of the synthetic catalogue, seeds
 1-30 and the hand-made cases (172 passes) are the same as before it. No whole suites, no window opened;
 Make Solid was not run again, as the masks of the three shell scans did not change.
+
+## 14. A plate scanned alone drops the loose clutter beside it (2026-12-24)
+
+Follow-up to the Plate verdict of section 4: it kept the whole pass without a note, on the reading that the
+plane is the part's own face and everything else in the pass belongs to the part. On R2 of `revo-scraper-v1`
+that kept 23 418 points instead of the 22 828 the older route kept: about 590 loose points in nine pieces
+40-96 mm beside the part stayed in. Align then turned R3 onto R2 by 177.5° and read Good.
+
+**The rule** (`clear_table::plate_pieces`, called from `checked` on `Verdict::Plate` without clicks): pieces
+are found over all points, the plane's included, so the plate is never cut; the plate is the piece with the
+most points on the plane. A piece beside it is clutter only when it is **small** (under `LYING_RIVAL_SHARE`
+of the plate's points), **clearly apart** (further than `cut_join_gap_mm`, 2 mm) and **off the plane** (no
+point within `BAND_MM` facing the plane's way). A near piece, a piece on the plane (a patch of the part's own
+face), or a large piece (a second part, or a patch scanned separately) stays; a large one with the `CloseCall`
+note. Clicks win as before: the rule runs only without seeds.
+
+**Measured on R2** (23 418 points, 10 pieces): the plate's piece is 22 828 points; nine loose pieces (590
+points: 190, 123, 90, 88, 84, 9, 4, 1, 1) are dropped. The 123-point chip 5.3 mm beside the part, inside the
+plate's bounding box 10.7 mm below its face, is dropped too: at 5.3 mm it is beyond `cut_join_gap_mm` (2 mm).
+Kept: 22 828, the count the older route kept. All other real scans are unchanged (only R2 takes the Plate
+verdict among the ten real scans).
+
+**Synthetic catalogue** (75 passes, masks before and after): one pass changes, `own_ff_plate` pass 2 (one of
+the three catalogue passes that take the Plate verdict): 28 903 → 28 901 points kept, two isolated part
+points dropped (single-point pieces 2.29 mm and 2.51 mm from the nearest kept point, just beyond
+`cut_join_gap_mm` 2 mm; part share 100 % → 99.993 %). Slightly worse, accepted: at the wider `join_gap_mm`
+(6 mm) those two points stay but R2's 123-point chip at 5.3 mm stays too, and `part R2 to R1` reads 1.77°
+instead of 0.27°. The other 74 passes are point for point unchanged.
+
+**Tests** (in `src/segment/tests/clear.rs`, the crate's tests live in `src/`, there is no `tests/` directory):
+
+| Test | Rule switched off |
+| --- | --- |
+| `a_plate_alone_drops_loose_clutter_beside_it` | whole rule off (keep-whole): FAILS |
+| `a_plate_alone_keeps_a_small_piece_near_it` | near rule off (reach 0): FAILS; whole rule off: FAILS |
+| `a_plate_in_two_large_patches_is_kept_whole` | large rule off (threshold 2.0): FAILS; on-plane rule off: FAILS |
+| `clicks_on_a_plate_pass_win_over_the_clutter_rule` | n/a (the rule never runs with seeds) |
+
+**Effect on `real_data_scraper`** (release, `--ignored --skip discovery`):
+
+| Row | Base (HEAD 30751ef6) | With the rule |
+| --- | --- | --- |
+| `part R3 to R2` | 177.45° Good, WRONG AND SETTLED | 0.03° / 0.01 mm, right |
+| `part R2 to R1` | 1.16° WRONG AND NOT FLAGGED | 0.27° / 0.15 mm, right |
+| `part+sor R3 to R2` | 103.76° WRONG AND NOT FLAGGED | 0.01° / 0.02 mm, right |
+| `part all`, `part+sor all` (6 rows each) | 3 rows wrong | all right |
+| `auto all ref R1:R2`, `ref R2:R1` | 179.26° Good, WRONG AND SETTLED | 179.26° Good, WRONG AND SETTLED (unchanged) |
+
+`align_pass_of_every_pair` passes with the rule. `align_all_with_each_reference` still fails on the two
+`auto all` rows.
+
+**The `auto all` rows have a different cause.** They align `auto`(R2) onto `auto`(R1), which keeps the part
+plus the turntable disc. Measured on the pre-isolation base `b3e18096` (worktree, same test file): `auto all`
+places **nothing** (all edges rejected, test passes). The isolation merge changed `auto`(R1) from 49 091 to
+49 341 points (+250) and `auto`(R3) from 89 504 to 89 689 (+185), both now with the `RaisedPlate` note; the
+R1-R2 edge then enters the tree at 179° with score 0.006. The R2 clutter is not the cause: with R2 at 23 418
+(base) and at 22 828 (with the rule) the row reads the same 179.26°. Fixing it means changing the clear-table
+route's effect on R1 and R3, which this job may not touch; recorded as an open issue.
+
+**Step 5 (report only): why 590 loose points turn Align round.** The candidates for R3 on R2 were printed
+with `SCRAPER_CANDIDATES=1`, with and without the clutter (the rule off and on). See section 15.
+
+## 15. Why 590 loose points (2.5 %) turn Align round by 177.5° (step 5, report only)
+
+Candidates for `part R3 to R2`, printed with `SCRAPER_CANDIDATES=1` (`SCRAPER_ONLY="part R3 to R2"`),
+release build. "With clutter" is the rule switched off (R2 keeps all 23 418 points); "without" is the rule
+on (R2 keeps 22 828).
+
+**With the clutter** (rule off): the best candidate is the wrong one.
+
+| Candidate | Error | Score | Verdict | below_support | Note |
+| --- | --- | --- | --- | --- | --- |
+| best | 177.45° / 22.49 mm | 0.0006 | **Good** | 0.000/0.000 | WRONG AND SETTLED |
+| right pose | 0.04° / 0.01 mm | 0.0734 | **Poor** | **0.026/0.026** | dropped by below_support |
+| reference (truth) | 0.00° / 0.00 mm | 0.0757 | Poor | 0.026/0.026 | same |
+
+**Without the clutter** (rule on): the right pose wins.
+
+| Candidate | Error | Score | Verdict | below_support |
+| --- | --- | --- | --- | --- |
+| best = right pose | 0.03° / 0.01 mm | 0.2036 | Good | 0.000/0.000 |
+| best 177° rival | 174.01° / 89.57 mm | 0.0004 | Good | 0.000/0.000 |
+| reference (truth) | 0.00° / 0.00 mm | 0.2087 | Good | 0.000/0.000 |
+
+**The cause.** The 590 loose points are marker stickers and turntable scraps 40-96 mm beside the part. At
+the right pose they lie *below* the part's surface as seen from R3's side: the `estimated_conflict` /
+`below_support` quality check (`crates/scancraft-align/src/quality.rs`) measures the share of surface one
+scan puts above what the other shows there, and fires at 0.026 — over its limit — so the right pose is
+judged **Poor**. The 177° flipped pose does not trigger the check (below 0.000: the clutter does not lie
+under the flipped part) and stays **Good**. The aligner picks the best verdict, not the highest score, so a
+Good at score 0.0006 beats a Poor at score 0.0734. 2.5 % of the points, all far from the part, decide the
+verdict of the right pose.
+
+**A possible fix** (in `scancraft-align`, not changed here): the `below_support` check should only count
+points inside the overlapping region — surface one scan shows where the other has no data at all is not
+"above" anything. The clutter is 40-96 mm from the part; restricting the check to points within the other
+scan's silhouette (or within a few mm of its points) would keep the right pose Good with or without the
+clutter. The isolation fix (section 14) removes the trigger instead.

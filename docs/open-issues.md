@@ -68,7 +68,8 @@ is kept for its details, with items 1 and 8 superseded.
    [align-rim-slide report](reports/2026-12-03-align-rim-slide.md),
    [align-consistency report](reports/2026-12-02-align-consistency.md).
 6. **Automatic isolation** finds flat parts on a table and names a turntable or board under the part
-   (2026-12-23, [report](reports/2026-12-23-isolate-flat.md)). Left: clutter closer than 1.5 mm to the
+   (2026-12-23, [report](reports/2026-12-23-isolate-flat.md)); a plate scanned alone drops the loose
+   clutter beside it (2026-12-24, report §14). Left: clutter closer than 1.5 mm to the
    part joins it (a Shift+click on it then takes the part too), clutter larger than the part is taken
    instead, a plate whose side was not seen can still be taken for a table without a note, and without a
    table the largest piece is a guess (with a note when over a quarter is left out): §2.5, §2.8 item 4, §2.9 item 4, report §13.
@@ -908,6 +909,14 @@ tool puts it right to about 1° / 1 mm (Uncertain, as it should be). Two more th
   off, Uncertain). Clean first.
 - **Find Table does not find R1's turntable** once the table is cut away; Pick Surface does.
 
+**Fixed 2026-12-24** (isolation, [isolate-flat report §14](reports/2026-12-23-isolate-flat.md)): the
+Plate verdict had kept R2 whole (23 418 points, 590 of them loose clutter 40-96 mm beside the part);
+`plate_pieces` drops the clutter, R2 keeps 22 828 again, and `real_data_scraper::align_pass_of_every_pair`
+passes (R3 on R2 0.03°, R2 on R1 0.27°). **Still open:** `align_all_with_each_reference` fails on the two
+`auto all` rows (179.26° Good): their cause is the clear-table route's changes to `auto`(R1) and `auto`(R3)
+(+250/+185 points, `RaisedPlate` note), not R2's clutter — measured on the pre-isolation base `b3e18096`,
+where `auto all` places nothing. Fixing it means changing the clear-table route's effect on R1 and R3.
+
 **Open:** Align's own Good for the fold. The rule that now holds Flip back
 (`Quality::faces`, scatter over 0.3 mm, more for noisy scans) does not catch it there: on Align's
 finer grid the wrong placement scatters by 0.29 to 0.30 mm, right at the limit. The markers cannot serve
@@ -957,7 +966,9 @@ the fixes for ScanCraft's own scan noise
   - A Full-field scan with little noise has more small pits than with `dev` (over 0.5 mm²: 17 -> 35).
   - `own_laser_dome_strays`: Make Solid lies 0.03 mm too far in where strays face the way the surface does
     (0.004 mm out without them).
-  - `scraper` keeps detached turntable/table scraps beside the part in isolation (`comp 6 / 5`).
+  - `scraper` keeps detached turntable/table scraps beside the part in isolation (`comp 6 / 5`); the Plate
+    verdict's keep-whole on R2 is fixed (report §14), the `auto all` rows of `real_data_scraper` still fail
+    on the clear-table route's effect on R1/R3 (§2.10).
 
 ## 3. Found by the user in the app
 

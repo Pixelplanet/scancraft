@@ -1005,3 +1005,11 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   quit during a recovery deleted the recordings (the app goes on working while its window waits for the
   scanner); a setting of a later version stood in for the one the run used; Near and Far on the card of a
   laser pass. State without the isolation: `26700979`.
+- 2026-12-24 (branch `agent/j-20261224-142657-5cd1`) — **A plate scanned alone drops the loose clutter
+  beside it** (isolate-flat report §14): the Plate verdict had kept R2 of `revo-scraper-v1` whole (23 418
+  points, 590 of them loose pieces 40-96 mm beside the part), which turned R3 onto R2 by 177.5° and read
+  Good. `clear_table::plate_pieces` keeps the plate's piece and what belongs to it (near, on the plane, or
+  large), drops small pieces clearly apart and off the plane; R2 keeps 22 828 again and
+  `align_pass_of_every_pair` passes. The `auto all` rows of `align_all_with_each_reference` still fail:
+  their cause is the clear-table route's changes to R1/R3 (+250/+185 points), not R2's clutter (open-issues
+  §2.10).
