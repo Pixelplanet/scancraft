@@ -26,6 +26,9 @@ const POSE_HISTORY: usize = 64;
 /// Distinct places refined with the whole frame after more than [`STALE_POSE_MS`]: handheld,
 /// turntable. A round part has several nearly equal turns next to the true one.
 const RETURN_PLACES: (usize, usize) = (3, 5);
+/// Frames in a row in which a place must be clearly weaker than the best one, or not found while
+/// another is, before it no longer stands in the way. One poor frame decides nothing.
+const WEAK_FRAMES: usize = 3;
 
 /// The last accepted poses with their device times.
 #[derive(Default)]
@@ -132,6 +135,16 @@ pub(super) fn evidence(r: &AlignResult, conflict: f32, noise: f32) -> f32 {
     r.inlier_ratio / (1. + (r.rmse_mm / noise).powi(2)) - conflict
 }
 
+/// Points of a frame that say something of their own: neighbours share their errors. The search
+/// tries its starts on so many.
+const SAMPLE: usize = 400;
+
+/// By how much the score of a place judged on `points` points must be lower to call it clearly
+/// weaker: two standard errors of a share, at one half.
+pub(super) fn clear_margin(points: usize) -> f32 {
+    1. / (points.clamp(1, SAMPLE) as f32).sqrt()
+}
+
 /// The frame without its largest flat piece (a table top, a wall, the lid of a box). A plane fits
 /// a plane anywhere along it and turned any way about its normal, so however many of its points
 /// match, they say nothing about the place: only the points returned here can. `band` is the
@@ -164,13 +177,19 @@ fn off_plane(source: &[(Vec3, Vec3)], band: f32) -> Vec<(Vec3, Vec3)> {
 pub(super) struct Fit {
     pub result: AlignResult,
     pub conflict: f32,
-    score: f32,
+    /// [`evidence`] with [`point_to_plane::agreement`] for the support: how much of the surface
+    /// that the pass knows there agrees with the frame.
+    pub score: f32,
 }
 
 /// What the search of one frame found: the places the frame fits, best first, and for the log the
 /// best fit that was refused and why.
 pub(super) struct Search {
     pub places: Vec<Fit>,
+    /// A place is clearly weaker than another when its score is lower by more than this.
+    margin: f32,
+    /// For each place of the frames before ([`Returns::places`]): this frame contradicts it.
+    refuted: Vec<bool>,
     /// Handheld: every full fit with enough support, accepted or not.
     near: Vec<Transform>,
     pub reason: &'static str,
@@ -183,6 +202,8 @@ impl Default for Search {
     fn default() -> Self {
         Self {
             places: Vec::new(),
+            margin: 0.,
+            refuted: Vec::new(),
             near: Vec::new(),
             reason: "no_fit",
             inliers: 0,
@@ -202,22 +223,6 @@ impl Search {
 }
 
 impl Tracker {
-    pub(super) fn ambiguous_return(
-        &self,
-        fit: &AlignResult,
-        conflict: f32,
-        alternatives: &[(AlignResult, f32)],
-        n: usize,
-    ) -> bool {
-        let noise = self.config.max_rmse_mm.max(f32::EPSILON);
-        let score = evidence(fit, conflict, noise);
-        let uncertainty = 1. / (n as f32).sqrt();
-        alternatives.iter().any(|(other, c)| {
-            !self.same_fit(&fit.pose, &other.pose)
-                && score - evidence(other, *c, noise) <= uncertainty
-        })
-    }
-
     // The maximum standard error of a sampled proportion is at p=1/2.
     // Use this fixed uncertainty for every fit. Ramp down over one
     // stale interval so a one millisecond change cannot flip the limit.
@@ -360,10 +365,9 @@ impl Tracker {
         };
         let conflict_at = |pose: &Transform| self.visibility_conflict(pose, depth.0, depth.1);
 
-        // At 400 points a share has a standard error of at most 2.5 percent.
         let sample: Vec<_> = source
             .iter()
-            .step_by(source.len().div_ceil(400).max(1))
+            .step_by(source.len().div_ceil(SAMPLE).max(1))
             .copied()
             .collect();
         let noise = self.config.max_rmse_mm.max(f32::EPSILON);
@@ -414,6 +418,22 @@ impl Tracker {
             through.count() as f32 / sample.len() as f32
         };
 
+        // Places are compared by what tells them apart: handheld by the points off the largest
+        // flat piece, so that a slide along the table neither takes one of the few full fits nor
+        // hides or outvotes a better place.
+        let score = |fit: &AlignResult, shape: &[(Vec3, Vec3)], contradicted| {
+            let mut ranked = *fit;
+            if !shape.is_empty() {
+                ranked.inlier_ratio = ranked.inlier_ratio.min(shape_share(shape, fit.pose));
+            }
+            evidence(&ranked, contradicted, scale)
+        };
+        let conflict_limit = self.return_conflict_limit(elapsed, sample.len());
+        let only_flat = |pose: &Transform| {
+            needs_shape(pose)
+                && (shape.len() < MIN_ALIGN_SURFELS || shape_share(&shape, *pose) < OFF_PLANE_SHARE)
+        };
+
         // If no start explains the sample, start again from other stored views, also from the
         // camera positions themselves.
         let mut fits = Vec::new();
@@ -458,29 +478,38 @@ impl Tracker {
                     search.refuse(&fit, conflict, "no_fit");
                 }
                 if fits_here {
-                    let conflict = conflict.max(seen_through(&fit.pose));
-                    // Rank by what tells places apart, so that a slide along the table neither
-                    // takes one of the few full fits nor swallows a better place next to it.
-                    let mut ranked = fit;
-                    if !sample_shape.is_empty() {
-                        ranked.inlier_ratio = ranked
-                            .inlier_ratio
-                            .min(shape_share(&sample_shape, fit.pose));
-                    }
-                    fits.push((evidence(&ranked, conflict, scale), fit));
+                    let contradicted = conflict.max(seen_through(&fit.pose));
+                    fits.push((score(&fit, &sample_shape, contradicted), fit));
                 }
             }
         }
         fits.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let Some(&(score, best)) = fits.first() else {
+        let judged = if sample_shape.is_empty() {
+            sample.len()
+        } else {
+            shape.len().min(sample.len())
+        };
+        search.margin = clear_margin(judged);
+        search.refuted = self
+            .returns
+            .places
+            .iter()
+            .map(|place| {
+                let fit = settled(&sample, place.last);
+                self.same_place(place, &fit.pose, now)
+                    && (conflict_at(&fit.pose).max(seen_through(&fit.pose)) > conflict_limit
+                        || !self.reachable(&fit.pose, now, stale)
+                        || (shape.len() >= MIN_ALIGN_SURFELS && only_flat(&fit.pose)))
+            })
+            .collect();
+        let Some(&(best_score, best)) = fits.first() else {
             return search;
         };
-        // Two standard errors at one half. Several starts that end in one place count once.
-        let uncertainty = 1. / (sample.len() as f32).sqrt();
+        // Several starts that end in one place count once.
         if !stale
-            && fits
-                .iter()
-                .any(|(s, fit)| score - s <= uncertainty && !self.same_fit(&best.pose, &fit.pose))
+            && fits.iter().any(|(s, fit)| {
+                best_score - s <= search.margin && !self.same_fit(&best.pose, &fit.pose)
+            })
         {
             search.refuse(&best, conflict_at(&best.pose), "ambiguous");
             return search;
@@ -516,14 +545,11 @@ impl Tracker {
             } else {
                 self.registration_limit
             };
-            let reason = if needs_shape(&fit.pose)
-                && (shape.len() < MIN_ALIGN_SURFELS
-                    || shape_share(&shape, fit.pose) < OFF_PLANE_SHARE)
-            {
+            let reason = if only_flat(&fit.pose) {
                 "flat"
             } else if fit.rmse_mm > max_rmse {
                 "residual"
-            } else if contradicted > self.return_conflict_limit(elapsed, sample.len()) {
+            } else if contradicted > conflict_limit {
                 "conflict"
             } else if fit.inliers < floor || !enough {
                 "support"
@@ -535,10 +561,15 @@ impl Tracker {
             {
                 "inconsistent"
             } else {
+                // The places left all explain the frame: now one that the pass knows only in part
+                // must not lose for that.
+                let judged: &[(Vec3, Vec3)] = if anywhere { &shape } else { source };
+                let mut agreeing = fit;
+                agreeing.inlier_ratio = point_to_plane::agreement(judged, target, &fit.pose, gate);
                 search.places.push(Fit {
                     result: fit,
                     conflict,
-                    score: evidence(&fit, contradicted, scale),
+                    score: evidence(&agreeing, contradicted, scale),
                 });
                 continue;
             };
@@ -551,6 +582,11 @@ impl Tracker {
     }
 }
 
+/// Whether another place than the first (the best) is still in question.
+pub(super) fn contended(places: &[Place]) -> bool {
+    places.iter().skip(1).any(|p| p.weak < WEAK_FRAMES)
+}
+
 type Points = Vec<(Vec3, Vec3)>;
 struct Held {
     frame: Option<u64>,
@@ -561,9 +597,15 @@ struct Held {
     depth: DepthMap,
 }
 
-struct Place {
+/// A place where one of the last frames fitted.
+pub(super) struct Place {
     first: Transform,
-    last: Transform,
+    pub last: Transform,
+    /// Device time of the last frame that fitted here, and how many did.
+    seen: u64,
+    frames: usize,
+    /// Frames in a row in which it was clearly weaker than the best place, or not found.
+    weak: usize,
     // At most one observation per distinct keyframe view. Rivals
     // share sensor data but each owns its pose and fit diagnostics.
     held: Vec<(std::sync::Arc<Held>, Fit)>,
@@ -577,8 +619,8 @@ pub(super) struct Returns {
     /// Full fits that explained the last lost frame that had any, accepted or not. The scanner is
     /// still next to them on the next frame, and the stored views may not lead back there.
     near: Vec<Transform>,
-    pub(super) locate_rivals: Vec<Transform>,
-    last_time: Option<u64>,
+    /// Continue Pass: the places a frame may be at ([`Tracker::locate_step`]).
+    pub(super) located: Vec<Place>,
 }
 
 impl Returns {
@@ -590,7 +632,6 @@ impl Returns {
         self.places.clear();
         self.near.clear();
         self.ready.clear();
-        self.last_time = None;
     }
 
     pub(super) fn pending(&self) -> bool {
@@ -651,6 +692,66 @@ impl Tracker {
         !(-1..=(high / 360.) as i32).any(|k| (low..=high).contains(&(angle + 360. * k as f32)))
     }
 
+    /// [`Self::same_fit`] for two frames: per 100 ms, at most twice as far.
+    pub(super) fn same_place(&self, place: &Place, pose: &Transform, now: u64) -> bool {
+        let scale = (now.saturating_sub(place.seen) as f32 / 100.).clamp(1., 2.);
+        place.last.translation.distance(pose.translation) <= scale * self.config.slow_translation_mm
+            && place.last.rotation.angle_between(pose.rotation)
+                <= scale * self.config.slow_rotation_rad
+    }
+
+    /// The places still in question after a frame that fits at `found` (best first): those, each
+    /// joined to the place of the frames `before` that lies within reach, then the ones not found
+    /// again. Such a place goes at once when the frame contradicts it (the flag in `before`).
+    /// Otherwise the search may have missed it, or its fit slid into the one next to it.
+    pub(super) fn follow_places(
+        &self,
+        mut before: Vec<(Place, bool)>,
+        found: &[Fit],
+        margin: f32,
+    ) -> Vec<Place> {
+        let now = self.frame_time_ms.unwrap_or(0);
+        before.retain(|(p, _)| now.saturating_sub(p.seen) <= STALE_POSE_MS);
+        let mut places = Vec::new();
+        for fit in found {
+            let pose = fit.result.pose;
+            let away = |p: &Place| p.last.translation.distance(pose.translation);
+            let known = (0..before.len())
+                .filter(|&i| self.same_place(&before[i].0, &pose, now))
+                .min_by(|&a, &b| away(&before[a].0).total_cmp(&away(&before[b].0)));
+            let mut place = match known {
+                Some(i) => before.swap_remove(i).0,
+                // A place that starts clearly weaker than the best one is watched, but does not
+                // stand in the way.
+                None => Place {
+                    first: pose,
+                    last: pose,
+                    seen: now,
+                    frames: 0,
+                    weak: WEAK_FRAMES,
+                    held: Vec::new(),
+                },
+            };
+            place.last = pose;
+            place.seen = now;
+            place.frames += 1;
+            let on_par = found[0].score - fit.score <= margin;
+            place.weak = if on_par {
+                0
+            } else {
+                (place.weak + 1).min(WEAK_FRAMES)
+            };
+            places.push(place);
+        }
+        for (mut place, contradicted) in before {
+            place.weak += !found.is_empty() as usize;
+            if !contradicted && place.weak < WEAK_FRAMES {
+                places.push(place);
+            }
+        }
+        places
+    }
+
     fn new_view(&self, first: &Transform, next: &Transform, pivot: Vec3) -> bool {
         // Require motion at the measured surface, not translation of
         // a distant coordinate origin. One keyframe baseline is the
@@ -669,52 +770,23 @@ impl Tracker {
         depth: &DepthMap,
         search: &mut Search,
     ) -> Option<Fit> {
-        let now = self.frame_time_ms?;
         let (_, previous) = self.last_accepted?;
-        if self
-            .returns
-            .last_time
-            .is_some_and(|then| now <= then || now - then > STALE_POSE_MS)
-        {
-            self.returns.clear_pending();
-        }
         if !search.near.is_empty() {
             self.returns.near = std::mem::take(&mut search.near);
         }
-        let mut old = std::mem::take(&mut self.returns.places);
-        self.returns.last_time = Some(now);
+        let refuted = std::mem::take(&mut search.refuted);
+        let before = std::mem::take(&mut self.returns.places)
+            .into_iter()
+            .zip(refuted)
+            .collect();
+        let mut places = self.follow_places(before, &search.places, search.margin);
         let pivot = source.iter().map(|(p, _)| *p).sum::<Vec3>() / source.len() as f32;
         let mut frame = None;
-        let mut next = Vec::new();
-        let mut winner = None;
-        let mut moved = false;
-        for candidate in search.places.drain(..) {
-            let pose = candidate.result.pose;
-            let prior = old.iter().position(|p| self.same_fit(&p.last, &pose));
-            let mut place = if let Some(i) = prior {
-                old.swap_remove(i)
-            } else {
-                Place {
-                    first: pose,
-                    last: pose,
-                    held: Vec::new(),
-                }
-            };
-            if winner.is_none() {
-                // Back where the pass was lost (Resume after a pause, a stream stall): a second
-                // frame that agrees is enough, the scanner may be held still. With little
-                // support the weak-origin hold still prevents storage.
-                let close = !large_pose_step(&previous, &pose);
-                moved = prior.is_some() && (close || self.new_view(&place.first, &pose, pivot));
-                winner = Some(candidate);
-            }
-            place.last = pose;
+        for (place, fit) in places.iter_mut().zip(&search.places) {
+            let far = |(_, f): &(_, Fit)| self.new_view(&f.result.pose, &place.last, pivot);
             if !self.track_only
                 && place.held.len() < MIN_SUPPORT_HISTORY
-                && place
-                    .held
-                    .last()
-                    .is_none_or(|(_, f)| self.new_view(&f.result.pose, &pose, pivot))
+                && place.held.last().is_none_or(far)
             {
                 let sensor = frame.get_or_insert_with(|| {
                     std::sync::Arc::new(Held {
@@ -726,22 +798,31 @@ impl Tracker {
                         depth: depth.clone(),
                     })
                 });
-                place.held.push((sensor.clone(), candidate));
+                place.held.push((sensor.clone(), *fit));
             }
-            next.push(place);
         }
-        self.returns.places = next;
-        let winner = winner?;
-        if self.returns.places.len() > 1 || !moved {
-            let reason = if self.returns.places.len() > 1 {
+        let Some(&winner) = search.places.first() else {
+            self.returns.places = places;
+            return None;
+        };
+        // Back where the pass was lost (Resume after a pause, a stream stall): a second frame that
+        // agrees is enough, the scanner may be held still. With little support the weak-origin
+        // hold still prevents storage.
+        let place = &places[0];
+        let close = !large_pose_step(&previous, &place.last);
+        let moved = place.frames > 1 && (close || self.new_view(&place.first, &place.last, pivot));
+        let rival = contended(&places);
+        if rival || !moved {
+            let reason = if rival {
                 "ambiguous"
             } else {
                 "waiting_for_movement"
             };
             search.refuse(&winner.result, winner.conflict, reason);
+            self.returns.places = places;
             return None;
         }
-        let mut place = self.returns.places.pop()?;
+        let mut place = places.swap_remove(0);
         // Never enqueue the current frame twice. The ordinary path
         // handles it after the final motion and slide checks.
         if let Some(frame) = frame {
@@ -899,5 +980,92 @@ mod tests {
         let reconstructed = compose(&half, &half);
         assert!(reconstructed.translation.distance(delta.translation) < 1e-4);
         assert!(reconstructed.rotation.abs_diff_eq(delta.rotation, 1e-5));
+    }
+
+    fn found(places: &[(f32, f32)]) -> Search {
+        let fit = |&(x, score): &(f32, f32)| Fit {
+            result: AlignResult {
+                pose: Transform::from_translation(Vec3::X * x),
+                inliers: 1000,
+                inlier_ratio: 0.9,
+                rmse_mm: 0.2,
+            },
+            conflict: 0.,
+            score,
+        };
+        Search {
+            places: places.iter().map(fit).collect(),
+            margin: 0.05,
+            ..Default::default()
+        }
+    }
+
+    /// Frames 5 s after the loss, `dt` ms apart, each with the places it fits (x, score). Returns
+    /// the frame that is accepted and where.
+    fn first_return(dt: u64, frames: &[Vec<(f32, f32)>]) -> Option<(usize, f32)> {
+        let mut t = Tracker::new();
+        t.last_accepted = Some((0, Transform::default()));
+        let cloud: Vec<_> = (0..500)
+            .map(|i| (Vec3::new(i as f32 * 0.1, 300., 0.), -Vec3::Y))
+            .collect();
+        let depth = DepthMap::new(2, 2, 0.1, vec![0; 4]);
+        frames.iter().enumerate().find_map(|(i, places)| {
+            t.frame_time_ms = Some(5000 + dt * i as u64);
+            let mut search = found(places);
+            search.refuted = vec![false; t.returns.places.len()];
+            let fit = t.choose_return(&cloud, &cloud, &depth, &mut search)?;
+            Some((i, fit.result.pose.translation.x))
+        })
+    }
+
+    #[test]
+    fn a_rival_that_one_frame_misses_is_still_a_rival() {
+        // Two places as good as each other; from frame 6 on only one of them is found.
+        let twice = |i: usize| vec![(500. + 5. * i as f32, 0.9), (1500. + 5. * i as f32, 0.88)];
+        let mut frames: Vec<_> = (0..12).map(twice).collect();
+        assert_eq!(first_return(47, &frames), None);
+        frames[6].pop();
+        assert_eq!(first_return(47, &frames), None, "missing once");
+        for f in &mut frames[7..] {
+            f.truncate(1);
+        }
+        assert_eq!(
+            first_return(47, &frames),
+            Some((8, 540.)),
+            "gone for three frames"
+        );
+    }
+
+    #[test]
+    fn a_clearly_weaker_place_does_not_stand_in_the_way() {
+        let at =
+            |i: usize, score| vec![(500. + 5. * i as f32, 0.9), (1500. + 5. * i as f32, score)];
+        let weak: Vec<_> = (0..6).map(|i| at(i, 0.7)).collect();
+        assert_eq!(first_return(47, &weak), Some((1, 505.)));
+        // As good at first, clearly weaker from frame 2 on.
+        let fades: Vec<_> = (0..6)
+            .map(|i| at(i, if i < 2 { 0.88 } else { 0.7 }))
+            .collect();
+        assert_eq!(first_return(47, &fades), Some((4, 520.)));
+    }
+
+    #[test]
+    fn a_place_is_recognised_by_motion_per_time() {
+        for (dt, step, known) in [
+            (47, 10., true),
+            (150, 30., true),
+            (190, 40., true),
+            (47, 40., false),
+            (500, 60., false),
+        ] {
+            let frames: Vec<_> = (0..2)
+                .map(|i| vec![(500. + step * i as f32, 0.9)])
+                .collect();
+            assert_eq!(
+                first_return(dt, &frames).is_some(),
+                known,
+                "{step} mm in {dt} ms"
+            );
+        }
     }
 }

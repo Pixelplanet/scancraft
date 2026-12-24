@@ -2460,16 +2460,17 @@ impl Tracker {
         let mut best: Option<(point_to_plane::AlignResult, f32)> = None;
         let mut accepted: Option<(point_to_plane::AlignResult, f32, Transform, bool)> = None;
         let mut confirming: Option<(point_to_plane::AlignResult, f32)> = None;
-        let mut alternatives = Vec::new();
+        let mut found: Vec<recovery::Fit> = Vec::new();
         let geometry = self.geometry_motion();
+        // The other places in question stay in it while the keyframe schedule rotates. They are
+        // never independent confirmation. (Empty unless `geometry`.)
+        let known = std::mem::take(&mut self.returns.located);
+        let mut refuted = vec![false; known.len()];
         let mut guesses = guesses;
-        if geometry {
-            // Keep the other places in contention while the keyframe
-            // schedule rotates. They are never independent confirmation.
-            guesses.extend(self.returns.locate_rivals.drain(..).map(|p| (p,false)));
-        }
+        let first_known = guesses.len();
+        guesses.extend(known.iter().map(|p| (p.last, false)));
         let locate_fit = if geometry { point_to_plane::settled } else { align };
-        for (guess, independent) in guesses {
+        for (i, (guess, independent)) in guesses.into_iter().enumerate() {
             let r = locate_fit(source, target, guess, &self.config.gates_mm, self.config.iterations_per_gate);
             let c = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&r.pose, d, k));
             if r.inliers >= self.registration_limit
@@ -2478,7 +2479,10 @@ impl Tracker {
                 && c <= self.config.relocalize_max_visibility_conflict.min(self.config.max_visibility_conflict)
                 && self.colour_consistent(&r.pose)
             {
-                alternatives.push((r, c));
+                let gate = self.config.gates_mm.last().copied().unwrap_or(1.0);
+                let share = if geometry { point_to_plane::agreement(source, target, &r.pose, gate) } else { 0.0 };
+                let score = recovery::evidence(&point_to_plane::AlignResult { inlier_ratio: share, ..r }, c, self.config.max_rmse_mm);
+                found.push(recovery::Fit { result: r, conflict: c, score });
                 if independent && candidate.is_some_and(|p| self.confirms(&r.pose, &p)) && confirming.as_ref().is_none_or(|(a, _)| better(&r, a)) {
                     confirming = Some((r, c));
                 }
@@ -2486,28 +2490,35 @@ impl Tracker {
                     accepted = Some((r, c, guess, independent));
                 }
             }
+            if let Some(k) = i.checked_sub(first_known) {
+                refuted[k] = c > self.config.relocalize_max_visibility_conflict && self.same_place(&known[k], &r.pose, self.frame_time_ms.unwrap_or(0));
+            }
             if best.as_ref().is_none_or(|(b, _)| r.inliers > b.inliers) {
                 best = Some((r, c));
             }
         }
         if geometry {
-            alternatives.sort_by(|(a,ac),(b,bc)| recovery::evidence(b,*bc,self.config.max_rmse_mm)
-                .total_cmp(&recovery::evidence(a,*ac,self.config.max_rmse_mm)));
-            for (r,_) in &alternatives {
-                if !self.returns.locate_rivals.iter().any(|p| self.same_fit(p,&r.pose)) {
-                    self.returns.locate_rivals.push(r.pose);
-                    if self.returns.locate_rivals.len() == 3 { break; }
+            found.sort_by(|a, b| b.score.total_cmp(&a.score));
+            let mut distinct: Vec<recovery::Fit> = Vec::new();
+            for fit in found {
+                if distinct.len() < 3 && !distinct.iter().any(|f| self.same_fit(&f.result.pose, &fit.result.pose)) {
+                    distinct.push(fit);
                 }
             }
-            if self.returns.locate_rivals.len()>1 { self.last_fit.loss_reason=Some("ambiguous"); }
+            let known = known.into_iter().zip(refuted).collect();
+            self.returns.located = self.follow_places(known, &distinct, recovery::clear_margin(source.len()));
+            if recovery::contended(&self.returns.located) {
+                self.last_fit.loss_reason = Some("ambiguous");
+                confirming = None;
+            }
+            // Only the best place can be confirmed, not a weaker one that is merely watched.
+            let first = self.returns.located.first().map(|p| p.last);
+            confirming = confirming.filter(|(r, _)| first.is_some_and(|p| self.same_fit(&p, &r.pose)));
         }
-        if let Some((r, c)) = confirming.filter(|(fit, conflict)| {
-            !geometry || !self.ambiguous_return(fit, *conflict, &alternatives, source.len())
-        }) {
+        if let Some((r, c)) = confirming {
             self.locate_candidate = None;
             self.locate_origin = None;
-            self.returns.locate_rivals.clear();
-            self.last_fit.loss_reason=None;
+            self.returns.located.clear();
             return Located::Lock(r, c);
         }
         if let Some((r, c, start, independent)) = accepted {

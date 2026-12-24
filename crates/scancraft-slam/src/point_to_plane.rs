@@ -163,6 +163,24 @@ fn align_impl(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, g
     }
 }
 
+/// Of the source points with known surface straight in front of or behind them, the share that
+/// lies on it (within `gate`). Unlike [`AlignResult::inlier_ratio`] it does not count points over
+/// ground the target does not cover, so a place seen only in part is not judged worse for that.
+pub(crate) fn agreement(source: &[(Vec3, Vec3)], target: &PlaneTarget, pose: &Transform, gate: f32) -> f32 {
+    let (mut known, mut on) = (0usize, 0usize);
+    for &(p, n_src) in source {
+        let pw = pose.transform_point3(p);
+        let (d_sq, i) = target.nearest(pw);
+        let along = target.normals[i].dot(pw - Vec3::from_array(target.points[i]));
+        if d_sq > (4.0 * gate).powi(2) || d_sq - along * along > gate * gate {
+            continue;
+        }
+        known += 1;
+        on += (d_sq <= gate * gate && (pose.rotation * n_src).dot(target.normals[i]) >= 0.5) as usize;
+    }
+    on as f32 / known.max(1) as f32
+}
+
 /// Solves the symmetric 6x6 system by Gaussian elimination with partial pivoting.
 fn solve6(mut a: [[f64; 6]; 6], mut b: [f64; 6]) -> Option<[f64; 6]> {
     for col in 0..6 {
