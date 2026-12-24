@@ -166,9 +166,10 @@ pub fn merge(inputs: &[MergeInput], config: &MergeConfig) -> MergeResult {
 
     // 4. Statistical outliers.
     // A single global threshold (mean + sigma * sd) drops true points on steep walls scanned at a
-    // lower density than the main faces. Keep a point above the global threshold when it lies on a
-    // coherent same-facing sheet with its neighbours whose spacing matches its own (and is not
-    // wildly far from the cloud).
+    // lower density than the main faces. Keep a point above the global threshold only when both its
+    // normal-direction cone and its local same-facing sheet are genuinely sparser than the cloud
+    // median (preventing 1D rim points on uniform sheets from slipping past the global threshold),
+    // the neighbours form a coherent sheet, and the spacing is not wildly far from the cloud.
     let mut outliers = 0;
     if let Some((k, sigma)) = config.outliers {
         if kept.len() > k + 1 {
@@ -177,6 +178,9 @@ pub fn merge(inputs: &[MergeInput], config: &MergeConfig) -> MergeResult {
             const SAME_FACING_COS: f32 = 0.7;
             const MIN_SAME_FACING: usize = 6;
             const MAX_SHEET_SLOPE: f32 = 0.30;
+            const CONE_COS: f32 = 0.85;
+            const SPARSE_CONE_RATIO: f32 = 1.25;
+            const SPARSE_LOCAL_RATIO: f32 = 1.30;
             let index = Index::new(kept.iter().map(|f| f.0).collect());
             let stats: Vec<(f32, Vec<usize>)> = kept
                 .par_iter()
@@ -196,6 +200,42 @@ pub fn merge(inputs: &[MergeInput], config: &MergeConfig) -> MergeResult {
             let sd = (mean.iter().map(|m| (m - mu) * (m - mu)).sum::<f32>() / mean.len() as f32).sqrt();
             let limit = mu + sigma * sd;
             let hard_cap = (GLOBAL_CAP_MU * mu).max(8.0 * pitch);
+            let mut mean_sorted = mean.clone();
+            let mid = mean_sorted.len() / 2;
+            let global_med = *mean_sorted.select_nth_unstable_by(mid, f32::total_cmp).1;
+            let dirs26: [Vec3; 26] = {
+                let mut arr = [Vec3::ZERO; 26];
+                let mut idx = 0;
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        for dz in -1..=1 {
+                            if dx == 0 && dy == 0 && dz == 0 {
+                                continue;
+                            }
+                            arr[idx] = Vec3::new(dx as f32, dy as f32, dz as f32).normalize();
+                            idx += 1;
+                        }
+                    }
+                }
+                arr
+            };
+            let unit_n: Vec<Vec3> = kept.par_iter().map(|f| f.1.normalize_or_zero()).collect();
+            let min_cone = (kept.len() / 200).clamp(30, 500);
+            let cone_p75: Vec<f32> = dirs26
+                .par_iter()
+                .map(|&d| {
+                    let mut vals: Vec<f32> = unit_n
+                        .iter()
+                        .zip(&mean)
+                        .filter_map(|(&n, &m)| (n.dot(d) > CONE_COS).then_some(m))
+                        .collect();
+                    if vals.len() < min_cone {
+                        return 0.0;
+                    }
+                    let q = vals.len() * 3 / 4;
+                    *vals.select_nth_unstable_by(q, f32::total_cmp).1
+                })
+                .collect();
             let min_same = MIN_SAME_FACING.min(k.div_ceil(2));
             let keep_flag: Vec<bool> = stats
                 .par_iter()
@@ -204,14 +244,31 @@ pub fn merge(inputs: &[MergeInput], config: &MergeConfig) -> MergeResult {
                     if *m <= limit {
                         return true;
                     }
-                    if *m > hard_cap || nbrs.is_empty() {
+                    if *m > hard_cap || nbrs.is_empty() || global_med <= 1e-6 {
                         return false;
                     }
-                    let (pi, ni, _) = kept[i];
+                    let ni = unit_n[i];
+                    if ni.length_squared() < 1e-6 {
+                        return false;
+                    }
+                    let (mut best_dir, mut best_dot) = (0usize, f32::NEG_INFINITY);
+                    for (dir, &d) in dirs26.iter().enumerate() {
+                        let dot = ni.dot(d);
+                        if dot > best_dot {
+                            best_dot = dot;
+                            best_dir = dir;
+                        }
+                    }
+                    let cp75 = cone_p75[best_dir];
+                    if cp75 <= SPARSE_CONE_RATIO * global_med || *m > cp75 * (limit / global_med) {
+                        return false;
+                    }
+                    let pi = kept[i].0;
                     let mut n_means = Vec::with_capacity(nbrs.len());
                     let mut slopes = Vec::with_capacity(nbrs.len());
                     for &j in nbrs {
-                        let (pj, nj, _) = kept[j];
+                        let pj = kept[j].0;
+                        let nj = unit_n[j];
                         if nj.dot(ni) > SAME_FACING_COS {
                             let d = pj - pi;
                             let len = d.length();
@@ -230,7 +287,7 @@ pub fn merge(inputs: &[MergeInput], config: &MergeConfig) -> MergeResult {
                     }
                     n_means.sort_by(f32::total_cmp);
                     let local_med = n_means[n_means.len() / 2];
-                    *m <= LOCAL_RATIO * local_med
+                    local_med > SPARSE_LOCAL_RATIO * global_med && *m <= LOCAL_RATIO * local_med
                 })
                 .collect();
             let before = kept.len();
@@ -362,5 +419,37 @@ mod tests {
             assert!(floating_kept * 20 <= floating.len(), "{floating_kept}/{} floating strays survived", floating.len());
             assert!(behind_kept * 20 <= behind.len(), "with_floating={with_floating}: {behind_kept}/{} behind-surface strays survived", behind.len());
         }
+    }
+
+    #[test]
+    fn uniform_sheet_rim_is_not_rescued() {
+        // Uniform flat sheet (0.5 mm pitch, facing +Z): edge/corner points only have half-disk
+        // neighbours so their mean kNN distance exceeds mu + 3*sd. The directional-cone rule must
+        // not loosen the global threshold for them.
+        let mut pts = Vec::new();
+        for ix in 0..80 {
+            for iy in 0..80 {
+                pts.push((Vec3::new(ix as f32 * 0.5, iy as f32 * 0.5, 0.0), Vec3::Z, 3));
+            }
+        }
+        let cfg = MergeConfig { pitch_mm: 0.25, outliers: Some((12, 3.0)), ..MergeConfig::default() };
+        let res = merge(&[MergeInput { points: pts.clone(), weight: 3.0 }], &cfg);
+
+        // Compute the exact global mu + 3*sd outlier count on the same cloud.
+        let index = Index::new(pts.iter().map(|f| f.0).collect());
+        let mean: Vec<f32> = pts
+            .iter()
+            .map(|&(p, _, _)| {
+                let nn = index.nearest_n(p, 13);
+                nn.iter().skip(1).map(|&(d2, _)| d2.sqrt()).sum::<f32>() / 12.0
+            })
+            .collect();
+        let mu = mean.iter().sum::<f32>() / mean.len() as f32;
+        let sd = (mean.iter().map(|m| (m - mu) * (m - mu)).sum::<f32>() / mean.len() as f32).sqrt();
+        let global_outliers = mean.iter().filter(|&&m| m > mu + 3.0 * sd).count();
+
+        eprintln!("uniform_sheet_rim: merge outliers={} global_outliers={global_outliers}", res.outliers);
+        assert!(global_outliers > 0, "expected uniform sheet rim points above global limit");
+        assert_eq!(res.outliers, global_outliers, "directional-cone rule should not rescue uniform sheet rim points");
     }
 }
