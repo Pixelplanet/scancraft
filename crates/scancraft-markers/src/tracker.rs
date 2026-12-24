@@ -1347,6 +1347,7 @@ impl MarkerTracker {
             &positions,
             &world,
             &m,
+            &self.observations,
         );
         let off = |g: &Transform, frames: u64| {
             m.transform.translation.distance(g.translation) > self.config.matching.guess_gate_mm * frames as f32
@@ -1603,6 +1604,7 @@ fn repair_contradicted(
     positions: &[Vec3],
     world: &[Vec3],
     m: &RigidMatch,
+    observations: &SharedObservations,
 ) {
     if !config.record_observations || m.pairs.is_empty() {
         return;
@@ -1683,6 +1685,23 @@ fn repair_contradicted(
                     "marker tracking: map entry {id} contradicted {} frames in a row while the others agree: placed again from its last observations (shift {shift:.2} mm)",
                     entry.count
                 );
+            }
+            // The entry starts a fresh list of observations: the recorded observations from
+            // before the re-placement measured the old (contradicted) place and would pull the
+            // final refinement back towards it (measured on the simulator's orbit, 2026-12-24:
+            // 5 old observations at 0.9-4.1 mm residual survived round 0, which has no outlier
+            // rejection, and left the entry between the two places). The contradicting frames
+            // themselves were not recorded (their fit was not fixed-quality), so the entry's
+            // observations restart with the next recorded frame.
+            let mut recorded = observations.lock().unwrap_or_else(|e| e.into_inner());
+            let mut removed = 0usize;
+            for f in recorded.iter_mut() {
+                let before = f.markers.len();
+                f.markers.retain(|(mid, _)| *mid != id);
+                removed += before - f.markers.len();
+            }
+            if removed > 0 {
+                log::info!("marker tracking: map entry {id} re-placed: {} old observations dropped", removed);
             }
             contradicted.remove(&id);
         }
@@ -3084,6 +3103,7 @@ pub(crate) mod tests {
         }
         let cfg = MarkerTrackerConfig { record_observations: true, ..Default::default() };
         let mut contradicted = std::collections::HashMap::new();
+        let obs: SharedObservations = Default::default();
 
         // Each frame: the sensor moved, the five good markers fit perfectly, the bad entry is
         // 3 mm off under the fit. The fit transform is the truth (the good majority anchors it).
@@ -3102,7 +3122,7 @@ pub(crate) mod tests {
             let rms = ((5.0 * 0.01f32.powi(2) + 3.0f32.powi(2)) / 6.0).sqrt();
             let m = RigidMatch { transform: truth, pairs, rms_mm: rms };
             let world_positions = map.positions();
-            repair_contradicted(&cfg, &mut contradicted, &mut map, &positions, &world_positions, &m);
+            repair_contradicted(&cfg, &mut contradicted, &mut map, &positions, &world_positions, &m, &obs);
         }
 
         // After 3+ contradictions the entry was placed again from the observations: each frame
@@ -3130,6 +3150,7 @@ pub(crate) mod tests {
         }
         let cfg = MarkerTrackerConfig { record_observations: false, ..Default::default() };
         let mut contradicted = std::collections::HashMap::new();
+        let obs: SharedObservations = Default::default();
         for frame in 0..5u64 {
             let truth = Transform::from_rotation_translation(
                 glam::Quat::from_rotation_z(0.01 * frame as f32),
@@ -3141,7 +3162,7 @@ pub(crate) mod tests {
             let rms = ((5.0 * 0.01f32.powi(2) + 3.0f32.powi(2)) / 6.0).sqrt();
             let m = RigidMatch { transform: truth, pairs, rms_mm: rms };
             let world_positions = map.positions();
-            repair_contradicted(&cfg, &mut contradicted, &mut map, &positions, &world_positions, &m);
+            repair_contradicted(&cfg, &mut contradicted, &mut map, &positions, &world_positions, &m, &obs);
         }
         let entry5 = map.get(5).expect("entry 5");
         assert!((entry5.pos().distance(world[5]) - 3.0).abs() < 0.01, "entry 5 moved without record_observations");
