@@ -735,6 +735,8 @@ pub struct ScanCraftApp {
     pub connection: Option<Connection>,
     /// Stop / disconnect tasks of `disconnect()`; `shutdown()` waits for them.
     pub(crate) disconnecting: Vec<tokio::task::JoinHandle<()>>,
+    /// The scanner stops that run.
+    pub(crate) stops: crate::session_close::ScannerStops,
     /// Scanner Wi-Fi form of the Connect stage (`scanner_wifi.rs`).
     pub scanner_wifi: crate::scanner_wifi::ScannerWifi,
     pub scan_config: ScanConfig,
@@ -1203,6 +1205,7 @@ impl ScanCraftApp {
             connecting: false,
             connection: None,
             disconnecting: Vec::new(),
+            stops: Default::default(),
             scanner_wifi: Default::default(),
             scan_config,
             motion_override: None,
@@ -1829,10 +1832,10 @@ impl ScanCraftApp {
         self.stop_scan();
         if let Some(conn) = self.connection.take() {
             let tx = self.dev_tx.clone();
+            let stop = self.stops.begin();
             let handle = self.rt.spawn(async move {
-                let mut dev = conn.device.lock().await;
-                let _ = dev.stop_scan().await;
-                let _ = dev.disconnect().await;
+                stop.disconnect(&mut **conn.device.lock().await).await;
+                drop(stop);
                 let _ = tx.send(DeviceEvent::Disconnected).await;
             });
             self.disconnecting.retain(|h| !h.is_finished());
@@ -1946,6 +1949,7 @@ impl ScanCraftApp {
         let completed = Arc::clone(&self.preview_stop_completed);
         if let Some(conn) = &self.connection {
             let device = conn.device.clone();
+            let stop = self.stops.begin();
             #[cfg(test)]
             let stop_delay = self.preview_stop_delay;
             self.rt.spawn(async move {
@@ -1963,6 +1967,7 @@ impl ScanCraftApp {
                 {
                     return;
                 }
+                let _stop = stop;
                 let _ = dev.stop_preview().await;
                 completed.fetch_max(generation, Ordering::SeqCst);
                 log::info!("live preview: stopped {} ms after the stop was asked (waited {} ms for the scanner)", asked.elapsed().as_millis(), locked.as_millis());
@@ -2765,8 +2770,10 @@ impl ScanCraftApp {
         if let Some(conn) = &self.connection {
             let device = conn.device.clone();
             let tx = self.dev_tx.clone();
+            let stop = self.stops.begin();
             self.rt.spawn(async move {
                 let _ = device.lock().await.stop_scan().await;
+                drop(stop);
                 let _ = tx.send(DeviceEvent::ScanStopped).await;
             });
         } else {
@@ -3170,10 +3177,12 @@ impl ScanCraftApp {
                         self.param_sender.clear();
                         if let Some(conn) = &self.connection {
                             let device = conn.device.clone();
+                            let stop = self.stops.begin();
                             self.rt.spawn(async move {
                                 // No ScanStopped: the capture is over, and a second one would
                                 // end a capture that has started since.
                                 let _ = device.lock().await.stop_scan().await;
+                                drop(stop);
                             });
                         }
                         let kept = if kept_empty { "no points; the pass is kept for its raw recording".to_string() } else { format!("{} kept", point_count(points)) };
@@ -3338,7 +3347,7 @@ impl ScanCraftApp {
         if self.passes.iter().any(|p| p.layer.pending_colour.is_some()) || self.stream_start.is_some() || self.preview_starting || self.connecting || self.discovering || self.busy.is_some() || self.view_follow.easing() {
             return Some(ANIMATION_FRAME);
         }
-        if self.capture != Capture::Idle || self.previewing {
+        if self.capture != Capture::Idle || self.previewing || self.stops.running() {
             return Some(STREAM_WATCHDOG);
         }
         None
@@ -5844,13 +5853,13 @@ impl ScanCraftApp {
     /// Hardware safety: stop the device on exit, bounded so a wedged device cannot hang exit.
     pub fn shutdown(&mut self) {
         if let Some(task) = self.begin_shutdown(Arc::default()) {
-            let _ = self.rt.block_on(async { tokio::time::timeout(SHUTDOWN_WAIT + REMOVE_WAIT, task).await });
+            let _ = self.rt.block_on(async { tokio::time::timeout(crate::session_close::SCANNER_STOP_WAIT + REMOVE_WAIT, task).await });
         }
     }
 
     /// Starts what quitting has to do and may take seconds: every tab is closed (locks released
-    /// at once), then in the background the scanner is stopped and let go (bounded by
-    /// [`SHUTDOWN_WAIT`], so a wedged device cannot hang the quit) and the working folders are
+    /// at once), then in the background the scanner is stopped and let go (bounded by [`crate::session_close::SCANNER_STOP_WAIT`],
+    /// so a wedged device cannot hang the quit) and the working folders are
     /// removed (the user saved or chose to quit without saving). `step` says what it is doing,
     /// for the window shown meanwhile. `None`: nothing to wait for.
     pub fn begin_shutdown(&mut self, step: Arc<std::sync::Mutex<&'static str>>) -> Option<tokio::task::JoinHandle<()>> {
@@ -5864,11 +5873,12 @@ impl ScanCraftApp {
         // Disconnects started earlier (`disconnect()`) are waited for too, inside the same bound.
         let pending = std::mem::take(&mut self.disconnecting);
         let conn = self.connection.take();
-        let scanner = conn.is_some() || pending.iter().any(|h| !h.is_finished());
+        let scanner = conn.is_some() || pending.iter().any(|h| !h.is_finished()) || self.stops.running();
         if !scanner && staging.is_empty() {
             return None;
         }
         let say = move |s: &'static str| *step.lock().unwrap() = s;
+        let quit = self.stops.quit(conn);
         Some(self.rt.spawn(async move {
             if scanner {
                 say("Stopping the scanner and closing the connection");
@@ -5876,16 +5886,8 @@ impl ScanCraftApp {
                     for h in pending {
                         let _ = h.await;
                     }
-                    if let Some(conn) = conn {
-                        let mut dev = conn.device.lock().await;
-                        let _ = dev.stop_scan().await;
-                        let _ = dev.stop_preview().await;
-                        let _ = dev.disconnect().await;
-                    }
                 };
-                if tokio::time::timeout(SHUTDOWN_WAIT, stop).await.is_err() {
-                    log::warn!("Scanner shutdown timed out; the device may still be streaming");
-                }
+                quit.stop_all(stop).await;
             }
             if !staging.is_empty() {
                 say("Removing the working files");
@@ -5897,10 +5899,6 @@ impl ScanCraftApp {
 
 /// How long quitting waits for the working folders to be removed after the scanner stop.
 pub(crate) const REMOVE_WAIT: Duration = Duration::from_secs(30);
-
-/// How long quitting waits for the scanner's stop sequence (emitters off, streams closed): the USB
-/// stop alone may wait up to 6 s for its reader threads, plus a few shell round trips.
-pub(crate) const SHUTDOWN_WAIT: Duration = Duration::from_secs(8);
 
 /// The raw recordings in the pass folders of `dir` (a staging folder): (path, size).
 pub(crate) fn raw_files_in(dir: &std::path::Path) -> Vec<(std::path::PathBuf, u64)> {

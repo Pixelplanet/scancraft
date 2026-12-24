@@ -43,7 +43,7 @@
 //! - `WM_ENDSESSION` (TRUE, no `ENDSESSION_CLOSEAPP`: the logoff or shutdown goes ahead, also after
 //!   "Shut down anyway"): Windows ends the process as soon as the message returns, so a running
 //!   capture or preview is stopped right there, through the same stop as the app's quit
-//!   (`stop_scan`, `stop_preview`, `disconnect`, at most 8 s, the quit's `SHUTDOWN_WAIT`: [`SessionClose::set_scanner_stop`]).
+//!   ([`ScannerStops`], at most [`SCANNER_STOP_WAIT`]: [`SessionClose::set_scanner_stop`]).
 //! - `WM_ENDSESSION` (TRUE, `ENDSESSION_CLOSEAPP`): the app quits through its normal quit path
 //!   ([`SessionClose::take_end_requested`]); a quit never confirms itself while a capture runs
 //!   (`quit_without_saving`), and if something changed since the query the live state decides
@@ -52,8 +52,8 @@
 //! **What stays unprotected.** A forced logoff or shutdown (`EWX_FORCE`, "Shut down anyway" on
 //! Windows' screen, `ENDSESSION_CRITICAL` when the battery runs out) ends the process whatever the
 //! app answers: unsaved changes are lost. The scanner is stopped in `WM_ENDSESSION` when Windows
-//! sends it (it does for "Shut down anyway"); a stop that takes longer than 8 s, or an end without
-//! that message, still cuts the stream off. A logoff the app agreed to (clean, idle) ends the
+//! sends it (it does for "Shut down anyway"); a stop that takes longer than Windows waits for the
+//! message, or an end without that message, still cuts the stream off. A logoff the app agreed to (clean, idle) ends the
 //! process right after `WM_ENDSESSION` returns, without the app's `on_exit`: nothing is lost, but
 //! locks and the working folders of open bundles stay behind (the next start cleans them up: a
 //! working folder with no changed files is removed quietly). A background operation that is
@@ -72,8 +72,12 @@
 //! The main window still handles `WM_CLOSE` itself, so an unsaved project is never closed
 //! without the question, however the close was asked for.
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+use crate::model::{Connection, SharedDevice};
+use scancraft_driver::ScannerDevice;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// What the app is doing, as far as ending it is concerned (published every frame).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -82,7 +86,7 @@ pub struct AppState {
     pub dirty: bool,
     /// A capture runs (starting, running, paused or stopping).
     pub capture: bool,
-    /// The scanner streams a preview, or one is starting.
+    /// The scanner streams a preview, one is starting, or a stop still runs.
     pub streaming: bool,
     /// A background operation runs (saving, Make Solid, …).
     pub busy: bool,
@@ -255,6 +259,126 @@ pub fn stop_scanner_now(wparam: usize, lparam: usize, state: AppState) -> bool {
 /// Stops the scanner before Windows ends the process; true when it stopped in time.
 pub type ScannerStop = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// How long quitting (and a session end) waits for the scanner's stop sequence.
+pub const SCANNER_STOP_WAIT: Duration = Duration::from_secs(8);
+
+/// The scanner stops that run in the background.
+#[derive(Default)]
+pub struct ScannerStops {
+    shared: Arc<StopsShared>,
+}
+
+#[derive(Default)]
+struct StopsShared {
+    running: Mutex<Vec<u64>>,
+    next: AtomicU64,
+}
+
+/// The scanner of a connection, as a stop needs it.
+#[derive(Clone)]
+pub struct Scanner {
+    device: SharedDevice,
+}
+
+impl From<&Connection> for Scanner {
+    fn from(conn: &Connection) -> Self {
+        Self { device: conn.device.clone() }
+    }
+}
+
+/// A stop that runs, until this is dropped.
+pub struct RunningStop {
+    shared: Arc<StopsShared>,
+    id: u64,
+}
+
+impl RunningStop {
+    /// Ends whatever `dev` streams and disconnects it.
+    pub async fn disconnect(&self, dev: &mut dyn ScannerDevice) {
+        let _ = dev.stop_scan().await;
+        let _ = dev.stop_preview().await;
+        let _ = dev.disconnect().await;
+    }
+}
+
+impl Drop for RunningStop {
+    fn drop(&mut self) {
+        lock(&self.shared.running).retain(|id| *id != self.id);
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl StopsShared {
+    fn begin(self: &Arc<Self>) -> RunningStop {
+        let id = self.next.fetch_add(1, Ordering::SeqCst);
+        lock(&self.running).push(id);
+        RunningStop { shared: self.clone(), id }
+    }
+}
+
+/// The scanner's part of quitting ([`ScannerStops::quit`]).
+pub struct QuitStop {
+    shared: Arc<StopsShared>,
+    scanner: Option<(SharedDevice, RunningStop)>,
+}
+
+impl QuitStop {
+    /// Stops and disconnects the scanner after `first` and waits for the stops that run, at most
+    /// [`SCANNER_STOP_WAIT`]; true when they ended in time.
+    pub async fn stop_all(self, first: impl Future<Output = ()>) -> bool {
+        let (shared, scanner) = (self.shared, self.scanner);
+        let all = async {
+            first.await;
+            if let Some((device, stop)) = scanner {
+                stop.disconnect(&mut **device.lock().await).await;
+            }
+            while !lock(&shared.running).is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let in_time = tokio::time::timeout(SCANNER_STOP_WAIT, all).await.is_ok();
+        if !in_time {
+            log::warn!("the scanner did not stop within {} s; it may still be streaming", SCANNER_STOP_WAIT.as_secs());
+        }
+        in_time
+    }
+}
+
+/// [`ScannerStops`] for the window procedure.
+#[derive(Clone)]
+pub struct StopsHandle(Arc<StopsShared>);
+
+impl StopsHandle {
+    /// The scanner's part of a quit ([`QuitStop::stop_all`]).
+    pub fn quit(&self, scanner: Option<Scanner>) -> QuitStop {
+        QuitStop { shared: self.0.clone(), scanner: scanner.map(|s| (s.device, self.0.begin())) }
+    }
+}
+
+impl ScannerStops {
+    /// A stop that starts now; it runs until the returned value is dropped.
+    pub fn begin(&self) -> RunningStop {
+        self.shared.begin()
+    }
+
+    /// Whether a stop still runs.
+    pub fn running(&self) -> bool {
+        !lock(&self.shared.running).is_empty()
+    }
+
+    /// [`StopsHandle::quit`].
+    pub fn quit(&self, conn: Option<Connection>) -> QuitStop {
+        self.handle().quit(conn.as_ref().map(Scanner::from))
+    }
+
+    pub fn handle(&self) -> StopsHandle {
+        StopsHandle(self.shared.clone())
+    }
+}
+
 /// A change of the shutdown block reason: `Some(new)` (`None` inside: remove it) or nothing.
 pub fn block_change(current: Option<Hold>, wanted: Option<Hold>) -> Option<Option<Hold>> {
     match current {
@@ -353,7 +477,7 @@ impl SessionClose {
 
     /// Runs the scanner stop (no lock held while it runs; a panic in it is caught: this runs in
     /// the window procedure). `None` when no stop is set.
-    fn stop_scanner(&self) -> Option<bool> {
+    pub(crate) fn stop_scanner(&self) -> Option<bool> {
         let stop = self.scanner_stop.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
         Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stop())).unwrap_or(false))
     }
@@ -467,7 +591,7 @@ impl SessionClose {
         if stop_scanner_now(wparam, lparam, state) {
             match self.stop_scanner() {
                 Some(true) => log::info!("session end: the scanner was stopped before Windows ends the process"),
-                Some(false) => log::warn!("session end: the scanner did not stop within 8 s; it may still be streaming"),
+                Some(false) => log::warn!("session end: the scanner did not stop in time; it may still be streaming"),
                 None => log::warn!("session end: no scanner stop is set"),
             }
         }

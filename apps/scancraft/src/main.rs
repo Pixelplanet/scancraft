@@ -193,26 +193,17 @@ fn native_options(backends: wgpu::Backends) -> eframe::NativeOptions {
     options
 }
 
-/// Stops `device` the way the app's quit does (`ScanCraftApp::shutdown`: stop the scan and the
-/// preview, disconnect; at most `app::SHUTDOWN_WAIT`, which covers the USB reader's stop), from the window procedure when Windows ends the session.
-/// Holds only a runtime handle, never the runtime: dropping the runtime at the end of `main` must
-/// still wait for running jobs (a save).
-fn scanner_stop(device: crate::model::SharedDevice, rt: tokio::runtime::Handle) -> session_close::ScannerStop {
+/// Stops the scanner the way the app's quit does ([`session_close::QuitStop`]: `scanner` is
+/// stopped and disconnected, running stops waited for), from the window procedure when
+/// Windows ends the session. Holds only a runtime handle, never the runtime: dropping the runtime
+/// at the end of `main` must still wait for running jobs (a save).
+fn scanner_stop(stops: session_close::StopsHandle, scanner: Option<session_close::Scanner>, rt: tokio::runtime::Handle) -> session_close::ScannerStop {
     Arc::new(move || {
         if tokio::runtime::Handle::try_current().is_ok() {
             log::warn!("session end: cannot stop the scanner from inside the async runtime");
             return false;
         }
-        let device = device.clone();
-        rt.block_on(async move {
-            let stop = async move {
-                let mut dev = device.lock().await;
-                let _ = dev.stop_scan().await;
-                let _ = dev.stop_preview().await;
-                let _ = dev.disconnect().await;
-            };
-            tokio::time::timeout(crate::app::SHUTDOWN_WAIT, stop).await.is_ok()
-        })
+        rt.block_on(stops.quit(scanner.clone()).stop_all(async {}))
     })
 }
 
@@ -294,7 +285,7 @@ impl ScanCraft {
         session_close::AppState {
             dirty: self.app.any_dirty(),
             capture: self.app.capture != Capture::Idle,
-            streaming: self.app.previewing || self.app.preview_starting,
+            streaming: self.app.previewing || self.app.preview_starting || self.app.stops.running(),
             busy: self.app.busy.is_some(),
         }
     }
@@ -348,7 +339,7 @@ impl ScanCraft {
     /// once it has ended.
     fn quitting_window(&mut self, ctx: &egui::Context) {
         let Some(q) = &self.quitting else { return };
-        let done = q.task.is_finished() || q.started.elapsed() > app::SHUTDOWN_WAIT + app::REMOVE_WAIT;
+        let done = q.task.is_finished() || q.started.elapsed() > session_close::SCANNER_STOP_WAIT + app::REMOVE_WAIT;
         let step = *q.step.lock().unwrap();
         let t = scancraft_ui::theme::Tokens::get();
         egui::Modal::new(egui::Id::new("quitting_modal")).frame(egui::Frame::NONE.fill(t.dialog_bg).corner_radius(t.radius_xl).inner_margin(egui::Margin::same(t.space_12 as i8))).show(ctx, |ui| {
@@ -389,15 +380,19 @@ impl ScanCraft {
     }
 
     /// Keeps the session-end scanner stop on the current connection (`session_close`): set when
-    /// the app connects, changed when it connects to another scanner, removed when it
-    /// disconnects.
+    /// the app connects, changed when it connects to another scanner, removed when it has
+    /// disconnected and no stop runs any more.
     fn track_scanner_stop(&mut self) {
-        let device = self.app.connection.as_ref().map(|c| c.device.clone());
-        let key = device.as_ref().map_or(0, |d| Arc::as_ptr(d) as *const () as usize);
+        let conn = &self.app.connection;
+        let key = match conn {
+            Some(c) => Arc::as_ptr(&c.device) as *const () as usize,
+            None if self.app.stops.running() => 1,
+            None => 0,
+        };
         if key != self.scanner_stop_for {
             self.scanner_stop_for = key;
             let handle = self.app.rt.handle().clone();
-            self.session_close.set_scanner_stop(device.map(|d| scanner_stop(d, handle)));
+            self.session_close.set_scanner_stop((key != 0).then(|| scanner_stop(self.app.stops.handle(), conn.as_ref().map(Into::into), handle)));
         }
     }
 
@@ -593,7 +588,7 @@ impl eframe::App for ScanCraft {
         // A quit whose background part is still running (the window was closed another way)
         // gets the rest of its bounded wait.
         if let Some(q) = self.quitting.take() {
-            let left = (app::SHUTDOWN_WAIT + app::REMOVE_WAIT).saturating_sub(q.started.elapsed());
+            let left = (session_close::SCANNER_STOP_WAIT + app::REMOVE_WAIT).saturating_sub(q.started.elapsed());
             let _ = self.app.rt.block_on(async { tokio::time::timeout(left, q.task).await });
         }
         self.app.shutdown();
@@ -743,6 +738,171 @@ mod test_frame {
         out.textures_delta.clear();
         out
     }
+}
+
+#[cfg(test)]
+#[path = "../../../crates/scancraft-driver-revopoint/src/fake_http.rs"]
+mod fake_http;
+
+/// The real main loop on the POP 4 driver and a fake scanner: starting, stopping and closing
+/// (`docs/reports/2026-12-23-audit-device.md`).
+#[cfg(test)]
+mod scanner_tests {
+    use super::*;
+    use crate::fake_http::{full_field_packet, FakeScanner, Fault, When, CLOSED, OPEN};
+    use scancraft_driver_revopoint::RevopointDevice;
+    use std::time::{Duration, Instant};
+
+    const LIGHT_ON: &str = "0xb04 1";
+    const LIGHT_OFF: &str = "0xb04 0";
+
+    /// The app's window without a window system: `ui` once a frame, close requests as eframe
+    /// handles them.
+    struct Window {
+        main: ScanCraft,
+        ctx: egui::Context,
+        fake: Arc<FakeScanner>,
+        dir: std::path::PathBuf,
+        lock: std::path::PathBuf,
+        close_asked: bool,
+        closed: bool,
+        /// Between two frames.
+        pace: Duration,
+    }
+
+    impl Window {
+        /// Connected to a scanner whose first frame comes after `first_frame`; the live preview is
+        /// about to start on its own.
+        fn new(name: &str, first_frame: Duration) -> Window {
+            Self::with(name, first_frame, Duration::from_millis(80))
+        }
+
+        fn with(name: &str, first_frame: Duration, every: Duration) -> Window {
+            let fake = FakeScanner::start(first_frame, every, full_field_packet(), Vec::new());
+            let dir = std::env::temp_dir().join(format!("scancraft-closing-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let rt = Arc::new(Runtime::new().unwrap());
+            let mut app = ScanCraftApp::new(rt, app::StartConnection::None, None);
+            app.prefs.work_root = Some(dir.join("work"));
+            app.min_free_to_record = (200 << 20, 100 << 20);
+            app.no_auto_preview = false;
+            let main = ScanCraft {
+                app,
+                script: None,
+                handovers: None,
+                closing: None,
+                session_close: session_close::SessionClose::new(),
+                close_when_idle: false,
+                scanner_stop_for: 0,
+                quitting: None,
+                shut_down: false,
+            };
+            let lock = dir.join("scanner.lock");
+            let ctx = egui::Context::default();
+            scancraft_ui::theme::apply(&ctx);
+            let mut w = Window { main, ctx, fake: Arc::new(fake), dir, lock, close_asked: false, closed: false, pace: Duration::from_millis(5) };
+            let dev = w.device();
+            w.main.app.connect_device(Box::new(dev), "revopoint");
+            w.until("the connection", 30, |w| w.main.app.connection.is_some());
+            w
+        }
+
+        /// One more connection to the fake scanner.
+        fn device(&self) -> RevopointDevice {
+            let mut dev = self.main.app.rt.block_on(RevopointDevice::new_wifi(&self.fake.addr, "D00000000B0S00E1B".into())).expect("the fake scanner connects");
+            dev.set_lock_path(self.lock.clone());
+            dev
+        }
+
+        fn frame(&mut self) {
+            let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))), ..Default::default() };
+            let closing = std::mem::take(&mut self.close_asked);
+            if closing {
+                input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+            }
+            let mut frame = eframe::Frame::_new_kittest();
+            let main = &mut self.main;
+            let out = test_frame::run_ui(&self.ctx, input, |ui| eframe::App::ui(main, ui, &mut frame));
+            let commands: Vec<_> = out.viewport_output.into_values().flat_map(|v| v.commands).collect();
+            self.close_asked = commands.contains(&egui::ViewportCommand::Close);
+            if closing && !commands.contains(&egui::ViewportCommand::CancelClose) {
+                self.closed = true;
+                eframe::App::on_exit(&mut self.main);
+            }
+        }
+
+        fn until(&mut self, what: &str, secs: u64, done: impl Fn(&Window) -> bool) {
+            let t = Instant::now();
+            while !done(self) {
+                assert!(t.elapsed() < Duration::from_secs(secs), "timed out waiting for {what}; status: {}\n{}", self.main.app.status, self.fake.text(0));
+                self.frame();
+                std::thread::sleep(self.pace);
+            }
+        }
+
+        fn frames(&mut self, time: Duration) {
+            let t = Instant::now();
+            while t.elapsed() < time {
+                self.frame();
+                std::thread::sleep(self.pace);
+            }
+        }
+
+        /// A capture that has got frames.
+        fn capture(&mut self) {
+            self.until("the live preview", 30, |w| w.main.app.previewing);
+            self.main.app.start_scan();
+            self.until("a capture with points", 30, |w| w.main.app.capture == Capture::Running && w.main.app.passes.iter().any(|p| p.layer.len() > 0));
+        }
+
+        /// The program has ended: nothing of it is left on the scanner, every stream was ended by
+        /// a stop.
+        fn assert_all_ended(&self) {
+            let log = self.fake.text(0);
+            assert!(self.fake.wait_closed(Duration::from_secs(2)), "a stream is still open\n{log}");
+            assert!(!self.lock.exists(), "the scanner lock is left behind");
+            assert!(!self.main.app.stops.running(), "a stop still runs");
+        }
+    }
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Time of the last entry with `text`.
+    fn last(fake: &FakeScanner, text: &str) -> Option<u64> {
+        fake.since(0).iter().rfind(|e| e.what.contains(text)).map(|e| e.ms)
+    }
+
+    /// Finding 9: with the preview's stop still under way, a logoff found nothing to stop and
+    /// Windows ended the program in the middle of it; the same after Disconnect.
+    #[test]
+    fn a_session_end_waits_for_stops_that_still_run() {
+        for disconnect in [false, true] {
+            let mut w = Window::new(if disconnect { "logoff-disconnect" } else { "logoff-stop" }, Duration::from_millis(50));
+            w.until("the live preview", 30, |w| w.main.app.previewing);
+            w.fake.arm(When::Matching("0x483".into()), Fault::Late(Duration::from_millis(700)));
+            if disconnect {
+                w.main.app.disconnect();
+            } else {
+                w.main.app.stop_preview();
+            }
+            w.frame();
+            assert!(w.main.session_state().streaming, "a stop runs: Windows' question finds a stream to stop");
+            assert!(w.fake.open() > 0, "the stop is still at its first message");
+            // What the window procedure does in WM_ENDSESSION.
+            assert_eq!(w.main.session_close.stop_scanner(), Some(true));
+            assert!(w.fake.open() == 0 && w.fake.got(0, "close_stream_all"), "{}", w.fake.text(0));
+            w.fake.disarm();
+            w.close_asked = true;
+            w.until("the end", 30, |w| w.closed);
+            w.assert_all_ended();
+        }
+    }
+
 }
 
 #[cfg(test)]
