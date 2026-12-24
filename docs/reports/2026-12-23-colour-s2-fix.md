@@ -5,8 +5,8 @@ The joint fit (`anchor,edge,joint`) stays **off by default**, and `fit_weight` s
 scanner and none of the owner's recordings were available.
 
 "Lost" is a frame without a pose; "fused wrong" is a frame that went into the model more than 5 mm (at the
-object) or more than 3 degrees off the truth; "before" is the branch as the review saw it (`6a9d602`), run by
-the same harness on the same frames.
+object) or more than 3 degrees off the truth; "before" is the reviewed code merged with
+`origin/dev` (`96297e3`), run by the same harness on the same frames (`452b16b`).
 
 ## 1. In short
 
@@ -20,7 +20,7 @@ the same harness on the same frames.
 - A new cause of the short turn was found and fixed: the 3D points of the colour features stood 0.3-0.8 mm in
   front of the surface. The drift is about half of what it was.
 - Off and `anchor,edge` are bit-identical to `origin/dev`.
-- 24 new random passes (seeds 701-724, run once on the final rules): lost frames 449 -> 194 (weight 3: 451 -> 195), fused wrong
+- 24 new random passes (seeds 701-724, settings written down before the first run): lost frames 449 -> 194 (weight 3: 451 -> 195), fused wrong
   342 -> 158 (371 -> 131). What is still wrong is slow drift, not a jump. It is not better everywhere: five far passes
   (310-350 mm) that used to be lost now run on and drift, with 1-35 frames fused wrong each.
 - **Failed:** measure 7 (four of the 36 held-out passes lose 1-5 frames more, one at weight 3 loses 32), measure 5
