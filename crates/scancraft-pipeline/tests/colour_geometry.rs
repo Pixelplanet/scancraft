@@ -16,7 +16,7 @@ use colour_metrics::{compose, compute, match_runs, object_errors, FrameRec, Metr
 use glam::Quat;
 use scancraft_core::Transform;
 use scancraft_color::{AcceptKind, ColorTrackCounters};
-use scancraft_driver::mock::{MockDevice, MockMotion, TurnProfile, WeakTexture};
+use scancraft_driver::mock::{MockDevice, MockMotion, MockShape, TurnProfile, WeakTexture};
 use scancraft_driver::{LightSource, ScanConfig, TrackingMode, TurntableMode};
 use scancraft_pipeline::color::ColourEstimatorStats;
 use scancraft_pipeline::{pipeline_with, ColourGeometryOptions, DepthSource, FrameGeometry, PipelineOptions, TurntableState};
@@ -93,6 +93,10 @@ struct Tweak {
     colour_gap: u64,
     /// Another limit for the visibility conflict than the tracker's.
     conflict: Option<f32>,
+    /// Frames of the pass (bit n: frame n) in which a hand covers the view: a plain, near, flat surface.
+    covered: u128,
+    /// The same, but too near for any depth.
+    blank: u128,
 }
 
 struct SceneRun {
@@ -422,6 +426,12 @@ fn run_scene_from(spec: &SceneSpec, options: &PipelineOptions, at_truth: bool) -
         }
         if spec.tweak.colour_gap > 0 && (i - spec.tweak.first) % spec.tweak.colour_gap == 0 {
             frame.color = None;
+        }
+        let hidden = |frames: u128| frames >> (i - spec.tweak.first).min(127) & 1 == 1;
+        if hidden(spec.tweak.covered | spec.tweak.blank) {
+            let mm = if hidden(spec.tweak.blank) { 0.0 } else { spec.near + 20.0 };
+            frame.depth.iter_mut().for_each(|d| d.data.fill((mm / d.scale_mm) as u16));
+            frame.color.iter_mut().for_each(|c| c.image.data.fill(20));
         }
         let truth = MockDevice::scan_truth(&spec.config, &spec.motion, i);
         scancraft_core::prof::take_report(); // clear anything the frame render left
@@ -1362,10 +1372,10 @@ fn cg_texture_tuning() {
 /// azimuths at two heights on its surface (radius ~35 at z 30 and 80; mock.rs `vase_radius` gives
 /// 32 +- 9 around z 55 over a height of [0, 115]).
 fn vase_points(spec: &SceneSpec) -> [[f32; 3]; 8] {
-    let [x, y] = spec.motion.vase_offset_mm;
+    let ([x, y], scale) = (spec.motion.vase_offset_mm, spec.motion.part.scale);
     std::array::from_fn(|i| {
         let (dx, dy) = [(35.0, 0.0), (0.0, 35.0), (-35.0, 0.0), (0.0, -35.0)][i % 4];
-        [x + dx, y + dy, if i < 4 { 30.0 } else { 80.0 }]
+        [x + dx * scale, y + dy * scale, if i < 4 { 30.0 } else { 80.0 } * scale]
     })
 }
 
@@ -1707,7 +1717,10 @@ fn cg_missing_colour_frames() {
 /// `+key=value`: `deg` (turn a frame), `dist` (camera, mm), `off` (vase off the axis, mm), `noise` (depth, mm),
 /// `clutter` (0/1), `repeat` (print repeats every so many cells), `cell` (mm), `contrast`, `cut` (depth reads 0 beyond, mm),
 /// `first` (frames left out before the pass), `gap` (every so many frames without colour), `conflict` (the
-/// tracker's limit for the visibility conflict).
+/// tracker's limit for the visibility conflict), `run` and `stop` (frames it turns and then stands still), `covered`
+/// (frames in which a hand covers the view, `12-13,16-17`), `blank` (the same, without depth), `shape` (0 vase, 1 cylinder, 2 box), `scale` (its
+/// size), `printed` (degrees of it that carry the print), `around` (1: the print repeats around only), `desk` (contrast
+/// of a print on the desk).
 fn scene_named(name: &str, frames: Option<u64>) -> SceneSpec {
     let n = |default: u64| frames.unwrap_or(default);
     let mut parts = name.split('+');
@@ -1743,8 +1756,17 @@ fn scene_named(name: &str, frames: Option<u64>) -> SceneSpec {
     };
     for part in parts {
         let (key, value) = part.split_once('=').expect("key=value");
-        let v: f32 = value.parse().expect("a number");
         let m = &mut spec.motion;
+        if key == "covered" || key == "blank" {
+            let frames = if key == "blank" { &mut spec.tweak.blank } else { &mut spec.tweak.covered };
+            for range in value.split(',') {
+                let (a, b) = range.split_once('-').unwrap_or((range, range));
+                let frame = |t: &str| t.parse::<u32>().expect("a frame");
+                (frame(a)..=frame(b)).for_each(|i| *frames |= 1 << i);
+            }
+            continue;
+        }
+        let v: f32 = value.parse().expect("a number");
         match key {
             "deg" => m.turntable_step_rad = v.to_radians(),
             "dist" => {
@@ -1761,6 +1783,15 @@ fn scene_named(name: &str, frames: Option<u64>) -> SceneSpec {
             "first" => spec.tweak.first = v as u64,
             "gap" => spec.tweak.colour_gap = v as u64,
             "conflict" => spec.tweak.conflict = Some(v),
+            "run" | "stop" => {
+                let (run, stop) = if let TurnProfile::StopGo { run, stop } = m.turn_profile { (run, stop) } else { (6, 5) };
+                m.turn_profile = if key == "run" { TurnProfile::StopGo { run: v as u64, stop } } else { TurnProfile::StopGo { run, stop: v as u64 } };
+            }
+            "shape" => m.part.shape = [MockShape::Vase, MockShape::Cylinder, MockShape::Box][v as usize],
+            "scale" => m.part.scale = v,
+            "printed" => m.part.printed_deg = v,
+            "around" => m.part.repeats_around_only = v != 0.0,
+            "desk" => m.part.desk_print = v,
             other => panic!("unknown change {other}"),
         }
     }
