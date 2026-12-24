@@ -1896,6 +1896,11 @@ impl Tracker {
                         if accepted.is_none_or(|(old, oc, ..)| recovery::evidence(&r, c, noise) > recovery::evidence(&old, oc, noise)) {
                             accepted = Some((r, c, false, start));
                         }
+                        // The second start is for a frame that the first one does not explain as
+                        // well as usual, and for a velocity that an uneven interval may spoil.
+                        if self.returns.usual(r.rmse_mm) && self.recent.on_time(self.frame_time_ms) {
+                            break;
+                        }
                         continue;
                     }
                     accepted = Some((r, c, false, start));

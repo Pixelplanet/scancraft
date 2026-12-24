@@ -59,6 +59,14 @@ impl History {
         Some(*dt[..n].select_nth_unstable(n / 2).1)
     }
 
+    /// Whether a frame at `now` comes about as long after the last one as frames usually do.
+    pub(super) fn on_time(&self, now: Option<u64>) -> bool {
+        let (Some(now), Some(dt), Some(&(ms, _))) = (now, self.interval(), self.0.back()) else {
+            return false;
+        };
+        now.saturating_sub(ms).abs_diff(dt) <= dt / 2
+    }
+
     pub(super) fn predict(&self, now: u64, span_len: usize) -> Option<Transform> {
         let &(ms, last) = self.0.back()?;
         let &(first_ms, first) = self.0.get(self.0.len().saturating_sub(span_len))?;
@@ -395,6 +403,12 @@ impl Tracker {
         } else {
             Vec::new()
         };
+        if anywhere && shape.len() < MIN_ALIGN_SURFELS {
+            // No place could be accepted: the frame is flat.
+            search.reason = "flat";
+            search.refuted = vec![false; self.returns.places.len()];
+            return search;
+        }
         let shape_share =
             |points: &[(Vec3, Vec3)], pose| align(points, target, pose, &[gate], 0).inlier_ratio;
         let sample_shape = if anywhere {
@@ -626,6 +640,11 @@ impl Returns {
             self.residuals.pop_front();
         }
         self.residuals.push_back((rmse, count));
+    }
+
+    /// Whether a fit is as good as those of the pass's last frames.
+    pub(super) fn usual(&self, rmse: f32) -> bool {
+        self.residuals.len() >= MIN_SUPPORT_HISTORY && rmse <= self.limit()
     }
 
     fn limit(&self) -> f32 {

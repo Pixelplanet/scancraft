@@ -62,6 +62,11 @@ pub fn align(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, ga
     align_impl(source, target, guess, gates_mm, iterations, false)
 }
 
+/// The coarse gates of [`settled`] look at every second point, but at no fewer than the first and
+/// no more than the second of these. They only bring the frame near enough for the finest gate,
+/// which decides the pose with all of its points.
+const COARSE_POINTS: (usize, usize) = (400, 2000);
+
 /// Geometry-only registration. Budget extra iterations only at the finest
 /// gate, where a premature stop biases the next velocity estimate.
 pub(crate) fn settled(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, gates_mm: &[f32], iterations: usize) -> AlignResult {
@@ -82,8 +87,12 @@ fn align_impl(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, g
         return empty;
     }
 
+    let (few, many) = COARSE_POINTS;
+    let coarse_step = if settle && source.len() >= 2 * few { source.len().div_ceil(many).max(2) } else { 1 };
     for (stage, &gate) in gates_mm.iter().enumerate() {
-        let fine = settle && stage + 1 == gates_mm.len();
+        let last = stage + 1 == gates_mm.len();
+        let step = if last { 1 } else { coarse_step };
+        let fine = settle && last;
         let limit = if fine { iterations.saturating_add(20) } else { iterations };
         let gate_sq = gate * gate;
         // Huber threshold: a fraction of the gate, but never below the sensor noise level.
@@ -92,7 +101,7 @@ fn align_impl(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, g
             let mut ata = [[0.0f64; 6]; 6];
             let mut atb = [0.0f64; 6];
             let mut used = 0usize;
-            for &(p, n_src) in source {
+            for &(p, n_src) in source.iter().step_by(step) {
                 let pw = rot * p.as_dvec3() + trans;
                 let (d_sq, i) = target.nearest(pw.as_vec3());
                 if d_sq > gate_sq {
