@@ -245,7 +245,7 @@ fn case2_joint_trial(map: &mut MarkerMap, frames: &mut [FrameObservation], min_o
         }
         // Without outlier rejection until it converges (capped): every observation counts, so a
         // wrong join shows its misfit instead of throwing it out.
-        let trial = refine_core_full(&mut tm, &mut tf, min_observations, JOIN_CASE2_MAX_ROUNDS, false);
+        let (trial, _) = refine_core_full(&mut tm, &mut tf, min_observations, JOIN_CASE2_MAX_ROUNDS, false);
         // Both sides of every pair ON the joined place: each side's mean residual against the
         // joined entry (observations mapped by the refined poses) must be within
         // JOIN_CASE2_SIDE_MM. A true double has one consistent place, so both sides fit it at
@@ -464,14 +464,16 @@ pub const OUTLIER_MEDIANS: f32 = 4.0;
 /// This is the whole of [`refine_map`] except the double join, split off so [`join_doubles`] can
 /// run trial refinements on copies.
 fn refine_core(map: &mut MarkerMap, frames: &mut [FrameObservation], min_observations: u32, max_iterations: usize) -> RefineReport {
-    refine_core_full(map, frames, min_observations, max_iterations, true)
+    refine_core_full(map, frames, min_observations, max_iterations, true).0
 }
 
 /// [`refine_core`] with the outlier rejection switched off (`reject_outliers` = false): every
 /// observation stays in both steps, so a wrong join cannot look good by throwing its
 /// contradicting observations out — review map-code-5, case 2. The report's `outliers` is 0 and
-/// `rms_after_mm` is the plain RMS over all observations.
-fn refine_core_full(map: &mut MarkerMap, frames: &mut [FrameObservation], min_observations: u32, max_iterations: usize, reject_outliers: bool) -> RefineReport {
+/// `rms_after_mm` is the plain RMS over all observations. Returns the report and the kept flag
+/// of every observation (frame order), so the caller can judge entries by the observations the
+/// refinement actually kept (second review, finding 3).
+fn refine_core_full(map: &mut MarkerMap, frames: &mut [FrameObservation], min_observations: u32, max_iterations: usize, reject_outliers: bool) -> (RefineReport, Vec<Vec<bool>>) {
     let joined = 0;
     let before = map.len();
     map.prune(min_observations);
@@ -582,7 +584,10 @@ fn refine_core_full(map: &mut MarkerMap, frames: &mut [FrameObservation], min_ob
         m.observations = *n;
     }
     map.prune(min_observations);
-    RefineReport { rms_before_mm: rms_before, rms_after_mm: residual(&positions, frames, &kept), iterations, pruned: before - map.len(), outliers, joined, weak_left_out: 0 }
+    (
+        RefineReport { rms_before_mm: rms_before, rms_after_mm: residual(&positions, frames, &kept), iterations, pruned: before - map.len(), outliers, joined, weak_left_out: 0 },
+        kept,
+    )
 }
 
 /// [`refine_core`] with the double join before it: entries that a trial refinement shows to be
@@ -590,7 +595,7 @@ fn refine_core_full(map: &mut MarkerMap, frames: &mut [FrameObservation], min_ob
 /// per sticker and spreads the drift over the whole map, then the joined map is refined.
 pub fn refine_map(map: &mut MarkerMap, frames: &mut [FrameObservation], min_observations: u32, max_iterations: usize) -> RefineReport {
     let (joined, base) = join_doubles(map, frames, min_observations);
-    let mut report = refine_core(map, frames, min_observations, max_iterations);
+    let (mut report, kept) = refine_core_full(map, frames, min_observations, max_iterations, true);
     report.joined = joined;
     if let Some(base) = base {
         // Review map-code-6: with join candidates the first refinement already pruned the
@@ -605,7 +610,7 @@ pub fn refine_map(map: &mut MarkerMap, frames: &mut [FrameObservation], min_obse
     }
     // The weak-entry safety net reports in its own field, not in `pruned` (review map-code-6/
     // map-code-9: doubtful() keeps the meaning it was measured with).
-    report.weak_left_out = prune_weak_entries(map, frames);
+    report.weak_left_out = prune_weak_entries(map, frames, &kept);
     report
 }
 
@@ -631,18 +636,29 @@ const MIN_KEPT_OBSERVATIONS: u32 = 5;
 /// short capture does not lose every sticker. The pruning is skipped when fewer than
 /// [`MIN_MAP_MARKERS`] entries would remain (a usable map must not become none). The median
 /// (not the mean) is used so a few outlier observations of an otherwise good entry (a partly
-/// hidden sticker) do not count. Returns the number of entries removed (reported in
-/// [`RefineReport::weak_left_out`]).
-fn prune_weak_entries(map: &mut MarkerMap, frames: &[FrameObservation]) -> usize {
+/// hidden sticker) do not count.
+///
+/// Second review, finding 3 (2026-12-24): the residuals are judged over the observations the
+/// refinement KEPT (`kept`, from [`refine_core_full`]), not over all raw observations. Before,
+/// an entry with ten clean inliers and seventeen rejected grazing sightings was dropped
+/// because its raw median sat on the outliers; on pose-led laser passes the missing sticker
+/// opened ring gaps up to 9 deg / 43 mm wrong. Returns the number of entries removed (reported
+/// in [`RefineReport::weak_left_out`]).
+fn prune_weak_entries(map: &mut MarkerMap, frames: &[FrameObservation], kept: &[Vec<bool>]) -> usize {
     if map.markers.is_empty() {
         return 0;
     }
-    // Residual of every observation against the refined map (frame poses and positions are
+    debug_assert_eq!(frames.len(), kept.len(), "the kept mask covers every frame");
+    // Residual of every kept observation against the refined map (frame poses and positions are
     // final; the re-anchor moved both, so residuals are unchanged by it).
     let mut all: Vec<f32> = Vec::new();
     let mut per_entry: std::collections::HashMap<u32, Vec<f32>> = std::collections::HashMap::new();
-    for f in frames {
-        for (id, p) in &f.markers {
+    for (f, k) in frames.iter().zip(kept) {
+        debug_assert_eq!(f.markers.len(), k.len(), "the kept mask covers every observation");
+        for ((id, p), keep) in f.markers.iter().zip(k) {
+            if !keep {
+                continue;
+            }
             if let Some(mk) = map.get(*id) {
                 let r = f.pose.transform_point3(*p).distance(mk.pos());
                 all.push(r);
@@ -928,6 +944,12 @@ mod tests {
             frames.push(FrameObservation { frame_index: f, pose: tf, markers });
         }
         (map, frames, truth)
+    }
+
+    /// All observations kept: the mask for direct [`prune_weak_entries`] calls that run no
+    /// refinement before them (second review, finding 3 — the mask judges kept observations).
+    fn all_kept(frames: &[FrameObservation]) -> Vec<Vec<bool>> {
+        frames.iter().map(|f| vec![true; f.markers.len()]).collect()
     }
 
     /// The worst error of the distances between map entries against the true distances (the frame
@@ -1249,7 +1271,7 @@ mod tests {
             markers.push((weak, Vec3::new(302.0, 0.0, 0.0)));
             frames.push(FrameObservation { frame_index: f, pose: Transform::default(), markers });
         }
-        let removed = prune_weak_entries(&mut map, &frames);
+        let removed = prune_weak_entries(&mut map, &frames, &all_kept(&frames));
         assert_eq!(removed, 1, "exactly the weak entry is removed");
         assert!(!map.markers.iter().any(|m| m.id == weak), "the high-residual entry is gone");
         assert!(good_ids.iter().all(|id| map.markers.iter().any(|m| m.id == *id)), "the good entries stay");
@@ -1277,7 +1299,7 @@ mod tests {
             }
             frames2.push(FrameObservation { frame_index: f, pose: Transform::default(), markers });
         }
-        let removed2 = prune_weak_entries(&mut map2, &frames2);
+        let removed2 = prune_weak_entries(&mut map2, &frames2, &all_kept(&frames2));
         assert_eq!(removed2, 1, "the few-observations entry is removed");
         assert!(!map2.markers.iter().any(|m| m.id == w), "the weak entry is gone");
         assert!(good2.iter().all(|id| map2.markers.iter().any(|m| m.id == *id)), "the good entries stay");
@@ -1618,7 +1640,7 @@ mod tests {
             }
             frames.push(FrameObservation { frame_index: f, pose: Transform::default(), markers });
         }
-        let removed = prune_weak_entries(&mut map, &frames);
+        let removed = prune_weak_entries(&mut map, &frames, &all_kept(&frames));
         assert_eq!(removed, 0, "the pruning is skipped: it would leave 1 entry (< MIN_MAP_MARKERS)");
         assert_eq!(map.len(), 5, "all 5 entries stay");
     }
@@ -1840,6 +1862,67 @@ mod tests {
                 assert!(worst < 0.2, "plate seed {seed} noise {noise}: worst distance error {worst:.3} mm");
             }
         }
+    }
+
+    // ------------------------------------------------------ second review (2026-12-24)
+
+    /// Second review, finding 3 (medium) scene: six stickers seen in 27 frames; five are clean
+    /// every frame, the sixth is seen cleanly in 10 frames and through 17 grazing sightings
+    /// (2.5 mm off, spread round the sticker so their mean stays on it) that `refine_core`'s
+    /// outlier rejection leaves out. The sticker still holds ten kept inliers and must stay in
+    /// the stored map. Returns (map, frames, truth, id of the grazing sticker).
+    fn scene_grazing_outliers(seed: u64, noise_mm: f32) -> (MarkerMap, Vec<FrameObservation>, Vec<Vec3>, u32) {
+        let truth = constellation(seed, 6);
+        let mut rng = Lcg(seed ^ 0x5eed);
+        let mut noise = || Vec3::new(rng.next_f32() - 0.5, rng.next_f32() - 0.5, rng.next_f32() - 0.5) * (2.0 * noise_mm);
+        let mut map = MarkerMap::new();
+        for p in &truth {
+            map.add(*p + noise() * 0.5, 6.0);
+        }
+        for m in map.markers.iter_mut() {
+            m.observations = 27;
+        }
+        let grazing = 5u32;
+        let mut frames = Vec::new();
+        for f in 0..27u64 {
+            let t = f as f32 * 0.05;
+            let tf = pose(0.02 * t, 0.01 * t, 0.03 * t, Vec3::new(t, 0.5 * t, 0.0));
+            let inv = tf.inverse();
+            let mut markers: Vec<(u32, Vec3)> = truth
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let mut q = inv.transform_point3(*p) + noise();
+                    if i as u32 == grazing && f >= 10 {
+                        // A grazing sighting: 2.5 mm off, the direction turning frame by frame so
+                        // the offsets cancel in the mean.
+                        let a = f as f32 * 2.4;
+                        q += Vec3::new(2.5 * a.cos(), 2.5 * a.sin(), 0.8 * (a * 1.7).sin());
+                    }
+                    (i as u32, q)
+                })
+                .collect();
+            markers.sort_by_key(|(id, _)| *id);
+            frames.push(FrameObservation { frame_index: f, pose: tf, markers });
+        }
+        (map, frames, truth, grazing)
+    }
+
+    /// Second review, finding 3 (medium): an entry judged by the median residual over ALL its
+    /// raw observations — including the outliers the refinement already rejected — loses a
+    /// sticker that still holds ten clean inliers. On pose-led laser passes the missing sticker
+    /// opened ring gaps up to 9 deg / 43 mm wrong. The median must be over the kept inliers.
+    #[test]
+    fn a_sticker_with_kept_inliers_and_rejected_grazing_sightings_stays() {
+        let (mut map, mut frames, truth, grazing) = scene_grazing_outliers(7, 0.05);
+        let report = refine_map(&mut map, &mut frames, 2, 50);
+        println!("grazing scene: entries -> {}, weak_left_out {}, report {report:?}", map.len(), report.weak_left_out);
+        assert!(
+            map.markers.iter().any(|m| m.id == grazing),
+            "the sticker with ten kept inliers stays in the stored map: {report:?}"
+        );
+        assert_eq!(report.weak_left_out, 0, "no well-held sticker is left out: {report:?}");
+        assert!(worst_distance_error(&map, &truth) < 0.2, "worst distance error {} mm", worst_distance_error(&map, &truth));
     }
 
 }
