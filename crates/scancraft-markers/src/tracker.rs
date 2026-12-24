@@ -3290,4 +3290,187 @@ pub(crate) mod tests {
             }
         }
     }
+
+    // ------------------------------------------------------ review step 2 (2026-12-24)
+    // map-code-1 (high): the repair destroyed the turntable/table split on slow turns.
+    // map-code-7 (medium): it moved well-observed entries at a loop closure and ran in the
+    // one-step scan. map-code-10 (low): parts of the repair had no test that fails without
+    // them. These tests pin the fixes; each fails with the rule it covers switched off.
+
+    /// map-code-1: a slow turntable pass (0.06-0.2 deg/frame, 4-6 turning stickers, 6-8 on the
+    /// table) with the repair switched on (`repair_map`) must NOT run the repair — the split is
+    /// active. Without the `self.split.is_none()` gate the repair re-placed the turning group's
+    /// entries onto the table's place and the fixed pose followed the table (second reader:
+    /// 33 of 36 runs 2.8-11.9 deg off in the last quarter, reported Fixed; with the repair off
+    /// all 36 within 0.04 deg). Tested once without a region and once with a region arriving at
+    /// frame 20 (the second reader: a region arriving late still let the repair start on the
+    /// mixed map with the milder conditions).
+    #[test]
+    fn review_slow_turntable_pass_is_not_repaired() {
+        for &(deg_per_frame, region_from) in &[(0.06f32, None), (0.2, None), (0.06, Some(20u64)), (0.2, Some(20))] {
+            let turning = ring(11, 5, 300.0, 35.0, 85.0, &[]);
+            let table = ring(12, 8, 300.0, 100.0, 130.0, &turning);
+            let mut cfg = MarkerTrackerConfig { right_cx_offset: Some(OFFSET), repair_map: true, ..Default::default() };
+            cfg.record_observations = true; // phase 1, as GlobalMarkerSession::phase1 sets
+            let mut tracker = MarkerTracker::new(cfg);
+            tracker.enable_turntable_split();
+            let region = region_from.map(|from| {
+                (
+                    CarrierRegion { normal: -Vec3::Y, offset: -300.0, center: Vec3::new(AXIS.x, 300.0, 0.0), radius_mm: 110.0, height_mm: 90.0, plane_tol_mm: 3.0 },
+                    from,
+                )
+            });
+            let steps = turntable_run(&mut tracker, &turning, &table, 240, deg_per_frame, region);
+            let (deg, mm, fixed) = fixed_errors(&steps[180..], &origin(&steps));
+            // The same run with the repair switched off: with the split gate the repair never
+            // fires in a turntable pass, so both must give identical poses. (A region arriving
+            // late can leave the split itself a little off — second reader: 7 of 36 bad runs
+            // with the repair off, "those are older" — that is a split issue, not the repair's.)
+            let mut cfg2 = MarkerTrackerConfig { right_cx_offset: Some(OFFSET), repair_map: false, ..Default::default() };
+            cfg2.record_observations = true;
+            let mut tracker2 = MarkerTracker::new(cfg2);
+            tracker2.enable_turntable_split();
+            let steps2 = turntable_run(&mut tracker2, &turning, &table, 240, deg_per_frame, region);
+            let (deg2, mm2, fixed2) = fixed_errors(&steps2[180..], &origin(&steps2));
+            assert_eq!((fixed, deg, mm), (fixed2, deg2, mm2), "{deg_per_frame} deg/frame region {region_from:?}: the repair changed the poses (ON {deg:.2} deg / {mm:.2} mm, OFF {deg2:.2} deg / {mm2:.2} mm) — it must not run in a turntable pass");
+            if region_from.is_none() {
+                // Without a region the split is exact: the pose follows the turn.
+                assert!(fixed >= 30 && deg < 1.0 && mm < 3.0, "{deg_per_frame} deg/frame no region: {fixed} fixed, {deg:.2} deg / {mm:.2} mm off");
+            }
+        }
+    }
+
+    /// map-code-7: a well-observed entry (>= REPAIR_MAX_OBSERVATIONS) is NOT re-placed, even
+    /// when several frames contradict it while the others agree. Without the young-entries
+    /// check the repair moved entries with hundreds of observations onto the drifted place at a
+    /// loop closure and deleted all their recorded observations.
+    #[test]
+    fn review_well_observed_entry_is_not_repaired() {
+        let world: Vec<Vec3> = (0..6).map(|i| Vec3::new(30.0 * i as f32, 200.0 + 10.0 * i as f32, 5.0 * i as f32)).collect();
+        let mut map = MarkerMap::new();
+        for (i, &p) in world.iter().enumerate() {
+            let placed = if i == 5 { p + Vec3::new(3.0, 0.0, 0.0) } else { p };
+            let id = map.add(placed, 2.0);
+            if i == 5 {
+                // A well-observed entry: 50 observations (as a seeded entry carries).
+                map.markers.iter_mut().find(|m| m.id == id).unwrap().observations = 50;
+            }
+        }
+        let cfg = MarkerTrackerConfig { repair_map: true, ..Default::default() };
+        let mut contradicted = std::collections::HashMap::new();
+        let obs: SharedObservations = Default::default();
+        for frame in 0..5u64 {
+            let truth = Transform::from_rotation_translation(
+                glam::Quat::from_rotation_z(0.01 * frame as f32),
+                Vec3::new(2.0 * frame as f32, 0.0, 0.0),
+            );
+            let inv = truth.inverse();
+            let positions: Vec<Vec3> = world.iter().map(|&p| inv.transform_point3(p)).collect();
+            let pairs: Vec<(usize, usize)> = (0..6).map(|i| (i, i)).collect();
+            let rms = ((5.0 * 0.01f32.powi(2) + 3.0f32.powi(2)) / 6.0).sqrt();
+            let m = RigidMatch { transform: truth, pairs, rms_mm: rms };
+            let world_positions = map.positions();
+            repair_contradicted(&cfg, &mut contradicted, &mut map, &positions, &world_positions, &m, &obs);
+        }
+        let entry5 = map.get(5).expect("entry 5");
+        assert!(
+            (entry5.pos().distance(world[5]) - 3.0).abs() < 0.01,
+            "well-observed entry 5 was moved ({} mm from its sticker); only young entries are re-placed",
+            entry5.pos().distance(world[5])
+        );
+    }
+
+    /// map-code-10: a contradiction run interrupted by a frame where the entry agrees (it is in
+    /// the consistent subset) does not move the entry. Without the clearing of the run on
+    /// agreement, three non-consecutive contradictions would add up and re-place the entry.
+    #[test]
+    fn review_interrupted_contradiction_run_does_not_move_the_entry() {
+        let world: Vec<Vec3> = (0..6).map(|i| Vec3::new(30.0 * i as f32, 200.0 + 10.0 * i as f32, 5.0 * i as f32)).collect();
+        let mut map = MarkerMap::new();
+        for (i, &p) in world.iter().enumerate() {
+            let placed = if i == 5 { p + Vec3::new(3.0, 0.0, 0.0) } else { p };
+            map.add(placed, 2.0);
+        }
+        let cfg = MarkerTrackerConfig { repair_map: true, ..Default::default() };
+        let mut contradicted = std::collections::HashMap::new();
+        let obs: SharedObservations = Default::default();
+        // Frames 0,1 contradict entry 5; frame 2 agrees with it (good fit -> runs cleared);
+        // frames 3,4 contradict again. Never 3 in a row -> no re-placement.
+        for frame in 0..5u64 {
+            let truth = Transform::from_rotation_translation(
+                glam::Quat::from_rotation_z(0.01 * frame as f32),
+                Vec3::new(2.0 * frame as f32, 0.0, 0.0),
+            );
+            let inv = truth.inverse();
+            let positions: Vec<Vec3> = world.iter().map(|&p| inv.transform_point3(p)).collect();
+            let pairs: Vec<(usize, usize)> = (0..6).map(|i| (i, i)).collect();
+            let rms = if frame == 2 {
+                // Frame 2: a good fit (the entry agrees) — clears all runs.
+                0.05
+            } else {
+                ((5.0 * 0.01f32.powi(2) + 3.0f32.powi(2)) / 6.0).sqrt()
+            };
+            let m = RigidMatch { transform: truth, pairs, rms_mm: rms };
+            let world_positions = map.positions();
+            repair_contradicted(&cfg, &mut contradicted, &mut map, &positions, &world_positions, &m, &obs);
+        }
+        let entry5 = map.get(5).expect("entry 5");
+        assert!(
+            (entry5.pos().distance(world[5]) - 3.0).abs() < 0.01,
+            "entry 5 moved although its contradiction run was interrupted ({} mm from its sticker)",
+            entry5.pos().distance(world[5])
+        );
+    }
+
+    /// map-code-10: two entries off their place are both repaired through the tracker's own
+    /// path (`estimate_markers`, where the repair is called), not just through the function
+    /// directly. Without the call from the tracker, nothing is ever re-placed during a capture.
+    #[test]
+    fn review_two_bad_entries_are_repaired_through_the_tracker() {
+        let world: Vec<Vec3> = (0..6).map(|i| Vec3::new(30.0 * i as f32, 200.0 + 10.0 * i as f32, 5.0 * i as f32)).collect();
+        let mut cfg = MarkerTrackerConfig { repair_map: true, record_observations: true, ..Default::default() };
+        cfg.matching.guess_gate_mm = 50.0; // wide enough to match the off entries
+        let mut tracker = MarkerTracker::new(cfg);
+        // The map with known ids: entries 4 and 5 are 3 mm off their stickers, the other four
+        // anchor every fit.
+        {
+            let handle = tracker.map();
+            let mut map = handle.lock().unwrap();
+            for (i, &p) in world.iter().enumerate() {
+                let placed = if i >= 4 { p + Vec3::new(3.0, 0.0, 0.0) } else { p };
+                map.add(placed, 2.0);
+            }
+        }
+        let mut last = Transform::default();
+        for k in 0..8u64 {
+            let truth = Transform::from_rotation_translation(
+                glam::Quat::from_rotation_z(0.005 * k as f32),
+                Vec3::new(1.0 * k as f32, 0.0, 0.0),
+            );
+            let inv = truth.inverse();
+            let markers: Vec<Marker3D> = world
+                .iter()
+                .map(|&p| Marker3D { position: inv.transform_point3(p), left: glam::Vec2::ZERO, right: glam::Vec2::ZERO, epipolar_error: 0.0, diameter_mm: 2.0 })
+                .collect();
+            let frame = SensorFrame::new(k + 1, (k + 1) * 66);
+            if let Some(h) = tracker.estimate_markers(&frame, markers, &last) {
+                last = h.pose;
+            }
+        }
+        let handle = tracker.map();
+        let map = handle.lock().unwrap();
+        for i in 4..6usize {
+            let mk = map.markers.iter().find(|m| m.id == i as u32).expect("entry");
+            let err = Vec3::from_array(mk.position).distance(world[i]);
+            assert!(err < 1.0, "entry {i} is {err:.2} mm from its true place after the repair (was 3.00 mm off)");
+        }
+        // The four good entries were never touched.
+        for i in 0..4usize {
+            let mk = map.markers.iter().find(|m| m.id == i as u32).expect("entry");
+            let err = Vec3::from_array(mk.position).distance(world[i]);
+            assert!(err < 0.01, "good entry {i} moved {err:.2} mm");
+        }
+    }
+
 }
+
