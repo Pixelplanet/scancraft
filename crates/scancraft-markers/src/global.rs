@@ -249,7 +249,7 @@ fn case2_joint_trial(map: &mut MarkerMap, frames: &mut [FrameObservation], min_o
         // JOIN_CASE2_SIDE_MM. A true double has one consistent place, so both sides fit it at
         // the noise level; two real stickers (the two faces of a plate) have none, and at least
         // one side stays millimetres off however the poses move.
-        let mut side_residual = |k: usize| -> f32 {
+        let side_residual = |k: usize| -> f32 {
             let (a, b) = group[k];
             let kept = if tm.get(a).is_some() { a } else { b };
             let Some(entry) = tm.get(kept) else { return f32::MAX };

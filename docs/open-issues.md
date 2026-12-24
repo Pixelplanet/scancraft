@@ -1461,9 +1461,10 @@ placement without Align. Report: `docs/reports/2026-12-09-global-marker-workflow
 **Done 2026-12-24** (branch `agent/j-20261224-083524-e6e9`, report
 `docs/reports/2026-12-24-marker-map-doubles.md`):
 
-- the growing map no longer takes a sticker twice: `global.rs::join_doubles` joins candidate
-  pairs before `refine_map`, decided by a trial refinement (RMS stays at the noise level), never
-  for entries seen together in one frame;
+- the growing map no longer takes a sticker twice in the easy cases: `global.rs::join_doubles`
+  joins candidate pairs before `refine_map`, never for entries seen together in one frame.
+  **Review step 4 corrected this claim** (see below): drifted doubles after a loop closure were
+  almost never joined by the first rule;
 - lost capture frames: normal speed 50 -> 22 of 207 total, by `tracker.rs::repair_contradicted`
   (an entry that 3 frames in a row contradict while the others agree is placed again from its
   observations; phase 1 only). The fast-speed losses are a different cause (young map, 3-5
@@ -1482,6 +1483,21 @@ within target: worst within dev + 0.02 mm, no entry >1 mm off, lost not above de
 
 Still open from that work: the fast-speed lost-frame cause (above); the app wiring of
 `rename_in`; the POP 4 test above.
+
+**Review steps 1-4 (same branch, 2026-12-24)** — an independent review's findings, each fixed
+with a test that fails without the fix; details in the report's review sections. Step 4
+(map-code-5) replaced the double-join rule: case 1 (the frames of both entries share >= 3 other
+stickers — the once-refined map decides, join within the noise) and case 2 (all candidate pairs
+of a closure tested together, at least 3, whole-map refinement without outlier rejection, RMS
+back at the noise level and both sides of every pair on the joined place, else drop the worst
+pair and repeat). Measured on the new drifted-loop scene: 7 re-entered stickers after a
+closure — old code joined 0 in all 8 configs (worst distance error 18.8-24.4 mm), new code
+resolves all (one entry per sticker, worst 0.05-0.30 mm); stickers on the two faces of a plate
+never join (with both acceptance guards off the trial wrongly joins all 6 opposite pairs,
+measured). **Still open**: a closure with only 1-2 re-entered stickers and no shared stickers is
+not joined (case 2's minimum of 3 pairs is essential for safety; measured: at 0.05 mm noise
+joined 0 in all 4 two-double configs, worst 26 mm; at 0.15 mm case 1 joins them in 3 of 4 — a
+noise-dependent gray zone, documented, not tuned).
 
 ### 4.11 Every scan mode done, then fine-tuned; test objects per tracking mode (user, 2026-12-12) — planned
 

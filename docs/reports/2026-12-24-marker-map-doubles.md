@@ -353,3 +353,83 @@ Not covered: the second reader's mixed-turntable flag rate (66 vs 16 of 96) was 
 re-measured here; the fix follows their prescribed mechanism (baseline report + separate
 weak count) and the unit test pins the report equality. The 0.272 mm regression above is
 the open point for the merge decision.
+
+## Review step 4 (2026-12-24): stickers entered twice after drift (map-code-5)
+
+The finding: drifted doubles were almost never joined — the per-pair subset trial refused them
+(second reader: 0 of 180 candidate pairs with two or more re-entered stickers; their loop: one
+re-entered sticker joined in 9 of 20 maps, two or more in 0 of 180, worst entry 1.4-4.7 mm off).
+The old join tests only used doubles that already lay on top of each other after the baseline
+refinement, so they did not test drift.
+
+The fix, the second reader's two cases, replacing the per-pair subset trial in
+`global.rs::join_doubles`:
+
+1. **Case 1** — the frames of both entries share at least 3 OTHER stickers: the common stickers
+   tie both entries to the same frames, so the once-refined map already decides. The pair joins
+   when the two entries lie within the noise of each other (6x the baseline residual RMS,
+   capped at 1.0 mm; measured: true doubles refine to 0.02-0.3 mm apart, real neighbours
+   8/10/12 mm apart stay 7.9-12 mm apart).
+2. **Case 2** — otherwise (a loop closure whose re-entered stickers are the only link between
+   their frames): all remaining candidate pairs are tested TOGETHER, only when there are at
+   least 3 (with fewer, stickers on the two faces of a plate would join — the second reader's
+   single-pair prototype joined them 10 of 10). The pairs are joined on a copy, the whole map
+   is refined WITHOUT outlier rejection until it converges (capped at 25 rounds — a wrong join
+   cannot look good by throwing its contradicting observations out), and the join is accepted
+   when the RMS is back at the noise level (6x baseline RMS, capped at 0.6 mm) and both sides
+   of every pair lie ON the joined place (each side's mean residual within 1.0 mm); if not, the
+   worst pair is dropped and the trial repeats (capped at 8 drops).
+
+`refine_core` gained a `refine_core_full` variant with the outlier rejection switched off; the
+old `trial_subset` and the per-pair trial are gone. The old measurement test
+(`join_trial_rms_separates_doubles_from_neighbours`) is rewritten to the case-1 decision
+quantity with the same criteria (doubles joinable, neighbours not) — review-mandated mechanism
+change, not a loosened check.
+
+### Measured on the new scenes (unit tests in `global.rs`)
+
+`scene_drifted_loop`: 24 stickers round a circle, 7 visible per frame, 120 frames, the recorded
+poses carry a drift that does not close (5 or 9 mm at the closure), 4 or 7 stickers re-entered
+after the closure under new ids, observation noise 0.05 / 0.15 mm, seeds 7-8.
+
+| config | old code (commit 4d5884d7) | new code |
+|---|---|---|
+| 4 doubles, 8 configs | 5 of 8 resolved (joined 3); 3 fail: joined 0-1, worst 21.5-25.0 mm, 26 entries | all 8: 24 entries, joined 3, worst 0.06-0.37 mm |
+| 7 doubles, 8 configs | all 8 fail: joined 0, worst 18.8-24.4 mm, 29 entries (5 doubles left) | all 8: 24 entries, joined 6, worst 0.05-0.30 mm |
+
+`drifted_loop_closure_doubles_join` fails on the old code (hybrid build: old `global.rs` from
+4d5884d7 + the new scenes and test): "one entry per true sticker (joined 0)", worst 22.6 mm.
+
+`scene_plate_two_faces` (the safety scene): 6 stickers on each face of a 6 mm plate, each bottom
+sticker 6-8 mm from its top neighbour with non-rigid per-sticker offsets (no rigid motion maps
+one face's pattern onto the other), top seen in the first 20 frames, bottom in the last 20 —
+never together, no shared stickers. `plate_two_faces_never_join`: joined 0, all 12 entries
+stay, worst distance error 0.03-0.12 mm (seeds 3-4, noise 0.05/0.15). Guard-off evidence
+(measured on this scene): with BOTH acceptance guards switched off the joint trial wrongly
+joins all 6 pairs (12 -> 6 entries, worst 1.3 mm); with either guard alone switched off it
+still refuses — the RMS check and the side check each catch it alone.
+
+### What remains open (measured, on the open list)
+
+- **A closure with only 1-2 re-entered stickers and no shared stickers is still not joined**
+  (case 2 needs at least 3 pairs — the minimum the second reader called essential; case 1 needs
+  the shared stickers). Measured on `scene_drifted_loop` with 2 re-entered stickers: at noise
+  0.05 mm joined 0 in all 4 configs (worst distance error 26 mm — the un-joined double pair
+  itself); at noise 0.15 mm case 1's noise-scaled limit joins them in 3 of 4 configs. The
+  outcome depends on the noise level — a gray zone, documented rather than tuned.
+- The second reader's own loop simulation (their drift model) was not re-run; the numbers above
+  are from this branch's scenes.
+- Case 2 runs in the app's event loop: one joint trial is a whole-map refinement of up to 25
+  rounds, repeated up to 8 times when pairs are dropped. On the measuring example no case has
+  >= 3 join candidates, so it never runs there; the unit scenes run it in milliseconds. A capture
+  with many candidate pairs could cost up to ~8 x 25 rounds of whole-map refinement — bounded,
+  but worth a background run if it ever shows up in practice.
+
+### Tests after the change
+
+| command | result |
+|---|---|
+| `cargo test --release -p scancraft-markers -- --skip discovery` | exit 0; 126 passed + 1 integration, 0 failed, 2 ignored |
+| `cargo test --release -p scancraft-pipeline -- --skip discovery` | exit 0; 158 passed, 0 failed (identical to step 3) |
+| `cargo check --release -p scancraft --tests` | exit 0 |
+| measuring example, seeds 1-8 | normal 46 lost frames, worst 0.094-0.103 mm; orbits 212 lost, worst unchanged incl. orbit-0.02 seed 3 at 0.272 mm — all identical to step 3 (no case has join candidates, so the new code path never runs there) |
