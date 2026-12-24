@@ -1091,3 +1091,87 @@ fn dense_pass_with_sparse_views_checks_most_frames() {
         "drift not removed: before={before_w:?}, after={after_w:?}"
     );
 }
+
+#[test]
+fn flat_walled_part_links_across_flat_sides_without_splitting() {
+    use rayon::prelude::*;
+
+    // A nearly flat wall with a slight curved ridge along it should mark its continuous sliding
+    // direction as weak rather than failing `lead < clear_lead` as a discrete rival.
+    let flat_wall = |p: DVec3| {
+        let q = p - CENTRE;
+        let box_d = {
+            let d = q.abs() - DVec3::new(90.0, 20.0, 70.0);
+            d.max(DVec3::ZERO).length() + d.x.max(d.y).max(d.z).min(0.0)
+        };
+        let seam = (q.z - 0.8 * (q.x * 0.04).sin()).abs() - 0.4;
+        box_d.min(seam.max(q.y + 20.0).max(-q.y - 22.0))
+    };
+    let ps = PairSettings::default();
+    let (fa, fb) = (
+        orbit(CENTRE, 260.0, 88.0, 5.0),
+        orbit(CENTRE, 260.0, 92.0, 5.0),
+    );
+    let wall_pair = pair_of(&flat_wall, &fa, &fb, &between(&fa, &fb), &ps);
+    assert!(
+        wall_pair.lead >= ps.clear_lead,
+        "continuous flat slide misclassified as discrete rival: {}",
+        tell(&wall_pair)
+    );
+    assert!(
+        wall_pair.weak >= 1 && wall_pair.weak <= 3,
+        "expected sliding directions marked weak: {}",
+        tell(&wall_pair)
+    );
+
+    // Full 360-degree pass around a box whose 4 vertical corners carry distinct bevels/bosses,
+    // so the whole orbit is held while each mid-face view sees a mostly flat wall.
+    let asym_box = |p: DVec3| {
+        let q = p - CENTRE;
+        let d = q.abs() - DVec3::new(60.0, 45.0, 40.0);
+        let core = d.max(DVec3::ZERO).length() + d.x.max(d.y).max(d.z).min(0.0);
+        let bump = |cx: f64, cy: f64, cz: f64, r: f64| (q - DVec3::new(cx, cy, cz)).length() - r;
+        core.min(bump(58.0, 43.0, 12.0, 8.0))
+            .min(bump(-58.0, 43.0, -10.0, 10.0))
+            .min(bump(-58.0, -43.0, 8.0, 11.0))
+            .min(bump(58.0, -43.0, -14.0, 9.0))
+    };
+    let n = 72usize;
+    let truth: Vec<Pose> = (0..n)
+        .map(|i| orbit(CENTRE, 280.0, 360.0 * i as f64 / n as f64, 22.0))
+        .collect();
+    let frames: Vec<KeyframeData> = truth
+        .par_iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let d = depth(&asym_box, p, PICTURE);
+            let drifted = motion(CENTRE, 0.05 * i as f64, DVec3::ZERO).then(p);
+            store(i as u64, &d, &drifted, 2)
+        })
+        .collect();
+    let report = check(&frames, &Settings::default());
+    let not_checked: usize = report
+        .groups
+        .iter()
+        .filter(|g| matches!(g.verdict, Verdict::NotChecked(_)))
+        .map(|g| g.frames.len())
+        .sum();
+    let after = report.apply(&frames);
+    let before_w = worst(&frames, &truth);
+    let after_w = worst(&after, &truth);
+    assert_eq!(report.decision, Decision::Changed, "{:?}", report.groups);
+    assert!(
+        report.set_aside.iter().all(|a| !a),
+        "right frames set aside: {:?}",
+        report.groups
+    );
+    assert!(
+        not_checked * 10 <= n,
+        "box pass fragmented: {not_checked}/{n} not checked, groups={:?}",
+        report.groups
+    );
+    assert!(
+        after_w.0 < before_w.0 * 0.5,
+        "drift not reduced: before={before_w:?}, after={after_w:?}"
+    );
+}

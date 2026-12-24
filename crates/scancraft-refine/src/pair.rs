@@ -307,8 +307,8 @@ fn equations(
     Some(out)
 }
 
-/// The directions of `n`, least held first, their predicted error, and how many are weak.
-fn directions(n: &Normal, s: &PairSettings) -> ([(V6, f64); 6], usize, f64) {
+/// The directions of `n`, least held first, their eigenvalues, predicted error, and how many are weak.
+fn directions(n: &Normal, s: &PairSettings) -> ([(V6, f64); 6], [f64; 6], usize, f64) {
     let (values, vectors) = eigen(&n.h);
     let noise = (n.squares / n.weight).sqrt().max(s.min_noise_mm);
     // Both directions of the matching use the same surface twice.
@@ -325,6 +325,7 @@ fn directions(n: &Normal, s: &PairSettings) -> ([(V6, f64); 6], usize, f64) {
         .count();
     (
         std::array::from_fn(|k| (vectors[k], error(values[k]))),
+        values,
         weak,
         noise,
     )
@@ -453,7 +454,7 @@ pub fn register(a: &Frame, b: &Frame, start: &Pose, s: &PairSettings) -> Option<
     if !s.restarts_mm.is_empty() {
         let fine = &s.rounds[s.rounds.len().saturating_sub(2)..];
         let n = equations(a, b, &rel, gate, cut, s.points, s)?;
-        let (dirs, weak, _) = directions(&n, s);
+        let (dirs, values, weak, _) = directions(&n, s);
         let hardly = dirs
             .iter()
             .take_while(|(_, error)| *error > s.surely_held_mm)
@@ -461,7 +462,9 @@ pub fn register(a: &Frame, b: &Frame, start: &Pose, s: &PairSettings) -> Option<
             .max(weak);
         let (mut mine, mut its) = (Vec::new(), Vec::new());
         judge(a, b, &rel, s.restart_points, s, &mut mine);
-        for at in (weak..6.min(hardly + 2)).rev() {
+        let mut to_check: Vec<usize> = (weak..6.min(hardly + 2)).collect();
+        let mut extra_checked = false;
+        while let Some(at) = to_check.pop() {
             // Two poses are different when they differ in a direction held at least as well.
             let from = at.min(hardly);
             let apart = |p: &Pose, from_pose: &Pose| {
@@ -494,41 +497,62 @@ pub fn register(a: &Frame, b: &Frame, start: &Pose, s: &PairSettings) -> Option<
                     others.push(other);
                 }
             }
-            if others.is_empty() {
-                continue;
+            if !others.is_empty() {
+                let mut fine_mine = Vec::new();
+                let mut mid_fit = Vec::new();
+                judge(a, b, &rel, s.points, s, &mut fine_mine);
+                for other in others {
+                    let Some(other) =
+                        refine(a, b, &other, &s.rounds[s.rounds.len() - 1..], s.points, s)
+                    else {
+                        continue;
+                    };
+                    if apart(&other, &rel) <= s.different_mm {
+                        continue;
+                    }
+                    let (look, _) = judge(a, b, &other, s.points, s, &mut its);
+                    let ahead = clearly(&fine_mine, &its);
+                    let rival = ahead > -s.clear_lead
+                        && ahead < s.clear_lead
+                        && look.conflict() <= s.max_through;
+                    if rival {
+                        if at < hardly {
+                            slides = slides.max(at + 1);
+                        } else {
+                            // Distinguish a continuous flat-face slide from a discrete rival:
+                            // a flat slide stays equally good at the midpoint between the two poses.
+                            let delta = other.then(&rel.inverse()).small_of(n.pivot);
+                            let half: V6 = std::array::from_fn(|k| 0.5 * delta[k]);
+                            let mid = Pose::small(&half, n.pivot).then(&rel);
+                            let (mid_look, _) = judge(a, b, &mid, s.points, s, &mut mid_fit);
+                            let smooth_slide = values[at] / n.weight < 0.05
+                                && clearly(&fine_mine, &mid_fit) < 1.0
+                                && mid_look.conflict() <= s.max_through;
+                            if smooth_slide {
+                                slides = slides.max(at + 1);
+                            } else {
+                                lead = lead.min(ahead);
+                            }
+                        }
+                    } else if ahead <= -s.clear_lead {
+                        // Clearly better than what the stored pose led to.
+                        lead = lead.min(-ahead);
+                        rel = other;
+                        std::mem::swap(&mut fine_mine, &mut its);
+                        judge(a, b, &rel, s.restart_points, s, &mut mine);
+                    } else if at >= hardly && look.conflict() <= s.max_through {
+                        lead = lead.min(ahead);
+                    }
+                }
             }
-            let mut fine_mine = Vec::new();
-            judge(a, b, &rel, s.points, s, &mut fine_mine);
-            for other in others {
-                let Some(other) =
-                    refine(a, b, &other, &s.rounds[s.rounds.len() - 1..], s.points, s)
-                else {
-                    continue;
-                };
-                if apart(&other, &rel) <= s.different_mm {
-                    continue;
-                }
-                let (look, _) = judge(a, b, &other, s.points, s, &mut its);
-                let ahead = clearly(&fine_mine, &its);
-                let rival = ahead > -s.clear_lead
-                    && ahead < s.clear_lead
-                    && look.conflict() <= s.max_through;
-                if at < hardly && rival {
-                    slides = slides.max(at + 1);
-                } else if ahead <= -s.clear_lead {
-                    // Clearly better than what the stored pose led to.
-                    lead = lead.min(-ahead);
-                    rel = other;
-                    std::mem::swap(&mut fine_mine, &mut its);
-                    judge(a, b, &rel, s.restart_points, s, &mut mine);
-                } else if at >= hardly && look.conflict() <= s.max_through {
-                    lead = lead.min(ahead);
-                }
+            if to_check.is_empty() && !extra_checked && hardly == 0 && slides >= 2 {
+                extra_checked = true;
+                to_check.push(2);
             }
         }
     }
     let n = equations(a, b, &rel, gate, cut, s.points, s)?;
-    let (directions, weak, noise) = directions(&n, s);
+    let (directions, _, weak, noise) = directions(&n, s);
     let weak = weak.max(slides);
     let (look, quality) = judge(a, b, &rel, s.points, s, &mut Vec::new());
     // Information about [`Pose::small`]: x in radians and mm, so turns get the lever back.

@@ -999,7 +999,7 @@ fn reference_pairs<'a>(pairs: &[(usize, usize)], found: &'a [Option<Pair>]) -> V
     best.into_iter().map(|(a, (_, p, _))| (a, p)).collect()
 }
 
-/// Per-frame local median quality over `[i - 12 ..= i + 12]` using clean reference pairs, clamped
+/// Per-frame local median quality over `[i - 4 ..= i + 4]` using clean reference pairs, clamped
 /// to `[0.80 * usual.quality, usual.quality]`.
 fn local_quality(
     n: usize,
@@ -1018,11 +1018,11 @@ fn local_quality(
     let low = 0.80 * usual.quality;
     let high = usual.quality;
     let mut out = vec![usual.quality; n];
-    let mut buf = Vec::with_capacity(25);
+    let mut buf = Vec::with_capacity(9);
     for (i, slot) in out.iter_mut().enumerate() {
         buf.clear();
-        let from = i.saturating_sub(12);
-        let to = (i + 12).min(n.saturating_sub(1));
+        let from = i.saturating_sub(4);
+        let to = (i + 4).min(n.saturating_sub(1));
         for &q in &ref_q[from..=to] {
             if let Some(q) = q {
                 buf.push(q);
