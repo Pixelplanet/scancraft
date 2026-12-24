@@ -1855,6 +1855,9 @@ impl ScanCraftApp {
         }
         let only_copy = self.project.raw_not_in_bundle;
         let mut old_dir = self.project.store.data_dir();
+        // Pass folders on disk the project does not name (scanned, never saved): a save to
+        // another place copies them whole, so the scan keeps the settings to replay it.
+        let unsaved_folders = self.unsaved_pass_folders();
         // Whether this tab's project lives in a bundle's working folder (removed when the tab
         // closes or moves): there a save must not leave recordings behind without a word.
         let store_kind = if self.project.store.is_bundle() { StoreKind::Bundle } else { StoreKind::Folder };
@@ -1938,13 +1941,26 @@ impl ScanCraftApp {
                         // (or this tab has their only copy: closing it asks about them then). The
                         // old folder of a folder tab stays where it is, so recordings that cannot
                         // be copied from there do not stop the save: the message says so.
+                        // The pass folders the project does not name (scanned, never saved) go
+                        // whole, so the scan keeps its capture record and calibration.
                         let mut copy_note = None;
+                        if let Some(old) = &old_dir {
+                            if let Err(e) = workdir::copy_pass_folders(old, work.dir(), &unsaved_folders) {
+                                if store_kind == StoreKind::Folder {
+                                    log::warn!("the never-saved pass folders of {} were not copied into the bundle: {e}", old.display());
+                                    copy_note = Some(format!(" · the never-saved scans were not copied from {} ({e}); they stay there", old.display()));
+                                } else {
+                                    return Err(e.to_string());
+                                }
+                            }
+                        }
                         if let (Some(old), true) = (&old_dir, contents.includes(Item::RawRecordings) || only_copy) {
                             match workdir::copy_item_files(old, work.dir(), Item::RawRecordings) {
                                 Ok(_) => {}
                                 Err(e) if store_kind == StoreKind::Folder => {
                                     log::warn!("the raw recordings of {} were not copied into the bundle: {e}", old.display());
-                                    copy_note = Some(format!(" · the raw recordings were not copied from {} ({e}); they stay there", old.display()));
+                                    let msg = format!(" · the raw recordings were not copied from {} ({e}); they stay there", old.display());
+                                    copy_note = Some(copy_note.map_or(msg.clone(), |n| format!("{n}{msg}")));
                                 }
                                 Err(e) => return Err(e.to_string()),
                             }
@@ -2050,15 +2066,33 @@ impl ScanCraftApp {
                 // missing and where they were. A bundle tab's working folder is removed after the
                 // save, so there the copy must succeed.
                 let from_bundle = matches!(store_kind, StoreKind::Bundle);
-                let (copied, mut note) = match (&lock, &old_dir) {
-                    (Some(_), Some(old)) => match workdir::copy_item_files(old, &target, Item::RawRecordings) {
-                        Ok(copied) => (copied, None),
-                        Err(e) if !from_bundle => {
-                            log::warn!("the raw recordings of {} were not copied to {}: {e}", old.display(), target.display());
-                            (Vec::new(), Some(format!(" · the raw recordings were not copied from {} ({e}); they stay there", old.display())))
+                let (copied, mut note): (Vec<PathBuf>, Option<String>) = match (&lock, &old_dir) {
+                    (Some(_), Some(old)) => {
+                        // First the pass folders the project does not name (scanned, never
+                        // saved): whole, so the scan keeps its capture record and calibration.
+                        let mut all = Vec::new();
+                        let mut note: Option<String> = None;
+                        match workdir::copy_pass_folders(old, &target, &unsaved_folders) {
+                            Ok(c) => all = c,
+                            Err(e) if !from_bundle => {
+                                log::warn!("the never-saved pass folders of {} were not copied to {}: {e}", old.display(), target.display());
+                                note = Some(format!(" · the never-saved scans were not copied from {} ({e}); they stay there", old.display()));
+                            }
+                            Err(e) => return Err(e.to_string()),
                         }
-                        Err(e) => return Err(e.to_string()),
-                    },
+                        match workdir::copy_item_files(old, &target, Item::RawRecordings) {
+                            Ok(mut c) => {
+                                all.append(&mut c);
+                                (all, note)
+                            }
+                            Err(e) if !from_bundle => {
+                                log::warn!("the raw recordings of {} were not copied to {}: {e}", old.display(), target.display());
+                                let msg = format!(" · the raw recordings were not copied from {} ({e}); they stay there", old.display());
+                                (all, Some(note.map_or(msg.clone(), |n| format!("{n}{msg}"))))
+                            }
+                            Err(e) => return Err(e.to_string()),
+                        }
+                    }
                     _ => (Vec::new(), None),
                 };
                 input.write(name.clone(), &target, old_dir.as_deref()).inspect_err(|_| workdir::remove_copies(&copied))?;

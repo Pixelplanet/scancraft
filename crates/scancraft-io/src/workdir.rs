@@ -523,6 +523,35 @@ pub fn copy_item_files(from: &Path, to: &Path, item: Item) -> Result<Vec<PathBuf
     Ok(copied)
 }
 
+/// Copies the whole folders of the pass ids in `ids` (pass folders the project file does not
+/// name: scans recorded but never saved) from the project folder `from` into `to`, where `to`
+/// has no file of that name yet. Unlike [`copy_item_files`], which brings one item, this brings
+/// everything of those folders (raw streams, capture record, calibration): a save must not
+/// leave a never-saved scan without the settings to replay it. Returns the files copied; when
+/// one cannot be, those before it are removed again.
+pub fn copy_pass_folders(from: &Path, to: &Path, ids: &[u32]) -> Result<Vec<PathBuf>, IoError> {
+    let mut copied = Vec::new();
+    for id in ids {
+        let rel = project::pass_dir(*id);
+        let src = from.join(&rel);
+        if !src.is_dir() {
+            continue;
+        }
+        let files: Vec<_> = fsutil::walk_files(&src)?.into_iter().filter(|f| !to.join(&rel).join(&f.rel).exists()).collect();
+        fsutil::check_free_space(to, files.iter().map(|f| f.size).sum())?;
+        for f in &files {
+            let target = to.join(&rel).join(&f.rel);
+            copied.push(target.clone());
+            let copy = target.parent().map_or(Ok(()), fs::create_dir_all).and_then(|_| fs::copy(&f.path, &target));
+            if let Err(e) = copy {
+                remove_copies(&copied);
+                return Err(IoError::Io(io::Error::new(e.kind(), format!("{}: {e}", f.path.display()))));
+            }
+        }
+    }
+    Ok(copied)
+}
+
 /// Removes the files [`copy_item_files`] has made (one that was not begun is not there).
 pub fn remove_copies(copied: &[PathBuf]) {
     for path in copied {

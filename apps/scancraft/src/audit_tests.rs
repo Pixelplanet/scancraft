@@ -2088,3 +2088,39 @@ fn a_save_as_writes_the_project_when_the_old_folder_is_gone() {
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ------------------------------------- SAVE (2nd reader): a never-saved scan keeps its whole folder
+
+/// Saving a tab whose data folder holds a pass folder the project does not name (scanned, never
+/// saved) to another place copies that folder whole: raw streams, capture record, calibration.
+/// Before, only the raw recordings were copied and the capture record stayed behind, so the
+/// scan could not be replayed from the new place.
+#[test]
+fn a_save_copies_the_whole_folder_of_a_scan_that_was_never_saved() {
+    let dir = temp_dir("save-unsaved-folder");
+    let folder = saved_folder(&dir, "Part", "saved", None);
+    // pass-2: a scan recorded into the project folder, never saved.
+    let lost = folder.join("pass-2");
+    std::fs::create_dir_all(lost.join("calibration")).unwrap();
+    std::fs::write(lost.join("raw.bin"), b"the lost scan's stream").unwrap();
+    std::fs::write(lost.join("capture.json"), b"{\"the lost scan's settings\"}").unwrap();
+    std::fs::write(lost.join("tracking.csv"), b"the lost scan's log").unwrap();
+    std::fs::write(lost.join("calibration/camparam.yaml"), b"the calibration").unwrap();
+
+    let mut app = opened(&folder);
+    assert_eq!(app.unsaved_pass_folders(), vec![2]);
+    let target = dir.join("Copy");
+    app.save_project(target.clone());
+    finish_job(&mut app);
+    assert!(app.status.starts_with("Saved"), "{}", app.status);
+    // The whole folder is in the new place.
+    let copied = target.join("pass-2");
+    assert_eq!(std::fs::read(copied.join("raw.bin")).unwrap(), b"the lost scan's stream");
+    assert_eq!(std::fs::read(copied.join("capture.json")).unwrap(), b"{\"the lost scan's settings\"}");
+    assert_eq!(std::fs::read(copied.join("tracking.csv")).unwrap(), b"the lost scan's log");
+    assert_eq!(std::fs::read(copied.join("calibration/camparam.yaml")).unwrap(), b"the calibration");
+    // And the old folder still has it (a folder tab's old folder stays).
+    assert_eq!(std::fs::read(lost.join("capture.json")).unwrap(), b"{\"the lost scan's settings\"}");
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
