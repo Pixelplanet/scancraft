@@ -976,3 +976,11 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   flag taken by every start, owed stops and failed closes returned as errors, the USB restart
   lock, the connect's one more stop, a test for the disconnect wait, and the live-check list
   rewritten. No scanner here; section 5 lists the live checks.
+- 2026-12-24 (agent pool, branch `agent/j-20261224-120333-dc47`, runs 8-10) — **Warnings review
+  fixed** (`docs/reports/2026-12-23-audit-fix-device.md` §8): live check 2 no longer runs beside
+  another program's capture; the driver's unconfirmed stops are keyed by serial, not address; a
+  stop warning belongs to its scanner (the "Disconnect" advice only for the connected one, another
+  scanner's open stop holds nothing back); a disconnect whose own stop got through replaces the
+  warning in the status line; a USB restart whose reboot write is refused is an error; the driver
+  tests need no `sleep`; the light alert ends with a "Scanner Is Off" action and hides no progress
+  pill. No scanner, no Windows here.

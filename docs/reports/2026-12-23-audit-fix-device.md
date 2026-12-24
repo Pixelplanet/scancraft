@@ -229,3 +229,35 @@ The normal start and stop messages are untouched: no driver file changed, and
 `request_sequence_tests.rs` still compares with the recorded fixture, which was not recorded again.
 Not covered: a real Windows window (the harness models eframe's pass order from its source, not
 from a running window); the live checks of section 5 still stand.
+
+## 8. Warnings review (2026-12-24, runs 8-10)
+
+An independent review of the start/stop work (commit 1327a21, run on Windows with a fake scanner; a
+second reader confirmed every finding) found eight points about the warnings, the restart and the
+live checks, plus one found by the second reader. All are fixed, each with a test that fails
+without the fix (rule-off check: the fix reverted, the test rerun — listed per row). No scanner
+and no Windows here; the driver tests use the fake scanner, the app tests the simulator and
+directly driven device events.
+
+| # | Finding | Fix | Test (fails without the fix) | Commit |
+|---|---|---|---|---|
+| scanner-2 (high) | Live check 2 told the owner to connect and disconnect beside Revo Scan's running capture; the connect's auto preview would send the start sequence into the other program's stream (a known cause of a hung media server) | The second half of check 2 is deleted; the first half now reads: connect, wait for the live preview, press Stop Preview, wait until the light is off, then Disconnect — the log must show exactly one stop sequence. The fake-scanner test `an_idle_connection_leaves_another_programs_stream_alone` covers the idle case | — (document; the report's section 5 and the row 13 of section 6 corrected) | ddf92d8 |
+| scanner-4 (medium) | Reconnecting under another address or link cleared the light warning although no stop was sent: the driver's list of unconfirmed stops was keyed by `ctl.ip` ("usb" for every USB scanner), the app's by serial | The driver's list is keyed by serial number (read with `get_sn` before the device is built, on both links); `confirm_stop` takes the serial, also in the watcher for abandoned streams; every fake scanner in the tests got its own serial (from its address) so parallel tests do not send each other's owed stops | driver `a_reconnect_under_another_address_keeps_the_owed_stop` (reconnect via another name with a foreign lock holder: the stop stays owed, nothing sent) | 12fa3ba |
+| scanner-5 (low) | With scanner B connected, scanner A's open stop gave the advice "Disconnect to send the stop again" (which reaches B, not A), was hidden while B captured, and ended the capture-stopped branch early so B's live preview never restarted and "Capture stopped" was replaced by A's warning | `warning()` takes the connected scanner's serial: the "Disconnect" advice goes only to the scanner it would reach, another scanner's entry says "Connect to it … or switch it off"; the capture-stopped branch skips the live preview only when the *connected* scanner's own stop is open (`own_stop_open`), another scanner's open stop keeps the normal text and preview, and the viewport alert carries the reminder while the present scanner streams | app `an_unconfirmed_stop_belongs_to_its_scanner` (extended), `another_scanners_open_stop_does_not_hold_the_connected_one_back` | 222d0dc |
+| scanner-7 (low) | The status line kept saying the light may be on after the disconnect's own stop got through (the preview's stop failed after Disconnect was pressed, then the disconnect's stop succeeded) | The full text of the last stop warning put into the status line is remembered (`last_stop_warning`, as said — the capture path appends the points kept); when Disconnected arrives with no open stop, a status that still is exactly that text (or "Disconnecting…") becomes "Disconnected" | app `a_disconnect_whose_own_stop_got_through_replaces_the_stop_warning` | a7b710f |
+| scanner-8 (low) | A USB restart whose reboot write was refused was reported as done and cleared an owed stop: over USB a refused write and a broken read after the reboot both arrived as `DriverError::Io`, and the `Ok(Err(_))` arm returned Ok | The USB transport gained a send-only call (`ControlTransport::cgi_send_only`): an error writing the reboot command (or installing the helper script) is an error, a write that was taken counts as sent without waiting for an answer; the Wi-Fi path is unchanged (its client repeats a request up to three times) | driver `a_usb_restart_whose_reboot_write_is_refused_keeps_the_owed_stop` (fake extension unit refusing only the reboot write) | 2b92ae8 |
+| scanner-9 (low) | Two driver tests spawned `sleep`, which plain Windows does not have | The foreign lock holder is the test's own process id (a first line `(pid <own id>)` without the second line counts as a living holder); no child process | driver `stop_tests` (both tests pass without `sleep` on the path) | 942ec3e |
+| second reader (low) | The light alert could not be ended by following its own advice (switch the scanner off): the entry was removed only by a confirmed stop or a new stream, so the red banner stayed on every stage for the rest of the session; it also came before the progress pill of a running operation and the auto-isolation pill, so those were not shown | The banner has a "Scanner Is Off" action (`ScannerStops::scanners_are_off` removes the entries; a stop that fails again re-adds its own; the driver's owed stop is untouched and still sent at the next connect); the quiet pill of the same state is drawn beside the alert (`viewport_pill_beside_alert`: a running operation's label, what the automatic isolation leaves out) | app `the_light_alert_ends_when_the_user_says_the_scanner_is_off` (clicks the button in a real frame), `the_light_alert_does_not_hide_the_progress_pill` | 97430a9 |
+
+**Rule-off checks** (each fix reverted once, its test rerun, then restored): scanner-4's test fails
+with ip-keying; scanner-5's two tests fail with the old `warning(bool)` partitioning and the old
+capture-stopped branch; scanner-7's test fails when the Disconnected handler only replaces
+"Disconnecting…"; scanner-8's test fails with the old `reboot_now`; the alert tests fail without
+the button's click handler and without the pill-beside-alert wiring.
+
+**Verification** (this machine, Linux, no scanner): `scancraft-driver` 69 + 1 passed, 0 failed;
+`scancraft-driver-revopoint` 213 passed, 0 failed, 3 ignored; `scancraft` (app) see below;
+`cargo check --target x86_64-pc-windows-gnu -p scancraft-driver-revopoint -p scancraft` passes.
+The normal start and stop messages are untouched: `request_sequence_tests.rs` still compares with
+the recorded fixture, which was not recorded again. Not covered: a real scanner and a real Windows
+window; the live checks of section 5 still stand (check 2 as rewritten in ddf92d8).
