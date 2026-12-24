@@ -7769,7 +7769,8 @@ mod tests {
         assert!(warning.contains("Virtual Pro 3D (Virtual (failstop))"), "it names the scanner: {warning}");
     }
 
-    /// A simulator whose stop never gets through.
+    /// A simulator whose stop never gets through and that still owes it (as the driver is after
+    /// its connect-time resend failed).
     struct FailingStop {
         inner: scancraft_driver::MockDevice,
     }
@@ -7781,6 +7782,9 @@ mod tests {
         }
         fn capabilities(&self) -> &scancraft_driver::ScannerCapabilities {
             self.inner.capabilities()
+        }
+        fn stop_owed(&self) -> bool {
+            true
         }
         async fn start_preview(&mut self) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::PreviewFrame>, scancraft_driver::DriverError> {
             self.inner.start_preview().await

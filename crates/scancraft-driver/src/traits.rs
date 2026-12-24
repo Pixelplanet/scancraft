@@ -131,6 +131,13 @@ pub trait ScannerDevice: Send + Sync {
     /// The default ignores it, and the caller stops the stream once the start has returned.
     fn set_start_cancel(&mut self, _cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {}
 
+    /// Whether this connection still owes the scanner a stop: its last one was not confirmed,
+    /// and the next stop, start or connect sends it again. The app tries it once more at
+    /// connect (before the live preview starts). The default owes nothing.
+    fn stop_owed(&self) -> bool {
+        false
+    }
+
     /// Presses of the scanner's own buttons during a stream ([`crate::events::ScannerKey`]),
     /// `None` when this device cannot report them. Information only: the driver does nothing on
     /// a press.

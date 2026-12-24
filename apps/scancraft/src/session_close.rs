@@ -451,10 +451,15 @@ impl StopsHandle {
     /// left unconfirmed when it opened; if nothing is owed now, this sends nothing, and the
     /// report clears the app's warning for a stop that did get through — it kept showing until
     /// a preview ran. A stop that still does not get through keeps the warning, with the
-    /// scanner named.
+    /// scanner named. Only when it can matter: the device still owes a stop, or the app has a
+    /// warning for this scanner — otherwise every connect would be an extra stop call.
     pub async fn stop_at_connect(&self, device: SharedDevice, serial: String, name: String) {
+        let mut dev = device.lock().await;
+        if !dev.stop_owed() && !lock(&self.0.unconfirmed).contains_key(&serial) {
+            return;
+        }
         let report = StopReport { shared: self.0.clone(), scanner: serial, name };
-        report.begin().done(device.lock().await.stop_preview().await);
+        report.begin().done(dev.stop_preview().await);
     }
 }
 

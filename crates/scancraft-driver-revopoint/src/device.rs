@@ -1421,6 +1421,10 @@ impl ScannerDevice for RevopointDevice {
         self.start_cancel = cancel;
     }
 
+    fn stop_owed(&self) -> bool {
+        self.stop_owed.load(Ordering::SeqCst)
+    }
+
     fn set_recording(&mut self, target: Option<scancraft_driver::RecordingTarget>) -> bool {
         self.recording = target;
         true
