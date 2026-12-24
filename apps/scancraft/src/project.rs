@@ -1274,18 +1274,19 @@ pub fn save(dir: &Path, project: &StoredProject) -> Result<(), String> {
 /// [`save`]; when `dir` holds no project yet (the project moves there), the fields this version
 /// does not know come from the project at `previous` (where it was until now).
 pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path>) -> Result<(), String> {
-    save_keeping(dir, project, previous, &Unread::default())
+    save_keeping(dir, project, previous, &Unread::default()).map(|_| ())
 }
 
 /// [`save_carrying`] of a project of which `unread` could not be read when it was opened: those
 /// files and their entries stay (and are copied from `previous` into another folder). All files
 /// are written first and put in place together, the ones no longer used are removed last: a save
-/// that fails leaves the project in `dir` as it was.
-pub fn save_keeping(dir: &Path, project: &StoredProject, previous: Option<&Path>, unread: &Unread) -> Result<(), String> {
+/// that fails leaves the project in `dir` as it was. Returns the relative paths of the kept files
+/// that were not at `previous` to copy (the drive away, a file gone): the save message names them.
+pub fn save_keeping(dir: &Path, project: &StoredProject, previous: Option<&Path>, unread: &Unread) -> Result<Vec<String>, String> {
     fsutil::all_or_nothing(|| write_project(dir, project, previous, unread))
 }
 
-fn write_project(dir: &Path, project: &StoredProject, previous: Option<&Path>, unread: &Unread) -> Result<(), String> {
+fn write_project(dir: &Path, project: &StoredProject, previous: Option<&Path>, unread: &Unread) -> Result<Vec<String>, String> {
     let e = |e: scancraft_io::IoError| e.to_string();
     let mut passes: Vec<PassRecord> = project
         .passes
@@ -1410,6 +1411,9 @@ fn write_project(dir: &Path, project: &StoredProject, previous: Option<&Path>, u
     if keeps_mesh {
         MeshSource::save(unread.mesh_source.as_ref(), &mut settings);
     }
+    if keeps_merged && unread.merged_cleaned {
+        crate::app::results::save_merged_cleaned(true, &mut settings);
+    }
     outputs.extend(kept);
     // Outputs that no longer exist are removed so an opened project shows what was saved.
     // The old project-wide cleaned cloud is never written again.
@@ -1418,11 +1422,15 @@ fn write_project(dir: &Path, project: &StoredProject, previous: Option<&Path>, u
             fsutil::remove_after(&dir.join(file));
         }
     }
+    let mut not_brought: Vec<String> = Vec::new();
     if let Some(previous) = previous.filter(|_| !unread.is_empty()) {
         let from = files::project_root(previous).unwrap_or_else(|_| previous.to_path_buf());
         let of_passes = project.passes.iter().flat_map(|p| p.meta.unread.iter().flat_map(|u| u.files.iter().cloned()));
         for rel in of_passes.chain(unread.passes.iter().map(|r| files::pass_dir(r.id))).chain(outputs.iter().filter(|o| unread.outputs.contains(o)).map(|o| o.file.clone())) {
-            crate::app::unread::bring_along(&from, dir, &rel)?;
+            if !crate::app::unread::bring_along(&from, dir, &rel)? {
+                log::warn!("{rel} was not brought along from {} (not there)", from.display());
+                not_brought.push(rel);
+            }
         }
     }
     let mut other = serde_json::Map::new();
@@ -1445,7 +1453,7 @@ fn write_project(dir: &Path, project: &StoredProject, previous: Option<&Path>, u
         other,
     };
     let keyframes: Vec<(u32, Vec<KeyframeRecord>)> = project.passes.iter().map(|p| (p.id, p.keyframes.iter().map(to_record).collect())).collect();
-    files::save_project_carrying(dir, &file, &keyframes, previous).map(|_| ()).map_err(e)
+    files::save_project_carrying(dir, &file, &keyframes, previous).map(|_| not_brought).map_err(e)
 }
 
 /// Reads a project: its folder, its `.scancraft` file, or an older folder with `project.json`.
@@ -1638,6 +1646,7 @@ pub fn load_readable(path: &Path) -> Result<(StoredProject, Unread), String> {
     }
     if merged.is_none() {
         unread.merged_table_cut = file.merged_table_cut;
+        unread.merged_cleaned = crate::app::results::merged_was_cleaned(&file.settings);
     }
     unread.placed = passes.iter().filter(|p| p.meta.alignment.is_placed()).map(|p| (p.id, p.meta.transform)).collect();
     let project = StoredProject { name: file.name, reference: file.reference_pass, next_pass_id: file.next_pass_id, passes, merged, merged_table_cut, cleaned, mesh, settings: file.settings, notes: file.notes };

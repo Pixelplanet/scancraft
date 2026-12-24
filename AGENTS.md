@@ -1020,3 +1020,12 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   (`real_data_scraper`, `align_all_with_each_reference`); without it nothing is placed there. The plate-clutter fix
   (`agent/j-20261224-142657-5cd1`) repairs the pairs, not Align All. To bring it back: revert the revert of `4a4126a0`,
   merge that fix, and find why Align All takes the turned-over edge.
+- 2026-12-24 (agent pool, branch `agent/j-20261224-135448-dd10`) — **Third-review save/open findings
+  fixed** (SAVE-1…8 plus the second reader's two): imports and added passes never take a pass folder on
+  disk (`free_pass_id`), a folder tab's Save As writes the project even when the old raw recordings
+  cannot be copied (message names them), a recovered bundle's save copies never-saved pass folders
+  whole, `rename_replace` waits on Windows errors 32/33, a failed save to a proposed name can be retried,
+  `source_moved` reaches parked tabs, an unread merged model keeps its cleaned mark, Clear All names the
+  unread passes it keeps, a late capture-record failure is a note not a failed save, and a save names
+  kept files not brought along. Report: `docs/reports/2026-12-23-audit-fix-app.md` "Third review".
+  App 864 passed, scancraft-io 86, Linux only.

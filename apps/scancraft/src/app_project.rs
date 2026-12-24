@@ -29,6 +29,21 @@ use scancraft_io::workdir::{self, WorkFolder};
 /// isolation cache).
 type JobPass = (u32, Transform, bool, bool, PassSource, MaskCache);
 
+/// All notes of one save, one after the other: none hides another. `None` when there is none.
+fn join_notes<const N: usize>(notes: [Option<String>; N]) -> Option<String> {
+    let all: String = notes.into_iter().flatten().collect();
+    (!all.is_empty()).then_some(all)
+}
+
+/// What a tab's project lives in, for the rules of a save.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StoreKind {
+    /// A project folder (or not saved yet): it stays where it is when the tab saves elsewhere.
+    Folder,
+    /// A bundle's working folder: removed when the tab closes or moves to the saved place.
+    Bundle,
+}
+
 /// Said when a save into the project's own place is refused because someone else holds it.
 const SAVE_ELSEWHERE: &str = "To keep your changes, save under another name in Save Project";
 
@@ -261,19 +276,36 @@ impl SaveInput {
         done & scancraft_driver::recording::wait_finished(&stats, deadline.saturating_duration_since(std::time::Instant::now()))
     }
 
-    /// Writes the project, named `name`, into `dir` ([`project::save_keeping`]).
-    pub(crate) fn write(mut self, name: String, dir: &std::path::Path, previous: Option<&std::path::Path>) -> Result<(), String> {
+    /// Writes the project, named `name`, into `dir` ([`project::save_keeping`]). Returns a note
+    /// when a late capture record could not be written or kept files were not at `previous` to
+    /// copy (the project itself is complete).
+    pub(crate) fn write(mut self, name: String, dir: &std::path::Path, previous: Option<&std::path::Path>) -> Result<Option<String>, String> {
         let unread = std::mem::take(&mut self.unread);
         // A worker that outlasted the wait writes its pass's capture files too, maybe before this
         // save puts its own in place: those are then written again as they are now.
         let running = |id: u32| self.scan_workers.running(id) > 0;
         let late: Vec<_> = self.passes.iter().filter(|p| running(p.0)).filter_map(|p| Some((p.0, p.4.capture.clone()?))).collect();
-        project::save_keeping(dir, &self.into_project(name)?, previous, &unread)?;
-        for (id, capture) in late {
-            let mut log = capture.lock().map_err(|_| "a capture record is unavailable".to_string())?;
-            crate::capture::write(dir, id, &mut log)?;
+        let not_brought = project::save_keeping(dir, &self.into_project(name)?, previous, &unread)?;
+        // The project is complete on disk now. Kept files that were not at the old place to copy
+        // are a note, not a failed save: they stay there, and the message says which and where.
+        let mut note = None;
+        if !not_brought.is_empty() {
+            let old = previous.map(|p| p.display().to_string()).unwrap_or_default();
+            let msg = format!(" · not copied from {old} (not there; they stay there): {}", not_brought.join(", "));
+            note = Some(msg);
         }
-        Ok(())
+        // A late capture record that cannot be written is a note too: the pass's earlier record
+        // is there, and the next save writes it again.
+        for (id, capture) in late {
+            let result = capture.lock().map_err(|_| "a capture record is unavailable".to_string()).and_then(|mut log| crate::capture::write(dir, id, &mut log));
+            if let Err(e) = result {
+                log::warn!("the capture record of pass {id} was not updated on the save to {}: {e}", dir.display());
+                let pass_name = format!("Scan {id}");
+                let msg = format!(" · the capture record of {pass_name} is not up to date ({e}): save again");
+                note = Some(note.map_or(msg.clone(), |n: String| format!("{n}{msg}")));
+            }
+        }
+        Ok(note)
     }
 
     /// The project to write, named `name` (runs in the job: it locks the passes' trackers).
@@ -1906,7 +1938,10 @@ impl ScanCraftApp {
         // A free name proposed earlier that is taken by now (another tab, app or computer saved
         // there meanwhile): what is there now is never replaced; the next free name is proposed.
         if let Some((beside, proposal)) = self.project.proposed.clone() {
-            if same_path(&proposal, &target) && target.exists() {
+            // Refuse only when something is really there: a project or pass data (`occupied`),
+            // or an existing bundle file. An empty folder this save itself created and failed
+            // to fill is tried again, not taken for another save's.
+            if same_path(&proposal, &target) && target.exists() && crate::storage::occupied(&target).is_some() {
                 self.propose_beside(&beside);
                 self.save_refused(format!("Not saved: {} was created meanwhile by another save. The Save card now proposes {}", target.display(), self.settings.project_path));
                 return;
@@ -1928,6 +1963,12 @@ impl ScanCraftApp {
         }
         let only_copy = self.project.raw_not_in_bundle;
         let mut old_dir = self.project.store.data_dir();
+        // Pass folders on disk the project does not name (scanned, never saved): a save to
+        // another place copies them whole, so the scan keeps the settings to replay it.
+        let unsaved_folders = self.unsaved_pass_folders();
+        // Whether this tab's project lives in a bundle's working folder (removed when the tab
+        // closes or moves): there a save must not leave recordings behind without a word.
+        let store_kind = if self.project.store.is_bundle() { StoreKind::Bundle } else { StoreKind::Folder };
         // Raw streams recorded before the project had a folder of its own (`ProjectInfo::staging`).
         let staging = self.project.staging.clone().filter(|d| d.is_dir());
         let n = input.passes.len();
@@ -1962,7 +2003,7 @@ impl ScanCraftApp {
                 self.spawn_job("Saving the bundle", move || {
                     let saved = (|| {
                         let flushed = input.wait_for_recordings(RECORDING_FLUSH);
-                        input.write(name.clone(), &dir, None)?;
+                        let write_note = input.write(name.clone(), &dir, None)?;
                         if !flushed {
                             log::warn!("a raw recording was still being written while saving");
                         }
@@ -1980,10 +2021,10 @@ impl ScanCraftApp {
                         } else {
                             work.save_as(&target, &contents)
                         };
-                        report.map_err(|e| e.to_string())
+                        report.map_err(|e| e.to_string()).map(|r| (r, write_note))
                     })();
                     match saved {
-                        Ok(report) => JobResult::Saved { message: bundle_message(&passes, &report), path: target, name, store: None },
+                        Ok((report, note)) => JobResult::Saved { message: format!("{}{}", bundle_message(&passes, &report), note.unwrap_or_default()), path: target, name, store: None },
                         Err(e) => JobResult::Failed(format!("Could not save the bundle: {e}")),
                     }
                 });
@@ -2000,18 +2041,42 @@ impl ScanCraftApp {
                     };
                     let saved = (|| {
                         input.wait_for_recordings(RECORDING_FLUSH);
-                        input.write(name.clone(), work.dir(), old_dir.as_deref())?;
+                        let write_note = input.write(name.clone(), work.dir(), old_dir.as_deref())?;
                         // From now on the folder holds the project (for a new one, its only copy
                         // on disk): a crash while the bundle is written leaves it recoverable.
                         work.project_written().map_err(|e| e.to_string())?;
                         // The raw recordings the app does not hold, only when the bundle takes them
-                        // (or this tab has their only copy: closing it asks about them then).
+                        // (or this tab has their only copy: closing it asks about them then). The
+                        // old folder of a folder tab stays where it is, so recordings that cannot
+                        // be copied from there do not stop the save: the message says so.
+                        // The pass folders the project does not name (scanned, never saved) go
+                        // whole, so the scan keeps its capture record and calibration.
+                        let mut copy_note = None;
+                        if let Some(old) = &old_dir {
+                            if let Err(e) = workdir::copy_pass_folders(old, work.dir(), &unsaved_folders) {
+                                if store_kind == StoreKind::Folder {
+                                    log::warn!("the never-saved pass folders of {} were not copied into the bundle: {e}", old.display());
+                                    copy_note = Some(format!(" · the never-saved scans were not copied from {} ({e}); they stay there", old.display()));
+                                } else {
+                                    return Err(e.to_string());
+                                }
+                            }
+                        }
                         if let (Some(old), true) = (&old_dir, contents.includes(Item::RawRecordings) || only_copy) {
-                            workdir::copy_item_files(old, work.dir(), Item::RawRecordings).map_err(|e| e.to_string())?;
+                            match workdir::copy_item_files(old, work.dir(), Item::RawRecordings) {
+                                Ok(_) => {}
+                                Err(e) if store_kind == StoreKind::Folder => {
+                                    log::warn!("the raw recordings of {} were not copied into the bundle: {e}", old.display());
+                                    let msg = format!(" · the raw recordings were not copied from {} ({e}); they stay there", old.display());
+                                    copy_note = Some(copy_note.map_or(msg.clone(), |n| format!("{n}{msg}")));
+                                }
+                                Err(e) => return Err(e.to_string()),
+                            }
                         }
                         // Recorded before the project had a place: into the working folder (the
                         // tab's data from now on), whatever the bundle takes.
                         let note = staging.as_deref().and_then(|st| staging_note(st, move_raw_files(st, work.dir())));
+                        let note = join_notes([note, copy_note, write_note]);
                         work.save(&contents).map(|r| (r, note)).map_err(|e| e.to_string())
                     })();
                     match saved {
@@ -2084,8 +2149,11 @@ impl ScanCraftApp {
                     self.save_refused(format!("Not saved: the project in {} could not be renamed ({e}). {SAVE_ELSEWHERE}", target.display()));
                     return;
                 }
-                // (A read-only tab may have read that very project.)
+                // (A read-only tab may have read that very project: all tabs, parked ones too.)
                 self.project.store.source_moved(&target, &aside);
+                for tab in &mut self.tabs {
+                    tab.project.store.source_moved(&target, &aside);
+                }
                 old_dir = self.project.store.data_dir();
                 set_aside = Some(format!(" · the project that was there is now {}", aside.display()));
                 locked = lock_target();
@@ -2104,13 +2172,45 @@ impl ScanCraftApp {
                 let flushed = input.wait_for_recordings(RECORDING_FLUSH);
                 // From a bundle (or another folder): bring the files the app does not hold. First, so
                 // that a save that fails leaves nothing there that looks like another project.
-                let copied = match (&lock, &old_dir) {
-                    (Some(_), Some(old)) => workdir::copy_item_files(old, &target, Item::RawRecordings).map_err(|e| e.to_string())?,
-                    _ => Vec::new(),
+                // A folder tab keeps its old folder (it stays where it is), so recordings that
+                // cannot be copied from there (the drive gone, one unreadable, no room) do not
+                // stop the save: the project is written and the message says which recordings are
+                // missing and where they were. A bundle tab's working folder is removed after the
+                // save, so there the copy must succeed.
+                let from_bundle = matches!(store_kind, StoreKind::Bundle);
+                let (copied, note): (Vec<PathBuf>, Option<String>) = match (&lock, &old_dir) {
+                    (Some(_), Some(old)) => {
+                        // First the pass folders the project does not name (scanned, never
+                        // saved): whole, so the scan keeps its capture record and calibration.
+                        let mut all = Vec::new();
+                        let mut note: Option<String> = None;
+                        match workdir::copy_pass_folders(old, &target, &unsaved_folders) {
+                            Ok(c) => all = c,
+                            Err(e) if !from_bundle => {
+                                log::warn!("the never-saved pass folders of {} were not copied to {}: {e}", old.display(), target.display());
+                                note = Some(format!(" · the never-saved scans were not copied from {} ({e}); they stay there", old.display()));
+                            }
+                            Err(e) => return Err(e.to_string()),
+                        }
+                        match workdir::copy_item_files(old, &target, Item::RawRecordings) {
+                            Ok(mut c) => {
+                                all.append(&mut c);
+                                (all, note)
+                            }
+                            Err(e) if !from_bundle => {
+                                log::warn!("the raw recordings of {} were not copied to {}: {e}", old.display(), target.display());
+                                let msg = format!(" · the raw recordings were not copied from {} ({e}); they stay there", old.display());
+                                (all, Some(note.map_or(msg.clone(), |n| format!("{n}{msg}"))))
+                            }
+                            Err(e) => return Err(e.to_string()),
+                        }
+                    }
+                    _ => (Vec::new(), None),
                 };
-                input.write(name.clone(), &target, old_dir.as_deref()).inspect_err(|_| workdir::remove_copies(&copied))?;
+                let write_note = input.write(name.clone(), &target, old_dir.as_deref()).inspect_err(|_| workdir::remove_copies(&copied))?;
                 // Recorded before the project had a folder: moved in.
-                let mut note = staging.as_deref().and_then(|st| staging_note(st, move_raw_files(st, &target)));
+                let staged = staging.as_deref().and_then(|st| staging_note(st, move_raw_files(st, &target)));
+                let mut note = join_notes([staged, note, write_note]);
                 if !flushed {
                     log::warn!("a raw recording was still being written while saving; save again once the capture has stopped");
                     note.get_or_insert_with(|| " · a raw recording was still being written: save again".into());
@@ -2835,8 +2935,9 @@ impl ScanCraftApp {
     }
 
     pub(super) fn install_imported(&mut self, scan: crate::imports::ImportedScan) {
-        let id = self.next_pass_id;
-        self.next_pass_id += 1;
+        // Never the id of a pass folder already on disk (recorded, not saved, crashed): its
+        // capture record would be written over (a new scan skips it too).
+        let id = self.free_pass_id();
         let g = self.generation();
         let points = scan.surface.len();
         let taken: Vec<String> = self.passes.iter().map(|p| p.name.clone()).collect();
@@ -2892,7 +2993,7 @@ impl ScanCraftApp {
 
     pub(super) fn install_added(&mut self, project: String, mut passes: Vec<LoadedPass>) {
         let taken: Vec<String> = self.passes.iter().map(|p| p.name.clone()).collect();
-        self.next_pass_id = crate::imports::remap(&mut passes, self.next_pass_id, &taken, &project);
+        self.next_pass_id = crate::imports::remap(&mut passes, self.next_pass_id, &taken, &project, &|id| self.pass_folder_taken(id));
         let added: Vec<ScanPass> = passes
             .into_iter()
             .map(|mut lp| {
@@ -2953,5 +3054,16 @@ impl ScanCraftApp {
         let note = if factor == 1000.0 { " (metres to mm)" } else { "" };
         let cleared = if cleared > 0 { format!("; cleared {cleared} kept-open place{}", if cleared == 1 { "" } else { "s" }) } else { String::new() };
         self.say(Tone::Success, format!("Scaled {name} by {factor}{note}{cleared}"));
+    }
+}
+
+#[cfg(test)]
+mod note_tests {
+    use super::join_notes;
+
+    #[test]
+    fn a_save_shows_all_its_notes() {
+        assert_eq!(join_notes([None, None, None]), None);
+        assert_eq!(join_notes([Some(" · a".into()), None, Some(" · b".into())]).as_deref(), Some(" · a · b"));
     }
 }

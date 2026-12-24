@@ -170,10 +170,15 @@ pub fn unique_name(name: &str, taken: &[String]) -> String {
 
 /// Gives added passes fresh ids from `next_id` on (returns the next free id) and renames those
 /// whose name is already taken: "Pass 1" from project "Bracket" becomes "Pass 1 (Bracket)".
-pub fn remap(passes: &mut [LoadedPass], next_id: u32, taken: &[String], project: &str) -> u32 {
+/// `folder_taken` says whether the pass folder of an id already holds files on disk (a scan
+/// recorded but never saved): that id is skipped, as a new scan skips it.
+pub fn remap(passes: &mut [LoadedPass], next_id: u32, taken: &[String], project: &str, folder_taken: &dyn Fn(u32) -> bool) -> u32 {
     let mut id = next_id;
     let mut names: Vec<String> = taken.to_vec();
     for p in passes {
+        while folder_taken(id) {
+            id += 1;
+        }
         p.stored.id = id;
         id += 1;
         if names.contains(&p.stored.name) {
@@ -213,7 +218,7 @@ mod tests {
     #[test]
     fn added_passes_get_fresh_ids_and_unique_names() {
         let mut passes = vec![loaded(1, "Pass 1"), loaded(2, "Flipped"), loaded(7, "Pass 1 (Other)")];
-        let next = remap(&mut passes, 5, &["Pass 1".to_string(), "Pass 2".to_string()], "Other");
+        let next = remap(&mut passes, 5, &["Pass 1".to_string(), "Pass 2".to_string()], "Other", &|_| false);
         assert_eq!(next, 8);
         let ids: Vec<u32> = passes.iter().map(|p| p.stored.id).collect();
         assert_eq!(ids, vec![5, 6, 7]);

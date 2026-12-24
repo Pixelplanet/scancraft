@@ -293,3 +293,48 @@ None failed or was run again.
 - A file that is no longer used and cannot be deleted stays on disk, now with a line in the log. If it is a pass's
   `markers.json` or `marker_map.json`, it is read again at the next open (seen by the review, only read).
 - Quit with an emptied project among the tabs: Save All stops there with the message of E.
+
+## Third review (2026-12-24, agent pool job j-20261224-135448-dd10)
+
+Fixes for the save/open findings of the third review, on the joint integration branch
+(`agent/j-20261224-135448-dd10`). All tests run with `cargo test --release -j 4 … -- --skip discovery`
+on Linux; nothing was clicked through in a window.
+
+| Finding | What changed | Test (seen to fail with the rule off) |
+| --- | --- | --- |
+| SAVE-3 (medium) Import Scan / Add Project reuse a never-saved scan's folder and overwrite its capture record | One `free_pass_id` with the `pass_folder_taken` loop for scans, imports and added passes; `imports::remap` asks for every id it gives | `an_import_or_an_added_pass_never_takes_the_id_of_a_pass_folder_on_disk` |
+| SAVE-1 (medium) Save As writes nothing when the old folder's raw recordings cannot be copied | A folder tab's save no longer fails when `copy_item_files(old, …, RawRecordings)` errors: the project is written and the message names the recordings and where they stay. Bundle tabs keep the error (their working folder is removed after the save). `walk_files` errors name the path | `a_save_as_writes_the_project_when_the_old_folder_is_gone` |
+| Second reader, medium: saving a recovered bundle as a project folder loses a never-saved scan's capture record | New `workdir::copy_pass_folders` copies the whole folder of every pass the project does not name (raw + capture.json + tracking.csv + calibration), before `copy_item_files`, in both the folder-save and the bundle-save path | `a_save_copies_the_whole_folder_of_a_scan_that_was_never_saved` |
+| SAVE-2 (low) on a drive without hard links a briefly held file fails the save at once | `fsutil::rename_replace` waits on raw_os_error 5/32/33 (`is_briefly_held`); a new `remove_waiting` is used in `put_back` and for `.old.tmp` cleanup | `briefly_held_errors_are_the_windows_sharing_ones` (cfg(windows) assertions; the wait itself is Windows-only) |
+| SAVE-4 (low) a failed save to a proposed name cannot be tried again there | The proposal refusal requires `storage::occupied(&target).is_some()`; an empty folder the failed save created does not refuse the retry | `a_failed_save_to_a_proposed_name_can_be_tried_again_there`, `a_proposed_name_really_taken_is_still_refused` |
+| SAVE-5 (low) after Save Anyway a parked read-only tab reads from the wrong project | `source_moved` is called for the stores of all tabs, parked ones too | `a_parked_read_only_tab_follows_its_source_when_another_tab_renames_it` |
+| SAVE-6 (low) the "cleaned" mark of an unread merged model is lost at the next save | `Unread::merged_cleaned` keeps the mark; `write_project` writes it into the settings when the merged model is kept; a new merged model clears it | `an_unreadable_cleaned_merged_model_keeps_its_mark` |
+| SAVE-7 (low) "Cleared all scan data" leaves out passes that could not be read | Clear All keeps the unread passes (nothing unread is deleted) and says so: "Cleared all scan data except Pass 2, which could not be read" | `clear_all_says_when_a_pass_that_could_not_be_read_stays`, `clear_all_with_nothing_unread_says_the_plain_message` |
+| SAVE-8 (low) a complete save is reported as failed when the late capture files cannot be written | `SaveInput::write` returns a note instead of an error when the late `capture::write` fails after `save_keeping` put the whole project in place: the save is reported as done (with the note), the copied recordings stay, the stamp is updated, the tab stays marked as changed | `a_late_capture_record_that_cannot_be_written_is_a_note_not_a_failed_save` |
+| Second reader, low: `bring_along` leaves a kept part whose drive is gone behind without a word | `bring_along` returns `Ok(false)` when a kept file is missing at the old folder; `write_project`/`save_keeping` return the list of relative paths; the save message names the files and the old place they stay at | `a_save_names_the_kept_files_that_were_not_brought_along`, `a_save_that_brings_every_kept_file_along_has_no_note` |
+
+**Existing test changed:** `a_save_that_cannot_copy_the_recordings_can_be_tried_again` (SAVE-1) expected
+the save to fail when the old folder's recordings cannot be copied; it now expects the save to succeed
+with the note. That is the finding's own scenario: the app's advice (save elsewhere) leads to a save
+that must write the project. No test was loosened or deleted.
+
+**Rule-disable checks** (every new test was run once with its rule switched off and seen to fail):
+SAVE-3 (remap without the folder-taken loop), SAVE-1 (copy error propagated again), second-reader medium
+(`copy_pass_folders` call removed), SAVE-4 (`occupied()` check removed), SAVE-5 (parked-tab loop removed),
+SAVE-6 (`merged_cleaned` write removed), SAVE-7 (message wrapper disabled), SAVE-8 (late-write error
+propagated with `?` again), second-reader low (`bring_along` silent skip restored). SAVE-2's wait is
+Windows-only; on Linux its test asserts the error-code classification under cfg(windows).
+
+**Tests:** app 864 passed, 0 failed, 36 ignored (exit 0); `scancraft-io` 86 passed, 0 failed (exit 0).
+Both with `-- --skip discovery`, `cargo test --release -j 4`, on 2026-12-24.
+
+**Limits**
+
+- Linux only. The Windows-only waits (SAVE-2) are exercised by cfg(windows) assertions and the
+  no-hard-links switch, not on a real Windows handle or an exFAT drive.
+- SAVE-8's test fails the late write with a directory at its temporary path (deterministic on any OS),
+  not with a real full disk; the app-level scenario (worker outlasting the 30 s wait) was not run
+  end to end because the wait is a constant.
+- SAVE-7 keeps the unread passes rather than deleting them (the finding offered both; keeping matches
+  "nothing unread is deleted").
+- Not clicked through in a window.

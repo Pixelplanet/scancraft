@@ -1460,6 +1460,34 @@ fn an_unreadable_result_keeps_what_it_was_made_from() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The "cleaned" mark of a merged model that could not be read survives a save (SAVE-6): it
+/// lives in the settings, which a save rebuilds, so it is kept in `Unread` beside the Plane Cut
+/// and written back when the merged model is kept. Without a Plane Cut, only the settings mark
+/// says it was cleaned.
+#[test]
+fn an_unreadable_cleaned_merged_model_keeps_its_mark() {
+    let dir = temp_dir("unread-cleaned-mark");
+    let folder = dir.join("Part");
+    let mut stored = rich_project(1);
+    // Cleaned, but no Plane Cut: only the settings mark says so.
+    crate::app::results::save_merged_cleaned(true, &mut stored.settings);
+    assert!(stored.merged_table_cut.is_none());
+    project::save(&folder, &stored).unwrap();
+    let merged = folder.join("outputs/merged.ply");
+    let good = std::fs::read(&merged).unwrap();
+    std::fs::write(&merged, &good[..good.len() / 2]).unwrap();
+    let mut app = opened(&folder);
+    assert!(app.merged.is_none(), "the merged model could not be read");
+    app.project.notes = "changed".into();
+    save_to(&mut app, &folder);
+    release(&mut app);
+    std::fs::write(&merged, &good).unwrap();
+    let mut app = opened(&folder);
+    assert!(app.merged.as_ref().is_some_and(|m| m.cleaned), "the cleaned mark was lost at the save");
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A pass whose cleaned surface could not be read is not added to another tab as if it were whole.
 #[test]
 fn passes_of_a_tab_that_could_not_be_read_whole_are_not_added_to_another() {
@@ -1925,8 +1953,10 @@ fn an_unread_pass_is_not_called_never_saved() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A save to a new folder that cannot bring the raw recordings along leaves nothing there that the
-/// next try takes for another project.
+/// A save to a new folder that cannot bring the raw recordings along: since SAVE-1 the save
+/// succeeds and says the recordings were not copied and where they stay (the old folder of a
+/// folder tab is still there). Nothing half-saved is left that the next try takes for another
+/// project.
 #[cfg(unix)]
 #[test]
 fn a_save_that_cannot_copy_the_recordings_can_be_tried_again() {
@@ -1943,13 +1973,18 @@ fn a_save_that_cannot_copy_the_recordings_can_be_tried_again() {
     app.save_project(copy.clone());
     finish_job(&mut app);
     mode(0o644);
-    assert!(app.status.starts_with("Could not save the project") && app.project.path.as_deref() == Some(folder.as_path()), "{}", app.status);
+    // The save succeeds; the message says the recordings were not copied and where they stay.
+    assert!(app.status.starts_with("Saved") && app.status.contains("raw recordings were not copied"), "{}", app.status);
+    assert!(app.status.contains("Part"), "the old place is not named: {}", app.status);
+    assert_eq!(app.project.path.as_deref(), Some(copy.as_path()));
+    // The recordings stayed in the old folder (the copy removed its partial copies).
+    assert_eq!(std::fs::read(folder.join("pass-1/raw.bin")).unwrap(), b"the recording");
+    assert_eq!(std::fs::read(folder.join("pass-1/raw-2.bin")).unwrap(), b"more");
+    // The tab has moved to `copy`. Saving there again (now that the file can be read) asks
+    // about nothing.
     app.save_project(copy.clone());
-    let asked = app.save_conflict.as_ref().map(|c| c.message.clone());
-    assert_eq!(asked, None, "its own half save is another project");
     finish_job(&mut app);
-    assert!(app.status.starts_with("Saved") && !dir.join("Copy (2)").exists(), "{}", app.status);
-    assert_eq!((std::fs::read(copy.join("pass-1/raw.bin")).unwrap(), std::fs::read(copy.join("pass-1/raw-2.bin")).unwrap()), (b"the recording".to_vec(), b"more".to_vec()));
+    assert!(app.save_conflict.is_none() && app.status.starts_with("Saved"), "{}", app.status);
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2007,5 +2042,357 @@ fn a_save_never_renames_the_folder_that_holds_the_open_project() {
     app.switch_tab(0);
     release(&mut app);
     assert!(tree(&outer) == before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------- SAVE-3: a pass folder on disk keeps its id
+
+/// A pass folder with a recording the project does not name (scanned, never saved) keeps its id
+/// and its files: Import Scan and Add Project skip it, as a new scan does.
+#[test]
+fn an_import_or_an_added_pass_never_takes_the_id_of_a_pass_folder_on_disk() {
+    let dir = temp_dir("save3-id");
+    let folder = saved_folder(&dir, "Part", "saved", None);
+    // pass-2: a scan recorded into the project folder, never saved (the app stopped first).
+    let lost = folder.join("pass-2");
+    std::fs::create_dir_all(&lost).unwrap();
+    std::fs::write(lost.join("raw.bin"), b"the lost scan's stream").unwrap();
+    std::fs::write(lost.join("capture.json"), b"{\"the lost scan's settings\"}").unwrap();
+    std::fs::write(lost.join("tracking.csv"), b"the lost scan's log").unwrap();
+
+    // Import Scan: the imported pass gets id 3, not 2.
+    let mut app = opened(&folder);
+    assert_eq!(app.next_pass_id, 2, "pass 2 was never saved");
+    assert_eq!(app.unsaved_pass_folders(), vec![2]);
+    app.import_scan(write_scan(&dir));
+    finish_job(&mut app);
+    assert_eq!(app.passes.iter().map(|p| p.id).collect::<Vec<_>>(), vec![1, 3], "{}", app.status);
+    assert_eq!(app.next_pass_id, 4);
+
+    // Add Project: the added passes get ids 4 and 5, not 2.
+    let other = dir.join("Other");
+    crate::dev::write_demo_project(&other).unwrap();
+    app.add_project(other.clone());
+    finish_job(&mut app);
+    assert_eq!(app.passes.iter().map(|p| p.id).collect::<Vec<_>>(), vec![1, 3, 4, 5], "{}", app.status);
+    release(&mut app);
+
+    // Saved, the lost scan's folder is byte for byte what it was, and still not in the project.
+    app = opened(&folder);
+    save_to(&mut app, &folder);
+    assert_eq!(std::fs::read(lost.join("raw.bin")).unwrap(), b"the lost scan's stream");
+    assert_eq!(std::fs::read(lost.join("capture.json")).unwrap(), b"{\"the lost scan's settings\"}");
+    assert_eq!(std::fs::read(lost.join("tracking.csv")).unwrap(), b"the lost scan's log");
+    assert_eq!(app.unsaved_pass_folders(), vec![2], "the notice comes again: {}", app.status);
+    assert!(!on_disk(&folder).passes.iter().any(|p| p.id == 2), "the lost scan was written into the project");
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------- SAVE-1: a save is not stopped by recordings that cannot be copied
+
+/// Save As from a folder tab whose old folder is gone (the drive went away): the project is
+/// written to the new place and the message says the recordings were not copied and where they
+
+/// The same for Save as Bundle from a folder tab whose old folder is gone and whose bundle
+
+/// Save As from a folder tab whose old folder is gone (the drive went away), the tab still
+/// holding its store: the project is written to the new place and the message says the
+/// recordings were not copied and where they were.
+#[test]
+fn a_save_as_writes_the_project_when_the_old_folder_is_gone() {
+    let dir = temp_dir("save1-gone2");
+    let folder = saved_folder(&dir, "Part", "saved", Some(b"the recording"));
+    let mut app = opened(&folder);
+    // The drive goes away: the old folder is gone, but the tab still holds its store.
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert!(app.project.store.data_dir().is_some(), "the store still names the old folder");
+    let target = dir.join("Copy");
+    app.save_project(target.clone());
+    finish_job(&mut app);
+    assert!(app.status.starts_with("Saved"), "the save failed: {}", app.status);
+    assert!(app.status.contains("raw recordings were not copied"), "nothing said about the recordings: {}", app.status);
+    assert_eq!(on_disk(&target).notes, "saved", "the project was not written");
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------- SAVE (2nd reader): a never-saved scan keeps its whole folder
+
+/// Saving a tab whose data folder holds a pass folder the project does not name (scanned, never
+/// saved) to another place copies that folder whole: raw streams, capture record, calibration.
+/// Before, only the raw recordings were copied and the capture record stayed behind, so the
+/// scan could not be replayed from the new place.
+#[test]
+fn a_save_copies_the_whole_folder_of_a_scan_that_was_never_saved() {
+    let dir = temp_dir("save-unsaved-folder");
+    let folder = saved_folder(&dir, "Part", "saved", None);
+    // pass-2: a scan recorded into the project folder, never saved.
+    let lost = folder.join("pass-2");
+    std::fs::create_dir_all(lost.join("calibration")).unwrap();
+    std::fs::write(lost.join("raw.bin"), b"the lost scan's stream").unwrap();
+    std::fs::write(lost.join("capture.json"), b"{\"the lost scan's settings\"}").unwrap();
+    std::fs::write(lost.join("tracking.csv"), b"the lost scan's log").unwrap();
+    std::fs::write(lost.join("calibration/camparam.yaml"), b"the calibration").unwrap();
+
+    let mut app = opened(&folder);
+    assert_eq!(app.unsaved_pass_folders(), vec![2]);
+    let target = dir.join("Copy");
+    app.save_project(target.clone());
+    finish_job(&mut app);
+    assert!(app.status.starts_with("Saved"), "{}", app.status);
+    // The whole folder is in the new place.
+    let copied = target.join("pass-2");
+    assert_eq!(std::fs::read(copied.join("raw.bin")).unwrap(), b"the lost scan's stream");
+    assert_eq!(std::fs::read(copied.join("capture.json")).unwrap(), b"{\"the lost scan's settings\"}");
+    assert_eq!(std::fs::read(copied.join("tracking.csv")).unwrap(), b"the lost scan's log");
+    assert_eq!(std::fs::read(copied.join("calibration/camparam.yaml")).unwrap(), b"the calibration");
+    // And the old folder still has it (a folder tab's old folder stays).
+    assert_eq!(std::fs::read(lost.join("capture.json")).unwrap(), b"{\"the lost scan's settings\"}");
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------- SAVE-4: a failed save to a proposed name can be tried again
+
+/// A save to a proposed name that failed leaves the folder the lock attempt created empty
+/// behind. Trying the same save again must not refuse it as "created meanwhile by another
+/// save": the folder holds nothing (`occupied` is `None`), so it is this save's own leftover.
+/// Before, any existing folder at the proposed name was refused.
+#[test]
+fn a_failed_save_to_a_proposed_name_can_be_tried_again_there() {
+    let dir = temp_dir("save4-retry");
+    let folder = saved_folder(&dir, "Part", "saved", None);
+    foreign_lock(&folder, other_pc());
+    let mut app = self::app();
+    app.open_project(folder.clone());
+    app.open_read_only();
+    finish_job(&mut app);
+    let proposal = std::path::PathBuf::from(&app.settings.project_path);
+    assert!(app.project.proposed.is_some(), "a free name is proposed: {}", app.status);
+    // The state a failed save leaves: the proposed folder exists but is empty (the lock
+    // attempt created it, the job never wrote anything).
+    std::fs::create_dir_all(&proposal).unwrap();
+    assert!(proposal.exists() && crate::storage::occupied(&proposal).is_none());
+    // The same save to the same name goes through (it is not taken for another save's).
+    app.save_project(proposal.clone());
+    finish_job(&mut app);
+    assert!(app.status.starts_with("Saved"), "the retry was refused: {}", app.status);
+    assert_eq!(app.project.path.as_deref(), Some(proposal.as_path()));
+    assert_eq!(on_disk(&proposal).notes, "saved");
+    release(&mut app);
+    let _ = std::fs::remove_file(scancraft_io::lock::LockFile::path_for(&folder));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The other side: a proposed name that another save really took (a project is there) is
+/// still refused, and the next free name proposed.
+#[test]
+fn a_proposed_name_really_taken_is_still_refused() {
+    let dir = temp_dir("save4-taken");
+    let folder = saved_folder(&dir, "Part", "saved", None);
+    foreign_lock(&folder, other_pc());
+    let mut app = self::app();
+    app.open_project(folder.clone());
+    app.open_read_only();
+    finish_job(&mut app);
+    let proposal = std::path::PathBuf::from(&app.settings.project_path);
+    assert!(app.project.proposed.is_some());
+    // Another save really made a project there.
+    let mut other = self::app();
+    add_fixed_pass(&mut other, 1, table_and_block(), Transform::default());
+    other.project.notes = "the other save".into();
+    other.save_project(proposal.clone());
+    finish_job(&mut other);
+    assert_eq!(other.project.path.as_deref(), Some(proposal.as_path()), "{}", other.status);
+    release(&mut other);
+    // This tab's save to the same name is refused; the next free name is proposed.
+    app.save_project(proposal.clone());
+    assert!(app.busy.is_none() && app.status.contains("created meanwhile"), "{}", app.status);
+    assert!(app.project.path.is_none(), "nothing was saved over the other project");
+    assert_eq!(on_disk(&proposal).notes, "the other save", "the other project is untouched");
+    release(&mut app);
+    let _ = std::fs::remove_file(scancraft_io::lock::LockFile::path_for(&folder));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------- SAVE-5: source_moved reaches the parked tabs too
+
+/// A read-only tab parked in the background whose source folder is renamed by a Save Anyway in
+/// another tab must follow the rename: its next save reads from the new place, not from the
+/// folder that now holds another project. Before, only the active tab's store was updated.
+#[test]
+fn a_parked_read_only_tab_follows_its_source_when_another_tab_renames_it() {
+    let dir = temp_dir("save5-parked");
+    let folder = saved_folder(&dir, "Part", "original", Some(b"original recording"));
+    foreign_lock(&folder, other_pc());
+
+    // Tab A: a read-only copy of Part (another PC holds it).
+    let mut app = self::app();
+    app.open_project(folder.clone());
+    app.open_read_only();
+    finish_job(&mut app);
+    assert!(app.project.store.read_only_source().is_some(), "read-only: {}", app.status);
+
+    // Tab B: a new project, saved over Part with Save Anyway (Part is renamed aside).
+    // (The other PC has let go of its lock by now.)
+    let _ = std::fs::remove_file(scancraft_io::lock::LockFile::path_for(&folder));
+    app.new_tab();
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    app.project.notes = "the new project".into();
+    app.save_project(folder.clone());
+    assert!(app.save_conflict.is_some(), "the question about the other project: {}", app.status);
+    app.save_anyway();
+    finish_job(&mut app);
+    assert!(app.status.starts_with("Saved"), "{}", app.status);
+    // Find where the original went: it is the folder with the original notes.
+    let mut renamed = None;
+    for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+        let p = entry.path();
+        if p.is_dir() && p != folder {
+            if let Ok(f) = scancraft_io::project::locate(&p).and_then(|l| scancraft_io::project::read_project_file(&l.file)) {
+                if f.notes == "original" {
+                    renamed = Some(p);
+                }
+            }
+        }
+    }
+    let renamed = renamed.expect("the original project was renamed aside");
+
+    // Back to tab A (parked): its store must now point at the renamed folder.
+    app.switch_tab(0);
+    let source = app.project.store.read_only_source().expect("still read-only");
+    assert!(crate::storage::same_path(source, &renamed),
+        "the parked tab still reads from the old place: {} vs {}", source.display(), renamed.display());
+    release(&mut app);
+    let _ = std::fs::remove_file(scancraft_io::lock::LockFile::path_for(&folder));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------- SAVE-7: Clear All says what it leaves
+
+/// Clear All with a pass that could not be read: the pass is not deleted (nothing unread is),
+/// and the message says it stays. Before, "Cleared all scan data" was said although the pass
+/// remained in the project file and came back at the next open.
+#[test]
+fn clear_all_says_when_a_pass_that_could_not_be_read_stays() {
+    let dir = temp_dir("save7-clear");
+    let (folder, good) = damaged_project(&dir, "pass-2/surface.ply");
+    let mut app = opened(&folder);
+    assert!(!app.project.unread.passes.is_empty(), "pass 2 could not be read: {}", app.status);
+    let name = app.project.unread.passes[0].name.clone();
+    app.clear_session();
+    assert!(app.passes.iter().all(|p| p.id != 2), "the readable passes are cleared");
+    assert!(app.status.contains("except") && app.status.contains(&name),
+        "nothing said about the unread pass: {}", app.status);
+    // The unread pass is still in the project file after a save.
+    add_fixed_pass(&mut app, 5, table_and_block(), Transform::default());
+    app.next_generation += 1;
+    save_to(&mut app, &folder);
+    release(&mut app);
+    std::fs::write(folder.join("pass-2/surface.ply"), &good).unwrap();
+    let mut app = opened(&folder);
+    assert!(app.passes.iter().any(|p| p.id == 2), "the unread pass came back: {}", app.status);
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Clear All with everything readable says the plain message.
+#[test]
+fn clear_all_with_nothing_unread_says_the_plain_message() {
+    let dir = temp_dir("save7-plain");
+    let folder = saved_folder(&dir, "Part", "saved", None);
+    let mut app = opened(&folder);
+    app.clear_session();
+    assert_eq!(app.status, "Cleared all scan data");
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------- SAVE-8: a late capture record is a note, not a failed save
+
+/// A save whose late capture record cannot be written (the worker outlasted the wait, then the
+/// write fails) still returns the project as written, with a note: the project is complete on
+/// disk and the next save writes the record again. Before, the error failed the whole save.
+/// The late write runs outside the save's `all_or_nothing`, so its temporary file is
+/// `tracking.csv.tmp` (within the set it is `tracking.csv.save.tmp`): a directory at that path
+/// fails only the late write, as a full disk would.
+#[test]
+fn a_late_capture_record_that_cannot_be_written_is_a_note_not_a_failed_save() {
+    let dir = temp_dir("save8-late-capture");
+    let target = dir.join("Part");
+    std::fs::create_dir_all(&target).unwrap();
+    let mut app = app();
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    app.passes[0].meta.capture = Some(Arc::new(std::sync::Mutex::new(crate::capture::CaptureLog::default())));
+    // The worker outlasted the save's wait: the pass's capture files are written once more
+    // after the project is in place.
+    app.scan_workers.begin(1);
+    // A directory at the late write's temporary path: File::create fails there (EISDIR), while
+    // the save's own staged write (`.save.tmp`) is unaffected.
+    std::fs::create_dir_all(target.join("pass-1/tracking.csv.tmp")).unwrap();
+    let input = app.save_input();
+    let result = input.write("Part".to_string(), &target, None);
+    app.scan_workers.end(1);
+    let note = result.expect("the complete project must not be reported as failed");
+    let note = note.expect("a note about the capture record that was not written");
+    assert!(note.contains("capture record") && note.contains("save again"), "unexpected note: {note}");
+    // The project itself is complete on disk.
+    let saved = project::load(&target).unwrap();
+    assert!(saved.passes.iter().any(|p| p.id == 1), "the pass is not in the saved project");
+    // The pass's earlier capture record is still there (written by the save itself).
+    assert!(target.join("pass-1/capture.json").is_file(), "the save's own capture record is missing");
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+// ------------------------- second-reader low: a save names the kept files not brought along
+
+/// A save to another folder whose old folder cannot be reached (or where a kept file is missing)
+/// says which kept files were not copied and where they were, instead of silently leaving them
+/// behind. Before, `bring_along` skipped a missing source without a word and the bundle's project
+/// file named files it did not hold.
+#[test]
+fn a_save_names_the_kept_files_that_were_not_brought_along() {
+    let dir = temp_dir("save-not-brought");
+    let old = dir.join("Old");
+    let target = dir.join("New");
+    std::fs::create_dir_all(&target).unwrap();
+    // A project with an unread mesh: the mesh file is kept and copied from the old folder.
+    let (folder, _good) = damaged_project(&dir, "outputs/mesh.ply");
+    std::fs::rename(&folder, &old).unwrap();
+    let mut app = opened(&old);
+    assert!(!app.project.unread.outputs.is_empty(), "the mesh could not be read: {}", app.status);
+    // The old folder goes away before the save.
+    std::fs::remove_dir_all(&old).unwrap();
+    let input = app.save_input();
+    let note = input.write("New".to_string(), &target, Some(&old)).expect("the save itself works");
+    let note = note.expect("a note about what was not brought along");
+    assert!(note.contains("not copied from") && note.contains("outputs/mesh.ply"),
+        "the note does not name the missing file and the old place: {note}");
+    // The project file is complete; the mesh entry is kept (it comes back when the file can be read).
+    let saved = project::load(&target).unwrap();
+    assert!(saved.mesh.is_none(), "the unread mesh is not in the new project as read");
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A save whose old folder still holds every kept file copies them and has no such note.
+#[test]
+fn a_save_that_brings_every_kept_file_along_has_no_note() {
+    let dir = temp_dir("save-all-brought");
+    let (folder, _good) = damaged_project(&dir, "outputs/mesh.ply");
+    let on_disk = std::fs::read(folder.join("outputs/mesh.ply")).unwrap();
+    let target = dir.join("New");
+    std::fs::create_dir_all(&target).unwrap();
+    let mut app = opened(&folder);
+    assert!(!app.project.unread.outputs.is_empty(), "the mesh could not be read: {}", app.status);
+    let input = app.save_input();
+    let note = input.write("New".to_string(), &target, Some(&folder)).expect("the save works");
+    assert!(note.is_none(), "unexpected note although everything was copied: {note:?}");
+    assert!(target.join("outputs/mesh.ply").is_file(), "the kept mesh was not copied");
+    assert_eq!(std::fs::read(target.join("outputs/mesh.ply")).unwrap(), on_disk);
+    app.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
