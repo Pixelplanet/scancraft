@@ -222,11 +222,16 @@ Project folder (form A): `<name>.scancraft`, the project file (JSON: passes, mod
 
 - *All or nothing.* Every file of a save is first written beside its place (`.tmp`) and flushed; only when
   all are written are they renamed, the project file last, and files no longer needed deleted
-  (`scancraft_io::fsutil::all_or_nothing`). A full disk leaves the project as it was. A power cut exactly
-  between two renames can leave files of both saves; such a project opens.
+  (`scancraft_io::fsutil::all_or_nothing`). A full disk leaves the project as it was. When a file cannot
+  be replaced (another program holds it open), those already renamed are put back: each old file keeps a second
+  name (`.old.tmp`) until the set is complete. A power cut exactly between two renames can leave files of both
+  saves; such a project opens. On a drive without hard links (exFAT, FAT) the old file is renamed instead, so a
+  power cut at that moment can leave one file only under its `.old.tmp` name; never the project file.
 - *A file that cannot be read costs only its part.* The project opens without it, the message names it, and
   a save keeps the file and its entry (`apps/scancraft/src/unread.rs`), so it is back once it can be read.
-  What the user makes anew in its place (a cleaning, a mesh) replaces it for good. A pass is not continued while a
+  What the user makes anew in its place (a cleaning, a mesh) replaces it for good. An unread merged model or
+  mesh whose passes change is outdated like a readable one: the message says that saving leaves it out, and Undo
+  before the save keeps it. A pass is not continued while a
   record the capture would write anew cannot be read, and no unaligned pass takes the place of an unread reference.
 - *Another project is never replaced without a question.* Saving a new project over an existing one asks;
   Save Anyway renames the other project's folder and keeps it (a bundle file is replaced, and the question

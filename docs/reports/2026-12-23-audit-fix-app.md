@@ -128,10 +128,9 @@ The first seven failed on `7182a26`, the last three on `8020306`.
 ## Left as it is
 
 - A crash exactly between two renames can leave new files of one pass with old ones of another. The project opens.
+  (On a drive without hard links see "Review" below.)
 - A picture file cut in half is not noticed. A missing `markers.json`, `marker_map.json` or `capture.json` is not named,
   because the project file does not list them; one that is there and cannot be read is.
-- A merged model or mesh whose file could not be read stays in the project file also when its passes change before the
-  next save, and is shown again once it can be read.
 - A mesh saved before this change does not say what it was made from: any change of a pass deletes it (with the message),
   and Reconstruct takes all passes, by name. Cleaning a pass still deletes every mesh, also one of other passes.
 - A pass whose capture record, live mask, calibration, picture list, markers, marker map or depth views cannot be read
@@ -253,3 +252,44 @@ tests took 35 s together beside two builds, without fixed sleeps.
 5. Global Marker on a map of another place, for more than 10 s: is the long message readable in a narrow window?
 6. Export twice: "Replaces the existing file" in amber above "Saves to …". `tool:export,shot`
 7. Continue a Cross Lines pass while the setup shows Full-field HD, and look away from the markers. `continue:1`
+
+# Review (2026-12-24)
+
+An independent review of `49702ed` found seven faults, three medium and four low. All seven held and are fixed. The
+tests are at the end of `audit_tests.rs`; each failed before its fix for the reason given.
+
+| Finding | What the user sees now | Test | Failure before |
+| --- | --- | --- | --- |
+| **A** (medium) one file that another program holds open leaves a mixture of the old and the new save | The save fails and the project is as it was: files already replaced are put back. If one cannot be, the message names it | `a_save_that_cannot_replace_one_file_leaves_the_project_as_it_was`, `a_file_that_cannot_be_replaced_takes_the_whole_set_back` (`scancraft-io`) | "36 of 38 failed saves changed the project" |
+| **B** (medium) an unread merged model or mesh comes back as current after its passes changed | The rule of the readable results: "The merged model that could not be read no longer matches. Saving leaves it out, Undo keeps it." Also after Clear All and after turning the project, where it could not move along | `an_unreadable_result_does_not_come_back_after_its_passes_changed`, `an_unreadable_mesh_stays_when_other_passes_change` | "outdated and back as current", 10 of 10 (delete, clean, scale, move, leave out of Merge; merged model and mesh) |
+| **C** (medium) an unread pass is also called "never saved" | Only the folders of passes that really were never saved are named | `an_unread_pass_is_not_called_never_saved` | "Could not read Captured 1 … pass-1, pass-7 in … hold a recording that is not in the project" |
+| **D** (low) the app takes its own half save for another project | The recordings are copied first, and a save that fails removes its copies: trying again works | `a_save_that_cannot_copy_the_recordings_can_be_tried_again` | "Copy holds another project: Copy, 2 passes." |
+| **E** (low) closing after the only scan was undone offers a save that cannot work | "… has no scans left, so there is nothing to save · Redo brings back what was undone. Discard Changes deletes its raw scan recordings (…)", without a Save button. A refused save says the same | `closing_after_the_only_scan_was_undone_does_not_offer_to_save` | "Save them before closing? \| Save As…" |
+| **F** (low) the strip says that Continue uses only the pass's settings | "… own settings with the setup's exposure and depth window" | `the_strip_does_not_contradict_…` (one line added) | the old sentence |
+| **G** (low) Save Anyway renames a folder that holds the open project | Refused before anything is asked or renamed: "… holds another project and also …, which is open. Choose another folder". This holds for the projects of all tabs | `a_save_never_renames_the_folder_that_holds_the_open_project` | "the open project was renamed away: … No such file or directory" |
+
+`an_unreadable_mesh_stays_…` guards against dropping too much; it passed before as well.
+
+**Measured again**, with a temporary test that is not in the tree:
+
+- A full 1 MB file system: 22 saves with 0 to 300 kB free. 14 failed and left the project byte for byte as it was; 8
+  had room and worked.
+- A file locked by the system (`chattr +i`), each of the 18 files of the project in turn: 16 saves were refused and
+  changed nothing. The other two files were pictures the new save no longer uses: it worked, and they stayed on disk.
+- The round trip (undo all, redo all) and the settings of the 63 start situations are tests and pass unchanged. A
+  history step additionally holds the list of unread results, which is empty in a project that was read whole.
+
+**Tests:** 774 passed in the app (30 ignored, as before; 767 before this review), 85 in `scancraft-io`, 1 end-to-end.
+None failed or was run again.
+
+**Limits**
+
+- Not run on Windows. There "held open" is only simulated, by a switch in the tests that makes one file refuse.
+- Drives without hard links (exFAT, FAT) are simulated the same way. There the old file is renamed for a moment
+  instead of getting a second name, so a power cut exactly then can leave that file only as `<name>.old.tmp`. The
+  project file is always replaced in one step.
+- After a save has left out an unread result, Undo brings back the passes but not that result: its file is gone. The
+  message says so beforehand.
+- A file that is no longer used and cannot be deleted stays on disk, now with a line in the log. If it is a pass's
+  `markers.json` or `marker_map.json`, it is read again at the next open (seen by the review, only read).
+- Quit with an emptied project among the tabs: Save All stops there with the message of E.
