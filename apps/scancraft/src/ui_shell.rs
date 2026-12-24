@@ -514,6 +514,7 @@ fn tracking_status_line(app: &ScanCraftApp, t: &Tokens) -> (egui::Color32, Strin
             scancraft_slam::TrackingState::Tracking => (t.agent_ok, "Tracking".to_string()),
             scancraft_slam::TrackingState::Lost => (t.error, "Tracking lost".to_string()),
             // Laser modes wait for their first pose (markers, the dot pattern) and say for what.
+            scancraft_slam::TrackingState::Idle if app.waits_for_marker_map() => (t.warning, "Waiting for the marker map".to_string()),
             scancraft_slam::TrackingState::Idle => match crate::ui_viewport::waiting_for(&app.hint_config(), s.pose_without_points, s.laser_calibrating) {
                 Some(what) => (t.warning, crate::ui_viewport::with_calibration_progress(what, Some(s))),
                 None => (t.text_dim, "Tracking idle".to_string()),

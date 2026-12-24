@@ -2116,6 +2116,9 @@ pub(crate) fn room_light_hint(status: &scancraft_slam::TrackingStatus, config: &
 /// pose is followed, the frames add no points.
 pub(crate) const TOO_FAST_TO_FUSE: &str = "Slow down · too fast to add points";
 
+/// Laser modes tracked by markers before the first pose (against a stored map: `app_hints.rs`).
+pub(crate) const WAITING_FOR_MARKERS: &str = "Waiting for markers · aim at four or more";
+
 const CALIBRATING: &str = "Calibrating the laser lines";
 
 const TOO_FAINT: &str = "Laser lines too faint to calibrate";
@@ -2244,7 +2247,7 @@ pub(crate) fn tracking_pill_locating(status: Option<&scancraft_slam::TrackingSta
         TrackingState::Idle if pose_led(config) && status.pose_without_points => {
             Some((Tone::Warning, "No laser line points yet · aim the lines at the object"))
         }
-        TrackingState::Idle if pose_led(config) && markers => Some((Tone::Warning, "Waiting for markers · aim at four or more")),
+        TrackingState::Idle if pose_led(config) && markers => Some((Tone::Warning, WAITING_FOR_MARKERS)),
         TrackingState::Idle if pose_led(config) && config.tracking == TrackingMode::Color => {
             Some((Tone::Warning, "Waiting for the dot pattern · aim at the object"))
         }

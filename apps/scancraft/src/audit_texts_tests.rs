@@ -474,3 +474,48 @@ fn a_continued_pass_gets_the_hints_of_its_own_mode() {
     app.scan_config.depth_gain = 8;
     assert_eq!(hints(&app), " | Tracking", "the raised gain brightens the picture by itself");
 }
+
+/// A stored map of a place the simulator does not show.
+fn foreign_map() -> scancraft_markers::StoredMarkerMap {
+    let at = |i: usize| (Vec3::new((i * i) as f32 * 7.0, (i % 5) as f32 * 31.0, (i % 3) as f32 * 11.0), 4.0);
+    scancraft_markers::StoredMarkerMap::from_markers("Elsewhere", scancraft_markers::MapOrigin::Imported { file: "x".into() }, (0..12).map(at))
+}
+
+#[test]
+fn a_pass_that_waits_for_its_marker_map_says_so_in_every_scan_mode() {
+    use scancraft_driver::{LightSource::*, TrackingMode::*};
+    use scancraft_slam::{TrackingState, TrackingStatus};
+    let mut app = pop4_app();
+    let map = foreign_map();
+    let id = map.id.clone();
+    app.marker_maps.maps.push(Arc::new(map));
+    app.choose_mode(crate::scan_modes::Field::Tracking, Choice { tracking: GlobalMarker, ..app.mode_choice() });
+    app.choose_marker_map(Some(id));
+    app.scan_config.turntable_mode = plain().turntable_mode;
+    app.start_scan();
+    pump(&mut app, Duration::from_secs(120), "frames", &|a| a.active_pass.is_some_and(|id| logged(a, id) >= 4) && a.tracking.is_some());
+    assert_eq!(app.tracking.as_ref().map(|t| t.state), Some(TrackingState::Idle));
+    assert_eq!(app.scan_config.light, FullFieldHd);
+    assert_eq!(hints(&app), "Waiting for the marker map · aim at four or more of its markers | Waiting for the marker map");
+    // The laser modes say it too; what they wait for after that keeps its own words.
+    let pass = app.passes.iter_mut().find(|p| Some(p.id) == app.active_pass).unwrap();
+    assert!(pass.layer.len() == 0 && pass.meta.marker_map.is_some());
+    pass.meta.scan_config.light = CrossLines;
+    app.scan_config.light = CrossLines;
+    assert_eq!(hints(&app), "Waiting for the marker map · aim at four or more of its markers | Waiting for the marker map");
+    app.tracking = Some(TrackingStatus { pose_without_points: true, ..tracking_status(TrackingState::Idle) });
+    assert!(hints(&app).contains("line points"), "{}", hints(&app));
+    app.tracking = Some(TrackingStatus { locating: true, ..tracking_status(TrackingState::Idle) });
+    assert!(hints(&app).starts_with("Locating"), "{}", hints(&app));
+    // NEW-API-BEGIN
+    app.tracking = Some(tracking_status(TrackingState::Idle));
+    app.map_wait_since = Instant::now().checked_sub(Duration::from_secs(11));
+    assert!(hints(&app).contains("of its markers or choose another map in Scan Setup"), "{}", hints(&app));
+    app.note_marker_map_wait();
+    assert!(app.map_wait_since.unwrap().elapsed() > Duration::from_secs(10), "it goes on counting");
+    app.tracking = Some(tracking_status(TrackingState::Tracking));
+    app.note_marker_map_wait();
+    assert_eq!(app.map_wait_since, None);
+    // NEW-API-END
+    app.shutdown();
+}

@@ -1048,6 +1048,8 @@ pub struct ScanCraftApp {
     /// Since when the capture has been locating (Continue Pass), and whether the
     /// status line has said what to do after it took long.
     locating_since: Option<Instant>,
+    /// Since when the capture has been waiting for its stored marker map (`app_hints.rs`).
+    map_wait_since: Option<Instant>,
     locating_hint_said: bool,
     /// The capture locates by markers (a marker seed or stored map): the locating hints ask for
     /// the markers; otherwise for the scanned area, whatever the tracking mode.
@@ -1370,6 +1372,7 @@ impl ScanCraftApp {
             highlight: None,
             relocated_at: None,
             locating_since: None,
+            map_wait_since: None,
             locating_hint_said: false,
             locate_by_markers: false,
             overlay: None,
@@ -3009,6 +3012,7 @@ impl ScanCraftApp {
                     let mut marker_seed: Option<scancraft_markers::MarkerMap> = None;
                     self.hidden_for_capture = None;
                     self.locating_since = None;
+                    self.map_wait_since = None;
                     self.locating_hint_said = false;
                     let (id, tracker, verb) = match continued {
                         Some(pass) => {
@@ -3466,6 +3470,7 @@ impl ScanCraftApp {
             }
             if u.tracking.is_some() {
                 self.tracking = u.tracking;
+                self.note_marker_map_wait();
             }
             if u.rates.is_some() {
                 self.rates = u.rates;
