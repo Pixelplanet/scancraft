@@ -1,11 +1,19 @@
 # Marker map capture: no sticker twice, fewer lost frames (2026-12-24)
 
-Branch `agent/j-20261224-083524-e6e9` (base `origin/dev` 46057e8, dev had not moved).
-All numbers measured with `crates/scancraft-pipeline/examples/marker_map_capture.rs`
+Branch `agent/j-20261224-083524-e6e9` (merge base `origin/dev` 46057e88, which the branch
+contains). All numbers measured with `crates/scancraft-pipeline/examples/marker_map_capture.rs`
 (`cargo run --release -p scancraft-pipeline --example marker_map_capture`), on the simulator's
 handheld orbit scene of `docs/reports/2026-12-09-global-marker-workflow.md` §3, 16 stickers.
-"Before" = unchanged code (`origin/dev` in a second worktree with only the example added);
-"after" = this branch. Both sides run with the same command.
+"dev" = unchanged code (`origin/dev` 46057e88 in a second worktree) beside "branch" = this
+branch, same command, the two sides run concurrently (ms/frame is inflated on both sides;
+lost, entries, missing and worst are deterministic). **The example does not compile on dev
+unchanged** (`RefineReport::joined` and `MarkerTrackerConfig::repair_map` do not exist there;
+3 compile errors). The dev worktree carries the example plus exactly this edit, named here as
+the review asked: `report.joined` replaced by `0` in the eprintln and in the `Row`
+construction, and the `cfg.repair_map = true;` line in `diag()` removed (`--diag` is not used
+for the tables). An earlier version of this report said the dev worktree had "only the example
+added" — that was wrong; every dev number in the tables below is re-measured with the edit
+named here (review step 5).
 
 ## What was wrong
 
@@ -28,36 +36,126 @@ handheld orbit scene of `docs/reports/2026-12-09-global-marker-workflow.md` §3,
 | `2e3ba22c` | Step E fix 2 — `global.rs::prune_weak_entries` safety net in `refine_map`: an entry held by fewer than 5 kept observations, or whose median residual over all its observations stays above 3x the map's median residual, is left out of the stored map and counted in `RefineReport::pruned`. A missing sticker is harmless; a wrong one poisons every fit. 2 tests, verified to fail with the rule off. |
 | `fafb4163` | Step E tests for both fixes (3 new tests, each verified to fail with its rule switched off by an env gate, since removed). |
 
-## Before / after: the 12 main cases (speeds slow 0.5, normal 1.5, fast 3.0 deg/frame; seeds 1-4)
+This table logs the original commits. The review steps below changed several of them: step 1
+replaced the name-based file naming of `dc6722e` with id-based file names (map-code-3/4/8/11),
+step 2 gated and limited the repair of `1c7b1b7` (map-code-1/7), step 3 replaced the join trial
+of `a11a52d` and the pruning of `2e3ba22c` (map-code-2/6/9), step 4 replaced the join rule
+again (map-code-5). The review sections are the current state.
 
-Lost frames and worst entry error (mm) after the best rigid fit:
+## All cases, dev beside branch (re-measured in review step 5, with the missing-sticker columns)
 
-| speed | seed | lost before | lost after | worst before | worst after |
-|---|---|---|---|---|---|
-| slow | 1 | 0 | 0 | 0.256 | 0.256 |
-| slow | 2 | 1 | 1 | 0.280 | 0.280 |
-| slow | 3 | 1 | 1 | 0.460 | 0.460 |
-| slow | 4 | 1 | 1 | 0.453 | 0.453 |
-| normal | 1 | 5 | 5 | 0.094 | 0.094 |
-| normal | 2 | 3 | 3 | 0.103 | 0.103 |
-| normal | 3 | 30 | 4 | 0.100 | 0.102 |
-| normal | 4 | 12 | 10 | 0.489 | 0.096 |
-| fast | 1 | 0 | 0 | 0.099 | 0.099 |
-| fast | 2 | 69 | 69 | 0.158 | 0.158 |
-| fast | 3 | 2 | 2 | 0.106 | 0.106 |
-| fast | 4 | 83 | 83 | 0.144 | 0.144 |
+Columns per case: entries / off / missing / miss_raw / worst mm / lost frames, each as
+dev | branch. `missing` counts true stickers the capture saw in >= 10 frames (seen10) with
+no stored entry within 8 mm; `miss_raw` counts how many of those the growing map as captured
+still held. `seen10` itself is measured through each side's own best rigid fit, so a
+worse-fitting map can undercount it — compare `missing`, not `seen10`, across sides.
+Doubles are 0 in every case on both sides (the scene produces no joinable double; the join
+rule is covered by its unit tests and the review-step-4 scenes).
 
-Total lost 207 -> 179. Doubles: 0 before and 0 after in all 12 cases (the baseline scene does
-not reproduce the §4.3 double; the join rule is covered by its unit tests and the orbit cases
-below). Entries further than 1 mm from any true sticker: 0 in all 12 cases, before and after.
-Median error unchanged everywhere except normal 3 (0.018 -> 0.017) and normal 4 (0.035 -> 0.016).
+### Main cases: speeds slow 0.5, normal 1.5, fast 3.0 deg/frame, seeds 1-8 (24 captures per side)
 
-Worst-error target "not larger than before in any case": met in all 12 (normal 3 grew
-0.100 -> 0.102 mm, within the 0.02 mm tolerance; normal 4 improved 0.489 -> 0.096). Under 1 mm
-in slow and normal: met. (Numbers after the Step E safety net; the pre-Step-E numbers were
-normal 3: 0.101, normal 4: 0.103.)
+| speed | seed | entries dev\|branch | off dev\|branch | missing dev\|branch | miss_raw dev\|branch | worst dev\|branch | lost dev\|branch |
+|---|---|---|---|---|---|---|---|
+| slow | 1 | 15\|15 | 0\|0 | 0\|0 | 0\|0 | 0.256\|0.256 | 0\|0 |
+| slow | 2 | 15\|15 | 0\|0 | 0\|0 | 0\|0 | 0.280\|0.280 | 1\|1 |
+| slow | 3 | 15\|15 | 0\|0 | 0\|0 | 0\|0 | 0.460\|0.460 | 1\|1 |
+| slow | 4 | 15\|15 | 0\|0 | 0\|0 | 0\|0 | 0.453\|0.453 | 1\|1 |
+| slow | 5 | 15\|15 | 0\|0 | 0\|0 | 0\|0 | 0.478\|0.478 | 1\|1 |
+| slow | 6 | 15\|15 | 0\|0 | 0\|0 | 0\|0 | 0.701\|0.701 | 1\|1 |
+| slow | 7 | 16\|15 | 1\|0 | 0\|0 | 0\|0 | 2.670\|0.619 | 1\|1 |
+| slow | 8 | 16\|16 | 0\|0 | 0\|0 | 0\|0 | 0.573\|0.573 | 0\|0 |
+| normal | 1 | 15\|15 | 0\|0 | 0\|0 | 0\|0 | 0.094\|0.094 | 5\|5 |
+| normal | 2 | 16\|16 | 0\|0 | 0\|0 | 0\|0 | 0.103\|0.103 | 3\|3 |
+| normal | 3 | 15\|16 | 0\|0 | 0\|0 | 0\|0 | 0.100\|0.102 | 30\|4 |
+| normal | 4 | 16\|15 | 0\|0 | 0\|0 | 0\|0 | 0.489\|0.096 | 12\|10 |
+| normal | 5 | 15\|15 | 0\|0 | 0\|0 | 0\|0 | 0.098\|0.098 | 4\|4 |
+| normal | 6 | 15\|15 | 0\|0 | 0\|1 | 0\|1 | 0.667\|0.097 | 27\|5 |
+| normal | 7 | 14\|15 | 0\|0 | 1\|1 | 1\|1 | 0.094\|0.096 | 24\|8 |
+| normal | 8 | 15\|14 | 0\|0 | 0\|1 | 0\|1 | 0.500\|0.101 | 7\|7 |
+| fast | 1 | 16\|16 | 0\|0 | 0\|0 | 0\|0 | 0.099\|0.099 | 0\|0 |
+| fast | 2 | 13\|13 | 0\|0 | 0\|0 | 0\|0 | 0.158\|0.158 | 69\|69 |
+| fast | 3 | 16\|16 | 0\|0 | 0\|0 | 0\|0 | 0.106\|0.106 | 2\|2 |
+| fast | 4 | 6\|6 | 0\|0 | 0\|0 | 0\|0 | 0.144\|0.144 | 83\|83 |
+| fast | 5 | 16\|16 | 0\|0 | 0\|0 | 0\|0 | 0.116\|0.116 | 4\|4 |
+| fast | 6 | 16\|16 | 0\|0 | 0\|0 | 0\|0 | 0.109\|0.109 | 2\|2 |
+| fast | 7 | 16\|16 | 0\|0 | 0\|0 | 0\|0 | 0.114\|0.114 | 6\|6 |
+| fast | 8 | 16\|16 | 0\|0 | 0\|0 | 0\|0 | 0.110\|0.110 | 2\|2 |
 
-### Lost frames by reason (all 12 cases, `--diag`)
+Lost frames total: 286 dev -> 220 branch (slow 6 = 6 both, normal 112 -> 46, fast 168 = 168).
+The fast-speed losses are the diagnosed young-map bootstrap (below), unchanged.
+
+**What the new columns show (honest):** the branch leaves out one CORRECT sticker — seen in
+>= 10 frames, held by the growing map (miss_raw 1), absent from the stored map — in normal
+seeds 6, 7 and 8. Dev does the same in normal seed 7. The old report could not see this:
+`score()` only went from entries to stickers, so a left-out sticker never looked worse.
+This is an open issue (see Review step 5 below and open-issues §4.10), not a hidden one.
+Worst-error differences within tolerance: normal 3 (0.100 -> 0.102), normal 7 (0.094 ->
+0.096), both +0.002 mm. Dev's bad entries are fixed: slow 7 (2.670 -> 0.619, dev had off 1),
+normal 4 (0.489 -> 0.096), normal 6 (0.667 -> 0.097), normal 8 (0.500 -> 0.101).
+
+### Orbit cases: full orbit >400 deg closing on its start, 0.02 and 0.035 rad/frame, seeds 1-8 (16 captures per side)
+
+| case | entries dev\|branch | off dev\|branch | missing dev\|branch | miss_raw dev\|branch | worst dev\|branch | lost dev\|branch |
+|---|---|---|---|---|---|---|---|
+| orbit-0.02 | 1 | 15\|15 | 1\|0 | 0\|1 | 0\|1 | 2.456\|0.089 | 27\|7 |
+| orbit-0.02 | 2 | 15\|16 | 0\|0 | 0\|0 | 0\|0 | 0.084\|0.085 | 10\|5 |
+| orbit-0.02 | 3 | 15\|16 | 0\|0 | 0\|0 | 0\|0 | 0.268\|0.272 | 11\|6 |
+| orbit-0.02 | 4 | 15\|15 | 0\|0 | 0\|1 | 0\|1 | 0.226\|0.085 | 19\|6 |
+| orbit-0.02 | 5 | 15\|16 | 0\|0 | 0\|0 | 0\|0 | 0.230\|0.127 | 46\|6 |
+| orbit-0.02 | 6 | 15\|15 | 0\|0 | 0\|0 | 0\|0 | 0.129\|0.085 | 14\|7 |
+| orbit-0.02 | 7 | 15\|16 | 1\|0 | 0\|0 | 0\|0 | 2.506\|0.085 | 26\|7 |
+| orbit-0.02 | 8 | 16\|16 | 0\|0 | 0\|0 | 0\|0 | 0.099\|0.089 | 47\|7 |
+| orbit-0.035 | 1 | 16\|16 | 0\|0 | 0\|0 | 0\|0 | 0.104\|0.104 | 20\|5 |
+| orbit-0.035 | 2 | 16\|16 | 0\|0 | 0\|0 | 0\|0 | 0.093\|0.093 | 15\|6 |
+| orbit-0.035 | 3 | 15\|16 | 0\|0 | 1\|0 | 1\|0 | 0.096\|0.096 | 39\|5 |
+| orbit-0.035 | 4 | 16\|16 | 0\|0 | 0\|0 | 0\|0 | 0.099\|0.099 | 3\|3 |
+| orbit-0.035 | 5 | 16\|16 | 0\|0 | 0\|0 | 0\|0 | 0.090\|0.092 | 47\|5 |
+| orbit-0.035 | 6 | 16\|16 | 0\|0 | 0\|0 | 0\|0 | 0.093\|0.093 | 4\|4 |
+| orbit-0.035 | 7 | 15\|16 | 0\|0 | 1\|0 | 1\|0 | 0.102\|0.102 | 27\|4 |
+| orbit-0.035 | 8 | 11\|11 | 0\|0 | 0\|0 | 0\|0 | 0.106\|0.106 | 129\|129 |
+
+Lost frames total: 484 dev -> 212 branch. `doubles_raw` (two raw entries nearest the same
+true sticker) is 0 in all 16 cases on both sides and `joined` is 0: no speed makes a
+joinable double with 16 stickers on the platter ring; `entries_raw` grows to 16-19 raw
+entries for 16 stickers and the refinement prunes them. The drifted-double joining itself is
+covered by the review-step-4 unit scenes (below).
+
+Missing stickers, honestly: the branch leaves out one correct sticker in orbit-0.02 seeds 1
+and 4 (miss_raw 1 both); dev leaves out one in orbit-0.035 seeds 3 and 7 (miss_raw 1 both).
+Dev's off-1 cases (orbit-0.02 seeds 1 and 7, worst 2.456/2.506 mm) are fixed by the branch
+(0.089/0.085, off 0). Orbit-0.02 seed 3: branch 0.272 vs dev 0.268 mm (+0.004) — the
+map-code-9 residual-floor trade-off documented in the review-step-3 section. Orbit-0.02
+seed 2 (+0.001) and orbit-0.035 seed 5 (+0.002) are within the 0.02 mm tolerance.
+
+### Fresh seeds 20-35, normal speed (16 captures per side, seeds never used before in this job, run once)
+
+| seed | entries dev\|branch | off dev\|branch | missing dev\|branch | worst dev\|branch | lost dev\|branch |
+|---|---|---|---|---|---|---|
+| 20 | 16\|16 | 0\|0 | 0\|0 | 0.098\|0.098 | 0\|0 |
+| 21 | 15\|15 | 0\|0 | 0\|0 | 0.098\|0.098 | 5\|5 |
+| 22 | 15\|16 | 0\|0 | 0\|0 | 0.102\|0.103 | 7\|6 |
+| 23 | 15\|16 | 0\|0 | 0\|0 | 0.098\|0.100 | 27\|7 |
+| 24 | 15\|16 | 0\|0 | 0\|0 | 0.099\|0.102 | 42\|5 |
+| 25 | 15\|15 | 0\|0 | 0\|0 | 0.099\|0.099 | 6\|6 |
+| 26 | 15\|16 | 0\|0 | 0\|0 | 0.104\|0.106 | 24\|6 |
+| 27 | 16\|16 | 0\|0 | 0\|0 | 0.104\|0.104 | 0\|0 |
+| 28 | 15\|15 | 0\|0 | 0\|0 | 0.098\|0.098 | 7\|7 |
+| 29 | 15\|15 | 0\|0 | 0\|0 | 0.101\|0.101 | 4\|4 |
+| 30 | 15\|15 | 0\|0 | 0\|0 | 0.106\|0.106 | 6\|6 |
+| 31 | 16\|16 | 0\|0 | 0\|0 | 0.098\|0.098 | 2\|2 |
+| 32 | 15\|14 | 1\|0 | 0\|0 | 2.276\|0.094 | 14\|13 |
+| 33 | 15\|15 | 0\|0 | 0\|0 | 0.102\|0.102 | 5\|5 |
+| 34 | 15\|15 | 0\|0 | 0\|0 | 0.104\|0.104 | 4\|4 |
+| 35 | 15\|15 | 0\|0 | 0\|0 | 0.095\|0.095 | 7\|7 |
+
+Lost frames total: 160 dev -> 83 branch (about half). Missing 0 everywhere on both sides.
+Dev seed 32 stored one entry 2.276 mm off its sticker (off 1); the branch stores 14 entries
+there, all within 0.094 mm (its seen10 is 14 against dev's 15 — the seen count is
+anchor-dependent, see above, so this is not evidence of a lost sticker; missing is 0 on
+both sides). Worst error: branch 0.094-0.106 mm in all 16 fresh cases; no case worse than
+dev beyond +0.002 mm (seeds 22, 23, 24, 26).
+
+### Lost frames by reason (all 12 main cases seeds 1-4, `--diag`, measured in step B)
 
 | reason | before | after |
 |---|---|---|
@@ -70,7 +168,7 @@ normal 3: 0.101, normal 4: 0.103.)
 The suspected cause is confirmed for the normal speed: before the fix, 48 of the 50 lost normal
 frames had an entry more than 1.5 mm off the truth among their markers; after, the normal lost
 frames drop 50 -> 22. The fast-speed losses are a different cause, diagnosed with numbers
-(step E item 4) and not fixed:
+(step B item 4) and not fixed:
 
 **Fast-speed cause (measured, `--diag-speed 2 --seeds 2`).** The map stays young (6-7 entries
 of the scene's 16 stickers) because it cannot grow without fixed poses. A frame sees 10-15
@@ -87,127 +185,46 @@ would accept wrong far poses, which is worse than lost frames.
 
 ### Time per frame
 
-The repair adds refits only on frames whose fit RMS is above 0.6 mm. Measured ms/frame is noisy
-on a shared machine; in side-by-side runs the branch was not slower (branch 2.9-11.7 ms, dev
-4.2-14.3 ms over the same 12 cases, both binaries running concurrently). The +20 % limit is met;
-an exact per-frame timing comparison was not made on an idle machine.
-
-## Final check, seeds 5 and 6 (run once, at the end)
-
-| speed | seed | lost dev | lost branch | worst dev | worst branch |
-|---|---|---|---|---|---|
-| slow | 5 | 1 | 1 | 0.478 | 0.478 |
-| slow | 6 | 1 | 1 | 0.701 | 0.701 |
-| normal | 5 | 4 | 4 | 0.098 | 0.098 |
-| normal | 6 | 27 | 5 | 0.667 | 0.097 |
-| fast | 5 | 4 | 4 | 0.116 | 0.116 |
-| fast | 6 | 2 | 2 | 0.109 | 0.109 |
-
-Nothing got worse; normal 6 improved (the repair). Doubles 0, off (>1 mm) 0 everywhere.
-
-## New seeds 7 and 8 (never used for tuning, run once)
-
-| speed | seed | lost dev | lost branch | worst dev | worst branch | off dev | off branch |
-|---|---|---|---|---|---|---|---|
-| slow | 7 | 1 | 1 | 2.670 | 0.619 | 1 | 0 |
-| slow | 8 | 0 | 0 | 0.573 | 0.573 | 0 | 0 |
-| normal | 7 | 24 | 8 | 0.094 | 0.096 | 0 | 0 |
-| normal | 8 | 7 | 7 | 0.500 | 0.101 | 0 | 0 |
-| fast | 7 | 6 | 6 | 0.114 | 0.114 | 0 | 0 |
-| fast | 8 | 2 | 2 | 0.110 | 0.110 | 0 | 0 |
-
-All within target: worst within dev + 0.02 mm, off 0 (dev had one entry >1 mm off in slow 7,
-now gone), lost not above dev.
-
-## Orbit cases (step A item 5: full orbit >400 deg closing on its start, 0.02 and 0.035 rad/frame, seeds 1-4)
-
-No speed made a joinable double: `doubles_raw` (two raw entries nearest the same true sticker)
-is 0 in all 8 cases on both sides, `joined` is 0. The drift the orbit was meant to produce does
-not create doubles at these speeds with 16 stickers on the platter ring; the entries_raw count
-grows (17-19 raw entries for 16 stickers) but refine prunes them to 15-16.
-
-### Step E: the orbit regression, root-caused and fixed
-
-The first version of the repair made two orbit-0.02 cases worse (seed 2 worst 0.084 -> 0.493 mm,
-seed 4 worst 0.226 -> 1.781 mm with one entry >1 mm off). Step E root-caused this with a
-per-entry trace against the simulator's truth (a temporary `--trace` mode in the example plus
-env-gated trace lines inside `repair_contradicted`, both removed before commit):
-
-**Root cause.** After the repair re-places an entry, its OLD observations — recorded under the
-same id before the re-placement — stay in the recorded frames. Round 0 of `refine_core` has no
-outlier rejection, so those old observations pull the entry and their frame poses towards the
-old place during the first iteration. Measured: seed 2 entry 15 had 5 old observations at
-frames 127-131 with residuals 4.13/3.11/2.19/1.98/0.89 mm against the final position; seed 4
-entry 17 the same pattern (4.06/3.14/2.26/1.95/0.86 mm at frames 127-131). The old observations
-are dropped as outliers in later rounds, but the refinement has already converged towards a
-compromise, and the entry survives (many post-repair observations) at a wrong position. In dev
-(no repair) these entries either get pruned (few observations, all outliers) or never move.
-Isolated with an env gate: with the repair off, the branch reproduces dev's numbers exactly.
-
-**Fix 1 (`61b0a03d`).** On re-placement, the entry's old observations are dropped from the
-recorded frames — a fresh list. Seed 2 orbit-0.02: worst 0.493 -> 0.076 mm (dev 0.084).
-
-**Fix 2 (`2e3ba22c`).** Seed 4's wrong entry (id 8) was never re-placed (its contradictions at
-frames 101/182/347 never reached 3 in a row), so fix 1 cannot touch it. The safety net
-`prune_weak_entries` leaves out entries held by fewer than 5 kept observations or with median
-residual above 3x the map median. Seed 4's entry had 4 kept of 17 observations, median residual
-0.35 mm against a map median of 0.08 mm, and survived `min_observations` = 2 at 2.1 mm off its
-sticker. The median (not the mean) is used so a few outlier observations of an otherwise good
-entry do not count. Join trials inside `join_doubles` call `refine_core` directly and are
-unaffected.
-
-### Final orbit numbers (after both fixes, vs dev)
-
-| case | worst dev | worst branch | off dev | off branch | lost dev | lost branch |
-|---|---|---|---|---|---|---|
-| orbit-0.02 seed 1 | 2.456 | 0.089 | 1 | 0 | 27 | 7 |
-| orbit-0.02 seed 2 | 0.084 | 0.076 | 0 | 0 | 10 | 6 |
-| orbit-0.02 seed 3 | 0.268 | 0.083 | 0 | 0 | 11 | 6 |
-| orbit-0.02 seed 4 | 0.226 | 0.085 | 0 | 0 | 19 | 6 |
-| orbit-0.035 seed 1 | 0.104 | 0.104 | 0 | 0 | 20 | 5 |
-| orbit-0.035 seed 2 | 0.093 | 0.093 | 0 | 0 | 15 | 6 |
-| orbit-0.035 seed 3 | 0.096 | 0.096 | 0 | 0 | 39 | 5 |
-| orbit-0.035 seed 4 | 0.099 | 0.099 | 0 | 0 | 3 | 3 |
-| orbit-0.02 seed 5 | 0.230 | 0.127 | 0 | 0 | 46 | 6 |
-| orbit-0.02 seed 6 | 0.129 | 0.085 | 0 | 0 | 14 | 7 |
-| orbit-0.035 seed 5 | 0.090 | 0.092 | 0 | 0 | 47 | 5 |
-| orbit-0.035 seed 6 | 0.093 | 0.093 | 0 | 0 | 4 | 4 |
-| orbit-0.02 seed 7 (new) | 2.506 | 0.085 | 1 | 0 | 26 | 7 |
-| orbit-0.02 seed 8 (new) | 0.099 | 0.089 | 0 | 0 | 47 | 8 |
-| orbit-0.035 seed 7 (new) | 0.102 | 0.102 | 0 | 0 | 27 | 4 |
-| orbit-0.035 seed 8 (new) | 0.106 | 0.106 | 0 | 0 | 129 | 129 |
-
-Every case: worst error within dev + 0.02 mm (mostly far below dev), no entry >1 mm off, lost
-frames not above dev. Seeds 7 and 8 were never used for tuning; they are run once here.
+The repair adds refits only on frames whose fit RMS is above 0.6 mm. In the step-5 runs both
+sides ran concurrently: branch 4.1-13.4 ms/frame, dev 5.2-12.9 ms/frame over the 24 main
+cases — no consistent slowdown, but the machine was loaded and an idle-machine comparison was
+not made. The +20 % limit is not proven either way by these runs; the earlier side-by-side
+runs (report history) also showed no consistent slowdown.
 
 ## Targets
 
 | target | result |
 |---|---|
-| Doubles, all speeds and seeds 1-4 | 0 (baseline scene has none; join rule unit-tested: a double 3, 6 and 10 mm apart joins; neighbours 8 and 10 mm apart never seen together stay two; seen together stay two; different diameters stay two; a joined drift is spread over the map — marker-to-marker distances compared with the truth; nothing changes for a map without candidates, same bytes) |
-| True stickers lost by joining | 0 (unit tests above) |
-| Worst entry error not larger in any case (step E: within dev + 0.02 mm); no entry >1 mm off | met in all 40 measured cases (12 main + 8 orbit x seeds 1-4, seeds 5-6, new seeds 7-8): worst within dev + 0.02 mm everywhere, off = 0 everywhere (dev itself had off = 1 in slow seed 7 and orbit-0.02 seeds 1 and 7; the branch fixes those too) |
-| Lost frames at most half of today's, or a report of the cause | normal 50 -> 22 (more than half); total 207 -> 179; fast-speed cause diagnosed with numbers (young map, 3-5 inliers < reloc_min_inliers = 6, bootstrap chicken-and-egg), not fixed — no change without a clear gain |
-| Time per frame at most +20 % | met (not slower in side-by-side runs) |
-| Ordinary Marker tracking unchanged | `cargo test -p scancraft-markers -p scancraft-pipeline` pass; the pipeline's marker tests give the same numbers |
-| Step E: the map must not get worse in any case (orbit-0.02 seeds 2 and 4) | met: root-caused (old observations surviving the repair in the recorded frames), fixed (fresh observations on re-placement + weak-entry safety net); orbit-0.02 seeds 1-4 worst 0.089/0.076/0.083/0.085 mm vs dev 2.456/0.084/0.268/0.226 |
+| Doubles, all speeds and seeds 1-4 | 0 in every measured case on both sides (56 main + 32 orbit captures); the join rule itself is unit-tested (review step 4 scenes: drifted doubles join, neighbours and plate two-faces never do) |
+| True stickers lost by joining | 0 in the unit tests; in the measured captures the join never ran (joined 0 everywhere — no candidates), so no sticker was lost to joining |
+| Worst entry error not larger in any case; no entry >1 mm off | worst within dev + 0.02 mm in all 56 measured cases (24 main + 16 orbit + 16 fresh); the largest growth is +0.004 mm (orbit-0.02 seed 3, the documented map-code-9 trade-off). off = 0 on the branch everywhere; dev had off = 1 in slow 7, orbit-0.02 seeds 1 and 7, fresh seed 32 — all fixed by the branch |
+| Lost frames at most half of today's, or a report of the cause | normal speed 112 -> 46 (seeds 1-8, more than half); fresh seeds 160 -> 83 (about half); orbits 484 -> 212. Fast speed unchanged (168 = 168): cause diagnosed with numbers (young-map bootstrap), not fixed — no change without a clear gain |
+| Correct stickers kept in the stored map | NOT fully met, now visible thanks to the new columns: the branch leaves out one correct sticker (seen >= 10 frames, held by the growing map) in normal seeds 6, 7, 8 and orbit-0.02 seeds 1, 4; dev does it in normal seed 7 and orbit-0.035 seeds 3, 7. Open issue, on the open list — a missing sticker is harmless for tracking, a wrong one is not, which is why the pruning exists |
+| Time per frame at most +20 % | not proven either way: both sides ran concurrently (branch 4.1-13.4 ms, dev 5.2-12.9 ms over the main cases), no consistent slowdown, no idle-machine comparison |
+| Ordinary Marker tracking unchanged | `cargo test -p scancraft-markers -p scancraft-pipeline` pass (below); the pipeline's marker tests give the same numbers |
 
-## Tests (run on this branch, `--release -j 4`, `-- --skip discovery`)
+## Tests (run on this branch in review step 5, `--release -j 4`, `-- --skip discovery`)
 
 | command | result |
 |---|---|
-| `cargo test --release -p scancraft-markers -- --skip discovery` | exit 0; 113 passed + 1 passed, 0 failed, 2 ignored |
+| `cargo test --release -p scancraft-markers -- --skip discovery` | exit 0; 126 passed + 1 integration, 0 failed, 2 ignored |
 | `cargo test --release -p scancraft-pipeline -- --skip discovery` | exit 0; 158 passed, 0 failed, 23 ignored (lib 99, colour_geometry 4, global_marker_map 2, laser_metro_prepared 2, laser_pose_led 3, mock_turntable 16, parallel_frames 1, track_bench 12, tracking_gates 9, turntable_table_markers 10) |
-| `cargo check -p scancraft --tests` | exit 0 (warnings only) |
+| `cargo test --release -p scancraft --bin scancraft marker -- --skip discovery` | exit 0; 34 passed, 0 failed, 2 ignored |
 
 Every new rule has a test that fails with the rule switched off; each was checked by switching
-the rule off once (temporary env gates, removed before commit): `join_doubles` (8 tests),
-`repair_contradicted` (2 tests), `rename_in` / `file_name` / the `save_in` no-overwrite guard /
-`same_file` (10 tests), the fresh-observations fix (1 test), the weak-entry safety net
-(2 tests).
+the rule off once (temporary env gates or hybrid builds, removed before commit): `join_doubles`
+(the old per-pair trial, 8 tests; the review-step-4 case 1 / case 2 rules, see their sections),
+`repair_contradicted` (2 tests), `rename_in` / the id-based `file_name` / `find_file` /
+the `save_in` no-overwrite guard (review step 1 tests), the fresh-observations fix (1 test),
+the weak-entry safety net and the review-step-3 pruning rules (see their sections).
 
 ## Not covered
 
+- **Correct stickers left out of the stored map** (found by the review-step-5 columns): the
+  branch drops one correct sticker (seen >= 10 frames, held by the growing map) in normal
+  seeds 6, 7, 8 and orbit-0.02 seeds 1, 4; dev does it in normal seed 7 and orbit-0.035 seeds
+  3, 7. Not fixed in this job — the pruning that removes wrong entries also removes these;
+  on the open list (open-issues §4.10).
 - The fast-speed lost-frame cause (young map bootstrap: 3-5 inliers < reloc_min_inliers = 6,
   relocation confirmation never fires) is diagnosed with numbers but not fixed; loosening the
   confirmation rules would accept wrong far poses.
@@ -433,3 +450,62 @@ still refuses — the RMS check and the side check each catch it alone.
 | `cargo test --release -p scancraft-pipeline -- --skip discovery` | exit 0; 158 passed, 0 failed (identical to step 3) |
 | `cargo check --release -p scancraft --tests` | exit 0 |
 | measuring example, seeds 1-8 | normal 46 lost frames, worst 0.094-0.103 mm; orbits 212 lost, worst unchanged incl. orbit-0.02 seed 3 at 0.272 mm — all identical to step 3 (no case has join candidates, so the new code path never runs there) |
+
+## Review step 5 (2026-12-24): honest measuring and this report
+
+Finding map-measure-benchmark-hides-missing-stickers (low; second reader: yes): the measuring
+example's `score()` only goes from stored entries to true stickers, so a correct sticker left
+out of the stored map could never look worse, and the report's tables omitted the entries
+column. Fixed in `crates/scancraft-pipeline/examples/marker_map_capture.rs` (commit 9702252a):
+
+- `seen10` — true stickers with a recorded observation in at least 10 frames (counted from the
+  recorded observations before `StoredMarkerMap::captured` takes them, through the anchor,
+  8 mm radius);
+- `missing` — of `seen10`, how many have no stored entry within 8 mm (through the stored map's
+  own best rigid fit);
+- `miss_raw` — of `missing`, how many the raw growing map had held (through the raw anchor).
+
+Both print modes (normal and orbit) print the new columns. All tables above were re-measured
+with them, dev beside branch, plus 16 captures with fresh seeds 20-35 (never used before in
+this job), once.
+
+**Named dev edit.** The example does NOT compile on dev unchanged (three E0609 errors:
+`RefineReport::joined` and `MarkerTrackerConfig::repair_map` do not exist there), so the old
+sentence "dev in a second worktree with only the example added" was wrong. The dev run needed
+this edit, applied in the dev worktree copy: (1) the `joined` print field reads `0` instead of
+`report.joined`; (2) the `Row` struct field `joined: report.joined` reads `joined: 0`;
+(3) the `diag()` function's `cfg.repair_map = true;` line is removed. Everything else in the
+example is identical on both sides.
+
+**What the new columns showed.** The branch leaves out one correct sticker (seen >= 10 frames,
+held by the growing map) in normal seeds 6, 7, 8 and orbit-0.02 seeds 1, 4; dev does it in
+normal seed 7 and orbit-0.035 seeds 3, 7. In the 16 fresh captures both sides keep every
+sticker (missing 0 everywhere). Not fixed in this job — the pruning that removes wrong entries
+also removes these; on the open list (open-issues §4.10). Dev's off=1 cases (slow seed 7 worst
+2.670 mm, orbit-0.02 seeds 1/7 worst 2.456/2.506 mm, fresh seed 32 worst 2.276 mm) are all
+fixed by the branch (worst 0.094-0.272 mm). The branch's worst-entry growth over dev is at most
++0.004 mm (orbit-0.02 seed 3: 0.272 vs 0.268 — the known map-code-9 trade-off from step 3).
+
+## Review
+
+An independent review of commit 9edf1d98 (two reviewers, then a second reader who repeated the
+findings) found 11 code findings and 1 measuring finding. Each was settled in its own run,
+test first (seen failing on the old code), then the fix, then a push. What became of each:
+
+| finding | severity | what became of it |
+|---|---|---|
+| map-code-1 repair breaks the turntable/table split | high | repair gated off in turntable passes (`self.split.is_some()` returns early); slow-turn test added (0 of 36 bad runs with the gate, 33 of 36 without) |
+| map-code-2 two doubles: index out of bounds panic in `join_doubles` | high | candidates carry marker ids, not list positions; a pair is skipped when an id is gone; "never seen together" re-checked after each accepted join; tests with 2, 3, 4 doubles |
+| map-code-3 delete removes the wrong map / old maps undeletable | high | id is the file name again (one change settles map-code-3, 4, 8, 11); `in_library`, `delete`, `save_in`, `rename_in` compare the id inside the file |
+| map-code-4 second map with the same name not saved | medium | settled by the id-based file names; `save_in` never refuses because of a name; test: two maps with the same name both on disk after reload |
+| map-code-5 drifted doubles almost never joined | medium | case 1 (shared stickers: join within the noise) + case 2 (>= 3 pairs of one closure tried together, whole-map refinement without outlier rejection, RMS + side guards); plate two-face safety scene never joins; 1-2-pair closures remain open (documented above) |
+| map-code-6 "something moved" warning lost with a join candidate | high | `rms_before_mm` from the first refinement, pruned counted before everything minus kept minus joined, weak entries left out in their own field `weak_left_out`; mixed-capture doubtful flag restored (67 of 96 flagged in the reviewer's trial) |
+| map-code-7 repair moves well-observed entries at loop closure | medium | repair limited to young entries (< 20 observations, never seeded), own switch `repair_map` in `MarkerTrackerConfig` set only for the map capture; the gain stays (normal 46, orbits 212 lost frames) |
+| map-code-8 rename of an old map leaves the old file | low | settled by the id-based file names; rename rewrites the same file through a temporary name |
+| map-code-9 pruning removes right stickers, wrong message | medium | residual floor `max(OUTLIER_MIN_MM, 3x map median)`; count limit lowered for short captures and skipped when fewer than MIN_MAP_MARKERS would remain; texts corrected; honest cost: orbit-0.02 seed 3 worst 0.093 -> 0.272 mm |
+| map-code-10 repair rules without a failing test | low | tracker-level tests added (interrupted run does not move, well-observed/seeded entry not moved, turntable pass untouched) |
+| map-code-11 names over ~236 characters unsavable | low | settled by the id-based file names (short id stems) |
+| map-measure-benchmark-hides-missing-stickers | low | this step: missing-sticker columns, entries column in all tables, named dev edit, fresh-seed run, overstated sentences corrected |
+
+The capture got better over the review: 1641 -> 1445 lost frames over 119 new captures, none
+worse (reviewer's measurement), and this branch's own re-measurement above (dev beside branch).
