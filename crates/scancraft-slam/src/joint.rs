@@ -1098,14 +1098,18 @@ mod tests {
 
     /// Two decided frames, 5 degrees and 100 ms apart; the third is at 200 ms.
     fn tracker() -> Tracker {
+        tracker_at(100)
+    }
+
+    fn tracker_at(frame_ms: u64) -> Tracker {
         let mut t = Tracker::default();
         t.set_joint_colour(true);
         for k in 0..2 {
-            t.frame_time_ms = Some(k * 100);
+            t.frame_time_ms = Some(k * frame_ms);
             assert!(t.conclude((JointVerdict::Decided, false), true, false, turned(5.0 * k as f32), 0.01, None));
             t.joint_accepted();
         }
-        t.frame_time_ms = Some(200);
+        t.frame_time_ms = Some(2 * frame_ms);
         t
     }
 
@@ -1180,6 +1184,19 @@ mod tests {
         t.joint_accepted();
         t.frame_time_ms = Some(300);
         assert_eq!(judged(&t, 15.0, 0.8), JointVerdict::Decided);
+    }
+
+    /// At a slow frame rate too the motion leads on for as many frames as may be followed, and no longer.
+    #[test]
+    fn the_motion_leads_as_long_as_frames_may_be_followed() {
+        let mut t = tracker_at(330);
+        let follow = t.config.joint_colour.follow_frames as u64;
+        for k in 1..=follow {
+            t.frame_time_ms = Some((1 + k) * 330);
+            assert!(t.expected_pose(Vec3::ZERO).is_some(), "nothing leads to frame {k} after the last decided one");
+        }
+        t.frame_time_ms = Some((1 + follow + 2) * 330);
+        assert!(t.expected_pose(Vec3::ZERO).is_none());
     }
 
     /// A tentative pose is confirmed by the next frame, not by a second fit of its own.
