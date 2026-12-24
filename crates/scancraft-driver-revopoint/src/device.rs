@@ -925,9 +925,10 @@ impl RevopointDevice {
                 match self.take_lock() {
                     Ok(lock) => self.lock = Some(lock),
                     Err(holder) => {
+                        // The stop stays owed and the caller hears of it: the app keeps its
+                        // warning instead of clearing it on an Ok (second review, finding 8).
                         log::warn!("the unconfirmed stop is not sent again: {holder}");
-                        self.stop_owed.store(false, Ordering::SeqCst);
-                        return Ok(());
+                        return Err(DriverError::Other(format!("the scanner's stop is still unconfirmed and another program holds the scanner: {holder}")));
                     }
                 }
             }

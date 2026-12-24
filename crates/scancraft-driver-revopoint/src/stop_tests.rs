@@ -160,10 +160,13 @@ fn an_idle_connection_leaves_another_programs_stream_alone() {
     b.info.active_transport = DeviceTransport::Usb { vid: 0, pid: 0, serial: None, control_interface: 0, stream_endpoint: 0 };
     rt.block_on(b.disconnect()).unwrap();
     assert_eq!(fake.text(from), "", "nothing over USB either");
-    // An unconfirmed stop of its own is not sent into it either.
+    // An unconfirmed stop of its own is not sent into it either; the stop stays owed and the
+    // call says so (second review, finding 8: an Ok cleared the app's warning).
     b.stop_owed.store(true, Ordering::SeqCst);
-    rt.block_on(b.disconnect()).unwrap();
+    let e = rt.block_on(b.disconnect()).expect_err("the owed stop could not be sent").to_string();
+    assert!(e.contains("unconfirmed") && e.contains("holds the scanner"), "{e}");
     assert_eq!(fake.text(from), "");
+    assert!(b.stop_owed.load(Ordering::SeqCst), "the stop stays owed for the next try");
     // a's own stop ends its stream, and only the first of a's calls sends it.
     rt.block_on(a.stop_scan()).unwrap();
     assert!(LIGHT_OFF.iter().all(|m| fake.got(from, m)));
@@ -231,6 +234,32 @@ fn a_stream_nobody_reads_or_stops_is_ended_by_the_driver() {
     rt.block_on(dev.stop_scan()).unwrap();
     assert_eq!(fake.since(from).iter().filter(|e| e.what.contains("0xb04 0")).count(), 1, "one stop sequence\n{}", fake.text(from));
     assert_all_ended(&dev, &fake);
+}
+
+/// Second review, finding 8: an owed stop that another program's lock keeps from being sent
+/// returned `Ok`, so the app cleared its "light may still be on" warning. Now it is an error
+/// and the stop stays owed.
+#[test]
+fn an_owed_stop_another_programs_lock_holds_back_is_an_error() {
+    let (fake, rt) = (fake(Duration::from_millis(10)), runtime());
+    let mut dev = device(&rt, &fake);
+    // Another program holds the scanner: its lock names a live process (a sleeping child).
+    let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    std::fs::write(&dev.lock_path, format!("Revo Scan streaming POP 4 (pid {})\n", child.id())).unwrap();
+    dev.stop_owed.store(true, Ordering::SeqCst);
+    wait_quiet(&fake);
+    let from = fake.now();
+    let e = rt.block_on(dev.stop_scan()).expect_err("the lock holder keeps the stop back").to_string();
+    assert!(e.contains("unconfirmed"), "{e}");
+    assert_eq!(fake.text(from), "", "nothing is sent into the other program's stream:\n{}", fake.text(from));
+    assert!(dev.stop_owed.load(Ordering::SeqCst), "the stop stays owed");
+    // The lock holder goes away: the next stop sends the owed sequence.
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::remove_file(&dev.lock_path).unwrap();
+    rt.block_on(dev.stop_scan()).expect("the owed stop goes out now");
+    assert!(LIGHT_OFF.iter().all(|m| fake.got(from, m)), "{}", fake.text(from));
+    assert!(!dev.stop_owed.load(Ordering::SeqCst));
 }
 
 /// Audit §5.3 no. 7: "the scanner is restarting" although no command reached it.
