@@ -1033,22 +1033,6 @@ pub fn matrix_cases(seed: u64) -> Vec<CaseSpec> {
     out
 }
 
-/// Whether a failed target is the known Low-visibility full-correction limitation documented in
-/// `docs/reports/2026-12-24-remove-setup.md`. This only classifies the development driver's
-/// exit status; [`check_targets`] still reports every missed target unchanged.
-pub fn is_known_low_visibility_correction_miss(spec: &CaseSpec, m: &Metrics) -> bool {
-    spec.vis == Vis::Low
-        && !check_targets(spec, m).is_empty()
-        && m.refused.is_none()
-        && m.part_far_share() <= 0.001
-        && m.wall_low_kept_share() >= 0.70
-        && m.rec_share() >= 0.98
-        && m.unrec_kept_share() >= 0.95
-        && m.surf_mean <= 0.05
-        && m.surf_p95 <= 0.1
-        && (m.held_rot_deg > 0.03 || m.held_disp_max > 0.05)
-}
-
 /// The target checks of one case; returns a list of failures (empty when all targets are met).
 pub fn check_targets(spec: &CaseSpec, m: &Metrics) -> Vec<String> {
     let mut bad = Vec::new();
