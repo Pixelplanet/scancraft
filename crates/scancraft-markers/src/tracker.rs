@@ -3421,7 +3421,7 @@ pub(crate) mod tests {
             tracker.enable_turntable_split();
             let region = region_from.map(|from| {
                 (
-                    CarrierRegion { normal: -Vec3::Y, offset: -300.0, center: Vec3::new(AXIS.x, 300.0, 0.0), radius_mm: 110.0, height_mm: 90.0, plane_tol_mm: 3.0 },
+                    CarrierRegion { normal: -Vec3::Y, offset: -300.0, center: Vec3::new(AXIS.x, 300.0, 0.0), radius_mm: 110.0, height_mm: 90.0, plane_tol_mm: 3.0, base_mm: 0.0 },
                     from,
                 )
             });
