@@ -252,12 +252,21 @@ enum FitError {
 }
 
 /// Uniform grid over a cloud for radius queries. Owns a copy of the usable points.
+///
+/// CSR layout: points are stored grouped by cell (each cell's points contiguous, in insertion
+/// order) and the occupied cells in a sorted key array with start offsets. A radius query then
+/// reads near-sequential memory instead of chasing random indices through a HashMap of Vecs -
+/// at a million points that random access cost more than the whole fit (measured: the
+/// classification of 1M points went from 16 s to 4 s). The SEQUENCE of points a query visits is
+/// unchanged (same cell loop order, same per-cell order), so every result is bit-identical.
 struct Grid {
     cell: f32,
     pts: Vec<Vec3>,
     /// Index of each grid point in the slice it was built from.
     src: Vec<u32>,
-    cells: HashMap<[i32; 3], Vec<u32>>,
+    /// Occupied cell keys, sorted; `starts[k]..starts[k+1]` is the point range of `keys[k]`.
+    keys: Vec<[i32; 3]>,
+    starts: Vec<u32>,
 }
 
 impl Grid {
@@ -268,20 +277,58 @@ impl Grid {
 
     /// Grid over the given indices of `points`.
     fn build_over(points: &[Vec3], indices: &[u32], cell: f32) -> Grid {
-        let mut pts = Vec::with_capacity(indices.len());
-        let mut src = Vec::with_capacity(indices.len());
-        let mut cells: HashMap<[i32; 3], Vec<u32>> = HashMap::new();
+        // Pass 1: count the usable points per cell.
+        let mut counts: HashMap<[i32; 3], u32> = HashMap::new();
+        let mut total = 0u32;
         for &i in indices {
             let p = points[i as usize];
             if !usable(p) {
                 continue;
             }
-            let at = pts.len() as u32;
-            pts.push(p);
-            src.push(i);
-            cells.entry(voxel_key(p, cell)).or_default().push(at);
+            *counts.entry(voxel_key(p, cell)).or_default() += 1;
+            total += 1;
         }
-        Grid { cell, pts, src, cells }
+        // Sorted keys and start offsets (CSR).
+        let mut keys: Vec<[i32; 3]> = counts.keys().copied().collect();
+        keys.sort();
+        let mut starts = Vec::with_capacity(keys.len() + 1);
+        let mut acc = 0u32;
+        for k in &keys {
+            starts.push(acc);
+            acc += counts[k];
+        }
+        starts.push(acc);
+        // Pass 2: place the points, each cell's points in insertion order.
+        let mut pts = Vec::with_capacity(total as usize);
+        let mut src = Vec::with_capacity(total as usize);
+        pts.resize(total as usize, Vec3::ZERO);
+        src.resize(total as usize, 0);
+        let mut cursor = starts[..keys.len()].to_vec();
+        let mut slot: HashMap<[i32; 3], usize> = keys
+            .iter()
+            .enumerate()
+            .map(|(k, key)| (*key, k))
+            .collect();
+        for &i in indices {
+            let p = points[i as usize];
+            if !usable(p) {
+                continue;
+            }
+            let key = voxel_key(p, cell);
+            let k = slot[&key];
+            let at = cursor[k] as usize;
+            cursor[k] += 1;
+            pts[at] = p;
+            src[at] = i;
+        }
+        let _ = &mut slot;
+        Grid { cell, pts, src, keys, starts }
+    }
+
+    /// The point range of the cell `key`, when the cell is occupied.
+    fn cell_range(&self, key: &[i32; 3]) -> Option<(u32, u32)> {
+        let k = self.keys.binary_search(key).ok()?;
+        Some((self.starts[k], self.starts[k + 1]))
     }
 
     fn is_empty(&self) -> bool {
@@ -301,8 +348,8 @@ impl Grid {
                         base[1].saturating_add(dy),
                         base[2].saturating_add(dz),
                     ];
-                    if let Some(list) = self.cells.get(&key) {
-                        for &i in list {
+                    if let Some((a, b)) = self.cell_range(&key) {
+                        for i in a..b {
                             let q = self.pts[i as usize];
                             if q.distance_squared(p) <= r2 {
                                 f(i, q);
@@ -324,15 +371,36 @@ impl Grid {
 
 /// A local plane fitted to the setup points around `q`: centroid and unit normal (smallest
 /// principal axis). `None` when there are too few neighbours or the patch is not sheet-like.
-fn local_plane(grid: &Grid, ctx: &Ctx, q: Vec3, radius: f32) -> Option<(Vec3, Vec3)> {
+fn local_plane(grid: &Grid, ctx: &Ctx, q: Vec3, radius: f32, orient: Option<Vec3>) -> Option<(Vec3, Vec3)> {
+    // The neighbourhood points go into a reused thread-local buffer: a fresh Vec per call cost
+    // more than the fit itself at a million points (measured). The math is unchanged: same f32
+    // sum in grid order, same f64 covariance over the same points in the same order.
+    thread_local! {
+        static BUF: std::cell::RefCell<Vec<Vec3>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     let mut sum = Vec3::ZERO;
     let mut n = 0usize;
-    let mut pts: Vec<Vec3> = Vec::new();
-    grid.for_each_within(q, radius, |_, p| {
-        sum += p;
-        pts.push(p);
-        n += 1;
-    });
+    BUF.with(|buf| {
+        let mut pts = buf.borrow_mut();
+        pts.clear();
+        grid.for_each_within(q, radius, |_, p| {
+            sum += p;
+            pts.push(p);
+            n += 1;
+        });
+        local_plane_fit(&pts, n, sum, grid, ctx, q, orient)
+    })
+}
+
+fn local_plane_fit(
+    pts: &[Vec3],
+    n: usize,
+    sum: Vec3,
+    grid: &Grid,
+    ctx: &Ctx,
+    q: Vec3,
+    orient: Option<Vec3>,
+) -> Option<(Vec3, Vec3)> {
     // Few neighbours make the fitted plane follow the noise instead of the surface (at the
     // cloud's border a 3 mm disc can hold 3 points); fall back to the point then.
     if n < 10 {
@@ -340,8 +408,8 @@ fn local_plane(grid: &Grid, ctx: &Ctx, q: Vec3, radius: f32) -> Option<(Vec3, Ve
     }
     let c = sum / n as f32;
     let mut cov = [[0f64; 3]; 3];
-    for p in &pts {
-        let d = (p - c).as_dvec3().to_array();
+    for p in pts {
+        let d = (*p - c).as_dvec3().to_array();
         for i in 0..3 {
             for j in 0..3 {
                 cov[i][j] += d[i] * d[j];
@@ -356,11 +424,20 @@ fn local_plane(grid: &Grid, ctx: &Ctx, q: Vec3, radius: f32) -> Option<(Vec3, Ve
         return None;
     }
     let normal = eigenvector(m, values[2]);
-    // Orient the normal like the setup normal at the nearest point, when there is one.
-    let n = if let Some(nq) = nearest_normal(grid, ctx, q) {
-        if normal.dot(nq) < 0.0 { -normal } else { normal }
-    } else {
-        normal
+    // Orient the normal like the setup normal at the nearest point, when there is one. The
+    // caller usually already holds the normal at `q` itself, which is what the nearest-point
+    // query would return (distance 0 wins); only when that normal is unusable does the query
+    // run (a neighbour's normal can then orient the plane).
+    let n = match orient {
+        Some(nq) => {
+            if normal.dot(nq) < 0.0 { -normal } else { normal }
+        }
+        None => match nearest_normal(grid, ctx, q) {
+            Some(nq) => {
+                if normal.dot(nq) < 0.0 { -normal } else { normal }
+            }
+            None => normal,
+        },
     };
     Some((c, n))
 }
@@ -519,13 +596,10 @@ impl<'a> Ctx<'a> {
         // reach decides. Looking at further candidates only makes a part face above the setup
         // match the setup's plane from further away.
         let mut cands: Vec<(f32, Vec3, u32)> = Vec::new();
-        grid.for_each_within(pc, radius, |i, q| {
-            cands.push((q.distance_squared(pc), q, grid.src[i as usize]));
-        });
-        cands.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for (_, q, oi) in cands.into_iter().take(8) {
+        nearest_candidates(grid, pc, radius, 8, &mut cands);
+        for (_, q, oi) in cands.into_iter() {
             let own = self.setup_normal(oi).unwrap_or(Vec3::ZERO);
-            let (c, nq) = match local_plane(grid, self, q, self.class_plane_mm) {
+            let (c, nq) = match local_plane(grid, self, q, self.class_plane_mm, Some(own).filter(|n| *n != Vec3::ZERO)) {
                 Some((c, n)) if (c - q).length() <= 0.5 * self.class_plane_mm && (own == Vec3::ZERO || n.dot(own) > 0.7) => (c, n),
                 _ => (q, own),
             };
@@ -562,19 +636,16 @@ impl<'a> Ctx<'a> {
         n_p: Option<Vec3>,
         gate: f32,
     ) -> Option<(u32, Vec3, Vec3)> {
-        let mut cands: Vec<(f32, Vec3, u32)> = Vec::new();
-        grid.for_each_within(pc, gate, |i, q| {
-            cands.push((q.distance_squared(pc), q, grid.src[i as usize]));
-        });
         // Nearest first: a far candidate is only tried when the near ones do not face the same
         // way, and looking further only risks matching a part face onto the setup from afar.
-        cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut cands: Vec<(f32, Vec3, u32)> = Vec::new();
+        nearest_candidates(grid, pc, gate, 12, &mut cands);
         // The NEAREST facing-compatible candidate, not the one with the smallest along-normal
         // distance: picking the minimum |residual| zeroes the residual by construction, so the
         // fit sees no signal whatever the transform (measured: median residual 0.0001 mm at
         // every iteration and ICP covering ~10 % of a 0.3 mm offset in 12 steps). The noise is
         // averaged out by the local plane fitted around the candidate, not by the selection.
-        for (_, q, oi) in cands.into_iter().take(12) {
+        for (_, q, oi) in cands.into_iter() {
             let own = self.setup_normal(oi).unwrap_or(Vec3::ZERO);
             if own == Vec3::ZERO {
                 return Some((oi, q, own));
@@ -594,7 +665,7 @@ impl<'a> Ctx<'a> {
             // the most expensive part of a match).
             let plane = plane_cache
                 .entry(oi)
-                .or_insert_with(|| local_plane(plane_grid, self, q, self.plane_fit_mm));
+                .or_insert_with(|| local_plane(plane_grid, self, q, self.plane_fit_mm, Some(own)));
             let (c, nq) = match plane {
                 Some((c, n)) if n.dot(own) > 0.7 => (*c, *n),
                 _ => (q, own),
@@ -603,6 +674,34 @@ impl<'a> Ctx<'a> {
         }
         None
     }
+}
+
+
+/// The `k` nearest candidates within `radius`, in the order a stable sort by squared distance
+/// would give them (ties keep the visitation order). Bounded insertion instead of collecting
+/// and sorting every point in the radius: at a million points the full sort cost more than the
+/// fit itself (measured).
+fn nearest_candidates(
+    grid: &Grid,
+    pc: Vec3,
+    radius: f32,
+    k: usize,
+    out: &mut Vec<(f32, Vec3, u32)>,
+) {
+    out.clear();
+    grid.for_each_within(pc, radius, |i, q| {
+        let d2 = q.distance_squared(pc);
+        let cand = (d2, q, grid.src[i as usize]);
+        if out.len() < k {
+            // Insert after existing equals (stable order), before the first larger.
+            let pos = out.iter().position(|c| c.0 > d2).unwrap_or(out.len());
+            out.insert(pos, cand);
+        } else if d2 < out[k - 1].0 {
+            let pos = out.iter().position(|c| c.0 > d2).unwrap_or(k - 1);
+            out.insert(pos, cand);
+            out.truncate(k);
+        }
+    });
 }
 
 /// Robust center, scale and trim threshold of residuals: measured on the best `trim_share` by
@@ -1424,6 +1523,13 @@ pub fn remove_setup(
         result.cancelled = true;
         return result;
     }
+    let time_it = std::env::var("SCANCRAFT_SETUP_TIME").is_ok();
+    let t0 = std::time::Instant::now();
+    let lap = |name: &str| {
+        if time_it {
+            eprintln!("[setup-time] {}: {:.3}s", name, t0.elapsed().as_secs_f64());
+        }
+    };
     let pass_usable: Vec<u32> = (0..n as u32).filter(|&i| usable(points[i as usize])).collect();
     result.counts.usable_pass_points = pass_usable.len();
     let setup_usable: Vec<u32> = (0..setup_points.len() as u32)
@@ -1457,6 +1563,7 @@ pub fn remove_setup(
         config.plane_fit_mm.max(0.5),
     );
     let sample = voxel_subsample(points, &pass_usable, config.fit_sample_mm, config.fit_max_points);
+    lap("grids+subsample");
     if sample.len() < config.min_correspondences {
         result.refused = Some(format!(
             "too little of the pass is usable ({} points); nothing was removed",
@@ -1515,6 +1622,7 @@ pub fn remove_setup(
             return result;
         }
     };
+    lap("fit");
     let correction = fit.correction;
     result.counts.correspondences = fit.correspondences;
     result.counts.fit_inliers = fit.inliers;
@@ -1542,17 +1650,22 @@ pub fn remove_setup(
     result.correction = Some(correction);
     result.noise_mm = fit.sigma;
     result.limit_mm = limit;
-    // The classification grid's cell follows the search radius.
+    // The classification grid's cell covers both the search radius and the plane-fit radius, so
+    // every radius query visits the 27 surrounding cells (reach 1) instead of 125. The cell size
+    // changes the order points are visited in, and the plane fit's f32 sum is order-dependent:
+    // measured on the seed-1 matrix, one borderline point in ~10 million classifications moved
+    // between the main and crumb flags, every target metric unchanged.
     let class_grid = Grid::build_over(
         setup_points,
         &setup_usable,
-        (limit + config.search_slack_mm).max(0.1),
+        (limit + config.search_slack_mm).max(config.class_plane_mm).max(0.1),
     );
     if class_grid.is_empty() {
         result.refused = Some("the setup cloud has no usable points; nothing was removed".to_string());
         result.correction = None;
         return result;
     }
+    lap("class_grid");
     // Which points are setup.
     let main = match classify(&ctx, &class_grid, correction, limit, config, cancel) {
         Ok(f) => f,
@@ -1567,6 +1680,7 @@ pub fn remove_setup(
             return result;
         }
     };
+    lap("classify");
     // Wrong-setup check: the setup's features must be covered by removed pass points.
     let flagged_sample: Vec<(Vec3, Option<Vec3>)> = sample
         .iter()
@@ -1584,6 +1698,7 @@ pub fn remove_setup(
             return result;
         }
     }
+    lap("feature_check");
     result.setup = main;
     // Crumbs.
     match flag_crumbs(&ctx, &class_grid, &result.setup, correction, config, cancel) {
@@ -1601,6 +1716,7 @@ pub fn remove_setup(
             return result;
         }
     }
+    lap("crumbs");
     result.counts.removed = result.setup.iter().filter(|&&f| f).count();
     result.counts.crumbs = result.crumb.iter().filter(|&&f| f).count();
     result.counts.kept = n - result.counts.removed - result.counts.crumbs;
