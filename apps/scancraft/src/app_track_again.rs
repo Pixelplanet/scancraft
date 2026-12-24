@@ -786,6 +786,23 @@ fn card_for(p: &ScanPass, dir: PathBuf) -> Option<TrackAgainCard> {
     let window = again::recorded_window(record);
     let live = Counts::of(record, &log.rows, p.layer.len());
     let mut notes = Vec::new();
+    // TA-7: a pass already tracked again has different settings now; the card starts from the
+    // recording's, and says so.
+    if let Some(ta) = p.meta.tracked_again.as_ref().filter(|t| t.sessions > 0) {
+        let recorded_detail = configs
+            .first()
+            .map(|c| c.accuracy.label())
+            .unwrap_or("Standard (0.5 mm)");
+        if ta.detail != recorded_detail || ta.tracking != recorded.tracking.label() {
+            notes.push(format!(
+                "The pass now has {} · {} from the last Track Again; this run starts from the recording's settings ({} · {}).",
+                ta.tracking,
+                ta.detail,
+                recorded.tracking.label(),
+                recorded_detail
+            ));
+        }
+    }
     if again::windows_differ(record) {
         let w = again::session_windows(record);
         let first = w[0];

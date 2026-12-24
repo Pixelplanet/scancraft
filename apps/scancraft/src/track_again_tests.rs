@@ -1712,6 +1712,50 @@ fn track_again_changed_window_applies_only_the_moved_limit_per_session() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// TA-7 (2026-12-24 review): a second Track Again used to start from the first recording's
+/// settings, not from those the pass has now. The card now says so when the pass was already
+/// tracked again with different settings.
+#[test]
+fn track_again_second_run_says_it_starts_from_the_recordings_settings() {
+    let dir = temp_dir("again-second-run");
+    let mut app = recording_app_motion(&dir, MockMotion::default());
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform);
+    let id = capture_pass(&mut app, config, 20);
+    recorded(&app, id);
+
+    // First run: finer detail, then Replace. The pass now has a tracked_again note.
+    app.open_track_again(id);
+    {
+        let card = app.track_again.as_mut().unwrap();
+        card.options.accuracy = scancraft_driver::AccuracyPreset::HighDetail;
+    }
+    app.run_track_again();
+    wait_for_jobs(&mut app, JOB);
+    assert!(app.track_again_waits(), "{}", app.status);
+    app.replace_with_tracked();
+    wait_for_jobs(&mut app, JOB);
+    app.close_track_again();
+
+    let note = app.passes.iter().find(|p| p.id == id).unwrap().meta.tracked_again.clone().unwrap();
+    assert_eq!(note.detail, scancraft_driver::AccuracyPreset::HighDetail.label());
+
+    // Second run: the card starts from the recording's settings (not HighDetail) and says so.
+    app.open_track_again(id);
+    let card = app.track_again.as_ref().unwrap();
+    assert_eq!(
+        card.options.accuracy,
+        scancraft_driver::AccuracyPreset::Standard,
+        "the card starts from the recording's detail, not the last run's"
+    );
+    assert!(
+        card.notes.iter().any(|n| n.contains("last Track Again") || n.contains("recording's settings")),
+        "the card says the settings are the recording's: {:?}",
+        card.notes
+    );
+    app.close_track_again();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn track_again_places_a_continued_session_on_its_own_first_one_and_stops_in_it() {
     let dir = temp_dir("again-own-seeds");
