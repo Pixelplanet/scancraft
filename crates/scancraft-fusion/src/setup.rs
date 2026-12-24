@@ -340,9 +340,33 @@ impl Grid {
         let reach = (radius / self.cell).ceil() as i32;
         let base = voxel_key(p, self.cell);
         let r2 = radius * radius;
+        let cell = self.cell;
+        // A cell whose box lies entirely beyond `radius` cannot hold a point within it; skipping
+        // it is exact (no visited cell changes order, no point is dropped). At a million points
+        // most of the 27 visited cells are corner cells mostly out of range - skipping them cut
+        // the query visits by more than half (measured).
+        let pa = [p.x, p.y, p.z];
+        let ba = [base[0] as f32 * cell, base[1] as f32 * cell, base[2] as f32 * cell];
         for dx in -reach..=reach {
             for dy in -reach..=reach {
                 for dz in -reach..=reach {
+                    let d = [dx, dy, dz];
+                    let mut min2 = 0f32;
+                    for ax in 0..3 {
+                        let lo = ba[ax] + d[ax] as f32 * cell;
+                        let hi = lo + cell;
+                        let dist = if pa[ax] < lo {
+                            lo - pa[ax]
+                        } else if pa[ax] > hi {
+                            pa[ax] - hi
+                        } else {
+                            0.0
+                        };
+                        min2 += dist * dist;
+                    }
+                    if min2 > r2 {
+                        continue;
+                    }
                     let key = [
                         base[0].saturating_add(dx),
                         base[1].saturating_add(dy),
@@ -407,15 +431,26 @@ fn local_plane_fit(
         return None;
     }
     let c = sum / n as f32;
+    // Only the six unique entries are accumulated and the matrix mirrored: d[i]*d[j] is
+    // commutative in IEEE and both triangles accumulated in the same point order, so the values
+    // are bit-identical to the full 3x3 loop, at a third of the work (measured: the
+    // classification of 1M points lost ~2 s to this loop).
     let mut cov = [[0f64; 3]; 3];
     for p in pts {
-        let d = (*p - c).as_dvec3().to_array();
-        for i in 0..3 {
-            for j in 0..3 {
-                cov[i][j] += d[i] * d[j];
-            }
-        }
+        let d = *p - c;
+        let dx = d.x as f64;
+        let dy = d.y as f64;
+        let dz = d.z as f64;
+        cov[0][0] += dx * dx;
+        cov[0][1] += dx * dy;
+        cov[0][2] += dx * dz;
+        cov[1][1] += dy * dy;
+        cov[1][2] += dy * dz;
+        cov[2][2] += dz * dz;
     }
+    cov[1][0] = cov[0][1];
+    cov[2][0] = cov[0][2];
+    cov[2][1] = cov[1][2];
     let m = cov.map(|row| row.map(|v| v / n as f64));
     let values = symmetric_eigenvalues(m);
     // Sheet-like: the smallest spread clearly below the middle one (an edge or corner
@@ -591,7 +626,15 @@ impl<'a> Ctx<'a> {
     /// the candidate (its centroid and normal), which averages the setup cloud's own noise out.
     /// Among the candidates the smallest along-normal distance wins. Without setup normals this
     /// degrades to the nearest point's distance.
-    fn match_on(&self, grid: &Grid, pc: Vec3, n_p: Option<Vec3>, radius: f32, tang_cap: f32) -> Option<f32> {
+    fn match_on(
+        &self,
+        grid: &Grid,
+        planes: &[Option<(Vec3, Vec3)>],
+        pc: Vec3,
+        n_p: Option<Vec3>,
+        radius: f32,
+        tang_cap: f32,
+    ) -> Option<f32> {
         // Candidates nearest first; the first facing-compatible one whose local plane is within
         // reach decides. Looking at further candidates only makes a part face above the setup
         // match the setup's plane from further away.
@@ -599,7 +642,12 @@ impl<'a> Ctx<'a> {
         nearest_candidates(grid, pc, radius, 8, &mut cands);
         for (_, q, oi) in cands.into_iter() {
             let own = self.setup_normal(oi).unwrap_or(Vec3::ZERO);
-            let (c, nq) = match local_plane(grid, self, q, self.class_plane_mm, Some(own).filter(|n| *n != Vec3::ZERO)) {
+            // The plane around q is precomputed under q's own index (see classify): the fit is
+            // a pure function of the grid and q, so the lookup returns exactly what the inline
+            // fit returned. Measured against a lazy per-thread cache: the precompute won
+            // (6.3-7.6 s vs 9-10.5 s for 1M vs 1M) - the per-candidate HashMap lookups cost
+            // more than the planes never looked up.
+            let (c, nq) = match planes[oi as usize] {
                 Some((c, n)) if (c - q).length() <= 0.5 * self.class_plane_mm && (own == Vec3::ZERO || n.dot(own) > 0.7) => (c, n),
                 _ => (q, own),
             };
@@ -662,7 +710,9 @@ impl<'a> Ctx<'a> {
             // true-correspondence floor is 0.02 mm).
             // The local plane around a setup point does not depend on the transform, so it is
             // computed once per setup point and cached across the iterations (the PCA fit is
-            // the most expensive part of a match).
+            // the most expensive part of a match). Measured against precomputing every fit-grid
+            // point's plane up front: the precompute fits planes the fit never looks at (only a
+            // fraction of the grid is ever matched) and cost more than it saved.
             let plane = plane_cache
                 .entry(oi)
                 .or_insert_with(|| local_plane(plane_grid, self, q, self.plane_fit_mm, Some(own)));
@@ -678,9 +728,11 @@ impl<'a> Ctx<'a> {
 
 
 /// The `k` nearest candidates within `radius`, in the order a stable sort by squared distance
-/// would give them (ties keep the visitation order). Bounded insertion instead of collecting
-/// and sorting every point in the radius: at a million points the full sort cost more than the
-/// fit itself (measured).
+/// would give them (ties keep the visitation order). Bounded insertion into a fixed array
+/// instead of collecting and sorting every point in the radius: at a million points the full
+/// sort cost more than the fit itself, and the Vec insert/memmove per candidate cost more than
+/// the shift loop here (measured). The order is exactly the stable-sort order, so every result
+/// is bit-identical to the Vec version.
 fn nearest_candidates(
     grid: &Grid,
     pc: Vec3,
@@ -689,19 +741,40 @@ fn nearest_candidates(
     out: &mut Vec<(f32, Vec3, u32)>,
 ) {
     out.clear();
+    // Fixed-capacity insertion list on the stack; k <= 12 at every call site.
+    debug_assert!(k <= 16);
+    let mut buf: [(f32, Vec3, u32); 16] = [(0.0, Vec3::ZERO, 0); 16];
+    let mut len = 0usize;
     grid.for_each_within(pc, radius, |i, q| {
         let d2 = q.distance_squared(pc);
-        let cand = (d2, q, grid.src[i as usize]);
-        if out.len() < k {
+        if len < k {
             // Insert after existing equals (stable order), before the first larger.
-            let pos = out.iter().position(|c| c.0 > d2).unwrap_or(out.len());
-            out.insert(pos, cand);
-        } else if d2 < out[k - 1].0 {
-            let pos = out.iter().position(|c| c.0 > d2).unwrap_or(k - 1);
-            out.insert(pos, cand);
-            out.truncate(k);
+            let mut pos = len;
+            while pos > 0 && buf[pos - 1].0 > d2 {
+                pos -= 1;
+            }
+            // Shift right from pos..len.
+            let mut j = len;
+            while j > pos {
+                buf[j] = buf[j - 1];
+                j -= 1;
+            }
+            buf[pos] = (d2, q, grid.src[i as usize]);
+            len += 1;
+        } else if d2 < buf[k - 1].0 {
+            let mut pos = k - 1;
+            while pos > 0 && buf[pos - 1].0 > d2 {
+                pos -= 1;
+            }
+            let mut j = k - 1;
+            while j > pos {
+                buf[j] = buf[j - 1];
+                j -= 1;
+            }
+            buf[pos] = (d2, q, grid.src[i as usize]);
         }
     });
+    out.extend_from_slice(&buf[..len]);
 }
 
 /// Robust center, scale and trim threshold of residuals: measured on the best `trim_share` by
@@ -1046,7 +1119,6 @@ fn fit_correction(
     }
     let mut rot = Quat::IDENTITY;
     let mut trans = Vec3::ZERO;
-    let mut plane_cache: HashMap<u32, Option<(Vec3, Vec3)>> = HashMap::new();
     // The first two iterations use the coarse gate; from the fine gate on, the residual is
     // the point-to-plane distance to the local surface.
     let coarse_iters = 2;
@@ -1054,32 +1126,45 @@ fn fit_correction(
     // plane fitted to the setup around the nearest facing-compatible point: the plane's centroid
     // and normal average the setup cloud's own noise out, which a single point's position and
     // normal do not.
-    let matches_at = |rot: Quat, trans: Vec3, gate: f32, cache: &mut HashMap<u32, Option<(Vec3, Vec3)>>| -> Vec<Match> {
-        let mut out = Vec::new();
-        for &pi in sample {
-            let p = ctx.points[pi as usize];
-            let pc = rot * p + trans;
-            let n_p = ctx.pass_normal(pi as usize);
-            let np = n_p.map(|n| rot * n).unwrap_or(Vec3::ZERO);
-            let Some((oi, c, nq)) = ctx.match_surface(fit_grid, plane_grid, cache, pc, n_p, gate) else {
-                continue;
-            };
-            let q = ctx.setup_points[oi as usize];
-            // Point-to-plane along the SETUP surface normal only. The pass normal is used for
-            // the facing check, not for the residual direction: averaging the two normals
-            // injects the pass normal noise into every residual and biased the converged
-            // correction (measured: fixed point 0.16 mm off at 0.15 mm noise; with the setup
-            // normal alone a standalone probe converges to 0.013 mm). Without usable setup
-            // normals this degrades to the pass normal, then to the point distance.
-            let nm = if nq != Vec3::ZERO {
-                nq
-            } else {
-                np
-            };
-            let r = if nm != Vec3::ZERO { (pc - c).dot(nm) } else { (pc - q).length() };
-            out.push(Match { pc, q: c, nq: nm, r });
-        }
-        out
+    let matches_at = |rot: Quat, trans: Vec3, gate: f32| -> Vec<Match> {
+        // In sample order: each chunk matches its points in order and the chunks concatenate
+        // in order, so the match list is exactly the serial one (the robust statistics and the
+        // normal matrix sum over it in order - order matters for bit-identical floats).
+        sample
+            .par_chunks(1024)
+            .map(|chunk| {
+                // A plane cache per thread: the cache only avoids refitting a plane, it never
+                // changes a match, so per-thread caches give the same matches as one shared
+                // cache (a Mutex around a shared cache serialised every match - measured).
+                let mut cache: HashMap<u32, Option<(Vec3, Vec3)>> = HashMap::new();
+                let mut out = Vec::new();
+                for &pi in chunk {
+                    let p = ctx.points[pi as usize];
+                    let pc = rot * p + trans;
+                    let n_p = ctx.pass_normal(pi as usize);
+                    let np = n_p.map(|n| rot * n).unwrap_or(Vec3::ZERO);
+                    let Some((oi, c, nq)) = ctx.match_surface(fit_grid, plane_grid, &mut cache, pc, n_p, gate) else {
+                        continue;
+                    };
+                    let q = ctx.setup_points[oi as usize];
+                    // Point-to-plane along the SETUP surface normal only. The pass normal is used for
+                    // the facing check, not for the residual direction: averaging the two normals
+                    // injects the pass normal noise into every residual and biased the converged
+                    // correction (measured: fixed point 0.16 mm off at 0.15 mm noise; with the setup
+                    // normal alone a standalone probe converges to 0.013 mm). Without usable setup
+                    // normals this degrades to the pass normal, then to the point distance.
+                    let nm = if nq != Vec3::ZERO {
+                        nq
+                    } else {
+                        np
+                    };
+                    let r = if nm != Vec3::ZERO { (pc - c).dot(nm) } else { (pc - q).length() };
+                    out.push(Match { pc, q: c, nq: nm, r });
+                }
+                out
+            })
+            .collect::<Vec<Vec<Match>>>()
+            .concat()
     };
     let too_few = |n: usize| {
         FitError::Refused(format!(
@@ -1091,7 +1176,7 @@ fn fit_correction(
             return Err(FitError::Cancelled);
         }
         let gate = if iter < coarse_iters { coarse_gate } else { fine_gate };
-        let matches = matches_at(rot, trans, gate, &mut plane_cache);
+        let matches = matches_at(rot, trans, gate);
         if matches.len() < cfg.min_correspondences {
             return Err(too_few(matches.len()));
         }
@@ -1155,7 +1240,7 @@ fn fit_correction(
         }
     }
     // Final measurement with the converged transform.
-    let matches = matches_at(rot, trans, fine_gate, &mut plane_cache);
+    let matches = matches_at(rot, trans, fine_gate);
     if matches.len() < cfg.min_correspondences {
         return Err(too_few(matches.len()));
     }
@@ -1254,6 +1339,7 @@ fn correction_from_vector(x: [f64; 6], pivot: Vec3) -> SetupCorrection {
 fn classify(
     ctx: &Ctx,
     grid: &Grid,
+    planes: &[Option<(Vec3, Vec3)>],
     correction: SetupCorrection,
     limit: f32,
     cfg: &SetupConfig,
@@ -1285,7 +1371,7 @@ fn classify(
                 }
                 let pc = correction.apply(p);
                 let n_p = ctx.pass_normal(i);
-                if let Some(along) = ctx.match_on(grid, pc, n_p, radius, tang_cap) {
+                if let Some(along) = ctx.match_on(grid, planes, pc, n_p, radius, tang_cap) {
                     *f = along <= limit;
                 }
             }
@@ -1485,6 +1571,47 @@ fn feature_coverage(
     Some(hits as f32 / fsub.len() as f32)
 }
 
+
+
+/// Precompute the local plane around every point of `grid` (in the grid's CSR order, in
+/// parallel) on `plane_grid`, stored by setup index. The fit around a point is a pure function
+/// of the grid and the point, so this returns bit-identical planes to fitting lazily per match -
+/// but in a cache-friendly order and without a HashMap lookup per match (measured: 1M vs 1M
+/// classify+planes went from 9-10.5 s lazy to 6.3-7.6 s precomputed).
+fn precompute_planes(
+    ctx: &Ctx,
+    grid: &Grid,
+    plane_grid: &Grid,
+    radius: f32,
+    out: &mut [Option<(Vec3, Vec3)>],
+) {
+    // Disjoint parallel writes: each grid point maps to a distinct setup index and the chunks
+    // cover disjoint grid ranges, so no two threads ever write the same entry. The base pointer
+    // travels as a usize (Send + Sync); every write goes through it.
+    let base = out.as_mut_ptr() as usize;
+    let len = out.len();
+    let n_pts = grid.pts.len();
+    let chunk = 1usize << 14;
+    (0..n_pts)
+        .into_par_iter()
+        .chunks(chunk)
+        .for_each(|range| {
+            for gi in range {
+                let q = grid.pts[gi];
+                let oi = grid.src[gi] as usize;
+                let own = ctx.setup_normal(oi as u32).unwrap_or(Vec3::ZERO);
+                let hint = if own != Vec3::ZERO { Some(own) } else { None };
+                let plane = local_plane(plane_grid, ctx, q, radius, hint);
+                unsafe {
+                    // Safety: oi is distinct per gi (src is a permutation) and chunks are
+                    // disjoint, so this write is exclusive; oi < len by construction.
+                    debug_assert!(oi < len);
+                    *(base as *mut Option<(Vec3, Vec3)>).add(oi) = plane;
+                }
+            }
+        });
+}
+
 /// Flag the pass points that lie on the recorded setup, and find the small rigid correction
 /// between the pass and the setup.
 ///
@@ -1671,8 +1798,14 @@ pub fn remove_setup(
         return result;
     }
     lap("class_grid");
+    // Local planes around every setup point for the classification (see precompute_planes):
+    // measured against lazy per-thread fits, the precompute won (the per-candidate HashMap
+    // lookups cost more than the planes never looked up).
+    let mut planes: Vec<Option<(Vec3, Vec3)>> = vec![None; setup_points.len()];
+    precompute_planes(&ctx, &class_grid, &class_grid, config.class_plane_mm, &mut planes);
+    lap("planes");
     // Which points are setup.
-    let main = match classify(&ctx, &class_grid, correction, limit, config, cancel) {
+    let main = match classify(&ctx, &class_grid, &planes, correction, limit, config, cancel) {
         Ok(f) => f,
         Err(FitError::Cancelled) => {
             result.cancelled = true;
