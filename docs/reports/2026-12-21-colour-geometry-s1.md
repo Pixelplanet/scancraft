@@ -1,5 +1,10 @@
 # Colour + geometry tracking, stage 1 — S0 instrumentation, S1 proposal-anchored colour keyframes, S6 replay switches
 
+> **Correction, 2026-12-22.** Where this report calls the colour poses' short turn a "simulator fidelity
+> gap", it is wrong: the causes were in the colour tracker (still matches dragging the solve, the 2 px feature
+> grid, nearest-sample depth, matching only the newest keyframes). They are fixed for the `joint` option
+> only, see [stage 2](2026-12-22-colour-geometry-s2.md) section 5; stage 1 behaves as described here.
+
 2026-12-21 · branch `agent/j-20261221-182327-8148` (base `64f6b11`) · job j-20261221-182327-8148
 
 Stages built: **S0** (instrumentation, simulator scenes, defect-showing baselines), **S1**

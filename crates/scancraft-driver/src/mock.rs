@@ -286,6 +286,12 @@ struct SceneState {
     view_yaw: f32,
     /// Deterministic depth noise amplitude, mm ([`MockMotion::depth_noise_mm`]).
     depth_noise_mm: f32,
+    /// The veiling-glare washout profile ([`MockMotion::weak_texture`]).
+    weak_texture: Option<WeakTexture>,
+    /// The smooth vase's texture repeats every so many cells ([`MockMotion::texture_repeat_cells`]).
+    texture_repeat_cells: u32,
+    /// What stands in the smooth vase's place and how it is printed ([`MockMotion::part`]).
+    part: MockPart,
 }
 
 impl Default for SceneState {
@@ -303,11 +309,27 @@ impl Default for SceneState {
             static_clutter: false,
             view_yaw: 0.0,
             depth_noise_mm: 0.0,
+            weak_texture: None,
+            texture_repeat_cells: 0,
+            part: MockPart::default(),
         }
     }
 }
 
 impl SceneState {
+    /// The smooth vase's effective dot contrast ([`MockMotion::texture_contrast`]), scaled down
+    /// inside a weak-texture window ([`MockMotion::weak_texture`], scene SC2W): while the turn
+    /// angle is inside a profile window the visible texture gives only a few colour matches.
+    /// No profile, or outside the window: the plain contrast, bit-identical.
+    fn vase_texture_contrast(&self) -> f32 {
+        match self.weak_texture {
+            Some(w) if w.period_deg > 0.0 && (self.angle.to_degrees() - w.start_deg).rem_euclid(w.period_deg) < w.width_deg => {
+                self.texture_contrast * w.contrast
+            }
+            _ => self.texture_contrast,
+        }
+    }
+
     /// A world vector in the turntable's frame.
     #[inline]
     fn to_turntable(&self, v: Vec3) -> Vec3 {
@@ -598,6 +620,20 @@ fn intersect_vase(orig: Vec3, dir: Vec3, smooth: bool) -> Option<RayHit> {
     None
 }
 
+/// The vase or, in the smooth scene, what [`MockMotion::part`] puts in its place.
+fn intersect_part(orig: Vec3, dir: Vec3, scene: &SceneState) -> Option<RayHit> {
+    let MockPart { shape, scale, .. } = scene.part;
+    match shape {
+        _ if !scene.smooth_textured_vase => intersect_vase(orig, dir, false),
+        MockShape::Vase => intersect_vase(orig / scale, dir, true).map(|h| RayHit { t: h.t * scale, pos: h.pos * scale, ..h }),
+        MockShape::Cylinder => intersect_cylinder_finite(orig, dir, 0.0, 0.0, 35.0 * scale, 0.0, 100.0 * scale, SceneMaterial::Vase),
+        MockShape::Box => {
+            let half = Vec3::new(35.0, 25.0, 45.0) * scale;
+            intersect_obb(orig, dir, Vec3::new(0.0, 0.0, half.z), half, Vec3::X, Vec3::Y, SceneMaterial::Vase)
+        }
+    }
+}
+
 fn intersect_block(orig: Vec3, dir: Vec3) -> Option<RayHit> {
     // Rotated box sitting on z = 0: center (-62, -14, 24), yaw 22 deg, half-extents (18, 15, 24).
     let center = Vec3::new(-62.0, -14.0, 24.0);
@@ -797,7 +833,7 @@ fn trace_scene_at(orig: Vec3, dir: Vec3, scene: &SceneState) -> Option<RayHit> {
         // The vase stands at its offset: trace it in a frame shifted by the offset and put
         // the hit position back into the turntable frame (texture and AO look up the offset
         // axis themselves).
-        intersect_vase(o - vase_offset, d, scene.smooth_textured_vase).map(|h| RayHit { pos: h.pos + vase_offset, ..h }),
+        intersect_part(o - vase_offset, d, scene).map(|h| RayHit { pos: h.pos + vase_offset, ..h }),
         // The smooth scene has the vase alone: the canister and block would give geometry
         // their absolute angle as they turn.
         if scene.smooth_textured_vase { None } else { intersect_cylinder_finite(o, d, 66.0, 14.0, 21.0, 0.0, 76.0, SceneMaterial::Canister) },
@@ -858,6 +894,20 @@ fn trace_scene_at(orig: Vec3, dir: Vec3, scene: &SceneState) -> Option<RayHit> {
 /// The static wall of the turntable scene: the plane y = 160 mm (world) behind the turntable.
 const STATIC_WALL_Y: f32 = 160.0;
 
+/// The factor a printed table (or wall) darkens its colour by ([`MockPart::desk_print`]): 9 mm cells of
+/// different grey, none like its neighbour. 1 without a print.
+fn desk_print(h: &RayHit, contrast: f32) -> f32 {
+    if contrast == 0.0 {
+        return 1.0;
+    }
+    let (a, b) = if h.normal.z > 0.5 { (h.pos.x, h.pos.y) } else { (h.pos.x + 3000.0, h.pos.z) };
+    let mut hash = ((a / 9.0).floor() as i64 as u64).wrapping_mul(0x9E37_79B9) ^ ((b / 9.0).floor() as i64 as u64).wrapping_mul(0x85EB_CA6B);
+    hash ^= hash >> 13;
+    hash = hash.wrapping_mul(0x5BD1_E995);
+    hash ^= hash >> 15;
+    1.0 - contrast * (hash % 128) as f32 / 127.0
+}
+
 fn shade_rgb(hit: Option<RayHit>, y: u32, height: u32, scene: &SceneState) -> [u8; 3] {
     let Some(h) = hit else {
         // Cool grey-blue studio backdrop gradient (B > R).
@@ -911,20 +961,40 @@ fn shade_rgb(hit: Option<RayHit>, y: u32, height: u32, scene: &SceneState) -> [u
                 // rotationally symmetric.
                 let angle = (h.pos.y - scene.vase_offset_mm[1]).atan2(h.pos.x - scene.vase_offset_mm[0]);
                 let cell = scene.texture_cell_mm;
-                let u = angle * 38.0;
+                let part = scene.part;
+                let (mut u, mut up) = (angle * 38.0 * part.scale, h.pos.z);
+                if part.shape == MockShape::Box {
+                    // Around the box face by face, the lid beside them.
+                    let n = scene.to_turntable(h.normal);
+                    (u, up) = match n {
+                        n if n.z > 0.5 => (h.pos.x + 2000.0, h.pos.y),
+                        n if n.x.abs() > 0.5 => (h.pos.y + 500.0 * n.x.signum(), h.pos.z),
+                        n => (h.pos.x + 1000.0 * n.y.signum(), h.pos.z),
+                    };
+                }
                 let cell_u = (u / cell).floor() as i64;
-                let cell_z = (h.pos.z / cell).floor() as i64;
-                let mut hash = (cell_u as u64).wrapping_mul(0x9E37_79B9) ^ (cell_z as u64).wrapping_mul(0x85EB_CA6B);
+                let cell_z = (up / cell).floor() as i64;
+                // A repeating print has the same dots every few cells, in both directions.
+                let repeat = scene.texture_repeat_cells as i64;
+                let (id_u, id_z) = match repeat {
+                    0 => (cell_u, cell_z),
+                    _ if part.repeats_around_only => (cell_u.rem_euclid(repeat), cell_z),
+                    _ => (cell_u.rem_euclid(repeat), cell_z.rem_euclid(repeat)),
+                };
+                let mut hash = (id_u as u64).wrapping_mul(0x9E37_79B9) ^ (id_z as u64).wrapping_mul(0x85EB_CA6B);
                 hash ^= hash >> 13;
                 hash = hash.wrapping_mul(0xC2B2_AE35);
                 hash ^= hash >> 16;
-                if hash % 4 != 0 {
+                let printed = part.printed_deg >= 360.0 || angle.to_degrees().rem_euclid(360.0) < part.printed_deg;
+                if printed && (hash % 4 != 0 || repeat > 0) {
                     let cu = cell_u as f32 * cell + ((hash % 1000) as f32 / 1000.0) * cell;
                     let cz = cell_z as f32 * cell + (((hash / 1000) % 1000) as f32 / 1000.0) * cell;
-                    if (u - cu).powi(2) + (h.pos.z - cz).powi(2) < 2.4f32.powi(2) {
+                    if (u - cu).powi(2) + (up - cz).powi(2) < 2.4f32.powi(2) {
                         // 0.22 at contrast 1.0 (bit-identical to the original factor), scaled
-                        // toward 1.0 (invisible dots) as the contrast drops.
-                        base *= 0.22 + (1.0 - 0.22) * (1.0 - scene.texture_contrast);
+                        // toward 1.0 (invisible dots) as the contrast drops. The weak-texture
+                        // window (scene SC2W) scales the contrast down while the turn angle is
+                        // inside it.
+                        base *= 0.22 + (1.0 - 0.22) * (1.0 - scene.vase_texture_contrast());
                     }
                 }
             }
@@ -953,7 +1023,7 @@ fn shade_rgb(hit: Option<RayHit>, y: u32, height: u32, scene: &SceneState) -> [u
         }
         SceneMaterial::Table | SceneMaterial::MarkedTable => {
             let grain = ((h.pos.x * 0.07).sin() * (h.pos.y * 0.05).cos()) * 0.06 + 1.0;
-            Vec3::new(120.0, 96.0, 74.0) * grain
+            Vec3::new(120.0, 96.0, 74.0) * grain * desk_print(&h, scene.part.desk_print)
         }
     };
     let base = match sticker_at(&h, scene) {
@@ -1090,6 +1160,27 @@ impl ObjectImage {
     }
 }
 
+/// A weak-texture profile over the turntable angle ([`MockMotion::weak_texture`]): while the
+/// platter's turn angle falls inside a window of the profile, the smooth vase's dot contrast is
+/// scaled down, so the colour tracker finds only a handful of matches on it — the weak-texture
+/// stretches of the live passes (stage S4 of the colour-geometry plan, scene SC2W). The profile
+/// is indexed by the turn angle, i.e. by which stretch of the turn the pass is in, which gives
+/// exact frame-level control of the weak stretches; a profile fixed on the vase's material
+/// azimuth cannot produce 10-15-frame stretches at SC2's 0.25 deg a frame inside a
+/// few-hundred-frame scene, because the camera sees ~140 deg of the vase's azimuth at once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WeakTexture {
+    /// The profile's period over the turntable angle, degrees.
+    pub period_deg: f32,
+    /// The weak window's width within each period, degrees.
+    pub width_deg: f32,
+    /// Turntable angle (degrees) at which the first window starts.
+    pub start_deg: f32,
+    /// The multiplier on the vase's texture contrast inside the window: 1.0 unchanged, 0.0 dots
+    /// invisible.
+    pub contrast: f32,
+}
+
 /// How the simulated scene moves from one frame to the next.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MockMotion {
@@ -1160,6 +1251,43 @@ pub struct MockMotion {
     /// at the default distance the object is a small part of the whole frame a NoSupport pass
     /// registers, and the static platter and desk then outvote it in both colour and ICP.
     pub camera_distance_mm: Option<f32>,
+    /// Tests: stretches of frames whose visible texture gives only a few colour matches
+    /// ([`WeakTexture`]): the smooth vase's dot contrast scaled down while the turntable angle
+    /// is inside a profile window. `None` (default): no profile, bit-identical rendering.
+    pub weak_texture: Option<WeakTexture>,
+    /// Tests: the smooth vase carries a repeating print: its dots are the same every so many
+    /// texture cells, around and up. 0 (default): no two cells are alike.
+    pub texture_repeat_cells: u32,
+    /// Tests: what stands in the smooth vase's place, how it is printed and whether the desk is.
+    pub part: MockPart,
+}
+
+/// The part of the smooth single-object scene ([`MockMotion::smooth_textured_vase`]) and the prints in it.
+/// The default is the vase, printed all around, on a plain desk.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MockPart {
+    pub shape: MockShape,
+    /// Its size: 1 is 70 mm across and about 100 mm high.
+    pub scale: f32,
+    /// The part's own print covers this much of its way around, degrees; the rest is plain.
+    pub printed_deg: f32,
+    /// [`MockMotion::texture_repeat_cells`] repeats the print around the part only, not up it.
+    pub repeats_around_only: bool,
+    /// The static desk and wall are printed too, with this contrast (0: plain).
+    pub desk_print: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MockShape {
+    Vase,
+    Cylinder,
+    Box,
+}
+
+impl Default for MockPart {
+    fn default() -> Self {
+        Self { shape: MockShape::Vase, scale: 1.0, printed_deg: 360.0, repeats_around_only: false, desk_print: 0.0 }
+    }
 }
 
 /// How the simulated turntable's turn rate varies from frame to frame
@@ -1297,6 +1425,9 @@ impl Default for MockMotion {
             turn_profile: TurnProfile::Constant,
             depth_noise_mm: 0.0,
             camera_distance_mm: None,
+            weak_texture: None,
+            texture_repeat_cells: 0,
+            part: MockPart::default(),
         }
     }
 }
@@ -1565,6 +1696,9 @@ impl MockDevice {
             static_clutter: motion.static_clutter,
             view_yaw,
             depth_noise_mm: motion.depth_noise_mm,
+            weak_texture: motion.weak_texture,
+            texture_repeat_cells: motion.texture_repeat_cells,
+            part: motion.part,
         };
         let (mut rig, scene, turntable) = if !config.turntable_mode.is_turntable() {
             match motion.hand_turn {
@@ -2784,3 +2918,4 @@ mod colour_geometry_scene_tests {
         assert!(mean.abs() < 0.1 && (std - 0.8).abs() < 0.15, "noise must be zero-mean with the set amplitude");
     }
 }
+

@@ -619,6 +619,7 @@ fn main() -> eframe::Result<()> {
             cli.out.as_deref(),
             cli.colour_geometry.as_deref(),
             cli.colour_diag.as_deref(),
+            cli.cg_tracker.as_deref(),
         ));
     }
     if let Some(dir) = &cli.demo_project {

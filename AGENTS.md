@@ -940,6 +940,16 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   parallel. Loop rejection blames the wall edge; Align All card uses `shown_wall()`; inherited weak
   walls worded as "hangs on". Wall band 0.8-8 mm changes 0 of 476 ordinary qualities. Two tests made
   to fail on the old code. Timings and numbers: report §8.
+- 2026-12-22 (agent pool, branch `agent/j-20261222-124309-b713`) — **Colour tracking stage 2 reworked after
+  its review** (`docs/reports/2026-12-22-colour-geometry-s2.md`; option `joint`, off by default). All starts
+  are fitted to the same colour matches and surface and compete under one cost; a frame is fused only when
+  its measurements decide the pose, else followed (5 frames, not fused) or lost (`scancraft-slam/src/joint.rs`;
+  the weak-hint guard, the unchecked fall-back and the `veto` token are gone). Still desk and matches are told
+  from the turning object by older depth images. The colour solve no longer follows still matches; matches are
+  sub-pixel. Live-like simulator passes (6-10 deg a frame, weak texture, stop-and-go): 0 lost, 90 % under
+  1.8 mm (stage 1: 40-70 mm); of 24 held-out passes 22 keep every frame, and in 36 none is fused after a jump.
+  Off and stage 1 bit-identical. Open: the turn is read 0.5-3 % short (no loop
+  closure); the owner's recordings and the scanner were not available.
 - 2026-12-22 — **Merged into `dev`:** the tracking review fixes (`agent/tracking-review`), the live
   preview / capture view fixes, near hold and turntable turn limit (`agent/tracking-appfix`), and colour
   + geometry tracking stage 1, off by default. Stage 1 was checked on ten live turntable passes against
@@ -959,3 +969,10 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   - **Stored marker map**: the turntable's working volume waits for the first pose on the map. When the
     scanner stood elsewhere than at the map capture it was set up at a guessed place and cut the part
     (benchmark case `global-true-table-normal`, seed 1: coverage 22 -> 100 %).
+- 2026-12-23/24 (agent pool, branch `agent/j-20261223-153642-1dad`) — **Colour tracking stage 2: two reviews
+  fixed** (`docs/reports/2026-12-23-colour-s2-fix.md`, section 10 = the last one; `joint` stays off by default). A pose
+  after a loss or far from the measured motion is tentative: not fused until the next frame confirms it. Moved
+  matches tell the object from a printed desk (stops, centred round parts), patches are weighted (most of the
+  drift), repeating prints end as lost. 103 passes: 322 -> 0 frames fused wrong, as many lost; three passes lose
+  10-28 frames more. Open: drift of 3-14 degrees on small round parts (no loop closure), a repeating print covered
+  for four frames can still be taken one repeat off, the owner's recordings, the scanner.

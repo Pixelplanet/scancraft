@@ -11,8 +11,10 @@
 //! support ([`surface`]), and keyframes carve away model points they see through ([`carve`]).
 
 pub mod carve;
+pub mod colour_constraints;
 mod fusion;
 pub mod icp;
+pub mod joint;
 pub mod kabsch;
 pub mod point_to_plane;
 pub mod surface;
@@ -20,9 +22,12 @@ mod voxel_index;
 pub mod voxel_map;
 
 use glam::{Quat, Vec3};
+pub use colour_constraints::{ColourConstraints, ColourObservation, STILL_PX};
 pub use icp::{Icp, IcpConfig, IcpResult};
+pub use joint::{JointColourConfig, JointVerdict};
 use point_to_plane::{align, PlaneTarget};
 pub use carve::FreeSpaceView;
+pub use point_to_plane::{align_joint, AlignResult, ColourTerms, JointDiag, JointResult};
 use scancraft_core::{BackProjection, DepthMap, EdgeFilter, ImuSample, PinholeIntrinsics, Point3D, PointCloud, Transform};
 pub use surface::{SurfaceFilter, SurfaceModel, SurfaceUpdate, View, VIEW_ROTATION_MM_PER_RAD};
 pub use voxel_map::{Surfel, VoxelMap};
@@ -132,6 +137,12 @@ pub struct FitDiag {
     /// existed for the frame.
     pub colour_diff_deg: Option<f32>,
     pub colour_diff_mm: Option<f32>,
+    /// Diagnostics of the best joint fit (stage S4), when the joint fit was armed.
+    pub joint: Option<JointDiag>,
+    /// What the frame's evidence said about that fit; `None` when the joint fit was not armed.
+    pub verdict: Option<JointVerdict>,
+    /// The best joint fit gives up too many of a strong colour pose's matches: dropped.
+    pub colour_disagreed: bool,
 }
 
 /// The difference of two poses about a sensor-frame pivot `p_s`, not about the world origin:
@@ -387,6 +398,9 @@ pub struct TrackerConfig {
     /// Fusion rules for dense depth placed by marker poses ([`DenseMarkerFusion`]), once in use
     /// ([`Tracker::use_dense_marker_fusion`]). `None`: the plain dense-depth fusion.
     pub dense_marker: Option<DenseMarkerFusion>,
+    /// The joint colour+geometry fit (armed per frame by the pipeline, see
+    /// [`JointColourConfig`]).
+    pub joint_colour: JointColourConfig,
 }
 
 /// Fusion of dense depth (Full-field HD) whose poses come from markers as they are
@@ -516,6 +530,7 @@ impl Default for TrackerConfig {
             seed_max_frames: usize::MAX,
             noise: NoiseConfig::default(),
             dense_marker: None,
+            joint_colour: JointColourConfig::default(),
         }
     }
 }
@@ -560,6 +575,8 @@ const LAPSED_LIMIT_SHARE: usize = 15;
 /// carried anywhere, and the lock-out must not be for ever.
 const LAPSED_LIMIT_FRAMES: usize = 150;
 const LAPSED_LIMIT_MS: u64 = 10_000;
+/// Lost frames after which a pass tracked by the joint fit also tries to re-locate.
+const JOINT_RELOCATE_AFTER: usize = 3;
 /// A pose that only RGB features support must have this many times the support limit.
 const COLOUR_ALONE_FACTOR: usize = 2;
 
@@ -749,6 +766,13 @@ pub struct Tracker {
     /// Diagnostics of the fit the last registered frame was accepted from (stage S0
     /// instrumentation; reset per frame, never read by the tracking decisions).
     last_fit: FitDiag,
+    /// The frame's colour matches for the joint fit (set by the pipeline per frame, cleared
+    /// like the hint after the registration).
+    colour_constraints: Option<ColourConstraints>,
+    /// Armed per frame by the pipeline: the pose comes from the joint colour + geometry fit.
+    joint_colour: bool,
+    /// What the joint fit remembers of earlier frames.
+    joint: joint::JointHistory,
 }
 
 impl Default for Tracker {
@@ -810,6 +834,9 @@ impl Tracker {
             refused_fixed_jump: None,
             locate_fixed: None,
             last_fit: FitDiag::default(),
+            colour_constraints: None,
+            joint_colour: false,
+            joint: Default::default(),
         }
     }
 
@@ -981,15 +1008,28 @@ impl Tracker {
         self.last_fit
     }
 
+    /// The frame's colour matches for the joint fit (stage S3). Cleared like the hint after
+    /// each registration and in [`set_frame_context`](Self::set_frame_context).
+    pub fn set_colour_constraints(&mut self, constraints: Option<ColourConstraints>) {
+        self.colour_constraints = constraints;
+    }
+
+    /// Arm the joint colour+geometry fit for the frame being registered (stage S4).
+    pub fn set_joint_colour(&mut self, enabled: bool) {
+        self.joint_colour = enabled;
+    }
+
     /// Device time and pose source of the frame about to be registered.
     pub fn set_frame_context(&mut self, frame_index: u64, device_ms: u64, colour_pose: bool) {
         self.last_fit = FitDiag::default();
+        self.colour_constraints = None;
         // A device clock that went back (a new session, a reconnect) makes the last accepted pose
         // and the lost-since time meaningless.
         if self.last_accepted.is_some_and(|(ms, _)| device_ms < ms) {
             self.weak_origin = None;
             self.slide_hold_ms = None;
             self.last_accepted = None;
+            self.joint = Default::default();
         }
         self.frame_time_ms = Some(device_ms);
         self.fusion_frame = self.report_fusion_frames.then_some(frame_index);
@@ -1259,6 +1299,7 @@ impl Tracker {
         self.registration_model.clear();
         self.clear_support();
         self.last_accepted = None;
+        self.joint = Default::default();
         if let Some(seed) = self.seed.take() {
             for &(p, n) in &seed.points {
                 self.registration_model_insert_seed(p, n);
@@ -1415,6 +1456,7 @@ impl Tracker {
         self.hint = hint;
         let status = self.register(frame, depth.and_then(|d| d.intrinsics.map(|k| (d, k))));
         self.hint = None;
+        self.colour_constraints = None;
         status
     }
 
@@ -1565,6 +1607,7 @@ impl Tracker {
     fn note_lost_frame(&mut self) {
         self.lost_frames += 1;
         self.state = TrackingState::Lost;
+        self.joint_lost();
     }
 
     /// A frame too sparse to register with (fewer surfels than the support limit). While locating
@@ -1596,14 +1639,14 @@ impl Tracker {
         self.limit_was_expired = self.relative_limit_expired();
         self.confirmed_relocation = false;
         let _s = scancraft_core::prof::span("slam.from_points");
-        let oriented: Vec<(Vec3, Vec3)> = frame
+        let mut oriented: Vec<(Vec3, Vec3)> = frame
             .points
             .iter()
             .map(|p| (Vec3::from(p.position), Vec3::from(p.normal)))
             .filter(|(_, n)| n.length_squared() > 0.5)
             .collect();
         let sample = VoxelMap::from_points(self.config.registration_voxel_mm, oriented.iter().copied());
-        let source: Vec<(Vec3, Vec3)> = sample.surfels().iter().map(|s| (s.position, s.normal)).collect();
+        let mut source: Vec<(Vec3, Vec3)> = sample.surfels().iter().map(|s| (s.position, s.normal)).collect();
         drop(_s);
 
         // A fixed pose while locating is the lock: the caller hands over only fixed poses in this
@@ -1758,9 +1801,28 @@ impl Tracker {
         } else {
             (self.config.min_inlier_ratio, self.config.max_visibility_conflict)
         };
+        // The joint colour + geometry fit decides the frame. The chain below only runs to
+        // re-locate a pass it could not place for a few frames, and what it finds needs the same
+        // evidence (`joint_vouches`).
+        let joint = self.joint_colour && self.colour_pose && !self.recovery_only;
+        if joint {
+            if let Some((r, c, label)) = self.joint_frame(&source, &target, depth) {
+                self.unconfirmed = None;
+                accepted = Some((r, c, false, label));
+            } else if self.lost_frames < JOINT_RELOCATE_AFTER {
+                return self.reject_registration(0, f32::INFINITY, 0.0);
+            }
+        }
+        let confirming = self.unconfirmed.is_some();
         // A strong RGB pose can preserve tangential motion ICP cannot see. Score it at that
         // pose before falling back to ICP, which may use the same estimate as a starting guess.
-        let fixed_fit = colour_hint.map(|h| (align(&source, &target, h.pose, &self.config.gates_mm, 0), true, "fixed"));
+        let fixed_fit = colour_hint
+            .filter(|_| accepted.is_none())
+            .map(|h| (align(&source, &target, h.pose, &self.config.gates_mm, 0), true, "fixed"));
+        if accepted.is_some() {
+            // The joint fit placed the frame.
+            guesses.clear();
+        }
         let mut jump_candidate: Option<(point_to_plane::AlignResult, f32, &str)> = None;
         // Support (inliers, RMSE) of the best fit that passed the geometry gates but jumped.
         // The last field: the fit started at a strong colour pose (separate evidence).
@@ -1936,6 +1998,11 @@ impl Tracker {
             let (inliers, rmse, conflict) = best.map_or((0, f32::INFINITY, 0.0), |(r, c)| (r.inliers, r.rmse_mm, c));
             return self.reject_registration(inliers, rmse, conflict);
         };
+        if joint && !start.starts_with("joint") && !self.joint_vouches(&source, &target, depth, &result.pose) {
+            return self.reject_registration(result.inliers, result.rmse_mm, conflict);
+        }
+        // The joint fit has its own confirmation (`JointVerdict::Tentative`).
+        let relocalized = relocalized && !joint;
 
         // The fit seeded by a tentative pose can reproduce the same false minimum.
         // Challenge it from the saved pre-loss pose, even without colour or an IMU.
@@ -2072,6 +2139,7 @@ impl Tracker {
             self.weak_origin = (result.inliers < reference_limit).then_some(result.pose);
         }
         self.record_acceptance(Some(result.inliers));
+        self.joint_accepted();
         if self.support_history.len() >= SUPPORT_HISTORY {
             self.weak_origin = None;
         }
@@ -2080,8 +2148,13 @@ impl Tracker {
         // A marginal re-lock can restore tracking while its small overlap
         // is still unsafe to use as an anchor. Keep the model unchanged
         // until a view reaches the support of the settled reference.
-        let hold = !self.pose_led && self.weak_origin.is_some() && result.inliers < reference_limit;
+        // A followed frame's pose agrees with the motion so far, but nothing measured pins it.
+        let followed = matches!(self.last_fit.verdict, Some(JointVerdict::Followed | JointVerdict::Tentative));
+        let hold = followed || !self.pose_led && self.weak_origin.is_some() && result.inliers < reference_limit;
         let is_keyframe = !self.track_only && !hold && self.is_new_keyframe();
+        if is_keyframe {
+            self.joint_keyframe(&mut oriented, &mut source, Some(&target), depth);
+        }
         let stored = (!self.track_only && !hold && (is_keyframe || self.pose_led))
             .then(|| self.store_frame(&oriented, &source, result.rmse_mm, conflict, depth.map(|(d, _)| d), is_keyframe));
         self.status(result.inliers, result.rmse_mm, conflict, stored.filter(|_| is_keyframe), false)
@@ -2109,6 +2182,8 @@ impl Tracker {
         self.unconfirmed = None;
         self.lost_frames = 0;
         self.record_acceptance(None);
+        self.start_joint_history(self.current_pose);
+        self.joint_keyframe(&mut Vec::new(), &mut Vec::new(), None, depth);
         let id = self.store_keyframe(oriented, source, 0.0, 0.0, depth.map(|(d, _)| d));
         self.state = TrackingState::Tracking;
         self.status(source.len(), 0.0, 0.0, Some(id), false)
@@ -2751,6 +2826,12 @@ impl Tracker {
     /// [`TrackingStatus::visibility_conflict`]). Model points behind the measurement are just
     /// occluded and do not count; points without a measurement are skipped.
     fn visibility_conflict(&self, pose: &Transform, depth: &DepthMap, k: PinholeIntrinsics) -> f32 {
+        self.visibility_conflict_of(pose, depth, k, |_| true)
+    }
+
+    /// [`Self::visibility_conflict`], where only model points (world) that `counts` holds for can
+    /// contradict the pose.
+    fn visibility_conflict_of(&self, pose: &Transform, depth: &DepthMap, k: PinholeIntrinsics, counts: impl Fn(Vec3) -> bool) -> f32 {
         let _vc = scancraft_core::prof::span("x.visibility_conflict");
         const AGREE_MM: f32 = 4.0;
         const IN_FRONT_MM: f32 = 8.0;
@@ -2791,7 +2872,7 @@ impl Tracker {
             let diff = p.y - raw as f32 * depth.scale_mm;
             if diff.abs() <= AGREE_MM {
                 agree += 1;
-            } else if diff < -IN_FRONT_MM {
+            } else if diff < -IN_FRONT_MM && counts(s.position) {
                 conflict += 1;
             }
         }
@@ -5167,4 +5248,553 @@ fn nine_samples_cannot_replace_the_settled_support_after_a_gap() {
     for _ in 0..3 { t.record_acceptance(Some(3300)); }
     assert!(!t.rebuilding_support);
     assert_eq!(t.support_reference, Some(3300));
+}
+
+/// Stage S4 tests: the joint colour+geometry fit in steady tracking (plan section S4,
+/// `docs/reports/2026-12-22-colour-geometry-s2.md`).
+#[cfg(test)]
+mod joint_s4_tests {
+    use super::*;
+    use glam::{Mat3, Vec2};
+    use scancraft_core::ColorCamera;
+
+    /// A cylinder of revolution about the world z axis through (0, 300, 0), r 40 mm, 80 mm
+    /// tall: spinning about its axis is invisible to point-to-plane geometry, so only the
+    /// colour rows can hold the spin (the S3 null-direction scene, as a tracker model).
+    fn cylinder() -> Vec<(Vec3, Vec3)> {
+        let axis = Vec3::new(0.0, 300.0, 0.0);
+        let (r, half_h) = (40.0f32, 40.0f32);
+        let mut pts = Vec::new();
+        for iz in 0..33 {
+            let z = -half_h + 2.0 * half_h * iz as f32 / 32.0;
+            for it in 0..100 {
+                let th = 2.0 * std::f32::consts::PI * it as f32 / 100.0;
+                let n = Vec3::new(th.cos(), th.sin(), 0.0);
+                pts.push((axis + n * r + Vec3::Z * z, n));
+            }
+        }
+        pts
+    }
+
+    fn spin(deg: f32) -> Transform {
+        let axis = Vec3::new(0.0, 300.0, 0.0);
+        let r = Quat::from_rotation_z(deg.to_radians());
+        Transform::from_rotation_translation(r, axis - r * axis)
+    }
+
+    fn camera() -> ColorCamera {
+        ColorCamera {
+            width: 640,
+            height: 512,
+            intrinsics: PinholeIntrinsics { fx: 780.0, fy: 780.0, cx: 320.0, cy: 256.0 },
+            distortion: [0.0; 5],
+            rotation: Mat3::from_rotation_y(3.0f32.to_radians()),
+            translation: Vec3::new(-24.0, 0.0, 0.0),
+        }
+    }
+
+    /// The frame's cloud at `pose`: the visible (front-facing) surface points in the sensor
+    /// frame, with +-0.25 mm depth noise, like the other tests' `observe`.
+    fn observe(scene: &[(Vec3, Vec3)], pose: &Transform, seed: u32) -> PointCloud {
+        let inv = pose.inverse();
+        let eye = pose.translation;
+        let mut s = seed.wrapping_mul(2654435761).max(1);
+        let mut noise = || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            (s as f32 / u32::MAX as f32 - 0.5) * 0.5
+        };
+        let mut cloud = PointCloud::new();
+        for &(p, n) in scene {
+            if n.dot(eye - p) <= 0.0 {
+                continue;
+            }
+            let q = inv.transform_point3(p);
+            if q.x.abs() < 45.0 && q.z.abs() < 45.0 {
+                let q = q + Vec3::new(0.0, noise(), 0.0);
+                cloud.push(Point3D::new(q.to_array()).with_normal((inv.rotation * n).to_array()));
+            }
+        }
+        cloud
+    }
+
+    /// Colour landmarks on the visible surface, projected through `cam` at `pose`, optionally
+    /// shifted in image x. Their feature moved since its keyframe;
+    /// [`still`] ones did not.
+    fn landmarks(scene: &[(Vec3, Vec3)], pose: &Transform, cam: &ColorCamera, count: usize, shift_px: f32) -> Vec<ColourObservation> {
+        let eye = pose.translation;
+        let inv = pose.inverse();
+        let visible: Vec<Vec3> = scene.iter().filter(|(p, n)| n.dot(eye - *p) > 0.0).map(|(p, _)| *p).collect();
+        let step = (visible.len() / count).max(1);
+        let mut obs = Vec::new();
+        for p in visible.iter().step_by(step).take(count) {
+            let c = cam.sensor_to_color(inv.transform_point3(*p));
+            assert!(c.z > 1.0, "landmark behind the colour camera");
+            obs.push(ColourObservation {
+                world: *p,
+                norm: Vec2::new(c.x / c.z + shift_px / cam.intrinsics.fx, c.y / c.z),
+                keyframe: 0,
+                moved_px: 10.0, searched: false, sensor: None,
+            });
+        }
+        obs
+    }
+
+    fn still(mut obs: Vec<ColourObservation>) -> Vec<ColourObservation> {
+        obs.iter_mut().for_each(|o| o.moved_px = 0.0);
+        obs
+    }
+
+    /// Every match wrong in its own way (12-28 px off): no pose explains them.
+    fn scattered(mut obs: Vec<ColourObservation>, cam: &ColorCamera) -> Vec<ColourObservation> {
+        for (i, o) in obs.iter_mut().enumerate() {
+            o.norm += Vec2::from_angle(i as f32 * 2.4) * (12.0 + (i % 5) as f32 * 4.0) / cam.intrinsics.fx;
+        }
+        obs
+    }
+
+    /// Error of the tracker's pose against `truth`, degrees and mm.
+    fn error(tracker: &Tracker, truth: &Transform) -> (f32, f32) {
+        pivot_diff(&tracker.current_pose, truth, pivot())
+    }
+
+    /// One frame with the joint fit armed.
+    fn joint_step(tracker: &mut Tracker, k: u64, truth: &Transform, c: Option<ColourConstraints>) -> TrackingStatus {
+        let hint = c.as_ref().and_then(|c| c.proposal).map(|pose| PoseHint { pose, kind: HintKind::Prior });
+        tracker.set_frame_context(k, k * 100, true);
+        tracker.set_joint_colour(true);
+        tracker.set_colour_constraints(c);
+        tracker.register_with(&observe(&cylinder(), truth, 40 + k as u32), None, hint)
+    }
+
+    fn constraints(cam: &ColorCamera, obs: Vec<ColourObservation>, proposal: Option<Transform>, support: usize, rms_px: f32) -> ColourConstraints {
+        ColourConstraints { obs, camera: cam.clone(), proposal, moving: None, proposal_support: support, proposal_rms_px: rms_px, repeat_mm: None }
+    }
+
+    /// A tracker that has seen frame 0 (the unspun cylinder) and holds its model.
+    fn tracker_with_model(scene: &[(Vec3, Vec3)]) -> Tracker {
+        let mut tracker = Tracker::new();
+        tracker.set_frame_context(0, 0, true);
+        tracker.set_joint_colour(true);
+        let status = tracker.register_frame(&observe(scene, &Transform::default(), 1));
+        assert_eq!(status.state, TrackingState::Tracking, "frame 0 starts the world: {status:?}");
+        tracker
+    }
+
+    /// The sensor-frame pivot that lands on the cylinder axis at the spun pose.
+    fn pivot() -> Vec3 {
+        Vec3::new(0.0, 300.0, 0.0)
+    }
+
+    #[test]
+    fn joint_fit_holds_the_spin_geometry_cannot_see() {
+        let scene = cylinder();
+        let cam = camera();
+        let truth1 = spin(3.0);
+        let mut tracker = tracker_with_model(&scene);
+        // Frame 1: the object spun 3 deg; the colour estimate saw it (60 landmarks at the true
+        // pose, a strong proposal).
+        let obs = landmarks(&scene, &truth1, &cam, 60, 0.0);
+        assert_eq!(obs.len(), 60);
+        tracker.set_frame_context(1, 100, true);
+        tracker.set_joint_colour(true);
+        tracker.set_colour_constraints(Some(constraints(&cam, obs, Some(truth1), 60, 1.0)));
+        let status = tracker.register_with(&observe(&scene, &truth1, 2), None, Some(PoseHint { pose: truth1, kind: HintKind::Prior }));
+        assert_eq!(status.state, TrackingState::Tracking, "the joint fit accepts the frame: {status:?}");
+        let (deg, mm) = pivot_diff(&status.current_pose, &truth1, pivot());
+        assert!(deg < 0.2 && mm < 0.3, "accepted pose {deg:.3} deg / {mm:.3} mm off the truth");
+        assert_eq!(tracker.last_fit().start, Some("joint"));
+        assert!(tracker.last_fit().joint.is_some(), "joint diagnostics recorded");
+    }
+
+    /// A strong colour pose whose matches no fitted pose explains: dropped, nothing fused.
+    #[test]
+    fn a_pose_the_colour_contradicts_is_dropped() {
+        let scene = cylinder();
+        let cam = camera();
+        let truth = spin(3.0);
+        let mut tracker = tracker_with_model(&scene);
+        let fused = tracker.fused_points().len();
+        let c = constraints(&cam, scattered(landmarks(&scene, &truth, &cam, 60, 0.0), &cam), Some(truth), 60, 1.0);
+        let status = joint_step(&mut tracker, 1, &truth, Some(c));
+        assert_eq!(status.state, TrackingState::Lost, "{status:?}");
+        assert_eq!(tracker.last_fit().verdict, Some(JointVerdict::Dropped));
+        assert_eq!(tracker.fused_points().len(), fused, "nothing is fused at a refused pose");
+    }
+
+    /// Constraints alone change nothing: only the armed joint fit reads them.
+    #[test]
+    fn constraints_without_the_joint_fit_change_nothing() {
+        let scene = cylinder();
+        let cam = camera();
+        let mut plain = Tracker::new();
+        let mut constrained = Tracker::new();
+        for k in 0..30u64 {
+            let pose = spin(k as f32 * 0.5);
+            let cloud = observe(&scene, &pose, 10 + k as u32);
+            let obs = landmarks(&scene, &pose, &cam, 20, 0.0);
+            for t in [&mut plain, &mut constrained] {
+                t.set_frame_context(k, k * 100, true);
+            }
+            constrained.set_colour_constraints(Some(constraints(&cam, obs, Some(pose), 20, 1.0)));
+            for t in [&mut plain, &mut constrained] {
+                assert_eq!(t.register_frame(&cloud).state, TrackingState::Tracking, "frame {k}");
+                assert_eq!(t.last_fit().verdict, None);
+            }
+            assert_eq!(constrained.current_pose, plain.current_pose, "frame {k}: inert constraints changed the pose");
+        }
+    }
+
+    /// Review finding 1: without a colour pose, matches on the static desk (seen at the same
+    /// pixels while the object turns) must not hold the pass still.
+    #[test]
+    fn static_matches_without_a_colour_pose_do_not_freeze_the_pass() {
+        let scene = cylinder();
+        let cam = camera();
+        let mut tracker = tracker_with_model(&scene);
+        for k in 1..=4u64 {
+            let truth = spin(k as f32);
+            let c = constraints(&cam, landmarks(&scene, &truth, &cam, 60, 0.0), Some(truth), 60, 1.0);
+            assert_eq!(joint_step(&mut tracker, k, &truth, Some(c)).state, TrackingState::Tracking);
+        }
+        let mut followed = 0;
+        for k in 5..=16u64 {
+            let truth = spin(k as f32);
+            // 12 matches that did not move in the image since their keyframe (frame 4).
+            let obs = still(landmarks(&scene, &spin(4.0), &cam, 12, 0.0));
+            let status = joint_step(&mut tracker, k, &truth, Some(constraints(&cam, obs, None, 0, 2.0)));
+            assert_eq!(status.keyframe, None, "frame {k}: nothing pins the spin, so nothing may be fused");
+            if status.state == TrackingState::Tracking {
+                followed += 1;
+                let (deg, mm) = error(&tracker, &truth);
+                assert!(deg < 1.0 && mm < 1.0, "frame {k}: followed {deg:.2} deg / {mm:.2} mm off");
+            }
+        }
+        assert!((3..=6).contains(&followed), "followed {followed} frames: a short gap is bridged, a long one is lost");
+    }
+
+    /// The same matches are evidence when the object did stop: then there are as many of them as
+    /// the pass usually has.
+    #[test]
+    fn an_object_that_stops_is_tracked_as_stopped() {
+        let scene = cylinder();
+        let cam = camera();
+        let mut tracker = tracker_with_model(&scene);
+        for k in 1..=10u64 {
+            let truth = spin(k.min(4) as f32 * 3.0);
+            let obs = landmarks(&scene, &truth, &cam, 40, 0.0);
+            let obs = if k > 4 { still(obs) } else { obs };
+            let status = joint_step(&mut tracker, k, &truth, Some(constraints(&cam, obs, Some(truth), 40, 1.0)));
+            assert_eq!(status.state, TrackingState::Tracking, "frame {k}");
+            assert_eq!(tracker.last_fit().verdict, Some(JointVerdict::Decided), "frame {k}");
+            let (deg, mm) = error(&tracker, &truth);
+            assert!(deg < 0.2 && mm < 0.3, "frame {k}: {deg:.2} deg / {mm:.2} mm off");
+        }
+    }
+
+    /// Neither start wins by rule. A colour pose from 20 matches competes with the measured motion:
+    /// once the colour pose is wrong (the owner's slow pass), once the motion is (his fast one: the
+    /// turn is uneven). The matches decide both.
+    #[test]
+    fn the_evidence_chooses_between_a_weak_colour_pose_and_the_measured_motion() {
+        let scene = cylinder();
+        let cam = camera();
+        for (name, truth_deg, colour_deg) in [("colour pose off", 16.0, 11.0), ("motion off", 9.0, 9.0)] {
+            let mut tracker = tracker_with_model(&scene);
+            for k in 1..=2u64 {
+                let truth = spin(k as f32 * 5.0);
+                let c = constraints(&cam, landmarks(&scene, &truth, &cam, 60, 0.0), Some(truth), 60, 1.0);
+                joint_step(&mut tracker, k, &truth, Some(c));
+            }
+            let truth = spin(truth_deg);
+            let c = constraints(&cam, landmarks(&scene, &truth, &cam, 20, 0.5), Some(spin(colour_deg)), 20, 2.0);
+            let status = joint_step(&mut tracker, 3, &truth, Some(c));
+            assert_ne!(status.state, TrackingState::Lost, "{name}");
+            let (deg, mm) = error(&tracker, &truth);
+            println!("{name}: {deg:.2} deg / {mm:.2} mm from start {:?}", tracker.last_fit().start);
+            assert!(deg < 0.4 && mm < 0.5, "{name}: {deg:.2} deg / {mm:.2} mm off");
+        }
+    }
+
+    /// Review finding 2: the frames after a dropped one are judged like it. (Before: the first
+    /// was dropped, the second accepted at the same guessed pose and fused.)
+    #[test]
+    fn a_weak_contradicted_pose_is_never_fused_after_a_drop_either() {
+        let scene = cylinder();
+        let cam = camera();
+        let truth = spin(3.0);
+        let mut tracker = tracker_with_model(&scene);
+        let fused = tracker.fused_points().len();
+        for k in 1..=8u64 {
+            let c = constraints(&cam, scattered(landmarks(&scene, &truth, &cam, 18, 0.0), &cam), Some(truth), 18, 1.0);
+            let status = joint_step(&mut tracker, k, &truth, Some(c));
+            assert_eq!(status.state, TrackingState::Lost, "frame {k}: {status:?}");
+            assert_eq!(status.keyframe, None, "frame {k}");
+        }
+        assert_eq!(tracker.fused_points().len(), fused, "nothing is fused");
+    }
+
+    /// On a round object any few matches agree on some spin. After a loss, 9 of 45 say nothing; in a
+    /// tracked pass the same 9 at the spin the motion leads to are enough. (Before the share was asked
+    /// for, a held-out pass was picked up 74 degrees wrong and fused 11 frames there.)
+    #[test]
+    fn a_handful_of_matches_counts_only_where_the_motion_leads() {
+        let scene = cylinder();
+        let cam = camera();
+        for lost_frames in [0, 8u64] {
+            let mut tracker = tracker_with_model(&scene);
+            for k in 1..=3u64 {
+                let truth = spin(k as f32 * 5.0);
+                let c = constraints(&cam, landmarks(&scene, &truth, &cam, 60, 0.0), Some(truth), 60, 1.0);
+                assert_ne!(joint_step(&mut tracker, k, &truth, Some(c)).state, TrackingState::Lost);
+            }
+            for k in 4..4 + lost_frames {
+                let truth = spin(k as f32 * 5.0);
+                let c = constraints(&cam, scattered(landmarks(&scene, &truth, &cam, 40, 0.0), &cam), None, 0, 2.0);
+                joint_step(&mut tracker, k, &truth, Some(c));
+            }
+            let (k, truth) = (4 + lost_frames, spin((4 + lost_frames) as f32 * 5.0));
+            let agreed = if lost_frames == 0 { truth } else { spin(-40.0) };
+            let mut obs = scattered(landmarks(&scene, &truth, &cam, 36, 0.0), &cam);
+            obs.extend(landmarks(&scene, &agreed, &cam, 9, 0.0));
+            let fused = tracker.fused_points().len();
+            let status = joint_step(&mut tracker, k, &truth, Some(constraints(&cam, obs, Some(agreed), 9, 2.0)));
+            if lost_frames == 0 {
+                assert_eq!(tracker.last_fit().verdict, Some(JointVerdict::Decided), "{status:?}");
+                let (deg, mm) = error(&tracker, &truth);
+                assert!(deg < 0.3 && mm < 0.5, "{deg:.2} deg / {mm:.2} mm off");
+            } else {
+                assert_eq!(status.state, TrackingState::Lost, "{status:?}");
+                assert_eq!(tracker.fused_points().len(), fused, "nothing is fused");
+            }
+        }
+    }
+
+    /// A pass of the round object, `step` degrees a frame, with 60 right matches in each of its 8
+    /// tracked frames; then `lost` frames whose matches say nothing.
+    fn turning(cam: &ColorCamera, step: f32, lost: u64) -> (Tracker, u64) {
+        let scene = cylinder();
+        let mut tracker = tracker_with_model(&scene);
+        for k in 1..=8u64 {
+            let truth = spin(k as f32 * step);
+            let c = constraints(cam, landmarks(&scene, &truth, cam, 60, 0.0), Some(truth), 60, 1.0);
+            assert_ne!(joint_step(&mut tracker, k, &truth, Some(c)).state, TrackingState::Lost);
+        }
+        for k in 9..9 + lost {
+            let truth = spin(k as f32 * step);
+            let c = constraints(cam, scattered(landmarks(&scene, &truth, cam, 40, 0.0), cam), None, 0, 2.0);
+            joint_step(&mut tracker, k, &truth, Some(c));
+        }
+        (tracker, 9 + lost)
+    }
+
+    /// Frames fused more than 3 degrees off when `wrong` of `all` matches agree on a pose `off` degrees
+    /// from the truth, in `frames` frames in a row, with right ones after them. The others are scattered
+    /// or, with `right`, at the truth.
+    fn fused_at_a_wrong_pose(all: usize, wrong: usize, off: f32, lost: u64, frames: u64, right: bool) -> usize {
+        let (scene, cam) = (cylinder(), camera());
+        let (mut tracker, first) = turning(&cam, 5.0, lost);
+        let mut fused = 0;
+        for k in first..first + frames + 4 {
+            let truth = spin(k as f32 * 5.0);
+            let c = if k < first + frames {
+                let agreed = spin(k as f32 * 5.0 + off);
+                let mut obs = landmarks(&scene, &truth, &cam, all - wrong, 0.0);
+                if !right {
+                    obs = scattered(obs, &cam);
+                }
+                obs.extend(landmarks(&scene, &agreed, &cam, wrong, 0.0));
+                constraints(&cam, obs, Some(agreed), wrong, 1.0)
+            } else {
+                constraints(&cam, landmarks(&scene, &truth, &cam, 60, 0.0), Some(truth), 60, 1.0)
+            };
+            let status = joint_step(&mut tracker, k, &truth, Some(c));
+            let (deg, mm) = error(&tracker, &truth);
+            fused += (status.keyframe.is_some() && (deg > 3.0 || mm > 5.0)) as usize;
+        }
+        fused
+    }
+
+    type WrongCase = (usize, usize, f32, u64, bool);
+
+    /// The cases (all matches, wrong ones, degrees off, frames lost before, the others right) in which
+    /// [`fused_at_a_wrong_pose`] is not 0.
+    fn fused_wrong(cases: &[WrongCase], frames: u64) -> Vec<WrongCase> {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        std::thread::scope(|scope| {
+            let part = |t: usize| cases.iter().skip(t).step_by(threads).copied().filter(|&(all, wrong, off, lost, right)| fused_at_a_wrong_pose(all, wrong, off, lost, frames, right) > 0).collect::<Vec<_>>();
+            let parts: Vec<_> = (0..threads).map(|t| scope.spawn(move || part(t))).collect();
+            parts.into_iter().flat_map(|p| p.join().expect("a case does not panic")).collect()
+        })
+    }
+
+    fn cases(all: &[usize], wrong: &[usize], off: &[f32]) -> Vec<WrongCase> {
+        let mut out = Vec::new();
+        for &all in all {
+            for &wrong in wrong.iter().filter(|w| **w < all) {
+                for &off in off {
+                    out.extend([0, 2, 12].into_iter().flat_map(|lost| [(all, wrong, off, lost, false), (all, wrong, off, lost, true)]));
+                }
+            }
+        }
+        out
+    }
+
+    /// Wrong matches that agree with each other place no frame, in a tracked pass and after a loss.
+    #[test]
+    fn wrong_matches_that_agree_are_never_fused() {
+        let wrong = fused_wrong(&cases(&[20, 30, 40], &[8, 13, 21], &[-40.0, -6.0, 9.0]), 1);
+        assert!(wrong.is_empty(), "{} cases (all, wrong, off, lost, others right): {wrong:?}", wrong.len());
+    }
+
+    /// Larger numbers of them, up to three in five, do not either in one frame (third review, finding 9: from 22
+    /// of 40 on they were fused at once where an uneven turn could lead).
+    #[test]
+    fn wrong_matches_that_agree_in_larger_numbers_are_not_fused_by_one_frame() {
+        let mut cases = cases(&[40, 70], &[22, 35], &[-8.0, -4.5]);
+        cases.retain(|&(all, wrong, ..)| 5 * wrong <= 3 * all);
+        let wrong = fused_wrong(&cases, 1);
+        assert!(wrong.is_empty(), "{} of {} cases (all, wrong, off, lost, others right): {wrong:?}", wrong.len(), cases.len());
+    }
+
+    /// The whole grid, for one frame and for five in a row (about 5 minutes).
+    #[test]
+    #[ignore = "long: the whole grid of wrong matches that agree"]
+    fn wrong_matches_that_agree_whole_grid() {
+        let grid = cases(&[20, 25, 30, 35, 40], &[8, 10, 13, 17, 21], &[-40.0, -20.0, -9.0, -6.0, 6.0, 9.0, 20.0, 40.0]);
+        for frames in [1, 5] {
+            let wrong = fused_wrong(&grid, frames);
+            println!("{frames} frames: {} of {} cases fused wrong: {wrong:?}", wrong.len(), grid.len());
+        }
+        let wrong = fused_wrong(&grid, 1);
+        assert!(wrong.is_empty());
+    }
+
+    /// The object stood still and turns on. Many matches decide its first pose; with fewer it is tentative and
+    /// the next frame decides, but not on a handful of matches.
+    #[test]
+    fn a_turn_that_goes_on_is_taken_up() {
+        let (scene, cam) = (cylinder(), camera());
+        // The matches (all, right ones, of the wrong ones only searched for) of the two frames.
+        let run = |frames: [(usize, usize, usize); 2]| {
+            let mut tracker = tracker_with_model(&scene);
+            for k in 1..=8 {
+                let c = constraints(&cam, still(landmarks(&scene, &spin(0.0), &cam, 60, 0.0)), Some(spin(0.0)), 60, 1.0);
+                joint_step(&mut tracker, k, &spin(0.0), Some(c));
+            }
+            let mut said = Vec::new();
+            for (k, (all, right, searched)) in (9u64..).zip(frames) {
+                let truth = spin((k - 8) as f32 * 6.0);
+                let mut obs = scattered(landmarks(&scene, &truth, &cam, all - right, 0.0), &cam);
+                obs.iter_mut().take(searched).for_each(|o| o.searched = true);
+                obs.extend(landmarks(&scene, &truth, &cam, right, 0.0));
+                let status = joint_step(&mut tracker, k, &truth, Some(constraints(&cam, obs, Some(truth), right, 1.0)));
+                assert!(status.keyframe.is_none() || error(&tracker, &truth).0 < 1.0);
+                said.push(tracker.last_fit().verdict.expect("a verdict"));
+            }
+            (said[0], said[1])
+        };
+        use JointVerdict::{Decided, Tentative};
+        assert_eq!(run([(60, 45, 0), (60, 45, 0)]), (Decided, Decided));
+        // 35 of 82 rule out chance only together with the next frame.
+        assert_eq!(run([(82, 35, 0), (60, 40, 0)]), (Tentative, Decided));
+        assert_ne!(run([(82, 35, 0), (60, 14, 0)]).1, Decided);
+        // Matches that were only searched for and do not fit say nothing against the pose.
+        assert_eq!(run([(82, 35, 0), (100, 27, 55)]), (Tentative, Decided));
+        assert_ne!(run([(82, 35, 0), (100, 27, 0)]).1, Decided);
+    }
+
+    /// The turn is suddenly 4 degrees a frame faster. Many matches decide that at once; some make the pose
+    /// tentative, and the next frame decides when enough of its own go on from there.
+    #[test]
+    fn an_uneven_turn_is_not_lost() {
+        let (scene, cam) = (cylinder(), camera());
+        let run = |frames: &[(usize, usize)]| {
+            let (mut tracker, first) = turning(&cam, 5.0, 0);
+            let mut said = Vec::new();
+            for (k, &(all, right)) in frames.iter().enumerate() {
+                let truth = spin((first - 1) as f32 * 5.0 + (k + 1) as f32 * 9.0);
+                let mut obs = scattered(landmarks(&scene, &truth, &cam, all - right, 0.0), &cam);
+                obs.extend(landmarks(&scene, &truth, &cam, right, 0.0));
+                let status = joint_step(&mut tracker, first + k as u64, &truth, Some(constraints(&cam, obs, Some(truth), right, 1.0)));
+                let verdict = tracker.last_fit().verdict.expect("a verdict");
+                assert!(status.keyframe.is_none() || verdict == JointVerdict::Decided && error(&tracker, &truth).0 < 1.0);
+                said.push(verdict);
+            }
+            said
+        };
+        use JointVerdict::{Decided, Tentative};
+        assert_eq!(run(&[(60, 45)]), [Decided]);
+        assert_eq!(run(&[(60, 32), (60, 32)]), [Tentative, Decided]);
+        assert_eq!(run(&[(60, 20), (50, 23)]), [Tentative, Decided]);
+        assert_ne!(run(&[(60, 20), (60, 10)])[1], Decided);
+    }
+
+    /// A slow turn jerks on by 7 degrees (4.7 mm) and goes on slowly. That is no print that repeats every
+    /// 5 mm: taken for one, no later frame could be placed and the pass was lost for good.
+    #[test]
+    fn a_jerk_of_a_slow_turn_is_no_repeating_print() {
+        let (scene, cam) = (cylinder(), camera());
+        let (mut tracker, first) = turning(&cam, 0.3, 0);
+        for k in 0..10u64 {
+            let truth = spin((first + k) as f32 * 0.3 + 6.8);
+            let mut obs = landmarks(&scene, &truth, &cam, 40, 0.0);
+            obs.iter_mut().for_each(|o| o.sensor = Some(truth.inverse().transform_point3(o.world)));
+            let status = joint_step(&mut tracker, first + k, &truth, Some(constraints(&cam, obs, Some(truth), 40, 1.0)));
+            if k > 1 {
+                assert_ne!(status.state, TrackingState::Lost, "frame {k} after the jerk");
+                assert!(error(&tracker, &truth).0 < 0.5, "frame {k} after the jerk");
+            }
+        }
+    }
+
+    /// When the object stops, its matches stop moving in the image; 20 to 60 of them are enough, however
+    /// many the pass usually has and however many still ones the desk gives.
+    #[test]
+    fn an_object_that_stops_is_not_followed_on() {
+        let (scene, cam) = (cylinder(), camera());
+        let mut bad = Vec::new();
+        for step in [3.0, 6.0f32] {
+            for right in [20, 25, 30, 40, 60usize] {
+                for desk in [0, 15usize] {
+                    let mut tracker = tracker_with_model(&scene);
+                    let desk_at = |k: u64| still(landmarks(&scene, &spin(k as f32 * 7.3 + 60.0), &cam, desk.max(1), 0.0)).into_iter().take(desk);
+                    let (mut lost, mut worst) = (0, 0.0f32);
+                    for k in 1..=20u64 {
+                        let truth = spin(k.min(8) as f32 * step);
+                        let mut obs = landmarks(&scene, &truth, &cam, if k > 8 { right } else { 60 }, 0.0);
+                        if k > 8 {
+                            obs = still(obs);
+                        }
+                        let n = obs.len();
+                        obs.extend(desk_at(k));
+                        let status = joint_step(&mut tracker, k, &truth, Some(constraints(&cam, obs, Some(truth), n, 1.0)));
+                        lost += (status.state == TrackingState::Lost) as usize;
+                        worst = worst.max(error(&tracker, &truth).0);
+                    }
+                    if lost > 0 || worst > 1.0 {
+                        bad.push((step, right, desk, lost, worst));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "(step, matches, desk matches, lost frames, degrees off): {bad:?}");
+    }
+
+    /// Review finding 3: of two poses with the same surface fit, the one that explains more
+    /// matches costs less. (Before, matches outside the gate were left out of the cost, and the
+    /// few exact ones won: 0.0147 against 0.0331.)
+    #[test]
+    fn the_joint_cost_prefers_the_pose_that_explains_more_matches() {
+        let scene = cylinder();
+        let cam = camera();
+        // 30 matches at the truth with 2 px of error, 8 exact ones at a pose 6 deg away.
+        let mut obs = landmarks(&scene, &Transform::default(), &cam, 30, 2.0);
+        obs.extend(landmarks(&scene, &spin(6.0), &cam, 8, 0.0));
+        let c = constraints(&cam, obs, None, 0, 2.0);
+        let [truth, other] = [0.0, 6.0].map(|deg| (c.support(&spin(deg), 4.0).0, c.cost(&spin(deg), 4.0)));
+        assert!(truth.0 > 2 * other.0, "support {} against {}", truth.0, other.0);
+        assert!(truth.1 < other.1, "cost {:.1} against {:.1}", truth.1, other.1);
+    }
 }

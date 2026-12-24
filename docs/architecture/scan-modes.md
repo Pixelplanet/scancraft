@@ -270,6 +270,20 @@ decides (Auto). Source: [turntable-markers](../reports/2026-12-12-turntable-mark
   loses a frame, and the median object error against the true platter angle falls or stays on all
   five (26.2 -> 4.7, 14.8 -> 3.9, 7.4 -> 2.4, 3.4 -> 2.8, 2.1 -> 2.1 mm; report section 13). Not yet
   scanned live with it switched on.
+- **Colour-geometry switch, stage S2 (joint fit, off by default)**: with the token `joint`, on plain
+  Color turntable passes without a capture volume, a frame's pose comes from its colour matches and
+  its surface fitted together (`scancraft-slam/src/joint.rs`). The colour pose, the measured motion
+  and the last pose are only starts; their results compete under one cost, and a frame is fused
+  only when its measurements decide the pose. Otherwise it is followed for up to 5 frames without
+  being fused, or lost. After a loss, far from the measured motion, or where the surface disagrees, a pose is
+  tentative (not fused, no keyframe) until the next frame confirms it. On a print that repeats itself matches count only
+  close to the measured motion, so such a pass is mostly lost (after a long cover it can still end one repeat off). What did not move against an earlier depth image (desk, wall) does not
+  count. Replay: `--replay-pass ... --colour-geometry anchor,edge,joint[,all-scope]
+  --colour-diag <csv>` (last column `joint_verdict`), tuned with `--cg-tracker
+  kappa=…,keep_share=…,fit_weight=…`. `recommended()` and capture version 1 stay anchor+edge. Feature, marker,
+  laser, DotsPose and cropped passes never see it. State: simulator only
+  ([colour-geometry-s2](../reports/2026-12-22-colour-geometry-s2.md),
+  [fixes after its second review](../reports/2026-12-23-colour-s2-fix.md)); live validation open.
 - **State:** simulator and replays of the six-pass scan of 2026-12-12 (hand-held and turntable);
   the turntable-markers report used no scanner. A live check with markers on both turntable and
   table is open (report §6).

@@ -15,7 +15,7 @@
 use crate::{FrameGeometry, PoseEstimator};
 use scancraft_color::{ColorTracker, ColorTrackerConfig};
 use scancraft_core::{SensorFrame, Transform};
-use scancraft_slam::{HintKind, PoseHint, TrackingState, TrackingStatus};
+use scancraft_slam::{ColourConstraints, HintKind, PoseHint, TrackingState, TrackingStatus};
 
 /// What the colour estimator did, for tests and diagnostics: how many estimates it produced,
 /// how many it handed to the tracker (as fixed or as priors) and how many it withheld.
@@ -45,6 +45,8 @@ pub struct ColourFrameRecord {
     pub kind: Option<HintKind>,
     /// The turntable gate withheld the pose from the tracker.
     pub withheld: bool,
+    /// All deduplicated matches of the estimate (the joint fit's rows; stage S3).
+    pub matches: u32,
     pub inliers: u32,
     pub depth_inliers: u32,
     pub rms_px: f32,
@@ -119,6 +121,14 @@ pub struct ColorPoseEstimator {
     first_step: bool,
     /// What the last estimate did with its frame (S0 diagnostics, [`PoseEstimator::colour_record`]).
     last_record: Option<ColourFrameRecord>,
+    /// The last estimate's colour matches for the joint fit (stage S3), exported only when the
+    /// joint stage is armed and the estimate was handed over (not withheld).
+    last_constraints: Option<ColourConstraints>,
+    /// Export the matches at all (the pipeline arms this when the joint stage is on).
+    joint_export: bool,
+    /// Whether the joint fit's evidence decided the pose of the frame about to be observed;
+    /// `None` when the joint fit was not armed for it.
+    joint_decided: Option<bool>,
 }
 
 impl ColorPoseEstimator {
@@ -142,7 +152,15 @@ impl ColorPoseEstimator {
             stats: ColourEstimatorStats::default(),
             first_step: true,
             last_record: None,
+            last_constraints: None,
+            joint_export: false,
+            joint_decided: None,
         }
+    }
+
+    /// Arm the export of the frame's colour matches for the joint fit (stage S3).
+    pub fn set_joint_export(&mut self, on: bool) {
+        self.joint_export = on;
     }
 }
 
@@ -159,8 +177,17 @@ impl PoseEstimator for ColorPoseEstimator {
         self.volume = volume;
     }
 
+    fn set_foreseen(&mut self, pose: Option<Transform>) {
+        self.tracker.set_foreseen(pose);
+    }
+
+    fn set_led(&mut self, pose: Option<Transform>) {
+        self.tracker.set_led(pose);
+    }
+
     fn estimate(&mut self, frame: &SensorFrame, geometry: &FrameGeometry, last_pose: &Transform) -> Option<PoseHint> {
         self.last_record = None;
+        self.last_constraints = None;
         // Review finding F4: the colour-geometry switches act on NoSupport passes only. The
         // volume is set before every estimate (lib.rs), so this picks the config for this frame:
         // cropped/supported passes run the legacy config exactly (bit-identical to before S1).
@@ -188,11 +215,18 @@ impl PoseEstimator for ColorPoseEstimator {
             pose,
             kind: None,
             withheld: false,
+            matches: s.matches as u32,
             inliers: s.inliers as u32,
             depth_inliers: s.depth_inliers as u32,
             rms_px: s.rms_px,
             accept: scancraft_color::AcceptEvent::default(),
         });
+        // Stage S3 (brief item 1): the frame's matches reach the joint fit with or without a
+        // pose, as long as there are >= 8 of them. Not on a capture-volume pass (the joint
+        // fit is not armed there either - review F4 scoping).
+        if self.joint_export && self.volume.is_none() {
+            self.last_constraints = self.tracker.last_constraints();
+        }
         let pose = pose?;
         self.stats.estimates += 1;
         self.stats.last_inliers = s.inliers;
@@ -223,6 +257,7 @@ impl PoseEstimator for ColorPoseEstimator {
                     r.withheld = true;
                 }
                 self.tracker.reject();
+                self.last_constraints = None;
                 return None;
             }
         }
@@ -235,6 +270,14 @@ impl PoseEstimator for ColorPoseEstimator {
             r.kind = Some(kind);
         }
         Some(PoseHint { pose, kind })
+    }
+
+    fn colour_constraints(&self) -> Option<ColourConstraints> {
+        self.last_constraints.clone()
+    }
+
+    fn set_joint_decided(&mut self, decided: Option<bool>) {
+        self.joint_decided = decided;
     }
 
     fn colour_stats(&self) -> Option<ColourEstimatorStats> {
@@ -255,12 +298,19 @@ impl PoseEstimator for ColorPoseEstimator {
 
     fn observe(&mut self, _frame: &SensorFrame, status: &TrackingStatus) {
         if matches!(status.state, TrackingState::Tracking | TrackingState::Slow) {
-            self.tracker.accept(&status.current_pose);
+            match self.joint_decided {
+                Some(true) => self.tracker.accept_joint(&status.current_pose),
+                // Followed, but nothing measured pins the pose: it must not anchor colour either.
+                Some(false) => self.tracker.keep_bridge(Some(&status.current_pose)),
+                None => self.tracker.accept(&status.current_pose),
+            }
             if let Some(r) = self.last_record.as_mut() {
                 r.accept = self.tracker.last_accept;
             }
             // The first accepted step spends the first-step allowance (see the field).
             self.first_step = false;
+        } else if self.joint_decided.is_some() {
+            self.tracker.keep_bridge(None);
         } else {
             self.tracker.reject();
         }
@@ -273,6 +323,7 @@ impl PoseEstimator for ColorPoseEstimator {
     fn restart(&mut self) {
         self.tracker.reset();
         self.first_step = true;
+        self.last_constraints = None;
     }
 }
 
