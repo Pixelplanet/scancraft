@@ -616,8 +616,17 @@ plus the turntable disc. Measured on the pre-isolation base `b3e18096` (worktree
 places **nothing** (all edges rejected, test passes). The isolation merge changed `auto`(R1) from 49 091 to
 49 341 points (+250) and `auto`(R3) from 89 504 to 89 689 (+185), both now with the `RaisedPlate` note; the
 R1-R2 edge then enters the tree at 179° with score 0.006. The R2 clutter is not the cause: with R2 at 23 418
-(base) and at 22 828 (with the rule) the row reads the same 179.26°. Fixing it means changing the clear-table
-route's effect on R1 and R3, which this job may not touch; recorded as an open issue.
+(base) and at 22 828 (with the rule) the row reads the same 179.26°.
+
+**Experiments to isolate the cause** (second run, 2026-12-24 evening): disabling `give_back` in
+`clear_table::isolate` (which returns the part's lowest rows) changes nothing — the row still reads 179.26°
+Good. Setting `support: None` in `isolate` changes the R1-R3 edge state (Poor → Inconsistent) but the R1-R2
+edge still enters the tree at 179.26°. The Align Pass row `auto R2 to R1` reads 179.74° Uncertain both at
+the align-flip base and now (report 2026-12-22-align-flip.md §6); in Align All the edge verdict and
+consistency decide whether it enters the tree, and the +250 points or the different table plane from
+`clear_table::find` (vs the base's `find_support`) flip it from rejected to kept. Fixing it means changing
+the clear-table route's effect on R1 and R3 — reverting finished isolate-flat work — or the align graph's
+edge acceptance, which this job may not touch; recorded as an open issue (open-issues §2.10).
 
 **Step 5 (report only): why 590 loose points turn Align round.** The candidates for R3 on R2 were printed
 with `SCRAPER_CANDIDATES=1`, with and without the clutter (the rule off and on). See section 15.
