@@ -906,7 +906,7 @@ fn jacobi_eigen_6(mut a: [[f64; 6]; 6]) -> ([f64; 6], [[f64; 6]; 6]) {
                 if a[p][q].abs() < 1e-18 {
                     continue;
                 }
-                let theta = 0.5 * (a[q][q] - a[p][p]).atan2(2.0 * a[p][q]);
+                let theta = 0.5 * (2.0 * a[p][q]).atan2(a[q][q] - a[p][p]);
                 let c = theta.cos();
                 let sn = theta.sin();
                 for k in 0..6 {
@@ -1910,5 +1910,36 @@ mod tests {
             axis_std: [f32::INFINITY; 6],
         };
         assert_eq!(project_held([1.0; 6], &obs), [0.0; 6]);
+    }
+
+    #[test]
+    fn jacobi_returns_eigenpairs_of_the_input_matrix() {
+        let mut a = [[0.0; 6]; 6];
+        for i in 0..6 {
+            a[i][i] = (i + 1) as f64;
+        }
+        a[0][0] = 1.0;
+        a[0][1] = 1.0;
+        a[1][0] = 1.0;
+        a[1][1] = 2.0;
+        let (values, vecs) = jacobi_eigen_6(a);
+        for col in 0..6 {
+            let mut residual = [0.0; 6];
+            let mut av_norm = 0.0;
+            for row in 0..6 {
+                let mut av = 0.0;
+                for k in 0..6 {
+                    av += a[row][k] * vecs[k][col];
+                }
+                residual[row] = av - values[col] * vecs[row][col];
+                av_norm += av * av;
+            }
+            let residual_norm = residual.iter().map(|v| v * v).sum::<f64>().sqrt();
+            assert!(
+                residual_norm <= 1e-10 * av_norm.sqrt().max(1.0),
+                "column {col}: eigenvalue {}, residual {residual_norm}",
+                values[col]
+            );
+        }
     }
 }
