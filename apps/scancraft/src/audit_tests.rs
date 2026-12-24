@@ -2308,3 +2308,41 @@ fn clear_all_with_nothing_unread_says_the_plain_message() {
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ------------------------------------- SAVE-8: a late capture record is a note, not a failed save
+
+/// A save whose late capture record cannot be written (the worker outlasted the wait, then the
+/// write fails) still returns the project as written, with a note: the project is complete on
+/// disk and the next save writes the record again. Before, the error failed the whole save.
+/// The late write runs outside the save's `all_or_nothing`, so its temporary file is
+/// `tracking.csv.tmp` (within the set it is `tracking.csv.save.tmp`): a directory at that path
+/// fails only the late write, as a full disk would.
+#[test]
+fn a_late_capture_record_that_cannot_be_written_is_a_note_not_a_failed_save() {
+    let dir = temp_dir("save8-late-capture");
+    let target = dir.join("Part");
+    std::fs::create_dir_all(&target).unwrap();
+    let mut app = app();
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    app.passes[0].meta.capture = Some(Arc::new(std::sync::Mutex::new(crate::capture::CaptureLog::default())));
+    // The worker outlasted the save's wait: the pass's capture files are written once more
+    // after the project is in place.
+    app.scan_workers.begin(1);
+    // A directory at the late write's temporary path: File::create fails there (EISDIR), while
+    // the save's own staged write (`.save.tmp`) is unaffected.
+    std::fs::create_dir_all(target.join("pass-1/tracking.csv.tmp")).unwrap();
+    let input = app.save_input();
+    let result = input.write("Part".to_string(), &target, None);
+    app.scan_workers.end(1);
+    let note = result.expect("the complete project must not be reported as failed");
+    let note = note.expect("a note about the capture record that was not written");
+    assert!(note.contains("capture record") && note.contains("save again"), "unexpected note: {note}");
+    // The project itself is complete on disk.
+    let saved = project::load(&target).unwrap();
+    assert!(saved.passes.iter().any(|p| p.id == 1), "the pass is not in the saved project");
+    // The pass's earlier capture record is still there (written by the save itself).
+    assert!(target.join("pass-1/capture.json").is_file(), "the save's own capture record is missing");
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

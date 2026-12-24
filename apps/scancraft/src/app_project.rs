@@ -251,19 +251,29 @@ impl SaveInput {
         done & scancraft_driver::recording::wait_finished(&stats, deadline.saturating_duration_since(std::time::Instant::now()))
     }
 
-    /// Writes the project, named `name`, into `dir` ([`project::save_keeping`]).
-    pub(crate) fn write(mut self, name: String, dir: &std::path::Path, previous: Option<&std::path::Path>) -> Result<(), String> {
+    /// Writes the project, named `name`, into `dir` ([`project::save_keeping`]). Returns a note
+    /// when a late capture record could not be written (the project itself is complete).
+    pub(crate) fn write(mut self, name: String, dir: &std::path::Path, previous: Option<&std::path::Path>) -> Result<Option<String>, String> {
         let unread = std::mem::take(&mut self.unread);
         // A worker that outlasted the wait writes its pass's capture files too, maybe before this
         // save puts its own in place: those are then written again as they are now.
         let running = |id: u32| self.scan_workers.running(id) > 0;
         let late: Vec<_> = self.passes.iter().filter(|p| running(p.0)).filter_map(|p| Some((p.0, p.4.capture.clone()?))).collect();
         project::save_keeping(dir, &self.into_project(name)?, previous, &unread)?;
+        // The project is complete on disk now. A late capture record that cannot be written is a
+        // note, not a failed save: the pass's earlier record is there, and the next save writes
+        // it again.
+        let mut note = None;
         for (id, capture) in late {
-            let mut log = capture.lock().map_err(|_| "a capture record is unavailable".to_string())?;
-            crate::capture::write(dir, id, &mut log)?;
+            let result = capture.lock().map_err(|_| "a capture record is unavailable".to_string()).and_then(|mut log| crate::capture::write(dir, id, &mut log));
+            if let Err(e) = result {
+                log::warn!("the capture record of pass {id} was not updated on the save to {}: {e}", dir.display());
+                let pass_name = format!("Scan {id}");
+                let msg = format!(" · the capture record of {pass_name} is not up to date ({e}): save again");
+                note = Some(note.map_or(msg.clone(), |n: String| format!("{n}{msg}")));
+            }
         }
-        Ok(())
+        Ok(note)
     }
 
     /// The project to write, named `name` (runs in the job: it locks the passes' trackers).
@@ -1898,7 +1908,7 @@ impl ScanCraftApp {
                 self.spawn_job("Saving the bundle", move || {
                     let saved = (|| {
                         let flushed = input.wait_for_recordings(RECORDING_FLUSH);
-                        input.write(name.clone(), &dir, None)?;
+                        let write_note = input.write(name.clone(), &dir, None)?;
                         if !flushed {
                             log::warn!("a raw recording was still being written while saving");
                         }
@@ -1916,10 +1926,10 @@ impl ScanCraftApp {
                         } else {
                             work.save_as(&target, &contents)
                         };
-                        report.map_err(|e| e.to_string())
+                        report.map_err(|e| e.to_string()).map(|r| (r, write_note))
                     })();
                     match saved {
-                        Ok(report) => JobResult::Saved { message: bundle_message(&passes, &report), path: target, name, store: None },
+                        Ok((report, note)) => JobResult::Saved { message: format!("{}{}", bundle_message(&passes, &report), note.unwrap_or_default()), path: target, name, store: None },
                         Err(e) => JobResult::Failed(format!("Could not save the bundle: {e}")),
                     }
                 });
@@ -1936,7 +1946,7 @@ impl ScanCraftApp {
                     };
                     let saved = (|| {
                         input.wait_for_recordings(RECORDING_FLUSH);
-                        input.write(name.clone(), work.dir(), old_dir.as_deref())?;
+                        let write_note = input.write(name.clone(), work.dir(), old_dir.as_deref())?;
                         // From now on the folder holds the project (for a new one, its only copy
                         // on disk): a crash while the bundle is written leaves it recoverable.
                         work.project_written().map_err(|e| e.to_string())?;
@@ -1970,7 +1980,7 @@ impl ScanCraftApp {
                         }
                         // Recorded before the project had a place: into the working folder (the
                         // tab's data from now on), whatever the bundle takes.
-                        let note = staging.as_deref().and_then(|st| staging_note(st, move_raw_files(st, work.dir()))).or(copy_note);
+                        let note = staging.as_deref().and_then(|st| staging_note(st, move_raw_files(st, work.dir()))).or(copy_note).or(write_note);
                         work.save(&contents).map(|r| (r, note)).map_err(|e| e.to_string())
                     })();
                     match saved {
@@ -2101,7 +2111,10 @@ impl ScanCraftApp {
                     }
                     _ => (Vec::new(), None),
                 };
-                input.write(name.clone(), &target, old_dir.as_deref()).inspect_err(|_| workdir::remove_copies(&copied))?;
+                let write_note = input.write(name.clone(), &target, old_dir.as_deref()).inspect_err(|_| workdir::remove_copies(&copied))?;
+                if let Some(n) = write_note {
+                    note = Some(note.map_or(n.clone(), |existing| format!("{existing}{n}")));
+                }
                 // Recorded before the project had a folder: moved in.
                 let staged = staging.as_deref().and_then(|st| staging_note(st, move_raw_files(st, &target)));
                 if staged.is_some() {
