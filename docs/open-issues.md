@@ -1465,11 +1465,11 @@ built on the simulator, §4.10). Two additions for later:
   Measure (a), the seen-surface distance that drives the removal, passes everywhere (worst
   0.0105 mm mean / 0.0298 mm p95). Follow-up if the Low-vis correction target matters:
   empirical held criterion (split-half scatter) + soft assignment, judged on fresh seeds.
-  Run 5 re-ran seeds 1-3 with a matrix driver that separates these known correction misses from
-  unexpected regressions: 0 unexpected failures and bit-identical case output. A further grid-loop
-  optimisation was slower and reverted. 1M vs 1M measured 6.11-6.29 s in run 5, up to 9 s under
-  external load (target 5 s, best previous quiet run 5.29 s). Report:
-  `docs/reports/2026-12-24-remove-setup.md`. Not wired into the app.
+  Run 5's matrix-driver change and grid-loop optimisation were both reverted; the final strict
+  driver still fails on the known correction misses. Final seed-1 check: 21/108 Low-visibility
+  held-direction failures, no classification, safety, surface-distance, moved-block or wrong-setup
+  failure; exit 101. 1M vs 1M measured 5.95 s in the final run (target 5 s, best previous quiet
+  run 5.29 s). Report: `docs/reports/2026-12-24-remove-setup.md`. Not wired into the app.
 
 ### 4.10 Global Marker workflow: a marker map for later scans (user, 2026-12-09) — built on the simulator, scanner test open
 

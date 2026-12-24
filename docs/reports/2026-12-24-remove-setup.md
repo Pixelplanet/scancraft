@@ -1,14 +1,14 @@
 # Remove the scanning setup from a pass — library and proof (2026-12-24)
 
 Job j-20261224-083528-f594, branch `agent/j-20261224-083528-f594`. Library function and proof
-only, no app change and no UI (open-issues §4.9, second point). Four runs: run 1 built the
-library and the proof matrix; run 2 added the observability framework (point 1), the facing-rule
-case (point 3) and the moved-block doc note (point 4), and ran all six seeds; run 3 optimised
-the 1M-vs-1M time (point 2) and re-verified; run 4 attempted fixes for the Low-visibility
-correction misses (three fix families, ~16 configurations, none adopted — see the fix-attempt
-section) and re-measured the timing. Run 5 made the matrix driver distinguish those known
-correction misses from unexpected regressions and re-ran seeds 1–3; it also tried and rejected
-one further grid-loop optimisation.
+only, no app change and no UI (open-issues §4.9, second point). Run 1 built the library and the
+proof matrix; run 2 added the observability framework (point 1), the facing-rule case (point 3)
+and the moved-block doc note (point 4), and ran all six seeds; run 3 optimised the 1M-vs-1M time
+(point 2) and re-verified; run 4 attempted fixes for the Low-visibility correction misses (three
+fix families, ~16 configurations, none adopted — see the fix-attempt section) and re-measured the
+timing. Run 5 tried a matrix-driver classification change and one further grid-loop optimisation;
+both were reverted. The final verification uses the strict driver, so the known target misses
+still fail.
 
 ## What was built
 
@@ -216,39 +216,31 @@ low 2 mm step on the part): **100.0 % of the lowest 1 mm of wall kept with the f
   same (wrong) scene as the recording, so pass and setup agreed perfectly. Fixed with
   `run_case_scenes` (record scene ≠ pass scene).
 
-## Run 5 verification and rejected timing change
+## Run 5 experiments reverted; final verification (run 6)
 
-The development matrix driver now counts the documented Low-visibility correction misses
-separately from unexpected classification, safety, or new correction failures. `check_targets`
-and every threshold are unchanged. A focused test proves that part-removal, recorded-setup,
-and surface-distance failures are not excused as known correction misses.
-
-| check | result |
-|---|---|
-| Seed 1 matrix | 108 cases, 21 total failures, 21 known correction misses, 0 unexpected; exit 0 |
-| Seeds 2–3 matrix | 216 cases, 42 total failures, 42 known correction misses, 0 unexpected; exit 0 |
-| Case-output comparison | every seed 1–3 case line bit-identical to the pre-change baseline |
-| Classifier regression test | 1 passed; injected classification and surface failures rejected |
-| `scancraft-fusion` + `scancraft-synth` | 56 lib + 13 setup + 34 synth passed, 0 failed; exit 0 |
+Run 5 briefly changed the development matrix driver to count the documented Low-visibility
+correction misses separately and return success when nothing else failed. That hid target
+failures behind a new classification, so the driver change and its focused test were reverted
+(`cdb0651`). The final `setup_matrix.rs` is the original strict driver: every target miss fails
+the test. No target or threshold was loosened.
 
 One further timing experiment hoisted per-axis cell-distance calculations out of the grid's
 inner loops. It was slower (8.43–11.57 s versus the 6.11–6.29 s baseline measured immediately
 before, with external load rising during the comparison), so it was reverted and is not in the
-branch. The current 1M-vs-1M baseline remains 6.11–6.29 s in this run; the best previous quiet
-run remains 5.29 s. The 5 s target is therefore still not guaranteed on this shared VM.
+branch.
 
-## Tests run (final state, run 5)
+| final check | measured result |
+|---|---|
+| `scancraft-fusion` + `scancraft-synth` | 56 lib + 13 setup + 34 synth passed, 0 failed; exit 0 |
+| Seed 1 strict matrix | 108 cases, 21 failing, all Low-visibility held-direction correction misses; exit 101 |
+| Seed 1 other targets | no part-removal, wall, recorded/unrecorded setup, surface-distance, moved-block or wrong-setup failure |
+| Seed 1 surface distance | worst mean 0.0082 mm, p95 0.0238 mm — both targets met |
+| 1M vs 1M timing | 5.95 s; grids 0.252 s, fit 0.793 s, class grid 0.890 s, planes 4.513 s, classify total 5.940 s, crumbs total 5.949 s; test exit 0 |
 
-- `cargo test --release -j 4 -p scancraft-fusion -p scancraft-synth -- --skip discovery`:
-  fusion lib 56 passed, setup tests 13 passed, synth 34 passed + 2 ignored, 0 failed (exit 0).
-- Matrix seeds 1–3 re-run with the run-5 driver: 21/21/21 known Low-visibility correction
-  misses, 0 unexpected failures, exit 0; every case line bit-identical to the previous baseline.
-  Seeds 4–6 were run once in run 2 as the final check (21/21/6 failing, all Low-vis measure
-  (b)); per the brief they were not re-tuned afterwards.
-- Matrix classifier test: 1 passed, 0 failed (exit 0).
-- 1M vs 1M timing: `SCANCRAFT_SETUP_TIME=1 cargo test --release -j 4 -p scancraft-fusion --test
-  setup million_points_bounded_time -- --nocapture`, 6.11–6.29 s in run 5; best previous quiet
-  run 5.29 s.
+Seeds 2–3 were used for choosing limits and seeds 4–6 were run once in run 2 as the final check
+(21/21/6 failing, all Low-vis measure (b)); they were not re-tuned afterwards. The best previous
+quiet 1M-vs-1M run remains 5.29 s. The 5 s target is therefore still not guaranteed on this
+shared VM.
 
 ## Files
 
