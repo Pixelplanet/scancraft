@@ -5715,7 +5715,8 @@ mod joint_s4_tests {
             said
         };
         use JointVerdict::{Decided, Tentative};
-        assert_eq!(run(&[(60, 32)]), [Decided]);
+        assert_eq!(run(&[(60, 45)]), [Decided]);
+        assert_eq!(run(&[(60, 32), (60, 32)]), [Tentative, Decided]);
         assert_eq!(run(&[(60, 20), (50, 23)]), [Tentative, Decided]);
         assert_ne!(run(&[(60, 20), (60, 10)])[1], Decided);
     }
