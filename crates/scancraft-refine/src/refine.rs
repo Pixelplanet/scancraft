@@ -182,6 +182,66 @@ impl Report {
             })
             .collect()
     }
+
+    /// One honest summary sentence matching the decision, unchecked frames, and shape warnings.
+    pub fn summary(&self) -> String {
+        match &self.decision {
+            Decision::Unchanged(why) => format!("Unchanged. {why}"),
+            Decision::Changed => {
+                let (main_frames, aside_frames, unchecked_frames) = if self.groups.is_empty() {
+                    let aside = self.set_aside.iter().filter(|a| **a).count();
+                    (self.poses.len().saturating_sub(aside), aside, 0)
+                } else {
+                    let (mut m, mut a, mut u) = (0usize, 0usize, 0usize);
+                    for g in &self.groups {
+                        match g.verdict {
+                            Verdict::Main => m += g.frames.len(),
+                            Verdict::SetAside(_) => a += g.frames.len(),
+                            Verdict::NotChecked(_) => u += g.frames.len(),
+                        }
+                    }
+                    (m, a, u)
+                };
+                let kept = main_frames + unchecked_frames;
+                let has_weak = self.free.iter().any(|line| {
+                    if line.contains("weakly") {
+                        return true;
+                    }
+                    let mut parts = line.split_whitespace();
+                    match (
+                        parts.next().and_then(|s| s.parse::<usize>().ok()),
+                        parts.nth(1).and_then(|s| s.parse::<usize>().ok()),
+                    ) {
+                        (Some(k), Some(total)) if total > 0 => k * 20 >= total,
+                        _ => false,
+                    }
+                });
+                if !self.moved {
+                    format!(
+                        "Changed. {aside_frames} frames set aside, the others left exactly where they were."
+                    )
+                } else if unchecked_frames * 20 > kept {
+                    if has_weak {
+                        format!(
+                            "Changed. {aside_frames} frames set aside, {main_frames} improved (shape holds one direction only weakly, so small drift may remain), {unchecked_frames} not checked."
+                        )
+                    } else {
+                        format!(
+                            "Changed. {aside_frames} frames set aside, {main_frames} improved, {unchecked_frames} not checked."
+                        )
+                    }
+                } else if has_weak {
+                    format!(
+                        "Changed. {aside_frames} frames set aside, {main_frames} improved, though the shape holds one direction only weakly so small drift may remain."
+                    )
+                } else {
+                    format!(
+                        "Changed. {aside_frames} frames set aside, the places of the others improved."
+                    )
+                }
+            }
+        }
+    }
 }
 
 /// The check was cancelled.
@@ -617,6 +677,7 @@ fn link_of(pair: &Pair, a: usize, b: usize) -> Link {
         lever: pair.lever,
         info: pair.info,
         loose_info: pair.loose_info,
+        weakest_share: pair.weakest_share,
         firm: false,
     }
 }
@@ -647,6 +708,7 @@ fn weak_link(pair: &Pair, a: usize, b: usize, stored: Pose, s: &Settings) -> Opt
         lever: pair.lever,
         info,
         loose_info: info,
+        weakest_share: 0.0,
         firm: true,
     })
 }
@@ -1164,12 +1226,19 @@ fn finish(
         .collect();
     let mut free_frames = 0;
     let mut free_turn = 0;
+    let mut weak_shape_frames = 0;
     for &i in &main {
         let own: Vec<&&Link> = agreeing.iter().filter(|l| l.a == i || l.b == i).collect();
         if own.is_empty() {
             free_frames += 1;
             continue;
         }
+        let mut ws: Vec<f64> = own.iter().map(|l| l.weakest_share).collect();
+        ws.sort_by(f64::total_cmp);
+        if ws[ws.len() / 2] < 0.025 {
+            weak_shape_frames += 1;
+        }
+        let corr = (6.0 / own.len() as f64).min(1.0);
         let middle = own
             .iter()
             .map(|l| solved[l.b].apply(l.pivot))
@@ -1187,7 +1256,7 @@ fn finish(
             }
         }
         let (values, vectors) = eigen(&sum);
-        if values[0] * s.max_free_mm * s.max_free_mm < 1.0 {
+        if values[0] * corr * s.max_free_mm * s.max_free_mm < 1.0 {
             free_frames += 1;
             free_turn += usize::from(
                 DVec3::new(vectors[0][0], vectors[0][1], vectors[0][2]).length_squared() > 0.5,
@@ -1195,7 +1264,7 @@ fn finish(
         }
     }
     trace.say(format!(
-        "main {} frames, {free_frames} with a free direction ({free_turn} turning)",
+        "main {} frames, {free_frames} with a free direction ({free_turn} turning), {weak_shape_frames} weakly held",
         main.len()
     ));
     if free_frames > 0 {
@@ -1216,6 +1285,12 @@ fn finish(
             "The shape does not hold the scan: the surface can slide along itself, so wrong places cannot be told from right ones."
         };
         return refuse(report, reason);
+    }
+    if weak_shape_frames * 4 >= main.len() * 3 {
+        report.free.push(format!(
+            "{weak_shape_frames} of {} frames are held only weakly by their shape in one direction; small drift there cannot be ruled out.",
+            main.len()
+        ));
     }
 
     // The solution as a whole may stand anywhere: tie it to the stored poses by the first frame

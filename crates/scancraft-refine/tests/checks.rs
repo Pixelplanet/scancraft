@@ -455,6 +455,7 @@ fn noisy_links(truth: &[Pose], mm: f64) -> Vec<Link> {
                 lever: 40.0,
                 info,
                 loose_info: info,
+                weakest_share: 0.1,
                 firm: false,
             }
         })
@@ -1174,4 +1175,66 @@ fn flat_walled_part_links_across_flat_sides_without_splitting() {
         after_w.0 < before_w.0 * 0.5,
         "drift not reduced: before={before_w:?}, after={after_w:?}"
     );
+}
+
+#[test]
+fn summary_reports_unchecked_and_weakly_held_passes_honestly() {
+    use rayon::prelude::*;
+
+    // 1. A pass with a large unchecked side must name it and not claim all others improved.
+    let (_, gap_frames) = pass_of(&bracket(), (0..26).chain(35..49), |i| {
+        turned(3.0 * i.min(25) as f64 / 25.0)
+    });
+    let gap_report = check(&gap_frames, &Settings::default());
+    let gap_summary = gap_report.summary();
+    assert_eq!(gap_report.decision, Decision::Changed, "{gap_summary}");
+    assert!(
+        gap_summary.contains("not checked")
+            && !gap_summary.contains("the places of the others improved"),
+        "{gap_summary}"
+    );
+
+    // 2. A firmly held closed pass on the bracket has no weak-shape warning.
+    let n_b = 48usize;
+    let (_, bracket_frames) = pass_of(&bracket(), 0..n_b, |i| turned(2.5 * i as f64 / n_b as f64));
+    let bracket_report = check(&bracket_frames, &Settings::default());
+    let bracket_summary = bracket_report.summary();
+    assert_eq!(bracket_report.decision, Decision::Changed, "{bracket_summary}");
+    assert!(!bracket_summary.contains("weakly"), "{bracket_summary}");
+    assert!(
+        bracket_summary.contains("the places of the others improved"),
+        "{bracket_summary}"
+    );
+
+    // 3. A nearly-round smooth jar (cylinder r=50, h=110 with a slight 1.5 mm ridge/oval
+    // asymmetry) is refined, but its summary warns honestly that shape holds one direction
+    // only weakly.
+    let jar = |p: DVec3| {
+        let q = p - CENTRE;
+        let ang = q.y.atan2(q.x);
+        let r = 48.0 + 12.0 * (q.z * 0.045).cos() + 4.5 * ang.cos() + 2.5 * (2.0 * ang).sin();
+        let radial = (q.x.hypot(q.y) - r) * 0.7;
+        let vert = q.z.abs() - 55.0;
+        radial.max(vert)
+    };
+    let n = 48usize;
+    let truth: Vec<Pose> = (0..n)
+        .map(|i| orbit(CENTRE, 260.0, 360.0 * i as f64 / n as f64, 18.0))
+        .collect();
+    let jar_frames: Vec<KeyframeData> = truth
+        .par_iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let d = depth(&jar, p, PICTURE);
+            let drifted =
+                motion(CENTRE, 0.08 * i as f64, DVec3::new(0.15 * i as f64, 0.0, 0.10 * i as f64))
+                    .then(p);
+            store(i as u64, &d, &drifted, 2)
+        })
+        .collect();
+    let jar_report = check(&jar_frames, &Settings::default());
+    let jar_summary = jar_report.summary();
+    assert_eq!(jar_report.decision, Decision::Changed, "{jar_summary} {:?}", jar_report.free);
+    assert!(!jar_report.free.is_empty(), "{jar_summary}");
+    assert!(jar_summary.contains("weakly"), "{jar_summary}");
 }

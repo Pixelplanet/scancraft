@@ -19,6 +19,8 @@ pub struct Link {
     pub info: M6,
     /// [`crate::pair::Pair::loose_info`]: only to tell whether a frame is free, not to move it.
     pub loose_info: M6,
+    /// Share of the normal energy in the least-held direction, 0..=1.
+    pub weakest_share: f64,
     /// The stored relative pose in weak directions: no measurement of its own, so it never counts
     /// as a link that holds frames together. Loses its weight at `FIRM_CUT`: across a jump of the
     /// tracker the stored step is wrong.
@@ -244,6 +246,7 @@ mod tests {
             lever: 50.0,
             info,
             loose_info: info,
+            weakest_share: 0.1,
             firm: false,
         }
     }

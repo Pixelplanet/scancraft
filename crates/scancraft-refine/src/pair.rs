@@ -142,6 +142,8 @@ pub struct Pair {
     pub directions: [(V6, f64); 6],
     /// How many of `directions` (the first ones) the surface does not hold.
     pub weak: usize,
+    /// Share of the normal energy in the least-held direction, 0..=1.
+    pub weakest_share: f64,
     pub partners: usize,
     /// Share of the judged overlap that found a partner on the same surface, 0..=1.
     pub quality: f64,
@@ -552,7 +554,8 @@ pub fn register(a: &Frame, b: &Frame, start: &Pose, s: &PairSettings) -> Option<
         }
     }
     let n = equations(a, b, &rel, gate, cut, s.points, s)?;
-    let (directions, _, weak, noise) = directions(&n, s);
+    let (directions, dir_values, weak, noise) = directions(&n, s);
+    let weakest_share = dir_values[0] / n.weight;
     let weak = weak.max(slides);
     let (look, quality) = judge(a, b, &rel, s.points, s, &mut Vec::new());
     // Information about [`Pose::small`]: x in radians and mm, so turns get the lever back.
@@ -587,6 +590,7 @@ pub fn register(a: &Frame, b: &Frame, start: &Pose, s: &PairSettings) -> Option<
         info,
         directions,
         weak,
+        weakest_share,
         partners: n.partners,
         quality,
         rms_mm: noise,

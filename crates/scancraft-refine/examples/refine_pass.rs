@@ -10,7 +10,7 @@
 mod pass_files;
 
 use scancraft_core::PointCloud;
-use scancraft_refine::{refine_pass_traced, Decision, Settings, StoredFrame, Trace, Verdict};
+use scancraft_refine::{refine_pass_traced, Settings, StoredFrame, Trace, Verdict};
 use scancraft_slam::{Keyframe, KeyframeData, Tracker, TrackerConfig};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -100,21 +100,10 @@ fn run() -> Result<(), String> {
         "{} stored frames, {:.1} s on {} threads",
         frames.len(),
         start.elapsed().as_secs_f64(),
-        std::thread::available_parallelism().map_or(1, usize::from)
+        rayon::current_num_threads()
     );
 
-    let aside = report.set_aside.iter().filter(|s| **s).count();
-    match &report.decision {
-        Decision::Unchanged(why) => println!("Unchanged. {why}"),
-        Decision::Changed => println!(
-            "Changed. {aside} frames set aside, {}",
-            if report.moved {
-                "the places of the others improved."
-            } else {
-                "the others left exactly where they were."
-            }
-        ),
-    }
+    println!("{}", report.summary());
     let l = report.links;
     println!("{} pairs of frames compared: {} hold each other, {} of them agree with the result, {} fit in more than one place.", l.tried, l.sound, l.agreeing, l.ambiguous);
     for f in &report.free {
