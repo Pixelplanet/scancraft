@@ -612,6 +612,11 @@ impl HidCommands {
 
 impl CommandSink for HidCommands {
     fn send(&self, cmd: &str) -> io::Result<()> {
+        self.send_within(cmd, HID_WRITE_TIMEOUT)
+    }
+
+    fn send_within(&self, cmd: &str, limit: Duration) -> io::Result<()> {
+        let limit = limit.min(HID_WRITE_TIMEOUT);
         let report = hid::trans_cmd_report(cmd, self.report_len)?;
         let _one = self.mu.lock().map_err(|_| io::Error::other("HID command mutex poisoned"))?;
         // Timed from here (after the lock): the write itself, including the wait for the device.
@@ -625,12 +630,12 @@ impl CommandSink for HidCommands {
                 Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {}
                 Err(e) => return Err(io_err("HID write", e)),
             }
-            if WaitForSingleObject(event, HID_WRITE_TIMEOUT.as_millis() as u32) != WAIT_OBJECT_0 {
+            if WaitForSingleObject(event, limit.as_millis() as u32) != WAIT_OBJECT_0 {
                 // The report buffer must outlive the write: cancel it and wait until it has ended.
                 let _ = CancelIoEx(handle, Some(&ov));
                 let mut n = 0u32;
                 let _ = GetOverlappedResult(handle, &ov, &mut n, true);
-                return Err(io::Error::new(io::ErrorKind::TimedOut, format!("HID write not taken within {} s", HID_WRITE_TIMEOUT.as_secs())));
+                return Err(io::Error::new(io::ErrorKind::TimedOut, format!("HID write not taken within {} ms", limit.as_millis())));
             }
             let mut n = 0u32;
             GetOverlappedResult(handle, &ov, &mut n, false).map_err(|e| io_err("HID write", e))?;

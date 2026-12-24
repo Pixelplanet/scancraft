@@ -50,7 +50,9 @@ async fn main() {
         Err(_) => Err("capture timed out".into()),
     };
     println!("emitters off, streams closed");
-    ctl.turn_off_emitters().await;
+    if let Err(e) = ctl.turn_off_emitters().await.light_off() {
+        eprintln!("{e}");
+    }
     drop(_lock); // `process::exit` would skip the destructor and leave the lock behind.
     if let Err(e) = result {
         eprintln!("capture failed: {e}");

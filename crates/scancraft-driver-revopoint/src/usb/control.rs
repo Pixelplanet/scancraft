@@ -120,10 +120,65 @@ impl<C: XuChannel + 'static> UsbControl<C> {
         }
     }
 
+    /// [`ControlTransport::preisp_direct`], given up after `limit` where the command route can.
+    async fn preisp_block(&self, args: &str, limit: Option<Duration>) -> Option<Result<(), DriverError>> {
+        let cmd = format!("echo s {args} > /dev/rk_preisp");
+        if cmd.len() >= super::shell::BLOCK || args.contains(['\'', ';', '&', '|', '`', '$', '\n']) {
+            return None;
+        }
+        let mut words = args.split_whitespace();
+        let gate = words.next().is_some_and(|id| id.eq_ignore_ascii_case("0xb04")) && words.next().is_some_and(|v| v != "0");
+        if gate {
+            tokio::time::sleep(LASER_GATE_GAP).await;
+        }
+        let sent = self.run_within(&cmd, limit).await;
+        tokio::time::sleep(if gate { LASER_GATE_GAP.max(PREISP_GAP) } else { PREISP_GAP }).await;
+        Some(sent)
+    }
+
+    /// [`ControlTransport::cgi_once`] that waits at most `limit` for the answer.
+    async fn query(&self, query: &str, limit: Duration) -> Result<Option<String>, DriverError> {
+        self.helper.get_or_try_init(|| self.install_helper()).await?;
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let out = self.answer_path(id);
+        let cleanup = format!("rm -f {out} {out}.t");
+
+        // The helper removes a stale answer of the same name, runs the CGI and writes the answer
+        // file only after the CGI has finished, so a non-empty read is always a complete answer;
+        // the device runs each command asynchronously, so poll for it.
+        self.run(&self.cgi_command(query, id)).await?;
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            match self.read_file(&out).await {
+                Ok(bytes) if !bytes.is_empty() => {
+                    let _ = self.run(&cleanup).await;
+                    let body = String::from_utf8_lossy(&bytes).into_owned();
+                    return Ok((!is_busy_reply(&body)).then_some(body));
+                }
+                Ok(_) => {} // the CGI has not finished yet (the file is missing or empty)
+                Err(e) => {
+                    let _ = self.run(&cleanup).await;
+                    return Err(e);
+                }
+            }
+            if tokio::time::Instant::now() > deadline {
+                let _ = self.run(&cleanup).await;
+                return Err(DriverError::Timeout);
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
     async fn run(&self, cmd: &str) -> Result<(), DriverError> {
+        self.run_within(cmd, None).await
+    }
+
+    /// Runs a command; the transfer itself ends within `limit` ([`super::CommandSink::send_within`]),
+    /// so nothing is left behind that could reach the scanner later.
+    async fn run_within(&self, cmd: &str, limit: Option<Duration>) -> Result<(), DriverError> {
         let shell = self.shell.clone();
         let cmd = cmd.to_string();
-        task::spawn_blocking(move || shell.command(&cmd))
+        task::spawn_blocking(move || shell.command_within(&cmd, limit))
             .await
             .map_err(|e| DriverError::Other(format!("USB shell worker: {e}")))?
             .map_err(DriverError::Io)
@@ -158,50 +213,19 @@ impl<C: XuChannel + 'static> ControlTransport for UsbControl<C> {
     /// message waits [`PREISP_GAP`] to keep the order; enabling the laser gate (`0xb04` with a
     /// non-zero value) gets Revo's 200 ms before and after.
     async fn preisp_direct(&self, args: &str) -> Option<Result<(), DriverError>> {
-        let cmd = format!("echo s {args} > /dev/rk_preisp");
-        if cmd.len() >= super::shell::BLOCK || args.contains(['\'', ';', '&', '|', '`', '$', '\n']) {
-            return None;
-        }
-        let mut words = args.split_whitespace();
-        let gate = words.next().is_some_and(|id| id.eq_ignore_ascii_case("0xb04")) && words.next().is_some_and(|v| v != "0");
-        if gate {
-            tokio::time::sleep(LASER_GATE_GAP).await;
-        }
-        let sent = self.run(&cmd).await;
-        tokio::time::sleep(if gate { LASER_GATE_GAP.max(PREISP_GAP) } else { PREISP_GAP }).await;
-        Some(sent)
+        self.preisp_block(args, None).await
+    }
+
+    async fn preisp_direct_try(&self, args: &str, limit: Duration) -> Option<Result<(), DriverError>> {
+        self.preisp_block(args, Some(limit)).await
     }
 
     async fn cgi_once(&self, query: &str) -> Result<Option<String>, DriverError> {
-        self.helper.get_or_try_init(|| self.install_helper()).await?;
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let out = self.answer_path(id);
-        let cleanup = format!("rm -f {out} {out}.t");
+        self.query(query, CGI_TIMEOUT).await
+    }
 
-        // The helper removes a stale answer of the same name, runs the CGI and writes the answer
-        // file only after the CGI has finished, so a non-empty read is always a complete answer;
-        // the device runs each command asynchronously, so poll for it.
-        self.run(&self.cgi_command(query, id)).await?;
-        let deadline = tokio::time::Instant::now() + CGI_TIMEOUT;
-        loop {
-            match self.read_file(&out).await {
-                Ok(bytes) if !bytes.is_empty() => {
-                    let _ = self.run(&cleanup).await;
-                    let body = String::from_utf8_lossy(&bytes).into_owned();
-                    return Ok((!is_busy_reply(&body)).then_some(body));
-                }
-                Ok(_) => {} // the CGI has not finished yet (the file is missing or empty)
-                Err(e) => {
-                    let _ = self.run(&cleanup).await;
-                    return Err(e);
-                }
-            }
-            if tokio::time::Instant::now() > deadline {
-                let _ = self.run(&cleanup).await;
-                return Err(DriverError::Timeout);
-            }
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
+    async fn cgi_try(&self, query: &str, limit: Duration) -> Result<Option<String>, DriverError> {
+        self.query(query, limit).await
     }
 
     async fn download(&self, path: &str) -> Result<Vec<u8>, DriverError> {

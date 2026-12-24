@@ -112,5 +112,7 @@ async fn main() {
     // Session 2: trigger mode 0.6 s after the stream opened; the setup again ~3 s later.
     session(&ctl, &ip, "session 2 (Revo 19:33:07)", &during, secs).await;
 
-    ctl.turn_off_emitters().await;
+    if let Err(e) = ctl.turn_off_emitters().await.light_off() {
+        eprintln!("{e}");
+    }
 }

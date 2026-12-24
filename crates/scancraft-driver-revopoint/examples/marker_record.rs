@@ -48,7 +48,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _lock = ScannerLock::acquire("marker-agent marker_record", Duration::from_secs(600))?;
     let ctl = Control::new(&ip)?;
     let result = record(&ctl, &ip, &out_dir, seconds, display_type).await;
-    ctl.turn_off_emitters().await;
+    if let Err(e) = ctl.turn_off_emitters().await.light_off() {
+        eprintln!("{e}");
+    }
     result
 }
 

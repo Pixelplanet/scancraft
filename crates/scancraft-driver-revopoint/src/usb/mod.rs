@@ -66,6 +66,11 @@ impl<T: XuChannel + ?Sized> XuChannel for std::sync::Arc<T> {
 /// the report; it does not wait for the command to run.
 pub trait CommandSink: Send + Sync {
     fn send(&self, cmd: &str) -> io::Result<()>;
+    /// [`Self::send`] that calls the transfer off when the device has not taken it within `limit`.
+    /// The default waits as long as `send` does.
+    fn send_within(&self, cmd: &str, _limit: std::time::Duration) -> io::Result<()> {
+        self.send(cmd)
+    }
     /// For logs: which route the commands take ("HID").
     fn route(&self) -> &'static str;
 }

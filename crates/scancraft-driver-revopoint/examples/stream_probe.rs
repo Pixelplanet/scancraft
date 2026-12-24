@@ -153,5 +153,7 @@ async fn main() {
     println!("{n} packets, {:.1} MB, {:.1} fps after the first packet", bytes as f32 / 1e6, if n > 1 { (n - 1) as f32 / span } else { 0.0 });
     ctl.cgi("close_stream_all").await.ok();
     drop(body);
-    ctl.turn_off_emitters().await;
+    if let Err(e) = ctl.turn_off_emitters().await.light_off() {
+        eprintln!("{e}");
+    }
 }

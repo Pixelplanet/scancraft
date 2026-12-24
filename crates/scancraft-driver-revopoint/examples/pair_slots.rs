@@ -78,6 +78,8 @@ async fn main() {
     }
     ctl.cgi("close_stream_all").await.ok();
     drop(body);
-    ctl.turn_off_emitters().await;
+    if let Err(e) = ctl.turn_off_emitters().await.light_off() {
+        eprintln!("{e}");
+    }
     println!("{frames} frames");
 }
