@@ -772,3 +772,55 @@ fn a_merged_model_names_its_passes_and_counts_one_right() {
     app.clear_session();
     assert_eq!(app.history.undo_label(), Some("Clear All"));
 }
+
+/// SR-1 (2026-12-24 review): after a Track Again Replace, the "Pass finished" strip mixed two
+/// runs — FRAMES was the new run's (p.frames) but the lost count came from the live capture
+/// record. Now both come from old_counts, which takes tracked_again into account.
+#[test]
+fn pass_finished_strip_after_replace_shows_one_runs_numbers() {
+    let dir = temp_dir("strip-after-replace");
+    let mut app = recording_app(&dir);
+    let id = capture_pass(&mut app, plain(), 20);
+    recorded(&app, id);
+
+    // Track Again and Replace: the pass now has the new run's frames and a tracked_again note.
+    app.open_track_again(id);
+    assert!(app.track_again.is_some(), "{}", app.status);
+    app.run_track_again();
+    wait_for_jobs(&mut app, Duration::from_secs(300));
+    assert!(app.track_again_waits(), "{}", app.status);
+    app.replace_with_tracked();
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    app.close_track_again();
+
+    // Make the two runs' lost counts differ, so the strip's source is visible: the live record
+    // says 7 lost, the tracked_again note says 3. (The simulator tracks cleanly, so both are
+    // really 0; the note's numbers are what old_counts reads after a Replace.)
+    {
+        let p = app.passes.iter_mut().find(|p| p.id == id).unwrap();
+        let ta = p.meta.tracked_again.as_mut().unwrap();
+        ta.lost = 3;
+        ta.frames = 17;
+        // The live record keeps its own counts; make them clearly different.
+        let mut log = p.meta.capture.as_ref().unwrap().lock().unwrap();
+        for c in &mut log.record.captures {
+            c.frames.lost = 7;
+            c.frames.processed = 20;
+        }
+    }
+
+    app.last_capture = Some(LastCapture { pass: Some(id), map: None });
+    let text = painted(&mut app, |a, ui| crate::ui_setup::pass_strip(a, ui)).join(" | ");
+    println!("strip: {text}");
+
+    // The strip must show the tracked_again run's lost (3), not the live record's (7).
+    assert!(
+        text.contains("3 lost"),
+        "the strip shows the new run's lost count: {text}"
+    );
+    assert!(
+        !text.contains("7 lost"),
+        "the strip must not show the live record's lost count: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

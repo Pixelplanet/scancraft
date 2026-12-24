@@ -1323,9 +1323,12 @@ pub fn pass_strip(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let Some(id) = last.pass else { return };
     let Some(p) = app.passes.iter().find(|p| p.id == id) else { return };
     let (name, frames, points, keyframes) = (p.name.clone(), p.frames, p.layer.len(), p.kept_keyframes());
+    // SR-1 (2026-12-24 review): after a Track Again Replace, p.frames is the new run's but the
+    // lost count came from the live capture record. old_counts takes tracked_again into account,
+    // so both numbers are the same run's.
     let lost = p.meta.capture.as_ref().and_then(|c| c.lock().ok()).map(|l| {
-        let f = l.record.total_frames();
-        (f.lost, f.processed)
+        let c = crate::track_again::old_counts(&p.meta, &l, points);
+        (c.lost as u64, (c.used + c.lost) as u64)
     });
     let placement = match p.meta.alignment.label() {
         label if label.starts_with("Reference") => "Reference".to_string(),
