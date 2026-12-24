@@ -494,7 +494,7 @@ impl Control {
     /// updates) and waits until its control interface answers again (about 35 s). Clears a hung
     /// media server without touching the power switch.
     pub async fn reboot(&self) -> Result<(), DriverError> {
-        self.reboot_now().await;
+        self.reboot_now().await?;
         tokio::time::sleep(Duration::from_secs(12)).await;
         for _ in 0..40 {
             if let Ok(Some(body)) = self.cgi_once("cam_type=mipi&get_depth_output_fmt").await {
@@ -509,12 +509,22 @@ impl Control {
 }
 
 impl Control {
-    /// Sends `sync` and `reboot` and returns at once (errors ignored: the link goes away while the
-    /// scanner restarts). Over USB the camera disappears for ~12 s and comes back as a new device,
-    /// so the caller disconnects and finds the scanner again.
-    pub async fn reboot_now(&self) {
-        let _ = self.cgi_once(&RevopointCgiEndpoints::system_cmd_query("sync")).await;
-        let _ = tokio::time::timeout(Duration::from_secs(3), self.cgi_once(&RevopointCgiEndpoints::system_cmd_query("reboot"))).await;
+    /// Sends `sync` and `reboot` and returns at once. An error when the scanner did not take them:
+    /// `sync` must be answered; `reboot` may stay unanswered or lose the connection, because the
+    /// link goes away while the scanner restarts, but "busy" or a refusal means that it runs on.
+    /// Over USB the camera disappears for ~12 s and comes back as a new device, so the caller
+    /// disconnects and finds the scanner again.
+    pub async fn reboot_now(&self) -> Result<(), DriverError> {
+        self.cgi(&RevopointCgiEndpoints::system_cmd_query("sync")).await?;
+        let reboot = RevopointCgiEndpoints::system_cmd_query("reboot");
+        for _ in 0..20 {
+            match tokio::time::timeout(Duration::from_secs(3), self.cgi_once(&reboot)).await {
+                Ok(Ok(None)) => tokio::time::sleep(Duration::from_millis(400)).await,
+                Ok(Err(e @ DriverError::Protocol(_))) => return Err(e),
+                Ok(Ok(Some(_))) | Ok(Err(_)) | Err(_) => return Ok(()),
+            }
+        }
+        Err(DriverError::DeviceBusy)
     }
 }
 

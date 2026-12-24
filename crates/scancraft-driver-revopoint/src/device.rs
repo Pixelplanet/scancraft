@@ -1297,20 +1297,26 @@ impl ScannerDevice for RevopointDevice {
 
     async fn restart(&mut self) -> Result<(), DriverError> {
         // The lock (taken now when this idle USB connection holds none) is kept until the reboot
-        // command is out.
+        // command is out. A stop that did not get through matters only if the restart does not
+        // either: it switches the light off as well.
         if self.lock.is_none() {
             self.lock = self.idle_usb_lock("restart the scanner")?.map(Arc::new);
         }
-        if let Err(e) = self.end_stream().await {
-            log::warn!("{e}");
-        }
-        if let Some(task) = self.imu_task.take() {
-            task.abort();
-        }
+        let stopped = self.end_stream().await;
         log::info!("restarting the scanner");
-        self.ctl.reboot_now().await;
+        let sent = self.ctl.reboot_now().await;
         self.let_go();
-        Ok(())
+        match (sent, stopped) {
+            (Ok(()), _) => {
+                confirm_stop(&self.ctl, &self.stop_owed, &crate::control::StopOutcome::default());
+                if let Some(task) = self.imu_task.take() {
+                    task.abort();
+                }
+                Ok(())
+            }
+            (Err(e), Ok(())) => Err(e),
+            (Err(e), Err(stop)) => Err(DriverError::Other(format!("{e}; {stop}"))),
+        }
     }
 
     fn set_recording(&mut self, target: Option<scancraft_driver::RecordingTarget>) -> bool {

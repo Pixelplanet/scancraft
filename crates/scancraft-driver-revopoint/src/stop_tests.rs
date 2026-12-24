@@ -218,6 +218,37 @@ fn a_stream_nobody_reads_or_stops_is_ended_by_the_driver() {
     assert_all_ended(&dev, &fake);
 }
 
+/// Audit §5.3 no. 7: "the scanner is restarting" although no command reached it.
+#[test]
+fn a_restart_that_reached_nobody_is_an_error() {
+    let (fake, rt) = (fake(Duration::from_millis(10)), runtime());
+    let mut dev = device(&rt, &fake);
+    for (when, fault) in [
+        (When::From(0), Fault::Fails),
+        (When::From(0), Fault::Busy),
+        (When::Matching("=reboot".into()), Fault::Busy),
+        (When::Matching("=sync".into()), Fault::Hangs),
+    ] {
+        fake.arm(when.clone(), fault);
+        let t = Instant::now();
+        rt.block_on(dev.restart()).err().unwrap_or_else(|| panic!("{when:?} {fault:?} is no restart"));
+        assert!(t.elapsed() < Duration::from_secs(20), "{when:?} {fault:?}: {:?}", t.elapsed());
+        assert_all_ended(&dev, &fake);
+    }
+    // The connection goes away while the scanner restarts: that is a restart.
+    for fault in [Fault::Fails, Fault::Hangs] {
+        fake.arm(When::Matching("=reboot".into()), fault);
+        rt.block_on(dev.restart()).unwrap_or_else(|e| panic!("{fault:?}: {e}"));
+    }
+    // During a stream: its stop first, and the lock held until the command is out.
+    fake.disarm();
+    let _frames = scan(&rt, &mut dev);
+    let from = fake.now();
+    rt.block_on(dev.restart()).unwrap();
+    assert!(first(&fake, from, "close_stream_all").unwrap() <= first(&fake, from, "=sync").unwrap());
+    assert_all_ended(&dev, &fake);
+}
+
 /// Audit §5.3 no. 4, the start itself: the lock of a crashed ScanCraft refuses nothing.
 #[test]
 fn a_start_takes_the_lock_of_a_crashed_program_over() {
