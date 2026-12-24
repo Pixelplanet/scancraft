@@ -1897,6 +1897,65 @@ mod tests {
 
     // ------------------------------------------------------ second review (2026-12-24)
 
+    /// Second review, finding 3 (medium) scene: six stickers seen in 27 frames; five are clean
+    /// every frame, the sixth is seen cleanly in 10 frames and through 17 grazing sightings
+    /// (2.5 mm off, spread round the sticker so their mean stays on it) that `refine_core`'s
+    /// outlier rejection leaves out. The sticker still holds ten kept inliers and must stay in
+    /// the stored map. Returns (map, frames, truth, id of the grazing sticker).
+    fn scene_grazing_outliers(seed: u64, noise_mm: f32) -> (MarkerMap, Vec<FrameObservation>, Vec<Vec3>, u32) {
+        let truth = constellation(seed, 6);
+        let mut rng = Lcg(seed ^ 0x5eed);
+        let mut noise = || Vec3::new(rng.next_f32() - 0.5, rng.next_f32() - 0.5, rng.next_f32() - 0.5) * (2.0 * noise_mm);
+        let mut map = MarkerMap::new();
+        for p in &truth {
+            map.add(*p + noise() * 0.5, 6.0);
+        }
+        for m in map.markers.iter_mut() {
+            m.observations = 27;
+        }
+        let grazing = 5u32;
+        let mut frames = Vec::new();
+        for f in 0..27u64 {
+            let t = f as f32 * 0.05;
+            let tf = pose(0.02 * t, 0.01 * t, 0.03 * t, Vec3::new(t, 0.5 * t, 0.0));
+            let inv = tf.inverse();
+            let mut markers: Vec<(u32, Vec3)> = truth
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let mut q = inv.transform_point3(*p) + noise();
+                    if i as u32 == grazing && f >= 10 {
+                        // A grazing sighting: 2.5 mm off, the direction turning frame by frame so
+                        // the offsets cancel in the mean.
+                        let a = f as f32 * 2.4;
+                        q += Vec3::new(2.5 * a.cos(), 2.5 * a.sin(), 0.8 * (a * 1.7).sin());
+                    }
+                    (i as u32, q)
+                })
+                .collect();
+            markers.sort_by_key(|(id, _)| *id);
+            frames.push(FrameObservation { frame_index: f, pose: tf, markers });
+        }
+        (map, frames, truth, grazing)
+    }
+
+    /// Second review, finding 3 (medium): an entry judged by the median residual over ALL its
+    /// raw observations — including the outliers the refinement already rejected — loses a
+    /// sticker that still holds ten clean inliers. On pose-led laser passes the missing sticker
+    /// opened ring gaps up to 9 deg / 43 mm wrong. The median must be over the kept inliers.
+    #[test]
+    fn a_sticker_with_kept_inliers_and_rejected_grazing_sightings_stays() {
+        let (mut map, mut frames, truth, grazing) = scene_grazing_outliers(7, 0.05);
+        let report = refine_map(&mut map, &mut frames, 2, 50);
+        println!("grazing scene: entries -> {}, weak_left_out {}, report {report:?}", map.len(), report.weak_left_out);
+        assert!(
+            map.markers.iter().any(|m| m.id == grazing),
+            "the sticker with ten kept inliers stays in the stored map: {report:?}"
+        );
+        assert_eq!(report.weak_left_out, 0, "no well-held sticker is left out: {report:?}");
+        assert!(worst_distance_error(&map, &truth) < 0.2, "worst distance error {} mm", worst_distance_error(&map, &truth));
+    }
+
     /// Second review, finding 4 (medium) scene: three stickers, each entered three times as the
     /// recorded poses drift (generations A, B, C 5.5 and 11 mm apart along +X), with mixing
     /// frames that see stickers of two generations together (a real capture re-enters stickers
