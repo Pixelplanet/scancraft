@@ -364,9 +364,11 @@ fn diag(seeds: &[u64], only_speed: Option<usize>) {
             });
             let rendered: Vec<_> = rendered.into_iter().flatten().collect();
             let scene = Scene::new(&motion, order.iter().map(|&i| &rendered[i]).collect());
-            // The capture's marker tracker: phase 1 (growing map, observations recorded), the
-            // same config the pipeline builds for Full-field HD (Default).
-            let mut markers = GlobalMarkerSession::phase1(MarkerTrackerConfig::default());
+            // The capture's marker tracker: phase 1 (growing map, observations recorded, map
+            // repair on — the same config the pipeline builds for CaptureMap).
+            let mut cfg = MarkerTrackerConfig::default();
+            cfg.repair_map = true;
+            let mut markers = GlobalMarkerSession::phase1(cfg);
             let map = markers.map();
             let mut slam = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 1.0, imu_to_sensor: None, ..TrackerConfig::default() });
             let noise_seed = noise::seed_for(noise::mix(&[seed, 0xCA97]), name);

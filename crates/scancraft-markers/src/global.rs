@@ -514,7 +514,9 @@ fn prune_weak_entries(map: &mut MarkerMap, frames: &[FrameObservation]) -> usize
 pub struct GlobalMarkerSession;
 
 impl GlobalMarkerSession {
-    /// Phase 1 tracker: growing map, observations recorded for refinement.
+    /// Phase 1 tracker: growing map, observations recorded for refinement. The map repair
+    /// (`repair_map`) is left to the caller's config: on for the marker map capture, off for
+    /// the one-step scan (Build), which uses phase 1 too (review map-code-7, 2026-12-24).
     pub fn phase1(mut config: MarkerTrackerConfig) -> MarkerTracker {
         config.record_observations = true;
         MarkerTracker::new(config)

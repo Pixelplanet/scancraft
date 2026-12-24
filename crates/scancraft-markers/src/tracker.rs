@@ -76,6 +76,14 @@ pub struct MarkerTrackerConfig {
     pub grow_max_rms_mm: f32,
     /// Keep per-frame observations for Global Marker refinement (`global::refine_map`).
     pub record_observations: bool,
+    /// Phase 1 map repair ([`repair_contradicted`]): an entry contradicted several frames in a
+    /// row while the other markers agree is placed again from those frames' observations. Its
+    /// own switch, separate from `record_observations`, which the one-step scan (Build) sets
+    /// too: the repair is only for the marker map capture (review map-code-7, 2026-12-24 — in
+    /// the one-step scan it moved well-measured entries at a loop closure). Never runs in a
+    /// turntable pass (review map-code-1: it destroyed the turntable/table split on slow turns).
+    #[serde(default)]
+    pub repair_map: bool,
     /// [`DetectorConfig::suppress_lines_px`] for raw (unrectified) pairs, i.e. the laser-line
     /// modes, whose lines cross the markers.
     #[serde(default = "default_raw_line_suppress_px")]
@@ -360,6 +368,7 @@ impl Default for MarkerTrackerConfig {
             new_marker_gap_frames: default_new_marker_gap_frames(),
             grow_max_rms_mm: 0.3,
             record_observations: false,
+            repair_map: false,
             raw_line_suppress_px: default_raw_line_suppress_px(),
             raw_min_peak: default_raw_min_peak(),
             raw_min_contrast: default_raw_min_contrast(),
@@ -522,7 +531,7 @@ pub struct MarkerTracker {
     weak_turn: Option<WeakTurn>,
     /// Turntable passes: frames the first map waited for enough markers in the zones it may take.
     first_frame_waits: u32,
-    /// Phase 1 only (Global Marker map captures and Build, `record_observations`): map entries a
+    /// Phase 1 only (marker map capture, `repair_map`): map entries a
     /// frame contradicted while the other markers agreed, with the observations of those frames.
     /// An entry contradicted several frames in a row is placed again from them
     /// ([`repair_contradicted`]).
@@ -1340,15 +1349,22 @@ impl MarkerTracker {
         // Phase 1 map repair: an entry contradicted several frames in a row while the other
         // markers agree is placed again from those frames' observations. The pose hint of this
         // frame is not changed by it - no worse fit is accepted to lose fewer frames.
-        repair_contradicted(
-            &self.config,
-            &mut self.contradicted,
-            &mut map,
-            &positions,
-            &world,
-            &m,
-            &self.observations,
-        );
+        // Not in a turntable pass (review map-code-1, 2026-12-24): with the turntable/table
+        // split still ambiguous the repair re-placed the turning group's entries onto the
+        // table's place, the fixed pose followed the table (up to ~12 deg wrong in 33 of 36
+        // slow-turn runs) and the stored map held only the table's stickers. With the repair
+        // off all 36 runs ended within 0.04 deg.
+        if self.split.is_none() {
+            repair_contradicted(
+                &self.config,
+                &mut self.contradicted,
+                &mut map,
+                &positions,
+                &world,
+                &m,
+                &self.observations,
+            );
+        }
         let off = |g: &Transform, frames: u64| {
             m.transform.translation.distance(g.translation) > self.config.matching.guess_gate_mm * frames as f32
                 || rotation_delta(&m.transform, g).to_degrees() > self.config.reloc_max_turn_deg * frames as f32
@@ -1579,9 +1595,20 @@ impl MarkerTracker {
 /// move an entry, a run of frames must.
 const CONTRADICTION_FRAMES: u32 = 3;
 
-/// Phase 1 map repair (Global Marker map captures and Build, `record_observations`; never
-/// ordinary Marker tracking): an entry that several frames in a row contradict while the
-/// other markers agree is placed again from those frames' observations.
+/// Most observations an entry may have for the repair to re-place it (review map-code-7,
+/// 2026-12-24): a well-observed entry is left alone and the final refinement decides. At a loop
+/// closure the repair moved entries with hundreds of observations onto the drifted place and
+/// deleted all their recorded observations; seeded entries ([`SEED_OBSERVATIONS`] = 50) are
+/// covered by this limit too. Twenty: the entries the repair is meant for (fresh, off their
+/// place) have a handful of observations; the gain on the simulator (lost frames 46 normal /
+/// 214 orbits, seeds 1-8) is unchanged with this limit.
+const REPAIR_MAX_OBSERVATIONS: u32 = 20;
+
+/// Phase 1 map repair (marker map capture, `repair_map`; never ordinary Marker tracking, never
+/// the one-step scan, never a turntable pass): an entry that several frames in a row contradict
+/// while the other markers agree is placed again from those frames' observations — but only a
+/// young entry (fewer than [`REPAIR_MAX_OBSERVATIONS`] observations); a well-observed entry is
+/// left for the final refinement.
 ///
 /// The cause (measured on the simulator, `examples/marker_map_capture --diag`, 2026-12-24): a
 /// sticker entered off its place keeps every fit that sees it above `fixed_max_rms_mm`, so
@@ -1606,7 +1633,7 @@ fn repair_contradicted(
     m: &RigidMatch,
     observations: &SharedObservations,
 ) {
-    if !config.record_observations || m.pairs.is_empty() {
+    if !config.repair_map || m.pairs.is_empty() {
         return;
     }
     let limit = config.fixed_max_rms_mm;
@@ -1677,6 +1704,16 @@ fn repair_contradicted(
             entry.obs.remove(0);
         }
         if entry.count >= CONTRADICTION_FRAMES && entry.obs.len() >= 2 {
+            // Only young entries are re-placed (review map-code-7, 2026-12-24): a well-observed
+            // entry is left alone and the final refinement decides. At a loop closure the repair
+            // moved entries with hundreds of observations onto the drifted place and deleted all
+            // their recorded observations; seeded entries (SEED_OBSERVATIONS = 50) are covered by
+            // this limit too.
+            let young = map.markers.iter().find(|mk| mk.id == id).is_some_and(|mk| mk.observations < REPAIR_MAX_OBSERVATIONS);
+            if !young {
+                contradicted.remove(&id);
+                continue;
+            }
             let mean = entry.obs.iter().map(|(p, q)| p.transform_point3(*q)).sum::<Vec3>() / entry.obs.len() as f32;
             if let Some(mk) = map.markers.iter_mut().find(|mk| mk.id == id) {
                 let shift = mk.pos().distance(mean);
@@ -3101,7 +3138,7 @@ pub(crate) mod tests {
             let placed = if i == 5 { p + Vec3::new(3.0, 0.0, 0.0) } else { p };
             map.add(placed, 2.0);
         }
-        let cfg = MarkerTrackerConfig { record_observations: true, ..Default::default() };
+        let cfg = MarkerTrackerConfig { repair_map: true, ..Default::default() };
         let mut contradicted = std::collections::HashMap::new();
         let obs: SharedObservations = Default::default();
 
@@ -3154,7 +3191,7 @@ pub(crate) mod tests {
             let placed = if i == 5 { p + Vec3::new(3.0, 0.0, 0.0) } else { p };
             map.add(placed, 2.0);
         }
-        let cfg = MarkerTrackerConfig { record_observations: true, ..Default::default() };
+        let cfg = MarkerTrackerConfig { repair_map: true, ..Default::default() };
         let mut contradicted = std::collections::HashMap::new();
         let obs: SharedObservations = Default::default();
         // Old recorded frames: every entry seen in frames 0 and 1, the bad entry 5 at its
@@ -3199,8 +3236,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// The repair does not fire for ordinary Marker tracking (`record_observations` false):
-    /// the same contradicting frames leave the map untouched.
+    /// The repair does not fire without its own switch (`repair_map` false): the same
+    /// contradicting frames leave the map untouched. Ordinary Marker tracking and the
+    /// one-step scan (Build) leave it false; only the marker map capture sets it.
     #[test]
     fn the_repair_is_phase_1_only() {
         let world: Vec<Vec3> = (0..6).map(|i| Vec3::new(30.0 * i as f32, 200.0 + 10.0 * i as f32, 5.0 * i as f32)).collect();
@@ -3209,7 +3247,7 @@ pub(crate) mod tests {
             let placed = if i == 5 { p + Vec3::new(3.0, 0.0, 0.0) } else { p };
             map.add(placed, 2.0);
         }
-        let cfg = MarkerTrackerConfig { record_observations: false, ..Default::default() };
+        let cfg = MarkerTrackerConfig { repair_map: false, ..Default::default() };
         let mut contradicted = std::collections::HashMap::new();
         let obs: SharedObservations = Default::default();
         for frame in 0..5u64 {
@@ -3226,7 +3264,7 @@ pub(crate) mod tests {
             repair_contradicted(&cfg, &mut contradicted, &mut map, &positions, &world_positions, &m, &obs);
         }
         let entry5 = map.get(5).expect("entry 5");
-        assert!((entry5.pos().distance(world[5]) - 3.0).abs() < 0.01, "entry 5 moved without record_observations");
+        assert!((entry5.pos().distance(world[5]) - 3.0).abs() < 0.01, "entry 5 moved without repair_map");
     }
 
     /// Cost of the two-set search on large maps (`TwoSetLimits`).
