@@ -2346,3 +2346,53 @@ fn a_late_capture_record_that_cannot_be_written_is_a_note_not_a_failed_save() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+
+// ------------------------- second-reader low: a save names the kept files not brought along
+
+/// A save to another folder whose old folder cannot be reached (or where a kept file is missing)
+/// says which kept files were not copied and where they were, instead of silently leaving them
+/// behind. Before, `bring_along` skipped a missing source without a word and the bundle's project
+/// file named files it did not hold.
+#[test]
+fn a_save_names_the_kept_files_that_were_not_brought_along() {
+    let dir = temp_dir("save-not-brought");
+    let old = dir.join("Old");
+    let target = dir.join("New");
+    std::fs::create_dir_all(&target).unwrap();
+    // A project with an unread mesh: the mesh file is kept and copied from the old folder.
+    let (folder, _good) = damaged_project(&dir, "outputs/mesh.ply");
+    std::fs::rename(&folder, &old).unwrap();
+    let mut app = opened(&old);
+    assert!(!app.project.unread.outputs.is_empty(), "the mesh could not be read: {}", app.status);
+    // The old folder goes away before the save.
+    std::fs::remove_dir_all(&old).unwrap();
+    let input = app.save_input();
+    let note = input.write("New".to_string(), &target, Some(&old)).expect("the save itself works");
+    let note = note.expect("a note about what was not brought along");
+    assert!(note.contains("not copied from") && note.contains("outputs/mesh.ply"),
+        "the note does not name the missing file and the old place: {note}");
+    // The project file is complete; the mesh entry is kept (it comes back when the file can be read).
+    let saved = project::load(&target).unwrap();
+    assert!(saved.mesh.is_none(), "the unread mesh is not in the new project as read");
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A save whose old folder still holds every kept file copies them and has no such note.
+#[test]
+fn a_save_that_brings_every_kept_file_along_has_no_note() {
+    let dir = temp_dir("save-all-brought");
+    let (folder, _good) = damaged_project(&dir, "outputs/mesh.ply");
+    let on_disk = std::fs::read(folder.join("outputs/mesh.ply")).unwrap();
+    let target = dir.join("New");
+    std::fs::create_dir_all(&target).unwrap();
+    let mut app = opened(&folder);
+    assert!(!app.project.unread.outputs.is_empty(), "the mesh could not be read: {}", app.status);
+    let input = app.save_input();
+    let note = input.write("New".to_string(), &target, Some(&folder)).expect("the save works");
+    assert!(note.is_none(), "unexpected note although everything was copied: {note:?}");
+    assert!(target.join("outputs/mesh.ply").is_file(), "the kept mesh was not copied");
+    assert_eq!(std::fs::read(target.join("outputs/mesh.ply")).unwrap(), on_disk);
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

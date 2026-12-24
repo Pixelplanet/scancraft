@@ -186,27 +186,35 @@ impl ScanCraftApp {
 /// Copies `rel` (a file or folder of the project in `from`) into `to` unless it is there. What is
 /// not there to copy is skipped, and so are files the running save has written anew and raw
 /// recordings (of any size, copied with the others); one that cannot be read is an error: the save
-/// must not leave it behind without a word.
-pub fn bring_along(from: &Path, to: &Path, rel: &str) -> Result<(), String> {
+/// must not leave it behind without a word. Returns `Ok(false)` when `rel` was expected at `from`
+/// but is not there (the drive away, the file gone): the caller names it in the save message.
+pub fn bring_along(from: &Path, to: &Path, rel: &str) -> Result<bool, String> {
     if !fsutil::is_safe_relative(rel) {
-        return Ok(());
+        return Ok(true);
     }
     let (src, dest) = (from.join(rel), to.join(rel));
     if src.is_dir() {
+        let mut all = true;
         for e in std::fs::read_dir(&src).map_err(|e| format!("{}: {e}", src.display()))?.flatten() {
             if let Some(name) = e.file_name().to_str() {
-                bring_along(from, to, &format!("{rel}/{name}"))?;
+                all &= bring_along(from, to, &format!("{rel}/{name}"))?;
             }
         }
-        return Ok(());
+        return Ok(all);
     }
     let raw = src.file_name().and_then(|n| n.to_str()).is_some_and(scancraft_io::capture::is_raw_stream_name);
-    if raw || !src.exists() || dest.exists() || fsutil::is_written(&dest) {
-        return Ok(());
+    if raw || dest.exists() || fsutil::is_written(&dest) {
+        return Ok(true);
+    }
+    if !src.exists() {
+        // Expected at the old place but not there (the drive cannot be reached, the file is
+        // gone): not brought along, and the save message says so.
+        return Ok(false);
     }
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let mut file = std::fs::File::open(&src).map_err(|e| format!("{} cannot be read, so it cannot be brought along ({e})", src.display()))?;
-    fsutil::atomic_write_with(&dest, |w| std::io::copy(&mut file, w).map(|_| ()).map_err(Into::into)).map_err(|e| format!("{}: {e}", src.display()))
+    fsutil::atomic_write_with(&dest, |w| std::io::copy(&mut file, w).map(|_| ()).map_err(Into::into)).map_err(|e| format!("{}: {e}", src.display()))?;
+    Ok(true)
 }

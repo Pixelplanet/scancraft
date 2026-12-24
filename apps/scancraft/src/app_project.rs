@@ -252,18 +252,25 @@ impl SaveInput {
     }
 
     /// Writes the project, named `name`, into `dir` ([`project::save_keeping`]). Returns a note
-    /// when a late capture record could not be written (the project itself is complete).
+    /// when a late capture record could not be written or kept files were not at `previous` to
+    /// copy (the project itself is complete).
     pub(crate) fn write(mut self, name: String, dir: &std::path::Path, previous: Option<&std::path::Path>) -> Result<Option<String>, String> {
         let unread = std::mem::take(&mut self.unread);
         // A worker that outlasted the wait writes its pass's capture files too, maybe before this
         // save puts its own in place: those are then written again as they are now.
         let running = |id: u32| self.scan_workers.running(id) > 0;
         let late: Vec<_> = self.passes.iter().filter(|p| running(p.0)).filter_map(|p| Some((p.0, p.4.capture.clone()?))).collect();
-        project::save_keeping(dir, &self.into_project(name)?, previous, &unread)?;
-        // The project is complete on disk now. A late capture record that cannot be written is a
-        // note, not a failed save: the pass's earlier record is there, and the next save writes
-        // it again.
+        let not_brought = project::save_keeping(dir, &self.into_project(name)?, previous, &unread)?;
+        // The project is complete on disk now. Kept files that were not at the old place to copy
+        // are a note, not a failed save: they stay there, and the message says which and where.
         let mut note = None;
+        if !not_brought.is_empty() {
+            let old = previous.map(|p| p.display().to_string()).unwrap_or_default();
+            let msg = format!(" · not copied from {old} (not there; they stay there): {}", not_brought.join(", "));
+            note = Some(msg);
+        }
+        // A late capture record that cannot be written is a note too: the pass's earlier record
+        // is there, and the next save writes it again.
         for (id, capture) in late {
             let result = capture.lock().map_err(|_| "a capture record is unavailable".to_string()).and_then(|mut log| crate::capture::write(dir, id, &mut log));
             if let Err(e) = result {
