@@ -23,6 +23,13 @@
 //!    of the pass and the plane does not reach beyond the part's convex hull. The app can show
 //!    it before the choice is used.
 //!
+//! [`segment_object_checked`] first looks for a **clear table** (the module `clear_table`): the plane
+//! [`find_table`] gives, when it is flat, has no wall under its edge and is seen all round beyond
+//! what stands on it. Then the pass is split as after a Plane Cut, 0.5 mm above the table, and the
+//! part's lowest rows are given back. A raised plate (a turntable or a board over the table) is
+//! kept with the part and named ([`Unsure::RaisedPlate`]); an exclude click on it removes it. The
+//! steps above decide only where that finds no clear table.
+//!
 //! In step 4 a flat piece lying on the support plane (a plate on the table) can be the object, as
 //! it can after a Plane Cut ([`segment_on_table`]).
 
@@ -32,6 +39,9 @@ use glam::{Vec2, Vec3};
 use scancraft_core::PointCloud;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
+
+mod clear_table;
+mod gaps;
 
 /// What a point belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -219,6 +229,18 @@ pub enum Unsure {
     /// A flat piece lying on the table was taken for the object (a plate), and a piece that is not
     /// flat was left out: a mat or board beside the part looks the same.
     LyingFlat,
+    /// The object stands on a raised plate (a turntable, a board) that is kept with it: a flange
+    /// with a hub looks the same, so only the user can say that the plate goes. Not a doubt about
+    /// the table, so [`whole_by_default`] does not count it.
+    RaisedPlate,
+    /// The object was cut from a plane no larger than a part, and nothing says that it is a table: a
+    /// table with one part on it, or a plate with a hub whose side was not seen.
+    /// [`whole_by_default`] does not count it.
+    BareTable,
+    /// A piece across a strip that was not seen was kept with the object, because the surface goes
+    /// on in it: a part crossed by a dark line, or another object of the same height beside it.
+    /// [`whole_by_default`] does not count it.
+    Joined,
 }
 
 /// Result of [`segment_object_checked`].
@@ -248,6 +270,9 @@ const CLOSE_CALL_SIZE_RATIO: f32 = 1.5;
 /// marked unsure when a piece that is not flat and not part of it has at least this share of its
 /// size: it may be the part, and the flat piece a mat or board beside it.
 const LYING_RIVAL_SHARE: f32 = 0.2;
+/// The same on a clear table ([`clear_table`]), where the plate is seen whole: a marker block
+/// beside a small plate has about 20 % of its points and is no rival.
+const CUT_RIVAL_SHARE: f32 = 0.4;
 /// Taking nothing but a plane away from a pass is unsure when it keeps less than this share...
 pub const UNSURE_KEPT_SHARE: f32 = 0.3;
 /// ...unless the plane is a table: a table reaches far beyond what stands on it, so at least this
@@ -281,12 +306,24 @@ pub fn segment_object_checked(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &S
     let seeds = seeds.unwrap_or(&none);
     let normals = normals.filter(|n| n.len() == points.len());
     let up = up_hint.and_then(|u| u.try_normalize());
+    let clear = clear_table::find(points, normals, cfg, up);
+    if seeds.positive.is_empty() && seeds.negative.is_empty() {
+        match clear {
+            clear_table::Verdict::Table(t) => return clear_table::isolate(points, normals, cfg, seeds, t),
+            clear_table::Verdict::Whole(e, why, _) => return keep_whole(points, Some(e), why),
+            clear_table::Verdict::Plate(e) => return Checked { unsure: None, ..keep_whole(points, Some(e), Unsure::PlateEdge) },
+            clear_table::Verdict::Unclear => {}
+        }
+    } else if let Some(c) = clear_table::with_clicks(points, normals, cfg, seeds, clear) {
+        return c;
+    }
     let mut evidence = None;
     if let Some(plane) = find_support(points, normals, cfg, up, seeds) {
         let split = split(points, normals, cfg, seeds, Some(plane));
         let outside = split.band_outside as f32;
         let e = PlaneEvidence { band_points: split.band_points, band_outside: split.band_outside, band_outside_hull: split.band_outside_hull, below_points: split.below_points, flat_share: split.flat_share, walled: split.walled, boundary_cells: split.boundary_cells, plane: Some(plane) };
         evidence = Some(e);
+        let all_round = |labels: &[SegmentLabel]| e.outside_share() >= TABLE_OUTSIDE_SHARE && clear_table::seen_all_round(points, &plane, labels, cfg.plane_band_mm, cfg.silhouette_cell_mm);
         // Seeds are the user's say on what the object is: the plane is then judged as before
         // (a table with its edge showing still is one), only the automatic choice is conservative.
         let seeded = !seeds.positive.is_empty() || !seeds.negative.is_empty();
@@ -299,9 +336,19 @@ pub fn segment_object_checked(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &S
             && !walled
         {
             let unsure = unsure_support(&split.segmentation, &e)
+                .or(split.joined.then_some(Unsure::Joined))
                 .or(split.flat_rival.then_some(Unsure::LyingFlat))
-                .or((split.margin < CLOSE_CALL_SIZE_RATIO).then_some(Unsure::CloseCall));
+                .or((split.margin < CLOSE_CALL_SIZE_RATIO).then_some(Unsure::CloseCall))
+                // The clear-table search did not confirm this plane: unless it is seen all round what
+                // stands on it, the cut is not silent.
+                .or((!seeded && split.segmentation.count(SegmentLabel::Object) > 0 && !all_round(&split.segmentation.labels)).then_some(Unsure::OnlyThePlane));
             return Checked { segmentation: split.segmentation, plane: evidence, unsure };
+        }
+        // Refused, but not because it looks like the part's own face: it reaches far beyond what
+        // stands on it and has no wall under its edge (a table that is not flat, for example).
+        // Then the table is still in the pass, and the result says so.
+        if !seeded && e.walled < UNSURE_WALLED && e.boundary_cells >= MIN_WALL_CELLS && 5 * split.band_points >= points.len() && all_round(&split.segmentation.labels) {
+            return keep_whole(points, evidence, Unsure::OnlyThePlane);
         }
         log::debug!(
             "segment: plane is not a support ({} band points, {} outside the object, {} below, flat {:.2}, walled {:.2})",
@@ -313,8 +360,14 @@ pub fn segment_object_checked(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &S
         );
     }
     let whole = split(points, normals, cfg, seeds, None);
-    let unsure = (whole.margin < CLOSE_CALL_SIZE_RATIO).then_some(Unsure::CloseCall);
+    let unsure = (whole.margin < CLOSE_CALL_SIZE_RATIO).then_some(Unsure::CloseCall).or(whole.joined.then_some(Unsure::Joined));
     Checked { segmentation: whole.segmentation, plane: evidence, unsure }
+}
+
+/// The whole pass as the object, with the reason.
+fn keep_whole(points: &[Vec3], plane: Option<PlaneEvidence>, why: Unsure) -> Checked {
+    let labels = points.iter().map(|p| if usable(*p) { SegmentLabel::Object } else { SegmentLabel::Other }).collect();
+    Checked { segmentation: Segmentation { labels, support: None }, plane, unsure: Some(why) }
 }
 
 /// Whether taking `seg`'s plane for a table is unsure (see [`Unsure`]).
@@ -816,7 +869,7 @@ pub fn segment_on_table_with_margin(points: &[Vec3], _normals: Option<&[Vec3]>, 
             above.push(i);
         }
     }
-    let chosen = choose_on_table(points, &above, cfg, seeds, table);
+    let chosen = choose_on_table(points, &above, cfg, seeds, table, None);
     for &i in &chosen.object {
         labels[i] = SegmentLabel::Object;
     }
@@ -885,6 +938,8 @@ struct Split {
     margin: f32,
     /// A flat piece lying on the plane was chosen and a piece that is not flat was left out.
     flat_rival: bool,
+    /// See [`Chosen::joined`].
+    joined: bool,
 }
 
 /// A plane is flat when this share of its band lies within a slice of this width (the slice may
@@ -927,7 +982,7 @@ fn split(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, seeds: 
         }
     }
 
-    let (object, margin, flat_rival) = choose_object(points, &above, cfg, seeds, plane.as_ref());
+    let (object, margin, flat_rival, joined) = choose_object(points, &above, cfg, seeds, plane.as_ref(), &gaps::Gaps::new(normals, plane));
     for &i in &object {
         labels[i] = SegmentLabel::Object;
     }
@@ -967,7 +1022,7 @@ fn split(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, seeds: 
         boundary_cells = boundary.len();
         walled = boundary.iter().filter(|&&c| around(c).any(|n| wall.contains(&n))).count() as f32 / boundary.len().max(1) as f32;
     }
-    Split { segmentation: Segmentation { labels, support: plane }, band_points: band.len(), band_outside, band_outside_hull, below_points, flat_share, walled, boundary_cells, margin, flat_rival }
+    Split { segmentation: Segmentation { labels, support: plane }, band_points: band.len(), band_outside, band_outside_hull, below_points, flat_share, walled, boundary_cells, margin, flat_rival, joined }
 }
 
 /// Convex hull of 2D points (counter-clockwise, Andrew's monotone chain); fewer than 3 points give
@@ -1051,17 +1106,27 @@ fn fill_pinholes(cells: HashSet<[i32; 2]>) -> HashSet<[i32; 2]> {
 }
 
 /// What [`choose_on_table`] found.
+#[derive(Clone)]
 struct Chosen {
     /// Indices (into `points`) of the object.
     object: Vec<usize>,
     /// Without seeds: the winner's score over the runner-up's (infinite with one candidate).
     margin: f32,
+    /// Without seeds: one point (an index) of each piece that may be the object as well, the winner
+    /// first: its score is within `CLOSE_CALL_SIZE_RATIO` of the winner's, or both are solid (not
+    /// like a sheet) and it has at least `CUT_RIVAL_SHARE` of the winner's points.
+    close: Vec<usize>,
+    /// A thin piece lying flat was chosen and a piece that is not thin and has at least
+    /// `CUT_RIVAL_SHARE` of its size was left out.
+    flat_rival: bool,
+    /// A piece across a strip that was not seen was taken with it ([`Unsure::Joined`]).
+    joined: bool,
 }
 
 /// Steps 3 and 4: indices (into `points`) of the object among the `above` points, and how clearly
 /// it beat the best piece left out (its size over that piece's; infinite with seeds). With a
 /// support `plane`, a flat piece lying on it (a plate, a flat part on the table) may be the object.
-fn choose_object(points: &[Vec3], above: &[usize], cfg: &SegmentConfig, seeds: &Seeds, plane: Option<&SupportPlane>) -> (Vec<usize>, f32, bool) {
+fn choose_object(points: &[Vec3], above: &[usize], cfg: &SegmentConfig, seeds: &Seeds, plane: Option<&SupportPlane>, gaps: &gaps::Gaps) -> (Vec<usize>, f32, bool, bool) {
     let cell = cfg.cluster_voxel_mm;
     let mut occupancy: HashMap<[i32; 3], usize> = HashMap::new();
     for &i in above {
@@ -1111,7 +1176,7 @@ fn choose_object(points: &[Vec3], above: &[usize], cfg: &SegmentConfig, seeds: &
         chosen.extend(ranked.first().copied());
     }
     if chosen.is_empty() {
-        return (Vec::new(), f32::INFINITY, false);
+        return (Vec::new(), f32::INFINITY, false, false);
     }
 
     // Join nearby components: first on a coarse grid of the gap size, then cell by cell.
@@ -1131,6 +1196,7 @@ fn choose_object(points: &[Vec3], above: &[usize], cfg: &SegmentConfig, seeds: &
             .collect();
         chosen.extend(joined);
     }
+    let joined = gaps.join(points, &members, &mut chosen, &negative) >= gaps::NAMED;
     let margin = match (ranked.first(), ranked.iter().find(|c| !chosen.contains(c))) {
         (Some(&best), Some(&second)) => comps.sizes[best] as f32 / comps.sizes[second].max(1) as f32,
         _ => f32::INFINITY,
@@ -1142,12 +1208,14 @@ fn choose_object(points: &[Vec3], above: &[usize], cfg: &SegmentConfig, seeds: &
         }
         _ => false,
     };
-    (chosen.iter().flat_map(|&c| members[c].iter().copied()).collect(), margin, flat_rival)
+    (chosen.iter().flat_map(|&c| members[c].iter().copied()).collect(), margin, flat_rival, joined)
 }
 
 /// A piece lies flat on the table when its thinnest axis is within 25 degrees of the table
 /// normal...
 const LYING_FLAT_COS: f32 = 0.906;
+/// A fragment within 5 degrees of the table is level (the flat top of a block; a shell curves).
+const LEVEL_COS: f32 = 0.996;
 /// ...and its lowest point is at most this far above the cut (a plate lying on the table, or
 /// standing on bosses or ribs the scanner does not see from above).
 const LYING_REACH_MM: f32 = 12.0;
@@ -1170,8 +1238,9 @@ const SEED_REACH_MM: f32 = 3.0;
 /// [`table_score`] wins. Pieces that do not stand on the table (fragments) join transitively:
 /// within `cut_join_gap_mm` near the cut, and within `join_gap_mm` only where both the fragment
 /// and the chosen point stand above the cut band (`margin + RESTING_MM`), never for a fragment
-/// whose close approach reaches down to the band.
-fn choose_on_table(points: &[Vec3], above: &[usize], cfg: &SegmentConfig, seeds: &Seeds, table: &KnownTable) -> Chosen {
+/// whose close approach reaches down to the band. With `gaps`, pieces standing on the table join as
+/// well where the chosen surface goes on in them across a strip that was not seen.
+fn choose_on_table(points: &[Vec3], above: &[usize], cfg: &SegmentConfig, seeds: &Seeds, table: &KnownTable, gaps: Option<&gaps::Gaps>) -> Chosen {
     let link = cfg.cut_link_mm.max(0.05);
     let (label, sizes) = linked_pieces(points, above, link);
     let mut members: Vec<Vec<usize>> = vec![Vec::new(); sizes.len()];
@@ -1204,6 +1273,11 @@ fn choose_on_table(points: &[Vec3], above: &[usize], cfg: &SegmentConfig, seeds:
         principal_axes(members[c].iter().map(|&i| points[i]))
             .is_some_and(|(_, axes)| axes[2].dot(table.plane.normal).abs() >= LYING_FLAT_COS && lowest_of[c] <= table.margin_mm + LYING_REACH_MM)
     };
+    // A sheet parallel to the table, at any height.
+    let level = |c: usize| {
+        principal_axes(members[c].iter().map(|&i| points[i]))
+            .is_some_and(|(sd, axes)| sd[2] < cfg.plane_like_ratio * sd[0].max(1.0) + 0.3 && axes[2].dot(table.plane.normal).abs() >= LEVEL_COS)
+    };
     // Plane-like (a marker board, a wall patch) is no object, unless it lies flat on the table.
     let plane_like = |c: usize| thin(c) && !lying(c);
     let mut ranked: Vec<(f32, usize)> = Vec::new();
@@ -1214,8 +1288,11 @@ fn choose_on_table(points: &[Vec3], above: &[usize], cfg: &SegmentConfig, seeds:
         chosen.extend(ranked.first().map(|r| r.1));
     }
     if chosen.is_empty() {
-        return Chosen { object: Vec::new(), margin: f32::INFINITY };
+        return Chosen { object: Vec::new(), margin: f32::INFINITY, close: Vec::new(), flat_rival: false, joined: false };
     }
+    let mut across_gap = gaps.is_some_and(|g| g.join(points, &members, &mut chosen, &negative) >= gaps::NAMED);
+    let joined: usize = chosen.iter().map(|&c| sizes[c]).sum();
+    let standing = chosen.len();
 
     // Fragments (not standing on the table) rejoin transitively across sparse/thin scan gaps:
     // keep the tight `cut_join_gap_mm` near the cut plane and allow `join_gap_mm` well above it.
@@ -1282,14 +1359,33 @@ fn choose_on_table(points: &[Vec3], above: &[usize], cfg: &SegmentConfig, seeds:
             remaining = next_remaining;
         }
     }
+    // A flat, level fragment beside the object may be the top of another one whose sides were not seen.
+    if gaps.is_some() && !across_gap {
+        let named: Vec<usize> = chosen[standing..].iter().copied().filter(|&c| sizes[c] >= gaps::NAMED && level(c)).collect();
+        if !named.is_empty() {
+            let outline = gaps::Outline::new(points, chosen[..standing].iter().flat_map(|&c| members[c].iter().copied()), &table.plane);
+            across_gap = named.iter().any(|&c| outline.leaves_out(points, &members[c]));
+        }
+    }
     // How sure: the winner against the best piece left out (a piece that joined it is no rival).
     let margin = match (ranked.first(), ranked.iter().find(|r| !chosen.contains(&r.1))) {
         (Some(&(best, _)), Some(&(second, _))) => best / second.max(1e-6),
         _ => f32::INFINITY,
     };
+    let left_out = |c: usize| !chosen.contains(&c);
+    let solid_rival = |c: usize| left_out(c) && sizes[c] as f32 >= CUT_RIVAL_SHARE * joined as f32 && !thin(c);
+    let close = match ranked.first() {
+        Some(&(score, best)) => {
+            let solid = !thin(best);
+            let as_good = |r: &&(f32, usize)| left_out(r.1) && score < CLOSE_CALL_SIZE_RATIO * r.0 || solid && solid_rival(r.1);
+            std::iter::once(best).chain(ranked.iter().skip(1).filter(as_good).map(|r| r.1)).map(|c| members[c][0]).collect()
+        }
+        None => Vec::new(),
+    };
+    let flat_rival = ranked.first().is_some_and(|&(_, best)| thin(best) && ranked.iter().any(|r| solid_rival(r.1)));
     let mut object: Vec<usize> = chosen.iter().flat_map(|&c| members[c].iter().copied()).collect();
     object.sort_unstable();
-    Chosen { object, margin }
+    Chosen { object, margin, close, flat_rival, joined: across_gap }
 }
 
 /// Connected pieces of the points `subset` (indices into `points`): points closer than `link`
@@ -1305,27 +1401,30 @@ fn linked_pieces(points: &[Vec3], subset: &[usize], link: f32) -> (Vec<usize>, V
     }
     let n = subset.len();
     let mut parent: Vec<usize> = (0..n).collect();
-    let mut cells: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
+    // Cells whose diagonal is just under `link`: all points of a cell are one piece, and two cells
+    // are linked by the first pair found.
+    let cell = link * 0.577;
+    let mut cells: VoxelMap<Vec<u32>> = VoxelMap::default();
     for (k, &i) in subset.iter().enumerate() {
-        cells.entry(voxel_key(points[i], link)).or_default().push(k);
+        let list = cells.entry(voxel_key(points[i], cell)).or_default();
+        if let Some(&first) = list.first() {
+            let (a, b) = (root(&mut parent, k), root(&mut parent, first as usize));
+            parent[a.max(b)] = a.min(b);
+        }
+        list.push(k as u32);
     }
     let r2 = link * link;
-    for (k, &i) in subset.iter().enumerate() {
-        let p = points[i];
-        let c = voxel_key(p, link);
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    let Some(list) = cells.get(&[c[0].saturating_add(dx), c[1].saturating_add(dy), c[2].saturating_add(dz)]) else { continue };
-                    for &m in list.iter().filter(|&&m| m > k) {
-                        if points[subset[m]].distance_squared(p) < r2 {
-                            let (a, b) = (root(&mut parent, k), root(&mut parent, m));
-                            if a != b {
-                                parent[a.max(b)] = a.min(b);
-                            }
-                        }
-                    }
-                }
+    // Half of the neighbours (the other half sees this cell as its neighbour).
+    let half: Vec<[i32; 3]> = (-2..=2).flat_map(|x| (-2..=2).flat_map(move |y| (-2..=2).map(move |z| [x, y, z]))).filter(|d| *d > [0, 0, 0]).collect();
+    for (c, list) in &cells {
+        for d in &half {
+            let Some(other) = cells.get(&[c[0].saturating_add(d[0]), c[1].saturating_add(d[1]), c[2].saturating_add(d[2])]) else { continue };
+            let (a, b) = (root(&mut parent, list[0] as usize), root(&mut parent, other[0] as usize));
+            if a == b {
+                continue;
+            }
+            if list.iter().any(|&k| other.iter().any(|&m| points[subset[m as usize]].distance_squared(points[subset[k as usize]]) < r2)) {
+                parent[a.max(b)] = a.min(b);
             }
         }
     }
@@ -1570,6 +1669,8 @@ fn nearest_component(label: &HashMap<[i32; 3], usize>, p: Vec3, cell: f32) -> Op
 mod tests {
     use super::*;
     use glam::Quat;
+
+    mod clear;
 
     /// Deterministic noise in [-1, 1).
     struct Lcg(u64);
