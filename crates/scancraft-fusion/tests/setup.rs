@@ -294,6 +294,53 @@ fn facing_rule_matters_on_a_wall_starting_in_the_table_plane() {
     );
 }
 
+/// Review setup-5: the pass and setup normals are estimated from the noisy rendered depth
+/// images, as the app does, so the facing rule must work on estimated normals, not on exact
+/// truth normals. On the standard case at noise 0.15 mm the lowest 1 mm of the part's side
+/// walls lies within the removal limit of the table (measured along the table's normal), so
+/// only the facing test keeps them. The same rendered clouds run with the facing test on
+/// (default) and off; the kept counts are printed with their denominators so an empty
+/// population cannot pass silently. The 70 % wall target is not weakened.
+#[test]
+fn facing_rule_on_estimated_normals_at_noise_015() {
+    let spec = CaseSpec { part: Part::Box, noise: 0.15, off_mm: 0.3, off_deg: 0.0, vis: Vis::Full, seed: 1 };
+    let scene = setup_scene();
+    let (with, r_with) = run_case_scenes_with_config(&spec, &scene, &scene, None, &SetupConfig::default());
+    let mut no_facing = SetupConfig::default();
+    no_facing.facing_cos_min = -1.0; // facing test off
+    let (without, r_without) = run_case_scenes_with_config(&spec, &scene, &scene, None, &no_facing);
+    assert!(r_with.refused.is_none(), "facing on: refused: {:?}", r_with.refused);
+    assert!(r_without.refused.is_none(), "facing off: refused: {:?}", r_without.refused);
+    assert!(with.wall_low_total > 0, "no wall points to judge");
+    assert_eq!(
+        with.wall_low_total, without.wall_low_total,
+        "the two runs must judge the same wall population"
+    );
+    // The opposite-side views still produce unrecorded setup points to judge.
+    assert!(with.unrec_total > 0, "no unrecorded setup points to judge");
+    eprintln!(
+        "facing rule at noise 0.15 (estimated depth-image normals), lowest 1 mm of side walls:\n  with    {}/{} ({:.1} %)\n  without {}/{} ({:.1} %)\n  unrecorded setup kept (facing on): {}",
+        with.wall_low_kept,
+        with.wall_low_total,
+        with.wall_low_kept_share() * 100.0,
+        without.wall_low_kept,
+        without.wall_low_total,
+        without.wall_low_kept_share() * 100.0,
+        percent(with.unrec_kept, with.unrec_total),
+    );
+    assert!(
+        with.wall_low_kept_share() >= 0.70,
+        "with the facing rule only {} of the wall's lowest 1 mm kept",
+        percent(with.wall_low_kept, with.wall_low_total)
+    );
+    assert!(
+        without.wall_low_kept_share() < with.wall_low_kept_share(),
+        "the facing rule made no difference on estimated normals (with {} vs without {}); it does not matter on this case",
+        percent(with.wall_low_kept, with.wall_low_total),
+        percent(without.wall_low_kept, without.wall_low_total)
+    );
+}
+
 /// The facing rule: with the facing test disabled, side walls of a part standing on the table
 /// are matched onto the table and removed. With it (default), the lowest 1 mm of the walls
 /// stays. This test fails when the facing rule is switched off.

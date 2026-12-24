@@ -240,7 +240,6 @@ pub enum Kind {
     /// Setup geometry seen only from a pass-only view, never from the recording views.
     Unrecorded,
 }
-
 #[derive(Clone)]
 pub struct Scene {
     pub shapes: Vec<(Shape, Kind)>,
@@ -496,6 +495,8 @@ pub struct Cloud {
     pub kinds: Vec<Kind>,
     /// (view direction bits, pixel) of each point, for projective correspondences.
     pub rays: Vec<([u32; 3], i32, i32)>,
+    /// Range of points rendered from each view, for depth-image normal estimation.
+    pub view_ranges: Vec<std::ops::Range<usize>>,
 }
 
 impl Cloud {
@@ -505,7 +506,9 @@ impl Cloud {
 }
 
 /// Render the scene from `views` with sampling pitch `pitch` mm and along-normal noise `noise`
-/// mm (normals get about 1.5 degrees of noise).
+/// mm. Normals are estimated from each view's noisy depth image, as the app and `scancraft-synth`
+/// do (a plane fit over the measured neighbours, never across a depth jump, facing the scanner);
+/// the exact hit normals are retained only in `truth_normals` for scoring.
 pub fn render(scene: &Scene, views: &[View], pitch: f32, noise: f32, rng: &mut Rng) -> Cloud {
     render_jitter(scene, views, pitch, noise, 0.0, rng)
 }
@@ -542,10 +545,12 @@ pub fn render_full(
         truth_normals: Vec::new(),
         kinds: Vec::new(),
         rays: Vec::new(),
+        view_ranges: Vec::new(),
     };
     for v in views.iter() {
         let nw = (v.half_w * 2.0 / pitch).ceil() as i32;
         let nh = (v.half_h * 2.0 / pitch).ceil() as i32;
+        let view_start = out.points.len();
         for i in 0..=nw {
             for j in 0..=nh {
                 let s = -v.half_w + (i as f32 + 0.5 + jitter * (rng.uniform() - 0.5)) * pitch;
@@ -565,11 +570,11 @@ pub fn render_full(
                     let exact = ro + rd * t;
                     let t = t + range_jitter * (rng.uniform() - 0.5);
                     let p = ro + rd * t + n * (noise * rng.gaussian());
-                    let nn = (n
-                        + Vec3::new(rng.gaussian(), rng.gaussian(), rng.gaussian()) * 0.026)
-                        .normalize();
+                    // Keep the old renderer's random draws so estimated normals change no point.
+                    let _normal_noise =
+                        Vec3::new(rng.gaussian(), rng.gaussian(), rng.gaussian()) * 0.026;
                     out.points.push(p);
-                    out.normals.push(nn);
+                    out.normals.push(Vec3::ZERO);
                     out.truth.push(exact);
                     out.truth_normals.push(n);
                     out.kinds.push(scene.shapes[si].1);
@@ -577,8 +582,112 @@ pub fn render_full(
                 }
             }
         }
+        out.view_ranges.push(view_start..out.points.len());
     }
+    estimate_depth_image_normals(&mut out, views, pitch);
     out
+}
+
+/// Estimate normals from the measured points of each view's depth image, as the app and
+/// `scancraft-synth` do. Exact hit normals are retained only in `truth_normals` for scoring.
+fn estimate_depth_image_normals(cloud: &mut Cloud, views: &[View], pitch: f32) {
+    for (v, range) in views.iter().zip(cloud.view_ranges.clone()) {
+        let mut image: HashMap<(i32, i32), usize> = HashMap::new();
+        for i in range.clone() {
+            image.insert((cloud.rays[i].1, cloud.rays[i].2), i);
+        }
+        for i in range {
+            let (ix, iy) = (cloud.rays[i].1, cloud.rays[i].2);
+            let p = cloud.points[i];
+            // Do not fit across a depth jump, as in scancraft-synth's depth images.
+            let jump = 0.8 + 3.0 * pitch;
+            let mut win = 1i32;
+            let normal = loop {
+                let mut pts = Vec::new();
+                for dy in -win..=win {
+                    for dx in -win..=win {
+                        if let Some(&j) = image.get(&(ix + dx, iy + dy)) {
+                            let q = cloud.points[j];
+                            if (q - p).dot(v.d).abs() <= jump {
+                                pts.push(q);
+                            }
+                        }
+                    }
+                }
+                if pts.len() >= 5 || win >= 3 {
+                    break fit_normal(&pts, v.d).unwrap_or(-v.d);
+                }
+                win += 1;
+            };
+            cloud.normals[i] = normal;
+        }
+    }
+}
+
+/// Smallest-principal-axis plane normal of measured neighbours, facing the scanner.
+fn fit_normal(pts: &[Vec3], ray: Vec3) -> Option<Vec3> {
+    if pts.len() < 4 {
+        return None;
+    }
+    let mean = pts.iter().copied().sum::<Vec3>() / pts.len() as f32;
+    let mut m = [[0.0f64; 3]; 3];
+    for q in pts {
+        let d = *q - mean;
+        for i in 0..3 {
+            for j in 0..3 {
+                m[i][j] += (d[i] as f64) * (d[j] as f64);
+            }
+        }
+    }
+    let mut best = Vec3::ZERO;
+    let mut best_value = f64::INFINITY;
+    // Symmetric 3x3 Jacobi eigendecomposition; the smallest eigenvalue is the plane normal.
+    let mut a = m;
+    let mut vecs = [[0.0f64; 3]; 3];
+    for i in 0..3 {
+        vecs[i][i] = 1.0;
+    }
+    for _ in 0..32 {
+        let (mut p, mut q) = (0, 1);
+        let mut largest = 0.0f64;
+        for i in 0..3 {
+            for j in i + 1..3 {
+                if a[i][j].abs() > largest {
+                    largest = a[i][j].abs();
+                    p = i;
+                    q = j;
+                }
+            }
+        }
+        if largest < 1e-14 {
+            break;
+        }
+        let theta = 0.5 * (2.0 * a[p][q]).atan2(a[q][q] - a[p][p]);
+        let (c, s) = (theta.cos(), theta.sin());
+        for k in 0..3 {
+            let (akp, akq) = (a[k][p], a[k][q]);
+            a[k][p] = c * akp - s * akq;
+            a[k][q] = s * akp + c * akq;
+        }
+        for k in 0..3 {
+            let (apk, aqk) = (a[p][k], a[q][k]);
+            a[p][k] = c * apk - s * aqk;
+            a[q][k] = s * apk + c * aqk;
+        }
+        for k in 0..3 {
+            let (vkp, vkq) = (vecs[k][p], vecs[k][q]);
+            vecs[k][p] = c * vkp - s * vkq;
+            vecs[k][q] = s * vkp + c * vkq;
+        }
+    }
+    for col in 0..3 {
+        if a[col][col] < best_value {
+            best_value = a[col][col];
+            best = Vec3::new(vecs[0][col] as f32, vecs[1][col] as f32, vecs[2][col] as f32);
+        }
+    }
+    best.try_normalize()
+        .map(|n| if n.dot(-ray) < 0.0 { -n } else { n })
 }
 
 /// Move a cloud from the setup frame into the pass frame: `p_pass = rot * p + trans`.
@@ -1034,6 +1143,25 @@ pub fn run_case_scenes(
     pass_base_scene: &Scene,
     moved_block: Option<(usize, Vec3)>,
 ) -> (Metrics, SetupRemoval) {
+    run_case_scenes_with_config(
+        spec,
+        record_scene,
+        pass_base_scene,
+        moved_block,
+        &SetupConfig::default(),
+    )
+}
+
+/// As [`run_case_scenes`], with a chosen [`SetupConfig`]: one rendered case runs under two
+/// configs for an on/off comparison of a single rule, on identical clouds (same seed).
+/// `remove_setup` always receives the estimated depth-image normals, never the truth normals.
+pub fn run_case_scenes_with_config(
+    spec: &CaseSpec,
+    record_scene: &Scene,
+    pass_base_scene: &Scene,
+    moved_block: Option<(usize, Vec3)>,
+    cfg: &SetupConfig,
+) -> (Metrics, SetupRemoval) {
     let mut rng = Rng::new(spec.seed.wrapping_mul(7919).wrapping_add(17));
     // A real scanner does not sample an exact grid: jitter the rays and the range, differently
     // for the setup recording and the pass.
@@ -1073,7 +1201,7 @@ pub fn run_case_scenes(
         Some(&pass_cloud.normals),
         &setup_cloud.points,
         Some(&setup_cloud.normals),
-        &SetupConfig::default(),
+        cfg,
         None,
     );
     let m = evaluate(
