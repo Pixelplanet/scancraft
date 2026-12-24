@@ -295,3 +295,61 @@ Not covered: the second reader's own orbit simulation with a systematic depth er
 size of harm did not reproduce there; the young-entries limit addresses the mechanism by reading);
 the pipeline's marker tests were not re-run in this run (the change is inside the markers crate and
 the pipeline's CaptureMap wiring; `scancraft-pipeline` tests should be run before merge).
+
+## Review step 3 (2026-12-24): the crash, the lost warning and the weak entries
+
+Three findings about the map refinement in `crates/scancraft-markers/src/global.rs`, all
+settled. Each fix has a test that was seen failing on the old code (checked with a hybrid
+build: the old implementation from `git show` plus the new test).
+
+| finding | fault | fix |
+|---|---|---|
+| map-code-2 (high) | `join_doubles` panicked with two or more doubles in one map ("the len is 11 but the index is 11"): `Candidate` held list positions that went stale when an accepted join removed an entry; the app crashes when the capture is stopped, the capture is lost | `Candidate` holds marker **ids** (`a`, `b`); the trial loop looks the ids up fresh each round, skips a pair whose id is gone, and re-checks "never seen together" for the merged entry after each accepted join |
+| map-code-6 (high) | the "check it, something moved" warning was lost whenever the map had a join candidate: the baseline refinement inside `join_doubles` had already pruned and moved everything, so the final report's `rms_before_mm` looked good and `pruned` was 0 (second reader: over 96 mixed turntable captures dev flags 66, the branch 16) | `join_doubles` returns its baseline `RefineReport`; `refine_map` takes `rms_before_mm` from it and adds its `pruned`; weak entries left out get their own field `RefineReport::weak_left_out`, not counted in the number `doubtful()` uses; joined entries are not counted as pruned |
+| map-code-9 (medium) | pruning weak entries also removed right stickers and told the wrong reason: 4 of 5 right stickers measured with 0.15 mm noise removed although the map is right to 0.03 mm; a short capture (each sticker seen 4 times) lost all 20 entries and the app said "0 markers were seen in at least two frames" | residual limit is now `max(OUTLIER_MIN_MM, OUTLIER_MEDIANS x map median)` (0.3 mm floor, was bare `3 x map median`); count limit follows the capture length, `(frames/10).clamp(2, 5)` (was fixed 5); pruning is skipped when fewer than `MIN_MAP_MARKERS` (4) entries would remain; app texts name the real reason, the save message says how many weak stickers were left out |
+
+New tests: `many_doubles_join_without_a_stale_index_panic` (2, 3 and 4 doubles, last in the
+list and interleaved with other stickers, seeds 41-44; reproduced the exact panic on the old
+code), `a_candidate_pair_does_not_lose_the_doubtful_warning` (12 good + 20 seen-once entries
+with a 9 mm neighbour pair that is not joined; the full path must give the same `rms_before`,
+`pruned` and `doubtful` as plain `refine_core`; fails on the old code with pruned 0 vs 20),
+`a_right_map_keeps_its_slightly_noisier_stickers`, `a_short_capture_keeps_its_stickers`,
+`the_weak_pruning_is_skipped_when_too_few_entries_would_remain` (all three fail on the old
+pruning). The old test `weak_entries_are_left_out_of_the_stored_map` now asserts
+`weak_left_out == 1` and `pruned == 0` (the review-mandated field split, not a loosened
+check); two safety-net tests had their scenes updated to the new premises (60 frames so the
+count limit is 5; 5 good entries so the skip-below-4 does not apply) with the same criteria.
+
+### What got worse (measured, honest)
+
+The prescribed residual floor of map-code-9 lets one more wrong entry through in one
+measuring case, isolated by hybrid builds (same everything, only the residual limit
+differs): **orbit-0.02 seed 3, worst entry error 0.093 -> 0.272 mm**. The wrong entry's
+median residual sits in (0.15, 0.3] mm: the old `3 x map median` rule removed it, the new
+`max(0.3, 4 x median)` floor keeps it. The second reader prescribed this exact formula
+knowing it lets through more wrong entries (their measurement: 201 vs 176 in mixed
+turntable captures) — the formula stays, but the regression is flagged here for the merge
+decision. It is still 3.7x under the 1 mm limit, and no other case changed.
+
+### Measuring example after all three fixes (seeds 1-8)
+
+| cases | lost frames | worst entry error |
+|---|---|---|
+| normal speed, seeds 1-8 | 46 (5+3+4+10+4+5+8+7), unchanged | 0.094-0.103 mm, unchanged |
+| orbits, seeds 1-8 | 212 (target at most 214; orbit-0.02: 51, orbit-0.035: 161) | 0.085-0.127 mm except orbit-0.02 seed 3: 0.272 mm (see above) |
+
+The gain stays (dev: 112 normal / 484 orbits). Doubles 0 everywhere, off = 0 everywhere.
+
+### Tests (run on this branch, `--release -j 4`, `-- --skip discovery`)
+
+| command | result |
+|---|---|
+| `cargo test --release -p scancraft-markers -- --skip discovery` | exit 0; 124 passed + 1 integration, 0 failed, 2 ignored |
+| `cargo test --release -p scancraft-pipeline -- --skip discovery` | exit 0; 158 passed, 0 failed, 23 ignored |
+| `cargo test --release -p scancraft --bin scancraft marker` | exit 0; 34 passed, 0 failed, 2 ignored (no test asserted the old message texts) |
+| `cargo check --release -p scancraft --tests` | exit 0 (warnings only) |
+
+Not covered: the second reader's mixed-turntable flag rate (66 vs 16 of 96) was not
+re-measured here; the fix follows their prescribed mechanism (baseline report + separate
+weak count) and the unit test pins the report equality. The 0.272 mm regression above is
+the open point for the merge decision.
