@@ -771,6 +771,24 @@ fn a_right_group_is_not_set_aside_for_the_main_parts_own_drift() {
         "{:?}",
         report.groups
     );
+    // One degree off the place it would have been carried to it does not fit there well enough:
+    // that is no excuse for contradicting the main part where it is stored.
+    let (_, frames) = pass_with(Camera::FULL, &bracket(), places(), |i| {
+        turned(if i < 26 { 3.0 * i as f64 / 25.0 } else { 4.0 })
+    });
+    let lost = |carried_quality: f64| {
+        let s = Settings {
+            carried_quality,
+            ..Settings::default()
+        };
+        let report = check(&frames, &s);
+        assert!(report.moved);
+        report.set_aside.iter().filter(|a| **a).count()
+    };
+    assert_eq!(
+        (lost(Settings::default().carried_quality), lost(0.0)),
+        (14, 0)
+    );
     // The same group where it does not belong is.
     let (_, frames) = pass_with(Camera::FULL, &bracket(), places(), |i| {
         turned(if i < 26 { 0.0 } else { 180.0 })
