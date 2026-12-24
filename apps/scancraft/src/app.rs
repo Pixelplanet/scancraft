@@ -3781,6 +3781,7 @@ impl ScanCraftApp {
                 })
                 .collect(),
             capture: None,
+            recovered: Vec::new(),
             solid_keep: self.solid_keep.clone(),
             unread_outputs: self.project.unread.outputs.clone(),
             label: label.to_string(),
@@ -4150,7 +4151,7 @@ impl ScanCraftApp {
         let steps_list = self.history.timeline();
         let done = self.history.done_count();
         let current = self.snapshot("");
-        self.project.seen_passes.extend(current.passes.iter().map(|p| p.id));
+        self.note_seen_passes(steps);
         let Some(target) = self.history.jump(current, steps) else { return };
         let message = if steps < 0 {
             let undone: Vec<&str> = steps_list[(done as isize + steps) as usize..done].iter().rev().map(|s| s.label.as_str()).collect();

@@ -991,6 +991,8 @@ pub struct Snapshot {
     pub camera: Option<scancraft_render::Camera>,
     /// The action is a capture (`app_history.rs`).
     pub capture: Option<CaptureStep>,
+    /// The action is Recover, and these are the passes it made of recordings that were never saved.
+    pub recovered: Vec<u32>,
     /// Tests only: which state this is.
     #[cfg(test)]
     pub summary_for_test: String,
@@ -1018,6 +1020,7 @@ impl Default for Snapshot {
             at: std::time::SystemTime::UNIX_EPOCH,
             camera: None,
             capture: None,
+            recovered: Vec::new(),
             #[cfg(test)]
             summary_for_test: String::new(),
         }
@@ -1151,6 +1154,7 @@ impl History {
                 current.label = previous.label.clone();
                 current.at = previous.at;
                 current.capture = previous.capture;
+                current.recovered = previous.recovered.clone();
                 self.redo.push(current);
                 current = previous;
             } else {
@@ -1158,6 +1162,7 @@ impl History {
                 current.label = next.label.clone();
                 current.at = next.at;
                 current.capture = next.capture;
+                current.recovered = next.recovered.clone();
                 self.undo.push(current);
                 current = next;
             }

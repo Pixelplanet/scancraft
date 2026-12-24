@@ -1061,10 +1061,14 @@ impl ScanCraftApp {
         };
         // One undo step for a saved project's passes. Not for a folder a crash left: closing the tab
         // after an Undo would delete a recording that is nowhere else.
-        let first = r.recovered.is_empty() && matches!(r.from, Source::Project(_));
+        let undoable = matches!(r.from, Source::Project(_));
+        let first = r.recovered.is_empty() && undoable;
         r.recovered.push(id);
         if first {
             self.record(self.snapshot("Recover"));
+        }
+        if undoable {
+            self.history.note_recovered(id);
         }
         let g = self.generation();
         let mut meta = result.meta(&input.meta);

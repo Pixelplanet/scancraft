@@ -18,6 +18,71 @@ fn open(app: &mut ScanCraftApp, folder: &std::path::Path) {
     assert!(!app.passes.is_empty(), "{}", app.status);
 }
 
+/// The project file's list of deleted passes.
+fn deleted_on_disk(folder: &std::path::Path) -> Vec<u32> {
+    let file = scancraft_io::project::locate(folder).unwrap().file;
+    scancraft_io::project::read_project_file(&file).unwrap().deleted_passes()
+}
+
+/// Taking Recover back is not deleting the scan: its recording is one that was never saved again,
+/// also after a save and in the next session. Deleting the recovered pass is.
+#[test]
+fn a_recover_taken_back_leaves_the_recording_never_saved_and_a_deleted_pass_is_deleted() {
+    let dir = temp_dir("combined-recover");
+    let folder = dir.join("Bracket");
+    let mut app = small(&dir);
+    let first = capture_pass(&mut app, features(), 8);
+    recorded(&app, first);
+    saved(&mut app, &folder);
+    let second = capture_pass(&mut app, features(), 12);
+    recorded(&app, second);
+    release(&mut app);
+    app.disconnect();
+    drop(app);
+    let raw = folder.join(scancraft_io::project::raw_path(second));
+    let size = file_len(&raw);
+    assert!(size > 0);
+
+    let mut app = next_app(&dir);
+    open(&mut app, &folder);
+    app.recover_unsaved_passes();
+    wait_for_jobs(&mut app, JOB);
+    assert_eq!(app.passes.len(), 2, "{}", app.status);
+    app.undo();
+    assert_eq!(app.unsaved_pass_folders(), [second], "the scan counts as deleted after an Undo of Recover");
+    saved(&mut app, &folder);
+    assert!(deleted_on_disk(&folder).is_empty(), "{:?}", deleted_on_disk(&folder));
+    release(&mut app);
+    drop(app);
+
+    // The next session offers it again. Recovered and then deleted, it is deleted.
+    let mut app = next_app(&dir);
+    open(&mut app, &folder);
+    assert!(app.toast_action.is_some_and(|a| a.label() == "Recover"), "{}", app.status);
+    app.recover_unsaved_passes();
+    wait_for_jobs(&mut app, JOB);
+    app.delete_pass(second);
+    let gone = |app: &ScanCraftApp| app.unsaved_pass_folders().is_empty() && app.deleted_passes() == [second];
+    let never_saved = |app: &ScanCraftApp| app.unsaved_pass_folders() == [second] && app.deleted_passes().is_empty();
+    assert!(gone(&app));
+    // Step by step and in one jump, back and forth.
+    app.undo();
+    app.undo();
+    assert!(never_saved(&app));
+    app.redo();
+    app.redo();
+    assert!(gone(&app));
+    let done = app.history.done_count();
+    app.jump_to_step(done - 2);
+    assert!(never_saved(&app));
+    app.jump_to_step(done);
+    assert!(gone(&app));
+    saved(&mut app, &folder);
+    assert_eq!((deleted_on_disk(&folder), file_len(&raw)), (vec![second], size));
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What the user decided about a pass: where it lies and how sure that is, its part in Merge, the
 /// object, the table cut.
 fn decided(app: &ScanCraftApp, id: u32) -> String {

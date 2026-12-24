@@ -96,6 +96,21 @@ impl History {
         list.iter().rev().take(steps.unsigned_abs()).filter_map(|s| s.capture).collect()
     }
 
+    /// Notes that the newest step (Recover) made pass `pass`.
+    pub fn note_recovered(&mut self, pass: u32) {
+        if let Some(s) = self.undo.last_mut() {
+            s.recovered.push(pass);
+        }
+    }
+
+    /// The passes of the states between the current one and the one `steps` away, that one
+    /// included, and the passes Recover made on the way.
+    fn passes_crossed(&self, steps: isize) -> (Vec<u32>, Vec<u32>) {
+        let list = if steps < 0 { &self.undo } else { &self.redo };
+        let crossed = list.iter().rev().take(steps.unsigned_abs());
+        (crossed.clone().flat_map(|s| s.passes.iter().map(|p| p.id)).collect(), crossed.flat_map(|s| s.recovered.iter().copied()).collect())
+    }
+
     /// What frame `frame` of pass `pass` is in the current state when that state does not know it
     /// (its tracker got the frame later): discarded when a capture after this state added it, else
     /// as in the next state that knows it. `None`: as it is.
@@ -229,6 +244,18 @@ impl ScanCraftApp {
     /// are still being worked in.
     pub(crate) fn jump_waits(&self, steps: isize) -> bool {
         self.history.captures_crossed(steps).iter().any(|c| self.unfinished(c.pass))
+    }
+
+    /// Before a jump of `steps`: the passes it goes over were in the project, so one that is gone
+    /// afterwards is a deleted pass (`deleted_passes`). Not so a pass Recover made when Recover is
+    /// undone: that is a recording that was never saved again, to be offered and kept.
+    pub(crate) fn note_seen_passes(&mut self, steps: isize) {
+        let (passed, recovered) = self.history.passes_crossed(steps);
+        let seen = &mut self.project.seen_passes;
+        seen.extend(self.passes.iter().map(|p| p.id).chain(passed));
+        if steps < 0 {
+            seen.retain(|id| !recovered.contains(id));
+        }
     }
 
     /// What a jump over captures does with them, to add to its message.
