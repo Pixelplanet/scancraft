@@ -1550,7 +1550,7 @@ fn cg_sht_s2_joint() {
 /// else, it gives the same poses (`cg_the_truth_as_start_changes_nothing`). What is left is
 /// about 1 % of the turn, which only recognising an earlier view (loop closure) could take out.
 #[test]
-#[ignore = "known limit: the turn is read 1 % short (SC2 1.04 deg / 2.8 mm after 120 deg, SC3 3.7 deg / 11.7 mm after 390 deg); there is no loop closure"]
+#[ignore = "known limit: the turn is read 1 % short (SC2 1.17 deg / 3.1 mm after 120 deg, SC3 3.2 deg / 9.9 mm after 390 deg); there is no loop closure"]
 fn cg_s2_plan_error_bounds() {
     for spec in [sc2(480), sc3(520)] {
         let run = run_scene(&spec, &joint());
