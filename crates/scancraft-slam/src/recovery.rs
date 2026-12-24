@@ -12,11 +12,14 @@ use std::collections::VecDeque;
 /// with a second check: handheld [`OFF_PLANE_SHARE`] (without it a recording came back 92 degrees
 /// off), on a turntable [`RETURN_TURN`] (without it 180 degrees off).
 const RETURN_RESIDUAL: f32 = std::f32::consts::SQRT_2;
-/// Turntable: such a return must have turned between these shares of what the platter would have
-/// turned at the rate before the loss (plus [`TURN_SLACK_DEG`]). A veto only: it never places a
-/// frame, but shape alone cannot tell the sides of a box or a jar apart once the true side is one
-/// the pass has not seen.
-const RETURN_TURN: (f32, f32) = (0.5, 1.5);
+/// Turntable: how far such a return may be from where the platter would be at the rate before the
+/// loss: this share of the turn (plus [`TURN_SLACK_DEG`]), and never more than
+/// [`RETURN_TURN_MAX_DEG`]. A veto only: it never places a frame, but shape alone cannot tell the
+/// sides of a box or a jar apart once the true side is one the pass has not seen.
+const RETURN_TURN: f32 = 0.5;
+/// The sides of a box are 90 degrees apart; less than that by [`TURN_SLACK_DEG`]. Without it a
+/// loss of 39 seconds came back 91 degrees off.
+const RETURN_TURN_MAX_DEG: f32 = 75.;
 /// Handheld: share of the points off the frame's largest flat piece that such a return must
 /// explain, the same half that [`TrackerConfig::relocalize_min_inlier_ratio`] asks of the whole
 /// frame.
@@ -695,9 +698,9 @@ impl Tracker {
         let step = pose.rotation * last.rotation.inverse();
         let angle = 2. * step.xyz().dot(axis).atan2(step.w);
         let angle = angle.to_degrees().rem_euclid(360.);
-        let low = RETURN_TURN.0 * expected - TURN_SLACK_DEG;
-        let high = RETURN_TURN.1 * expected + TURN_SLACK_DEG;
-        !(-1..=(high / 360.) as i32).any(|k| (low..=high).contains(&(angle + 360. * k as f32)))
+        let reach = (RETURN_TURN * expected + TURN_SLACK_DEG).min(RETURN_TURN_MAX_DEG);
+        let off = (angle - expected).rem_euclid(360.);
+        off.min(360. - off) > reach
     }
 
     /// [`Self::same_fit`] for two frames: per 100 ms, at most twice as far.
@@ -870,6 +873,10 @@ mod tests {
         assert!(
             !refused(180., 36) && refused(0., 36),
             "half a turn on, the opposite side looks like the last view"
+        );
+        assert!(
+            refused(90., 36) && refused(270., 36) && !refused(110., 36),
+            "however long the loss, never the next side of a box"
         );
         assert!(!refused(0., 72), "a whole turn");
         t.set_turntable_turn_limit(false);
