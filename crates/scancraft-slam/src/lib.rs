@@ -1795,17 +1795,18 @@ impl Tracker {
             .is_some_and(|((ms,_),now)| now.saturating_sub(ms)>STALE_POSE_MS);
         if !stale_gap { self.returns.clear_pending(); }
         if let Some(view) = gap_depth {
-            let mut refusal = recovery::Refusal::default();
-            let found = self.recover_gap(&source, &target, view, &mut refusal);
-            let decision = if stale_gap {
-                self.choose_return(&oriented, &source, view.0, &mut refusal)
-            } else { found };
-            let Some((r, c)) = decision else {
-                self.last_fit.loss_reason = Some(refusal.reason);
-                let mut status = self.reject_registration(refusal.inliers, refusal.rmse, refusal.conflict);
+            let mut search = self.recover_gap(&source, &target, view);
+            let found = if stale_gap {
+                self.choose_return(&oriented, &source, view.0, &mut search)
+            } else {
+                search.places.first().copied()
+            };
+            let Some(recovery::Fit { result: r, conflict: c, .. }) = found else {
+                self.last_fit.loss_reason = Some(search.reason);
+                let mut status = self.reject_registration(search.inliers, search.rmse, search.conflict);
                 // A unique place is tentative. Keep the tracker's own pose at
                 // the last accepted view until movement confirms the return.
-                status.relocalized = refusal.reason == "waiting_for_movement";
+                status.relocalized = search.reason == "waiting_for_movement";
                 return status;
             };
             // Turntable recovery-only frames already withhold fusion. A

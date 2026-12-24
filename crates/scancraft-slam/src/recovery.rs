@@ -1,23 +1,33 @@
-//! Geometry-only return search. Device time proposes starts, never votes for one.
+//! Finding the place again after missing or lost frames, from the surface alone (Feature passes;
+//! [`Tracker::geometry_motion`]). Times and recent poses only propose where to start the search;
+//! which place is taken is decided by the surface.
 use super::*;
 use point_to_plane::AlignResult;
 use std::collections::VecDeque;
 
-/// Turntable passes: residual a stale return may have over the pass's own fence. Consecutive
-/// frames share their viewing direction and with it most of their depth error; after a gap the
-/// frame and the model saw the surface from different directions. Two independent errors double
-/// the variance. Handheld passes keep the plain fence: they have no second check like
-/// [`RETURN_TURN`], and with the wider one a recording came back 92 degrees off.
+/// Residual a return after more than [`STALE_POSE_MS`] may have over the pass's own fence
+/// ([`Returns::limit`]). Consecutive frames share their viewing direction and with it most of
+/// their depth error; after a loss the frame and the model saw the surface from different
+/// directions. Two independent errors double the variance. The wider fence is safe only together
+/// with a second check: handheld [`OFF_PLANE_SHARE`] (without it a recording came back 92 degrees
+/// off), on a turntable [`RETURN_TURN`] (without it 180 degrees off).
 const RETURN_RESIDUAL: f32 = std::f32::consts::SQRT_2;
-/// Turntable passes: a stale return must have turned between these shares of what the platter
-/// would have turned at the rate before the loss (plus [`TURN_SLACK_DEG`]). A veto only: it never
-/// places a frame, but shape alone cannot tell the sides of a box or a jar apart once the true
-/// side is one the pass has not seen.
+/// Turntable: such a return must have turned between these shares of what the platter would have
+/// turned at the rate before the loss (plus [`TURN_SLACK_DEG`]). A veto only: it never places a
+/// frame, but shape alone cannot tell the sides of a box or a jar apart once the true side is one
+/// the pass has not seen.
 const RETURN_TURN: (f32, f32) = (0.5, 1.5);
-/// Accepted poses kept for the timed starts, and distinct places refined per stale frame.
+/// Handheld: share of the points off the frame's largest flat piece that such a return must
+/// explain, the same half that [`TrackerConfig::relocalize_min_inlier_ratio`] asks of the whole
+/// frame.
+const OFF_PLANE_SHARE: f32 = 0.5;
+/// Accepted poses kept for the timed starts.
 const POSE_HISTORY: usize = 64;
-const RETURN_PLACES: usize = 5;
+/// Distinct places refined with the whole frame after more than [`STALE_POSE_MS`]: handheld,
+/// turntable. A round part has several nearly equal turns next to the true one.
+const RETURN_PLACES: (usize, usize) = (3, 5);
 
+/// The last accepted poses with their device times.
 #[derive(Default)]
 pub(super) struct History(VecDeque<(u64, Transform)>);
 
@@ -122,13 +132,6 @@ pub(super) fn evidence(r: &AlignResult, conflict: f32, noise: f32) -> f32 {
     r.inlier_ratio / (1. + (r.rmse_mm / noise).powi(2)) - conflict
 }
 
-/// Share of the points off the frame's largest flat piece that a far handheld return must explain:
-/// the same half that [`TrackerConfig::relocalize_min_inlier_ratio`] asks of the whole frame.
-const OFF_PLANE_SHARE: f32 = 0.5;
-/// How far above the residual fence of the pass's last frames such a return may lie. True returns
-/// show other parts from other sides and were measured up to 1.13 times the fence.
-const RETURN_FENCE: f32 = 1.5;
-
 /// The frame without its largest flat piece (a table top, a wall, the lid of a box). A plane fits
 /// a plane anywhere along it and turned any way about its normal, so however many of its points
 /// match, they say nothing about the place: only the points returned here can. `band` is the
@@ -138,20 +141,37 @@ fn off_plane(source: &[(Vec3, Vec3)], band: f32) -> Vec<(Vec3, Vec3)> {
     // frame, judged on 800 points, find any plane worth the name.
     let step = source.len().div_ceil(200).max(1);
     let judged = source.len().div_ceil(800).max(1);
-    let near = |(p, n): (Vec3, Vec3), (q, m): (Vec3, Vec3)| n.dot(q - p).abs() < band && m.dot(n) > 0.9;
-    let Some((p, n)) = source
-        .iter()
-        .step_by(step)
-        .copied()
-        .max_by_key(|&c| source.iter().step_by(judged).filter(|&&q| near(c, q)).count())
-    else {
+    let near =
+        |(p, n): (Vec3, Vec3), (q, m): (Vec3, Vec3)| n.dot(q - p).abs() < band && m.dot(n) > 0.9;
+    let Some((p, n)) = source.iter().step_by(step).copied().max_by_key(|&c| {
+        source
+            .iter()
+            .step_by(judged)
+            .filter(|&&q| near(c, q))
+            .count()
+    }) else {
         return Vec::new();
     };
-    source.iter().filter(|(q, _)| n.dot(*q - p).abs() > band).copied().collect()
+    source
+        .iter()
+        .filter(|(q, _)| n.dot(*q - p).abs() > band)
+        .copied()
+        .collect()
 }
 
-pub(super) struct Refusal {
-    places: Vec<Fit>,
+/// A full fit that passed every check.
+#[derive(Clone, Copy)]
+pub(super) struct Fit {
+    pub result: AlignResult,
+    pub conflict: f32,
+    score: f32,
+}
+
+/// What the search of one frame found: the places the frame fits, best first, and for the log the
+/// best fit that was refused and why.
+pub(super) struct Search {
+    pub places: Vec<Fit>,
+    /// Handheld: every full fit with enough support, accepted or not.
     near: Vec<Transform>,
     pub reason: &'static str,
     pub inliers: usize,
@@ -159,7 +179,7 @@ pub(super) struct Refusal {
     pub conflict: f32,
 }
 
-impl Default for Refusal {
+impl Default for Search {
     fn default() -> Self {
         Self {
             places: Vec::new(),
@@ -172,16 +192,12 @@ impl Default for Refusal {
     }
 }
 
-impl Refusal {
-    fn set(&mut self, fit: &AlignResult, conflict: f32, reason: &'static str) {
-        *self = Self {
-            places: std::mem::take(&mut self.places),
-            near: std::mem::take(&mut self.near),
-            reason,
-            inliers: fit.inliers,
-            rmse: fit.rmse_mm,
-            conflict,
-        };
+impl Search {
+    fn refuse(&mut self, fit: &AlignResult, conflict: f32, reason: &'static str) {
+        self.reason = reason;
+        self.inliers = fit.inliers;
+        self.rmse = fit.rmse_mm;
+        self.conflict = conflict;
     }
 }
 
@@ -276,17 +292,24 @@ impl Tracker {
         true
     }
 
-    pub(super) fn recover_gap(
+    /// Whether the scanner can be at `pose` now: not faster than a hand or the platter moves, and
+    /// not against the IMU or the colour.
+    fn reachable(&self, pose: &Transform, now: u64, stale: bool) -> bool {
+        !self.quick_jump(pose)
+            && !(stale && self.turned_unlike_platter(pose, now))
+            && self.imu_consistent(pose)
+            && self.colour_consistent(pose)
+    }
+
+    /// Where the search starts: the last pose, the places of the last lost frame, the motion
+    /// before the loss carried on to `now`, and stored views (another group on every lost frame).
+    fn gap_starts(
         &self,
         source: &[(Vec3, Vec3)],
-        target: &PlaneTarget,
-        depth: (&DepthMap, PinholeIntrinsics),
-        refusal: &mut Refusal,
-    ) -> Option<(AlignResult, f32)> {
-        let _span = scancraft_core::prof::span("slam.gap");
-        let (ms, last) = self.last_accepted?;
-        let now = self.frame_time_ms?;
-        let stale = now.saturating_sub(ms) > STALE_POSE_MS;
+        last: Transform,
+        now: u64,
+        stale: bool,
+    ) -> Vec<Transform> {
         let mut starts = vec![last];
         if stale {
             starts.extend(self.returns.places.iter().map(|p| p.last));
@@ -294,8 +317,7 @@ impl Tracker {
         }
         starts.extend(self.recent.predict(now, 2));
         starts.extend(self.recent.predict(now, MIN_SUPPORT_HISTORY));
-        let turntable = stale && self.turn_history.is_some();
-        if turntable {
+        if stale && self.turn_history.is_some() {
             // Eight frames are a third of a second: over a gap of five their noise grows to
             // several degrees, and a round part then settles beside the true turn.
             starts.extend(self.recent.predict(now, POSE_HISTORY));
@@ -304,254 +326,229 @@ impl Tracker {
         if self.unconfirmed.is_some() {
             starts.push(self.current_pose);
         }
-        if stale || self.lost_frames != 0 {
-            if self.lost_frames == 0 || self.latest_imu.is_some() {
-                starts.extend(self.relocalization_guesses(source).into_iter().map(|g| g.0));
-            } else {
-                starts.extend(self.keyframe_guesses(source, self.lost_frames));
-            }
+        if self.lost_frames != 0 && self.latest_imu.is_none() {
+            starts.extend(self.keyframe_guesses(source, self.lost_frames));
+        } else if stale || self.lost_frames != 0 {
+            starts.extend(self.relocalization_guesses(source).into_iter().map(|g| g.0));
         }
+        starts
+    }
 
-        // A stratified sample bounds work on dense depth maps. At 400
-        // points a support fraction has at most 2.5 percentage points SE.
+    /// Searches the place of a frame that comes after missing or lost ones: many starts on a
+    /// sample of the frame, then the best distinct places with the whole frame.
+    pub(super) fn recover_gap(
+        &self,
+        source: &[(Vec3, Vec3)],
+        target: &PlaneTarget,
+        depth: (&DepthMap, PinholeIntrinsics),
+    ) -> Search {
+        let _span = scancraft_core::prof::span("slam.gap");
+        let mut search = Search::default();
+        let (Some((then, last)), Some(now), Some(&gate)) = (
+            self.last_accepted,
+            self.frame_time_ms,
+            self.config.gates_mm.last(),
+        ) else {
+            return search;
+        };
+        let elapsed = now.saturating_sub(then);
+        let stale = elapsed > STALE_POSE_MS;
+        let turntable = self.turn_history.is_some();
+        let settled = |points: &[(Vec3, Vec3)], start| {
+            let iterations = self.config.iterations_per_gate;
+            point_to_plane::settled(points, target, start, &self.config.gates_mm, iterations)
+        };
+        let conflict_at = |pose: &Transform| self.visibility_conflict(pose, depth.0, depth.1);
+
+        // At 400 points a share has a standard error of at most 2.5 percent.
         let sample: Vec<_> = source
             .iter()
             .step_by(source.len().div_ceil(400).max(1))
             .copied()
             .collect();
         let noise = self.config.max_rmse_mm.max(f32::EPSILON);
-        // On very clean surfaces the recent scatter can be smaller
-        // than rounding a single depth sample. One uniform quantization
-        // bin has sigma = width / sqrt(12). Keep the same three-sigma
-        // fence but do not claim precision below that measurement.
+        // On very clean surfaces the recent scatter can be smaller than the rounding of a depth
+        // sample (one step, uniform: sigma = step / sqrt(12)). Do not claim more than that.
         let rounding = 3. * depth.0.scale_mm / 12_f32.sqrt();
-        let fence = if turntable {
-            self.returns.limit().max(rounding) * RETURN_RESIDUAL
-        } else {
-            (self.returns.limit() * if stale { RETURN_FENCE } else { 1. }).max(rounding)
+        let fence = self.returns.limit().max(rounding) * RETURN_RESIDUAL;
+        let max_rmse = if stale { fence.min(noise) } else { noise };
+        // Turntable places are ranked on the pass's own residual: on the 1 mm ceiling a fit at
+        // twice the usual residual loses almost nothing. Handheld a slide along a flat table fits
+        // smoother than the true place, so the residual must not rank there.
+        let scale = if turntable { max_rmse } else { noise };
+        // A handheld scanner that comes back after more than a second may be anywhere: the table
+        // alone then fits hundreds of millimetres away as well as in the right place. The same
+        // after a shorter loss when the step is large (a recording came back 18 degrees off after
+        // 0.66 s). Next to the last pose a close-up may be flat. Turntable passes see a cropped
+        // part from a fixed camera: there the rule cannot see a part turned by half and refused
+        // right places.
+        let anywhere = stale && !turntable;
+        let needs_shape = |pose: &Transform| {
+            anywhere || (!turntable && self.lost_frames > 0 && large_pose_step(&last, pose))
         };
-        // Places are ranked on the pass's own residual: on the 1 mm rejection
-        // ceiling a fit at twice the usual residual loses almost nothing.
-        let scale = if turntable { fence.min(noise) } else { noise };
-        let gate = self.config.gates_mm.last().copied()?;
-        let mut fits = Vec::new();
+        let shape = if !turntable && (stale || self.lost_frames > 0) {
+            off_plane(source, 2. * gate)
+        } else {
+            Vec::new()
+        };
+        let shape_share =
+            |points: &[(Vec3, Vec3)], pose| align(points, target, pose, &[gate], 0).inlier_ratio;
+        let sample_shape = if anywhere {
+            off_plane(&sample, 2. * gate)
+        } else {
+            Vec::new()
+        };
         let views = if stale {
             self.older_views()
         } else {
             Vec::new()
         };
-        // A handheld scanner that comes back after more than a second may be anywhere: the table
-        // alone then fits hundreds of millimetres away as well as in the right place. Turntable
-        // passes see a cropped part from a fixed camera and keep the narrow residual fence below.
-        let anywhere = stale && self.turn_history.is_none();
-        // The table slides just as well after a short loss (a recording came back 18 degrees off
-        // after 0.66 s), so a far step asks the points off it there too. Next to the last pose a
-        // close-up may be flat.
-        let off_table = |fit: &Transform| {
-            anywhere || (self.turn_history.is_none() && self.lost_frames > 0 && large_pose_step(&last, fit))
+        // Share of the sample at places an older view looked through.
+        let seen_through = |pose: &Transform| {
+            let through = sample.iter().filter(|(p, _)| {
+                let world = pose.transform_point3(*p);
+                views
+                    .iter()
+                    .any(|(inv, view)| view.sees_through(inv.transform_point3(world), 4. * gate))
+            });
+            through.count() as f32 / sample.len() as f32
         };
-        let sample_off = if anywhere { off_plane(&sample, 2. * gate) } else { Vec::new() };
-        // Use the entire gate pyramid, even for a sparse sample. If no
-        // start explains the sample, retry from stored camera positions
-        // (without centroid translation) and a different group of views.
-        let mut tried = Vec::new();
-        for stage in 0..2 {
-            if stage == 1 {
-                if !fits.is_empty() {
-                    break;
-                }
-                starts = self.keyframe_guesses(source, self.lost_frames + 1);
+
+        // If no start explains the sample, start again from other stored views, also from the
+        // camera positions themselves.
+        let mut fits = Vec::new();
+        let mut tried: Vec<Transform> = Vec::new();
+        for retry in [false, true] {
+            let starts = if !retry {
+                self.gap_starts(source, last, now, stale)
+            } else if fits.is_empty() {
+                let views = self
+                    .keyframes
+                    .iter()
+                    .rev()
+                    .filter(|k| k.keyframe && !k.discarded);
+                let mut starts = self.keyframe_guesses(source, self.lost_frames + 1);
                 starts.extend(
-                    self.keyframes
-                        .iter()
-                        .rev()
-                        .filter(|k| k.keyframe && !k.discarded)
+                    views
                         .take(self.config.relocalize_candidates)
                         .map(|k| k.pose),
                 );
-            }
-            for start in starts.drain(..) {
-                if tried.iter().any(|p: &Transform| {
+                starts
+            } else {
+                break;
+            };
+            for start in starts {
+                if tried.iter().any(|p| {
                     p.translation.distance(start.translation) < 0.1 * gate
                         && p.rotation.angle_between(start.rotation) < 1e-4
                 }) {
                     continue;
                 }
                 tried.push(start);
-                let fit = point_to_plane::settled(
-                    &sample,
-                    target,
-                    start,
-                    &self.config.gates_mm,
-                    self.config.iterations_per_gate,
-                );
-                if fit.inliers > refusal.inliers {
-                    refusal.set(
-                        &fit,
-                        self.visibility_conflict(&fit.pose, depth.0, depth.1),
-                        "no_fit",
-                    );
-                }
-                if fit.inlier_ratio < self.config.min_inlier_ratio
-                    || fit.rmse_mm > noise
-                    || self.quick_jump(&fit.pose)
-                    || (stale && self.turned_unlike_platter(&fit.pose, now))
-                    || !self.imu_consistent(&fit.pose)
-                    || !self.colour_consistent(&fit.pose)
-                {
+                let fit = settled(&sample, start);
+                let fits_here = fit.inlier_ratio >= self.config.min_inlier_ratio
+                    && fit.rmse_mm <= noise
+                    && self.reachable(&fit.pose, now, stale);
+                let best_refused = fit.inliers > search.inliers;
+                if !fits_here && !best_refused {
                     continue;
                 }
-                let conflict = self.visibility_conflict(&fit.pose, depth.0, depth.1);
-                let reverse = if views.is_empty() {
-                    0.
-                } else {
-                    let contradictions = sample
-                        .iter()
-                        .filter(|(p, _)| {
-                            let world = fit.pose.transform_point3(*p);
-                            views.iter().any(|(inv, view)| {
-                                view.sees_through(inv.transform_point3(world), 4. * gate)
-                            })
-                        })
-                        .count();
-                    contradictions as f32 / sample.len() as f32
-                };
-                // Rank by what tells places apart, so that a slide along the table neither takes
-                // one of the few full fits nor swallows a better place next to it.
-                let ranked = if sample_off.is_empty() {
-                    fit
-                } else {
-                    let off = align(&sample_off, target, fit.pose, &[gate], 0).inlier_ratio;
-                    AlignResult { inlier_ratio: off.min(fit.inlier_ratio), ..fit }
-                };
-                fits.push((evidence(&ranked, conflict.max(reverse), scale), fit, reverse));
+                let conflict = conflict_at(&fit.pose);
+                if best_refused {
+                    search.refuse(&fit, conflict, "no_fit");
+                }
+                if fits_here {
+                    let conflict = conflict.max(seen_through(&fit.pose));
+                    // Rank by what tells places apart, so that a slide along the table neither
+                    // takes one of the few full fits nor swallows a better place next to it.
+                    let mut ranked = fit;
+                    if !sample_shape.is_empty() {
+                        ranked.inlier_ratio = ranked
+                            .inlier_ratio
+                            .min(shape_share(&sample_shape, fit.pose));
+                    }
+                    fits.push((evidence(&ranked, conflict, scale), fit));
+                }
             }
         }
         fits.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let &(score, best, _) = fits.first()?;
-        refusal.set(
-            &best,
-            self.visibility_conflict(&best.pose, depth.0, depth.1),
-            "ambiguous",
-        );
-        // Never allow multiple starts converging to the same basin to
-        // outvote a distinct explanation. Two standard errors at p=0.5.
+        let Some(&(score, best)) = fits.first() else {
+            return search;
+        };
+        // Two standard errors at one half. Several starts that end in one place count once.
         let uncertainty = 1. / (sample.len() as f32).sqrt();
         if !stale
-            && fits.iter().skip(1).any(|(s, fit, _)| {
-                score - s <= uncertainty && !self.same_fit(&best.pose, &fit.pose)
-            })
+            && fits
+                .iter()
+                .any(|(s, fit)| score - s <= uncertainty && !self.same_fit(&best.pose, &fit.pose))
         {
-            return None;
+            search.refuse(&best, conflict_at(&best.pose), "ambiguous");
+            return search;
         }
-        let source_off = if self.turn_history.is_none() { off_plane(source, 2. * gate) } else { Vec::new() };
+
+        let places = match (stale, turntable) {
+            (false, _) => 1,
+            (true, false) => RETURN_PLACES.0,
+            (true, true) => RETURN_PLACES.1,
+        };
         let mut refined: Vec<Transform> = Vec::new();
-        for (_, best, reverse) in fits {
-            if !refined.is_empty() && (!stale || refined.len() == if turntable { RETURN_PLACES } else { 3 }) {
+        for (_, sparse) in fits {
+            if refined.len() == places {
                 break;
             }
-            if refined.iter().any(|p| self.same_fit(p, &best.pose)) {
+            if refined.iter().any(|p| self.same_fit(p, &sparse.pose)) {
                 continue;
             }
-            refined.push(best.pose);
-            let fit = point_to_plane::settled(
-                source,
-                target,
-                best.pose,
-                &self.config.gates_mm,
-                self.config.iterations_per_gate,
-            );
-            let c = self.visibility_conflict(&fit.pose, depth.0, depth.1);
-            if refusal.places.is_empty()
-                && (refusal.reason == "ambiguous" || fit.inliers >= refusal.inliers)
-            {
-                refusal.set(&fit, c.max(reverse), "conflict");
-            }
-            // The residual hardly judges a handheld return: a slide along a flat table fits smoother
-            // than the true place, which also has edges and parts in view. The wide fence only keeps
-            // out rough fits, which would stand beside the true place as rivals.
-            if off_table(&fit.pose) {
-                if fit.inlier_ratio >= self.config.relocalize_min_inlier_ratio && fit.rmse_mm <= noise {
-                    refusal.near.push(fit.pose);
-                }
-                let off = align(&source_off, target, fit.pose, &[gate], 0);
-                if source_off.len() < MIN_ALIGN_SURFELS || off.inlier_ratio < OFF_PLANE_SHARE {
-                    if refusal.places.is_empty() {
-                        refusal.reason = "flat";
-                    }
-                    continue;
-                }
-            }
-            if stale && fit.rmse_mm > fence {
-                if refusal.places.is_empty() {
-                    refusal.reason = "residual";
-                }
-                continue;
-            }
-            if c.max(reverse) > self.return_conflict_limit(now.saturating_sub(ms), sample.len()) {
-                continue;
+            refined.push(sparse.pose);
+            let fit = settled(source, sparse.pose);
+            let conflict = conflict_at(&fit.pose);
+            let contradicted = conflict.max(seen_through(&fit.pose));
+            let enough = fit.inlier_ratio
+                >= self
+                    .config
+                    .relocalize_min_inlier_ratio
+                    .max(self.config.min_inlier_ratio);
+            if anywhere && enough && fit.rmse_mm <= noise {
+                search.near.push(fit.pose);
             }
             let floor = if large_pose_step(&last, &fit.pose) {
                 self.registration_limit.max(self.reference_limit())
             } else {
                 self.registration_limit
             };
-            let reason = if fit.inliers < floor
-                || fit.inlier_ratio < self.config.relocalize_min_inlier_ratio
+            let reason = if needs_shape(&fit.pose)
+                && (shape.len() < MIN_ALIGN_SURFELS
+                    || shape_share(&shape, fit.pose) < OFF_PLANE_SHARE)
             {
-                "support"
-            } else if c > self.config.relocalize_max_visibility_conflict {
+                "flat"
+            } else if fit.rmse_mm > max_rmse {
+                "residual"
+            } else if contradicted > self.return_conflict_limit(elapsed, sample.len()) {
                 "conflict"
-            } else {
-                "inconsistent"
-            };
-            if fit.inliers < floor
-                || fit.inlier_ratio
-                    < self
-                        .config
-                        .relocalize_min_inlier_ratio
-                        .max(self.config.min_inlier_ratio)
-                || fit.rmse_mm > noise
-                || c > self
-                    .config
-                    .relocalize_max_visibility_conflict
-                    .min(self.config.max_visibility_conflict)
-                || self.quick_jump(&fit.pose)
-                || !self.imu_consistent(&fit.pose)
-                || !self.colour_consistent(&fit.pose)
-                // The full fit passed every gate by itself, wherever the sparse one had stopped.
-                || (!anywhere && !self.same_fit(&best.pose, &fit.pose))
+            } else if fit.inliers < floor || !enough {
+                "support"
+            } else if !self.reachable(&fit.pose, now, stale)
+                // Handheld the full fit passed every check by itself, wherever the sparse one
+                // had stopped.
+                || (!anywhere && !self.same_fit(&sparse.pose, &fit.pose))
                 || (!stale && self.unconfirmed.is_some() && !self.follows_tentative(&fit.pose))
             {
-                if refusal.places.is_empty() {
-                    refusal.reason = reason;
-                }
+                "inconsistent"
+            } else {
+                search.places.push(Fit {
+                    result: fit,
+                    conflict,
+                    score: evidence(&fit, contradicted, scale),
+                });
                 continue;
+            };
+            if refined.len() == 1 || (search.places.is_empty() && fit.inliers >= search.inliers) {
+                search.refuse(&fit, contradicted, reason);
             }
-            refusal.places.push(Fit {
-                result: fit,
-                conflict: c,
-                score: evidence(&fit, c.max(reverse), scale),
-            });
         }
-        refusal.places.sort_by(|a, b| b.score.total_cmp(&a.score));
-        if let Some(first) = refusal.places.first().copied() {
-            // On a partial view the fraction beyond the older map
-            // cannot rule out a second place. Keep every distinct fit
-            // that passed support, visibility and residual checks.
-            Some((first.result, first.conflict))
-        } else {
-            None
-        }
+        search.places.sort_by(|a, b| b.score.total_cmp(&a.score));
+        search
     }
-}
-// Every branch is evaluated against the unchanged pre-loss model.
-// Only the winning branch can reach store_frame.
-#[derive(Clone, Copy)]
-struct Fit {
-    result: AlignResult,
-    conflict: f32,
-    score: f32,
 }
 
 type Points = Vec<(Vec3, Vec3)>;
@@ -670,8 +667,8 @@ impl Tracker {
         oriented: &[(Vec3, Vec3)],
         source: &[(Vec3, Vec3)],
         depth: &DepthMap,
-        refusal: &mut Refusal,
-    ) -> Option<(AlignResult, f32)> {
+        search: &mut Search,
+    ) -> Option<Fit> {
         let now = self.frame_time_ms?;
         let (_, previous) = self.last_accepted?;
         if self
@@ -681,8 +678,8 @@ impl Tracker {
         {
             self.returns.clear_pending();
         }
-        if !refusal.near.is_empty() {
-            self.returns.near = std::mem::take(&mut refusal.near);
+        if !search.near.is_empty() {
+            self.returns.near = std::mem::take(&mut search.near);
         }
         let mut old = std::mem::take(&mut self.returns.places);
         self.returns.last_time = Some(now);
@@ -691,7 +688,7 @@ impl Tracker {
         let mut next = Vec::new();
         let mut winner = None;
         let mut moved = false;
-        for candidate in refusal.places.drain(..) {
+        for candidate in search.places.drain(..) {
             let pose = candidate.result.pose;
             let prior = old.iter().position(|p| self.same_fit(&p.last, &pose));
             let mut place = if let Some(i) = prior {
@@ -736,15 +733,12 @@ impl Tracker {
         self.returns.places = next;
         let winner = winner?;
         if self.returns.places.len() > 1 || !moved {
-            refusal.set(
-                &winner.result,
-                winner.conflict,
-                if self.returns.places.len() > 1 {
-                    "ambiguous"
-                } else {
-                    "waiting_for_movement"
-                },
-            );
+            let reason = if self.returns.places.len() > 1 {
+                "ambiguous"
+            } else {
+                "waiting_for_movement"
+            };
+            search.refuse(&winner.result, winner.conflict, reason);
             return None;
         }
         let mut place = self.returns.places.pop()?;
@@ -756,7 +750,7 @@ impl Tracker {
                 .retain(|(f, _)| !std::sync::Arc::ptr_eq(f, &frame));
         }
         self.returns.ready = place.held;
-        Some((winner.result, winner.conflict))
+        Some(winner)
     }
 
     pub(super) fn release_return(&mut self) {
@@ -821,7 +815,10 @@ mod tests {
         tracker.colour_pose = false;
         tracker.set_external_tracking(true);
         assert!(!tracker.missed_input());
-        tracker.hint = Some(PoseHint { kind: HintKind::Prior, pose: Transform::default() });
+        tracker.hint = Some(PoseHint {
+            kind: HintKind::Prior,
+            pose: Transform::default(),
+        });
         assert!(!tracker.missed_input());
     }
 
@@ -833,20 +830,38 @@ mod tests {
             ..Default::default()
         };
         t.set_turntable_turn_limit(true);
-        assert!(!t.turned_unlike_platter(&at(180.), 5000), "no turn measured yet");
+        assert!(
+            !t.turned_unlike_platter(&at(180.), 5000),
+            "no turn measured yet"
+        );
         for i in 0..30u64 {
             let pose = at(i as f32 * 0.5);
-            t.turn_history.as_mut().unwrap().push_back((i * 100, pose.rotation));
+            t.turn_history
+                .as_mut()
+                .unwrap()
+                .push_back((i * 100, pose.rotation));
             t.last_accepted = Some((i * 100, pose));
         }
         // 5 degrees per second, last seen at 14.5 degrees and 2.9 s.
         let refused = |deg: f32, s: u64| t.turned_unlike_platter(&at(14.5 + deg), 2900 + s * 1000);
-        assert!(!refused(30., 6) && !refused(0., 6) && !refused(45., 6), "slower and faster turns are possible");
-        assert!(refused(-60., 6) && refused(120., 6), "the other faces of a box");
-        assert!(!refused(180., 36) && refused(0., 36), "half a turn on, the opposite side looks like the last view");
+        assert!(
+            !refused(30., 6) && !refused(0., 6) && !refused(45., 6),
+            "slower and faster turns are possible"
+        );
+        assert!(
+            refused(-60., 6) && refused(120., 6),
+            "the other faces of a box"
+        );
+        assert!(
+            !refused(180., 36) && refused(0., 36),
+            "half a turn on, the opposite side looks like the last view"
+        );
         assert!(!refused(0., 72), "a whole turn");
         t.set_turntable_turn_limit(false);
-        assert!(!t.turned_unlike_platter(&at(134.5), 8900), "handheld passes are not limited");
+        assert!(
+            !t.turned_unlike_platter(&at(134.5), 8900),
+            "handheld passes are not limited"
+        );
     }
 
     #[test]
@@ -855,7 +870,11 @@ mod tests {
         let mut previous = None;
         for i in 0..100u64 {
             // Even times until the last frames, which come twice as slowly.
-            let ms = if i < 92 { i * 50 } else { 4550 + (i - 91) * 100 };
+            let ms = if i < 92 {
+                i * 50
+            } else {
+                4550 + (i - 91) * 100
+            };
             let pose = Transform::from_translation(Vec3::X * ms as f32 * 0.01);
             h.push(previous, ms, pose);
             previous = Some((ms, pose));
