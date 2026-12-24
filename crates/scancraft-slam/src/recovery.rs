@@ -592,6 +592,15 @@ impl Tracker {
             }
         }
         search.places.sort_by(|a, b| b.score.total_cmp(&a.score));
+        // Several sparse fits can end in one place with the whole frame.
+        let mut distinct: Vec<Fit> = Vec::new();
+        for fit in std::mem::take(&mut search.places) {
+            let known = |p: &Fit| self.same_fit(&p.result.pose, &fit.result.pose);
+            if !distinct.iter().any(known) {
+                distinct.push(fit);
+            }
+        }
+        search.places = distinct;
         search
     }
 }
@@ -701,8 +710,9 @@ impl Tracker {
 
     /// The places still in question after a frame that fits at `found` (best first): those, each
     /// joined to the place of the frames `before` that lies within reach, then the ones not found
-    /// again. Such a place goes at once when the frame contradicts it (the flag in `before`).
-    /// Otherwise the search may have missed it, or its fit slid into the one next to it.
+    /// again. Two that have run into one count once. A place that is not found goes at once when
+    /// the frame contradicts it (the flag in `before`). Otherwise the search may have missed it, or
+    /// its fit slid into the one next to it.
     pub(super) fn follow_places(
         &self,
         mut before: Vec<(Place, bool)>,
@@ -742,7 +752,10 @@ impl Tracker {
         }
         for (mut place, contradicted) in before {
             place.weak += !found.is_empty() as usize;
-            if !contradicted && place.weak < WEAK_FRAMES {
+            let joined = found
+                .iter()
+                .any(|f| self.same_place(&place, &f.result.pose, now));
+            if !contradicted && !joined && place.weak < WEAK_FRAMES {
                 places.push(place);
             }
         }

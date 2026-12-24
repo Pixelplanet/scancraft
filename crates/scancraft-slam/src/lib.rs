@@ -3463,29 +3463,45 @@ mod tests {
     }
 
 
-    fn depth_without_occluders() -> DepthMap {
+    /// The depth image a scanner at `pose` takes of `scene`: the nearest point in every pixel.
+    fn depth_of(scene: &[(Vec3, Vec3)], pose: &Transform) -> DepthMap {
         let mut depth = wall_depth(false);
         depth.data.fill(0);
+        let (k, inv) = (depth.intrinsics.unwrap(), pose.inverse());
+        for &(p, _) in scene {
+            let q = inv.transform_point3(p);
+            let (u, v) = ((k.fx * q.x / q.y + k.cx).round(), (k.cy - k.fy * q.z / q.y).round());
+            if q.y < 1. || u < 0. || v < 0. || u >= depth.width as f32 || v >= depth.height as f32 {
+                continue;
+            }
+            let pixel = &mut depth.data[v as usize * depth.width as usize + u as usize];
+            let raw = (q.y / depth.scale_mm) as u16;
+            if *pixel == 0 || raw < *pixel {
+                *pixel = raw;
+            }
+        }
         depth
+    }
+
+    /// Registers what a scanner at `pose` sees at `ms`.
+    fn see(t: &mut Tracker, ms: u64, scene: &[(Vec3, Vec3)], pose: &Transform, seed: u32) -> TrackingStatus {
+        t.set_frame_context(ms / 10, ms, false);
+        t.register_with(&observe(scene, pose, seed), Some(&depth_of(scene, pose)), None)
     }
 
     #[test]
     fn recovery_uses_the_elapsed_time_after_tracking_only() {
         let mut t = Tracker::new();
         let shape = scene_wide();
-        let depth = depth_without_occluders();
         for i in 0..9 {
-            t.set_frame_context(i, 50 * i, false);
-            let view = observe(&shape, &at_x(i as f32 * 2.), i as u32);
-            t.register_with(&view, Some(&depth), None);
+            see(&mut t, 50 * i, &shape, &at_x(i as f32 * 2.), i as u32);
         }
         t.set_frame_context(14, 700, false);
-        let status = t.register_recovery(&observe(&shape, &at_x(28.), 14), Some(&depth), None);
+        let status = t.register_recovery(&observe(&shape, &at_x(28.), 14), Some(&depth_of(&shape, &at_x(28.))), None);
         assert_ne!(status.state, TrackingState::Lost);
         let predicted = t.predicted_pose();
         assert!((predicted.translation.x - 30.).abs() < 1., "{predicted:?}");
-        t.set_frame_context(15, 750, false);
-        let next = t.register_with(&observe(&shape, &at_x(30.), 15), Some(&depth), None);
+        let next = see(&mut t, 750, &shape, &at_x(30.), 15);
         assert!(next.current_pose.translation.distance(at_x(30.).translation) < 5.);
         assert!(next.current_pose.rotation.angle_between(Quat::IDENTITY).to_degrees() < 1.);
     }
@@ -3494,7 +3510,6 @@ mod tests {
     fn second_view_after_five_missing_turntable_frames_follows_the_orbit() {
         let mut t = Tracker::new();
         let shape = scene_wide();
-        let depth = depth_without_occluders();
         let centre = Vec3::new(0., 250., 0.);
         let orbit = |i: u64| {
             let rotation = Quat::from_rotation_z((i as f32 * 1.5).to_radians());
@@ -3502,7 +3517,7 @@ mod tests {
         };
         for i in (0..9).chain(14..=15) {
             t.set_frame_context(i, 50 * i, false);
-            let cloud = observe(&shape, &orbit(i), i as u32);
+            let (cloud, depth) = (observe(&shape, &orbit(i), i as u32), depth_of(&shape, &orbit(i)));
             let status = if i == 14 {
                 t.register_recovery(&cloud, Some(&depth), None)
             } else {
@@ -3519,8 +3534,8 @@ mod tests {
     #[test]
     fn recovery_near_the_last_view_can_use_less_than_reference_support() {
         let model = scene_wide();
-        let depth = depth_without_occluders();
         let last = at_x(156.);
+        let depth = depth_of(&model, &last);
         // After more than a second a 40 mm patch of this surface is flat to within the 4 mm band
         // and stays lost; 50 mm have enough shape.
         for (missing, half) in [(12, 20.), (30, 25.), (160, 25.)] {
@@ -3559,19 +3574,16 @@ mod tests {
     #[test]
     fn recovery_from_a_different_handheld_direction() {
         let mut tracker = Tracker::new();
-        let depth = depth_without_occluders();
         let model = scene();
         let pivot = Vec3::Y * 250.;
         for k in 0..8 {
-            tracker.set_frame_context(k, k * 50, false);
-            tracker.register_with(&observe(&model, &Transform::default(), k as u32), Some(&depth), None);
+            see(&mut tracker, k * 50, &model, &Transform::default(), k as u32);
         }
         let mut placed = false;
         for i in 0..10 {
             let rotation = Quat::from_rotation_z((25. + i as f32).to_radians());
             let pose = Transform { rotation, translation: pivot - rotation * pivot - rotation * Vec3::Y * 80., scale: Vec3::ONE };
-            tracker.set_frame_context(70+i, 3500+i*50, false);
-            let status = tracker.register_with(&observe(&model, &pose, 80 + i as u32), Some(&depth), None);
+            let status = see(&mut tracker, 3500 + i * 50, &model, &pose, 80 + i as u32);
             if status.state != TrackingState::Lost {
                 assert!(status.current_pose.translation.distance(pose.translation) < 5., "{status:?}");
                 assert!(status.current_pose.rotation.angle_between(rotation).to_degrees() < 1.);
@@ -3613,14 +3625,12 @@ mod tests {
     /// view of the known box must come back although its residual is above the pass's own.
     #[test]
     fn a_far_handheld_return_is_not_decided_by_the_table_alone() {
-        let depth = depth_without_occluders();
         let known = table_with(false);
         let unknown = table_with(true);
         for (right, scene, at) in [(false, &unknown, -15.), (true, &known, 110.)] {
             let mut t = Tracker::new();
             for k in 0..12 {
-                t.set_frame_context(k, k * 50, false);
-                t.register_with(&observe(&known, &at_x(110. + k as f32), k as u32), Some(&depth), None);
+                see(&mut t, k * 50, &known, &at_x(110. + k as f32), k as u32);
             }
             assert_ne!(t.state, TrackingState::Lost);
             let kept = t.keyframes().len();
@@ -3632,7 +3642,7 @@ mod tests {
                 for (j, p) in view.points.iter_mut().enumerate() {
                     p.position[1] += if j % 2 == 0 { 0.25 } else { -0.25 };
                 }
-                let status = t.register_with(&view, Some(&depth), None);
+                let status = t.register_with(&view, Some(&depth_of(scene, &pose)), None);
                 if status.state != TrackingState::Lost {
                     assert!(right, "placed an unknown view by its table: {status:?}");
                     // The first frame, at x = 110, is the origin of the pass.
@@ -3650,22 +3660,21 @@ mod tests {
     /// Resume after a pause: the scanner is held still where it was, or already moving.
     #[test]
     fn a_pause_ends_where_it_began_without_moving_the_scanner() {
-        let depth = depth_without_occluders();
         let known = table_with(false);
         for (step, noise) in [(0f32, 0f32), (0., 0.1), (1., 0.1)] {
             let mut t = Tracker::new();
             for k in 0..30 {
-                t.set_frame_context(k, k * 50, false);
-                t.register_with(&observe(&known, &at_x(80. + k as f32), k as u32), Some(&depth), None);
+                see(&mut t, k * 50, &known, &at_x(80. + k as f32), k as u32);
             }
             assert_ne!(t.state, TrackingState::Lost);
             let back = (0..10u64).find(|&i| {
                 t.set_frame_context(130 + i, 6450 + i * 50, false);
-                let mut view = observe(&known, &at_x(109. + step * i as f32), 80 + i as u32);
+                let pose = at_x(109. + step * i as f32);
+                let mut view = observe(&known, &pose, 80 + i as u32);
                 for (j, p) in view.points.iter_mut().enumerate() {
                     p.position[1] += if j % 2 == 0 { noise } else { -noise };
                 }
-                t.register_with(&view, Some(&depth), None).state != TrackingState::Lost
+                t.register_with(&view, Some(&depth_of(&known, &pose)), None).state != TrackingState::Lost
             });
             assert!(back.is_some_and(|i| i <= 1), "step {step}, noise {noise}: back {back:?}, {:?}", t.last_fit().loss_reason);
         }
@@ -3691,23 +3700,176 @@ mod tests {
 
 
     /// Back far from where the pass was lost: the first frame that fits is only remembered, the
-    /// second one that agrees counts, also when the scanner is held still.
+    /// second one that agrees counts, also when the scanner is held still or moves 30 mm between
+    /// two slow frames.
     #[test]
     fn a_return_needs_a_second_frame_that_agrees() {
         let model = scene_wide();
-        let depth = depth_without_occluders();
-        for step in [0., 4.] {
+        for (dt, step) in [(50, 0f32), (50, 4.), (150, 30.)] {
             let mut t = wide_pass_then_lost(40);
             let before = t.keyframes().len();
-            context(&mut t, 80, false);
-            let first = t.register_with(&observe(&model, &at_x(60.), 42), Some(&depth), None);
-            assert_eq!((first.state, first.relocalized), (TrackingState::Lost, true), "{first:?}");
+            let start = 1000 + 50 * 80;
+            let first = see(&mut t, start, &model, &at_x(60.), 42);
+            assert_eq!((first.state, first.relocalized), (TrackingState::Lost, true), "{step} mm in {dt} ms: {first:?}");
+            assert!(t.has_pending_return() && !t.has_unconfirmed(), "the pose is still the one before the loss");
+            assert!(t.predicted_pose().translation.distance(at_x(156.).translation) < 8.);
             assert_eq!(t.keyframes().len(), before);
-            context(&mut t, 81, false);
             let pose = at_x(60. + step);
-            let second = t.register_with(&observe(&model, &pose, 43), Some(&depth), None);
-            assert_ne!(second.state, TrackingState::Lost, "{:?}", t.last_fit().loss_reason);
+            let second = see(&mut t, start + dt, &model, &pose, 43);
+            assert_ne!(second.state, TrackingState::Lost, "{step} mm in {dt} ms: {:?}", t.last_fit().loss_reason);
             assert!(second.current_pose.translation.distance(pose.translation) < 2., "{second:?}");
+            assert!(!t.has_pending_return());
+        }
+    }
+
+    /// The pass's own scatter decides how rough a returning view may be. From another direction a
+    /// view is rougher than its neighbours in the pass; much rougher it is another surface.
+    #[test]
+    fn a_returning_view_may_be_rougher_than_the_pass_but_not_much() {
+        let model = scene_wide();
+        // `observe` has 0.144 mm; the pass is 0.17 to 0.20 mm rough.
+        let rough = |pose: &Transform, seed: u32, mm: f32| {
+            let mut view = observe(&model, pose, seed);
+            let more = (mm * mm - 0.144 * 0.144).max(0.).sqrt();
+            for (j, p) in view.points.iter_mut().enumerate() {
+                p.position[1] += if j % 2 == 0 { more } else { -more };
+            }
+            view
+        };
+        for (times, back) in [(1f32, true), (1.5, true), (3., false)] {
+            let mut t = Tracker::new();
+            for k in 0..40u64 {
+                let pose = at_x(k as f32 * 4.);
+                t.set_frame_context(k, 50 * k, false);
+                t.register_with(&rough(&pose, k as u32, 0.17 + 0.01 * (k % 4) as f32), Some(&depth_of(&model, &pose)), None);
+            }
+            assert_ne!(t.state, TrackingState::Lost);
+            let mut state = TrackingState::Lost;
+            for i in 0..4u64 {
+                let pose = at_x(60. + 4. * i as f32);
+                t.set_frame_context(100 + i, 5000 + 50 * i, false);
+                let status = t.register_with(&rough(&pose, 80 + i as u32, times * 0.185), Some(&depth_of(&model, &pose)), None);
+                state = status.state;
+                if state != TrackingState::Lost {
+                    assert!(status.current_pose.translation.distance(pose.translation) < 2., "{status:?}");
+                    break;
+                }
+            }
+            assert_eq!(state != TrackingState::Lost, back, "{times} times as rough: {:?}", t.last_fit().loss_reason);
+        }
+    }
+
+    /// Only the table is in view after a loss. It fits the model of the table anywhere, but the
+    /// depth image shows no box where the model has one, and nothing says where the scanner is.
+    #[test]
+    fn a_view_of_the_table_alone_stays_lost() {
+        let known = table_with(false);
+        for away in [600, 3000] {
+            let mut t = Tracker::new();
+            for k in 0..30 {
+                see(&mut t, k * 50, &known, &at_x(80. + k as f32), k as u32);
+            }
+            assert_ne!(t.state, TrackingState::Lost);
+            let kept = t.keyframes().len();
+            // One frame that shows nothing: the tracker knows that it is lost.
+            t.set_frame_context(200, 1500, false);
+            t.skip_frame_as_lost();
+            for i in 0..8 {
+                let pose = at_x(-60. - 2. * i as f32);
+                let status = see(&mut t, 1450 + away + i * 50, &known, &pose, 80 + i as u32);
+                assert_eq!(status.state, TrackingState::Lost, "{away} ms, frame {i}: {status:?}");
+                assert!(away < 1000 || status.only_flat, "{away} ms, frame {i}: {:?}", t.last_fit().loss_reason);
+            }
+            assert_eq!(t.keyframes().len(), kept);
+            // Back at the box.
+            let back = (0..3u64).any(|i| {
+                let pose = at_x(100. + 2. * i as f32);
+                let status = see(&mut t, 1450 + away + 1500 + i * 50, &known, &pose, 90 + i as u32);
+                // The first frame of the pass, at x = 80, is its origin.
+                status.state != TrackingState::Lost && {
+                    assert!(status.current_pose.translation.distance(at_x(pose.translation.x - 80.).translation) < 2., "{status:?}");
+                    true
+                }
+            });
+            assert!(back, "{away} ms: {:?}", t.last_fit().loss_reason);
+        }
+    }
+
+    /// A post on a platter whose two sides are alike: turned by half it looks the same.
+    fn twin_post() -> Vec<(Vec3, Vec3)> {
+        let radius = |a: f32| 32. + 7. * (2. * a).cos() + 2.5 * (4. * a + 0.7).sin();
+        let mut pts = Vec::new();
+        for i in 0..360 {
+            let a = (i as f32).to_radians();
+            let (r, dr) = (radius(a), (radius(a + 0.01) - radius(a - 0.01)) / 0.02);
+            let out = Vec3::new(a.cos(), a.sin(), 0.);
+            let normal = (out * r - Vec3::new(-a.sin(), a.cos(), 0.) * dr).normalize();
+            for j in -40..=40 {
+                let z = 0.8 * j as f32;
+                let swell = 1. + 0.08 * (z * 0.12).sin();
+                let slope = -r * 0.08 * 0.12 * (z * 0.12).cos();
+                pts.push((Vec3::new(0., 250., z) + out * r * swell, (normal + Vec3::Z * slope).normalize()));
+            }
+        }
+        pts
+    }
+
+    /// A scanner that stands still in front of a platter. `turn` gives its angle in degrees at a
+    /// time in ms; the pass tracks for three seconds, then sees nothing until `back`. Returns
+    /// where the first accepted frame of the next two seconds was, and where it is in truth.
+    fn platter_return(back: u64, turn: impl Fn(u64) -> f32) -> Option<(f32, f32)> {
+        let post = twin_post();
+        let centre = Vec3::Y * 250.;
+        let pose = |ms| {
+            let rotation = Quat::from_rotation_z(turn(ms).to_radians());
+            Transform { rotation, translation: centre - rotation * centre, scale: Vec3::ONE }
+        };
+        let mut t = Tracker::new();
+        t.set_turntable_turn_limit(true);
+        let mut show = |ms: u64| {
+            let pose = pose(ms);
+            // Only the side towards the scanner is seen.
+            let eye = pose.translation;
+            let side: Vec<_> = post.iter().copied().filter(|(p, n)| n.dot((eye - *p).normalize()) > 0.2).collect();
+            let (cloud, depth) = (observe(&side, &pose, ms as u32 + 1), depth_of(&side, &pose));
+            t.set_frame_context(ms / 50, ms, false);
+            if t.lost_frames() > 0 || ms >= back {
+                t.register_recovery(&cloud, Some(&depth), None)
+            } else {
+                t.register_with(&cloud, Some(&depth), None)
+            }
+        };
+        for ms in (0..3000).step_by(50) {
+            assert_ne!(show(ms).state, TrackingState::Lost, "at {ms} ms");
+        }
+        (back..back + 2000).step_by(50).find_map(|ms| {
+            let status = show(ms);
+            (status.state != TrackingState::Lost).then(|| {
+                let q = status.current_pose.rotation;
+                let angle = (2. * q.z.atan2(q.w)).to_degrees().rem_euclid(360.);
+                (angle, turn(ms).rem_euclid(360.))
+            })
+        })
+    }
+
+    #[test]
+    fn a_turntable_twin_is_told_apart_by_the_turn_or_not_at_all() {
+        // After six seconds at 10 degrees a second only one of the two sides can have come round.
+        let (angle, truth) = platter_return(9000, |ms| 0.01 * ms as f32).expect("back after six seconds");
+        assert!((angle - truth).abs() < 2., "at {angle}, truth {truth}");
+        // After 35 seconds at 5 degrees a second the scanner sees the side the pass does not know.
+        // It fits the known one, 180 degrees off.
+        let found = platter_return(38000, |ms| 0.005 * ms as f32);
+        assert!(found.is_none_or(|(angle, truth)| (angle - truth).abs() < 2.), "{found:?}");
+    }
+
+    /// The turn check takes the platter's rate from before the loss. When the platter was stopped
+    /// meanwhile, the pass stays lost; it must not take the other side instead.
+    #[test]
+    fn a_platter_stopped_during_a_loss_never_gives_a_wrong_place() {
+        for back in [8000, 12000, 21000] {
+            let found = platter_return(back, |ms| 0.01 * ms.min(3000) as f32);
+            assert!(found.is_none_or(|(angle, truth)| (angle - truth).abs() < 2.), "after {back} ms: {found:?}");
         }
     }
 
@@ -3734,7 +3896,6 @@ mod tests {
     #[test]
     fn recovery_checks_twins_over_multiple_keyframes() {
         let model = scene();
-        let depth = depth_without_occluders();
         for views in [1,3,5,8] {
             for resume in [true,false] {
                 let mut t = two_sites(views);
@@ -3749,7 +3910,8 @@ mod tests {
                 let count = t.keyframes().len();
                 for i in 0..12 {
                     t.set_frame_context(90+i,90000+50*i,false);
-                    let cloud = observe(&model,&at_x((i%4) as f32*3.),80+i as u32);
+                    let pose = at_x((i%4) as f32*3.);
+                    let (cloud, depth) = (observe(&model,&pose,80+i as u32), depth_of(&model,&pose));
                     let f = t.register_with(&cloud,(!resume).then_some(&depth),None);
                     assert_eq!(f.state,TrackingState::Lost,"{views} views, continue={resume}, frame {i}");
                     assert_eq!(count,t.keyframes().len());
