@@ -1147,6 +1147,11 @@ mod tests {
         assert!(!backed(&t, &all));
         remember(&mut t.joint.background, 40);
         assert!(backed(&t, &all));
+        // A dozen of 32 is what chance gives on a round part.
+        let mut few = rows.clone();
+        few.obs = seen(40.0, 12, 9.0);
+        few.obs.extend(seen(-25.0, 20, 9.0));
+        assert!(!t.backed(&turned(40.0), &few, Some(&few), ELSEWHERE, &cfg));
     }
 
     /// However many matches a pose has: far from where the motion leads one frame does not decide it.
