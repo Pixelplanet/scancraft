@@ -237,6 +237,8 @@ struct ScanCraft {
     session_close: Arc<session_close::SessionClose>,
     /// A close was asked for while a capture ran: close once the normal stop has ended it.
     close_when_idle: bool,
+    /// The app has asked its window to close; the request comes back with a later frame.
+    close_sent: bool,
     /// The connection the session-end scanner stop is set for (its device's address, 0: none).
     scanner_stop_for: usize,
     /// The quit's slow part (scanner stop, working folders) while the "Closing" window shows.
@@ -316,10 +318,30 @@ impl ScanCraft {
                 self.app.stop_scan();
                 self.close_when_idle = true;
             }
-            CloseAction::Close if !from_window => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            CloseAction::Close if !from_window => self.send_close(ctx),
             CloseAction::Close => return true,
         }
         false
+    }
+
+    /// Asks the window to close; the request comes back through the close flow.
+    fn send_close(&mut self, ctx: &egui::Context) {
+        self.close_sent = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// Whether the app is on its way to closing, from the first request (also while its question
+    /// is open) until it has closed or the user cancelled. No live preview starts on its own then.
+    fn closing(&self, ctx: &egui::Context) -> bool {
+        self.close_when_idle
+            || self.close_sent
+            || self.quitting.is_some()
+            || self.shut_down
+            || self.app.close_window
+            || self.app.quit_confirmed
+            || self.app.save_all_queue.is_some()
+            || self.app.close_prompt == Some(app::ClosePrompt::Quit)
+            || ctx.input(|i| i.viewport().close_requested())
     }
 
     /// A close that goes ahead first stops the scanner and removes the working folders in the
@@ -507,6 +529,9 @@ impl eframe::App for ScanCraft {
             }
         }
         self.track_scanner_stop();
+        if self.app.stops.set_closing(self.closing(&ctx)) {
+            self.app.auto_start_preview();
+        }
         self.shortcuts(&ctx);
         // Project files and bundles dropped on the window open in tabs; scan files and project
         // folders are added as passes.
@@ -551,8 +576,11 @@ impl eframe::App for ScanCraft {
         }
         // Quitting with unsaved projects asks first; closing during a capture ends it through the
         // normal stop path, never by dropping the stream.
-        if ctx.input(|i| i.viewport().close_requested()) && !self.shut_down && self.close_flow(&ctx, true) {
-            self.begin_quit(&ctx);
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.close_sent = false;
+            if !self.shut_down && self.close_flow(&ctx, true) {
+                self.begin_quit(&ctx);
+            }
         }
         self.quitting_window(&ctx);
         crate::ui_ai::ai_pack_modal(&mut self.app, &ctx);
@@ -574,7 +602,7 @@ impl eframe::App for ScanCraft {
             if self.app.capture == Capture::Idle {
                 self.close_when_idle = false;
                 self.app.capture_stopped_for_quit();
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                self.send_close(&ctx);
             } else if self.app.capture != Capture::Stopping {
                 self.app.stop_scan();
             }
@@ -729,7 +757,7 @@ fn main() -> eframe::Result<()> {
             // else goes through the normal close flow first.
             let session = session_close::SessionClose::new();
             session_close::install(&cc, session.clone());
-            Ok(Box::new(ScanCraft { app, script, handovers, closing, session_close: session, close_when_idle: false, scanner_stop_for: 0, quitting: None, shut_down: false }))
+            Ok(Box::new(ScanCraft { app, script, handovers, closing, session_close: session, close_when_idle: false, close_sent: false, scanner_stop_for: 0, quitting: None, shut_down: false }))
         }),
     );
     // A window that cannot start (no graphics adapter, a driver error) must not end silently:
@@ -812,6 +840,7 @@ mod scanner_tests {
                 closing: None,
                 session_close: session_close::SessionClose::new(),
                 close_when_idle: false,
+                close_sent: false,
                 scanner_stop_for: 0,
                 quitting: None,
                 shut_down: false,
@@ -893,6 +922,60 @@ mod scanner_tests {
     /// Time of the last entry with `text`.
     fn last(fake: &FakeScanner, text: &str) -> Option<u64> {
         fake.since(0).iter().rfind(|e| e.what.contains(text)).map(|e| e.ms)
+    }
+
+    /// Audit finding 1: the capture's stop on the way to closing started a live preview, which the
+    /// quit then cut off.
+    #[test]
+    fn closing_during_a_capture_starts_no_live_preview() {
+        let mut w = Window::new("capture", Duration::from_millis(50));
+        w.capture();
+        w.close_asked = true;
+        // The capture is unsaved: first the question. The capture goes on behind it.
+        w.until("the question", 10, |w| w.main.app.close_prompt.is_some());
+        let from = w.fake.now();
+        w.main.app.quit_without_saving();
+        w.until("the end", 30, |w| w.closed);
+        w.assert_all_ended();
+        assert!(!w.fake.got(from, "set_display_reso") && !w.fake.got(from, OPEN), "a stream was started while closing\n{}", w.fake.text(from));
+        assert!(w.fake.got(from, LIGHT_OFF) && w.fake.got(from, "close_stream_all"), "{}", w.fake.text(from));
+    }
+
+    /// The same when Windows (an installer) closes the app: the capture stops first, then the
+    /// question; the preview waits for the answer and starts when the user stays.
+    #[test]
+    fn a_live_preview_held_back_by_a_close_starts_when_the_close_is_called_off() {
+        let mut w = Window::new("called-off", Duration::from_millis(50));
+        w.capture();
+        let from = w.fake.now();
+        let ctx = w.ctx.clone();
+        w.main.close_flow(&ctx, false);
+        w.until("the question", 30, |w| w.main.app.close_prompt.is_some());
+        assert_eq!(w.main.app.capture, Capture::Idle);
+        w.frames(Duration::from_millis(300));
+        assert!(!w.fake.got(from, OPEN) && !w.main.app.preview_starting, "{}", w.fake.text(from));
+        w.main.app.close_prompt = None;
+        w.until("the live preview", 30, |w| w.main.app.previewing);
+        // Quit for good, with the preview running.
+        w.main.app.quit_without_saving();
+        w.until("the end", 30, |w| w.closed);
+        w.assert_all_ended();
+    }
+
+    /// Audit §5.1 no. 1 (a): a quit while the live preview is still starting gave up after 8 s and
+    /// cut the stream off, before the scanner had sent its first frame.
+    #[test]
+    fn a_quit_waits_for_a_starting_live_preview_and_ends_it() {
+        let mut w = Window::new("starting", Duration::from_secs(12));
+        w.until("the stream", 10, |w| w.fake.open() > 0);
+        w.close_asked = true;
+        w.until("the end", 40, |w| w.closed);
+        w.assert_all_ended();
+        let log = w.fake.text(0);
+        assert!(!w.fake.got(0, LIGHT_ON), "the light came on after the quit\n{log}");
+        let (off, closed) = (last(&w.fake, LIGHT_OFF), last(&w.fake, CLOSED));
+        assert!(off.is_some() && off < closed, "the stream was cut off without a stop\n{log}");
+        assert!(!w.main.app.stops.unconfirmed());
     }
 
     /// Finding 2: "Capture stopped" for a stop that reached nobody. Finding 1 again: no preview on

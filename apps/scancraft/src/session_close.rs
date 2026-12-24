@@ -260,8 +260,11 @@ pub fn stop_scanner_now(wparam: usize, lparam: usize, state: AppState) -> bool {
 /// Stops the scanner before Windows ends the process; true when it stopped in time.
 pub type ScannerStop = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// How long quitting (and a session end) waits for the scanner's stop sequence.
-pub const SCANNER_STOP_WAIT: Duration = Duration::from_secs(8);
+/// How long quitting (and a session end) waits for the scanner: a start that still runs is called
+/// off, but may wait 20 s for the first frame, before which the scanner takes no stop; the stop
+/// itself takes under a second, and up to 22 s for a scanner that answers nothing (USB: 6 s of them
+/// for the stream readers), tried twice.
+pub const SCANNER_STOP_WAIT: Duration = Duration::from_secs(60);
 
 /// The viewport's alert while a stop is not confirmed.
 pub const LIGHT_MAY_BE_ON: &str = "Scanner did not confirm the stop · Its light may still be on";
@@ -272,6 +275,10 @@ pub const LIGHT_MAY_BE_ON: &str = "Scanner did not confirm the stop · Its light
 #[derive(Default)]
 pub struct ScannerStops {
     shared: Arc<StopsShared>,
+    /// The app is on its way to closing: no preview starts on its own.
+    closing: bool,
+    /// One would have started: it does when the close is called off.
+    preview_held: bool,
     preview_start: Weak<AtomicBool>,
 }
 
@@ -466,6 +473,19 @@ impl ScannerStops {
 
     pub fn handle(&self) -> StopsHandle {
         StopsHandle(self.shared.clone())
+    }
+
+    /// Whether the app is closing, once a frame before its events are handled. True when a preview
+    /// that was held back is to start after all: the close was called off.
+    pub fn set_closing(&mut self, closing: bool) -> bool {
+        self.closing = closing;
+        !closing && std::mem::take(&mut self.preview_held)
+    }
+
+    /// Whether a preview may not start on its own now, because the app is closing.
+    pub fn hold_preview(&mut self) -> bool {
+        self.preview_held |= self.closing;
+        self.closing
     }
 
     /// A stop was not confirmed, and none since.

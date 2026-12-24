@@ -844,7 +844,7 @@ pub struct ScanCraftApp {
     /// it starts without its "Live preview" message, which would hide what just happened.
     preview_auto: bool,
     /// Save All on quit: the tabs still to save, in order; quits when the last save worked.
-    save_all_queue: Option<std::collections::VecDeque<usize>>,
+    pub(crate) save_all_queue: Option<std::collections::VecDeque<usize>>,
     /// Set when the app should close the window (Save All finished).
     pub close_window: bool,
     /// The history timeline card is open, and whether its button was under the pointer this
@@ -1906,7 +1906,7 @@ impl ScanCraftApp {
     /// scanner working without a click: after connecting and after a capture stopped. Not while
     /// the window is closing (a stop on the way to quitting).
     pub(crate) fn auto_start_preview(&mut self) {
-        if self.close_window {
+        if self.stops.hold_preview() || self.close_window {
             return;
         }
         log::info!("live preview: starts on its own");
