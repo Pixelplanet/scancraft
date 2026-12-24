@@ -594,8 +594,12 @@ fn rim(ragged_mm: f32) -> (Option<FaceDoubt>, Option<FaceDoubt>) {
         let c = fit_from(&bottom, std::slice::from_ref(&top), &truth, before, &if before.is_some() { HandFitConfig::flipped() } else { HandFitConfig::moved() }).expect("enough points").fitted.expect("fitted");
         let (q, end) = (c.alignment.quality, error(&c.alignment.transform, &truth, &bottom));
         eprintln!("rim: {end:?} {} pairs {:.3}, wall {:?}, {:?}", c.fine.pairs, c.fine.noise_mm.max(c.reverse_fine.noise_mm), q.wall().map(|w| w.pairs), q.faces);
-        // (The sheet may slide along its crease; the rim holds that only roughly.)
-        assert!(end.0 < 0.5 && end.1 < 4.0, "{end:?}");
+        // Along its crease (y) nothing but the rim holds the sheet, and a ragged one pulls it some
+        // millimetres either way: how far is chance (2.4 mm on Windows, 7.1 mm on Linux with the same
+        // points), so the placement only has to say that it slides. Across, the rim holds it (x); the
+        // wall's thickness (z) is as loose as the gentle fold leaves it.
+        let slid = c.alignment.transform.to_mat4().transform_point3(own.centre) - truth.to_mat4().transform_point3(own.centre);
+        assert!(end.0 < 1.0 && slid.x.abs() < 0.5 && slid.z.abs() < 4.0 && q.sliding(), "{end:?}, slid {slid:?}, sliding {}", q.sliding());
         assert!(c.fine.pairs.min(c.reverse_fine.pairs) >= 100 && q.wall().is_some_and(|w| w.pairs > c.fine.pairs), "premise: a rim beside a wall");
         assert_eq!(c.fine.noise_mm > 0.5, ragged_mm > 0.5, "premise: {:.3}", c.fine.noise_mm);
         q.faces
