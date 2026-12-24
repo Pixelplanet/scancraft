@@ -535,17 +535,20 @@ impl RevopointDevice {
     where
         F: FnMut(SensorFrame) -> bool + Send + 'static,
     {
-        // Stop pressed before the start got here: nothing has been sent.
+        // A start takes the cancel flag ([`ScannerDevice::set_start_cancel`]): an early refusal must
+        // not leave it set, or the next start would be called off at once.
         let cancel = self.start_cancel.take();
-        let cancelled = || cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst));
-        if cancelled() {
-            return Err(start_cancelled());
-        }
         // A start while a stream runs ends that stream the safe way first: emitters off and
         // `close_stream_all` while the media stream is still held, then the connections
         // (dropping a live stream first is what hangs the media server). The lock stays held.
         self.settle_abandoned().await;
-        if self.stream_open() || self.stop_owed.load(Ordering::SeqCst) {
+        if !self.stream_open() && !self.stop_owed.load(Ordering::SeqCst) {
+            // Stop pressed before the start got here and nothing is open: nothing is sent.
+            if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+                return Err(start_cancelled());
+            }
+            self.stop_stream().await;
+        } else {
             if self.lock.is_none() {
                 self.lock = Some(self.take_lock()?);
             }
@@ -556,9 +559,14 @@ impl RevopointDevice {
                 self.let_go();
                 return Err(e);
             }
-        } else {
-            self.stop_stream().await;
+            // Called off at the very beginning: the open stream is ended above, so the light is
+            // off as `set_start_cancel` promises; nothing of this start was sent.
+            if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+                self.let_go();
+                return Err(start_cancelled());
+            }
         }
+        let cancelled = || cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst));
         if let Err(why) = self.media.supports(&mode.spec()) {
             self.let_go();
             return Err(DriverError::InvalidParameter(why));
@@ -813,10 +821,23 @@ impl RevopointDevice {
         usb_hybrid_color: bool,
     ) -> Result<(), DriverError> {
         self.progress.report(StartStage::StartingColor);
+        // A Stop during the colour stage ends it before the next message and before the colour
+        // stream opens (second review, finding 6): three more messages used to go out, and the
+        // stream could open after close_stream_all and be cut without a close. The flag is taken:
+        // a start takes it, so a failed colour stage leaves nothing set for the next start.
+        let cancel = self.start_cancel.take();
+        let cancelled = || cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst));
         self.ctl.start_transcript();
+        self.ctl.stop_messages_when(cancel.clone());
         let configured = async {
+            if cancelled() {
+                return Err(start_cancelled());
+            }
             match crate::color_stream::configure(&self.ctl).await {
                 Ok(()) => {
+                    if cancelled() {
+                        return Err(start_cancelled());
+                    }
                     let task = self.media.open_color(self.calibration.color.clone(), sync.clone(), self.paused.clone(), recorder);
                     if let Some(watch) = &self.abandoned {
                         watch.streams.lock().unwrap().push(task.abort_handle());
@@ -824,21 +845,31 @@ impl RevopointDevice {
                     self.color_task = Some(task);
                     if usb_hybrid_color {
                         sync.wait_first_frame().await?;
+                        if cancelled() {
+                            return Err(start_cancelled());
+                        }
                         crate::color_stream::illuminate(&self.ctl).await?;
+                        if cancelled() {
+                            return Err(start_cancelled());
+                        }
                         self.ctl.preisp("0x481 1").await?;
+                        if cancelled() {
+                            return Err(start_cancelled());
+                        }
                         self.ctl.preisp("0xb04 1").await?;
                     }
                 }
                 Err(e) if usb_hybrid_color => return Err(e),
                 Err(e) => {
                     log::warn!("RGB stream not started: {e}");
-                    if fill_enabled {
+                    if fill_enabled && !cancelled() {
                         self.ctl.preisp("0xb03 0").await?;
                     }
                 }
             }
             Ok(())
         }.await;
+        self.ctl.stop_messages_when(None);
         let commands = self.ctl.take_transcript();
         if let Some(map) = self.last_stream.as_object_mut() {
             map.insert("rgb".into(), serde_json::json!({ "media_query": crate::color_stream::MEDIA_QUERY, "width": crate::color_stream::WIDTH, "height": crate::color_stream::HEIGHT, "commands": commands }));
@@ -1076,6 +1107,9 @@ impl ScannerDevice for RevopointDevice {
     /// Aiming preview: Full-field HD with the last scan's object preset (depth gives the
     /// distance readout, the left IR image the camera view).
     async fn start_preview(&mut self) -> Result<mpsc::Receiver<PreviewFrame>, DriverError> {
+        // A start takes the cancel flag (ScannerDevice::set_start_cancel): an early refusal must
+        // not leave it set, or the next start would be called off at once.
+        let cancel = self.start_cancel.take();
         let (tx, rx) = mpsc::channel(4);
         let mut imu_rx = self.imu_tx.subscribe();
         let object = if crate::modes::full_field_preset(self.last_config.object).is_some() { self.last_config.object } else { ObjectType::General };
@@ -1088,6 +1122,8 @@ impl ScannerDevice for RevopointDevice {
         // only scans opened the RGB stream).
         let color_sync = (self.capabilities.has_rgb_camera && self.calibration.color.is_some()).then(|| Arc::new(crate::color_stream::ColorSync::default()));
         let frame_sync = color_sync.clone();
+        // `start_stream` takes the flag itself; the colour stage below gets it back.
+        self.start_cancel = cancel.clone();
         self.start_stream(mode, LightSource::FullFieldHd, false, None, move |mut frame| {
             let color = match &frame_sync {
                 Some(sync) => sync.take_match(frame.timestamp_ms, Duration::from_millis(120)),
@@ -1107,7 +1143,13 @@ impl ScannerDevice for RevopointDevice {
         .await?;
         if let Some(sync) = color_sync {
             // The depth preview keeps running if the RGB setup fails; it then shows no colour.
+            // A Stop during the colour stage is not a failed setup: it ends the start, and what
+            // did open is closed in order.
+            self.start_cancel = cancel.clone();
             if let Err(e) = self.start_color_stream(sync, None, false, false).await {
+                if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+                    return Err(self.give_up_start(e).await);
+                }
                 log::warn!("RGB stream not started for the preview: {e}");
             }
         }
@@ -1120,6 +1162,9 @@ impl ScannerDevice for RevopointDevice {
     }
 
     async fn start_scan(&mut self, config: &ScanConfig) -> Result<scancraft_driver::ScanFrames, DriverError> {
+        // A start takes the cancel flag (ScannerDevice::set_start_cancel): an early refusal must
+        // not leave it set, or the next start would be called off at once.
+        let cancel = self.start_cancel.take();
         // The capability table decides (over USB `pop4_modes_usb`, which the USB transport's
         // stream check follows too); `SCANCRAFT_EXPERIMENTAL_MODES` starts modes marked
         // NotImplemented.
@@ -1193,6 +1238,8 @@ impl ScannerDevice for RevopointDevice {
         self.stream_light = config.light;
         self.stream_tracking = Some(config.tracking);
         self.laser_exposure = mode.laser_exposure();
+        // `start_stream` takes the flag itself; the colour stage below gets it back.
+        self.start_cancel = cancel.clone();
         self.start_stream(mode, config.light, setup_fill, main_rec, move |mut frame| {
             frame.imu = frame.imu.or_else(|| latest(&mut imu_rx));
             if let Some(sync) = &frame_sync {
@@ -1202,9 +1249,13 @@ impl ScannerDevice for RevopointDevice {
         })
         .await?;
         if let Some(sync) = color_sync {
+            // A Stop during the colour stage checks the same flag: it ends the start before the
+            // next colour message, and what did open is closed in order.
+            self.start_cancel = cancel;
             if let Err(e) = self.start_color_stream(sync, rgb_rec, fill_enabled, usb_hybrid_color).await {
-                // A failed LED or trigger write can leave a partly configured scan. Run
-                // the normal stop while the media readers are still held.
+                // A failed LED or trigger write can leave a partly configured scan, and a Stop
+                // during the colour stage ends the start: run the normal stop while the media
+                // readers are still held, so a stream that did open is closed in order.
                 return Err(self.give_up_start(e).await);
             }
         }

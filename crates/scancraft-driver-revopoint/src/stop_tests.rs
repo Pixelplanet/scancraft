@@ -39,6 +39,21 @@ fn assert_all_ended(dev: &RevopointDevice, fake: &FakeScanner) {
     assert!(dev.lock.is_none() && !dev.lock_path.exists(), "the scanner lock is left behind");
 }
 
+/// Waits until the fake's log has taken no new note for one poll interval: every note of the
+/// connect is in, so a `from` taken now starts a clean section (a fixed sleep can be outlasted
+/// by a loaded machine).
+fn wait_quiet(fake: &FakeScanner) {
+    let t = Instant::now();
+    loop {
+        let seen = fake.since(0).len();
+        std::thread::sleep(Duration::from_millis(5));
+        if fake.since(0).len() == seen {
+            return;
+        }
+        assert!(t.elapsed() < Duration::from_secs(20), "the fake's log never went quiet");
+    }
+}
+
 /// Audit §5.3 no. 2: a stop that reached nobody said `Ok`, after 63 s, with the lasers' own
 /// message first tried after 12.6 s.
 #[test]
@@ -289,6 +304,56 @@ fn a_start_that_is_called_off_does_not_light_the_scanner_up() {
     assert!(!fake.got(from, crate::fake_http::OPEN) && !fake.got(from, "0xb04"), "{}", fake.text(from));
     assert_all_ended(&dev, &fake);
     // The flag was for those starts only.
+    let _frames = scan(&rt, &mut dev);
+    rt.block_on(dev.stop_scan()).unwrap();
+    assert_all_ended(&dev, &fake);
+}
+
+/// Second review, finding 7, first half: a start called off at the very beginning used to
+/// return before ending a stream that was still open, leaving the preview lit, although
+/// `set_start_cancel` promises the light off. Now the open stream is ended first (its stop
+/// sequence), and only then the start returns its error.
+#[test]
+fn a_start_called_off_at_the_beginning_ends_the_open_preview() {
+    let (fake, rt) = (fake(Duration::from_millis(10)), runtime());
+    let mut dev = device(&rt, &fake);
+    let _preview = rt.block_on(dev.start_preview()).expect("the preview starts");
+    assert!(fake.open() >= 1, "the preview stream is open");
+    // The next start is called off before it sends anything of its own.
+    let cancel = Arc::new(AtomicBool::new(true));
+    dev.set_start_cancel(Some(cancel));
+    let from = fake.now();
+    let err = rt.block_on(dev.start_scan(&ScanConfig::default())).expect_err("called off").to_string();
+    assert!(err.contains("the start was stopped"), "{err}");
+    // The preview's light is off: the stop sequence went out, and the stream is closed.
+    assert!(LIGHT_OFF.iter().all(|m| fake.got(from, m)), "the open preview was left lit:\n{}", fake.text(from));
+    assert!(fake.got(from, "close_stream_all"), "{}", fake.text(from));
+    assert!(fake.wait_closed(Duration::from_secs(2)), "{}", fake.text(from));
+    assert_all_ended(&dev, &fake);
+    // The flag was taken: without a new one the start after it runs through.
+    let _frames = scan(&rt, &mut dev);
+    rt.block_on(dev.stop_scan()).unwrap();
+    assert_all_ended(&dev, &fake);
+}
+
+/// Second review, finding 7, second half: a start refused early (here: a mode the scanner does
+/// not have) used to leave the cancel flag set, so the next start was called off at once,
+/// although `set_start_cancel` says a start takes the flag.
+#[test]
+fn a_start_refused_early_takes_the_cancel_flag_with_it() {
+    let (fake, rt) = (fake(Duration::from_millis(10)), runtime());
+    let mut dev = device(&rt, &fake);
+    // Stop pressed while the start was still being asked for: the flag is set. ParallelLines has
+    // no POP 4 stream, so the capability check refuses the start before anything is sent; the
+    // flag set for it must not call off the next start.
+    let cancel = Arc::new(AtomicBool::new(true));
+    dev.set_start_cancel(Some(cancel));
+    wait_quiet(&fake);
+    let from = fake.now();
+    let refused = rt.block_on(dev.start_scan(&ScanConfig { light: LightSource::ParallelLines, ..Default::default() }));
+    assert!(refused.is_err(), "ParallelLines is not a POP 4 mode");
+    assert_eq!(fake.text(from), "", "a refused start sends nothing:\n{}", fake.text(from));
+    // The next start runs through, without a new flag (the refused start took it).
     let _frames = scan(&rt, &mut dev);
     rt.block_on(dev.stop_scan()).unwrap();
     assert_all_ended(&dev, &fake);

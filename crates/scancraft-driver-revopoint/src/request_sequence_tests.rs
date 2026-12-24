@@ -272,3 +272,50 @@ fn run_all(runs: Vec<(LightSource, TrackingMode, bool, bool)>) -> Vec<Vec<(Strin
 fn isolate(dev: &mut RevopointDevice, addr: &str) {
     dev.lock_path = crate::scanner_lock::test_lock_path(addr);
 }
+
+/// Second review, finding 6: a Stop during the colour stage of a start (USB Hybrid + Color)
+/// used to be ignored — three more messages went out — and the colour stream could open after
+/// `close_stream_all` and be cut without a close. Now the cancel is checked before each message
+/// of that stage and before the colour stream opens, and a stream that did open is closed in
+/// order (the stop's `close_stream_all` while it is still held).
+#[test]
+fn a_stop_during_the_colour_stage_sends_nothing_more_and_closes_what_opened() {
+    let fake = FakeScanner::start(Duration::from_millis(10), Duration::from_millis(40), jpeg_like_packet(), color_packet());
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let mut dev = device(&rt, &fake, true);
+    isolate(&mut dev, &fake.addr);
+    let config = ScanConfig { light: LightSource::HybridHd, tracking: TrackingMode::Color, ..Default::default() };
+    let cancel = Arc::new(AtomicBool::new(false));
+    dev.set_start_cancel(Some(cancel.clone()));
+    // The start runs on its own thread; the test sets the flag once the colour camera's stream
+    // has opened (the last thing the colour stage does before its three messages).
+    let started = std::thread::spawn(move || rt.block_on(dev.start_scan(&config)));
+    let opened = Instant::now();
+    loop {
+        if fake.since(0).iter().any(|e| e.what.contains(crate::fake_http::OPEN) && e.what.contains("camera_id=50")) {
+            break;
+        }
+        assert!(opened.elapsed() < Duration::from_secs(60), "the colour stream never opened\n{}", fake.text(0));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    cancel.store(true, Ordering::SeqCst);
+    let from = fake.now();
+    let err = started.join().expect("the start task ran").expect_err("the start is called off").to_string();
+    assert!(err.contains("the start was stopped"), "{err}");
+    // Give every in-flight note time to land, then look at what went out after the flag was set.
+    std::thread::sleep(Duration::from_millis(300));
+    let after = fake.since(from);
+    let text = after.iter().map(|e| e.what.clone()).collect::<Vec<_>>().join("\n");
+    // No message of the colour stage after the cancel: not the white fill, not the trigger, not
+    // the projector gate. (The stop sequence of the given-up start is allowed and wanted.)
+    for message in ["0xb03%201", "0xb02%200", "0xb12%20255", "0x481", "0xb04%201"] {
+        assert!(!text.contains(message), "{message} went out after the cancel:\n{text}");
+    }
+    // The colour stream that did open is closed in order: its CLOSED note comes after the stop's
+    // close_stream_all, which was sent while it was still held (open count >= 1).
+    let close = after.iter().position(|e| e.what.contains("close_stream_all")).expect("the stop closes the streams");
+    assert!(after[..=close].iter().any(|e| e.open >= 1), "close_stream_all was not sent with a stream held:\n{text}");
+    let closed = after.iter().position(|e| e.what.contains(crate::fake_http::CLOSED) && e.what.contains("camera_id=50")).expect("the colour stream is closed");
+    assert!(closed > close, "the colour stream was cut before close_stream_all:\n{text}");
+    assert!(fake.wait_closed(Duration::from_secs(5)), "a stream is left open:\n{}", fake.text(0));
+}
