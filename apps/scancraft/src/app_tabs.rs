@@ -360,6 +360,15 @@ impl ScanCraftApp {
         (format!("{name} has unsaved changes{raw}. Save them before closing?"), Some(if self.project.path.is_some() { "Save" } else { "Save As…" }))
     }
 
+    /// An open project (of any tab) whose folder, bundle or recordings lie inside `folder`.
+    pub(super) fn open_project_inside(&self, folder: &std::path::Path) -> Option<std::path::PathBuf> {
+        let real = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let folder = real(folder);
+        let parked = self.tabs.iter().enumerate().filter(|(i, _)| *i != self.active_tab).map(|(_, t)| &t.project);
+        let places = std::iter::once(&self.project).chain(parked).flat_map(|p| [p.path.clone(), p.store.data_dir(), p.staging.clone()]);
+        places.flatten().find(|p| real(p) != folder && real(p).starts_with(&folder))
+    }
+
     /// The close dialog's Save: saves the active project and closes the tab once saving has
     /// worked. A project without a place yet asks where with the Save As… file dialog (opened by
     /// `try_open_save_as`), and the close waits for it.

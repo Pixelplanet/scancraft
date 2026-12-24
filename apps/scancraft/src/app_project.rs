@@ -1936,6 +1936,11 @@ impl ScanCraftApp {
             // under a free name beside this one (its recordings and pass data must not mix).
             if locked.is_ok() && crate::storage::occupied(&target).is_some() {
                 drop(locked);
+                // (Renaming it would take an open project inside it along.)
+                if let Some(inside) = self.open_project_inside(&target) {
+                    self.save_refused(format!("Not saved: {} holds another project and also {}, which is open. Choose another folder", target.display(), inside.display()));
+                    return;
+                }
                 if !overwrite && self.ask_about_other_project(&target) {
                     return;
                 }

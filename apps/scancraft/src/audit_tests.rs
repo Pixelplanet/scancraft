@@ -1981,3 +1981,31 @@ fn closing_after_the_only_scan_was_undone_does_not_offer_to_save() {
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Save Anyway renames the project that is there. A folder that also holds this tab's own project
+/// would take it along: refused before anything is asked or renamed.
+#[test]
+fn a_save_never_renames_the_folder_that_holds_the_open_project() {
+    let dir = temp_dir("outer");
+    let outer = saved_folder(&dir, "Outer", "the outer project", None);
+    let inner = saved_folder(&outer, "Inner", "the inner project", Some(b"the recording"));
+    let before = tree(&outer);
+    let mut app = opened(&inner);
+    app.save_project(outer.clone());
+    if app.save_conflict.is_some() {
+        app.save_anyway();
+    }
+    finish_job(&mut app);
+    assert!(inner.join("pass-1/raw.bin").exists(), "the open project was renamed away: {}", app.status);
+    assert!(app.status.starts_with("Not saved") && app.status.contains("Inner"), "{}", app.status);
+    // Also from another tab.
+    app.new_tab();
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    app.save_project(outer.clone());
+    assert!(app.save_conflict.is_none() && app.status.starts_with("Not saved") && app.status.contains("Inner"), "{}", app.status);
+    release(&mut app);
+    app.switch_tab(0);
+    release(&mut app);
+    assert!(tree(&outer) == before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
