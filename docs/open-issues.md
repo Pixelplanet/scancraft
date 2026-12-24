@@ -1455,12 +1455,24 @@ captures track against the chosen map, and later passes on the same map take the
 placement without Align. Report: `docs/reports/2026-12-09-global-marker-workflow.md`. Open:
 
 - a POP 4 test with the user (map of a board with stickers, two passes of an object on it);
-- about half the frames of a marker map capture are lost in the simulator's orbit (a sticker
-  entered off its place keeps nearby fits a prior until the refinement; report §4.2);
-- the growing map drifts and takes a sticker twice when the capture moves fast (report §4.3): a
-  loop-closing merge of near-duplicate markers before refining;
 - Revo's Global Markers Library entries (format unknown, the library on this PC is empty); export
-  to Revo; renaming a library map.
+  to Revo.
+
+**Done 2026-12-24** (branch `agent/j-20261224-083524-e6e9`, report
+`docs/reports/2026-12-24-marker-map-doubles.md`):
+
+- the growing map no longer takes a sticker twice: `global.rs::join_doubles` joins candidate
+  pairs before `refine_map`, decided by a trial refinement (RMS stays at the noise level), never
+  for entries seen together in one frame;
+- lost capture frames: normal speed 50 -> 22 of 207 total, by `tracker.rs::repair_contradicted`
+  (an entry that 3 frames in a row contradict while the others agree is placed again from its
+  observations; phase 1 only). The fast-speed losses are a different cause (young map, far
+  poses, <3 inliers) and are open;
+- `library.rs::rename_in` renames a stored map (id stays, file follows the name, atomic write,
+  never overwrites). Library only; the app does not call it yet.
+
+Still open from that work: the fast-speed lost-frame cause; an orbit-case map-error regression
+of the repair (report, "Orbit cases"); the app wiring of `rename_in`; the POP 4 test above.
 
 ### 4.11 Every scan mode done, then fine-tuned; test objects per tracking mode (user, 2026-12-12) — planned
 

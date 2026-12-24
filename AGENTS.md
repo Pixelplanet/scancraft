@@ -959,3 +959,11 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   - **Stored marker map**: the turntable's working volume waits for the first pose on the map. When the
     scanner stood elsewhere than at the map capture it was set up at a guessed place and cut the part
     (benchmark case `global-true-table-normal`, seed 1: coverage 22 -> 100 %).
+- 2026-12-24 (agent pool, branch `agent/j-20261224-083524-e6e9`) — **Marker map capture fixes**
+  (`docs/reports/2026-12-24-marker-map-doubles.md`): `global.rs::join_doubles` joins doubled
+  stickers by a trial refinement before `refine_map` (never entries seen together in one frame);
+  `tracker.rs::repair_contradicted` re-places an entry that 3 frames contradict while the others
+  agree (map captures only; normal-speed lost frames 50 -> 22 of 207 total, fast-speed cause
+  diagnosed but open); `library.rs::rename_in` renames a stored map (id stays, atomic, no
+  overwrite; not wired into the app). Simulator only; an orbit-case map-error regression of the
+  repair is documented in the report.
