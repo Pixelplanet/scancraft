@@ -1,0 +1,1079 @@
+//! Test support for the setup-removal proof: synthetic scanning setups (table, marker blocks,
+//! fixture) and parts, rendered by raycasting with exact per-point truth (which shape each point
+//! lies on), plus the metrics the targets are measured with.
+//!
+//! Everything is in millimetres, z up, table top at z = 0. A pass is rendered in the setup frame
+//! and then moved by a known offset (rotation + translation); the truth correction is the inverse.
+
+#![allow(dead_code)]
+
+use glam::{Quat, Vec3};
+use scancraft_fusion::{remove_setup, SetupConfig, SetupRemoval};
+use std::collections::HashMap;
+
+/// Deterministic random numbers (LCG + Box-Muller).
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        Rng(seed.max(1))
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0
+    }
+
+    /// Uniform in [0, 1).
+    pub fn uniform(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) / ((1u64 << 24) as f32)
+    }
+
+    /// Standard normal.
+    pub fn gaussian(&mut self) -> f32 {
+        let u1 = self.uniform().max(1e-7);
+        let u2 = self.uniform();
+        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f32::consts::PI * u2).cos()
+    }
+}
+
+/// A solid the raycast renderer can hit.
+#[derive(Clone, Copy, Debug)]
+pub enum Shape {
+    Box { min: Vec3, max: Vec3 },
+    Sphere { c: Vec3, r: f32 },
+    /// Upper half (z >= c.z) of a sphere: a dome standing on a plane through its centre.
+    Dome { c: Vec3, r: f32 },
+    Cyl { a: Vec3, b: Vec3, r: f32 },
+}
+
+pub fn bx(min: Vec3, max: Vec3) -> Shape {
+    Shape::Box {
+        min: min.min(max),
+        max: min.max(max),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Hit {
+    pub t: f32,
+    pub n: Vec3,
+}
+
+impl Shape {
+    /// Nearest positive intersection of the ray `(ro, rd)` (rd unit) with the solid.
+    pub fn intersect(&self, ro: Vec3, rd: Vec3) -> Option<Hit> {
+        match *self {
+            Shape::Box { min, max } => {
+                let mut tmin = f32::NEG_INFINITY;
+                let mut tmax = f32::INFINITY;
+                let mut n = Vec3::ZERO;
+                for axis in 0..3 {
+                    let (o, d, lo, hi) = (ro[axis], rd[axis], min[axis], max[axis]);
+                    if d.abs() < 1e-12 {
+                        if o < lo || o > hi {
+                            return None;
+                        }
+                        continue;
+                    }
+                    let mut t1 = (lo - o) / d;
+                    let mut t2 = (hi - o) / d;
+                    let mut sign = -1.0f32;
+                    if t1 > t2 {
+                        std::mem::swap(&mut t1, &mut t2);
+                        sign = 1.0;
+                    }
+                    if t1 > tmin {
+                        tmin = t1;
+                        n = Vec3::ZERO;
+                        n[axis] = sign;
+                    }
+                    tmax = tmax.min(t2);
+                    if tmin > tmax {
+                        return None;
+                    }
+                }
+                if tmax < 1e-6 {
+                    return None;
+                }
+                if tmin > 1e-6 {
+                    Some(Hit { t: tmin, n })
+                } else {
+                    // The origin is inside the box: the exit face. Its normal is the axis that
+                    // produced tmax (recomputed here, since the loop only tracked the entry).
+                    let mut t_exit = f32::NEG_INFINITY;
+                    let mut n_exit = Vec3::ZERO;
+                    for axis in 0..3 {
+                        let (o, d, lo, hi) = (ro[axis], rd[axis], min[axis], max[axis]);
+                        if d.abs() < 1e-12 {
+                            continue;
+                        }
+                        let t2 = if d > 0.0 { (hi - o) / d } else { (lo - o) / d };
+                        if t2 > t_exit {
+                            t_exit = t2;
+                            n_exit = Vec3::ZERO;
+                            n_exit[axis] = if d > 0.0 { 1.0 } else { -1.0 };
+                        }
+                    }
+                    Some(Hit { t: t_exit, n: n_exit })
+                }
+            }
+            Shape::Sphere { c, r } => {
+                let oc = ro - c;
+                let b = oc.dot(rd);
+                let cc = oc.dot(oc) - r * r;
+                let disc = b * b - cc;
+                if disc < 0.0 {
+                    return None;
+                }
+                let sq = disc.sqrt();
+                let mut t = -b - sq;
+                if t < 1e-6 {
+                    t = -b + sq;
+                    if t < 1e-6 {
+                        return None;
+                    }
+                }
+                let p = ro + rd * t;
+                Some(Hit {
+                    t,
+                    n: (p - c) / r,
+                })
+            }
+            Shape::Dome { c, r } => {
+                let oc = ro - c;
+                let b = oc.dot(rd);
+                let cc = oc.dot(oc) - r * r;
+                let disc = b * b - cc;
+                let mut best: Option<Hit> = None;
+                if disc >= 0.0 {
+                    let sq = disc.sqrt();
+                    for t in [-b - sq, -b + sq] {
+                        if t < 1e-6 {
+                            continue;
+                        }
+                        let p = ro + rd * t;
+                        if p.z >= c.z - 1e-4 {
+                            let n = (p - c) / r;
+                            if best.map(|h| t < h.t).unwrap_or(true) {
+                                best = Some(Hit { t, n });
+                            }
+                        }
+                    }
+                }
+                // The flat base (z = c.z, radius r), facing down.
+                if rd.z.abs() > 1e-12 {
+                    let t = (c.z - ro.z) / rd.z;
+                    if t > 1e-6 {
+                        let p = ro + rd * t;
+                        let d = p - c;
+                        if d.x * d.x + d.y * d.y <= r * r && best.map(|h| t < h.t).unwrap_or(true) {
+                            best = Some(Hit { t, n: Vec3::new(0.0, 0.0, -1.0) });
+                        }
+                    }
+                }
+                best
+            }
+            Shape::Cyl { a, b, r } => {
+                let axis = b - a;
+                let len = axis.length();
+                let w = axis / len;
+                let u = w.any_orthonormal_vector();
+                let v = w.cross(u);
+                let rel = ro - a;
+                let ro_l = Vec3::new(rel.dot(u), rel.dot(v), rel.dot(w));
+                let rd_l = Vec3::new(rd.dot(u), rd.dot(v), rd.dot(w));
+                let mut best: Option<Hit> = None;
+                let mut offer = |t: f32, n: Vec3| {
+                    if t > 1e-6 && best.map(|h| t < h.t).unwrap_or(true) {
+                        best = Some(Hit { t, n });
+                    }
+                };
+                let qa = rd_l.x * rd_l.x + rd_l.y * rd_l.y;
+                if qa > 1e-12 {
+                    let qb = 2.0 * (ro_l.x * rd_l.x + ro_l.y * rd_l.y);
+                    let qc = ro_l.x * ro_l.x + ro_l.y * ro_l.y - r * r;
+                    let disc = qb * qb - 4.0 * qa * qc;
+                    if disc >= 0.0 {
+                        let sq = disc.sqrt();
+                        for t in [(-qb - sq) / (2.0 * qa), (-qb + sq) / (2.0 * qa)] {
+                            let z = ro_l.z + t * rd_l.z;
+                            if z >= 0.0 && z <= len {
+                                let p = ro + rd * t;
+                                let radial = (p - a) - w * (p - a).dot(w);
+                                if radial.length_squared() > 1e-12 {
+                                    offer(t, radial.normalize());
+                                }
+                            }
+                        }
+                    }
+                }
+                if rd_l.z.abs() > 1e-12 {
+                    for (zc, cn) in [(0.0f32, -w), (len, w)] {
+                        let t = (zc - ro_l.z) / rd_l.z;
+                        let x = ro_l.x + t * rd_l.x;
+                        let y = ro_l.y + t * rd_l.y;
+                        if x * x + y * y <= r * r {
+                            // The cap's outward normal opposes the ray at an entry hit and
+                            // follows it at an exit hit (origin inside the cylinder).
+                            let n = if rd.dot(cn) > 0.0 { -cn } else { cn };
+                            offer(t, n);
+                        }
+                    }
+                }
+                best
+            }
+        }
+    }
+}
+
+/// Which shape a point lies on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Table,
+    Block(usize),
+    Fixture,
+    Part,
+}
+
+#[derive(Clone)]
+pub struct Scene {
+    pub shapes: Vec<(Shape, Kind)>,
+}
+
+/// The marker blocks: centres and half sizes (14 x 10 x 6 mm).
+pub const BLOCKS: [(f32, f32); 3] = [(-28.0, -24.0), (26.0, -24.0), (0.0, 30.0)];
+
+/// The empty scanning setup: table 160 x 140 (top z = 0), three marker blocks, an L fixture at
+/// the +y edge (plate y in [50, 54], z in [0, 40]; foot y in [54, 66], z in [0, 4]).
+pub fn setup_scene() -> Scene {
+    let mut s = Scene { shapes: Vec::new() };
+    s.shapes.push((
+        bx(Vec3::new(-80.0, -70.0, -12.0), Vec3::new(80.0, 70.0, 0.0)),
+        Kind::Table,
+    ));
+    for (i, &(x, y)) in BLOCKS.iter().enumerate() {
+        s.shapes.push((
+            bx(Vec3::new(x - 7.0, y - 5.0, 0.0), Vec3::new(x + 7.0, y + 5.0, 6.0)),
+            Kind::Block(i),
+        ));
+    }
+    add_fixture(&mut s, 1.0, 0.0);
+    s
+}
+
+/// The fixture, mirrored to -y when `side` is -1 and shifted by `dx` in x.
+pub fn add_fixture(s: &mut Scene, side: f32, dx: f32) {
+    let plate = bx(
+        Vec3::new(-70.0 + dx, 50.0 * side, 0.0),
+        Vec3::new(-40.0 + dx, 54.0 * side, 40.0),
+    );
+    let foot = bx(
+        Vec3::new(-70.0 + dx, 54.0 * side, 0.0),
+        Vec3::new(-40.0 + dx, 66.0 * side, 4.0),
+    );
+    s.shapes.push((plate, Kind::Fixture));
+    s.shapes.push((foot, Kind::Fixture));
+}
+
+/// A setup with marker block `i` shifted by `d` (for the moved-block case).
+pub fn setup_scene_with_block_shift(i: usize, d: Vec3) -> Scene {
+    let mut s = setup_scene();
+    let (shape, kind) = s.shapes[1 + i];
+    if let Shape::Box { min, max } = shape {
+        s.shapes[1 + i] = (bx(min + d, max + d), kind);
+    }
+    s
+}
+
+/// A wrong setup: fixture mirrored to the other side, blocks shifted 25 mm in x.
+pub fn wrong_setup_scene() -> Scene {
+    let mut s = Scene { shapes: Vec::new() };
+    s.shapes.push((
+        bx(Vec3::new(-80.0, -70.0, -12.0), Vec3::new(80.0, 70.0, 0.0)),
+        Kind::Table,
+    ));
+    for (i, &(x, y)) in BLOCKS.iter().enumerate() {
+        s.shapes.push((
+            bx(
+                Vec3::new(x - 7.0 + 25.0, y - 5.0, 0.0),
+                Vec3::new(x + 7.0 + 25.0, y + 5.0, 6.0),
+            ),
+            Kind::Block(i),
+        ));
+    }
+    add_fixture(&mut s, -1.0, 0.0);
+    s
+}
+
+/// The parts of the proof.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Part {
+    Box,
+    Plate,
+    CylinderLying,
+    Dome,
+    Bracket,
+    TouchingFixture,
+}
+
+pub const PARTS: [Part; 6] = [
+    Part::Box,
+    Part::Plate,
+    Part::CylinderLying,
+    Part::Dome,
+    Part::Bracket,
+    Part::TouchingFixture,
+];
+
+impl Part {
+    /// Centre of the part on the table (for aiming close-up views).
+    pub fn centre(&self) -> Vec3 {
+        match self {
+            Part::TouchingFixture => Vec3::new(-55.0, 40.0, 0.0),
+            _ => Vec3::ZERO,
+        }
+    }
+}
+
+pub fn add_part(s: &mut Scene, part: Part) {
+    match part {
+        Part::Box => s.shapes.push((
+            bx(Vec3::new(-20.0, -15.0, 0.0), Vec3::new(20.0, 15.0, 25.0)),
+            Kind::Part,
+        )),
+        Part::Plate => s.shapes.push((
+            bx(Vec3::new(-25.0, -15.0, 0.0), Vec3::new(25.0, 15.0, 3.0)),
+            Kind::Part,
+        )),
+        Part::CylinderLying => s.shapes.push((
+            Shape::Cyl {
+                a: Vec3::new(-25.0, 0.0, 10.0),
+                b: Vec3::new(25.0, 0.0, 10.0),
+                r: 10.0,
+            },
+            Kind::Part,
+        )),
+        // A dome: the upper half of a sphere standing on the table (the renderer has no CSG,
+        // so the lower half is left out rather than rendered through the table).
+        Part::Dome => s.shapes.push((
+            Shape::Dome {
+                c: Vec3::ZERO,
+                r: 20.0,
+            },
+            Kind::Part,
+        )),
+        Part::Bracket => {
+            s.shapes.push((
+                bx(Vec3::new(-15.0, -15.0, 0.0), Vec3::new(15.0, -10.0, 35.0)),
+                Kind::Part,
+            ));
+            s.shapes.push((
+                bx(Vec3::new(-15.0, -10.0, 0.0), Vec3::new(15.0, 10.0, 5.0)),
+                Kind::Part,
+            ));
+        }
+        Part::TouchingFixture => s.shapes.push((
+            bx(Vec3::new(-65.0, 30.0, 0.0), Vec3::new(-45.0, 50.0, 20.0)),
+            Kind::Part,
+        )),
+    }
+}
+
+/// An orthographic view: rays travel along `d` through an image plane around `centre`.
+#[derive(Clone, Copy)]
+pub struct View {
+    pub d: Vec3,
+    pub base: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    pub half_w: f32,
+    pub half_h: f32,
+}
+
+/// Scanner at azimuth `az_deg` (position direction in xy), elevation `el_deg`, looking at
+/// `centre`; the image plane covers `2*half_w` x `2*half_h` mm.
+pub fn view(az_deg: f32, el_deg: f32, centre: Vec3, half_w: f32, half_h: f32) -> View {
+    let az = az_deg.to_radians();
+    let el = el_deg.to_radians();
+    let to_scanner = Vec3::new(el.cos() * az.cos(), el.cos() * az.sin(), el.sin());
+    let d = -to_scanner;
+    let up_world = if d.z.abs() > 0.95 { Vec3::Y } else { Vec3::Z };
+    let right = d.cross(up_world).normalize();
+    let up = right.cross(d).normalize();
+    View {
+        d,
+        base: centre - d * 500.0,
+        right,
+        up,
+        half_w,
+        half_h,
+    }
+}
+
+/// The views the empty setup is recorded from (all from the -y half: the fixture's +y face, the
+/// blocks' +y faces and the table strip behind the fixture are never recorded).
+pub fn setup_views() -> Vec<View> {
+    vec![
+        view(-90.0, 50.0, Vec3::ZERO, 85.0, 75.0),
+        view(-90.0, 30.0, Vec3::ZERO, 85.0, 75.0),
+        view(-45.0, 45.0, Vec3::ZERO, 85.0, 75.0),
+        view(-135.0, 45.0, Vec3::ZERO, 85.0, 75.0),
+    ]
+}
+
+/// How much of the setup a pass sees.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Vis {
+    Full,
+    Mid,
+    Low,
+}
+
+pub fn pass_views(vis: Vis, part: Part) -> Vec<View> {
+    let all = setup_views();
+    match vis {
+        // Every recorded view again: the whole setup is seen.
+        Vis::Full => all,
+        // Two of the four recorded views: about half of the setup.
+        Vis::Mid => vec![all[0], all[2]],
+        // Two close-up views on the part (directions of two recorded views, smaller images):
+        // about a fifth of the setup, with the blocks or the fixture giving the sideways
+        // constraints.
+        Vis::Low => {
+            let c = part.centre();
+            [all[0], all[2]]
+                .into_iter()
+                .map(|v| View {
+                    half_w: 30.0,
+                    half_h: 30.0,
+                    base: c - v.d * 500.0,
+                    ..v
+                })
+                .collect()
+        }
+    }
+}
+
+/// A rendered cloud. `points`/`normals` are in the pass frame (after the offset is applied),
+/// `truth`/`truth_normals` in the setup frame (before it).
+pub struct Cloud {
+    pub points: Vec<Vec3>,
+    pub normals: Vec<Vec3>,
+    pub truth: Vec<Vec3>,
+    pub truth_normals: Vec<Vec3>,
+    pub kinds: Vec<Kind>,
+    /// (view direction bits, pixel) of each point, for projective correspondences.
+    pub rays: Vec<([u32; 3], i32, i32)>,
+}
+
+impl Cloud {
+    pub fn len(&self) -> usize {
+        self.points.len()
+    }
+}
+
+/// Render the scene from `views` with sampling pitch `pitch` mm and along-normal noise `noise`
+/// mm (normals get about 1.5 degrees of noise).
+pub fn render(scene: &Scene, views: &[View], pitch: f32, noise: f32, rng: &mut Rng) -> Cloud {
+    render_jitter(scene, views, pitch, noise, 0.0, rng)
+}
+
+/// As [`render`], with each ray's image-plane position jittered by up to `jitter` mm (a real
+/// scanner's sampling is not an exact grid) and each hit distance jittered by up to `range_jitter`
+/// mm.
+pub fn render_jitter(
+    scene: &Scene,
+    views: &[View],
+    pitch: f32,
+    noise: f32,
+    jitter: f32,
+    rng: &mut Rng,
+) -> Cloud {
+    render_full(scene, views, pitch, noise, jitter, 0.0, rng)
+}
+
+/// As [`render_jitter`], with each hit distance also jittered by up to `range_jitter` mm along
+/// the ray (independent per cloud: the scanner's range noise is not only along the normal).
+pub fn render_full(
+    scene: &Scene,
+    views: &[View],
+    pitch: f32,
+    noise: f32,
+    jitter: f32,
+    range_jitter: f32,
+    rng: &mut Rng,
+) -> Cloud {
+    let mut out = Cloud {
+        points: Vec::new(),
+        normals: Vec::new(),
+        truth: Vec::new(),
+        truth_normals: Vec::new(),
+        kinds: Vec::new(),
+        rays: Vec::new(),
+    };
+    for v in views.iter() {
+        let nw = (v.half_w * 2.0 / pitch).ceil() as i32;
+        let nh = (v.half_h * 2.0 / pitch).ceil() as i32;
+        for i in 0..=nw {
+            for j in 0..=nh {
+                let s = -v.half_w + (i as f32 + 0.5 + jitter * (rng.uniform() - 0.5)) * pitch;
+                let t = -v.half_h + (j as f32 + 0.5 + jitter * (rng.uniform() - 0.5)) * pitch;
+                let ro = v.base + v.right * s + v.up * t;
+                let rd = v.d;
+                let mut best: Option<(f32, Vec3, usize)> = None;
+                for (si, (shape, _)) in scene.shapes.iter().enumerate() {
+                    if let Some(h) = shape.intersect(ro, rd) {
+                        if best.map(|(bt, _, _)| h.t < bt).unwrap_or(true) {
+                            best = Some((h.t, h.n, si));
+                        }
+                    }
+                }
+                if let Some((t, n, si)) = best {
+                    // The exact surface point and normal (the truth), then the noisy measurement.
+                    let exact = ro + rd * t;
+                    let t = t + range_jitter * (rng.uniform() - 0.5);
+                    let p = ro + rd * t + n * (noise * rng.gaussian());
+                    let nn = (n
+                        + Vec3::new(rng.gaussian(), rng.gaussian(), rng.gaussian()) * 0.026)
+                        .normalize();
+                    out.points.push(p);
+                    out.normals.push(nn);
+                    out.truth.push(exact);
+                    out.truth_normals.push(n);
+                    out.kinds.push(scene.shapes[si].1);
+                    out.rays.push(([v.d.x.to_bits(), v.d.y.to_bits(), v.d.z.to_bits()], i, j));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Move a cloud from the setup frame into the pass frame: `p_pass = rot * p + trans`.
+pub fn apply_offset(cloud: &mut Cloud, rot: Quat, trans: Vec3) {
+    for i in 0..cloud.points.len() {
+        cloud.points[i] = rot * cloud.points[i] + trans;
+        cloud.normals[i] = rot * cloud.normals[i];
+    }
+}
+
+/// The offset of a case: translation of `off_mm` along (1, -2, 2), rotation of `off_deg` about
+/// (0.3, -0.5, 0.8), both about the origin.
+pub fn offset(off_mm: f32, off_deg: f32) -> (Quat, Vec3) {
+    let trans = Vec3::new(1.0, -2.0, 2.0).normalize() * off_mm;
+    let axis = Vec3::new(0.3, -0.5, 0.8).normalize();
+    let rot = if off_deg == 0.0 {
+        Quat::IDENTITY
+    } else {
+        Quat::from_axis_angle(axis, off_deg.to_radians())
+    };
+    (rot, trans)
+}
+
+/// Simple grid for "is there a point within r" queries in the tests.
+pub struct PointGrid {
+    cell: f32,
+    pts: Vec<Vec3>,
+    nrm: Vec<Vec3>,
+    cells: HashMap<[i32; 3], Vec<u32>>,
+}
+
+impl PointGrid {
+    pub fn build(pts: &[Vec3], nrm: &[Vec3], cell: f32) -> PointGrid {
+        let mut g = PointGrid {
+            cell,
+            pts: Vec::new(),
+            nrm: Vec::new(),
+            cells: HashMap::new(),
+        };
+        for (i, p) in pts.iter().enumerate() {
+            if !p.is_finite() {
+                continue;
+            }
+            let at = g.pts.len() as u32;
+            g.pts.push(*p);
+            g.nrm.push(nrm[i]);
+            let key = [
+                (p.x / cell).floor() as i32,
+                (p.y / cell).floor() as i32,
+                (p.z / cell).floor() as i32,
+            ];
+            g.cells.entry(key).or_default().push(at);
+        }
+        g
+    }
+
+    /// Any point within `r` of `p` (any normal).
+    pub fn any_within(&self, p: Vec3, r: f32) -> bool {
+        self.any_within_facing(p, Vec3::ZERO, r, -2.0)
+    }
+
+    /// Any point within `r` of `p` whose normal agrees with `n` by at least `cos`.
+    pub fn any_within_facing(&self, p: Vec3, n: Vec3, r: f32, cos: f32) -> bool {
+        let reach = (r / self.cell).ceil() as i32;
+        let base = [
+            (p.x / self.cell).floor() as i32,
+            (p.y / self.cell).floor() as i32,
+            (p.z / self.cell).floor() as i32,
+        ];
+        let r2 = r * r;
+        for dx in -reach..=reach {
+            for dy in -reach..=reach {
+                for dz in -reach..=reach {
+                    let key = [base[0] + dx, base[1] + dy, base[2] + dz];
+                    if let Some(list) = self.cells.get(&key) {
+                        for &i in list {
+                            let q = self.pts[i as usize];
+                            if q.distance_squared(p) <= r2 && self.nrm[i as usize].dot(n) >= cos {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+/// The measurements of one run against the targets.
+#[derive(Default, Clone, Debug)]
+pub struct Metrics {
+    pub pass_points: usize,
+    pub part_far_total: usize,
+    pub part_far_removed: usize,
+    pub wall_low_total: usize,
+    pub wall_low_kept: usize,
+    pub rec_total: usize,
+    pub rec_removed: usize,
+    pub unrec_total: usize,
+    pub unrec_kept: usize,
+    pub moved_total: usize,
+    pub moved_kept: usize,
+    pub moved_far_total: usize,
+    pub moved_far_kept: usize,
+    pub rot_err_deg: f32,
+    pub disp_err_max: f32,
+    pub disp_err_mean: f32,
+    pub visibility: f32,
+    pub refused: Option<String>,
+    pub removed: usize,
+    pub crumbs: usize,
+    pub noise_mm: f32,
+    pub limit_mm: f32,
+}
+
+impl Metrics {
+    pub fn part_far_share(&self) -> f32 {
+        share(self.part_far_removed, self.part_far_total)
+    }
+    pub fn wall_low_kept_share(&self) -> f32 {
+        share(self.wall_low_kept, self.wall_low_total)
+    }
+    pub fn rec_share(&self) -> f32 {
+        share(self.rec_removed, self.rec_total)
+    }
+    pub fn unrec_kept_share(&self) -> f32 {
+        share(self.unrec_kept, self.unrec_total)
+    }
+    pub fn moved_kept_share(&self) -> f32 {
+        share(self.moved_kept, self.moved_total)
+    }
+
+    /// Share of the moved block's points far from any recorded setup surface that were kept.
+    pub fn moved_far_kept_share(&self) -> f32 {
+        share(self.moved_far_kept, self.moved_far_total)
+    }
+}
+
+fn share(a: usize, b: usize) -> f32 {
+    if b == 0 {
+        1.0
+    } else {
+        a as f32 / b as f32
+    }
+}
+
+/// Measure a run. `setup_cloud` is the recorded setup (setup frame), `true_rot`/`true_trans` the
+/// offset that was applied to the pass, `moved_block` the block index that moved in the pass.
+pub fn evaluate(
+    cloud: &Cloud,
+    setup_cloud: &Cloud,
+    removal: &SetupRemoval,
+    true_rot: Quat,
+    true_trans: Vec3,
+    moved_block: Option<usize>,
+) -> Metrics {
+    let mut m = Metrics {
+        pass_points: cloud.len(),
+        refused: removal.refused.clone(),
+        removed: removal.counts.removed,
+        crumbs: removal.counts.crumbs,
+        noise_mm: removal.noise_mm,
+        limit_mm: removal.limit_mm,
+        ..Default::default()
+    };
+    let setup_grid = PointGrid::build(&setup_cloud.truth, &setup_cloud.truth_normals, 2.0);
+    for i in 0..cloud.len() {
+        let flagged = removal.removed(i);
+        let kind = cloud.kinds[i];
+        let tz = cloud.truth[i].z;
+        let tnz = cloud.truth_normals[i].z;
+        match kind {
+            Kind::Part => {
+                if tz > 1.0 {
+                    m.part_far_total += 1;
+                    if flagged {
+                        m.part_far_removed += 1;
+                    }
+                }
+                if tz <= 1.0 && tz >= -0.5 && tnz.abs() < 0.5 {
+                    m.wall_low_total += 1;
+                    if !flagged {
+                        m.wall_low_kept += 1;
+                    }
+                }
+            }
+            Kind::Block(b) if Some(b) == moved_block => {
+                m.moved_total += 1;
+                if !flagged {
+                    m.moved_kept += 1;
+                }
+                // The brief's rules remove points that lie on the recorded setup surface; a
+                // moved block's bottom face still lies on the recorded table strip and its top
+                // face is coplanar with the old block's top where they overlap. Those points are
+                // genuinely on the recorded setup, so the meaningful check is on the moved
+                // block's points that are NOT near any recorded setup surface.
+                let near = setup_grid.any_within(cloud.truth[i], 1.0);
+                if !near {
+                    m.moved_far_total += 1;
+                    if !flagged {
+                        m.moved_far_kept += 1;
+                    }
+                }
+            }
+            _ => {
+                // Recorded there: a recorded setup point within 2 mm (any facing). A point on
+                // an unrecorded face may sit close to a recorded edge point; the facing test
+                // would call that recorded, so it is not used here.
+                let near = setup_grid.any_within(cloud.truth[i], 2.0);
+                if near {
+                    m.rec_total += 1;
+                    if flagged {
+                        m.rec_removed += 1;
+                    }
+                } else {
+                    m.unrec_total += 1;
+                    if !flagged {
+                        m.unrec_kept += 1;
+                    }
+                }
+            }
+        }
+    }
+    // Visibility: share of the setup cloud with a pass point near it.
+    let pass_grid = PointGrid::build(&cloud.truth, &cloud.truth_normals, 1.5);
+    let mut seen = 0usize;
+    let mut total = 0usize;
+    for (i, p) in setup_cloud.truth.iter().enumerate() {
+        if i % 7 != 0 {
+            continue;
+        }
+        total += 1;
+        if pass_grid.any_within_facing(*p, setup_cloud.truth_normals[i], 1.5, 0.3) {
+            seen += 1;
+        }
+    }
+    m.visibility = share(seen, total);
+    // Correction error, measured by where the found correction puts known setup points.
+    if let Some(c) = removal.correction {
+        let q = c.rotation * true_rot;
+        m.rot_err_deg = 2.0 * q.w.abs().clamp(-1.0, 1.0).acos().to_degrees();
+        let mut sum = 0.0f32;
+        let mut n = 0usize;
+        for (i, p) in setup_cloud.truth.iter().enumerate() {
+            if i % 13 != 0 {
+                continue;
+            }
+            let p_pass = true_rot * *p + true_trans;
+            let est = c.apply(p_pass);
+            let e = est.distance(*p);
+            m.disp_err_max = m.disp_err_max.max(e);
+            sum += e;
+            n += 1;
+        }
+        if n > 0 {
+            m.disp_err_mean = sum / n as f32;
+        }
+    } else {
+        m.rot_err_deg = f32::INFINITY;
+        m.disp_err_max = f32::INFINITY;
+        m.disp_err_mean = f32::INFINITY;
+    }
+    m
+}
+
+/// One matrix case.
+#[derive(Clone, Copy, Debug)]
+pub struct CaseSpec {
+    pub part: Part,
+    pub noise: f32,
+    pub off_mm: f32,
+    pub off_deg: f32,
+    pub vis: Vis,
+    pub seed: u64,
+}
+
+/// Render setup and pass for a case and run `remove_setup` on them.
+pub fn run_case(spec: &CaseSpec) -> (Metrics, SetupRemoval) {
+    run_case_with_setup(spec, &setup_scene(), None)
+}
+
+/// As [`run_case`], with a chosen setup scene and an optional moved block in the pass scene.
+pub fn run_case_with_setup(
+    spec: &CaseSpec,
+    setup: &Scene,
+    moved_block: Option<(usize, Vec3)>,
+) -> (Metrics, SetupRemoval) {
+    run_case_scenes(spec, setup, setup, moved_block)
+}
+
+/// As [`run_case_with_setup`], with different scenes for the setup recording and the pass: the
+/// wrong-setup case records the wrong setup but scans the real scene.
+pub fn run_case_scenes(
+    spec: &CaseSpec,
+    record_scene: &Scene,
+    pass_base_scene: &Scene,
+    moved_block: Option<(usize, Vec3)>,
+) -> (Metrics, SetupRemoval) {
+    let mut rng = Rng::new(spec.seed.wrapping_mul(7919).wrapping_add(17));
+    // A real scanner does not sample an exact grid: jitter the rays and the range, differently
+    // for the setup recording and the pass.
+    let setup_cloud = render_full(record_scene, &setup_views(), 0.7, spec.noise, 0.8, 0.0, &mut rng);
+    let mut pass_scene = pass_base_scene.clone();
+    if let Some((b, d)) = moved_block {
+        let (shape, kind) = pass_scene.shapes[1 + b];
+        if let Shape::Box { min, max } = shape {
+            pass_scene.shapes[1 + b] = (bx(min + d, max + d), kind);
+        }
+    }
+    add_part(&mut pass_scene, spec.part);
+    let views = pass_views(spec.vis, spec.part);
+    let mut pass_cloud = render_full(&pass_scene, &views, 0.7, spec.noise, 0.8, 0.0, &mut rng);
+    let (rot, trans) = offset(spec.off_mm, spec.off_deg);
+    apply_offset(&mut pass_cloud, rot, trans);
+    let removal = remove_setup(
+        &pass_cloud.points,
+        Some(&pass_cloud.normals),
+        &setup_cloud.points,
+        Some(&setup_cloud.normals),
+        &SetupConfig::default(),
+        None,
+    );
+    let m = evaluate(
+        &pass_cloud,
+        &setup_cloud,
+        &removal,
+        rot,
+        trans,
+        moved_block.map(|(b, _)| b),
+    );
+    (m, removal)
+}
+
+/// All matrix cases for one seed.
+pub fn matrix_cases(seed: u64) -> Vec<CaseSpec> {
+    let mut out = Vec::new();
+    for part in PARTS {
+        for noise in [0.05f32, 0.15] {
+            for (off_mm, off_deg) in [(0.0f32, 0.0f32), (0.3, 0.0), (0.5, 0.2)] {
+                for vis in [Vis::Full, Vis::Mid, Vis::Low] {
+                    out.push(CaseSpec {
+                        part,
+                        noise,
+                        off_mm,
+                        off_deg,
+                        vis,
+                        seed,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The target checks of one case; returns a list of failures (empty when all targets are met).
+pub fn check_targets(spec: &CaseSpec, m: &Metrics) -> Vec<String> {
+    let mut bad = Vec::new();
+    let tag = format!(
+        "{:?} noise {} off {}/{} {:?} seed {}",
+        spec.part, spec.noise, spec.off_mm, spec.off_deg, spec.vis, spec.seed
+    );
+    if m.refused.is_some() {
+        bad.push(format!("{tag}: refused: {:?}", m.refused));
+        return bad;
+    }
+    if m.part_far_total > 0 && m.part_far_share() > 0.001 {
+        bad.push(format!(
+            "{tag}: part points >1mm from the table wrongly removed: {} of {} ({:.4} %)",
+            m.part_far_removed,
+            m.part_far_total,
+            m.part_far_share() * 100.0
+        ));
+    }
+    if m.wall_low_total > 0 && m.wall_low_kept_share() < 0.70 {
+        bad.push(format!(
+            "{tag}: lowest 1mm of side walls kept: {} of {} ({:.1} %)",
+            m.wall_low_kept,
+            m.wall_low_total,
+            m.wall_low_kept_share() * 100.0
+        ));
+    }
+    if m.rec_total > 0 && m.rec_share() < 0.98 {
+        bad.push(format!(
+            "{tag}: recorded setup removed: {} of {} ({:.2} %)",
+            m.rec_removed,
+            m.rec_total,
+            m.rec_share() * 100.0
+        ));
+    }
+    if m.unrec_total > 0 && m.unrec_kept_share() < 0.95 {
+        bad.push(format!(
+            "{tag}: unrecorded setup kept: {} of {} ({:.2} %)",
+            m.unrec_kept,
+            m.unrec_total,
+            m.unrec_kept_share() * 100.0
+        ));
+    }
+    if m.rot_err_deg > 0.03 {
+        bad.push(format!("{tag}: rotation error {:.4} deg", m.rot_err_deg));
+    }
+    if m.disp_err_max > 0.05 {
+        bad.push(format!(
+            "{tag}: correction displacement error max {:.4} mm (mean {:.4})",
+            m.disp_err_max, m.disp_err_mean
+        ));
+    }
+    bad
+}
+
+/// True projective correspondences between two renders of the same scene from the same views:
+/// points that share (view, pixel) hit the same surface point. Returns (pass point, setup point)
+/// pairs in their own frames.
+pub fn true_pairs(a: &Cloud, b: &Cloud) -> Vec<(Vec3, Vec3)> {
+    let mut map: HashMap<([u32; 3], i32, i32), Vec3> = HashMap::new();
+    for i in 0..b.len() {
+        map.insert(b.rays[i], b.points[i]);
+    }
+    let mut out = Vec::new();
+    for i in 0..a.len() {
+        if let Some(q) = map.get(&a.rays[i]) {
+            out.push((a.points[i], *q));
+        }
+    }
+    out
+}
+
+/// Least-squares rigid fit (point-to-point Gauss-Newton) of `from` onto `to` pairs.
+pub fn lsq_fit(pairs: &[(Vec3, Vec3)]) -> (Quat, Vec3) {
+    let mut r = Quat::IDENTITY;
+    let mut t = Vec3::ZERO;
+    for _ in 0..50 {
+        let mut ata = [[0f64; 6]; 6];
+        let mut atb = [0f64; 6];
+        for (p, q) in pairs {
+            let pc = r * *p + t;
+            let d = *q - pc;
+            for k in 0..3 {
+                let e = [Vec3::X, Vec3::Y, Vec3::Z][k];
+                let c = pc.cross(e);
+                let mut a = [0f64; 6];
+                a[0] = c.x as f64;
+                a[1] = c.y as f64;
+                a[2] = c.z as f64;
+                a[3 + k] = 1.0;
+                for i2 in 0..6 {
+                    atb[i2] += a[i2] * d[k] as f64;
+                    for j2 in 0..6 {
+                        ata[i2][j2] += a[i2] * a[j2];
+                    }
+                }
+            }
+        }
+        for i2 in 0..6 {
+            ata[i2][i2] += 1e-9;
+        }
+        let mut a = ata;
+        let mut b = atb;
+        for col in 0..6 {
+            let mut piv = col;
+            for rr in (col + 1)..6 {
+                if a[rr][col].abs() > a[piv][col].abs() {
+                    piv = rr;
+                }
+            }
+            if a[piv][col].abs() < 1e-18 {
+                break;
+            }
+            if piv != col {
+                a.swap(piv, col);
+                b.swap(piv, col);
+            }
+            for rr in (col + 1)..6 {
+                let f = a[rr][col] / a[col][col];
+                for cc in col..6 {
+                    a[rr][cc] -= f * a[col][cc];
+                }
+                b[rr] -= f * b[col];
+            }
+        }
+        let mut x = [0f64; 6];
+        for col in (0..6).rev() {
+            let mut s2 = b[col];
+            for cc in (col + 1)..6 {
+                s2 -= a[col][cc] * x[cc];
+            }
+            x[col] = s2 / a[col][col];
+        }
+        let omega = Vec3::new(x[0] as f32, x[1] as f32, x[2] as f32);
+        let dt = Vec3::new(x[3] as f32, x[4] as f32, x[5] as f32);
+        let dq = if omega.length_squared() < 1e-24 {
+            Quat::IDENTITY
+        } else {
+            Quat::from_scaled_axis(omega)
+        };
+        r = dq * r;
+        t = dq * t + dt;
+        if omega.length() < 1e-10 && dt.length() < 1e-7 {
+            break;
+        }
+    }
+    (r, t)
+}
+
+/// Correction error of a fit (r, t) against the true offset (rot, trans), measured by where the
+/// fit puts known setup-frame points.
+pub fn correction_error(r: Quat, t: Vec3, rot: Quat, trans: Vec3, setup_cloud: &Cloud) -> (f32, f32, f32) {
+    let q_err = r * rot;
+    let rot_err = 2.0 * q_err.w.abs().clamp(-1.0, 1.0).acos().to_degrees();
+    let mut max_e = 0.0f32;
+    let mut sum = 0.0f32;
+    let mut n = 0usize;
+    for (i, p) in setup_cloud.truth.iter().enumerate() {
+        if i % 13 != 0 {
+            continue;
+        }
+        let p_pass = rot * *p + trans;
+        let est = r * p_pass + t;
+        let e = est.distance(*p);
+        max_e = max_e.max(e);
+        sum += e;
+        n += 1;
+    }
+    (rot_err, max_e, if n > 0 { sum / n as f32 } else { 0.0 })
+}

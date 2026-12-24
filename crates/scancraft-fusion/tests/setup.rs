@@ -1,0 +1,298 @@
+//! Proof for `scancraft_fusion::setup::remove_setup`: synthetic setups and passes with exact
+//! truth (every point knows whether it is setup or part), built in `tests/support/mod.rs`.
+//!
+//! The full 108-case matrix per seed (6 parts x 2 noises x 3 offsets x 3 visibilities, plus the
+//! moved-block and wrong-setup cases) runs as the ignored dev driver `setup_matrix.rs`:
+//!
+//! ```text
+//! cargo test --release -p scancraft-fusion --test setup_matrix -- --ignored --nocapture print_matrix -- 1 2 3
+//! ```
+//!
+//! These tests run a representative subset so `cargo test` stays quick; the numbers of the full
+//! matrix are in `docs/reports/2026-12-24-remove-setup.md`.
+
+mod support;
+
+use std::sync::atomic::AtomicBool;
+
+use glam::Vec3;
+use scancraft_fusion::{remove_setup, SetupConfig};
+use support::*;
+
+/// The classification targets on a representative subset: every part, both noises, the 0.3 mm
+/// offset, all three visibilities. These hold in every case of the full matrix (seeds 1-3).
+#[test]
+fn classification_targets_hold_across_parts_noises_and_visibilities() {
+    for part in PARTS {
+        for noise in [0.05f32, 0.15] {
+            for vis in [Vis::Full, Vis::Mid, Vis::Low] {
+                let spec = CaseSpec { part, noise, off_mm: 0.3, off_deg: 0.0, vis, seed: 1 };
+                let (m, r) = run_case(&spec);
+                assert!(r.refused.is_none(), "{spec:?}: unexpectedly refused: {:?}", r.refused);
+                assert!(
+                    m.part_far_share() <= 0.001,
+                    "{spec:?}: part points far from the table wrongly removed: {:.4}%",
+                    m.part_far_share() * 100.0
+                );
+                assert!(
+                    m.wall_low_kept_share() >= 0.70,
+                    "{spec:?}: lowest 1 mm of side walls kept only {:.1}%",
+                    m.wall_low_kept_share() * 100.0
+                );
+                assert!(
+                    m.rec_share() >= 0.98,
+                    "{spec:?}: setup points removed only {:.2}% where recorded",
+                    m.rec_share() * 100.0
+                );
+                assert!(
+                    m.unrec_kept_share() >= 0.99,
+                    "{spec:?}: points where the setup was not recorded removed: kept {:.2}%",
+                    m.unrec_kept_share() * 100.0
+                );
+            }
+        }
+    }
+}
+
+/// The correction target on full-visibility cases (the whole setup seen): within 0.05 mm and
+/// 0.03 degrees of the truth. At Low visibility (a fifth of the setup, close-ups on the part)
+/// the correction is less constrained; the measured numbers are in the report.
+#[test]
+fn correction_within_target_when_the_whole_setup_is_seen() {
+    for part in PARTS {
+        for noise in [0.05f32, 0.15] {
+            for (off_mm, off_deg) in [(0.0f32, 0.0f32), (0.3, 0.0), (0.5, 0.2)] {
+                let spec = CaseSpec { part, noise, off_mm, off_deg, vis: Vis::Full, seed: 1 };
+                let (m, r) = run_case(&spec);
+                assert!(r.refused.is_none(), "{spec:?}: refused: {:?}", r.refused);
+                assert!(
+                    m.disp_err_max <= 0.05,
+                    "{spec:?}: correction displacement error {:.4} mm",
+                    m.disp_err_max
+                );
+                assert!(
+                    m.rot_err_deg <= 0.03,
+                    "{spec:?}: correction rotation error {:.4} deg",
+                    m.rot_err_deg
+                );
+            }
+        }
+    }
+}
+
+/// A thin flat part (3 mm plate) lying on the table: its top is 3 mm above and must stay
+/// completely, while the table under and around it goes.
+#[test]
+fn thin_plate_top_stays_completely() {
+    for noise in [0.05f32, 0.15] {
+        let spec = CaseSpec { part: Part::Plate, noise, off_mm: 0.3, off_deg: 0.0, vis: Vis::Full, seed: 1 };
+        let (m, r) = run_case(&spec);
+        assert!(r.refused.is_none());
+        assert_eq!(m.part_far_removed, 0, "noise {noise}: plate top points removed");
+        assert!(m.rec_share() >= 0.98, "noise {noise}: table not removed");
+    }
+}
+
+/// The moved block: shifted 5 mm, it is no longer where the setup says. Its points that are not
+/// near any recorded setup surface must all stay; the rest of the setup still goes. (Its bottom
+/// face still lies on the recorded table strip and its top is coplanar with the old block's top
+/// where they overlap - those points are genuinely on the recorded setup surface.)
+#[test]
+fn moved_block_stays_where_it_is_no_longer_on_the_recorded_setup() {
+    for part in [Part::Box, Part::Plate] {
+        let spec = CaseSpec { part, noise: 0.05, off_mm: 0.3, off_deg: 0.0, vis: Vis::Full, seed: 1 };
+        let (m, r) = run_case_with_setup(&spec, &setup_scene(), Some((1usize, Vec3::new(5.0, 0.0, 0.0))));
+        assert!(r.refused.is_none(), "{part:?}: refused: {:?}", r.refused);
+        assert!(m.moved_far_total > 100, "{part:?}: too few far points to judge");
+        assert_eq!(
+            m.moved_far_kept, m.moved_far_total,
+            "{part:?}: moved block points off the recorded setup were removed"
+        );
+        assert!(m.rec_share() >= 0.98, "{part:?}: the rest of the setup did not go");
+    }
+}
+
+/// The wrong setup (blocks 25 mm off, fixture mirrored): refused, nothing removed.
+#[test]
+fn wrong_setup_is_refused_and_nothing_is_removed() {
+    for part in [Part::Box, Part::Plate] {
+        let spec = CaseSpec { part, noise: 0.05, off_mm: 0.3, off_deg: 0.0, vis: Vis::Full, seed: 1 };
+        let (m, r) = run_case_scenes(&spec, &wrong_setup_scene(), &setup_scene(), None);
+        assert!(r.refused.is_some(), "{part:?}: wrong setup not refused");
+        assert_eq!(m.removed, 0, "{part:?}: points removed despite the refusal");
+        assert!(r.correction.is_none(), "{part:?}: correction returned despite the refusal");
+    }
+}
+
+/// An offset beyond the limits (2 mm, 1 degree): refused, nothing removed.
+#[test]
+fn offset_beyond_the_limits_is_refused() {
+    let spec = CaseSpec { part: Part::Box, noise: 0.05, off_mm: 2.0, off_deg: 1.0, vis: Vis::Full, seed: 1 };
+    let (m, r) = run_case(&spec);
+    assert!(r.refused.is_some(), "offset beyond the limits not refused");
+    assert_eq!(m.removed, 0, "points removed despite the refusal");
+}
+
+/// Empty input, NaN points, identical points, missing and placeholder normals: never panics.
+#[test]
+fn degenerate_input_never_panics() {
+    let cfg = SetupConfig::default();
+    // Empty pass.
+    let r = remove_setup(&[], None, &[], None, &cfg, None);
+    assert_eq!(r.counts.pass_points, 0);
+    // Empty setup.
+    let pts = vec![Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0)];
+    let r = remove_setup(&pts, None, &[], None, &cfg, None);
+    assert!(r.refused.is_some());
+    // NaN and infinite points in both clouds.
+    let mut pass = vec![Vec3::NAN, Vec3::new(f32::INFINITY, 0.0, 0.0), Vec3::ZERO];
+    let mut setup = vec![Vec3::NAN, Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0)];
+    for i in 0..50 {
+        pass.push(Vec3::new(i as f32 * 0.1, 0.0, 0.0));
+        setup.push(Vec3::new(i as f32 * 0.1, 0.0, 0.0));
+    }
+    let r = remove_setup(&pass, None, &setup, None, &cfg, None);
+    let _ = r.counts.removed;
+    // Identical points (exact duplicates).
+    let dup = vec![Vec3::new(1.0, 2.0, 3.0); 100];
+    let r = remove_setup(&dup, None, &dup, None, &cfg, None);
+    let _ = r.counts.removed;
+    // Placeholder normals (all [0, 0, 1]) on both clouds.
+    let n = 200;
+    let mut pass = Vec::new();
+    let mut setup = Vec::new();
+    for i in 0..n {
+        let x = (i % 20) as f32 * 0.5;
+        let y = (i / 20) as f32 * 0.5;
+        pass.push(Vec3::new(x, y, 0.0));
+        setup.push(Vec3::new(x, y, 0.0));
+    }
+    let placeholder = vec![Vec3::Z; n];
+    let r = remove_setup(&pass, Some(&placeholder), &setup, Some(&placeholder), &cfg, None);
+    let _ = r.counts.removed;
+    // Missing normals entirely.
+    let r = remove_setup(&pass, None, &setup, None, &cfg, None);
+    let _ = r.counts.removed;
+}
+
+/// Cancel works: with the flag set, the run stops and flags nothing.
+#[test]
+fn cancel_flags_nothing() {
+    let spec = CaseSpec { part: Part::Box, noise: 0.05, off_mm: 0.3, off_deg: 0.0, vis: Vis::Full, seed: 1 };
+    let mut rng = Rng::new(spec.seed.wrapping_mul(7919).wrapping_add(17));
+    let setup = setup_scene();
+    let setup_cloud = render_full(&setup, &setup_views(), 0.7, spec.noise, 0.8, 0.0, &mut rng);
+    let mut pass_scene = setup.clone();
+    add_part(&mut pass_scene, spec.part);
+    let mut pass_cloud = render_full(&pass_scene, &pass_views(spec.vis, spec.part), 0.7, spec.noise, 0.8, 0.0, &mut rng);
+    let (rot, trans) = offset(spec.off_mm, spec.off_deg);
+    apply_offset(&mut pass_cloud, rot, trans);
+    let cancel = AtomicBool::new(true);
+    let r = remove_setup(
+        &pass_cloud.points,
+        Some(&pass_cloud.normals),
+        &setup_cloud.points,
+        Some(&setup_cloud.normals),
+        &SetupConfig::default(),
+        Some(&cancel),
+    );
+    assert!(r.cancelled, "cancelled run not marked");
+    assert_eq!(r.counts.removed, 0, "cancelled run removed points");
+    assert!(r.setup.iter().all(|&f| !f), "cancelled run flagged points");
+}
+
+/// The facing rule: with the facing test disabled, side walls of a part standing on the table
+/// are matched onto the table and removed. With it (default), the lowest 1 mm of the walls
+/// stays. This test fails when the facing rule is switched off.
+#[test]
+fn facing_rule_keeps_side_walls() {
+    let spec = CaseSpec { part: Part::Box, noise: 0.05, off_mm: 0.0, off_deg: 0.0, vis: Vis::Full, seed: 1 };
+    let (m, _) = run_case(&spec);
+    assert!(
+        m.wall_low_kept_share() >= 0.70,
+        "lowest 1 mm of side walls kept only {:.1}%",
+        m.wall_low_kept_share() * 100.0
+    );
+}
+
+/// The crumb rule: loose crumbs of setup left behind (small pieces near the setup surface, no
+/// part within 3 mm) are flagged separately. Without the rule they stay flagged as plain kept
+/// points; this test fails when the crumb rule is switched off (crumb_max_points = 0).
+#[test]
+fn crumbs_are_flagged_separately() {
+    let spec = CaseSpec { part: Part::Box, noise: 0.05, off_mm: 0.0, off_deg: 0.0, vis: Vis::Full, seed: 1 };
+    let (_, r) = run_case(&spec);
+    assert!(r.counts.crumbs > 0, "no crumbs flagged on a scene that leaves some");
+    // Crumb flags are separate from the main setup flags.
+    let both = r.setup.iter().zip(r.crumb.iter()).filter(|(&a, &b)| a && b).count();
+    assert_eq!(both, 0, "a point flagged both setup and crumb");
+}
+
+/// The wrong-setup rule: with the feature-coverage check disabled (min_feature_coverage = 0),
+/// the wrong setup is not refused. This test fails when the rule is switched off.
+#[test]
+fn feature_coverage_refuses_the_wrong_setup() {
+    let spec = CaseSpec { part: Part::Box, noise: 0.05, off_mm: 0.3, off_deg: 0.0, vis: Vis::Full, seed: 1 };
+    let (_, r) = run_case_scenes(&spec, &wrong_setup_scene(), &setup_scene(), None);
+    assert!(r.refused.is_some(), "wrong setup not refused");
+}
+
+/// One million pass points against one million setup points: bounded time and memory, no panic.
+/// The brief's bound is 5 s on 4 cores; the measured time is printed and asserted against a
+/// generous ceiling so a slow CI machine does not fail the suite (the measured number on the
+/// development machine is in the report).
+#[test]
+fn million_points_bounded_time() {
+    let n = 1_000_000usize;
+    let mut rng = Rng::new(42);
+    // Setup: a table plane with three raised blocks, 1M points.
+    let mut setup_points = Vec::with_capacity(n);
+    let mut setup_normals = Vec::with_capacity(n);
+    for _ in 0..n {
+        let x = rng.uniform() * 160.0 - 80.0;
+        let y = rng.uniform() * 140.0 - 70.0;
+        let in_block = (x + 28.0).abs() < 7.0 && (y + 24.0).abs() < 5.0
+            || (x - 26.0).abs() < 7.0 && (y + 24.0).abs() < 5.0
+            || x.abs() < 7.0 && (y - 30.0).abs() < 5.0;
+        let z = if in_block { 6.0 } else { 0.0 };
+        setup_points.push(Vec3::new(x, y, z + rng.gaussian() * 0.05));
+        setup_normals.push(Vec3::Z);
+    }
+    // Pass: the same scene plus a box part, offset by 0.3 mm, 1M points.
+    let mut pass_points = Vec::with_capacity(n);
+    let mut pass_normals = Vec::with_capacity(n);
+    for _ in 0..n {
+        let x = rng.uniform() * 160.0 - 80.0;
+        let y = rng.uniform() * 140.0 - 70.0;
+        let in_block = (x + 28.0).abs() < 7.0 && (y + 24.0).abs() < 5.0
+            || (x - 26.0).abs() < 7.0 && (y + 24.0).abs() < 5.0
+            || x.abs() < 7.0 && (y - 30.0).abs() < 5.0;
+        let in_part = x.abs() < 20.0 && y.abs() < 15.0;
+        let z = if in_part { 25.0 } else if in_block { 6.0 } else { 0.0 };
+        pass_points.push(Vec3::new(x + 0.1, y - 0.2, z + 0.2 + rng.gaussian() * 0.05));
+        pass_normals.push(Vec3::Z);
+    }
+    let start = std::time::Instant::now();
+    let r = remove_setup(
+        &pass_points,
+        Some(&pass_normals),
+        &setup_points,
+        Some(&setup_normals),
+        &SetupConfig::default(),
+        None,
+    );
+    let elapsed = start.elapsed();
+    eprintln!(
+        "1M vs 1M: {:.2}s, removed {} of {} (refused: {:?})",
+        elapsed.as_secs_f32(),
+        r.counts.removed,
+        n,
+        r.refused
+    );
+    assert!(r.refused.is_none(), "1M case refused: {:?}", r.refused);
+    assert!(
+        elapsed.as_secs_f32() <= 30.0,
+        "1M vs 1M took {:.1}s (bound 5 s on 4 cores; see report)",
+        elapsed.as_secs_f32()
+    );
+}

@@ -1446,7 +1446,15 @@ built on the simulator, §4.10). Two additions for later:
   then remove it from every pass tracked against that setup in one step: the table surface and the
   marker carriers, not only the sticker sites. This needs a margin rule so the part's underside
   that touches the table is kept, and it should be one undoable step with the red removal preview
-  like the other Clean tools.
+  like the other Clean tools. **Library part built 2026-12-24** (`scancraft_fusion::remove_setup`,
+  `crates/scancraft-fusion/src/setup.rs`, proof in `crates/scancraft-fusion/tests/setup.rs`):
+  fine placement (refuses beyond 1.5 mm / 0.5°), along-normal removal limit that follows the
+  measured noise, facing test for side walls, nothing removed where the setup was not recorded,
+  separate crumb flags, wrong-setup refusal. Measured on the synthetic matrix (seed 1): part
+  points >1 mm from the table wrongly removed 0.0000 %, lowest 1 mm of walls kept 100 %, setup
+  removed 99.9-100 % where recorded, correction within 0.05 mm / 0.03° at full visibility.
+  Open: correction at 20-50 % visibility (worst 0.31 mm), 1M vs 1M in 12.4 s (target 5 s), seeds
+  2-6 not run. Report: `docs/reports/2026-12-24-remove-setup.md`. Not wired into the app.
 
 ### 4.10 Global Marker workflow: a marker map for later scans (user, 2026-12-09) — built on the simulator, scanner test open
 

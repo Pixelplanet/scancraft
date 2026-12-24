@@ -959,3 +959,11 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   - **Stored marker map**: the turntable's working volume waits for the first pose on the map. When the
     scanner stood elsewhere than at the map capture it was set up at a guessed place and cut the part
     (benchmark case `global-true-table-normal`, seed 1: coverage 22 -> 100 %).
+- 2026-12-24 (agent pool, branch `agent/j-20261224-083528-f594`) — **Remove-setup library**
+  (`scancraft_fusion::remove_setup`, open-issues §4.9 second point): flags pass points lying on a
+  recorded setup (table, blocks, fixtures) with a small rigid correction (refuses beyond 1.5 mm /
+  0.5°), along-normal limit from the measured noise, facing test, separate crumb flags, wrong-setup
+  refusal. Proof: synthetic matrix with exact truth (`crates/scancraft-fusion/tests/`). Seed 1:
+  part-far 0.0000 %, walls 100 % kept, setup 99.9-100 % removed, correction ≤0.05 mm at full
+  visibility; open: correction at low visibility, 1M-vs-1M 12.4 s (target 5 s), seeds 2-6 not run.
+  Report: `docs/reports/2026-12-24-remove-setup.md`. Not wired into the app.
