@@ -52,7 +52,12 @@ Scan Setup… / Change Setup… in the Scan card); the card only shows their sum
 - A pass captured before this rule can hold sessions of different settings: the pass card shows
   **Mixed settings** (`mixed_segments` over the capture record) and its tooltip lists them.
 - **New Pass, Same Settings** starts a pass from the last pass's setup (user decision Q3);
-  **New Pass, Other Settings…** opens the dialog.
+  **New Pass, Other Settings…** opens the dialog. Both take the depth window, exposure, gain and
+  laser settings from the pass's last capture record, with what was changed while it ran.
+- **The depth window follows the scan mode** while it is still the old mode's own (also when the user's
+  exposure is kept); the notice says so. A window the user set stays where it fits. In Cross Lines and
+  Single Line it changes nothing (the laser lines have a fixed range, 150-450 mm): the sliders are grey and
+  show that range. Cross Lines + Color uses it for the dots.
 - **First capture** of a session with no pass and no setup shown yet opens Scan Setup first (R15a),
   also for `Space`; later starts go straight to capture. Without a scanner Start says "Connect a
   scanner first".

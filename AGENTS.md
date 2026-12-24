@@ -959,3 +959,10 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   - **Stored marker map**: the turntable's working volume waits for the first pose on the map. When the
     scanner stood elsewhere than at the map capture it was set up at a guessed place and cut the part
     (benchmark case `global-true-table-normal`, seed 1: coverage 22 -> 100 %).
+- 2026-12-24 (agent pool, branch `agent/j-20261223-153647-621b`) — **Audit findings in the app fixed**
+  (`docs/reports/2026-12-23-audit-fix-app.md`; tests in `audit_tests.rs`, `audit_texts_tests.rs`). Part 1: no save, close
+  or undo loses a pass, a recording or notes; unreadable files are kept and named; results go when their passes change
+  (`invalidate_results`). Part 2 (user audit 4-14): Make Solid names its passes; the depth window follows an untouched
+  mode (**VCSEL Rapid now starts at 200-600 mm**, no other setting changed) and Same Settings the pass; the laser modes
+  show their fixed 150-450 mm; hints follow the running pass (`app_hints.rs`). Kit buttons never show
+  `on_disabled_hover_text`: use `ui_panels::grey_because`. Not looked at in a window.

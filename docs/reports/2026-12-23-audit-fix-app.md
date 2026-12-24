@@ -141,7 +141,7 @@ The first seven failed on `7182a26`, the last three on `8020306`.
 - A save waits up to a minute for the last frames of a capture. If they take longer, the project stays unsaved and the
   message says to save again; nothing saves it by itself.
 - After "Continue Pass" right after Stop, a late frame of the first capture counts to the Continue step.
-- From the user audit, not in the brief: ranks 4 (what Make Solid takes), 5, 6 and 8 to 14.
+- Ranks 4 to 14 of the user audit: done in part 2 below.
 
 ## To look at in the window
 
@@ -150,3 +150,104 @@ The first seven failed on `7182a26`, the last three on `8020306`.
 3. Merge, then move the Merge weight slider: the message, and that the slider can still be dragged.
 4. Reconstruct and Export with two imported passes that are not aligned: length of the Input line and the warning.
 5. The message under the view when a pass with an accepted object loses a frame (two sentences, two lines).
+
+# Part 2: user audit, ranks 4 to 14 (2026-12-24)
+
+The numbers are those of "Final list, ranked by damage" in [audit-user](2026-12-23-audit-user.md). The tests are in
+`apps/scancraft/src/audit_texts_tests.rs`. Each failed on part 1's code (`5f39816`) and passes now. Again without a
+GPU, scanner or screen.
+
+| Finding | What the user sees now | Test | Commit |
+| --- | --- | --- | --- |
+| **4** what Make Solid takes | Input names the passes; "Left out: Scan 2 (not aligned), Scan 3 (left out of Merge)" in the card and the status; a warning that the cleaning of the merged model is not used; Reconstruct uses pass markers only if all its passes are placed | `make_solid_names_the_passes_…`, `make_solid_says_that_the_cleaning_…`, `reconstruct_removes_no_marker_sites_of_another_frame` | `69b7505` + `d5b66ff` |
+| **5** the depth window stays behind | An untouched window follows the scan mode, and the notice says so. New Pass, Same / Other Settings takes window, exposure, gain and laser settings from the pass's last capture, with what was changed while it ran. Continue's tooltip says what comes from the setup | `an_untouched_depth_window_…`, `a_new_pass_with_the_same_settings_…`, `continue_says_which_settings_…`, `a_user_who_changes_nothing_…` | `8b2082b` |
+| **6** the point limit | It counts the running pass. "Live view full at 3,000,000 points · the capture goes on, Stop shows every point"; Scan Setup: "Points shown live per pass; the pass keeps all." | `the_point_limit_counts_…` | `3a590cd` |
+| **7** moving a pass deletes the merged model | Part 1 (`aa97b28`) gave all four ways the one rule with message and undo. New: the text is right for one result ("… the merged model, which no longer matches. Undo restores it."), and each way has a test with a merged model alone | `moving_or_scaling_a_pass_…` | `c162e6f` |
+| **8** the export replaces files | "Bracket points.ply" for the point cloud, "Bracket.ply" for the mesh; "Replaces the existing file" in the card | `a_point_cloud_and_a_mesh_…`, `the_export_card_says_…` | `d977b65` |
+| **9** Global Marker without its map | "Waiting for the marker map · aim at four or more of its markers", after 10 s also "or choose another map in Scan Setup"; in every scan mode, and in the status bar. Text only | `a_pass_that_waits_for_its_marker_map_…` | `0d04333` |
+| **10** Near and Far in the laser modes | Grey, at 150 and 450 mm, with "The laser modes use a fixed range of 150–450 mm"; the dock, the distance strip and the locked line show the same, and no notice claims a new window. Cross Lines + Color keeps the sliders, the tooltip says that they limit the dots. The window is **not** passed on | `near_and_far_show_the_fixed_range_…` | `77f8bba` |
+| **11** hints of the wrong mode | The view, the status bar and "Move back" judge by the running pass, with the setup's exposure and gain, which apply live | `a_continued_pass_gets_the_hints_…` | `3b73e11`, `7d9da2b` |
+| **12** the strip contradicts itself | The line "Continue would use …" is gone. Continue is refused there as before: the owner decides | `the_strip_does_not_contradict_…` | `69b6965` |
+| **13** grey buttons | Every button of the audit's table says why. Stop in the dock works while the capture starts | `grey_buttons_of_…` (3), `stop_in_the_dock_…` | `845c24c` |
+| **14** labels | Isolate Object names its pass; "Not saved: nothing to save yet" (the real reason); "From Pass 1, deleted pass"; "Merged 1 pass"; "Clear All" in the history. The undo steps for Include in Merge and Merge weight came with part 1 | `isolate_object_names_…`, `a_refused_save_…`, `a_merged_model_names_…` | `8925720` |
+
+Take `69b7505` and `d5b66ff` together (the first lacks its test file), and `69b6965` with `845c24c` (the last line of
+the strip's test needs it). `604898a` adapts three existing tests to 8 and 10.
+
+**Found on the way (13):** the kit's buttons are only drawn grey, egui does not count them as disabled. Eight reasons
+in Scan Setup and the strip, "Continue This Pass" among them, were in the code but never shown. They are now.
+
+## How the tests failed on part 1's code
+
+| Finding | Failure on `5f39816` |
+| --- | --- |
+| 4 | "Input \| 1 placed pass \| …": no name, nothing about the pass left out; "Input \| 3 placed passes \| …" without a word about the cleaning; "a site of another pass was cut: Reconstructed 199,951 triangles … · 1 marker removed" |
+| 5 | "Cross Lines' window cuts what VCSEL Rapid sees beyond 350 mm": 200–350, expected 200–600; the new pass ran with 200–350 mm and gain 7 where its pass had 250–480 mm and gain 1; the tooltip "Runs on this pass's own settings (…), not the setup's." |
+| 6 | "earlier passes use up the live view of the new one: 0 points shown" |
+| 7 | "Scan 2 was moved: deleted the merged model, which no longer match. Undo restores them." |
+| 8 | "the second export replaces the first": both `Bracket.ply`; the card had only "Saves to …/cloud.ply" for a file that was there |
+| 9 | no message in the view, "Tracking idle" in the status bar |
+| 10 | "Depth window set to 200–350 mm for Cross Lines." |
+| 11 | "Tracking lost · aim back at the scanned area", expected "… at the markers" |
+| 12 | "The setup now differs: Continue would use Full-field HD · Feature tracking · Everyday object." under the grey button |
+| 13 | 22 cases checked: 19 with no tooltip at all, 3 with one that only describes the function; the dock's Stop did nothing while the capture started |
+| 14 | "Input \| Scan passes · 17,964 points"; "Enter a folder or bundle file for the project" with nothing to save; "From \| Scan 1, Scan 3" with Scan 2 gone |
+
+Not shown to fail on their own, because an earlier line of the same test fails first: "Merged 1 pass", "Clear All", the
+dock's and the strip's range in finding 10. The recorded settings are part 1's: there the test finds 0 changed lines
+instead of 11.
+
+## The settings sent to the scanner
+
+Recorded on part 1's code and compared by `a_user_who_changes_nothing_scans_with_the_same_settings_as_before`: what a
+start gives the driver (exposure, gain, laser power and exposure, motion, detail, colour) and the depth window of the
+scan worker. All 42 combinations of scan mode, tracking and object the POP 4 offers, the state after connecting, and
+all 20 changes from one scan mode to another: 63 lines, in `apps/scancraft/src/audit_start_settings.txt`. 52 are equal.
+The other 11 all start VCSEL Rapid and differ **only in the depth window**, as finding 5 asks. The drivers were not
+touched.
+
+| Scan mode | Tracking | Exposure, gain | Motion | Window before | Window now |
+| --- | --- | --- | --- | --- | --- |
+| Full-field HD | Feature, Color | 3000 µs, 1 (Dark 5400, 4; Face 4600, 2) | handheld | 250–500 | the same |
+| Full-field HD | Marker, Global Marker | 3000 µs, 1 | auto | 250–500 | the same |
+| VCSEL Rapid | Feature, Color | 3000 µs, 1 | handheld | 250–500 (from Full-field HD), 200–350 (from a laser mode), 200–600 (from Hybrid HD) | **200–600** |
+| Hybrid HD | Feature, Color | 3000 µs, 1 | handheld | 200–600 | the same |
+| Cross Lines | Marker, Global Marker | 3000 µs, 1 | auto | 200–350 (not used by the lines) | the same |
+| Cross Lines | Color | 3000 µs, 1 | handheld | 200–350 (the dots) | the same |
+| Single Line | Marker, Global Marker | 3000 µs, 1 | auto | 200–350 (not used by the lines) | the same |
+
+Everywhere: laser power 5, laser exposure automatic, detail 0.5 mm, colour on. The wider window makes VCSEL Rapid's
+stereo search wider, so each frame takes longer to compute; not measured.
+
+## Decisions and limits
+
+- **New Pass, Other Settings** also starts from the pass's window, exposure and gain. A pass without a capture record
+  keeps the setup's.
+- A window the user set stays when the mode changes, as long as it fits the new mode.
+- A merged model saved by an older version counts as cleaned if the project says so or has a Plane Cut on it; other
+  cleaning of it is not known, so the warning can be missing.
+- When the live view is full, the frame's whole batch of points is left out, not a part of it.
+- The picture in the Camera View still opens on the setup's kind (Colour or IR), also for a continued pass.
+- The depth preview's colours still use the window from the settings in the laser modes (`worker.rs`, off limits).
+- Four existing tests were changed. `accepting_an_alignment_drops_stale_results_…` expected "Undo restores them" for a
+  mesh alone; it now checks the whole sentence in the singular. `an_unsaved_project_exports_into_documents_scancraft`
+  expected "Untitled project.ply" for a point cloud. `laser_rows_show_in_laser_modes_only` and
+  `the_laser_rows_fit_beside_the_image_…` counted Near and Far as live sliders in a laser mode without Color: they
+  check all five with Color tracking now, the second one also the layout with Marker.
+
+## Tests
+
+The 22 new tests take a few seconds together, without fixed sleeps. The numbers of the full run are added when it ends.
+
+## To look at in the window (part 2)
+
+`scancraft.exe --auto "<steps>"`; a step that takes a picture is `shot`.
+
+1. Make Solid with an unaligned pass: do Input, "Left out" and the warning fit the card? `tool:makesolid,wait:1,shot`
+2. The laser modes' grey Near and Far and the tooltip: `mode:crosslines/marker,cameraview,wait:1,shot`, then rest
+   the mouse on the slider. Then `mode:crosslines/color`: the sliders must be back.
+3. Scan Setup after a change from Cross Lines to VCSEL Rapid: the notice about the window. `scansetup,shot`
+4. After Stop with a changed setup: the strip, and the tooltip on the grey Continue This Pass.
+5. Global Marker on a map of another place, for more than 10 s: is the long message readable in a narrow window?
+6. Export twice: "Replaces the existing file" in amber above "Saves to …". `tool:export,shot`
+7. Continue a Cross Lines pass while the setup shows Full-field HD, and look away from the markers. `continue:1`
