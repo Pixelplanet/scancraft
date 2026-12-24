@@ -250,7 +250,13 @@ struct Quitting {
     task: tokio::task::JoinHandle<()>,
     step: Arc<std::sync::Mutex<&'static str>>,
     started: std::time::Instant,
+    /// When the window began to say that the scanner did not confirm its stop.
+    warned: Option<std::time::Instant>,
 }
+
+/// How long the closing window shows that warning when nobody answers it (an installer or a
+/// logoff may be waiting).
+const WARNING_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// What a request to close the window (the title bar's ×, Alt+F4, or the WM_CLOSE the Restart
 /// Manager sends for an installer) does.
@@ -329,7 +335,7 @@ impl ScanCraft {
             Some(task) => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.app.quit_confirmed = true;
-                self.quitting = Some(Quitting { task, step, started: std::time::Instant::now() });
+                self.quitting = Some(Quitting { task, step, started: std::time::Instant::now(), warned: None });
             }
             None => self.shut_down = true,
         }
@@ -338,9 +344,21 @@ impl ScanCraft {
     /// The "Closing ScanCraft" window while the quit's background part runs; closes the window
     /// once it has ended.
     fn quitting_window(&mut self, ctx: &egui::Context) {
-        let Some(q) = &self.quitting else { return };
-        let done = q.task.is_finished() || q.started.elapsed() > session_close::SCANNER_STOP_WAIT + app::REMOVE_WAIT;
+        let Some(q) = &mut self.quitting else { return };
+        let mut done = q.task.is_finished() || q.started.elapsed() > session_close::SCANNER_STOP_WAIT + app::REMOVE_WAIT;
         let step = *q.step.lock().unwrap();
+        // The app is about to be gone, so this is the last chance to say it: until OK, or a while.
+        if done && self.app.stops.unconfirmed() {
+            let since = *q.warned.get_or_insert_with(std::time::Instant::now);
+            let actions = scancraft_ui::kit::Actions { primary: Some(("Close ScanCraft", true)), ..Default::default() };
+            let message = "The scanner did not confirm the stop: its light may still be on.\nSwitch the scanner off, or start ScanCraft again and connect to it.";
+            let choice = scancraft_ui::kit::confirm_modal(ctx, egui::Id::new("light_on_modal"), ui_shell::warning_icon(), "Check the Scanner", message, &actions);
+            done = choice.is_some() || since.elapsed() > WARNING_WAIT;
+            if !done {
+                ctx.request_repaint_after(std::time::Duration::from_millis(500));
+                return;
+            }
+        }
         let t = scancraft_ui::theme::Tokens::get();
         egui::Modal::new(egui::Id::new("quitting_modal")).frame(egui::Frame::NONE.fill(t.dialog_bg).corner_radius(t.radius_xl).inner_margin(egui::Margin::same(t.space_12 as i8))).show(ctx, |ui| {
             ui.set_width(340.0);
@@ -875,6 +893,52 @@ mod scanner_tests {
     /// Time of the last entry with `text`.
     fn last(fake: &FakeScanner, text: &str) -> Option<u64> {
         fake.since(0).iter().rfind(|e| e.what.contains(text)).map(|e| e.ms)
+    }
+
+    /// Finding 2: "Capture stopped" for a stop that reached nobody. Finding 1 again: no preview on
+    /// top of it. And the quit says it a last time.
+    #[test]
+    fn a_stop_nobody_took_is_said_until_one_gets_through() {
+        let mut w = Window::new("unconfirmed", Duration::from_millis(50));
+        w.capture();
+        w.fake.arm(When::From(0), Fault::Fails);
+        let from = w.fake.now();
+        w.main.app.stop_scan();
+        w.until("the end of the stop", 40, |w| w.main.app.capture == Capture::Idle && !w.main.app.stops.running());
+        w.frames(Duration::from_millis(200));
+        let app = &w.main.app;
+        assert!(app.status.contains("its light may still be on") && app.status.contains("Disconnect") && !app.status.contains("Capture stopped"), "{}", app.status);
+        assert!(!app.previewing && !app.preview_starting && !w.fake.got(from, OPEN), "no stream on top of a stop that failed");
+        let notice = ui_viewport::viewport_notice(app, &scancraft_ui::theme::Tokens::get());
+        assert!(matches!(&notice, Some(ui_viewport::Notice::Alert(scancraft_ui::kit::AlertLevel::Error, text)) if text == session_close::LIGHT_MAY_BE_ON), "the picture says it too");
+        assert!(app.passes.iter().any(|p| p.layer.len() > 0), "the capture is kept");
+        // The scanner is back: Disconnect sends the stop again.
+        w.fake.disarm();
+        let from = w.fake.now();
+        w.main.app.disconnect();
+        assert_eq!(w.main.app.status, "Disconnecting…", "not disconnected before it is");
+        w.until("the disconnect", 30, |w| w.main.app.status == "Disconnected");
+        assert!(w.fake.got(from, LIGHT_OFF), "{}", w.fake.text(from));
+        assert!(!w.main.app.stops.unconfirmed());
+        w.main.app.quit_without_saving();
+        w.until("the end", 30, |w| w.closed);
+        w.assert_all_ended();
+    }
+
+    #[test]
+    fn a_quit_whose_stop_nobody_took_says_so_before_the_window_goes() {
+        let mut w = Window::new("quit-unconfirmed", Duration::from_millis(50));
+        w.until("the live preview", 30, |w| w.main.app.previewing);
+        w.fake.arm(When::From(0), Fault::Fails);
+        w.close_asked = true;
+        w.until("the warning", 60, |w| w.main.quitting.as_ref().is_some_and(|q| q.warned.is_some()));
+        w.frames(Duration::from_millis(300));
+        assert!(!w.closed, "the warning waits for the user");
+        // Nobody answers it: a window may not hold up an installer or a logoff for good.
+        w.main.quitting.as_mut().unwrap().warned = Instant::now().checked_sub(WARNING_WAIT);
+        w.until("the end", 10, |w| w.closed);
+        w.assert_all_ended();
+        assert!(w.fake.got(0, LIGHT_OFF));
     }
 
     /// Finding 9: with the preview's stop still under way, a logoff found nothing to stop and

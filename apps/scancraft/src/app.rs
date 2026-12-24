@@ -735,7 +735,7 @@ pub struct ScanCraftApp {
     pub connection: Option<Connection>,
     /// Stop / disconnect tasks of `disconnect()`; `shutdown()` waits for them.
     pub(crate) disconnecting: Vec<tokio::task::JoinHandle<()>>,
-    /// The scanner stops that run.
+    /// The scanner stops that run, what a stop could not confirm, and whether the app is closing.
     pub(crate) stops: crate::session_close::ScannerStops,
     /// Scanner Wi-Fi form of the Connect stage (`scanner_wifi.rs`).
     pub scanner_wifi: crate::scanner_wifi::ScannerWifi,
@@ -1830,9 +1830,10 @@ impl ScanCraftApp {
         self.rates = None;
         self.stop_preview();
         self.stop_scan();
+        let connected = self.connection.is_some();
         if let Some(conn) = self.connection.take() {
             let tx = self.dev_tx.clone();
-            let stop = self.stops.begin();
+            let stop = self.stops.begin(&conn);
             let handle = self.rt.spawn(async move {
                 stop.disconnect(&mut **conn.device.lock().await).await;
                 drop(stop);
@@ -1846,7 +1847,7 @@ impl ScanCraftApp {
         self.distance_histogram = None;
         self.tracking = None;
         self.fps.clear();
-        self.say(Tone::Normal, "Disconnected");
+        self.say(Tone::Normal, if connected { DISCONNECTING } else { "Disconnected" });
     }
 
     pub fn start_preview(&mut self) {
@@ -1874,6 +1875,7 @@ impl ScanCraftApp {
         let scan_serial = Arc::clone(&self.scan_serial);
         let preview_serial = scan_serial.load(Ordering::SeqCst);
         let tx = self.dev_tx.clone();
+        let report = self.stops.report(conn);
         self.rt.spawn(async move {
             let asked = std::time::Instant::now();
             let mut dev = device.lock().await;
@@ -1883,10 +1885,13 @@ impl ScanCraftApp {
             }
             match dev.start_preview().await {
                 Ok(rx) => {
+                    report.done(Ok(()));
                     let _ = tx.send(DeviceEvent::PreviewStarted(rx)).await;
                 }
                 Err(e) => {
                     let _ = tx.send(DeviceEvent::PreviewFailed(e.to_string())).await;
+                    // Tries a stop the failed start still owes once more; else nothing is sent.
+                    report.begin().done(dev.stop_preview().await);
                 }
             }
         });
@@ -1949,7 +1954,7 @@ impl ScanCraftApp {
         let completed = Arc::clone(&self.preview_stop_completed);
         if let Some(conn) = &self.connection {
             let device = conn.device.clone();
-            let stop = self.stops.begin();
+            let stop = self.stops.begin(conn);
             #[cfg(test)]
             let stop_delay = self.preview_stop_delay;
             self.rt.spawn(async move {
@@ -1967,8 +1972,7 @@ impl ScanCraftApp {
                 {
                     return;
                 }
-                let _stop = stop;
-                let _ = dev.stop_preview().await;
+                stop.done(dev.stop_preview().await);
                 completed.fetch_max(generation, Ordering::SeqCst);
                 log::info!("live preview: stopped {} ms after the stop was asked (waited {} ms for the scanner)", asked.elapsed().as_millis(), locked.as_millis());
             });
@@ -2427,6 +2431,7 @@ impl ScanCraftApp {
         }
         let Some(conn) = &self.connection else { return };
         let device = conn.device.clone();
+        let report = self.stops.report(conn);
         // SCANCRAFT_EXPERIMENTAL_MODES (live checks of modes not offered yet): the driver's own
         // capability check decides, opened by the same switch.
         let experimental = std::env::var_os("SCANCRAFT_EXPERIMENTAL_MODES").is_some();
@@ -2512,7 +2517,7 @@ impl ScanCraftApp {
             let pending_preview_stop = preview_stop_generation.load(Ordering::SeqCst);
             let completed_preview_stop = preview_stop_completed.load(Ordering::SeqCst);
             if stop_preview_first || pending_preview_stop > completed_preview_stop {
-                let _ = dev.stop_preview().await;
+                report.done(dev.stop_preview().await);
                 preview_stop_completed.fetch_max(pending_preview_stop, Ordering::SeqCst);
             }
             let mut target = target;
@@ -2531,12 +2536,13 @@ impl ScanCraftApp {
             );
             match started {
                 Ok(rx) => {
+                    report.done(Ok(()));
                     // Stopped while starting: the stop reached the scanner first. Stop the
                     // stream now (the stop task sends ScanStopped either way), unless a newer
                     // start has been asked for since (its own start takes the scanner).
                     if stop_early.load(Ordering::SeqCst) {
                         if serials.load(Ordering::SeqCst) == serial {
-                            let _ = dev.stop_scan().await;
+                            report.done(dev.stop_scan().await);
                         }
                         return;
                     }
@@ -2548,6 +2554,8 @@ impl ScanCraftApp {
                 Err(e) => {
                     let _ = dev.set_recording(None);
                     let _ = tx.send(DeviceEvent::ScanFailed(e.to_string())).await;
+                    // Tries a stop the failed start still owes once more; else nothing is sent.
+                    report.begin().done(dev.stop_scan().await);
                 }
             }
         });
@@ -2770,9 +2778,9 @@ impl ScanCraftApp {
         if let Some(conn) = &self.connection {
             let device = conn.device.clone();
             let tx = self.dev_tx.clone();
-            let stop = self.stops.begin();
+            let stop = self.stops.begin(conn);
             self.rt.spawn(async move {
-                let _ = device.lock().await.stop_scan().await;
+                stop.done(device.lock().await.stop_scan().await);
                 drop(stop);
                 let _ = tx.send(DeviceEvent::ScanStopped).await;
             });
@@ -3152,6 +3160,10 @@ impl ScanCraftApp {
                         let finishing = if stopped.is_some_and(|id| self.pending_final.contains_key(&id)) { FINISHING_SURFACE } else { "" };
                         self.say(Tone::Normal, format!("Capture stopped · {}{finishing}", point_count(points)));
                     }
+                    if let Some(warning) = self.stops.warning(self.connection.is_some()) {
+                        self.say(Tone::Error, format!("{warning} ({} kept)", point_count(points)));
+                        continue;
+                    }
                     self.preview_after_stop(stopped_light);
                 }
                 DeviceEvent::ScanWorkerEnded { pass, segment, reason } => {
@@ -3177,12 +3189,11 @@ impl ScanCraftApp {
                         self.param_sender.clear();
                         if let Some(conn) = &self.connection {
                             let device = conn.device.clone();
-                            let stop = self.stops.begin();
+                            let stop = self.stops.begin(conn);
                             self.rt.spawn(async move {
                                 // No ScanStopped: the capture is over, and a second one would
                                 // end a capture that has started since.
-                                let _ = device.lock().await.stop_scan().await;
-                                drop(stop);
+                                stop.done(device.lock().await.stop_scan().await);
                             });
                         }
                         let kept = if kept_empty { "no points; the pass is kept for its raw recording".to_string() } else { format!("{} kept", point_count(points)) };
@@ -3201,7 +3212,11 @@ impl ScanCraftApp {
                     }
                 }
                 DeviceEvent::ParameterFailed(e) => self.say(Tone::Warning, format!("The scanner rejected a setting: {e}")),
-                DeviceEvent::Disconnected => {}
+                DeviceEvent::Disconnected => match self.stops.warning(self.connection.is_some()) {
+                    Some(warning) => self.say(Tone::Error, warning),
+                    None if self.status == DISCONNECTING => self.say(Tone::Normal, "Disconnected"),
+                    None => {}
+                },
                 DeviceEvent::Wifi(event) => self.on_wifi_event(event),
             }
         }
@@ -5899,6 +5914,9 @@ impl ScanCraftApp {
 
 /// How long quitting waits for the working folders to be removed after the scanner stop.
 pub(crate) const REMOVE_WAIT: Duration = Duration::from_secs(30);
+
+/// The status line while a disconnect still stops the scanner.
+const DISCONNECTING: &str = "Disconnecting…";
 
 /// The raw recordings in the pass folders of `dir` (a staging folder): (path, size).
 pub(crate) fn raw_files_in(dir: &std::path::Path) -> Vec<(std::path::PathBuf, u64)> {

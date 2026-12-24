@@ -73,7 +73,7 @@
 //! without the question, however the close was asked for.
 
 use crate::model::{Connection, SharedDevice};
-use scancraft_driver::ScannerDevice;
+use scancraft_driver::{DriverError, ScannerDevice};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -262,7 +262,11 @@ pub type ScannerStop = Arc<dyn Fn() -> bool + Send + Sync>;
 /// How long quitting (and a session end) waits for the scanner's stop sequence.
 pub const SCANNER_STOP_WAIT: Duration = Duration::from_secs(8);
 
-/// The scanner stops that run in the background.
+/// The viewport's alert while a stop is not confirmed.
+pub const LIGHT_MAY_BE_ON: &str = "Scanner did not confirm the stop · Its light may still be on";
+
+
+/// The scanner stops that run in the background, and the scanner whose last stop was not confirmed.
 #[derive(Default)]
 pub struct ScannerStops {
     shared: Arc<StopsShared>,
@@ -272,38 +276,87 @@ pub struct ScannerStops {
 struct StopsShared {
     running: Mutex<Vec<u64>>,
     next: AtomicU64,
+    /// Serial number of the scanner whose light may still be on.
+    unconfirmed: Mutex<Option<String>>,
 }
 
 /// The scanner of a connection, as a stop needs it.
 #[derive(Clone)]
 pub struct Scanner {
     device: SharedDevice,
+    serial: String,
 }
 
 impl From<&Connection> for Scanner {
     fn from(conn: &Connection) -> Self {
-        Self { device: conn.device.clone() }
+        Self { device: conn.device.clone(), serial: conn.info.serial_number.clone() }
+    }
+}
+
+/// Where a task that stops or starts a scanner reports what came of it.
+pub struct StopReport {
+    shared: Arc<StopsShared>,
+    scanner: String,
+}
+
+impl StopReport {
+    /// A stop that starts now; it runs until the returned value is dropped.
+    pub fn begin(&self) -> RunningStop {
+        self.shared.begin(self.scanner.clone())
+    }
+
+    /// `Err`: the scanner did not confirm that its light is off. `Ok`: it did, or it streams for
+    /// us again, so the next stop decides.
+    pub fn done(&self, result: Result<(), DriverError>) {
+        let mut unconfirmed = lock(&self.shared.unconfirmed);
+        match result {
+            Err(e) => {
+                log::error!("the scanner did not confirm its stop, its light may still be on: {e}");
+                *unconfirmed = Some(self.scanner.clone());
+            }
+            Ok(()) if unconfirmed.as_ref() == Some(&self.scanner) => {
+                log::info!("the scanner has taken its stop now");
+                *unconfirmed = None;
+            }
+            Ok(()) => {}
+        }
     }
 }
 
 /// A stop that runs, until this is dropped.
 pub struct RunningStop {
-    shared: Arc<StopsShared>,
+    report: StopReport,
     id: u64,
 }
 
 impl RunningStop {
-    /// Ends whatever `dev` streams and disconnects it.
+    /// Ends whatever `dev` streams and disconnects it. The first call sends the whole stop
+    /// sequence. When it does not get through, the disconnect is the one more try, else it finds
+    /// nothing to do; after a stop that failed just before, it is the only one.
     pub async fn disconnect(&self, dev: &mut dyn ScannerDevice) {
-        let _ = dev.stop_scan().await;
-        let _ = dev.stop_preview().await;
-        let _ = dev.disconnect().await;
+        let failed_before = lock(&self.report.shared.unconfirmed).as_ref() == Some(&self.report.scanner);
+        if !failed_before {
+            match dev.stop_scan().await {
+                Ok(()) => {
+                    let _ = dev.stop_preview().await;
+                }
+                Err(e) => log::warn!("scanner stop: {e}; trying once more"),
+            }
+        }
+        self.done(dev.disconnect().await);
+    }
+}
+
+impl std::ops::Deref for RunningStop {
+    type Target = StopReport;
+    fn deref(&self) -> &StopReport {
+        &self.report
     }
 }
 
 impl Drop for RunningStop {
     fn drop(&mut self) {
-        lock(&self.shared.running).retain(|id| *id != self.id);
+        lock(&self.report.shared.running).retain(|id| *id != self.id);
     }
 }
 
@@ -312,10 +365,10 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl StopsShared {
-    fn begin(self: &Arc<Self>) -> RunningStop {
+    fn begin(self: &Arc<Self>, scanner: String) -> RunningStop {
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         lock(&self.running).push(id);
-        RunningStop { shared: self.clone(), id }
+        RunningStop { report: StopReport { shared: self.clone(), scanner }, id }
     }
 }
 
@@ -327,9 +380,10 @@ pub struct QuitStop {
 
 impl QuitStop {
     /// Stops and disconnects the scanner after `first` and waits for the stops that run, at most
-    /// [`SCANNER_STOP_WAIT`]; true when they ended in time.
+    /// [`SCANNER_STOP_WAIT`]; true when the scanner confirmed that its light is off.
     pub async fn stop_all(self, first: impl Future<Output = ()>) -> bool {
         let (shared, scanner) = (self.shared, self.scanner);
+        let name = scanner.as_ref().map(|(_, stop)| stop.scanner.clone()).unwrap_or_default();
         let all = async {
             first.await;
             if let Some((device, stop)) = scanner {
@@ -339,11 +393,12 @@ impl QuitStop {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
-        let in_time = tokio::time::timeout(SCANNER_STOP_WAIT, all).await.is_ok();
-        if !in_time {
-            log::warn!("the scanner did not stop within {} s; it may still be streaming", SCANNER_STOP_WAIT.as_secs());
+        if tokio::time::timeout(SCANNER_STOP_WAIT, all).await.is_err() {
+            log::error!("the scanner did not stop within {} s; its light may still be on", SCANNER_STOP_WAIT.as_secs());
+            *lock(&shared.unconfirmed) = Some(name);
         }
-        in_time
+        let confirmed = lock(&shared.unconfirmed).is_none();
+        confirmed
     }
 }
 
@@ -354,14 +409,18 @@ pub struct StopsHandle(Arc<StopsShared>);
 impl StopsHandle {
     /// The scanner's part of a quit ([`QuitStop::stop_all`]).
     pub fn quit(&self, scanner: Option<Scanner>) -> QuitStop {
-        QuitStop { shared: self.0.clone(), scanner: scanner.map(|s| (s.device, self.0.begin())) }
+        QuitStop { shared: self.0.clone(), scanner: scanner.map(|s| (s.device, self.0.begin(s.serial))) }
     }
 }
 
 impl ScannerStops {
-    /// A stop that starts now; it runs until the returned value is dropped.
-    pub fn begin(&self) -> RunningStop {
-        self.shared.begin()
+    /// A stop of `conn` that starts now; it runs until the returned value is dropped.
+    pub fn begin(&self, conn: &Connection) -> RunningStop {
+        self.shared.begin(conn.info.serial_number.clone())
+    }
+
+    pub fn report(&self, conn: &Connection) -> StopReport {
+        StopReport { shared: self.shared.clone(), scanner: conn.info.serial_number.clone() }
     }
 
     /// Whether a stop still runs.
@@ -376,6 +435,20 @@ impl ScannerStops {
 
     pub fn handle(&self) -> StopsHandle {
         StopsHandle(self.shared.clone())
+    }
+
+    /// A stop was not confirmed, and none since.
+    pub fn unconfirmed(&self) -> bool {
+        lock(&self.shared.unconfirmed).is_some()
+    }
+
+    /// What to tell the user about an unconfirmed stop.
+    pub fn warning(&self, connected: bool) -> Option<&'static str> {
+        self.unconfirmed().then_some(if connected {
+            "The scanner did not confirm the stop: its light may still be on. Disconnect to send the stop again, or switch the scanner off"
+        } else {
+            "The scanner did not confirm the stop: its light may still be on. Connect to it to send the stop again, or switch the scanner off"
+        })
     }
 }
 
@@ -591,7 +664,7 @@ impl SessionClose {
         if stop_scanner_now(wparam, lparam, state) {
             match self.stop_scanner() {
                 Some(true) => log::info!("session end: the scanner was stopped before Windows ends the process"),
-                Some(false) => log::warn!("session end: the scanner did not stop in time; it may still be streaming"),
+                Some(false) => log::warn!("session end: the scanner did not confirm its stop; its light may still be on"),
                 None => log::warn!("session end: no scanner stop is set"),
             }
         }
