@@ -6,9 +6,9 @@
 //! same on the stored poses, with the same links and the same weights.
 
 use crate::graph::{solve, Link};
-use crate::math::{Pose, V6};
+use crate::math::{cholesky_solve, congruent, dot, mul, Pose, M6, V6};
 use crate::refine::{agrees, groups, Settings};
-use glam::DVec3;
+use glam::{DMat3, DVec3};
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -101,6 +101,91 @@ fn miss_mm(l: &Link, poses: &[Pose]) -> f64 {
     held.iter().map(|v| v * v).sum::<f64>().sqrt()
 }
 
+fn miss_mm_with(l: &Link, poses: &[Pose], h: usize, pose_h: Pose) -> f64 {
+    let pa = if l.a == h { pose_h } else { poses[l.a] };
+    let pb = if l.b == h { pose_h } else { poses[l.b] };
+    let x = pb
+        .inverse()
+        .then(&pa)
+        .then(&l.rel.inverse())
+        .small_of(l.pivot);
+    let y: V6 = std::array::from_fn(|k| if k < 3 { x[k] * l.lever } else { x[k] });
+    let held = crate::pair::held_projection(&l.info, l.lever, &y);
+    held.iter().map(|v| v * v).sum::<f64>().sqrt()
+}
+
+/// Places a single hidden frame `h` against fixed `poses` using stack 6×6 IRLS (`cut = 1e6`).
+fn place_one(h: usize, start: Pose, poses: &[Pose], place: &[&Link]) -> Option<Pose> {
+    if place.is_empty() {
+        return Some(start);
+    }
+    let mut cur = start;
+    let pose_of = |i: usize, cur: Pose| if i == h { cur } else { poses[i] };
+    let middle = place
+        .iter()
+        .map(|l| pose_of(l.b, cur).apply(l.pivot))
+        .sum::<DVec3>()
+        / place.len().max(1) as f64;
+    let c2 = 1e6f64 * 1e6f64;
+    for _ in 0..12 {
+        let mut h6 = [0.0f64; 36];
+        let mut g6 = [0.0f64; 6];
+        for l in place {
+            let pa = pose_of(l.a, cur);
+            let pb = pose_of(l.b, cur);
+            let x = pb
+                .inverse()
+                .then(&pa)
+                .then(&l.rel.inverse())
+                .small_of(l.pivot);
+            let info_x = mul(&l.info, &x);
+            let w = (c2 / (c2 + dot(&x, &info_x))).powi(2);
+            let back = DMat3::from_quat(pb.q.conjugate());
+            let r = pb.apply(l.pivot) - middle;
+            let cross = DMat3::from_cols(DVec3::X.cross(r), DVec3::Y.cross(r), DVec3::Z.cross(r));
+            let lower = back * cross;
+            let j: M6 = std::array::from_fn(|row| {
+                std::array::from_fn(|col| match (row < 3, col < 3) {
+                    (true, true) | (false, false) => back.col(col % 3)[row % 3],
+                    (false, true) => lower.col(col)[row - 3],
+                    (true, false) => 0.0,
+                })
+            });
+            let block = congruent(&j, &l.info, &j);
+            let push: V6 =
+                std::array::from_fn(|c| (0..6).map(|r| j[r][c] * info_x[r]).sum::<f64>() * w);
+            for (from, sign) in [(l.a, 1.0), (l.b, -1.0)] {
+                if from != h {
+                    continue;
+                }
+                for r in 0..6 {
+                    g6[r] -= sign * push[r];
+                    for c in 0..=r {
+                        h6[r * 6 + c] += w * block[r][c];
+                    }
+                }
+            }
+        }
+        for k in 0..6 {
+            h6[k * 6 + k] += if k < 3 { 1.0 } else { 1e-4 };
+        }
+        if !cholesky_solve(&mut h6, &mut g6, 6) {
+            return None;
+        }
+        let x: V6 = std::array::from_fn(|k| g6[k]);
+        cur = Pose::small(&x, middle).then(&cur);
+        let largest = x[..3]
+            .iter()
+            .map(|v| v.abs() * 100.0)
+            .chain(x[3..].iter().map(|v| v.abs()))
+            .fold(0.0f64, f64::max);
+        if largest < 1e-4 {
+            break;
+        }
+    }
+    Some(cur)
+}
+
 /// The piece every frame belongs to when only `links` hold frames together, by the rule that makes
 /// groups: a single link between two pieces does not hold them.
 fn pieces(n: usize, links: &[Link]) -> Vec<usize> {
@@ -146,6 +231,15 @@ pub fn holdout(
                 .collect(),
         ));
     }
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); before.len()];
+    for (idx, l) in links.iter().enumerate() {
+        if !l.firm {
+            adj[l.a].push(idx);
+            if l.b != l.a {
+                adj[l.b].push(idx);
+            }
+        }
+    }
     let results: Vec<(bool, Vec<(f64, f64)>)> = jobs
         .par_iter()
         .map(|(long, hidden)| {
@@ -182,10 +276,11 @@ pub fn holdout(
                 .collect();
             let piece = pieces(before.len(), &holding);
             for &h in hidden {
-                let mut own: Vec<&Link> = links
+                let mut own: Vec<&Link> = adj[h]
                     .iter()
+                    .map(|&idx| &links[idx])
                     .filter(|l| {
-                        !l.firm && ((l.a == h && !is_hidden(l.b)) || (l.b == h && !is_hidden(l.a)))
+                        (l.a == h && !is_hidden(l.b)) || (l.b == h && !is_hidden(l.a))
                     })
                     .collect();
                 // Without the hidden block the rest may fall into pieces whose places to each other
@@ -205,35 +300,35 @@ pub fn holdout(
                     continue;
                 }
                 for half in 0..2 {
-                    let part = |keep: usize| {
-                        own.iter()
-                            .enumerate()
-                            .filter(move |(k, _)| k % 2 == keep)
-                            .map(|(_, l)| (*l).clone())
-                    };
-                    let place: Vec<Link> = part(half).collect();
-                    let mut only = vec![false; before.len()];
-                    only[h] = true;
-                    let mut miss = [0.0; 2];
-                    let mut each: Vec<[f64; 2]> = part(1 - half).map(|_| miss).collect();
+                    let place: Vec<&Link> = own
+                        .iter()
+                        .enumerate()
+                        .filter(|(k, _)| k % 2 == half)
+                        .map(|(_, l)| *l)
+                        .collect();
+                    let check: Vec<&Link> = own
+                        .iter()
+                        .enumerate()
+                        .filter(|(k, _)| k % 2 == 1 - half)
+                        .map(|(_, l)| *l)
+                        .collect();
+                    let mut each: Vec<[f64; 2]> = vec![[0.0; 2]; check.len()];
                     let mut ok = true;
                     for (at, poses) in [before, &solved.poses].into_iter().enumerate() {
-                        let mut poses = poses.to_vec();
                         // Both start where the links put the frame, not at a place one side favours.
-                        let l = &place[0];
-                        poses[h] = if l.a == h {
+                        let l = place[0];
+                        let start = if l.a == h {
                             poses[l.b].then(&l.rel)
                         } else {
                             poses[l.a].then(&l.rel.inverse())
                         };
-                        let Some(p) = solve(&poses, &only, &place, None, &[1e6], cancel) else {
+                        let Some(placed) = place_one(h, start, poses, &place) else {
                             ok = false;
                             break;
                         };
-                        for (k, l) in part(1 - half).enumerate() {
-                            each[k][at] = miss_mm(&l, &p.poses);
+                        for (k, l) in check.iter().enumerate() {
+                            each[k][at] = miss_mm_with(l, poses, h, placed);
                         }
-                        miss[at] = 0.0;
                     }
                     if ok {
                         out.extend(each.iter().map(|m| (m[0], m[1])));

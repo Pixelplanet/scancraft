@@ -10,7 +10,7 @@ use glam::DVec3;
 use rayon::prelude::*;
 use scancraft_core::Transform;
 use scancraft_slam::KeyframeData;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// One stored frame and when it was measured. Numbers and times may start again with each session.
@@ -854,7 +854,7 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
     let mut frame_q: Vec<f64> = Vec::new();
     // The second round finds the partners the first solution brings together. More follow as long as
     // frames are still being joined: behind a jump each may only be found from the one before.
-    let mut done: Vec<(usize, usize)> = Vec::new();
+    let mut done: BTreeMap<(usize, usize), Pose> = BTreeMap::new();
     let mut joined = 0;
     // Pairs that saw through each other: they speak against a common group if they still do so at
     // the solved poses.
@@ -862,13 +862,15 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
     for round in 0..ROUNDS {
         let near = pass.neighbours(&poses);
         let mut pairs = pass.choose(&near);
-        pairs.retain(|p| match done.binary_search(p) {
-            Err(_) => true,
-            // A pair without a link gets a second try from where the solution put it.
-            Ok(_) => {
-                !links.iter().any(|l| (l.a, l.b) == *p)
+        let linked_set: BTreeSet<(usize, usize)> =
+            links.iter().filter(|l| !l.firm).map(|l| (l.a, l.b)).collect();
+        pairs.retain(|p| match done.get(p) {
+            None => true,
+            // A pair without a link gets another try only if its relative pose moved since last time.
+            Some(last_rel) => {
+                !linked_set.contains(p)
                     && moved_mm(
-                        &pass.rel(&pass.poses, p.0, p.1),
+                        last_rel,
                         &pass.rel(&poses, p.0, p.1),
                         pass.frames[p.0].centre.as_dvec3(),
                         s.hold.lever,
@@ -924,9 +926,9 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
             limits.max_through,
         ));
         counts.tried += pairs.len();
-        done.extend(&pairs);
-        done.sort_unstable();
-        done.dedup();
+        for &(a, b) in &pairs {
+            done.insert((a, b), pass.rel(&poses, a, b));
+        }
 
         // Solve each part that hangs together, its first frame held.
         let linked: Vec<(usize, usize)> = links

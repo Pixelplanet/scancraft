@@ -6,6 +6,7 @@
 
 use crate::math::{cholesky_solve, congruent, dot, mul, Pose, M6, V6};
 use glam::{DMat3, DVec3};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// `b <- a`, with its information about [`Pose::small`] about `pivot` in `b`'s frame.
@@ -72,6 +73,341 @@ pub struct Solved {
     pub rounds: usize,
 }
 
+/// Above this many free frames, use the block-sparse SSOR-PCG solver (with dense fallback).
+const SPARSE_FROM_FRAMES: usize = 80;
+
+fn transpose6(m: &M6) -> M6 {
+    std::array::from_fn(|r| std::array::from_fn(|c| m[c][r]))
+}
+
+fn mat6_vec(m: &M6, v: &V6) -> V6 {
+    std::array::from_fn(|r| {
+        m[r][0] * v[0]
+            + m[r][1] * v[1]
+            + m[r][2] * v[2]
+            + m[r][3] * v[3]
+            + m[r][4] * v[4]
+            + m[r][5] * v[5]
+    })
+}
+
+/// Exact inverse of a symmetric positive definite 6×6 matrix via Cholesky factorization.
+fn inv6(m: &M6) -> Option<M6> {
+    let mut l = [[0.0f64; 6]; 6];
+    for i in 0..6 {
+        for j in 0..=i {
+            let mut s = m[i][j];
+            for k in 0..j {
+                s -= l[i][k] * l[j][k];
+            }
+            if i == j {
+                if !(s > 0.0 && s.is_finite()) {
+                    return None;
+                }
+                l[i][j] = s.sqrt();
+            } else {
+                l[i][j] = s / l[j][j];
+            }
+        }
+    }
+    let mut inv = [[0.0f64; 6]; 6];
+    for col in 0..6 {
+        let mut y = [0.0f64; 6];
+        for i in 0..6 {
+            let mut s = if i == col { 1.0 } else { 0.0 };
+            for k in 0..i {
+                s -= l[i][k] * y[k];
+            }
+            y[i] = s / l[i][i];
+        }
+        let mut x = [0.0f64; 6];
+        for i in (0..6).rev() {
+            let mut s = y[i];
+            for k in i + 1..6 {
+                s -= l[k][i] * x[k];
+            }
+            x[i] = s / l[i][i];
+        }
+        for i in 0..6 {
+            inv[i][col] = x[i];
+        }
+    }
+    Some(inv)
+}
+
+fn vec_dot(a: &[V6], b: &[V6]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| {
+            x[0] * y[0]
+                + x[1] * y[1]
+                + x[2] * y[2]
+                + x[3] * y[3]
+                + x[4] * y[4]
+                + x[5] * y[5]
+        })
+        .sum()
+}
+
+fn vec_norm(a: &[V6]) -> f64 {
+    vec_dot(a, a).sqrt()
+}
+
+/// Solves the 6×6 block-sparse SPD normal equations with symmetric Gauss-Seidel (ω = 1.0)
+/// preconditioned conjugate gradients. Returns `None` if it fails to converge or hits non-SPD.
+fn ssor_pcg_solve(
+    diag: &[M6],
+    off: &BTreeMap<(usize, usize), M6>,
+    rhs: &[V6],
+) -> Option<Vec<V6>> {
+    let m = diag.len();
+    let mut inv_diag = Vec::with_capacity(m);
+    for d in diag {
+        inv_diag.push(inv6(d)?);
+    }
+    let mut lower: Vec<Vec<(usize, M6)>> = vec![Vec::new(); m];
+    let mut upper: Vec<Vec<(usize, M6)>> = vec![Vec::new(); m];
+    for (&(hi, lo), &mat) in off {
+        lower[hi].push((lo, mat));
+        upper[lo].push((hi, transpose6(&mat)));
+    }
+    let matvec = |x: &[V6], out: &mut [V6]| {
+        for i in 0..m {
+            let mut sum = mat6_vec(&diag[i], &x[i]);
+            for &(j, ref a) in &lower[i] {
+                let ax = mat6_vec(a, &x[j]);
+                for k in 0..6 {
+                    sum[k] += ax[k];
+                }
+            }
+            for &(j, ref a) in &upper[i] {
+                let ax = mat6_vec(a, &x[j]);
+                for k in 0..6 {
+                    sum[k] += ax[k];
+                }
+            }
+            out[i] = sum;
+        }
+    };
+    let apply_ssor = |r: &[V6], z: &mut [V6]| {
+        // Forward sweep: y = (D + L)^{-1} r.
+        for i in 0..m {
+            let mut t = r[i];
+            for &(j, ref a) in &lower[i] {
+                let az = mat6_vec(a, &z[j]);
+                for k in 0..6 {
+                    t[k] -= az[k];
+                }
+            }
+            z[i] = mat6_vec(&inv_diag[i], &t);
+        }
+        // Backward sweep: z = y - D^{-1} U z.
+        for i in (0..m).rev() {
+            let mut t = [0.0f64; 6];
+            for &(j, ref a) in &upper[i] {
+                let az = mat6_vec(a, &z[j]);
+                for k in 0..6 {
+                    t[k] += az[k];
+                }
+            }
+            let dt = mat6_vec(&inv_diag[i], &t);
+            for k in 0..6 {
+                z[i][k] -= dt[k];
+            }
+        }
+    };
+
+    let norm_b = vec_norm(rhs);
+    if !norm_b.is_finite() {
+        return None;
+    }
+    if norm_b == 0.0 {
+        return Some(vec![[0.0; 6]; m]);
+    }
+    let tol = 1e-9 * norm_b;
+    let mut x = vec![[0.0f64; 6]; m];
+    let mut r = rhs.to_vec();
+    let mut z = vec![[0.0f64; 6]; m];
+    let mut ap = vec![[0.0f64; 6]; m];
+    apply_ssor(&r, &mut z);
+    let mut p = z.clone();
+    let mut rz = vec_dot(&r, &z);
+    if !(rz >= 0.0 && rz.is_finite()) {
+        return None;
+    }
+    let max_iter = (m * 2).clamp(400, 1500);
+    for _ in 0..max_iter {
+        matvec(&p, &mut ap);
+        let p_ap = vec_dot(&p, &ap);
+        if !(p_ap > 0.0 && p_ap.is_finite()) {
+            break;
+        }
+        let alpha = rz / p_ap;
+        for i in 0..m {
+            for k in 0..6 {
+                x[i][k] += alpha * p[i][k];
+                r[i][k] -= alpha * ap[i][k];
+            }
+        }
+        let r_norm = vec_norm(&r);
+        if !r_norm.is_finite() {
+            return None;
+        }
+        if r_norm <= tol {
+            break;
+        }
+        apply_ssor(&r, &mut z);
+        let rz_new = vec_dot(&r, &z);
+        if !(rz_new > 0.0 && rz_new.is_finite()) {
+            break;
+        }
+        let beta = rz_new / rz;
+        for i in 0..m {
+            for k in 0..6 {
+                p[i][k] = z[i][k] + beta * p[i][k];
+            }
+        }
+        rz = rz_new;
+    }
+    // Check true residual in case of round-off drift or early stop.
+    matvec(&x, &mut ap);
+    for i in 0..m {
+        for k in 0..6 {
+            r[i][k] = rhs[i][k] - ap[i][k];
+        }
+    }
+    let final_r = vec_norm(&r);
+    let finite = final_r.is_finite() && x.iter().flatten().all(|v| v.is_finite());
+    (finite && final_r <= 1e-5 * norm_b).then_some(x)
+}
+
+/// Converts assembled block-sparse normal equations into a dense lower-triangular matrix + rhs.
+fn dense_fallback(diag: &[M6], off: &BTreeMap<(usize, usize), M6>, rhs: &[V6]) -> Option<Vec<f64>> {
+    let m = diag.len();
+    let n = m * 6;
+    let mut h = vec![0.0f64; n * n];
+    let mut g = vec![0.0f64; n];
+    for i in 0..m {
+        let p = i * 6;
+        for r in 0..6 {
+            g[p + r] = rhs[i][r];
+            for c in 0..=r {
+                h[(p + r) * n + p + c] = diag[i][r][c];
+            }
+        }
+    }
+    for (&(hi, lo), &mat) in off {
+        let (ph, pl) = (hi * 6, lo * 6);
+        for r in 0..6 {
+            for c in 0..6 {
+                h[(ph + r) * n + pl + c] = mat[r][c];
+            }
+        }
+    }
+    cholesky_solve(&mut h, &mut g, n).then_some(g)
+}
+
+fn assemble_sparse(
+    poses: &[Pose],
+    free: &[bool],
+    place: &[usize],
+    used: &[&Link],
+    held: Option<(&[Pose], &[DVec3], Hold)>,
+    middle: DVec3,
+    cut: f64,
+    m: usize,
+) -> (Vec<M6>, BTreeMap<(usize, usize), M6>, Vec<V6>) {
+    let mut diag = vec![[[0.0f64; 6]; 6]; m];
+    let mut rhs = vec![[0.0f64; 6]; m];
+    let mut off: BTreeMap<(usize, usize), M6> = BTreeMap::new();
+    for l in used {
+        let x = l.residual(poses);
+        let info_x = mul(&l.info, &x);
+        let w = weight(dot(&x, &info_x), if l.firm { FIRM_CUT } else { cut });
+        let back = DMat3::from_quat(poses[l.b].q.conjugate());
+        let r = poses[l.b].apply(l.pivot) - middle;
+        let cross = DMat3::from_cols(DVec3::X.cross(r), DVec3::Y.cross(r), DVec3::Z.cross(r));
+        let lower = back * cross;
+        let j: M6 = std::array::from_fn(|row| {
+            std::array::from_fn(|col| match (row < 3, col < 3) {
+                (true, true) | (false, false) => back.col(col % 3)[row % 3],
+                (false, true) => lower.col(col)[row - 3],
+                (true, false) => 0.0,
+            })
+        });
+        let block = congruent(&j, &l.info, &j);
+        let push: V6 =
+            std::array::from_fn(|c| (0..6).map(|r| j[r][c] * info_x[r]).sum::<f64>() * w);
+        for (from, sign) in [(l.a, 1.0), (l.b, -1.0)] {
+            if !free[from] {
+                continue;
+            }
+            let p = place[from] / 6;
+            for r in 0..6 {
+                rhs[p][r] -= sign * push[r];
+                for c in 0..=r {
+                    let v = w * block[r][c];
+                    diag[p][r][c] += v;
+                    if c != r {
+                        diag[p][c][r] += v;
+                    }
+                }
+            }
+        }
+        if free[l.a] && free[l.b] {
+            let (ia, ib) = (place[l.a] / 6, place[l.b] / 6);
+            let (hi, lo) = (ia.max(ib), ia.min(ib));
+            let entry = off.entry((hi, lo)).or_insert([[0.0; 6]; 6]);
+            for r in 0..6 {
+                for c in 0..6 {
+                    entry[r][c] -= w * block[r][c];
+                }
+            }
+        }
+    }
+    if let Some((stored, middles, hold)) = held {
+        for i in (0..poses.len()).filter(|&i| free[i]) {
+            let at = stored[i].apply(middles[i]);
+            let x = poses[i].then(&stored[i].inverse()).small_of(at);
+            let size = |r: usize| {
+                if r < 3 {
+                    (hold.lever / hold.mm).powi(2)
+                } else {
+                    hold.mm.powi(-2)
+                }
+            };
+            let chi2: f64 = (0..6).map(|r| size(r) * x[r] * x[r]).sum();
+            let w = weight(chi2, hold.cut);
+            let r = at - middle;
+            let cross = DMat3::from_cols(DVec3::X.cross(r), DVec3::Y.cross(r), DVec3::Z.cross(r));
+            let j = |row: usize, col: usize| match (row < 3, col < 3) {
+                (true, true) | (false, false) => f64::from(row % 3 == col % 3),
+                (false, true) => cross.col(col)[row - 3],
+                (true, false) => 0.0,
+            };
+            let p = place[i] / 6;
+            for a in 0..6 {
+                rhs[p][a] -= w * (0..6).map(|r| j(r, a) * size(r) * x[r]).sum::<f64>();
+                for b in 0..=a {
+                    let v = w * (0..6).map(|r| j(r, a) * size(r) * j(r, b)).sum::<f64>();
+                    diag[p][a][b] += v;
+                    if b != a {
+                        diag[p][b][a] += v;
+                    }
+                }
+            }
+        }
+    }
+    // A trace of damping keeps a hardly held frame from jumping; it does not move the
+    // solution, because it acts on the step only.
+    for d in &mut diag {
+        for k in 0..6 {
+            d[k][k] += if k < 3 { 1.0 } else { 1e-4 };
+        }
+    }
+    (diag, off, rhs)
+}
+
 /// Solves the frames with `free[i]`; the others stay. `held`: the stored poses with the middle of
 /// each frame's surface (its own frame) and how much they count. `None` when cancelled or when
 /// nothing holds a free frame.
@@ -92,6 +428,7 @@ pub fn solve(
             n += 6;
         }
     }
+    let free_count = n / 6;
     let used: Vec<&Link> = links.iter().filter(|l| free[l.a] || free[l.b]).collect();
     // The middle of everything the links see, to keep turns and shifts apart.
     let middle = used
@@ -110,88 +447,99 @@ pub fn solve(
                 return None;
             }
             rounds += 1;
-            let mut h = vec![0.0f64; n * n];
-            let mut g = vec![0.0f64; n];
-            for l in &used {
-                let x = l.residual(&poses);
-                let info_x = mul(&l.info, &x);
-                let w = weight(dot(&x, &info_x), if l.firm { FIRM_CUT } else { cut });
-                // A turn about `middle` and a shift, both in the world, as the link sees them.
-                let back = DMat3::from_quat(poses[l.b].q.conjugate());
-                let r = poses[l.b].apply(l.pivot) - middle;
-                let cross =
-                    DMat3::from_cols(DVec3::X.cross(r), DVec3::Y.cross(r), DVec3::Z.cross(r));
-                let lower = back * cross;
-                let j: M6 = std::array::from_fn(|row| {
-                    std::array::from_fn(|col| match (row < 3, col < 3) {
-                        (true, true) | (false, false) => back.col(col % 3)[row % 3],
-                        (false, true) => lower.col(col)[row - 3],
-                        (true, false) => 0.0,
-                    })
-                });
-                let block = congruent(&j, &l.info, &j);
-                let push: V6 =
-                    std::array::from_fn(|c| (0..6).map(|r| j[r][c] * info_x[r]).sum::<f64>() * w);
-                for (from, sign) in [(l.a, 1.0), (l.b, -1.0)] {
-                    if !free[from] {
-                        continue;
-                    }
-                    let p = place[from];
-                    for r in 0..6 {
-                        g[p + r] -= sign * push[r];
-                        for c in 0..=r {
-                            h[(p + r) * n + p + c] += w * block[r][c];
-                        }
-                    }
+            let g: Vec<f64> = if free_count > SPARSE_FROM_FRAMES {
+                let (diag, off, rhs) =
+                    assemble_sparse(&poses, free, &place, &used, held, middle, cut, free_count);
+                if let Some(sol) = ssor_pcg_solve(&diag, &off, &rhs) {
+                    sol.into_iter().flatten().collect()
+                } else {
+                    dense_fallback(&diag, &off, &rhs)?
                 }
-                if free[l.a] && free[l.b] {
-                    let (hi, lo) = (place[l.a].max(place[l.b]), place[l.a].min(place[l.b]));
-                    for r in 0..6 {
-                        for c in 0..6 {
-                            h[(hi + r) * n + lo + c] -= w * block[r][c];
-                        }
-                    }
-                }
-            }
-            if let Some((stored, middles, hold)) = held {
-                for i in (0..poses.len()).filter(|&i| free[i]) {
-                    let at = stored[i].apply(middles[i]);
-                    let x = poses[i].then(&stored[i].inverse()).small_of(at);
-                    let size = |r: usize| {
-                        if r < 3 {
-                            (hold.lever / hold.mm).powi(2)
-                        } else {
-                            hold.mm.powi(-2)
-                        }
-                    };
-                    let chi2: f64 = (0..6).map(|r| size(r) * x[r] * x[r]).sum();
-                    let w = weight(chi2, hold.cut);
-                    let r = at - middle;
+            } else {
+                let mut h = vec![0.0f64; n * n];
+                let mut g = vec![0.0f64; n];
+                for l in &used {
+                    let x = l.residual(&poses);
+                    let info_x = mul(&l.info, &x);
+                    let w = weight(dot(&x, &info_x), if l.firm { FIRM_CUT } else { cut });
+                    // A turn about `middle` and a shift, both in the world, as the link sees them.
+                    let back = DMat3::from_quat(poses[l.b].q.conjugate());
+                    let r = poses[l.b].apply(l.pivot) - middle;
                     let cross =
                         DMat3::from_cols(DVec3::X.cross(r), DVec3::Y.cross(r), DVec3::Z.cross(r));
-                    let j = |row: usize, col: usize| match (row < 3, col < 3) {
-                        (true, true) | (false, false) => f64::from(row % 3 == col % 3),
-                        (false, true) => cross.col(col)[row - 3],
-                        (true, false) => 0.0,
-                    };
-                    let p = place[i];
-                    for a in 0..6 {
-                        g[p + a] -= w * (0..6).map(|r| j(r, a) * size(r) * x[r]).sum::<f64>();
-                        for b in 0..=a {
-                            h[(p + a) * n + p + b] +=
-                                w * (0..6).map(|r| j(r, a) * size(r) * j(r, b)).sum::<f64>();
+                    let lower = back * cross;
+                    let j: M6 = std::array::from_fn(|row| {
+                        std::array::from_fn(|col| match (row < 3, col < 3) {
+                            (true, true) | (false, false) => back.col(col % 3)[row % 3],
+                            (false, true) => lower.col(col)[row - 3],
+                            (true, false) => 0.0,
+                        })
+                    });
+                    let block = congruent(&j, &l.info, &j);
+                    let push: V6 =
+                        std::array::from_fn(|c| (0..6).map(|r| j[r][c] * info_x[r]).sum::<f64>() * w);
+                    for (from, sign) in [(l.a, 1.0), (l.b, -1.0)] {
+                        if !free[from] {
+                            continue;
+                        }
+                        let p = place[from];
+                        for r in 0..6 {
+                            g[p + r] -= sign * push[r];
+                            for c in 0..=r {
+                                h[(p + r) * n + p + c] += w * block[r][c];
+                            }
+                        }
+                    }
+                    if free[l.a] && free[l.b] {
+                        let (hi, lo) = (place[l.a].max(place[l.b]), place[l.a].min(place[l.b]));
+                        for r in 0..6 {
+                            for c in 0..6 {
+                                h[(hi + r) * n + lo + c] -= w * block[r][c];
+                            }
                         }
                     }
                 }
-            }
-            // A trace of damping keeps a hardly held frame from jumping; it does not move the
-            // solution, because it acts on the step only.
-            for k in 0..n {
-                h[k * n + k] += if k % 6 < 3 { 1.0 } else { 1e-4 };
-            }
-            if !cholesky_solve(&mut h, &mut g, n) {
-                return None;
-            }
+                if let Some((stored, middles, hold)) = held {
+                    for i in (0..poses.len()).filter(|&i| free[i]) {
+                        let at = stored[i].apply(middles[i]);
+                        let x = poses[i].then(&stored[i].inverse()).small_of(at);
+                        let size = |r: usize| {
+                            if r < 3 {
+                                (hold.lever / hold.mm).powi(2)
+                            } else {
+                                hold.mm.powi(-2)
+                            }
+                        };
+                        let chi2: f64 = (0..6).map(|r| size(r) * x[r] * x[r]).sum();
+                        let w = weight(chi2, hold.cut);
+                        let r = at - middle;
+                        let cross =
+                            DMat3::from_cols(DVec3::X.cross(r), DVec3::Y.cross(r), DVec3::Z.cross(r));
+                        let j = |row: usize, col: usize| match (row < 3, col < 3) {
+                            (true, true) | (false, false) => f64::from(row % 3 == col % 3),
+                            (false, true) => cross.col(col)[row - 3],
+                            (true, false) => 0.0,
+                        };
+                        let p = place[i];
+                        for a in 0..6 {
+                            g[p + a] -= w * (0..6).map(|r| j(r, a) * size(r) * x[r]).sum::<f64>();
+                            for b in 0..=a {
+                                h[(p + a) * n + p + b] +=
+                                    w * (0..6).map(|r| j(r, a) * size(r) * j(r, b)).sum::<f64>();
+                            }
+                        }
+                    }
+                }
+                // A trace of damping keeps a hardly held frame from jumping; it does not move the
+                // solution, because it acts on the step only.
+                for k in 0..n {
+                    h[k * n + k] += if k % 6 < 3 { 1.0 } else { 1e-4 };
+                }
+                if !cholesky_solve(&mut h, &mut g, n) {
+                    return None;
+                }
+                g
+            };
             let mut largest = 0.0f64;
             for i in 0..poses.len() {
                 if free[i] {
@@ -389,5 +737,106 @@ mod tests {
             links.push(l);
         }
         assert!(shift(&links).abs() < 0.3, "{}", shift(&links));
+    }
+
+    #[test]
+    fn sparse_pcg_matches_dense_cholesky_and_is_deterministic() {
+        let count = 120usize;
+        let turn = |deg: f64| {
+            let q = DQuat::from_rotation_z(deg.to_radians());
+            Pose {
+                q,
+                t: q * DVec3::new(0.0, -300.0, 0.0),
+            }
+        };
+        let truth: Vec<Pose> = (0..count)
+            .map(|i| turn(i as f64 * (360.0 / count as f64)))
+            .collect();
+        let drift = |i: usize| {
+            Pose::small(
+                &[0.0, 0.0, 0.001 * i as f64, 0.03 * i as f64, -0.02 * i as f64, 0.0],
+                DVec3::ZERO,
+            )
+        };
+        let start: Vec<Pose> = truth
+            .iter()
+            .enumerate()
+            .map(|(i, t)| drift(i).then(t))
+            .collect();
+        let mut links: Vec<Link> = Vec::new();
+        for i in 0..count {
+            for d in [1, 2, 4, 8, count / 2] {
+                links.push(link(i, (i + d) % count, &truth));
+            }
+        }
+        let free: Vec<bool> = (0..count).map(|i| i > 0).collect();
+        let mut place = vec![usize::MAX; count];
+        let mut n = 0;
+        for i in 0..count {
+            if free[i] {
+                place[i] = n;
+                n += 6;
+            }
+        }
+        let used: Vec<&Link> = links.iter().filter(|l| free[l.a] || free[l.b]).collect();
+        let middle = used
+            .iter()
+            .map(|l| start[l.b].apply(l.pivot))
+            .sum::<DVec3>()
+            / used.len() as f64;
+        let middles = vec![DVec3::new(0.0, 300.0, 0.0); count];
+        let hold = Hold {
+            mm: 0.5,
+            cut: 4.0,
+            lever: 50.0,
+        };
+        let (diag, off, rhs) = assemble_sparse(
+            &start,
+            &free,
+            &place,
+            &used,
+            Some((&truth[..], &middles[..], hold)),
+            middle,
+            10.0,
+            n / 6,
+        );
+        let sparse: Vec<f64> = ssor_pcg_solve(&diag, &off, &rhs)
+            .expect("pcg converges")
+            .into_iter()
+            .flatten()
+            .collect();
+        let dense = dense_fallback(&diag, &off, &rhs).expect("dense solves");
+        let max_diff = sparse
+            .iter()
+            .zip(&dense)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(max_diff < 1e-7, "max_diff={max_diff}");
+
+        let run = |threads: usize| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("pool");
+            pool.install(|| {
+                solve(
+                    &start,
+                    &free,
+                    &links,
+                    Some((&truth[..], &middles[..], hold)),
+                    &[100.0, 10.0, 5.0],
+                    &AtomicBool::new(false),
+                )
+                .expect("solved")
+                .poses
+            })
+        };
+        let one = run(1);
+        let four = run(4);
+        assert_eq!(one, four, "must be bit-exact across thread counts");
+        for (got, want) in one.iter().zip(&truth) {
+            let e = got.then(&want.inverse());
+            assert!(e.angle_deg() < 0.01 && e.t.length() < 0.05, "{e:?}");
+        }
     }
 }

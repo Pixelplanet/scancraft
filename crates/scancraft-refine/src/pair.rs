@@ -453,6 +453,8 @@ pub fn register(a: &Frame, b: &Frame, start: &Pose, s: &PairSettings) -> Option<
     let mut lead = f64::INFINITY;
     // Directions, least held first, that a pose close by proved to be not held at all.
     let mut slides = 0;
+    let mut cached_n: Option<Normal> = None;
+    let mut cached_look: Option<(Look, f64)> = None;
     if !s.restarts_mm.is_empty() {
         let fine = &s.rounds[s.rounds.len().saturating_sub(2)..];
         let n = equations(a, b, &rel, gate, cut, s.points, s)?;
@@ -466,6 +468,7 @@ pub fn register(a: &Frame, b: &Frame, start: &Pose, s: &PairSettings) -> Option<
         judge(a, b, &rel, s.restart_points, s, &mut mine);
         let mut to_check: Vec<usize> = (weak..6.min(hardly + 2)).collect();
         let mut extra_checked = false;
+        let mut rel_changed = false;
         while let Some(at) = to_check.pop() {
             // Two poses are different when they differ in a direction held at least as well.
             let from = at.min(hardly);
@@ -502,7 +505,8 @@ pub fn register(a: &Frame, b: &Frame, start: &Pose, s: &PairSettings) -> Option<
             if !others.is_empty() {
                 let mut fine_mine = Vec::new();
                 let mut mid_fit = Vec::new();
-                judge(a, b, &rel, s.points, s, &mut fine_mine);
+                let mine_look = judge(a, b, &rel, s.points, s, &mut fine_mine);
+                cached_look = Some(mine_look);
                 for other in others {
                     let Some(other) =
                         refine(a, b, &other, &s.rounds[s.rounds.len() - 1..], s.points, s)
@@ -512,7 +516,7 @@ pub fn register(a: &Frame, b: &Frame, start: &Pose, s: &PairSettings) -> Option<
                     if apart(&other, &rel) <= s.different_mm {
                         continue;
                     }
-                    let (look, _) = judge(a, b, &other, s.points, s, &mut its);
+                    let (look, other_q) = judge(a, b, &other, s.points, s, &mut its);
                     let ahead = clearly(&fine_mine, &its);
                     let rival = ahead > -s.clear_lead
                         && ahead < s.clear_lead
@@ -540,6 +544,8 @@ pub fn register(a: &Frame, b: &Frame, start: &Pose, s: &PairSettings) -> Option<
                         // Clearly better than what the stored pose led to.
                         lead = lead.min(-ahead);
                         rel = other;
+                        rel_changed = true;
+                        cached_look = Some((look, other_q));
                         std::mem::swap(&mut fine_mine, &mut its);
                         judge(a, b, &rel, s.restart_points, s, &mut mine);
                     } else if at >= hardly && look.conflict() <= s.max_through {
@@ -552,12 +558,21 @@ pub fn register(a: &Frame, b: &Frame, start: &Pose, s: &PairSettings) -> Option<
                 to_check.push(2);
             }
         }
+        if !rel_changed {
+            cached_n = Some(n);
+        }
     }
-    let n = equations(a, b, &rel, gate, cut, s.points, s)?;
+    let n = match cached_n {
+        Some(n) => n,
+        None => equations(a, b, &rel, gate, cut, s.points, s)?,
+    };
     let (directions, dir_values, weak, noise) = directions(&n, s);
     let weakest_share = dir_values[0] / n.weight;
     let weak = weak.max(slides);
-    let (look, quality) = judge(a, b, &rel, s.points, s, &mut Vec::new());
+    let (look, quality) = match cached_look {
+        Some(found) => found,
+        None => judge(a, b, &rel, s.points, s, &mut Vec::new()),
+    };
     // Information about [`Pose::small`]: x in radians and mm, so turns get the lever back.
     let mut info: M6 = [[0.0; 6]; 6];
     for (d, error) in &directions[weak..] {
@@ -570,8 +585,7 @@ pub fn register(a: &Frame, b: &Frame, start: &Pose, s: &PairSettings) -> Option<
     // than their noise count against it.
     let mut loose_info: M6 = [[0.0; 6]; 6];
     let pretended = s.free_noise * n.normal_noise * n.weight;
-    let (values, vectors) = eigen(&n.h);
-    for (value, d) in values.iter().zip(&vectors) {
+    for (value, (d, _)) in dir_values.iter().zip(&directions) {
         let v: V6 = std::array::from_fn(|k| if k < 3 { d[k] * n.lever } else { d[k] });
         let error = s.error_scale * noise;
         // Too little shape says nothing for a frame; only less than the noise speaks against it.
