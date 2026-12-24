@@ -577,6 +577,8 @@ fn the_strip_does_not_contradict_its_grey_continue_button() {
     let text = painted(&mut app, strip).join(" | ");
     assert!(!text.contains("Continue would use"), "{text}");
     assert!(text.contains("Continue only if the object has not moved."), "{text}");
+    // (As the button's tooltip.)
+    assert!(text.contains("the setup's exposure and depth window"), "{text}");
     let why = tooltip(&mut app, "Continue This Pass", strip);
     assert!(why.contains("The setup differs from this pass's"), "{why}");
 }

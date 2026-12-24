@@ -1384,7 +1384,7 @@ pub fn pass_strip(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         if r.clicked() {
             app.new_pass_other_settings();
         }
-        dim(ui, &format!("Continue uses {name}'s own settings. Continue only if the object has not moved."));
+        dim(ui, &format!("Continue uses {name}'s own settings with the setup's exposure and depth window. Continue only if the object has not moved."));
     });
     ui.add_space(t.space_6);
 }
