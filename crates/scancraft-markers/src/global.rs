@@ -130,7 +130,12 @@ struct Candidate {
 ///    join cannot look good by throwing its contradicting observations out), and the join is
 ///    accepted when the RMS is back at the noise level and both sides of every pair lie on the
 ///    joined place; if not, the worst pair is dropped and the trial repeats (capped at
-///    [`JOIN_CASE2_MAX_DROPS`] drops).
+///    [`JOIN_CASE2_MAX_DROPS`] drops). Second review, finding 1 (2026-12-24): only pairs inside
+///    one co-visibility component ([`covisibility_components`]) and seen from compatible viewing
+///    directions ([`mean_forwards`]) reach the trial — before, opposite faces of a plate with
+///    rigidly aligned patterns collapsed into one entry (12 -> 6, measured) and phase 2 tracked
+///    against the wrong map with fixed poses millimetres off. Finding 4: batches are
+///    vertex-disjoint and the candidates are recomputed after every accepted batch.
 ///
 /// Candidates are pairs up to [`JOIN_CANDIDATE_MM`] apart, diameters within
 /// [`JOIN_DIAMETER_RATIO`], never seen together in one frame (also not through a group already
@@ -182,9 +187,20 @@ pub fn join_doubles(map: &mut MarkerMap, frames: &mut [FrameObservation], min_ob
     //    Recomputed after every accepted batch: a batch joins vertex-disjoint pairs only, so a
     //    chain (a, b), (b, c) joins over two batches (second review, finding 4).
     for _batch in 0..JOIN_CASE2_MAX_BATCHES {
+        // Second review, finding 1: case 2 is for a loop closure, whose two sides stay
+        // co-visible through the rest of the map and are re-seen from compatible viewing
+        // directions. Pairs outside one co-visibility component (the two faces of a plate
+        // scanned separately, rows never seen together) or seen from opposite directions must
+        // not reach the trial — its free pose refit joins them anyway (measured: opposite faces
+        // with rigidly aligned patterns collapsed 12 -> 6 entries, and phase 2 then tracked
+        // against the wrong map with fixed poses millimetres off).
+        let comp = covisibility_components(frames);
+        let fwd = mean_forwards(frames);
         let rest: Vec<Candidate> = candidates(map, frames)
             .into_iter()
             .filter(|c| map.get(c.a).is_some() && map.get(c.b).is_some() && !seen_together(frames, c.a, c.b))
+            .filter(|c| matches!((comp.get(&c.a), comp.get(&c.b)), (Some(x), Some(y)) if x == y))
+            .filter(|c| matches!((fwd.get(&c.a), fwd.get(&c.b)), (Some(x), Some(y)) if x.dot(*y) > 0.0))
             .collect();
         if rest.len() < JOIN_CASE2_MIN_PAIRS {
             break;
@@ -334,6 +350,77 @@ fn case2_joint_trial(map: &mut MarkerMap, frames: &mut [FrameObservation], min_o
         group.remove(k);
     }
     0
+}
+
+/// Second review, finding 1: the co-visibility components of the recorded frames — ids seen
+/// together in one frame are linked, directly or through a chain of other ids. Case 2 joins
+/// only within one component: a loop closure's re-entered sticker stays linked to its first
+/// entry through the stickers seen throughout the capture, while the two faces of a plate
+/// scanned separately share no frame and no sticker. Ids no frame names get no component (and
+/// so never reach the trial).
+fn covisibility_components(frames: &[FrameObservation]) -> HashMap<u32, usize> {
+    let mut parent: HashMap<u32, u32> = HashMap::new();
+    fn find(parent: &mut HashMap<u32, u32>, x: u32) -> u32 {
+        let mut r = x;
+        while let Some(&p) = parent.get(&r) {
+            if p == r {
+                break;
+            }
+            r = p;
+        }
+        let mut c = x;
+        while let Some(&p) = parent.get(&c) {
+            if p == c {
+                break;
+            }
+            parent.insert(c, r);
+            c = p;
+        }
+        r
+    }
+    for f in frames {
+        for i in 0..f.markers.len() {
+            for j in i + 1..f.markers.len() {
+                let (rx, ry) = (find(&mut parent, f.markers[i].0), find(&mut parent, f.markers[j].0));
+                if rx != ry {
+                    parent.insert(rx, ry);
+                }
+            }
+        }
+    }
+    let mut roots: HashMap<u32, usize> = HashMap::new();
+    let mut out: HashMap<u32, usize> = HashMap::new();
+    for f in frames {
+        for (id, _) in &f.markers {
+            if out.contains_key(id) {
+                continue;
+            }
+            let r = find(&mut parent, *id);
+            let next = roots.len();
+            let l = *roots.entry(r).or_insert(next);
+            out.insert(*id, l);
+        }
+    }
+    out
+}
+
+/// Second review, finding 1: the mean viewing direction of each marker id over the frames that
+/// see it. The camera looks along +Y of the sensor frame (`StereoGeometry`: "+X right, +Y
+/// forward, +Z up"), so a frame's forward in the world is `pose.rotation * Vec3::Y`. Case 2
+/// joins only pairs whose sides were seen from compatible directions (mean dot > 0): the two
+/// faces of a plate are seen from opposite sides, while a loop closure re-sees a sticker from
+/// nearly the same direction.
+fn mean_forwards(frames: &[FrameObservation]) -> HashMap<u32, Vec3> {
+    let mut sum: HashMap<u32, (Vec3, u32)> = HashMap::new();
+    for f in frames {
+        let fwd = f.pose.rotation * Vec3::Y;
+        for (id, _) in &f.markers {
+            let e = sum.entry(*id).or_default();
+            e.0 += fwd;
+            e.1 += 1;
+        }
+    }
+    sum.into_iter().map(|(id, (s, n))| (id, s / n as f32)).collect()
 }
 
 /// Whether two entries were seen together in one frame (never the same sticker, however
@@ -1896,6 +1983,163 @@ mod tests {
     }
 
     // ------------------------------------------------------ second review (2026-12-24)
+
+    /// Second review, finding 1 (high), the rigidly-aligned variant: a plate whose bottom
+    /// stickers sit at the SAME (x, y) as the top ones, so a rigid motion (a translation by the
+    /// thickness) maps one face's pattern exactly onto the other. The joint trial refits every
+    /// frame pose freely, so the top frames shift by half the thickness and the bottom frames by
+    /// the other half, both acceptance guards pass, and the opposite stickers join into one
+    /// entry — a wrong map that phase 2 then tracks against with fixed poses millimetres off.
+    /// The faces share no other sticker and are seen from opposite viewing directions; case 2
+    /// must refuse them. Returns (map, frames, truth).
+    fn scene_plate_two_faces_rigid(seed: u64, noise_mm: f32, thickness: f32) -> (MarkerMap, Vec<FrameObservation>, Vec<Vec3>) {
+        let top_xy: Vec<(f32, f32)> = vec![(-40.0, -20.0), (0.0, -20.0), (40.0, -20.0), (-40.0, 20.0), (0.0, 20.0), (40.0, 20.0)];
+        let mut truth: Vec<Vec3> = Vec::new();
+        for &(x, y) in &top_xy {
+            truth.push(Vec3::new(x, y, thickness));
+        }
+        for &(x, y) in &top_xy {
+            truth.push(Vec3::new(x, y, 0.0));
+        }
+        let mut rng = Lcg(seed ^ 0x5eed);
+        let mut noise = || Vec3::new(rng.next_f32() - 0.5, rng.next_f32() - 0.5, rng.next_f32() - 0.5) * (2.0 * noise_mm);
+        let mut map = MarkerMap::new();
+        for p in &truth {
+            map.add(*p + noise() * 0.5, 6.0);
+        }
+        for m in map.markers.iter_mut() {
+            m.observations = 20;
+        }
+        // 40 frames: 0..20 above the plate looking down (camera forward is +Y of the sensor
+        // frame, so a -90 deg X rotation looks along -Z), 20..40 below looking up. Exact poses.
+        let mut frames = Vec::new();
+        for f in 0..40u64 {
+            let above = f < 20;
+            let tf = if above {
+                pose(-std::f32::consts::FRAC_PI_2, 0.0, 0.0, Vec3::new(0.0, 0.0, 150.0))
+            } else {
+                pose(std::f32::consts::FRAC_PI_2, 0.0, 0.0, Vec3::new(0.0, 0.0, -150.0))
+            };
+            let inv = tf.inverse();
+            let mut markers = Vec::new();
+            for i in 0..6usize {
+                let idx = if above { i } else { 6 + i };
+                markers.push((idx as u32, inv.transform_point3(truth[idx]) + noise()));
+            }
+            frames.push(FrameObservation { frame_index: f, pose: tf, markers });
+        }
+        (map, frames, truth)
+    }
+
+    /// Second review, finding 1 (high): opposite faces with rigidly aligned patterns must never
+    /// join, at any plate thickness in the candidate range.
+    #[test]
+    fn opposite_faces_with_rigidly_aligned_patterns_never_join() {
+        for &thickness in &[6.0f32, 8.0, 11.5] {
+            let (mut map, mut frames, truth) = scene_plate_two_faces_rigid(5, 0.05, thickness);
+            let before = map.len();
+            assert_eq!(candidates(&map, &frames).len(), 6, "thickness {thickness}: the six opposite pairs are candidates");
+            let report = refine_map(&mut map, &mut frames, 2, 50);
+            let worst = worst_distance_error(&map, &truth);
+            println!("rigid plate {thickness} mm: entries {before} -> {}, joined {}, worst {worst:.3} mm", map.len(), report.joined);
+            assert_eq!(report.joined, 0, "thickness {thickness}: opposite faces are never joined: {report:?}");
+            assert_eq!(map.len(), before, "thickness {thickness}: no entry lost");
+            assert!(worst < 0.2, "thickness {thickness}: worst distance error {worst:.3} mm");
+        }
+    }
+
+    /// Second review, finding 1 (high), the bridged variant: opposite-face pairs share four
+    /// bridge markers (seen with the top stickers in the bridge frames above and with the
+    /// bottom stickers in the bridge frames below), so case 1 already decides them — 8 mm
+    /// apart, far beyond the 1 mm noise limit — and they must not reach case 2, where the joint
+    /// trial's free pose refit lets the numerous face frames outvote the few rigid bridge frames
+    /// and joins them anyway. Returns (map, frames, truth).
+    fn scene_plate_bridged(seed: u64, noise_mm: f32, thickness: f32) -> (MarkerMap, Vec<FrameObservation>, Vec<Vec3>) {
+        let top_xy: Vec<(f32, f32)> = vec![(-40.0, -20.0), (0.0, -20.0), (40.0, -20.0), (-40.0, 20.0), (0.0, 20.0), (40.0, 20.0)];
+        // Four bridge markers off the plate, non-coplanar, spanning both sides of it.
+        let bridges: Vec<Vec3> = vec![
+            Vec3::new(-70.0, -40.0, -25.0),
+            Vec3::new(70.0, -40.0, 10.0),
+            Vec3::new(-70.0, 40.0, 25.0),
+            Vec3::new(70.0, 40.0, 40.0),
+        ];
+        let mut truth: Vec<Vec3> = Vec::new();
+        for &(x, y) in &top_xy {
+            truth.push(Vec3::new(x, y, thickness));
+        }
+        for &(x, y) in &top_xy {
+            truth.push(Vec3::new(x, y, 0.0));
+        }
+        truth.extend(bridges.iter().copied());
+        let mut rng = Lcg(seed ^ 0x5eed);
+        let mut noise = || Vec3::new(rng.next_f32() - 0.5, rng.next_f32() - 0.5, rng.next_f32() - 0.5) * (2.0 * noise_mm);
+        let mut map = MarkerMap::new();
+        for p in &truth {
+            map.add(*p + noise() * 0.5, 6.0);
+        }
+        for m in map.markers.iter_mut() {
+            m.observations = 20;
+        }
+        let mut frames = Vec::new();
+        let mut push = |f: u64, tf: Transform, ids: &[usize]| {
+            let inv = tf.inverse();
+            let markers = ids.iter().map(|&i| (i as u32, inv.transform_point3(truth[i]) + noise())).collect();
+            frames.push(FrameObservation { frame_index: f, pose: tf, markers });
+        };
+        let top_ids: Vec<usize> = (0..6).collect();
+        let bottom_ids: Vec<usize> = (6..12).collect();
+        let bridge_ids: Vec<usize> = (12..16).collect();
+        let mut f = 0u64;
+        // 150 face frames per side (the numerous frames that outvote the bridge frames).
+        for k in 0..150u64 {
+            let tf = pose(-std::f32::consts::FRAC_PI_2, 0.0, 0.002 * k as f32, Vec3::new(0.05 * k as f32, 0.0, 150.0));
+            push(f, tf, &top_ids);
+            f += 1;
+        }
+        for k in 0..150u64 {
+            let tf = pose(std::f32::consts::FRAC_PI_2, 0.0, 0.002 * k as f32, Vec3::new(0.05 * k as f32, 0.0, -150.0));
+            push(f, tf, &bottom_ids);
+            f += 1;
+        }
+        // 3 bridge frames per side: they see the bridge markers together with one face.
+        for k in 0..3u64 {
+            let tf = pose(-0.3, 0.0, 0.0, Vec3::new(0.0, -200.0 + 10.0 * k as f32, 60.0));
+            let mut ids = bridge_ids.clone();
+            ids.extend(top_ids.iter().copied());
+            push(f, tf, &ids);
+            f += 1;
+        }
+        for k in 0..3u64 {
+            let tf = pose(2.84, 0.0, 0.0, Vec3::new(0.0, 200.0 - 10.0 * k as f32, -60.0));
+            let mut ids = bridge_ids.clone();
+            ids.extend(bottom_ids.iter().copied());
+            push(f, tf, &ids);
+            f += 1;
+        }
+        (map, frames, truth)
+    }
+
+    /// Second review, finding 1 (high): pairs that case 1 already decided (enough shared other
+    /// stickers, and apart beyond the noise limit) must not be retried by case 2.
+    #[test]
+    fn bridged_opposite_faces_decided_apart_never_reach_case_2() {
+        let (mut map, mut frames, truth) = scene_plate_bridged(6, 0.05, 8.0);
+        let before = map.len();
+        let cands = candidates(&map, &frames);
+        assert_eq!(cands.len(), 6, "the six opposite pairs are candidates");
+        for c in &cands {
+            assert!(
+                shared_others(&frames, c.a, c.b) >= JOIN_CASE1_SHARED_MIN,
+                "pair ({}, {}) shares only {} others: case 1 must apply", c.a, c.b, shared_others(&frames, c.a, c.b)
+            );
+        }
+        let report = refine_map(&mut map, &mut frames, 2, 50);
+        let worst = worst_distance_error(&map, &truth);
+        println!("bridged plate: entries {before} -> {}, joined {}, worst {worst:.3} mm, report {report:?}", map.len(), report.joined);
+        assert_eq!(report.joined, 0, "case 1 decided the pairs apart; case 2 must not join them: {report:?}");
+        assert_eq!(map.len(), before, "no entry lost");
+        assert!(worst < 0.2, "worst distance error {worst:.3} mm");
+    }
 
     /// Second review, finding 3 (medium) scene: six stickers seen in 27 frames; five are clean
     /// every frame, the sixth is seen cleanly in 10 frames and through 17 grazing sightings
