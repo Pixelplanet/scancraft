@@ -61,6 +61,7 @@ Negative fit experiments in this continuation (all reverted):
 | Five z starts selected by residual scale | Low-plate refusals worsened and the sheet was unchanged (`/tmp/review9-multi-plate3.log`). |
 | Bin-mode and largest-gap ambiguity refusal | Missed real layers or would refuse ordinary plates; not adopted. |
 | Visible-feature coverage/foot contradictions | Correct-close-up and shifted-setup contradiction ranges overlap; not adopted. |
+| Per-recorded-plane residual-layer selection | Sheet still lost 10,852/10,928 top points and low-plate refusals remained; the focused sheet run took 26.18 s. Reverted (`/tmp/review9-planelayer-{sheet,plate}1.log`). |
 
 No target, threshold, reserved seed or existing test was loosened. Seeds 4–6 were not used for
 these experiments.
