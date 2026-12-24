@@ -7622,14 +7622,16 @@ mod tests {
     /// window sizes of the proposal.
     #[test]
     fn the_laser_rows_fit_beside_the_image_at_the_small_window_sizes() {
-        for (w, h) in [(1440.0, 900.0), (1280.0, 720.0), (1100.0, 680.0)] {
+        use scancraft_driver::TrackingMode::{Color, Marker};
+        // Near and Far are live with Color only; with Marker they are grey, at the fixed range.
+        for ((w, h), (tracking, sliders)) in [(1440.0, 900.0), (1280.0, 720.0), (1100.0, 680.0)].into_iter().flat_map(|size| [(size, (Marker, 3)), (size, (Color, 5))]) {
             let (mut app, ctx) = camera_view_app();
             app.stage = Stage::Scan;
             app.show_inset = true;
             app.scan_config.light = scancraft_driver::LightSource::CrossLines;
-            app.scan_config.tracking = scancraft_driver::TrackingMode::Marker;
+            app.scan_config.tracking = tracking;
             let rows = app.laser_settings();
-            assert!(!rows.is_empty(), "the simulator offers laser settings in Cross Lines + Marker");
+            assert!(!rows.is_empty(), "the simulator offers laser settings in Cross Lines");
             for id in 1..=8 {
                 add_pass(&mut app, id, AlignState::Unaligned);
             }
@@ -7646,7 +7648,7 @@ mod tests {
             assert!(l.settings.left() >= l.image.right() && l.settings.right() <= l.card.right() + 0.5 && l.settings.bottom() <= l.card.bottom() + 0.5, "{w}x{h}: settings {:?} in card {:?}", l.settings, l.card);
             // The narrower settings column still gives every laser slider a track to drag.
             let tracks = slider_tracks(&out);
-            assert!(tracks.len() >= 5, "{w}x{h}: exposure, gain, laser rows, near and far: {tracks:?}");
+            assert!(tracks.len() >= sliders, "{w}x{h}: exposure, gain, laser rows, near and far: {tracks:?}");
             assert!(tracks.iter().all(|r| r.width() >= 55.0), "{w}x{h}: every track at least 55 pt: {tracks:?}");
         }
     }
@@ -9730,7 +9732,7 @@ mod tests {
         assert!(app.project.path.is_none());
         let target = app.export_target();
         assert!(target.is_absolute());
-        assert!(target.ends_with(std::path::Path::new("ScanCraft").join("Untitled project.ply")), "{target:?}");
+        assert!(target.ends_with(std::path::Path::new("ScanCraft").join("Untitled project points.ply")), "{target:?}");
     }
 
     #[test]
@@ -13906,6 +13908,8 @@ mod tests {
         let (mut app, _) = capturing_with(CameraControl::Live);
         app.capture = Capture::Idle;
         app.scan_config.light = LightSource::CrossLines;
+        // The laser mode in which Near and Far are live (grey sliders are not found by colour).
+        app.scan_config.tracking = scancraft_driver::TrackingMode::Color;
         let shown = camera_control_texts(&mut app);
         assert!(shown.iter().any(|t| t == "Power"), "{shown:?}");
         assert_eq!(crate::ui_panels::laser_summary(&app).as_deref(), Some("power 5"));
