@@ -60,8 +60,8 @@ These agree with the numbers the job started from.
   the choice depended on where the clutter stood: the perforated grille lost 39 % of its points, and
   a 2.4 mm plate and the plates on a bare table came with the whole table, all without a word.
 - **A part on a turntable (or a board) keeps the disc, and Clean says so:** "The object stands on a
-  raised plate (a turntable or board?). The plate is kept. To remove it, Shift+click it in Isolate
-  Object". The desk round the disc goes. A flange with a hub has the same shape, so the app never
+  raised plate, which is kept. If it is a turntable or board and not the part's own base, Shift+click
+  it in Isolate Object to remove it". The desk round the disc goes. A flange with a hub has the same shape, so the app never
   decides this alone.
 - **One Shift+click on the disc removes it** and leaves the part. Before, the part went with it.
 - **Several solid objects of similar size on one table are all kept**, with the note that another
@@ -380,10 +380,10 @@ reproduced. Findings 1-5 are fixed, 6 and 7 are not (below).
 - **A plate with a boss, scanned without its side, is no longer cut silently.** It looks like a small table
   with a small part. When the flat surface is under 180 cm² and less than 20 % of the pass stands on it,
   the pass stays whole with the note "only a plane". With one larger object on it the cut is made and
-  noted (new `Unsure::BareTable`: "Cut from a flat surface with nothing else on it ...").
+  noted (new `Unsure::BareTable`: "Cut from a flat surface no larger than a part ...").
 - **The older route never cuts silently on a plane it does not see all round.**
-- **Boards from 3 mm on are named** (was 9 mm). Under 9 mm, what stands on the board must cover 4 cm²,
-  so a thin plate with bosses stays a part.
+- **Boards from 3 mm on are named** (was 9 mm). Under 9 mm, what stands on the board must cover 4 cm²
+  (raised in section 12: a plate with bosses was still called a board).
 - **A turntable or board of 15 mm or more without a desk in view is named** when its side is seen.
 - **A click on the side of a plate removes the plate.** It takes the lowest raised plate. The first fix
   took the largest flat face, which is often the part's own top; the unit test did not show that, the
@@ -443,3 +443,69 @@ to the base on S1-S3, R1, R3 and the catalogue. Time on S2: 1.03 s, base 0.43 s 
 **Tests:** 7 of the tests in `tests/clear.rs` fail on the version before the review: six new ones (strip,
 plate without its side, side click, side click with a larger part on top, low boards, tables that stay in)
 and `table_seen_through_holes_stays_out`, which now expects the "nothing else on it" note.
+
+## 12. Second review
+
+A second independent review (8 findings) checked the version of section 11. All eight were reproduced.
+1, 2, 3, 4, 6 and 8 are fixed, 5 except for one scene, 7 is not.
+
+| Finding | Before | After |
+| --- | --- | --- |
+| 1. Shift+click on the other of two flat pieces | 9-21 % of the part kept | 99.8 % or more; only the clicked piece goes (a boss on it needs its own click) |
+| 2. Block joined across an unscanned gap | no note | kept with the new note `Unsure::Joined` |
+| 3. Plates with bosses, ribs or a hub on a table, 8 scenes | 4 of 8 called a turntable or board | none of 8; boards of 3.5, 5 and 8 mm still named |
+| 4. Cause of genus 14 | wrong | section 8 corrected; marker and solid code untouched |
+| 5. Small flange without a table, cut into its own face, 5 scenes | no note | 4 noted, `flange_hub_and_bosses` not (below) |
+| 6. Two equal plates joined | "nothing else on it" | note says that a piece was joined |
+
+**The rules now:**
+
+- **A click acts on the connected piece that was clicked** and on what stands on it. Every other piece of the
+  object stays as it was, and what was left out at first never comes in with an exclude click. Several
+  plates can be clicked. What stands on a clicked plate stays until it is clicked itself.
+- **A piece joined across a gap is named** when it has at least 100 points and lies beside the object.
+  Stickers inside the object's outline are not named.
+- **Boards:** up to 15 mm, what stands on the plate must have one connected area of 4 cm²; up to 9 mm, 9 cm²
+  and a plate of at least 100 cm². Otherwise it is a plate with bosses, so a part.
+- **A cut on a flat surface under 180 cm² with nothing else on it is always noted**, at any share of the points.
+
+**Measured with the final code** (89 catalogue passes, S1-S3, R1-R3, the striped catalogue):
+
+- The masks are the same as those of the version reviewed, point for point. Notes on the 36 passes with a
+  table: 4 (before: 6). `ball_r15` and `thin_fins` no longer get the raised-plate note.
+- Seeds 1-60, 301-315 and 401-430: no pass below 99 % of the part, no lost patch. All 10 discs of
+  401-430 are named, and the wrong note on 425 is gone. Kept too much desk: 5, 44, 305, 311 (blocks closer than 1.5 mm).
+- Seeds 401-430 with a strip of 2.5 or 8 mm, 120 passes: one loses part (406, 63 % kept, noted). 81 carry a
+  note (before: 51), as joined pieces are named.
+- 208 clicks on discs and boards: none loses part; 22 leave some of the disc, as before.
+- 120 clicks on second pieces: 8 lose part, all in `steep_twin_3_5` (below).
+- 192 clicks on discs crossed by an 8 mm strip: 27 lose part (before: 36).
+- Time on S2: 0.62 s (version reviewed 0.63 s, base 0.27 s; median of 3).
+
+**Suites** (release): fusion 88, app 705 and the reopen test of the real scans, segment 25, align: every test
+passed; `scancraft-synth` 33 passed and the one of section 10 failed. `real_data` 4 and `real_data_trim` 1
+passed with unchanged limits. Plane Cut "After" is identical to the base on S1-S3, R1, R3 and the catalogue.
+Make Solid with the automatic isolation gives byte for byte the solids of the version reviewed in all scenes;
+S1-S3 genus 14, wall 3.014 mm.
+
+**Still open:**
+
+- **`flange_hub_and_bosses`** (a small plate with a hub and bosses, side unseen, no table) is cut to 24 %
+  **without a note**. Its numbers are those of a small table with blocks on it: a rule that names it
+  would put a note on about 30 of the 36 catalogue passes with a table.
+- **A plate over 180 cm² with its side unseen** is cut without a note (section 11).
+- **`steep_twin_3_5`:** two blocks with steep sides 3 mm apart. The table is taken upside down, the pass stays
+  whole without a note and a click on one block costs part. The base does the same.
+- **Finding 7:** seed 405 with a strip keeps the disc without the raised-plate note (two of its four strips).
+- **Strips across a disc that the part hides nearly completely** (seeds 405, 414, 417): a click there can
+  still cost part.
+- **Two catalogue strips** still lose surface without a note (section 11).
+
+**Tests:** ten new ones in `tests/clear.rs`, covering clicks, gap notes, plates with bosses and the limits.
+Six of them were run on the reviewed version: five fail there, and the one that only pins the limits of the
+doubts passes. The other four were not run there. Two older tests now expect the new notes. Breaking `REACH_MM`, `EDGE_MM`,
+`STEP_MM`, `MIN_ON`, `MIN_ON_SHARE`, `CRUMB_ON`, the area limit, the plate heights or a click rule fails at
+least one test. One mutant survives: the order of the notes in the older route.
+
+New options of `isolate_truth`: `--piece-clicks`, and 29 scenes in `cases.rs` (`pair_*`, `steep_*`, `bossed_table_*`,
+`ribbed_table_5`, `hub_table_*`, `flange_*`).
