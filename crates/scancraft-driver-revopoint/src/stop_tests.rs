@@ -363,6 +363,39 @@ fn a_usb_restart_after_an_abandoned_stream_takes_the_lock_first() {
     assert!(!dev.lock_path.exists(), "the lock is let go after the reboot");
 }
 
+/// Warnings review, scanner-8: over USB a refused write of the reboot command reached
+/// `reboot_now` as `DriverError::Io`, and the arm that counts a broken connection after the
+/// send as success reported the restart as done — `restart` marked the owed stop confirmed
+/// and returned Ok, so the app said the scanner is restarting and cleared its warning
+/// although the scanner runs on. Now the USB transport sends the reboot write-only: a
+/// refused write is an error, and the owed stop stays owed.
+#[test]
+fn a_usb_restart_whose_reboot_write_is_refused_keeps_the_owed_stop() {
+    let (fake, rt) = (fake(Duration::from_millis(10)), runtime());
+    let mut dev = device(&rt, &fake);
+    // USB control over a fake extension unit. Every answer is "busy" except the sync, so the
+    // stop sequence inside the restart cannot complete (close_stream_all stays busy) and the
+    // stop is still owed when the reboot is sent.
+    let xu = crate::usb::fake::FakeXu::new();
+    xu.answer_all("503 Service Unavailable ----please wait", fake.noter());
+    xu.set_answer("system_cmd=sync", r#"{"result":0,"return":0}"#);
+    dev.ctl = Control::with_transport(crate::usb::UsbControl::new(crate::usb::UsbShell::with_piece_delay(xu.clone(), Duration::ZERO)), "usb");
+    dev.info.active_transport = DeviceTransport::Usb { vid: 0, pid: 0, serial: None, control_interface: 0, stream_endpoint: 0 };
+    dev.stop_owed.store(true, Ordering::SeqCst);
+    // The write of the reboot command is refused; the sync before it goes through.
+    xu.arm(When::Matching("reboot".into()), Fault::Fails);
+    let e = rt.block_on(dev.restart()).expect_err("the reboot write was refused").to_string();
+    assert!(dev.stop_owed.load(Ordering::SeqCst), "the owed stop stays owed: {e}");
+    // The stop is still owed and can still be sent: with the fault gone and the scanner
+    // answering, the next stop sends the sequence and is done.
+    xu.disarm();
+    xu.answer_all(r#"{"result":0,"return":0}"#, fake.noter());
+    let from = fake.now();
+    rt.block_on(dev.stop_preview()).expect("the owed stop goes out now");
+    assert!(LIGHT_OFF.iter().all(|m| fake.got(from, m)), "{}", fake.text(from));
+    assert!(!dev.stop_owed.load(Ordering::SeqCst));
+}
+
 /// Audit §5.3 no. 7: "the scanner is restarting" although no command reached it.
 #[test]
 fn a_restart_that_reached_nobody_is_an_error() {
