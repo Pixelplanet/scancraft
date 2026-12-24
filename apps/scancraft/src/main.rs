@@ -61,6 +61,7 @@ mod ui_setup;
 mod ui_shell;
 mod ui_track_again;
 mod ui_viewport;
+mod wall_field;
 mod worker;
 #[cfg(test)]
 mod worker_speed;

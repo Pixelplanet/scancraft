@@ -19,7 +19,7 @@ use super::{AlignPreview, HandResult, PairPicking, PosesPreview, Proposal, ScanC
 use crate::alignment::{self, AlignAllOutcome, PassInput, RefineOutcome};
 use crate::isolation::{self, MaskCache};
 use crate::model::*;
-use crate::project::{self, AlignMethod, AlignState, LoadedPass, PassMarker, PassSource, PlacementDoubt, ProjectInfo, StoredPass, StoredProject};
+use crate::project::{self, AlignMethod, AlignState, LoadedPass, PassMarker, PassSource, PlacementDoubt, ProjectInfo, StoredPass, StoredProject, WallDoubt};
 use crate::storage::{same_path, OpenRequest, OpenTarget, Store};
 use scancraft_io::bundle::Item;
 use scancraft_io::lock::LockFile;
@@ -56,6 +56,25 @@ const ALIGN_ALL_MIN_POINTS: usize = 200;
 pub(super) fn placed(app: &ScanCraftApp, except: Option<u32>) -> Vec<(Transform, PassSource, MaskCache)> {
     app.passes.iter().filter(|p| p.meta.alignment.is_placed() && Some(p.id) != except).map(|p| (p.meta.transform, p.source(), p.mask.clone())).collect()
 }
+
+/// Which of the passes [`placed`] returns, in its order, are a guess through a wall, or hang on one.
+pub(super) fn guessed_walls(app: &ScanCraftApp, except: Option<u32>) -> Vec<bool> {
+    app.passes.iter().filter(|p| p.meta.alignment.is_placed() && Some(p.id) != except).map(|p| p.meta.alignment.doubt().is_some_and(|d| d.weak_wall)).collect()
+}
+
+/// Whether nothing holds the pass `source` at `pose` but passes whose own place through a wall is a guess
+/// (`guessed`, one for each of `targets`): then it is off by as much as they are, however well it fits
+/// them. `wall`: the wall the pass itself was placed through.
+pub(super) fn rests_on_guess(source: &PassCloud, pose: &Transform, wall: Option<&scancraft_align::ThroughWall>, targets: &[(Transform, PassSource, MaskCache)], guessed: &[bool], whole_scene: bool) -> Result<bool, String> {
+    if !guessed.contains(&true) {
+        return Ok(false);
+    }
+    let sure: Vec<_> = targets.iter().zip(guessed).filter(|(_, guess)| !**guess).map(|(t, _)| t.clone()).collect();
+    Ok(sure.is_empty() || !alignment::holds(&project_model(&sure, whole_scene)?, source, pose, wall.is_some_and(|w| w.settled())))
+}
+
+/// Said of such a pass when it is proposed.
+pub(super) const ON_GUESS: &str = "it hangs on a pass placed through a wall on weak evidence";
 
 /// A pass as alignment sees it, in its own frame: its object only unless `whole_scene`.
 pub(super) fn pass_input(source: &PassSource, mask: &MaskCache, whole_scene: bool) -> Result<PassCloud, String> {
@@ -673,26 +692,23 @@ fn sample(points: &[scancraft_core::Point3D], max: usize, colour: [u8; 3], to_fr
     points.iter().step_by(stride).map(|p| (m.transform_point3(Vec3::from(p.position)), to_frame.rotation * Vec3::from(p.normal), colour)).collect()
 }
 
+/// The settings of both searches, with the thickness of the wall between the passes when the user gave it.
+pub(crate) fn robust_config(wall_mm: Option<f32>) -> scancraft_align::RobustConfig {
+    let mut config = scancraft_align::RobustConfig::default();
+    if let Some(wall) = config.thin_wall.as_mut() {
+        wall.known_mm = wall_mm;
+    }
+    config
+}
+
 /// The doubt over a pass Align All placed: it was placed through a pair with a rival, or a rival
 /// placement is shown for it or for a pass it hangs from ([`PlacementDoubt`]). For an
 /// alternative the ratio is the chosen rival's (the pass's own, or that of the pass it moved
 /// along with), not the strongest ambiguity on its way to the reference.
-fn align_all_doubt(o: &AlignAllOutcome, p: &crate::alignment::Placement) -> Option<PlacementDoubt> {
+pub(crate) fn align_all_doubt(o: &AlignAllOutcome, p: &crate::alignment::Placement) -> Option<PlacementDoubt> {
     let alternative = p.moved_from_measured();
     if p.ambiguity.is_none() && !alternative {
-        // Found through a wall on weak evidence, or hanging from a pass that was: a guess, though
-        // nothing else fits as well. (Like an ambiguity, the doubt is inherited down the tree.)
-        let mut at = Some(p);
-        let mut weak_wall = false;
-        for _ in 0..=o.placements.len() {
-            let Some(q) = at else { break };
-            if q.shown_wall().is_some_and(|w| !w.solid() || q.quality.is_some_and(|x| x.verdict() != scancraft_align::Verdict::Good)) {
-                weak_wall = true;
-                break;
-            }
-            at = q.parent.and_then(|id| o.placements.iter().find(|x| x.id == id));
-        }
-        return weak_wall.then_some(PlacementDoubt { ratio: None, alternative: false, weak_wall: true, by_hand: false });
+        return o.rests_on_wall_guess(p).then_some(PlacementDoubt { ratio: None, alternative: false, weak_wall: true, by_hand: false });
     }
     if !alternative {
         return Some(PlacementDoubt { ratio: p.ambiguity.map(|a| a.ratio), alternative, weak_wall: false, by_hand: false });
@@ -713,11 +729,11 @@ fn align_all_doubt(o: &AlignAllOutcome, p: &crate::alignment::Placement) -> Opti
 }
 
 /// The doubt over the placement an Align Pass preview would accept: an alternative to the best
-/// (shown > 0), or a best with a rival that fits almost as well. Point Pairs has none. A pass placed
-/// by hand that no fit confirmed has a doubt of its own.
+/// (shown > 0), or a best with a rival that fits almost as well. Point Pairs has neither, but can be a
+/// guess through a wall like the others. A pass placed by hand that no fit confirmed has a doubt of its own.
 pub(crate) fn preview_doubt(preview: &AlignPreview) -> Option<PlacementDoubt> {
     if preview.method == AlignMethod::PointPairs {
-        return None;
+        return wall_doubt(preview);
     }
     if preview.shown > 0 {
         let ratio = preview.placements.get(preview.shown).map(|o| o.score_ratio);
@@ -742,10 +758,16 @@ pub(crate) fn preview_doubt(preview: &AlignPreview) -> Option<PlacementDoubt> {
     if matches!(preview.hand, Some(HandResult::Wall { weak: true, .. })) {
         return Some(PlacementDoubt { ratio: None, alternative: false, weak_wall: true, by_hand: false });
     }
-    // Found through a wall on weak evidence (few thicknesses found it, little of the passes is
-    // paired, or the fit is not Good): a guess, though no other placement fits as well.
-    let weak_wall = preview.check.and_then(|c| c.through_wall).is_some_and(|w| !w.solid() || alignment::checked_verdict(&preview.alignment.quality, preview.check.as_ref()) != scancraft_align::Verdict::Good);
-    weak_wall.then_some(PlacementDoubt { ratio: None, alternative: false, weak_wall: true, by_hand: false })
+    wall_doubt(preview)
+}
+
+/// Found through a wall on weak evidence (few thicknesses found it, little of the passes is paired, or
+/// the fit is not Good), or the scans leave its thickness open or do not fit the one the user gave, or
+/// nothing holds the pass but one that is such a guess: a guess, though no other placement fits as well.
+fn wall_doubt(preview: &AlignPreview) -> Option<PlacementDoubt> {
+    let check = preview.check?;
+    let own = check.through_wall.is_some_and(|w| !w.settled() || alignment::checked_verdict(&preview.alignment.quality, Some(&check)) != scancraft_align::Verdict::Good);
+    (own || check.on_guess).then_some(PlacementDoubt { ratio: None, alternative: false, weak_wall: true, by_hand: false })
 }
 
 fn fitted_camera(points: &[(Vec3, Vec3, [u8; 3])]) -> Camera {
@@ -1002,13 +1024,19 @@ impl ScanCraftApp {
     // ------------------------------------------------------------------ aligning
 
     /// Global registration of a pass against the project model (several feature grids, both
-    /// directions), shown as a preview.
+    /// directions), shown as a preview. A wall thickness the user gave for the pass still holds.
     pub fn align_auto(&mut self, id: u32) {
+        self.align_auto_with(id, self.given_wall(Some(id)));
+    }
+
+    /// The same with the thickness of the wall to the other passes given, mm (`None`: found, if the pass
+    /// is placed through a wall at all).
+    pub(crate) fn align_auto_with(&mut self, id: u32, wall_mm: Option<f32>) {
         if self.align_blocked(Some(id)).is_some() {
             return;
         }
         let Some((pass_source, mask)) = self.passes.iter().find(|p| p.id == id).map(|p| (p.source(), p.mask.clone())) else { return };
-        let targets = placed(self, Some(id));
+        let (targets, guessed) = (placed(self, Some(id)), guessed_walls(self, Some(id)));
         let name = self.pass_name(id);
         let whole_scene = self.settings.whole_scene;
         self.clear_previews();
@@ -1022,13 +1050,27 @@ impl ScanCraftApp {
                 Ok(m) => m,
                 Err(e) => return JobResult::Failed(e),
             };
-            match scancraft_align::align_robust(&source, &target, &scancraft_align::RobustConfig::default()) {
+            match scancraft_align::align_robust(&source, &target, &robust_config(wall_mm)) {
                 Ok(r) => {
-                    let placements = alignment::placements(&r, &source.points, !whole_scene);
+                    let mut placements = alignment::placements(&r, &source.points, !whole_scene);
+                    match rests_on_guess(&source, &placements[0].alignment.transform, r.best.through_wall.as_ref(), &targets, &guessed, whole_scene) {
+                        Ok(on_guess) => placements[0].check.on_guess = on_guess,
+                        Err(e) => return JobResult::Failed(e),
+                    }
                     let (alignment, check) = (placements[0].alignment, placements[0].check);
-                    let how = match check.ambiguity {
-                        Some(a) => format!("Found a placement for {name} in {:.1} s, but another fits almost as well ({:.0} %) · step through the placements, check each, then Accept", t0.elapsed().as_secs_f32(), a.ratio * 100.0),
-                        None => format!("Found a placement for {name} in {:.1} s · check it, then Accept", t0.elapsed().as_secs_f32()),
+                    let seconds = t0.elapsed().as_secs_f32();
+                    let how = match (check.ambiguity, check.through_wall) {
+                        (Some(a), _) => format!("Found a placement for {name} in {seconds:.1} s, but another fits almost as well ({:.0} %) · step through the placements, check each, then Accept", a.ratio * 100.0),
+                        (None, Some(w)) => match crate::wall_field::open_range(&w) {
+                            Some((low, high)) => format!("Found a placement for {name} through a wall in {seconds:.1} s, but the scans leave its thickness open ({low:.1} to {high:.1} mm) · measure the wall and type it on the card, or check it, then Accept"),
+                            None => {
+                                let but = w.contradicts_given().map(|(low, high)| format!(", but the scans fit {low:.1} to {high:.1} mm, not the thickness you gave")).unwrap_or_default();
+                                format!("Found a placement for {name} through a {:.1} mm wall in {seconds:.1} s{but} · check it, then Accept", w.thickness_mm)
+                            }
+                        },
+                        (None, None) if check.on_guess => format!("Found a placement for {name} in {seconds:.1} s, but {ON_GUESS} · check both, then Accept"),
+                        (None, None) if wall_mm.is_some() => format!("Found a placement for {name} in {seconds:.1} s, but not through a wall: the thickness you gave was not used · check it, then Accept"),
+                        (None, None) => format!("Found a placement for {name} in {seconds:.1} s · check it, then Accept"),
                     };
                     JobResult::Aligned { pass: id, method: AlignMethod::Auto, alignment, check: Some(check), placements, message: how }
                 }
@@ -1039,13 +1081,18 @@ impl ScanCraftApp {
 
     /// Why Align All cannot run now.
     pub fn align_all_blocked(&self) -> Option<&'static str> {
+        self.align_all_blocked_by(true)
+    }
+
+    /// The same; without `proposal` a proposal that waits for a decision is no reason (it is replaced).
+    pub(crate) fn align_all_blocked_by(&self, proposal: bool) -> Option<&'static str> {
         if self.busy.is_some() {
             return Some("Another operation is running");
         }
         if self.capture != super::Capture::Idle {
             return Some("Stop the capture first");
         }
-        if let Some(why) = self.proposal_blocks() {
+        if let Some(why) = self.proposal_blocks().filter(|_| proposal || self.hand_open()) {
             return Some(why);
         }
         if self.passes.iter().filter(|p| p.layer.len() >= ALIGN_ALL_MIN_POINTS).count() < 2 {
@@ -1059,9 +1106,16 @@ impl ScanCraftApp {
     }
 
     /// Aligns every pass against every other at once and places them all from the reference;
-    /// shown as a preview with a report of every pair.
+    /// shown as a preview with a report of every pair. A wall thickness the user gave still holds.
     pub fn align_all(&mut self) {
-        if self.align_all_blocked().is_some() {
+        if self.align_all_blocked().is_none() {
+            self.align_all_with(self.given_wall(None));
+        }
+    }
+
+    /// The same with the thickness of the wall between the passes given, mm; replaces a proposal.
+    pub(crate) fn align_all_with(&mut self, wall_mm: Option<f32>) {
+        if self.align_all_blocked_by(false).is_some() {
             return;
         }
         let passes: Vec<JobPass> = self
@@ -1074,7 +1128,7 @@ impl ScanCraftApp {
         self.clear_previews();
         let n = passes.len();
         self.spawn_job(&format!("Aligning all {n} passes"), move || match job_inputs(&passes, whole_scene) {
-            Ok(inputs) => JobResult::AlignedAll(Box::new(alignment::align_all_passes(&inputs, &scancraft_align::GraphConfig::default()))),
+            Ok(inputs) => JobResult::AlignedAll(Box::new(alignment::align_all_passes(&inputs, &scancraft_align::GraphConfig { robust: robust_config(wall_mm), ..Default::default() }))),
             Err(e) => JobResult::Failed(e),
         });
     }
@@ -1099,7 +1153,7 @@ impl ScanCraftApp {
         let placed = poses.len();
         let unconnected: Vec<String> = outcome.unconnected().map(|p| self.pass_name(p.id)).collect();
         // An ambiguous placement is never Good, so it never makes the result a Success.
-        let worst = outcome.moved().filter_map(|p| p.shown_verdict()).max_by_key(|v| match v {
+        let worst = outcome.moved().filter_map(|p| outcome.verdict_of(p)).max_by_key(|v| match v {
             scancraft_align::Verdict::Good => 0,
             scancraft_align::Verdict::Fair => 1,
             scancraft_align::Verdict::Poor => 2,
@@ -1123,11 +1177,15 @@ impl ScanCraftApp {
         if !ambiguous.is_empty() {
             message.push_str(&format!(" · another placement fits almost as well for {}", ambiguous.join(", ")));
         }
-        let walls: Vec<String> = outcome_walls.iter().map(|(id, w)| format!("{} ({:.1} mm wall)", self.pass_name(*id), w.thickness_mm)).collect();
+        let walls: Vec<String> = outcome_walls.iter().map(|(id, w)| format!("{} ({})", self.pass_name(*id), crate::wall_field::wall_words(w))).collect();
         if !walls.is_empty() {
             message.push_str(&format!(" · placed as the other side of a wall: {}", walls.join(", ")));
         }
-        message.push_str(" · check the report, then Accept");
+        let open = outcome_walls.iter().any(|(_, w)| crate::wall_field::open_range(w).is_some());
+        if let Some((low, high)) = outcome_walls.iter().find_map(|(_, w)| w.contradicts_given()) {
+            message.push_str(&format!(" · the scans fit {low:.1} to {high:.1} mm, not the thickness you gave"));
+        }
+        message.push_str(if open { " · measure the wall and type it on the card, or check the report, then Accept" } else { " · check the report, then Accept" });
         let tone = if unconnected.is_empty() && ambiguous.is_empty() && worst == Some(scancraft_align::Verdict::Good) { Tone::Success } else { Tone::Warning };
         self.say(tone, message);
     }
@@ -1248,9 +1306,10 @@ impl ScanCraftApp {
             self.passes.iter().filter(|p| p.meta.alignment.doubt().is_some_and(|d| d.alternative == alternative && !d.weak_wall && !d.by_hand)).map(|p| p.name.clone()).collect()
         };
         let (ambiguous, alternatives) = (names(false), names(true));
-        // Placed through a wall on weak evidence: not a rival either, a thin match.
-        let weak_wall_names = |own: bool| -> Vec<String> { self.passes.iter().filter(|p| p.meta.alignment.doubt().is_some_and(|d| d.weak_wall) && p.meta.alignment.wall().is_some() == own).map(|p| p.name.clone()).collect() };
-        let (weak_walls, below_weak_walls) = (weak_wall_names(true), weak_wall_names(false));
+        // Placed through a wall on weak evidence, or one whose thickness is open: not a rival either.
+        let wall_names = |why: WallDoubt| -> Vec<String> { self.passes.iter().filter(|p| p.meta.alignment.doubt().is_some_and(|d| d.weak_wall) && WallDoubt::of(p.meta.alignment.wall().as_ref()) == why).map(|p| p.name.clone()).collect() };
+        let below_weak_walls = wall_names(WallDoubt::Inherited);
+        let own_walls: Vec<(WallDoubt, Vec<String>)> = [WallDoubt::Weak, WallDoubt::Open, WallDoubt::Unread, WallDoubt::NotAsGiven].map(|why| (why, wall_names(why))).into_iter().filter(|w| !w.1.is_empty()).collect();
         // Placed by hand and no fit confirmed it: nothing says that another placement fits.
         let by_hand: Vec<String> = self.passes.iter().filter(|p| p.meta.alignment.doubt().is_some_and(|d| d.by_hand && !d.alternative)).map(|p| p.name.clone()).collect();
         // A weak hold is not a guess between rivals: the pass has its place, but the surfaces do
@@ -1271,9 +1330,9 @@ impl ScanCraftApp {
             let is = if alternatives.len() == 1 { "is at an alternative placement" } else { "are at alternative placements" };
             parts.push(format!("{} {is}", alternatives.join(", ")));
         }
-        if !weak_walls.is_empty() {
-            let is = if weak_walls.len() == 1 { "is" } else { "are" };
-            parts.push(format!("{} {is} placed through a wall on weak evidence", weak_walls.join(", ")));
+        for (why, names) in &own_walls {
+            let is = if names.len() == 1 { "is" } else { "are" };
+            parts.push(format!("{} {is} placed through a wall {}", names.join(", "), why.words()));
         }
         if !below_weak_walls.is_empty() {
             let hang = if below_weak_walls.len() == 1 { "hangs" } else { "hang" };
@@ -1291,7 +1350,7 @@ impl ScanCraftApp {
         if parts.is_empty() {
             return None;
         }
-        let it = if faces.len() + ambiguous.len() + alternatives.len() + weak.len() + weak_walls.len() + below_weak_walls.len() + by_hand.len() == 1 { "it" } else { "them" };
+        let it = if faces.len() + ambiguous.len() + alternatives.len() + weak.len() + own_walls.iter().map(|w| w.1.len()).sum::<usize>() + below_weak_walls.len() + by_hand.len() == 1 { "it" } else { "them" };
         Some(format!("{} · check {it} before Merge", parts.join("; ")))
     }
 
@@ -1348,8 +1407,8 @@ impl ScanCraftApp {
         let Some(p) = self.passes.iter().find(|p| p.id == id) else { return };
         let (pass_source, mask) = (p.source(), p.mask.clone());
         let fine = p.meta.scan_config.accuracy.point_pitch_mm().max(1.0);
-        let targets = placed(self, Some(id));
-        let name = self.pass_name(id);
+        let (targets, guessed) = (placed(self, Some(id)), guessed_walls(self, Some(id)));
+        let (name, wall_mm) = (self.pass_name(id), self.given_wall(Some(id)));
         let whole_scene = self.settings.whole_scene;
         self.spawn_job(&format!("Aligning {name} from {} pairs", pairs.len()), move || {
             let source = match pass_input(&pass_source, &mask, whole_scene) {
@@ -1361,7 +1420,26 @@ impl ScanCraftApp {
                 Err(e) => return JobResult::Failed(e),
             };
             match scancraft_align::align_point_pairs(&source, &target, &pairs, fine) {
-                Ok(alignment) => JobResult::Aligned { pass: id, method: AlignMethod::PointPairs, alignment, check: None, placements: Vec::new(), message: format!("Placed {name} from {} point pairs · check it, then Accept", pairs.len()) },
+                Ok(mut alignment) => {
+                    use super::place_ops::{as_a_wall, hand_check};
+                    // Through a wall the pairs and the fit say no more about the thickness than Align does.
+                    let mut message = format!("Placed {name} from {} point pairs", pairs.len());
+                    let wall = scancraft_align::settle_on_wall(&source, &target, &alignment.transform, wall_mm);
+                    if let Some(c) = &wall {
+                        alignment = c.alignment;
+                        message.push_str(&as_a_wall(c.through_wall.as_ref()));
+                    }
+                    let on_guess = match rests_on_guess(&source, &alignment.transform, wall.as_ref().and_then(|c| c.through_wall.as_ref()), &targets, &guessed, whole_scene) {
+                        Ok(on_guess) => on_guess,
+                        Err(e) => return JobResult::Failed(e),
+                    };
+                    if on_guess {
+                        message.push_str(&format!(", but {ON_GUESS}"));
+                    }
+                    let measured = || scancraft_align::measure_placement(&source, std::slice::from_ref(&target), &alignment.transform, &scancraft_align::HandFitConfig::moved()).ok();
+                    let check = wall.or_else(|| measured().filter(|_| on_guess)).map(|c| AlignCheck { on_guess, ..hand_check(&c, !whole_scene, None) });
+                    JobResult::Aligned { pass: id, method: AlignMethod::PointPairs, alignment, check, placements: Vec::new(), message: format!("{message} · check it, then Accept") }
+                }
                 Err(e) => JobResult::Failed(format!("Could not align {name}: {e}")),
             }
         });
@@ -1377,8 +1455,8 @@ impl ScanCraftApp {
             self.tool = None;
         }
         self.selection = Some(Node::Pass(pass));
-        let tone = match alignment::checked_verdict(&alignment.quality, check.as_ref()) {
-            scancraft_align::Verdict::Good => Tone::Success,
+        let tone = match self.align_preview.as_ref().map(AlignPreview::verdict) {
+            Some(scancraft_align::Verdict::Good) => Tone::Success,
             _ => Tone::Warning,
         };
         self.say(tone, message);
@@ -1394,14 +1472,14 @@ impl ScanCraftApp {
         let (pass, index) = (preview.pass, index % preview.placements.len());
         let (n, placement) = (preview.placements.len(), preview.placements[index]);
         let Some(layer) = self.placed_layer(pass, &placement.alignment.transform, 1) else { return };
-        let verdict = alignment::placement_verdict(&placement.alignment.quality, Some(&placement.check), index);
         if let Some(p) = self.align_preview.as_mut() {
             p.alignment = placement.alignment;
             p.check = Some(placement.check);
             p.shown = index;
             p.layer = layer;
         }
-        let tone = if verdict == scancraft_align::Verdict::Good { Tone::Success } else { Tone::Warning };
+        let good = self.align_preview.as_ref().is_some_and(|p| p.verdict() == scancraft_align::Verdict::Good);
+        let tone = if good { Tone::Success } else { Tone::Warning };
         let first = self.align_preview.as_ref().map_or("best", |p| p.first_placement());
         let which = if index == 0 { first.to_string() } else { crate::project::share_words(placement.score_ratio) };
         let note = if index == 0 { "" } else { " · an alternative, not a confident result" };
@@ -1435,11 +1513,14 @@ impl ScanCraftApp {
         self.place_pass(preview.pass, preview.alignment.transform, AlignState::Aligned { method: preview.method, quality: Some(preview.alignment.quality), doubt, check: preview.check, wall: preview.check.and_then(|c| c.through_wall) });
         self.invalidate_results(&format!("{name} was aligned"), true);
         let next = self.passes.iter().find(|p| p.meta.alignment == AlignState::Unaligned).map(|p| p.name.clone());
-        let wall_note = preview.check.and_then(|c| c.through_wall).map(|w| format!(" as the other side of a {:.1} mm wall", w.thickness_mm)).unwrap_or_default();
+        let wall_note = preview.check.and_then(|c| c.through_wall).map(|w| format!(" as the other side of a {}", crate::wall_field::wall_words(&w))).unwrap_or_default();
         match (doubt, next) {
             (Some(d), next) => {
                 let what = if d.weak_wall {
-                    format!("Aligned {name} as the other side of a wall on weak evidence, not a confident result")
+                    match preview.check.and_then(|c| c.through_wall) {
+                        Some(wall) => format!("Aligned {name} as the other side of a wall {}, not a confident result", WallDoubt::of(Some(&wall)).words()),
+                        None => format!("Aligned {name}, but {ON_GUESS}"),
+                    }
                 } else if d.alternative {
                     format!("Aligned {name} at an alternative placement{}, not a confident result", d.of_the_best())
                 } else if d.by_hand {
@@ -1490,13 +1571,14 @@ impl ScanCraftApp {
         // The refinement does not judge which face lies on which: measured again where that was in doubt.
         let faces: Vec<u32> = self.passes.iter().filter(|p| p.meta.alignment.quality().is_some_and(|q| q.faces.is_some())).map(|p| p.id).collect();
         let whole_scene = self.settings.whole_scene;
+        let walls = self.passes.iter().any(|p| p.meta.alignment.wall().is_some());
         self.clear_previews();
         self.spawn_job("Refining all alignments", move || {
             let inputs = match job_inputs(&passes, whole_scene) {
                 Ok(i) => i,
                 Err(e) => return JobResult::Failed(e),
             };
-            match alignment::refine_passes(&inputs) {
+            match alignment::refine_passes(&inputs, walls) {
                 Some(mut outcome) => {
                     alignment::measure_faces(&inputs, &mut outcome, &faces);
                     JobResult::Refined(Box::new(outcome))

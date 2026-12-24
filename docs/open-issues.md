@@ -1617,6 +1617,20 @@ nothing and the owner aligned the passes by hand-made offset clouds.
    user gives or the wall pairs they pick, instead of the automatic gate), and point pairs
    (exists: Point Pairs; make it work between passes with no shared surface by letting the user
    pick the same feature on the two faces, e.g. a marker block).
+   *Done 2026-12-24 (branch `agent/wall-thickness`, [report](reports/2026-12-24-wall-thickness.md)):* a
+   placement through a wall carries the range of thicknesses the scans allow; an open one is a guess in
+   Align Pass, Align All and for the passes that hang on it, and a measured thickness can be given
+   ("Wall thickness" on the Align card). *Open:*
+   - the card has not been looked at in the window;
+   - the limits of the range were tuned on synthetic sheets, and only two real parts were checked;
+   - on a gentle bend a wrong reading is not noticed (4 mm off is accepted in 32 % of the builder's synthetic
+     pairs and in 47 % of the reviewer's);
+   - on a dome, a cylinder or a fold the pass can lie 1-2 mm off along the wall, on a cylinder up to 6 mm, whatever
+     the thickness: the card tells it (2 mm at most), the verdict can stay Good;
+   - the same synthetic dome, turned in its own frame, is mostly placed turned over instead of through the wall
+     (Uncertain, never Good);
+   - the range assumes an even wall: on parts whose steep sides are thinner a "decided" thickness was up to 1.35 mm off;
+   - in a project saved before, a pass that hangs on another pass's wall is not marked itself (the wall's own pass is).
 4. **User point cloud repair tools for when automatic cleanup or meshing fails.** Select (brush,
    box, lasso, connected piece) and then delete, move along the normal, flatten to a fitted plane
    or cylinder, smooth, fill a selected gap with a fitted patch, and mark a region "keep" or

@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 use glam::{Quat, Vec3};
 use merge_ply::{load_scan, matrix_from_rows};
-use scancraft_align::{align_robust, probe, rigid, Agreement, RobustConfig};
+use scancraft_align::{align_robust, probe, rigid, Agreement, PassCloud, RobustConfig};
 use scancraft_core::Transform;
 
 const S2_TO_S1: &str = "0.635382 0.742112 -0.213446 57.429396  0.549496 -0.628726 -0.550234 178.606454  -0.542534 0.232321 -0.807269 860.223872  0 0 0 1";
@@ -84,4 +84,26 @@ fn the_thin_wall_path_on_the_real_shell_scans() {
             }
         }
     }
+}
+
+/// S2 and S3 with everything the scanner saw, the tables they stood on included: the ordinary search
+/// places the tables on each other and is Poor. Two flat tables back to back pair like the two faces of a
+/// wall, at any thickness and anywhere: no reason to offer one.
+#[test]
+#[ignore = "needs the Revo scans (SCANCRAFT_ALIGN_DATA)"]
+fn two_tables_back_to_back_are_no_wall() {
+    let Some(files) = files() else {
+        eprintln!("SCANCRAFT_ALIGN_DATA is not set; skipping");
+        return;
+    };
+    let whole = |key: &str| {
+        let cloud = scancraft_io::import_scan(&files[key]).expect("load scan").to_point_cloud();
+        let points = cloud.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal).normalize_or_zero())).filter(|(p, n)| p.is_finite() && n.length() > 0.5).collect();
+        PassCloud { points, ..Default::default() }
+    };
+    let r = align_robust(&whole("S2"), &whole("S3"), &RobustConfig::default()).expect("a placement");
+    let search = r.wall_search.as_ref().expect("the wall search ran");
+    eprintln!("whole scenes: {:?}, {} walls found, {} refined, best through {:?}", r.verdict(), search.walls, search.refined.len(), r.best.through_wall);
+    assert!(!search.refined.is_empty(), "premise: the tables pair as a wall");
+    assert!(r.candidates.iter().all(|c| c.through_wall.is_none()), "{:?}", r.best.through_wall);
 }

@@ -84,7 +84,7 @@ Minimum layer (effort S–M each, all in `apps/scancraft` unless noted):
 | 7 | `scancraft-mcp` (M) | JSON-RPC framing, tool dispatch, `PathScope`, `Headless`/`Remote` backends; port the framing from SolidCraft (`crates/mcp/src/server.rs`) with attribution. |
 
 The `--auto` steps are the vocabulary to start from: `stage`, `select`, `align`, `alignall`,
-`altnext`/`alt:<n>`, `accept`, `refine`, `isolate`, `keep`, `merge`, `tool:<name>`, `toolapply`,
+`altnext`/`alt:<n>`, `wallthickness:<mm>`, `accept`, `refine`, `isolate`, `keep`, `merge`, `tool:<name>`, `toolapply`,
 `planefind`, `planemargin:<mm>`, `planeisolate:<on|off>`, `removeplane`, `sor:<k>,<sigma>`,
 `strays`, `voxel:<mm>`, `cropbox:…`, `fillholes`, `makesolid`, `save`, `export`, `undo`,
 `history`, `open`, `import`, `addproject`, `autoorient`, `datumkind`, `scaletrue`. Each becomes a

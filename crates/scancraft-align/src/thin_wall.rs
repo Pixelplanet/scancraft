@@ -18,8 +18,9 @@
 //!
 //! `t` is not known. A few thicknesses are tried ([`ThinWallConfig::thicknesses_mm`]); every pose
 //! found is scored with the real source (a consistent wall over a large share of both passes), the
-//! thickness is read off that placement, and the best one is refined with
-//! [`crate::refine::refine_shell`], which estimates the thickness together with the pose.
+//! thickness is read off that placement, and the best ones are refined with the thickness that the
+//! scans allow ([`settle`]). How well they can tell it is part of the result: see
+//! [`crate::wall_thickness`].
 
 use glam::{DQuat, DVec3};
 use rayon::prelude::*;
@@ -27,8 +28,8 @@ use scancraft_core::Transform;
 
 use crate::cloud::{downsample, downsample_to, Index};
 use crate::global::{align_global, GlobalConfig, RobustAlignment};
-use crate::refine::{refine_shell, ShellConfig};
-use crate::quality::{contact_fraction, weakest_motion, QualityConfig};
+use crate::quality::{contact_fraction, weakest_motion, QualityConfig, WALL_MAX_MM, WALL_MIN_MM};
+use crate::wall_thickness::{ThicknessEvidence, ThicknessRange, WallPair};
 use crate::{Agreement, Oriented, PassCloud, Verdict};
 
 /// Settings of the thin-wall search ([`crate::RobustConfig::thin_wall`]).
@@ -39,6 +40,11 @@ pub struct ThinWallConfig {
     pub thicknesses_mm: Vec<f32>,
     /// The thicknesses the final fit may take, mm.
     pub range_mm: (f32, f32),
+    /// The wall was measured on the part (with a caliper): every placement is fitted with this
+    /// thickness, mm. The scans still say whether they can be that far apart
+    /// ([`ThroughWall::decided`]). `None`: the scans decide, as with a number no wall can have here (outside
+    /// `range_mm`, or not a number).
+    pub known_mm: Option<f32>,
     /// Feature grids tried per thickness, as factors of the base grid.
     pub voxel_factors: Vec<f32>,
     /// Both passes need at least this share of their samples paired as two faces of the wall
@@ -66,7 +72,27 @@ pub struct ThinWallConfig {
 
 impl Default for ThinWallConfig {
     fn default() -> Self {
-        ThinWallConfig { thicknesses_mm: vec![2.0, 4.0, 6.5], range_mm: (0.8, 8.0), voxel_factors: vec![1.0], min_wall_fraction: 0.2, clearly_better: 1.5, settled_contact: 0.6, polish: 6, agree_rotation_deg: 3.0, agree_offset_mm: 5.0, sheet_likeness_max: 0.3, evidence_wall_fraction: 0.15 }
+        ThinWallConfig { thicknesses_mm: vec![2.0, 4.0, 6.5], range_mm: (WALL_MIN_MM, WALL_MAX_MM), known_mm: None, voxel_factors: vec![1.0], min_wall_fraction: 0.2, clearly_better: 1.5, settled_contact: 0.6, polish: 6, agree_rotation_deg: 3.0, agree_offset_mm: 5.0, sheet_likeness_max: 0.3, evidence_wall_fraction: 0.15 }
+    }
+}
+
+impl ThinWallConfig {
+    /// [`ThinWallConfig::known_mm`], if it is a thickness a wall can have.
+    pub fn known(&self) -> Option<f32> {
+        self.known_mm.filter(|t| (self.range_mm.0..=self.range_mm.1).contains(t))
+    }
+
+    /// The thicknesses the coarse search tries: a known one as well as the others, because how many of
+    /// them find a pose says how well the faces hold it ([`supporters`]).
+    pub fn starts(&self) -> Vec<f32> {
+        let known = self.known().filter(|t| self.thicknesses_mm.iter().all(|s| (s - t).abs() > 0.05));
+        self.thicknesses_mm.iter().copied().chain(known).collect()
+    }
+
+    /// The thickness of [`ThinWallConfig::thicknesses_mm`] a start is counted as.
+    fn counts_as(&self, start_mm: f32) -> f32 {
+        let off = |t: &f32| (t - start_mm).abs();
+        self.thicknesses_mm.iter().copied().min_by(|a, b| off(a).total_cmp(&off(b))).unwrap_or(start_mm)
     }
 }
 
@@ -83,16 +109,62 @@ pub struct ThroughWall {
     pub reverse_fraction: f32,
     /// How many of the thicknesses tried found this pose (or one within the agreement limits).
     pub supporting: usize,
-    /// How many thicknesses were tried.
+    /// How many thicknesses were tried; 0: no search ran, the user put the pass there and it was fitted
+    /// from that place ([`crate::fit_from`]).
     pub tried: usize,
+    /// The thicknesses the two scans allow (with 95 % certainty, if the wall is even), mm. On a gently
+    /// bent sheet most of them: the pose and the thickness are nearly interchangeable there. `None`:
+    /// not measured (a project saved before this was).
+    pub range_mm: Option<(f32, f32)>,
+    /// The thickness was given ([`ThinWallConfig::known_mm`]), mm, not found.
+    pub given_mm: Option<f32>,
+    /// The user said between which thicknesses the wall lies ([`crate::WallThickness::Between`]), mm:
+    /// `range_mm` is what the scans allow within that, not what they say by themselves.
+    pub between_mm: Option<(f32, f32)>,
+    /// How far along the wall the pass may lie from where it belongs though the thickness is right, mm RMS
+    /// ([`WallPair::sideways`]). `None`: not measured.
+    pub sideways_mm: Option<f32>,
 }
 
 impl ThroughWall {
-    /// The placement rests on enough evidence to be shown as a measured one: found with at least two
-    /// of the thicknesses tried, and the wall paired over at least half of both passes. Anything
-    /// less is a guess.
+    /// The faces belong together: found with at least two of the thicknesses tried (or put there by the
+    /// user), and the wall paired over at least half of both passes. Says nothing about the thickness
+    /// ([`ThroughWall::decided`]).
     pub fn solid(&self) -> bool {
-        self.supporting >= 2 && self.fraction.min(self.reverse_fraction) >= 0.5
+        (self.supporting >= 2 || self.tried == 0) && self.fraction.min(self.reverse_fraction) >= 0.5
+    }
+
+    /// The thickness is known: the scans allow only a narrow range, or it was given and they allow it.
+    /// Otherwise the pass can lie millimetres nearer or farther than it was put, and nothing in the
+    /// scans shows it.
+    pub fn decided(&self) -> bool {
+        self.range().is_some_and(|r| self.given_mm.map_or(r.decided(), |t| r.allows(t)))
+    }
+
+    /// The range the scans allow, when the given thickness does not agree with it, mm.
+    pub fn contradicts_given(&self) -> Option<(f32, f32)> {
+        let (range, given) = (self.range()?, self.given_mm?);
+        (!range.allows(given)).then_some((range.low_mm, range.high_mm))
+    }
+
+    /// What the scans say about the thickness, as one: the range they allow and the best value in it.
+    /// Where the thickness was given, the placement has that one and not theirs: the middle of the range
+    /// stands for it.
+    pub fn range(&self) -> Option<ThicknessRange> {
+        self.range_mm.map(|(low_mm, high_mm)| ThicknessRange { value_mm: if self.given_mm.is_some() { 0.5 * (low_mm + high_mm) } else { self.thickness_mm }, low_mm, high_mm })
+    }
+
+    /// Anything besides the fit speaks for this place: a second of the thicknesses tried found it, the
+    /// other direction did, or the shape tells the thickness. Two flat faces (the tables two parts stood
+    /// on, back to back) fit each other anywhere and at any thickness, and every search ends somewhere
+    /// else: that is no wall, not even a guess at one.
+    pub fn confirmed(&self, both_ways: impl FnOnce() -> bool) -> bool {
+        self.supporting >= 2 || self.decided() || both_ways()
+    }
+
+    /// The placement rests on enough evidence to be shown as a measured one. Anything less is a guess.
+    pub fn settled(&self) -> bool {
+        self.solid() && self.decided()
     }
 }
 
@@ -168,7 +240,7 @@ pub fn offset_inwards(points: &[Oriented], t: f32) -> Vec<Oriented> {
 /// The poses the ordinary search finds for the source offset by each of the thicknesses, in both
 /// directions (`both_directions`), at the feature grids `base * voxel_factors`.
 pub fn find_poses(source: &PassCloud, target: &PassCloud, base_voxel: f32, global: &GlobalConfig, both_directions: bool, config: &ThinWallConfig) -> Vec<WallPose> {
-    let offsets: Vec<(f32, PassCloud)> = config.thicknesses_mm.iter().map(|&t| (t, PassCloud { points: offset_inwards(&source.points, t), ..Default::default() })).collect();
+    let offsets: Vec<(f32, PassCloud)> = config.starts().into_iter().map(|t| (t, PassCloud { points: offset_inwards(&source.points, t), ..Default::default() })).collect();
     let directions: &[bool] = if both_directions { &[false, true] } else { &[false] };
     let jobs: Vec<(usize, f32, bool)> = (0..offsets.len()).flat_map(|k| config.voxel_factors.iter().flat_map(move |&f| directions.iter().map(move |&r| (k, base_voxel * f, r)))).collect();
     jobs.par_iter()
@@ -187,46 +259,40 @@ pub fn find_poses(source: &PassCloud, target: &PassCloud, base_voxel: f32, globa
         .collect()
 }
 
-/// How many of `poses` agree with `pose` (itself included).
+/// How many of the thicknesses in [`ThinWallConfig::thicknesses_mm`] found `pose` (or one that agrees
+/// with it). A known thickness counts as the nearest of them: two starts next to each other are one
+/// piece of evidence, so giving a thickness does not by itself make a placement surer.
 pub fn supporters(pose: &Transform, poses: &[WallPose], probe: &[glam::Vec3], config: &ThinWallConfig) -> usize {
-    let mut starts: Vec<u32> = poses.iter().filter(|p| Agreement::between(pose, &p.transform, probe).within(config.agree_rotation_deg, config.agree_offset_mm)).map(|p| p.start_mm.to_bits()).collect();
+    let mut starts: Vec<u32> = poses.iter().filter(|p| Agreement::between(pose, &p.transform, probe).within(config.agree_rotation_deg, config.agree_offset_mm)).map(|p| config.counts_as(p.start_mm).to_bits()).collect();
     starts.sort_unstable();
     starts.dedup();
     starts.len()
 }
 
-/// The wall thickness (and the pose that goes with it) that fits best.
+/// The placement near `start` with the wall held at the thickness `choose` takes from what the scans
+/// say about it ([`crate::wall_thickness`]; nothing, `None`, when too little of the faces is paired).
+/// Returns the pose (target <- source) and what `choose` returned last: the thickness held, mm, and
+/// whatever goes with it.
 ///
-/// On a fold the pose and the thickness are nearly interchangeable: moving the source along the
-/// fold's bisector and taking a thinner (or thicker) wall pairs the flanks just as well, and only
-/// the rounded crease says which is right, by a few hundredths of a millimetre of residual. So the
-/// fit is not left to estimate the thickness: it is held at each of a series of values (coarse,
-/// then finer round the best), the pose fitted at each, and the thickness whose pairs agree best
-/// about it is taken.
-pub fn profile_thickness(source: &PassCloud, target: &PassCloud, pose: Transform, near_mm: f32, range_mm: (f32, f32)) -> (Transform, f32, f32) {
-    let fit = |t: f32| refine_shell(source, target, pose, &ShellConfig { sample_mm: 2.0, max_points: 20_000, thickness_mm: Some(t), fixed_thickness: true, iterations: 5, ..ShellConfig::default() });
-    let scan = |ts: Vec<f32>| -> Vec<(f32, f32, usize)> { ts.into_par_iter().map(|t| { let f = fit(t); (t, f.wall_rmse_mm, f.wall_pairs) }).collect() };
-    let pick = |rows: &[(f32, f32, usize)]| -> Option<f32> {
-        let most = rows.iter().map(|r| r.2).max()?;
-        rows.iter().filter(|r| r.2 as f32 >= 0.9 * most as f32 && r.1.is_finite()).min_by(|a, b| a.1.total_cmp(&b.1)).map(|r| r.0)
-    };
-    let (lo, hi) = range_mm;
-    let coarse: Vec<f32> = (0..).map(|k| lo + 0.4 * k as f32).take_while(|t| *t <= hi + 1e-3).chain(std::iter::once(near_mm)).collect();
-    let rows = scan(coarse);
-    let Some(t0) = pick(&rows) else { return (pose, near_mm, 1.0) };
-    let fine: Vec<f32> = (-4..=4).map(|k| (t0 + 0.1 * k as f32).clamp(lo, hi)).collect();
-    let t1 = pick(&scan(fine)).unwrap_or(t0);
-    let f = refine_shell(source, target, pose, &ShellConfig { thickness_mm: Some(t1), ..ShellConfig::default() });
-    // How well the data pins the thickness: the wall residual 1.2 mm either way over the residual at
-    // the best. About 1 when the pose and the thickness trade off freely (a smooth dome).
-    let at = |t: f32| rows.iter().filter(|r| r.1.is_finite() && (r.0 - t).abs() < 0.21).map(|r| r.1).fold(f32::INFINITY, f32::min);
-    let best = at(t0);
-    let sides: Vec<f32> = [t0 - 1.2, t0 + 1.2].into_iter().filter(|t| *t >= lo - 1e-3 && *t <= hi + 1e-3).map(at).filter(|v| v.is_finite()).collect();
-    let sharpness = if sides.is_empty() || !best.is_finite() || best <= 0.0 { 1.0 } else { (sides.iter().sum::<f32>() / sides.len() as f32 / best).max(1.0) };
-    if std::env::var_os("SCANCRAFT_WALL_DEBUG").is_some() {
-        eprintln!("profile: t0 {t0:.2} t1 {t1:.2} best rms {best:.4} sharpness {sharpness:.2}; rows {:?}", rows.iter().map(|r| (r.0, (r.1 * 1000.0).round() / 1000.0)).collect::<Vec<_>>());
-    }
-    (f.alignment.transform, f.thickness_mm, sharpness)
+/// The thickness and the pose are nearly interchangeable on a gently bent sheet, so the pose is always
+/// fitted with the thickness *held*; along the ways the sheet can still slide the outlines place it
+/// ([`settle_slide`]). The thickness is read once more there, because it was first read where the
+/// search happened to stop.
+pub fn settle<T>(pair: &WallPair, start: Transform, near_mm: f32, choose: impl Fn(Option<&ThicknessEvidence>) -> (f32, T)) -> (Transform, f32, T) {
+    settle_by(pair, start, near_mm, |pose| settle_slide(pair.source, pair.target, pose, 8.0), choose)
+}
+
+/// [`settle`] for a pass the user put at `start`: it is not slid to where the outlines would have it.
+pub(crate) fn settle_here<T>(pair: &WallPair, start: Transform, near_mm: f32, choose: impl Fn(Option<&ThicknessEvidence>) -> (f32, T)) -> (Transform, f32, T) {
+    settle_by(pair, start, near_mm, |pose| pose, choose)
+}
+
+fn settle_by<T>(pair: &WallPair, start: Transform, near_mm: f32, slide: impl Fn(Transform) -> Transform, choose: impl Fn(Option<&ThicknessEvidence>) -> (f32, T)) -> (Transform, f32, T) {
+    let first = pair.measure(&start, near_mm);
+    let (held_mm, _) = choose(first.as_ref());
+    let pose = slide(pair.hold(&start, held_mm));
+    let (held_mm, more) = choose(pair.measure(&pose, held_mm).or(first).as_ref());
+    (pair.hold(&pose, held_mm), held_mm, more)
 }
 
 /// Where along its weakest motion (the way a bent sheet slides along its own fold) the two faces
@@ -336,5 +402,32 @@ mod tests {
         let config = ThinWallConfig::default();
         assert_eq!(supporters(&poses[0].transform, &poses, &probe, &config), 2, "t = 2 and 4 agree, the pose at t = 4 twice counts once");
         assert_eq!(supporters(&poses[2].transform, &poses, &probe, &config), 1);
+    }
+
+    #[test]
+    fn a_wall_that_nothing_confirms_is_none() {
+        // What two tables back to back gave on real scans: found once, any thickness.
+        let tables = ThroughWall { thickness_mm: 5.4, spread_mm: 0.2, fraction: 0.32, reverse_fraction: 0.38, supporting: 1, tried: 3, range_mm: Some((1.05, 7.83)), given_mm: None, between_mm: None, sideways_mm: None };
+        assert!(!tables.confirmed(|| false));
+        assert!(tables.confirmed(|| true), "the other direction found it as well");
+        assert!(ThroughWall { supporting: 2, ..tables }.confirmed(|| false));
+        assert!(ThroughWall { range_mm: Some((5.0, 5.8)), ..tables }.confirmed(|| false), "the shape tells the thickness");
+    }
+
+    #[test]
+    fn a_known_thickness_is_searched_too_but_is_no_second_witness() {
+        let config = ThinWallConfig { known_mm: Some(3.7), ..ThinWallConfig::default() };
+        assert_eq!(config.starts(), vec![2.0, 4.0, 6.5, 3.7]);
+        assert_eq!(ThinWallConfig { known_mm: Some(4.0), ..config.clone() }.starts(), vec![2.0, 4.0, 6.5]);
+        for none in [f32::NAN, f32::INFINITY, -5.0, 0.0, 1e9] {
+            let c = ThinWallConfig { known_mm: Some(none), ..config.clone() };
+            assert_eq!((c.known(), c.starts()), (None, vec![2.0, 4.0, 6.5]), "{none} mm is no wall");
+        }
+        let at = |start: f32| WallPose { transform: Transform::default(), reversed: false, voxel_mm: 3.0, start_mm: start };
+        let probe = vec![Vec3::ZERO, Vec3::new(50.0, 0.0, 0.0)];
+        let count = |starts: &[f32]| supporters(&Transform::default(), &starts.iter().map(|&t| at(t)).collect::<Vec<_>>(), &probe, &config);
+        assert_eq!(count(&[4.0, 3.7]), 1, "3.7 and 4 mm say the same thing");
+        assert_eq!(count(&[2.0, 3.7]), 2);
+        assert_eq!(count(&[3.7]), 1, "found with the known one alone");
     }
 }

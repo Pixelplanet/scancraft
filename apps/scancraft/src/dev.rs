@@ -438,6 +438,12 @@ impl Script {
             }
             "alignall" => app.align_all(),
             "altnext" => app.next_placement(),
+            // Types a wall thickness (mm; nothing: found by Align) on the card or the inspector.
+            "wallthickness" => {
+                if let Err(why) = app.type_wall_thickness(arg) {
+                    log::warn!("wallthickness: {why}");
+                }
+            }
             "allswitch" => {
                 if let Ok(id) = arg.parse() {
                     app.switch_align_all_placement(id);

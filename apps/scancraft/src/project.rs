@@ -92,12 +92,52 @@ pub struct PlacementDoubt {
     /// An alternative to the best placement was accepted.
     pub alternative: bool,
     /// The placement was found through a wall (the two passes are the two faces of a thin wall
-    /// and share no surface) on weak evidence: few of the thicknesses tried found it, or the wall
-    /// pairs cover little of the passes.
+    /// and share no surface) on weak evidence: few of the thicknesses tried found it, the wall
+    /// pairs cover little of the passes, or the thickness is not known ([`WallDoubt`]). Also for a pass
+    /// that hangs on such a one.
     pub weak_wall: bool,
     /// The user put the pass there and no fit confirmed it: the fit was off, left the placement
     /// or found nothing to hold, or the other pass contradicts it.
     pub by_hand: bool,
+}
+
+/// Why a placement through a wall is a guess ([`PlacementDoubt::weak_wall`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WallDoubt {
+    /// The pass is not through a wall itself: it hangs on one that is.
+    Inherited,
+    /// Little shows that the two faces belong together.
+    Weak,
+    /// The faces belong together, but the scans leave the thickness open.
+    Open,
+    /// The faces belong together, but how sure the thickness is was never worked out (a placement of an
+    /// older version), or the scans show too little of both faces to say.
+    Unread,
+    /// The scans do not fit the thickness the user gave.
+    NotAsGiven,
+}
+
+impl WallDoubt {
+    /// For a pass with a doubt over a wall, from its own (`None`: it is not placed through one).
+    pub fn of(wall: Option<&scancraft_align::ThroughWall>) -> Self {
+        match wall {
+            None => WallDoubt::Inherited,
+            Some(w) if w.solid() && w.contradicts_given().is_some() => WallDoubt::NotAsGiven,
+            Some(w) if w.solid() && w.range_mm.is_none() => WallDoubt::Unread,
+            Some(w) if w.solid() && crate::wall_field::open_range(w).is_some() => WallDoubt::Open,
+            Some(_) => WallDoubt::Weak,
+        }
+    }
+
+    /// After "placed through a wall": "on weak evidence".
+    pub fn words(self) -> &'static str {
+        match self {
+            WallDoubt::Inherited | WallDoubt::Weak => "on weak evidence",
+            WallDoubt::Open => "whose thickness the scans leave open",
+            WallDoubt::Unread => "whose thickness was not checked",
+            WallDoubt::NotAsGiven => "of a thickness the scans do not fit",
+        }
+    }
 }
 
 /// How a rival placement compares, for "another placement …". From a hand placement the fit goes to
@@ -153,18 +193,26 @@ impl PlacementDoubt {
     /// A few words for the alignment label.
     #[cfg(test)]
     pub fn label(self) -> &'static str {
-        self.label_for(true)
+        self.label_as(WallDoubt::Weak)
     }
 
-    /// A label for a pass that is (`own_wall`) or is not itself placed through a
-    /// wall: one that is not has the doubt of a pass it hangs from.
-    pub fn label_for(self, own_wall: bool) -> &'static str {
+    /// A label for a pass that was placed through `wall`; for `None` it has the doubt over a wall
+    /// from a pass it hangs from.
+    pub fn label_for(self, wall: Option<&scancraft_align::ThroughWall>) -> &'static str {
+        self.label_as(WallDoubt::of(wall))
+    }
+
+    fn label_as(self, wall: WallDoubt) -> &'static str {
         if self.alternative {
             "alternative placement"
-        } else if self.weak_wall && !own_wall {
-            "hangs on a weak wall placement"
         } else if self.weak_wall {
-            "weak match through a wall"
+            match wall {
+                WallDoubt::Inherited => "hangs on a weak wall placement",
+                WallDoubt::Weak => "weak match through a wall",
+                WallDoubt::Open => "wall thickness open",
+                WallDoubt::Unread => "wall thickness not checked",
+                WallDoubt::NotAsGiven => "wall thickness does not fit",
+            }
         } else if self.by_hand {
             "check it in the view"
         } else {
@@ -175,17 +223,26 @@ impl PlacementDoubt {
     /// The headline of the "Ambiguous" line.
     #[cfg(test)]
     pub fn headline(self) -> String {
-        self.headline_for(true)
+        self.headline_as(WallDoubt::Weak)
     }
 
-    /// A headline for a pass that is (`own_wall`) or is not itself placed through a wall.
-    pub fn headline_for(self, own_wall: bool) -> String {
+    /// A headline for a pass that was placed through `wall` (see [`PlacementDoubt::label_for`]).
+    pub fn headline_for(self, wall: Option<&scancraft_align::ThroughWall>) -> String {
+        self.headline_as(WallDoubt::of(wall))
+    }
+
+    fn headline_as(self, wall: WallDoubt) -> String {
         if self.alternative {
             format!("Alternative placement{} · not a confident result", self.of_the_best())
-        } else if self.weak_wall && !own_wall {
-            "Hangs on a pass placed through a wall on weak evidence · not a confident result".to_string()
         } else if self.weak_wall {
-            "Weak match through a wall · not a confident result".to_string()
+            let what = match wall {
+                WallDoubt::Inherited => "Hangs on a pass placed through a wall on weak evidence",
+                WallDoubt::Weak => "Weak match through a wall",
+                WallDoubt::Open => "The scans leave the wall's thickness open",
+                WallDoubt::Unread => "The wall's thickness was not checked",
+                WallDoubt::NotAsGiven => "The scans do not fit the thickness you gave",
+            };
+            format!("{what} · not a confident result")
         } else if self.by_hand {
             "Placed by hand · check it in the view".to_string()
         } else {
@@ -276,7 +333,7 @@ impl AlignState {
     pub fn label(self) -> String {
         match self {
             AlignState::Reference => "Reference".into(),
-            AlignState::Aligned { method, doubt: Some(d), wall, .. } => format!("Aligned · {} · {}", method.label().to_lowercase(), d.label_for(wall.is_some())),
+            AlignState::Aligned { method, doubt: Some(d), wall, .. } => format!("Aligned · {} · {}", method.label().to_lowercase(), d.label_for(wall.as_ref())),
             AlignState::Aligned { method, .. } => format!("Aligned · {}", method.label().to_lowercase()),
             AlignState::Unaligned => "Not aligned".into(),
         }
@@ -1626,9 +1683,12 @@ pub const OBJECT_SET_SURFACE_FIELD: &str = "object_set_surface";
 pub const PLACEMENT_DOUBT_FIELD: &str = "placement_doubt";
 
 /// The pass field that keeps the wall a pass was placed through ([`AlignState::wall`]):
-/// `{"thickness_mm", "spread_mm", "fraction", "reverse_fraction", "supporting", "tried", "pose":
-/// [...]}` or `null`. Written also as `null` (see [`PLACEMENT_DOUBT_FIELD`]); read only while the
-/// pass is still at the pose it was saved with.
+/// `{"thickness_mm", "spread_mm", "fraction", "reverse_fraction", "supporting", "tried", "range_mm":
+/// [low, high] | null, "given_mm": 3.7 | null, "between_mm": [low, high] | null, "sideways_mm": 0.4 |
+/// null, "pose": [...]}` or `null`. `range_mm`, the thicknesses the scans allow, `given_mm`, the one the
+/// user measured, `between_mm`, the range the user gave, and `sideways_mm` are missing in older projects.
+/// Written also as `null` (see [`PLACEMENT_DOUBT_FIELD`]); read only while the pass is still at the pose it
+/// was saved with.
 pub const THROUGH_WALL_FIELD: &str = "through_wall";
 
 /// The pass field that says the pass was fused by the Full-field HD + Marker rules
@@ -1766,6 +1826,7 @@ fn align_check_from(record: &PassRecord) -> Option<AlignCheck> {
         ambiguity: None,
         // The pass's own `through_wall` field says it (read with the doubt).
         through_wall: None,
+        on_guess: false,
     })
 }
 
@@ -1787,11 +1848,16 @@ fn through_wall_value(alignment: AlignState, pose: &Transform) -> serde_json::Va
         "reverse_fraction": w.reverse_fraction,
         "supporting": w.supporting,
         "tried": w.tried,
+        "range_mm": w.range_mm.map(|(low, high)| [low, high]),
+        "given_mm": w.given_mm,
+        "between_mm": w.between_mm.map(|(low, high)| [low, high]),
+        "sideways_mm": w.sideways_mm,
         "pose": [t.x, t.y, t.z, q.x, q.y, q.z, q.w],
     })
 }
 
-/// [`through_wall_value`] back.
+/// [`through_wall_value`] back. A thickness no wall can have here, or a range that is none, counts as
+/// missing (the file is a text file, and the next Align Pass would search with it).
 fn through_wall_from(record: &PassRecord) -> Option<scancraft_align::ThroughWall> {
     let v = record.other.get(THROUGH_WALL_FIELD)?;
     if !saved_at_the_pose(v, record) {
@@ -1799,12 +1865,29 @@ fn through_wall_from(record: &PassRecord) -> Option<scancraft_align::ThroughWall
     }
     let f = |key: &str| v.get(key).and_then(|x| x.as_f64()).map(|x| x as f32);
     let n = |key: &str| v.get(key).and_then(|x| x.as_u64()).map(|x| x as usize);
-    Some(scancraft_align::ThroughWall { thickness_mm: f("thickness_mm")?, spread_mm: f("spread_mm")?, fraction: f("fraction")?, reverse_fraction: f("reverse_fraction")?, supporting: n("supporting")?, tried: n("tried")? })
+    use scancraft_align::quality::{WALL_MAX_MM, WALL_MIN_MM};
+    let possible = WALL_MIN_MM - 0.01..=WALL_MAX_MM + 0.01;
+    // Missing in projects saved before the thickness had a range.
+    let range = |key: &str| v.get(key).and_then(|r| Some((r.get(0)?.as_f64()? as f32, r.get(1)?.as_f64()? as f32))).filter(|(low, high)| low <= high && possible.contains(low) && possible.contains(high));
+    Some(scancraft_align::ThroughWall {
+        thickness_mm: f("thickness_mm")?,
+        spread_mm: f("spread_mm")?,
+        fraction: f("fraction")?,
+        reverse_fraction: f("reverse_fraction")?,
+        supporting: n("supporting")?,
+        tried: n("tried")?,
+        range_mm: range("range_mm"),
+        given_mm: f("given_mm").filter(|t| (WALL_MIN_MM..=WALL_MAX_MM).contains(t)),
+        between_mm: range("between_mm"),
+        sideways_mm: f("sideways_mm").filter(|mm| (0.0..100.0).contains(mm)),
+    })
 }
 
 /// `state` with the doubt saved in `record`. An older version keeps the field as it is when it
 /// aligns the pass again, so the doubt only counts while the pass is aligned at the pose it was
-/// saved with; anything else (no field, `null`, a broken one) reads as a confident placement.
+/// saved with; anything else (no field, `null`, a broken one) reads as a confident placement. But not one
+/// through a wall that is not settled: a version that did not work out how sure the thickness is
+/// called it Good, and saved no doubt.
 fn with_doubt(state: AlignState, record: &PassRecord) -> AlignState {
     let AlignState::Aligned { method, quality, .. } = state else { return state };
     let wall = through_wall_from(record);
@@ -1814,6 +1897,7 @@ fn with_doubt(state: AlignState, record: &PassRecord) -> AlignState {
         }
         Some(PlacementDoubt { ratio: v.get("ratio").and_then(|r| r.as_f64()).map(|r| r as f32), alternative: v.get("alternative").and_then(|a| a.as_bool()).unwrap_or(false), weak_wall: v.get("weak_wall").and_then(|a| a.as_bool()).unwrap_or(false), by_hand: v.get("by_hand").and_then(|a| a.as_bool()).unwrap_or(false) })
     });
+    let doubt = doubt.or_else(|| wall.is_some_and(|w| !w.settled()).then_some(PlacementDoubt { ratio: None, alternative: false, weak_wall: true, by_hand: false }));
     let check = align_check_from(record);
     AlignState::Aligned { method, quality, doubt, check, wall }
 }
@@ -2130,7 +2214,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut reference = PassMeta::imported("a.ply".into());
         reference.alignment = AlignState::Reference;
-        let wall = scancraft_align::ThroughWall { thickness_mm: 3.7, spread_mm: 0.12, fraction: 0.97, reverse_fraction: 0.93, supporting: 2, tried: 3 };
+        let wall = scancraft_align::ThroughWall { thickness_mm: 3.7, spread_mm: 0.12, fraction: 0.97, reverse_fraction: 0.93, supporting: 2, tried: 3, range_mm: Some((3.3, 4.1)), given_mm: Some(3.6), between_mm: Some((3.0, 4.5)), sideways_mm: Some(0.4) };
         let weak = PlacementDoubt { ratio: None, alternative: false, weak_wall: true, by_hand: false };
         let mut through = PassMeta::imported("b.ply".into());
         through.transform = Transform { rotation: Quat::from_rotation_x(3.0), translation: Vec3::new(10.0, 20.0, -5.0), scale: Vec3::ONE };
@@ -2155,9 +2239,39 @@ mod tests {
         assert_eq!(state.wall(), Some(wall), "{state:?}");
         assert_eq!(state.doubt(), Some(weak), "{state:?}");
         assert_eq!(state.doubt().map(|d| d.headline()), Some("Weak match through a wall · not a confident result".to_string()));
-        // Moved since (an older version re-aligned the pass): neither counts.
+        // A project from before the thickness had a range opens without one.
         let file = files::locate(&dir).unwrap().file;
         let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let saved = json["passes"][1][THROUGH_WALL_FIELD].as_object_mut().expect("the wall is saved");
+        assert!(saved.remove("range_mm").is_some() && saved.remove("given_mm").is_some() && saved.remove("between_mm").is_some() && saved.remove("sideways_mm").is_some());
+        // That version called it Good, without a doubt.
+        json["passes"][1][PLACEMENT_DOUBT_FIELD] = serde_json::Value::Null;
+        let write = |json: &serde_json::Value| std::fs::write(&file, serde_json::to_vec_pretty(json).unwrap()).unwrap();
+        write(&json);
+        let old = load(&dir).unwrap().passes[1].meta.alignment;
+        assert_eq!(old.wall(), Some(scancraft_align::ThroughWall { range_mm: None, given_mm: None, between_mm: None, sideways_mm: None, ..wall }));
+        assert_eq!(old.doubt(), Some(weak), "nobody worked out how sure its thickness is");
+        assert!(old.label().ends_with("wall thickness not checked"), "{}", old.label());
+        // Numbers no wall has here are none; a wall of this version that is sure keeps no doubt.
+        for (key, broken) in [("given_mm", serde_json::json!(1e9)), ("given_mm", serde_json::json!(-5)), ("given_mm", serde_json::json!(0)), ("range_mm", serde_json::json!([4.1, 3.3])), ("range_mm", serde_json::json!([3.3, 1e9])), ("between_mm", serde_json::json!([-1, 4]))] {
+            let mut file = json.clone();
+            for (key, value) in [("range_mm", serde_json::json!([3.3, 4.1])), ("given_mm", serde_json::json!(3.6)), ("between_mm", serde_json::json!([3.0, 4.5])), ("sideways_mm", serde_json::json!(0.4))] {
+                file["passes"][1][THROUGH_WALL_FIELD][key] = value;
+            }
+            write(&file);
+            let sure = load(&dir).unwrap().passes[1].meta.alignment;
+            assert_eq!((sure.wall(), sure.doubt()), (Some(wall), None));
+            file["passes"][1][THROUGH_WALL_FIELD][key] = broken.clone();
+            write(&file);
+            let w = load(&dir).unwrap().passes[1].meta.alignment.wall().expect("the wall itself stays");
+            let read = match key {
+                "given_mm" => w.given_mm.is_none(),
+                "range_mm" => w.range_mm.is_none(),
+                _ => w.between_mm.is_none(),
+            };
+            assert!(read, "{key} {broken}: {w:?}");
+        }
+        // Moved since (an older version re-aligned the pass): neither counts.
         json["passes"][1]["transform"]["translation"][0] = serde_json::json!(55.0);
         std::fs::write(&file, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
         let moved = load(&dir).unwrap().passes[1].meta.alignment;

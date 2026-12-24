@@ -16,6 +16,7 @@ use crate::outline::{outline_match, silhouette_match, OutlineConfig, OutlineMatc
 use crate::quality::{dominant_direction, estimated_conflict, evaluate_sampled, fine_match_both, FineMatch, QualityConfig};
 use crate::symmetry::{alternates, near_target, on_the_edge, rested, settle_band, turn_between, turned_over, Symmetry};
 use crate::thin_wall::{self, ThinWallConfig, ThroughWall};
+use crate::wall_thickness::{ThicknessRange, WallPair};
 use crate::{rigid, Agreement, AlignError, Alignment, Oriented, PassCloud, Quality, Verdict};
 
 #[derive(Debug, Clone)]
@@ -318,7 +319,7 @@ pub struct WallSearch {
     pub walls: usize,
     /// Distinct poses among them (one per pose and direction): each is refined once.
     pub distinct: usize,
-    /// How many were refined (`profile_thickness` and the slide).
+    /// How many were refined ([`thin_wall::settle`]).
     pub polished: usize,
     /// The poses of the refined placements that were kept (every wall placement offered is one of them).
     pub refined: Vec<Transform>,
@@ -945,7 +946,7 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
                 return None;
             }
             let supporting = thin_wall::supporters(&w.transform, &wall_poses, &wall_probe, wall_config);
-            c.through_wall = Some(ThroughWall { thickness_mm: forward.thickness_mm(), spread_mm: forward.iqr_mm, fraction: forward.fraction, reverse_fraction: reverse.fraction, supporting, tried: wall_config.thicknesses_mm.len() });
+            c.through_wall = Some(ThroughWall { thickness_mm: forward.thickness_mm(), spread_mm: forward.iqr_mm, fraction: forward.fraction, reverse_fraction: reverse.fraction, supporting, tried: wall_config.thicknesses_mm.len().max(1), range_mm: None, given_mm: None, between_mm: None, sideways_mm: None });
             Some(c)
         })
         .collect();
@@ -963,80 +964,100 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
     // from the best of its copies.
     let walls = distinct_poses(walls, |c| (c.reversed, c.alignment.transform), &wall_probe, wall_config.agree_rotation_deg, wall_config.agree_offset_mm);
     search.distinct = walls.len();
-    // Refine each with the thickness estimated together with the pose, then let the outlines place
-    // it along any fold it can slide along. Poses that only differed in where they stopped sliding
-    // end up as one.
-    let polish = |c: &Candidate| -> Option<Candidate> {
-        let tw = c.through_wall.expect("set above");
-        let again = |pose: Transform, c: &Candidate| -> Option<Candidate> {
-            let mut next = make_candidate(pose, c.voxel_mm, c.reversed).at_tolerance(tol);
-            let (f, r) = (next.alignment.quality.wall()?, next.reverse.wall()?);
-            // Still a wall over enough of both passes: a refinement that sinks into the other face
-            // or slides off the overlap does not stay on the list.
-            if f.fraction < wall_config.min_wall_fraction || r.fraction < wall_config.min_wall_fraction {
-                return None;
-            }
-            next.through_wall = Some(ThroughWall { thickness_mm: f.thickness_mm(), spread_mm: f.iqr_mm, fraction: f.fraction, reverse_fraction: r.fraction, ..tw });
-            (next.score() >= 0.98 * c.score()).then_some(next)
-        };
-        let mut best = *c;
-        let (pose, fitted_mm, _) = thin_wall::profile_thickness(source, target, best.alignment.transform, tw.thickness_mm, wall_config.range_mm);
-        if let Some(next) = again(pose, &best) {
-            best = next;
+    // Settle each: the thickness all of the evidence speaks for (or the known one), the pose with that
+    // thickness held, and along any fold it can slide along where the outlines put it. Poses that only
+    // differed in where they stopped sliding end up as one.
+    let pair = WallPair::new(source, target);
+    let known = wall_config.known();
+    let as_wall = |pose: Transform, held_mm: f32, range: ThicknessRange, c: &Candidate| -> Option<Candidate> {
+        let mut next = make_candidate(pose, c.voxel_mm, c.reversed).at_tolerance(tol);
+        let (f, r) = (next.alignment.quality.wall()?, next.reverse.wall()?);
+        // Still a wall over enough of both passes: a refinement that sinks into the other face
+        // or slides off the overlap does not stay on the list.
+        if f.fraction < wall_config.min_wall_fraction || r.fraction < wall_config.min_wall_fraction {
+            return None;
         }
-        // Sliding along a fold leaves the wall as thick as it was; a slide that changes the thickness
-        // by more is the pose drifting along the surface normal, which the data does not pin.
-        if let Some(next) = again(thin_wall::settle_slide(source, target, best.alignment.transform, 8.0), &best).filter(|next| {
-            let (a, b) = (best.through_wall.map_or(0.0, |w| w.thickness_mm), next.through_wall.map_or(0.0, |w| w.thickness_mm));
-            (a - b).abs() <= 0.6
-        }) {
-            best = next;
-        }
-        // Two independent measures of the thickness have to agree: the one the pose was fitted
-        // with and the median gap of the paired faces at the end. Where they differ (the pose drifted
-        // along the surface normal) the data does not pin this placement.
-        let measured_mm = best.through_wall.map_or(0.0, |w| w.thickness_mm);
-        if (measured_mm - fitted_mm).abs() > 0.6 {
+        // The median gap of the paired faces has to be the thickness the pose was fitted with.
+        // Where it is not (the pose drifted along the surface normal) nothing holds this placement.
+        if (f.thickness_mm() - held_mm).abs() > 0.6 {
             return None;
         }
         // The thicknesses that found this pose are counted at the pose it ended at (a slide of
         // millimetres may have left the ones that found the start behind).
-        let supporting = thin_wall::supporters(&best.alignment.transform, &wall_poses, &wall_probe, wall_config);
-        best.through_wall = best.through_wall.map(|w| ThroughWall { supporting, ..w });
-        Some(best)
+        let supporting = thin_wall::supporters(&pose, &wall_poses, &wall_probe, wall_config);
+        let sideways_mm = pair.sideways(&pose, held_mm);
+        next.through_wall = Some(ThroughWall { thickness_mm: f.thickness_mm(), spread_mm: f.iqr_mm, fraction: f.fraction, reverse_fraction: r.fraction, supporting, tried: wall_config.thicknesses_mm.len().max(1), range_mm: Some((range.low_mm, range.high_mm)), given_mm: known, between_mm: None, sideways_mm });
+        Some(next)
     };
-    let mut polished: Vec<Candidate> = Vec::new();
+    let polish = |c: &Candidate| -> Option<(Candidate, ThicknessRange)> {
+        let near_mm = c.through_wall.expect("set above").thickness_mm;
+        let limits = wall_config.range_mm;
+        let (pose, held_mm, range) = thin_wall::settle(&pair, c.alignment.transform, near_mm, |evidence| {
+            let range = evidence.map_or(ThicknessRange::unknown(limits), |e| e.within(limits));
+            (known.unwrap_or(range.value_mm), range)
+        });
+        let next = as_wall(pose, held_mm, range, c)?;
+        // Not much worse than where it started, unless the user said how thick it is.
+        (known.is_some() || next.score() >= 0.9 * c.score()).then_some((next, range))
+    };
+    let mut polished: Vec<(Candidate, ThicknessRange)> = Vec::new();
     for c in walls.iter().take(wall_config.polish) {
         search.polished += 1;
         let Some(c) = polish(c) else { continue };
-        search.refined.push(c.alignment.transform);
         polished.push(c);
     }
     // One result per pose and direction: the two directions finding the same pose is the evidence
     // that it is right. (Refinement can bring two starts to one pose.)
-    let mut polished = distinct_poses(polished, |c| (c.reversed, c.alignment.transform), &wall_probe, 1.5, 2.0);
+    let mut polished = distinct_poses(polished, |c| (c.0.reversed, c.0.alignment.transform), &wall_probe, 1.5, 2.0);
     // The others slid along the same fold to somewhere else: not rivals of the polished best. What
     // stays of its family is the best itself and the closest result of the other direction (the
     // evidence that both directions find it). Placements beyond `polish` were never refined and
     // are not offered.
-    polished.sort_by(|a, b| b.score().total_cmp(&a.score()));
-    if let Some(best) = polished.first().copied() {
+    polished.sort_by(|a, b| b.0.score().total_cmp(&a.0.score()));
+    if let Some((best, best_range)) = polished.first().copied() {
         let from_best = |c: &Candidate| Agreement::between(&best.alignment.transform, &c.alignment.transform, &wall_probe);
         let family = |c: &Candidate| from_best(c).within(6.0, 10.0);
-        let twin = polished.iter().enumerate().filter(|(_, c)| c.reversed != best.reversed && family(c)).min_by(|a, b| from_best(a.1).offset_mm.total_cmp(&from_best(b.1).offset_mm)).map(|(k, _)| k);
-        polished = polished.into_iter().enumerate().filter(|(k, c)| *k == 0 || Some(*k) == twin || !family(c)).map(|(_, c)| c).collect();
+        let twin = polished.iter().enumerate().filter(|(_, (c, _))| c.reversed != best.reversed && family(c)).min_by(|a, b| from_best(&a.1 .0).offset_mm.total_cmp(&from_best(&b.1 .0).offset_mm)).map(|(k, _)| k);
+        // Both directions saw one wall: one thickness for both, and where they do not agree on it, the
+        // range says so.
+        if let Some(k) = twin {
+            let range = best_range.joined(&polished[k].1);
+            let held_mm = known.unwrap_or(range.value_mm);
+            for i in [0, k] {
+                let (c, own) = polished[i];
+                let moved = known.is_none() && (held_mm - own.value_mm).abs() > 0.02;
+                let pose = if moved { pair.hold(&c.alignment.transform, held_mm) } else { c.alignment.transform };
+                if let Some(next) = as_wall(pose, held_mm, range, &c) {
+                    polished[i] = (next, range);
+                } else if let Some(w) = polished[i].0.through_wall.as_mut() {
+                    w.range_mm = Some((range.low_mm, range.high_mm));
+                }
+            }
+        }
+        polished = polished.into_iter().enumerate().filter(|(k, (c, _))| *k == 0 || Some(*k) == twin || !family(c)).map(|(_, c)| c).collect();
     }
-    let mut walls = polished;
+    search.refined = polished.iter().map(|c| c.0.alignment.transform).collect();
+    let mut walls: Vec<Candidate> = polished.into_iter().map(|c| c.0).collect();
     walls.sort_by(|a, b| b.score().total_cmp(&a.score()));
     let floor = wall_config.clearly_better * ordinary_score.max(1e-3);
     // A placement through a wall is only offered when it is Good (an Uncertain one would replace a
     // correct but weak overlap, as on a same-side pair with a regular hole pattern) over enough of
     // both passes; against a Good, consistent ordinary placement it also has to cover most of both.
+    //
+    // And something has to confirm it ([`ThroughWall::confirmed`]), or the user says it is there.
+    let found: Vec<(bool, Transform)> = walls.iter().map(|c| (c.reversed, c.alignment.transform)).collect();
     walls.retain(|c| {
         let tw = c.through_wall.expect("set above");
+        let both_ways = || found.iter().any(|(reversed, t)| *reversed != c.reversed && Agreement::between(t, &c.alignment.transform, &wall_probe).within(config.max_rotation_deg, config.max_offset_mm));
+        if known.is_none() && !tw.confirmed(both_ways) {
+            return false;
+        }
         let covered = tw.fraction.min(tw.reverse_fraction);
         let strong = !settled || covered >= wall_config.settled_contact;
-        c.verdict() == Verdict::Good && c.score() >= floor && covered >= wall_config.min_wall_fraction && strong
+        // Who says how thick the wall is says that it is one: then a placement that fits less well than
+        // it might (the typed thickness is off) is shown for what it is instead of being withheld.
+        let good = c.verdict() == Verdict::Good || (known.is_some() && c.verdict() != Verdict::Poor);
+        good && (c.score() >= floor || known.is_some()) && covered >= wall_config.min_wall_fraction && strong
     });
     if walls.is_empty() {
         return match ordinary {

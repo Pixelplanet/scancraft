@@ -57,6 +57,7 @@ pub mod refine;
 pub mod scale;
 pub mod symmetry;
 pub mod thin_wall;
+pub mod wall_thickness;
 pub mod synthetic;
 
 use glam::{Quat, Vec3};
@@ -66,7 +67,7 @@ pub use datum::{datum_frame, AxisDatum, DatumError, DatumFrame, Datums, PlaneDat
 pub use fit::{Fit, FitConfig, Primitive, Surface};
 pub use global::{align_global, align_ordinary, align_robust, align_walls, Ambiguity, Candidate, Consistency, GlobalConfig, RobustAlignment, RobustConfig, WallSearch};
 pub use graph::{align_all, ComposedEdge, CycleCheck, EdgeState, GraphConfig, GraphEdge, GraphResult, PathAmbiguity, Rejection};
-pub use manual::{align_two_sides, faces_at, fit_from, half_turn, left_placement, measure_placement, model_axes, nudge, pass_axes, HandFit, HandFitConfig, HandLimits, HandOutcome, LeftBecause, PassAxes, Rival, TwoSides, TwoSidesConfig, TwoSidesError, WallThickness};
+pub use manual::{align_two_sides, faces_at, fit_from, half_turn, left_placement, measure_placement, model_axes, nudge, pass_axes, settle_on_wall, HandFit, HandFitConfig, HandLimits, HandOutcome, LeftBecause, PassAxes, Rival, TwoSides, TwoSidesConfig, TwoSidesError, WallThickness};
 pub use markers::{align_markers, Marker, MarkerAlignment, MarkerPlacement};
 pub use merge::{merge, MergeConfig, MergeInput, MergeResult};
 pub use horn::{fit_pairs, PairFit, PairSpread};
@@ -77,6 +78,7 @@ pub use pairs::align_point_pairs;
 pub use quality::{evaluate, fine_match, pass_qualities, FaceDoubt, FineMatch, Quality, Shell, Verdict};
 pub use symmetry::Symmetry;
 pub use thin_wall::{ThinWallConfig, ThroughWall, WallPose};
+pub use wall_thickness::{ThicknessEvidence, ThicknessRange, WallPair};
 pub use refine::{refit_free_passes, refit_free_passes_excluding, refit_weak_placements, refine_global, refine_shell, Refit, RefineConfig, RefineEdge, RefineInput, RefineResult, ShellConfig, ShellFit, WeakInput, SLID_LIMIT_MM, WEAK_REFIT_ROUNDS};
 pub use scale::{scale_from_lengths, ScaleEstimate};
 

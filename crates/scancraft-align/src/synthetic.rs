@@ -286,6 +286,10 @@ pub enum SheetKind {
     /// A shallow curved shell (a paraboloid with two radii of curvature and a twist), about
     /// 190 x 170 mm with one corner cut off.
     Dome,
+    /// A tray: a flat field, 22 mm deep, with flanks of up to 48 degrees on all four sides and a flat
+    /// border round it, about 190 x 170 mm with one corner cut off. Its facings leave no way to trade the
+    /// thickness for the place of a pass.
+    Tray,
 }
 
 /// A thin bent sheet with no rim, as (top face, bottom face), `wall_mm` thick measured along the
@@ -304,6 +308,16 @@ pub fn thin_sheet(kind: SheetKind, wall_mm: f32, spacing: f32) -> (Vec<Oriented>
                 let z = -((k1 + k2) / 2.0 * root + (k1 - k2) / 2.0 * x);
                 (z, Vec2::new(-((k1 + k2) / 2.0 * x / root + (k1 - k2) / 2.0), 0.0))
             }
+            SheetKind::Tray => {
+                // One step per side, off centre, so that the tray is not its own half turn.
+                let step = |d: f32| {
+                    let s = 1.0 / (1.0 + (-d / 5.0).exp());
+                    (s, s * (1.0 - s) / 5.0)
+                };
+                let ((a, da), (b, db), (c, dc), (d, dd)) = (step(x + 62.0), step(48.0 - x), step(y + 50.0), step(58.0 - y));
+                let (h, hx, hy) = (a * b * c * d, (da * b - a * db) * c * d, a * b * (dc * d - c * dd));
+                (-22.0 * h, Vec2::new(-22.0 * hx, -22.0 * hy))
+            }
             SheetKind::Dome => {
                 let (rx, ry, tw) = (210.0f32, 320.0f32, 520.0f32);
                 // The cubic terms keep the shell from being its own half turn.
@@ -315,7 +329,7 @@ pub fn thin_sheet(kind: SheetKind, wall_mm: f32, spacing: f32) -> (Vec<Oriented>
     };
     let (hx, hy) = match kind {
         SheetKind::VFold => (95.0f32, 82.0f32),
-        SheetKind::Dome => (95.0, 85.0),
+        SheetKind::Dome | SheetKind::Tray => (95.0, 85.0),
     };
     // Rounded rectangle with one corner cut off.
     let inside = |x: f32, y: f32| -> bool {

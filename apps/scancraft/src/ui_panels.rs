@@ -8,7 +8,8 @@ use scancraft_ui::Tokens;
 
 use crate::alignment::{self, EdgeKind};
 use crate::app::{Capture, Proposal, ScanCraftApp};
-use crate::project::{AlignState};
+use crate::project::{AlignState, WallDoubt};
+use crate::wall_field::{through_wall_line, through_wall_lines, through_wall_tip, wall_thickness_form, WallOf};
 use crate::scan_modes;
 use crate::file_picker::PickPurpose;
 use crate::model::{AlignCheck, ExportFormat, Node, Quality, Stage, Tool, thousands};
@@ -46,32 +47,6 @@ const FACES_TIP: &str = "Two scans of the same surface lie on each other as clos
 const WEAK_TIP: &str = "The pass meets the other passes only in a narrow band (a rim), and the same surfaces fit as well millimetres along it: the overlap does not say where the pass belongs. \
                         Align All re-fitted it against the other passes and never shows it as Good. Check it in the view before Merge; if it is wrong, Point Pairs places it by hand.";
 
-/// The "placed as the other side of a wall" line of an Align All placement: only while the
-/// placement shown is the one found through the wall (not once its rival is shown).
-pub(crate) fn placement_wall_line(p: &crate::alignment::Placement) -> Option<String> {
-    p.shown_wall().map(|w| through_wall_line(&w))
-}
-
-/// "Placed as the other side of a 3.7 mm wall": the line for a pass found through a wall.
-pub(crate) fn through_wall_line(w: &scancraft_align::ThroughWall) -> String {
-    format!("Placed as the other side of a {:.1} mm wall", w.thickness_mm)
-}
-
-/// The tooltip of that line: what it means and how well it is established.
-pub(crate) fn through_wall_tip(w: &scancraft_align::ThroughWall) -> String {
-    format!(
-        "The two passes share no surface: one shows one face of a thin wall, the other the opposite face. The search moved the pass in by the wall thickness to find where the faces fit, then fitted the real surfaces. \
-         The wall measures {:.2} mm (spread {:.2} mm) and {:.0} % of the pass has the other face behind it ({:.0} % the other way round); {} of {} thicknesses tried found this placement. \
-         The rim of a thin wall is barely scanned, so check the result in the view; Point Pairs places the pass by hand.",
-        w.thickness_mm,
-        w.spread_mm,
-        w.fraction * 100.0,
-        w.reverse_fraction * 100.0,
-        w.supporting,
-        w.tried
-    )
-}
-
 fn verdict_colour(v: scancraft_align::Verdict, t: &Tokens) -> egui::Color32 {
     match v {
         scancraft_align::Verdict::Good => t.agent_ok,
@@ -81,15 +56,34 @@ fn verdict_colour(v: scancraft_align::Verdict, t: &Tokens) -> egui::Color32 {
 }
 
 /// The tooltip of a selected pass's "Ambiguous" line: what it means and how to decide it.
-fn doubt_tip(d: crate::project::PlacementDoubt, own_wall: bool) -> String {
+fn doubt_tip(d: crate::project::PlacementDoubt, wall: Option<&scancraft_align::ThroughWall>) -> String {
     if d.by_hand && !d.alternative {
         return "The pass is where you put it, and no fit confirms it: Fit from here was off, the fit left your placement, no surface near there holds the pass, or the other pass contradicts it. \
                 Check it in the view before Merge. Flip, Move / Turn or Point Pairs with a fit that holds, or an Align Pass result that is not ambiguous, clears this warning; Refine All keeps it."
             .to_string();
     }
+    let wall_doubt = crate::project::WallDoubt::of(wall);
+    if d.weak_wall && matches!(wall_doubt, WallDoubt::Open | WallDoubt::Unread | WallDoubt::NotAsGiven) {
+        return match wall_doubt {
+            WallDoubt::Unread => {
+                "The two faces of the wall belong together, but how sure the thickness is was not worked out: an older version placed the pass, or the scans show too little of both faces. \
+                 The pass may lie millimetres nearer or farther than shown. Align Pass or Align All reads the thickness; or measure the wall (a caliper), type it under Wall thickness and press Place Again. \
+                 Refine All keeps this warning."
+            }
+            WallDoubt::Open => {
+                "The two faces of the wall belong together, but the part is bent too gently to tell how thick it is: the pass may lie millimetres nearer or farther than shown. \
+                 Measure the wall (a caliper), type it under Wall thickness and press Place Again; that clears this warning. Refine All keeps it."
+            }
+            _ => {
+                "With the thickness you gave the faces do not fit as closely as with the ones the scans allow. Check the reading, and that you measured the wall between these two passes. \
+                 A wall that is not equally thick everywhere (a formed part is thinner on its steep sides) misleads the scans too. Another Wall thickness, or an empty field, and Place Again places the pass anew; Refine All keeps this warning."
+            }
+        }
+        .to_string();
+    }
     let what = if d.alternative {
         "An alternative to the best placement was accepted for this pass (or for a pass it was placed through): a guess, however well it fits."
-    } else if d.weak_wall && !own_wall {
+    } else if d.weak_wall && wall_doubt == WallDoubt::Inherited {
         "This pass hangs on a pass that was placed as the other side of a thin wall on weak evidence: where it is rests on that placement, a guess however well this pass itself fits."
     } else if d.weak_wall {
         "The pass was placed as the other side of a thin wall it shares no surface with, but on weak evidence: few of the wall thicknesses tried found this placement, or little of the passes lies on either side of the wall, or the scans fit another thickness than the one you gave, or the fit is not Good."
@@ -1936,6 +1930,8 @@ fn indented<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 /// Align All or Refine All waiting for a decision: per pass and per pair, then Accept / Reject.
 pub(crate) fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
+    let mut field = std::mem::take(&mut app.wall_field);
+    let mut again = false;
     let Some(preview) = &app.poses_preview else { return };
     let mut switch: Option<u32> = None;
     match &preview.proposal {
@@ -1977,7 +1973,7 @@ pub(crate) fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                         let q = if p.moved_from_measured() { None } else { q };
                         match q {
                             Some(q) => {
-                                let verdict = alignment::placed_verdict(&q, p.ambiguity.is_some());
+                                let verdict = o.verdict_of(p).unwrap_or(q.verdict());
                                 (format!("{}{from}{composed}", quality_summary_as(&q, verdict)), verdict_colour(verdict, &t))
                             }
                             None => (format!("placed{from}{composed}"), t.warning),
@@ -1991,6 +1987,10 @@ pub(crate) fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 kit::item_heading(ui, &name);
                 indented(ui, |ui| {
                     kit::status_line(ui, &text, colour);
+                    if let Some(d) = crate::app::project_ops::align_all_doubt(o, p).filter(|d| d.weak_wall) {
+                        let wall = p.shown_wall();
+                        ui.scope(|ui| kit::status_line(ui, &d.headline_for(wall.as_ref()), t.warning)).response.on_hover_text(doubt_tip(d, wall.as_ref()));
+                    }
                     if let Some(a) = p.ambiguity {
                         // "below" only when the ambiguous pair is this pass's own (its button is right here).
                         let step = ambiguity_step_owner(o, &a).map(|owner| if owner == p.id { "below".to_string() } else { format!("under {}", pass_name(app, owner)) });
@@ -1998,7 +1998,7 @@ pub(crate) fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                         ui.scope(|ui| kit::status_line(ui, &format!("Ambiguous · another placement fits almost as well ({:.0} %)", a.ratio * 100.0), t.warning)).response.on_hover_text(tip);
                     }
                     if let Some(w) = p.shown_wall() {
-                        ui.scope(|ui| kit::status_line(ui, &placement_wall_line(p).unwrap_or_default(), t.text)).response.on_hover_text(through_wall_tip(&w));
+                        through_wall_lines(ui, &w);
                     }
                     if let Some(mm) = p.weak {
                         ui.scope(|ui| kit::status_line(ui, &format!("Weakly held · a rim-only overlap lets it slide; re-fitted {mm:.1} mm against the other passes"), t.warning)).response.on_hover_text(WEAK_TIP);
@@ -2023,14 +2023,15 @@ pub(crate) fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 let it = if unplaced.len() == 1 { "it" } else { "them" };
                 kit::status_line(ui, &format!("{} could not be placed: after Accept, use Align Pass or Point Pairs for {it}.", unplaced.join(", ")), t.warning);
             }
+            again = wall_thickness_form(app, &mut field, ui);
             kit::section(ui, "align_all_pairs", "Pairs", true, |ui| {
                 for e in &o.edges {
                     let pair = format!("{} ↔ {}", pass_name(app, e.from), pass_name(app, e.to));
                     let fit = e.quality.map(|q| format!(" · {}", quality_summary_as(&q, e.shown_verdict().unwrap_or(q.verdict())))).unwrap_or_default();
                     let (text, colour) = match &e.kind {
-                        // A pair with a rival is a guess: never the green of a clear one.
-                        EdgeKind::Placed => (format!("{pair}: measured, places a pass{fit}"), if e.ambiguity.is_some() { t.warning } else { t.agent_ok }),
-                        EdgeKind::Confirmed => (format!("{pair}: measured, agrees{fit}"), if e.ambiguity.is_some() { t.warning } else { t.agent_ok }),
+                        // A pair with a rival, or through a wall of unknown thickness, is a guess: never the green of a clear one.
+                        EdgeKind::Placed => (format!("{pair}: measured, places a pass{fit}"), if e.is_guess() { t.warning } else { t.agent_ok }),
+                        EdgeKind::Confirmed => (format!("{pair}: measured, agrees{fit}"), if e.is_guess() { t.warning } else { t.agent_ok }),
                         EdgeKind::Composed { via } => {
                             let via: Vec<String> = via.iter().map(|id| pass_name(app, *id)).collect();
                             (format!("{pair}: composed via {}{fit}", via.join(" → ")), e.shown_verdict().map_or(t.text_dim, |v| verdict_colour(v, &t)))
@@ -2091,13 +2092,18 @@ pub(crate) fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     kit::item_heading(ui, &pass_name(app, *id));
                     indented(ui, |ui| {
                         kit::status_line(ui, &quality_summary_as(q, v), verdict_colour(v, &t));
-                        if let Some((d, own)) = app.passes.iter().find(|p| p.id == *id).and_then(|p| p.meta.alignment.doubt().map(|d| (d, p.meta.alignment.wall().is_some()))) {
-                            ui.scope(|ui| kit::status_line(ui, &d.headline_for(own), t.warning)).response.on_hover_text(doubt_tip(d, own));
+                        if let Some((d, wall)) = app.passes.iter().find(|p| p.id == *id).and_then(|p| p.meta.alignment.doubt().map(|d| (d, p.meta.alignment.wall()))) {
+                            ui.scope(|ui| kit::status_line(ui, &d.headline_for(wall.as_ref()), t.warning)).response.on_hover_text(doubt_tip(d, wall.as_ref()));
                         }
                     });
                 }
             });
         }
+    }
+    app.wall_field = field;
+    if again {
+        app.place_wall_again(WallOf::AllPasses);
+        return;
     }
     if let Some(id) = switch {
         app.switch_align_all_placement(id);
@@ -2256,20 +2262,22 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         let check = preview.check;
         let verdict = preview.verdict();
         let hand = preview.hand;
+        let pass = preview.pass;
         let method = preview.method.label();
         kit::section_heading(ui, "Proposed alignment");
         kit::row(ui, "Pass", |ui| kit::value_text(ui, &name, false));
         kit::row(ui, "Method", |ui| kit::value_text(ui, method, false));
         quality_rows(ui, &q, verdict);
         if let Some(c) = check {
-            // No search ran for a placement by hand: there is no other direction and there are no
-            // runs to report.
-            if hand.is_none() {
+            // No search ran for a placement by hand or from point pairs: there is no other direction and
+            // there are no runs to report.
+            let searched = hand.is_none() && preview.method != crate::project::AlignMethod::PointPairs;
+            if searched {
                 let both = both_ways_text(&c);
                 kit::row(ui, "Both ways", |ui| kit::value_text(ui, &both, !c.consistent));
             }
             let symmetry = (preview.placements.len() > 1).then(|| preview.placements[preview.shown.min(preview.placements.len() - 1)].symmetry).flatten();
-            if let Some(w) = c.through_wall {
+            if let Some(w) = c.through_wall.filter(|w| w.tried > 0) {
                 // The feature runs found nothing to agree with: the wall search did.
                 kit::row(ui, "Found by", |ui| kit::value_text(ui, "Through the wall", false)).on_hover_text(through_wall_tip(&w));
             } else if symmetry.is_some() {
@@ -2287,14 +2295,14 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     _ => "Where you put it",
                 };
                 kit::row(ui, "Placed", |ui| kit::value_text(ui, how, false));
-            } else {
+            } else if searched {
                 kit::row(ui, "Runs", |ui| kit::value_text(ui, &format!("{} of {} agree", c.agreeing, c.runs), true));
             }
             if c.reverse.contradicted() {
                 kit::status_line(ui, "Seen from the other pass this fit contradicts what was measured.", t.error);
             }
             if let Some(w) = c.through_wall {
-                ui.scope(|ui| kit::status_line(ui, &through_wall_line(&w), t.text)).response.on_hover_text(through_wall_tip(&w));
+                through_wall_lines(ui, &w);
             }
             if let Some(crate::app::HandResult::Wall { misfit: Some(m), .. }) = hand.filter(|_| preview.shown == 0) {
                 kit::status_line(ui, &format!("A guess: {}", m.text()), t.warning);
@@ -2315,9 +2323,10 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 );
                 ui.scope(|ui| kit::status_line(ui, &format!("Ambiguous · {}", a.words()), t.warning)).response.on_hover_text(tip);
             }
-            if hand.is_some() && verdict != scancraft_align::Verdict::Good {
-                if let Some(d) = crate::app::project_ops::preview_doubt(preview).filter(|d| d.by_hand || d.weak_wall || (c.ambiguity.is_none() && preview.shown == 0)) {
-                    ui.scope(|ui| kit::status_line(ui, &d.headline_for(true), t.warning)).response.on_hover_text(doubt_tip(d, true));
+            if verdict != scancraft_align::Verdict::Good {
+                let shown = |d: &crate::project::PlacementDoubt| d.weak_wall || (hand.is_some() && (d.by_hand || (c.ambiguity.is_none() && preview.shown == 0)));
+                if let Some(d) = crate::app::project_ops::preview_doubt(preview).filter(shown) {
+                    ui.scope(|ui| kit::status_line(ui, &d.headline_for(c.through_wall.as_ref()), t.warning)).response.on_hover_text(doubt_tip(d, c.through_wall.as_ref()));
                 }
             }
             if !c.object_only {
@@ -2333,6 +2342,13 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             kit::row(ui, "Placement", |ui| kit::value_text(ui, &which, false)).on_hover_text(format!("{}: {}. The percentage is its score over the first placement's; an alternative is never shown as Good.", if preview.shown > 0 { "Alternative placement" } else if first == "best" { "Best placement" } else { "The fit nearest to where you put the pass" }, alignment::placement_how(shown.symmetry, shown.check.through_wall.as_ref())));
             step = kit::wide_button(ui, "Next Placement", Button::Normal, true).on_hover_text("Show the next placement the search found; after the last the first one is shown again. Accept takes the one shown.").clicked();
         }
+        let mut field = std::mem::take(&mut app.wall_field);
+        let again = wall_thickness_form(app, &mut field, ui);
+        app.wall_field = field;
+        if again {
+            app.place_wall_again(WallOf::Proposal(pass));
+            return;
+        }
         ui.add_space(t.space_4);
         match verdict {
             scancraft_align::Verdict::Good => {
@@ -2345,7 +2361,7 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     if hand.is_some() {
                         "The overlap is small, the surfaces do not agree everywhere, or no fit confirms the placement."
                     } else {
-                        "The overlap is small, the surfaces do not agree everywhere, or aligning the other way round gives another result."
+                        "The overlap is small, the surfaces do not agree everywhere, aligning the other way round gives another result, or the thickness of the wall is not certain."
                     },
                 );
             }
@@ -2395,6 +2411,8 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let mut scale_tool = None;
     let mut reset = None;
     let mut keep_whole = None;
+    let mut again = None;
+    let mut field = std::mem::take(&mut app.wall_field);
     kit::section(ui, "selection", title, true, |ui| match node {
         Node::Pass(id) => {
             let Some(p) = app.passes.iter().find(|p| p.id == id) else { return };
@@ -2460,14 +2478,18 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 ui.scope(|ui| kit::status_line(ui, "Weakly held · the overlap does not pin this pass; it is never shown as Good", t.warning)).response.on_hover_text(WEAK_TIP);
             }
             if let Some(w) = p.meta.alignment.wall() {
-                ui.scope(|ui| kit::status_line(ui, &through_wall_line(&w), t.text)).response.on_hover_text(through_wall_tip(&w));
+                through_wall_lines(ui, &w);
             }
             if let Some(d) = p.meta.alignment.doubt() {
-                let own = p.meta.alignment.wall().is_some();
-                ui.scope(|ui| kit::status_line(ui, &d.headline_for(own), t.warning)).response.on_hover_text(doubt_tip(d, own));
+                let wall = p.meta.alignment.wall();
+                ui.scope(|ui| kit::status_line(ui, &d.headline_for(wall.as_ref()), t.warning)).response.on_hover_text(doubt_tip(d, wall.as_ref()));
             }
-            // A placement by hand had no search, so no other direction to compare with.
-            let by_hand = matches!(p.meta.alignment, AlignState::Aligned { method: crate::project::AlignMethod::ByHand, .. });
+            // While a proposal waits, its card has the field.
+            if app.align_preview.is_none() && app.poses_preview.is_none() && wall_thickness_form(app, &mut field, ui) {
+                again = Some(id);
+            }
+            // A placement by hand or from point pairs had no search, so no other direction to compare with.
+            let by_hand = matches!(p.meta.alignment, AlignState::Aligned { method: crate::project::AlignMethod::ByHand | crate::project::AlignMethod::PointPairs, .. });
             if let Some(c) = p.meta.alignment.check().filter(|_| by_hand).filter(|c| c.reverse.contradicted()) {
                 debug_assert_eq!(c.runs, 0);
                 kit::status_line(ui, "Seen from the other pass this placement contradicts what was measured.", t.error);
@@ -2540,6 +2562,10 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         }
         _ => {}
     });
+    app.wall_field = field;
+    if let Some(id) = again {
+        app.place_wall_again(WallOf::Pass(id));
+    }
     if let Some(id) = scale {
         app.scale_pass(id, 1000.0);
     }
@@ -2790,6 +2816,7 @@ mod tests {
             object_only: true,
             ambiguity: None,
             through_wall: None,
+            on_guess: false,
         }
     }
 

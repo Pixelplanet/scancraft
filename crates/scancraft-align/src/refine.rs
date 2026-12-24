@@ -36,11 +36,16 @@ pub struct RefineConfig {
     /// Pairwise ICP also pairs the two faces of a wall ([`refine_shell`]'s model), for passes
     /// that see a part from inside and outside.
     pub shell: bool,
+    /// With [`RefineConfig::shell`]: keep the wall between two passes as thick as it is at the given
+    /// poses, instead of fitting the thickness with the pose. For passes placed through a wall
+    /// ([`crate::ThroughWall`]): their thickness was settled on more evidence than one fit has, and on
+    /// a gently bent sheet the fit would let it go.
+    pub hold_walls: bool,
 }
 
 impl Default for RefineConfig {
     fn default() -> Self {
-        RefineConfig { sample_mm: 1.5, min_overlap: 0.05, iterations: 15, huber_mm: None, shell: false }
+        RefineConfig { sample_mm: 1.5, min_overlap: 0.05, iterations: 15, huber_mm: None, shell: false, hold_walls: false }
     }
 }
 
@@ -151,7 +156,7 @@ pub fn refine_global(inputs: &[RefineInput], config: &RefineConfig) -> RefineRes
             }
             let gates = [gate, 2.0 * config.sample_mm, 1.2 * config.sample_mm];
             let (fit, inliers, rmse, thickness) = if config.shell {
-                let icp = shell_icp(&samples[src], &samples[dst], &indices[dst], Transform::default(), &gates, &ShellConfig::default());
+                let icp = shell_icp(&samples[src], &samples[dst], &indices[dst], Transform::default(), &gates, &ShellConfig { fixed_thickness: config.hold_walls, ..ShellConfig::default() });
                 (icp.pose, icp.same + icp.wall, icp.rmse(), (icp.wall >= 100).then_some(icp.thickness))
             } else {
                 let r = align(&samples[src], &planes[dst], Transform::default(), &gates, 10);
@@ -457,7 +462,7 @@ pub struct ShellConfig {
     pub iterations: usize,
     /// Starting wall thickness, mm. `None`: the median gap of the wall pairs at the guess.
     pub thickness_mm: Option<f32>,
-    /// Hold the thickness at `thickness_mm` (a known wall) instead of estimating it.
+    /// Hold the thickness at `thickness_mm` (`None`: at the gap of the guess) instead of estimating it.
     pub fixed_thickness: bool,
 }
 

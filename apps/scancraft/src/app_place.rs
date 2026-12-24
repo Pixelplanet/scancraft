@@ -13,7 +13,7 @@ use glam::Vec3;
 use scancraft_align::{Alignment, Candidate, HandFitConfig, HandOutcome, LeftBecause, PassAxes, Quality, TwoSidesConfig, Verdict, WallThickness};
 use scancraft_core::{PointCloud, Transform};
 
-use super::project_ops::{pass_input, placed, preview_doubt, project_model, project_passes};
+use super::project_ops::{guessed_walls, pass_input, placed, preview_doubt, project_model, project_passes, rests_on_guess, ON_GUESS};
 use super::*;
 use crate::project::PlacementDoubt;
 
@@ -152,8 +152,13 @@ impl HandPlacing {
 
 /// What is known about a placement a hand tool made: how it looks from the other pass. No search
 /// ran, so there are no runs and no direction check to report.
-fn hand_check(c: &Candidate, object_only: bool, ambiguity: Option<AlignAmbiguity>) -> AlignCheck {
-    AlignCheck { reverse: c.reverse, agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, consistent: false, runs: 0, agreeing: 0, object_only, ambiguity, through_wall: c.through_wall }
+pub(super) fn hand_check(c: &Candidate, object_only: bool, ambiguity: Option<AlignAmbiguity>) -> AlignCheck {
+    AlignCheck { reverse: c.reverse, agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, consistent: false, runs: 0, agreeing: 0, object_only, ambiguity, through_wall: c.through_wall, on_guess: false }
+}
+
+/// " as the other side of a 3.7 mm wall", for the message of a pass the user placed.
+pub(super) fn as_a_wall(wall: Option<&scancraft_align::ThroughWall>) -> String {
+    wall.map(|w| format!(" as the other side of a {}", crate::wall_field::wall_words(w))).unwrap_or_default()
 }
 
 /// A placement as the proposal steps through it.
@@ -169,10 +174,11 @@ fn ambiguity_of(a: &scancraft_align::Ambiguity, before: bool) -> AlignAmbiguity 
 const LEFT_OUT_SHARE: f32 = 0.05;
 
 /// The job behind Apply of Flip and Move / Turn: the result, its placements (best first, then its
-/// rivals) and the message.
-fn fit_job(name: &str, source: &scancraft_align::PassCloud, targets: &[scancraft_align::PassCloud], start: &Transform, before: Option<&Transform>, fit: bool, object_only: bool) -> Result<(HandResult, Vec<AlignOption>, String), String> {
+/// rivals) and the message. `wall_mm`: the thickness of the wall to the other passes, when the user gave it.
+#[allow(clippy::too_many_arguments)]
+fn fit_job(name: &str, source: &scancraft_align::PassCloud, targets: &[scancraft_align::PassCloud], start: &Transform, before: Option<&Transform>, fit: bool, wall_mm: Option<f32>, object_only: bool) -> Result<(HandResult, Vec<AlignOption>, String), String> {
     let t0 = Instant::now();
-    let config = if before.is_some() { HandFitConfig::flipped() } else { HandFitConfig::moved() };
+    let config = HandFitConfig { known_mm: wall_mm, ..if before.is_some() { HandFitConfig::flipped() } else { HandFitConfig::moved() } };
     let failed = |e: scancraft_align::AlignError| format!("Could not place {name}: {e}");
     if !fit {
         let c = scancraft_align::measure_placement(source, targets, start, &config).map_err(failed)?;
@@ -191,7 +197,7 @@ fn fit_job(name: &str, source: &scancraft_align::PassCloud, targets: &[scancraft
             (None, Some(d)) => format!(", but it {}", crate::project::face_doubt_words(d)),
             (None, None) => String::new(),
         };
-        return Ok((HandResult::Fitted { doubt: None }, placements, format!("Fitted {name} from where you put it in {:.1} s{moved}{rival}{left_out} · check it, then Accept", t0.elapsed().as_secs_f32())));
+        return Ok((HandResult::Fitted { doubt: None }, placements, format!("Fitted {name}{} from where you put it in {:.1} s{moved}{rival}{left_out} · check it, then Accept", as_a_wall(c.through_wall.as_ref()), t0.elapsed().as_secs_f32())));
     }
     let why = match r.outcome {
         HandOutcome::LeftPlacement(LeftBecause::SlidBack) => format!("The fit slid back to the old placement, so {name} stays where you put it"),
@@ -466,21 +472,28 @@ impl ScanCraftApp {
         let before = matches!(tool, Tool::Flip(_)).then_some(h.start);
         let two_sides = matches!(tool, Tool::TwoSides(_));
         let Some((pass_source, mask)) = self.passes.iter().find(|p| p.id == id).map(|p| (p.source(), p.mask.clone())) else { return };
-        let targets = if two_sides {
-            self.passes.iter().filter(|p| Some(p.id) == onto).map(|p| (p.meta.transform, p.source(), p.mask.clone())).collect()
+        let (targets, guessed): (Vec<_>, Vec<bool>) = if two_sides {
+            self.passes.iter().filter(|p| Some(p.id) == onto).map(|p| ((p.meta.transform, p.source(), p.mask.clone()), p.meta.alignment.doubt().is_some_and(|d| d.weak_wall))).unzip()
         } else {
-            placed(self, Some(id))
+            (placed(self, Some(id)), guessed_walls(self, Some(id)))
         };
+        // The thickness the user gave for the wall this pass was placed through still holds.
+        let wall_mm = h.earlier.as_deref().and_then(|p| p.check?.through_wall?.given_mm).or_else(|| self.given_wall(Some(id)));
         let name = self.pass_name(id);
         let whole_scene = self.settings.whole_scene;
         self.spawn_job(&format!("Placing {name}"), move || {
             let run = || -> Result<JobResult, String> {
                 let source = pass_input(&pass_source, &mask, whole_scene)?;
-                let (hand, placements, message) = if two_sides {
+                let (hand, mut placements, mut message) = if two_sides {
                     two_sides_job(&name, &source, &project_model(&targets, whole_scene)?, wall, !whole_scene)?
                 } else {
-                    fit_job(&name, &source, &project_passes(&targets, whole_scene)?, &pose, before.as_ref(), fit, !whole_scene)?
+                    fit_job(&name, &source, &project_passes(&targets, whole_scene)?, &pose, before.as_ref(), fit, wall_mm, !whole_scene)?
                 };
+                let best = &mut placements[0];
+                best.check.on_guess = rests_on_guess(&source, &best.alignment.transform, best.check.through_wall.as_ref(), &targets, &guessed, whole_scene)?;
+                if best.check.on_guess {
+                    message = message.replacen(" · check it, then Accept", &format!(" · {ON_GUESS} · check both, then Accept"), 1);
+                }
                 Ok(JobResult::Placed { token, hand, alignment: placements[0].alignment, check: placements[0].check, placements, message })
             };
             run().unwrap_or_else(JobResult::Failed)
@@ -491,7 +504,7 @@ impl ScanCraftApp {
     pub(super) fn show_hand_result(&mut self, token: u64, mut hand: HandResult, alignment: Alignment, check: AlignCheck, placements: Vec<AlignOption>, mut message: String) {
         self.sync_hand();
         if let HandResult::Fitted { doubt } = &mut hand {
-            *doubt = self.doubt_that_stays(&alignment.transform);
+            *doubt = self.doubt_that_stays(&alignment.transform, check.through_wall.as_ref());
             if doubt.is_some() {
                 message = format!("{message} · it is where it was, so its warning stays");
             }
@@ -514,14 +527,17 @@ impl ScanCraftApp {
     /// The doubt of the placement the open card started from, when a fit that ended at `fitted` says
     /// nothing against it: the pass is where it was, and another fit from there does not decide between
     /// the placements of an ambiguous one (Refine All keeps the doubt for the same reason). A pass
-    /// that was only put there by hand is confirmed by the fit.
-    fn doubt_that_stays(&self, fitted: &Transform) -> Option<PlacementDoubt> {
+    /// that was only put there by hand is confirmed by the fit. And a doubt over the thickness of a wall
+    /// gives way to what the fit read of it (`wall`).
+    fn doubt_that_stays(&self, fitted: &Transform, wall: Option<&scancraft_align::ThroughWall>) -> Option<PlacementDoubt> {
         let h = self.hand.as_ref()?;
-        let doubt = match h.from {
-            HandStart::Own => self.passes.iter().find(|p| p.id == h.pass)?.meta.alignment.doubt(),
-            HandStart::Proposal => h.earlier.as_deref().and_then(preview_doubt),
-            HandStart::Centred => None,
+        let (doubt, before) = match h.from {
+            HandStart::Own => self.passes.iter().find(|p| p.id == h.pass).map(|p| (p.meta.alignment.doubt(), p.meta.alignment.wall()))?,
+            HandStart::Proposal => h.earlier.as_deref().map(|p| (preview_doubt(p), p.check.and_then(|c| c.through_wall)))?,
+            HandStart::Centred => (None, None),
         };
+        let read_again = wall.is_some_and(|w| w.range_mm.is_some()) && before.is_some_and(|w| w.solid());
+        let doubt = doubt.filter(|d| !(d.weak_wall && read_again));
         let a = h.axes?;
         let corners: Vec<Vec3> = (0..8).map(|k| (0..3).fold(a.centre, |p, i| p + a.axes[i] * a.size_mm[i] * if k >> i & 1 == 0 { -0.5 } else { 0.5 })).collect();
         doubt.filter(|d| !d.by_hand && scancraft_align::Agreement::between(&h.start, fitted, &corners).within(SAME_DEG, SAME_MM))
@@ -715,11 +731,16 @@ mod tests {
 
     /// Two passes on the two faces of a 3.7 mm sheet.
     fn sheet_app() -> (ScanCraftApp, Transform) {
+        sheet_app_with(3)
+    }
+
+    /// The same with one point of `step` kept.
+    fn sheet_app_with(step: usize) -> (ScanCraftApp, Transform) {
         let (top, bottom, pose) = scancraft_align::synthetic::thin_sheet_passes(scancraft_align::synthetic::SheetKind::Dome, 3.7, 0.06, 4.0, 12);
         let mut app = app();
         app.settings.whole_scene = true;
-        add_fixed_pass(&mut app, 1, thinned(points(&top), 3), Transform::default());
-        add_fixed_pass(&mut app, 2, thinned(points(&bottom), 3), Transform::default());
+        add_fixed_pass(&mut app, 1, thinned(points(&top), step), Transform::default());
+        add_fixed_pass(&mut app, 2, thinned(points(&bottom), step), Transform::default());
         app.passes[1].meta.alignment = AlignState::Unaligned;
         app.stage = Stage::Align;
         app.selection = Some(Node::Pass(2));
@@ -744,9 +765,10 @@ mod tests {
             assert_eq!(p.verdict() == Verdict::Good, good, "typed {mm}: {}", app.status);
             assert!(matches!(p.hand, Some(HandResult::Wall { weak, misfit }) if weak != good && misfit.is_some() != good), "typed {mm}: {:?} {}", p.hand, app.status);
             let card = card_text(&mut app);
-            assert_eq!(card.contains("A guess: the scans give 3.") && card.contains("not the thickness you gave"), !good, "typed {mm}, the card says: {card}");
+            // The pass lies at the thickness typed; what the scans fit better is named.
+            assert_eq!(card.contains("A guess: the scans fit 3.") && card.contains("better than the thickness you gave"), !good, "typed {mm}, the card says: {card}");
             if !good {
-                assert!(app.status.contains("not the thickness you gave: a guess") && app.tone == Tone::Warning, "{}", app.status);
+                assert!(app.status.contains("better than the thickness you gave: a guess") && app.tone == Tone::Warning, "{}", app.status);
                 app.discard_preview();
             }
         }
@@ -762,6 +784,134 @@ mod tests {
         let back = reopened(&mut app, "sheet");
         assert_eq!((pass_state(&back, 2).wall(), pass_state(&back, 2).doubt()), (state.wall(), None));
         assert!(matches!(pass_state(&back, 2), AlignState::Aligned { method: AlignMethod::ByHand, .. }));
+    }
+
+    /// A pass placed through a wall whose thickness the scans leave open: the inspector has a field for the
+    /// measured one, which places the pass again with it, settles the guess and is saved with the pass.
+    #[test]
+    fn a_measured_wall_thickness_places_the_pass_again_and_is_saved_with_it() {
+        use crate::wall_field::WallOf;
+        let (mut app, truth) = sheet_app_with(7);
+        let nearer = at(Quat::IDENTITY, Vec3::new(0.0, 0.0, -1.5));
+        let open = scancraft_align::ThroughWall { thickness_mm: 2.2, spread_mm: 0.1, fraction: 0.99, reverse_fraction: 0.99, supporting: 3, tried: 3, range_mm: Some((0.8, 6.7)), given_mm: None, between_mm: None, sideways_mm: None };
+        let doubt = PlacementDoubt { ratio: None, alternative: false, weak_wall: true, by_hand: false };
+        app.passes[1].meta.alignment = AlignState::Aligned { method: AlignMethod::Auto, quality: None, doubt: Some(doubt), check: None, wall: Some(open) };
+        app.passes[1].meta.transform = scancraft_align::compose(&nearer, &truth);
+        app.inspector_open = true;
+        assert_eq!(app.wall_shown(), Some((WallOf::Pass(2), None)));
+        let card = card_text(&mut app);
+        for text in ["Wall thickness", "Place Again", "about 2.2 mm · the scans allow 0.8 to 6.7 mm", "The scans leave the wall's thickness open"] {
+            assert!(card.contains(text), "no \"{text}\" on: {card}");
+        }
+        // What cannot be done says why and does nothing.
+        for (typed, why) in [("", "Type the wall's thickness first"), ("thick", "Type a thickness from 0.8 to 8 mm"), ("37", "Type a thickness from 0.8 to 8 mm")] {
+            assert_eq!(app.type_wall_thickness(typed), Err(why));
+            assert!(app.busy.is_none() && app.align_preview.is_none());
+        }
+        assert_eq!(app.type_wall_thickness("3,7 mm"), Ok(()));
+        finish_job(&mut app);
+        let p = app.align_preview.as_ref().unwrap_or_else(|| panic!("no proposal: {}", app.status));
+        let wall = p.check.and_then(|c| c.through_wall).unwrap_or_else(|| panic!("not through the wall: {}", app.status));
+        assert_eq!((wall.given_mm, p.verdict()), (Some(3.7), Verdict::Good), "{wall:?} {}", app.status);
+        assert!((wall.thickness_mm - 3.7).abs() < 0.1, "{wall:?}");
+        assert!(card_text(&mut app).contains("Placed as the other side of a 3.7 mm wall, your thickness"));
+        // The field holds what it was placed with.
+        assert_eq!(app.type_wall_thickness("3.70"), Err("Placed with this thickness already"));
+        app.accept_preview();
+        let state = pass_state(&app, 2);
+        assert!(state.doubt().is_none() && state.wall() == Some(wall), "{state:?}");
+        assert!(close(&own(&app), &truth, 0.8), "{}", app.status);
+        let back = reopened(&mut app, "wall-thickness");
+        assert_eq!((pass_state(&back, 2).wall(), pass_state(&back, 2).doubt()), (Some(wall), None));
+        assert_eq!((back.given_wall(Some(2)), back.given_wall(None)), (Some(3.7), Some(3.7)), "Align Pass and Align All keep to it");
+    }
+
+    /// Move / Turn with its fit, on a pass placed at the thickness the user measured: it stays there, and
+    /// the card, the pass and its saved project say so. Without a measured one the fit is as open as Align.
+    #[test]
+    fn a_fit_by_hand_keeps_the_measured_wall_thickness() {
+        let (top, bottom, pose) = scancraft_align::synthetic::thin_sheet_passes(scancraft_align::synthetic::SheetKind::Dome, 3.7, 0.06, 4.0, 11);
+        let truth = pose.inverse();
+        let given = scancraft_align::ThroughWall { thickness_mm: 3.7, spread_mm: 0.1, fraction: 0.99, reverse_fraction: 0.99, supporting: 3, tried: 3, range_mm: Some((2.8, 7.7)), given_mm: Some(3.7), between_mm: None, sideways_mm: None };
+        for measured in [true, false] {
+            let mut app = app();
+            app.settings.whole_scene = true;
+            add_fixed_pass(&mut app, 1, thinned(points(&top), 5), Transform::default());
+            add_fixed_pass(&mut app, 2, thinned(points(&bottom), 5), truth);
+            let wall = if measured { given } else { scancraft_align::ThroughWall { given_mm: None, ..given } };
+            app.passes[1].meta.alignment = AlignState::Aligned { method: AlignMethod::Auto, quality: None, doubt: None, check: None, wall: Some(wall) };
+            app.stage = Stage::Align;
+            app.selection = Some(Node::Pass(2));
+            app.inspector_open = true;
+            open(&mut app, Tool::MoveTurn(2));
+            app.hand.as_mut().unwrap().move_mm = [1.0, -1.0, 0.5];
+            apply(&mut app);
+            let p = app.align_preview.as_ref().unwrap_or_else(|| panic!("no proposal: {}", app.status));
+            assert!(matches!(p.hand, Some(HandResult::Fitted { .. })), "{:?} {}", p.hand, app.status);
+            let wall = p.check.and_then(|c| c.through_wall).unwrap_or_else(|| panic!("the card does not say it lies through a wall: {}", app.status));
+            assert_eq!((wall.given_mm, p.verdict() == Verdict::Good), (measured.then_some(3.7), measured), "{wall:?} {}", app.status);
+            assert_eq!(app.status.contains("as the other side of a 3.7 mm wall"), measured, "{}", app.status);
+            assert!(!measured || (wall.thickness_mm - 3.7).abs() < 0.1, "{wall:?}");
+            app.accept_preview();
+            let state = pass_state(&app, 2);
+            assert_eq!((state.wall(), state.doubt().is_some_and(|d| d.weak_wall)), (Some(wall), !measured), "{state:?}");
+            let back = reopened(&mut app, "hand-wall");
+            assert_eq!((pass_state(&back, 2).wall(), pass_state(&back, 2).doubt()), (Some(wall), state.doubt()));
+        }
+    }
+
+    /// Point pairs that put a pass on the other side of a wall: the thickness is as open as Align finds it.
+    #[test]
+    fn point_pairs_through_a_wall_tell_how_open_its_thickness_is() {
+        let (mut app, truth) = sheet_app_with(7);
+        assert!(app.start_picking(2), "{}", app.status);
+        let own: Vec<Vec3> = app.passes[1].surface.as_ref().expect("points").points.iter().step_by(1500).map(|p| Vec3::from(p.position)).collect();
+        app.picking.as_mut().expect("picking").pairs = own.iter().map(|p| (Some(truth.transform_point3(*p)), Some(*p))).collect();
+        app.align_point_pairs(2);
+        finish_job(&mut app);
+        let p = app.align_preview.as_ref().unwrap_or_else(|| panic!("no proposal: {}", app.status));
+        let wall = p.check.and_then(|c| c.through_wall).unwrap_or_else(|| panic!("not said to lie through a wall: {}", app.status));
+        let (low, high) = wall.range_mm.expect("read");
+        assert!(low <= 3.7 && 3.7 <= high && !wall.settled() && p.verdict() != Verdict::Good, "{wall:?} {}", app.status);
+        assert!(card_text(&mut app).contains("The scans leave the wall's thickness open"));
+        app.accept_preview();
+        let state = pass_state(&app, 2);
+        assert!(matches!(state, AlignState::Aligned { method: AlignMethod::PointPairs, .. }) && state.wall() == Some(wall) && state.doubt().is_some_and(|d| d.weak_wall), "{state:?}");
+    }
+
+    /// Align Pass onto a pass whose wall is a guess: it lies on that pass and is off with it, however well it
+    /// fits. A third pass that is sure holds it.
+    #[test]
+    fn a_pass_aligned_onto_a_guessed_wall_is_a_guess_too() {
+        let guess = scancraft_align::ThroughWall { thickness_mm: 2.2, spread_mm: 0.1, fraction: 0.99, reverse_fraction: 0.99, supporting: 3, tried: 3, range_mm: Some((0.8, 6.7)), given_mm: None, between_mm: None, sideways_mm: None };
+        let doubt = PlacementDoubt { ratio: None, alternative: false, weak_wall: true, by_hand: false };
+        let (mut app, truth) = sheet_app_with(5);
+        // Scans 2 and 3 show the back, Scan 2 on the front through a wall 1.5 mm too thin.
+        let (_, again, _) = scancraft_align::synthetic::thin_sheet_passes(scancraft_align::synthetic::SheetKind::Dome, 3.7, 0.06, 4.0, 23);
+        add_fixed_pass(&mut app, 3, thinned(points(&again), 5), Transform::default());
+        app.passes[1].meta.alignment = AlignState::Aligned { method: AlignMethod::Auto, quality: None, doubt: Some(doubt), check: None, wall: Some(guess) };
+        app.passes[1].meta.transform = scancraft_align::compose(&at(Quat::IDENTITY, Vec3::new(0.0, 0.0, 1.5)), &truth);
+        app.passes[2].meta.alignment = AlignState::Unaligned;
+        app.align_auto(3);
+        finish_job(&mut app);
+        let p = app.align_preview.as_ref().unwrap_or_else(|| panic!("no proposal: {}", app.status));
+        assert!(p.verdict() != Verdict::Good && preview_doubt(p) == Some(doubt), "{:?} {}", p.verdict(), app.status);
+        assert!(app.status.contains("it hangs on a pass placed through a wall on weak evidence"), "{}", app.status);
+        app.accept_preview();
+        assert_eq!(pass_state(&app, 3).doubt(), Some(doubt), "{}", app.status);
+        assert!(app.tone == Tone::Warning && app.status.contains("hangs on"), "{}", app.status);
+        app.refine_all();
+        finish_job(&mut app);
+        app.accept_poses();
+        assert_eq!(pass_state(&app, 3).doubt(), Some(doubt), "after Refine All: {}", app.status);
+        let back = reopened(&mut app, "on-a-guess");
+        assert_eq!(pass_state(&back, 3).doubt(), Some(doubt));
+        // Scan 2 settled: nothing is left to hang on.
+        app.passes[1].meta.alignment = AlignState::Aligned { method: AlignMethod::Auto, quality: None, doubt: None, check: None, wall: Some(scancraft_align::ThroughWall { given_mm: Some(3.7), range_mm: Some((2.8, 7.7)), ..guess }) };
+        app.align_auto(3);
+        finish_job(&mut app);
+        let p = app.align_preview.as_ref().unwrap_or_else(|| panic!("no proposal: {}", app.status));
+        assert_eq!(preview_doubt(p), None, "{}", app.status);
     }
 
     /// `app`'s project saved and opened in another app.

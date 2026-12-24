@@ -22,8 +22,9 @@ use scancraft_slam::point_to_plane::{align, PlaneTarget};
 
 use crate::cloud::{downsample, downsample_to, Index};
 use crate::global::{auto_voxel, refine_fine, rival_ratio, shared_grid, Ambiguity, Candidate, GlobalConfig};
-use crate::quality::{dominant_direction, evaluate_sampled, fine_match, fine_match_both, own_noise, same_surface_limit, FaceDoubt, FineMatch, Quality, QualityConfig, FINE_MIN_PAIRS, WALL_MAX_MM, WALL_MIN_MM};
+use crate::quality::{dominant_direction, evaluate_sampled, fine_match, fine_match_both, own_noise, same_surface_limit, FaceDoubt, FineMatch, Quality, QualityConfig, Shell, FINE_MIN_PAIRS, WALL_MAX_MM, WALL_MIN_MM};
 use crate::refine::{refine_shell, ShellConfig};
+use crate::wall_thickness::{ThicknessEvidence, ThicknessRange, WallPair};
 use crate::symmetry::{alternates, Symmetry};
 use crate::thin_wall::{self, ThinWallConfig, ThroughWall};
 use crate::{compose, rigid, Agreement, AlignError, Alignment, Oriented, PassCloud, Verdict};
@@ -287,6 +288,9 @@ pub struct HandFitConfig {
     /// A result needs at least this share of the pass paired with the target (same side or
     /// through a wall) to count as held at all.
     pub min_contact: f32,
+    /// The thickness of the wall between the pass and the others, when the user measured it, mm: a fit
+    /// that ends through a wall is held at it ([`ThinWallConfig::known_mm`]).
+    pub known_mm: Option<f32>,
 }
 
 /// How far a fit may take the pass from where the user put it.
@@ -310,7 +314,7 @@ impl HandLimits {
 
 impl HandFitConfig {
     pub fn moved() -> Self {
-        HandFitConfig { fine_mm: 1.0, measure_mm: 1.5, limits: HandLimits::MOVED, min_contact: 0.05 }
+        HandFitConfig { fine_mm: 1.0, measure_mm: 1.5, limits: HandLimits::MOVED, min_contact: 0.05, known_mm: None }
     }
 
     pub fn flipped() -> Self {
@@ -467,6 +471,35 @@ impl<'a> Bench<'a> {
         quality.faces = self.faces(&quality, &fine, &reverse_fine);
         Candidate { alignment: Alignment { transform, quality }, reverse, voxel_mm, reversed, fine, reverse_fine, fine_grazing, reverse_fine_grazing, symmetry: None, outline: None, through_wall: None }
     }
+
+    /// The fit `c` when a wall holds it, else `None`: what the scans say of the thickness, and the pass
+    /// held at it, or at `known_mm`. No search ran, so the place is the user's word (`tried` 0). Where the
+    /// pass does not stay on the wall at that thickness, the fit stays as it was, its thickness unread.
+    fn on_the_wall(&self, c: &Candidate, known_mm: Option<f32>) -> Option<Candidate> {
+        let near = held_by_wall(&c.alignment.quality, &c.fine)?;
+        let limits = (WALL_MIN_MM, WALL_MAX_MM);
+        let known = ThinWallConfig { known_mm, ..ThinWallConfig::default() }.known();
+        let pair = WallPair::new(self.source, self.target);
+        let wall = |c: &Candidate, read: Option<ThicknessRange>, given_mm: Option<f32>| -> Option<Candidate> {
+            let (f, r) = (c.alignment.quality.wall()?, c.reverse.wall());
+            Some(Candidate { through_wall: Some(ThroughWall { thickness_mm: f.thickness_mm(), spread_mm: f.iqr_mm, fraction: f.fraction, reverse_fraction: r.map_or(0.0, |r| r.fraction), supporting: 0, tried: 0, range_mm: read.map(|r| (r.low_mm, r.high_mm)), given_mm, between_mm: None, sideways_mm: pair.sideways(&c.alignment.transform, f.thickness_mm()) }), ..*c })
+        };
+        let (pose, held_mm, range) = thin_wall::settle_here(&pair, c.alignment.transform, near.thickness_mm(), |evidence| {
+            let range = evidence.map_or(ThicknessRange::unknown(limits), |e| e.within(limits));
+            (known.unwrap_or(range.value_mm), range)
+        });
+        let next = self.candidate(pose, c.voxel_mm, c.reversed).at_tolerance(c.fine.tolerance_mm);
+        let there = held_by_wall(&next.alignment.quality, &next.fine).is_some_and(|w| (w.thickness_mm() - held_mm).abs() <= THICKNESS_AGREES_MM);
+        if there { wall(&next, Some(range), known) } else { wall(c, None, None) }
+    }
+}
+
+/// The wall that alone holds a placement: more of the pass has the other face of a wall behind it than lies
+/// on surface that faces the same way, and that surface by itself would be no placement. Where it is one it
+/// also says how thick the wall is, better than the faces do.
+fn held_by_wall(quality: &Quality, fine: &FineMatch) -> Option<Shell> {
+    let ordinary = Quality { shell: None, ..*quality };
+    quality.wall().filter(|w| w.pairs > fine.pairs && ordinary.verdict() == Verdict::Poor)
 }
 
 /// Scores below this do not tell one placement from another.
@@ -711,7 +744,9 @@ pub fn fit_from(source: &PassCloud, targets: &[PassCloud], start: &Transform, be
         (None, Some(Some(why))) => HandOutcome::LeftPlacement(*why),
         _ => HandOutcome::NothingToHold,
     };
-    let moved = fitted.map(|c| from_start(&c));
+    // Through a wall the surfaces hold the thickness no better than in the search for one: read, and held.
+    let shown = fitted.map(|c| bench.on_the_wall(&c, config.known_mm).unwrap_or(c));
+    let moved = shown.map(|c| from_start(&c));
     // The user may have flipped about the wrong axis: the half turns about the other two are rivals too.
     let other_axes: Vec<Candidate> = match (&fitted, before, &own) {
         (Some(_), Some(before), Some(own)) => own
@@ -766,7 +801,7 @@ pub fn fit_from(source: &PassCloud, targets: &[PassCloud], start: &Transform, be
         }
     }
     let rivals = kept;
-    Ok(HandFit { hand, fitted, moved, outcome, ambiguity: rivals.first().map(|r| r.found), rivals, left_out, tried: held })
+    Ok(HandFit { hand, fitted: shown, moved, outcome, ambiguity: rivals.first().map(|r| r.found), rivals, left_out, tried: held })
 }
 
 /// Both placements have the same end of the pass's thinnest axis up.
@@ -784,8 +819,26 @@ pub fn measure_placement(source: &PassCloud, targets: &[PassCloud], transform: &
     if target.points.len() < 100 {
         return Err(AlignError::TooFewPoints("reference model"));
     }
-    let c = Bench::new(&source, &target, config.measure_mm, false).candidate(*transform, config.measure_mm, false);
-    Ok(c.at_tolerance(FineMatch::shared_tolerance(std::iter::once(&c.fine))))
+    Ok(measure_pair(&source, &target, transform, config.measure_mm))
+}
+
+/// A placement the user made (from point pairs, say) that a wall holds: what the scans say of its
+/// thickness, and the pass held at that or at the one the user measured (`known_mm`), as [`fit_from`] does
+/// it. `None` when ordinary overlap holds the pass, also if more of it lies on the other side of a wall.
+pub fn settle_on_wall(source: &PassCloud, target: &PassCloud, transform: &Transform, known_mm: Option<f32>) -> Option<Candidate> {
+    let config = HandFitConfig::moved();
+    if source.points.len() < 100 || target.points.len() < 100 {
+        return None;
+    }
+    let bench = Bench::new(source, target, config.measure_mm, false);
+    let c = bench.candidate(*transform, config.measure_mm, false);
+    bench.on_the_wall(&c.at_tolerance(FineMatch::shared_tolerance(std::iter::once(&c.fine))), known_mm)
+}
+
+/// How `source` fits `target` at `transform`, on a grid of `measure_mm`, both as they are.
+pub(crate) fn measure_pair(source: &PassCloud, target: &PassCloud, transform: &Transform, measure_mm: f32) -> Candidate {
+    let c = Bench::new(source, target, measure_mm, false).candidate(*transform, measure_mm, false);
+    c.at_tolerance(FineMatch::shared_tolerance(std::iter::once(&c.fine)))
 }
 
 /// [`Quality::faces`] of `source` at `transform`, for a placement whose fit had that doubt and that has
@@ -871,8 +924,10 @@ pub struct TwoSides {
     pub best: Candidate,
     /// The thickness the pose was fitted with, mm.
     pub fitted_mm: f32,
-    /// The thickness that fits best from the same placement when all of 0.8 to 8 mm is allowed.
+    /// The thickness the scans speak for by themselves, all of 0.8 to 8 mm allowed.
     pub free_mm: f32,
+    /// The fitted thickness is not a likely one by what the scans say ([`ThicknessRange::likely`]).
+    pub refused: bool,
     /// The fitted thickness sits at the end of the typed range: the range cut it off.
     pub at_range_end: bool,
     /// Another placement through a wall scores nearly as well.
@@ -884,15 +939,15 @@ impl TwoSides {
         self.best.through_wall.expect("a two-sides result is placed through a wall")
     }
 
-    /// The scans fit another thickness than the one typed: that thickness, mm.
+    /// The scans do not speak for the thickness typed: the one they speak for, mm.
     pub fn better_thickness(&self) -> Option<f32> {
-        ((self.free_mm - self.fitted_mm).abs() > THICKNESS_AGREES_MM || self.at_range_end).then_some(self.free_mm)
+        (self.refused || self.at_range_end).then_some(self.free_mm)
     }
 
     /// The placement is a guess, whatever the fit looks like: little evidence for the wall, a
-    /// fit that is not Good, or a typed thickness the scans do not confirm.
+    /// fit that is not Good, or a typed thickness the scans do not confirm (or say nothing about).
     pub fn weak(&self) -> bool {
-        !self.wall().solid() || self.best.verdict() != Verdict::Good || self.better_thickness().is_some()
+        !self.wall().solid() || self.wall().range_mm.is_none() || self.best.verdict() != Verdict::Good || self.better_thickness().is_some()
     }
 }
 
@@ -911,51 +966,44 @@ pub fn align_two_sides(source: &PassCloud, target: &PassCloud, thickness: WallTh
     let base = auto_voxel(&source.points, &target.points);
     let bench = Bench::new(source, target, config.global.fine_voxel_mm, false);
     let probe = crate::probe(&bench.src, 1000);
+    let between_mm = match thickness {
+        WallThickness::Between(a, b) => Some((a.min(b), a.max(b))),
+        WallThickness::About(_) => None,
+    };
     // From here on as `global.rs`, `robust_impl`, does it.
     let poses = thin_wall::find_poses(source, target, base, &config.global, true, &wall_config);
-    let as_wall = |mut c: Candidate, supporting: usize| -> Option<Candidate> {
+    let as_wall = |mut c: Candidate, supporting: usize, range_mm: Option<(f32, f32)>, given_mm: Option<f32>, sideways_mm: Option<f32>| -> Option<Candidate> {
         let (f, r) = (c.alignment.quality.wall()?, c.reverse.wall()?);
         if f.fraction.min(r.fraction) < wall_config.min_wall_fraction {
             return None;
         }
-        c.through_wall = Some(ThroughWall { thickness_mm: f.thickness_mm(), spread_mm: f.iqr_mm, fraction: f.fraction, reverse_fraction: r.fraction, supporting, tried: wall_config.thicknesses_mm.len() });
+        c.through_wall = Some(ThroughWall { thickness_mm: f.thickness_mm(), spread_mm: f.iqr_mm, fraction: f.fraction, reverse_fraction: r.fraction, supporting, tried: wall_config.thicknesses_mm.len(), range_mm, given_mm, between_mm, sideways_mm });
         Some(c)
     };
     let supporters = |t: &Transform| thin_wall::supporters(t, &poses, &probe, &wall_config);
-    let mut walls: Vec<Candidate> = poses.par_iter().filter_map(|w| as_wall(bench.candidate(w.transform, w.voxel_mm, w.reversed), supporters(&w.transform))).collect();
+    let mut walls: Vec<Candidate> = poses.par_iter().filter_map(|w| as_wall(bench.candidate(w.transform, w.voxel_mm, w.reversed), supporters(&w.transform), None, None, None)).collect();
     let tolerance = FineMatch::shared_tolerance(walls.iter().map(|c| &c.fine));
     for c in walls.iter_mut() {
         *c = c.at_tolerance(tolerance);
     }
     walls.sort_by(|a, b| b.score().total_cmp(&a.score()));
     let walls = distinct(walls, |c| (c.reversed, c.alignment.transform), &probe, wall_config.agree_rotation_deg, wall_config.agree_offset_mm);
-    let polish = |c: &Candidate| -> Option<(Candidate, f32)> {
-        let again = |pose: Transform, from: &Candidate| as_wall(bench.candidate(pose, from.voxel_mm, from.reversed).at_tolerance(tolerance), 0).filter(|n| n.score() >= 0.98 * from.score());
-        let thick = |c: &Candidate| c.through_wall.map_or(0.0, |w| w.thickness_mm);
-        let mut best = *c;
-        // The profile tries its start thickness whatever the range says.
-        let (pose, fitted_mm, _) = thin_wall::profile_thickness(source, target, best.alignment.transform, thick(c).clamp(range.0, range.1), range);
-        if let Some(next) = again(pose, &best) {
-            best = next;
-        }
-        if let Some(next) = again(thin_wall::settle_slide(source, target, best.alignment.transform, 8.0), &best).filter(|n| (thick(n) - thick(&best)).abs() <= THICKNESS_AGREES_MM) {
-            best = next;
-        }
-        if (thick(&best) - fitted_mm).abs() > THICKNESS_AGREES_MM {
-            return None;
-        }
-        let supporting = supporters(&best.alignment.transform);
-        best.through_wall = best.through_wall.map(|w| ThroughWall { supporting, ..w });
-        Some((best, fitted_mm))
+    let pair = WallPair::new(source, target);
+    let polish = |c: &Candidate| -> Option<(Candidate, Fitted)> {
+        let near_mm = c.through_wall.map_or(0.0, |w| w.thickness_mm).clamp(range.0, range.1);
+        let (pose, held_mm, fitted) = thin_wall::settle(&pair, c.alignment.transform, near_mm, |evidence| Fitted::new(evidence, thickness, range));
+        let next = as_wall(bench.candidate(pose, c.voxel_mm, c.reversed).at_tolerance(tolerance), supporters(&pose), fitted.read.then_some((fitted.range.low_mm, fitted.range.high_mm)), fitted.given_mm, pair.sideways(&pose, held_mm))?;
+        let apart = (next.through_wall.map_or(0.0, |w| w.thickness_mm) - held_mm).abs();
+        (apart <= THICKNESS_AGREES_MM).then_some((next, fitted))
     };
-    let mut polished: Vec<(Candidate, f32)> = walls.iter().take(wall_config.polish).filter_map(polish).collect();
+    let mut polished: Vec<(Candidate, Fitted)> = walls.iter().take(wall_config.polish).filter_map(polish).collect();
     if polished.is_empty() {
         return Err(TwoSidesError::NoWall(range.0, range.1));
     }
     polished.sort_by(|a, b| b.0.score().total_cmp(&a.0.score()));
     let polished = distinct(polished, |c| (c.0.reversed, c.0.alignment.transform), &probe, 1.5, 2.0);
-    let polished: Vec<(Candidate, f32)> = polished.into_iter().filter(|(c, _)| c.verdict() != Verdict::Poor).collect();
-    let Some(&(best, fitted_mm)) = polished.first() else { return Err(TwoSidesError::Poor(range.0, range.1)) };
+    let polished: Vec<(Candidate, Fitted)> = polished.into_iter().filter(|(c, _)| c.verdict() != Verdict::Poor).collect();
+    let Some(&(best, fitted)) = polished.first() else { return Err(TwoSidesError::Poor(range.0, range.1)) };
     // Results that slid along the same fold are one family, not rivals.
     let from_best = |c: &Candidate| Agreement::between(&best.alignment.transform, &c.alignment.transform, &probe);
     let ambiguity = polished
@@ -965,11 +1013,45 @@ pub fn align_two_sides(source: &PassCloud, target: &PassCloud, thickness: WallTh
         .filter(|(_, a, ratio)| !a.within(6.0, 10.0) && *ratio >= RIVAL_RATIO)
         .max_by(|a, b| a.2.total_cmp(&b.2))
         .map(|(c, agreement, ratio)| Ambiguity { rival: *c, ratio, agreement });
-    // Starts 0.8 mm apart agree almost by themselves, so they say little about the thickness. Let
-    // it go over the whole range from here and see whether it stays.
-    let (_, free_mm, _) = thin_wall::profile_thickness(source, target, best.alignment.transform, fitted_mm.clamp(WALL_MIN_MM, WALL_MAX_MM), (WALL_MIN_MM, WALL_MAX_MM));
-    let at_range_end = fitted_mm <= range.0 + AT_END_MM || fitted_mm >= range.1 - AT_END_MM;
-    Ok(TwoSides { best, fitted_mm, free_mm, at_range_end, ambiguity })
+    Ok(TwoSides { best, fitted_mm: fitted.held_mm, free_mm: fitted.free.value_mm, refused: fitted.read && !fitted.free.likely(fitted.held_mm), at_range_end: fitted.at_range_end, ambiguity })
+}
+
+/// The thickness of a Two Sides placement: what the user typed and what the scans say, together.
+#[derive(Debug, Clone, Copy)]
+struct Fitted {
+    held_mm: f32,
+    /// The scans say anything about the thickness at all.
+    read: bool,
+    /// What the scans say by themselves, all of [`WALL_MIN_MM`]..[`WALL_MAX_MM`] allowed.
+    free: ThicknessRange,
+    /// What is possible by both.
+    range: ThicknessRange,
+    /// The typed thickness was held because the scans leave it open.
+    given_mm: Option<f32>,
+    at_range_end: bool,
+}
+
+impl Fitted {
+    /// "About t" is held at `t`, unless the scans know better: then it is their thickness, if it is
+    /// about `t`. "Between a and b" is the best thickness in there.
+    fn new(evidence: Option<&ThicknessEvidence>, typed: WallThickness, limits_mm: (f32, f32)) -> (f32, Fitted) {
+        const ALL: (f32, f32) = (WALL_MIN_MM, WALL_MAX_MM);
+        let within = |limits: (f32, f32)| evidence.map_or(ThicknessRange::unknown(limits), |e| e.within(limits));
+        let free = within(ALL);
+        let (held_mm, range, given_mm) = match typed {
+            WallThickness::About(_) if free.decided() && (limits_mm.0..=limits_mm.1).contains(&free.value_mm) => (free.value_mm, free, None),
+            WallThickness::About(t) => {
+                let t = if t.is_finite() { t.clamp(ALL.0, ALL.1) } else { ALL.0 };
+                (t, free, Some(t))
+            }
+            WallThickness::Between(..) => {
+                let range = within(limits_mm);
+                (range.value_mm, range, None)
+            }
+        };
+        let at_range_end = given_mm.is_none() && (held_mm <= limits_mm.0 + AT_END_MM || held_mm >= limits_mm.1 - AT_END_MM);
+        (held_mm, Fitted { held_mm, read: evidence.is_some(), free, range, given_mm, at_range_end })
+    }
 }
 
 #[cfg(test)]
@@ -977,26 +1059,61 @@ mod tests {
     use super::*;
     use crate::Quality;
 
-    /// Each of the two rules by itself: the free thickness differs, and the fit sits at the end
+    /// Each of the two rules by itself: the scans do not allow the thickness, and the fit sits at the end
     /// of the range.
     #[test]
     fn a_thickness_the_scans_do_not_confirm_is_told() {
-        let sides = |fitted_mm: f32, free_mm: f32, at_range_end: bool| {
+        let sides = |fitted_mm: f32, free_mm: f32, refused: bool, at_range_end: bool| {
             let q = Quality { overlap: 0.0, inliers: 0, visibility_conflict: 0.0, shell: Some(crate::quality::Shell { pairs: 5000, fraction: 0.9, offset_mm: -fitted_mm, iqr_mm: 0.1, piercing: 0.0 }), ..Quality::NONE };
-            let wall = ThroughWall { thickness_mm: fitted_mm, spread_mm: 0.1, fraction: 0.9, reverse_fraction: 0.9, supporting: 3, tried: 3 };
+            let wall = ThroughWall { thickness_mm: fitted_mm, spread_mm: 0.1, fraction: 0.9, reverse_fraction: 0.9, supporting: 3, tried: 3, range_mm: Some((free_mm - 0.4, free_mm + 0.4)), given_mm: Some(fitted_mm), between_mm: None, sideways_mm: None };
             let best = Candidate { alignment: Alignment { transform: Transform::default(), quality: q }, reverse: q, voxel_mm: 1.0, reversed: false, fine: FineMatch::NONE, reverse_fine: FineMatch::NONE, fine_grazing: FineMatch::NONE, reverse_fine_grazing: FineMatch::NONE, symmetry: None, outline: None, through_wall: Some(wall) };
-            TwoSides { best, fitted_mm, free_mm, at_range_end, ambiguity: None }
+            TwoSides { best, fitted_mm, free_mm, refused, at_range_end, ambiguity: None }
         };
-        let right = sides(3.0, 3.2, false);
+        let right = sides(3.0, 3.2, false, false);
         assert!(right.better_thickness().is_none() && !right.weak(), "premise: solid and Good");
-        // In the middle of a wide range, but the scans fit another thickness.
-        let free = sides(3.0, 3.8, false);
+        // In the middle of a wide range, but the scans allow only another thickness.
+        let free = sides(3.0, 3.8, true, false);
         assert_eq!(free.better_thickness(), Some(3.8));
         assert!(free.weak());
-        assert_eq!(sides(3.0, 2.2, false).better_thickness(), Some(2.2));
-        // Cut off by the range, though the free fit stays near it.
-        let end = sides(3.0, 3.1, true);
+        // Cut off by the range, though the scans' own value lies near it.
+        let end = sides(3.0, 3.1, false, true);
         assert_eq!(end.better_thickness(), Some(3.1));
         assert!(end.weak());
+        // Nothing could be read: a guess, and no other thickness is named.
+        let mut unread = right;
+        unread.best.through_wall = Some(ThroughWall { range_mm: None, ..unread.wall() });
+        assert!(unread.better_thickness().is_none() && unread.weak());
+    }
+
+    fn evidence(fitted_mm: f32, reach: f32) -> ThicknessEvidence {
+        ThicknessEvidence::from_parts(fitted_mm, reach, 0.04)
+    }
+
+    /// What is typed is held where the scans leave the thickness open; where they decide it, their own
+    /// number is used, if it is about what was typed.
+    #[test]
+    fn a_typed_thickness_is_held_unless_the_scans_know_better() {
+        let about = |t: f32, e: &ThicknessEvidence| Fitted::new(Some(e), WallThickness::About(t), WallThickness::About(t).search().1).1;
+        let open = about(3.7, &evidence(1.0, 55.0));
+        assert!(!open.free.decided(), "premise: {:?}", open.free);
+        assert_eq!((open.held_mm, open.given_mm), (3.7, Some(3.7)));
+        assert!(open.free.likely(3.7));
+        let sharp = about(3.0, &evidence(2.8, 8.0));
+        assert!(sharp.free.decided() && sharp.given_mm.is_none(), "{sharp:?}");
+        assert!((sharp.held_mm - 2.8).abs() < 0.05, "{sharp:?}");
+        // They decide it, but not for what was typed: held as typed, and refused.
+        let wrong = about(6.5, &evidence(2.8, 8.0));
+        assert_eq!(wrong.held_mm, 6.5);
+        assert!(!wrong.free.likely(6.5));
+        // Nothing read: held as typed, and not taken for confirmed.
+        let unread = Fitted::new(None, WallThickness::About(6.4), WallThickness::About(6.4).search().1).1;
+        assert!(unread.held_mm == 6.4 && !unread.read);
+        // Not even where they leave it open: too far from what they speak for.
+        let far = about(6.5, &evidence(2.0, 60.0));
+        assert!(far.free.allows(6.5) && !far.free.likely(6.5), "{far:?}");
+        // Between two numbers: the best in there.
+        let between = Fitted::new(Some(&evidence(1.0, 55.0)), WallThickness::Between(2.5, 4.0), (2.5, 4.0)).1;
+        assert!(between.held_mm > 2.5 && between.held_mm < 4.0 && between.given_mm.is_none(), "{between:?}");
+        assert!(between.range.low_mm >= 2.5 && between.range.high_mm <= 4.0);
     }
 }

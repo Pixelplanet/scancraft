@@ -116,7 +116,9 @@ data or hardware: the real-scan alignment tests (`real_data`, `real_data_trim`, 
 - **Global Marker workflow** (Capture Marker Map, Import Revo Markers, track against a map): simulator
   and one offline replay, no live test. [report](reports/2026-12-09-global-marker-workflow.md).
 - **Thin-wall alignment** places the two faces of a wall that share no surface; weak ones stay a
-  guess. [report](reports/2026-12-15-thin-wall-align.md).
+  guess. [report](reports/2026-12-15-thin-wall-align.md). Its thickness has a range: where the scans leave
+  it open the placement is a guess, and a measured thickness can be given on the Align card.
+  [report](reports/2026-12-24-wall-thickness.md).
 - **Tracking gates** (support floor, 60 mm / 25° in 200 ms jump limit, re-lock confirmed by a second
   frame) after the hand-held Hybrid HD tests of 2026-12-15 (Color lost tracking, Feature judged not
   good); not retested live.

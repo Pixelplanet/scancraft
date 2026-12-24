@@ -821,10 +821,13 @@ pub struct AlignCheck {
     /// The placement was found through a wall: the two passes are the two faces of a thin wall and
     /// share no surface (`scancraft_align::thin_wall`).
     pub through_wall: Option<scancraft_align::ThroughWall>,
+    /// Nothing holds the pass but passes that were placed through a wall as a guess: it is as far off as
+    /// they are ([`crate::app::project_ops::rests_on_guess`]). Accept keeps it as the pass's doubt.
+    pub on_guess: bool,
 }
 
 /// Two checks are the same when what the card shows agrees ([`scancraft_align::Alignment`] has
-/// no `PartialEq`; the rival placement is not shown after Accept).
+/// no `PartialEq`; the rival placement is not shown after Accept, and `on_guess` is the pass's doubt then).
 impl PartialEq for AlignCheck {
     fn eq(&self, other: &Self) -> bool {
         let ambiguity = |a: Option<AlignAmbiguity>, b: Option<AlignAmbiguity>| match (a, b) {

@@ -50,6 +50,14 @@ pub fn placed_verdict(quality: &Quality, ambiguous: bool) -> Verdict {
     }
 }
 
+/// Whether `model` alone holds the pass `source` at `pose` as a Good fit: by surface that faces the same
+/// way, or also `through_a_wall`. Two faces of a wall that nobody measured do not say how far apart they are.
+pub fn holds(model: &PassCloud, source: &PassCloud, pose: &Transform, through_a_wall: bool) -> bool {
+    let config = QualityConfig::for_sample(MEASURE_SAMPLE_MM);
+    let config = if through_a_wall { config } else { QualityConfig { shell_range_mm: 0.0, ..config } };
+    evaluate(source, model, pose, config).verdict() == Verdict::Good
+}
+
 /// Most placements the preview offers to step through.
 pub const MAX_PLACEMENTS: usize = 8;
 
@@ -103,7 +111,7 @@ pub fn placements(r: &RobustAlignment, source: &[scancraft_align::Oriented], obj
                 };
                 (consistency, None)
             };
-            let check = AlignCheck { reverse: c.reverse, agreement, consistency, reverse_check, consistent, runs: r.candidates.len(), agreeing, object_only, ambiguity, through_wall: c.through_wall };
+            let check = AlignCheck { reverse: c.reverse, agreement, consistency, reverse_check, consistent, runs: r.candidates.len(), agreeing, object_only, ambiguity, through_wall: c.through_wall, on_guess: false };
             AlignOption { alignment: c.alignment, check, score_ratio: c.score() / best_score, symmetry: c.symmetry }
         })
         .collect()
@@ -112,7 +120,7 @@ pub fn placements(r: &RobustAlignment, source: &[scancraft_align::Oriented], obj
 /// A few words on how a placement was found, for the card's tooltip.
 pub fn placement_how(symmetry: Option<scancraft_align::Symmetry>, through_wall: Option<&scancraft_align::ThroughWall>) -> String {
     if let Some(w) = through_wall {
-        return format!("found through the wall: the other side of a {:.1} mm wall", w.thickness_mm);
+        return format!("found through the wall: the other side of a {}", crate::wall_field::wall_words(w));
     }
     placement_how_symmetry(symmetry).to_string()
 }
@@ -142,9 +150,10 @@ pub struct PassInput {
 }
 
 /// The settings both jobs use for the joint refinement: robust, and pairing the two faces of a
-/// wall so inside and outside scans of a shell part hold each other.
-pub fn refine_config() -> RefineConfig {
-    RefineConfig { huber_mm: Some(REFINE_HUBER_MM), shell: true, ..RefineConfig::default() }
+/// wall so inside and outside scans of a shell part hold each other. `hold_walls`: a pass was placed
+/// through a wall, whose thickness was settled then (or given by the user) and must not drift.
+pub fn refine_config(hold_walls: bool) -> RefineConfig {
+    RefineConfig { huber_mm: Some(REFINE_HUBER_MM), shell: true, hold_walls, ..RefineConfig::default() }
 }
 
 /// One number for how well a pair fits, mm: the same-side RMS where the two overlap, else the
@@ -238,15 +247,15 @@ impl RefineOutcome {
 }
 
 /// Refines the placed passes jointly (the reference held) and measures every linked pair before
-/// and after. `None` when no two passes overlap enough to be linked.
-pub fn refine_passes(inputs: &[PassInput]) -> Option<RefineOutcome> {
+/// and after. `None` when no two passes overlap enough to be linked. `hold_walls`: see [`refine_config`].
+pub fn refine_passes(inputs: &[PassInput], hold_walls: bool) -> Option<RefineOutcome> {
     let t0 = std::time::Instant::now();
     let placed: Vec<&PassInput> = inputs.iter().filter(|p| p.placed).collect();
     // Placed passes are all in the project frame: without the reference, holding the first one
     // fixes the frame (otherwise the pose graph could drift as a whole).
     let has_reference = placed.iter().any(|p| p.reference);
     let refine: Vec<RefineInput> = placed.iter().enumerate().map(|(k, p)| RefineInput { cloud: &p.cloud, pose: p.pose, fixed: p.reference || (!has_reference && k == 0) }).collect();
-    let result = scancraft_align::refine_global(&refine, &refine_config());
+    let result = scancraft_align::refine_global(&refine, &refine_config(hold_walls));
     if result.edges.is_empty() {
         return None;
     }
@@ -349,9 +358,15 @@ pub struct PairAmbiguity {
 }
 
 impl EdgeReport {
-    /// The verdict to show: never Good for an ambiguous pair.
+    /// The verdict to show: never Good for a guess.
     pub fn shown_verdict(&self) -> Option<Verdict> {
-        self.verdict.map(|v| if v == Verdict::Good && self.ambiguity.is_some() { Verdict::Fair } else { v })
+        self.verdict.map(|v| if v == Verdict::Good && self.is_guess() { Verdict::Fair } else { v })
+    }
+
+    /// Another placement fits almost as well, or the pair lies on the two sides of a wall on weak
+    /// evidence or of an open thickness.
+    pub fn is_guess(&self) -> bool {
+        self.ambiguity.is_some() || self.through_wall.is_some_and(|w| !w.settled())
     }
 }
 
@@ -510,6 +525,26 @@ impl AlignAllOutcome {
         self.moved().filter(|p| p.ambiguity.is_some())
     }
 
+    /// The pass was placed through a wall on weak evidence or of an open thickness, or it hangs from a
+    /// pass that was: a guess, though nothing else fits as well. (Like an ambiguity, the doubt is
+    /// inherited down the tree.)
+    pub fn rests_on_wall_guess(&self, p: &Placement) -> bool {
+        let mut at = Some(p);
+        for _ in 0..=self.placements.len() {
+            let Some(q) = at else { break };
+            if q.shown_wall().is_some_and(|w| !w.settled() || q.quality.is_some_and(|x| x.verdict() != Verdict::Good)) {
+                return true;
+            }
+            at = q.parent.and_then(|id| self.placements.iter().find(|x| x.id == id));
+        }
+        false
+    }
+
+    /// The verdict to show for a pass: [`Placement::shown_verdict`], and never Good for one that rests on
+    /// a guess about a wall.
+    pub fn verdict_of(&self, p: &Placement) -> Option<Verdict> {
+        p.shown_verdict().map(|v| if v == Verdict::Good && self.rests_on_wall_guess(p) { Verdict::Fair } else { v })
+    }
 }
 
 /// One Align All run's weakly held placements and the placed passes' qualities after the re-fits.
@@ -530,9 +565,9 @@ struct WeakRefit {
 /// marks a pass whose place is a guess between rivals. Such a pass, and one that is Poor against
 /// the others, is not evidence of where the other passes belong and is left out of their unions
 /// (it is still re-fitted itself); the reference stays whatever its fit, as it defines the frame.
-fn refit_weak_passes(inputs: &[PassInput], poses: &mut [Option<Transform>], ambiguous: &[bool]) -> WeakRefit {
+fn refit_weak_passes(inputs: &[PassInput], poses: &mut [Option<Transform>], ambiguous: &[bool], hold_walls: bool) -> WeakRefit {
     let weak_inputs: Vec<WeakInput> = inputs.iter().enumerate().map(|(k, p)| WeakInput { cloud: &p.cloud, reference: p.reference, ambiguous: ambiguous.get(k).copied().unwrap_or(false) }).collect();
-    let weak = refit_weak_placements(&weak_inputs, poses, MEASURE_SAMPLE_MM, &refine_config());
+    let weak = refit_weak_placements(&weak_inputs, poses, MEASURE_SAMPLE_MM, &refine_config(hold_walls));
     let scored: Vec<(u32, &PassCloud, Option<Transform>)> = inputs.iter().zip(&*poses).map(|(p, t)| (p.id, &p.cloud, *t)).collect();
     let mut qualities = pass_qualities(&scored);
     for (k, weak) in weak.iter().enumerate() {
@@ -564,6 +599,7 @@ pub fn align_all_passes(inputs: &[PassInput], config: &GraphConfig) -> AlignAllO
     let base = inputs.get(reference).map(|p| p.pose).unwrap_or_default();
     let mut poses: Vec<Option<Transform>> = graph.poses.iter().map(|p| p.map(|t| compose(&base, &t))).collect();
     let id = |k: usize| inputs[k].id;
+    let hold_walls = graph.edges.iter().any(|e| e.accepted() && e.through_wall.is_some());
 
     // Joint refinement of the connected passes; kept when it helps.
     let refine = {
@@ -572,7 +608,7 @@ pub fn align_all_passes(inputs: &[PassInput], config: &GraphConfig) -> AlignAllO
             .zip(&poses)
             .filter_map(|(p, t)| t.map(|t| PassInput { id: p.id, pose: t, placed: true, reference: p.reference, cloud: p.cloud.clone() }))
             .collect();
-        refine_passes(&connected).map(|r| {
+        refine_passes(&connected, hold_walls).map(|r| {
             let kept = !r.worse();
             if kept {
                 for (pid, t) in &r.poses {
@@ -591,7 +627,7 @@ pub fn align_all_passes(inputs: &[PassInput], config: &GraphConfig) -> AlignAllO
     // passes (those held): a held pass stays, a slid one moves. The re-fit's pose is taken when it
     // fits at least as well, and the pass stays flagged however well the union then fits.
     let ambiguous: Vec<bool> = (0..inputs.len()).map(|k| graph.ambiguous.get(k).is_some_and(|a| a.is_some())).collect();
-    let WeakRefit { weak, qualities } = refit_weak_passes(inputs, &mut poses, &ambiguous);
+    let WeakRefit { weak, qualities } = refit_weak_passes(inputs, &mut poses, &ambiguous, hold_walls);
     let placements = inputs
         .iter()
         .enumerate()
@@ -707,6 +743,7 @@ mod tests {
             object_only: true,
             ambiguity: None,
             through_wall: None,
+            on_guess: false,
         };
         assert_eq!(checked_verdict(&good, None), Verdict::Good);
         assert_eq!(checked_verdict(&good, Some(&check(good, true))), Verdict::Good);
@@ -850,7 +887,7 @@ mod tests {
             .map(|(k, cloud)| PassInput { id: k as u32 + 1, pose: truth[k], placed: true, reference: k == 1, cloud: cloud.clone() })
             .collect();
         let mut out = vec![Some(drifted), Some(truth[1]), Some(truth[2])];
-        let refit = refit_weak_passes(&inputs, &mut out, &[false; 3]);
+        let refit = refit_weak_passes(&inputs, &mut out, &[false; 3], false);
         let slid = refit.weak[0].expect("the rim-only contact lets the outside pass slide");
         let probe: Vec<glam::Vec3> = inputs[0].cloud.points.iter().step_by(20).map(|p| p.0).collect();
         let error = |t: &Transform| scancraft_align::displacement_on(t, &truth[0], &probe);
@@ -881,7 +918,7 @@ mod tests {
         let probe: Vec<glam::Vec3> = inputs[0].cloud.points.iter().step_by(20).map(|p| p.0).collect();
         let error = |t: &Transform| scancraft_align::displacement_on(t, &truth[0], &probe);
         let mut out = vec![Some(drifted), Some(truth[1]), Some(wrong)];
-        let refit = refit_weak_passes(&inputs, &mut out, &[false; 3]);
+        let refit = refit_weak_passes(&inputs, &mut out, &[false; 3], false);
         eprintln!("poor member: pass 1 error {:.2} -> {:.2} mm, weak {:?}", error(&drifted), error(&out[0].unwrap()), refit.weak);
         assert!(refit.weak[0].is_some(), "the slid pass is flagged: {:?}", refit.weak);
         assert!(error(&out[0].unwrap()) < 0.2, "the Poor member does not hold the slid pass: {:.2} mm", error(&out[0].unwrap()));

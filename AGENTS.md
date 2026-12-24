@@ -1005,3 +1005,17 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   quit during a recovery deleted the recordings (the app goes on working while its window waits for the
   scanner); a setting of a later version stood in for the one the run used; Near and Far on the card of a
   laser pass. State without the isolation: `26700979`.
+- 2026-12-24 (branch `agent/wall-thickness`) — **Alignment through a thin wall says how sure the thickness is**
+  (`docs/reports/2026-12-24-wall-thickness.md`): on a gently bent sheet thickness and place are nearly
+  interchangeable, and Align called one of them Good (1.0 to 4.6 mm on a private part with a 3.0 mm wall). Now
+  `ThroughWall::range_mm` holds what the scans allow (`scancraft-align/src/wall_thickness.rs`), an open range is a
+  guess in Align Pass, Align All and for passes that hang on it, both directions and all pairs across a wall share
+  one thickness, and "Wall thickness" + Place Again on the Align card takes a measured one (saved as optional
+  `given_mm` / `range_mm`; `--auto` step `wallthickness:<mm>`). Ordinary placements are byte-identical on the Revo
+  sets. Not looked at in the window.
+- 2026-12-24 (branch `agent/wall-thickness`, review fixes) — Review of the wall thickness, nine findings fixed or told
+  (report §9): a typed thickness no longer stretches the range the scans allow (Align All called an excluded one
+  Good), walls from older projects open as a guess, fits by hand and Point Pairs read the wall and keep the given
+  thickness (`HandFitConfig::known_mm`, `settle_on_wall`), Align Pass onto a guessed wall is a guess too
+  (`AlignCheck::on_guess`), and the card tells how far the pass may lie along the wall
+  (`ThroughWall::sideways_mm`). Open: thinner flanks of formed parts, wall search on a dome depends on the frame.

@@ -6,16 +6,21 @@
 //! every kept edge outside the tree closes a cycle whose residual is checked: while some cycle
 //! does not close, the edge that breaks the most cycles is rejected and the tree rebuilt.
 //!
+//! Passes on the two sides of a wall are placed at one thickness, whichever pair they were measured by
+//! ([`agree_on_walls`]); where the ways through a third pass disagree about it, the range of the
+//! thickness is widened instead ([`crate::ThroughWall::range_mm`]).
+//!
 //! This finds passes that share no surface with the reference directly, e.g. an inside scan of a
 //! shell part that only meets the outside scan through a second inside scan.
 
 use rayon::prelude::*;
 use scancraft_core::Transform;
 
-use crate::global::{align_ordinary, align_robust, align_walls, Ambiguity, Consistency, RobustAlignment, RobustConfig};
+use crate::global::{align_ordinary, align_robust, align_walls, Ambiguity, Candidate, Consistency, RobustAlignment, RobustConfig};
 use crate::cloud::extent;
 use crate::quality::QualityConfig;
 use crate::thin_wall;
+use crate::wall_thickness::{ThicknessRange, WallPair};
 use crate::{compose, evaluate, probe, Agreement, AlignError, PassCloud, Quality, Verdict};
 
 /// Points per pass used to measure cycle residuals.
@@ -277,9 +282,93 @@ impl GraphResult {
 /// Aligns all `passes` to `passes[reference]`: measures every pair ([`measure_edges`]), then
 /// builds and checks the graph ([`solve_graph`]).
 pub fn align_all(passes: &[PassCloud], reference: usize, config: &GraphConfig) -> GraphResult {
-    let edges = measure_edges(passes, config);
+    let mut edges = measure_edges(passes, config);
+    agree_on_walls(passes, &mut edges, config);
     solve_graph(passes, reference, edges, config)
 }
+
+/// Passes joined into groups, by the smallest pass of each.
+struct Groups(Vec<usize>);
+
+impl Groups {
+    fn new<'a>(n: usize, joined_by: impl Iterator<Item = &'a GraphEdge>) -> Groups {
+        let mut groups = Groups((0..n).collect());
+        for e in joined_by {
+            let (a, b) = (groups.of(e.from), groups.of(e.to));
+            groups.0[a.max(b)] = a.min(b);
+        }
+        groups
+    }
+
+    fn of(&mut self, mut k: usize) -> usize {
+        while self.0[k] != k {
+            self.0[k] = self.0[self.0[k]];
+            k = self.0[k];
+        }
+        k
+    }
+
+    /// The edges of `ids` (indices into `edges`) that lie between two groups, by those two groups.
+    fn between(&mut self, edges: &[GraphEdge], ids: impl Iterator<Item = usize>) -> Vec<Vec<usize>> {
+        let mut by_pair: Vec<((usize, usize), Vec<usize>)> = Vec::new();
+        for k in ids {
+            let (a, b) = (self.of(edges[k].from), self.of(edges[k].to));
+            if a == b {
+                continue;
+            }
+            let key = (a.min(b), a.max(b));
+            match by_pair.iter_mut().find(|(g, _)| *g == key) {
+                Some((_, ks)) => ks.push(k),
+                None => by_pair.push((key, vec![k])),
+            }
+        }
+        by_pair.into_iter().map(|(_, ks)| ks).collect()
+    }
+}
+
+/// One wall has one thickness. Two groups of passes, each held together by ordinary overlaps, can be
+/// joined through the wall by several pairs, and each of those read the thickness for itself: their
+/// readings are put together ([`crate::ThicknessRange::joined`]: the surest one decides, and where they
+/// exclude each other the range spans them), and every pair is placed at the thickness that comes out.
+pub fn agree_on_walls(passes: &[PassCloud], edges: &mut [GraphEdge], config: &GraphConfig) {
+    let Some(wall) = &config.robust.thin_wall else { return };
+    let placed = |e: &GraphEdge| e.accepted() && e.through_wall.is_some();
+    let mut groups = Groups::new(passes.len(), edges.iter().filter(|e| e.accepted() && e.through_wall.is_none()));
+    let walls = groups.between(edges, (0..edges.len()).filter(|&k| placed(&edges[k])));
+    for ids in walls.into_iter().filter(|ids| ids.len() > 1) {
+        let mut read: Vec<ThicknessRange> = ids.iter().filter_map(|&k| edges[k].through_wall?.range()).collect();
+        read.sort_by(|a, b| (a.high_mm - a.low_mm).total_cmp(&(b.high_mm - b.low_mm)));
+        let Some(range) = read.into_iter().reduce(|a, b| a.joined(&b)) else { continue };
+        let held_mm = wall.known().unwrap_or(range.value_mm);
+        let again: Vec<(usize, Option<(Candidate, Option<f32>)>)> = ids
+            .par_iter()
+            .map(|&k| {
+                let e = &edges[k];
+                let own = e.through_wall.map_or(held_mm, |w| w.thickness_mm);
+                let moved = wall.known().is_none() && (own - held_mm).abs() > SAME_THICKNESS_MM;
+                let (from, to) = (&passes[e.from], &passes[e.to]);
+                let placed = e.transform.filter(|_| moved).map(|t| {
+                    let pair = WallPair::new(from, to);
+                    let t = pair.hold(&t, held_mm);
+                    (t, pair.sideways(&t, held_mm))
+                });
+                (k, placed.map(|(t, sideways)| (crate::manual::measure_pair(from, to, &t, config.robust.global.fine_voxel_mm), sideways)))
+            })
+            .collect();
+        for (k, c) in again {
+            let e = &mut edges[k];
+            let Some(tw) = e.through_wall.as_mut() else { continue };
+            tw.range_mm = Some((range.low_mm, range.high_mm));
+            let Some((c, sideways_mm, shell)) = c.and_then(|(c, sideways)| Some((c, sideways, c.alignment.quality.wall()?))).filter(|(c, ..)| c.verdict() == e.verdict) else { continue };
+            (tw.thickness_mm, tw.spread_mm, tw.fraction, tw.sideways_mm) = (shell.thickness_mm(), shell.iqr_mm, shell.fraction, sideways_mm);
+            tw.reverse_fraction = c.reverse.wall().map_or(0.0, |w| w.fraction);
+            (e.transform, e.quality, e.reverse, e.score) = (Some(c.alignment.transform), c.alignment.quality, c.reverse, c.score());
+        }
+    }
+}
+
+/// Two placements through a wall whose thicknesses differ by less are at the same one, mm.
+const SAME_THICKNESS_MM: f32 = 0.05;
 
 /// Every pair `i < j` aligned with [`align_robust`] (`i` moved onto `j`), in parallel.
 ///
@@ -361,31 +450,8 @@ pub fn measure_edges(passes: &[PassCloud], config: &GraphConfig) -> Vec<GraphEdg
 /// groups whose own edge does not connect can add a connection.
 pub fn wall_search_groups(edges: &[GraphEdge], n: usize) -> Vec<Vec<usize>> {
     let connects = |e: &GraphEdge| e.transform.is_some() && e.verdict == Verdict::Good && e.consistent && !e.wall_wanted;
-    let mut group: Vec<usize> = (0..n).collect();
-    fn root(group: &mut [usize], mut k: usize) -> usize {
-        while group[k] != k {
-            group[k] = group[group[k]];
-            k = group[k];
-        }
-        k
-    }
-    for e in edges.iter().filter(|e| connects(e)) {
-        let (a, b) = (root(&mut group, e.from), root(&mut group, e.to));
-        group[a.max(b)] = a.min(b);
-    }
-    let mut by_pair: Vec<((usize, usize), Vec<usize>)> = Vec::new();
-    for (k, e) in edges.iter().enumerate().filter(|(_, e)| !connects(e) && e.wall_wanted) {
-        let (a, b) = (root(&mut group, e.from), root(&mut group, e.to));
-        if a == b {
-            continue;
-        }
-        let key = (a.min(b), a.max(b));
-        match by_pair.iter_mut().find(|(g, _)| *g == key) {
-            Some((_, ks)) => ks.push(k),
-            None => by_pair.push((key, vec![k])),
-        }
-    }
-    by_pair.into_iter().map(|(_, ks)| ks).collect()
+    let mut groups = Groups::new(n, edges.iter().filter(|e| connects(e)));
+    groups.between(edges, (0..edges.len()).filter(|&k| !connects(&edges[k]) && edges[k].wall_wanted))
 }
 
 /// Spanning tree over the accepted edges: per pass its (parent, edge) and `reference <- pass`.
@@ -511,7 +577,7 @@ pub fn solve_graph(passes: &[PassCloud], reference: usize, mut edges: Vec<GraphE
         .flat_map(|i| (i + 1..n).map(move |j| (i, j)))
         .filter(|&(i, j)| tree.poses[i].is_some() && tree.poses[j].is_some() && !edges.iter().any(|e| e.joins(i, j) && e.accepted()))
         .collect();
-    let composed = pairs
+    let composed: Vec<ComposedEdge> = pairs
         .par_iter()
         .map(|&(i, j)| {
             let transform = tree.relative(i, j);
@@ -520,6 +586,7 @@ pub fn solve_graph(passes: &[PassCloud], reference: usize, mut edges: Vec<GraphE
             ComposedEdge { from: i, to: j, transform, path, quality, ambiguity: Tree::ambiguity_of(&edges, on_path) }
         })
         .collect();
+    widen_walls(passes, &tree, &mut edges, &composed, config);
     let unconnected = (0..n).filter(|&k| tree.poses[k].is_none()).collect();
     let parents = tree.links.iter().map(|l| l.map(|(p, _)| p)).collect();
     // Each pass inherits the flag of every ambiguous edge between it and the reference.
@@ -535,6 +602,35 @@ pub fn solve_graph(passes: &[PassCloud], reference: usize, mut edges: Vec<GraphE
         })
         .collect();
     GraphResult { reference, poses: tree.poses, parents, edges, composed, cycles, unconnected, ambiguous }
+}
+
+/// The ways through a third pass: a pair on the two sides of a wall that was placed by another pair (and
+/// ordinary overlaps) shows the wall as well. Where it reads a thickness there that the wall's range
+/// excludes, the range is widened to it: one of the two ways is off, and nothing says which. Not where the
+/// thickness was given: every pair was placed at it, so the ways show it whatever the scans say, and the
+/// range would come to allow it.
+fn widen_walls(passes: &[PassCloud], tree: &Tree, edges: &mut [GraphEdge], composed: &[ComposedEdge], config: &GraphConfig) {
+    if config.composed_sample_mm <= 0.0 {
+        return;
+    }
+    let min_fraction = config.robust.thin_wall.as_ref().map_or(1.0, |w| w.min_wall_fraction);
+    let measured: Vec<(usize, usize, Option<Quality>)> = composed
+        .iter()
+        .map(|c| (c.from, c.to, c.quality))
+        .chain(edges.iter().filter(|e| e.state == EdgeState::Kept && e.through_wall.is_some()).map(|e| (e.from, e.to, None)))
+        .collect();
+    for (from, to, quality) in measured {
+        let on_path: Vec<usize> = tree.path(from, to).1.into_iter().filter(|&k| edges[k].through_wall.is_some()).collect();
+        let [through] = on_path[..] else { continue };
+        let quality = quality.unwrap_or_else(|| evaluate(&passes[from], &passes[to], &tree.relative(from, to), QualityConfig::for_sample(config.composed_sample_mm)));
+        let Some(gap) = quality.wall().filter(|w| w.fraction >= min_fraction).map(|w| w.thickness_mm()) else { continue };
+        let own = edges.iter().position(|e| e.joins(from, to) && e.through_wall.is_some());
+        for k in [Some(through), own].into_iter().flatten() {
+            if let Some((low, high)) = edges[k].through_wall.as_mut().filter(|w| w.given_mm.is_none()).and_then(|w| w.range_mm.as_mut()) {
+                (*low, *high) = (low.min(gap), high.max(gap));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -615,7 +711,7 @@ mod tests {
         let truth: Vec<Transform> = (0..3).map(|k| rigid(Quat::from_rotation_z(0.5 * k as f32), Vec3::new(30.0 * k as f32, -5.0, 2.0 * k as f32))).collect();
         let rel = |a: usize, b: usize| compose(&truth[b].inverse(), &truth[a]);
         let off = |t: Transform| compose(&rigid(Quat::IDENTITY, Vec3::new(2.0, 0.0, 0.0)), &t);
-        let wall = crate::thin_wall::ThroughWall { thickness_mm: 3.7, spread_mm: 0.1, fraction: 0.9, reverse_fraction: 0.9, supporting: 3, tried: 3 };
+        let wall = crate::thin_wall::ThroughWall { thickness_mm: 3.7, spread_mm: 0.1, fraction: 0.9, reverse_fraction: 0.9, supporting: 3, tried: 3, range_mm: Some((3.4, 4.0)), given_mm: None, between_mm: None, sideways_mm: None };
         let build = |wall_error: bool| {
             // The wall edge 0-1 (Good, in the tree), the ordinary Good edge 1-2 and an ordinary
             // Fair edge 0-2 that closes the loop (exact).

@@ -169,6 +169,14 @@ disabled and never shows `on_disabled_hover_text` on it. Give its reason with
   is a guess, never Good: "weak match through a wall" is its label, "Weak match through a wall ·
   not a confident result" its headline, and the status line says "placed through a wall on weak
   evidence · check it before Merge".
+- The thickness of such a wall is only said as a plain number when it is known. Where the scans leave
+  it open the line gives the range: "Placed as the other side of a wall, about 1.7 mm · the scans allow
+  0.8 to 6.6 mm", and the placement is a guess ("wall thickness open"). The field **Wall thickness** (mm,
+  empty = "found by Align") takes the measured one and **Place Again** aligns with it; then the line
+  says "3.0 mm wall, your thickness". Say "the thickness you gave", never "typed", "known" or "caliper".
+  A wall whose range was never worked out (placed by an older version) is "wall thickness not checked".
+- How well the place *along* such a wall is known has a line of its own when it is 0.7 mm or worse: "Along the
+  wall the place is known to about 1.8 mm". It is information, not a doubt: the verdict stays.
 - Fill Holes names its holes by their size in the card, "Hole 4 · 31 mm rim · 5.0 mm across"
   (rim = boundary length, across = diameter), and its note says how to choose: "Click a hole in
   the view (or its row) to fill it or keep it open."

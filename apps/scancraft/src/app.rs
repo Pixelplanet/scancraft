@@ -650,11 +650,11 @@ pub struct AlignPreview {
 }
 
 impl AlignPreview {
-    /// The verdict shown for the proposal: a placement by hand that no fit confirmed, or a weak one
-    /// through a wall, is never Good.
+    /// The verdict shown for the proposal: a guess ([`project_ops::preview_doubt`]: a placement by hand
+    /// that no fit confirmed, one through a wall on weak evidence or of an open thickness) is never Good.
     pub fn verdict(&self) -> scancraft_align::Verdict {
         match crate::alignment::placement_verdict(&self.alignment.quality, self.check.as_ref(), self.shown) {
-            scancraft_align::Verdict::Good if self.hand.is_some() && project_ops::preview_doubt(self).is_some() => scancraft_align::Verdict::Fair,
+            scancraft_align::Verdict::Good if project_ops::preview_doubt(self).is_some() => scancraft_align::Verdict::Fair,
             v => v,
         }
     }
@@ -930,6 +930,8 @@ pub struct ScanCraftApp {
     track_files: std::cell::RefCell<Option<track_again_ops::FilesSeen>>,
     /// Align All or Refine All waiting for Accept / Reject.
     pub poses_preview: Option<PosesPreview>,
+    /// What is typed under "Wall thickness" for a placement through a wall (`wall_field.rs`).
+    pub wall_field: crate::wall_field::WallField,
     /// Auto Orient's candidate project frame waiting for Accept / Reject.
     pub orient_preview: Option<OrientPreview>,
     pub picking: Option<PairPicking>,
@@ -1341,6 +1343,7 @@ impl ScanCraftApp {
             recovering: None,
             track_files: Default::default(),
             poses_preview: None,
+            wall_field: Default::default(),
             orient_preview: None,
             picking: None,
             datum_picking: None,
@@ -11052,7 +11055,7 @@ pub(crate) mod tests {
     #[test]
     fn a_clear_result_has_no_ambiguity_flag_and_keeps_good() {
         let q = Quality { overlap: 0.4, rmse_mm: 0.3, visibility_conflict: 0.01, inliers: 5000, slide_mm: 2.0, ..Quality::NONE };
-        let check = |ambiguity| AlignCheck { reverse: q, agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, consistent: false, runs: 3, agreeing: 3, object_only: true, ambiguity, through_wall: None };
+        let check = |ambiguity| AlignCheck { reverse: q, agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, consistent: false, runs: 3, agreeing: 3, object_only: true, ambiguity, through_wall: None, on_guess: false };
         assert_eq!(alignment::checked_verdict(&q, Some(&check(None))), Verdict::Good);
         let rival = crate::model::AlignAmbiguity { ratio: 0.87, rival: Alignment { transform: Transform::default(), quality: q }, agreement: scancraft_align::Agreement { rotation_deg: 180.0, offset_mm: 40.0 }, before: false };
         assert_eq!(alignment::checked_verdict(&q, Some(&check(Some(rival)))), Verdict::Fair);
@@ -11073,7 +11076,7 @@ pub(crate) mod tests {
             .enumerate()
             .map(|(i, t)| AlignOption {
                 alignment: Alignment { transform: *t, quality: q(0.3 + 0.1 * i as f32) },
-                check: AlignCheck { reverse: q(0.3), agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, consistent: false, runs: 6, agreeing: 6 - 2 * i, object_only: true, ambiguity: Some(amb), through_wall: None },
+                check: AlignCheck { reverse: q(0.3), agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, consistent: false, runs: 6, agreeing: 6 - 2 * i, object_only: true, ambiguity: Some(amb), through_wall: None, on_guess: false },
                 score_ratio: 1.0 - 0.1 * i as f32,
                 symmetry: (i > 0).then_some(scancraft_align::Symmetry::SecondAxis),
             })
@@ -11503,13 +11506,13 @@ pub(crate) mod tests {
     }
 
     fn wall(supporting: usize, fraction: f32) -> scancraft_align::ThroughWall {
-        scancraft_align::ThroughWall { thickness_mm: 3.7, spread_mm: 0.1, fraction, reverse_fraction: fraction, supporting, tried: 3 }
+        scancraft_align::ThroughWall { thickness_mm: 3.7, spread_mm: 0.1, fraction, reverse_fraction: fraction, supporting, tried: 3, range_mm: Some((3.4, 4.0)), given_mm: None, between_mm: None, sideways_mm: None }
     }
 
     /// An Align Pass preview of pass 2 found through a 3.7 mm wall.
     fn through_wall_preview(app: &mut ScanCraftApp, wall: scancraft_align::ThroughWall, quality: Quality) {
         let fit = Alignment { transform: rt(glam::Quat::IDENTITY, Vec3::new(1.0, 0.0, 0.0)), quality };
-        let check = AlignCheck { reverse: quality, agreement: None, consistency: scancraft_align::Consistency::BothDirections, reverse_check: None, consistent: true, runs: 6, agreeing: 2, object_only: true, ambiguity: None, through_wall: Some(wall) };
+        let check = AlignCheck { reverse: quality, agreement: None, consistency: scancraft_align::Consistency::BothDirections, reverse_check: None, consistent: true, runs: 6, agreeing: 2, object_only: true, ambiguity: None, through_wall: Some(wall), on_guess: false };
         app.align_preview = None;
         app.show_preview(2, AlignMethod::Auto, fit, Some(check), Vec::new(), "found through the wall".into());
     }
@@ -11626,7 +11629,77 @@ pub(crate) mod tests {
         let (own, below) = (pass_state(&app, 2), pass_state(&app, 3));
         assert_eq!(own.label(), "Aligned · align all · weak match through a wall");
         assert!(below.label().ends_with("hangs on a weak wall placement"), "{}", below.label());
-        assert_eq!(below.doubt().map(|d| d.headline_for(below.wall().is_some())), Some("Hangs on a pass placed through a wall on weak evidence · not a confident result".to_string()));
+        assert_eq!(below.doubt().map(|d| d.headline_for(below.wall().as_ref())), Some("Hangs on a pass placed through a wall on weak evidence · not a confident result".to_string()));
+    }
+
+    /// The faces of a gently bent wall belong together, but the scans leave its thickness open: a guess
+    /// that says so, in Align Pass, in Align All and for the passes that hang on it.
+    #[test]
+    fn an_open_wall_thickness_is_a_guess_everywhere() {
+        let open = scancraft_align::ThroughWall { thickness_mm: 1.7, range_mm: Some((0.8, 6.7)), ..wall(3, 0.98) };
+        assert!(open.solid(), "premise: found with all thicknesses, the faces paired");
+        let (mut app, _) = app_with_placements();
+        through_wall_preview(&mut app, open, good_fit());
+        assert_eq!((app.align_preview.as_ref().map(|p| p.verdict()), app.tone), (Some(Verdict::Fair), Tone::Warning));
+        app.accept_preview();
+        let state = pass_state(&app, 2);
+        assert!(state.doubt().is_some_and(|d| d.weak_wall), "{state:?}");
+        assert_eq!(state.verdict(), Some(Verdict::Fair));
+        assert!(state.label().ends_with("wall thickness open"), "{}", state.label());
+        assert!(app.tone == Tone::Warning && app.status.contains("a wall whose thickness the scans leave open, not a confident result"), "{}", app.status);
+
+        let through = |w: scancraft_align::ThroughWall| {
+            let mut o = ambiguous_outcome();
+            for p in &mut o.placements {
+                (p.ambiguity, p.rival) = (None, None);
+                p.through_wall = (p.id == 2).then_some(w);
+            }
+            o
+        };
+        let mut app = app_for_outcome();
+        let o = through(open);
+        let verdicts: Vec<Option<Verdict>> = [2, 3, 4].map(|id| o.verdict_of(o.placements.iter().find(|p| p.id == id).unwrap())).to_vec();
+        assert_eq!(verdicts, [Some(Verdict::Fair), Some(Verdict::Fair), Some(Verdict::Good)], "pass 3 hangs on pass 2, pass 4 on the reference");
+        app.show_align_all(o);
+        assert!(app.tone == Tone::Warning && app.status.contains("Pass 2 (wall of about 1.7 mm, 0.8 to 6.7 mm possible) · measure the wall"), "{}", app.status);
+        app.accept_poses();
+        assert!(app.status.contains("Pass 2 is placed through a wall whose thickness the scans leave open"), "{}", app.status);
+        assert!(app.status.contains("Pass 3 hangs on a pass placed through a wall"), "{}", app.status);
+        assert_eq!([2, 3, 4].map(|id| pass_state(&app, id).verdict()), [Some(Verdict::Fair), Some(Verdict::Fair), Some(Verdict::Good)]);
+
+        // The thickness given, and the scans allow it: as sure as the rest of the evidence.
+        let given = scancraft_align::ThroughWall { thickness_mm: 3.0, given_mm: Some(3.0), ..open };
+        let mut app = app_for_outcome();
+        propose(&mut app, through(given));
+        app.accept_poses();
+        assert_eq!([2, 3].map(|id| pass_state(&app, id).doubt()), [None, None]);
+        // They do not: still a guess, and it says why.
+        let wrong = scancraft_align::ThroughWall { thickness_mm: 7.8, given_mm: Some(7.8), ..open };
+        let (mut app, _) = app_with_placements();
+        through_wall_preview(&mut app, wrong, good_fit());
+        app.accept_preview();
+        assert_eq!(pass_state(&app, 2).doubt().map(|d| d.headline_for(Some(&wrong))), Some("The scans do not fit the thickness you gave · not a confident result".to_string()));
+    }
+
+    /// With more passes placed the others may hang on the pass and would hold it where it is: all are
+    /// placed again then. (The job itself finds nothing in these lines of points.)
+    #[test]
+    fn a_wall_thickness_for_a_pass_others_hang_on_aligns_all_passes() {
+        let given = scancraft_align::ThroughWall { thickness_mm: 3.0, given_mm: Some(3.0), range_mm: Some((0.8, 6.7)), ..wall(3, 0.98) };
+        for (others, what) in [(1, "Aligning Pass 2"), (3, "Aligning all 4 passes")] {
+            let mut app = app();
+            add_pass(&mut app, 1, AlignState::Reference);
+            add_pass(&mut app, 2, AlignState::Aligned { method: AlignMethod::Auto, quality: None, doubt: None, check: None, wall: Some(given) });
+            for id in 3..others + 2 {
+                add_pass(&mut app, id, AlignState::aligned(AlignMethod::AllPasses, None));
+            }
+            app.selection = Some(Node::Pass(2));
+            assert_eq!(app.type_wall_thickness("3"), Err("Placed with this thickness already"));
+            assert_eq!(app.type_wall_thickness("3.7"), Ok(()));
+            assert_eq!(app.busy.as_deref(), Some(what));
+            assert_eq!(app.type_wall_thickness("4"), Err("Another operation is running"));
+            finish_job(&mut app);
+        }
     }
 
     /// The Align All card's wall line follows the placement shown: gone once the rival is shown.
@@ -11634,7 +11707,7 @@ pub(crate) mod tests {
     fn the_align_all_card_names_a_wall_only_while_the_placement_through_it_is_shown() {
         let mut o = outcome_with_a_rival();
         o.placements[1].through_wall = Some(wall(3, 0.98));
-        let line = |o: &alignment::AlignAllOutcome| crate::ui_panels::placement_wall_line(&o.placements[1]);
+        let line = |o: &alignment::AlignAllOutcome| o.placements[1].shown_wall().map(|w| crate::wall_field::through_wall_line(&w));
         assert_eq!(line(&o), Some("Placed as the other side of a 3.7 mm wall".to_string()));
         assert!(o.switch(2).is_some());
         assert_eq!(line(&o), None, "the rival is an ordinary pose");
@@ -11693,7 +11766,7 @@ pub(crate) mod tests {
         assert_eq!(app.tone, Tone::Success, "{}", app.status);
         // Align Pass with a clear best.
         ambiguous(&mut app);
-        let clear = AlignCheck { reverse: good_fit(), agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, consistent: false, runs: 6, agreeing: 6, object_only: true, ambiguity: None, through_wall: None };
+        let clear = AlignCheck { reverse: good_fit(), agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, consistent: false, runs: 6, agreeing: 6, object_only: true, ambiguity: None, through_wall: None, on_guess: false };
         app.show_preview(2, AlignMethod::Auto, fit, Some(clear), Vec::new(), "found".into());
         app.accept_preview();
         assert_eq!(pass_state(&app, 2).doubt(), None);
@@ -11843,6 +11916,7 @@ pub(crate) mod tests {
             object_only: true,
             ambiguity: None,
             through_wall: None,
+            on_guess: false,
         }
     }
 
