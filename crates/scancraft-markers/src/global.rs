@@ -63,9 +63,11 @@ const JOIN_MIN_CONTEXT: usize = 6;
 /// One candidate pair of map entries that might be the same sticker twice.
 #[derive(Debug, Clone, Copy)]
 struct Candidate {
-    /// Indices into `map.markers`.
-    a: usize,
-    b: usize,
+    /// Ids of the two entries (not list positions: an accepted join removes an entry and
+    /// shifts every later position — review map-code-2, 2026-12-24, 'the len is 11 but the
+    /// index is 11').
+    a: u32,
+    b: u32,
     /// Distance between the entries, mm (nearest first).
     d: f32,
 }
@@ -116,9 +118,17 @@ pub fn join_doubles(map: &mut MarkerMap, frames: &mut [FrameObservation], min_ob
             log::info!("marker map: join trials bounded at {JOIN_MAX_TRIALS}, {} candidates left", n_cands - trials);
             break;
         }
-        // The pair may have been joined already through an earlier accepted candidate.
-        let (ia, ib) = (map.markers[cand.a].id, map.markers[cand.b].id);
+        // The pair may have been joined already through an earlier accepted candidate (an
+        // accepted join removes an entry; the ids are looked up fresh every round — review
+        // map-code-2: list positions went stale and panicked with two or more doubles).
+        let (ia, ib) = (cand.a, cand.b);
         if map.get(ia).is_none() || map.get(ib).is_none() {
+            continue;
+        }
+        // Never seen together, re-checked against the frames as they are now: an earlier
+        // accepted join re-pointed observations, so a pair that looked disjoint before can now
+        // share a frame (review map-code-2: re-check after each accepted join).
+        if seen_together(frames, ia, ib) {
             continue;
         }
         trials += 1;
@@ -157,9 +167,32 @@ pub fn join_doubles(map: &mut MarkerMap, frames: &mut [FrameObservation], min_ob
     joined
 }
 
+/// Whether two entries were seen together in one frame (never the same sticker, however
+/// close). Ids, order-independent.
+fn seen_together(frames: &[FrameObservation], a: u32, b: u32) -> bool {
+    let (lo, hi) = (a.min(b), a.max(b));
+    frames.iter().any(|f| {
+        let mut has_lo = false;
+        let mut has_hi = false;
+        for &(id, _) in &f.markers {
+            if id == lo {
+                has_lo = true;
+            } else if id == hi {
+                has_hi = true;
+            }
+            if has_lo && has_hi {
+                return true;
+            }
+        }
+        false
+    })
+}
+
 /// The candidate pairs of `map`: up to [`JOIN_CANDIDATE_MM`] apart, diameters within
 /// [`JOIN_DIAMETER_RATIO`], never seen together in one frame (also not through a chain of
 /// candidates: two entries seen together are two real stickers, however close), nearest first.
+/// Candidates hold marker **ids**, not list positions (review map-code-2: an accepted join
+/// removes an entry and shifts every later position).
 fn candidates(map: &MarkerMap, frames: &[FrameObservation]) -> Vec<Candidate> {
     // (a, b) seen together in one frame: never the same sticker.
     let mut together: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
@@ -187,13 +220,14 @@ fn candidates(map: &MarkerMap, frames: &[FrameObservation]) -> Vec<Candidate> {
             if together.contains(&(ia, ib)) {
                 continue;
             }
-            cands.push(Candidate { a, b, d });
+            cands.push(Candidate { a: ma.id, b: mb.id, d });
         }
     }
     cands.sort_by(|x, y| x.d.total_cmp(&y.d));
     // Through a group: if a chain a-b, b-c is candidate but a and c were seen together, the
     // chain must not join all three. Keep the union-find check here so the trial loop sees only
     // consistent candidates; the trial loop re-checks ids because accepted joins change the map.
+    let id_of: HashMap<u32, usize> = map.markers.iter().enumerate().map(|(i, m)| (m.id, i)).collect();
     let mut parent: Vec<usize> = (0..map.markers.len()).collect();
     fn find(parent: &mut Vec<usize>, mut x: usize) -> usize {
         while parent[x] != x {
@@ -204,7 +238,8 @@ fn candidates(map: &MarkerMap, frames: &[FrameObservation]) -> Vec<Candidate> {
     }
     let mut kept: Vec<Candidate> = Vec::new();
     for c in cands {
-        let (ra, rb) = (find(&mut parent, c.a), find(&mut parent, c.b));
+        let (Some(&ia), Some(&ib)) = (id_of.get(&c.a), id_of.get(&c.b)) else { continue };
+        let (ra, rb) = (find(&mut parent, ia), find(&mut parent, ib));
         if ra == rb {
             continue;
         }
@@ -783,7 +818,7 @@ mod tests {
                 let cands = candidates(&map, &frames);
                 assert!(!cands.is_empty(), "no candidate for a double {d} mm apart");
                 let c = cands[0];
-                let (ia, ib) = (map.markers[c.a].id, map.markers[c.b].id);
+                let (ia, ib) = (c.a, c.b);
                 let (sub_map, sub_frames) = trial_subset(&map, &frames, ia, ib);
                 let mut bm = sub_map.clone();
                 let mut bf = sub_frames.clone();
@@ -806,7 +841,7 @@ mod tests {
                 let cands = candidates(&map, &frames);
                 assert!(!cands.is_empty(), "no candidate for neighbours {gap} mm apart");
                 let c = cands[0];
-                let (ia, ib) = (map.markers[c.a].id, map.markers[c.b].id);
+                let (ia, ib) = (c.a, c.b);
                 let (sub_map, sub_frames) = trial_subset(&map, &frames, ia, ib);
                 let mut bm = sub_map.clone();
                 let mut bf = sub_frames.clone();
@@ -1103,6 +1138,149 @@ mod tests {
         assert_eq!(removed2, 1, "the few-observations entry is removed");
         assert!(!map2.markers.iter().any(|m| m.id == w), "the weak entry is gone");
         assert!(map2.markers.iter().any(|m| m.id == g), "the good entry stays");
+    }
+
+
+    // ------------------------------------------------------ review step 3 (2026-12-24)
+
+    /// A scene with `n_doubles` stickers each entered twice, `double_mm` apart, plus `n` true
+    /// stickers. Each double's two entries are seen in disjoint halves of the frames (never
+    /// together). `doubles_last`: the double entries are added after all other entries (list
+    /// positions at the end) or interleaved. Returns (map, frames, truth, double ids).
+    fn scene_with_many_doubles(
+        seed: u64,
+        n: usize,
+        n_doubles: usize,
+        n_frames: u64,
+        noise_mm: f32,
+        double_mm: f32,
+        doubles_last: bool,
+    ) -> (MarkerMap, Vec<FrameObservation>, Vec<Vec3>, Vec<u32>) {
+        let truth = constellation(seed, n);
+        let mut rng = Lcg(seed ^ 0x5eed);
+        let mut noise = || Vec3::new(rng.next_f32() - 0.5, rng.next_f32() - 0.5, rng.next_f32() - 0.5) * (2.0 * noise_mm);
+        let mut map = MarkerMap::new();
+        let mut double_ids = Vec::new();
+        // First entries of the doubled stickers (0..n_doubles), drifted by half the distance.
+        for (i, p) in truth.iter().enumerate() {
+            let off = if i < n_doubles { 0.5 * double_mm } else { 0.3 };
+            map.add(*p + Vec3::new(off, 0.0, 0.0) + noise() * 0.5, 6.0);
+        }
+        // The second entries. With `doubles_last` they come after every other entry (the list
+        // positions the stale-index panic needed); otherwise right after their first entry.
+        let mut second_entries: Vec<(usize, u32)> = Vec::new();
+        for i in 0..n_doubles {
+            let id = map.add(truth[i] + Vec3::new(-0.5 * double_mm, 0.0, 0.0) + noise() * 0.5, 6.0);
+            double_ids.push(id);
+            second_entries.push((i, id));
+        }
+        if !doubles_last {
+            // Rebuild interleaved: first entry, its double, next entry, ... (ids re-dealt).
+            let mut map2 = MarkerMap::new();
+            let mut new_double_ids = Vec::new();
+            for (i, p) in truth.iter().enumerate() {
+                let off = if i < n_doubles { 0.5 * double_mm } else { 0.3 };
+                map2.add(*p + Vec3::new(off, 0.0, 0.0), 6.0);
+                if i < n_doubles {
+                    let id = map2.add(truth[i] + Vec3::new(-0.5 * double_mm, 0.0, 0.0), 6.0);
+                    new_double_ids.push(id);
+                }
+            }
+            for m in map2.markers.iter_mut() {
+                m.observations = 6;
+            }
+            // Frames below reference ids by INDEX of the truth sticker; rebuild them for map2.
+            let mut frames = Vec::new();
+            for f in 0..n_frames {
+                let t = f as f32 * 0.05;
+                let tf = pose(0.02 * t, 0.01 * t, 0.03 * t, Vec3::new(t, 0.5 * t, 0.0));
+                let inv = tf.inverse();
+                let mut markers = Vec::new();
+                for (i, p) in truth.iter().enumerate() {
+                    if i < n_doubles {
+                        // First entry early, the double late: never in the same frame. The ids
+                        // in map2: first entry of sticker i has id 2*i, its double 2*i+1.
+                        let id = if f < n_frames / 2 { (2 * i) as u32 } else { (2 * i + 1) as u32 };
+                        markers.push((id, inv.transform_point3(*p) + noise()));
+                        continue;
+                    }
+                    if (i as u64 + f) % 4 == 0 {
+                        continue;
+                    }
+                    // Id of sticker i in map2: 2*n_doubles + (i - n_doubles).
+                    let id = (2 * n_doubles + (i - n_doubles)) as u32;
+                    markers.push((id, inv.transform_point3(*p) + noise()));
+                }
+                frames.push(FrameObservation { frame_index: f, pose: tf, markers });
+            }
+            return (map2, frames, truth, new_double_ids);
+        }
+        for m in map.markers.iter_mut() {
+            m.observations = 6;
+        }
+        let mut frames = Vec::new();
+        for f in 0..n_frames {
+            let t = f as f32 * 0.05;
+            let tf = pose(0.02 * t, 0.01 * t, 0.03 * t, Vec3::new(t, 0.5 * t, 0.0));
+            let inv = tf.inverse();
+            let mut markers = Vec::new();
+            for (i, p) in truth.iter().enumerate() {
+                if i < n_doubles {
+                    let id = if f < n_frames / 2 { i as u32 } else { double_ids[i] };
+                    markers.push((id, inv.transform_point3(*p) + noise()));
+                    continue;
+                }
+                if (i as u64 + f) % 4 == 0 {
+                    continue;
+                }
+                markers.push((i as u32, inv.transform_point3(*p) + noise()));
+            }
+            frames.push(FrameObservation { frame_index: f, pose: tf, markers });
+        }
+        let _ = second_entries;
+        (map, frames, truth, double_ids)
+    }
+
+    /// map-code-2 (high): two or more doubles in one map panicked the join — the first accepted
+    /// join removes an entry and the next candidate still used the old list positions ('the len
+    /// is 11 but the index is 11'). The app crashed when the capture was stopped, with the
+    /// observations already taken out. With ids instead of positions and a skip when one id is
+    /// gone, 2, 3 and 4 doubles all join, in every list position, without a panic.
+    #[test]
+    fn many_doubles_join_without_a_stale_index_panic() {
+        for &n_doubles in &[2usize, 3, 4] {
+            for &doubles_last in &[true, false] {
+                for seed in 41..45u64 {
+                    let (mut map, mut frames, truth, double_ids) =
+                        scene_with_many_doubles(seed, 10, n_doubles, 24, 0.05, 6.0, doubles_last);
+                    let before = map.len();
+                    // Must not panic (the old code panicked here with 2+ doubles last in the
+                    // list) and must join every double.
+                    let report = refine_map(&mut map, &mut frames, 2, 50);
+                    assert_eq!(
+                        report.joined, n_doubles,
+                        "{n_doubles} doubles (last={doubles_last}, seed={seed}): joined {} of {n_doubles}: {report:?}",
+                        report.joined
+                    );
+                    assert_eq!(map.len(), before - n_doubles, "one entry per sticker");
+                    for id in &double_ids {
+                        // Each double id is either kept (most observations) or joined away;
+                        // what must not remain is two entries for one sticker.
+                        let _ = id;
+                    }
+                    // No frame names one id twice.
+                    for f in &frames {
+                        let mut ids: Vec<u32> = f.markers.iter().map(|(id, _)| *id).collect();
+                        ids.sort_unstable();
+                        ids.dedup();
+                        assert_eq!(ids.len(), f.markers.len(), "frame {} names one id twice", f.frame_index);
+                    }
+                    // The kept entries sit near their true stickers (distances, the frame free).
+                    let worst = worst_distance_error(&map, &truth);
+                    assert!(worst < 1.0, "{n_doubles} doubles (last={doubles_last}, seed={seed}): worst distance error {worst:.2} mm");
+                }
+            }
+        }
     }
 
 }
