@@ -267,6 +267,34 @@ fn frames_kept(app: &ScanCraftApp) -> Vec<(u32, usize, Vec<u64>, bool)> {
         .collect()
 }
 
+/// Settings a later version wrote stay in the project file as they are, but not in the place of
+/// what Track Again tracked the pass with: opened again, the pass would be read as another one.
+#[test]
+fn a_replaced_pass_is_saved_with_the_settings_of_its_run() {
+    let dir = temp_dir("combined-kept-config");
+    let folder = dir.join("Bracket");
+    let mut app = small(&dir);
+    let id = capture_pass(&mut app, features(), 12);
+    recorded(&app, id);
+    app.passes[0].meta.kept_config = vec![("accuracy".into(), "later_detail".into()), ("later_setting".into(), 7.into())];
+    saved(&mut app, &folder);
+    assert_eq!(field(&folder, 0, "scan_config")["accuracy"], "later_detail");
+    app.open_track_again(id);
+    app.track_again.as_mut().unwrap().options.accuracy = scancraft_driver::AccuracyPreset::FastPreview;
+    app.run_track_again();
+    wait_for_jobs(&mut app, JOB);
+    app.replace_with_tracked();
+    saved(&mut app, &folder);
+    let config = field(&folder, 0, "scan_config");
+    let detail: Option<scancraft_driver::AccuracyPreset> = serde_json::from_value(config["accuracy"].clone()).ok();
+    assert_eq!((detail, config["later_setting"].as_u64()), (Some(scancraft_driver::AccuracyPreset::FastPreview), Some(7)), "{config}");
+    app.undo();
+    saved(&mut app, &folder);
+    assert_eq!(field(&folder, 0, "scan_config")["accuracy"], "later_detail", "Undo");
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Captures and Track Again as steps of one history: scanned, continued, replaced, continued again.
 /// Every state comes back with its own frames, step by step and in one jump.
 #[test]

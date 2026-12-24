@@ -840,6 +840,13 @@ impl TrackResult {
             marker_line_pieces: fresh.marker_line_pieces,
             table_cut: None,
             object_set: false,
+            // (Values a later version wrote: not in place of those of this run.)
+            kept_config: old
+                .kept_config
+                .iter()
+                .filter(|(k, _)| !["tracking", "accuracy", "turntable_mode"].contains(&k.as_str()))
+                .cloned()
+                .collect(),
             ..old.clone()
         }
     }
