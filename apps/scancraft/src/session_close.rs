@@ -74,7 +74,7 @@
 //! without the question, however the close was asked for.
 
 use crate::model::{Connection, SharedDevice};
-use scancraft_driver::{DriverError, ScannerDevice};
+use scancraft_driver::DriverError;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -342,10 +342,15 @@ pub struct RunningStop {
 }
 
 impl RunningStop {
-    /// Ends whatever `dev` streams and disconnects it. The first call sends the whole stop
-    /// sequence. When it does not get through, the disconnect is the one more try, else it finds
-    /// nothing to do; after a stop that failed just before, it is the only one.
-    pub async fn disconnect(&self, dev: &mut dyn ScannerDevice) {
+    /// Ends whatever `device` streams and disconnects it, once the stops asked for before this one
+    /// are done. The first call sends the whole stop sequence. When it does not get through, the
+    /// disconnect is the one more try, else it finds nothing to do; after a stop that failed just
+    /// before, it is the only one.
+    pub async fn disconnect(&self, device: &SharedDevice) {
+        while lock(&self.report.shared.running).iter().any(|id| *id < self.id) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut dev = device.lock().await;
         let failed_before = lock(&self.report.shared.unconfirmed).as_ref() == Some(&self.report.scanner);
         if !failed_before {
             match dev.stop_scan().await {
@@ -403,7 +408,7 @@ impl QuitStop {
         let all = async {
             first.await;
             if let Some((device, stop)) = scanner {
-                stop.disconnect(&mut **device.lock().await).await;
+                stop.disconnect(&device).await;
             }
             while !lock(&shared.running).is_empty() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -522,8 +527,10 @@ impl KeepAwake {
                 if before == 0 {
                     log::warn!("Windows did not take the request to {}", if on { "stay awake" } else { "sleep again" });
                 }
+                log::info!("scanner {}: Windows may {}", if on { "in use" } else { "idle" }, if on { "not go to sleep by itself" } else { "sleep again" });
             }
-            log::info!("scanner {}: the PC may {}", if on { "in use" } else { "idle" }, if on { "not go to sleep by itself" } else { "sleep again" });
+            #[cfg(not(windows))]
+            let _ = on;
         })
     }
 

@@ -1835,7 +1835,7 @@ impl ScanCraftApp {
             let tx = self.dev_tx.clone();
             let stop = self.stops.begin(&conn);
             let handle = self.rt.spawn(async move {
-                stop.disconnect(&mut **conn.device.lock().await).await;
+                stop.disconnect(&conn.device).await;
                 drop(stop);
                 let _ = tx.send(DeviceEvent::Disconnected).await;
             });
@@ -1891,12 +1891,13 @@ impl ScanCraftApp {
                     let _ = tx.send(DeviceEvent::PreviewStarted(rx)).await;
                 }
                 Err(e) => {
-                    // A start that was called off has nothing to say.
+                    // A start that was called off has nothing to say, and the stop that called
+                    // it off comes next.
                     if !cancel.load(Ordering::SeqCst) {
                         let _ = tx.send(DeviceEvent::PreviewFailed(e.to_string())).await;
+                        // Tries a stop the failed start still owes once more; else sends nothing.
+                        report.begin().done(dev.stop_preview().await);
                     }
-                    // Tries a stop the failed start still owes once more; else nothing is sent.
-                    report.begin().done(dev.stop_preview().await);
                 }
             }
         });
@@ -2561,12 +2562,13 @@ impl ScanCraftApp {
                 }
                 Err(e) => {
                     let _ = dev.set_recording(None);
-                    // A start the user stopped has not failed: its stop says how it ended.
+                    // A start the user stopped has not failed: its stop, which comes next, says
+                    // how it ended.
                     if !stop_early.load(Ordering::SeqCst) {
                         let _ = tx.send(DeviceEvent::ScanFailed(e.to_string())).await;
+                        // Tries a stop the failed start still owes once more; else sends nothing.
+                        report.begin().done(dev.stop_scan().await);
                     }
-                    // Tries a stop the failed start still owes once more; else nothing is sent.
-                    report.begin().done(dev.stop_scan().await);
                 }
             }
         });
