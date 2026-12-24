@@ -89,16 +89,24 @@ impl Default for PairSettings {
 /// How two frames look at one relative pose.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Look {
-    /// Points of either frame the other one could judge, and those it saw through.
+    /// Points of either frame the other one's free-space view could judge, and those it saw through.
     pub judged: [usize; 2],
     pub through: [usize; 2],
+    /// Points of either frame covered by the other's view or measured registration surface.
+    pub covered: [usize; 2],
 }
 
 impl Look {
-    /// The larger share of the two directions.
+    /// The larger share of the two directions (ignoring tiny free-space samples).
     pub fn conflict(&self) -> f64 {
         (0..2)
-            .map(|k| self.through[k] as f64 / self.judged[k].max(1) as f64)
+            .map(|k| {
+                if self.judged[k] < 30 || self.through[k] < 2 {
+                    0.0
+                } else {
+                    self.through[k] as f64 / self.judged[k] as f64
+                }
+            })
             .fold(0.0, f64::max)
     }
 
@@ -107,6 +115,10 @@ impl Look {
             self.through[0] + self.through[1],
             self.judged[0] + self.judged[1],
         )
+    }
+
+    pub fn total_covered(&self) -> usize {
+        self.covered[0] + self.covered[1]
     }
 }
 
@@ -371,6 +383,7 @@ fn judge(
     each.clear();
     let (gate, cut) = s.rounds.last().map_or((3.0, 0.8), |r| (r.0, r.1));
     let back = rel.inverse();
+    let use_covers = a.sparse_view || b.sparse_view;
     let mut look = Look::default();
     let (mut fits, mut expected) = (0.0, 0usize);
     for (k, (from, to, pose)) in [(a, b, *rel), (b, a, back)].into_iter().enumerate() {
@@ -381,16 +394,13 @@ fn judge(
             let sight = to.sight(p, n, &s.margin);
             look.judged[k] += usize::from(sight != Sight::Unknown);
             look.through[k] += usize::from(sight == Sight::Through);
-            // Without a view only the partners themselves tell where the overlap is.
-            if sight == Sight::Unknown && to.view.is_some() {
+            let covered = sight != Sight::Unknown || (use_covers && to.covers(p, n, &s.margin));
+            look.covered[k] += usize::from(covered);
+            if !covered {
                 each.push(-1.0);
                 continue;
             }
             let near = to.near.nearest(p, gate);
-            if near.is_none() && sight == Sight::Unknown {
-                each.push(-1.0);
-                continue;
-            }
             expected += 1;
             let fit = near.map_or(0.0, |(_, j)| {
                 let m = to.normals[j];

@@ -1011,3 +1011,83 @@ fn a_hold_out_that_hides_every_frame_proves_nothing() {
     let h = h.expect("not cancelled");
     assert!(h.short.links == 0 && !h.better(&s), "{h:?}");
 }
+
+#[test]
+fn dense_pass_with_sparse_views_checks_most_frames() {
+    use rayon::prelude::*;
+    use scancraft_core::DepthMap;
+    use scancraft_slam::FreeSpaceView;
+
+    let shape = bracket();
+    let cam = PICTURE;
+    let n = 1000usize;
+    let truth: Vec<Pose> = (0..n)
+        .map(|i| {
+            orbit(
+                CENTRE,
+                300.0,
+                390.0 * i as f64 / n as f64,
+                32.0 + 8.0 * (i as f64 * 0.04).sin(),
+            )
+        })
+        .collect();
+    // Apply a small smooth drift and punch scattered 3% depth dropouts into the depth maps so
+    // the conservative 12x12 FreeSpaceView erodes to < 5% valid cells, mimicking real captures.
+    let frames: Vec<KeyframeData> = truth
+        .par_iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let mut d = depth(&|q| shape.sdf(q), p, cam);
+            let drifted = motion(CENTRE, 0.004 * i as f64, DVec3::new(0.01 * i as f64, 0.0, 0.0))
+                .then(p);
+            let mut kf = store(i as u64, &d, &drifted, 2);
+            // Replace view with one made from a depth map with 3% scattered zero dropouts.
+            let mut seed = (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            for raw in &mut d.data {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                if *raw != 0 && (seed % 100) < 3 {
+                    *raw = 0;
+                }
+            }
+            let k = d.intrinsics.expect("intrinsics");
+            kf.view = FreeSpaceView::from_depth(
+                &DepthMap::new(d.width, d.height, d.scale_mm, d.data).with_intrinsics(k),
+                2,
+            );
+            kf
+        })
+        .collect();
+    let report = check(&frames, &Settings::default());
+    let not_checked: usize = report
+        .groups
+        .iter()
+        .filter(|g| matches!(g.verdict, Verdict::NotChecked(_)))
+        .map(|g| g.frames.len())
+        .sum();
+    let after = report.apply(&frames);
+    let before_w = worst(&frames, &truth);
+    let after_w = worst(&after, &truth);
+    eprintln!(
+        "dense_pass: {:?}, moved={}, not_checked={not_checked}/{n}, groups={}, before={before_w:?}, after={after_w:?}",
+        report.decision,
+        report.moved,
+        report.groups.len(),
+    );
+    assert_eq!(report.decision, Decision::Changed);
+    assert!(report.moved);
+    assert!(
+        not_checked * 10 <= n,
+        "too many not-checked frames: {not_checked}/{n}"
+    );
+    assert!(
+        report.groups.len() <= 20,
+        "too many fragmented groups: {}",
+        report.groups.len()
+    );
+    assert!(
+        after_w.0 < before_w.0 * 0.5 && after_w.1 < before_w.1 * 0.5,
+        "drift not removed: before={before_w:?}, after={after_w:?}"
+    );
+}

@@ -201,15 +201,15 @@ struct Pass<'a> {
 /// How much of frame `a` lies where `b` could measure surface, 0..=1.
 fn overlap(a: &Frame, b: &Frame, rel: &Pose, s: &Settings) -> f64 {
     let (turn, shift) = (rel.q.as_quat(), rel.t.as_vec3());
+    let use_covers = a.sparse_view || b.sparse_view;
     let step = a.points.len().div_ceil(80).max(1);
     let (mut shared, mut all) = (0usize, 0usize);
     for k in (0..a.points.len()).step_by(step) {
+        let q = turn * a.points[k] + shift;
+        let n = turn * a.normals[k];
         shared += usize::from(
-            b.sight(
-                turn * a.points[k] + shift,
-                turn * a.normals[k],
-                &s.pair.margin,
-            ) != Sight::Unknown,
+            b.sight(q, n, &s.pair.margin) != Sight::Unknown
+                || (use_covers && b.covers(q, n, &s.pair.margin)),
         );
         all += 1;
     }
@@ -336,10 +336,12 @@ impl Pass<'_> {
         let mut e = Evidence::default();
         for (l, quality) in looks {
             let (through, judged) = l.total();
+            let fit_judged = l.total_covered();
             e.pairs += 1;
             e.through += through;
             e.judged += judged;
-            e.fits += quality * judged as f64;
+            e.fit_judged += fit_judged;
+            e.fits += quality * fit_judged as f64;
         }
         e
     }
@@ -411,7 +413,7 @@ impl Pass<'_> {
             for p in &mut places {
                 let e = &p.evidence;
                 let poor = e.quality() < self.s.carried_quality * usual.quality;
-                p.contradicts |= poor && e.pairs >= 4 && e.judged >= self.s.min_judged;
+                p.contradicts |= poor && e.pairs >= 4 && e.fit_judged >= self.s.min_judged;
             }
         }
         // Fits first (of those that can be judged), then as listed.
@@ -464,6 +466,7 @@ pub(crate) struct Evidence {
     pub pairs: usize,
     pub through: usize,
     pub judged: usize,
+    pub fit_judged: usize,
     pub fits: f64,
 }
 
@@ -473,16 +476,19 @@ impl Evidence {
     }
 
     fn quality(&self) -> f64 {
-        self.fits / self.judged.max(1) as f64
+        self.fits / self.fit_judged.max(1) as f64
     }
 
     fn contradicts(&self, s: &Settings, usual: &Usual) -> bool {
+        let has_free = self.judged >= s.min_judged;
+        let has_fit = self.fit_judged >= s.min_judged;
         let through = self.conflict() - 2.0 * usual.through;
-        self.judged >= s.min_judged
-            && (through > s.contradict_through_alone
-                || self.quality() < s.contradict_quality_alone * usual.quality
-                || (through > s.contradict_through
-                    && self.quality() < s.contradict_quality * usual.quality))
+        (has_free && through > s.contradict_through_alone)
+            || (has_fit && self.quality() < s.contradict_quality_alone * usual.quality)
+            || (has_free
+                && has_fit
+                && through > s.contradict_through
+                && self.quality() < s.contradict_quality * usual.quality)
     }
 }
 
@@ -783,6 +789,7 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
     let mut links: Vec<Link> = Vec::new();
     let mut parts: Vec<Vec<usize>> = Vec::new();
     let mut usual: Option<Usual> = None;
+    let mut frame_q: Vec<f64> = Vec::new();
     // The second round finds the partners the first solution brings together. More follow as long as
     // frames are still being joined: behind a jump each may only be found from the one before.
     let mut done: Vec<(usize, usize)> = Vec::new();
@@ -810,16 +817,30 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
         trace.say(format!("round {round}: {} pairs chosen", pairs.len()));
         let found = pass.register(&poses, &pairs)?;
         trace.say(format!("round {round}: registered"));
-        let limits = usual
-            .get_or_insert_with(|| Usual::of(&pairs, &found))
-            .limits(&s.pair);
+        let u = *usual.get_or_insert_with(|| {
+            let u = Usual::of(&pairs, &found);
+            frame_q = local_quality(n, &pairs, &found, &u, &s.pair);
+            u
+        });
+        let limits = u.limits(&s.pair);
+        let mut poor_fit = 0usize;
         for (&(a, b), pair) in pairs.iter().zip(&found) {
             let Some(pair) = pair else { continue };
-            if pair.look.conflict() > limits.max_through {
+            let q_a = frame_q.get(a).copied().unwrap_or(u.quality);
+            let q_b = frame_q.get(b).copied().unwrap_or(u.quality);
+            let pair_limits = Usual {
+                quality: q_a.min(q_b),
+                ..u
+            }
+            .limits(&s.pair);
+            if pair.quality < pair_limits.min_quality * pair_limits.usual_quality {
+                poor_fit += 1;
+            }
+            if pair.look.conflict() > pair_limits.max_through {
                 doubted.push((a, b));
             }
             counts.ambiguous += usize::from(pair.lead < s.pair.clear_lead);
-            if pair.sound(&limits) {
+            if pair.sound(&pair_limits) {
                 counts.sound += 1;
                 links.push(link_of(pair, a, b));
                 if b == a + 1 {
@@ -832,7 +853,7 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
             "of {} fits: {} few partners, {} poor fit, {} residual, {} seen through, {} rival, {} weak; limits {:.3} {:.4}",
             found.iter().flatten().count(),
             failed(&|p| p.partners < limits.min_partners),
-            failed(&|p| p.quality < limits.min_quality * limits.usual_quality),
+            poor_fit,
             failed(&|p| p.rms_mm > limits.max_rms_mm),
             failed(&|p| p.look.conflict() > limits.max_through),
             failed(&|p| p.lead < limits.clear_lead),
@@ -893,7 +914,8 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
                 if g == largest || parts[largest].len() < 3 {
                     continue;
                 }
-                let places = pass.places(part, &parts[largest], &poses, &usual);
+                let pu = part_usual(part, &frame_q, &usual);
+                let places = pass.places(part, &parts[largest], &poses, &pu);
                 if let Some(motion) = places[0].motion {
                     part.iter().for_each(|&i| poses[i] = motion.then(&poses[i]));
                 }
@@ -949,7 +971,84 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
     }
     let usual = usual.unwrap_or(Usual::NONE);
     trace.say(format!("{usual:?}"));
-    finish(pass, poses, links, parts, counts, usual, trace)
+    finish(pass, poses, links, parts, counts, usual, &frame_q, trace)
+}
+
+/// For each frame `a`, pick its closest pair `(a, b)` with `b > a && b - a <= 8` that turns at
+/// least `2.5°` (so dense passes do not inflate quality with correlated speckle noise); if none
+/// reaches `2.5°`, fall back to the smallest `b - a`.
+fn reference_pairs<'a>(pairs: &[(usize, usize)], found: &'a [Option<Pair>]) -> Vec<(usize, &'a Pair)> {
+    let mut best: BTreeMap<usize, (usize, &'a Pair, bool)> = BTreeMap::new();
+    for (&(a, b), pair) in pairs.iter().zip(found) {
+        if b <= a || b - a > 8 {
+            continue;
+        }
+        let Some(pair) = pair.as_ref() else { continue };
+        let dist = b - a;
+        let is_far = pair.rel.angle_deg() >= 2.5;
+        let replace = match best.get(&a) {
+            None => true,
+            Some(&(cur_dist, _, cur_far)) => {
+                (is_far && !cur_far) || (is_far == cur_far && dist < cur_dist)
+            }
+        };
+        if replace {
+            best.insert(a, (dist, pair, is_far));
+        }
+    }
+    best.into_iter().map(|(a, (_, p, _))| (a, p)).collect()
+}
+
+/// Per-frame local median quality over `[i - 12 ..= i + 12]` using clean reference pairs, clamped
+/// to `[0.80 * usual.quality, usual.quality]`.
+fn local_quality(
+    n: usize,
+    pairs: &[(usize, usize)],
+    found: &[Option<Pair>],
+    usual: &Usual,
+    s: &PairSettings,
+) -> Vec<f64> {
+    let max_through = s.max_through + 2.0 * usual.through;
+    let mut ref_q: Vec<Option<f64>> = vec![None; n];
+    for (a, pair) in reference_pairs(pairs, found) {
+        if a < n && pair.rms_mm <= s.max_rms_mm && pair.look.conflict() <= max_through {
+            ref_q[a] = Some(pair.quality);
+        }
+    }
+    let low = 0.80 * usual.quality;
+    let high = usual.quality;
+    let mut out = vec![usual.quality; n];
+    let mut buf = Vec::with_capacity(25);
+    for (i, slot) in out.iter_mut().enumerate() {
+        buf.clear();
+        let from = i.saturating_sub(12);
+        let to = (i + 12).min(n.saturating_sub(1));
+        for &q in &ref_q[from..=to] {
+            if let Some(q) = q {
+                buf.push(q);
+            }
+        }
+        if buf.len() >= 3 {
+            buf.sort_by(f64::total_cmp);
+            *slot = buf[buf.len() / 2].clamp(low, high);
+        }
+    }
+    out
+}
+
+fn part_usual(part: &[usize], frame_q: &[f64], usual: &Usual) -> Usual {
+    if part.is_empty() || frame_q.is_empty() {
+        return *usual;
+    }
+    let mut v: Vec<f64> = part
+        .iter()
+        .map(|&i| frame_q.get(i).copied().unwrap_or(usual.quality))
+        .collect();
+    v.sort_by(f64::total_cmp);
+    Usual {
+        quality: v[v.len() / 2],
+        ..*usual
+    }
 }
 
 /// What a right pair looks like in this pass, measured on neighbouring frames, so that no limit
@@ -970,11 +1069,9 @@ impl Usual {
 
     /// (If most neighbours were wrong, the pass would give few sound links and be refused.)
     pub fn of(pairs: &[(usize, usize)], found: &[Option<Pair>]) -> Self {
-        let near: Vec<&Pair> = pairs
-            .iter()
-            .zip(found)
-            .filter(|((a, b), _)| b - a == 1)
-            .filter_map(|(_, p)| p.as_ref())
+        let near: Vec<&Pair> = reference_pairs(pairs, found)
+            .into_iter()
+            .map(|(_, p)| p)
             .collect();
         let at = |part: f64, f: &dyn Fn(&Pair) -> f64| {
             let mut v: Vec<f64> = near.iter().map(|p| f(p)).collect();
@@ -1012,6 +1109,7 @@ fn finish(
     parts: Vec<Vec<usize>>,
     counts: LinkCounts,
     usual: Usual,
+    frame_q: &[f64],
     trace: &mut Trace,
 ) -> Result<Report, Cancelled> {
     let s = pass.s;
@@ -1254,16 +1352,17 @@ fn finish(
             continue;
         }
         pass.cancelled()?;
-        let mut places = pass.places(part, &main, &poses, &usual);
+        let pu = part_usual(part, frame_q, &usual);
+        let mut places = pass.places(part, &main, &poses, &pu);
         // Poses that could not be proven may still be right: a group that fits them is not
         // condemned for the main part's own drift.
         let excused = !report.moved
             && largest > s.min_move_mm
             && places.iter().all(|p| p.contradicts)
-            && (pass.places(part, &main, &solved, &usual).iter()).any(|p| !p.contradicts);
+            && (pass.places(part, &main, &solved, &pu).iter()).any(|p| !p.contradicts);
         for p in &places {
             trace.say(format!(
-                "part at {} ({}), as seen from frame {}: {} pairs, through {:.3} of {}, quality {:.2}{}",
+                "part at {} ({}), as seen from frame {}: {} pairs, through {:.3} of {}, quality {:.2} of {}{}",
                 part[0],
                 part.len(),
                 p.from,
@@ -1271,6 +1370,7 @@ fn finish(
                 p.evidence.conflict(),
                 p.evidence.judged,
                 p.evidence.quality(),
+                p.evidence.fit_judged,
                 if p.contradicts { ", contradicts" } else { "" }
             ));
         }
@@ -1278,13 +1378,15 @@ fn finish(
         let e = place.evidence;
         verdicts[g] = if place.contradicts && !excused {
             aside.push(g);
-            let fits = 100.0 * (e.quality() / usual.quality).min(1.0);
-            Verdict::SetAside(if e.conflict() > s.contradict_through_alone {
-                format!("It lies where the rest of the scan saw free space ({:.1} % of the compared points), and {fits:.0} % of the shared surface fits.", 100.0 * e.conflict())
-            } else {
-                format!("Only {fits:.0} % of the surface it shares with the rest of the scan fits.")
-            })
-        } else if e.judged < s.min_judged {
+            let fits = 100.0 * (e.quality() / pu.quality).min(1.0);
+            Verdict::SetAside(
+                if e.judged >= s.min_judged && e.conflict() > s.contradict_through_alone {
+                    format!("It lies where the rest of the scan saw free space ({:.1} % of the compared points), and {fits:.0} % of the shared surface fits.", 100.0 * e.conflict())
+                } else {
+                    format!("Only {fits:.0} % of the surface it shares with the rest of the scan fits.")
+                },
+            )
+        } else if e.fit_judged < s.min_judged {
             Verdict::NotChecked(
                 "Too little surface is shared with the rest of the scan to tell.".into(),
             )
@@ -1316,11 +1418,45 @@ fn finish(
             report.set_aside[pass.kept[i]] = true;
         }
     }
-    report.groups = parts
+    let raw_groups: Vec<Group> = parts
         .iter()
         .zip(verdicts)
         .map(|(p, v)| group(p, v))
         .collect();
+    // Fold contiguous identical `NotChecked` groups so unlinked frames between checked neighbours
+    // are reported as runs instead of hundreds of single-frame entries.
+    let mut folded: Vec<Group> = Vec::with_capacity(raw_groups.len());
+    for g in raw_groups {
+        let merge = if let (Some(prev), Verdict::NotChecked(r2)) = (folded.last(), &g.verdict) {
+            if let Verdict::NotChecked(r1) = &prev.verdict {
+                if r1 == r2 {
+                    let prev_end = *prev.frames.last().expect("a group has frames");
+                    let next_start = g.frames[0];
+                    // No Main or SetAside frame lies in (prev_end, next_start).
+                    !folded.iter().any(|other| {
+                        !matches!(other.verdict, Verdict::NotChecked(_))
+                            && other.frames.iter().any(|&f| f > prev_end && f < next_start)
+                    })
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if merge {
+            let prev = folded.last_mut().expect("has prev");
+            prev.frames.extend(g.frames);
+            prev.frames.sort_unstable();
+            prev.last = g.last;
+            prev.points += g.points;
+        } else {
+            folded.push(g);
+        }
+    }
+    report.groups = folded;
     report.decision = if report.moved || !aside.is_empty() {
         Decision::Changed
     } else {

@@ -12,6 +12,8 @@ pub struct Frame<'a> {
     pub normals: Vec<Vec3>,
     pub near: Near,
     pub view: Option<&'a FreeSpaceView>,
+    /// True when `view` is missing or covers less than 35 % of this frame's own registration points.
+    pub sparse_view: bool,
     /// Mean of `points`.
     pub centre: Vec3,
 }
@@ -24,6 +26,8 @@ pub struct Near {
     points: Vec<(Vec3, u32)>,
     /// First entry of each cell, and the end.
     start: Vec<u32>,
+    /// Deepest `p.y` inside the closed-then-eroded interior of the measured surface (0 if outside).
+    interior_y: Vec<f32>,
     low: [f32; 2],
     cells: [usize; 2],
     size: f32,
@@ -31,6 +35,8 @@ pub struct Near {
 
 /// Width of a cell on the surface, mm.
 const CELL_MM: f32 = 3.0;
+/// Largest depth span (mm) across neighbours allowed when closing/eroding `Near::covers`.
+const SMOOTH_SPAN_MM: f32 = 12.0;
 
 fn ray(p: Vec3) -> [f32; 2] {
     [p.x / p.y, p.z / p.y]
@@ -65,8 +71,13 @@ impl Near {
             ((r[1] - low[1]) / size) as usize * cells[0] + ((r[0] - low[0]) / size) as usize
         };
         let mut start = vec![0u32; cells[0] * cells[1] + 1];
-        for r in &rays {
-            start[cell(r) + 1] += 1;
+        let mut max_y = vec![0.0f32; cells[0] * cells[1]];
+        let mut min_y = vec![f32::MAX; cells[0] * cells[1]];
+        for (p, r) in points.iter().zip(&rays) {
+            let c = cell(r);
+            start[c + 1] += 1;
+            max_y[c] = max_y[c].max(p.y);
+            min_y[c] = min_y[c].min(p.y);
         }
         for c in 1..start.len() {
             start[c] += start[c - 1];
@@ -78,13 +89,82 @@ impl Near {
             sorted[*at as usize] = (*p, i as u32);
             *at += 1;
         }
+        let (w, h) = (cells[0], cells[1]);
+        let mut closed_max = max_y.clone();
+        let mut closed_min = min_y.clone();
+        for y in 0..h {
+            for x in 0..w {
+                let c = y * w + x;
+                if closed_max[c] > 0.0 {
+                    continue;
+                }
+                for (dx, dy) in [(1isize, 0isize), (0, 1), (1, 1), (1, -1)] {
+                    let (x1, y1) = (x as isize - dx, y as isize - dy);
+                    let (x2, y2) = (x as isize + dx, y as isize + dy);
+                    if x1 >= 0
+                        && x1 < w as isize
+                        && y1 >= 0
+                        && y1 < h as isize
+                        && x2 >= 0
+                        && x2 < w as isize
+                        && y2 >= 0
+                        && y2 < h as isize
+                    {
+                        let c1 = y1 as usize * w + x1 as usize;
+                        let c2 = y2 as usize * w + x2 as usize;
+                        if max_y[c1] > 0.0 && max_y[c2] > 0.0 {
+                            let hi = max_y[c1].max(max_y[c2]);
+                            let lo = min_y[c1].min(min_y[c2]);
+                            if hi - lo <= SMOOTH_SPAN_MM {
+                                closed_max[c] = hi;
+                                closed_min[c] = lo;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut interior_y = vec![0.0f32; w * h];
+        if w >= 3 && h >= 3 {
+            for y in 1..h - 1 {
+                for x in 1..w - 1 {
+                    let c = y * w + x;
+                    let n = [c, c - w, c + w, c - 1, c + 1];
+                    if n.iter().all(|&k| closed_max[k] > 0.0) {
+                        let hi = n.iter().fold(0.0f32, |acc, &k| acc.max(closed_max[k]));
+                        let lo = n.iter().fold(f32::MAX, |acc, &k| acc.min(closed_min[k]));
+                        if hi - lo <= SMOOTH_SPAN_MM {
+                            interior_y[c] = closed_max[c];
+                        }
+                    }
+                }
+            }
+        }
         Self {
             points: sorted,
             start,
+            interior_y,
             low,
             cells,
             size,
         }
+    }
+
+    /// True when `p` projects into the closed-then-eroded interior of the measured surface.
+    pub fn covers(&self, p: Vec3, behind_mm: f32) -> bool {
+        if p.y <= 1.0 || self.points.is_empty() {
+            return false;
+        }
+        let r = ray(p);
+        let cx_f = (r[0] - self.low[0]) / self.size;
+        let cy_f = (r[1] - self.low[1]) / self.size;
+        if cx_f < 0.0 || cy_f < 0.0 || cx_f >= self.cells[0] as f32 || cy_f >= self.cells[1] as f32 {
+            return false;
+        }
+        let (cx, cy) = (cx_f as usize, cy_f as usize);
+        let my = self.interior_y[cy * self.cells[0] + cx];
+        my > 0.0 && p.y <= my + behind_mm
     }
 
     /// (squared distance, place) of the nearest point no farther than `reach`; of equally near ones
@@ -158,13 +238,30 @@ impl<'a> Frame<'a> {
         };
         let (points, normals): (Vec<Vec3>, Vec<Vec3>) = sample.into_iter().unzip();
         let centre = points.iter().copied().sum::<Vec3>() / points.len().max(1) as f32;
-        Self {
+        let mut frame = Self {
             near: Near::new(&points),
             points,
             normals,
             view: data.view.as_ref(),
+            sparse_view: false,
             centre,
+        };
+        if frame.view.is_none() {
+            frame.sparse_view = true;
+        } else {
+            let step = frame.points.len().div_ceil(120).max(1);
+            let default_margin = Margin::default();
+            let (mut hit, mut all) = (0usize, 0usize);
+            for k in (0..frame.points.len()).step_by(step) {
+                hit += usize::from(
+                    frame.sight(frame.points[k], frame.normals[k], &default_margin)
+                        != Sight::Unknown,
+                );
+                all += 1;
+            }
+            frame.sparse_view = (hit as f64 / all.max(1) as f64) < 0.35;
         }
+        frame
     }
 
     /// `p` and its normal `n` are in this frame's sensor frame.
@@ -199,6 +296,25 @@ impl<'a> Frame<'a> {
         } else {
             Sight::Unknown
         }
+    }
+
+    /// True when the projected `FreeSpaceView` cell is missing/zero and this frame's smooth
+    /// interior of measured registration points covers the ray to `p`.
+    pub fn covers(&self, p: Vec3, n: Vec3, margin: &Margin) -> bool {
+        if p.y <= 1.0 || -n.dot(p.normalize()) < margin.min_facing {
+            return false;
+        }
+        if let Some(view) = self.view {
+            let k = view.intrinsics();
+            let u = (k.fx * p.x / p.y + k.cx).round();
+            let v = (k.fy * -p.z / p.y + k.cy).round();
+            if u >= 0.0 && v >= 0.0 && u < view.width() as f32 && v < view.height() as f32 {
+                if view.near_u16()[v as usize * view.width() + u as usize] != 0 {
+                    return false;
+                }
+            }
+        }
+        self.near.covers(p, margin.behind_mm)
     }
 }
 
@@ -268,6 +384,96 @@ mod tests {
         assert_eq!(
             Near::new(&[]).nearest(Vec3::new(0.0, 300.0, 0.0), 3.0),
             None
+        );
+    }
+
+    #[test]
+    fn near_covers_measured_surface_without_free_space_view() {
+        let mut points = Vec::new();
+        for ix in -10..=10 {
+            for iz in -10..=10 {
+                points.push(Vec3::new(ix as f32 * 2.0, 300.0, iz as f32 * 2.0));
+            }
+        }
+        let normals = vec![Vec3::NEG_Y; points.len()];
+        let data = KeyframeData {
+            id: 0,
+            pose: scancraft_core::Transform::default(),
+            rmse_mm: 0.0,
+            visibility_conflict: 0.0,
+            new_points: points.len(),
+            discarded: false,
+            keyframe: true,
+            imu: None,
+            centroid: Vec3::new(0.0, 300.0, 0.0),
+            points: points
+                .iter()
+                .zip(&normals)
+                .map(|(p, n)| (p.to_array(), [(n.x * 127.0) as i8, (n.y * 127.0) as i8, (n.z * 127.0) as i8]))
+                .collect(),
+            view: None,
+            registration: Vec::new(),
+            coarse_voxels: None,
+        };
+        let frame = Frame::new(&data);
+        let m = Margin::default();
+        assert!(frame.covers(Vec3::new(0.0, 300.0, 0.0), Vec3::NEG_Y, &m));
+        assert!(frame.covers(Vec3::new(2.0, 290.0, 2.0), Vec3::NEG_Y, &m));
+        assert!(!frame.covers(Vec3::new(0.0, 320.0, 0.0), Vec3::NEG_Y, &m), "occluded behind");
+        assert!(!frame.covers(Vec3::new(0.0, 300.0, 0.0), Vec3::Y, &m), "back-facing");
+        assert!(!frame.covers(Vec3::new(24.0, 300.0, 0.0), Vec3::NEG_Y, &m), "no silhouette halo");
+        assert!(!frame.covers(Vec3::new(80.0, 300.0, 0.0), Vec3::NEG_Y, &m), "outside patch");
+
+        // A depth step (> SMOOTH_SPAN_MM jump) must not be bridged or included in interior_y.
+        let mut step_points = Vec::new();
+        for ix in -10..=10 {
+            for iz in -10..=10 {
+                if ix == 0 {
+                    continue;
+                }
+                let y = if ix < 0 { 300.0 } else { 330.0 };
+                step_points.push(Vec3::new(ix as f32 * 2.0, y, iz as f32 * 2.0));
+            }
+        }
+        let step_data = KeyframeData {
+            points: step_points
+                .iter()
+                .map(|p| (p.to_array(), [0, -127, 0]))
+                .collect(),
+            ..data.clone()
+        };
+        let step_frame = Frame::new(&step_data);
+        assert!(
+            !step_frame.covers(Vec3::new(0.0, 300.0, 0.0), Vec3::NEG_Y, &m),
+            "depth step must not be bridged"
+        );
+        assert!(
+            step_frame.covers(Vec3::new(-10.0, 300.0, 0.0), Vec3::NEG_Y, &m),
+            "flat side still covered"
+        );
+
+        // A non-zero FreeSpaceView cell must never be overridden by covers().
+        let k = scancraft_core::PinholeIntrinsics {
+            fx: 300.0,
+            fy: 300.0,
+            cx: 4.0,
+            cy: 4.0,
+        };
+        let mut near = vec![0u16; 9 * 9];
+        near[4 * 9 + 4] = 3000; // 300.0 mm at centre ray (0, y, 0)
+        let view = FreeSpaceView::from_u16(9, 9, k, 0.1, near).expect("valid view");
+        let with_view = KeyframeData {
+            view: Some(view),
+            ..data
+        };
+        let vf = Frame::new(&with_view);
+        assert!(
+            !vf.covers(Vec3::new(0.0, 300.0, 0.0), Vec3::NEG_Y, &m),
+            "non-zero view cell blocks covers()"
+        );
+        assert!(
+            vf.covers(Vec3::new(6.0, 300.0, 0.0), Vec3::NEG_Y, &m),
+            "zero view cell still falls back to covers()"
         );
     }
 }
