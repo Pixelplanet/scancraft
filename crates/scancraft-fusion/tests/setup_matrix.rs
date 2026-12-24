@@ -1,8 +1,9 @@
 //! Development driver: prints the target metrics of the whole proof matrix for the seeds given
-//! as arguments (default 1 2 3), one line per case, and a summary. Not run by `cargo test`.
+//! named by `SETUP_SEEDS`, one line per case, and a summary. Not run by `cargo test`.
+//! The environment variable is mandatory so a final seed check cannot silently run the defaults.
 //!
 //! ```text
-//! cargo test --release -p scancraft-fusion --test setup_matrix -- --ignored --nocapture [seeds]
+//! SETUP_SEEDS=1,2,3 cargo test --release -p scancraft-fusion --test setup_matrix -- --ignored --nocapture print_matrix
 //! ```
 
 mod support;
@@ -13,13 +14,19 @@ use support::*;
 #[test]
 #[ignore]
 fn print_matrix() {
-    let args: Vec<String> = std::env::args().collect();
-    // Seeds are the arguments after a `--` (cargo test passes its own flags before them).
-    let seeds: Vec<u64> = match args.iter().position(|a| a == "--") {
-        Some(i) => args[i + 1..].iter().filter_map(|a| a.parse().ok()).collect(),
-        None => Vec::new(),
+    let seeds: Vec<u64> = match std::env::var("SETUP_SEEDS") {
+        Ok(value) => value
+            .split(',')
+            .map(|s| {
+                s.trim()
+                    .parse::<u64>()
+                    .unwrap_or_else(|_| panic!("invalid SETUP_SEEDS value {s:?}"))
+            })
+            .collect(),
+        Err(_) => panic!("SETUP_SEEDS must name the seeds to run, for example SETUP_SEEDS=1,2,3"),
     };
-    let seeds: Vec<u64> = if seeds.is_empty() { vec![1, 2, 3] } else { seeds };
+    assert!(!seeds.is_empty(), "SETUP_SEEDS named no seeds");
+    eprintln!("setup matrix seeds: {seeds:?}");
     let mut all_fail = 0usize;
     let mut worst_part = 0.0f32;
     let mut worst_wall = 1.0f32;

@@ -5,7 +5,7 @@
 //! moved-block and wrong-setup cases) runs as the ignored dev driver `setup_matrix.rs`:
 //!
 //! ```text
-//! cargo test --release -p scancraft-fusion --test setup_matrix -- --ignored --nocapture print_matrix -- 1 2 3
+//! SETUP_SEEDS=1,2,3 cargo test --release -p scancraft-fusion --test setup_matrix -- --ignored --nocapture print_matrix
 //! ```
 //!
 //! These tests run a representative subset so `cargo test` stays quick; the numbers of the full
