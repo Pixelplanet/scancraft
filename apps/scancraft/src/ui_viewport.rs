@@ -541,10 +541,11 @@ pub(crate) fn viewport_notice(app: &ScanCraftApp, t: &Tokens) -> Option<Notice> 
         // A real near hold is the cause of what tracking shows meanwhile (its frames without
         // geometry count as lost): the fix is to move back, not to aim at the scanned area.
         (None, Capture::Running) if app.hybrid_too_near() => Some(Notice::Alert(AlertLevel::Warning, "Move back · Object too close to scan".into())),
-        (None, Capture::Running) => match marker_groups_pill(app.overlay.as_ref(), app.tracking.as_ref(), &app.scan_config, true)
+        // Judged on the settings of the pass that runs, which the Scan card may not show.
+        (None, Capture::Running) => match marker_groups_pill(app.overlay.as_ref(), app.tracking.as_ref(), &app.hint_config(), true)
             .map(|m| (Tone::Warning, m))
-            .or_else(|| tracking_pill_locating(app.tracking.as_ref(), &app.scan_config, app.locate_by_markers))
-            .or_else(|| marker_groups_pill(app.overlay.as_ref(), app.tracking.as_ref(), &app.scan_config, false).map(|m| (Tone::Warning, m)))
+            .or_else(|| app.tracking_message(&app.hint_config()))
+            .or_else(|| marker_groups_pill(app.overlay.as_ref(), app.tracking.as_ref(), &app.hint_config(), false).map(|m| (Tone::Warning, m)))
         {
             Some((Tone::Error, text)) => Some(Notice::Alert(AlertLevel::Error, with_calibration_progress(text, app.tracking.as_ref()))),
             Some((_, text)) => Some(Notice::Alert(AlertLevel::Warning, with_calibration_progress(text, app.tracking.as_ref()))),
@@ -1642,15 +1643,15 @@ fn draw_feed(app: &mut ScanCraftApp, ui: &mut egui::Ui, slot: Rect, view: crate:
 /// The distance strip: the slim histogram on the Scan stage, else the plain gauge.
 fn draw_distance_strip(app: &ScanCraftApp, ui: &mut egui::Ui, strip: Rect, live: bool) {
     if app.stage == crate::model::Stage::Scan {
-        let range = (app.settings.min_mm, app.settings.max_mm);
+        let range = app.shown_window();
         let empty = crate::distance_histogram::DistanceHistogram::new(&[], range);
         if let Some(histogram) = app.distance_histogram.as_ref().filter(|_| live).or(empty.as_ref()) {
             crate::distance_histogram::show(ui, strip, histogram);
         }
     } else {
         let (range, rec) = match &app.connection {
-            Some(c) => ((app.settings.min_mm, app.settings.max_mm), c.info.recommended_distance_range_mm),
-            None => ((app.settings.min_mm, app.settings.max_mm), (app.settings.min_mm, app.settings.max_mm)),
+            Some(c) => (app.shown_window(), c.info.recommended_distance_range_mm),
+            None => (app.shown_window(), app.shown_window()),
         };
         let distance = app.distance_mm.filter(|_| live);
         kit::distance_gauge(ui, strip, distance, range, rec).on_hover_text("Distance to the surface; the green band is the scanner's recommended range, the track the depth range");
@@ -2125,6 +2126,9 @@ pub(crate) fn room_light_hint(status: &scancraft_slam::TrackingStatus, config: &
 /// pose is followed, the frames add no points.
 pub(crate) const TOO_FAST_TO_FUSE: &str = "Slow down · too fast to add points";
 
+/// Laser modes tracked by markers before the first pose (against a stored map: `app_hints.rs`).
+pub(crate) const WAITING_FOR_MARKERS: &str = "Waiting for markers · aim at four or more";
+
 const CALIBRATING: &str = "Calibrating the laser lines";
 
 const TOO_FAINT: &str = "Laser lines too faint to calibrate";
@@ -2253,7 +2257,7 @@ pub(crate) fn tracking_pill_locating(status: Option<&scancraft_slam::TrackingSta
         TrackingState::Idle if pose_led(config) && status.pose_without_points => {
             Some((Tone::Warning, "No laser line points yet · aim the lines at the object"))
         }
-        TrackingState::Idle if pose_led(config) && markers => Some((Tone::Warning, "Waiting for markers · aim at four or more")),
+        TrackingState::Idle if pose_led(config) && markers => Some((Tone::Warning, WAITING_FOR_MARKERS)),
         TrackingState::Idle if pose_led(config) && config.tracking == TrackingMode::Color => {
             Some((Tone::Warning, "Waiting for the dot pattern · aim at the object"))
         }

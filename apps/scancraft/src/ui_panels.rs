@@ -409,7 +409,8 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                         actions.push(BrowserAction::Details(Node::Pass(p.id)));
                     }
                     let include = if p.meta.included { "Leave Out of Merge" } else { "Include in Merge" };
-                    if kit::menu_item(ui, include, Button::Normal, true, "") {
+                    let include_why = app.edit_blocked();
+                    if kit::menu_item(ui, include, Button::Normal, include_why.is_none(), include_why.unwrap_or("")) {
                         actions.push(BrowserAction::Include(p.id, !p.meta.included));
                     }
                     ui.separator();
@@ -583,7 +584,7 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         }
         if let Some(m) = &app.merged {
             let count = thousands(m.layer.len());
-            let tip = format!("{}\nFrom {}", m.summary, m.passes.iter().map(|id| format!("Pass {id}")).collect::<Vec<_>>().join(", "));
+            let tip = format!("{}\nFrom {}", m.summary, app.merged_from(m));
             let r = kit::tree_row(
                 ui,
                 egui::Id::new("row_merged"),
@@ -972,8 +973,9 @@ fn frame_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, pass: u32, id: u64) {
 fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
     let t = Tokens::get();
     let input = thousands(app.working_len());
-    let source = app.working_source();
-    let marker_count = matches!(tool, Tool::Reconstruct).then(|| app.solid_marker_count());
+    let source = app.working_label();
+    let input_warning = matches!(tool, Tool::Reconstruct).then(|| app.working_warning()).flatten();
+    let marker_count = (matches!(tool, Tool::Reconstruct) && app.working_has_pass_markers()).then(|| app.solid_marker_count());
     if matches!(tool, Tool::Reconstruct) {
         app.follow_mesh_detail_defaults();
     }
@@ -1045,7 +1047,11 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
             kit::note_with_tip(ui, "Drag the dots on the box faces; red points are outside and are deleted.", "The box starts at the bounds of the shown points (project frame). Crop decides the object: Merge, Align and Make Solid then take the pass as it is.");
         }
         Tool::Reconstruct => {
-            kit::row(ui, "Input", |ui| kit::value_field(ui, &format!("{source} · {input} points"), true));
+            let shown = format!("{source} · {input} points");
+            kit::row(ui, "Input", |ui| kit::value_field(ui, &shown, true)).on_hover_text(&shown);
+            if let Some(warning) = &input_warning {
+                kit::status_line(ui, warning, t.warning);
+            }
             if kit::slider_row(ui, "Triangle size", &mut s.mc_cell_mm, 0.3..=3.0, 1, "mm").on_hover_text("Smaller keeps finer detail, takes longer and makes a bigger file. Starts at 0.35 mm for High Detail laser passes, else 0.7 mm.").changed() {
                 s.mesh_detail_chosen = true;
             }
@@ -1074,21 +1080,29 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
         Tool::MakeSolid => {
             // The placed passes go in as separate scans; without any, the working cloud.
             let placed: Vec<(String, f32)> = app.passes.iter().filter(|p| p.meta.included && p.meta.alignment.is_placed()).map(|p| (p.name.clone(), p.meta.weight)).collect();
-            let input = if placed.is_empty() {
-                format!("{} · {} points", app.working_source(), thousands(app.working_len()))
-            } else {
-                format!("{} placed pass{}", placed.len(), if placed.len() == 1 { "" } else { "es" })
-            };
+            let input = app.solid_input_label().unwrap_or_else(|| format!("{} · {} points", app.working_label(), thousands(app.working_len())));
+            let left_out = app.solid_left_out();
+            let cleaned = app.solid_ignores_cleaning();
             let weights_differ = placed.iter().any(|p| (p.1 - placed[0].1).abs() > 1e-6);
             let top = placed.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|p| p.0.clone());
             let listed: usize = app.passes.iter().filter(|p| p.meta.included && p.meta.alignment.is_placed()).map(|p| p.markers.len()).sum();
             let (markers, exact) = app.solid_marker_count();
+            let warning = placed.is_empty().then(|| app.working_warning()).flatten();
             let s = &mut app.settings;
-            kit::row(ui, "Input", |ui| kit::value_field(ui, &input, true));
+            kit::row(ui, "Input", |ui| kit::value_field(ui, &input, true)).on_hover_text(&input);
+            if let Some(warning) = &warning {
+                kit::status_line(ui, warning, t.warning);
+            }
+            if let Some((left_out, unaligned)) = &left_out {
+                kit::status_line(ui, left_out, if *unaligned { t.warning } else { t.text_dim });
+            }
+            if cleaned {
+                kit::status_line(ui, "The merged model was cleaned, but Make Solid uses the passes: clean them instead, or use Reconstruct.", t.warning);
+            }
             kit::note_with_tip(
                 ui,
                 "Make Solid uses the placed passes as separate scans and corrects offsets between them; the merged model feeds Reconstruct and Export.",
-                "Each placed pass keeps its own density and trust (merge weight), so Make Solid can take the best scan of every surface. The merged model is one fused cloud of the same passes: Reconstruct and Export work from it, Make Solid does not.",
+                "Each placed pass keeps its own density and trust (merge weight), so Make Solid can take the best scan of every surface. The merged model is one cloud put together from the passes: Reconstruct and Export work from it, Make Solid does not, nor does it see what was deleted from it.",
             );
             if !placed.is_empty() {
                 let order = if weights_differ { "the higher merge weight wins where passes overlap" } else { "equal merge weights: overlapping passes are averaged" };
@@ -1238,6 +1252,10 @@ fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     kit::row(ui, "Save as", |ui| {
         if kit::dropdown(ui, "save_project_form", &mut index, &["Project folder", "Bundle (one file)"], &[true, true]) {
             app.settings.project_path = switch_save_form(&app.settings.project_path, index == 1);
+            // A project without a place yet is offered a free name in the other form too.
+            if app.project.path.is_none() && !app.settings.project_path.is_empty() {
+                app.settings.project_path = crate::storage::free_path(std::path::PathBuf::from(&app.settings.project_path)).display().to_string();
+            }
         }
     });
     let as_bundle = index == 1;
@@ -1280,7 +1298,7 @@ fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     );
     kit::row(ui, "Unpack into", |ui| {
         ui.horizontal(|ui| {
-            let button = ui.add_enabled(!browsing, egui::Button::new("Browse…")).on_hover_text("Choose the folder with the Windows file browser");
+            let button = ui.add_enabled(!browsing, egui::Button::new("Browse…")).on_hover_text("Choose the folder with the Windows file browser").on_disabled_hover_text("A file window is already open");
             let w = (ui.available_width() - button.rect.width() - ui.spacing().item_spacing.x).max(40.0);
             ui.allocate_ui(vec2(w, t.control_height), |ui| kit::value_field(ui, &root.display().to_string(), true)).inner.on_hover_text(&tip);
             if button.clicked() {
@@ -1437,8 +1455,8 @@ fn proposal_rows(app: &ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
 
 fn isolate_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
-    let source = app.working_source();
     let Some(o) = &app.object_picking else { return };
+    let source = app.target_name(o.target);
     kit::row(ui, "Input", |ui| kit::value_field(ui, &format!("{source} · {} points", thousands(o.input.len())), true));
     if let Some(note) = app.plane_scope_note("Isolate Object") {
         kit::status_line(ui, &note, t.warning);
@@ -1474,7 +1492,9 @@ fn isolate_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         app.remove_object_pick(i);
     }
     ui.add_space(t.space_4);
-    if kit::wide_button(ui, "Undo Last Pick", Button::Normal, can_undo).clicked() {
+    let r = kit::wide_button(ui, "Undo Last Pick", Button::Normal, can_undo);
+    let r = if can_undo { r } else { grey_because(r, "No picks yet") };
+    if r.clicked() {
         app.undo_object_pick();
     }
 }
@@ -1576,7 +1596,7 @@ fn compact(n: usize) -> String {
 fn path_field(app: &mut ScanCraftApp, ui: &mut egui::Ui, purpose: PickPurpose) {
     let browsing = app.picker.is_open();
     ui.horizontal(|ui| {
-        let button = ui.add_enabled(!browsing, egui::Button::new("Browse…")).on_hover_text("Choose with the Windows file browser");
+        let button = ui.add_enabled(!browsing, egui::Button::new("Browse…")).on_hover_text("Choose with the Windows file browser").on_disabled_hover_text("A file window is already open");
         let text = match purpose {
             PickPurpose::ExportFile => &mut app.settings.export_path,
             _ => &mut app.settings.project_path,
@@ -1684,10 +1704,14 @@ fn fill_holes_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let mut fill_all = false;
     let mut keep_all = false;
     ui.horizontal(|ui| {
-        if kit::button(ui, "Fill all", Button::Normal, fill < n).clicked() {
+        let r = kit::button(ui, "Fill all", Button::Normal, fill < n);
+        let r = if fill < n { r } else { grey_because(r, "Every hole is filled") };
+        if r.clicked() {
             fill_all = true;
         }
-        if kit::button(ui, "Keep all", Button::Normal, fill > 0).clicked() {
+        let r = kit::button(ui, "Keep all", Button::Normal, fill > 0);
+        let r = if fill > 0 { r } else { grey_because(r, "Every hole is kept open") };
+        if r.clicked() {
             keep_all = true;
         }
     });
@@ -1739,16 +1763,24 @@ fn export_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         }
     });
     kit::row(ui, "File", |ui| path_field(app, ui, PickPurpose::ExportFile));
+    let warning = (!app.settings.export_format.needs_mesh()).then(|| app.working_warning()).flatten();
     let source = if app.settings.export_format.needs_mesh() {
         app.mesh.as_ref().map(|m| format!("Mesh · {} triangles", thousands(m.analysis.triangle_count))).unwrap_or_else(|| "—".into())
     } else {
-        format!("{} · {} points", app.working_source(), thousands(app.working_len()))
+        format!("{} · {} points", app.working_label(), thousands(app.working_len()))
     };
-    kit::row(ui, "Source", |ui| kit::value_field(ui, &source, true));
+    kit::row(ui, "Source", |ui| kit::value_field(ui, &source, true)).on_hover_text(&source);
+    if let Some(warning) = &warning {
+        kit::status_line(ui, warning, Tokens::get().warning);
+    }
     if app.mesh.is_some() && !app.settings.export_format.needs_mesh() {
         kit::note(ui, "The mesh is not in this export. Choose a mesh format (STL, OBJ, PLY) to export it.");
     }
-    kit::note(ui, &format!("Saves to {}", app.export_target().display()));
+    let target = app.export_target();
+    if target.is_file() {
+        kit::status_line(ui, "Replaces the existing file", Tokens::get().warning);
+    }
+    kit::note(ui, &format!("Saves to {}", target.display()));
 }
 
 /// The tool card's body when no tool is open: the Connect stage's scanner card, the Scan stage's
@@ -1837,6 +1869,12 @@ fn connect_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         Some(kit::Choice::Cancel) => app.discover(),
         _ => {}
     }
+}
+
+/// The reason a grey control gives in its tooltip. A kit button is drawn grey but is not disabled
+/// for egui, which then shows only `on_hover_text`; an egui widget shows only the other one.
+pub(crate) fn grey_because(r: egui::Response, why: &str) -> egui::Response {
+    r.on_hover_text(why).on_disabled_hover_text(why)
 }
 
 /// Hover text of Continue Pass: it is for an object that has not moved.
@@ -2468,18 +2506,23 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 reset = Some(id);
             }
             let (mut weight, mut included) = (p.meta.weight, p.meta.included);
-            if kit::slider_row(ui, "Merge weight", &mut weight, 0.5..=5.0, 1, "").changed() {
-                weight_change = Some((id, weight));
-            }
-            if kit::checkbox(ui, "Include in Merge", &mut included).changed() {
-                include_change = Some((id, included));
+            let changes = ui.add_enabled_ui(why.is_none(), |ui| {
+                if kit::slider_row(ui, "Merge weight", &mut weight, 0.5..=5.0, 1, "").changed() {
+                    weight_change = Some((id, weight));
+                }
+                if kit::checkbox(ui, "Include in Merge", &mut included).changed() {
+                    include_change = Some((id, included));
+                }
+            });
+            if let Some(why) = why {
+                changes.response.on_disabled_hover_text(why);
             }
             ui.add_space(Tokens::get().space_4);
             if !p.is_fixed() {
                 let refusal = app.continue_refusal(id);
                 // A continue runs on the pass's own settings: say so when the card shows others.
                 let hover = refusal.clone().unwrap_or_else(|| match app.setup_differs_from_pass(id) {
-                    Some(own) => format!("{CONTINUE_HELP}\n\nRuns on this pass's own settings ({own}), not the setup's."),
+                    Some(own) => format!("{CONTINUE_HELP}\n\nRuns on this pass's scan mode, tracking, object, motion and detail ({own}); exposure and depth window come from the setup."),
                     None => CONTINUE_HELP.to_string(),
                 });
                 if kit::wide_button(ui, "Continue Pass", Button::Normal, refusal.is_none()).on_hover_text(hover).clicked() {
@@ -2491,7 +2534,7 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         Node::Merged => {
             let Some(m) = &app.merged else { return };
             kit::row(ui, "Points", |ui| kit::value_text(ui, &thousands(m.layer.len()), false));
-            let from = m.passes.iter().filter_map(|id| app.passes.iter().find(|p| p.id == *id)).map(|p| p.name.clone()).collect::<Vec<_>>().join(", ");
+            let from = app.merged_from(m);
             kit::row(ui, "From", |ui| kit::value_text(ui, &from, false));
             kit::note(ui, &m.summary);
         }
@@ -2593,14 +2636,28 @@ pub fn camera_controls_with(app: &mut ScanCraftApp, ui: &mut egui::Ui, lock_line
             laser_rows(app, ui, target);
         }
         if live && lock_line {
-            let text = format!("Depth window: {:.0}–{:.0} mm (locked during capture)", app.settings.min_mm, app.settings.max_mm);
-            let r = kit::note_with_tip(ui, &text, "The depth window (Near and Far) is set before capturing; stop to change it.");
+            let (near, far) = app.shown_window();
+            let text = format!("Depth window: {near:.0}–{far:.0} mm (locked during capture)");
+            let why = app.fixed_range_reason().unwrap_or_else(|| "The depth window (Near and Far) is set before capturing; stop to change it.".into());
+            let r = kit::note_with_tip(ui, &text, &why);
             line = Some(r.rect);
+        } else if let (Some((mut near, mut far)), Some(why)) = (app.fixed_range(), app.fixed_range_reason()) {
+            // The laser lines take no window: the sliders show the range they really have.
+            ui.add_enabled_ui(false, |ui| {
+                kit::slider_row(ui, "Near", &mut near, 50.0..=600.0, 0, "mm").on_disabled_hover_text(why.as_str());
+                kit::slider_row(ui, "Far", &mut far, 100.0..=1500.0, 0, "mm").on_disabled_hover_text(why.as_str());
+            });
         } else {
+        // Cross Lines + Color: the lines have their fixed range, the window is the dots'.
+        let dots = laser_light.then(|| app.dots_window_reason());
         ui.add_enabled_ui(!live, |ui| {
             let s = &mut app.settings;
-            kit::slider_row(ui, "Near", &mut s.min_mm, 50.0..=600.0, 0, "mm").on_disabled_hover_text("Set the depth range before capturing");
-            kit::slider_row(ui, "Far", &mut s.max_mm, 100.0..=1500.0, 0, "mm").on_disabled_hover_text("Set the depth range before capturing");
+            for (label, value, range) in [("Near", &mut s.min_mm, 50.0..=600.0), ("Far", &mut s.max_mm, 100.0..=1500.0)] {
+                let r = kit::slider_row(ui, label, value, range, 0, "mm").on_disabled_hover_text("Set the depth range before capturing");
+                if let Some(dots) = &dots {
+                    r.on_hover_text(dots.as_str());
+                }
+            }
             if s.max_mm < s.min_mm + 20.0 {
                 s.max_mm = s.min_mm + 20.0;
             }
@@ -2702,6 +2759,12 @@ pub(crate) fn offsets_card_for_test(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 #[cfg(test)]
 pub(crate) fn tool_form_for_test(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: crate::model::Tool) {
     tool_body(app, ui, tool);
+}
+
+/// The browser's tree, drawn headless.
+#[cfg(test)]
+pub(crate) fn tree_for_test(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
+    tree(app, ui);
 }
 
 /// The selected pass's rows, drawn headless for layout tests.

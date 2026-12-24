@@ -404,6 +404,29 @@ impl ScanPass {
         self.edit.is_some()
     }
 
+    /// Why the pass's frames or points must stay as they are: its cleaned surface exists but could
+    /// not be read (`crate::app::unread`), and would not fit them when it comes back.
+    pub fn cleaning_unread(&self) -> Option<&'static str> {
+        (self.edit.is_none() && self.meta.unread.iter().any(|u| u.part == crate::app::unread::Part::Cleaned))
+            .then_some("The cleaned surface of this pass could not be read: open the project again, or clean the pass anew")
+    }
+
+    /// Why an imported pass cannot be scaled: a part that would not fit the new size could not be
+    /// read.
+    pub fn scale_unread(&self) -> Option<&'static str> {
+        let markers = self.meta.unread.iter().any(|u| u.part == crate::app::unread::Part::Markers);
+        self.cleaning_unread().or(markers.then_some("The markers of this pass could not be read: open the project again before scaling it"))
+    }
+
+    /// Why the pass cannot be continued: a record of it exists but could not be read, and the
+    /// continued capture would write a new one in its place. (Pictures missing from the list are
+    /// no reason: the list keeps their entries.)
+    pub fn continue_unread(&self) -> Option<String> {
+        let blocks = |u: &&crate::app::unread::UnreadPart| u.part != crate::app::unread::Part::Colour || u.entries.is_empty();
+        let part = self.meta.unread.iter().filter(|u| u.part != crate::app::unread::Part::Cleaned).find(blocks);
+        self.cleaning_unread().map(String::from).or(part.map(|u| format!("{} could not be read: open the project again before continuing this pass, or start a new pass", u.part.title())))
+    }
+
     /// Whether Reset Cleaning has something to take back: a cleaned surface, or an object the
     /// user accepted for the whole pass (it has no cleaned surface, because nothing was removed,
     /// but the choice is still theirs to reset).
@@ -467,12 +490,14 @@ pub struct MergedLayer {
     pub summary: String,
     /// Its Plane Cut (project frame), if it was cut: Isolate Object then knows the table.
     pub table_cut: Option<scancraft_fusion::KnownTable>,
+    /// Points were deleted from it in Clean (Make Solid does not see that: it uses the passes).
+    pub cleaned: bool,
 }
 
 impl MergedLayer {
     pub fn new(cloud: PointCloud, generation: u64, passes: Vec<u32>, summary: String) -> Self {
         let tinted = Arc::new(tinted_points(&cloud, [205, 210, 218]));
-        MergedLayer { layer: CloudLayer::new(cloud, generation), tinted, passes, summary, table_cut: None }
+        MergedLayer { layer: CloudLayer::new(cloud, generation), tinted, passes, summary, table_cut: None, cleaned: false }
     }
 }
 
@@ -596,12 +621,14 @@ pub struct MeshLayer {
     pub gpu: Arc<GpuMesh>,
     pub generation: u64,
     pub visible: bool,
+    /// What it was made from (`None`: not known, a project saved before this was kept).
+    pub source: Option<crate::app::results::MeshSource>,
 }
 
 impl MeshLayer {
     pub fn new(mesh: Mesh, analysis: MeshAnalysis, generation: u64) -> Self {
         let gpu = Arc::new(GpuMesh::from_mesh(&mesh));
-        MeshLayer { mesh: Arc::new(mesh), analysis, gpu, generation, visible: true }
+        MeshLayer { mesh: Arc::new(mesh), analysis, gpu, generation, visible: true, source: None }
     }
 
     /// Memory held by the mesh (GPU copy estimated from the same counts).
@@ -852,7 +879,7 @@ pub enum JobResult {
     Cleaned { passes: Vec<(u32, PointCloud)>, merged: Option<PointCloud>, message: String, decides_object: bool },
     NoChange(String),
     /// `offsets`: Make Solid's offset summary lines (empty for the other mesh tools).
-    Mesh { mesh: Mesh, analysis: MeshAnalysis, message: String, offsets: Option<Vec<SolidOffsetLine>> },
+    Mesh { mesh: Mesh, analysis: MeshAnalysis, message: String, offsets: Option<Vec<SolidOffsetLine>>, source: Option<crate::app::results::MeshSource> },
     Exported(String),
     Failed(String),
     /// A pass's model rebuilt from its kept keyframes (in the pass's own frame).
@@ -862,6 +889,9 @@ pub enum JobResult {
     HandAxes { token: u64, axes: scancraft_align::PassAxes, onto: Option<glam::Vec3> },
     /// A pass placed by hand, measured or fitted: shown as a proposal. (Failed keeps the card.)
     Placed { token: u64, hand: crate::app::HandResult, alignment: scancraft_align::Alignment, check: AlignCheck, placements: Vec<AlignOption>, message: String },
+    /// A restored pass whose tracker has the restored frames again; `points`: its surface, when
+    /// the restored one was not complete.
+    Resynced { pass: u32, points: Option<Vec<Point3D>>, keyframes: Vec<KeyframeInfo>, message: String },
     /// A candidate alignment for a pass, to preview before accepting.
     /// `placements` are the placements to step through, the shown one first (empty for point pairs).
     Aligned { pass: u32, method: AlignMethod, alignment: scancraft_align::Alignment, check: Option<AlignCheck>, placements: Vec<AlignOption>, message: String },
@@ -936,6 +966,8 @@ pub struct OpenedProject {
     pub mesh: Option<(Mesh, MeshAnalysis)>,
     pub settings: serde_json::Value,
     pub notes: String,
+    /// What of it could not be read (`crate::app::unread`).
+    pub unread: crate::app::unread::Unread,
 }
 
 /// Restorable geometry for undo: the project as it was before an action. Layers are shared with
@@ -949,14 +981,29 @@ pub struct Snapshot {
     /// The places Make Solid keeps open: they are in the project frame, so a step that moves
     /// that frame (or scales the points under them) must put the old ones back on undo.
     pub solid_keep: Vec<SolidKeepSite>,
+    /// The merged model and the mesh a save keeps although they could not be read
+    /// (`crate::app::unread::Unread::outputs`).
+    pub unread_outputs: Vec<scancraft_io::project::OutputRecord>,
     /// The action that leads from this state to the next one, and when it was done.
     pub label: String,
     pub at: std::time::SystemTime,
     /// The view this state was left with: the timeline jumps back to it.
     pub camera: Option<scancraft_render::Camera>,
+    /// The action is a capture (`app_history.rs`).
+    pub capture: Option<CaptureStep>,
     /// Tests only: which state this is.
     #[cfg(test)]
     pub summary_for_test: String,
+}
+
+/// A capture in the undo history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureStep {
+    pub pass: u32,
+    /// The pass's frames from this id on came with the capture.
+    pub from_frame: u64,
+    /// Continue Pass; otherwise the capture made the pass.
+    pub continued: bool,
 }
 
 impl Default for Snapshot {
@@ -966,9 +1013,11 @@ impl Default for Snapshot {
             mesh: None,
             passes: Vec::new(),
             solid_keep: Vec::new(),
+            unread_outputs: Vec::new(),
             label: String::new(),
             at: std::time::SystemTime::UNIX_EPOCH,
             camera: None,
+            capture: None,
             #[cfg(test)]
             summary_for_test: String::new(),
         }
@@ -1020,6 +1069,9 @@ pub struct PassSnapshot {
     pub edit: Option<Arc<PointCloud>>,
     pub rgb_keyframes: Vec<scancraft_color::RgbKeyframe>,
     pub markers: Vec<PassMarker>,
+    /// Recorded while the pass was being captured: the tracker may have more frames than `layer`
+    /// shows.
+    pub unfinished: bool,
 }
 
 /// Undo history: the states before each action (oldest first) and, after an undo, the states
@@ -1027,8 +1079,10 @@ pub struct PassSnapshot {
 /// share unchanged geometry, so only what each action replaced counts (see [`Snapshot`]).
 #[derive(Default)]
 pub struct History {
-    undo: Vec<Snapshot>,
-    redo: Vec<Snapshot>,
+    pub(crate) undo: Vec<Snapshot>,
+    pub(crate) redo: Vec<Snapshot>,
+    /// The steps that could be redone when the running capture started (`push_capture`).
+    pub(crate) set_aside: Vec<Snapshot>,
 }
 
 /// Most steps kept, however small.
@@ -1050,6 +1104,7 @@ impl History {
     /// against the live project afterwards ([`trim`](Self::trim)).
     pub fn push(&mut self, snapshot: Snapshot) {
         self.redo.clear();
+        self.set_aside.clear();
         self.undo.push(snapshot);
         while self.undo.len() > MAX_HISTORY {
             self.undo.remove(0);
@@ -1074,6 +1129,7 @@ impl History {
         self.undo
             .iter()
             .chain(&self.redo)
+            .chain(&self.set_aside)
             .flat_map(|s| s.blocks())
             .filter(|(addr, _)| !live.contains(addr) && seen.insert(*addr))
             .map(|(_, bytes)| bytes)
@@ -1094,12 +1150,14 @@ impl History {
                 // The action between `previous` and `current` is the one being undone.
                 current.label = previous.label.clone();
                 current.at = previous.at;
+                current.capture = previous.capture;
                 self.redo.push(current);
                 current = previous;
             } else {
                 let next = self.redo.pop()?;
                 current.label = next.label.clone();
                 current.at = next.at;
+                current.capture = next.capture;
                 self.undo.push(current);
                 current = next;
             }
@@ -1113,6 +1171,11 @@ impl History {
 
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
+    }
+
+    /// The name of pass `id` in the first state ahead that has it.
+    pub fn redo_pass_name(&self, id: u32) -> Option<String> {
+        self.redo.iter().rev().find_map(|s| s.passes.iter().find(|p| p.id == id)).map(|p| p.name.clone())
     }
 
     pub fn undo_label(&self) -> Option<&str> {
@@ -1271,6 +1334,7 @@ mod tests {
             edit: None,
             rgb_keyframes: Vec::new(),
             markers: Vec::new(),
+            unfinished: false,
         };
         let mut h = History::default();
         for i in 0..5 {

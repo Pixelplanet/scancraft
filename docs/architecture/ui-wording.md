@@ -60,7 +60,7 @@ A disabled button, ribbon button or menu entry always says why in its tooltip.
 | **Hybrid distance** | “No centre depth · Range may show the background” warns that the preview has returns only away from the centre. During an actual near hold, “Move back · Object too close to scan” and the shorter “Too close · Move back” explain why fusion has paused. They come before every tracking message, including “Tracking lost” (the held frames are what makes tracking lost), in the viewport and the status bar; only the live mask instructions, “Re-locating…” and “Weak projector signal” come first. A short window that cannot show the second view says “Second view needs more height” under the picture when that row fits. | |
 | **Second camera view** | “Second view needs more height” appears below the main picture if both feeds cannot fit. | |
 | **Finishing the surface** | After Stop, while the last keyframes are still merged into the pass: "Capture stopped · 1,234,567 points so far · finishing the surface…". The final count replaces it. | "fusing", "processing", "draining" |
-| **Pass strip** | The strip in the **Pass finished** card (right-hand card slot of the Scan stage) after a capture: **Continue This Pass**, **New Pass, Same Settings**, **New Pass, Other Settings…**. Continue runs on the pass's own settings (scan mode, tracking, object, colour, motion, detail); it says so when the card shows others. | "Resume", "Add to Pass" |
+| **Pass strip** | The strip in the **Pass finished** card (right-hand card slot of the Scan stage) after a capture: **Continue This Pass**, **New Pass, Same Settings**, **New Pass, Other Settings…**. Continue runs on the pass's own settings (scan mode, tracking, object, colour, motion, detail) with the setup's exposure and depth window; it says so when the setup shows others. **New Pass** takes the pass's depth window, exposure, gain and laser settings too. | "Resume", "Add to Pass" |
 | **Starting / preparing the scanner** | What the view shows while a stream starts (connect, live preview, capture, Continue): a spinner, the operation, the step the scanner is at and the seconds since the click, "Starting the capture · Switching the scanner to Cross Lines (the scanner reloads, about 6 s)… · 4 s", "Continuing Scan 2 · Stopping the preview…", "Starting the live preview · Waiting for the first frame…", "Reading the scanner's calibration…". Operations: **Connecting**, **Starting the live preview**, **Starting the capture**, **Continuing <pass>**. The app's own steps: **Stopping the preview**, **Waiting until the scanner is free**, **Starting the scanner**; the driver's: **Switching the scanner to <scan mode>** (with "(the scanner reloads, about 6 s)" when the stream format changes) or **Preparing the scanner for <scan mode>**, **Opening the camera stream**, **Waiting for the first frame**, **Setting up the lasers / the projector**, **Starting the colour camera**. | "Waiting for stream", "Loading" |
 | **Scanner button** | A press of one of the scanner's own buttons: **Play**, **+**, **−**, **M** (`apps/scancraft/src/scanner_buttons.rs`). Each action says itself in a toast that starts with "Scanner button": "Scanner button: Play · starting the capture" / "· stopping the capture", "Scanner button: Play ignored: the capture is still starting", "Scanner button: Play starts nothing: <the Scan card's reason>", "Scanner button +: Exposure 4.00 ms" (with "· applies when the next scan starts" over USB, "· applies when the capture starts" during the preview, ", the highest" / ", the lowest" at the ends), "Scanner button +: Laser exposure 1.20 ms", "Scanner button +: Gain 3", "Scanner button − does nothing in this mode: <why>", "Scanner button M · +/− now change: Laser exposure (0.95 ms)" (with "· the only setting in this mode" when there is one; "(automatic)" while the scanner still adjusts it: only where the stream has an automatic laser exposure, not in Cross Lines + Color), "Scanner button M: + / − change nothing in this mode: <why>", "Scanner button: unknown (no action yet)". After a laser, VCSEL or Hybrid capture over Wi-Fi (no preview on its own, so no button reaches the app): "Live preview stays off over Wi-Fi after this capture · click Live Preview: the scanner's Play button works only while it runs". Never over a toast that offers a choice (the action still happens); the key code only in the log. | "key" in the interface |
 | **Notice** (Scan Setup) | One line after a choice moved other choices to a combination the scanner can scan: "Scan mode changed to Cross Lines and tracking to Marker: Shiny / metal does not go with Full-field HD and Feature tracking." The first sentence names what changed, the second why. | |
@@ -91,6 +91,7 @@ A disabled button, ribbon button or menu entry always says why in its tooltip.
 | **Reference** | The pass that defines the project frame; the other passes are placed relative to it. Make Reference (a pass's context menu) changes it. | "base", "anchor" |
 | **Accept / Keep Whole Pass** (Clean) | The automatic object choice Clean previews: Accept makes exactly the points it keeps the pass's object, Keep Whole Pass says the pass holds only the object (Merge takes every point). Merge uses the automatic choice if nothing is pressed. | "Confirm", "OK" |
 | **Take Over / Open Read-Only** | The answers when another computer has the project open ("Project in Use"): Take Over (destructive) takes its lock, Open Read-Only opens a copy that is saved only to a new place; the tab is named "… (read-only)". Never offered for a ScanCraft running on this computer. | "Break lock", "Steal" |
+| **Another Project Is There** | The question when a new project is saved where another one already is: Save Anyway renames the other project's folder and keeps it (another bundle is replaced; the question says that), Save As… proposes a free name. | |
 | **Close / Quit** | Close a tab; quit the app. | |
 | **Include in Merge / Leave Out of Merge** | Whether Merge uses a pass. | |
 | **Shown / hidden** | The eye in the browser. Tools work on shown passes. | "visible" |
@@ -104,6 +105,13 @@ Fixed phrases for why something is disabled:
 - "Replace, keep or reject the new result first" (a result of Track Again waits)
 - "Apply or cancel the open tool first" (the live preview of Flip, Move / Turn or Two Sides is no
   proposal)
+- "The capture is still starting" / "The capture is stopping"
+- "A file window is already open" (Browse…, Import…)
+- "The laser modes use a fixed range of 150–450 mm" (Near and Far)
+
+A kit button (`kit::button`, `kit::wide_button`) is only drawn grey: egui does not count it as
+disabled and never shows `on_disabled_hover_text` on it. Give its reason with
+`ui_panels::grey_because` or `on_hover_text`.
 
 ## 4. Notes and tooltips
 
@@ -111,6 +119,26 @@ Fixed phrases for why something is disabled:
   do next.
 - What a single setting does goes into that setting's tooltip.
 - Do not write "undoable" in notes: every edit is.
+- An input or source names what goes in: "Merged model", "Pass 3", "Pass 1, Pass 2 and 2 more"; never
+  "Scan passes" alone. Several passes of which some are not aligned: "Pass 2 is not aligned: the passes
+  are put together as they lie. Align them first, or show only one."
+- A step that makes a result outdated says what it deleted and why: "Pass 2 was deleted: deleted the
+  merged model and mesh, which no longer match. Undo restores them." The reason names the pass.
+  One result alone is singular: "deleted the merged model, which no longer matches. Undo restores it."
+- Make Solid names what it takes and what it does not: "Pass 1, Pass 2", "Left out: Pass 4 (not
+  aligned)", also in its status line. A pass that is gone is a "deleted pass" ("From Pass 1, deleted pass").
+- The live view's limit costs no point, and the message says so: "Live view full at 3,000,000 points ·
+  the capture goes on, Stop shows every point".
+- A capture that waits says for what and what to do: "Waiting for the marker map · aim at four or more of
+  its markers", after 10 s also "or choose another map in Scan Setup". Hints are about the pass that
+  runs, never about what the Scan card shows.
+- "Depth window" is what Near and Far set. Where they change nothing the fixed range is shown, and no
+  message says that the window was set.
+- An export card says "Replaces the existing file" when its target is there. A point cloud is proposed as
+  "<project> points.ply", a mesh as "<project>.ply".
+- A refused save says "Not saved: " and the real reason ("Not saved: stop the capture first").
+- Undo and Redo of a capture say what became of the scan: "Undid Scan Pass 2 · Pass 2 is out of the
+  project · Redo brings it back".
 - Values carry their unit; a size says what is measured ("mm rim" for the length around a hole).
 - Make Solid's offset summary says what it did with each pass in one line: "Scan 3 moved 0.15 mm
   along its surface". A correction it did not apply is one short line — "correction refused",

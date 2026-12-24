@@ -63,11 +63,14 @@ pub fn dock(app: &mut ScanCraftApp, ui: &mut egui::Ui, room: Rect) {
 fn capture_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         let paused = app.capture == Capture::Paused;
-        let can = matches!(app.capture, Capture::Running | Capture::Paused);
-        if kit::button(ui, if paused { "Resume" } else { "Pause" }, kit::Button::Normal, can).clicked() {
+        let stopping = (app.capture == Capture::Stopping).then_some("The capture is stopping");
+        let why = if app.capture == Capture::Starting { Some("The capture is still starting") } else { stopping };
+        let r = kit::button(ui, if paused { "Resume" } else { "Pause" }, kit::Button::Normal, why.is_none());
+        if why.into_iter().fold(r, crate::ui_panels::grey_because).clicked() {
             app.toggle_pause();
         }
-        if kit::button(ui, "Stop", kit::Button::Normal, can).on_hover_text("End the pass (Space)").clicked() {
+        // As in the ribbon, a capture can be stopped while it starts.
+        if kit::button(ui, "Stop", kit::Button::Normal, stopping.is_none()).on_hover_text(stopping.unwrap_or("End the pass (Space)")).clicked() {
             app.stop_scan();
         }
     });
@@ -120,7 +123,8 @@ fn scan(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     }
     let summary = scan_modes::summary(&app.scan_config, app.modes(), app.record_colour().on);
     let blocked = app.start_blocked();
-    let mut info = format!("Depth {:.0}–{:.0} mm · Recording raw: {}", app.settings.min_mm, app.settings.max_mm, if app.prefs.record_raw { "on" } else { "off" });
+    let (near, far) = app.shown_window();
+    let mut info = format!("Depth {near:.0}–{far:.0} mm · Recording raw: {}", if app.prefs.record_raw { "on" } else { "off" });
     if let Some(laser) = crate::ui_panels::laser_summary(app) {
         info = format!("{info} · laser {laser}");
     }
@@ -338,12 +342,17 @@ fn mesh(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 fn export(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     let format = app.settings.export_format;
+    let warning = (!format.needs_mesh()).then(|| app.working_warning()).flatten();
     let source = if format.needs_mesh() {
         app.mesh.as_ref().map(|m| format!("Mesh · {} triangles", thousands(m.analysis.triangle_count))).unwrap_or_else(|| "no mesh".into())
     } else {
-        format!("{} · {} points", app.working_source(), thousands(app.working_len()))
+        format!("{} · {} points", app.working_label(), thousands(app.working_len()))
     };
     line(ui, format!("{} → {}", source, format.label()), t.text, true);
     line(ui, format!("Saves to {}", app.export_target().display()), t.text_dim, false);
+    if let Some(warning) = &warning {
+        reason(ui, warning, t.warning);
+        return;
+    }
     reason(ui, "Next: pick the format with one of the buttons; its card sets the file name and exports.", t.text_dim);
 }

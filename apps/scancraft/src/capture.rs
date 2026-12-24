@@ -507,6 +507,12 @@ pub fn write(dir: &Path, id: u32, log: &mut CaptureLog) -> Result<(), String> {
 
 /// A pass's capture files from the project folder `dir`, if it has a capture record.
 pub fn read(dir: &Path, id: u32) -> Option<CaptureLog> {
+    read_noting(dir, id).map(|(log, _)| log)
+}
+
+/// [`read`], with the files beside the record (relative to `dir`) that are there and could not be
+/// read: the record is used without them.
+pub fn read_noting(dir: &Path, id: u32) -> Option<(CaptureLog, Vec<String>)> {
     let path = dir.join(files::capture_path(id));
     if !path.is_file() {
         return None;
@@ -518,18 +524,32 @@ pub fn read(dir: &Path, id: u32) -> Option<CaptureLog> {
             return None;
         }
     };
-    let rows = files::read_tracking_log(&dir.join(files::tracking_log_path(id))).unwrap_or_default();
-    let calibration = files::read_calibration(&dir.join(files::calibration_dir(id)), &record.calibration);
+    let log_path = dir.join(files::tracking_log_path(id));
+    let rows = match files::read_tracking_log(&log_path) {
+        Ok(rows) => rows,
+        // (Used without its rows, the next save would write an empty log over the file.)
+        Err(e) if log_path.exists() => {
+            log::warn!("the capture record of pass {id} is not used: {}: {e}", log_path.display());
+            return None;
+        }
+        Err(_) => Vec::new(),
+    };
+    let calibration_dir = dir.join(files::calibration_dir(id));
+    let there = |n: &String| scancraft_io::fsutil::is_safe_relative(n) && calibration_dir.join(n).exists();
+    let calibration = files::read_calibration(&calibration_dir, &record.calibration);
+    let lost = record.calibration.iter().filter(|n| there(n) && !calibration.iter().any(|(c, _)| c == *n));
+    let mut unread: Vec<String> = lost.map(|n| format!("{}/{n}", files::calibration_dir(id))).collect();
     let live_masks_path = dir.join(scancraft_io::project::live_mask_path(id));
     let live_masks = if live_masks_path.is_file() {
         scancraft_io::live_mask::read_live_masks(&live_masks_path).unwrap_or_else(|e| {
             log::warn!("live mask log of pass {id} is not used: {e}");
+            unread.push(scancraft_io::project::live_mask_path(id));
             Vec::new()
         })
     } else {
         Vec::new()
     };
-    Some(CaptureLog {
+    let log = CaptureLog {
         record,
         rows,
         calibration,
@@ -540,7 +560,8 @@ pub fn read(dir: &Path, id: u32) -> Option<CaptureLog> {
         session_start: None,
         #[cfg(test)]
         test_frame_log_barrier: None,
-    })
+    };
+    Some((log, unread))
 }
 
 /// Credits each completed background merge to the row for its input frame. Repeated IR pairs

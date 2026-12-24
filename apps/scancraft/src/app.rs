@@ -37,8 +37,18 @@ pub(crate) mod project_ops;
 mod tab_ops;
 #[path = "app_marker_maps.rs"]
 pub(crate) mod marker_map_ops;
+#[path = "app_history.rs"]
+mod history_ops;
+#[path = "app_results.rs"]
+pub(crate) mod results;
+#[path = "app_hints.rs"]
+mod hints;
+#[path = "app_scan_window.rs"]
+mod scan_window;
 #[path = "app_view.rs"]
 mod view_ops;
+#[path = "unread.rs"]
+pub(crate) mod unread;
 pub use view_ops::ViewFollow;
 pub use orient_ops::{DatumKind, DatumPicking, OrientPreview, ScalePicking};
 pub use place_ops::{HandPlacing, HandResult, HandStart};
@@ -590,11 +600,12 @@ fn default_project_path() -> String {
     default_project_path_for(&ProjectInfo::default().name)
 }
 
-/// Where a project called `name` is saved unless the user picks another folder.
+/// Where a project called `name` is saved unless the user picks another folder: a free name (what
+/// an earlier session saved there is never proposed again).
 fn default_project_path_for(name: &str) -> String {
     std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
-        .map(|h| std::path::Path::new(&h).join("Documents").join("ScanCraft").join(name).display().to_string())
+        .map(|h| crate::storage::free_path(std::path::Path::new(&h).join("Documents").join("ScanCraft").join(name)).display().to_string())
         .unwrap_or_else(|_| name.to_string())
 }
 
@@ -1025,6 +1036,8 @@ pub struct ScanCraftApp {
     /// start: `continue_pass` is used up once the capture runs, and the card may show another
     /// mode (`settings_mode`). `None` while no capture runs.
     pub(crate) capture_mode: Option<(scancraft_driver::LightSource, scancraft_driver::TrackingMode)>,
+    /// The Camera View's settings as last changed during the last capture (`app_scan_window.rs`).
+    camera_in_capture: Option<scan_window::CameraSettings>,
     /// What the last change of the Scan Setup moved ("Object changed to Everyday object: ...").
     pub setup_notice: Option<SetupNotice>,
     /// The Scan Setup dialog is open.
@@ -1073,6 +1086,8 @@ pub struct ScanCraftApp {
     /// Since when the capture has been locating (Continue Pass), and whether the
     /// status line has said what to do after it took long.
     locating_since: Option<Instant>,
+    /// Since when the capture has been waiting for its stored marker map (`app_hints.rs`).
+    map_wait_since: Option<Instant>,
     locating_hint_said: bool,
     /// The capture locates by markers (a marker seed or stored map): the locating hints ask for
     /// the markers; otherwise for the scanned area, whatever the tracking mode.
@@ -1379,6 +1394,7 @@ impl ScanCraftApp {
             paused_flag: Arc::new(AtomicBool::new(false)),
             continue_pass: None,
             capture_mode: None,
+            camera_in_capture: None,
             setup_notice: None,
             setup_open: false,
             inspector_open: false,
@@ -1399,6 +1415,7 @@ impl ScanCraftApp {
             highlight: None,
             relocated_at: None,
             locating_since: None,
+            map_wait_since: None,
             locating_hint_said: false,
             locate_by_markers: false,
             overlay: None,
@@ -1610,16 +1627,30 @@ impl ScanCraftApp {
     /// [`invalidate_derived`](Self::invalidate_derived), and with `merged` also the merged
     /// model (named in the same message).
     fn invalidate_results(&mut self, reason: &str, merged: bool) -> bool {
+        let unread = self.outdate_unread(|_| merged, |_| true);
+        let dropped = self.invalidate(reason, merged, true);
+        self.say_unread_outdated(reason, &unread, dropped);
+        dropped
+    }
+
+    /// Drops the merged model and/or the mesh, named in one message (`app_results.rs` decides
+    /// which are outdated).
+    fn invalidate(&mut self, reason: &str, merged: bool, mesh: bool) -> bool {
         let merged = merged && self.merged.is_some();
-        let dropped: Vec<&str> = [merged.then_some("merged model"), self.mesh.is_some().then_some("mesh")].into_iter().flatten().collect();
+        let dropped: Vec<&str> = [merged.then_some("merged model"), (mesh && self.mesh.is_some()).then_some("mesh")].into_iter().flatten().collect();
         if merged {
             self.merged = None;
             if self.selection == Some(Node::Merged) {
                 self.selection = None;
             }
         }
-        self.mesh = None;
-        self.solid_offsets = None;
+        if mesh {
+            self.mesh = None;
+            self.solid_offsets = None;
+            if matches!(self.selection, Some(Node::Mesh)) {
+                self.selection = None;
+            }
+        }
         // Make Solid's click targets are a copy of the points as they were: read again (the
         // viewport does it on the next click when the card is open).
         self.solid_picking = None;
@@ -1631,17 +1662,13 @@ impl ScanCraftApp {
             self.tool = None;
         }
         self.close_plane_cut();
-        if matches!(self.selection, Some(Node::Mesh)) {
-            self.selection = None;
-        }
-        // The only shown layer is gone (or the caller cleared the merged model itself before
-        // asking, as Reset Alignment, Accept Align All / Refine All, Accept Align Pass and Scale
-        // do): show the merged model if it remains, else the passes. A visible layer is left be.
+        // The only shown layer is gone: show the merged model if it remains, else the passes. A visible layer is left be.
         self.reveal_something(false);
         if dropped.is_empty() {
             return false;
         }
-        self.show_toast(format!("{reason}: deleted the {}, which no longer match. Undo restores them.", dropped.join(" and ")));
+        let (matches, them) = if dropped.len() == 1 { ("matches", "it") } else { ("match", "them") };
+        self.show_toast(format!("{reason}: deleted the {}, which no longer {matches}. Undo restores {them}.", dropped.join(" and ")));
         true
     }
 
@@ -2057,8 +2084,9 @@ impl ScanCraftApp {
     /// moves the other two choices to a combination the scanner can scan.
     pub fn set_mode_choice(&mut self, c: Choice) {
         let preset_changed = c.light != self.scan_config.light || c.object != self.scan_config.object;
-        let previous_light = self.scan_config.light;
-        let light_changed = c.light != previous_light;
+        let previous = (self.scan_config.light, self.scan_config.object);
+        let window = (self.settings.min_mm, self.settings.max_mm);
+        let light_changed = c.light != previous.0;
         let tracking_changed = c.tracking != self.scan_config.tracking;
         self.scan_config.light = c.light;
         self.scan_config.tracking = c.tracking;
@@ -2076,7 +2104,7 @@ impl ScanCraftApp {
             }
         }
         if light_changed {
-            self.fit_depth_window_to_mode(previous_light);
+            self.fit_depth_window_to_mode(previous, window);
         }
         if light_changed || tracking_changed {
             // + / − change the new mode's own setting (what captures its points), not M's
@@ -2085,38 +2113,24 @@ impl ScanCraftApp {
         }
     }
 
-    /// Fit the depth window when entering a light source. Hybrid's stereo window follows the
-    /// preset even when the user's camera exposure and gain are carried over from another mode.
-    /// Full-field restores its own window if the outgoing window was the default Hybrid range.
-    fn fit_depth_window_to_mode(&mut self, previous_light: scancraft_driver::LightSource) {
-        use scancraft_driver::LightSource::{FullFieldHd, HybridHd};
-        let preset = scan_modes::preset(self.scan_config.light, self.scan_config.object);
-        let (hybrid_near, hybrid_far) = scancraft_driver_revopoint::streams::hybrid::WINDOW_MM;
-        let hybrid_window = (hybrid_near as f32, hybrid_far as f32);
-        let current = (self.settings.min_mm, self.settings.max_mm);
-        let (lo, hi) = if self.scan_config.light == HybridHd {
-            hybrid_window
-        } else if previous_light == HybridHd && self.scan_config.light == FullFieldHd && current == hybrid_window {
-            let Some((_, _, range)) = preset else { return };
-            range
-        } else {
-            if preset.is_some() {
-                return;
-            }
-            let Some((lo, hi)) = self.modes().and_then(|m| m.info.light(self.scan_config.light)).and_then(|t| t.distance_mm) else { return };
-            let (lo, hi) = (lo as f32, hi as f32);
-            if current.0 >= lo && current.1 <= hi {
-                return;
-            }
-            (lo, hi)
-        };
-        if current == (lo, hi) {
+    /// Fit the depth window when entering a light source from `previous` with the window `before`
+    /// (a preset may have moved it since). A window that was still the old mode's own becomes the
+    /// new mode's; one the user set stays where it fits. Hybrid's stereo window always follows
+    /// the preset, also when the camera exposure and gain are carried over from another mode.
+    fn fit_depth_window_to_mode(&mut self, previous: (scancraft_driver::LightSource, scancraft_driver::ObjectType), before: (f32, f32)) {
+        let (light, object) = (self.scan_config.light, self.scan_config.object);
+        let Some((lo, hi)) = self.default_window(light, object) else { return };
+        let follows = light == scancraft_driver::LightSource::HybridHd || self.default_window(previous.0, previous.1) == Some(before);
+        let fits = scan_modes::preset(light, object).is_some() || before.0 >= lo && before.1 <= hi;
+        if !follows && fits && (self.settings.min_mm, self.settings.max_mm) == before {
             return;
         }
         self.settings.min_mm = lo;
         self.settings.max_mm = hi;
-        // No Reset: the window follows the mode's distance, there is no earlier value to go back to.
-        self.note_setup(&format!("Depth window set to {lo:.0}–{hi:.0} mm for {}.", self.scan_config.light.label()), false);
+        if before != (lo, hi) && self.fixed_range().is_none() {
+            // No Reset: the window follows the mode's distance, there is no earlier value to go back to.
+            self.note_setup(&format!("Depth window set to {lo:.0}–{hi:.0} mm for {}.", light.label()), false);
+        }
     }
 
     /// The user picked `value` of `field` in the Scan Setup (`c` is the choice with it set): the
@@ -2181,6 +2195,7 @@ impl ScanCraftApp {
         if kept.is_some() {
             self.scan_config.laser_exposure_us = kept;
         }
+        self.note_camera_in_capture();
     }
 
     /// Why the current choice cannot be scanned, if it cannot.
@@ -2218,6 +2233,9 @@ impl ScanCraftApp {
         }
         if pass.is_cleaned() {
             return Some("A cleaned pass cannot be continued: reset its cleaning first".into());
+        }
+        if let Some(why) = pass.continue_unread() {
+            return Some(why);
         }
         let Some(conn) = &self.connection else { return Some("Connect a scanner first".into()) };
         if self.capture != Capture::Idle {
@@ -2296,6 +2314,9 @@ impl ScanCraftApp {
         }
         if let Some(why) = self.track_again_holds_capture() {
             return Some(why.to_string());
+        }
+        if self.busy.is_some() {
+            return Some("Another operation is running".to_string());
         }
         self.mode_blocked().or_else(|| self.locate_blocked(None))
     }
@@ -2401,6 +2422,12 @@ impl ScanCraftApp {
         if self.capture != Capture::Idle {
             return Some("Stop the capture first".to_string());
         }
+        if let Some(why) = self.track_again_holds_capture() {
+            return Some(why.to_string());
+        }
+        if self.busy.is_some() {
+            return Some("Another operation is running".to_string());
+        }
         let p = self.passes.iter().find(|p| p.id == id)?;
         let config = self.new_pass_config(p);
         self.mode_blocked_for(&config).or_else(|| self.locate_blocked_with(&config, None))
@@ -2417,18 +2444,14 @@ impl ScanCraftApp {
     /// New Pass, Same Settings: the setup of the pass just captured (it already is the card's
     /// unless the user changed it since), a new pass.
     pub fn new_pass_same_settings(&mut self) {
-        if let Some(p) = self.strip_pass() {
-            self.scan_config = self.new_pass_config(p);
-        }
+        self.take_setup_of_strip_pass();
         self.stage = Stage::Scan;
         self.start_scan();
     }
 
     /// New Pass, Other Settings…: the dialog, starting from the pass just captured.
     pub fn new_pass_other_settings(&mut self) {
-        if let Some(p) = self.strip_pass() {
-            self.scan_config = self.new_pass_config(p);
-        }
+        self.take_setup_of_strip_pass();
         self.open_setup();
     }
 
@@ -2469,12 +2492,19 @@ impl ScanCraftApp {
             }
             return;
         }
-        if self.engine_replacement_blocks_stream() {
-            return;
-        }
         if let Some(why) = self.track_again_holds_capture() {
             self.continue_pass = None;
             self.say(Tone::Warning, why);
+            return;
+        }
+        // A running save moves the raw recordings, an open or merge replaces what the pass would
+        // be added to: a capture started meanwhile would lose its recording or its place.
+        if self.busy.is_some() {
+            self.continue_pass = None;
+            self.say(Tone::Warning, "Another operation is running: start the capture when it is done");
+            return;
+        }
+        if self.engine_replacement_blocks_stream() {
             return;
         }
         let Some(conn) = &self.connection else { return };
@@ -2506,6 +2536,7 @@ impl ScanCraftApp {
         self.capture = Capture::Starting;
         self.capture_mode = Some((config.light, config.tracking));
         self.last_capture = None;
+        self.camera_in_capture = None;
         // Global Marker: say which of the three starts this is (a chosen map, a map built while
         // capturing, a marker map capture), never silently (R13).
         match (self.global_marker_plan(), self.continue_pass) {
@@ -2671,16 +2702,32 @@ impl ScanCraftApp {
         [self.project.store.data_dir(), self.project.staging.clone()].into_iter().flatten().any(|d| std::fs::read_dir(d.join(&name)).is_ok_and(|mut e| e.next().is_some()))
     }
 
+    /// Whether this bundle tab's working folder holds raw recordings its bundle does not.
+    pub(crate) fn bundle_lacks_recordings(&self) -> bool {
+        let crate::storage::Store::Bundle { work, dir } = &self.project.store else { return false };
+        let deleted: Vec<String> = self.deleted_passes().into_iter().map(scancraft_io::project::pass_dir).collect();
+        let of_deleted = |f: &std::path::Path| f.parent().and_then(|p| p.file_name()).is_some_and(|n| deleted.iter().any(|d| n == d.as_str()));
+        raw_files_in(dir).iter().any(|f| !of_deleted(&f.0)) && work.lock().is_ok_and(|w| !w.held_contents().includes(scancraft_io::bundle::Item::RawRecordings))
+    }
+
     /// "raw scan recordings (1.2 GB in <folder>)" when this tab's staging folder holds some (they
-    /// are in no saved project yet).
+    /// are in no saved project yet), or a bundle's working folder does and the bundle left them out.
     pub fn staged_raw_note(&self) -> Option<String> {
-        let dir = self.project.staging.as_ref()?;
+        let work = self.project.raw_not_in_bundle.then(|| self.project.store.data_dir()).flatten();
+        let dir = &self.project.staging.clone().or(work)?;
         let bytes: u64 = raw_files_in(dir).iter().map(|f| f.1).sum();
         (bytes > 0).then(|| format!("raw scan recordings ({} in {})", scancraft_io::fsutil::format_bytes(bytes), dir.display()))
     }
 
+    /// The passes that were in this project and are no longer.
+    pub(crate) fn deleted_passes(&self) -> Vec<u32> {
+        let here = |id: u32| self.passes.iter().any(|p| p.id == id) || self.project.unread.passes.iter().any(|r| r.id == id);
+        self.project.seen_passes.iter().copied().filter(|id| !here(*id)).collect()
+    }
+
     /// Pass folders in the project folder with a recording or capture record of a pass the
-    /// project does not have (scanned, never saved).
+    /// project does not have (scanned, never saved). One the project has but could not read is not
+    /// among them.
     pub fn unsaved_pass_folders(&self) -> Vec<u32> {
         let Some(dir) = self.project.store.data_dir() else { return Vec::new() };
         let mut ids: Vec<u32> = std::fs::read_dir(&dir)
@@ -2688,7 +2735,7 @@ impl ScanCraftApp {
             .flatten()
             .flatten()
             .filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_prefix("pass-")).and_then(|n| n.parse::<u32>().ok()).map(|id| (id, e.path())))
-            .filter(|(id, _)| !self.passes.iter().any(|p| p.id == *id))
+            .filter(|(id, _)| !self.passes.iter().any(|p| p.id == *id) && !self.project.seen_passes.contains(id) && !self.project.unread.passes.iter().any(|r| r.id == *id))
             .filter(|(_, path)| std::fs::read_dir(path).into_iter().flatten().flatten().any(|f| f.file_name().to_str().is_some_and(|n| n == "capture.json" || scancraft_io::capture::is_raw_stream_name(n))))
             .map(|(id, _)| id)
             .collect();
@@ -2852,6 +2899,7 @@ impl ScanCraftApp {
         }
         self.camera_from_preset = false;
         self.scan_config.camera_override = true;
+        self.note_camera_in_capture();
         if self.capture != Capture::Idle && self.camera_control() == scancraft_driver::CameraControl::Live {
             self.set_parameter(param);
         }
@@ -2873,6 +2921,7 @@ impl ScanCraftApp {
             }
             _ => return,
         };
+        self.note_camera_in_capture();
         if self.capture != Capture::Idle && self.step_control(kind) == Some(scancraft_driver::CameraControl::Live) {
             self.set_parameter(param);
         }
@@ -3013,7 +3062,12 @@ impl ScanCraftApp {
                             Err(e) => log::warn!("factory laser model metroExtra.bin could not be parsed: {e}"),
                         }
                     }
-                    let continued = self.continue_pass.take().and_then(|id| self.passes.iter_mut().find(|p| p.id == id));
+                    let continued = self.continue_pass.take().filter(|id| self.passes.iter().any(|p| p.id == *id));
+                    // The capture is a step of the undo history (a marker map capture keeps no pass).
+                    if !self.marker_maps.capturing() {
+                        self.record_capture(continued.or(self.reserved_pass).unwrap_or(self.next_pass_id), continued.is_some());
+                    }
+                    let continued = continued.and_then(|id| self.passes.iter_mut().find(|p| p.id == id));
                     let mut dropped_choice: Option<String> = None;
                     let mut model_basis = None;
                     let mut hid_others: Option<&'static str> = None;
@@ -3022,6 +3076,7 @@ impl ScanCraftApp {
                     let mut marker_seed: Option<scancraft_markers::MarkerMap> = None;
                     self.hidden_for_capture = None;
                     self.locating_since = None;
+                    self.map_wait_since = None;
                     self.locating_hint_said = false;
                     let (id, tracker, verb) = match continued {
                         Some(pass) => {
@@ -3080,6 +3135,9 @@ impl ScanCraftApp {
                             let name = if self.marker_maps.capturing() { "Marker map capture".to_string() } else {
                                 crate::imports::unique_name(&format!("Pass {id}"), &self.passes.iter().map(|p| p.name.clone()).collect::<Vec<_>>())
                             };
+                            if !self.marker_maps.capturing() {
+                                self.history.relabel_last(format!("Scan {name}"));
+                            }
                             self.passes.push(ScanPass {
                                 id,
                                 name,
@@ -3428,7 +3486,7 @@ impl ScanCraftApp {
             self.near_hold = u.near_hold;
             self.turntable_state = u.turntable_state;
             self.distance_histogram = crate::distance_histogram::DistanceHistogram::new(
-                &u.distance_samples_mm, u.distance_window_mm.unwrap_or((self.settings.min_mm, self.settings.max_mm)),
+                &u.distance_samples_mm, self.fixed_range().or(u.distance_window_mm).unwrap_or((self.settings.min_mm, self.settings.max_mm)),
             );
             // The newest picture of each feed; only the feeds a card shows are uploaded (below).
             if let Some(img) = u.ir_image {
@@ -3476,6 +3534,7 @@ impl ScanCraftApp {
             }
             if u.tracking.is_some() {
                 self.tracking = u.tracking;
+                self.note_marker_map_wait();
             }
             if u.rates.is_some() {
                 self.rates = u.rates;
@@ -3503,11 +3562,16 @@ impl ScanCraftApp {
             if !matches!(self.capture, Capture::Running | Capture::Paused) || u.new_points.is_empty() {
                 continue;
             }
-            let total: usize = self.passes.iter().map(|p| p.layer.len()).sum();
-            if total + u.new_points.len() > self.settings.point_budget {
+            // The running pass's own points: earlier passes take no room from its live view.
+            let pass = self.active_pass.and_then(|id| self.passes.iter_mut().find(|p| p.id == id));
+            if pass.as_ref().map_or(0, |p| p.layer.len()) + u.new_points.len() > self.settings.point_budget {
+                if let Some(pass) = pass {
+                    pass.frames += 1;
+                }
                 if !self.budget_reached {
                     self.budget_reached = true;
-                    self.say(Tone::Warning, format!("Point budget of {} reached; new points are not kept", thousands(self.settings.point_budget)));
+                    // The tracker keeps every point: Stop takes the pass's surface from it.
+                    self.say(Tone::Warning, format!("Live view full at {} points · the capture goes on, Stop shows every point", thousands(self.settings.point_budget)));
                 }
                 continue;
             }
@@ -3529,11 +3593,15 @@ impl ScanCraftApp {
         self.passes.iter().map(|p| p.layer.len()).sum()
     }
 
-    /// The passes meshing and export work on: the visible ones, or all when none is visible
-    /// (a result hides the passes it was made from). Cleaning uses `clean_targets` instead.
+    /// The passes meshing and export work on: the visible ones; when none is visible (a result
+    /// hides the passes), those the mesh was made from, else all. Cleaning uses `clean_targets` instead.
     pub fn input_passes(&self) -> impl Iterator<Item = &ScanPass> {
         let any_visible = self.passes.iter().any(|p| p.layer.visible);
-        self.passes.iter().filter(move |p| p.layer.visible || !any_visible)
+        let of_the_mesh = self.passes_of_the_mesh();
+        self.passes.iter().filter(move |p| match &of_the_mesh {
+            Some(ids) => ids.contains(&p.id),
+            None => p.layer.visible || !any_visible,
+        })
     }
 
     /// The visible passes (all when none is visible) put together: what meshing and point export
@@ -3547,9 +3615,9 @@ impl ScanCraftApp {
     }
 
     /// Whether meshing and export take the merged model: it is shown, or nothing is shown and
-    /// it exists.
+    /// it exists (and the mesh was not made from passes).
     fn working_is_merged(&self) -> bool {
-        self.merged.as_ref().is_some_and(|m| m.layer.visible || !self.passes.iter().any(|p| p.layer.visible))
+        self.merged.as_ref().is_some_and(|m| m.layer.visible || !self.passes.iter().any(|p| p.layer.visible) && self.passes_of_the_mesh().is_none())
     }
 
     /// The cloud meshing and point export work on: the merged model when it is shown, else the
@@ -3661,9 +3729,12 @@ impl ScanCraftApp {
                     edit: p.edit.clone(),
                     rgb_keyframes: p.rgb_keyframes.clone(),
                     markers: p.markers.clone(),
+                    unfinished: self.unfinished(p.id),
                 })
                 .collect(),
+            capture: None,
             solid_keep: self.solid_keep.clone(),
+            unread_outputs: self.project.unread.outputs.clone(),
             label: label.to_string(),
             at: std::time::SystemTime::now(),
             #[cfg(test)]
@@ -3674,6 +3745,7 @@ impl ScanCraftApp {
     /// Records the state before an action in the undo history, then drops the oldest steps if
     /// the history holds too much memory of its own.
     fn record(&mut self, snapshot: Snapshot) {
+        self.project.seen_passes.extend(snapshot.passes.iter().map(|p| p.id));
         self.history.push(snapshot);
         let live = self.snapshot("").blocks();
         self.history.trim(&live);
@@ -3695,7 +3767,7 @@ impl ScanCraftApp {
 
     /// Puts a snapshot's project back. Its layers come back as they were (same points, same GPU
     /// copy); only what is shown or hidden stays as it is now.
-    fn restore(&mut self, s: Snapshot) {
+    fn restore(&mut self, s: Snapshot, message: &str) {
         // Any move through the history (Undo of a toast, Ctrl+Z, the timeline) outdates a toast:
         // its message and its choice (Choose Object, metres → mm) describe the state left.
         self.dismiss_toast();
@@ -3713,6 +3785,7 @@ impl ScanCraftApp {
         // The kept-open places belong to the restored state (an orientation step moves them
         // with the frame).
         self.solid_keep = s.solid_keep;
+        self.project.unread.outputs = s.unread_outputs;
         if matches!(self.tool, Some(Tool::IsolateObject | Tool::AiSegment | Tool::Datums | Tool::Scale(_) | Tool::PlaneCut)) {
             self.tool = None;
         }
@@ -3730,21 +3803,14 @@ impl ScanCraftApp {
         let visible: HashMap<u32, bool> = self.passes.iter().map(|p| (p.id, p.layer.visible)).collect();
         // Trackers whose discard flags differ from the restored ones are brought back in line.
         let mut resync = Vec::new();
+        let history = &self.history;
         self.passes = s
             .passes
             .into_iter()
-            .map(|p| {
+            .map(|mut p| {
+                resync.extend(history.resync(&mut p));
                 let mut layer = p.layer;
                 layer.visible = visible.get(&p.id).copied().unwrap_or(true);
-                let flags: Vec<(u64, bool)> = p.keyframes.iter().map(|k| (k.id, k.discarded)).collect();
-                let differs = p
-                    .tracker
-                    .try_lock()
-                    .map(|t| t.keyframes().iter().any(|k| flags.iter().any(|(id, d)| *id == k.id && *d != k.discarded)))
-                    .unwrap_or(true);
-                if differs {
-                    resync.push((p.id, p.tracker.clone(), flags));
-                }
                 ScanPass { id: p.id, name: p.name, layer, frames: p.frames, tracker: p.tracker, keyframes: p.keyframes, meta: p.meta, tinted: None, mask: p.mask, surface: p.surface, edit: p.edit, rgb_keyframes: p.rgb_keyframes, markers: p.markers }
             })
             .collect();
@@ -3772,7 +3838,7 @@ impl ScanCraftApp {
         self.show_something();
         // Several passes may need their frames restored: one job, one pass after the other.
         if !resync.is_empty() {
-            self.spawn_frames_job(resync);
+            self.spawn_frames_job(resync, message);
         }
     }
 
@@ -3839,24 +3905,16 @@ impl ScanCraftApp {
     /// Re-applies discard flags to the trackers of restored passes and takes their rebuilt
     /// models (one job for all of them, so a jump over several steps never collides with a job
     /// still running).
-    fn spawn_frames_job(&mut self, passes: Vec<(u32, SharedTracker, Vec<(u64, bool)>)>) {
+    fn spawn_frames_job(&mut self, passes: Vec<history_ops::Resync>, message: &str) {
         if self.busy.is_some() {
             return;
         }
         self.busy = Some("Restoring frames".to_string());
         let tx = self.job_tx.clone();
+        let message = message.to_string();
         self.rt.spawn_blocking(move || {
             // All rebuilt first, then reported: the first result ends the busy state.
-            let results: Vec<JobResult> = passes
-                .into_iter()
-                .map(|(pass, tracker, flags)| match tracker.lock() {
-                    Ok(mut t) => {
-                        t.set_discarded_many(&flags);
-                        JobResult::Rebuilt { pass, points: t.fused_points(), keyframes: KeyframeInfo::list(&t), message: "Restored the frames".into() }
-                    }
-                    Err(_) => JobResult::Failed("The pass's tracker is unavailable".into()),
-                })
-                .collect();
+            let results: Vec<JobResult> = passes.into_iter().map(|p| p.run(message.clone())).collect();
             for result in results {
                 let _ = tx.blocking_send(result);
             }
@@ -3928,10 +3986,14 @@ impl ScanCraftApp {
             self.say(Tone::Warning, "This pass is cleaned: reset its cleaning before discarding or restoring frames");
             return;
         }
+        if let Some(why) = self.passes.iter().find(|p| p.id == pass).and_then(|p| p.cleaning_unread()) {
+            self.say(Tone::Warning, why);
+            return;
+        }
         let Some(tracker) = self.passes.iter().find(|p| p.id == pass).map(|p| p.tracker.clone()) else { return };
         let verb = if discarded { "Discarded" } else { "Restored" };
         self.record(self.snapshot(&format!("{} Frame {frame}", if discarded { "Discard" } else { "Restore" })));
-        self.take_back_whole_pass_object(pass);
+        self.frames_change(pass);
         self.spawn_tracker_job(if discarded { "Discarding frame" } else { "Restoring frame" }, pass, tracker, move |t| {
             if t.set_discarded(frame, discarded) {
                 format!("{verb} frame {frame}")
@@ -3951,9 +4013,13 @@ impl ScanCraftApp {
             self.say(Tone::Warning, "This pass is cleaned: reset its cleaning before discarding frames");
             return;
         }
+        if let Some(why) = p.cleaning_unread() {
+            self.say(Tone::Warning, why);
+            return;
+        }
         let tracker = p.tracker.clone();
         self.record(self.snapshot(&format!("Discard Frames from {frame}")));
-        self.take_back_whole_pass_object(pass);
+        self.frames_change(pass);
         self.spawn_tracker_job("Discarding frames", pass, tracker, move |t| {
             // Counted on the tracker: a pose-led pass also stores the fused frames that are not
             // keyframes, and this discards them too.
@@ -4028,11 +4094,16 @@ impl ScanCraftApp {
         if steps == 0 || !self.can_edit() {
             return;
         }
+        if self.jump_waits(steps) {
+            self.say(Tone::Warning, history_ops::STILL_FINISHING);
+            return;
+        }
+        let captures = self.captures_note(steps);
         let steps_list = self.history.timeline();
         let done = self.history.done_count();
         let current = self.snapshot("");
+        self.project.seen_passes.extend(current.passes.iter().map(|p| p.id));
         let Some(target) = self.history.jump(current, steps) else { return };
-        self.restore(target);
         let message = if steps < 0 {
             let undone: Vec<&str> = steps_list[(done as isize + steps) as usize..done].iter().rev().map(|s| s.label.as_str()).collect();
             if undone.len() == 1 { format!("Undid {}", undone[0]) } else { format!("Undid {} steps (back to before {})", undone.len(), undone.last().copied().unwrap_or_default()) }
@@ -4040,6 +4111,8 @@ impl ScanCraftApp {
             let redone: Vec<&str> = steps_list[done..done + steps as usize].iter().map(|s| s.label.as_str()).collect();
             if redone.len() == 1 { format!("Redid {}", redone[0]) } else { format!("Redid {} steps (up to {})", redone.len(), redone.last().copied().unwrap_or_default()) }
         };
+        let message = captures.map_or(message.clone(), |c| format!("{message} · {c}"));
+        self.restore(target, &message);
         self.say(Tone::Normal, message);
     }
 
@@ -4072,7 +4145,7 @@ impl ScanCraftApp {
     }
 
     pub fn delete_pass(&mut self, id: u32) {
-        if !self.can_edit() {
+        if !self.can_edit() || self.refuse_unfinished(Some(id)) {
             return;
         }
         let name = self.passes.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_default();
@@ -4080,6 +4153,12 @@ impl ScanCraftApp {
         if self.hand.as_ref().is_some_and(|h| h.pass == id || h.onto == Some(id)) || self.passes.iter().any(|p| p.id == id && p.meta.alignment.is_placed()) {
             self.end_hand();
         }
+        let recording = match &self.project.store {
+            _ if !self.passes.iter().any(|p| p.id == id && Self::recorded(p)) => "",
+            crate::storage::Store::Folder { .. } => " · its raw recording stays in the project folder",
+            crate::storage::Store::Bundle { .. } => " · saving leaves its raw recording out of the bundle",
+            _ => "",
+        };
         self.record(self.snapshot(&format!("Delete {name}")));
         let was_reference = self.passes.iter().any(|p| p.id == id && p.meta.alignment == AlignState::Reference);
         self.passes.retain(|p| p.id != id);
@@ -4102,7 +4181,8 @@ impl ScanCraftApp {
         if self.selection == Some(Node::Pass(id)) {
             self.selection = None;
         }
-        self.say(Tone::Normal, format!("Deleted {name}"));
+        self.passes_changed(&[id], &format!("{name} was deleted"));
+        self.say(Tone::Normal, format!("Deleted {name}{recording}"));
         // The deleted pass may have been the only layer shown.
         self.reveal_something(false);
     }
@@ -4123,10 +4203,10 @@ impl ScanCraftApp {
     }
 
     pub fn clear_session(&mut self) {
-        if !self.can_edit() || !self.has_geometry() {
+        if !self.can_edit() || !self.has_geometry() || self.refuse_unfinished(None) {
             return;
         }
-        self.record(self.snapshot("Clear Session"));
+        self.record(self.snapshot("Clear All"));
         self.passes.clear();
         self.pending_final.clear();
         self.last_capture = None;
@@ -4135,6 +4215,7 @@ impl ScanCraftApp {
         self.object_picking = None;
         self.merged = None;
         self.mesh = None;
+        self.project.unread.outputs.clear();
         self.solid_offsets = None;
         self.solid_picking = None;
         self.solid_keep.clear();
@@ -4163,6 +4244,10 @@ impl ScanCraftApp {
                 }
             }
             _ if self.capture != Capture::Idle => Some("Stop the capture first"),
+            // Their last frames would be missing from the result, unseen.
+            Tool::Strays | Tool::PlaneCut | Tool::Outliers | Tool::Downsample | Tool::Crop | Tool::IsolateObject | Tool::AiSegment if self.passes.iter().any(|p| p.layer.visible && self.unfinished(p.id)) => {
+                Some(history_ops::STILL_FINISHING)
+            }
             Tool::Strays => self.strays_blocked(),
             Tool::PlaneCut | Tool::Outliers | Tool::Downsample | Tool::Crop => {
                 if !self.has_geometry() {
@@ -4179,6 +4264,7 @@ impl ScanCraftApp {
             {
                 Some("Waiting for scanner colour")
             }
+            Tool::Reconstruct | Tool::MakeSolid | Tool::Export(ExportFormat::PlyCloud) if self.solid_or_working_unfinished(tool) => Some(history_ops::STILL_FINISHING),
             Tool::Reconstruct | Tool::MakeSolid => (self.working_len() == 0).then_some("No points to work on: scan first"),
             Tool::IsolateObject => {
                 if let Some(why) = self.isolate_blocked() {
@@ -4200,7 +4286,8 @@ impl ScanCraftApp {
             Tool::Flip(id) | Tool::MoveTurn(id) | Tool::TwoSides(id) => self.hand_blocked(Some(id)),
             Tool::Datums => self.datums_blocked(),
             Tool::Scale(id) => self.scale_blocked(Some(id)),
-            Tool::SaveProject => (!self.has_geometry()).then_some("Nothing to save yet"),
+            // (A pass without points, kept for its raw recording, is something to save.)
+            Tool::SaveProject => (!self.has_geometry() && self.passes.is_empty()).then_some("Nothing to save yet"),
             Tool::Export(f) => {
                 if f.needs_mesh() {
                     self.mesh.is_none().then_some("Reconstruct a surface first")
@@ -4319,11 +4406,12 @@ impl ScanCraftApp {
         self.settings.export_path = format!("{}.{}", stem.display(), format.extension());
     }
 
-    /// The project's name as a file name, with the extension of `format`.
+    /// The project's name as a file name, with the extension of `format`; a point cloud's says so
+    /// ("Part points.ply"), so that it does not replace the mesh saved as PLY.
     pub fn export_default_name(&self, format: ExportFormat) -> String {
         let stem: String = self.project.name.trim().chars().map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { '_' } else { c }).collect();
         let stem = stem.trim_matches(|c: char| c == '.' || c == ' ');
-        format!("{}.{}", if stem.is_empty() { "scan" } else { stem }, format.extension())
+        format!("{}{}.{}", if stem.is_empty() { "scan" } else { stem }, if format.needs_mesh() { "" } else { " points" }, format.extension())
     }
 
     /// Where a relative export file name goes: the saved project's folder (next to a bundle),
@@ -4419,6 +4507,7 @@ impl ScanCraftApp {
                 let mut layer = MergedLayer::new(cloud, g, m.passes, m.summary);
                 layer.layer.visible = visible;
                 layer.table_cut = m.table_cut;
+                layer.cleaned = true;
                 self.merged = Some(layer);
             }
         }
@@ -4502,8 +4591,11 @@ impl ScanCraftApp {
     /// Drops what was made from the passes in `changed` before they changed: the merged model if
     /// it contains one of them, and the mesh.
     fn invalidate_after_cleaning(&mut self, changed: &[u32], reason: &str) {
-        let merged_stale = self.merged.as_ref().is_some_and(|m| changed.iter().any(|id| m.passes.contains(id)));
-        self.invalidate_results(reason, merged_stale);
+        let of_changed = |passes: &[u32]| changed.iter().any(|id| passes.contains(id));
+        let merged_stale = self.merged.as_ref().is_some_and(|m| of_changed(&m.passes));
+        let unread = self.outdate_unread(|passes| passes.is_empty() || of_changed(passes), |_| true);
+        let dropped = self.invalidate(reason, merged_stale, true);
+        self.say_unread_outdated(reason, &unread, dropped);
     }
 
     /// Whether any shown pass has been cleaned or has an object accepted for the whole pass
@@ -5022,7 +5114,7 @@ impl ScanCraftApp {
     /// Why the live AI mask cannot work in a scan with the chosen settings, if it cannot
     /// (`live_ai::mask_off_reason`): such a pass is captured unmasked.
     pub fn live_mask_off_reason(&self) -> Option<String> {
-        crate::live_ai::mask_off_reason(self.connection.as_ref().map(|c| &c.capabilities), &self.scan_config)
+        crate::live_ai::mask_off_reason(self.connection.as_ref().map(|c| &c.capabilities), &self.hint_config())
     }
 
     /// Whether a stream (Live Preview or a capture) is running that the live mask reports on.
@@ -5397,11 +5489,12 @@ impl ScanCraftApp {
             }
             Tool::Reconstruct => {
                 let input = self.working_cloud();
+                let source = Some(self.working_mesh_source());
                 let config = scancraft_mesh::SurfaceConfig { cell_mm: s.mc_cell_mm, detail: s.mesh_smoothness, ..Default::default() };
                 let smoother = (s.mesh_auto_smooth > 0).then(|| smoother(s.mesh_auto_smooth, s.smooth_keep_edges));
                 let prepare = scancraft_mesh::PrepareConfig { suppress_artefacts: s.mesh_suppress_artefacts, remove_markers: s.mesh_remove_markers, ..Default::default() };
                 // The passes' listed markers, found on their surfaces in the job (as Make Solid does).
-                let markers_from = s.mesh_remove_markers.then(|| self.solid_input());
+                let markers_from = (s.mesh_remove_markers && self.working_has_pass_markers()).then(|| self.solid_input());
                 self.spawn_undoable("Reconstructing the surface", "Reconstruct Surface", move || {
                     let markers = match markers_from.map(project_ops::listed_markers).transpose() {
                         Ok(m) => m.unwrap_or_default(),
@@ -5439,21 +5532,23 @@ impl ScanCraftApp {
                         },
                         if holes > 0 { format!(" · {holes} openings: Fill Holes closes them") } else { String::new() }
                     );
-                    JobResult::Mesh { message, mesh, analysis, offsets: None }
+                    JobResult::Mesh { message, mesh, analysis, offsets: None, source }
                 });
             }
             Tool::Smooth => {
                 let Some(mut mesh) = self.mesh.as_ref().map(|m| (*m.mesh).clone()) else { return };
+                let source = self.mesh.as_ref().and_then(|m| m.source.clone());
                 let sm = smoother(s.smooth_iterations, s.smooth_keep_edges);
                 let it = s.smooth_iterations;
                 self.spawn_undoable("Smoothing", "Smooth", move || {
                     sm.smooth(&mut mesh);
                     let analysis = Mesher::analyze(&mesh);
-                    JobResult::Mesh { mesh, analysis, message: format!("Smoothed (strength {it})"), offsets: None }
+                    JobResult::Mesh { mesh, analysis, message: format!("Smoothed (strength {it})"), offsets: None, source }
                 });
             }
             Tool::FillHoles => {
                 let Some(mut mesh) = self.mesh.as_ref().map(|m| (*m.mesh).clone()) else { return };
+                let source = self.mesh.as_ref().and_then(|m| m.source.clone());
                 let (max_mm, keep_largest) = (s.fill_max_mm, s.fill_keep_largest);
                 self.refresh_holes();
                 // The holes the user chose (the size limit sets them until a hole is picked by
@@ -5483,14 +5578,16 @@ impl ScanCraftApp {
                     let analysis = Mesher::analyze(&mesh);
                     let left = scancraft_mesh::HoleFiller::find_holes(&mesh).len();
                     let message = fill_holes_message(report.filled, planned.saturating_sub(report.filled), report.added_triangles, left, analysis.is_watertight, border_kept);
-                    JobResult::Mesh { mesh, analysis, message, offsets: None }
+                    JobResult::Mesh { mesh, analysis, message, offsets: None, source }
                 });
             }
             Tool::MakeSolid => {
                 let input = self.solid_input();
+                let source = Some(self.solid_mesh_source());
                 let names = input.passes_info().1;
                 let keep_open: Vec<_> = self.solid_keep.iter().map(|s| s.to_mesh_site()).collect();
                 let asked = keep_open.len();
+                let left_out = self.solid_left_out().map(|(text, _)| text);
                 let job = SolidJob::from_settings(s, keep_open);
                 let close_tunnels = job.config.surgery.is_some();
                 // The summary belongs to the mesh it was made with: a failed run keeps the old
@@ -5504,20 +5601,24 @@ impl ScanCraftApp {
                             // after the mark was set) cuts nothing and must not be claimed.
                             message.push_str(&kept_open_message(solid.report.keep_open_cut_sites, asked, solid.report.keep_open_no_axis));
                         }
+                        if let Some(left_out) = &left_out {
+                            message.push_str(&format!(" · {left_out}"));
+                        }
                         let offsets = solid_offset_lines(&solid.report, &names);
-                        JobResult::Mesh { mesh: solid.mesh, analysis, message, offsets: (!offsets.is_empty()).then_some(offsets) }
+                        JobResult::Mesh { mesh: solid.mesh, analysis, message, offsets: (!offsets.is_empty()).then_some(offsets), source }
                     }
                     Err(e) => JobResult::Failed(e),
                 });
             }
             Tool::Decimate => {
                 let Some(mesh) = self.mesh.as_ref().map(|m| (*m.mesh).clone()) else { return };
+                let source = self.mesh.as_ref().and_then(|m| m.source.clone());
                 let ratio = s.decimate_ratio;
                 self.spawn_undoable("Decimating", "Decimate", move || {
                     let before = mesh.triangles.len();
                     let out = Mesher::decimate(&mesh, ratio);
                     let analysis = Mesher::analyze(&out);
-                    JobResult::Mesh { message: format!("Decimated {} → {} triangles", thousands(before), thousands(out.triangles.len())), mesh: out, analysis, offsets: None }
+                    JobResult::Mesh { message: format!("Decimated {} → {} triangles", thousands(before), thousands(out.triangles.len())), mesh: out, analysis, offsets: None, source }
                 });
             }
             Tool::Export(format) => {
@@ -5649,7 +5750,8 @@ impl ScanCraftApp {
                     return;
                 }
                 let ext = scancraft_io::project::BUNDLE_EXTENSION;
-                let path = if scancraft_io::project::has_extension(&first, ext) { first } else { std::path::PathBuf::from(format!("{}.{ext}", first.display())) };
+                let asked = scancraft_io::project::has_extension(&first, ext);
+                let path = if asked { first } else { std::path::PathBuf::from(format!("{}.{ext}", first.display())) };
                 self.settings.project_path = path.display().to_string();
                 if picked.purpose == P::SaveProjectAs {
                     // The answer to a close or quit question: save there now; the save itself
@@ -5661,7 +5763,8 @@ impl ScanCraftApp {
                         self.save_refused(format!("{why} · not saved"));
                         return;
                     }
-                    self.save_project(path);
+                    // (The file dialog has asked about replacing a file with this very name.)
+                    self.save_project_with(path, asked);
                 }
             }
             P::WorkRoot => {
@@ -5752,10 +5855,10 @@ impl ScanCraftApp {
                 JobResult::PlaneCut { cut, isolated, message, choose } => self.finish_plane_cut(cut, isolated, message, choose),
                 JobResult::PlaneCutReady(start) => self.plane_cut_ready(*start),
                 JobResult::NoChange(message) => self.say(Tone::Warning, message),
-                JobResult::Mesh { mesh, analysis, message, offsets } => {
+                JobResult::Mesh { mesh, analysis, message, offsets, source } => {
                     self.solid_offsets = offsets;
                     let g = self.generation();
-                    self.mesh = Some(MeshLayer::new(mesh, analysis, g));
+                    self.mesh = Some(MeshLayer { source, ..MeshLayer::new(mesh, analysis, g) });
                     if let Some(m) = &mut self.merged {
                         m.layer.visible = false;
                     }
@@ -5765,7 +5868,8 @@ impl ScanCraftApp {
                     self.selection = Some(Node::Mesh);
                     self.say(Tone::Success, message);
                 }
-                JobResult::Rebuilt { pass, points, keyframes, message } => {
+                JobResult::Resynced { pass, points: None, keyframes, message } => self.on_resynced(pass, keyframes, message),
+                JobResult::Rebuilt { pass, points, keyframes, message } | JobResult::Resynced { pass, points: Some(points), keyframes, message } => {
                     let g = self.generation();
                     if let Some(p) = self.passes.iter_mut().find(|p| p.id == pass) {
                         // Object isolation and the tinted copy were made from the old surface; a Plane Cut
@@ -5850,8 +5954,21 @@ impl ScanCraftApp {
                     }
                     self.project.path = Some(path);
                     self.project.name = name;
-                    self.project.saved_generation = self.next_generation;
+                    // Notes typed and changes made while the save ran are not in the file.
+                    // (Nor the last frames of a capture that was still being finished: those are
+                    // taken first, if they are in by now.)
+                    let saving = self.project.saving.take();
+                    let late = saving.as_ref().is_some_and(|s| s.unfinished) && {
+                        self.refresh_pending_final(None);
+                        self.passes.iter().any(|p| self.unfinished(p.id))
+                    };
+                    let typed = saving.as_ref().is_some_and(|s| s.notes != self.project.notes);
+                    let changed = saving.as_ref().filter(|s| s.generation != self.next_generation);
+                    self.project.saved_generation = changed.map_or(if typed || late { self.next_generation - 1 } else { self.next_generation }, |s| s.generation);
+                    let (changed, last_frames) = (changed.is_some(), changed.is_some_and(|s| s.unfinished) && !late);
                     self.project.proposed = None;
+                    self.project.raw_not_in_bundle = self.bundle_lacks_recordings();
+                    self.unread_replaced();
                     // Staged raw recordings moved into the project: the staging folder goes
                     // (it stays while one of them could not be moved).
                     if self.project.store.data_dir().is_some() {
@@ -5872,6 +5989,23 @@ impl ScanCraftApp {
                             self.quit_confirmed = false;
                         }
                         self.say(Tone::Error, format!("{message} · the raw recordings are still in {}: save again (to a drive with room) before closing", staging.display()));
+                        continue;
+                    }
+                    // The last frames of a capture came in meanwhile: they are saved too.
+                    if let (true, false, Some(path)) = (last_frames, typed, self.project.path.clone()) {
+                        self.show_toast(message.clone());
+                        self.save_project(path);
+                        if self.busy.is_some() {
+                            continue;
+                        }
+                    }
+                    if typed || changed || late {
+                        let what = if late { "the last frames of the capture are still coming in: save again when they are" } else if typed { "the notes typed meanwhile are not saved yet" } else { "what changed meanwhile is not saved yet" };
+                        self.say(Tone::Warning, format!("{message} · {what}"));
+                        self.pending_close = false;
+                        if self.save_all_queue.take().is_some() {
+                            self.quit_confirmed = false;
+                        }
                         continue;
                     }
                     self.say(Tone::Success, message);
@@ -6078,7 +6212,7 @@ const LOCATING_HINT_AFTER: std::time::Duration = std::time::Duration::from_secs(
 
 impl ScanCraftApp {
     pub(crate) fn hybrid_too_near(&self) -> bool {
-        self.capture == Capture::Running && self.scan_config.light == scancraft_driver::LightSource::HybridHd
+        self.capture == Capture::Running && self.settings_light() == scancraft_driver::LightSource::HybridHd
             && self.near_hold
     }
 
@@ -6218,6 +6352,7 @@ impl ScanCraftApp {
                 self.pending_final.remove(&id);
             } else if self.scan_workers.running(id) == 0 && self.refresh_finished_pass(id) {
                 self.pending_final.remove(&id);
+                self.settle_capture_step(id);
             }
         }
     }
@@ -6254,22 +6389,33 @@ impl ScanCraftApp {
         let after = self.passes.iter().find(|p| p.id == id).map(|p| p.layer.len());
         // A switch committed just before Stop can be discovered only after the
         // tracker lock is released. Never leave an empty reference in the merge.
-        if taken && after == Some(0) && before.is_some_and(|n| n > 0) {
+        if taken && after == Some(0) {
+            let nothing = before == Some(0);
             if let Some(p) = self.passes.iter_mut().find(|p| p.id == id) {
                 p.meta.alignment = AlignState::Unaligned;
                 p.meta.included = false;
             }
-            if provisional {
+            if provisional || nothing {
                 self.passes.retain(|p| p.id != id || Self::recorded(p));
-                if let Some(hidden) = self.pending_final.remove(&id) {
+                if let Some(hidden) = self.pending_final.remove(&id).filter(|_| self.active_pass.is_none()) {
                     self.restore_hidden(&hidden);
                 }
                 self.reveal_something(false);
+                // A pass captured since is the reference then.
+                if !self.passes.iter().any(|p| p.meta.alignment.is_placed()) {
+                    if let Some(p) = self.passes.iter_mut().find(|p| p.id != id && (p.layer.len() > 0 || self.active_pass == Some(p.id))) {
+                        p.meta.alignment = AlignState::Reference;
+                    }
+                }
+            }
+            if nothing && self.status.starts_with("Capture stopped · ") {
+                let kept = if self.passes.iter().any(|p| p.id == id) { "; the pass is kept for its raw recording (unplaced, not merged)" } else { "" };
+                self.say(Tone::Warning, format!("Capture stopped · no points{kept}"));
             }
         }
         self.next_generation += 1;
         if let (Some(b), Some(a)) = (before, after) {
-            if (a != b || (taken && self.status.ends_with(FINISHING_SURFACE))) && self.status.starts_with("Capture stopped · ") {
+            if a > 0 && (a != b || (taken && self.status.ends_with(FINISHING_SURFACE))) && self.status.starts_with("Capture stopped · ") {
                 self.say(Tone::Normal, format!("Capture stopped · {}", point_count(a)));
             }
         }
@@ -6316,29 +6462,37 @@ impl ScanCraftApp {
         // A pass that caught nothing is not kept, unless it recorded its raw streams: that
         // recording is what re-running the tracking offline needs. It stays as an unplaced pass,
         // out of the merge, so the next pass can be the reference.
+        // While its worker still works in the last frames, that is not known yet: the pass waits
+        // for `refresh_finished_pass` (a marker map capture has no record and keeps no pass).
         let mut kept_empty = false;
-        if let Some(pass) = finished.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)).filter(|p| p.layer.len() == 0) {
+        let undecided = draining && points == 0 && finished.is_some_and(|id| self.passes.iter().any(|p| p.id == id && p.meta.capture.is_some()));
+        if let Some(pass) = finished.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)).filter(|p| p.layer.len() == 0 && !undecided) {
             if Self::recorded(pass) {
                 kept_empty = true;
                 pass.meta.alignment = AlignState::Unaligned;
                 pass.meta.included = false;
             }
         }
-        self.passes.retain(|p| p.layer.len() > 0 || Some(p.id) != finished || kept_empty);
+        self.passes.retain(|p| p.layer.len() > 0 || Some(p.id) != finished || kept_empty || undecided);
         // What the start hid for the new pass stays hidden (the user shows it again when wanted),
         // unless the pass is gone or kept without points for its raw recording: then the view is
         // as it was before the capture (an empty pass alone would leave the view empty).
         let hidden = self.hidden_for_capture.take().unwrap_or_default();
-        if points == 0 {
+        if points == 0 && !undecided {
             self.restore_hidden(&hidden);
         }
-        self.reveal_something(false);
+        if !undecided {
+            self.reveal_something(false);
+        }
         // A pass set aside as empty (or dropped) takes no late frame: it would be a pass with
         // points that the merge ignores and nothing placed.
         if let Some(id) = finished.filter(|id| !kept_empty && draining && self.passes.iter().any(|p| p.id == *id)) {
             self.pending_final.insert(id, hidden);
         } else {
             self.auto_start = None;
+        }
+        if let Some(id) = finished.filter(|id| !self.pending_final.contains_key(id)) {
+            self.settle_capture_step(id);
         }
         // A capture changes the project (also one that caught no point).
         self.next_generation += 1;
@@ -7576,14 +7730,16 @@ pub(crate) mod tests {
     /// window sizes of the proposal.
     #[test]
     fn the_laser_rows_fit_beside_the_image_at_the_small_window_sizes() {
-        for (w, h) in [(1440.0, 900.0), (1280.0, 720.0), (1100.0, 680.0)] {
+        use scancraft_driver::TrackingMode::{Color, Marker};
+        // Near and Far are live with Color only; with Marker they are grey, at the fixed range.
+        for ((w, h), (tracking, sliders)) in [(1440.0, 900.0), (1280.0, 720.0), (1100.0, 680.0)].into_iter().flat_map(|size| [(size, (Marker, 3)), (size, (Color, 5))]) {
             let (mut app, ctx) = camera_view_app();
             app.stage = Stage::Scan;
             app.show_inset = true;
             app.scan_config.light = scancraft_driver::LightSource::CrossLines;
-            app.scan_config.tracking = scancraft_driver::TrackingMode::Marker;
+            app.scan_config.tracking = tracking;
             let rows = app.laser_settings();
-            assert!(!rows.is_empty(), "the simulator offers laser settings in Cross Lines + Marker");
+            assert!(!rows.is_empty(), "the simulator offers laser settings in Cross Lines");
             for id in 1..=8 {
                 add_pass(&mut app, id, AlignState::Unaligned);
             }
@@ -7600,7 +7756,7 @@ pub(crate) mod tests {
             assert!(l.settings.left() >= l.image.right() && l.settings.right() <= l.card.right() + 0.5 && l.settings.bottom() <= l.card.bottom() + 0.5, "{w}x{h}: settings {:?} in card {:?}", l.settings, l.card);
             // The narrower settings column still gives every laser slider a track to drag.
             let tracks = slider_tracks(&out);
-            assert!(tracks.len() >= 5, "{w}x{h}: exposure, gain, laser rows, near and far: {tracks:?}");
+            assert!(tracks.len() >= sliders, "{w}x{h}: exposure, gain, laser rows, near and far: {tracks:?}");
             assert!(tracks.iter().all(|r| r.width() >= 55.0), "{w}x{h}: every track at least 55 pt: {tracks:?}");
         }
     }
@@ -9433,7 +9589,7 @@ pub(crate) mod tests {
     fn mesh_job() -> JobResult {
         let mesh = Mesh::default();
         let analysis = Mesher::analyze(&mesh);
-        JobResult::Mesh { mesh, analysis, message: "Meshed".into(), offsets: None }
+        JobResult::Mesh { mesh, analysis, message: "Meshed".into(), offsets: None, source: None }
     }
 
     #[test]
@@ -9684,7 +9840,7 @@ pub(crate) mod tests {
         assert!(app.project.path.is_none());
         let target = app.export_target();
         assert!(target.is_absolute());
-        assert!(target.ends_with(std::path::Path::new("ScanCraft").join("Untitled project.ply")), "{target:?}");
+        assert!(target.ends_with(std::path::Path::new("ScanCraft").join("Untitled project points.ply")), "{target:?}");
     }
 
     #[test]
@@ -9762,7 +9918,7 @@ pub(crate) mod tests {
         app.accept_preview();
         assert!(app.mesh.is_none(), "the mesh was made before the pass moved");
         assert!(app.working_source() == "Scan passes");
-        assert!(app.current_toast().is_some_and(|t| t.contains("Undo restores them")));
+        assert!(app.current_toast().is_some_and(|t| t.ends_with("deleted the mesh, which no longer matches. Undo restores it.")));
         app.undo();
         assert!(app.mesh.is_some());
         assert_eq!(app.passes[1].meta.alignment, AlignState::Unaligned);
@@ -12375,7 +12531,7 @@ pub(crate) mod tests {
         let offsets = (!solid_offsets.is_empty()).then(|| solid_offsets.clone());
         let triangles = solid.mesh.triangles.len();
         let mesh = solid.mesh;
-        app.spawn_undoable("Making the solid", "Make Solid", move || JobResult::Mesh { mesh, analysis, message, offsets });
+        app.spawn_undoable("Making the solid", "Make Solid", move || JobResult::Mesh { mesh, analysis, message, offsets, source: None });
         wait_for_jobs(&mut app, Duration::from_secs(60));
         assert!(app.mesh.is_some(), "{}", app.status);
         let project_dir = out.join("project");
@@ -13860,6 +14016,8 @@ pub(crate) mod tests {
         let (mut app, _) = capturing_with(CameraControl::Live);
         app.capture = Capture::Idle;
         app.scan_config.light = LightSource::CrossLines;
+        // The laser mode in which Near and Far are live (grey sliders are not found by colour).
+        app.scan_config.tracking = scancraft_driver::TrackingMode::Color;
         let shown = camera_control_texts(&mut app);
         assert!(shown.iter().any(|t| t == "Power"), "{shown:?}");
         assert_eq!(crate::ui_panels::laser_summary(&app).as_deref(), Some("power 5"));
@@ -18974,7 +19132,8 @@ pub(crate) mod tests {
         assert_ne!(second, first);
         assert!(!shown(&app, first) && shown(&app, second), "only the new pass is shown while scanning");
         assert!(app.status.contains("earlier passes hidden while scanning"), "{}", app.status);
-        assert_eq!(app.history.timeline().len(), steps, "hiding is no history step");
+        assert_eq!(app.history.timeline().len(), steps + 1, "the scan is one history step, hiding is none");
+        assert_eq!(app.history.undo_label(), Some("Scan Pass 2"));
         stop_after(&mut app, second, 6);
         assert!(!shown(&app, first) && shown(&app, second), "after the stop the passes stay as they are");
 
@@ -20757,5 +20916,11 @@ pub(crate) mod tests {
         assert!(!opts.lights.is_empty() && !opts.tracking.is_empty() && !opts.objects.is_empty());
         assert!(opts.lights.iter().chain(std::iter::empty()).all(|o| !o.label.is_empty()));
         assert!(scan_modes::summary(&app.scan_config, app.modes(), false).contains('·'));
+    }
+
+    /// The faults of the 2026-12-23 audits (saving, undo, outdated results).
+    mod audit {
+        use super::*;
+        include!("audit_tests.rs");
     }
 }

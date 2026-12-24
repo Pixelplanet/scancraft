@@ -2,8 +2,7 @@ use crate::import::{ImportedScan, NormalSource, ScanFormat};
 use crate::IoError;
 use byteorder::{BigEndian, ByteOrder, LittleEndian, WriteBytesExt};
 use scancraft_core::{Mesh, PointCloud};
-use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::Path;
 
 /// Export point cloud to binary little-endian PLY file
@@ -16,9 +15,13 @@ use std::path::Path;
 /// Normals are left out when the cloud has none: every point still carries `Point3D`'s default
 /// `[0, 0, 1]` (or a zero vector). Writing those would claim normals the points do not have, and a
 /// reader would not estimate real ones.
+///
+/// Written to a temporary file and renamed: a write that fails keeps the file that was there.
 pub fn save_ply_binary<P: AsRef<Path>>(cloud: &PointCloud, path: P) -> Result<(), IoError> {
-    let file = File::create(path)?;
-    let mut w = BufWriter::new(file);
+    crate::fsutil::atomic_write_with(path.as_ref(), |w| write_ply(cloud, w))
+}
+
+fn write_ply(cloud: &PointCloud, w: &mut impl Write) -> Result<(), IoError> {
     let has_normals = cloud.points.iter().any(|p| p.normal != [0.0, 0.0, 1.0] && p.normal != [0.0; 3]);
 
     writeln!(w, "ply")?;
@@ -60,10 +63,12 @@ pub fn save_ply_binary<P: AsRef<Path>>(cloud: &PointCloud, path: P) -> Result<()
     Ok(())
 }
 
-/// Export triangle mesh to binary little-endian PLY file
+/// Export triangle mesh to binary little-endian PLY file (written as [`save_ply_binary`] does).
 pub fn save_mesh_ply_binary<P: AsRef<Path>>(mesh: &Mesh, path: P) -> Result<(), IoError> {
-    let file = File::create(path)?;
-    let mut w = BufWriter::new(file);
+    crate::fsutil::atomic_write_with(path.as_ref(), |w| write_mesh_ply(mesh, w))
+}
+
+fn write_mesh_ply(mesh: &Mesh, w: &mut impl Write) -> Result<(), IoError> {
 
     writeln!(w, "ply")?;
     writeln!(w, "format binary_little_endian 1.0")?;
@@ -563,6 +568,21 @@ mod tests {
         s += "end_header\n";
         s += body;
         s.into_bytes()
+    }
+
+    #[test]
+    fn a_full_disk_keeps_the_previous_surface() {
+        let dir = std::env::temp_dir().join(format!("scancraft-ply-full-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cloud = |n: usize| Mesh::from_geometry((0..n).map(|i| scancraft_core::Point3D::new([i as f32, 0.0, 0.0])).collect(), Vec::new());
+        let file = dir.join("cleaned.ply");
+        save_mesh_ply_binary(&cloud(2000), &file).unwrap();
+        crate::fsutil::fail_writes_after(Some(30_000));
+        let again = save_mesh_ply_binary(&cloud(20_000), &file);
+        crate::fsutil::fail_writes_after(None);
+        assert!(again.is_err());
+        assert_eq!(load_ply(&file).unwrap().0.len(), 2000);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

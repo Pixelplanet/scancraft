@@ -14,6 +14,7 @@ use crate::ai_segment::ImagePick;
 use crate::app::{Capture, ScanCraftApp};
 use crate::file_picker::PickPurpose;
 use crate::model::thousands;
+use crate::ui_panels::grey_because;
 
 /// Modal dialog for installing, consenting to licences, inspecting, or removing the AI Pack.
 pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
@@ -164,6 +165,7 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
                             Button::Primary,
                             !busy,
                         )
+                        .on_hover_text(if busy { BUSY } else { "Download the models and the runtime they need, then check them" })
                         .clicked()
                         {
                             action_download = true;
@@ -176,7 +178,7 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
                             Button::Primary,
                             !busy && status.live_download_available,
                         )
-                        .on_hover_text("Download mem2 FP16 + FP32 512 px models from GitHub release ai-models-sam21-v1")
+                        .on_hover_text(if busy { BUSY } else { "Download mem2 FP16 + FP32 512 px models from GitHub release ai-models-sam21-v1" })
                         .clicked()
                         {
                             action_download_512 = true;
@@ -189,35 +191,35 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
                             Button::Normal,
                             !busy,
                         )
-                        .on_hover_text("Optional 4-frame-memory 512 px models (FP16 + FP32) from GitHub release ai-models-sam21-v1")
+                        .on_hover_text(if busy { BUSY } else { "Optional 4-frame-memory 512 px models (FP16 + FP32) from GitHub release ai-models-sam21-v1" })
                         .clicked()
                         {
                             action_download_mem4 = true;
                         }
                     } else {
-                        kit::button(ui, "Installed", Button::Normal, false);
+                        kit::button(ui, "Installed", Button::Normal, false).on_hover_text("Every model is installed");
                     }
                     if kit::button(ui, "From folder…", Button::Normal, !busy)
-                        .on_hover_text("Copy and SHA-256-verify pre-downloaded model/runtime files from a local folder")
+                        .on_hover_text(if busy { BUSY } else { "Copy and SHA-256-verify pre-downloaded model/runtime files from a local folder" })
                         .clicked()
                     {
                         action_install_folder = true;
                     }
                     if status.ready {
                         if kit::button(ui, "Re-run Benchmark", Button::Normal, !busy)
-                            .on_hover_text("Re-run the DirectML self-test and speed benchmark across installed live variants")
+                            .on_hover_text(if busy { BUSY } else { "Re-run the DirectML self-test and speed benchmark across installed live variants" })
                             .clicked()
                         {
                             action_rebenchmark = true;
                         }
                     }
                     if status.models_dir.exists() || status.runtime_dir.exists() {
-                        if kit::button(ui, "Remove", Button::Danger, !busy).clicked() {
+                        if kit::button(ui, "Remove", Button::Danger, !busy).on_hover_text(if busy { BUSY } else { "Delete the models and the runtime from this PC" }).clicked() {
                             action_remove = true;
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if kit::button(ui, "Recheck", Button::Normal, !busy).clicked() {
+                        if kit::button(ui, "Recheck", Button::Normal, !busy).on_hover_text(if busy { BUSY } else { "Check the installed files again" }).clicked() {
                             action_refresh = true;
                         }
                     });
@@ -331,13 +333,25 @@ pub fn ai_segment_panes(
     render_3d(app, ctx, ui, right_rect);
 }
 
+/// Install AI Models…, grey with the reason during a capture and for `busy`. Whether it was clicked.
+fn install_button(app: &ScanCraftApp, ui: &mut egui::Ui, kind: Button, busy: Option<&str>) -> bool {
+    let why = if app.capture != Capture::Idle { Some("Stop the capture first") } else { busy };
+    let r = kit::wide_button(ui, "Install AI Models…", kind, why.is_none());
+    why.into_iter().fold(r, grey_because).clicked()
+}
+
+const PROPAGATING: &str = "Propagating: wait or cancel";
+
+/// Why the AI cards' buttons are grey while the app works on something.
+const BUSY: &str = "Another operation is running";
+
 /// Right-hand property card form when `Tool::AiSegment` is open.
 pub fn ai_segment_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     if !app.ai_status.ready {
         kit::status_line(ui, "The AI models are not installed", t.warning);
         kit::note(ui, &format!("{PURPOSE_SENTENCE} {DOWNLOAD_SENTENCE}"));
-        if kit::wide_button(ui, "Install AI Models…", Button::Primary, app.busy.is_none() && app.capture == Capture::Idle).clicked() {
+        if install_button(app, ui, Button::Primary, app.busy.as_ref().map(|_| BUSY)) {
             app.ai_pack_modal = true;
         }
         return;
@@ -374,11 +388,11 @@ pub fn ai_segment_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         let cur = ai.selected;
         let max = total_kfs.saturating_sub(1);
         ui.horizontal(|ui| {
-            if ui.add_enabled(cur > 0 && propagating.is_none(), egui::Button::new("  <  ")).clicked() {
+            if ui.add_enabled(cur > 0 && propagating.is_none(), egui::Button::new("  <  ")).on_disabled_hover_text(if propagating.is_some() { PROPAGATING } else { "First keyframe" }).clicked() {
                 select_kf = Some(cur - 1);
             }
             ui.label(egui::RichText::new(format!("{} / {}", cur + 1, total_kfs)).color(t.text));
-            if ui.add_enabled(cur < max && propagating.is_none(), egui::Button::new("  >  ")).clicked() {
+            if ui.add_enabled(cur < max && propagating.is_none(), egui::Button::new("  >  ")).on_disabled_hover_text(if propagating.is_some() { PROPAGATING } else { "Last keyframe" }).clicked() {
                 select_kf = Some(cur + 1);
             }
         });
@@ -416,7 +430,8 @@ pub fn ai_segment_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             app.ai_status.live_models_ready && !busy,
             egui::Checkbox::new(&mut fast_512, "Fast 512 px model (quick preview)"),
         )
-        .on_hover_text("Uses the 512 px model for ~3x faster interactive clicks and quick propagation (0.999 3D agreement vs 1024 px). Uncheck for full 1024 px detail on final propagation.");
+        .on_hover_text("Uses the 512 px model for ~3x faster interactive clicks and quick propagation (0.999 3D agreement vs 1024 px). Uncheck for full 1024 px detail on final propagation.")
+        .on_disabled_hover_text(if app.ai_status.live_models_ready { BUSY } else { "Download the 512 px models first" });
     let fast_changed = fast_toggle.changed();
 
     ui.add_space(t.space_4);
@@ -437,11 +452,17 @@ pub fn ai_segment_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             kit::status_line(ui, "Click queued · updating as soon as the current mask finishes", t.text_dim);
         }
         ui.horizontal(|ui| {
-            if kit::button(ui, "Undo point", Button::Normal, picks_len > 0).clicked() {
+            let r = kit::button(ui, "Undo point", Button::Normal, picks_len > 0);
+            let r = if picks_len > 0 { r } else { grey_because(r, "No points on this keyframe") };
+            if r.clicked() {
                 do_undo = true;
             }
             if kit::button(ui, "Propagate all", Button::Primary, any_prompts && !busy)
-                .on_hover_text("Track the prompted mask across all RGB keyframes and project onto 3D points")
+                .on_hover_text(match (any_prompts, busy) {
+                    (false, _) => "Click the object on a keyframe first",
+                    (true, true) => BUSY,
+                    (true, false) => "Track the prompted mask across all RGB keyframes and project onto 3D points",
+                })
                 .clicked()
             {
                 do_propagate = true;
@@ -488,7 +509,7 @@ pub fn scan_live_ai_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     app.sync_live_ai_setting();
                 }
             }
-            if kit::wide_button(ui, "Install AI Models…", Button::Normal, app.capture == Capture::Idle).clicked() {
+            if install_button(app, ui, Button::Normal, None) {
                 app.ai_pack_modal = true;
             }
             return;

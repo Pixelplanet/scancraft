@@ -228,13 +228,14 @@ impl ScanCraftApp {
         }
         let merged = self.merged.as_ref().map(|m| {
             let cloud = PointCloud::from_points(project::place(m.layer.cloud.points.clone(), &t));
-            (cloud, m.layer.visible, m.passes.clone(), m.summary.clone(), m.table_cut)
+            (cloud, m.layer.visible, m.passes.clone(), m.summary.clone(), (m.table_cut, m.cleaned))
         });
-        if let Some((cloud, visible, passes, summary, table_cut)) = merged {
+        if let Some((cloud, visible, passes, summary, (table_cut, cleaned))) = merged {
             let mut layer = MergedLayer::new(cloud, self.generation(), passes, summary);
             layer.layer.visible = visible;
             // Its Plane Cut moves with it (the passes keep theirs in their own frames).
             layer.table_cut = table_cut.map(|c| crate::plane_cut::table_into_project(&c, &t));
+            layer.cleaned = cleaned;
             self.merged = Some(layer);
         }
         let mesh = self.mesh.as_ref().map(|m| {
@@ -244,13 +245,17 @@ impl ScanCraftApp {
             for v in &mesh.vertices {
                 mesh.bbox.extend(Vec3::from(v.position));
             }
-            (mesh, m.visible, m.analysis.clone())
+            (mesh, m.visible, m.analysis.clone(), m.source.clone())
         });
-        if let Some((mesh, visible, analysis)) = mesh {
+        if let Some((mesh, visible, analysis, source)) = mesh {
             let mut layer = MeshLayer::new(mesh, analysis, self.generation());
             layer.visible = visible;
+            layer.source = source;
             self.mesh = Some(layer);
         }
+        // One that could not be read cannot move along.
+        let unread = self.outdate_unread(|_| true, |_| true);
+        self.say_unread_outdated("The project was turned or moved", &unread, false);
         self.holes = None;
         // The kept-open places are in the project frame and move with it (otherwise Make Solid
         // would cut the old coordinates).
@@ -661,7 +666,7 @@ impl ScanCraftApp {
         }
         let Some(id) = id else { return Some("Select an imported pass") };
         match self.passes.iter().find(|p| p.id == id) {
-            Some(p) if p.meta.origin.is_imported() && p.surface.is_some() => None,
+            Some(p) if p.meta.origin.is_imported() && p.surface.is_some() => p.scale_unread(),
             Some(_) => Some("Only an imported pass can be scaled: a captured pass has its true size"),
             None => Some("Select an imported pass"),
         }

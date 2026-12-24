@@ -103,6 +103,15 @@ impl Store {
         }
     }
 
+    /// The project at `from` is now at `to`: a read-only tab that was copied from it reads there.
+    pub fn source_moved(&mut self, from: &Path, to: &Path) {
+        if let Store::ReadOnly { source, .. } = self {
+            if same_path(source, from) {
+                *source = to.to_path_buf();
+            }
+        }
+    }
+
     /// The project folder or bundle a read-only tab was copied from.
     pub fn read_only_source(&self) -> Option<&Path> {
         match self {
@@ -195,6 +204,62 @@ pub struct SaveConflict {
     pub target: PathBuf,
     /// What changed.
     pub message: String,
+    /// The target holds another project (not a newer version of this tab's).
+    pub other_project: bool,
+    /// Where the project that asked was saved then (`None`: never): Save Anyway is for that one.
+    pub from: Option<PathBuf>,
+}
+
+impl SaveConflict {
+    /// The question's title.
+    pub fn title(&self) -> &'static str {
+        if self.other_project {
+            "Another Project Is There"
+        } else {
+            "Changed by Someone Else"
+        }
+    }
+
+    /// The question's text: what is there and what each answer does.
+    pub fn question(&self) -> String {
+        let bundle = scancraft_io::project::has_extension(&self.target, scancraft_io::project::BUNDLE_EXTENSION);
+        let answers = match (self.other_project, bundle) {
+            (false, _) => "Save Anyway replaces that version with this one. Save As… saves this one under another name and keeps both.",
+            (true, true) => "Save Anyway replaces that bundle; what is in it is lost. Save As… saves this project under another name and keeps both.",
+            (true, false) => "Save Anyway renames that project's folder and saves this one here. Save As… saves this project under another name.",
+        };
+        format!("{}\n{answers}", self.message)
+    }
+}
+
+/// What a save into `target` would mix with or replace: `Some` with a sentence when `target` is an
+/// existing bundle file, or a folder that holds a project (also one that cannot be read) or the
+/// data of passes.
+pub fn occupied(target: &Path) -> Option<String> {
+    use scancraft_io::project as files;
+    if files::has_extension(target, files::BUNDLE_EXTENSION) {
+        return target.is_file().then(|| format!("{} exists already and is not this project's bundle.", target.display()));
+    }
+    if !target.is_dir() {
+        return None;
+    }
+    if let Ok(p) = files::locate(target).and_then(|l| files::read_project_file(&l.file)) {
+        let n = p.passes.len();
+        return Some(format!("{} holds another project: {}, {n} pass{}.", target.display(), p.name, if n == 1 { "" } else { "es" }));
+    }
+    let has_file = files::project_files_in(target).is_ok_and(|f| !f.is_empty()) || target.join(files::LEGACY_PROJECT_FILE).is_file();
+    let has_files = |p: PathBuf| std::fs::read_dir(p).is_ok_and(|d| d.flatten().any(|f| f.path().is_file()));
+    let has_pass = || std::fs::read_dir(target).is_ok_and(|d| d.flatten().any(|e| e.file_name().to_string_lossy().strip_prefix("pass-").is_some_and(|n| n.parse::<u32>().is_ok()) && has_files(e.path())));
+    (has_file || has_pass()).then(|| format!("{} holds the data of another project.", target.display()))
+}
+
+/// `path` when nothing is there, else the first free name beside it ([`free_sibling`]).
+pub fn free_path(path: PathBuf) -> PathBuf {
+    if path.exists() {
+        free_sibling(&path)
+    } else {
+        path
+    }
 }
 
 /// A free name beside `path` for Save As…: `<name> (2)`, `<name> (3)`, … (a bundle keeps its
@@ -323,6 +388,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_place_that_is_taken_is_named_and_a_free_one_proposed() {
+        let dir = temp("occupied");
+        let folder = dir.join("Part");
+        assert_eq!(free_path(folder.clone()), folder);
+        assert_eq!(occupied(&folder), None);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("notes.txt"), b"x").unwrap();
+        assert_eq!(occupied(&folder), None, "a folder without a project is free to save into");
+        assert_eq!(free_path(folder.clone()), dir.join("Part (2)"));
+        std::fs::create_dir_all(folder.join("pass-3")).unwrap();
+        assert_eq!(occupied(&folder), None);
+        std::fs::write(folder.join("pass-3/raw.bin"), b"x").unwrap();
+        assert!(occupied(&folder).unwrap().contains("another project"), "a recording without a project file");
+        std::fs::remove_dir_all(folder.join("pass-3")).unwrap();
+        std::fs::write(folder.join("Part.scancraft"), b"{ broken").unwrap();
+        assert!(occupied(&folder).unwrap().contains("another project"), "also one that cannot be read");
+        let bundle = dir.join("Part.scancraftz");
+        assert_eq!(occupied(&bundle), None);
+        std::fs::write(&bundle, b"zip").unwrap();
+        assert!(occupied(&bundle).is_some());
+        assert_eq!(free_path(bundle), dir.join("Part (2).scancraftz"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

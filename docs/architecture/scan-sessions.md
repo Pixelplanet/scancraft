@@ -33,7 +33,7 @@ Status: adopted 2026-11-01 after review. This is the model the scan-mode work bu
    acts on it; the alignment method is shown as before), and the replay still understands
    recordings of seeded sessions.
 4. **Alignment happens between passes, never inside one.** Inside a pass, tracking (+ keyframe discard) is responsible for consistency.
-5. **Outputs never destroy inputs.** Merge, mesh, texture and splat are derived; passes, keyframes and alignments stay editable.
+5. **Outputs never destroy inputs.** Merge, mesh, texture and splat are derived; passes, keyframes and alignments stay editable. A change of the inputs deletes the outputs made from them, says so, and Undo restores them (section 8).
 
 ### 2.1 Scan Setup, the pass strip and Continue (2026-12-10)
 
@@ -52,7 +52,12 @@ Scan Setup… / Change Setup… in the Scan card); the card only shows their sum
 - A pass captured before this rule can hold sessions of different settings: the pass card shows
   **Mixed settings** (`mixed_segments` over the capture record) and its tooltip lists them.
 - **New Pass, Same Settings** starts a pass from the last pass's setup (user decision Q3);
-  **New Pass, Other Settings…** opens the dialog.
+  **New Pass, Other Settings…** opens the dialog. Both take the depth window, exposure, gain and
+  laser settings from the pass's last capture record, with what was changed while it ran.
+- **The depth window follows the scan mode** while it is still the old mode's own (also when the user's
+  exposure is kept); the notice says so. A window the user set stays where it fits. In Cross Lines and
+  Single Line it changes nothing (the laser lines have a fixed range, 150-450 mm): the sliders are grey and
+  show that range. Cross Lines + Color uses it for the dots.
 - **First capture** of a session with no pass and no setup shown yet opens Scan Setup first (R15a),
   also for `Space`; later starts go straight to capture. Without a scanner Start says "Connect a
   scanner first".
@@ -214,7 +219,38 @@ pass, useful for step-wise turntable scans; the frames are tracked like any othe
 
 ## 8. Persistence
 
-Project folder (form A): `<name>.scancraft`, the project file (JSON: passes, modes, alignments, settings, output metadata; relative paths only; opened by double-click) + per pass `pass-<n>/keyframes.bin` (packed points), `surface.ply` (imported), `cleaned.ply` + `cleaned_observations.bin`, `object.bin`, `rgb/` (colour keyframes), `raw.bin` / `raw_rgb.bin` (raw streams), `capture.json`, `tracking.csv`, `calibration/` (see below), `markers.json` (optional marker map: the tracker's, or Revo's `marker_framework.mkf` read with an imported scan) + `outputs/`. Opening a project restores everything editable. One project per folder. Older folders with `project.json` keep opening; saving one writes the `.scancraft` file and turns `project.json` into a stub that older versions refuse ("saved by a newer version") instead of opening a stale copy. Every file is saved atomically (temporary file, then rename), the project file last.
+Project folder (form A): `<name>.scancraft`, the project file (JSON: passes, modes, alignments, settings, output metadata; relative paths only; opened by double-click) + per pass `pass-<n>/keyframes.bin` (packed points), `surface.ply` (imported), `cleaned.ply` + `cleaned_observations.bin`, `object.bin`, `rgb/` (colour keyframes), `raw.bin` / `raw_rgb.bin` (raw streams), `capture.json`, `tracking.csv`, `calibration/` (see below), `markers.json` (optional marker map: the tracker's, or Revo's `marker_framework.mkf` read with an imported scan) + `outputs/`. Opening a project restores everything editable. One project per folder. Older folders with `project.json` keep opening; saving one writes the `.scancraft` file and turns `project.json` into a stub that older versions refuse ("saved by a newer version") instead of opening a stale copy. A save is all or nothing (since 2026-12-23, below).
+
+**What a save, an undo and a delete may do to a scan** (2026-12-23,
+`docs/reports/2026-12-23-audit-fix-app.md`):
+
+- *All or nothing.* Every file of a save is first written beside its place (`.tmp`) and flushed; only when
+  all are written are they renamed, the project file last, and files no longer needed deleted
+  (`scancraft_io::fsutil::all_or_nothing`). A full disk leaves the project as it was. When a file cannot
+  be replaced (another program holds it open), those already renamed are put back: each old file keeps a second
+  name (`.old.tmp`) until the set is complete. A power cut exactly between two renames can leave files of both
+  saves; such a project opens. On a drive without hard links (exFAT, FAT) the old file is renamed instead, so a
+  power cut at that moment can leave one file only under its `.old.tmp` name; never the project file.
+- *A file that cannot be read costs only its part.* The project opens without it, the message names it, and
+  a save keeps the file and its entry (`apps/scancraft/src/unread.rs`), so it is back once it can be read.
+  What the user makes anew in its place (a cleaning, a mesh) replaces it for good. An unread merged model or
+  mesh whose passes change is outdated like a readable one: the message says that saving leaves it out, and Undo
+  before the save keeps it. A pass is not continued while a
+  record the capture would write anew cannot be read, and no unaligned pass takes the place of an unread reference.
+- *Another project is never replaced without a question.* Saving a new project over an existing one asks;
+  Save Anyway renames the other project's folder and keeps it (a bundle file is replaced, and the question
+  says so). Recordings that a bundle leaves out are asked about before closing deletes them.
+- *A capture is a step of the undo history* ("Scan Pass 2", "Continue Pass 1", `app_history.rs`), recorded
+  when it starts and dropped when it caught nothing. Undoing it takes the pass (or the added frames) out,
+  says so, and Redo brings it back. The added frames stay stored as discarded frames. An undone or deleted
+  pass keeps its files in a project folder, a bundle saved afterwards leaves them out, and the project file
+  lists its number (`deleted_passes`), so that its recording is not reported as "never saved".
+- *Results follow their passes* (`app_results.rs`). Deleting a pass, discarding or restoring frames,
+  Continue, Include in Merge, the Merge weight, cleaning, aligning and scaling delete the merged model and
+  the mesh made from the old state. The message names what went and why, and one Undo brings it back. The
+  mesh remembers what it was made from (`settings.mesh_source`, and `passes` of its output record): while
+  only the mesh is shown, Reconstruct and the point export take the same passes again. Passes that are not
+  aligned are named in the card when they go in together with others.
 
 **What a captured pass records about itself** (2026-11-28, `scancraft_io::capture`,
 `apps/scancraft/src/capture.rs`), so it can be decoded, tracked, fused and compared again offline:

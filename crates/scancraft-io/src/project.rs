@@ -34,9 +34,10 @@
 //! Should a save stop between the two steps, both files are real; the `.scancraft` file is the
 //! newer one and is the one used ([`locate`]).
 //!
-//! Every file of a save is written to a temporary file that is flushed and renamed over the old
-//! one, and the project file comes last, so an interrupted save leaves the previous project
-//! description in place.
+//! Every file of a save is written to a temporary file that is flushed; once all are written they
+//! are renamed over the old ones, the project file last ([`fsutil::all_or_nothing`]). A save that
+//! fails or is cut off while writing leaves the previous project as it was, also when one of the
+//! old files cannot be replaced (another program holds it open).
 //!
 //! A bundle (`<name>.scancraftz`, [`crate::bundle`]) is the same layout in one ZIP file.
 
@@ -92,6 +93,19 @@ pub struct ProjectFile {
     /// writes them back ([`save_project`]).
     #[serde(flatten)]
     pub other: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Key in [`ProjectFile::other`] with the ids of passes deleted from the project. Their folders stay
+/// on disk (a delete can be undone after a save); this tells them from a pass recorded but never
+/// saved, and a bundle leaves them out. Older versions keep it as an unknown field.
+pub const DELETED_PASSES_FIELD: &str = "deleted_passes";
+
+impl ProjectFile {
+    /// The passes deleted from the project ([`DELETED_PASSES_FIELD`]) that it does not have again.
+    pub fn deleted_passes(&self) -> Vec<u32> {
+        let ids = self.other.get(DELETED_PASSES_FIELD).and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()));
+        ids.filter(|id| !self.passes.iter().any(|p| p.id == *id)).collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -818,14 +832,29 @@ fn retire_legacy_file(dir: &Path, target: &Path, project: &ProjectFile) {
         "note": "This project is now saved in the .scancraft file named in moved_to. Open that file with ScanCraft 0.2 or newer.",
     });
     let text = serde_json::to_string_pretty(&stub).unwrap_or_default();
-    if let Err(e) = fsutil::atomic_write(&legacy, text.as_bytes()) {
+    if let Err(e) = fsutil::atomic_write_optional(&legacy, text.as_bytes()) {
         log::warn!("could not replace {} by a pointer to {name}: {e}", legacy.display());
     }
 }
 
 /// Reads the project of `path` ([`locate`]: a `.scancraft` file, its folder, or an older folder
-/// with `project.json`) and every pass's keyframes.
+/// with `project.json`) and every pass's keyframes. One pass that cannot be read is an error
+/// ([`load_readable`] leaves it out instead).
 pub fn load_project(path: &Path) -> Result<(ProjectFile, PassKeyframes), IoError> {
+    let (project, passes) = load_readable(path)?;
+    let mut keyframes = Vec::with_capacity(passes.len());
+    for (id, kfs) in passes {
+        keyframes.push((id, kfs?));
+    }
+    Ok((project, keyframes))
+}
+
+/// Each pass's keyframes, or why they could not be read, by pass id.
+pub type ReadablePasses = Vec<(u32, Result<Vec<KeyframeRecord>, IoError>)>;
+
+/// [`load_project`], but a pass whose keyframes are missing or damaged only has an error in its
+/// place. A project that names a file outside its folder is refused all the same.
+pub fn load_readable(path: &Path) -> Result<(ProjectFile, ReadablePasses), IoError> {
     let location = locate(path)?;
     let project = read_project_file(&location.file)?;
     let mut keyframes = Vec::with_capacity(project.passes.len());
@@ -834,7 +863,7 @@ pub fn load_project(path: &Path) -> Result<(ProjectFile, PassKeyframes), IoError
         let kfs = read_keyframes(&file).map_err(|e| match e {
             IoError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => IoError::Parse(format!("{}: the keyframes of {} ({}) are missing", location.root.display(), p.name, p.keyframes)),
             other => other,
-        })?;
+        });
         keyframes.push((p.id, kfs));
     }
     Ok((project, keyframes))

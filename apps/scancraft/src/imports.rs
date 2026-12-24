@@ -120,7 +120,12 @@ pub fn pass_name_for(path: &Path) -> String {
 /// Passes of another project, prepared to be appended: each in its own frame (identity
 /// transform), unaligned, marked as added from `project`. Opens and rebuilds `dir`.
 pub fn read_project(dir: &Path) -> Result<(String, Vec<LoadedPass>), String> {
-    let stored = project::load(dir).map_err(|e| format!("Could not add the project: {e}"))?;
+    let (stored, unread) = project::load_readable(dir).map_err(|e| format!("Could not add the project: {e}"))?;
+    // Added passes are saved with this project, without the files that could not be read there: a
+    // pass missing, or without its cleaned surface or pictures, is not added as if it were whole.
+    if !unread.passes.is_empty() || !crate::app::unread::incomplete(stored.passes.iter()).is_empty() {
+        return Err(format!("Could not add the project: could not read {}", unread.names.join(", ")));
+    }
     let name = stored.name.clone();
     Ok((name.clone(), prepare_added(&name, stored.passes)))
 }
@@ -142,6 +147,8 @@ pub fn prepare_added(name: &str, passes: Vec<project::StoredPass>) -> Vec<Loaded
             // keeps its capture record, which says where they are, and names no raw file here
             // (it would be the file of whichever pass of this project has the same folder).
             p.meta.raw_recording = None;
+            // (Nor files of the other project that could not be read there.)
+            p.meta.unread.clear();
             p.meta.capture = p.meta.capture.as_ref().and_then(|c| c.lock().ok().map(|l| std::sync::Arc::new(std::sync::Mutex::new(l.without_raw(name, p.id)))));
             p
         })

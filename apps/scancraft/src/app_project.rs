@@ -200,10 +200,10 @@ pub fn solid_points(input: SolidInput) -> Result<(Vec<scancraft_mesh::SolidPoint
 
 /// One pass as Save Project collects it: (id, name, frames, shown, meta, tracker, imported
 /// surface, cleaned surface, colour keyframes, object mask, marker map).
-type SavePass = (u32, String, u64, bool, project::PassMeta, SharedTracker, Option<Arc<PointCloud>>, Option<Arc<PointCloud>>, Vec<scancraft_color::RgbKeyframe>, Option<Arc<isolation::ObjectMask>>, Vec<PassMarker>);
+pub(crate) type SavePass = (u32, String, u64, bool, project::PassMeta, SharedTracker, Option<Arc<PointCloud>>, Option<Arc<PointCloud>>, Vec<scancraft_color::RgbKeyframe>, Option<Arc<isolation::ObjectMask>>, Vec<PassMarker>);
 
 /// What Save Project writes, collected from the app (see `ScanCraftApp::save_input`).
-struct SaveInput {
+pub(crate) struct SaveInput {
     passes: Vec<SavePass>,
     reference: Option<u32>,
     next_pass_id: u32,
@@ -212,6 +212,8 @@ struct SaveInput {
     mesh: Option<scancraft_core::Mesh>,
     settings: serde_json::Value,
     notes: String,
+    /// What could not be read when the project was opened: kept as it is.
+    unread: crate::app::unread::Unread,
     /// The scan workers of this tab: a save waits for a stop's worker, which can log one more
     /// frame after the stop (`crate::worker::ScanWorkers`).
     scan_workers: Arc<crate::worker::ScanWorkers>,
@@ -238,6 +240,21 @@ impl SaveInput {
         }
         let stats: Vec<_> = self.passes.iter().filter_map(|p| p.4.capture.as_ref()).filter_map(|c| c.lock().ok().map(|l| l.recording_stats())).flatten().collect();
         done & scancraft_driver::recording::wait_finished(&stats, deadline.saturating_duration_since(std::time::Instant::now()))
+    }
+
+    /// Writes the project, named `name`, into `dir` ([`project::save_keeping`]).
+    pub(crate) fn write(mut self, name: String, dir: &std::path::Path, previous: Option<&std::path::Path>) -> Result<(), String> {
+        let unread = std::mem::take(&mut self.unread);
+        // A worker that outlasted the wait writes its pass's capture files too, maybe before this
+        // save puts its own in place: those are then written again as they are now.
+        let running = |id: u32| self.scan_workers.running(id) > 0;
+        let late: Vec<_> = self.passes.iter().filter(|p| running(p.0)).filter_map(|p| Some((p.0, p.4.capture.clone()?))).collect();
+        project::save_keeping(dir, &self.into_project(name)?, previous, &unread)?;
+        for (id, capture) in late {
+            let mut log = capture.lock().map_err(|_| "a capture record is unavailable".to_string())?;
+            crate::capture::write(dir, id, &mut log)?;
+        }
+        Ok(())
     }
 
     /// The project to write, named `name` (runs in the job: it locks the passes' trackers).
@@ -318,6 +335,10 @@ fn staging_note(staging: &std::path::Path, moved: std::io::Result<usize>) -> Opt
 /// The status message of a bundle save.
 fn bundle_message(passes: &str, report: &scancraft_io::bundle::BundleReport) -> String {
     let mut message = format!("Saved {passes} to {} ({})", report.path.display(), scancraft_io::fsutil::format_bytes(report.bytes));
+    if !report.deleted_passes.is_empty() {
+        let names: Vec<String> = report.deleted_passes.iter().map(|id| format!("Pass {id}")).collect();
+        message.push_str(&format!(" · without the files of deleted scans ({})", names.join(", ")));
+    }
     if !report.left_out.is_empty() {
         let items: Vec<&str> = report.left_out.iter().map(|l| l.item.label()).collect();
         message.push_str(&format!(" · left out: {}", items.join(", ")));
@@ -328,7 +349,7 @@ fn bundle_message(passes: &str, report: &scancraft_io::bundle::BundleReport) -> 
 /// Reads the project in `dir` and rebuilds its passes (runs in a job). The caller fills in the
 /// path shown and the store.
 fn read_opened(dir: &std::path::Path) -> Result<OpenedProject, String> {
-    let stored = project::load(dir)?;
+    let (stored, unread) = project::load_readable(dir)?;
     let passes: Vec<LoadedPass> = {
         use rayon::prelude::*;
         // A colour pass parallelises over views internally. Avoid multiplying
@@ -358,6 +379,7 @@ fn read_opened(dir: &std::path::Path) -> Result<OpenedProject, String> {
         mesh,
         settings: stored.settings,
         notes: stored.notes,
+        unread,
     })
 }
 
@@ -749,10 +771,10 @@ impl ScanCraftApp {
     }
 
     /// Unsaved changes since the project was last saved or opened. Raw recordings in a staging
-    /// folder (a project never saved, or a save that could not move them) count too: closing
-    /// the tab would delete them.
+    /// folder (a project never saved, or a save that could not move them) and those a bundle
+    /// left out count too: closing the tab would delete them.
     pub fn dirty(&self) -> bool {
-        ((self.has_geometry() || !self.passes.is_empty()) && self.next_generation != self.project.saved_generation) || self.project.staging.is_some()
+        ((self.has_geometry() || !self.passes.is_empty()) && self.next_generation != self.project.saved_generation) || self.project.staging.is_some() || self.project.raw_not_in_bundle
     }
 
     pub fn reference_pass(&self) -> Option<u32> {
@@ -858,23 +880,8 @@ impl ScanCraftApp {
         self.record(self.snapshot(&format!("Reset Alignment of {name}")));
         self.clear_previews();
         self.place_pass(id, Transform::default(), AlignState::Unaligned);
-        self.merged = None;
-        self.invalidate_derived(&format!("{name} was moved"));
+        self.invalidate_results(&format!("{name} was moved"), true);
         self.say(Tone::Normal, format!("{name} is back in its own frame"));
-    }
-
-    pub fn set_included(&mut self, id: u32, included: bool) {
-        if let Some(p) = self.passes.iter_mut().find(|p| p.id == id) {
-            p.meta.included = included;
-            self.next_generation += 1;
-        }
-    }
-
-    pub fn set_weight(&mut self, id: u32, weight: f32) {
-        if let Some(p) = self.passes.iter_mut().find(|p| p.id == id) {
-            p.meta.weight = weight.clamp(0.1, 10.0);
-            self.next_generation += 1;
-        }
     }
 
     /// The project <- pass transform `pass` is drawn at right now: the candidate an Align Pass,
@@ -1208,8 +1215,7 @@ impl ScanCraftApp {
         for (id, pose, state) in placements {
             self.place_pass(id, pose, state);
         }
-        self.merged = None;
-        self.invalidate_derived("The alignment changed");
+        self.invalidate_results("The alignment changed", true);
         let unaligned: Vec<String> = self.passes.iter().filter(|p| p.meta.alignment == AlignState::Unaligned).map(|p| p.name.clone()).collect();
         let passes = format!("{n} pass{}", if n == 1 { "" } else { "es" });
         // Refining keeps a guess: the status says so rather than sending the user on to Merge.
@@ -1427,8 +1433,7 @@ impl ScanCraftApp {
         // decides the placement and clears an earlier doubt.
         let doubt = preview_doubt(&preview);
         self.place_pass(preview.pass, preview.alignment.transform, AlignState::Aligned { method: preview.method, quality: Some(preview.alignment.quality), doubt, check: preview.check, wall: preview.check.and_then(|c| c.through_wall) });
-        self.merged = None;
-        self.invalidate_derived(&format!("{name} was aligned"));
+        self.invalidate_results(&format!("{name} was aligned"), true);
         let next = self.passes.iter().find(|p| p.meta.alignment == AlignState::Unaligned).map(|p| p.name.clone());
         let wall_note = preview.check.and_then(|c| c.through_wall).map(|w| format!(" as the other side of a {:.1} mm wall", w.thickness_mm)).unwrap_or_default();
         match (doubt, next) {
@@ -1545,6 +1550,9 @@ impl ScanCraftApp {
         if !self.passes.iter().any(|p| p.meta.included && p.meta.alignment.is_placed() && p.layer.len() > 0) {
             return Some("No aligned pass is included");
         }
+        if self.passes.iter().any(|p| p.meta.included && p.meta.alignment.is_placed() && self.unfinished(p.id)) {
+            return Some(super::history_ops::STILL_FINISHING);
+        }
         None
     }
 
@@ -1599,8 +1607,8 @@ impl ScanCraftApp {
                 return JobResult::Failed("The merge produced no points".into());
             }
             let mut message = format!(
-                "Merged {} passes · {} points ({} outweighed by more accurate passes, {} isolated, {} outliers removed) in {:.1} s",
-                inputs.len(),
+                "Merged {} · {} points ({} outweighed by more accurate passes, {} isolated, {} outliers removed) in {:.1} s",
+                if inputs.len() == 1 { "1 pass".to_string() } else { format!("{} passes", inputs.len()) },
                 thousands(r.points.len()),
                 thousands(r.outweighed),
                 thousands(r.isolated),
@@ -1639,7 +1647,7 @@ impl ScanCraftApp {
     // ------------------------------------------------------------------ project files
 
     /// What a save writes, collected on the UI thread (the job reads the trackers).
-    fn save_input(&self) -> SaveInput {
+    pub(crate) fn save_input(&self) -> SaveInput {
         SaveInput {
             passes: self
                 .passes
@@ -1651,7 +1659,8 @@ impl ScanCraftApp {
             merged: self.merged.as_ref().map(|m| ((*m.layer.cloud).clone(), m.passes.clone())),
             merged_table_cut: self.merged.as_ref().and_then(|m| m.table_cut),
             mesh: self.mesh.as_ref().map(|m| (*m.mesh).clone()),
-            settings: serde_json::json!({
+            settings: {
+                let mut settings = serde_json::json!({
                 "min_mm": self.settings.min_mm,
                 "max_mm": self.settings.max_mm,
                 "merge_outliers": self.settings.merge_outliers,
@@ -1661,8 +1670,13 @@ impl ScanCraftApp {
                 // were last made with) and the app that saved them.
                 "processing": self.processing_settings(),
                 "saved_by": crate::capture::app_build(),
-            }),
+                });
+                crate::app::results::MeshSource::save(self.mesh.as_ref().and_then(|m| m.source.as_ref()), &mut settings);
+                crate::app::results::save_merged_cleaned(self.merged.as_ref().is_some_and(|m| m.cleaned), &mut settings);
+                settings
+            },
             notes: self.project.notes.clone(),
+            unread: self.unread_now(),
             scan_workers: Arc::clone(&self.scan_workers),
         }
     }
@@ -1720,7 +1734,8 @@ impl ScanCraftApp {
     /// and a bundle's old working folder removed. The project is named after the folder or file.
     ///
     /// When the project file or bundle was changed by someone else since it was opened or last
-    /// saved here, nothing is saved: the conflict question (`save_conflict`) asks first.
+    /// saved here, or the target holds another project, nothing is saved: the conflict question
+    /// (`save_conflict`) asks first.
     pub fn save_project(&mut self, target: PathBuf) {
         self.save_project_with(target, false);
     }
@@ -1728,7 +1743,8 @@ impl ScanCraftApp {
     /// The conflict question's Save Anyway: saves over the version someone else saved.
     pub fn save_anyway(&mut self) {
         let Some(conflict) = self.save_conflict.take() else { return };
-        if !self.project.path.as_deref().is_some_and(|p| same_path(p, &conflict.target)) {
+        // (The question holds the tabs, so this is a last guard; a never-saved project has no path.)
+        if self.project.path != conflict.from {
             self.pending_close = false;
             self.say(Tone::Error, "Not saved: the project shown is no longer the one asked about");
             return;
@@ -1778,13 +1794,29 @@ impl ScanCraftApp {
         if self.save_all_queue.take().is_some() {
             self.quit_confirmed = false;
         }
-        self.save_conflict = Some(crate::storage::SaveConflict { target, message: why });
+        self.save_conflict = Some(crate::storage::SaveConflict { target, message: why, other_project: false, from: self.project.path.clone() });
+    }
+
+    /// Whether a save into `target`, which is not this tab's place, was stopped by the question
+    /// about another project that is there already.
+    fn ask_about_other_project(&mut self, target: &std::path::Path) -> bool {
+        let Some(what) = crate::storage::occupied(target) else { return false };
+        self.ask_save_conflict(target.to_path_buf(), what);
+        if let Some(conflict) = self.save_conflict.as_mut() {
+            conflict.other_project = true;
+        }
+        true
     }
 
     /// [`Self::save_project`]; `overwrite`: save even over a version someone else saved (the
     /// conflict question's Save Anyway).
-    fn save_project_with(&mut self, target: PathBuf, overwrite: bool) {
-        if self.tool_blocked(Tool::SaveProject).is_some() || target.as_os_str().is_empty() {
+    pub(crate) fn save_project_with(&mut self, target: PathBuf, overwrite: bool) {
+        if let Some(why) = self.tool_blocked(Tool::SaveProject) {
+            let back = if self.emptied() { self.way_back() } else { "" };
+            self.save_refused(format!("Not saved: {}{}{back}", why[..1].to_lowercase(), &why[1..]));
+            return;
+        }
+        if target.as_os_str().is_empty() {
             self.save_refused("Enter a folder or bundle file for the project".into());
             return;
         }
@@ -1805,8 +1837,15 @@ impl ScanCraftApp {
         }
         let name = if as_bundle { target.file_stem() } else { target.file_name() }.map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| self.project.name.clone());
         let input = self.save_input();
-        let contents = self.prefs.bundle_contents;
-        let old_dir = self.project.store.data_dir();
+        self.project.saving = Some(project::Saving { notes: self.project.notes.clone(), generation: self.next_generation, unfinished: self.passes.iter().any(|p| self.unfinished(p.id)) });
+        let mut contents = self.prefs.bundle_contents;
+        // Saved because the tab closes or the app quits: the only copy of the raw recordings goes
+        // with the staging or working folder, so the bundle takes them whatever the settings say.
+        if self.pending_close || self.save_all_queue.is_some() {
+            contents.set(Item::RawRecordings, true);
+        }
+        let only_copy = self.project.raw_not_in_bundle;
+        let mut old_dir = self.project.store.data_dir();
         // Raw streams recorded before the project had a folder of its own (`ProjectInfo::staging`).
         let staging = self.project.staging.clone().filter(|d| d.is_dir());
         let n = input.passes.len();
@@ -1834,10 +1873,14 @@ impl ScanCraftApp {
                         return;
                     }
                 }
+                let own = work.lock().is_ok_and(|w| same_path(w.bundle(), &target));
+                if !own && !overwrite && self.ask_about_other_project(&target) {
+                    return;
+                }
                 self.spawn_job("Saving the bundle", move || {
                     let saved = (|| {
                         let flushed = input.wait_for_recordings(RECORDING_FLUSH);
-                        project::save(&dir, &input.into_project(name.clone())?)?;
+                        input.write(name.clone(), &dir, None)?;
                         if !flushed {
                             log::warn!("a raw recording was still being written while saving");
                         }
@@ -1864,6 +1907,9 @@ impl ScanCraftApp {
                 });
             } else {
                 // Save as Bundle… of a project folder or a new project: a new working folder.
+                if !overwrite && self.ask_about_other_project(&target) {
+                    return;
+                }
                 let root = self.prefs.work_root();
                 self.spawn_job("Saving the bundle", move || {
                     let mut work = match WorkFolder::create(&target, &root) {
@@ -1872,12 +1918,13 @@ impl ScanCraftApp {
                     };
                     let saved = (|| {
                         input.wait_for_recordings(RECORDING_FLUSH);
-                        project::save_carrying(work.dir(), &input.into_project(name.clone())?, old_dir.as_deref())?;
+                        input.write(name.clone(), work.dir(), old_dir.as_deref())?;
                         // From now on the folder holds the project (for a new one, its only copy
                         // on disk): a crash while the bundle is written leaves it recoverable.
                         work.project_written().map_err(|e| e.to_string())?;
-                        // The raw recordings the app does not hold, only when the bundle takes them.
-                        if let (Some(old), true) = (&old_dir, contents.includes(Item::RawRecordings)) {
+                        // The raw recordings the app does not hold, only when the bundle takes them
+                        // (or this tab has their only copy: closing it asks about them then).
+                        if let (Some(old), true) = (&old_dir, contents.includes(Item::RawRecordings) || only_copy) {
                             workdir::copy_item_files(old, work.dir(), Item::RawRecordings).map_err(|e| e.to_string())?;
                         }
                         // Recorded before the project had a place: into the working folder (the
@@ -1888,8 +1935,16 @@ impl ScanCraftApp {
                     match saved {
                         Ok((report, note)) => JobResult::Saved { message: format!("{}{}", bundle_message(&passes, &report), note.unwrap_or_default()), path: target, name, store: Some(Store::bundle(work)) },
                         Err(e) => {
-                            let _ = work.close();
-                            JobResult::Failed(format!("Could not save the bundle: {e}"))
+                            // The tab keeps its staging folder: the recordings moved out of it go
+                            // back first. If that fails, the working folder with them stays.
+                            let kept = match staging.as_deref().map_or(Ok(0), |st| move_raw_files(work.dir(), st)) {
+                                Ok(_) => {
+                                    let _ = work.close();
+                                    String::new()
+                                }
+                                Err(back) => format!(" · the raw recordings are in {} ({back})", work.dir().display()),
+                            };
+                            JobResult::Failed(format!("Could not save the bundle: {e}{kept}"))
                         }
                     }
                 });
@@ -1903,6 +1958,7 @@ impl ScanCraftApp {
             return;
         }
         // A project folder: locked first unless it is this tab's folder already.
+        let mut set_aside = None;
         let (lock, seen) = if self.project.store.is_folder(&target) {
             // This tab's folder: still locked by this tab (a lock broken by another computer that
             // has since let go is taken again; one held by someone else refuses the save), and
@@ -1927,23 +1983,50 @@ impl ScanCraftApp {
             }
             (None, Some(seen))
         } else {
-            let locked = std::fs::create_dir_all(&target).map_err(scancraft_io::IoError::from).and_then(|_| LockFile::lock_project(&target));
+            let lock_target = || std::fs::create_dir_all(&target).map_err(scancraft_io::IoError::from).and_then(|_| LockFile::lock_project(&target));
+            let mut locked = lock_target();
+            // Nobody has it open. Another project there: asked about first; Save Anyway keeps it
+            // under a free name beside this one (its recordings and pass data must not mix).
+            if locked.is_ok() && crate::storage::occupied(&target).is_some() {
+                drop(locked);
+                // (Renaming it would take an open project inside it along.)
+                if let Some(inside) = self.open_project_inside(&target) {
+                    self.save_refused(format!("Not saved: {} holds another project and also {}, which is open. Choose another folder", target.display(), inside.display()));
+                    return;
+                }
+                if !overwrite && self.ask_about_other_project(&target) {
+                    return;
+                }
+                let aside = crate::storage::free_sibling(&target);
+                if let Err(e) = std::fs::rename(&target, &aside) {
+                    self.save_refused(format!("Not saved: the project in {} could not be renamed ({e}). {SAVE_ELSEWHERE}", target.display()));
+                    return;
+                }
+                // (A read-only tab may have read that very project.)
+                self.project.store.source_moved(&target, &aside);
+                old_dir = self.project.store.data_dir();
+                set_aside = Some(format!(" · the project that was there is now {}", aside.display()));
+                locked = lock_target();
+            }
             match locked {
                 Ok(lock) => (Some(lock), None),
                 Err(e) => {
-                    self.save_refused(format!("Could not save the project: {e}"));
+                    self.save_refused(format!("Could not save the project: {e}{}", set_aside.unwrap_or_default()));
                     return;
                 }
             }
         };
+        let set_aside = set_aside.unwrap_or_default();
         self.spawn_job("Saving the project", move || {
             let saved = (|| {
                 let flushed = input.wait_for_recordings(RECORDING_FLUSH);
-                project::save_carrying(&target, &input.into_project(name.clone())?, old_dir.as_deref())?;
-                // From a bundle (or another folder): bring the files the app does not hold.
-                if let (Some(_), Some(old)) = (&lock, &old_dir) {
-                    workdir::copy_item_files(old, &target, Item::RawRecordings).map_err(|e| e.to_string())?;
-                }
+                // From a bundle (or another folder): bring the files the app does not hold. First, so
+                // that a save that fails leaves nothing there that looks like another project.
+                let copied = match (&lock, &old_dir) {
+                    (Some(_), Some(old)) => workdir::copy_item_files(old, &target, Item::RawRecordings).map_err(|e| e.to_string())?,
+                    _ => Vec::new(),
+                };
+                input.write(name.clone(), &target, old_dir.as_deref()).inspect_err(|_| workdir::remove_copies(&copied))?;
                 // Recorded before the project had a folder: moved in.
                 let mut note = staging.as_deref().and_then(|st| staging_note(st, move_raw_files(st, &target)));
                 if !flushed {
@@ -1959,9 +2042,9 @@ impl ScanCraftApp {
                     if let Some(Ok(mut s)) = seen.as_ref().map(|s| s.lock()) {
                         *s = stamp;
                     }
-                    JobResult::Saved { message: format!("Saved {passes} to {}{}", target.display(), note.unwrap_or_default()), path: target, name, store: lock.map(|l| Store::folder(l, stamp)) }
+                    JobResult::Saved { message: format!("Saved {passes} to {}{set_aside}{}", target.display(), note.unwrap_or_default()), path: target, name, store: lock.map(|l| Store::folder(l, stamp)) }
                 }
-                Err(e) => JobResult::Failed(format!("Could not save the project: {e}")),
+                Err(e) => JobResult::Failed(format!("Could not save the project: {e}{set_aside}")),
             }
         });
     }
@@ -2380,10 +2463,17 @@ impl ScanCraftApp {
         }
     }
 
+    /// Whether the active tab holds anything an opened project must not take the place of: passes
+    /// (also one without points, kept for its raw recording), results, recordings of a scan never
+    /// saved, or steps Undo can bring a scan back with.
+    fn tab_used(&self) -> bool {
+        self.has_geometry() || !self.passes.is_empty() || self.project.staging.is_some() || self.history.can_undo() || self.history.can_redo()
+    }
+
     pub(super) fn install_project(&mut self, mut opened: OpenedProject) {
         // Opens into a new tab unless the current one is empty: nothing is replaced. When no tab
         // can be added now, the open goes back to the front of the queue.
-        if self.has_geometry() && !self.add_empty_tab() {
+        if self.tab_used() && !self.add_empty_tab() {
             let request = match std::mem::take(&mut opened.store) {
                 // A recovered working folder is kept as it is (its lock let go meanwhile).
                 Store::Bundle { dir, .. } if opened.recovered => OpenRequest::Recover(dir),
@@ -2425,6 +2515,8 @@ impl ScanCraftApp {
         if !self.passes.iter().any(|p| p.meta.alignment == AlignState::Reference) {
             match self.passes.iter().find(|p| p.meta.alignment.is_placed()).map(|p| p.id) {
                 Some(id) => self.rebase_project(id),
+                // (The reference may be a pass that could not be read: it keeps its place.)
+                None if opened.unread.passes.iter().any(|r| r.alignment.status != "unaligned") => {}
                 None => {
                     if let Some(id) = self.passes.first().map(|p| p.id) {
                         self.place_pass(id, Transform::default(), AlignState::Reference);
@@ -2436,6 +2528,7 @@ impl ScanCraftApp {
         // A project saved before cleaning became per pass has one cleaned cloud of everything:
         // it was made from the merged model (or from all passes), so it becomes the merged model.
         let all: Vec<u32> = self.passes.iter().map(|p| p.id).collect();
+        let older_cleaned = opened.cleaned.is_some();
         let merged = match (opened.merged, opened.cleaned) {
             (Some((_, passes)), Some(cleaned)) => Some((cleaned, passes, "Cleaned merged model, opened with the project".to_string())),
             (None, Some(cleaned)) => Some((cleaned, all, "Cleaned cloud from an older project, opened as the merged model".to_string())),
@@ -2443,15 +2536,17 @@ impl ScanCraftApp {
             (None, None) => None,
         };
         let merged_table_cut = opened.merged_table_cut;
+        let merged_cleaned = older_cleaned || merged_table_cut.is_some() || crate::app::results::merged_was_cleaned(&opened.settings);
         self.merged = merged.map(|(cloud, passes, summary)| {
             let g = self.generation();
             let mut layer = MergedLayer::new(cloud, g, passes, summary);
             layer.table_cut = merged_table_cut;
+            layer.cleaned = merged_cleaned;
             layer
         });
         self.mesh = opened.mesh.map(|(m, a)| {
             let g = self.generation();
-            MeshLayer::new(m, a, g)
+            MeshLayer { source: crate::app::results::MeshSource::saved(&opened.settings), ..MeshLayer::new(m, a, g) }
         });
         // The newest result is shown; the inputs stay in the browser.
         if self.mesh.is_some() {
@@ -2496,18 +2591,30 @@ impl ScanCraftApp {
         if opened.read_only && opened.recovered {
             // A recovered working folder whose bundle cannot be reached: no place on disk, Save
             // proposes one (beside the bundle if its folder is there).
-            self.project = ProjectInfo { name: format!("{} (recovered)", opened.name), path: None, saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, history_before: history_before.clone() };
+            self.project = ProjectInfo { name: format!("{} (recovered)", opened.name), path: None, saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, seen_passes: Default::default(), saving: None, unread: Default::default(), history_before: history_before.clone() };
             let free = recovered_copy_place(&opened.path);
             self.settings.project_path = free.display().to_string();
             self.project.proposed = Some((opened.path.clone(), free));
         } else if opened.read_only {
             // A copy with no place on disk: Save proposes a new one beside the original.
-            self.project = ProjectInfo { name: format!("{} (read-only)", opened.name), path: None, saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, history_before: history_before.clone() };
+            self.project = ProjectInfo { name: format!("{} (read-only)", opened.name), path: None, saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, seen_passes: Default::default(), saving: None, unread: Default::default(), history_before: history_before.clone() };
             self.propose_beside(&opened.path);
         } else {
             self.settings.project_path = opened.path.display().to_string();
-            self.project = ProjectInfo { name: opened.name, path: Some(opened.path), saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, history_before: history_before.clone() };
+            self.project = ProjectInfo { name: opened.name, path: Some(opened.path), saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, seen_passes: Default::default(), saving: None, unread: Default::default(), history_before: history_before.clone() };
         }
+        // What could not be read is named, and saves keep it.
+        if let Some(notice) = opened.unread.notice() {
+            opened.notice = Some(opened.notice.take().map_or(notice.clone(), |n| format!("{n} · {notice}")));
+        }
+        self.project.unread = std::mem::take(&mut opened.unread);
+        self.project.unread.opened_merged = self.merged.as_ref().map(|m| m.layer.generation);
+        self.project.seen_passes = self.project.unread.deleted.iter().copied().collect();
+        // Recovered after a crash: the working folder may hold recordings the bundle never got.
+        self.project.raw_not_in_bundle = match &self.project.store {
+            Store::Bundle { .. } => self.bundle_lacks_recordings(),
+            store => opened.recovered && store.data_dir().is_some_and(|d| crate::app::staging_holds_raw(&d)),
+        };
         self.selection = None;
         self.tool = None;
         if let Some(stage) = self.stage_for_project() {
@@ -2540,6 +2647,8 @@ impl ScanCraftApp {
                 Some(notice) => self.say(Tone::Warning, format!("Recovered {} · {passes} · {notice}", self.project.name)),
                 None => self.say(Tone::Success, format!("Recovered {} · {passes} · Save writes the changes into the bundle", self.project.name)),
             }
+        } else if let (true, Some(notice)) = (opened.read_only, &opened.notice) {
+            self.say(Tone::Warning, format!("Opened {} · {passes} · nothing is written where it is: Save asks for a new place · {notice}", self.project.name));
         } else if opened.read_only {
             self.say(Tone::Warning, format!("Opened {} · {passes} · nothing is written where it is: Save asks for a new place", self.project.name));
         } else if let Some(notice) = opened.notice {
@@ -2720,6 +2829,10 @@ impl ScanCraftApp {
         if !self.can_edit() {
             return;
         }
+        if let Some(why) = self.passes.iter().find(|p| p.id == id).and_then(|p| p.scale_unread()) {
+            self.say(Tone::Warning, why);
+            return;
+        }
         let Some(surface) = self.passes.iter().find(|p| p.id == id).and_then(|p| p.surface.clone()) else { return };
         let name = self.pass_name(id);
         self.record(self.snapshot(&format!("Scale {name}")));
@@ -2747,13 +2860,12 @@ impl ScanCraftApp {
         });
         p.mask = isolation::cache_for(p.meta.table_cut, p.meta.object_set);
         p.tinted = None;
-        self.merged = None;
         // The kept-open places sat on the points as they were: they would cut the solid at the
         // old size. (The snapshot taken above holds them, so Undo brings them back.)
         let cleared = self.solid_keep.len();
         self.solid_keep.clear();
         self.solid_picking = None;
-        self.invalidate_derived(&format!("{name} was scaled"));
+        self.invalidate_results(&format!("{name} was scaled"), true);
         self.framed_radius = 0.0;
         self.fit_view();
         let note = if factor == 1000.0 { " (metres to mm)" } else { "" };

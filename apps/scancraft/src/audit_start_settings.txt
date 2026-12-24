@@ -1,0 +1,63 @@
+connected: FullFieldHd Feature General: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 250-500 mm
+FullFieldHd Feature General: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 250-500 mm
+FullFieldHd Feature Dark: 5400 us gain 4 kept false · laser 5 None · HandheldFreeform Standard colour true · 250-500 mm
+FullFieldHd Feature Face: 4600 us gain 2 kept false · laser 5 None · HandheldFreeform Standard colour true · 250-500 mm
+FullFieldHd Marker General: 3000 us gain 1 kept false · laser 5 None · Auto Standard colour true · 250-500 mm
+FullFieldHd GlobalMarker General: 3000 us gain 1 kept false · laser 5 None · Auto Standard colour true · 250-500 mm
+FullFieldHd Color General: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 250-500 mm
+FullFieldHd Color Dark: 5400 us gain 4 kept false · laser 5 None · HandheldFreeform Standard colour true · 250-500 mm
+FullFieldHd Color Face: 4600 us gain 2 kept false · laser 5 None · HandheldFreeform Standard colour true · 250-500 mm
+VcselRapid Feature General: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 250-500 mm
+VcselRapid Feature Dark: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 250-500 mm
+VcselRapid Feature Face: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 250-500 mm
+VcselRapid Feature Outdoor: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 250-500 mm
+VcselRapid Color General: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 250-500 mm
+VcselRapid Color Dark: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 250-500 mm
+VcselRapid Color Face: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 250-500 mm
+VcselRapid Color Outdoor: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 250-500 mm
+HybridHd Feature General: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 200-600 mm
+HybridHd Feature Dark: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 200-600 mm
+HybridHd Feature Face: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 200-600 mm
+HybridHd Color General: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 200-600 mm
+HybridHd Color Dark: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 200-600 mm
+HybridHd Color Face: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 200-600 mm
+CrossLines Marker General: 3000 us gain 1 kept false · laser 5 None · Auto Standard colour true · 200-350 mm
+CrossLines Marker Dark: 3000 us gain 1 kept false · laser 5 None · Auto Standard colour true · 200-350 mm
+CrossLines Marker Reflective: 3000 us gain 1 kept false · laser 5 None · Auto Standard colour true · 200-350 mm
+CrossLines Marker Outdoor: 3000 us gain 1 kept false · laser 5 None · Auto Standard colour true · 200-350 mm
+CrossLines GlobalMarker General: 3000 us gain 1 kept false · laser 5 None · Auto Standard colour true · 200-350 mm
+CrossLines GlobalMarker Dark: 3000 us gain 1 kept false · laser 5 None · Auto Standard colour true · 200-350 mm
+CrossLines GlobalMarker Reflective: 3000 us gain 1 kept false · laser 5 None · Auto Standard colour true · 200-350 mm
+CrossLines GlobalMarker Outdoor: 3000 us gain 1 kept false · laser 5 None · Auto Standard colour true · 200-350 mm
+CrossLines Color General: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 200-350 mm
+CrossLines Color Dark: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 200-350 mm
+CrossLines Color Reflective: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 200-350 mm
+CrossLines Color Outdoor: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 200-350 mm
+SingleLine Marker General: 3000 us gain 1 kept false · laser 5 None · Auto Standard colour true · 200-350 mm
+SingleLine Marker Dark: 3000 us gain 1 kept false · laser 5 None · Auto Standard colour true · 200-350 mm
+SingleLine Marker Reflective: 3000 us gain 1 kept false · laser 5 None · Auto Standard colour true · 200-350 mm
+SingleLine Marker Outdoor: 3000 us gain 1 kept false · laser 5 None · Auto Standard colour true · 200-350 mm
+SingleLine GlobalMarker General: 3000 us gain 1 kept false · laser 5 None · Auto Standard colour true · 200-350 mm
+SingleLine GlobalMarker Dark: 3000 us gain 1 kept false · laser 5 None · Auto Standard colour true · 200-350 mm
+SingleLine GlobalMarker Reflective: 3000 us gain 1 kept false · laser 5 None · Auto Standard colour true · 200-350 mm
+SingleLine GlobalMarker Outdoor: 3000 us gain 1 kept false · laser 5 None · Auto Standard colour true · 200-350 mm
+FullFieldHd -> VcselRapid Feature General: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 250-500 mm
+FullFieldHd -> HybridHd Feature General: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 200-600 mm
+FullFieldHd -> CrossLines Marker General: 3000 us gain 1 kept false · laser 5 None · Auto Standard colour true · 200-350 mm
+FullFieldHd -> SingleLine Marker General: 3000 us gain 1 kept false · laser 5 None · Auto Standard colour true · 200-350 mm
+VcselRapid -> FullFieldHd Feature General: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 250-500 mm
+VcselRapid -> HybridHd Feature General: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 200-600 mm
+VcselRapid -> CrossLines Marker General: 3000 us gain 1 kept false · laser 5 None · Auto Standard colour true · 200-350 mm
+VcselRapid -> SingleLine Marker General: 3000 us gain 1 kept false · laser 5 None · Auto Standard colour true · 200-350 mm
+HybridHd -> FullFieldHd Feature General: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 250-500 mm
+HybridHd -> VcselRapid Feature General: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 200-600 mm
+HybridHd -> CrossLines Marker General: 3000 us gain 1 kept false · laser 5 None · Auto Standard colour true · 200-350 mm
+HybridHd -> SingleLine Marker General: 3000 us gain 1 kept false · laser 5 None · Auto Standard colour true · 200-350 mm
+CrossLines -> FullFieldHd Feature General: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 250-500 mm
+CrossLines -> VcselRapid Feature General: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 200-350 mm
+CrossLines -> HybridHd Feature General: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 200-600 mm
+CrossLines -> SingleLine Marker General: 3000 us gain 1 kept false · laser 5 None · Auto Standard colour true · 200-350 mm
+SingleLine -> FullFieldHd Feature General: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 250-500 mm
+SingleLine -> VcselRapid Feature General: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 200-350 mm
+SingleLine -> HybridHd Feature General: 3000 us gain 1 kept false · laser 5 None · HandheldFreeform Standard colour true · 200-600 mm
+SingleLine -> CrossLines Marker General: 3000 us gain 1 kept false · laser 5 None · Auto Standard colour true · 200-350 mm

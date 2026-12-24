@@ -27,6 +27,10 @@ pub struct ProjectTab {
     holes: Option<HolePreview>,
     solid_keep: Vec<crate::model::SolidKeepSite>,
     history: History,
+    /// Passes stopped just before the switch, whose scan worker was still working.
+    pending_final: std::collections::HashMap<u32, super::HiddenForCapture>,
+    /// Those workers (by pass id, which repeats between projects).
+    scan_workers: std::sync::Arc<crate::worker::ScanWorkers>,
     pub project: ProjectInfo,
     align_preview: Option<AlignPreview>,
     hand: Option<HandPlacing>,
@@ -52,6 +56,11 @@ pub struct ProjectTab {
 }
 
 impl ProjectTab {
+    #[cfg(test)]
+    pub(super) fn passes_for_test(&self) -> &[ScanPass] {
+        &self.passes
+    }
+
     /// An empty project called `name`.
     pub fn empty(name: String) -> Self {
         let mut camera = Camera::default();
@@ -67,6 +76,8 @@ impl ProjectTab {
             holes: None,
             solid_keep: Vec::new(),
             history: History::default(),
+            pending_final: Default::default(),
+            scan_workers: crate::worker::ScanWorkers::new(),
             project: ProjectInfo { name, ..ProjectInfo::default() },
             align_preview: None,
             hand: None,
@@ -149,7 +160,8 @@ impl ScanCraftApp {
         self.view_follow = super::ViewFollow::default();
         swap(&mut self.settings.project_path, &mut tab.project_path);
         // A stopped pass waiting for its worker belongs to the project it was captured in.
-        self.pending_final.clear();
+        swap(&mut self.pending_final, &mut tab.pending_final);
+        swap(&mut self.scan_workers, &mut tab.scan_workers);
         // The pass strip shows the last capture of the project it was made in; pass ids repeat
         // between projects, so it must not follow a tab switch.
         self.last_capture = None;
@@ -185,6 +197,8 @@ impl ScanCraftApp {
         self.active_tab = i;
         // The parked project's change state carries over: `dirty()` compares generations.
         self.project.saved_generation = if dirty { 0 } else { self.next_generation };
+        // Passes whose scan worker ended while another tab was shown get their final points now.
+        self.refresh_pending_final(None);
         if self.settings.project_path.is_empty() {
             self.settings.project_path = super::default_project_path_for(&self.project.name);
         }
@@ -331,6 +345,38 @@ impl ScanCraftApp {
         self.say(Tone::Normal, format!("Closed {closing}"));
     }
 
+    /// Whether the active project has nothing to save because all of it was undone or deleted.
+    pub(super) fn emptied(&self) -> bool {
+        !self.has_geometry() && self.passes.is_empty() && (self.history.can_undo() || self.history.can_redo())
+    }
+
+    /// How an emptied project ([`Self::emptied`]) gets its passes back, to add to a message.
+    pub(super) fn way_back(&self) -> &'static str {
+        if self.history.can_redo() { " · Redo brings back what was undone" } else { " · Undo brings back what was deleted" }
+    }
+
+    /// The close dialog's question about the active project, and its Save button (`None`: there is
+    /// nothing to save).
+    pub fn close_question(&self) -> (String, Option<&'static str>) {
+        let name = &self.project.name;
+        let raw = self.staged_raw_note();
+        if self.emptied() {
+            let deletes = raw.map(|n| format!(" Discard Changes deletes its {n}.")).unwrap_or_default();
+            return (format!("{name} has no scans left, so there is nothing to save{}.{deletes}", self.way_back()), None);
+        }
+        let raw = raw.map(|n| format!(", among them {n}, which Discard deletes")).unwrap_or_default();
+        (format!("{name} has unsaved changes{raw}. Save them before closing?"), Some(if self.project.path.is_some() { "Save" } else { "Save As…" }))
+    }
+
+    /// An open project (of any tab) whose folder, bundle or recordings lie inside `folder`.
+    pub(super) fn open_project_inside(&self, folder: &std::path::Path) -> Option<std::path::PathBuf> {
+        let real = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let folder = real(folder);
+        let parked = self.tabs.iter().enumerate().filter(|(i, _)| *i != self.active_tab).map(|(_, t)| &t.project);
+        let places = std::iter::once(&self.project).chain(parked).flat_map(|p| [p.path.clone(), p.store.data_dir(), p.staging.clone()]);
+        places.flatten().find(|p| real(p) != folder && real(p).starts_with(&folder))
+    }
+
     /// The close dialog's Save: saves the active project and closes the tab once saving has
     /// worked. A project without a place yet asks where with the Save As… file dialog (opened by
     /// `try_open_save_as`), and the close waits for it.
@@ -375,6 +421,12 @@ impl ScanCraftApp {
                 mask: crate::isolation::cached(&p.mask),
                 markers: p.markers.clone(),
             });
+        }
+        let mut missing: Vec<String> = tab.project.unread.passes.iter().map(|r| r.name.clone()).collect();
+        missing.extend(crate::app::unread::incomplete(stored.iter()));
+        if !missing.is_empty() {
+            self.say(Tone::Error, format!("Not added: {name} was opened without {}. Open it again first", missing.join(", ")));
+            return;
         }
         let label = name.clone();
         self.spawn_undoable(&format!("Adding the passes of {label}"), &format!("Add Passes of {label}"), move || {
@@ -494,6 +546,13 @@ impl ScanCraftApp {
             // with it). `try_open_save_as` opens the dialog once a frame can.
             None => self.awaiting_save_as = true,
         }
+    }
+
+    /// What Quit Without Saving deletes of the open projects' raw recordings, for the question.
+    pub fn quit_raw_note(&self) -> Option<&'static str> {
+        let holds = |p: &ProjectInfo| p.raw_not_in_bundle || p.staging.as_deref().is_some_and(crate::app::staging_holds_raw);
+        let parked = self.tabs.iter().enumerate().any(|(i, t)| i != self.active_tab && holds(&t.project));
+        (holds(&self.project) || parked).then_some(" Quit Without Saving deletes raw scan recordings that are in no saved project.")
     }
 
     /// Whether any open project has unsaved changes.

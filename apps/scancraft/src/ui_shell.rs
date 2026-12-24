@@ -355,13 +355,10 @@ pub fn close_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
     let Some(prompt) = app.close_prompt else { return };
     let warning = warning_icon();
     let (icon, title, message, primary, destructive) = match prompt {
-        ClosePrompt::Tab => (
-            "save",
-            "Close Project",
-            format!("{} has unsaved changes{}. Save them before closing?", app.project.name, app.staged_raw_note().map(|n| format!(", among them {n}, which Discard deletes")).unwrap_or_default()),
-            Some(if app.project.path.is_some() { "Save" } else { "Save As…" }),
-            "Discard Changes",
-        ),
+        ClosePrompt::Tab => {
+            let (message, save) = app.close_question();
+            ("save", "Close Project", message, save, "Discard Changes")
+        }
         ClosePrompt::Quit => {
             let unsaved = app.dirty_without_folder();
             let message = if unsaved.is_empty() {
@@ -369,6 +366,7 @@ pub fn close_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
             } else {
                 format!("Unsaved changes in {}. Save All asks where to save {}.", app.dirty_names().join(", "), unsaved.join(", ") + if unsaved.len() == 1 { ", which was" } else { ", which were" } + " never saved")
             };
+            let message = message + app.quit_raw_note().unwrap_or_default();
             (warning, "Quit ScanCraft", message, Some("Save All"), "Quit Without Saving")
         }
     };
@@ -419,13 +417,14 @@ pub fn lock_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
 }
 
 /// The conflict question (`kit::confirm_modal`): the project file or bundle was saved by someone
-/// else since it was opened here. Save Anyway (destructive) replaces their version; Save As…
-/// keeps both; Cancel (also ×, a click outside, Esc) saves nothing.
+/// else since it was opened here, or the place holds another project. Save Anyway (destructive)
+/// replaces their version (another project's folder is renamed); Save As… keeps both; Cancel
+/// (also ×, a click outside, Esc) saves nothing.
 pub fn conflict_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
     let Some(conflict) = &app.save_conflict else { return };
-    let message = format!("{}\nSave Anyway replaces that version with this one. Save As… saves this one under another name and keeps both.", conflict.message);
+    let (title, message) = (conflict.title(), conflict.question());
     let actions = kit::Actions { primary: Some(("Save As…", true)), cancel: Some("Cancel"), destructive: Some(("Save Anyway", true)), ..Default::default() };
-    match kit::confirm_modal(ctx, egui::Id::new("conflict_prompt"), warning_icon(), "Changed by Someone Else", &message, &actions) {
+    match kit::confirm_modal(ctx, egui::Id::new("conflict_prompt"), warning_icon(), title, &message, &actions) {
         Some(kit::Choice::Primary) => app.save_conflict_as(),
         Some(kit::Choice::Destructive) => app.save_anyway(),
         Some(kit::Choice::Cancel) => app.cancel_save_conflict(),
@@ -509,11 +508,12 @@ fn tracking_status_line(app: &ScanCraftApp, t: &Tokens) -> (egui::Color32, Strin
             scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow if s.laser_calibrating => (t.warning, crate::ui_viewport::with_calibration_progress("Calibrating the laser lines", Some(s))),
             scancraft_slam::TrackingState::Idle | scancraft_slam::TrackingState::Slow if s.too_fast_to_fuse => (t.warning, "Tracking (too fast to add points)".to_string()),
             scancraft_slam::TrackingState::Slow => (t.warning, "Tracking (slow down)".to_string()),
-            scancraft_slam::TrackingState::Tracking if crate::ui_viewport::room_light_hint(s, &app.scan_config) => (t.warning, "Tracking (too much room light)".to_string()),
+            scancraft_slam::TrackingState::Tracking if crate::ui_viewport::room_light_hint(s, &app.hint_config()) => (t.warning, "Tracking (too much room light)".to_string()),
             scancraft_slam::TrackingState::Tracking => (t.agent_ok, "Tracking".to_string()),
             scancraft_slam::TrackingState::Lost => (t.error, "Tracking lost".to_string()),
             // Laser modes wait for their first pose (markers, the dot pattern) and say for what.
-            scancraft_slam::TrackingState::Idle => match crate::ui_viewport::waiting_for(&app.scan_config, s.pose_without_points, s.laser_calibrating) {
+            scancraft_slam::TrackingState::Idle if app.waits_for_marker_map() => (t.warning, "Waiting for the marker map".to_string()),
+            scancraft_slam::TrackingState::Idle => match crate::ui_viewport::waiting_for(&app.hint_config(), s.pose_without_points, s.laser_calibrating) {
                 Some(what) => (t.warning, crate::ui_viewport::with_calibration_progress(what, Some(s))),
                 None => (t.text_dim, "Tracking idle".to_string()),
             },
