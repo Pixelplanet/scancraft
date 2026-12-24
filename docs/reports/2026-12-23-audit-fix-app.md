@@ -237,7 +237,9 @@ stereo search wider, so each frame takes longer to compute; not measured.
 
 ## Tests
 
-The 22 new tests take a few seconds together, without fixed sleeps. The numbers of the full run are added when it ends.
+767 passed in the app (30 ignored, as before), 84 in `scancraft-io`, 1 end-to-end; none failed or was run again. After
+part 1: 745, 84 and 1. The first full run of part 2 had 3 failures, the three tests adapted in `604898a`. The 22 new
+tests took 35 s together beside two builds, without fixed sleeps.
 
 ## To look at in the window (part 2)
 
