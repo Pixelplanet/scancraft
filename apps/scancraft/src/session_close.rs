@@ -498,6 +498,13 @@ impl ScannerStops {
         lock(&self.shared.unconfirmed).is_some()
     }
 
+    /// Marks a stop of `scanner` unconfirmed (tests; a failed stop does it through
+    /// [`StopReport::done`]).
+    #[cfg(test)]
+    pub fn set_unconfirmed_for_test(&self, scanner: &str) {
+        *lock(&self.shared.unconfirmed) = Some(scanner.to_string());
+    }
+
     /// What to tell the user about an unconfirmed stop.
     pub fn warning(&self, connected: bool) -> Option<&'static str> {
         self.unconfirmed().then_some(if connected {

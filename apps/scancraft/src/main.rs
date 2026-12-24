@@ -1028,6 +1028,42 @@ mod scanner_tests {
         w.assert_all_ended();
     }
 
+    /// Second review, finding 1: a preview's unconfirmed stop said nothing (no event carried it);
+    /// the status line and the picture must say it, on every stage.
+    #[test]
+    fn a_preview_stop_nobody_took_is_said_on_every_stage() {
+        let mut w = Window::new("preview-unconfirmed", Duration::from_millis(50));
+        w.until("the live preview", 30, |w| w.main.app.previewing);
+        w.fake.arm(When::From(0), Fault::Fails);
+        let from = w.fake.now();
+        w.main.app.stop_preview();
+        w.until("the end of the stop", 40, |w| !w.main.app.previewing && !w.main.app.stops.running());
+        w.frames(Duration::from_millis(200));
+        let app = &w.main.app;
+        assert!(app.stops.unconfirmed(), "the stop reached nobody");
+        assert!(app.status.contains("its light may still be on"), "the status line says it: {}", app.status);
+        assert!(!w.fake.got(from, OPEN), "no stream on top of a stop that failed");
+        for stage in Stage::ALL {
+            w.main.app.stage = stage;
+            w.frame();
+            let notice = ui_viewport::viewport_notice(&w.main.app, &scancraft_ui::theme::Tokens::get());
+            assert!(
+                matches!(&notice, Some(ui_viewport::Notice::Alert(scancraft_ui::kit::AlertLevel::Error, text)) if text == session_close::LIGHT_MAY_BE_ON),
+                "{stage:?}: the picture says it too"
+            );
+        }
+        // The scanner is back: Disconnect sends the stop again.
+        w.fake.disarm();
+        let from = w.fake.now();
+        w.main.app.disconnect();
+        w.until("the disconnect", 30, |w| w.main.app.status == "Disconnected");
+        assert!(w.fake.got(from, LIGHT_OFF), "{}", w.fake.text(from));
+        assert!(!w.main.app.stops.unconfirmed());
+        w.main.app.quit_without_saving();
+        w.until("the end", 30, |w| w.closed);
+        w.assert_all_ended();
+    }
+
     #[test]
     fn a_quit_whose_stop_nobody_took_says_so_before_the_window_goes() {
         let mut w = Window::new("quit-unconfirmed", Duration::from_millis(50));

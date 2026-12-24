@@ -1962,6 +1962,7 @@ impl ScanCraftApp {
         if let Some(conn) = &self.connection {
             let device = conn.device.clone();
             let stop = self.stops.begin(conn);
+            let tx = self.dev_tx.clone();
             #[cfg(test)]
             let stop_delay = self.preview_stop_delay;
             self.rt.spawn(async move {
@@ -1982,6 +1983,8 @@ impl ScanCraftApp {
                 stop.done(dev.stop_preview().await);
                 completed.fetch_max(generation, Ordering::SeqCst);
                 log::info!("live preview: stopped {} ms after the stop was asked (waited {} ms for the scanner)", asked.elapsed().as_millis(), locked.as_millis());
+                // The status line says an unconfirmed stop; no drawn frame is needed for it.
+                let _ = tx.send(DeviceEvent::PreviewStopped).await;
             });
         }
     }
@@ -2956,6 +2959,13 @@ impl ScanCraftApp {
                     self.preview_starting = false;
                     self.preview_auto = false;
                     self.say(Tone::Error, format!("Preview failed: {e}"));
+                }
+                DeviceEvent::PreviewStopped => {
+                    // A preview stop has no event of its own that says how it ended; an
+                    // unconfirmed one must not stay silent (second review, finding 1).
+                    if let Some(warning) = self.stops.warning(self.connection.is_some()) {
+                        self.say(Tone::Error, warning);
+                    }
                 }
                 DeviceEvent::ScanStarted(rx, scan_config, start) => {
                     self.signal = start.drops.clone();
@@ -7703,6 +7713,25 @@ mod tests {
         // A healthy recording leaves the viewport clean: the dock and the status bar say it.
         assert_eq!(alert(Some(TrackingState::Tracking), false), None);
         assert_eq!(alert(None, false), None);
+    }
+
+    /// Second review, finding 1: the "light may still be on" alert is drawn on every stage, not
+    /// only on Connect and Scan (the live preview goes on when the user moves to Clean, Align or
+    /// Mesh, and a scanner that drops out there says nothing without it).
+    #[test]
+    fn an_unconfirmed_stop_alerts_on_every_stage() {
+        let t = scancraft_ui::Tokens::get();
+        let (mut app, _) = camera_view_app();
+        app.previewing = false;
+        app.capture = Capture::Idle;
+        app.stops.set_unconfirmed_for_test("POP 4");
+        for stage in Stage::ALL {
+            app.stage = stage;
+            assert!(
+                matches!(crate::ui_viewport::viewport_notice(&app, &t), Some(crate::ui_viewport::Notice::Alert(scancraft_ui::kit::AlertLevel::Error, text)) if text == crate::session_close::LIGHT_MAY_BE_ON),
+                "{stage:?}: the alert is missing"
+            );
+        }
     }
 
     #[test]

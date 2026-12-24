@@ -104,8 +104,9 @@ warning (at most 60 s).
 - A silent stream is still given up and reconnected by the Wi-Fi reader as before, without a stop of its own;
   the stop follows from the app.
 - A program that drops a `RevopointDevice` without `disconnect` still cuts its stream (the app never does).
-- While a stop is unconfirmed, the warning over the picture shows on the Connect and Scan stages only; the status
-  line has it everywhere.
+- While a stop is unconfirmed, the warning over the picture showed on the Connect and Scan stages only
+  (second review, finding 1: fixed — it shows on every stage now, and a preview's unconfirmed stop
+  says it in the status line too; a preview stop sent no event before).
 - A preview start is not called off when a capture takes over: the normal sequence stays as it was.
 - Restart over Wi-Fi does not check the scanner lock (only USB does), as before.
 - `usb/windows.rs` was only compiled (`cargo check --target x86_64-pc-windows-gnu`), not run.

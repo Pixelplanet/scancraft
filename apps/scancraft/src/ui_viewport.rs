@@ -521,8 +521,9 @@ pub(crate) fn viewport_notice(app: &ScanCraftApp, t: &Tokens) -> Option<Notice> 
     use kit::AlertLevel;
     let ai_pill = app.live_ai_message();
     match (&app.busy, app.capture) {
-        // The one thing the user must act on: stays until a stop or a new stream got through.
-        (_, Capture::Idle) if !app.previewing && app.stops.unconfirmed() && matches!(app.stage, crate::model::Stage::Connect | crate::model::Stage::Scan) => Some(Notice::Alert(AlertLevel::Error, crate::session_close::LIGHT_MAY_BE_ON.into())),
+        // The one thing the user must act on: stays until a stop or a new stream got through,
+        // on every stage (the preview goes on when the user moves to Clean, Align or Mesh).
+        (_, Capture::Idle) if !app.previewing && app.stops.unconfirmed() => Some(Notice::Alert(AlertLevel::Error, crate::session_close::LIGHT_MAY_BE_ON.into())),
         (Some(b), _) => Some(Notice::Pill(t.agent_busy, format!("{b}…"))),
         (None, Capture::Running) if app.weak_signal() => Some(Notice::Alert(AlertLevel::Warning, "Weak projector signal".into())),
         (None, Capture::Idle) if app.previewing && app.scan_config.light == scancraft_driver::LightSource::HybridHd
