@@ -1452,29 +1452,38 @@ fn cg_s4_scene_table() {
 }
 
 /// Runs the scenes of these names ([`scene_named`]) at stage 2, at the usual fit weight and at 3, and
-/// checks the owner's rules: at most `max_lost` frames of a pass lost, no pass lost at its end unless
-/// that many may be, and no frame fused at a wrong pose. With `drift`, frames that are off by slow drift
-/// alone (never by a jump) do not count as wrong: that is the known short reading of the turn.
+/// checks the owner's rules: at most `max_lost` frames of a pass lost, and no frame shown or fused at a wrong
+/// pose. With `drift`, frames that are off by slow drift alone (never by a jump) do not count as wrong: that is
+/// the known short reading of the turn.
 fn check_rules(names: &[&str], frames: u64, max_lost: usize, drift: bool) {
-    let mut broken = Vec::new();
-    for name in names {
-        for fit_weight in [8.0, 3.0] {
-            let mut spec = scene_named(name, Some(frames));
-            spec.joint.fit_weight = fit_weight;
-            let run = run_scene(&spec, &joint());
-            let v = verdicts(&run);
-            let step = object_errors(&run.recs, &run.points).max_step_mm;
-            println!("{name} weight {fit_weight}: {v:?}, largest error step {step:.2} mm");
-            let undecided = |r: &&FrameRec| r.verdict.is_some_and(|v| v != JointVerdict::Decided) && run.texture.contains(&r.index);
-            if let Some(r) = run.recs.iter().find(undecided) {
-                broken.push(format!("{name} weight {fit_weight}: frame {} ({:?}) kept for the texture", r.index, r.verdict));
-            }
-            if v.lost > max_lost || v.fused_wrong > 0 && !(drift && step < 1.0) {
-                broken.push(format!("{name} weight {fit_weight}: {v:?}, largest error step {step:.2} mm"));
-            }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let runs: Vec<(&str, f64)> = names.iter().flat_map(|n| [(*n, 8.0), (*n, 3.0)]).collect();
+    let check = |(name, fit_weight): (&str, f64)| {
+        let mut spec = scene_named(name, Some(frames));
+        spec.joint.fit_weight = fit_weight;
+        let run = run_scene(&spec, &joint());
+        let v = verdicts(&run);
+        let step = object_errors(&run.recs, &run.points).max_step_mm;
+        println!("{name} weight {fit_weight}: {v:?}, largest error step {step:.2} mm");
+        let undecided = |r: &&FrameRec| r.verdict.is_some_and(|v| v != JointVerdict::Decided) && run.texture.contains(&r.index);
+        if let Some(r) = run.recs.iter().find(undecided) {
+            return Some(format!("{name} weight {fit_weight}: frame {} ({:?}) kept for the texture", r.index, r.verdict));
         }
-    }
-    assert!(broken.is_empty(), "at most {max_lost} lost frames and none fused wrong:\n{}", broken.join("\n"));
+        (v.lost > max_lost || v.tracked_wrong > 0 && !(drift && step < 1.0)).then(|| format!("{name} weight {fit_weight}: {v:?}, largest error step {step:.2} mm"))
+    };
+    let worker = || {
+        let mut broken = Vec::new();
+        while let Some(run) = runs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            broken.extend(check(*run));
+        }
+        broken
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2)).min(runs.len());
+    let broken: Vec<String> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads).map(|_| scope.spawn(worker)).collect();
+        workers.into_iter().flat_map(|w| w.join().expect("a scene does not panic")).collect()
+    });
+    assert!(broken.is_empty(), "at most {max_lost} lost frames and none wrong:\n{}", broken.join("\n"));
 }
 
 /// Runs a scene at stage 2 and checks what the owner needs of it: hardly any frame lost, every
@@ -1711,6 +1720,49 @@ fn cg_missing_colour_frames() {
         let names: Vec<String> = scenes.iter().map(|s| format!("{s}+gap={gap}")).collect();
         check_rules(&names.iter().map(String::as_str).collect::<Vec<_>>(), 42, max_lost, true);
     }
+}
+
+/// The object stops on a desk with a print of its own (second review of stage 2, finding 1): the still desk took
+/// the resting object's pose back.
+#[test]
+fn cg_review_stop_on_a_printed_desk() {
+    check_rules(&["H_8.5_320_0.5_9_57_0.3_2+shape=1+scale=1.24+desk=0.5+run=15+stop=100"], 20, 0, false);
+}
+
+/// More of finding 1, and an object that stops for a few frames only and turns on (finding 3).
+#[test]
+#[ignore]
+fn cg_review_stops() {
+    check_rules(&["H_8.5_320_0.5_9_57_0.3_2+scale=1.24+desk=0.5+run=15+stop=100", "H_5_250_0.4_9_40_0.3_2+shape=1+desk=0.4+run=10+stop=100", "H_7_280_0.5_9_25_0.3_2+desk=0.6+run=9+stop=100"], 26, 0, false);
+    check_rules(&["BOX+deg=8+dist=300+run=9+stop=4", "BOX+deg=7+dist=300+run=9+stop=4", "BOX+deg=8+dist=280+run=8+stop=4", "BOX+deg=8+dist=300+run=7+stop=3"], 30, 0, false);
+}
+
+/// A hand covers a print that repeats itself (finding 2): the pass may end lost, but never one repeat off.
+#[test]
+#[ignore]
+fn cg_review_repeating_print_after_a_loss() {
+    check_rules(&["H_5_230_0.5_8_40_0.3_0+repeat=3+covered=8-9", "H_5_230_0.5_9_40_0.3_0+repeat=3+covered=8-9", "H_5_230_0.5_8_40_0.3_0+shape=1+repeat=3+around=1+covered=10-11", "H_6_240_0.5_8_40_0.3_0+shape=1+repeat=2+around=1+covered=9-11"], 30, 30, false);
+}
+
+/// A hand covers the view right at the start of the pass (finding 4), before a motion is known.
+#[test]
+#[ignore]
+fn cg_review_covered_at_the_start() {
+    check_rules(&["H_6_230_0.4_9_30_0.3_0+covered=2-3", "H_6_250_0.4_9_30_0.3_0+shape=1+scale=0.86+desk=0.5+covered=2-3"], 32, 4, true);
+}
+
+/// A round part turning on the axis is never shown standing (finding 5), from its second frame on.
+#[test]
+#[ignore]
+fn cg_review_centred_part_turns() {
+    check_rules(&["H_6_270_0.3_9_0_0.3_0+off=0+clutter=1", "H_8_285_0.3_8_0_0.3_0", "H_6_300_0.3_9_0_0.3_0+off=0", "H_-5_280_0.3_9_0_0.3_0+off=0+desk=0.3"], 16, 0, true);
+}
+
+/// Small boxes on a printed desk (finding 8): the still outline and the desk around a feature held it back.
+#[test]
+#[ignore]
+fn cg_review_small_boxes() {
+    check_rules(&["H_4_270_0.4_9_30_0.3_0+shape=2+scale=0.72+desk=0.3+first=31", "H_4_250_0.4_9_30_0.3_0+shape=2+scale=0.72+desk=0.2", "H_4_230_0.4_9_30_0.3_0+shape=2+scale=0.72+desk=0.1+first=47"], 16, 0, false);
 }
 
 /// The scene of a name: one of the scenes above or `H_...` ([`live_from`]), changed by any of

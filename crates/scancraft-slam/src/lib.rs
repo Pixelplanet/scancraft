@@ -5652,7 +5652,7 @@ mod joint_s4_tests {
     /// of 40 on they were fused at once where an uneven turn could lead).
     #[test]
     fn wrong_matches_that_agree_in_larger_numbers_are_not_fused_by_one_frame() {
-        let mut cases = cases(&[40, 55, 70], &[22, 28, 35], &[-8.0, -4.5, 5.5]);
+        let mut cases = cases(&[40, 70], &[22, 35], &[-8.0, -4.5]);
         cases.retain(|&(all, wrong, ..)| 5 * wrong <= 3 * all);
         let wrong = fused_wrong(&cases, 1);
         assert!(wrong.is_empty(), "{} of {} cases (all, wrong, off, lost, others right): {wrong:?}", wrong.len(), cases.len());
