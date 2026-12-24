@@ -193,8 +193,8 @@ fn native_options(backends: wgpu::Backends) -> eframe::NativeOptions {
     options
 }
 
-/// Stops the scanner the way the app's quit does ([`session_close::QuitStop`]: `scanner` is
-/// stopped and disconnected, running stops waited for), from the window procedure when
+/// Stops the scanner the way the app's quit does ([`session_close::QuitStop`]: a start is called
+/// off, `scanner` stopped and disconnected, running stops waited for), from the window procedure when
 /// Windows ends the session. Holds only a runtime handle, never the runtime: dropping the runtime
 /// at the end of `main` must still wait for running jobs (a save).
 fn scanner_stop(stops: session_close::StopsHandle, scanner: Option<session_close::Scanner>, rt: tokio::runtime::Handle) -> session_close::ScannerStop {
@@ -967,6 +967,30 @@ mod scanner_tests {
         }
     }
 
+    /// Finding 8: Stop during a start lit the scanner up and then switched it off again, twice.
+    #[test]
+    fn stop_during_a_start_ends_it_without_the_light_and_without_an_error() {
+        let mut w = Window::new("stop-start", Duration::from_secs(2));
+        w.main.app.no_auto_preview = true;
+        w.main.app.stop_preview();
+        w.until("the preview's stop", 20, |w| !w.main.app.stops.running());
+        w.fake.set_first_frame(Duration::from_secs(5));
+        let from = w.fake.now();
+        w.main.app.start_scan();
+        w.until("the capture's stream", 10, |w| w.fake.got(from, OPEN));
+        w.main.app.stop_scan();
+        w.until("the stop", 20, |w| w.main.app.capture == Capture::Idle);
+        w.frames(Duration::from_millis(200));
+        let log = w.fake.text(from);
+        assert!(!w.fake.got(from, LIGHT_ON) && w.fake.got(from, LIGHT_OFF), "{log}");
+        assert_eq!(w.fake.since(from).iter().filter(|e| e.what.contains("0x483")).count(), 1, "one stop\n{log}");
+        assert!(!w.main.app.status.to_lowercase().contains("fail"), "{}", w.main.app.status);
+        assert!(!w.lock.exists());
+        w.close_asked = true;
+        w.main.app.quit_confirmed = true;
+        w.until("the end", 30, |w| w.closed);
+        w.assert_all_ended();
+    }
 }
 
 #[cfg(test)]

@@ -43,7 +43,8 @@
 //! - `WM_ENDSESSION` (TRUE, no `ENDSESSION_CLOSEAPP`: the logoff or shutdown goes ahead, also after
 //!   "Shut down anyway"): Windows ends the process as soon as the message returns, so a running
 //!   capture or preview is stopped right there, through the same stop as the app's quit
-//!   ([`ScannerStops`], at most [`SCANNER_STOP_WAIT`]: [`SessionClose::set_scanner_stop`]).
+//!   ([`ScannerStops`], at most [`SCANNER_STOP_WAIT`]: [`SessionClose::set_scanner_stop`]). A
+//!   start that still runs is called off first.
 //! - `WM_ENDSESSION` (TRUE, `ENDSESSION_CLOSEAPP`): the app quits through its normal quit path
 //!   ([`SessionClose::take_end_requested`]); a quit never confirms itself while a capture runs
 //!   (`quit_without_saving`), and if something changed since the query the live state decides
@@ -76,7 +77,7 @@ use crate::model::{Connection, SharedDevice};
 use scancraft_driver::{DriverError, ScannerDevice};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 /// What the app is doing, as far as ending it is concerned (published every frame).
@@ -266,16 +267,20 @@ pub const SCANNER_STOP_WAIT: Duration = Duration::from_secs(8);
 pub const LIGHT_MAY_BE_ON: &str = "Scanner did not confirm the stop · Its light may still be on";
 
 
-/// The scanner stops that run in the background, and the scanner whose last stop was not confirmed.
+/// The scanner stops that run in the background, the starts they may call off, and the scanner
+/// whose last stop was not confirmed.
 #[derive(Default)]
 pub struct ScannerStops {
     shared: Arc<StopsShared>,
+    preview_start: Weak<AtomicBool>,
 }
 
 #[derive(Default)]
 struct StopsShared {
     running: Mutex<Vec<u64>>,
     next: AtomicU64,
+    /// The cancel flags of starts, set to call them off.
+    starts: Mutex<Vec<Weak<AtomicBool>>>,
     /// Serial number of the scanner whose light may still be on.
     unconfirmed: Mutex<Option<String>>,
 }
@@ -370,6 +375,10 @@ impl StopsShared {
         lock(&self.running).push(id);
         RunningStop { report: StopReport { shared: self.clone(), scanner }, id }
     }
+
+    fn cancel_starts(&self) {
+        lock(&self.starts).drain(..).filter_map(|s| s.upgrade()).for_each(|s| s.store(true, Ordering::SeqCst));
+    }
 }
 
 /// The scanner's part of quitting ([`ScannerStops::quit`]).
@@ -407,8 +416,9 @@ impl QuitStop {
 pub struct StopsHandle(Arc<StopsShared>);
 
 impl StopsHandle {
-    /// The scanner's part of a quit ([`QuitStop::stop_all`]).
+    /// The scanner's part of a quit: starts are called off now, the rest is [`QuitStop::stop_all`].
     pub fn quit(&self, scanner: Option<Scanner>) -> QuitStop {
+        self.0.cancel_starts();
         QuitStop { shared: self.0.clone(), scanner: scanner.map(|s| (s.device, self.0.begin(s.serial))) }
     }
 }
@@ -426,6 +436,27 @@ impl ScannerStops {
     /// Whether a stop still runs.
     pub fn running(&self) -> bool {
         !lock(&self.shared.running).is_empty()
+    }
+
+    /// A start that `cancel` calls off: a quit sets it.
+    pub fn new_start(&self, cancel: &Arc<AtomicBool>) {
+        let mut starts = lock(&self.shared.starts);
+        starts.retain(|s| s.strong_count() > 0);
+        starts.push(Arc::downgrade(cancel));
+    }
+
+    /// [`Self::new_start`] for a preview; its flag is also set by [`Self::cancel_preview_start`].
+    pub fn new_preview_start(&mut self) -> Arc<AtomicBool> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.new_start(&cancel);
+        self.preview_start = Arc::downgrade(&cancel);
+        cancel
+    }
+
+    pub fn cancel_preview_start(&self) {
+        if let Some(cancel) = self.preview_start.upgrade() {
+            cancel.store(true, Ordering::SeqCst);
+        }
     }
 
     /// [`StopsHandle::quit`].

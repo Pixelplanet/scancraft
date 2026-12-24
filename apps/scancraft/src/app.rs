@@ -1875,6 +1875,7 @@ impl ScanCraftApp {
         let scan_serial = Arc::clone(&self.scan_serial);
         let preview_serial = scan_serial.load(Ordering::SeqCst);
         let tx = self.dev_tx.clone();
+        let cancel = self.stops.new_preview_start();
         let report = self.stops.report(conn);
         self.rt.spawn(async move {
             let asked = std::time::Instant::now();
@@ -1883,13 +1884,17 @@ impl ScanCraftApp {
             if scan_serial.load(Ordering::SeqCst) != preview_serial {
                 return;
             }
+            dev.set_start_cancel(Some(Arc::clone(&cancel)));
             match dev.start_preview().await {
                 Ok(rx) => {
                     report.done(Ok(()));
                     let _ = tx.send(DeviceEvent::PreviewStarted(rx)).await;
                 }
                 Err(e) => {
-                    let _ = tx.send(DeviceEvent::PreviewFailed(e.to_string())).await;
+                    // A start that was called off has nothing to say.
+                    if !cancel.load(Ordering::SeqCst) {
+                        let _ = tx.send(DeviceEvent::PreviewFailed(e.to_string())).await;
+                    }
                     // Tries a stop the failed start still owes once more; else nothing is sent.
                     report.begin().done(dev.stop_preview().await);
                 }
@@ -1948,6 +1953,7 @@ impl ScanCraftApp {
         if !self.stop_preview_state() {
             return;
         }
+        self.stops.cancel_preview_start();
         let generation = self.preview_stop_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let scan_serial = Arc::clone(&self.scan_serial);
         let requested_scan_serial = scan_serial.load(Ordering::SeqCst);
@@ -2494,6 +2500,7 @@ impl ScanCraftApp {
         };
         let stop_early = Arc::new(AtomicBool::new(false));
         self.scan_stop_early = Some(Arc::clone(&stop_early));
+        self.stops.new_start(&stop_early);
         // This start's number: the value the counter holds now (fetch_add returns the old one;
         // the start task's "no newer start since" test is `load() == serial`).
         let serial = self.scan_serial.fetch_add(1, Ordering::SeqCst) + 1;
@@ -2527,6 +2534,7 @@ impl ScanCraftApp {
                     not_recorded = Some("this scanner has no raw stream to record".into());
                 }
             }
+            dev.set_start_cancel(Some(Arc::clone(&stop_early)));
             let started = dev.start_scan(&config).await;
             log::info!(
                 "start_scan {} after {} ms with the scanner ({} ms after the start task asked for it)",
@@ -2553,7 +2561,10 @@ impl ScanCraftApp {
                 }
                 Err(e) => {
                     let _ = dev.set_recording(None);
-                    let _ = tx.send(DeviceEvent::ScanFailed(e.to_string())).await;
+                    // A start the user stopped has not failed: its stop says how it ended.
+                    if !stop_early.load(Ordering::SeqCst) {
+                        let _ = tx.send(DeviceEvent::ScanFailed(e.to_string())).await;
+                    }
                     // Tries a stop the failed start still owes once more; else nothing is sent.
                     report.begin().done(dev.stop_scan().await);
                 }
@@ -5873,7 +5884,8 @@ impl ScanCraftApp {
     }
 
     /// Starts what quitting has to do and may take seconds: every tab is closed (locks released
-    /// at once), then in the background the scanner is stopped and let go (bounded by [`crate::session_close::SCANNER_STOP_WAIT`],
+    /// at once), then in the background the scanner is stopped and let go (a start that still
+    /// runs is called off and waited for; bounded by [`crate::session_close::SCANNER_STOP_WAIT`],
     /// so a wedged device cannot hang the quit) and the working folders are
     /// removed (the user saved or chose to quit without saving). `step` says what it is doing,
     /// for the window shown meanwhile. `None`: nothing to wait for.
