@@ -489,6 +489,60 @@ fn cancel_during_the_refusal_probe_reports_cancelled_not_refused() {
     assert!(r.crumb.iter().all(|&f| !f), "cancelled run left crumb flags set");
 }
 
+
+/// Review setup-14 second reader: the wide-gate probe only chooses refusal wording, so it must
+/// not cost another full 40-round fit over the whole sample. A large flat board far off the
+/// setup exercises that path; cancellation during it must be reported as cancellation.
+#[test]
+fn refusal_probe_is_bounded_and_cancellable() {
+    let mut setup_points = Vec::new();
+    let mut setup_normals = Vec::new();
+    let mut pass_points = Vec::new();
+    let mut pass_normals = Vec::new();
+    for ix in 0..260 {
+        for iy in 0..260 {
+            let x = ix as f32 * 0.8 - 104.0;
+            let y = iy as f32 * 0.8 - 104.0;
+            setup_points.push(Vec3::new(x, y, 0.0));
+            setup_normals.push(Vec3::Z);
+            pass_points.push(Vec3::new(x, y, 3.5));
+            pass_normals.push(Vec3::Z);
+        }
+    }
+    let cfg = SetupConfig::default();
+    let start = std::time::Instant::now();
+    let baseline = remove_setup(&pass_points, Some(&pass_normals), &setup_points, Some(&setup_normals), &cfg, None);
+    let elapsed = start.elapsed();
+    eprintln!("flat-board refusal: {:?} in {:.3}s", baseline.refused, elapsed.as_secs_f64());
+    assert!(baseline.refused.is_some());
+    assert!(elapsed.as_secs_f64() < 10.0, "diagnostic refusal took {:.2}s", elapsed.as_secs_f64());
+
+    let cancel = AtomicBool::new(false);
+    let cancel_ref = &cancel;
+    let (r, cancelled_elapsed) = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            cancel_ref.store(true, Ordering::SeqCst);
+        });
+        let start = std::time::Instant::now();
+        let r = remove_setup(&pass_points, Some(&pass_normals), &setup_points, Some(&setup_normals), &cfg, Some(cancel_ref));
+        (r, start.elapsed())
+    });
+    eprintln!("cancelled flat-board run: cancelled={} refused={:?} in {:.3}s", r.cancelled, r.refused, cancelled_elapsed.as_secs_f64());
+    assert!(r.cancelled, "cancel during refusal probe was lost: {:?}", r.refused);
+    assert!(r.refused.is_none());
+    assert_eq!(r.counts.removed, 0);
+
+    let spec = CaseSpec { part: Part::Box, noise: 0.05, off_mm: 3.5, off_deg: 0.0, vis: Vis::Full, seed: 1 };
+    let rendered = render_case_scenes(&spec, &setup_scene(), &setup_scene(), None);
+    let start = std::time::Instant::now();
+    let large = remove_setup(&rendered.pass.points, Some(&rendered.pass.normals), &rendered.setup.points, Some(&rendered.setup.normals), &cfg, None);
+    let large_elapsed = start.elapsed();
+    eprintln!("rendered refusal: {} pass points, {:?} in {:.3}s", rendered.pass.len(), large.refused, large_elapsed.as_secs_f64());
+    assert!(large.refused.is_some());
+    assert!(large_elapsed.as_secs_f64() < 10.0, "rendered diagnostic refusal took {:.2}s", large_elapsed.as_secs_f64());
+}
+
 /// Review setup-8: one differing entry must not turn an otherwise placeholder normal cloud
 /// into measured normals, and a missing-normal setup behaves the same with the table at -z.
 #[test]
