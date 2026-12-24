@@ -416,9 +416,9 @@ pub trait PoseEstimator: Send {
     /// Before [`observe`](Self::observe): whether the joint colour + geometry fit's evidence
     /// decided this frame's pose (`None`: the joint fit was not armed).
     fn set_joint_decided(&mut self, _decided: Option<bool>) {}
-    /// Before [`observe`](Self::observe) of a frame the joint fit decided: what the surface alone
-    /// said about its pose.
-    fn set_surface_hold(&mut self, _hold: Option<scancraft_slam::SurfaceHold>) {}
+    /// Before [`observe`](Self::observe): the surface of a frame the joint fit decided
+    /// ([`Tracker::decided_surface`]; empty otherwise).
+    fn set_decided_surface(&mut self, _surface: &[(glam::Vec3, glam::Vec3)]) {}
     /// Markers found in the frame last passed to `estimate`: centre in the rectified left image
     /// and depth (empty for estimators without markers).
     fn marker_hints(&self) -> Vec<scancraft_laser::MarkerHint> {
@@ -1249,7 +1249,7 @@ impl PassPipeline {
                 p.observe_recovery(frame, &status);
             } else {
                 p.set_joint_decided(tracker.last_fit().verdict.filter(|_| joint_now).map(|v| v == JointVerdict::Decided));
-                p.set_surface_hold(tracker.surface_hold().filter(|_| joint_now));
+                p.set_decided_surface(if joint_now { tracker.decided_surface() } else { &[] });
                 p.observe(frame, &status);
             }
         }
@@ -1548,7 +1548,7 @@ pub struct ColourGeometryOptions {
     /// enter the ICP normal equations; acceptance is validated against colour).
     pub joint: bool,
     /// For comparisons: the joint fit takes every colour landmark's stored depth as given, without
-    /// the landmark depths of [`scancraft_slam::landmark_depth`].
+    /// the landmark depths of [`scancraft_slam::landmark_depth`]. Handheld passes always do.
     pub given_depths: bool,
 }
 
@@ -1768,7 +1768,9 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
             }
             if cg.joint {
                 tracker_config.apply_joint();
-                tracker_config.landmark_depths = !cg.given_depths;
+                // Handheld the rule recognises features behind the surface too late: a pass that would
+                // be lost goes on at a wrong pose (report section 9).
+                tracker_config.landmark_depths = !cg.given_depths && config.turntable_mode.is_turntable();
             }
             let mut estimator = color::ColorPoseEstimator::with_config(min_mm, max_mm, tracker_config);
             estimator.set_joint_export(cg.joint);
@@ -1913,6 +1915,23 @@ mod tests {
         assert!(!is_colour_geometry_pass(&ScanConfig { tracking: TrackingMode::Feature, ..color_tt }), "a Feature pass records nothing new");
         assert!(!is_colour_geometry_pass(&ScanConfig { tracking: TrackingMode::Marker, ..color_tt }));
         assert!(!is_colour_geometry_pass(&ScanConfig { turntable_mode: TurntableMode::HandheldFreeform, ..color_tt }), "handheld Color is not a turntable pass");
+    }
+
+    /// The landmark depths go with the joint fit on the turntable. Handheld they stay off, also with
+    /// `all-scope`.
+    #[test]
+    fn landmark_depths_are_for_the_turntable() {
+        use scancraft_driver::{ScanConfig, TrackingMode, TurntableMode};
+        let on = |spec: &str, turntable_mode| {
+            let config = ScanConfig { tracking: TrackingMode::Color, turntable_mode, ..ScanConfig::default() };
+            let options = super::PipelineOptions { colour_geometry: super::ColourGeometryOptions::parse(spec).unwrap(), ..Default::default() };
+            let pipeline = super::pipeline_with(&config, 150.0, 450.0, &options).unwrap();
+            pipeline.pose.as_ref().unwrap().colour_tracker_config().unwrap().landmark_depths
+        };
+        assert!(on("anchor,edge,joint", TurntableMode::TurntableContinuous));
+        assert!(!on("anchor,edge,joint,given-depths", TurntableMode::TurntableContinuous));
+        assert!(!on("anchor,edge", TurntableMode::TurntableContinuous));
+        assert!(!on("anchor,edge,joint,all-scope", TurntableMode::HandheldFreeform));
     }
 
     #[test]

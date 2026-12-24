@@ -27,6 +27,7 @@ pub use colour_constraints::{ColourConstraints, ColourObservation, STILL_PX};
 pub use icp::{Icp, IcpConfig, IcpResult};
 pub use joint::{JointColourConfig, JointVerdict};
 pub use landmark_depth::{read_depths, DepthReading, DepthSighting, LandmarkDepth, SurfaceHold};
+pub use landmark_depth::surface_between;
 use point_to_plane::{align, PlaneTarget};
 pub use carve::FreeSpaceView;
 pub use point_to_plane::{align_joint, AlignResult, ColourTerms, JointDiag, JointResult};
@@ -2180,7 +2181,7 @@ impl Tracker {
         self.unconfirmed = None;
         self.lost_frames = 0;
         self.record_acceptance(None);
-        self.start_joint_history(self.current_pose);
+        self.start_joint_history(self.current_pose, source);
         self.joint_keyframe(&mut Vec::new(), &mut Vec::new(), None, depth);
         let id = self.store_keyframe(oriented, source, 0.0, 0.0, depth.map(|(d, _)| d));
         self.state = TrackingState::Tracking;

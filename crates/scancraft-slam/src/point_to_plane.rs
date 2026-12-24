@@ -59,6 +59,12 @@ impl PlaneTarget {
     }
 }
 
+impl std::fmt::Debug for PlaneTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PlaneTarget({} points)", self.len())
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct AlignResult {
     pub pose: Transform,

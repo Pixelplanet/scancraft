@@ -8,7 +8,6 @@
 //! All pose comparisons use the pivot distance ([`crate::pivot_diff`]), never the world-origin
 //! translation.
 
-use crate::landmark_depth::{depth_direction, depth_discount};
 use glam::{Vec2, Vec3};
 use scancraft_core::{ColorCamera, Transform};
 
@@ -74,21 +73,16 @@ impl ColourConstraints {
 
     /// The reprojection residual of one observation under `pose` (world <- sensor), in pixels of
     /// `camera`: `fx * (c.xy / c.z - norm)` with `c = camera.sensor_to_color(pose^-1 * world)`.
-    /// `None` when the point lies behind the colour camera (c.z <= 1 mm). The part of it that an
-    /// unsure depth of the landmark explains counts for less.
+    /// `None` when the point lies behind the colour camera (c.z <= 1 mm). It is the whole residual,
+    /// also of a landmark with an unsure depth: the fit may let it slide along its depth, but whether
+    /// a pose explains it is judged without that. Else a wrong turn would count as unsure depth.
     pub fn residual_px(&self, pose: &Transform, o: &ColourObservation) -> Option<Vec2> {
         let sensor = pose.rotation.inverse() * (o.world - pose.translation);
         let c = self.camera.sensor_to_color(sensor);
         if c.z <= 1.0 {
             return None;
         }
-        let r = (Vec2::new(c.x / c.z, c.y / c.z) - o.norm) * self.camera.intrinsics.fx;
-        let g = if o.depth_sigma > 0.0 { depth_direction(&self.camera, pose, o.world, o.ray) } else { None };
-        Some(g.map_or(r, |g| {
-            // The vector whose square is r^T (I - k g g^T) r.
-            let (g2, k) = (g.length_squared(), depth_discount(g.as_dvec2(), o.depth_sigma) as f32);
-            if g2 < 1e-12 { r } else { r - g * (g.dot(r) / g2 * (1.0 - (1.0 - k * g2).max(0.0).sqrt())) }
-        }))
+        Some((Vec2::new(c.x / c.z, c.y / c.z) - o.norm) * self.camera.intrinsics.fx)
     }
 
     /// How many observations reproject within `gate_px` of `pose`, and their RMS residual (px).
@@ -112,5 +106,42 @@ impl ColourConstraints {
     pub fn cost(&self, pose: &Transform, gate_px: f32) -> f64 {
         let cap = gate_px * gate_px;
         self.obs.iter().map(|o| self.residual_px(pose, o).map_or(cap, |r| r.length_squared().min(cap)) as f64).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::{Mat3, Quat};
+
+    /// Every landmark is unsure of its depth, on a round part: a turn moves them the way a wrong depth
+    /// would. The fit lets them slide along it, but they must not vouch for a pose 5 degrees off.
+    #[test]
+    fn unsure_landmarks_do_not_support_a_wrong_turn() {
+        let intrinsics = scancraft_core::PinholeIntrinsics { fx: 1000.0, fy: 1000.0, cx: 640.0, cy: 400.0 };
+        let camera = ColorCamera { width: 1280, height: 800, intrinsics, distortion: [0.0; 5], rotation: Mat3::IDENTITY, translation: Vec3::new(-12.0, 0.0, 0.0) };
+        let eye = camera.color_to_sensor(Vec3::ZERO);
+        let axis = Vec3::new(0.0, 320.0, 0.0);
+        let turned = |deg: f32| {
+            let q = Quat::from_rotation_z(deg.to_radians());
+            Transform::from_rotation_translation(q, axis - q * axis)
+        };
+        let obs = (0..100)
+            .map(|i| {
+                let a = ((i % 10) as f32 - 4.5) * 0.15;
+                let world = axis + Vec3::new(40.0 * a.sin(), -40.0 * a.cos(), (i / 10) as f32 * 6.0 - 27.0);
+                let c = camera.sensor_to_color(world);
+                let ray = (world - eye) / (world - eye).y;
+                ColourObservation { world, norm: Vec2::new(c.x / c.z, c.y / c.z), sensor: None, keyframe: 0, moved_px: 9.0, ray, depth_sigma: crate::landmark_depth::UNSURE_MM }
+            })
+            .collect();
+        let c = ColourConstraints { obs, camera, ..ColourConstraints::none() };
+        let gate = crate::JointColourConfig::default().support_gate_px as f32;
+        assert_eq!(c.support(&Transform::default(), gate).0, 100);
+        for deg in [-5.0, -3.0, 3.0, 5.0, 8.0] {
+            let n = c.support(&turned(deg), gate).0;
+            assert!(n <= 10, "{n} of 100 unsure landmarks support a pose {deg} degrees off");
+            assert!(c.cost(&turned(deg), gate) > 50.0 * (gate * gate) as f64);
+        }
     }
 }

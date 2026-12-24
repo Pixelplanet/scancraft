@@ -18,7 +18,8 @@
 //! in front of it. So of two poses the one that puts some features behind the surface beats the one
 //! that puts the others in front of it, whichever group is larger.
 
-use crate::point_to_plane::{centred_colour_row, solve6, Mat6};
+use crate::point_to_plane::{align_joint, centred_colour_row, solve6, Mat6, PlaneTarget};
+use crate::{ColourConstraints, JointColourConfig};
 use glam::{DVec2, Vec2, Vec3};
 use scancraft_core::{ColorCamera, Transform};
 
@@ -57,9 +58,14 @@ const GATE_PX: f64 = 4.0;
 const READING_MAX_MM: f64 = 3.0;
 /// The pose the sightings are read against lies about this near the frame's, mm at the surface.
 const POSE_MM: f64 = 3.0;
+/// Variance of one surface point as if its neighbours did not share its noise, mm^2: 0.5 mm, and the
+/// weight the joint fit gives colour against it by default.
+const SURFACE_MM2: f64 = 8.0;
+/// Reach of the surface comparison between two views, mm.
+const SURFACE_REACH_MM: f32 = 4.0;
 
-/// The surface's say in a frame's pose, as its Gauss-Newton system about `centre` (world, rotation
-/// scaled by `radius`): the pose may move away from the joint fit's as far as the surface lets it.
+/// What the surfaces of a frame and an earlier keyframe say about the motion between them, as the
+/// Gauss-Newton system about `centre` (world, rotation scaled by `radius`) at the frame's pose.
 #[derive(Debug, Clone, Copy)]
 pub struct SurfaceHold {
     pub centre: Vec3,
@@ -68,16 +74,26 @@ pub struct SurfaceHold {
     pub pull: [f64; 6],
 }
 
+/// Compares the surface `now` (scanner frame) of a frame placed at `pose` with that of the keyframe
+/// its landmarks are read against. The model would not do: a slow error of the poses goes into it as
+/// well, so it always agrees with them.
+pub fn surface_between(now: &[(Vec3, Vec3)], then: &PlaneTarget, pose: &Transform) -> Option<SurfaceHold> {
+    let (none, cfg) = (ColourConstraints::none(), JointColourConfig::default());
+    let fit = align_joint(now, then, *pose, &[SURFACE_REACH_MM], 1, Some(&cfg.terms(&none, &[0.0])));
+    (fit.comparable > 0).then(|| fit.surface_hold(cfg.surface_floor, SURFACE_MM2))
+}
+
 /// One landmark seen in this frame.
 #[derive(Debug, Clone, Copy)]
 pub struct DepthSighting {
-    /// Its surface point (world), where it was first seen, and that sighting's viewing ray: the
-    /// world motion per mm of depth.
+    /// Its surface point (world) as an earlier keyframe has it, and that keyframe's viewing ray: the
+    /// world motion per mm of depth. All sightings of a frame are read against the same keyframe.
     pub world: Vec3,
     pub ray: Vec3,
     /// Where it is now, undistorted normalised image coordinates.
     pub norm: Vec2,
-    /// How often it was handed from one keyframe to the next since: each adds to its pixel noise.
+    /// How often it was handed from one keyframe to the next between the two: each adds to its pixel
+    /// noise.
     pub links: u32,
     /// How likely it lies behind the surface as far as is known ([`LandmarkDepth::behind_share`]).
     pub behind: f64,
@@ -576,6 +592,49 @@ mod tests {
         seen[4].norm += g * (0.5 / camera.intrinsics.fx);
         let moved = read(&seen) - before;
         assert!((moved - 0.5).abs() < 0.05, "seen as if 0.5 mm deeper, read {moved:.2} mm deeper");
+    }
+
+    /// Print under a clear part: every feature lies 5 mm behind the surface and is known to, and the
+    /// frame was placed where they would lie on it. How deep they lie only the surface tells: here two
+    /// walls and a top.
+    #[test]
+    fn the_surface_of_two_views_shows_what_the_landmarks_agree_to_hide() {
+        let camera = camera();
+        let truth = turned(15.0);
+        let mut walls = Vec::new();
+        for i in -20..=20 {
+            for k in -20..=20 {
+                let (a, z) = (1.5 * i as f32, 1.5 * k as f32);
+                walls.push((Vec3::new(a, 290.0 + a.abs(), z), Vec3::new(a.signum(), -1.0, 0.0).normalize()));
+                walls.push((Vec3::new(a, 320.0 + z, 32.0), Vec3::Z));
+            }
+        }
+        let then = PlaneTarget::new(walls.iter().map(|w| w.0).collect(), walls.iter().map(|w| w.1).collect());
+        let back = truth.inverse();
+        let now: Vec<(Vec3, Vec3)> = walls.iter().map(|(p, n)| (back.transform_point3(*p), back.rotation * *n)).collect();
+        let mut seen = sightings(&truth, &[5.0; 12], true);
+        seen.iter_mut().for_each(|s| s.behind = 0.98);
+        let pulled = placed(&camera, truth, &seen, &[(0.0, SURE_MM); 12]);
+        let part = truth.inverse().transform_point3(Vec3::new(0.0, 290.0, 0.0));
+        let (deg, mm) = crate::pivot_diff(&pulled, &truth, part);
+        assert!(mm > 0.5, "the landmarks have to pull the pose: {deg:.2} deg, {mm:.2} mm");
+        let read = |hold: Option<&SurfaceHold>| median(offsets(&read_depths(&camera, &pulled, hold, &seen)));
+        let hold = surface_between(&now, &then, &pulled).expect("the two surfaces meet");
+        assert!((read(Some(&hold)) - 5.0).abs() < 1.0, "read {:.2} mm with the surface", read(Some(&hold)));
+        assert!((read(None) - 5.0).abs() > 2.0, "read {:.2} mm without it", read(None));
+        assert!(surface_between(&[], &then, &pulled).is_none());
+    }
+
+    /// A match far from every place the landmark can show is no sighting of it.
+    #[test]
+    fn a_far_match_is_not_read() {
+        let (camera, truth) = (camera(), turned(8.0));
+        let mut seen = sightings(&truth, &[0.0; 20], false);
+        let before = offsets(&read_depths(&camera, &truth, None, &seen));
+        seen[4].norm.y += 6.0 / camera.intrinsics.fx;
+        let after = read_depths(&camera, &truth, None, &seen);
+        assert!(after[4].is_none());
+        assert!(after.iter().zip(&before).enumerate().all(|(i, (a, b))| i == 4 || (a.unwrap().offset_mm - b).abs() < 0.5));
     }
 
     /// More noise than a match has at best shows in the readings' uncertainty, across the direction of

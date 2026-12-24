@@ -278,11 +278,30 @@ fn live_from(name: &'static str, frames: u64) -> SceneSpec {
 
 /// SC2 with features that do not move with the surface point the depth camera sees them on, spelled
 /// out in its name: `P_<shiny posts on the vase>_<thickness of its clear foot mm>_<vase x>_<vase y
-/// from the axis mm>_<degrees per frame>`.
+/// from the axis mm>_<degrees per frame>[_<motion>]`, motion 0 even, 1 uneven by 60 % over 25 frames,
+/// 2 stop-and-go (20 on, 15 off), 3 turning back half way, 4 back and forth, 5 a still object with the
+/// scanner carried round it (`all-scope`).
 fn off_surface(name: &'static str, frames: u64) -> SceneSpec {
     let v: Vec<f32> = name.split('_').skip(1).map(|x| x.parse().expect("a number")).collect();
-    let motion = MockMotion { shiny_stems: v[0] as usize, clear_foot_mm: v[1], vase_offset_mm: [v[2], v[3]], ..sc2_motion(v[4]) };
-    forced(name, color_config(TurntableMode::TurntableContinuous), motion, frames, VASE_NEAR_MM).with_far(VASE_FAR_MM)
+    let how = v.get(5).map_or(0, |m| *m as i32);
+    let turn_profile = match how {
+        1 => TurnProfile::Uneven { amp: 0.6, period_frames: 25.0 },
+        2 => TurnProfile::StopGo { run: 20, stop: 15 },
+        3 => TurnProfile::Reverse { at: frames / 2 },
+        4 => TurnProfile::Uneven { amp: 2.0, period_frames: 40.0 },
+        _ => TurnProfile::Constant,
+    };
+    let motion = MockMotion { shiny_stems: v[0] as usize, clear_foot_mm: v[1], vase_offset_mm: [v[2], v[3]], turn_profile, ..sc2_motion(v[4]) };
+    let mut spec = forced(name, color_config(TurntableMode::TurntableContinuous), motion, frames, VASE_NEAR_MM).with_far(VASE_FAR_MM);
+    if how == 5 {
+        spec.config = color_config(TurntableMode::HandheldFreeform);
+        // Its turn never comes: the scene is the turntable's, but still.
+        spec.motion.hand_turn = Some((u64::MAX / 2, u64::MAX / 2));
+        spec.motion.orbit_step_rad = v[4].to_radians();
+        spec.force_no_support = false;
+        spec.expect = Expect::EveryFrame(None);
+    }
+    spec
 }
 
 /// A thin shiny post on the vase, cut off at 70 mm: its highlights stay with its axis, 5 mm behind the
@@ -1476,37 +1495,74 @@ fn cg_live_without_texture_fuses_nothing_wrong() {
     }
 }
 
-/// Features that move as if they lay behind the surface point stored for them: a shiny post's
-/// highlights, print under a clear foot. With all depths taken as given the turn comes out more than
-/// 1 % too large, with the landmark depths within 0.3 %, and no frame is fused at a wrong pose. At a
-/// colour weight of 32, where the surface can hide little of colour's own error.
+/// Features that move as if they lay behind the surface point stored for them, here print under a clear
+/// foot. With all depths taken as given the turn comes out more than 1 % too large, with the landmark
+/// depths within 0.3 %, and no frame is fused at a wrong pose. At a colour weight of 32, where the
+/// surface can hide little of colour's own error.
 #[test]
 #[ignore]
 fn cg_landmarks_off_the_surface() {
-    for name in [STEM, FOOT] {
-        let run = |spec: &str| run_scene_from(&off_surface(name, 240), &only(spec), false, Some(32.0));
-        let (given, now) = (run("anchor,edge,joint,given-depths"), run("anchor,edge,joint"));
-        print_object_errors(&format!("{name} given depths"), &given);
-        print_object_errors(&format!("{name} landmark depths"), &now);
-        assert!(given.metrics.turn_ratio >= 1.01, "{name}: {:.4} without the rule", given.metrics.turn_ratio);
-        assert!((now.metrics.turn_ratio - 1.0).abs() <= 0.003, "{name}: {:.4}", now.metrics.turn_ratio);
-        assert_eq!(now.metrics.lost, 0, "{name}");
-        let error = object_errors(&now.recs, &VASE_POINTS).max_mm;
-        assert!(error <= 5.0, "{name}: {error:.2} mm");
+    check_off_surface(FOOT);
+}
+
+/// The same with a shiny post, whose highlights stay with its axis.
+///
+/// The angle is not met, and the turn with it: until the post is recognised, after some 25 frames, the
+/// poses turn too far, and later they fall back by 3 %.
+#[test]
+#[ignore = "known limit: turn 0.973, a pose up to 3.3 degrees off (1.046 and 8.4 degrees without the landmark depths)"]
+fn cg_landmarks_off_the_surface_post() {
+    check_off_surface(STEM);
+}
+
+fn check_off_surface(name: &'static str) {
+    let run = |spec: &str| run_scene_from(&off_surface(name, 240), &only(spec), false, Some(32.0));
+    let (given, now) = (run("anchor,edge,joint,given-depths"), run("anchor,edge,joint"));
+    print_object_errors(&format!("{name} given depths"), &given);
+    print_object_errors(&format!("{name} landmark depths"), &now);
+    assert!(given.metrics.turn_ratio >= 1.01, "{name}: {:.4} without the rule", given.metrics.turn_ratio);
+    assert!((now.metrics.turn_ratio - 1.0).abs() <= 0.003, "{name}: {:.4}", now.metrics.turn_ratio);
+    assert_eq!(now.metrics.lost, 0, "{name}");
+    assert_eq!(wrong_keyframes(&now).len(), 0, "{name}: {:.2} deg", now.metrics.max_rot_err_deg);
+}
+
+/// The frames fused more than 5 mm (mean over the object) or 3 degrees off.
+fn wrong_keyframes(run: &SceneRun) -> Vec<usize> {
+    let Some(first) = run.recs.iter().find(|r| r.tracked()) else { return Vec::new() };
+    let to_truth = compose(&first.truth, &first.est.inverse());
+    let is_wrong = |r: &FrameRec| {
+        let e = compose(&compose(&to_truth, &r.est), &r.truth.inverse());
+        let mm = VASE_POINTS.iter().map(|p| e.transform_point3(glam::Vec3::from(*p)).distance(glam::Vec3::from(*p))).sum::<f32>() / VASE_POINTS.len() as f32;
+        mm > 5.0 || e.rotation.angle_between(Quat::IDENTITY).to_degrees() > 3.0
+    };
+    (0..run.recs.len()).filter(|&i| run.recs[i].keyframe && is_wrong(&run.recs[i])).collect()
+}
+
+/// The shiny post on a turntable that stops and goes, and on one that turns back half way: no frame is
+/// fused more than 5 mm or 3 degrees off, at the default weight and at 32.
+#[test]
+#[ignore]
+fn cg_landmarks_off_the_surface_on_an_uneven_turntable() {
+    for name in ["P_1_0_20_0_0.75_2", "P_1_0_20_0_0.75_3"] {
+        for weight in [None, Some(32.0)] {
+            let run = run_scene_from(&off_surface(name, 240), &joint(), false, weight);
+            print_object_errors(&format!("{name} {weight:?}"), &run);
+            assert_eq!((run.metrics.lost, wrong_keyframes(&run)), (0, Vec::new()), "{name} {weight:?}: {:.2} deg", run.metrics.max_rot_err_deg);
+        }
     }
 }
 
-/// The limit for the angle on the scenes above: no frame fused more than 3 degrees off.
-///
-/// Not met with the shiny post. The turn itself is 0.3 % (0.5 degrees) off there.
+/// Two shiny posts on a still object, the scanner carried round it. The poses go wrong with and without
+/// the landmark depths; without them the pass is lost at last, and with them it once went on, 18 frames
+/// fused where it had been lost. The rule must not fuse a wrong frame that is dropped without it.
 #[test]
-#[ignore = "known limit: with the shiny post a pose is up to 3.9 degrees off (8.4 degrees without the landmark depths)"]
-fn cg_landmarks_off_the_surface_angle() {
-    for name in [FOOT, STEM] {
-        let now = run_scene_from(&off_surface(name, 240), &only("anchor,edge,joint"), false, Some(32.0));
-        print_object_errors(&format!("{name} landmark depths"), &now);
-        assert!(now.metrics.max_rot_err_deg <= 3.0, "{name}: {:.2} deg", now.metrics.max_rot_err_deg);
-    }
+#[ignore]
+fn cg_landmarks_handheld_fuse_nothing_the_plain_fit_drops() {
+    let run = |spec: &str| run_scene(&off_surface("P_2_0_0_0_0.5_5", 240), &only(spec));
+    let (given, now) = (run("anchor,edge,joint,all-scope,given-depths"), run("anchor,edge,joint,all-scope"));
+    assert!(given.metrics.lost > 20, "the scene loses its pass: {}", given.metrics.lost);
+    let more: Vec<usize> = wrong_keyframes(&now).into_iter().filter(|&i| given.recs[i].lost).collect();
+    assert!(more.is_empty(), "wrong frames fused that were lost before: {more:?}");
 }
 
 /// One scene at one option set, chosen by environment, so scenes can run side by side as separate

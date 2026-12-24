@@ -13,6 +13,7 @@
 //! the static desk that fills most of the image. Handheld passes get no volume and are unchanged.
 
 use crate::{FrameGeometry, PoseEstimator};
+use glam::Vec3;
 use scancraft_color::{ColorTracker, ColorTrackerConfig};
 use scancraft_core::{SensorFrame, Transform};
 use scancraft_slam::{ColourConstraints, HintKind, PoseHint, TrackingState, TrackingStatus};
@@ -129,8 +130,8 @@ pub struct ColorPoseEstimator {
     /// Whether the joint fit's evidence decided the pose of the frame about to be observed;
     /// `None` when the joint fit was not armed for it.
     joint_decided: Option<bool>,
-    /// What the surface alone said about that pose.
-    surface_hold: Option<scancraft_slam::SurfaceHold>,
+    /// The surface of that frame.
+    surface: Vec<(Vec3, Vec3)>,
 }
 
 impl ColorPoseEstimator {
@@ -157,7 +158,7 @@ impl ColorPoseEstimator {
             last_constraints: None,
             joint_export: false,
             joint_decided: None,
-            surface_hold: None,
+            surface: Vec::new(),
         }
     }
 
@@ -275,8 +276,8 @@ impl PoseEstimator for ColorPoseEstimator {
         self.joint_decided = decided;
     }
 
-    fn set_surface_hold(&mut self, hold: Option<scancraft_slam::SurfaceHold>) {
-        self.surface_hold = hold;
+    fn set_decided_surface(&mut self, surface: &[(Vec3, Vec3)]) {
+        self.surface = surface.to_vec();
     }
 
     fn colour_stats(&self) -> Option<ColourEstimatorStats> {
@@ -298,7 +299,7 @@ impl PoseEstimator for ColorPoseEstimator {
     fn observe(&mut self, _frame: &SensorFrame, status: &TrackingStatus) {
         if matches!(status.state, TrackingState::Tracking | TrackingState::Slow) {
             match self.joint_decided {
-                Some(true) => self.tracker.accept_joint(&status.current_pose, self.surface_hold.as_ref()),
+                Some(true) => self.tracker.accept_joint(&status.current_pose, &self.surface),
                 // Followed, but nothing measured pins the pose: it must not anchor colour either.
                 Some(false) => self.tracker.reject(),
                 None => self.tracker.accept(&status.current_pose),
@@ -331,7 +332,7 @@ fn depth_supported(depth: usize, total: usize, minimum: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glam::{Quat, Vec3};
+    use glam::Quat;
 
     #[test]
     fn fixed_requires_current_depth_consensus() {
