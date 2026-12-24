@@ -12,7 +12,8 @@
 # Usage:
 #   tools/test/time_tests.sh TIMES_FILE PROGRAM [PROGRAM_ARGS...]
 #
-#   TIMES_FILE  appended with one line per test:  <test name>\t<seconds>
+#   TIMES_FILE  appended line by line, while the program runs, with one line per
+#               test:  <test name>\t<seconds>
 #               (seconds with 3 decimals; the word "ignored" or "FAILED" instead of
 #               a number when the test did not run or failed)
 #   PROGRAM     path of the compiled test binary (target/release/deps/<name>-<hash>)
@@ -23,6 +24,8 @@
 #   <the libtest "test result: ..." line>
 #
 # Notes:
+# - Run it the way `cargo test` runs the binary: working directory = the package
+#   root, stdin from /dev/null (a test must never inherit the caller's stdin).
 # - The first test's time includes process start-up (a few ms to ~100 ms).
 # - Keep this file LF (see .gitattributes); CRLF would break Git Bash.
 # - The program's own exit code is reported via PIPESTATUS, not hidden by the pipe.
@@ -43,23 +46,25 @@ program=$1
 shift
 
 start=$(date +%s.%N)
-raw=$(mktemp "${TMPDIR:-/tmp}/time_tests.XXXXXX") || exit 2
+prev=$start
 
-"$program" "$@" --test-threads=1 2>&1 | while IFS= read -r line; do
+"$program" "$@" --test-threads=1 < /dev/null 2>&1 | while IFS= read -r line; do
     line=${line%$'\r'}                       # tolerate CRLF output (Windows binaries)
     case "$line" in
         "test "*" ... ok")
             name=${line#test }; name=${name%" ... ok"}
             if [ -n "${EPOCHREALTIME:-}" ]; then now=$EPOCHREALTIME; else now=$(date +%s.%N); fi
-            printf '%s\t%s\n' "$name" "$now" >> "$raw"
+            awk -v n="$name" -v a="$prev" -v b="$now" -v out="$times_file" \
+                'BEGIN { printf "%s\t%.3f\n", n, b - a >> out }'
+            prev=$now
             ;;
         "test "*" ... ignored")
             name=${line#test }; name=${name%" ... ignored"}
-            printf '%s\tignored\n' "$name" >> "$raw"
+            printf '%s\tignored\n' "$name" >> "$times_file"
             ;;
         "test "*" ... FAILED")
             name=${line#test }; name=${name%" ... FAILED"}
-            printf '%s\tFAILED\n' "$name" >> "$raw"
+            printf '%s\tFAILED\n' "$name" >> "$times_file"
             ;;
         "test result:"*)
             printf '%s\n' "$line"
@@ -67,14 +72,6 @@ raw=$(mktemp "${TMPDIR:-/tmp}/time_tests.XXXXXX") || exit 2
     esac
 done
 rc=${PIPESTATUS[0]}
-
-# Turn the end-timestamps into per-test durations (first stamp = program start).
-awk -v start="$start" -v out="$times_file" '
-    BEGIN { prev = start + 0 }
-    $2 == "ignored" || $2 == "FAILED" { print $1 "\t" $2 >> out; next }
-    { t = $2 + 0; printf "%s\t%.3f\n", $1, t - prev >> out; prev = t }
-' "$raw"
-rm -f "$raw"
 
 end=$(date +%s.%N)
 wall=$(awk -v a="$start" -v b="$end" 'BEGIN { printf "%.3f", b - a }')
