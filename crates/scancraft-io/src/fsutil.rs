@@ -165,7 +165,7 @@ pub fn all_or_nothing<T>(save: impl FnOnce() -> Result<T, String>) -> Result<T, 
     }
     for (_, before) in &replaced {
         if let Before::Linked(old) | Before::Moved(old) = before {
-            let _ = fs::remove_file(old);
+            let _ = remove_waiting(old);
         }
     }
     for path in &set.unused {
@@ -214,12 +214,29 @@ impl Before {
     /// Takes the file at `to` back to what it was; `replaced`: the new one is there already.
     fn put_back(&self, to: &Path, replaced: bool) -> io::Result<()> {
         match self {
-            Before::New if replaced => fs::remove_file(to),
-            Before::Linked(old) if !replaced => fs::remove_file(old),
+            Before::New if replaced => remove_waiting(to),
+            Before::Linked(old) if !replaced => remove_waiting(old),
             Before::Linked(old) | Before::Moved(old) => rename_replace(old, to),
             Before::New | Before::NotKept => Ok(()),
         }
     }
+}
+
+/// `fs::remove_file`, retried for a moment on Windows when another program briefly holds the
+/// file open (the same errors [`rename_replace`] waits on).
+fn remove_waiting(path: &Path) -> io::Result<()> {
+    let mut wait = Duration::from_millis(20);
+    for attempt in 0.. {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < 8 && cfg!(windows) && is_briefly_held(e.raw_os_error()) => {
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(Duration::from_millis(500));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
 }
 
 fn put_in_place(tmp: &Path, to: &Path) -> io::Result<()> {
@@ -275,13 +292,15 @@ pub fn tmp_path(path: &Path) -> PathBuf {
 }
 
 /// `fs::rename` that replaces `to`, retried for a moment on Windows when another program (a virus
-/// scanner, the Explorer preview, a sync client) briefly holds the target open.
+/// scanner, the Explorer preview, a sync client) briefly holds the target open. Waits on error 5
+/// (access denied, renaming over a held target), 32 (sharing violation, renaming a held file
+/// itself, as on a drive without hard links) and 33 (lock violation).
 pub fn rename_replace(from: &Path, to: &Path) -> io::Result<()> {
     let mut wait = Duration::from_millis(20);
     for attempt in 0.. {
         match fs::rename(from, to) {
             Ok(()) => return Ok(()),
-            Err(e) if attempt < 8 && cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied => {
+            Err(e) if attempt < 8 && cfg!(windows) && is_briefly_held(e.raw_os_error()) => {
                 std::thread::sleep(wait);
                 wait = (wait * 2).min(Duration::from_millis(500));
             }
@@ -289,6 +308,17 @@ pub fn rename_replace(from: &Path, to: &Path) -> io::Result<()> {
         }
     }
     unreachable!()
+}
+
+/// Whether a Windows error says a file is briefly held by another program: 5 (access denied),
+/// 32 (sharing violation) or 33 (lock violation). On other systems, `PermissionDenied`.
+fn is_briefly_held(raw_os_error: Option<i32>) -> bool {
+    if cfg!(windows) {
+        matches!(raw_os_error, Some(5) | Some(32) | Some(33))
+    } else {
+        // (Not reached: the caller checks cfg!(windows); here for the tests.)
+        raw_os_error.is_none()
+    }
 }
 
 /// Bytes free for this user on the volume holding `path` (or its nearest existing ancestor).
@@ -473,6 +503,19 @@ pub fn is_safe_relative(rel: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Windows errors a briefly held file gives are the ones `rename_replace` waits on.
+    #[test]
+    fn briefly_held_errors_are_the_windows_sharing_ones() {
+        if cfg!(windows) {
+            assert!(is_briefly_held(Some(5)), "access denied");
+            assert!(is_briefly_held(Some(32)), "sharing violation");
+            assert!(is_briefly_held(Some(33)), "lock violation");
+            assert!(!is_briefly_held(Some(2)), "not found is not waited on");
+            assert!(!is_briefly_held(Some(3)), "path not found is not waited on");
+            assert!(!is_briefly_held(None));
+        }
+    }
 
     #[test]
     fn a_set_of_files_is_written_whole_or_not_at_all() {
