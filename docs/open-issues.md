@@ -1499,6 +1499,17 @@ not joined (case 2's minimum of 3 pairs is essential for safety; measured: at 0.
 joined 0 in all 4 two-double configs, worst 26 mm; at 0.15 mm case 1 joins them in 3 of 4 — a
 noise-dependent gray zone, documented, not tuned).
 
+**Review step 5 (same branch, 2026-12-24)** — honest measuring: the example
+`marker_map_capture` now also counts missing stickers (a true sticker seen in >= 10 frames with
+no stored entry within 8 mm, and how many of those the growing map had held), and all report
+tables were re-measured dev beside branch with the entries column, plus 16 captures with fresh
+seeds 20-35 once. New open point found by those columns: **the branch leaves out one correct
+sticker** (seen >= 10 frames, held by the growing map) in normal seeds 6, 7, 8 and orbit-0.02
+seeds 1, 4; dev does it in normal seed 7 and orbit-0.035 seeds 3, 7. Not fixed — the pruning
+that removes wrong entries also removes these. The measuring example needs a small edit to
+compile on dev (named in the report: `RefineReport::joined` and `MarkerTrackerConfig::repair_map`
+do not exist there).
+
 ### 4.11 Every scan mode done, then fine-tuned; test objects per tracking mode (user, 2026-12-12) — planned
 
 The user's order: handheld scanning works (many tests with Full-field HD and the lasers + Marker
