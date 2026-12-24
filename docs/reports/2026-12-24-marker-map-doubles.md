@@ -218,3 +218,44 @@ the rule off once (temporary env gates, removed before commit): `join_doubles` (
   hand-crafted residuals); through `refine_map` it is hard to construct synthetically because
   the refinement moves an entry towards the majority of its observations — the orbit cases
   that motivated it are covered end-to-end by the measurements above.
+
+## Review step 1 (2026-12-24): how maps are stored — the id is the file name again
+
+An independent review of this branch found four faults, all with one root cause: step C made
+the file name follow the map **name** instead of the **id**. Settled with one change, the
+second reader's first proposal: the id is the file name again, as 0.4.0 and earlier stored it.
+
+| finding | fault on the name-based code | fix |
+|---|---|---|
+| map-code-3 (high) | Delete removed a different map of the same name; an old id-named map (0.4.0 or earlier) could not be deleted at all (no Delete button, file stays) | `file_name()` = `<id>.markermap.json`; app `in_library` / `delete_marker_map` use `StoredMarkerMap::find_file(dir, id)`, which compares the id inside the files |
+| map-code-4 (medium) | a second map with the same name was refused (`AlreadyExists`); the capture was lost after the program ended | id-based file names: two maps of the same name are two files; `save_in` never refuses because of a name |
+| map-code-8 (low) | `rename_in` on an old id-named file left the old file: the library listed the map twice with one id; re-saving doubled it | `rename_in` only rewrites the name inside the same id-named file (temporary file, then rename); no old file to remove |
+| map-code-11 (low) | names of 237+ characters exceeded the Windows file name limit (error 123); the map was kept for the session only | the file name is the id, so the name length never reaches a file name |
+
+`find_file(dir, id)` scans the `*.markermap.json` files of the folder and returns the path whose
+content holds that id, so files already written under a plain name by test builds of this branch
+are found too. `file_stem` and `same_file` are gone (dead code). Names may repeat again (as
+before this branch); an empty or only-spaces name is still an error; a file at the id path whose
+content is another map is still refused, never overwritten.
+
+Faults demonstrated on the name-based code (commit 9edf1d98) with a temporary test:
+second "Desk" save `AlreadyExists`; file name 314 chars for a 300-char name; `file_name()` =
+`Desk.markermap.json` (follows the name); rename of an old id-named map left two files
+(`Bench.markermap.json` + `mm-…​.markermap.json`). The new tests fail on the old implementation
+(8 of them, with a name-based `find_file` stub so they compile) and pass on the fix.
+
+New tests: `deleting_a_map_removes_its_own_file_only`, `an_old_id_named_file_is_found_by_its_id`,
+`two_maps_with_the_same_name_are_both_stored`, `renaming_an_old_id_named_map_leaves_one_file`,
+`a_very_long_name_is_saved` (library); `deleting_an_old_id_named_map_removes_its_own_file_not_a_same_named_new_one`,
+`deleting_a_project_map_does_not_remove_a_library_map_of_the_same_name` (app). The old step C
+tests that pinned the name-based design were rewritten to the id-based one (review decision,
+not a loosened check: the taken-name refusal and the file-name-sanitizing rules are gone
+because the design that needed them is gone).
+
+Tests after the change: `cargo test --release -p scancraft-markers -- --skip discovery` exit 0
+(115 + 1 passed, 0 failed, 2 ignored); app marker tests
+(`cargo test --release -p scancraft --bin scancraft marker`) exit 0 (34 passed, 0 failed,
+2 ignored).
+
+Not covered: the Windows error-123 path itself (this sandbox is Linux; the id-based file name is
+short by construction, so the limit cannot be reached); no live scanner involved (library only).
