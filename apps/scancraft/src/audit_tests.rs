@@ -2187,3 +2187,56 @@ fn a_proposed_name_really_taken_is_still_refused() {
     let _ = std::fs::remove_file(scancraft_io::lock::LockFile::path_for(&folder));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ------------------------------------- SAVE-5: source_moved reaches the parked tabs too
+
+/// A read-only tab parked in the background whose source folder is renamed by a Save Anyway in
+/// another tab must follow the rename: its next save reads from the new place, not from the
+/// folder that now holds another project. Before, only the active tab's store was updated.
+#[test]
+fn a_parked_read_only_tab_follows_its_source_when_another_tab_renames_it() {
+    let dir = temp_dir("save5-parked");
+    let folder = saved_folder(&dir, "Part", "original", Some(b"original recording"));
+    foreign_lock(&folder, other_pc());
+
+    // Tab A: a read-only copy of Part (another PC holds it).
+    let mut app = self::app();
+    app.open_project(folder.clone());
+    app.open_read_only();
+    finish_job(&mut app);
+    assert!(app.project.store.read_only_source().is_some(), "read-only: {}", app.status);
+
+    // Tab B: a new project, saved over Part with Save Anyway (Part is renamed aside).
+    // (The other PC has let go of its lock by now.)
+    let _ = std::fs::remove_file(scancraft_io::lock::LockFile::path_for(&folder));
+    app.new_tab();
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    app.project.notes = "the new project".into();
+    app.save_project(folder.clone());
+    assert!(app.save_conflict.is_some(), "the question about the other project: {}", app.status);
+    app.save_anyway();
+    finish_job(&mut app);
+    assert!(app.status.starts_with("Saved"), "{}", app.status);
+    // Find where the original went: it is the folder with the original notes.
+    let mut renamed = None;
+    for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+        let p = entry.path();
+        if p.is_dir() && p != folder {
+            if let Ok(f) = scancraft_io::project::locate(&p).and_then(|l| scancraft_io::project::read_project_file(&l.file)) {
+                if f.notes == "original" {
+                    renamed = Some(p);
+                }
+            }
+        }
+    }
+    let renamed = renamed.expect("the original project was renamed aside");
+
+    // Back to tab A (parked): its store must now point at the renamed folder.
+    app.switch_tab(0);
+    let source = app.project.store.read_only_source().expect("still read-only");
+    assert!(crate::storage::same_path(source, &renamed),
+        "the parked tab still reads from the old place: {} vs {}", source.display(), renamed.display());
+    release(&mut app);
+    let _ = std::fs::remove_file(scancraft_io::lock::LockFile::path_for(&folder));
+    let _ = std::fs::remove_dir_all(&dir);
+}

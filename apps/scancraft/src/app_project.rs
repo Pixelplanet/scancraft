@@ -2043,8 +2043,11 @@ impl ScanCraftApp {
                     self.save_refused(format!("Not saved: the project in {} could not be renamed ({e}). {SAVE_ELSEWHERE}", target.display()));
                     return;
                 }
-                // (A read-only tab may have read that very project.)
+                // (A read-only tab may have read that very project: all tabs, parked ones too.)
                 self.project.store.source_moved(&target, &aside);
+                for tab in &mut self.tabs {
+                    tab.project.store.source_moved(&target, &aside);
+                }
                 old_dir = self.project.store.data_dir();
                 set_aside = Some(format!(" · the project that was there is now {}", aside.display()));
                 locked = lock_target();
