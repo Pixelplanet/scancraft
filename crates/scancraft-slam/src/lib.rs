@@ -3626,6 +3626,30 @@ mod tests {
         }
     }
 
+    /// Resume after a pause: the scanner is held still where it was, or already moving.
+    #[test]
+    fn a_pause_ends_where_it_began_without_moving_the_scanner() {
+        let depth = depth_without_occluders();
+        let known = table_with(false);
+        for (step, noise) in [(0f32, 0f32), (0., 0.1), (1., 0.1)] {
+            let mut t = Tracker::new();
+            for k in 0..30 {
+                t.set_frame_context(k, k * 50, false);
+                t.register_with(&observe(&known, &at_x(80. + k as f32), k as u32), Some(&depth), None);
+            }
+            assert_ne!(t.state, TrackingState::Lost);
+            let back = (0..10u64).find(|&i| {
+                t.set_frame_context(130 + i, 6450 + i * 50, false);
+                let mut view = observe(&known, &at_x(109. + step * i as f32), 80 + i as u32);
+                for (j, p) in view.points.iter_mut().enumerate() {
+                    p.position[1] += if j % 2 == 0 { noise } else { -noise };
+                }
+                t.register_with(&view, Some(&depth), None).state != TrackingState::Lost
+            });
+            assert!(back.is_some_and(|i| i <= 1), "step {step}, noise {noise}: back {back:?}, {:?}", t.last_fit().loss_reason);
+        }
+    }
+
     #[test]
     fn recovery_free_space_samples_only_the_retained_views() {
         let mut t = Tracker::new();

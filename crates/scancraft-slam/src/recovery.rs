@@ -344,6 +344,12 @@ impl Tracker {
         // alone then fits hundreds of millimetres away as well as in the right place. Turntable
         // passes see a cropped part from a fixed camera and keep the narrow residual fence below.
         let anywhere = stale && self.turn_history.is_none();
+        // The table slides just as well after a short loss (a recording came back 18 degrees off
+        // after 0.66 s), so a far step asks the points off it there too. Next to the last pose a
+        // close-up may be flat.
+        let off_table = |fit: &Transform| {
+            anywhere || (self.turn_history.is_none() && self.lost_frames > 0 && large_pose_step(&last, fit))
+        };
         let sample_off = if anywhere { off_plane(&sample, 2. * gate) } else { Vec::new() };
         // Use the entire gate pyramid, even for a sparse sample. If no
         // start explains the sample, retry from stored camera positions
@@ -438,7 +444,7 @@ impl Tracker {
         {
             return None;
         }
-        let source_off = if anywhere { off_plane(source, 2. * gate) } else { Vec::new() };
+        let source_off = if self.turn_history.is_none() { off_plane(source, 2. * gate) } else { Vec::new() };
         let mut refined: Vec<Transform> = Vec::new();
         for (_, best, reverse) in fits {
             if !refined.is_empty() && (!stale || refined.len() == if turntable { RETURN_PLACES } else { 3 }) {
@@ -464,7 +470,7 @@ impl Tracker {
             // The residual hardly judges a handheld return: a slide along a flat table fits smoother
             // than the true place, which also has edges and parts in view. The wide fence only keeps
             // out rough fits, which would stand beside the true place as rivals.
-            if anywhere {
+            if off_table(&fit.pose) {
                 if fit.inlier_ratio >= self.config.relocalize_min_inlier_ratio && fit.rmse_mm <= noise {
                     refusal.near.push(fit.pose);
                 }
@@ -698,11 +704,10 @@ impl Tracker {
                 }
             };
             if winner.is_none() {
-                // A cropped close-up can re-establish tracking at the old
-                // pose without placing new geometry. The weak-origin hold
-                // still prevents storage until support recovers.
-                let close = !large_pose_step(&previous, &pose)
-                    && candidate.result.inliers < self.reference_limit();
+                // Back where the pass was lost (Resume after a pause, a stream stall): a second
+                // frame that agrees is enough, the scanner may be held still. With little
+                // support the weak-origin hold still prevents storage.
+                let close = !large_pose_step(&previous, &pose);
                 moved = prior.is_some() && (close || self.new_view(&place.first, &pose, pivot));
                 winner = Some(candidate);
             }
