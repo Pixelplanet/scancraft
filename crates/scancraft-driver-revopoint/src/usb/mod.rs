@@ -123,7 +123,7 @@ pub(crate) fn log_call_time(what: &str, started: std::time::Instant) {
 }
 
 #[cfg(test)]
-mod fake;
+pub(crate) mod fake;
 
 #[cfg(test)]
 mod switch_tests {

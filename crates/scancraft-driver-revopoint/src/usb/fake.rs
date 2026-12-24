@@ -26,11 +26,15 @@ struct State {
     xu_writes: usize,
     /// Commands that came as HID `TRANS_CMD` reports ([`FakeHid`]).
     hid_reports: usize,
+    /// What a CGI query without an answer of its own gets (default: nothing).
+    default_answer: String,
+    /// Told every DSP message (`echo s … > /dev/rk_preisp`) and every CGI query, in order.
+    watch: Option<Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
 impl FakeXu {
     pub(crate) fn new() -> Self {
-        Self { state: Arc::new(Mutex::new(State { fs: HashMap::new(), answers: HashMap::new(), open: None, read_error: false, shell_blocks: 0, xu_writes: 0, hid_reports: 0 })) }
+        Self { state: Arc::new(Mutex::new(State { fs: HashMap::new(), answers: HashMap::new(), open: None, read_error: false, shell_blocks: 0, xu_writes: 0, hid_reports: 0, default_answer: String::new(), watch: None })) }
     }
 
     pub(crate) fn set_answer(&self, query: &str, answer: &str) {
@@ -39,6 +43,14 @@ impl FakeXu {
 
     pub(crate) fn set_answer_sequence(&self, query: &str, answers: &[&str]) {
         self.state.lock().unwrap().answers.insert(query.to_string(), answers.iter().map(|a| a.to_string()).collect());
+    }
+
+    /// Answers every CGI query without an answer of its own with `answer` and tells `watch` every
+    /// DSP message and CGI query as it runs.
+    pub(crate) fn answer_all(&self, answer: &str, watch: Arc<dyn Fn(&str) + Send + Sync>) {
+        let mut st = self.state.lock().unwrap();
+        st.default_answer = answer.to_string();
+        st.watch = Some(watch);
     }
 
     pub(crate) fn put_file(&self, path: &str, bytes: &[u8]) {
@@ -151,6 +163,11 @@ fn exec_stmt_locked(st: &mut State, stmt: &str) -> io::Result<()> {
         return Ok(());
     }
     let (cmd_part, redir) = split_redirect(stmt);
+    if let (Some(watch), Some((_, to))) = (&st.watch, &redir) {
+        if to == "/dev/rk_preisp" {
+            watch(&format!("system_cmd={cmd_part} > {to}"));
+        }
+    }
     let mut words = tokenize(&cmd_part);
     if words.is_empty() {
         write_redirect(st, redir, &[]);
@@ -218,7 +235,10 @@ fn exec_stmt_locked(st: &mut State, stmt: &str) -> io::Result<()> {
 
 fn run_cgi_locked(st: &mut State, env: &[(String, String)]) -> io::Result<Vec<u8>> {
     let query = env.iter().find(|(k, _)| k == "QUERY_STRING").map(|(_, v)| v.clone()).unwrap_or_default();
-    let answer = st.answers.get_mut(&query).and_then(|q| q.pop_front()).unwrap_or_default();
+    if let Some(watch) = &st.watch {
+        watch(&query.replace("%20", " ").replace("%3E", ">"));
+    }
+    let answer = st.answers.get_mut(&query).and_then(|q| q.pop_front()).unwrap_or_else(|| st.default_answer.clone());
     Ok(answer.into_bytes())
 }
 

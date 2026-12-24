@@ -1208,6 +1208,10 @@ fn color_off(safe_during_stream: bool) -> Vec<(LightSource, TrackingMode, String
 mod stop_tests;
 
 #[cfg(test)]
+#[path = "request_sequence_tests.rs"]
+mod request_sequence_tests;
+
+#[cfg(test)]
 mod fake_scanner_tests {
     //! The driver against a fake POP 4 on localhost (control and media CGI over HTTP), for the
     //! error paths of a stream start, which a real scanner rarely shows.
