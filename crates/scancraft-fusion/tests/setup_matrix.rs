@@ -50,7 +50,7 @@ fn print_matrix() {
                 fails += 1;
             }
             println!(
-                "{} {:?} n={} off={}/{} {:?} pts={} vis={:.2} far={:.4}% wall={:.1}% rec={:.2}% unrec={:.2}% | old rot={:.4} disp={:.4}/{:.4} | new surf={:.4}/{:.4} held_rot={:.4} held_disp={:.4} held={}/6 axis_std=[{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}] noise={:.3} lim={:.2} rem={} crumb={} ref={:?}",
+                "{} {:?} n={} off={}/{} {:?} pts={} vis={:.2} far={} wall={} rec={} unrec={} | old rot={:.4} disp={:.4}/{:.4} | new surf={:.4}/{:.4} held_rot={:.4} held_disp={:.4} held={}/6 axis_std=[{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}] noise={:.3} lim={:.2} rem={} crumb={} ref={:?}",
                 status,
                 spec.part,
                 spec.noise,
@@ -59,10 +59,10 @@ fn print_matrix() {
                 spec.vis,
                 m.pass_points,
                 m.visibility,
-                m.part_far_share() * 100.0,
-                m.wall_low_kept_share() * 100.0,
-                m.rec_share() * 100.0,
-                m.unrec_kept_share() * 100.0,
+                percent(m.part_far_removed, m.part_far_total),
+                percent(m.wall_low_kept, m.wall_low_total),
+                percent(m.rec_removed, m.rec_total),
+                percent(m.unrec_kept, m.unrec_total),
                 m.rot_err_deg,
                 m.disp_err_max,
                 m.disp_err_mean,
@@ -87,10 +87,18 @@ fn print_matrix() {
                 println!("      {b}");
             }
             if m.refused.is_none() {
-                worst_part = worst_part.max(m.part_far_share());
-                worst_wall = worst_wall.min(m.wall_low_kept_share());
-                worst_rec = worst_rec.min(m.rec_share());
-                worst_unrec = worst_unrec.min(m.unrec_kept_share());
+                if m.part_far_total > 0 {
+                    worst_part = worst_part.max(m.part_far_share());
+                }
+                if m.wall_low_total > 0 {
+                    worst_wall = worst_wall.min(m.wall_low_kept_share());
+                }
+                if m.rec_total > 0 {
+                    worst_rec = worst_rec.min(m.rec_share());
+                }
+                if m.unrec_total > 0 {
+                    worst_unrec = worst_unrec.min(m.unrec_kept_share());
+                }
                 worst_rot = worst_rot.max(m.rot_err_deg);
                 worst_disp = worst_disp.max(m.disp_err_max);
                 worst_surf_mean = worst_surf_mean.max(m.surf_mean);

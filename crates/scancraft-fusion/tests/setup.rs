@@ -44,10 +44,12 @@ fn classification_targets_hold_across_parts_noises_and_visibilities() {
                     "{spec:?}: setup points removed only {:.2}% where recorded",
                     m.rec_share() * 100.0
                 );
+                assert!(m.unrec_total > 0, "{spec:?}: no unrecorded setup points to judge");
                 assert!(
                     m.unrec_kept_share() >= 0.99,
-                    "{spec:?}: points where the setup was not recorded removed: kept {:.2}%",
-                    m.unrec_kept_share() * 100.0
+                    "{spec:?}: points where the setup was not recorded removed: kept {} of {}",
+                    m.unrec_kept,
+                    m.unrec_total
                 );
             }
         }

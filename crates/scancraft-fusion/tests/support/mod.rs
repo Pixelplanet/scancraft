@@ -237,6 +237,8 @@ pub enum Kind {
     Block(usize),
     Fixture,
     Part,
+    /// Setup geometry seen only from a pass-only view, never from the recording views.
+    Unrecorded,
 }
 
 #[derive(Clone)]
@@ -435,13 +437,13 @@ pub enum Vis {
 
 pub fn pass_views(vis: Vis, part: Part) -> Vec<View> {
     let all = setup_views();
-    match vis {
-        // Every recorded view again: the whole setup is seen.
+    let mut views = match vis {
+        // Every recorded view again: the whole recorded setup is seen.
         Vis::Full => all,
-        // Two of the four recorded views: about half of the setup.
+        // Two of the four recorded views: about half of the recorded setup.
         Vis::Mid => vec![all[0], all[2]],
         // Two close-up views on the part (directions of two recorded views, smaller images):
-        // about a fifth of the setup, with the blocks or the fixture giving the sideways
+        // about a fifth of the recorded setup, with the blocks or the fixture giving the sideways
         // constraints.
         Vis::Low => {
             let c = part.centre();
@@ -454,6 +456,32 @@ pub fn pass_views(vis: Vis, part: Part) -> Vec<View> {
                     ..v
                 })
                 .collect()
+        }
+    };
+    // The pass also looks from the opposite side, which was never recorded. In particular this
+    // sees the blocks' +y faces, the fixture's back and the table behind it: real setup geometry
+    // with no recorded surface, so the unrecorded-setup metric has a nonempty denominator.
+    views.extend(opposite_side_views(vis, part));
+    views
+}
+
+/// Pass-only views from the +y half. The setup recording deliberately remains `setup_views()`.
+fn opposite_side_views(vis: Vis, part: Part) -> Vec<View> {
+    let all = [
+        view(90.0, 50.0, Vec3::ZERO, 85.0, 75.0),
+        view(45.0, 45.0, Vec3::ZERO, 85.0, 75.0),
+    ];
+    match vis {
+        Vis::Full => all.to_vec(),
+        Vis::Mid => vec![all[0]],
+        Vis::Low => {
+            let c = part.centre();
+            vec![View {
+                half_w: 30.0,
+                half_h: 30.0,
+                base: c - all[0].d * 500.0,
+                ..all[0]
+            }]
         }
     }
 }
@@ -747,9 +775,20 @@ impl Metrics {
 
 fn share(a: usize, b: usize) -> f32 {
     if b == 0 {
-        1.0
+        f32::NAN
     } else {
         a as f32 / b as f32
+    }
+}
+
+pub fn percent(numerator: usize, denominator: usize) -> String {
+    if denominator == 0 {
+        format!("{numerator}/{denominator} (EMPTY)")
+    } else {
+        format!(
+            "{numerator}/{denominator} ({:.4}%)",
+            numerator as f32 / denominator as f32 * 100.0
+        )
     }
 }
 
@@ -811,10 +850,15 @@ pub fn evaluate(
                     }
                 }
             }
+            Kind::Unrecorded => {
+                m.unrec_total += 1;
+                if !flagged {
+                    m.unrec_kept += 1;
+                }
+            }
             _ => {
-                // Recorded there: a recorded setup point within 2 mm (any facing). A point on
-                // an unrecorded face may sit close to a recorded edge point; the facing test
-                // would call that recorded, so it is not used here.
+                // The point was visible from a recording view. It still has to lie near the
+                // recorded cloud: an opposite face at the same pixel can be several mm away.
                 let near = setup_grid.any_within(cloud.truth[i], 2.0);
                 if near {
                     m.rec_total += 1;
@@ -1004,6 +1048,24 @@ pub fn run_case_scenes(
     add_part(&mut pass_scene, spec.part);
     let views = pass_views(spec.vis, spec.part);
     let mut pass_cloud = render_full(&pass_scene, &views, 0.7, spec.noise, 0.8, 0.0, &mut rng);
+    let recorded_views = setup_views();
+    let coverage_grid = PointGrid::build(&setup_cloud.truth, &setup_cloud.truth_normals, 1.0);
+    for i in 0..pass_cloud.len() {
+        let ray = pass_cloud.rays[i];
+        if pass_cloud.kinds[i] != Kind::Part
+            && !recorded_views.iter().any(|v| {
+                v.d.x.to_bits() == ray.0[0] && v.d.y.to_bits() == ray.0[1] && v.d.z.to_bits() == ray.0[2]
+            })
+            && !coverage_grid.any_within_facing(
+                pass_cloud.truth[i],
+                pass_cloud.truth_normals[i],
+                2.0,
+                0.9,
+            )
+        {
+            pass_cloud.kinds[i] = Kind::Unrecorded;
+        }
+    }
     let (rot, trans) = offset(spec.off_mm, spec.off_deg);
     apply_offset(&mut pass_cloud, rot, trans);
     let removal = remove_setup(
@@ -1082,7 +1144,9 @@ pub fn check_targets(spec: &CaseSpec, m: &Metrics) -> Vec<String> {
             m.rec_share() * 100.0
         ));
     }
-    if m.unrec_total > 0 && m.unrec_kept_share() < 0.95 {
+    if m.unrec_total == 0 {
+        bad.push(format!("{tag}: no unrecorded setup points to judge"));
+    } else if m.unrec_kept_share() < 0.99 {
         bad.push(format!(
             "{tag}: unrecorded setup kept: {} of {} ({:.2} %)",
             m.unrec_kept,
