@@ -1452,9 +1452,14 @@ built on the simulator, §4.10). Two additions for later:
   measured noise, facing test for side walls, nothing removed where the setup was not recorded,
   separate crumb flags, wrong-setup refusal, observability framework (unheld correction
   directions stay at zero and are reported). Measured on the synthetic matrix, all six seeds
-  (108 cases each): part points >1 mm from the table wrongly removed 0.0000 %, lowest 1 mm of
-  walls kept 99.1-100 %, setup removed 99.99-100 % where recorded, unrecorded 100 % kept,
-  seen-surface distance (measure a) worst 0.0105 mm mean / 0.0298 mm p95 — all targets met.
+  (108 cases each) initially reported part points >1 mm from the table wrongly removed 0.0000 %,
+  lowest 1 mm of walls kept 99.1-100 %, setup removed 99.99-100 % where recorded, unrecorded
+  100 % kept, and seen-surface distance (measure a) worst 0.0105 mm mean / 0.0298 mm p95.
+  **Review correction:** the wall numbers used truth-derived normals, and every unrecorded-setup
+  denominator was zero, so those two claims were not proven. Direct review regressions also show
+  a 1 mm sheet can be removed whole and a large 3 mm plate can be falsely refused when the pass
+  lies low. These findings are being fixed and re-measured; do not rely on the earlier summary as
+  current proof.
   Open: 21 of 108 Low-visibility (20 %) cases per seed miss the held-direction correction
   target (measure b). Run 4 tested three fix families (~16 configs on seeds 1-3): noise-floor
   ICP stop (net zero), soft assignment of the fit's matching (21 -> 15 failing at best, but

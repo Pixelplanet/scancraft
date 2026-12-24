@@ -10,6 +10,16 @@ timing. Run 5 tried a matrix-driver classification change and one further grid-l
 both were reverted. The final verification uses the strict driver, so the known target misses
 still fail.
 
+## Independent-review addendum (current run)
+
+An independent review found that several proof claims were stronger than the harness supported.
+The unrecorded-setup percentages were computed over zero points, and supplied normals came from
+exact hit normals plus noise rather than estimation from measured points. The target table above
+is therefore historical, not current proof; the affected rows are marked here until replacement
+measurements land. Direct regressions also reproduce whole removal of a 1 mm sheet and false
+refusal of a large 3 mm plate when the pass lies 0.3–0.6 mm low. See the final run report for the
+fixed cases and any remaining open findings.
+
 ## What was built
 
 `crates/scancraft-fusion/src/setup.rs` (new), exported from `lib.rs`:
@@ -33,7 +43,9 @@ remove_setup(points, normals, setup_points, setup_normals, config, cancel) -> Se
   way; the limit follows the measured noise (4σ, clamped 0.2–1.0 mm).
 - **Side walls / thin parts**: the facing test keeps walls whose normal is well away from the
   setup's; a 3 mm plate's top stays completely (test `thin_plate_top_stays_completely`).
-- **Unrecorded setup**: no surface there means not setup (measured 100 % kept in the matrix).
+- **Unrecorded setup**: no surface there means not setup. The earlier "100 % kept" matrix row
+  was not evidence: every denominator was zero because pass views reused the recording views.
+  Opposite-side pass views and nonzero denominators are required before claiming this target.
 - **Crumbs**: loose pieces under 30 points near the setup with no part within 3 mm, flagged
   separately (`SetupRemoval::crumb`).
 - **Wrong setup**: refused when the setup's above-table features (blocks, fixtures) are not
@@ -68,9 +80,9 @@ Three measures are printed per case (old column kept beside the two new ones):
 | target | result |
 |---|---|
 | Part points >1 mm from table wrongly removed | 0.0000 % in every case, every seed (target ≤ 0.1 %) |
-| Lowest 1 mm of side walls kept | 99.1–100 % in every case (target ≥ 70 %) |
+| Lowest 1 mm of side walls kept | Earlier 99.1–100 % used truth-derived normals, not normals estimated from the noisy clouds; it is not a valid measurement of the app path. Estimated-normal checks are in progress. |
 | Setup points removed where recorded | 99.99–100 % (target ≥ 98 %) |
-| Unrecorded setup kept | 100 % in every case |
+| Unrecorded setup kept | Not measured: all earlier matrix denominators were 0 and `share(0, 0)` printed 100 %. |
 | Measure (a) surf mean / p95 | worst over all seeds 0.0105 / 0.0298 mm — PASS everywhere |
 | Measure (b) at Full/Mid visibility | met in all but the Low-vis cases below |
 | Measure (b) at Low visibility (20 %) | 21 of 108 cases miss per seed 1–5, 6 of 108 on seed 6 — see below |

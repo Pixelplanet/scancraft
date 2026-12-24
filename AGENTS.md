@@ -992,3 +992,11 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   is bit-identical (21/108 known measure-(b) misses, exit 101); fusion + synth suites exit 0.
   Final 1M-vs-1M runs: 5.07 and 4.30 s, identical 946501 removals. No code, target or reserved
   seed changed; details in `docs/reports/2026-12-24-remove-setup.md`.
+- 2026-12-24 (agent pool, current review-fix run, branch `agent/j-20261224-083528-f594`) —
+  Independent review of `remove_setup` corrected the proof claims: the earlier unrecorded-setup
+  100 % row had zero denominators, and the 99.1-100 % wall numbers used truth-derived normals,
+  not normals estimated from noisy points. Direct regressions reproduce whole removal of a 1 mm
+  sheet and false refusal of a large 3 mm plate with the pass 0.3-0.6 mm low. Fixes and replacement
+  measurements are in progress; the earlier classification summary is not current proof. The
+  matrix now requires explicit `SETUP_SEEDS`, and its old rotation metric uses an f64 vector-part
+  angle that resolves the 0.03 degree target (`87665d7`).
