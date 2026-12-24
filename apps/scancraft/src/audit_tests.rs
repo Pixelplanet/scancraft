@@ -1925,8 +1925,10 @@ fn an_unread_pass_is_not_called_never_saved() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A save to a new folder that cannot bring the raw recordings along leaves nothing there that the
-/// next try takes for another project.
+/// A save to a new folder that cannot bring the raw recordings along: since SAVE-1 the save
+/// succeeds and says the recordings were not copied and where they stay (the old folder of a
+/// folder tab is still there). Nothing half-saved is left that the next try takes for another
+/// project.
 #[cfg(unix)]
 #[test]
 fn a_save_that_cannot_copy_the_recordings_can_be_tried_again() {
@@ -1943,13 +1945,18 @@ fn a_save_that_cannot_copy_the_recordings_can_be_tried_again() {
     app.save_project(copy.clone());
     finish_job(&mut app);
     mode(0o644);
-    assert!(app.status.starts_with("Could not save the project") && app.project.path.as_deref() == Some(folder.as_path()), "{}", app.status);
+    // The save succeeds; the message says the recordings were not copied and where they stay.
+    assert!(app.status.starts_with("Saved") && app.status.contains("raw recordings were not copied"), "{}", app.status);
+    assert!(app.status.contains("Part"), "the old place is not named: {}", app.status);
+    assert_eq!(app.project.path.as_deref(), Some(copy.as_path()));
+    // The recordings stayed in the old folder (the copy removed its partial copies).
+    assert_eq!(std::fs::read(folder.join("pass-1/raw.bin")).unwrap(), b"the recording");
+    assert_eq!(std::fs::read(folder.join("pass-1/raw-2.bin")).unwrap(), b"more");
+    // The tab has moved to `copy`. Saving there again (now that the file can be read) asks
+    // about nothing.
     app.save_project(copy.clone());
-    let asked = app.save_conflict.as_ref().map(|c| c.message.clone());
-    assert_eq!(asked, None, "its own half save is another project");
     finish_job(&mut app);
-    assert!(app.status.starts_with("Saved") && !dir.join("Copy (2)").exists(), "{}", app.status);
-    assert_eq!((std::fs::read(copy.join("pass-1/raw.bin")).unwrap(), std::fs::read(copy.join("pass-1/raw-2.bin")).unwrap()), (b"the recording".to_vec(), b"more".to_vec()));
+    assert!(app.save_conflict.is_none() && app.status.starts_with("Saved"), "{}", app.status);
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2050,6 +2057,34 @@ fn an_import_or_an_added_pass_never_takes_the_id_of_a_pass_folder_on_disk() {
     assert_eq!(std::fs::read(lost.join("tracking.csv")).unwrap(), b"the lost scan's log");
     assert_eq!(app.unsaved_pass_folders(), vec![2], "the notice comes again: {}", app.status);
     assert!(!on_disk(&folder).passes.iter().any(|p| p.id == 2), "the lost scan was written into the project");
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------- SAVE-1: a save is not stopped by recordings that cannot be copied
+
+/// Save As from a folder tab whose old folder is gone (the drive went away): the project is
+/// written to the new place and the message says the recordings were not copied and where they
+
+/// The same for Save as Bundle from a folder tab whose old folder is gone and whose bundle
+
+/// Save As from a folder tab whose old folder is gone (the drive went away), the tab still
+/// holding its store: the project is written to the new place and the message says the
+/// recordings were not copied and where they were.
+#[test]
+fn a_save_as_writes_the_project_when_the_old_folder_is_gone() {
+    let dir = temp_dir("save1-gone2");
+    let folder = saved_folder(&dir, "Part", "saved", Some(b"the recording"));
+    let mut app = opened(&folder);
+    // The drive goes away: the old folder is gone, but the tab still holds its store.
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert!(app.project.store.data_dir().is_some(), "the store still names the old folder");
+    let target = dir.join("Copy");
+    app.save_project(target.clone());
+    finish_job(&mut app);
+    assert!(app.status.starts_with("Saved"), "the save failed: {}", app.status);
+    assert!(app.status.contains("raw recordings were not copied"), "nothing said about the recordings: {}", app.status);
+    assert_eq!(on_disk(&target).notes, "saved", "the project was not written");
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }

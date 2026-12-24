@@ -357,19 +357,21 @@ pub struct WalkedFile {
 }
 
 /// Every regular file below `root`, sorted by relative path. Symbolic links are not followed.
+/// An error names the folder that could not be read.
 pub fn walk_files(root: &Path) -> io::Result<Vec<WalkedFile>> {
     let mut out = Vec::new();
     let mut stack = vec![(root.to_path_buf(), String::new())];
     while let Some((dir, prefix)) = stack.pop() {
-        for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
+        let entries = fs::read_dir(&dir).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
-            let kind = entry.file_type()?;
+            let kind = entry.file_type().map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", entry.path().display())))?;
             if kind.is_dir() {
                 stack.push((entry.path(), rel));
             } else if kind.is_file() {
-                let meta = entry.metadata()?;
+                let meta = entry.metadata().map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", entry.path().display())))?;
                 out.push(WalkedFile { rel, path: entry.path(), size: meta.len(), mtime_ns: mtime_ns(&meta) });
             }
         }

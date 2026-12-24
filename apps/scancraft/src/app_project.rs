@@ -29,6 +29,15 @@ use scancraft_io::workdir::{self, WorkFolder};
 /// isolation cache).
 type JobPass = (u32, Transform, bool, bool, PassSource, MaskCache);
 
+/// What a tab's project lives in, for the rules of a save.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StoreKind {
+    /// A project folder (or not saved yet): it stays where it is when the tab saves elsewhere.
+    Folder,
+    /// A bundle's working folder: removed when the tab closes or moves to the saved place.
+    Bundle,
+}
+
 /// Said when a save into the project's own place is refused because someone else holds it.
 const SAVE_ELSEWHERE: &str = "To keep your changes, save under another name in Save Project";
 
@@ -1846,6 +1855,9 @@ impl ScanCraftApp {
         }
         let only_copy = self.project.raw_not_in_bundle;
         let mut old_dir = self.project.store.data_dir();
+        // Whether this tab's project lives in a bundle's working folder (removed when the tab
+        // closes or moves): there a save must not leave recordings behind without a word.
+        let store_kind = if self.project.store.is_bundle() { StoreKind::Bundle } else { StoreKind::Folder };
         // Raw streams recorded before the project had a folder of its own (`ProjectInfo::staging`).
         let staging = self.project.staging.clone().filter(|d| d.is_dir());
         let n = input.passes.len();
@@ -1923,13 +1935,23 @@ impl ScanCraftApp {
                         // on disk): a crash while the bundle is written leaves it recoverable.
                         work.project_written().map_err(|e| e.to_string())?;
                         // The raw recordings the app does not hold, only when the bundle takes them
-                        // (or this tab has their only copy: closing it asks about them then).
+                        // (or this tab has their only copy: closing it asks about them then). The
+                        // old folder of a folder tab stays where it is, so recordings that cannot
+                        // be copied from there do not stop the save: the message says so.
+                        let mut copy_note = None;
                         if let (Some(old), true) = (&old_dir, contents.includes(Item::RawRecordings) || only_copy) {
-                            workdir::copy_item_files(old, work.dir(), Item::RawRecordings).map_err(|e| e.to_string())?;
+                            match workdir::copy_item_files(old, work.dir(), Item::RawRecordings) {
+                                Ok(_) => {}
+                                Err(e) if store_kind == StoreKind::Folder => {
+                                    log::warn!("the raw recordings of {} were not copied into the bundle: {e}", old.display());
+                                    copy_note = Some(format!(" · the raw recordings were not copied from {} ({e}); they stay there", old.display()));
+                                }
+                                Err(e) => return Err(e.to_string()),
+                            }
                         }
                         // Recorded before the project had a place: into the working folder (the
                         // tab's data from now on), whatever the bundle takes.
-                        let note = staging.as_deref().and_then(|st| staging_note(st, move_raw_files(st, work.dir())));
+                        let note = staging.as_deref().and_then(|st| staging_note(st, move_raw_files(st, work.dir()))).or(copy_note);
                         work.save(&contents).map(|r| (r, note)).map_err(|e| e.to_string())
                     })();
                     match saved {
@@ -2022,13 +2044,29 @@ impl ScanCraftApp {
                 let flushed = input.wait_for_recordings(RECORDING_FLUSH);
                 // From a bundle (or another folder): bring the files the app does not hold. First, so
                 // that a save that fails leaves nothing there that looks like another project.
-                let copied = match (&lock, &old_dir) {
-                    (Some(_), Some(old)) => workdir::copy_item_files(old, &target, Item::RawRecordings).map_err(|e| e.to_string())?,
-                    _ => Vec::new(),
+                // A folder tab keeps its old folder (it stays where it is), so recordings that
+                // cannot be copied from there (the drive gone, one unreadable, no room) do not
+                // stop the save: the project is written and the message says which recordings are
+                // missing and where they were. A bundle tab's working folder is removed after the
+                // save, so there the copy must succeed.
+                let from_bundle = matches!(store_kind, StoreKind::Bundle);
+                let (copied, mut note) = match (&lock, &old_dir) {
+                    (Some(_), Some(old)) => match workdir::copy_item_files(old, &target, Item::RawRecordings) {
+                        Ok(copied) => (copied, None),
+                        Err(e) if !from_bundle => {
+                            log::warn!("the raw recordings of {} were not copied to {}: {e}", old.display(), target.display());
+                            (Vec::new(), Some(format!(" · the raw recordings were not copied from {} ({e}); they stay there", old.display())))
+                        }
+                        Err(e) => return Err(e.to_string()),
+                    },
+                    _ => (Vec::new(), None),
                 };
                 input.write(name.clone(), &target, old_dir.as_deref()).inspect_err(|_| workdir::remove_copies(&copied))?;
                 // Recorded before the project had a folder: moved in.
-                let mut note = staging.as_deref().and_then(|st| staging_note(st, move_raw_files(st, &target)));
+                let staged = staging.as_deref().and_then(|st| staging_note(st, move_raw_files(st, &target)));
+                if staged.is_some() {
+                    note = staged;
+                }
                 if !flushed {
                     log::warn!("a raw recording was still being written while saving; save again once the capture has stopped");
                     note.get_or_insert_with(|| " · a raw recording was still being written: save again".into());
