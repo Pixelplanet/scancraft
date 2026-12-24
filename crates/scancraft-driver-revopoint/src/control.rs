@@ -75,6 +75,22 @@ pub trait ControlTransport: Send + Sync {
     async fn preisp_direct_try(&self, args: &str, _limit: Duration) -> Option<Result<(), DriverError>> {
         self.preisp_direct(args).await
     }
+
+    /// Sends a query whose answer may never come because the scanner restarts right after
+    /// taking it (the `reboot` of [`Control::reboot_now`]): `Some(Ok(()))` when the scanner
+    /// took the command, `Some(Err(..))` when it did not, or `None` to let the caller apply
+    /// the usual rule — an answer, a broken connection or a timeout count as sent, "busy" is
+    /// retried, a broken reply is an error. The default is `None` (the HTTP link answers
+    /// queries normally, and its client repeats a request up to three times, so a refused
+    /// connection can follow a first try the scanner did take). A link whose write is all
+    /// that counts overrides this: over USB the shell gives no answer after a reboot, and a
+    /// refused write must not be reported as sent — before, it reached `reboot_now` as
+    /// `DriverError::Io` and the arm for a broken connection counted it as success, so a
+    /// restart whose reboot write was refused was reported as done and cleared an owed stop
+    /// (warnings review, scanner-8).
+    async fn cgi_send_only(&self, _query: &str) -> Option<Result<(), DriverError>> {
+        None
+    }
 }
 
 /// How long the stop sequence tries. The normal answer takes a few milliseconds.
@@ -112,13 +128,20 @@ impl StopOutcome {
         self.light_missing.is_empty() && self.close_failed.is_none()
     }
 
-    /// An error when a message that switches the light off did not get through: the light may
-    /// still be on. (Over USB "through" means that the scanner took the message; it sends no
-    /// answer.)
+    /// An error when the stop did not get through completely: a message that switches the light off
+    /// is missing (the light may still be on), or `close_stream_all` did not get through (the
+    /// streams may still be open; second review, finding 11 — before, that was only in the log
+    /// and the stop said Ok). (Over USB "through" means that the scanner took the message; it
+    /// sends no answer.)
     pub fn light_off(&self) -> Result<(), DriverError> {
-        let Some((_, why)) = self.light_missing.first() else { return Ok(()) };
-        let which: Vec<&str> = self.light_missing.iter().map(|(m, _)| m.as_str()).collect();
-        Err(DriverError::ConnectionFailed(format!("the scanner did not confirm the stop, its light may still be on ({}: {why})", which.join(", "))))
+        if let Some((_, why)) = self.light_missing.first() {
+            let which: Vec<&str> = self.light_missing.iter().map(|(m, _)| m.as_str()).collect();
+            return Err(DriverError::ConnectionFailed(format!("the scanner did not confirm the stop, its light may still be on ({}: {why})", which.join(", "))));
+        }
+        if let Some(why) = &self.close_failed {
+            return Err(DriverError::ConnectionFailed(format!("the scanner did not confirm close_stream_all ({why}); its streams may still be open")));
+        }
+        Ok(())
     }
 }
 
@@ -524,11 +547,15 @@ impl Control {
     /// Sends `sync` and `reboot` and returns at once. An error when the scanner did not take them:
     /// `sync` must be answered; `reboot` may stay unanswered or lose the connection, because the
     /// link goes away while the scanner restarts, but "busy" or a refusal means that it runs on.
-    /// Over USB the camera disappears for ~12 s and comes back as a new device, so the caller
-    /// disconnects and finds the scanner again.
+    /// A link that counts the write alone ([`ControlTransport::cgi_send_only`], USB) answers the
+    /// reboot itself: a refused write is an error. Over USB the camera disappears for ~12 s and
+    /// comes back as a new device, so the caller disconnects and finds the scanner again.
     pub async fn reboot_now(&self) -> Result<(), DriverError> {
         self.cgi(&RevopointCgiEndpoints::system_cmd_query("sync")).await?;
         let reboot = RevopointCgiEndpoints::system_cmd_query("reboot");
+        if let Some(sent) = self.transport.cgi_send_only(&reboot).await {
+            return sent;
+        }
         for _ in 0..20 {
             match tokio::time::timeout(Duration::from_secs(3), self.cgi_once(&reboot)).await {
                 Ok(Ok(None)) => tokio::time::sleep(Duration::from_millis(400)).await,

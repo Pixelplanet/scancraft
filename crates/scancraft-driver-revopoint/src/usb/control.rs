@@ -228,6 +228,22 @@ impl<C: XuChannel + 'static> ControlTransport for UsbControl<C> {
         self.query(query, limit).await
     }
 
+    /// The reboot write-only ([`ControlTransport::cgi_send_only`]): the helper runs the CGI as
+    /// a shell command and the scanner restarts before any answer could be read back, so only
+    /// the write counts. A refused write — or a helper that could not be installed — is an
+    /// error: the scanner runs on and an owed stop stays owed (warnings review, scanner-8).
+    /// A write the device took is "sent", without waiting for an answer that never comes; the
+    /// answer file the helper would write is left in /tmp, which the reboot clears.
+    async fn cgi_send_only(&self, query: &str) -> Option<Result<(), DriverError>> {
+        let sent = async {
+            self.helper.get_or_try_init(|| self.install_helper()).await?;
+            let id = self.next.fetch_add(1, Ordering::Relaxed);
+            self.run(&self.cgi_command(query, id)).await
+        }
+        .await;
+        Some(sent)
+    }
+
     async fn download(&self, path: &str) -> Result<Vec<u8>, DriverError> {
         let bytes = self.read_file(path).await?;
         if bytes.is_empty() {

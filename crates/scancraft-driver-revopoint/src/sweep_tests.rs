@@ -65,7 +65,7 @@ impl Rig {
     }
 
     fn device(&self) -> RevopointDevice {
-        let mut dev = self.rt.block_on(RevopointDevice::new_wifi(&self.fake.addr, "D00000000B0S00E1B".into())).expect("the fake scanner connects");
+        let mut dev = self.rt.block_on(RevopointDevice::new_wifi(&self.fake.addr, test_serial(&self.fake.addr))).expect("the fake scanner connects");
         dev.lock_path = crate::scanner_lock::test_lock_path(&self.fake.addr);
         if let Some(xu) = &self.xu {
             let shell = crate::usb::UsbShell::with_piece_delay(xu.clone(), Duration::ZERO).with_commands(Arc::new(FakeHid(xu.clone())));

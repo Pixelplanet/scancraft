@@ -249,6 +249,12 @@ struct ScanCraft {
     quitting: Option<Quitting>,
     /// That part is done: the next close request closes the window.
     shut_down: bool,
+    /// A close of a minimised window that `logic` cancelled: eframe clears the window's events
+    /// after a logic-only pass and the next input's viewport information replaces the old, so
+    /// the request would be lost. Remembered here, and the next drawn pass asks the window to
+    /// close again, so the normal close flow runs with a real close event (window-close review,
+    /// scanner-3).
+    close_asked_hidden: bool,
 }
 
 /// What quitting is doing in the background ([`app::ScanCraftApp::begin_shutdown`]).
@@ -363,7 +369,25 @@ impl ScanCraft {
                 self.app.quit_confirmed = true;
                 self.quitting = Some(Quitting { task, step, started: std::time::Instant::now(), warned: None });
             }
-            None => self.shut_down = true,
+            // Nothing to wait for. The close must really happen: this pass may hold no live close
+            // event (a remembered one, a close Windows asked for) or a `CancelClose` from `logic`,
+            // and without a `Close` command eframe keeps the window open while the app considers
+            // itself shut down — the next close would then drop unsaved passes without asking
+            // (window-close review, scanner-1). A second `Close` in a pass that already closes
+            // does no harm.
+            None if self.app.stops.unconfirmed() => {
+                // A stop is still open (a disconnect that did not get through): the last reminder
+                // before the window goes, the same question the quit's own window asks
+                // (scanner-6). Nothing runs in the background, so the task is already finished.
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.app.quit_confirmed = true;
+                let task = self.app.rt.spawn(async {});
+                self.quitting = Some(Quitting { task, step, started: std::time::Instant::now(), warned: None });
+            }
+            None => {
+                self.shut_down = true;
+                self.send_close(ctx);
+            }
         }
     }
 
@@ -374,11 +398,18 @@ impl ScanCraft {
         let mut done = q.task.is_finished() || q.started.elapsed() > session_close::SCANNER_STOP_WAIT + app::REMOVE_WAIT;
         let step = *q.step.lock().unwrap();
         // The app is about to be gone, so this is the last chance to say it: until OK, or a while.
-        if done && self.app.stops.unconfirmed() {
+        // Only while a scanner's stop is really open, and it names the scanner (never its serial).
+        let unconfirmed = self.app.stops.unconfirmed_names();
+        if done && !unconfirmed.is_empty() {
             let since = *q.warned.get_or_insert_with(std::time::Instant::now);
             let actions = scancraft_ui::kit::Actions { primary: Some(("Close ScanCraft", true)), ..Default::default() };
-            let message = "The scanner did not confirm the stop: its light may still be on.\nSwitch the scanner off, or start ScanCraft again and connect to it.";
-            let choice = scancraft_ui::kit::confirm_modal(ctx, egui::Id::new("light_on_modal"), ui_shell::warning_icon(), "Check the Scanner", message, &actions);
+            // Connecting alone sends no stop in a new process: what helps is a preview started
+            // and stopped, or switching the scanner off (second review, finding 10).
+            let message = format!(
+                "{} did not confirm the stop: its light may still be on.\nSwitch the scanner off, or start ScanCraft again, start and stop a preview.",
+                unconfirmed.join(", ")
+            );
+            let choice = scancraft_ui::kit::confirm_modal(ctx, egui::Id::new("light_on_modal"), ui_shell::warning_icon(), "Check the Scanner", &message, &actions);
             done = choice.is_some() || since.elapsed() > WARNING_WAIT;
             if !done {
                 ctx.request_repaint_after(std::time::Duration::from_millis(500));
@@ -526,9 +557,60 @@ impl eframe::App for ScanCraft {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Also called for a minimised window, which `ui` is not: the PC may sleep again once the
         // stream is over, not only when the window comes back.
-        if self.keep_awake.on() && ctx.input(|i| i.viewport().visible()) == Some(false) {
+        let hidden = ctx.input(|i| i.viewport().visible()) == Some(false);
+        if self.keep_awake.on() && hidden {
+            // Take what the start and stop tasks reported meanwhile: a preview start that failed
+            // ends `preview_starting` here, so the hold ends with the start and needs no drawn
+            // frame (second review, finding 3). A running start keeps the PC awake.
+            self.app.poll_device_events();
             self.keep_awake.set(!self.app.stream_over());
             ctx.request_repaint_after(app::STREAM_WATCHDOG);
+        }
+        // The closing state `ui` feeds the stops with gates the live preview that starts on its
+        // own at a connect; `poll_device_events` below can start it, so the state must be current
+        // here as well, not only in `ui` (a connect handled by `logic` of a hidden window must
+        // not start a preview while the app is closing).
+        if self.app.stops.set_closing(self.closing(ctx)) {
+            self.app.auto_start_preview();
+        }
+        // A close of a minimised window (from the task bar) reaches only this call, never `ui`:
+        // cancel it here as well, restore the window and bring it to the front, and take the
+        // device events the start and stop tasks sent meanwhile, so the close flow decides from
+        // the live state (an unconfirmed stop, unsaved passes). The request is remembered: eframe
+        // clears the window's events after a logic-only pass and the next input's viewport
+        // information replaces the old, so the next drawn pass would never see it (window-close
+        // review, scanner-3). A visible window's close is `ui`'s, in the same pass: cancelling it
+        // here would leave the app shut down with its window open (scanner-1).
+        if hidden && ctx.input(|i| i.viewport().close_requested()) && !self.shut_down {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_sent = false;
+            self.close_asked_hidden = true;
+            come_forward(ctx);
+            self.app.poll_device_events();
+            ctx.request_repaint();
+        }
+        // A minimised window runs no `ui`, so what only `ui` handles would wait for the window to
+        // be restored: a session request (an installer's end request, a refused query, a close
+        // Windows asked for) and a quit whose background part has ended (window-close review,
+        // second reader). Bring the window forward so the next drawn pass handles the request; a
+        // quit whose part is done is finished here directly.
+        if hidden && (self.session_close.request_pending() || self.quitting.is_some()) && !self.shut_down {
+            if self.quitting.as_ref().is_some_and(|q| q.task.is_finished() || q.started.elapsed() > session_close::SCANNER_STOP_WAIT + app::REMOVE_WAIT) {
+                // The background part is over; nothing is left that only a drawn pass could do.
+                // The unconfirmed-stop warning is `quitting_window`'s, and it needs the user, so
+                // the window comes forward for it instead of closing unseen.
+                if self.app.stops.unconfirmed() {
+                    come_forward(ctx);
+                    ctx.request_repaint();
+                } else {
+                    self.quitting = None;
+                    self.shut_down = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            } else {
+                come_forward(ctx);
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -593,6 +675,13 @@ impl eframe::App for ScanCraft {
         }
         // Quitting with unsaved projects asks first; closing during a capture ends it through the
         // normal stop path, never by dropping the stream.
+        // A close of a minimised window that `logic` cancelled and remembered (scanner-3): ask
+        // the window to close again, so the normal flow runs with a real close event in a visible
+        // window — calling the close flow directly here would set `shut_down` without closing
+        // anything (the scanner-1 trap).
+        if std::mem::take(&mut self.close_asked_hidden) && !self.shut_down {
+            self.send_close(&ctx);
+        }
         if ctx.input(|i| i.viewport().close_requested()) {
             self.close_sent = false;
             if !self.shut_down && self.close_flow(&ctx, true) {
@@ -776,7 +865,7 @@ fn main() -> eframe::Result<()> {
             // else goes through the normal close flow first.
             let session = session_close::SessionClose::new();
             session_close::install(&cc, session.clone());
-            Ok(Box::new(ScanCraft { app, script, handovers, closing, session_close: session, close_when_idle: false, close_sent: false, keep_awake: session_close::KeepAwake::system(), scanner_stop_for: 0, quitting: None, shut_down: false }))
+            Ok(Box::new(ScanCraft { app, script, handovers, closing, session_close: session, close_when_idle: false, close_sent: false, keep_awake: session_close::KeepAwake::system(), scanner_stop_for: 0, quitting: None, shut_down: false, close_asked_hidden: false }))
         }),
     );
     // A window that cannot start (no graphics adapter, a driver error) must not end silently:
@@ -822,63 +911,107 @@ mod scanner_tests {
     const LIGHT_ON: &str = "0xb04 1";
     const LIGHT_OFF: &str = "0xb04 0";
 
-    /// The app's window without a window system: `ui` once a frame, close requests as eframe
-    /// handles them.
-    struct Window {
-        main: ScanCraft,
-        ctx: egui::Context,
-        fake: Arc<FakeScanner>,
-        dir: std::path::PathBuf,
-        lock: std::path::PathBuf,
-        /// What the app asked Windows about sleeping.
-        awake: Arc<Mutex<Vec<bool>>>,
-        close_asked: bool,
-        closed: bool,
-        /// Between two frames.
-        pace: Duration,
+    /// The app's window without a window system, driven the way eframe 0.36.2 drives it
+/// (`wgpu_integration.rs`): one pass calls `logic` and then `ui` in the same egui pass when the
+/// window is visible, and only `logic` (`Context::run_logic`, no egui pass) when it is minimised;
+/// the window's events are cleared after every pass; `ViewportCommand::Close` comes back as a
+/// close event of a later pass; a close the app did not cancel with `CancelClose` ends the
+/// program. The old tests set the close request by hand and could not see the faults this
+/// harness exists to show (window-close review, scanner-1/3/6).
+struct Window {
+    main: ScanCraft,
+    ctx: egui::Context,
+    fake: Arc<FakeScanner>,
+    dir: std::path::PathBuf,
+    lock: std::path::PathBuf,
+    /// What the app asked Windows about sleeping.
+    awake: Arc<Mutex<Vec<bool>>>,
+    /// The input eframe could not give to egui yet (`update_logic_only` saves it; the next pass
+    /// appends the new input to it, and `RawInput::append` replaces the viewport information
+    /// wholesale — a close event seen by `logic` is lost that way, which is scanner-3).
+    pending: egui::RawInput,
+    /// The window's own event list (`viewport.info.events`): a user close and a `Close` command
+    /// push into it; every pass clears it after the input was taken.
+    events: Vec<egui::ViewportEvent>,
+    /// The window state eframe reads each pass (`viewport.info`): minimised means `ui` is not
+    /// called. `None`: not known yet (eframe treats the window as visible then).
+    minimised: Option<bool>,
+    /// Set when the window manager restored the window the app asked to be restored
+    /// (`Minimized(false)`, e.g. `come_forward`): eframe only sends the command, the window
+    /// manager does it, and the next pass is a drawn one again.
+    restored: bool,
+    closed: bool,
+    /// Between two frames.
+    pace: Duration,
+}
+
+impl Window {
+    /// Connected to a scanner whose first frame comes after `first_frame`; the live preview is
+    /// about to start on its own.
+    fn new(name: &str, first_frame: Duration) -> Window {
+        Self::with(name, first_frame, Duration::from_millis(80))
     }
 
-    impl Window {
-        /// Connected to a scanner whose first frame comes after `first_frame`; the live preview is
-        /// about to start on its own.
-        fn new(name: &str, first_frame: Duration) -> Window {
-            Self::with(name, first_frame, Duration::from_millis(80))
-        }
+    fn with(name: &str, first_frame: Duration, every: Duration) -> Window {
+        Self::build(name, first_frame, every, true)
+    }
 
-        fn with(name: &str, first_frame: Duration, every: Duration) -> Window {
-            let fake = FakeScanner::start(first_frame, every, full_field_packet(), Vec::new());
-            let dir = std::env::temp_dir().join(format!("scancraft-closing-{}-{name}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            let rt = Arc::new(Runtime::new().unwrap());
-            let mut app = ScanCraftApp::new(rt, app::StartConnection::None, None);
-            app.prefs.work_root = Some(dir.join("work"));
-            app.min_free_to_record = (200 << 20, 100 << 20);
-            app.no_auto_preview = false;
-            let awake: Arc<Mutex<Vec<bool>>> = Arc::default();
-            let log = awake.clone();
-            let main = ScanCraft {
-                app,
-                script: None,
-                handovers: None,
-                closing: None,
-                session_close: session_close::SessionClose::new(),
-                close_when_idle: false,
-                close_sent: false,
-                keep_awake: session_close::KeepAwake::with(move |on| log.lock().unwrap().push(on)),
-                scanner_stop_for: 0,
-                quitting: None,
-                shut_down: false,
-            };
-            let lock = dir.join("scanner.lock");
-            let ctx = egui::Context::default();
-            scancraft_ui::theme::apply(&ctx);
-            let mut w = Window { main, ctx, fake: Arc::new(fake), dir, lock, awake, close_asked: false, closed: false, pace: Duration::from_millis(5) };
+    /// Without a scanner connected (`connected` false): an idle app, as the window-close review
+    /// found it.
+    fn idle(name: &str) -> Window {
+        Self::build(name, Duration::from_millis(50), Duration::from_millis(80), false)
+    }
+
+    fn build(name: &str, first_frame: Duration, every: Duration, connected: bool) -> Window {
+        let fake = FakeScanner::start(first_frame, every, full_field_packet(), Vec::new());
+        let dir = std::env::temp_dir().join(format!("scancraft-closing-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rt = Arc::new(Runtime::new().unwrap());
+        let mut app = ScanCraftApp::new(rt, app::StartConnection::None, None);
+        app.prefs.work_root = Some(dir.join("work"));
+        app.min_free_to_record = (200 << 20, 100 << 20);
+        app.no_auto_preview = false;
+        let awake: Arc<Mutex<Vec<bool>>> = Arc::default();
+        let log = awake.clone();
+        let main = ScanCraft {
+            app,
+            script: None,
+            handovers: None,
+            closing: None,
+            session_close: session_close::SessionClose::new(),
+            close_when_idle: false,
+            close_sent: false,
+            keep_awake: session_close::KeepAwake::with(move |on| log.lock().unwrap().push(on)),
+            scanner_stop_for: 0,
+            quitting: None,
+            shut_down: false,
+            close_asked_hidden: false,
+        };
+        let lock = dir.join("scanner.lock");
+        let ctx = egui::Context::default();
+        scancraft_ui::theme::apply(&ctx);
+        let mut w = Window {
+            main,
+            ctx,
+            fake: Arc::new(fake),
+            dir,
+            lock,
+            awake,
+            pending: egui::RawInput::default(),
+            events: Vec::new(),
+            minimised: Some(false),
+            restored: false,
+            closed: false,
+            pace: Duration::from_millis(5),
+        };
+        if connected {
             let dev = w.device();
             w.main.app.connect_device(Box::new(dev), "revopoint");
             w.until("the connection", 30, |w| w.main.app.connection.is_some());
-            w
         }
+        w
+    }
 
         /// One more connection to the fake scanner.
         fn device(&self) -> RevopointDevice {
@@ -887,22 +1020,99 @@ mod scanner_tests {
             dev
         }
 
-        fn frame(&mut self) {
-            let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))), ..Default::default() };
-            let closing = std::mem::take(&mut self.close_asked);
-            if closing {
-                input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
-            }
-            let mut frame = eframe::Frame::_new_kittest();
-            let main = &mut self.main;
-            let out = test_frame::run_ui(&self.ctx, input, |ui| eframe::App::ui(main, ui, &mut frame));
-            let commands: Vec<_> = out.viewport_output.into_values().flat_map(|v| v.commands).collect();
-            self.close_asked = commands.contains(&egui::ViewportCommand::Close);
-            if closing && !commands.contains(&egui::ViewportCommand::CancelClose) {
-                self.closed = true;
-                eframe::App::on_exit(&mut self.main);
+    /// The input of one pass, as eframe prepares it: the input a logic-only pass saved, with the new
+    /// input appended (`RawInput::append`: the new viewport information wins wholesale, the events
+    /// are appended), the window's events of this pass in it, and the screen rectangle a drawn pass
+    /// has.
+    fn pass_input(&mut self) -> egui::RawInput {
+        let mut input = std::mem::take(&mut self.pending);
+        let mut new = egui::RawInput::default();
+        {
+            let vp = new.viewports.entry(egui::ViewportId::ROOT).or_default();
+            vp.minimized = self.minimised;
+            vp.events = std::mem::take(&mut self.events);
+        }
+        input.append(new);
+        if self.minimised != Some(true) {
+            input.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0)));
+        }
+        input
+    }
+
+    /// What a pass's commands do to the window, as eframe's `process_commands` does: `Close` pushes
+    /// a close event (it comes back with a later pass), `Minimized` sets the window state.
+    fn apply_commands(&mut self, commands: Vec<egui::ViewportCommand>) {
+        for c in commands {
+            match c {
+                egui::ViewportCommand::Close => self.events.push(egui::ViewportEvent::Close),
+                egui::ViewportCommand::Minimized(m) => self.minimised = Some(m),
+                _ => {}
             }
         }
+    }
+
+    /// One pass of the event loop, as eframe 0.36.2 runs it. A visible window: `logic` and then `ui`
+    /// in the same egui pass, and the close is cancelled only when the pass's commands say so.
+    /// A minimised window: only `logic` (`update_logic_only`), no egui pass; the input is saved for
+    /// the next pass and the window's events are cleared, so a close event `logic` saw is gone from
+    /// the next pass's input. Returns the commands the pass sent.
+    fn pass(&mut self) -> Vec<egui::ViewportCommand> {
+        let input = self.pass_input();
+        let close_requested = input.viewport().close_requested();
+        let hidden = self.minimised == Some(true);
+        let mut frame = eframe::Frame::_new_kittest();
+        let main = &mut self.main;
+        let (commands, cancelled) = if hidden {
+            let out = self.ctx.run_logic(&input, |ctx| eframe::App::logic(main, ctx, &mut frame));
+            self.pending = input;
+            let commands: Vec<_> = out.viewport_commands.into_values().flatten().collect();
+            let cancelled = close_requested && commands.contains(&egui::ViewportCommand::CancelClose);
+            (commands, cancelled)
+        } else {
+            // eframe's `update`: `logic` and then `ui` inside the same egui pass; the commands of
+            // both come back in the pass's output.
+            let out = test_frame::run_ui(&self.ctx, input, |ui| {
+                let ctx = ui.ctx().clone();
+                eframe::App::logic(main, &ctx, &mut frame);
+                eframe::App::ui(main, ui, &mut frame);
+            });
+            let commands: Vec<_> = out.viewport_output.into_values().flat_map(|v| v.commands).collect();
+            let cancelled = close_requested && commands.contains(&egui::ViewportCommand::CancelClose);
+            (commands, cancelled)
+        };
+        // The window's events were processed by this pass: eframe clears them either way.
+        self.events.clear();
+        if close_requested && !cancelled {
+            self.closed = true;
+            eframe::App::on_exit(main);
+        }
+        self.apply_commands(commands.clone());
+        if self.minimised == Some(true) && commands.contains(&egui::ViewportCommand::Minimized(false)) {
+            // The window manager restores the window; the next pass draws again.
+            self.restored = true;
+            self.minimised = Some(false);
+        }
+        commands
+    }
+
+    /// One drawn frame (the window visible): what the old tests called `frame`.
+    fn frame(&mut self) -> Vec<egui::ViewportCommand> {
+        self.minimised = Some(false);
+        self.restored = false;
+        self.pass()
+    }
+
+    /// The user asks the window to close (the title bar's ×, Alt+F4, the task bar): eframe pushes
+    /// the close event and asks for a repaint.
+    fn user_close(&mut self) {
+        self.events.push(egui::ViewportEvent::Close);
+    }
+
+    /// The window is minimised or restored (the task bar, the user).
+    fn set_minimised(&mut self, minimised: bool) {
+        self.minimised = Some(minimised);
+        self.restored = false;
+    }
 
         fn until(&mut self, what: &str, secs: u64, done: impl Fn(&Window) -> bool) {
             let t = Instant::now();
@@ -916,7 +1126,7 @@ mod scanner_tests {
         fn frames(&mut self, time: Duration) {
             let t = Instant::now();
             while t.elapsed() < time {
-                self.frame();
+                self.pass();
                 std::thread::sleep(self.pace);
             }
         }
@@ -956,7 +1166,7 @@ mod scanner_tests {
     fn closing_during_a_capture_starts_no_live_preview() {
         let mut w = Window::new("capture", Duration::from_millis(50));
         w.capture();
-        w.close_asked = true;
+        w.user_close();
         // The capture is unsaved: first the question. The capture goes on behind it.
         w.until("the question", 10, |w| w.main.app.close_prompt.is_some());
         let from = w.fake.now();
@@ -995,7 +1205,7 @@ mod scanner_tests {
     fn a_quit_waits_for_a_starting_live_preview_and_ends_it() {
         let mut w = Window::new("starting", Duration::from_secs(12));
         w.until("the stream", 10, |w| w.fake.open() > 0);
-        w.close_asked = true;
+        w.user_close();
         w.until("the end", 40, |w| w.closed);
         w.assert_all_ended();
         let log = w.fake.text(0);
@@ -1035,12 +1245,48 @@ mod scanner_tests {
         w.assert_all_ended();
     }
 
+    /// Second review, finding 1: a preview's unconfirmed stop said nothing (no event carried it);
+    /// the status line and the picture must say it, on every stage.
+    #[test]
+    fn a_preview_stop_nobody_took_is_said_on_every_stage() {
+        let mut w = Window::new("preview-unconfirmed", Duration::from_millis(50));
+        w.until("the live preview", 30, |w| w.main.app.previewing);
+        w.fake.arm(When::From(0), Fault::Fails);
+        let from = w.fake.now();
+        w.main.app.stop_preview();
+        w.until("the end of the stop", 40, |w| !w.main.app.previewing && !w.main.app.stops.running());
+        w.frames(Duration::from_millis(200));
+        let app = &w.main.app;
+        assert!(app.stops.unconfirmed(), "the stop reached nobody");
+        assert!(app.status.contains("its light may still be on"), "the status line says it: {}", app.status);
+        assert!(!w.fake.got(from, OPEN), "no stream on top of a stop that failed");
+        for stage in Stage::ALL {
+            w.main.app.stage = stage;
+            w.frame();
+            let notice = ui_viewport::viewport_notice(&w.main.app, &scancraft_ui::theme::Tokens::get());
+            assert!(
+                matches!(&notice, Some(ui_viewport::Notice::Alert(scancraft_ui::kit::AlertLevel::Error, text)) if text == session_close::LIGHT_MAY_BE_ON),
+                "{stage:?}: the picture says it too"
+            );
+        }
+        // The scanner is back: Disconnect sends the stop again.
+        w.fake.disarm();
+        let from = w.fake.now();
+        w.main.app.disconnect();
+        w.until("the disconnect", 30, |w| w.main.app.status == "Disconnected");
+        assert!(w.fake.got(from, LIGHT_OFF), "{}", w.fake.text(from));
+        assert!(!w.main.app.stops.unconfirmed());
+        w.main.app.quit_without_saving();
+        w.until("the end", 30, |w| w.closed);
+        w.assert_all_ended();
+    }
+
     #[test]
     fn a_quit_whose_stop_nobody_took_says_so_before_the_window_goes() {
         let mut w = Window::new("quit-unconfirmed", Duration::from_millis(50));
         w.until("the live preview", 30, |w| w.main.app.previewing);
         w.fake.arm(When::From(0), Fault::Fails);
-        w.close_asked = true;
+        w.user_close();
         w.until("the warning", 60, |w| w.main.quitting.as_ref().is_some_and(|q| q.warned.is_some()));
         w.frames(Duration::from_millis(300));
         assert!(!w.closed, "the warning waits for the user");
@@ -1084,6 +1330,340 @@ mod scanner_tests {
         assert_eq!(w.awake.lock().unwrap().last(), Some(&false), "let go when dropped");
         w.main.app.quit_without_saving();
         w.until("the end", 30, |w| w.closed);
+    }
+
+    /// One pass of a minimised window, as eframe makes it (`update_logic_only`): no egui pass, only
+    /// `logic`; the input is saved for the next pass and the window's events are cleared. With
+    /// `close`, the user asks the window to close first. Returns the commands the pass sent.
+    fn hidden_logic(w: &mut Window, close: bool) -> Vec<egui::ViewportCommand> {
+        w.set_minimised(true);
+        if close {
+            w.user_close();
+        }
+        w.pass()
+    }
+
+    /// Second review, finding 3: a preview start that fails while the window is minimised kept
+    /// Windows awake until the window was restored (the event that ends the start was taken only
+    /// in `ui`). The hold must end with the start, without a drawn frame.
+    #[test]
+    fn a_failed_preview_start_while_minimised_lets_the_pc_sleep_again() {
+        let mut w = Window::new("awake-failed-start", Duration::from_millis(50));
+        w.main.app.no_auto_preview = true;
+        w.until("the live preview", 30, |w| w.main.app.previewing);
+        w.frame();
+        assert_eq!(w.awake.lock().unwrap().last(), Some(&true), "awake while the preview runs");
+        // Stop the preview, then start one that fails: the scanner answers nothing.
+        w.main.app.stop_preview();
+        w.until("the preview stopped", 30, |w| !w.main.app.previewing && !w.main.app.stops.running());
+        w.fake.arm(When::From(0), Fault::Fails);
+        w.main.app.start_preview();
+        w.until("the start is under way", 10, |w| w.main.app.preview_starting);
+        w.frame();
+        assert_eq!(w.awake.lock().unwrap().last(), Some(&true), "awake while the start runs");
+        // Minimised, no drawn frame: the start fails, and the hold ends with it.
+        let t = Instant::now();
+        while w.awake.lock().unwrap().last() != Some(&false) && t.elapsed() < Duration::from_secs(60) {
+            hidden_logic(&mut w, false);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(w.awake.lock().unwrap().last(), Some(&false), "the failed start let the PC sleep again, still minimised");
+        assert!(!w.main.app.preview_starting && !w.main.app.previewing, "the start ended");
+        w.fake.disarm();
+        w.main.app.quit_without_saving();
+        w.until("the end", 30, |w| w.closed);
+        w.assert_all_ended();
+    }
+
+    /// Second review, finding 4: closing a minimised window (from the task bar) ran only `logic`,
+    /// which never cancelled the close: the warning about an unconfirmed stop and the question
+    /// about unsaved passes were skipped. `logic` must cancel the close, restore the window and
+    /// bring it to the front, so the next drawn pass shows the usual question.
+    #[test]
+    fn a_close_of_a_minimised_window_is_cancelled_and_the_window_comes_forward() {
+        let mut w = Window::new("minimised-close", Duration::from_millis(50));
+        w.main.app.no_auto_preview = true;
+        w.until("the live preview", 30, |w| w.main.app.previewing);
+        // Unsaved passes: the close must ask, not just close.
+        w.main.app.start_scan();
+        w.until("a capture with points", 30, |w| w.main.app.capture == Capture::Running && w.main.app.passes.iter().any(|p| p.layer.len() > 0));
+        w.main.app.stop_scan();
+        w.until("the capture stopped", 30, |w| w.main.app.capture == Capture::Idle && !w.main.app.stops.running());
+        assert!(w.main.app.any_dirty(), "the capture left unsaved changes");
+        // The close comes while the window is minimised: only `logic` runs. The request is NOT
+        // repeated by hand: eframe clears the window's events after a logic-only pass and the
+        // next input's viewport information replaces the old, so without the app remembering it
+        // the request is lost (window-close review, scanner-3).
+        let commands = hidden_logic(&mut w, true);
+        assert!(commands.contains(&egui::ViewportCommand::CancelClose), "the close is cancelled in logic too: {commands:?}");
+        assert!(commands.contains(&egui::ViewportCommand::Minimized(false)), "the window is restored: {commands:?}");
+        assert!(commands.contains(&egui::ViewportCommand::Focus), "the window comes to the front: {commands:?}");
+        assert!(!w.closed, "the window did not close");
+        // The next drawn pass runs the close flow with the remembered request: the question.
+        w.until("the question", 10, |w| w.main.app.close_prompt.is_some());
+        assert!(!w.closed, "unsaved passes are never closed without the question");
+        // Answer it: the quit goes ahead through the normal path.
+        w.main.app.quit_without_saving();
+        w.until("the end", 30, |w| w.closed);
+        w.assert_all_ended();
+    }
+
+    /// Second review, finding 4 again: with an unconfirmed stop, a close of the minimised window
+    /// must not skip the warning before the window goes.
+    #[test]
+    fn a_close_of_a_minimised_window_with_an_unconfirmed_stop_still_warns() {
+        let mut w = Window::new("minimised-close-warn", Duration::from_millis(50));
+        w.main.app.no_auto_preview = true;
+        w.until("the live preview", 30, |w| w.main.app.previewing);
+        w.fake.arm(When::From(0), Fault::Fails);
+        w.main.app.stop_preview();
+        w.until("the stop ended", 40, |w| !w.main.app.previewing && !w.main.app.stops.running());
+        assert!(w.main.app.stops.unconfirmed(), "the stop reached nobody");
+        // The close comes while the window is minimised: only `logic` runs; the request is not
+        // repeated by hand (scanner-3).
+        let commands = hidden_logic(&mut w, true);
+        assert!(commands.contains(&egui::ViewportCommand::CancelClose), "the close is cancelled in logic too: {commands:?}");
+        assert!(commands.contains(&egui::ViewportCommand::Minimized(false)), "the window is restored: {commands:?}");
+        assert!(!w.closed, "the window did not close");
+        // The next drawn pass runs the close flow with the remembered request, and the quit says
+        // it a last time. The scanner still answers nothing, so the quit's own stop try fails
+        // too and the warning stays.
+        w.until("the warning", 60, |w| w.main.quitting.as_ref().is_some_and(|q| q.warned.is_some()) || w.closed);
+        assert!(!w.closed, "the warning waits for the user");
+        // Nobody answers it: a window may not hold up an installer or a logoff for good.
+        if let Some(q) = w.main.quitting.as_mut() {
+            q.warned = Instant::now().checked_sub(WARNING_WAIT);
+        }
+        w.fake.disarm();
+        w.until("the end", 30, |w| w.closed);
+        w.assert_all_ended();
+        assert!(w.fake.got(0, LIGHT_OFF));
+    }
+
+    // ------------------------------------------------------------------ window-close review
+    // The findings of the independent review of the window close (its scanner-1, -3, -6 and the
+    // second reader's minimised-app finding), each with the test that shows the fault. The
+    // window is driven by the eframe-like harness above: `logic` and then `ui` in the same pass,
+    // the minimised state passed on, the window's events cleared after each pass, `CancelClose`
+    // honoured — the old tests set the close request by hand and could not see these faults.
+
+    /// Connects the simulated scanner (no HTTP fake needed) and waits for the connection.
+    fn connect_mock(w: &mut Window) {
+        let dev = scancraft_driver::MockDevice::new(scancraft_driver::DeviceTransport::Virtual { name: "simulated_scanner_0".into() });
+        w.main.app.connect_device(Box::new(dev), "mock");
+        w.until("the connection", 30, |w| w.main.app.connection.is_some());
+    }
+
+    /// scanner-1: one click on the idle app (no scanner connected, nothing unsaved) must close
+    /// it at once. Without the fix `logic` cancelled the close of the visible window too and
+    /// `begin_quit` set `shut_down` without asking the window to close: the window stayed open
+    /// with the app shut down, and only a second click closed it.
+    #[test]
+    fn one_click_closes_the_idle_app() {
+        let mut w = Window::idle("idle-close");
+        w.frame();
+        assert!(!w.main.app.any_dirty() && w.main.app.connection.is_none());
+        w.user_close();
+        w.until("the end", 10, |w| w.closed);
+        assert!(w.main.shut_down, "the app is shut down");
+    }
+
+    /// scanner-1, second form, the review's scenario: the first click on the idle app (no
+    /// scanner connected) is swallowed and leaves the app shut down with its window open; the
+    /// user keeps working — connects, scans a pass — and closes again: without the fix that
+    /// close dropped the unsaved pass without the Save / Discard / Cancel question, because
+    /// `shut_down` was still set from the first click.
+    #[test]
+    fn a_close_after_a_swallowed_first_click_still_asks() {
+        let mut w = Window::idle("swallowed-first-click");
+        w.frame();
+        // The first click on the idle app: without the fix nothing happens (the window stays
+        // open) and the app is left shut down. With the fix the app has closed, so there is
+        // nothing to keep working in — the test then ends here, proven by one_click_closes_the_idle_app.
+        w.user_close();
+        w.frames(Duration::from_millis(300));
+        if w.closed {
+            // Fixed: the first click closed the idle app at once.
+            return;
+        }
+        assert!(w.main.shut_down, "without the fix the swallowed click leaves the app shut down");
+        // The user keeps working: connect, scan a pass, stop it. (The capture starts without the
+        // live preview; without the fix the swallowed click also keeps `closing()` true, so the
+        // preview never starts on its own — the second reader's related symptom.)
+        connect_mock(&mut w);
+        w.main.app.start_scan();
+        w.until("a capture with points", 30, |w| w.main.app.capture == Capture::Running && w.main.app.passes.iter().any(|p| p.layer.len() > 0));
+        w.main.app.stop_scan();
+        w.until("the capture stopped", 30, |w| w.main.app.capture == Capture::Idle && !w.main.app.stops.running());
+        assert!(w.main.app.any_dirty(), "the capture left unsaved changes");
+        // The next close: without the fix it drops the unsaved pass without asking.
+        w.user_close();
+        w.frames(Duration::from_millis(500));
+        assert!(!w.closed, "the close after the swallowed first click dropped the unsaved pass without the question");
+        assert!(w.main.app.close_prompt.is_some(), "the question appears");
+        w.main.app.quit_without_saving();
+        w.until("the end", 30, |w| w.closed);
+        w.assert_all_ended();
+    }
+
+    /// scanner-1, third form: 'Quit Without Saving' with nothing connected and no working folder
+    /// left the window open (quit_confirmed and shut_down both set, no Close command sent).
+    #[test]
+    fn quit_without_saving_closes_the_idle_app() {
+        let mut w = Window::idle("idle-quit-without-saving");
+        w.frame();
+        w.main.app.quit_without_saving();
+        w.until("the end", 10, |w| w.closed);
+    }
+
+    /// scanner-1, fourth form: an installer asks the idle app to end (WM_QUERYENDSESSION answered
+    /// yes, then WM_ENDSESSION with ENDSESSION_CLOSEAPP). Without the fix the end request stayed
+    /// open: `begin_quit` set `shut_down` and sent no `Close`.
+    #[test]
+    fn an_installer_end_request_closes_the_idle_app() {
+        let mut w = Window::idle("idle-installer");
+        w.frame();
+        // What the window procedure does: the query is answered from the published state, the
+        // end session sets the request and wakes the window.
+        assert!(w.main.session_close.on_query_end_session(0x10, session_close::ENDSESSION_CLOSEAPP), "nothing holds the idle app");
+        assert!(w.main.session_close.on_end_session(0x10, 1, session_close::ENDSESSION_CLOSEAPP));
+        w.until("the end", 10, |w| w.closed);
+    }
+
+    /// scanner-3: closing a minimised window (from the task bar) only restored it — no question,
+    /// no quit; the user had to close again. The close event is lost between the logic-only pass
+    /// and the next drawn pass, so the app must remember it. Tested without setting the close
+    /// request a second time, with and without an unsaved pass.
+    #[test]
+    fn a_close_of_a_minimised_window_is_not_lost() {
+        for unsaved in [false, true] {
+            let mut w = Window::new(if unsaved { "minimised-close-unsaved" } else { "minimised-close-clean" }, Duration::from_millis(50));
+            w.main.app.no_auto_preview = true;
+            w.until("the live preview", 30, |w| w.main.app.previewing);
+            if unsaved {
+                w.main.app.start_scan();
+                w.until("a capture with points", 30, |w| w.main.app.capture == Capture::Running && w.main.app.passes.iter().any(|p| p.layer.len() > 0));
+                w.main.app.stop_scan();
+                w.until("the capture stopped", 30, |w| w.main.app.capture == Capture::Idle && !w.main.app.stops.running());
+                assert!(w.main.app.any_dirty());
+            }
+            w.set_minimised(true);
+            w.frames(Duration::from_millis(100));
+            // One close from the task bar, then 6 s of observation: no second close request.
+            // `logic` cancels the close and asks for the window to be restored and brought
+            // forward; the harness's window manager restores it (see `Window::restored`), so the
+            // next pass is a drawn one, as on a real desktop.
+            w.user_close();
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(6) && !w.closed && w.main.app.close_prompt.is_none() {
+                w.pass();
+                std::thread::sleep(w.pace);
+            }
+            if unsaved {
+                assert!(!w.closed, "unsaved passes are never closed without the question");
+                assert!(w.main.app.close_prompt.is_some(), "the question appears without a second close (unsaved)");
+                w.main.app.quit_without_saving();
+                w.until("the end", 30, |w| w.closed);
+            } else {
+                assert!(w.closed, "the close of the minimised window ended the app without a second click");
+            }
+            w.assert_all_ended();
+        }
+    }
+
+    /// The second reader's finding, scenario A: a minimised app does not carry out an installer's
+    /// end request — it is handled only in `ui`, which eframe does not call for a minimised
+    /// window. The window procedure answered yes and set the request, but the app was still
+    /// running 6 s later. Also: a refused request (unsaved work) must bring the window forward.
+    #[test]
+    fn a_minimised_app_ends_for_an_installer() {
+        // Idle and minimised: the installer's request ends the app without the window restored.
+        let mut w = Window::idle("minimised-installer");
+        w.frame();
+        w.set_minimised(true);
+        w.frames(Duration::from_millis(100));
+        assert!(w.main.session_close.on_query_end_session(0x10, session_close::ENDSESSION_CLOSEAPP));
+        assert!(w.main.session_close.on_end_session(0x10, 1, session_close::ENDSESSION_CLOSEAPP));
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(6) && !w.closed {
+            w.pass();
+            std::thread::sleep(w.pace);
+        }
+        assert!(w.closed, "the minimised app ended for the installer within 6 s");
+        // Refused (unsaved work): the window comes forward so the question is seen.
+        let mut w = Window::new("minimised-installer-refused", Duration::from_millis(50));
+        w.main.app.no_auto_preview = true;
+        w.until("the live preview", 30, |w| w.main.app.previewing);
+        w.main.app.start_scan();
+        w.until("a capture with points", 30, |w| w.main.app.capture == Capture::Running && w.main.app.passes.iter().any(|p| p.layer.len() > 0));
+        w.main.app.stop_scan();
+        w.until("the capture stopped", 30, |w| w.main.app.capture == Capture::Idle && !w.main.app.stops.running());
+        w.frame();
+        w.set_minimised(true);
+        w.frames(Duration::from_millis(100));
+        assert!(!w.main.session_close.on_query_end_session(0x10, session_close::ENDSESSION_CLOSEAPP), "unsaved work refuses the query");
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(6) && w.minimised == Some(true) {
+            w.pass();
+            std::thread::sleep(w.pace);
+        }
+        assert_eq!(w.minimised, Some(false), "the refused request brought the window forward");
+        w.until("the question", 10, |w| w.main.app.close_prompt.is_some());
+        assert!(!w.closed);
+        w.main.app.quit_without_saving();
+        w.until("the end", 30, |w| w.closed);
+        w.assert_all_ended();
+    }
+
+    /// The second reader's finding, scenario B: the user closes the app and minimises the window
+    /// while "Closing ScanCraft" shows. The background part ends, but the program stayed alive
+    /// until the window was restored, because only `ui` finished the quit.
+    #[test]
+    fn a_minimised_app_finishes_a_quit_under_way() {
+        let mut w = Window::new("minimised-quit-under-way", Duration::from_millis(50));
+        w.main.app.no_auto_preview = true;
+        w.until("the live preview", 30, |w| w.main.app.previewing);
+        w.user_close();
+        w.until("the quit is under way", 10, |w| w.main.quitting.is_some());
+        // The user minimises the window while the quit runs; the scanner stop ends in the
+        // background. The program must end without the window being restored.
+        w.set_minimised(true);
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(30) && !w.closed {
+            w.pass();
+            std::thread::sleep(w.pace);
+        }
+        assert!(w.closed, "the minimised app ended once the quit's background part was done");
+        w.assert_all_ended();
+    }
+
+    /// scanner-6: a quit after a failed disconnect (the stop unconfirmed, the alert showing)
+    /// closed without the 'Check the Scanner' question, because `begin_shutdown` had nothing to
+    /// do and returned None. The question must appear and hold the window until it is answered or
+    /// its 60 s limit is over.
+    #[test]
+    fn a_quit_after_a_failed_disconnect_asks_about_the_scanner() {
+        let mut w = Window::new("quit-after-failed-disconnect", Duration::from_millis(50));
+        w.main.app.no_auto_preview = true;
+        w.until("the live preview", 30, |w| w.main.app.previewing);
+        // The disconnect's stop reaches nobody: the scanner answers nothing from now on.
+        w.fake.arm(When::From(0), Fault::Fails);
+        w.main.app.disconnect();
+        w.until("the disconnect ended", 60, |w| w.main.app.connection.is_none() && !w.main.app.stops.running());
+        assert!(w.main.app.stops.unconfirmed(), "the stop reached nobody");
+        w.frames(Duration::from_millis(200));
+        assert!(w.main.app.status.contains("its light may still be on"), "the alert shows: {}", w.main.app.status);
+        // The user closes the window: the question, not a silent close.
+        w.user_close();
+        w.until("the warning", 30, |w| w.main.quitting.as_ref().is_some_and(|q| q.warned.is_some()) || w.closed);
+        assert!(!w.closed, "the question holds the window open");
+        assert!(w.main.quitting.is_some(), "the quit waits with its question");
+        // Nobody answers it: a window may not hold up an installer or a logoff for good.
+        if let Some(q) = w.main.quitting.as_mut() {
+            q.warned = Instant::now().checked_sub(WARNING_WAIT);
+        }
+        w.until("the end", 10, |w| w.closed);
+        w.assert_all_ended();
     }
 
     /// What the user does in a sweep case.
@@ -1329,7 +1909,7 @@ mod scanner_tests {
             assert_eq!(w.main.session_close.stop_scanner(), Some(true));
             assert!(w.fake.open() == 0 && w.fake.got(0, "close_stream_all"), "{}", w.fake.text(0));
             w.fake.disarm();
-            w.close_asked = true;
+            w.user_close();
             w.until("the end", 30, |w| w.closed);
             w.assert_all_ended();
         }
@@ -1354,7 +1934,7 @@ mod scanner_tests {
         assert_eq!(w.fake.since(from).iter().filter(|e| e.what.contains("0x483")).count(), 1, "one stop\n{log}");
         assert!(!w.main.app.status.to_lowercase().contains("fail"), "{}", w.main.app.status);
         assert!(!w.lock.exists());
-        w.close_asked = true;
+        w.user_close();
         w.main.app.quit_confirmed = true;
         w.until("the end", 30, |w| w.closed);
         w.assert_all_ended();

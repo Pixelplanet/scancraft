@@ -1014,6 +1014,12 @@ pub struct ScanCraftApp {
     /// The automatic framing during a capture and its eased moves (`app_view.rs`).
     pub view_follow: ViewFollow,
     pub status: String,
+    /// The full text of the last stop warning put into the status line (warnings review,
+    /// scanner-7): when the disconnect's own stop gets through, a status that still is exactly
+    /// this text is replaced by "Disconnected" — the light is off, the warning must not stay.
+    /// Remembered as said (the capture path appends the points kept), not compared to a fixed
+    /// sentence.
+    pub last_stop_warning: Option<String>,
     /// A note shown with the next status message (appended to it, as a warning): which options
     /// of a later start were not used. It is kept while a job runs, whose result would replace
     /// it at once, and dropped once shown with a message after which nothing runs.
@@ -1117,6 +1123,9 @@ pub struct ScanCraftApp {
     pub(crate) inset_layout: Option<crate::ui_viewport::InsetLayout>,
     /// The alert banner and border drawn in the last frame (`ui_viewport`), for the layout tests.
     pub(crate) viewport_alert: Option<crate::ui_viewport::ViewportAlert>,
+    /// The quiet pill drawn above the navigation bar in the last frame (`ui_viewport`), for the
+    /// tests: beside an alert it must not be hidden (warnings review, second reader).
+    pub(crate) viewport_pill: Option<(egui::Color32, String)>,
     /// The part of the 3D viewport the cards leave free, as the last frame measured it: the
     /// scene is centred in it and Fit / Home frame the geometry inside it (`central`).
     pub free_view: scancraft_render::FreeView,
@@ -1391,6 +1400,7 @@ impl ScanCraftApp {
             framed_radius: 0.0,
             view_follow: ViewFollow::default(),
             status: "Ready".to_string(),
+            last_stop_warning: None,
             carried_note: None,
             session_note: None,
             said_this_frame: false,
@@ -1433,6 +1443,7 @@ impl ScanCraftApp {
             inset_rect: None,
             inset_layout: None,
             viewport_alert: None,
+            viewport_pill: None,
             free_view: scancraft_render::FreeView::default(),
             record_simulator: false,
             colour_geometry_version_override: None,
@@ -1474,6 +1485,12 @@ impl ScanCraftApp {
     pub(crate) fn preview_generation(&mut self) -> u64 {
         self.next_preview += 1;
         self.next_preview
+    }
+
+    /// The serial of the connected scanner (identity only, never shown): which scanner a
+    /// warning's advice reaches (warnings review, scanner-5).
+    pub(crate) fn connected_serial(&self) -> Option<&str> {
+        self.connection.as_ref().map(|c| c.info.serial_number.as_str())
     }
 
     pub fn say(&mut self, tone: Tone, message: impl Into<String>) {
@@ -1743,6 +1760,7 @@ impl ScanCraftApp {
         let tx = self.dev_tx.clone();
         let notes = self.notes_tx.clone();
         let sink = crate::stream_status::progress_sink(notes.clone());
+        let stops = self.stops.handle();
         self.rt.spawn(async move {
             match registry.connect_with_progress(&driver_id, &transport, Some(sink)).await {
                 Ok(mut device) => {
@@ -1752,6 +1770,9 @@ impl ScanCraftApp {
                     let info = device.info().clone();
                     let capabilities = device.capabilities().clone();
                     let device = Arc::new(tokio::sync::Mutex::new(device));
+                    // One more stop before the connected event, so it is over before the live
+                    // preview starts (second review, finding 10).
+                    stops.stop_at_connect(device.clone(), info.serial_number.clone(), crate::session_close::scanner_name(&info)).await;
                     let _ = tx.send(DeviceEvent::Connected { device, info, capabilities, driver_id }).await;
                 }
                 Err(e) => {
@@ -1876,8 +1897,11 @@ impl ScanCraftApp {
         let device = Arc::new(tokio::sync::Mutex::new(device));
         self.connecting = true;
         let tx = self.dev_tx.clone();
+        let stops = self.stops.handle();
         let driver_id = driver_id.to_string();
         self.rt.spawn(async move {
+            // One more stop before the connected event (second review, finding 10).
+            stops.stop_at_connect(device.clone(), info.serial_number.clone(), crate::session_close::scanner_name(&info)).await;
             let _ = tx.send(DeviceEvent::Connected { device, info, capabilities, driver_id }).await;
         });
     }
@@ -2038,6 +2062,7 @@ impl ScanCraftApp {
         if let Some(conn) = &self.connection {
             let device = conn.device.clone();
             let stop = self.stops.begin(conn);
+            let tx = self.dev_tx.clone();
             #[cfg(test)]
             let stop_delay = self.preview_stop_delay;
             self.rt.spawn(async move {
@@ -2058,6 +2083,8 @@ impl ScanCraftApp {
                 stop.done(dev.stop_preview().await);
                 completed.fetch_max(generation, Ordering::SeqCst);
                 log::info!("live preview: stopped {} ms after the stop was asked (waited {} ms for the scanner)", asked.elapsed().as_millis(), locked.as_millis());
+                // The status line says an unconfirmed stop; no drawn frame is needed for it.
+                let _ = tx.send(DeviceEvent::PreviewStopped).await;
             });
         }
     }
@@ -3062,6 +3089,14 @@ impl ScanCraftApp {
                     self.preview_auto = false;
                     self.say(Tone::Error, format!("Preview failed: {e}"));
                 }
+                DeviceEvent::PreviewStopped => {
+                    // A preview stop has no event of its own that says how it ended; an
+                    // unconfirmed one must not stay silent (second review, finding 1).
+                    if let Some(warning) = self.stops.warning(self.connected_serial()) {
+                        self.say(Tone::Error, warning);
+                        self.last_stop_warning = Some(self.status.clone());
+                    }
+                }
                 DeviceEvent::ScanStarted(rx, scan_config, start) => {
                     self.signal = start.drops.clone();
                     if self.capture != Capture::Starting {
@@ -3287,8 +3322,16 @@ impl ScanCraftApp {
                         let finishing = if stopped.is_some_and(|id| self.pending_final.contains_key(&id)) { FINISHING_SURFACE } else { "" };
                         self.say(Tone::Normal, format!("Capture stopped · {}{finishing}", point_count(points)));
                     }
-                    if let Some(warning) = self.stops.warning(self.connection.is_some()) {
-                        self.say(Tone::Error, format!("{warning} ({} kept)", point_count(points)));
+                    // The live preview waits only for the connected scanner's own open stop.
+                    // Another scanner's open stop keeps the normal "Capture stopped" text and
+                    // the preview; the viewport alert (drawn whenever a stop is unconfirmed)
+                    // carries the reminder while the present scanner streams
+                    // (warnings review, scanner-5).
+                    if self.stops.own_stop_open(self.connected_serial()) {
+                        if let Some(warning) = self.stops.warning(self.connected_serial()) {
+                            self.say(Tone::Error, format!("{warning} ({} kept)", point_count(points)));
+                            self.last_stop_warning = Some(self.status.clone());
+                        }
                         continue;
                     }
                     self.preview_after_stop(stopped_light);
@@ -3339,9 +3382,15 @@ impl ScanCraftApp {
                     }
                 }
                 DeviceEvent::ParameterFailed(e) => self.say(Tone::Warning, format!("The scanner rejected a setting: {e}")),
-                DeviceEvent::Disconnected => match self.stops.warning(self.connection.is_some()) {
-                    Some(warning) => self.say(Tone::Error, warning),
-                    None if self.status == DISCONNECTING => self.say(Tone::Normal, "Disconnected"),
+                DeviceEvent::Disconnected => match self.stops.warning(self.connected_serial()) {
+                    Some(warning) => {
+                        self.say(Tone::Error, warning);
+                        self.last_stop_warning = Some(self.status.clone());
+                    }
+                    // The disconnect's own stop got through: a status that still is the stop
+                    // warning it replaced says "Disconnected" now (warnings review, scanner-7).
+                    None if self.status == DISCONNECTING || self.last_stop_warning.as_deref() == Some(self.status.as_str()) =>
+                        self.say(Tone::Normal, "Disconnected"),
                     None => {}
                 },
                 DeviceEvent::Wifi(event) => self.on_wifi_event(event),
@@ -7968,6 +8017,305 @@ pub(crate) mod tests {
         // A healthy recording leaves the viewport clean: the dock and the status bar say it.
         assert_eq!(alert(Some(TrackingState::Tracking), false), None);
         assert_eq!(alert(None, false), None);
+    }
+
+    /// Second review, finding 1: the "light may still be on" alert is drawn on every stage, not
+    /// only on Connect and Scan (the live preview goes on when the user moves to Clean, Align or
+    /// Mesh, and a scanner that drops out there says nothing without it).
+    #[test]
+    fn an_unconfirmed_stop_alerts_on_every_stage() {
+        let t = scancraft_ui::Tokens::get();
+        let (mut app, _) = camera_view_app();
+        app.previewing = false;
+        app.capture = Capture::Idle;
+        app.stops.set_unconfirmed_for_test("POP 4", "POP 4 (Wi-Fi)");
+        for stage in Stage::ALL {
+            app.stage = stage;
+            assert!(
+                matches!(crate::ui_viewport::viewport_notice(&app, &t), Some(crate::ui_viewport::Notice::Alert(scancraft_ui::kit::AlertLevel::Error, text)) if text == crate::session_close::LIGHT_MAY_BE_ON),
+                "{stage:?}: the alert is missing"
+            );
+        }
+    }
+
+    /// Warnings review, second reader: the light alert could not be ended by following its own
+    /// advice (switch the scanner off) — the entry was removed only by a confirmed stop or a new
+    /// stream, so the red banner stayed over the picture for the rest of the session. Now the
+    /// banner has a "Scanner Is Off" action that removes the entry.
+    #[test]
+    fn the_light_alert_ends_when_the_user_says_the_scanner_is_off() {
+        let (mut app, ctx) = camera_view_app();
+        app.previewing = false;
+        app.capture = Capture::Idle;
+        app.stops.set_unconfirmed_for_test("POP 4", "POP 4 (Wi-Fi)");
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        let alert = app.viewport_alert.clone().expect("the light alert");
+        assert_eq!(alert.text, crate::session_close::LIGHT_MAY_BE_ON);
+        let (label, button) = alert.action.expect("the alert has an action");
+        assert_eq!(label, "Scanner Is Off");
+        // Click it: press and release inside the button's rectangle.
+        let at = button.center();
+        let click = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let input = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 842.0))),
+            events,
+            ..Default::default()
+        };
+        let _ = crate::test_frame::run_ui(&ctx, input(vec![egui::Event::PointerMoved(at), click(true)]), |ui| crate::ui_viewport::central(&mut app, ui));
+        let _ = crate::test_frame::run_ui(&ctx, input(vec![click(false)]), |ui| crate::ui_viewport::central(&mut app, ui));
+        assert!(!app.stops.unconfirmed(), "the user said the scanner is off");
+        // The next frame draws no alert and no border.
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert!(app.viewport_alert.is_none(), "the alert is gone: {:?}", app.viewport_alert);
+        // A stop that fails again re-adds its own entry (through StopReport::done, as always).
+        app.stops.set_unconfirmed_for_test("POP 4", "POP 4 (Wi-Fi)");
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert!(app.viewport_alert.is_some(), "a new failed stop alerts again");
+    }
+
+    /// Warnings review, second reader: the light alert came before the progress pill of a running
+    /// operation and the pill about what the automatic isolation leaves out, so those were not
+    /// shown. Now the pill is drawn beside the alert.
+    #[test]
+    fn the_light_alert_does_not_hide_the_progress_pill() {
+        let t = scancraft_ui::Tokens::get();
+        let (mut app, ctx) = camera_view_app();
+        app.previewing = false;
+        app.capture = Capture::Idle;
+        app.stops.set_unconfirmed_for_test("POP 4", "POP 4 (Wi-Fi)");
+        // A running operation: the notice is still the alert, and the pill drawn beside it says
+        // what the operation is.
+        app.busy = Some("Saving the project".to_string());
+        assert!(matches!(crate::ui_viewport::viewport_notice(&app, &t), Some(crate::ui_viewport::Notice::Alert(_, _))));
+        let pill = crate::ui_viewport::viewport_pill_beside_alert(&app, &t).expect("the busy pill beside the alert");
+        assert_eq!(pill.1, "Saving the project…");
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert!(app.viewport_alert.is_some(), "the alert is drawn");
+        assert_eq!(app.viewport_pill.clone().map(|p| p.1), Some("Saving the project…".to_string()), "the pill is drawn beside it");
+        // Without an operation, the automatic isolation's pill shows beside the alert.
+        app.busy = None;
+        assert!(crate::ui_viewport::viewport_pill_beside_alert(&app, &t).is_none(), "no isolation preview, no pill");
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert!(app.viewport_alert.is_some());
+        assert_eq!(app.viewport_pill, None, "no pill without one to show");
+        // A healthy state (no alert) has no pill from this helper: the notice itself carries it.
+        app.stops.scanners_are_off();
+        assert!(crate::ui_viewport::viewport_pill_beside_alert(&app, &t).is_none());
+    }
+
+    /// Second review, finding 10: after a reconnect that did switch the light off, the warning
+    /// stayed until a preview ran. The connect now tries the stop once more through the report
+    /// path, before the connected event: it sends nothing when the driver owes nothing, and a
+    /// confirmed stop clears the warning; one that does not get through keeps it.
+    #[test]
+    fn a_reconnect_reports_its_own_stop_and_clears_the_warning_it_got_through() {
+        // No live preview on its own (as with SCANCRAFT_NO_AUTO_PREVIEW or on the way to
+        // closing): nothing but the connect's own stop can clear the warning — a preview that
+        // starts would report Ok and clear it anyway ("it streams for us again").
+        let mut first = app();
+        first.close_window = true;
+        // The scanner's last stop was not confirmed; the warning shows.
+        first.stops.set_unconfirmed_for_test("SIM-SCAN-001", "Virtual Pro 3D (Virtual (simulated_scanner_0))");
+        assert!(first.stops.unconfirmed());
+        // The reconnect: the driver's own resend got through (it owes nothing), so the
+        // connect's one more stop sends nothing and reports Ok.
+        first.connect_mock();
+        pump_until(&mut first, "the connection", &|a| a.connection.is_some());
+        assert!(!first.stops.unconfirmed(), "the warning stays after a reconnect that switched the light off");
+        // A connect whose stop does not get through keeps the warning, with the scanner named.
+        let mut second = app();
+        second.close_window = true;
+        second.connect_device(Box::new(FailingStop { inner: scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "failstop".into() }) }), "mock");
+        pump_until(&mut second, "the connection", &|a| a.connection.is_some());
+        let warning = second.stops.warning(second.connected_serial()).expect("the failed stop keeps the warning");
+        assert!(warning.contains("Virtual Pro 3D (Virtual (failstop))"), "it names the scanner: {warning}");
+    }
+
+    /// A simulator whose stop never gets through and that still owes it (as the driver is after
+    /// its connect-time resend failed).
+    struct FailingStop {
+        inner: scancraft_driver::MockDevice,
+    }
+
+    #[async_trait::async_trait]
+    impl scancraft_driver::ScannerDevice for FailingStop {
+        fn info(&self) -> &scancraft_driver::DeviceInfo {
+            self.inner.info()
+        }
+        fn capabilities(&self) -> &scancraft_driver::ScannerCapabilities {
+            self.inner.capabilities()
+        }
+        fn stop_owed(&self) -> bool {
+            true
+        }
+        async fn start_preview(&mut self) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::PreviewFrame>, scancraft_driver::DriverError> {
+            self.inner.start_preview().await
+        }
+        async fn stop_preview(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            Err(scancraft_driver::DriverError::Other("the scanner did not answer".into()))
+        }
+        async fn start_scan(&mut self, c: &ScanConfig) -> Result<scancraft_driver::ScanFrames, scancraft_driver::DriverError> {
+            self.inner.start_scan(c).await
+        }
+        async fn pause_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.pause_scan().await
+        }
+        async fn resume_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.resume_scan().await
+        }
+        async fn stop_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            Err(scancraft_driver::DriverError::Other("the scanner did not answer".into()))
+        }
+        fn imu_stream(&mut self) -> Option<tokio::sync::broadcast::Receiver<scancraft_core::ImuSample>> {
+            self.inner.imu_stream()
+        }
+        async fn set_parameter(&mut self, p: scancraft_driver::DeviceParam) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.set_parameter(p).await
+        }
+        async fn disconnect(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            Ok(())
+        }
+    }
+
+    /// A simulator under another serial number (a second scanner; the simulator's own serial is
+    /// fixed, and the warnings are keyed by serial).
+    struct OtherSerial {
+        inner: scancraft_driver::MockDevice,
+        info: scancraft_driver::DeviceInfo,
+    }
+
+    impl OtherSerial {
+        fn new(name: &str, serial: &str) -> Self {
+            let inner = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: name.into() });
+            let mut info = scancraft_driver::ScannerDevice::info(&inner).clone();
+            info.serial_number = serial.into();
+            Self { inner, info }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl scancraft_driver::ScannerDevice for OtherSerial {
+        fn info(&self) -> &scancraft_driver::DeviceInfo {
+            &self.info
+        }
+        fn capabilities(&self) -> &scancraft_driver::ScannerCapabilities {
+            self.inner.capabilities()
+        }
+        async fn start_preview(&mut self) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::PreviewFrame>, scancraft_driver::DriverError> {
+            self.inner.start_preview().await
+        }
+        async fn stop_preview(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.stop_preview().await
+        }
+        async fn start_scan(&mut self, c: &ScanConfig) -> Result<scancraft_driver::ScanFrames, scancraft_driver::DriverError> {
+            self.inner.start_scan(c).await
+        }
+        async fn pause_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.pause_scan().await
+        }
+        async fn resume_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.resume_scan().await
+        }
+        async fn stop_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.stop_scan().await
+        }
+        fn imu_stream(&mut self) -> Option<tokio::sync::broadcast::Receiver<scancraft_core::ImuSample>> {
+            self.inner.imu_stream()
+        }
+        async fn set_parameter(&mut self, p: scancraft_driver::DeviceParam) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.set_parameter(p).await
+        }
+        async fn disconnect(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.disconnect().await
+        }
+    }
+
+    /// Warnings review, scanner-5: with scanner A's stop open and scanner B connected, B's
+    /// capture stop keeps the normal "Capture stopped" text and restarts B's live preview; the
+    /// status advice does not point at B's Disconnect (that would reach B, not A), and the
+    /// viewport alert still shows the reminder while B streams.
+    #[test]
+    fn another_scanners_open_stop_does_not_hold_the_connected_one_back() {
+        let mut app = app();
+        // Scanner A's stop was not confirmed.
+        app.stops.set_unconfirmed_for_test("serial-A", "POP 4 (Wi-Fi 192.168.1.20)");
+        // Scanner B is connected (its connect-time stop sends nothing: B owes nothing and has no
+        // entry of its own).
+        app.connect_device(Box::new(OtherSerial::new("scanner-b", "serial-B")), "mock");
+        pump_until(&mut app, "B's connection", &|a| a.connection.is_some());
+        assert_eq!(app.connected_serial(), Some("serial-B"));
+        // B captures and stops correctly.
+        app.start_scan();
+        pump_until(&mut app, "B's capture", &|a| a.capture == Capture::Running);
+        app.stop_scan();
+        pump_until(&mut app, "B's capture stop", &|a| a.capture == Capture::Idle && !a.stops.running());
+        app.poll_device_events();
+        // The normal text stays and B's live preview restarts: A's open stop holds nothing back.
+        assert!(app.status.starts_with("Capture stopped"), "{}", app.status);
+        pump_until(&mut app, "B's preview after the stop", &|a| a.previewing);
+        assert!(app.stops.unconfirmed(), "A's stop is still open");
+        // The status line's advice, when A's warning is shown, does not send B's Disconnect to A.
+        let warning = app.stops.warning(app.connected_serial()).expect("A's warning");
+        assert!(warning.contains("POP 4 (Wi-Fi 192.168.1.20)"), "{warning}");
+        assert!(!warning.contains("Disconnect to send the stop again"), "B's Disconnect would not reach A: {warning}");
+        // The reminder is visible while B streams: the viewport alert (the light-warning arm
+        // fires while nothing of the app's own streams; B's preview runs, so check the state the
+        // arm checks).
+        app.previewing = false;
+        let t = scancraft_ui::Tokens::get();
+        for stage in Stage::ALL {
+            app.stage = stage;
+            assert!(
+                matches!(crate::ui_viewport::viewport_notice(&app, &t), Some(crate::ui_viewport::Notice::Alert(scancraft_ui::kit::AlertLevel::Error, text)) if text == crate::session_close::LIGHT_MAY_BE_ON),
+                "{stage:?}: the picture says it too"
+            );
+        }
+    }
+
+    /// Warnings review, scanner-7: the preview runs and the link fails for a moment. Disconnect
+    /// is pressed: the preview's stop fails (its warning replaces "Disconnecting…" in the status
+    /// line when PreviewStopped arrives), then the disconnect's own stop gets through. The light
+    /// is off and nothing is unconfirmed, so the status line must say "Disconnected", not keep
+    /// the warning.
+    #[test]
+    fn a_disconnect_whose_own_stop_got_through_replaces_the_stop_warning() {
+        let mut app = app();
+        app.close_window = true; // no live preview of its own after the connect
+        app.connect_mock();
+        pump_until(&mut app, "the connection", &|a| a.connection.is_some());
+        // The device and its stop report, for the disconnect's own stop below.
+        let conn = app.connection.as_ref().expect("connected");
+        let device = conn.device.clone();
+        let report = app.stops.report(conn);
+        // The sequence the review describes, driven event by event (the real disconnect task
+        // would race these): Disconnect is pressed, the status says "Disconnecting…".
+        app.connection = None;
+        app.say(Tone::Normal, DISCONNECTING);
+        // The preview's stop (asked by the disconnect) fails: PreviewStopped puts the warning
+        // into the status line, replacing "Disconnecting…".
+        app.stops.set_unconfirmed_for_test("SIM-SCAN-001", "Virtual Pro 3D (Virtual (simulated_scanner_0))");
+        let tx = app.dev_tx.clone();
+        app.rt.block_on(async move { tx.send(DeviceEvent::PreviewStopped).await.unwrap() });
+        app.poll_device_events();
+        assert!(app.status.contains("its light may still be on"), "the preview's stop failed: {}", app.status);
+        assert!(app.last_stop_warning.as_deref() == Some(app.status.as_str()), "the shown text is remembered");
+        // The disconnect's own stop gets through: the report clears the entry (a confirmed stop
+        // of the same scanner), and the Disconnected event arrives with no open stop.
+        app.rt.block_on(async move {
+            report.begin().done(device.lock().await.stop_preview().await);
+        });
+        assert!(!app.stops.unconfirmed(), "the disconnect's own stop got through");
+        // The Disconnected event arrives.
+        let tx = app.dev_tx.clone();
+        app.rt.block_on(async move { tx.send(DeviceEvent::Disconnected).await.unwrap() });
+        app.poll_device_events();
+        assert_eq!(app.status, "Disconnected", "the light is off; the warning must not stay: {}", app.status);
+        // A status that is something else entirely is left alone by a later Disconnected.
+        app.say(Tone::Normal, "Capture stopped · 1 234 points");
+        let tx = app.dev_tx.clone();
+        app.rt.block_on(async move { tx.send(DeviceEvent::Disconnected).await.unwrap() });
+        app.poll_device_events();
+        assert_eq!(app.status, "Capture stopped · 1 234 points", "an unrelated status stays: {}", app.status);
     }
 
     #[test]

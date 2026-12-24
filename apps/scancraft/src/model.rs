@@ -719,6 +719,9 @@ pub enum DeviceEvent {
     ConnectFailed(String),
     PreviewStarted(mpsc::Receiver<scancraft_core::PreviewFrame>),
     PreviewFailed(String),
+    /// The preview's stop task has ended (the stop's result is in `stops`): the status line says
+    /// an unconfirmed stop, which no other event reports for a preview.
+    PreviewStopped,
     ScanStarted(scancraft_driver::ScanFrames, ScanConfig, Box<CaptureStart>),
     ScanFailed(String),
     ScanStopped,

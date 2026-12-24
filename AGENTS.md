@@ -1029,3 +1029,28 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   unread passes it keeps, a late capture-record failure is a note not a failed save, and a save names
   kept files not brought along. Report: `docs/reports/2026-12-23-audit-fix-app.md` "Third review".
   App 864 passed, scancraft-io 86, Linux only.
+- 2026-12-24 (agent pool, branch `agent/j-20261224-120333-dc47`, run 6) — **Window-close review
+  fixed** (`217f9b5`, report §7): the scanner tests' window now runs as eframe 0.36.2 does
+  (logic then ui in one pass when visible, logic only when minimised, events cleared after each
+  pass, CancelClose honoured), which showed four faults the hand-set close requests hid: one
+  click on the idle app did nothing and left it shut down (the next close dropped unsaved passes
+  without asking), a minimised window's close was lost (only restored, no question), a quit after
+  a failed disconnect skipped the 'Check the Scanner' question, and a minimised app did not end
+  for an installer or a quit under way. Fixed in `logic`/`begin_quit`/`ui`; 8 new tests, each
+  failing without its fix (rule off: 12 of 21 scanner tests fail). App suite 726 passed. No
+  scanner, no Windows here.
+- 2026-12-24 (agent pool, branch `agent/j-20261224-120333-dc47`) — **Second review of the
+  start/stop/close fixes** (`docs/reports/2026-12-23-audit-fix-device.md` §6): the alert on every
+  stage and for a preview's stop, an unconfirmed stop belongs to its scanner, minimised-window
+  close and sleep holds, event-based sequence tests, the colour-stage cancel, the start-cancel
+  flag taken by every start, owed stops and failed closes returned as errors, the USB restart
+  lock, the connect's one more stop, a test for the disconnect wait, and the live-check list
+  rewritten. No scanner here; section 5 lists the live checks.
+- 2026-12-24 (agent pool, branch `agent/j-20261224-120333-dc47`, runs 8-10) — **Warnings review
+  fixed** (`docs/reports/2026-12-23-audit-fix-device.md` §8): live check 2 no longer runs beside
+  another program's capture; the driver's unconfirmed stops are keyed by serial, not address; a
+  stop warning belongs to its scanner (the "Disconnect" advice only for the connected one, another
+  scanner's open stop holds nothing back); a disconnect whose own stop got through replaces the
+  warning in the status line; a USB restart whose reboot write is refused is an error; the driver
+  tests need no `sleep`; the light alert ends with a "Scanner Is Off" action and hides no progress
+  pill. No scanner, no Windows here.

@@ -32,7 +32,7 @@ fn cases() -> Vec<(LightSource, TrackingMode, bool)> {
 /// The connected device on `fake`, with a colour calibration; over `usb` its control link is the
 /// USB shell on a fake extension unit and HID interface (the media stream stays the fake's).
 fn device(rt: &tokio::runtime::Runtime, fake: &FakeScanner, usb: bool) -> RevopointDevice {
-    let mut dev = rt.block_on(RevopointDevice::new_wifi(&fake.addr, "D00000000B0S00E1B".into())).expect("the fake scanner connects");
+    let mut dev = rt.block_on(RevopointDevice::new_wifi(&fake.addr, test_serial(&fake.addr))).expect("the fake scanner connects");
     let mut calibration = Arc::into_inner(streams::test_link::calibration()).unwrap();
     calibration.color = Some(Arc::new(scancraft_core::ColorCamera {
         width: 640,
@@ -100,6 +100,24 @@ fn order_ends(lines: &mut Sent) {
     near.iter_mut().zip(named).for_each(|(line, what)| line.1 = what);
 }
 
+
+/// Waits until the fake's log has taken no new note for one poll interval (2 ms), at most 20 s:
+/// every note that was in flight has landed. This replaces a fixed sleep, which a loaded machine
+/// outlasts (a late note then fell into the next step's section and broke the comparison).
+fn wait_quiet(fake: &FakeScanner, title: &str) {
+    let t = Instant::now();
+    let mut seen = fake.since(0).len();
+    loop {
+        std::thread::sleep(Duration::from_millis(2));
+        let now = fake.since(0).len();
+        if now == seen {
+            return;
+        }
+        seen = now;
+        assert!(t.elapsed() < Duration::from_secs(20), "{title}: the fake's log never went quiet");
+    }
+}
+
 /// Preview, stop, scan, stop, preview again, a scan started over it, stop: one case.
 fn run_case(light: LightSource, tracking: TrackingMode, color_texture: bool, usb: bool) -> Vec<(String, Sent)> {
     let fake = FakeScanner::start(Duration::from_millis(900), Duration::from_millis(40), jpeg_like_packet(), color_packet());
@@ -111,10 +129,19 @@ fn run_case(light: LightSource, tracking: TrackingMode, color_texture: bool, usb
     let mut out = Vec::new();
     let mut frames: Vec<scancraft_driver::ScanFrames> = Vec::new();
     let mut previews = Vec::new();
+    // The connect above can still have notes in flight (the IMU status query of a Wi-Fi connect
+    // answers late); the first `from` must be after them.
+    wait_quiet(&fake, &title);
     for step in ["preview", "stop preview", "scan", "stop scan", "preview again", "scan over the preview", "stop scan again"] {
-        std::thread::sleep(Duration::from_millis(60));
+        let starting = !step.starts_with("stop");
+        // Wait for the events, not for a time (fixed sleeps made this flaky on a loaded machine:
+        // a late note fell into the next step's section). `from` is taken only once the log has
+        // been quiet for a poll interval, so every note of the step before is already in it.
+        wait_quiet(&fake, &title);
         let from = fake.now();
-        std::thread::sleep(Duration::from_millis(2));
+        // The streams open when the step begins: a stop closes them all, and a start over a
+        // running preview closes them too; their CLOSED notes must land in this step's section.
+        let open_at_from = fake.open();
         rt.block_on(async {
             match step {
                 "preview" | "preview again" => previews.push(dev.start_preview().await.expect("the preview starts")),
@@ -123,11 +150,23 @@ fn run_case(light: LightSource, tracking: TrackingMode, color_texture: bool, usb
                 _ => dev.stop_scan().await.expect("the scan stops"),
             }
         });
-        // The media stream of the colour camera opens a moment after the start has returned.
+        // Wait for the notes, not for the counters: the fake decrements its open count just
+        // before it pushes the CLOSED note, so `open() == 0` can still precede the note (under
+        // load, by enough to fall into the next step's section). Every stream open when the step
+        // began must have its CLOSED note here; after a start, the colour camera's OPEN note too
+        // when this start opened one (`color_task`), which comes a moment after the start has
+        // returned.
         let settle = Instant::now();
-        while settle.elapsed() < Duration::from_millis(80) || (step.starts_with("stop") && fake.open() > 0) {
-            assert!(settle.elapsed() < Duration::from_secs(20), "{title}, {step}: a stream is still open");
-            std::thread::sleep(Duration::from_millis(5));
+        loop {
+            let entries = fake.since(from);
+            let closed = entries.iter().filter(|e| e.what.contains(crate::fake_http::CLOSED)).count();
+            let color_open = entries.iter().any(|e| e.what.contains(crate::fake_http::OPEN) && e.what.contains("camera_id=50"));
+            let done = closed >= open_at_from && (!starting || dev.color_task.is_none() || color_open);
+            if done {
+                break;
+            }
+            assert!(settle.elapsed() < Duration::from_secs(20), "{title}, {step}: the streams did not settle\n{}", fake.text(from));
+            std::thread::sleep(Duration::from_millis(2));
         }
         out.push((format!("{title} · {step}"), sent(fake.since(from), from)));
     }
@@ -232,4 +271,51 @@ fn run_all(runs: Vec<(LightSource, TrackingMode, bool, bool)>) -> Vec<Vec<(Strin
 /// A scanner lock of its own for `dev`.
 fn isolate(dev: &mut RevopointDevice, addr: &str) {
     dev.lock_path = crate::scanner_lock::test_lock_path(addr);
+}
+
+/// Second review, finding 6: a Stop during the colour stage of a start (USB Hybrid + Color)
+/// used to be ignored — three more messages went out — and the colour stream could open after
+/// `close_stream_all` and be cut without a close. Now the cancel is checked before each message
+/// of that stage and before the colour stream opens, and a stream that did open is closed in
+/// order (the stop's `close_stream_all` while it is still held).
+#[test]
+fn a_stop_during_the_colour_stage_sends_nothing_more_and_closes_what_opened() {
+    let fake = FakeScanner::start(Duration::from_millis(10), Duration::from_millis(40), jpeg_like_packet(), color_packet());
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let mut dev = device(&rt, &fake, true);
+    isolate(&mut dev, &fake.addr);
+    let config = ScanConfig { light: LightSource::HybridHd, tracking: TrackingMode::Color, ..Default::default() };
+    let cancel = Arc::new(AtomicBool::new(false));
+    dev.set_start_cancel(Some(cancel.clone()));
+    // The start runs on its own thread; the test sets the flag once the colour camera's stream
+    // has opened (the last thing the colour stage does before its three messages).
+    let started = std::thread::spawn(move || rt.block_on(dev.start_scan(&config)));
+    let opened = Instant::now();
+    loop {
+        if fake.since(0).iter().any(|e| e.what.contains(crate::fake_http::OPEN) && e.what.contains("camera_id=50")) {
+            break;
+        }
+        assert!(opened.elapsed() < Duration::from_secs(60), "the colour stream never opened\n{}", fake.text(0));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    cancel.store(true, Ordering::SeqCst);
+    let from = fake.now();
+    let err = started.join().expect("the start task ran").expect_err("the start is called off").to_string();
+    assert!(err.contains("the start was stopped"), "{err}");
+    // Give every in-flight note time to land, then look at what went out after the flag was set.
+    std::thread::sleep(Duration::from_millis(300));
+    let after = fake.since(from);
+    let text = after.iter().map(|e| e.what.clone()).collect::<Vec<_>>().join("\n");
+    // No message of the colour stage after the cancel: not the white fill, not the trigger, not
+    // the projector gate. (The stop sequence of the given-up start is allowed and wanted.)
+    for message in ["0xb03%201", "0xb02%200", "0xb12%20255", "0x481", "0xb04%201"] {
+        assert!(!text.contains(message), "{message} went out after the cancel:\n{text}");
+    }
+    // The colour stream that did open is closed in order: its CLOSED note comes after the stop's
+    // close_stream_all, which was sent while it was still held (open count >= 1).
+    let close = after.iter().position(|e| e.what.contains("close_stream_all")).expect("the stop closes the streams");
+    assert!(after[..=close].iter().any(|e| e.open >= 1), "close_stream_all was not sent with a stream held:\n{text}");
+    let closed = after.iter().position(|e| e.what.contains(crate::fake_http::CLOSED) && e.what.contains("camera_id=50")).expect("the colour stream is closed");
+    assert!(closed > close, "the colour stream was cut before close_stream_all:\n{text}");
+    assert!(fake.wait_closed(Duration::from_secs(5)), "a stream is left open:\n{}", fake.text(0));
 }
