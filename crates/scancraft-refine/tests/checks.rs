@@ -748,6 +748,29 @@ fn a_right_group_is_not_set_aside_for_the_main_parts_own_drift() {
         report.decision,
         report.groups
     );
+    // Nor if the main part jumped half-way and the group was stored against the frames before the
+    // jump, whether or not the main part's own better places can be proven.
+    let (truth, frames) = pass_with(Camera::FULL, &bracket(), places(), |i| {
+        turned(if (13..26).contains(&i) { 10.0 } else { 0.0 })
+    });
+    let report = check(&frames, &Settings::default());
+    assert!(report.moved && report.set_aside.iter().all(|a| !a));
+    assert!(worst(&report.apply(&frames), &truth).0 < 0.5);
+    let nothing_proves = Settings {
+        gain_median: 0.0,
+        gain_p95_alone: 0.0,
+        ..Settings::default()
+    };
+    let report = check(&frames, &nothing_proves);
+    assert!(!report.moved && report.set_aside.iter().all(|a| !a));
+    assert!(
+        report
+            .groups
+            .iter()
+            .any(|g| matches!(&g.verdict, Verdict::NotChecked(why) if why.contains("had drifted"))),
+        "{:?}",
+        report.groups
+    );
     // The same group where it does not belong is.
     let (_, frames) = pass_with(Camera::FULL, &bracket(), places(), |i| {
         turned(if i < 26 { 0.0 } else { 180.0 })

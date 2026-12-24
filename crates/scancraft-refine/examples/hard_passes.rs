@@ -106,6 +106,16 @@ fn cases(seed: u64) -> Vec<Case> {
                 truth(),
                 &mut |i| turned(if i == 0 { 3.0 } else { 0.0 }),
             );
+            // The first side jumps half-way; the other was stored against its first half. Only where
+            // the two share surface (a gap of 31 or 187 degrees) can that be told; elsewhere the
+            // other side follows the frame before it, which is wrong here.
+            add(
+                format!("gap {deg:.0} half-way 10{tag}"),
+                part,
+                camera,
+                truth(),
+                &mut |i| turned(if (13..26).contains(&i) { 10.0 } else { 0.0 }),
+            );
         }
     }
     // A few frames from each of a few sides.

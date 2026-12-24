@@ -341,7 +341,10 @@ impl Pass<'_> {
 
     /// Where the group `part` may stand when the main part stands at `poses`, the likeliest place
     /// first. The tracker placed the group by the frames it knew, and which of them counted most is
-    /// not stored: the one that shares most surface, or its neighbours in time.
+    /// not stored: the one that shares most surface, its neighbours in time, or one that stays where
+    /// it is (the main part may have jumped just before the group). If they share no surface at all,
+    /// nothing tells these apart: then it follows the frame before it, as the tracker cannot have
+    /// placed it by surface it did not see.
     fn places(&self, part: &[usize], main: &[usize], poses: &[Pose], usual: &Usual) -> Vec<Place> {
         let seen = spread(part, 12);
         let shared: Vec<f64> = main
@@ -361,7 +364,8 @@ impl Pass<'_> {
             .filter(|&k| shared[k] >= self.s.min_overlap)
             .max_by(|&a, &b| shared[a].total_cmp(&shared[b]).then(b.cmp(&a)));
         let after = main.partition_point(|&m| m < part[0]);
-        let nearest = [most, after.checked_sub(1), Some(after)];
+        let stays = main.iter().position(|&m| poses[m] == self.poses[m]);
+        let nearest = [most, after.checked_sub(1), Some(after), stays];
         let middle = part[part.len() / 2];
         let mut places: Vec<Place> = Vec::new();
         for from in nearest
