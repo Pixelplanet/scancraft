@@ -374,3 +374,39 @@ fn moving_or_scaling_a_pass_says_that_it_deletes_the_merged_model() {
         assert_eq!(results(&app), (true, false));
     }
 }
+
+// ------------------------------------------------------------------ rank 8: export files
+
+#[test]
+fn a_point_cloud_and_a_mesh_have_their_own_file_names() {
+    let mut app = with_results();
+    app.project.name = "Bracket".into();
+    app.set_export_format(ExportFormat::PlyMesh);
+    app.refresh_export_defaults();
+    let mesh = app.export_target();
+    app.settings.export_format_chosen = true;
+    app.set_export_format(ExportFormat::PlyCloud);
+    app.refresh_export_defaults();
+    let cloud = app.export_target();
+    assert_ne!(cloud, mesh, "the second export replaces the first");
+    assert_eq!((cloud.file_name().unwrap().to_str(), mesh.file_name().unwrap().to_str()), (Some("Bracket points.ply"), Some("Bracket.ply")));
+}
+
+#[test]
+fn the_export_card_says_when_it_replaces_a_file() {
+    let dir = temp_dir("export-replaces");
+    let mut app = with_results();
+    app.settings.export_format_chosen = true;
+    app.set_export_format(ExportFormat::PlyCloud);
+    app.settings.export_path = dir.join("cloud.ply").display().to_string();
+    app.settings.export_path_chosen = true;
+    let tool = Tool::Export(ExportFormat::PlyCloud);
+    let text = card(&mut app, tool);
+    assert!(!text.contains("Replaces"), "{text}");
+    app.run_tool(tool);
+    finish_job(&mut app);
+    assert!(dir.join("cloud.ply").exists(), "{}", app.status);
+    let text = card(&mut app, tool);
+    assert!(text.contains("Replaces the existing file"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

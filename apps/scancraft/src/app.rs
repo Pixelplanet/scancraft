@@ -4309,11 +4309,12 @@ impl ScanCraftApp {
         self.settings.export_path = format!("{}.{}", stem.display(), format.extension());
     }
 
-    /// The project's name as a file name, with the extension of `format`.
+    /// The project's name as a file name, with the extension of `format`; a point cloud's says so
+    /// ("Part points.ply"), so that it does not replace the mesh saved as PLY.
     pub fn export_default_name(&self, format: ExportFormat) -> String {
         let stem: String = self.project.name.trim().chars().map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { '_' } else { c }).collect();
         let stem = stem.trim_matches(|c: char| c == '.' || c == ' ');
-        format!("{}.{}", if stem.is_empty() { "scan" } else { stem }, format.extension())
+        format!("{}{}.{}", if stem.is_empty() { "scan" } else { stem }, if format.needs_mesh() { "" } else { " points" }, format.extension())
     }
 
     /// Where a relative export file name goes: the saved project's folder (next to a bundle),

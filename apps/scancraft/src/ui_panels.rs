@@ -1721,7 +1721,11 @@ fn export_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     if app.mesh.is_some() && !app.settings.export_format.needs_mesh() {
         kit::note(ui, "The mesh is not in this export. Choose a mesh format (STL, OBJ, PLY) to export it.");
     }
-    kit::note(ui, &format!("Saves to {}", app.export_target().display()));
+    let target = app.export_target();
+    if target.is_file() {
+        kit::status_line(ui, "Replaces the existing file", Tokens::get().warning);
+    }
+    kit::note(ui, &format!("Saves to {}", target.display()));
 }
 
 /// The tool card's body when no tool is open: the Connect stage's scanner card, the Scan stage's
