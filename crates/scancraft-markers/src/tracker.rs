@@ -522,6 +522,20 @@ pub struct MarkerTracker {
     weak_turn: Option<WeakTurn>,
     /// Turntable passes: frames the first map waited for enough markers in the zones it may take.
     first_frame_waits: u32,
+    /// Phase 1 only (Global Marker map captures and Build, `record_observations`): map entries a
+    /// frame contradicted while the other markers agreed, with the observations of those frames.
+    /// An entry contradicted several frames in a row is placed again from them
+    /// ([`repair_contradicted`]).
+    contradicted: std::collections::HashMap<u32, Contradiction>,
+}
+
+/// One map entry's run of contradicting frames (phase 1 map repair).
+#[derive(Default)]
+struct Contradiction {
+    /// Consecutive frames that contradicted this entry while the other markers agreed.
+    count: u32,
+    /// The frame's observation of the entry (fit pose, position in the sensor frame), newest last.
+    obs: Vec<(Transform, Vec3)>,
 }
 
 /// Angular travel between independent fits of the same weak marker group.
@@ -799,6 +813,7 @@ impl MarkerTracker {
             two_set_bits: 0,
             weak_turn: None,
             first_frame_waits: 0,
+            contradicted: std::collections::HashMap::new(),
         }
     }
 
@@ -1322,6 +1337,17 @@ impl MarkerTracker {
         let world = map.positions();
         self.report.inliers = m.inliers();
         self.report.rms_mm = m.rms_mm;
+        // Phase 1 map repair: an entry contradicted several frames in a row while the other
+        // markers agree is placed again from those frames' observations. The pose hint of this
+        // frame is not changed by it - no worse fit is accepted to lose fewer frames.
+        repair_contradicted(
+            &self.config,
+            &mut self.contradicted,
+            &mut map,
+            &positions,
+            &world,
+            &m,
+        );
         let off = |g: &Transform, frames: u64| {
             m.transform.translation.distance(g.translation) > self.config.matching.guess_gate_mm * frames as f32
                 || rotation_delta(&m.transform, g).to_degrees() > self.config.reloc_max_turn_deg * frames as f32
@@ -1543,6 +1569,123 @@ impl MarkerTracker {
         drop(map);
         self.mark_tracking(&m.pairs, &map_ids);
         Some(PoseHint { pose: m.transform, kind })
+    }
+}
+
+/// Consecutive frames that must contradict a map entry (while the other markers agree) before
+/// phase 1 places it again from those frames' observations
+/// ([`repair_contradicted`]). Three: one bad measurement or one bad pose must not
+/// move an entry, a run of frames must.
+const CONTRADICTION_FRAMES: u32 = 3;
+
+/// Phase 1 map repair (Global Marker map captures and Build, `record_observations`; never
+/// ordinary Marker tracking): an entry that several frames in a row contradict while the
+/// other markers agree is placed again from those frames' observations.
+///
+/// The cause (measured on the simulator, `examples/marker_map_capture --diag`, 2026-12-24): a
+/// sticker entered off its place keeps every fit that sees it above `fixed_max_rms_mm`, so
+/// those frames get only a `Prior`, the map does not grow on them (`grow_max_rms_mm`), and
+/// the entry is never corrected - runs of 28+ lost frames until the end refinement.
+///
+/// A pair contradicts its entry when the best consistent subset of the frame's pairs (found by
+/// refitting on the best n-k pairs for k = 1..=3) leaves it out: the other markers agree without
+/// it. The fit's own residuals cannot show this - the fit compromises between good and bad
+/// entries and raises every residual (measured on the simulator, 2026-12-24). An entry in the
+/// consistent subset clears its run. At [`CONTRADICTION_FRAMES`] consecutive contradictions the
+/// entry is placed at the mean of the contradicting frames' observations mapped by their refit
+/// poses - poses anchored by the agreeing majority, so the re-placement lands within a fraction
+/// of a millimetre of the truth instead of the millimetres the entry was off. The pose hint logic
+/// is untouched: this changes the map, never the acceptance of a fit.
+fn repair_contradicted(
+    config: &MarkerTrackerConfig,
+    contradicted: &mut std::collections::HashMap<u32, Contradiction>,
+    map: &mut MarkerMap,
+    positions: &[Vec3],
+    world: &[Vec3],
+    m: &RigidMatch,
+) {
+    if !config.record_observations || m.pairs.is_empty() {
+        return;
+    }
+    let limit = config.fixed_max_rms_mm;
+    // Fast path: a good fit contradicts nothing.
+    if m.rms_mm <= limit {
+        contradicted.clear();
+        return;
+    }
+    let n = m.pairs.len();
+    let residuals: Vec<f32> = m
+        .pairs
+        .iter()
+        .map(|&(s, t)| m.transform.transform_point3(positions[s]).distance(world[t]))
+        .collect();
+    // Worst first.
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| residuals[b].total_cmp(&residuals[a]));
+    // The fit compromises between good and bad entries, which raises every residual; looking at
+    // the fit's own residuals cannot separate one or two bad entries from the rest (measured on
+    // the simulator: two entries 2-3.5 mm off leave the others at 0.5-0.8 mm, above the noise
+    // but below any fixed gap). So refit on the best n-k pairs for k = 1..=3 and check whether
+    // that subset alone is consistent. The refit transform also anchors the stored observation,
+    // so the re-placement lands at the true position rather than at the compromised fit.
+    let max_k = 3.min(n.saturating_sub(config.fixed_min_inliers));
+    let mut bad: Vec<(u32, Transform, Vec3)> = Vec::new();
+    let mut good_ids: Vec<u32> = Vec::new();
+    'outer: for k in 1..=max_k {
+        let keep = &order[k..];
+        let src: Vec<Vec3> = keep.iter().map(|&pi| positions[m.pairs[pi].0]).collect();
+        let tgt: Vec<Vec3> = keep.iter().map(|&pi| world[m.pairs[pi].1]).collect();
+        let Some((q, t)) = scancraft_slam::kabsch::kabsch_align(&src, &tgt) else { continue };
+        let tf = Transform::from_rotation_translation(q, t);
+        let rms = (keep
+            .iter()
+            .map(|&pi| {
+                let (s, tt) = m.pairs[pi];
+                tf.transform_point3(positions[s]).distance_squared(world[tt])
+            })
+            .sum::<f32>()
+            / keep.len() as f32)
+            .sqrt();
+        if rms > limit {
+            continue;
+        }
+        // The worst k pairs contradict their entries; the rest are consistent.
+        for &pi in &order[..k] {
+            let (s, tt) = m.pairs[pi];
+            bad.push((map.markers[tt].id, tf, positions[s]));
+        }
+        for &pi in keep {
+            good_ids.push(map.markers[m.pairs[pi].1].id);
+        }
+        break 'outer;
+    }
+    if bad.is_empty() {
+        // No consistent subset found: the fit itself is suspect (wrong pose), not any single
+        // entry. Do not clear runs on an unclear frame, but do not extend them either.
+        return;
+    }
+    for id in good_ids {
+        contradicted.remove(&id);
+    }
+    for (id, tf, pos) in bad {
+        let entry = contradicted.entry(id).or_default();
+        entry.count += 1;
+        entry.obs.push((tf, pos));
+        if entry.obs.len() > 8 {
+            entry.obs.remove(0);
+        }
+        if entry.count >= CONTRADICTION_FRAMES && entry.obs.len() >= 2 {
+            let mean = entry.obs.iter().map(|(p, q)| p.transform_point3(*q)).sum::<Vec3>() / entry.obs.len() as f32;
+            if let Some(mk) = map.markers.iter_mut().find(|mk| mk.id == id) {
+                let shift = mk.pos().distance(mean);
+                mk.position = mean.to_array();
+                log::info!(
+                    "marker tracking: map entry {id} contradicted {} frames in a row while the others agree: placed again from its last observations (shift {shift:.2} mm)",
+                    entry.count
+                );
+            }
+            contradicted.remove(&id);
+        }
     }
 }
 
@@ -2923,6 +3066,85 @@ pub(crate) mod tests {
         assert_eq!(ar, real_stickers.len() * frames.len(), "exact real-sticker right detections");
         assert_eq!(at, real_stickers.len() * frames.len(), "exact real-sticker triangulations");
         assert!(aerr < 0.5, "pose error {aerr:.3} mm");
+    }
+
+    /// Phase 1 map repair ([`repair_contradicted`]): an entry placed off its sticker, contradicted
+    /// by several frames in a row while the other markers agree, is placed again from those
+    /// frames' observations. Drives `repair_contradicted` directly with synthetic fits: five
+    /// markers agree at the noise level, one entry is 3 mm off and contradicts in every frame.
+    #[test]
+    fn a_contradicted_map_entry_is_placed_again_from_its_observations() {
+        // World stickers: five good ones plus the true position of the bad entry.
+        let world: Vec<Vec3> = (0..6).map(|i| Vec3::new(30.0 * i as f32, 200.0 + 10.0 * i as f32, 5.0 * i as f32)).collect();
+        // The map has all six, but entry 5 sits 3 mm off its sticker.
+        let mut map = MarkerMap::new();
+        for (i, &p) in world.iter().enumerate() {
+            let placed = if i == 5 { p + Vec3::new(3.0, 0.0, 0.0) } else { p };
+            map.add(placed, 2.0);
+        }
+        let cfg = MarkerTrackerConfig { record_observations: true, ..Default::default() };
+        let mut contradicted = std::collections::HashMap::new();
+
+        // Each frame: the sensor moved, the five good markers fit perfectly, the bad entry is
+        // 3 mm off under the fit. The fit transform is the truth (the good majority anchors it).
+        for frame in 0..5u64 {
+            let truth = Transform::from_rotation_translation(
+                glam::Quat::from_rotation_z(0.01 * frame as f32),
+                Vec3::new(2.0 * frame as f32, 0.0, 0.0),
+            );
+            let inv = truth.inverse();
+            // Sensor-frame positions of the six stickers.
+            let positions: Vec<Vec3> = world.iter().map(|&p| inv.transform_point3(p)).collect();
+            // Pairs: all six sources matched to their map entries. The fit transform is the
+            // truth (anchored by the five good markers); under it the bad entry's residual is 3 mm.
+            let pairs: Vec<(usize, usize)> = (0..6).map(|i| (i, i)).collect();
+            // RMS over all six pairs under the truth: five at ~0, one at 3 mm.
+            let rms = ((5.0 * 0.01f32.powi(2) + 3.0f32.powi(2)) / 6.0).sqrt();
+            let m = RigidMatch { transform: truth, pairs, rms_mm: rms };
+            let world_positions = map.positions();
+            repair_contradicted(&cfg, &mut contradicted, &mut map, &positions, &world_positions, &m);
+        }
+
+        // After 3+ contradictions the entry was placed again from the observations: each frame
+        // observed the sticker at its true sensor position, mapped back by the true pose, so the
+        // mean lands on the true sticker position.
+        let entry5 = map.get(5).expect("entry 5");
+        let err = entry5.pos().distance(world[5]);
+        assert!(err < 0.5, "entry 5 is {err:.2} mm from its sticker after the repair (was 3.00 mm off)");
+        // The good entries were never touched.
+        for i in 0..5u32 {
+            let e = map.get(i).expect("good entry");
+            assert!(e.pos().distance(world[i as usize]) < 0.01, "good entry {i} moved");
+        }
+    }
+
+    /// The repair does not fire for ordinary Marker tracking (`record_observations` false):
+    /// the same contradicting frames leave the map untouched.
+    #[test]
+    fn the_repair_is_phase_1_only() {
+        let world: Vec<Vec3> = (0..6).map(|i| Vec3::new(30.0 * i as f32, 200.0 + 10.0 * i as f32, 5.0 * i as f32)).collect();
+        let mut map = MarkerMap::new();
+        for (i, &p) in world.iter().enumerate() {
+            let placed = if i == 5 { p + Vec3::new(3.0, 0.0, 0.0) } else { p };
+            map.add(placed, 2.0);
+        }
+        let cfg = MarkerTrackerConfig { record_observations: false, ..Default::default() };
+        let mut contradicted = std::collections::HashMap::new();
+        for frame in 0..5u64 {
+            let truth = Transform::from_rotation_translation(
+                glam::Quat::from_rotation_z(0.01 * frame as f32),
+                Vec3::new(2.0 * frame as f32, 0.0, 0.0),
+            );
+            let inv = truth.inverse();
+            let positions: Vec<Vec3> = world.iter().map(|&p| inv.transform_point3(p)).collect();
+            let pairs: Vec<(usize, usize)> = (0..6).map(|i| (i, i)).collect();
+            let rms = ((5.0 * 0.01f32.powi(2) + 3.0f32.powi(2)) / 6.0).sqrt();
+            let m = RigidMatch { transform: truth, pairs, rms_mm: rms };
+            let world_positions = map.positions();
+            repair_contradicted(&cfg, &mut contradicted, &mut map, &positions, &world_positions, &m);
+        }
+        let entry5 = map.get(5).expect("entry 5");
+        assert!((entry5.pos().distance(world[5]) - 3.0).abs() < 0.01, "entry 5 moved without record_observations");
     }
 
     /// Cost of the two-set search on large maps (`TwoSetLimits`).
