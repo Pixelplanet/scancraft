@@ -1030,9 +1030,6 @@ fn observability(
 /// Project a linearised update (rotation vector about the pivot, translation) onto the held
 /// directions of `obs`, in the scaled space. Unheld directions are left at zero.
 fn project_held(x: [f64; 6], obs: &Observability) -> [f64; 6] {
-    if obs.held.is_empty() {
-        return x;
-    }
     let scale = obs.scale_mm as f64;
     let mut xs = [0f64; 6];
     for i in 0..6 {
@@ -1898,4 +1895,20 @@ fn eigenvector(a: [[f64; 3]; 3], l: f64) -> Vec3 {
         .max_by(|x, y| x.length_squared().total_cmp(&y.length_squared()))
         .unwrap_or(glam::DVec3::Z);
     best.try_normalize().unwrap_or(glam::DVec3::Z).as_vec3()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_held_direction_projects_an_update_to_zero() {
+        let obs = Observability {
+            pivot: Vec3::ZERO,
+            scale_mm: 10.0,
+            held: Vec::new(),
+            axis_std: [f32::INFINITY; 6],
+        };
+        assert_eq!(project_held([1.0; 6], &obs), [0.0; 6]);
+    }
 }
