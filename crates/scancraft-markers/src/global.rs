@@ -47,27 +47,45 @@ pub struct RefineReport {
 pub const JOIN_CANDIDATE_MM: f32 = 12.0;
 /// The diameters of two entries of the same sticker agree within this factor.
 pub const JOIN_DIAMETER_RATIO: f32 = 1.5;
-/// At most this many trial refinements in one [`join_doubles`] call.
-pub const JOIN_MAX_TRIALS: usize = 20;
-/// A trial join is accepted when the refined RMS of the observations that see either entry stays
-/// under this many times the RMS of the plain refinement over the same observations (the noise
-/// level), and under [`JOIN_ABS_MAX_MM`] mm absolutely. Measured on synthetic maps (unit test
-/// `join_trial_rms_separates_doubles_from_neighbours`): true doubles joined at 0.05 / 0.15 mm
-/// observation noise refine to 0.05-0.2 mm, real neighbours 8 / 10 / 12 mm apart tied to common
-/// markers jump to 0.7-4 mm, so the factor 3 with the 0.6 mm absolute cap separates them; when a
-/// trial cannot be told either way it is refused (two entries kept).
-pub const JOIN_RMS_FACTOR: f32 = 3.0;
-/// Absolute cap of the accepted trial RMS, mm (above any plausible measurement noise).
-pub const JOIN_ABS_MAX_MM: f32 = 0.6;
-
-/// Which observations a trial refinement runs on: the frames that see one of the two entries,
-/// plus the frames that see a marker near either entry (within [`JOIN_NEIGHBOUR_MM`]), which tie
-/// the pair to the rest of the map - without them a wrong join of two real neighbours would look
-/// as good as a right one, because nothing contradicts it.
-const JOIN_NEIGHBOUR_MM: f32 = 30.0;
-/// At least this many map entries in a trial subset (the nearest to the pair), so the pair stays
-/// tied to common markers even in a sparse map.
-const JOIN_MIN_CONTEXT: usize = 6;
+/// Case 1 (review map-code-5): the frames of both entries share at least this many OTHER
+/// stickers (seen in at least one frame of each entry, not counting the pair itself). With the
+/// common stickers tying both entries to the same frames, the once-refined map already decides:
+/// two entries of one sticker lie within the noise of each other, two real stickers do not.
+pub const JOIN_CASE1_SHARED_MIN: usize = 3;
+/// Case 1: the two entries join when they lie within this many times the baseline refinement's
+/// residual RMS of each other, and within [`JOIN_CASE1_ABS_MAX_MM`] mm absolutely. Measured on
+/// the join test scenes (unit test `join_decision_separates_doubles_from_neighbours`): true
+/// doubles refine to 0.02-0.3 mm apart, real neighbours 8 / 10 / 12 mm apart stay 7.9-12 mm
+/// apart, so the factor 6 with the 1.0 mm cap separates them; when it cannot be told, two
+/// entries are kept.
+pub const JOIN_CASE1_RMS_FACTOR: f32 = 6.0;
+/// Absolute cap of the case-1 entry distance, mm.
+pub const JOIN_CASE1_ABS_MAX_MM: f32 = 1.0;
+/// Case 2 (review map-code-5): a loop closure whose re-entered stickers are the only link
+/// between their frames has no common stickers, so case 1 cannot decide. All candidate pairs
+/// are then tested TOGETHER, and only when there are at least this many: with a single pair the
+/// same trial wrongly joins stickers on the two faces of a plate (second reader: 10 of 10
+/// maps), with three or more the joint refinement exposes a wrong pair.
+pub const JOIN_CASE2_MIN_PAIRS: usize = 3;
+/// Cap on the refinement rounds of one case-2 trial. The refinement without outlier rejection
+/// converges slowly (the second reader measured ~17 ms per round for 6000 frames in the app's
+/// event loop), so the rounds are capped.
+pub const JOIN_CASE2_MAX_ROUNDS: usize = 25;
+/// Cap on the drop-the-worst-pair repeats of one case-2 trial.
+pub const JOIN_CASE2_MAX_DROPS: usize = 8;
+/// Case 2 acceptance: the joint refinement without outlier rejection must bring the RMS back to
+/// this many times the baseline refinement's residual RMS, and under [`JOIN_CASE2_ABS_MAX_MM`]
+/// mm absolutely, and both sides of every pair must lie on the joined place within
+/// [`JOIN_CASE2_SIDE_MM`] mm (their observation means, mapped by the refined poses, must
+/// agree). Measured on the drifted-loop and plate scenes (unit test
+/// `join_decision_separates_doubles_from_neighbours`): joined drifted doubles refine to
+/// 0.05-0.4 mm RMS with both sides within 0.1-0.5 mm, stickers on the two faces of a plate stay
+/// at half the plate thickness on both checks.
+pub const JOIN_CASE2_RMS_FACTOR: f32 = 6.0;
+/// Absolute cap of the accepted case-2 trial RMS, mm.
+pub const JOIN_CASE2_ABS_MAX_MM: f32 = 0.6;
+/// Absolute cap of the case-2 side distance (both sides of a pair on the joined place), mm.
+pub const JOIN_CASE2_SIDE_MM: f32 = 1.0;
 
 /// One candidate pair of map entries that might be the same sticker twice.
 #[derive(Debug, Clone, Copy)]
@@ -88,92 +106,201 @@ struct Candidate {
 /// a new id (the 2026-12-09 report §4.3: two ids 3.7 mm apart; the tracker adds a new entry only
 /// beyond `merge_mm` = 5 mm, so doubles can stand 5-12 mm apart), and the refinement cannot join
 /// two ids or close the loop. Distance alone cannot tell a double from two real neighbours 8 mm
-/// apart, so a **trial** decides:
+/// apart, so two cases decide (review map-code-5, the second reader's proposal):
 ///
 /// 1. the map is refined once without joining (the recorded poses of a drifted capture are off,
-///    and a trial on them cannot tell a double from two neighbours);
-/// 2. candidates are pairs up to [`JOIN_CANDIDATE_MM`] apart, diameters within
-///    [`JOIN_DIAMETER_RATIO`], never seen together in one frame (also not through a group already
-///    joined), nearest first, at most [`JOIN_MAX_TRIALS`] trials;
-/// 3. for each candidate a copy with the pair joined (observations re-pointed, one observation
-///    per sticker and frame) is refined over the frames that see either entry or a marker near
-///    them; the join is accepted when that RMS stays at the noise level ( [`JOIN_RMS_FACTOR`] x
-///    the baseline RMS over the same observations, and under [`JOIN_ABS_MAX_MM`] mm): real
-///    neighbours tied to common markers make the RMS jump, a drifted double does not. When it
-///    cannot be told, two entries are kept.
+///    and a decision on them cannot tell a double from two neighbours);
+/// 2. **case 1** — the frames of both entries share at least [`JOIN_CASE1_SHARED_MIN`] other
+///    stickers: the common stickers tie both entries to the same frames, so the once-refined map
+///    already decides. The pair joins when the two entries lie within the noise of each other
+///    ([`JOIN_CASE1_RMS_FACTOR`] x the baseline residual RMS, capped at
+///    [`JOIN_CASE1_ABS_MAX_MM`] mm);
+/// 3. **case 2** — otherwise (a loop closure whose re-entered stickers are the only link between
+///    their frames): all remaining candidate pairs are tested TOGETHER, only when there are at
+///    least [`JOIN_CASE2_MIN_PAIRS`] (with a single pair the trial wrongly joins stickers on the
+///    two faces of a plate). The pairs are joined on a copy, the whole map is refined WITHOUT
+///    outlier rejection until it converges (capped at [`JOIN_CASE2_MAX_ROUNDS`] rounds — a wrong
+///    join cannot look good by throwing its contradicting observations out), and the join is
+///    accepted when the RMS is back at the noise level and both sides of every pair lie on the
+///    joined place; if not, the worst pair is dropped and the trial repeats (capped at
+///    [`JOIN_CASE2_MAX_DROPS`] drops).
 ///
-/// Accepted joins are applied to the real map and frames (the kept entry of a group is the one
-/// with the most observations, then the lowest id; every member points at it), and the caller
-/// refines the joined map once more. Returns the number of joins. `frames` are the recorded
-/// observations (they may name markers the map no longer holds; those are ignored).
+/// Candidates are pairs up to [`JOIN_CANDIDATE_MM`] apart, diameters within
+/// [`JOIN_DIAMETER_RATIO`], never seen together in one frame (also not through a group already
+/// joined). Accepted joins are applied to the real map and frames (the kept entry of a group is
+/// the one with the most observations, then the lowest id; every member points at it), and the
+/// caller refines the joined map once more. Returns the number of joins. `frames` are the
+/// recorded observations (they may name markers the map no longer holds; those are ignored).
 pub fn join_doubles(map: &mut MarkerMap, frames: &mut [FrameObservation], min_observations: u32) -> (usize, Option<RefineReport>) {
     if candidates(map, frames).is_empty() {
         return (0, None);
     }
     // 1. Refine once without joining: the recorded frame poses of a drifted capture are off, and
-    // a trial on them cannot tell a double from two neighbours (both look wrong). The once-refined
-    // map and poses are the state the trials run on; accepted joins are applied to it, and the
-    // caller's final refinement starts from it.
+    // a decision on them cannot tell a double from two neighbours (both look wrong). The
+    // once-refined map and poses are the state the decisions run on; accepted joins are applied
+    // to it, and the caller's final refinement starts from it.
     let base_report = refine_core(map, frames, min_observations, 50);
     log::debug!("marker map join: baseline refine rms {:.3} -> {:.3} mm", base_report.rms_before_mm, base_report.rms_after_mm);
-    // Candidates again on the refined map (pruning may have removed entries, positions moved).
-    let candidates = candidates(map, frames);
-    // 2./3. Trials, nearest first; accepted joins accumulate in `map`/`frames`.
     let mut joined = 0usize;
-    let mut trials = 0usize;
-    let n_cands = candidates.len();
-    for cand in candidates {
-        if trials >= JOIN_MAX_TRIALS {
-            log::info!("marker map: join trials bounded at {JOIN_MAX_TRIALS}, {} candidates left", n_cands - trials);
+    // 2. Case 1: common stickers + within the noise. Re-computed after every accepted join (an
+    // accepted join removes an entry and moves the kept one — review map-code-2: ids are looked
+    // up fresh every round, never list positions).
+    loop {
+        let mut progressed = false;
+        for cand in candidates(map, frames) {
+            let (ia, ib) = (cand.a, cand.b);
+            if map.get(ia).is_none() || map.get(ib).is_none() {
+                continue;
+            }
+            if seen_together(frames, ia, ib) {
+                continue;
+            }
+            if shared_others(frames, ia, ib) < JOIN_CASE1_SHARED_MIN {
+                continue;
+            }
+            let limit = (JOIN_CASE1_RMS_FACTOR * base_report.rms_after_mm).min(JOIN_CASE1_ABS_MAX_MM).max(0.05);
+            let d = map.get(ia).unwrap().pos().distance(map.get(ib).unwrap().pos());
+            log::debug!("marker map join case 1: entries {ia}/{ib} {:.2} mm apart (limit {limit:.2}), {} shared others", d, shared_others(frames, ia, ib));
+            if d <= limit {
+                join_pair(map, frames, ia, ib);
+                joined += 1;
+                progressed = true;
+            }
+        }
+        if !progressed {
             break;
         }
-        // The pair may have been joined already through an earlier accepted candidate (an
-        // accepted join removes an entry; the ids are looked up fresh every round — review
-        // map-code-2: list positions went stale and panicked with two or more doubles).
-        let (ia, ib) = (cand.a, cand.b);
-        if map.get(ia).is_none() || map.get(ib).is_none() {
-            continue;
-        }
-        // Never seen together, re-checked against the frames as they are now: an earlier
-        // accepted join re-pointed observations, so a pair that looked disjoint before can now
-        // share a frame (review map-code-2: re-check after each accepted join).
-        if seen_together(frames, ia, ib) {
-            continue;
-        }
-        trials += 1;
-        let (sub_map, sub_frames) = trial_subset(map, frames, ia, ib);
-        if sub_map.len() < 4 || sub_frames.is_empty() {
-            continue;
-        }
-        // Baseline RMS over exactly these observations (the once-refined state).
-        let mut bm = sub_map.clone();
-        let mut bf = sub_frames.clone();
-        let base = refine_core(&mut bm, &mut bf, min_observations, 50);
-        // The trial: the same subset with the pair joined.
-        let mut tm = sub_map.clone();
-        let mut tf = sub_frames.clone();
-        if join_pair(&mut tm, &mut tf, ia, ib) == 0 {
-            continue;
-        }
-        let trial = refine_core(&mut tm, &mut tf, min_observations, 50);
-        // Accepted when the joined refinement stays at the noise level: its RMS within
-        // JOIN_RMS_FACTOR of the baseline and under JOIN_ABS_MAX_MM, and it leaves out no more
-        // observations than the baseline (a wrong join must throw observations out as outliers to
-        // look good). Real neighbours tied to common markers make the RMS jump; a drifted double
-        // does not. When it cannot be told, two entries are kept.
-        let limit = (JOIN_RMS_FACTOR * base.rms_after_mm).min(JOIN_ABS_MAX_MM).max(0.05);
-        let acceptable = trial.rms_after_mm <= limit && trial.outliers <= base.outliers;
-        log::debug!(
-            "marker map join trial: entries {ia}/{ib} {:.1} mm apart, rms {:.3} -> {:.3} mm (limit {limit:.3}), outliers {} -> {}",
-            cand.d, base.rms_after_mm, trial.rms_after_mm, base.outliers, trial.outliers
-        );
-        if acceptable {
-            // Accepted: apply the same join to the real map and frames.
-            join_pair(map, frames, ia, ib);
-            joined += 1;
-        }
+    }
+    // 3. Case 2: the remaining candidates together, at least JOIN_CASE2_MIN_PAIRS of them.
+    let rest: Vec<Candidate> = candidates(map, frames)
+        .into_iter()
+        .filter(|c| map.get(c.a).is_some() && map.get(c.b).is_some() && !seen_together(frames, c.a, c.b))
+        .collect();
+    if rest.len() >= JOIN_CASE2_MIN_PAIRS {
+        joined += case2_joint_trial(map, frames, min_observations, &rest, base_report.rms_after_mm);
     }
     (joined, Some(base_report))
+}
+
+/// How many OTHER stickers the frames of both entries share: seen in at least one frame that
+/// sees `a` and at least one frame that sees `b`, not counting `a` and `b` themselves.
+fn shared_others(frames: &[FrameObservation], a: u32, b: u32) -> usize {
+    let mut with_a: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut with_b: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    for f in frames {
+        let has_a = f.markers.iter().any(|(id, _)| *id == a);
+        let has_b = f.markers.iter().any(|(id, _)| *id == b);
+        for (id, _) in &f.markers {
+            if *id == a || *id == b {
+                continue;
+            }
+            if has_a {
+                with_a.insert(*id);
+            }
+            if has_b {
+                with_b.insert(*id);
+            }
+        }
+    }
+    with_a.intersection(&with_b).count()
+}
+
+/// Case 2 (review map-code-5): the joint trial of all remaining candidate pairs. Joins them all
+/// on a copy, refines the whole map without outlier rejection (a wrong join cannot hide its
+/// contradicting observations), and accepts when the RMS is back at the noise level and both
+/// sides of every pair lie ON the joined place (each side's observations within
+/// [`JOIN_CASE2_SIDE_MM`] mm of the joined entry, mapped by the refined poses); otherwise drops
+/// the worst pair and repeats. Returns the number of joins applied to the real `map`/`frames`.
+fn case2_joint_trial(map: &mut MarkerMap, frames: &mut [FrameObservation], min_observations: u32, cands: &[Candidate], base_rms: f32) -> usize {
+    let mut group: Vec<(u32, u32)> = cands.iter().map(|c| (c.a, c.b)).collect();
+    let rms_limit = (JOIN_CASE2_RMS_FACTOR * base_rms).min(JOIN_CASE2_ABS_MAX_MM).max(0.05);
+    for _drop in 0..JOIN_CASE2_MAX_DROPS {
+        if group.len() < JOIN_CASE2_MIN_PAIRS {
+            log::debug!("marker map join case 2: fewer than {JOIN_CASE2_MIN_PAIRS} pairs left, no join");
+            return 0;
+        }
+        // The observations of each side of every pair, by frame position (frames are never
+        // reordered), so both sides can be checked after the join re-points them.
+        let mut sides: Vec<(Vec<(usize, Vec3)>, Vec<(usize, Vec3)>)> = Vec::new();
+        for &(a, b) in &group {
+            let mut sa = Vec::new();
+            let mut sb = Vec::new();
+            for (fi, f) in frames.iter().enumerate() {
+                for (id, p) in &f.markers {
+                    if *id == a {
+                        sa.push((fi, *p));
+                    } else if *id == b {
+                        sb.push((fi, *p));
+                    }
+                }
+            }
+            sides.push((sa, sb));
+        }
+        let mut tm = map.clone();
+        let mut tf = frames.to_vec();
+        for &(a, b) in &group {
+            join_pair(&mut tm, &mut tf, a, b);
+        }
+        // Without outlier rejection until it converges (capped): every observation counts, so a
+        // wrong join shows its misfit instead of throwing it out.
+        let trial = refine_core_full(&mut tm, &mut tf, min_observations, JOIN_CASE2_MAX_ROUNDS, false);
+        // Both sides of every pair ON the joined place: each side's mean residual against the
+        // joined entry (observations mapped by the refined poses) must be within
+        // JOIN_CASE2_SIDE_MM. A true double has one consistent place, so both sides fit it at
+        // the noise level; two real stickers (the two faces of a plate) have none, and at least
+        // one side stays millimetres off however the poses move.
+        let mut side_residual = |k: usize| -> f32 {
+            let (a, b) = group[k];
+            let kept = if tm.get(a).is_some() { a } else { b };
+            let Some(entry) = tm.get(kept) else { return f32::MAX };
+            let pos = entry.pos();
+            let (sa, sb) = &sides[k];
+            let mean_res = |side: &Vec<(usize, Vec3)>| -> f32 {
+                if side.is_empty() {
+                    return f32::MAX;
+                }
+                side.iter().map(|(fi, p)| tf[*fi].pose.transform_point3(*p).distance(pos)).sum::<f32>() / side.len() as f32
+            };
+            mean_res(sa).max(mean_res(sb))
+        };
+        let mut worst: Option<(usize, f32)> = None;
+        for k in 0..group.len() {
+            let d = side_residual(k);
+            if d > JOIN_CASE2_SIDE_MM && worst.map_or(true, |(_, w)| d > w) {
+                worst = Some((k, d));
+            }
+        }
+        log::debug!(
+            "marker map join case 2: {} pairs, rms {:.3} (limit {rms_limit:.3}), worst side {:?}",
+            group.len(), trial.rms_after_mm, worst
+        );
+        if trial.rms_after_mm <= rms_limit && worst.is_none() {
+            for &(a, b) in &group {
+                join_pair(map, frames, a, b);
+            }
+            return group.len();
+        }
+        // Drop the worst pair and repeat. When every side is within the limit but the RMS is
+        // not, the misfit is not attributable to one pair: drop the pair with the largest side
+        // residual anyway (the safe direction is to refuse).
+        let k = match worst {
+            Some((k, _)) => k,
+            None => {
+                let mut worst_k = 0;
+                let mut worst_d = -1.0f32;
+                for k in 0..group.len() {
+                    let d = side_residual(k);
+                    if d > worst_d {
+                        worst_d = d;
+                        worst_k = k;
+                    }
+                }
+                worst_k
+            }
+        };
+        group.remove(k);
+    }
+    0
 }
 
 /// Whether two entries were seen together in one frame (never the same sticker, however
@@ -269,42 +396,6 @@ fn candidates(map: &MarkerMap, frames: &[FrameObservation]) -> Vec<Candidate> {
     kept
 }
 
-/// The subset a trial refines on: a copy of the map (same ids) restricted to the entries near
-/// `a` or `b` (within [`JOIN_NEIGHBOUR_MM`], at least [`JOIN_MIN_CONTEXT`] entries so the pair
-/// stays tied to the rest of the map), and the frames that see any of them, with the observations
-/// restricted to the subset. Without the common markers a wrong join of two real neighbours would
-/// look as good as a right one, because nothing contradicts it.
-fn trial_subset(map: &MarkerMap, frames: &[FrameObservation], a: u32, b: u32) -> (MarkerMap, Vec<FrameObservation>) {
-    let (pa, pb) = match (map.get(a), map.get(b)) {
-        (Some(ma), Some(mb)) => (ma.pos(), mb.pos()),
-        _ => return (MarkerMap::new(), Vec::new()),
-    };
-    let dist = |p: Vec3| p.distance(pa).min(p.distance(pb));
-    let mut idx: Vec<usize> = (0..map.markers.len()).filter(|&i| dist(map.markers[i].pos()) <= JOIN_NEIGHBOUR_MM).collect();
-    if idx.len() < JOIN_MIN_CONTEXT {
-        let mut rest: Vec<usize> = (0..map.markers.len()).filter(|i| !idx.contains(i)).collect();
-        rest.sort_by(|&x, &y| dist(map.markers[x].pos()).total_cmp(&dist(map.markers[y].pos())));
-        idx.extend(rest.into_iter().take(JOIN_MIN_CONTEXT - idx.len()));
-    }
-    idx.sort_unstable();
-    let mut sub = MarkerMap::new();
-    sub.version = map.version;
-    for &i in &idx {
-        sub.markers.push(map.markers[i].clone());
-    }
-    sub.continue_ids();
-    let ids: std::collections::HashSet<u32> = sub.markers.iter().map(|m| m.id).collect();
-    let mut sub_frames: Vec<FrameObservation> = Vec::new();
-    for f in frames {
-        let markers: Vec<(u32, Vec3)> = f.markers.iter().filter(|(id, _)| ids.contains(id)).copied().collect();
-        if markers.is_empty() {
-            continue;
-        }
-        sub_frames.push(FrameObservation { frame_index: f.frame_index, pose: f.pose, markers });
-    }
-    (sub, sub_frames)
-}
-
 /// Joins entry `b` into entry `a` in `map` and re-points the observations of `b` at `a` in
 /// `frames` (one observation per sticker and frame: duplicates collapse into their mean). The
 /// kept entry is the one with the most observations, then the lowest id - `a` and `b` are swapped
@@ -371,6 +462,14 @@ pub const OUTLIER_MEDIANS: f32 = 4.0;
 /// This is the whole of [`refine_map`] except the double join, split off so [`join_doubles`] can
 /// run trial refinements on copies.
 fn refine_core(map: &mut MarkerMap, frames: &mut [FrameObservation], min_observations: u32, max_iterations: usize) -> RefineReport {
+    refine_core_full(map, frames, min_observations, max_iterations, true)
+}
+
+/// [`refine_core`] with the outlier rejection switched off (`reject_outliers` = false): every
+/// observation stays in both steps, so a wrong join cannot look good by throwing its
+/// contradicting observations out — review map-code-5, case 2. The report's `outliers` is 0 and
+/// `rms_after_mm` is the plain RMS over all observations.
+fn refine_core_full(map: &mut MarkerMap, frames: &mut [FrameObservation], min_observations: u32, max_iterations: usize, reject_outliers: bool) -> RefineReport {
     let joined = 0;
     let before = map.len();
     map.prune(min_observations);
@@ -396,7 +495,7 @@ fn refine_core(map: &mut MarkerMap, frames: &mut [FrameObservation], min_observa
     let mut iterations = 0;
     for round in 0..max_iterations {
         iterations += 1;
-        if round > 0 {
+        if round > 0 && reject_outliers {
             // Outliers against the current solution; a frame keeps at least three observations
             // only if they are inliers (otherwise its pose is not trusted at all).
             let mut all: Vec<f32> = Vec::new();
@@ -849,58 +948,48 @@ mod tests {
         worst
     }
 
+    /// Review map-code-5: the measurement the case-1 limit is chosen from — the distance of the
+    /// two entries after the once-refined baseline, for true doubles and for real neighbours
+    /// 8 / 10 / 12 mm apart, never seen together, with common markers (case 1 applies: the frames
+    /// of both entries share the other stickers), at 0.05 and 0.15 mm observation noise. Same
+    /// criteria as the old trial test (doubles joinable, neighbours not); the decision quantity
+    /// is now the post-baseline entry distance (case 1), not a subset-trial RMS.
     #[test]
-    fn join_trial_rms_separates_doubles_from_neighbours() {
-        // The measurement the acceptance limit is chosen from: RMS before and after a trial join,
-        // for true doubles and for real neighbours 8 / 10 / 12 mm apart, never seen together,
-        // with common markers, at 0.05 and 0.15 mm observation noise.
+    fn join_decision_separates_doubles_from_neighbours() {
         for &noise in &[0.05f32, 0.15] {
             for &d in &[3.0f32, 6.0, 10.0] {
-                let (map, frames, _, double_id) = scene_with_double(11, 10, 20, noise, d);
+                let (mut map, mut frames, _, double_id) = scene_with_double(11, 10, 20, noise, d);
+                let base = refine_core(&mut map, &mut frames, 2, 50);
                 let cands = candidates(&map, &frames);
                 assert!(!cands.is_empty(), "no candidate for a double {d} mm apart");
                 let c = cands[0];
                 let (ia, ib) = (c.a, c.b);
-                let (sub_map, sub_frames) = trial_subset(&map, &frames, ia, ib);
-                let mut bm = sub_map.clone();
-                let mut bf = sub_frames.clone();
-                let before = refine_core(&mut bm, &mut bf, 2, 50);
-                let mut tm = sub_map.clone();
-                let mut tf = sub_frames.clone();
-                assert_eq!(join_pair(&mut tm, &mut tf, ia, ib), 1);
-                let after = refine_core(&mut tm, &mut tf, 2, 50);
+                let dist = map.get(ia).unwrap().pos().distance(map.get(ib).unwrap().pos());
+                let shared = shared_others(&frames, ia, ib);
+                let limit = (JOIN_CASE1_RMS_FACTOR * base.rms_after_mm).min(JOIN_CASE1_ABS_MAX_MM).max(0.05);
                 println!(
-                    "double {d} mm (ids {ia}/{ib}, double id {double_id}), noise {noise}: rms {:.3} -> {:.3} mm, outliers {} -> {}",
-                    before.rms_after_mm, after.rms_after_mm, before.outliers, after.outliers
+                    "double {d} mm (ids {ia}/{ib}, double id {double_id}), noise {noise}: post-baseline d {dist:.3} mm (limit {limit:.3}), shared others {shared}, baseline rms {:.3}",
+                    base.rms_after_mm
                 );
-                assert!(
-                    after.rms_after_mm <= JOIN_ABS_MAX_MM.max(JOIN_RMS_FACTOR * before.rms_after_mm) && after.outliers <= before.outliers,
-                    "double {d} mm noise {noise} must be joinable: {before:?} -> {after:?}"
-                );
+                assert!(shared >= JOIN_CASE1_SHARED_MIN, "double {d} mm noise {noise}: case 1 must apply (shared {shared})");
+                assert!(dist <= limit, "double {d} mm noise {noise} must be joinable: d {dist:.3} > limit {limit:.3}");
             }
             for &gap in &[8.0f32, 10.0, 12.0] {
-                let (map, frames, _) = scene_with_neighbours(12, 10, 20, noise, gap, false);
+                let (mut map, mut frames, _) = scene_with_neighbours(12, 10, 20, noise, gap, false);
+                let base = refine_core(&mut map, &mut frames, 2, 50);
                 let cands = candidates(&map, &frames);
                 assert!(!cands.is_empty(), "no candidate for neighbours {gap} mm apart");
                 let c = cands[0];
                 let (ia, ib) = (c.a, c.b);
-                let (sub_map, sub_frames) = trial_subset(&map, &frames, ia, ib);
-                let mut bm = sub_map.clone();
-                let mut bf = sub_frames.clone();
-                let before = refine_core(&mut bm, &mut bf, 2, 50);
-                let mut tm = sub_map.clone();
-                let mut tf = sub_frames.clone();
-                assert_eq!(join_pair(&mut tm, &mut tf, ia, ib), 1);
-                let after = refine_core(&mut tm, &mut tf, 2, 50);
+                let dist = map.get(ia).unwrap().pos().distance(map.get(ib).unwrap().pos());
+                let shared = shared_others(&frames, ia, ib);
+                let limit = (JOIN_CASE1_RMS_FACTOR * base.rms_after_mm).min(JOIN_CASE1_ABS_MAX_MM).max(0.05);
                 println!(
-                    "neighbours {gap} mm (ids {ia}/{ib}), noise {noise}: rms {:.3} -> {:.3} mm, outliers {} -> {}",
-                    before.rms_after_mm, after.rms_after_mm, before.outliers, after.outliers
+                    "neighbours {gap} mm (ids {ia}/{ib}), noise {noise}: post-baseline d {dist:.3} mm (limit {limit:.3}), shared others {shared}, baseline rms {:.3}",
+                    base.rms_after_mm
                 );
-                let limit = (JOIN_RMS_FACTOR * before.rms_after_mm).min(JOIN_ABS_MAX_MM).max(0.05);
-                assert!(
-                    after.rms_after_mm > limit || after.outliers > before.outliers,
-                    "neighbours {gap} mm noise {noise} must NOT be joinable: {before:?} -> {after:?}"
-                );
+                assert!(shared >= JOIN_CASE1_SHARED_MIN, "neighbours {gap} mm noise {noise}: case 1 applies (shared {shared})");
+                assert!(dist > limit, "neighbours {gap} mm noise {noise} must NOT be joinable: d {dist:.3} <= limit {limit:.3}");
             }
         }
     }
@@ -1530,6 +1619,225 @@ mod tests {
         let removed = prune_weak_entries(&mut map, &frames);
         assert_eq!(removed, 0, "the pruning is skipped: it would leave 1 entry (< MIN_MAP_MARKERS)");
         assert_eq!(map.len(), 5, "all 5 entries stay");
+    }
+
+    // ------------------------------------------------------ review step 4 prototype (map-code-5)
+
+    /// A handheld orbit whose recorded poses carry drift: `n` stickers round a circle of
+    /// radius `radius_mm`, the scanner orbits once plus a bit (`n_frames` frames, `n_visible`
+    /// stickers per frame, a contiguous window round the circle). The recorded frame poses are
+    /// the true poses composed with a drift that grows over the orbit and does NOT close
+    /// (`drift_mm` at the loop closure). Stickers re-seen after the closure are entered again
+    /// under new ids (`n_doubles` of them), at the place the drifted poses put them. Returns
+    /// (map, frames, truth, double ids).
+    fn scene_drifted_loop(
+        seed: u64,
+        n: usize,
+        n_frames: u64,
+        n_visible: usize,
+        drift_mm: f32,
+        n_doubles: usize,
+        noise_mm: f32,
+    ) -> (MarkerMap, Vec<FrameObservation>, Vec<Vec3>, Vec<u32>) {
+        let radius = 100.0f32;
+        let truth: Vec<Vec3> = (0..n)
+            .map(|i| {
+                let a = i as f32 * std::f32::consts::TAU / n as f32;
+                Vec3::new(radius * a.cos(), radius * a.sin(), 0.0)
+            })
+            .collect();
+        let mut rng = Lcg(seed ^ 0x5eed);
+        let mut noise = || Vec3::new(rng.next_f32() - 0.5, rng.next_f32() - 0.5, rng.next_f32() - 0.5) * (2.0 * noise_mm);
+        // True scanner pose per frame: orbit round the circle center, looking at it.
+        let true_pose = |f: u64| -> Transform {
+            let a = f as f32 * std::f32::consts::TAU / n_frames as f32;
+            // Scanner at radius*2 from the center, at angle a; z rotation so it faces the center.
+            pose(0.0, 0.0, a + std::f32::consts::PI, Vec3::new(2.0 * radius * a.cos(), 2.0 * radius * a.sin(), 50.0))
+        };
+        // Recorded pose = true pose composed with a drift growing linearly over the orbit.
+        // Drift in the map frame: translation (drift_mm * f/n_frames) along x plus a small
+        // rotation, so the loop does not close.
+        let recorded_pose = |f: u64| -> Transform {
+            let t = f as f32 / n_frames as f32;
+            let d = pose(0.0, 0.0, 0.002 * t * drift_mm, Vec3::new(drift_mm * t, 0.3 * drift_mm * t, 0.0));
+            crate::constellation::compose(&d, &true_pose(f))
+        };
+        // Which stickers each frame sees: a contiguous window of n_visible round the circle,
+        // centered on the scanner's angle.
+        let visible = |f: u64| -> Vec<usize> {
+            let a = f as f32 * std::f32::consts::TAU / n_frames as f32;
+            let center = (a / std::f32::consts::TAU * n as f32).round() as i64;
+            (0..n_visible)
+                .map(|k| ((center + k as i64 - n_visible as i64 / 2).rem_euclid(n as i64)) as usize)
+                .collect()
+        };
+        // The map as the drifted capture grows it: first pass entries at the place the drifted
+        // poses put them (drift at the time first seen), re-entries after the closure under new
+        // ids. Simplify: entry of sticker i (first pass) sits at truth[i] + drift(f_first(i));
+        // the double entry sits at truth[i] + drift(f_second(i)).
+        let first_seen = |i: usize| -> u64 {
+            (0..n_frames).find(|&f| visible(f).contains(&i)).unwrap_or(0)
+        };
+        let mut map = MarkerMap::new();
+        for (i, p) in truth.iter().enumerate() {
+            let f = first_seen(i);
+            let t = f as f32 / n_frames as f32;
+            let off = Vec3::new(drift_mm * t, 0.3 * drift_mm * t, 0.0);
+            map.add(*p + off + noise() * 0.5, 6.0);
+        }
+        // Re-entries: the first n_doubles stickers of the window at the closure are entered
+        // again (the tracker adds a new entry beyond merge_mm = 5 mm from the old one).
+        let closure_frame = n_frames - 1;
+        let closure_vis = visible(closure_frame);
+        let mut double_ids = Vec::new();
+        let mut doubled: Vec<usize> = Vec::new();
+        for &i in closure_vis.iter().take(n_doubles) {
+            // Only re-enter when the drifted place is beyond merge_mm from the first entry.
+            let t = closure_frame as f32 / n_frames as f32;
+            let off = Vec3::new(drift_mm * t, 0.3 * drift_mm * t, 0.0);
+            let f0 = first_seen(i);
+            let t0 = f0 as f32 / n_frames as f32;
+            let off0 = Vec3::new(drift_mm * t0, 0.3 * drift_mm * t0, 0.0);
+            if off.distance(off0) < 5.0 {
+                continue;
+            }
+            let id = map.add(truth[i] + off + noise() * 0.5, 6.0);
+            double_ids.push(id);
+            doubled.push(i);
+        }
+        for m in map.markers.iter_mut() {
+            m.observations = 6;
+        }
+        // Frames: observations from the TRUE poses (the sensor measures the true geometry),
+        // recorded with the DRIFTED poses; ids: first-pass entries before the closure, the
+        // double ids for the doubled stickers at and after the closure.
+        let mut frames = Vec::new();
+        for f in 0..n_frames {
+            let tp = true_pose(f);
+            let inv = tp.inverse();
+            let mut markers = Vec::new();
+            for &i in &visible(f) {
+                let after_closure = f as f32 / n_frames as f32 > 0.75;
+                let id = if after_closure {
+                    doubled.iter().position(|&d| d == i).map(|k| double_ids[k]).unwrap_or(i as u32)
+                } else {
+                    i as u32
+                };
+                markers.push((id, inv.transform_point3(truth[i]) + noise()));
+            }
+            frames.push(FrameObservation { frame_index: f, pose: recorded_pose(f), markers });
+        }
+        (map, frames, truth, double_ids)
+    }
+
+    /// A plate with stickers on BOTH faces (review map-code-5, the safety scene): 6 stickers on
+    /// the top face (z = thickness) and 6 on the bottom face (z = 0), each bottom sticker a few
+    /// mm off its top neighbour (non-rigid per-sticker offsets, so no rigid motion maps one
+    /// face's pattern onto the other). The scanner sees the top face in the first half of the
+    /// frames and the bottom face in the second half: opposite stickers are never seen together,
+    /// stand 6-8 mm apart (candidate pairs), and share NO other sticker between their frames.
+    /// Two real stickers on the two faces must never be joined. Returns (map, frames, truth).
+    fn scene_plate_two_faces(seed: u64, noise_mm: f32) -> (MarkerMap, Vec<FrameObservation>, Vec<Vec3>) {
+        let thickness = 6.0f32;
+        let top_xy: Vec<(f32, f32)> = vec![(-40.0, -20.0), (0.0, -20.0), (40.0, -20.0), (-40.0, 20.0), (0.0, 20.0), (40.0, 20.0)];
+        // Non-rigid per-sticker offsets of the bottom stickers against their top neighbours.
+        let offsets: Vec<(f32, f32)> = vec![(3.0, 1.0), (-2.0, 3.0), (4.0, -2.0), (-3.0, -3.0), (2.0, 4.0), (-4.0, 1.0)];
+        let mut truth: Vec<Vec3> = Vec::new();
+        for &(x, y) in &top_xy {
+            truth.push(Vec3::new(x, y, thickness));
+        }
+        for (k, &(x, y)) in top_xy.iter().enumerate() {
+            truth.push(Vec3::new(x + offsets[k].0, y + offsets[k].1, 0.0));
+        }
+        let mut rng = Lcg(seed ^ 0x5eed);
+        let mut noise = || Vec3::new(rng.next_f32() - 0.5, rng.next_f32() - 0.5, rng.next_f32() - 0.5) * (2.0 * noise_mm);
+        let mut map = MarkerMap::new();
+        for p in &truth {
+            map.add(*p + noise() * 0.5, 6.0);
+        }
+        for m in map.markers.iter_mut() {
+            m.observations = 20;
+        }
+        // 40 frames: 0..20 above the plate looking down (sees the top stickers), 20..40 below
+        // looking up (sees the bottom stickers). Exact poses.
+        let mut frames = Vec::new();
+        for f in 0..40u64 {
+            let above = f < 20;
+            let tf = if above {
+                pose(0.0, 0.0, 0.0, Vec3::new(0.0, 0.0, 150.0))
+            } else {
+                pose(std::f32::consts::PI, 0.0, 0.0, Vec3::new(0.0, 0.0, -150.0))
+            };
+            let inv = tf.inverse();
+            let mut markers = Vec::new();
+            for i in 0..6usize {
+                let idx = if above { i } else { 6 + i };
+                markers.push((idx as u32, inv.transform_point3(truth[idx]) + noise()));
+            }
+            frames.push(FrameObservation { frame_index: f, pose: tf, markers });
+        }
+        (map, frames, truth)
+    }
+
+    /// Review map-code-5 (the fault): a handheld orbit whose recorded poses carry drift re-enters
+    /// stickers after the loop closes, and the old per-pair trial joined almost none of them
+    /// (second reader: 0 of 180 candidate pairs with two or more re-entered stickers; measured on
+    /// this scene with the old code: 0-1 of 4 joined, worst distance error 22-26 mm). With case 1
+    /// (common stickers) and case 2 (the joint trial of all pairs of the closure, at least 3)
+    /// every re-entered sticker is resolved: one entry per true sticker, the distances back at
+    /// the noise level. The recorded poses carry the drift (the scene generator composes the true
+    /// poses with a drift that does not close), as the second reader asked.
+    #[test]
+    fn drifted_loop_closure_doubles_join() {
+        for seed in [7u64, 8] {
+            for &drift in &[5.0f32, 9.0] {
+                for &n_doubles in &[4usize, 7] {
+                    for &noise in &[0.05f32, 0.15] {
+                        let (mut map, mut frames, truth, _) =
+                            scene_drifted_loop(seed, 24, 120, 7, drift, n_doubles, noise);
+                        let report = refine_map(&mut map, &mut frames, 2, 50);
+                        let worst = worst_distance_error(&map, &truth);
+                        println!(
+                            "seed {seed} drift {drift} doubles {n_doubles} noise {noise}: entries -> {}, joined {}, worst {worst:.3} mm",
+                            map.len(), report.joined
+                        );
+                        assert_eq!(map.len(), 24, "seed {seed} drift {drift} doubles {n_doubles} noise {noise}: one entry per true sticker (joined {})", report.joined);
+                        assert!(report.joined >= 3, "seed {seed} drift {drift} doubles {n_doubles} noise {noise}: the closure's doubles join: {report:?}");
+                        assert!(worst < 0.5, "seed {seed} drift {drift} doubles {n_doubles} noise {noise}: worst distance error {worst:.3} mm");
+                        for f in &frames {
+                            let mut ids: Vec<u32> = f.markers.iter().map(|(id, _)| *id).collect();
+                            ids.sort_unstable();
+                            ids.dedup();
+                            assert_eq!(ids.len(), f.markers.len(), "frame {} names one id twice", f.frame_index);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Review map-code-5 (the safety scene the second reader asked for): two REAL stickers on the
+    /// two faces of a plate, 6-8 mm apart, never seen together, sharing no other sticker between
+    /// their frames — candidate pairs that case 2 must never join. With both acceptance guards
+    /// switched off the joint trial wrongly joins all 6 pairs (12 -> 6 entries, measured); each
+    /// guard alone still refuses (measured). The bottom face's pattern differs from the top
+    /// face's non-rigidly (per-sticker offsets), so no rigid motion maps one onto the other and
+    /// the misfit cannot hide.
+    #[test]
+    fn plate_two_faces_never_join() {
+        for seed in [3u64, 4] {
+            for &noise in &[0.05f32, 0.15] {
+                let (mut map, mut frames, truth) = scene_plate_two_faces(seed, noise);
+                let before = map.len();
+                assert_eq!(candidates(&map, &frames).len(), 6, "the six opposite pairs are candidates");
+                let report = refine_map(&mut map, &mut frames, 2, 50);
+                let worst = worst_distance_error(&map, &truth);
+                println!("plate seed {seed} noise {noise}: entries {before} -> {}, joined {}, worst {worst:.3} mm", map.len(), report.joined);
+                assert_eq!(report.joined, 0, "plate seed {seed} noise {noise}: stickers on the two faces are never joined: {report:?}");
+                assert_eq!(map.len(), before, "plate seed {seed} noise {noise}: no entry lost");
+                assert!(worst < 0.2, "plate seed {seed} noise {noise}: worst distance error {worst:.3} mm");
+            }
+        }
     }
 
 }
