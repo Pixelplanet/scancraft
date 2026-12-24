@@ -2666,7 +2666,8 @@ impl ScanCraftApp {
     }
 
     /// Pass folders in the project folder with a recording or capture record of a pass the
-    /// project does not have (scanned, never saved).
+    /// project does not have (scanned, never saved). One the project has but could not read is not
+    /// among them.
     pub fn unsaved_pass_folders(&self) -> Vec<u32> {
         let Some(dir) = self.project.store.data_dir() else { return Vec::new() };
         let mut ids: Vec<u32> = std::fs::read_dir(&dir)
@@ -2674,7 +2675,7 @@ impl ScanCraftApp {
             .flatten()
             .flatten()
             .filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_prefix("pass-")).and_then(|n| n.parse::<u32>().ok()).map(|id| (id, e.path())))
-            .filter(|(id, _)| !self.passes.iter().any(|p| p.id == *id) && !self.project.seen_passes.contains(id))
+            .filter(|(id, _)| !self.passes.iter().any(|p| p.id == *id) && !self.project.seen_passes.contains(id) && !self.project.unread.passes.iter().any(|r| r.id == *id))
             .filter(|(_, path)| std::fs::read_dir(path).into_iter().flatten().flatten().any(|f| f.file_name().to_str().is_some_and(|n| n == "capture.json" || scancraft_io::capture::is_raw_stream_name(n))))
             .map(|(id, _)| id)
             .collect();
@@ -3673,8 +3674,8 @@ impl ScanCraftApp {
                 .collect(),
             capture: None,
             solid_keep: self.solid_keep.clone(),
-            label: label.to_string(),
             unread_outputs: self.project.unread.outputs.clone(),
+            label: label.to_string(),
             at: std::time::SystemTime::now(),
             #[cfg(test)]
             summary_for_test: String::new(),
@@ -3724,8 +3725,8 @@ impl ScanCraftApp {
         // The kept-open places belong to the restored state (an orientation step moves them
         // with the frame).
         self.solid_keep = s.solid_keep;
-        if matches!(self.tool, Some(Tool::IsolateObject | Tool::AiSegment | Tool::Datums | Tool::Scale(_) | Tool::PlaneCut)) {
         self.project.unread.outputs = s.unread_outputs;
+        if matches!(self.tool, Some(Tool::IsolateObject | Tool::AiSegment | Tool::Datums | Tool::Scale(_) | Tool::PlaneCut)) {
             self.tool = None;
         }
         let merged_visible = self.merged.as_ref().is_none_or(|m| m.layer.visible);
@@ -4148,8 +4149,8 @@ impl ScanCraftApp {
         self.object_picking = None;
         self.merged = None;
         self.mesh = None;
-        self.solid_offsets = None;
         self.project.unread.outputs.clear();
+        self.solid_offsets = None;
         self.solid_picking = None;
         self.solid_keep.clear();
         self.selection = None;

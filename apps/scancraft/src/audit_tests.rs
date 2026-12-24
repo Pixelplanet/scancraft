@@ -1908,3 +1908,19 @@ fn an_unreadable_mesh_stays_when_other_passes_change() {
     assert_eq!(results_on_disk(&folder), (false, true), "the merged model had pass 2, the mesh had not");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A pass that could not be read is in the project: its folder is not one "never saved".
+#[test]
+fn an_unread_pass_is_not_called_never_saved() {
+    let dir = temp_dir("unread-not-new");
+    let (folder, _) = damaged_project(&dir, "pass-1/keyframes.bin");
+    std::fs::write(folder.join("pass-1/raw.bin"), b"the recording").unwrap();
+    // This one was in fact never saved.
+    std::fs::create_dir_all(folder.join("pass-7")).unwrap();
+    std::fs::write(folder.join("pass-7/raw.bin"), b"lost in a crash").unwrap();
+    let mut app = opened(&folder);
+    assert!(app.status.contains("Could not read Captured 1"), "{}", app.status);
+    assert!(!app.status.contains("pass-1") && app.status.contains("pass-7 in "), "{}", app.status);
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
