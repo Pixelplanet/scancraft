@@ -2571,11 +2571,7 @@ impl ScanCraftApp {
             Some(id) => id,
             None => {
                 // Never the id of a pass folder already on disk (recorded, not saved, crashed).
-                let mut id = self.next_pass_id;
-                while self.pass_folder_taken(id) {
-                    id += 1;
-                }
-                self.next_pass_id = id + 1;
+                let id = self.free_pass_id();
                 self.reserved_pass = Some(id);
                 id
             }
@@ -2723,7 +2719,7 @@ impl ScanCraftApp {
 
     /// Whether pass folder `id` already holds files where this tab records (or in its project
     /// folder): a pass recorded but never saved before a crash. Its id is not given to a new pass.
-    fn pass_folder_taken(&self, id: u32) -> bool {
+    pub(crate) fn pass_folder_taken(&self, id: u32) -> bool {
         let name = scancraft_io::project::pass_dir(id);
         [self.project.store.data_dir(), self.project.staging.clone()].into_iter().flatten().any(|d| std::fs::read_dir(d.join(&name)).is_ok_and(|mut e| e.next().is_some()))
     }

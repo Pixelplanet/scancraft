@@ -679,7 +679,7 @@ impl ScanCraftApp {
     }
 
     /// The next pass id whose folder holds nothing yet.
-    pub(super) fn free_pass_id(&mut self) -> u32 {
+    pub(crate) fn free_pass_id(&mut self) -> u32 {
         while self.pass_folder_taken(self.next_pass_id)
             || self.passes.iter().any(|p| p.id == self.next_pass_id)
         {

@@ -2753,8 +2753,9 @@ impl ScanCraftApp {
     }
 
     pub(super) fn install_imported(&mut self, scan: crate::imports::ImportedScan) {
-        let id = self.next_pass_id;
-        self.next_pass_id += 1;
+        // Never the id of a pass folder already on disk (recorded, not saved, crashed): its
+        // capture record would be written over (a new scan skips it too).
+        let id = self.free_pass_id();
         let g = self.generation();
         let points = scan.surface.len();
         let taken: Vec<String> = self.passes.iter().map(|p| p.name.clone()).collect();
@@ -2810,7 +2811,7 @@ impl ScanCraftApp {
 
     pub(super) fn install_added(&mut self, project: String, mut passes: Vec<LoadedPass>) {
         let taken: Vec<String> = self.passes.iter().map(|p| p.name.clone()).collect();
-        self.next_pass_id = crate::imports::remap(&mut passes, self.next_pass_id, &taken, &project);
+        self.next_pass_id = crate::imports::remap(&mut passes, self.next_pass_id, &taken, &project, &|id| self.pass_folder_taken(id));
         let added: Vec<ScanPass> = passes
             .into_iter()
             .map(|mut lp| {

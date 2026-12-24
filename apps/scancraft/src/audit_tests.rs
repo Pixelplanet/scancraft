@@ -2009,3 +2009,47 @@ fn a_save_never_renames_the_folder_that_holds_the_open_project() {
     assert!(tree(&outer) == before);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ------------------------------------------- SAVE-3: a pass folder on disk keeps its id
+
+/// A pass folder with a recording the project does not name (scanned, never saved) keeps its id
+/// and its files: Import Scan and Add Project skip it, as a new scan does.
+#[test]
+fn an_import_or_an_added_pass_never_takes_the_id_of_a_pass_folder_on_disk() {
+    let dir = temp_dir("save3-id");
+    let folder = saved_folder(&dir, "Part", "saved", None);
+    // pass-2: a scan recorded into the project folder, never saved (the app stopped first).
+    let lost = folder.join("pass-2");
+    std::fs::create_dir_all(&lost).unwrap();
+    std::fs::write(lost.join("raw.bin"), b"the lost scan's stream").unwrap();
+    std::fs::write(lost.join("capture.json"), b"{\"the lost scan's settings\"}").unwrap();
+    std::fs::write(lost.join("tracking.csv"), b"the lost scan's log").unwrap();
+
+    // Import Scan: the imported pass gets id 3, not 2.
+    let mut app = opened(&folder);
+    assert_eq!(app.next_pass_id, 2, "pass 2 was never saved");
+    assert_eq!(app.unsaved_pass_folders(), vec![2]);
+    app.import_scan(write_scan(&dir));
+    finish_job(&mut app);
+    assert_eq!(app.passes.iter().map(|p| p.id).collect::<Vec<_>>(), vec![1, 3], "{}", app.status);
+    assert_eq!(app.next_pass_id, 4);
+
+    // Add Project: the added passes get ids 4 and 5, not 2.
+    let other = dir.join("Other");
+    crate::dev::write_demo_project(&other).unwrap();
+    app.add_project(other.clone());
+    finish_job(&mut app);
+    assert_eq!(app.passes.iter().map(|p| p.id).collect::<Vec<_>>(), vec![1, 3, 4, 5], "{}", app.status);
+    release(&mut app);
+
+    // Saved, the lost scan's folder is byte for byte what it was, and still not in the project.
+    app = opened(&folder);
+    save_to(&mut app, &folder);
+    assert_eq!(std::fs::read(lost.join("raw.bin")).unwrap(), b"the lost scan's stream");
+    assert_eq!(std::fs::read(lost.join("capture.json")).unwrap(), b"{\"the lost scan's settings\"}");
+    assert_eq!(std::fs::read(lost.join("tracking.csv")).unwrap(), b"the lost scan's log");
+    assert_eq!(app.unsaved_pass_folders(), vec![2], "the notice comes again: {}", app.status);
+    assert!(!on_disk(&folder).passes.iter().any(|p| p.id == 2), "the lost scan was written into the project");
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
