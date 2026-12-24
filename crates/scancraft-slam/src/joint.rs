@@ -1096,6 +1096,20 @@ mod tests {
         Transform::from_rotation_translation(Quat::from_rotation_z(deg.to_radians()), Vec3::ZERO)
     }
 
+    /// `n` matches of an object that has turned by `deg`.
+    fn seen(deg: f32, n: usize, moved_px: f32) -> Vec<crate::ColourObservation> {
+        let point = |i: usize| Vec3::new(30.0 * (i as f32 * 2.4).cos(), 300.0 + 30.0 * (i as f32 * 2.4).sin(), (i % 7) as f32 * 8.0);
+        let of = |sensor: Vec3| crate::ColourObservation { world: turned(deg).transform_point3(sensor), norm: glam::Vec2::new(sensor.x, -sensor.z) / sensor.y, sensor: Some(sensor), keyframe: 0, moved_px, searched: false };
+        (0..n).map(|i| of(point(i))).collect()
+    }
+
+    fn matches(deg: f32, n: usize) -> ColourConstraints {
+        let mut rows = ColourConstraints { obs: seen(deg, n, 9.0), proposal: Some(turned(deg)), ..ColourConstraints::none() };
+        rows.camera.intrinsics.fx = 600.0;
+        rows.camera.intrinsics.fy = 600.0;
+        rows
+    }
+
     /// Two decided frames, 5 degrees and 100 ms apart; the third is at 200 ms.
     fn tracker() -> Tracker {
         tracker_at(100)
@@ -1137,13 +1151,7 @@ mod tests {
         let mut t = tracker();
         let cfg = t.config.joint_colour.clone();
         t.joint.lost = true;
-        let seen = |deg: f32, n: usize, moved_px: f32| -> Vec<crate::ColourObservation> {
-            let point = |i: usize| Vec3::new(30.0 * (i as f32 * 2.4).cos(), 300.0 + 30.0 * (i as f32 * 2.4).sin(), (i % 7) as f32 * 8.0);
-            let of = |sensor: Vec3| crate::ColourObservation { world: turned(deg).transform_point3(sensor), norm: glam::Vec2::new(sensor.x, -sensor.z) / sensor.y, sensor: Some(sensor), keyframe: 0, moved_px, searched: false };
-            (0..n).map(|i| of(point(i))).collect()
-        };
-        let mut rows = ColourConstraints { obs: seen(40.0, 18, 9.0), ..ColourConstraints::none() };
-        rows.camera.intrinsics.fx = 600.0;
+        let rows = matches(40.0, 18);
         let mut all = rows.clone();
         all.obs.extend(seen(0.0, 40, 0.0));
         let backed = |t: &Tracker, all: &ColourConstraints| t.backed(&turned(40.0), &rows, Some(all), ELSEWHERE, &cfg);
@@ -1156,6 +1164,40 @@ mod tests {
         few.obs = seen(40.0, 12, 9.0);
         few.obs.extend(seen(-25.0, 20, 9.0));
         assert!(!t.backed(&turned(40.0), &few, Some(&few), ELSEWHERE, &cfg));
+    }
+
+    /// After a small turn the still desk's pose has every match within the gate too. The one that lies closer
+    /// to them is the proposal, whichever of the two the colour tracker found.
+    #[test]
+    fn the_closer_of_two_colour_poses_is_the_proposal() {
+        let t = tracker();
+        let gate = t.config.joint_colour.support_gate_px as f32;
+        let (truth, desk) = (turned(0.2), turned(0.0));
+        for (proposal, moving) in [(desk, truth), (truth, desk)] {
+            let all = ColourConstraints { proposal: Some(proposal), moving: Some(moving), ..matches(0.2, 30) };
+            assert_eq!((all.support(&desk, gate).0, all.support(&truth, gate).0), (30, 30));
+            let (rows, _) = t.frame_rows(Some(&all), &[], None, false);
+            assert_eq!(rows.proposal, Some(truth));
+        }
+    }
+
+    /// A pose out of reach of the last decided frame that all matches agree on means a repeating print, but
+    /// not when it only goes on from a tentative pose that was within reach.
+    #[test]
+    fn what_goes_on_from_a_tentative_pose_is_no_repeating_print() {
+        let mut t = tracker();
+        let step = (3..).map(|d| d as f32).take_while(|d| t.in_reach(&turned(5.0 + d), Vec3::ZERO)).last().expect("a step within reach");
+        let repeat = |mut t: Tracker| {
+            t.frame_time_ms = Some(300);
+            assert!(!t.in_reach(&turned(5.0 + 2.0 * step), Vec3::ZERO));
+            let mut rows = matches(5.0 + 2.0 * step, 40);
+            t.learn_repeat(&mut rows, Vec3::ZERO);
+            rows.repeat_mm
+        };
+        assert!(repeat(tracker()).is_some());
+        t.conclude((JointVerdict::Tentative, false), true, false, turned(5.0 + step), 0.01, None);
+        t.joint_accepted();
+        assert_eq!(repeat(t), None);
     }
 
     /// However many matches a pose has: far from where the motion leads one frame does not decide it.
