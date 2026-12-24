@@ -39,6 +39,39 @@ fn assert_all_ended(dev: &RevopointDevice, fake: &FakeScanner) {
     assert!(dev.lock.is_none() && !dev.lock_path.exists(), "the scanner lock is left behind");
 }
 
+/// Audit §5.3 no. 5: an idle connection's Disconnect sent the stop sequence into the stream of
+/// another program, over USB as well.
+#[test]
+fn an_idle_connection_leaves_another_programs_stream_alone() {
+    let (fake, rt) = (fake(Duration::from_millis(10)), runtime());
+    let mut a = device(&rt, &fake);
+    let _frames = scan(&rt, &mut a);
+    let mut b = device(&rt, &fake);
+    std::thread::sleep(Duration::from_millis(20));
+    let from = fake.now();
+    rt.block_on(b.start_scan(&ScanConfig::default())).err().expect("the scanner is in use");
+    rt.block_on(b.stop_scan()).unwrap();
+    rt.block_on(b.stop_preview()).unwrap();
+    rt.block_on(b.disconnect()).unwrap();
+    assert_eq!(fake.text(from), "", "nothing may be sent into a's stream");
+    // The same over the USB link, where a query during a stream can wedge the scanner.
+    let xu = crate::usb::fake::FakeXu::new();
+    xu.answer_all(r#"{"result":0,"return":0}"#, fake.noter());
+    b.ctl = Control::with_transport(crate::usb::UsbControl::new(crate::usb::UsbShell::with_piece_delay(xu, Duration::ZERO)), "usb");
+    b.info.active_transport = DeviceTransport::Usb { vid: 0, pid: 0, serial: None, control_interface: 0, stream_endpoint: 0 };
+    rt.block_on(b.disconnect()).unwrap();
+    assert_eq!(fake.text(from), "", "nothing over USB either");
+    // a's own stop ends its stream, and only the first of a's calls sends it.
+    rt.block_on(a.stop_scan()).unwrap();
+    assert!(LIGHT_OFF.iter().all(|m| fake.got(from, m)));
+    std::thread::sleep(Duration::from_millis(5));
+    let from = fake.now();
+    rt.block_on(a.stop_preview()).unwrap();
+    rt.block_on(a.disconnect()).unwrap();
+    assert!(!fake.got(from, "rk_preisp") && !fake.got(from, "close_stream_all"), "{}", fake.text(from));
+    assert_all_ended(&a, &fake);
+}
+
 /// Audit §5.3 no. 4, the start itself: the lock of a crashed ScanCraft refuses nothing.
 #[test]
 fn a_start_takes_the_lock_of_a_crashed_program_over() {

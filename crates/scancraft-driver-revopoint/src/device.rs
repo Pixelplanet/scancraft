@@ -37,6 +37,9 @@ pub struct RevopointDevice {
     lock: Option<crate::scanner_lock::ScannerLock>,
     /// The file of that lock; each test device has its own.
     lock_path: std::path::PathBuf,
+    /// A stream was opened and not stopped yet. Only then does a stop, disconnect or restart send
+    /// the stop sequence; without a stream it would end the one of another program.
+    stop_owed: bool,
     /// The calibration files as downloaded (name in a pass's calibration folder, bytes).
     calibration_files: Vec<(String, Vec<u8>)>,
     /// Algorithm version from the scanner's announcement.
@@ -456,6 +459,7 @@ impl RevopointDevice {
             applied_format: None,
             open_light: None,
             lock_path: crate::scanner_lock::lock_path(),
+            stop_owed: false,
         })
     }
 
@@ -563,6 +567,7 @@ impl RevopointDevice {
 
         self.progress.report(StartStage::OpeningStream);
         self.media.set_progress(self.progress.clone());
+        self.stop_owed = true;
         self.stream_task = Some(self.media.open_depth(spec.clone(), self.paused.clone(), first_packet.clone(), recorder, frame_tx));
         self.open_light = Some(light);
         // Give the stream request time to reach the device first (Revo: ~0.6 s).
@@ -704,8 +709,11 @@ impl RevopointDevice {
     /// Ends streaming: capture stopped and emitters off while the media connection is still
     /// held (dropping a live or stalled stream first is what hangs the device's media server),
     /// then the connections, then the scanner lock.
+    /// Without a stream nothing is sent: the scanner may be streaming for another program.
     async fn shut_down_stream(&mut self) {
-        self.stop_sequence().await;
+        if self.stop_owed || self.stream_task.is_some() || self.color_task.is_some() {
+            self.stop_sequence().await;
+        }
         self.stop_stream().await;
         self.lock = None;
     }
@@ -719,6 +727,7 @@ impl RevopointDevice {
             log::info!("SCANCRAFT_LASER_RESTORE_RATE: sending {} in the stop sequence before close_stream_all", restore.join(", "));
         }
         self.ctl.turn_off_emitters_and(&restore).await;
+        self.stop_owed = false;
     }
 
     /// `shut_down_stream` with the stop stages reported (Stop, Disconnect).
