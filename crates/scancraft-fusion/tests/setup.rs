@@ -337,6 +337,33 @@ fn rotation_metric_resolves_small_angles() {
     }
 }
 
+/// Invalid setup normals must not switch off the wrong-setup check.
+#[test]
+fn nan_setup_normals_do_not_disable_the_wrong_setup_check() {
+    let spec = CaseSpec { part: Part::Box, noise: 0.05, off_mm: 0.3, off_deg: 0.0, vis: Vis::Full, seed: 1 };
+    let mut rng = Rng::new(spec.seed.wrapping_mul(7919).wrapping_add(17));
+    let record = wrong_setup_scene();
+    let mut setup = render_full(&record, &setup_views(), 0.7, spec.noise, 0.8, 0.0, &mut rng);
+    let mut scene = setup_scene();
+    add_part(&mut scene, spec.part);
+    let mut pass = render_full(&scene, &pass_views(spec.vis, spec.part), 0.7, spec.noise, 0.8, 0.0, &mut rng);
+    let (rot, trans) = offset(spec.off_mm, spec.off_deg);
+    apply_offset(&mut pass, rot, trans);
+    // Poison normals throughout the cloud, including the 5 mm feature-check subsample.
+    for i in 0..setup.normals.len() {
+        if i % 97 == 0 {
+            setup.normals[i] = Vec3::NAN;
+        }
+    }
+    let poisoned = remove_setup(&pass.points, Some(&pass.normals), &setup.points, Some(&setup.normals), &SetupConfig::default(), None);
+    let clean_setup = render_full(&record, &setup_views(), 0.7, spec.noise, 0.8, 0.0, &mut Rng::new(spec.seed.wrapping_mul(7919).wrapping_add(17)));
+    let clean = remove_setup(&pass.points, Some(&pass.normals), &clean_setup.points, Some(&clean_setup.normals), &SetupConfig::default(), None);
+    eprintln!("wrong setup clean refused={:?} removed={}; NaN normals refused={:?} removed={}", clean.refused, clean.counts.removed, poisoned.refused, poisoned.counts.removed);
+    assert!(clean.refused.is_some(), "clean wrong setup was not refused");
+    assert!(poisoned.refused.is_some(), "NaN normals disabled the wrong-setup refusal");
+    assert_eq!(poisoned.counts.removed, 0);
+}
+
 /// One million pass points against one million setup points: bounded time and memory, no panic.
 /// The brief's bound is 5 s on 4 cores; the measured time is printed and asserted against a
 /// generous ceiling so a slow CI machine does not fail the suite (the measured number on the

@@ -1475,7 +1475,10 @@ fn feature_coverage(
     // Re-fitting on the inliers of the current plane converges to the table plane.
     let mut n0 = Vec3::ZERO;
     for &i in &sub {
-        n0 += ns[i as usize];
+        let n = ns[i as usize];
+        if valid_normal(n) {
+            n0 += n;
+        }
     }
     if n0.length() < 0.5 * sub.len() as f32 {
         return None;
@@ -1489,7 +1492,10 @@ fn feature_coverage(
         // as features (measured: 103k "features", wrong-setup coverage 94 %).
         let mut offs: Vec<f32> = sub
             .iter()
-            .filter(|&&i| ns[i as usize].dot(n0) > 0.9)
+            .filter(|&&i| {
+                let n = ns[i as usize];
+                valid_normal(n) && n.dot(n0) > 0.9
+            })
             .map(|&i| n0.dot(ctx.setup_points[i as usize]))
             .collect();
         if offs.len() < 50 {
@@ -1499,10 +1505,11 @@ fn feature_coverage(
         let mut sum = Vec3::ZERO;
         let mut cnt = 0usize;
         for &i in &sub {
-            if ns[i as usize].dot(n0) > 0.9
+            let n = ns[i as usize];
+            if valid_normal(n) && n.dot(n0) > 0.9
                 && (n0.dot(ctx.setup_points[i as usize]) - offset).abs() <= cfg.feature_plane_mm
             {
-                sum += ns[i as usize];
+                sum += n;
                 cnt += 1;
             }
         }
