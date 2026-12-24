@@ -17,7 +17,7 @@ impl ScanCraftApp {
     /// to the running capture; else the card's.
     pub(crate) fn hint_config(&self) -> ScanConfig {
         let card = &self.scan_config;
-        let pass = self.active_pass.filter(|_| self.capture != Capture::Idle && !self.marker_maps.capturing()).and_then(|id| self.passes.iter().find(|p| p.id == id));
+        let pass = self.active_pass.filter(|_| matches!(self.capture, Capture::Running | Capture::Paused) && !self.marker_maps.capturing()).and_then(|id| self.passes.iter().find(|p| p.id == id));
         match pass {
             Some(p) => ScanConfig { depth_exposure_us: card.depth_exposure_us, depth_gain: card.depth_gain, ..p.meta.scan_config.clone() },
             None => card.clone(),
