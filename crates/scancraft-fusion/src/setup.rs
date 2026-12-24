@@ -533,6 +533,7 @@ fn usable_normals(normals: Option<&[Vec3]>, n: usize) -> Option<&[Vec3]> {
     let first = ns[0];
     let mut valid = 0usize;
     let mut all_same = true;
+    let mut placeholders = 0usize;
     for v in ns {
         if valid_normal(*v) {
             valid += 1;
@@ -540,8 +541,13 @@ fn usable_normals(normals: Option<&[Vec3]>, n: usize) -> Option<&[Vec3]> {
         if *v != first {
             all_same = false;
         }
+        if *v == Vec3::ZERO || *v == Vec3::Z {
+            placeholders += 1;
+        }
     }
-    if valid * 2 < n || all_same {
+    // As in the app, nearly-all placeholder normals are no normals, even when one entry
+    // differs. Treating that cloud as measured normals invents facing constraints.
+    if valid * 2 < n || all_same || placeholders * 20 >= n * 19 {
         None
     } else {
         Some(ns)

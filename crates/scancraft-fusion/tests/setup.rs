@@ -489,6 +489,38 @@ fn cancel_during_the_refusal_probe_reports_cancelled_not_refused() {
     assert!(r.crumb.iter().all(|&f| !f), "cancelled run left crumb flags set");
 }
 
+/// Review setup-8: one differing entry must not turn an otherwise placeholder normal cloud
+/// into measured normals, and a missing-normal setup behaves the same with the table at -z.
+#[test]
+fn nearly_placeholder_normals_and_missing_setup_normals_at_minus_z() {
+    let spec = CaseSpec { part: Part::Box, noise: 0.05, off_mm: 0.3, off_deg: 0.0, vis: Vis::Full, seed: 1 };
+    let rendered = render_case_scenes(&spec, &setup_scene(), &setup_scene(), None);
+    let mut placeholders = vec![Vec3::Z; rendered.pass.len()];
+    placeholders[0] = Vec3::X;
+    let r = remove_setup(&rendered.pass.points, Some(&placeholders), &rendered.setup.points, Some(&rendered.setup.normals), &SetupConfig::default(), None);
+    eprintln!("near-placeholder: refused={:?} facing={} removed={}",r.refused,r.counts.facing_test_used,r.counts.removed);
+    assert!(!r.counts.facing_test_used, "one differing normal made placeholders usable");
+    assert!(r.refused.is_none(), "near-placeholder normals caused a false refusal: {:?}",r.refused);
+
+    // Turn both clouds so the table faces -z, as in a captured map frame, and omit setup
+    // normals entirely. Missing normals must fall back to distance in either orientation.
+    let flip = Quat::from_rotation_y(std::f32::consts::PI);
+    let turn = |cloud: &Cloud| -> (Vec<Vec3>,Vec<Vec3>) {
+        (cloud.points.iter().map(|p| flip * *p).collect(),cloud.normals.iter().map(|n| flip * *n).collect())
+    };
+    let (sp,sn) = turn(&rendered.setup);
+    let (pp,pn) = turn(&rendered.pass);
+    let down = remove_setup(&pp,Some(&pn),&sp,Some(&sn),&SetupConfig::default(),None);
+    let missing = remove_setup(&pp,Some(&pn),&sp,None,&SetupConfig::default(),None);
+    let up_missing = remove_setup(&rendered.pass.points,Some(&rendered.pass.normals),&rendered.setup.points,None,&SetupConfig::default(),None);
+    eprintln!("minus-z: with normals removed={} refused={:?}; missing removed={} refused={:?}; +z missing removed={} refused={:?}",down.counts.removed,down.refused,missing.counts.removed,missing.refused,up_missing.counts.removed,up_missing.refused);
+    assert!(down.refused.is_none() && missing.refused.is_none() && up_missing.refused.is_none());
+    let differences = missing.setup.iter().zip(&up_missing.setup).filter(|(a,b)| a != b).count();
+    eprintln!("orientation differences={differences} of {}",missing.setup.len());
+    assert!(differences * 100 <= missing.setup.len(), "missing setup normals changed {differences} flags when the table faced -z");
+    assert_eq!(missing.crumb,up_missing.crumb);
+}
+
 /// Review setup-14: every exit reports all points kept when none are flagged, and says whether
 /// the facing test and wrong-setup check actually ran.
 #[test]
