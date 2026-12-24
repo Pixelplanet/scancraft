@@ -16,9 +16,10 @@ fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
 }
 
-/// A connection to `fake` as one program has it; all of one test share the lock file.
+/// A connection to `fake` as one program has it; all of one test share the lock file. The serial
+/// is the fake's own (test_serial), so parallel tests do not send each other's owed stops.
 fn device(rt: &tokio::runtime::Runtime, fake: &FakeScanner) -> RevopointDevice {
-    let mut dev = rt.block_on(RevopointDevice::new_wifi(&fake.addr, "D00000000B0S00E1B".into())).expect("the fake scanner connects");
+    let mut dev = rt.block_on(RevopointDevice::new_wifi(&fake.addr, test_serial(&fake.addr))).expect("the fake scanner connects");
     dev.lock_path = crate::scanner_lock::test_lock_path(&fake.addr);
     dev
 }
@@ -285,6 +286,46 @@ fn an_owed_stop_another_programs_lock_holds_back_is_an_error() {
     rt.block_on(dev.stop_scan()).expect("the owed stop goes out now");
     assert!(LIGHT_OFF.iter().all(|m| fake.got(from, m)), "{}", fake.text(from));
     assert!(!dev.stop_owed.load(Ordering::SeqCst));
+}
+
+/// Warnings review, scanner-4: the list of unconfirmed stops was keyed by the control link's
+/// address, so a reconnect to the same scanner under another address name (or over USB, whose
+/// label is 'usb' for every scanner) found nothing owed, sent no stop and let the app clear its
+/// "light may still be on" warning. Now the list is keyed by the serial number both links read
+/// from the scanner: the reconnect finds the stop owed, and another program's lock keeps it from
+/// being sent — it stays owed, and the app keeps its warning.
+#[test]
+fn a_reconnect_under_another_address_keeps_the_owed_stop() {
+    let (fake, rt) = (fake(Duration::from_millis(10)), runtime());
+    let mut dev = device(&rt, &fake);
+    let _frames = scan(&rt, &mut dev);
+    fake.arm(When::From(0), Fault::Busy);
+    rt.block_on(dev.stop_scan()).expect_err("the stop does not get through");
+    assert!(dev.stop_owed.load(Ordering::SeqCst), "the stop is owed");
+    rt.block_on(dev.disconnect()).expect_err("the disconnect's own stop does not get through either");
+    fake.disarm();
+    let serial = dev.info.serial_number.clone();
+    drop(dev);
+    // The same scanner answers under another address name (localhost for 127.0.0.1), and another
+    // program holds the scanner lock: the connect must still find the stop owed and try to send
+    // it; refused by the lock, it stays owed (the app keeps its warning).
+    let other = fake.addr.replacen("127.0.0.1", "localhost", 1);
+    assert_ne!(other, fake.addr);
+    std::fs::write(crate::scanner_lock::test_lock_path(&serial), format!("Revo Scan streaming POP 4 (pid {})\n", std::process::id())).unwrap();
+    let mut dev2 = rt.block_on(RevopointDevice::new_wifi(&other, serial.clone())).expect("the same scanner under another name");
+    dev2.lock_path = crate::scanner_lock::test_lock_path(&serial);
+    assert!(dev2.stop_owed.load(Ordering::SeqCst), "the reconnect finds the stop owed (keyed by serial, not by address)");
+    wait_quiet(&fake);
+    let from = fake.now();
+    let e = rt.block_on(dev2.stop_preview()).expect_err("the lock holder keeps the stop back").to_string();
+    assert!(e.contains("unconfirmed"), "{e}");
+    assert!(dev2.stop_owed.load(Ordering::SeqCst), "the stop stays owed");
+    assert_eq!(fake.text(from), "", "nothing is sent into the other program's stream:\n{}", fake.text(from));
+    // The lock holder goes away: the next stop sends the owed sequence and the warning can end.
+    std::fs::remove_file(&dev2.lock_path).unwrap();
+    rt.block_on(dev2.stop_preview()).expect("the owed stop goes out now");
+    assert!(LIGHT_OFF.iter().all(|m| fake.got(from, m)), "{}", fake.text(from));
+    assert!(!dev2.stop_owed.load(Ordering::SeqCst));
 }
 
 /// Second review, finding 9: after the driver ended an abandoned stream itself (which lets go

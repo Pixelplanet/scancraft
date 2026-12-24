@@ -104,9 +104,22 @@ struct Abandoned {
     streams: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
 }
 
-/// The scanners (by address) whose last stop was not confirmed, for the next connection to them:
-/// a disconnect forgets the device but the light may still be on.
+/// The scanners (by serial number, which both links read from the scanner before the device is
+/// built) whose last stop was not confirmed, for the next connection to them: a disconnect
+/// forgets the device but the light may still be on. Keyed by serial, not by the control link's
+/// address: the same scanner answers under another address or over USB ('usb' for every USB
+/// scanner), and a reconnect under another name must still find its stop owed (warnings review,
+/// scanner-4).
 static UNCONFIRMED_STOPS: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// A test scanner's serial number, derived from its address: the list above is shared by the
+/// whole test process, and tests run in parallel, so every fake scanner needs its own serial or
+/// one test's owed stop would be sent into another test's scanner. Sanitised like
+/// [`crate::scanner_lock::test_lock_path`] names its files, so both name the same test lock.
+#[cfg(test)]
+pub(crate) fn test_serial(addr: &str) -> String {
+    addr.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+}
 
 /// Test switch `SCANCRAFT_LASER_RESTORE_RATE=1` (session plan 2026-12-11, P5): the stop sequence of a
 /// laser stream sends `0x910` with the link's default laser frame time (USB 33000 µs) after the
@@ -466,11 +479,11 @@ impl RevopointDevice {
 
         // The last connection to this scanner ended without a confirmed stop: its light may still
         // be on, so the stop is made up for now that the scanner answers again.
-        let owed = UNCONFIRMED_STOPS.lock().unwrap().contains(&ctl.ip);
+        let owed = UNCONFIRMED_STOPS.lock().unwrap().contains(&info.serial_number);
         let usb = matches!(info.active_transport, DeviceTransport::Usb { .. });
         // (A test's made-up stop leaves this PC's own lock to the tests that check it.)
         #[cfg(test)]
-        let lock_path = if owed { crate::scanner_lock::test_lock_path(&ctl.ip) } else { crate::scanner_lock::lock_path() };
+        let lock_path = if owed { crate::scanner_lock::test_lock_path(&info.serial_number) } else { crate::scanner_lock::lock_path() };
         #[cfg(not(test))]
         let lock_path = crate::scanner_lock::lock_path();
         let mut device = Self {
@@ -767,6 +780,7 @@ impl RevopointDevice {
         let streams: Arc<std::sync::Mutex<Vec<_>>> = Arc::new(std::sync::Mutex::new(self.stream_task.iter().map(|t| t.abort_handle()).collect()));
         let wait = self.abandoned_wait;
         let (ctl, media, owed, lock) = (self.ctl.clone(), self.media.clone(), self.stop_owed.clone(), self.lock.clone());
+        let serial = self.info.serial_number.clone();
         let extras = self.stop_extras_now();
         let (gate, done, tasks) = (ending.clone(), ended.clone(), streams.clone());
         let task = tokio::spawn(async move {
@@ -775,7 +789,7 @@ impl RevopointDevice {
             tokio::time::sleep(wait).await;
             let _ending = gate.lock().await;
             log::warn!("no stop came: ending the stream");
-            confirm_stop(&ctl, &owed, &ctl.turn_off_emitters_and(&extras).await);
+            confirm_stop(&serial, &owed, &ctl.turn_off_emitters_and(&extras).await);
             let tasks = std::mem::take(&mut *tasks.lock().unwrap());
             tasks.iter().for_each(|t| t.abort());
             while !tasks.iter().all(|t| t.is_finished()) {
@@ -946,7 +960,7 @@ impl RevopointDevice {
             log::info!("SCANCRAFT_LASER_RESTORE_RATE: sending {} in the stop sequence before close_stream_all", restore.join(", "));
         }
         let outcome = self.ctl.turn_off_emitters_and(&restore).await;
-        confirm_stop(&self.ctl, &self.stop_owed, &outcome);
+        confirm_stop(&self.info.serial_number, &self.stop_owed, &outcome);
         if outcome.complete() {
             self.open_light = None;
         }
@@ -971,14 +985,15 @@ impl RevopointDevice {
     }
 }
 
-/// Notes what came of a stop sequence: done, or still owed (also for the next connection).
-fn confirm_stop(ctl: &Control, owed: &AtomicBool, outcome: &crate::control::StopOutcome) {
+/// Notes what came of a stop sequence: done, or still owed (also for the next connection, keyed
+/// by the scanner's serial number).
+fn confirm_stop(serial: &str, owed: &AtomicBool, outcome: &crate::control::StopOutcome) {
     owed.store(!outcome.complete(), Ordering::SeqCst);
     let mut unconfirmed = UNCONFIRMED_STOPS.lock().unwrap();
     if outcome.complete() {
-        unconfirmed.remove(&ctl.ip);
+        unconfirmed.remove(serial);
     } else {
-        unconfirmed.insert(ctl.ip.clone());
+        unconfirmed.insert(serial.to_string());
     }
 }
 
@@ -1406,7 +1421,7 @@ impl ScannerDevice for RevopointDevice {
         self.let_go();
         match (sent, stopped) {
             (Ok(()), _) => {
-                confirm_stop(&self.ctl, &self.stop_owed, &crate::control::StopOutcome::default());
+                confirm_stop(&self.info.serial_number, &self.stop_owed, &crate::control::StopOutcome::default());
                 if let Some(task) = self.imu_task.take() {
                     task.abort();
                 }
@@ -1673,7 +1688,7 @@ pR: !!opencv-matrix
     async fn exposure_and_gain_wait_for_the_next_start_during_a_usb_stream() {
         let _one_at_a_time = STREAM_TESTS.lock().await;
         let (addr, _media) = fake_scanner(None).await;
-        let mut dev = RevopointDevice::new_wifi(&addr, "D00000000B0S00E1B".into()).await.expect("the fake scanner connects");
+        let mut dev = RevopointDevice::new_wifi(&addr, test_serial(&addr)).await.expect("the fake scanner connects");
         let queries = streaming_on(&mut dev, false);
         dev.set_parameter(DeviceParam::DepthExposure(8000)).await.expect("kept for the next start");
         dev.set_parameter(DeviceParam::DepthGain(4)).await.expect("kept for the next start");
@@ -1704,7 +1719,7 @@ pR: !!opencv-matrix
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn usb_live_exposure_goes_only_into_a_plain_full_field_stream() {
         let (addr, _media) = fake_scanner(None).await;
-        let mut dev = RevopointDevice::new_wifi(&addr, "D00000000B0S00E1B".into()).await.expect("the fake scanner connects");
+        let mut dev = RevopointDevice::new_wifi(&addr, test_serial(&addr)).await.expect("the fake scanner connects");
         let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
         dev.ctl = Control::with_transport(LoggedControl { queries: queries.clone(), safe: false, live_camera: true }, "test");
         dev.stream_task = Some(tokio::spawn(std::future::pending::<()>()));
@@ -1774,7 +1789,7 @@ pR: !!opencv-matrix
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn exposure_and_gain_are_sent_at_once_on_wifi() {
         let (addr, _media) = fake_scanner(None).await;
-        let mut dev = RevopointDevice::new_wifi(&addr, "D00000000B0S00E1B".into()).await.expect("the fake scanner connects");
+        let mut dev = RevopointDevice::new_wifi(&addr, test_serial(&addr)).await.expect("the fake scanner connects");
         let queries = streaming_on(&mut dev, true);
         dev.set_parameter(DeviceParam::DepthExposure(8000)).await.unwrap();
         dev.set_parameter(DeviceParam::DepthGain(4)).await.unwrap();
@@ -1830,7 +1845,7 @@ pR: !!opencv-matrix
     async fn a_failed_trigger_mode_command_ends_the_stream_and_its_recording() {
         let _one_at_a_time = STREAM_TESTS.lock().await;
         let (addr, media) = fake_scanner(Some("set_trigger_mode")).await;
-        let mut dev = RevopointDevice::new_wifi(&addr, "D00000000B0S00E1B".into()).await.expect("the fake scanner connects");
+        let mut dev = RevopointDevice::new_wifi(&addr, test_serial(&addr)).await.expect("the fake scanner connects");
         let dir = std::env::temp_dir().join(format!("scancraft-revo-trigger-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let target = scancraft_driver::RecordingTarget::new(dir.join("raw.bin"), dir.join("raw_rgb.bin"), false);
@@ -1854,7 +1869,7 @@ pR: !!opencv-matrix
     async fn a_start_during_a_stream_turns_the_emitters_off_while_the_old_stream_is_held() {
         let _one_at_a_time = STREAM_TESTS.lock().await;
         let (addr, media, log) = fake_scanner_logged(None).await;
-        let mut dev = RevopointDevice::new_wifi(&addr, "D00000000B0S00E1B".into()).await.expect("the fake scanner connects");
+        let mut dev = RevopointDevice::new_wifi(&addr, test_serial(&addr)).await.expect("the fake scanner connects");
         let _first = dev.start_preview().await.expect("the fake scanner streams");
         assert!(wait_for(Duration::from_secs(60), || media.load(Ordering::SeqCst) == 1).await, "the preview stream did not open");
         log.lock().unwrap().clear();
@@ -1875,7 +1890,7 @@ pR: !!opencv-matrix
     async fn rgb_scan_illumination_and_trigger_follow_the_mode() {
         let _one_at_a_time = STREAM_TESTS.lock().await;
         let (addr, media, log) = fake_scanner_logged(None).await;
-        let mut dev = RevopointDevice::new_wifi(&addr, String::new()).await.expect("the fake scanner connects");
+        let mut dev = RevopointDevice::new_wifi(&addr, test_serial(&addr)).await.expect("the fake scanner connects");
         let mut calibration = Arc::into_inner(streams::test_link::calibration()).unwrap();
         calibration.color = Some(Arc::new(scancraft_core::ColorCamera {
             width: 640,
@@ -1949,7 +1964,7 @@ pR: !!opencv-matrix
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn usb_hybrid_post_rgb_commands_wait_for_a_frame() {
         let (addr, media, _) = fake_scanner_logged(None).await;
-        let mut dev = RevopointDevice::new_wifi(&addr, String::new()).await.unwrap();
+        let mut dev = RevopointDevice::new_wifi(&addr, test_serial(&addr)).await.unwrap();
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         dev.ctl = Control::with_transport(LoggedControl { queries: log.clone(), safe: false, live_camera: false }, "test");
         let sync = Arc::new(crate::color_stream::ColorSync::default());
@@ -1976,7 +1991,7 @@ pR: !!opencv-matrix
     async fn usb_other_color_modes_open_rgb_without_white_fill_writes() {
         let _one_at_a_time = STREAM_TESTS.lock().await;
         let (addr, media, _) = fake_scanner_logged(None).await;
-        let mut dev = RevopointDevice::new_wifi(&addr, String::new()).await.unwrap();
+        let mut dev = RevopointDevice::new_wifi(&addr, test_serial(&addr)).await.unwrap();
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         dev.ctl = Control::with_transport(LoggedControl { queries: log.clone(), safe: false, live_camera: false }, "test");
         let mut calibration = Arc::into_inner(streams::test_link::calibration()).unwrap();
@@ -2002,7 +2017,7 @@ pR: !!opencv-matrix
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn laser_exposure_goes_into_a_wifi_laser_stream_and_waits_over_usb() {
         let (addr, _media) = fake_scanner(None).await;
-        let mut dev = RevopointDevice::new_wifi(&addr, "D00000000B0S00E1B".into()).await.expect("the fake scanner connects");
+        let mut dev = RevopointDevice::new_wifi(&addr, test_serial(&addr)).await.expect("the fake scanner connects");
         // Wi-Fi, Cross Lines streaming: sent at once (in range) and the automatic one stops.
         let queries = streaming_on(&mut dev, true);
         dev.stream_light = LightSource::CrossLines;
@@ -2076,7 +2091,7 @@ pR: !!opencv-matrix
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn exposure_set_during_a_preset_mode_usb_stream_does_not_reach_a_later_full_field_start() {
         let (addr, _media) = fake_scanner(None).await;
-        let mut dev = RevopointDevice::new_wifi(&addr, "D00000000B0S00E1B".into()).await.expect("the fake scanner connects");
+        let mut dev = RevopointDevice::new_wifi(&addr, test_serial(&addr)).await.expect("the fake scanner connects");
         for light in [LightSource::CrossLines, LightSource::SingleLine, LightSource::HybridHd, LightSource::VcselRapid] {
             let queries = streaming_on(&mut dev, false);
             dev.stream_light = light;
@@ -2128,7 +2143,7 @@ pR: !!opencv-matrix
     async fn idle_usb_network_calls_are_refused_while_another_client_holds_the_scanner() {
         let _one_at_a_time = STREAM_TESTS.lock().await;
         let (addr, _media, log) = fake_scanner_logged(None).await;
-        let mut dev = RevopointDevice::new_wifi(&addr, "D00000000B0S00E1B".into()).await.expect("the fake scanner connects");
+        let mut dev = RevopointDevice::new_wifi(&addr, test_serial(&addr)).await.expect("the fake scanner connects");
         dev.info.active_transport = usb_transport();
         let sent_before = log.lock().unwrap().len();
         let held = crate::scanner_lock::ScannerLock::try_acquire("another scanner client").expect("lock free in the test");
@@ -2152,7 +2167,7 @@ pR: !!opencv-matrix
     async fn idle_usb_network_calls_hold_the_lock_only_while_they_run() {
         let _one_at_a_time = STREAM_TESTS.lock().await;
         let (addr, _media) = fake_scanner(None).await;
-        let mut dev = RevopointDevice::new_wifi(&addr, "D00000000B0S00E1B".into()).await.expect("the fake scanner connects");
+        let mut dev = RevopointDevice::new_wifi(&addr, test_serial(&addr)).await.expect("the fake scanner connects");
         dev.info.active_transport = usb_transport();
         let saw_lock = Arc::new(std::sync::Mutex::new(Vec::new()));
         dev.ctl = Control::with_transport(LockWatchingControl { saw_lock: saw_lock.clone() }, "test");
@@ -2180,7 +2195,7 @@ pR: !!opencv-matrix
     async fn wifi_network_calls_take_no_scanner_lock() {
         let _one_at_a_time = STREAM_TESTS.lock().await;
         let (addr, _media) = fake_scanner(None).await;
-        let mut dev = RevopointDevice::new_wifi(&addr, "D00000000B0S00E1B".into()).await.expect("the fake scanner connects");
+        let mut dev = RevopointDevice::new_wifi(&addr, test_serial(&addr)).await.expect("the fake scanner connects");
         let _held = crate::scanner_lock::ScannerLock::try_acquire("another scanner client").expect("lock free in the test");
         let result = dev.network_settings().await;
         if let Err(e) = result {
@@ -2203,7 +2218,7 @@ pR: !!opencv-matrix
         let _one_at_a_time = STREAM_TESTS.lock().await;
         let (addr, _media) = fake_scanner(None).await;
         let (sink, seen) = stage_log();
-        let mut dev = RevopointDevice::new_wifi_with(&addr, "D00000000B0S00E1B".into(), Some(sink)).await.expect("the fake scanner connects");
+        let mut dev = RevopointDevice::new_wifi_with(&addr, test_serial(&addr), Some(sink)).await.expect("the fake scanner connects");
         let take = || std::mem::take(&mut *seen.lock().unwrap());
         assert_eq!(
             take(),
@@ -2259,7 +2274,7 @@ pR: !!opencv-matrix
     async fn a_button_press_in_the_frame_header_reaches_the_key_channel() {
         let _one_at_a_time = STREAM_TESTS.lock().await;
         let (addr, _media, _log) = fake_scanner_streaming(None, full_field_packet).await;
-        let mut dev = RevopointDevice::new_wifi(&addr, "D00000000B0S00E1B".into()).await.expect("the fake scanner connects");
+        let mut dev = RevopointDevice::new_wifi(&addr, test_serial(&addr)).await.expect("the fake scanner connects");
         let mut keys = dev.key_events().expect("the POP 4 reports keys");
         let _frames = dev.start_scan(&ScanConfig::default()).await.expect("the fake scanner streams");
         let key = tokio::time::timeout(Duration::from_secs(10), keys.recv()).await.expect("no key within 10 s").expect("key channel open");

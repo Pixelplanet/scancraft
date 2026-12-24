@@ -32,7 +32,7 @@ fn cases() -> Vec<(LightSource, TrackingMode, bool)> {
 /// The connected device on `fake`, with a colour calibration; over `usb` its control link is the
 /// USB shell on a fake extension unit and HID interface (the media stream stays the fake's).
 fn device(rt: &tokio::runtime::Runtime, fake: &FakeScanner, usb: bool) -> RevopointDevice {
-    let mut dev = rt.block_on(RevopointDevice::new_wifi(&fake.addr, "D00000000B0S00E1B".into())).expect("the fake scanner connects");
+    let mut dev = rt.block_on(RevopointDevice::new_wifi(&fake.addr, test_serial(&fake.addr))).expect("the fake scanner connects");
     let mut calibration = Arc::into_inner(streams::test_link::calibration()).unwrap();
     calibration.color = Some(Arc::new(scancraft_core::ColorCamera {
         width: 640,
