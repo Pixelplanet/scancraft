@@ -729,6 +729,15 @@ impl SessionClose {
         self.close_asked.swap(false, Ordering::SeqCst)
     }
 
+    /// Whether a session request waits that only the main loop handles (a refused query, the
+    /// Restart Manager's end request, a close Windows asked for). `logic` of a minimised window
+    /// asks this — without consuming the request — to bring the window forward, since `ui`,
+    /// which takes the requests, is not called while the window is hidden (window-close review,
+    /// second reader).
+    pub fn request_pending(&self) -> bool {
+        self.refused.load(Ordering::SeqCst) != 0 || self.end_requested.load(Ordering::SeqCst) || self.close_asked.load(Ordering::SeqCst)
+    }
+
     fn wake(&self) {
         if let Some(ctx) = self.ctx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             ctx.request_repaint();
@@ -752,7 +761,7 @@ impl SessionClose {
     /// `WM_QUERYENDSESSION`: the answer for the window procedure, logged with what it was based
     /// on. A no to a logoff sets the shutdown block reason; every no asks the main loop to respond.
     #[cfg_attr(not(any(windows, test)), allow(dead_code))] // the window procedure (Windows) and the tests
-    fn on_query_end_session(&self, window: isize, lparam: usize) -> bool {
+    pub(crate) fn on_query_end_session(&self, window: isize, lparam: usize) -> bool {
         let state = self.state();
         let kind = end_kind(lparam);
         let held = hold(kind, state);
@@ -789,7 +798,7 @@ impl SessionClose {
     /// goes ahead stops a running capture or preview here, before the process is ended; one that
     /// was cancelled ends the wait of a refused logoff.
     #[cfg_attr(not(any(windows, test)), allow(dead_code))] // the window procedure (Windows) and the tests
-    fn on_end_session(&self, window: isize, wparam: usize, lparam: usize) -> bool {
+    pub(crate) fn on_end_session(&self, window: isize, wparam: usize, lparam: usize) -> bool {
         let state = self.state();
         let kind = end_kind(lparam);
         let quit = end_requests_quit(wparam, lparam);
