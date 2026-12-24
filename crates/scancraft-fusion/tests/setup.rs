@@ -833,6 +833,44 @@ fn missing_setup_normal_falls_back_to_distance() {
     assert!(r.setup[221], "point with a missing setup normal was not classified by distance");
 }
 
+/// Review setup-3: a flat board without its edges in view cannot constrain table-parallel
+/// shifts or a turn about its normal. Those directions must stay at zero rather than drift until
+/// the full-correction refusal fires. A round turntable likewise has no azimuth constraint.
+#[test]
+fn flat_and_round_setups_do_not_drift_in_unheld_directions() {
+    for round in [false, true] {
+        for seed in 1..=3u64 {
+            for noise in [0.05f32, 0.15] {
+                let mut setup_points = Vec::new();
+                let mut setup_normals = Vec::new();
+                let mut pass_points = Vec::new();
+                let mut pass_normals = Vec::new();
+                let mut rng = Rng::new(seed * 1009 + if round { 17 } else { 31 });
+                for ix in -30..=30 {
+                    for iy in -30..=30 {
+                        let x = ix as f32 * 2.0;
+                        let y = iy as f32 * 2.0;
+                        if round && x * x + y * y > 55.0 * 55.0 { continue; }
+                        if !round && (x.abs() > 50.0 || y.abs() > 50.0) { continue; }
+                        let z = noise * rng.gaussian();
+                        let q = Vec3::new(x, y, z);
+                        setup_points.push(q);
+                        setup_normals.push(Vec3::Z);
+                        pass_points.push(q + Vec3::new(0.0, 0.0, 0.2 + noise * rng.gaussian()));
+                        pass_normals.push(Vec3::Z);
+                    }
+                }
+                let r = remove_setup(&pass_points, Some(&pass_normals), &setup_points, Some(&setup_normals), &SetupConfig::default(), None);
+                let obs = r.observability.expect("flat setup produced no observability");
+                eprintln!("{} seed={seed} noise={noise}: refused={:?} held={} motion={:.4}mm/{:.4}deg", if round { "round" } else { "flat" }, r.refused, obs.held.len(), obs.held_displacement_mm, obs.held_rotation_deg);
+                assert!(r.refused.is_none(), "{} seed {seed} noise {noise}: false refusal {:?}", if round { "round" } else { "flat" }, r.refused);
+                assert!(obs.held_rotation_deg <= 0.03, "invented held turn {:.4} deg", obs.held_rotation_deg);
+                assert!((obs.held_displacement_mm - 0.2).abs() <= 0.05, "held displacement {:.4} mm, truth 0.2 mm", obs.held_displacement_mm);
+            }
+        }
+    }
+}
+
 /// One million pass points against one million setup points, rendered by this harness instead
 /// of sampled by hand: the second-reader finding was that the old benchmark gave every point
 /// the normal `[0, 0, 1]`, which `remove_setup` reads as placeholder normals and drops - the

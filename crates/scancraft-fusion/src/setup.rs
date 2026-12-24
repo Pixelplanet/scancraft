@@ -236,6 +236,10 @@ pub struct Observability {
     /// Expected error of the correction per axis from the noise: rotation about x, y, z in
     /// degrees, translation x, y, z in mm (marginal, from the diagonal of the scaled covariance).
     pub axis_std: [f32; 6],
+    /// Displacement of the correction at the pivot after projection onto the held directions.
+    pub held_displacement_mm: f32,
+    /// Rotation of the correction after projection onto the held directions, in degrees.
+    pub held_rotation_deg: f32,
 }
 
 /// What [`remove_setup`] decided for every pass point.
@@ -1057,7 +1061,18 @@ fn observability(
             axis_std[k] = f32::INFINITY;
         }
     }
-    Observability { pivot, scale_mm: scale, held, axis_std }
+    Observability { pivot, scale_mm: scale, held, axis_std, held_displacement_mm: 0.0, held_rotation_deg: 0.0 }
+}
+
+/// The part of a correction the seen data hold, expressed about the observability pivot.
+fn held_correction_motion(correction: &SetupCorrection, obs: &Observability) -> (f32, f32) {
+    let x = correction_vector(correction, obs.pivot);
+    let held = project_held(x, obs);
+    let projected = correction_from_vector(held, obs.pivot);
+    (
+        projected.displacement_at(obs.pivot).length(),
+        projected.angle_deg(),
+    )
 }
 
 /// Project a linearised update (rotation vector about the pivot, translation) onto the held
@@ -1326,6 +1341,10 @@ fn fit_correction(
     let x = correction_vector(&corr, pivot);
     let xh = project_held(x, &obs);
     let corr = correction_from_vector(xh, pivot);
+    let (held_displacement_mm, held_rotation_deg) = held_correction_motion(&corr, &obs);
+    let mut obs = obs;
+    obs.held_displacement_mm = held_displacement_mm;
+    obs.held_rotation_deg = held_rotation_deg;
     Ok(FitOutcome {
         correction: corr,
         sigma,
@@ -1782,13 +1801,13 @@ pub fn remove_setup(
             };
             result.refused = Some(match probe {
                 Some(pf)
-                    if pf.correction.displacement_at(pf.observability.pivot).length() > config.max_correction_mm
-                        || pf.correction.angle_deg() > config.max_correction_deg =>
+                    if pf.observability.held_displacement_mm > config.max_correction_mm
+                        || pf.observability.held_rotation_deg > config.max_correction_deg =>
                 {
                     format!(
-                        "the pass lies {:.2} mm and {:.2}° off the setup, beyond the limit of {:.1} mm and {:.1}°; nothing was removed",
-                        pf.correction.displacement_at(pf.observability.pivot).length(),
-                        pf.correction.angle_deg(),
+                        "the pass lies {:.2} mm and {:.2}° off the setup in the directions the seen surface holds, beyond the limit of {:.1} mm and {:.1}°; nothing was removed",
+                        pf.observability.held_displacement_mm,
+                        pf.observability.held_rotation_deg,
                         config.max_correction_mm,
                         config.max_correction_deg
                     )
@@ -1806,13 +1825,14 @@ pub fn remove_setup(
     let correction = fit.correction;
     result.counts.correspondences = fit.correspondences;
     result.counts.fit_inliers = fit.inliers;
-    let correction_mm = correction.displacement_at(fit.observability.pivot).length();
+    let correction_mm = fit.observability.held_displacement_mm;
+    let correction_deg = fit.observability.held_rotation_deg;
     result.observability = Some(fit.observability);
-    if correction_mm > config.max_correction_mm || correction.angle_deg() > config.max_correction_deg {
+    if correction_mm > config.max_correction_mm || correction_deg > config.max_correction_deg {
         result.refused = Some(format!(
-            "the pass lies {:.2} mm and {:.2}° off the setup, beyond the limit of {:.1} mm and {:.1}°; nothing was removed",
+            "the pass lies {:.2} mm and {:.2}° off the setup in the directions the seen surface holds, beyond the limit of {:.1} mm and {:.1}°; nothing was removed",
             correction_mm,
-            correction.angle_deg(),
+            correction_deg,
             config.max_correction_mm,
             config.max_correction_deg
         ));
@@ -1964,6 +1984,8 @@ mod tests {
             scale_mm: 10.0,
             held: Vec::new(),
             axis_std: [f32::INFINITY; 6],
+            held_displacement_mm: 0.0,
+            held_rotation_deg: 0.0,
         };
         assert_eq!(project_held([1.0; 6], &obs), [0.0; 6]);
     }
