@@ -541,6 +541,19 @@ impl ScannerStops {
         lock(&self.shared.unconfirmed).insert(scanner.to_string(), name.to_string());
     }
 
+    /// The user says the scanners are off (the light alert's "Scanner Is Off" action): the
+    /// entries are removed, so the alert and the quit question end. A stop that fails again
+    /// re-adds its own entry; the driver's owed stop is untouched and still sent at the next
+    /// connect (warnings review, second reader: the alert could not be ended by following its
+    /// own advice).
+    pub fn scanners_are_off(&self) {
+        let removed = lock(&self.shared.unconfirmed).len();
+        if removed > 0 {
+            log::info!("the user says the scanner is off: {removed} stop warning(s) ended");
+            lock(&self.shared.unconfirmed).clear();
+        }
+    }
+
     /// What to tell the user about an unconfirmed stop; names the scanner it belongs to.
     /// `connected` is the serial of the scanner the app is connected to (never shown): the
     /// "Disconnect" advice goes only to the scanner it would reach, another scanner's open stop

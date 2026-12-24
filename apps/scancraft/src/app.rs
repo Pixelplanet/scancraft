@@ -1068,6 +1068,9 @@ pub struct ScanCraftApp {
     pub(crate) inset_layout: Option<crate::ui_viewport::InsetLayout>,
     /// The alert banner and border drawn in the last frame (`ui_viewport`), for the layout tests.
     pub(crate) viewport_alert: Option<crate::ui_viewport::ViewportAlert>,
+    /// The quiet pill drawn above the navigation bar in the last frame (`ui_viewport`), for the
+    /// tests: beside an alert it must not be hidden (warnings review, second reader).
+    pub(crate) viewport_pill: Option<(egui::Color32, String)>,
     /// The part of the 3D viewport the cards leave free, as the last frame measured it: the
     /// scene is centred in it and Fit / Home frame the geometry inside it (`central`).
     pub free_view: scancraft_render::FreeView,
@@ -1377,6 +1380,7 @@ impl ScanCraftApp {
             inset_rect: None,
             inset_layout: None,
             viewport_alert: None,
+            viewport_pill: None,
             free_view: scancraft_render::FreeView::default(),
             record_simulator: false,
             colour_geometry_version_override: None,
@@ -7767,6 +7771,71 @@ mod tests {
                 "{stage:?}: the alert is missing"
             );
         }
+    }
+
+    /// Warnings review, second reader: the light alert could not be ended by following its own
+    /// advice (switch the scanner off) — the entry was removed only by a confirmed stop or a new
+    /// stream, so the red banner stayed over the picture for the rest of the session. Now the
+    /// banner has a "Scanner Is Off" action that removes the entry.
+    #[test]
+    fn the_light_alert_ends_when_the_user_says_the_scanner_is_off() {
+        let (mut app, ctx) = camera_view_app();
+        app.previewing = false;
+        app.capture = Capture::Idle;
+        app.stops.set_unconfirmed_for_test("POP 4", "POP 4 (Wi-Fi)");
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        let alert = app.viewport_alert.clone().expect("the light alert");
+        assert_eq!(alert.text, crate::session_close::LIGHT_MAY_BE_ON);
+        let (label, button) = alert.action.expect("the alert has an action");
+        assert_eq!(label, "Scanner Is Off");
+        // Click it: press and release inside the button's rectangle.
+        let at = button.center();
+        let click = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let input = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 842.0))),
+            events,
+            ..Default::default()
+        };
+        let _ = crate::test_frame::run_ui(&ctx, input(vec![egui::Event::PointerMoved(at), click(true)]), |ui| crate::ui_viewport::central(&mut app, ui));
+        let _ = crate::test_frame::run_ui(&ctx, input(vec![click(false)]), |ui| crate::ui_viewport::central(&mut app, ui));
+        assert!(!app.stops.unconfirmed(), "the user said the scanner is off");
+        // The next frame draws no alert and no border.
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert!(app.viewport_alert.is_none(), "the alert is gone: {:?}", app.viewport_alert);
+        // A stop that fails again re-adds its own entry (through StopReport::done, as always).
+        app.stops.set_unconfirmed_for_test("POP 4", "POP 4 (Wi-Fi)");
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert!(app.viewport_alert.is_some(), "a new failed stop alerts again");
+    }
+
+    /// Warnings review, second reader: the light alert came before the progress pill of a running
+    /// operation and the pill about what the automatic isolation leaves out, so those were not
+    /// shown. Now the pill is drawn beside the alert.
+    #[test]
+    fn the_light_alert_does_not_hide_the_progress_pill() {
+        let t = scancraft_ui::Tokens::get();
+        let (mut app, ctx) = camera_view_app();
+        app.previewing = false;
+        app.capture = Capture::Idle;
+        app.stops.set_unconfirmed_for_test("POP 4", "POP 4 (Wi-Fi)");
+        // A running operation: the notice is still the alert, and the pill drawn beside it says
+        // what the operation is.
+        app.busy = Some("Saving the project".to_string());
+        assert!(matches!(crate::ui_viewport::viewport_notice(&app, &t), Some(crate::ui_viewport::Notice::Alert(_, _))));
+        let pill = crate::ui_viewport::viewport_pill_beside_alert(&app, &t).expect("the busy pill beside the alert");
+        assert_eq!(pill.1, "Saving the project…");
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert!(app.viewport_alert.is_some(), "the alert is drawn");
+        assert_eq!(app.viewport_pill.clone().map(|p| p.1), Some("Saving the project…".to_string()), "the pill is drawn beside it");
+        // Without an operation, the automatic isolation's pill shows beside the alert.
+        app.busy = None;
+        assert!(crate::ui_viewport::viewport_pill_beside_alert(&app, &t).is_none(), "no isolation preview, no pill");
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert!(app.viewport_alert.is_some());
+        assert_eq!(app.viewport_pill, None, "no pill without one to show");
+        // A healthy state (no alert) has no pill from this helper: the notice itself carries it.
+        app.stops.scanners_are_off();
+        assert!(crate::ui_viewport::viewport_pill_beside_alert(&app, &t).is_none());
     }
 
     /// Second review, finding 10: after a reconnect that did switch the light off, the warning

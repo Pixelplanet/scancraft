@@ -375,6 +375,10 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             Some(Notice::Pill(dot, text)) => (None, Some((dot, text))),
             None => (None, None),
         };
+        // Beside an alert, the quiet pill of the same state still shows: a running operation's
+        // progress and what the automatic isolation leaves out must not be hidden by the light
+        // warning (warnings review, second reader).
+        let pill = pill.or_else(|| alert.as_ref().and_then(|_| viewport_pill_beside_alert(app, &t)));
         // A stream start (connect, live preview, capture, Continue) says what the scanner is
         // being prepared for, with a spinner and the seconds since the click: a mode switch can
         // take several seconds and must not look like a hang.
@@ -386,8 +390,10 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
                 let max_width = 2.0 * (bar.center().x - left).min(right - bar.center().x);
                 kit::viewport_progress(ui.painter(), pos2(bar.center().x, bar.top() - 8.0), t.agent_busy, &start.line(), ctx.input(|i| i.time), max_width);
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                app.viewport_pill = None;
             }
             _ => {
+                app.viewport_pill = pill.clone();
                 if let Some((dot, text)) = pill {
                     kit::viewport_status(ui.painter(), pos2(bar.center().x, bar.top() - 8.0), Some(dot), &text);
                 }
@@ -403,7 +409,25 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             let at = alert_banner_at(free, view, cards.bottom);
             let rect = kit::viewport_alert(ui.painter(), at.0, at.1, level, &text);
             toast_top = rect.bottom() + 6.0;
-            app.viewport_alert = Some(ViewportAlert { level, text, rect, border: free });
+            // The light warning can be ended by following its own advice: the user says the
+            // scanner is off (warnings review, second reader).
+            let mut action = None;
+            if text == crate::session_close::LIGHT_MAY_BE_ON {
+                let label = "Scanner Is Off";
+                let width = kit::button_width(ui, label);
+                let height = t.form_button_height;
+                let button_rect = Rect::from_center_size(
+                    pos2(rect.center().x, rect.bottom() + 6.0 + height / 2.0),
+                    vec2(width, height),
+                );
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(button_rect));
+                if kit::button(&mut child, label, kit::Button::Normal, true).clicked() {
+                    app.stops.scanners_are_off();
+                }
+                toast_top = button_rect.bottom() + 6.0;
+                action = Some((label.to_string(), button_rect));
+            }
+            app.viewport_alert = Some(ViewportAlert { level, text, rect, border: free, action });
         }
         toast(app, ctx, pos2(view.center().x, toast_top));
 
@@ -511,6 +535,22 @@ pub(crate) struct ViewportAlert {
     pub text: String,
     pub rect: Rect,
     pub border: Rect,
+    /// The alert's action button ("Scanner Is Off" on the light warning), when it has one.
+    pub action: Option<(String, Rect)>,
+}
+
+/// The quiet pill an alert shadows: what the state would show above the navigation bar if the
+/// alert banner were not there (a running operation's progress, what the automatic isolation
+/// leaves out). Drawn beside the alert so the warning hides neither (warnings review, second
+/// reader).
+pub(crate) fn viewport_pill_beside_alert(app: &ScanCraftApp, t: &Tokens) -> Option<(egui::Color32, String)> {
+    if let Some(b) = &app.busy {
+        return Some((t.agent_busy, format!("{b}…")));
+    }
+    if app.capture == Capture::Idle && app.tool.is_none() {
+        return app.auto_isolation_pill().map(|(text, unsure)| (if unsure { t.warning } else { t.error }, text));
+    }
+    None
 }
 
 /// The viewport's notice for the current state. With the live AI mask on, what it needs from the
