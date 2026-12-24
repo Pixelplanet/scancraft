@@ -976,6 +976,8 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   Low-visibility cases per seed miss the held-direction correction target. Run 5's matrix-driver
   change and another grid-loop optimisation were both reverted; the final strict seed-1 matrix
   has 21/108 Low-vis correction failures and no classification, safety, surface-distance,
-  moved-block or wrong-setup failure (exit 101). Final 1M-vs-1M 5.95 s (target 5 s, best quiet
-  run 5.29 s; was 25.5 s). Report: `docs/reports/2026-12-24-remove-setup.md`. Not wired into the
-  app.
+  moved-block or wrong-setup failure (exit 101). Run 7 fixed empty-held projection and Jacobi
+  eigenpairs with regression tests, without changing matrix targets, and skipped a normal query
+  that necessarily returned `None`: all 112 seed-1 case lines stayed bit-identical; four
+  1M-vs-1M runs measured 3.27-4.19 s (target 5 s; was 25.5 s). Report:
+  `docs/reports/2026-12-24-remove-setup.md`. Not wired into the app.

@@ -1468,8 +1468,11 @@ built on the simulator, §4.10). Two additions for later:
   Run 5's matrix-driver change and grid-loop optimisation were both reverted; the final strict
   driver still fails on the known correction misses. Final seed-1 check: 21/108 Low-visibility
   held-direction failures, no classification, safety, surface-distance, moved-block or wrong-setup
-  failure; exit 101. 1M vs 1M measured 5.95 s in the final run (target 5 s, best previous quiet
-  run 5.29 s). Report: `docs/reports/2026-12-24-remove-setup.md`. Not wired into the app.
+  failure; exit 101. Run 7 fixed the empty-held projection and Jacobi eigenpairs with regression
+  tests; neither changed the matrix targets. It also removed a normal query that necessarily
+  returned `None`: all 112 seed-1 case lines stayed bit-identical and four 1M-vs-1M runs measured
+  3.27-4.19 s, meeting the 5 s target each time. Report:
+  `docs/reports/2026-12-24-remove-setup.md`. Not wired into the app.
 
 ### 4.10 Global Marker workflow: a marker map for later scans (user, 2026-12-09) — built on the simulator, scanner test open
 

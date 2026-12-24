@@ -76,7 +76,7 @@ Three measures are printed per case (old column kept beside the two new ones):
 | Measure (b) at Low visibility (20 %) | 21 of 108 cases miss per seed 1–5, 6 of 108 on seed 6 — see below |
 | Moved block | points off the recorded surface 100 % kept; the rest of the setup 99.9 % removed |
 | Wrong setup / offset beyond limits | refused, 0 points removed |
-| 1M vs 1M points | 5.3–7.3 s on this shared 4-core VM (was 25.5 s at the point-1 commit, 12.4 s reported in run 2); best quiet run 5.29 s |
+| 1M vs 1M points | 3.27–4.19 s in four run-7 measurements after the exact no-op query removal (was 25.5 s at the point-1 commit); all below 5 s |
 
 Seeds 1–3 were used to choose limits; seeds 4–6 were run once at the end as the final check
 (run 2). Failure counts: 21 / 21 / 21 / 21 / 21 / 6 — every miss is a Low-visibility measure-(b)
@@ -171,11 +171,11 @@ caches in classify (per-candidate HashMap lookups cost more than the precompute 
 vs 6.3–7.6 s), precomputed cell origins in the grid (code-layout regression; 10.5–11 s vs
 7–8 s).
 
-The 5 s target is met on a quiet moment (best 5.29 s) but not guaranteed: the VM's host load
-varied 1.0–3.3 from outside the container during measurement, moving absolute times by ±30 %.
-The remaining dominant stage is the classification's 1M local-plane fits (~3.3–4.6 s); an
-exact algorithmic win there needs a different plane-fit neighbourhood rule, which would change
-results.
+At run 3 the 5 s target was met only on a quiet moment (best 5.29 s): the VM's host load varied
+1.0–3.3 from outside the container during measurement, moving absolute times by ±30 %. Run 7 then
+removed a plane-orientation query that necessarily returned `None` when setup normals were
+unusable; four subsequent 1M-vs-1M runs measured 3.27–4.19 s with bit-identical seed-1 matrix
+output, meeting the target each time.
 
 ## Point 3: the facing rule matters (run 2)
 
@@ -216,7 +216,29 @@ low 2 mm step on the part): **100.0 % of the lowest 1 mm of wall kept with the f
   same (wrong) scene as the recording, so pass and setup agreed perfectly. Fixed with
   `run_case_scenes` (record scene ≠ pass scene).
 
-## Run 5 experiments reverted; final verification (run 6)
+## Run 7: observability correctness and exact runtime fix
+
+Three changes were made after `ac4c4c7`, each committed separately:
+
+| change | proof and measured effect |
+|---|---|
+| Empty held set now projects an update to zero instead of returning it unchanged (`6f933d0`). | New unit test failed before the fix (`[1; 6]` returned) and passes after. Final fit already refuses an empty held set; the strict seed-1 matrix stayed at the same 21 failures and worst values. |
+| Corrected the Jacobi rotation's reversed `atan2` arguments (`fb9eb3b`). | New eigenpair-residual test failed before (residual 0.6079) and passes after. Seed 1: 107/108 case lines unchanged; one held-rotation printout 0.0907 -> 0.0908 deg. Failure count and every target unchanged. |
+| Skip `nearest_normal` when setup normals are globally unusable (`fb55ed2`): that query necessarily returned `None`. | All 112 seed-1 case lines bit-identical before/after. Four 1M-vs-1M runs: 4.19, 3.27, 3.29, 3.56 s, each removing 946501 points; target met in all four. The immediate pre-change baseline in this run was 8.86 s; run 6 measured 5.95 s. |
+
+A final-observability experiment using the iteration loop's bulk residual center instead of the
+trimmed-head center was also measured. It left the same 21 failures and worst values, changing
+only two `axis_std` printouts in the last digit, so it was reverted. Independent source review
+found no new supported mechanism for the remaining nearest-neighbour correspondence bias; no
+metric, target, or visibility threshold was changed.
+
+Final run-7 verification: `cargo test --release -j 4 -p scancraft-fusion -p scancraft-synth --
+--skip discovery` exited 0 with 58 fusion lib + 13 setup + 34 synth tests passed and 0 failed.
+The strict seed-1 matrix after the runtime fix had 21/108 Low-visibility held-direction failures
+and no other target failure (exit 101); all 112 case lines were bit-identical to the pre-fix
+output. Seeds 4–6 were not rerun or used for tuning.
+
+## Run 5 experiments reverted; verification (run 6)
 
 Run 5 briefly changed the development matrix driver to count the documented Low-visibility
 correction misses separately and return success when nothing else failed. That hid target
@@ -229,7 +251,7 @@ inner loops. It was slower (8.43–11.57 s versus the 6.11–6.29 s baseline mea
 before, with external load rising during the comparison), so it was reverted and is not in the
 branch.
 
-| final check | measured result |
+| run-6 check | measured result |
 |---|---|
 | `scancraft-fusion` + `scancraft-synth` | 56 lib + 13 setup + 34 synth passed, 0 failed; exit 0 |
 | Seed 1 strict matrix | 108 cases, 21 failing, all Low-visibility held-direction correction misses; exit 101 |
@@ -238,9 +260,9 @@ branch.
 | 1M vs 1M timing | 5.95 s; grids 0.252 s, fit 0.793 s, class grid 0.890 s, planes 4.513 s, classify total 5.940 s, crumbs total 5.949 s; test exit 0 |
 
 Seeds 2–3 were used for choosing limits and seeds 4–6 were run once in run 2 as the final check
-(21/21/6 failing, all Low-vis measure (b)); they were not re-tuned afterwards. The best previous
-quiet 1M-vs-1M run remains 5.29 s. The 5 s target is therefore still not guaranteed on this
-shared VM.
+(21/21/6 failing, all Low-vis measure (b)); they were not re-tuned afterwards. Run 6 had not met
+the 5 s target; run 7's exact query removal subsequently met it in four consecutive measurements
+(3.27–4.19 s), recorded above.
 
 ## Files
 
