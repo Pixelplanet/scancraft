@@ -467,6 +467,7 @@ fn local_plane_fit(
         Some(nq) => {
             if normal.dot(nq) < 0.0 { -normal } else { normal }
         }
+        None if ctx.setup_normals.is_none() => normal,
         None => match nearest_normal(grid, ctx, q) {
             Some(nq) => {
                 if normal.dot(nq) < 0.0 { -normal } else { normal }
