@@ -364,6 +364,56 @@ fn nan_setup_normals_do_not_disable_the_wrong_setup_check() {
     assert_eq!(poisoned.counts.removed, 0);
 }
 
+/// Review setup-4: the correction limit applies at the matched pivot, not at the frame origin.
+/// The whole scene is 350 mm from the origin and the pass is tilted 0.3 degrees about the
+/// scene's centre (plus a 0.2 mm local shift). The frame-origin translation is then over 1.8 mm,
+/// although no matched point moves more than 0.2 mm; the old origin-relative limit refuses it.
+#[test]
+fn correction_limit_is_relative_to_the_matched_pivot() {
+    let centre = Vec3::new(350.0, 0.0, 0.0);
+    let rotation = Quat::from_rotation_y(0.3f32.to_radians());
+    let local_shift = Vec3::new(0.1, -0.1, 0.1);
+    let mut setup_points = Vec::new();
+    let mut setup_normals = Vec::new();
+    let mut pass_points = Vec::new();
+    let mut pass_normals = Vec::new();
+    // A table and three raised blocks constrain all six correction directions. Sampling both
+    // clouds directly keeps this regression independent of the rendering harness.
+    for ix in -10..=10 {
+        for iy in -8..=8 {
+            let x = ix as f32 * 4.0;
+            let y = iy as f32 * 4.0;
+            let in_block = (x + 20.0).abs() <= 4.0 && (y + 16.0).abs() <= 4.0
+                || (x - 20.0).abs() <= 4.0 && (y + 16.0).abs() <= 4.0
+                || x.abs() <= 4.0 && (y - 20.0).abs() <= 4.0;
+            let z = if in_block { 6.0 } else { 0.0 };
+            let q = centre + Vec3::new(x, y, z);
+            setup_points.push(q);
+            setup_normals.push(Vec3::Z);
+            // Inverse of the pass-from-setup offset, expressed about the scene centre:
+            // pass = R * (q - centre) + centre + local_shift.
+            pass_points.push(rotation * (q - centre) + centre + local_shift);
+            pass_normals.push(rotation * Vec3::Z);
+        }
+    }
+    let r = remove_setup(
+        &pass_points,
+        Some(&pass_normals),
+        &setup_points,
+        Some(&setup_normals),
+        &SetupConfig::default(),
+        None,
+    );
+    assert!(r.refused.is_none(), "refused: {:?}", r.refused);
+    let correction = r.correction.expect("missing pivot-relative correction");
+    let pivot = r.observability.expect("missing observability").pivot;
+    let pivot_translation = (correction.apply(pivot) - pivot).length();
+    assert!(correction.translation.length() > 1.5, "test does not exercise the old failure");
+    assert!(pivot_translation <= 0.3, "pivot translation {:.3} mm", pivot_translation);
+    assert!(correction.angle_deg() <= 0.5, "angle {:.3} deg", correction.angle_deg());
+    assert!(r.counts.removed > 0, "no setup points removed");
+}
+
 /// One million pass points against one million setup points: bounded time and memory, no panic.
 /// The brief's bound is 5 s on 4 cores; the measured time is printed and asserted against a
 /// generous ceiling so a slow CI machine does not fail the suite (the measured number on the

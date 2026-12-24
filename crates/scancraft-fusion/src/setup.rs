@@ -55,6 +55,11 @@ impl SetupCorrection {
     pub fn apply_direction(&self, v: Vec3) -> Vec3 {
         self.rotation * v
     }
+
+    /// Displacement of the correction at `pivot`, rather than at the frame origin.
+    pub fn displacement_at(&self, pivot: Vec3) -> Vec3 {
+        self.apply(pivot) - pivot
+    }
 }
 
 /// Angle of a rotation in degrees, safe for the small rotations used here.
@@ -82,7 +87,8 @@ pub struct SetupConfig {
     pub fit_max_points: usize,
     /// Fewer matching points than this refuse the removal.
     pub min_correspondences: usize,
-    /// A correction beyond this translation (mm) refuses.
+    /// A correction beyond this translation (mm), measured at the matched pivot, refuses.
+    /// The raw frame-origin translation would include the lever arm of a small rotation.
     pub max_correction_mm: f32,
     /// A correction beyond this rotation (degrees) refuses.
     pub max_correction_deg: f32,
@@ -1745,12 +1751,12 @@ pub fn remove_setup(
             .ok();
             result.refused = Some(match probe {
                 Some(pf)
-                    if pf.correction.translation.length() > config.max_correction_mm
+                    if pf.correction.displacement_at(pf.observability.pivot).length() > config.max_correction_mm
                         || pf.correction.angle_deg() > config.max_correction_deg =>
                 {
                     format!(
                         "the pass lies {:.2} mm and {:.2}° off the setup, beyond the limit of {:.1} mm and {:.1}°; nothing was removed",
-                        pf.correction.translation.length(),
+                        pf.correction.displacement_at(pf.observability.pivot).length(),
                         pf.correction.angle_deg(),
                         config.max_correction_mm,
                         config.max_correction_deg
@@ -1769,13 +1775,12 @@ pub fn remove_setup(
     let correction = fit.correction;
     result.counts.correspondences = fit.correspondences;
     result.counts.fit_inliers = fit.inliers;
+    let correction_mm = correction.displacement_at(fit.observability.pivot).length();
     result.observability = Some(fit.observability);
-    if correction.translation.length() > config.max_correction_mm
-        || correction.angle_deg() > config.max_correction_deg
-    {
+    if correction_mm > config.max_correction_mm || correction.angle_deg() > config.max_correction_deg {
         result.refused = Some(format!(
             "the pass lies {:.2} mm and {:.2}° off the setup, beyond the limit of {:.1} mm and {:.1}°; nothing was removed",
-            correction.translation.length(),
+            correction_mm,
             correction.angle_deg(),
             config.max_correction_mm,
             config.max_correction_deg
