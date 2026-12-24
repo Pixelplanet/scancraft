@@ -292,3 +292,49 @@ fn a_user_who_changes_nothing_scans_with_the_same_settings_as_before() {
     assert!(changed.iter().all(|c| c.contains("VcselRapid ") && c.ends_with(" => 200-600 mm")), "{changed:#?}");
     assert_eq!(changed.len(), 11, "{changed:#?}");
 }
+
+// ------------------------------------------------------------------ rank 6: the point limit
+
+/// The limit is of the running pass alone, and only of its live view: Stop gives every point.
+#[test]
+fn the_point_limit_counts_the_running_pass_and_costs_it_no_point() {
+    let mut app = pop4_app();
+    let earlier: Vec<Point3D> = (0..8).flat_map(|_| table_and_block()).collect();
+    add_fixed_pass(&mut app, 1, earlier, Transform::default());
+    app.next_pass_id = 2;
+    app.settings.point_budget = 60_000;
+    assert!(app.passes[0].layer.len() > app.settings.point_budget, "the earlier pass alone is over the limit");
+    app.scan_config.turntable_mode = plain().turntable_mode;
+    app.start_scan();
+    pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running);
+    let id = app.active_pass.unwrap();
+    let shown = |a: &ScanCraftApp| a.passes.iter().find(|p| p.id == id).map_or(0, |p| p.layer.len());
+    pump(&mut app, Duration::from_secs(120), "the limit", &|a| a.budget_reached);
+    let live = shown(&app);
+    assert!(live > 0 && live <= 60_000, "earlier passes use up the live view of the new one: {live} points shown");
+    assert_eq!(app.status, "Live view full at 60,000 points · the capture goes on, Stop shows every point");
+    pump(&mut app, Duration::from_secs(120), "frames", &|a| logged(a, id) >= 8);
+    app.stop_scan();
+    pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
+    settle_capture(&mut app, id);
+    assert!(shown(&app) > 60_000, "every point after Stop: {}", shown(&app));
+    app.setup_more_open = true;
+    app.open_setup();
+    let text = setup_dialog(&mut app);
+    assert!(text.contains("Points shown live per pass; the pass keeps all."), "{text}");
+    app.shutdown();
+}
+
+/// Every text of the Scan Setup dialog, its lower part scrolled into view as well.
+fn setup_dialog(app: &mut ScanCraftApp) -> String {
+    let ctx = egui::Context::default();
+    scancraft_ui::fonts::install(&ctx);
+    let size = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 2400.0));
+    let mut texts = Vec::new();
+    for scroll in [None, None, None, None, Some(200.0), Some(400.0), Some(600.0), Some(800.0)] {
+        app.setup_scroll = scroll;
+        let input = egui::RawInput { screen_rect: Some(size), ..Default::default() };
+        texts.extend(shape_texts(&crate::test_frame::run_ui(&ctx, input, |ui| crate::ui_setup::scan_setup_modal(app, &ui.ctx().clone()))));
+    }
+    texts.join(" | ")
+}

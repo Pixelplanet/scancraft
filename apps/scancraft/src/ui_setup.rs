@@ -961,7 +961,7 @@ fn more_settings_drawer(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool)
                     if kit::slider_row(ui, "Density", &mut budget_m, 0.5..=10.0, 1, "M pts").changed() {
                         app.settings.point_budget = (budget_m * 1e6) as usize;
                     }
-                    dim(ui, "Maximum points kept per pass.");
+                    dim(ui, "Points shown live per pass; the pass keeps all.");
                 };
                 if wide {
                     columns(ui, 3, &[1.05, 1.0, 1.05], |i, ui| match i {

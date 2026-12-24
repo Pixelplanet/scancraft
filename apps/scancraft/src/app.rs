@@ -3490,11 +3490,16 @@ impl ScanCraftApp {
             if !matches!(self.capture, Capture::Running | Capture::Paused) || u.new_points.is_empty() {
                 continue;
             }
-            let total: usize = self.passes.iter().map(|p| p.layer.len()).sum();
-            if total + u.new_points.len() > self.settings.point_budget {
+            // The running pass's own points: earlier passes take no room from its live view.
+            let pass = self.active_pass.and_then(|id| self.passes.iter_mut().find(|p| p.id == id));
+            if pass.as_ref().map_or(0, |p| p.layer.len()) + u.new_points.len() > self.settings.point_budget {
+                if let Some(pass) = pass {
+                    pass.frames += 1;
+                }
                 if !self.budget_reached {
                     self.budget_reached = true;
-                    self.say(Tone::Warning, format!("Point budget of {} reached; new points are not kept", thousands(self.settings.point_budget)));
+                    // The tracker keeps every point: Stop takes the pass's surface from it.
+                    self.say(Tone::Warning, format!("Live view full at {} points · the capture goes on, Stop shows every point", thousands(self.settings.point_budget)));
                 }
                 continue;
             }
