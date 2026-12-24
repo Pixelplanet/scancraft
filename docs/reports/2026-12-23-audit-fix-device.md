@@ -256,7 +256,8 @@ capture-stopped branch; scanner-7's test fails when the Disconnected handler onl
 the button's click handler and without the pill-beside-alert wiring.
 
 **Verification** (this machine, Linux, no scanner): `scancraft-driver` 69 + 1 passed, 0 failed;
-`scancraft-driver-revopoint` 213 passed, 0 failed, 3 ignored; `scancraft` (app) see below;
+`scancraft-driver-revopoint` 213 passed, 0 failed, 3 ignored; `scancraft` (app) 730 passed,
+0 failed, 32 ignored (726 before this review's four new app tests);
 `cargo check --target x86_64-pc-windows-gnu -p scancraft-driver-revopoint -p scancraft` passes.
 The normal start and stop messages are untouched: `request_sequence_tests.rs` still compares with
 the recorded fixture, which was not recorded again. Not covered: a real scanner and a real Windows
