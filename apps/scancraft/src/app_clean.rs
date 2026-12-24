@@ -285,14 +285,16 @@ impl ScanCraftApp {
     /// whole pass because a doubtful plane would have taken most of it): (id, name, why). Read
     /// from the cached masks only (what Clean's preview computed).
     pub fn unsure_isolations(&self) -> Vec<(u32, String, scancraft_fusion::Unsure)> {
-        self.passes
-            .iter()
-            .filter(|p| p.layer.visible && p.layer.len() > 0 && !p.meta.object_set)
-            .filter_map(|p| {
-                let m = isolation::cached_matching(&p.mask)?;
-                (!m.fallback).then_some(()).and(m.unsure).map(|u| (p.id, p.name.clone(), u))
-            })
-            .collect()
+        self.noted_isolations().filter(|(_, _, _, doubtful)| *doubtful).map(|(id, name, why, _)| (id, name, why)).collect()
+    }
+
+    /// The shown passes whose automatic isolation has a note: (id, name, why, whether that is a doubt
+    /// about the choice, `ObjectMask::doubtful`).
+    fn noted_isolations(&self) -> impl Iterator<Item = (u32, String, scancraft_fusion::Unsure, bool)> + '_ {
+        self.passes.iter().filter(|p| p.layer.visible && p.layer.len() > 0 && !p.meta.object_set).filter_map(|p| {
+            let m = isolation::cached_matching(&p.mask).filter(|m| !m.fallback)?;
+            m.unsure.map(|u| (p.id, p.name.clone(), u, m.doubtful()))
+        })
     }
 
     /// The pill over the Clean view while the automatic isolation's preview shows: what Merge
@@ -314,6 +316,13 @@ impl ScanCraftApp {
             format!("Merge will leave these out · {} points, not tinted: the choice is not sure", crate::model::thousands(removed))
         } else {
             "Merge takes the whole pass".to_string()
+        };
+        // A turntable or board that is kept is not red, and only the user can say that it goes.
+        let plates: Vec<String> = self.noted_isolations().filter(|(_, _, why, doubtful)| *why == scancraft_fusion::Unsure::RaisedPlate && !doubtful).map(|n| n.1).collect();
+        let text = match plates.as_slice() {
+            [] => text,
+            [name] => format!("{text} · the plate under {name} stays"),
+            more => format!("{text} · the plates under {} passes stay", more.len()),
         };
         Some(match unsure.as_slice() {
             [] => (text, false),

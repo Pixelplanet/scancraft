@@ -18001,6 +18001,56 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_turntable_that_is_kept_does_not_hide_the_red_preview_of_the_desk() {
+        // The block of `table_and_block` on a disc (R 70, 20 mm high) over its table: the desk goes, the
+        // disc stays with the note. That note used to count as a doubt: nothing was red and the
+        // pill said "not sure".
+        let mut app = app();
+        let mut points = Vec::new();
+        for i in -120..=120 {
+            for j in -120..=120 {
+                let (x, y) = (i as f32, j as f32);
+                let on_disc = x.hypot(y) <= 70.0;
+                if on_disc && !(x.abs() < 15.0 && y.abs() < 10.0) {
+                    points.push(Point3D::new([x, y, 20.0]).with_normal([0.0, 0.0, 1.0]));
+                } else if !on_disc && x.hypot(y) > 72.0 {
+                    points.push(Point3D::new([x, y, 0.0]).with_normal([0.0, 0.0, 1.0]));
+                }
+            }
+        }
+        for h in 0..=60 {
+            let z = 20.0 + 0.5 * h as f32;
+            for i in -15..=15 {
+                points.push(Point3D::new([i as f32, -10.0, z]).with_normal([0.0, -1.0, 0.0]));
+                points.push(Point3D::new([i as f32, 10.0, z]).with_normal([0.0, 1.0, 0.0]));
+            }
+            for j in -10..=10 {
+                points.push(Point3D::new([-15.0, j as f32, z]).with_normal([-1.0, 0.0, 0.0]));
+                points.push(Point3D::new([15.0, j as f32, z]).with_normal([1.0, 0.0, 0.0]));
+            }
+        }
+        for i in -15..=15 {
+            for j in -10..=10 {
+                points.push(Point3D::new([i as f32, j as f32, 50.0]).with_normal([0.0, 0.0, 1.0]));
+            }
+        }
+        let desk = points.iter().filter(|p| p.position[2] < 1.0).count();
+        add_fixed_pass(&mut app, 1, points, Transform::default());
+        app.stage = Stage::Clean;
+        assert!(app.wait_for_proposal(Duration::from_secs(60)));
+        let m = isolation::cached(&app.passes[0].mask).expect("cached");
+        assert_eq!(m.unsure, Some(scancraft_fusion::Unsure::RaisedPlate));
+        let p = app.shown_proposal().expect("the preview");
+        let part = p.part(CleanTarget::Pass(1)).expect("the pass");
+        assert_eq!((part.removed, part.unsure), (desk, false), "the desk goes, for sure");
+        assert_eq!(part.layer.iter().filter(|g| g.is_marked()).count(), desk, "and is red");
+        assert!(app.unsure_isolations().is_empty());
+        let (pill, unsure) = app.auto_isolation_pill().expect("the pill");
+        assert!(!unsure && pill.starts_with("Red: Merge will leave these out") && pill.ends_with("· the plate under Scan 1 stays"), "{pill}");
+        assert!(isolation::unsure_note(&m).is_some_and(|n| n.contains("Shift+click")), "the pass's own row still says how to remove it");
+    }
+
+    #[test]
     fn clean_shows_an_unsure_isolation_and_keep_whole_pass_sets_the_object() {
         // The same plate scanned from above: no side shows, nothing but the plane is left out, and
         // the plane hardly reaches beyond the ribs. It cannot be told from a table with ribs on

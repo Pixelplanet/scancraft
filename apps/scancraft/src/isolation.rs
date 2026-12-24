@@ -67,6 +67,14 @@ impl ObjectMask {
         ObjectMask { key, object: vec![true; len], support: None, kept: len, fallback: true, unsure: None, kf_key: None, positions: None }
     }
 
+    /// The choice itself is in doubt (Clean then shows it in the normal colours and says "not
+    /// sure"). A raised plate that is kept is no doubt about what goes: the desk round it does, only
+    /// the plate may go as well, and its note says how. Where even the desk could not be confirmed the
+    /// pass is whole, and that is a doubt.
+    pub fn doubtful(&self) -> bool {
+        self.unsure.is_some_and(|u| u != Unsure::RaisedPlate || self.kept == self.object.len())
+    }
+
     /// The items whose surfel is part of the object (`items` in surfel order).
     pub fn keep<T>(&self, items: impl IntoIterator<Item = T>) -> Vec<T> {
         items.into_iter().zip(&self.object).filter(|(_, o)| **o).map(|(t, _)| t).collect()
@@ -493,7 +501,8 @@ pub fn segment_with_margin(points: &[Oriented], table: Option<&KnownTable>) -> (
 pub const UNSURE_MARGIN: f32 = 1.5;
 
 /// The "Object" row of a pass in Clean: what the automatic isolation keeps. A doubtful choice
-/// never says "on a table" (its note says the plane may not be one).
+/// never says "on a table" (its note says the plane may not be one); one on a raised plate says that
+/// the plate is in it.
 pub fn describe(m: &ObjectMask) -> String {
     if m.fallback {
         "Whole pass (no object told apart)".to_string()
@@ -504,7 +513,11 @@ pub fn describe(m: &ObjectMask) -> String {
             "{} of {} points{}",
             crate::model::thousands(m.kept),
             crate::model::thousands(m.object.len()),
-            if m.support.is_some() && m.unsure.is_none() { " · on a table" } else { "" }
+            match m.unsure {
+                None if m.support.is_some() => " · on a table",
+                Some(Unsure::RaisedPlate) => " · with the plate it stands on",
+                _ => "",
+            }
         )
     }
 }
@@ -1027,6 +1040,11 @@ mod tests {
         assert_eq!(mask.kept, points.iter().filter(|(p, _)| p.z > 1.0).count(), "box and disc, not the table");
         assert!(unsure_note(&mask).is_some_and(|t| t.contains("raised plate") && t.contains("Shift+click")));
         assert!(!describe(&mask).contains("on a table"));
+        assert!(describe(&mask).ends_with("· with the plate it stands on"), "{}", describe(&mask));
+        assert!(!mask.doubtful(), "the table goes for sure");
+        let whole = ObjectMask { object: vec![true; points.len()], kept: points.len(), ..mask.clone() };
+        assert!(whole.doubtful(), "a pass kept whole is a doubt, also with this note");
+        assert_eq!(describe(&whole), "Whole pass (not sure of a table)");
         assert_eq!(ObjectMask::from_bytes(&mask.to_bytes()).map(|m| m.unsure), Some(Some(Unsure::RaisedPlate)));
         // One exclude click on the disc leaves the box.
         let cloud = PointCloud::from_points(points.iter().map(|(p, n)| Point3D::new(p.to_array()).with_normal(n.to_array())).collect());

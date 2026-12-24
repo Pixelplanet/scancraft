@@ -271,6 +271,8 @@ is; that file holds the old rule's answer, which this job corrects, so it is com
 
 ## 10. Changes needed in files this job may not touch
 
+**Applied on 2026-12-24**, with the texts brought up to the final state. The list below is kept as it was.
+
 **One test fails on this branch and needs a new expectation**:
 `plane_cut_keeps_the_flat_plate_the_import_isolation_misses` in `crates/scancraft-synth/src/tests.rs`. It
 asserts the old fault (the import isolation keeps less than 10 % of the perforated grille; now 7 057 of
