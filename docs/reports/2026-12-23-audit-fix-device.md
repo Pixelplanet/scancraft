@@ -115,7 +115,8 @@ warning (at most 60 s).
   `windows-sys` got the feature `Win32_System_Power`.
 - The new trait method (`ScannerDevice::set_start_cancel`, with a default) is in
   `scancraft-driver/src/traits.rs`, where the trait is; the brief named `lib.rs`.
-- The session log in `AGENTS.md` was outside the allowed files and has no entry for this work.
+- The session log in `AGENTS.md` was outside the allowed files for the first review and has no entry for
+  it; the second review's brief allows one line, added with its commits.
 
 ## 5. Checks on the real scanner
 
@@ -123,23 +124,61 @@ Safest first; one client at a time, nothing killed while it streams (HANDOFF sec
 happened when a step does not do what it says; restart the scanner (`sync`, `reboot` or the power button) before
 going on.
 
-1. **Normal use, Wi-Fi then USB.** Connect, preview, capture 10 s, Stop, preview again, Disconnect. Look at: the
-   light goes off at each stop as fast as before; the log has one stop sequence per stop. Stop if the light stays
-   on or the preview does not come back.
-2. **Idle connection.** Connect in ScanCraft with the preview stopped, then Disconnect. The log shows no stop.
-3. **Close during a capture**, "Quit without saving". The light goes off once and does not come on again; the
-   window closes within a few seconds.
-4. **Close within 1 s after Connect** (preview starting). "Closing ScanCraft" shows until the first frame is
-   there, then the light goes off. Must be gone within 60 s.
-5. **Stop within 1 s after Start**, Full-field HD, then Cross Lines. The status goes to "Capture stopped"; the lasers
-   never light up. Then start a normal capture: it must work. Stop if its first frame does not come.
-6. **Idle sleep.** Set Windows to sleep after 1 min, run a preview for 3 min without touching the PC: it stays awake
-   (`powercfg /requests` lists ScanCraft under SYSTEM). Stop the preview: it sleeps.
-7. **Crash.** With the preview **stopped**, end ScanCraft in the Task Manager, start it again, Connect, preview: it
-   starts at once. (Never end it while it streams.)
-8. **Restart Scanner** from the Wi-Fi form once with the scanner on, once with its Wi-Fi out of reach: the second must
-   say that it failed.
-9. **Lost Wi-Fi, last.** During a Full-field preview switch the **PC's** Wi-Fi off and press Stop. Within 20 s the app
-   says that the light may still be on. Wi-Fi on again, Disconnect: the light goes off and the status says
-   "Disconnected". If the light stays on after that, restart the scanner. Then the same with a laser mode.
-10. **Logoff during a preview**: the light goes off before the desktop is gone.
+1. **Normal use, Wi-Fi then USB.** One start and stop per scan mode (Full-field HD, VCSEL Rapid,
+   Hybrid HD, Cross Lines, Single Line, each with its tracking): connect, preview, capture 10 s, Stop,
+   preview again, Disconnect. Look at: the light goes off at each stop as fast as before; the log has
+   one stop sequence per stop and no "stop sequence … again" (that line means a stop did not get
+   through and was tried once more). Stop if the light stays on or the preview does not come back.
+2. **Idle connection.** Connect in ScanCraft with the preview stopped, then Disconnect. The log shows
+   no stop. Then the same while another program really streams (Revo Scan capturing): ScanCraft's
+   connect and Disconnect send nothing into its stream.
+3. **Close during a capture**, "Quit without saving". The light goes off once and does not come on
+   again; the window closes within a few seconds.
+4. **Close within 1 s after Connect** (preview starting). "Closing ScanCraft" shows until the first
+   frame is there, then the light goes off. Must be gone within 60 s.
+5. **Stop during a start**, Full-field HD, then Cross Lines: press Stop within 1 s after Start, again
+   at about 3 s, and once with colour on. The status goes to "Capture stopped"; the lasers never
+   light up. Then start a normal capture: it must work. Stop if its first frame does not come.
+6. **Idle sleep** (needs an administrator prompt for the power setting). Set Windows to sleep after
+   1 min, run a preview for 3 min without touching the PC: it stays awake (`powercfg /requests` lists
+   ScanCraft under SYSTEM). Stop the preview: it sleeps. Repeat with the window minimised.
+7. **Crash with a lock file left behind.** With ScanCraft closed, put a lock file naming an ended
+   process into the temp folder (`%TEMP%\scancraft-scanner.lock`, first line
+   `ScanCraft streaming POP 4 … (pid <ended pid>)`), then start ScanCraft and preview: the start
+   takes the dead lock over and runs at once. (An earlier version of this check ended ScanCraft in
+   the Task Manager with the preview stopped — that proves nothing, because no lock file exists
+   then. Never end ScanCraft while it streams.)
+8. **Restart Scanner** from the Wi-Fi form once with the scanner on, once with its Wi-Fi out of
+   reach: the second must say that it failed.
+9. **Logoff during a preview** (Full-field only), before the lost-Wi-Fi check: the light goes off
+   before the desktop is gone.
+10. **Lost Wi-Fi, last, never with a laser mode** unless a hand is on the power button. During a
+    Full-field preview switch the **PC's** Wi-Fi off and press Stop. Within 20 s the app says that
+    the light may still be on. Wi-Fi on again, Disconnect: the light goes off and the status says
+    "Disconnected". If the light stays on after that, restart the scanner. Then the same once while
+    on the **Clean** stage (the preview runs on; the alert must show there too).
+
+## 6. Second review
+
+An independent review of the fixes above found thirteen points (its numbers). Each was fixed with a
+test that fails without the fix; the check "rule off, test fails" was done by stashing the fix and
+rerunning the test. No scanner, no Windows here, as above.
+
+| # | Finding | Fix | Test (fails without the fix) | Commit |
+|---|---|---|---|---|
+| 1 | The "light may still be on" alert showed only on Connect and Scan; a preview stop sent no event | The alert is drawn on every stage; a preview stop sends `DeviceEvent::PreviewStopped` and the status line says the warning | app `an_unconfirmed_stop_alerts_on_every_stage`, `a_preview_stop_nobody_took_is_said_on_every_stage` | b2dce75 |
+| 2 | Scanner A's unconfirmed stop still warned after scanner B was used and stopped correctly | The warning belongs to its scanner (map serial → shown name, never the serial); B's stop clears only B's entry; the quit question names the scanner and appears only while a stop is really open | app `an_unconfirmed_stop_belongs_to_its_scanner` | 9e20392 |
+| 3 | A failed preview start with the window minimised held Windows awake until a drawn frame | `logic` polls the device events while hidden, so the start ends and the KeepAwake hold ends without a drawn frame | app `a_failed_preview_start_while_minimised_lets_the_pc_sleep_again` | 72330b8 |
+| 4 | Closing a minimised window skipped the close flow (eframe runs only `logic`) | `logic` cancels the close, brings the window forward and lets the drawn pass ask the usual question | app `a_close_of_a_minimised_window_is_cancelled_and_the_window_comes_forward`, `…_with_an_unconfirmed_stop_still_warns` | 72330b8 |
+| 5 | `request_sequence_tests` failed 3 of 9 runs on a loaded PC | The test waits for events, not times: a step's section starts once the fake's log has been quiet for a poll interval and ends when every open stream has its CLOSED note (the fake decrements its open count just before the note — that race was the flake) | `a_normal_start_and_stop_sends_what_it_always_sent`, 30 runs in a row under a parallel workspace build | eb503ed |
+| 6 | A Stop during the colour stage was ignored (USB Hybrid + Color sent three more messages); the colour stream could open after `close_stream_all` and be cut without a close | The cancel is checked before each message of that stage and before the colour stream opens; a stream that did open is closed in order by the stop that gives the start up | driver `a_stop_during_the_colour_stage_sends_nothing_more_and_closes_what_opened` | 8d7219a |
+| 7 | A start called off at the very beginning left an open preview lit; a start refused early left the cancel flag set for the next one | The open stream is ended first (light off, as `set_start_cancel` promises); every start takes the flag, so an early refusal leaves nothing set | driver `a_start_called_off_at_the_beginning_ends_the_open_preview`, `a_start_refused_early_takes_the_cancel_flag_with_it` | 8d7219a |
+| 8 | An owed stop that another program's lock held back returned Ok and cleared the app's warning | It returns an error naming the holder and stays owed; the next stop sends it once the lock is free | driver `an_owed_stop_another_programs_lock_holds_back_is_an_error` | 3868918 |
+| 9 | A USB restart could go out without the scanner lock after the driver ended an abandoned stream itself | The lock is taken after the stop (ending the stream had cleared the one taken before) and kept until the reboot command is out | driver `a_usb_restart_after_an_abandoned_stream_takes_the_lock_first` | 0d56761 |
+| 10 | After a reconnect that did switch the light off, the warning stayed until a preview ran; the advice "Start ScanCraft again and connect to it" was wrong | The connect tries the stop once more through the report path, before the connected event (it sends nothing when the driver owes nothing); the quit text says what really helps: switch the scanner off, or start and stop a preview | app `a_reconnect_reports_its_own_stop_and_clears_the_warning_it_got_through` | 9e20392 (text), this section's commit (probe) |
+| 11 | A failed `close_stream_all` was only in the log; the stop said Ok | The stop returns it as an error ("its streams may still be open"), the close stays owed, the next stop sends it again | driver `a_close_stream_all_that_fails_is_not_reported_as_done` | 6ad11a3 |
+| 12 | "A disconnect waits for earlier stops" had no test | New test: a later stop's disconnect on another scanner must not touch it while an earlier stop runs (the device lock would not serialize them) | app `a_disconnect_waits_for_the_stops_asked_before_it` | 7140fdb |
+| 13 | The live-check list (section 5) | Rewritten: check 7 uses a lock file naming an ended process instead of a Task-Manager end that proves nothing; logoff (10) before lost Wi-Fi (9), Full-field only; check 9 never with a laser mode unless a hand is on the power button; check 5 also stops at about 3 s and once with colour; check 1 one start and stop per mode and looks for "stop sequence … again"; check 6 notes the administrator prompt and is repeated minimised; added check 9 on the Clean stage and check 2 while another program really streams | — (document) | this commit |
+
+The normal start and stop messages are unchanged: `request_sequence_tests.rs` still compares with the
+recorded fixture `tests/fixtures/request_sequences.txt`, which was not recorded again.

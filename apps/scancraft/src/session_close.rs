@@ -305,12 +305,13 @@ pub struct Scanner {
 
 impl From<&Connection> for Scanner {
     fn from(conn: &Connection) -> Self {
-        Self {
-            device: conn.device.clone(),
-            serial: conn.info.serial_number.clone(),
-            name: format!("{} ({})", conn.info.model, conn.info.active_transport.description()),
-        }
+        Self { device: conn.device.clone(), serial: conn.info.serial_number.clone(), name: scanner_name(&conn.info) }
     }
+}
+
+/// The name the app shows for a scanner (model and link, never the serial number).
+pub fn scanner_name(info: &scancraft_driver::DeviceInfo) -> String {
+    format!("{} ({})", info.model, info.active_transport.description())
 }
 
 /// Where a task that stops or starts a scanner reports what came of it.
@@ -443,6 +444,17 @@ impl StopsHandle {
     pub fn quit(&self, scanner: Option<Scanner>) -> QuitStop {
         self.0.cancel_starts();
         QuitStop { shared: self.0.clone(), scanner: scanner.map(|s| (s.device, self.0.begin(s.serial, s.name))) }
+    }
+
+    /// One more stop at connect, run before the connected event and the live preview that
+    /// follows it (second review, finding 10). The driver re-sent a stop the last connection
+    /// left unconfirmed when it opened; if nothing is owed now, this sends nothing, and the
+    /// report clears the app's warning for a stop that did get through — it kept showing until
+    /// a preview ran. A stop that still does not get through keeps the warning, with the
+    /// scanner named.
+    pub async fn stop_at_connect(&self, device: SharedDevice, serial: String, name: String) {
+        let report = StopReport { shared: self.0.clone(), scanner: serial, name };
+        report.begin().done(device.lock().await.stop_preview().await);
     }
 }
 

@@ -1667,6 +1667,7 @@ impl ScanCraftApp {
         let tx = self.dev_tx.clone();
         let notes = self.notes_tx.clone();
         let sink = crate::stream_status::progress_sink(notes.clone());
+        let stops = self.stops.handle();
         self.rt.spawn(async move {
             match registry.connect_with_progress(&driver_id, &transport, Some(sink)).await {
                 Ok(mut device) => {
@@ -1676,6 +1677,9 @@ impl ScanCraftApp {
                     let info = device.info().clone();
                     let capabilities = device.capabilities().clone();
                     let device = Arc::new(tokio::sync::Mutex::new(device));
+                    // One more stop before the connected event, so it is over before the live
+                    // preview starts (second review, finding 10).
+                    stops.stop_at_connect(device.clone(), info.serial_number.clone(), crate::session_close::scanner_name(&info)).await;
                     let _ = tx.send(DeviceEvent::Connected { device, info, capabilities, driver_id }).await;
                 }
                 Err(e) => {
@@ -1800,8 +1804,11 @@ impl ScanCraftApp {
         let device = Arc::new(tokio::sync::Mutex::new(device));
         self.connecting = true;
         let tx = self.dev_tx.clone();
+        let stops = self.stops.handle();
         let driver_id = driver_id.to_string();
         self.rt.spawn(async move {
+            // One more stop before the connected event (second review, finding 10).
+            stops.stop_at_connect(device.clone(), info.serial_number.clone(), crate::session_close::scanner_name(&info)).await;
             let _ = tx.send(DeviceEvent::Connected { device, info, capabilities, driver_id }).await;
         });
     }
@@ -7731,6 +7738,76 @@ mod tests {
                 matches!(crate::ui_viewport::viewport_notice(&app, &t), Some(crate::ui_viewport::Notice::Alert(scancraft_ui::kit::AlertLevel::Error, text)) if text == crate::session_close::LIGHT_MAY_BE_ON),
                 "{stage:?}: the alert is missing"
             );
+        }
+    }
+
+    /// Second review, finding 10: after a reconnect that did switch the light off, the warning
+    /// stayed until a preview ran. The connect now tries the stop once more through the report
+    /// path, before the connected event: it sends nothing when the driver owes nothing, and a
+    /// confirmed stop clears the warning; one that does not get through keeps it.
+    #[test]
+    fn a_reconnect_reports_its_own_stop_and_clears_the_warning_it_got_through() {
+        // No live preview on its own (as with SCANCRAFT_NO_AUTO_PREVIEW or on the way to
+        // closing): nothing but the connect's own stop can clear the warning — a preview that
+        // starts would report Ok and clear it anyway ("it streams for us again").
+        let mut first = app();
+        first.close_window = true;
+        // The scanner's last stop was not confirmed; the warning shows.
+        first.stops.set_unconfirmed_for_test("SIM-SCAN-001", "Virtual Pro 3D (Virtual (simulated_scanner_0))");
+        assert!(first.stops.unconfirmed());
+        // The reconnect: the driver's own resend got through (it owes nothing), so the
+        // connect's one more stop sends nothing and reports Ok.
+        first.connect_mock();
+        pump_until(&mut first, "the connection", &|a| a.connection.is_some());
+        assert!(!first.stops.unconfirmed(), "the warning stays after a reconnect that switched the light off");
+        // A connect whose stop does not get through keeps the warning, with the scanner named.
+        let mut second = app();
+        second.close_window = true;
+        second.connect_device(Box::new(FailingStop { inner: scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "failstop".into() }) }), "mock");
+        pump_until(&mut second, "the connection", &|a| a.connection.is_some());
+        let warning = second.stops.warning(true).expect("the failed stop keeps the warning");
+        assert!(warning.contains("Virtual Pro 3D (Virtual (failstop))"), "it names the scanner: {warning}");
+    }
+
+    /// A simulator whose stop never gets through.
+    struct FailingStop {
+        inner: scancraft_driver::MockDevice,
+    }
+
+    #[async_trait::async_trait]
+    impl scancraft_driver::ScannerDevice for FailingStop {
+        fn info(&self) -> &scancraft_driver::DeviceInfo {
+            self.inner.info()
+        }
+        fn capabilities(&self) -> &scancraft_driver::ScannerCapabilities {
+            self.inner.capabilities()
+        }
+        async fn start_preview(&mut self) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::PreviewFrame>, scancraft_driver::DriverError> {
+            self.inner.start_preview().await
+        }
+        async fn stop_preview(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            Err(scancraft_driver::DriverError::Other("the scanner did not answer".into()))
+        }
+        async fn start_scan(&mut self, c: &ScanConfig) -> Result<scancraft_driver::ScanFrames, scancraft_driver::DriverError> {
+            self.inner.start_scan(c).await
+        }
+        async fn pause_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.pause_scan().await
+        }
+        async fn resume_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.resume_scan().await
+        }
+        async fn stop_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            Err(scancraft_driver::DriverError::Other("the scanner did not answer".into()))
+        }
+        fn imu_stream(&mut self) -> Option<tokio::sync::broadcast::Receiver<scancraft_core::ImuSample>> {
+            self.inner.imu_stream()
+        }
+        async fn set_parameter(&mut self, p: scancraft_driver::DeviceParam) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.set_parameter(p).await
+        }
+        async fn disconnect(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            Ok(())
         }
     }
 

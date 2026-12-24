@@ -959,3 +959,10 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   - **Stored marker map**: the turntable's working volume waits for the first pose on the map. When the
     scanner stood elsewhere than at the map capture it was set up at a guessed place and cut the part
     (benchmark case `global-true-table-normal`, seed 1: coverage 22 -> 100 %).
+- 2026-12-24 (agent pool, branch `agent/j-20261224-120333-dc47`) — **Second review of the
+  start/stop/close fixes** (`docs/reports/2026-12-23-audit-fix-device.md` §6): the alert on every
+  stage and for a preview's stop, an unconfirmed stop belongs to its scanner, minimised-window
+  close and sleep holds, event-based sequence tests, the colour-stage cancel, the start-cancel
+  flag taken by every start, owed stops and failed closes returned as errors, the USB restart
+  lock, the connect's one more stop, a test for the disconnect wait, and the live-check list
+  rewritten. No scanner here; section 5 lists the live checks.
