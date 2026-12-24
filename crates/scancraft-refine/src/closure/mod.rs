@@ -6,11 +6,17 @@
 pub mod pairs;
 pub mod view;
 
+use crate::closure::pairs::{fit_all_pairs, select_pairs, FittedPair};
+use crate::closure::view::build_views;
+use crate::graph::{solve, Link};
+use crate::math::{Pose, M6};
 use crate::{Cancelled, StoredFrame};
+use glam::{DVec3, Vec3};
+use rayon::prelude::*;
 use scancraft_color::RgbKeyframe;
 use scancraft_core::Transform;
 use serde::Serialize;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// One RGB picture of a pass and the capture session it came from.
 #[derive(Clone, Copy, Debug)]
@@ -189,22 +195,1064 @@ impl Default for ClosureSettings {
     }
 }
 
+const SOLVE_CUTS: [f64; 4] = [300.0, 60.0, 12.0, 5.0];
+
+fn unchanged(
+    stored: &[StoredFrame],
+    pictures: &[Picture],
+    reason: Reason,
+    loops: usize,
+    gap_before_mm: f64,
+    gap_after_mm: f64,
+    moved_max_mm: f64,
+    proof: Proof,
+    loop_reports: Vec<LoopReport>,
+) -> Closure {
+    Closure {
+        outcome: Outcome::Unchanged(reason),
+        frames: stored.iter().map(|f| f.data.pose).collect(),
+        pictures: pictures.iter().map(|p| p.rgb.sensor_pose).collect(),
+        loops,
+        gap_before_mm,
+        gap_after_mm,
+        moved_max_mm,
+        proof,
+        loop_reports,
+    }
+}
+
+/// Surface error of a link in mm: turn * lever and shift combined (`hypot`).
+fn link_error_mm(l: &Link, poses: &[Pose]) -> f64 {
+    let x = l.residual(poses);
+    let turn_mm = DVec3::new(x[0], x[1], x[2]).length() * l.lever;
+    let shift_mm = DVec3::new(x[3], x[4], x[5]).length();
+    turn_mm.hypot(shift_mm)
+}
+
+/// How far a view's surface (`lever` mm around `pivot` in the view's frame) moves between two poses.
+fn view_moved_mm(from: &Pose, to: &Pose, pivot: DVec3, lever: f64) -> f64 {
+    let x = to.then(&from.inverse()).small_of(from.apply(pivot));
+    let turn_mm = DVec3::new(x[0], x[1], x[2]).length() * lever;
+    turn_mm.hypot(DVec3::new(x[3], x[4], x[5]).length())
+}
+
+fn quantile(mut v: Vec<f64>, q: f64) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.sort_by(f64::total_cmp);
+    v[((v.len() - 1) as f64 * q).round() as usize]
+}
+
+/// Counts mutually vertex-disjoint loops (exact check for >= 3, greedy above that).
+fn count_disjoint_loops(loops: &[(usize, usize)]) -> usize {
+    // Greedy by increasing `b` first.
+    let mut order: Vec<usize> = (0..loops.len()).collect();
+    order.sort_by_key(|&i| (loops[i].1, loops[i].0));
+    let mut used = std::collections::BTreeSet::new();
+    let mut greedy = 0usize;
+    for idx in order {
+        let (a, b) = loops[idx];
+        if !used.contains(&a) && !used.contains(&b) {
+            used.insert(a);
+            used.insert(b);
+            greedy += 1;
+        }
+    }
+    if greedy >= 3 || loops.len() < 3 {
+        return greedy;
+    }
+    // Exact check for a triple of mutually vertex-disjoint loops.
+    for i in 0..loops.len() {
+        let (a0, b0) = loops[i];
+        for j in (i + 1)..loops.len() {
+            let (a1, b1) = loops[j];
+            if a1 == a0 || a1 == b0 || b1 == a0 || b1 == b0 {
+                continue;
+            }
+            for k in (j + 1)..loops.len() {
+                let (a2, b2) = loops[k];
+                if a2 != a0
+                    && a2 != b0
+                    && a2 != a1
+                    && a2 != b1
+                    && b2 != a0
+                    && b2 != b0
+                    && b2 != a1
+                    && b2 != b1
+                {
+                    return 3;
+                }
+            }
+        }
+    }
+    greedy
+}
+
+/// Checks agreement among neighbouring loops (both ends at most 2 views apart), compared in
+/// world-frame correction at the middle of the part `part_mid`.
+/// Returns `(neighbour_pairs, agreeing_share)`.
+fn neighbour_loop_agreement(
+    live_poses: &[Pose],
+    loop_links: &[Link],
+    part_mid: DVec3,
+) -> (usize, f64) {
+    let corrs: Vec<Pose> = loop_links
+        .iter()
+        .map(|l| live_poses[l.b].then(&l.rel).then(&live_poses[l.a].inverse()))
+        .collect();
+    let mut pairs = 0usize;
+    let mut agree = 0usize;
+    for i in 0..loop_links.len() {
+        for j in (i + 1)..loop_links.len() {
+            if loop_links[i].a.abs_diff(loop_links[j].a) <= 2
+                && loop_links[i].b.abs_diff(loop_links[j].b) <= 2
+            {
+                pairs += 1;
+                let diff = corrs[i].then(&corrs[j].inverse());
+                let deg = diff.angle_deg();
+                let mm = (diff.apply(part_mid) - part_mid).length();
+                if deg <= 1.0 && mm <= 1.5 {
+                    agree += 1;
+                }
+            }
+        }
+    }
+    let share = if pairs == 0 {
+        1.0
+    } else {
+        agree as f64 / pairs as f64
+    };
+    (pairs, share)
+}
+
+/// Ensures the turn graph connects every view into one connected component by adding a soft
+/// stored-step (`firm: true`) bridge between `(i, i + 1)` whenever `i` and `i + 1` are not
+/// already connected through the fitted turn links (Union-Find connectivity).
+fn bridge_unlinked_steps(
+    live_poses: &[Pose],
+    centres: &[DVec3],
+    levers: &[f64],
+    turn_links: &[Link],
+) -> Vec<Link> {
+    let n = live_poses.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    let union = |parent: &mut [usize], a: usize, b: usize| {
+        let ra = find(parent, a);
+        let rb = find(parent, b);
+        if ra != rb {
+            parent[rb] = ra;
+        }
+    };
+    for l in turn_links {
+        if l.a < n && l.b < n {
+            union(&mut parent, l.a, l.b);
+        }
+    }
+    let mut bridges = Vec::new();
+    for i in 0..n.saturating_sub(1) {
+        if find(&mut parent, i) == find(&mut parent, i + 1) {
+            continue;
+        }
+        union(&mut parent, i, i + 1);
+        let lever = levers[i + 1].max(10.0);
+        let sigma_mm = 1.5f64;
+        let rot_info = (lever / sigma_mm).powi(2);
+        let tr_info = 1.0 / (sigma_mm * sigma_mm);
+        let info: M6 = std::array::from_fn(|r| {
+            std::array::from_fn(|c| {
+                if r != c {
+                    0.0
+                } else if r < 3 {
+                    rot_info
+                } else {
+                    tr_info
+                }
+            })
+        });
+        bridges.push(Link {
+            a: i,
+            b: i + 1,
+            rel: live_poses[i + 1].inverse().then(&live_poses[i]),
+            pivot: centres[i + 1],
+            lever,
+            info,
+            loose_info: info,
+            weakest_share: 0.0,
+            firm: true,
+        });
+    }
+    bridges
+}
+
+/// Blends two world-frame corrections (`new * live^-1`) about `part_mid`: rotation by slerp,
+/// shift of `part_mid` linearly.
+fn blend_correction(c0: &Pose, c1: &Pose, part_mid: DVec3, alpha: f64) -> Pose {
+    let a = alpha.clamp(0.0, 1.0);
+    let q0 = c0.q.normalize();
+    let q1 = if q0.dot(c1.q) < 0.0 {
+        -c1.q.normalize()
+    } else {
+        c1.q.normalize()
+    };
+    let q = q0.slerp(q1, a).normalize();
+    let s0 = c0.apply(part_mid) - part_mid;
+    let s1 = c1.apply(part_mid) - part_mid;
+    let s = s0 * (1.0 - a) + s1 * a;
+    Pose {
+        q,
+        t: part_mid + s - q * part_mid,
+    }
+}
+
+/// Computes the per-view correction (`new * live^-1`): only views lying between the two ends of
+/// some accepted loop are corrected; views outside go with the nearest corrected view.
+fn view_corrections(live_poses: &[Pose], solved_poses: &[Pose], loop_links: &[Link]) -> Vec<Pose> {
+    let n = live_poses.len();
+    let mut covered = vec![false; n];
+    for l in loop_links {
+        let lo = l.a.min(l.b);
+        let hi = l.a.max(l.b).min(n.saturating_sub(1));
+        for v in lo..=hi {
+            covered[v] = true;
+        }
+    }
+    let raw: Vec<Pose> = (0..n)
+        .map(|i| solved_poses[i].then(&live_poses[i].inverse()))
+        .collect();
+    (0..n)
+        .map(|i| {
+            if covered[i] {
+                raw[i]
+            } else {
+                let nearest = (0..n)
+                    .filter(|&u| covered[u])
+                    .min_by_key(|&u| (u.abs_diff(i), u))
+                    .unwrap_or(0);
+                raw[nearest]
+            }
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+struct ViewAnchor {
+    session: u32,
+    time_ms: u64,
+    index: usize,
+}
+
+/// Evaluates the blended correction at `(session, time_ms, index)` from the ordered `anchors` and
+/// their per-view corrections.
+fn eval_correction(
+    anchors: &[ViewAnchor],
+    corrs: &[Pose],
+    part_mid: DVec3,
+    session: u32,
+    time_ms: u64,
+    index: usize,
+) -> Pose {
+    if anchors.is_empty() {
+        return Pose::IDENTITY;
+    }
+    // Prefer anchors from the same session; fall back to all anchors if the session has none.
+    let same: Vec<usize> = (0..anchors.len())
+        .filter(|&k| anchors[k].session == session)
+        .collect();
+    let use_all = same.is_empty();
+    let count = if use_all { anchors.len() } else { same.len() };
+    let at = |pos: usize| if use_all { pos } else { same[pos] };
+
+    // Use time_ms when the session's anchors have increasing timestamps, else fall back to index.
+    let has_time = !use_all
+        && count >= 2
+        && anchors[at(count - 1)].time_ms > anchors[at(0)].time_ms;
+
+    if has_time {
+        if time_ms <= anchors[at(0)].time_ms {
+            return corrs[at(0)];
+        }
+        if time_ms >= anchors[at(count - 1)].time_ms {
+            return corrs[at(count - 1)];
+        }
+        let mut hi = 1usize;
+        while hi < count && anchors[at(hi)].time_ms < time_ms {
+            hi += 1;
+        }
+        let lo = hi - 1;
+        let (ia, ib) = (at(lo), at(hi));
+        let (t0, t1) = (anchors[ia].time_ms, anchors[ib].time_ms);
+        let alpha = if t1 > t0 {
+            (time_ms - t0) as f64 / (t1 - t0) as f64
+        } else {
+            0.0
+        };
+        blend_correction(&corrs[ia], &corrs[ib], part_mid, alpha)
+    } else {
+        if index <= anchors[at(0)].index {
+            return corrs[at(0)];
+        }
+        if index >= anchors[at(count - 1)].index {
+            return corrs[at(count - 1)];
+        }
+        let mut hi = 1usize;
+        while hi < count && anchors[at(hi)].index < index {
+            hi += 1;
+        }
+        let lo = hi - 1;
+        let (ia, ib) = (at(lo), at(hi));
+        let (i0, i1) = (anchors[ia].index, anchors[ib].index);
+        let alpha = if i1 > i0 {
+            (index - i0) as f64 / (i1 - i0) as f64
+        } else {
+            0.0
+        };
+        blend_correction(&corrs[ia], &corrs[ib], part_mid, alpha)
+    }
+}
+
+/// Core graph solver + decision + 4-fold holdout proof over abstract views and links.
+/// Shared by `close_pass` and the synthetic pose-graph unit tests.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_and_prove(
+    live_poses: &[Pose],
+    centres: &[DVec3],
+    levers: &[f64],
+    turn_links: &[Link],
+    loop_links: &[Link],
+    s: &ClosureSettings,
+    cancel: &AtomicBool,
+    proof: &mut Proof,
+) -> Result<Result<(Vec<Pose>, Vec<f64>, f64, f64), Reason>, Cancelled> {
+    let n = live_poses.len();
+    let part_mid = (0..n)
+        .map(|i| live_poses[i].apply(centres[i]))
+        .sum::<DVec3>()
+        / n.max(1) as f64;
+
+    proof.accepted_loops = loop_links.len();
+    let loop_ends: Vec<(usize, usize)> = loop_links.iter().map(|l| (l.a, l.b)).collect();
+    proof.disjoint_loops = count_disjoint_loops(&loop_ends);
+    let (npairs, agree_share) = neighbour_loop_agreement(live_poses, loop_links, part_mid);
+    proof.neighbour_loop_pairs = npairs;
+    proof.neighbour_loop_agree_share = agree_share;
+
+    if loop_links.len() < s.min_loops
+        || proof.disjoint_loops < s.min_disjoint_loops
+        || (s.check_neighbour_agree && npairs > 0 && agree_share < s.min_neighbour_loop_agree)
+    {
+        return Ok(Err(Reason::LoopsUnclear));
+    }
+
+    let bridges = bridge_unlinked_steps(live_poses, centres, levers, turn_links);
+    let mut all_links = Vec::with_capacity(turn_links.len() + bridges.len() + loop_links.len());
+    all_links.extend_from_slice(turn_links);
+    all_links.extend_from_slice(&bridges);
+    let loop_offset = all_links.len();
+    all_links.extend_from_slice(loop_links);
+
+    let mut free = vec![true; n];
+    free[0] = false;
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Cancelled);
+    }
+    let Some(solved) = solve(live_poses, &free, &all_links, None, &SOLVE_CUTS, cancel) else {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Cancelled);
+        }
+        return Ok(Err(Reason::NotProven("solve_failed")));
+    };
+
+    let final_poses = solved.poses;
+    let loop_weights: Vec<f64> = solved.weights[loop_offset..].to_vec();
+
+    let live_loop_gaps: Vec<f64> = loop_links
+        .iter()
+        .map(|l| link_error_mm(l, live_poses))
+        .collect();
+    let after_loop_gaps: Vec<f64> = loop_links
+        .iter()
+        .map(|l| link_error_mm(l, &final_poses))
+        .collect();
+    let gap_before_mm = quantile(live_loop_gaps, 0.5);
+    let gap_after_mm = quantile(after_loop_gaps, 0.5);
+
+    // Loop weights rule: at least 0.7 of loops keep weight > 0.3.
+    let w_above = loop_weights.iter().filter(|&&w| w > 0.3).count();
+    proof.loop_weight_above_03_share = w_above as f64 / loop_links.len().max(1) as f64;
+
+    // Turn links rule: median not worse than live (on real fitted turn links).
+    let turn_before: Vec<f64> = turn_links
+        .iter()
+        .map(|l| link_error_mm(l, live_poses))
+        .collect();
+    let turn_after: Vec<f64> = turn_links
+        .iter()
+        .map(|l| link_error_mm(l, &final_poses))
+        .collect();
+    proof.turn_median_before_mm = quantile(turn_before, 0.5);
+    proof.turn_median_after_mm = quantile(turn_after, 0.5);
+
+    // 4-fold hold-out along the pass (loops are ordered by (a, b)).
+    let l_count = loop_links.len();
+    let block_of = |k: usize| (k * 4) / l_count.max(1);
+    let round_results: Vec<Result<(Vec<(f64, f64)>, f64), Cancelled>> = (0..4usize)
+        .into_par_iter()
+        .map(|q| {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Cancelled);
+            }
+            let mut hidden_indices = Vec::new();
+            let mut shown_links = Vec::with_capacity(all_links.len());
+            shown_links.extend_from_slice(turn_links);
+            shown_links.extend_from_slice(&bridges);
+            let mut covered_q = vec![false; n];
+            for (k, lp) in loop_links.iter().enumerate() {
+                if block_of(k) == q {
+                    hidden_indices.push(k);
+                } else {
+                    shown_links.push(lp.clone());
+                    let lo = lp.a.min(lp.b);
+                    let hi = lp.a.max(lp.b).min(n.saturating_sub(1));
+                    for v in lo..=hi {
+                        covered_q[v] = true;
+                    }
+                }
+            }
+            if hidden_indices.is_empty() {
+                return Ok((Vec::new(), 0.0));
+            }
+            let Some(sq) = solve(live_poses, &free, &shown_links, None, &SOLVE_CUTS, cancel) else {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(Cancelled);
+                }
+                return Ok((Vec::new(), f64::INFINITY));
+            };
+            let preds: Vec<(f64, f64)> = hidden_indices
+                .iter()
+                .filter(|&&k| loop_weights[k] > 0.3)
+                .map(|&k| {
+                    (
+                        link_error_mm(&loop_links[k], live_poses),
+                        link_error_mm(&loop_links[k], &sq.poses),
+                    )
+                })
+                .collect();
+            let diffs: Vec<f64> = (0..n)
+                .filter(|&v| covered_q[v])
+                .map(|v| view_moved_mm(&final_poses[v], &sq.poses[v], centres[v], levers[v]))
+                .collect();
+            let p95 = if diffs.is_empty() {
+                f64::INFINITY
+            } else {
+                quantile(diffs, 0.95)
+            };
+            Ok((preds, p95))
+        })
+        .collect();
+
+    let mut all_hidden_live = Vec::with_capacity(l_count);
+    let mut all_hidden_pred = Vec::with_capacity(l_count);
+    let mut round_p95 = [0.0f64; 4];
+    for (q, res) in round_results.into_iter().enumerate() {
+        let (preds, p95) = res?;
+        round_p95[q] = p95;
+        for (lv, pr) in preds {
+            all_hidden_live.push(lv);
+            all_hidden_pred.push(pr);
+        }
+    }
+    let has_hidden = !all_hidden_live.is_empty();
+    proof.round_p95_mm = round_p95;
+    proof.rounds_within_1mm = round_p95.iter().filter(|&&v| v <= 1.0).count();
+    proof.hidden_live_median_mm = quantile(all_hidden_live, 0.5);
+    proof.hidden_pred_median_mm = quantile(all_hidden_pred.clone(), 0.5);
+    proof.hidden_pred_p95_mm = quantile(all_hidden_pred, 0.95);
+
+    if s.check_proof_hidden
+        && (!has_hidden
+            || proof.hidden_pred_median_mm > 0.6 * proof.hidden_live_median_mm
+            || proof.hidden_pred_p95_mm > 2.5)
+    {
+        return Ok(Err(Reason::NotProven("hidden_loops")));
+    }
+    if s.check_proof_weights && proof.loop_weight_above_03_share < 0.7 {
+        return Ok(Err(Reason::NotProven("loop_weights")));
+    }
+    if s.check_proof_turn
+        && !turn_links.is_empty()
+        && proof.turn_median_after_mm > proof.turn_median_before_mm + 1e-6
+    {
+        return Ok(Err(Reason::NotProven("turn_links")));
+    }
+    if s.check_proof_rounds && proof.rounds_within_1mm < 3 {
+        return Ok(Err(Reason::NotProven("round_stability")));
+    }
+
+    Ok(Ok((final_poses, loop_weights, gap_before_mm, gap_after_mm)))
+}
+
+/// Computes the centre and RMS radius of a stored frame (for `moved_max_mm`), fallback to centroid/50mm.
+fn stored_centre_lever(sf: &StoredFrame) -> (DVec3, f64) {
+    let raw = if !sf.data.registration.is_empty() {
+        &sf.data.registration
+    } else {
+        &sf.data.points
+    };
+    if raw.is_empty() {
+        let c = if sf.data.centroid != Vec3::ZERO {
+            sf.data.centroid.as_dvec3()
+        } else {
+            DVec3::new(0.0, 250.0, 0.0)
+        };
+        return (c, 50.0);
+    }
+    let step = raw.len().div_ceil(200).max(1);
+    let mut sum = DVec3::ZERO;
+    let mut cnt = 0usize;
+    for (p, _) in raw.iter().step_by(step) {
+        let v = DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64);
+        if v.is_finite() && v.y > 1.0 {
+            sum += v;
+            cnt += 1;
+        }
+    }
+    if cnt == 0 {
+        return (DVec3::new(0.0, 250.0, 0.0), 50.0);
+    }
+    let c = sum / cnt as f64;
+    let mut sq = 0.0f64;
+    for (p, _) in raw.iter().step_by(step) {
+        let v = DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64);
+        if v.is_finite() && v.y > 1.0 {
+            sq += v.distance_squared(c);
+        }
+    }
+    (c, (sq / cnt as f64).sqrt().max(10.0))
+}
+
+fn build_loop_reports(
+    views: &[view::View],
+    loops: &[FittedPair],
+    live_poses: &[Pose],
+    solved_poses: Option<&[Pose]>,
+    loop_weights: Option<&[f64]>,
+) -> Vec<LoopReport> {
+    loops
+        .iter()
+        .enumerate()
+        .map(|(k, lp)| {
+            let gb = link_error_mm(&lp.link, live_poses);
+            let ga = solved_poses.map_or(gb, |p| link_error_mm(&lp.link, p));
+            let w = loop_weights.and_then(|ws| ws.get(k).copied()).unwrap_or(0.0);
+            LoopReport {
+                view_a: lp.a,
+                view_b: lp.b,
+                pic_a: views[lp.a].pic_idx,
+                pic_b: views[lp.b].pic_idx,
+                stored_a: views[lp.a].stored_idx,
+                stored_b: views[lp.b].stored_idx,
+                way_deg: lp.way_deg,
+                total_matches: lp.total_matches,
+                inliers_6px: lp.inliers_6px,
+                surface_compared: lp.surface_compared,
+                surface_median_mm: lp.surface_median_mm,
+                surface_share_05: lp.surface_share_05,
+                diff_deg: lp.diff_deg,
+                diff_mm: lp.diff_mm,
+                through: lp.through,
+                rival_ratio: lp.rival_ratio,
+                final_weight: w,
+                gap_before_mm: gb,
+                gap_after_mm: ga,
+            }
+        })
+        .collect()
+}
+
+/// Closes a finished Color pass from its stored frames and RGB pictures.
+///
+/// If the pass never came back, has too few views, has unclear loops, already fits within 0.8 mm,
+/// or fails any proof rule, returns `Outcome::Unchanged(_)` with `frames` and `pictures` bit for
+/// bit identical to the inputs.
 pub fn close_pass(
     stored: &[StoredFrame],
     pictures: &[Picture],
-    _s: &ClosureSettings,
-    _cancel: &AtomicBool,
-    _progress: &(dyn Fn(f32) + Sync),
+    s: &ClosureSettings,
+    cancel: &AtomicBool,
+    progress: &(dyn Fn(f32) + Sync),
 ) -> Result<Closure, Cancelled> {
+    progress(0.0);
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Cancelled);
+    }
+    let mut proof = Proof::default();
+
+    // Step 1: views
+    let (views, skipped_repeat) = build_views(stored, pictures, s, cancel)?;
+    proof.views = views.len();
+    proof.skipped_repeat_views = skipped_repeat;
+    progress(0.25);
+    if views.len() < s.min_views {
+        progress(1.0);
+        return Ok(unchanged(
+            stored,
+            pictures,
+            Reason::TooFewPictures,
+            0,
+            0.0,
+            0.0,
+            0.0,
+            proof,
+            Vec::new(),
+        ));
+    }
+
+    // Step 2: select pairs
+    let (turn_cands, loop_cands) = select_pairs(&views, s);
+    proof.turn_candidates = turn_cands.len();
+    proof.loop_candidates = loop_cands.len();
+    if loop_cands.is_empty() {
+        progress(1.0);
+        return Ok(unchanged(
+            stored,
+            pictures,
+            Reason::NeverCameBack,
+            0,
+            0.0,
+            0.0,
+            0.0,
+            proof,
+            Vec::new(),
+        ));
+    }
+
+    // Steps 3-5: fit and check pairs
+    let (turn_pairs, loops, _usual_through) =
+        fit_all_pairs(&views, &turn_cands, &loop_cands, s, cancel)?;
+    proof.turn_links = turn_pairs.len();
+    progress(0.60);
+
+    let live_poses: Vec<Pose> = views.iter().map(|v| v.pose).collect();
+    let centres: Vec<DVec3> = views.iter().map(|v| v.centre).collect();
+    let levers: Vec<f64> = views.iter().map(|v| v.rms_radius).collect();
+    let turn_links: Vec<Link> = turn_pairs.iter().map(|p| p.link.clone()).collect();
+    let loop_links: Vec<Link> = loops.iter().map(|p| p.link.clone()).collect();
+
+    // Steps 6-7: solve and prove
+    let res = solve_and_prove(
+        &live_poses,
+        &centres,
+        &levers,
+        &turn_links,
+        &loop_links,
+        s,
+        cancel,
+        &mut proof,
+    )?;
+    progress(0.90);
+
+    let (solved_poses, loop_weights, gap_before_mm, gap_after_mm) = match res {
+        Ok(ok) => ok,
+        Err(reason) => {
+            let reports = build_loop_reports(&views, &loops, &live_poses, None, None);
+            let gb = quantile(
+                loop_links
+                    .iter()
+                    .map(|l| link_error_mm(l, &live_poses))
+                    .collect(),
+                0.5,
+            );
+            progress(1.0);
+            return Ok(unchanged(
+                stored,
+                pictures,
+                reason,
+                loops.len(),
+                gb,
+                gb,
+                0.0,
+                proof,
+                reports,
+            ));
+        }
+    };
+
+    // Step 8: blend corrections onto frames and pictures in between.
+    let part_mid = (0..views.len())
+        .map(|i| live_poses[i].apply(centres[i]))
+        .sum::<DVec3>()
+        / views.len().max(1) as f64;
+    let raw_corrs = view_corrections(&live_poses, &solved_poses, &loop_links);
+
+    let frame_anchors: Vec<ViewAnchor> = views
+        .iter()
+        .map(|v| ViewAnchor {
+            session: v.session,
+            time_ms: stored[v.stored_idx].time_ms,
+            index: v.stored_idx,
+        })
+        .collect();
+    let pic_anchors: Vec<ViewAnchor> = views
+        .iter()
+        .map(|v| ViewAnchor {
+            session: v.session,
+            time_ms: v.time_ms,
+            index: v.pic_idx,
+        })
+        .collect();
+
+    // Anchor so the first stored frame keeps its pose.
+    let anchor_inv = if let Some(first) = stored.first() {
+        eval_correction(&frame_anchors, &raw_corrs, part_mid, first.session, first.time_ms, 0)
+            .inverse()
+    } else {
+        Pose::IDENTITY
+    };
+    let corrs: Vec<Pose> = raw_corrs.iter().map(|c| anchor_inv.then(c)).collect();
+
+    let mut out_frames = Vec::with_capacity(stored.len());
+    let mut moved_max_mm = 0.0f64;
+    for (fi, sf) in stored.iter().enumerate() {
+        if fi == 0 {
+            out_frames.push(sf.data.pose);
+            continue;
+        }
+        let c = eval_correction(&frame_anchors, &corrs, part_mid, sf.session, sf.time_ms, fi);
+        let live_p = Pose::of(&sf.data.pose);
+        let new_p = c.then(&live_p);
+        if !sf.data.discarded {
+            let (ctr, lev) = stored_centre_lever(sf);
+            moved_max_mm = moved_max_mm.max(view_moved_mm(&live_p, &new_p, ctr, lev));
+        }
+        out_frames.push(new_p.to_transform());
+    }
+
+    let loop_reports = build_loop_reports(
+        &views,
+        &loops,
+        &live_poses,
+        Some(&solved_poses),
+        Some(&loop_weights),
+    );
+
+    if moved_max_mm < s.min_move_mm {
+        progress(1.0);
+        return Ok(unchanged(
+            stored,
+            pictures,
+            Reason::AlreadyFits,
+            loops.len(),
+            gap_before_mm,
+            gap_after_mm,
+            moved_max_mm,
+            proof,
+            loop_reports,
+        ));
+    }
+
+    let mut out_pictures = Vec::with_capacity(pictures.len());
+    for (pi, pic) in pictures.iter().enumerate() {
+        let c = eval_correction(
+            &pic_anchors,
+            &corrs,
+            part_mid,
+            pic.session,
+            pic.rgb.timestamp_ms,
+            pi,
+        );
+        let live_p = Pose::of(&pic.rgb.sensor_pose);
+        out_pictures.push(c.then(&live_p).to_transform());
+    }
+
+    progress(1.0);
     Ok(Closure {
-        outcome: Outcome::Unchanged(Reason::TooFewPictures),
-        frames: stored.iter().map(|f| f.data.pose).collect(),
-        pictures: pictures.iter().map(|p| p.rgb.sensor_pose).collect(),
-        loops: 0,
-        gap_before_mm: 0.0,
-        gap_after_mm: 0.0,
-        moved_max_mm: 0.0,
-        proof: Proof::default(),
-        loop_reports: Vec::new(),
+        outcome: Outcome::Corrected,
+        frames: out_frames,
+        pictures: out_pictures,
+        loops: loops.len(),
+        gap_before_mm,
+        gap_after_mm,
+        moved_max_mm,
+        proof,
+        loop_reports,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::DQuat;
+
+    fn orbit_pose(deg: f64, radius: f64) -> Pose {
+        let q = DQuat::from_rotation_z(deg.to_radians());
+        Pose {
+            q,
+            t: q * DVec3::new(0.0, -radius, 0.0),
+        }
+    }
+
+    fn isotropic_info(lever: f64, sigma_mm: f64) -> M6 {
+        let r_inf = (lever / sigma_mm).powi(2);
+        let t_inf = 1.0 / (sigma_mm * sigma_mm);
+        std::array::from_fn(|r| {
+            std::array::from_fn(|c| {
+                if r != c {
+                    0.0
+                } else if r < 3 {
+                    r_inf
+                } else {
+                    t_inf
+                }
+            })
+        })
+    }
+
+    fn make_link(a: usize, b: usize, rel: Pose, pivot: DVec3, lever: f64, sigma_mm: f64) -> Link {
+        let info = isotropic_info(lever, sigma_mm);
+        Link {
+            a,
+            b,
+            rel,
+            pivot,
+            lever,
+            info,
+            loose_info: info,
+            weakest_share: 0.2,
+            firm: false,
+        }
+    }
+
+    /// Builds a synthetic turntable chain over `total_deg` with `step_deg` per view, where live
+    /// poses read `drift_frac` long (e.g. +0.01 = 1% long).
+    fn synthetic_chain(
+        total_deg: f64,
+        step_deg: f64,
+        drift_frac: f64,
+        wrong_loop_fraction: f64,
+        all_loops_off_deg: f64,
+    ) -> (Vec<Pose>, Vec<Pose>, Vec<DVec3>, Vec<f64>, Vec<Link>, Vec<Link>) {
+        let n = (total_deg / step_deg).round() as usize + 1;
+        let radius = 250.0;
+        let pivot = DVec3::new(0.0, radius, 0.0);
+        let lever = 50.0;
+        let truth: Vec<Pose> = (0..n).map(|i| orbit_pose(i as f64 * step_deg, radius)).collect();
+        let live: Vec<Pose> = (0..n)
+            .map(|i| orbit_pose(i as f64 * step_deg * (1.0 + drift_frac), radius))
+            .collect();
+        let centres = vec![pivot; n];
+        let levers = vec![lever; n];
+
+        let mut turn_links = Vec::new();
+        for i in 0..n {
+            for &d in &[1usize, 2, 4, 6] {
+                if i + d < n && (d as f64 * step_deg) <= 30.0 {
+                    let rel = truth[i + d].inverse().then(&truth[i]);
+                    turn_links.push(make_link(i, i + d, rel, pivot, lever, 0.15));
+                }
+            }
+        }
+
+        let mut loop_links = Vec::new();
+        let mut loop_idx = 0usize;
+        for i in 0..n {
+            for j in (i + 9)..n {
+                let way = (j - i) as f64 * step_deg;
+                let dir = live[i].inverse().then(&live[j]).angle_deg();
+                if way >= 60.0 && dir <= 20.0 && way >= 3.0 * dir {
+                    let mut rel = truth[j].inverse().then(&truth[i]);
+                    if all_loops_off_deg.abs() > 0.0 {
+                        let off = Pose::small(
+                            &[0.0, 0.0, all_loops_off_deg.to_radians(), 0.0, 0.0, 0.0],
+                            pivot,
+                        );
+                        rel = off.then(&rel);
+                    } else if wrong_loop_fraction > 0.0
+                        && ((loop_idx * 97 + 13) % 100) < (wrong_loop_fraction * 100.0) as usize
+                    {
+                        // 10% wrong loops: 6 deg + 6 mm outlier
+                        let off = Pose::small(
+                            &[0.0, 0.0, 6.0f64.to_radians(), 6.0, -3.0, 2.0],
+                            pivot,
+                        );
+                        rel = off.then(&rel);
+                    }
+                    loop_links.push(make_link(i, j, rel, pivot, lever, 0.15));
+                    loop_idx += 1;
+                }
+            }
+        }
+        (truth, live, centres, levers, turn_links, loop_links)
+    }
+
+    /// Brief test: a made-up chain over 450 degrees reading 1 % long ends within 0.1 degrees,
+    /// also with 10 % wrong loops.
+    #[test]
+    fn chain_over_450_deg_reading_1pct_long_closes_within_01_deg_and_tolerates_10pct_wrong_loops() {
+        for wrong_frac in [0.0, 0.10] {
+            let (truth, live, centres, levers, turns, loops) =
+                synthetic_chain(450.0, 5.0, 0.01, wrong_frac, 0.0);
+            assert!(loops.len() >= 20, "loops {}", loops.len());
+            let mut proof = Proof::default();
+            let s = ClosureSettings::default();
+            let cancel = AtomicBool::new(false);
+            let res = solve_and_prove(
+                &live, &centres, &levers, &turns, &loops, &s, &cancel, &mut proof,
+            )
+            .expect("not cancelled")
+            .unwrap_or_else(|r| panic!("wrong_frac={wrong_frac}: refused with {r:?}, {proof:?}"));
+            let (solved, _weights, gb, ga) = res;
+            assert!(gb > 1.0 && ga < 0.2, "gap {gb:.2} -> {ga:.2} mm");
+            let max_deg = solved
+                .iter()
+                .zip(&truth)
+                .map(|(g, t)| g.then(&t.inverse()).angle_deg())
+                .fold(0.0f64, f64::max);
+            assert!(
+                max_deg < 0.1,
+                "wrong_frac={wrong_frac}: max angle error {max_deg:.4} deg >= 0.1"
+            );
+        }
+    }
+
+    /// Brief test: loops all 4 degrees off are refused over 720 degrees by the proof.
+    #[test]
+    fn loops_all_four_degrees_off_over_720_deg_are_refused_by_proof() {
+        // Every loop is consistently 4 degrees off (so neighbour agreement is 1.0!), over two
+        // full turns (720 deg), where loops spanning 1 turn vs 2 turns contradict each other in
+        // the pose graph and the hold-out proof refuses it.
+        let (_truth, live, centres, levers, turns, loops) =
+            synthetic_chain(720.0, 6.0, 0.0, 0.0, 4.0);
+        assert!(loops.len() >= 40, "loops {}", loops.len());
+        let mut proof = Proof::default();
+        let s = ClosureSettings::default();
+        let cancel = AtomicBool::new(false);
+        let res = solve_and_prove(
+            &live, &centres, &levers, &turns, &loops, &s, &cancel, &mut proof,
+        )
+        .expect("not cancelled");
+        assert!(
+            matches!(res, Err(Reason::NotProven(_))),
+            "720 deg with all loops 4 deg off must be refused by proof, got {:?}, proof={proof:?}",
+            res.err()
+        );
+    }
+
+    /// Rule-level test: each proof rule catches a failure crafted for it, and fails without it.
+    #[test]
+    fn each_proof_and_clarity_rule_blocks_its_failure_mode() {
+        let cancel = AtomicBool::new(false);
+        // 1) Neighbouring loop disagreement -> LoopsUnclear
+        let (_truth, live, centres, levers, turns, mut loops) =
+            synthetic_chain(450.0, 5.0, 0.01, 0.0, 0.0);
+        for (k, lp) in loops.iter_mut().enumerate() {
+            let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
+            let off = Pose::small(
+                &[0.0, 0.0, (sign * 2.5f64).to_radians(), 0.0, 0.0, 0.0],
+                lp.pivot,
+            );
+            lp.rel = off.then(&lp.rel);
+        }
+        let mut proof = Proof::default();
+        let s = ClosureSettings::default();
+        let r = solve_and_prove(&live, &centres, &levers, &turns, &loops, &s, &cancel, &mut proof)
+            .unwrap();
+        assert_eq!(r.err(), Some(Reason::LoopsUnclear));
+        let mut s_no_agree = s.clone();
+        s_no_agree.check_neighbour_agree = false;
+        let r2 = solve_and_prove(
+            &live,
+            &centres,
+            &levers,
+            &turns,
+            &loops,
+            &s_no_agree,
+            &cancel,
+            &mut proof,
+        )
+        .unwrap();
+        assert_ne!(r2.err(), Some(Reason::LoopsUnclear));
+
+        // 2) Turn links rule: exact live poses with loops pulling away makes turn links worse ->
+        //    NotProven("turn_links") when hidden_loops/weights/rounds are switched off.
+        let (_truth, live0, centres, levers, turns, loops_bad) =
+            synthetic_chain(420.0, 6.0, 0.0, 0.0, 2.0);
+        let mut s_only_turn = ClosureSettings::default();
+        s_only_turn.check_proof_hidden = false;
+        s_only_turn.check_proof_weights = false;
+        s_only_turn.check_proof_rounds = false;
+        let r_turn = solve_and_prove(
+            &live0,
+            &centres,
+            &levers,
+            &turns,
+            &loops_bad,
+            &s_only_turn,
+            &cancel,
+            &mut proof,
+        )
+        .unwrap();
+        assert_eq!(r_turn.err(), Some(Reason::NotProven("turn_links")));
+
+        // 3) Loop weights rule: 35% conflicting outlier loops (each 6 deg off) -> share < 0.7 ->
+        //    NotProven("loop_weights") when tested alone.
+        let (_t7, l7, c7, lev7, t7_links, l7_links) = synthetic_chain(720.0, 6.0, 0.0, 0.0, 4.0);
+        let (_tw, lw, cw, levw, tw_links, lw_links) =
+            synthetic_chain(450.0, 5.0, 0.01, 0.40, 0.0);
+        let mut s_only_w = ClosureSettings::default();
+        s_only_w.check_neighbour_agree = false;
+        s_only_w.check_proof_hidden = false;
+        s_only_w.check_proof_turn = false;
+        s_only_w.check_proof_rounds = false;
+        let r_w = solve_and_prove(
+            &lw, &cw, &levw, &tw_links, &lw_links, &s_only_w, &cancel, &mut proof,
+        )
+        .unwrap();
+        assert_eq!(r_w.err(), Some(Reason::NotProven("loop_weights")));
+
+        // 4) Hidden loops rule alone on 720-deg biased loops.
+        let mut s_only_h = ClosureSettings::default();
+        s_only_h.check_proof_weights = false;
+        s_only_h.check_proof_turn = false;
+        s_only_h.check_proof_rounds = false;
+        let r_h = solve_and_prove(
+            &l7, &c7, &lev7, &t7_links, &l7_links, &s_only_h, &cancel, &mut proof,
+        )
+        .unwrap();
+        assert_eq!(r_h.err(), Some(Reason::NotProven("hidden_loops")));
+
+        // 5) Round stability rule: loops only at the start + end with conflicting corrections make
+        //    removing quarters jump > 1 mm.
+        let mut s_only_r = ClosureSettings::default();
+        s_only_r.check_proof_hidden = false;
+        s_only_r.check_proof_weights = false;
+        s_only_r.check_proof_turn = false;
+        let r_stab = solve_and_prove(
+            &l7, &c7, &lev7, &t7_links, &l7_links, &s_only_r, &cancel, &mut proof,
+        )
+        .unwrap();
+        assert_eq!(r_stab.err(), Some(Reason::NotProven("round_stability")));
+    }
+
+    /// Blending a pure rotation correction about `part_mid` stays a pure rotation about `part_mid`.
+    #[test]
+    fn blending_correction_about_part_middle_preserves_pivot() {
+        let part_mid = DVec3::new(15.0, 260.0, 45.0);
+        let c0 = Pose::IDENTITY;
+        let c1 = Pose::small(&[0.0, 0.0, 10.0f64.to_radians(), 0.0, 0.0, 0.0], part_mid);
+        let mid = blend_correction(&c0, &c1, part_mid, 0.5);
+        assert!((mid.angle_deg() - 5.0).abs() < 1e-9);
+        assert!(
+            (mid.apply(part_mid) - part_mid).length() < 1e-9,
+            "pure rotation about part_mid must not shift part_mid"
+        );
+    }
 }

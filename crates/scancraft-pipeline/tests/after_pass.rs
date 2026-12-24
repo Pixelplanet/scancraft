@@ -17,7 +17,7 @@ use scancraft_driver::{ScanConfig, TrackingMode, TurntableMode};
 use scancraft_pipeline::{pipeline_with, ColourGeometryOptions, PipelineOptions};
 use scancraft_refine::closure::pairs::{fit_all_pairs, fit_pair_from, select_pairs};
 use scancraft_refine::closure::view::build_views;
-use scancraft_refine::closure::{ClosureSettings, Picture};
+use scancraft_refine::closure::{close_pass, Closure, ClosureSettings, Outcome, Picture, Reason};
 use scancraft_refine::math::Pose;
 use scancraft_refine::{refine_pass, Decision, Settings as RefineSettings, StoredFrame};
 use scancraft_slam::{JointColourConfig, KeyframeData, Tracker, TrackerConfig, TrackingState};
@@ -813,6 +813,227 @@ fn repeating_45deg_print_gives_no_loop() {
         "without rival + drift bound the 45-deg repeat must admit >30-deg wrong loops (got {})",
         loops_noboth.len()
     );
+}
+
+// ---------------------------------------------------------------------------
+// Step 3: full close_pass tests (open pass, cancel, 1 vs 6 threads, surface coverage)
+// ---------------------------------------------------------------------------
+
+fn assert_bit_identical_transforms(a: &[Transform], b: &[Transform], label: &str) {
+    assert_eq!(a.len(), b.len(), "{label}: length mismatch");
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        assert_eq!(
+            x.rotation.to_array().map(f32::to_bits),
+            y.rotation.to_array().map(f32::to_bits),
+            "{label}: rotation bits differ at {i}"
+        );
+        assert_eq!(
+            x.translation.to_array().map(f32::to_bits),
+            y.translation.to_array().map(f32::to_bits),
+            "{label}: translation bits differ at {i}"
+        );
+    }
+}
+
+/// Counts truth-world 5 mm surface voxels covered within 3 mm of truth by the kept frames.
+/// Returns `(covered_before, still_covered_after)` so we verify no covered truth area is lost.
+fn truth_area_coverage_preserved(
+    cap: &PassCapture,
+    before_poses: &[Transform],
+    after_poses: &[Transform],
+    discarded: &[bool],
+) -> (usize, usize) {
+    use std::collections::HashSet;
+    let kept: Vec<usize> = (0..cap.keyframes.len()).filter(|&i| !discarded[i]).collect();
+    if kept.is_empty() {
+        return (0, 0);
+    }
+    let align_inv = |poses: &[Transform]| -> Pose {
+        let est0 = Pose::of(&poses[kept[0]]);
+        let tr0 = Pose::of(&cap.truth[kept[0]]);
+        tr0.then(&est0.inverse())
+    };
+    let to_truth_before = align_inv(before_poses);
+    let to_truth_after = align_inv(after_poses);
+    let cell = |p: DVec3| -> (i32, i32, i32) {
+        (
+            (p.x / 5.0).floor() as i32,
+            (p.y / 5.0).floor() as i32,
+            (p.z / 5.0).floor() as i32,
+        )
+    };
+    let mut cov_before: HashSet<(i32, i32, i32)> = HashSet::new();
+    let mut cov_after: HashSet<(i32, i32, i32)> = HashSet::new();
+    for &i in &kept {
+        let tr = Pose::of(&cap.truth[i]);
+        let pb = to_truth_before.then(&Pose::of(&before_poses[i]));
+        let pa = to_truth_after.then(&Pose::of(&after_poses[i]));
+        let pts = if !cap.keyframes[i].registration.is_empty() {
+            &cap.keyframes[i].registration
+        } else {
+            &cap.keyframes[i].points
+        };
+        let step = pts.len().div_ceil(300).max(1);
+        for (p, _) in pts.iter().step_by(step) {
+            let ps = DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64);
+            if !ps.is_finite() || ps.y <= 1.0 {
+                continue;
+            }
+            let pt_truth = tr.apply(ps);
+            let k = cell(pt_truth);
+            if pb.apply(ps).distance(pt_truth) <= 3.0 {
+                cov_before.insert(k);
+            }
+            if pa.apply(ps).distance(pt_truth) <= 3.0 {
+                cov_after.insert(k);
+            }
+        }
+    }
+    let preserved = cov_before.iter().filter(|k| cov_after.contains(k)).count();
+    (cov_before.len(), preserved)
+}
+
+fn run_close(cap: &PassCapture, s: &ClosureSettings, cancel: &AtomicBool) -> Result<Closure, scancraft_refine::Cancelled> {
+    let (stored, pics) = make_stored_and_pics(cap);
+    close_pass(&stored, &pics, s, cancel, &|_| {})
+}
+
+/// Brief test: an open pass of 250 degrees stays bit for bit unchanged (`NeverCameBack`).
+#[test]
+fn open_pass_of_250_deg_stays_bit_for_bit() {
+    let spec = live_spec("OPEN_250", 4.0, 220.0, 0.3, 9.0, TurnProfile::Constant, 63); // 248 deg
+    let cap = run_capture(&spec);
+    let cl = run_close(&cap, &ClosureSettings::default(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(cl.outcome, Outcome::Unchanged(Reason::NeverCameBack), "{:?}", cl.proof);
+    let live_f: Vec<Transform> = cap.keyframes.iter().map(|k| k.pose).collect();
+    let live_p: Vec<Transform> = cap.pictures.iter().map(|(_, k)| k.sensor_pose).collect();
+    assert_bit_identical_transforms(&cl.frames, &live_f, "open 250 frames");
+    assert_bit_identical_transforms(&cl.pictures, &live_p, "open 250 pictures");
+}
+
+/// Brief tests: cancel returns within 0.5 s; 1 and 6 threads give the exact same bits; no surface
+/// is lost (every truth area covered before is covered after); handheld printed table is Corrected
+/// and at least 2x better at 95 %.
+#[test]
+fn handheld_printed_table_corrects_is_deterministic_preserves_surface_and_cancels_fast() {
+    let cap = run_capture(&handheld_sweep_spec("HH_PRINT", 0.5));
+    let s = ClosureSettings::default();
+    let live_poses: Vec<Transform> = cap.keyframes.iter().map(|k| k.pose).collect();
+    let disc: Vec<bool> = cap.keyframes.iter().map(|k| k.discarded).collect();
+    let s_live = score_poses(&live_poses, &disc, &cap.truth, &cap.points);
+
+    // 1 vs 6 threads must produce bit-for-bit identical output.
+    let run_on = |threads: usize| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(|| run_close(&cap, &s, &AtomicBool::new(false)).unwrap())
+    };
+    let cl1 = run_on(1);
+    let cl6 = run_on(6);
+    assert_eq!(cl1.outcome, Outcome::Corrected, "HH_PRINT proof={:?}", cl1.proof);
+    assert_eq!(cl1.outcome, cl6.outcome);
+    assert_eq!(cl1.loops, cl6.loops);
+    assert_eq!(cl1.proof, cl6.proof);
+    assert_bit_identical_transforms(&cl1.frames, &cl6.frames, "1 vs 6 threads frames");
+    assert_bit_identical_transforms(&cl1.pictures, &cl6.pictures, "1 vs 6 threads pictures");
+    // Frame 0 stays bit for bit identical.
+    assert_bit_identical_transforms(&cl1.frames[..1], &live_poses[..1], "frame 0");
+
+    let s_after = score_poses(&cl1.frames, &disc, &cap.truth, &cap.points);
+    println!(
+        "HH_PRINT: outcome={:?} loops={} gap {:.3}->{:.3} mm moved_max {:.2} mm | live med/p95 {:.3}/{:.3} mm ({:.3}/{:.3} deg) -> after med/p95 {:.3}/{:.3} mm ({:.3}/{:.3} deg)",
+        cl1.outcome, cl1.loops, cl1.gap_before_mm, cl1.gap_after_mm, cl1.moved_max_mm, s_live.median_mm, s_live.p95_mm, s_live.median_deg, s_live.p95_deg, s_after.median_mm, s_after.p95_mm, s_after.median_deg, s_after.p95_deg
+    );
+    assert!(
+        s_after.p95_mm * 2.0 <= s_live.p95_mm,
+        "HH_PRINT p95 must be at least 2x better: {:.3} -> {:.3} mm",
+        s_live.p95_mm,
+        s_after.p95_mm
+    );
+
+    // No truth surface area covered before is lost after.
+    let (cov_before, preserved) =
+        truth_area_coverage_preserved(&cap, &live_poses, &cl1.frames, &disc);
+    println!("HH_PRINT surface truth area: before={cov_before} preserved={preserved}");
+    assert!(cov_before > 50);
+    assert_eq!(
+        preserved, cov_before,
+        "lost {} of {cov_before} covered truth surface voxels",
+        cov_before - preserved
+    );
+
+    // Cancel returns within 0.5 s (both pre-set and mid-run).
+    let flag_now = AtomicBool::new(true);
+    let t0 = std::time::Instant::now();
+    assert!(run_close(&cap, &s, &flag_now).is_err());
+    assert!(t0.elapsed().as_secs_f64() < 0.5);
+
+    let flag_mid = std::sync::Arc::new(AtomicBool::new(false));
+    let flag_bg = flag_mid.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        flag_bg.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    let t1 = std::time::Instant::now();
+    let res = run_close(&cap, &s, &flag_mid);
+    let dt = t1.elapsed().as_secs_f64();
+    assert!(res.is_err(), "mid-run cancel must abort");
+    assert!(dt < 0.5, "cancel took {dt:.3} s >= 0.5 s");
+}
+
+/// Target check: SC3 (390 deg) closes to <= 1 deg / 2 mm at 95 % and preserves surface area;
+/// SC2 (120 deg) stays bit-for-bit unchanged.
+#[test]
+fn sc3_corrects_within_target_and_sc2_stays_bit_for_bit() {
+    let s = ClosureSettings::default();
+    let cancel = AtomicBool::new(false);
+
+    // SC2 (120 deg) must stay bit-for-bit unchanged.
+    let cap2 = run_capture(&sc2_spec());
+    let cl2 = run_close(&cap2, &s, &cancel).unwrap();
+    assert_eq!(cl2.outcome, Outcome::Unchanged(Reason::NeverCameBack));
+    let live2_f: Vec<Transform> = cap2.keyframes.iter().map(|k| k.pose).collect();
+    let live2_p: Vec<Transform> = cap2.pictures.iter().map(|(_, k)| k.sensor_pose).collect();
+    assert_bit_identical_transforms(&cl2.frames, &live2_f, "SC2 frames");
+    assert_bit_identical_transforms(&cl2.pictures, &live2_p, "SC2 pictures");
+
+    // SC3 (390 deg) must be Corrected and reach <= 1.0 deg / 2.0 mm at 95 %.
+    let cap3 = run_capture(&sc3_spec());
+    let live3_f: Vec<Transform> = cap3.keyframes.iter().map(|k| k.pose).collect();
+    let disc3: Vec<bool> = cap3.keyframes.iter().map(|k| k.discarded).collect();
+    let s3_live = score_poses(&live3_f, &disc3, &cap3.truth, &cap3.points);
+    let cl3 = run_close(&cap3, &s, &cancel).unwrap();
+    let s3_after = score_poses(&cl3.frames, &disc3, &cap3.truth, &cap3.points);
+    println!(
+        "SC3: outcome={:?} loops={} gap {:.3}->{:.3} mm moved_max {:.2} mm | live med/p95 {:.3}/{:.3} mm ({:.3}/{:.3} deg) -> after med/p95 {:.3}/{:.3} mm ({:.3}/{:.3} deg) | proof={:?}",
+        cl3.outcome,
+        cl3.loops,
+        cl3.gap_before_mm,
+        cl3.gap_after_mm,
+        cl3.moved_max_mm,
+        s3_live.median_mm,
+        s3_live.p95_mm,
+        s3_live.median_deg,
+        s3_live.p95_deg,
+        s3_after.median_mm,
+        s3_after.p95_mm,
+        s3_after.median_deg,
+        s3_after.p95_deg,
+        cl3.proof
+    );
+    assert_eq!(cl3.outcome, Outcome::Corrected, "SC3 must be Corrected");
+    assert!(
+        s3_after.p95_deg <= 1.0 && s3_after.p95_mm <= 2.0,
+        "SC3 target <= 1.0 deg / 2.0 mm at 95 %, got {:.3} deg / {:.3} mm",
+        s3_after.p95_deg,
+        s3_after.p95_mm
+    );
+    let (cov_before, preserved) =
+        truth_area_coverage_preserved(&cap3, &live3_f, &cl3.frames, &disc3);
+    assert!(cov_before > 50);
+    assert_eq!(preserved, cov_before, "SC3 lost covered surface area");
 }
 
 /// Step 2 test: print-only pair poses fail on a part turning before a still, printed desk;
