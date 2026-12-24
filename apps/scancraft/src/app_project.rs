@@ -1759,7 +1759,8 @@ impl ScanCraftApp {
     /// conflict question's Save Anyway).
     pub(crate) fn save_project_with(&mut self, target: PathBuf, overwrite: bool) {
         if let Some(why) = self.tool_blocked(Tool::SaveProject) {
-            self.save_refused(format!("Not saved: {}{}", why[..1].to_lowercase(), &why[1..]));
+            let back = if self.emptied() { self.way_back() } else { "" };
+            self.save_refused(format!("Not saved: {}{}{back}", why[..1].to_lowercase(), &why[1..]));
             return;
         }
         if target.as_os_str().is_empty() {

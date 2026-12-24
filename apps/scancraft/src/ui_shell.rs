@@ -355,13 +355,10 @@ pub fn close_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
     let Some(prompt) = app.close_prompt else { return };
     let warning = warning_icon();
     let (icon, title, message, primary, destructive) = match prompt {
-        ClosePrompt::Tab => (
-            "save",
-            "Close Project",
-            format!("{} has unsaved changes{}. Save them before closing?", app.project.name, app.staged_raw_note().map(|n| format!(", among them {n}, which Discard deletes")).unwrap_or_default()),
-            Some(if app.project.path.is_some() { "Save" } else { "Save As…" }),
-            "Discard Changes",
-        ),
+        ClosePrompt::Tab => {
+            let (message, save) = app.close_question();
+            ("save", "Close Project", message, save, "Discard Changes")
+        }
         ClosePrompt::Quit => {
             let unsaved = app.dirty_without_folder();
             let message = if unsaved.is_empty() {

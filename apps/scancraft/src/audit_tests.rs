@@ -1953,3 +1953,31 @@ fn a_save_that_cannot_copy_the_recordings_can_be_tried_again() {
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The only scan undone, then the tab closed: there is nothing to save, so the question does not
+/// offer it, and says what closing deletes and how to get the scan back.
+#[test]
+fn closing_after_the_only_scan_was_undone_does_not_offer_to_save() {
+    let dir = temp_dir("close-undone");
+    let mut app = recording_app(&dir);
+    let id = capture_pass(&mut app, plain(), 3);
+    recorded(&app, id);
+    app.undo();
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    assert!(app.passes.is_empty() && app.dirty(), "{}", app.status);
+    app.request_close_tab(app.active_tab);
+    let text = painted(&mut app, |app, ui| crate::ui_shell::close_prompt(app, ui.ctx())).join(" | ");
+    assert!(!text.contains("Save As…"), "it offers what cannot be done: {text}");
+    assert!(text.contains("nothing to save") && text.contains("Redo") && text.contains("raw scan recordings") && text.contains("Discard"), "{text}");
+    // Save All of the quit question says the same.
+    app.close_prompt = None;
+    app.save_project(dir.join("Part"));
+    assert!(app.status.starts_with("Not saved: ") && app.status.contains("Redo"), "{}", app.status);
+    app.redo();
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    app.request_close_tab(app.active_tab);
+    let text = painted(&mut app, |app, ui| crate::ui_shell::close_prompt(app, ui.ctx())).join(" | ");
+    assert!(text.contains("Save As…"), "{text}");
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}

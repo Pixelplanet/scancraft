@@ -337,6 +337,29 @@ impl ScanCraftApp {
         self.say(Tone::Normal, format!("Closed {closing}"));
     }
 
+    /// Whether the active project has nothing to save because all of it was undone or deleted.
+    pub(super) fn emptied(&self) -> bool {
+        !self.has_geometry() && self.passes.is_empty() && (self.history.can_undo() || self.history.can_redo())
+    }
+
+    /// How an emptied project ([`Self::emptied`]) gets its passes back, to add to a message.
+    pub(super) fn way_back(&self) -> &'static str {
+        if self.history.can_redo() { " · Redo brings back what was undone" } else { " · Undo brings back what was deleted" }
+    }
+
+    /// The close dialog's question about the active project, and its Save button (`None`: there is
+    /// nothing to save).
+    pub fn close_question(&self) -> (String, Option<&'static str>) {
+        let name = &self.project.name;
+        let raw = self.staged_raw_note();
+        if self.emptied() {
+            let deletes = raw.map(|n| format!(" Discard Changes deletes its {n}.")).unwrap_or_default();
+            return (format!("{name} has no scans left, so there is nothing to save{}.{deletes}", self.way_back()), None);
+        }
+        let raw = raw.map(|n| format!(", among them {n}, which Discard deletes")).unwrap_or_default();
+        (format!("{name} has unsaved changes{raw}. Save them before closing?"), Some(if self.project.path.is_some() { "Save" } else { "Save As…" }))
+    }
+
     /// The close dialog's Save: saves the active project and closes the tab once saving has
     /// worked. A project without a place yet asks where with the Save As… file dialog (opened by
     /// `try_open_save_as`), and the close waits for it.
