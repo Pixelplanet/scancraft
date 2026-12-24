@@ -934,7 +934,7 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
     let input = thousands(app.working_len());
     let source = app.working_label();
     let input_warning = matches!(tool, Tool::Reconstruct).then(|| app.working_warning()).flatten();
-    let marker_count = matches!(tool, Tool::Reconstruct).then(|| app.solid_marker_count());
+    let marker_count = (matches!(tool, Tool::Reconstruct) && app.working_has_pass_markers()).then(|| app.solid_marker_count());
     if matches!(tool, Tool::Reconstruct) {
         app.follow_mesh_detail_defaults();
     }
@@ -1039,11 +1039,9 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
         Tool::MakeSolid => {
             // The placed passes go in as separate scans; without any, the working cloud.
             let placed: Vec<(String, f32)> = app.passes.iter().filter(|p| p.meta.included && p.meta.alignment.is_placed()).map(|p| (p.name.clone(), p.meta.weight)).collect();
-            let input = if placed.is_empty() {
-                format!("{} · {} points", app.working_label(), thousands(app.working_len()))
-            } else {
-                format!("{} placed pass{}", placed.len(), if placed.len() == 1 { "" } else { "es" })
-            };
+            let input = app.solid_input_label().unwrap_or_else(|| format!("{} · {} points", app.working_label(), thousands(app.working_len())));
+            let left_out = app.solid_left_out();
+            let cleaned = app.solid_ignores_cleaning();
             let weights_differ = placed.iter().any(|p| (p.1 - placed[0].1).abs() > 1e-6);
             let top = placed.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|p| p.0.clone());
             let listed: usize = app.passes.iter().filter(|p| p.meta.included && p.meta.alignment.is_placed()).map(|p| p.markers.len()).sum();
@@ -1054,10 +1052,16 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
             if let Some(warning) = &warning {
                 kit::status_line(ui, warning, t.warning);
             }
+            if let Some((left_out, unaligned)) = &left_out {
+                kit::status_line(ui, left_out, if *unaligned { t.warning } else { t.text_dim });
+            }
+            if cleaned {
+                kit::status_line(ui, "The merged model was cleaned, but Make Solid uses the passes: clean them instead, or use Reconstruct.", t.warning);
+            }
             kit::note_with_tip(
                 ui,
                 "Make Solid uses the placed passes as separate scans and corrects offsets between them; the merged model feeds Reconstruct and Export.",
-                "Each placed pass keeps its own density and trust (merge weight), so Make Solid can take the best scan of every surface. The merged model is one fused cloud of the same passes: Reconstruct and Export work from it, Make Solid does not.",
+                "Each placed pass keeps its own density and trust (merge weight), so Make Solid can take the best scan of every surface. The merged model is one cloud put together from the passes: Reconstruct and Export work from it, Make Solid does not, nor does it see what was deleted from it.",
             );
             if !placed.is_empty() {
                 let order = if weights_differ { "the higher merge weight wins where passes overlap" } else { "equal merge weights: overlapping passes are averaged" };

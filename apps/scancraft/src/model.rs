@@ -470,12 +470,14 @@ pub struct MergedLayer {
     pub summary: String,
     /// Its Plane Cut (project frame), if it was cut: Isolate Object then knows the table.
     pub table_cut: Option<scancraft_fusion::KnownTable>,
+    /// Points were deleted from it in Clean (Make Solid does not see that: it uses the passes).
+    pub cleaned: bool,
 }
 
 impl MergedLayer {
     pub fn new(cloud: PointCloud, generation: u64, passes: Vec<u32>, summary: String) -> Self {
         let tinted = Arc::new(tinted_points(&cloud, [205, 210, 218]));
-        MergedLayer { layer: CloudLayer::new(cloud, generation), tinted, passes, summary, table_cut: None }
+        MergedLayer { layer: CloudLayer::new(cloud, generation), tinted, passes, summary, table_cut: None, cleaned: false }
     }
 }
 

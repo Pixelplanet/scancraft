@@ -228,13 +228,14 @@ impl ScanCraftApp {
         }
         let merged = self.merged.as_ref().map(|m| {
             let cloud = PointCloud::from_points(project::place(m.layer.cloud.points.clone(), &t));
-            (cloud, m.layer.visible, m.passes.clone(), m.summary.clone(), m.table_cut)
+            (cloud, m.layer.visible, m.passes.clone(), m.summary.clone(), (m.table_cut, m.cleaned))
         });
-        if let Some((cloud, visible, passes, summary, table_cut)) = merged {
+        if let Some((cloud, visible, passes, summary, (table_cut, cleaned))) = merged {
             let mut layer = MergedLayer::new(cloud, self.generation(), passes, summary);
             layer.layer.visible = visible;
             // Its Plane Cut moves with it (the passes keep theirs in their own frames).
             layer.table_cut = table_cut.map(|c| crate::plane_cut::table_into_project(&c, &t));
+            layer.cleaned = cleaned;
             self.merged = Some(layer);
         }
         let mesh = self.mesh.as_ref().map(|m| {

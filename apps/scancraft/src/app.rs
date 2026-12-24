@@ -4411,6 +4411,7 @@ impl ScanCraftApp {
                 let mut layer = MergedLayer::new(cloud, g, m.passes, m.summary);
                 layer.layer.visible = visible;
                 layer.table_cut = m.table_cut;
+                layer.cleaned = true;
                 self.merged = Some(layer);
             }
         }
@@ -5390,7 +5391,7 @@ impl ScanCraftApp {
                 let smoother = (s.mesh_auto_smooth > 0).then(|| smoother(s.mesh_auto_smooth, s.smooth_keep_edges));
                 let prepare = scancraft_mesh::PrepareConfig { suppress_artefacts: s.mesh_suppress_artefacts, remove_markers: s.mesh_remove_markers, ..Default::default() };
                 // The passes' listed markers, found on their surfaces in the job (as Make Solid does).
-                let markers_from = s.mesh_remove_markers.then(|| self.solid_input());
+                let markers_from = (s.mesh_remove_markers && self.working_has_pass_markers()).then(|| self.solid_input());
                 self.spawn_undoable("Reconstructing the surface", "Reconstruct Surface", move || {
                     let markers = match markers_from.map(project_ops::listed_markers).transpose() {
                         Ok(m) => m.unwrap_or_default(),
@@ -5483,6 +5484,7 @@ impl ScanCraftApp {
                 let names = input.passes_info().1;
                 let keep_open: Vec<_> = self.solid_keep.iter().map(|s| s.to_mesh_site()).collect();
                 let asked = keep_open.len();
+                let left_out = self.solid_left_out().map(|(text, _)| text);
                 let job = SolidJob::from_settings(s, keep_open);
                 let close_tunnels = job.config.surgery.is_some();
                 // The summary belongs to the mesh it was made with: a failed run keeps the old
@@ -5495,6 +5497,9 @@ impl ScanCraftApp {
                             // Count the sites that were actually cut: a stale mark (an orientation
                             // after the mark was set) cuts nothing and must not be claimed.
                             message.push_str(&kept_open_message(solid.report.keep_open_cut_sites, asked, solid.report.keep_open_no_axis));
+                        }
+                        if let Some(left_out) = &left_out {
+                            message.push_str(&format!(" · {left_out}"));
                         }
                         let offsets = solid_offset_lines(&solid.report, &names);
                         JobResult::Mesh { mesh: solid.mesh, analysis, message, offsets: (!offsets.is_empty()).then_some(offsets), source }

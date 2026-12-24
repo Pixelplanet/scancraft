@@ -1619,6 +1619,7 @@ impl ScanCraftApp {
                 "saved_by": crate::capture::app_build(),
                 });
                 crate::app::results::MeshSource::save(self.mesh.as_ref().and_then(|m| m.source.as_ref()), &mut settings);
+                crate::app::results::save_merged_cleaned(self.merged.as_ref().is_some_and(|m| m.cleaned), &mut settings);
                 settings
             },
             notes: self.project.notes.clone(),
@@ -2462,6 +2463,7 @@ impl ScanCraftApp {
         // A project saved before cleaning became per pass has one cleaned cloud of everything:
         // it was made from the merged model (or from all passes), so it becomes the merged model.
         let all: Vec<u32> = self.passes.iter().map(|p| p.id).collect();
+        let older_cleaned = opened.cleaned.is_some();
         let merged = match (opened.merged, opened.cleaned) {
             (Some((_, passes)), Some(cleaned)) => Some((cleaned, passes, "Cleaned merged model, opened with the project".to_string())),
             (None, Some(cleaned)) => Some((cleaned, all, "Cleaned cloud from an older project, opened as the merged model".to_string())),
@@ -2469,10 +2471,12 @@ impl ScanCraftApp {
             (None, None) => None,
         };
         let merged_table_cut = opened.merged_table_cut;
+        let merged_cleaned = older_cleaned || merged_table_cut.is_some() || crate::app::results::merged_was_cleaned(&opened.settings);
         self.merged = merged.map(|(cloud, passes, summary)| {
             let g = self.generation();
             let mut layer = MergedLayer::new(cloud, g, passes, summary);
             layer.table_cut = merged_table_cut;
+            layer.cleaned = merged_cleaned;
             layer
         });
         self.mesh = opened.mesh.map(|(m, a)| {

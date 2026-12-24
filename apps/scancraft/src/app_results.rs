@@ -51,12 +51,33 @@ impl MeshSource {
     }
 }
 
+/// Whether the merged model was cleaned, also in the project file's `settings` (only when it was).
+const MERGED_CLEANED_FIELD: &str = "merged_cleaned";
+
+pub fn save_merged_cleaned(cleaned: bool, settings: &mut serde_json::Value) {
+    if let Some(map) = settings.as_object_mut().filter(|_| cleaned) {
+        map.insert(MERGED_CLEANED_FIELD.into(), true.into());
+    }
+}
+
+pub fn merged_was_cleaned(settings: &serde_json::Value) -> bool {
+    settings.get(MERGED_CLEANED_FIELD).and_then(serde_json::Value::as_bool).unwrap_or(false)
+}
+
 /// "Pass 1", "Pass 1 and Pass 2", "Pass 1, Pass 2 and Pass 3".
 fn listed(names: &[&str]) -> String {
     match names {
         [] => String::new(),
         [one] => one.to_string(),
         [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
+/// "Pass 1, Pass 2" up to three names, else "Pass 1, Pass 2 and 3 more".
+fn few(names: &[&str]) -> String {
+    match names.len() {
+        0..=3 => names.join(", "),
+        n => format!("{} and {} more", names[..2].join(", "), n - 2),
     }
 }
 
@@ -169,11 +190,45 @@ impl ScanCraftApp {
             return self.working_source().to_owned();
         }
         let names: Vec<&str> = self.input_passes().filter(|p| p.layer.len() > 0).map(|p| p.name.as_str()).collect();
-        match names.len() {
-            0 => self.working_source().to_owned(),
-            1..=3 => names.join(", "),
-            n => format!("{} and {} more", names[..2].join(", "), n - 2),
+        if names.is_empty() { self.working_source().to_owned() } else { few(&names) }
+    }
+
+    /// The passes Make Solid takes, by name (`None`: no pass is placed, it takes the working cloud).
+    /// A pass that is hidden while others are shown says so: the view then shows other data.
+    pub fn solid_input_label(&self) -> Option<String> {
+        let any_shown = self.passes.iter().any(|p| p.layer.visible);
+        let names: Vec<String> = self
+            .passes
+            .iter()
+            .filter(|p| p.meta.included && p.meta.alignment.is_placed())
+            .map(|p| if any_shown && !p.layer.visible { format!("{} (hidden)", p.name) } else { p.name.clone() })
+            .collect();
+        (!names.is_empty()).then(|| few(&names.iter().map(String::as_str).collect::<Vec<_>>()))
+    }
+
+    /// The passes Make Solid leaves out and why ("Left out: Pass 2 (not aligned)"), and whether
+    /// one of them is missing only because it is not aligned.
+    pub fn solid_left_out(&self) -> Option<(String, bool)> {
+        if !self.passes.iter().any(|p| p.meta.included && p.meta.alignment.is_placed()) {
+            return None;
         }
+        let out: Vec<(&str, bool)> =
+            self.passes.iter().filter(|p| !p.meta.included || !p.meta.alignment.is_placed()).map(|p| (p.name.as_str(), p.meta.included)).collect();
+        let list = |unaligned: bool| out.iter().filter(|o| o.1 == unaligned).map(|o| o.0).collect::<Vec<_>>();
+        let part = |names: Vec<&str>, why: &str| (!names.is_empty()).then(|| format!("{} ({why})", few(&names)));
+        let parts: Vec<String> = [part(list(true), "not aligned"), part(list(false), "left out of Merge")].into_iter().flatten().collect();
+        (!parts.is_empty()).then(|| (format!("Left out: {}", parts.join(", ")), out.iter().any(|o| o.1)))
+    }
+
+    /// Make Solid takes the passes, so what Clean deleted from the merged model comes back.
+    pub fn solid_ignores_cleaning(&self) -> bool {
+        self.merged.as_ref().is_some_and(|m| m.cleaned) && self.solid_input_label().is_some()
+    }
+
+    /// Whether the passes' listed markers belong to the working cloud: they are in the project's
+    /// frame, which a pass that is not aligned is not in.
+    pub fn working_has_pass_markers(&self) -> bool {
+        self.working_is_merged() || self.input_passes().filter(|p| p.layer.len() > 0).all(|p| p.meta.alignment.is_placed())
     }
 
     /// Several passes go into the working cloud and some have no place in the project yet: what

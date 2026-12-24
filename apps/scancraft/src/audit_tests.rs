@@ -1772,3 +1772,6 @@ fn a_save_does_not_put_older_capture_files_over_the_workers() {
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// Part 2: the user audit's ranks 4 to 14.
+include!("audit_texts_tests.rs");
