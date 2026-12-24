@@ -74,7 +74,8 @@ remembering where the background is, was built, measured and **removed** again: 
 frames fused wrong at weight 3) and nothing else changed.
 
 **Two rules the new passes asked for** (section 4). A pose held by many matches (25, beyond chance) may conflict with the model
-twice as much as others (0.24 instead of 0.12): a pass was lost for good at 0.1204 with 110 matches on it. And a pose whose surface fits
+twice as much as others (0.24 instead of 0.12): a pass was lost for good at 0.1204 with 110 matches on it. (The centred parts need this
+too: with the old limit their test loses frames again.) And a pose whose surface fits
 worse than twice the usual misfit is only tentative, whatever the matches say (`judge`): a first frame was fused 3.7 degrees off.
 
 **Findings 5 and 6.** 5: the table above. 6: when 90 % of all matches did not move, at least 16 more than the desk
@@ -208,6 +209,9 @@ Each rule was taken out in a separate worktree and the tests of `scancraft-slam`
 | a moved match speaks for a pose only when that explains | `its motion the_moved_matches_have_their_own_pose_when_the_desk_outvotes_them` |
 | the two colour poses are compared by cost * | `the_closer_of_two_colour_poses_is_the_proposal` |
 | the surface alone decides only near the motion | `the_surface_alone_decides_nothing_far_from_the_motion` |
+| a pose many matches hold may conflict more | `a_centred_round_part_is_not_lost`, `a_pose_many_matches_hold_survives_some_conflict` |
+| a pose the surface disagrees with is tentative | `a_pose_the_surface_disagrees_with_waits_for_the_next_frame` |
+| texture from decided frames only | `a_repeating_print_fuses_nothing_wrong` |
 
 ## 6. What did not work
 
@@ -227,7 +231,8 @@ Each rule was taken out in a separate worktree and the tests of `scancraft-slam`
 - **Repeating prints** end as lost in 19 of 20 passes. The user gets the "lost" message, not a bad model.
 - **Faint prints and few matches**: 24-29 lost frames of 60 in five of the last 24 passes and 55 in a sixth.
 - **No real data**: neither the scanner nor the owner's recordings were available. Everything here is the simulator.
-- `cg_s2_plan_error_bounds` stays a known failure (marked as such): 1.04 degrees after 120 degrees against a planned 1.
+- `cg_s2_plan_error_bounds` stays a known failure (marked as such; planned 1 degree / 3 mm): SC2 1.17 degrees / 3.1 mm after 120 degrees (was 1.04 / 2.8), SC3
+  3.2 / 9.9 after 390 (was 3.7 / 11.7). The same for the two stage 1 tests `cg_sc2_s1_plan_criteria` and `cg_sc2_s1_restart_budget`, which this job did not touch.
 - The CSV of `--colour-diag` can now say `Tentative` in its last column.
 
 ## 8. How to run it
