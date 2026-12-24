@@ -311,7 +311,7 @@ impl ScanCraft {
         if self.app.quit_confirmed {
             return true;
         }
-        let action = close_action(self.app.any_dirty(), self.app.capture, !from_window);
+        let action = close_action(self.app.any_dirty() || self.app.any_track_again_waits(), self.app.capture, !from_window);
         if from_window && action != CloseAction::Close {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }

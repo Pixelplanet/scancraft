@@ -1597,6 +1597,43 @@ fn track_again_replace_counts_the_old_tracker_in_the_history_memory() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// TA-5 (2026-12-24 review): closing the tab or the program drops a waiting Track Again result
+/// without a question. The close must ask first, for the active tab and for parked tabs.
+#[test]
+fn track_again_waiting_result_asks_before_closing_the_tab_or_the_program() {
+    let dir = temp_dir("again-close-asks");
+    let mut app = recording_app_motion(&dir, MockMotion::default());
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform);
+    let id = capture_pass(&mut app, config, 20);
+    recorded(&app, id);
+    // Save so the project is not dirty: only the waiting result should cause the question.
+    let folder = dir.join("Bracket");
+    saved(&mut app, &folder);
+    assert!(!app.dirty(), "the project is saved");
+
+    // Run Track Again and leave the result waiting.
+    track(&mut app, id);
+    assert!(app.track_again_waits(), "a result waits");
+    assert!(!app.dirty(), "a waiting result is not an unsaved change");
+
+    // Closing the tab asks first.
+    app.request_close_tab(0);
+    assert_eq!(app.close_prompt, Some(ClosePrompt::Tab), "closing the tab asks");
+    let (message, _) = app.close_question();
+    assert!(message.contains("Track Again"), "the question says why: {message}");
+    app.close_prompt = None;
+
+    // The quit flow asks too.
+    assert!(app.any_track_again_waits(), "the quit flow sees the waiting result");
+
+    // Reject the result: closing no longer asks.
+    app.reject_tracked();
+    assert!(!app.track_again_waits());
+    app.request_close_tab(0);
+    assert_eq!(app.close_prompt, None, "no question without a waiting result");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn track_again_places_a_continued_session_on_its_own_first_one_and_stops_in_it() {
     let dir = temp_dir("again-own-seeds");

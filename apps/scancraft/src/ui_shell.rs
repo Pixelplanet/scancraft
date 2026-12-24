@@ -361,10 +361,18 @@ pub fn close_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
         }
         ClosePrompt::Quit => {
             let unsaved = app.dirty_without_folder();
-            let message = if unsaved.is_empty() {
-                format!("Unsaved changes in {}. Save them before quitting?", app.dirty_names().join(", "))
+            let again = app
+                .any_track_again_waits()
+                .then(|| " A Track Again result is waiting: quitting drops it.")
+                .unwrap_or_default();
+            let message = if app.any_dirty() {
+                if unsaved.is_empty() {
+                    format!("Unsaved changes in {}. Save them before quitting?{}", app.dirty_names().join(", "), again)
+                } else {
+                    format!("Unsaved changes in {}. Save All asks where to save {}.{}", app.dirty_names().join(", "), unsaved.join(", ") + if unsaved.len() == 1 { ", which was" } else { ", which were" } + " never saved", again)
+                }
             } else {
-                format!("Unsaved changes in {}. Save All asks where to save {}.", app.dirty_names().join(", "), unsaved.join(", ") + if unsaved.len() == 1 { ", which was" } else { ", which were" } + " never saved")
+                format!("A Track Again result is waiting. Quit anyway?{}", again)
             };
             let message = message + app.quit_raw_note().unwrap_or_default();
             (warning, "Quit ScanCraft", message, Some("Save All"), "Quit Without Saving")
