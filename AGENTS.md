@@ -969,10 +969,10 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   - **Stored marker map**: the turntable's working volume waits for the first pose on the map. When the
     scanner stood elsewhere than at the map capture it was set up at a guessed place and cut the part
     (benchmark case `global-true-table-normal`, seed 1: coverage 22 -> 100 %).
-- 2026-12-23 (agent pool, branch `agent/j-20261223-153642-1dad`) — **Colour tracking stage 2, second review
-  fixed** (`docs/reports/2026-12-23-colour-s2-fix.md`; `joint` stays off by default). A pose after a loss or far
-  from the measured motion is tentative: not fused, no keyframe, until the next frame confirms it from its own
-  matches. Cut depth windows: 275 of 1800 frames lost -> 0. Centred round parts keep all frames; repeating
-  prints end as lost. Colour points stood 0.3-0.8 mm in front of the surface (short turn), fixed. 24 unseen
-  passes: 449 -> 194 frames lost, 342 -> 158 fused wrong, all slow drift. Open: that drift (no loop closure,
-  worst beyond 300 mm), passes with next to no texture, the owner's recordings.
+- 2026-12-23/24 (agent pool, branch `agent/j-20261223-153642-1dad`) — **Colour tracking stage 2: two reviews
+  fixed** (`docs/reports/2026-12-23-colour-s2-fix.md`, section 10 = the last one; `joint` stays off by default). A pose
+  after a loss or far from the measured motion is tentative: not fused until the next frame confirms it. Moved
+  matches tell the object from a printed desk (stops, centred round parts), patches are weighted (most of the
+  drift), repeating prints end as lost. 103 passes: 322 -> 0 frames fused wrong, as many lost; three passes lose
+  10-28 frames more. Open: drift of 3-14 degrees on small round parts (no loop closure), a repeating print covered
+  for four frames can still be taken one repeat off, the owner's recordings, the scanner.

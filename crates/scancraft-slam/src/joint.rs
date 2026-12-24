@@ -1400,6 +1400,26 @@ mod tests {
         assert_eq!(repeat(t), None);
     }
 
+    /// Moved matches that agree on a turn speak against the pose the object had, however many still ones of the desk
+    /// speak for it; not against the turned pose, nor against one that a slow turn hardly differs from. And once the
+    /// object is known to turn, still matches alone do not bring it back.
+    #[test]
+    fn moved_matches_refute_the_standing_pose() {
+        let mut t = tracker();
+        let refuted = |t: &Tracker, deg: f32, to: f32| {
+            let mut all = matches(to, 30);
+            all.obs.extend(seen(5.0, 40, 0.0));
+            t.refuted(&turned(deg), true, Some(&all), Some(&turned(to)), Vec3::ZERO)
+        };
+        assert!(refuted(&t, 5.0, 11.0));
+        assert!(!refuted(&t, 11.0, 11.0));
+        assert!(!refuted(&t, 5.0, 5.5));
+        let still = |t: &Tracker| t.refuted(&turned(5.0), true, None, None, Vec3::ZERO);
+        assert!(!still(&t));
+        t.joint.turning = true;
+        assert!(still(&t));
+    }
+
     /// While the pass is lost the matches put the object where it cannot have come to since the frame before: the print
     /// repeats itself. Then a pose the surface alone could hold (a box looks the same from four sides) is only
     /// believed around where the motion leads.
