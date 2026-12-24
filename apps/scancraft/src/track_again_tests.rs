@@ -1427,6 +1427,108 @@ fn track_again_holds_and_leaves_out_what_the_live_scan_did_and_reads_what_a_bad_
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// TA-1 (2026-12-24 review): on a real scanner's recording the live frame numbers and the
+/// replay's packet count differ by a constant (frames replaced while the scanner was being set
+/// up never got a live number). The masks, gates and `live_mask_off_from` name live frame
+/// numbers; the replay must find them by device time, not by its own count. This test shifts
+/// every live frame number by +17 (as measured on real Hybrid recordings) and checks that the
+/// masks still cut the frames they were recorded on.
+#[test]
+fn track_again_finds_masks_by_device_time_when_live_and_replay_frame_numbers_differ() {
+    let dir = temp_dir("again-mask-offset");
+    let mut app = recording_app_motion(&dir, MockMotion::default());
+    let config = ScanConfig {
+        color_texture: true,
+        ..plain(TrackingMode::Feature, TurntableMode::HandheldFreeform)
+    };
+    let id = capture_pass(&mut app, config, 40);
+    let options = as_recorded(&app, id);
+    let quiet = Progress::default();
+
+    // The live frame numbers are the replay's packet count + 17 (frames replaced during setup).
+    const OFFSET: u64 = 17;
+    let mut i = input(&app, id, options);
+    for r in &mut i.log.rows {
+        r.frame += OFFSET;
+    }
+    // Sanity: the device times are unchanged, so the map from live number to device time exists.
+    assert!(i.log.rows.iter().all(|r| r.frame > OFFSET));
+
+    use scancraft_io::live_mask::{GateDecision, LiveMaskEvent, NO_MASK_SEQ, TrackBasis};
+    let (w, h) = (64u32, 48u32);
+    // A mask on the first row's frame, with its own device time.
+    let first = i.log.rows[0].clone();
+    let mut events = vec![LiveMaskEvent::Mask {
+        segment: 0,
+        seq: 0,
+        device_index: first.frame,
+        timestamp_ms: first.device_ms,
+        tracking: true,
+        iou: 1.0,
+        width: w,
+        height: h,
+        mask_rle: scancraft_io::live_mask::encode_mask_rle(&vec![255u8; (w * h) as usize]),
+    }];
+    // Rows 10 to 20 were held by the mask, 25 to 30 only followed; the rest were masked.
+    let span = |a: usize, b: usize| i.log.rows[a].device_ms..=i.log.rows[b].device_ms;
+    let (held, followed) = (span(10, 20), span(25, 30));
+    for r in &i.log.rows {
+        let decision = if held.contains(&r.device_ms) {
+            GateDecision::Hold
+        } else if followed.contains(&r.device_ms) {
+            GateDecision::TrackOnly
+        } else {
+            GateDecision::Masked
+        };
+        events.push(LiveMaskEvent::Gate {
+            segment: 0,
+            frame_index: r.frame,
+            decision,
+            mask_device_index: first.frame,
+            mask_seq: if decision == GateDecision::Hold { NO_MASK_SEQ } else { 0 },
+            erode_px: 0,
+            basis: TrackBasis::Scene,
+        });
+    }
+    i.log.live_masks = events;
+    let r = again::run(i, &quiet).unwrap();
+    println!("mask with offset {OFFSET}: {} used, {:?}", r.new.used, r.skipped);
+    // The held and followed frames are found by their device time, not by the packet count:
+    // without the fix the gates would be looked up at packet numbers 17 lower and every frame
+    // would get the wrong decision.
+    assert!(
+        r.rows.iter().all(|r| !held.contains(&r.device_ms) && !followed.contains(&r.device_ms)),
+        "a frame between two that were not fused was fused: {:?}",
+        r.rows.iter().filter(|r| held.contains(&r.device_ms) || followed.contains(&r.device_ms)).collect::<Vec<_>>()
+    );
+    assert_eq!(r.skipped["held by the object mask"], 11, "{:?}", r.skipped);
+    assert_eq!(r.skipped["followed without fusing (object mask)"], 6, "{:?}", r.skipped);
+    assert!(r.keep_only.is_empty(), "{:?}", r.keep_only);
+
+    // A session whose masks cannot be placed at all (no tracking rows, and a gate at a frame no
+    // row or mask event names): only Keep Both, and it says why. The session runs unmasked.
+    let mut i = input(&app, id, options);
+    i.log.rows.clear();
+    i.log.live_masks = vec![
+        LiveMaskEvent::Gate {
+            segment: 0,
+            frame_index: 9999,
+            decision: GateDecision::Hold,
+            mask_device_index: 0,
+            mask_seq: NO_MASK_SEQ,
+            erode_px: 0,
+            basis: TrackBasis::Scene,
+        },
+    ];
+    let r = again::run(i, &quiet).unwrap();
+    assert!(
+        r.keep_only.iter().any(|w| w.contains("cannot be brought together")),
+        "{:?}",
+        r.keep_only
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn track_again_places_a_continued_session_on_its_own_first_one_and_stops_in_it() {
     let dir = temp_dir("again-own-seeds");

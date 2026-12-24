@@ -1034,6 +1034,9 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
     if !r.ai_masked_sessions.is_empty() {
         keep_only.push(format!("{} ran with the live object mask, which was not recorded: the background is in the new result", sessions(&r.ai_masked_sessions)));
     }
+    if !r.unmappable_mask_sessions.is_empty() {
+        keep_only.push(format!("{} has a recorded live object mask whose frame numbers cannot be brought together with the recording: the masks would cut the wrong frames", sessions(&r.unmappable_mask_sessions)));
+    }
     // A pass that never had points has nothing to lose its place against.
     if let Link::None { why, .. } = &link {
         if !old_points.is_empty() {
