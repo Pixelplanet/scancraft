@@ -193,3 +193,16 @@ pub fn cylinder() -> Shape {
         radius: 32.0,
     }
 }
+
+/// A smooth ball: nothing tells any turn.
+pub fn ball() -> Shape {
+    Shape::Sphere {
+        center: [0.0, 0.0, 28.0],
+        radius: 35.0,
+    }
+}
+
+/// A flat plate larger than any picture.
+pub fn plate() -> Shape {
+    boxed([0.0, 0.0, -5.0], [600.0, 600.0, 5.0], 0.0)
+}

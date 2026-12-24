@@ -63,7 +63,7 @@ impl Predicted {
         let most =
             self.after_median <= s.gain_median * median && self.after_p95 <= s.gain_p95 * p95;
         let some = self.after_median <= median && self.after_p95 <= s.gain_p95_alone * p95;
-        self.links >= 10 && (most || some)
+        self.links >= HoldOut::LEAST_LINKS && (most || some)
     }
 
     fn not_worse(&self) -> bool {
@@ -72,6 +72,9 @@ impl Predicted {
 }
 
 impl HoldOut {
+    /// Fewer predicted links than this prove nothing.
+    pub const LEAST_LINKS: usize = 10;
+
     /// The poses are nearly right already: what is gained is less than a frame's own noise.
     pub fn small_gain(&self, s: &Settings) -> bool {
         let p = &self.short;
@@ -81,7 +84,7 @@ impl HoldOut {
     pub fn better(&self, s: &Settings) -> bool {
         !self.small_gain(s)
             && self.short.better(s)
-            && if self.long.links >= 10 {
+            && if self.long.links >= Self::LEAST_LINKS {
                 self.long.better(s)
             } else {
                 self.long.not_worse()
@@ -158,6 +161,10 @@ pub fn holdout(
                 .collect();
             let mut free = vec![false; before.len()];
             let shown: Vec<usize> = frames.iter().copied().filter(|i| !is_hidden(*i)).collect();
+            if shown.is_empty() {
+                // So few frames that one block hides them all.
+                return (*long, out);
+            }
             shown[1..].iter().for_each(|&i| free[i] = true);
             let Some(solved) = solve(
                 after,
@@ -306,4 +313,45 @@ pub fn single(
         && p.after_p95 <= p.before_p95
         && p.before_median - p.after_median > 2.0 * s.gain_mm)
         .then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_kinds_of_blocks_must_be_predicted_better() {
+        let s = Settings::default();
+        let of = |before: f64, after: f64, links: usize| Predicted {
+            links,
+            before_median: before,
+            before_p95: 3.0 * before,
+            after_median: after,
+            after_p95: 3.0 * after,
+        };
+        let judged = |short, long| {
+            HoldOut {
+                short,
+                long,
+                single: Predicted::default(),
+            }
+            .better(&s)
+        };
+        let good = of(1.0, 0.1, 100);
+        assert!(judged(good, good));
+        assert!(
+            !judged(good, of(1.0, 1.2, 100)),
+            "neighbours share an error"
+        );
+        assert!(!judged(good, of(1.0, 1.0, 100)));
+        assert!(!judged(of(1.0, 1.0, 100), good));
+        // Too few long links to judge: they must at least not speak against it.
+        assert!(judged(good, of(1.0, 1.0, 5)));
+        assert!(!judged(good, of(1.0, 1.2, 5)));
+        assert!(!judged(of(1.0, 0.1, 9), good), "too few links");
+        assert!(
+            !judged(of(0.04, 0.025, 100), good),
+            "less than a frame's noise"
+        );
+    }
 }

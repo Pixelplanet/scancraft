@@ -61,6 +61,8 @@ pub struct Settings {
     /// Share of the frames that may have a free direction before the pass is refused.
     pub max_free: f64,
     /// A solution that moves no frame by more than this (mm on the surface) is nothing to improve.
+    /// It would take out each frame's own small error, but over an open pass bend the whole by about
+    /// as much (up to 0.7 mm on short passes stored within 0.05 degrees).
     pub min_move_mm: f64,
     /// Most the hidden links' median and 95 % error may be, as a share of the error before.
     pub gain_median: f64,
@@ -97,7 +99,7 @@ impl Default for Settings {
             max_set_aside: 0.5,
             max_free_mm: 0.35,
             max_free: 0.2,
-            min_move_mm: 0.15,
+            min_move_mm: 0.8,
             gain_median: 0.9,
             gain_p95: 1.0,
             gain_p95_alone: 0.5,
@@ -335,6 +337,107 @@ impl Pass<'_> {
         }
         e
     }
+
+    /// Where the group `part` may stand when the main part stands at `poses`, the likeliest place
+    /// first. The tracker placed the group by the frames it knew, and which of them counted most is
+    /// not stored: the one that shares most surface, or its neighbours in time.
+    fn places(&self, part: &[usize], main: &[usize], poses: &[Pose], usual: &Usual) -> Vec<Place> {
+        let seen = spread(part, 12);
+        let shared: Vec<f64> = main
+            .par_iter()
+            .map(|&m| {
+                let of = |&g: &usize| {
+                    let rel = self.rel(&self.poses, m, g);
+                    if rel.angle_deg() > self.s.max_turn_deg {
+                        return 0.0;
+                    }
+                    overlap(&self.frames[m], &self.frames[g], &rel, self.s)
+                };
+                seen.iter().map(of).sum::<f64>()
+            })
+            .collect();
+        let most = (0..main.len())
+            .filter(|&k| shared[k] >= self.s.min_overlap)
+            .max_by(|&a, &b| shared[a].total_cmp(&shared[b]).then(b.cmp(&a)));
+        let after = main.partition_point(|&m| m < part[0]);
+        let nearest = [most, after.checked_sub(1), Some(after)];
+        let middle = part[part.len() / 2];
+        let mut places: Vec<Place> = Vec::new();
+        for from in nearest
+            .iter()
+            .flatten()
+            .filter_map(|&k| main.get(k))
+            .copied()
+        {
+            let motion = poses[from].then(&self.poses[from].inverse());
+            let motion = (poses[from] != self.poses[from]).then_some(motion);
+            let at = |motion: &Option<Pose>, i: usize| match motion {
+                Some(m) => m.then(&self.poses[i]),
+                None => self.poses[i],
+            };
+            let known = places.iter().any(|p| {
+                moved_mm(
+                    &at(&p.motion, middle),
+                    &at(&motion, middle),
+                    self.frames[middle].centre.as_dvec3(),
+                    self.s.hold.lever,
+                ) <= self.s.pair.different_mm
+            });
+            if known {
+                continue;
+            }
+            let mut there = poses.to_vec();
+            part.iter().for_each(|&i| there[i] = at(&motion, i));
+            let evidence = self.between(&there, part, main);
+            places.push(Place {
+                from,
+                motion,
+                contradicts: evidence.contradicts(self.s, usual),
+                evidence,
+            });
+        }
+        // Fits first (of those that can be judged), then as listed.
+        places.sort_by_key(|p| p.contradicts);
+        places
+    }
+}
+
+/// Where a group may stand once the main part has moved: it keeps its stored place relative to one
+/// of the main part's frames.
+struct Place {
+    from: usize,
+    /// `None`: that frame stayed.
+    motion: Option<Pose>,
+    evidence: Evidence,
+    contradicts: bool,
+}
+
+/// The first frame of `main` that stands at `stored` as `solved` has it, seen from most of the
+/// frames after it. A single wrong first frame is not one.
+fn first_right(
+    main: &[usize],
+    stored: &[Pose],
+    solved: &[Pose],
+    middle: impl Fn(usize) -> DVec3,
+    s: &Settings,
+) -> usize {
+    const AFTER: usize = 8;
+    let rel = |poses: &[Pose], a: usize, b: usize| poses[b].inverse().then(&poses[a]);
+    let right = |at: usize| {
+        let i = main[at];
+        let after = &main[at + 1..main.len().min(at + 1 + AFTER)];
+        let agree = after.iter().filter(|&&j| {
+            moved_mm(
+                &rel(stored, i, j),
+                &rel(solved, i, j),
+                middle(i),
+                s.hold.lever,
+            ) <= s.pair.different_mm
+        });
+        agree.count() * 2 > after.len()
+    };
+    let at = (0..main.len().saturating_sub(AFTER / 2)).find(|&at| right(at));
+    main[at.unwrap_or(0)]
 }
 
 /// What the pairs between two groups say together.
@@ -842,6 +945,9 @@ pub(crate) fn agrees(l: &Link, poses: &[Pose], s: &Settings) -> bool {
     (cut * cut / (cut * cut + l.chi2(poses))).powi(2) >= s.agreeing
 }
 
+/// A pass is good but for a few frames when at most one in this many would move.
+const FEW: usize = 8;
+
 /// Decides about the groups, proves the poses on hidden links, and writes the report.
 fn finish(
     pass: &Pass,
@@ -958,55 +1064,21 @@ fn finish(
         return refuse(report, reason);
     }
 
-    // Every other group against the main part. A group's own solution hangs on its first frame, so
-    // it is judged where it was stored, seen from the main part's own first frame.
+    // The solution as a whole may stand anywhere: tie it to the stored poses by the first frame
+    // that stands right among the frames after it. A wrong first frame would move all the others.
+    let anchor = first_right(
+        &main,
+        &pass.poses,
+        &solved,
+        |i| pass.frames[i].centre.as_dvec3(),
+        s,
+    );
     let mut poses = pass.poses.clone();
-    let shift = pass.poses[main[0]].then(&solved[main[0]].inverse());
+    let shift = pass.poses[anchor].then(&solved[anchor].inverse());
     for &i in &main {
         poses[i] = shift.then(&solved[i]);
     }
-    poses[main[0]] = pass.poses[main[0]];
-    let mut aside: Vec<usize> = Vec::new();
-    let mut verdicts: Vec<Verdict> = vec![Verdict::Main; parts.len()];
-    for (g, part) in parts.iter().enumerate() {
-        if g == main_at {
-            continue;
-        }
-        pass.cancelled()?;
-        let e = pass.between(&poses, part, &main);
-        // The main part as it was stored: its own drift must not condemn a group that fitted.
-        let stored = pass.between(&pass.poses, part, &main);
-        trace.say(format!(
-            "part at {} ({}): {} pairs, through {:.3} of {}, quality {:.2}; stored {:.3} / {:.2}",
-            part[0],
-            part.len(),
-            e.pairs,
-            e.conflict(),
-            e.judged,
-            e.quality(),
-            stored.conflict(),
-            stored.quality()
-        ));
-        verdicts[g] = if e.judged < s.min_judged {
-            Verdict::NotChecked(
-                "Too little surface is shared with the rest of the scan to tell.".into(),
-            )
-        } else if e.contradicts(s, &usual) {
-            aside.push(g);
-            let fits = 100.0 * (e.quality() / usual.quality).min(1.0);
-            Verdict::SetAside(if e.conflict() > s.contradict_through_alone {
-                format!("It lies where the rest of the scan saw free space ({:.1} % of the compared points), and {fits:.0} % of the shared surface fits.", 100.0 * e.conflict())
-            } else {
-                format!("Only {fits:.0} % of the surface it shares with the rest of the scan fits.")
-            })
-        } else {
-            Verdict::NotChecked("It does not contradict the rest of the scan, but too little shape holds its exact place.".into())
-        };
-    }
-    let lost: usize = aside.iter().map(|g| points(&parts[*g])).sum();
-    if lost as f64 > s.max_set_aside * all_points as f64 {
-        return refuse(report, "The scan falls into parts that contradict each other, and none is clearly the right one.");
-    }
+    poses[anchor] = pass.poses[anchor];
 
     // New poses only if they predict hidden links better.
     let inside = |i: usize| main.binary_search(&i).is_ok();
@@ -1029,7 +1101,7 @@ fn finish(
     let middles: Vec<DVec3> = pass.frames.iter().map(|f| f.centre.as_dvec3()).collect();
     let largest = moves.iter().copied().fold(0.0, f64::max);
     let mut changed: Vec<usize> = Vec::new();
-    let mut why = "Nothing to improve: the frames already fit each other.";
+    let mut why = "Nothing to improve: the frames already fit each other to within a millimetre.";
     if largest > s.min_move_mm {
         pass.cancelled()?;
         let h =
@@ -1037,16 +1109,15 @@ fn finish(
         trace.say(format!("largest move {largest:.2} mm, hold-out {h:?}"));
         report.moved = h.better(s);
         report.holdout = Some(h);
-        if report.moved {
-            changed = main[1..].to_vec();
-        } else if h.small_gain(s) {
-            // The pass as a whole is good. Do single frames stand wrong in it?
-            let odd: Vec<usize> = main
-                .iter()
-                .zip(&moves)
-                .filter(|(_, mm)| **mm > s.pair.different_mm)
-                .map(|(&i, _)| i)
-                .collect();
+        // Is the pass good but for a few frames? Then only they may move, if each is proven wrong.
+        let odd: Vec<usize> = main
+            .iter()
+            .zip(&moves)
+            .filter(|(_, mm)| **mm > s.min_move_mm)
+            .map(|(&i, _)| i)
+            .collect();
+        let few = odd.len() * FEW <= main.len();
+        if few || h.small_gain(s) {
             let right = |i: usize| inside(i) && !odd.contains(&i);
             let proofs: Vec<Option<Vec<(f64, f64)>>> = odd
                 .par_iter()
@@ -1056,7 +1127,7 @@ fn finish(
             changed = odd
                 .iter()
                 .zip(&proofs)
-                .filter(|(i, p)| p.is_some() && **i != main[0])
+                .filter(|(_, p)| p.is_some())
                 .map(|(&i, _)| i)
                 .collect();
             trace.say(format!(
@@ -1064,6 +1135,10 @@ fn finish(
                 odd.len(),
                 changed.len()
             ));
+            // Some are not: better to move the pass as a whole, if that is proven.
+            if report.moved && changed.len() < odd.len() {
+                changed.clear();
+            }
             if !changed.is_empty() {
                 // Only they move; every other frame stays bit for bit.
                 let mut free = vec![false; n];
@@ -1075,14 +1150,15 @@ fn finish(
                     .collect();
                 let mut start = pass.poses.clone();
                 changed.iter().for_each(|&i| start[i] = poses[i]);
-                if let Some(placed) = solve(
+                let placed = solve(
                     &start,
                     &free,
                     &fixed,
                     None,
                     &s.cuts[s.cuts.len() - 1..],
                     pass.cancel,
-                ) {
+                );
+                if let Some(placed) = placed {
                     poses = placed.poses;
                     report.moved = true;
                     report.holdout = Some(HoldOut {
@@ -1091,15 +1167,91 @@ fn finish(
                     });
                 } else {
                     pass.cancelled()?;
+                    changed.clear();
                 }
             }
-        } else {
-            why = "No clear gain: new places for the frames did not predict hidden frames better.";
+        }
+        if report.moved && changed.is_empty() {
+            changed = main.iter().copied().filter(|&i| i != anchor).collect();
+        }
+        if !report.moved {
+            why = if h.short.links < HoldOut::LEAST_LINKS {
+                "No clear gain: too few frames hang together to prove better places for them."
+            } else if h.small_gain(s) {
+                "No clear gain: some frames may stand slightly wrong, but better places for them could not be proven."
+            } else {
+                "No clear gain: new places for the frames did not predict hidden frames better."
+            };
         }
     }
+    // The main part as it will be, and every other group against it.
+    let solved = poses;
+    let mut poses = pass.poses.clone();
     if report.moved {
-        for &i in &changed {
-            report.poses[pass.kept[i]] = poses[i].to_transform();
+        changed.iter().for_each(|&i| poses[i] = solved[i]);
+    }
+    let mut aside: Vec<usize> = Vec::new();
+    let mut verdicts: Vec<Verdict> = vec![Verdict::Main; parts.len()];
+    for (g, part) in parts.iter().enumerate() {
+        if g == main_at {
+            continue;
+        }
+        pass.cancelled()?;
+        let mut places = pass.places(part, &main, &poses, &usual);
+        // Poses that could not be proven may still be right: a group that fits them is not
+        // condemned for the main part's own drift.
+        let excused = !report.moved
+            && largest > s.min_move_mm
+            && places.iter().all(|p| p.contradicts)
+            && (pass.places(part, &main, &solved, &usual).iter()).any(|p| !p.contradicts);
+        for p in &places {
+            trace.say(format!(
+                "part at {} ({}), as seen from frame {}: {} pairs, through {:.3} of {}, quality {:.2}{}",
+                part[0],
+                part.len(),
+                p.from,
+                p.evidence.pairs,
+                p.evidence.conflict(),
+                p.evidence.judged,
+                p.evidence.quality(),
+                if p.contradicts { ", contradicts" } else { "" }
+            ));
+        }
+        let place = places.swap_remove(0);
+        let e = place.evidence;
+        verdicts[g] = if place.contradicts && !excused {
+            aside.push(g);
+            let fits = 100.0 * (e.quality() / usual.quality).min(1.0);
+            Verdict::SetAside(if e.conflict() > s.contradict_through_alone {
+                format!("It lies where the rest of the scan saw free space ({:.1} % of the compared points), and {fits:.0} % of the shared surface fits.", 100.0 * e.conflict())
+            } else {
+                format!("Only {fits:.0} % of the surface it shares with the rest of the scan fits.")
+            })
+        } else if e.judged < s.min_judged {
+            Verdict::NotChecked(
+                "Too little surface is shared with the rest of the scan to tell.".into(),
+            )
+        } else if excused {
+            Verdict::NotChecked("It does not fit the rest of the scan as stored, but would fit if the rest had drifted, which could not be proven.".into())
+        } else {
+            Verdict::NotChecked("It does not contradict the rest of the scan, but too little shape holds its exact place.".into())
+        };
+        if let (false, Some(motion)) = (place.contradicts, place.motion) {
+            for &i in part {
+                poses[i] = motion.then(&pass.poses[i]);
+            }
+        }
+    }
+    let lost: usize = aside.iter().map(|g| points(&parts[*g])).sum();
+    if lost as f64 > s.max_set_aside * all_points as f64 {
+        report.moved = false;
+        return refuse(report, "The scan falls into parts that contradict each other, and none is clearly the right one.");
+    }
+    if report.moved {
+        for (i, pose) in poses.iter().enumerate() {
+            if *pose != pass.poses[i] {
+                report.poses[pass.kept[i]] = pose.to_transform();
+            }
         }
     }
     for g in &aside {

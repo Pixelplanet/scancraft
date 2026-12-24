@@ -11,119 +11,19 @@
 mod noise;
 #[path = "support/parts.rs"]
 mod parts;
+#[path = "support/score.rs"]
+mod score;
 
-use glam::{DQuat, DVec3, Vec3};
+use glam::DVec3;
 use parts::Camera;
-use rayon::prelude::*;
 use scancraft_refine::math::Pose;
 use scancraft_refine::{refine_pass_traced, Decision, Settings, Trace, Verdict};
-use scancraft_slam::{Keyframe, KeyframeData, Tracker, TrackerConfig};
-use scancraft_synth::sdf::Shape;
+use scancraft_slam::KeyframeData;
+use score::{off, score};
 use serde_json::json;
 use std::sync::atomic::AtomicBool;
 
 const CENTRE: DVec3 = DVec3::new(0.0, 0.0, 28.0);
-
-/// Error at the middle of the part would hide a turn: angle, and distance of the sensor positions.
-fn off(got: &Pose, want: &Pose) -> (f64, f64) {
-    (
-        got.then(&want.inverse()).angle_deg(),
-        got.t.distance(want.t),
-    )
-}
-
-fn right(anchor: &Pose, frame: &KeyframeData, truth: &Pose) -> bool {
-    let (deg, mm) = off(&anchor.then(&Pose::of(&frame.pose)), truth);
-    !frame.discarded && deg <= 1.0 && mm <= 5.0
-}
-
-struct Score {
-    wrong: f64,
-    right_points: usize,
-    worst: (f64, f64),
-    surface_p95: f64,
-    right: Vec<bool>,
-}
-
-/// The best-anchor rule of `track_bench --refine`.
-fn score(frames: &[KeyframeData], truth: &[Pose], shape: &Shape) -> Score {
-    let kept: Vec<usize> = (0..frames.len())
-        .filter(|&i| !frames[i].discarded)
-        .collect();
-    let points = |a: &Pose| -> usize {
-        kept.iter()
-            .filter(|&&i| right(a, &frames[i], &truth[i]))
-            .map(|&i| frames[i].points.len())
-            .sum()
-    };
-    let tie = |i: usize| truth[i].then(&Pose::of(&frames[i].pose).inverse());
-    let mut best = (0, f64::MAX, Pose::IDENTITY);
-    for &i in &kept {
-        let a = tie(i);
-        let mut far: Vec<f64> = kept
-            .iter()
-            .map(|&j| off(&a.then(&Pose::of(&frames[j].pose)), &truth[j]).1)
-            .collect();
-        far.sort_by(f64::total_cmp);
-        let (n, median) = (points(&a), far[far.len() / 2]);
-        if n > best.0 || (n == best.0 && median < best.1) {
-            best = (n, median, a);
-        }
-    }
-    let mut anchor = best.2;
-    let (mut q, mut t, mut n) = (DQuat::from_xyzw(0.0, 0.0, 0.0, 0.0), DVec3::ZERO, 0.0);
-    for &i in kept
-        .iter()
-        .filter(|&&i| right(&anchor, &frames[i], &truth[i]))
-    {
-        let b = tie(i);
-        q = q + if b.q.dot(anchor.q) < 0.0 { -b.q } else { b.q };
-        t += b.t;
-        n += 1.0;
-    }
-    let mean = Pose {
-        q: q.normalize(),
-        t: t / n,
-    };
-    if n > 0.0 && points(&mean) >= best.0 {
-        anchor = mean;
-    }
-    let all: usize = kept.iter().map(|&i| frames[i].points.len()).sum();
-    let errors: Vec<(f64, f64)> = kept
-        .iter()
-        .map(|&i| off(&anchor.then(&Pose::of(&frames[i].pose)), &truth[i]))
-        .collect();
-    let config = TrackerConfig {
-        fusion_voxel_mm: 0.5,
-        ..TrackerConfig::default()
-    };
-    let cloud = Tracker::from_keyframes(
-        config,
-        frames.iter().cloned().map(Keyframe::from_data).collect(),
-    )
-    .fused_points();
-    let mut far: Vec<f64> = cloud
-        .par_iter()
-        .map(|p| {
-            shape
-                .sdf(anchor.apply(Vec3::from(p.position).as_dvec3()))
-                .abs()
-        })
-        .collect();
-    far.sort_by(f64::total_cmp);
-    let right_points = points(&anchor);
-    Score {
-        wrong: 1.0 - right_points as f64 / all.max(1) as f64,
-        right_points,
-        worst: errors
-            .iter()
-            .fold((0.0, 0.0), |m, e| (m.0.max(e.0), m.1.max(e.1))),
-        surface_p95: far.get(far.len() * 95 / 100).copied().unwrap_or(f64::NAN),
-        right: (0..frames.len())
-            .map(|i| right(&anchor, &frames[i], &truth[i]))
-            .collect(),
-    }
-}
 
 /// The faults: name, what is expected, and the change to frame `i` of `n`.
 type Fault = (&'static str, &'static str, fn(usize, usize) -> Option<Pose>);
@@ -237,8 +137,8 @@ fn main() {
             let seconds = start.elapsed().as_secs_f64();
             let after = report.apply(&frames);
             let (b, a) = (
-                score(&frames, &truth, &shape),
-                score(&after, &truth, &shape),
+                score(&frames, &truth, Some(&shape)),
+                score(&after, &truth, Some(&shape)),
             );
             let aside = report.set_aside.iter().filter(|s| **s).count();
             let spoiled = (0..count)

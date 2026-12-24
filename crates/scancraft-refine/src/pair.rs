@@ -21,9 +21,12 @@ pub struct PairSettings {
     pub restart_points: usize,
     /// Smallest cosine between two partners' normals.
     pub same_normal: f32,
-    /// Mean squared part of the unit normals along a direction below which the normals' own noise
-    /// could pretend that the surface holds it.
+    /// Smallest mean squared part of the unit normals along a direction that the surface holds.
     pub min_normal_share: f64,
+    /// ... and at least this many times what the normals' own noise pretends, measured on the pair.
+    /// On plates, balls and cylinders their free directions reach up to 1.8 times (one in twenty
+    /// 2.2 times), and most directions with shape in them more than 4 times.
+    pub min_normal_noise: f64,
     /// A direction is held if its predicted standard deviation on the surface is below this, mm.
     pub max_held_mm: f64,
     /// Better held than this, mm, a second good fit along the direction makes the pair ambiguous; a
@@ -61,6 +64,7 @@ impl Default for PairSettings {
             restart_points: 300,
             same_normal: 0.8,
             min_normal_share: 0.004,
+            min_normal_noise: 2.0,
             max_held_mm: 0.25,
             surely_held_mm: 0.1,
             error_scale: 1.5,
@@ -185,6 +189,18 @@ struct Normal {
     partners: usize,
     pivot: DVec3,
     lever: f64,
+    /// Mean squared part of the partners' mean normals along any direction that comes from the
+    /// noise of the normals alone.
+    normal_noise: f64,
+}
+
+impl Normal {
+    /// Whether the surface has shape along a direction with this eigenvalue of `h`.
+    fn has_shape(&self, value: f64, s: &PairSettings) -> bool {
+        value / self.weight
+            >= s.min_normal_share
+                .max(s.min_normal_noise * self.normal_noise)
+    }
 }
 
 /// The normal equations at `rel`, about the middle of the shared surface, turns scaled by the lever.
@@ -203,10 +219,14 @@ fn equations(
     let back = rel.inverse();
     let turn_back = DMat3::from_quat(back.q);
     let mut rows: Vec<(DVec3, DVec3, f64, f64)> = Vec::with_capacity(2 * want);
-    let mut add = |p: DVec3, n: DVec3, r: f64| {
+    let mut apart: Vec<f64> = Vec::with_capacity(2 * want);
+    let mut add = |p: DVec3, n: DVec3, m: DVec3, d: DVec3| {
+        let mean = (n + m).normalize();
+        let r = mean.dot(d);
         let w = tukey(r, cut);
         if w > 0.0 {
-            rows.push((p, n, r, w));
+            rows.push((p, mean, r, w));
+            apart.push((n - m).length_squared());
         }
     };
     for i in (0..a.points.len()).step_by(stride(a.points.len(), want)) {
@@ -217,8 +237,7 @@ fn equations(
         let (n, m) = (turn * a.normals[i].as_dvec3(), b.normals[j].as_dvec3());
         if n.dot(m) >= s.same_normal as f64 {
             let q = b.points[j].as_dvec3();
-            let mean = (n + m).normalize();
-            add((p + q) * 0.5, mean, mean.dot(p - q));
+            add((p + q) * 0.5, n, m, p - q);
         }
     }
     for j in (0..b.points.len()).step_by(stride(b.points.len(), want)) {
@@ -230,8 +249,7 @@ fn equations(
         let (n, m) = (turn * a.normals[i].as_dvec3(), b.normals[j].as_dvec3());
         if n.dot(m) >= s.same_normal as f64 {
             let p = turn * a.points[i].as_dvec3() + rel.t;
-            let mean = (n + m).normalize();
-            add((p + q) * 0.5, mean, mean.dot(p - q));
+            add((p + q) * 0.5, n, m, p - q);
         }
     }
     let weight: f64 = rows.iter().map(|r| r.3).sum();
@@ -246,7 +264,13 @@ fn equations(
         / weight)
         .sqrt()
         .max(1.0);
+    // Two partners' normals differ by the noise of both. The difference has two parts of equal size
+    // along the surface, so its mean square is the median divided by ln 2 (edges do not count
+    // then); the mean normal has an eighth of it in each direction.
+    let half = apart.len() / 2;
+    let median = *apart.select_nth_unstable_by(half, f64::total_cmp).1;
     let mut out = Normal {
+        normal_noise: median / std::f64::consts::LN_2 / 8.0,
         h: [[0.0; 6]; 6],
         g: [0.0; 6],
         weight,
@@ -280,7 +304,7 @@ fn directions(n: &Normal, s: &PairSettings) -> ([(V6, f64); 6], usize, f64) {
             f64::INFINITY
         }
     };
-    let held = |v: f64| v / n.weight >= s.min_normal_share && error(v) <= s.max_held_mm;
+    let held = |v: f64| n.has_shape(v, s) && error(v) <= s.max_held_mm;
     let weak = values.iter().take_while(|v| !held(**v)).count();
     (
         std::array::from_fn(|k| (vectors[k], error(values[k]))),
@@ -302,7 +326,8 @@ fn refine(
         for _ in 0..iterations {
             let n = equations(a, b, &rel, gate, cut, want, s)?;
             // Only free directions stay where they were: far from the solution every residual is
-            // large, so a predicted error would call all of them badly held.
+            // large, so a predicted error would call all of them badly held, and the normals of wrong
+            // partners differ, which would pass for noise.
             let (values, vectors) = eigen(&n.h);
             let mut x = [0.0; 6];
             for (value, d) in values
@@ -488,7 +513,7 @@ pub fn register(a: &Frame, b: &Frame, start: &Pose, s: &PairSettings) -> Option<
         }
     }
     let n = equations(a, b, &rel, gate, cut, s.points, s)?;
-    let shares = eigen(&n.h).0.map(|v| v / n.weight);
+    let shaped = eigen(&n.h).0.map(|v| n.has_shape(v, s));
     let (directions, weak, noise) = directions(&n, s);
     let weak = weak.max(slides);
     let (look, quality) = judge(a, b, &rel, s.points, s, &mut Vec::new());
@@ -501,7 +526,7 @@ pub fn register(a: &Frame, b: &Frame, start: &Pose, s: &PairSettings) -> Option<
     mirror(&mut info);
     let mut loose_info = info;
     for (k, (d, error)) in directions[..weak].iter().enumerate() {
-        if shares[k] >= s.min_normal_share && error.is_finite() {
+        if shaped[k] && error.is_finite() {
             let v: V6 = std::array::from_fn(|k| if k < 3 { d[k] * n.lever } else { d[k] });
             add_outer(&mut loose_info, &v, 1.0 / (error * error));
         }

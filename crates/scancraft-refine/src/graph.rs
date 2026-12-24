@@ -19,7 +19,9 @@ pub struct Link {
     pub info: M6,
     /// [`crate::pair::Pair::loose_info`]: only to tell whether a frame is free, not to move it.
     pub loose_info: M6,
-    /// Taken as it is, without a robust weight (the stored relative pose in weak directions).
+    /// The stored relative pose in weak directions: no measurement of its own, so it never counts
+    /// as a link that holds frames together. Loses its weight at `FIRM_CUT`: across a jump of the
+    /// tracker the stored step is wrong.
     pub firm: bool,
 }
 
@@ -51,6 +53,9 @@ pub struct Hold {
     /// RMS distance of a frame's surface from its middle, for the size of turns, mm.
     pub lever: f64,
 }
+
+/// Predicted errors at which a stored step loses most of its weight.
+const FIRM_CUT: f64 = 4.0;
 
 /// Geman-McClure: 1 for a good link, towards 0 beyond `cut` predicted errors.
 fn weight(chi2: f64, cut: f64) -> f64 {
@@ -108,11 +113,7 @@ pub fn solve(
             for l in &used {
                 let x = l.residual(&poses);
                 let info_x = mul(&l.info, &x);
-                let w = if l.firm {
-                    1.0
-                } else {
-                    weight(dot(&x, &info_x), cut)
-                };
+                let w = weight(dot(&x, &info_x), if l.firm { FIRM_CUT } else { cut });
                 // A turn about `middle` and a shift, both in the world, as the link sees them.
                 let back = DMat3::from_quat(poses[l.b].q.conjugate());
                 let r = poses[l.b].apply(l.pivot) - middle;
@@ -209,13 +210,7 @@ pub fn solve(
     let cut = cuts.last().copied().unwrap_or(1.0);
     let weights = links
         .iter()
-        .map(|l| {
-            if l.firm {
-                1.0
-            } else {
-                weight(l.chi2(&poses), cut)
-            }
-        })
+        .map(|l| weight(l.chi2(&poses), if l.firm { FIRM_CUT } else { cut }))
         .collect();
     Some(Solved {
         poses,
@@ -302,5 +297,94 @@ mod tests {
             solve(&start, &free, &links, None, &[3.0], &AtomicBool::new(true)).is_none(),
             "cancelled"
         );
+    }
+
+    /// Links that hardly hold a direction, all wrong by a little the same way, bend a long chain;
+    /// the stored poses stop that.
+    #[test]
+    fn stored_poses_hold_a_chain_its_links_hardly_hold() {
+        let truth: Vec<Pose> = (0..60)
+            .map(|i| Pose {
+                q: DQuat::IDENTITY,
+                t: DVec3::X * i as f64,
+            })
+            .collect();
+        let links: Vec<Link> = (0..59)
+            .map(|i| {
+                let mut l = link(i, i + 1, &truth);
+                l.info[3][3] = 4.0; // half a millimetre
+                l.rel = Pose::small(&[0.0, 0.0, 0.0, 0.1, 0.0, 0.0], l.pivot).then(&l.rel);
+                l
+            })
+            .collect();
+        let free: Vec<bool> = (0..60).map(|i| i > 0).collect();
+        let middles = vec![DVec3::new(0.0, 300.0, 0.0); 60];
+        let hold = Hold {
+            mm: 0.5,
+            cut: 4.0,
+            lever: 50.0,
+        };
+        let end = |held| {
+            let solved = solve(&truth, &free, &links, held, &[5.0], &AtomicBool::new(false));
+            solved.unwrap().poses[59].t.distance(truth[59].t)
+        };
+        let (with, without) = (end(Some((&truth[..], &middles[..], hold))), end(None));
+        assert!(with < 0.3 && without > 5.0, "{with} mm, {without} mm");
+    }
+
+    /// The stored step in a weak direction is dropped where other links show that it was a jump,
+    /// and used where nothing else is known.
+    #[test]
+    fn a_stored_step_that_was_a_jump_loses_its_say() {
+        let truth: Vec<Pose> = (0..20)
+            .map(|i| Pose {
+                q: DQuat::IDENTITY,
+                t: DVec3::X * i as f64,
+            })
+            .collect();
+        // Stored: everything from frame 10 on slid by 6 mm.
+        let slid = Pose {
+            q: DQuat::IDENTITY,
+            t: DVec3::X * 6.0,
+        };
+        let stored: Vec<Pose> = (0..20)
+            .map(|i| {
+                if i < 10 {
+                    truth[i]
+                } else {
+                    slid.then(&truth[i])
+                }
+            })
+            .collect();
+        let mut links: Vec<Link> = Vec::new();
+        for i in 0..19 {
+            let mut l = link(i, i + 1, &truth);
+            // Neighbours do not hold the slide; the stored step says it, 0.5 mm.
+            l.info[3][3] = 0.0;
+            links.push(l.clone());
+            l.info = [[0.0; 6]; 6];
+            l.info[3][3] = 4.0;
+            l.rel = stored[i + 1].inverse().then(&stored[i]);
+            l.firm = true;
+            links.push(l);
+        }
+        let free: Vec<bool> = (0..20).map(|i| i > 0).collect();
+        let shift = |links: &[Link]| {
+            let cancel = AtomicBool::new(false);
+            let cuts = [300.0, 60.0, 12.0, 5.0];
+            let solved = solve(&stored, &free, links, None, &cuts, &cancel).unwrap();
+            let far = |i: usize| solved.poses[i].t.x - truth[i].t.x;
+            (0..20)
+                .map(far)
+                .fold(0.0, |m: f64, x| if x.abs() > m.abs() { x } else { m })
+        };
+        assert!((shift(&links) - 6.0).abs() < 0.1, "{}", shift(&links));
+        // Links farther apart that see an edge hold it.
+        for (a, b) in [(7, 11), (8, 12), (9, 13), (6, 10)] {
+            let mut l = link(a, b, &truth);
+            l.info[3][3] = 25.0;
+            links.push(l);
+        }
+        assert!(shift(&links).abs() < 0.3, "{}", shift(&links));
     }
 }

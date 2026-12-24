@@ -1,20 +1,27 @@
 //! The check on small made-up scenes. Most tests also switch the rule they are about off, and show
 //! that the fault then gets through.
 
+#[allow(dead_code)]
+#[path = "../../scancraft-pipeline/examples/track_bench/noise.rs"]
+mod noise;
 #[path = "../examples/support/parts.rs"]
 mod parts;
 
 use glam::{DQuat, DVec3};
-use parts::{bracket, cylinder, depth, motion, orbit, put, store, stored, Camera};
+use parts::{
+    ball, block_with_boss, bracket, cylinder, depth, motion, orbit, plate, put, store, stored,
+    Camera,
+};
 use scancraft_refine::frame::Frame;
 use scancraft_refine::graph::{solve, Link};
-use scancraft_refine::holdout::holdout;
+use scancraft_refine::holdout::{holdout, single};
 use scancraft_refine::math::{Pose, M6};
 use scancraft_refine::pair::{register, Pair, PairSettings};
 use scancraft_refine::{refine_pass, Cancelled, Decision, Report, Settings, Verdict};
 use scancraft_slam::KeyframeData;
+use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// Enough for the parts here, and a hundredth of a second to register.
 const PICTURE: Camera = Camera {
@@ -113,6 +120,7 @@ fn a_plate_and_a_cylinder_report_their_free_directions_and_a_bracket_has_none() 
     let s = PairSettings::default();
     let every = PairSettings {
         min_normal_share: 0.0,
+        min_normal_noise: 0.0,
         max_held_mm: f64::INFINITY,
         restarts_mm: Vec::new(),
         ..s.clone()
@@ -193,12 +201,14 @@ fn a_grooved_plate_that_fits_one_groove_farther_gives_no_link() {
     };
     for shift in [0.0, 5.0] {
         let pair = at(shift, &s);
-        assert!(!pair.sound(&s) && pair.weak > 0, "{}", tell(&pair));
+        let told = pair.weak > 1 || pair.lead < s.clear_lead;
+        assert!(!pair.sound(&s) && told, "{}", tell(&pair));
     }
-    // Without the disturbed starts both are called sound and fully held, a groove apart.
+    // Without the disturbed starts both are called sound and held but for the slide along the grooves,
+    // a groove apart.
     let (here, there) = (at(0.0, &blind), at(5.0, &blind));
     assert!(
-        here.sound(&blind) && there.sound(&blind) && here.weak == 0 && there.weak == 0,
+        here.sound(&blind) && there.sound(&blind) && here.weak == 1 && there.weak == 1,
         "{} / {}",
         tell(&here),
         tell(&there)
@@ -618,4 +628,336 @@ fn a_turn_by_the_shortest_quaternion_is_a_plain_turn() {
                 .angle_between(DQuat::from_rotation_z(std::f64::consts::FRAC_PI_2))
                 < 1e-6
     );
+}
+
+/// Frame `k` of a round trip in steps of 3.9 degrees.
+fn step(k: usize) -> Pose {
+    orbit(
+        CENTRE,
+        300.0,
+        3.9 * k as f64,
+        32.0 + 8.0 * (k as f64 * 0.17).sin(),
+    )
+}
+
+/// The frames `places` of that trip round `shape`, frame `i` of them moved by `fault(i)`.
+fn pass_of(
+    shape: &scancraft_synth::sdf::Shape,
+    places: impl Iterator<Item = usize>,
+    fault: impl Fn(usize) -> Pose,
+) -> (Vec<Pose>, Vec<KeyframeData>) {
+    pass_with(PICTURE, shape, places, fault)
+}
+
+/// Pictures of full size also get the scanner's noise.
+fn pass_with(
+    camera: Camera,
+    shape: &scancraft_synth::sdf::Shape,
+    places: impl Iterator<Item = usize>,
+    fault: impl Fn(usize) -> Pose,
+) -> (Vec<Pose>, Vec<KeyframeData>) {
+    // Several tests use the same pictures.
+    static TAKEN: Mutex<BTreeMap<(String, usize), KeyframeData>> = Mutex::new(BTreeMap::new());
+    let places: Vec<usize> = places.collect();
+    let truth: Vec<Pose> = places.iter().map(|&k| step(k)).collect();
+    let frames = truth
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let key = (format!("{shape:?} {camera:?}"), places[i]);
+            let known = TAKEN.lock().expect("no panic inside").get(&key).cloned();
+            let mut f = known.unwrap_or_else(|| {
+                let block = 4 * camera.width / Camera::FULL.width;
+                let mut d = depth(&|q| shape.sdf(q), t, camera);
+                if camera.width == Camera::FULL.width {
+                    noise::noisy_depth(&mut d, 5, places[i] as u64);
+                }
+                let f = store(0, &d, t, block);
+                TAKEN
+                    .lock()
+                    .expect("no panic inside")
+                    .insert(key, f.clone());
+                f
+            });
+            f.id = i as u64;
+            put(&mut f, &fault(i).then(t));
+            f
+        })
+        .collect();
+    (truth, frames)
+}
+
+fn turned(deg: f64) -> Pose {
+    motion(CENTRE, deg, DVec3::ZERO)
+}
+
+fn why(report: &Report) -> &str {
+    match &report.decision {
+        Decision::Unchanged(why) => why,
+        Decision::Changed => "changed",
+    }
+}
+
+#[test]
+fn a_side_nothing_links_goes_along_when_the_side_it_was_stored_against_moves() {
+    // 26 frames, a gap of 62 degrees, 14 frames from the other side.
+    let side = |i: usize| i < 26;
+    let places = || (0..26).chain(35..49);
+    let check_both = |fault: &dyn Fn(usize) -> Pose| {
+        let (truth, frames) = pass_of(&bracket(), places(), fault);
+        let report = check(&frames, &Settings::default());
+        assert!(report.moved, "{report:?}");
+        let open: Vec<usize> = report
+            .groups
+            .iter()
+            .filter(|g| matches!(g.verdict, Verdict::NotChecked(_)))
+            .flat_map(|g| g.frames.clone())
+            .collect();
+        assert!(
+            open.len() == 14 && open.iter().all(|&i| !side(i)),
+            "{open:?}"
+        );
+        let after = report.apply(&frames);
+        let tie = truth[10].then(&Pose::of(&after[10].pose).inverse());
+        for (i, (f, t)) in after.iter().zip(&truth).enumerate() {
+            let off = tie.then(&Pose::of(&f.pose)).then(&t.inverse()).angle_deg();
+            assert!(!f.discarded && off < 0.4, "frame {i} is {off} degrees off");
+        }
+        (frames, after)
+    };
+    // The first side drifts by 3 degrees; the second was stored against its end.
+    check_both(&|i| turned(3.0 * i.min(25) as f64 / 25.0));
+    // Only the first frame is wrong: only it may move.
+    let (frames, after) = check_both(&|i| turned(if i == 0 { 3.0 } else { 0.0 }));
+    assert!((26..40).all(|i| same_pose(&frames[i], &after[i])));
+}
+
+#[test]
+fn a_right_group_is_not_set_aside_for_the_main_parts_own_drift() {
+    // The second side shares surface with the first, but too little for links.
+    let places = || (0..26).chain(35..49);
+    let (_, frames) = pass_with(Camera::FULL, &bracket(), places(), |i| {
+        turned(3.0 * i.min(25) as f64 / 25.0)
+    });
+    let report = check(&frames, &Settings::default());
+    assert!(
+        report.set_aside.iter().all(|a| !a),
+        "{:?} {:?}",
+        report.decision,
+        report.groups
+    );
+    // The same group where it does not belong is.
+    let (_, frames) = pass_with(Camera::FULL, &bracket(), places(), |i| {
+        turned(if i < 26 { 0.0 } else { 180.0 })
+    });
+    let report = check(&frames, &Settings::default());
+    assert_eq!(report.set_aside.iter().filter(|a| **a).count(), 14);
+}
+
+#[test]
+fn a_pass_of_a_few_frames_from_each_side_does_not_crash() {
+    for (sides, each) in [(4, 4), (4, 5), (3, 5), (4, 3)] {
+        for deg in [0.3, 1.0] {
+            let places = (0..sides * each).map(|k| k / each * 92 / sides + k % each);
+            let (_, frames) = pass_with(Camera::FULL, &bracket(), places, |i| {
+                turned(if i % each == 1 { deg } else { 0.0 })
+            });
+            let report = check(&frames, &Settings::default());
+            assert!(
+                !report.moved && report.set_aside.iter().all(|a| !a),
+                "{sides} x {each}: {report:?}"
+            );
+            // A frame a degree off was neither put right nor proven wrong: it must say so.
+            let fits = why(&report).starts_with("Nothing to improve");
+            assert!(deg < 1.0 || !fits, "{sides} x {each}: {report:?}");
+        }
+    }
+}
+
+#[test]
+fn a_wrong_first_frame_is_put_right_and_the_others_stay() {
+    let (truth, good) = round_trip();
+    for at in [0, 47] {
+        let mut frames = good.clone();
+        put(&mut frames[at], &turned(3.0).then(&truth[at]));
+        let report = check(&frames, &Settings::default());
+        assert!(report.moved, "frame {at}: {:?}", report.decision);
+        let after = report.apply(&frames);
+        for i in 0..48 {
+            assert!(i == at || same_pose(&after[i], &frames[i]), "{at}: {i}");
+        }
+        let off = Pose::of(&after[at].pose).then(&truth[at].inverse());
+        assert!(
+            off.angle_deg() < 0.3 && off.apply(CENTRE).distance(CENTRE) < 0.5,
+            "{off:?}"
+        );
+    }
+}
+
+#[test]
+fn plates_balls_and_cylinders_are_refused_however_close_the_scanner_is() {
+    let s = Settings::default();
+    let slid = |i: usize| motion(DVec3::ZERO, 0.0, DVec3::X * (0.25 * i as f64));
+    type View = (scancraft_synth::sdf::Shape, DVec3, f64, f64);
+    let views: [View; 5] = [
+        (plate(), DVec3::ZERO, 200.0, 80.0),
+        (plate(), DVec3::ZERO, 250.0, 65.0),
+        (ball(), CENTRE, 200.0, 35.0),
+        (ball(), CENTRE, 300.0, 35.0),
+        (cylinder(), CENTRE, 220.0, 35.0),
+    ];
+    for (shape, centre, distance, up) in views {
+        let truth: Vec<Pose> = (0..24)
+            .map(|i| orbit(centre, distance, 2.0 * i as f64, up))
+            .collect();
+        let frames: Vec<KeyframeData> = truth
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let mut d = depth(&|p| shape.sdf(p), t, PICTURE);
+                noise::noisy_depth(&mut d, 7, i as u64);
+                let mut f = store(i as u64, &d, t, 2);
+                put(&mut f, &slid(i).then(t));
+                f
+            })
+            .collect();
+        let report = check(&frames, &s);
+        assert!(
+            why(&report).contains("does not hold the scan"),
+            "{shape:?} from {distance} mm: {:?}",
+            report.decision
+        );
+        // Rule off: the shape would not be asked.
+        let blind = Settings {
+            max_free: 1.0,
+            ..s.clone()
+        };
+        assert!(!why(&check(&frames, &blind)).contains("does not hold the scan"));
+    }
+}
+
+#[test]
+fn a_good_short_pass_stays_bit_for_bit() {
+    // Every frame within 0.05 degrees and 0.2 mm of its place, over 100 degrees.
+    for shape in [bracket(), block_with_boss()] {
+        let wobble = |i: usize| {
+            let a = i as f64;
+            let x = [
+                0.0006 * (a * 2.1).sin(),
+                0.0006 * (a * 1.3).cos(),
+                0.0006 * (a * 0.9).sin(),
+                0.1 * (a * 1.7).cos(),
+                0.1 * (a * 2.9).sin(),
+                0.1 * (a * 0.6).cos(),
+            ];
+            Pose::small(&x, step(i).t)
+        };
+        let (_, frames) = pass_of(&shape, 0..26, wobble);
+        let report = check(&frames, &Settings::default());
+        assert!(why(&report).starts_with("Nothing to improve"), "{report:?}");
+        let after = report.apply(&frames);
+        assert!(after.iter().zip(&frames).all(|(a, b)| same_pose(a, b)));
+        // Rule off: it would be bent a little to follow each frame's own noise.
+        let eager = Settings {
+            min_move_mm: 0.0,
+            ..Settings::default()
+        };
+        assert!(check(&frames, &eager).moved);
+    }
+}
+
+#[test]
+fn a_pass_whose_frames_hardly_hang_together_is_refused() {
+    // Four neighbours from each of five sides: the largest part is a fifth of the pass.
+    let places = (0..20).map(|k| k / 4 * 18 + k % 4);
+    let (_, frames) = pass_of(&bracket(), places, |_| Pose::IDENTITY);
+    let report = check(&frames, &Settings::default());
+    assert!(why(&report).starts_with("Too few frames"), "{report:?}");
+    assert!(report.set_aside.iter().all(|a| !a));
+}
+
+#[test]
+fn parts_that_contradict_each_other_without_a_majority_are_refused() {
+    let (truth, good) = round_trip();
+    let mut frames = good.clone();
+    for i in 17..48 {
+        let deg = if i < 33 { 180.0 } else { 90.0 };
+        put(&mut frames[i], &turned(deg).then(&truth[i]));
+    }
+    let s = Settings::default();
+    let report = check(&frames, &s);
+    assert!(why(&report).contains("contradict each other"), "{report:?}");
+    assert!(report.set_aside.iter().all(|a| !a) && !report.moved);
+    let blind = Settings {
+        max_set_aside: 1.0,
+        ..s
+    };
+    let lost = check(&frames, &blind)
+        .set_aside
+        .iter()
+        .filter(|a| **a)
+        .count();
+    assert!(lost > 24, "without the rule {lost} of 48 frames go");
+}
+
+#[test]
+fn a_single_frame_is_only_moved_on_proof() {
+    let truth: Vec<Pose> = (0..60)
+        .map(|i| orbit(CENTRE, 300.0, i as f64 * 3.0, 30.0))
+        .collect();
+    let links = noisy_links(&truth, 0.2);
+    let (s, cancel) = (Settings::default(), AtomicBool::new(false));
+    let others = |i: usize| i != 30;
+    // It stands right: its links are predicted as well by its own pose.
+    assert!(single(&truth, 30, others, &links, &s, &cancel).is_none());
+    let mut wrong = truth.clone();
+    wrong[30] = turned(3.0).then(&truth[30]);
+    assert!(single(&wrong, 30, others, &links, &s, &cancel).is_some());
+    // Too few links to split into two halves.
+    let few: Vec<Link> = links
+        .iter()
+        .filter(|l| l.a == 30 || l.b == 30)
+        .take(5)
+        .cloned()
+        .collect();
+    assert!(single(&wrong, 30, others, &few, &s, &cancel).is_none());
+    // Links that contradict each other prove nothing.
+    let mut torn = links.clone();
+    for (k, l) in torn
+        .iter_mut()
+        .filter(|l| l.a == 30 || l.b == 30)
+        .enumerate()
+    {
+        let x = [
+            0.0,
+            0.0,
+            0.0,
+            4.0 * (k % 4) as f64,
+            3.0 * (k % 3) as f64,
+            0.0,
+        ];
+        l.rel = Pose::small(&x, l.pivot).then(&l.rel);
+    }
+    assert!(single(&wrong, 30, others, &torn, &s, &cancel).is_none());
+}
+
+#[test]
+fn a_hold_out_that_hides_every_frame_proves_nothing() {
+    let truth: Vec<Pose> = (0..5).map(step).collect();
+    let mut wrong = truth.clone();
+    wrong[3] = turned(1.0).then(&truth[3]);
+    let links = noisy_links(&truth, 0.1);
+    let (s, cancel) = (Settings::default(), AtomicBool::new(false));
+    let middles = vec![DVec3::new(0.0, 300.0, 0.0); 5];
+    let h = holdout(
+        &wrong,
+        &truth,
+        &middles,
+        &[0, 1, 2, 3, 4],
+        &links,
+        &s,
+        &cancel,
+    );
+    let h = h.expect("not cancelled");
+    assert!(h.short.links == 0 && !h.better(&s), "{h:?}");
 }
