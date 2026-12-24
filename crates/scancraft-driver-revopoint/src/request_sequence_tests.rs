@@ -100,6 +100,24 @@ fn order_ends(lines: &mut Sent) {
     near.iter_mut().zip(named).for_each(|(line, what)| line.1 = what);
 }
 
+
+/// Waits until the fake's log has taken no new note for one poll interval (2 ms), at most 20 s:
+/// every note that was in flight has landed. This replaces a fixed sleep, which a loaded machine
+/// outlasts (a late note then fell into the next step's section and broke the comparison).
+fn wait_quiet(fake: &FakeScanner, title: &str) {
+    let t = Instant::now();
+    let mut seen = fake.since(0).len();
+    loop {
+        std::thread::sleep(Duration::from_millis(2));
+        let now = fake.since(0).len();
+        if now == seen {
+            return;
+        }
+        seen = now;
+        assert!(t.elapsed() < Duration::from_secs(20), "{title}: the fake's log never went quiet");
+    }
+}
+
 /// Preview, stop, scan, stop, preview again, a scan started over it, stop: one case.
 fn run_case(light: LightSource, tracking: TrackingMode, color_texture: bool, usb: bool) -> Vec<(String, Sent)> {
     let fake = FakeScanner::start(Duration::from_millis(900), Duration::from_millis(40), jpeg_like_packet(), color_packet());
@@ -111,10 +129,19 @@ fn run_case(light: LightSource, tracking: TrackingMode, color_texture: bool, usb
     let mut out = Vec::new();
     let mut frames: Vec<scancraft_driver::ScanFrames> = Vec::new();
     let mut previews = Vec::new();
+    // The connect above can still have notes in flight (the IMU status query of a Wi-Fi connect
+    // answers late); the first `from` must be after them.
+    wait_quiet(&fake, &title);
     for step in ["preview", "stop preview", "scan", "stop scan", "preview again", "scan over the preview", "stop scan again"] {
-        std::thread::sleep(Duration::from_millis(60));
+        let starting = !step.starts_with("stop");
+        // Wait for the events, not for a time (fixed sleeps made this flaky on a loaded machine:
+        // a late note fell into the next step's section). `from` is taken only once the log has
+        // been quiet for a poll interval, so every note of the step before is already in it.
+        wait_quiet(&fake, &title);
         let from = fake.now();
-        std::thread::sleep(Duration::from_millis(2));
+        // The streams open when the step begins: a stop closes them all, and a start over a
+        // running preview closes them too; their CLOSED notes must land in this step's section.
+        let open_at_from = fake.open();
         rt.block_on(async {
             match step {
                 "preview" | "preview again" => previews.push(dev.start_preview().await.expect("the preview starts")),
@@ -123,11 +150,23 @@ fn run_case(light: LightSource, tracking: TrackingMode, color_texture: bool, usb
                 _ => dev.stop_scan().await.expect("the scan stops"),
             }
         });
-        // The media stream of the colour camera opens a moment after the start has returned.
+        // Wait for the notes, not for the counters: the fake decrements its open count just
+        // before it pushes the CLOSED note, so `open() == 0` can still precede the note (under
+        // load, by enough to fall into the next step's section). Every stream open when the step
+        // began must have its CLOSED note here; after a start, the colour camera's OPEN note too
+        // when this start opened one (`color_task`), which comes a moment after the start has
+        // returned.
         let settle = Instant::now();
-        while settle.elapsed() < Duration::from_millis(80) || (step.starts_with("stop") && fake.open() > 0) {
-            assert!(settle.elapsed() < Duration::from_secs(20), "{title}, {step}: a stream is still open");
-            std::thread::sleep(Duration::from_millis(5));
+        loop {
+            let entries = fake.since(from);
+            let closed = entries.iter().filter(|e| e.what.contains(crate::fake_http::CLOSED)).count();
+            let color_open = entries.iter().any(|e| e.what.contains(crate::fake_http::OPEN) && e.what.contains("camera_id=50"));
+            let done = closed >= open_at_from && (!starting || dev.color_task.is_none() || color_open);
+            if done {
+                break;
+            }
+            assert!(settle.elapsed() < Duration::from_secs(20), "{title}, {step}: the streams did not settle\n{}", fake.text(from));
+            std::thread::sleep(Duration::from_millis(2));
         }
         out.push((format!("{title} · {step}"), sent(fake.since(from), from)));
     }
