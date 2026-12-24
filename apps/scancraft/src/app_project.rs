@@ -1961,11 +1961,13 @@ impl ScanCraftApp {
         self.spawn_job("Saving the project", move || {
             let saved = (|| {
                 let flushed = input.wait_for_recordings(RECORDING_FLUSH);
-                input.write(name.clone(), &target, old_dir.as_deref())?;
-                // From a bundle (or another folder): bring the files the app does not hold.
-                if let (Some(_), Some(old)) = (&lock, &old_dir) {
-                    workdir::copy_item_files(old, &target, Item::RawRecordings).map_err(|e| e.to_string())?;
-                }
+                // From a bundle (or another folder): bring the files the app does not hold. First, so
+                // that a save that fails leaves nothing there that looks like another project.
+                let copied = match (&lock, &old_dir) {
+                    (Some(_), Some(old)) => workdir::copy_item_files(old, &target, Item::RawRecordings).map_err(|e| e.to_string())?,
+                    _ => Vec::new(),
+                };
+                input.write(name.clone(), &target, old_dir.as_deref()).inspect_err(|_| workdir::remove_copies(&copied))?;
                 // Recorded before the project had a folder: moved in.
                 let mut note = staging.as_deref().and_then(|st| staging_note(st, move_raw_files(st, &target)));
                 if !flushed {

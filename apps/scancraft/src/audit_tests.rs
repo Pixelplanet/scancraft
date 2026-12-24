@@ -1924,3 +1924,32 @@ fn an_unread_pass_is_not_called_never_saved() {
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A save to a new folder that cannot bring the raw recordings along leaves nothing there that the
+/// next try takes for another project.
+#[cfg(unix)]
+#[test]
+fn a_save_that_cannot_copy_the_recordings_can_be_tried_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("raw-copy-fails");
+    let folder = dir.join("Part");
+    project::save(&folder, &rich_project(1)).unwrap();
+    std::fs::write(folder.join("pass-1/raw.bin"), b"the recording").unwrap();
+    std::fs::write(folder.join("pass-1/raw-2.bin"), b"more").unwrap();
+    let mode = |m: u32| std::fs::set_permissions(folder.join("pass-1/raw.bin"), std::fs::Permissions::from_mode(m)).unwrap();
+    let mut app = opened(&folder);
+    let copy = dir.join("Copy");
+    mode(0o000);
+    app.save_project(copy.clone());
+    finish_job(&mut app);
+    mode(0o644);
+    assert!(app.status.starts_with("Could not save the project") && app.project.path.as_deref() == Some(folder.as_path()), "{}", app.status);
+    app.save_project(copy.clone());
+    let asked = app.save_conflict.as_ref().map(|c| c.message.clone());
+    assert_eq!(asked, None, "its own half save is another project");
+    finish_job(&mut app);
+    assert!(app.status.starts_with("Saved") && !dir.join("Copy (2)").exists(), "{}", app.status);
+    assert_eq!((std::fs::read(copy.join("pass-1/raw.bin")).unwrap(), std::fs::read(copy.join("pass-1/raw-2.bin")).unwrap()), (b"the recording".to_vec(), b"more".to_vec()));
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}

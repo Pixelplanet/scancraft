@@ -22,6 +22,7 @@
 //! recovery: the next start finishes it.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -501,22 +502,35 @@ impl Drop for UnpackedCopy {
 /// itself) from the project folder `from` into the project folder `to`, where `to` has no file
 /// of that name yet. Used when a project is saved as another form (folder to bundle, bundle to
 /// folder) from memory: the app writes everything it holds, and this brings along what it does
-/// not hold. Returns the number of files copied.
-pub fn copy_item_files(from: &Path, to: &Path, item: Item) -> Result<usize, IoError> {
+/// not hold. Returns the files copied; when one cannot be, those before it are removed again.
+pub fn copy_item_files(from: &Path, to: &Path, item: Item) -> Result<Vec<PathBuf>, IoError> {
     let raw = match project::locate(from) {
         Ok(l) => project::read_project_file(&l.file).map(|p| bundle::raw_recording_paths(&p)).unwrap_or_default(),
         Err(_) => Vec::new(),
     };
     let files: Vec<_> = fsutil::walk_files(from)?.into_iter().filter(|f| bundle::classify(&f.rel, &raw) == Some(item) && !to.join(&f.rel).exists()).collect();
     fsutil::check_free_space(to, files.iter().map(|f| f.size).sum())?;
+    let mut copied = Vec::with_capacity(files.len());
     for f in &files {
         let target = to.join(&f.rel);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
+        copied.push(target.clone());
+        let copy = target.parent().map_or(Ok(()), fs::create_dir_all).and_then(|_| fs::copy(&f.path, &target));
+        if let Err(e) = copy {
+            remove_copies(&copied);
+            return Err(IoError::Io(io::Error::new(e.kind(), format!("{}: {e}", f.path.display()))));
         }
-        fs::copy(&f.path, &target)?;
     }
-    Ok(files.len())
+    Ok(copied)
+}
+
+/// Removes the files [`copy_item_files`] has made (one that was not begun is not there).
+pub fn remove_copies(copied: &[PathBuf]) {
+    for path in copied {
+        match fs::remove_file(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => log::warn!("could not remove {}: {e}", path.display()),
+            _ => {}
+        }
+    }
 }
 
 /// Removes a working folder: renamed to `<dir>.closing` first, so a removal that stops part-way
@@ -831,7 +845,7 @@ mod tests {
         fs::write(dir.join("Old/pass-1/keyframes.bin"), b"old keyframes").unwrap();
         // Only the item's files that are missing are copied (the keyframes are the app's own).
         let before = fs::read(work.dir().join("pass-1/keyframes.bin")).unwrap();
-        assert_eq!(copy_item_files(&dir.join("Old"), work.dir(), Item::RawRecordings).unwrap(), 1);
+        assert_eq!(copy_item_files(&dir.join("Old"), work.dir(), Item::RawRecordings).unwrap().len(), 1);
         assert_eq!(fs::read(work.dir().join("pass-1/raw/stream.bin")).unwrap(), b"raw");
         assert_eq!(fs::read(work.dir().join("pass-1/keyframes.bin")).unwrap(), before);
         let mut everything = BundleContents::default();
