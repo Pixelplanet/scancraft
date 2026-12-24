@@ -965,3 +965,4 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   frame link puts it where the old pass is, or there is none and only Keep Both. Crash recordings become
   passes the same way. Simulator: 0.16 mm worst pose error where a live scan with gaps had 6 mm. The three
   real USB recordings recover; VCSEL came out worse than live. No real Full-field recording was tried.
+  Review fixes (2026-12-24) in the report; on a turntable pass more frames gave 0.18 mm more pose error.

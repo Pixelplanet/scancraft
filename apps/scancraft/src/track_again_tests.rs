@@ -312,6 +312,46 @@ fn track_again_counts_the_frames_of_a_scanner_recording_that_cannot_be_read() {
     // Cut off by a crash: its count of records is not the last one, only what is there tells.
     assert_eq!(lost(false, false, 10), []);
     assert_eq!(lost(true, false, 8), [(0, 1, 10)]);
+
+    // A compressed colour recording with a damaged chunk is not at its end there.
+    let frame = |size: usize| {
+        let mut p = packet(size);
+        let planes = p.len() - size;
+        p[planes + size / 8..].fill(0);
+        p
+    };
+    std::fs::write(
+        dir.join("raw.bin"),
+        (0..3).flat_map(|_| frame(size)).collect::<Vec<u8>>(),
+    )
+    .unwrap();
+    let s = &mut log.record.captures[0];
+    s.scan_config["color_texture"] = true.into();
+    s.rgb_recorded = Some(true);
+    s.recording = serde_json::Value::Null;
+    log.record.scan_config = s.scan_config.clone();
+    log.record.raw_rgb = Some("raw_rgb.bin".into());
+    use scancraft_driver::recording::container;
+    let chunk = container::encode(vec![7; 1000], true, &mut None);
+    let mut colour = container::MAGIC.to_vec();
+    for damage in [false, true] {
+        let mut header = chunk.header();
+        header[0] ^= if damage { 0x40 } else { 0 };
+        colour.extend(header);
+        colour.extend(&chunk.payload);
+        std::fs::write(dir.join("raw_rgb.bin"), &colour).unwrap();
+        let tuning = ReplayTuning {
+            keep_readable: true,
+            ..Default::default()
+        };
+        let r = crate::replay::replay_log(&log, &dir, 1, None, ReplayFrames::All, &tuning).unwrap();
+        assert_eq!((r.decoded, r.damaged.len()), (3, damage as usize));
+        assert!(
+            r.damaged
+                .iter()
+                .all(|(_, why)| why.starts_with("the colour recording"))
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2744,6 +2784,102 @@ fn watched(app: &mut ScanCraftApp, what: &str) {
         all - frames_s,
         peak_mb()
     );
+}
+
+/// A turntable marker pass (1.4 degrees a frame) whose live scan skipped frames four times: the pose
+/// errors of the live scan, of Track Again, and of all frames replayed without any of its rules, which
+/// is what a live scan that kept up would have given.
+#[test]
+#[ignore = "for the report"]
+fn track_again_accuracy_of_a_turntable_pass_with_gaps() {
+    let dir = temp_dir("again-turntable-gaps");
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let motion = MockMotion {
+        turntable_step_rad: 1.4f32.to_radians(),
+        period_ms: 60,
+        table_markers: 13,
+        ..Default::default()
+    };
+    let mut app = recording_app_motion_on_runtime(&dir, motion, rt);
+    let config = plain(TrackingMode::Marker, TurntableMode::TurntableContinuous);
+    app.scan_config = ScanConfig {
+        tracking: config.tracking,
+        turntable_mode: config.turntable_mode,
+        color_texture: false,
+        ..app.scan_config.clone()
+    };
+    app.start_scan();
+    pump(
+        &mut app,
+        Duration::from_secs(60),
+        "the capture to start",
+        &|a| a.capture == Capture::Running && a.active_pass.is_some(),
+    );
+    let id = app.active_pass.unwrap();
+    pump(&mut app, Duration::from_secs(60), "tracked frames", &|a| {
+        logged(a, id) >= 14
+    });
+    skip_frames(&mut app, id, 4, 8);
+    let from = logged(&app, id);
+    pump(&mut app, Duration::from_secs(60), "the last frames", &|a| {
+        logged(a, id) >= from + 6
+    });
+    app.stop_scan();
+    pump(
+        &mut app,
+        Duration::from_secs(60),
+        "the capture to stop",
+        &|a| a.capture == Capture::Idle,
+    );
+    settle_capture(&mut app, id);
+    let live = capture_of(&app, id).lock().unwrap().rows.clone();
+    let old = own_points(&app, id);
+    let i = input(&app, id, as_recorded(&app, id));
+    let all = crate::replay::replay_log(
+        &i.log,
+        &i.pass_dir,
+        id,
+        None,
+        ReplayFrames::All,
+        &ReplayTuning::default(),
+    )
+    .unwrap();
+    let r = again::run(i, &Progress::default()).unwrap();
+    let posed = |rows: &[TrackRow]| {
+        rows.iter()
+            .filter(|r| r.state == "tracking" || r.state == "slow")
+            .map(|r| r.frame)
+            .collect::<std::collections::HashSet<u64>>()
+    };
+    let both: std::collections::HashSet<u64> = posed(&live)
+        .intersection(&posed(&r.rows))
+        .copied()
+        .collect();
+    println!(
+        "turntable with gaps, {} shared frames, old {:?}, new {:?}; worst pose error (shared, extra, extra frames)",
+        both.len(),
+        r.old,
+        r.new
+    );
+    for (what, rows) in [
+        ("live", &live),
+        ("Track Again", &r.rows),
+        ("all frames", &all.rows),
+    ] {
+        println!("  {what}: {:?}", truth_error(&config, &motion, rows, &both));
+    }
+    println!(
+        "  old surface without new within 1 mm {:.2} %, {:?}",
+        without(&old, &positions(&r.points), 1.0),
+        r.link.report()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The held-out recordings (`usb-pop4-v1`, one of them per process: SCANCRAFT_USB_CASE), each copied

@@ -302,6 +302,10 @@ Reject. Code: `apps/scancraft/src/track_again.rs` (options, frame link, run, com
   not aligned. On a stored marker map the link must be nothing.
 - **Left out as live:** frames recorded during a pause, between two frames held for being too near,
   and between two that the object mask held. Every decoded frame is counted.
+- **Unreadable frames.** The decoders pass over a damaged packet. When a session gives fewer frames than
+  `records_written`, `unreadable_frames` reads it again and counts them; Replace is then not offered.
+- **Motion.** The new pass gets the motion the run ended with. A crash record of an Auto capture that
+  does not name the turntable yet is run with Auto again.
 - **Never changed:** `capture.json` and `tracking.csv`. They stay the live scan's.
 
 The pass record gains the optional field `tracked_again` (date, version, options, counts, how far

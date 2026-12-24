@@ -26,7 +26,7 @@ by their own link.
 | --- | --- | --- |
 | 1 | Nothing changes without the new hooks | `usb-pop4-v1`, start commit against now, live frames and all frames: poses, states and points identical in all 6 comparisons. Only clock columns and the running point count of the log differ; two runs of the start commit differ there too. The app's replay tests pass. `usb_recordings_replay_to_the_live_poses` (ignored by default) fails on the start commit and now with the same numbers: one frame's state differs on `cross-marker` |
 | 2 | Frame counts add up | yes, checked in every simulator case |
-| 3 | Live scan forced to skip frames | 89 to 93 frames used instead of 43 (at least 30 more wanted). Worst pose error over the 43 shared frames: live 6.27 mm / 1.25°, again 0.16 mm / 0.03°. The extra frames: 0.13 mm / 0.02° |
+| 3 | Live scan forced to skip frames | **Met on a handheld pass, not met on a turntable pass** (see Review). Handheld Feature: 89 to 93 frames used instead of 43 (at least 30 more wanted). Worst pose error over the 43 shared frames: live 6.27 mm / 1.25°, again 0.16 mm / 0.03°. The extra frames: 0.13 mm / 0.02° |
 | 4 | Old surface without new surface within 1 mm | 0.00 % in all six link cases (floor 0.00 to 0.01 %). `seeded`: `T` equals `S` within 0.0001 mm and 0.0001° |
 | 5 | No link on bad data | refused: 9 shared frames, two equal groups, 60 % of the frames far apart |
 | 6 | Reject, Cancel, Undo | passes, history and unsaved mark unchanged; Undo gives the old points back bit for bit |
@@ -93,6 +93,9 @@ No old surface is gone.
 
 ## Decisions
 
+- **Crash recording of an Auto capture:** its record may be older than Auto's decision. If it was written
+  before the capture ended and names no turntable, the new run lets Auto decide again. A capture that
+  ended without finding a turntable stays handheld.
 - An Auto capture whose tracking is changed runs as the motion it ended with. As recorded, the new run
   finds the turntable by itself; its own thrown-away frames are left out of link and counts.
 - A continued session is placed on the markers the new run's previous session ended with.
@@ -130,7 +133,7 @@ Each was broken once in the code; the named test (without its `track_again_` pre
 
 Two breaks were not caught at first: markers that did not move, and pictures paired as live. The tests
 now use a result far from its own frame and wrong live pairs, and fail for both. Not broken on purpose:
-dropping pictures from before an Auto switch, and `report_fusion_frames(false)`.
+`report_fusion_frames(false)`. Rules without a test that the review found are listed under Review.
 
 ## Look at it yourself
 
@@ -153,6 +156,13 @@ ask by themselves). All steps are described at the top of `apps/scancraft/src/de
   recording has no colour file, so Color is not offered on it.
 - **No real Full-field, Hybrid or Global Marker recording was available.** Turntable passes with a real
   scanner are untested.
+- **Changed pixels go unnoticed.** Recordings have no checksums. A damaged frame that can still be read is
+  used as it is; only frames that cannot be read are counted. Damaged colour pictures in an
+  uncompressed colour recording are missing without a word. The frames before the first readable one of
+  a session are not counted either: the scanner's stream settles there.
+- **The link allows a slow drift.** The review found that a steady drift of up to 7.9 mm over a pass still
+  gives a link, because just over half of the frames agree within 2 mm. That is the agreed rule; the card
+  shows how far the poses moved.
 - **Building the surface shows no progress** and cannot be interrupted. Cancel says "Cancelling…" and
   drops the result afterwards.
 - A crash loses the stored marker map. The pass then runs on the markers it sees, and the app says so.
@@ -167,3 +177,65 @@ how the two-colour view reads on real parts, and file handling on Windows (renam
 another program has it open).
 
 No change is needed in the crates that were off limits.
+
+## Review
+
+An independent review (2026-12-23) reported five medium and four low findings. All were checked in the
+code or by a run, and all hold, finding 2 for another reason than given. Fixed on 2026-12-24:
+
+| # | Finding | What was done |
+| --- | --- | --- |
+| 1 | Recover reported only the last crash folder, even "No recording could be recovered" with a recovered pass in another tab | The message counts all folders, also after Cancel |
+| 2 | A turntable found by the new run was not kept in the pass | The pass gets the motion the run ended with, so Continue runs as a turntable scan. See below |
+| 3 | Damaged packets in an uncompressed recording went unnoticed | Fewer frames than recorded packets: the recording is read again and the unreadable ones are counted. The card says "3 of 249 recorded frames cannot be read", and only Keep Both is offered |
+| 4 | Measure 3 does not hold on a turntable marker pass | Confirmed, not fixed. See below |
+| 5 | Six rules without a test | Each has one now |
+| 6 | Frames held for being too near, and frames before the turntable was found, were missing from the card | Shown as "Too near" and "Started over" |
+| 7 | A second Track Again compared with the live scan's frames | It compares with the run that made the pass, plus sessions continued since |
+| 8 | Old markers were kept without a word | Said on the card and after Replace or Keep Both |
+| 9 | The `tracked_again` note was lost on reopening when the alignment had no RMS | The missing RMS is saved as missing |
+
+**Finding 2.** Today's records name "handheld" until Auto decides, so a run did not find the turntable
+by itself; it happens with records that name Auto. The worse case is a crash before the record was
+written again: the turning part was then computed as if it stood still. On a simulator pass this gave
+302,032 smeared points. Now it gives 96,127 (live: 96,120), and the pass is a turntable pass.
+
+**Finding 4.** Simulator, turntable at 1.4 degrees per frame, 13 table markers, four gaps, three runs, over
+the 43 frames both have:
+
+| | Worst pose error |
+| --- | --- |
+| Live, 43 frames | 1.79 to 1.81 mm / 0.33° |
+| Track Again, 54 to 56 frames | 1.97 to 1.99 mm / 0.36 to 0.37° |
+| All frames replayed without any Track Again rule | the same as Track Again |
+
+That is 0.18 mm more than live, and 0.1 mm was allowed. The angle stays within its limit. Track Again
+adds nothing of its own: a live scan that kept up would have had the same error. The marker tracker drifts
+along the pass, a little more with more frames. The surface does not suffer: 0.00 % of the old one
+has no new surface within 1 mm. A change would have to be made in the tracker, which was off limits.
+Command: the ignored test `track_again_accuracy_of_a_turntable_pass_with_gaps`.
+
+**Tests.** Each fix and each rule of finding 5 was undone once; the named test (without its
+`track_again_` prefix) then failed.
+
+| Undone | Test that failed |
+| --- | --- |
+| Folders counted together (1) | `says_what_was_recovered_from_all_folders` |
+| Motion of the run; object basis; Auto decides again after a crash (2) | `keeps_the_motion_the_run_ended_with` |
+| Unreadable frames reported (3) | `holds_and_leaves_out_what_the_live_scan_did_…` |
+| Unreadable and missing packets counted, the first ones not (3) | `counts_the_frames_of_a_scanner_recording_that_cannot_be_read` |
+| "Surface gone" is counted; warning above 1 % (5) | `tracks_a_marker_recording_by_features_and_by_colour` |
+| Object mask dropped on Replace (5) | `on_a_cleaned_placed_pass_…` |
+| Today's laser line rule used; stored in the pass (5) | `holds_and_leaves_out_what_the_live_scan_did_…` |
+| Motion the capture ended with when tracking is changed; pictures from before the switch dropped (5) | `keeps_the_motion_the_run_ended_with` |
+| Marker normals turn with the link (5) | `markers_turn_with_the_link` |
+| Held frames counted; second run's old numbers; missing RMS (6, 7, 9) | `counts_and_notes_what_the_pass_is_now` |
+| Kept markers said (8) | `changes_nothing_until_decided_…` |
+
+**Measured again:** plain replay of the three real recordings with their live frames gives the start commit's
+clouds byte for byte. Cross lines and VCSEL recover with the numbers above and no false alarm. A copy of
+the cross line recording with three destroyed packet headers and 40 damaged places inside images reports
+"3 of 249"; the 40 places do not show, as said under Limits.
+
+Found on the way: a compressed colour recording of the scanner that breaks off in the middle was taken for
+its end. It now counts as damaged (tested in `counts_the_frames_of_a_scanner_recording_…`).
