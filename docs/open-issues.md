@@ -1459,19 +1459,25 @@ built on the simulator, §4.10). Two additions for later:
   target (measure b). Run 4 tested three fix families (~16 configs on seeds 1-3): noise-floor
   ICP stop (net zero), soft assignment of the fit's matching (21 -> 15 failing at best, but
   3-4x slower fit and setup-removed share 100 -> 99.98 %), held-criterion recalibration (no
-  change; raising it would loosen the measure, not fix the fit). Conclusion: at 20 % visibility
-  with 0.15 mm noise the 0.05 mm / 0.03 deg full-correction target is not achievable with
-  point-to-plane ICP; the error is systematic (match flips), 5-20x the predicted axis_std.
-  Measure (a), the seen-surface distance that drives the removal, passes everywhere (worst
-  0.0105 mm mean / 0.0298 mm p95). Follow-up if the Low-vis correction target matters:
-  empirical held criterion (split-half scatter) + soft assignment, judged on fresh seeds.
+  change; raising it would loosen the measure, not fix the fit). The tested point-to-plane ICP
+  configurations did not meet the 0.05 mm / 0.03 deg target at 20 % visibility and 0.15 mm noise;
+  the error includes systematic match bias, 5-20x the predicted axis_std. This does not prove
+  every registration method impossible. Run 8 also found that held displacement is evaluated at
+  unseen setup points although the held basis comes from seen matches, adding lever-arm
+  extrapolation; TouchingFixture retains a separate seen-region error. Measure (a), the
+  seen-surface distance that drives the removal, passes everywhere (worst 0.0105 mm mean /
+  0.0298 mm p95). A future attempt needs a new estimator hypothesis and independent proof.
   Run 5's matrix-driver change and grid-loop optimisation were both reverted; the final strict
   driver still fails on the known correction misses. Final seed-1 check: 21/108 Low-visibility
   held-direction failures, no classification, safety, surface-distance, moved-block or wrong-setup
   failure; exit 101. Run 7 fixed the empty-held projection and Jacobi eigenpairs with regression
   tests; neither changed the matrix targets. It also removed a normal query that necessarily
   returned `None`: all 112 seed-1 case lines stayed bit-identical and four 1M-vs-1M runs measured
-  3.27-4.19 s, meeting the 5 s target each time. Report:
+  3.27-4.19 s, meeting the 5 s target each time. Run 8 rotated pass normals into the setup frame
+  for fitting, classification and feature coverage (`301e22d`), with a red/green regression test;
+  all 112 seed-1 lines stayed bit-identical. Final-reprojection and fitted-facing experiments
+  were reverted without improving the 21 misses. Current-run timings were 4.72-5.35 s under
+  rising external load, so 5 s is not consistent across runs. Report:
   `docs/reports/2026-12-24-remove-setup.md`. Not wired into the app.
 
 ### 4.10 Global Marker workflow: a marker map for later scans (user, 2026-12-09) — built on the simulator, scanner test open

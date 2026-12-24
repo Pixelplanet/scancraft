@@ -122,15 +122,18 @@ bit-identically, verified by diffing the full seed-1 output).
 | Held-criterion recalibration (held_std_mm 0.05 / 0.1 / 0.2) | 3 values, alone and with soft assignment | no change (21 failing, identical worst values) | the eigenvalue threshold is nowhere near the boundary: the failing directions are confidently "held" per the criterion, yet err 5–20× more than the predicted axis_std (0.005–0.015 mm). The theoretical criterion is over-optimistic at 20 % visibility; an empirical (e.g. split-half scatter) criterion is the remaining idea, but raising the threshold to make cases pass would be loosening the measure, not fixing the fit, so it was not adopted. |
 | Larger fit sample (fit_max_points 60 000, fit_sample_mm 0.3) | 2 configs, alone and with soft assignment | no change alone (21) | more correspondences do not help; the error is systematic (match flips), not variance. |
 
-Conclusion: at 20 % visibility with 0.15 mm noise the 0.05 mm / 0.03° full-correction target is
-not achievable with point-to-plane ICP on this data. The error is a systematic bias from
-discrete nearest-neighbour assignment in the weakly constrained directions, not zero-mean noise
-(the predicted axis_std underestimates it 5–20×); soft assignment reduces it but trades against
-fit time and classification accuracy, and does not close the gap. Measure (a) — the
-seen-surface distance that actually drives the removal — passes everywhere with wide margin, so
-the removal itself meets all its targets at every visibility. Recommended follow-up if the
-full-correction target at Low visibility matters: an empirical held criterion (split-half
-scatter) combined with soft assignment, judged on seeds not used for choosing it.
+Conclusion: the tested point-to-plane ICP configurations did not meet the 0.05 mm / 0.03°
+full-correction target at 20 % visibility with 0.15 mm noise. The error includes systematic bias
+from discrete nearest-neighbour assignment in weakly constrained directions, not just zero-mean
+noise (the predicted axis_std underestimates it 5–20×); soft assignment reduces it but trades
+against fit time and classification accuracy, and does not close the gap. This is evidence about
+the tested estimator, not proof that every registration method is impossible. Run 8 additionally
+showed that the strict held-displacement diagnostic evaluates locally held directions at unseen
+setup points, so its worst values also include lever-arm extrapolation; TouchingFixture retains a
+separate seen-region error. Measure (a) — the seen-surface distance that drives removal — passes
+everywhere with wide margin, and all classification targets pass. A future correction attempt
+needs a new estimator hypothesis and independent proof, not another adjustment of the existing
+projection, normals, gates or thresholds.
 
 ## Point 2: 1M vs 1M time (run 3)
 
@@ -215,6 +218,48 @@ low 2 mm step on the part): **100.0 % of the lowest 1 mm of wall kept with the f
 - Test-harness bug found on the way: the wrong-setup case originally rendered the pass on the
   same (wrong) scene as the recording, so pass and setup agreed perfectly. Fixed with
   `run_case_scenes` (record scene ≠ pass scene).
+
+## Run 8: normal-frame fix and further correction diagnostics
+
+One correctness fix was retained (`301e22d`): pass normals are now rotated into the setup frame
+for fitting, classification and wrong-setup feature coverage, through
+`SetupCorrection::apply_direction`. Its regression test failed before the helper rotated the
+normal and passes after. All 112 strict seed-1 case lines stayed bit-identical, so this fix does
+not explain the correction misses. Final verification: `cargo test --release -j 4 -p
+scancraft-fusion -p scancraft-synth -- --skip discovery` exited 0 with 59 fusion lib + 13 setup +
+34 synth tests passed and 0 failed.
+
+Two further hypotheses were measured and reverted:
+
+| experiment | measured result |
+|---|---|
+| Remove the final accumulated-correction reprojection, retaining per-iteration projection | Same 21 failures and held worst values (0.3089 mm / 0.0908 deg); only some old full-rotation printouts changed. Reverted. |
+| Require the pass normal to face the fitted plane normal as well as the raw setup normal | All 112 case lines bit-identical; the extra acceptance case does not occur in this matrix. Reverted because no test exercises it. |
+
+A temporary diagnostic (removed after running) separated held displacement on seen and unseen
+setup truth points for the 0.5 mm / 0.2 deg Low-visibility cases:
+
+| part / noise | seen worst (mm) | unseen worst (mm) |
+|---|---:|---:|
+| Box / 0.05 | 0.0347 | 0.0539 |
+| Box / 0.15 | 0.0543 | 0.0638 |
+| Plate / 0.15 | 0.0575 | 0.0625 |
+| Cylinder / 0.15 | 0.0576 | 0.0630 |
+| Dome / 0.15 | 0.0584 | 0.0641 |
+| Bracket / 0.15 | 0.0576 | 0.0621 |
+| TouchingFixture / 0.05 | 0.0633 | 0.1586 |
+| TouchingFixture / 0.15 | 0.1285 | 0.3089 |
+
+Thus whole-setup extrapolation amplifies most ordinary-part failures, but TouchingFixture also
+has a real seen-region error. The current held-displacement diagnostic maximizes over the entire
+setup cloud although the held basis comes from the seen matches; this is a measurement limitation,
+not a reason to alter the target or test. Independent review also found that the unused
+`true_pairs` helper's shared-pixel assumption is invalid with independent ray jitter; it is not
+called by the matrix and was not used for any reported result.
+
+Current-run 1M-vs-1M timings were 5.14, 5.35 and 4.72 s as external load rose (load average 2.33);
+the target is therefore not consistent across runs despite the earlier 3.27–4.19 s measurements.
+No metric, target, threshold or reserved seed was changed.
 
 ## Run 7: observability correctness and exact runtime fix
 

@@ -970,14 +970,19 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   all classification targets met. Run 4 attempted fixes for the Low-vis correction misses
   (noise-floor stop net zero; soft assignment 21 -> 15 failing at best but 3-4x slower fit and
   setup-removed 100 -> 99.98 %; held-criterion recalibration no change) — none adopted, all
-  reverted bit-identically; conclusion: the 0.05 mm / 0.03 deg full-correction target at 20 %
-  visibility is not achievable with point-to-plane ICP (systematic match-flip bias, 5-20x the
-  predicted axis_std); measure (a), what drives the removal, passes everywhere. Open: 21/108
+  reverted bit-identically; the tested point-to-plane ICP configurations did not meet the 0.05 mm
+  / 0.03 deg target at 20 % visibility (systematic match-flip bias, 5-20x the predicted axis_std),
+  without proving every registration method impossible; measure (a), what drives removal, passes
+  everywhere. Run 8 found that held displacement also scores unseen points, adding lever-arm
+  extrapolation; TouchingFixture retains a seen-region error. Open: 21/108
   Low-visibility cases per seed miss the held-direction correction target. Run 5's matrix-driver
   change and another grid-loop optimisation were both reverted; the final strict seed-1 matrix
   has 21/108 Low-vis correction failures and no classification, safety, surface-distance,
   moved-block or wrong-setup failure (exit 101). Run 7 fixed empty-held projection and Jacobi
   eigenpairs with regression tests, without changing matrix targets, and skipped a normal query
   that necessarily returned `None`: all 112 seed-1 case lines stayed bit-identical; four
-  1M-vs-1M runs measured 3.27-4.19 s (target 5 s; was 25.5 s). Report:
+  1M-vs-1M runs measured 3.27-4.19 s (target 5 s; was 25.5 s). Run 8 rotated pass normals into
+  the setup frame (`301e22d`) with a red/green test; all 112 seed-1 lines stayed bit-identical.
+  Final-reprojection and fitted-facing experiments were reverted without improving the 21 misses;
+  current timings were 4.72-5.35 s under rising load. Report:
   `docs/reports/2026-12-24-remove-setup.md`. Not wired into the app.
