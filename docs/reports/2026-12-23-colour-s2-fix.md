@@ -120,6 +120,10 @@ pixel. Only the joint option uses it.
 | 8 | off and `anchor,edge` against `origin/dev` and the merged base, 9 scenes | | poses and clouds bit-identical | met |
 | 9 | `slam.register` median, SC2 / SLE / SLO | 16.3 / 51.1 / 67.5 ms; 13.9 / 47.5 / 86.4 ms | 16.2 / 52.9 / 69.8 ms (-1, +4, +3 %); 14.4 / 47.8 / 85.6 ms (+4, +1, -1 %) | met |
 
+Measures 2 (weight 8) and 8 were repeated on the final code with the same result. The times of measure 9 are from `c26d107`; the final code,
+which does less, was timed again at weight 8 on a slower day of the same machine: SC2 17.4 -> 17.8 ms, SLE 77 -> 69, SLO 93 -> 91 (medians
+of 5; the runs of SLE scatter by 15 %).
+
 **Where measure 7 fails.**
 
 - *More lost frames:* `H_10_300...` 57 -> 59, `H_7_225...` 54 -> 59, `H_-10_250...` 38 -> 40, `H_8_215...` 49 -> 50 (allowed: 1 more in 3
@@ -249,6 +253,10 @@ cargo test --release -p scancraft-pipeline --test colour_geometry -- --ignored -
 CG_SCENE='H_9_200_0.5_11.2_35_0.34_1+clutter=1+gap=7' CG_SPEC=anchor,edge,joint CG_JOINT=fit_weight=3 \
   cargo test --release -p scancraft-pipeline --test colour_geometry -- --ignored --nocapture --exact cg_probe
 ```
+
+The long scenes take 2-30 minutes each. State of all of them on the final code: everything passes except the three marked as known failing (section 7).
+`cg_s4_scene_table` checks nothing, it prints a table, and was stopped after 25 minutes. `cg_sc2_s1_anchor_edge` compares times and needs a quiet machine.
+The scene tests added to the normal run take about 110 seconds one after the other; the whole `colour_geometry` file, old and new, ran in 125 seconds.
 
 A name reads `H_<degrees a frame>_<distance>_<contrast>_<cell>_<off the axis>_<noise>_<profile>`, then `+cut=` where the depth ends,
 `+gap=n` every n-th frame without colour, `+off=` part's centre off the axis, `+repeat=n` cells to the next copy of the print, `+clutter=1` things on the desk.
