@@ -54,9 +54,18 @@ const SPEEDS: [(&str, f32, usize); 3] = [
 /// Time between two frames, ms (the simulator's own rate, 15 fps).
 const PERIOD_MS: u64 = 66;
 
+/// The full-orbit speeds of step A item 5, radians per frame (the report's §4.3 drift case was
+/// 0.02 rad): a full orbit that closes on its start and goes on (>400 deg), so the map drifts
+/// before it sees the first stickers again. Frames for >400 deg at each rate.
+const ORBIT_SPEEDS: [(&str, f32, usize); 2] = [
+    ("orbit-0.02", 0.02, 360),   // 0.02 rad/frame x 360 = 412 deg
+    ("orbit-0.035", 0.035, 210), // 0.035 rad/frame x 210 = 421 deg
+];
+
 fn main() {
     let mut seeds: Vec<u64> = (1..=4).collect();
     let mut speeds: Vec<usize> = (0..SPEEDS.len()).collect();
+    let mut orbit = false;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -72,8 +81,30 @@ fn main() {
                     .collect();
                 i += 2;
             }
+            "--orbit" => {
+                orbit = true;
+                i += 1;
+            }
             other => panic!("unknown argument '{other}'"),
         }
+    }
+    if orbit {
+        // Step A item 5: full orbits that close on their start and go on, at 0.02 and 0.035
+        // rad/frame, seeds 1-4, stickers all round (the simulator's 16 on the platter ring), so
+        // the map drifts before it sees the first stickers again. Doubles are counted before
+        // joining (the growing map as captured) and after (the refined, stored map).
+        println!("speed seed frames stickers entries_raw doubles_raw entries doubles off med_mm worst_mm lost ms_per_frame joined");
+        for (name, rad, frames) in ORBIT_SPEEDS {
+            for &seed in &seeds {
+                let row = run_case_rad(name, rad, frames, seed);
+                println!(
+                    "{} {} {} {} {} {} {} {} {} {:.3} {:.3} {} {:.2} {}",
+                    name, seed, row.frames, row.stickers, row.entries_raw, row.doubles_raw, row.entries, row.doubles, row.off,
+                    row.median_mm, row.worst_mm, row.lost, row.ms_per_frame, row.joined
+                );
+            }
+        }
+        return;
     }
     println!("speed seed frames stickers entries doubles off med_mm worst_mm lost lost_share ms_per_frame");
     for &si in &speeds {
@@ -106,10 +137,21 @@ struct Row {
     worst_mm: f64,
     lost: usize,
     ms_per_frame: f64,
+    /// Map entries before joining (the growing map as captured).
+    entries_raw: usize,
+    /// Doubles before joining.
+    doubles_raw: usize,
+    /// Entries joined as the same sticker by the refinement.
+    joined: usize,
 }
 
 /// One capture: a handheld orbit at `deg` per frame, `frames` frames, noise of `seed`.
 fn run_case(name: &'static str, deg: f32, frames: usize, seed: u64) -> Row {
+    run_case_rad(name, deg.to_radians(), frames, seed)
+}
+
+/// One capture: a handheld orbit at `rad` radians per frame, `frames` frames, noise of `seed`.
+fn run_case_rad(name: &'static str, rad: f32, frames: usize, seed: u64) -> Row {
     let motion = Motion {
         name,
         group: "hand",
@@ -117,11 +159,11 @@ fn run_case(name: &'static str, deg: f32, frames: usize, seed: u64) -> Row {
         speed: cases::Speed::Normal,
         turntable: TurntableMode::HandheldFreeform,
         mock: scancraft_driver::mock::MockMotion {
-            orbit_step_rad: deg.to_radians(),
+            orbit_step_rad: rad,
             ..Default::default()
         },
         sources: (1..=frames as u64).collect(),
-        step_deg: deg as f64,
+        step_deg: rad.to_degrees() as f64,
         covered: 0..0,
     };
     let group = Group::new("hand", std::slice::from_ref(&motion));
@@ -185,8 +227,22 @@ fn run_case(name: &'static str, deg: f32, frames: usize, seed: u64) -> Row {
             None => lost += 1, // no status: no marker pose either
         }
     }
-    let (stored, report) = StoredMarkerMap::captured("measure", &map, &observations);
+    // Score the growing map as captured (before joining and refining): doubles of the raw map.
     let truth: Vec<Vec3> = MOCK_MARKERS.iter().map(|m| Vec3::new(m[0], m[1], 0.0)).collect();
+    let (entries_raw, doubles_raw) = match guess {
+        Some(guess) => {
+            let raw_positions = map.lock().unwrap().positions();
+            match metrics::map_anchor(&raw_positions, &guess) {
+                Ok(anchor) => {
+                    let (n, d, _, _, _) = score(&raw_positions, &anchor, &truth);
+                    (n, d)
+                }
+                Err(_) => (raw_positions.len(), 0),
+            }
+        }
+        None => (map.lock().unwrap().len(), 0),
+    };
+    let (stored, report) = StoredMarkerMap::captured("measure", &map, &observations);
     let (entries, doubles, off, median_mm, worst_mm) = match guess {
         Some(guess) => {
             let anchor = metrics::map_anchor(&stored.map.positions(), &guess).expect("the map fits the true stickers");
@@ -195,8 +251,8 @@ fn run_case(name: &'static str, deg: f32, frames: usize, seed: u64) -> Row {
         None => (stored.len(), 0, stored.len(), f64::NAN, f64::NAN),
     };
     eprintln!(
-        "{name} seed {seed}: refine {:.3} -> {:.3} mm, {} pruned, {} outliers, {} iterations",
-        report.rms_before_mm, report.rms_after_mm, report.pruned, report.outliers, report.iterations
+        "{name} seed {seed}: refine {:.3} -> {:.3} mm, {} pruned, {} outliers, {} iterations, {} joined",
+        report.rms_before_mm, report.rms_after_mm, report.pruned, report.outliers, report.iterations, report.joined
     );
     Row {
         frames: fed,
@@ -208,35 +264,39 @@ fn run_case(name: &'static str, deg: f32, frames: usize, seed: u64) -> Row {
         worst_mm,
         lost,
         ms_per_frame: busy_ms / fed.max(1) as f64,
+        entries_raw,
+        doubles_raw,
+        joined: report.joined,
     }
 }
 
 /// Scores the map's entries against the true stickers in the world frame `anchor` gives:
 /// (entries, doubles, entries over 1 mm off any sticker, median and worst error in mm).
+/// A double is two entries that both claim the same true sticker: the same nearest sticker and
+/// both within 8 mm of it (the anchor's match radius) - two entries far apart cannot both
+/// measure one sticker (triangle inequality), so a stray entry whose nearest sticker happens to
+/// be taken is not a double.
 fn score(positions: &[Vec3], anchor: &Pose, truth: &[Vec3]) -> (usize, usize, usize, f64, f64) {
     let world: Vec<Vec3> = positions.iter().map(|p| anchor.apply(p.as_dvec3()).as_vec3()).collect();
-    // The true sticker nearest to each entry.
-    let nearest: Vec<usize> = world
+    // The true sticker nearest to each entry, and the distance to it.
+    let nearest: Vec<(usize, f32)> = world
         .iter()
         .map(|w| {
             truth
                 .iter()
                 .enumerate()
-                .min_by(|(_, a), (_, b)| w.distance(**a).total_cmp(&w.distance(**b)))
-                .map(|(i, _)| i)
+                .map(|(i, t)| (i, w.distance(*t)))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
                 .unwrap()
         })
         .collect();
     let mut doubles = 0;
     for i in 0..truth.len() {
-        let n = nearest.iter().filter(|&&k| k == i).count();
-        doubles += n.saturating_sub(1);
+        // Entries claiming sticker i and close enough to it to be a measurement of it.
+        let claim: Vec<usize> = (0..world.len()).filter(|&k| nearest[k].0 == i && nearest[k].1 <= 8.0).collect();
+        doubles += claim.len().saturating_sub(1);
     }
-    let mut errors: Vec<f64> = world
-        .iter()
-        .zip(&nearest)
-        .map(|(w, &k)| w.distance(truth[k]) as f64)
-        .collect();
+    let mut errors: Vec<f64> = nearest.iter().map(|&(_, d)| d as f64).collect();
     errors.sort_by(f64::total_cmp);
     let off = errors.iter().filter(|&&e| e > 1.0).count();
     let median = if errors.is_empty() { f64::NAN } else { errors[errors.len() / 2] };
