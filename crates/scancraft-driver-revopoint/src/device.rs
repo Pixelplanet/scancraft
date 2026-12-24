@@ -1392,13 +1392,15 @@ impl ScannerDevice for RevopointDevice {
     }
 
     async fn restart(&mut self) -> Result<(), DriverError> {
-        // The lock (taken now when this idle USB connection holds none) is kept until the reboot
-        // command is out. A stop that did not get through matters only if the restart does not
-        // either: it switches the light off as well.
+        // A stop that did not get through matters only if the restart does not either: it
+        // switches the light off as well.
+        let stopped = self.end_stream().await;
+        // The lock is taken after the stop and kept until the reboot command is out: ending an
+        // abandoned stream let go of it (`settle_abandoned`), and the reboot must not go out
+        // without the lock (second review, finding 9).
         if self.lock.is_none() {
             self.lock = self.idle_usb_lock("restart the scanner")?.map(Arc::new);
         }
-        let stopped = self.end_stream().await;
         log::info!("restarting the scanner");
         let sent = self.ctl.reboot_now().await;
         self.let_go();

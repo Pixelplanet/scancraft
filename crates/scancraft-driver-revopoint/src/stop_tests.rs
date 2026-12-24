@@ -262,6 +262,44 @@ fn an_owed_stop_another_programs_lock_holds_back_is_an_error() {
     assert!(!dev.stop_owed.load(Ordering::SeqCst));
 }
 
+/// Second review, finding 9: after the driver ended an abandoned stream itself (which lets go
+/// of the scanner lock), a USB restart sent the reboot without the lock — the lock restart had
+/// taken was cleared by ending the stream. Now the lock is taken after the stop, and the reboot
+/// goes out with it held.
+#[test]
+fn a_usb_restart_after_an_abandoned_stream_takes_the_lock_first() {
+    let (fake, rt) = (fake(Duration::from_millis(10)), runtime());
+    let mut dev = device(&rt, &fake);
+    dev.abandoned_wait = Duration::from_millis(700);
+    // An idle USB connection (shell commands over the extension unit decide the lock).
+    dev.info.active_transport = DeviceTransport::Usb { vid: 0, pid: 0, serial: None, control_interface: 0, stream_endpoint: 0 };
+    // A stream nobody reads: the driver ends it itself and lets go of the scanner lock.
+    let frames = scan(&rt, &mut dev);
+    drop(frames);
+    assert!(fake.wait_closed(Duration::from_secs(5)), "{}", fake.text(0));
+    let t = Instant::now();
+    while dev.lock_path.exists() {
+        assert!(t.elapsed() < Duration::from_secs(5), "the scanner lock is let go");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Another program holds the scanner now. The restart must refuse rather than send the
+    // reboot without the lock (the old code still held the released lock's handle, took none,
+    // and sent the reboot).
+    let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    std::fs::write(&dev.lock_path, format!("Revo Scan streaming POP 4 (pid {})\n", child.id())).unwrap();
+    let from = fake.now();
+    let e = rt.block_on(dev.restart()).expect_err("another program holds the scanner").to_string();
+    assert!(e.contains("restart the scanner over USB"), "{e}");
+    assert!(!fake.got(from, "=reboot"), "the reboot went out without the lock:\n{}", fake.text(from));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::remove_file(&dev.lock_path).unwrap();
+    // With the lock free, the restart takes it and sends the reboot.
+    rt.block_on(dev.restart()).expect("the restart goes out with the lock");
+    assert!(fake.got(from, "=reboot"), "{}", fake.text(from));
+    assert!(!dev.lock_path.exists(), "the lock is let go after the reboot");
+}
+
 /// Audit §5.3 no. 7: "the scanner is restarting" although no command reached it.
 #[test]
 fn a_restart_that_reached_nobody_is_an_error() {
