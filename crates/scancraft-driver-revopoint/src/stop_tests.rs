@@ -236,6 +236,28 @@ fn a_stream_nobody_reads_or_stops_is_ended_by_the_driver() {
     assert_all_ended(&dev, &fake);
 }
 
+/// Second review, finding 11: a `close_stream_all` that did not get through was only in the
+/// log; the stop said Ok and the app cleared its warning. Now the stop says so, the close
+/// stays owed, and the next stop sends it again.
+#[test]
+fn a_close_stream_all_that_fails_is_not_reported_as_done() {
+    let (fake, rt) = (fake(Duration::from_millis(10)), runtime());
+    let mut dev = device(&rt, &fake);
+    let _frames = scan(&rt, &mut dev);
+    // Only close_stream_all fails; every light message gets through.
+    fake.arm(When::Matching("close_stream_all".into()), Fault::Fails);
+    let from = fake.now();
+    let e = rt.block_on(dev.stop_scan()).expect_err("the close did not get through").to_string();
+    assert!(e.contains("close_stream_all"), "{e}");
+    assert!(LIGHT_OFF.iter().all(|m| fake.got(from, m)), "the light messages went out:\n{}", fake.text(from));
+    assert!(dev.stop_owed.load(Ordering::SeqCst), "the close stays owed");
+    // The next stop (the fault gone) sends the close again and is done.
+    fake.disarm();
+    rt.block_on(dev.stop_scan()).expect("the owed close goes out now");
+    assert!(!dev.stop_owed.load(Ordering::SeqCst));
+    assert_all_ended(&dev, &fake);
+}
+
 /// Second review, finding 8: an owed stop that another program's lock keeps from being sent
 /// returned `Ok`, so the app cleared its "light may still be on" warning. Now it is an error
 /// and the stop stays owed.

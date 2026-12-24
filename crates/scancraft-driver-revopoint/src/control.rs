@@ -112,13 +112,20 @@ impl StopOutcome {
         self.light_missing.is_empty() && self.close_failed.is_none()
     }
 
-    /// An error when a message that switches the light off did not get through: the light may
-    /// still be on. (Over USB "through" means that the scanner took the message; it sends no
-    /// answer.)
+    /// An error when the stop did not get through completely: a message that switches the light off
+    /// is missing (the light may still be on), or `close_stream_all` did not get through (the
+    /// streams may still be open; second review, finding 11 — before, that was only in the log
+    /// and the stop said Ok). (Over USB "through" means that the scanner took the message; it
+    /// sends no answer.)
     pub fn light_off(&self) -> Result<(), DriverError> {
-        let Some((_, why)) = self.light_missing.first() else { return Ok(()) };
-        let which: Vec<&str> = self.light_missing.iter().map(|(m, _)| m.as_str()).collect();
-        Err(DriverError::ConnectionFailed(format!("the scanner did not confirm the stop, its light may still be on ({}: {why})", which.join(", "))))
+        if let Some((_, why)) = self.light_missing.first() {
+            let which: Vec<&str> = self.light_missing.iter().map(|(m, _)| m.as_str()).collect();
+            return Err(DriverError::ConnectionFailed(format!("the scanner did not confirm the stop, its light may still be on ({}: {why})", which.join(", "))));
+        }
+        if let Some(why) = &self.close_failed {
+            return Err(DriverError::ConnectionFailed(format!("the scanner did not confirm close_stream_all ({why}); its streams may still be open")));
+        }
+        Ok(())
     }
 }
 
