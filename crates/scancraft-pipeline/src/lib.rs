@@ -457,6 +457,10 @@ pub trait PoseEstimator: Send {
     /// placed, given before [`estimate`](Self::estimate). The colour matching looks there again for
     /// features that found no partner; no pose comes from it. The default ignores it.
     fn set_foreseen(&mut self, _pose: Option<Transform>) {}
+    /// Joint colour fit: where the motion before a loss puts this frame, given before
+    /// [`estimate`](Self::estimate): a print that fits there as well as where the matches put it repeats itself.
+    /// The default ignores it.
+    fn set_led(&mut self, _pose: Option<Transform>) {}
     /// Colour estimator counters (estimates produced / handed over / withheld), for tests
     /// that assert colour actually carried a pass. `None` for other estimators.
     fn colour_stats(&self) -> Option<color::ColourEstimatorStats> {
@@ -1118,6 +1122,7 @@ impl PassPipeline {
             p.set_turntable_region(region.as_ref());
             p.set_turntable_volume(self.depth.turntable_object_volume());
             p.set_foreseen(self.colour_geometry.joint.then(|| tracker.foreseen_after_gap(frame.timestamp_ms)).flatten());
+            p.set_led(self.colour_geometry.joint.then(|| tracker.led_after_loss(frame.timestamp_ms)).flatten());
             let pose_prepared = prepared.as_mut().and_then(|pf| pf.pose.take());
             let start = p.is_colour().then(std::time::Instant::now);
             let result = p.estimate_prepared(frame, &geometry, &tracker.current_pose, pose_prepared);

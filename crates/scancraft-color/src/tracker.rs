@@ -292,6 +292,15 @@ struct TrackKeyframe {
     repeat_mm: Option<f32>,
 }
 
+/// Two poses this far apart (mm, mean over the features) that the print fits equally well are two of its
+/// repeats, not one pose measured twice.
+const REPEAT_MM: f32 = 5.0;
+/// How far round (mm) from where the motion leads [`ColorTracker::repeat_near`] looks, and how many of the matches
+/// there have to agree.
+const REPEAT_NEAR_MM: [f32; 5] = [0.0, 6.0, -6.0, 12.0, -12.0];
+const REPEAT_LEAST: usize = 25;
+const REPEAT_SHARE: f32 = 0.55;
+
 pub struct ColorTracker {
     pub config: ColorTrackerConfig,
     keyframes: VecDeque<TrackKeyframe>,
@@ -306,6 +315,10 @@ pub struct ColorTracker {
     foreseen: Option<Transform>,
     /// See [`keep_bridge`](Self::keep_bridge).
     bridge: Option<TrackKeyframe>,
+    /// See [`set_led`](Self::set_led).
+    led: Option<Transform>,
+    /// See [`repeat_near`](Self::repeat_near); for the rest of the pass.
+    repeat_seen: Option<f32>,
     pending: Option<Observation>,
     /// Whether the pending frame's pose came from colour (only those may become keyframes).
     proposal: Option<Transform>,
@@ -379,6 +392,8 @@ impl ColorTracker {
             moving: None,
             foreseen: None,
             bridge: None,
+            led: None,
+            repeat_seen: None,
             pending: None,
             proposal: None,
             failures: 0,
@@ -426,12 +441,12 @@ impl ColorTracker {
     }
 
     /// How far apart the print of the matched keyframes repeats itself, when most matches of the last
-    /// frame come from such keyframes.
+    /// frame come from such keyframes or a frame has shown it ([`Self::repeat_near`]).
     fn repeat_mm(&self) -> Option<f32> {
         let of = |c: &Corr| self.keyframes.iter().find(|k| k.id == c.keyframe).and_then(|k| k.repeat_mm);
         let mut mm: Vec<f32> = self.last_corrs.iter().filter_map(of).collect();
         mm.sort_by(f32::total_cmp);
-        mm.first().copied().filter(|_| 2 * mm.len() > self.last_corrs.len())
+        mm.first().copied().filter(|_| 2 * mm.len() > self.last_corrs.len()).into_iter().chain(self.repeat_seen).reduce(f32::min)
     }
 
     /// Where the measured motion puts the next frame, when the frames before it could not be placed. The
@@ -440,6 +455,12 @@ impl ColorTracker {
     /// [`ColorTrackerConfig::refine_matches`]; used once.
     pub fn set_foreseen(&mut self, pose: Option<Transform>) {
         self.foreseen = pose;
+    }
+
+    /// Where the motion before a loss puts the next frame, however long ago that is: when the matches fit there as
+    /// well as somewhere else, the print repeats itself. Used once.
+    pub fn set_led(&mut self, pose: Option<Transform>) {
+        self.led = pose;
     }
 
     /// A frame whose pose the evidence did not decide is no keyframe, and nothing may be placed by it. But
@@ -592,39 +613,94 @@ impl ColorTracker {
                 searched[qi] = true;
             }
         }
-        let k = camera.intrinsics;
-        let mut corrs = Vec::new();
-        for (qi, hit) in best.into_iter().enumerate() {
-            let Some((_, ti, ki)) = hit else { continue };
-            let kf = &self.keyframes[ki];
-            let world = kf.world[ti];
-            let mut px = obs.pixels[qi];
-            // Positions are on the half-resolution grid.
-            let (at, was) = (obs.features[qi].pos, kf.features[ti].pos);
-            // What the feature surely moved: one placed on the grid alone can be a cell off.
-            let mut moved_px = (2.0 * at.distance(was) - 2.0).max(0.0);
-            if let (Some(now), Some(then)) = (&obs.image, &kf.image) {
-                if let Some(fine) = align_patch(then, was, now, at) {
-                    px += 2.0 * (fine - at);
-                    moved_px = 2.0 * fine.distance(was);
-                }
-            }
-            let (x, y) = camera.undistort((px.x - k.cx) / k.fx, (px.y - k.cy) / k.fy);
-            corrs.push(Corr { norm: Vec2::new(x, y), sensor: obs.points[qi], world, keyframe: kf.id, moved_px, searched: searched[qi] });
-        }
+        let hits = best.into_iter().zip(searched).enumerate();
+        let corrs: Vec<Corr> = hits.filter_map(|(qi, (hit, searched))| hit.map(|(_, ti, ki)| self.corr(&obs, &camera, (qi, ti, ki), searched))).collect();
         stats.matches = corrs.len();
         // Stage S3: keep the matches for the joint fit's colour rows (with or without a pose).
         self.last_corrs = corrs.clone();
         self.last_camera = Some(camera.clone());
-        self.pending = Some(obs);
         self.counters.estimates += 1;
 
         let pose = self.solve(&corrs, &camera, predicted, &mut stats);
         self.last_stats = stats;
         self.proposal = pose;
         self.moving = self.config.robust_solve.then(|| self.moving_pose(&corrs, &camera, pose.as_ref())).flatten();
+        // (Most matches may be the still desk's.)
+        let object = self.led.take().zip(self.moving.or(pose));
+        if let Some((led, pose)) = object.filter(|_| self.config.refine_matches && self.repeat_seen.is_none()) {
+            self.repeat_seen = self.repeat_near(&obs, &camera, &led, &pose, require_depth);
+        }
+        self.pending = Some(obs);
         self.failures = if pose.is_some() { 0 } else { self.failures + 1 };
         pose
+    }
+
+    /// The match of the frame's feature `qi` with feature `ti` of keyframe `ki`.
+    fn corr(&self, obs: &Observation, camera: &ColorCamera, (qi, ti, ki): (usize, usize, usize), searched: bool) -> Corr {
+        let (k, kf) = (camera.intrinsics, &self.keyframes[ki]);
+        let mut px = obs.pixels[qi];
+        // Positions are on the half-resolution grid.
+        let (at, was) = (obs.features[qi].pos, kf.features[ti].pos);
+        // What the feature surely moved: one placed on the grid alone can be a cell off.
+        let mut moved_px = (2.0 * at.distance(was) - 2.0).max(0.0);
+        if let (Some(now), Some(then)) = (&obs.image, &kf.image) {
+            if let Some(fine) = align_patch(then, was, now, at) {
+                px += 2.0 * (fine - at);
+                moved_px = 2.0 * fine.distance(was);
+            }
+        }
+        let (x, y) = camera.undistort((px.x - k.cx) / k.fx, (px.y - k.cy) / k.fy);
+        Corr { norm: Vec2::new(x, y), sensor: obs.points[qi], world: kf.world[ti], keyframe: kf.id, moved_px, searched }
+    }
+
+    /// After frames that could not be placed the matches put this one at `pose`, the motion before at `led`,
+    /// somewhere else. When its features find partners about there too and most of those agree, the print repeats
+    /// itself: how far apart, mm. (On an ordinary print hardly a third of them agree by chance.)
+    fn repeat_near(&self, obs: &Observation, camera: &ColorCamera, led: &Transform, pose: &Transform, require_depth: bool) -> Option<f32> {
+        let points: Vec<Vec3> = obs.points.iter().flatten().copied().collect();
+        let mean = |of: &dyn Fn(Vec3) -> f32| points.iter().map(|p| of(*p)).sum::<f32>() / points.len().max(1) as f32;
+        let apart = |other: &Transform| mean(&|p| pose.transform_point3(p).distance(other.transform_point3(p)));
+        if apart(led) < REPEAT_MM {
+            return None;
+        }
+        let axis = self.turn_axis();
+        // The turn may have been faster or slower than that.
+        REPEAT_NEAR_MM.iter().find_map(|&mm| {
+            let start = match axis {
+                Some((axis, at)) => {
+                    let arm = mean(&|p| axis.cross(led.transform_point3(p) - at).length());
+                    let turn = Quat::from_axis_angle(axis, mm / arm.max(10.0));
+                    Transform::from_rotation_translation(turn * led.rotation, at + turn * (led.translation - at))
+                }
+                None if mm == 0.0 => *led,
+                None => return None,
+            };
+            let found = self.guided(obs, camera, &start, &vec![false; obs.features.len()], require_depth);
+            // (The still desk fits a pose of its own.)
+            let corrs: Vec<Corr> = found.into_iter().map(|(qi, _, ti, ki)| self.corr(obs, camera, (qi, ti, ki), true)).filter(|c| c.moved_px >= scancraft_slam::STILL_PX).collect();
+            let least = REPEAT_LEAST.max((REPEAT_SHARE * corrs.len() as f32) as usize);
+            if corrs.len() < least {
+                return None;
+            }
+            let pairs: Vec<(Vec3, Vec3)> = corrs.iter().filter_map(|c| c.sensor.map(|s| (s, c.world))).collect();
+            let there = solve_robust(&corrs, &pairs, camera, self.config.ransac_iterations, self.config.inlier_px / camera.intrinsics.fx)?;
+            Some(apart(&there)).filter(|mm| *mm >= REPEAT_MM && self.explained(&corrs, camera, &there) >= least)
+        })
+    }
+
+    /// The axis (direction and a point on it) the object has turned about, from the two keyframes furthest apart.
+    fn turn_axis(&self) -> Option<(Vec3, Vec3)> {
+        let newest = self.keyframes.back()?.pose;
+        let turned = |k: &&TrackKeyframe| k.pose.rotation.angle_between(newest.rotation);
+        let from = self.keyframes.iter().max_by(|a, b| turned(a).total_cmp(&turned(b))).filter(|k| turned(k) >= 3f32.to_radians())?.pose;
+        let mut turn = newest.rotation * from.rotation.inverse();
+        if turn.w < 0.0 {
+            turn = -turn;
+        }
+        let (axis, angle) = turn.to_axis_angle();
+        let shift = newest.translation - turn * from.translation;
+        let shift = shift - axis * axis.dot(shift);
+        Some((axis, 0.5 * (shift + axis.cross(shift) / (0.5 * angle).tan())))
     }
 
     fn solve(&mut self, corrs: &[Corr], camera: &ColorCamera, predicted: &Transform, stats: &mut ColorTrackStats) -> Option<Transform> {
@@ -912,6 +988,8 @@ impl ColorTracker {
         self.moving = None;
         self.foreseen = None;
         self.bridge = None;
+        self.led = None;
+        self.repeat_seen = None;
     }
 }
 
@@ -1192,6 +1270,37 @@ mod tests {
     fn render_plane(pose: &Transform, texture: &crate::Gray, cam: &ColorCamera) -> (ColorFrame, DepthMap) {
         let plane = crate::synthetic::TexturedPlane { texture: texture.clone(), distance_mm: 300.0, texels_per_mm: 4.0, depth_noise_mm: 0.3 };
         plane.render(pose, cam, PinholeIntrinsics { fx: 371.0, fy: 371.0, cx: 160.0, cy: 128.0 }, (320, 256), 0)
+    }
+
+    /// After a loss the matches put the frame somewhere else than the motion before: when they fit there as
+    /// well, the print repeats itself, and nothing says which of the two is right.
+    #[test]
+    fn a_print_that_also_fits_where_the_motion_leads_repeats_itself() {
+        let cam = camera();
+        let mut config = ColorTrackerConfig::colour_geometry();
+        config.apply_joint();
+        let along = |mm: f32| Transform::from_translation(Vec3::new(mm, 0.0, 0.0));
+        let ordinary = crate::features::blob_texture(900, 700, 3);
+        let mut repeating = ordinary.clone();
+        // Every 24 mm.
+        for (i, v) in repeating.data.iter_mut().enumerate() {
+            *v = ordinary.data[i / 900 * 900 + i % 900 % 96];
+        }
+        let seen = |texture: &crate::Gray, led: f32| {
+            let mut tracker = ColorTracker::new(config.clone());
+            let (c, d) = render_plane(&along(0.0), texture, &cam);
+            tracker.estimate(&c, Some(&d), &along(0.0));
+            tracker.accept_joint(&along(0.0));
+            let (c, d) = render_plane(&along(4.0), texture, &cam);
+            let obs = tracker.observe(&c, &cam, Some(&d), false);
+            tracker.repeat_near(&obs, &cam, &along(led), &along(4.0), false)
+        };
+        let mm = seen(&repeating, 29.0).expect("the print fits 24 mm further as well");
+        assert!((mm - 24.0).abs() < 1.0, "{mm} mm");
+        assert_eq!(seen(&ordinary, 29.0), None);
+        // The same pose, a little off, is no other one.
+        assert_eq!(seen(&ordinary, 5.0), None);
+        assert_eq!(seen(&repeating, 5.0), None);
     }
 
     #[test]

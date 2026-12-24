@@ -181,6 +181,10 @@ impl PoseEstimator for ColorPoseEstimator {
         self.tracker.set_foreseen(pose);
     }
 
+    fn set_led(&mut self, pose: Option<Transform>) {
+        self.tracker.set_led(pose);
+    }
+
     fn estimate(&mut self, frame: &SensorFrame, geometry: &FrameGeometry, last_pose: &Transform) -> Option<PoseHint> {
         self.last_record = None;
         self.last_constraints = None;

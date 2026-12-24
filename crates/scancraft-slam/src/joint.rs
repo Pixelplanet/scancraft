@@ -887,11 +887,11 @@ impl Tracker {
         (rests || same) && all.zip(turned).is_some_and(|(all, turned)| self.excluded(pose, all, turned, pivot)) || rests && same && self.joint.turning
     }
 
-    /// Whether the matches that moved and agree on the pose `turned` do not fit `pose` as well. (A dozen of them hold
-    /// a pose to a degree or two.)
+    /// Whether the matches that moved and agree on the pose `turned` do not fit `pose` as well. (In a slow turn
+    /// they moved a pixel or two, and a pose next to theirs is as right.)
     fn excluded(&self, pose: &Transform, all: &ColourConstraints, turned: &Transform, pivot: Vec3) -> bool {
         let cfg = &self.config.joint_colour;
-        apart(turned, pose, pivot, cfg.same_deg, cfg.same_mm) && 2 * moved_support(all, pose, cfg.support_gate_px as f32) < moved_support(all, turned, cfg.support_gate_px as f32)
+        apart(turned, pose, pivot, 2.0 * cfg.same_deg, 2.0 * cfg.same_mm) && 2 * moved_support(all, pose, cfg.support_gate_px as f32) < moved_support(all, turned, cfg.support_gate_px as f32)
     }
 
     /// Whether so many matches agree on the pose that no few dozen wrong ones do the same: nearly all of them, or
@@ -1031,6 +1031,13 @@ impl Tracker {
             return None;
         }
         self.moved_on_to(at_ms, from, step, STALE_POSE_MS, Vec3::ZERO).map(|e| e.pose)
+    }
+
+    /// Where the motion before a loss puts the frame of `at_ms`, however long ago that is: to tell whether the
+    /// colour matches fit there as well.
+    pub fn led_after_loss(&self, at_ms: u64) -> Option<Transform> {
+        let (last, step) = self.joint.last.zip(self.joint.step).filter(|_| self.joint.lost)?;
+        self.moved_on_to(at_ms, last, step, u64::MAX, Vec3::ZERO).map(|e| e.pose)
     }
 
     /// Where the newest tentative pose leads: by the motion that led to it from the last decided pose or
