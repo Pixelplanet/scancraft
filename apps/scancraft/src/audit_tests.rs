@@ -1814,3 +1814,97 @@ fn a_save_that_cannot_replace_one_file_leaves_the_project_as_it_was() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The results of `folder` as opened with every file readable again.
+fn results_on_disk(folder: &std::path::Path) -> (bool, bool) {
+    let mut app = opened(folder);
+    assert!(!app.status.contains("Could not read"), "{}", app.status);
+    let now = results(&app);
+    release(&mut app);
+    now
+}
+
+/// A merged model or mesh that could not be read follows the rule of the readable ones: when its
+/// passes change it is outdated, the message says so, and a save leaves it out. Before the save
+/// Undo keeps it.
+#[test]
+fn an_unreadable_result_does_not_come_back_after_its_passes_changed() {
+    type Change = fn(&mut ScanCraftApp);
+    let changes: [(&str, Change); 6] = [
+        // (What was read moves along.)
+        ("turned with the project", |a| a.move_project_frame(Transform::from_translation(Vec3::X), "Move")),
+        ("deleted", |a| a.delete_pass(2)),
+        ("cleaned", |a| clean_anew(a, 2, 77)),
+        ("scaled", |a| a.scale_pass(2, 2.0)),
+        ("moved", |a| a.reset_alignment(2)),
+        ("left out of Merge", |a| a.set_included(2, false)),
+    ];
+    let dir = temp_dir("unread-outdated");
+    let mut back = Vec::new();
+    for (what, change) in changes {
+        for (rel, named) in [("outputs/merged.ply", "merged model"), ("outputs/mesh.ply", "mesh")] {
+            let (folder, good) = damaged_project(&dir, rel);
+            let mut app = opened(&folder);
+            change(&mut app);
+            wait_for_jobs(&mut app, Duration::from_secs(60));
+            let toast = app.current_toast().unwrap_or_default().to_owned();
+            // Taken back before the save: kept as if nothing had happened.
+            app.undo();
+            wait_for_jobs(&mut app, Duration::from_secs(60));
+            save_to(&mut app, &folder);
+            assert!(folder.join(rel).exists() && on_disk(&folder).outputs.len() == 2, "{what}, taken back: {rel} is gone");
+            app.redo();
+            wait_for_jobs(&mut app, Duration::from_secs(60));
+            save_to(&mut app, &folder);
+            // And after the save an Undo names no file that is not there any more.
+            app.undo();
+            wait_for_jobs(&mut app, Duration::from_secs(60));
+            let undone = dir.join("Undone");
+            save_to(&mut app, &undone);
+            release(&mut app);
+            let (_, unread) = project::load_readable(&undone).unwrap();
+            std::fs::remove_dir_all(&undone).unwrap();
+            std::fs::write(folder.join(rel), &good).unwrap();
+            let (merged, mesh) = results_on_disk(&folder);
+            if if rel.contains("merged") { merged } else { mesh } {
+                back.push(format!("{named} (Cleaned 1 {what}): {toast:?}"));
+                continue;
+            }
+            assert!(toast.contains(&format!("he {named} that could not be read")), "{what}: {toast:?}");
+            assert!(unread.is_empty(), "{what}: the undone state names {rel}, which is gone");
+        }
+    }
+    assert!(back.is_empty(), "outdated and back as current:\n{}", back.join("\n"));
+    // Clear All takes them out as well.
+    let (folder, good) = damaged_project(&dir, "outputs/mesh.ply");
+    let mut app = opened(&folder);
+    app.clear_session();
+    add_fixed_pass(&mut app, 5, table_and_block(), Transform::default());
+    app.next_generation += 1;
+    save_to(&mut app, &folder);
+    release(&mut app);
+    std::fs::write(folder.join("outputs/mesh.ply"), &good).unwrap();
+    assert_eq!(results_on_disk(&folder), (false, false));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Changes that do not touch what an unreadable mesh was made from leave it alone.
+#[test]
+fn an_unreadable_mesh_stays_when_other_passes_change() {
+    let dir = temp_dir("unread-stays");
+    let folder = dir.join("Part");
+    let mut stored = rich_project(1);
+    let source = crate::app::results::MeshSource { from: crate::app::results::MadeFrom::ShownPasses, passes: vec![1] };
+    crate::app::results::MeshSource::save(Some(&source), &mut stored.settings);
+    project::save(&folder, &stored).unwrap();
+    let mesh = folder.join("outputs/mesh.ply");
+    let good = std::fs::read(&mesh).unwrap();
+    std::fs::write(&mesh, b"ply cut").unwrap();
+    let mut app = opened(&folder);
+    app.delete_pass(2);
+    save_to(&mut app, &folder);
+    release(&mut app);
+    std::fs::write(&mesh, &good).unwrap();
+    assert_eq!(results_on_disk(&folder), (false, true), "the merged model had pass 2, the mesh had not");
+    let _ = std::fs::remove_dir_all(&dir);
+}

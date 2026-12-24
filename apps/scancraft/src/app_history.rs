@@ -62,7 +62,8 @@ impl History {
 
     /// The states recorded during pass `pass`'s last capture, which had added frames by then, lose
     /// the results made from the pass before it.
-    fn drop_results_of_a_pause(&mut self, pass: u32) {
+    /// `unread`: the unread results that still hold.
+    fn drop_results_of_a_pause(&mut self, pass: u32, unread: &[scancraft_io::project::OutputRecord]) {
         let from = self.undo.iter().rposition(|s| s.capture.is_some_and(|c| c.pass == pass)).map_or(self.undo.len(), |i| i + 1);
         for s in self.undo[from..].iter_mut().filter(|s| s.passes.iter().any(|p| p.id == pass && p.unfinished)) {
             if s.merged.as_ref().is_some_and(|m| m.passes.is_empty() || m.passes.contains(&pass)) {
@@ -71,6 +72,14 @@ impl History {
             if s.mesh.as_ref().is_some_and(|m| m.source.as_ref().is_none_or(|f| f.passes.contains(&pass))) {
                 s.mesh = None;
             }
+            s.unread_outputs.retain(|o| unread.contains(o));
+        }
+    }
+
+    /// A save has left out all unread results but `kept`: their files are gone, no state keeps them.
+    pub fn forget_unread_outputs(&mut self, kept: &[scancraft_io::project::OutputRecord]) {
+        for s in self.undo.iter_mut().chain(&mut self.redo).chain(&mut self.set_aside) {
+            s.unread_outputs.retain(|o| kept.contains(o));
         }
     }
 
@@ -196,7 +205,7 @@ impl ScanCraftApp {
         // before the capture; the states of a pause must not bring them back either.)
         let reason = format!("{} has new frames", self.pass_name(pass));
         self.passes_changed(&[pass], &reason);
-        self.history.drop_results_of_a_pause(pass);
+        self.history.drop_results_of_a_pause(pass, &self.project.unread.outputs);
     }
 
     /// Refuses to delete pass `pass` (`None`: all) while its last frames are still being worked in:

@@ -72,7 +72,7 @@ pub struct UnreadPart {
 pub struct Unread {
     /// Passes left out as a whole.
     pub passes: Vec<PassRecord>,
-    /// The merged model or the mesh.
+    /// The merged model or the mesh, until their passes change (`ScanCraftApp::outdate_unread`).
     pub outputs: Vec<OutputRecord>,
     /// Passes deleted from the project: their folders stay on disk, a bundle leaves them out.
     pub deleted: Vec<u32>,
@@ -171,6 +171,7 @@ impl ScanCraftApp {
         let new = [self.merged.is_some().then_some("merged"), self.mesh.is_some().then_some("mesh")];
         self.project.unread = self.unread_now();
         self.project.unread.outputs.retain(|o| !new.iter().flatten().any(|n| *n == o.kind));
+        self.history.forget_unread_outputs(&self.project.unread.outputs);
     }
 }
 

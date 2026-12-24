@@ -91,7 +91,40 @@ impl ScanCraftApp {
     fn drop_results(&mut self, reason: &str, changed: impl Fn(&[u32], bool) -> bool) -> bool {
         let merged = self.merged.as_ref().is_some_and(|m| m.passes.is_empty() || changed(&m.passes, true));
         let mesh = self.mesh.as_ref().is_some_and(|m| m.source.as_ref().is_none_or(|s| changed(&s.passes, s.from != MadeFrom::ShownPasses)));
-        (merged || mesh) && self.invalidate(reason, merged, mesh)
+        let unread = self.outdate_unread(|passes| passes.is_empty() || changed(passes, true), |s| s.is_none_or(|s| changed(&s.passes, s.from != MadeFrom::ShownPasses)));
+        let dropped = (merged || mesh) && self.invalidate(reason, merged, mesh);
+        self.say_unread_outdated(reason, &unread, dropped);
+        dropped || !unread.is_empty()
+    }
+
+    /// The same for the merged model and the mesh a save keeps because they could not be read
+    /// (`crate::app::unread`): takes out those that `merged` (given the passes it was made from) or
+    /// `mesh` (given its source) calls outdated, and returns their names.
+    pub(crate) fn outdate_unread(&mut self, merged: impl Fn(&[u32]) -> bool, mesh: impl Fn(Option<&MeshSource>) -> bool) -> Vec<&'static str> {
+        let unread = &mut self.project.unread;
+        let mut gone = Vec::new();
+        unread.outputs.retain(|o| {
+            let (outdated, name) = if o.kind == "mesh" { (mesh(unread.mesh_source.as_ref()), "mesh") } else { (merged(&o.passes), "merged model") };
+            if outdated && !gone.contains(&name) {
+                gone.push(name);
+            }
+            !outdated
+        });
+        gone
+    }
+
+    /// Says that `names` ([`outdate_unread`](Self::outdate_unread)) no longer match; `more`: after the
+    /// message about the results deleted for the same reason.
+    pub(crate) fn say_unread_outdated(&mut self, reason: &str, names: &[&str], more: bool) {
+        if names.is_empty() {
+            return;
+        }
+        let (matches, them) = if names.len() == 1 { ("matches", "it") } else { ("match", "them") };
+        let text = format!("he {} that could not be read no longer {matches}. Saving leaves {them} out, Undo keeps {them}.", names.join(" and "));
+        match self.current_toast().filter(|_| more).map(str::to_owned) {
+            Some(first) => self.show_toast(format!("{first}\nT{text}")),
+            None => self.show_toast(format!("{reason}: t{text}")),
+        }
     }
 
     /// The passes `ids` have other points now, or are gone.

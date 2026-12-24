@@ -253,6 +253,9 @@ impl ScanCraftApp {
             layer.source = source;
             self.mesh = Some(layer);
         }
+        // One that could not be read cannot move along.
+        let unread = self.outdate_unread(|_| true, |_| true);
+        self.say_unread_outdated("The project was turned or moved", &unread, false);
         self.holes = None;
         // The kept-open places are in the project frame and move with it (otherwise Make Solid
         // would cut the old coordinates).

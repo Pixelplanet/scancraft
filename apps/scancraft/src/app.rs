@@ -1583,7 +1583,10 @@ impl ScanCraftApp {
     /// [`invalidate_derived`](Self::invalidate_derived), and with `merged` also the merged
     /// model (named in the same message).
     fn invalidate_results(&mut self, reason: &str, merged: bool) -> bool {
-        self.invalidate(reason, merged, true)
+        let unread = self.outdate_unread(|_| merged, |_| true);
+        let dropped = self.invalidate(reason, merged, true);
+        self.say_unread_outdated(reason, &unread, dropped);
+        dropped
     }
 
     /// Drops the merged model and/or the mesh, named in one message (`app_results.rs` decides
@@ -3671,6 +3674,7 @@ impl ScanCraftApp {
             capture: None,
             solid_keep: self.solid_keep.clone(),
             label: label.to_string(),
+            unread_outputs: self.project.unread.outputs.clone(),
             at: std::time::SystemTime::now(),
             #[cfg(test)]
             summary_for_test: String::new(),
@@ -3721,6 +3725,7 @@ impl ScanCraftApp {
         // with the frame).
         self.solid_keep = s.solid_keep;
         if matches!(self.tool, Some(Tool::IsolateObject | Tool::AiSegment | Tool::Datums | Tool::Scale(_) | Tool::PlaneCut)) {
+        self.project.unread.outputs = s.unread_outputs;
             self.tool = None;
         }
         let merged_visible = self.merged.as_ref().is_none_or(|m| m.layer.visible);
@@ -4144,6 +4149,7 @@ impl ScanCraftApp {
         self.merged = None;
         self.mesh = None;
         self.solid_offsets = None;
+        self.project.unread.outputs.clear();
         self.solid_picking = None;
         self.solid_keep.clear();
         self.selection = None;
@@ -4501,8 +4507,11 @@ impl ScanCraftApp {
     /// Drops what was made from the passes in `changed` before they changed: the merged model if
     /// it contains one of them, and the mesh.
     fn invalidate_after_cleaning(&mut self, changed: &[u32], reason: &str) {
-        let merged_stale = self.merged.as_ref().is_some_and(|m| changed.iter().any(|id| m.passes.contains(id)));
-        self.invalidate_results(reason, merged_stale);
+        let of_changed = |passes: &[u32]| changed.iter().any(|id| passes.contains(id));
+        let merged_stale = self.merged.as_ref().is_some_and(|m| of_changed(&m.passes));
+        let unread = self.outdate_unread(|passes| passes.is_empty() || of_changed(passes), |_| true);
+        let dropped = self.invalidate(reason, merged_stale, true);
+        self.say_unread_outdated(reason, &unread, dropped);
     }
 
     /// Whether any shown pass has been cleaned or has an object accepted for the whole pass

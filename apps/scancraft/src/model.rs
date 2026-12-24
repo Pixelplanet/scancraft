@@ -945,6 +945,9 @@ pub struct Snapshot {
     /// The places Make Solid keeps open: they are in the project frame, so a step that moves
     /// that frame (or scales the points under them) must put the old ones back on undo.
     pub solid_keep: Vec<SolidKeepSite>,
+    /// The merged model and the mesh a save keeps although they could not be read
+    /// (`crate::app::unread::Unread::outputs`).
+    pub unread_outputs: Vec<scancraft_io::project::OutputRecord>,
     /// The action that leads from this state to the next one, and when it was done.
     pub label: String,
     pub at: std::time::SystemTime,
@@ -974,6 +977,7 @@ impl Default for Snapshot {
             mesh: None,
             passes: Vec::new(),
             solid_keep: Vec::new(),
+            unread_outputs: Vec::new(),
             label: String::new(),
             at: std::time::SystemTime::UNIX_EPOCH,
             camera: None,
