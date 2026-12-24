@@ -967,8 +967,12 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   Proof: synthetic matrix with exact truth (`crates/scancraft-fusion/tests/`), all six seeds
   (108 cases each): part-far 0.0000 %, walls 99.1-100 % kept, setup 99.99-100 % removed where
   recorded, unrecorded 100 % kept, seen-surface distance worst 0.0105 mm mean / 0.0298 mm p95 —
-  all classification targets met. Open: 21/108 Low-visibility cases per seed miss the
-  held-direction correction target (diagnosed: nearest-neighbour match flips above tolerance at
-  ~20 % visibility; soft assignment suggested); 1M-vs-1M 5.3-7.3 s on a shared 4-core VM
-  (target 5 s, best quiet run 5.29 s; was 25.5 s). Report:
+  all classification targets met. Run 4 attempted fixes for the Low-vis correction misses
+  (noise-floor stop net zero; soft assignment 21 -> 15 failing at best but 3-4x slower fit and
+  setup-removed 100 -> 99.98 %; held-criterion recalibration no change) — none adopted, all
+  reverted bit-identically; conclusion: the 0.05 mm / 0.03 deg full-correction target at 20 %
+  visibility is not achievable with point-to-plane ICP (systematic match-flip bias, 5-20x the
+  predicted axis_std); measure (a), what drives the removal, passes everywhere. Open: 21/108
+  Low-visibility cases per seed miss the held-direction correction target; 1M-vs-1M 5.3-9 s on
+  a shared 4-core VM (target 5 s, best quiet run 5.29 s; was 25.5 s). Report:
   `docs/reports/2026-12-24-remove-setup.md`. Not wired into the app.

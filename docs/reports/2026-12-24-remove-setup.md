@@ -1,10 +1,12 @@
 # Remove the scanning setup from a pass — library and proof (2026-12-24)
 
 Job j-20261224-083528-f594, branch `agent/j-20261224-083528-f594`. Library function and proof
-only, no app change and no UI (open-issues §4.9, second point). Three runs: run 1 built the
+only, no app change and no UI (open-issues §4.9, second point). Four runs: run 1 built the
 library and the proof matrix; run 2 added the observability framework (point 1), the facing-rule
 case (point 3) and the moved-block doc note (point 4), and ran all six seeds; run 3 optimised
-the 1M-vs-1M time (point 2) and re-verified.
+the 1M-vs-1M time (point 2) and re-verified; run 4 attempted fixes for the Low-visibility
+correction misses (three fix families, ~16 configurations, none adopted — see the fix-attempt
+section) and re-measured the timing.
 
 ## What was built
 
@@ -102,6 +104,31 @@ Measure (a) — what actually matters for the removal — passes everywhere (wor
 0.0105 mm, p95 0.0298 mm over all six seeds): the corrected pass's seen setup points lie on the
 true setup surface well within the removal limit, so the classification is right even where the
 full 6-DoF correction is not fully determined.
+
+## Fix attempts for the Low-visibility misses (run 4)
+
+The run-2 brief asked to find the cause per case and fix the remaining misses. Run 4 tested
+three fix families on seed 1 (108 cases, baseline 21 failing), chosen on seeds 1–3 only, each
+measured with the same matrix command before and after. None brought the cases under target;
+all experiment code was reverted afterwards (the reverted tree reproduces the baseline
+bit-identically, verified by diffing the full seed-1 output).
+
+| fix family | configs tried | best result | side effects |
+|---|---|---|---|
+| Noise-floor ICP stop (break when step < k·σ/√inliers) | k = 1, 2, 3 | 20 failing | net zero: fixes 2 cases, breaks 1; worst held_disp 0.3089 → 0.3058 mm. The drift is NOT iteration wander. |
+| Soft assignment (Gaussian blend of the k nearest candidates' local planes in the fit's matching) | bandwidth 0.02–0.5 mm, k = 3/5/8/12, alone and with fit_max_points 60 000 / fit_sample_mm 0.3 | 15 failing (bw 0.02, k 8) | monotonic improvement as blending increases (21 → 19 → 18 → 15), worst held_disp 0.31 → 0.20 mm, held_rot mostly under 0.03° at the best config — but the fit runs 3–4× slower (matrix seed 70 s → 172–268 s) and the classification regresses: measured noise σ drops 0.15 → 0.13 mm (the blend averages noise), the removal limit tightens 0.61 → 0.51 mm and setup-removed share drops 100 → 99.98 %. Even the best config leaves 15 cases 2–4× over target, dominated by translation (held_disp 0.06–0.20 mm) while rotation is nearly fixed. |
+| Held-criterion recalibration (held_std_mm 0.05 / 0.1 / 0.2) | 3 values, alone and with soft assignment | no change (21 failing, identical worst values) | the eigenvalue threshold is nowhere near the boundary: the failing directions are confidently "held" per the criterion, yet err 5–20× more than the predicted axis_std (0.005–0.015 mm). The theoretical criterion is over-optimistic at 20 % visibility; an empirical (e.g. split-half scatter) criterion is the remaining idea, but raising the threshold to make cases pass would be loosening the measure, not fixing the fit, so it was not adopted. |
+| Larger fit sample (fit_max_points 60 000, fit_sample_mm 0.3) | 2 configs, alone and with soft assignment | no change alone (21) | more correspondences do not help; the error is systematic (match flips), not variance. |
+
+Conclusion: at 20 % visibility with 0.15 mm noise the 0.05 mm / 0.03° full-correction target is
+not achievable with point-to-plane ICP on this data. The error is a systematic bias from
+discrete nearest-neighbour assignment in the weakly constrained directions, not zero-mean noise
+(the predicted axis_std underestimates it 5–20×); soft assignment reduces it but trades against
+fit time and classification accuracy, and does not close the gap. Measure (a) — the
+seen-surface distance that actually drives the removal — passes everywhere with wide margin, so
+the removal itself meets all its targets at every visibility. Recommended follow-up if the
+full-correction target at Low visibility matters: an empirical held criterion (split-half
+scatter) combined with soft assignment, judged on seeds not used for choosing it.
 
 ## Point 2: 1M vs 1M time (run 3)
 

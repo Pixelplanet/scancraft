@@ -1456,10 +1456,18 @@ built on the simulator, §4.10). Two additions for later:
   walls kept 99.1-100 %, setup removed 99.99-100 % where recorded, unrecorded 100 % kept,
   seen-surface distance (measure a) worst 0.0105 mm mean / 0.0298 mm p95 — all targets met.
   Open: 21 of 108 Low-visibility (20 %) cases per seed miss the held-direction correction
-  target (measure b; mechanism diagnosed in the report — nearest-neighbour match flips above
-  tolerance at ~20 % visibility; soft assignment is the suggested follow-up); 1M vs 1M in
-  5.3-7.3 s on a shared 4-core VM (target 5 s, met on a quiet moment at 5.29 s). Report:
-  `docs/reports/2026-12-24-remove-setup.md`. Not wired into the app.
+  target (measure b). Run 4 tested three fix families (~16 configs on seeds 1-3): noise-floor
+  ICP stop (net zero), soft assignment of the fit's matching (21 -> 15 failing at best, but
+  3-4x slower fit and setup-removed share 100 -> 99.98 %), held-criterion recalibration (no
+  change; raising it would loosen the measure, not fix the fit). Conclusion: at 20 % visibility
+  with 0.15 mm noise the 0.05 mm / 0.03 deg full-correction target is not achievable with
+  point-to-plane ICP; the error is systematic (match flips), 5-20x the predicted axis_std.
+  Measure (a), the seen-surface distance that drives the removal, passes everywhere (worst
+  0.0105 mm mean / 0.0298 mm p95). Follow-up if the Low-vis correction target matters:
+  empirical held criterion (split-half scatter) + soft assignment, judged on fresh seeds.
+  1M vs 1M in 5.3-7.3 s on a shared 4-core VM, up to 9 s under external load (target 5 s, met
+  on a quiet moment at 5.29 s). Report: `docs/reports/2026-12-24-remove-setup.md`. Not wired
+  into the app.
 
 ### 4.10 Global Marker workflow: a marker map for later scans (user, 2026-12-09) — built on the simulator, scanner test open
 
