@@ -3066,3 +3066,6 @@ fn track_again_time_and_memory_of_a_marker_turntable_pass() {
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[path = "combined_tests.rs"]
+mod combined;
