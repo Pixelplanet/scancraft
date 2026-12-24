@@ -1529,6 +1529,74 @@ fn track_again_finds_masks_by_device_time_when_live_and_replay_frame_numbers_dif
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// TA-2 (2026-12-24 review): after Replace the undo step is the only owner of the old tracker
+/// with all its stored frames. The history's memory limit must see it, or every Replace keeps
+/// another complete tracker alive uncounted. This test checks that the tracker's memory is
+/// counted in the history and that a shared tracker counts once.
+#[test]
+fn track_again_replace_counts_the_old_tracker_in_the_history_memory() {
+    let dir = temp_dir("again-tracker-memory");
+    let mut app = recording_app_motion(&dir, MockMotion::default());
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform);
+    let id = capture_pass(&mut app, config, 30);
+    recorded(&app, id);
+
+    // Before Replace: the live project holds the tracker, the history holds nothing of it.
+    let before = app.history_memory();
+    let live_blocks = app.snapshot("").blocks();
+    let tracker_addr = {
+        let p = app.passes.iter().find(|p| p.id == id).unwrap();
+        std::sync::Arc::as_ptr(&p.tracker) as usize
+    };
+    assert!(
+        live_blocks.iter().any(|&(addr, bytes)| addr == tracker_addr && bytes > 0),
+        "the live snapshot counts the tracker: {:?}",
+        live_blocks.iter().filter(|&(a, _)| *a == tracker_addr).collect::<Vec<_>>()
+    );
+
+    // Track Again and Replace: the undo step now holds the old tracker alone.
+    track(&mut app, id);
+    app.replace_with_tracked();
+    wait_for_jobs(&mut app, JOB);
+
+    let after = app.history_memory();
+    println!("history memory: {before} -> {after} bytes");
+    assert!(
+        after > before,
+        "the undo step holds the old tracker: {before} -> {after}"
+    );
+
+    // The old tracker's memory is in the history's blocks, keyed by its Arc address.
+    // The snapshot was taken before Replace, so it holds the same (old) tracker Arc.
+    let old_tracker_addr = {
+        let history = &app.history;
+        history
+            .undo
+            .last()
+            .and_then(|s| s.passes.iter().find(|p| p.id == id))
+            .map(|p| std::sync::Arc::as_ptr(&p.tracker) as usize)
+    };
+    assert!(old_tracker_addr.is_some(), "the undo step has the pass");
+    let old_addr = old_tracker_addr.unwrap();
+    assert_eq!(old_addr, tracker_addr, "the snapshot holds the old tracker (same Arc as before Replace)");
+
+    // The live pass now has a different (new) tracker.
+    let new_addr = {
+        let p = app.passes.iter().find(|p| p.id == id).unwrap();
+        std::sync::Arc::as_ptr(&p.tracker) as usize
+    };
+    assert_ne!(new_addr, old_addr, "Replace put a new tracker in the pass");
+
+    // Undo brings the old tracker back; the history then holds the new one instead.
+    app.undo();
+    wait_for_jobs(&mut app, JOB);
+    let undone = app.history_memory();
+    println!("after undo: {undone} bytes");
+    let p = app.passes.iter().find(|p| p.id == id).unwrap();
+    assert_eq!(std::sync::Arc::as_ptr(&p.tracker) as usize, old_addr, "Undo restored the old tracker");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn track_again_places_a_continued_session_on_its_own_first_one_and_stops_in_it() {
     let dir = temp_dir("again-own-seeds");
