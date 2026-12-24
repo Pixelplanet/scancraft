@@ -537,9 +537,10 @@ pub(super) fn with_clicks(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &Segme
     // Without a table and a plate the pieces clicked go; where that is everything the older route decides.
     let mut out = (plates.is_empty() && rest.positive.is_empty() && stays.contains(&true)).then(|| Checked { segmentation: Segmentation { labels: vec![SegmentLabel::Other; points.len()], support: None }, plane: Some(evidence), unsure: auto.unsure });
     for (stack, face) in plates.into_values() {
-        // On this plate: everything but the pieces that stay and the other plates clicked.
+        // On this plate: the object but for the pieces that stay and the other plates clicked. What was left
+        // out of the object at first comes in only with a keep click.
         let mine: HashSet<usize> = stack.into_iter().collect();
-        let not_here = |i: usize| pieces.of[i].is_some_and(|c| stays[c] || clicked.contains(&c) && !mine.contains(&c));
+        let not_here = |i: usize| pieces.of[i].map_or(rest.positive.is_empty(), |c| stays[c] || clicked.contains(&c) && !mine.contains(&c));
         let above: Vec<usize> = (0..points.len()).filter(|&i| usable(points[i]) && face.height_of(points[i]) >= MARGIN_MM && !not_here(i)).collect();
         let on: Vec<usize> = (0..points.len()).filter(|&i| usable(points[i]) && face.height_of(points[i]).abs() <= BAND_MM && !not_here(i) && normals.is_none_or(|n| faces(n[i], face.normal))).collect();
         let (noise, sign) = noise_and_sign(points, normals, &face, &on);
@@ -856,10 +857,7 @@ fn plate_at(points: &[Vec3], normals: Option<&[Vec3]>, labels: &[SegmentLabel], 
         return None;
     }
     let footprint = filled_silhouette(cells);
-    // (Clicked: anywhere within its outline. Where a strip was not seen the part stands at the open edge.)
-    let rim = if clicked { outline(on.iter().map(|p| flat.at(*p)), PLATE_CELL_MM).0 } else { Vec::new() };
-    let over = |p: Vec3| if clicked { inside_hull(&rim, flat.at(p).into(), 0.0) } else { footprint.contains(&flat.cell(p, PLATE_CELL_MM)) };
-    let standing: HashSet<[i32; 2]> = high.iter().map(|(i, _)| points[*i]).filter(|p| face.distance(*p) > PLATE_STANDING_MM && over(*p)).map(|p| flat.cell(p, PLATE_CELL_MM)).collect();
+    let standing: HashSet<[i32; 2]> = high.iter().map(|(i, _)| points[*i]).filter(|p| face.distance(*p) > PLATE_STANDING_MM).map(|p| flat.cell(p, PLATE_CELL_MM)).filter(|c| footprint.contains(c)).collect();
     if (standing.len() as f32) * area < PLATE_STANDING_MM2 {
         return None;
     }

@@ -589,7 +589,8 @@ fn a_part_crossed_by_an_unseen_strip_stays_whole() {
         }
     }
     let s = only(&b.s, |i| (b.s.points[i].x - 5.0).abs() > 4.0);
-    assert_eq!(s.kept(&check(&s, None).segmentation, Part::Object), 1.0, "cylinder");
+    let c = check(&s, None);
+    assert_eq!((s.kept(&c.segmentation, Part::Object), c.unsure), (1.0, Some(Unsure::Joined)), "cylinder");
 }
 
 /// A 100 x 60 x 3 mm plate with a boss (radius `r`, 15 mm up) and no table; its side seen in front or not.
@@ -768,14 +769,16 @@ fn a_click_on_another_piece_never_cuts_the_part() {
     // The face clicked was looked for in all pieces, and everything below it went: 9-21 % of the part was left.
     for (t, gap, bossed) in [(3.0, 6.0, true), (5.0, 20.0, true), (12.0, 60.0, true), (4.0, 8.0, false), (12.0, 30.0, false)] {
         let (s, right) = two_flat_pieces(t, gap, bossed, true);
-        assert!(s.kept(&check(&s, None).segmentation, Part::Clutter) >= 0.99, "both are kept at first");
+        let first = check(&s, None);
+        assert!(s.kept(&first.segmentation, Part::Clutter) >= 0.99 && first.unsure != Some(Unsure::RaisedPlate), "both are kept at first: {:?}", first.unsure);
         for (r, m) in frames().into_iter().take(2) {
             let s = Scene { points: s.points.clone(), normals: s.normals.clone(), parts: s.parts.clone() }.transformed(r, m);
             for (what, at) in [("top", Vec3::new(gap + 6.0, -15.0, t + 0.5)), ("side", Vec3::new(right.0[1], 3.5, 0.5 * t)), ("near side", Vec3::new(gap, 3.5, 0.5 * t))] {
                 let c = check(&s, Some(&exclude(r * at + m)));
                 let (part, other) = (s.kept(&c.segmentation, Part::Object), s.kept(&c.segmentation, Part::Clutter));
-                // (What stands on the plate clicked stays: it may be the part. One more click takes it.)
-                assert!(part >= 0.99 && other <= 0.35, "{t} mm, gap {gap}, bossed {bossed}, {what}: part {part}, other {other}");
+                // (What stands on a plate whose top is clicked stays: it may be the part. One more click takes
+                // it. A click on the side takes a plate alone only when the note says that there is one.)
+                assert!(part >= 0.99 && other <= if what == "top" { 0.35 } else { 0.01 }, "{t} mm, gap {gap}, bossed {bossed}, {what}: part {part}, other {other}");
                 assert_eq!(s.kept(&c.segmentation, Part::Table), 0.0, "{what}");
             }
             if bossed {
@@ -964,4 +967,128 @@ fn a_doubt_ends_with_the_users_click_and_the_limits_of_the_doubts_hold() {
     for (h, why) in [(10.0, None), (25.0, Some(Unsure::RaisedPlate))] {
         assert_eq!(check(&on_disc(h, 0.0, true), None).unsure, why, "{h} mm");
     }
+}
+
+#[test]
+fn clicks_on_a_disc_crossed_by_an_unseen_strip_keep_the_part() {
+    // The strip cuts part and disc; little of the disc's top shows on the smaller side, and the part stands
+    // at its open edge there.
+    let mut b = Build::new(71);
+    let (r, h) = (60.0, 25.0);
+    let part = ([-52.0, 30.0], [-42.0, 20.0]);
+    b.level(Part::Board, h, [-r, r], [-r, r], 1.0, |q| q.length() <= r && !within(&part, q));
+    b.round(Part::Board, Vec2::ZERO, r, [0.05, h], 1.0);
+    b.level(Part::Table, 0.0, [-120.0, 120.0], [-120.0, 120.0], 1.0, |q| q.length() > r + 0.7);
+    b.block(Part::Object, part.0, part.1, [h + 0.05, h + 20.0]);
+    let s = only(&b.s, |i| (b.s.points[i].x + 22.0).abs() > 4.0);
+    let c = check(&s, None);
+    assert!(c.unsure == Some(Unsure::RaisedPlate) && s.kept(&c.segmentation, Part::Object) == 1.0);
+    for click in [Vec3::new(-40.0, 40.0, h), Vec3::new(-60.0, 0.0, 12.0), Vec3::new(45.0, 0.0, h), Vec3::new(60.0, 0.0, 12.0)] {
+        let c = check(&s, Some(&exclude(click)));
+        let disc = s.kept(&c.segmentation, Part::Board);
+        assert!(s.kept(&c.segmentation, Part::Object) >= 0.99 && disc < 0.9, "{click}: part {}, disc {disc}", s.kept(&c.segmentation, Part::Object));
+    }
+    // A block beside the part's smaller half, much larger than that half: the click must not choose between them.
+    let high = ([-46.0, -27.0], [22.0, 36.0]);
+    b.s = only(&b.s, |i| b.s.parts[i] != Part::Board || !within(&high, b.s.points[i].truncate()) || b.s.points[i].z < h - 1.0);
+    b.block(Part::Clutter, high.0, high.1, [h + 0.05, h + 200.0]);
+    let s = only(&b.s, |i| (b.s.points[i].x + 22.0).abs() > 4.0);
+    let c = check(&s, Some(&exclude(Vec3::new(-60.0, 0.0, 12.0))));
+    assert!(s.kept(&c.segmentation, Part::Object) >= 0.99, "with a block: part {}", s.kept(&c.segmentation, Part::Object));
+}
+
+#[test]
+fn several_clicks_and_clicks_without_a_table() {
+    // A plate with a boss on a disc: its top is a raised face too. The lowest one clicked counts, in any order.
+    let mut b = Build::new(72);
+    let part = ([-30.0, 40.0], [-25.0, 25.0]);
+    let on_disc_top = |q: Vec2| q.length() <= 70.0;
+    b.level(Part::Board, 20.0, [-70.0, 70.0], [-70.0, 70.0], 1.0, |q| on_disc_top(q) && !within(&part, q));
+    b.round(Part::Board, Vec2::ZERO, 70.0, [0.05, 20.0], 1.0);
+    b.level(Part::Table, 0.0, [-130.0, 130.0], [-130.0, 130.0], 1.0, |q| q.length() > 70.7 && !within(&([89.6, 125.4], [-20.4, 20.4]), q));
+    b.level(Part::Object, 26.0, part.0, part.1, 1.0, |q| q.distance(Vec2::new(5.0, 0.0)) > 8.0);
+    b.sides(Part::Object, part.0, part.1, [20.05, 26.0]);
+    b.round(Part::Object, Vec2::new(5.0, 0.0), 8.0, [26.0, 36.0], 1.0);
+    b.level(Part::Object, 36.0, [-3.0, 13.0], [-8.0, 8.0], 1.0, |q| q.distance(Vec2::new(5.0, 0.0)) <= 8.0);
+    let mut low = Build::new(72);
+    low.s = only(&b.s, |_| true);
+    b.block(Part::Clutter, [90.0, 125.0], [-20.0, 20.0], [0.05, 75.0]);
+    low.block(Part::Clutter, [90.0, 125.0], [-20.0, 20.0], [0.05, 40.0]);
+    let (top, disc, block) = (Vec3::new(-20.0, 15.0, 26.0), Vec3::new(-50.0, 0.0, 20.0), Vec3::new(105.0, 0.0, 75.0));
+    for (clicks, blocks) in [(vec![top, disc], true), (vec![disc, top], true), (vec![disc, block], false), (vec![block, disc], false)] {
+        let c = check(&b.s, Some(&Seeds { positive: Vec::new(), negative: clicks.clone() }));
+        let kept = [Part::Object, Part::Board, Part::Clutter].map(|p| b.s.kept(&c.segmentation, p));
+        assert!(kept[0] >= 0.99 && kept[1] <= 0.02 && if blocks { kept[2] >= 0.99 } else { kept[2] <= 0.01 }, "{clicks:?}: {kept:?}");
+    }
+    // A smaller block was left out at first: it does not come in with a click on the disc.
+    for seeds in [None, Some(exclude(disc))] {
+        let c = check(&low.s, seeds.as_ref());
+        assert_eq!((low.s.kept(&c.segmentation, Part::Object), low.s.kept(&c.segmentation, Part::Clutter)), (1.0, 0.0), "{seeds:?}");
+    }
+    // A turntable without a desk, clicked on its side.
+    let s = on_disc(25.0, 0.0, true);
+    let c = check(&s, Some(&exclude(Vec3::new(70.0, 0.0, 12.0))));
+    assert!(s.kept(&c.segmentation, Part::Object) >= 0.99 && s.kept(&c.segmentation, Part::Board) <= 0.02, "part {}, disc {}", s.kept(&c.segmentation, Part::Object), s.kept(&c.segmentation, Part::Board));
+    // A plate without its side and without a table is kept whole; a click on a loose block takes only that.
+    let mut b = Build::new(73);
+    b.s = bossed_plate(6.0, false);
+    b.block(Part::Clutter, [70.0, 85.0], [-7.0, 7.0], [3.0, 12.0]);
+    let c = check(&b.s, None);
+    assert_eq!((c.segmentation.count(SegmentLabel::Object), c.unsure), (b.s.points.len(), Some(Unsure::OnlyThePlane)));
+    let c = check(&b.s, Some(&exclude(Vec3::new(77.0, 0.0, 12.0))));
+    assert_eq!((b.s.kept(&c.segmentation, Part::Object), b.s.kept(&c.segmentation, Part::Clutter)), (1.0, 0.0));
+}
+
+#[test]
+fn which_note_is_given() {
+    let r = ([-60.0, 60.0], [-40.0, 40.0]);
+    let with = |b: &mut Build, under: &[Rect]| table_round(b, [-100.0, 160.0], [-90.0, 90.0], under);
+    // Two objects of the same size and one of them crossed by a strip: the choice between them matters more.
+    let mut b = Build::new(74);
+    let two = [([-80.0, -20.0], [-30.0, 30.0]), ([20.0, 80.0], [-30.0, 30.0])];
+    with(&mut b, &two);
+    b.block(Part::Object, two[0].0, two[0].1, [0.05, 15.0]);
+    b.block(Part::Clutter, two[1].0, two[1].1, [0.05, 15.0]);
+    let s = only(&b.s, |i| (b.s.points[i].x + 62.0).abs() > 2.0 && (b.s.points[i].x - 62.0).abs() > 2.0);
+    let c = check(&s, None);
+    assert_eq!((c.unsure, s.kept(&c.segmentation, Part::Object), s.kept(&c.segmentation, Part::Clutter)), (Some(Unsure::CloseCall), 1.0, 1.0));
+    // The level top of a small block, higher than the plate beside it, its sides not seen: it floats over the
+    // table like a fragment of the part. Kept, so it is named; a curved fragment is none of that.
+    let top = ([64.0, 76.0], [-6.0, 6.0]);
+    let floating = |curved: bool| {
+        let mut b = Build::new(75);
+        with(&mut b, &[r, top]);
+        plate(&mut b, Part::Object, r, 6.0, &[], true);
+        for i in 0..=17 {
+            for j in 0..=17 {
+                let q = Vec2::new(64.0 + 0.7 * i as f32, -6.0 + 0.7 * j as f32);
+                let a = if curved { 0.9 - (q.x - 64.0) / 12.0 } else { 0.0 };
+                let z = if curved { 9.0 + 12.0 * (a.cos() - 0.9f32.cos()) } else { 7.2 };
+                b.add(Part::Clutter, q.extend(z), Vec3::new(-a.sin(), 0.0, a.cos()));
+            }
+        }
+        b.s
+    };
+    for (curved, why) in [(false, Some(Unsure::Joined)), (true, None)] {
+        let s = floating(curved);
+        let c = check(&s, None);
+        assert_eq!((s.kept(&c.segmentation, Part::Clutter), c.unsure), (1.0, why), "curved {curved}");
+    }
+    // Bosses near the middle of a 12 mm plate, a hub on a thin one no larger than a part, and a small hub on a
+    // thin large one: parts, not boards.
+    let hub = |half: [f32; 2], t: f32, on: &[Rect]| {
+        let mut b = Build::new(76);
+        let r = ([-half[0], half[0]], [-half[1], half[1]]);
+        table_round(&mut b, [-half[0] - 60.0, half[0] + 60.0], [-half[1] - 60.0, half[1] + 60.0], &[r]);
+        b.level(Part::Object, t, r.0, r.1, 1.0, |q| !on.iter().any(|k| within(k, q)));
+        b.sides(Part::Object, r.0, r.1, [0.05, t]);
+        for k in on {
+            b.block(Part::Object, k.0, k.1, [t, t + 10.0]);
+        }
+        check(&b.s, None).unsure
+    };
+    assert_eq!(hub([60.0, 45.0], 12.0, &[([-15.0, -3.0], [-6.0, 6.0]), ([6.0, 18.0], [-6.0, 6.0])]), None);
+    assert_eq!(hub([50.0, 40.0], 5.0, &[([-18.0, 18.0], [-15.0, 15.0])]), None);
+    assert_eq!(hub([68.0, 52.0], 5.0, &[([-14.0, 14.0], [-10.0, 10.0])]), None);
+    assert_eq!(hub([68.0, 52.0], 5.0, &[([-20.0, 20.0], [-15.0, 15.0])]), Some(Unsure::RaisedPlate));
 }
