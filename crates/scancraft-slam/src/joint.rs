@@ -1126,6 +1126,29 @@ mod tests {
         assert_eq!(t.last_fit.verdict, Some(JointVerdict::Dropped));
     }
 
+    /// After a loss the still matches count against a pose as well, but for as many as the desk usually gives:
+    /// 18 that agree are enough alone, not next to 40 that say the object did not turn.
+    #[test]
+    fn after_a_loss_all_matches_of_the_frame_count() {
+        let mut t = tracker();
+        let cfg = t.config.joint_colour.clone();
+        t.joint.lost = true;
+        let seen = |deg: f32, n: usize, moved_px: f32| -> Vec<crate::ColourObservation> {
+            let point = |i: usize| Vec3::new(30.0 * (i as f32 * 2.4).cos(), 300.0 + 30.0 * (i as f32 * 2.4).sin(), (i % 7) as f32 * 8.0);
+            let of = |sensor: Vec3| crate::ColourObservation { world: turned(deg).transform_point3(sensor), norm: glam::Vec2::new(sensor.x, -sensor.z) / sensor.y, sensor: Some(sensor), keyframe: 0, moved_px, searched: false };
+            (0..n).map(|i| of(point(i))).collect()
+        };
+        let mut rows = ColourConstraints { obs: seen(40.0, 18, 9.0), ..ColourConstraints::none() };
+        rows.camera.intrinsics.fx = 600.0;
+        let mut all = rows.clone();
+        all.obs.extend(seen(0.0, 40, 0.0));
+        let backed = |t: &Tracker, all: &ColourConstraints| t.backed(&turned(40.0), &rows, Some(all), ELSEWHERE, &cfg);
+        assert!(backed(&t, &rows));
+        assert!(!backed(&t, &all));
+        remember(&mut t.joint.background, 40);
+        assert!(backed(&t, &all));
+    }
+
     /// However many matches a pose has: far from where the motion leads one frame does not decide it.
     #[test]
     fn a_pose_far_from_the_motion_is_not_decided_by_one_frame() {
