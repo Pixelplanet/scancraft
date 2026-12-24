@@ -54,7 +54,8 @@ pub struct Settings {
     /// ... or when less than this share of the usual overlap fits, although both saw surface there.
     pub contradict_quality_alone: f64,
     /// A group that contradicts the main part where it is stored may only be carried to a place where
-    /// at least this much of the usual overlap fits. Among right poses 1 in 100 is below 0.89.
+    /// at least this much of the usual overlap fits. Over four pairs and more 1 right group in 100 is
+    /// below 0.89; fewer pairs vary too much to say so.
     pub carried_quality: f64,
     /// Most of the points that may be set aside.
     pub max_set_aside: f64,
@@ -408,8 +409,9 @@ impl Pass<'_> {
         // Contradicted where it is stored: a place it was carried to must really fit then.
         if places.iter().any(|p| p.contradicts && p.motion.is_none()) {
             for p in &mut places {
-                let poor = p.evidence.quality() < self.s.carried_quality * usual.quality;
-                p.contradicts |= poor && p.evidence.judged >= self.s.min_judged;
+                let e = &p.evidence;
+                let poor = e.quality() < self.s.carried_quality * usual.quality;
+                p.contradicts |= poor && e.pairs >= 4 && e.judged >= self.s.min_judged;
             }
         }
         // Fits first (of those that can be judged), then as listed.
