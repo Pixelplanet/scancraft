@@ -263,6 +263,16 @@ fn cases(seed: u64) -> Vec<Case> {
             );
         }
     }
+    // For the time it takes.
+    add(
+        "long 600 drift 3".into(),
+        "bracket",
+        Camera::FULL,
+        (0..600)
+            .map(|i| orbit(CENTRE, 300.0, 0.65 * i as f64, 32.0))
+            .collect(),
+        &mut |i| turned(i as f64 / 200.0),
+    );
     all
 }
 

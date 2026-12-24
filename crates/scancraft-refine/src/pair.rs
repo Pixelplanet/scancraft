@@ -24,9 +24,12 @@ pub struct PairSettings {
     /// Smallest mean squared part of the unit normals along a direction that the surface holds.
     pub min_normal_share: f64,
     /// ... and at least this many times what the normals' own noise pretends, measured on the pair.
-    /// On plates, balls and cylinders their free directions reach up to 1.8 times (one in twenty
-    /// 2.2 times), and most directions with shape in them more than 4 times.
-    pub min_normal_noise: f64,
+    /// On plates, balls and cylinders the direction held least reaches 1.4 times at most (one pair in
+    /// twenty); on parts with shape it is mostly above 2.
+    pub normal_noise: f64,
+    /// The same for a frame that is held by all its pairs together ([`Pair::loose_info`]). Over the
+    /// three free turns of a ball the mean is 1.5 at most.
+    pub free_noise: f64,
     /// A direction is held if its predicted standard deviation on the surface is below this, mm.
     pub max_held_mm: f64,
     /// Better held than this, mm, a second good fit along the direction makes the pair ambiguous; a
@@ -64,7 +67,8 @@ impl Default for PairSettings {
             restart_points: 300,
             same_normal: 0.8,
             min_normal_share: 0.004,
-            min_normal_noise: 2.0,
+            normal_noise: 1.6,
+            free_noise: 1.75,
             max_held_mm: 0.25,
             surely_held_mm: 0.1,
             error_scale: 1.5,
@@ -118,8 +122,8 @@ pub struct Pair {
     /// Information about the motion [`Pose::small`] of `a` about `pivot` in `b`'s frame, scaled to
     /// real noise; zero in weak directions.
     pub info: M6,
-    /// The same with the directions that are hardly held, but not free: many such links together
-    /// may hold a frame.
+    /// The same over all directions, without what the normals' noise pretends: only to tell, summed
+    /// over the pairs of a frame, whether it is free. Negative where there is less than that.
     pub loose_info: M6,
     /// Directions in units of mm on the surface (turns times `lever`), least held first, with
     /// their predicted standard deviation, mm.
@@ -197,9 +201,8 @@ struct Normal {
 impl Normal {
     /// Whether the surface has shape along a direction with this eigenvalue of `h`.
     fn has_shape(&self, value: f64, s: &PairSettings) -> bool {
-        value / self.weight
-            >= s.min_normal_share
-                .max(s.min_normal_noise * self.normal_noise)
+        let share = value / self.weight;
+        share >= s.min_normal_share && share >= s.normal_noise * self.normal_noise
     }
 }
 
@@ -298,14 +301,16 @@ fn directions(n: &Normal, s: &PairSettings) -> ([(V6, f64); 6], usize, f64) {
     let noise = (n.squares / n.weight).sqrt().max(s.min_noise_mm);
     // Both directions of the matching use the same surface twice.
     let error = |v: f64| {
-        if v > 0.0 {
+        if n.has_shape(v, s) {
             s.error_scale * noise * (2.0 / v).sqrt()
         } else {
             f64::INFINITY
         }
     };
-    let held = |v: f64| n.has_shape(v, s) && error(v) <= s.max_held_mm;
-    let weak = values.iter().take_while(|v| !held(**v)).count();
+    let weak = values
+        .iter()
+        .take_while(|v| error(**v) > s.max_held_mm)
+        .count();
     (
         std::array::from_fn(|k| (vectors[k], error(values[k]))),
         weak,
@@ -513,7 +518,6 @@ pub fn register(a: &Frame, b: &Frame, start: &Pose, s: &PairSettings) -> Option<
         }
     }
     let n = equations(a, b, &rel, gate, cut, s.points, s)?;
-    let shaped = eigen(&n.h).0.map(|v| n.has_shape(v, s));
     let (directions, weak, noise) = directions(&n, s);
     let weak = weak.max(slides);
     let (look, quality) = judge(a, b, &rel, s.points, s, &mut Vec::new());
@@ -524,12 +528,21 @@ pub fn register(a: &Frame, b: &Frame, start: &Pose, s: &PairSettings) -> Option<
         add_outer(&mut info, &v, 1.0 / (error * error));
     }
     mirror(&mut info);
-    let mut loose_info = info;
-    for (k, (d, error)) in directions[..weak].iter().enumerate() {
-        if shaped[k] && error.is_finite() {
-            let v: V6 = std::array::from_fn(|k| if k < 3 { d[k] * n.lever } else { d[k] });
-            add_outer(&mut loose_info, &v, 1.0 / (error * error));
+    // Everything the pair says about whether a frame is free, noise taken off. Chance lets a single
+    // pair of a ball look held; over all pairs of a frame it averages out, if those that show less
+    // than their noise count against it.
+    let mut loose_info: M6 = [[0.0; 6]; 6];
+    let pretended = s.free_noise * n.normal_noise * n.weight;
+    let (values, vectors) = eigen(&n.h);
+    for (value, d) in values.iter().zip(&vectors) {
+        let v: V6 = std::array::from_fn(|k| if k < 3 { d[k] * n.lever } else { d[k] });
+        let error = s.error_scale * noise;
+        // Too little shape says nothing for a frame; only less than the noise speaks against it.
+        let mut net = value - pretended;
+        if *value < s.min_normal_share * n.weight {
+            net = net.min(0.0);
         }
+        add_outer(&mut loose_info, &v, net / (2.0 * error * error));
     }
     mirror(&mut loose_info);
     Some(Pair {

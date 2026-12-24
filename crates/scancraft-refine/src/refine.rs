@@ -4,7 +4,7 @@
 use crate::frame::{Frame, Sight};
 use crate::graph::{solve, Hold, Link};
 use crate::holdout::{holdout, single, HoldOut, Predicted};
-use crate::math::{add_outer, eigen, mirror, Pose, M6, V6};
+use crate::math::{add_outer, dot, eigen, mirror, Pose, M6, V6};
 use crate::pair::{look, register, Look, Pair, PairSettings};
 use glam::DVec3;
 use rayon::prelude::*;
@@ -121,7 +121,8 @@ pub enum Verdict {
     Main,
     /// Contradicts the main part; why.
     SetAside(String),
-    /// Neither supported nor contradicted: left where it was; why.
+    /// Neither supported nor contradicted; why. It keeps its place relative to the frames of the
+    /// main part it was stored against, and moves with them.
     NotChecked(String),
 }
 
@@ -598,7 +599,17 @@ fn link_of(pair: &Pair, a: usize, b: usize) -> Link {
 }
 
 /// The stored relative pose of neighbours, only in the directions their surface does not hold.
-fn weak_link(pair: &Pair, a: usize, b: usize, stored: Pose, mm: f64) -> Option<Link> {
+/// Where the surface holds something and says another pose, the tracker jumped there: then its step
+/// says nothing about the other directions either.
+fn weak_link(pair: &Pair, a: usize, b: usize, stored: Pose, s: &Settings) -> Option<Link> {
+    let x = pair.on_surface(&stored.then(&pair.rel.inverse()));
+    let held = pair.directions[pair.weak..]
+        .iter()
+        .map(|(d, _)| dot(d, &x).powi(2));
+    if held.sum::<f64>().sqrt() > s.pair.different_mm {
+        return None;
+    }
+    let mm = s.weak_mm;
     let mut info: M6 = [[0.0; 6]; 6];
     for (d, _) in &pair.directions[..pair.weak] {
         let v: V6 = std::array::from_fn(|k| if k < 3 { d[k] * pair.lever } else { d[k] });
@@ -743,6 +754,9 @@ pub fn refine_pass_traced(
     run(&pass, trace)
 }
 
+/// Rounds of looking for links at most.
+const ROUNDS: usize = 5;
+
 fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
     let s = pass.s;
     let n = pass.frames.len();
@@ -752,12 +766,14 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
     let mut links: Vec<Link> = Vec::new();
     let mut parts: Vec<Vec<usize>> = Vec::new();
     let mut usual: Option<Usual> = None;
-    // The second round finds the partners the first solution brings together.
+    // The second round finds the partners the first solution brings together. More follow as long as
+    // frames are still being joined: behind a jump each may only be found from the one before.
     let mut done: Vec<(usize, usize)> = Vec::new();
+    let mut joined = 0;
     // Pairs that saw through each other: they speak against a common group if they still do so at
     // the solved poses.
     let mut doubted: Vec<(usize, usize)> = Vec::new();
-    for round in 0..2 {
+    for round in 0..ROUNDS {
         let near = pass.neighbours(&poses);
         let mut pairs = pass.choose(&near);
         pairs.retain(|p| match done.binary_search(p) {
@@ -790,13 +806,7 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
                 counts.sound += 1;
                 links.push(link_of(pair, a, b));
                 if b == a + 1 {
-                    links.extend(weak_link(
-                        pair,
-                        a,
-                        b,
-                        pass.rel(&pass.poses, a, b),
-                        s.weak_mm,
-                    ));
+                    links.extend(weak_link(pair, a, b, pass.rel(&pass.poses, a, b), s));
                 }
             }
         }
@@ -853,12 +863,34 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
             trace.say(format!("{} rounds", solved.rounds));
             poses = solved.poses;
         }
+        if round + 1 < ROUNDS {
+            // What is not linked to the largest part yet goes along with the frames it was stored
+            // against: from there the next round may find links that hold it. (Where it finds none,
+            // `finish` decides from the stored poses again.)
+            let parts = groups(n, &linked, &[]);
+            let size = |g: &usize| (parts[*g].len(), std::cmp::Reverse(*g));
+            let largest = (0..parts.len()).max_by_key(size).unwrap_or(0);
+            let usual = usual.unwrap_or(Usual::NONE);
+            for (g, part) in parts.iter().enumerate() {
+                pass.cancelled()?;
+                if g == largest || parts[largest].len() < 3 {
+                    continue;
+                }
+                let places = pass.places(part, &parts[largest], &poses, &usual);
+                if let Some(motion) = places[0].motion {
+                    part.iter().for_each(|&i| poses[i] = motion.then(&poses[i]));
+                }
+            }
+        }
         let agreeing: Vec<(usize, usize)> = links
             .iter()
             .filter(|l| !l.firm && agrees(l, &poses, s))
             .map(|l| (l.a, l.b))
             .collect();
         counts.agreeing = agreeing.len();
+        // (A pair tried twice speaks once.)
+        doubted.sort_unstable();
+        doubted.dedup();
         let against: Vec<bool> = doubted
             .par_iter()
             .map(|&(a, b)| {
@@ -892,11 +924,13 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
             agreeing.len(),
             parts.iter().map(|p| (p[0], p.len())).collect::<Vec<_>>()
         ));
+        let largest = parts.iter().map(Vec::len).max().unwrap_or(0);
+        if round > 0 && (largest == n || largest <= joined) {
+            break;
+        }
+        joined = largest;
     }
-    let usual = usual.unwrap_or(Usual {
-        quality: 1.0,
-        through: 0.0,
-    });
+    let usual = usual.unwrap_or(Usual::NONE);
     trace.say(format!("{usual:?}"));
     finish(pass, poses, links, parts, counts, usual, trace)
 }
@@ -912,6 +946,11 @@ pub struct Usual {
 }
 
 impl Usual {
+    const NONE: Self = Self {
+        quality: 1.0,
+        through: 0.0,
+    };
+
     /// (If most neighbours were wrong, the pass would give few sound links and be refused.)
     pub fn of(pairs: &[(usize, usize)], found: &[Option<Pair>]) -> Self {
         let near: Vec<&Pair> = pairs
@@ -999,7 +1038,7 @@ fn finish(
     if main.len() < s.min_frames.min(n / 4).max(3) {
         return refuse(
             report,
-            "Too few frames share enough shape to check the scan.",
+            "Too few frames fit together to check the scan: they share too little shape, or something in view did not move with the part.",
         );
     }
 
@@ -1110,13 +1149,13 @@ fn finish(
         report.moved = h.better(s);
         report.holdout = Some(h);
         // Is the pass good but for a few frames? Then only they may move, if each is proven wrong.
-        let odd: Vec<usize> = main
-            .iter()
-            .zip(&moves)
-            .filter(|(_, mm)| **mm > s.min_move_mm)
-            .map(|(&i, _)| i)
-            .collect();
-        let few = odd.len() * FEW <= main.len();
+        // Those that would move a little less may, on the same proof.
+        let beyond = |mm: f64| -> Vec<usize> {
+            let far = main.iter().zip(&moves).filter(|(_, m)| **m > mm);
+            far.map(|(&i, _)| i).collect()
+        };
+        let (far, odd) = (beyond(s.min_move_mm), beyond(0.5 * s.min_move_mm));
+        let few = far.len() * FEW <= main.len();
         if few || h.small_gain(s) {
             let right = |i: usize| inside(i) && !odd.contains(&i);
             let proofs: Vec<Option<Vec<(f64, f64)>>> = odd
@@ -1131,12 +1170,13 @@ fn finish(
                 .map(|(&i, _)| i)
                 .collect();
             trace.say(format!(
-                "of {} frames that moved, {} are proven wrong on their own",
+                "of {} frames that moved ({} far), {} are proven wrong on their own",
                 odd.len(),
+                far.len(),
                 changed.len()
             ));
-            // Some are not: better to move the pass as a whole, if that is proven.
-            if report.moved && changed.len() < odd.len() {
+            // Some that stand far off are not: better to move the pass as a whole, if that is proven.
+            if report.moved && far.iter().any(|i| !changed.contains(i)) {
                 changed.clear();
             }
             if !changed.is_empty() {

@@ -120,7 +120,8 @@ fn a_plate_and_a_cylinder_report_their_free_directions_and_a_bracket_has_none() 
     let s = PairSettings::default();
     let every = PairSettings {
         min_normal_share: 0.0,
-        min_normal_noise: 0.0,
+        normal_noise: 0.0,
+        free_noise: 0.0,
         max_held_mm: f64::INFINITY,
         restarts_mm: Vec::new(),
         ..s.clone()
@@ -328,7 +329,7 @@ fn one_frame_off_by_three_degrees_is_found_and_its_neighbours_stay() {
         &motion(CENTRE, 3.0, DVec3::ZERO).then(&truth[20]),
     );
     let report = check(&frames, &Settings::default());
-    assert_eq!(report.decision, Decision::Changed, "{report:?}");
+    assert!(report.moved && !report.set_aside[20], "{report:?}");
     let after = report.apply(&frames);
     assert!(
         (0..48).all(|i| i == 20 || same_pose(&after[i], &frames[i]) && !after[i].discarded),
@@ -336,7 +337,8 @@ fn one_frame_off_by_three_degrees_is_found_and_its_neighbours_stay() {
         report.set_aside
     );
     let (deg, mm) = worst(&report.apply(&frames), truth);
-    assert!(deg < 0.3 && mm < 0.5, "{deg} deg, {mm} mm");
+    // (Seen from the side the wall hardly holds the slide along it.)
+    assert!(deg < 0.1 && mm < 1.0, "{deg} deg, {mm} mm");
 }
 
 #[test]
@@ -797,7 +799,14 @@ fn a_wrong_first_frame_is_put_right_and_the_others_stay() {
 #[test]
 fn plates_balls_and_cylinders_are_refused_however_close_the_scanner_is() {
     let s = Settings::default();
-    let slid = |i: usize| motion(DVec3::ZERO, 0.0, DVec3::X * (0.25 * i as f64));
+    // The plate slides along itself, the round parts turn: nothing shows it.
+    let fault = |centre: DVec3, i: usize| {
+        if centre == DVec3::ZERO {
+            motion(centre, 0.0, DVec3::X * (0.25 * i as f64))
+        } else {
+            motion(centre, 0.3 * i as f64, DVec3::ZERO)
+        }
+    };
     type View = (scancraft_synth::sdf::Shape, DVec3, f64, f64);
     let views: [View; 5] = [
         (plate(), DVec3::ZERO, 200.0, 80.0),
@@ -817,7 +826,7 @@ fn plates_balls_and_cylinders_are_refused_however_close_the_scanner_is() {
                 let mut d = depth(&|p| shape.sdf(p), t, PICTURE);
                 noise::noisy_depth(&mut d, 7, i as u64);
                 let mut f = store(i as u64, &d, t, 2);
-                put(&mut f, &slid(i).then(t));
+                put(&mut f, &fault(centre, i).then(t));
                 f
             })
             .collect();

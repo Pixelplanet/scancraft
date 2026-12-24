@@ -1,6 +1,7 @@
 //! Rigid poses and small symmetric matrices in `f64`, and a dense Cholesky solver.
 
 use glam::{DQuat, DVec3};
+use rayon::prelude::*;
 use scancraft_core::{Transform, Vec3};
 
 /// A rigid pose.
@@ -170,6 +171,9 @@ fn product(a: &[f64], b: &[f64]) -> f64 {
     lanes.iter().sum::<f64>() + a1.iter().zip(b1).map(|(x, y)| x * y).sum::<f64>()
 }
 
+/// Rows factorised together.
+const BLOCK: usize = 48;
+
 /// Solves `a x = b` for a symmetric positive definite `a` (lower triangle, row-major, `n x n`),
 /// overwriting both; `b` becomes `x`. False if `a` is not positive definite.
 pub fn cholesky_solve(a: &mut [f64], b: &mut [f64], n: usize) -> bool {
@@ -178,11 +182,10 @@ pub fn cholesky_solve(a: &mut [f64], b: &mut [f64], n: usize) -> bool {
     let first: Vec<usize> = (0..n)
         .map(|r| (0..=r).find(|&c| a[r * n + c] != 0.0).unwrap_or(r))
         .collect();
-    for r in 0..n {
-        let (done, rest) = a.split_at_mut(r * n);
-        let row = &mut rest[..n];
-        for c in first[r]..r {
-            let other = &done[c * n..c * n + c + 1];
+    // The entries `from..to` of a row, from the finished rows above it.
+    let fill = |r: usize, row: &mut [f64], done: &[f64], start: usize, to: usize| {
+        for c in first[r].max(start)..to {
+            let other = &done[(c - start) * n..(c - start) * n + c + 1];
             let from = first[r].max(first[c]);
             let s = if from < c {
                 product(&row[from..c], &other[from..c])
@@ -191,12 +194,28 @@ pub fn cholesky_solve(a: &mut [f64], b: &mut [f64], n: usize) -> bool {
             };
             row[c] = (row[c] - s) / other[c];
         }
-        let s: f64 = row[first[r]..r].iter().map(|x| x * x).sum();
-        let d = row[r] - s;
-        if !(d > 0.0 && d.is_finite()) {
-            return false;
+    };
+    // A block of rows is finished one after the other, then its columns in all rows below at the
+    // same time. Every entry is computed as in the plain order, so the bits are the same.
+    for start in (0..n).step_by(BLOCK) {
+        let end = (start + BLOCK).min(n);
+        for r in start..end {
+            let (done, rest) = a[start * n..].split_at_mut((r - start) * n);
+            let row = &mut rest[..n];
+            fill(r, row, done, start, r);
+            let s: f64 = row[first[r]..r].iter().map(|x| x * x).sum();
+            let d = row[r] - s;
+            if !(d > 0.0 && d.is_finite()) {
+                return false;
+            }
+            row[r] = d.sqrt();
         }
-        row[r] = d.sqrt();
+        let (done, below) = a[start * n..].split_at_mut((end - start) * n);
+        below
+            .par_chunks_mut(n)
+            .with_min_len(BLOCK)
+            .enumerate()
+            .for_each(|(k, row)| fill(end + k, row, done, start, end));
     }
     for r in 0..n {
         let row = &a[r * n..r * n + r + 1];
@@ -247,6 +266,36 @@ mod tests {
         );
         let mut bad = vec![0.0; 36];
         assert!(!cholesky_solve(&mut bad, &mut [0.0; 6], 6));
+    }
+
+    /// Larger than a block, with empty corners as in a pose graph.
+    #[test]
+    fn a_large_system_is_solved_whatever_the_number_of_threads() {
+        let n = 330;
+        let mut full = vec![0.0; n * n];
+        for r in 0..n {
+            for c in 0..=r {
+                if r - c < 40 || (r > 290 && c < 30) {
+                    full[r * n + c] = (((r * 31 + c * 17) % 23) as f64 - 11.0) / 23.0;
+                }
+            }
+            full[r * n + r] = 60.0;
+        }
+        let want: Vec<f64> = (0..n).map(|i| (i % 7) as f64 - 3.0).collect();
+        let at = |r: usize, c: usize| full[r.max(c) * n + r.min(c)];
+        let b: Vec<f64> = (0..n)
+            .map(|r| (0..n).map(|c| at(r, c) * want[c]).sum())
+            .collect();
+        let run = |threads: usize| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+            let (mut a, mut x) = (full.clone(), b.clone());
+            let pool = pool.build().expect("a pool");
+            assert!(pool.install(|| cholesky_solve(&mut a, &mut x, n)));
+            x
+        };
+        let one = run(1);
+        assert!(one.iter().zip(&want).all(|(x, y)| (x - y).abs() < 1e-9));
+        assert_eq!(one, run(5));
     }
 
     #[test]

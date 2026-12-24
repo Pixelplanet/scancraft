@@ -11,15 +11,17 @@
 //!    others lose their weight. No axis, speed or smooth motion is assumed.
 //! 3. **Groups.** Frames that hold on to each other form groups. The one with the most points is
 //!    the main part. Another group is set aside only if the main part saw through it or the surface
-//!    both saw does not fit; without evidence either way it stays and is listed as not checked.
+//!    both saw does not fit, wherever the frames it was stored against now stand. Without evidence
+//!    either way it keeps its place relative to those frames and is listed as not checked.
 //! 4. **Proof** ([`holdout`]). New poses are kept only if they predict links they have not seen
-//!    clearly better than the stored poses do. Otherwise every pose stays bit for bit.
+//!    clearly better than the stored poses do. Otherwise every pose stays bit for bit. In a pass
+//!    that is good but for a few frames only those frames may move.
 //!
 //! The check refuses, with one plain sentence, a pass with too few frames, one placed by markers or
 //! laser lines, one stored without the free space its frames saw, one whose shape does not hold the
 //! scan (a smooth round part can turn unseen), and one whose larger half would have to go. The first
-//! frame of the main part keeps its pose, so the pass keeps its coordinates. The same input gives the
-//! same bits for any number of threads.
+//! frame of the main part that stands right among its neighbours keeps its pose, so the pass keeps its
+//! coordinates. The same input gives the same bits for any number of threads.
 
 // Matrices are written by row and column number.
 #![allow(clippy::needless_range_loop)]
