@@ -14,8 +14,9 @@
 #
 #   TIMES_FILE  appended line by line, while the program runs, with one line per
 #               test:  <test name>\t<seconds>
-#               (seconds with 3 decimals; the word "ignored" or "FAILED" instead of
-#               a number when the test did not run or failed)
+#               (seconds with 3 decimals; the word "ignored" when the test did not run,
+#               or "FAILED:<seconds>" when it failed — the failed test's own time is
+#               stamped too, so it is not added to the next test's measurement)
 #   PROGRAM     path of the compiled test binary (target/release/deps/<name>-<hash>)
 #   PROGRAM_ARGS extra arguments for the harness, e.g. --skip discovery
 #
@@ -66,7 +67,12 @@ prev=$start
             ;;
         "test "*" ... FAILED")
             name=${line#test }; name=${name%" ... FAILED"}
-            printf '%s\tFAILED\n' "$name" >> "$times_file"
+            if [ -n "${EPOCHREALTIME:-}" ]; then now=$EPOCHREALTIME; else now=$(date +%s.%N); fi
+            # Stamp the failed test's own seconds (FAILED:<s>) and advance prev, or its
+            # time would be added to the next test's measurement.
+            awk -v n="$name" -v a="$prev" -v b="$now" -v out="$times_file" \
+                'BEGIN { printf "%s\tFAILED:%.3f\n", n, b - a >> out }'
+            prev=$now
             ;;
         "test result:"*)
             printf '%s\n' "$line"
