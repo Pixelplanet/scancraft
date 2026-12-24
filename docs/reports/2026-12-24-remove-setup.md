@@ -192,8 +192,8 @@ low 2 mm step on the part): **100.0 % of the lowest 1 mm of wall kept with the f
 - `cargo test --release -j 4 -p scancraft-fusion --test setup`: 13 passed, 0 failed (exit 0).
 - `cargo test --release -j 4 -p scancraft-fusion --lib -- --skip discovery`: 56 passed, 0 failed
   (exit 0).
-- `cargo test --release -j 4 -p scancraft-synth -- --skip discovery`: see result.md (run at the
-  end of run 3).
+- `cargo test --release -j 4 -p scancraft-fusion -p scancraft-synth -- --skip discovery`:
+  fusion lib 56 passed, setup tests 13 passed, synth 34 passed + 2 ignored, 0 failed (exit 0).
 - Matrix seeds 1–3 re-run after the point-2 optimisation and diffed against the point-1
   baselines: seed 1 one borderline flag flip (metrics identical), seeds 2–3 zero diffs; failure
   counts 21/21/21 unchanged. Seeds 4–6 were run once in run 2 as the final check (21/21/6
