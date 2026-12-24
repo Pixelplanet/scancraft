@@ -89,7 +89,8 @@ No old surface is gone.
 - **Estimate, not measured,** for 3000 Full-field frames if everything grows with the frames: about
   2 minutes for the frames, about 1 minute for the surface, and 2 to 3 GB of memory.
 - After Replace the undo step held 5.4 MB for a pass of 105,000 points. Undo keeps its existing limit.
-- The added tests take 79 to 96 s together, run 3 to 6 at a time and without the other tests.
+- The added tests take 111 s together, run 5 at a time and without the other tests (79 to 96 s before the
+  review).
 
 ## Decisions
 
