@@ -43,7 +43,8 @@
 //! - `WM_ENDSESSION` (TRUE, no `ENDSESSION_CLOSEAPP`: the logoff or shutdown goes ahead, also after
 //!   "Shut down anyway"): Windows ends the process as soon as the message returns, so a running
 //!   capture or preview is stopped right there, through the same stop as the app's quit
-//!   (`stop_scan`, `stop_preview`, `disconnect`, at most 8 s, the quit's `SHUTDOWN_WAIT`: [`SessionClose::set_scanner_stop`]).
+//!   ([`ScannerStops`], at most [`SCANNER_STOP_WAIT`]: [`SessionClose::set_scanner_stop`]). A
+//!   start that still runs is called off first.
 //! - `WM_ENDSESSION` (TRUE, `ENDSESSION_CLOSEAPP`): the app quits through its normal quit path
 //!   ([`SessionClose::take_end_requested`]); a quit never confirms itself while a capture runs
 //!   (`quit_without_saving`), and if something changed since the query the live state decides
@@ -52,8 +53,8 @@
 //! **What stays unprotected.** A forced logoff or shutdown (`EWX_FORCE`, "Shut down anyway" on
 //! Windows' screen, `ENDSESSION_CRITICAL` when the battery runs out) ends the process whatever the
 //! app answers: unsaved changes are lost. The scanner is stopped in `WM_ENDSESSION` when Windows
-//! sends it (it does for "Shut down anyway"); a stop that takes longer than 8 s, or an end without
-//! that message, still cuts the stream off. A logoff the app agreed to (clean, idle) ends the
+//! sends it (it does for "Shut down anyway"); a stop that takes longer than Windows waits for the
+//! message, or an end without that message, still cuts the stream off. A logoff the app agreed to (clean, idle) ends the
 //! process right after `WM_ENDSESSION` returns, without the app's `on_exit`: nothing is lost, but
 //! locks and the working folders of open bundles stay behind (the next start cleans them up: a
 //! working folder with no changed files is removed quietly). A background operation that is
@@ -72,8 +73,12 @@
 //! The main window still handles `WM_CLOSE` itself, so an unsaved project is never closed
 //! without the question, however the close was asked for.
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use crate::model::{Connection, SharedDevice};
+use scancraft_driver::DriverError;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 /// What the app is doing, as far as ending it is concerned (published every frame).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -82,7 +87,7 @@ pub struct AppState {
     pub dirty: bool,
     /// A capture runs (starting, running, paused or stopping).
     pub capture: bool,
-    /// The scanner streams a preview, or one is starting.
+    /// The scanner streams a preview, one is starting, or a stop still runs.
     pub streaming: bool,
     /// A background operation runs (saving, Make Solid, …).
     pub busy: bool,
@@ -255,6 +260,303 @@ pub fn stop_scanner_now(wparam: usize, lparam: usize, state: AppState) -> bool {
 /// Stops the scanner before Windows ends the process; true when it stopped in time.
 pub type ScannerStop = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// How long quitting (and a session end) waits for the scanner: a start that still runs is called
+/// off, but may wait 20 s for the first frame, before which the scanner takes no stop; the stop
+/// itself takes under a second, and up to 22 s for a scanner that answers nothing (USB: 6 s of them
+/// for the stream readers), tried twice.
+pub const SCANNER_STOP_WAIT: Duration = Duration::from_secs(60);
+
+/// The viewport's alert while a stop is not confirmed.
+pub const LIGHT_MAY_BE_ON: &str = "Scanner did not confirm the stop · Its light may still be on";
+
+
+/// The scanner stops that run in the background, the starts they may call off, and the scanner
+/// whose last stop was not confirmed.
+#[derive(Default)]
+pub struct ScannerStops {
+    shared: Arc<StopsShared>,
+    /// The app is on its way to closing: no preview starts on its own.
+    closing: bool,
+    /// One would have started: it does when the close is called off.
+    preview_held: bool,
+    preview_start: Weak<AtomicBool>,
+}
+
+#[derive(Default)]
+struct StopsShared {
+    running: Mutex<Vec<u64>>,
+    next: AtomicU64,
+    /// The cancel flags of starts, set to call them off.
+    starts: Mutex<Vec<Weak<AtomicBool>>>,
+    /// Serial number of the scanner whose light may still be on.
+    unconfirmed: Mutex<Option<String>>,
+}
+
+/// The scanner of a connection, as a stop needs it.
+#[derive(Clone)]
+pub struct Scanner {
+    device: SharedDevice,
+    serial: String,
+}
+
+impl From<&Connection> for Scanner {
+    fn from(conn: &Connection) -> Self {
+        Self { device: conn.device.clone(), serial: conn.info.serial_number.clone() }
+    }
+}
+
+/// Where a task that stops or starts a scanner reports what came of it.
+pub struct StopReport {
+    shared: Arc<StopsShared>,
+    scanner: String,
+}
+
+impl StopReport {
+    /// A stop that starts now; it runs until the returned value is dropped.
+    pub fn begin(&self) -> RunningStop {
+        self.shared.begin(self.scanner.clone())
+    }
+
+    /// `Err`: the scanner did not confirm that its light is off. `Ok`: it did, or it streams for
+    /// us again, so the next stop decides.
+    pub fn done(&self, result: Result<(), DriverError>) {
+        let mut unconfirmed = lock(&self.shared.unconfirmed);
+        match result {
+            Err(e) => {
+                log::error!("the scanner did not confirm its stop, its light may still be on: {e}");
+                *unconfirmed = Some(self.scanner.clone());
+            }
+            Ok(()) if unconfirmed.as_ref() == Some(&self.scanner) => {
+                log::info!("the scanner has taken its stop now");
+                *unconfirmed = None;
+            }
+            Ok(()) => {}
+        }
+    }
+}
+
+/// A stop that runs, until this is dropped.
+pub struct RunningStop {
+    report: StopReport,
+    id: u64,
+}
+
+impl RunningStop {
+    /// Ends whatever `device` streams and disconnects it, once the stops asked for before this one
+    /// are done. The first call sends the whole stop sequence. When it does not get through, the
+    /// disconnect is the one more try, else it finds nothing to do; after a stop that failed just
+    /// before, it is the only one.
+    pub async fn disconnect(&self, device: &SharedDevice) {
+        while lock(&self.report.shared.running).iter().any(|id| *id < self.id) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut dev = device.lock().await;
+        let failed_before = lock(&self.report.shared.unconfirmed).as_ref() == Some(&self.report.scanner);
+        if !failed_before {
+            match dev.stop_scan().await {
+                Ok(()) => {
+                    let _ = dev.stop_preview().await;
+                }
+                Err(e) => log::warn!("scanner stop: {e}; trying once more"),
+            }
+        }
+        self.done(dev.disconnect().await);
+    }
+}
+
+impl std::ops::Deref for RunningStop {
+    type Target = StopReport;
+    fn deref(&self) -> &StopReport {
+        &self.report
+    }
+}
+
+impl Drop for RunningStop {
+    fn drop(&mut self) {
+        lock(&self.report.shared.running).retain(|id| *id != self.id);
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl StopsShared {
+    fn begin(self: &Arc<Self>, scanner: String) -> RunningStop {
+        let id = self.next.fetch_add(1, Ordering::SeqCst);
+        lock(&self.running).push(id);
+        RunningStop { report: StopReport { shared: self.clone(), scanner }, id }
+    }
+
+    fn cancel_starts(&self) {
+        lock(&self.starts).drain(..).filter_map(|s| s.upgrade()).for_each(|s| s.store(true, Ordering::SeqCst));
+    }
+}
+
+/// The scanner's part of quitting ([`ScannerStops::quit`]).
+pub struct QuitStop {
+    shared: Arc<StopsShared>,
+    scanner: Option<(SharedDevice, RunningStop)>,
+}
+
+impl QuitStop {
+    /// Stops and disconnects the scanner after `first` and waits for the stops that run, at most
+    /// [`SCANNER_STOP_WAIT`]; true when the scanner confirmed that its light is off.
+    pub async fn stop_all(self, first: impl Future<Output = ()>) -> bool {
+        let (shared, scanner) = (self.shared, self.scanner);
+        let name = scanner.as_ref().map(|(_, stop)| stop.scanner.clone()).unwrap_or_default();
+        let all = async {
+            first.await;
+            if let Some((device, stop)) = scanner {
+                stop.disconnect(&device).await;
+            }
+            while !lock(&shared.running).is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        if tokio::time::timeout(SCANNER_STOP_WAIT, all).await.is_err() {
+            log::error!("the scanner did not stop within {} s; its light may still be on", SCANNER_STOP_WAIT.as_secs());
+            *lock(&shared.unconfirmed) = Some(name);
+        }
+        let confirmed = lock(&shared.unconfirmed).is_none();
+        confirmed
+    }
+}
+
+/// [`ScannerStops`] for the window procedure.
+#[derive(Clone)]
+pub struct StopsHandle(Arc<StopsShared>);
+
+impl StopsHandle {
+    /// The scanner's part of a quit: starts are called off now, the rest is [`QuitStop::stop_all`].
+    pub fn quit(&self, scanner: Option<Scanner>) -> QuitStop {
+        self.0.cancel_starts();
+        QuitStop { shared: self.0.clone(), scanner: scanner.map(|s| (s.device, self.0.begin(s.serial))) }
+    }
+}
+
+impl ScannerStops {
+    /// A stop of `conn` that starts now; it runs until the returned value is dropped.
+    pub fn begin(&self, conn: &Connection) -> RunningStop {
+        self.shared.begin(conn.info.serial_number.clone())
+    }
+
+    pub fn report(&self, conn: &Connection) -> StopReport {
+        StopReport { shared: self.shared.clone(), scanner: conn.info.serial_number.clone() }
+    }
+
+    /// Whether a stop still runs.
+    pub fn running(&self) -> bool {
+        !lock(&self.shared.running).is_empty()
+    }
+
+    /// A start that `cancel` calls off: a quit sets it.
+    pub fn new_start(&self, cancel: &Arc<AtomicBool>) {
+        let mut starts = lock(&self.shared.starts);
+        starts.retain(|s| s.strong_count() > 0);
+        starts.push(Arc::downgrade(cancel));
+    }
+
+    /// [`Self::new_start`] for a preview; its flag is also set by [`Self::cancel_preview_start`].
+    pub fn new_preview_start(&mut self) -> Arc<AtomicBool> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.new_start(&cancel);
+        self.preview_start = Arc::downgrade(&cancel);
+        cancel
+    }
+
+    pub fn cancel_preview_start(&self) {
+        if let Some(cancel) = self.preview_start.upgrade() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// [`StopsHandle::quit`].
+    pub fn quit(&self, conn: Option<Connection>) -> QuitStop {
+        self.handle().quit(conn.as_ref().map(Scanner::from))
+    }
+
+    pub fn handle(&self) -> StopsHandle {
+        StopsHandle(self.shared.clone())
+    }
+
+    /// Whether the app is closing, once a frame before its events are handled. True when a preview
+    /// that was held back is to start after all: the close was called off.
+    pub fn set_closing(&mut self, closing: bool) -> bool {
+        self.closing = closing;
+        !closing && std::mem::take(&mut self.preview_held)
+    }
+
+    /// Whether a preview may not start on its own now, because the app is closing.
+    pub fn hold_preview(&mut self) -> bool {
+        self.preview_held |= self.closing;
+        self.closing
+    }
+
+    /// A stop was not confirmed, and none since.
+    pub fn unconfirmed(&self) -> bool {
+        lock(&self.shared.unconfirmed).is_some()
+    }
+
+    /// What to tell the user about an unconfirmed stop.
+    pub fn warning(&self, connected: bool) -> Option<&'static str> {
+        self.unconfirmed().then_some(if connected {
+            "The scanner did not confirm the stop: its light may still be on. Disconnect to send the stop again, or switch the scanner off"
+        } else {
+            "The scanner did not confirm the stop: its light may still be on. Connect to it to send the stop again, or switch the scanner off"
+        })
+    }
+}
+
+/// Keeps Windows from going to sleep by itself while the scanner is used: a sleep cuts the stream
+/// off without a stop. Used on the UI thread only (Windows keeps the request per thread, and drops
+/// it when the thread ends). Closing a laptop's lid or choosing Sleep still sleeps.
+pub struct KeepAwake {
+    on: bool,
+    ask: Box<dyn Fn(bool)>,
+}
+
+impl KeepAwake {
+    pub fn system() -> Self {
+        Self::with(|on| {
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED};
+                // SAFETY: plain Win32 call without pointers.
+                let before = unsafe { SetThreadExecutionState(if on { ES_CONTINUOUS | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS }) };
+                if before == 0 {
+                    log::warn!("Windows did not take the request to {}", if on { "stay awake" } else { "sleep again" });
+                }
+                log::info!("scanner {}: Windows may {}", if on { "in use" } else { "idle" }, if on { "not go to sleep by itself" } else { "sleep again" });
+            }
+            #[cfg(not(windows))]
+            let _ = on;
+        })
+    }
+
+    pub(crate) fn with(ask: impl Fn(bool) + 'static) -> Self {
+        Self { on: false, ask: Box::new(ask) }
+    }
+
+    pub fn on(&self) -> bool {
+        self.on
+    }
+
+    /// Asks Windows only when `on` changes.
+    pub fn set(&mut self, on: bool) {
+        if self.on != on {
+            self.on = on;
+            (self.ask)(on);
+        }
+    }
+}
+
+impl Drop for KeepAwake {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
+
 /// A change of the shutdown block reason: `Some(new)` (`None` inside: remove it) or nothing.
 pub fn block_change(current: Option<Hold>, wanted: Option<Hold>) -> Option<Option<Hold>> {
     match current {
@@ -353,7 +655,7 @@ impl SessionClose {
 
     /// Runs the scanner stop (no lock held while it runs; a panic in it is caught: this runs in
     /// the window procedure). `None` when no stop is set.
-    fn stop_scanner(&self) -> Option<bool> {
+    pub(crate) fn stop_scanner(&self) -> Option<bool> {
         let stop = self.scanner_stop.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
         Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stop())).unwrap_or(false))
     }
@@ -467,7 +769,7 @@ impl SessionClose {
         if stop_scanner_now(wparam, lparam, state) {
             match self.stop_scanner() {
                 Some(true) => log::info!("session end: the scanner was stopped before Windows ends the process"),
-                Some(false) => log::warn!("session end: the scanner did not stop within 8 s; it may still be streaming"),
+                Some(false) => log::warn!("session end: the scanner did not confirm its stop; its light may still be on"),
                 None => log::warn!("session end: no scanner stop is set"),
             }
         }

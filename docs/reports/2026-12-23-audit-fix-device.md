@@ -1,0 +1,144 @@
+# Fixes: starting, stopping and closing the scanner
+
+Job `audit-fix-device`, 2026-12-24, on the findings of `2026-12-23-audit-device.md` (numbers of its final
+list). Start commit `46057e8`. No scanner, no Windows and no screen here: everything below was proven with
+a fake scanner on localhost (Wi-Fi: control and media over HTTP; USB: the driver's shell and HID commands
+on a fake extension unit). What only the real device can show is in section 5.
+
+## 1. What changed
+
+| # | Before | Now | Test (all fail on `46057e8` unless noted) | Commit |
+|---|---|---|---|---|
+| 1 | The capture's stop on the way to closing started a live preview; the quit gave up after 8 s and dropped its stream | From the first close request on no preview starts by itself; it starts when the user cancels the close. A quit calls a running start off and waits for it and its stop, at most 60 s (`SCANNER_STOP_WAIT`), also at a logoff | app `closing_during_a_capture…`, `a_live_preview_held_back…`, `a_quit_waits_for_a_starting…` | b0c2f6c |
+| 2 | "Capture stopped" after up to 63 s although no message arrived | One try of 1 s per message, then the missing ones again for 8 s, `close_stream_all` last: about 16 s for a scanner that answers nothing. The driver returns an error when a message that switches the light off was not taken, keeps the stop owed and sends it again at the next stop, start, disconnect or connection. The app says "The scanner did not confirm the stop: its light may still be on" with what to do, in the status line, over the picture and before the window closes, and starts no preview on top | driver `stop_tests` (3), app `a_stop_nobody_took…`, `a_quit_whose_stop…` | 5b0796c, 89a5d79, e8ff3f2 |
+| 3 | Windows' idle sleep cut a running stream | `SetThreadExecutionState` (system only, the screen may go dark) while a stream starts, runs or stops; let go when it is over, also with the window minimised, and when the program ends | app `windows_stays_awake_only…` (new function, cannot run on the old code) | 4717de8 |
+| 4 | A crash left a lock that refused every start for 20 min | The lock names its process with its start time and PC; it is taken over when that process is gone. Never from a living process, another PC, or when it cannot be told (then as before: 20 min) | driver `scanner_lock` tests, `a_start_takes_the_lock…` | 3862dce |
+| 5 | Disconnect or quit of an idle connection ended another program's stream | A stop is sent only when a stream of this connection is open or its stop is owed | driver `an_idle_connection_leaves…` | ee9113a |
+| 6 | The driver closed a live stream when nobody took its frames | It reads on and throws the frames away until the stop; after 30 s it ends the stream itself, with the stop sequence | driver `a_stream_nobody_reads…` (2) | ee59ab8 |
+| 7 | "The scanner is restarting" although nothing arrived, or it was busy | `sync` must be answered; `reboot` may lose its answer, but "busy" or a refusal is an error | driver `a_restart_that_reached_nobody…` | e1e4883 |
+| 8 | Stop during a start: the light came on, then two stops | The start checks for the Stop before anything is sent, before the media stream opens, after the first frame and before each setup message. A stream that was opened still gets its first frame and one full stop. No "Capture failed" for it | driver `a_start_that_is_called_off…`, app `stop_during_a_start…` | af91c21, 4b13013, f39d817 |
+| 9 | A logoff while a stop ran found nothing to stop | Running stops count as streaming; the session end waits for them, also after Disconnect | app `a_session_end_waits…` | 4aea63c |
+
+Pause was refuted by the audit's check and is unchanged: it sends nothing (the sweep checks that).
+
+The app tests run the app's real main loop, window requests included, on the real driver and the fake
+scanner. They were run on `46057e8` as well (with the few lines removed that name new functions): seven
+of seven failed, each for the reason in the table.
+
+## 2. Normal starts and stops are unchanged
+
+`request_sequence_tests.rs` compares with `tests/fixtures/request_sequences.txt`, recorded with the driver of
+`46057e8`: preview, stop, scan, stop, preview again, and a scan over a running preview, for every light and
+tracking pair the POP 4 scans in, with and without colour, over Wi-Fi and the fake USB link (336 sections).
+Every request is the same in the same order; on a quiet machine the times agree within 30 ms
+(`SCANCRAFT_SEQUENCE_TOLERANCE_MS=30`), in normal test runs only the driver's own pauses are checked.
+
+What is different on purpose: the app's Disconnect and quit used to send the stop sequence two or three
+times, now once.
+
+## 3. The sweep
+
+Each request of each action gets a fault, once or from there on: the connection fails, the scanner refuses
+the command (`-1`), is busy (503), never answers, or answers after 2.5 s. Checked in every case: the call
+ends in its limit; no stream is closed without a try to stop it; no stream, stop task or scanner lock is
+left; when the light may still be on (a stream was opened and not all four messages were taken) the call
+returns an error and the app says it; the next connection switches the light off.
+
+The whole sweeps are ignored tests (8 and 12 minutes). A short form runs with the normal tests; all tests added
+here take 113 s together (driver 63 s, app 50 s).
+
+### Driver (`sweep_tests::the_whole_sweep`)
+
+1466 cases, none went wrong.
+
+| Link | Call | Cases | Light not confirmed off, and said so | Longest call (fault) | Longest disconnect after it |
+|---|---|---|---|---|---|
+| Wifi | StartPreview | 211 | 63 | 55.1 s (Late(2.5s)) | 15.0 s |
+| Wifi | StartScan | 211 | 63 | 55.1 s (Late(2.5s)) | 15.0 s |
+| Wifi | StopPreview | 51 | 16 | 18.5 s (Hangs) | 15.0 s |
+| Wifi | StopScan | 51 | 16 | 18.5 s (Hangs) | 15.0 s |
+| Wifi | PreviewToScan | 261 | 79 | 57.8 s (Late(2.5s)) | 15.0 s |
+| Wifi | PauseResume | 11 | 4 | 0.0 s (none) | 15.0 s |
+| Wifi | Disconnect | 51 | 16 | 18.5 s (Hangs) | 15.0 s |
+| Usb | StartPreview | 177 | 13 | 35.2 s (Hangs) | 10.1 s |
+| Usb | StartScan | 177 | 13 | 35.3 s (Hangs) | 10.1 s |
+| Usb | StopPreview | 25 | 4 | 10.1 s (Fails) | 10.1 s |
+| Usb | StopScan | 25 | 4 | 10.1 s (Fails) | 10.1 s |
+| Usb | PreviewToScan | 185 | 8 | 28.2 s (Hangs) | 10.1 s |
+| Usb | PauseResume | 5 | 1 | 0.0 s (none) | 10.1 s |
+| Usb | Disconnect | 25 | 4 | 10.1 s (Fails) | 10.1 s |
+
+"Hangs" over USB: the command is taken and nothing answers. DSP messages have no answer over USB, so
+"confirmed" only means there that Windows took the write.
+
+### App (`scanner_tests::the_whole_sweep`), Wi-Fi
+
+1170 cases, none went wrong.
+
+| Action | Cases | App warned about the light | Longest action (fault) | Longest quit after it (fault) |
+|---|---|---|---|---|
+| Preview | 210 | 84 | 70.0 s (Hangs) | 29.2 s (Late(2.5s)) |
+| StopPreview | 50 | 23 | 18.5 s (Hangs) | 30.2 s (Hangs) |
+| Capture | 260 | 108 | 70.2 s (Hangs) | 29.3 s (Late(2.5s)) |
+| StopCapture | 260 | 108 | 18.5 s (Hangs) | 29.2 s (Late(2.5s)) |
+| Pause | 10 | 5 | 0.4 s (Refused) | 30.2 s (Hangs) |
+| Disconnect | 50 | 23 | 33.5 s (Hangs) | 0.2 s (Refused) |
+| QuitDuringPreviewStart | 280 | 92 | 2.6 s (Refused) | 57.6 s (Hangs) |
+| QuitDuringCapture | 50 | 23 | 0.0 s (Refused) | 33.7 s (Hangs) |
+
+(For the two quits the action is only what comes before the window is closed.)
+
+A scanner that answers every message after 2.5 s takes its stop but is reported as unconfirmed, because each
+try waits at most 2 s: a false alarm on the safe side.
+
+**Limits the sweep checks:** in the driver a start 60 s (20 s for the first frame, the requests around it, the
+stop of a failed start) and a stop or disconnect 20 s. In the app a start 80 s, a stop or disconnect 40 s (it may
+first wait for a stop asked for before it), a quit 60 s for the scanner, plus the time the user takes to read the
+warning (at most 60 s).
+
+## 4. Not covered
+
+- A forced end of the process (Task Manager, power loss, Windows' "Shut down anyway" after its own limit)
+  still cuts a stream. At a logoff Windows itself decides how long it waits.
+- Closing a laptop's lid or choosing Sleep still sleeps; only the idle sleep is held off.
+- A silent stream is still given up and reconnected by the Wi-Fi reader as before, without a stop of its own;
+  the stop follows from the app.
+- A program that drops a `RevopointDevice` without `disconnect` still cuts its stream (the app never does).
+- While a stop is unconfirmed, the warning over the picture shows on the Connect and Scan stages only; the status
+  line has it everywhere.
+- A preview start is not called off when a capture takes over: the normal sequence stays as it was.
+- Restart over Wi-Fi does not check the scanner lock (only USB does), as before.
+- `usb/windows.rs` was only compiled (`cargo check --target x86_64-pc-windows-gnu`), not run.
+- Dependencies: no new package and `Cargo.lock` is unchanged, but `scancraft-io` (this workspace) moved from the
+  driver's test dependencies to its normal ones, for the process check of its project locks, and the app's
+  `windows-sys` got the feature `Win32_System_Power`.
+- The new trait method (`ScannerDevice::set_start_cancel`, with a default) is in
+  `scancraft-driver/src/traits.rs`, where the trait is; the brief named `lib.rs`.
+- The session log in `AGENTS.md` was outside the allowed files and has no entry for this work.
+
+## 5. Checks on the real scanner
+
+Safest first; one client at a time, nothing killed while it streams (HANDOFF section 3). Stop and write down what
+happened when a step does not do what it says; restart the scanner (`sync`, `reboot` or the power button) before
+going on.
+
+1. **Normal use, Wi-Fi then USB.** Connect, preview, capture 10 s, Stop, preview again, Disconnect. Look at: the
+   light goes off at each stop as fast as before; the log has one stop sequence per stop. Stop if the light stays
+   on or the preview does not come back.
+2. **Idle connection.** Connect in ScanCraft with the preview stopped, then Disconnect. The log shows no stop.
+3. **Close during a capture**, "Quit without saving". The light goes off once and does not come on again; the
+   window closes within a few seconds.
+4. **Close within 1 s after Connect** (preview starting). "Closing ScanCraft" shows until the first frame is
+   there, then the light goes off. Must be gone within 60 s.
+5. **Stop within 1 s after Start**, Full-field HD, then Cross Lines. The status goes to "Capture stopped"; the lasers
+   never light up. Then start a normal capture: it must work. Stop if its first frame does not come.
+6. **Idle sleep.** Set Windows to sleep after 1 min, run a preview for 3 min without touching the PC: it stays awake
+   (`powercfg /requests` lists ScanCraft under SYSTEM). Stop the preview: it sleeps.
+7. **Crash.** With the preview **stopped**, end ScanCraft in the Task Manager, start it again, Connect, preview: it
+   starts at once. (Never end it while it streams.)
+8. **Restart Scanner** from the Wi-Fi form once with the scanner on, once with its Wi-Fi out of reach: the second must
+   say that it failed.
+9. **Lost Wi-Fi, last.** During a Full-field preview switch the **PC's** Wi-Fi off and press Stop. Within 20 s the app
+   says that the light may still be on. Wi-Fi on again, Disconnect: the light goes off and the status says
+   "Disconnected". If the light stays on after that, restart the scanner. Then the same with a laser mode.
+10. **Logoff during a preview**: the light goes off before the desktop is gone.

@@ -195,26 +195,17 @@ fn native_options(backends: wgpu::Backends) -> eframe::NativeOptions {
     options
 }
 
-/// Stops `device` the way the app's quit does (`ScanCraftApp::shutdown`: stop the scan and the
-/// preview, disconnect; at most `app::SHUTDOWN_WAIT`, which covers the USB reader's stop), from the window procedure when Windows ends the session.
-/// Holds only a runtime handle, never the runtime: dropping the runtime at the end of `main` must
-/// still wait for running jobs (a save).
-fn scanner_stop(device: crate::model::SharedDevice, rt: tokio::runtime::Handle) -> session_close::ScannerStop {
+/// Stops the scanner the way the app's quit does ([`session_close::QuitStop`]: a start is called
+/// off, `scanner` stopped and disconnected, running stops waited for), from the window procedure when
+/// Windows ends the session. Holds only a runtime handle, never the runtime: dropping the runtime
+/// at the end of `main` must still wait for running jobs (a save).
+fn scanner_stop(stops: session_close::StopsHandle, scanner: Option<session_close::Scanner>, rt: tokio::runtime::Handle) -> session_close::ScannerStop {
     Arc::new(move || {
         if tokio::runtime::Handle::try_current().is_ok() {
             log::warn!("session end: cannot stop the scanner from inside the async runtime");
             return false;
         }
-        let device = device.clone();
-        rt.block_on(async move {
-            let stop = async move {
-                let mut dev = device.lock().await;
-                let _ = dev.stop_scan().await;
-                let _ = dev.stop_preview().await;
-                let _ = dev.disconnect().await;
-            };
-            tokio::time::timeout(crate::app::SHUTDOWN_WAIT, stop).await.is_ok()
-        })
+        rt.block_on(stops.quit(scanner.clone()).stop_all(async {}))
     })
 }
 
@@ -248,6 +239,9 @@ struct ScanCraft {
     session_close: Arc<session_close::SessionClose>,
     /// A close was asked for while a capture ran: close once the normal stop has ended it.
     close_when_idle: bool,
+    /// The app has asked its window to close; the request comes back with a later frame.
+    close_sent: bool,
+    keep_awake: session_close::KeepAwake,
     /// The connection the session-end scanner stop is set for (its device's address, 0: none).
     scanner_stop_for: usize,
     /// The quit's slow part (scanner stop, working folders) while the "Closing" window shows.
@@ -261,7 +255,13 @@ struct Quitting {
     task: tokio::task::JoinHandle<()>,
     step: Arc<std::sync::Mutex<&'static str>>,
     started: std::time::Instant,
+    /// When the window began to say that the scanner did not confirm its stop.
+    warned: Option<std::time::Instant>,
 }
+
+/// How long the closing window shows that warning when nobody answers it (an installer or a
+/// logoff may be waiting).
+const WARNING_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// What a request to close the window (the title bar's ×, Alt+F4, or the WM_CLOSE the Restart
 /// Manager sends for an installer) does.
@@ -296,7 +296,7 @@ impl ScanCraft {
         session_close::AppState {
             dirty: self.app.any_dirty(),
             capture: self.app.capture != Capture::Idle,
-            streaming: self.app.previewing || self.app.preview_starting,
+            streaming: self.app.previewing || self.app.preview_starting || self.app.stops.running(),
             busy: self.app.busy.is_some(),
         }
     }
@@ -321,10 +321,30 @@ impl ScanCraft {
                 self.app.stop_scan();
                 self.close_when_idle = true;
             }
-            CloseAction::Close if !from_window => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            CloseAction::Close if !from_window => self.send_close(ctx),
             CloseAction::Close => return true,
         }
         false
+    }
+
+    /// Asks the window to close; the request comes back through the close flow.
+    fn send_close(&mut self, ctx: &egui::Context) {
+        self.close_sent = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// Whether the app is on its way to closing, from the first request (also while its question
+    /// is open) until it has closed or the user cancelled. No live preview starts on its own then.
+    fn closing(&self, ctx: &egui::Context) -> bool {
+        self.close_when_idle
+            || self.close_sent
+            || self.quitting.is_some()
+            || self.shut_down
+            || self.app.close_window
+            || self.app.quit_confirmed
+            || self.app.save_all_queue.is_some()
+            || self.app.close_prompt == Some(app::ClosePrompt::Quit)
+            || ctx.input(|i| i.viewport().close_requested())
     }
 
     /// A close that goes ahead first stops the scanner and removes the working folders in the
@@ -340,7 +360,7 @@ impl ScanCraft {
             Some(task) => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.app.quit_confirmed = true;
-                self.quitting = Some(Quitting { task, step, started: std::time::Instant::now() });
+                self.quitting = Some(Quitting { task, step, started: std::time::Instant::now(), warned: None });
             }
             None => self.shut_down = true,
         }
@@ -349,9 +369,21 @@ impl ScanCraft {
     /// The "Closing ScanCraft" window while the quit's background part runs; closes the window
     /// once it has ended.
     fn quitting_window(&mut self, ctx: &egui::Context) {
-        let Some(q) = &self.quitting else { return };
-        let done = q.task.is_finished() || q.started.elapsed() > app::SHUTDOWN_WAIT + app::REMOVE_WAIT;
+        let Some(q) = &mut self.quitting else { return };
+        let mut done = q.task.is_finished() || q.started.elapsed() > session_close::SCANNER_STOP_WAIT + app::REMOVE_WAIT;
         let step = *q.step.lock().unwrap();
+        // The app is about to be gone, so this is the last chance to say it: until OK, or a while.
+        if done && self.app.stops.unconfirmed() {
+            let since = *q.warned.get_or_insert_with(std::time::Instant::now);
+            let actions = scancraft_ui::kit::Actions { primary: Some(("Close ScanCraft", true)), ..Default::default() };
+            let message = "The scanner did not confirm the stop: its light may still be on.\nSwitch the scanner off, or start ScanCraft again and connect to it.";
+            let choice = scancraft_ui::kit::confirm_modal(ctx, egui::Id::new("light_on_modal"), ui_shell::warning_icon(), "Check the Scanner", message, &actions);
+            done = choice.is_some() || since.elapsed() > WARNING_WAIT;
+            if !done {
+                ctx.request_repaint_after(std::time::Duration::from_millis(500));
+                return;
+            }
+        }
         let t = scancraft_ui::theme::Tokens::get();
         egui::Modal::new(egui::Id::new("quitting_modal")).frame(egui::Frame::NONE.fill(t.dialog_bg).corner_radius(t.radius_xl).inner_margin(egui::Margin::same(t.space_12 as i8))).show(ctx, |ui| {
             ui.set_width(340.0);
@@ -391,15 +423,19 @@ impl ScanCraft {
     }
 
     /// Keeps the session-end scanner stop on the current connection (`session_close`): set when
-    /// the app connects, changed when it connects to another scanner, removed when it
-    /// disconnects.
+    /// the app connects, changed when it connects to another scanner, removed when it has
+    /// disconnected and no stop runs any more.
     fn track_scanner_stop(&mut self) {
-        let device = self.app.connection.as_ref().map(|c| c.device.clone());
-        let key = device.as_ref().map_or(0, |d| Arc::as_ptr(d) as *const () as usize);
+        let conn = &self.app.connection;
+        let key = match conn {
+            Some(c) => Arc::as_ptr(&c.device) as *const () as usize,
+            None if self.app.stops.running() => 1,
+            None => 0,
+        };
         if key != self.scanner_stop_for {
             self.scanner_stop_for = key;
             let handle = self.app.rt.handle().clone();
-            self.session_close.set_scanner_stop(device.map(|d| scanner_stop(d, handle)));
+            self.session_close.set_scanner_stop((key != 0).then(|| scanner_stop(self.app.stops.handle(), conn.as_ref().map(Into::into), handle)));
         }
     }
 
@@ -486,6 +522,15 @@ impl eframe::App for ScanCraft {
         }
     }
 
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Also called for a minimised window, which `ui` is not: the PC may sleep again once the
+        // stream is over, not only when the window comes back.
+        if self.keep_awake.on() && ctx.input(|i| i.viewport().visible()) == Some(false) {
+            self.keep_awake.set(!self.app.stream_over());
+            ctx.request_repaint_after(app::STREAM_WATCHDOG);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // What Windows' session messages are answered from; an operation that held a logoff and
@@ -497,6 +542,9 @@ impl eframe::App for ScanCraft {
             }
         }
         self.track_scanner_stop();
+        if self.app.stops.set_closing(self.closing(&ctx)) {
+            self.app.auto_start_preview();
+        }
         self.shortcuts(&ctx);
         // Project files and bundles dropped on the window open in tabs; scan files and project
         // folders are added as passes.
@@ -544,8 +592,11 @@ impl eframe::App for ScanCraft {
         }
         // Quitting with unsaved projects asks first; closing during a capture ends it through the
         // normal stop path, never by dropping the stream.
-        if ctx.input(|i| i.viewport().close_requested()) && !self.shut_down && self.close_flow(&ctx, true) {
-            self.begin_quit(&ctx);
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.close_sent = false;
+            if !self.shut_down && self.close_flow(&ctx, true) {
+                self.begin_quit(&ctx);
+            }
         }
         self.quitting_window(&ctx);
         crate::ui_ai::ai_pack_modal(&mut self.app, &ctx);
@@ -567,7 +618,7 @@ impl eframe::App for ScanCraft {
             if self.app.capture == Capture::Idle {
                 self.close_when_idle = false;
                 self.app.capture_stopped_for_quit();
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                self.send_close(&ctx);
             } else if self.app.capture != Capture::Stopping {
                 self.app.stop_scan();
             }
@@ -577,6 +628,7 @@ impl eframe::App for ScanCraft {
         ui_shell::app_bar(&mut self.app, ui);
         ui_shell::status_bar(&mut self.app, ui);
         ui_viewport::central(&mut self.app, ui);
+        self.keep_awake.set(self.app.scanner_in_use() || self.quitting.is_some());
         // A scripted run (`--auto`) counts frames: it draws at the animation rate.
         let scripted = self.script.as_ref().is_some_and(|s| s.active());
         if let Some(after) = self.app.repaint_after().map(|a| if scripted { a.min(app::ANIMATION_FRAME) } else { a }).or(scripted.then_some(app::ANIMATION_FRAME)) {
@@ -599,10 +651,11 @@ impl eframe::App for ScanCraft {
         // A quit whose background part is still running (the window was closed another way)
         // gets the rest of its bounded wait.
         if let Some(q) = self.quitting.take() {
-            let left = (app::SHUTDOWN_WAIT + app::REMOVE_WAIT).saturating_sub(q.started.elapsed());
+            let left = (session_close::SCANNER_STOP_WAIT + app::REMOVE_WAIT).saturating_sub(q.started.elapsed());
             let _ = self.app.rt.block_on(async { tokio::time::timeout(left, q.task).await });
         }
         self.app.shutdown();
+        self.keep_awake.set(false);
     }
 }
 
@@ -722,7 +775,7 @@ fn main() -> eframe::Result<()> {
             // else goes through the normal close flow first.
             let session = session_close::SessionClose::new();
             session_close::install(&cc, session.clone());
-            Ok(Box::new(ScanCraft { app, script, handovers, closing, session_close: session, close_when_idle: false, scanner_stop_for: 0, quitting: None, shut_down: false }))
+            Ok(Box::new(ScanCraft { app, script, handovers, closing, session_close: session, close_when_idle: false, close_sent: false, keep_awake: session_close::KeepAwake::system(), scanner_stop_for: 0, quitting: None, shut_down: false }))
         }),
     );
     // A window that cannot start (no graphics adapter, a driver error) must not end silently:
@@ -748,6 +801,562 @@ mod test_frame {
         let mut out = ctx.run_ui(input, ui);
         out.textures_delta.clear();
         out
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../crates/scancraft-driver-revopoint/src/fake_http.rs"]
+mod fake_http;
+
+/// The real main loop on the POP 4 driver and a fake scanner: starting, stopping and closing
+/// (`docs/reports/2026-12-23-audit-device.md`).
+#[cfg(test)]
+mod scanner_tests {
+    use super::*;
+    use crate::fake_http::{full_field_packet, FakeScanner, Fault, When, CLOSED, OPEN};
+    use scancraft_driver_revopoint::RevopointDevice;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    const LIGHT_ON: &str = "0xb04 1";
+    const LIGHT_OFF: &str = "0xb04 0";
+
+    /// The app's window without a window system: `ui` once a frame, close requests as eframe
+    /// handles them.
+    struct Window {
+        main: ScanCraft,
+        ctx: egui::Context,
+        fake: Arc<FakeScanner>,
+        dir: std::path::PathBuf,
+        lock: std::path::PathBuf,
+        /// What the app asked Windows about sleeping.
+        awake: Arc<Mutex<Vec<bool>>>,
+        close_asked: bool,
+        closed: bool,
+        /// Between two frames.
+        pace: Duration,
+    }
+
+    impl Window {
+        /// Connected to a scanner whose first frame comes after `first_frame`; the live preview is
+        /// about to start on its own.
+        fn new(name: &str, first_frame: Duration) -> Window {
+            Self::with(name, first_frame, Duration::from_millis(80))
+        }
+
+        fn with(name: &str, first_frame: Duration, every: Duration) -> Window {
+            let fake = FakeScanner::start(first_frame, every, full_field_packet(), Vec::new());
+            let dir = std::env::temp_dir().join(format!("scancraft-closing-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let rt = Arc::new(Runtime::new().unwrap());
+            let mut app = ScanCraftApp::new(rt, app::StartConnection::None, None);
+            app.prefs.work_root = Some(dir.join("work"));
+            app.min_free_to_record = (200 << 20, 100 << 20);
+            app.no_auto_preview = false;
+            let awake: Arc<Mutex<Vec<bool>>> = Arc::default();
+            let log = awake.clone();
+            let main = ScanCraft {
+                app,
+                script: None,
+                handovers: None,
+                closing: None,
+                session_close: session_close::SessionClose::new(),
+                close_when_idle: false,
+                close_sent: false,
+                keep_awake: session_close::KeepAwake::with(move |on| log.lock().unwrap().push(on)),
+                scanner_stop_for: 0,
+                quitting: None,
+                shut_down: false,
+            };
+            let lock = dir.join("scanner.lock");
+            let ctx = egui::Context::default();
+            scancraft_ui::theme::apply(&ctx);
+            let mut w = Window { main, ctx, fake: Arc::new(fake), dir, lock, awake, close_asked: false, closed: false, pace: Duration::from_millis(5) };
+            let dev = w.device();
+            w.main.app.connect_device(Box::new(dev), "revopoint");
+            w.until("the connection", 30, |w| w.main.app.connection.is_some());
+            w
+        }
+
+        /// One more connection to the fake scanner.
+        fn device(&self) -> RevopointDevice {
+            let mut dev = self.main.app.rt.block_on(RevopointDevice::new_wifi(&self.fake.addr, "D00000000B0S00E1B".into())).expect("the fake scanner connects");
+            dev.set_lock_path(self.lock.clone());
+            dev
+        }
+
+        fn frame(&mut self) {
+            let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))), ..Default::default() };
+            let closing = std::mem::take(&mut self.close_asked);
+            if closing {
+                input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+            }
+            let mut frame = eframe::Frame::_new_kittest();
+            let main = &mut self.main;
+            let out = test_frame::run_ui(&self.ctx, input, |ui| eframe::App::ui(main, ui, &mut frame));
+            let commands: Vec<_> = out.viewport_output.into_values().flat_map(|v| v.commands).collect();
+            self.close_asked = commands.contains(&egui::ViewportCommand::Close);
+            if closing && !commands.contains(&egui::ViewportCommand::CancelClose) {
+                self.closed = true;
+                eframe::App::on_exit(&mut self.main);
+            }
+        }
+
+        fn until(&mut self, what: &str, secs: u64, done: impl Fn(&Window) -> bool) {
+            let t = Instant::now();
+            while !done(self) {
+                assert!(t.elapsed() < Duration::from_secs(secs), "timed out waiting for {what}; status: {}\n{}", self.main.app.status, self.fake.text(0));
+                self.frame();
+                std::thread::sleep(self.pace);
+            }
+        }
+
+        fn frames(&mut self, time: Duration) {
+            let t = Instant::now();
+            while t.elapsed() < time {
+                self.frame();
+                std::thread::sleep(self.pace);
+            }
+        }
+
+        /// A capture that has got frames.
+        fn capture(&mut self) {
+            self.until("the live preview", 30, |w| w.main.app.previewing);
+            self.main.app.start_scan();
+            self.until("a capture with points", 30, |w| w.main.app.capture == Capture::Running && w.main.app.passes.iter().any(|p| p.layer.len() > 0));
+        }
+
+        /// The program has ended: nothing of it is left on the scanner, every stream was ended by
+        /// a stop, Windows may sleep again.
+        fn assert_all_ended(&self) {
+            let log = self.fake.text(0);
+            assert!(self.fake.wait_closed(Duration::from_secs(2)), "a stream is still open\n{log}");
+            assert!(!self.lock.exists(), "the scanner lock is left behind");
+            assert!(!self.main.app.stops.running(), "a stop still runs");
+            assert_eq!(self.awake.lock().unwrap().last(), Some(&false), "Windows is still kept awake");
+        }
+    }
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Time of the last entry with `text`.
+    fn last(fake: &FakeScanner, text: &str) -> Option<u64> {
+        fake.since(0).iter().rfind(|e| e.what.contains(text)).map(|e| e.ms)
+    }
+
+    /// Audit finding 1: the capture's stop on the way to closing started a live preview, which the
+    /// quit then cut off.
+    #[test]
+    fn closing_during_a_capture_starts_no_live_preview() {
+        let mut w = Window::new("capture", Duration::from_millis(50));
+        w.capture();
+        w.close_asked = true;
+        // The capture is unsaved: first the question. The capture goes on behind it.
+        w.until("the question", 10, |w| w.main.app.close_prompt.is_some());
+        let from = w.fake.now();
+        w.main.app.quit_without_saving();
+        w.until("the end", 30, |w| w.closed);
+        w.assert_all_ended();
+        assert!(!w.fake.got(from, "set_display_reso") && !w.fake.got(from, OPEN), "a stream was started while closing\n{}", w.fake.text(from));
+        assert!(w.fake.got(from, LIGHT_OFF) && w.fake.got(from, "close_stream_all"), "{}", w.fake.text(from));
+        assert_eq!(w.awake.lock().unwrap().first(), Some(&true), "kept awake while the scanner streamed");
+    }
+
+    /// The same when Windows (an installer) closes the app: the capture stops first, then the
+    /// question; the preview waits for the answer and starts when the user stays.
+    #[test]
+    fn a_live_preview_held_back_by_a_close_starts_when_the_close_is_called_off() {
+        let mut w = Window::new("called-off", Duration::from_millis(50));
+        w.capture();
+        let from = w.fake.now();
+        let ctx = w.ctx.clone();
+        w.main.close_flow(&ctx, false);
+        w.until("the question", 30, |w| w.main.app.close_prompt.is_some());
+        assert_eq!(w.main.app.capture, Capture::Idle);
+        w.frames(Duration::from_millis(300));
+        assert!(!w.fake.got(from, OPEN) && !w.main.app.preview_starting, "{}", w.fake.text(from));
+        w.main.app.close_prompt = None;
+        w.until("the live preview", 30, |w| w.main.app.previewing);
+        // Quit for good, with the preview running.
+        w.main.app.quit_without_saving();
+        w.until("the end", 30, |w| w.closed);
+        w.assert_all_ended();
+    }
+
+    /// Audit §5.1 no. 1 (a): a quit while the live preview is still starting gave up after 8 s and
+    /// cut the stream off, before the scanner had sent its first frame.
+    #[test]
+    fn a_quit_waits_for_a_starting_live_preview_and_ends_it() {
+        let mut w = Window::new("starting", Duration::from_secs(12));
+        w.until("the stream", 10, |w| w.fake.open() > 0);
+        w.close_asked = true;
+        w.until("the end", 40, |w| w.closed);
+        w.assert_all_ended();
+        let log = w.fake.text(0);
+        assert!(!w.fake.got(0, LIGHT_ON), "the light came on after the quit\n{log}");
+        let (off, closed) = (last(&w.fake, LIGHT_OFF), last(&w.fake, CLOSED));
+        assert!(off.is_some() && off < closed, "the stream was cut off without a stop\n{log}");
+        assert!(!w.main.app.stops.unconfirmed());
+    }
+
+    /// Finding 2: "Capture stopped" for a stop that reached nobody. Finding 1 again: no preview on
+    /// top of it. And the quit says it a last time.
+    #[test]
+    fn a_stop_nobody_took_is_said_until_one_gets_through() {
+        let mut w = Window::new("unconfirmed", Duration::from_millis(50));
+        w.capture();
+        w.fake.arm(When::From(0), Fault::Fails);
+        let from = w.fake.now();
+        w.main.app.stop_scan();
+        w.until("the end of the stop", 40, |w| w.main.app.capture == Capture::Idle && !w.main.app.stops.running());
+        w.frames(Duration::from_millis(200));
+        let app = &w.main.app;
+        assert!(app.status.contains("its light may still be on") && app.status.contains("Disconnect") && !app.status.contains("Capture stopped"), "{}", app.status);
+        assert!(!app.previewing && !app.preview_starting && !w.fake.got(from, OPEN), "no stream on top of a stop that failed");
+        let notice = ui_viewport::viewport_notice(app, &scancraft_ui::theme::Tokens::get());
+        assert!(matches!(&notice, Some(ui_viewport::Notice::Alert(scancraft_ui::kit::AlertLevel::Error, text)) if text == session_close::LIGHT_MAY_BE_ON), "the picture says it too");
+        assert!(app.passes.iter().any(|p| p.layer.len() > 0), "the capture is kept");
+        // The scanner is back: Disconnect sends the stop again.
+        w.fake.disarm();
+        let from = w.fake.now();
+        w.main.app.disconnect();
+        assert_eq!(w.main.app.status, "Disconnecting…", "not disconnected before it is");
+        w.until("the disconnect", 30, |w| w.main.app.status == "Disconnected");
+        assert!(w.fake.got(from, LIGHT_OFF), "{}", w.fake.text(from));
+        assert!(!w.main.app.stops.unconfirmed());
+        w.main.app.quit_without_saving();
+        w.until("the end", 30, |w| w.closed);
+        w.assert_all_ended();
+    }
+
+    #[test]
+    fn a_quit_whose_stop_nobody_took_says_so_before_the_window_goes() {
+        let mut w = Window::new("quit-unconfirmed", Duration::from_millis(50));
+        w.until("the live preview", 30, |w| w.main.app.previewing);
+        w.fake.arm(When::From(0), Fault::Fails);
+        w.close_asked = true;
+        w.until("the warning", 60, |w| w.main.quitting.as_ref().is_some_and(|q| q.warned.is_some()));
+        w.frames(Duration::from_millis(300));
+        assert!(!w.closed, "the warning waits for the user");
+        // Nobody answers it: a window may not hold up an installer or a logoff for good.
+        w.main.quitting.as_mut().unwrap().warned = Instant::now().checked_sub(WARNING_WAIT);
+        w.until("the end", 10, |w| w.closed);
+        w.assert_all_ended();
+        assert!(w.fake.got(0, LIGHT_OFF));
+    }
+
+    /// Finding 3: Windows' idle sleep cut a stream off. A minimised window takes no events, so it
+    /// must not keep the PC awake for a stream that is long over.
+    #[test]
+    fn windows_stays_awake_only_while_the_scanner_streams() {
+        let mut w = Window::new("awake", Duration::from_millis(50));
+        w.main.app.no_auto_preview = true;
+        w.capture();
+        assert_eq!(*w.awake.lock().unwrap(), [true], "asked once, for the preview and the capture");
+        let hidden = |w: &mut Window| {
+            let mut input = egui::RawInput::default();
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(true);
+            let main = &mut w.main;
+            let _ = w.ctx.run_logic(&input, |ctx| eframe::App::logic(main, ctx, &mut eframe::Frame::_new_kittest()));
+        };
+        hidden(&mut w);
+        assert_eq!(*w.awake.lock().unwrap(), [true], "minimised, and the capture goes on");
+        w.main.app.stop_scan();
+        let t = Instant::now();
+        while w.awake.lock().unwrap().len() < 2 && t.elapsed() < Duration::from_secs(20) {
+            hidden(&mut w);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(*w.awake.lock().unwrap(), [true, false], "still minimised, the capture is over");
+        w.until("the stopped capture", 20, |w| w.main.app.capture == Capture::Idle);
+        // A preview, and the program ends without its window's help (a panic, an error).
+        w.main.app.start_preview();
+        w.until("the live preview", 20, |w| w.main.app.previewing);
+        w.frame();
+        assert_eq!(w.awake.lock().unwrap().last(), Some(&true));
+        w.main.keep_awake = session_close::KeepAwake::system();
+        assert_eq!(w.awake.lock().unwrap().last(), Some(&false), "let go when dropped");
+        w.main.app.quit_without_saving();
+        w.until("the end", 30, |w| w.closed);
+    }
+
+    /// What the user does in a sweep case.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Act {
+        Preview,
+        StopPreview,
+        /// Start with the live preview on.
+        Capture,
+        StopCapture,
+        Pause,
+        Disconnect,
+        QuitDuringPreviewStart,
+        QuitDuringCapture,
+    }
+
+    /// Longest a start and a stop may take in the app; a quit has [`session_close::SCANNER_STOP_WAIT`].
+    const START_LIMIT: Duration = Duration::from_secs(80);
+    const STOP_LIMIT: Duration = Duration::from_secs(40);
+
+    /// `act` while the scanner has `fault`, then a quit while it still has it. Returns the control
+    /// requests `act` made, how long it took and how long the quit took, whether the app warned
+    /// about the light, and what went wrong.
+    fn sweep_case(act: Act, fault: Option<(When, Fault)>) -> (usize, Duration, Duration, bool, Vec<String>) {
+        let name = format!("sweep-{act:?}-{fault:?}").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect::<String>();
+        let mut w = Window::with(&name, Duration::from_millis(100), Duration::from_millis(500));
+        w.pace = Duration::from_millis(40);
+        let starts = matches!(act, Act::Preview | Act::QuitDuringPreviewStart);
+        if starts {
+            // The connection's own preview out of the way.
+            w.until("the live preview", 60, |w| w.main.app.previewing);
+            w.main.app.stop_preview();
+            w.until("the preview's stop", 60, |w| !w.main.app.stops.running());
+        } else if matches!(act, Act::Capture | Act::StopPreview) {
+            w.until("the live preview", 60, |w| w.main.app.previewing);
+        } else {
+            w.capture();
+        }
+        let (when, fault) = fault.unwrap_or((When::Nth(usize::MAX), Fault::Fails));
+        let at = match when {
+            When::Nth(i) | When::From(i) if i < usize::MAX => i,
+            _ => 0,
+        };
+        w.fake.arm(when, fault);
+        let mut wrong = Vec::new();
+        let t = Instant::now();
+        let quits = matches!(act, Act::QuitDuringPreviewStart | Act::QuitDuringCapture);
+        match act {
+            Act::Preview => w.main.app.start_preview(),
+            Act::StopPreview => w.main.app.stop_preview(),
+            Act::Capture => w.main.app.start_scan(),
+            Act::StopCapture => w.main.app.stop_scan(),
+            Act::Pause => {
+                w.main.app.toggle_pause();
+                w.frames(Duration::from_millis(200));
+                w.main.app.toggle_pause();
+                w.frames(Duration::from_millis(200));
+            }
+            Act::Disconnect => w.main.app.disconnect(),
+            Act::QuitDuringPreviewStart => {
+                // The quit comes when the request with the fault does, or with the preview on.
+                w.main.app.start_preview();
+                while w.fake.count() <= at && w.main.app.preview_starting {
+                    w.frame();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            Act::QuitDuringCapture => {}
+        }
+        let mut settle = |w: &mut Window, limit: Duration, done: &dyn Fn(&ScanCraftApp) -> bool| {
+            let t = Instant::now();
+            while !done(&w.main.app) && t.elapsed() < limit + Duration::from_secs(10) {
+                w.frame();
+                std::thread::sleep(w.pace);
+            }
+            if t.elapsed() > limit {
+                wrong.push(format!("took {:.1} s", t.elapsed().as_secs_f32()));
+            }
+        };
+        let busy = |app: &ScanCraftApp| app.stops.running() || matches!(app.capture, Capture::Starting | Capture::Stopping);
+        if matches!(act, Act::Preview | Act::Capture) {
+            settle(&mut w, START_LIMIT, &|app| !busy(app) && !app.preview_starting);
+        } else if !quits {
+            settle(&mut w, STOP_LIMIT, &|app| !busy(app));
+        }
+        let took = t.elapsed();
+        // The live preview that follows a capture's stop.
+        if !quits {
+            settle(&mut w, START_LIMIT, &|app| !busy(app) && !app.preview_starting);
+        }
+        w.frames(Duration::from_millis(200));
+        // Nothing streams for the app and the light may be on: the picture says so, and the status
+        // line claims nothing else.
+        let app = &w.main.app;
+        let idle = app.capture == Capture::Idle && !app.previewing && !app.preview_starting && !app.stops.running();
+        let mut warned = app.stops.unconfirmed();
+        if idle && w.fake.may_be_lit() {
+            if !matches!(ui_viewport::viewport_notice(app, &scancraft_ui::theme::Tokens::get()), Some(ui_viewport::Notice::Alert(_, text)) if text == session_close::LIGHT_MAY_BE_ON) {
+                wrong.push("the light may be on and the picture does not say so".into());
+            }
+            if app.status == "Disconnected" || app.status.starts_with("Capture stopped") {
+                wrong.push(format!("the light may be on and the status says {:?}", app.status));
+            }
+        }
+        if act == Act::Pause && w.fake.count() > 0 {
+            wrong.push("a pause sent something".into());
+        }
+        let requests = w.fake.count();
+        let t = Instant::now();
+        w.main.app.quit_without_saving();
+        let limit = session_close::SCANNER_STOP_WAIT + STOP_LIMIT;
+        while !w.closed && t.elapsed() < limit {
+            if let Some(q) = w.main.quitting.as_mut().filter(|q| q.warned.is_some()) {
+                q.warned = Instant::now().checked_sub(WARNING_WAIT);
+                warned = true;
+            }
+            w.frame();
+            std::thread::sleep(w.pace);
+        }
+        let quit = t.elapsed();
+        if !w.closed {
+            wrong.push("the window did not close in time".into());
+        }
+        if !w.fake.wait_closed(Duration::from_secs(2)) || w.main.app.stops.running() || w.lock.exists() {
+            wrong.push("a stream, a stop or the scanner lock is left".into());
+        }
+        if w.awake.lock().unwrap().last() != Some(&false) {
+            wrong.push("Windows is still kept awake".into());
+        }
+        if w.fake.may_be_lit() && !warned {
+            wrong.push("the light may be on after the quit and nothing said so".into());
+        }
+        if w.fake.cut_off() > 0 {
+            wrong.push("a stream was cut off without a try to stop it".into());
+        }
+        if !wrong.is_empty() {
+            wrong.push(format!("status {:?}\n{}", w.main.app.status, w.fake.text(0)));
+        }
+        (requests, took, quit, warned, wrong)
+    }
+
+    const ACTS: [Act; 6] = [Act::Preview, Act::StopPreview, Act::Capture, Act::StopCapture, Act::Pause, Act::Disconnect];
+    const QUITS: [Act; 2] = [Act::QuitDuringPreviewStart, Act::QuitDuringCapture];
+    const FAULTS: [Fault; 5] = [Fault::Fails, Fault::Refused, Fault::Busy, Fault::Hangs, Fault::Late(Duration::from_millis(2500))];
+
+    /// `gone`: only a scanner that fails from the first request on, else every request in turn.
+    fn sweep(acts: &[Act], faults: &[Fault], gone: bool, at_once: usize) {
+        let mut cases = Vec::new();
+        // How many requests each action makes when nothing goes wrong.
+        let normal: Vec<usize> = std::thread::scope(|s| {
+            let run = |act: Act| {
+                s.spawn(move || {
+                    let (requests, _, _, warned, wrong) = sweep_case(act, None);
+                    assert!(wrong.is_empty() && !warned, "{act:?} without a fault: {}", wrong.join("; "));
+                    requests
+                })
+            };
+            if gone {
+                return vec![1; acts.len()];
+            }
+            let runs: Vec<_> = acts.iter().map(|act| run(*act)).collect();
+            runs.into_iter().map(|r| r.join().expect("a case without a fault")).collect()
+        });
+        for (act, requests) in acts.iter().copied().zip(normal) {
+            // (What a quit sends is not counted: the requests of the start or stop it meets.)
+            let requests = match act {
+                _ if gone => 1,
+                Act::QuitDuringPreviewStart => 28,
+                Act::QuitDuringCapture => 5,
+                _ => requests.max(1),
+            };
+            for fault in faults {
+                let whens = (0..requests).flat_map(|i| [When::Nth(i), When::From(i)]);
+                cases.extend(whens.filter(|when| !gone || matches!(when, When::From(_))).map(|when| (act, when, *fault)));
+            }
+        }
+        let total = cases.len();
+        let queue = Mutex::new(cases.into_iter());
+        type Row = (usize, usize, Duration, Duration);
+        let rows: Mutex<std::collections::BTreeMap<(usize, String), Row>> = Mutex::default();
+        let bad: Mutex<Vec<String>> = Mutex::default();
+        std::thread::scope(|s| {
+            for _ in 0..at_once {
+                s.spawn(|| loop {
+                    let Some((act, when, fault)) = queue.lock().unwrap().next() else { return };
+                    let (_, took, quit, warned, wrong) = sweep_case(act, Some((when.clone(), fault)));
+                    let key = (acts.iter().position(|a| *a == act).unwrap(), format!("{fault:?}"));
+                    let mut rows = rows.lock().unwrap();
+                    let row = rows.entry(key).or_default();
+                    *row = (row.0 + 1, row.1 + usize::from(warned), row.2.max(took), row.3.max(quit));
+                    if !wrong.is_empty() {
+                        bad.lock().unwrap().push(format!("{act:?} {fault:?} {when:?}: {}", wrong.join("; ")));
+                    }
+                });
+            }
+        });
+        println!("| Action | Fault | Cases | App warned about the light | Longest action | Longest quit after it |\n|---|---|---|---|---|---|");
+        for ((act, fault), (n, warned, took, quit)) in rows.into_inner().unwrap() {
+            println!("| {:?} | {fault} | {n} | {warned} | {:.1} s | {:.1} s |", acts[act], took.as_secs_f32(), quit.as_secs_f32());
+        }
+        let bad = bad.into_inner().unwrap();
+        assert!(bad.is_empty(), "{} of {total} cases went wrong:\n{}", bad.len(), bad[..bad.len().min(6)].join("\n"));
+    }
+
+    /// The sweep's cases where the scanner is gone for good: from the first request of the action,
+    /// and from the first message of a stop on.
+    #[test]
+    fn whatever_the_user_does_a_scanner_that_is_gone_is_reported() {
+        sweep(&[ACTS.as_slice(), &QUITS].concat(), &[Fault::Fails], true, 8);
+    }
+
+    /// All of it (ten minutes, one after the other): `cargo test --release -p scancraft --bin
+    /// scancraft -- --ignored --nocapture --test-threads=1 scanner_tests::the_whole_sweep`.
+    #[test]
+    #[ignore = "takes minutes; prints the report's table"]
+    fn the_whole_sweep_of_quits() {
+        sweep(&QUITS, &FAULTS, false, 40);
+    }
+
+    #[test]
+    #[ignore = "takes minutes; prints the report's table"]
+    fn the_whole_sweep() {
+        sweep(&ACTS, &FAULTS, false, 40);
+    }
+
+    /// Finding 9: with the preview's stop still under way, a logoff found nothing to stop and
+    /// Windows ended the program in the middle of it; the same after Disconnect.
+    #[test]
+    fn a_session_end_waits_for_stops_that_still_run() {
+        for disconnect in [false, true] {
+            let mut w = Window::new(if disconnect { "logoff-disconnect" } else { "logoff-stop" }, Duration::from_millis(50));
+            w.until("the live preview", 30, |w| w.main.app.previewing);
+            w.fake.arm(When::Matching("0x483".into()), Fault::Late(Duration::from_millis(700)));
+            if disconnect {
+                w.main.app.disconnect();
+            } else {
+                w.main.app.stop_preview();
+            }
+            w.frame();
+            assert!(w.main.session_state().streaming, "a stop runs: Windows' question finds a stream to stop");
+            assert!(w.fake.open() > 0, "the stop is still at its first message");
+            // What the window procedure does in WM_ENDSESSION.
+            assert_eq!(w.main.session_close.stop_scanner(), Some(true));
+            assert!(w.fake.open() == 0 && w.fake.got(0, "close_stream_all"), "{}", w.fake.text(0));
+            w.fake.disarm();
+            w.close_asked = true;
+            w.until("the end", 30, |w| w.closed);
+            w.assert_all_ended();
+        }
+    }
+
+    /// Finding 8: Stop during a start lit the scanner up and then switched it off again, twice.
+    #[test]
+    fn stop_during_a_start_ends_it_without_the_light_and_without_an_error() {
+        let mut w = Window::new("stop-start", Duration::from_secs(2));
+        w.main.app.no_auto_preview = true;
+        w.main.app.stop_preview();
+        w.until("the preview's stop", 20, |w| !w.main.app.stops.running());
+        w.fake.set_first_frame(Duration::from_secs(5));
+        let from = w.fake.now();
+        w.main.app.start_scan();
+        w.until("the capture's stream", 10, |w| w.fake.got(from, OPEN));
+        w.main.app.stop_scan();
+        w.until("the stop", 20, |w| w.main.app.capture == Capture::Idle);
+        w.frames(Duration::from_millis(200));
+        let log = w.fake.text(from);
+        assert!(!w.fake.got(from, LIGHT_ON) && w.fake.got(from, LIGHT_OFF), "{log}");
+        assert_eq!(w.fake.since(from).iter().filter(|e| e.what.contains("0x483")).count(), 1, "one stop\n{log}");
+        assert!(!w.main.app.status.to_lowercase().contains("fail"), "{}", w.main.app.status);
+        assert!(!w.lock.exists());
+        w.close_asked = true;
+        w.main.app.quit_confirmed = true;
+        w.until("the end", 30, |w| w.closed);
+        w.assert_all_ended();
     }
 }
 

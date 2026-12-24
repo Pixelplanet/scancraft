@@ -9,6 +9,7 @@
 use crate::protocol::RevopointCgiEndpoints;
 use async_trait::async_trait;
 use scancraft_driver::DriverError;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::time::Duration;
 
@@ -60,6 +61,64 @@ pub trait ControlTransport: Send + Sync {
     /// message alone fits one block ([`crate::usb::UsbControl`]).
     async fn preisp_direct(&self, _args: &str) -> Option<Result<(), DriverError>> {
         None
+    }
+
+    /// One try of [`Self::cgi_once`], given up after `limit` and never repeated by the link: for
+    /// the stop sequence, where the next message must not wait long for a scanner that is silent.
+    async fn cgi_try(&self, query: &str, limit: Duration) -> Result<Option<String>, DriverError> {
+        tokio::time::timeout(limit, self.cgi_once(query)).await.unwrap_or(Err(DriverError::Timeout))
+    }
+
+    /// One try of [`Self::preisp_direct`] that the link ends after about `limit`. A link that
+    /// cannot call a transfer off waits for it instead: a message left behind could reach the
+    /// scanner after the stop, in somebody else's stream.
+    async fn preisp_direct_try(&self, args: &str, _limit: Duration) -> Option<Result<(), DriverError>> {
+        self.preisp_direct(args).await
+    }
+}
+
+/// How long the stop sequence tries. The normal answer takes a few milliseconds.
+#[derive(Clone, Copy, Debug)]
+pub struct StopLimits {
+    /// Each message in the first round.
+    pub first: Duration,
+    /// Each message in the rounds after it, for those that failed.
+    pub again: Duration,
+    /// All those rounds together; a scanner that answers "busy" at once gets several.
+    pub rounds: Duration,
+    /// `close_stream_all`, repeated while it fails.
+    pub close: Duration,
+}
+
+impl StopLimits {
+    /// About 16 s when the scanner answers nothing at all.
+    pub const NORMAL: StopLimits =
+        StopLimits { first: Duration::from_secs(1), again: Duration::from_secs(2), rounds: Duration::from_secs(8), close: Duration::from_secs(3) };
+}
+
+/// What became of the stop sequence ([`Control::turn_off_emitters`]).
+#[must_use]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StopOutcome {
+    /// The messages that switch the light off and did not get through, with the last error.
+    pub light_missing: Vec<(String, String)>,
+    /// Why `close_stream_all` did not get through.
+    pub close_failed: Option<String>,
+}
+
+impl StopOutcome {
+    /// Everything got through: no stop is owed any more.
+    pub fn complete(&self) -> bool {
+        self.light_missing.is_empty() && self.close_failed.is_none()
+    }
+
+    /// An error when a message that switches the light off did not get through: the light may
+    /// still be on. (Over USB "through" means that the scanner took the message; it sends no
+    /// answer.)
+    pub fn light_off(&self) -> Result<(), DriverError> {
+        let Some((_, why)) = self.light_missing.first() else { return Ok(()) };
+        let which: Vec<&str> = self.light_missing.iter().map(|(m, _)| m.as_str()).collect();
+        Err(DriverError::ConnectionFailed(format!("the scanner did not confirm the stop, its light may still be on ({}: {why})", which.join(", "))))
     }
 }
 
@@ -114,19 +173,31 @@ impl HttpControl {
                 Err(e) => return Err(DriverError::ConnectionFailed(format!("{label}: {}", describe(e)))),
             }
         };
-        if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
-            return Ok(None);
-        }
-        let resp = resp.error_for_status().map_err(|e| DriverError::Protocol(format!("{label}: {}", describe(e))))?;
-        let body = resp.text().await.map_err(|e| DriverError::Protocol(format!("{label}: {}", describe(e))))?;
-        Ok((!is_busy_reply(&body)).then_some(body))
+        read_reply(resp, label, describe).await
     }
+}
+
+/// The body of a control reply, `Ok(None)` for "busy".
+async fn read_reply(resp: reqwest::Response, label: &str, describe: impl Fn(reqwest::Error) -> String) -> Result<Option<String>, DriverError> {
+    if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+        return Ok(None);
+    }
+    let resp = resp.error_for_status().map_err(|e| DriverError::Protocol(format!("{label}: {}", describe(e))))?;
+    let body = resp.text().await.map_err(|e| DriverError::Protocol(format!("{label}: {}", describe(e))))?;
+    Ok((!is_busy_reply(&body)).then_some(body))
 }
 
 #[async_trait]
 impl ControlTransport for HttpControl {
     async fn cgi_once(&self, query: &str) -> Result<Option<String>, DriverError> {
         self.send(query, query, false).await
+    }
+
+    async fn cgi_try(&self, query: &str, limit: Duration) -> Result<Option<String>, DriverError> {
+        let mut request = self.request(query)?;
+        *request.timeout_mut() = Some(limit);
+        let resp = self.http.execute(request).await.map_err(|e| if e.is_timeout() { DriverError::Timeout } else { DriverError::ConnectionFailed(e.to_string()) })?;
+        read_reply(resp, query, |e| e.to_string()).await
     }
 
     async fn cgi_once_quiet(&self, query: &str, label: &str) -> Result<Option<String>, DriverError> {
@@ -182,6 +253,8 @@ pub struct Control {
     /// While `Some`, every control query sent (shared by all clones): the setup of a stream as
     /// it was actually sent, for the capture record ([`Control::start_transcript`]).
     transcript: Arc<std::sync::Mutex<Option<Vec<String>>>>,
+    /// Set while a start configures the DSP ([`Control::stop_messages_when`]).
+    called_off: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>>,
 }
 
 impl Control {
@@ -193,7 +266,7 @@ impl Control {
     /// A control plane over an injected transport (e.g. the USB shell); `ip` is only a label used
     /// by Wi-Fi callers to reach the media stream and the IMU port.
     pub fn with_transport(transport: impl ControlTransport + 'static, ip: &str) -> Self {
-        Self { transport: Arc::new(transport), ip: ip.to_string(), transcript: Default::default() }
+        Self { transport: Arc::new(transport), ip: ip.to_string(), transcript: Default::default(), called_off: Default::default() }
     }
 
     /// See [`ControlTransport::safe_during_stream`].
@@ -210,6 +283,12 @@ impl Control {
     /// stream on this link (Wi-Fi: always; USB: only over HID with the switch on).
     pub fn full_field_camera_live(&self) -> bool {
         ["0x488 1", "0x911 3000", "0xb07 0"].iter().all(|m| self.preisp_during_stream(m))
+    }
+
+    /// Until this is called with `None`, [`Self::preisp`] sends nothing once `called_off` is set (it
+    /// is an error then). The stop sequence is not held up by it.
+    pub(crate) fn stop_messages_when(&self, called_off: Option<Arc<AtomicBool>>) {
+        *self.called_off.lock().unwrap() = called_off;
     }
 
     /// Starts keeping every control query sent from now on (a running transcript is restarted).
@@ -285,6 +364,9 @@ impl Control {
     /// accepted the message; its own verdict is in the kernel log (device-internals.md).
     /// Writes are spaced: back-to-back exposure writes have stalled the stream (prior-art.md).
     pub async fn preisp(&self, args: &str) -> Result<(), DriverError> {
+        if self.called_off.lock().unwrap().as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err(DriverError::Other("the start was stopped".into()));
+        }
         let query = RevopointCgiEndpoints::system_cmd_query(&format!("echo s {args} > /dev/rk_preisp"));
         let t = std::time::Instant::now();
         if let Some(sent) = self.transport.preisp_direct(args).await {
@@ -294,12 +376,27 @@ impl Control {
             return sent;
         }
         let body = self.cgi(&query).await?;
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        if body.replace(' ', "").contains("\"return\":0") {
-            Ok(())
-        } else {
-            Err(DriverError::Protocol(format!("rk_preisp '{args}' -> {body}")))
+        tokio::time::sleep(PREISP_PAUSE).await;
+        preisp_reply(args, &body)
+    }
+
+    /// [`Self::preisp`] tried once, for at most about `limit`; a busy scanner is an error.
+    async fn preisp_try(&self, args: &str, limit: Duration) -> Result<(), DriverError> {
+        let query = RevopointCgiEndpoints::system_cmd_query(&format!("echo s {args} > /dev/rk_preisp"));
+        self.note(&query);
+        if let Some(sent) = self.transport.preisp_direct_try(args, limit).await {
+            return sent;
         }
+        let body = self.transport.cgi_try(&query, limit).await?.ok_or(DriverError::DeviceBusy)?;
+        tokio::time::sleep(PREISP_PAUSE).await;
+        preisp_reply(args, &body)
+    }
+
+    /// `close_stream_all` tried once, for at most `limit`.
+    async fn close_streams_try(&self, limit: Duration) -> Result<(), DriverError> {
+        const QUERY: &str = "close_stream_all";
+        self.note(QUERY);
+        self.transport.cgi_try(QUERY, limit).await?.map(|_| ()).ok_or(DriverError::DeviceBusy)
     }
 
     /// Selects the MIPI stream format and waits until the firmware has actually switched.
@@ -356,28 +453,60 @@ impl Control {
     /// the projector trigger (no frame is exposed any more), `0xb04 0` disables the laser diodes
     /// (blue lines, VCSEL), `0xb01 0` the IR fill LED, `0xb03 0` the white LED. Revo Scan ends a
     /// scan with `0x483`, `0xb04 0`.
-    pub async fn turn_off_emitters(&self) {
+    pub async fn turn_off_emitters(&self) -> StopOutcome {
         self.turn_off_emitters_and(&[]).await
     }
 
     /// [`Self::turn_off_emitters`] with further DSP messages (`<id> <values>`) sent after the
     /// emitters are off and before `close_stream_all` (test switch `SCANCRAFT_LASER_RESTORE_RATE`).
-    pub async fn turn_off_emitters_and(&self, before_close: &[String]) {
-        for args in ["0x483", "0xb04 0", "0xb01 0", "0xb03 0"].into_iter().chain(before_close.iter().map(String::as_str)) {
-            if let Err(e) = self.preisp(args).await {
+    pub async fn turn_off_emitters_and(&self, before_close: &[String]) -> StopOutcome {
+        self.stop_within(before_close, StopLimits::NORMAL).await
+    }
+
+    /// The stop sequence. When every message is answered it is one round. A message that is not
+    /// answered in time does not hold up the ones behind it (the lasers' own message is the
+    /// second): the missing ones get further, longer rounds, and `close_stream_all` stays last.
+    pub async fn stop_within(&self, before_close: &[String], limits: StopLimits) -> StopOutcome {
+        const LIGHT: [&str; 4] = ["0x483", "0xb04 0", "0xb01 0", "0xb03 0"];
+        let mut outcome = StopOutcome::default();
+        let mut missing = Vec::new();
+        for args in LIGHT.into_iter().chain(before_close.iter().map(String::as_str)) {
+            if let Err(e) = self.preisp_try(args, limits.first).await {
                 log::warn!("stop sequence {args}: {e}");
+                missing.push(args);
             }
         }
-        if let Err(e) = self.cgi("close_stream_all").await {
-            log::warn!("close_stream_all: {e}");
+        let deadline = tokio::time::Instant::now() + limits.rounds;
+        while !missing.is_empty() {
+            let mut still = Vec::new();
+            outcome.light_missing.clear();
+            for args in missing {
+                if let Err(e) = self.preisp_try(args, limits.again).await {
+                    log::warn!("stop sequence {args} again: {e}");
+                    still.push(args);
+                    if LIGHT.contains(&args) {
+                        outcome.light_missing.push((args.to_string(), e.to_string()));
+                    }
+                }
+            }
+            missing = still;
+            if tokio::time::Instant::now() + RETRY_PAUSE >= deadline {
+                break;
+            }
+            tokio::time::sleep(RETRY_PAUSE).await;
         }
+        if let Err(e) = retry_for(limits.close, |left| self.close_streams_try(left)).await {
+            log::warn!("close_stream_all: {e}");
+            outcome.close_failed = Some(e.to_string());
+        }
+        outcome
     }
 
     /// Restarts the scanner (`sync`, `reboot`; what Revo's SDK sends, e.g. around firmware
     /// updates) and waits until its control interface answers again (about 35 s). Clears a hung
     /// media server without touching the power switch.
     pub async fn reboot(&self) -> Result<(), DriverError> {
-        self.reboot_now().await;
+        self.reboot_now().await?;
         tokio::time::sleep(Duration::from_secs(12)).await;
         for _ in 0..40 {
             if let Ok(Some(body)) = self.cgi_once("cam_type=mipi&get_depth_output_fmt").await {
@@ -392,12 +521,53 @@ impl Control {
 }
 
 impl Control {
-    /// Sends `sync` and `reboot` and returns at once (errors ignored: the link goes away while the
-    /// scanner restarts). Over USB the camera disappears for ~12 s and comes back as a new device,
-    /// so the caller disconnects and finds the scanner again.
-    pub async fn reboot_now(&self) {
-        let _ = self.cgi_once(&RevopointCgiEndpoints::system_cmd_query("sync")).await;
-        let _ = tokio::time::timeout(Duration::from_secs(3), self.cgi_once(&RevopointCgiEndpoints::system_cmd_query("reboot"))).await;
+    /// Sends `sync` and `reboot` and returns at once. An error when the scanner did not take them:
+    /// `sync` must be answered; `reboot` may stay unanswered or lose the connection, because the
+    /// link goes away while the scanner restarts, but "busy" or a refusal means that it runs on.
+    /// Over USB the camera disappears for ~12 s and comes back as a new device, so the caller
+    /// disconnects and finds the scanner again.
+    pub async fn reboot_now(&self) -> Result<(), DriverError> {
+        self.cgi(&RevopointCgiEndpoints::system_cmd_query("sync")).await?;
+        let reboot = RevopointCgiEndpoints::system_cmd_query("reboot");
+        for _ in 0..20 {
+            match tokio::time::timeout(Duration::from_secs(3), self.cgi_once(&reboot)).await {
+                Ok(Ok(None)) => tokio::time::sleep(Duration::from_millis(400)).await,
+                Ok(Err(e @ DriverError::Protocol(_))) => return Err(e),
+                Ok(Ok(Some(_))) | Ok(Err(_)) | Err(_) => return Ok(()),
+            }
+        }
+        Err(DriverError::DeviceBusy)
+    }
+}
+
+/// Pause after a DSP message over HTTP: back-to-back exposure writes have stalled the stream.
+const PREISP_PAUSE: Duration = Duration::from_millis(40);
+
+/// Pause before a message that failed is sent again.
+const RETRY_PAUSE: Duration = Duration::from_millis(400);
+
+/// What the CGI said about a DSP message: `return: 0` means that the shell command ran.
+fn preisp_reply(args: &str, body: &str) -> Result<(), DriverError> {
+    if body.replace(' ', "").contains("\"return\":0") {
+        Ok(())
+    } else {
+        Err(DriverError::Protocol(format!("rk_preisp '{args}' -> {body}")))
+    }
+}
+
+/// Tries until it works or `limit` is over; each try gets the time that is left.
+async fn retry_for<F, Fut>(limit: Duration, mut attempt: F) -> Result<(), DriverError>
+where
+    F: FnMut(Duration) -> Fut,
+    Fut: std::future::Future<Output = Result<(), DriverError>>,
+{
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let result = attempt(deadline.saturating_duration_since(tokio::time::Instant::now())).await;
+        if result.is_ok() || deadline.saturating_duration_since(tokio::time::Instant::now()) < 2 * RETRY_PAUSE {
+            return result;
+        }
+        tokio::time::sleep(RETRY_PAUSE).await;
     }
 }
 

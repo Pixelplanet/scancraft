@@ -60,10 +60,15 @@ impl<C: XuChannel> UsbShell<C> {
     /// One command block (shorter than [`BLOCK`]): a HID report when a [`CommandSink`] is set,
     /// else a NUL-padded selector-7 SET.
     fn send_block(&self, text: &str) -> io::Result<()> {
+        self.send_block_within(text, None)
+    }
+
+    fn send_block_within(&self, text: &str, limit: Option<Duration>) -> io::Result<()> {
         let block = pad(text)?;
-        match &self.commands {
-            Some(c) => c.send(text),
-            None => self.channel.set(7, &block),
+        match (&self.commands, limit) {
+            (Some(c), Some(limit)) => c.send_within(text, limit),
+            (Some(c), None) => c.send(text),
+            (None, _) => self.channel.set(7, &block),
         }
     }
 
@@ -71,17 +76,24 @@ impl<C: XuChannel> UsbShell<C> {
     /// to selector 7; longer ones are written to a script in pieces and run with `sh`. The device
     /// executes each block asynchronously, so this returns before the command finished.
     pub fn command(&self, text: &str) -> io::Result<()> {
+        self.command_within(text, None)
+    }
+
+    /// [`Self::command`]; a command of one block is given up after `limit` where the route can
+    /// ([`CommandSink::send_within`]).
+    pub fn command_within(&self, text: &str, limit: Option<Duration>) -> io::Result<()> {
         if text.contains('\0') {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "command contains a NUL byte"));
         }
         let _guard = self.mu.lock().map_err(|_| io::Error::other("USB channel mutex poisoned"))?;
+        if text.len() < BLOCK {
+            return self.send_block_within(text, limit);
+        }
         self.command_locked(text)
     }
 
+    /// A command longer than one block.
     fn command_locked(&self, text: &str) -> io::Result<()> {
-        if text.len() < BLOCK {
-            return self.send_block(text);
-        }
         // A script file unique to this command: the device runs each block asynchronously, so two
         // long commands sharing one script would truncate and rewrite it after the first `sh` had
         // been launched, and the first command would run a mixed or truncated script as root. The

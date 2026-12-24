@@ -707,7 +707,8 @@ mod tests {
         s.windows(4).any(|w| text.contains(&w.iter().collect::<String>()))
     }
 
-    const SECRET_SSID: &str = "Qx7NetworkKz9";
+    /// (No word in it: a log line of a test running next to these must not hold a part by chance.)
+    const SECRET_SSID: &str = "Qx7Nq5vTw4Kz9";
     const SECRET_PW: &str = "Zq9Xw7VrPassWd42";
 
     /// A scanner that answers every query with success, except one that holds part of `secret`:
