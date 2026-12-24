@@ -4134,7 +4134,7 @@ impl ScanCraftApp {
         if !self.can_edit() || !self.has_geometry() || self.refuse_unfinished(None) {
             return;
         }
-        self.record(self.snapshot("Clear Session"));
+        self.record(self.snapshot("Clear All"));
         self.passes.clear();
         self.pending_final.clear();
         self.last_capture = None;

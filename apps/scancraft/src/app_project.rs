@@ -1554,8 +1554,8 @@ impl ScanCraftApp {
                 return JobResult::Failed("The merge produced no points".into());
             }
             let mut message = format!(
-                "Merged {} passes · {} points ({} outweighed by more accurate passes, {} isolated, {} outliers removed) in {:.1} s",
-                inputs.len(),
+                "Merged {} · {} points ({} outweighed by more accurate passes, {} isolated, {} outliers removed) in {:.1} s",
+                if inputs.len() == 1 { "1 pass".to_string() } else { format!("{} passes", inputs.len()) },
                 thousands(r.points.len()),
                 thousands(r.outweighed),
                 thousands(r.isolated),
@@ -1758,7 +1758,11 @@ impl ScanCraftApp {
     /// [`Self::save_project`]; `overwrite`: save even over a version someone else saved (the
     /// conflict question's Save Anyway).
     pub(crate) fn save_project_with(&mut self, target: PathBuf, overwrite: bool) {
-        if self.tool_blocked(Tool::SaveProject).is_some() || target.as_os_str().is_empty() {
+        if let Some(why) = self.tool_blocked(Tool::SaveProject) {
+            self.save_refused(format!("Not saved: {}{}", why[..1].to_lowercase(), &why[1..]));
+            return;
+        }
+        if target.as_os_str().is_empty() {
             self.save_refused("Enter a folder or bundle file for the project".into());
             return;
         }

@@ -220,6 +220,12 @@ impl ScanCraftApp {
         (!parts.is_empty()).then(|| (format!("Left out: {}", parts.join(", ")), out.iter().any(|o| o.1)))
     }
 
+    /// The passes `m` was made from, by name; one that is gone is a "deleted pass".
+    pub fn merged_from(&self, m: &crate::model::MergedLayer) -> String {
+        let name = |id: &u32| self.passes.iter().find(|p| p.id == *id).map_or("deleted pass", |p| p.name.as_str());
+        m.passes.iter().map(name).collect::<Vec<_>>().join(", ")
+    }
+
     /// Make Solid takes the passes, so what Clean deleted from the merged model comes back.
     pub fn solid_ignores_cleaning(&self) -> bool {
         self.merged.as_ref().is_some_and(|m| m.cleaned) && self.solid_input_label().is_some()

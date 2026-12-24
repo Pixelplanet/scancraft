@@ -554,7 +554,7 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         }
         if let Some(m) = &app.merged {
             let count = thousands(m.layer.len());
-            let tip = format!("{}\nFrom {}", m.summary, m.passes.iter().map(|id| format!("Pass {id}")).collect::<Vec<_>>().join(", "));
+            let tip = format!("{}\nFrom {}", m.summary, app.merged_from(m));
             let r = kit::tree_row(
                 ui,
                 egui::Id::new("row_merged"),
@@ -1406,8 +1406,8 @@ fn proposal_rows(app: &ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
 
 fn isolate_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
-    let source = app.working_source();
     let Some(o) = &app.object_picking else { return };
+    let source = app.target_name(o.target);
     kit::row(ui, "Input", |ui| kit::value_field(ui, &format!("{source} · {} points", thousands(o.input.len())), true));
     if let Some(note) = app.plane_scope_note("Isolate Object") {
         kit::status_line(ui, &note, t.warning);
@@ -2307,7 +2307,7 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         Node::Merged => {
             let Some(m) = &app.merged else { return };
             kit::row(ui, "Points", |ui| kit::value_text(ui, &thousands(m.layer.len()), false));
-            let from = m.passes.iter().filter_map(|id| app.passes.iter().find(|p| p.id == *id)).map(|p| p.name.clone()).collect::<Vec<_>>().join(", ");
+            let from = app.merged_from(m);
             kit::row(ui, "From", |ui| kit::value_text(ui, &from, false));
             kit::note(ui, &m.summary);
         }
@@ -2532,6 +2532,12 @@ pub(crate) fn offsets_card_for_test(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 #[cfg(test)]
 pub(crate) fn tool_form_for_test(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: crate::model::Tool) {
     tool_body(app, ui, tool);
+}
+
+/// The browser's tree, drawn headless.
+#[cfg(test)]
+pub(crate) fn tree_for_test(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
+    tree(app, ui);
 }
 
 /// The selected pass's rows, drawn headless for layout tests.

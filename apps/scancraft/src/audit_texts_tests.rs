@@ -721,3 +721,52 @@ fn grey_buttons_of_the_ai_cards_say_why() {
     missing.extend(silent(&mut app, tool, &[("  <  ", "Propagating: wait or cancel")]));
     assert!(missing.is_empty(), "{missing:#?}");
 }
+
+// ------------------------------------------------------------------ rank 14: labels
+
+#[test]
+fn isolate_object_names_the_pass_it_works_on() {
+    let text = card(&mut isolating(), Tool::IsolateObject);
+    assert!(text.contains("Input | Lid, top · "), "{text}");
+}
+
+#[test]
+fn a_refused_save_gives_the_real_reason() {
+    let dir = temp_dir("refused-save");
+    let mut app = app();
+    let refused = |app: &mut ScanCraftApp, target: std::path::PathBuf| {
+        app.save_project_with(target, false);
+        app.status.clone()
+    };
+    assert_eq!(refused(&mut app, dir.join("p")), "Not saved: nothing to save yet");
+    add_pass(&mut app, 1, AlignState::Reference);
+    app.busy = Some("Merging passes".into());
+    assert_eq!(refused(&mut app, dir.join("p")), "Not saved: another operation is running");
+    app.busy = None;
+    app.capture = Capture::Running;
+    assert_eq!(refused(&mut app, dir.join("p")), "Not saved: stop the capture first");
+    app.capture = Capture::Idle;
+    assert_eq!(refused(&mut app, std::path::PathBuf::new()), "Enter a folder or bundle file for the project");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_merged_model_names_its_passes_and_counts_one_right() {
+    let mut app = merged_and_meshed(&[]);
+    app.selection = Some(Node::Merged);
+    app.passes.retain(|p| p.id != 2);
+    let text = painted(&mut app, |a, ui| crate::ui_panels::selection_for_test(a, ui)).join(" | ");
+    assert!(text.contains("From | Scan 1, deleted pass, Scan 3"), "{text}");
+    // NEW-API-BEGIN
+    app.passes[0].name = "Lid, top".into();
+    let tip = tooltip(&mut app, "Merged model", crate::ui_panels::tree_for_test);
+    assert!(tip.contains("From Lid, top, deleted pass, Scan 3"), "{tip}");
+    // NEW-API-END
+    let mut app = self::app();
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    app.merge_passes();
+    finish_job(&mut app);
+    assert!(app.status.starts_with("Merged 1 pass · "), "{}", app.status);
+    app.clear_session();
+    assert_eq!(app.history.undo_label(), Some("Clear All"));
+}
