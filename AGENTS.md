@@ -1005,3 +1005,12 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   quit during a recovery deleted the recordings (the app goes on working while its window waits for the
   scanner); a setting of a later version stood in for the one the run used; Near and Far on the card of a
   laser pass. State without the isolation: `26700979`.
+- 2026-12-24 (agent pool, branch `agent/j-20261224-135444-eb86`) — **Track Again second-review fixes**
+  (TA-1..TA-7 + second-reader findings; report `docs/reports/2026-12-23-track-again.md` "Second review"):
+  masks, gates and histories looked up by device time, not by a counted frame number (TA-1, high: live
+  frame numbers and replay packet counts differ by 17-87 on real recordings); the old tracker counted in
+  the undo history's memory (TA-2); a waiting result asked about before closing a tab or the program
+  (TA-5); a changed Near/Far applied per session, only the moved limit (TA-6); a second run's card says
+  it starts from the recording's settings (TA-7); the Pass finished strip shows one run's numbers after
+  Replace (SR-1); a refusal no longer points to a deleted source pass (SR-2). TA-3/TA-4 were already fixed
+  on the joint branch. Each fix has a test that fails without it.

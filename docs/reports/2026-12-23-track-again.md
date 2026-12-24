@@ -242,3 +242,24 @@ the cross line recording with three destroyed packet headers and 40 damaged plac
 
 Found on the way: a compressed colour recording of the scanner that breaks off in the middle was taken for
 its end. It now counts as damaged (tested in `counts_the_frames_of_a_scanner_recording_…`).
+
+## Second review
+
+A second review (2026-12-24, with a second reader tracing each finding both ways) reported seven findings
+(TA-1 to TA-7) and three more of its own. All were checked in the code; all hold except TA-3 and TA-4,
+which the joint branch had already fixed. Fixed on 2026-12-24 on branch `agent/j-20261224-135444-eb86`:
+
+| # | Finding | What was done | Test that fails without it |
+| --- | --- | --- | --- |
+| TA-1 (high) | Live object masks were put on the wrong frames when a real scanner's recording was tracked again: live_mask.bin names frames by the live frame number, the replay counts every decoded packet, and no step converted one into the other (measured difference 17-20 on Hybrid, 84-87 on laser recordings) | All mask, gate, basis, pose-history and depth-history lookups in replay.rs now key by device time (`frame.timestamp_ms`). A new `LiveFrameMap` maps live frame number to device time from tracking.csv rows and the masks' own `timestamp_ms`, with constant-offset interpolation for unnumbered frames. Sessions that cannot be mapped run unmasked and the card says so, with only Keep Both offered | `track_again_finds_masks_by_device_time_when_live_and_replay_frame_numbers_differ` |
+| TA-2 (medium) | After Replace the undo step kept the whole old tracker in memory, uncounted; the 2 GiB history limit never saw it | `Snapshot::blocks` now includes the tracker (Arc address + estimated bytes from its keyframes), so shared trackers count once and the limit works | `track_again_replace_counts_the_old_tracker_in_the_history_memory` |
+| TA-3 (medium) | Undo of Track Again also took away a scan continued after Replace | Already fixed on the joint branch: `record_capture` at ScanStarted records an undo step | `a_history_of_captures_and_track_again_brings_every_state_back` (existing) |
+| TA-4 (medium) | A deleted pass was offered as "scanned but never saved" at every open, and Recover brought it back | Already fixed on the joint branch: deleted pass ids are kept in the project file (`DELETED_PASSES_FIELD`) | `a_recover_taken_back_leaves_the_recording_never_saved_and_a_deleted_pass_is_deleted` (existing) |
+| TA-5 (low) | Closing the tab or the program dropped a waiting Track Again result without a question | `request_close_tab` and the quit check ask when `track_again_waits()` is true, for the active and parked tabs | `track_again_waiting_result_asks_before_closing_the_tab_or_the_program` |
+| TA-6 (low) | A changed Near or Far applied to all sessions, but the card showed only the first session's window | Only the limit the user moved is overridden, per session (`Options::window_moved`); the card says when the sessions were recorded at different limits | `track_again_changed_window_applies_only_the_moved_limit_per_session` |
+| TA-7 (low) | A second Track Again started from the first recording's settings, not from those the pass has now | The card names the pass's current settings (from the `tracked_again` note) and says this run starts from the recording's | `track_again_second_run_says_it_starts_from_the_recordings_settings` |
+| SR-1 (medium) | After Replace the "Pass finished" strip mixed two runs: FRAMES was the new run's, the lost count the live record's | The lost count comes from `old_counts`, which takes `tracked_again` into account | `pass_finished_strip_after_replace_shows_one_runs_numbers` |
+| SR-2 (low) | After Keep Both + deleting the old pass, the refusal still said "use Track Again there", pointing to a pass that is gone | `recordings_dir` checks that the source pass still exists and says how to get the recording back; `delete_pass` invalidates the cached refusal | `track_again_refusal_after_the_source_pass_was_deleted_says_how_to_get_it_back` |
+| SR-3 (medium) | Undo after Replace also removed a NEW pass scanned since | Same cause and fix as TA-3 (already on the joint branch) | covered by the TA-3 test |
+
+**Tests.** Each fix was undone once and the named test failed; see the commit messages on the branch.
