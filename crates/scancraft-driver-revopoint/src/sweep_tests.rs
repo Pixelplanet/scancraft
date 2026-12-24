@@ -201,7 +201,7 @@ fn run(link: Link, op: Op, fault: Option<(When, Fault)>) -> (Outcome, usize) {
     (Outcome { op, link, fault, took: (took, end_took), ok: result.is_ok(), end_ok: end.is_ok(), lit, wrong }, requests)
 }
 
-fn sweep(links: &[Link], faults: impl Fn(Link) -> Vec<Fault>, take: impl Fn(&When) -> bool, at_once: usize) -> Vec<Outcome> {
+fn sweep(links: &[Link], faults: impl Fn(Link) -> Vec<Fault>, take: impl Fn(Link, Op, &When) -> bool, at_once: usize) -> Vec<Outcome> {
     let mut cases = Vec::new();
     let mut outcomes = Vec::new();
     // Without a fault first: how many requests each call makes.
@@ -215,7 +215,7 @@ fn sweep(links: &[Link], faults: impl Fn(Link) -> Vec<Fault>, take: impl Fn(&Whe
         outcomes.push(outcome);
         for fault in faults(link) {
             let whens = (0..requests.max(1)).flat_map(|i| [When::Nth(i), When::From(i)]);
-            cases.extend(whens.filter(&take).map(|when| (link, op, when, fault)));
+            cases.extend(whens.filter(|when| take(link, op, when)).map(|when| (link, op, when, fault)));
         }
     }
     let queue = std::sync::Mutex::new(cases.into_iter());
@@ -264,9 +264,13 @@ fn judge(outcomes: &[Outcome]) {
 }
 
 /// One failure at every request of every call, and a scanner that is gone from the first one on.
+/// (Over USB a start is a start: only the scan's, which has the more requests.)
 #[test]
 fn every_request_may_fail() {
-    judge(&sweep(&[Link::Wifi, Link::Usb], |_| vec![Fault::Fails], |when| matches!(when, When::Nth(_) | When::From(0)), 64));
+    judge(&sweep(&[Link::Wifi, Link::Usb], |_| vec![Fault::Fails], |link, op, when| match when {
+        When::Nth(_) => link == Link::Wifi || !matches!(op, Op::StartPreview | Op::PreviewToScan),
+        when => *when == When::From(0),
+    }, 64));
 }
 
 /// All of it (some minutes): `cargo test --release -p scancraft-driver-revopoint --lib -- --ignored
@@ -275,5 +279,5 @@ fn every_request_may_fail() {
 #[ignore = "takes minutes; prints the report's table"]
 fn the_whole_sweep() {
     let late = Fault::Late(Duration::from_millis(2500));
-    judge(&sweep(&[Link::Wifi, Link::Usb], |link| if link == Link::Usb { vec![Fault::Fails, Fault::Hangs] } else { vec![Fault::Fails, Fault::Refused, Fault::Busy, Fault::Hangs, late] }, |_| true, 40));
+    judge(&sweep(&[Link::Wifi, Link::Usb], |link| if link == Link::Usb { vec![Fault::Fails, Fault::Hangs] } else { vec![Fault::Fails, Fault::Refused, Fault::Busy, Fault::Hangs, late] }, |_, _, _| true, 40));
 }

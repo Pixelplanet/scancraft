@@ -1222,7 +1222,8 @@ mod scanner_tests {
     const QUITS: [Act; 2] = [Act::QuitDuringPreviewStart, Act::QuitDuringCapture];
     const FAULTS: [Fault; 5] = [Fault::Fails, Fault::Refused, Fault::Busy, Fault::Hangs, Fault::Late(Duration::from_millis(2500))];
 
-    fn sweep(acts: &[Act], faults: &[Fault], take: impl Fn(&When) -> bool, at_once: usize) {
+    /// `gone`: only a scanner that fails from the first request on, else every request in turn.
+    fn sweep(acts: &[Act], faults: &[Fault], gone: bool, at_once: usize) {
         let mut cases = Vec::new();
         // How many requests each action makes when nothing goes wrong.
         let normal: Vec<usize> = std::thread::scope(|s| {
@@ -1233,19 +1234,23 @@ mod scanner_tests {
                     requests
                 })
             };
+            if gone {
+                return vec![1; acts.len()];
+            }
             let runs: Vec<_> = acts.iter().map(|act| run(*act)).collect();
             runs.into_iter().map(|r| r.join().expect("a case without a fault")).collect()
         });
         for (act, requests) in acts.iter().copied().zip(normal) {
             // (What a quit sends is not counted: the requests of the start or stop it meets.)
             let requests = match act {
+                _ if gone => 1,
                 Act::QuitDuringPreviewStart => 28,
                 Act::QuitDuringCapture => 5,
                 _ => requests.max(1),
             };
             for fault in faults {
                 let whens = (0..requests).flat_map(|i| [When::Nth(i), When::From(i)]);
-                cases.extend(whens.filter(&take).map(|when| (act, when, *fault)));
+                cases.extend(whens.filter(|when| !gone || matches!(when, When::From(_))).map(|when| (act, when, *fault)));
             }
         }
         let total = cases.len();
@@ -1280,7 +1285,7 @@ mod scanner_tests {
     /// and from the first message of a stop on.
     #[test]
     fn whatever_the_user_does_a_scanner_that_is_gone_is_reported() {
-        sweep(&[ACTS.as_slice(), &QUITS].concat(), &[Fault::Fails], |when| *when == When::From(0), 8);
+        sweep(&[ACTS.as_slice(), &QUITS].concat(), &[Fault::Fails], true, 8);
     }
 
     /// All of it (ten minutes, one after the other): `cargo test --release -p scancraft --bin
@@ -1288,13 +1293,13 @@ mod scanner_tests {
     #[test]
     #[ignore = "takes minutes; prints the report's table"]
     fn the_whole_sweep_of_quits() {
-        sweep(&QUITS, &FAULTS, |_| true, 40);
+        sweep(&QUITS, &FAULTS, false, 40);
     }
 
     #[test]
     #[ignore = "takes minutes; prints the report's table"]
     fn the_whole_sweep() {
-        sweep(&ACTS, &FAULTS, |_| true, 40);
+        sweep(&ACTS, &FAULTS, false, 40);
     }
 
     /// Finding 9: with the preview's stop still under way, a logoff found nothing to stop and
