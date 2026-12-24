@@ -29,7 +29,7 @@ pub use detect::{
     compare_rules, detect_markers, detect_markers_traced, keep_line_pieces_switch, line_pieces_env, line_pieces_env_value, DetectionTrace, DetectorConfig, LinePiecesEnv, Marker2D, RejectRule, RejectedCandidate, RuleComparison,
     LINE_PIECES_ENV,
 };
-pub use global::{refine_map, GlobalMarkerSession, RefineReport};
+pub use global::{join_doubles, refine_map, GlobalMarkerSession, RefineReport, JOIN_DIAMETER_RATIO, JOIN_MAX_MM};
 pub use library::{MapOrigin, StoredMarkerMap, MIN_MAP_MARKERS};
 pub use map::{align_marker_sets, MapMarker, MarkerMap, MarkerSet, MarkerSetAlignment, MarkerTag, SharedMarkerMap, TagFilter};
 pub use split::{CarrierRegion, SceneSplit, SplitReport, Zone};
