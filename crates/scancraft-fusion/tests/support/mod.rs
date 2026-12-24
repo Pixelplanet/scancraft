@@ -487,6 +487,7 @@ fn opposite_side_views(vis: Vis, part: Part) -> Vec<View> {
 
 /// A rendered cloud. `points`/`normals` are in the pass frame (after the offset is applied),
 /// `truth`/`truth_normals` in the setup frame (before it).
+#[derive(Clone)]
 pub struct Cloud {
     pub points: Vec<Vec3>,
     pub normals: Vec<Vec3>,
@@ -1155,13 +1156,12 @@ pub fn run_case_scenes(
 /// As [`run_case_scenes`], with a chosen [`SetupConfig`]: one rendered case runs under two
 /// configs for an on/off comparison of a single rule, on identical clouds (same seed).
 /// `remove_setup` always receives the estimated depth-image normals, never the truth normals.
-pub fn run_case_scenes_with_config(
+pub fn render_case_scenes(
     spec: &CaseSpec,
     record_scene: &Scene,
     pass_base_scene: &Scene,
     moved_block: Option<(usize, Vec3)>,
-    cfg: &SetupConfig,
-) -> (Metrics, SetupRemoval) {
+) -> RenderedCase {
     let mut rng = Rng::new(spec.seed.wrapping_mul(7919).wrapping_add(17));
     // A real scanner does not sample an exact grid: jitter the rays and the range, differently
     // for the setup recording and the pass.
@@ -1196,22 +1196,26 @@ pub fn run_case_scenes_with_config(
     }
     let (rot, trans) = offset(spec.off_mm, spec.off_deg);
     apply_offset(&mut pass_cloud, rot, trans);
-    let removal = remove_setup(
-        &pass_cloud.points,
-        Some(&pass_cloud.normals),
-        &setup_cloud.points,
-        Some(&setup_cloud.normals),
-        cfg,
-        None,
-    );
-    let m = evaluate(
-        &pass_cloud,
-        &setup_cloud,
-        &removal,
-        rot,
-        trans,
-        moved_block.map(|(b, _)| b),
-    );
+    RenderedCase { setup: setup_cloud, pass: pass_cloud, rot, trans }
+}
+
+pub struct RenderedCase {
+    pub setup: Cloud,
+    pub pass: Cloud,
+    pub rot: Quat,
+    pub trans: Vec3,
+}
+
+pub fn run_case_scenes_with_config(
+    spec: &CaseSpec,
+    record_scene: &Scene,
+    pass_base_scene: &Scene,
+    moved_block: Option<(usize, Vec3)>,
+    cfg: &SetupConfig,
+) -> (Metrics, SetupRemoval) {
+    let rendered = render_case_scenes(spec, record_scene, pass_base_scene, moved_block);
+    let removal = remove_setup(&rendered.pass.points, Some(&rendered.pass.normals), &rendered.setup.points, Some(&rendered.setup.normals), cfg, None);
+    let m = evaluate(&rendered.pass, &rendered.setup, &removal, rendered.rot, rendered.trans, moved_block.map(|(b, _)| b));
     (m, removal)
 }
 
@@ -1427,4 +1431,60 @@ pub fn correction_error(r: Quat, t: Vec3, rot: Quat, trans: Vec3, setup_cloud: &
         n += 1;
     }
     (rot_err, max_e, if n > 0 { sum / n as f32 } else { 0.0 })
+}
+
+
+
+/// The garbage `poison_cloud` wrote into one entry.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Poison {
+    /// NaN coordinates: an unusable point, never flagged.
+    Nan,
+    /// Infinite coordinates: an unusable point, never flagged.
+    Infinite,
+    /// An exact duplicate of the previous point: a usable point like any other.
+    Duplicate,
+    /// A zero normal: the point is usable, its normal is not.
+    ZeroNormal,
+}
+
+/// Poison every `stride`-th entry of a cloud's points and normals with the garbage a real
+/// capture can carry: NaN and infinite coordinates (unusable points), exact duplicates of the
+/// previous point (a scanner that reports one hit twice), and zero normals. Returns the poisoned
+/// indices with what was written, so the caller can check what the run did with each kind. The
+/// truth arrays are left untouched: they describe the scene, not the measurement.
+pub fn poison_cloud(cloud: &mut Cloud, stride: usize) -> Vec<(usize, Poison)> {
+    let mut poisoned = Vec::new();
+    let n = cloud.len();
+    for i in 0..n {
+        if i % stride != 0 {
+            continue;
+        }
+        let kind = match (i / stride) % 4 {
+            0 => {
+                cloud.points[i] = Vec3::NAN;
+                cloud.normals[i] = Vec3::NAN;
+                Poison::Nan
+            }
+            1 => {
+                cloud.points[i] = Vec3::new(f32::INFINITY, 0.0, f32::NEG_INFINITY);
+                cloud.normals[i] = Vec3::new(f32::INFINITY, 0.0, 0.0);
+                Poison::Infinite
+            }
+            2 => {
+                // An exact duplicate of the previous point, normal included.
+                if i > 0 {
+                    cloud.points[i] = cloud.points[i - 1];
+                    cloud.normals[i] = cloud.normals[i - 1];
+                }
+                Poison::Duplicate
+            }
+            _ => {
+                cloud.normals[i] = Vec3::ZERO;
+                Poison::ZeroNormal
+            }
+        };
+        poisoned.push((i, kind));
+    }
+    poisoned
 }
