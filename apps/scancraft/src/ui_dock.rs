@@ -120,7 +120,8 @@ fn scan(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     }
     let summary = scan_modes::summary(&app.scan_config, app.modes(), app.record_colour().on);
     let blocked = app.start_blocked();
-    let mut info = format!("Depth {:.0}–{:.0} mm · Recording raw: {}", app.settings.min_mm, app.settings.max_mm, if app.prefs.record_raw { "on" } else { "off" });
+    let (near, far) = app.shown_window();
+    let mut info = format!("Depth {near:.0}–{far:.0} mm · Recording raw: {}", if app.prefs.record_raw { "on" } else { "off" });
     if let Some(laser) = crate::ui_panels::laser_summary(app) {
         info = format!("{info} · laser {laser}");
     }

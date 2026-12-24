@@ -991,7 +991,8 @@ pub fn camera_summary(app: &ScanCraftApp) -> String {
         _ => format!("{:.2} ms, gain {}", app.scan_config.depth_exposure_us as f32 / 1000.0, app.scan_config.depth_gain),
     };
     let laser = crate::ui_panels::laser_summary(app).map(|l| format!(" · laser {l}")).unwrap_or_default();
-    format!("{exposure}{laser} · depth {:.0}–{:.0} mm", app.settings.min_mm, app.settings.max_mm)
+    let (near, far) = app.shown_window();
+    format!("{exposure}{laser} · depth {near:.0}–{far:.0} mm")
 }
 
 /// The Scan Setup dialog. Choices apply as they are clicked; Close keeps them.

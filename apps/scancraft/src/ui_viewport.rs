@@ -1633,15 +1633,15 @@ fn draw_feed(app: &mut ScanCraftApp, ui: &mut egui::Ui, slot: Rect, view: crate:
 /// The distance strip: the slim histogram on the Scan stage, else the plain gauge.
 fn draw_distance_strip(app: &ScanCraftApp, ui: &mut egui::Ui, strip: Rect, live: bool) {
     if app.stage == crate::model::Stage::Scan {
-        let range = (app.settings.min_mm, app.settings.max_mm);
+        let range = app.shown_window();
         let empty = crate::distance_histogram::DistanceHistogram::new(&[], range);
         if let Some(histogram) = app.distance_histogram.as_ref().filter(|_| live).or(empty.as_ref()) {
             crate::distance_histogram::show(ui, strip, histogram);
         }
     } else {
         let (range, rec) = match &app.connection {
-            Some(c) => ((app.settings.min_mm, app.settings.max_mm), c.info.recommended_distance_range_mm),
-            None => ((app.settings.min_mm, app.settings.max_mm), (app.settings.min_mm, app.settings.max_mm)),
+            Some(c) => (app.shown_window(), c.info.recommended_distance_range_mm),
+            None => (app.shown_window(), app.shown_window()),
         };
         let distance = app.distance_mm.filter(|_| live);
         kit::distance_gauge(ui, strip, distance, range, rec).on_hover_text("Distance to the surface; the green band is the scanner's recommended range, the track the depth range");

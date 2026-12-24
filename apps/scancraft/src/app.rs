@@ -2078,7 +2078,7 @@ impl ScanCraftApp {
         }
         self.settings.min_mm = lo;
         self.settings.max_mm = hi;
-        if before != (lo, hi) {
+        if before != (lo, hi) && self.fixed_range().is_none() {
             // No Reset: the window follows the mode's distance, there is no earlier value to go back to.
             self.note_setup(&format!("Depth window set to {lo:.0}–{hi:.0} mm for {}.", light.label()), false);
         }
@@ -3422,7 +3422,7 @@ impl ScanCraftApp {
             self.near_hold = u.near_hold;
             self.turntable_state = u.turntable_state;
             self.distance_histogram = crate::distance_histogram::DistanceHistogram::new(
-                &u.distance_samples_mm, u.distance_window_mm.unwrap_or((self.settings.min_mm, self.settings.max_mm)),
+                &u.distance_samples_mm, self.fixed_range().or(u.distance_window_mm).unwrap_or((self.settings.min_mm, self.settings.max_mm)),
             );
             // The newest picture of each feed; only the feeds a card shows are uploaded (below).
             if let Some(img) = u.ir_image {

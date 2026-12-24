@@ -1,7 +1,7 @@
 //! The depth window and the camera settings as they follow the scan mode and the pass: each scan
 //! mode's own window, what New Pass, Same Settings starts with, and where the window counts.
 
-use scancraft_driver::{LightSource, ObjectType};
+use scancraft_driver::{LightSource, ObjectType, TrackingMode};
 
 use super::{Capture, ScanCraftApp};
 use crate::model::ScanPass;
@@ -93,4 +93,34 @@ impl ScanCraftApp {
         (self.settings.min_mm, self.settings.max_mm) = c.window_mm;
         self.camera_from_preset = !c.camera_override && scan_modes::preset(self.scan_config.light, self.scan_config.object).is_some();
     }
+
+    /// The depth range of the scan mode (the running capture's) where Near and Far change nothing:
+    /// the laser lines are measured over their own fixed range, whatever the window says.
+    /// Cross Lines + Color uses the window, for the dots it is tracked by.
+    pub(crate) fn fixed_range(&self) -> Option<(f32, f32)> {
+        let (light, tracking) = self.settings_mode();
+        (crate::scanner_buttons::is_laser_light(light) && tracking != TrackingMode::Color).then(laser_range)
+    }
+
+    /// Near and Far as they count in the scan mode: the fixed range or the depth window.
+    pub(crate) fn shown_window(&self) -> (f32, f32) {
+        self.fixed_range().unwrap_or((self.settings.min_mm, self.settings.max_mm))
+    }
+
+    /// Why Near and Far are grey in the laser modes.
+    pub(crate) fn fixed_range_reason(&self) -> Option<String> {
+        self.fixed_range().map(|(near, far)| format!("The laser modes use a fixed range of {near:.0}–{far:.0} mm"))
+    }
+
+    /// What Near and Far do in Cross Lines + Color.
+    pub(crate) fn dots_window_reason(&self) -> String {
+        let (near, far) = laser_range();
+        format!("Limits the dots the scan is tracked by; the laser lines use a fixed range of {near:.0}–{far:.0} mm")
+    }
+}
+
+/// The range the laser line source measures in (`scancraft_laser`; it is given no window).
+fn laser_range() -> (f32, f32) {
+    let p = scancraft_laser::LaserParams::default();
+    (p.z_min, p.z_max)
 }

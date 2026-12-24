@@ -2397,14 +2397,28 @@ pub fn camera_controls_with(app: &mut ScanCraftApp, ui: &mut egui::Ui, lock_line
             laser_rows(app, ui, target);
         }
         if live && lock_line {
-            let text = format!("Depth window: {:.0}–{:.0} mm (locked during capture)", app.settings.min_mm, app.settings.max_mm);
-            let r = kit::note_with_tip(ui, &text, "The depth window (Near and Far) is set before capturing; stop to change it.");
+            let (near, far) = app.shown_window();
+            let text = format!("Depth window: {near:.0}–{far:.0} mm (locked during capture)");
+            let why = app.fixed_range_reason().unwrap_or_else(|| "The depth window (Near and Far) is set before capturing; stop to change it.".into());
+            let r = kit::note_with_tip(ui, &text, &why);
             line = Some(r.rect);
+        } else if let (Some((mut near, mut far)), Some(why)) = (app.fixed_range(), app.fixed_range_reason()) {
+            // The laser lines take no window: the sliders show the range they really have.
+            ui.add_enabled_ui(false, |ui| {
+                kit::slider_row(ui, "Near", &mut near, 50.0..=600.0, 0, "mm").on_disabled_hover_text(why.as_str());
+                kit::slider_row(ui, "Far", &mut far, 100.0..=1500.0, 0, "mm").on_disabled_hover_text(why.as_str());
+            });
         } else {
+        // Cross Lines + Color: the lines have their fixed range, the window is the dots'.
+        let dots = laser_light.then(|| app.dots_window_reason());
         ui.add_enabled_ui(!live, |ui| {
             let s = &mut app.settings;
-            kit::slider_row(ui, "Near", &mut s.min_mm, 50.0..=600.0, 0, "mm").on_disabled_hover_text("Set the depth range before capturing");
-            kit::slider_row(ui, "Far", &mut s.max_mm, 100.0..=1500.0, 0, "mm").on_disabled_hover_text("Set the depth range before capturing");
+            for (label, value, range) in [("Near", &mut s.min_mm, 50.0..=600.0), ("Far", &mut s.max_mm, 100.0..=1500.0)] {
+                let r = kit::slider_row(ui, label, value, range, 0, "mm").on_disabled_hover_text("Set the depth range before capturing");
+                if let Some(dots) = &dots {
+                    r.on_hover_text(dots.as_str());
+                }
+            }
             if s.max_mm < s.min_mm + 20.0 {
                 s.max_mm = s.min_mm + 20.0;
             }

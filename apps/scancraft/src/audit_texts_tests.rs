@@ -519,3 +519,44 @@ fn a_pass_that_waits_for_its_marker_map_says_so_in_every_scan_mode() {
     // NEW-API-END
     app.shutdown();
 }
+
+// ------------------------------------------------------------------ rank 10: Near and Far
+
+#[test]
+fn near_and_far_show_the_fixed_range_of_the_laser_modes() {
+    use scancraft_driver::{LightSource::*, TrackingMode::*};
+    let mut app = pop4_app();
+    app.stage = Stage::Scan;
+    for light in [CrossLines, SingleLine] {
+        app.setup_notice = None;
+        pick_light(&mut app, light);
+        assert_eq!(app.scan_config.tracking, Marker);
+        assert_eq!(window(&app), (200.0, 350.0), "the settings themselves are as before");
+        let notice = app.setup_notice.as_ref().map(|n| n.text.clone()).unwrap_or_default();
+        assert!(!notice.contains("Depth window"), "{notice}");
+        let camera = camera_control_texts(&mut app).into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" | ");
+        assert!(camera.contains("Near | 150 mm") && camera.contains("Far | 450 mm"), "{camera}");
+        let why = tooltip(&mut app, "450 mm", |a, ui| crate::ui_panels::camera_controls(a, ui));
+        assert!(why.contains("The laser modes use a fixed range of 150–450 mm"), "{why}");
+        let dock = dock_text_in(&mut app, &fonts_ctx(), 700.0, 300.0);
+        assert!(dock.contains("Depth 150–450 mm"), "{dock}");
+        assert!(crate::ui_setup::camera_summary(&app).ends_with("depth 150–450 mm"));
+        app.capture = Capture::Running;
+        let line = painted(&mut app, |a, ui| { crate::ui_panels::camera_controls_with(a, ui, true); }).join(" | ");
+        assert!(line.contains("Depth window: 150–450 mm (locked during capture)"), "{line}");
+        app.capture = Capture::Idle;
+    }
+    // Cross Lines + Color uses the window for its dots: the sliders stay and say so.
+    pick_light(&mut app, CrossLines);
+    app.set_mode_choice(Choice { tracking: Color, ..app.mode_choice() });
+    let camera = camera_control_texts(&mut app).into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" | ");
+    assert!(camera.contains("Near | 200 mm") && camera.contains("Far | 350 mm"), "{camera}");
+    let why = tooltip(&mut app, "350 mm", |a, ui| crate::ui_panels::camera_controls(a, ui));
+    assert!(why.contains("Limits the dots the scan is tracked by") && why.contains("150–450 mm"), "{why}");
+}
+
+fn fonts_ctx() -> egui::Context {
+    let ctx = egui::Context::default();
+    scancraft_ui::fonts::install(&ctx);
+    ctx
+}
