@@ -86,6 +86,19 @@ something does — usable in a check. A third run adds a column (C is the run un
 Two runs of the same commit must compare clean; if they do not, the evaluation is not
 deterministic enough to judge a change by, and that is worth a look before anything else.
 
+Two options for judging a change (they can be combined):
+
+- `--worse` lists only what got worse, by a direction per metric (tolerance 0.005 mm for lengths,
+  0.001 for shares, 1 % for areas, none for counts such as failed features, probes, components,
+  genus or boundary loops). A number whose direction is not known counts as worse when it differs.
+  The relief, stray and hole scenes are named even when they are clean. Exit code 1 if anything is
+  listed.
+- `--common` compares only what both runs have (scenes or numbers one of them lacks are ignored, and
+  so are the totals over all scenes, which a new scene changes). Use it when a commit adds scenes
+  or numbers. A mesh that one run tried and did not get is listed as "not built" all the same.
+
+`python3 tools/eval/test_compare.py` tests both.
+
 The raw tool outputs compare the same way, field by field, ignoring times and the job count:
 `python tools/eval/same_results.py A/synth_eval/results.json B/synth_eval/results.json` (this is
 what proves `--jobs 1` and `--jobs auto` measure the same things).
@@ -97,10 +110,10 @@ what proves `--jobs 1` and `--jobs auto` measure the same things).
 same job count: use `--jobs 1` when the question is speed. For correctness numbers any job count
 is fine, and `--jobs auto` (the default) is what a chain should use.
 
-`--jobs auto` sizes N from the CPUs and the free memory: a scene's process peaks at about
-600 MB (measured with `/usr/bin/time -v` on the 33-scene set; the heaviest is `shell_two_pass`
-at 414 MB), 1 GB is kept free, so a 6-CPU / 14 GB sandbox runs 6 scenes at once and a 6-CPU /
-4 GB one 5. On a machine without `/proc/meminfo` (Windows) the count is the CPU count.
+`--jobs auto` sizes N from the CPUs and the free memory: a scene's process peaks at
+up to 670 MB (the heaviest is `own_laser_shell` at 592-672 MB, then `shell_two_pass` at 414 MB); 800 MB
+per scene and 1 GB besides are kept free, so a 6-CPU / 14 GB sandbox runs 6 scenes at once and a
+6-CPU / 4 GB one 3. On a machine without `/proc/meminfo` (Windows) the count is the CPU count.
 
 The gains are modest because a scene is itself multi-threaded (Rayon): on the 6-CPU / 13 GB
 sandbox of 2026-11-30 the 33 scenes took 192 s with `--jobs 1` and 166 s with `--jobs auto` with

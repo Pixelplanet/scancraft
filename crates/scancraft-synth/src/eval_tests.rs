@@ -32,7 +32,7 @@ use crate::write::{generate, Options};
 /// harness runs them on different threads at the same time: a folder keyed by the scene name
 /// and the process id alone was written and removed by both ("Truncated file: PLY … file too
 /// short"). The counter in the name keeps every run's folder to itself.
-fn tmp_dir(name: &str) -> PathBuf {
+pub(crate) fn tmp_dir(name: &str) -> PathBuf {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -54,17 +54,17 @@ fn every_scene_run_gets_its_own_folder() {
 }
 
 /// Eight views on a ring 48° up plus one from above (as the catalogue's `above`).
-fn above(center: DVec3) -> Vec<View> {
+pub(crate) fn above(center: DVec3) -> Vec<View> {
     let mut v = ring_views(center, 150.0, 168.0, 8, 22.5);
     v.push(view(center + DVec3::new(8.0, 5.0, 228.0), center));
     v
 }
 
-fn hit_down(part: &Shape, x: f64, y: f64) -> DVec3 {
+pub(crate) fn hit_down(part: &Shape, x: f64, y: f64) -> DVec3 {
     crate::scenes::hit(part, DVec3::new(x, y, 400.0), -DVec3::Z)
 }
 
-fn marker_feature(s: &Sticker) -> Feature {
+pub(crate) fn marker_feature(s: &Sticker) -> Feature {
     let c = crate::sdf::v3(s.center);
     let n = crate::sdf::v3(s.normal);
     Feature {
@@ -76,22 +76,27 @@ fn marker_feature(s: &Sticker) -> Feature {
     }
 }
 
-fn scene(name: &str, part: Shape, bounds: [[f64; 3]; 2], stickers: Vec<Sticker>, passes: Vec<PassSpec>, mut features: Vec<Feature>) -> Scene {
+pub(crate) fn scene(name: &str, part: Shape, bounds: [[f64; 3]; 2], stickers: Vec<Sticker>, passes: Vec<PassSpec>, mut features: Vec<Feature>) -> Scene {
     let mut all: Vec<Feature> = stickers.iter().filter(|s| s.on_table_of_pass.is_none()).map(marker_feature).collect();
     all.append(&mut features);
     Scene { name: name.into(), description: name.into(), seed: 7, part, bounds, stickers, passes, features: all, truth_cell_mm: 0.3, tags: Vec::new() }
 }
 
 /// Runs a scene through the generator's files and the app's pipeline.
-fn run(scene: &Scene, options: &RunOptions) -> SceneResult {
-    let dir = tmp_dir(&scene.name);
-    generate(scene, &dir, &Options::default()).expect("generate");
-    let (res, _, _) = run_scene_dir(&dir.join(&scene.name), options).expect("run");
-    let _ = std::fs::remove_dir_all(&dir);
-    res
+pub(crate) fn run(scene: &Scene, options: &RunOptions) -> SceneResult {
+    run_outputs(scene, options).0
 }
 
-fn feat<'a>(m: &'a MeshEval, id: &str) -> &'a FeatureEval {
+/// [`run`], and the meshes.
+pub(crate) fn run_outputs(scene: &Scene, options: &RunOptions) -> (SceneResult, crate::run::Outputs) {
+    let dir = tmp_dir(&scene.name);
+    generate(scene, &dir, &Options::default()).expect("generate");
+    let (res, _, out) = run_scene_dir(&dir.join(&scene.name), options).expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    (res, out.expect("the meshes"))
+}
+
+pub(crate) fn feat<'a>(m: &'a MeshEval, id: &str) -> &'a FeatureEval {
     m.features.iter().find(|f| f.id == id).unwrap_or_else(|| panic!("no feature {id}"))
 }
 
@@ -99,7 +104,7 @@ fn num(f: &FeatureEval, key: &str) -> f64 {
     f.metrics.get(key).and_then(|v| v.as_f64()).unwrap_or_else(|| panic!("{}: no {key} in {:?}", f.id, f.metrics))
 }
 
-fn print(res: &SceneResult) {
+pub(crate) fn print(res: &SceneResult) {
     for m in &res.evals {
         eprintln!("{} {}: {}", res.scene, m.mesh, crate::eval::summary_line(m));
         for f in &m.features {
@@ -317,6 +322,19 @@ const CATALOGUE_LIMITS: &[(&str, usize, usize, usize, usize)] = &[
     ("flat_two_pass_tilt", 7, 6, 39, 49),
     ("flat_vents", 8, 11, 75, 90),
     ("grazing_cylinder_r30", 2, 4, 40, 30),
+    // Added 2026-12-23 (ScanCraft's own scan noise, after the mesher's noise fixes).
+    ("own_ff_box", 6, 5, 12, 15),
+    ("own_ff_dome", 5, 6, 78, 71),
+    ("own_ff_plate", 6, 8, 68, 60),
+    ("own_ff_shell", 11, 13, 94, 95),
+    // `_fine` and `_strays` added 2026-12-24 (review of the mesher's fixes for own recordings).
+    ("own_ff_box_fine", 6, 6, 8, 10),
+    ("own_ff_dome_fine", 9, 10, 66, 48),
+    ("own_laser_box", 6, 6, 16, 16),
+    ("own_laser_dome", 8, 2, 71, 88),
+    ("own_laser_dome_strays", 8, 9, 77, 63),
+    ("own_laser_plate", 8, 8, 61, 60),
+    ("own_laser_shell", 13, 12, 92, 87),
     ("perforated_grille", 3, 2, 137, 181),
     ("plate_screws_bosses_ribs", 8, 7, 61, 64),
     ("relief_fine", 5, 5, 33, 34),

@@ -232,7 +232,8 @@ impl Proposal {
 }
 
 /// Per point of `points`: mean distance to its `k` nearest neighbours above mean + `sigma` sd
-/// over all points (Merge's statistical outlier step, `scancraft_align::merge`).
+/// over all points. This is the plain limit of Merge's statistical outlier step
+/// (`scancraft_align::merge`); Merge also keeps the points of sparse faces, which needs normals.
 pub fn outlier_flags(points: &[Vec3], k: usize, sigma: f32) -> Vec<bool> {
     if points.len() <= k + 1 {
         return vec![false; points.len()];

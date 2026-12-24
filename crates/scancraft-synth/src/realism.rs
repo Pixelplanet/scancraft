@@ -306,6 +306,117 @@ pub fn measure(points: &[DVec3], normals: &[DVec3], markers: &[(DVec3, DVec3)], 
     }
 }
 
+/// How rough a cloud is across its surface ([`patch_spread`]).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PatchSpread {
+    /// Patches measured (points sampled that had enough neighbours).
+    pub patches: usize,
+    /// Median over the patches of the standard deviation along the patch normal.
+    pub std_mm: f64,
+    /// Median over the patches of the p5-p95 range along the patch normal.
+    pub p5_p95_mm: f64,
+    /// Share of the sampled points with a same-facing point at least [`LAYER_MM`] above or below
+    /// them within [`LAYER_LATERAL_MM`] across.
+    pub layered_share: f64,
+}
+
+/// Radius across a patch, and its half height along the normal.
+pub const PATCH_RADIUS_MM: f64 = 1.0;
+pub const PATCH_HALF_HEIGHT_MM: f64 = 3.0;
+/// Radius over which the stored normals are averaged to the patch normal.
+pub const PATCH_NORMAL_RADIUS_MM: f64 = 3.0;
+/// Points a patch needs (a 0.5 mm cloud has about 10).
+pub const PATCH_MIN_POINTS: usize = 6;
+pub const LAYER_MM: f64 = 0.3;
+pub const LAYER_LATERAL_MM: f64 = 0.5;
+
+/// Value at quantile `q` of a sorted list, linearly interpolated.
+fn quantile(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let x = q * (sorted.len() - 1) as f64;
+    let (i, f) = (x.floor() as usize, x.fract());
+    sorted[i] + (sorted[(i + 1).min(sorted.len() - 1)] - sorted[i]) * f
+}
+
+/// The spread of `points` along the surface normal in patches of 1 mm radius, on up to `samples`
+/// points that `pick` accepts (leave out stickers and the neighbourhood of edges there: both are
+/// spread that is not noise). Definition, per sampled point p:
+///
+/// - normal: the mean of the stored `normals` of the points within 3 mm facing the same way as p's;
+/// - patch: the points facing the same way within 1 mm of p across that normal and 3 mm along it,
+///   at least 6 (p included);
+/// - std (about the patch's own mean) and the p5-p95 range (interpolated) of their positions along
+///   the normal.
+///
+/// Reported are the medians over the patches. Unlike [`measure`] no patch is left out for being
+/// rough, and nothing is fitted: tilt and curvature inside a patch count (0.008 mm at R 60).
+pub fn patch_spread(points: &[DVec3], normals: &[DVec3], samples: usize, pick: impl Fn(usize) -> bool + Sync) -> PatchSpread {
+    let n = points.len();
+    if n == 0 {
+        return PatchSpread::default();
+    }
+    let grid = Grid::new(points, 1.0);
+    let mut rng = Rng::new(0x5350_5244);
+    let tries: Vec<usize> = (0..3 * samples).map(|_| (rng.uniform() * n as f64) as usize % n).collect();
+    let picks: Vec<usize> = tries.into_par_iter().filter(|&i| pick(i)).collect::<Vec<_>>().into_iter().take(samples).collect();
+    let found: Vec<(Option<(f64, f64)>, bool)> = picks
+        .par_iter()
+        .map(|&i| {
+            let (p, own) = (points[i], normals[i]);
+            let near = grid.within(p, PATCH_NORMAL_RADIUS_MM.max(PATCH_RADIUS_MM.hypot(PATCH_HALF_HEIGHT_MM)));
+            let same = |j: u32| normals[j as usize].dot(own) > 0.0;
+            let normal: DVec3 = near.iter().filter(|&&j| same(j) && points[j as usize].distance(p) <= PATCH_NORMAL_RADIUS_MM).map(|&j| normals[j as usize]).sum();
+            let normal = normal.normalize_or(own);
+            let mut heights = Vec::new();
+            let mut layered = false;
+            for &j in near.iter().filter(|&&j| normals[j as usize].dot(normal) > 0.0) {
+                let d = points[j as usize] - p;
+                let along = d.dot(normal);
+                let across = (d - normal * along).length();
+                if across <= PATCH_RADIUS_MM && along.abs() <= PATCH_HALF_HEIGHT_MM {
+                    heights.push(along);
+                    layered |= across <= LAYER_LATERAL_MM && along.abs() >= LAYER_MM;
+                }
+            }
+            if heights.len() < PATCH_MIN_POINTS {
+                return (None, layered);
+            }
+            let mean = heights.iter().sum::<f64>() / heights.len() as f64;
+            let std = (heights.iter().map(|h| (h - mean).powi(2)).sum::<f64>() / heights.len() as f64).sqrt();
+            heights.sort_by(f64::total_cmp);
+            (Some((std, quantile(&heights, 0.95) - quantile(&heights, 0.05))), layered)
+        })
+        .collect();
+    let mut std: Vec<f64> = found.iter().filter_map(|f| f.0).map(|f| f.0).collect();
+    let mut range: Vec<f64> = found.iter().filter_map(|f| f.0).map(|f| f.1).collect();
+    std.sort_by(f64::total_cmp);
+    range.sort_by(f64::total_cmp);
+    PatchSpread {
+        patches: std.len(),
+        std_mm: r3(quantile(&std, 0.5)),
+        p5_p95_mm: r3(quantile(&range, 0.5)),
+        layered_share: r3(found.iter().filter(|f| f.1).count() as f64 / found.len().max(1) as f64),
+    }
+}
+
+/// Whether the true surface at `p` is smooth (no edge) within `reach` mm: the true normals on two
+/// rings round it stay within 15 degrees of its own.
+pub fn smooth_around(part: &crate::sdf::Shape, p: DVec3, reach: f64) -> bool {
+    let sdf = |q: DVec3| part.sdf(q);
+    let p = crate::sdf::project_to_surface(sdf, p);
+    let n = part.normal(p);
+    let (u, v) = n.any_orthonormal_pair();
+    [0.5 * reach, reach].iter().all(|r| {
+        (0..12).all(|k| {
+            let a = k as f64 / 12.0 * std::f64::consts::TAU;
+            let q = crate::sdf::project_to_surface(sdf, p + (u * a.cos() + v * a.sin()) * *r);
+            q.distance(p) < 1.2 * *r && part.normal(q).dot(n) > 0.966
+        })
+    })
+}
+
 /// A one-line summary.
 pub fn summary(r: &Realism) -> String {
     format!(

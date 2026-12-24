@@ -3,17 +3,18 @@
 //! grazing incidence and is correlated in space, with hatching and grazing streaks; coverage
 //! lost past a maximum incidence angle; normals from each view's depth image (as a scanner makes
 //! them, without the true surface); the views fused into one cloud by blue-noise thinning at the
-//! pass's spacing; then the pass's faults (losses on the stickers' rings, marker cut-outs,
-//! dropout, laser strays, offset and pose error).
+//! pass's spacing (or, for a pass captured as ScanCraft does it ([`crate::scene::CaptureSpec`]),
+//! many frames with pose errors of their own fused into running means); then the pass's faults
+//! (losses on the stickers' rings, marker cut-outs, dropout, laser strays, offset and pose error).
 
 use std::collections::HashMap;
 
-use glam::DVec3;
+use glam::{DQuat, DVec3};
 use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::rng::{mix, value_noise, Rng};
-use crate::scene::{NoiseModel, NormalMode, PassSpec, Scene, Sticker};
+use crate::scene::{FrameModel, NoiseModel, NormalMode, PassSpec, Scene, Sticker};
 use crate::sdf::{sdf_normal, v3, Rigid};
 
 /// What a scanned point lies on.
@@ -263,64 +264,82 @@ fn fit_normal(pts: &[DVec3], ray: DVec3) -> Option<DVec3> {
     Some(if n.dot(-ray) < 0.0 { -n } else { n })
 }
 
-/// Scans pass `pass` of `scene`.
-pub fn scan_pass(scene: &Scene, pass_index: usize) -> PassScan {
+/// The depth image of one view: a pinhole at the view's eye whose field covers the pass's box.
+struct ViewImage {
+    nx: usize,
+    ny: usize,
+    /// Angular pitch of the rays (tangent units).
+    pitch: f64,
+    /// None: no surface; Some(None): seen too obliquely (lost); Some(Some(hit)).
+    cells: Vec<Option<Option<Hit>>>,
+}
+
+/// Casts the rays of view `vi`. `measure(hit point, cosine, random numbers)` gives the depth
+/// error along the ray of the fused point and that of a single frame.
+fn cast_view(scene: &Scene, pass_index: usize, vi: usize, min_spacing: f64, f: &(impl Fn(DVec3) -> f64 + Sync), measure: &(impl Fn(DVec3, f64, &mut Rng) -> (f64, f64) + Sync)) -> ViewImage {
     let pass = &scene.passes[pass_index];
-    let f = pass_sdf(scene, pass_index);
+    let view = &pass.views[vi];
     let (lo, hi) = march_box(scene, pass_index);
-    let min_spacing = pass.density.iter().map(|r| r.spacing_mm).fold(pass.spacing_mm, f64::min);
     let cos_max = pass.max_incidence_deg.to_radians().cos();
     let thin_from = (pass.max_incidence_deg - 6.0).to_radians().cos();
+    let eye = v3(view.eye);
+    let target = v3(view.target);
+    let forward = (target - eye).normalize();
+    let hint = if forward.z.abs() > 0.95 { DVec3::Y } else { DVec3::Z };
+    let right = forward.cross(hint).normalize();
+    let up = right.cross(forward);
+    let (mut tx0, mut tx1, mut ty0, mut ty1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+    for k in 0..8 {
+        let c = DVec3::new(if k & 1 == 0 { lo.x } else { hi.x }, if k & 2 == 0 { lo.y } else { hi.y }, if k & 4 == 0 { lo.z } else { hi.z });
+        let v = c - eye;
+        let z = v.dot(forward).max(1.0);
+        tx0 = tx0.min(v.dot(right) / z);
+        tx1 = tx1.max(v.dot(right) / z);
+        ty0 = ty0.min(v.dot(up) / z);
+        ty1 = ty1.max(v.dot(up) / z);
+    }
+    let pitch = 0.7 * min_spacing / (target - eye).length();
+    let nx = ((tx1 - tx0) / pitch).ceil() as usize + 1;
+    let ny = ((ty1 - ty0) / pitch).ceil() as usize + 1;
+    let cells: Vec<Option<Option<Hit>>> = (0..ny)
+        .into_par_iter()
+        .flat_map_iter(|iy| {
+            (0..nx).map(move |ix| {
+                let d = (forward + right * (tx0 + ix as f64 * pitch) + up * (ty0 + iy as f64 * pitch)).normalize();
+                let (t0, t1) = ray_box(eye, d, lo, hi)?;
+                let t = march(f, eye, d, t0, t1)?;
+                let p = eye + d * t;
+                let n = sdf_normal(f, p);
+                let cos = -d.dot(n);
+                let mut rng = Rng::for_parts(&[scene.seed, pass_index as u64, vi as u64, (iy * nx + ix) as u64]);
+                if cos < cos_max || (cos < thin_from && rng.uniform() > (cos - cos_max) / (thin_from - cos_max)) {
+                    return Some(None);
+                }
+                let kind = classify(scene, pass_index, p);
+                let (e, frame) = measure(p, cos, &mut rng);
+                Some(Some(Hit { true_pos: p, true_normal: n, ray: d, cos, pos: p + d * e, t: t + e, frame_pos: p + d * frame, normal: n, view: vi as u16, kind }))
+            })
+        })
+        .collect();
+    ViewImage { nx, ny, pitch, cells }
+}
+
+/// Every view's depth image once, thinned to one point per spacing (the Revo-like passes).
+fn fuse_views(scene: &Scene, pass_index: usize, stats: &mut PassStats) -> Fused {
+    let pass = &scene.passes[pass_index];
+    let f = pass_sdf(scene, pass_index);
+    let min_spacing = pass.density.iter().map(|r| r.spacing_mm).fold(pass.spacing_mm, f64::min);
     let noise = NoiseField::new(scene.seed, pass_index, &pass.noise);
-    let mut stats = PassStats::default();
+    let measure = |p: DVec3, cos: f64, rng: &mut Rng| {
+        let e = noise.depth_error(pass, p, cos, rng.gauss());
+        (e, e + pass.noise.frame_noise_mm / cos.max(0.15).powf(pass.grazing_noise) * rng.gauss())
+    };
 
     // 1. Rays of every view, as a depth image per view; normals from that image.
     let mut hits: Vec<Hit> = Vec::new();
-    for (vi, view) in pass.views.iter().enumerate() {
-        let eye = v3(view.eye);
-        let target = v3(view.target);
-        let forward = (target - eye).normalize();
-        let hint = if forward.z.abs() > 0.95 { DVec3::Y } else { DVec3::Z };
-        let right = forward.cross(hint).normalize();
-        let up = right.cross(forward);
-        let (mut tx0, mut tx1, mut ty0, mut ty1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
-        for k in 0..8 {
-            let c = DVec3::new(if k & 1 == 0 { lo.x } else { hi.x }, if k & 2 == 0 { lo.y } else { hi.y }, if k & 4 == 0 { lo.z } else { hi.z });
-            let v = c - eye;
-            let z = v.dot(forward).max(1.0);
-            tx0 = tx0.min(v.dot(right) / z);
-            tx1 = tx1.max(v.dot(right) / z);
-            ty0 = ty0.min(v.dot(up) / z);
-            ty1 = ty1.max(v.dot(up) / z);
-        }
-        let pitch = 0.7 * min_spacing / (target - eye).length();
-        let nx = ((tx1 - tx0) / pitch).ceil() as usize + 1;
-        let ny = ((ty1 - ty0) / pitch).ceil() as usize + 1;
+    for vi in 0..pass.views.len() {
+        let ViewImage { nx, ny, pitch, cells: image } = cast_view(scene, pass_index, vi, min_spacing, &f, &measure);
         stats.rays += nx * ny;
-        // None: no surface; Some(None): seen too obliquely (lost); Some(Some(hit)).
-        let image: Vec<Option<Option<Hit>>> = (0..ny)
-            .into_par_iter()
-            .flat_map_iter(|iy| {
-                let f = &f;
-                let noise = &noise;
-                (0..nx).map(move |ix| {
-                    let d = (forward + right * (tx0 + ix as f64 * pitch) + up * (ty0 + iy as f64 * pitch)).normalize();
-                    let (t0, t1) = ray_box(eye, d, lo, hi)?;
-                    let t = march(f, eye, d, t0, t1)?;
-                    let p = eye + d * t;
-                    let n = sdf_normal(f, p);
-                    let cos = -d.dot(n);
-                    let mut rng = Rng::for_parts(&[scene.seed, pass_index as u64, vi as u64, (iy * nx + ix) as u64]);
-                    if cos < cos_max || (cos < thin_from && rng.uniform() > (cos - cos_max) / (thin_from - cos_max)) {
-                        return Some(None);
-                    }
-                    let kind = classify(scene, pass_index, p);
-                    let e = noise.depth_error(pass, p, cos, rng.gauss());
-                    let frame = e + pass.noise.frame_noise_mm / cos.max(0.15).powf(pass.grazing_noise) * rng.gauss();
-                    Some(Some(Hit { true_pos: p, true_normal: n, ray: d, cos, pos: p + d * e, t: t + e, frame_pos: p + d * frame, normal: n, view: vi as u16, kind }))
-                })
-            })
-            .collect();
         stats.lost_grazing += image.iter().filter(|c| matches!(c, Some(None))).count();
         if pass.normals == NormalMode::DepthImage {
             let w = pass.normal_window.max(1) as i64;
@@ -418,11 +437,212 @@ pub fn scan_pass(scene: &Scene, pass_index: usize) -> PassScan {
     }
     let mut kept: Vec<(usize, u32)> = accepted.iter().map(|a| (a.0 as usize, a.1)).chain(duplicates.iter().map(|&k| (k as usize, 1))).collect();
     kept.sort_unstable();
-    stats.fused = kept.len();
+    kept.into_iter().map(|(k, count)| (hits[k], count)).collect()
+}
 
-    let mut points: Vec<ScanPoint> = Vec::with_capacity(kept.len());
-    for (k, count) in kept {
-        let h = hits[k];
+/// Pose errors of a pass's frames (rotation about `centre`, then a translation), with the mean over
+/// the pass taken out.
+fn frame_poses(seed: u64, pass_index: usize, frames: usize, model: &FrameModel) -> Vec<(DQuat, DVec3)> {
+    let mut raw: Vec<(DVec3, DVec3)> = (0..frames)
+        .map(|k| {
+            let mut rng = Rng::for_parts(&[seed, pass_index as u64, 0xf4a3e, k as u64]);
+            let mut v = |s: f64| DVec3::new(rng.gauss(), rng.gauss(), rng.gauss()) * s;
+            (v(model.rotation_deg.to_radians()), v(model.translation_mm))
+        })
+        .collect();
+    let n = frames.max(1) as f64;
+    let mean = raw.iter().fold((DVec3::ZERO, DVec3::ZERO), |m, r| (m.0 + r.0 / n, m.1 + r.1 / n));
+    for r in &mut raw {
+        *r = (r.0 - mean.0, r.1 - mean.1);
+    }
+    raw.into_iter().map(|(r, t)| (DQuat::from_scaled_axis(r), t)).collect()
+}
+
+/// A fused point of a captured pass.
+struct Surfel {
+    pos: DVec3,
+    normal_sum: DVec3,
+    normal: DVec3,
+    count: u32,
+    /// The hit it was made from: its true position, normal and kind.
+    first: Hit,
+}
+
+/// The surfels of a pass on a hash grid.
+struct SurfelMap {
+    surfels: Vec<Surfel>,
+    grid: HashMap<(i64, i64, i64), Vec<u32>>,
+    cell: f64,
+    pitch: f64,
+    merge_normal: f64,
+}
+
+impl SurfelMap {
+    fn new(pitch: f64, merge_normal: f64) -> Self {
+        SurfelMap { surfels: Vec::new(), grid: HashMap::new(), cell: pitch.hypot(merge_normal), pitch, merge_normal }
+    }
+
+    fn key(&self, p: DVec3) -> (i64, i64, i64) {
+        let c = (p / self.cell).floor();
+        (c.x as i64, c.y as i64, c.z as i64)
+    }
+
+    /// Adds an observation to the nearest surfel that takes it, or makes a new one.
+    fn add(&mut self, pos: DVec3, normal: DVec3, hit: &Hit) {
+        let k = self.key(pos);
+        let mut best: Option<(f64, u32)> = None;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    for &i in self.grid.get(&(k.0 + dx, k.1 + dy, k.2 + dz)).into_iter().flatten() {
+                        let s = &self.surfels[i as usize];
+                        let d = pos - s.pos;
+                        let d2 = d.length_squared();
+                        if best.is_some_and(|b| d2 >= b.0) || s.normal.dot(normal) <= 0.5 {
+                            continue;
+                        }
+                        let along = d.dot(s.normal);
+                        if along.abs() < self.merge_normal && d2 - along * along < self.pitch * self.pitch {
+                            best = Some((d2, i));
+                        }
+                    }
+                }
+            }
+        }
+        let Some((_, i)) = best else {
+            self.grid.entry(k).or_default().push(self.surfels.len() as u32);
+            self.surfels.push(Surfel { pos, normal_sum: normal, normal, count: 1, first: *hit });
+            return;
+        };
+        let s = &mut self.surfels[i as usize];
+        let before = s.pos;
+        s.count += 1;
+        s.pos += (pos - s.pos) / f64::from(s.count);
+        s.normal_sum += normal;
+        s.normal = s.normal_sum.normalize_or(s.normal);
+        let after = s.pos;
+        let (a, b) = (self.key(before), self.key(after));
+        if a != b {
+            if let Some(l) = self.grid.get_mut(&a) {
+                l.retain(|j| *j != i);
+            }
+            self.grid.entry(b).or_default().push(i);
+        }
+    }
+}
+
+/// Many frames from every view, each with its own pose error, fused into running means
+/// ([`FrameModel`]). The rays of a view are cast once; its frames are made from those hits one after
+/// another.
+fn fuse_frames(scene: &Scene, pass_index: usize, model: &FrameModel, stats: &mut PassStats) -> Fused {
+    let pass = &scene.passes[pass_index];
+    let f = pass_sdf(scene, pass_index);
+    let centre = 0.5 * (v3(scene.bounds[0]) + v3(scene.bounds[1]));
+    let grazing = |cos: f64| 1.0 / cos.max(0.15).powf(pass.grazing_noise);
+    let per_view = model.per_view as usize;
+    let poses = frame_poses(scene.seed, pass_index, per_view * pass.views.len(), model);
+    let mut map = SurfelMap::new(pass.spacing_mm, model.merge_normal_mm);
+    let locked_model = NoiseModel { correlated_share: 1.0, correlation_mm: model.locked_correlation_mm, hatch_mm: 0.0, hatch_period_mm: 1.0, frame_noise_mm: 0.0 };
+    for vi in 0..pass.views.len() {
+        // The part of the depth error that every frame of this view shares.
+        let locked = NoiseField::new(mix(&[scene.seed, 0x10c_4ed, vi as u64]), pass_index, &locked_model);
+        let measure = |p: DVec3, cos: f64, _: &mut Rng| {
+            let e = model.locked_mm * grazing(cos) * locked.field(p) + pass.depth_bias_mm;
+            (e, e)
+        };
+        let ViewImage { nx, ny, pitch, cells } = cast_view(scene, pass_index, vi, pass.spacing_mm, &f, &measure);
+        stats.rays += nx * ny;
+        stats.lost_grazing += cells.iter().filter(|c| matches!(c, Some(None))).count();
+        let image: Vec<Option<Hit>> = cells.into_iter().map(Option::flatten).collect();
+        stats.hits += image.iter().flatten().count();
+        // The normal's window, in pixels at the target distance.
+        let window = (model.normal_radius_mm / (0.7 * pass.spacing_mm)).round().max(1.0) as i64;
+        for k in 0..per_view {
+            let frame = vi * per_view + k;
+            // The distance each pixel measures in this frame (NaN: no surface).
+            let depth: Vec<f64> = image
+                .par_iter()
+                .enumerate()
+                .map(|(i, h)| match h {
+                    Some(h) => {
+                        let mut rng = Rng::for_parts(&[scene.seed, pass_index as u64, 0x3417e, frame as u64, i as u64]);
+                        h.t + model.white_mm * grazing(h.cos) * rng.gauss()
+                    }
+                    None => f64::NAN,
+                })
+                .collect();
+            // The point a pixel measured: along its ray, from the eye.
+            let eye = v3(pass.views[vi].eye);
+            let (rot, shift) = poses[frame];
+            // The lines of successive frames spread evenly (golden ratio).
+            let step = (frame as f64 * 0.618_033_988_749_895).fract();
+            let lit = |p: DVec3| {
+                model.lines.as_ref().is_none_or(|l| {
+                    l.families.iter().any(|fam| {
+                        let t = v3(fam.normal).normalize().dot(p) / fam.spacing_mm + fam.phase + step;
+                        (t - t.round()).abs() * fam.spacing_mm < 0.5 * l.width_mm
+                    })
+                })
+            };
+            let seen: Vec<Option<(DVec3, DVec3)>> = (0..image.len())
+                .into_par_iter()
+                .map(|i| {
+                    let h = image[i].as_ref()?;
+                    if !lit(h.true_pos) {
+                        return None;
+                    }
+                    let (ix, iy) = ((i % nx) as i64, (i / nx) as i64);
+                    // Not across a depth jump, as for the single depth images.
+                    let jump = 0.8 + 3.0 * pitch * h.t;
+                    let mut pts = Vec::with_capacity(((2 * window + 1) * (2 * window + 1)) as usize);
+                    for dy in -window..=window {
+                        for dx in -window..=window {
+                            let (x, y) = (ix + dx, iy + dy);
+                            if dx * dx + dy * dy > window * window || x < 0 || y < 0 || x >= nx as i64 || y >= ny as i64 {
+                                continue;
+                            }
+                            let j = y as usize * nx + x as usize;
+                            if let Some(q) = image[j].as_ref().filter(|_| (depth[j] - depth[i]).abs() < jump) {
+                                pts.push(eye + q.ray * depth[j]);
+                            }
+                        }
+                    }
+                    let normal = fit_normal(&pts, h.ray).unwrap_or(-h.ray);
+                    let at = eye + h.ray * depth[i];
+                    Some((centre + rot * (at - centre) + shift, rot * normal))
+                })
+                .collect();
+            for (h, s) in image.iter().zip(seen) {
+                if let (Some(h), Some((pos, normal))) = (h, s) {
+                    map.add(pos, normal, h);
+                }
+            }
+        }
+    }
+    stats.hits += stats.lost_grazing;
+    map.surfels
+        .into_iter()
+        .filter(|s| s.count >= model.min_observations)
+        .map(|s| (Hit { pos: s.pos, normal: s.normal, ..s.first }, s.count))
+        .collect()
+}
+
+/// What the views of a pass were fused into: a hit per point (its `pos` and `normal` as measured)
+/// and how many observations it stands for.
+type Fused = Vec<(Hit, u32)>;
+
+/// Scans pass `pass` of `scene`.
+pub fn scan_pass(scene: &Scene, pass_index: usize) -> PassScan {
+    let pass = &scene.passes[pass_index];
+    let mut stats = PassStats::default();
+    let fused = match &pass.capture {
+        Some(capture) => fuse_frames(scene, pass_index, &capture.frames, &mut stats),
+        None => fuse_views(scene, pass_index, &mut stats),
+    };
+    stats.fused = fused.len();
+
+    let mut points: Vec<ScanPoint> = Vec::with_capacity(fused.len());
+    for (h, count) in fused {
         if !pass.clip.iter().all(|r| r.contains(h.true_pos)) {
             stats.clipped += 1;
             continue;
@@ -437,7 +657,6 @@ pub fn scan_pass(scene: &Scene, pass_index: usize) -> PassScan {
         let normal = if pass.normals == NormalMode::True { h.true_normal } else { h.normal };
         points.push(ScanPoint { pos: h.pos, normal, true_pos: h.true_pos, true_normal: h.true_normal, ray: h.ray, cos: h.cos, hits: count, kind: h.kind });
     }
-    drop(hits);
 
     // 3. The markers the scanner software would list (it saw the dot), before any loss on them.
     let listed = list_markers(scene, pass_index, &points);

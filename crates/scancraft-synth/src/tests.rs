@@ -405,3 +405,111 @@ fn plane_cut_and_the_import_isolation_keep_the_flat_plate() {
         assert!(kept as f64 >= 0.97 * above as f64 && clutter == 0, "shift {shift}: {kept} of {above} part points, {clutter} table and clutter points");
     }
 }
+
+// ------------------------------------------------------------------- passes ScanCraft captured
+
+/// Patch spread of the part's points away from stickers and edges.
+fn spread_of(s: &Scene, pass: usize) -> (crate::realism::PatchSpread, crate::scan::PassScan) {
+    let scan = scan_pass(s, pass);
+    let part: Vec<_> = scan.points.iter().filter(|p| p.kind == PointKind::Part).collect();
+    let pos: Vec<DVec3> = part.iter().map(|p| p.pos).collect();
+    let nrm: Vec<DVec3> = part.iter().map(|p| p.normal).collect();
+    let clear = |k: usize| {
+        let p = part[k].true_pos;
+        s.stickers.iter().all(|m| p.distance(v3(m.center)) > m.site_radius() + 1.0) && crate::realism::smooth_around(&s.part, p, 3.0)
+    };
+    (crate::realism::patch_spread(&pos, &nrm, 1500, clear), scan)
+}
+
+/// The same pass without what its frames disagree by: white noise only.
+fn quiet(s: &Scene) -> crate::realism::PatchSpread {
+    let mut s = s.clone();
+    let f = &mut s.passes[0].capture.as_mut().unwrap().frames;
+    (f.translation_mm, f.rotation_deg, f.locked_mm) = (0.0, 0.0, 0.0);
+    spread_of(&s, 0).0
+}
+
+/// Mean error along the true normal and median normal error (degrees) of the part's points.
+fn part_errors(scan: &crate::scan::PassScan) -> (f64, f64) {
+    let part: Vec<_> = scan.points.iter().filter(|p| p.kind == PointKind::Part).collect();
+    let mean = part.iter().map(|p| (p.pos - p.true_pos).dot(p.true_normal)).sum::<f64>() / part.len() as f64;
+    let mut off: Vec<f64> = part.iter().map(|p| p.normal.dot(p.true_normal).clamp(-1.0, 1.0).acos().to_degrees()).collect();
+    off.sort_by(f64::total_cmp);
+    (mean, off[off.len() / 2])
+}
+
+/// The laser class: patch std "about 0.1 mm" (the task's assumption; only an accuracy of about
+/// 0.1 mm is published).
+#[test]
+fn captured_laser_passes_are_as_rough_as_scancraft_s_own() {
+    let s = scene("own_laser_dome", 1.0);
+    let ((r, scan), q) = rayon::join(|| spread_of(&s, 0), || quiet(&s));
+    let (mean, off) = part_errors(&scan);
+    eprintln!("laser {r:?}, white noise only {q:?}, mean {mean:.4} mm, normals {off:.1} deg");
+    assert!((0.08..=0.12).contains(&r.std_mm), "{r:?}");
+    assert!(q.std_mm < 0.3 * r.std_mm, "the frame and view errors make the spread: {q:?}");
+    assert!(mean.abs() < 0.02 && off < 15.0, "the truth is a fair reference: mean {mean} mm, normals {off} deg");
+    // The Revo-like passes are far smoother.
+    let (r, _) = spread_of(&scene("dome_r60_markers", 1.0), 0);
+    assert!(r.std_mm < 0.05, "{r:?}");
+}
+
+/// Full-field HD + Marker, docs/reports/2026-12-11-ff-marker-quality.md: patch std 0.21-0.26 mm,
+/// p5-p95 0.58-0.71 mm.
+#[test]
+fn captured_full_field_passes_are_as_rough_as_scancraft_s_own() {
+    let s = scene("own_ff_dome", 1.0);
+    let ((r, scan), q) = rayon::join(|| spread_of(&s, 0), || quiet(&s));
+    let (mean, off) = part_errors(&scan);
+    eprintln!("full field {r:?}, white noise only {q:?}, mean {mean:.4} mm, normals {off:.1} deg");
+    assert!((0.20..=0.27).contains(&r.std_mm) && (0.55..=0.75).contains(&r.p5_p95_mm), "{r:?}");
+    assert!(q.std_mm < 0.5 * r.std_mm, "{q:?}");
+    assert!(mean.abs() < 0.02 && off < 15.0, "mean {mean} mm, normals {off} deg");
+}
+
+#[test]
+fn captured_passes_are_deterministic_and_keep_their_observation_counts() {
+    let s = scene("own_laser_plate", 3.0);
+    let (a, b) = (scan_pass(&s, 0), scan_pass(&s, 0));
+    assert!(a.points.len() > 1000);
+    assert_eq!(a.points.len(), b.points.len());
+    assert!(a.points.iter().zip(&b.points).all(|(p, q)| p.pos == q.pos && p.normal == q.normal && p.hits == q.hits));
+    let least = s.passes[0].capture.as_ref().unwrap().frames.min_observations;
+    assert!(a.points.iter().all(|p| p.hits >= least) && a.points.iter().any(|p| p.hits > least));
+
+    let out = temp_dir("captured");
+    let g = generate(&s, &out, &WriteOptions { reference_mesh: false }).unwrap();
+    let passes = crate::app_pipeline::load_passes(&g.dir, &Truth::load(&g.dir).unwrap()).unwrap();
+    assert_eq!(passes[0].capture, s.passes[0].capture);
+    assert!(passes[0].points.iter().zip(&a.points).all(|(p, q)| p.confidence == q.hits as f32));
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn a_pass_without_a_capture_says_nothing_about_it() {
+    // The old scenes' truth.json stays as it was.
+    for name in scenes::names() {
+        let s = scene(name, 1.0);
+        for p in &s.passes {
+            let json = serde_json::to_value(p).unwrap();
+            assert_eq!(json.get("capture").is_some(), name.starts_with("own_"), "{name}");
+        }
+    }
+}
+
+#[test]
+fn own_scenes_have_no_fault_but_the_scan_noise() {
+    for name in scenes::names().into_iter().filter(|n| n.starts_with("own_")) {
+        let s = scene(name, 2.0);
+        assert!(s.features.iter().all(|f| f.kind != "support" && f.params.get("stray_window").is_none()), "{name}");
+        assert!(s.stickers.iter().all(|m| m.on_table_of_pass.is_none()), "{name}");
+        for p in &s.passes {
+            assert_eq!(p.strays.is_some(), name.ends_with("_strays"), "{name}");
+            assert!(p.table.is_none() && p.streaks.is_none() && p.dropout.is_none() && p.density.is_empty(), "{name}");
+            assert!(p.depth_bias_mm == 0.0 && p.offset_mm == [0.0; 3] && p.pose_error == crate::Rigid::IDENTITY, "{name}");
+            // The fusion pitch follows the spacing, so a coarse test scene is coarse throughout.
+            let pitch = f64::from(p.capture.as_ref().unwrap().accuracy.point_pitch_mm());
+            assert!((p.spacing_mm - 2.0 * pitch).abs() < 1e-6, "{name}: {}", p.spacing_mm);
+        }
+    }
+}

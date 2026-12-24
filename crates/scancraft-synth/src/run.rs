@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::app_pipeline::{self as app, PassData};
-use crate::eval::{evaluate, topology, truth_samples, Context, MeshEval, StrayCounts, Topology};
+use crate::eval::{evaluate, outer_samples, topology, truth_samples, Context, MeshEval, StrayCounts, Topology};
+use crate::realism::{patch_spread, smooth_around, PatchSpread};
 use crate::memory::Sampler;
 use crate::write::{Truth, LABEL_STRAY};
 
@@ -38,18 +39,20 @@ pub struct RunOptions {
     pub fault_free: bool,
     /// Reconstruct's support radius in point spacings (the app's "detail"); `None` = the app's.
     pub detail: Option<f32>,
+    /// Not the app: Merge without its statistical outlier filter, to measure what that costs.
+    pub keep_merge_outliers: bool,
 }
 
 impl Default for RunOptions {
     fn default() -> Self {
-        RunOptions { align_check: true, solid: true, whole_scene: false, truth_isolation: false, drop_strays: false, fault_free: false, detail: None }
+        RunOptions { align_check: true, solid: true, whole_scene: false, truth_isolation: false, drop_strays: false, fault_free: false, detail: None, keep_merge_outliers: false }
     }
 }
 
 impl RunOptions {
     /// Options from command-line flags (`--no-align`, `--no-solid`, `--whole-scene`,
     /// `--truth-isolation`, `--drop-strays` (implies `--truth-isolation`), `--fault-free`,
-    /// `--clean-input` = the last three together, `--detail X`).
+    /// `--clean-input` = the last three together, `--detail X`, `--keep-merge-outliers`).
     pub fn from_args(args: &[String]) -> Self {
         let has = |f: &str| args.iter().any(|a| a == f);
         let clean = has("--clean-input");
@@ -69,13 +72,14 @@ impl RunOptions {
             drop_strays: clean || has("--drop-strays"),
             fault_free: clean || has("--fault-free"),
             detail,
+            keep_merge_outliers: has("--keep-merge-outliers"),
         }
     }
 
     /// The flags that give these options back through [`from_args`](Self::from_args).
     pub fn to_args(&self) -> Vec<String> {
         let mut v = Vec::new();
-        for (on, flag) in [(!self.align_check, "--no-align"), (!self.solid, "--no-solid"), (self.whole_scene, "--whole-scene"), (self.truth_isolation, "--truth-isolation"), (self.drop_strays, "--drop-strays"), (self.fault_free, "--fault-free")] {
+        for (on, flag) in [(!self.align_check, "--no-align"), (!self.solid, "--no-solid"), (self.whole_scene, "--whole-scene"), (self.truth_isolation, "--truth-isolation"), (self.drop_strays, "--drop-strays"), (self.fault_free, "--fault-free"), (self.keep_merge_outliers, "--keep-merge-outliers")] {
             if on {
                 v.push(flag.to_string());
             }
@@ -150,11 +154,42 @@ pub struct SceneResult {
     pub solid_detail: Value,
     pub truth_topology: Option<Topology>,
     pub strays: StrayCounts,
+    /// The settings the app chose for the passes (`null` for a scene of imported passes, which
+    /// always runs with `app_pipeline::defaults`).
+    #[serde(default)]
+    pub settings: Value,
+    /// How rough the clouds are where the part is smooth: every pass, the merged cloud and the one
+    /// Reconstruct's preparation leaves.
+    #[serde(default)]
+    pub noise: CloudNoise,
     pub alignment: Vec<AlignCheck>,
     pub peak_mb: Option<f64>,
     pub seconds: f64,
     pub evals: Vec<MeshEval>,
     pub error: Option<String>,
+}
+
+/// [`PatchSpread`] of the clouds a run works on, away from stickers and edges.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CloudNoise {
+    pub passes: Vec<PatchSpread>,
+    pub merged: PatchSpread,
+    pub prepared: PatchSpread,
+}
+
+/// The spread of a cloud (part frame) on up to 1500 points more than 3 mm from an edge and 1 mm
+/// from the site of a sticker, and within 1.5 mm of the part.
+fn spread(truth: &Truth, cloud: &[(Vec3, Vec3)]) -> PatchSpread {
+    let pos: Vec<DVec3> = cloud.iter().map(|p| p.0.as_dvec3()).collect();
+    let normals: Vec<DVec3> = cloud.iter().map(|p| p.1.as_dvec3()).collect();
+    patch_spread(&pos, &normals, 1500, |i| {
+        let p = pos[i];
+        truth.part.sdf(p).abs() < 1.5 && truth.stickers.iter().all(|s| p.distance(crate::sdf::v3(s.sticker.center)) > s.sticker.site_radius() + 1.0) && smooth_around(&truth.part, p, 3.0)
+    })
+}
+
+fn oriented(cloud: &PointCloud) -> Vec<(Vec3, Vec3)> {
+    cloud.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).collect()
 }
 
 impl SceneResult {
@@ -257,9 +292,19 @@ pub fn run_scene(truth: &Truth, passes: &[PassData], reference: &Mesh, import: S
         sampler.mark();
     }
 
+    // Imported passes run with the fixed settings they always had here; captured ones with what the
+    // app chooses for them.
+    let settings = if passes.iter().any(|p| p.capture.is_some()) {
+        let chosen = app::app_settings(passes);
+        res.settings = serde_json::to_value(&chosen).expect("settings");
+        chosen
+    } else {
+        app::AppSettings::imports(passes.len())
+    };
+
     // Merge.
     let t = Instant::now();
-    let merged = app::merge(&placed);
+    let merged = if options.keep_merge_outliers { app::merge_sigma(&placed, &settings, f32::INFINITY) } else { app::merge_with(&placed, &settings) };
     res.merge = Stage { seconds: t.elapsed().as_secs_f64(), peak_mb: sampler.mark() };
     res.merged_points = merged.points.len();
     res.merge_outweighed = merged.outweighed;
@@ -275,7 +320,7 @@ pub fn run_scene(truth: &Truth, passes: &[PassData], reference: &Mesh, import: S
     // Reconstruct.
     let markers = app::listed_markers(&placed);
     let t = Instant::now();
-    let rec = app::reconstruct_with_detail(&merged, &markers, options.detail.unwrap_or(app::defaults::MESH_SMOOTHNESS));
+    let rec = app::reconstruct_with(&merged, &markers, options.detail.unwrap_or(app::defaults::MESH_SMOOTHNESS), &settings);
     res.reconstruct = Stage { seconds: t.elapsed().as_secs_f64(), peak_mb: sampler.mark() };
     res.strays.after_prepare = inside_count(truth, rec.prepared.points.iter().map(|p| Vec3::from(p.position)));
     let pr = &rec.prepare;
@@ -292,7 +337,7 @@ pub fn run_scene(truth: &Truth, passes: &[PassData], reference: &Mesh, import: S
     // Make Solid.
     let solid = if options.solid {
         let t = Instant::now();
-        let s = app::make_solid(&placed);
+        let s = app::make_solid_with(&placed, &settings);
         res.solid = Stage { seconds: t.elapsed().as_secs_f64(), peak_mb: sampler.mark() };
         match s {
             Ok(s) => {
@@ -300,10 +345,10 @@ pub fn run_scene(truth: &Truth, passes: &[PassData], reference: &Mesh, import: S
                 res.strays.solid_dropped = r.dropped_laser_strays;
                 res.solid_detail = serde_json::json!({
                     "markers_listed": r.markers_listed, "markers_detected": r.markers_detected.len(), "marker_sites": r.marker_sites.len(), "sites_faired": r.sites_faired,
-                    "holes_filled": r.holes_filled, "wall_median_mm": r.wall_median_mm,
+                    "holes_filled": r.holes_filled, "wall_median_mm": r.wall_median_mm, "wall_measurements": r.wall_measurements, "scan_noise": r.scan_noise,
                     "dropped_outliers": r.dropped_outliers, "dropped_off_surface": r.dropped_off_surface, "dropped_covered_layers": r.dropped_covered_layers,
                     "dropped_ghosts": r.dropped_ghosts, "dropped_laser_strays": r.dropped_laser_strays, "dropped_rough_layers": r.dropped_rough_layers,
-                    "scan_shifts": r.scan_shifts, "measured_fraction": r.origin_fractions()[0],
+                    "scan_shifts": r.scan_shifts, "scan_corrections": r.scan_corrections.iter().map(|c| serde_json::json!({"scan": c.scan, "mean_shift_mm": c.mean_shift_mm, "bias_mm": c.bias_mm, "rotation_deg": glam::Quat::from_mat3(&c.rotation).angle_between(glam::Quat::IDENTITY).to_degrees(), "rms_before_mm": c.rms_before_mm, "rms_after_mm": c.rms_after_mm})).collect::<Vec<_>>(), "measured_fraction": r.origin_fractions()[0],
                     "marker_outcomes": r.marker_outcomes.iter().map(|o| format!("{} ({:.1}, {:.1}, {:.1}): {} / {}", o.id, o.center.x, o.center.y, o.center.z, o.fill, o.fair.as_ref().map_or("no fairing", |f| f.status.as_str()))).collect::<Vec<_>>(),
                     "stages": r.stages,
                 });
@@ -319,19 +364,27 @@ pub fn run_scene(truth: &Truth, passes: &[PassData], reference: &Mesh, import: S
     };
 
     // Evaluate.
-    let pass_points: Vec<Vec<Vec3>> = passes
+    let scanned: Vec<Vec<(Vec3, Vec3)>> = passes
         .iter()
         .map(|p| {
-            let m = app::to_transform(&p.pass_to_part).to_mat4();
-            p.points.iter().enumerate().filter(|(k, _)| p.labels.as_ref().is_none_or(|l| l[*k] <= 1)).map(|(_, q)| m.transform_point3(Vec3::from(q.position))).collect()
+            let t = app::to_transform(&p.pass_to_part);
+            let m = t.to_mat4();
+            p.points.iter().enumerate().filter(|(k, _)| p.labels.as_ref().is_none_or(|l| l[*k] <= 1)).map(|(_, q)| (m.transform_point3(Vec3::from(q.position)), t.rotation * Vec3::from(q.normal))).collect()
         })
         .collect();
+    let pass_points: Vec<Vec<Vec3>> = scanned.iter().map(|p| p.iter().map(|q| q.0).collect()).collect();
     let samples = truth_samples(truth, reference, 0.5, &pass_points);
+    let merged_points = oriented(&merged);
+    res.noise = CloudNoise { passes: scanned.iter().map(|p| spread(truth, p)).collect(), merged: spread(truth, &merged_points), prepared: spread(truth, &oriented(&rec.prepared)) };
+    // The data's own error is averaged over Reconstruct's plain radius, not over the one it uses
+    // (which grows with the noise): the number belongs to the data, not to the mesher.
+    let around = (options.detail.unwrap_or(app::defaults::MESH_SMOOTHNESS) * rec.point_spacing_mm).max(1.5 * settings.cell_mm);
+    let outer = outer_samples(truth, &samples, &scanned.concat(), &merged_points, f64::from(around));
     res.truth_topology = Some(topology(reference));
     let strays = res.strays.clone();
-    res.evals.push(evaluate("reconstruct", &rec.mesh, &Context { truth, samples: &samples, strays: Some(&strays), solid: false }));
+    res.evals.push(evaluate("reconstruct", &rec.mesh, &Context { truth, samples: &samples, strays: Some(&strays), solid: false, outer: Some(&outer) }));
     if let Some(s) = &solid {
-        res.evals.push(evaluate("solid", s, &Context { truth, samples: &samples, strays: Some(&strays), solid: true }));
+        res.evals.push(evaluate("solid", s, &Context { truth, samples: &samples, strays: Some(&strays), solid: true, outer: Some(&outer) }));
     }
     sampler.mark();
     res.peak_mb = crate::memory::peak_working_set_mb().map(|m| m.round());

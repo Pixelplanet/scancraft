@@ -931,6 +931,34 @@ about a chosen axis (and lets alignment refine from there), for exactly this cas
 See also §4.14 (2026-12-15): the same request, with manual placement, a "two sides of a wall" pair
 tool, point picking and an AI fallback, grouped as help for when automatic alignment fails.
 
+### 2.11 Meshing on real ScanCraft recordings (2026-12-23, reviewed 2026-12-24)
+
+Seven private recordings, the published Revo sets and the synthetic catalogue, `dev`'s mesher against
+the fixes for ScanCraft's own scan noise
+([report](reports/2026-12-23-mesh-own-recordings.md), numbers in its section 9).
+
+- **Fixed:**
+  - Merge's statistical outlier filter (`crates/scancraft-align/src/merge.rs`) keeps faces whose points
+    lie further apart than the rest of the part, whichever way they look and however small their share
+    of the cloud is (`own_laser_box` Reconstruct `lost 1.49 % -> 0.03 %`, `holes 341 -> 51 mm²`).
+  - Reconstruct no longer goes down in pits to laser strays 0.5-1 mm behind a rough surface
+    (`hangs_off_a_sheet` in `crates/scancraft-mesh/src/implicit.rs`).
+  - Reconstruct's support radius follows the noise only up to `MAX_SUPPORT_REACH` = 2.1 times the radius
+    the point spacing asks for; without a limit it flattened a dense, rough Full-field scan.
+- **Still open:**
+  - Merge deletes sparse faces of fewer than about 100 points when the cloud is not sparse in that whole
+    direction, and it now **keeps loose sheets of strays** of that size (nothing in the points tells
+    them from a face): Clean has to remove them. A message that names separate pieces would help.
+  - `apps/scancraft/src/removal.rs::outlier_flags` (Remove Outliers) still has the plain limit without
+    the rule for sparse faces, so on a merged model it marks faces Merge has kept. It needs normals.
+  - Full-field scans in Reconstruct: about 30 pits stay on flat faces, and a fringe less than 1.5 mm wide
+    at open rims has no points under it (`76 -> 370 mm²` of mesh on one scan). Make Solid shows faint
+    outlines on flat faces there; not looked into.
+  - A Full-field scan with little noise has more small pits than with `dev` (over 0.5 mm²: 17 -> 35).
+  - `own_laser_dome_strays`: Make Solid lies 0.03 mm too far in where strays face the way the surface does
+    (0.004 mm out without them).
+  - `scraper` keeps detached turntable/table scraps beside the part in isolation (`comp 6 / 5`).
+
 ## 3. Found by the user in the app
 
 ### 3.1 New Project throws away the open project without asking

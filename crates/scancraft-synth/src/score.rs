@@ -106,12 +106,43 @@ impl MeshIndex {
             .min_by(f64::total_cmp)
     }
 
+    /// Whether triangle `k` faces like `n`: its own (geometric) normal against `n`.
+    fn faces(&self, k: u32, n: DVec3, min_cos: f64) -> bool {
+        let [a, b, c] = self.tris[k as usize];
+        (b - a).cross(c - a).normalize_or_zero().dot(n) > min_cos
+    }
+
+    /// Distance from `p` to the nearest triangle within `max` that faces like the unit vector `n`
+    /// (cosine above `min_cos`): the other face of a thin wall does not count.
+    pub fn nearest_facing(&self, p: DVec3, max: f64, n: DVec3, min_cos: f64) -> Option<f64> {
+        self.candidates(p - DVec3::splat(max), p + DVec3::splat(max))
+            .into_iter()
+            .filter(|&k| self.faces(k, n, min_cos))
+            .map(|k| {
+                let [a, b, c] = self.tris[k as usize];
+                (closest_on_triangle(p, a, b, c) - p).length()
+            })
+            .filter(|d| *d <= max)
+            .min_by(f64::total_cmp)
+    }
+
+    /// [`crossings`](Self::crossings) with the triangles that face like `n` (cosine above
+    /// `min_cos`) only.
+    pub fn crossings_facing(&self, p: DVec3, n: DVec3, range: f64, min_cos: f64) -> Vec<f64> {
+        self.crossings_of(p, n, range, |k| self.faces(k, n, min_cos))
+    }
+
     /// Signed positions t (|t| <= range) where the line p + t n crosses the mesh.
     pub fn crossings(&self, p: DVec3, n: DVec3, range: f64) -> Vec<f64> {
+        self.crossings_of(p, n, range, |_| true)
+    }
+
+    fn crossings_of(&self, p: DVec3, n: DVec3, range: f64, take: impl Fn(u32) -> bool) -> Vec<f64> {
         let (e0, e1) = (p - n * range, p + n * range);
         let mut out: Vec<f64> = self
             .candidates(e0.min(e1), e0.max(e1))
             .into_iter()
+            .filter(|&k| take(k))
             .filter_map(|k| {
                 let [a, b, c] = self.tris[k as usize];
                 let (ab, ac) = (b - a, c - a);
@@ -267,5 +298,10 @@ mod tests {
         let c = index.crossings(DVec3::new(1.0, 1.0, 0.25), DVec3::Z, 2.0);
         assert_eq!(c.len(), 1);
         assert!((c[0] + 0.25).abs() < 1e-9);
+        // It faces +z: seen from below it is the other side.
+        let p = DVec3::new(1.0, 1.0, 0.25);
+        assert_eq!(index.crossings_facing(p, DVec3::Z, 2.0, 0.3).len(), 1);
+        assert!(index.crossings_facing(p, -DVec3::Z, 2.0, 0.3).is_empty());
+        assert!(index.nearest_facing(p, 1.0, DVec3::Z, 0.3).is_some() && index.nearest_facing(p, 1.0, -DVec3::Z, 0.3).is_none());
     }
 }
