@@ -446,6 +446,9 @@ pub struct ReplayTuning<'a> {
     pub config: Option<&'a dyn Fn(&mut ScanConfig)>,
     /// The depth window of every session, instead of the recorded ones.
     pub window: Option<(f32, f32)>,
+    /// With `window`: which of near and far replaces each session's recorded limit (both `false`:
+    /// both do, the plain meaning of `window`). The other limit keeps the session's recorded value.
+    pub window_moved: (bool, bool),
     /// A continued session locates against the markers this run's previous session ended with, not
     /// the recorded seed, which is in the live run's frame.
     pub own_seeds: bool,
@@ -754,7 +757,18 @@ pub(crate) fn replay_log(
             continue;
         };
         let mut config: ScanConfig = s.and_then(|s| serde_json::from_value(s.scan_config.clone()).ok()).unwrap_or_else(|| first_config.clone());
-        let (min_mm, max_mm) = tuning.window.unwrap_or_else(|| window(s.map(|s| &s.settings).filter(|v| !v.is_null()).unwrap_or(&record.settings)));
+        let recorded_window = window(s.map(|s| &s.settings).filter(|v| !v.is_null()).unwrap_or(&record.settings));
+        let (min_mm, max_mm) = match tuning.window {
+            None => recorded_window,
+            Some((near, far)) => {
+                let (moved_near, moved_far) = tuning.window_moved;
+                let both = !moved_near && !moved_far;
+                (
+                    if moved_near || both { near } else { recorded_window.0 },
+                    if moved_far || both { far } else { recorded_window.1 },
+                )
+            }
+        };
         // A pass tracked against a stored marker map (Global Marker step 2) replays against it.
         let global_markers = match marker_map {
             Some(map) if config.tracking == scancraft_driver::TrackingMode::GlobalMarker => scancraft_pipeline::GlobalMarkerStep::Track(map.clone()),

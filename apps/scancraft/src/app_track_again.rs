@@ -344,7 +344,11 @@ impl ScanCraftApp {
             return;
         };
         let mut options = card.options;
-        options.window = (card.window != card.recorded_window).then_some(card.window);
+        let changed = card.window != card.recorded_window;
+        options.window = changed.then_some(card.window);
+        // Only the limit the user moved is overridden, per session; the other keeps each
+        // session's recorded value (sessions can be recorded at different limits).
+        options.window_moved = (changed && card.window.0 != card.recorded_window.0, changed && card.window.1 != card.recorded_window.1);
         let Some(input) = run_input(p, &card.dir, options) else {
             return;
         };
@@ -782,6 +786,24 @@ fn card_for(p: &ScanPass, dir: PathBuf) -> Option<TrackAgainCard> {
     let window = again::recorded_window(record);
     let live = Counts::of(record, &log.rows, p.layer.len());
     let mut notes = Vec::new();
+    if again::windows_differ(record) {
+        let w = again::session_windows(record);
+        let first = w[0];
+        let rest: Vec<String> = w[1..]
+            .iter()
+            .map(|&(n, f)| format!("{n:.0} to {f:.0} mm"))
+            .collect();
+        notes.push(format!(
+            "The sessions were recorded at different depth limits (session 1: {:.0} to {:.0} mm{}). Near and Far below are session 1's; a limit you move applies to every session, the other keeps each session's own.",
+            first.0,
+            first.1,
+            if rest.is_empty() {
+                String::new()
+            } else {
+                format!(", the others: {}", rest.join(", "))
+            }
+        ));
+    }
     if p.is_cleaned() || p.meta.object_set {
         notes
             .push("The cleaning is not carried over: the new result starts uncleaned.".to_string());

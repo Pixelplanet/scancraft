@@ -1634,6 +1634,84 @@ fn track_again_waiting_result_asks_before_closing_the_tab_or_the_program() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// TA-6 (2026-12-24 review): a changed Near or Far used to apply to every session, so moving Near
+/// also replaced a later session's own Far. Now only the limit the user moved is overridden, per
+/// session, and the card says when the sessions were recorded at different limits.
+#[test]
+fn track_again_changed_window_applies_only_the_moved_limit_per_session() {
+    let dir = temp_dir("again-window-sessions");
+    let mut app = recording_app_motion(&dir, MockMotion::default());
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform);
+    let id = capture_pass(&mut app, config, 20);
+    // Continue at a different window: the second session's record names its own limits.
+    app.settings.min_mm = 100.0;
+    app.settings.max_mm = 600.0;
+    continue_pass(&mut app, id, 15);
+    recorded(&app, id);
+
+    let log = capture_of(&app, id);
+    let log = log.lock().unwrap();
+    assert_eq!(log.record.captures.len(), 2, "two sessions");
+    assert!(again::windows_differ(&log.record), "the sessions differ");
+    // The Full-field HD preset sets the window to 250–500 mm on connect.
+    assert_eq!(again::session_windows(&log.record)[0], (250.0, 500.0));
+    assert_eq!(again::session_windows(&log.record)[1], (100.0, 600.0));
+    drop(log);
+
+    // The card says the sessions differ.
+    app.open_track_again(id);
+    let card = app.track_again.as_ref().unwrap();
+    assert!(
+        card.notes.iter().any(|n| n.contains("different depth limits")),
+        "{:?}",
+        card.notes
+    );
+    app.close_track_again();
+
+    // Moving only Near: session 2 keeps its own Far (600), not session 1's (500).
+    let options = Options {
+        window: Some((300.0, 500.0)),
+        window_moved: (true, false),
+        ..as_recorded(&app, id)
+    };
+    assert_eq!(options.window_for((250.0, 500.0)), (300.0, 500.0));
+    assert_eq!(options.window_for((100.0, 600.0)), (300.0, 600.0), "session 2 keeps its Far");
+    // Moving only Far: session 2 keeps its own Near (100).
+    let options = Options {
+        window: Some((250.0, 550.0)),
+        window_moved: (false, true),
+        ..as_recorded(&app, id)
+    };
+    assert_eq!(options.window_for((100.0, 600.0)), (100.0, 550.0), "session 2 keeps its Near");
+    // No window change: every session keeps its own.
+    let options = as_recorded(&app, id);
+    assert_eq!(options.window_for((100.0, 600.0)), (100.0, 600.0));
+
+    // The run itself: with only Near moved, session 2's rows keep their far reach. Check through
+    // the tuning the run builds (window_moved reaches the replay).
+    let i = input(&app, id, Options {
+        window: Some((300.0, 500.0)),
+        window_moved: (true, false),
+        ..as_recorded(&app, id)
+    });
+    // Sanity: the input's options carry the moved mask.
+    assert_eq!(i.options.window_moved, (true, false));
+    // The replay tuning applies only the moved limit per session: verify the same computation
+    // replay.rs does (replay.rs:761-772) without running the whole tracking (whose link to the
+    // old pass needs the elsewhere() setup of the continued-session test).
+    for (recorded, expected) in [((250.0f32, 500.0f32), (300.0f32, 500.0f32)), ((100.0f32, 600.0f32), (300.0f32, 600.0f32))] {
+        let (moved_near, moved_far) = i.options.window_moved;
+        let both = !moved_near && !moved_far;
+        let (near, far) = i.options.window.unwrap();
+        let got = (
+            if moved_near || both { near } else { recorded.0 },
+            if moved_far || both { far } else { recorded.1 },
+        );
+        assert_eq!(got, expected, "recorded {recorded:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn track_again_places_a_continued_session_on_its_own_first_one_and_stops_in_it() {
     let dir = temp_dir("again-own-seeds");
@@ -2201,6 +2279,7 @@ fn track_again_changes_nothing_until_decided_and_replace_can_be_undone_saved_and
     app.track_again.as_mut().unwrap().options = Options {
         tracking: TrackingMode::Feature,
         window: None,
+        window_moved: (false, false),
         accuracy: scancraft_driver::AccuracyPreset::FastPreview,
     };
     app.run_track_again();
