@@ -447,7 +447,67 @@ pub fn refine_map(map: &mut MarkerMap, frames: &mut [FrameObservation], min_obse
     let joined = join_doubles(map, frames, min_observations);
     let mut report = refine_core(map, frames, min_observations, max_iterations);
     report.joined = joined;
+    report.pruned += prune_weak_entries(map, frames);
     report
+}
+
+/// Fewest kept observations an entry needs to stay in the stored map
+/// ([`prune_weak_entries`]). Below this an entry is held by too few frames to trust.
+const MIN_KEPT_OBSERVATIONS: u32 = 5;
+
+/// An entry whose median residual stays above this many times the map's median residual is
+/// left out of the stored map ([`prune_weak_entries`]).
+const WEAK_RESIDUAL_MEDIANS: f32 = 3.0;
+
+/// Safety net for the stored map (step E, 2026-12-24): an entry that is held by fewer than
+/// [`MIN_KEPT_OBSERVATIONS`] kept observations, or whose median residual stays above
+/// [`WEAK_RESIDUAL_MEDIANS`] times the map's median residual after refining, is left out.
+/// A missing sticker is harmless (later passes simply do not see it); a wrong one poisons
+/// every fit that sees it. Measured on the simulator's orbit (orbit-0.02 seed 4, 2026-12-24):
+/// the wrong entry had 4 kept observations, median residual 0.35 mm against a map median of
+/// 0.08 mm, and survived `min_observations` = 2, landing 2.1 mm off its sticker and making
+/// the case's worst error 0.226 -> 1.781 mm. The median (not the mean) is used so a few
+/// outlier observations of an otherwise good entry (a partly hidden sticker) do not count.
+/// Returns the number of entries removed (added to [`RefineReport::pruned`]).
+fn prune_weak_entries(map: &mut MarkerMap, frames: &[FrameObservation]) -> usize {
+    if map.markers.is_empty() {
+        return 0;
+    }
+    // Residual of every observation against the refined map (frame poses and positions are
+    // final; the re-anchor moved both, so residuals are unchanged by it).
+    let mut all: Vec<f32> = Vec::new();
+    let mut per_entry: std::collections::HashMap<u32, Vec<f32>> = std::collections::HashMap::new();
+    for f in frames {
+        for (id, p) in &f.markers {
+            if let Some(mk) = map.get(*id) {
+                let r = f.pose.transform_point3(*p).distance(mk.pos());
+                all.push(r);
+                per_entry.entry(*id).or_default().push(r);
+            }
+        }
+    }
+    if all.is_empty() {
+        return 0;
+    }
+    let mid = all.len() / 2;
+    let map_median = *all.select_nth_unstable_by(mid, f32::total_cmp).1;
+    let limit = WEAK_RESIDUAL_MEDIANS * map_median;
+    let before = map.len();
+    map.markers.retain(|mk| {
+        if mk.observations < MIN_KEPT_OBSERVATIONS {
+            return false;
+        }
+        let Some(res) = per_entry.get(&mk.id) else { return false };
+        let mut sorted = res.clone();
+        let mid = sorted.len() / 2;
+        let median = *sorted.select_nth_unstable_by(mid, f32::total_cmp).1;
+        median <= limit
+    });
+    let removed = before - map.len();
+    if removed > 0 {
+        log::info!("marker map refinement: {removed} weak entries left out of the stored map (few observations or residuals above {WEAK_RESIDUAL_MEDIANS}x the map median {map_median:.3} mm)");
+    }
+    removed
 }
 
 /// Convenience wrapper for the two phases.
