@@ -218,14 +218,17 @@ started.
 2. **USB code items:** an automated test of the USB stream lifecycle; the laser-mode tracker shows
    "Tracking" when no fixed pose comes; the remaining low review findings
    ([phase 3 review](reports/2026-12-03-usb-phase3-review.md)).
-3. **Make Solid:** thin rim handles (genus 10 on the real shell, 4 with Close tunnels); bracket
-   screw holes closed by the Poisson solve. [open-issues.md](open-issues.md) §2.9 item 2.
+3. **Make Solid:** thin rim handles (genus 14 on the real shell, 10 before the automatic isolation
+   changed on 2026-12-23, see C 5; 4 with Close tunnels, measured on the 10); bracket screw holes closed
+   by the Poisson solve. [open-issues.md](open-issues.md) §2.9 item 2.
 4. **Reconstruct:** laser-lattice suppression depends on the support radius; a few marker sites
    remain (M36, M43, S2-M44, S2-M12). §2.4.
 5. **Alignment:** turned-over plates (no offered alternative is right), a wrong member scoring
    Fair can pull a neighbour, the fixed 1.2 mm re-fit limit. §2.8 item 2, §2.9 item 1.
-6. **Isolation:** plates on a table, table-less bases, floating clutter within the join gap.
-   §2.5, §2.9 item 4.
+6. **Isolation:** flat parts on a table and parts on a turntable are found since 2026-12-23
+   ([isolate-flat](reports/2026-12-23-isolate-flat.md)). Left: clutter within 1.5 mm of the part or
+   larger than it, a plate whose side was not seen; for Plane Cut, floating clutter within the join
+   gap. §2.5, §2.9 item 4.
 7. **Capture records:** parameters per processing step, replay of a pass in the window (`live_mask.bin`
    recording and deterministic replay done 2026-12-06). §4.2, §3.4.
 8. **UI residues** (§3.5): all items closed and Windows-verified on `agent/ui-residues`
@@ -246,6 +249,11 @@ started.
    §3), live switch over USB checked; merged into `dev` 2026-12-06. Open: Apply + restart from the window. [open-issues.md](open-issues.md) §4.8.
 3. **AI agent (MCP) tools:** design exists; building it waits for the user. §4.4.
 4. **Merge `dev` into `main`** and a new release after a test build.
+5. **Genus 14 instead of 10 on the real shell** (Make Solid, automatic isolation): the new isolation
+   keeps stickers of S2 that were cut out before, and the solid gets four more small handles on
+   the thin rim. The surface is not worse and the wall is the same; a lower genus would cost real surface.
+   Accept it, or have the rim handles worked on first.
+   [isolate-flat](reports/2026-12-23-isolate-flat.md) §8.
 
 ### D. Planned, not started
 

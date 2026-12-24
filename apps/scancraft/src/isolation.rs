@@ -67,6 +67,14 @@ impl ObjectMask {
         ObjectMask { key, object: vec![true; len], support: None, kept: len, fallback: true, unsure: None, kf_key: None, positions: None }
     }
 
+    /// The choice itself is in doubt (Clean then shows it in the normal colours and says "not
+    /// sure"). A raised plate that is kept is no doubt about what goes: the desk round it does, only
+    /// the plate may go as well, and its note says how. Where even the desk could not be confirmed the
+    /// pass is whole, and that is a doubt.
+    pub fn doubtful(&self) -> bool {
+        self.unsure.is_some_and(|u| u != Unsure::RaisedPlate || self.kept == self.object.len())
+    }
+
     /// The items whose surfel is part of the object (`items` in surfel order).
     pub fn keep<T>(&self, items: impl IntoIterator<Item = T>) -> Vec<T> {
         items.into_iter().zip(&self.object).filter(|(_, o)| **o).map(|(t, _)| t).collect()
@@ -87,19 +95,20 @@ const MASK_MAGIC: &[u8; 4] = b"SCOB";
 /// (a bare table is no longer unsure, an unsure plane that would cut most of a pass keeps the
 /// whole pass), so masks of version 2 are computed again.
 /// Version 4 adds optional captured-pass `kf_key` and surfel positions (12 bytes each) for
-/// nearest-neighbour label transfer across rebuilds; version 3 files are still read (without
-/// `kf_key`). Version 5 stores those positions quantised (3 x u16 inside the bounding box, 6
+/// nearest-neighbour label transfer across rebuilds. Version 5 stores those positions quantised (3 x u16 inside the bounding box, 6
 /// bytes each, the step is at most the box's extent / 65535, i.e. 0.006 mm on a 400 mm part).
-/// A mask without positions is still written as version 4 (readable by a version 4 reader); one
-/// with them as version 5 (a version 4 reader computes the isolation again, nothing is lost).
-const MASK_VERSION_V3: u32 = 3;
-const MASK_VERSION_V4: u32 = 4;
-const MASK_VERSION: u32 = 5;
+/// Versions 6 (without positions) and 7 (with them) have the layouts of 4 and 5. The automatic
+/// choice changed (the clear-table route: whole plates, no clutter, a raised plate is named), so
+/// masks of versions 3 to 5 hold the old rule's answer and are not read: the pass is isolated
+/// again when it is opened. An object the user set has no use for a mask ([`MaskSlot::object_set`]).
+const MASK_VERSION_PLAIN: u32 = 6;
+const MASK_VERSION: u32 = 7;
 
 impl ObjectMask {
     /// The mask as stored in a project (`pass-<id>/object.bin`): magic, version, fingerprint,
     /// point count, fallback flag, table plane (flag, normal, d), unsure state (0 none, 1 plate
-/// edge, 2 only the plane, 3 close call, 4 lying flat), then one bit per surfel.
+    /// edge, 2 only the plane, 3 close call, 4 lying flat, 5 raised plate,
+    /// 6 bare table, 7 joined), then one bit per surfel.
     pub fn to_bytes(&self) -> Vec<u8> {
         let quantised = self.kf_key.and_then(|_| self.positions.as_deref().filter(|p| p.len() == self.object.len()).and_then(quantise_positions));
         let extra = match (self.kf_key, &quantised) {
@@ -107,7 +116,7 @@ impl ObjectMask {
             (Some(_), None) => 17,
             (None, _) => 1,
         };
-        let version = if quantised.is_some() { MASK_VERSION } else { MASK_VERSION_V4 };
+        let version = if quantised.is_some() { MASK_VERSION } else { MASK_VERSION_PLAIN };
         let mut b = Vec::with_capacity(43 + self.object.len().div_ceil(8) + extra);
         b.extend_from_slice(MASK_MAGIC);
         b.extend_from_slice(&version.to_le_bytes());
@@ -132,6 +141,9 @@ impl ObjectMask {
             Some(Unsure::OnlyThePlane) => 2,
             Some(Unsure::CloseCall) => 3,
             Some(Unsure::LyingFlat) => 4,
+            Some(Unsure::RaisedPlate) => 5,
+            Some(Unsure::BareTable) => 6,
+            Some(Unsure::Joined) => 7,
         });
         let mut byte = 0u8;
         for (i, o) in self.object.iter().enumerate() {
@@ -170,7 +182,7 @@ impl ObjectMask {
         b
     }
 
-    /// Reads [`to_bytes`](Self::to_bytes) (version 3, 4 or 5); `None` for anything else (an older or
+    /// Reads [`to_bytes`](Self::to_bytes) (version 6 or 7); `None` for anything else (an older or
     /// damaged file is simply computed again).
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
         let u32_at = |s: &[u8], i: usize| s.get(i..i + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
@@ -180,7 +192,7 @@ impl ObjectMask {
             return None;
         }
         let version = u32_at(b, 4)?;
-        if !matches!(version, MASK_VERSION_V3 | MASK_VERSION_V4 | MASK_VERSION) {
+        if !matches!(version, MASK_VERSION_PLAIN | MASK_VERSION) {
             return None;
         }
         let key = u64_at(b, 8)?;
@@ -196,6 +208,9 @@ impl ObjectMask {
             2 => Some(Unsure::OnlyThePlane),
             3 => Some(Unsure::CloseCall),
             4 => Some(Unsure::LyingFlat),
+            5 => Some(Unsure::RaisedPlate),
+            6 => Some(Unsure::BareTable),
+            7 => Some(Unsure::Joined),
             _ => return None,
         };
         let bit_bytes = len.div_ceil(8);
@@ -203,63 +218,45 @@ impl ObjectMask {
         let object: Vec<bool> = (0..len).map(|i| bits[i / 8] & (1 << (i % 8)) != 0).collect();
         let kept = object.iter().filter(|o| **o).count();
         let tail = &b[43 + bit_bytes..];
-        let (kf_key, positions) = if version == MASK_VERSION_V3 {
-            if !tail.is_empty() {
-                return None;
+        let (kf_key, positions) = match *tail.first()? {
+            0 => {
+                if tail.len() != 1 {
+                    return None;
+                }
+                (None, None)
             }
-            (None, None)
-        } else {
-            match *tail.first()? {
-                0 => {
-                    if tail.len() != 1 {
+            1 => {
+                let kf_key = u64_at(tail, 1)?;
+                let pos_len = usize::try_from(u64_at(tail, 9)?).ok()?;
+                let positions = if pos_len == 0 {
+                    if tail.len() != 17 {
                         return None;
                     }
-                    (None, None)
-                }
-                1 => {
-                    let kf_key = u64_at(tail, 1)?;
-                    let pos_len = usize::try_from(u64_at(tail, 9)?).ok()?;
-                    let positions = if pos_len == 0 {
-                        if tail.len() != 17 {
-                            return None;
-                        }
-                        None
-                    } else if pos_len == len && version == MASK_VERSION_V4 {
-                        let expected_bytes = pos_len.checked_mul(12)?.checked_add(17)?;
-                        if tail.len() != expected_bytes {
-                            return None;
-                        }
-                        let mut pts = Vec::with_capacity(pos_len);
-                        for i in 0..pos_len {
-                            let off = 17 + i * 12;
-                            pts.push([f32_at(tail, off)?, f32_at(tail, off + 4)?, f32_at(tail, off + 8)?]);
-                        }
-                        Some(pts)
-                    } else if pos_len == len {
-                        let expected_bytes = pos_len.checked_mul(6)?.checked_add(17 + 24)?;
-                        if tail.len() != expected_bytes {
-                            return None;
-                        }
-                        let origin = [f32_at(tail, 17)?, f32_at(tail, 21)?, f32_at(tail, 25)?];
-                        let step = [f32_at(tail, 29)?, f32_at(tail, 33)?, f32_at(tail, 37)?];
-                        if origin.iter().chain(&step).any(|v| !v.is_finite()) {
-                            return None;
-                        }
-                        let u16_at = |i: usize| u16::from_le_bytes([tail[i], tail[i + 1]]);
-                        let mut pts = Vec::with_capacity(pos_len);
-                        for i in 0..pos_len {
-                            let off = 41 + i * 6;
-                            let c = [u16_at(off), u16_at(off + 2), u16_at(off + 4)];
-                            pts.push([0, 1, 2].map(|a| origin[a] + c[a] as f32 * step[a]));
-                        }
-                        Some(pts)
-                    } else {
+                    None
+                } else if pos_len == len {
+                    let expected_bytes = pos_len.checked_mul(6)?.checked_add(17 + 24)?;
+                    if tail.len() != expected_bytes {
                         return None;
-                    };
-                    (Some(kf_key), positions)
-                }
-                _ => return None,
+                    }
+                    let origin = [f32_at(tail, 17)?, f32_at(tail, 21)?, f32_at(tail, 25)?];
+                    let step = [f32_at(tail, 29)?, f32_at(tail, 33)?, f32_at(tail, 37)?];
+                    if origin.iter().chain(&step).any(|v| !v.is_finite()) {
+                        return None;
+                    }
+                    let u16_at = |i: usize| u16::from_le_bytes([tail[i], tail[i + 1]]);
+                    let mut pts = Vec::with_capacity(pos_len);
+                    for i in 0..pos_len {
+                        let off = 41 + i * 6;
+                        let c = [u16_at(off), u16_at(off + 2), u16_at(off + 4)];
+                        pts.push([0, 1, 2].map(|a| origin[a] + c[a] as f32 * step[a]));
+                    }
+                    Some(pts)
+                } else {
+                    return None;
+                };
+                (Some(kf_key), positions)
             }
+            _ => return None,
         };
         Some(ObjectMask { key, object, support, kept, fallback, unsure, kf_key, positions })
     }
@@ -504,7 +501,8 @@ pub fn segment_with_margin(points: &[Oriented], table: Option<&KnownTable>) -> (
 pub const UNSURE_MARGIN: f32 = 1.5;
 
 /// The "Object" row of a pass in Clean: what the automatic isolation keeps. A doubtful choice
-/// never says "on a table" (its note says the plane may not be one).
+/// never says "on a table" (its note says the plane may not be one); one on a raised plate says that
+/// the plate is in it.
 pub fn describe(m: &ObjectMask) -> String {
     if m.fallback {
         "Whole pass (no object told apart)".to_string()
@@ -515,7 +513,11 @@ pub fn describe(m: &ObjectMask) -> String {
             "{} of {} points{}",
             crate::model::thousands(m.kept),
             crate::model::thousands(m.object.len()),
-            if m.support.is_some() && m.unsure.is_none() { " · on a table" } else { "" }
+            match m.unsure {
+                None if m.support.is_some() => " · on a table",
+                Some(Unsure::RaisedPlate) => " · with the plate it stands on",
+                _ => "",
+            }
         )
     }
 }
@@ -530,7 +532,12 @@ pub fn unsure_text(u: Unsure, whole: bool) -> &'static str {
         // Not reached by the default (an unsure plane keeping under half the pass keeps all of it),
         // kept for a mask that was cut by hand.
         (Unsure::OnlyThePlane, false) => "Not sure: only a plane is left out, it may be the part's own base",
-        (Unsure::CloseCall, _) => "Not sure: another piece was nearly as good a choice",
+        (Unsure::CloseCall, true) => "Not sure which piece is the object, so Merge takes the whole pass. Click the object in Isolate Object",
+        (Unsure::CloseCall, false) => "Not sure which piece is the object: another one may be it",
+        // The disc and the part are one piece: a flange with a hub has the same shape.
+        (Unsure::RaisedPlate, _) => "The object stands on a raised plate, which is kept. If it is a turntable or board and not the part's own base, Shift+click it in Isolate Object to remove it",
+        (Unsure::BareTable, _) => "Cut from a flat surface no larger than a part. If that is the part's own plate, take it back with Isolate Object",
+        (Unsure::Joined, _) => "A piece beside the object is kept with it, as its surface seems to go on across a strip that was not scanned. If it is another object, Shift+click it in Isolate Object",
         (Unsure::LyingFlat, _) => "Not sure: a flat piece lying on the table was taken (a mat beside the part looks the same)",
     }
 }
@@ -933,7 +940,7 @@ mod tests {
     fn a_mask_is_saved_with_its_unsure_state_and_an_old_one_is_computed_again() {
         let object: Vec<bool> = (0..37).map(|i| i % 4 != 0).collect();
         let kept = object.iter().filter(|o| **o).count();
-        for unsure in [None, Some(Unsure::PlateEdge), Some(Unsure::OnlyThePlane), Some(Unsure::CloseCall), Some(Unsure::LyingFlat)] {
+        for unsure in [None, Some(Unsure::PlateEdge), Some(Unsure::OnlyThePlane), Some(Unsure::CloseCall), Some(Unsure::LyingFlat), Some(Unsure::RaisedPlate), Some(Unsure::BareTable), Some(Unsure::Joined)] {
             let mask = ObjectMask { key: 99, object: object.clone(), support: Some(Plane::through(Vec3::ZERO, Vec3::Z)), kept, fallback: false, unsure, kf_key: None, positions: None };
             assert_eq!(ObjectMask::from_bytes(&mask.to_bytes()), Some(mask));
         }
@@ -947,7 +954,7 @@ mod tests {
             kf_key: Some(0x1234_5678),
             positions: Some((0..37).map(|i| [i as f32 * 0.5, 1.0, 2.0]).collect()),
         };
-        let back = ObjectMask::from_bytes(&with_kf.to_bytes()).expect("version 5 reads back");
+        let back = ObjectMask::from_bytes(&with_kf.to_bytes()).expect("version 7 reads back");
         assert_eq!(ObjectMask { positions: None, ..back.clone() }, ObjectMask { positions: None, ..with_kf.clone() });
         let (a, b) = (with_kf.positions.as_ref().unwrap(), back.positions.as_ref().unwrap());
         assert!(a.iter().zip(b).all(|(p, q)| (0..3).all(|i| (p[i] - q[i]).abs() < 0.001)), "positions kept to a fraction of a micrometre per metre");
@@ -960,10 +967,11 @@ mod tests {
         assert_eq!(ObjectMask::from_bytes(&old), None);
     }
 
-    /// The saved positions take 6 bytes a surfel (they took 12), and a file with the old layout
-    /// (version 4) is still read; a mask without positions is still written as version 4.
+    /// The saved positions take 6 bytes a surfel (they took 12). Files of versions 3 to 5 are
+    /// refused: they hold the choice of the rule before the clear-table route, and reading them (as
+    /// this test asked for before) would show an old project with half a plate missing.
     #[test]
-    fn saved_positions_are_quantised_and_version_4_files_are_still_read() {
+    fn saved_positions_are_quantised_and_older_versions_are_not_read() {
         let n = 10_000usize;
         let positions: Vec<[f32; 3]> = (0..n).map(|i| [(i % 100) as f32 * 3.0 - 150.0, (i / 100) as f32 * 2.0 - 100.0, (i % 7) as f32 * 0.37]).collect();
         let mask = ObjectMask { key: 1, object: (0..n).map(|i| i % 3 == 0).collect(), support: None, kept: n.div_ceil(3), fallback: false, unsure: None, kf_key: Some(9), positions: Some(positions.clone()) };
@@ -974,28 +982,77 @@ mod tests {
         assert_eq!(back.object, mask.object);
         let worst = positions.iter().zip(back.positions.as_ref().unwrap()).map(|(p, q)| (0..3).map(|i| (p[i] - q[i]).abs()).fold(0.0f32, f32::max)).fold(0.0f32, f32::max);
         assert!(worst < 0.005, "worst error {worst} mm");
-        // A mask without positions stays version 4.
+        // A mask without positions has its own version (the layout of version 4).
         let plain = ObjectMask { kf_key: Some(9), positions: None, ..mask.clone() };
-        assert_eq!(u32::from_le_bytes(plain.to_bytes()[4..8].try_into().unwrap()), MASK_VERSION_V4);
-        assert_eq!(ObjectMask::from_bytes(&plain.to_bytes()), Some(plain));
-        // The version 4 layout (12 bytes a surfel) written by the previous build.
-        let mut v4 = ObjectMask { positions: None, kf_key: None, ..mask.clone() }.to_bytes();
-        v4.pop();
-        v4.push(1);
-        v4.extend_from_slice(&9u64.to_le_bytes());
-        v4.extend_from_slice(&(n as u64).to_le_bytes());
-        for p in &positions {
-            for v in p {
-                v4.extend_from_slice(&v.to_le_bytes());
+        assert_eq!(u32::from_le_bytes(plain.to_bytes()[4..8].try_into().unwrap()), MASK_VERSION_PLAIN);
+        assert_eq!(ObjectMask::from_bytes(&plain.to_bytes()), Some(plain.clone()));
+        // The same files as older builds wrote them.
+        for version in [3u32, 4, 5] {
+            for file in [&bytes, &plain.to_bytes()] {
+                let mut old = file.clone();
+                old[4..8].copy_from_slice(&version.to_le_bytes());
+                assert_eq!(ObjectMask::from_bytes(&old), None, "version {version}");
             }
         }
-        let old = ObjectMask::from_bytes(&v4).expect("a version 4 file");
-        assert_eq!((old.kf_key, old.positions.as_ref()), (Some(9), Some(&positions)));
         // Damaged: a short file is refused.
         assert!(ObjectMask::from_bytes(&bytes[..bytes.len() - 3]).is_none());
         // Positions that are not finite are not stored at all.
         let nan = ObjectMask { positions: Some(vec![[f32::NAN, 0.0, 0.0]; n]), ..mask };
         assert_eq!(ObjectMask::from_bytes(&nan.to_bytes()).map(|m| m.positions), Some(None));
+    }
+
+    /// An old project: the saved automatic mask (version 5) is not read, so the pass is isolated by
+    /// the current rule; a pass whose object the user set keeps every surfel and is not touched.
+    #[test]
+    fn an_old_automatic_mask_is_computed_again_and_one_set_by_the_user_is_not() {
+        let points = scene();
+        let key = mask_key(points.iter().map(|p| p.0), None);
+        // What the old rule had saved: a wrong half of the box.
+        let object: Vec<bool> = points.iter().map(|(p, _)| p.z > 20.0).collect();
+        let kept = object.iter().filter(|o| **o).count();
+        let mut file = ObjectMask { key, object, support: None, kept, fallback: false, unsure: None, kf_key: None, positions: None }.to_bytes();
+        let current = ObjectMask::from_bytes(&file).map(Arc::new);
+        assert_eq!(mask_for(&cache_with(current, None, false), &points).kept, kept, "a mask of this version is reused");
+        file[4..8].copy_from_slice(&5u32.to_le_bytes());
+        let old = ObjectMask::from_bytes(&file).map(Arc::new);
+        assert!(old.is_none());
+        let again = mask_for(&cache_with(old.clone(), None, false), &points);
+        assert_eq!(again.object, segment(&points, None).object);
+        assert!(again.kept > kept + 1000, "{} kept", again.kept);
+        let set = mask_for(&cache_with(old, None, true), &points);
+        assert!(set.kept == points.len() && set.unsure.is_none());
+    }
+
+    #[test]
+    fn a_raised_plate_is_kept_and_named_and_the_note_does_not_claim_a_table() {
+        // The box of `scene` on a disc (R 60, 25 mm high) over its table.
+        let mut points: Vec<Oriented> = scene().into_iter().map(|(p, n)| if p.z > 0.0 || p.x.abs() < 20.5 && p.y.abs() < 20.5 { (p + Vec3::Z * 25.0, n) } else { (p, n) }).collect();
+        points.retain(|(p, _)| p.z > 20.0 || p.x.hypot(p.y) > 62.0);
+        for i in -60..=60 {
+            for j in -60..=60 {
+                let p = Vec3::new(i as f32, j as f32, 25.0);
+                if p.x.hypot(p.y) <= 60.0 && (p.x.abs() > 20.5 || p.y.abs() > 20.5) {
+                    points.push((p, Vec3::Z));
+                }
+            }
+        }
+        let mask = segment(&points, None);
+        assert_eq!(mask.unsure, Some(Unsure::RaisedPlate));
+        assert_eq!(mask.kept, points.iter().filter(|(p, _)| p.z > 1.0).count(), "box and disc, not the table");
+        assert!(unsure_note(&mask).is_some_and(|t| t.contains("raised plate") && t.contains("Shift+click")));
+        assert!(!describe(&mask).contains("on a table"));
+        assert!(describe(&mask).ends_with("· with the plate it stands on"), "{}", describe(&mask));
+        assert!(!mask.doubtful(), "the table goes for sure");
+        let whole = ObjectMask { object: vec![true; points.len()], kept: points.len(), ..mask.clone() };
+        assert!(whole.doubtful(), "a pass kept whole is a doubt, also with this note");
+        assert_eq!(describe(&whole), "Whole pass (not sure of a table)");
+        assert_eq!(ObjectMask::from_bytes(&mask.to_bytes()).map(|m| m.unsure), Some(Some(Unsure::RaisedPlate)));
+        // One exclude click on the disc leaves the box.
+        let cloud = PointCloud::from_points(points.iter().map(|(p, n)| Point3D::new(p.to_array()).with_normal(n.to_array())).collect());
+        let seg = segment_with_seeds(&cloud, &Seeds { positive: Vec::new(), negative: vec![Vec3::new(50.0, 0.0, 25.0)] }, None);
+        let box_points = points.iter().filter(|(p, _)| p.z > 25.5).count();
+        let object = seg.select(&cloud.points, SegmentLabel::Object);
+        assert!(object.len() >= box_points && object.iter().all(|p| p.position[0].abs() < 21.0 && p.position[1].abs() < 21.0), "{} of {box_points}", object.len());
     }
 
     #[test]

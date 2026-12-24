@@ -381,9 +381,9 @@ fn the_reference_mesh_passes_its_own_probes() {
 }
 
 #[test]
-fn plane_cut_keeps_the_flat_plate_the_import_isolation_misses() {
-    // The perforated grille lies on a table with clutter: the import isolation takes the marker
-    // block (the plate is "plane-like"); after the app's Plane Cut the plate is the object, also
+fn plane_cut_and_the_import_isolation_keep_the_flat_plate() {
+    // The perforated grille lies on a table with clutter: the plate is the object for the import
+    // isolation (it took the marker block until 2026-12-23) and after the app's Plane Cut, also
     // with its marker block 4 mm nearer (1.8 mm from the plate).
     use crate::app_pipeline::{isolate, isolate_after_cut, plane_cut, scan_in_memory};
     for shift in [0.0, -4.0] {
@@ -395,8 +395,7 @@ fn plane_cut_keeps_the_flat_plate_the_import_isolation_misses() {
         let total = (0..labels.len()).filter(|&i| part(i)).count();
         let before = isolate(&pass.points);
         let before_kept = (0..labels.len()).filter(|&i| part(i) && before.object[i]).count();
-        // (With the block 4 mm nearer the import isolation joins block and plate.)
-        assert!(shift != 0.0 || before_kept < total / 10, "the import isolation keeps the plate now: {before_kept} of {total}");
+        assert!(before_kept as f64 >= 0.99 * total as f64, "shift {shift}: the import isolation keeps {before_kept} of {total}");
         let cut = plane_cut(&pass.points, 0.5);
         assert!(cut.fit.is_some_and(|f| f.plane.normal.z > 0.9999 && (f.plane.point.z + 2.0).abs() < 0.05), "{:?}", cut.fit);
         let (after, _) = isolate_after_cut(&pass.points, &cut);

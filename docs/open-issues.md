@@ -39,7 +39,8 @@ is kept for its details, with items 1 and 8 superseded.
    ([report](reports/2026-12-15-thin-wall-align.md)) is merged; AI alignment, AI point placement
    and manual tools are not built.
 6. **Items 2-7 and 9-10 of the 2026-12-04 list below are unchanged** (Make Solid rim handles and
-   screw holes, laser-lattice suppression, trimmed-rim and turned-over plates, isolation on plates,
+   screw holes, laser-lattice suppression, trimmed-rim and turned-over plates, isolation on plates
+   (since fixed on 2026-12-23, item 6 below),
    live AI mask on a POP 4 and in the host-depth modes, AI agent catalogue, installer paths).
 
 ## State on 2026-12-04 (ten open items, most user impact first; items 1 and 8 superseded above)
@@ -66,10 +67,11 @@ is kept for its details, with items 1 and 8 superseded.
    neighbour in the first round: §2.8 item 2, §2.9 item 1,
    [align-rim-slide report](reports/2026-12-03-align-rim-slide.md),
    [align-consistency report](reports/2026-12-02-align-consistency.md).
-6. **Automatic isolation still guesses on plates and table-less bases** (a plate object on a
-   table is missed while the table is kept; the ball's base plate is dropped; floating clutter
-   above the cut band joins): §2.5, §2.8 item 4, §2.9 item 4,
-   [table-isolate fix](reports/2026-12-02-table-isolate-fix.md).
+6. **Automatic isolation** finds flat parts on a table and names a turntable or board under the part
+   (2026-12-23, [report](reports/2026-12-23-isolate-flat.md)). Left: clutter closer than 1.5 mm to the
+   part joins it (a Shift+click on it then takes the part too), clutter larger than the part is taken
+   instead, a plate whose side was not seen can still be taken for a table without a note, and without a
+   table the largest piece is a guess (with a note when over a quarter is left out): §2.5, §2.8 item 4, §2.9 item 4, report §13.
 7. **Live AI masking in the Scan stage + fast 512 / cached post-scan AI Segment (`agent/ai-live-mask`, 2026-12-06):**
    Tested end-to-end on real GPU (`AMD Radeon(TM) 890M Graphics`, DirectML) and simulator/test projects (`reports/2026-12-06-ai-live-mask.md`). Fixed Turntable `NoDepth` bug, added pose-warping + Z-buffer occlusion check + separable age erosion + 800 ms lag cap (`1024-fp32` `0.0%` leak across all 7 simulator scenarios; `512-mem2-fp16` `110–121 ms/f`, `0.0%` leak on Vase orbit & turntable), wired GitHub pre-release `ai-models-sam21-v1` `.tar.gz` downloads (`1024 + mem2-fp16 + mem2-fp32` + ORT/DirectML `"about 600 MB"` default, `mem4` on request, exact size + SHA-256 + same-volume staging + atomic swap, Hugging Face fallback for `1024 px`), cached variant selection & file mtimes (`90.6×` inspect speedup, `2.5–2.8 s` warm loads), recorded `pass-<id>/live_mask.bin` with deterministic `--replay-pass` replay, added vision-encoder feature caching (`4.8×`–`12.8×` faster follow-up clicks), background keyframe decode, click queueing, live-mask seeding, 512/1024 toggle, and Propagate All Cancel + progress. Still open: POP 4 hardware scan with colour enabled, and host-depth modes (VCSEL/Hybrid/Laser; design documented): §3.4, §4.6.
 8. **USB: phase 3 is built and merged (Full-field HD on Windows, with a scripted app run over
@@ -310,8 +312,10 @@ round them. What changed, the per-site numbers and what remains are in 2.4.
   layer-plane guard per scan (S3 strays kept 4 %, wrongly flagged surface 12 %,
   2026-11-29 fix). Reconstruct's preparation still sees the merged points (§2.5 item 6).
 - **Isolate Object cut a sticker out of S2** (a 20 mm data gap round S2-M13, then a ring of beads
-  in the solid). The automatic isolation's real masks are unchanged since then
-  ([clean-iso report](reports/2026-11-30-fix-clean-iso.md)). Open.
+  in the solid). **Fixed 2026-12-23** ([isolate-flat](reports/2026-12-23-isolate-flat.md)): S2 keeps the stickers M7, M12 and M13.
+  Make Solid of the three scans then has genus 14 (before: 10): four more small handles on the thin
+  rim, two of them at sticker S3-M28. Whether that is acceptable is the owner's decision, open
+  (§2.9 item 2).
 - **The 0.1 mm "rounded-rectangle" line on the outer dome is real** (user, 2026-11-27). The part
   is painted in two colours, and a white stripe covers the boundary between them. It is a real
   feature and must be kept, not smoothed away.
@@ -497,6 +501,11 @@ Results: `E:\Claude\eval\synth\results.txt` (app isolation), `E:\Claude\eval\syn
   in the first run.
 - Images: `img\perforated_grille__overview.png`, `img\relief_fine__overview.png`,
   `img\box_edges__overview_tilted.png`, `img\flat_vents__slot-6.png` (table inside the slot).
+- **Fixed 2026-12-23** ([isolate-flat](reports/2026-12-23-isolate-flat.md)): with a clear table the
+  automatic isolation cuts just above it and gives the part's lowest rows back. All 36 catalogue
+  passes with a table keep at least 99 % of the part (before: 61-96 % on seven), none keeps a block
+  or can (before: 22 did or kept too much table) and one stays whole, with a note (before: five
+  without). The base plate under the ball (`ball_r15_marker_holes`) stays with the ball.
 
 **What Plane Cut fixes (2026-11-28, branch `agent/clean-plane`; tool and rules in
 [architecture/clean-step.md](architecture/clean-step.md) §3).** The table is cut by a plane the
@@ -526,10 +535,8 @@ table fit within 0.006 mm and 0.02°); every other pass with a table also keeps 
 The 2026-12-03 eval-coverage scenes made it 18 checked passes (§2.9 item 5). The part points
 missing are the lowest rows within the margin (0.3-5.8 %). Make Solid (pieces / genus):
 `box_edges` 5 / 11 -> 1 / 0, `flat_vents` 5 / 75 -> 1 / 5, `perforated_grille` 1 / 0 -> 1 / 141,
-`cylinder_r15_markers` 5 / 3 -> 1 / 0, all as the truth. Still open: the table pieces at the
-contact and the plate under the ball come from the automatic isolation of passes that were not
-cut (only a pass whose object the user set is final, §2.6 item 1); a scan with no table whose
-base is a plate (`ball_r15_marker_holes`) has the plate taken as the table.
+`cylinder_r15_markers` 5 / 3 -> 1 / 0, all as the truth. The table pieces at the contact and the
+plate under the ball, open here at the time, are fixed for the automatic isolation since 2026-12-23.
 
 **Mesher failures to work on, ranked (label isolation, `truth_iso\`).**
 
@@ -714,8 +721,7 @@ day: `2026-11-29-app-followups.md`, `2026-11-29-mesh-edge-holes.md`.
    too wide; cause not investigated, §2.5 item 3); ridge beside a marker site (`saddle_markers`
    M4, open); passes with the object set but no Plane Cut lose Align's table veto (open); marker
    cut-out thresholds and the meshers' thresholds are tuned on synthetic data only (open);
-   Isolate Object keeps only the boss of `plate_screws_bosses_ribs` lying on a table (§2.5; the
-   table-isolate reports changed the fragment join, not this scene).
+   Isolate Object keeps the whole `plate_screws_bosses_ribs` since 2026-12-23.
 
 ### 2.8 After the server-side chains of 2026-11-29
 
@@ -776,10 +782,10 @@ align-consistency work is in §2.9.
    keeps the whole pass by default (`whole_by_default`). Real raw scans: S2 no longer flagged
    (outside share 0.915), S1-S3 masks byte-identical to before. Synthetic: `perforated_grille`
    part-only pass goes into Merge whole, 0 of 33 raw passes flagged, Plane Cut 16 of 16. Open: the
-   thresholds (0.75, 30 %, 50 %) come from synthetic scenes plus S1-S3; one small feature or one
-   thin rib on a large plate is taken as a part on a table (the red preview shows the cut); raw
-   passes of plates lying on a table keep the table; `PlateEdge` with the whole-pass default is only
-   unit-tested; report `docs/reports/2026-11-30-fix-clean-iso.md`.
+   thresholds come from synthetic scenes plus S1-S3 and R1-R3; one small feature on a plate of more
+   than 180 cm² whose side was not seen is taken as a part on a table (the red preview shows the
+   cut). Plates lying on a table are found since 2026-12-23 ([isolate-flat](reports/2026-12-23-isolate-flat.md)).
+   Report `docs/reports/2026-11-30-fix-clean-iso.md`.
 
 ### 2.9 After the 2026-12-01/02 chains and the 2026-12-03 jobs
 
@@ -816,6 +822,12 @@ point; later merges raised it, see the latest report's test counts).
    - the bracket screw holes are closed by the Poisson solve, not the filler; keeping them open
      needs synthetic bore-wall points plus a guard against turning one-sided data gaps into
      tunnels, or a per-pair fill decision;
+   - **since 2026-12-23 the genus is 14, not 10** ([isolate-flat](reports/2026-12-23-isolate-flat.md)
+     §8): the automatic isolation now keeps stickers of S2 that it cut out before, and four more
+     small handles appear on the thin rim, two of them 3 mm from sticker S3-M28, which the marker
+     removal leaves as a rim site; the other two follow pose shifts of 0.03 mm and less. Owner's
+     decision, open: accept it, or work on the rim handles first. The numbers below are from
+     before that change;
    - genus 10 is mostly made by the solve from the raw data (8 with `HOLES=0`). The handle
      surgery ("Close tunnels", app option) is **off by default** (user decision 2026-12-03: it also
      closes real holes scanned from one side, 5 of 12 plate variants in the through-hole sweep, and
@@ -850,6 +862,14 @@ point; later merges raised it, see the latest report's test counts).
    cannot be told from table residue; a turntable with a 10-15 mm desk ring is refused (20 mm and
    5 mm accepted — pinned as a trade-off, and the grid start loses only the desk's own surface);
    the safety net's body share is 17-32 % for turntables and 78 % for the tapered body it targets.
+   The automatic isolation has its own route for a clear table since 2026-12-23
+   ([isolate-flat](reports/2026-12-23-isolate-flat.md)); Plane Cut is unchanged, so its points above stay
+   open. Open for the new route: clutter closer than 1.5 mm to the part, clutter larger than the
+   part, a small flange with a hub and bosses or a plate over 180 cm² whose side was not seen (both cut
+   without a note), a part crossed by an unseen strip wider than 10 mm or running along a flank. From the
+   check on private scans (report §13): an exclude click wins over a later keep click on the same piece;
+   turntable passes with smeared surroundings stay whole and need a click; passes of 3-5 million points
+   take 15-32 s on a loaded PC (3-7 s before the new route).
 5. **Evaluation coverage and the scanner guide** ([eval-coverage](reports/2026-12-03-eval-coverage.md),
    [scanner guide](reports/2026-12-03-scanner-guide.md)). New: Plane Cut join scenes
    (`cut_join_shell`, `cut_join_table`; `synth_plane_cut` 16 → 18 passes) and the Align All
