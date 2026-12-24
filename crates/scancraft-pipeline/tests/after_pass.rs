@@ -1824,3 +1824,219 @@ fn ap_ablations() {
     }
     assert!(failures.is_empty(), "Ablation failures:\n{}", failures.join("\n"));
 }
+
+/// Deterministic SplitMix64 PRNG for the one-shot 20-random-scenes hold-out test.
+struct Rng64(u64);
+impl Rng64 {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^ (z >> 31)
+    }
+    fn f32(&mut self, lo: f32, hi: f32) -> f32 {
+        let u = (self.next() >> 40) as f32 / ((1u32 << 24) as f32);
+        lo + u * (hi - lo)
+    }
+    fn usize(&mut self, n: usize) -> usize {
+        (self.next() as usize) % n
+    }
+}
+
+fn random_scene(seed: u64) -> (SceneSpec, String) {
+    let mut rng = Rng64(seed);
+    let kind = rng.usize(5); // 0,1: turntable full turn; 2: turntable open; 3: handheld sweep; 4: turntable w/ desk print or repeat
+    let shapes = [MockShape::Vase, MockShape::Cylinder, MockShape::Box];
+    let shape = shapes[rng.usize(shapes.len())];
+    let scale = rng.f32(0.72, 1.12);
+    let contrast = rng.f32(0.20, 0.55);
+    let cell_mm = rng.f32(7.5, 13.5);
+    let noise_mm = rng.f32(0.15, 0.40);
+    let name = format!("RND_{:02}", seed - 2026122400);
+
+    if kind == 3 {
+        let desk_print = if rng.usize(2) == 0 { 0.0 } else { rng.f32(0.35, 0.65) };
+        let half_steps = 36 + rng.usize(20) as u64; // 36..55 -> ~108..165 deg sweep out and back
+        let step_deg = rng.f32(2.4, 3.3);
+        let dist = rng.f32(235.0, 295.0);
+        let motion = MockMotion {
+            camera_distance_mm: Some(dist),
+            orbit_step_rad: step_deg.to_radians(),
+            turntable_step_rad: 0.0,
+            turn_every: 1,
+            period_ms: 100,
+            depth_noise_mm: noise_mm,
+            texture_contrast: contrast,
+            texture_cell_mm: cell_mm,
+            vase_offset_mm: [rng.f32(0.0, 30.0), 0.0],
+            part: MockPart {
+                shape,
+                scale,
+                printed_deg: 360.0,
+                repeats_around_only: false,
+                desk_print,
+            },
+            ..MockMotion::default()
+        };
+        let desc = format!(
+            "hh {:?} s={:.2} d={:.0} dp={:.2} st={:.1}d*{}",
+            shape, scale, dist, desk_print, step_deg, half_steps
+        );
+        let spec = SceneSpec {
+            name,
+            config: color_config(TurntableMode::TurntableContinuous),
+            motion,
+            schedule: FrameSchedule::SweepOutBack { half_steps },
+            force_no_support: false,
+            all_scope: false,
+            use_imu: false,
+            near: dist * 0.45,
+            far: 500.0 * dist / 330.0,
+            fit_weight: 3.0,
+        };
+        return (spec, desc);
+    }
+
+    let dist = rng.f32(155.0, 250.0);
+    let offset = rng.f32(0.0, 48.0);
+    let is_open = kind == 2;
+    let is_repeat = kind == 4 && rng.usize(2) == 0;
+    let desk_print = if kind == 4 && !is_repeat { rng.f32(0.35, 0.65) } else { 0.0 };
+    let total_deg = if is_open {
+        rng.f32(130.0, 255.0)
+    } else {
+        rng.f32(390.0, 450.0)
+    };
+    let step_deg = if is_open {
+        rng.f32(2.0, 4.5)
+    } else {
+        rng.f32(2.0, 3.6) // ~110..220 frames -> 28..55 pics
+    };
+    let frames = ((total_deg / step_deg).ceil() as u64).clamp(40, 230);
+    let profile = match rng.usize(3) {
+        0 => TurnProfile::Constant,
+        1 => TurnProfile::Uneven {
+            amp: rng.f32(0.15, 0.35),
+            period_frames: rng.f32(8.0, 16.0),
+        },
+        _ => TurnProfile::StopGo { run: 6, stop: 2 },
+    };
+    let (repeat_cells, repeats_around) = if is_repeat {
+        if rng.usize(2) == 0 { (2, false) } else { (4, true) }
+    } else {
+        (0, false)
+    };
+    let motion = MockMotion {
+        camera_distance_mm: Some(dist),
+        turntable_step_rad: step_deg.to_radians(),
+        turn_every: 1,
+        turn_profile: profile,
+        period_ms: 250,
+        depth_noise_mm: noise_mm,
+        texture_contrast: contrast,
+        texture_cell_mm: cell_mm,
+        texture_repeat_cells: repeat_cells,
+        vase_offset_mm: [offset, 0.0],
+        part: MockPart {
+            shape,
+            scale,
+            printed_deg: 360.0,
+            repeats_around_only: repeats_around,
+            desk_print,
+        },
+        ..sc2_motion(step_deg)
+    };
+    let desc = format!(
+        "tt {:?} {:.0}d s={:.2} d={:.0} c={:.2} off={:.0} dp={:.2} rep={}{}",
+        shape,
+        frames as f32 * step_deg,
+        scale,
+        dist,
+        contrast,
+        offset,
+        desk_print,
+        repeat_cells,
+        if repeats_around { "a" } else { "" }
+    );
+    let spec = turntable_scene(&name, motion, frames, dist * 0.5, 500.0 * dist / 330.0);
+    (spec, desc)
+}
+
+/// Final hold-out check: 20 random scenes with never-used seeds (2026122401..=2026122420), run
+/// once after all code is frozen. Reports every scene honestly.
+#[test]
+#[ignore]
+fn ap_random_20() {
+    let s = ClosureSettings::default();
+    let cancel = AtomicBool::new(false);
+    println!(
+        "{:<7} | {:<48} | {:>3} {:>2} | {:<17} | {:<17} | {:<17} | {:>2} | loops (>1/2,>3/5,max)",
+        "Scene", "Params", "kf", "pc", "Live med/p95(deg)", "Outcome", "Close med/p95(d)", "lp"
+    );
+    println!("{}", "-".repeat(155));
+
+    let mut corrected = 0usize;
+    let mut total_loops = 0usize;
+    let mut total_12 = 0usize;
+    let mut total_35 = 0usize;
+    let mut regressions: Vec<String> = Vec::new();
+
+    for seed in 2026122401u64..=2026122420u64 {
+        let (spec, desc) = random_scene(seed);
+        let cap = run_capture(&spec);
+        let live_f: Vec<Transform> = cap.keyframes.iter().map(|k| k.pose).collect();
+        let live_d: Vec<bool> = cap.keyframes.iter().map(|k| k.discarded).collect();
+        let s1 = score_poses(&live_f, &live_d, &cap.truth, &cap.points);
+        let cl = run_close(&cap, &s, &cancel).unwrap();
+        let s3 = score_poses(&cl.frames, &live_d, &cap.truth, &cap.points);
+        let (n_lp, n_12, n_35, max_d, max_m) = loop_truth_stats(&cap, &s);
+        if cl.outcome == Outcome::Corrected {
+            corrected += 1;
+        }
+        total_loops += n_lp;
+        total_12 += n_12;
+        total_35 += n_35;
+
+        println!(
+            "{:<7} | {:<48} | {:>3} {:>2} | {:>4.2}/{:>4.2} ({:>4.2}d) | {:<17} | {:>4.2}/{:>4.2} ({:>4.2}d) | {:>2} | {} ({},{},{:.2}d/{:.2}m)",
+            cap.name,
+            desc,
+            cap.keyframes.len(),
+            cap.pictures.len(),
+            s1.median_mm,
+            s1.p95_mm,
+            s1.p95_deg,
+            outcome_short(cl.outcome),
+            s3.median_mm,
+            s3.p95_mm,
+            s3.p95_deg,
+            cl.loops,
+            n_lp,
+            n_12,
+            n_35,
+            max_d,
+            max_m
+        );
+
+        if s3.median_mm > s1.median_mm + 0.05 || s3.p95_mm > s1.p95_mm + 0.10 {
+            regressions.push(format!(
+                "{} ({desc}): worse than live ({:.3}/{:.3} -> {:.3}/{:.3})",
+                cap.name, s1.median_mm, s1.p95_mm, s3.median_mm, s3.p95_mm
+            ));
+        }
+        if n_35 > 0 {
+            regressions.push(format!("{} ({desc}): {n_35} loops > 3 deg / 5 mm", cap.name));
+        }
+        if spec.motion.texture_repeat_cells > 0 && cl.outcome == Outcome::Corrected {
+            regressions.push(format!("{} ({desc}): repeat scene was Corrected!", cap.name));
+        }
+    }
+    println!();
+    println!(
+        "RANDOM-20 SUMMARY: corrected={corrected}/20, loops={total_loops}, >1deg/2mm={total_12} ({:.2}%), >3deg/5mm={total_35}, regressions={}",
+        if total_loops > 0 { 100.0 * total_12 as f64 / total_loops as f64 } else { 0.0 },
+        regressions.len()
+    );
+    assert!(regressions.is_empty(), "Random-20 regressions:\n{}", regressions.join("\n"));
+}
