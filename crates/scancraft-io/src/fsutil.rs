@@ -79,7 +79,10 @@ pub fn remove_after(path: &Path) {
 }
 
 fn remove_any(path: &Path) {
-    let _ = if path.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
+    let removed = if path.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
+    if let Err(e) = removed.or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) }) {
+        log::warn!("{} is no longer used and could not be deleted: {e}", path.display());
+    }
 }
 
 #[derive(Default)]
@@ -94,13 +97,17 @@ struct StagedSet {
 thread_local! {
     static STAGED: std::cell::RefCell<Option<StagedSet>> = const { std::cell::RefCell::new(None) };
     static FAIL_AFTER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static BLOCKED: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static NO_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static WRITTEN: std::cell::RefCell<Vec<(PathBuf, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Runs `save`, whose [`atomic_write`]s (on this thread) are all written and flushed beside their
 /// places first and only then renamed into them, in the order written, and whose
 /// [`remove_after`]s come last. A save that fails (a full disk, a lost network drive) or is cut
-/// off while writing leaves every file as it was. A folder made meanwhile stays.
+/// off while writing leaves every file as it was. When a file cannot be put in its place (another
+/// program holds the old one open), those already replaced are put back; the error names any that
+/// could not be. A folder made meanwhile stays.
 pub fn all_or_nothing<T>(save: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     // Within another set: part of that one.
     if STAGED.with(|s| s.borrow().is_some()) {
@@ -122,19 +129,43 @@ pub fn all_or_nothing<T>(save: impl FnOnce() -> Result<T, String>) -> Result<T, 
     let out = save()?;
     let mut set = STAGED.with(|s| s.borrow_mut().take()).unwrap_or_default();
     drop(clear);
+    // The last file that has to be put in place (a project file) needs no way back: once it is
+    // there the set is complete. So it is always replaced in one step, whatever the file system.
+    let last = set.written.iter().rposition(|(_, to)| !set.optional.contains(to));
+    let mut replaced: Vec<(PathBuf, Before)> = Vec::new();
     for i in 0..set.written.len() {
         let (tmp, to) = &set.written[i];
-        if let Err(e) = rename_replace(tmp, to) {
-            if set.optional.contains(to) {
+        let put = match if last.is_some_and(|l| i < l) { keep_old(to) } else { Ok(Before::NotKept) } {
+            Ok(before) => put_in_place(tmp, to).map_err(|e| (e, before.put_back(to, false).err())).map(|()| before),
+            Err(e) => Err((e, None)),
+        };
+        match put {
+            Ok(before) => replaced.push((to.clone(), before)),
+            Err((e, None)) if set.optional.contains(to) => {
                 log::warn!("{} not written: {e}", to.display());
                 let _ = fs::remove_file(tmp);
-                continue;
             }
-            let at = to.display().to_string();
-            for (tmp, _) in set.written.drain(i..) {
-                let _ = fs::remove_file(tmp);
+            Err((e, stuck)) => {
+                let mut why = format!("{}: {e}", to.display());
+                let mut stuck: Vec<String> = stuck.map(|e| format!("{} ({e})", to.display())).into_iter().collect();
+                for (to, before) in replaced.iter().rev() {
+                    if let Err(e) = before.put_back(to, true) {
+                        stuck.push(format!("{} ({e})", to.display()));
+                    }
+                }
+                if !stuck.is_empty() {
+                    why.push_str(&format!(". Not put back as before the save: {}", stuck.join(", ")));
+                }
+                for (tmp, _) in set.written.drain(i..) {
+                    let _ = fs::remove_file(tmp);
+                }
+                return Err(why);
             }
-            return Err(format!("{at}: {e}"));
+        }
+    }
+    for (_, before) in &replaced {
+        if let Before::Linked(old) | Before::Moved(old) = before {
+            let _ = fs::remove_file(old);
         }
     }
     for path in &set.unused {
@@ -144,6 +175,67 @@ pub fn all_or_nothing<T>(save: impl FnOnce() -> Result<T, String>) -> Result<T, 
         }
     }
     Ok(out)
+}
+
+/// What was in the place of a file of the set, until the whole set is in place.
+enum Before {
+    /// Nothing.
+    New,
+    /// The old file, under a second name beside it.
+    Linked(PathBuf),
+    /// The old file, renamed (a file system without hard links): its place is empty for a moment.
+    Moved(PathBuf),
+    /// Not looked at: nothing that comes after it can fail the set.
+    NotKept,
+}
+
+/// Keeps the file at `to` under a name of its own beside it.
+fn keep_old(to: &Path) -> io::Result<Before> {
+    match fs::symlink_metadata(to) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Before::New),
+        Err(e) => return Err(e),
+        // (A folder is not replaced by a file: the rename says so.)
+        Ok(m) if m.is_dir() => return Ok(Before::NotKept),
+        Ok(_) => {}
+    }
+    let mut name = to.as_os_str().to_owned();
+    name.push(".old");
+    let old = tmp_path(Path::new(&name));
+    // (Left by a crash; the file in its place is newer.)
+    let _ = fs::remove_file(&old);
+    if !NO_LINKS.with(|n| n.get()) && fs::hard_link(to, &old).is_ok() {
+        return Ok(Before::Linked(old));
+    }
+    rename_replace(to, &old)?;
+    Ok(Before::Moved(old))
+}
+
+impl Before {
+    /// Takes the file at `to` back to what it was; `replaced`: the new one is there already.
+    fn put_back(&self, to: &Path, replaced: bool) -> io::Result<()> {
+        match self {
+            Before::New if replaced => fs::remove_file(to),
+            Before::Linked(old) if !replaced => fs::remove_file(old),
+            Before::Linked(old) | Before::Moved(old) => rename_replace(old, to),
+            Before::New | Before::NotKept => Ok(()),
+        }
+    }
+}
+
+fn put_in_place(tmp: &Path, to: &Path) -> io::Result<()> {
+    if BLOCKED.with(|b| b.borrow().as_deref() == Some(to)) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "used by another program (test)"));
+    }
+    rename_replace(tmp, to)
+}
+
+/// For tests of saving: the file `path` cannot be replaced by an [`all_or_nothing`] of this thread,
+/// as one that another program holds open on Windows (`None`: every file can). `no_links`: as on a
+/// file system without hard links.
+#[doc(hidden)]
+pub fn block_replacing(path: Option<&Path>, no_links: bool) {
+    BLOCKED.with(|b| *b.borrow_mut() = path.map(Path::to_path_buf));
+    NO_LINKS.with(|n| n.set(no_links));
 }
 
 /// The file [`atomic_write_with`] writes to.
@@ -412,6 +504,47 @@ mod tests {
         // Outside a set each file is in place at once.
         atomic_write(&dir.join("a"), b"later").unwrap();
         assert_eq!(fs::read(dir.join("a")).unwrap(), b"later");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Another program holds one of the files open: those replaced before it are put back.
+    #[test]
+    fn a_file_that_cannot_be_replaced_takes_the_whole_set_back() {
+        let dir = std::env::temp_dir().join(format!("scancraft-fsutil-back-{}", std::process::id()));
+        for no_links in [false, true] {
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            for name in ["a", "c", "d", "gone"] {
+                fs::write(dir.join(name), format!("old {name}")).unwrap();
+            }
+            let state = || {
+                let files = walk_files(&dir).unwrap().into_iter();
+                files.map(|f| (fs::read_to_string(&f.path).unwrap(), f.rel, f.mtime_ns)).collect::<Vec<_>>()
+            };
+            let before = state();
+            let save = || {
+                all_or_nothing(|| {
+                    for name in ["a", "b", "c", "d"] {
+                        atomic_write(&dir.join(name), format!("new {name}").as_bytes()).map_err(|e| e.to_string())?;
+                    }
+                    remove_after(&dir.join("gone"));
+                    Ok(())
+                })
+            };
+            for blocked in ["a", "b", "c", "d"] {
+                block_replacing(Some(&dir.join(blocked)), no_links);
+                let result = save();
+                block_replacing(None, false);
+                let why = result.unwrap_err();
+                assert!(why.contains(blocked) && !why.contains("Not put back"), "{why}");
+                assert_eq!(state(), before, "{blocked} could not be replaced (no links: {no_links})");
+            }
+            block_replacing(None, no_links);
+            save().unwrap();
+            block_replacing(None, false);
+            let now: Vec<_> = state().into_iter().map(|f| f.0).collect();
+            assert_eq!(now, ["new a", "new b", "new c", "new d"], "nothing else is left");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -1775,3 +1775,42 @@ fn a_save_does_not_put_older_capture_files_over_the_workers() {
 
 // Part 2: the user audit's ranks 4 to 14.
 include!("audit_texts_tests.rs");
+
+// ------------------------------------------- the independent review of 2026-12-24
+
+/// On Windows a file that another program holds open cannot be replaced. Whichever file of the
+/// save that is, the project stays as it was, also on a drive without hard links.
+#[test]
+fn a_save_that_cannot_replace_one_file_leaves_the_project_as_it_was() {
+    use scancraft_io::fsutil::{block_replacing, fail_writes_after};
+    let dir = temp_dir("blocked-save");
+    let folder = dir.join("Part");
+    project::save(&folder, &rich_project(1)).unwrap();
+    std::fs::write(folder.join("pass-1/raw.bin"), b"the recording").unwrap();
+    let old = tree(&folder);
+    for version in [2, 3] {
+        fail_writes_after(Some(u64::MAX));
+        project::save(&folder, &rich_project(version)).unwrap();
+        let files = fail_writes_after(None);
+        let new = tree(&folder);
+        assert!(files.len() > 5, "{files:?}");
+        let mut mixed = Vec::new();
+        for no_links in [false, true] {
+            for (path, _) in &files {
+                put_tree(&folder, &old);
+                block_replacing(Some(path), no_links);
+                let saved = project::save(&folder, &rich_project(version));
+                block_replacing(None, false);
+                assert!(saved.is_err(), "{}", path.display());
+                if tree(&folder) != old {
+                    mixed.push(path.strip_prefix(&folder).unwrap().display().to_string());
+                }
+            }
+        }
+        assert!(mixed.is_empty(), "{} of {} failed saves changed the project: {mixed:?}", mixed.len(), 2 * files.len());
+        // Once the file is free the same save works, and leaves nothing beside the project's files.
+        project::save(&folder, &rich_project(version)).unwrap();
+        assert!(tree(&folder).keys().eq(new.keys()), "{:?}", tree(&folder).keys());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

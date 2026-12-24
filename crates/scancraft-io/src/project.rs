@@ -36,7 +36,8 @@
 //!
 //! Every file of a save is written to a temporary file that is flushed; once all are written they
 //! are renamed over the old ones, the project file last ([`fsutil::all_or_nothing`]). A save that
-//! fails or is cut off while writing leaves the previous project as it was.
+//! fails or is cut off while writing leaves the previous project as it was, also when one of the
+//! old files cannot be replaced (another program holds it open).
 //!
 //! A bundle (`<name>.scancraftz`, [`crate::bundle`]) is the same layout in one ZIP file.
 
