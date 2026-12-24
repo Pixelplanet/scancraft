@@ -1005,3 +1005,12 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   quit during a recovery deleted the recordings (the app goes on working while its window waits for the
   scanner); a setting of a later version stood in for the one the run used; Near and Far on the card of a
   laser pass. State without the isolation: `26700979`.
+- 2026-12-24 (agent pool, branch `agent/j-20261224-135448-dd10`) — **Third-review save/open findings
+  fixed** (SAVE-1…8 plus the second reader's two): imports and added passes never take a pass folder on
+  disk (`free_pass_id`), a folder tab's Save As writes the project even when the old raw recordings
+  cannot be copied (message names them), a recovered bundle's save copies never-saved pass folders
+  whole, `rename_replace` waits on Windows errors 32/33, a failed save to a proposed name can be retried,
+  `source_moved` reaches parked tabs, an unread merged model keeps its cleaned mark, Clear All names the
+  unread passes it keeps, a late capture-record failure is a note not a failed save, and a save names
+  kept files not brought along. Report: `docs/reports/2026-12-23-audit-fix-app.md` "Third review".
+  App 864 passed, scancraft-io 86, Linux only.
