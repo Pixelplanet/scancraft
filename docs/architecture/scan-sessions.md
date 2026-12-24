@@ -347,6 +347,10 @@ Reject. Code: `apps/scancraft/src/track_again.rs` (options, frame link, run, com
 - **Motion.** The new pass gets the motion the run ended with. A crash record of an Auto capture that
   does not name the turntable yet is run with Auto again.
 - **Never changed:** `capture.json` and `tracking.csv`. They stay the live scan's.
+- **Not on a pass with an unread part** (a file of it that could not be read when the project was
+  opened): the run would miss it, and a save would put the old file back over the new result.
+- **Replace deletes what was made from the pass** (`passes_changed`): the merged model and the mesh of
+  other passes stay. The automatic object is found again on the new points.
 
 The pass record gains the optional field `tracked_again` (date, version, options, counts, how far
 the poses moved, `unlinked`), `null` when Track Again did not make the surface. It and
@@ -357,7 +361,9 @@ missing field is carried over from the file being replaced.
 project file does not name, and the staging folders a crash left. A staging folder is renamed to this
 process's id while it is read, so that another ScanCraft does not offer it for deletion. What becomes
 a pass moves to the new tab's staging folder; everything else goes back under the old name. A
-recording is never deleted here.
+recording is never deleted here. Undoing Recover makes the recording one that was never saved again (not
+a deleted pass: `Snapshot::recovered`), and quitting during a recovery leaves its folder for the next
+start.
 
 ### Compressed raw recordings (2026-12-10)
 

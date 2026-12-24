@@ -106,6 +106,7 @@ Fixed phrases for why something is disabled:
 - "Apply or cancel the open tool first" (the live preview of Flip, Move / Turn or Two Sides is no
   proposal)
 - "The capture is still starting" / "The capture is stopping"
+- "The … could not be read: open the project again before tracking this pass again" (Track Again)
 - "A file window is already open" (Browse…, Import…)
 - "The laser modes use a fixed range of 150–450 mm" (Near and Far)
 

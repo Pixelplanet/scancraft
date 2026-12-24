@@ -987,3 +987,21 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   sagging at its edge kept the pass whole; turntable passes whose surroundings smeared to a ring lost the
   object (now whole with a note); large passes 5 times faster. Report §10 applied (red preview of the desk on
   a turntable pass, texts, `scancraft-synth` test). Open: pieces closer than 1.5 mm, the choice without a table.
+- 2026-12-24 (agent pool, branch `agent/j-20261223-153652-410f`) — **Scanner start, stop and close**
+  (`docs/reports/2026-12-23-audit-fix-device.md`): closing waits for a running start and its stop (at most
+  60 s), a stop the scanner did not confirm is said and stays owed, a crashed program's lock is taken over,
+  Windows does not sleep while a stream runs. Requests of normal starts and stops unchanged. Proven on a
+  fake scanner only; what the real one must show is in the report, section 5.
+- 2026-12-24 (branch `agent/mesh-own-review`, one squash commit) — **Meshing at ScanCraft's own scan noise**
+  (`docs/reports/2026-12-22-mesh-own-scan-noise.md`, `2026-12-23-mesh-own-recordings.md`; its section 9 holds
+  where they differ). Merge's outlier filter keeps sparse faces, Reconstruct and Make Solid follow the
+  scan's noise, Reconstruct's radius grows to at most 2.1 times the set one, no pits down to laser strays.
+  New scenes `own_*` in `scancraft-synth`. Open: open-issues §2.11 (loose sheets of strays now stay in Merge;
+  Remove Outliers still has the plain limit).
+- 2026-12-24 (branch `agent/integ-1224`) — **Track Again, the audit fixes and the new isolation put
+  together**, with tests of what they do to each other (`apps/scancraft/src/combined_tests.rs`). Faults of
+  the combination, fixed: an undone Recover counted as a deleted pass (recording not offered again, left out
+  of a bundle); Track Again ran on a pass with an unread part; Replace deleted results of other passes; a
+  quit during a recovery deleted the recordings (the app goes on working while its window waits for the
+  scanner); a setting of a later version stood in for the one the run used; Near and Far on the card of a
+  laser pass. State without the isolation: `26700979`.
