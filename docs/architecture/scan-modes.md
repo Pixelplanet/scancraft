@@ -281,6 +281,14 @@ decides (Auto). Source: [turntable-markers](../reports/2026-12-12-turntable-mark
   kappa=…,keep_share=…,fit_weight=…`. `recommended()` and capture version 1 stay anchor+edge. Feature, marker,
   laser, DotsPose and cropped passes never see it. State: simulator only
   ([colour-geometry-s2](../reports/2026-12-22-colour-geometry-s2.md)); live validation open.
+  **Depth of the colour landmarks** (2026-12-23, part of `joint`): some features do not move with the
+  surface point stored for them (highlights on round shiny parts, print under clear plastic) and made the
+  turn read 1-2 % too far. Each landmark now has a depth uncertainty, large near gaps and steps in the
+  depth image, and its own later sightings decide whether it lies on the surface or 1-10 mm behind it
+  (`scancraft-slam/src/landmark_depth.rs`, `scancraft-color/src/landmarks.rs`). The extra token
+  `given-depths` leaves this out, for comparisons. State: five recorded turntable passes and the
+  simulator, four of eight measures missed; the surface fit still reads round objects short
+  ([colour-landmarks](../reports/2026-12-23-colour-landmarks.md)).
 - **State:** simulator and replays of the six-pass scan of 2026-12-12 (hand-held and turntable);
   the turntable-markers report used no scanner. A live check with markers on both turntable and
   table is open (report §6).

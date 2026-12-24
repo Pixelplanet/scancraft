@@ -969,3 +969,10 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   - **Stored marker map**: the turntable's working volume waits for the first pose on the map. When the
     scanner stood elsewhere than at the map capture it was set up at a guessed place and cut the part
     (benchmark case `global-true-table-normal`, seed 1: coverage 22 -> 100 %).
+- 2026-12-23 (branch `agent/colour-landmarks`, option `joint`, still off by default) — **Colour features that do
+  not move with the surface** (`docs/reports/2026-12-23-colour-landmarks.md`): highlights on shiny round parts and
+  print under clear plastic made the turn read 1-2 % too far. Each colour landmark now has a depth uncertainty and is
+  judged by its own later sightings. Five recorded turntable passes at colour weight 32: 0.999-1.021 -> 0.995-1.006, no
+  frame lost. Missed: one pass at 1.006, one pass 1.1 mm worse, 9 of 16 simulator scenes, 5 of 36 held-out
+  passes and the angle in the new stem scene (3.9 degrees) over their limits. Next: the surface fit reads round
+  objects 1-3 % short; the colour error used to hide that.
