@@ -218,7 +218,7 @@ Each rule was taken out in a separate worktree and the tests of `scancraft-slam`
 
 ## 6. What did not work
 
-- *A lower bar for the surface alone* (3 % of the best direction's information, the review's idea for finding 1): a misplaced round
+- *A lower bar for the surface alone* (3 % of the best direction's information, the review's idea for finding 2): a misplaced round
   part shows 1-3 % about its axis, so it would have been trusted. Hence the test from both sides.
 - *Recognising a repeating print by features that look alike in one keyframe*: ordinary prints have as many. Hence the one rigid motion.
 - *Remembering the background* (`c26d107`): worse than nothing on centred parts, removed.
