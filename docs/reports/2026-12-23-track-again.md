@@ -164,6 +164,8 @@ ask by themselves). All steps are described at the top of `apps/scancraft/src/de
 - **The link allows a slow drift.** The review found that a steady drift of up to 7.9 mm over a pass still
   gives a link, because just over half of the frames agree within 2 mm. That is the agreed rule; the card
   shows how far the poses moved.
+- **The new result is shown without its colours** until you choose: "New" draws a colour pass in grey.
+  The colours are there after Replace.
 - **Building the surface shows no progress** and cannot be interrupted. Cancel says "Cancelling…" and
   drops the result afterwards.
 - A crash loses the stored marker map. The pass then runs on the markers it sees, and the app says so.
