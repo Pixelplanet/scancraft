@@ -85,6 +85,18 @@ fn main() {
                 orbit = true;
                 i += 1;
             }
+            "--diag" => {
+                // Step B item 1: one line per lost frame with the reason, driven through
+                // MarkerTracker directly (the way the capture does: last_pose moves only on
+                // fixed poses), then a reason -> count table over all cases.
+                diag(&seeds, None);
+                return;
+            }
+            "--diag-speed" => {
+                let idx = args[i + 1].parse::<usize>().expect("speed index 0-2");
+                diag(&seeds, Some(idx));
+                return;
+            }
             other => panic!("unknown argument '{other}'"),
         }
     }
@@ -302,4 +314,140 @@ fn score(positions: &[Vec3], anchor: &Pose, truth: &[Vec3]) -> (usize, usize, us
     let median = if errors.is_empty() { f64::NAN } else { errors[errors.len() / 2] };
     let worst = errors.iter().copied().fold(0.0, f64::max);
     (positions.len(), doubles, off, median, worst)
+}
+
+// --------------------------------------------------------------------- step B: lost frames
+
+/// Step B item 1: why are frames lost during a marker map capture? Drives `MarkerTracker`
+/// directly, the way the capture does (`PassPipeline::markers_only`): `last_pose` is the slam
+/// tracker's pose, which `follow_pose` moves only on `Fixed` hints, so a `Prior` or no hint
+/// leaves it where it was. For a handheld capture `resolve_motion` does nothing (no auto motion)
+/// and the estimator's `observe` is a no-op, so both are left out. Prints one line per lost
+/// frame (markers found, triangulated, inliers, RMS, hint kind, map size, and whether a map
+/// entry more than 1.5 mm off its true sticker - step B item 2 - is among the frame's markers),
+/// then a reason -> count table over all 12 cases.
+fn diag(seeds: &[u64], only_speed: Option<usize>) {
+    use scancraft_markers::{GlobalMarkerSession, MarkerTrackerConfig};
+    use scancraft_slam::HintKind;
+    use std::collections::BTreeMap;
+
+    let truth: Vec<Vec3> = MOCK_MARKERS.iter().map(|m| Vec3::new(m[0], m[1], 0.0)).collect();
+    let mut table: BTreeMap<String, usize> = BTreeMap::new();
+    let mut bad_entry_lost = 0usize;
+    let mut total_lost = 0usize;
+    println!("case frame found tri inliers rms_mm hint map bad_entry reason");
+    for (si, &(name, deg, frames)) in SPEEDS.iter().enumerate() {
+        if only_speed.is_some_and(|o| o != si) { continue; }
+        for &seed in seeds {
+            let rad = deg.to_radians();
+            let motion = Motion {
+                name,
+                group: "hand",
+                kind: cases::MotionKind::Handheld,
+                speed: cases::Speed::Normal,
+                turntable: TurntableMode::HandheldFreeform,
+                mock: scancraft_driver::mock::MockMotion { orbit_step_rad: rad, ..Default::default() },
+                sources: (1..=frames as u64).collect(),
+                step_deg: deg as f64,
+                covered: 0..0,
+            };
+            let group = Group::new("hand", std::slice::from_ref(&motion));
+            let order = group.order(name);
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let mut rendered: Vec<Option<scancraft_core::SensorFrame>> = (0..group.len()).map(|_| None).collect();
+            let share = rendered.len().div_ceil(threads);
+            std::thread::scope(|scope| {
+                for (t, part) in rendered.chunks_mut(share).enumerate() {
+                    let group = &group;
+                    scope.spawn(move || part.iter_mut().enumerate().for_each(|(i, f)| *f = Some(group.render(t * share + i))));
+                }
+            });
+            let rendered: Vec<_> = rendered.into_iter().flatten().collect();
+            let scene = Scene::new(&motion, order.iter().map(|&i| &rendered[i]).collect());
+            // The capture's marker tracker: phase 1 (growing map, observations recorded), the
+            // same config the pipeline builds for Full-field HD (Default).
+            let mut markers = GlobalMarkerSession::phase1(MarkerTrackerConfig::default());
+            let map = markers.map();
+            let mut slam = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 1.0, imu_to_sensor: None, ..TrackerConfig::default() });
+            let noise_seed = noise::seed_for(noise::mix(&[seed, 0xCA97]), name);
+            let dropped = noise::dropped_frames(noise_seed, scene.frames.len());
+            // The map frame -> world, from the first fixed pose (as run_case_rad does).
+            let mut anchor: Option<Pose> = None;
+            for k in 0..scene.frames.len() {
+                if dropped[k] {
+                    continue;
+                }
+                let clean = scene.frames[k];
+                let at = k as u64 + 1;
+                let mut frame = scancraft_core::SensorFrame::new(at, at * PERIOD_MS);
+                frame.depth = clean.depth.clone();
+                frame.ir = clean.ir.clone();
+                noise::apply(&mut frame, noise_seed, k as u64);
+                let last_pose = slam.current_pose;
+                let hint = markers.estimate(&frame, &last_pose);
+                let status = slam.follow_pose(hint);
+                let fixed = status.state == TrackingState::Tracking;
+                if fixed && anchor.is_none() {
+                    anchor = Some(scene.truth[k].then(&Pose::of(&status.current_pose).inverse()));
+                }
+                if fixed {
+                    continue;
+                }
+                // A lost frame: why?
+                let rep = markers.report();
+                let found = rep.detected_left;
+                let tri = rep.triangulated;
+                let (inliers, rms, kind) = (rep.inliers, rep.rms_mm, rep.hint);
+                let map_size = rep.map_size;
+                // Step B item 2: is a badly placed entry (> 1.5 mm off its true sticker) among
+                // the markers this frame sees? Map the frame's triangulated markers into the
+                // world with the TRUE pose (last_pose is stale on a lost frame), find the map
+                // entry each sits on, and check that entry against the truth.
+                let mut bad_entry = false;
+                if let Some(a) = anchor {
+                    let m = map.lock().unwrap();
+                    let true_pose = scene.truth[k];
+                    let map_from_world = a.inverse();
+                    for mk in markers.last_markers() {
+                        let w = true_pose.apply(mk.position.as_dvec3());
+                        let in_map = map_from_world.apply(w).as_vec3();
+                        if let Some(e) = m.markers.iter().min_by(|x, y| x.pos().distance(in_map).total_cmp(&y.pos().distance(in_map))) {
+                            if e.pos().distance(in_map) < 3.0 {
+                                // This frame's marker sits on that map entry: how far is the
+                                // entry from its own nearest true sticker (in the world)?
+                                let ew = a.apply(e.pos().as_dvec3()).as_vec3();
+                                let d = truth.iter().map(|t| ew.distance(*t)).fold(f32::MAX, f32::min);
+                                if d > 1.5 {
+                                    bad_entry = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                let reason = match (found, tri, kind) {
+                    (0, _, _) => "no dots detected",
+                    (_, 0, _) => "no stereo pair triangulated",
+                    (_, _, None) if inliers < 3 => "fewer than 3 inliers",
+                    (_, _, None) => "fit above prior_max_rms (2.0 mm)",
+                    (_, _, Some(HintKind::Prior)) => "prior only (fit not fixed-quality or far)",
+                    (_, _, Some(HintKind::Fixed)) => "fixed but not followed",
+                };
+                let reason = if rep.stale_ir { "stale IR pair" } else { reason };
+                println!(
+                    "{} {} {} {} {} {:.3} {:?} {} {} {}",
+                    name, k + 1, found, tri, inliers, rms, kind, map_size, bad_entry, reason
+                );
+                *table.entry(reason.to_string()).or_default() += 1;
+                total_lost += 1;
+                if bad_entry {
+                    bad_entry_lost += 1;
+                }
+            }
+        }
+    }
+    println!("\nreason -> lost frames:");
+    for (r, n) in &table {
+        println!("  {n:5}  {r}");
+    }
+    println!("total lost {total_lost}, of them with a >1.5 mm-off map entry among their markers: {bad_entry_lost}");
 }
