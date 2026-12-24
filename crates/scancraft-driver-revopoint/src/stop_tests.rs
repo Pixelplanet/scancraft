@@ -279,6 +279,11 @@ fn a_start_that_is_called_off_does_not_light_the_scanner_up() {
     assert!(!fake.got(from, "0xb04 1") && LIGHT_OFF.iter().all(|m| fake.got(from, m)), "{}", fake.text(from));
     assert!(fake.wait_closed(Duration::from_secs(2)));
     assert_all_ended(&dev, &fake);
+    // While the mode is set up: the message for the light is not sent any more.
+    let from = start(&mut dev, "0x911");
+    assert!(!fake.got(from, "0xb04 1") && LIGHT_OFF.iter().all(|m| fake.got(from, m)), "{}", fake.text(from));
+    assert!(fake.wait_closed(Duration::from_secs(2)));
+    assert_all_ended(&dev, &fake);
     // Before the media stream is opened: only the format is set, no stream and no light.
     let from = start(&mut dev, "set_depth_output_fmt");
     assert!(!fake.got(from, crate::fake_http::OPEN) && !fake.got(from, "0xb04"), "{}", fake.text(from));

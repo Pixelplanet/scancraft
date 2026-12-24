@@ -604,6 +604,10 @@ impl RevopointDevice {
             fmt.trim(),
             reso.trim()
         );
+        if cancelled() {
+            self.let_go();
+            return Err(start_cancelled());
+        }
 
         // The decode thread and the configuration after the first frame share the mode.
         let mode = Arc::new(tokio::sync::Mutex::new(mode));
@@ -694,6 +698,8 @@ impl RevopointDevice {
         }
         let what = mode.lock().await.setup_label();
         self.progress.report(StartStage::SettingUp { what: what.to_string() });
+        // A Stop during the setup ends it before the next message, not after the last one.
+        self.ctl.stop_messages_when(cancel.clone());
         let configured = async {
             mode.lock().await.configure(&self.ctl).await?;
             if illuminate_rgb {
@@ -701,6 +707,7 @@ impl RevopointDevice {
             }
             Ok(())
         }.await;
+        self.ctl.stop_messages_when(None);
         let commands = self.ctl.take_transcript();
         self.last_stream = serde_json::json!({
             "output_fmt": spec.output_fmt,

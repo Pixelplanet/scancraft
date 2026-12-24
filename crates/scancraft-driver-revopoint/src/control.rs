@@ -9,6 +9,7 @@
 use crate::protocol::RevopointCgiEndpoints;
 use async_trait::async_trait;
 use scancraft_driver::DriverError;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::time::Duration;
 
@@ -252,6 +253,8 @@ pub struct Control {
     /// While `Some`, every control query sent (shared by all clones): the setup of a stream as
     /// it was actually sent, for the capture record ([`Control::start_transcript`]).
     transcript: Arc<std::sync::Mutex<Option<Vec<String>>>>,
+    /// Set while a start configures the DSP ([`Control::stop_messages_when`]).
+    called_off: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>>,
 }
 
 impl Control {
@@ -263,7 +266,7 @@ impl Control {
     /// A control plane over an injected transport (e.g. the USB shell); `ip` is only a label used
     /// by Wi-Fi callers to reach the media stream and the IMU port.
     pub fn with_transport(transport: impl ControlTransport + 'static, ip: &str) -> Self {
-        Self { transport: Arc::new(transport), ip: ip.to_string(), transcript: Default::default() }
+        Self { transport: Arc::new(transport), ip: ip.to_string(), transcript: Default::default(), called_off: Default::default() }
     }
 
     /// See [`ControlTransport::safe_during_stream`].
@@ -280,6 +283,12 @@ impl Control {
     /// stream on this link (Wi-Fi: always; USB: only over HID with the switch on).
     pub fn full_field_camera_live(&self) -> bool {
         ["0x488 1", "0x911 3000", "0xb07 0"].iter().all(|m| self.preisp_during_stream(m))
+    }
+
+    /// Until this is called with `None`, [`Self::preisp`] sends nothing once `called_off` is set (it
+    /// is an error then). The stop sequence is not held up by it.
+    pub(crate) fn stop_messages_when(&self, called_off: Option<Arc<AtomicBool>>) {
+        *self.called_off.lock().unwrap() = called_off;
     }
 
     /// Starts keeping every control query sent from now on (a running transcript is restarted).
@@ -355,6 +364,9 @@ impl Control {
     /// accepted the message; its own verdict is in the kernel log (device-internals.md).
     /// Writes are spaced: back-to-back exposure writes have stalled the stream (prior-art.md).
     pub async fn preisp(&self, args: &str) -> Result<(), DriverError> {
+        if self.called_off.lock().unwrap().as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err(DriverError::Other("the start was stopped".into()));
+        }
         let query = RevopointCgiEndpoints::system_cmd_query(&format!("echo s {args} > /dev/rk_preisp"));
         let t = std::time::Instant::now();
         if let Some(sent) = self.transport.preisp_direct(args).await {
