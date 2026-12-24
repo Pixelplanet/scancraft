@@ -560,3 +560,23 @@ fn fonts_ctx() -> egui::Context {
     scancraft_ui::fonts::install(&ctx);
     ctx
 }
+
+// ------------------------------------------------------------------ rank 12: the strip
+
+/// The strip refuses Continue after a change of the setup, and no longer says at the same time
+/// what it "would use".
+#[test]
+fn the_strip_does_not_contradict_its_grey_continue_button() {
+    use scancraft_driver::LightSource;
+    let mut app = pop4_app();
+    add_pass(&mut app, 1, AlignState::Reference);
+    app.passes[0].meta.scan_config = app.scan_config.clone();
+    app.last_capture = Some(LastCapture { pass: Some(1), map: None });
+    pick_light(&mut app, LightSource::HybridHd);
+    let strip = |a: &mut ScanCraftApp, ui: &mut egui::Ui| crate::ui_setup::pass_strip(a, ui);
+    let text = painted(&mut app, strip).join(" | ");
+    assert!(!text.contains("Continue would use"), "{text}");
+    assert!(text.contains("Continue only if the object has not moved."), "{text}");
+    let why = tooltip(&mut app, "Continue This Pass", strip);
+    assert!(why.contains("The setup differs from this pass's"), "{why}");
+}

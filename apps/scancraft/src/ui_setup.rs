@@ -1384,9 +1384,6 @@ pub fn pass_strip(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             app.new_pass_other_settings();
         }
         dim(ui, &format!("Continue uses {name}'s own settings. Continue only if the object has not moved."));
-        if let Some(own) = &own {
-            dim(ui, &format!("The setup now differs: Continue would use {own}."));
-        }
     });
     ui.add_space(t.space_6);
 }
