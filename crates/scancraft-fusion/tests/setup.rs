@@ -15,7 +15,7 @@ mod support;
 
 use std::sync::atomic::AtomicBool;
 
-use glam::Vec3;
+use glam::{Quat, Vec3};
 use scancraft_fusion::{remove_setup, SetupConfig};
 use support::*;
 
@@ -326,6 +326,15 @@ fn feature_coverage_refuses_the_wrong_setup() {
     let spec = CaseSpec { part: Part::Box, noise: 0.05, off_mm: 0.3, off_deg: 0.0, vis: Vis::Full, seed: 1 };
     let (_, r) = run_case_scenes(&spec, &wrong_setup_scene(), &setup_scene(), None);
     assert!(r.refused.is_some(), "wrong setup not refused");
+}
+
+#[test]
+fn rotation_metric_resolves_small_angles() {
+    for degrees in [0.0f32, 0.001, 0.01, 0.03, 0.04, 0.2] {
+        let q = Quat::from_rotation_z(degrees.to_radians());
+        let measured = rotation_angle_deg(q);
+        assert!((measured - degrees).abs() < 1e-5, "{degrees} degrees read as {measured}");
+    }
 }
 
 /// One million pass points against one million setup points: bounded time and memory, no panic.

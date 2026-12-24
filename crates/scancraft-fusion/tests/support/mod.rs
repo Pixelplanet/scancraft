@@ -669,6 +669,20 @@ impl PointGrid {
     }
 }
 
+/// Rotation angle in degrees, computed in f64 from the vector part. Unlike `2*acos(w)`
+/// in f32, this resolves angles around the 0.03 degree correction target.
+pub fn rotation_angle_deg(q: Quat) -> f32 {
+    let norm = (q.x as f64).hypot(q.y as f64).hypot(q.z as f64).hypot(q.w as f64);
+    if norm == 0.0 {
+        return 0.0;
+    }
+    let x = q.x as f64 / norm;
+    let y = q.y as f64 / norm;
+    let z = q.z as f64 / norm;
+    let vector = (x * x + y * y + z * z).sqrt().clamp(0.0, 1.0);
+    (2.0 * vector.asin().to_degrees()) as f32
+}
+
 /// The measurements of one run against the targets.
 #[derive(Default, Clone, Debug)]
 pub struct Metrics {
@@ -833,7 +847,7 @@ pub fn evaluate(
     // Correction error, measured by where the found correction puts known setup points.
     if let Some(c) = removal.correction {
         let q = c.rotation * true_rot;
-        m.rot_err_deg = 2.0 * q.w.abs().clamp(-1.0, 1.0).acos().to_degrees();
+        m.rot_err_deg = rotation_angle_deg(q);
         let mut sum = 0.0f32;
         let mut n = 0usize;
         for (i, p) in setup_cloud.truth.iter().enumerate() {
@@ -1205,7 +1219,7 @@ pub fn lsq_fit(pairs: &[(Vec3, Vec3)]) -> (Quat, Vec3) {
 /// fit puts known setup-frame points.
 pub fn correction_error(r: Quat, t: Vec3, rot: Quat, trans: Vec3, setup_cloud: &Cloud) -> (f32, f32, f32) {
     let q_err = r * rot;
-    let rot_err = 2.0 * q_err.w.abs().clamp(-1.0, 1.0).acos().to_degrees();
+    let rot_err = rotation_angle_deg(q_err);
     let mut max_e = 0.0f32;
     let mut sum = 0.0f32;
     let mut n = 0usize;
