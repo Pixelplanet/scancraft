@@ -1833,7 +1833,10 @@ impl ScanCraftApp {
         // A free name proposed earlier that is taken by now (another tab, app or computer saved
         // there meanwhile): what is there now is never replaced; the next free name is proposed.
         if let Some((beside, proposal)) = self.project.proposed.clone() {
-            if same_path(&proposal, &target) && target.exists() {
+            // Refuse only when something is really there: a project or pass data (`occupied`),
+            // or an existing bundle file. An empty folder this save itself created and failed
+            // to fill is tried again, not taken for another save's.
+            if same_path(&proposal, &target) && target.exists() && crate::storage::occupied(&target).is_some() {
                 self.propose_beside(&beside);
                 self.save_refused(format!("Not saved: {} was created meanwhile by another save. The Save card now proposes {}", target.display(), self.settings.project_path));
                 return;

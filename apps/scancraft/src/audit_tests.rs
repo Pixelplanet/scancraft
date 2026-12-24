@@ -2124,3 +2124,66 @@ fn a_save_copies_the_whole_folder_of_a_scan_that_was_never_saved() {
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ------------------------------------- SAVE-4: a failed save to a proposed name can be tried again
+
+/// A save to a proposed name that failed leaves the folder the lock attempt created empty
+/// behind. Trying the same save again must not refuse it as "created meanwhile by another
+/// save": the folder holds nothing (`occupied` is `None`), so it is this save's own leftover.
+/// Before, any existing folder at the proposed name was refused.
+#[test]
+fn a_failed_save_to_a_proposed_name_can_be_tried_again_there() {
+    let dir = temp_dir("save4-retry");
+    let folder = saved_folder(&dir, "Part", "saved", None);
+    foreign_lock(&folder, other_pc());
+    let mut app = self::app();
+    app.open_project(folder.clone());
+    app.open_read_only();
+    finish_job(&mut app);
+    let proposal = std::path::PathBuf::from(&app.settings.project_path);
+    assert!(app.project.proposed.is_some(), "a free name is proposed: {}", app.status);
+    // The state a failed save leaves: the proposed folder exists but is empty (the lock
+    // attempt created it, the job never wrote anything).
+    std::fs::create_dir_all(&proposal).unwrap();
+    assert!(proposal.exists() && crate::storage::occupied(&proposal).is_none());
+    // The same save to the same name goes through (it is not taken for another save's).
+    app.save_project(proposal.clone());
+    finish_job(&mut app);
+    assert!(app.status.starts_with("Saved"), "the retry was refused: {}", app.status);
+    assert_eq!(app.project.path.as_deref(), Some(proposal.as_path()));
+    assert_eq!(on_disk(&proposal).notes, "saved");
+    release(&mut app);
+    let _ = std::fs::remove_file(scancraft_io::lock::LockFile::path_for(&folder));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The other side: a proposed name that another save really took (a project is there) is
+/// still refused, and the next free name proposed.
+#[test]
+fn a_proposed_name_really_taken_is_still_refused() {
+    let dir = temp_dir("save4-taken");
+    let folder = saved_folder(&dir, "Part", "saved", None);
+    foreign_lock(&folder, other_pc());
+    let mut app = self::app();
+    app.open_project(folder.clone());
+    app.open_read_only();
+    finish_job(&mut app);
+    let proposal = std::path::PathBuf::from(&app.settings.project_path);
+    assert!(app.project.proposed.is_some());
+    // Another save really made a project there.
+    let mut other = self::app();
+    add_fixed_pass(&mut other, 1, table_and_block(), Transform::default());
+    other.project.notes = "the other save".into();
+    other.save_project(proposal.clone());
+    finish_job(&mut other);
+    assert_eq!(other.project.path.as_deref(), Some(proposal.as_path()), "{}", other.status);
+    release(&mut other);
+    // This tab's save to the same name is refused; the next free name is proposed.
+    app.save_project(proposal.clone());
+    assert!(app.busy.is_none() && app.status.contains("created meanwhile"), "{}", app.status);
+    assert!(app.project.path.is_none(), "nothing was saved over the other project");
+    assert_eq!(on_disk(&proposal).notes, "the other save", "the other project is untouched");
+    release(&mut app);
+    let _ = std::fs::remove_file(scancraft_io::lock::LockFile::path_for(&folder));
+    let _ = std::fs::remove_dir_all(&dir);
+}
