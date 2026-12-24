@@ -15,6 +15,9 @@ use scancraft_core::Transform;
 use scancraft_driver::mock::{MockDevice, MockMotion, MockPart, MockShape, TurnProfile};
 use scancraft_driver::{ScanConfig, TrackingMode, TurntableMode};
 use scancraft_pipeline::{pipeline_with, ColourGeometryOptions, PipelineOptions};
+use scancraft_refine::closure::pairs::{fit_all_pairs, fit_pair_from, select_pairs};
+use scancraft_refine::closure::view::build_views;
+use scancraft_refine::closure::{ClosureSettings, Picture};
 use scancraft_refine::math::Pose;
 use scancraft_refine::{refine_pass, Decision, Settings as RefineSettings, StoredFrame};
 use scancraft_slam::{JointColourConfig, KeyframeData, Tracker, TrackerConfig, TrackingState};
@@ -668,5 +671,345 @@ fn ap_baseline() {
             s_ref.max_deg,
             s_ref.kept
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Step 2: view.rs and pairs.rs verified against exact simulator truth
+// ---------------------------------------------------------------------------
+
+fn make_stored_and_pics<'a>(
+    cap: &'a PassCapture,
+) -> (Vec<StoredFrame<'a>>, Vec<Picture<'a>>) {
+    let stored: Vec<StoredFrame<'a>> = cap
+        .keyframes
+        .iter()
+        .zip(&cap.meta)
+        .map(|(data, &(session, number, time_ms))| StoredFrame {
+            data,
+            session,
+            number,
+            time_ms,
+        })
+        .collect();
+    let pics: Vec<Picture<'a>> = cap
+        .pictures
+        .iter()
+        .map(|(session, rgb)| Picture {
+            rgb,
+            session: *session,
+        })
+        .collect();
+    (stored, pics)
+}
+
+fn pair_truth_error(
+    pair: &scancraft_refine::closure::pairs::FittedPair,
+    views: &[scancraft_refine::closure::view::View],
+    pic_truth: &[Transform],
+) -> (f64, f64) {
+    let ta = Pose::of(&pic_truth[views[pair.a].pic_idx]);
+    let tb = Pose::of(&pic_truth[views[pair.b].pic_idx]);
+    let rel_truth = tb.inverse().then(&ta);
+    let err = pair.link.rel.then(&rel_truth.inverse());
+    let deg = err.angle_deg();
+    let piv = views[pair.b].centre;
+    let mm = (err.apply(piv) - piv).length();
+    (deg, mm)
+}
+
+/// Step 2 test: a pair started 4 degrees off ends at the right place or is refused (print and
+/// surface do not both fit there).
+#[test]
+fn pair_started_four_degrees_off_ends_right_or_is_refused() {
+    let spec = live_spec("PAIR_4DEG", 6.0, 220.0, 0.35, 9.0, TurnProfile::Constant, 24);
+    let cap = run_capture(&spec);
+    let (stored, pics) = make_stored_and_pics(&cap);
+    let s = ClosureSettings::default();
+    let cancel = AtomicBool::new(false);
+    let (views, skipped) = build_views(&stored, &pics, &s, &cancel).unwrap();
+    assert_eq!(skipped, 0);
+    assert!(views.len() >= 4, "views {}", views.len());
+
+    let mut tested = 0usize;
+    for i in 0..views.len().saturating_sub(1) {
+        let j = i + 1;
+        let ta = Pose::of(&cap.pic_truth[views[i].pic_idx]);
+        let tb = Pose::of(&cap.pic_truth[views[j].pic_idx]);
+        let rel_truth = tb.inverse().then(&ta);
+        // Perturb the start by 4 degrees around the view middle (z-axis in b's frame).
+        let rot4 = Pose::small(
+            &[0.0, 0.0, 4.0f64.to_radians(), 0.0, 0.0, 0.0],
+            views[j].centre,
+        );
+        let bad_start = rot4.then(&rel_truth);
+        tested += 1;
+        if let Some(fitted) = fit_pair_from(&views, i, j, true, 360.0, Some(bad_start), &s) {
+            let (deg, mm) = pair_truth_error(&fitted, &views, &cap.pic_truth);
+            assert!(
+                deg < 1.5 && mm < 2.0,
+                "pair ({i},{j}) started 4 deg off accepted at wrong pose: {deg:.2} deg / {mm:.2} mm"
+            );
+        }
+    }
+    assert!(tested >= 3);
+}
+
+/// Step 2 test: print that repeats every ~45 degrees on a round body gives no loop (and without
+/// the drift-bound rule, loops snap ~41 degrees off onto the next repeat copy).
+#[test]
+fn repeating_45deg_print_gives_no_loop() {
+    let spec = repeat_spec(
+        "REP_cyl_45deg_step55",
+        5.5,
+        230.0,
+        0.55,
+        6.875,
+        0.0,
+        4,
+        MockShape::Cylinder,
+        true,
+        78,
+    );
+    let cap = run_capture(&spec);
+    let (stored, pics) = make_stored_and_pics(&cap);
+    let s = ClosureSettings::default();
+    let cancel = AtomicBool::new(false);
+    let (views, skipped) = build_views(&stored, &pics, &s, &cancel).unwrap();
+    let (turn_cands, loop_cands) = select_pairs(&views, &s);
+    let (_turns, loops, _) = fit_all_pairs(&views, &turn_cands, &loop_cands, &s, &cancel).unwrap();
+    println!(
+        "REP_cyl_45deg_step55: pics {} views {} skipped_repeat {} loop_cands {} accepted_loops {}",
+        pics.len(),
+        views.len(),
+        skipped,
+        loop_cands.len(),
+        loops.len()
+    );
+    assert_eq!(loops.len(), 0, "repeating ~45-deg print must produce 0 loops");
+
+    // Verify both the rival check and drift bound are doing real work:
+    // 1) Switching off `check_rival` lets repeating-print loops slip through.
+    let mut s_norival = s.clone();
+    s_norival.check_rival = false;
+    let (_, loops_norival, _) =
+        fit_all_pairs(&views, &turn_cands, &loop_cands, &s_norival, &cancel).unwrap();
+    assert!(
+        !loops_norival.is_empty(),
+        "without rival check the 45-deg repeat must admit loops"
+    );
+    // 2) Switching off `check_drift_bound` too admits ~41-deg wrong loops snapped onto the next
+    // repeat sector.
+    let mut s_noboth = s_norival;
+    s_noboth.check_drift_bound = false;
+    let (_, loops_noboth, _) =
+        fit_all_pairs(&views, &turn_cands, &loop_cands, &s_noboth, &cancel).unwrap();
+    let wrong_30 = loops_noboth
+        .iter()
+        .filter(|lp| pair_truth_error(lp, &views, &cap.pic_truth).0 > 30.0)
+        .count();
+    assert!(
+        wrong_30 > 0,
+        "without rival + drift bound the 45-deg repeat must admit >30-deg wrong loops (got {})",
+        loops_noboth.len()
+    );
+}
+
+/// Step 2 test: print-only pair poses fail on a part turning before a still, printed desk;
+/// print + surface passes (or refuses bad poses).
+#[test]
+fn print_only_fails_before_still_printed_desk_while_print_and_surface_passes() {
+    // A small textured vase turning before a strongly printed static desk: without the still-desk
+    // filter + surface check, a print-only fit at a near-zero live relative pose (360-deg loop
+    // where live drifted by 5 deg so rel_live ~ 0 deg) latches onto the still desk!
+    let dist = 250.0f32;
+    let motion = MockMotion {
+        camera_distance_mm: Some(dist),
+        texture_contrast: 0.55,
+        texture_cell_mm: 8.0,
+        vase_offset_mm: [45.0, 0.0],
+        depth_noise_mm: 0.3,
+        period_ms: 330,
+        part: MockPart {
+            shape: MockShape::Vase,
+            scale: 0.95,
+            printed_deg: 360.0,
+            repeats_around_only: false,
+            desk_print: 0.65,
+        },
+        ..sc2_motion(5.0)
+    };
+    let spec = turntable_scene("DESK_TEST", motion, 20, dist * 0.5, 500.0 * dist / 330.0);
+    let cap = run_capture(&spec);
+    let (stored, pics) = make_stored_and_pics(&cap);
+    let cancel = AtomicBool::new(false);
+    let s_full = ClosureSettings::default();
+    let (views_full, _) = build_views(&stored, &pics, &s_full, &cancel).unwrap();
+    assert!(views_full.len() >= 3, "views {}", views_full.len());
+
+    let mut s_print_only = ClosureSettings::default();
+    s_print_only.use_surface = false;
+    s_print_only.check_surface_gap = false;
+    s_print_only.filter_still_pixels = false;
+    s_print_only.check_free_space = false;
+    s_print_only.check_drift_bound = false;
+    let (views_po, _) = build_views(&stored, &pics, &s_print_only, &cancel).unwrap();
+    assert!(views_po.len() >= 3);
+
+    // Pair (0, 1) where the part turned ~5-20 deg before the still printed desk:
+    // print-only started at identity latches onto the still desk, whereas print + surface
+    // strips the still desk and fits the turning part cleanly!
+    let (a, b) = (0usize, 1usize);
+    let ta = Pose::of(&cap.pic_truth[views_full[a].pic_idx]);
+    let tb = Pose::of(&cap.pic_truth[views_full[b].pic_idx]);
+    let rel_truth = tb.inverse().then(&ta);
+    assert!(
+        rel_truth.angle_deg() >= 4.0,
+        "views 0 and 1 should be >= 4 deg apart, got {:.2}",
+        rel_truth.angle_deg()
+    );
+
+    let print_only = fit_pair_from(&views_po, a, b, true, 360.0, Some(Pose::IDENTITY), &s_print_only);
+    let po_err = print_only
+        .as_ref()
+        .map(|p| pair_truth_error(p, &views_po, &cap.pic_truth));
+    let full = fit_pair_from(&views_full, a, b, true, 360.0, None, &s_full);
+    let full_err = full
+        .as_ref()
+        .map(|p| pair_truth_error(p, &views_full, &cap.pic_truth));
+    let mut s_diag = s_full.clone();
+    s_diag.check_surface_gap = false;
+    s_diag.check_drift_bound = false;
+    let diag = fit_pair_from(&views_full, a, b, true, 360.0, None, &s_diag);
+    println!(
+        "still printed desk (truth turn {:.1} deg, feats {}/{}): print-only={:?} (err={:?}), print+surface={:?} (err={:?}), diag={:?}",
+        rel_truth.angle_deg(),
+        views_full[a].features.len(),
+        views_full[b].features.len(),
+        print_only.as_ref().map(|p| p.inliers_6px),
+        po_err,
+        full.as_ref().map(|p| (p.inliers_6px, p.surface_median_mm)),
+        full_err,
+        diag.as_ref().map(|p| (p.inliers_6px, p.total_matches, p.surface_compared, p.surface_median_mm, p.surface_share_05, p.diff_deg, p.through, pair_truth_error(p, &views_full, &cap.pic_truth)))
+    );
+    // Print-only accepts a wildly wrong pose (> 5 deg off, latched onto the still printed desk).
+    let (po_deg, _) = po_err.expect("print-only must latch onto the still printed desk");
+    assert!(
+        po_deg > 5.0,
+        "print-only should fail on the still printed desk, got {po_deg:.2} deg"
+    );
+    // Print + surface recovers the true turning object cleanly (< 1 deg / < 1 mm)!
+    let (f_deg, f_mm) = full_err.expect("print+surface must pass on the turning part");
+    assert!(
+        f_deg < 1.0 && f_mm < 1.0,
+        "print+surface error too large: {f_deg:.2} deg / {f_mm:.2} mm"
+    );
+    // And even when started at IDENTITY (18 deg off), print+surface must never accept the desk pose.
+    if let Some(bad) = fit_pair_from(&views_full, a, b, true, 360.0, Some(Pose::IDENTITY), &s_full) {
+        let (bd, bm) = pair_truth_error(&bad, &views_full, &cap.pic_truth);
+        assert!(
+            bd < 2.0 && bm < 2.0,
+            "print+surface started at IDENTITY accepted wrong pose: {bd:.2} deg / {bm:.2} mm"
+        );
+    }
+}
+
+/// Step 2 diagnostic: check views, skipped_repeat, loop_cands, accepted_loops on all repeat scenes.
+#[test]
+#[ignore]
+fn ap_step2_repeats() {
+    let s = ClosureSettings::default();
+    let cancel = AtomicBool::new(false);
+    for spec in all_scenes().into_iter().filter(|sc| sc.name.starts_with("REP_")) {
+        let cap = run_capture(&spec);
+        let (stored, pics) = make_stored_and_pics(&cap);
+        let (views, skipped) = build_views(&stored, &pics, &s, &cancel).unwrap();
+        let (turn_cands, loop_cands) = select_pairs(&views, &s);
+        let (turns, loops, _) = fit_all_pairs(&views, &turn_cands, &loop_cands, &s, &cancel).unwrap();
+        println!(
+            "{:<16} kf={:>3} pics={:>2} views={:>2} skip_rep={:>2} turn={:>2}/{:>2} loops={:>2}/{:>2}",
+            cap.name,
+            cap.keyframes.len(),
+            pics.len(),
+            views.len(),
+            skipped,
+            turns.len(),
+            turn_cands.len(),
+            loops.len(),
+            loop_cands.len()
+        );
+    }
+}
+
+/// Step 2 evaluation: inspect all accepted turn pairs and loop pairs against exact simulator truth
+/// on SC3, SF_071_247, HH_PRINT, and SLE_420.
+#[test]
+#[ignore]
+fn ap_step2_pairs_truth() {
+    let scenes = [
+        sc3_spec(),
+        small_far_spec("SF_071_247", 0.71, 247.0, 30.0, 5.5, 78),
+        handheld_sweep_spec("HH_PRINT", 0.5),
+        live_spec("SLE_420", 8.0, 220.0, 0.2, 9.0, TurnProfile::Constant, 55),
+    ];
+    let s = ClosureSettings::default();
+    let cancel = AtomicBool::new(false);
+    for spec in &scenes {
+        let cap = run_capture(spec);
+        let (stored, pics) = make_stored_and_pics(&cap);
+        let (views, skipped) = build_views(&stored, &pics, &s, &cancel).unwrap();
+        let (turn_cands, loop_cands) = select_pairs(&views, &s);
+        let (turns, loops, usual_thr) =
+            fit_all_pairs(&views, &turn_cands, &loop_cands, &s, &cancel).unwrap();
+        let stats = |list: &[scancraft_refine::closure::pairs::FittedPair]| {
+            let mut errs: Vec<(f64, f64)> = list
+                .iter()
+                .map(|p| pair_truth_error(p, &views, &cap.pic_truth))
+                .collect();
+            let bad_3_5 = errs.iter().filter(|&&(d, m)| d > 3.0 || m > 5.0).count();
+            let above_1_2 = errs.iter().filter(|&&(d, m)| d > 1.0 || m > 2.0).count();
+            let max_d = errs.iter().map(|e| e.0).fold(0.0f64, f64::max);
+            let max_m = errs.iter().map(|e| e.1).fold(0.0f64, f64::max);
+            errs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let med_d = errs.get(errs.len() / 2).map_or(0.0, |e| e.0);
+            errs.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let med_m = errs.get(errs.len() / 2).map_or(0.0, |e| e.1);
+            (med_d, max_d, med_m, max_m, above_1_2, bad_3_5)
+        };
+        let ts = stats(&turns);
+        let ls = stats(&loops);
+        println!(
+            "{:<12} views {:>3} (skip {}) | turns {:>3}/{:>3} med {:.2}d/{:.2}mm max {:.2}d/{:.2}mm (>1/2: {}, >3/5: {}) | loops {:>3}/{:>3} med {:.2}d/{:.2}mm max {:.2}d/{:.2}mm (>1/2: {}, >3/5: {}) | thr {:.4}",
+            cap.name,
+            views.len(),
+            skipped,
+            turns.len(),
+            turn_cands.len(),
+            ts.0,
+            ts.2,
+            ts.1,
+            ts.3,
+            ts.4,
+            ts.5,
+            loops.len(),
+            loop_cands.len(),
+            ls.0,
+            ls.2,
+            ls.1,
+            ls.3,
+            ls.4,
+            ls.5,
+            usual_thr
+        );
+        assert_eq!(ls.5, 0, "{}: {} accepted loops > 3 deg or 5 mm wrong", cap.name, ls.5);
+        if !loops.is_empty() {
+            assert!(
+                ls.4 as f64 / loops.len() as f64 <= 0.05 + 1e-9,
+                "{}: {}/{} loops > 1 deg or 2 mm wrong",
+                cap.name,
+                ls.4,
+                loops.len()
+            );
+        }
     }
 }
