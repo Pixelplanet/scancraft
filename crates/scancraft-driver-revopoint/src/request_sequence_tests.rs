@@ -212,8 +212,9 @@ fn a_normal_start_and_stop_sends_what_it_always_sent() {
         }
         let mut found = differences(now, was, tolerance.unwrap_or(3000));
         for (i, ((gap, request), (before, _))) in now.iter().zip(was).enumerate() {
-            let after_first_frame = i > 0 && now[i - 1].1.contains("set_trigger_mode");
-            if *before >= 30 && *gap < before * 2 / 3 && tolerance.is_none() && !after_first_frame {
+            // (The first request's time is only the test's own way to it.)
+            let own_pause = i > 0 && !now[i - 1].1.contains("set_trigger_mode");
+            if *before >= 30 && *gap < before * 2 / 3 && tolerance.is_none() && own_pause {
                 found.push(format!("{request} came already {gap} ms after the one before, not {before} ms"));
             }
         }

@@ -287,6 +287,12 @@ impl RevopointDevice {
         Ok(device)
     }
 
+    /// Uses `path` as the scanner lock instead of this PC's: tests with a fake scanner of their own.
+    #[doc(hidden)]
+    pub fn set_lock_path(&mut self, path: std::path::PathBuf) {
+        self.lock_path = path;
+    }
+
     /// Builds the USB link (control through the scanner's CGI over the extension unit's shell,
     /// depth through Media Foundation) for the scanner with `serial` (the first one on USB when
     /// `None`), and the device on top of it. Windows only.
@@ -462,6 +468,11 @@ impl RevopointDevice {
         // be on, so the stop is made up for now that the scanner answers again.
         let owed = UNCONFIRMED_STOPS.lock().unwrap().contains(&ctl.ip);
         let usb = matches!(info.active_transport, DeviceTransport::Usb { .. });
+        // (A test's made-up stop leaves this PC's own lock to the tests that check it.)
+        #[cfg(test)]
+        let lock_path = if owed { crate::scanner_lock::test_lock_path(&ctl.ip) } else { crate::scanner_lock::lock_path() };
+        #[cfg(not(test))]
+        let lock_path = crate::scanner_lock::lock_path();
         let mut device = Self {
             info,
             capabilities,
@@ -490,7 +501,7 @@ impl RevopointDevice {
             key_tx: broadcast::channel(16).0,
             applied_format: None,
             open_light: None,
-            lock_path: crate::scanner_lock::lock_path(),
+            lock_path,
             stop_owed: Arc::new(AtomicBool::new(owed)),
             abandoned: None,
             abandoned_wait: ABANDONED_WAIT,
@@ -1436,6 +1447,10 @@ mod stop_tests;
 #[cfg(test)]
 #[path = "request_sequence_tests.rs"]
 mod request_sequence_tests;
+
+#[cfg(test)]
+#[path = "sweep_tests.rs"]
+mod sweep_tests;
 
 #[cfg(test)]
 mod fake_scanner_tests {

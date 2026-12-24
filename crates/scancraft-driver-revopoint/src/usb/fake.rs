@@ -3,6 +3,7 @@
 //! `mv`, `rm`, `: > file`), so the control transport is exercised end to end without a device.
 
 use super::XuChannel;
+use crate::fake_http::{Fault, When, NOT_SENT};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -30,11 +31,15 @@ struct State {
     default_answer: String,
     /// Told every DSP message (`echo s … > /dev/rk_preisp`) and every CGI query, in order.
     watch: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    /// Commands since [`FakeXu::arm`], and which of them go wrong.
+    commands: usize,
+    fault: Option<(When, Fault)>,
 }
+
 
 impl FakeXu {
     pub(crate) fn new() -> Self {
-        Self { state: Arc::new(Mutex::new(State { fs: HashMap::new(), answers: HashMap::new(), open: None, read_error: false, shell_blocks: 0, xu_writes: 0, hid_reports: 0, default_answer: String::new(), watch: None })) }
+        Self { state: Arc::new(Mutex::new(State { fs: HashMap::new(), answers: HashMap::new(), open: None, read_error: false, shell_blocks: 0, xu_writes: 0, hid_reports: 0, default_answer: String::new(), watch: None, commands: 0, fault: None })) }
     }
 
     pub(crate) fn set_answer(&self, query: &str, answer: &str) {
@@ -51,6 +56,23 @@ impl FakeXu {
         let mut st = self.state.lock().unwrap();
         st.default_answer = answer.to_string();
         st.watch = Some(watch);
+    }
+
+    /// Counts commands from here on and gives those `when` names the `fault`: [`Fault::Hangs`] is a
+    /// command that is taken but does nothing (a DSP message, which nothing answers, still runs);
+    /// every other fault is a failed write.
+    pub(crate) fn arm(&self, when: When, fault: Fault) {
+        let mut st = self.state.lock().unwrap();
+        (st.commands, st.fault) = (0, Some((when, fault)));
+    }
+
+    pub(crate) fn disarm(&self) {
+        self.state.lock().unwrap().fault = None;
+    }
+
+    /// Commands since [`Self::arm`].
+    pub(crate) fn count(&self) -> usize {
+        self.state.lock().unwrap().commands
     }
 
     pub(crate) fn put_file(&self, path: &str, bytes: &[u8]) {
@@ -115,7 +137,7 @@ impl XuChannel for FakeXu {
             7 => {
                 st.shell_blocks += 1;
                 let text = String::from_utf8_lossy(data).trim_end_matches('\0').to_string();
-                exec_locked(&mut st, &text)
+                command_locked(&mut st, &text)
             }
             1 => {
                 if data.first() == Some(&0x01) {
@@ -141,10 +163,32 @@ impl super::CommandSink for FakeHid {
         let text = super::hid::parse_trans_cmd(&report).ok_or_else(|| io::Error::other("malformed TRANS_CMD report"))?;
         let mut st = self.0.state.lock().unwrap();
         st.hid_reports += 1;
-        exec_locked(&mut st, &text)
+        command_locked(&mut st, &text)
     }
     fn route(&self) -> &'static str {
         "HID"
+    }
+}
+
+/// One command from the host, with the fault it is to get.
+fn command_locked(st: &mut State, text: &str) -> io::Result<()> {
+    let n = st.commands;
+    st.commands += 1;
+    let hit = |when: &When| match when {
+        When::Nth(i) => n == *i,
+        When::From(i) => n >= *i,
+        When::Matching(m) => text.contains(m.as_str()),
+    };
+    match st.fault.as_ref().filter(|(when, _)| hit(when)).map(|(_, fault)| *fault) {
+        None => exec_locked(st, text),
+        Some(Fault::Hangs) if text.contains("/dev/rk_preisp") => exec_locked(st, text),
+        Some(Fault::Hangs) => Ok(()),
+        Some(_) => {
+            if let Some(watch) = st.watch.as_ref().filter(|_| text.contains("/dev/rk_preisp")) {
+                watch(&format!("{NOT_SENT}{text}"));
+            }
+            Err(io::Error::other("injected write error"))
+        }
     }
 }
 

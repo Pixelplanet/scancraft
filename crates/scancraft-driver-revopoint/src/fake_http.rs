@@ -34,6 +34,11 @@ pR: !!opencv-matrix
 
 pub const OPEN: &str = "MEDIA OPEN";
 pub const CLOSED: &str = "MEDIA CLOSED BY HOST";
+/// The start of a [`FakeScanner::note`] about a DSP message that could not be sent.
+pub const NOT_SENT: &str = "NOT SENT ";
+
+/// The messages that switch the light off.
+const LIGHT_OFF: [&str; 4] = ["0x483", "0xb04 0", "0xb01 0", "0xb03 0"];
 
 /// What the fake does with a control request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +89,7 @@ pub struct FakeScanner {
     rule: Arc<Mutex<Rule>>,
     count: Arc<AtomicUsize>,
     first_frame_ms: Arc<AtomicU64>,
+    first_media: Arc<Mutex<Option<Instant>>>,
     _rt: tokio::runtime::Runtime,
 }
 
@@ -132,9 +138,10 @@ impl FakeScanner {
         let first_frame_ms = Arc::new(AtomicU64::new(first_frame.as_millis() as u64));
         let first_media: Arc<Mutex<Option<Instant>>> = Arc::default();
         let (l, o, r, c, ff) = (log.clone(), open.clone(), rule.clone(), count.clone(), first_frame_ms.clone());
+        let media = first_media.clone();
         rt.spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
-                let (l, o, r, c, wires, first_media, ff) = (l.clone(), o.clone(), r.clone(), c.clone(), wires.clone(), first_media.clone(), ff.clone());
+                let (l, o, r, c, wires, first_media, ff) = (l.clone(), o.clone(), r.clone(), c.clone(), wires.clone(), media.clone(), ff.clone());
                 tokio::spawn(async move {
                     let mut head = Vec::new();
                     let mut buf = [0u8; 4096];
@@ -194,13 +201,24 @@ impl FakeScanner {
                 });
             }
         });
-        FakeScanner { addr, t0, log, open, rule, count, first_frame_ms, _rt: rt }
+        FakeScanner { addr, t0, log, open, rule, count, first_frame_ms, first_media, _rt: rt }
     }
 
     /// Counts control requests from here on and gives those `when` names the `fault`.
     pub fn arm(&self, when: When, fault: Fault) {
         self.count.store(0, Ordering::SeqCst);
         *self.rule.lock().unwrap() = Some((when, fault));
+    }
+
+    /// Control requests since [`Self::arm`].
+    pub fn count(&self) -> usize {
+        self.count.load(Ordering::SeqCst)
+    }
+
+    /// The next stream's first frame comes `after` its media request.
+    pub fn set_first_frame(&self, after: Duration) {
+        self.first_frame_ms.store(after.as_millis() as u64, Ordering::SeqCst);
+        *self.first_media.lock().unwrap() = None;
     }
 
     /// Every request is answered again.
@@ -240,6 +258,33 @@ impl FakeScanner {
     /// Whether a query containing `needle` came at `from` or later.
     pub fn got(&self, from: u64, needle: &str) -> bool {
         self.since(from).iter().any(|e| e.what.contains(needle))
+    }
+
+    /// Whether the light may still be on: a stream was opened or the light switched on, and since
+    /// then not every message that switches it off was accepted.
+    pub fn may_be_lit(&self) -> bool {
+        let log = self.since(0);
+        let sent = |e: &Entry, what: &str| e.what.contains(what) && !e.what.contains(NOT_SENT);
+        let Some(on) = log.iter().rposition(|e| sent(e, "0xb04 1") || sent(e, OPEN)) else { return false };
+        LIGHT_OFF.iter().any(|m| !log[on..].iter().any(|e| e.accepted && sent(e, m)))
+    }
+
+    /// How many streams the host closed without having tried to stop the scanner first (not
+    /// counting a stream that a start opens again at once).
+    pub fn cut_off(&self) -> usize {
+        let log = self.since(0);
+        let (mut tried, mut cut) = (false, 0);
+        for (i, e) in log.iter().enumerate() {
+            if e.what.contains(OPEN) {
+                tried = false;
+            } else if e.what.contains(CLOSED) {
+                let reopened = log[i + 1..].iter().find(|n| n.what.contains(OPEN)).is_some_and(|n| n.ms <= e.ms + 20);
+                cut += usize::from(!tried && !reopened);
+            } else {
+                tried |= e.what.contains("0x483") || e.what.contains("0xb04 0");
+            }
+        }
+        cut
     }
 
     /// Waits up to `limit` until no media stream is open.
