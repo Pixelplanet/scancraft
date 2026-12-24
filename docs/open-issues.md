@@ -1477,7 +1477,11 @@ built on the simulator, §4.10). Two additions for later:
   for fitting, classification and feature coverage (`301e22d`), with a red/green regression test;
   all 112 seed-1 lines stayed bit-identical. Final-reprojection and fitted-facing experiments
   were reverted without improving the 21 misses. Current-run timings were 4.72-5.35 s under
-  rising external load, so 5 s is not consistent across runs. Report:
+  rising external load, so 5 s is not consistent across runs. Run 9 tested four more local-plane
+  and query-centred matching variants; all were reverted because they either left the misses or
+  traded them for regressions in other cases. The restored strict seed-1 matrix is bit-identical
+  (21/108 known Low-visibility misses, exit 101); fusion + synth suites exit 0. Final 1M-vs-1M
+  runs measured 5.07 and 4.30 s with identical removals. Report:
   `docs/reports/2026-12-24-remove-setup.md`. Not wired into the app.
 
 ### 4.10 Global Marker workflow: a marker map for later scans (user, 2026-12-09) — built on the simulator, scanner test open

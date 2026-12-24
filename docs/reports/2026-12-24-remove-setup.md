@@ -219,6 +219,40 @@ low 2 mm step on the part): **100.0 % of the lowest 1 mm of wall kept with the f
   same (wrong) scene as the recording, so pass and setup agreed perfectly. Fixed with
   `run_case_scenes` (record scene ≠ pass scene).
 
+## Run 9: further correction experiments reverted; final verification
+
+No production or test code is changed in this run. Four new estimator hypotheses were measured
+on seed 1 and reverted because none met the correction target without regressing other cases.
+The temporary case filter and diagnostics were removed; the final code and tests are bit-identical
+to `2a84bad` (only this report, open-issues §4.9 and the session log changed).
+
+| experiment | measured result | decision |
+|---|---|---|
+| Local-plane neighbours restricted to normals with dot ≥ 0.9 to the candidate normal | Low-visibility failures 21 → 17; mean held displacement 0.0795 → 0.0503 mm and worst 0.3089 → 0.0917 mm. TouchingFixture 0.2956 → 0.0509 mm, but ordinary 0.15 mm-noise cases regressed: Dome offset 0.3 mm 0.0686 → 0.0917 mm and rotation 0.0140 → 0.0416°. | Rejected: trades errors between scenes. |
+| Geometric tangent-plane neighbour gate, without trusting neighbour normals | Two gate scales tested. The looser scale left TouchingFixture at 0.0970–0.1351 mm and 0.0377–0.0495°; the tighter scale left it at 0.1069–0.1431 mm and 0.0408–0.0519°, with new Dome misses. | Rejected: does not close the fixture error and regresses other cases. |
+| One residual refit of each local plane, discarding neighbours over 0.5 mm off the first plane | Low-visibility failures 21 → 20. TouchingFixture worst 0.3089 → 0.1300 mm, but Plate offset 0 worsened 0.0688 → 0.0916 mm and Dome offset 0.3 mm 0.0686 → 0.0917 mm. | Rejected: same trade-off. |
+| Fit each match's local plane around the corrected pass query instead of the selected setup point | Full strict matrix: still 21 failures; mean Low-visibility rotation 0.0211 → 0.0228°, eight cases regressed by over 0.01 mm displacement versus four improved by that amount. Runtime 172.7 s versus 103.6 s. | Rejected: no general accuracy gain and much slower. |
+
+An independent deterministic check of 10,000 symmetric 3×3 matrices found a worst absolute
+closed-form-versus-Jacobi eigenvalue difference of 3.63×10⁻¹⁴, so local-plane eigensolver
+accuracy is not the cause. A temporary seen-region diagnostic confirmed that whole-setup
+lever-arm extrapolation contributes to measure (b), but 19 of the 36 Low-visibility cases still
+exceed 0.05 mm when evaluated only on seen setup points (TouchingFixture worst 0.1307 mm).
+That diagnostic was removed; the strict target and metric were not changed.
+
+Final verification on the restored tree:
+
+| check | measured result |
+|---|---|
+| Strict seed-1 matrix | Exit 101: 21/108 Low-visibility measure-(b) misses, no other target failure. All 112 case lines bit-identical to the run-9 starting baseline. Worst surface mean/p95 0.0082/0.0238 mm; worst held rotation/displacement 0.0908°/0.3089 mm. |
+| `cargo test --release -j 4 -p scancraft-fusion -p scancraft-synth -- --skip discovery` | Exit 0: fusion 59 lib + 13 setup passed; synth 34 passed, 2 ignored; no failures. |
+| 1M vs 1M, two final runs | 5.07 s then 4.30 s, both exit 0 and both removing 946,501 points. Second-run stages: grids 0.335 s, fit 0.979 s, class grid 1.106 s, planes 2.755 s, classify 4.286 s, crumbs 4.297 s. The 5 s target is met in the second run but remains load-sensitive. |
+
+Seeds 4–6 were not rerun or used for tuning. The supported conclusion is unchanged: the removal
+and seen-surface targets pass, while the tested ICP estimators do not meet the full held-direction
+correction target at 20 % visibility. This is not proof that every registration method is
+impossible.
+
 ## Run 8: normal-frame fix and further correction diagnostics
 
 One correctness fix was retained (`301e22d`): pass normals are now rotated into the setup frame

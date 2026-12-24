@@ -986,3 +986,9 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   Final-reprojection and fitted-facing experiments were reverted without improving the 21 misses;
   current timings were 4.72-5.35 s under rising load. Report:
   `docs/reports/2026-12-24-remove-setup.md`. Not wired into the app.
+- 2026-12-24 (agent pool, run 9, branch `agent/j-20261224-083528-f594`) — Remove-setup:
+  four further local-plane/matching variants were measured on seed 1 and reverted; none met the
+  Low-visibility correction target without regressing other cases. Restored strict seed-1 output
+  is bit-identical (21/108 known measure-(b) misses, exit 101); fusion + synth suites exit 0.
+  Final 1M-vs-1M runs: 5.07 and 4.30 s, identical 946501 removals. No code, target or reserved
+  seed changed; details in `docs/reports/2026-12-24-remove-setup.md`.
