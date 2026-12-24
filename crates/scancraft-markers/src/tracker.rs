@@ -3138,6 +3138,67 @@ pub(crate) mod tests {
         }
     }
 
+    /// Step E: the repair gives a re-placed entry a fresh list of observations. The recorded
+    /// observations from before the re-placement measured the old (contradicted) place and
+    /// would pull the final refinement back towards it (measured on the simulator's orbit,
+    /// 2026-12-24: 5 old observations at 0.9-4.1 mm residual survived round 0 of the
+    /// refinement, which has no outlier rejection, and left the entry between the two
+    /// places). This test pre-populates the recorded frames with old observations of the
+    /// bad entry and checks they are dropped when the repair re-places it, while the good
+    /// entries' observations are untouched.
+    #[test]
+    fn the_repair_gives_a_replaced_entry_a_fresh_list_of_observations() {
+        let world: Vec<Vec3> = (0..6).map(|i| Vec3::new(30.0 * i as f32, 200.0 + 10.0 * i as f32, 5.0 * i as f32)).collect();
+        let mut map = MarkerMap::new();
+        for (i, &p) in world.iter().enumerate() {
+            let placed = if i == 5 { p + Vec3::new(3.0, 0.0, 0.0) } else { p };
+            map.add(placed, 2.0);
+        }
+        let cfg = MarkerTrackerConfig { record_observations: true, ..Default::default() };
+        let mut contradicted = std::collections::HashMap::new();
+        let obs: SharedObservations = Default::default();
+        // Old recorded frames: every entry seen in frames 0 and 1, the bad entry 5 at its
+        // OLD place (3 mm off, as the map had it before the repair).
+        {
+            let mut recorded = obs.lock().unwrap();
+            for f in 0..2u64 {
+                let markers: Vec<(u32, Vec3)> = (0..6u32)
+                    .map(|i| {
+                        let p = if i == 5 { world[5] + Vec3::new(3.0, 0.0, 0.0) } else { world[i as usize] };
+                        (i, p)
+                    })
+                    .collect();
+                recorded.push(FrameObservation { frame_index: f, pose: Transform::default(), markers });
+            }
+        }
+        // Drive the repair until entry 5 is re-placed (3 contradictions).
+        for frame in 0..5u64 {
+            let truth = Transform::from_rotation_translation(
+                glam::Quat::from_rotation_z(0.01 * frame as f32),
+                Vec3::new(2.0 * frame as f32, 0.0, 0.0),
+            );
+            let inv = truth.inverse();
+            let positions: Vec<Vec3> = world.iter().map(|&p| inv.transform_point3(p)).collect();
+            let pairs: Vec<(usize, usize)> = (0..6).map(|i| (i, i)).collect();
+            let rms = ((5.0 * 0.01f32.powi(2) + 3.0f32.powi(2)) / 6.0).sqrt();
+            let m = RigidMatch { transform: truth, pairs, rms_mm: rms };
+            let world_positions = map.positions();
+            repair_contradicted(&cfg, &mut contradicted, &mut map, &positions, &world_positions, &m, &obs);
+        }
+        // The entry was re-placed...
+        let entry5 = map.get(5).expect("entry 5");
+        assert!(entry5.pos().distance(world[5]) < 0.5, "entry 5 was re-placed");
+        // ...and its old observations are gone from the recorded frames, while the good
+        // entries' observations are untouched.
+        let recorded = obs.lock().unwrap();
+        assert_eq!(recorded.len(), 2, "the old frames are still there");
+        for f in recorded.iter() {
+            assert!(f.markers.iter().all(|(id, _)| *id != 5), "no old observation of entry 5 remains in frame {}", f.frame_index);
+            assert_eq!(f.markers.len(), 5, "the five good entries keep their observations");
+            assert!(f.markers.iter().all(|(id, _)| *id < 5), "only the good entries remain");
+        }
+    }
+
     /// The repair does not fire for ordinary Marker tracking (`record_observations` false):
     /// the same contradicting frames leave the map untouched.
     #[test]

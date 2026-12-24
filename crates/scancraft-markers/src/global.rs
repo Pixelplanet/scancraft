@@ -990,4 +990,117 @@ mod tests {
             assert!(f.markers.iter().all(|(id, _)| *id != 0), "no observation points at the joined-away id");
         }
     }
+
+    /// Step E safety net ([`prune_weak_entries`]), count criterion: an entry held by fewer
+    /// than [`MIN_KEPT_OBSERVATIONS`] kept observations is left out of the stored map, even
+    /// when `min_observations` (2) would keep it. The weak entry here is seen in 3 frames
+    /// with consistent, noise-level observations, so `refine_core` keeps it (3 >= 2); only
+    /// the safety net removes it (3 < 5). The six good entries (20 frames each) must stay.
+    #[test]
+    fn weak_entries_are_left_out_of_the_stored_map() {
+        let truth = constellation(21, 6);
+        let mut rng = Lcg(21);
+        let mut noise = || Vec3::new(rng.next_f32() - 0.5, rng.next_f32() - 0.5, rng.next_f32() - 0.5) * 0.1;
+        let mut map = MarkerMap::new();
+        for p in &truth {
+            map.add(*p + noise() * 0.2, 6.0);
+        }
+        // The weak entry at its own place, 2 mm from sticker 0. It is seen together with
+        // entry 0 in the same frames, so the join never considers the pair.
+        let weak_pos = truth[0] + Vec3::new(2.0, 0.0, 0.0);
+        let weak_id = map.add(weak_pos, 6.0);
+        // `map.add` counts one observation; the initial prune uses this field, so set the
+        // counts the frames below actually give (20 for the good entries, 3 for the weak).
+        for m in map.markers.iter_mut() {
+            m.observations = 20;
+        }
+        map.markers.iter_mut().find(|m| m.id == weak_id).unwrap().observations = 3;
+        let mut frames = Vec::new();
+        for f in 0..20u64 {
+            let t = f as f32 * 0.05;
+            let tf = pose(0.02 * t, 0.01 * t, 0.03 * t, Vec3::new(t, 0.5 * t, 0.0));
+            let inv = tf.inverse();
+            let mut markers: Vec<(u32, Vec3)> = truth
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (i as u32, inv.transform_point3(*p) + noise()))
+                .collect();
+            if f < 3 {
+                // Seen in the first 3 frames only, at its own place (consistent observations).
+                markers.push((weak_id, inv.transform_point3(weak_pos) + noise()));
+            }
+            frames.push(FrameObservation { frame_index: f, pose: tf, markers });
+        }
+        let report = refine_map(&mut map, &mut frames, 2, 50);
+        assert!(!map.markers.iter().any(|m| m.id == weak_id), "the weak entry is gone from the stored map: {report:?}");
+        assert_eq!(map.len(), 6, "all six good entries stay");
+        assert!(report.pruned >= 1, "the removal is counted in the report: {report:?}");
+        let worst = worst_distance_error(&map, &truth);
+        assert!(worst < 0.2, "worst distance error {worst} mm among the kept entries");
+    }
+
+    /// Step E safety net, residual criterion ([`prune_weak_entries`] directly): an entry
+    /// whose median residual over all its observations stays above
+    /// [`WEAK_RESIDUAL_MEDIANS`] times the map's median is left out, even when it is held
+    /// by enough frames (the count criterion does not apply). Hand-crafted residuals: the
+    /// good entries sit at 0.05 mm, the weak entry's observations at 2 mm, so its median
+    /// (2 mm) is far above 3x the map median (0.05 mm). Through `refine_map` this state is
+    /// hard to construct synthetically (the refinement moves an entry towards the majority
+    /// of its observations and the outlier rejection drops the rest); the orbit case that
+    /// motivated the rule (seed 4, entry with 4 kept of 17 observations at up to 2.2 mm)
+    /// is covered by the count criterion and the end-to-end measurements.
+    #[test]
+    fn an_entry_with_high_residuals_is_left_out_even_when_well_observed() {
+        let mut map = MarkerMap::new();
+        let good_a = map.add(Vec3::new(0.0, 0.0, 0.0), 6.0);
+        let good_b = map.add(Vec3::new(50.0, 0.0, 0.0), 6.0);
+        let weak = map.add(Vec3::new(100.0, 0.0, 0.0), 6.0);
+        for m in map.markers.iter_mut() {
+            m.observations = 20;
+        }
+        // One frame with the identity pose; observations placed to give the residuals above.
+        let mut frames = vec![FrameObservation {
+            frame_index: 0,
+            pose: Transform::default(),
+            markers: vec![
+                (good_a, Vec3::new(0.05, 0.0, 0.0)),
+                (good_b, Vec3::new(50.05, 0.0, 0.0)),
+                (weak, Vec3::new(102.0, 0.0, 0.0)),
+            ],
+        }];
+        // More frames so the medians are stable: good entries always at 0.05 mm, the weak
+        // entry always at 2 mm.
+        for f in 1..20u64 {
+            frames.push(FrameObservation {
+                frame_index: f,
+                pose: Transform::default(),
+                markers: vec![
+                    (good_a, Vec3::new(0.05, 0.0, 0.0)),
+                    (good_b, Vec3::new(50.05, 0.0, 0.0)),
+                    (weak, Vec3::new(102.0, 0.0, 0.0)),
+                ],
+            });
+        }
+        let removed = prune_weak_entries(&mut map, &frames);
+        assert_eq!(removed, 1, "exactly the weak entry is removed");
+        assert!(!map.markers.iter().any(|m| m.id == weak), "the high-residual entry is gone");
+        assert!(map.markers.iter().any(|m| m.id == good_a) && map.markers.iter().any(|m| m.id == good_b), "the good entries stay");
+        // And the count criterion alone: an entry with few kept observations but low
+        // residuals is removed too.
+        let mut map2 = MarkerMap::new();
+        let g = map2.add(Vec3::new(0.0, 0.0, 0.0), 6.0);
+        let w = map2.add(Vec3::new(50.0, 0.0, 0.0), 6.0);
+        map2.markers.iter_mut().find(|m| m.id == g).unwrap().observations = 20;
+        map2.markers.iter_mut().find(|m| m.id == w).unwrap().observations = 3;
+        let frames2 = vec![FrameObservation {
+            frame_index: 0,
+            pose: Transform::default(),
+            markers: vec![(g, Vec3::new(0.05, 0.0, 0.0)), (w, Vec3::new(50.05, 0.0, 0.0))],
+        }];
+        let removed2 = prune_weak_entries(&mut map2, &frames2);
+        assert_eq!(removed2, 1, "the few-observations entry is removed");
+        assert!(!map2.markers.iter().any(|m| m.id == w), "the weak entry is gone");
+        assert!(map2.markers.iter().any(|m| m.id == g), "the good entry stays");
+    }
+
 }
