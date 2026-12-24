@@ -259,3 +259,39 @@ Tests after the change: `cargo test --release -p scancraft-markers -- --skip dis
 
 Not covered: the Windows error-123 path itself (this sandbox is Linux; the id-based file name is
 short by construction, so the limit cannot be reached); no live scanner involved (library only).
+
+## Review step 2 (2026-12-24): the repair of a misplaced entry while capturing
+
+Three findings about `repair_contradicted` (added in step B of this report), all settled:
+
+| finding | fault | fix |
+|---|---|---|
+| map-code-1 (high) | the repair destroyed the turntable/table split on slow turns: with the split still ambiguous it re-placed the turning group's entries onto the table's place, the fixed pose followed the table (second reader: 33 of 36 runs 2.8-47 deg off, reported Fixed; stored map usually only table stickers) | the repair returns when `self.split.is_some()` — not in a turntable pass at all (the second reader showed the milder conditions still failed with a region arriving at frame 20) |
+| map-code-7 (medium) | the repair ran in the one-step scan too (Build uses phase 1, which set `record_observations`), and moved well-observed entries at a loop closure, deleting all their recorded observations | own config switch `repair_map`, set only for `GlobalMarkerStep::CaptureMap`; only young entries (< `REPAIR_MAX_OBSERVATIONS` = 20 observations) are re-placed — seeded entries (50) are covered by the limit; well-observed entries are left for the final refinement |
+| map-code-10 (low) | parts of the repair had no test that fails without them (second reader: 6 rules switched off at once, 112 of 113 tests still passed) | four new tests, below |
+
+New tests (`crates/scancraft-markers/src/tracker.rs`): `review_slow_turntable_pass_is_not_repaired`
+(phase-1 tracker, `repair_map` on, split enabled, 5 turning + 8 table stickers at 0.06/0.2 deg per
+frame, 240 frames, without a region and with one arriving at frame 20 — poses with the repair on
+must equal the repair off; without a region within 1 deg), `review_well_observed_entry_is_not_repaired`
+(50 observations, 5 contradicting frames, not moved), `review_interrupted_contradiction_run_does_not_move_the_entry`
+(a good-fit frame clears the run), `review_two_bad_entries_are_repaired_through_the_tracker`
+(drives `estimate_markers` with a pre-populated map; two entries 3 mm off are re-placed, the four
+good ones untouched).
+
+Measured on the slow-turntable test: with the split gate the repair-on and repair-off poses are
+identical in all four configurations (0.00 deg / 0.11 mm without a region). A region arriving at
+frame 20 leaves the split itself ~2.05 deg off in this synthetic scene — with the repair off too
+(the second reader saw the same: 7 of 36 bad runs with the repair off, "those are older"). That is
+a split issue, not the repair's; the test asserts equality of the two runs and says so in a comment.
+
+Measuring example after the change (seeds 1-8): normal speed 46 lost frames (unchanged), orbits
+212 (was 214; target at most 214). The gain stays.
+
+Tests: `cargo test --release -p scancraft-markers -- --skip discovery` exit 0 (119 passed + 1
+integration, 0 failed, 2 ignored).
+
+Not covered: the second reader's own orbit simulation with a systematic depth error (map-code-7's
+size of harm did not reproduce there; the young-entries limit addresses the mechanism by reading);
+the pipeline's marker tests were not re-run in this run (the change is inside the markers crate and
+the pipeline's CaptureMap wiring; `scancraft-pipeline` tests should be run before merge).
