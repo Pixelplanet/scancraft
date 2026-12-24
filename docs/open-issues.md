@@ -891,6 +891,33 @@ about a chosen axis (and lets alignment refine from there), for exactly this cas
 See also §4.14 (2026-12-15): the same request, with manual placement, a "two sides of a wall" pair
 tool, point picking and an AI fallback, grouped as help for when automatic alignment fails.
 
+### 2.11 Meshing on real ScanCraft recordings (2026-12-23, branch `agent/mesh-own-scans`)
+
+Evaluated `d0aad45` vs `03562cc` (seven mesh fixes) vs `db0a1e34` (Merge + support-radius cap)
+on five real ScanCraft recordings (`scraper`, `shell-3`, `shell-5`, `shell-6`, `ff`), `shell-5+6`,
+`revo-scraper-v1`, and the full 50-scene synthetic + `revo-shell-v1` suite
+([report](reports/2026-12-23-mesh-own-recordings.md)).
+
+- **Fixed on `agent/mesh-own-scans` (`db0a1e34`):**
+  - Merge's statistical outlier filter (`crates/scancraft-align/src/merge.rs`) now rescues sparse
+    steep-wall points only when both their 26-direction normal cone and local same-facing sheet
+    are genuinely sparser than the cloud median (`own_laser_box` Reconstruct `lost 1.48% -> 0.03%`,
+    `holes 301.9 -> 53.9 mm²`, `probes 17/31 -> 18/31`; **0** old-scene regressions in
+    `compare.py --worse --common`; **0** new loose pieces on real scans).
+  - Reconstruct's noise-scaled support radius (`crates/scancraft-mesh/src/implicit.rs`) is capped
+    at `MAX_SUPPORT_REACH = 1.85` times `reach`, fixing over-smoothing on dense, very noisy
+    Full-field HD scans (`ff` `support 4.252 -> 2.170 mm`, `ref +0.0050 / |p50| 0.0552 / p95 0.2378 mm`,
+    beating both `d0aad45` and `03562cc`).
+- **Still open:**
+  - Behind-surface grey blisters on rough laser shells (`shell-5` `0.179 mm` std, `shell-6`
+    `0.152 mm` std) in Reconstruct (`shell-5` `inv_scan 47.6 -> 164.1 mm²`, `loops 370 -> 547`,
+    while open holes shrink `180 -> 122 mm²`); needs raw ray-side evidence or a dedicated filter
+    that does not trade scanned surface for tidiness.
+  - `apps/scancraft/src/removal.rs::outlier_flags` still holds a copy of Merge's old global
+    `mu + sigma * sd` rule (bare `&[Vec3]`); follow-up app PR should pass normals and reuse the
+    directional-cone + sheet rule.
+  - `scraper` keeps detached turntable/table scraps below the handle in isolation (`comp 6 / 5`).
+
 ## 3. Found by the user in the app
 
 ### 3.1 New Project throws away the open project without asking

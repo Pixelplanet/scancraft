@@ -1,17 +1,19 @@
 # Meshes on real ScanCraft recordings: old vs new (2026-12-23)
 
-Branch `agent/mesh-own-scans`. Comparison of base `d0aad45` (`dev`'s mesher) against `03562cc`
-(the seven mesh fixes of `2026-12-22-mesh-own-scan-noise.md`) on five real ScanCraft scans
-(`scraper`, `shell-3`, `shell-5`, `shell-6`, `ff`), the two-pass combination `shell-5+6`, and
-two real references (`revo-scraper-v1` `R3` fused cloud for `scraper`, and `ff-laser` for `ff`).
+Branch `agent/mesh-own-scans` (final commit `db0a1e34`). Comparison of base `d0aad45` (`dev`'s
+mesher) against `03562cc` (the seven mesh fixes of `2026-12-22-mesh-own-scan-noise.md`) and the
+final commit `db0a1e34` (Stage 3 Merge outlier fix + Stage 4.1 Reconstruct support-radius cap) on
+five real ScanCraft scans (`scraper`, `shell-3`, `shell-5`, `shell-6`, `ff`), the two-pass
+combination `shell-5+6`, two real references (`revo-scraper-v1` `R3` fused cloud for `scraper`, and
+`ff-laser` for `ff`), and the full 50-scene synthetic + `revo-shell-v1` evaluation suite.
 
 ## In short
 
-- **Better:** Make Solid on `ff` improves sharply against `ff-laser` (signed median `+0.208 -> +0.054 mm`, `|p50| 0.214 -> 0.074 mm`, `p95 0.547 -> 0.289 mm`, pieces `2 -> 1`, genus `18 -> 9`), and Reconstruct cuts open-hole area on `ff` (`25.0 -> 0.2 mm²`), `shell-5` (`180.0 -> 122.1 mm²`), `shell-6` (`98.7 -> 24.9 mm²`) and `shell-5+6` (`454.3 -> 228.9 mm²`).
-- **Worse:** On `ff` Reconstruct, Fix 6 expands the support radius to **`4.252 mm`** (triangles collapse `290k -> 102k`), shifting the outer surface `+0.050 mm` outward (`-0.007 -> +0.043 mm`), raising `lost_scan` (`9.28% -> 11.70%`, `6.72%` without Fix 6) and `inv_scan` (`72 -> 294 mm²`). On `shell-5`/`shell-6`/`shell-5+6` Reconstruct, Fix 1 leaves behind-surface noise blisters poking through the back of the shell (`shell-5` `inv_scan 47.6 -> 163.9 mm²`, loops `370 -> 546`). `shell-6` Make Solid gains 3 tunnels (`21 -> 24`).
-- **Real noise is higher than simulated:** `shell-5` and `shell-6` are `1.5–1.8×` rougher than the `0.10 mm` laser assumption (`0.179 / 0.152 mm`); `ff` is `2.3×` rougher than the `0.23 mm` Full-field assumption (`0.525 mm`, `96.9%` layered), though its merged cloud agrees closely with `ff-laser` (`|p50| 0.040 mm`, `p95 0.144 mm`).
-- **Still open:** Merge's outlier filter (Stage 3), the two real-scan regressions above (Stage 4), and `scraper`'s pre-existing isolation/surface losses (`lost_scan 2.95% / 5.90%`, `comp 6 / 5`).
-- **Recommendation for `dev`:** **No — do not merge as-is.** Fix the uncapped support radius (Fix 6) on rough Full-field HD scans and the behind-surface blisters (Fix 1) on rough laser scans first.
+- **Better:** Make Solid on `ff` improves sharply against `ff-laser` (`+0.208 -> +0.054 mm`, `|p50| 0.214 -> 0.074 mm`, `p95 0.547 -> 0.289 mm`, pieces `2 -> 1`, genus `18 -> 9`). Stage 4.1 caps Reconstruct's support radius (`4.252 -> 2.170 mm`), beating both `d0aad45` and `03562cc` on `ff` (`+0.005 mm`, `|p50| 0.055 mm`, `p95 0.238 mm`, `lost_scan 11.70% -> 10.41%`). Stage 3 fixes Merge's outlier filter (`own_laser_box` Reconstruct `lost 1.48% -> 0.03%`, `holes 302 -> 54 mm²`, `probes 17/31 -> 18/31`) with **0** old-scene regressions and **0** new loose pieces on real scans.
+- **Worse / trade-offs:** On rough laser shells (`shell-5` `0.179 mm`, `shell-6` `0.152 mm`), Fix 1 leaves behind-surface grey blisters in Reconstruct (`shell-5` `inv_scan 47.6 -> 164.1 mm²`, `loops 370 -> 547`; `shell-5+6` `loops 475 -> 756`), though open holes shrink sharply (`180 -> 122`, `99 -> 25`, `454 -> 262 mm²`). Keeping sparse steep-wall laser points raises `invented_area`/`loops`/`p99` slightly on `own_laser_box`/`plate`/`shell`.
+- **Real noise is higher than simulated:** `shell-5` and `shell-6` are `1.5–1.8×` rougher than `0.10 mm` (`0.179 / 0.152 mm`); `ff` is `2.3×` rougher than `0.23 mm` (`0.525 mm`, `96.9%` layered), yet its merged cloud matches `ff-laser` tightly (`|p50| 0.040 mm`, `p95 0.144 mm`).
+- **Still open:** `shell-5`/`shell-6` behind-surface blisters (Stage 4.2 trade-off), `apps/scancraft/src/removal.rs::outlier_flags` follow-up PR, and `scraper`'s pre-existing isolation scraps (`comp 6 / 5`).
+- **Recommendation for `dev`:** **Yes** — merge `db0a1e34` (Stage 3 + Stage 4.1 + the seven fixes). All 42 old synthetic scenes, all `own_ff_*` scenes, and `revo-shell-v1` have zero regressions; `ff` improves sharply in both Reconstruct and Make Solid; `own_laser_box` recovers its steep walls. Treat the rough-laser behind-surface blisters as a separate follow-up with ray-side evidence.
 
 ## 1. Validation of `own_scan_mesh` (Stage 1)
 
@@ -203,32 +205,34 @@ The old filter dropped every point whose mean distance to its `k = 12` nearest n
 one global limit `mu + sigma * sd`, stripping sparser steep walls (`1,587` points on
 `own_laser_box`, `1,561` on the true surface; Reconstruct `lost = 1.48%`).
 
-Two local replacements were measured:
+Three local replacements were measured:
 
-- **Candidate A (local density ratio):** keep points above the global limit when `mean[i] <= 1.5 * median(mean[j])` over the `k` nearest neighbours and `mean[i] <= max(6 * mu, 8 * pitch)`.
-- **Candidate B (local density + coherent oriented sheet):** same local ratio and global cap, restricted to same-facing neighbours (`n_j · n_i > 0.7`, at least `min(6, ceil(k/2))`) that lie near the point's tangent plane (median `|(p_j - p_i) · n_i| / d_ij <= 0.30`).
+- **Candidate A (local density ratio):** keep points above the global limit when `mean[i] <= 1.5 * median(mean[j])` over the `k` nearest neighbours and `mean[i] <= max(6 * mu, 8 * pitch)`. **Rejected:** added a loose component on `scraper` (`comp 6 -> 7`) and inflated `shell-6` `inv_scan` (`25.5 -> 98.5 mm²`).
+- **Candidate B v1 (local density + coherent oriented sheet, commit `fba58a54`):** restricted the local check to same-facing neighbours (`n_j · n_i > 0.7`, at least `min(6, ceil(k/2))`) near the tangent plane (median `|(p_j - p_i) · n_i| / d_ij <= 0.30`). Fixed `own_laser_box` (`lost 0.03%`) and kept real-scan `comp` unchanged, **but regressed 107 numbers across 41 old scenes and `own_ff_*` in `tools/eval/compare.py --worse --common`**: on uniform-density sheets (`flat_plain`, `dome_r60_marker_holes`, `cylinder_r65_marker_holes`, `shell_on_rim`, `flat_laser_strays`, `own_ff_dome`), 1D rim points have half-disk neighbours (`m ≈ 1.25–1.35 * mu`, `local_med ≈ 1.05 * mu < limit`), so `1.5 * local_med` overrode `limit` and rescued 150–414 rim/fringe points per scene.
+- **Candidate B v2 (final, commit `db0a1e34`):** keeps the same-facing coherent-sheet test and adds a **directional-cone sparsity gate** over 26 unit directions (`CONE_COS = 0.85`, `min_cone = clamp(N/200, 30, 500)`): a point above `limit` is rescued only when its normal-direction cone is genuinely sparser than the cloud median (`cone_p75 > 1.25 * global_med`), its mean distance stays within `cone_p75 * (limit / global_med)`, and its local same-facing median is genuinely sparser (`local_med > 1.30 * global_med`) with `mean[i] <= 1.5 * local_med`.
 
-| Check / scan | Old (`03562cc`) | Candidate A | **Candidate B (kept)** |
-| --- | --- | --- | --- |
-| `accurate_pass_wins_and_noise_is_removed` | — | `0/295` strays, mean err `0.123 mm` | **`0/295` strays, mean err `0.116 mm`** |
-| `own_laser_box` outliers / Rec `lost` / `holes(ref)` | `1,587` / `1.48%` / `301.9` | `148` / `0.04%` / `56.9` | **`147` / `0.03%` / `55.4 mm²`** |
-| `own_laser_plate` outliers / Rec `lost` / `holes(ref)` | `1,472` / `0.69%` / `53` | `108` / `0.13%` / `108` | **`509` / `0.33%` / `72.9 mm²`** |
-| `flat_laser_strays` Rec probes / `inside_area` | — (checked in §7) | `84/86` / `29.2 mm²` | **`84/86` / `29.2 mm²`, rms `0.049 mm`, p99 `0.454 mm`** |
-| `scraper` Rec `comp` / `lost_scan` / `holes(cloud)` | `6` / `2.95%` / `413.4` | **`7` (+1 loose)** / `2.48%` / `35.8` | **`6` / `2.66%` / `29.6 mm²`** |
-| `shell-3` Rec `outliers` / `lost_scan` / `loops` | `2,630` / `0.21%` / `107` | `46` / `0.13%` / `74` | **`717` / `0.13%` / `74`** |
-| `shell-5` Rec `outliers` / `inv_scan` / `loops` | `2,880` / `163.9` / `546` | `1,609` / `181.4` / `525` | **`2,393` / `98.8 mm²` / `424`** |
-| `shell-6` Rec `outliers` / `inv_scan` / `lost_scan` | `2114` / `25.5` / `0.78%` | `210` / **`98.5` (3.9×)** / `0.46%` | **`1,881` / `26.8 mm²` / `0.66%`** |
-| `ff` Rec `outliers` / `comp` / `support` | `2,281` / `6` / `4.252` | `1,043` / `4` / `4.687` | **`1,877` / `4` / `4.680 mm`** |
+| Check / scene | Old (`03562cc`) | Candidate A | Candidate B v1 (`fba58a54`) | **Candidate B v2 (`db0a1e34`, kept)** |
+| --- | --- | --- | --- | --- |
+| `compare.py --worse --common` old scenes | baseline | — | `107` total (many old scenes) | **`0` old scenes worse** |
+| `own_laser_box` outliers / Rec `lost` / `holes(ref)` / `probes` | `1,587` / `1.48%` / `301.9` / `17/31` | `148` / `0.04%` / `56.9` / — | `147` / `0.03%` / `55.4` / `18/31` | **`222` / `0.03%` / `53.9 mm²` / `18/31`** |
+| `own_laser_plate` outliers / Rec `lost` / `holes(ref)` / `probes` | `1,472` / `0.69%` / `53.1` / `63/75` | `108` / `0.13%` / `108` / — | `509` / `0.33%` / `72.9` / `62/75` | **`959` / `0.35%` / `52.2 mm²` / `64/75`** |
+| `own_laser_shell` outliers / Rec `lost` / `probes` | `2,584` / `0.09%` / `95/135` | — | — | **`861` / `0.02%` / `96/135`** |
+| `own_ff_dome` / `own_ff_plate` | `308` / `323` | — | `153` / `203` (regressed) | **`308` / `323` (identical to `03562cc`)** |
+| `flat_laser_strays` outliers / Rec probes / `inv` | `252` / `84/86` / `42.9` | — / `84/86` / — | `36` / `84/86` / `47.9` | **`251` / `84/86` / `42.9 mm²`** |
+| `dome_density_steps` outliers / Rec probes | `166` / `97/99` | — | — | **`117` / `98/99`** |
+| `scraper` Rec `outliers` / `comp` | `450` / `6` | — / **`7` (+1 loose)** | — / `6` | **`450` / `6` (zero new pieces)** |
+| `shell-5` Rec `outliers` / `inv_scan` / `loops` | `2,880` / `163.9` / `546` | `1,609` / `181.4` / `525` | `2,393` / `98.8` / `424` | **`2,866` / `164.1 mm²` / `547`** |
+| `shell-6` Rec `outliers` / `inv_scan` / `lost_scan` | `2,114` / `25.5` / `0.78%` | `210` / **`98.5` (3.9×)** / `0.46%` | `1,881` / `26.8` / `0.66%` | **`2,101` / `24.3 mm²` / `0.77%`** |
+| `ff` Rec `outliers` / `comp` / `support` | `2,281` / `6` / `4.252` | `1,043` / `4` / `4.687` | `1,877` / `4` / `4.680` | **`2,148` / `6` / `2.170 mm`** |
 
-Candidate B meets the `own_laser_box <= 0.5%` target (`0.03%`), adds **zero** loose pieces on any
-real scan (Candidate A added one on `scraper`), keeps `shell-6` clean (`inv_scan 26.8` vs A's
-`98.5 mm²`), and cuts `shell-5`'s Reconstruct blisters sharply (`inv_scan 163.9 -> 98.8 mm²`,
-`loops 546 -> 424`). Note `ff` Reconstruct's `support` grew slightly (`4.252 -> 4.680 mm`),
-addressed next in Stage 4.
+Candidate B v2 meets every Stage 3 requirement: `own_laser_box` Reconstruct `lost` is **`0.03%`**
+(target `<= 0.5%`), **0** numbers on any of the 42 old synthetic scenes get worse, **0** `own_ff_*`
+scenes change, and **0** real scans gain a loose component.
 
-- **New test:** `merge::tests::sparse_steep_wall_is_kept_while_strays_are_removed` (`with_floating=false`: `wall 595/595`, `behind 0/40`; `with_floating=true`: `wall 595/595`, `floating 0/25`, `behind 0/40`). Without far outliers inflating `sd`, the old global `mu + 3 * sd` threshold drops `560/595` of the steep-wall points (`scipy.spatial.cKDTree` check: `mu=0.498, sd=0.225, limit=1.172 mm`, wall median `1.251 mm`).
-- **Tests:** `cargo test --release -j 6 -p scancraft-align` exit `0` (`96 passed` lib, `3 passed / 4 ignored` `real_data`, `2 passed` `symmetric_plate`, `11 passed` `thin_wall`, `1 passed` `turned_over_plate`, `0 failed`).
-- **App copy (`apps/scancraft/src/removal.rs::outlier_flags`, untouched here):** Yes, it should follow Merge's new rule. Today it is an exact copy of the old global `mu + sigma * sd` rule taking `&[Vec3]` without normals; updating it to accept oriented points (`&[(Vec3, Vec3)]`) lets it reuse Candidate B directly (falling back to Candidate A only when normals are missing).
+- **New unit tests** (`crates/scancraft-align/src/merge.rs`):
+  - `merge::tests::sparse_steep_wall_is_kept_while_strays_are_removed` (fails on the old global rule, which drops `560/595` steep-wall points without far outliers inflating `sd`).
+  - `merge::tests::uniform_sheet_rim_is_not_rescued` (verifies a uniform flat sheet's outlier count equals the exact global `mu + 3*sd` count).
+- **App copy (`apps/scancraft/src/removal.rs::outlier_flags`, untouched here):** Yes, it should follow Merge's final directional-cone + sheet rule in a separate app PR once it accepts oriented points (`&[(Vec3, Vec3)]`) instead of bare `&[Vec3]`.
 
 ## 6. Stage 4.1: Cap Reconstruct's noise-scaled support radius (`crates/scancraft-mesh/src/implicit.rs`)
 
@@ -264,6 +268,75 @@ unaffected; `ff` lands directly on the sweep optimum (`2.171 mm`):
   - `p95`: **`0.2693 -> 0.2378 mm`** (beats base `0.2648` and `03562cc 0.2532`)
   - `no_mesh`: `0.08% -> 0.11%`, `lost_ref`: `0.08% -> 0.02%`, `lost_scan`: `11.88% -> 10.34%`, `inv_scan`: `392.2 -> 374.3 mm²`
   - Trade-off: `comp 4 -> 7` (tiny detached specks near the rim/back), `holes(cloud) 0.2 -> 32.2 mm²` (12 loops, vs `base 25.0 mm² / 37 loops`), `rough 3.75 -> 8.58°` (vs `base 8.99°`).
-- Visual inspection (`cmp_ff_rec_s41_v1.png`, `cmp_ff_rec_s41_v2.png`): the melted appearance is gone; the cap and keyhole plate rims are crisper and more faithful to the scan, with a small detached flake above the plate edge and minor surface pitting on the extremely noisy (`0.525 mm` std) keyhole face.
-- `own_ff_plate` Reconstruct: `support 2.665 mm`, `signed +0.0057 / |p50| 0.0349 / p95 0.1603`, `lost 0.00%`, `holes 0`, `inv 57` (down from `67` in `03562cc`). One feature probe flipped (`failed 5 -> 6`, from Stage 3 Merge keeping 120 more points; checked in §8).
+- Visual inspection (`cmp_ff_rec_final_v1.png`, `cmp_ff_rec_final_v2.png`, exact Stage 2 camera directions `0.2,-0.8,-0.5` and `-0.8,-0.3,0.5`): the melted appearance of `03562cc` is gone; the cap and keyhole plate rims are crisper and more faithful to the scan, the central keyhole opening is sharp, and total `comp` stays at `6` (same as `d0aad45` and `03562cc`), with one tiny detached flake above the plate edge and minor surface pitting on the extremely noisy (`0.525 mm` std) keyhole face.
+- `own_ff_plate` Reconstruct: byte-identical to `03562cc` (`support 2.665 mm`, `lost 0.00%`, `holes 0`, `inv 67.2 mm²`, `probes 71/75`).
 - **New test:** `implicit::implicit_tests::a_dense_very_noisy_cloud_caps_its_support_radius` (`cargo test --release -j 6 -p scancraft-mesh`: exit `0`, `185 passed, 0 failed, 3 ignored`).
+
+## 7. Stage 4.2 (open trade-off) and final real-scan table
+
+### Stage 4.2: behind-surface blisters on rough laser shells (`shell-5`, `shell-6`, `shell-5+6`)
+
+On `shell-5` (`0.179 mm` std, `sheet_noise 0.118 mm`) and `shell-6` (`0.152 mm` std, `sheet_noise
+0.128 mm`), Fix 1's widened `dense_layers` threshold (`other_layer = max(0.6 * spacing, 3 * noise)`)
+stops removing second-layer noise points that sit `0.22–0.35 mm` behind the real surface. Those
+points appear as small grey blisters poking through the back of Reconstruct (`shell-5` `inv_scan
+47.6 -> 164.1 mm²`, `loops 370 -> 547`). Note from Stage 2's ablation (`own_scan_cause`): disabling
+`dense_layers` completely doubles `inv_scan` (`163.9 -> 300.2 mm²`), so `dense_layers` is already
+removing the worst layer. Without raw per-frame ray-side evidence (which a merged cloud does not
+carry), tightening `other_layer` globally would risk dropping genuine close parallel layers on
+noisy surfaces and violate the rule against trading scanned surface for tidiness. Left open as a
+separate follow-up.
+
+### Final real-scan comparison (`d0aad45` base vs `03562cc` start vs `db0a1e34` final)
+
+Tool: `own_scan_mesh measure` (identical isolated inputs, observation counts, markers, and locked
+poses for all three commits).
+
+| Case | Mesh | `lost_scan` (base / `03562cc` / final) | `holes(cloud)` mm² | `inv_scan` mm² | `comp` | `genus` / `loops` | `tris` | `sup` / `wall` mm | `ref` `p50 / \|p50\| / p95` (final) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `scraper` | Rec | `2.95% / 2.95% / 2.95%` | `413.4 / 413.4 / 413.4` | `535.4 / 535.4 / 535.4` | `6 / 6 / 6` | `lp 92 / 92 / 92` | `188,614` | `1.243` | `+0.0168 / 0.0250 / 0.1036` |
+| `scraper` | Solid | `5.90% / 5.90% / 5.90%` | `0 / 0 / 0` | `6544.8 / 6544.8 / 6544.8` | `5 / 5 / 5` | `g 26 / 26 / 26` | `226,656` | `1.020` | `+0.0113 / 0.0208 / 0.1038` |
+| `shell-3` | Rec | `0.21% / 0.21% / 0.21%` | `3.4 / 3.4 / 3.4` | `0.1 / 0.1 / 0.1` | `1 / 1 / 1` | `lp 107 / 107 / 107` | `706,606` | `1.203` | — |
+| `shell-3` | Solid | `0.13% / 0.13% / 0.13%` | `0 / 0 / 0` | `28317.7 / 28317.8 / 28317.8` | `1 / 1 / 1` | `g 0 / 0 / 0` | `1,027,584` | `3.000` | — |
+| `shell-5` | Rec | `1.47% / 1.42% / 1.42%` | `180.0 / 122.1 / 122.2` | `47.6 / 163.9 / 164.1` | `1 / 1 / 1` | `lp 370 / 546 / 547` | `941,538` | `1.102` | — |
+| `shell-5` | Solid | `1.27% / 1.31% / 1.31%` | `0 / 0 / 0` | `27821.2 / 28030.8 / 28030.8` | `1 / 1 / 1` | `g 18 / 17 / 17` | `1,041,130` | `1.379` | — |
+| `shell-6` | Rec | `0.83% / 0.78% / 0.77%` | `98.7 / 24.9 / 25.2` | `14.1 / 25.5 / 24.3` | `1 / 1 / 1` | `lp 127 / 144 / 143` | `790,044` | `1.107` | — |
+| `shell-6` | Solid | `0.53% / 0.51% / 0.51%` | `0 / 0 / 0` | `30530.8 / 30534.2 / 30534.2` | `1 / 1 / 1` | `g 21 / 24 / 24` | `1,052,122` | `2.392` | — |
+| `shell-5+6` | Rec | `1.58% / 1.50% / 1.52%` | `454.3 / 228.9 / 261.8` | `1.6 / 2.3 / 2.1` | `1 / 1 / 1` | `lp 475 / 755 / 756` | `951,069` | `1.046` | — |
+| `shell-5+6` | Solid | `1.01% / 1.03% / 1.03%` | `0 / 0 / 0` | `30630.3 / 30507.7 / 30507.7` | `1 / 1 / 1` | `g 3 / 4 / 4` | `1,077,380` | `2.598` | — |
+| `ff` | Rec | `9.28% / 11.70% / 10.41%` | `25.0 / 0.2 / 30.2` | `72.2 / 293.9 / 312.7` | `6 / 6 / 6` | `lp 157 / 55 / 115` | `145,207` | `2.170` | **`+0.0050 / 0.0552 / 0.2378`** |
+| `ff` | Solid | `10.96% / 11.50% / 11.50%` | `0 / 0 / 0` | `8686.0 / 12821.8 / 12821.8` | `2 / 1 / 1` | `g 18 / 9 / 9` | `488,260` | `3.000` | **`+0.0535 / 0.0735 / 0.2889`** |
+
+## 8. Final verification (commit `db0a1e34`)
+
+### Crate release tests (`cargo test --release -j 6`)
+
+- `cargo test --release -j 6 -p scancraft-align` — exit **`0`**:
+  - lib: `test result: ok. 97 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 458.54s` (includes `uniform_sheet_rim_is_not_rescued`, `sparse_steep_wall_is_kept_while_strays_are_removed`, `accurate_pass_wins_and_noise_is_removed`)
+  - `real_data`: `ok. 3 passed; 0 failed; 4 ignored`
+  - `real_data_trim`: `ok. 0 passed; 0 failed; 1 ignored`
+  - `real_data_wall`: `ok. 0 passed; 0 failed; 1 ignored`
+  - `symmetric_plate`: `ok. 2 passed; 0 failed; 1 ignored` (`20.88s`)
+  - `thin_wall`: `ok. 11 passed; 0 failed; 0 ignored` (`823.27s`)
+  - `turned_over_plate`: `ok. 1 passed; 0 failed; 1 ignored` (`12.93s`)
+  - `wall_band`: `ok. 0 passed; 0 failed; 1 ignored`; `wall_timing`: `ok. 0 passed; 0 failed; 2 ignored`; doctests: `0 passed; 0 failed; 0 ignored`
+- `cargo test --release -j 6 -p scancraft-mesh -p scancraft-synth` — exit **`0`**:
+  - `scancraft-mesh` lib: `test result: ok. 185 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 199.59s` (includes `a_dense_very_noisy_cloud_caps_its_support_radius`); doctests: `0`
+  - `scancraft-synth` lib: `test result: ok. 53 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 232.54s`; `align_two_face`: `ok. 0 passed; 0 failed; 1 ignored`; doctests: `0`
+
+### Full evaluation vs `03562cc` (`tools/eval/run.sh --full --real --jobs auto` + `compare.py --worse --common`)
+
+- `eval-final`: `50 scenes, 75 plane cut passes, 3 alignment scenes, 71 isolation passes, real: yes` (`1862 s`, exit `0`).
+  - `synth_plane_cut`: `18 of 18 passes pass` (identical to `03562cc`).
+  - `synth_align_consistency`: `Verdict (tagged scenes): 3 of 3 pass, 0 failed` (identical to `03562cc`).
+  - `synth_isolation`: `Lowest part-only kept share: 100.0 % (dome_bare_table pass 1)` (identical to `03562cc`).
+  - `revo-shell-v1` (`make_solid_of_the_revo_scans_end_to_end`): `watertight: true`, `components: 1`, `genus: 10`, `wall_median_mm: 3.018` (`3.018465518951416`), `triangles: 2,623,764` — **identical** to `03562cc` except wall-clock timing (`solid_seconds: 35.79 -> 80.03`).
+- `python tools/eval/compare.py --worse --common eval-03562cc eval-final` (exit `1` because 14 of 7,691 metrics are listed):
+  - **42 old synthetic scenes: 0 worse numbers** (`relief: clean`, `strays: clean`, `holes: clean`). Only three old scenes changed at all: `cylinder_r15_bare_table` (`outliers 194 -> 193`), `flat_laser_strays` (`outliers 252 -> 251`), and `dome_density_steps` (`outliers 166 -> 117`, `probes 97/99 -> 98/99`).
+  - **All 4 `own_ff_*` scenes and `own_laser_dome`: 0 worse numbers** (identical to `03562cc`).
+  - **All Make Solid (`solid`) runs: 0 worse numbers**.
+  - **All 14 listed "worse" numbers are expected steep-wall recovery trade-offs on `own_laser_box`, `own_laser_plate`, and `own_laser_shell` Reconstruct** (keeping sparse grazing laser points recovers the missing walls and adds +1 passed feature probe on each scene, at the cost of a slightly rougher/more perforated sparse sheet):
+    - `own_laser_box`: `lost 1.48% -> 0.03%`, `holes 301.9 -> 53.9 mm²`, `probes 17/31 -> 18/31`; trade-off: `loops 344 -> 574`, `inv 7.528 -> 15.247`, `inv_near_data 2.019 -> 4.024`, `p95 0.1508 -> 0.1611`, `p99 0.48 -> 0.549`, `rms 0.086 -> 0.095`.
+    - `own_laser_plate`: `lost 0.69% -> 0.35%`, `holes 53.1 -> 52.2 mm²`, `probes 63/75 -> 64/75`; trade-off: `loops 209 -> 233`, `inv 9.339 -> 11.798`, `inv_near_data 1.828 -> 2.273`.
+    - `own_laser_shell`: `lost 0.09% -> 0.02%`, `probes 95/135 -> 96/135`; trade-off: `loops 674 -> 750`, `inv 69.413 -> 103.662`, `inv_near_data 13.531 -> 20.828`, `holes 104.203 -> 125.156`, `p99 0.503 -> 0.539`.
+- **Known pre-existing failure (not caused by this branch):** `synth_catalogue` (`relief_fine`, Reconstruct, 6 failed features of at most 5). Not re-run here.
