@@ -3,7 +3,13 @@
 //! compares. Normally run through `tools/eval/track.sh`; see `tools/eval/TRACKING.md`.
 //!
 //! `track_bench --out FILE [--quick] [--cases A,B] [--jobs N] [--seed N] [--fault NAME]
-//!  [--tune SPEC] [--trace DIR] [--list]`
+//!  [--tune SPEC] [--trace DIR] [--passes DIR] [--list]`
+//!
+//! `--passes DIR` also writes every finished Feature and Color pass to `DIR/seed-N/CASE/`.
+//! `track_bench --refine DIR --out FILE [--cases A,B] [--jobs N]` tracks nothing: it reads such
+//! passes, refines them with `scancraft-refine` and writes the scores before and after.
+//! `--study DIR --out CSV` measures on such passes how far the registration of two frames can be
+//! trusted.
 
 #[allow(dead_code)]
 mod cases;
@@ -11,6 +17,11 @@ mod cases;
 mod metrics;
 #[allow(dead_code)]
 mod noise;
+#[path = "../../../scancraft-refine/examples/support/pass_files.rs"]
+mod pass_files;
+#[allow(dead_code)]
+mod passes;
+mod study;
 
 use cases::{CapturedMap, Case, Fault, Group, Motion, RunSettings, Scene, SceneFacts, Track};
 use scancraft_core::SensorFrame;
@@ -26,6 +37,9 @@ struct Args {
     only: Option<Vec<String>>,
     jobs: usize,
     trace: Option<PathBuf>,
+    passes: Option<PathBuf>,
+    refine: Option<PathBuf>,
+    study: Option<PathBuf>,
     settings: RunSettings,
 }
 
@@ -41,6 +55,9 @@ fn parse_args() -> Result<Option<Args>, String> {
         only: None,
         jobs: cores(),
         trace: None,
+        passes: None,
+        refine: None,
+        study: None,
         settings: RunSettings {
             seed: 1,
             ..Default::default()
@@ -70,6 +87,9 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--fault" => args.settings.fault = Some(Fault::parse(&value()?)?),
             "--tune" => args.settings.tune = Some(value()?),
             "--trace" => args.trace = Some(PathBuf::from(value()?)),
+            "--passes" => args.passes = Some(PathBuf::from(value()?)),
+            "--refine" => args.refine = Some(PathBuf::from(value()?)),
+            "--study" => args.study = Some(PathBuf::from(value()?)),
             "--list" => {
                 for c in cases::all_cases().iter().chain(&cases::extra_cases()) {
                     println!("{}{}", c.name, if c.quick { " (quick)" } else { "" });
@@ -118,7 +138,35 @@ fn select(args: &Args) -> Result<Vec<Case>, String> {
 }
 
 fn main() {
-    let args = match parse_args().and_then(|a| a.map(|a| select(&a).map(|c| (a, c))).transpose()) {
+    let parsed = match parse_args() {
+        Ok(Some(Args {
+            refine: Some(dir),
+            out,
+            only,
+            jobs,
+            ..
+        })) => {
+            if let Err(e) = refine_saved(&dir, &out, only.as_deref(), jobs) {
+                eprintln!("track_bench: {e}");
+                std::process::exit(2);
+            }
+            return;
+        }
+        Ok(Some(Args {
+            study: Some(dir),
+            out,
+            only,
+            ..
+        })) => {
+            if let Err(e) = study::study(&dir, &out, only.as_deref()) {
+                eprintln!("track_bench: {e}");
+                std::process::exit(2);
+            }
+            return;
+        }
+        other => other,
+    };
+    let args = match parsed.and_then(|a| a.map(|a| select(&a).map(|c| (a, c))).transpose()) {
         Ok(Some(a)) => a,
         Ok(None) => return,
         Err(e) => {
@@ -176,6 +224,19 @@ fn main() {
         eprintln!("track_bench: no result for {}", failed.join(", "));
         std::process::exit(1);
     }
+}
+
+/// `--refine`: refines the passes below `dir` and writes their scores before and after.
+fn refine_saved(
+    dir: &std::path::Path,
+    out: &std::path::Path,
+    only: Option<&[String]>,
+    jobs: usize,
+) -> Result<(), String> {
+    let results = passes::refine_all(dir, only, jobs)?;
+    let json = json!({ "tool": "track_bench --refine", "cores": cores(), "jobs": jobs, "passes": results, "peak_memory_mb": peak_memory_mb() });
+    let text = serde_json::to_string_pretty(&json).expect("plain JSON") + "\n";
+    std::fs::write(out, text).map_err(|e| format!("cannot write {}: {e}", out.display()))
 }
 
 /// The process's largest resident memory (Linux only).
@@ -455,12 +516,18 @@ fn run(cases: &[Case], args: &Args) -> Results {
                     Task::Case(data, i, facts, map) => {
                         let case = &cases[i];
                         let m = motion(case.motion);
-                        let result = cases::run_case(
+                        let result = cases::run_case_with(
                             case,
                             &data.scene(m),
                             &facts,
                             map.as_deref(),
                             &args.settings,
+                            &mut |pass, tracker| match &args.passes {
+                                Some(dir) => {
+                                    passes::write(dir, case, m, &args.settings, pass, tracker)
+                                }
+                                None => Ok(()),
+                            },
                         );
                         drop(data);
                         if let Some(dir) = &args.trace {

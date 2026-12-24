@@ -18,3 +18,9 @@ scancraft-fusion.workspace = true
 glam.workspace = true
 serde_json.workspace = true
 log.workspace = true
+
+[dev-dependencies]
+# examples/track_bench: writes finished passes (`--passes`) and scores them refined (`--refine`).
+scancraft-io.workspace = true
+scancraft-refine.workspace = true
+rayon.workspace = true

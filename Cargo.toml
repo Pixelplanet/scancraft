@@ -14,6 +14,7 @@ members = [
     "crates/scancraft-pipeline",
     "crates/scancraft-splat",
     "crates/scancraft-align",
+    "crates/scancraft-refine",
     "crates/scancraft-markers",
     "crates/scancraft-color",
     "crates/scancraft-laser",
@@ -46,6 +47,7 @@ scancraft-io = { path = "crates/scancraft-io" }
 scancraft-pipeline = { path = "crates/scancraft-pipeline" }
 scancraft-splat = { path = "crates/scancraft-splat" }
 scancraft-align = { path = "crates/scancraft-align" }
+scancraft-refine = { path = "crates/scancraft-refine" }
 scancraft-markers = { path = "crates/scancraft-markers" }
 scancraft-color = { path = "crates/scancraft-color" }
 scancraft-laser = { path = "crates/scancraft-laser" }
@@ -114,6 +116,8 @@ opt-level = 3
 [profile.dev.package.scancraft-driver-revopoint]
 opt-level = 3
 [profile.dev.package.scancraft-align]
+[profile.dev.package.scancraft-refine]
+opt-level = 3
 [profile.dev.package.scancraft-laser]
 [profile.dev.package.scancraft-stereo]
 opt-level = 3
