@@ -976,3 +976,9 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   frame lost. Missed: one pass at 1.006, one pass 1.1 mm worse, 9 of 16 simulator scenes, 5 of 36 held-out
   passes and the angle in the new stem scene (3.9 degrees) over their limits. Next: the surface fit reads round
   objects 1-3 % short; the colour error used to hide that.
+- 2026-12-24 (branch `agent/colour-landmarks`, review fixes; report section 8) — All ten review findings held. Landmarks
+  are now read against one earlier keyframe and what the surfaces of the two views say (not their own first sighting and
+  the model); poses are accepted by the whole residual again; turntable passes only. Weight 32: 1.0002-1.0057, weight 8:
+  mean 90 % error 4.27 -> 3.29 mm, no frame lost. Still missed: one pass at 1.0057, 7 of 16 scenes and 2 of 36 held-out
+  passes, the stem scene (turn 0.973, 3.3 degrees); time per frame not shown on a busy PC. On the five passes a colour
+  weight of 3 without the rule does as well; in the simulator it does not. The option stays off.

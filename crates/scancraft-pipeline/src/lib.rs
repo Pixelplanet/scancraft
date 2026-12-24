@@ -1768,8 +1768,8 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
             }
             if cg.joint {
                 tracker_config.apply_joint();
-                // Handheld the rule recognises features behind the surface too late: a pass that would
-                // be lost goes on at a wrong pose (report section 9).
+                // Handheld the rule was never shown to help, and its first version went on at a wrong
+                // pose where the plain fit loses the pass (report section 8).
                 tracker_config.landmark_depths = !cg.given_depths && config.turntable_mode.is_turntable();
             }
             let mut estimator = color::ColorPoseEstimator::with_config(min_mm, max_mm, tracker_config);
