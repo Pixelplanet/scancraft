@@ -510,11 +510,11 @@ fn tracking_status_line(app: &ScanCraftApp, t: &Tokens) -> (egui::Color32, Strin
             scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow if s.laser_calibrating => (t.warning, crate::ui_viewport::with_calibration_progress("Calibrating the laser lines", Some(s))),
             scancraft_slam::TrackingState::Idle | scancraft_slam::TrackingState::Slow if s.too_fast_to_fuse => (t.warning, "Tracking (too fast to add points)".to_string()),
             scancraft_slam::TrackingState::Slow => (t.warning, "Tracking (slow down)".to_string()),
-            scancraft_slam::TrackingState::Tracking if crate::ui_viewport::room_light_hint(s, &app.scan_config) => (t.warning, "Tracking (too much room light)".to_string()),
+            scancraft_slam::TrackingState::Tracking if crate::ui_viewport::room_light_hint(s, &app.hint_config()) => (t.warning, "Tracking (too much room light)".to_string()),
             scancraft_slam::TrackingState::Tracking => (t.agent_ok, "Tracking".to_string()),
             scancraft_slam::TrackingState::Lost => (t.error, "Tracking lost".to_string()),
             // Laser modes wait for their first pose (markers, the dot pattern) and say for what.
-            scancraft_slam::TrackingState::Idle => match crate::ui_viewport::waiting_for(&app.scan_config, s.pose_without_points, s.laser_calibrating) {
+            scancraft_slam::TrackingState::Idle => match crate::ui_viewport::waiting_for(&app.hint_config(), s.pose_without_points, s.laser_calibrating) {
                 Some(what) => (t.warning, crate::ui_viewport::with_calibration_progress(what, Some(s))),
                 None => (t.text_dim, "Tracking idle".to_string()),
             },

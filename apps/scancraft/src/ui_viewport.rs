@@ -531,10 +531,11 @@ pub(crate) fn viewport_notice(app: &ScanCraftApp, t: &Tokens) -> Option<Notice> 
         // A real near hold is the cause of what tracking shows meanwhile (its frames without
         // geometry count as lost): the fix is to move back, not to aim at the scanned area.
         (None, Capture::Running) if app.hybrid_too_near() => Some(Notice::Alert(AlertLevel::Warning, "Move back · Object too close to scan".into())),
-        (None, Capture::Running) => match marker_groups_pill(app.overlay.as_ref(), app.tracking.as_ref(), &app.scan_config, true)
+        // Judged on the settings of the pass that runs, which the Scan card may not show.
+        (None, Capture::Running) => match marker_groups_pill(app.overlay.as_ref(), app.tracking.as_ref(), &app.hint_config(), true)
             .map(|m| (Tone::Warning, m))
-            .or_else(|| tracking_pill_locating(app.tracking.as_ref(), &app.scan_config, app.locate_by_markers))
-            .or_else(|| marker_groups_pill(app.overlay.as_ref(), app.tracking.as_ref(), &app.scan_config, false).map(|m| (Tone::Warning, m)))
+            .or_else(|| app.tracking_message(&app.hint_config()))
+            .or_else(|| marker_groups_pill(app.overlay.as_ref(), app.tracking.as_ref(), &app.hint_config(), false).map(|m| (Tone::Warning, m)))
         {
             Some((Tone::Error, text)) => Some(Notice::Alert(AlertLevel::Error, with_calibration_progress(text, app.tracking.as_ref()))),
             Some((_, text)) => Some(Notice::Alert(AlertLevel::Warning, with_calibration_progress(text, app.tracking.as_ref()))),

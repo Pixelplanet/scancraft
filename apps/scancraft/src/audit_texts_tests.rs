@@ -18,8 +18,8 @@ fn screen(time: f64, events: Vec<egui::Event>) -> egui::RawInput {
     egui::RawInput { screen_rect: Some(rect), time: Some(time), events, ..Default::default() }
 }
 
-/// What the tooltip says when the mouse rests on the text `label` that `draw` paints.
-fn tooltip(app: &mut ScanCraftApp, label: &str, draw: impl Fn(&mut ScanCraftApp, &mut egui::Ui)) -> String {
+/// Where the text `label` was painted.
+fn text_at(out: &egui::FullOutput, label: &str) -> Option<egui::Pos2> {
     fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
         match shape {
             egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.rect.center().to_vec2()),
@@ -27,13 +27,18 @@ fn tooltip(app: &mut ScanCraftApp, label: &str, draw: impl Fn(&mut ScanCraftApp,
             _ => None,
         }
     }
+    out.shapes.iter().find_map(|c| find(&c.shape, label))
+}
+
+/// What the tooltip says when the mouse rests on the text `label` that `draw` paints.
+fn tooltip(app: &mut ScanCraftApp, label: &str, draw: impl Fn(&mut ScanCraftApp, &mut egui::Ui)) -> String {
     let ctx = egui::Context::default();
     scancraft_ui::fonts::install(&ctx);
     let mut frame = |time: f64, events: Vec<egui::Event>| crate::test_frame::run_ui(&ctx, screen(time, events), |ui| draw(app, ui));
     frame(0.0, Vec::new());
     let before = frame(0.1, Vec::new());
     let shown = shape_texts(&before);
-    let at = before.shapes.iter().find_map(|c| find(&c.shape, label)).unwrap_or_else(|| panic!("{label:?} is not drawn: {shown:?}"));
+    let at = text_at(&before, label).unwrap_or_else(|| panic!("{label:?} is not drawn: {shown:?}"));
     frame(0.2, vec![egui::Event::PointerMoved(at)]);
     let mut texts = Vec::new();
     for step in 0..8 {
@@ -247,7 +252,7 @@ fn start_settings() -> Vec<String> {
     let start = app.mode_choice();
     let window = (app.settings.min_mm, app.settings.max_mm);
     let config = app.scan_config.clone();
-    let mut reset = |app: &mut ScanCraftApp| {
+    let reset = |app: &mut ScanCraftApp| {
         app.scan_config = config.clone();
         (app.settings.min_mm, app.settings.max_mm) = window;
     };
@@ -409,4 +414,63 @@ fn the_export_card_says_when_it_replaces_a_file() {
     let text = card(&mut app, tool);
     assert!(text.contains("Replaces the existing file"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------------------------------ ranks 9 and 11: hints
+
+/// The viewport's message and the status bar's tracking text.
+fn hints(app: &ScanCraftApp) -> String {
+    let pill = match crate::ui_viewport::viewport_notice(app, &scancraft_ui::Tokens::get()) {
+        Some(crate::ui_viewport::Notice::Alert(_, text) | crate::ui_viewport::Notice::Pill(_, text)) => text,
+        None => String::new(),
+    };
+    format!("{pill} | {}", crate::ui_shell::status_tracking_text_for_test(app))
+}
+
+/// A capture of pass 1 (scan mode `light`, tracking `tracking`) runs; the card shows another mode.
+fn running(light: scancraft_driver::LightSource, tracking: scancraft_driver::TrackingMode, card: (scancraft_driver::LightSource, scancraft_driver::TrackingMode)) -> ScanCraftApp {
+    let mut app = pop4_app();
+    add_pass(&mut app, 1, AlignState::Reference);
+    (app.passes[0].meta.scan_config.light, app.passes[0].meta.scan_config.tracking) = (light, tracking);
+    (app.scan_config.light, app.scan_config.tracking) = card;
+    (app.capture, app.active_pass, app.capture_mode) = (Capture::Running, Some(1), Some((light, tracking)));
+    app
+}
+
+#[test]
+fn a_continued_pass_gets_the_hints_of_its_own_mode() {
+    use scancraft_driver::{LightSource::*, TrackingMode::*};
+    use scancraft_slam::{TrackingState, TrackingStatus};
+    let mut app = running(CrossLines, Marker, (FullFieldHd, Feature));
+    app.tracking = Some(tracking_status(TrackingState::Lost));
+    assert_eq!(hints(&app), "Tracking lost · aim back at the markers | Tracking lost");
+    app.tracking = Some(tracking_status(TrackingState::Idle));
+    assert_eq!(hints(&app), "Waiting for markers · aim at four or more | Waiting for markers");
+    app.tracking = Some(TrackingStatus { laser_calibrating: true, ..tracking_status(TrackingState::Idle) });
+    assert_eq!(hints(&app), "Calibrating the laser lines · sweep slowly over the markers | Calibrating the laser lines");
+    // The other way round: no laser hint in a Full-field pass.
+    let mut app = running(FullFieldHd, Feature, (CrossLines, Marker));
+    app.tracking = Some(tracking_status(TrackingState::Idle));
+    assert_eq!(hints(&app), " | Tracking idle");
+    app.tracking = Some(tracking_status(TrackingState::Lost));
+    assert_eq!(hints(&app), "Tracking lost · aim back at the scanned area | Tracking lost");
+    // A Hybrid HD pass held because the object is too close.
+    let mut app = running(HybridHd, Feature, (FullFieldHd, Feature));
+    app.near_hold = true;
+    app.tracking = Some(tracking_status(TrackingState::Lost));
+    assert_eq!(hints(&app), "Move back · Object too close to scan | Too close · Move back");
+    let mut app = running(FullFieldHd, Feature, (HybridHd, Feature));
+    app.near_hold = true;
+    assert!(!hints(&app).contains("ove back"));
+    // Handheld markers that move as two groups, and the camera's settings, which are the card's.
+    let mut app = running(FullFieldHd, Marker, (FullFieldHd, Feature));
+    app.overlay = Some(scancraft_pipeline::ImageOverlay { two_groups: true, ..Default::default() });
+    app.tracking = Some(tracking_status(TrackingState::Tracking));
+    assert!(hints(&app).starts_with("Markers move in two groups"), "{}", hints(&app));
+    app.overlay = None;
+    app.tracking = Some(TrackingStatus { room_light: true, ..tracking_status(TrackingState::Tracking) });
+    (app.scan_config.depth_exposure_us, app.scan_config.depth_gain) = (3000, 1);
+    assert!(hints(&app).contains("room light"), "{}", hints(&app));
+    app.scan_config.depth_gain = 8;
+    assert_eq!(hints(&app), " | Tracking", "the raised gain brightens the picture by itself");
 }

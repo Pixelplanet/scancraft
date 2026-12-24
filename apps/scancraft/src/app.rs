@@ -37,6 +37,8 @@ pub(crate) mod marker_map_ops;
 mod history_ops;
 #[path = "app_results.rs"]
 pub(crate) mod results;
+#[path = "app_hints.rs"]
+mod hints;
 #[path = "app_scan_window.rs"]
 mod scan_window;
 #[path = "app_view.rs"]
@@ -5014,7 +5016,7 @@ impl ScanCraftApp {
     /// Why the live AI mask cannot work in a scan with the chosen settings, if it cannot
     /// (`live_ai::mask_off_reason`): such a pass is captured unmasked.
     pub fn live_mask_off_reason(&self) -> Option<String> {
-        crate::live_ai::mask_off_reason(self.connection.as_ref().map(|c| &c.capabilities), &self.scan_config)
+        crate::live_ai::mask_off_reason(self.connection.as_ref().map(|c| &c.capabilities), &self.hint_config())
     }
 
     /// Whether a stream (Live Preview or a capture) is running that the live mask reports on.
@@ -6101,7 +6103,7 @@ const LOCATING_HINT_AFTER: std::time::Duration = std::time::Duration::from_secs(
 
 impl ScanCraftApp {
     pub(crate) fn hybrid_too_near(&self) -> bool {
-        self.capture == Capture::Running && self.scan_config.light == scancraft_driver::LightSource::HybridHd
+        self.capture == Capture::Running && self.settings_light() == scancraft_driver::LightSource::HybridHd
             && self.near_hold
     }
 
