@@ -9,8 +9,8 @@ object) or more than 3 degrees off the truth; "before" is the reviewed code merg
 `origin/dev` (`96297e3`), run by the same harness on the same frames (`452b16b`).
 
 **Sections 1-9 are the state before a third review (2026-12-24). [Section 10](#10-review) has its findings, the fixes and the
-numbers of the code as it is now; where the two differ, section 10 holds.** In short: of 127 passes none has a frame fused wrong any
-more at either weight (before that review 480 frames at weight 8), and about as many frames are lost.
+numbers of the code as it is now; where the two differ, section 10 holds.** In short: of the 127 passes of measures 4-7 and seeds 701-724 none has a frame
+fused wrong any more at either weight (before that review 480 frames at weight 8), and about as many frames are lost.
 
 ## 1. In short
 
@@ -532,7 +532,9 @@ number 8 showed at once, and 8 on small boxes. This section corrects what sectio
 | 8 | small boxes are read short: 3.8 degrees off after 16 frames of 4 degrees | the sub-pixel step compared whole patches: the still outline and the desk around a feature held it back | pixels count less the further out they are | `a_still_outline_does_not_hold_a_feature_back`, `cg_review_small_boxes` |
 | 9 | wrong matches that agree are fused from 22 of 40 on | beyond chance was enough up to 10 degrees off the motion | further than 3 degrees / 5 mm from where the motion leads one frame needs 70 % of the matches or 48, else the next one decides | `wrong_matches_that_agree_in_larger_numbers_are_not_fused_by_one_frame` |
 
-The scene tests (`cg_review_*`) were run on the reviewed code with the new simulator: all six fail there and pass now.
+The scene tests (`cg_review_*`) were run on the reviewed code with the new simulator: all six fail there. They passed
+on `39d5999`; the last rules for repeating prints came after that, and since then the tests were not run as such: their scenes were run
+one by one for repeating prints (none wrong), and measures 1 and 4-7 again.
 
 **How a repeating print is noticed after a loss** (finding 2). (a) The features also find partners where the motion before the loss leads, and at least
 20 matches and 38 % of them agree there; (b) most matches of one frame after the loss are with keyframes that show the repeat; (c) the matches
@@ -561,6 +563,7 @@ alone holds a pose only around where the motion leads, because a box looks the s
   meant fusing wrong frames, so I left it.
 - Of seeds 701-724, `H_5.2_305...` loses 32 instead of 3 frames (23 at weight 3), `H_9_200...` 33 instead of 29 and `H_-10_320...` 58 instead of 55; of 801-824 `H_-7.6_245...` 39 instead of 0 (it had 23 fused wrong).
 - Measure 2's whole grid for one frame: 0 of 1152 cases, as before.
+- Measure 9, median of 3 on a quiet machine, merged base -> now: SC2 13.9 -> 14.1 ms, SLE 46.5 -> 47.1, SLO 66.3 -> 65.6.
 - Off and `anchor,edge` are still bit-identical to the merged base in the nine scenes of measure 8 (poses and clouds).
 - A box of 0.4 the usual size at 330 mm, which the reviewed code showed standing while it turned, is now lost.
 
@@ -602,6 +605,11 @@ Each of the new rules was taken out alone and the unit tests, then the scene tes
 | the next frame may lie as far as an object can move | `cg_review_covered_at_the_start` |
 | off the motion a clear majority | `an_uneven_turn_is_not_lost`, `wrong_matches_that_agree_in_larger_numbers_are_not_fused_by_one_frame` |
 | beyond 3 degrees "near" is not enough | `wrong_matches_that_agree_in_larger_numbers_are_not_fused_by_one_frame` |
+| a pass lost before it knows its background | `after_a_loss_all_matches_of_the_frame_count` |
+| the surface alone tells the pose from every other one tried | **no unit test fails**; the scene tests were not tried with it off |
+
+Not switched off for lack of time: the signs (a)-(c) of a repeating print and the rule about the box. Their unit tests call the functions
+directly, so they do not show that the tracker uses them.
 
 ### Still open
 
