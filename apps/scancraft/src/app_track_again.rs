@@ -561,7 +561,7 @@ impl ScanCraftApp {
             p.markers = r.markers;
         }
         self.selection = Some(Node::Pass(id));
-        self.invalidate_after_cleaning(&[id], "Track Again replaced a scan");
+        self.passes_changed(&[id], &format!("Track Again replaced {name}"));
         let cleaning = if was_cleaned {
             " · clean it again"
         } else {

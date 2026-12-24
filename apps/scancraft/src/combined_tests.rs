@@ -3,6 +3,7 @@
 //! apart. A child of `track_again_tests`, whose helpers these tests use.
 
 use super::*;
+use crate::app::results::{MadeFrom, MeshSource};
 
 fn small(dir: &std::path::Path) -> ScanCraftApp {
     recording_app_motion(dir, MockMotion { period_ms: 60, ..Default::default() })
@@ -116,6 +117,45 @@ fn a_pass_that_could_not_be_read_whole_is_not_tracked_again() {
     open(&mut app, &folder);
     assert_eq!(app.track_again_refusal(id), None);
     release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Replace deletes what was made from this pass, as its card says, and nothing else. A merged model
+/// or a mesh that could not be read follows the same rule.
+#[test]
+fn a_replaced_pass_takes_only_the_results_made_from_it() {
+    let dir = temp_dir("combined-results");
+    let mut app = small(&dir);
+    let id = capture_pass(&mut app, features(), 12);
+    recorded(&app, id);
+    let points = app.passes[0].layer.cloud.points.clone();
+    add_fixed_pass(&mut app, 7, points.clone(), Transform::default());
+    let results_of = |app: &mut ScanCraftApp, merged: u32, mesh: u32| {
+        let g = app.generation();
+        app.merged = Some(crate::model::MergedLayer::new(PointCloud::from_points(points.clone()), g, vec![merged], "1 pass".into()));
+        let empty = scancraft_core::Mesh::default();
+        let analysis = scancraft_mesh::Mesher::analyze(&empty);
+        app.mesh = Some(MeshLayer { source: Some(MeshSource { from: MadeFrom::ShownPasses, passes: vec![mesh] }), ..MeshLayer::new(empty, analysis, g) });
+    };
+    for (merged, mesh, stay) in [(7, 7, (true, true)), (id, 7, (false, true)), (7, id, (true, false))] {
+        results_of(&mut app, merged, mesh);
+        track(&mut app, id);
+        app.replace_with_tracked();
+        assert!(app.passes[0].meta.tracked_again.is_some(), "{}", app.status);
+        assert_eq!((app.merged.is_some(), app.mesh.is_some()), stay, "made from {merged} and {mesh}");
+        app.undo();
+        assert!(app.merged.is_some() && app.mesh.is_some(), "Undo brings them back");
+    }
+    let unread = |kind: &str, passes| scancraft_io::project::OutputRecord { kind: kind.into(), file: format!("outputs/{kind}.ply"), points: 1, passes };
+    (app.merged, app.mesh) = (None, None);
+    app.project.unread.outputs = vec![unread("merged", vec![7]), unread("mesh", vec![id])];
+    app.project.unread.mesh_source = Some(MeshSource { from: MadeFrom::ShownPasses, passes: vec![id] });
+    track(&mut app, id);
+    app.replace_with_tracked();
+    let kinds = |app: &ScanCraftApp| app.project.unread.outputs.iter().map(|o| o.kind.clone()).collect::<Vec<_>>();
+    assert_eq!(kinds(&app), ["merged"]);
+    app.undo();
+    assert_eq!(kinds(&app), ["merged", "mesh"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
