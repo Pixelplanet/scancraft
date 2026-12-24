@@ -17,18 +17,27 @@ use std::path::Path;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RefineReport {
     /// RMS distance between each observation (mapped by its frame pose) and its marker, mm.
+    /// Of the raw capture state (before any refinement): with join candidates the first
+    /// refinement's before, not the once-refined state's (review map-code-6: the doubtful
+    /// warning was lost because the once-refined state always looks good).
     pub rms_before_mm: f32,
     /// The same over the observations kept (outliers left out), mm.
     pub rms_after_mm: f32,
     pub iterations: usize,
-    /// Markers removed: seen fewer than `min_observations` times, before or after the outliers
-    /// were left out.
+    /// Markers removed as seen too few times (`min_observations`), before or after the outliers
+    /// were left out. With join candidates: the first refinement's count plus the final one's
+    /// (review map-code-6). Joined entries are not counted here (they were joined, not pruned).
     pub pruned: usize,
     /// Observations left out as outliers (a sticker partly hidden or seen at a grazing angle
     /// measures its centre millimetres off).
     pub outliers: usize,
     /// Pairs of map entries joined as the same sticker before refining ([`join_doubles`]).
     pub joined: usize,
+    /// Entries left out of the stored map by the weak-entry safety net ([`prune_weak_entries`]:
+    /// few kept observations or residuals far above the map's median). Its own field, not part
+    /// of `pruned`: `doubtful` keeps the meaning it was measured with (review map-code-6,
+    /// map-code-9).
+    pub weak_left_out: usize,
 }
 
 /// Candidate pairs for [`join_doubles`]: at most this far apart, mm. The tracker enters a new
@@ -97,9 +106,9 @@ struct Candidate {
 /// with the most observations, then the lowest id; every member points at it), and the caller
 /// refines the joined map once more. Returns the number of joins. `frames` are the recorded
 /// observations (they may name markers the map no longer holds; those are ignored).
-pub fn join_doubles(map: &mut MarkerMap, frames: &mut [FrameObservation], min_observations: u32) -> usize {
+pub fn join_doubles(map: &mut MarkerMap, frames: &mut [FrameObservation], min_observations: u32) -> (usize, Option<RefineReport>) {
     if candidates(map, frames).is_empty() {
-        return 0;
+        return (0, None);
     }
     // 1. Refine once without joining: the recorded frame poses of a drifted capture are off, and
     // a trial on them cannot tell a double from two neighbours (both look wrong). The once-refined
@@ -164,7 +173,7 @@ pub fn join_doubles(map: &mut MarkerMap, frames: &mut [FrameObservation], min_ob
             joined += 1;
         }
     }
-    joined
+    (joined, Some(base_report))
 }
 
 /// Whether two entries were seen together in one frame (never the same sticker, however
@@ -472,17 +481,30 @@ fn refine_core(map: &mut MarkerMap, frames: &mut [FrameObservation], min_observa
         m.observations = *n;
     }
     map.prune(min_observations);
-    RefineReport { rms_before_mm: rms_before, rms_after_mm: residual(&positions, frames, &kept), iterations, pruned: before - map.len(), outliers, joined }
+    RefineReport { rms_before_mm: rms_before, rms_after_mm: residual(&positions, frames, &kept), iterations, pruned: before - map.len(), outliers, joined, weak_left_out: 0 }
 }
 
 /// [`refine_core`] with the double join before it: entries that a trial refinement shows to be
 /// the same sticker twice ([`join_doubles`]) are joined first, so the refinement sees one marker
 /// per sticker and spreads the drift over the whole map, then the joined map is refined.
 pub fn refine_map(map: &mut MarkerMap, frames: &mut [FrameObservation], min_observations: u32, max_iterations: usize) -> RefineReport {
-    let joined = join_doubles(map, frames, min_observations);
+    let (joined, base) = join_doubles(map, frames, min_observations);
     let mut report = refine_core(map, frames, min_observations, max_iterations);
     report.joined = joined;
-    report.pruned += prune_weak_entries(map, frames);
+    if let Some(base) = base {
+        // Review map-code-6: with join candidates the first refinement already pruned the
+        // entries seen too few times and moved every position, so the final refinement's own
+        // rms_before (on the once-refined state) always looked good and its pruned count was
+        // zero — the doubtful warning was lost exactly on the captures that need it. Take
+        // rms_before from the first refinement (the raw capture state) and add its pruned count
+        // (joined entries are not pruned: they were joined, and join_pair removes them before
+        // either refinement counts).
+        report.rms_before_mm = base.rms_before_mm;
+        report.pruned += base.pruned;
+    }
+    // The weak-entry safety net reports in its own field, not in `pruned` (review map-code-6/
+    // map-code-9: doubtful() keeps the meaning it was measured with).
+    report.weak_left_out = prune_weak_entries(map, frames);
     report
 }
 
@@ -1071,7 +1093,10 @@ mod tests {
         let report = refine_map(&mut map, &mut frames, 2, 50);
         assert!(!map.markers.iter().any(|m| m.id == weak_id), "the weak entry is gone from the stored map: {report:?}");
         assert_eq!(map.len(), 6, "all six good entries stay");
-        assert!(report.pruned >= 1, "the removal is counted in the report: {report:?}");
+        // Review map-code-6: the weak-entry removal is reported in its own field, not in
+        // `pruned` (which keeps the meaning doubtful() was measured with: seen too few times).
+        assert_eq!(report.weak_left_out, 1, "the removal is counted in the report: {report:?}");
+        assert_eq!(report.pruned, 0, "no entry was seen too few times: {report:?}");
         let worst = worst_distance_error(&map, &truth);
         assert!(worst < 0.2, "worst distance error {worst} mm among the kept entries");
     }
@@ -1281,6 +1306,93 @@ mod tests {
                 }
             }
         }
+    }
+
+
+    /// map-code-6 (high): the 'check it, something moved' warning was lost whenever the map had
+    /// a join candidate — even when no pair was joined. The first (baseline) refinement pruned
+    /// the entries seen too few times and moved every position, so the final refinement's
+    /// rms_before (on the once-refined state) always looked good and its pruned count was zero.
+    /// This test: a map with one candidate pair (two real neighbours 9 mm apart, never seen
+    /// together, NOT joined) and 20 entries seen only once must give the same rms_before,
+    /// pruned and doubtful as the plain refinement of the same raw scene (what dev did, before
+    /// the join existed). On the branch code before this fix: pruned 0, rms_before small, not
+    /// doubtful — the warning lost.
+    #[test]
+    fn a_candidate_pair_does_not_lose_the_doubtful_warning() {
+        // 12 good entries seen in every frame; 20 entries seen in exactly one frame each (a
+        // capture that mixed markers moving differently). Two of the good entries are real
+        // neighbours 9 mm apart, seen in disjoint halves of the frames: a candidate pair the
+        // trial refuses (real neighbours tied to the common markers make the RMS jump).
+        let n_good = 12usize;
+        let n_once = 20usize;
+        let n_frames = 20u64;
+        let truth = constellation(77, n_good + n_once);
+        let mut rng = Lcg(77);
+        let mut noise = || Vec3::new(rng.next_f32() - 0.5, rng.next_f32() - 0.5, rng.next_f32() - 0.5) * 0.1;
+        let mut map = MarkerMap::new();
+        for (i, p) in truth.iter().enumerate() {
+            // Entries 0 and 1 are the close pair: entry 1 sits 9 mm from entry 0.
+            let p = if i == 1 { truth[0] + Vec3::new(9.0, 0.0, 0.0) } else { *p };
+            map.add(p + noise() * 0.5, 6.0);
+        }
+        for m in map.markers.iter_mut() {
+            m.observations = 20;
+        }
+        let mut frames = Vec::new();
+        for f in 0..n_frames {
+            let t = f as f32 * 0.05;
+            let tf = pose(0.02 * t, 0.01 * t, 0.03 * t, Vec3::new(t, 0.5 * t, 0.0));
+            let inv = tf.inverse();
+            let mut markers = Vec::new();
+            for i in 0..n_good {
+                // Entries 0 and 1 in disjoint halves: never seen together (a candidate pair).
+                if i == 0 && f >= n_frames / 2 {
+                    continue;
+                }
+                if i == 1 && f < n_frames / 2 {
+                    continue;
+                }
+                let p = if i == 1 { truth[0] + Vec3::new(9.0, 0.0, 0.0) } else { truth[i] };
+                markers.push((i as u32, inv.transform_point3(p) + noise()));
+            }
+            // The seen-once entries: entry n_good + k seen in frame k only.
+            for k in 0..n_once {
+                if k as u64 == f {
+                    let i = n_good + k;
+                    markers.push((i as u32, inv.transform_point3(truth[i]) + noise()));
+                }
+            }
+            frames.push(FrameObservation { frame_index: f, pose: tf, markers });
+        }
+        // The pair must be a candidate (so the baseline refinement runs) and must NOT join.
+        let (map_c, frames_c) = (map.clone(), frames.clone());
+        assert!(!candidates(&map_c, &frames_c).is_empty(), "the close pair is a candidate");
+
+        // The plain refinement of the same raw scene: what dev reported before the join existed.
+        let (mut map_core, mut frames_core) = (map.clone(), frames.clone());
+        let core = refine_core(&mut map_core, &mut frames_core, 2, 50);
+
+        // The full path with the candidate pair present.
+        let (mut map_full, mut frames_full) = (map, frames);
+        let full = refine_map(&mut map_full, &mut frames_full, 2, 50);
+        assert_eq!(full.joined, 0, "the real neighbours are not joined: {full:?}");
+
+        // Same rms_before (the raw capture state), same pruned (the 20 seen-once entries), same
+        // doubtful verdict.
+        assert_eq!(
+            full.rms_before_mm, core.rms_before_mm,
+            "rms_before must come from the raw capture state: full {full:?} vs core {core:?}"
+        );
+        assert_eq!(full.pruned, core.pruned, "pruned must count the seen-once entries: full {full:?} vs core {core:?}");
+        assert!(full.pruned >= 20, "the 20 seen-once entries are pruned: {full:?}");
+        let kept = map_full.len();
+        assert_eq!(
+            crate::StoredMarkerMap::doubtful(&full, kept),
+            crate::StoredMarkerMap::doubtful(&core, map_core.len()),
+            "the doubtful verdict must not change: full {full:?} (kept {kept}) vs core {core:?}"
+        );
+        assert!(crate::StoredMarkerMap::doubtful(&full, kept), "a capture with 20 of 32 entries seen once is doubtful: {full:?}");
     }
 
 }
