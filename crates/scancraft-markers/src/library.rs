@@ -112,8 +112,10 @@ impl StoredMarkerMap {
     }
 
     /// A captured map whose refinement says its markers did not all keep still relative to each
-    /// other: most of them were seen only once (`pruned`), or the observations were far from the
-    /// map before refining. Measured on the simulator (2026-12-12): maps that mixed the markers
+    /// other: most of them were seen too few times (`pruned`), or the observations were far from
+    /// the map before refining. `pruned` counts entries seen fewer than `min_observations` times
+    /// on the raw capture state (review map-code-6: with join candidates it comes from the first
+    /// refinement); entries left out as weak are in `weak_left_out`, not here. Measured on the simulator (2026-12-12): maps that mixed the markers
     /// of a turning turntable with the table's pruned 49 of 61, 36 of 67 and 7 of 12 markers with
     /// 1.06-1.28 mm before refining, while a right map pruned 1 of 16 at 0.40 mm. The refined RMS
     /// says nothing here (0.02-0.05 mm on the wrong maps: refinement fits what it keeps).

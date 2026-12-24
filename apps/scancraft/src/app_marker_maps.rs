@@ -212,16 +212,30 @@ impl ScanCraftApp {
         };
         let name = self.marker_maps.take_name();
         let (stored, report) = StoredMarkerMap::captured(name, &map, &observations);
-        log::info!("marker map capture: {} markers, refine {:.3} -> {:.3} mm, {} outliers, {} pruned", stored.len(), report.rms_before_mm, report.rms_after_mm, report.outliers, report.pruned);
+        log::info!(
+            "marker map capture: {} markers, refine {:.3} -> {:.3} mm, {} outliers, {} pruned, {} weak left out",
+            stored.len(), report.rms_before_mm, report.rms_after_mm, report.outliers, report.pruned, report.weak_left_out
+        );
         if !stored.usable() {
             self.last_capture = Some(super::LastCapture {
                 pass: None,
                 map: Some(super::MapResult { name: stored.name.clone(), markers: stored.len(), rms_mm: None, usable: false }),
             });
             self.marker_maps.next_name = stored.name.clone();
+            // Review map-code-9: name the real reason — entries seen too few times, or left
+            // out as weak (few kept observations or residuals far above the map's), not always
+            // "seen in at least two frames".
+            let reason = if report.weak_left_out > 0 {
+                format!("{} left out as weak (too few frames or residuals far above the map's)", report.weak_left_out)
+            } else {
+                format!("{} seen too few times", report.pruned)
+            };
             self.say(
                 Tone::Warning,
-                format!("No marker map kept: {} markers were seen in at least two frames, {MIN_MAP_MARKERS} are needed. Capture again and move more slowly.", stored.len()),
+                format!(
+                    "No marker map kept: {} markers remain ({reason}), {MIN_MAP_MARKERS} are needed. Capture again and move more slowly.",
+                    stored.len()
+                ),
             );
             return;
         }
@@ -236,15 +250,21 @@ impl ScanCraftApp {
         // Motion was Handheld, an object moved) gives wrong poses in step 2.
         let doubt = StoredMarkerMap::doubtful(&report, n).then(|| {
             format!(
-                " · check it: {} of {} markers were seen only once and the frames agreed to {:.2} mm before refining. If something moved during the capture, capture again (on a turntable with Motion: Turntable).",
+                " · check it: {} of {} markers were seen too few times and the frames agreed to {:.2} mm before refining. If something moved during the capture, capture again (on a turntable with Motion: Turntable).",
                 report.pruned,
                 n + report.pruned,
                 report.rms_before_mm
             )
         });
+        // Review map-code-9: say how many stickers were left out as weak.
+        let weak_note = if report.weak_left_out > 0 {
+            format!(" · {} weak left out", report.weak_left_out)
+        } else {
+            String::new()
+        };
         match saved {
-            Ok(_) if doubt.is_some() => self.say(Tone::Warning, format!("{name} saved · {n} markers{}", doubt.unwrap_or_default())),
-            Ok(_) => self.say(Tone::Success, format!("{name} saved · {n} markers, {rms:.2} mm RMS · Global Marker captures now track against it")),
+            Ok(_) if doubt.is_some() => self.say(Tone::Warning, format!("{name} saved · {n} markers{weak_note}{}", doubt.unwrap_or_default())),
+            Ok(_) => self.say(Tone::Success, format!("{name} saved · {n} markers{weak_note}, {rms:.2} mm RMS · Global Marker captures now track against it")),
             Err(e) => self.say(Tone::Warning, format!("{name} is used for this session but could not be saved in the library: {e}")),
         }
     }
