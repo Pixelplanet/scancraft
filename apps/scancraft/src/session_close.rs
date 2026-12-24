@@ -542,17 +542,45 @@ impl ScannerStops {
     }
 
     /// What to tell the user about an unconfirmed stop; names the scanner it belongs to.
-    pub fn warning(&self, connected: bool) -> Option<String> {
-        let names = self.unconfirmed_names();
-        if names.is_empty() {
+    /// `connected` is the serial of the scanner the app is connected to (never shown): the
+    /// "Disconnect" advice goes only to the scanner it would reach, another scanner's open stop
+    /// says to connect to it or switch it off (warnings review, scanner-5).
+    pub fn warning(&self, connected: Option<&str>) -> Option<String> {
+        let unconfirmed = lock(&self.shared.unconfirmed);
+        if unconfirmed.is_empty() {
             return None;
         }
-        let who = names.join(", ");
-        Some(if connected {
-            format!("{who} did not confirm the stop: its light may still be on. Disconnect to send the stop again, or switch the scanner off")
-        } else {
-            format!("{who} did not confirm the stop: its light may still be on. Connect to it to send the stop again, or switch the scanner off")
-        })
+        let mut own: Vec<&String> = Vec::new();
+        let mut other: Vec<&String> = Vec::new();
+        for (serial, name) in unconfirmed.iter() {
+            if connected.is_some_and(|c| c == serial) {
+                own.push(name);
+            } else {
+                other.push(name);
+            }
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if !own.is_empty() {
+            parts.push(format!(
+                "{} did not confirm the stop: its light may still be on. Disconnect to send the stop again, or switch the scanner off",
+                own.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if !other.is_empty() {
+            parts.push(format!(
+                "{} did not confirm the stop: its light may still be on. Connect to it to send the stop again, or switch it off",
+                other.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        Some(parts.join(" · "))
+    }
+
+    /// Whether the stop of the connected scanner (`serial`) is still unconfirmed: after a
+    /// capture's stop the live preview waits only for the connected scanner's own open stop,
+    /// another scanner's does not hold the present one back (warnings review, scanner-5).
+    pub fn own_stop_open(&self, serial: Option<&str>) -> bool {
+        let Some(serial) = serial else { return false };
+        lock(&self.shared.unconfirmed).contains_key(serial)
     }
 }
 
@@ -1371,9 +1399,10 @@ mod tests {
         assert!(!state.session_waits());
     }
 
-    /// Second review, finding 2: the warning belongs to its scanner. Scanner A's unconfirmed stop
-    /// is not cleared by scanner B's confirmed stop, and the text names the scanner (never its
-    /// serial number).
+    /// Warnings review, scanner-5: the warning belongs to its scanner. Scanner A's unconfirmed
+    /// stop is not cleared by scanner B's confirmed stop, the text names the scanner (never its
+    /// serial number), and the advice fits the scanner that is connected: "Disconnect" only
+    /// reaches the connected one, for another scanner it says to connect to it or switch it off.
     #[test]
     fn an_unconfirmed_stop_belongs_to_its_scanner() {
         let stops = ScannerStops::default();
@@ -1381,23 +1410,41 @@ mod tests {
         let a = StopReport { shared: stops.shared.clone(), scanner: "serial-A".into(), name: "POP 4 (Wi-Fi 192.168.1.20)".into() };
         a.done(Err(DriverError::Other("no answer".into())));
         assert!(stops.unconfirmed());
-        let warning = stops.warning(true).expect("A's stop is open");
+        // A is connected: Disconnect sends its stop again.
+        let warning = stops.warning(Some("serial-A")).expect("A's stop is open");
         assert!(warning.contains("POP 4 (Wi-Fi 192.168.1.20)"), "it names the scanner: {warning}");
+        assert!(warning.contains("Disconnect to send the stop again"), "{warning}");
         assert!(!warning.contains("serial-A"), "never the serial number: {warning}");
-        // Scanner B is connected, used and stopped correctly: A's warning stays.
+        // Scanner B is connected, used and stopped correctly: A's warning stays, and its advice
+        // does not point at B's Disconnect (that would reach B, not A).
         let b = StopReport { shared: stops.shared.clone(), scanner: "serial-B".into(), name: "POP 4 (USB)".into() };
         b.done(Ok(()));
         assert!(stops.unconfirmed(), "B's stop does not clear A's");
         assert_eq!(stops.unconfirmed_names(), vec!["POP 4 (Wi-Fi 192.168.1.20)".to_string()]);
+        let warning = stops.warning(Some("serial-B")).expect("A's stop is still open");
+        assert!(warning.contains("POP 4 (Wi-Fi 192.168.1.20)"), "{warning}");
+        assert!(!warning.contains("Disconnect to send the stop again"), "B's Disconnect would not reach A: {warning}");
+        assert!(warning.contains("Connect to it"), "{warning}");
+        // B's own stop open while B is connected: its advice is Disconnect again.
+        b.done(Err(DriverError::Other("no answer".into())));
+        let warning = stops.warning(Some("serial-B")).expect("both open");
+        assert!(warning.contains("POP 4 (Wi-Fi 192.168.1.20)") && warning.contains("POP 4 (USB)"), "{warning}");
+        assert!(warning.contains("Disconnect to send the stop again") && warning.contains("Connect to it"), "one advice per scanner: {warning}");
+        // Nothing connected: connect to the scanner or switch it off.
+        let warning = stops.warning(None).expect("both open");
+        assert!(warning.contains("POP 4 (Wi-Fi 192.168.1.20)") && warning.contains("POP 4 (USB)"), "{warning}");
+        assert!(!warning.contains("Disconnect"), "{warning}");
         // A's own confirmed stop clears only A's entry.
         a.done(Ok(()));
+        assert!(stops.unconfirmed());
+        assert!(!stops.own_stop_open(Some("serial-A")), "A's own entry is gone");
+        assert!(stops.own_stop_open(Some("serial-B")), "B's stays");
+        let warning = stops.warning(Some("serial-A")).expect("B's stop is still open");
+        assert!(!warning.contains("POP 4 (Wi-Fi 192.168.1.20)"), "A is no longer named: {warning}");
+        assert!(warning.contains("POP 4 (USB)") && warning.contains("Connect to it"), "{warning}");
+        b.done(Ok(()));
         assert!(!stops.unconfirmed());
-        assert!(stops.warning(true).is_none());
-        // Both open: both are named.
-        a.done(Err(DriverError::Other("no answer".into())));
-        b.done(Err(DriverError::Other("no answer".into())));
-        let warning = stops.warning(false).expect("both open");
-        assert!(warning.contains("POP 4 (Wi-Fi 192.168.1.20)") && warning.contains("POP 4 (USB)"), "{warning}");
+        assert!(stops.warning(Some("serial-B")).is_none());
     }
 
 /// Second review, finding 12: "a disconnect waits for the stops asked for before it" had no
