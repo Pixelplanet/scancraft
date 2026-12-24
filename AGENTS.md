@@ -983,3 +983,12 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   27-38 % -> 0-1.4 % on six seeds (4 to 6 held out), no good pass worse, 8 s for 249 frames; round and flat parts are refused.
   Reworked on 2026-12-24 after a review (report section 10; `hard_passes` makes the review's passes).
   `track_bench --passes / --refine / --study`; `refine_pass PASS_FOLDER` checks a saved pass. Next: run it on real passes.
+- 2026-12-24 (agent pool, branch `agent/j-20261224-153848-73d0`, step A of the colour-s2 frame-time brief) — **The
+  stage-2 faults made visible** (`docs/reports/2026-12-24-colour-s2-faults-visible.md`): the brief's scene table added
+  as `step_a_*` tests in `colour_geometry.rs` at 100/150/330 ms a frame, with new `scene_named` keys `+period=<ms>`,
+  `+nocolour=<n>` (first frames without a colour picture) and `+cont=<frame>-<seconds>` (Stop and Continue, calling
+  `begin_locating` like `replay.rs`). No tracking code changed. Measured: the repeating-print rows fuse 12 and 10
+  frames 70.7 and 115.7 degrees off at 150/330 ms (at 100 ms they lose 29 of 30 instead); the covered box/vase lose
+  57-63 of 64; a late first colour picture loses 29 of 30 at every frame time. Existing sets baseline: 0 fused wrong
+  in all 118 measured passes of measures 4-7 + seeds 701-724 and the `cg_review_*` scenes. Later steps remove the
+  ignores as rules 1-7 fix the scenes.

@@ -68,6 +68,7 @@ enum Expect {
     Reaches(TurntableState),
 }
 
+#[derive(Clone)]
 struct SceneSpec {
     name: &'static str,
     config: ScanConfig,
@@ -97,6 +98,14 @@ struct Tweak {
     covered: u128,
     /// The same, but too near for any depth.
     blank: u128,
+    /// Frame time in ms (the simulator's `period_ms`; 330 unless changed).
+    period_ms: u64,
+    /// The first this many frames of the pass come without a colour picture (the scanner's
+    /// colour stream starts late).
+    first_no_colour: u64,
+    /// Stop and Continue at this frame (1-based within the pass) after this many seconds of pause:
+    /// the tracker locates itself in the model it holds, as `replay.rs` does for a continued session.
+    cont: Option<(u64, u64)>,
 }
 
 struct SceneRun {
@@ -399,6 +408,13 @@ fn run_scene(spec: &SceneSpec, options: &PipelineOptions) -> SceneRun {
 /// motion since, and nowhere else.
 fn run_scene_from(spec: &SceneSpec, options: &PipelineOptions, at_truth: bool) -> SceneRun {
     let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // The frame time: the simulator stamps every frame with it and the tracker's reach grows
+    // with it, so a scene at 100 ms is not the same pass as at 330 ms.
+    let mut spec = spec.clone();
+    if spec.tweak.period_ms > 0 {
+        spec.motion.period_ms = spec.tweak.period_ms;
+    }
+    let spec = &spec;
     let mut pipeline = pipeline_with(&spec.config, spec.near, spec.far, options).expect("pipeline builds");
     if spec.config.light == LightSource::CrossLines {
         pipeline.depth = Box::new(CrossStandIn { near: spec.near, far: spec.far });
@@ -427,6 +443,9 @@ fn run_scene_from(spec: &SceneSpec, options: &PipelineOptions, at_truth: bool) -
         if spec.tweak.colour_gap > 0 && (i - spec.tweak.first) % spec.tweak.colour_gap == 0 {
             frame.color = None;
         }
+        if spec.tweak.first_no_colour > 0 && i - spec.tweak.first <= spec.tweak.first_no_colour {
+            frame.color = None;
+        }
         let hidden = |frames: u128| frames >> (i - spec.tweak.first).min(127) & 1 == 1;
         if hidden(spec.tweak.covered | spec.tweak.blank) {
             let mm = if hidden(spec.tweak.blank) { 0.0 } else { spec.near + 20.0 };
@@ -435,6 +454,14 @@ fn run_scene_from(spec: &SceneSpec, options: &PipelineOptions, at_truth: bool) -
         }
         let truth = MockDevice::scan_truth(&spec.config, &spec.motion, i);
         scancraft_core::prof::take_report(); // clear anything the frame render left
+        // Stop and Continue: at this frame the session ends and a new one starts after the
+        // pause, which finds its place in the model the first one hold, as `replay.rs` does.
+        if let Some((at, _pause_s)) = spec.tweak.cont {
+            if i - spec.tweak.first == at {
+                tracker.begin_locating();
+                pipeline.start_locating(&tracker);
+            }
+        }
         if let Some((est, before)) = recs.iter().rev().find(|r: &&FrameRec| r.tracked()).map(|r| (r.est, r.truth)).filter(|_| at_truth) {
             tracker.start_next_joint_fit_only_at(compose(&est, &compose(&before.inverse(), &truth)));
         }
@@ -1774,7 +1801,9 @@ fn cg_review_small_boxes() {
 /// tracker's limit for the visibility conflict), `run` and `stop` (frames it turns and then stands still), `covered`
 /// (frames in which a hand covers the view, `12-13,16-17`), `blank` (the same, without depth), `shape` (0 vase, 1 cylinder, 2 box), `scale` (its
 /// size), `printed` (degrees of it that carry the print), `around` (1: the print repeats around only), `desk` (contrast
-/// of a print on the desk).
+/// of a print on the desk), `period` (frame time in ms, 330 unless set), `nocolour` (the first
+/// this many frames without a colour picture), `cont` (Stop and Continue at
+/// `<frame>` after `<seconds>` of pause: `cont=13-20`).
 fn scene_named(name: &str, frames: Option<u64>) -> SceneSpec {
     let n = |default: u64| frames.unwrap_or(default);
     let mut parts = name.split('+');
@@ -1818,6 +1847,19 @@ fn scene_named(name: &str, frames: Option<u64>) -> SceneSpec {
                 let frame = |t: &str| t.parse::<u32>().expect("a frame");
                 (frame(a)..=frame(b)).for_each(|i| *frames |= 1 << i);
             }
+            continue;
+        }
+        if key == "period" {
+            spec.tweak.period_ms = value.parse().expect("ms");
+            continue;
+        }
+        if key == "nocolour" {
+            spec.tweak.first_no_colour = value.parse().expect("frames");
+            continue;
+        }
+        if key == "cont" {
+            let (frame, secs) = value.split_once('-').expect("cont=<frame>-<seconds>");
+            spec.tweak.cont = Some((frame.parse().expect("a frame"), secs.parse().expect("seconds")));
             continue;
         }
         let v: f32 = value.parse().expect("a number");
@@ -1951,5 +1993,124 @@ fn cg_probe() {
             run.recs.len(), v.lost, v.lost_at_end, v.followed, v.fused, v.fused_wrong, v.tracked_wrong, v.worst_fused_mm, v.worst_fused_deg,
             oe.median_mm, oe.p90_mm, oe.max_mm, oe.max_step_mm, run.metrics.turn_ratio, run.metrics.median_register_ms
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Step A (2026-12-24): the faults of the brief made visible.
+// Each scene below is a row of the brief's table, run at the scanner's real frame
+// times (100, 150 ms) and at the usual 330 ms. The numbers in the `ignore` text
+// are what the code does today (base `agent/drift-base`, measured with `cg_probe`);
+// the later steps remove the ignores as the rules fix the scenes.
+// ---------------------------------------------------------------------------
+
+/// One row of the brief's table at one frame time: run the scene, print the verdicts,
+/// and assert nothing (the numbers are in the report; the targets come in the later steps).
+fn step_a_scene(name: &str, frames: u64, period_ms: u64) {
+    let full = format!("{name}+period={period_ms}");
+    let spec = scene_named(&full, Some(frames));
+    let run = run_scene(&spec, &joint());
+    let v = verdicts(&run);
+    let oe = object_errors(&run.recs, &run.points);
+    println!(
+        "STEP_A {full} frames={} lost={} lost_at_end={} followed={} fused={} fused_wrong={} tracked_wrong={} worst_fused_mm={:.2} worst_fused_deg={:.2} obj_p90={:.2} obj_max={:.2} register_ms={:.1}",
+        run.recs.len(), v.lost, v.lost_at_end, v.followed, v.fused, v.fused_wrong, v.tracked_wrong,
+        v.worst_fused_mm, v.worst_fused_deg, oe.p90_mm, oe.max_mm, run.metrics.median_register_ms
+    );
+}
+
+/// Brief table row 1: a turntable pass whose first 1, 2 or 3 frames have no colour picture.
+/// Today: 1 frame tracked, the rest lost, at every frame time.
+#[test]
+#[ignore = "step A baseline: 29 of 30 lost at 100/150/330 ms (1 tracked); rule 1 fixes this"]
+fn step_a_late_first_colour_picture() {
+    for n in [1u64, 2, 3] {
+        for period in [100u64, 150, 330] {
+            step_a_scene(&format!("H_8_240_0.5_9_30_0.3_0+nocolour={n}"), 30, period);
+        }
+    }
+}
+
+/// Brief table row 2: box and vase, a hand covers frames 8-14, 64 frames.
+/// Today: 57 of 64 lost at 150/330 ms, 63 of 64 at 100 ms (box); 41/57/57 (vase).
+#[test]
+#[ignore = "step A baseline: box 63/57/57 of 64 lost at 100/150/330 ms; vase 41/57/57"]
+fn step_a_covered_box_and_vase() {
+    for period in [100u64, 150, 330] {
+        step_a_scene("H_8_240_0.5_9_30_0.3_0+shape=2+covered=8-14", 64, period);
+        step_a_scene("H_8_240_0.5_9_30_0.3_0+covered=8-14", 64, period);
+    }
+}
+
+/// Brief table row 3: stop-and-go with a hand over the view, two cover variants.
+/// Today: 19-20 and 15 of 36 lost.
+#[test]
+#[ignore = "step A baseline: 19/20/20 and 15/15/15 of 36 lost at 100/150/330 ms"]
+fn step_a_stopgo_covered() {
+    for period in [100u64, 150, 330] {
+        step_a_scene("H_7_270_0.6_9_60_0.3_2+run=8+stop=22+first=9+covered=17-22", 36, period);
+        step_a_scene("H_7_270_0.6_9_60_0.3_2+run=8+stop=22+first=9+covered=21-22", 36, period);
+    }
+}
+
+/// Brief table row 4: cylinder, long run then stop, hand over frames 8-22, 66 frames at 100 ms.
+/// Today: 59 of 66 lost at 100/150 ms; 17 of 66 at 330 ms.
+#[test]
+#[ignore = "step A baseline: 59/59/17 of 66 lost at 100/150/330 ms"]
+fn step_a_cylinder_long_cover() {
+    for period in [100u64, 150, 330] {
+        step_a_scene("H_9_270_0.6_9_60_0.3_2+shape=1+run=44+stop=22+first=45+covered=8-22", 66, period);
+    }
+}
+
+/// Brief table row 5: repeating print on a cylinder, hand over frames 10-16.
+/// Today at 150/330 ms: 12 frames fused 70 degrees off; at 100 ms: 29 of 30 lost.
+#[test]
+#[ignore = "step A baseline: 12 fused 70.7 deg off at 150/330 ms; 29 of 30 lost at 100 ms"]
+fn step_a_repeating_print_cylinder() {
+    for period in [100u64, 150, 330] {
+        step_a_scene("H_7_230_0.56_8_50_0.3_0+shape=1+repeat=4+around=1+covered=10-16", 30, period);
+    }
+}
+
+/// Brief table row 6: repeating print on a vase, hand over frames 10-18.
+/// Today at 150/330 ms: 10 frames fused 116 degrees off; at 100 ms: 29 of 30 lost.
+#[test]
+#[ignore = "step A baseline: 10 fused 115.7 deg off at 150/330 ms; 29 of 30 lost at 100 ms"]
+fn step_a_repeating_print_vase() {
+    for period in [100u64, 150, 330] {
+        step_a_scene("H_8_240_0.5_9_50_0.3_0+repeat=6+around=1+covered=10-18", 30, period);
+    }
+}
+
+/// Brief table row 7: box, 1 frame of turn then stop, hand at frame 13, 24 frames at 100 ms.
+/// Today: 17 of 24 lost at 100/150 ms; 1 of 24 at 330 ms.
+#[test]
+#[ignore = "step A baseline: 17/17/1 of 24 lost at 100/150/330 ms"]
+fn step_a_box_one_frame_turn() {
+    for period in [100u64, 150, 330] {
+        step_a_scene("H_14_270_0.6_9_50_0.3_2+shape=2+run=1+stop=8+first=3+covered=13", 24, period);
+    }
+}
+
+/// Brief table row 8: stop-and-go 6/5, 24 frames at 100 ms.
+/// Today: 23 of 24 lost at 100 ms; 12 at 150 ms; 0 at 330 ms.
+#[test]
+#[ignore = "step A baseline: 23/12/0 of 24 lost at 100/150/330 ms"]
+fn step_a_stopgo_short() {
+    for period in [100u64, 150, 330] {
+        step_a_scene("H_9_270_0.5_9_30_0.3_2+run=6+stop=5", 24, period);
+    }
+}
+
+/// Brief table row 9: Continue at frame 13 after 20 s, vase and cylinder.
+/// Today: locks 7 degrees off and fuses there (worst fused 1.77 deg / 1.08 mm at 100 ms —
+/// the brief says 7 degrees; the verdicts metric measures from the first tracked frame).
+#[test]
+#[ignore = "step A baseline: 2-4 of 30 lost, worst fused 1.08 mm / 1.77 deg; brief reports 7 deg off"]
+fn step_a_continue_after_pause() {
+    for period in [100u64, 150, 330] {
+        step_a_scene("H_6_270_0.4_9_30_0.3_2+run=11+stop=9+cont=13-20", 30, period);
+        step_a_scene("H_6_270_0.4_9_30_0.3_2+run=11+stop=9+shape=1+cont=13-20", 30, period);
     }
 }

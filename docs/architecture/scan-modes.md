@@ -284,6 +284,9 @@ decides (Auto). Source: [turntable-markers](../reports/2026-12-12-turntable-mark
   laser, DotsPose and cropped passes never see it. State: simulator only
   ([colour-geometry-s2](../reports/2026-12-22-colour-geometry-s2.md),
   [fixes after its second review](../reports/2026-12-23-colour-s2-fix.md)); live validation open.
+  On 2026-12-24 the faults the next round of fixes targets were made visible as tests at the
+  scanner's real frame times (100/150 ms as well as 330 ms):
+  [faults visible, step A](../reports/2026-12-24-colour-s2-faults-visible.md).
 - **State:** simulator and replays of the six-pass scan of 2026-12-12 (hand-held and turntable);
   the turntable-markers report used no scanner. A live check with markers on both turntable and
   table is open (report §6).
