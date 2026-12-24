@@ -275,8 +275,8 @@ decides (Auto). Source: [turntable-markers](../reports/2026-12-12-turntable-mark
   its surface fitted together (`scancraft-slam/src/joint.rs`). The colour pose, the measured motion
   and the last pose are only starts; their results compete under one cost, and a frame is fused
   only when its measurements decide the pose. Otherwise it is followed for up to 5 frames without
-  being fused, or lost. After a loss, or far from the measured motion, a pose is tentative (not fused,
-  no keyframe) until the next frame confirms it. On a print that repeats itself matches count only
+  being fused, or lost. After a loss, far from the measured motion, or where the surface disagrees, a pose is
+  tentative (not fused, no keyframe) until the next frame confirms it. On a print that repeats itself matches count only
   close to the measured motion, so such a pass is mostly lost. What did not move against an earlier depth image (desk, wall) does not
   count. Replay: `--replay-pass ... --colour-geometry anchor,edge,joint[,all-scope]
   --colour-diag <csv>` (last column `joint_verdict`), tuned with `--cg-tracker

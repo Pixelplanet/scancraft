@@ -973,5 +973,6 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   fixed** (`docs/reports/2026-12-23-colour-s2-fix.md`; `joint` stays off by default). A pose after a loss or far
   from the measured motion is tentative: not fused, no keyframe, until the next frame confirms it from its own
   matches. Cut depth windows: 275 of 1800 frames lost -> 0. Centred round parts keep all frames; repeating
-  prints end as lost instead of fused wrong. Colour points stood 0.3-0.8 mm in front of the surface (short
-  turn), fixed. Open: drift over long turns, passes with next to no texture, the owner's recordings.
+  prints end as lost. Colour points stood 0.3-0.8 mm in front of the surface (short turn), fixed. 24 unseen
+  passes: 449 -> 194 frames lost, 342 -> 158 fused wrong, all slow drift. Open: that drift (no loop closure,
+  worst beyond 300 mm), passes with next to no texture, the owner's recordings.

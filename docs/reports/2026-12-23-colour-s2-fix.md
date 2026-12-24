@@ -165,8 +165,7 @@ What the last set loses comes mostly from two situations: the object starts to t
 next one is two steps, 10-18 degrees, from the last keyframe, with a handful of right matches), and faint prints beyond 300 mm. All
 passes are listed at the end.
 
-
-**Where more is fused wrong than before.** Five of the 24 passes, all at 310-350 mm, were mostly lost before and now go on: `H_-9.7_310...` 48 ->
+**Where more is fused wrong than before.** In measures 1 and 4-7 no pass has more such frames than before, but here some do. Five of the 24 passes, all at 310-350 mm, were mostly lost before and now go on: `H_-9.7_310...` 48 ->
 0 lost and 0 -> 35 wrong (worst 9.5 degrees), `H_-7.9_310...` 39 -> 4 and 0 -> 26, `H_7.1_335...` 26 -> 1 and 1 -> 14, `H_-6_310...`
 26 -> 0 and 0 -> 5, `H_9.2_350...` 57 -> 24 and 0 -> 1. For priority 1 of the brief ("never fuse a wrong pose") that is a step back on those passes: each
 frame agrees with the model, but the model has drifted. Nothing in a single frame shows it.
@@ -206,7 +205,7 @@ Each rule was taken out in a separate worktree and the tests of `scancraft-slam`
 | search near the foreseen pose | `a_frame_between_leads_the_matching_but_places_nothing`, `matches_are_found_again_near_the_foreseen_pose` |
 | bridge | `a_frame_between_leads_the_matching_but_places_nothing` |
 | surface depth from all samples | `surface_depth_has_no_bias_on_a_cylinder` |
-| a moved match speaks for a pose only when that explains | `its motion the_moved_matches_have_their_own_pose_when_the_desk_outvotes_them` |
+| a moved match speaks for a pose only when that explains its motion | `the_moved_matches_have_their_own_pose_when_the_desk_outvotes_them` |
 | the two colour poses are compared by cost * | `the_closer_of_two_colour_poses_is_the_proposal` |
 | the surface alone decides only near the motion | `the_surface_alone_decides_nothing_far_from_the_motion` |
 | a pose many matches hold may conflict more | `a_centred_round_part_is_not_lost`, `a_pose_many_matches_hold_survives_some_conflict` |
