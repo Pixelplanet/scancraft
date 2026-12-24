@@ -416,6 +416,55 @@ fn correction_limit_is_relative_to_the_matched_pivot() {
     assert!(r.counts.removed > 0, "no setup points removed");
 }
 
+/// Review setup-8: a real table facing -z is not a placeholder cloud, and flipping every normal
+/// must not change classification.
+#[test]
+fn table_facing_down_removes_the_same_points_as_facing_up() {
+    let spec = CaseSpec { part: Part::Box, noise: 0.05, off_mm: 0.3, off_deg: 0.0, vis: Vis::Full, seed: 1 };
+    let mut rng = Rng::new(spec.seed.wrapping_mul(7919).wrapping_add(17));
+    let setup = render_full(&setup_scene(), &setup_views(), 0.7, spec.noise, 0.8, 0.0, &mut rng);
+    let mut scene = setup_scene();
+    add_part(&mut scene, spec.part);
+    let mut pass = render_full(&scene, &pass_views(spec.vis, spec.part), 0.7, spec.noise, 0.8, 0.0, &mut rng);
+    let (rot, trans) = offset(spec.off_mm, spec.off_deg);
+    apply_offset(&mut pass, rot, trans);
+    let up = remove_setup(&pass.points, Some(&pass.normals), &setup.points, Some(&setup.normals), &SetupConfig::default(), None);
+    let pass_down: Vec<Vec3> = pass.normals.iter().map(|n| -*n).collect();
+    let setup_down: Vec<Vec3> = setup.normals.iter().map(|n| -*n).collect();
+    let down = remove_setup(&pass.points, Some(&pass_down), &setup.points, Some(&setup_down), &SetupConfig::default(), None);
+    assert!(up.refused.is_none(), "up: {:?}", up.refused);
+    assert!(down.refused.is_none(), "down: {:?}", down.refused);
+    assert_eq!(up.setup, down.setup);
+    assert_eq!(up.crumb, down.crumb);
+}
+
+/// One missing setup normal must not let an arbitrarily signed fitted plane reject the point.
+#[test]
+fn missing_setup_normal_falls_back_to_distance() {
+    let mut setup_points = Vec::new();
+    let mut setup_normals = Vec::new();
+    let mut pass_points = Vec::new();
+    let mut pass_normals = Vec::new();
+    for ix in -10..=10 {
+        for iy in -10..=10 {
+            let p = Vec3::new(ix as f32, iy as f32, 0.0);
+            setup_points.push(p);
+            setup_normals.push(Vec3::Z);
+            pass_points.push(p + Vec3::new(0.0, 0.0, 0.1));
+            pass_normals.push(Vec3::Z);
+        }
+    }
+    // Keep the cloud usable while making the centre point's own normal missing. Its neighbours
+    // face -z, so the old arbitrary PCA sign can reject a +z pass normal at that point.
+    for n in &mut setup_normals {
+        *n = Vec3::NEG_Z;
+    }
+    setup_normals[221] = Vec3::ZERO;
+    let r = remove_setup(&pass_points, Some(&pass_normals), &setup_points, Some(&setup_normals), &SetupConfig::default(), None);
+    assert!(r.refused.is_none(), "{:?}", r.refused);
+    assert!(r.setup[221], "point with a missing setup normal was not classified by distance");
+}
+
 /// One million pass points against one million setup points: bounded time and memory, no panic.
 /// The brief's bound is 5 s on 4 cores; the measured time is printed and asserted against a
 /// generous ceiling so a slow CI machine does not fail the suite (the measured number on the

@@ -62,9 +62,18 @@ impl SetupCorrection {
     }
 }
 
-/// Angle of a rotation in degrees, safe for the small rotations used here.
+/// Angle of a rotation in degrees. Normalising and using the vector part in f64 keeps small
+/// angles accurate; `2*acos(w)` in f32 rounds every sufficiently small rotation to zero.
 fn angle_deg(q: Quat) -> f32 {
-    2.0 * q.w.abs().clamp(-1.0, 1.0).acos().to_degrees()
+    let norm = (q.x as f64).hypot(q.y as f64).hypot(q.z as f64).hypot(q.w as f64);
+    if norm == 0.0 || !norm.is_finite() {
+        return f32::NAN;
+    }
+    let x = q.x as f64 / norm;
+    let y = q.y as f64 / norm;
+    let z = q.z as f64 / norm;
+    let vector = (x * x + y * y + z * z).sqrt().clamp(0.0, 1.0);
+    (2.0 * vector.asin().to_degrees()) as f32
 }
 
 /// Tunables of [`remove_setup`].
@@ -653,19 +662,20 @@ impl<'a> Ctx<'a> {
         let mut cands: Vec<(f32, Vec3, u32)> = Vec::new();
         nearest_candidates(grid, pc, radius, 8, &mut cands);
         for (_, q, oi) in cands.into_iter() {
-            let own = self.setup_normal(oi).unwrap_or(Vec3::ZERO);
+            // No recorded normal at this setup point means no recorded facing direction. Use
+            // plain distance: a PCA normal's arbitrary sign must not reject the candidate.
+            let Some(own) = self.setup_normal(oi) else {
+                return Some((pc - q).length());
+            };
             // The plane around q is precomputed under q's own index (see classify): the fit is
             // a pure function of the grid and q, so the lookup returns exactly what the inline
             // fit returned. Measured against a lazy per-thread cache: the precompute won
             // (6.3-7.6 s vs 9-10.5 s for 1M vs 1M) - the per-candidate HashMap lookups cost
             // more than the planes never looked up.
             let (c, nq) = match planes[oi as usize] {
-                Some((c, n)) if (c - q).length() <= 0.5 * self.class_plane_mm && (own == Vec3::ZERO || n.dot(own) > 0.7) => (c, n),
+                Some((c, n)) if (c - q).length() <= 0.5 * self.class_plane_mm && n.dot(own) > 0.7 => (c, n),
                 _ => (q, own),
             };
-            if nq == Vec3::ZERO {
-                return Some((pc - q).length());
-            }
             if let Some(np) = n_p {
                 if np.dot(nq) < self.facing_cos_min {
                     continue;
@@ -1945,6 +1955,39 @@ mod tests {
         let rotated = correction.apply_direction(Vec3::X);
         assert!(rotated.dot(Vec3::Y) > 0.999);
         assert!(Vec3::X.dot(Vec3::Y) < 0.001);
+    }
+
+    #[test]
+    fn small_correction_angles_do_not_round_to_zero() {
+        for degrees in [1e-5f32, 1e-4, 1e-3, 0.01, 0.03] {
+            let correction = SetupCorrection {
+                rotation: Quat::from_rotation_z(degrees.to_radians()),
+                translation: Vec3::ZERO,
+            };
+            let measured = correction.angle_deg();
+            assert!((measured - degrees).abs() <= degrees * 1e-5, "{degrees} degrees measured as {measured}");
+        }
+    }
+
+    #[test]
+    fn missing_own_normal_skips_facing_despite_an_opposing_pca_normal() {
+        let setup_points = vec![Vec3::ZERO];
+        let pass_points = vec![Vec3::new(0.0, 0.0, 0.1)];
+        let setup_normals = vec![Vec3::ZERO];
+        let pass_normals = vec![Vec3::Z];
+        let ctx = Ctx {
+            points: &pass_points,
+            setup_points: &setup_points,
+            pass_normals: Some(&pass_normals),
+            setup_normals: Some(&setup_normals),
+            facing_cos_min: 0.5,
+            plane_fit_mm: 3.0,
+            class_plane_mm: 1.5,
+        };
+        let grid = Grid::build(&setup_points, 1.0);
+        let planes = vec![Some((Vec3::ZERO, Vec3::NEG_Z))];
+        let distance = ctx.match_on(&grid, &planes, pass_points[0], Some(Vec3::Z), 1.0, 1.0);
+        assert_eq!(distance, Some(0.1));
     }
 
     #[test]
