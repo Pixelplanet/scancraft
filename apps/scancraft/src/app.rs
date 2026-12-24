@@ -3358,6 +3358,17 @@ impl ScanCraftApp {
         }
     }
 
+    /// Whether the scanner streams, starts or stops.
+    pub(crate) fn scanner_in_use(&self) -> bool {
+        self.capture != Capture::Idle || self.previewing || self.preview_starting || self.stops.running()
+    }
+
+    /// Whether the stream has ended although [`Self::scanner_in_use`] still says otherwise: a
+    /// minimised window takes no events.
+    pub(crate) fn stream_over(&self) -> bool {
+        !self.stops.running() && !self.preview_starting && self.capture != Capture::Starting && (self.capture == Capture::Stopping || self.updates.as_ref().is_none_or(|u| u.is_closed()))
+    }
+
     /// How long until the window must draw again, if it must: `None` when nothing moves.
     /// Animations and busy states keep the 60 Hz timer; a running capture or preview is drawn when
     /// its updates arrive (they wake the window) and otherwise only by the slow watchdog, which

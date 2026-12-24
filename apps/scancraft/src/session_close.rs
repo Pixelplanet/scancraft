@@ -503,6 +503,53 @@ impl ScannerStops {
     }
 }
 
+/// Keeps Windows from going to sleep by itself while the scanner is used: a sleep cuts the stream
+/// off without a stop. Used on the UI thread only (Windows keeps the request per thread, and drops
+/// it when the thread ends). Closing a laptop's lid or choosing Sleep still sleeps.
+pub struct KeepAwake {
+    on: bool,
+    ask: Box<dyn Fn(bool)>,
+}
+
+impl KeepAwake {
+    pub fn system() -> Self {
+        Self::with(|on| {
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED};
+                // SAFETY: plain Win32 call without pointers.
+                let before = unsafe { SetThreadExecutionState(if on { ES_CONTINUOUS | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS }) };
+                if before == 0 {
+                    log::warn!("Windows did not take the request to {}", if on { "stay awake" } else { "sleep again" });
+                }
+            }
+            log::info!("scanner {}: the PC may {}", if on { "in use" } else { "idle" }, if on { "not go to sleep by itself" } else { "sleep again" });
+        })
+    }
+
+    pub(crate) fn with(ask: impl Fn(bool) + 'static) -> Self {
+        Self { on: false, ask: Box::new(ask) }
+    }
+
+    pub fn on(&self) -> bool {
+        self.on
+    }
+
+    /// Asks Windows only when `on` changes.
+    pub fn set(&mut self, on: bool) {
+        if self.on != on {
+            self.on = on;
+            (self.ask)(on);
+        }
+    }
+}
+
+impl Drop for KeepAwake {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
+
 /// A change of the shutdown block reason: `Some(new)` (`None` inside: remove it) or nothing.
 pub fn block_change(current: Option<Hold>, wanted: Option<Hold>) -> Option<Option<Hold>> {
     match current {

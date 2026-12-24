@@ -239,6 +239,7 @@ struct ScanCraft {
     close_when_idle: bool,
     /// The app has asked its window to close; the request comes back with a later frame.
     close_sent: bool,
+    keep_awake: session_close::KeepAwake,
     /// The connection the session-end scanner stop is set for (its device's address, 0: none).
     scanner_stop_for: usize,
     /// The quit's slow part (scanner stop, working folders) while the "Closing" window shows.
@@ -518,6 +519,15 @@ impl eframe::App for ScanCraft {
         }
     }
 
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Also called for a minimised window, which `ui` is not: the PC may sleep again once the
+        // stream is over, not only when the window comes back.
+        if self.keep_awake.on() && ctx.input(|i| i.viewport().visible()) == Some(false) {
+            self.keep_awake.set(!self.app.stream_over());
+            ctx.request_repaint_after(app::STREAM_WATCHDOG);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // What Windows' session messages are answered from; an operation that held a logoff and
@@ -612,6 +622,7 @@ impl eframe::App for ScanCraft {
         ui_shell::app_bar(&mut self.app, ui);
         ui_shell::status_bar(&mut self.app, ui);
         ui_viewport::central(&mut self.app, ui);
+        self.keep_awake.set(self.app.scanner_in_use() || self.quitting.is_some());
         // A scripted run (`--auto`) counts frames: it draws at the animation rate.
         let scripted = self.script.as_ref().is_some_and(|s| s.active());
         if let Some(after) = self.app.repaint_after().map(|a| if scripted { a.min(app::ANIMATION_FRAME) } else { a }).or(scripted.then_some(app::ANIMATION_FRAME)) {
@@ -638,6 +649,7 @@ impl eframe::App for ScanCraft {
             let _ = self.app.rt.block_on(async { tokio::time::timeout(left, q.task).await });
         }
         self.app.shutdown();
+        self.keep_awake.set(false);
     }
 }
 
@@ -757,7 +769,7 @@ fn main() -> eframe::Result<()> {
             // else goes through the normal close flow first.
             let session = session_close::SessionClose::new();
             session_close::install(&cc, session.clone());
-            Ok(Box::new(ScanCraft { app, script, handovers, closing, session_close: session, close_when_idle: false, close_sent: false, scanner_stop_for: 0, quitting: None, shut_down: false }))
+            Ok(Box::new(ScanCraft { app, script, handovers, closing, session_close: session, close_when_idle: false, close_sent: false, keep_awake: session_close::KeepAwake::system(), scanner_stop_for: 0, quitting: None, shut_down: false }))
         }),
     );
     // A window that cannot start (no graphics adapter, a driver error) must not end silently:
@@ -797,6 +809,7 @@ mod scanner_tests {
     use super::*;
     use crate::fake_http::{full_field_packet, FakeScanner, Fault, When, CLOSED, OPEN};
     use scancraft_driver_revopoint::RevopointDevice;
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     const LIGHT_ON: &str = "0xb04 1";
@@ -810,6 +823,8 @@ mod scanner_tests {
         fake: Arc<FakeScanner>,
         dir: std::path::PathBuf,
         lock: std::path::PathBuf,
+        /// What the app asked Windows about sleeping.
+        awake: Arc<Mutex<Vec<bool>>>,
         close_asked: bool,
         closed: bool,
         /// Between two frames.
@@ -833,6 +848,8 @@ mod scanner_tests {
             app.prefs.work_root = Some(dir.join("work"));
             app.min_free_to_record = (200 << 20, 100 << 20);
             app.no_auto_preview = false;
+            let awake: Arc<Mutex<Vec<bool>>> = Arc::default();
+            let log = awake.clone();
             let main = ScanCraft {
                 app,
                 script: None,
@@ -841,6 +858,7 @@ mod scanner_tests {
                 session_close: session_close::SessionClose::new(),
                 close_when_idle: false,
                 close_sent: false,
+                keep_awake: session_close::KeepAwake::with(move |on| log.lock().unwrap().push(on)),
                 scanner_stop_for: 0,
                 quitting: None,
                 shut_down: false,
@@ -848,7 +866,7 @@ mod scanner_tests {
             let lock = dir.join("scanner.lock");
             let ctx = egui::Context::default();
             scancraft_ui::theme::apply(&ctx);
-            let mut w = Window { main, ctx, fake: Arc::new(fake), dir, lock, close_asked: false, closed: false, pace: Duration::from_millis(5) };
+            let mut w = Window { main, ctx, fake: Arc::new(fake), dir, lock, awake, close_asked: false, closed: false, pace: Duration::from_millis(5) };
             let dev = w.device();
             w.main.app.connect_device(Box::new(dev), "revopoint");
             w.until("the connection", 30, |w| w.main.app.connection.is_some());
@@ -904,12 +922,13 @@ mod scanner_tests {
         }
 
         /// The program has ended: nothing of it is left on the scanner, every stream was ended by
-        /// a stop.
+        /// a stop, Windows may sleep again.
         fn assert_all_ended(&self) {
             let log = self.fake.text(0);
             assert!(self.fake.wait_closed(Duration::from_secs(2)), "a stream is still open\n{log}");
             assert!(!self.lock.exists(), "the scanner lock is left behind");
             assert!(!self.main.app.stops.running(), "a stop still runs");
+            assert_eq!(self.awake.lock().unwrap().last(), Some(&false), "Windows is still kept awake");
         }
     }
 
@@ -939,6 +958,7 @@ mod scanner_tests {
         w.assert_all_ended();
         assert!(!w.fake.got(from, "set_display_reso") && !w.fake.got(from, OPEN), "a stream was started while closing\n{}", w.fake.text(from));
         assert!(w.fake.got(from, LIGHT_OFF) && w.fake.got(from, "close_stream_all"), "{}", w.fake.text(from));
+        assert_eq!(w.awake.lock().unwrap().first(), Some(&true), "kept awake while the scanner streamed");
     }
 
     /// The same when Windows (an installer) closes the app: the capture stops first, then the
@@ -1022,6 +1042,41 @@ mod scanner_tests {
         w.until("the end", 10, |w| w.closed);
         w.assert_all_ended();
         assert!(w.fake.got(0, LIGHT_OFF));
+    }
+
+    /// Finding 3: Windows' idle sleep cut a stream off. A minimised window takes no events, so it
+    /// must not keep the PC awake for a stream that is long over.
+    #[test]
+    fn windows_stays_awake_only_while_the_scanner_streams() {
+        let mut w = Window::new("awake", Duration::from_millis(50));
+        w.main.app.no_auto_preview = true;
+        w.capture();
+        assert_eq!(*w.awake.lock().unwrap(), [true], "asked once, for the preview and the capture");
+        let hidden = |w: &mut Window| {
+            let mut input = egui::RawInput::default();
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(true);
+            let main = &mut w.main;
+            let _ = w.ctx.run_logic(&input, |ctx| eframe::App::logic(main, ctx, &mut eframe::Frame::_new_kittest()));
+        };
+        hidden(&mut w);
+        assert_eq!(*w.awake.lock().unwrap(), [true], "minimised, and the capture goes on");
+        w.main.app.stop_scan();
+        let t = Instant::now();
+        while w.awake.lock().unwrap().len() < 2 && t.elapsed() < Duration::from_secs(20) {
+            hidden(&mut w);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(*w.awake.lock().unwrap(), [true, false], "still minimised, the capture is over");
+        w.until("the stopped capture", 20, |w| w.main.app.capture == Capture::Idle);
+        // A preview, and the program ends without its window's help (a panic, an error).
+        w.main.app.start_preview();
+        w.until("the live preview", 20, |w| w.main.app.previewing);
+        w.frame();
+        assert_eq!(w.awake.lock().unwrap().last(), Some(&true));
+        w.main.keep_awake = session_close::KeepAwake::system();
+        assert_eq!(w.awake.lock().unwrap().last(), Some(&false), "let go when dropped");
+        w.main.app.quit_without_saving();
+        w.until("the end", 30, |w| w.closed);
     }
 
     /// Finding 9: with the preview's stop still under way, a logoff found nothing to stop and
