@@ -2268,3 +2268,43 @@ fn a_parked_read_only_tab_follows_its_source_when_another_tab_renames_it() {
     let _ = std::fs::remove_file(scancraft_io::lock::LockFile::path_for(&folder));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ------------------------------------- SAVE-7: Clear All says what it leaves
+
+/// Clear All with a pass that could not be read: the pass is not deleted (nothing unread is),
+/// and the message says it stays. Before, "Cleared all scan data" was said although the pass
+/// remained in the project file and came back at the next open.
+#[test]
+fn clear_all_says_when_a_pass_that_could_not_be_read_stays() {
+    let dir = temp_dir("save7-clear");
+    let (folder, good) = damaged_project(&dir, "pass-2/surface.ply");
+    let mut app = opened(&folder);
+    assert!(!app.project.unread.passes.is_empty(), "pass 2 could not be read: {}", app.status);
+    let name = app.project.unread.passes[0].name.clone();
+    app.clear_session();
+    assert!(app.passes.iter().all(|p| p.id != 2), "the readable passes are cleared");
+    assert!(app.status.contains("except") && app.status.contains(&name),
+        "nothing said about the unread pass: {}", app.status);
+    // The unread pass is still in the project file after a save.
+    add_fixed_pass(&mut app, 5, table_and_block(), Transform::default());
+    app.next_generation += 1;
+    save_to(&mut app, &folder);
+    release(&mut app);
+    std::fs::write(folder.join("pass-2/surface.ply"), &good).unwrap();
+    let mut app = opened(&folder);
+    assert!(app.passes.iter().any(|p| p.id == 2), "the unread pass came back: {}", app.status);
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Clear All with everything readable says the plain message.
+#[test]
+fn clear_all_with_nothing_unread_says_the_plain_message() {
+    let dir = temp_dir("save7-plain");
+    let folder = saved_folder(&dir, "Part", "saved", None);
+    let mut app = opened(&folder);
+    app.clear_session();
+    assert_eq!(app.status, "Cleared all scan data");
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -4266,7 +4266,14 @@ impl ScanCraftApp {
         self.solid_keep.clear();
         self.selection = None;
         self.framed_radius = 0.0;
-        self.say(Tone::Normal, "Cleared all scan data");
+        // Passes that could not be read are not deleted (nothing unread is): they stay in the
+        // project file, and the message says so.
+        let unread_passes = self.project.unread.passes.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+        if unread_passes.is_empty() {
+            self.say(Tone::Normal, "Cleared all scan data");
+        } else {
+            self.say(Tone::Warning, format!("Cleared all scan data except {}, which could not be read", project_ops::join_names(&unread_passes)));
+        }
     }
 
     /// Why a tool cannot run now, or `None` when it can.
