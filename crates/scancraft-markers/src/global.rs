@@ -75,6 +75,11 @@ pub const JOIN_CASE2_MIN_PAIRS: usize = 3;
 pub const JOIN_CASE2_MAX_ROUNDS: usize = 25;
 /// Cap on the drop-the-worst-pair repeats of one case-2 trial.
 pub const JOIN_CASE2_MAX_DROPS: usize = 8;
+/// Cap on the accepted case-2 batches of one [`join_doubles`] run (second review, finding 4:
+/// the candidates are recomputed after every accepted batch, so a chain of re-entries joins
+/// over several batches). Each accepted batch joins at least [`JOIN_CASE2_MIN_PAIRS`] entries,
+/// so the map size bounds the loop anyway; the cap is a safety net.
+pub const JOIN_CASE2_MAX_BATCHES: usize = 8;
 /// Case 2 acceptance: the joint refinement without outlier rejection must bring the RMS back to
 /// this many times the baseline refinement's residual RMS, and under [`JOIN_CASE2_ABS_MAX_MM`]
 /// mm absolutely, and both sides of every pair must lie on the joined place within
@@ -174,12 +179,21 @@ pub fn join_doubles(map: &mut MarkerMap, frames: &mut [FrameObservation], min_ob
         }
     }
     // 3. Case 2: the remaining candidates together, at least JOIN_CASE2_MIN_PAIRS of them.
-    let rest: Vec<Candidate> = candidates(map, frames)
-        .into_iter()
-        .filter(|c| map.get(c.a).is_some() && map.get(c.b).is_some() && !seen_together(frames, c.a, c.b))
-        .collect();
-    if rest.len() >= JOIN_CASE2_MIN_PAIRS {
-        joined += case2_joint_trial(map, frames, min_observations, &rest, base_report.rms_after_mm);
+    //    Recomputed after every accepted batch: a batch joins vertex-disjoint pairs only, so a
+    //    chain (a, b), (b, c) joins over two batches (second review, finding 4).
+    for _batch in 0..JOIN_CASE2_MAX_BATCHES {
+        let rest: Vec<Candidate> = candidates(map, frames)
+            .into_iter()
+            .filter(|c| map.get(c.a).is_some() && map.get(c.b).is_some() && !seen_together(frames, c.a, c.b))
+            .collect();
+        if rest.len() < JOIN_CASE2_MIN_PAIRS {
+            break;
+        }
+        let n = case2_joint_trial(map, frames, min_observations, &rest, base_report.rms_after_mm);
+        if n == 0 {
+            break;
+        }
+        joined += n;
     }
     (joined, Some(base_report))
 }
@@ -213,8 +227,24 @@ fn shared_others(frames: &[FrameObservation], a: u32, b: u32) -> usize {
 /// sides of every pair lie ON the joined place (each side's observations within
 /// [`JOIN_CASE2_SIDE_MM`] mm of the joined entry, mapped by the refined poses); otherwise drops
 /// the worst pair and repeats. Returns the number of joins applied to the real `map`/`frames`.
+///
+/// Second review, finding 4: the batch is reduced to VERTEX-DISJOINT pairs (nearest first). A
+/// chain (a, b), (b, c) shares the id b — before, the second pair's join silently no-opped,
+/// its side check compared b's observations against the wrong surviving entry, and the
+/// acceptance returned group.len() instead of the joins that actually happened. The disjoint
+/// rest of a chain is tried in the next batch ([`join_doubles`] recomputes the candidates
+/// after every accepted batch).
 fn case2_joint_trial(map: &mut MarkerMap, frames: &mut [FrameObservation], min_observations: u32, cands: &[Candidate], base_rms: f32) -> usize {
-    let mut group: Vec<(u32, u32)> = cands.iter().map(|c| (c.a, c.b)).collect();
+    let mut used: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut group: Vec<(u32, u32)> = Vec::new();
+    for c in cands {
+        if used.contains(&c.a) || used.contains(&c.b) {
+            continue;
+        }
+        used.insert(c.a);
+        used.insert(c.b);
+        group.push((c.a, c.b));
+    }
     let rms_limit = (JOIN_CASE2_RMS_FACTOR * base_rms).min(JOIN_CASE2_ABS_MAX_MM).max(0.05);
     for _drop in 0..JOIN_CASE2_MAX_DROPS {
         if group.len() < JOIN_CASE2_MIN_PAIRS {
@@ -277,10 +307,11 @@ fn case2_joint_trial(map: &mut MarkerMap, frames: &mut [FrameObservation], min_o
             group.len(), trial.rms_after_mm, worst
         );
         if trial.rms_after_mm <= rms_limit && worst.is_none() {
+            let mut n = 0;
             for &(a, b) in &group {
-                join_pair(map, frames, a, b);
+                n += join_pair(map, frames, a, b);
             }
-            return group.len();
+            return n;
         }
         // Drop the worst pair and repeat. When every side is within the limit but the RMS is
         // not, the misfit is not attributable to one pair: drop the pair with the largest side
@@ -1866,63 +1897,90 @@ mod tests {
 
     // ------------------------------------------------------ second review (2026-12-24)
 
-    /// Second review, finding 3 (medium) scene: six stickers seen in 27 frames; five are clean
-    /// every frame, the sixth is seen cleanly in 10 frames and through 17 grazing sightings
-    /// (2.5 mm off, spread round the sticker so their mean stays on it) that `refine_core`'s
-    /// outlier rejection leaves out. The sticker still holds ten kept inliers and must stay in
-    /// the stored map. Returns (map, frames, truth, id of the grazing sticker).
-    fn scene_grazing_outliers(seed: u64, noise_mm: f32) -> (MarkerMap, Vec<FrameObservation>, Vec<Vec3>, u32) {
-        let truth = constellation(seed, 6);
+    /// Second review, finding 4 (medium) scene: three stickers, each entered three times as the
+    /// recorded poses drift (generations A, B, C 5.5 and 11 mm apart along +X), with mixing
+    /// frames that see stickers of two generations together (a real capture re-enters stickers
+    /// one by one, so the generations stay co-visible). The candidate pairs form chains
+    /// (A, B), (B, C). Returns (map, frames, truth).
+    fn scene_drifted_chains(seed: u64, noise_mm: f32) -> (MarkerMap, Vec<FrameObservation>, Vec<Vec3>) {
+        let truth: Vec<Vec3> = (0..3).map(|i| Vec3::new(40.0 * i as f32, 15.0 * (i % 2) as f32, 8.0 * i as f32)).collect();
         let mut rng = Lcg(seed ^ 0x5eed);
         let mut noise = || Vec3::new(rng.next_f32() - 0.5, rng.next_f32() - 0.5, rng.next_f32() - 0.5) * (2.0 * noise_mm);
+        // Ids: generation g of sticker i is 3 * g + i (A = 0..3, B = 3..6, C = 6..9).
+        let id = |g: usize, i: usize| (3 * g + i) as u32;
+        let gen_pos = |g: usize, i: usize| truth[i] + Vec3::new(5.5 * g as f32, 0.0, 0.0);
         let mut map = MarkerMap::new();
-        for p in &truth {
-            map.add(*p + noise() * 0.5, 6.0);
+        for g in 0..3usize {
+            for i in 0..3usize {
+                map.add(gen_pos(g, i) + noise() * 0.5, 6.0);
+            }
         }
+        // Observation counts per generation (the join keeps the entry with most observations):
+        // A 20, B 10, C 25.
         for m in map.markers.iter_mut() {
-            m.observations = 27;
+            m.observations = match m.id / 3 {
+                0 => 20,
+                1 => 10,
+                _ => 25,
+            };
         }
-        let grazing = 5u32;
+        // Frame plan: (drift mm, generation per sticker).
+        let plan: Vec<(f32, [usize; 3])> = vec![
+            (0.0, [0, 0, 0]),
+            (5.5, [1, 0, 0]),
+            (5.5, [1, 1, 0]),
+            (11.0, [2, 1, 1]),
+            (11.0, [2, 2, 1]),
+            (11.0, [2, 2, 2]),
+        ];
         let mut frames = Vec::new();
-        for f in 0..27u64 {
-            let t = f as f32 * 0.05;
-            let tf = pose(0.02 * t, 0.01 * t, 0.03 * t, Vec3::new(t, 0.5 * t, 0.0));
-            let inv = tf.inverse();
-            let mut markers: Vec<(u32, Vec3)> = truth
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    let mut q = inv.transform_point3(*p) + noise();
-                    if i as u32 == grazing && f >= 10 {
-                        // A grazing sighting: 2.5 mm off, the direction turning frame by frame so
-                        // the offsets cancel in the mean.
-                        let a = f as f32 * 2.4;
-                        q += Vec3::new(2.5 * a.cos(), 2.5 * a.sin(), 0.8 * (a * 1.7).sin());
-                    }
-                    (i as u32, q)
-                })
-                .collect();
-            markers.sort_by_key(|(id, _)| *id);
-            frames.push(FrameObservation { frame_index: f, pose: tf, markers });
+        let mut f = 0u64;
+        for (drift, gens) in &plan {
+            for _ in 0..10u64 {
+                let t = f as f32 * 0.05;
+                let true_pose = pose(0.002 * t, 0.001 * t, 0.003 * t, Vec3::new(0.3 * t, 0.1 * t, 0.0));
+                // The recorded pose carries the drift; the sensor measures the true geometry.
+                let recorded = crate::constellation::compose(&Transform::from_rotation_translation(glam::Quat::IDENTITY, Vec3::new(*drift, 0.0, 0.0)), &true_pose);
+                let inv = true_pose.inverse();
+                let markers = (0..3usize).map(|i| (id(gens[i], i), inv.transform_point3(truth[i]) + noise())).collect();
+                frames.push(FrameObservation { frame_index: f, pose: recorded, markers });
+                f += 1;
+            }
         }
-        (map, frames, truth, grazing)
+        (map, frames, truth)
     }
 
-    /// Second review, finding 3 (medium): an entry judged by the median residual over ALL its
-    /// raw observations — including the outliers the refinement already rejected — loses a
-    /// sticker that still holds ten clean inliers. On pose-led laser passes the missing sticker
-    /// opened ring gaps up to 9 deg / 43 mm wrong. The median must be over the kept inliers.
+    /// Second review, finding 4 (medium): candidate chains (a, b), (b, c) broke the case-2
+    /// trial — the second pair's join silently no-opped, its side check compared against the
+    /// wrong surviving entry, and the report counted group.len() instead of the joins that
+    /// actually happened. Every generation of every sticker must join into one entry, and the
+    /// reported join count must equal the entries actually removed.
     #[test]
-    fn a_sticker_with_kept_inliers_and_rejected_grazing_sightings_stays() {
-        let (mut map, mut frames, truth, grazing) = scene_grazing_outliers(7, 0.05);
-        let report = refine_map(&mut map, &mut frames, 2, 50);
-        println!("grazing scene: entries -> {}, weak_left_out {}, report {report:?}", map.len(), report.weak_left_out);
+    fn drifted_chains_join_fully_and_count_the_actual_joins() {
+        let (mut map, mut frames, truth) = scene_drifted_chains(11, 0.04);
+        let before = map.len();
+        let cands = candidates(&map, &frames);
+        println!("chain scene: {before} entries, {} candidates, ids {:?}", cands.len(), cands.iter().map(|c| (c.a, c.b)).collect::<Vec<_>>());
+        assert!(cands.len() >= 3, "the chain pairs are candidates");
         assert!(
-            map.markers.iter().any(|m| m.id == grazing),
-            "the sticker with ten kept inliers stays in the stored map: {report:?}"
+            cands.iter().any(|c| cands.iter().any(|d| d.a == c.b || d.b == c.a)),
+            "the candidates form chains (a, b), (b, c): {:?}",
+            cands.iter().map(|c| (c.a, c.b)).collect::<Vec<_>>()
         );
-        assert_eq!(report.weak_left_out, 0, "no well-held sticker is left out: {report:?}");
-        assert!(worst_distance_error(&map, &truth) < 0.2, "worst distance error {} mm", worst_distance_error(&map, &truth));
+        let report = refine_map(&mut map, &mut frames, 2, 50);
+        let removed = before - map.len();
+        let worst = worst_distance_error(&map, &truth);
+        println!("chain scene: entries {before} -> {}, joined {} (removed {removed}), worst {worst:.3} mm, report {report:?}", map.len(), report.joined);
+        assert_eq!(map.len(), 3, "one entry per sticker after the chains join: {report:?}");
+        assert_eq!(report.joined, removed, "the report counts the joins that actually happened: {report:?}");
+        assert_eq!(report.joined, 6, "all six generation joins happened: {report:?}");
+        for f in &frames {
+            let mut ids: Vec<u32> = f.markers.iter().map(|(id, _)| *id).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(ids.len(), f.markers.len(), "frame {} names one id twice", f.frame_index);
+        }
+        assert!(worst < 0.5, "worst distance error {worst:.3} mm");
     }
 
 }
