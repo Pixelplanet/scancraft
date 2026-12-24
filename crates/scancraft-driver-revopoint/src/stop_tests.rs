@@ -258,6 +258,13 @@ fn a_close_stream_all_that_fails_is_not_reported_as_done() {
     assert_all_ended(&dev, &fake);
 }
 
+/// Another program holds the scanner: its lock names a live process. The test's own process id
+/// stands in for it (a first line `(pid N)` without the JSON owner line counts as a living
+/// holder, scanner_lock.rs `held`); plain Windows has no `sleep` to spawn.
+fn foreign_holder(dev: &RevopointDevice) {
+    std::fs::write(&dev.lock_path, format!("Revo Scan streaming POP 4 (pid {})\n", std::process::id())).unwrap();
+}
+
 /// Second review, finding 8: an owed stop that another program's lock keeps from being sent
 /// returned `Ok`, so the app cleared its "light may still be on" warning. Now it is an error
 /// and the stop stays owed.
@@ -265,9 +272,7 @@ fn a_close_stream_all_that_fails_is_not_reported_as_done() {
 fn an_owed_stop_another_programs_lock_holds_back_is_an_error() {
     let (fake, rt) = (fake(Duration::from_millis(10)), runtime());
     let mut dev = device(&rt, &fake);
-    // Another program holds the scanner: its lock names a live process (a sleeping child).
-    let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
-    std::fs::write(&dev.lock_path, format!("Revo Scan streaming POP 4 (pid {})\n", child.id())).unwrap();
+    foreign_holder(&dev);
     dev.stop_owed.store(true, Ordering::SeqCst);
     wait_quiet(&fake);
     let from = fake.now();
@@ -276,8 +281,6 @@ fn an_owed_stop_another_programs_lock_holds_back_is_an_error() {
     assert_eq!(fake.text(from), "", "nothing is sent into the other program's stream:\n{}", fake.text(from));
     assert!(dev.stop_owed.load(Ordering::SeqCst), "the stop stays owed");
     // The lock holder goes away: the next stop sends the owed sequence.
-    child.kill().unwrap();
-    child.wait().unwrap();
     std::fs::remove_file(&dev.lock_path).unwrap();
     rt.block_on(dev.stop_scan()).expect("the owed stop goes out now");
     assert!(LIGHT_OFF.iter().all(|m| fake.got(from, m)), "{}", fake.text(from));
@@ -307,14 +310,11 @@ fn a_usb_restart_after_an_abandoned_stream_takes_the_lock_first() {
     // Another program holds the scanner now. The restart must refuse rather than send the
     // reboot without the lock (the old code still held the released lock's handle, took none,
     // and sent the reboot).
-    let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
-    std::fs::write(&dev.lock_path, format!("Revo Scan streaming POP 4 (pid {})\n", child.id())).unwrap();
+    foreign_holder(&dev);
     let from = fake.now();
     let e = rt.block_on(dev.restart()).expect_err("another program holds the scanner").to_string();
     assert!(e.contains("restart the scanner over USB"), "{e}");
     assert!(!fake.got(from, "=reboot"), "the reboot went out without the lock:\n{}", fake.text(from));
-    child.kill().unwrap();
-    child.wait().unwrap();
     std::fs::remove_file(&dev.lock_path).unwrap();
     // With the lock free, the restart takes it and sends the reboot.
     rt.block_on(dev.restart()).expect("the restart goes out with the lock");
