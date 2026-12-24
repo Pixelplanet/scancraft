@@ -966,14 +966,6 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   passes the same way. Simulator: 0.16 mm worst pose error where a live scan with gaps had 6 mm. The three
   real USB recordings recover; VCSEL came out worse than live. No real Full-field recording was tried.
   Review fixes (2026-12-24) in the report; on a turntable pass more frames gave 0.18 mm more pose error.
-- 2026-12-23 (agent pool, branch `agent/j-20261222-212529-1b5a`) — **Automatic isolation finds flat parts
-  and turntables** (`docs/reports/2026-12-23-isolate-flat.md`): `segment_object_checked` first looks for a
-  clear table (`segment/clear_table.rs`), cuts 0.5 mm above it and gives the lowest rows back; a disc or
-  board from 3 mm on stays, is named (`Unsure::RaisedPlate`) and goes with one Shift+click. After a review
-  (report §11) a part crossed by an unseen strip stays whole (`segment/gaps.rs`) and a plate with a boss
-  seen without its side is not cut silently. After a second review (report §12) a click acts only on the
-  clicked piece, a piece joined across a gap is named (`Unsure::Joined`) and a plate with bosses is no board. Check: `examples/isolate_truth` (part kept >= 99.4 %, base from
-  61 %). Plane Cut unchanged. Open: Make Solid genus 14 (was 10) on the real shell.
 - 2026-12-24 (agent pool, branch `agent/j-20261223-153647-621b`) — **Audit findings in the app fixed**
   (`docs/reports/2026-12-23-audit-fix-app.md`; tests in `audit_tests.rs`, `audit_texts_tests.rs`). Part 1: no save, close
   or undo loses a pass, a recording or notes; unreadable files are kept and named; results go when their passes change
@@ -982,11 +974,6 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   show their fixed 150-450 mm; hints follow the running pass (`app_hints.rs`). Kit buttons never show
   `on_disabled_hover_text`: use `ui_panels::grey_because`. Not looked at in a window. Review: seven findings fixed (a file held open takes the whole
   save back, unread results follow their passes; report, "Review").
-- 2026-12-24 (branch `agent/isolate-int`) — **Automatic isolation checked on own click scenes and 52 private
-  scans** (report above, §13). Fixed: Shift+click on a second piece on a turntable cost the part; a table
-  sagging at its edge kept the pass whole; turntable passes whose surroundings smeared to a ring lost the
-  object (now whole with a note); large passes 5 times faster. Report §10 applied (red preview of the desk on
-  a turntable pass, texts, `scancraft-synth` test). Open: pieces closer than 1.5 mm, the choice without a table.
 - 2026-12-24 (agent pool, branch `agent/j-20261223-153652-410f`) — **Scanner start, stop and close**
   (`docs/reports/2026-12-23-audit-fix-device.md`): closing waits for a running start and its stop (at most
   60 s), a stop the scanner did not confirm is said and stays owed, a crashed program's lock is taken over,
@@ -1028,3 +1015,8 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   it starts from the recording's settings (TA-7); the Pass finished strip shows one run's numbers after
   Replace (SR-1); a refusal no longer points to a deleted source pass (SR-2). TA-3/TA-4 were already fixed
   on the joint branch. Each fix has a test that fails without it.
+- 2026-12-24 (branch `agent/integ-1224`) — **The new automatic isolation (`agent/isolate-int`) is out of the joint
+  branch again**: with it, Align All places one scan of `revo-scraper-v1` turned over (179.3 deg) and calls it Good
+  (`real_data_scraper`, `align_all_with_each_reference`); without it nothing is placed there. The plate-clutter fix
+  (`agent/j-20261224-142657-5cd1`) repairs the pairs, not Align All. To bring it back: revert the revert of `4a4126a0`,
+  merge that fix, and find why Align All takes the turned-over edge.

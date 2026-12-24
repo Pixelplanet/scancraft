@@ -155,8 +155,8 @@ pub struct Part {
     /// Downsample, the replacing surface). The automatic isolation leaves its points unmarked
     /// when it is not sure, so a doubtful choice is not painted as an error.
     pub layer: Arc<Vec<GpuPoint>>,
-    /// The automatic isolation did not find a sure object for this pass (`ObjectMask::doubtful`): its
-    /// preview keeps the normal colours (the count still says what Accept would delete).
+    /// The automatic isolation did not find a sure object for this pass: its preview keeps the
+    /// normal colours (the count still says what Accept would delete).
     pub unsure: bool,
     /// The layer generation of the target the part was made for.
     pub made_for: u64,
@@ -314,7 +314,7 @@ fn decide(spec: &Spec, input: &Input) -> Result<Result<Part, &'static str>, Stri
             let Some(mask) = mask else { return Ok(Err("passes only")) };
             // The surfels as Merge reads them (same order and positions: the same cached mask).
             let m = isolation::mask_for(mask, &project::fixed_cloud(&own).points);
-            unsure = m.doubtful();
+            unsure = m.unsure.is_some();
             Outcome::Remove(m.object.iter().map(|o| !o).collect())
         }
     };
@@ -543,11 +543,6 @@ pub(crate) mod tests {
         assert!(part.unsure, "the mask's doubt is carried");
         assert_eq!(part.removed, 40, "Accept still leaves the same points out");
         assert_eq!(part.layer.iter().filter(|g| g.is_marked()).count(), 0, "a doubtful choice keeps the normal colours");
-        // A turntable kept under the part is a note, not a doubt: the desk round it goes and is red.
-        let plate = compute(Spec::AutoIsolation, vec![input(mask(Some(scancraft_fusion::Unsure::RaisedPlate)))]).expect("proposal");
-        let part = plate.part(CleanTarget::Pass(1)).expect("the pass");
-        assert!(!part.unsure);
-        assert_eq!(part.layer.iter().filter(|g| g.is_marked()).count(), 40, "the desk that goes is painted red");
     }
 
     #[test]

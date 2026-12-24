@@ -504,60 +504,6 @@ fn the_card_shows_the_fixed_range_of_the_laser_modes() {
     }
 }
 
-/// The automatic object and what is said about it belong to the points of a pass: found again when it
-/// was tracked again, back with Undo, the same after save and reopen. Labels an older version saved
-/// are no part of the pass that could not be read: they are found again without a word.
-#[test]
-fn the_automatic_object_follows_a_pass_through_track_again_undo_and_saves() {
-    fn choice(app: &mut ScanCraftApp) -> (usize, usize, Option<scancraft_fusion::Unsure>, Option<(String, bool)>) {
-        app.stage = Stage::Clean;
-        assert!(app.wait_for_proposal(Duration::from_secs(120)), "{}", app.status);
-        let m = crate::isolation::cached_matching(&app.passes[0].mask).expect("an isolation of these points");
-        assert_eq!(m.object.len(), own_points(app, app.passes[0].id).len());
-        (m.kept, m.object.len(), m.unsure, app.auto_isolation_pill())
-    }
-    let turntable = MockMotion { turntable_step_rad: 3.0f32.to_radians(), period_ms: 60, ..Default::default() };
-    for (name, motion, mode) in [("Handheld", MockMotion { period_ms: 60, ..Default::default() }, TurntableMode::HandheldFreeform), ("Turntable", turntable, TurntableMode::TurntableContinuous)] {
-        let dir = temp_dir("combined-isolation");
-        let folder = dir.join("Bracket");
-        let mut app = recording_app_motion(&dir, motion);
-        let id = capture_pass(&mut app, plain(TrackingMode::Feature, mode), 25);
-        recorded(&app, id);
-        let before = choice(&mut app);
-        println!("{name}: {before:?}");
-        saved(&mut app, &folder);
-        track(&mut app, id);
-        assert_eq!(choice(&mut app), before, "{name}: while a result waits");
-        app.replace_with_tracked();
-        let after = choice(&mut app);
-        println!("{name}, tracked again: {after:?}");
-        assert_eq!((after.2, after.3.as_ref().map(|p| p.1)), (before.2, before.3.as_ref().map(|p| p.1)), "{name}: {after:?}");
-        app.undo();
-        assert_eq!(choice(&mut app), before, "{name}: Undo");
-        app.redo();
-        assert_eq!(choice(&mut app), after, "{name}: Redo");
-        saved(&mut app, &folder);
-        release(&mut app);
-        app.disconnect();
-        drop(app);
-        let labels = folder.join(scancraft_io::project::object_labels_path(id));
-        for older in [false, true] {
-            if older {
-                let mut file = std::fs::read(&labels).unwrap();
-                file[4..8].copy_from_slice(&5u32.to_le_bytes());
-                std::fs::write(&labels, file).unwrap();
-            }
-            let mut app = next_app(&dir);
-            open(&mut app, &folder);
-            assert!(!app.status.contains("ould not") && app.passes[0].meta.unread.is_empty(), "{name}: {}", app.status);
-            assert_eq!(app.track_again_refusal(id), None);
-            assert_eq!(choice(&mut app), after, "{name}: reopened, labels of an older version: {older}");
-            release(&mut app);
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
 /// Points about `pitch` apart over `w` x `h` mm on the plane through `at` spanned by `u` and `v`,
 /// scattered by `noise` along its normal.
 fn face(at: Vec3, (u, v): (Vec3, Vec3), (w, h): (f32, f32), pitch: f32, noise: f32) -> Vec<Point3D> {

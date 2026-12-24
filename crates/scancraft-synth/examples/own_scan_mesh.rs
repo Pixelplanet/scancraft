@@ -576,6 +576,7 @@ fn cmd_fit(args: &[String]) -> Result<(), String> {
             iterations: 20,
             huber_mm: Some(0.8),
             shell: false,
+            hold_walls: false,
         };
         let ref_in = [
             RefineInput {
