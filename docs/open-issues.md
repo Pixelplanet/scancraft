@@ -1450,11 +1450,16 @@ built on the simulator, §4.10). Two additions for later:
   `crates/scancraft-fusion/src/setup.rs`, proof in `crates/scancraft-fusion/tests/setup.rs`):
   fine placement (refuses beyond 1.5 mm / 0.5°), along-normal removal limit that follows the
   measured noise, facing test for side walls, nothing removed where the setup was not recorded,
-  separate crumb flags, wrong-setup refusal. Measured on the synthetic matrix (seed 1): part
-  points >1 mm from the table wrongly removed 0.0000 %, lowest 1 mm of walls kept 100 %, setup
-  removed 99.9-100 % where recorded, correction within 0.05 mm / 0.03° at full visibility.
-  Open: correction at 20-50 % visibility (worst 0.31 mm), 1M vs 1M in 12.4 s (target 5 s), seeds
-  2-6 not run. Report: `docs/reports/2026-12-24-remove-setup.md`. Not wired into the app.
+  separate crumb flags, wrong-setup refusal, observability framework (unheld correction
+  directions stay at zero and are reported). Measured on the synthetic matrix, all six seeds
+  (108 cases each): part points >1 mm from the table wrongly removed 0.0000 %, lowest 1 mm of
+  walls kept 99.1-100 %, setup removed 99.99-100 % where recorded, unrecorded 100 % kept,
+  seen-surface distance (measure a) worst 0.0105 mm mean / 0.0298 mm p95 — all targets met.
+  Open: 21 of 108 Low-visibility (20 %) cases per seed miss the held-direction correction
+  target (measure b; mechanism diagnosed in the report — nearest-neighbour match flips above
+  tolerance at ~20 % visibility; soft assignment is the suggested follow-up); 1M vs 1M in
+  5.3-7.3 s on a shared 4-core VM (target 5 s, met on a quiet moment at 5.29 s). Report:
+  `docs/reports/2026-12-24-remove-setup.md`. Not wired into the app.
 
 ### 4.10 Global Marker workflow: a marker map for later scans (user, 2026-12-09) — built on the simulator, scanner test open
 

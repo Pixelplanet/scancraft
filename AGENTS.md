@@ -963,7 +963,12 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   (`scancraft_fusion::remove_setup`, open-issues §4.9 second point): flags pass points lying on a
   recorded setup (table, blocks, fixtures) with a small rigid correction (refuses beyond 1.5 mm /
   0.5°), along-normal limit from the measured noise, facing test, separate crumb flags, wrong-setup
-  refusal. Proof: synthetic matrix with exact truth (`crates/scancraft-fusion/tests/`). Seed 1:
-  part-far 0.0000 %, walls 100 % kept, setup 99.9-100 % removed, correction ≤0.05 mm at full
-  visibility; open: correction at low visibility, 1M-vs-1M 12.4 s (target 5 s), seeds 2-6 not run.
-  Report: `docs/reports/2026-12-24-remove-setup.md`. Not wired into the app.
+  refusal, observability framework (unheld correction directions stay at zero, reported per axis).
+  Proof: synthetic matrix with exact truth (`crates/scancraft-fusion/tests/`), all six seeds
+  (108 cases each): part-far 0.0000 %, walls 99.1-100 % kept, setup 99.99-100 % removed where
+  recorded, unrecorded 100 % kept, seen-surface distance worst 0.0105 mm mean / 0.0298 mm p95 —
+  all classification targets met. Open: 21/108 Low-visibility cases per seed miss the
+  held-direction correction target (diagnosed: nearest-neighbour match flips above tolerance at
+  ~20 % visibility; soft assignment suggested); 1M-vs-1M 5.3-7.3 s on a shared 4-core VM
+  (target 5 s, best quiet run 5.29 s; was 25.5 s). Report:
+  `docs/reports/2026-12-24-remove-setup.md`. Not wired into the app.

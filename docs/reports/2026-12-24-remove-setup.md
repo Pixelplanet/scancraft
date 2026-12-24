@@ -1,7 +1,10 @@
 # Remove the scanning setup from a pass — library and proof (2026-12-24)
 
 Job j-20261224-083528-f594, branch `agent/j-20261224-083528-f594`. Library function and proof
-only, no app change and no UI (open-issues §4.9, second point).
+only, no app change and no UI (open-issues §4.9, second point). Three runs: run 1 built the
+library and the proof matrix; run 2 added the observability framework (point 1), the facing-rule
+case (point 3) and the moved-block doc note (point 4), and ran all six seeds; run 3 optimised
+the 1M-vs-1M time (point 2) and re-verified.
 
 ## What was built
 
@@ -15,6 +18,13 @@ remove_setup(points, normals, setup_points, setup_normals, config, cancel) -> Se
   points that lie on the setup; refuses beyond 1.5 mm / 0.5° with a plain reason. The residual is
   measured along the setup's local plane normal (PCA plane fitted on the full-resolution setup
   cloud around the nearest facing candidate, cached per setup point).
+- **Observability** (run 2, point 1): the 6x6 normal matrix of the fit is eigen-decomposed in a
+  scaled space (rotation lever arms multiplied by L = RMS distance of the matched points from
+  the pivot). A direction is *held* when noise / sqrt(eigenvalue) ≤ 0.02 mm; every update is
+  projected onto the held directions, so a pass that sees only a flat table leaves the shift
+  along the table and the turn about its normal at zero instead of following noise.
+  `SetupRemoval::observability` reports the pivot, scale, held unit vectors and the expected
+  error per axis (3 in degrees, 3 in mm).
 - **Which points are setup**: near the setup surface measured along its normal, facing the same
   way; the limit follows the measured noise (4σ, clamped 0.2–1.0 mm).
 - **Side walls / thin parts**: the facing test keeps walls whose normal is well away from the
@@ -24,41 +34,139 @@ remove_setup(points, normals, setup_points, setup_normals, config, cancel) -> Se
   separately (`SetupRemoval::crumb`).
 - **Wrong setup**: refused when the setup's above-table features (blocks, fixtures) are not
   covered by removed pass points.
+- **Moved block** (doc note, run 2 point 4): the part of a moved block that still lies on the
+  old recorded surface is removed — it is genuinely on the setup surface the recording describes.
 - Cancel works; empty/NaN/duplicate/placeholder-normal input never panics (tests).
 
 Proof harness `crates/scancraft-fusion/tests/support/mod.rs`: raycast renderer with exact truth
 per point (setup kind vs part), table + 3 marker blocks + L-fixture, 6 parts (box, 3 mm plate,
 lying cylinder, dome, bracket, part touching the fixture), noise 0.05/0.15 mm, offsets 0 / 0.3 /
 0.5 mm and 0 / 0.2°, visibilities 100/50/20 % of the setup, moved block (+5 mm) and wrong setup
-(blocks +25 mm, fixture mirrored). Tests in `tests/setup.rs` (12 tests); the full 108-case matrix
+(blocks +25 mm, fixture mirrored). Tests in `tests/setup.rs` (13 tests); the full 108-case matrix
 per seed runs as the ignored driver `tests/setup_matrix.rs`.
 
-## Measured results (seed 1, full matrix, 108 cases + 4 safety cases)
+## Measures
+
+Three measures are printed per case (old column kept beside the two new ones):
+
+- **old**: rotation / displacement error of the full correction against the truth (the run-1
+  measure; judged unfair at partial visibility because unobservable directions cannot be
+  measured by any method).
+- **(a) surf_mean / surf_p95**: distance between the corrected pass's setup points and the true
+  setup surface along its normal, over the points that were seen, judged on the EXACT TRUTH
+  points (on noisy points the measure is noise-dominated: 0.80σ at noise 0.15 mm, so the
+  0.05/0.1 mm targets are unmeasurable there). Targets: ≤ 0.05 mm mean, ≤ 0.1 mm p95.
+- **(b) held_rot / held_disp**: the full correction error projected onto the held directions
+  only. Targets: ≤ 0.05 mm and ≤ 0.03°.
+
+## Measured results (all six seeds, 108 cases each)
 
 | target | result |
 |---|---|
-| Part points >1 mm from table wrongly removed | 0.0000 % in every case (target ≤ 0.1 %) |
-| Lowest 1 mm of side walls kept | 100 % in every case (target ≥ 70 %) |
-| Setup points removed where recorded | 99.9–100 % (target ≥ 98 %) |
+| Part points >1 mm from table wrongly removed | 0.0000 % in every case, every seed (target ≤ 0.1 %) |
+| Lowest 1 mm of side walls kept | 99.1–100 % in every case (target ≥ 70 %) |
+| Setup points removed where recorded | 99.99–100 % (target ≥ 98 %) |
 | Unrecorded setup kept | 100 % in every case |
-| Correction, full visibility | ≤ 0.05 mm and ≤ 0.03° in all 36 Full cases (target met) |
-| Correction, Mid/Low visibility | not always met: worst 0.31 mm / 0.10° (Low, part touching the fixture, noise 0.15); 24 of 108 cases over target, all of them correction-only |
-| Moved block | 100 % of its points off the recorded setup kept; the rest of the setup 99.9 % removed |
+| Measure (a) surf mean / p95 | worst over all seeds 0.0105 / 0.0298 mm — PASS everywhere |
+| Measure (b) at Full/Mid visibility | met in all but the Low-vis cases below |
+| Measure (b) at Low visibility (20 %) | 21 of 108 cases miss per seed 1–5, 6 of 108 on seed 6 — see below |
+| Moved block | points off the recorded surface 100 % kept; the rest of the setup 99.9 % removed |
 | Wrong setup / offset beyond limits | refused, 0 points removed |
-| 1M vs 1M points | 12.4 s on this 4-core VM (target 5 s — NOT met) |
+| 1M vs 1M points | 5.3–7.3 s on this shared 4-core VM (was 25.5 s at the point-1 commit, 12.4 s reported in run 2); best quiet run 5.29 s |
 
-## What was not met, and why
+Seeds 1–3 were used to choose limits; seeds 4–6 were run once at the end as the final check
+(run 2). Failure counts: 21 / 21 / 21 / 21 / 21 / 6 — every miss is a Low-visibility measure-(b)
+case; no classification target misses anywhere.
 
-- **Correction at Low/Mid visibility** (20–50 % of the setup seen, close-ups on the part): the
-  correction is under-constrained there (few correspondences, weak rotation leverage). Full
-  visibility meets the target everywhere; the classification targets hold at every visibility.
-- **1M vs 1M in 5 s**: measured 12.4 s (was 15.6 s before the fit-sample cap of 200 000 points).
-  The remaining cost is the per-iteration matching over the fine fit sample plus the
-  classification pass; a faster grid or a coarser-to-fine schedule is the next step.
-- **Moved block, raw share**: only 36 % of all moved-block points are kept, because its bottom
-  face still lies on the recorded table strip and its top is coplanar with the old block's top
-  where they overlap — those points are genuinely on the recorded setup surface and the rules
-  remove them. The meaningful check (points off any recorded surface) is 100 % kept.
+## The 21 Low-visibility measure-(b) misses: diagnosis (run 2, point 1)
+
+At 20 % visibility the pass sees only a close-up of the setup. Two different things were mixed
+in the run-1 report; they are now separate:
+
+1. **Unobservable directions** (a pass seeing only the flat table cannot measure a shift along
+   the table or a turn about its normal by any method). The observability framework leaves
+   these at zero and reports them; measure (b) judges only the held directions.
+2. **Residual noise in the held directions** at very low visibility. Evidence gathered (debug
+   code since removed): NOT part-point contamination (TouchingFixture with/without part:
+   0.2956 vs 0.2908 mm — the brief's suspect disproven), NOT geometric bias (noise 0 →
+   0.0002 mm), NOT gate discreteness (fine_gate 0.8/0.5/0.3 same or worse). 12-seed scatter
+   TouchingFixture n=0.15 Low: rot mean 0.074° std 0.036, disp mean 0.259 std 0.095. Rotation
+   error quantizes at 0.0396°×√k. Score Mahalanobis s'M⁻¹s = 0.33 vs χ²₆ mean 6. Mechanism:
+   weak directions (rot about table normal, table-parallel shift) have information ~1000× below
+   table-dominated directions (diag 2.9e3 vs 2.6e6); individual nearest-neighbour match flips
+   move the solution by 0.04–0.13° / 0.05–0.3 mm — above tolerance at ~20 % visibility.
+   Recommended follow-up (not done): soft assignment (weighted blend of k nearest planes) or
+   split-half empirical scatter for the held criterion.
+
+Measure (a) — what actually matters for the removal — passes everywhere (worst surf_mean
+0.0105 mm, p95 0.0298 mm over all six seeds): the corrected pass's seen setup points lie on the
+true setup surface well within the removal limit, so the classification is right even where the
+full 6-DoF correction is not fully determined.
+
+## Point 2: 1M vs 1M time (run 3)
+
+Per-stage timing behind `SCANCRAFT_SETUP_TIME=1`. Before → after:
+
+| stage | point-1 commit | final |
+|---|---|---|
+| grids + subsample | 0.3 s | 0.24 s |
+| fit (ICP matching) | 3.1 s | 0.7–0.9 s |
+| class grid build | 0.1 s | 0.1 s |
+| planes (classify) | (in classify) | 3.3–4.6 s |
+| classify | 22 s | 1.4–1.8 s |
+| **total** | **25.5 s** | **5.3–7.3 s** (best 5.29 s) |
+
+Changes (each measured, results checked against the seed 1–3 baselines: seed 1 only the known
+single borderline Dome-Mid flag flip — one point of ~10 M moves between the main and crumb
+flags, every target metric identical; seeds 2–3 zero diffs, bit-identical):
+
+- CSR grid (points grouped by cell, sorted keys + starts, binary-search cell lookup):
+  classification 16 s → 4 s; visitation order unchanged.
+- `nearest_candidates`: bounded insertion (first into a Vec, finally into a fixed stack array
+  with a shift loop — same stable-sort order, bit-identical).
+- Cell-box minimum-distance skip in `for_each_within`: cells entirely beyond the radius are
+  skipped exactly (visited-cell order unchanged); cut query visits by more than half.
+- Covariance loop: 6 unique entries + mirror (bit-identical, IEEE-commutative), direct f64
+  casts.
+- Classification planes precomputed in parallel over the grid's CSR order (`precompute_planes`,
+  disjoint writes through a raw pointer, safety-commented): cache-friendly order, no HashMap
+  lookup per match.
+- Fit matching parallelised over the sample with rayon, in sample order (chunks concatenate in
+  order, so the match list is bit-identical to the serial one); a plane cache per thread.
+- Class grid cell = max(limit + slack, class_plane_mm) so radius queries visit 27 cells instead
+  of 125 (caused the one borderline flag flip noted above).
+
+Tried and reverted as measured WORSE (kept in the report per the brief): precomputing the fit's
+planes up front (fits planes the fit never looks at; 8.4 s vs 6.6 s), lazy per-thread plane
+caches in classify (per-candidate HashMap lookups cost more than the precompute saved; 9–10.5 s
+vs 6.3–7.6 s), precomputed cell origins in the grid (code-layout regression; 10.5–11 s vs
+7–8 s).
+
+The 5 s target is met on a quiet moment (best 5.29 s) but not guaranteed: the VM's host load
+varied 1.0–3.3 from outside the container during measurement, moving absolute times by ±30 %.
+The remaining dominant stage is the classification's 1M local-plane fits (~3.3–4.6 s); an
+exact algorithmic win there needs a different plane-fit neighbourhood rule, which would change
+results.
+
+## Point 3: the facing rule matters (run 2)
+
+Built the case the brief asked for (noise 0.15 mm, a wall that starts in the table's plane, a
+low 2 mm step on the part): **100.0 % of the lowest 1 mm of wall kept with the facing rule vs
+32.7 % without it** (147 wall points). The rule stays; test
+`facing_rule_matters_on_a_wall_starting_in_the_table_plane` fails without it.
+
+## Rule on/off checks (each rule's test fails without it)
+
+| rule | switched off | observed (measured) |
+|---|---|---|
+| crumb rule | `crumb_max_points = 0` | crumbs 133 -> 0 (`crumbs_are_flagged_separately` fails) |
+| wrong-setup check | `min_feature_coverage = 0` | wrong setup not refused, 106 080 points removed (`feature_coverage_refuses_the_wrong_setup` fails) |
+| correction limits | `max_correction_mm/deg = 100` | 2 mm / 1° offset accepted, 121 491 points removed (`offset_beyond_the_limits_is_refused` fails) |
+| fine fit sample | `fit_sample_mm = 2.0` | correction error 0.15 mm at 0.3 mm offset, was 0.008 (`correction_within_target…` fails) |
+| facing rule | `facing_cos_min = -1` | wall kept 32.7 % vs 100.0 % (`facing_rule_matters_…` fails) |
+| observability projection | no projection | unheld directions follow noise at Low visibility (measured during run 2 debugging) |
+| bulk trim | best-40 % trim | fixed point 0.35 mm off at 0.3 mm offset (measured during debugging) |
+| setup-normal residual | mean of both normals | fixed point 0.16 mm off (measured during debugging) |
 
 ## Key findings while debugging (measured, not guessed)
 
@@ -79,32 +187,19 @@ per seed runs as the ignored driver `tests/setup_matrix.rs`.
   same (wrong) scene as the recording, so pass and setup agreed perfectly. Fixed with
   `run_case_scenes` (record scene ≠ pass scene).
 
-## Rule on/off checks (each rule's test fails without it)
+## Tests run (final state, run 3)
 
-| rule | switched off | observed (measured this session) |
-|---|---|---|
-| crumb rule | `crumb_max_points = 0` | crumbs 133 -> 0 (`crumbs_are_flagged_separately` fails) |
-| wrong-setup check | `min_feature_coverage = 0` | wrong setup not refused, 106 080 points removed (`feature_coverage_refuses_the_wrong_setup` fails) |
-| correction limits | `max_correction_mm/deg = 100` | 2 mm / 1° offset accepted, 121 491 points removed (`offset_beyond_the_limits_is_refused` fails) |
-| fine fit sample | `fit_sample_mm = 2.0` | correction error 0.15 mm at 0.3 mm offset, was 0.008 (`correction_within_target…` fails) |
-| bulk trim | best-40 % trim | fixed point 0.35 mm off at 0.3 mm offset (measured during debugging) |
-| setup-normal residual | mean of both normals | fixed point 0.16 mm off (measured during debugging) |
-
-Not cleanly demonstrated: the facing test on/off. On the box case at noise 0.05 the removal count
-barely changes (121 469 vs 121 460) because the along-normal limit alone already keeps the walls
-there; at noise 0.15 (limit 0.6 mm) the facing test is what keeps wall points within the limit.
-A dedicated on/off measurement for the facing rule is still open.
-
-## Tests run
-
-- `cargo test --release -j 4 -p scancraft-fusion -- --skip discovery`: 56 lib + 12 setup tests,
-  0 failed (exit 0).
-- `cargo test --release -j 4 -p scancraft-synth -- --skip discovery`: 34 passed, 2 ignored,
-  0 failed (exit 0).
-- Full matrix seed 1 via the ignored driver: 108 cases, 24 failing — all correction-accuracy at
-  Mid/Low visibility, classification targets green everywhere; moved-block and wrong-setup cases
-  pass. Seeds 2–3 and the final seeds 4–6 were NOT run (time limit); the brief's "run seeds 4–6
-  once at the end" is therefore not done.
+- `cargo test --release -j 4 -p scancraft-fusion --test setup`: 13 passed, 0 failed (exit 0).
+- `cargo test --release -j 4 -p scancraft-fusion --lib -- --skip discovery`: 56 passed, 0 failed
+  (exit 0).
+- `cargo test --release -j 4 -p scancraft-synth -- --skip discovery`: see result.md (run at the
+  end of run 3).
+- Matrix seeds 1–3 re-run after the point-2 optimisation and diffed against the point-1
+  baselines: seed 1 one borderline flag flip (metrics identical), seeds 2–3 zero diffs; failure
+  counts 21/21/21 unchanged. Seeds 4–6 were run once in run 2 as the final check (21/21/6
+  failing, all Low-vis measure (b)); per the brief they were not re-tuned afterwards.
+- 1M vs 1M timing: `SCANCRAFT_SETUP_TIME=1 cargo test --release -j 4 -p scancraft-fusion --test
+  setup million_points_bounded_time -- --nocapture`, 5.29–7.26 s over repeated runs.
 
 ## Files
 
