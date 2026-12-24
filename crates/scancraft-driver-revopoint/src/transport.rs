@@ -44,7 +44,8 @@ pub(crate) trait MediaTransport: Send + Sync {
     fn set_progress(&self, _progress: scancraft_driver::Progress) {}
 
     /// Opens the depth stream for `spec` and delivers each decoded frame to `sink` until the
-    /// returned task is aborted. The task must signal `first_packet` when the first frame arrives,
+    /// returned task is aborted, also when nobody takes the frames any more: it then discards them
+    /// and calls [`FrameSender::abandoned`]. The task must signal `first_packet` when the first frame arrives,
     /// skip frames while `paused` is set, and push every received packet (in wire framing) to
     /// `recorder` when one is given. It reads the button field of every frame as it arrives
     /// ([`FrameSender::observe_key`], paused or not), before any newest-frame hand-off.
@@ -110,7 +111,7 @@ impl MediaTransport for HttpMedia {
         spec: StreamSpec,
         paused: Arc<AtomicBool>,
         first_packet: Arc<Notify>,
-        recorder: Option<RawRecorder>,
+        mut recorder: Option<RawRecorder>,
         sink: FrameSender,
     ) -> JoinHandle<()> {
         let url = format!("http://{}/cgi-bin/zx_media.cgi?{}", self.ip, spec.media_query);
@@ -215,7 +216,11 @@ impl MediaTransport for HttpMedia {
                             rec.push(wire_record(&packet));
                         }
                         if !packet_tx.put(packet) {
-                            return;
+                            // Nobody takes the frames any more, but the stream may not be cut:
+                            // it is read on until its stop.
+                            recorder = None;
+                            paused.store(true, Ordering::SeqCst);
+                            key_sink.abandoned();
                         }
                     }
                 }
@@ -264,11 +269,26 @@ pub(crate) struct FrameSender {
     slot: SlotSender<DecodedFrame>,
     keys: Option<Arc<crate::keys::KeyTap>>,
     drops: Option<Arc<scancraft_driver::FrameDropCounters>>,
+    /// Told when nobody takes the frames any more.
+    abandoned: Option<Arc<Notify>>,
 }
 
 impl FrameSender {
     pub(crate) fn new(slot: SlotSender<DecodedFrame>, keys: Option<Arc<crate::keys::KeyTap>>, drops: Option<Arc<scancraft_driver::FrameDropCounters>>) -> Self {
-        Self { slot, keys, drops }
+        Self { slot, keys, drops, abandoned: None }
+    }
+
+    pub(crate) fn with_abandoned(mut self, told: Arc<Notify>) -> Self {
+        self.abandoned = Some(told);
+        self
+    }
+
+    /// The transport found that nobody takes the frames any more ([`Self::put`] said `false`). It
+    /// keeps reading and discards: cutting the stream can hang the scanner. The device ends it.
+    pub(crate) fn abandoned(&self) {
+        if let Some(told) = &self.abandoned {
+            told.notify_one();
+        }
     }
 
     /// Stores a decoded frame, dropping an unread older one. `false` once the receiver is gone.

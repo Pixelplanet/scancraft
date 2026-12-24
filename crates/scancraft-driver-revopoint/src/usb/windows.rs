@@ -845,7 +845,6 @@ impl Drop for StopGuard {
 /// How one stream source ended.
 enum Ended {
     Stopped,
-    SinkClosed,
     /// The watchdog stopped a source that sent nothing for [`READ_STALL`] (it has waited already).
     Stalled,
     /// A read failed at once (DSP reload after a format switch, another program on the camera, an
@@ -884,7 +883,7 @@ struct Session {
 }
 
 impl Session {
-    /// Opens a fresh source and reads it until the stream is stopped, the sink is gone, or no frame
+    /// Opens a fresh source and reads it until the stream is stopped or no frame
     /// arrived for [`READ_STALL`]. A watchdog thread stops the source on a stall, because a
     /// synchronous read on a quiet camera never returns by itself.
     fn run(&mut self, link: &str, slot: &StreamSlot, stop: &AtomicBool) -> io::Result<Ended> {
@@ -1007,7 +1006,11 @@ impl Session {
                     match decode_uvc(&self.spec, &frame) {
                         Ok(decoded) => {
                             if !self.sink.put(decoded) {
-                                break Ended::SinkClosed;
+                                // Nobody takes the frames any more, but the stream may not be
+                                // cut: it is read on until its stop.
+                                self.recorder = None;
+                                self.paused.store(true, Ordering::SeqCst);
+                                self.sink.abandoned();
                             }
                         }
                         Err(e) => log::warn!("USB frame decode: {e}"),
@@ -1193,7 +1196,7 @@ impl MediaTransport for UsbMedia {
             // app reports that the scanner stopped sending frames).
             while !thread_stop.load(Ordering::SeqCst) {
                 let failure = match session.run(&link, &thread_slot, &thread_stop) {
-                    Ok(Ended::Stopped) | Ok(Ended::SinkClosed) => break,
+                    Ok(Ended::Stopped) => break,
                     // The watchdog has waited READ_STALL already: reopen at once.
                     Ok(Ended::Stalled) => {
                         if session.frames == 0 {

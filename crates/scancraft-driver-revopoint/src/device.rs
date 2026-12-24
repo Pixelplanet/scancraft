@@ -39,8 +39,12 @@ pub struct RevopointDevice {
     lock_path: std::path::PathBuf,
     /// A stream was opened and the scanner has not confirmed its stop sequence yet: its light may
     /// be on. Only then does a stop, disconnect or restart send the sequence; without it, it would
-    /// end the stream of another program.
+    /// end the stream of another program. Shared with the watcher of [`Abandoned`] streams.
     stop_owed: Arc<AtomicBool>,
+    /// The watcher that ends the open stream when nobody takes its frames any more.
+    abandoned: Option<Abandoned>,
+    /// How long such a stream is read on ([`ABANDONED_WAIT`]; shorter in tests).
+    abandoned_wait: Duration,
     /// The calibration files as downloaded (name in a pass's calibration folder, bytes).
     calibration_files: Vec<(String, Vec<u8>)>,
     /// Algorithm version from the scanner's announcement.
@@ -79,6 +83,23 @@ pub struct RevopointDevice {
     applied_format: Option<(u32, u32, u32, u32)>,
     /// Light source of the stream that is open now (`None` when none is), for the stop sequence.
     open_light: Option<LightSource>,
+}
+
+/// How long a stream nobody takes frames of any more is read on before the driver ends it itself.
+/// The stop normally comes at once; a stream may not be cut meanwhile, that can hang the
+/// scanner's media server.
+const ABANDONED_WAIT: Duration = Duration::from_secs(30);
+
+/// The task that waits for a stream to be abandoned, and ends it with its stop sequence when no
+/// stop comes within [`ABANDONED_WAIT`].
+struct Abandoned {
+    task: JoinHandle<()>,
+    /// Held while the task ends the stream: a stop that comes meanwhile waits for it.
+    ending: Arc<tokio::sync::Mutex<()>>,
+    /// The task has ended the stream and let the scanner go.
+    ended: Arc<AtomicBool>,
+    /// The stream tasks to end.
+    streams: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
 }
 
 /// The scanners (by address) whose last stop was not confirmed, for the next connection to them:
@@ -469,6 +490,8 @@ impl RevopointDevice {
             open_light: None,
             lock_path: crate::scanner_lock::lock_path(),
             stop_owed: Arc::new(AtomicBool::new(owed)),
+            abandoned: None,
+            abandoned_wait: ABANDONED_WAIT,
         };
         if owed {
             log::info!("the last stop of this scanner was not confirmed; sending it again");
@@ -501,6 +524,7 @@ impl RevopointDevice {
         // A start while a stream runs ends that stream the safe way first: emitters off and
         // `close_stream_all` while the media stream is still held, then the connections
         // (dropping a live stream first is what hangs the media server). The lock stays held.
+        self.settle_abandoned().await;
         if self.stream_open() || self.stop_owed.load(Ordering::SeqCst) {
             if self.lock.is_none() {
                 self.lock = Some(self.take_lock()?);
@@ -575,7 +599,8 @@ impl RevopointDevice {
         // partner by then).
         self.frame_drops.reset();
         let (frame_slot, frame_rx) = latest_slot_counted::<DecodedFrame>(Some(Arc::clone(&self.frame_drops)));
-        let frame_tx = FrameSender::new(frame_slot, Some(keys), Some(Arc::clone(&self.frame_drops)));
+        let nobody_takes_frames = Arc::new(tokio::sync::Notify::new());
+        let frame_tx = FrameSender::new(frame_slot, Some(keys), Some(Arc::clone(&self.frame_drops))).with_abandoned(nobody_takes_frames.clone());
         let signal = Arc::clone(&self.frame_drops);
         std::thread::spawn(move || {
             let mut index = 0u64;
@@ -599,6 +624,7 @@ impl RevopointDevice {
         self.stop_owed.store(true, Ordering::SeqCst);
         self.open_light = Some(light);
         self.stream_task = Some(self.media.open_depth(spec.clone(), self.paused.clone(), first_packet.clone(), recorder, frame_tx));
+        self.watch_for_abandoned(nobody_takes_frames);
         // Give the stream request time to reach the device first (Revo: ~0.6 s).
         tokio::time::sleep(Duration::from_millis(600)).await;
         // From here on every failure ends the stream cleanly (emitters off, streams closed, lock
@@ -687,6 +713,57 @@ impl RevopointDevice {
         }
     }
 
+    /// Watches the stream just opened: when `nobody_takes_frames` comes and no stop follows within
+    /// `abandoned_wait`, the stream is ended with its stop sequence and the scanner let go.
+    fn watch_for_abandoned(&mut self, nobody_takes_frames: Arc<tokio::sync::Notify>) {
+        let (ending, ended) = (Arc::new(tokio::sync::Mutex::new(())), Arc::new(AtomicBool::new(false)));
+        let streams: Arc<std::sync::Mutex<Vec<_>>> = Arc::new(std::sync::Mutex::new(self.stream_task.iter().map(|t| t.abort_handle()).collect()));
+        let wait = self.abandoned_wait;
+        let (ctl, media, owed, lock) = (self.ctl.clone(), self.media.clone(), self.stop_owed.clone(), self.lock.clone());
+        let extras = self.stop_extras_now();
+        let (gate, done, tasks) = (ending.clone(), ended.clone(), streams.clone());
+        let task = tokio::spawn(async move {
+            nobody_takes_frames.notified().await;
+            log::warn!("nobody takes the frames of the stream any more; reading on for up to {} s until the stop", wait.as_secs());
+            tokio::time::sleep(wait).await;
+            let _ending = gate.lock().await;
+            log::warn!("no stop came: ending the stream");
+            confirm_stop(&ctl, &owed, &ctl.turn_off_emitters_and(&extras).await);
+            let tasks = std::mem::take(&mut *tasks.lock().unwrap());
+            tasks.iter().for_each(|t| t.abort());
+            while !tasks.iter().all(|t| t.is_finished()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            wait_for_readers(media).await;
+            if let Some(lock) = lock {
+                lock.release();
+            }
+            done.store(true, Ordering::SeqCst);
+        });
+        self.abandoned = Some(Abandoned { task, ending, ended, streams });
+    }
+
+    /// Takes note of a stream the watcher has ended.
+    async fn settle_ended(&mut self) {
+        if self.abandoned.as_ref().is_some_and(|w| w.ended.load(Ordering::SeqCst)) {
+            self.settle_abandoned().await;
+        }
+    }
+
+    /// Ends the watch over the open stream, before a stop or start of the device's own; waits when
+    /// the watcher is ending the stream just now, and takes note when it has done so.
+    async fn settle_abandoned(&mut self) {
+        let Some(watch) = self.abandoned.take() else { return };
+        let _ending = watch.ending.lock().await;
+        watch.task.abort();
+        let _ = watch.task.await;
+        if watch.ended.load(Ordering::SeqCst) {
+            self.stream_task = None;
+            self.color_task = None;
+            self.lock = None;
+        }
+    }
+
     /// Starts the RGB stream next to the running depth stream; frames go to `sync`. Must follow
     /// `start_stream` (which closes all streams first).
     async fn start_color_stream(
@@ -701,7 +778,11 @@ impl RevopointDevice {
         let configured = async {
             match crate::color_stream::configure(&self.ctl).await {
                 Ok(()) => {
-                    self.color_task = Some(self.media.open_color(self.calibration.color.clone(), sync.clone(), self.paused.clone(), recorder));
+                    let task = self.media.open_color(self.calibration.color.clone(), sync.clone(), self.paused.clone(), recorder);
+                    if let Some(watch) = &self.abandoned {
+                        watch.streams.lock().unwrap().push(task.abort_handle());
+                    }
+                    self.color_task = Some(task);
                     if usb_hybrid_color {
                         sync.wait_first_frame().await?;
                         crate::color_stream::illuminate(&self.ctl).await?;
@@ -765,6 +846,7 @@ impl RevopointDevice {
     /// [`Self::shut_down_stream`] that keeps the scanner lock. Without a stream and without a stop
     /// that is still owed nothing is sent: the scanner may be streaming for another program.
     async fn end_stream(&mut self) -> Result<(), DriverError> {
+        self.settle_abandoned().await;
         if !self.stream_open() {
             if !self.stop_owed.load(Ordering::SeqCst) {
                 return Ok(());
@@ -1110,6 +1192,7 @@ impl ScannerDevice for RevopointDevice {
     }
 
     async fn set_parameter(&mut self, param: DeviceParam) -> Result<(), DriverError> {
+        self.settle_ended().await;
         // Over USB with the live-exposure switch and the HID route, a plain Full-field stream
         // takes Revo's exposure writes at once (`0x488 1`, `0x911`, `0xb07 0`, as Revo's sdk.log
         // of 2026-12-08 shows them during its USB Full-field stream, in Revo's 3000-5100 µs);
@@ -1192,6 +1275,7 @@ impl ScannerDevice for RevopointDevice {
     }
 
     async fn network_settings(&mut self) -> Result<Option<scancraft_driver::NetworkSettings>, DriverError> {
+        self.settle_ended().await;
         if self.stream_task.is_some() {
             return Err(DriverError::DeviceBusy);
         }
@@ -1203,6 +1287,7 @@ impl ScannerDevice for RevopointDevice {
         &mut self,
         change: &scancraft_driver::NetworkChange,
     ) -> Result<scancraft_driver::NetworkSettings, DriverError> {
+        self.settle_ended().await;
         if self.stream_task.is_some() {
             return Err(DriverError::DeviceBusy);
         }
@@ -1259,6 +1344,9 @@ impl ScannerDevice for RevopointDevice {
 
 impl Drop for RevopointDevice {
     fn drop(&mut self) {
+        if let Some(watch) = self.abandoned.take() {
+            watch.task.abort();
+        }
         if let Some(task) = self.imu_task.take() {
             task.abort();
         }

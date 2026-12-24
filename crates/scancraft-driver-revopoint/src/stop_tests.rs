@@ -35,7 +35,7 @@ fn first(fake: &FakeScanner, from: u64, needle: &str) -> Option<u64> {
 /// Nothing is left of a stream: no connection, no lock, no task.
 fn assert_all_ended(dev: &RevopointDevice, fake: &FakeScanner) {
     assert!(fake.wait_closed(Duration::from_secs(2)), "{}", fake.text(0));
-    assert!(dev.stream_task.is_none() && dev.color_task.is_none());
+    assert!(dev.stream_task.is_none() && dev.color_task.is_none() && dev.abandoned.is_none());
     assert!(dev.lock.is_none() && !dev.lock_path.exists(), "the scanner lock is left behind");
 }
 
@@ -158,6 +158,64 @@ fn an_idle_connection_leaves_another_programs_stream_alone() {
     rt.block_on(a.disconnect()).unwrap();
     assert!(!fake.got(from, "rk_preisp") && !fake.got(from, "close_stream_all"), "{}", fake.text(from));
     assert_all_ended(&a, &fake);
+}
+
+/// Audit §5.3 no. 6: the driver closed the live stream itself, 0.2 s after its frames were not
+/// taken any more, and with a Stop at that moment before `close_stream_all`.
+#[test]
+fn a_stream_nobody_reads_goes_on_until_its_stop() {
+    let (fake, rt) = (fake(Duration::from_millis(10)), runtime());
+    let mut dev = device(&rt, &fake);
+    for wait in [Duration::from_millis(1200), Duration::ZERO] {
+        let mut frames = scan(&rt, &mut dev);
+        assert!(rt.block_on(frames.recv()).is_some(), "frames arrive");
+        let from = fake.now();
+        drop(frames);
+        std::thread::sleep(wait);
+        rt.block_on(dev.stop_scan()).unwrap();
+        assert!(fake.wait_closed(Duration::from_secs(2)));
+        let (close, cut) = (first(&fake, from, "close_stream_all").unwrap(), first(&fake, from, CLOSED).unwrap());
+        assert!(cut >= close, "the stream was closed before its stop\n{}", fake.text(from));
+        assert_all_ended(&dev, &fake);
+    }
+}
+
+/// ... and when no stop comes, it is ended properly after a while, and the scanner is let go.
+#[test]
+fn a_stream_nobody_reads_or_stops_is_ended_by_the_driver() {
+    let (fake, rt) = (fake(Duration::from_millis(10)), runtime());
+    let mut dev = device(&rt, &fake);
+    dev.abandoned_wait = Duration::from_millis(700);
+    let frames = scan(&rt, &mut dev);
+    let from = fake.now();
+    drop(frames);
+    assert!(fake.wait_closed(Duration::from_secs(5)), "{}", fake.text(from));
+    let (off, close, cut) = (first(&fake, from, "0xb04 0").unwrap(), first(&fake, from, "close_stream_all").unwrap(), first(&fake, from, CLOSED).unwrap());
+    assert!(off >= 700 && off < close && close <= cut, "{}", fake.text(from));
+    let t = Instant::now();
+    while dev.lock_path.exists() {
+        assert!(t.elapsed() < Duration::from_secs(2), "the scanner lock is let go");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The stop that comes late finds nothing to do, and the next start is an ordinary one.
+    std::thread::sleep(Duration::from_millis(50));
+    let from = fake.now();
+    rt.block_on(dev.stop_scan()).unwrap();
+    assert_eq!(fake.text(from), "");
+    assert_all_ended(&dev, &fake);
+    let _frames = scan(&rt, &mut dev);
+    rt.block_on(dev.stop_scan()).unwrap();
+    assert_all_ended(&dev, &fake);
+    // A stop at the very moment the driver ends the stream waits for it.
+    let frames = scan(&rt, &mut dev);
+    let from = fake.now();
+    drop(frames);
+    while !fake.got(from, "0x483") {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    rt.block_on(dev.stop_scan()).unwrap();
+    assert_eq!(fake.since(from).iter().filter(|e| e.what.contains("0xb04 0")).count(), 1, "one stop sequence\n{}", fake.text(from));
+    assert_all_ended(&dev, &fake);
 }
 
 /// Audit §5.3 no. 4, the start itself: the lock of a crashed ScanCraft refuses nothing.
