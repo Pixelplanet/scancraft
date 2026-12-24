@@ -129,9 +129,16 @@ going on.
    preview again, Disconnect. Look at: the light goes off at each stop as fast as before; the log has
    one stop sequence per stop and no "stop sequence … again" (that line means a stop did not get
    through and was tried once more). Stop if the light stays on or the preview does not come back.
-2. **Idle connection.** Connect in ScanCraft with the preview stopped, then Disconnect. The log shows
-   no stop. Then the same while another program really streams (Revo Scan capturing): ScanCraft's
-   connect and Disconnect send nothing into its stream.
+2. **Idle connection.** Connect in ScanCraft, wait for the live preview, press Stop Preview, wait
+   until the light is off, then Disconnect. The log shows exactly one stop sequence, the one from
+   Stop Preview; the Disconnect sends none. **Never connect beside another program's running
+   capture** (Revo Scan streaming): the connect itself sends control requests (serial number,
+   calibration downloads, IMU status) and the preview starts by itself after a connect, so the
+   start sequence would go into the other program's stream — over USB those requests may not run
+   during another program's stream at all (HANDOFF section 3 names this as a cause of a hung media
+   server). That an idle connection leaves another program's stream alone is covered by the
+   fake-scanner test `an_idle_connection_leaves_another_programs_stream_alone` (driver), not by a
+   live check.
 3. **Close during a capture**, "Quit without saving". The light goes off once and does not come on
    again; the window closes within a few seconds.
 4. **Close within 1 s after Connect** (preview starting). "Closing ScanCraft" shows until the first
@@ -178,7 +185,7 @@ rerunning the test. No scanner, no Windows here, as above.
 | 10 | After a reconnect that did switch the light off, the warning stayed until a preview ran; the advice "Start ScanCraft again and connect to it" was wrong | The connect tries the stop once more through the report path, before the connected event (it sends nothing when the driver owes nothing); the quit text says what really helps: switch the scanner off, or start and stop a preview | app `a_reconnect_reports_its_own_stop_and_clears_the_warning_it_got_through` | 9e20392 (text), 527cacf (probe) |
 | 11 | A failed `close_stream_all` was only in the log; the stop said Ok | The stop returns it as an error ("its streams may still be open"), the close stays owed, the next stop sends it again | driver `a_close_stream_all_that_fails_is_not_reported_as_done` | 6ad11a3 |
 | 12 | "A disconnect waits for earlier stops" had no test | New test: a later stop's disconnect on another scanner must not touch it while an earlier stop runs (the device lock would not serialize them) | app `a_disconnect_waits_for_the_stops_asked_before_it` | 7140fdb |
-| 13 | The live-check list (section 5) | Rewritten: check 7 uses a lock file naming an ended process instead of a Task-Manager end that proves nothing; logoff (10) before lost Wi-Fi (9), Full-field only; check 9 never with a laser mode unless a hand is on the power button; check 5 also stops at about 3 s and once with colour; check 1 one start and stop per mode and looks for "stop sequence … again"; check 6 notes the administrator prompt and is repeated minimised; added check 9 on the Clean stage and check 2 while another program really streams | — (document) | 527cacf |
+| 13 | The live-check list (section 5) | Rewritten: check 7 uses a lock file naming an ended process instead of a Task-Manager end that proves nothing; logoff (9) before lost Wi-Fi (10), Full-field only; check 10 never with a laser mode unless a hand is on the power button; check 5 also stops at about 3 s and once with colour; check 1 one start and stop per mode and looks for "stop sequence … again"; check 6 notes the administrator prompt and is repeated minimised; added check 10 on the Clean stage | — (document) | 527cacf |
 
 The normal start and stop messages are unchanged: `request_sequence_tests.rs` still compares with the
 recorded fixture `tests/fixtures/request_sequences.txt`, which was not recorded again.
