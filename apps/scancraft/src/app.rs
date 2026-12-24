@@ -6129,6 +6129,10 @@ impl ScanCraftApp {
         if let Some(run) = self.track_again_run() {
             run.cancel.store(true, Ordering::Relaxed);
         }
+        // A recovery ends here, with its folder as it is: the next start offers it again. The app
+        // still takes events while its window waits for the scanner, and ending the recovery as a
+        // Cancel does would give the recordings to a tab whose files are deleted on the way out.
+        self.recovering = None;
         let mut staging = Vec::new();
         std::mem::take(&mut self.project.store).close();
         staging.extend(self.project.staging.take());

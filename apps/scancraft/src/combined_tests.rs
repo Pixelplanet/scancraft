@@ -415,3 +415,45 @@ fn track_again_and_the_scanners_start_and_stop_keep_out_of_each_others_way() {
     assert!(app.track_again_run().is_none() && !app.track_again_waits());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Quitting while recordings a crash left are being recovered: the app goes on working while its
+/// window says that the scanner is being stopped. Neither the recording already made into a pass nor
+/// the one being read is deleted; both are offered again.
+#[test]
+fn quitting_during_a_recovery_deletes_no_recording() {
+    let dir = temp_dir("combined-quit-recovery");
+    let mut app = small(&dir);
+    let id = capture_pass(&mut app, features(), 15);
+    recorded(&app, id);
+    let staging = app.project.staging.clone().unwrap();
+    let captures = dir.join("work/captures");
+    let old = captures.join(format!("{}-1", dead_pid()));
+    assert!((0..20).any(|_| copy_tree(&staging, &old)));
+    assert!(copy_tree(&old.join("pass-1"), &old.join("pass-2")));
+    release(&mut app);
+    app.disconnect();
+    app.close_active_tab();
+    drop(app);
+    let recordings = || {
+        let mut sizes: Vec<u64> = std::fs::read_dir(&captures).unwrap().flatten().flat_map(|d| raw_files_in(&d.path())).map(|f| f.1).collect();
+        sizes.sort_unstable();
+        sizes
+    };
+    let all = recordings();
+    assert_eq!(all.len(), 2, "{all:?}");
+
+    let mut app = next_app(&dir);
+    simulator(&mut app, MockMotion::default());
+    app.check_leftovers();
+    app.recover_orphan_captures();
+    pump(&mut app, JOB, "the first recovered pass", &|a| a.passes.len() == 1);
+    assert!(app.track_again_run().is_some(), "the second one is being read: {}", app.status);
+    let quit = app.begin_shutdown(Arc::default()).expect("the scanner has to be stopped");
+    wait_for_jobs(&mut app, JOB);
+    let rt = Arc::clone(&app.rt);
+    let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(60), quit).await }).expect("the quit ends");
+    app.shutdown();
+    drop(app);
+    assert_eq!(recordings(), all, "quitting deleted a recording that is nowhere else");
+    let _ = std::fs::remove_dir_all(&dir);
+}
