@@ -263,3 +263,10 @@ which the joint branch had already fixed. Fixed on 2026-12-24 on branch `agent/j
 | SR-3 (medium) | Undo after Replace also removed a NEW pass scanned since | Same cause and fix as TA-3 (already on the joint branch) | covered by the TA-3 test |
 
 **Tests.** Each fix was undone once and the named test failed; see the commit messages on the branch.
+
+**Not done, outside the named files.** TA-1's "for new files, also write the device time into the
+gate record": the gate record format lives in `crates/scancraft-io/src/live_mask.rs` (`LiveMaskEvent::Gate`
+has `frame_index`, no device time; a `TAG_GATE_V3` would be needed), which the brief's file list does not
+name. New recordings therefore still rely on the tracking.csv map, which holds both numbers of every
+processed frame; a gate whose live frame number has no row and no neighbours to interpolate from makes
+its session unmappable (run unmasked, Keep Both only), which is the brief's fallback for exactly that case.
