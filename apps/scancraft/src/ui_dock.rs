@@ -63,11 +63,14 @@ pub fn dock(app: &mut ScanCraftApp, ui: &mut egui::Ui, room: Rect) {
 fn capture_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         let paused = app.capture == Capture::Paused;
-        let can = matches!(app.capture, Capture::Running | Capture::Paused);
-        if kit::button(ui, if paused { "Resume" } else { "Pause" }, kit::Button::Normal, can).clicked() {
+        let stopping = (app.capture == Capture::Stopping).then_some("The capture is stopping");
+        let why = if app.capture == Capture::Starting { Some("The capture is still starting") } else { stopping };
+        let r = kit::button(ui, if paused { "Resume" } else { "Pause" }, kit::Button::Normal, why.is_none());
+        if why.into_iter().fold(r, crate::ui_panels::grey_because).clicked() {
             app.toggle_pause();
         }
-        if kit::button(ui, "Stop", kit::Button::Normal, can).on_hover_text("End the pass (Space)").clicked() {
+        // As in the ribbon, a capture can be stopped while it starts.
+        if kit::button(ui, "Stop", kit::Button::Normal, stopping.is_none()).on_hover_text(stopping.unwrap_or("End the pass (Space)")).clicked() {
             app.stop_scan();
         }
     });

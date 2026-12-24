@@ -83,6 +83,12 @@ fn start_dir(hint: &str) -> Option<PathBuf> {
 }
 
 impl FilePicker {
+    /// As if a dialog were open that gives no answer.
+    #[cfg(test)]
+    pub(crate) fn open_for_test(&mut self) {
+        self.pending = Some(mpsc::channel().1);
+    }
+
     pub fn is_open(&self) -> bool {
         self.pending.is_some()
     }

@@ -21,6 +21,7 @@ use crate::app::{Capture, ScanCraftApp};
 use crate::file_picker::PickPurpose;
 use crate::scan_modes::{self, Choice, Field, OptionState};
 use crate::ui_marker_maps::NO_MAP_LABEL;
+use crate::ui_panels::grey_because;
 
 /// The narrowest a tile gets before the row wraps to fewer columns.
 pub const TILE_MIN_WIDTH: f32 = 190.0;
@@ -771,7 +772,7 @@ fn global_marker_panel(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool) 
         ui.horizontal_wrapped(|ui| {
             let r = kit::button(ui, "Capture Marker Map", Button::Normal, why_not.is_none());
             let r = match why_not {
-                Some(why) => r.on_disabled_hover_text(why),
+                Some(why) => grey_because(r, why),
                 None => r.on_hover_text("Capture only the markers (no surface); the map is refined and saved in your marker map library when you stop"),
             };
             if r.clicked() {
@@ -780,13 +781,13 @@ fn global_marker_panel(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool) 
             }
             let browsing = app.picker.is_open();
             let r = kit::button(ui, "Import Revo Markers…", Button::Normal, !locked && !browsing);
-            let r = if locked { r.on_disabled_hover_text("Stop the capture first") } else if browsing { r.on_disabled_hover_text("A file dialog is open") } else { r.on_hover_text("Revo Scan's marker file (marker_framework.mkf in a Revo project folder) as a marker map") };
+            let r = if locked { grey_because(r, "Stop the capture first") } else if browsing { grey_because(r, "A file window is already open") } else { r.on_hover_text("Revo Scan's marker file (marker_framework.mkf in a Revo project folder) as a marker map") };
             if r.clicked() {
                 app.pick(&ui.ctx().clone(), PickPurpose::ImportMarkers);
             }
             if let Some(map) = app.marker_maps.chosen_map().cloned().filter(|m| app.marker_maps.in_library(m)) {
                 let r = kit::button(ui, "Delete Marker Map…", Button::Danger, !locked);
-                let r = if locked { r.on_disabled_hover_text("Stop the capture first") } else { r.on_hover_text("Delete the chosen map from your library; passes tracked against it keep their copy") };
+                let r = if locked { grey_because(r, "Stop the capture first") } else { r.on_hover_text("Delete the chosen map from your library; passes tracked against it keep their copy") };
                 if r.clicked() {
                     app.marker_maps.confirm_delete = Some(map.id.clone());
                 }
@@ -1274,9 +1275,9 @@ fn setup_footer(app: &ScanCraftApp, ui: &mut egui::Ui, can_start: bool, why_not:
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(btn_rect));
         let btn = kit::button(&mut child, "Reset to Defaults", Button::Ghost, !at_default && !locked);
         let btn = if locked {
-            btn.on_disabled_hover_text("Stop the capture first")
+            grey_because(btn, "Stop the capture first")
         } else if at_default {
-            btn.on_disabled_hover_text("Already the defaults")
+            grey_because(btn, "Already the defaults")
         } else {
             btn.on_hover_text(format!("Back to {} · {} tracking · {}", r.light.label(), r.tracking.label(), scan_modes::object_name(m, r.object)))
         };
@@ -1364,7 +1365,7 @@ pub fn pass_strip(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         };
         let r = kit::wide_button(ui, "Continue This Pass", Button::Normal, continue_why.is_none() && !busy);
         let r = match &continue_why {
-            Some(why) => r.on_disabled_hover_text(why.as_str()),
+            Some(why) => grey_because(r, why),
             None => r.on_hover_text(crate::ui_panels::CONTINUE_HELP),
         };
         if r.clicked() {
@@ -1373,7 +1374,7 @@ pub fn pass_strip(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         let start_why = app.start_blocked_for_new_pass(id);
         let r = kit::wide_button(ui, "New Pass, Same Settings", Button::Primary, start_why.is_none());
         let r = match &start_why {
-            Some(why) => r.on_disabled_hover_text(why.as_str()),
+            Some(why) => grey_because(r, why),
             None => r.on_hover_text("Start a new pass with this pass's settings"),
         };
         if r.clicked() {
@@ -1414,11 +1415,15 @@ fn map_strip(app: &mut ScanCraftApp, ui: &mut egui::Ui, map: &crate::app::MapRes
             }
         });
         if map.usable {
-            if kit::wide_button(ui, "Scan the Object", Button::Primary, app.start_blocked().is_none()).clicked() {
+            let why = app.start_blocked();
+            let r = kit::wide_button(ui, "Scan the Object", Button::Primary, why.is_none());
+            if why.iter().fold(r, |r, why| grey_because(r, why)).clicked() {
                 app.start_scan();
             }
         }
-        if kit::wide_button(ui, "Capture Again", Button::Normal, app.connection.is_some()).clicked() {
+        let r = kit::wide_button(ui, "Capture Again", Button::Normal, app.connection.is_some());
+        let r = if app.connection.is_some() { r } else { grey_because(r, "Connect a scanner first") };
+        if r.clicked() {
             app.capture_marker_map();
         }
         dim(ui, if map.usable { "No pass was added and no raw stream was recorded. Global Marker passes will align straight into this map's frame." } else { "Capture again and move more slowly, with more markers in view." });

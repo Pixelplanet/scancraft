@@ -580,3 +580,144 @@ fn the_strip_does_not_contradict_its_grey_continue_button() {
     let why = tooltip(&mut app, "Continue This Pass", strip);
     assert!(why.contains("The setup differs from this pass's"), "{why}");
 }
+
+// ------------------------------------------------------------------ rank 13: grey buttons
+
+type Draw = fn(&mut ScanCraftApp, &mut egui::Ui);
+
+/// Every (button, reason) that does not say its reason when the mouse rests on it.
+fn silent(app: &mut ScanCraftApp, draw: Draw, wanted: &[(&str, &str)]) -> Vec<String> {
+    wanted
+        .iter()
+        .filter_map(|(label, why)| {
+            let tip = tooltip(app, label, draw);
+            (!tip.contains(why)).then(|| format!("{label}: {why:?} missing in {tip:?}"))
+        })
+        .collect()
+}
+
+/// The dock's capture buttons, the Scan strip and Scan Setup's marker map step.
+#[test]
+fn grey_buttons_of_a_capture_say_why() {
+    let dock: Draw = |a, ui| {
+        let room = ui.max_rect();
+        crate::ui_dock::dock(a, ui, room);
+    };
+    let strip: Draw = |a, ui| crate::ui_setup::pass_strip(a, ui);
+    let mut missing = Vec::new();
+    let mut app = pop4_app();
+    app.stage = Stage::Clean;
+    app.capture = Capture::Starting;
+    missing.extend(silent(&mut app, dock, &[("Pause", "The capture is still starting"), ("Stop", "End the pass (Space)")]));
+    app.capture = Capture::Stopping;
+    missing.extend(silent(&mut app, dock, &[("Pause", "The capture is stopping"), ("Stop", "The capture is stopping")]));
+
+    let mut app = super::app();
+    app.stage = Stage::Scan;
+    let map = crate::app::MapResult { name: "Desk".into(), markers: 9, usable: true, rms_mm: None };
+    app.last_capture = Some(LastCapture { pass: None, map: Some(map) });
+    let blocked = app.start_blocked().unwrap();
+    missing.extend(silent(&mut app, strip, &[("Scan the Object", &blocked), ("Capture Again", "Connect a scanner first")]));
+    // The strip's own reasons were written but never shown.
+    add_pass(&mut app, 1, AlignState::Reference);
+    app.last_capture = Some(LastCapture { pass: Some(1), map: None });
+    missing.extend(silent(&mut app, strip, &[("Continue This Pass", "Connect a scanner first"), ("New Pass, Same Settings", "Connect a scanner first")]));
+    assert!(missing.is_empty(), "{missing:#?}");
+}
+
+/// Stop in the dock works while the capture starts, as it does in the ribbon.
+#[test]
+fn stop_in_the_dock_works_while_the_capture_starts() {
+    let mut app = pop4_app();
+    app.start_scan();
+    app.stage = Stage::Clean;
+    assert_eq!(app.capture, Capture::Starting);
+    let ctx = fonts_ctx();
+    let mut frame = |time: f64, events: Vec<egui::Event>| {
+        crate::test_frame::run_ui(&ctx, screen(time, events), |ui| {
+            let room = ui.max_rect();
+            crate::ui_dock::dock(&mut app, ui, room);
+        })
+    };
+    frame(0.0, Vec::new());
+    let out = frame(0.1, Vec::new());
+    let at = text_at(&out, "Stop").expect("the button");
+    let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    frame(0.2, vec![egui::Event::PointerMoved(at)]);
+    frame(0.3, vec![press(true)]);
+    frame(0.4, vec![press(false)]);
+    assert_ne!(app.capture, Capture::Starting, "the click stops it");
+    pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
+    app.shutdown();
+}
+
+/// Isolate Object open on a pass named by the user.
+fn isolating() -> ScanCraftApp {
+    let mut app = app();
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    app.passes[0].name = "Lid, top".into();
+    app.open_tool(Tool::IsolateObject);
+    assert!(app.object_picking.is_some(), "{}", app.status);
+    app
+}
+
+#[test]
+fn grey_buttons_of_the_tools_say_why() {
+    let mut missing = Vec::new();
+    // Fill Holes.
+    let fill: Draw = |a, ui| crate::ui_panels::tool_form_for_test(a, ui, Tool::FillHoles);
+    let mut app = with_holes();
+    app.open_tool(Tool::FillHoles);
+    app.refresh_holes();
+    app.fill_all_holes();
+    missing.extend(silent(&mut app, fill, &[("Fill all", "Every hole is filled")]));
+    app.keep_all_holes();
+    missing.extend(silent(&mut app, fill, &[("Keep all", "Every hole is kept open")]));
+    // Isolate Object.
+    let isolate: Draw = |a, ui| crate::ui_panels::tool_form_for_test(a, ui, Tool::IsolateObject);
+    let mut app = isolating();
+    missing.extend(silent(&mut app, isolate, &[("Undo Last Pick", "No picks yet")]));
+    // NEW-API-BEGIN
+    let export: Draw = |a, ui| crate::ui_panels::tool_form_for_test(a, ui, Tool::Export(ExportFormat::PlyCloud));
+    let mut app = with_results();
+    app.picker.open_for_test();
+    missing.extend(silent(&mut app, export, &[("Browse…", "A file window is already open")]));
+    // NEW-API-END
+    assert!(missing.is_empty(), "{missing:#?}");
+}
+
+#[test]
+fn grey_buttons_of_the_ai_cards_say_why() {
+    const BUSY: &str = "Another operation is running";
+    let mut missing = Vec::new();
+    let tool: Draw = |a, ui| crate::ui_ai::ai_segment_form(a, ui);
+    let scan: Draw = |a, ui| crate::ui_ai::scan_live_ai_controls(a, ui);
+    let install = "Install AI Models…";
+    let mut app = app();
+    app.ai_status.ready = false;
+    app.busy = Some("Merging".into());
+    missing.extend(silent(&mut app, tool, &[(install, BUSY)]));
+    let dialog: Draw = |a, ui| {
+        a.ai_pack_modal = true;
+        crate::ui_ai::ai_pack_modal(a, &ui.ctx().clone());
+    };
+    missing.extend(silent(&mut app, dialog, &[("Working…", BUSY), ("From folder…", BUSY), ("Recheck", BUSY)]));
+    app.busy = None;
+    app.capture = Capture::Running;
+    missing.extend(silent(&mut app, tool, &[(install, "Stop the capture first")]));
+    missing.extend(silent(&mut app, scan, &[(install, "Stop the capture first")]));
+    app.capture = Capture::Idle;
+    // The tool itself, on a pass with three keyframes.
+    app.ai_status.ready = true;
+    app.ai_status.live_models_ready = false;
+    let frames: Vec<_> = (0..3).map(|k| picture(40, k)).collect();
+    let cloud = Arc::new(PointCloud::from_points(table_and_block()));
+    app.ai_picking = Some(crate::ai_segment::AiPicking::from_pass(1, "Pass 1".into(), cloud, Transform::default(), &frames).unwrap());
+    let fast = "Fast 512 px model (quick preview)";
+    missing.extend(silent(&mut app, tool, &[("  <  ", "First keyframe"), (fast, "Download the 512 px models first"), ("Undo point", "No points on this keyframe"), ("Propagate all", "Click the object on a keyframe first")]));
+    app.ai_picking.as_mut().unwrap().selected = 2;
+    missing.extend(silent(&mut app, tool, &[("  >  ", "Last keyframe")]));
+    app.ai_picking.as_mut().unwrap().propagate_progress = Some(Default::default());
+    missing.extend(silent(&mut app, tool, &[("  <  ", "Propagating: wait or cancel")]));
+    assert!(missing.is_empty(), "{missing:#?}");
+}

@@ -1249,7 +1249,7 @@ fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     );
     kit::row(ui, "Unpack into", |ui| {
         ui.horizontal(|ui| {
-            let button = ui.add_enabled(!browsing, egui::Button::new("Browse…")).on_hover_text("Choose the folder with the Windows file browser");
+            let button = ui.add_enabled(!browsing, egui::Button::new("Browse…")).on_hover_text("Choose the folder with the Windows file browser").on_disabled_hover_text("A file window is already open");
             let w = (ui.available_width() - button.rect.width() - ui.spacing().item_spacing.x).max(40.0);
             ui.allocate_ui(vec2(w, t.control_height), |ui| kit::value_field(ui, &root.display().to_string(), true)).inner.on_hover_text(&tip);
             if button.clicked() {
@@ -1443,7 +1443,9 @@ fn isolate_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         app.remove_object_pick(i);
     }
     ui.add_space(t.space_4);
-    if kit::wide_button(ui, "Undo Last Pick", Button::Normal, can_undo).clicked() {
+    let r = kit::wide_button(ui, "Undo Last Pick", Button::Normal, can_undo);
+    let r = if can_undo { r } else { grey_because(r, "No picks yet") };
+    if r.clicked() {
         app.undo_object_pick();
     }
 }
@@ -1545,7 +1547,7 @@ fn compact(n: usize) -> String {
 fn path_field(app: &mut ScanCraftApp, ui: &mut egui::Ui, purpose: PickPurpose) {
     let browsing = app.picker.is_open();
     ui.horizontal(|ui| {
-        let button = ui.add_enabled(!browsing, egui::Button::new("Browse…")).on_hover_text("Choose with the Windows file browser");
+        let button = ui.add_enabled(!browsing, egui::Button::new("Browse…")).on_hover_text("Choose with the Windows file browser").on_disabled_hover_text("A file window is already open");
         let text = match purpose {
             PickPurpose::ExportFile => &mut app.settings.export_path,
             _ => &mut app.settings.project_path,
@@ -1653,10 +1655,14 @@ fn fill_holes_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let mut fill_all = false;
     let mut keep_all = false;
     ui.horizontal(|ui| {
-        if kit::button(ui, "Fill all", Button::Normal, fill < n).clicked() {
+        let r = kit::button(ui, "Fill all", Button::Normal, fill < n);
+        let r = if fill < n { r } else { grey_because(r, "Every hole is filled") };
+        if r.clicked() {
             fill_all = true;
         }
-        if kit::button(ui, "Keep all", Button::Normal, fill > 0).clicked() {
+        let r = kit::button(ui, "Keep all", Button::Normal, fill > 0);
+        let r = if fill > 0 { r } else { grey_because(r, "Every hole is kept open") };
+        if r.clicked() {
             keep_all = true;
         }
     });
@@ -1814,6 +1820,12 @@ fn connect_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         Some(kit::Choice::Cancel) => app.discover(),
         _ => {}
     }
+}
+
+/// The reason a grey control gives in its tooltip. A kit button is drawn grey but is not disabled
+/// for egui, which then shows only `on_hover_text`; an egui widget shows only the other one.
+pub(crate) fn grey_because(r: egui::Response, why: &str) -> egui::Response {
+    r.on_hover_text(why).on_disabled_hover_text(why)
 }
 
 /// Hover text of Continue Pass: it is for an object that has not moved.
