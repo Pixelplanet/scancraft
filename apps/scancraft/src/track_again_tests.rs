@@ -209,6 +209,112 @@ fn track_again_link_on_a_stored_marker_map_is_exactly_nothing_or_none() {
     assert!(matches!(far, Link::None { .. }), "{far:?}");
 }
 
+#[test]
+fn track_again_markers_turn_with_the_link() {
+    let t = motion(40.0, [120.0, -30.0, 55.0]);
+    let marker = |centre: Vec3, normal: Vec3| project::PassMarker {
+        centre,
+        normal: Some(normal),
+        radius_mm: Some(3.0),
+        matched: false,
+    };
+    let (c, n) = (Vec3::new(10.0, 20.0, 30.0), Vec3::new(0.6, 0.0, 0.8));
+    let mut markers = vec![marker(c, n)];
+    again::move_markers(&mut markers, &t);
+    // The point 5 mm above the sticker is still 5 mm above it.
+    let above = markers[0].centre + 5.0 * markers[0].normal.unwrap();
+    assert!(above.distance(t.transform_point3(c + 5.0 * n)) < 1e-3);
+}
+
+#[test]
+fn track_again_counts_and_notes_what_the_pass_is_now() {
+    let mut log = crate::capture::CaptureLog::default();
+    log.rows = made_up(57);
+    log.rows[44].state = "near_held".into();
+    log.rows.iter_mut().skip(45).for_each(|r| r.segment = 1);
+    let mut meta = PassMeta::new(ScanConfig::default(), None, PassStart::Moved);
+    let live = again::old_counts(&meta, &log, 9);
+    assert_eq!((live.used, live.held, live.lost), (56, 1, 0));
+    // Replaced by a run over the first session, continued since.
+    meta.tracked_again = Some(again::TrackedAgain {
+        sessions: 1,
+        frames: 77,
+        lost: 2,
+        ..Default::default()
+    });
+    let now = again::old_counts(&meta, &log, 9);
+    assert_eq!((now.used, now.lost, now.points), (77 + 12, 2, 9));
+
+    // An alignment whose RMS was not measured does not cost the note when the project is opened.
+    let q = scancraft_align::Quality {
+        rmse_mm: f32::INFINITY,
+        overlap: 0.5,
+        ..scancraft_align::Quality::NONE
+    };
+    let note = again::TrackedAgain {
+        old_quality: Some(again::quality_mark(&q)),
+        ..Default::default()
+    };
+    let text = serde_json::to_string(&note).unwrap();
+    let read: again::TrackedAgain = serde_json::from_str(&text).unwrap();
+    assert!(read == note && read.quality_is_old(Some(q)), "{text}");
+}
+
+/// A scanner's recording as over USB: packets of raw planes, not compressed.
+#[test]
+fn track_again_counts_the_frames_of_a_scanner_recording_that_cannot_be_read() {
+    let camera = "%YAML:1.0\n---\ndeviceID: \"\"\nwidth: \"1280\"\nheight: \"1024\"\npL: !!opencv-matrix\n   rows: 3\n   cols: 4\n   dt: d\n   data: [ 1484., 0., 341., 0., 0., 1484., 485., 0., 0., 0., 1., 0. ]\npR: !!opencv-matrix\n   rows: 3\n   cols: 4\n   dt: d\n   data: [ 1484., 0., 951., -176000., 0., 1484., 485., 0., 0., 0., 1., 0. ]\n";
+    let files = vec![("camparam.yaml".to_string(), camera.as_bytes().to_vec())];
+    let calibration = Arc::new(
+        scancraft_driver_revopoint::offline::calibration_from_files(&files).expect("calibration"),
+    );
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform);
+    let spec = scancraft_driver_revopoint::streams::for_config(&config, &calibration)
+        .unwrap()
+        .spec();
+    let size = spec.layout.bytes_per_pixel() * (spec.width * spec.height) as usize;
+    let packet = |size: usize| {
+        let len = size as u32 + 9;
+        let mut p = vec![0x44, 0x33, 0x22, 0x11];
+        p.extend(len.to_le_bytes());
+        p.push(0x02);
+        p.extend(len.to_le_bytes());
+        p.extend((size as u32).to_le_bytes());
+        p.resize(8 + len as usize, 7);
+        p
+    };
+    let dir = temp_dir("again-packets");
+    let mut log = crate::capture::CaptureLog::default();
+    log.calibration = files;
+    log.record.raw_main = Some("raw.bin".into());
+    // The first packet is of another format: the stream was still settling. Frames 6 and 9 are damaged,
+    // one in its header, one so that no packet starts there any more.
+    let mut lost = |damage: bool, finished: bool, decoded: usize| {
+        let mut packets = vec![packet(size / 2)];
+        packets.extend((0..10).map(|_| packet(size)));
+        if damage {
+            packets[6][13] ^= 0x40;
+            packets[9][1] ^= 0x40;
+        }
+        let bytes = packets.concat();
+        std::fs::write(dir.join("raw.bin"), &bytes).unwrap();
+        log.record.captures = vec![CaptureSegment {
+            recorded: Some(true),
+            scan_config: serde_json::to_value(&config).unwrap(),
+            stream: serde_json::json!({ "format": scancraft_driver_revopoint::offline::STREAM_FORMAT }),
+            recording: serde_json::json!({ "records_written": 11, "bytes_written": bytes.len(), "finished": finished }),
+            ..Default::default()
+        }];
+        again::unreadable_frames(&log, &dir, &[decoded], &Progress::default()).unwrap()
+    };
+    assert_eq!(lost(false, true, 10), []);
+    assert_eq!(lost(true, true, 8), [(0, 2, 11)]);
+    // Cut off by a crash: its count of records is not the last one, only what is there tells.
+    assert_eq!(lost(false, false, 10), []);
+    assert_eq!(lost(true, false, 8), [(0, 1, 10)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------- on simulator passes
 
 /// Track Again's own view of a pass: its recording, wherever it is now.
@@ -542,6 +648,119 @@ fn track_again_link_case_marker_turntable_with_an_auto_switch() {
         "rows before the switch are not compared: {:?} {:?}",
         r.old,
         r.link
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn track_again_keeps_the_motion_the_run_ended_with() {
+    let dir = temp_dir("again-motion");
+    let mut app = recording_app_motion(
+        &dir,
+        MockMotion {
+            turntable_step_rad: 1.0f32.to_radians(),
+            period_ms: 60,
+            table_markers: 26,
+            hand_turn: Some((1, 100_000)),
+            ..Default::default()
+        },
+    );
+    let config = ScanConfig {
+        color_texture: true,
+        ..plain(TrackingMode::Marker, TurntableMode::Auto)
+    };
+    let id = capture_pass(&mut app, config, 45);
+    let options = as_recorded(&app, id);
+    let i = input(&app, id, options);
+    let old = i.meta.clone();
+    let switch = i.log.record.captures[0].settings["auto_turntable_ms"]
+        .as_u64()
+        .expect("the simulator pass must switch");
+    let live = app.passes[0].layer.len();
+
+    // Pictures from before the switch lie in a frame that was thrown away.
+    let r = again::run(i, &Progress::default()).unwrap();
+    let early = r.rows.iter().filter(|r| r.device_ms <= switch).count();
+    assert!(early > 5 && r.new.thrown_away == early, "{:?}", r.new);
+    assert!(
+        !r.pictures.is_empty() && r.pictures.iter().all(|p| p.timestamp_ms > switch),
+        "switched at {switch} ms: {:?}",
+        r.pictures
+            .iter()
+            .map(|p| p.timestamp_ms)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(r.pictures[0].id, 0);
+
+    // Tracked by features: Auto needs markers, so the run has the motion the capture ended with.
+    let r = run(
+        &app,
+        id,
+        Options {
+            tracking: TrackingMode::Feature,
+            ..options
+        },
+    );
+    assert_eq!(
+        r.tracked_with[0].0.turntable_mode,
+        TurntableMode::TurntableContinuous
+    );
+    assert!(r.new.thrown_away == 0 && r.meta(&old).scan_config.turntable_mode.is_turntable());
+
+    // A capture that ended without a switch stays handheld, as it was.
+    let mut i = input(&app, id, options);
+    let undecided = |s: &mut CaptureSegment| {
+        s.settings
+            .as_object_mut()
+            .unwrap()
+            .remove("auto_turntable_ms");
+        s.scan_config["turntable_mode"] = "HandheldFreeform".into();
+    };
+    undecided(&mut i.log.record.captures[0]);
+    i.meta.scan_config.turntable_mode = TurntableMode::HandheldFreeform;
+    let handheld = i.meta.clone();
+    let r = again::run(i, &Progress::default()).unwrap();
+    assert!(
+        r.new.thrown_away == 0
+            && r.meta(&handheld).scan_config.turntable_mode == TurntableMode::HandheldFreeform
+    );
+
+    // A crash before the record named the switch: the run finds the turntable, and the pass says so.
+    recorded(&app, id);
+    let staging = app.project.staging.clone().unwrap();
+    let captures = dir.join("work/captures");
+    let left = captures.join(format!("{}-1", dead_pid()));
+    assert!((0..20).any(|_| copy_tree(&staging, &left)));
+    release(&mut app);
+    app.disconnect();
+    app.close_active_tab();
+    drop(app);
+    let file = left.join("pass-1/capture.json");
+    let mut record: CaptureRecord = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    undecided(&mut record.captures[0]);
+    record.captures[0].ended_utc = None;
+    record.scan_config["turntable_mode"] = "HandheldFreeform".into();
+    std::fs::write(&file, serde_json::to_vec(&record).unwrap()).unwrap();
+    let mut app = next_app(&dir);
+    app.check_leftovers();
+    app.recover_orphan_captures();
+    wait_for_jobs(&mut app, JOB);
+    let p = app.passes.first().expect("recovered");
+    println!(
+        "crashed before the switch was written: {} points, {live} live; {}",
+        p.layer.len(),
+        app.status
+    );
+    assert_eq!(
+        (p.meta.scan_config.turntable_mode, p.meta.track_basis),
+        (
+            TurntableMode::TurntableContinuous,
+            Some(scancraft_io::live_mask::TrackBasis::Object)
+        )
+    );
+    assert!(
+        p.layer.len() < live * 11 / 10,
+        "the turning part was scanned as if it stood still"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1018,6 +1237,27 @@ fn track_again_holds_and_leaves_out_what_the_live_scan_did_and_reads_what_a_bad_
     i.log.record.settings["colour_geometry_version"] = 250.into();
     again::run(i, &quiet).unwrap();
 
+    // Laser lines on a dark part: captured with the line rule, which a new pass does not get today.
+    let mut i = input(&app, id, options);
+    let dark = ScanConfig {
+        light: LightSource::CrossLines,
+        object: scancraft_driver::ObjectType::Dark,
+        ..plain(TrackingMode::Marker, TurntableMode::HandheldFreeform)
+    };
+    i.log.record.scan_config = serde_json::to_value(&dark).unwrap();
+    i.log.record.captures[0].scan_config = serde_json::to_value(&dark).unwrap();
+    i.log.record.captures[0].settings["marker_line_pieces"] =
+        scancraft_pipeline::marker_line_pieces_record(&dark, true);
+    i.meta.scan_config = dark.clone();
+    i.meta.marker_line_pieces = true;
+    i.options = Options::recorded(&dark);
+    let old = i.meta.clone();
+    let r = again::run(i, &quiet).unwrap();
+    assert!(
+        !r.tracked_with[0].1 && !r.meta(&old).marker_line_pieces,
+        "today's laser line rule"
+    );
+
     // Frames before the first place wait, they are not lost.
     let mut rows = made_up(5);
     rows[0].state = "idle".into();
@@ -1080,6 +1320,32 @@ fn track_again_holds_and_leaves_out_what_the_live_scan_did_and_reads_what_a_bad_
         "{:?}",
         r.keep_only
     );
+    // The old form of a recording, not compressed: a frame that cannot be read leaves no error, only
+    // fewer frames than were written. (The simulator's reader stops there; a scanner's goes on.)
+    let records = scancraft_driver::recording::container::unpack(&bytes)
+        .unwrap()
+        .into_owned();
+    let magic: [u8; 4] = records[..4].try_into().unwrap();
+    let starts: Vec<usize> = (0..records.len() - 4)
+        .filter(|&at| records[at..at + 4] == magic)
+        .collect();
+    let mut broken = records.clone();
+    broken[starts[starts.len() - 3]] ^= 0x5a;
+    for (content, lost) in [(&records, 0), (&broken, 3)] {
+        std::fs::write(&file, content).unwrap();
+        let mut i = input(&app, id, options);
+        i.log.record.captures[0].recording["bytes_written"] = content.len().into();
+        let r = again::run(i, &quiet).unwrap();
+        println!("not compressed: {} frames, {:?}", r.decoded, r.keep_only);
+        assert_eq!(r.decoded, all.decoded - lost);
+        let said = format!("{lost} of {} recorded frames cannot be read", all.decoded);
+        assert!(
+            r.keep_only.len() == (lost > 0) as usize
+                && r.keep_only.iter().all(|k| k.contains(&said)),
+            "{:?}",
+            r.keep_only
+        );
+    }
     std::fs::write(&file, &bytes).unwrap();
     for (change, reason) in [
         (
@@ -1397,14 +1663,20 @@ fn track_again_tracks_a_marker_recording_by_features_and_by_colour() {
         same.new.points
     );
     let window = again::recorded_window(&capture_of(&app, id).lock().unwrap().record);
-    let r = run(
-        &app,
-        id,
-        Options {
-            window: Some((window.0, 280.0)),
-            ..recorded
-        },
-    );
+    let old = own_points(&app, id);
+    app.open_track_again(id);
+    app.track_again.as_mut().unwrap().window.1 = 280.0;
+    app.run_track_again();
+    wait_for_jobs(&mut app, JOB);
+    let card = card_texts(&mut app);
+    let r = &app
+        .track_again
+        .as_ref()
+        .unwrap()
+        .proposal
+        .as_ref()
+        .unwrap()
+        .result;
     assert!(
         r.new.points < same.new.points,
         "{} points to 280 mm, {} to {} mm",
@@ -1412,6 +1684,24 @@ fn track_again_tracks_a_marker_recording_by_features_and_by_colour() {
         same.new.points,
         window.1
     );
+    // The surface beyond it is gone, and the card says how much: the same as counted one by one here
+    // (every 20th point).
+    let (new, c) = (positions(&r.points), r.coverage.unwrap());
+    let some: Vec<Vec3> = old.iter().step_by(20).copied().collect();
+    let gone = some
+        .iter()
+        .filter(|p| new.iter().all(|q| q.distance(**p) > 2.0))
+        .count();
+    println!("near half: {c:?}, {gone} of {} counted here", some.len());
+    assert_eq!(again::without_neighbour(&some, &new, 2.0), gone);
+    assert!(gone > some.len() / 100 && c.old_points == old.len());
+    assert!((c.share() - gone as f32 / some.len() as f32).abs() < 0.02);
+    assert!(
+        card.contains(&format!("{:.1} %", c.share() * 100.0))
+            && card.contains("Part of the old surface is missing"),
+        "{card}"
+    );
+    app.reject_tracked();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1669,6 +1959,7 @@ fn track_again_changes_nothing_until_decided_and_replace_can_be_undone_saved_and
     app.run_track_again();
     wait_for_jobs(&mut app, JOB);
     assert_eq!(app.replace_blocked(), None);
+    let kept = card_texts(&mut app);
     let capture = app.passes[0].meta.capture.clone().unwrap();
     app.replace_with_tracked();
     let after = state(&app);
@@ -1681,6 +1972,14 @@ fn track_again_changes_nothing_until_decided_and_replace_can_be_undone_saved_and
     assert!(
         note.kept_markers && !app.passes[0].markers.is_empty(),
         "tracked by features: the old markers stay for Make Solid"
+    );
+    assert!(
+        kept.contains("old ones stay")
+            && app
+                .status
+                .contains("its markers are those of the old result"),
+        "{}",
+        app.status
     );
     app.undo();
     assert_eq!(state(&app), before, "Undo");
@@ -1853,6 +2152,17 @@ fn track_again_on_a_cleaned_placed_pass_keeps_its_place_and_drops_what_was_made_
     p.meta.object_set = true;
     p.layer = CloudLayer::from_capture(kept.clone(), &p.rgb_keyframes, place, g);
     p.edit = Some(Arc::new(PointCloud::from_points(kept.clone())));
+    let labels = crate::isolation::ObjectMask {
+        key: 1,
+        object: vec![true; kept.len()],
+        support: None,
+        kept: kept.len(),
+        fallback: false,
+        unsure: None,
+        kf_key: None,
+        positions: None,
+    };
+    p.mask = crate::isolation::cache_with(Some(Arc::new(labels)), None, true);
     let g = app.generation();
     app.merged = Some(crate::model::MergedLayer::new(
         PointCloud::from_points(kept.clone()),
@@ -1898,6 +2208,10 @@ fn track_again_on_a_cleaned_placed_pass_keeps_its_place_and_drops_what_was_made_
     );
     assert!(
         p.edit.is_none() && !p.meta.object_set && p.meta.table_cut.is_none() && !p.is_cleaned()
+    );
+    assert!(
+        crate::isolation::cached(&p.mask).is_none(),
+        "the object was found on the old points"
     );
     assert!(
         app.merged.is_none() && app.mesh.is_none(),
@@ -2318,6 +2632,75 @@ fn track_again_recovers_never_saved_recordings_and_never_deletes_the_others() {
     assert_eq!(content(&old), rest);
     app.check_leftovers();
     assert_eq!(app.orphan_captures.len(), 1, "offered again");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn track_again_says_what_was_recovered_from_all_folders() {
+    let dir = temp_dir("again-recover-folders");
+    let mut app = recording_app_motion(
+        &dir,
+        MockMotion {
+            period_ms: 60,
+            ..Default::default()
+        },
+    );
+    let id = capture_pass(
+        &mut app,
+        plain(TrackingMode::Feature, TurntableMode::HandheldFreeform),
+        15,
+    );
+    recorded(&app, id);
+    let staging = app.project.staging.clone().unwrap();
+    let left = [1, 2, 3].map(|n| dir.join(format!("work/captures/{}-{n}", dead_pid())));
+    for to in &left {
+        assert!((0..20).any(|_| copy_tree(&staging, to)));
+    }
+    release(&mut app);
+    app.disconnect();
+    app.close_active_tab();
+    drop(app);
+    std::fs::write(left[2].join("pass-1/raw.bin"), b"nothing that can be read").unwrap();
+    let recover = |app: &mut ScanCraftApp, folders: &[&std::path::PathBuf]| {
+        app.check_leftovers();
+        app.orphan_captures = folders
+            .iter()
+            .map(|f| {
+                app.orphan_captures
+                    .iter()
+                    .find(|(d, _)| d == *f)
+                    .expect("offered")
+                    .clone()
+            })
+            .collect();
+        app.recover_orphan_captures();
+    };
+
+    // Cancelled in the second folder: the first one's pass is there, in a tab of its own.
+    let mut app = next_app(&dir);
+    recover(&mut app, &[&left[0], &left[1]]);
+    pump(&mut app, JOB, "the second folder", &|a| {
+        a.tabs.len() == 3 && a.track_again_run().is_some()
+    });
+    app.cancel_track_again();
+    wait_for_jobs(&mut app, JOB);
+    assert!(
+        app.status.starts_with("Cancelled: 1 recovered") && app.tabs.len() == 2,
+        "{}",
+        app.status
+    );
+    assert!(!left[0].exists() && left[1].exists());
+
+    // The last folder gives nothing: what the one before gave is still said.
+    let mut app = next_app(&dir);
+    recover(&mut app, &[&left[1], &left[2]]);
+    wait_for_jobs(&mut app, JOB);
+    assert!(
+        app.status.starts_with("Recovered 1 pass ·") && app.status.contains("pass-1: "),
+        "{}",
+        app.status
+    );
+    assert!(app.tabs.len() == 2 && left[2].exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

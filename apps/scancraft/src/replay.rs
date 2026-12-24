@@ -218,9 +218,16 @@ pub struct PassReplay {
     /// Session and device time (included) up to which this run threw its frames away, because Auto
     /// motion found the turntable there.
     pub auto_switched: Vec<(u32, u64)>,
+    /// The motion the last session ended with: Auto resolved as this run decided it.
+    pub motion: Option<scancraft_driver::TurntableMode>,
+    /// Frames decoded, by session (0 without a recording).
+    pub session_decoded: Vec<usize>,
     /// The settings each session was decoded with.
     #[cfg(test)]
     pub decoded_with: Vec<ScanConfig>,
+    /// The settings and the laser line rule each session was tracked with.
+    #[cfg(test)]
+    pub tracked_with: Vec<(ScanConfig, bool)>,
     /// Per-row registration gates and successful second-frame relocations for the audit.
     #[cfg(test)]
     registration_audit: Vec<(usize, bool)>,
@@ -253,6 +260,18 @@ fn read_all(mut r: Box<dyn std::io::Read>, keep: bool) -> Result<(Vec<u8>, Optio
         Ok(_) => Ok((v, None)),
         Err(e) if keep => Ok((v, Some(e.to_string()))),
         Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Keeps why reading failed: the scanner's decoder takes a damaged colour recording for its end.
+struct Noted {
+    inner: Box<dyn std::io::Read>,
+    why: std::rc::Rc<std::cell::RefCell<Option<String>>>,
+}
+
+impl std::io::Read for Noted {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf).inspect_err(|e| *self.why.borrow_mut() = Some(e.to_string()))
     }
 }
 
@@ -528,8 +547,10 @@ pub(crate) fn replay_log(
     let mut skipped: std::collections::BTreeMap<&'static str, usize> = std::collections::BTreeMap::new();
     let mut damaged: Vec<(usize, String)> = Vec::new();
     let mut auto_switched: Vec<(u32, u64)> = Vec::new();
+    let mut motion = None;
+    let mut session_decoded = vec![0usize; spans.len()];
     #[cfg(test)]
-    let mut decoded_with = Vec::new();
+    let (mut decoded_with, mut tracked_with) = (Vec::new(), Vec::new());
     let mut pictures: Vec<scancraft_color::RgbKeyframe> = Vec::new();
     let mut markers: Vec<crate::project::PassMarker> = Vec::new();
     // For the progress: the bytes of every session's recording, read so far.
@@ -681,6 +702,8 @@ pub(crate) fn replay_log(
             change(&mut config);
         }
         let mut pipeline = scancraft_pipeline::pipeline_with(&config, min_mm, max_mm, &options)?;
+        #[cfg(test)]
+        tracked_with.push((config.clone(), options.marker_line_pieces));
         // Optional serial-stage benchmark. Preparation still runs on this
         // thread, outside the live worker's processing interval. Report its
         // time separately so this cannot be mistaken for throughput.
@@ -748,6 +771,7 @@ pub(crate) fn replay_log(
                 }
             }
             decoded += 1;
+            session_decoded[seg] += 1;
             if let FrameAction::Skip(why) = action {
                 *skipped.entry(why).or_default() += 1;
                 return true;
@@ -1001,11 +1025,16 @@ pub(crate) fn replay_log(
             }
             scancraft_driver_revopoint::offline::STREAM_FORMAT => {
                 let calibration = Arc::new(scancraft_driver_revopoint::offline::calibration_from_files(&log.calibration)?);
+                let colour_error = std::rc::Rc::new(std::cell::RefCell::new(None));
+                let rgb_reader = rgb_reader.map(|inner| Noted { inner, why: colour_error.clone() });
                 match scancraft_driver_revopoint::offline::decode_recording_paired(&recorded_config, calibration, main_reader, rgb_reader, &pairing, &mut each) {
                     Err(e) if tuning.keep_readable => damaged.push((seg, e)),
                     other => {
                         other?;
                     }
+                }
+                if tuning.keep_readable {
+                    damaged.extend(colour_error.take().map(|e| (seg, format!("the colour recording: {e}"))));
                 }
             }
             other => return Err(format!("pass {id}: recorded stream format {other} is not known to this version")),
@@ -1014,6 +1043,11 @@ pub(crate) fn replay_log(
             return Err(CANCELLED.into());
         }
         bytes_before += main_bytes;
+        motion = Some(match config.turntable_mode {
+            scancraft_driver::TurntableMode::Auto if pipeline.selects_volume() => scancraft_driver::TurntableMode::TurntableContinuous,
+            scancraft_driver::TurntableMode::Auto => scancraft_driver::TurntableMode::HandheldFreeform,
+            resolved => resolved,
+        });
         // Same ending as the live pass (`worker::flush_late_fusion`); a replay's `Given` / `Online`
         // planes never write.
         if pipeline.flush_deferred(&mut tracker) {
@@ -1058,9 +1092,11 @@ pub(crate) fn replay_log(
         .collect();
     session_frames.resize(spans.len(), tracker.keyframes().len());
     Ok(PassReplay {
-        rows, tracker, decoded, missing, comparison, ai_masked_sessions, color_logged, color_by_rule, session_frames, markers, pictures, skipped, damaged, auto_switched,
+        rows, tracker, decoded, missing, comparison, ai_masked_sessions, color_logged, color_by_rule, session_frames, markers, pictures, skipped, damaged, auto_switched, motion, session_decoded,
         #[cfg(test)]
         decoded_with,
+        #[cfg(test)]
+        tracked_with,
         #[cfg(test)]
         registration_audit,
         #[cfg(test)]

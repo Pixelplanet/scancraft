@@ -201,7 +201,8 @@ fn options(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     };
     let t = Tokens::get();
     kit::section_heading(ui, "Recorded");
-    let used = card.live.used + card.live.lost + card.live.waited + card.live.thrown_away;
+    let used =
+        card.live.used + card.live.lost + card.live.waited + card.live.thrown_away + card.live.held;
     // A crash recording has no count of the frames received.
     let received = (card.received as usize).max(used);
     kit::row(ui, "Frames", |ui| kit::value_text(ui, &format!("{} of {} looked at live", thousands(used), thousands(received)), false)).on_hover_text("The live scan leaves out frames when the computer cannot keep up. Track Again looks at every recorded one.");
@@ -344,6 +345,22 @@ fn comparison(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> Option<Press> {
             "Frames before the first one with a place, for example until enough markers were seen.",
         );
     }
+    if r.old.thrown_away + r.new.thrown_away > 0 {
+        let text = format!(
+            "{} → {}",
+            thousands(r.old.thrown_away),
+            thousands(r.new.thrown_away)
+        );
+        kit::row(ui, "Started over", |ui| kit::value_text(ui, &text, false)).on_hover_text(
+            "Frames before Auto found the turntable. The capture starts over there, so they are not used.",
+        );
+    }
+    if r.old.held + r.new.held > 0 {
+        let text = format!("{} → {}", thousands(r.old.held), thousands(r.new.held));
+        kit::row(ui, "Too near", |ui| kit::value_text(ui, &text, false)).on_hover_text(
+            "Frames held for being too near: followed, but not added to the surface.",
+        );
+    }
     pair(
         ui,
         "Points",
@@ -405,6 +422,17 @@ fn comparison(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> Option<Press> {
                 t.warning,
             );
         }
+    }
+    let old_markers = app
+        .passes
+        .iter()
+        .find(|p| p.id == card.pass)
+        .map_or(0, |p| p.markers.len());
+    if linked && r.markers.is_empty() && old_markers > 0 {
+        kit::note(
+            ui,
+            &format!("The new result has no markers of its own: the {old_markers} old ones stay."),
+        );
     }
     if let Some(why) = &replace {
         kit::status_line(ui, why, t.warning);

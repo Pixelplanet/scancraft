@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 
 use glam::{Quat, Vec3};
 use scancraft_core::Transform;
-use scancraft_driver::{AccuracyPreset, LightSource, ScanConfig, TrackingMode};
+use scancraft_driver::{AccuracyPreset, LightSource, ScanConfig, TrackingMode, TurntableMode};
 use scancraft_io::capture::{CaptureRecord, CaptureSegment, TrackRow};
+use scancraft_io::live_mask::TrackBasis;
 use scancraft_slam::{Keyframe, Tracker};
 
 use crate::capture::CaptureLog;
@@ -496,6 +497,102 @@ pub fn check_recordings(record: &CaptureRecord, pass_dir: &Path) -> Recordings {
     out
 }
 
+/// The packets of a scanner's recording and how many of them no frame can be read from. Those before
+/// the first readable one do not count: the stream was still settling, and the live scan could not
+/// read them either.
+fn count_packets(
+    config: &ScanConfig,
+    calibration: &std::sync::Arc<scancraft_driver_revopoint::DeviceCalibration>,
+    mut recording: impl std::io::Read,
+    progress: &Progress,
+) -> Result<(u64, u64), String> {
+    use scancraft_driver_revopoint::{FrameDecoder, PacketParser};
+    let spec = scancraft_driver_revopoint::streams::for_config(config, calibration)
+        .map_err(|e| e.to_string())?
+        .spec();
+    let mut decoder = FrameDecoder::new(spec.layout, spec.width, spec.height);
+    let mut parser = PacketParser::default();
+    let mut buf = vec![0u8; 4 << 20];
+    let (mut packets, mut bad, mut good) = (0, 0, false);
+    // A damaged chunk ends it: the run has said so already.
+    while let Ok(n @ 1..) = recording.read(&mut buf) {
+        parser.push(&buf[..n]);
+        while let Some(packet) = parser.next_packet() {
+            if progress.cancelled() {
+                return Err(crate::replay::CANCELLED.into());
+            }
+            packets += 1;
+            match decoder.decode(&packet) {
+                Ok(_) => good = true,
+                Err(_) => bad += good as u64,
+            }
+        }
+    }
+    Ok((packets, bad))
+}
+
+/// Sessions with recorded frames that cannot be read: (session, frames, of how many). The decoders
+/// pass over them with a line in the log. `decoded`: the frames the run got from each session. Only
+/// a session with fewer frames than records is read a second time (the scanner's first frames, for
+/// one, may hold no depth yet). Changed pixels in a frame that still reads do not show: a recording
+/// has no checksums.
+pub fn unreadable_frames(
+    log: &CaptureLog,
+    pass_dir: &Path,
+    decoded: &[usize],
+    progress: &Progress,
+) -> Result<Vec<(usize, u64, u64)>, String> {
+    let spans = crate::replay::session_spans(&log.record, pass_dir);
+    let configs = session_configs(&log.record);
+    let mut out = Vec::new();
+    for (i, (main, _)) in spans.iter().enumerate() {
+        let (Some((path, from, to)), Some(s)) = (main, log.record.captures.get(i)) else {
+            continue;
+        };
+        let got = decoded.get(i).copied().unwrap_or(0) as u64;
+        // The count of a recording that was cut off is older than its last frames.
+        let written = (s.recording.get("finished").and_then(|f| f.as_bool()) == Some(true))
+            .then(|| s.recording.get("records_written")?.as_u64())
+            .flatten();
+        if written.is_some_and(|w| got >= w) {
+            continue;
+        }
+        let format = s.stream.get("format").and_then(|f| f.as_str());
+        let (packets, bad) = if format == Some(scancraft_driver::mock::MOCK_STREAM_FORMAT) {
+            (got, 0)
+        } else {
+            let Some(config) = configs.get(i) else {
+                continue;
+            };
+            let calibration = std::sync::Arc::new(
+                scancraft_driver_revopoint::offline::calibration_from_files(&log.calibration)?,
+            );
+            let recording = scancraft_driver::recording::open_span(path, *from, to - from)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            count_packets(config, &calibration, recording, progress)?
+        };
+        let of = written.unwrap_or(packets).max(packets);
+        let lost = bad + of - packets;
+        if lost > 0 {
+            out.push((i, lost, of));
+        }
+    }
+    Ok(out)
+}
+
+/// Sessions of a crash recording that were started with Auto motion: the record was written before
+/// the capture ended and does not know whether Auto found a turntable later, so the run decides. (A
+/// capture that ended and names no switch had none.)
+fn undecided_motion(record: &mut CaptureRecord) {
+    for s in &mut record.captures {
+        let auto = s.settings.get("auto_motion").and_then(|a| a.as_bool()) == Some(true);
+        if auto && s.ended_utc.is_none() && auto_switch_ms(s).is_none() && s.scan_config.is_object()
+        {
+            s.scan_config["turntable_mode"] = "Auto".into();
+        }
+    }
+}
+
 // ---------------------------------------------------------------------- frames to leave out or hold
 
 pub const IN_PAUSE: &str = "recorded while paused";
@@ -618,6 +715,8 @@ pub struct Counts {
     pub waited: usize,
     /// Tracked before Auto motion started the capture over.
     pub thrown_away: usize,
+    /// Followed only, the scanner being too near.
+    pub held: usize,
     pub points: usize,
 }
 
@@ -634,12 +733,32 @@ impl Counts {
                 c.used += 1;
             } else if r.state == "idle" {
                 c.waited += 1;
-            } else if r.state != "near_held" {
+            } else if r.state == "near_held" {
+                c.held += 1;
+            } else {
                 c.lost += 1;
             }
         }
         c
     }
+}
+
+/// The frames of the pass as it is now: of the run that made it, when Track Again did, and of the live
+/// sessions since.
+pub fn old_counts(meta: &PassMeta, log: &CaptureLog, points: usize) -> Counts {
+    let Some(again) = meta.tracked_again.as_ref().filter(|t| t.sessions > 0) else {
+        return Counts::of(&log.record, &log.rows, points);
+    };
+    let since: Vec<TrackRow> = log
+        .rows
+        .iter()
+        .filter(|r| r.segment >= again.sessions)
+        .cloned()
+        .collect();
+    let mut c = Counts::of(&log.record, &since, points);
+    c.used += again.frames as usize;
+    c.lost += again.lost as usize;
+    c
 }
 
 /// How much of the old surface the new one covers.
@@ -676,7 +795,13 @@ pub struct TrackResult {
     pub processed: usize,
     pub skipped: std::collections::BTreeMap<&'static str, usize>,
     pub coverage: Option<Coverage>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub recordings: Recordings,
+    /// The motion the run ended with, and whether it found the turntable itself (Auto).
+    pub motion: Option<TurntableMode>,
+    pub found_turntable: bool,
+    /// Capture sessions of the recording.
+    pub sessions: u32,
     /// Why the old pass cannot be replaced by this (empty: it can).
     pub keep_only: Vec<String>,
     /// The new run's own log, in its own frame.
@@ -687,16 +812,30 @@ pub struct TrackResult {
     pub own_points: Vec<scancraft_core::Point3D>,
     #[cfg(test)]
     pub decoded_with: Vec<ScanConfig>,
+    #[cfg(test)]
+    pub tracked_with: Vec<(ScanConfig, bool)>,
 }
 
 impl TrackResult {
     /// The new pass's settings: they must describe this run, because opening the project makes the
     /// tracker again from them.
     pub fn meta(&self, old: &PassMeta) -> PassMeta {
-        let config = self.options.config(&old.scan_config);
+        let mut config = self.options.config(&old.scan_config);
+        config.turntable_mode = self.motion.unwrap_or(config.turntable_mode);
+        // The model is on the turntable, as after a switch while capturing, or no longer is.
+        let track_basis = if self.found_turntable {
+            Some(TrackBasis::Object)
+        } else if old.scan_config.turntable_mode.is_turntable()
+            && !config.turntable_mode.is_turntable()
+        {
+            None
+        } else {
+            old.track_basis
+        };
         let fresh = PassMeta::new(config.clone(), old.device.clone(), old.start);
         PassMeta {
             scan_config: config,
+            track_basis,
             dense_marker_fusion: fresh.dense_marker_fusion,
             marker_line_pieces: fresh.marker_line_pieces,
             table_cut: None,
@@ -719,22 +858,25 @@ fn sessions(list: &[usize]) -> String {
 pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> {
     let RunInput {
         id,
-        log,
+        mut log,
         pass_dir,
         meta,
         options,
         old,
         unlinked,
     } = input;
-    let record = &log.record;
-    let recordings = check_recordings(record, &pass_dir);
-    let gaps = LiveGaps::of(&log);
-    let configs = session_configs(record);
+    let configs = session_configs(&log.record);
     // Sessions captured in modes that no single one can stand in for keep their own.
     let one_for_all = configs
         .iter()
         .all(|c| session_tracking(c, true).contains(&options.tracking));
     let as_recorded = !one_for_all || configs.iter().all(|c| c.tracking == options.tracking);
+    if as_recorded {
+        undecided_motion(&mut log.record);
+    }
+    let record = &log.record;
+    let recordings = check_recordings(record, &pass_dir);
+    let gaps = LiveGaps::of(&log);
     let change = |c: &mut ScanConfig| {
         if one_for_all {
             c.tracking = options.tracking;
@@ -774,6 +916,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
     let map = meta.marker_map.as_ref().map(|m| &m.map);
     let started = std::time::Instant::now();
     let r = crate::replay::replay_log(&log, &pass_dir, id, map, ReplayFrames::All, &tuning)?;
+    let unreadable = unreadable_frames(&log, &pass_dir, &r.session_decoded, progress)?;
     let frames_s = started.elapsed().as_secs_f32();
     progress.building.store(true, Relaxed);
     let started = std::time::Instant::now();
@@ -875,6 +1018,12 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
             sessions(&[*i])
         ));
     }
+    for (i, lost, of) in unreadable {
+        keep_only.push(format!(
+            "{}: {lost} of {of} recorded frames cannot be read (the recording is damaged)",
+            sessions(&[i])
+        ));
+    }
     if !r.ai_masked_sessions.is_empty() {
         keep_only.push(format!("{} ran with the live object mask, which was not recorded: the background is in the new result", sessions(&r.ai_masked_sessions)));
     }
@@ -888,7 +1037,8 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
     }
     Ok(TrackResult {
         options,
-        old: Counts::of(record, &log.rows, old_points.len()),
+        old: old_counts(&meta, &log, old_points.len()),
+        sessions: record.captures.len() as u32,
         new: Counts {
             thrown_away: r.rows.len() - kept.len(),
             ..Counts::of(&CaptureRecord::default(), &kept, points.len())
@@ -903,12 +1053,16 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         skipped: r.skipped,
         coverage,
         recordings,
+        motion: r.motion,
+        found_turntable: !r.auto_switched.is_empty(),
         keep_only,
         rows: r.rows,
         #[cfg(test)]
         own_points,
         #[cfg(test)]
         decoded_with: r.decoded_with,
+        #[cfg(test)]
+        tracked_with: r.tracked_with,
     })
 }
 
@@ -964,6 +1118,8 @@ pub struct TrackedAgain {
     pub detail: String,
     /// Near and far limit, mm, when they were changed.
     pub window: Option<(f32, f32)>,
+    /// Capture sessions this run covered; later ones were continued live.
+    pub sessions: u32,
     pub frames_before: u64,
     pub frames: u64,
     pub points_before: u64,
@@ -980,14 +1136,21 @@ pub struct TrackedAgain {
     /// The markers are the old pass's: this run tracked without markers.
     pub kept_markers: bool,
     /// The alignment's quality (RMS mm, overlap) was measured on the surface before this one.
-    pub old_quality: Option<(f32, f32)>,
+    /// No RMS: it was not measured.
+    pub old_quality: Option<(Option<f32>, f32)>,
+}
+
+/// The part of an alignment's quality that tells whether it is still the one measured before (an RMS
+/// that was not measured is infinite, which a project file cannot hold).
+pub fn quality_mark(q: &scancraft_align::Quality) -> (Option<f32>, f32) {
+    (q.rmse_mm.is_finite().then_some(q.rmse_mm), q.overlap)
 }
 
 impl TrackedAgain {
     /// The pass's alignment quality is still the one measured on the old surface (a new alignment
     /// measures another).
     pub fn quality_is_old(&self, q: Option<scancraft_align::Quality>) -> bool {
-        self.old_quality.is_some() && q.map(|q| (q.rmse_mm, q.overlap)) == self.old_quality
+        self.old_quality.is_some() && q.as_ref().map(quality_mark) == self.old_quality
     }
 
     /// What was done, for the inspector's tooltip.

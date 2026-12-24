@@ -537,7 +537,7 @@ impl ScanCraftApp {
         let mut meta = r.meta(&p.meta);
         let kept_markers = r.markers.is_empty() && !p.markers.is_empty() && had_points;
         meta.tracked_again = Some(TrackedAgain {
-            old_quality: meta.alignment.quality().map(|q| (q.rmse_mm, q.overlap)),
+            old_quality: meta.alignment.quality().as_ref().map(again::quality_mark),
             ..note(&r, kept_markers)
         });
         if !had_points && first {
@@ -564,7 +564,8 @@ impl ScanCraftApp {
         } else {
             ""
         };
-        self.say(Tone::Success, format!("Replaced {name} with the new result{cleaning} · Undo brings the old one back until the project is closed"));
+        let markers = if kept_markers { OLD_MARKERS } else { "" };
+        self.say(Tone::Success, format!("Replaced {name} with the new result{cleaning}{markers} · Undo brings the old one back until the project is closed"));
     }
 
     /// The new result becomes a pass of its own beside the old one.
@@ -607,7 +608,7 @@ impl ScanCraftApp {
             other => (old.meta.transform, other),
         };
         if let Some(again) = &mut meta.tracked_again {
-            again.old_quality = meta.alignment.quality().map(|q| (q.rmse_mm, q.overlap));
+            again.old_quality = meta.alignment.quality().as_ref().map(again::quality_mark);
         }
         let markers = if kept_markers {
             old.markers.clone()
@@ -646,10 +647,12 @@ impl ScanCraftApp {
             },
         );
         self.selection = Some(Node::Pass(new_id));
-        let place = if linked {
-            ""
-        } else {
+        let place = if !linked {
             " · Not aligned: place it on the Align stage"
+        } else if kept_markers {
+            OLD_MARKERS
+        } else {
+            ""
         };
         self.say(
             Tone::Success,
@@ -676,6 +679,9 @@ impl ScanCraftApp {
         self.next_pass_id - 1
     }
 }
+
+/// Said when a run without marker tracking leaves the pass its markers.
+const OLD_MARKERS: &str = " · its markers are those of the old result";
 
 const OLD_COLOUR: [u8; 3] = [226, 140, 60];
 const NEW_COLOUR: [u8; 3] = [70, 150, 225];
@@ -704,6 +710,7 @@ fn note(r: &TrackResult, kept_markers: bool) -> TrackedAgain {
         tracking: r.options.tracking.label().into(),
         detail: r.options.accuracy.label().into(),
         window: r.options.window,
+        sessions: r.sessions,
         frames_before: r.old.used as u64,
         frames: r.new.used as u64,
         points_before: r.old.points as u64,
@@ -827,7 +834,17 @@ pub struct Recovery {
     pub total: usize,
     /// Further folders of never-saved projects.
     folders: std::collections::VecDeque<PathBuf>,
+    /// Passes of this folder recovered so far.
     recovered: Vec<u32>,
+    tally: RecoveryTally,
+}
+
+/// What a recovery has come to, over all its folders.
+#[derive(Default)]
+struct RecoveryTally {
+    recovered: usize,
+    /// Folders with a recovered pass (each a tab of its own).
+    tabs: usize,
     failed: Vec<String>,
     notes: Vec<String>,
 }
@@ -890,7 +907,12 @@ impl ScanCraftApp {
         let Some(dir) = self.project.store.data_dir().filter(|_| !ids.is_empty()) else {
             return;
         };
-        self.start_recovery(Source::Project(dir), ids, Default::default());
+        self.start_recovery(
+            Source::Project(dir),
+            ids,
+            Default::default(),
+            Default::default(),
+        );
     }
 
     /// Recover of the question at start: every folder a crash left becomes an unsaved project in a
@@ -906,14 +928,13 @@ impl ScanCraftApp {
                 .into_iter()
                 .map(|(d, _)| d)
                 .collect();
-        self.next_left_folder(folders, Vec::new(), Vec::new());
+        self.next_left_folder(folders, RecoveryTally::default());
     }
 
     fn next_left_folder(
         &mut self,
         mut folders: std::collections::VecDeque<PathBuf>,
-        mut failed: Vec<String>,
-        notes: Vec<String>,
+        mut tally: RecoveryTally,
     ) {
         while let Some(old) = folders.pop_front() {
             let ids = recorded_passes(&old);
@@ -922,7 +943,7 @@ impl ScanCraftApp {
             };
             let now = own_folder(captures);
             if let Err(e) = std::fs::rename(&old, &now) {
-                failed.push(format!(
+                tally.failed.push(format!(
                     "{} is in use and stays where it is ({e})",
                     old.display()
                 ));
@@ -930,7 +951,7 @@ impl ScanCraftApp {
             }
             if !self.add_empty_tab() {
                 let _ = std::fs::rename(&now, &old);
-                failed.push(format!(
+                tally.failed.push(format!(
                     "{} waits: {}",
                     old.display(),
                     self.tabs_held().unwrap_or("no new tab")
@@ -939,18 +960,11 @@ impl ScanCraftApp {
             }
             self.project.name = "Recovered scan".into();
             self.settings.project_path = super::default_project_path_for(&self.project.name);
-            self.start_recovery(Source::Left { old, now }, ids, folders);
-            if let Some(r) = &mut self.recovering {
-                r.failed.splice(0..0, failed);
-                r.notes.splice(0..0, notes);
-            }
+            self.start_recovery(Source::Left { old, now }, ids, folders, tally);
             return;
         }
-        if !failed.is_empty() {
-            self.say(
-                Tone::Warning,
-                format!("Not recovered: {}", failed.join("; ")),
-            );
+        if tally.recovered > 0 || !tally.failed.is_empty() {
+            self.say_recovered(&tally, false);
         }
     }
 
@@ -959,6 +973,7 @@ impl ScanCraftApp {
         from: Source,
         ids: Vec<u32>,
         folders: std::collections::VecDeque<PathBuf>,
+        tally: RecoveryTally,
     ) {
         self.track_again = None;
         self.recovering = Some(Recovery {
@@ -969,8 +984,7 @@ impl ScanCraftApp {
             current: 0,
             folders,
             recovered: Vec::new(),
-            failed: Vec::new(),
-            notes: Vec::new(),
+            tally,
         });
         self.next_recovery();
     }
@@ -987,12 +1001,12 @@ impl ScanCraftApp {
             r.current = id;
             let root = r.from.root().to_path_buf();
             match left_pass(&root, id) {
-                Err(why) => r.failed.push(format!("pass-{id}: {why}")),
+                Err(why) => r.tally.failed.push(format!("pass-{id}: {why}")),
                 Ok(input) => {
                     if input.meta.scan_config.tracking == TrackingMode::GlobalMarker
                         && input.meta.marker_map.is_none()
                     {
-                        r.notes.push(format!("Pass {id} lost its stored marker map: it was tracked on the markers it saw itself"));
+                        r.tally.notes.push(format!("Pass {id} lost its stored marker map: it was tracked on the markers it saw itself"));
                     }
                     let progress = Arc::new(Progress::default());
                     r.run = progress.clone();
@@ -1019,25 +1033,29 @@ impl ScanCraftApp {
         let id = done.pass;
         let result = match done.result {
             Ok(result) if result.points.is_empty() => {
-                r.failed
+                r.tally
+                    .failed
                     .push(format!("pass-{id}: no points came out of its recording"));
                 self.next_recovery();
                 return;
             }
             Ok(result) => *result,
             Err(e) => {
-                r.failed.push(format!("pass-{id}: {e}"));
+                r.tally.failed.push(format!("pass-{id}: {e}"));
                 self.next_recovery();
                 return;
             }
         };
         if !result.keep_only.is_empty() {
-            r.notes
+            r.tally
+                .notes
                 .push(format!("Pass {id}: {}", result.keep_only.join("; ")));
         }
         let root = r.from.root().to_path_buf();
         let Ok(input) = left_pass(&root, id) else {
-            r.failed.push(format!("pass-{id}: its record is gone"));
+            r.tally
+                .failed
+                .push(format!("pass-{id}: its record is gone"));
             self.next_recovery();
             return;
         };
@@ -1097,7 +1115,7 @@ impl ScanCraftApp {
                 for id in &r.recovered {
                     let name = scancraft_io::project::pass_dir(*id);
                     if let Err(e) = std::fs::rename(now.join(&name), own.join(&name)) {
-                        r.failed.push(format!(
+                        r.tally.failed.push(format!(
                             "the recording of pass {id} could not be moved to the new project ({e})"
                         ));
                     }
@@ -1121,11 +1139,18 @@ impl ScanCraftApp {
         if self.stage == Stage::Connect && !r.recovered.is_empty() {
             self.stage = Stage::Align;
         }
+        r.tally.recovered += r.recovered.len();
+        r.tally.tabs += !r.recovered.is_empty() as usize;
         if !cancelled && !r.folders.is_empty() {
-            self.next_left_folder(r.folders, r.failed, r.notes);
+            self.next_left_folder(r.folders, r.tally);
             return;
         }
-        let n = r.recovered.len();
+        self.say_recovered(&r.tally, cancelled);
+    }
+
+    /// What became of all the folders, not only of the last one.
+    fn say_recovered(&mut self, tally: &RecoveryTally, cancelled: bool) {
+        let n = tally.recovered;
         let mut message = match (n, cancelled) {
             (0, true) => "Cancelled: the recordings stay where they are".to_string(),
             (_, true) => {
@@ -1133,13 +1158,18 @@ impl ScanCraftApp {
             }
             (0, _) => "No recording could be recovered; they stay where they are".to_string(),
             _ => format!(
-                "Recovered {n} pass{} · not saved yet: Save keeps {}",
+                "Recovered {n} pass{}{} · not saved yet: Save keeps {}",
                 if n == 1 { "" } else { "es" },
+                if tally.tabs > 1 {
+                    format!(" in {} tabs", tally.tabs)
+                } else {
+                    String::new()
+                },
                 if n == 1 { "it" } else { "them" }
             ),
         };
-        let more = !r.failed.is_empty() || !r.notes.is_empty();
-        for line in r.notes.iter().chain(&r.failed) {
+        let more = !tally.failed.is_empty() || !tally.notes.is_empty();
+        for line in tally.notes.iter().chain(&tally.failed) {
             message.push_str(" · ");
             message.push_str(line);
         }
