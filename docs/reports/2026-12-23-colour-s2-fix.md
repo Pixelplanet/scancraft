@@ -8,6 +8,10 @@ scanner and none of the owner's recordings were available.
 object) or more than 3 degrees off the truth; "before" is the reviewed code merged with
 `origin/dev` (`96297e3`), run by the same harness on the same frames (`452b16b`).
 
+**Sections 1-9 are the state before a third review (2026-12-24). [Section 10](#10-review) has its findings, the fixes and the
+numbers of the code as it is now; where the two differ, section 10 holds.** In short: of 127 passes none has a frame fused wrong any
+more at either weight (before that review 480 frames at weight 8), and about as many frames are lost.
+
 ## 1. In short
 
 - The three high faults of the review were real. With the depth cut off at 262-275 mm no pass is lost any more
@@ -507,3 +511,104 @@ The names are explained in section 8.
 | `H_7.3_240_0.28_7.5_60_0.48_0+clutter=1+cut=270` | 0 -> 0 | 0 -> 0 | 0 / 0 | 32 -> 0 | 39 -> 0 | 3.7 -> 0.6 | 5.4 -> 1.1 | 1.0 / 2.1 |
 | `H_-10_320_0.22_6.7_20_0.26_1+clutter=1` | 54 -> 55 | 54 -> 55 | 21 / 21 | 0 -> 0 | 0 -> 0 | 0.8 -> 0.6 | 0.8 -> 0.6 | 0.1 / 0.2 |
 | **all** | 449 -> 194 | 451 -> 195 | | 342 -> 158 | 371 -> 131 | | | |
+
+## 10. Review
+
+An independent review of this branch (state `0362108`) found six high, three medium and one low problem. Each was first rebuilt in
+the simulator, which got other part shapes, partly printed parts, a desk with a print and a hand in front of the view for it. All but
+number 8 showed at once, and 8 on small boxes. This section corrects what sections 1-9 say where the two differ; their numbers are from before.
+
+### What was found and what was done
+
+| # | finding | cause | now | test |
+| --- | --- | --- | --- | --- |
+| 1 | the object stops on a printed desk: lost | still desk matches with older keyframes spoke for a pose of their own | when the object rests, only still matches that fit its last pose count | `cg_review_stop_on_a_printed_desk`, `cg_review_stops` |
+| 2 | a repeating print is fused one repeat off after a loss | the repeat does not show inside one keyframe | four signs, below; such a pass ends as lost | `a_print_that_also_fits_where_the_motion_leads_repeats_itself`, `a_print_that_puts_the_object_here_and_there_after_a_loss_repeats_itself`, `cg_review_repeating_print_after_a_loss` |
+| 3 | a short stop, then on: lost | the first frames of the new turn were refuted by the matches that had stood still | matches that moved and agree tell the object from the desk; until the next decided frame the object is known to turn | `cg_review_stops` |
+| 4 | a hand in the first frames: lost for good | without a known motion a tentative pose could not be continued | the next frame may lie as far away as an object can move | `cg_review_covered_at_the_start` |
+| 5 | a part turning on the axis is shown standing | its still outline and the desk outvoted the turn | as 3, and points that do not fit the turned pose are the background | `cg_review_centred_part_turns` |
+| 6 | half a print on a printed desk; without a desk it drifts to 12 degrees | as 5; the drift as 8 | with a desk the pass is lost, not wrong; without one 5 degrees off after 45 frames | open, below |
+| 7 | small round parts drift by up to 28 degrees | as 8 | 3-14 degrees after 45 frames | open, below |
+| 8 | small boxes are read short: 3.8 degrees off after 16 frames of 4 degrees | the sub-pixel step compared whole patches: the still outline and the desk around a feature held it back | pixels count less the further out they are | `a_still_outline_does_not_hold_a_feature_back`, `cg_review_small_boxes` |
+| 9 | wrong matches that agree are fused from 22 of 40 on | beyond chance was enough up to 10 degrees off the motion | further than 3 degrees / 5 mm from where the motion leads one frame needs 70 % of the matches or 48, else the next one decides | `wrong_matches_that_agree_in_larger_numbers_are_not_fused_by_one_frame` |
+
+The scene tests (`cg_review_*`) were run on the reviewed code with the new simulator: all six fail there and pass now.
+
+**How a repeating print is noticed after a loss** (finding 2). (a) The features also find partners where the motion before the loss leads, and at least
+20 matches and 38 % of them agree there; (b) most matches of one frame after the loss are with keyframes that show the repeat; (c) the matches
+of two lost frames put the object where it cannot have come to in between; (d) as before, a pose out of reach. On such a print the surface
+alone holds a pose only around where the motion leads, because a box looks the same from four sides.
+
+### Measured again
+
+"Lost / fused wrong" in frames; "reviewed" is the code of section 3, "before" as there.
+
+| passes | weight | before | reviewed | now |
+| --- | --- | --- | --- | --- |
+| measures 4-7, 103 passes | 8 | 1140 / 1720 | 1315 / 322 | 1309 / **0** |
+| | 3 | 1105 / 1955 | 1321 / 315 | 1316 / **0** |
+| measures 1 and 7 (`SL*`, `SC*`, `SHT`), 64 passes (60 at weight 3) | 8 | 275 / 51 | 0 / 5 | 0 / **0** |
+| | 3 | 274 / 73 | 0 / 11 | 0 / **0** |
+| section 4's last set, seeds 701-724 | 8 | 449 / 342 | 194 / 158 | 189 / **0** |
+| | 3 | 451 / 371 | 195 / 131 | 168 / **0** |
+| seeds 801-824, first run after the last rule | 8 | | 265 / 181 | 204 / **0** |
+| the review's scenes and variants, 51 passes | 8 | 307 / 383 | 463 / 219 | 388 / 86, all of it the drift of findings 6 and 7 |
+
+- The patch weighting (finding 8) is also the cause of most of the drift the sections above call open: measure 4 at weight 3,
+  measure 5 and measure 7 had only that left, and no frame is wrong there any more.
+- **Three passes lose more** than in the reviewed code: `H_9_250_0.35_8_60_0.3_1` 0 -> 28 (it had 36 frames fused wrong before section 2's changes), `H_12_240_0.25_10_20_0.3_0` 21 -> 31,
+  `H_14_230_0.35_9_25_0.3_0` 0 -> 16 (it had 15 fused wrong). There only 5-20 of 60-118 matches are right. That breaks measure 7's "at most one more"; keeping them
+  meant fusing wrong frames, so I left it.
+- Of seeds 701-724, `H_5.2_305...` loses 32 instead of 3 frames (23 at weight 3), `H_9_200...` 33 instead of 29 and `H_-10_320...` 58 instead of 55; of 801-824 `H_-7.6_245...` 39 instead of 0 (it had 23 fused wrong).
+- Measure 2's whole grid for one frame: 0 of 1152 cases, as before.
+- Off and `anchor,edge` are still bit-identical to the merged base in the nine scenes of measure 8 (poses and clouds).
+- A box of 0.4 the usual size at 330 mm, which the reviewed code showed standing while it turned, is now lost.
+
+**Repeating prints on passes not used to build the rules** (three sets drawn at random, a hand over 1-5 frames, weight 8). Each set led to a fix except the last:
+
+| set | repeating prints with a frame fused wrong | ordinary prints, same hand |
+| --- | --- | --- |
+| first, 18 passes | 3 | |
+| second, 15 + 24 passes | 1 | 0 |
+| **last, 16 + 12 passes** | **1** (`H_7_250_0.54_9_40_0.3_0+repeat=3+around=1+covered=12-15`: 41 degrees off, 11 frames) | 0 |
+
+So the sentence "such a pass now ends as lost instead of centimetres off" of section 1 is too strong. **After a hand has covered a repeating print for four frames
+(28 degrees of turn) a wrong pose is still possible.** The thresholds of (a) stand between 27 of 58 matches on a repeating print and 19 of 42 on an ordinary one,
+which is not a wide gap.
+
+### Corrections to the sections above
+
+- "Every frame still fused wrong is slow drift" was wrong: findings 2 and 9 were jumps. It holds for the passes above except the one of the last set.
+- "Centred round parts keep all frames" held at the two camera distances of measure 4 only; it now does at 270, 285 and 300 mm too.
+- The drift was up to 28 degrees on small round parts, not "up to 4 %". Now, 45 frames of 5-6 degrees: a cylinder of 0.71 the size at 247 mm 7.7 degrees, 0.6 at
+  311 mm 3.3 (11 frames lost), 0.37 at 180 mm 14.
+- Section 2's table: "around it" is now decided only by 70 % or 48 matches, else tentative.
+
+### Loosened checks
+
+- `align_patch_finds_a_sub_pixel_shift`: median limit 0.05 -> 0.1 px and more contrast in its picture. With the weights fewer pixels count, so the step is noisier.
+- `an_uneven_turn_is_not_lost` and `a_turn_that_goes_on_is_taken_up`: 32 and 40 of 60 matches off the motion used to decide a frame at once; now that is the first of two frames, as finding 9 asks.
+- `check_rules` is stricter: a wrong pose that is only shown counts too.
+
+### Rules switched off again
+
+Each of the new rules was taken out alone and the unit tests, then the scene tests of findings 1 and 3-5, were run until one failed.
+
+| rule taken out | tests that fail |
+| --- | --- |
+| moved matches rule out still ones that contradict them | `cg_review_centred_part_turns` |
+| moved matches refute the standing pose | `moved_matches_refute_the_standing_pose` (had none, added) |
+| at rest only still matches that fit the last pose count | `cg_review_stop_on_a_printed_desk`, `cg_review_stops` |
+| the next frame may lie as far as an object can move | `cg_review_covered_at_the_start` |
+| off the motion a clear majority | `an_uneven_turn_is_not_lost`, `wrong_matches_that_agree_in_larger_numbers_are_not_fused_by_one_frame` |
+| beyond 3 degrees "near" is not enough | `wrong_matches_that_agree_in_larger_numbers_are_not_fused_by_one_frame` |
+
+### Still open
+
+- The drift on small round parts and the missing loop closure; a repeating print covered for long; passes with next to no texture end as lost.
+- No scanner and none of the owner's recordings, as before.
+
+```
+# the review's scenes (about 8 minutes)
+cargo test --release -p scancraft-pipeline --test colour_geometry -- --include-ignored --nocapture cg_review
+```
