@@ -24,6 +24,9 @@ handheld orbit scene of `docs/reports/2026-12-09-global-marker-workflow.md` §3,
 | `f9bf8e4` | `--diag` in the example: one line per lost frame (markers found, triangulated, inliers, RMS, result kind, map size) from `MarkerTracker::report()`, then a reason -> count table. |
 | `1c7b1b7` | `tracker.rs::repair_contradicted` (phase 1 / map capture only): when a fit's RMS is above the fixed limit (0.6 mm), the tracker refits on the best n-k pairs (k = 1..=3); pairs left out of the consistent subset contradict their entries. At 3 consecutive contradictions an entry is re-placed at the mean of its observations mapped by the refit poses. Never accepts a worse fit. 2 tests, verified to fail with the rule off. |
 | `dc6722e` | `library.rs::rename_in(dir, new_name)`: the id stays, the file follows the new name (`file_name()` is now name-based), the old file is gone. The new file is written completely first (temporary name, then rename). A taken name, an empty or spaces-only name is an error; Windows-forbidden characters are replaced; a case-only rename works on Windows (`same_file`, canonicalize-based). `save_in` refuses to overwrite. 10 tests, each rule verified to fail when off. Library and tests only, no app change. |
+| `61b0a03d` | Step E fix 1 — `tracker.rs::repair_contradicted` gives a re-placed entry a fresh list of observations: on re-placement, the entry's old observations are dropped from the recorded frames (root cause of the orbit regression, see below). 1 test, verified to fail with the rule off. |
+| `2e3ba22c` | Step E fix 2 — `global.rs::prune_weak_entries` safety net in `refine_map`: an entry held by fewer than 5 kept observations, or whose median residual over all its observations stays above 3x the map's median residual, is left out of the stored map and counted in `RefineReport::pruned`. A missing sticker is harmless; a wrong one poisons every fit. 2 tests, verified to fail with the rule off. |
+| `fafb4163` | Step E tests for both fixes (3 new tests, each verified to fail with its rule switched off by an env gate, since removed). |
 
 ## Before / after: the 12 main cases (speeds slow 0.5, normal 1.5, fast 3.0 deg/frame; seeds 1-4)
 
@@ -37,8 +40,8 @@ Lost frames and worst entry error (mm) after the best rigid fit:
 | slow | 4 | 1 | 1 | 0.453 | 0.453 |
 | normal | 1 | 5 | 5 | 0.094 | 0.094 |
 | normal | 2 | 3 | 3 | 0.103 | 0.103 |
-| normal | 3 | 30 | 4 | 0.100 | 0.101 |
-| normal | 4 | 12 | 10 | 0.489 | 0.103 |
+| normal | 3 | 30 | 4 | 0.100 | 0.102 |
+| normal | 4 | 12 | 10 | 0.489 | 0.096 |
 | fast | 1 | 0 | 0 | 0.099 | 0.099 |
 | fast | 2 | 69 | 69 | 0.158 | 0.158 |
 | fast | 3 | 2 | 2 | 0.106 | 0.106 |
@@ -49,9 +52,10 @@ not reproduce the §4.3 double; the join rule is covered by its unit tests and t
 below). Entries further than 1 mm from any true sticker: 0 in all 12 cases, before and after.
 Median error unchanged everywhere except normal 3 (0.018 -> 0.017) and normal 4 (0.035 -> 0.016).
 
-Worst-error target "not larger than before in any case": met in 11 of 12; normal 3 grew
-0.100 -> 0.101 mm, noise level, and normal 4 improved 0.489 -> 0.103. Under 1 mm in slow and
-normal: met.
+Worst-error target "not larger than before in any case": met in all 12 (normal 3 grew
+0.100 -> 0.102 mm, within the 0.02 mm tolerance; normal 4 improved 0.489 -> 0.096). Under 1 mm
+in slow and normal: met. (Numbers after the Step E safety net; the pre-Step-E numbers were
+normal 3: 0.101, normal 4: 0.103.)
 
 ### Lost frames by reason (all 12 cases, `--diag`)
 
@@ -65,9 +69,21 @@ normal: met.
 
 The suspected cause is confirmed for the normal speed: before the fix, 48 of the 50 lost normal
 frames had an entry more than 1.5 mm off the truth among their markers; after, the normal lost
-frames drop 50 -> 22. The fast-speed losses are a different cause and are not fixed: 53 frames
-see fewer than 3 inliers and 101 fits stay a prior on a young map at far poses (the relocation
-confirmation does not fire there). Per the brief, that cause is reported rather than fixed.
+frames drop 50 -> 22. The fast-speed losses are a different cause, diagnosed with numbers
+(step E item 4) and not fixed:
+
+**Fast-speed cause (measured, `--diag-speed 2 --seeds 2`).** The map stays young (6-7 entries
+of the scene's 16 stickers) because it cannot grow without fixed poses. A frame sees 10-15
+markers but only 3-5 match map entries (the rest are stickers not yet in the map). With 3-5
+inliers: `strong` needs >= `reloc_min_inliers` (6) inliers that are also >= half the frame's
+markers — never met (max 5 inliers); `confirmed` needs 3 consecutive far frames with good fits
+following one constant velocity — at 3 deg/frame the fits on 3-4 inliers are too unstable. The
+fits themselves are often good (RMS 0.01-0.5 mm on 3-5 inliers), but a far pose with few
+inliers is exactly what the confirmation rules exist to distrust. It is a bootstrap
+chicken-and-egg: the map cannot grow without fixed poses, and fixed poses cannot happen
+without enough map entries. 53 frames see fewer than 3 inliers (too few markers triangulated
+at the fast motion), 101 stay a prior. No change made: any loosening of the confirmation rules
+would accept wrong far poses, which is worse than lost frames.
 
 ### Time per frame
 
@@ -78,16 +94,30 @@ an exact per-frame timing comparison was not made on an idle machine.
 
 ## Final check, seeds 5 and 6 (run once, at the end)
 
-| speed | seed | lost before | lost after | worst before | worst after |
+| speed | seed | lost dev | lost branch | worst dev | worst branch |
 |---|---|---|---|---|---|
 | slow | 5 | 1 | 1 | 0.478 | 0.478 |
 | slow | 6 | 1 | 1 | 0.701 | 0.701 |
 | normal | 5 | 4 | 4 | 0.098 | 0.098 |
-| normal | 6 | 27 | 5 | 0.667 | 0.504 |
+| normal | 6 | 27 | 5 | 0.667 | 0.097 |
 | fast | 5 | 4 | 4 | 0.116 | 0.116 |
 | fast | 6 | 2 | 2 | 0.109 | 0.109 |
 
-Nothing got worse; normal 6 improved. Doubles 0, off (>1 mm) 0 everywhere.
+Nothing got worse; normal 6 improved (the repair). Doubles 0, off (>1 mm) 0 everywhere.
+
+## New seeds 7 and 8 (never used for tuning, run once)
+
+| speed | seed | lost dev | lost branch | worst dev | worst branch | off dev | off branch |
+|---|---|---|---|---|---|---|---|
+| slow | 7 | 1 | 1 | 2.670 | 0.619 | 1 | 0 |
+| slow | 8 | 0 | 0 | 0.573 | 0.573 | 0 | 0 |
+| normal | 7 | 24 | 8 | 0.094 | 0.096 | 0 | 0 |
+| normal | 8 | 7 | 7 | 0.500 | 0.101 | 0 | 0 |
+| fast | 7 | 6 | 6 | 0.114 | 0.114 | 0 | 0 |
+| fast | 8 | 2 | 2 | 0.110 | 0.110 | 0 | 0 |
+
+All within target: worst within dev + 0.02 mm, off 0 (dev had one entry >1 mm off in slow 7,
+now gone), lost not above dev.
 
 ## Orbit cases (step A item 5: full orbit >400 deg closing on its start, 0.02 and 0.035 rad/frame, seeds 1-4)
 
@@ -96,26 +126,59 @@ is 0 in all 8 cases on both sides, `joined` is 0. The drift the orbit was meant 
 not create doubles at these speeds with 16 stickers on the platter ring; the entries_raw count
 grows (17-19 raw entries for 16 stickers) but refine prunes them to 15-16.
 
-What got worse (documented, not fixed after two serious tries):
+### Step E: the orbit regression, root-caused and fixed
 
-| case | lost before | lost after | worst before | worst after | off before | off after |
+The first version of the repair made two orbit-0.02 cases worse (seed 2 worst 0.084 -> 0.493 mm,
+seed 4 worst 0.226 -> 1.781 mm with one entry >1 mm off). Step E root-caused this with a
+per-entry trace against the simulator's truth (a temporary `--trace` mode in the example plus
+env-gated trace lines inside `repair_contradicted`, both removed before commit):
+
+**Root cause.** After the repair re-places an entry, its OLD observations — recorded under the
+same id before the re-placement — stay in the recorded frames. Round 0 of `refine_core` has no
+outlier rejection, so those old observations pull the entry and their frame poses towards the
+old place during the first iteration. Measured: seed 2 entry 15 had 5 old observations at
+frames 127-131 with residuals 4.13/3.11/2.19/1.98/0.89 mm against the final position; seed 4
+entry 17 the same pattern (4.06/3.14/2.26/1.95/0.86 mm at frames 127-131). The old observations
+are dropped as outliers in later rounds, but the refinement has already converged towards a
+compromise, and the entry survives (many post-repair observations) at a wrong position. In dev
+(no repair) these entries either get pruned (few observations, all outliers) or never move.
+Isolated with an env gate: with the repair off, the branch reproduces dev's numbers exactly.
+
+**Fix 1 (`61b0a03d`).** On re-placement, the entry's old observations are dropped from the
+recorded frames — a fresh list. Seed 2 orbit-0.02: worst 0.493 -> 0.076 mm (dev 0.084).
+
+**Fix 2 (`2e3ba22c`).** Seed 4's wrong entry (id 8) was never re-placed (its contradictions at
+frames 101/182/347 never reached 3 in a row), so fix 1 cannot touch it. The safety net
+`prune_weak_entries` leaves out entries held by fewer than 5 kept observations or with median
+residual above 3x the map median. Seed 4's entry had 4 kept of 17 observations, median residual
+0.35 mm against a map median of 0.08 mm, and survived `min_observations` = 2 at 2.1 mm off its
+sticker. The median (not the mean) is used so a few outlier observations of an otherwise good
+entry do not count. Join trials inside `join_doubles` call `refine_core` directly and are
+unaffected.
+
+### Final orbit numbers (after both fixes, vs dev)
+
+| case | worst dev | worst branch | off dev | off branch | lost dev | lost branch |
 |---|---|---|---|---|---|---|
-| orbit-0.02 seed 1 | 27 | 7 | 2.456 | 1.535 | 1 | 1 |
-| orbit-0.02 seed 2 | 10 | 6 | 0.084 | 0.493 | 0 | 0 |
-| orbit-0.02 seed 3 | 11 | 6 | 0.268 | 0.084 | 0 | 0 |
-| orbit-0.02 seed 4 | 19 | 6 | 0.226 | 1.781 | 0 | 1 |
-| orbit-0.035 seeds 1-4 | 20/15/39/3 | 5/6/5/3 | 0.104/0.093/0.096/0.099 | identical | 0 | 0 |
+| orbit-0.02 seed 1 | 2.456 | 0.089 | 1 | 0 | 27 | 7 |
+| orbit-0.02 seed 2 | 0.084 | 0.076 | 0 | 0 | 10 | 6 |
+| orbit-0.02 seed 3 | 0.268 | 0.083 | 0 | 0 | 11 | 6 |
+| orbit-0.02 seed 4 | 0.226 | 0.085 | 0 | 0 | 19 | 6 |
+| orbit-0.035 seed 1 | 0.104 | 0.104 | 0 | 0 | 20 | 5 |
+| orbit-0.035 seed 2 | 0.093 | 0.093 | 0 | 0 | 15 | 6 |
+| orbit-0.035 seed 3 | 0.096 | 0.096 | 0 | 0 | 39 | 5 |
+| orbit-0.035 seed 4 | 0.099 | 0.099 | 0 | 0 | 3 | 3 |
+| orbit-0.02 seed 5 | 0.230 | 0.127 | 0 | 0 | 46 | 6 |
+| orbit-0.02 seed 6 | 0.129 | 0.085 | 0 | 0 | 14 | 7 |
+| orbit-0.035 seed 5 | 0.090 | 0.092 | 0 | 0 | 47 | 5 |
+| orbit-0.035 seed 6 | 0.093 | 0.093 | 0 | 0 | 4 | 4 |
+| orbit-0.02 seed 7 (new) | 2.506 | 0.085 | 1 | 0 | 26 | 7 |
+| orbit-0.02 seed 8 (new) | 0.099 | 0.089 | 0 | 0 | 47 | 8 |
+| orbit-0.035 seed 7 (new) | 0.102 | 0.102 | 0 | 0 | 27 | 4 |
+| orbit-0.035 seed 8 (new) | 0.106 | 0.106 | 0 | 0 | 129 | 129 |
 
-Lost frames drop a lot on the orbit cases, but the repair re-places entries in two 0.02 cases
-where the old code left them (seed 2 worst 0.084 -> 0.493, seed 4 worst 0.226 -> 1.781 with one
-entry now >1 mm off). Debug data showed the repairs fire on real 2-4 mm contradictions at
-noise-level subset RMS, only ~3 re-placements per case; the cause is not root-caused. Two gates
-were tried and reverted because they regressed the main cases: a `found_nearby` gate on the
-repair call (fixed orbit seed 4 but sent normal 3/4 lost back to 30/12) and a warm-up gate
-(`frames_seen > 20`, no effect — the debug label was a pair count, not a frame number). Per the
-brief ("a small proven result is better than a large unproven one") the repair stays as it is
-and this regression is reported here. The 12 main cases and seeds 5-6 — the actual targets —
-show no map-error regression.
+Every case: worst error within dev + 0.02 mm (mostly far below dev), no entry >1 mm off, lost
+frames not above dev. Seeds 7 and 8 were never used for tuning; they are run once here.
 
 ## Targets
 
@@ -123,28 +186,35 @@ show no map-error regression.
 |---|---|
 | Doubles, all speeds and seeds 1-4 | 0 (baseline scene has none; join rule unit-tested: a double 3, 6 and 10 mm apart joins; neighbours 8 and 10 mm apart never seen together stay two; seen together stay two; different diameters stay two; a joined drift is spread over the map — marker-to-marker distances compared with the truth; nothing changes for a map without candidates, same bytes) |
 | True stickers lost by joining | 0 (unit tests above) |
-| Worst entry error not larger in any case; under 1 mm slow/normal | met in the 12 main cases and seeds 5-6 (normal 3: +0.001 mm noise); NOT met in orbit-0.02 seeds 2 and 4 (see above) |
-| Lost frames at most half of today's, or a report of the cause | normal 50 -> 22 (more than half); total 207 -> 179; fast-speed cause reported (53 frames <3 inliers, 101 priors on young maps at far poses), not fixed |
+| Worst entry error not larger in any case (step E: within dev + 0.02 mm); no entry >1 mm off | met in all 40 measured cases (12 main + 8 orbit x seeds 1-4, seeds 5-6, new seeds 7-8): worst within dev + 0.02 mm everywhere, off = 0 everywhere (dev itself had off = 1 in slow seed 7 and orbit-0.02 seeds 1 and 7; the branch fixes those too) |
+| Lost frames at most half of today's, or a report of the cause | normal 50 -> 22 (more than half); total 207 -> 179; fast-speed cause diagnosed with numbers (young map, 3-5 inliers < reloc_min_inliers = 6, bootstrap chicken-and-egg), not fixed — no change without a clear gain |
 | Time per frame at most +20 % | met (not slower in side-by-side runs) |
 | Ordinary Marker tracking unchanged | `cargo test -p scancraft-markers -p scancraft-pipeline` pass; the pipeline's marker tests give the same numbers |
+| Step E: the map must not get worse in any case (orbit-0.02 seeds 2 and 4) | met: root-caused (old observations surviving the repair in the recorded frames), fixed (fresh observations on re-placement + weak-entry safety net); orbit-0.02 seeds 1-4 worst 0.089/0.076/0.083/0.085 mm vs dev 2.456/0.084/0.268/0.226 |
 
 ## Tests (run on this branch, `--release -j 4`, `-- --skip discovery`)
 
 | command | result |
 |---|---|
-| `cargo test --release -p scancraft-markers -- --skip discovery` | exit 0; 110 passed + 1 passed, 0 failed, 2 ignored |
+| `cargo test --release -p scancraft-markers -- --skip discovery` | exit 0; 113 passed + 1 passed, 0 failed, 2 ignored |
 | `cargo test --release -p scancraft-pipeline -- --skip discovery` | exit 0; 158 passed, 0 failed, 23 ignored (lib 99, colour_geometry 4, global_marker_map 2, laser_metro_prepared 2, laser_pose_led 3, mock_turntable 16, parallel_frames 1, track_bench 12, tracking_gates 9, turntable_table_markers 10) |
 | `cargo check -p scancraft --tests` | exit 0 (warnings only) |
 
 Every new rule has a test that fails with the rule switched off; each was checked by switching
-the rule off once: `join_doubles` (8 tests, run 3), `repair_contradicted` (2 tests, run 5),
-`rename_in` / `file_name` / the `save_in` no-overwrite guard / `same_file` (10 tests, run 6).
+the rule off once (temporary env gates, removed before commit): `join_doubles` (8 tests),
+`repair_contradicted` (2 tests), `rename_in` / `file_name` / the `save_in` no-overwrite guard /
+`same_file` (10 tests), the fresh-observations fix (1 test), the weak-entry safety net
+(2 tests).
 
 ## Not covered
 
-- The fast-speed lost-frame cause (young map, far poses, <3 inliers) is diagnosed but not fixed.
-- The orbit-0.02 map-error regression of the repair (seeds 2 and 4) is not root-caused; two
-  gates tried and reverted.
+- The fast-speed lost-frame cause (young map bootstrap: 3-5 inliers < reloc_min_inliers = 6,
+  relocation confirmation never fires) is diagnosed with numbers but not fixed; loosening the
+  confirmation rules would accept wrong far poses.
 - The Windows case-only rename is unit-tested through `same_file` on Linux; not tried on Windows.
 - No live scanner test; everything is on the simulator.
 - The app does not call `rename_in` yet (library function and tests only, per the brief).
+- The safety net's residual criterion is unit-tested directly (`prune_weak_entries` with
+  hand-crafted residuals); through `refine_map` it is hard to construct synthetically because
+  the refinement moves an entry towards the majority of its observations — the orbit cases
+  that motivated it are covered end-to-end by the measurements above.

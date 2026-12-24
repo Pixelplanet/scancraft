@@ -1466,13 +1466,22 @@ placement without Align. Report: `docs/reports/2026-12-09-global-marker-workflow
   for entries seen together in one frame;
 - lost capture frames: normal speed 50 -> 22 of 207 total, by `tracker.rs::repair_contradicted`
   (an entry that 3 frames in a row contradict while the others agree is placed again from its
-  observations; phase 1 only). The fast-speed losses are a different cause (young map, far
-  poses, <3 inliers) and are open;
+  observations; phase 1 only). The fast-speed losses are a different cause (young map, 3-5
+  inliers < reloc_min_inliers = 6, relocation confirmation never fires — a bootstrap
+  chicken-and-egg) and are open;
 - `library.rs::rename_in` renames a stored map (id stays, file follows the name, atomic write,
   never overwrites). Library only; the app does not call it yet.
 
-Still open from that work: the fast-speed lost-frame cause; an orbit-case map-error regression
-of the repair (report, "Orbit cases"); the app wiring of `rename_in`; the POP 4 test above.
+**Step E (same branch, commits `61b0a03d`/`2e3ba22c`/`fafb4163`)** — the repair's orbit-case
+regression root-caused and fixed: old observations of a re-placed entry stayed in the recorded
+frames and pulled the final refinement back (round 0 has no outlier rejection). Fixes: the
+repair drops the entry's old observations on re-placement (fresh list), and
+`global.rs::prune_weak_entries` leaves entries with <5 kept observations or median residual
+>3x the map median out of the stored map. All 40 measured cases (main + orbit, seeds 1-8)
+within target: worst within dev + 0.02 mm, no entry >1 mm off, lost not above dev.
+
+Still open from that work: the fast-speed lost-frame cause (above); the app wiring of
+`rename_in`; the POP 4 test above.
 
 ### 4.11 Every scan mode done, then fine-tuned; test objects per tracking mode (user, 2026-12-12) — planned
 

@@ -967,3 +967,12 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   diagnosed but open); `library.rs::rename_in` renames a stored map (id stays, atomic, no
   overwrite; not wired into the app). Simulator only; an orbit-case map-error regression of the
   repair is documented in the report.
+- 2026-12-24 (same branch, step E) — **Marker map repair regression root-caused and fixed**
+  (report updated): old observations of a re-placed entry stayed in the recorded frames and
+  pulled the final refinement back (round 0 has no outlier rejection). Fixes: the repair drops
+  the entry's old observations on re-placement (`61b0a03d`), and `global.rs::prune_weak_entries`
+  leaves entries with <5 kept observations or median residual >3x the map median out of the
+  stored map (`2e3ba22c`). All 40 measured cases (main + orbit, seeds 1-8) within target:
+  worst within dev + 0.02 mm, no entry >1 mm off, lost not above dev. Fast-speed lost-frame
+  cause diagnosed with numbers (young map, 3-5 inliers < reloc_min_inliers = 6, bootstrap
+  chicken-and-egg), not fixed.
