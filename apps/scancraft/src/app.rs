@@ -7939,29 +7939,42 @@ mod tests {
     }
 
     /// Warnings review, scanner-7: the preview runs and the link fails for a moment. Disconnect
-    /// is pressed: the preview's stop fails (its warning goes into the status line), then the
-    /// disconnect's own stop gets through. The light is off and nothing is unconfirmed, so the
-    /// status line must say "Disconnected", not keep the warning.
+    /// is pressed: the preview's stop fails (its warning replaces "Disconnecting…" in the status
+    /// line when PreviewStopped arrives), then the disconnect's own stop gets through. The light
+    /// is off and nothing is unconfirmed, so the status line must say "Disconnected", not keep
+    /// the warning.
     #[test]
     fn a_disconnect_whose_own_stop_got_through_replaces_the_stop_warning() {
         let mut app = app();
         app.close_window = true; // no live preview of its own after the connect
         app.connect_mock();
         pump_until(&mut app, "the connection", &|a| a.connection.is_some());
-        // The preview's stop fails: the warning goes into the status line (as PreviewStopped
-        // does it).
+        // The device and its stop report, for the disconnect's own stop below.
+        let conn = app.connection.as_ref().expect("connected");
+        let device = conn.device.clone();
+        let report = app.stops.report(conn);
+        // The sequence the review describes, driven event by event (the real disconnect task
+        // would race these): Disconnect is pressed, the status says "Disconnecting…".
+        app.connection = None;
+        app.say(Tone::Normal, DISCONNECTING);
+        // The preview's stop (asked by the disconnect) fails: PreviewStopped puts the warning
+        // into the status line, replacing "Disconnecting…".
         app.stops.set_unconfirmed_for_test("SIM-SCAN-001", "Virtual Pro 3D (Virtual (simulated_scanner_0))");
-        let warning = app.stops.warning(app.connected_serial()).expect("the open stop");
-        app.say(Tone::Error, warning);
-        app.last_stop_warning = Some(app.status.clone());
-        assert!(app.status.contains("its light may still be on"), "{}", app.status);
-        // Disconnect: the disconnect's own stop gets through (the simulator answers), the
-        // report clears the entry, and the Disconnected event arrives with no open stop.
-        app.disconnect();
-        assert_eq!(app.status, DISCONNECTING);
-        pump_until(&mut app, "the disconnect", &|a| a.connection.is_none() && !a.stops.running());
+        let tx = app.dev_tx.clone();
+        app.rt.block_on(async move { tx.send(DeviceEvent::PreviewStopped).await.unwrap() });
         app.poll_device_events();
-        assert!(!app.stops.unconfirmed(), "the disconnect's stop got through");
+        assert!(app.status.contains("its light may still be on"), "the preview's stop failed: {}", app.status);
+        assert!(app.last_stop_warning.as_deref() == Some(app.status.as_str()), "the shown text is remembered");
+        // The disconnect's own stop gets through: the report clears the entry (a confirmed stop
+        // of the same scanner), and the Disconnected event arrives with no open stop.
+        app.rt.block_on(async move {
+            report.begin().done(device.lock().await.stop_preview().await);
+        });
+        assert!(!app.stops.unconfirmed(), "the disconnect's own stop got through");
+        // The Disconnected event arrives.
+        let tx = app.dev_tx.clone();
+        app.rt.block_on(async move { tx.send(DeviceEvent::Disconnected).await.unwrap() });
+        app.poll_device_events();
         assert_eq!(app.status, "Disconnected", "the light is off; the warning must not stay: {}", app.status);
         // A status that is something else entirely is left alone by a later Disconnected.
         app.say(Tone::Normal, "Capture stopped · 1 234 points");
