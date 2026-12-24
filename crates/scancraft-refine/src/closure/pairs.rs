@@ -1009,7 +1009,7 @@ pub fn fit_pair_from(
 
     let (surface_compared, surface_median_mm, surface_share_05) =
         measure_surface_gap(va, vb, &surf_a, &surf_b, &rel);
-    if s.use_surface && s.check_surface_gap {
+    if s.check_surface_gap {
         if surface_compared < 30
             || surface_median_mm > s.max_surface_median_mm
             || surface_share_05 < s.min_surface_share_05

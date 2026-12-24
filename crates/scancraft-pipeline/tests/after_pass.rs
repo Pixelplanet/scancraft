@@ -1234,3 +1234,593 @@ fn ap_step2_pairs_truth() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Step 5: four-state evaluation, speed/memory benchmark, ablations
+// ---------------------------------------------------------------------------
+
+fn cap_with_poses(cap: &PassCapture, poses: &[Transform], discarded: &[bool]) -> PassCapture {
+    let mut keyframes = cap.keyframes.clone();
+    let mut delta_by_num: std::collections::HashMap<(u32, u64), Pose> =
+        std::collections::HashMap::new();
+    for (i, kf) in keyframes.iter_mut().enumerate() {
+        let live_p = Pose::of(&kf.pose);
+        let new_p = Pose::of(&poses[i]);
+        let (seg, num, _) = cap.meta[i];
+        delta_by_num.insert((seg, num), new_p.then(&live_p.inverse()));
+        kf.pose = poses[i];
+        kf.discarded = discarded[i];
+    }
+    let mut pictures = cap.pictures.clone();
+    for (seg, rgb) in &mut pictures {
+        if let Some(d) = delta_by_num.get(&(*seg, rgb.depth_frame_index)) {
+            rgb.sensor_pose = d.then(&Pose::of(&rgb.sensor_pose)).to_transform();
+            rgb.camera_pose = d.then(&Pose::of(&rgb.camera_pose)).to_transform();
+        }
+    }
+    PassCapture {
+        name: cap.name.clone(),
+        keyframes,
+        meta: cap.meta.clone(),
+        truth: cap.truth.clone(),
+        pictures,
+        pic_truth: cap.pic_truth.clone(),
+        points: cap.points,
+        total_frames: cap.total_frames,
+        lost_frames: cap.lost_frames,
+    }
+}
+
+fn outcome_short(o: Outcome) -> String {
+    match o {
+        Outcome::Corrected => "Corrected".into(),
+        Outcome::Unchanged(Reason::TooFewPictures) => "Unch(TooFew)".into(),
+        Outcome::Unchanged(Reason::NeverCameBack) => "Unch(NeverBack)".into(),
+        Outcome::Unchanged(Reason::LoopsUnclear) => "Unch(Unclear)".into(),
+        Outcome::Unchanged(Reason::AlreadyFits) => "Unch(AlreadyFits)".into(),
+        Outcome::Unchanged(Reason::NotProven(r)) => format!("Unch(NotPrv:{r})"),
+    }
+}
+
+fn loop_truth_stats(
+    cap: &PassCapture,
+    s: &ClosureSettings,
+) -> (usize, usize, usize, f64, f64) {
+    let (stored, pics) = make_stored_and_pics(cap);
+    let cancel = AtomicBool::new(false);
+    let Ok((views, _)) = build_views(&stored, &pics, s, &cancel) else {
+        return (0, 0, 0, 0.0, 0.0);
+    };
+    if views.len() < s.min_views {
+        return (0, 0, 0, 0.0, 0.0);
+    }
+    let (tc, lc) = select_pairs(&views, s);
+    if lc.is_empty() {
+        return (0, 0, 0, 0.0, 0.0);
+    }
+    let Ok((_, loops, _)) = fit_all_pairs(&views, &tc, &lc, s, &cancel) else {
+        return (0, 0, 0, 0.0, 0.0);
+    };
+    let mut bad_3_5 = 0usize;
+    let mut above_1_2 = 0usize;
+    let mut max_d = 0.0f64;
+    let mut max_m = 0.0f64;
+    for lp in &loops {
+        let (d, m) = pair_truth_error(lp, &views, &cap.pic_truth);
+        if d > 3.0 || m > 5.0 {
+            bad_3_5 += 1;
+        }
+        if d > 1.0 || m > 2.0 {
+            above_1_2 += 1;
+        }
+        max_d = max_d.max(d);
+        max_m = max_m.max(m);
+    }
+    (loops.len(), above_1_2, bad_3_5, max_d, max_m)
+}
+
+/// Step 5: evaluates all 23 scenes (plus an edged Box scene for order comparison) in all four
+/// states: live; live + refine_pass; live + close_pass; live + refine_pass + close_pass; plus
+/// reverse order `live + close_pass + refine_pass`.
+#[test]
+#[ignore]
+fn ap_four_states() {
+    let s = ClosureSettings::default();
+    let cancel = AtomicBool::new(false);
+    let mut scenes = all_scenes();
+    // Extra non-baseline edged-part scene to directly test refine_pass + close_pass order when
+    // refine_pass actually changes the pass.
+    let mut box_spec = sc3_spec();
+    box_spec.name = "BOX_390".into();
+    box_spec.motion.part.shape = MockShape::Box;
+    scenes.push(box_spec);
+
+    println!(
+        "{:<16} | {:>3} {:>2} | {:<17} | {:<17} | {:<17} {:<17} {:>2} | {:<17} {:<17} {:>2} | {:<17} | loops (>1/2,>3/5,max)",
+        "Scene", "kf", "pc", "Live med/p95(deg)", "Refine med/p95", "Close outcome", "Close med/p95(deg)", "lp", "Ref+Cls outcome", "Ref+Cls med/p95", "lp", "Cls+Ref med/p95"
+    );
+    println!("{}", "-".repeat(190));
+
+    let mut total_loops = 0usize;
+    let mut total_above_1_2 = 0usize;
+    let mut total_bad_3_5 = 0usize;
+    let mut sf_corrected = 0usize;
+    let mut sf_total = 0usize;
+    let mut violations: Vec<String> = Vec::new();
+
+    for spec in &scenes {
+        let cap = run_capture(spec);
+        let live_f: Vec<Transform> = cap.keyframes.iter().map(|k| k.pose).collect();
+        let live_p: Vec<Transform> = cap.pictures.iter().map(|(_, k)| k.sensor_pose).collect();
+        let live_d: Vec<bool> = cap.keyframes.iter().map(|k| k.discarded).collect();
+
+        // State 1: live
+        let s1 = score_poses(&live_f, &live_d, &cap.truth, &cap.points);
+
+        // State 2: live + refine_pass
+        let (ref_f, ref_d, ref_tag) = run_refine(&cap);
+        let s2 = score_poses(&ref_f, &ref_d, &cap.truth, &cap.points);
+
+        // State 3: live + close_pass
+        let cl3 = run_close(&cap, &s, &cancel).unwrap();
+        let s3 = score_poses(&cl3.frames, &live_d, &cap.truth, &cap.points);
+        let (n_lp, n_12, n_35, max_d, max_m) = loop_truth_stats(&cap, &s);
+        total_loops += n_lp;
+        total_above_1_2 += n_12;
+        total_bad_3_5 += n_35;
+
+        // State 4: live + refine_pass + close_pass
+        let cap_ref = cap_with_poses(&cap, &ref_f, &ref_d);
+        let cl4 = run_close(&cap_ref, &s, &cancel).unwrap();
+        let s4 = score_poses(&cl4.frames, &ref_d, &cap.truth, &cap.points);
+
+        // Reverse order: live + close_pass + refine_pass
+        let cap_cl = cap_with_poses(&cap, &cl3.frames, &live_d);
+        let (cr_f, cr_d, cr_tag) = run_refine(&cap_cl);
+        let s_cr = score_poses(&cr_f, &cr_d, &cap.truth, &cap.points);
+
+        println!(
+            "{:<16} | {:>3} {:>2} | {:>4.2}/{:>4.2} ({:>4.2}d) | {:>4.2}/{:>4.2} {:<7} | {:<17} {:>4.2}/{:>4.2} ({:>4.2}d) {:>2} | {:<17} {:>4.2}/{:>4.2} ({:>4.2}d) {:>2} | {:>4.2}/{:>4.2} {:<7} | {} ({},{},{:.2}d/{:.2}m)",
+            cap.name,
+            cap.keyframes.len(),
+            cap.pictures.len(),
+            s1.median_mm, s1.p95_mm, s1.p95_deg,
+            s2.median_mm, s2.p95_mm, if ref_tag.starts_with("Changed") { "Chg" } else { "Unch" },
+            outcome_short(cl3.outcome), s3.median_mm, s3.p95_mm, s3.p95_deg, cl3.loops,
+            outcome_short(cl4.outcome), s4.median_mm, s4.p95_mm, s4.p95_deg, cl4.loops,
+            s_cr.median_mm, s_cr.p95_mm, if cr_tag.starts_with("Changed") { "Chg" } else { "Unch" },
+            n_lp, n_12, n_35, max_d, max_m
+        );
+
+        // Check targets on the 23 standard scenes (and safety on BOX_390 too!).
+        if n_35 > 0 {
+            violations.push(format!("{}: {n_35} accepted loops > 3 deg or 5 mm wrong", cap.name));
+        }
+        if s3.median_mm > s1.median_mm + 0.05 || s3.p95_mm > s1.p95_mm + 0.10 {
+            violations.push(format!(
+                "{}: live+close worse than live ({:.3}/{:.3} -> {:.3}/{:.3})",
+                cap.name, s1.median_mm, s1.p95_mm, s3.median_mm, s3.p95_mm
+            ));
+        }
+        if s4.median_mm > s2.median_mm + 0.05 || s4.p95_mm > s2.p95_mm + 0.10 {
+            violations.push(format!(
+                "{}: refine+close worse than refine ({:.3}/{:.3} -> {:.3}/{:.3})",
+                cap.name, s2.median_mm, s2.p95_mm, s4.median_mm, s4.p95_mm
+            ));
+        }
+        if cap.name == "SC2" || cap.name.starts_with("REP_") {
+            if cl3.outcome == Outcome::Corrected {
+                violations.push(format!("{}: MUST NOT be Corrected (got {:?})", cap.name, cl3.outcome));
+            }
+            assert_bit_identical_transforms(&cl3.frames, &live_f, &format!("{} s3 frames", cap.name));
+            assert_bit_identical_transforms(&cl3.pictures, &live_p, &format!("{} s3 pics", cap.name));
+            if cl4.outcome == Outcome::Corrected {
+                violations.push(format!("{}: Ref+Close MUST NOT be Corrected", cap.name));
+            }
+        }
+        if cap.name == "SC3" {
+            if cl3.outcome != Outcome::Corrected || s3.p95_deg > 1.0 || s3.p95_mm > 2.0 {
+                violations.push(format!(
+                    "SC3 missed target: {:?} {:.3} deg / {:.3} mm",
+                    cl3.outcome, s3.p95_deg, s3.p95_mm
+                ));
+            }
+        }
+        if cap.name == "HH_PRINT" {
+            if cl3.outcome != Outcome::Corrected || s3.p95_mm * 2.0 > s1.p95_mm {
+                violations.push(format!(
+                    "HH_PRINT missed 2x target: {:?} {:.3} -> {:.3} mm",
+                    cl3.outcome, s1.p95_mm, s3.p95_mm
+                ));
+            }
+        }
+        if cap.name.starts_with("SF_") {
+            sf_total += 1;
+            if cl3.outcome == Outcome::Corrected {
+                sf_corrected += 1;
+            }
+        }
+        if cl3.outcome == Outcome::Corrected {
+            let (cb, pres) = truth_area_coverage_preserved(&cap, &live_f, &cl3.frames, &live_d);
+            if pres < cb {
+                violations.push(format!(
+                    "{}: lost truth surface voxels {pres}/{cb}",
+                    cap.name
+                ));
+            }
+        }
+    }
+    println!();
+    println!(
+        "Totals: accepted loops={total_loops}, >1deg/2mm={total_above_1_2} ({:.2}%), >3deg/5mm={total_bad_3_5} | Small-far Corrected: {sf_corrected}/{sf_total}",
+        if total_loops > 0 { 100.0 * total_above_1_2 as f64 / total_loops as f64 } else { 0.0 }
+    );
+    assert_eq!(total_bad_3_5, 0, "loops > 3 deg / 5 mm: {total_bad_3_5}");
+    if total_loops > 0 {
+        assert!(
+            total_above_1_2 as f64 / total_loops as f64 <= 0.05 + 1e-9,
+            "more than 5% of loops > 1 deg / 2 mm: {total_above_1_2}/{total_loops}"
+        );
+    }
+    assert!(violations.is_empty(), "Target violations:\n{}", violations.join("\n"));
+}
+
+fn read_proc_rss_mb() -> (f64, f64) {
+    let Ok(s) = std::fs::read_to_string("/proc/self/status") else {
+        return (0.0, 0.0);
+    };
+    let parse_kb = |key: &str| -> f64 {
+        s.lines()
+            .find_map(|l| l.strip_prefix(key))
+            .and_then(|v| v.split_whitespace().next())
+            .and_then(|n| n.parse::<f64>().ok())
+            .unwrap_or(0.0)
+            / 1024.0
+    };
+    (parse_kb("VmRSS:"), parse_kb("VmHWM:"))
+}
+
+/// Step 5 speed and memory target: 600 stored frames in <= 60 s (on 6 cores; note host core count)
+/// and <= 1 GB RAM.
+#[test]
+#[ignore]
+fn ap_perf_600() {
+    // 600 frames at 1.6 deg/frame (turn_every = 1) -> 600 stored keyframes (~150 RGB pics, >2.5
+    // turns, exercising the 260-loop-candidate cap and full 4-fold hold-out proof).
+    let mut spec = sc3_spec();
+    spec.name = "PERF_600".into();
+    spec.motion.turn_every = 1;
+    spec.motion.turntable_step_rad = 1.6f32.to_radians();
+    spec.schedule = FrameSchedule::Sequential(600);
+    let cap = run_capture(&spec);
+    let (stored, pics) = make_stored_and_pics(&cap);
+    let (rss_before, hwm_before) = read_proc_rss_mb();
+    let t0 = std::time::Instant::now();
+    let cl = close_pass(
+        &stored,
+        &pics,
+        &ClosureSettings::default(),
+        &AtomicBool::new(false),
+        &|_| {},
+    )
+    .unwrap();
+    let elapsed = t0.elapsed().as_secs_f64();
+    let (rss_after, hwm_after) = read_proc_rss_mb();
+    let delta_mb = (hwm_after - hwm_before).max(rss_after - rss_before).max(0.0);
+    println!(
+        "PERF_600: stored={} pics={} views={} turns={} loops={} (cands={}) outcome={:?} | time={:.2} s on {} threads | VmRSS {:.1} -> {:.1} MB, VmHWM {:.1} -> {:.1} MB (close_pass delta {:.1} MB)",
+        stored.len(),
+        pics.len(),
+        cl.proof.views,
+        cl.proof.turn_links,
+        cl.loops,
+        cl.proof.loop_candidates,
+        cl.outcome,
+        elapsed,
+        rayon::current_num_threads(),
+        rss_before,
+        rss_after,
+        hwm_before,
+        hwm_after,
+        delta_mb
+    );
+    assert!(stored.len() >= 590, "expected ~600 stored frames, got {}", stored.len());
+    assert_eq!(cl.outcome, Outcome::Corrected);
+    assert!(elapsed <= 60.0, "600 stored frames took {elapsed:.2} s > 60 s");
+    assert!(delta_mb <= 1024.0, "close_pass memory delta {delta_mb:.1} MB > 1024 MB");
+}
+
+/// Step 5 ablations: switches off each of the 8 front-end rules in `ClosureSettings` one at a time
+/// and checks that its dedicated scenario fails without it (the 5 solver/proof rules are verified
+/// individually in `scancraft_refine::closure::tests::each_proof_and_clarity_rule_blocks_its_failure_mode`).
+#[test]
+#[ignore]
+fn ap_ablations() {
+    let base = ClosureSettings::default();
+    let cancel = AtomicBool::new(false);
+    let mut failures: Vec<String> = Vec::new();
+
+    // 1. check_repeat: repeating fine print on REP_c9_r1 must be skipped when ON, kept when OFF.
+    {
+        let spec = all_scenes().into_iter().find(|sc| sc.name == "REP_c9_r1").unwrap();
+        let cap = run_capture(&spec);
+        let (stored, pics) = make_stored_and_pics(&cap);
+        let (v_on, sk_on) = build_views(&stored, &pics, &base, &cancel).unwrap();
+        let mut off = base.clone();
+        off.check_repeat = false;
+        let (v_off, sk_off) = build_views(&stored, &pics, &off, &cancel).unwrap();
+        println!(
+            "ABL check_repeat       | ON: views={} skipped={} | OFF: views={} skipped={}",
+            v_on.len(), sk_on, v_off.len(), sk_off
+        );
+        if !(sk_on > 0 && v_on.is_empty() && sk_off == 0 && !v_off.is_empty()) {
+            failures.push("check_repeat".into());
+        }
+    }
+
+    // 2. filter_still_pixels: centered axisymmetric vase turning before a strongly printed still
+    //    desk, started at IDENTITY (where vase surface fits either way!).
+    {
+        let dist = 250.0f32;
+        let motion = MockMotion {
+            camera_distance_mm: Some(dist),
+            texture_contrast: 0.45,
+            texture_cell_mm: 8.0,
+            vase_offset_mm: [0.0, 0.0],
+            depth_noise_mm: 0.3,
+            period_ms: 330,
+            part: MockPart {
+                shape: MockShape::Vase,
+                scale: 0.95,
+                printed_deg: 360.0,
+                repeats_around_only: false,
+                desk_print: 0.75,
+            },
+            ..sc2_motion(5.0)
+        };
+        let spec = turntable_scene("ABL_DESK_PX", motion, 20, dist * 0.5, 500.0 * dist / 330.0);
+        let cap = run_capture(&spec);
+        let (stored, pics) = make_stored_and_pics(&cap);
+        let (v_on, _) = build_views(&stored, &pics, &base, &cancel).unwrap();
+        let p_on = fit_pair_from(&v_on, 0, 1, true, 360.0, Some(Pose::IDENTITY), &base);
+        let err_on = p_on.as_ref().map(|p| pair_truth_error(p, &v_on, &cap.pic_truth).0);
+
+        let mut off = base.clone();
+        off.filter_still_pixels = false;
+        let (v_off, _) = build_views(&stored, &pics, &off, &cancel).unwrap();
+        let p_off = fit_pair_from(&v_off, 0, 1, true, 360.0, Some(Pose::IDENTITY), &off);
+        let err_off = p_off.as_ref().map(|p| pair_truth_error(p, &v_off, &cap.pic_truth).0);
+        println!(
+            "ABL filter_still_pixels| ON: err={err_on:?} deg | OFF: err={err_off:?} deg"
+        );
+        if !(err_on.is_none_or(|d| d < 1.5) && err_off.is_some_and(|d| d > 3.0)) {
+            failures.push(format!("filter_still_pixels: ON={err_on:?} OFF={err_off:?}"));
+        }
+    }
+
+    // 3. filter_still_surface: offset vase turning before a plain still desk/wall; turning off
+    //    ONLY filter_still_surface lets ~2000 still desk/wall points flood the surface fit and
+    //    pulls the pose toward the still background (>3x worse translation error).
+    {
+        let dist = 250.0f32;
+        let motion = MockMotion {
+            camera_distance_mm: Some(dist),
+            texture_contrast: 0.35,
+            texture_cell_mm: 8.0,
+            vase_offset_mm: [45.0, 0.0],
+            depth_noise_mm: 0.3,
+            period_ms: 330,
+            part: MockPart {
+                shape: MockShape::Vase,
+                scale: 0.95,
+                printed_deg: 360.0,
+                repeats_around_only: false,
+                desk_print: 0.0,
+            },
+            ..sc2_motion(5.0)
+        };
+        let spec = turntable_scene("ABL_DESK_SURF", motion, 20, dist * 0.5, 500.0 * dist / 330.0);
+        let cap = run_capture(&spec);
+        let (stored, pics) = make_stored_and_pics(&cap);
+        let (views, _) = build_views(&stored, &pics, &base, &cancel).unwrap();
+        let p_on = fit_pair_from(&views, 0, 1, false, 15.0, None, &base);
+        let err_on = p_on.as_ref().map(|p| pair_truth_error(p, &views, &cap.pic_truth));
+        let mut off = base.clone();
+        off.filter_still_surface = false;
+        let p_off = fit_pair_from(&views, 0, 1, false, 15.0, None, &off);
+        let err_off = p_off.as_ref().map(|p| pair_truth_error(p, &views, &cap.pic_truth));
+        println!(
+            "ABL filter_still_surf  | ON: err={err_on:?} (med={:?}, cmp={:?}) | OFF: err={err_off:?} (med={:?}, cmp={:?})",
+            p_on.as_ref().map(|p| p.surface_median_mm),
+            p_on.as_ref().map(|p| p.surface_compared),
+            p_off.as_ref().map(|p| p.surface_median_mm),
+            p_off.as_ref().map(|p| p.surface_compared)
+        );
+        if !(err_on.is_some_and(|(d, m)| d < 0.5 && m < 0.5)
+            && (err_off.is_none()
+                || err_off.is_some_and(|(d, m)| {
+                    d > err_on.unwrap().0 * 2.0 || m > err_on.unwrap().1 * 2.5
+                })))
+        {
+            failures.push(format!("filter_still_surface: ON={err_on:?} OFF={err_off:?}"));
+        }
+    }
+
+    // 4. use_surface: offset vase with sparse print — print-only GN (use_surface = false) is
+    //    significantly worse than joint print + surface GN (or loses loops).
+    {
+        let cap = run_capture(&sc3_spec());
+        let (stored, pics) = make_stored_and_pics(&cap);
+        let (views, _) = build_views(&stored, &pics, &base, &cancel).unwrap();
+        let (tc, lc) = select_pairs(&views, &base);
+        let (_, lp_on, _) = fit_all_pairs(&views, &tc, &lc, &base, &cancel).unwrap();
+        let mut off = base.clone();
+        off.use_surface = false;
+        let (_, lp_off, _) = fit_all_pairs(&views, &tc, &lc, &off, &cancel).unwrap();
+        let mean_err = |list: &[scancraft_refine::closure::pairs::FittedPair]| -> (f64, f64) {
+            if list.is_empty() {
+                return (99.0, 99.0);
+            }
+            let (mut sd, mut sm) = (0.0, 0.0);
+            for p in list {
+                let (d, m) = pair_truth_error(p, &views, &cap.pic_truth);
+                sd += d;
+                sm += m;
+            }
+            (sd / list.len() as f64, sm / list.len() as f64)
+        };
+        let e_on = mean_err(&lp_on);
+        let e_off = mean_err(&lp_off);
+        println!(
+            "ABL use_surface        | ON: {} loops mean {:.3}d/{:.3}mm | OFF: {} loops mean {:.3}d/{:.3}mm",
+            lp_on.len(), e_on.0, e_on.1, lp_off.len(), e_off.0, e_off.1
+        );
+        if !(lp_on.len() >= 10
+            && e_on.0 < 0.2
+            && (lp_off.len() < lp_on.len() || e_off.0 > e_on.0 * 1.5 || e_off.1 > e_on.1 * 1.5))
+        {
+            failures.push(format!("use_surface: ON={:?} OFF={:?}", (lp_on.len(), e_on), (lp_off.len(), e_off)));
+        }
+    }
+
+    // 5. check_surface_gap: a pair where print fits on a shifted surface with > 0.45 mm depth
+    //    error is rejected when ON and accepted when OFF.
+    {
+        let mut box_spec = sc3_spec();
+        box_spec.name = "ABL_GAP".into();
+        box_spec.motion.part.shape = MockShape::Box;
+        box_spec.schedule = FrameSchedule::Sequential(40);
+        let mut cap = run_capture(&box_spec);
+        let idx1 = {
+            let (stored, pics) = make_stored_and_pics(&cap);
+            let (views, _) = build_views(&stored, &pics, &base, &cancel).unwrap();
+            views[1].stored_idx
+        };
+        for (p, _) in &mut cap.keyframes[idx1].registration {
+            p[1] += 2.0;
+        }
+        let (stored, pics) = make_stored_and_pics(&cap);
+        let (views, _) = build_views(&stored, &pics, &base, &cancel).unwrap();
+        let mut s_on = base.clone();
+        s_on.use_surface = false;
+        let p_on = fit_pair_from(&views, 0, 1, false, 10.0, None, &s_on);
+        let mut s_off = s_on.clone();
+        s_off.check_surface_gap = false;
+        let p_off = fit_pair_from(&views, 0, 1, false, 10.0, None, &s_off);
+        println!(
+            "ABL check_surface_gap  | ON: accepted={} | OFF: accepted={} (med={:?} mm)",
+            p_on.is_some(),
+            p_off.is_some(),
+            p_off.as_ref().map(|p| p.surface_median_mm)
+        );
+        if !(p_on.is_none() && p_off.is_some()) {
+            failures.push(format!("check_surface_gap: ON={} OFF={}", p_on.is_some(), p_off.is_some()));
+        }
+    }
+
+    // 6. check_drift_bound: a true loop whose live pose was artificially drifted by 16 deg
+    //    (>15 deg cap, still inside the 120 px loop search window) is rejected when ON and
+    //    accepted when OFF.
+    {
+        let cap = run_capture(&handheld_sweep_spec("ABL_DRIFT", 0.5));
+        let (stored, pics) = make_stored_and_pics(&cap);
+        let (mut views, _) = build_views(&stored, &pics, &base, &cancel).unwrap();
+        let (_, lc) = select_pairs(&views, &base);
+        let (ca, cb, cway) = lc[0];
+        let rot16 = Pose {
+            q: glam::DQuat::from_rotation_y(16.0f64.to_radians()),
+            t: DVec3::ZERO,
+        };
+        views[cb].pose = views[cb].pose.then(&rot16);
+        let p_on = fit_pair_from(&views, ca, cb, true, cway, None, &base);
+        let mut off = base.clone();
+        off.check_drift_bound = false;
+        let p_off = fit_pair_from(&views, ca, cb, true, cway, None, &off);
+        println!(
+            "ABL check_drift_bound  | ON: accepted={} | OFF: accepted={} (diff={:?} deg)",
+            p_on.is_some(),
+            p_off.is_some(),
+            p_off.as_ref().map(|p| p.diff_deg)
+        );
+        if !(p_on.is_none() && p_off.is_some()) {
+            failures.push(format!("check_drift_bound: ON={} OFF={}", p_on.is_some(), p_off.is_some()));
+        }
+    }
+
+    // 7. check_rival: 45-deg repeating cylinder admits 0 loops when ON and >0 loops when OFF.
+    {
+        let spec = repeat_spec(
+            "REP_cyl_45deg_step55",
+            5.5,
+            230.0,
+            0.55,
+            6.875,
+            0.0,
+            4,
+            MockShape::Cylinder,
+            true,
+            80,
+        );
+        let cap = run_capture(&spec);
+        let (stored, pics) = make_stored_and_pics(&cap);
+        let (views, _) = build_views(&stored, &pics, &base, &cancel).unwrap();
+        let (tc, lc) = select_pairs(&views, &base);
+        let (_, lp_on, _) = fit_all_pairs(&views, &tc, &lc, &base, &cancel).unwrap();
+        let mut off = base.clone();
+        off.check_rival = false;
+        let (_, lp_off, _) = fit_all_pairs(&views, &tc, &lc, &off, &cancel).unwrap();
+        println!(
+            "ABL check_rival        | ON: loops={} | OFF: loops={}",
+            lp_on.len(), lp_off.len()
+        );
+        if !(lp_on.is_empty() && !lp_off.is_empty()) {
+            failures.push(format!("check_rival: ON={} OFF={}", lp_on.len(), lp_off.len()));
+        }
+    }
+
+    // 8. check_free_space: a pair whose stored FreeSpaceView depth sits 40 mm behind the surface
+    //    (so the partner's points sit 40 mm in front of it, seeing straight through free space)
+    //    is rejected when ON and accepted when OFF.
+    {
+        let mut cap = run_capture(&handheld_sweep_spec("ABL_FREE", 0.5));
+        let (target_stored, target_a, target_b) = {
+            let (stored, pics) = make_stored_and_pics(&cap);
+            let (views, _) = build_views(&stored, &pics, &base, &cancel).unwrap();
+            let (_, lc) = select_pairs(&views, &base);
+            let (ca, cb, _) = lc[0];
+            (views[ca].stored_idx, ca, cb)
+        };
+        if let Some(old_v) = cap.keyframes[target_stored].view.take() {
+            let step = (40.0f32 / old_v.scale_mm()).round() as u16;
+            let shifted: Vec<u16> = old_v
+                .near_u16()
+                .iter()
+                .map(|&d| if d == 0 { 0 } else { d.saturating_add(step) })
+                .collect();
+            cap.keyframes[target_stored].view = scancraft_slam::FreeSpaceView::from_u16(
+                old_v.width(),
+                old_v.height(),
+                old_v.intrinsics(),
+                old_v.scale_mm(),
+                shifted,
+            );
+        }
+        let (stored, pics) = make_stored_and_pics(&cap);
+        let (views, _) = build_views(&stored, &pics, &base, &cancel).unwrap();
+        let (tc, lc) = select_pairs(&views, &base);
+        let (_, lp_on, thr) = fit_all_pairs(&views, &tc, &lc, &base, &cancel).unwrap();
+        let mut off = base.clone();
+        off.check_free_space = false;
+        let (_, lp_off, _) = fit_all_pairs(&views, &tc, &lc, &off, &cancel).unwrap();
+        let has_on = lp_on.iter().any(|p| p.a == target_a && p.b == target_b);
+        let has_off = lp_off.iter().any(|p| p.a == target_a && p.b == target_b);
+        println!(
+            "ABL check_free_space   | ON: loop_kept={has_on} (total={}, thr={thr:.4}) | OFF: loop_kept={has_off} (total={})",
+            lp_on.len(), lp_off.len()
+        );
+        if !(!has_on && has_off) {
+            failures.push(format!("check_free_space: ON={has_on} OFF={has_off}"));
+        }
+    }
+    assert!(failures.is_empty(), "Ablation failures:\n{}", failures.join("\n"));
+}
