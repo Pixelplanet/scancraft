@@ -2476,6 +2476,40 @@ fn track_again_changes_nothing_until_decided_and_replace_can_be_undone_saved_and
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Review finding 6 (2026-12-25): a bundle saved without Keyframes replaced views.bin with the
+/// keyframes placeholder, so a reopened pass showed "Could not read" and Track Again was refused
+/// although the raw recordings were bundled. The views now go out with their keyframes.
+#[test]
+fn track_again_bundle_without_keyframes_leaves_the_views_readable() {
+    let dir = temp_dir("again-bundle-views");
+    let bundle = dir.join("Bracket.scancraftz");
+    let mut app = recording_app_motion(&dir, MockMotion::default());
+    let id = capture_pass(&mut app, plain(TrackingMode::Feature, TurntableMode::HandheldFreeform), 20);
+    recorded(&app, id);
+    // A cleaned pass: cleaned.ply is what makes the bundle leave the keyframes out.
+    let cloud = (*app.passes[0].layer.cloud).clone();
+    app.apply_cleaned(vec![(id, cloud)], None);
+    app.prefs.bundle_contents.keyframes = false;
+    app.prefs.bundle_contents.raw_recordings = true;
+    app.save_project(bundle.clone());
+    wait_for_jobs(&mut app, JOB);
+    assert!(!app.dirty(), "{}", app.status);
+    // The pass has views (a captured pass always has them), so the filter had the choice to corrupt.
+    let work = app.project.store.data_dir().expect("the bundle's working folder");
+    assert!(work.join(scancraft_io::project::views_path(id)).is_file(), "the pass has no views.bin to corrupt");
+    release(&mut app);
+    drop(app);
+
+    // Reopen the bundle: the views are not unread, and Track Again is offered (the recording is in).
+    let mut app = reopened(&dir, &bundle);
+    assert_eq!(app.passes.len(), 1, "{}", app.status);
+    let p = &app.passes[0];
+    assert!(p.meta.unread.iter().all(|u| u.part != crate::app::unread::Part::Views), "the views are unread: {:?}", p.meta.unread.iter().map(|u| u.part.title()).collect::<Vec<_>>());
+    assert!(app.track_again_refusal(p.id).is_none(), "{}", app.status);
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// SR-2 (2026-12-24 review): after Keep Both, deleting the old pass left the kept pass's refusal
 /// pointing to a pass that is gone ("use Track Again there"). Now the refusal says the source
 /// pass is deleted and how to get the recording back.

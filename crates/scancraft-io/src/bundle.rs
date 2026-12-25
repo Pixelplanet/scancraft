@@ -631,7 +631,14 @@ fn leave_out(item: Item, rel: &str, present: &HashSet<&str>) -> Leave {
     match (item, id) {
         (Item::Keyframes, Some(id)) => {
             if present.contains(project::surface_path(id).as_str()) || present.contains(project::cleaned_path(id).as_str()) {
-                Leave::Placeholder(project::empty_keyframes())
+                // The pass's points are in the surface, so its keyframes can be left out. views.bin
+                // holds a view per keyframe: without them it means nothing, and the keyframes'
+                // placeholder would corrupt it (on open it is read as views).
+                if rel == project::keyframes_path(id) {
+                    Leave::Placeholder(project::empty_keyframes())
+                } else {
+                    Leave::Drop
+                }
             } else {
                 Leave::Keep
             }
@@ -1037,6 +1044,47 @@ pub(crate) mod tests {
         bundle.extract_to(&out).unwrap();
         let (_, kfs) = project::load_project(&out).unwrap();
         assert_eq!((kfs[0].1.len(), kfs[1].1.len()), (0, 2));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leaving_out_keyframes_drops_their_views_instead_of_corrupting_them() {
+        let dir = temp("views");
+        let project = dir.join("Bracket");
+        sample_project(&project);
+        // A captured pass stores a free-space view per keyframe in views.bin.
+        let views = vec![project::KeyframeViewRecord {
+            keyframe_id: 0,
+            view: Some(project::FreeSpaceViewRecord { width: 2, height: 2, fx: 1.0, fy: 1.0, cx: 0.5, cy: 0.5, scale_mm: 0.5, near_u16: vec![100, 200, 300, 400] }),
+            registration: vec![([1.0, 2.0, 3.0], [0, 0, 127])],
+            coarse_voxels: Some(4),
+        }];
+        project::write_keyframe_views(&project.join(project::views_path(1)), &views).unwrap();
+        project::write_keyframe_views(&project.join(project::views_path(2)), &views).unwrap();
+        let dest = dir.join("Small.scancraftz");
+        let contents = BundleContents { keyframes: false, colour_keyframes: false, results: false, marker_maps: false, raw_recordings: true };
+        let report = write_bundle(&project.join("Bracket.scancraft"), &dest, &contents).unwrap();
+        // Pass 1 has a stored surface: its keyframes become an empty placeholder and its views are
+        // dropped with them. Pass 2's keyframes are its only surface: kept, with their views.
+        assert_eq!(report.placeholders, vec!["pass-1/keyframes.bin".to_string(), "pass-1/rgb/keyframes.json".to_string()]);
+        assert_eq!(report.kept, vec!["pass-2/keyframes.bin".to_string(), "pass-2/views.bin".to_string()]);
+        let mut bundle = Bundle::open(&dest).unwrap();
+        let listed = names(&bundle);
+        assert!(!listed.iter().any(|n| n == "pass-1/views.bin"), "pass-1/views.bin must not be in the bundle: {listed:?}");
+        assert!(listed.iter().any(|n| n == "pass-2/views.bin"), "pass-2/views.bin stays with its kept keyframes");
+        // No views file carries keyframe bytes: read as views on open they would be unread and
+        // block Track Again.
+        for name in listed.iter().filter(|n| n.ends_with("views.bin")) {
+            assert!(bundle.read(name).unwrap().starts_with(b"SCVW"), "{name} does not hold views");
+        }
+        assert!(bundle.verify().unwrap().is_ok());
+        // The extracted project opens: pass 1 without keyframes or views, pass 2 with both.
+        let out = dir.join("out");
+        bundle.extract_to(&out).unwrap();
+        let (_, kfs) = project::load_project(&out).unwrap();
+        assert_eq!((kfs[0].1.len(), kfs[1].1.len()), (0, 2));
+        assert!(!out.join(project::views_path(1)).exists(), "pass 1 has no views file");
+        assert_eq!(project::read_keyframe_views(&out.join(project::views_path(2))).unwrap(), views);
         let _ = fs::remove_dir_all(&dir);
     }
 
