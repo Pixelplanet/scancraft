@@ -619,7 +619,7 @@ fn recover_as_copy(dir: &std::path::Path, state: &workdir::WorkState, now: Bundl
 /// else in `Documents/ScanCraft` under the bundle's name (a free name either way).
 fn recovered_copy_place(bundle: &std::path::Path) -> PathBuf {
     let beside = bundle.parent().is_some_and(|p| p.is_dir());
-    let at = if beside { bundle.to_path_buf() } else { super::documents_dir().join(bundle.file_name().unwrap_or_else(|| std::ffi::OsStr::new("Project.scancraftz"))) };
+    let at = if beside { bundle.to_path_buf() } else { crate::storage::documents_dir().join(bundle.file_name().unwrap_or_else(|| std::ffi::OsStr::new("Project.scancraftz"))) };
     if at.exists() || beside {
         crate::storage::free_sibling(&at)
     } else {
@@ -1872,6 +1872,50 @@ impl ScanCraftApp {
         })
     }
 
+    /// The save target the Save card's three fields make (`crate::storage::save_target`): the
+    /// project folder or bundle file created inside the folder under the name.
+    pub(crate) fn save_target_field(&self) -> PathBuf {
+        crate::storage::save_target(&self.settings.save_folder, &self.settings.save_name, self.settings.save_bundle)
+    }
+
+    /// The folder a direct save of a never-saved project writes into: the preferences' last save
+    /// folder while its drive is there, else `Documents/ScanCraft`.
+    pub(crate) fn default_save_folder(&self) -> PathBuf {
+        self.prefs.default_save_folder()
+    }
+
+    /// Fills the Save card's three fields from the project: its place, the free place proposed
+    /// for it, or its name in the default folder.
+    pub(crate) fn init_save_fields(&mut self) {
+        let at = self.project.path.clone().or_else(|| self.project.proposed.as_ref().map(|(_, free)| free.clone()));
+        match at {
+            Some(p) => self.set_save_fields_from(&p),
+            None => {
+                self.settings.save_folder = self.default_save_folder().display().to_string();
+                self.settings.save_name = self.project.name.clone();
+                self.settings.save_bundle = self.prefs.last_save_bundle.unwrap_or(false);
+            }
+        }
+    }
+
+    /// Fills the Save card's three fields from a place (a project folder or a bundle file): its
+    /// parent into Save in, its name into Name, its form into Save as.
+    pub(crate) fn set_save_fields_from(&mut self, place: &std::path::Path) {
+        let bundle = scancraft_io::project::has_extension(place, scancraft_io::project::BUNDLE_EXTENSION);
+        let name = if bundle { place.file_stem() } else { place.file_name() }.map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| self.project.name.clone());
+        self.settings.save_folder = place.parent().map(|p| p.display().to_string()).unwrap_or_default();
+        self.settings.save_name = name;
+        self.settings.save_bundle = bundle;
+    }
+
+    /// Proposes `free` beside `beside` in the Save card (the conflict question's Save As…, a
+    /// read-only or recovered copy): the free name into Name, its folder into Save in, and
+    /// remembers it as proposed ([`ProjectInfo::proposed`]).
+    pub(crate) fn set_proposed_place(&mut self, beside: &std::path::Path, free: &std::path::Path) {
+        self.set_save_fields_from(free);
+        self.project.proposed = Some((beside.to_path_buf(), free.to_path_buf()));
+    }
+
     /// Save Project into `target`: a project folder, or a bundle when `target` ends in
     /// `.scancraftz`. Saving where the project already is writes it there (a bundle tab: into its
     /// working folder, then back into the bundle). Saving anywhere else moves the tab there
@@ -1910,8 +1954,7 @@ impl ScanCraftApp {
     /// remembers it as proposed ([`ProjectInfo::proposed`]).
     fn propose_beside(&mut self, path: &std::path::Path) {
         let free = crate::storage::free_sibling(path);
-        self.settings.project_path = free.display().to_string();
-        self.project.proposed = Some((path.to_path_buf(), free));
+        self.set_proposed_place(path, &free);
     }
 
     /// The conflict question's Cancel: nothing is saved (a close or quit waiting for the save
@@ -1927,6 +1970,7 @@ impl ScanCraftApp {
     /// quits.
     pub(crate) fn save_refused(&mut self, message: String) {
         self.pending_close = false;
+        self.save_from_card = false;
         if self.save_all_queue.take().is_some() {
             self.quit_confirmed = false;
         }
@@ -1974,7 +2018,7 @@ impl ScanCraftApp {
             // to fill is tried again, not taken for another save's.
             if same_path(&proposal, &target) && target.exists() && crate::storage::occupied(&target).is_some() {
                 self.propose_beside(&beside);
-                self.save_refused(format!("Not saved: {} was created meanwhile by another save. The Save card now proposes {}", target.display(), self.settings.project_path));
+                self.save_refused(format!("Not saved: {} was created meanwhile by another save. The Save card now proposes {}", target.display(), self.save_target_field().display()));
                 return;
             }
         }
@@ -2804,17 +2848,17 @@ impl ScanCraftApp {
         if opened.read_only && opened.recovered {
             // A recovered working folder whose bundle cannot be reached: no place on disk, Save
             // proposes one (beside the bundle if its folder is there).
-            self.project = ProjectInfo { name: format!("{} (recovered)", opened.name), path: None, saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, seen_passes: Default::default(), saving: None, unread: Default::default(), history_before: history_before.clone() };
+            self.project = ProjectInfo { name: format!("{} (recovered)", opened.name), named: false, path: None, saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, seen_passes: Default::default(), saving: None, unread: Default::default(), history_before: history_before.clone() };
             let free = recovered_copy_place(&opened.path);
-            self.settings.project_path = free.display().to_string();
-            self.project.proposed = Some((opened.path.clone(), free));
+            self.set_proposed_place(&opened.path, &free);
         } else if opened.read_only {
             // A copy with no place on disk: Save proposes a new one beside the original.
-            self.project = ProjectInfo { name: format!("{} (read-only)", opened.name), path: None, saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, seen_passes: Default::default(), saving: None, unread: Default::default(), history_before: history_before.clone() };
+            self.project = ProjectInfo { name: format!("{} (read-only)", opened.name), named: false, path: None, saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, seen_passes: Default::default(), saving: None, unread: Default::default(), history_before: history_before.clone() };
             self.propose_beside(&opened.path);
         } else {
-            self.settings.project_path = opened.path.display().to_string();
-            self.project = ProjectInfo { name: opened.name, path: Some(opened.path), saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, seen_passes: Default::default(), saving: None, unread: Default::default(), history_before: history_before.clone() };
+            let at = opened.path.clone();
+            self.project = ProjectInfo { name: opened.name, named: true, path: Some(opened.path), saved_generation, store: opened.store, proposed: None, notes: opened.notes.clone(), staging: None, raw_not_in_bundle: false, seen_passes: Default::default(), saving: None, unread: Default::default(), history_before: history_before.clone() };
+            self.set_save_fields_from(&at);
         }
         // What could not be read is named, and saves keep it.
         if let Some(notice) = opened.unread.notice() {

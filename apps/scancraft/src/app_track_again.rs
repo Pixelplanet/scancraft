@@ -1022,7 +1022,7 @@ impl ScanCraftApp {
                 continue;
             }
             self.project.name = "Recovered scan".into();
-            self.settings.project_path = super::default_project_path_for(&self.project.name);
+            self.init_save_fields();
             self.start_recovery(Source::Left { old, now }, ids, folders, tally);
             return;
         }

@@ -50,7 +50,7 @@ fn a_new_project_never_replaces_another_project_folder_without_asking() {
     assert!(app.dirty() && staging.join("pass-1/raw.bin").exists());
     app.save_project(folder.clone());
     app.save_conflict_as();
-    assert_eq!(std::path::PathBuf::from(&app.settings.project_path), dir.join("Part (2)"));
+    assert_eq!(app.save_target_field(), dir.join("Part (2)"));
 
     // Save Anyway saves this one there, with its recording, and keeps the other beside it.
     app.save_project(folder.clone());
@@ -2168,7 +2168,7 @@ fn a_failed_save_to_a_proposed_name_can_be_tried_again_there() {
     app.open_project(folder.clone());
     app.open_read_only();
     finish_job(&mut app);
-    let proposal = std::path::PathBuf::from(&app.settings.project_path);
+    let proposal = app.save_target_field();
     assert!(app.project.proposed.is_some(), "a free name is proposed: {}", app.status);
     // The state a failed save leaves: the proposed folder exists but is empty (the lock
     // attempt created it, the job never wrote anything).
@@ -2196,7 +2196,7 @@ fn a_proposed_name_really_taken_is_still_refused() {
     app.open_project(folder.clone());
     app.open_read_only();
     finish_job(&mut app);
-    let proposal = std::path::PathBuf::from(&app.settings.project_path);
+    let proposal = app.save_target_field();
     assert!(app.project.proposed.is_some());
     // Another save really made a project there.
     let mut other = self::app();

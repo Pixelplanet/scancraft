@@ -1158,20 +1158,9 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
         Tool::Scale(id) => crate::ui_orient::scale_form(app, ui, id),
         Tool::IsolateObject => isolate_form(app, ui),
         Tool::AiSegment => crate::ui_ai::ai_segment_form(app, ui),
-        Tool::SaveProject => save_project_form(app, ui),
-    }
-}
-
-/// `path` turned into the other form's path: `<path>.scancraftz` for a bundle, the same path
-/// without that extension for a folder.
-pub(crate) fn switch_save_form(path: &str, bundle: bool) -> String {
-    let ext = format!(".{}", scancraft_io::project::BUNDLE_EXTENSION);
-    let path = path.trim().trim_matches('"').trim().trim_end_matches(['\\', '/']);
-    let has = path.len() > ext.len() && path.is_char_boundary(path.len() - ext.len()) && path[path.len() - ext.len()..].eq_ignore_ascii_case(&ext);
-    match (bundle, has) {
-        (true, false) if !path.is_empty() => format!("{path}{ext}"),
-        (false, true) => path[..path.len() - ext.len()].to_string(),
-        _ => path.to_string(),
+        Tool::SaveProject => {
+            save_project_form(app, ui);
+        }
     }
 }
 
@@ -1244,26 +1233,114 @@ fn notes_and_recording(app: &mut ScanCraftApp, ui: &mut egui::Ui, as_bundle: boo
     ui.add_space(t.space_4);
 }
 
-/// The Save Project card: a project folder or a bundle file and, for a bundle, what goes into it
-/// and where opened bundles are unpacked. (Both become part of Settings once there is a Settings
-/// window; they are kept across starts.)
-fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
+/// The Save Project card: the name, the folder to save in and the form (a project folder or a
+/// bundle file), then the passes, notes, recording and what a bundle takes. The target is made
+/// from the three fields by `crate::storage::save_target` — the same function the direct save and
+/// close / quit use. Returns whether Enter was pressed in the Name field (the modal saves then).
+fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> bool {
     use scancraft_io::bundle::Item;
     let t = Tokens::get();
-    let as_bundle = scancraft_io::project::has_extension(std::path::Path::new(app.settings.project_path.trim().trim_matches('"')), scancraft_io::project::BUNDLE_EXTENSION);
-    let mut index = usize::from(as_bundle);
+    let as_bundle = app.settings.save_bundle;
     let is_bundle_tab = app.project.store.is_bundle();
-    kit::row(ui, "Save as", |ui| {
-        if kit::dropdown(ui, "save_project_form", &mut index, &["Project folder", "Bundle (one file)"], &[true, true]) {
-            app.settings.project_path = switch_save_form(&app.settings.project_path, index == 1);
-            // A project without a place yet is offered a free name in the other form too.
-            if app.project.path.is_none() && !app.settings.project_path.is_empty() {
-                app.settings.project_path = crate::storage::free_path(std::path::PathBuf::from(&app.settings.project_path)).display().to_string();
+    let name_reason = crate::storage::name_problem(&app.settings.save_name);
+    let folder_reason = crate::storage::folder_problem(&app.settings.save_folder);
+    let mut save_now = false;
+
+    // 1. Name: the project's name, full width. A project the user has not named yet gets the
+    // keyboard with the text selected, so typing replaces it.
+    kit::row(ui, "Name", |ui| {
+        let id = ui.id().with("save_project_name");
+        let mut name = app.settings.save_name.clone();
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let out = egui::TextEdit::singleline(&mut name).id(id).font(font).desired_width(ui.available_width()).show(ui);
+        if name != app.settings.save_name {
+            // A pasted path that ends in .scancraftz is split into folder, name and Bundle.
+            match crate::storage::split_bundle_path(&name).filter(|_| name.contains(['/', '\\'])) {
+                Some((folder, stem)) => {
+                    app.settings.save_folder = folder.display().to_string();
+                    app.settings.save_name = stem;
+                    app.settings.save_bundle = true;
+                }
+                None => app.settings.save_name = name,
             }
         }
+        if app.save_name_focus {
+            out.response.request_focus();
+            // Select all, so typing replaces the name.
+            let mut state = out.state;
+            let n = app.settings.save_name.chars().count();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
+            state.store(ui.ctx(), id);
+            app.save_name_focus = false;
+        }
+        if out.response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            save_now = true;
+        }
     });
-    let as_bundle = index == 1;
-    kit::row(ui, if as_bundle { "File" } else { "Folder" }, |ui| path_field(app, ui, if as_bundle { PickPurpose::SaveBundle } else { PickPurpose::SaveFolder }));
+    if let Some(why) = name_reason {
+        kit::status_line(ui, why, t.warning);
+    }
+
+    // 2. Save in: the folder only, full width, Browse… at the right end. A path too long for the
+    // field shows its end; the tooltip shows all of it.
+    kit::row(ui, "Save in", |ui| {
+        ui.horizontal(|ui| {
+            let browsing = app.picker.is_open();
+            let button_w = kit::button_width(ui, "Browse…") + ui.spacing().item_spacing.x;
+            let w = (ui.available_width() - button_w).max(40.0);
+            let id = ui.id().with("save_project_folder");
+            let mut folder = app.settings.save_folder.clone();
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let tip = path_tooltip(ui.painter(), &folder, font, w);
+            let response = end_field(ui, id, &mut folder, w);
+            if folder != app.settings.save_folder {
+                // A pasted path that ends in .scancraftz is split into folder, name and Bundle.
+                match crate::storage::split_bundle_path(&folder) {
+                    Some((dir, stem)) => {
+                        app.settings.save_folder = dir.display().to_string();
+                        app.settings.save_name = stem;
+                        app.settings.save_bundle = true;
+                    }
+                    None => app.settings.save_folder = folder,
+                }
+            }
+            let response = match tip {
+                Some(tip) => response.on_hover_text(tip),
+                None => response,
+            };
+            let _ = response;
+            let button = ui.add_enabled(!browsing, egui::Button::new("Browse…")).on_hover_text("Choose the folder with the Windows file browser").on_disabled_hover_text("A file window is already open");
+            if button.clicked() {
+                app.pick(&ui.ctx().clone(), PickPurpose::SaveFolder);
+            }
+        });
+    });
+    if let Some(why) = &folder_reason {
+        kit::status_line(ui, why, t.warning);
+    }
+
+    // 3. Save as: the form. Switching it changes neither name nor folder.
+    let mut index = usize::from(app.settings.save_bundle);
+    kit::row(ui, "Save as", |ui| {
+        if kit::dropdown(ui, "save_project_form", &mut index, &["Project folder", "Bundle (one file)"], &[true, true]) {
+            app.settings.save_bundle = index == 1;
+        }
+    });
+
+    // 4. The full resulting place, wrapped, never cut; a warning when something else is there.
+    if name_reason.is_none() && folder_reason.is_none() {
+        let target = app.save_target_field();
+        let own = app.project.path.as_ref().is_some_and(|p| crate::storage::same_path(p, &target));
+        ui.add_space(t.space_4);
+        let verb = if own { "Saves into" } else { "Creates" };
+        ui.add(egui::Label::new(format!("{verb} {}", target.display())).wrap());
+        if !own {
+            if let Some(what) = crate::storage::occupied(&target) {
+                kit::status_line(ui, &what, t.warning);
+            }
+        }
+    }
+
     let n = app.passes.len();
     kit::row(ui, "Passes", |ui| kit::value_field(ui, &format!("{n} pass{}{}", if n == 1 { "" } else { "es" }, if app.merged.is_some() || app.mesh.is_some() { " + results" } else { "" }), true));
     notes_and_recording(app, ui, as_bundle);
@@ -1275,7 +1352,7 @@ fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             "Saves the project file (<name>.scancraft) and each pass's data into the folder (created if needed). Saving again overwrites it."
         };
         kit::note(ui, note);
-        return;
+        return save_now;
     }
     ui.add_space(t.space_6);
     kit::section_heading(ui, "Bundle contents");
@@ -1312,28 +1389,35 @@ fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     });
     ui.add_space(t.space_4);
     kit::note(ui, "Writes one .scancraftz file with the ticked contents (hover an item: what it is needed for). These choices are kept and move to Settings later.");
+    save_now
 }
 
-/// The Save Project modal: the Save card's contents (project folder or bundle, where, and what a
-/// bundle takes) in a centred window, like the close and quit questions. Header ×, a click outside
-/// and Esc cancel (as the card's Cancel did: a close or quit waiting for the save stops too).
+/// The Save Project modal: the Save card's contents (name, folder, form, and what a bundle takes)
+/// in a centred window, like the close and quit questions. Header ×, a click outside and Esc
+/// cancel (as the card's Cancel did: a close or quit waiting for the save stops too).
 pub fn save_project_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
     if app.tool != Some(Tool::SaveProject) {
         return;
     }
     let t = Tokens::get();
-    let blocked = app.tool_blocked(Tool::SaveProject);
-    let actions = kit::Actions { primary: Some(("Save", blocked.is_none())), primary_tip: blocked, cancel: Some("Cancel"), ..Default::default() };
+    // Save stays disabled while a field breaks a rule (the reason stands under the field) or the
+    // app is busy; the tooltip says why.
+    let field_reason = crate::storage::name_problem(&app.settings.save_name).map(str::to_string).or_else(|| crate::storage::folder_problem(&app.settings.save_folder));
+    let blocked = app.tool_blocked(Tool::SaveProject).map(str::to_string).or(field_reason);
+    let actions = kit::Actions { primary: Some(("Save", blocked.is_none())), primary_tip: blocked.as_deref(), cancel: Some("Cancel"), ..Default::default() };
     let mut choice = None;
+    let mut save_now = false;
     let max_content = (ctx.input(|i| i.content_rect().height()) * 0.7).max(200.0);
     let modal = egui::Modal::new(egui::Id::new("save_project_modal")).frame(egui::Frame::NONE.fill(t.dialog_footer).corner_radius(t.radius_xl)).show(ctx, |ui| {
-        ui.set_width(460.0);
+        // Wide enough for ordinary paths, less in a small window.
+        let w = (ctx.input(|i| i.content_rect().width()) - 48.0).clamp(320.0, 560.0);
+        ui.set_width(w);
         egui::Frame::NONE.fill(t.dialog_bg).corner_radius(egui::CornerRadius { nw: t.radius_xl, ne: t.radius_xl, sw: 0, se: 0 }).show(ui, |ui| {
             if kit::dialog_header(ui, Tool::SaveProject.icon(), Tool::SaveProject.title(), true) {
                 choice = Some(kit::Choice::Cancel);
             }
             egui::ScrollArea::vertical().max_height(max_content).show(ui, |ui| {
-                egui::Frame::NONE.inner_margin(Margin { left: 12, right: 12, top: 6, bottom: 10 }).show(ui, |ui| kit::scope(ui, |ui| save_project_form(app, ui)));
+                egui::Frame::NONE.inner_margin(Margin { left: 12, right: 12, top: 6, bottom: 10 }).show(ui, |ui| kit::scope(ui, |ui| save_now = save_project_form(app, ui)));
             });
         });
         if let Some(c) = kit::dialog_footer(ui, &actions).choice {
@@ -1346,6 +1430,8 @@ pub fn save_project_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
     match choice {
         Some(kit::Choice::Primary) => app.run_tool(Tool::SaveProject),
         Some(kit::Choice::Cancel) => app.close_tool(),
+        // Enter in the Name field saves, when Save is allowed.
+        _ if save_now && blocked.is_none() => app.run_tool(Tool::SaveProject),
         _ => {}
     }
 }
@@ -1597,14 +1683,11 @@ fn compact(n: usize) -> String {
 /// A path that can be typed, with a Browse button that opens the native dialog. A path too long
 /// for the field is cut by the single-line edit (without an ellipsis), so it carries the whole
 /// path in a tooltip.
-fn path_field(app: &mut ScanCraftApp, ui: &mut egui::Ui, purpose: PickPurpose) {
+fn path_field(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let browsing = app.picker.is_open();
     ui.horizontal(|ui| {
         let button = ui.add_enabled(!browsing, egui::Button::new("Browse…")).on_hover_text("Choose with the Windows file browser").on_disabled_hover_text("A file window is already open");
-        let text = match purpose {
-            PickPurpose::ExportFile => &mut app.settings.export_path,
-            _ => &mut app.settings.project_path,
-        };
+        let text = &mut app.settings.export_path;
         // The button is already placed: what is left of the row is the text box's, in full
         // (a long file name is not cut by a narrower default field).
         let width = ui.available_width().max(40.0);
@@ -1620,13 +1703,42 @@ fn path_field(app: &mut ScanCraftApp, ui: &mut egui::Ui, purpose: PickPurpose) {
             Some(tip) => response.on_hover_text(tip),
             None => response,
         };
-        if response.changed() && purpose == PickPurpose::ExportFile {
+        if response.changed() {
             app.settings.export_path_chosen = true;
         }
         if button.clicked() {
-            app.pick(&ui.ctx().clone(), purpose);
+            app.pick(&ui.ctx().clone(), PickPurpose::ExportFile);
         }
     });
+}
+
+/// A single-line text field that shows the END of a text too long for it (egui's TextEdit shows
+/// the start while it does not have the keyboard): unfocused it paints the text clipped at the
+/// right end; a click turns it into a real edit with the cursor at the end. The caller adds the
+/// tooltip with the whole text.
+fn end_field(ui: &mut egui::Ui, id: egui::Id, text: &mut String, width: f32) -> egui::Response {
+    let t = Tokens::get();
+    let focused = ui.memory(|m| m.has_focus(id));
+    if focused {
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        return egui::TextEdit::singleline(text).id(id).font(font).cursor_at_end(true).desired_width(width).show(ui).response.response;
+    }
+    let (rect, response) = ui.allocate_exact_size(vec2(width, t.control_height), egui::Sense::click());
+    let visuals = ui.style().visuals.widgets.inactive;
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, visuals.corner_radius, visuals.bg_fill);
+    painter.rect_stroke(rect, visuals.corner_radius, visuals.bg_stroke, egui::StrokeKind::Inside);
+    // The text, clipped to the field's inner rect, shifted left so its end shows.
+    let inner = rect.shrink2(vec2(4.0, 2.0));
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let galley = painter.layout_no_wrap(text.clone(), font, visuals.fg_stroke.color);
+    let x = inner.left() + (inner.width() - galley.size().x).min(0.0);
+    let y = inner.center().y - galley.size().y / 2.0;
+    ui.painter_at(inner).galley(pos2(x, y), galley, visuals.fg_stroke.color);
+    if response.clicked() {
+        ui.memory_mut(|m| m.request_focus(id));
+    }
+    response
 }
 
 /// The tooltip a path field needs: the whole path when it does not fit the field (a single-line
@@ -1766,7 +1878,7 @@ fn export_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             }
         }
     });
-    kit::row(ui, "File", |ui| path_field(app, ui, PickPurpose::ExportFile));
+    kit::row(ui, "File", |ui| path_field(app, ui));
     let warning = (!app.settings.export_format.needs_mesh()).then(|| app.working_warning()).flatten();
     let source = if app.settings.export_format.needs_mesh() {
         app.mesh.as_ref().map(|m| format!("Mesh · {} triangles", thousands(m.analysis.triangle_count))).unwrap_or_else(|| "—".into())

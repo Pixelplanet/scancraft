@@ -50,7 +50,11 @@ pub struct ProjectTab {
     tool: Option<Tool>,
     camera: Camera,
     framed_radius: f32,
-    project_path: String,
+    /// The Save card's three values (swapped with the active tab's in `settings`): the folder to
+    /// save in, the name, and the form (`true`: a bundle).
+    save_folder: String,
+    save_name: String,
+    save_bundle: bool,
     /// Unsaved changes when it was parked (the active tab's are computed live).
     pub dirty: bool,
 }
@@ -96,7 +100,9 @@ impl ProjectTab {
             tool: None,
             camera,
             framed_radius: 0.0,
-            project_path: String::new(),
+            save_folder: String::new(),
+            save_name: String::new(),
+            save_bundle: false,
             dirty: false,
         }
     }
@@ -158,7 +164,9 @@ impl ScanCraftApp {
         swap(&mut self.framed_radius, &mut tab.framed_radius);
         // An eased reframe belongs to the view it started from.
         self.view_follow = super::ViewFollow::default();
-        swap(&mut self.settings.project_path, &mut tab.project_path);
+        swap(&mut self.settings.save_folder, &mut tab.save_folder);
+        swap(&mut self.settings.save_name, &mut tab.save_name);
+        swap(&mut self.settings.save_bundle, &mut tab.save_bundle);
         // A stopped pass waiting for its worker belongs to the project it was captured in.
         swap(&mut self.pending_final, &mut tab.pending_final);
         swap(&mut self.scan_workers, &mut tab.scan_workers);
@@ -199,8 +207,8 @@ impl ScanCraftApp {
         self.project.saved_generation = if dirty { 0 } else { self.next_generation };
         // Passes whose scan worker ended while another tab was shown get their final points now.
         self.refresh_pending_final(None);
-        if self.settings.project_path.is_empty() {
-            self.settings.project_path = super::default_project_path_for(&self.project.name);
+        if self.settings.save_folder.is_empty() && self.settings.save_name.is_empty() {
+            self.init_save_fields();
         }
     }
 
@@ -294,7 +302,6 @@ impl ScanCraftApp {
         self.tabs.push(ProjectTab::empty(name));
         let i = self.tabs.len() - 1;
         self.activate(i);
-        self.settings.project_path = super::default_project_path_for(&self.project.name);
         self.close_prompt = None;
         self.pending_close = false;
         self.say(Tone::Normal, format!("New project: {}", self.project.name));
