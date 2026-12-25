@@ -1484,18 +1484,44 @@ fn finish(
         .collect();
     // Fold contiguous identical `NotChecked` groups so unlinked frames between checked neighbours
     // are reported as runs instead of hundreds of single-frame entries.
-    let mut folded: Vec<Group> = Vec::with_capacity(raw_groups.len());
-    for g in raw_groups {
+    report.groups = fold_not_checked(raw_groups);
+    report.decision = if report.moved || !aside.is_empty() {
+        Decision::Changed
+    } else {
+        Decision::Unchanged(why.into())
+    };
+    Ok(report)
+}
+
+/// Folds runs of identical `NotChecked` verdicts into one group. Groups interleave (a part's
+/// frames need not be contiguous), so a merge may not reach across a frame with another verdict,
+/// wherever it stands, and the run's `last` is the frame with the largest number, not the last
+/// group merged in.
+fn fold_not_checked(raw: Vec<Group>) -> Vec<Group> {
+    let most = raw
+        .iter()
+        .flat_map(|g| g.frames.iter())
+        .max()
+        .copied()
+        .unwrap_or(0);
+    let mut checked = vec![false; most + 1];
+    for g in &raw {
+        if !matches!(g.verdict, Verdict::NotChecked(_)) {
+            for &f in &g.frames {
+                checked[f] = true;
+            }
+        }
+    }
+    let mut folded: Vec<Group> = Vec::with_capacity(raw.len());
+    for g in raw {
         let merge = if let (Some(prev), Verdict::NotChecked(r2)) = (folded.last(), &g.verdict) {
             if let Verdict::NotChecked(r1) = &prev.verdict {
                 if r1 == r2 {
-                    let prev_end = *prev.frames.last().expect("a group has frames");
-                    let next_start = g.frames[0];
-                    // No Main or SetAside frame lies in (prev_end, next_start).
-                    !folded.iter().any(|other| {
-                        !matches!(other.verdict, Verdict::NotChecked(_))
-                            && other.frames.iter().any(|&f| f > prev_end && f < next_start)
-                    })
+                    let lo = prev.frames[0].min(g.frames[0]);
+                    let hi = (*prev.frames.last().expect("a group has frames"))
+                        .max(*g.frames.last().expect("a group has frames"));
+                    // No Main or SetAside frame lies anywhere in the merged run.
+                    !(lo..=hi).any(|f| checked[f])
                 } else {
                     false
                 }
@@ -1507,19 +1533,87 @@ fn finish(
         };
         if merge {
             let prev = folded.last_mut().expect("has prev");
+            let later = *g.frames.last().expect("a group has frames")
+                > *prev.frames.last().expect("a group has frames");
             prev.frames.extend(g.frames);
             prev.frames.sort_unstable();
-            prev.last = g.last;
+            if later {
+                prev.last = g.last;
+            }
             prev.points += g.points;
         } else {
             folded.push(g);
         }
     }
-    report.groups = folded;
-    report.decision = if report.moved || !aside.is_empty() {
-        Decision::Changed
-    } else {
-        Decision::Unchanged(why.into())
-    };
-    Ok(report)
+    folded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn group(frames: &[usize], verdict: Verdict) -> Group {
+        let at = |i: usize| (0u32, i as u64 + 1, (i as u64 + 1) * 66);
+        Group {
+            frames: frames.to_vec(),
+            first: at(frames[0]),
+            last: at(*frames.last().expect("a group has frames")),
+            points: frames.len(),
+            verdict,
+        }
+    }
+
+    fn not_checked(frames: &[usize]) -> Group {
+        group(frames, Verdict::NotChecked("too little shape".into()))
+    }
+
+    #[test]
+    fn folded_runs_do_not_reach_across_checked_frames_and_keep_the_largest_last() {
+        // Interleaved groups: {5, 50} and {6} with a Main frame at 10 between them must not merge.
+        let raw = vec![
+            not_checked(&[5, 50]),
+            not_checked(&[6]),
+            group(&[10], Verdict::Main),
+        ];
+        let folded = fold_not_checked(raw);
+        assert_eq!(folded.len(), 3, "{folded:?}");
+        assert_eq!(folded[0].frames, vec![5, 50]);
+        assert_eq!(folded[1].frames, vec![6]);
+
+        // Without a checked frame in between they merge, and `last` is the largest frame's,
+        // not the last group merged in (frame 6 would report the run as "5 to 6").
+        let raw = vec![not_checked(&[5, 50]), not_checked(&[6])];
+        let folded = fold_not_checked(raw);
+        assert_eq!(folded.len(), 1, "{folded:?}");
+        assert_eq!(folded[0].frames, vec![5, 6, 50]);
+        assert_eq!(folded[0].first, (0, 6, 6 * 66), "{folded:?}");
+        assert_eq!(folded[0].last, (0, 51, 51 * 66), "{folded:?}");
+
+        // Contiguous runs of one reason still fold into one, last taken from the largest frame.
+        let raw = vec![not_checked(&[1, 2]), not_checked(&[3, 4])];
+        let folded = fold_not_checked(raw);
+        assert_eq!(folded.len(), 1, "{folded:?}");
+        assert_eq!(folded[0].frames, vec![1, 2, 3, 4]);
+        assert_eq!(folded[0].last, (0, 5, 5 * 66));
+
+        // A different reason does not merge.
+        let raw = vec![
+            not_checked(&[1, 2]),
+            group(&[3], Verdict::NotChecked("another reason".into())),
+            not_checked(&[4]),
+        ];
+        let folded = fold_not_checked(raw);
+        assert_eq!(folded.len(), 3, "{folded:?}");
+        // A checked frame inside an earlier run's span blocks a later merge that would reach
+        // across it, even when that frame is only processed afterwards.
+        let raw = vec![
+            not_checked(&[4, 9]),
+            not_checked(&[5]),
+            group(&[6], Verdict::Main),
+        ];
+        let folded = fold_not_checked(raw);
+        assert_eq!(folded.len(), 3, "{folded:?}");
+        assert_eq!(folded[0].frames, vec![4, 9]);
+        assert_eq!(folded[1].frames, vec![5]);
+    }
 }
