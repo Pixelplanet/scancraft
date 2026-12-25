@@ -99,74 +99,78 @@ const MASK_VERSION: u32 = 5;
 impl ObjectMask {
     /// The mask as stored in a project (`pass-<id>/object.bin`): magic, version, fingerprint,
     /// point count, fallback flag, table plane (flag, normal, d), unsure state (0 none, 1 plate
-/// edge, 2 only the plane, 3 close call, 4 lying flat), then one bit per surfel.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let quantised = self.kf_key.and_then(|_| self.positions.as_deref().filter(|p| p.len() == self.object.len()).and_then(quantise_positions));
-        let extra = match (self.kf_key, &quantised) {
-            (Some(_), Some(q)) => 17 + 24 + q.codes.len() * 6,
-            (Some(_), None) => 17,
-            (None, _) => 1,
-        };
+    /// edge, 2 only the plane, 3 close call, 4 lying flat), then one bit per surfel. Written out
+    /// piece by piece, so a save does not build the whole buffer first.
+    pub fn write_to(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        let positions = self.kf_key.and_then(|_| self.positions.as_deref().filter(|p| p.len() == self.object.len()));
+        let quantised = positions.and_then(quantise_step);
         let version = if quantised.is_some() { MASK_VERSION } else { MASK_VERSION_V4 };
-        let mut b = Vec::with_capacity(43 + self.object.len().div_ceil(8) + extra);
-        b.extend_from_slice(MASK_MAGIC);
-        b.extend_from_slice(&version.to_le_bytes());
-        b.extend_from_slice(&self.key.to_le_bytes());
-        b.extend_from_slice(&(self.object.len() as u64).to_le_bytes());
-        b.push(self.fallback as u8);
+        w.write_all(MASK_MAGIC)?;
+        w.write_all(&version.to_le_bytes())?;
+        w.write_all(&self.key.to_le_bytes())?;
+        w.write_all(&(self.object.len() as u64).to_le_bytes())?;
+        w.write_all(&[self.fallback as u8])?;
         match &self.support {
             Some(p) => {
-                b.push(1);
+                w.write_all(&[1])?;
                 for v in p.normal.to_array().into_iter().chain([p.d]) {
-                    b.extend_from_slice(&v.to_le_bytes());
+                    w.write_all(&v.to_le_bytes())?;
                 }
             }
             None => {
-                b.push(0);
-                b.extend_from_slice(&[0u8; 16]);
+                w.write_all(&[0])?;
+                w.write_all(&[0u8; 16])?;
             }
         }
-        b.push(match self.unsure {
+        w.write_all(&[match self.unsure {
             None => 0,
             Some(Unsure::PlateEdge) => 1,
             Some(Unsure::OnlyThePlane) => 2,
             Some(Unsure::CloseCall) => 3,
             Some(Unsure::LyingFlat) => 4,
-        });
+        }])?;
         let mut byte = 0u8;
         for (i, o) in self.object.iter().enumerate() {
             if *o {
                 byte |= 1 << (i % 8);
             }
             if i % 8 == 7 {
-                b.push(byte);
+                w.write_all(&[byte])?;
                 byte = 0;
             }
         }
         if self.object.len() % 8 != 0 {
-            b.push(byte);
+            w.write_all(&[byte])?;
         }
         match self.kf_key {
             Some(kf_key) => {
-                b.push(1);
-                b.extend_from_slice(&kf_key.to_le_bytes());
-                match &quantised {
-                    Some(q) => {
-                        b.extend_from_slice(&(q.codes.len() as u64).to_le_bytes());
-                        for v in q.origin.into_iter().chain(q.step) {
-                            b.extend_from_slice(&v.to_le_bytes());
+                w.write_all(&[1])?;
+                w.write_all(&kf_key.to_le_bytes())?;
+                match (positions, quantised) {
+                    (Some(p), Some((origin, step))) => {
+                        w.write_all(&(p.len() as u64).to_le_bytes())?;
+                        for v in origin.into_iter().chain(step) {
+                            w.write_all(&v.to_le_bytes())?;
                         }
-                        for code in &q.codes {
-                            for c in code {
-                                b.extend_from_slice(&c.to_le_bytes());
+                        // The codes stream out per position, not collected into a copy first.
+                        for pos in p {
+                            for a in 0..3 {
+                                w.write_all(&quantise_code(pos[a], a, origin, step).to_le_bytes())?;
                             }
                         }
                     }
-                    None => b.extend_from_slice(&0u64.to_le_bytes()),
+                    _ => w.write_all(&0u64.to_le_bytes())?,
                 }
             }
-            None => b.push(0),
+            None => w.write_all(&[0])?,
         }
+        Ok(())
+    }
+
+    /// The mask as stored in a project, as one buffer ([`write_to`](Self::write_to) into a Vec).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(43 + self.object.len().div_ceil(8) + 17 + self.positions.as_deref().map_or(0, |p| p.len() * 6));
+        self.write_to(&mut b).expect("writing to a Vec cannot fail");
         b
     }
 
@@ -266,15 +270,9 @@ impl ObjectMask {
 }
 
 /// Positions as `origin + code * step` per axis, codes in 0..=65535.
-struct QuantisedPositions {
-    origin: [f32; 3],
-    step: [f32; 3],
-    codes: Vec<[u16; 3]>,
-}
-
-/// `positions` quantised inside their bounding box; `None` when one is not finite or there are
-/// none.
-fn quantise_positions(positions: &[[f32; 3]]) -> Option<QuantisedPositions> {
+/// The bounding-box quantisation of `positions`: origin and step; `None` when one is not finite or
+/// there are none. A value's code is [`quantise_code`].
+fn quantise_step(positions: &[[f32; 3]]) -> Option<([f32; 3], [f32; 3])> {
     if positions.is_empty() || positions.iter().flatten().any(|v| !v.is_finite()) {
         return None;
     }
@@ -290,9 +288,12 @@ fn quantise_positions(positions: &[[f32; 3]]) -> Option<QuantisedPositions> {
     if step.iter().any(|s| !s.is_finite()) {
         return None;
     }
-    let code = |v: f32, a: usize| if step[a] > 0.0 { ((v - min[a]) / step[a]).round().clamp(0.0, 65535.0) as u16 } else { 0 };
-    let codes = positions.iter().map(|p| [code(p[0], 0), code(p[1], 1), code(p[2], 2)]).collect();
-    Some(QuantisedPositions { origin: min, step, codes })
+    Some((min, step))
+}
+
+/// One axis of a position as its quantised code (the same rounding as the stored format uses).
+fn quantise_code(v: f32, a: usize, origin: [f32; 3], step: [f32; 3]) -> u16 {
+    if step[a] > 0.0 { ((v - origin[a]) / step[a]).round().clamp(0.0, 65535.0) as u16 } else { 0 }
 }
 
 /// One pass's cached isolation and the Plane Cut it was cut by (pass frame), if any.

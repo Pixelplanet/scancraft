@@ -23022,4 +23022,10 @@ pub(crate) mod tests {
         use super::*;
         include!("review_tests.rs");
     }
+
+    /// The memory a save needs (open-issues 4.18) and the leftover files of a killed save.
+    mod save_memory {
+        use super::*;
+        include!("save_memory_tests.rs");
+    }
 }

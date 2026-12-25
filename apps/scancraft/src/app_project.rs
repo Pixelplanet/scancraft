@@ -241,9 +241,11 @@ pub(crate) struct SaveInput {
     passes: Vec<SavePass>,
     reference: Option<u32>,
     next_pass_id: u32,
-    merged: Option<(PointCloud, Vec<u32>)>,
+    /// The merged model, shared with the app: a save writes it without copying it on the UI thread.
+    merged: Option<(Arc<PointCloud>, Vec<u32>)>,
     merged_table_cut: Option<scancraft_fusion::KnownTable>,
-    mesh: Option<scancraft_core::Mesh>,
+    /// The mesh, shared with the app.
+    mesh: Option<Arc<scancraft_core::Mesh>>,
     settings: serde_json::Value,
     notes: String,
     /// What could not be read when the project was opened: kept as it is.
@@ -285,7 +287,31 @@ impl SaveInput {
         // save puts its own in place: those are then written again as they are now.
         let running = |id: u32| self.scan_workers.running(id) > 0;
         let late: Vec<_> = self.passes.iter().filter(|p| running(p.0)).filter_map(|p| Some((p.0, p.4.capture.clone()?))).collect();
-        let not_brought = project::save_keeping(dir, &self.into_project(name)?, previous, &unread)?;
+        let SaveInput { passes, reference, next_pass_id, merged, merged_table_cut, mesh, settings, notes, .. } = self;
+        // The project without its keyframes and results: a save copies the keyframes out of each
+        // pass's tracker one pass at a time, while that pass's files are written (never all
+        // passes at once), and writes the shared merged model and mesh without copying them.
+        let mut stored = Vec::with_capacity(passes.len());
+        let mut trackers: Vec<(u32, SharedTracker)> = Vec::with_capacity(passes.len());
+        for (id, pass_name, frames, visible, meta, tracker, surface, edit, rgb_keyframes, mask, markers) in passes {
+            trackers.push((id, tracker));
+            stored.push(StoredPass { id, name: pass_name, frames, visible, meta, keyframes: Vec::new(), surface, edit, rgb_keyframes, mask, markers });
+        }
+        let project = StoredProject { name, reference, next_pass_id, passes: stored, merged: None, merged_table_cut, cleaned: None, mesh: None, settings, notes };
+        let mut keyframes_of = |id: u32| -> Result<Vec<scancraft_slam::KeyframeData>, String> {
+            let tracker = trackers.iter().find(|(i, _)| *i == id).map(|(_, t)| t).ok_or_else(|| format!("pass {id} has no tracker"))?;
+            let t = tracker.lock().map_err(|_| "A pass's tracker is unavailable".to_string())?;
+            Ok(t.keyframes().iter().map(scancraft_slam::Keyframe::to_data).collect())
+        };
+        let not_brought = project::save_keeping_with(
+            dir,
+            &project,
+            previous,
+            &unread,
+            &mut keyframes_of,
+            merged.as_ref().map(|(cloud, from)| (cloud.as_ref(), from.as_slice())),
+            mesh.as_deref(),
+        )?;
         // The project is complete on disk now. Kept files that were not at the old place to copy
         // are a note, not a failed save: they stay there, and the message says which and where.
         let mut note = None;
@@ -306,16 +332,6 @@ impl SaveInput {
             }
         }
         Ok(note)
-    }
-
-    /// The project to write, named `name` (runs in the job: it locks the passes' trackers).
-    fn into_project(self, name: String) -> Result<StoredProject, String> {
-        let mut stored = Vec::with_capacity(self.passes.len());
-        for (id, pass_name, frames, visible, meta, tracker, surface, edit, rgb_keyframes, mask, markers) in self.passes {
-            let Ok(t) = tracker.lock() else { return Err("A pass's tracker is unavailable".into()) };
-            stored.push(StoredPass { id, name: pass_name, frames, visible, meta, keyframes: t.keyframes().iter().map(scancraft_slam::Keyframe::to_data).collect(), surface, edit, rgb_keyframes, mask, markers });
-        }
-        Ok(StoredProject { name, reference: self.reference, next_pass_id: self.next_pass_id, passes: stored, merged: self.merged, merged_table_cut: self.merged_table_cut, cleaned: None, mesh: self.mesh, settings: self.settings, notes: self.notes })
     }
 }
 
@@ -1941,9 +1957,9 @@ impl ScanCraftApp {
                 .collect(),
             reference: self.reference_pass(),
             next_pass_id: self.next_pass_id,
-            merged: self.merged.as_ref().map(|m| ((*m.layer.cloud).clone(), m.passes.clone())),
+            merged: self.merged.as_ref().map(|m| (Arc::clone(&m.layer.cloud), m.passes.clone())),
             merged_table_cut: self.merged.as_ref().and_then(|m| m.table_cut),
-            mesh: self.mesh.as_ref().map(|m| (*m.mesh).clone()),
+            mesh: self.mesh.as_ref().map(|m| Arc::clone(&m.mesh)),
             settings: {
                 let mut settings = serde_json::json!({
                 "min_mm": self.settings.min_mm,
@@ -2252,6 +2268,11 @@ impl ScanCraftApp {
                 self.spawn_job("Saving the bundle", move || {
                     let saved = (|| {
                         let flushed = input.wait_for_recordings(RECORDING_FLUSH);
+                        // A killed save's temporary files go (the working folder is this tab's own).
+                        let removed = scancraft_io::fsutil::remove_stale_save_tmp(&dir);
+                        if !removed.is_empty() {
+                            log::info!("removed {} temporary files of a killed save below {}", removed.len(), dir.display());
+                        }
                         let write_note = input.write(name.clone(), &dir, None)?;
                         if !flushed {
                             log::warn!("a raw recording was still being written while saving");
@@ -2458,6 +2479,11 @@ impl ScanCraftApp {
                     }
                     _ => (Vec::new(), None),
                 };
+                // A killed save's temporary files go (the folder is locked by this tab or this job).
+                let removed = scancraft_io::fsutil::remove_stale_save_tmp(&target);
+                if !removed.is_empty() {
+                    log::info!("removed {} temporary files of a killed save below {}", removed.len(), target.display());
+                }
                 let write_note = input.write(name.clone(), &target, old_dir.as_deref()).inspect_err(|_| workdir::remove_copies(&copied))?;
                 // Recorded before the project had a folder: moved in.
                 let staged = staging.as_deref().and_then(|st| staging_note(st, move_raw_files(st, &target)));
@@ -2547,6 +2573,11 @@ impl ScanCraftApp {
                         Ok(w) => w,
                         Err(e) => return JobResult::Failed(format!("Could not open the bundle: {e}")),
                     };
+                    // A killed save's temporary files go (the working folder is locked and ours).
+                    let removed = scancraft_io::fsutil::remove_stale_save_tmp(work.dir());
+                    if !removed.is_empty() {
+                        log::info!("removed {} temporary files of a killed save below {}", removed.len(), work.dir().display());
+                    }
                     match read_opened(work.dir()) {
                         Ok(mut opened) => {
                             opened.path = bundle;
@@ -2565,6 +2596,11 @@ impl ScanCraftApp {
                 self.spawn_job("Opening the project", move || {
                     // Taken before reading: a save by someone else after this is a conflict.
                     let seen = scancraft_io::project::project_file_stamp(&dir);
+                    // A killed save's temporary files go (the lock is held: no save runs here).
+                    let removed = scancraft_io::fsutil::remove_stale_save_tmp(&dir);
+                    if !removed.is_empty() {
+                        log::info!("removed {} temporary files of a killed save below {}", removed.len(), dir.display());
+                    }
                     match read_opened(&dir) {
                         Ok(mut opened) => {
                             opened.store = Store::folder(lock, seen);
@@ -2681,6 +2717,11 @@ impl ScanCraftApp {
                 Ok(w) => w,
                 Err(e) => return JobResult::Failed(format!("Could not recover {}: {e}", dir.display())),
             };
+            // A killed save's temporary files go (the recovered working folder is ours alone).
+            let removed = scancraft_io::fsutil::remove_stale_save_tmp(work.dir());
+            if !removed.is_empty() {
+                log::info!("removed {} temporary files of a killed save below {}", removed.len(), work.dir().display());
+            }
             let missing = !work.bundle().exists();
             match read_opened(work.dir()) {
                 Ok(mut opened) => {
