@@ -661,3 +661,25 @@ fn after_a_pause_the_rate_does_not_decide_between_like_sides() {
         assert!(!paused || pass.reason() == "ambiguous");
     }
 }
+
+/// Points in one row, and nothing else to hold the frame but the turn about that row: no point
+/// moves with it, so there is no motion per millimetre.
+#[test]
+fn a_turn_that_moves_no_point_is_no_motion() {
+    let row = |i: i32| {
+        let a = 0.7 * i as f32;
+        let normal = Vec3::new(a.cos(), a.sin(), if i % 2 == 0 { 0.5 } else { -0.5 }).normalize();
+        (Vec3::new(0., 250., 2. * i as f32), normal)
+    };
+    let source: Surface = (-15..15).map(row).collect();
+    let target = PlaneTarget::new(source.iter().map(|p| p.0).collect(), source.iter().map(|p| p.1).collect());
+    let mut tracker = Tracker::new();
+    tracker.set_turntable_turn_limit(true);
+    let fit = point_to_plane::settled(&source, &target, Transform::default(), &[4., 2.], 10);
+    assert_eq!(fit.inliers, source.len());
+    let pose = tracker.beside(&source, &target, fit, 0.5).pose;
+    assert!(pose.translation.length() < 0.01, "{pose:?}");
+    // Whatever else gives a pose that is none: it fits nowhere, and the search goes on.
+    let nowhere = Transform::from_translation(Vec3::splat(f32::NAN));
+    assert_eq!(point_to_plane::settled(&source, &target, nowhere, &[4., 2.], 10).inliers, 0);
+}
