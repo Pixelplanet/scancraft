@@ -1724,8 +1724,15 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         TrackingMode::Marker => Some(Box::new(turntable_split(seeded(scancraft_markers::MarkerTracker::new(marker_config(config.light, config.object, marker_line_pieces_effective(config, options.marker_line_pieces))), &options.marker_seed), config))),
         TrackingMode::GlobalMarker => Some(Box::new(turntable_split(
             match &options.global_markers {
+                // The one-step scan builds its map with phase 1 too, but without the map repair
+                // (review map-code-7, 2026-12-24: at a loop closure it moved well-measured
+                // entries onto the drifted ones); only the marker map capture repairs.
                 GlobalMarkerStep::Build => seeded(scancraft_markers::GlobalMarkerSession::phase1(marker_config(config.light, config.object, marker_line_pieces_effective(config, options.marker_line_pieces))), &options.marker_seed),
-                GlobalMarkerStep::CaptureMap => scancraft_markers::GlobalMarkerSession::phase1(marker_config(config.light, config.object, marker_line_pieces_effective(config, options.marker_line_pieces))),
+                GlobalMarkerStep::CaptureMap => {
+                    let mut cfg = marker_config(config.light, config.object, marker_line_pieces_effective(config, options.marker_line_pieces));
+                    cfg.repair_map = true;
+                    scancraft_markers::GlobalMarkerSession::phase1(cfg)
+                }
                 GlobalMarkerStep::Track(map) => scancraft_markers::GlobalMarkerSession::phase2_with(marker_config(config.light, config.object, marker_line_pieces_effective(config, options.marker_line_pieces)), map.clone()),
             },
             config,

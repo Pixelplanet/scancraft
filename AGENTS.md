@@ -1054,3 +1054,38 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   warning in the status line; a USB restart whose reboot write is refused is an error; the driver
   tests need no `sleep`; the light alert ends with a "Scanner Is Off" action and hides no progress
   pill. No scanner, no Windows here.
+- 2026-12-24 (agent pool, branch `agent/j-20261224-083524-e6e9`) — **Marker map capture fixes**
+  (`docs/reports/2026-12-24-marker-map-doubles.md`): `global.rs::join_doubles` joins doubled
+  stickers by a trial refinement before `refine_map` (never entries seen together in one frame);
+  `tracker.rs::repair_contradicted` re-places an entry that 3 frames contradict while the others
+  agree (map captures only; normal-speed lost frames 50 -> 22 of 207 total, fast-speed cause
+  diagnosed but open); `library.rs::rename_in` renames a stored map (id stays, atomic, no
+  overwrite; not wired into the app). Simulator only; an orbit-case map-error regression of the
+  repair is documented in the report.
+- 2026-12-24 (same branch, step E) — **Marker map repair regression root-caused and fixed**
+  (report updated): old observations of a re-placed entry stayed in the recorded frames and
+  pulled the final refinement back (round 0 has no outlier rejection). Fixes: the repair drops
+  the entry's old observations on re-placement (`61b0a03d`), and `global.rs::prune_weak_entries`
+  leaves entries with <5 kept observations or median residual >3x the map median out of the
+  stored map (`2e3ba22c`). All 40 measured cases (main + orbit, seeds 1-8) within target:
+  worst within dev + 0.02 mm, no entry >1 mm off, lost not above dev. Fast-speed lost-frame
+  cause diagnosed with numbers (young map, 3-5 inliers < reloc_min_inliers = 6, bootstrap
+  chicken-and-egg), not fixed.
+- 2026-12-24 (same branch, review steps 1-5) — An independent review of the marker map work
+  (commit `9edf1d98`, two reviewers + a second reader) found 11 code findings and 1 measuring
+  finding; each settled in its own run, test first, details in
+  `docs/reports/2026-12-24-marker-map-doubles.md` ("Review" part). Step 1: the id is the file
+  name again (settles map-code-3/4/8/11 together). Step 2: the repair is gated off in turntable
+  passes, limited to young entries (<20 observations, never seeded) and has its own
+  `repair_map` switch set only for the map capture (map-code-1/7/10). Step 3: `join_doubles`
+  candidates carry marker ids not list positions (panic fix, map-code-2), `rms_before`/`pruned`
+  from the first refinement so the "something moved" warning survives a join candidate
+  (map-code-6), weak-entry pruning gets an absolute residual floor and the texts are corrected
+  (map-code-9; honest cost: orbit-0.02 seed 3 worst 0.093 -> 0.272 mm). Step 4: drifted doubles
+  after a loop closure join by case 1 (shared stickers, join within the noise) and case 2
+  (>=3 pairs of one closure tried together, whole-map refinement without outlier rejection,
+  RMS + side guards); stickers on the two faces of a plate never join; 1-2-pair closures stay
+  open (map-code-5). Step 5: the measuring example counts missing stickers and all tables were
+  re-measured dev beside branch; it showed the branch leaves out one correct sticker in normal
+  seeds 6/7/8 and orbit-0.02 seeds 1/4 (dev: normal 7, orbit-0.035 seeds 3/7) — open, on the
+  §4.10 list. Lost frames over the review: 1641 -> 1445 over 119 captures, none worse.

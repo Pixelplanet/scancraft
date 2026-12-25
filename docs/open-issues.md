@@ -1503,12 +1503,60 @@ captures track against the chosen map, and later passes on the same map take the
 placement without Align. Report: `docs/reports/2026-12-09-global-marker-workflow.md`. Open:
 
 - a POP 4 test with the user (map of a board with stickers, two passes of an object on it);
-- about half the frames of a marker map capture are lost in the simulator's orbit (a sticker
-  entered off its place keeps nearby fits a prior until the refinement; report §4.2);
-- the growing map drifts and takes a sticker twice when the capture moves fast (report §4.3): a
-  loop-closing merge of near-duplicate markers before refining;
 - Revo's Global Markers Library entries (format unknown, the library on this PC is empty); export
-  to Revo; renaming a library map.
+  to Revo.
+
+**Done 2026-12-24** (branch `agent/j-20261224-083524-e6e9`, report
+`docs/reports/2026-12-24-marker-map-doubles.md`):
+
+- the growing map no longer takes a sticker twice in the easy cases: `global.rs::join_doubles`
+  joins candidate pairs before `refine_map`, never for entries seen together in one frame.
+  **Review step 4 corrected this claim** (see below): drifted doubles after a loop closure were
+  almost never joined by the first rule;
+- lost capture frames: normal speed 50 -> 22 of 207 total, by `tracker.rs::repair_contradicted`
+  (an entry that 3 frames in a row contradict while the others agree is placed again from its
+  observations; phase 1 only). The fast-speed losses are a different cause (young map, 3-5
+  inliers < reloc_min_inliers = 6, relocation confirmation never fires — a bootstrap
+  chicken-and-egg) and are open;
+- `library.rs::rename_in` renames a stored map (id stays, file follows the name, atomic write,
+  never overwrites). Library only; the app does not call it yet.
+
+**Step E (same branch, commits `61b0a03d`/`2e3ba22c`/`fafb4163`)** — the repair's orbit-case
+regression root-caused and fixed: old observations of a re-placed entry stayed in the recorded
+frames and pulled the final refinement back (round 0 has no outlier rejection). Fixes: the
+repair drops the entry's old observations on re-placement (fresh list), and
+`global.rs::prune_weak_entries` leaves entries with <5 kept observations or median residual
+>3x the map median out of the stored map. All 40 measured cases (main + orbit, seeds 1-8)
+within target: worst within dev + 0.02 mm, no entry >1 mm off, lost not above dev.
+
+Still open from that work: the fast-speed lost-frame cause (above); the app wiring of
+`rename_in`; the POP 4 test above.
+
+**Review steps 1-4 (same branch, 2026-12-24)** — an independent review's findings, each fixed
+with a test that fails without the fix; details in the report's review sections. Step 4
+(map-code-5) replaced the double-join rule: case 1 (the frames of both entries share >= 3 other
+stickers — the once-refined map decides, join within the noise) and case 2 (all candidate pairs
+of a closure tested together, at least 3, whole-map refinement without outlier rejection, RMS
+back at the noise level and both sides of every pair on the joined place, else drop the worst
+pair and repeat). Measured on the new drifted-loop scene: 7 re-entered stickers after a
+closure — old code joined 0 in all 8 configs (worst distance error 18.8-24.4 mm), new code
+resolves all (one entry per sticker, worst 0.05-0.30 mm); stickers on the two faces of a plate
+never join (with both acceptance guards off the trial wrongly joins all 6 opposite pairs,
+measured). **Still open**: a closure with only 1-2 re-entered stickers and no shared stickers is
+not joined (case 2's minimum of 3 pairs is essential for safety; measured: at 0.05 mm noise
+joined 0 in all 4 two-double configs, worst 26 mm; at 0.15 mm case 1 joins them in 3 of 4 — a
+noise-dependent gray zone, documented, not tuned).
+
+**Review step 5 (same branch, 2026-12-24)** — honest measuring: the example
+`marker_map_capture` now also counts missing stickers (a true sticker seen in >= 10 frames with
+no stored entry within 8 mm, and how many of those the growing map had held), and all report
+tables were re-measured dev beside branch with the entries column, plus 16 captures with fresh
+seeds 20-35 once. New open point found by those columns: **the branch leaves out one correct
+sticker** (seen >= 10 frames, held by the growing map) in normal seeds 6, 7, 8 and orbit-0.02
+seeds 1, 4; dev does it in normal seed 7 and orbit-0.035 seeds 3, 7. Not fixed — the pruning
+that removes wrong entries also removes these. The measuring example needs a small edit to
+compile on dev (named in the report: `RefineReport::joined` and `MarkerTrackerConfig::repair_map`
+do not exist there).
 
 ### 4.11 Every scan mode done, then fine-tuned; test objects per tracking mode (user, 2026-12-12) — planned
 
