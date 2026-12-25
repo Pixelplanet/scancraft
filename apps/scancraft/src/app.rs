@@ -16397,7 +16397,7 @@ mod tests {
         assert_eq!((r.rows.len(), r.missing), (rows, 0));
         assert!(c.frames + 2 >= rows && c.max_translation_mm < 0.05 && c.max_rotation_deg < 0.01 && c.state_differs == 0, "{c:?}");
         // From the bundle, headless, as on the command line.
-        assert_eq!(crate::replay::replay_pass_cli(&bundle, 1, false, Some(&dir.join("replay")), None, None, None), 0);
+        assert_eq!(crate::replay::replay_pass_cli(&bundle, 1, false, Some(&dir.join("replay")), None, None, None, false), 0);
         assert!(dir.join("replay/replay-pass-1.csv").is_file() && dir.join("replay/replay-pass-1.ply").is_file());
         // Every recorded frame, as offline re-processing does it.
         let all = crate::replay::replay_pass(&folder, 1, crate::replay::ReplayFrames::All).unwrap();
@@ -17213,7 +17213,7 @@ mod tests {
         assert!(next.orphan_captures[0].1 > 0);
         assert!(next.orphan_captures_message().contains(&orphan.display().to_string()));
         // It can be replayed as it is (no project file).
-        assert_eq!(crate::replay::replay_pass_cli(&orphan, 1, false, None, None, None, None), 0);
+        assert_eq!(crate::replay::replay_pass_cli(&orphan, 1, false, None, None, None, None, false), 0);
         next.delete_orphan_captures();
         assert!(!orphan.exists() && next.orphan_captures.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
