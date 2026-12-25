@@ -399,4 +399,40 @@ The app's tests were not run with this code yet.
 - **The round part on the platter** drifts and still comes back in wrong places at times. Shape does not tell there; it needs colour.
 - **A piece of 30 mm or more put down during a pause** keeps the pass lost while it is in view.
 - **Rules without a test:** that a flat view is refused before the search, and three about choosing a place in Continue Pass.
-- No live scan, no look at the window, and no timing on a quiet PC.
+- No live scan and no look at the window.
+
+## Review fixes (25 December 2026, afternoon)
+
+A third review read the code above, merged with the other work of the day, and reported eight faults, four of them serious. All eight were
+confirmed on the reviewed commit (`da107cbd`), six with tests that fail there, the slow frames by timing them, and four rules had no test. The seven faults in the code are fixed; three of the four rules have a test now that fails without them. Three could put a pass in a wrong
+place. After a pause, on a pass with more than 64 stored views, the side that looks like the last one was found on one frame and forgotten on the next, and
+the last side was confirmed 180° off. Continue Pass took the step between two sessions for a turn of the platter (165° in three seconds), so a wrong
+rate judged the next returns. When the clock went back during a loss, places from before it stayed in question. And one stopped the scan: when no point moves, the pose became NaN, and the search tree panics on that. Two more of the same kind turned up during the
+work. After a pause of twelve seconds the platter may have come to the opposite side by itself, and that side was found and ignored. And a part turned by hand during a pause of
+less than three seconds was measured as the platter's speed (52 instead of 10 degrees a second). Now every place that fits after a pause is looked at again on every frame and stands against the
+others until it is clearly weaker for three frames, nothing is taken before all stored views were tried, and what happened during a pause does not count for the speed. The other
+faults only cost returns: a part turned by hand in a short pause stayed lost for some seconds, and Track Again was never told of a pause and stayed lost after it.
+
+**Recordings.** 37 replays were repeated (the handheld Feature pass, the Color pass as Feature, the third handheld pass, the 13 unseen ones and the round part at both speeds with the usual gaps, and two parts with sides with 60 missing frames):
+every pose, state, keyframe and point count is that of the code before, so are the right, wrong and lost frames in the tables above. Five of the 37 ran on the build before the last change, which acts only after a pause. The other turntable replays, the gap layouts of the usual handheld pass and the simulator were not repeated. None of these recordings contains a pause or a second session, so they show that nothing else changed, not that the new rules
+for a pause are right. For those there are only made-up scenes: six shapes, three lengths of the pass before the pause, four pauses and five turns by hand, 360 cases. Right / wrong / lost are 111 / 8 / 241, before
+85 / 8 / 267. 27 cases that were lost come back and one is lost instead of right (its two sides differ by 0.05 mm, less than the noise). **The 8 wrong ones are the same as before and still open:** only 130° of the part were scanned, its two
+sides are alike within the noise, and it was turned by 180° by hand in the pause. The other side was never seen, so its shape cannot tell.
+
+**Time.** Most of a lost frame went into starts that were tried one after another. They run in parallel now, and no pose changes by it. Made-up scenes on a quiet laptop with 12 cores, median / 95th
+percentile of the lost frames in ms:
+
+| | `dev` | Before | Now |
+|---|---:|---:|---:|
+| By hand, lost, unknown surface | 71 / 414 | 152 / 168 | 46 / 54 |
+| By hand, Continue Pass looks for its place | 418 / 501 | 116 / 123 | 117 / 123 |
+| Turntable, every side known, two alike | back 180° wrong at once | 328 / 405 | 164 / 230 |
+| The same after a pause | back 180° wrong at once | 386 / 475 | 169 / 210 |
+| Turntable, Continue Pass, two sides alike | 0 / 0 (most frames not searched) | 118 / 131 | 95 / 105 |
+
+The worst single frame there takes 302 ms (before 640), on a part whose sides are all known and not alike, just after a pause. On the recordings, two replays side by side, the 95th percentile of a
+lost frame is 140 ms on the usual handheld pass and 97 ms on the unseen ones (before 265 and 147, `dev` 768 and 403), the worst 257 ms (before 444, `dev` 6,060). Ordinary frames take as long as before.
+
+**Tests.** On this code `scancraft-slam` has 179 passed and 1 ignored, `scancraft-pipeline` 187 passed and 24 ignored, and the two new replay tests of the app pass; its whole test program was not run again. **Still unproven:** on a turntable, more contradiction is allowed at the
+last pose also when the frame fits a little worse than usual. In 231 made-up scenes with something put beside a stopped part it changed nothing. Two lines of the new code can be
+switched off without a failing test: that known places are judged again on every frame, and that like sides are compared on the same frame.
