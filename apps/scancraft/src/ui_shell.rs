@@ -72,13 +72,41 @@ pub fn app_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         let save = Rect::from_center_size(pos2(x, r.center().y), vec2(32.0, 32.0));
         let save_tip = match &app.project.path {
             Some(p) => format!("Save Project ({})", p.display()),
-            None => "Save Project…".to_string(),
+            None if app.project.named => format!("Save {} in {}", app.project.name, app.default_save_folder().display()),
+            None => "Save Project… (asks for a name and a folder)".to_string(),
         };
         let save_why = app.tool_blocked(Tool::SaveProject);
-        if kit::app_bar_button(ui, save, "save", save_why.unwrap_or(&save_tip), save_why.is_none()).clicked() {
+        let save_resp = kit::app_bar_button(ui, save, "save", save_why.unwrap_or(&save_tip), save_why.is_none());
+        if save_resp.clicked() {
+            app.save_button();
+        }
+        // A narrow arrow beside the button (a right-click on the button opens the same menu):
+        // Save As… opens the card for another name or place.
+        let arrow = Rect::from_center_size(pos2(save.right() + 7.0, r.center().y), vec2(12.0, 32.0));
+        let arrow_resp = ui.interact(arrow, ui.id().with("save_menu_arrow"), egui::Sense::click());
+        if arrow_resp.hovered() {
+            ui.painter().rect_filled(arrow, t.radius_sm, t.app_bar_hover_button);
+        }
+        kit::dropdown_indicator(ui.painter(), Rect::from_center_size(arrow.center(), vec2(16.0, 16.0)), t.app_bar_text);
+        let arrow_resp = arrow_resp.on_hover_text("Save As… (another name or place, bundle contents, notes, raw recording)");
+        let mut open_save_as = false;
+        egui::Popup::menu(&arrow_resp).close_behavior(egui::PopupCloseBehavior::CloseOnClick).show(|ui| {
+            ui.set_min_width(230.0);
+            if kit::menu_item(ui, "Save As…", kit::Button::Normal, save_why.is_none(), save_why.as_deref().unwrap_or("")) {
+                open_save_as = true;
+            }
+            kit::note(ui, "Another name or place, bundle contents, notes, raw recording");
+        });
+        save_resp.context_menu(|ui| {
+            if kit::menu_item(ui, "Save As…", kit::Button::Normal, save_why.is_none(), save_why.as_deref().unwrap_or("")) {
+                open_save_as = true;
+            }
+            kit::note(ui, "Another name or place, bundle contents, notes, raw recording");
+        });
+        if open_save_as {
             app.open_tool(Tool::SaveProject);
         }
-        x += 26.0;
+        x += 39.0;
         kit::app_bar_separator(ui.painter(), r, x);
         // Passes from outside the project.
         x += 22.0;

@@ -1884,6 +1884,27 @@ impl ScanCraftApp {
         self.prefs.default_save_folder()
     }
 
+    /// The target a direct save of a named, never-saved project writes: the default folder under
+    /// the project's name, in the preferences' last form.
+    pub(crate) fn default_save_target(&self) -> PathBuf {
+        crate::storage::save_target(&self.default_save_folder().display().to_string(), &self.project.name, self.prefs.last_save_bundle.unwrap_or(false))
+    }
+
+    /// The app bar's Save button: a project with a place saves there at once, a named project
+    /// that was never saved writes to the default place (the conflict question asks when
+    /// something else is there already, and nothing is overwritten), and a project without a
+    /// name opens the Save card.
+    pub fn save_button(&mut self) {
+        if let Some(path) = self.project.path.clone() {
+            self.save_project(path);
+        } else if self.project.named {
+            let target = self.default_save_target();
+            self.save_project(target);
+        } else {
+            self.open_tool(Tool::SaveProject);
+        }
+    }
+
     /// Fills the Save card's three fields from the project: its place, the free place proposed
     /// for it, or its name in the default folder.
     pub(crate) fn init_save_fields(&mut self) {

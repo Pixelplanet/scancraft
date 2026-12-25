@@ -17154,6 +17154,69 @@ pub(crate) mod tests {
         release(&mut app);
     }
 
+    // ------------------------------------------------------------ the Save button (step 3)
+
+    #[test]
+    fn the_save_button_saves_at_once_where_the_project_lives() {
+        let dir = temp_dir("savebutton");
+        let mut app = app();
+        app.prefs.last_save_folder = Some(dir.clone());
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        // A project without a name: the button opens the card, nothing is saved.
+        app.save_button();
+        assert_eq!(app.tool, Some(Tool::SaveProject), "the card opens");
+        assert!(app.busy.is_none() && app.project.path.is_none());
+        app.close_tool();
+        // A named project that was never saved: written to the default place at once.
+        app.rename_project("Bracket").unwrap();
+        app.save_button();
+        assert_eq!(app.tool, None, "no card for a named project");
+        assert!(app.busy.is_some(), "a save starts at once");
+        finish_job(&mut app);
+        assert_eq!(app.project.path.as_deref(), Some(dir.join("Bracket").as_path()), "{}", app.status);
+        assert!(app.status.contains("Saved") && app.status.contains("Bracket"), "the message says where: {}", app.status);
+        // A saved project: the button saves to its own place at once, without the card.
+        add_fixed_pass(&mut app, 2, table_and_block(), Transform::default());
+        app.save_button();
+        assert_eq!(app.tool, None);
+        assert!(app.busy.is_some());
+        finish_job(&mut app);
+        assert_eq!(app.project.path.as_deref(), Some(dir.join("Bracket").as_path()), "{}", app.status);
+        assert!(!app.dirty(), "saved: {}", app.status);
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_direct_save_onto_another_project_asks_and_writes_nothing() {
+        let dir = temp_dir("twonames");
+        let mut app = app();
+        app.prefs.last_save_folder = Some(dir.clone());
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.rename_project("Bracket").unwrap();
+        app.save_button();
+        finish_job(&mut app);
+        assert_eq!(app.project.path.as_deref(), Some(dir.join("Bracket").as_path()), "{}", app.status);
+        app.close_active_tab();
+        // The second tab, same name: the default place holds the first project, so the question
+        // asks and nothing is overwritten.
+        add_fixed_pass(&mut app, 2, table_and_block(), Transform::default());
+        app.rename_project("Bracket").unwrap();
+        app.save_button();
+        assert!(app.save_conflict.is_some(), "the question about the other project: {}", app.status);
+        assert!(app.busy.is_none() && app.project.path.is_none(), "nothing saved before the answer");
+        let on_disk = scancraft_io::project::read_project_file(&scancraft_io::project::locate(&dir.join("Bracket")).unwrap().file).unwrap();
+        assert_eq!(on_disk.passes.len(), 1, "the first project is untouched");
+        // Its Save As… opens the card with a free name beside the original.
+        app.save_conflict_as();
+        assert_eq!(app.tool, Some(Tool::SaveProject));
+        assert_eq!(app.settings.save_name, "Bracket (2)", "a free name is proposed: {}", app.settings.save_name);
+        assert_eq!(app.settings.save_folder, dir.display().to_string());
+        app.close_tool();
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // ------------------------------------------------------------ capture records and replay
 
     /// Runs the app's event loop until `done`, at most `limit`.
