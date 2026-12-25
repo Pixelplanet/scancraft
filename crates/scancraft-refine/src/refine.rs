@@ -928,16 +928,41 @@ pub fn refine_pass_traced(
     };
     let (report, loosened) = run(&pass, trace, false)?;
     // The limits that follow a frame's own neighbours downwards admit links that the pass's usual
-    // ones refuse. Where the solution then predicts no hidden link better, try without them: what
-    // that finds is proven the same way.
+    // ones refuse. Where the solution then predicts no hidden link better, try without them: a
+    // second try must show a clear margin so noise near the threshold cannot flip a refusal.
     if loosened && !report.moved && report.holdout.is_some() {
         trace.say("no proven gain: again without the loosened limits".into());
         let (again, _) = run(&pass, trace, true)?;
-        if again.moved {
+        if strict_retry_proven(&again, s) {
             return Ok(again);
+        }
+        if again.moved {
+            trace.say("strict retry gain too small: keeping refusal".into());
         }
     }
     Ok(report)
+}
+
+/// A strict second try (without the loosened limits) is only accepted if individual frames were
+/// proven wrong or the hold-out shows a clear margin beyond noise.
+fn strict_retry_proven(report: &Report, s: &Settings) -> bool {
+    if !report.moved {
+        return false;
+    }
+    let Some(h) = report.holdout else {
+        return false;
+    };
+    if h.single.links >= HoldOut::LEAST_LINKS {
+        return true;
+    }
+    let stricter = Settings {
+        gain_median: (2.0 * s.gain_median - 1.0).clamp(0.5, s.gain_median),
+        gain_p95: (s.gain_p95 * 0.9).min(s.gain_p95),
+        gain_p95_alone: s.gain_p95_alone * 0.8,
+        gain_mm: 2.0 * s.gain_mm,
+        ..s.clone()
+    };
+    h.better(&stricter)
 }
 
 /// Rounds of looking for links at most.
@@ -1704,8 +1729,13 @@ fn finish(
                 far.len(),
                 changed.len()
             ));
-            // Some that stand far off are not: better to move the pass as a whole, if that is proven.
-            if report.moved && far.iter().any(|i| !changed.contains(i)) {
+            // Only a few frames would move, and none could be proven wrong on its own: refuse
+            // rather than falling back to moving the whole pass.
+            if few && changed.is_empty() {
+                report.moved = false;
+            } else if report.moved && far.iter().any(|i| !changed.contains(i)) {
+                // Some that stand far off are not: better to move the pass as a whole, if that is
+                // proven.
                 changed.clear();
             }
             if !changed.is_empty() {
@@ -1746,7 +1776,7 @@ fn finish(
         if !report.moved {
             why = String::from(if h.short.links < HoldOut::LEAST_LINKS {
                 "No clear gain: too few frames hang together to prove better places for them."
-            } else if h.small_gain(s) {
+            } else if h.small_gain(s) || few {
                 "No clear gain: some frames may stand slightly wrong, but better places for them could not be proven."
             } else {
                 "No clear gain: new places for the frames did not predict hidden frames better."
@@ -2084,6 +2114,67 @@ mod tests {
         tie_agree.extend([(2, 12), (5, 15)]);
         let tie_conf = vec![(0, 10), (1, 11), (3, 13), (6, 16), (8, 18)];
         assert!(split_contradicting(20, &tie_agree, &tie_conf, &pts, 4).is_none());
+    }
+
+    #[test]
+    fn strict_retry_margin_rejects_borderline_noise_and_accepts_clear_gain() {
+        let s = Settings::default();
+        let mut r = unchanged(&[], "");
+        r.moved = true;
+        // Marginal noise flip (open_rim_cup numbers): passes default HoldOut::better, fails margin.
+        let noise_h = HoldOut {
+            short: Predicted {
+                links: 266,
+                before_median: 0.083,
+                before_p95: 0.399,
+                after_median: 0.070,
+                after_p95: 0.268,
+            },
+            long: Predicted {
+                links: 61,
+                before_median: 0.096,
+                before_p95: 0.184,
+                after_median: 0.084,
+                after_p95: 0.159,
+            },
+            single: Predicted::default(),
+        };
+        assert!(noise_h.better(&s));
+        r.holdout = Some(noise_h);
+        assert!(!strict_retry_proven(&r, &s));
+
+        // Clear drift repair: accepted.
+        r.holdout = Some(HoldOut {
+            short: Predicted {
+                links: 250,
+                before_median: 0.30,
+                before_p95: 0.75,
+                after_median: 0.07,
+                after_p95: 0.27,
+            },
+            long: Predicted {
+                links: 220,
+                before_median: 0.29,
+                before_p95: 0.75,
+                after_median: 0.07,
+                after_p95: 0.29,
+            },
+            single: Predicted::default(),
+        });
+        assert!(strict_retry_proven(&r, &s));
+
+        // Single-frame proof: accepted directly.
+        r.holdout = Some(HoldOut {
+            single: Predicted {
+                links: 15,
+                before_median: 1.5,
+                before_p95: 2.0,
+                after_median: 0.1,
+                after_p95: 0.2,
+            },
+            ..noise_h
+        });
+        assert!(strict_retry_proven(&r, &s));
     }
 
     #[test]

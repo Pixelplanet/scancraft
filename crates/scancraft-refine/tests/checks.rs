@@ -1685,3 +1685,64 @@ fn a_half_turned_brick_pass_never_reports_improved_while_half_wrong() {
         report.summary()
     );
 }
+
+#[test]
+fn a_good_open_rim_cup_pass_is_left_bit_for_bit() {
+    // Exact-truth noisy pass of an open-rim cup (3 mm wall, handle + side boss): previously the
+    // strict second try passed hold-out on noise with 1 far frame and 0 individually proven, then
+    // cleared `changed` and moved all 69 frames of `main`, degrading worst error to 0.64 deg / 2.2 mm.
+    use rayon::prelude::*;
+    use scancraft_synth::sdf::Shape;
+
+    let outer = Shape::Cylinder {
+        a: [0.0, 0.0, 0.0],
+        b: [0.0, 0.0, 55.0],
+        radius: 36.0,
+    };
+    let inner = Shape::Cylinder {
+        a: [0.0, 0.0, 5.0],
+        b: [0.0, 0.0, 62.0],
+        radius: 33.0,
+    };
+    let handle = Shape::Box {
+        center: [40.0, 0.0, 28.0],
+        half: [8.0, 5.0, 18.0],
+        round: 1.5,
+    };
+    let boss = Shape::Cylinder {
+        a: [-34.0, 12.0, 12.0],
+        b: [-42.0, 12.0, 12.0],
+        radius: 6.0,
+    };
+    let cup = Shape::union(vec![Shape::subtract(outer, vec![inner]), handle, boss]);
+    let n = 72usize;
+    let truth: Vec<Pose> = (0..n)
+        .map(|i| {
+            orbit(
+                CENTRE,
+                300.0,
+                360.0 * i as f64 / n as f64,
+                42.0 + 10.0 * (i as f64 * 0.19).sin(),
+            )
+        })
+        .collect();
+    let frames: Vec<KeyframeData> = truth
+        .par_iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let mut d = depth(&|q| cup.sdf(q), p, Camera::FULL);
+            noise::noisy_depth(&mut d, noise::seed_for(302, "open_rim_cup"), i as u64);
+            store(i as u64, &d, p, 4)
+        })
+        .collect();
+    let report = check(&frames, &Settings::default());
+    let bit_identical = report.poses.iter().zip(&frames).all(|(p, f)| *p == f.pose);
+    let aside = report.set_aside.iter().filter(|a| **a).count();
+    assert!(
+        !report.moved && bit_identical && aside == 0,
+        "good open-rim cup pass was modified: moved={} aside={} {}",
+        report.moved,
+        aside,
+        report.summary()
+    );
+}
