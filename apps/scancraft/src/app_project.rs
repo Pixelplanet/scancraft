@@ -2035,6 +2035,12 @@ impl ScanCraftApp {
     /// something else is there already, and nothing is overwritten), and a project without a
     /// name opens the Save card.
     pub fn save_button(&mut self) {
+        // The click comes before the tab's edit sees that it lost the keyboard: what was typed
+        // there is the project's name first (it was saved under the old one, and the typed name
+        // was gone). A refused name keeps its field and reason, and nothing is saved.
+        if self.tab_rename.is_some() && !self.accept_tab_rename() {
+            return;
+        }
         if let Some(path) = self.project.path.clone() {
             self.save_project(path);
         } else if self.project.named {
@@ -2095,8 +2101,7 @@ impl ScanCraftApp {
         let Some(conflict) = self.save_conflict.take() else { return };
         // (The question holds the tabs, so this is a last guard; a never-saved project has no path.)
         if self.project.path != conflict.from {
-            self.pending_close = false;
-            self.say(Tone::Error, "Not saved: the project shown is no longer the one asked about");
+            self.save_refused("Not saved: the project shown is no longer the one asked about".into());
             return;
         }
         self.save_project_with(conflict.target, true);
@@ -2118,12 +2123,13 @@ impl ScanCraftApp {
         self.set_proposed_place(path, &free);
     }
 
-    /// The conflict question's Cancel: nothing is saved (a close or quit waiting for the save
-    /// stops too).
+    /// The conflict question's Cancel: nothing is saved (a close, a quit or a Save All waiting for
+    /// the save stops too).
     pub fn cancel_save_conflict(&mut self) {
         if self.save_conflict.take().is_some() {
             self.pending_close = false;
             self.save_from_card = false;
+            self.end_save_all();
             self.say(Tone::Normal, "Not saved");
         }
     }
@@ -2139,12 +2145,11 @@ impl ScanCraftApp {
         self.say(Tone::Error, message);
     }
 
-    /// Asks about a save that would replace someone else's version (stops a Save All on quit:
-    /// the question is about one tab).
+    /// Asks about a save that would replace someone else's version. A Save All on quit waits for
+    /// the answer, as a tab's close does: Save Anyway and Save As… carry on with the other tabs,
+    /// Cancel ends it. (It ended here before, and after Save Anyway nothing said that the other
+    /// tabs were still unsaved.)
     fn ask_save_conflict(&mut self, target: PathBuf, why: String) {
-        if self.save_all_queue.take().is_some() {
-            self.quit_confirmed = false;
-        }
         self.save_conflict = Some(crate::storage::SaveConflict { target, message: why, other_project: false, from: self.project.path.clone() });
     }
 

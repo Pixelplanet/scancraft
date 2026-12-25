@@ -4487,6 +4487,11 @@ impl ScanCraftApp {
     }
 
     pub fn open_tool(&mut self, tool: Tool) {
+        // A name being typed in the tab is taken before the Save card shows it; a refused one is
+        // left, since the card asks for the name itself.
+        if tool == Tool::SaveProject && self.tab_rename.is_some() && !self.accept_tab_rename() {
+            self.cancel_tab_rename();
+        }
         // Whatever opens now, an open hand tool closes (its proposal comes back first).
         if self.hand_open() {
             self.end_hand();

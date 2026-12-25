@@ -225,3 +225,18 @@ last fix: `cargo test --release -j 4 -p scancraft -- --skip discovery` →
 `test result: ok. 948 passed; 0 failed; 36 ignored; 0 measured; 2 filtered out; finished in
 715.86s` (exit 0; the 2 filtered out are the discovery tests the command skips), and
 `cargo test --release -j 4 -p scancraft-io` → 87 passed, 0 failed (exit 0).
+
+## Second check
+
+Another independent check of all eleven fixes (24a4f5ab) found no order of ordinary steps that loses a scan. Two
+faults of medium weight, both older than the fixes, are fixed with tests in `review_tests.rs`:
+
+- **A click on Save while a name is being typed in the tab** saved under the old name and dropped the typed one: the
+  button is drawn before the tabs. Save takes the typed name first; a refused one stays in its field with the reason
+  and nothing is saved. Save As… shows the typed name in the card.
+- **Save All on quit, one project changed by someone else:** the question ended the Save All, and after Save Anyway
+  nothing said that the other tabs were still unsaved. The Save All now waits for the answer: Save Anyway and
+  Save As… carry on with the other tabs, Cancel ends it.
+
+Left as they are (low): a failed bundle save leaves the empty folder it created; a question that opens over the tab's
+edit takes the typed name, as a click elsewhere does.

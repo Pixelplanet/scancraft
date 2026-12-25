@@ -397,3 +397,121 @@ fn quit_save_all_cancelled_in_the_card_loses_nothing_and_quits_nothing_later() {
     assert!(app.tab_labels()[2].dirty, "the unnamed project keeps its scan");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------- the second check (2026-12-25)
+
+/// A name typed in the tab and then a click on Save, without Enter: the button is drawn before
+/// the tabs, so the save ran under the old name and the typed one was lost.
+#[test]
+fn a_click_on_save_takes_the_name_being_typed_in_the_tab() {
+    let dir = temp_dir("review2-click");
+    let mut app = app();
+    app.prefs.last_save_folder = Some(dir.clone());
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    app.rename_project("Old").unwrap();
+    let ctx = egui::Context::default();
+    scancraft_ui::fonts::install(&ctx);
+    let bar = crate::ui_shell::app_bar;
+    // Undo, Redo, History, New, Open, Save (see `app_bar`).
+    let save = egui::pos2(304.0, 20.0);
+    let button = |pressed| egui::Event::PointerButton { pos: save, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    assert!(app.begin_tab_rename());
+    key_frame(&ctx, &mut app, vec![], bar);
+    key_frame(&ctx, &mut app, vec![], bar);
+    key_frame(&ctx, &mut app, vec![typed("Bracket")], bar);
+    key_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(save)], bar);
+    key_frame(&ctx, &mut app, vec![button(true)], bar);
+    key_frame(&ctx, &mut app, vec![button(false)], bar);
+    assert!(app.busy.is_some(), "the click was on Save: {}", app.status);
+    key_frame(&ctx, &mut app, vec![], bar);
+    finish_job(&mut app);
+    assert_eq!(app.project.path.as_deref(), Some(dir.join("Bracket").as_path()), "{}", app.status);
+    assert_eq!(app.project.name, "Bracket");
+    assert!(!dir.join("Old").exists());
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same through the methods: a name that is not allowed saves nothing and keeps its reason;
+/// Save As… opens the card, which asks for the name itself.
+#[test]
+fn save_with_a_refused_name_in_the_tab_saves_nothing() {
+    let dir = temp_dir("review2-refused");
+    let mut app = app();
+    app.prefs.last_save_folder = Some(dir.clone());
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    app.rename_project("Old").unwrap();
+    assert!(app.begin_tab_rename());
+    app.tab_rename.as_mut().unwrap().name = "CON".into();
+    app.save_button();
+    assert!(app.busy.is_none(), "nothing is saved: {}", app.status);
+    assert!(app.tab_rename.as_ref().is_some_and(|e| e.reason.is_some()), "the field says why");
+    app.open_tool(Tool::SaveProject);
+    assert!(app.tab_rename.is_none() && app.tool == Some(Tool::SaveProject));
+    assert_eq!(app.settings.save_name, "Old");
+    app.close_tool();
+    assert!(app.begin_tab_rename());
+    app.tab_rename.as_mut().unwrap().name = "Bracket".into();
+    app.open_tool(Tool::SaveProject);
+    assert_eq!(app.settings.save_name, "Bracket", "the card shows the typed name");
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Three saved projects with changes, Save All on quit, and the second one was changed by someone
+/// else: Save Anyway carries on with the third and quits; Cancel saves no more and does not quit.
+#[test]
+fn save_all_carries_on_after_the_conflict_question() {
+    for anyway in [true, false] {
+        let dir = temp_dir(if anyway { "review2-anyway" } else { "review2-cancel" });
+        let paths = [dir.join("A"), dir.join("B"), dir.join("C")];
+        let mut app = app();
+        for (i, p) in paths.iter().enumerate() {
+            if i > 0 {
+                app.new_tab();
+            }
+            add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+            app.save_project(p.clone());
+            finish_job(&mut app);
+            add_fixed_pass(&mut app, 2, table_and_block(), Transform::default());
+            assert!(app.dirty(), "{}", app.status);
+        }
+        // Someone else saves B: its file is not the one opened here any more.
+        let file = std::fs::read_dir(&paths[1]).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "scancraft")).expect("B's project file");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&file, format!("{text}\n\n")).unwrap();
+        app.close_prompt = Some(ClosePrompt::Quit);
+        app.save_all_then_quit();
+        for _ in 0..3 {
+            if app.save_conflict.is_none() {
+                finish_job(&mut app);
+                app.poll_jobs();
+            }
+        }
+        assert!(app.save_conflict.is_some(), "the question about B: {}", app.status);
+        assert!(!app.close_window && app.tab_labels()[2].dirty, "C waits for the answer");
+        if anyway {
+            app.save_anyway();
+            for _ in 0..3 {
+                if app.busy.is_some() {
+                    finish_job(&mut app);
+                    app.poll_jobs();
+                }
+            }
+            assert_eq!(scancraft_io::project::load_project(&paths[2]).unwrap().0.passes.len(), 2, "C is saved too: {}", app.status);
+            assert!(!app.any_dirty() && app.close_window, "then the window closes: {}", app.status);
+        } else {
+            app.cancel_save_conflict();
+            assert!(app.save_all_queue.is_none() && !app.close_window && !app.quit_confirmed);
+            assert!(app.tab_labels()[1].dirty && app.tab_labels()[2].dirty, "nothing more is saved");
+            // A later save of one tab does not bring the quit back.
+            app.save_project(dir.join("B2"));
+            finish_job(&mut app);
+            app.poll_jobs();
+            assert!(!app.close_window && app.tab_labels()[2].dirty, "{}", app.status);
+        }
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
