@@ -211,12 +211,12 @@ impl PlacementDoubt {
     }
 
     fn label_as(self, wall: WallDoubt) -> &'static str {
-        if self.contested {
+        if self.alternative {
+            "alternative placement"
+        } else if self.contested {
             "another pair says it lies elsewhere"
         } else if self.uncertain_pair {
             "the pair that placed it was not sure"
-        } else if self.alternative {
-            "alternative placement"
         } else if self.weak_wall {
             match wall {
                 WallDoubt::Inherited => "hangs on a weak wall placement",
@@ -244,12 +244,12 @@ impl PlacementDoubt {
     }
 
     fn headline_as(self, wall: WallDoubt) -> String {
-        if self.contested {
+        if self.alternative {
+            format!("Alternative placement{} · not a confident result", self.of_the_best())
+        } else if self.contested {
             "Another pair of scans says this pass lies elsewhere · not a confident result".to_string()
         } else if self.uncertain_pair {
             "The pair of scans that placed this pass was not sure of it · not a confident result".to_string()
-        } else if self.alternative {
-            format!("Alternative placement{} · not a confident result", self.of_the_best())
         } else if self.weak_wall {
             let what = match wall {
                 WallDoubt::Inherited => "Hangs on a pass placed through a wall on weak evidence",

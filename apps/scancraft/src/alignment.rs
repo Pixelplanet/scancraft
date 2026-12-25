@@ -552,9 +552,9 @@ impl AlignAllOutcome {
     }
 
     /// The verdict to show for a pass: [`Placement::shown_verdict`], and never Good for one that rests on
-    /// a guess about a wall.
+    /// a guess about a wall or on a placement another pair of scans contradicts.
     pub fn verdict_of(&self, p: &Placement) -> Option<Verdict> {
-        p.shown_verdict().map(|v| if v == Verdict::Good && self.rests_on_wall_guess(p) { Verdict::Fair } else { v })
+        p.shown_verdict().map(|v| if v == Verdict::Good && (self.rests_on_wall_guess(p) || self.rests_on_contested(p)) { Verdict::Fair } else { v })
     }
 
     /// The pass was placed through a pair that was not Good itself. Only the pass's own pair

@@ -4334,12 +4334,26 @@ impl ScanCraftApp {
         }
         // A proposal for several passes is no longer complete.
         self.poses_preview = None;
+        let mut note = String::new();
         if was_reference {
-            // The first aligned pass (else the first pass) takes over the project frame.
-            let next = self.passes.iter().find(|p| p.meta.alignment.is_placed()).or(self.passes.first()).map(|p| p.id);
+            // A placed pass takes over the project frame, preferring one that carries no warning:
+            // promoting a marked one would drop its marks, and a shown warning must not vanish
+            // silently. Else the first pass.
+            let next = self
+                .passes
+                .iter()
+                .find(|p| p.meta.alignment.is_placed() && Self::warning_items(p.meta.alignment).is_empty())
+                .or_else(|| self.passes.iter().find(|p| p.meta.alignment.is_placed()))
+                .or(self.passes.first())
+                .map(|p| p.id);
             if let Some(next) = next {
                 if self.passes.iter().any(|p| p.id == next && p.meta.alignment.is_placed()) {
-                    self.rebase_project(next);
+                    let dropped = self.rebase_project(next);
+                    if !dropped.is_empty() {
+                        // Every placed pass carries a warning, so the promoted pass's own marks
+                        // found no old reference to move to: the new frame rests on them.
+                        note = format!(" · {} is the reference now · the new frame rests on its {}", self.pass_name(next), Self::join_words(&dropped));
+                    }
                 } else if let Some(p) = self.passes.iter_mut().find(|p| p.id == next) {
                     p.meta.alignment = AlignState::Reference;
                 }
@@ -4349,7 +4363,7 @@ impl ScanCraftApp {
             self.selection = None;
         }
         self.passes_changed(&[id], &format!("{name} was deleted"));
-        self.say(Tone::Normal, format!("Deleted {name}{recording}"));
+        self.say(if note.is_empty() { Tone::Normal } else { Tone::Warning }, format!("Deleted {name}{recording}{note}"));
         // The deleted pass may have been the only layer shown.
         self.reveal_something(false);
     }
@@ -12591,6 +12605,393 @@ pub(crate) mod tests {
         assert_eq!(after.doubt(), before.doubt(), "{after:?}");
         assert_eq!(after.verdict(), before.verdict());
         assert_eq!(dot(&reopened, 2), scancraft_ui::Tokens::get().warning);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------------ Align All doubts: contested and unsure pairs
+
+    /// An Align All outcome with pass 2 placed through an unsettled wall and an unsure pair,
+    /// pass 3 hanging on pass 2, pass 4 on the reference.
+    fn outcome_with_weak_wall_and_unsure_pair() -> alignment::AlignAllOutcome {
+        let mut o = outcome_with_a_rival();
+        for p in &mut o.placements {
+            p.ambiguity = None;
+            p.rival = None;
+            if p.pose.is_some() && !p.reference {
+                p.quality = Some(good_fit());
+            }
+            if p.id == 2 {
+                p.through_wall = Some(wall(1, 0.98));
+                p.through_uncertain = true;
+            }
+        }
+        o
+    }
+
+    #[test]
+    fn align_all_a_pass_placed_through_an_unsettled_wall_and_an_unsure_pair_keeps_both_doubts() {
+        let mut app = app_for_outcome();
+        propose(&mut app, outcome_with_weak_wall_and_unsure_pair());
+        app.accept_poses();
+        let d2 = pass_state(&app, 2).doubt().expect("pass 2 is in doubt");
+        assert!(d2.uncertain_pair && !d2.contested, "{d2:?}");
+        assert!(d2.weak_wall, "the unsure pair must not drop the wall guess under it: {d2:?}");
+        // Pass 3 hangs on pass 2 and keeps the inherited wall doubt.
+        assert!(pass_state(&app, 3).doubt().is_some_and(|d| d.weak_wall), "{:?}", pass_state(&app, 3));
+        // A later Align Pass resting only on pass 2 must see the guess (rests_on_guess reads this).
+        assert_eq!(project_ops::guessed_walls(&app, Some(4)), vec![false, true, true], "pass 2 rests on a wall guess too");
+        release(&mut app);
+    }
+
+    #[test]
+    fn align_all_a_contested_pass_switched_to_its_rival_reads_as_an_alternative_placement() {
+        let mut o = outcome_with_a_rival();
+        for p in &mut o.placements {
+            p.ambiguity = None;
+            if p.pose.is_some() && !p.reference {
+                p.quality = Some(good_fit());
+            }
+            if p.id == 2 {
+                p.contested = true;
+            }
+        }
+        let mut app = app_for_outcome();
+        propose(&mut app, o);
+        app.switch_align_all_placement(2);
+        app.accept_poses();
+        let d2 = pass_state(&app, 2).doubt().expect("the rival is a doubt");
+        assert!(d2.alternative, "{d2:?}");
+        assert!(!d2.contested, "the user moved the pass: the doubt is the alternative now, not the old pose's contest: {d2:?}");
+        assert_eq!(d2.label(), "alternative placement");
+        // The pass that hung on it moved along and reads the same.
+        let d3 = pass_state(&app, 3).doubt().expect("pass 3 moved with pass 2");
+        assert!(d3.alternative && !d3.contested, "{d3:?}");
+        assert_eq!(pass_state(&app, 2).verdict(), Some(Verdict::Fair));
+        assert_eq!(app.tone, Tone::Warning, "{}", app.status);
+        release(&mut app);
+    }
+
+    #[test]
+    fn accept_preview_of_a_fit_that_stayed_on_a_contested_pass_says_so() {
+        let (mut app, _) = app_with_placements();
+        app.align_preview = None;
+        let fit = Alignment { transform: rt(glam::Quat::IDENTITY, Vec3::new(1.0, 0.0, 0.0)), quality: good_fit() };
+        app.show_preview(2, AlignMethod::ByHand, fit, None, Vec::new(), "fit from here".into());
+        let contested = crate::project::PlacementDoubt { ratio: None, alternative: false, weak_wall: false, by_hand: false, contested: true, uncertain_pair: false };
+        app.align_preview.as_mut().unwrap().hand = Some(HandResult::Fitted { doubt: Some(contested) });
+        app.accept_preview();
+        assert!(app.status.contains("another pair of scans says it lies elsewhere"), "the status must not call it an ambiguity: {}", app.status);
+        assert!(!app.status.contains("another placement fits almost as well"), "{}", app.status);
+        assert_eq!(pass_state(&app, 2).doubt(), Some(contested));
+        assert_eq!(pass_state(&app, 2).verdict(), Some(Verdict::Fair));
+        assert_eq!(app.tone, Tone::Warning, "{}", app.status);
+        release(&mut app);
+    }
+
+    /// An outcome of passes 1 (reference), 2 and 3, both placed and contested, nothing else.
+    fn outcome_with_two_contested() -> alignment::AlignAllOutcome {
+        let mut o = outcome_with_a_rival();
+        o.placements.retain(|p| p.id <= 3);
+        for p in &mut o.placements {
+            p.ambiguity = None;
+            p.rival = None;
+            if p.pose.is_some() && !p.reference {
+                p.quality = Some(good_fit());
+                p.contested = true;
+            }
+        }
+        o
+    }
+
+    #[test]
+    fn the_status_line_names_contested_passes_with_one_pair_saying_it() {
+        // One contested pass: "check it", not "check them".
+        {
+            let mut one = outcome_with_two_contested();
+            one.placements.retain(|p| p.id <= 2);
+            let mut app = app();
+            add_pass(&mut app, 1, AlignState::Reference);
+            add_pass(&mut app, 2, AlignState::Unaligned);
+            propose(&mut app, one);
+            app.accept_poses();
+            assert_eq!(app.status, "Placed 1 pass; another pair of scans says Pass 2 lies elsewhere · check it before Merge");
+            release(&mut app);
+        }
+        // Two contested passes: "another pair" stays singular, the passes lie plural.
+        {
+            let mut app = app();
+            add_pass(&mut app, 1, AlignState::Reference);
+            add_pass(&mut app, 2, AlignState::Unaligned);
+            add_pass(&mut app, 3, AlignState::Unaligned);
+            app.show_align_all(outcome_with_two_contested());
+            assert!(app.status.contains("another pair of scans says Pass 2, Pass 3 lie elsewhere"), "{}", app.status);
+            assert_eq!(app.tone, Tone::Warning, "{}", app.status);
+            app.accept_poses();
+            assert_eq!(app.status, "Placed 2 passes; another pair of scans says Pass 2, Pass 3 lie elsewhere · check them before Merge");
+            release(&mut app);
+        }
+    }
+
+    #[test]
+    fn align_all_verdict_of_a_pass_hanging_on_a_contested_pass_is_never_good() {
+        let mut o = outcome_with_a_rival();
+        for p in &mut o.placements {
+            p.ambiguity = None;
+            p.rival = None;
+            if p.pose.is_some() && !p.reference {
+                p.quality = Some(good_fit());
+            }
+            if p.id == 2 {
+                p.contested = true;
+            }
+        }
+        let p3 = o.placements.iter().find(|p| p.id == 3).unwrap();
+        assert!(o.rests_on_contested(p3), "premise: pass 3 hangs on the contested pass 2");
+        assert_eq!(o.verdict_of(p3), Some(Verdict::Fair), "the preview must not show Good where Accept stores a doubt");
+        let p4 = o.placements.iter().find(|p| p.id == 4).unwrap();
+        assert_eq!(o.verdict_of(p4), Some(Verdict::Good), "pass 4 hangs on the reference, not on pass 2");
+    }
+
+    #[test]
+    fn a_contested_placement_keeps_its_doubt_through_refine_undo_redo_and_reopen() {
+        let contested = crate::project::PlacementDoubt { ratio: None, alternative: false, weak_wall: false, by_hand: false, contested: true, uncertain_pair: false };
+        let (mut app, _) = app_with_placements();
+        app.align_preview = None;
+        let mut o = outcome_with_a_rival();
+        o.placements.retain(|p| p.id <= 2);
+        for p in &mut o.placements {
+            p.ambiguity = None;
+            p.rival = None;
+            if p.id == 2 {
+                p.quality = Some(good_fit());
+                p.contested = true;
+            }
+        }
+        propose(&mut app, o);
+        app.accept_poses();
+        assert_eq!(pass_state(&app, 2).doubt(), Some(contested));
+        assert_eq!(pass_state(&app, 2).verdict(), Some(Verdict::Fair));
+        // Refine All with Accept keeps the doubt: it measured the pairs again, not the contest.
+        let refined = alignment::RefineOutcome { poses: vec![(2, rt(glam::Quat::IDENTITY, Vec3::new(2.0, 0.0, 0.0)))], edges: Vec::new(), qualities: vec![(2, good_fit())], seconds: 0.0 };
+        app.poses_preview = Some(crate::app::PosesPreview { proposal: crate::app::Proposal::Refine(Box::new(refined)), layers: Vec::new() });
+        app.accept_poses();
+        assert_eq!(pass_state(&app, 2).doubt(), Some(contested), "Refine All must not clear it: {:?}", pass_state(&app, 2));
+        // Undo and Redo bring each state back exactly.
+        app.undo();
+        assert!(matches!(pass_state(&app, 2), AlignState::Aligned { method: AlignMethod::AllPasses, .. }));
+        assert_eq!(pass_state(&app, 2).doubt(), Some(contested));
+        app.undo();
+        assert_eq!(pass_state(&app, 2), AlignState::Unaligned);
+        app.redo();
+        assert_eq!(pass_state(&app, 2).doubt(), Some(contested));
+        app.redo();
+        assert!(matches!(pass_state(&app, 2), AlignState::Aligned { method: AlignMethod::Refined, .. }));
+        assert_eq!(pass_state(&app, 2).doubt(), Some(contested));
+        // Save and reopen: the doubt is still there, and placing the pass anew clears it.
+        let dir = temp_dir("align-doubt-reopen");
+        let project = dir.join("project");
+        app.save_project(project.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        release(&mut app);
+        let mut back = self::app();
+        back.open_project(project.clone());
+        wait_for_jobs(&mut back, Duration::from_secs(60));
+        assert_eq!(pass_state(&back, 2).doubt(), Some(contested), "the doubt did not survive the save: {:?}", pass_state(&back, 2));
+        assert_eq!(pass_state(&back, 2).verdict(), Some(Verdict::Fair));
+        let fit = Alignment { transform: rt(glam::Quat::IDENTITY, Vec3::new(3.0, 0.0, 0.0)), quality: good_fit() };
+        back.show_preview(2, AlignMethod::PointPairs, fit, None, Vec::new(), "placed".into());
+        back.accept_preview();
+        assert_eq!(pass_state(&back, 2).doubt(), None, "a clear placement anew decides it");
+        assert_eq!(pass_state(&back, 2).verdict(), Some(Verdict::Good));
+        release(&mut back);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn make_reference_carries_a_weak_hold_to_the_old_reference() {
+        let (mut app, _) = app_with_placements();
+        app.align_preview = None;
+        let weak = Quality { weak: true, ..good_fit() };
+        app.passes.iter_mut().find(|p| p.id == 2).unwrap().meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(weak), doubt: None, check: None, wall: None };
+        assert_eq!(pass_state(&app, 2).verdict(), Some(Verdict::Fair), "premise: weakly held, never Good");
+        app.set_reference(2);
+        assert_eq!(pass_state(&app, 2), AlignState::Reference);
+        let old = pass_state(&app, 1);
+        assert!(old.quality().is_some_and(|q| q.weak), "the weak hold vanished instead of moving to the old reference: {old:?}");
+        assert_eq!(old.verdict(), Some(Verdict::Fair), "{old:?}");
+        // Dot, tip and status line show the mark on the old reference now.
+        assert_eq!(dot(&app, 1), scancraft_ui::Tokens::get().warning, "the dot is not green any more");
+        assert!(crate::ui_panels::align_dot_tip(old).contains("holds the pass weakly"), "{}", crate::ui_panels::align_dot_tip(old));
+        assert!(app.guesses_status().is_some_and(|g| g.contains("Scan 1") && g.contains("weakly")), "the status line lost the warning: {:?}", app.guesses_status());
+        assert!(app.status.contains("the weak hold moves to Scan 1"), "the status names what moved and where: {}", app.status);
+        // Undo brings the old state back exactly, Redo moves the mark again.
+        app.undo();
+        assert_eq!(pass_state(&app, 1), AlignState::Reference);
+        assert!(pass_state(&app, 2).quality().is_some_and(|q| q.weak));
+        app.redo();
+        assert!(pass_state(&app, 1).quality().is_some_and(|q| q.weak));
+        assert_eq!(pass_state(&app, 2), AlignState::Reference);
+        // Save and reopen: the mark is still on the old reference.
+        let dir = temp_dir("make-reference-weak-reopen");
+        let project = dir.join("project");
+        app.save_project(project.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        release(&mut app);
+        let mut back = self::app();
+        back.open_project(project.clone());
+        wait_for_jobs(&mut back, Duration::from_secs(60));
+        assert_eq!(back.reference_pass(), Some(2));
+        let old = pass_state(&back, 1);
+        assert!(old.quality().is_some_and(|q| q.weak), "the weak hold did not survive the save: {old:?}");
+        assert_eq!(old.verdict(), Some(Verdict::Fair));
+        assert!(back.guesses_status().is_some_and(|g| g.contains("Scan 1") && g.contains("weakly")), "the status line lost the warning after reopening: {:?}", back.guesses_status());
+        release(&mut back);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn make_reference_carries_a_faces_warning_to_the_old_reference() {
+        let (mut app, _) = app_with_placements();
+        app.align_preview = None;
+        let faces = Quality { faces: Some(scancraft_align::FaceDoubt::Differ(0.4)), ..good_fit() };
+        app.passes.iter_mut().find(|p| p.id == 2).unwrap().meta.alignment = AlignState::Aligned { method: AlignMethod::ByHand, quality: Some(faces), doubt: None, check: None, wall: None };
+        assert_eq!(pass_state(&app, 2).verdict(), Some(Verdict::Fair), "premise: a faces doubt is never Good");
+        app.set_reference(2);
+        assert_eq!(pass_state(&app, 2), AlignState::Reference);
+        let old = pass_state(&app, 1);
+        assert_eq!(old.quality().and_then(|q| q.faces), Some(scancraft_align::FaceDoubt::Differ(0.4)), "the faces warning vanished instead of moving to the old reference: {old:?}");
+        assert_eq!(old.verdict(), Some(Verdict::Fair), "{old:?}");
+        // Dot, tip and status line show the mark on the old reference now.
+        assert_eq!(dot(&app, 1), scancraft_ui::Tokens::get().warning, "the dot is not green any more");
+        assert!(crate::ui_panels::align_dot_tip(old).contains("does not show the same surface"), "{}", crate::ui_panels::align_dot_tip(old));
+        assert!(app.guesses_status().is_some_and(|g| g.contains("Scan 1") && g.contains("different face")), "the status line lost the warning: {:?}", app.guesses_status());
+        assert!(app.status.contains("the faces warning moves to Scan 1"), "the status names what moved and where: {}", app.status);
+        // Undo brings the old state back exactly, Redo moves the mark again.
+        app.undo();
+        assert_eq!(pass_state(&app, 1), AlignState::Reference);
+        assert_eq!(pass_state(&app, 2).quality().and_then(|q| q.faces), Some(scancraft_align::FaceDoubt::Differ(0.4)));
+        app.redo();
+        assert_eq!(pass_state(&app, 1).quality().and_then(|q| q.faces), Some(scancraft_align::FaceDoubt::Differ(0.4)));
+        assert_eq!(pass_state(&app, 2), AlignState::Reference);
+        // Save and reopen: the mark is still on the old reference.
+        let dir = temp_dir("make-reference-faces-reopen");
+        let project = dir.join("project");
+        app.save_project(project.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        release(&mut app);
+        let mut back = self::app();
+        back.open_project(project.clone());
+        wait_for_jobs(&mut back, Duration::from_secs(60));
+        assert_eq!(back.reference_pass(), Some(2));
+        let old = pass_state(&back, 1);
+        assert_eq!(old.quality().and_then(|q| q.faces), Some(scancraft_align::FaceDoubt::Differ(0.4)), "the faces warning did not survive the save: {old:?}");
+        assert_eq!(old.verdict(), Some(Verdict::Fair));
+        release(&mut back);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_the_reference_promotes_a_pass_that_carries_no_warning() {
+        let (mut app, _) = app_with_placements();
+        app.align_preview = None;
+        // Scan 2 is placed and weakly held; Scan 3 is placed and carries no warning.
+        let weak = Quality { weak: true, ..good_fit() };
+        app.passes.iter_mut().find(|p| p.id == 2).unwrap().meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(weak), doubt: None, check: None, wall: None };
+        let pts = app.passes[0].layer.cloud.points.clone();
+        add_fixed_pass(&mut app, 3, pts, Transform::default());
+        app.passes.iter_mut().find(|p| p.id == 3).unwrap().meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(good_fit()), doubt: None, check: None, wall: None };
+        app.delete_pass(1);
+        // The clean pass takes the frame, so no warning is lost.
+        assert_eq!(app.reference_pass(), Some(3), "a pass that carries no warning is promoted");
+        assert!(pass_state(&app, 2).quality().is_some_and(|q| q.weak), "the weak hold survived on Scan 2: {:?}", pass_state(&app, 2));
+        assert_eq!(pass_state(&app, 2).verdict(), Some(Verdict::Fair));
+        assert_eq!(dot(&app, 2), scancraft_ui::Tokens::get().warning, "the dot still shows the mark");
+        assert!(app.guesses_status().is_some_and(|g| g.contains("Scan 2") && g.contains("weakly")), "the status line lost the warning: {:?}", app.guesses_status());
+        assert!(!app.status.contains("rests on"), "nothing was dropped: {}", app.status);
+        assert_eq!(app.tone, Tone::Normal, "{}", app.status);
+        // Undo brings the old state back exactly, Redo deletes again.
+        app.undo();
+        assert_eq!(app.reference_pass(), Some(1));
+        assert!(pass_state(&app, 2).quality().is_some_and(|q| q.weak));
+        assert!(matches!(pass_state(&app, 3), AlignState::Aligned { .. }));
+        app.redo();
+        assert_eq!(app.reference_pass(), Some(3));
+        // Save and reopen: the frame choice and the mark persist.
+        let dir = temp_dir("delete-reference-clean-reopen");
+        let project = dir.join("project");
+        app.save_project(project.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        release(&mut app);
+        let mut back = self::app();
+        back.open_project(project.clone());
+        wait_for_jobs(&mut back, Duration::from_secs(60));
+        assert_eq!(back.reference_pass(), Some(3));
+        assert!(pass_state(&back, 2).quality().is_some_and(|q| q.weak), "the weak hold did not survive the save: {:?}", pass_state(&back, 2));
+        release(&mut back);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_the_reference_says_which_warning_the_new_frame_rests_on() {
+        let (mut app, _) = app_with_placements();
+        app.align_preview = None;
+        // The only placed pass carries a doubt and a faces warning, so it must be promoted.
+        let contested = crate::project::PlacementDoubt { ratio: None, alternative: false, weak_wall: false, by_hand: false, contested: true, uncertain_pair: false };
+        let marked = Quality { faces: Some(scancraft_align::FaceDoubt::TooLittle), ..good_fit() };
+        app.passes.iter_mut().find(|p| p.id == 2).unwrap().meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(marked), doubt: Some(contested), check: None, wall: None };
+        app.delete_pass(1);
+        assert_eq!(app.reference_pass(), Some(2), "the placed pass takes over the frame");
+        assert_eq!(pass_state(&app, 2), AlignState::Reference);
+        assert!(app.status.contains("Scan 2 is the reference now"), "the status names the new reference: {}", app.status);
+        assert!(app.status.contains("the new frame rests on its placement warning and faces warning"), "the status names what the frame rests on: {}", app.status);
+        assert_eq!(app.tone, Tone::Warning, "{}", app.status);
+        // Undo brings the old state back exactly, Redo deletes again.
+        app.undo();
+        assert_eq!(app.reference_pass(), Some(1));
+        assert_eq!(pass_state(&app, 2).doubt(), Some(contested));
+        assert_eq!(pass_state(&app, 2).quality().and_then(|q| q.faces), Some(scancraft_align::FaceDoubt::TooLittle));
+        app.redo();
+        assert_eq!(app.reference_pass(), Some(2));
+        // Save and reopen: the frame choice persists.
+        let dir = temp_dir("delete-reference-rests-reopen");
+        let project = dir.join("project");
+        app.save_project(project.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        release(&mut app);
+        let mut back = self::app();
+        back.open_project(project.clone());
+        wait_for_jobs(&mut back, Duration::from_secs(60));
+        assert_eq!(back.reference_pass(), Some(2));
+        release(&mut back);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_the_reference_names_a_weak_hold_the_new_frame_rests_on() {
+        let (mut app, _) = app_with_placements();
+        app.align_preview = None;
+        let weak = Quality { weak: true, ..good_fit() };
+        app.passes.iter_mut().find(|p| p.id == 2).unwrap().meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(weak), doubt: None, check: None, wall: None };
+        app.delete_pass(1);
+        assert_eq!(app.reference_pass(), Some(2));
+        assert!(app.status.contains("the new frame rests on its weak hold"), "the status names what the frame rests on: {}", app.status);
+        assert_eq!(app.tone, Tone::Warning, "{}", app.status);
+        app.undo();
+        assert_eq!(app.reference_pass(), Some(1));
+        assert!(pass_state(&app, 2).quality().is_some_and(|q| q.weak));
+        app.redo();
+        assert_eq!(app.reference_pass(), Some(2));
+        // Save and reopen: the frame choice persists.
+        let dir = temp_dir("delete-reference-weak-reopen");
+        let project = dir.join("project");
+        app.save_project(project.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        release(&mut app);
+        let mut back = self::app();
+        back.open_project(project.clone());
+        wait_for_jobs(&mut back, Duration::from_secs(60));
+        assert_eq!(back.reference_pass(), Some(2));
+        release(&mut back);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
