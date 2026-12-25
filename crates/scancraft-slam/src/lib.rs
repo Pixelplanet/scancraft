@@ -709,8 +709,10 @@ pub struct Tracker {
     /// Set by [`begin_locating`](Self::begin_locating): the tracker holds a model but does not
     /// know where the scanner is (a continued pass). Cleared on the first confirmed lock.
     locating: bool,
-    /// While `locating`: whether the part has sides that look alike, once that was looked at.
+    /// While `locating` (or lost on a turntable): whether the part has sides that look alike,
+    /// once the incremental check [`alike_check`](Self::alike_check) finished.
     alike: Option<bool>,
+    alike_check: Option<recovery::AlikeCheck>,
     /// While locating (or locating in a seed): a pose that passed the strict gates on the last
     /// frame and waits for the next frame to confirm it. Nothing is fused before.
     locate_candidate: Option<Transform>,
@@ -814,6 +816,7 @@ impl Tracker {
             fusion_depth_mm: None,
             locating: false,
             alike: None,
+            alike_check: None,
             locate_candidate: None,
             locate_origin: None,
             locate_attempts: 0,
@@ -935,6 +938,7 @@ impl Tracker {
         self.fused.flush();
         let _ = self.fused.take_new();
         self.alike = None;
+        self.alike_check = None;
         self.locating = true;
         self.locate_candidate = None;
         self.locate_origin = None;
@@ -1263,6 +1267,7 @@ impl Tracker {
         }
         // The pass's model may have changed since the last loss; check sides anew next time.
         self.alike = None;
+        self.alike_check = None;
         self.refused_fixed_jump = None;
         if let Some(ms) = self.frame_time_ms {
             if !self.pose_led && self.config.dense_marker.is_none() {
@@ -1405,6 +1410,7 @@ impl Tracker {
         self.clear_support();
         self.forget_turn();
         self.alike = None;
+        self.alike_check = None;
         self.last_accepted = None;
         if let Some(seed) = self.seed.take() {
             for &(p, n) in &seed.points {
@@ -1907,7 +1913,9 @@ impl Tracker {
             .is_some_and(|((ms,_),now)| now.saturating_sub(ms)>STALE_POSE_MS);
         if !stale_gap { self.returns.clear_pending(); }
         if let Some(view) = gap_depth {
-            let mut search = self.recover_gap(&source, &target, view);
+            let mut alike_check = self.alike_check.take();
+            let mut search = self.recover_gap(&source, &target, view, &mut alike_check);
+            self.alike_check = alike_check;
             let found = if stale_gap {
                 self.choose_return(&mut search)
             } else {
@@ -2526,6 +2534,24 @@ impl Tracker {
         let mut guesses: Vec<(Transform, bool)> = Vec::new();
         let mut frames = 1;
         if self.geometry_motion() {
+            let step_mm = depth.map_or(0.0, |(d, _)| d.scale_mm);
+            let fence = self.stored_fence(step_mm);
+            let alike = self.step_alike(target, fence);
+            if alike == Some(true) {
+                self.last_fit.loss_reason = Some("alike");
+                self.returns.searched = self.frame_time_ms;
+                self.locate_attempts += 1;
+                return self.lost_while_locating(0, f32::INFINITY, 0.0);
+            }
+            if alike == Some(false) {
+                let gate = self.config.gates_mm.last().copied().unwrap_or(1.0);
+                if !recovery::off_plane(source, 2. * gate, 3. * fence).enough() {
+                    self.last_fit.loss_reason = Some("flat");
+                    self.returns.searched = self.frame_time_ms;
+                    self.locate_attempts += 1;
+                    return self.lost_while_locating(0, f32::INFINITY, 0.0);
+                }
+            }
             let views = self.view_starts(source);
             frames = Self::screening_frames(views.len());
             guesses.extend(self.screen(source, target, depth, &views, self.locate_attempts).into_iter().map(|p| (p, true)));
@@ -2604,9 +2630,6 @@ impl Tracker {
         guesses.extend(known.iter().map(|p| (p.last, false)));
         let step_mm = depth.map_or(0.0, |(d, _)| d.scale_mm);
         let fence = (geometry && self.locating).then(|| self.stored_fence(step_mm));
-        if let (Some(fence), None) = (fence, self.alike) {
-            self.alike = Some(self.sides_alike(target, fence));
-        }
         let checks = fence.map(|f| self.place_checks(source, f));
         let mut refused = None;
         let locate_fit = if geometry { point_to_plane::settled } else { align };
@@ -2672,8 +2695,14 @@ impl Tracker {
             }
             self.returns.searched = self.frame_time_ms;
             // Only the best place can be confirmed, not a weaker one that is merely watched, and
-            // only once every stored view has been tried.
+            // only once every stored view has been tried (and the look-alike check has finished).
             let first = self.returns.located.first().filter(|p| p.frames >= frames).map(|p| p.last);
+            if fence.is_some() && self.alike.is_none() {
+                if confirming.is_some() {
+                    self.last_fit.loss_reason = Some("confirming");
+                }
+                confirming = None;
+            }
             confirming = confirming
                 .filter(|(r, _)| first.is_some_and(|p| self.same_fit(&p, &r.pose)))
                 .map(|(r, c)| distinct.first().map_or((r, c), |f| (f.result, f.conflict)));

@@ -1296,3 +1296,67 @@ fn a_platter_stopped_during_a_loss_returns_when_sides_are_distinct() {
         assert!(found.is_none(), "{name} stopped must stay lost: {found:?}");
     }
 }
+
+/// Wide search during Continue Pass (including the very first frame showing no known surface) must
+/// bound its work per frame so no frame stalls past 250 ms, while still finding known sides.
+#[test]
+fn continue_pass_bounds_work_per_frame_on_unknown_and_known_views() {
+    use std::time::Instant;
+    let measure = |label: &str, pass: &mut Pass, scene: &Surface, from_ms: u64, frames: u64, path: &dyn Fn(u64) -> Transform| -> (Option<(u64, f32, f32)>, f64, f64) {
+        let mut first_ms = 0.0f64;
+        let mut max_ms = 0.0f64;
+        let mut found = None;
+        for i in 0..frames {
+            let ms = from_ms + i * 50;
+            let t0 = Instant::now();
+            let res = pass.see(ms, scene, &path(ms));
+            let dt = t0.elapsed().as_secs_f64() * 1000.0;
+            if i == 0 {
+                first_ms = dt;
+            }
+            max_ms = max_ms.max(dt);
+            if let Some((mm, deg)) = res {
+                found = Some((i, mm, deg));
+                break;
+            }
+        }
+        eprintln!("[C-bench] {label}: first={first_ms:.1} ms, max={max_ms:.1} ms, found={found:?}, reason={}", pass.reason());
+        (found, first_ms, max_ms)
+    };
+
+    // 1. Dense platter scene (three_things, 200 deg scanned): unknown side (270 deg) then known (65 deg).
+    let platter_scene = three_things();
+    let again_platter = on_a_platter(&platter_scene, true, 200, 0.4);
+    let mut p_unknown = again_platter();
+    let (f_unk, _, max_unk) = measure("three_things unknown(270)", &mut p_unknown, &platter_scene, 100_000, 12, &|ms| above(270. - (ms - 100_000) as f32 * 0.004));
+    assert!(f_unk.is_none(), "unknown side must not lock: {f_unk:?}");
+
+    let mut p_known = again_platter();
+    let (f_kn, _, max_kn) = measure("three_things known(65)", &mut p_known, &platter_scene, 100_000, 16, &|ms| above(65. - (ms - 100_000) as f32 * 0.004));
+    assert!(f_kn.is_some_and(|(_, mm, deg)| mm < 5. && deg < 2.), "known side must lock: {f_kn:?} {}", p_known.reason());
+
+    // 2. Full-turn post (uneven, 360 deg scanned): unknown surface (ground) then known side (90 deg).
+    let uneven_scene = post(uneven);
+    let mut base = Pass::new(false);
+    base.track(&uneven_scene, 0, 37_000, turning);
+    let data: Vec<_> = base.tracker.keyframes().iter().map(|k| k.to_data()).collect();
+    let make_uneven = || {
+        let mut again = Pass::new(false);
+        again.tracker = Tracker::from_keyframes(TrackerConfig::default(), data.iter().cloned().map(Keyframe::from_data).collect());
+        again.first = Some(turned(0.));
+        again.frame = 1000;
+        assert!(again.tracker.begin_locating());
+        again
+    };
+    let unknown_scene = plate(ground);
+    let mut u_unk = make_uneven();
+    let (fu_unk, _, max_u_unk) = measure("uneven unknown(ground)", &mut u_unk, &unknown_scene, 60_000, 10, &|_| at_x(0.));
+    assert!(fu_unk.is_none(), "unrelated surface must not lock: {fu_unk:?}");
+
+    let mut u_kn = make_uneven();
+    let (fu_kn, _, max_u_kn) = measure("uneven known(90)", &mut u_kn, &uneven_scene, 60_000, 16, &|ms| turned(90. - (ms - 60_000) as f32 * 0.002));
+    assert!(fu_kn.is_some_and(|(_, mm, deg)| mm < 5. && deg < 1.), "uneven known side must lock: {fu_kn:?} {}", u_kn.reason());
+
+    let worst = max_unk.max(max_kn).max(max_u_unk).max(max_u_kn);
+    assert!(worst <= 250.0, "longest locating frame took {worst:.1} ms (limit 250 ms)");
+}

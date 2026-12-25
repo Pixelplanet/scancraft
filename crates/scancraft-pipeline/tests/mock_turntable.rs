@@ -785,3 +785,100 @@ fn continue_pass_on_changed_platter_stays_on_own_detection() {
         assert!(dh > 15.0, "must stay on own higher platter, not drop 20 mm to stale pass_region (dh={dh:.1} mm)");
     }
 }
+
+/// Continue Pass on the simulator: the first frame showing an unknown surface (and every frame
+/// while locating) must stay within ~250 ms on 4 cores, and a known side must still lock.
+#[test]
+fn continue_pass_on_turntable_bounds_work_per_frame() {
+    use std::time::Instant;
+    let config = ScanConfig {
+        turntable_mode: TurntableMode::TurntableContinuous,
+        tracking: TrackingMode::Feature,
+        color_texture: false,
+        ..ScanConfig::default()
+    };
+    let motion = MockMotion::default();
+    let mut first_pipeline = scancraft_pipeline::pipeline_for(&config, 250.0, 500.0).unwrap();
+    let tracker_cfg = TrackerConfig { fusion_voxel_mm: 0.8, ..TrackerConfig::default() };
+    let mut first_tracker = Tracker::with_config(tracker_cfg.clone());
+    let mut t0 = None;
+    for i in 1..=150u64 {
+        let frame = MockDevice::scan_frame(&config, &motion, i);
+        let status = first_pipeline.process(&frame, &mut first_tracker).expect("frame with depth");
+        if status.state != TrackingState::Lost && t0.is_none() {
+            t0 = Some((MockDevice::scan_truth(&config, &motion, i), status.current_pose));
+        }
+    }
+    let (truth0, pose0) = t0.expect("first pass tracked");
+    let pass_region = first_pipeline.turntable_object_region().expect("first pass region");
+    let stored: Vec<_> = first_tracker.keyframes().iter().map(|k| k.to_data()).collect();
+
+    // Unseen side (frames 220..235, ~264..282 deg) then known side (frames 50..74).
+    let mut tracker = Tracker::from_keyframes(
+        tracker_cfg,
+        stored.iter().cloned().map(scancraft_slam::Keyframe::from_data).collect(),
+    );
+    assert!(tracker.begin_locating());
+    let options = scancraft_pipeline::PipelineOptions { turntable_pass_region: Some(pass_region), ..Default::default() };
+    let mut pipeline = scancraft_pipeline::pipeline_with(&config, 250.0, 500.0, &options).unwrap();
+    pipeline.start_locating(&tracker);
+
+    scancraft_core::prof::set_enabled(true);
+    let _ = scancraft_core::prof::take_report();
+    let mut first_ms = 0.0f64;
+    let mut max_unknown_ms = 0.0f64;
+    for step in 0..12u64 {
+        let idx = 220 + step;
+        let mut frame = MockDevice::scan_frame(&config, &motion, idx);
+        frame.frame_index = step + 1;
+        frame.timestamp_ms = (step + 1) * motion.period_ms;
+        let t0 = Instant::now();
+        let status = pipeline.process(&frame, &mut tracker);
+        let dt = t0.elapsed().as_secs_f64() * 1000.0;
+        if step == 0 {
+            first_ms = dt;
+            let report = scancraft_core::prof::take_report();
+            eprintln!("[C-mock] frame 0 (unknown): {dt:.1} ms; spans={report:?}");
+        }
+        max_unknown_ms = max_unknown_ms.max(dt);
+        if let Some(s) = status {
+            assert_eq!(s.state, TrackingState::Lost, "unseen side step {step} must not fuse");
+        }
+    }
+    scancraft_core::prof::set_enabled(false);
+    eprintln!("[C-mock] unknown 12 frames: first={first_ms:.1} ms, max={max_unknown_ms:.1} ms");
+
+    scancraft_core::prof::set_enabled(true);
+    let _ = scancraft_core::prof::take_report();
+    let mut max_known_ms = 0.0f64;
+    let mut worst_known_spans = Vec::new();
+    let mut placed = None;
+    for step in 0..24u64 {
+        let idx = 50 + step;
+        let mut frame = MockDevice::scan_frame(&config, &motion, idx);
+        frame.frame_index = 20 + step;
+        frame.timestamp_ms = (20 + step) * motion.period_ms;
+        let _ = scancraft_core::prof::take_report();
+        let t0 = Instant::now();
+        let Some(status) = pipeline.process(&frame, &mut tracker) else { continue };
+        let dt = t0.elapsed().as_secs_f64() * 1000.0;
+        let rep = scancraft_core::prof::take_report();
+        if dt > max_known_ms {
+            max_known_ms = dt;
+            worst_known_spans = rep;
+        }
+        if status.state != TrackingState::Lost {
+            let truth = MockDevice::scan_truth(&config, &motion, idx);
+            let want = compose(&truth0.inverse(), &truth);
+            let got = compose(&pose0.inverse(), &status.current_pose);
+            placed = Some((step, want.rotation.angle_between(got.rotation).to_degrees(), (want.translation - got.translation).length()));
+            break;
+        }
+    }
+    scancraft_core::prof::set_enabled(false);
+    eprintln!("[C-mock] known: max={max_known_ms:.1} ms, placed={placed:?}, spans={worst_known_spans:?}");
+    let (step, rot_err, trans_err) = placed.expect("known side after unknown frames must lock");
+    assert!(rot_err < 3.0 && trans_err < 10.0, "step {step}: {rot_err:.2} deg / {trans_err:.2} mm");
+    let worst = max_unknown_ms.max(max_known_ms);
+    assert!(worst <= 250.0, "longest locating frame on MockDevice took {worst:.1} ms (limit 250 ms)");
+}
