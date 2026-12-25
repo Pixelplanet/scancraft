@@ -1723,3 +1723,24 @@ never copy or translate their code. The owner sees the most gain in item 1.
 - **A capture stopped within its first frames may lose its pass** when the worker holds the tracker at that moment.
   Read in `finish_capture`, not seen ([live-speed](reports/2026-12-22-live-speed.md), Review).
 - **Live speed on the scanner:** only recordings were used so far.
+
+### 4.17 A full Settings window (user, 2026-12-25) — planned, not started
+
+The user wants one place for the app's settings, first of all the **default folder for projects**. Until then the save
+card keeps the folder and form of the last save as the default (`2026-12-25-save-dialog`).
+
+What is there today has no common place, and part of it is forgotten when the app closes:
+
+| Setting | Today |
+|---|---|
+| Default project folder, project folder or bundle | save card, last choice kept |
+| What a bundle holds, folder where bundles are unpacked, record raw streams | save card, kept (`settings.json`, `storage.rs::Prefs`) |
+| Show marker candidates | Display options, kept |
+| Export folder and format, scanner IP address | their cards, forgotten |
+| Marker map library | fixed folder, cannot be chosen |
+| AI models: install, remove, variant, folder | AI Models card |
+
+Rules for the design: a card may still offer a setting where it is used, but it is the same value as in Settings; a
+default set in Settings is not overwritten by a single save elsewhere (the save card's "last choice" then goes away);
+each setting says what it is for and can be set back to its default; switches for tests (`SCANCRAFT_*` variables) stay
+out.

@@ -233,7 +233,7 @@ started.
 8. **UI residues** (§3.5): all items closed and Windows-verified on `agent/ui-residues`
    ([ui-round-4](reports/2026-12-03-ui-round-4.md),
    [ui-residues-flaky](reports/2026-12-06-ui-residues-flaky.md)).
-9. **Project files:** lazy bundle extraction, Settings window, Take Over when saving, Explorer
+9. **Project files:** lazy bundle extraction, Settings window (§4.17), Take Over when saving, Explorer
    thumbnail, real double-click test of the file association. §4.1.
 10. **Mesher memory** grows with points × up to 216 corners (accepted by the user for now). §1.5.
 11. **Windows checks not run by hand:** installer's AI-model download task, double-click of a
