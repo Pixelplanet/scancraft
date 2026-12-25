@@ -465,3 +465,34 @@ fn a_pass_contradicted_by_a_good_confirmed_pair_is_contested() {
         assert!(scancraft_align::displacement_on(&pose, &rel(k, 0), &points) < 1e-2, "pass {k} right");
     }
 }
+
+/// A pass placed through a pair that was not Good itself is a guess, never Good, and so is
+/// everything hanging on it. Built by hand: the tree places pass 1 through the Good pair 0->1,
+/// pass 2 through the Fair pair 1->2 (let in by `accept_fair`), and pass 3 through the Good pair
+/// 2->3, so pass 3 hangs on the Fair pair one step up. No cycle exists, so nothing is rejected.
+#[test]
+fn a_pass_placed_through_a_pair_that_was_not_good_is_a_guess() {
+    let cloud = PassCloud { points: scancraft_align::synthetic::object(4.0), ..Default::default() };
+    let passes = vec![cloud; 4];
+    let truth: Vec<Transform> = (0..4).map(|k| rigid(Quat::from_rotation_z(0.5 * k as f32), Vec3::new(30.0 * k as f32, -5.0, 2.0 * k as f32))).collect();
+    let rel = |a: usize, b: usize| compose(&truth[b].inverse(), &truth[a]);
+    let config = GraphConfig::default();
+    let edge = |from: usize, to: usize, t: Transform, verdict: Verdict, score: f32| {
+        let mut e = GraphEdge::new(from, to, Err(scancraft_align::AlignError::NotFound), &config);
+        (e.transform, e.verdict, e.consistency, e.consistent, e.score, e.state) = (Some(t), verdict, scancraft_align::Consistency::BothDirections, true, score, EdgeState::Kept);
+        e
+    };
+    let edges = vec![
+        edge(0, 1, rel(0, 1), Verdict::Good, 0.90),
+        edge(1, 2, rel(1, 2), Verdict::Fair, 0.30),
+        edge(2, 3, rel(2, 3), Verdict::Good, 0.80),
+    ];
+    let result = solve_graph(&passes, 0, edges, &config);
+    assert_eq!(result.parents[1], Some(0));
+    assert_eq!(result.parents[2], Some(1), "the Fair pair still places pass 2 (accept_fair)");
+    assert_eq!(result.parents[3], Some(2));
+    assert!(!result.is_uncertain(1), "pass 1 is placed through a Good pair");
+    assert!(result.is_uncertain(2), "pass 2 is placed through a pair that was not Good itself");
+    assert!(result.is_uncertain(3), "pass 3 hangs on the Fair pair one step up and inherits the guess");
+    assert!(!result.is_contested(2) && !result.is_contested(3), "no pair is rejected, so nothing is contested");
+}
