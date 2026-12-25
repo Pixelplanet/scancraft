@@ -1139,6 +1139,13 @@ pub struct ScanCraftApp {
     /// The id of the pass the starting capture creates (taken when the capture is asked for, so
     /// the raw files can be named before the stream starts).
     reserved_pass: Option<u32>,
+    /// Ids for a marker map capture's temporary pass, counted down from u32::MAX: no real pass
+    /// takes them (real ids count up from 1), so a late worker event of a map capture cannot end
+    /// a later capture, and the project's own id count is not touched.
+    next_map_capture_id: u32,
+    /// Whether the running capture is a marker map capture (set when it starts, read when it
+    /// finishes): its temporary pass keeps no pass, no capture record and no project generation.
+    capture_is_map: bool,
     /// Last check of the recording drive's free space and of dropped records while capturing.
     recording_check: Option<Instant>,
     recording_dropped_seen: u64,
@@ -1448,6 +1455,8 @@ impl ScanCraftApp {
             record_simulator: false,
             colour_geometry_version_override: None,
             reserved_pass: None,
+            next_map_capture_id: u32::MAX,
+            capture_is_map: false,
             recording_check: None,
             capture_files_written: None,
             recording_dropped_seen: 0,
@@ -2599,6 +2608,13 @@ impl ScanCraftApp {
         // The pass this capture fills, and where its raw streams are recorded.
         let pass = match self.continue_pass {
             Some(id) => id,
+            // A marker map capture keeps no pass: an id no real pass takes, and no id from the
+            // project's own count.
+            None if self.marker_maps.capturing() => {
+                self.next_map_capture_id = self.next_map_capture_id.saturating_sub(1);
+                self.reserved_pass = Some(self.next_map_capture_id);
+                self.next_map_capture_id
+            }
             None => {
                 // Never the id of a pass folder already on disk (recorded, not saved, crashed).
                 let id = self.free_pass_id();
@@ -3161,12 +3177,25 @@ impl ScanCraftApp {
                         }
                         None => {
                             self.capture_markers.clear();
-                            let id = self.reserved_pass.take().unwrap_or_else(|| {
-                                self.next_pass_id += 1;
-                                self.next_pass_id - 1
-                            });
-                            self.next_pass_id = self.next_pass_id.max(id + 1);
-                            let generation = self.generation();
+                            // A marker map capture keeps no pass: it takes the id begin_capture
+                            // gave it (no real pass has one) and bumps no project generation, so
+                            // the project stays as it was saved.
+                            let map_capture = self.marker_maps.capturing();
+                            let id = match self.reserved_pass.take() {
+                                Some(id) => id,
+                                None if map_capture => {
+                                    self.next_map_capture_id = self.next_map_capture_id.saturating_sub(1);
+                                    self.next_map_capture_id
+                                }
+                                None => {
+                                    self.next_pass_id += 1;
+                                    self.next_pass_id - 1
+                                }
+                            };
+                            if !map_capture {
+                                self.next_pass_id = self.next_pass_id.max(id + 1);
+                            }
+                            let generation = if map_capture { self.preview_generation() } else { self.generation() };
                             let tracker = worker::new_tracker(&config);
                             let device = self.connection.as_ref().map(|c| c.info.clone());
                             let first = !self.passes.iter().any(|p| p.meta.alignment.is_placed());
@@ -3225,6 +3254,9 @@ impl ScanCraftApp {
                         self.show_toast(format!("{name}: the accepted object is taken back, because new frames are coming in. Accept it again, or isolate the object, after the scan."));
                     }
                     self.active_pass = Some(id);
+                    // A marker map capture keeps no pass: its temporary pass takes no tracker
+                    // state and bumps no project generation when the capture finishes.
+                    self.capture_is_map = self.marker_maps.capturing();
                     self.auto_start = self.passes.iter().find(|p| p.id == id && scan_config.turntable_mode == scancraft_driver::TurntableMode::Auto)
                         .map(|p| (id, p.layer.clone(), p.keyframes.len(), p.rgb_keyframes.len()));
                     self.begin_view_follow();
@@ -3345,16 +3377,31 @@ impl ScanCraftApp {
                     // A worker of an earlier session of the same pass (stopped, continued, its
                     // event still in the queue) is not the running one.
                     self.refresh_pending_final(Some(pass));
-                    if self.active_pass == Some(pass) && self.active_segment == Some(segment) && matches!(self.capture, Capture::Running | Capture::Paused) {
+                    // A marker map capture has no session, so no active segment: its worker's
+                    // ended event carries segment 0. It ends the capture like any other (the
+                    // frames seen become a map, and the scanner gets its stop).
+                    let segment_matches = self.active_segment == Some(segment)
+                        || (self.active_segment.is_none() && segment == 0 && self.marker_maps.capturing());
+                    if self.active_pass == Some(pass) && segment_matches && matches!(self.capture, Capture::Running | Capture::Paused) {
                         let map_capture = self.marker_maps.end_capture();
                         let stopped = self.active_pass;
                         let (points, kept_empty) = self.finish_capture();
                         if map_capture.is_none() {
                             self.last_capture = stopped.filter(|id| self.passes.iter().any(|p| p.id == *id)).map(|id| LastCapture { pass: Some(id), map: None });
                         }
+                        let why = match reason {
+                            WorkerEndReason::StreamEnded => "the scanner stopped sending frames",
+                            WorkerEndReason::Failed => "the scan worker stopped",
+                        };
                         if let Some(slot) = map_capture {
-                            // What was seen until the stream ended is still a marker map.
+                            // What was seen until the stream ended is still a marker map. Its own
+                            // message says what was kept; the reason the capture ended goes before it.
                             self.store_captured_marker_map(&slot);
+                            let map_said = self.status.clone();
+                            self.say(Tone::Error, format!("Capture ended: {why} · {map_said}"));
+                        } else {
+                            let kept = if kept_empty { "no points; the pass is kept for its raw recording".to_string() } else { format!("{} kept", point_count(points)) };
+                            self.say(Tone::Error, format!("Capture ended: {why} ({kept})"));
                         }
                         self.param_sender.clear();
                         if let Some(conn) = &self.connection {
@@ -3366,12 +3413,6 @@ impl ScanCraftApp {
                                 stop.done(device.lock().await.stop_scan().await);
                             });
                         }
-                        let kept = if kept_empty { "no points; the pass is kept for its raw recording".to_string() } else { format!("{} kept", point_count(points)) };
-                        let why = match reason {
-                            WorkerEndReason::StreamEnded => "the scanner stopped sending frames",
-                            WorkerEndReason::Failed => "the scan worker stopped",
-                        };
-                        self.say(Tone::Error, format!("Capture ended: {why} ({kept})"));
                     }
                 }
                 DeviceEvent::Paused(paused) => {
@@ -3648,8 +3689,10 @@ impl ScanCraftApp {
                 if let Some(pass) = self.active_pass.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)) {
                     if pass.meta.track_basis != Some(basis) {
                         pass.meta.track_basis = Some(basis);
-                        // Saved with the pass: a project change.
-                        let _ = self.generation();
+                        // Saved with the pass: a project change. A marker map capture keeps no pass.
+                        if !self.marker_maps.capturing() {
+                            let _ = self.generation();
+                        }
                     }
                 }
             }
@@ -6119,7 +6162,13 @@ impl ScanCraftApp {
                     }
                     self.say(Tone::Success, message);
                     if std::mem::take(&mut self.pending_close) {
-                        self.close_active_tab();
+                        // Saving does not keep a waiting Track Again result: ask again instead of
+                        // closing the tab and dropping it.
+                        if self.track_again_waits() {
+                            self.close_prompt = Some(ClosePrompt::Tab);
+                        } else {
+                            self.close_active_tab();
+                        }
                     }
                     if self.save_all_queue.is_some() {
                         self.save_next_for_quit();
@@ -6548,6 +6597,9 @@ impl ScanCraftApp {
         self.tracking = None;
         let finished = self.active_pass.take();
         self.active_segment = None;
+        // A marker map capture keeps no pass: the capture adds nothing to the project, so it
+        // bumps no project generation either.
+        let map_capture = std::mem::take(&mut self.capture_is_map);
         self.end_capture_record(finished);
         // Updates still in flight were dropped with the channel: take the pass's model and frame
         // list from its tracker so the two agree. A worker that still runs logs one more frame
@@ -6556,7 +6608,11 @@ impl ScanCraftApp {
         // The worker can exit during this snapshot.
         let draining = finished.is_some_and(|id| self.scan_workers.running(id) > 0);
         if let Some(id) = finished {
-            self.take_tracker_state(id, !draining);
+            // A marker map capture's temporary pass takes no tracker state: its layer stays
+            // empty, so the pass is dropped below, and no generation is bumped for it.
+            if !map_capture {
+                self.take_tracker_state(id, !draining);
+            }
             if let Some(pass) = self.passes.iter_mut().find(|p| p.id == id) {
                 use scancraft_driver::TurntableMode;
                 if pass.meta.scan_config.turntable_mode == TurntableMode::Auto {
@@ -6600,8 +6656,11 @@ impl ScanCraftApp {
         if let Some(id) = finished.filter(|id| !self.pending_final.contains_key(id)) {
             self.settle_capture_step(id);
         }
-        // A capture changes the project (also one that caught no point).
-        self.next_generation += 1;
+        // A capture changes the project (also one that caught no point); a marker map capture
+        // keeps no pass and changes nothing of the project.
+        if !map_capture {
+            self.next_generation += 1;
+        }
         // Frames the result, unless the user moved the view during the capture.
         self.view_after_capture();
         (points, kept_empty)
@@ -19295,6 +19354,75 @@ pub(crate) mod tests {
             n += 1;
         }
         (rot, trans, n)
+    }
+
+    /// Review finding 10 (2026-12-25): Capture Marker Map marked a saved project dirty and consumed
+    /// a pass id, though it adds nothing to the project (the map goes to the library). The capture's
+    /// temporary pass takes an id no real pass has and bumps no project generation.
+    #[test]
+    fn a_marker_map_capture_leaves_a_saved_project_as_it_was() {
+        use scancraft_driver::mock::MockMotion;
+        let dir = temp_dir("map-capture-clean");
+        let library = dir.join("marker-maps");
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.save_project(dir.join("Bracket"));
+        finish_job(&mut app);
+        assert!(!app.dirty(), "{}", app.status);
+        app.marker_maps = marker_map_ops::MarkerMaps::open(library);
+        app.prefs.work_root = Some(dir.join("work"));
+        simulator_device(&mut app, scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() }).with_motion(MockMotion::default()).with_continuing_orbit());
+        app.scan_config.turntable_mode = scancraft_driver::TurntableMode::HandheldFreeform;
+        app.scan_config.tracking = scancraft_driver::TrackingMode::GlobalMarker;
+        let passes_before = app.passes.len();
+        let next_before = app.next_pass_id;
+        app.marker_maps.next_name = "Desk".into();
+        app.capture_marker_map();
+        pump(&mut app, Duration::from_secs(60), "the marker map capture to start", &|a| a.capture == Capture::Running);
+        pump(&mut app, Duration::from_secs(240), "marker frames", &|a| a.marker_maps.captured_frames() >= 40);
+        let capture_pass_id = app.active_pass.unwrap();
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, capture_pass_id);
+        assert_eq!(app.passes.len(), passes_before, "a marker map capture adds no pass: {}", app.status);
+        assert_eq!(app.next_pass_id, next_before, "a marker map capture consumes no pass id");
+        assert!(!app.dirty(), "a marker map capture marked the saved project dirty: {}", app.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review finding 4 (2026-12-25): a marker map capture whose stream ends by itself hung the app
+    /// in Capture::Running and discarded the map: the worker's ended event carries segment 0, while
+    /// a map capture has no active segment, so the handler skipped it. Now the frames seen become a
+    /// map (or are offered) and the scanner gets its stop.
+    #[test]
+    fn a_marker_map_capture_whose_stream_ends_is_finished_and_the_scanner_stopped() {
+        use scancraft_driver::mock::MockMotion;
+        let dir = temp_dir("map-capture-stream-ends");
+        let library = dir.join("marker-maps");
+        let mut app = app();
+        app.marker_maps = marker_map_ops::MarkerMaps::open(library);
+        app.prefs.work_root = Some(dir.join("work"));
+        let probe = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        simulator_device(&mut app, scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
+            .with_motion(MockMotion::default())
+            .with_continuing_orbit()
+            .with_frame_limit(120)
+            .with_stream_probe(probe.clone()));
+        app.scan_config.turntable_mode = scancraft_driver::TurntableMode::HandheldFreeform;
+        app.scan_config.tracking = scancraft_driver::TrackingMode::GlobalMarker;
+        app.marker_maps.next_name = "Desk".into();
+        app.capture_marker_map();
+        pump(&mut app, Duration::from_secs(60), "the marker map capture to start", &|a| a.capture == Capture::Running);
+        assert!(app.marker_maps.capturing());
+        assert!(probe.load(std::sync::atomic::Ordering::SeqCst), "the scanner is streaming");
+        // The stream ends by itself after 120 frames, without a Stop: the worker ends and says so.
+        pump(&mut app, Duration::from_secs(90), "the capture to end with its stream", &|a| a.capture == Capture::Idle);
+        assert!(!app.marker_maps.capturing(), "the capture was left running: {}", app.status);
+        assert!(app.passes.is_empty(), "a marker map capture keeps no pass: {}", app.status);
+        assert!(app.marker_maps.maps.len() == 1 || app.status.contains("No marker map"), "the frames seen are kept or offered: {}", app.status);
+        // The scanner got its stop (one client at a time).
+        pump(&mut app, Duration::from_secs(30), "the scanner to be told to stop", &|_a| !probe.load(std::sync::atomic::Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -36,6 +36,8 @@ pub struct ProjectTab {
     hand: Option<HandPlacing>,
     /// An open Track Again card and its result belong to the project.
     track_again: Option<super::TrackAgainCard>,
+    /// The typed wall thickness belongs to the project, like the card above.
+    wall_field: crate::wall_field::WallField,
     poses_preview: Option<PosesPreview>,
     orient_preview: Option<OrientPreview>,
     picking: Option<PairPicking>,
@@ -82,6 +84,7 @@ impl ProjectTab {
             align_preview: None,
             hand: None,
             track_again: None,
+            wall_field: crate::wall_field::WallField::default(),
             poses_preview: None,
             orient_preview: None,
             picking: None,
@@ -141,6 +144,7 @@ impl ScanCraftApp {
         swap(&mut self.align_preview, &mut tab.align_preview);
         swap(&mut self.hand, &mut tab.hand);
         swap(&mut self.track_again, &mut tab.track_again);
+        swap(&mut self.wall_field, &mut tab.wall_field);
         self.track_files.take();
         swap(&mut self.poses_preview, &mut tab.poses_preview);
         swap(&mut self.orient_preview, &mut tab.orient_preview);
@@ -357,7 +361,8 @@ impl ScanCraftApp {
     }
 
     /// The close dialog's question about the active project, and its Save button (`None`: there is
-    /// nothing to save).
+    /// nothing to save). A waiting Track Again result is named in one sentence; when only it waits,
+    /// no Save is offered (saving the project would not keep the result).
     pub fn close_question(&self) -> (String, Option<&'static str>) {
         let name = &self.project.name;
         let raw = self.staged_raw_note();
@@ -370,8 +375,59 @@ impl ScanCraftApp {
             let deletes = raw.map(|n| format!(" Discard Changes deletes its {n}.")).unwrap_or_default();
             return (format!("{name} has no scans left, so there is nothing to save{}.{again}{deletes}", self.way_back()), None);
         }
+        if self.track_again_waits() && !self.dirty() {
+            // Only the result waits: there is nothing to save, and Save would not keep it. The
+            // decision stays on the Track Again card (Replace, Keep Both, Reject).
+            return (
+                format!("A Track Again result is waiting for {name}: closing drops it. Decide on the Track Again card (Replace, Keep Both or Reject), or discard the result here."),
+                None,
+            );
+        }
         let raw = raw.map(|n| format!(", among them {n}, which Discard deletes")).unwrap_or_default();
         (format!("{name} has unsaved changes{raw}.{again} Save them before closing?"), Some(if self.project.path.is_some() { "Save" } else { "Save As…" }))
+    }
+
+    /// How many open projects (active or parked) hold a Track Again result waiting for a decision.
+    fn waiting_track_again_count(&self) -> usize {
+        self.track_again_waits() as usize
+            + self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(i, t)| *i != self.active_tab && t.track_again.as_ref().is_some_and(|c| c.proposal.is_some()))
+                .count()
+    }
+
+    /// The quit dialog's question, and its Save All button (`None`: there is nothing to save).
+    /// Waiting Track Again results are named in one sentence; Save All is offered only where
+    /// there are unsaved changes to save (saving does not keep a result).
+    pub fn quit_question(&self) -> (String, Option<&'static str>) {
+        let unsaved = self.dirty_without_folder();
+        let mut message = if self.any_dirty() {
+            if unsaved.is_empty() {
+                format!("Unsaved changes in {}. Save them before quitting?", self.dirty_names().join(", "))
+            } else {
+                format!(
+                    "Unsaved changes in {}. Save All asks where to save {}{}.",
+                    self.dirty_names().join(", "),
+                    unsaved.join(", "),
+                    if unsaved.len() == 1 { ", which was never saved" } else { ", which were never saved" }
+                )
+            }
+        } else {
+            String::new()
+        };
+        let waiting = self.waiting_track_again_count();
+        if waiting > 0 {
+            let sentence = if waiting == 1 {
+                "A Track Again result is waiting: quitting drops it.".to_string()
+            } else {
+                format!("{waiting} Track Again results are waiting: quitting drops them.")
+            };
+            message = if message.is_empty() { sentence } else { format!("{message} {sentence}") };
+        }
+        message += self.quit_raw_note().unwrap_or_default();
+        (message, self.any_dirty().then_some("Save All"))
     }
 
     /// An open project (of any tab) whose folder, bundle or recordings lie inside `folder`.
@@ -392,6 +448,21 @@ impl ScanCraftApp {
         match self.project.path.clone() {
             Some(path) => self.save_project(path),
             None => self.awaiting_save_as = true,
+        }
+    }
+
+    /// The close question's "Discard Result": gives up the waiting Track Again result, then closes
+    /// the tab if nothing else is unsaved, or asks again about what is. (Replace, Keep Both and
+    /// Reject stay on the Track Again card; this is the card's Reject.)
+    pub fn discard_result_and_close_tab(&mut self) {
+        if self.track_again_waits() {
+            self.reject_tracked();
+        }
+        self.close_prompt = None;
+        if self.dirty() {
+            self.close_prompt = Some(ClosePrompt::Tab);
+        } else {
+            self.close_active_tab();
         }
     }
 
@@ -467,9 +538,10 @@ impl ScanCraftApp {
     }
 
     /// Closes a Quit question that has nothing left to ask: every project was saved while it was
-    /// open (a background save; it then read "Unsaved changes in . …"). True when it closed it.
+    /// open (a background save; it then read "Unsaved changes in . …") and no Track Again result
+    /// waits. True when it closed it.
     pub fn drop_stale_quit_prompt(&mut self) -> bool {
-        let stale = matches!(self.close_prompt, Some(super::ClosePrompt::Quit)) && !self.any_dirty();
+        let stale = matches!(self.close_prompt, Some(super::ClosePrompt::Quit)) && !self.any_dirty() && !self.any_track_again_waits();
         if stale {
             self.close_prompt = None;
         }
@@ -499,6 +571,26 @@ impl ScanCraftApp {
     pub fn quit_without_saving(&mut self) {
         self.close_prompt = None;
         self.confirm_quit();
+    }
+
+    /// The quit question's "Discard Result": gives up every waiting Track Again result (the active
+    /// tab's and the parked tabs'), then quits if nothing else is unsaved, or asks again about
+    /// what is.
+    pub fn discard_results_and_quit(&mut self) {
+        if self.track_again_waits() {
+            self.reject_tracked();
+        }
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            if i != self.active_tab && tab.track_again.as_ref().is_some_and(|c| c.proposal.is_some()) {
+                tab.track_again = None;
+            }
+        }
+        self.close_prompt = None;
+        if self.any_dirty() {
+            self.close_prompt = Some(ClosePrompt::Quit);
+        } else {
+            self.quit_without_saving();
+        }
     }
 
     /// Closes the window once a capture (if any) has stopped. The quit is confirmed (the close
@@ -533,6 +625,12 @@ impl ScanCraftApp {
             if !self.pending_open.is_empty() {
                 self.quit_confirmed = false;
                 self.say(Tone::Warning, "Saved everything; not quitting, since a project was opened meanwhile");
+                return;
+            }
+            // Saving does not keep a waiting Track Again result: ask again instead of quitting
+            // and dropping it.
+            if self.any_track_again_waits() {
+                self.close_prompt = Some(ClosePrompt::Quit);
                 return;
             }
             self.confirm_quit();

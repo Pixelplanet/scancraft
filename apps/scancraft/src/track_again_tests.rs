@@ -1634,6 +1634,65 @@ fn track_again_waiting_result_asks_before_closing_the_tab_or_the_program() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Review finding 1 (2026-12-25): a waiting Track Again result is something the user can lose on
+/// every way out. The close and quit questions name it in one sentence, claim "unsaved changes"
+/// only where there are some, offer no Save that would drop it, and no path closes a tab or quits
+/// while it is unapplied.
+#[test]
+fn track_again_waiting_result_is_not_lost_on_any_way_out() {
+    let dir = temp_dir("again-ways-out");
+    let mut app = recording_app_motion(&dir, MockMotion::default());
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform);
+    let id = capture_pass(&mut app, config, 20);
+    recorded(&app, id);
+    // Save so the project is not dirty: only the waiting result should cause a question.
+    let folder = dir.join("Bracket");
+    saved(&mut app, &folder);
+    assert!(!app.dirty(), "the project is saved");
+    track(&mut app, id);
+    assert!(app.track_again_waits(), "a result waits");
+    assert!(!app.dirty(), "a waiting result is not an unsaved change");
+
+    // (c) The tab question names the result, claims no unsaved changes, and offers no Save.
+    app.request_close_tab(0);
+    assert_eq!(app.close_prompt, Some(ClosePrompt::Tab), "closing the tab asks");
+    let (message, save) = app.close_question();
+    assert!(message.contains("Track Again"), "the question names the result: {message}");
+    assert!(!message.contains("unsaved changes"), "no unsaved changes are claimed: {message}");
+    assert_eq!(save, None, "Save would not keep the result: {message}");
+
+    // Save must not close the tab while the result is unapplied (asked through the app's own
+    // methods, as a defense behind the question's missing Save button).
+    app.save_then_close();
+    wait_for_jobs(&mut app, JOB);
+    assert!(app.passes.iter().any(|p| p.id == id), "the tab still holds its pass: {}", app.status);
+    assert!(app.track_again_waits(), "the result still waits: {}", app.status);
+    assert_eq!(app.close_prompt, Some(ClosePrompt::Tab), "the question asks again: {}", app.status);
+    app.close_prompt = None;
+
+    // (a) The quit question is not stale while a result waits (the window's x must not do nothing).
+    app.close_prompt = Some(ClosePrompt::Quit);
+    assert!(!app.drop_stale_quit_prompt(), "the quit question stays while a result waits");
+    assert_eq!(app.close_prompt, Some(ClosePrompt::Quit));
+
+    // (d) Save All must not quit while the result is unapplied.
+    app.save_all_then_quit();
+    wait_for_jobs(&mut app, JOB);
+    assert!(!app.close_window, "Save All quit and dropped the waiting result");
+    assert!(app.track_again_waits(), "the result still waits: {}", app.status);
+    assert_eq!(app.close_prompt, Some(ClosePrompt::Quit), "the quit question asks again");
+    app.close_prompt = None;
+
+    // The question's "Discard Result" gives up the result and closes the clean tab.
+    app.request_close_tab(0);
+    assert_eq!(app.close_prompt, Some(ClosePrompt::Tab), "closing the tab asks again");
+    app.discard_result_and_close_tab();
+    assert!(!app.track_again_waits(), "the result is given up");
+    assert!(app.passes.is_empty(), "the clean tab closed: {}", app.status);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// TA-6 (2026-12-24 review): a changed Near or Far used to apply to every session, so moving Near
 /// also replaced a later session's own Far. Now only the limit the user moved is overridden, per
 /// session, and the card says when the sessions were recorded at different limits.
@@ -2473,6 +2532,100 @@ fn track_again_changes_nothing_until_decided_and_replace_can_be_undone_saved_and
         .expect("no recording in the bundle");
     assert!(why.contains("a bundle leaves recordings out"), "{why}");
     release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review finding 6 (2026-12-25): a bundle saved without Keyframes replaced views.bin with the
+/// keyframes placeholder, so a reopened pass showed "Could not read" and Track Again was refused
+/// although the raw recordings were bundled. The views now go out with their keyframes.
+#[test]
+fn track_again_bundle_without_keyframes_leaves_the_views_readable() {
+    let dir = temp_dir("again-bundle-views");
+    let bundle = dir.join("Bracket.scancraftz");
+    let mut app = recording_app_motion(&dir, MockMotion::default());
+    let id = capture_pass(&mut app, plain(TrackingMode::Feature, TurntableMode::HandheldFreeform), 20);
+    recorded(&app, id);
+    // A cleaned pass: cleaned.ply is what makes the bundle leave the keyframes out.
+    let cloud = (*app.passes[0].layer.cloud).clone();
+    app.apply_cleaned(vec![(id, cloud)], None);
+    app.prefs.bundle_contents.keyframes = false;
+    app.prefs.bundle_contents.raw_recordings = true;
+    app.save_project(bundle.clone());
+    wait_for_jobs(&mut app, JOB);
+    assert!(!app.dirty(), "{}", app.status);
+    // The pass has views (a captured pass always has them), so the filter had the choice to corrupt.
+    let work = app.project.store.data_dir().expect("the bundle's working folder");
+    assert!(work.join(scancraft_io::project::views_path(id)).is_file(), "the pass has no views.bin to corrupt");
+    release(&mut app);
+    drop(app);
+
+    // Reopen the bundle: the views are not unread, and Track Again is offered (the recording is in).
+    let mut app = reopened(&dir, &bundle);
+    assert_eq!(app.passes.len(), 1, "{}", app.status);
+    let p = &app.passes[0];
+    assert!(p.meta.unread.iter().all(|u| u.part != crate::app::unread::Part::Views), "the views are unread: {:?}", p.meta.unread.iter().map(|u| u.part.title()).collect::<Vec<_>>());
+    assert!(app.track_again_refusal(p.id).is_none(), "{}", app.status);
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review finding 8 (2026-12-25): Track Again kept the old pass's marker map on the new pass even
+/// when the run did not track against it, so a later Global Marker capture could be placed at that
+/// pass's transform. The map stays only on a run that tracked in Global Marker.
+#[test]
+fn track_again_keeps_the_marker_map_only_on_a_global_marker_run() {
+    let dir = temp_dir("again-marker-map");
+    let library = dir.join("marker-maps");
+    let mut app = app();
+    app.prefs.work_root = Some(dir.join("work"));
+    app.record_simulator = true;
+    app.min_free_to_record = (200 << 20, 100 << 20);
+    app.marker_maps = marker_map_ops::MarkerMaps::open(library);
+    simulator_device(&mut app, scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() }).with_motion(MockMotion::default()).with_continuing_orbit());
+    let config = ScanConfig { turntable_mode: TurntableMode::HandheldFreeform, tracking: TrackingMode::GlobalMarker, color_texture: false, ..ScanConfig::default() };
+    app.scan_config.turntable_mode = config.turntable_mode;
+    app.scan_config.tracking = config.tracking;
+    app.scan_config.color_texture = false;
+    // Step 1: a marker map.
+    app.marker_maps.next_name = "Desk".into();
+    app.capture_marker_map();
+    pump(&mut app, Duration::from_secs(60), "the marker map capture to start", &|a| a.capture == Capture::Running);
+    pump(&mut app, Duration::from_secs(240), "marker frames", &|a| a.marker_maps.captured_frames() >= 90);
+    let map_pass = app.active_pass.unwrap();
+    app.stop_scan();
+    pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+    settle_capture(&mut app, map_pass);
+    assert_eq!(app.marker_maps.maps.len(), 1, "{}", app.status);
+    let map_id = app.marker_maps.maps[0].id.clone();
+    app.choose_marker_map(Some(map_id.clone()));
+    // Step 2: a pass tracked against the map.
+    let id = capture_pass(&mut app, config, 25);
+    recorded(&app, id);
+    let old_meta = app.passes.iter().find(|p| p.id == id).unwrap().meta.clone();
+    assert!(old_meta.marker_map.as_ref().is_some_and(|m| m.id == map_id), "the pass is on the map");
+
+    // A run in another tracking mode: its meta keeps no marker map.
+    app.open_track_again(id);
+    assert!(app.track_again.is_some(), "{}", app.status);
+    app.track_again.as_mut().unwrap().options.tracking = TrackingMode::Feature;
+    app.run_track_again();
+    wait_for_jobs(&mut app, JOB);
+    assert!(app.track_again_waits(), "{}", app.status);
+    let result = &app.track_again.as_ref().unwrap().proposal.as_ref().unwrap().result;
+    let meta = result.meta(&old_meta);
+    assert!(meta.marker_map.is_none(), "a Feature run kept the marker map");
+    app.reject_tracked();
+
+    // A run in Global Marker keeps it.
+    app.open_track_again(id);
+    assert!(app.track_again.is_some(), "{}", app.status);
+    app.run_track_again();
+    wait_for_jobs(&mut app, JOB);
+    assert!(app.track_again_waits(), "{}", app.status);
+    let result = &app.track_again.as_ref().unwrap().proposal.as_ref().unwrap().result;
+    let meta = result.meta(&old_meta);
+    assert_eq!(meta.marker_map.as_ref().map(|m| m.id.as_str()), Some(map_id.as_str()), "a Global Marker run lost the map");
+    app.reject_tracked();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

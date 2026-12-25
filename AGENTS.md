@@ -1111,3 +1111,11 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   and Accept never overwrites a Reference; a fit ending where a weakly held pass was keeps the weak hold; Make
   Reference moves doubt, check and wall to the old reference instead of deleting them; Align Pass refuses while a
   Track Again result waits, Replace closes stale previews. Six commits, each with a test seen failing first.
+- 2026-12-25 (agent pool, branch `agent/j-20261225-090939-2037`) — **Joint-review fixes, closing /
+  saving / capturing** (report `docs/reports/2026-12-25-joint-fixes-close.md`; findings 2, 3, 5 and
+  Make Reference are another worker's). Finding 1: a waiting Track Again result counts on every way
+  out (Back / Discard Result, no Save while only it waits; a session end holds). Finding 4: a map
+  capture whose stream ends is finished and the scanner stopped. Finding 6: a bundle without
+  Keyframes drops `views.bin` instead of corrupting it. Finding 8: Track Again keeps the marker map
+  only on a Global Marker run. Finding 9: the wall field belongs to its tab. Finding 10: a map
+  capture takes no real pass id and bumps no generation. Tests seen failing first; simulator only.

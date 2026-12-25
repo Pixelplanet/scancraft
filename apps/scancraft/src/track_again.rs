@@ -877,9 +877,14 @@ impl TrackResult {
             old.track_basis
         };
         let fresh = PassMeta::new(config.clone(), old.device.clone(), old.start);
+        // Only a run that tracks on the old marker map stays in its frame (the run itself decides
+        // this the same way, `on_map`). A run in another tracking mode is not: the new pass must
+        // not keep the map, or a placed pass would place later captures on that map at its transform.
+        let marker_map = if config.tracking == TrackingMode::GlobalMarker { old.marker_map.clone() } else { None };
         PassMeta {
             scan_config: config,
             track_basis,
+            marker_map,
             dense_marker_fusion: fresh.dense_marker_fusion,
             marker_line_pieces: fresh.marker_line_pieces,
             table_cut: None,

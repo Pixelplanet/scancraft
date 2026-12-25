@@ -301,7 +301,8 @@ impl ScanCraft {
     /// The app's state as Windows' session messages need it.
     fn session_state(&self) -> session_close::AppState {
         session_close::AppState {
-            dirty: self.app.any_dirty(),
+            // A waiting Track Again result is unsaved work too: a session end holds for it.
+            dirty: self.app.any_dirty() || self.app.any_track_again_waits(),
             capture: self.app.capture != Capture::Idle,
             streaming: self.app.previewing || self.app.preview_starting || self.app.stops.running(),
             busy: self.app.busy.is_some(),
@@ -1634,6 +1635,55 @@ impl Window {
             std::thread::sleep(w.pace);
         }
         assert!(w.closed, "the minimised app ended once the quit's background part was done");
+        w.assert_all_ended();
+    }
+
+    /// Review finding 1 (2026-12-25): a waiting Track Again result holds the window's close and a
+    /// Windows session end the way unsaved work does, instead of being dropped silently.
+    #[test]
+    fn a_waiting_track_again_result_holds_the_window_and_the_session() {
+        let mut w = Window::idle("again-ways-out");
+        w.main.app.no_auto_preview = true;
+        w.main.app.record_simulator = true;
+        w.main.app.connect_device(
+            Box::new(
+                scancraft_driver::MockDevice::new(scancraft_driver::DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
+                    .with_motion(scancraft_driver::mock::MockMotion::default()),
+            ),
+            "mock",
+        );
+        w.until("the simulator", 30, |w| w.main.app.connection.is_some());
+        w.main.app.scan_config.tracking = scancraft_driver::TrackingMode::Feature;
+        w.main.app.scan_config.turntable_mode = scancraft_driver::TurntableMode::HandheldFreeform;
+        w.main.app.scan_config.color_texture = false;
+        w.main.app.start_scan();
+        w.until("frames captured", 60, |w| w.main.app.passes.iter().any(|p| p.frames >= 20));
+        w.main.app.stop_scan();
+        w.until("the capture stopped", 60, |w| w.main.app.capture == Capture::Idle && !w.main.app.stops.running());
+        w.frames(Duration::from_millis(500));
+        let id = w.main.app.passes.first().map(|p| p.id).expect("a pass");
+        // Save so the project is not dirty: only the waiting result should hold the close.
+        w.main.app.save_project(w.dir.join("Bracket"));
+        w.until("the project saved", 60, |w| w.main.app.busy.is_none() && !w.main.app.dirty());
+        w.main.app.open_track_again(id);
+        assert!(w.main.app.track_again.is_some(), "{}", w.main.app.status);
+        w.main.app.run_track_again();
+        w.until("the Track Again result", 120, |w| w.main.app.track_again_waits());
+        assert!(!w.main.app.dirty(), "a waiting result is not an unsaved change");
+
+        // (a) The window's close asks and stays: the question must not be dropped as stale.
+        w.user_close();
+        w.frames(Duration::from_millis(400));
+        assert!(!w.closed, "the window closed and dropped the waiting result");
+        assert_eq!(w.main.app.close_prompt, Some(app::ClosePrompt::Quit), "the quit question is open: {}", w.main.app.status);
+
+        // (b) A Windows session end holds the way unsaved work does.
+        assert!(w.main.session_state().dirty, "a waiting result counts as unsaved for Windows");
+        assert!(!w.main.session_close.on_query_end_session(0x10, session_close::ENDSESSION_CLOSEAPP), "the installer's query is refused");
+
+        // The question's "Discard Result" gives up the result and quits (nothing else is unsaved).
+        w.main.app.discard_results_and_quit();
+        w.until("the end", 30, |w| w.closed);
         w.assert_all_ended();
     }
 
