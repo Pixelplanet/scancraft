@@ -621,3 +621,167 @@ fn table_free_feature_and_color_follow_the_same_poses_as_handheld() {
         assert!(h.current_pose.translation.length() > 2.0, "{tracking:?}: expected scanner motion");
     }
 }
+
+/// Continue Pass on the default turntable scene (window 250-500 mm, Feature tracking, 150 frames):
+/// at places 100, 111, 112 and 113 a fresh platter detection took a plane ~8 mm lower (offset -217
+/// instead of -209), cutting the frame differently so no frame was ever placed. Using the pass's
+/// own platter (measured from its stored views when not handed in) places every one of them, and
+/// once placed keeps the pass's platter height.
+#[test]
+fn continue_pass_on_turntable_places_frames_where_fresh_detection_picks_the_table() {
+    let config = ScanConfig {
+        turntable_mode: TurntableMode::TurntableContinuous,
+        tracking: TrackingMode::Feature,
+        color_texture: false,
+        ..ScanConfig::default()
+    };
+    let motion = MockMotion::default();
+    let mut first_pipeline = scancraft_pipeline::pipeline_for(&config, 250.0, 500.0).unwrap();
+    let tracker_cfg = TrackerConfig { fusion_voxel_mm: 0.8, ..TrackerConfig::default() };
+    let mut first_tracker = Tracker::with_config(tracker_cfg.clone());
+    let mut t0 = None;
+    for i in 1..=150u64 {
+        let frame = MockDevice::scan_frame(&config, &motion, i);
+        let status = first_pipeline.process(&frame, &mut first_tracker).expect("frame with depth");
+        if status.state != TrackingState::Lost && t0.is_none() {
+            t0 = Some((MockDevice::scan_truth(&config, &motion, i), status.current_pose));
+        }
+    }
+    let (truth0, pose0) = t0.expect("first pass tracked");
+    let first_region = first_pipeline.turntable_region().expect("first pass found platter");
+    let pass_region = first_pipeline.turntable_object_region().expect("first pass anchored platter");
+    let stored: Vec<_> = first_tracker.keyframes().iter().map(|k| k.to_data()).collect();
+
+    for known in [true, false] {
+        for start in [50u64, 100, 111, 112, 113] {
+            let mut tracker = Tracker::from_keyframes(
+                tracker_cfg.clone(),
+                stored.iter().cloned().map(scancraft_slam::Keyframe::from_data).collect(),
+            );
+            assert!(tracker.begin_locating());
+            let mut options = scancraft_pipeline::PipelineOptions::default();
+            if known {
+                options.turntable_pass_region = Some(pass_region);
+            }
+            let mut pipeline = scancraft_pipeline::pipeline_with(&config, 250.0, 500.0, &options).unwrap();
+            pipeline.start_locating(&tracker);
+            let mut placed = None;
+            for step in 0..24u64 {
+                let idx = start + step;
+                let mut frame = MockDevice::scan_frame(&config, &motion, idx);
+                frame.frame_index = step + 1;
+                frame.timestamp_ms = (step + 1) * motion.period_ms;
+                let Some(status) = pipeline.process(&frame, &mut tracker) else { continue };
+                if status.state != TrackingState::Lost {
+                    let truth = MockDevice::scan_truth(&config, &motion, idx);
+                    let want = compose(&truth0.inverse(), &truth);
+                    let got = compose(&pose0.inverse(), &status.current_pose);
+                    let rot_err = want.rotation.angle_between(got.rotation).to_degrees();
+                    let trans_err = (want.translation - got.translation).length();
+                    placed = Some((step, rot_err, trans_err, pipeline.turntable_region()));
+                    break;
+                }
+            }
+            let (step, rot_err, trans_err, reg) = placed.unwrap_or_else(|| {
+                panic!(
+                    "known={known}, place {start}: never placed (region {:?}, loss {:?})",
+                    pipeline.turntable_region(),
+                    tracker.last_fit().loss_reason,
+                )
+            });
+            assert!(rot_err < 3.0 && trans_err < 10.0, "known={known}, place {start} (step {step}): {rot_err:.2} deg / {trans_err:.2} mm");
+            let reg = reg.expect("continued pass has platter region");
+            let dh = (reg.offset - first_region.offset).abs();
+            assert!(dh < 2.5, "known={known}, place {start}: platter offset {:.1} vs pass {:.1} (diff {dh:.1} mm)", reg.offset, first_region.offset);
+        }
+    }
+}
+
+/// When the scanner or the platter really changed between sessions (different distance, or a
+/// different platter height), Continue Pass stays on its own detection and still places frames.
+#[test]
+fn continue_pass_on_changed_platter_stays_on_own_detection() {
+    let config = ScanConfig {
+        turntable_mode: TurntableMode::TurntableContinuous,
+        tracking: TrackingMode::Feature,
+        color_texture: false,
+        ..ScanConfig::default()
+    };
+    let motion = MockMotion::default();
+    let mut first_pipeline = scancraft_pipeline::pipeline_for(&config, 250.0, 500.0).unwrap();
+    let tracker_cfg = TrackerConfig { fusion_voxel_mm: 0.8, ..TrackerConfig::default() };
+    let mut first_tracker = Tracker::with_config(tracker_cfg.clone());
+    let mut t0 = None;
+    for i in 1..=150u64 {
+        let frame = MockDevice::scan_frame(&config, &motion, i);
+        let status = first_pipeline.process(&frame, &mut first_tracker).expect("frame with depth");
+        if status.state != TrackingState::Lost && t0.is_none() {
+            t0 = Some((MockDevice::scan_truth(&config, &motion, i), status.current_pose));
+        }
+    }
+    let (truth0, pose0) = t0.expect("first pass tracked");
+    let pass_region = first_pipeline.turntable_object_region().expect("first pass anchored platter");
+    let stored: Vec<_> = first_tracker.keyframes().iter().map(|k| k.to_data()).collect();
+
+    // Case 1: scanner moved farther from the turntable (370 mm instead of 330 mm).
+    let moved_scanner = MockMotion { camera_distance_mm: Some(370.0), ..motion };
+    {
+        let mut tracker = Tracker::from_keyframes(
+            tracker_cfg.clone(),
+            stored.iter().cloned().map(scancraft_slam::Keyframe::from_data).collect(),
+        );
+        assert!(tracker.begin_locating());
+        let options = scancraft_pipeline::PipelineOptions { turntable_pass_region: Some(pass_region), ..Default::default() };
+        let mut pipeline = scancraft_pipeline::pipeline_with(&config, 250.0, 500.0, &options).unwrap();
+        pipeline.start_locating(&tracker);
+        let mut placed = None;
+        for step in 0..20u64 {
+            let idx = 50 + step;
+            let mut frame = MockDevice::scan_frame(&config, &moved_scanner, idx);
+            frame.frame_index = step + 1;
+            frame.timestamp_ms = (step + 1) * moved_scanner.period_ms;
+            let Some(status) = pipeline.process(&frame, &mut tracker) else { continue };
+            if status.state != TrackingState::Lost {
+                let truth = MockDevice::scan_truth(&config, &moved_scanner, idx);
+                let want = compose(&truth0.inverse(), &truth);
+                let got = compose(&pose0.inverse(), &status.current_pose);
+                placed = Some((want.rotation.angle_between(got.rotation).to_degrees(), (want.translation - got.translation).length()));
+                break;
+            }
+        }
+        let (rot_err, trans_err) = placed.expect("moved scanner placed");
+        assert!(rot_err < 3.0 && trans_err < 10.0, "moved scanner: {rot_err:.2} deg / {trans_err:.2} mm");
+    }
+
+    // Case 2: pass_region claims a platter 20 mm lower than the actual scene (simulating a
+    // genuinely raised platter in session 2): own detection wins and stays on the higher platter.
+    {
+        let mut lower_pass = pass_region;
+        lower_pass.offset -= 20.0;
+        lower_pass.center -= lower_pass.normal * 20.0;
+        let mut tracker = Tracker::from_keyframes(
+            tracker_cfg,
+            stored.iter().cloned().map(scancraft_slam::Keyframe::from_data).collect(),
+        );
+        assert!(tracker.begin_locating());
+        let options = scancraft_pipeline::PipelineOptions { turntable_pass_region: Some(lower_pass), ..Default::default() };
+        let mut pipeline = scancraft_pipeline::pipeline_with(&config, 250.0, 500.0, &options).unwrap();
+        pipeline.start_locating(&tracker);
+        let mut placed = false;
+        for step in 0..20u64 {
+            let idx = 50 + step;
+            let mut frame = MockDevice::scan_frame(&config, &motion, idx);
+            frame.frame_index = step + 1;
+            frame.timestamp_ms = (step + 1) * motion.period_ms;
+            let Some(status) = pipeline.process(&frame, &mut tracker) else { continue };
+            if status.state != TrackingState::Lost {
+                placed = true;
+                break;
+            }
+        }
+        assert!(placed, "changed platter height placed via own detection");
+        let adopted = pipeline.turntable_object_region().expect("anchored");
+        let dh = lower_pass.height_of(adopted.center);
+        assert!(dh > 15.0, "must stay on own higher platter, not drop 20 mm to stale pass_region (dh={dh:.1} mm)");
+    }
+}

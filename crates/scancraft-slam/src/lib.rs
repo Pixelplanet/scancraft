@@ -976,6 +976,28 @@ impl Tracker {
         self.unconfirmed.is_some()
     }
 
+    /// True while locating ([`is_locating`](Self::is_locating)) and at least one candidate place
+    /// is currently being confirmed.
+    pub fn has_locate_candidate(&self) -> bool {
+        self.locate_candidate.is_some() || !self.returns.located.is_empty()
+    }
+
+    /// Frames needed for one full sweep of stored views while locating.
+    pub fn locate_sweep_frames(&self) -> usize {
+        let reach = self.config.gates_mm.first().copied().unwrap_or_default();
+        let mut spread: Vec<&Keyframe> = Vec::new();
+        for kf in self.keyframes.iter().filter(|k| !k.discarded && k.keyframe) {
+            let near = |c: &&Keyframe| {
+                c.pose.translation.distance(kf.pose.translation) < reach
+                    && c.pose.rotation.angle_between(kf.pose.rotation) < 2.0 * self.config.slow_rotation_rad
+            };
+            if !spread.iter().any(near) {
+                spread.push(kf);
+            }
+        }
+        Self::screening_frames(spread.len()).max(1)
+    }
+
     /// True while the frames after a longer loss fit somewhere, but no place is confirmed yet
     /// (Feature passes). Unlike [`has_unconfirmed`](Self::has_unconfirmed) the pose is still the
     /// one before the loss: a depth source that crops at the predicted pose must go on as for any

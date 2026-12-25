@@ -784,6 +784,9 @@ pub struct ScanUpdate {
     /// What the pass's tracker model is made on, sent when the worker first knows and when it
     /// changes (`PassMeta::track_basis`, kept for Continue Pass).
     pub track_basis: Option<scancraft_io::live_mask::TrackBasis>,
+    /// Turntable capture: the pass's platter region in the pass's own frame, sent when the
+    /// worker first knows and when it changes (`PassMeta::turntable_region`, kept for Continue Pass).
+    pub turntable_region: Option<scancraft_pipeline::TurntableRegion>,
 }
 
 /// Frame rates measured by the scan worker over the last two seconds.

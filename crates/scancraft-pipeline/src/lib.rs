@@ -145,6 +145,20 @@ pub trait DepthSource: Send {
     fn turntable_region(&self) -> Option<TurntableRegion> {
         None
     }
+    /// Turntable capture: the capture volume in the pass's (tracker's) frame, once anchored.
+    /// Saved with the pass so a continued session knows the pass's own platter.
+    fn turntable_object_region(&self) -> Option<TurntableRegion> {
+        None
+    }
+    /// Continue Pass: called when the tracker begins locating in an existing model, so a
+    /// turntable filter can use the pass's own platter (known or measured from stored views).
+    fn prepare_locating(&mut self, _tracker: &Tracker) {}
+    /// Continue Pass: called after each frame that is still locating, so a turntable filter can
+    /// try its second platter candidate if the first does not place frames.
+    fn note_locating_frame(&mut self, _has_candidate: bool, _sweep_frames: usize) {}
+    /// Continue Pass: called once locating locks at `pose` (pass frame <- sensor frame), so a
+    /// turntable filter can adopt the pass's own platter right away when it matches the scene.
+    fn note_located(&mut self, _pose: Transform) {}
     /// Turntable capture with a held scanner: how far the sensor has moved since the capture
     /// volume was found (sensor_then <- sensor_now, from the static table's markers), so the
     /// volume stays on the turntable. Ignored by other sources.
@@ -929,6 +943,7 @@ impl PassPipeline {
         if !tracker.is_locating() {
             return;
         }
+        self.depth.prepare_locating(tracker);
         if let Some(p) = self.pose.as_mut() {
             self.withhold_pose = !p.locate_in(tracker);
             self.pose_leads = !self.withhold_pose && p.leads_locating();
@@ -1201,6 +1216,7 @@ impl PassPipeline {
         // The absence of a pose hint does not turn a marker or laser pass into Feature.
         tracker.set_external_tracking(pose_led || (self.pose.is_some() && !colour_pose));
         tracker.set_frame_context(frame.frame_index, frame.timestamp_ms, colour_pose);
+        let was_locating = tracker.is_locating();
         let status = if deferred_fixed {
             self.register_deferred(frame, geometry, hint.expect("a fixed hint"), tracker)
         } else if waits_for_map {
@@ -1227,6 +1243,13 @@ impl PassPipeline {
         } else {
             tracker.register_track_only(&geometry.cloud, geometry.depth.as_ref(), hint)
         };
+        if was_locating {
+            if !tracker.is_locating() {
+                self.depth.note_located(status.current_pose);
+            } else {
+                self.depth.note_locating_frame(tracker.has_locate_candidate(), tracker.locate_sweep_frames());
+            }
+        }
         if carries_backfill && status.keyframe.is_some() {
             self.depth.commit_turntable_backfill();
         }
@@ -1444,6 +1467,11 @@ impl PassPipeline {
         self.depth.turntable_region()
     }
 
+    /// Turntable capture: the capture volume in the pass's (tracker's) frame, once anchored.
+    pub fn turntable_object_region(&self) -> Option<TurntableRegion> {
+        self.depth.turntable_object_region()
+    }
+
     /// True if the pose estimator reports an overlay (marker tracking).
     pub fn overlay_capable(&self) -> bool {
         self.pose.as_ref().is_some_and(|p| p.overlay().is_some())
@@ -1481,6 +1509,10 @@ pub(crate) fn compose(a: &Transform, b: &Transform) -> Transform {
 pub struct PipelineOptions {
     /// Used when `ScanConfig::turntable_mode` is a turntable mode.
     pub turntable: TurntableConfig,
+    /// Continue Pass on a turntable: the pass's own capture volume in the pass's frame (when
+    /// known from the pass or earlier session). When `None`, `start_locating` measures it from
+    /// the tracker's stored views.
+    pub turntable_pass_region: Option<TurntableRegion>,
     /// Laser-line modes: where the planes come from.
     pub laser: LaserPlanesChoice,
     /// Laser-line modes: the scanner's factory UV-to-UV model (`metroExtra.bin`), needed by
@@ -1702,6 +1734,9 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
                 turntable.init_frames = 1;
             }
             let mut filter = TurntableFilter::new(depth, turntable);
+            if let Some(pass_region) = options.turntable_pass_region {
+                filter.set_pass_region(pass_region);
+            }
             if automatic_support {
                 filter = filter.require_visible_support();
                 if config.light == LightSource::HybridHd {

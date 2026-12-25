@@ -446,6 +446,11 @@ pub struct PassMeta {
     /// that never fused a masked frame. Saved as the optional pass field `track_basis`; for
     /// passes saved before it, [`PassMeta::model_basis`] reads it from the recorded gates.
     pub track_basis: Option<scancraft_io::live_mask::TrackBasis>,
+    /// Turntable capture: the pass's capture volume in the pass's own frame, kept for Continue
+    /// Pass so a continued session uses the pass's own platter instead of another height. Saved as
+    /// the optional pass field `turntable_region`; passes saved before it have none and measure
+    /// the platter from their stored views.
+    pub turntable_region: Option<scancraft_pipeline::TurntableRegion>,
     /// Global Marker step 2: the stored marker map the pass was tracked against (its world is
     /// the map's frame). Saved with the pass as `pass-<id>/marker_map.json`, so the project
     /// keeps the map even when the library loses it.
@@ -514,6 +519,7 @@ impl PassMeta {
             table_cut: None,
             object_set: false,
             track_basis: None,
+            turntable_region: None,
             marker_map: None,
             dense_marker_fusion: scancraft_pipeline::marker_depth_defaults(&scan_config, None).1.is_some(),
             marker_line_pieces: scancraft_pipeline::marker_line_pieces_default(&scan_config),
@@ -1360,6 +1366,7 @@ fn write_project(dir: &Path, project: &StoredProject, previous: Option<&Path>, u
                 other.insert(DENSE_MARKER_FUSION_FIELD.to_string(), p.meta.dense_marker_fusion.into());
                 other.insert(MARKER_LINE_PIECES_FIELD.to_string(), p.meta.marker_line_pieces.into());
                 other.insert(TRACK_BASIS_FIELD.to_string(), p.meta.track_basis.and_then(track_basis_name).into());
+                other.insert(TURNTABLE_REGION_FIELD.to_string(), turntable_region_value(p.meta.turntable_region));
                 other.insert(TRACKED_AGAIN_FIELD.to_string(), p.meta.tracked_again.as_ref().and_then(|t| serde_json::to_value(t).ok()).unwrap_or_default());
                 other
             },
@@ -1618,6 +1625,7 @@ pub fn load_readable(path: &Path) -> Result<(StoredProject, Unread), String> {
                 // surface) stays set while the pass has none: it cannot have been cleaned by a
                 // version that does not know the flag.
                 track_basis: record.other.get(TRACK_BASIS_FIELD).and_then(|v| v.as_str()).and_then(track_basis_from_name),
+                turntable_region: record.other.get(TURNTABLE_REGION_FIELD).and_then(turntable_region_from_value),
                 dense_marker_fusion: record.other.get(DENSE_MARKER_FUSION_FIELD).and_then(|v| v.as_bool()).unwrap_or(false),
                 marker_line_pieces: record.other.get(MARKER_LINE_PIECES_FIELD).and_then(|v| v.as_bool()).unwrap_or(false),
                 tracked_again: record.other.get(TRACKED_AGAIN_FIELD).and_then(|v| serde_json::from_value(v.clone()).ok()),
@@ -1747,6 +1755,55 @@ pub const MARKER_LINE_PIECES_FIELD: &str = "marker_line_pieces";
 /// The pass field that holds what the live mask's tracker model was made on
 /// ([`PassMeta::track_basis`]): `"scene"` or `"object"`. Optional; older files have none.
 pub const TRACK_BASIS_FIELD: &str = "track_basis";
+
+/// The pass field that holds a turntable pass's capture volume in the pass's own frame
+/// ([`PassMeta::turntable_region`]), or `null`. Optional; older files have none.
+pub const TURNTABLE_REGION_FIELD: &str = "turntable_region";
+
+fn turntable_region_value(region: Option<scancraft_pipeline::TurntableRegion>) -> serde_json::Value {
+    let Some(r) = region else { return serde_json::Value::Null };
+    serde_json::json!({
+        "normal": r.normal.to_array(),
+        "offset_mm": r.offset,
+        "center": r.center.to_array(),
+        "radius_mm": r.radius_mm,
+        "height_mm": r.height_mm,
+        "plane_margin_mm": r.plane_margin_mm,
+        "base": r.base.map(|b| serde_json::json!({ "depth_mm": b.depth_mm, "radius_mm": b.radius_mm })),
+    })
+}
+
+fn turntable_region_from_value(v: &serde_json::Value) -> Option<scancraft_pipeline::TurntableRegion> {
+    let vec3 = |key: &str| -> Option<Vec3> {
+        let a = v.get(key)?.as_array()?;
+        if a.len() != 3 {
+            return None;
+        }
+        let out = Vec3::new(a[0].as_f64()? as f32, a[1].as_f64()? as f32, a[2].as_f64()? as f32);
+        out.is_finite().then_some(out)
+    };
+    let num = |obj: &serde_json::Value, key: &str| -> Option<f32> {
+        let x = obj.get(key)?.as_f64()? as f32;
+        x.is_finite().then_some(x)
+    };
+    let normal = vec3("normal")?.normalize_or_zero();
+    if normal == Vec3::ZERO {
+        return None;
+    }
+    let offset = num(v, "offset_mm")?;
+    let center = vec3("center")?;
+    let radius_mm = num(v, "radius_mm").filter(|r| *r > 0.0)?;
+    let height_mm = num(v, "height_mm").filter(|h| *h > 0.0)?;
+    let plane_margin_mm = num(v, "plane_margin_mm").filter(|m| *m >= 0.0)?;
+    let base = match v.get("base") {
+        Some(b) if !b.is_null() => Some(scancraft_pipeline::RegionBase {
+            depth_mm: num(b, "depth_mm").filter(|d| *d > 0.0)?,
+            radius_mm: num(b, "radius_mm").filter(|r| *r > 0.0)?,
+        }),
+        _ => None,
+    };
+    Some(scancraft_pipeline::TurntableRegion { normal, offset, center, radius_mm, height_mm, plane_margin_mm, base })
+}
 
 /// The pass field that says Track Again made the pass's surface from its recording
 /// ([`PassMeta::tracked_again`]), or `null`.
@@ -2476,6 +2533,55 @@ mod tests {
             assert!(!PassMeta::new(cfg(light, object), None, PassStart::Moved).marker_line_pieces, "{light:?} {object:?}");
         }
         assert!(!PassMeta::imported("x.ply".into()).marker_line_pieces);
+    }
+
+    #[test]
+    fn the_turntable_region_is_saved_and_old_files_have_none() {
+        let dir = std::env::temp_dir().join(format!("scancraft-app-tt-region-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = surface();
+        let region = scancraft_pipeline::TurntableRegion {
+            normal: Vec3::new(0.0, -0.5, 0.8660254),
+            offset: -209.0,
+            center: Vec3::new(0.5, 310.0, -62.0),
+            radius_mm: 120.0,
+            height_mm: 140.0,
+            plane_margin_mm: 3.0,
+            base: Some(scancraft_pipeline::RegionBase { depth_mm: 8.0, radius_mm: 105.0 }),
+        };
+        let pass = |id: u32, r: Option<scancraft_pipeline::TurntableRegion>| {
+            let mut meta = PassMeta::imported(format!("{id}.ply"));
+            meta.turntable_region = r;
+            StoredPass { id, name: format!("p{id}"), frames: 0, visible: true, meta, keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() }
+        };
+        let project = StoredProject {
+            name: "TurntableRegion".into(),
+            reference: Some(1),
+            next_pass_id: 3,
+            passes: vec![pass(1, Some(region)), pass(2, None)],
+            merged: None,
+            merged_table_cut: None,
+            cleaned: None,
+            mesh: None,
+            settings: serde_json::json!({}),
+            notes: String::new(),
+        };
+        save(&dir, &project).unwrap();
+        let loaded = load(&dir).unwrap();
+        let got = loaded.passes[0].meta.turntable_region.expect("saved region");
+        assert!((got.normal - region.normal.normalize()).length() < 1e-5);
+        assert!((got.offset - region.offset).abs() < 1e-4);
+        assert!((got.center - region.center).length() < 1e-4);
+        assert_eq!((got.radius_mm, got.height_mm, got.plane_margin_mm, got.base), (region.radius_mm, region.height_mm, region.plane_margin_mm, region.base));
+        assert!(loaded.passes[1].meta.turntable_region.is_none());
+        let file = files::locate(&dir).unwrap().file;
+        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        for p in json["passes"].as_array_mut().unwrap() {
+            p.as_object_mut().unwrap().remove(TURNTABLE_REGION_FIELD);
+        }
+        std::fs::write(&file, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+        assert!(load(&dir).unwrap().passes.iter().all(|p| p.meta.turntable_region.is_none()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

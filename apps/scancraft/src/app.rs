@@ -3148,6 +3148,7 @@ impl ScanCraftApp {
                     let continued = continued.and_then(|id| self.passes.iter_mut().find(|p| p.id == id));
                     let mut dropped_choice: Option<String> = None;
                     let mut model_basis = None;
+                    let mut turntable_region = None;
                     let mut hid_others: Option<&'static str> = None;
                     // The markers this capture locates against (Continue Pass: the pass's own, in
                     // its frame; a new pass has none: it is a fresh scan).
@@ -3176,6 +3177,7 @@ impl ScanCraftApp {
                             marker_seed = marker_map_ops::marker_seed(pass.markers.iter().map(|m| (m.centre, m.radius_mm)));
                             // The live mask keeps to what the pass's model was made on.
                             model_basis = pass.meta.model_basis();
+                            turntable_region = pass.meta.turntable_region;
                             (pass.id, pass.tracker.clone(), "Continuing")
                         }
                         None => {
@@ -3288,6 +3290,7 @@ impl ScanCraftApp {
                     self.locate_by_markers = marker_seed.is_some() && matches!(scan_config.tracking, scancraft_driver::TrackingMode::Marker | scancraft_driver::TrackingMode::GlobalMarker);
                     markers.seed = marker_seed;
                     markers.locate = verb == "Continuing";
+                    markers.turntable_region = turntable_region;
                     let worker = worker::scan_worker_in(rx, tx, config, scan_config, tracker, self.paused_flag.clone(), Arc::clone(&self.live_ai), session.clone(), model_basis, markers);
                     // The worker may still log the frame it had queued after the stop wrote the
                     // pass's capture files: write them once more when it ends, and let a save
@@ -3523,6 +3526,7 @@ impl ScanCraftApp {
             p.tinted = None;
             p.meta.scan_config.turntable_mode = scancraft_driver::TurntableMode::TurntableContinuous;
             p.meta.track_basis = Some(scancraft_io::live_mask::TrackBasis::Object);
+            p.meta.turntable_region = None;
         }
         self.overlay = None;
         self.tracking = None;
@@ -3721,6 +3725,16 @@ impl ScanCraftApp {
                     if pass.meta.track_basis != Some(basis) {
                         pass.meta.track_basis = Some(basis);
                         // Saved with the pass: a project change. A marker map capture keeps no pass.
+                        if !self.marker_maps.capturing() {
+                            let _ = self.generation();
+                        }
+                    }
+                }
+            }
+            if let Some(region) = u.turntable_region {
+                if let Some(pass) = self.active_pass.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)) {
+                    if pass.meta.turntable_region != Some(region) {
+                        pass.meta.turntable_region = Some(region);
                         if !self.marker_maps.capturing() {
                             let _ = self.generation();
                         }
@@ -21691,6 +21705,7 @@ pub(crate) mod tests {
             overlay: None,
             rates: None,
             track_basis: None,
+            turntable_region: None,
         }
     }
 

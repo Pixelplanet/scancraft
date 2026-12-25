@@ -224,6 +224,8 @@ pub struct PassReplay {
     pub auto_switched: Vec<(u32, u64)>,
     /// The motion the last session ended with: Auto resolved as this run decided it.
     pub motion: Option<scancraft_driver::TurntableMode>,
+    /// Turntable capture: the capture volume in the pass's own frame, once anchored.
+    pub turntable_region: Option<scancraft_pipeline::TurntableRegion>,
     /// Frames decoded, by session (0 without a recording).
     pub session_decoded: Vec<usize>,
     /// The settings each session was decoded with.
@@ -775,6 +777,7 @@ pub(crate) fn replay_log(
     // before the seed was recorded (`CaptureSegment::seed_markers`) locates against, as the live
     // pass's marker list holds it.
     let mut previous_map: Option<scancraft_markers::MarkerMap> = None;
+    let mut previous_turntable_region: Option<scancraft_pipeline::TurntableRegion> = None;
     // A pass that began with Same Position was seeded live with the placed passes and lives in
     // the project frame; the replay has no placed passes to seed with, so its tracker starts in
     // a frame of its own and the recorded seed markers (project frame) are not used.
@@ -843,6 +846,7 @@ pub(crate) fn replay_log(
                 Some(cg) => cg,
                 None => session_colour_geometry(s)?,
             },
+            turntable_pass_region: previous_turntable_region.filter(|_| s.is_some_and(|s| s.continued)),
             ..Default::default()
         };
         if let Some(tune) = tuning.pipeline {
@@ -1238,6 +1242,9 @@ pub(crate) fn replay_log(
         if let Some((map, _)) = pipeline.marker_handles() {
             previous_map = Some(map.lock().unwrap_or_else(|e| e.into_inner()).clone());
         }
+        if let Some(region) = pipeline.turntable_object_region() {
+            previous_turntable_region = Some(region);
+        }
         session_frames.push(tracker.keyframes().len());
         if which == ReplayFrames::Logged {
             missing += logged.len().saturating_sub(next);
@@ -1262,7 +1269,7 @@ pub(crate) fn replay_log(
         .collect();
     session_frames.resize(spans.len(), tracker.keyframes().len());
     Ok(PassReplay {
-        rows, tracker, decoded, missing, comparison, ai_masked_sessions, color_logged, color_by_rule, session_frames, markers, pictures, skipped, damaged, auto_switched, motion, session_decoded,
+        rows, tracker, decoded, missing, comparison, ai_masked_sessions, color_logged, color_by_rule, session_frames, markers, pictures, skipped, damaged, auto_switched, motion, turntable_region: previous_turntable_region, session_decoded,
         unmappable_mask_sessions,
         #[cfg(test)]
         decoded_with,
@@ -1558,6 +1565,66 @@ mod tests {
             let states: Vec<&str> = run.rows[60..].iter().map(|r| r.state.as_str()).collect();
             assert!(states.iter().take(4).any(|s| *s != "lost"), "{which:?}: {states:?}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Continued turntable pass recorded at place 111 (where fresh platter detection takes a plane
+    /// 8 mm too low): replay hands session 0's platter region to session 1, so the replayed
+    /// session places frames just as the live one does.
+    #[test]
+    fn continued_turntable_pass_replays_at_place_where_fresh_detection_picks_the_table() {
+        use scancraft_driver::mock::{encode_main_record, MockDevice, MockMotion, MOCK_CALIBRATION_FILE, MOCK_STREAM_FORMAT};
+        use scancraft_driver::{LightSource, TrackingMode, TurntableMode};
+        use scancraft_io::capture::{CaptureSegment, TrackRow};
+        let config = ScanConfig {
+            light: LightSource::FullFieldHd,
+            tracking: TrackingMode::Feature,
+            turntable_mode: TurntableMode::TurntableContinuous,
+            color_texture: false,
+            ..ScanConfig::default()
+        };
+        let motion = MockMotion::default();
+        let dir = std::env::temp_dir().join(format!("scancraft-replay-tt-continue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut raw, mut rows) = (Vec::new(), Vec::new());
+        for i in 1..=150u64 {
+            let f = MockDevice::scan_frame(&config, &motion, i);
+            raw.extend(encode_main_record(&f));
+            rows.push(TrackRow { segment: 0, frame: f.frame_index, device_ms: f.timestamp_ms, host_ms: f.timestamp_ms, state: "tracking".into(), ..Default::default() });
+        }
+        let seg1_offset = raw.len() as u64;
+        for step in 0..20u64 {
+            let mut f = MockDevice::scan_frame(&config, &motion, 111 + step);
+            f.frame_index = step + 1;
+            f.timestamp_ms = (step + 1) * motion.period_ms;
+            raw.extend(encode_main_record(&f));
+            rows.push(TrackRow { segment: 1, frame: f.frame_index, device_ms: f.timestamp_ms, host_ms: f.timestamp_ms, state: "tracking".into(), ..Default::default() });
+        }
+        std::fs::write(dir.join("raw.bin"), &raw).unwrap();
+        let mut log = crate::capture::CaptureLog::default();
+        log.calibration = vec![(MOCK_CALIBRATION_FILE.into(), serde_json::to_vec(&MockDevice::calibration()).unwrap())];
+        log.record.raw_main = Some("raw.bin".into());
+        log.record.scan_config = serde_json::to_value(&config).unwrap();
+        log.record.settings = serde_json::json!({ "min_mm": 250.0, "max_mm": 500.0 });
+        let seg = |continued: bool, raw_offset: u64| CaptureSegment {
+            continued,
+            locating: continued,
+            recorded: Some(true),
+            raw_offset,
+            scan_config: log.record.scan_config.clone(),
+            settings: log.record.settings.clone(),
+            stream: serde_json::json!({ "format": MOCK_STREAM_FORMAT }),
+            ..Default::default()
+        };
+        log.record.captures.push(seg(false, 0));
+        log.record.captures.push(seg(true, seg1_offset));
+        log.rows = rows;
+        let run = replay_log(&log, &dir, 1, None, ReplayFrames::All, &ReplayTuning::default()).unwrap();
+        let seg1: Vec<&TrackRow> = run.rows.iter().filter(|r| r.segment == 1).collect();
+        let tracked = seg1.iter().filter(|r| r.state == "tracking" || r.state == "slow").count();
+        assert!(tracked >= 10, "replayed continued session at place 111 must lock and track: {tracked} of {}", seg1.len());
+        assert!(run.turntable_region.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

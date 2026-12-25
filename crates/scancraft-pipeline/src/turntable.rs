@@ -428,6 +428,22 @@ pub struct TurntableFilter {
     /// region stands in is then the pose at the lock, as the sensor-motion fallback already
     /// assumes the scanner stood still between finding and locking).
     pending_anchor: bool,
+    /// Continue Pass: the pass's own platter region in the pass's (tracker's) frame, known from
+    /// the pass or measured from its stored views. Adopted once a place is found (if it matches
+    /// the scene or was what placed the frame) and projected into the sensor frame as a second
+    /// candidate while locating.
+    pass_region: Option<TurntableRegion>,
+    /// `pass_region` in the sensor frame (same camera-to-platter geometry as the pass's views),
+    /// tried as a second candidate while locating when the session's own detection differs.
+    pass_sensor_region: Option<TurntableRegion>,
+    /// While locating with a second candidate: cut this frame with `pass_sensor_region` instead
+    /// of the session's own detection `self.region`.
+    using_pass_candidate: bool,
+    /// Locating frames run on the current candidate without locking.
+    candidate_frames: usize,
+    /// Small sample of the last raw (uncropped) frame while locating, to check whether the
+    /// pass's platter is still present at the locked pose vs really changed.
+    last_frame_sample: Vec<Vec3>,
 }
 
 /// Distance of `p` from the axis of the region's cylinder.
@@ -489,7 +505,17 @@ impl TurntableFilter {
             backfill_radius_mm: None,
             pending_probe: VecDeque::new(),
             pending_anchor: false,
+            pass_region: None,
+            pass_sensor_region: None,
+            using_pass_candidate: false,
+            candidate_frames: 0,
+            last_frame_sample: Vec::new(),
         }
+    }
+
+    /// Continue Pass: supplies the pass's own platter region in the pass's (tracker's) frame.
+    pub fn set_pass_region(&mut self, region: TurntableRegion) {
+        self.pass_region = Some(region);
     }
 
     pub(crate) fn require_visible_support(mut self) -> Self {
@@ -906,15 +932,51 @@ impl DepthSource for TurntableFilter {
         self.turn_prev = Some(pose);
         self.reckon.set_predicted(Some(pose));
         if self.reckon.lost == 0 && self.pending_anchor {
-            if let Some(r) = self.region {
-                self.object_region = Some(self.anchor_object_region(r, &pose));
-            }
-            self.pending_anchor = false;
+            self.anchor_after_locate(pose);
         }
     }
 
     fn turntable_object_volume(&self) -> Option<(TurntableRegion, scancraft_core::Transform)> {
         self.object_volume()
+    }
+
+    fn turntable_object_region(&self) -> Option<TurntableRegion> {
+        self.object_region
+    }
+
+    fn prepare_locating(&mut self, tracker: &scancraft_slam::Tracker) {
+        if self.defer_lines || self.inner.pose_led() {
+            return;
+        }
+        if self.pass_region.is_none() {
+            self.pass_region = infer_pass_region(tracker, &self.config);
+        }
+        self.pass_sensor_region = self.pass_region.and_then(|r| sensor_region_from_pass(r, tracker));
+        self.using_pass_candidate = false;
+        self.candidate_frames = 0;
+        self.last_frame_sample.clear();
+    }
+
+    fn note_locating_frame(&mut self, has_candidate: bool, sweep_frames: usize) {
+        if self.object_region.is_some() || !self.has_distinct_pass_candidate() {
+            self.using_pass_candidate = false;
+            self.candidate_frames = 0;
+            return;
+        }
+        self.candidate_frames += 1;
+        let limit = if has_candidate {
+            sweep_frames.max(1).saturating_mul(2).saturating_add(2)
+        } else {
+            sweep_frames.max(1)
+        };
+        if self.candidate_frames >= limit {
+            self.using_pass_candidate = !self.using_pass_candidate;
+            self.candidate_frames = 0;
+        }
+    }
+
+    fn note_located(&mut self, pose: scancraft_core::Transform) {
+        self.anchor_after_locate(pose);
     }
 
     fn turntable_recovery_only(&self) -> bool {
@@ -1443,8 +1505,12 @@ impl TurntableFilter {
             self.uncropped = true;
             return Some(geometry);
         }
+        let locating = self.pass_region.is_some() && self.object_region.is_none();
+        if locating {
+            self.last_frame_sample = samples(&geometry.cloud, 2000).collect();
+        }
         let retrying = self.uncropped;
-        if retrying {
+        if retrying && !self.using_pass_candidate {
             if self.retry_stopped {
                 return Some(geometry);
             }
@@ -1454,7 +1520,7 @@ impl TurntableFilter {
             }
             self.retry_frames = 0;
         }
-        if self.region.is_none() {
+        if self.region.is_none() && !(retrying && self.using_pass_candidate) {
             let search = self.search();
             let (pooled, pooled_rim) = (self.pool.len(), self.rim_pool.len());
             self.pool.extend(samples(&geometry.cloud, POOL_POINTS));
@@ -1509,11 +1575,15 @@ impl TurntableFilter {
                     if !retrying {
                         log::warn!("turntable: no support plane, checking for a separated background");
                     }
-                    return Some(geometry);
+                    if !self.using_pass_candidate {
+                        return Some(geometry);
+                    }
                 }
                 None => {
                     log::warn!("turntable: no table plane with an object on it found yet");
-                    return None;
+                    if !self.using_pass_candidate {
+                        return None;
+                    }
                 }
             }
         }
@@ -1523,6 +1593,23 @@ impl TurntableFilter {
             // and while a re-location is unconfirmed it is cropped at the re-located pose,
             // widened, so whatever is fused after a long loss was cropped.
             return Some(geometry);
+        }
+        // Second candidate while locating: cut with the pass's own sensor-frame platter. If
+        // the scanner moved away so that volume leaves too few points, fall back to own detection.
+        if locating && self.using_pass_candidate {
+            if let Some(pass_s) = self.pass_sensor_region {
+                let cloud = PointCloud::from_points(
+                    geometry.cloud.points.iter().copied().filter(|p| pass_s.contains(Vec3::from(p.position))).collect(),
+                );
+                if cloud.len() >= 50 {
+                    return Some(FrameGeometry { cloud, depth: geometry.depth, depth_cropped: geometry.depth_cropped });
+                }
+                self.using_pass_candidate = false;
+                self.candidate_frames = 0;
+                if self.region.is_none() {
+                    return if self.require_support { Some(geometry) } else { None };
+                }
+            }
         }
         // Growth needs the raw geometry. Held points are offered later, just before
         // registration, and removed only once a keyframe consumes them.
@@ -1550,6 +1637,226 @@ impl TurntableFilter {
         };
         Some(FrameGeometry { cloud, depth, depth_cropped })
     }
+
+    /// Whether the pass's sensor-frame platter differs meaningfully from the new session's own
+    /// detection (so trying it as a second candidate while locating makes sense).
+    fn has_distinct_pass_candidate(&self) -> bool {
+        let Some(pass_s) = self.pass_sensor_region else { return false };
+        match self.region {
+            None => true,
+            Some(own) => {
+                own.normal.dot(pass_s.normal) < 3.0_f32.to_radians().cos()
+                    || (own.offset - pass_s.offset).abs() > 2.0
+                    || in_plane_distance(&pass_s, own.center) > 15.0
+                    || (own.radius_mm - pass_s.radius_mm).abs() > 25.0
+            }
+        }
+    }
+
+    /// Anchors the capture volume once a continued session finds its place at `pose` (pass frame
+    /// <- sensor frame): adopts the pass's own platter unless the new session's own detection
+    /// locked and shows that the platter really changed (higher plane, tilted, shifted, or the
+    /// old platter surface is no longer present).
+    fn anchor_after_locate(&mut self, pose: scancraft_core::Transform) {
+        let adopt_pass = self.pass_region.is_some_and(|pass_reg| {
+            if self.using_pass_candidate || self.region.is_none() {
+                return true;
+            }
+            let own = self.region.unwrap();
+            let own_in_pass = region_in_frame(own, &pose);
+            if own_in_pass.normal.dot(pass_reg.normal) < 10.0_f32.to_radians().cos()
+                || in_plane_distance(&pass_reg, own_in_pass.center) > 40.0
+            {
+                return false;
+            }
+            let dh = pass_reg.height_of(own_in_pass.center);
+            if dh.abs() <= 4.0 {
+                return true;
+            }
+            // Own detection picked a lower plane (e.g. the static table 8 mm below the disc):
+            // adopt the pass's platter only if the frame actually shows surface at its plane.
+            if (-40.0..-4.0).contains(&dh) {
+                let pass_now = region_in_frame(pass_reg, &pose.inverse());
+                let on_pass = self
+                    .last_frame_sample
+                    .iter()
+                    .filter(|&&p| pass_now.height_of(p).abs() <= 1.5 && in_plane_distance(&pass_now, p) <= pass_now.radius_mm)
+                    .count();
+                return on_pass >= 30;
+            }
+            // Own detection found a clearly higher support plane: the platter changed.
+            false
+        });
+        if adopt_pass {
+            let pass_reg = self.pass_region.unwrap();
+            let own_agreed = self.region.is_some_and(|own| {
+                let own_in_pass = region_in_frame(own, &pose);
+                own_in_pass.normal.dot(pass_reg.normal) >= 10.0_f32.to_radians().cos()
+                    && pass_reg.height_of(own_in_pass.center).abs() <= 4.0
+            });
+            if !own_agreed {
+                self.disc_radius_mm = None;
+                self.tight_radius_mm = None;
+            }
+            self.object_region = Some(pass_reg);
+            self.region = Some(region_in_frame(pass_reg, &pose.inverse()));
+            self.uncropped = false;
+            log::info!(
+                "turntable: continued pass adopted pass platter (normal {:.2?}, offset {:.1} mm, radius {:.0} mm)",
+                self.region.unwrap().normal,
+                self.region.unwrap().offset,
+                pass_reg.radius_mm
+            );
+        } else if let Some(r) = self.region {
+            self.object_region = Some(self.anchor_object_region(r, &pose));
+        }
+        self.pending_anchor = false;
+        self.using_pass_candidate = false;
+        self.candidate_frames = 0;
+        self.last_frame_sample.clear();
+    }
+}
+
+/// Measures a turntable pass's platter region in the pass's frame from its stored keyframes
+/// (axis and centre from the orbiting camera poses; plane height, radius and height from the
+/// cropped surface points). Returns `None` when the pass has not turned enough to fix an axis.
+pub fn infer_pass_region(tracker: &scancraft_slam::Tracker, config: &TurntableConfig) -> Option<TurntableRegion> {
+    let kfs: Vec<&scancraft_slam::Keyframe> = tracker.keyframes().iter().filter(|k| !k.discarded && k.keyframe).collect();
+    if kfs.len() < 2 {
+        return None;
+    }
+    let step = kfs.len().div_ceil(40).max(1);
+    let spread: Vec<&scancraft_slam::Keyframe> = kfs.iter().step_by(step).copied().collect();
+    let mut axis_sum = Vec3::ZERO;
+    let mut pair_axes = Vec::new();
+    for i in 0..spread.len() {
+        for j in i + 1..spread.len() {
+            let q = spread[j].pose.rotation * spread[i].pose.rotation.inverse();
+            let q = if q.w < 0.0 { -q } else { q };
+            let (axis, angle) = q.to_axis_angle();
+            let deg = angle.to_degrees();
+            if !(10.0..=170.0).contains(&deg) {
+                continue;
+            }
+            let up = spread[i].pose.rotation * Vec3::Z;
+            let axis = if axis.dot(up) < 0.0 { -axis } else { axis };
+            axis_sum += axis * angle.sin();
+            pair_axes.push(axis);
+        }
+    }
+    if pair_axes.is_empty() || axis_sum.length() < 1e-3 {
+        return None;
+    }
+    let normal = axis_sum.normalize();
+    let mut tilts: Vec<f32> = pair_axes.iter().map(|a| a.dot(normal).clamp(-1.0, 1.0).acos().to_degrees()).collect();
+    if median(&mut tilts) > 15.0 {
+        return None;
+    }
+    let min_up = config.min_up.max(0.5);
+    let mut ups: Vec<f32> = spread.iter().map(|k| (k.pose.rotation * Vec3::Z).dot(normal)).collect();
+    if median(&mut ups) < min_up {
+        return None;
+    }
+
+    let u = normal.any_orthonormal_vector();
+    let v = normal.cross(u);
+    let flat = |p: Vec3| Vec2::new(u.dot(p), v.dot(p));
+    let (mut cxs, mut cys) = (Vec::new(), Vec::new());
+    for i in 0..spread.len() {
+        for j in i + 1..spread.len() {
+            let q = spread[j].pose.rotation * spread[i].pose.rotation.inverse();
+            let theta = 2.0 * q.xyz().dot(normal).atan2(q.w);
+            let deg = theta.abs().to_degrees();
+            if !(20.0..=160.0).contains(&deg) {
+                continue;
+            }
+            let (a, b) = (flat(spread[i].pose.translation), flat(spread[j].pose.translation));
+            let mid = 0.5 * (a + b);
+            let d = b - a;
+            let perp = Vec2::new(-d.y, d.x);
+            let t = (0.5 * theta).tan();
+            if t.abs() < 1e-4 {
+                continue;
+            }
+            let c = mid + perp / (2.0 * t);
+            if c.is_finite() {
+                cxs.push(c.x);
+                cys.push(c.y);
+            }
+        }
+    }
+    if cxs.is_empty() {
+        return None;
+    }
+    let c2d = Vec2::new(median(&mut cxs), median(&mut cys));
+
+    let mut heights = Vec::new();
+    let mut radii = Vec::new();
+    let per_kf = (20_000 / spread.len()).max(200);
+    for kf in &spread {
+        let pts = kf.sensor_points();
+        let stride = pts.len().div_ceil(per_kf).max(1);
+        for &(p, _) in pts.iter().step_by(stride) {
+            let w = kf.pose.transform_point3(p);
+            heights.push(normal.dot(w));
+            radii.push((flat(w) - c2d).length());
+        }
+    }
+    if heights.len() < 100 {
+        for (w, _) in tracker.model_points() {
+            heights.push(normal.dot(w));
+            radii.push((flat(w) - c2d).length());
+        }
+    }
+    if heights.len() < 100 {
+        return None;
+    }
+    heights.sort_by(f32::total_cmp);
+    radii.sort_by(f32::total_cmp);
+    let margin = config.plane_margin_mm;
+    let h_lo = heights[heights.len() / 500];
+    let h_hi = heights[heights.len() * 199 / 200];
+    let r_hi = radii[radii.len() * 199 / 200];
+    if h_hi - h_lo <= margin {
+        return None;
+    }
+    let offset = h_lo - margin;
+    let radius_mm = config.radius_mm.unwrap_or((r_hi + 15.0).min(config.max_radius_mm));
+    let height_mm = config.height_mm.unwrap_or((h_hi - offset) + config.auto_margin_mm);
+    let center = u * c2d.x + v * c2d.y + normal * offset;
+    Some(TurntableRegion { normal, offset, center, radius_mm, height_mm, plane_margin_mm: margin, base: None })
+}
+
+/// Projects `pass_region` (pass frame) into the nominal sensor frame of the pass's stored views:
+/// for a fixed scanner looking at a turning platter, every keyframe sees the platter at the same
+/// sensor-frame plane and axis.
+fn sensor_region_from_pass(pass_region: TurntableRegion, tracker: &scancraft_slam::Tracker) -> Option<TurntableRegion> {
+    let kfs: Vec<&scancraft_slam::Keyframe> = tracker.keyframes().iter().filter(|k| !k.discarded && k.keyframe).collect();
+    if kfs.is_empty() {
+        return None;
+    }
+    let step = kfs.len().div_ceil(32).max(1);
+    let (mut nx, mut ny, mut nz) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut cx, mut cy, mut cz) = (Vec::new(), Vec::new(), Vec::new());
+    let mut offsets = Vec::new();
+    for kf in kfs.iter().step_by(step) {
+        let r = region_in_frame(pass_region, &kf.pose.inverse());
+        nx.push(r.normal.x);
+        ny.push(r.normal.y);
+        nz.push(r.normal.z);
+        cx.push(r.center.x);
+        cy.push(r.center.y);
+        cz.push(r.center.z);
+        offsets.push(r.offset);
+    }
+    let normal = Vec3::new(median(&mut nx), median(&mut ny), median(&mut nz)).normalize_or_zero();
+    if normal == Vec3::ZERO {
+        return None;
+    }
+    let offset = median(&mut offsets);
+    let raw_center = Vec3::new(median(&mut cx), median(&mut cy), median(&mut cz));
+    let center = raw_center - normal * (normal.dot(raw_center) - offset);
+    Some(TurntableRegion { normal, offset, center, ..pass_region })
 }
 
 /// A remote wall can dominate colour and ICP. Bias registration only:

@@ -398,6 +398,9 @@ pub struct MarkerPlan {
     /// (`scancraft_slam::Tracker::begin_locating`). (Old Same Position sessions, replayed, arrive
     /// seeded and locate anyway.)
     pub locate: bool,
+    /// Continue Pass on a turntable: the pass's own platter region in the pass's frame
+    /// (`PassMeta::turntable_region`).
+    pub turntable_region: Option<scancraft_pipeline::TurntableRegion>,
 }
 
 /// Process scan frames until the channel closes or the UI drops its receiver, and say why it
@@ -680,6 +683,7 @@ pub async fn scan_worker_in(
         transport: config.transport.clone(),
         marker_line_pieces: config.marker_line_pieces,
         colour_geometry,
+        turntable_pass_region: markers.turntable_region,
         ..Default::default()
     };
     let mut pipeline = match scancraft_pipeline::pipeline_with(&scan_config, config.min_mm, config.max_mm, &options) {
@@ -733,6 +737,8 @@ pub async fn scan_worker_in(
     // The basis to report to the app (once, and again when it changes).
     let mut reported_basis: Option<TrackBasis> = model_basis;
     let mut carried_basis: Option<TrackBasis> = None;
+    let mut reported_turntable_region: Option<scancraft_pipeline::TurntableRegion> = markers.turntable_region;
+    let mut carried_turntable_region: Option<scancraft_pipeline::TurntableRegion> = None;
     let mut last_cut_replaces: Option<bool> = None;
     let mut detector = SceneDetector::new(
         if !scan_config.turntable_mode.is_turntable() { TrackBasis::Scene } else { TrackBasis::Object },
@@ -1155,6 +1161,10 @@ pub async fn scan_worker_in(
             }
         }
         let turntable_state = pipeline.turntable_state();
+        if let Some(obj_region) = pipeline.turntable_object_region().filter(|r| reported_turntable_region != Some(*r)) {
+            reported_turntable_region = Some(obj_region);
+            carried_turntable_region = Some(obj_region);
+        }
         if turntable_state != previous_turntable_state {
             let message = match turntable_state {
                 Some(scancraft_pipeline::TurntableState::NoSupport) => Some(crate::model::TURNTABLE_NO_SUPPORT),
@@ -1207,12 +1217,14 @@ pub async fn scan_worker_in(
             overlay,
             rates,
             track_basis: carried_basis.take(),
+            turntable_region: carried_turntable_region.take(),
         };
         match ui.try_send(update) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(update)) => {
                 carried_switch = update.auto_turntable;
                 carried_basis = update.track_basis;
+                carried_turntable_region = update.turntable_region;
                 carried_points = update.new_points;
                 carried_keyframes = update.keyframes;
                 carried_rgb_keyframes = update.rgb_keyframes;
@@ -1604,6 +1616,7 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
             overlay: None,
             rates: None,
             track_basis: None,
+            turntable_region: None,
         };
         match ui.try_send(update) {
             Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
