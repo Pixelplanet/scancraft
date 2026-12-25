@@ -93,6 +93,7 @@ A disabled button, ribbon button or menu entry always says why in its tooltip.
 | **Take Over / Open Read-Only** | The answers when another computer has the project open ("Project in Use"): Take Over (destructive) takes its lock, Open Read-Only opens a copy that is saved only to a new place; the tab is named "… (read-only)". Never offered for a ScanCraft running on this computer. | "Break lock", "Steal" |
 | **Another Project Is There** | The question when a new project is saved where another one already is: Save Anyway renames the other project's folder and keeps it (another bundle is replaced; the question says that), Save As… proposes a free name. | |
 | **Close / Quit** | Close a tab; quit the app. | |
+| **Back / Discard Result** (close / quit) | A waiting Track Again result is something closing or quitting would drop. The question names it in one sentence, says "unsaved changes" only where there are some, and offers no Save (saving the project does not keep the result). Its buttons are **Back** (keep the result) and **Discard Result** (give it up; anything else unsaved is asked about next). Replace, Keep Both and Reject stay on the Track Again card. A Windows session end holds for a waiting result the way it holds for unsaved work. | "Quit Anyway", "Cancel" |
 | **Include in Merge / Leave Out of Merge** | Whether Merge uses a pass. | |
 | **Shown / hidden** | The eye in the browser. Tools work on shown passes. | "visible" |
 

@@ -1634,6 +1634,65 @@ fn track_again_waiting_result_asks_before_closing_the_tab_or_the_program() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Review finding 1 (2026-12-25): a waiting Track Again result is something the user can lose on
+/// every way out. The close and quit questions name it in one sentence, claim "unsaved changes"
+/// only where there are some, offer no Save that would drop it, and no path closes a tab or quits
+/// while it is unapplied.
+#[test]
+fn track_again_waiting_result_is_not_lost_on_any_way_out() {
+    let dir = temp_dir("again-ways-out");
+    let mut app = recording_app_motion(&dir, MockMotion::default());
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform);
+    let id = capture_pass(&mut app, config, 20);
+    recorded(&app, id);
+    // Save so the project is not dirty: only the waiting result should cause a question.
+    let folder = dir.join("Bracket");
+    saved(&mut app, &folder);
+    assert!(!app.dirty(), "the project is saved");
+    track(&mut app, id);
+    assert!(app.track_again_waits(), "a result waits");
+    assert!(!app.dirty(), "a waiting result is not an unsaved change");
+
+    // (c) The tab question names the result, claims no unsaved changes, and offers no Save.
+    app.request_close_tab(0);
+    assert_eq!(app.close_prompt, Some(ClosePrompt::Tab), "closing the tab asks");
+    let (message, save) = app.close_question();
+    assert!(message.contains("Track Again"), "the question names the result: {message}");
+    assert!(!message.contains("unsaved changes"), "no unsaved changes are claimed: {message}");
+    assert_eq!(save, None, "Save would not keep the result: {message}");
+
+    // Save must not close the tab while the result is unapplied (asked through the app's own
+    // methods, as a defense behind the question's missing Save button).
+    app.save_then_close();
+    wait_for_jobs(&mut app, JOB);
+    assert!(app.passes.iter().any(|p| p.id == id), "the tab still holds its pass: {}", app.status);
+    assert!(app.track_again_waits(), "the result still waits: {}", app.status);
+    assert_eq!(app.close_prompt, Some(ClosePrompt::Tab), "the question asks again: {}", app.status);
+    app.close_prompt = None;
+
+    // (a) The quit question is not stale while a result waits (the window's x must not do nothing).
+    app.close_prompt = Some(ClosePrompt::Quit);
+    assert!(!app.drop_stale_quit_prompt(), "the quit question stays while a result waits");
+    assert_eq!(app.close_prompt, Some(ClosePrompt::Quit));
+
+    // (d) Save All must not quit while the result is unapplied.
+    app.save_all_then_quit();
+    wait_for_jobs(&mut app, JOB);
+    assert!(!app.close_window, "Save All quit and dropped the waiting result");
+    assert!(app.track_again_waits(), "the result still waits: {}", app.status);
+    assert_eq!(app.close_prompt, Some(ClosePrompt::Quit), "the quit question asks again");
+    app.close_prompt = None;
+
+    // The question's "Discard Result" gives up the result and closes the clean tab.
+    app.request_close_tab(0);
+    assert_eq!(app.close_prompt, Some(ClosePrompt::Tab), "closing the tab asks again");
+    app.discard_result_and_close_tab();
+    assert!(!app.track_again_waits(), "the result is given up");
+    assert!(app.passes.is_empty(), "the clean tab closed: {}", app.status);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// TA-6 (2026-12-24 review): a changed Near or Far used to apply to every session, so moving Near
 /// also replaced a later session's own Far. Now only the limit the user moved is overridden, per
 /// session, and the card says when the sessions were recorded at different limits.

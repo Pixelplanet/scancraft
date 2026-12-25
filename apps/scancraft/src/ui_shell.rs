@@ -354,28 +354,30 @@ pub fn close_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
     }
     let Some(prompt) = app.close_prompt else { return };
     let warning = warning_icon();
-    let (icon, title, message, primary, destructive) = match prompt {
+    let (icon, title, message, primary, destructive, cancel) = match prompt {
         ClosePrompt::Tab => {
             let (message, save) = app.close_question();
-            ("save", "Close Project", message, save, "Discard Changes")
+            let waits = app.track_again_waits();
+            (
+                "save",
+                "Close Project",
+                message,
+                save,
+                if waits { "Discard Result" } else { "Discard Changes" },
+                if waits { "Back" } else { "Cancel" },
+            )
         }
         ClosePrompt::Quit => {
-            let unsaved = app.dirty_without_folder();
-            let again = app
-                .any_track_again_waits()
-                .then(|| " A Track Again result is waiting: quitting drops it.")
-                .unwrap_or_default();
-            let message = if app.any_dirty() {
-                if unsaved.is_empty() {
-                    format!("Unsaved changes in {}. Save them before quitting?{}", app.dirty_names().join(", "), again)
-                } else {
-                    format!("Unsaved changes in {}. Save All asks where to save {}.{}", app.dirty_names().join(", "), unsaved.join(", ") + if unsaved.len() == 1 { ", which was" } else { ", which were" } + " never saved", again)
-                }
-            } else {
-                format!("A Track Again result is waiting. Quit anyway?{}", again)
-            };
-            let message = message + app.quit_raw_note().unwrap_or_default();
-            (warning, "Quit ScanCraft", message, Some("Save All"), "Quit Without Saving")
+            let (message, save_all) = app.quit_question();
+            let waits = app.any_track_again_waits();
+            (
+                warning,
+                "Quit ScanCraft",
+                message,
+                save_all,
+                if waits { "Discard Result" } else { "Quit Without Saving" },
+                if waits { "Back" } else { "Cancel" },
+            )
         }
     };
     // Save All waits while a question is open or a job runs (the window's close button can open
@@ -387,7 +389,7 @@ pub fn close_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
     let actions = kit::Actions {
         primary: primary.filter(|l| !l.is_empty()).map(|label| (label, blocked.is_none())),
         primary_tip: blocked,
-        cancel: Some("Cancel"),
+        cancel: Some(cancel),
         destructive: Some((destructive, true)),
         ..Default::default()
     };
@@ -395,12 +397,22 @@ pub fn close_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
     match (prompt, choice) {
         (_, Some(kit::Choice::Cancel)) => app.close_prompt = None,
         (ClosePrompt::Tab, Some(kit::Choice::Primary)) => app.save_then_close(),
-        (ClosePrompt::Tab, Some(kit::Choice::Destructive)) => app.close_active_tab(),
+        (ClosePrompt::Tab, Some(kit::Choice::Destructive)) => {
+            if app.track_again_waits() {
+                app.discard_result_and_close_tab();
+            } else {
+                app.close_active_tab();
+            }
+        }
         (ClosePrompt::Quit, Some(kit::Choice::Primary)) => app.save_all_then_quit(),
         (ClosePrompt::Quit, Some(kit::Choice::Destructive)) => {
             // `close_window` routes through the main loop's close-when-idle, which stops a
             // running capture through its normal stop before the window closes.
-            app.quit_without_saving();
+            if app.any_track_again_waits() {
+                app.discard_results_and_quit();
+            } else {
+                app.quit_without_saving();
+            }
         }
         _ => {}
     }

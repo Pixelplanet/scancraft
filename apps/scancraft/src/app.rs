@@ -6153,7 +6153,13 @@ impl ScanCraftApp {
                     }
                     self.say(Tone::Success, message);
                     if std::mem::take(&mut self.pending_close) {
-                        self.close_active_tab();
+                        // Saving does not keep a waiting Track Again result: ask again instead of
+                        // closing the tab and dropping it.
+                        if self.track_again_waits() {
+                            self.close_prompt = Some(ClosePrompt::Tab);
+                        } else {
+                            self.close_active_tab();
+                        }
                     }
                     if self.save_all_queue.is_some() {
                         self.save_next_for_quit();
