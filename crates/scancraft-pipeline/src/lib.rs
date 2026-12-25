@@ -420,6 +420,14 @@ pub trait PoseEstimator: Send {
     fn colour_constraints(&self) -> Option<scancraft_slam::ColourConstraints> {
         None
     }
+    /// The colour tracking keyframes, for the next session of the same pass (Continue Pass,
+    /// build point 4 of the colour-s2 frame-time brief). Default: none.
+    fn export_colour_keyframes(&self) -> Vec<scancraft_color::TrackKeyframeData> {
+        Vec::new()
+    }
+    /// Puts keyframes a previous session of the same pass exported back
+    /// ([`PoseEstimator::export_colour_keyframes`]). Default: ignored.
+    fn restore_colour_keyframes(&mut self, _keyframes: Vec<scancraft_color::TrackKeyframeData>) {}
     /// Before [`observe`](Self::observe): whether the joint colour + geometry fit's evidence
     /// decided this frame's pose (`None`: the joint fit was not armed).
     fn set_joint_decided(&mut self, _decided: Option<bool>) {}
@@ -951,6 +959,30 @@ impl PassPipeline {
             self.pose_leads = !self.withhold_pose && p.leads_locating();
             if self.withhold_pose {
                 log::info!("pipeline: the {} pose estimator waits until the tracker has located itself", p.name());
+            }
+        }
+    }
+
+    /// Hands the colour tracking keyframes to the tracker, for the next session of the same
+    /// pass (Continue Pass, build point 4 of the colour-s2 frame-time brief): the worker of a
+    /// continued session builds a new pipeline, and without the keyframes colour cannot
+    /// confirm the lock. Call at the end of a session, with the pass's tracker.
+    pub fn stash_colour_keyframes(&self, tracker: &mut scancraft_slam::Tracker) {
+        if let Some(p) = self.pose.as_ref() {
+            let keyframes = p.export_colour_keyframes();
+            if !keyframes.is_empty() {
+                tracker.stash_session_payload(keyframes);
+            }
+        }
+    }
+
+    /// Takes back the colour keyframes a previous session of the same pass stashed
+    /// ([`PassPipeline::stash_colour_keyframes`]). Call at the start of a continued session,
+    /// after [`PassPipeline::start_locating`].
+    pub fn restore_colour_keyframes(&mut self, tracker: &mut scancraft_slam::Tracker) {
+        if let Some(keyframes) = tracker.take_session_payload::<Vec<scancraft_color::TrackKeyframeData>>() {
+            if let Some(p) = self.pose.as_mut() {
+                p.restore_colour_keyframes(keyframes);
             }
         }
     }

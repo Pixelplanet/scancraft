@@ -344,3 +344,82 @@ on every row except the two repeating-print rows that already fused wrong in the
   10 the pass stays lost or refuses the wrong fusion (0 fused wrong, some frames shown wrong).
 - At 100 ms both prints lose the pass from the cover on at every cover (29 of 30 lost, 0 wrong) —
   the shorter reach per frame loses the pass before it can come back, wrong or right.
+
+## Step D point 4: Continue goes through colour
+
+Build point 4 of the brief. Three changes:
+
+1. **The joint history is cleared at `begin_locating`** (`Tracker::clear_joint_history`, called
+   from `begin_locating`): the poses of the session before are in a frame the scanner has left,
+   and nothing may be placed by them. Kept across the Continue: the quality statistics
+   (`support`, `background`, `misfit` — how well a pose fit, not where) and the reference depth
+   images (`references`, `seen` — they mask the background out of the fits; without them the
+   desk biases every post-lock fit and the post-lock turn tracking breaks, measured
+   tracked_wrong 5, obj_max up to 29 mm).
+2. **A lock must pass `joint_vouches`** (`locate_frame`, Lock branch): while locating, the
+   verdict is Decided only when the frame's own evidence confirms the pose — a clear majority of
+   the moved matches at it (colour), or a surface that holds all six directions — and no strong
+   colour pose contradicts it. Until then the frame is shown and not fused and the pass keeps
+   locating. A vouched lock enters the joint history as decided (`joint_accepted` after
+   `record_acceptance`), so the frames after it have a led pose again.
+3. **The colour keyframes survive the Continue** (`ColorTracker::export_keyframes` /
+   `restore_keyframes`, `PoseEstimator::export_colour_keyframes` /
+   `restore_colour_keyframes`, `PassPipeline::stash_colour_keyframes` /
+   `restore_colour_keyframes`): the worker of a continued session builds a new pipeline, so the
+   keyframes are stashed in the pass's tracker (which the app reuses) at the end of a session
+   (`worker.rs`, `replay.rs` at `pipeline.finish()`) and taken back at the start of a continued
+   one (after `start_locating`). `ColorTracker::keyframe_from_stored` builds a keyframe's
+   features with world points from a stored picture (JPEG) and a stored frame's points, for a
+   pass opened from disk.
+
+### Measured: Continue scenes, after step C vs point 4 (anchor,edge,joint, 30 frames)
+
+`H_6_270_0.4_9_30_0.3_2+run=11+stop=9[+shape=N]+cont=13-20`, columns lost / fused / fused wrong /
+tracked wrong:
+
+| scene | period | after C | point 4 |
+| --- | --- | --- | --- |
+| vase (printed part) | 100 / 150 / 330 ms | 2 / 23 / 0 / 0 | 2 / 23 / 0 / 0 (identical) |
+| cylinder (round) | 100 ms | 11 / 13 / 0 / 0 | 11 / 13 / 0 / 0 (identical) |
+| cylinder | 150 ms | 2 / 21 / 0 / 0 | 2 / 21 / 0 / 0 (identical) |
+| cylinder | 330 ms | 4 / 21 / 0 / 0 | **2** / 21 / 0 / 0 |
+| box | 100 ms | 11 / 13 / 0 / 0 | 11 / 13 / 0 / 0 (identical) |
+| box | 150 ms | 3 / 20 / 0 / 0 | 3 / 20 / 0 / 0 (identical) |
+| box | 330 ms | 5 / 20 / 0 / 0 | **3** / 20 / 0 / 0 |
+
+- **0 frames fused wrong and 0 tracked wrong at every frame time, before and after.** Point 4 is
+  never worse; it wins back 2 frames at 330 ms on the cylinder and the box.
+- **Does point 4 win back the 8 frames step C lost in the Continue cylinder scene? No.**
+  At 100 ms it still loses 11 (9 at the end), identical to after step C. Root cause, measured
+  on a per-frame dump: at frame 22 (the turn resumes after the StopGo rest) the joint fit finds
+  NO candidate that passes the surface gates — a cylinder's turn about its own axis is invisible
+  to the depth surface, and the colour proposal is already ~30 deg off on this print at frames
+  11-12 (before the Continue). The frames are lost for lack of any fit, not for lack of a
+  confirmed lock; handing the keyframes over cannot fix a proposal that is wrong before the
+  pause as much as after it. The box at 100 ms loses the same 11 for the same reason (its turn
+  resumption outruns one frame's evidence at 100 ms).
+- In the simulator the scanner does not move during the `cont` pause (the harness applies only
+  `begin_locating` + `start_locating`; the pause seconds are not simulated), so the geometric
+  lock finds the right pose and the vouch confirms it on the lock frame. The refusal path (lock
+  found, neither colour nor six-direction surface confirms) is covered by the unit test below,
+  not by these scenes.
+
+### Tests (each fails without its rule)
+
+- `scancraft-slam::joint::tests::a_lock_while_locating_needs_colour_or_a_six_direction_surface`:
+  while locating with the history cleared, a flat wall (three directions) with no colour evidence
+  does NOT vouch a lock; a box corner (six directions) does; 40 moved matches at the pose vouch
+  it on the wall, 12 of 40 do not; a strong colour pose at 40 deg contradicts the lock even with
+  a majority at it. Rule-off check: with the locating branch switched off
+  (`if false && self.locating`), the test FAILS (the cleared history decides nothing through
+  `judge`); switched back on, it passes.
+- `scancraft-color::tracker::tests::exported_keyframes_restore_into_a_tracker_that_tracks_the_same`:
+  keyframes exported from a tracker that tracked a textured plane restore into a fresh tracker,
+  which then finds the same pose (within 0.05 mm) on the next frame.
+- `scancraft-pipeline::colour_geometry::step_d_continue_goes_through_colour` (new, not ignored):
+  the vase, cylinder and box Continue scenes at 100/150/330 ms — asserts 0 fused wrong and
+  0 tracked wrong everywhere, the vase ends tracked at every period, the box at 150/330 ms
+  (at 100 ms it ends lost, measured and reported above). Numbers printed as `STEP_D4` lines.
+
+Workspace build clean; `scancraft-slam` lib 150 passed (was 149), `scancraft-color` lib 26
+passed (was 25), the new pipeline test passes.

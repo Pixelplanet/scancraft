@@ -571,6 +571,11 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
             tracker.begin_locating();
         }
         pipeline.start_locating(&tracker);
+        // Continue Pass (build point 4 of the colour-s2 frame-time brief): take back the colour
+        // keyframes the session before stashed, so colour can confirm the lock.
+        if tracker.is_locating() {
+            pipeline.restore_colour_keyframes(&mut tracker);
+        }
         // The colour frame each depth frame had live (device time stamp -> pick): the processed
         // frames' rows and the track-only frames of the live AI mask. What was not logged is
         // paired by the driver's rule.
@@ -837,6 +842,9 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
         crate::capture::put_frame_fusion(&mut rows, seg as u32, &completed);
         let _ = tracker.take_new_points();
         if pipeline.depth.registration_subsets() > 0 { eprintln!("Registration subsets: {}", pipeline.depth.registration_subsets()); }
+        // Continue Pass (build point 4 of the colour-s2 frame-time brief): the colour keyframes
+        // go to the tracker, which a continued session's new pipeline takes back.
+        pipeline.stash_colour_keyframes(&mut tracker);
         pipeline.finish();
         if let Some((map, _)) = pipeline.marker_handles() {
             previous_map = Some(map.lock().unwrap_or_else(|e| e.into_inner()).clone());

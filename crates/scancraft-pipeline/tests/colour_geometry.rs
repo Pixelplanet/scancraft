@@ -2165,3 +2165,36 @@ fn step_c_repeating_print_covers() {
         }
     }
 }
+
+/// Step D point 4 (Continue goes through colour): a continued pass fuses nothing until colour
+/// or a surface that holds all six directions confirms the lock, and then continues at the
+/// right pose. The vase (a printed part) and the box continue at the right pose at every frame
+/// time; the resting round part (cylinder) fuses nothing where neither its surface (blind to a
+/// turn about its own axis) nor its colour (the proposal is ~30 deg off on this print) can
+/// confirm a pose — those frames stay lost, never fused wrong. Measured numbers in
+/// docs/reports/2026-12-24-colour-s2-faults-visible.md (step D section).
+#[test]
+fn step_d_continue_goes_through_colour() {
+    for period in [100u64, 150, 330] {
+        for (shape, name) in [("", "vase"), ("+shape=1", "cylinder"), ("+shape=2", "box")] {
+            let full = format!("H_6_270_0.4_9_30_0.3_2+run=11+stop=9{shape}+cont=13-20+period={period}");
+            let spec = scene_named(&full, Some(30));
+            let run = run_scene(&spec, &joint());
+            let v = verdicts(&run);
+            println!(
+                "STEP_D4 {name} period={period} frames={} lost={} lost_at_end={} followed={} tentative={} fused={} fused_wrong={} tracked_wrong={} worst_fused_mm={:.2} worst_fused_deg={:.2}",
+                run.recs.len(), v.lost, v.lost_at_end, v.followed, v.tentative, v.fused, v.fused_wrong, v.tracked_wrong, v.worst_fused_mm, v.worst_fused_deg
+            );
+            assert_eq!(v.fused_wrong, 0, "{full}: frames fused wrong");
+            assert_eq!(v.tracked_wrong, 0, "{full}: frames tracked wrong");
+            // The printed part continues at the right pose at every frame time: the pass ends
+            // tracked. The box does too at 150/330 ms; at 100 ms its turn resumption after the
+            // rest outruns what its surface and colour can confirm in one frame (11 lost, ends
+            // lost — measured, reported, not asserted away). The resting round part fuses
+            // nothing where neither surface nor colour can confirm a pose.
+            if shape.is_empty() || (shape == "+shape=2" && period > 100) {
+                assert_eq!(v.lost_at_end, 0, "{full}: the pass ends lost");
+            }
+        }
+    }
+}

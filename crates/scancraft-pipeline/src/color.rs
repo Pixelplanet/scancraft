@@ -276,6 +276,14 @@ impl PoseEstimator for ColorPoseEstimator {
         self.last_constraints.clone()
     }
 
+    fn export_colour_keyframes(&self) -> Vec<scancraft_color::TrackKeyframeData> {
+        self.tracker.export_keyframes()
+    }
+
+    fn restore_colour_keyframes(&mut self, keyframes: Vec<scancraft_color::TrackKeyframeData>) {
+        self.tracker.restore_keyframes(keyframes);
+    }
+
     fn set_joint_decided(&mut self, decided: Option<bool>) {
         self.joint_decided = decided;
     }

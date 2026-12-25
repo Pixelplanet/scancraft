@@ -777,6 +777,12 @@ pub struct Tracker {
     joint_colour: bool,
     /// What the joint fit remembers of earlier frames.
     joint: joint::JointHistory,
+    /// Opaque payload a session leaves for the next one of the same pass (Continue Pass,
+    /// build point 4 of the colour-s2 frame-time brief): the colour tracking keyframes, which
+    /// the worker's new pipeline cannot rebuild on its own. Written by
+    /// [`Tracker::stash_session_payload`], read by [`Tracker::take_session_payload`]; the
+    /// tracker never looks inside.
+    session_payload: Option<Box<dyn std::any::Any + Send>>,
 }
 
 impl Default for Tracker {
@@ -841,6 +847,7 @@ impl Tracker {
             colour_constraints: None,
             joint_colour: false,
             joint: Default::default(),
+            session_payload: None,
         }
     }
 
@@ -946,6 +953,10 @@ impl Tracker {
         self.velocity = Transform::default();
         self.lost_frames = 0;
         self.state = TrackingState::Lost;
+        // Continue Pass (build point 4 of the colour-s2 frame-time brief): the joint history of
+        // the session before is cleared; a lock must pass `joint_vouches` (colour or a surface
+        // that holds all six directions) before anything is fused.
+        self.clear_joint_history();
         true
     }
 
@@ -1021,6 +1032,19 @@ impl Tracker {
     /// Arm the joint colour+geometry fit for the frame being registered (stage S4).
     pub fn set_joint_colour(&mut self, enabled: bool) {
         self.joint_colour = enabled;
+    }
+
+    /// Leaves a session's payload for the next session of the same pass (Continue Pass, build
+    /// point 4 of the colour-s2 frame-time brief). The tracker keeps it opaque; the pipeline
+    /// that writes it and the one that reads it agree on the type.
+    pub fn stash_session_payload<T: Send + 'static>(&mut self, payload: T) {
+        self.session_payload = Some(Box::new(payload));
+    }
+
+    /// Takes the payload a previous session left ([`Tracker::stash_session_payload`]), if it is
+    /// of the type `T` the caller expects.
+    pub fn take_session_payload<T: Send + 'static>(&mut self) -> Option<T> {
+        self.session_payload.take().and_then(|p| p.downcast::<T>().ok()).map(|b| *b)
     }
 
     /// Device time and pose source of the frame about to be registered.
@@ -2422,6 +2446,18 @@ impl Tracker {
                 return self.lost_while_locating(inliers, rmse, conflict);
             }
         };
+        // Locked: from here on the pass goes on as usual. With the joint colour fit armed
+        // (Continue Pass, build point 4 of the colour-s2 frame-time brief) the lock must first
+        // pass `joint_vouches`: until colour or a surface that holds all six directions confirms
+        // it, the frame is shown and not fused and the pass keeps locating.
+        if self.joint_colour && !self.joint_vouches(&source, &target, depth, &r.pose) {
+            self.locate_candidate = Some(r.pose);
+            self.current_pose = r.pose;
+            self.imu_at_pose = self.latest_imu.map(|s| s.orientation.normalize());
+            self.velocity = Transform::default();
+            self.state = TrackingState::Lost;
+            return self.status(r.inliers, r.rmse_mm, c, None, true);
+        }
         // Locked: from here on the pass goes on as usual.
         self.confirmed_relocation = true;
         self.locating = false;
@@ -2431,6 +2467,9 @@ impl Tracker {
         self.lost_frames = 0;
         self.state = TrackingState::Tracking;
         self.record_acceptance(Some(r.inliers));
+        // A lock the joint fit vouched for enters the joint history as decided, so the frames
+        // after it have a led pose again.
+        self.joint_accepted();
         let is_keyframe = !self.track_only && self.is_new_keyframe();
         let stored = (!self.track_only && is_keyframe).then(|| self.store_frame(oriented, source, r.rmse_mm, c, depth.map(|(d, _)| d), true));
         self.status(r.inliers, r.rmse_mm, c, stored, false)

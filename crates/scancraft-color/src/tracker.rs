@@ -292,6 +292,18 @@ struct TrackKeyframe {
     repeat_mm: Option<f32>,
 }
 
+/// A tracking keyframe without its stable id, as [`ColorTracker::export_keyframes`] gives it
+/// out and [`ColorTracker::restore_keyframes`] takes it back (Continue Pass, build point 4 of
+/// the colour-s2 frame-time brief). Poses and world points are in the pass's world frame.
+#[derive(Debug, Clone)]
+pub struct TrackKeyframeData {
+    pub pose: Transform,
+    pub features: Vec<Feature>,
+    pub world: Vec<Vec3>,
+    pub image: Option<Arc<Gray>>,
+    pub repeat_mm: Option<f32>,
+}
+
 /// Two poses this far apart (mm, mean over the features) that the print fits equally well are two of its
 /// repeats, not one pose measured twice.
 const REPEAT_MM: f32 = 5.0;
@@ -419,6 +431,68 @@ impl ColorTracker {
 
     pub fn keyframe_count(&self) -> usize {
         self.keyframes.len()
+    }
+
+    /// The tracking keyframes, for handing them to the next session's tracker (Continue Pass,
+    /// build point 4 of the colour-s2 frame-time brief): the worker of a continued session
+    /// builds a new pipeline, and without its keyframes colour cannot confirm the lock.
+    /// Poses are in the pass's world frame, which the object has not left.
+    pub fn export_keyframes(&self) -> Vec<TrackKeyframeData> {
+        self.keyframes
+            .iter()
+            .map(|k| TrackKeyframeData { pose: k.pose, features: k.features.clone(), world: k.world.clone(), image: k.image.clone(), repeat_mm: k.repeat_mm })
+            .collect()
+    }
+
+    /// Puts keyframes a previous session exported ([`Self::export_keyframes`]) back, oldest
+    /// first, up to `max_keyframes` of the newest. The stable ids start again at 0: the old
+    /// ids are only meaningful inside the session that gave them.
+    pub fn restore_keyframes(&mut self, data: Vec<TrackKeyframeData>) {
+        let skip = data.len().saturating_sub(self.config.max_keyframes);
+        for d in data.into_iter().skip(skip) {
+            self.keyframes.push_back(TrackKeyframe { id: self.next_keyframe_id, pose: d.pose, features: d.features, world: d.world, image: d.image, repeat_mm: d.repeat_mm });
+            self.next_keyframe_id += 1;
+        }
+    }
+
+    /// Builds a tracking keyframe's features with their world points from a stored colour
+    /// picture and the stored frame's points (a pass opened from disk, build point 4 of the
+    /// colour-s2 frame-time brief): the picture is decoded, features are detected in it and
+    /// each is given the 3D point of the stored frame it lands on. `sensor_pose` is the pose
+    /// the stored frame was fused at; `points` are (pixel in the full-resolution picture, point
+    /// in the sensor frame of that pose). Returns `None` when the picture decodes to fewer than
+    /// `min_inliers` features with points.
+    pub fn keyframe_from_stored(
+        &self,
+        jpeg: &[u8],
+        sensor_pose: &Transform,
+        points: &[(Vec2, Vec3)],
+        min_inliers: usize,
+    ) -> Option<TrackKeyframeData> {
+        let img = crate::image_ops::decode_jpeg(jpeg)?;
+        let gray = downsample2(&to_gray(&img));
+        let features = detect(&gray, &self.config.features);
+        // A feature's point: the stored frame's nearest point in the picture (half-resolution
+        // pixel x covers full-resolution pixels 2x and 2x + 1), carried into the world by the
+        // pose the stored frame was fused at.
+        let mut world = Vec::with_capacity(features.len());
+        let mut kept = Vec::with_capacity(features.len());
+        for f in features {
+            let px = f.pos * 2.0 + Vec2::splat(0.5);
+            let best = points
+                .iter()
+                .filter(|(p, _)| (p.x - px.x).abs() <= 1.5 && (p.y - px.y).abs() <= 1.5)
+                .min_by(|(a, _), (b, _)| {
+                    let da = (a.x - px.x).hypot(a.y - px.y);
+                    let db = (b.x - px.x).hypot(b.y - px.y);
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                });
+            if let Some((_, p)) = best {
+                kept.push(f);
+                world.push(sensor_pose.transform_point3(*p));
+            }
+        }
+        (kept.len() >= min_inliers).then_some(TrackKeyframeData { pose: *sensor_pose, features: kept, world, image: Some(Arc::new(gray)), repeat_mm: None })
     }
 
     /// The last estimate's colour matches as joint-fit constraints (stage S3, brief item 1):
@@ -1943,5 +2017,44 @@ mod tests {
         assert!(t.explained(&corrs, &cam, &still) == corrs.len(), "the turn is not small: this scene shows nothing");
         let moving = t.moving_pose(&corrs, &cam, Some(&still)).expect("the object's pose");
         assert!(off(&moving, &truth, centre) < 0.5, "{:.2} deg off", off(&moving, &truth, centre));
+    }
+
+    /// Continue Pass (build point 4 of the colour-s2 frame-time brief): the keyframes a session
+    /// exports are the ones the next session's tracker matches against — a frame the old tracker
+    /// tracked, the restored tracker tracks too, from the same keyframes.
+    #[test]
+    fn exported_keyframes_restore_into_a_tracker_that_tracks_the_same() {
+        let cam = camera();
+        let texture = crate::features::blob_texture(900, 700, 3);
+        let mut config = ColorTrackerConfig::colour_geometry();
+        config.apply_joint();
+        let mut old = ColorTracker::new(config.clone());
+        // Three frames of a slow slide, each accepted as the joint fit decided it.
+        for mm in [0.0f32, 4.0, 8.0] {
+            let pose = Transform::from_translation(Vec3::new(mm, 0.0, 0.0));
+            let (c, d) = render_plane(&pose, &texture, &cam);
+            old.estimate(&c, Some(&d), &pose);
+            old.accept_joint(&pose);
+        }
+        assert!(old.keyframe_count() >= 1, "the slide left keyframes");
+        let exported = old.export_keyframes();
+        assert_eq!(exported.len(), old.keyframe_count());
+
+        // The next session's tracker starts empty and takes the keyframes back.
+        let mut new = ColorTracker::new(config.clone());
+        assert_eq!(new.keyframe_count(), 0);
+        new.restore_keyframes(exported);
+        assert_eq!(new.keyframe_count(), old.keyframe_count());
+
+        // A frame both trackers see: the restored one finds the same pose from the handed-over
+        // keyframes as the old one does from its own.
+        let pose = Transform::from_translation(Vec3::new(12.0, 0.0, 0.0));
+        let (c, d) = render_plane(&pose, &texture, &cam);
+        let led = Transform::from_translation(Vec3::new(8.0, 0.0, 0.0));
+        let a = old.estimate(&c, Some(&d), &led).expect("the old tracker tracks");
+        let b = new.estimate(&c, Some(&d), &led).expect("the restored tracker tracks");
+        let off = |p: Transform| (p.translation - pose.translation).length();
+        assert!(off(a) < 0.5 && off(b) < 0.5, "old {:.3} mm, restored {:.3} mm", off(a), off(b));
+        assert!((a.translation - b.translation).length() < 0.05, "the same pose from the same keyframes");
     }
 }

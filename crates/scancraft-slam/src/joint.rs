@@ -600,6 +600,27 @@ impl Tracker {
         }
     }
 
+    /// Continue Pass ([`Tracker::begin_locating`]): the joint history of the session before is
+    /// cleared — its poses are in a frame the scanner has left, and nothing may be placed by
+    /// them. The pass counts as lost (the scanner moved; the object did not): until colour or a
+    /// surface that holds all six directions confirms the lock ([`Tracker::joint_vouches`]), the
+    /// continued frames are shown and not fused. Build point 4 of the colour-s2 frame-time brief.
+    ///
+    /// Kept across the Continue: the quality statistics (`support`, `background`, `misfit` —
+    /// they say how well a pose fit, not where; without them every frame whose matches mostly
+    /// did not move counts as doubtful and the fit ranking goes wrong) and the reference depth
+    /// images (`references`, `seen` — views of the scene in the pass's own world frame, which
+    /// the object has not left; they mask the background out of the fits, and without them the
+    /// desk biases every fit after the lock).
+    pub(crate) fn clear_joint_history(&mut self) {
+        if self.joint_colour {
+            let (support, background, misfit) = (std::mem::take(&mut self.joint.support), std::mem::take(&mut self.joint.background), std::mem::take(&mut self.joint.misfit));
+            let (references, seen) = (std::mem::take(&mut self.joint.references), self.joint.seen.take());
+            self.joint = JointHistory { lost: true, support, background, misfit, references, seen, ..JointHistory::default() };
+            self.last_fit.verdict = None;
+        }
+    }
+
     /// For tests: the next joint fit starts at this pose and nowhere else (the truth, to tell a
     /// fit that went astray from measurements that say something else).
     #[doc(hidden)]
@@ -636,7 +657,21 @@ impl Tracker {
         // so only the six-directions part can be checked (the re-location that found this pose
         // already compared it against independent starts).
         let surface_alone = self.joint.lost && self.surface_holds_all_six(&fit, &rows, &cfg);
-        let verdict = if sure { self.judge(pose, expected.as_ref(), &resumed, stopped, alone, surface_alone, fit.misfit_mm2, pivot, &cfg) } else { (JointVerdict::Dropped, false) };
+        // While locating (Continue Pass, build point 4 of the colour-s2 frame-time brief) the
+        // history before is cleared, so `judge` has no led pose to check against: the lock is
+        // confirmed by the frame's own evidence instead — a clear majority of the moved matches
+        // at the pose (colour), or a surface that holds all six directions and fits as well as
+        // usual — and no strong colour pose contradicts it. Until one of the two confirms it,
+        // the frame is shown and not fused.
+        let verdict = if self.locating {
+            let colour_confirms = alone && strong.is_none_or(|n| kept as f64 >= cfg.keep_share * n as f64);
+            let confirmed = (colour_confirms || surface_alone) && !self.refuted(pose, rows.obs.iter().any(|o| o.is_still()), all.as_ref(), turned.as_ref(), pivot);
+            if confirmed { (JointVerdict::Decided, false) } else { (JointVerdict::Dropped, false) }
+        } else if sure {
+            self.judge(pose, expected.as_ref(), &resumed, stopped, alone, surface_alone, fit.misfit_mm2, pivot, &cfg)
+        } else {
+            (JointVerdict::Dropped, false)
+        };
         let weak = self.weak(pose, &rows, backed, &cfg);
         let ok = self.conclude(verdict, sure, weak, *pose, fit.misfit_mm2, all.as_ref());
         self.keep_depth(depth);
@@ -1809,5 +1844,103 @@ mod tests {
         u.joint.lost = true;
         u.frame_time_ms = Some(1200);
         assert!(!u.far_from_led(&turned(170.0), Vec3::ZERO));
+    }
+
+    /// Continue Pass (build point 4 of the colour-s2 frame-time brief): while the tracker
+    /// locates itself after `begin_locating` cleared the joint history, a lock is vouched for
+    /// only by the frame's own evidence — a clear majority of the moved matches at the pose
+    /// (colour), or a surface that holds all six directions — and by no strong colour pose
+    /// contradicting it. Without either the frame is shown and not fused.
+    #[test]
+    fn a_lock_while_locating_needs_colour_or_a_six_direction_surface() {
+        // A box corner: three perpendicular planes, so the surface holds all six directions.
+        let mut box_pts = Vec::new();
+        let mut box_nrm = Vec::new();
+        for i in 0..15 {
+            for j in 0..15 {
+                let (a, b) = (40.0 + 5.0 * i as f32, -10.0 + 5.0 * j as f32);
+                box_pts.push(Vec3::new(a, 300.0, b));
+                box_nrm.push(Vec3::new(0.0, -1.0, 0.0));
+                box_pts.push(Vec3::new(100.0, 240.0 + 5.0 * i as f32, b));
+                box_nrm.push(Vec3::new(-1.0, 0.0, 0.0));
+                box_pts.push(Vec3::new(a, 240.0 + 5.0 * j as f32, 50.0));
+                box_nrm.push(Vec3::new(0.0, 0.0, -1.0));
+            }
+        }
+        let box_target = PlaneTarget::new(box_pts.clone(), box_nrm.clone());
+        let box_source: Vec<(Vec3, Vec3)> = box_pts.iter().zip(&box_nrm).map(|(p, n)| (*p, *n)).collect();
+        // A flat wall: one plane, the surface holds three directions at most.
+        let mut wall_pts = Vec::new();
+        let mut wall_nrm = Vec::new();
+        for ix in 0..21 {
+            for iz in 0..21 {
+                wall_pts.push(Vec3::new(-100.0 + 10.0 * ix as f32, 400.0, -100.0 + 10.0 * iz as f32));
+                wall_nrm.push(Vec3::new(0.0, -1.0, 0.0));
+            }
+        }
+        let wall_target = PlaneTarget::new(wall_pts.clone(), wall_nrm.clone());
+        let wall_source: Vec<(Vec3, Vec3)> = wall_pts.iter().zip(&wall_nrm).map(|(p, n)| (*p, *n)).collect();
+
+        // A continued pass: locating, the joint history cleared (lost, no led pose).
+        let locating = |t: &mut Tracker| {
+            t.set_joint_colour(true);
+            t.locating = true;
+            t.clear_joint_history();
+            t.frame_time_ms = Some(20_000);
+        };
+        let vouch = |t: &mut Tracker, source: &[(Vec3, Vec3)], target: &PlaneTarget, all: ColourConstraints, pose: Transform| {
+            t.colour_constraints = Some(all);
+            t.joint_vouches(source, target, None, &pose)
+        };
+
+        // No colour evidence at all (the frame came without a picture): on the flat wall
+        // nothing confirms the lock — shown, not fused; on the box the six-direction surface does.
+        let mut t = tracker();
+        locating(&mut t);
+        let none = ColourConstraints::none();
+        assert!(!vouch(&mut t, &wall_source, &wall_target, none.clone(), Transform::default()), "a flat wall cannot confirm a lock alone");
+        let mut t = tracker();
+        locating(&mut t);
+        assert!(vouch(&mut t, &box_source, &box_target, none, Transform::default()), "a box corner holds all six directions");
+
+        // Colour evidence: 40 moved matches at the pose are a clear majority and confirm the
+        // lock even on the flat wall; 12 of 40 (what chance gives on a round part) do not.
+        let mut t = tracker();
+        locating(&mut t);
+        assert!(vouch(&mut t, &wall_source, &wall_target, matches(0.0, 40), turned(0.0)), "a clear majority of moved matches confirms");
+        let mut t = tracker();
+        locating(&mut t);
+        let few = {
+            let mut rows = matches(0.0, 12);
+            rows.obs.extend(seen(35.0, 28, 9.0));
+            rows
+        };
+        assert!(!vouch(&mut t, &wall_source, &wall_target, few, turned(0.0)), "12 of 40 is no majority");
+
+        // A strong colour pose that contradicts the lock refutes it even with a majority at the
+        // lock: 40 matches at 40 degrees against 30 at the lock.
+        let mut t = tracker();
+        locating(&mut t);
+        let contradicting = {
+            let mut rows = matches(40.0, 40);
+            rows.proposal = Some(turned(40.0));
+            rows.obs.extend(seen(0.0, 30, 9.0));
+            rows
+        };
+        assert!(!vouch(&mut t, &wall_source, &wall_target, contradicting, turned(0.0)), "a strong colour pose contradicts the lock");
+
+        // Without the locating rule the same calls go through `judge` on the cleared history,
+        // which has no led pose: the majority case above is not decided there.
+        let mut t = tracker();
+        t.set_joint_colour(true);
+        t.joint.lost = true;
+        t.frame_time_ms = Some(20_000);
+        let cfg = t.config.joint_colour.clone();
+        let rows = matches(0.0, 40);
+        let FrameRows { rows, .. } = t.frame_rows(Some(&rows), &wall_source, &wall_target, None);
+        let alone = t.majority(&turned(0.0), &rows, &cfg);
+        assert!(alone, "the matches are a majority");
+        let judged = t.judge(&turned(0.0), None, &[], false, alone, false, 0.01, Vec3::ZERO, &cfg);
+        assert_eq!(judged, (JointVerdict::Dropped, false), "without the locating rule the cleared history decides nothing");
     }
 }

@@ -703,6 +703,11 @@ pub async fn scan_worker_in(
             t.begin_locating();
         }
         pipeline.start_locating(&t);
+        // Continue Pass (build point 4 of the colour-s2 frame-time brief): take back the colour
+        // keyframes the session before stashed, so colour can confirm the lock.
+        if t.is_locating() {
+            pipeline.restore_colour_keyframes(&mut t);
+        }
         if let Some((c, seg)) = capture.as_ref() {
             if let Some(s) = c.lock().ok().as_mut().and_then(|l| l.record.captures.get_mut(*seg)) {
                 s.locating = t.is_locating();
@@ -1235,6 +1240,10 @@ pub async fn scan_worker_in(
             }
         }
         t.report_fusion_frames(false);
+        // Continue Pass (build point 4 of the colour-s2 frame-time brief): the colour keyframes
+        // go to the tracker, which the next session of this pass reuses; its new pipeline takes
+        // them back (`restore_colour_keyframes`).
+        pipeline.stash_colour_keyframes(&mut t);
     }
     pipeline.finish();
     if let Some((c, seg)) = capture.as_ref() {
