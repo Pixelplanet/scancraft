@@ -825,6 +825,40 @@ fn a_side_that_only_some_frames_look_at_stays_in_question() {
     }
 }
 
+/// A place carried from before a pause has already seen the frames a return needs when the
+/// pause's frames come: no place is taken before every group of stored views was tried
+/// (`choose_return`'s `untried`), though the frames rule alone would let it through.
+#[test]
+fn a_carried_place_waits_for_every_group_of_stored_views() {
+    let scene = post(uneven);
+    let mut pass = Pass::new(true);
+    pass.track(&scene, 0, 2000, turning);
+    for deg in (0..360).step_by(10) {
+        let pose = turned(deg as f32);
+        let (seen, _) = view(&scene, &pose, 500 + deg, 0.1);
+        let seen: Vec<_> = seen.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).collect();
+        pass.tracker.registration_model_add(&pose, &seen, None);
+    }
+    // Stored views of the side in view, in two groups (one group is tried on a frame).
+    let like = pass.tracker.keyframes().last().unwrap().to_data();
+    let views = (0..120u64).map(|id| {
+        let mut pose = turned(19.5 + 10. * (id % 8) as f32);
+        pose.translation.z += 35. * (id / 8) as f32;
+        Keyframe::from_data(KeyframeData { id, pose, ..like.clone() })
+    });
+    pass.tracker.keyframes = views.collect();
+    assert_eq!(Tracker::screening_frames(pass.tracker.view_starts(&[(CENTRE, Vec3::Y)]).len()), 2);
+    // Lost before the pause is noted, the platter going on at its rate: the frame fits, is
+    // carried, and waits for a second one (the frames rule alone refuses it).
+    assert!(pass.see(3450, &scene, &turned(34.5)).is_none(), "lost: {}", pass.reason());
+    assert_eq!(pass.reason(), "confirming", "carried, waiting for a second frame");
+    pass.tracker.note_pause();
+    // The platter stands still during the pause. On the first paused frame the carried place has
+    // the frames a return needs, but only one of the two groups is tried: no return yet.
+    let found = pass.found(&scene, 3500, 50, 6, |_| turned(34.5));
+    assert!(found.is_some_and(|(i, mm, deg)| i >= 1 && mm < 5. && deg < 1.), "{found:?} {}", pass.reason());
+}
+
 /// A part that the pass knows from every side is turned by hand during a pause of three seconds,
 /// further than the platter turns in that time.
 #[test]
