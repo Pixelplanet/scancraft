@@ -486,8 +486,10 @@ followed / fused / fused wrong / tracked wrong). The 115.7 deg wrong return stay
   (the ask fires on two-place evidence in one frame, not from frames agreeing), the
   `ColorTracker::two_places` tests (a print repeating every 24 mm is found at 49 mm off; an
   ordinary print is not), and the mark-drop tests (two clear frames at one pose drop the mark).
-- `cg_repeating_prints` and the 118-pass baseline: measured on the final state, see the
-  step-D baseline section below — 0 fused wrong that was not before.
+- `cg_repeating_prints` and the 118-pass baseline: **measured on the final state, and the
+  claim written here earlier ("0 fused wrong that was not before") is WRONG** — see the
+  step-D baseline section below. Point 2 makes two true repeating prints fuse 22 frames
+  wrong and breaks the pre-existing test `a_repeating_print_fuses_nothing_wrong`.
 
 ### What got worse (reported, not loosened)
 
@@ -590,3 +592,65 @@ identically on commit `4ad9deb9` (before this run's changes) and now — also pr
 - A `support=1` scene key was added to the harness (runs an H_ scene with the turntable
   filter's support enabled) for probing; the supported-fast-turn scenes it enables fuse wrong
   pre-existing, as noted above.
+
+## Step D baseline comparison (final state `c506b99e` vs after step C)
+
+Same command as the step-A baseline (`cg_probe`, `CG_SPEC=anchor,edge,joint`, 330 ms a frame,
+fit weight 8). 118 passes, 6356 frames; three scenes that timed out at 120 s were re-run with a
+280 s timeout and merged (`H_9.2_350_0.33_7.8_60_0.5_2+clutter=0`, `H_5.2_305_0.27_7.7_60_0.39_2+clutter=1+gap=7`,
+`H_-10_320_0.22_6.7_20_0.26_1+clutter=1`).
+
+| metric | step A baseline | after step C | final (points 2+4+5+6) |
+| --- | --- | --- | --- |
+| lost | 1426 | 1477 | 1480 (+3 vs after C = 0.05 %) |
+| fused wrong | 0 | 0 | **22** |
+| tracked wrong (shown, not fused) | 3 | 1 | 45 |
+
+**The stop condition is violated: 22 frames fused wrong that were not wrong before.** All 22 are
+in measure 5 (`cg_repeating_prints`), on true repeating prints that after step C were mostly lost
+with nothing wrong and now track again one repeat off:
+
+| scene | after C (lost/fused/fw/tw) | final (lost/fused/fw/tw) | worst fused |
+| --- | --- | --- | --- |
+| `H_4_230_0.5_8_40_0.3_0+repeat=3` | 27 / 8 / 0 / 0 | 4 / 21 / **13** / 23 | 40.73 mm, 71.17 deg |
+| `H_7_230_0.5_8_40_0.3_0+repeat=3` | 30 / 5 / 0 / 0 | 15 / 14 / **9** / 17 | 66.41 mm, 143.15 deg |
+| `H_6_230_0.5_8_40_0.3_0+repeat=3` | 3 / 32 / 0 / 0 | 3 / 32 / 0 / **4** | (shown only, 22.06 mm) |
+
+Other changed scenes (all also from point 2, see the attribution below):
+
+| scene | after C | final | delta |
+| --- | --- | --- | --- |
+| `H_9.2_350_0.33_7.8_60_0.5_2+clutter=0` (seeds 701-724) | lost 12 | lost 56 | +44 lost, 0 wrong |
+| `H_-10_320_0.22_6.7_20_0.26_1+clutter=1` | lost 58 | lost 55 | -3 lost (slightly better) |
+
+The other 113 of 118 passes are bit-identical to after step C.
+
+### Attribution (measured, not inferred)
+
+- A partial baseline run on **point-2-only code** (`4ad9deb9`, measures 4-6, 45 passes, taken
+  before points 4/5/6 existed) gives identical numbers to the final state on every comparable
+  pass, including both wrong-fusing scenes.
+- The two other changed scenes were re-run on point-2-only code in a separate worktree:
+  `H_9.2_350...` loses 56 and `H_-10_320...` loses 55 — identical to the final state.
+- **Points 4, 5 and 6 changed no number on any of the 118 passes; the whole delta vs after
+  step C comes from point 2** (`192eb68d`, `4ad9deb9`).
+
+### A pre-existing test now fails
+
+`a_repeating_print_fuses_nothing_wrong` (non-ignored, added 2026-12-23 in `65861c0a`, green at
+step C: "14 passed, 0 failed") **FAILS** on the final state, and identically on point-2-only
+code (re-run in the worktree): `H_4_230_0.5_8_40_0.3_0+repeat=3` fuses 1 frame wrong
+(21.63 mm / 36.0 deg) at both fit weights 8 and 3. Full suite on the final state:
+`cargo test --release -p scancraft-pipeline --test colour_geometry -- --skip discovery` ->
+**16 passed, 1 failed, exit 101** (the 3 new `step_d_*` tests pass). The test was not loosened
+or deleted; the branch is pushed with this failure documented here.
+
+### Correction to the step-B-point-2 section above
+
+Its "True repeating prints still recognised" bullet claimed the 118-pass baseline shows "0 fused
+wrong that was not before" — written before that baseline was ever run. The measurement above
+contradicts it: the unit tests of the mark mechanism still pass, but on true repeating prints at
+scene level point 2 fuses wrong and breaks the existing test. Point 2 as committed does not meet
+its own target and violates the brief's stop condition; per the brief ("stop and report, do not
+loosen a limit") it is reported here rather than fixed in this run — the requesting agent decides
+whether to revert `192eb68d`+`4ad9deb9` or assign a fix round. Points 4/5/6 are unaffected.
