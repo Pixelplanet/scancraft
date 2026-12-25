@@ -291,8 +291,10 @@ pub struct GraphResult {
     /// Per pass: its placement contradicts a pair that was itself Good and confirmed and was
     /// rejected as [`Rejection::Cycle`]. The contradiction is blamed on the weaker side: the pass
     /// was placed through a tree edge whose evidence is strictly weaker than that pair's, so
-    /// another pair of scans says it lies elsewhere. Such a pass is never Good, and neither is
-    /// one that hangs on it (see [`GraphResult::is_contested`]).
+    /// another pair of scans says it lies elsewhere. Where no edge on the path is strictly
+    /// weaker, every edge of equal evidence on the path is blamed instead, and so is every pass
+    /// hanging on any of them. Such a pass is never Good, and neither is one that hangs on it
+    /// (see [`GraphResult::is_contested`]).
     pub contested: Vec<bool>,
     /// Per pass: placed through a tree edge whose own verdict was not Good (`accept_fair` lets
     /// an Uncertain pair into the tree). The pair did not hold the pass surely, so the placement
@@ -631,6 +633,9 @@ pub fn solve_graph(passes: &[PassCloud], reference: usize, mut edges: Vec<GraphE
     // beyond it where the pair says they are not. Those passes are contested — another pair of
     // scans says they lie elsewhere — and so is every pass that hangs on them. When the rejected
     // pair itself is the weaker evidence, nothing is contested: it was right to throw it out.
+    // When no tree edge on the path is strictly weaker, the pair and the path rest on equal
+    // evidence and nobody knows which side is wrong: every edge of equal evidence on the path is
+    // blamed then, so no equal-evidence contradiction stays silently Good.
     let mut contested = vec![false; n];
     let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (c, link) in tree.links.iter().enumerate() {
@@ -658,10 +663,19 @@ pub fn solve_graph(passes: &[PassCloud], reference: usize, mut edges: Vec<GraphE
         if closed {
             continue;
         }
-        for &j in &on_path {
-            if edges[j].evidence() >= e.evidence() {
-                continue;
-            }
+        // Blame the tree edges on the path that are strictly weaker than the rejected pair.
+        // When none is strictly weaker, the contradiction sits between equals: nobody knows
+        // which side is wrong, so every edge of equal evidence on the path is blamed and every
+        // pass hanging on any of them is in doubt. A pass placed through none of them keeps its
+        // verdict. Blaming only the strictly weaker edges (never `<=`) keeps a right pass its
+        // Good when a weaker edge further down the path is the one at fault.
+        let weaker: Vec<usize> = on_path.iter().copied().filter(|&j| edges[j].evidence() < e.evidence()).collect();
+        let blamed: Vec<usize> = if weaker.is_empty() {
+            on_path.iter().copied().filter(|&j| edges[j].evidence() == e.evidence()).collect()
+        } else {
+            weaker
+        };
+        for &j in &blamed {
             // The child end of tree edge `j`: everything placed through it is contested.
             let other = |c: usize| if c == edges[j].from { edges[j].to } else { edges[j].from };
             let Some(child) = [edges[j].from, edges[j].to].into_iter().find(|&c| tree.links[c].is_some_and(|(p, kk)| kk == j && p == other(c))) else { continue };

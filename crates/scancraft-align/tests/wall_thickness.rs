@@ -427,12 +427,13 @@ fn a_pair_confirmed_in_both_directions_places_before_one_confirmed_by_the_revers
 /// Good. Built by hand: the strong pair 0->2 is right but lies in two broken cycles (the wrong
 /// weak pairs 1->2 and 2->3), so the cycle rule throws it out; the tree then places pass 2
 /// through the weak wrong 1->2, and 0->2 says pass 2 lies elsewhere. Passes 1 and 3 are right
-/// and stay uncontested.
+/// and stay uncontested. Pass 4 hangs on the contested pass 2 (placed through the Good pair
+/// 2->4), so the doubt travels down to it too.
 #[test]
 fn a_pass_contradicted_by_a_good_confirmed_pair_is_contested() {
     let cloud = PassCloud { points: scancraft_align::synthetic::object(4.0), ..Default::default() };
-    let passes = vec![cloud; 4];
-    let truth: Vec<Transform> = (0..4).map(|k| rigid(Quat::from_rotation_z(0.5 * k as f32), Vec3::new(30.0 * k as f32, -5.0, 2.0 * k as f32))).collect();
+    let passes = vec![cloud; 5];
+    let truth: Vec<Transform> = (0..5).map(|k| rigid(Quat::from_rotation_z(0.5 * k as f32), Vec3::new(30.0 * k as f32, -5.0, 2.0 * k as f32))).collect();
     let rel = |a: usize, b: usize| compose(&truth[b].inverse(), &truth[a]);
     let config = GraphConfig::default();
     let edge = |from: usize, to: usize, t: Transform, score: f32, consistency: scancraft_align::Consistency| {
@@ -448,16 +449,22 @@ fn a_pass_contradicted_by_a_good_confirmed_pair_is_contested() {
     let e13 = edge(1, 3, rel(1, 3), 0.50, scancraft_align::Consistency::BothDirections);
     // 2->3 off by the same delta as 1->2, so its loop closes once 1->2 is in the tree.
     let e23 = edge(2, 3, compose(&rel(2, 3), &delta.inverse()), 0.97, scancraft_align::Consistency::ReverseIcp);
-    let result = solve_graph(&passes, 0, vec![e01, e12, e02, e03, e13, e23], &config);
+    // 2->4 right and Good, the only pair reaching pass 4: pass 4 hangs on pass 2.
+    let e24 = edge(2, 4, rel(2, 4), 0.40, scancraft_align::Consistency::BothDirections);
+    let result = solve_graph(&passes, 0, vec![e01, e12, e02, e03, e13, e23, e24], &config);
     assert_eq!(result.edge(0, 2).map(|e| e.state.clone()), Some(EdgeState::Rejected(scancraft_align::Rejection::Cycle)), "{:?}", result.cycles);
     assert_eq!(result.edge(1, 2).map(|e| e.state.clone()), Some(EdgeState::Tree), "{:?}", result.cycles);
     assert_eq!(result.parents[2], Some(1), "pass 2 placed through the weak wrong pair");
+    assert_eq!(result.parents[4], Some(2), "pass 4 placed through pass 2");
     // Pass 2 is wrong, and the right pair 0->2 says so: contested.
     let pose = result.poses[2].expect("placed");
     let points: Vec<Vec3> = passes[2].points.iter().map(|p| p.0).collect();
     let off = scancraft_align::displacement_on(&pose, &rel(2, 0), &points);
     assert!(off > 5.0, "premise: pass 2 is wrong, {off:.2} mm");
     assert!(result.is_contested(2), "another pair of scans says pass 2 lies elsewhere");
+    // The doubt travels down the tree: pass 4 hangs on the contested pass 2 and is contested
+    // too, however good its own pair was.
+    assert!(result.is_contested(4), "a pass hanging on the contested one is contested too");
     assert!(!result.is_contested(1) && !result.is_contested(3), "passes 1 and 3 are right and uncontested");
     for k in [1usize, 3] {
         let pose = result.poses[k].expect("placed");
@@ -496,4 +503,55 @@ fn a_pass_placed_through_a_pair_that_was_not_good_is_a_guess() {
     assert!(result.is_uncertain(2), "pass 2 is placed through a pair that was not Good itself");
     assert!(!result.is_uncertain(3), "pass 3's own pair 2->3 was Good, so it keeps its verdict although it hangs on the guess");
     assert!(!result.is_contested(2) && !result.is_contested(3), "no pair is rejected, so nothing is contested");
+}
+
+/// A broken cycle in which every edge rests on equal evidence (Good, found in both directions,
+/// clear, an overlap): the cycle rule throws out the lowest-scored pair, and the contradiction
+/// is between equals, so nobody knows which side is wrong. Every pass hanging on any edge of
+/// the path is in doubt then, and so is a pass below a contested one; a pass placed through
+/// none of the path's edges keeps its verdict. Built by hand: the tree places pass 2 through
+/// the wrong pair 1->2 (it outscored the right pair 0->2, which the cycle rule rejects), pass 1
+/// through the right 0->1, pass 4 through 2->4 below the contested pass 2, and pass 3 through
+/// 0->3, off the path.
+#[test]
+fn an_equal_evidence_contradiction_marks_every_pass_hanging_on_the_path() {
+    let cloud = PassCloud { points: scancraft_align::synthetic::object(4.0), ..Default::default() };
+    let passes = vec![cloud; 5];
+    let truth: Vec<Transform> = (0..5).map(|k| rigid(Quat::from_rotation_z(0.5 * k as f32), Vec3::new(30.0 * k as f32, -5.0, 2.0 * k as f32))).collect();
+    let rel = |a: usize, b: usize| compose(&truth[b].inverse(), &truth[a]);
+    let config = GraphConfig::default();
+    let edge = |from: usize, to: usize, t: Transform, score: f32| {
+        let mut e = GraphEdge::new(from, to, Err(scancraft_align::AlignError::NotFound), &config);
+        (e.transform, e.verdict, e.consistency, e.consistent, e.score, e.state) = (Some(t), Verdict::Good, scancraft_align::Consistency::BothDirections, true, score, EdgeState::Kept);
+        e
+    };
+    // All five edges Good, confirmed in both directions, clear, an overlap: equal evidence
+    // (1, 2, 1, 1), so the scores alone order the tree and the cycle rejection.
+    let delta = rigid(Quat::from_rotation_z(4.0f32.to_radians()), Vec3::new(10.0, 0.0, 0.0));
+    let edges = vec![
+        edge(0, 1, rel(0, 1), 0.90),
+        edge(1, 2, compose(&delta, &rel(1, 2)), 0.85),
+        edge(0, 2, rel(0, 2), 0.80),
+        edge(0, 3, rel(0, 3), 0.95),
+        edge(2, 4, rel(2, 4), 0.70),
+    ];
+    let result = solve_graph(&passes, 0, edges, &config);
+    assert_eq!(result.edge(0, 2).map(|e| e.state.clone()), Some(EdgeState::Rejected(scancraft_align::Rejection::Cycle)), "{:?}", result.cycles);
+    assert_eq!(result.edge(1, 2).map(|e| e.state.clone()), Some(EdgeState::Tree), "{:?}", result.cycles);
+    assert_eq!(result.parents, vec![None, Some(0), Some(1), Some(0), Some(2)]);
+    // The rule never moves a pass: pass 2 still sits where the wrong pair put it.
+    let points: Vec<Vec3> = passes[2].points.iter().map(|p| p.0).collect();
+    let off = scancraft_align::displacement_on(&result.poses[2].expect("placed"), &rel(2, 0), &points);
+    assert!(off > 3.0, "premise: pass 2 is wrong, {off:.2} mm");
+    // The contradiction is between equals: every pass hanging on any edge of the path is in
+    // doubt, and so is a pass hanging on a contested one.
+    assert!(result.is_contested(2), "the wrong pass: another pair of scans says it lies elsewhere");
+    assert!(result.is_contested(1), "pass 1 hangs on the equal-evidence edge 0->1 of the path");
+    assert!(result.is_contested(4), "pass 4 hangs on the contested pass 2");
+    // A pass placed through none of the path's edges keeps its verdict, and stays right.
+    assert!(!result.is_contested(3) && !result.is_contested(0), "pass 3 is off the path");
+    for k in [1usize, 3] {
+        let points: Vec<Vec3> = passes[k].points.iter().map(|p| p.0).collect();
+        assert!(scancraft_align::displacement_on(&result.poses[k].expect("placed"), &rel(k, 0), &points) < 1e-2, "pass {k} right");
+    }
 }
