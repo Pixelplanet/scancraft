@@ -365,6 +365,42 @@ mod tests {
         assert_eq!(last.unwrap().state, scancraft_slam::TrackingState::Slow);
     }
 
+    /// On-device depth of a part on a turntable, without a crop.
+    struct OnATurntable(crate::OnDeviceDepth);
+
+    impl crate::DepthSource for OnATurntable {
+        fn name(&self) -> &'static str {
+            "on a turntable"
+        }
+        fn process(&mut self, frame: &scancraft_core::SensorFrame) -> Option<crate::FrameGeometry> {
+            self.0.process(frame)
+        }
+        fn turntable_state(&self) -> Option<crate::TurntableState> {
+            Some(crate::TurntableState::NoSupport)
+        }
+    }
+
+    #[test]
+    fn placing_a_waiting_frame_does_not_forget_the_turn_of_the_platter() {
+        // The waiting frame is placed after the next one was seen. The step back to its time was
+        // taken for a new device clock, on every frame, and the platter's rate was never known.
+        fn turn(t: u64) -> Transform {
+            let t = t as f32 - 1000.0;
+            pose(10.0 * t / 1000.0, 5.0 * t / 1000.0)
+        }
+        let mut pipeline = timing_pipeline(turn, Some(DepthTiming::pop4_usb()));
+        pipeline.depth = Box::new(OnATurntable(crate::OnDeviceDepth::new(150.0, 600.0)));
+        let config = scancraft_slam::TrackerConfig { keyframe_translation_mm: 0.01, keyframe_rotation_rad: 1e-4, ..Default::default() };
+        let mut tracker = scancraft_slam::Tracker::with_config(config);
+        for i in 0..16u64 {
+            let t = 1000 + i * 160;
+            let mut frame = scancraft_core::SensorFrame::new(i, t);
+            frame.depth = Some(render(&slide(t as f64 - 1000.0, 10.0)));
+            pipeline.process(&frame, &mut tracker);
+        }
+        assert!(tracker.turn_measured());
+    }
+
     #[test]
     fn a_keyframe_made_from_a_waiting_frame_is_reported_for_that_frame() {
         fn pose_40(t: u64) -> Transform {

@@ -1323,7 +1323,7 @@ impl PassPipeline {
                 continue;
             }
             let (fresh, index) = (p.fresh, p.frame);
-            tracker.set_frame_context(p.frame, p.ir_ms, false);
+            tracker.set_waiting_frame_context(p.frame, p.ir_ms);
             let status = tracker.register_with(&p.cloud, p.depth.as_ref(), Some(PoseHint { pose, kind: HintKind::Fixed }));
             if let Some(id) = status.keyframe {
                 self.deferred_keyframes.push((index, id));

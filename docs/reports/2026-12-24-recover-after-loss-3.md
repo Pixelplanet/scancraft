@@ -436,3 +436,15 @@ lost frame is 140 ms on the usual handheld pass and 97 ms on the unseen ones (be
 **Tests.** On this code `scancraft-slam` has 179 passed and 1 ignored, `scancraft-pipeline` 187 passed and 24 ignored, and the two new replay tests of the app pass; its whole test program was not run again. **Still unproven:** on a turntable, more contradiction is allowed at the
 last pose also when the frame fits a little worse than usual. In 231 made-up scenes with something put beside a stopped part it changed nothing. Two lines of the new code can be
 switched off without a failing test: that known places are judged again on every frame, and that like sides are compared on the same frame.
+
+## Check of the review fixes (25 December 2026, evening)
+
+An independent check of the fixes above (`da107cbd..bcd49f48`) found no crash, no endless loop and the same poses with 1, 4 and 16 threads. Two faults of medium weight, both in the new test for a
+device clock that goes back, are fixed with tests that fail without the fix:
+
+- **Full-field HD with markers over USB** places the depth of a frame when the next one is there, and the step back to its time was taken for a new clock on almost every frame. The platter's rate and the last
+  pose were forgotten each time. Such a frame now has its own call (`Tracker::set_waiting_frame_context`). No wrong pose was seen from it: the markers give the poses of this mode.
+- **A clock that goes back into the time of a loss** also dropped the last pose and the platter's rate. On a turntable with a part whose sides look alike the next frame then took the first side that fitted, up to 180° wrong, where the
+  code before had stayed lost. Now only the places found by the old clock are forgotten.
+
+Left open (low): the rule that no place is taken before every group of stored views was tried has no test of its own.

@@ -1035,6 +1035,13 @@ impl Returns {
         self.screened = 0;
     }
 
+    /// Forgets every place still in question, also those of Continue Pass.
+    pub(super) fn forget_places(&mut self) {
+        self.clear_pending();
+        self.located.clear();
+        self.searched = None;
+    }
+
     pub(super) fn pending(&self) -> bool {
         !self.places.is_empty()
     }

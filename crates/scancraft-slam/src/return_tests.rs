@@ -747,6 +747,44 @@ fn a_clock_that_goes_back_during_a_loss_forgets_the_places() {
     assert!(pass.tracker.returns.located.is_empty());
 }
 
+/// The device clock goes back into the time of a loss, on a turntable, and the part was turned on
+/// meanwhile. Its two sides look alike: neither is taken only because the clock changed.
+#[test]
+fn a_clock_that_goes_back_during_a_loss_does_not_choose_a_side() {
+    let scene = post(twin);
+    let empty = plate(|x, _| x - 200.);
+    for turn in [90f32, 120., 290.] {
+        let mut pass = Pass::new(true);
+        pass.track(&scene, 0, 36_500, turning);
+        assert!(pass.see(50_000, &empty, &turned(0.)).is_none());
+        for i in 0..8 {
+            let ms = 40_000 + 50 * i;
+            let found = pass.see(ms, &scene, &turned(4.5 + turn + 0.5 * i as f32));
+            assert!(found.is_none_or(|(_, deg)| deg < 1.), "{turn} degrees, frame {i}: {found:?}");
+        }
+        assert!(pass.tracker.turn_measured(), "the platter's rate stays");
+    }
+}
+
+/// Full-field HD with markers over USB places the depth of a frame when the next one is there. The
+/// step back to its time is no new clock, and it does not end a pause.
+#[test]
+fn a_frame_that_waited_is_no_clock_that_goes_back() {
+    let mut pass = Pass::new(true);
+    pass.track(&post(uneven), 100, 4000, turning);
+    let t = &mut pass.tracker;
+    let turns = t.turn_history.as_ref().map(|h| h.len());
+    t.set_frame_context(100, 4000, false);
+    t.set_waiting_frame_context(99, 3950);
+    t.set_frame_context(100, 4000, false);
+    t.note_pause();
+    t.set_waiting_frame_context(99, 3950);
+    t.set_frame_context(101, 5000, false);
+    assert!(t.platter.is_some() && t.last_accepted.is_some());
+    assert_eq!(t.turn_history.as_ref().map(|h| h.len()), turns);
+    assert_eq!(t.paused_ms, 1000);
+}
+
 /// A pass whose stored views are tried in three groups. During a pause the platter was turned by
 /// hand to the side that looks like the last one, or it only stood still. Only the views of one of
 /// the groups lead to that other side. After five seconds the platter's rate excludes it, after

@@ -740,6 +740,8 @@ pub struct Tracker {
     support_reference: Option<usize>,
     registration_limit: usize,
     frame_time_ms: Option<u64>,
+    /// Device time of the newest frame seen. A frame that waited for its pose is older.
+    clock_ms: Option<u64>,
     fusion_frame: Option<u64>,
     report_fusion_frames: bool,
     last_accepted: Option<(u64, Transform)>,
@@ -819,6 +821,7 @@ impl Tracker {
             support_reference: None,
             registration_limit: 0,
             frame_time_ms: None,
+            clock_ms: None,
             fusion_frame: None,
             report_fusion_frames: false,
             last_accepted: None,
@@ -1014,6 +1017,12 @@ impl Tracker {
         self.pause_from = self.frame_time_ms;
     }
 
+    /// Whether the turn of the platter over the last frames is known (turntable passes).
+    #[doc(hidden)]
+    pub fn turn_measured(&self) -> bool {
+        self.platter.is_some()
+    }
+
     /// How long the capture was paused between the last accepted frame and this one, in ms.
     pub fn paused_ms(&self) -> u64 {
         self.paused_ms
@@ -1039,19 +1048,35 @@ impl Tracker {
 
     /// Device time and pose source of the frame about to be registered.
     pub fn set_frame_context(&mut self, frame_index: u64, device_ms: u64, colour_pose: bool) {
-        self.last_fit = FitDiag::default();
         // A device clock that went back (a new session, a reconnect) makes the last accepted pose
-        // and the lost-since time meaningless, also when it only went back into the time of a loss.
-        if self.frame_time_ms.is_some_and(|ms| device_ms < ms) {
+        // and the lost-since time meaningless.
+        if self.last_accepted.is_some_and(|(ms, _)| device_ms < ms) {
             self.weak_origin = None;
             self.slide_hold_ms = None;
             self.last_accepted = None;
             self.returns = recovery::Returns::default();
             self.forget_turn();
+        } else if self.clock_ms.is_some_and(|ms| device_ms < ms) {
+            // Only into the time of a loss: the places found by the old clock go. The last pose and
+            // the platter's rate stay. Without them the next frame would take the first side that
+            // fits.
+            self.returns.forget_places();
         }
+        self.clock_ms = Some(device_ms);
         if let Some(from) = self.pause_from.take() {
             self.paused_ms += device_ms.saturating_sub(from);
         }
+        self.context(frame_index, device_ms, colour_pose);
+    }
+
+    /// The same for a frame that waited for its pose and is placed now, after newer ones were seen.
+    /// Its time is no clock that went back, and a pause noted meanwhile is not over with it.
+    pub fn set_waiting_frame_context(&mut self, frame_index: u64, device_ms: u64) {
+        self.context(frame_index, device_ms, false);
+    }
+
+    fn context(&mut self, frame_index: u64, device_ms: u64, colour_pose: bool) {
+        self.last_fit = FitDiag::default();
         self.frame_time_ms = Some(device_ms);
         self.fusion_frame = self.report_fusion_frames.then_some(frame_index);
         self.colour_pose = colour_pose;
