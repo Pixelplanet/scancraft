@@ -294,6 +294,7 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             // A drag that starts on a Plane Cut or Crop Box handle moves it, not the camera.
             let crop_tool = app.tool == Some(crate::model::Tool::Crop);
             let handled = (plane_tool && plane_cut_handles(app, ui, &response, view)) || (crop_tool && crop_box_handles(app, ui, &response, view));
+            let handled = handled || crate::ui_detail::area_paint(app, ui, &response, view);
             if !handled {
                 camera_input(app, ui, &response, view);
             }
@@ -311,6 +312,9 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             }
             if app.tool == Some(crate::model::Tool::MakeSolid) {
                 solid_keep_picks(app, ui, &response, view);
+            }
+            if app.stage == crate::model::Stage::Align {
+                crate::ui_detail::draw_areas(app, ui, &response, view);
             }
         }
 

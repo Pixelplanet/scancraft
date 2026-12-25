@@ -17,8 +17,10 @@
 //!   `addproject:<dir>`, `metres` (the toast's metres-to-mm conversion),
 //!   `wholescene:<on|off>`, `fit`, `wait:<frames>`, `tool:<name>` (connectip, planecut (or
 //!   plane), outliers, strays, crop, downsample, isolate, reconstruct, smooth, decimate, fillholes,
-//!   makesolid, save, export, pairs, datums, scale), `closetool`, `toolapply` (the open tool's
+//!   makesolid, save, export, pairs, datums, scale, detailareas), `closetool`, `toolapply` (the open tool's
 //!   primary action),
+//!   Detail Areas: `detailarea:<x>,<y>,<z>,<radius>` (marks the scanned point nearest to it),
+//!   `detailplace:<n>` (Align Here at area n, from 1);
 //!   Plane Cut: `planefind` (Find Table), `planeoffset:<mm>`, `planetilt:<x deg>,<y deg>`,
 //!   `planeflip`, `planemargin:<mm>`, `planeisolate:<on|off>`, `planepick:<x>,<y>,<z>` (a
 //!   project-frame point, snaps the plane to the surface there), `chooseobject` (the toast's
@@ -204,6 +206,10 @@ impl Script {
                     last.push(',');
                     last.push_str(&part);
                 }
+                Some(last) if last.starts_with("detailarea:") && last.matches(',').count() < 3 => {
+                    last.push(',');
+                    last.push_str(&part);
+                }
                 Some(last) if last.starts_with("sor:") && !last.contains(',') => {
                     last.push(',');
                     last.push_str(&part);
@@ -355,6 +361,7 @@ impl Script {
                     "export" => Some(Tool::Export(app.settings.export_format)),
                     "pairs" => app.align_target().map(Tool::PointPairs),
                     "datums" => Some(Tool::Datums),
+                    "detailareas" => Some(Tool::DetailAreas),
                     "scale" => app.scale_target().map(Tool::Scale),
                     _ => None,
                 };
@@ -394,6 +401,25 @@ impl Script {
                         Some(site) => app.solid_keep.push(crate::model::SolidKeepSite { centre: site.centre.to_array(), normal: site.normal.to_array(), radius_mm: site.radius_mm }),
                         None => eprintln!("auto: no points near {c:?}"),
                     }
+                }
+            }
+            // Detail Areas: mark the scanned point nearest to "x,y,z,radius" (project frame), or
+            // place the selected pass at the nth area (1 = the first).
+            "detailarea" => {
+                let v: Vec<f32> = arg.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+                if let [x, y, z, radius] = v[..] {
+                    app.settings.detail_radius_mm = radius;
+                    let c = glam::Vec3::new(x, y, z);
+                    let hit = app.solid_picking.as_ref().and_then(|p| p.points.iter().min_by(|a, b| a.0.distance(c).total_cmp(&b.0.distance(c))).copied());
+                    match hit {
+                        Some((p, n)) => app.add_detail_area(p, n),
+                        None => eprintln!("auto: open tool:detailareas first"),
+                    }
+                }
+            }
+            "detailplace" => {
+                if let (Ok(n), Some(id)) = (arg.parse::<usize>(), app.align_target()) {
+                    app.place_in_area(id, n.saturating_sub(1));
                 }
             }
             "toolapply" => {

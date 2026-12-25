@@ -51,9 +51,11 @@ pub(crate) fn project_label(path: &std::path::Path) -> String {
 /// Passes with fewer points take no part in Align All.
 const ALIGN_ALL_MIN_POINTS: usize = 200;
 
-/// Passes placed in the project frame, as (transform, surface, isolation), optionally leaving one
-/// out.
-fn placed(app: &ScanCraftApp, except: Option<u32>) -> Vec<(Transform, PassSource, MaskCache)> {
+/// A pass in the project frame: transform, surface, isolation.
+pub(super) type Placed = (Transform, PassSource, MaskCache);
+
+/// Passes placed in the project frame, optionally leaving one out.
+fn placed(app: &ScanCraftApp, except: Option<u32>) -> Vec<Placed> {
     app.passes.iter().filter(|p| p.meta.alignment.is_placed() && Some(p.id) != except).map(|p| (p.meta.transform, p.source(), p.mask.clone())).collect()
 }
 
@@ -64,7 +66,7 @@ fn pass_input(source: &PassSource, mask: &MaskCache, whole_scene: bool) -> Resul
 
 /// The union of passes in the project frame, for aligning against. It keeps a table plane only
 /// when it is a single pass (the passes stood differently on the table).
-fn project_model(passes: &[(Transform, PassSource, MaskCache)], whole_scene: bool) -> Result<PassCloud, String> {
+pub(super) fn project_model(passes: &[Placed], whole_scene: bool) -> Result<PassCloud, String> {
     let mut model = PassCloud::default();
     for (t, source, mask) in passes {
         let moved = scancraft_align::quality::moved(&pass_input(source, mask, whole_scene)?, t);
@@ -785,6 +787,7 @@ impl ScanCraftApp {
         self.close_plane_cut();
         let Some(p) = self.passes.iter_mut().find(|p| p.id == id) else { return };
         let delta = scancraft_align::compose(&transform, &p.meta.transform.inverse());
+        let rough = p.meta.rough;
         let visible = p.layer.visible;
         p.layer = if p.layer.pending_colour.is_some() {
             // Moving a pass replaces its layer. Reissue pending colour in the new
@@ -798,6 +801,11 @@ impl ScanCraftApp {
         p.meta.transform = transform;
         p.meta.alignment = alignment;
         p.tinted = None;
+        // The areas marked on a rough scan go where it goes (with several, they stay: an area
+        // does not say which one it was marked on).
+        if rough && self.passes.iter().filter(|p| p.meta.rough).count() == 1 {
+            self.detail_areas = self.detail_areas.iter().map(|a| a.moved(&delta)).collect();
+        }
     }
 
     /// Makes pass `id` the reference without moving anything. The project frame stays where it
@@ -1347,7 +1355,7 @@ impl ScanCraftApp {
         let placements = if placements.len() > 1 { placements } else { Vec::new() };
         self.align_preview = Some(AlignPreview { pass, method, alignment, check, placements, shown: 0, layer });
         self.picking = None;
-        if matches!(self.tool, Some(Tool::PointPairs(_))) {
+        if matches!(self.tool, Some(Tool::PointPairs(_) | Tool::DetailAreas)) {
             self.tool = None;
         }
         self.selection = Some(Node::Pass(pass));
@@ -1395,11 +1403,13 @@ impl ScanCraftApp {
         // An ambiguous result or an alternative stays a guess; a clear best (or Point Pairs)
         // decides the placement and clears an earlier doubt.
         let doubt = preview_doubt(&preview);
+        let detail_done = self.finish_detail_placing(preview.pass);
         self.place_pass(preview.pass, preview.alignment.transform, AlignState::Aligned { method: preview.method, quality: Some(preview.alignment.quality), doubt, check: preview.check, wall: preview.check.and_then(|c| c.through_wall) });
         self.merged = None;
         self.invalidate_derived(&format!("{name} was aligned"));
         let next = self.passes.iter().find(|p| p.meta.alignment == AlignState::Unaligned).map(|p| p.name.clone());
         let wall_note = preview.check.and_then(|c| c.through_wall).map(|w| format!(" as the other side of a {:.1} mm wall", w.thickness_mm)).unwrap_or_default();
+        let wall_note = wall_note + &detail_done;
         match (doubt, next) {
             (Some(d), next) => {
                 let what = if d.weak_wall {
@@ -1422,6 +1432,7 @@ impl ScanCraftApp {
     }
 
     pub fn discard_preview(&mut self) {
+        self.detail_placing = None;
         if self.align_preview.take().is_some() {
             self.say(Tone::Normal, "Rejected the proposed alignment; the pass is unchanged");
         }
@@ -1500,6 +1511,7 @@ impl ScanCraftApp {
         if self.merge_blocked().is_some() {
             return;
         }
+        let rough: Vec<u32> = self.passes.iter().filter(|p| p.meta.rough).map(|p| p.id).collect();
         let inputs: Vec<(u32, String, Transform, f32, PassSource, MaskCache)> = self
             .passes
             .iter()
@@ -1514,12 +1526,12 @@ impl ScanCraftApp {
         self.clear_previews();
         self.spawn_undoable("Merging passes", "Merge", move || {
             let t0 = std::time::Instant::now();
-            let mut merge_inputs = Vec::new();
+            let (mut merge_inputs, mut rough_inputs) = (Vec::new(), Vec::new());
             let mut left_out = 0;
             // Passes the merge takes whole because their automatic isolation is not sure (Clean
             // says the same before Merge).
             let mut whole_unsure: Vec<String> = Vec::new();
-            for (_, name, t, weight, source, mask) in &inputs {
+            for (id, name, t, weight, source, mask) in &inputs {
                 let surfels = match source.surfels() {
                     Ok(s) => s,
                     Err(e) => return JobResult::Failed(e),
@@ -1539,9 +1551,9 @@ impl ScanCraftApp {
                 };
                 let m = t.to_mat4();
                 let points = surfels.into_iter().map(|(p, n, count)| (m.transform_point3(p), (t.rotation * n).normalize_or_zero(), count)).collect();
-                merge_inputs.push(MergeInput { points, weight: *weight });
+                if rough.contains(id) { &mut rough_inputs } else { &mut merge_inputs }.push(MergeInput { points, weight: *weight });
             }
-            let r = scancraft_align::merge(&merge_inputs, &config);
+            let r = scancraft_align::merge_over_rough(&merge_inputs, &rough_inputs, &config);
             if r.points.is_empty() {
                 return JobResult::Failed("The merge produced no points".into());
             }
@@ -1554,6 +1566,9 @@ impl ScanCraftApp {
                 thousands(r.outliers),
                 t0.elapsed().as_secs_f32()
             );
+            if r.replaced > 0 {
+                message.push_str(&format!(" · {} rough points replaced by detail passes", thousands(r.replaced)));
+            }
             if left_out > 0 {
                 message.push_str(&format!(" · {} table and loose points left out", thousands(left_out)));
             }
@@ -1654,6 +1669,7 @@ impl ScanCraftApp {
             "solid_keep_open": self.solid_keep.iter().map(|k| serde_json::json!({
                 "centre": k.centre, "normal": k.normal, "radius_mm": k.radius_mm
             })).collect::<Vec<_>>(),
+            "detail_areas": self.detail_areas_json(),
             "solid_close_tunnels": s.solid_close_tunnels,
             "decimate_ratio": s.decimate_ratio,
             "history": self.history_log(),
@@ -2418,6 +2434,7 @@ impl ScanCraftApp {
             self.settings.merge_outliers = v;
         }
         self.settings.whole_scene = opened.settings.get("whole_scene").and_then(|v| v.as_bool()).unwrap_or(false);
+        self.detail_areas = crate::model::DetailArea::list_from_json(opened.settings.get("processing").and_then(|p| p.get("detail_areas")));
         // Make Solid's kept-open places (absent in projects saved before them: none).
         self.solid_keep = opened
             .settings
@@ -2508,7 +2525,7 @@ impl ScanCraftApp {
         None
     }
 
-    /// Reads a PLY, OBJ or STL file as a new, unaligned pass (undoable).
+    /// Reads a PLY, OBJ or STL file, or a headset recording, as a new, unaligned pass (undoable).
     pub fn import_scan(&mut self, path: PathBuf) {
         if self.import_blocked().is_some() {
             return;
@@ -2611,6 +2628,9 @@ impl ScanCraftApp {
             markers: scan.markers,
         };
         let markers = pass.markers.len();
+        let rough = pass.meta.rough;
+        let areas = scan.areas.len();
+        self.detail_areas.extend(scan.areas);
         let name = pass.name.clone();
         self.append_passes(vec![pass]);
         self.selection = Some(Node::Pass(id));
@@ -2620,12 +2640,23 @@ impl ScanCraftApp {
             scancraft_io::NormalSource::Estimated => "normals estimated",
             scancraft_io::NormalSource::None => "no normals",
         };
+        let mut source = scan.recording.as_deref().unwrap_or(normals).to_string();
+        if areas > 0 {
+            source.push_str(&format!(", {areas} detail area{}", if areas == 1 { "" } else { "s" }));
+        }
+        let next = if rough {
+            "on the Align tab, mark the Detail Areas to scan closely"
+        } else if self.detail_areas.iter().any(|a| !a.done) {
+            "clean it, then Align Here in Detail Areas"
+        } else {
+            "clean it, then Align All"
+        };
         let (tone, marker_note) = match &scan.marker_file {
             None => (Tone::Success, String::new()),
             Some((file, None)) => (Tone::Success, format!(", {markers} marker{} from {file}", if markers == 1 { "" } else { "s" })),
             Some((file, Some(e))) => (Tone::Warning, format!("; its {file} could not be read, so it has no markers ({e})")),
         };
-        self.say(tone, format!("Imported {name} · {} points, {normals}{marker_note}. Next: clean it, then Align All", thousands(points)));
+        self.say(tone, format!("Imported {name} · {} points, {source}{marker_note}. Next: {next}", thousands(points)));
         let no_markers = match &scan.marker_file {
             Some((file, Some(_))) => Some(format!("{name} was imported without markers: its {file} could not be read")),
             _ => None,
@@ -2699,6 +2730,9 @@ impl ScanCraftApp {
         let cleared = self.solid_keep.len();
         self.solid_keep.clear();
         self.solid_picking = None;
+        if self.passes.iter().any(|p| p.id == id && p.meta.rough) {
+            self.detail_areas.clear();
+        }
         self.invalidate_derived(&format!("{name} was scaled"));
         self.framed_radius = 0.0;
         self.fit_view();

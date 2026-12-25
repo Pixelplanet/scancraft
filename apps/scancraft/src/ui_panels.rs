@@ -749,6 +749,7 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
                         Tool::Export(_) => "Export",
                         Tool::PointPairs(_) => "Align",
                         Tool::AiSegment => "Keep object",
+                        Tool::DetailAreas => "Done",
                         _ => "Apply",
                     };
                     kit::Actions {
@@ -762,7 +763,7 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
                             .or(plane_why)
                             .or(proposal_why)
                             .or(no_ai_object.then_some("Click a keyframe and run Propagate all first")),
-                        cancel: Some("Cancel"),
+                        cancel: (tool != Tool::DetailAreas).then_some("Cancel"),
                         ..Default::default()
                     }
                 } else {
@@ -1089,6 +1090,7 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
         Tool::PointPairs(id) => pairs_form(app, ui, id),
         Tool::Datums => crate::ui_orient::datums_form(app, ui),
         Tool::Scale(id) => crate::ui_orient::scale_form(app, ui, id),
+        Tool::DetailAreas => crate::ui_detail::areas_form(app, ui),
         Tool::IsolateObject => isolate_form(app, ui),
         Tool::AiSegment => crate::ui_ai::ai_segment_form(app, ui),
         Tool::SaveProject => save_project_form(app, ui),
@@ -2039,8 +2041,11 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         kit::row(ui, "Method", |ui| kit::value_text(ui, method, false));
         quality_rows(ui, &q, verdict);
         if let Some(c) = check {
-            let both = both_ways_text(&c);
-            kit::row(ui, "Both ways", |ui| kit::value_text(ui, &both, !c.consistent));
+            // A detail scan is placed at its marked area without feature runs either way.
+            if c.runs > 0 {
+                let both = both_ways_text(&c);
+                kit::row(ui, "Both ways", |ui| kit::value_text(ui, &both, !c.consistent));
+            }
             let symmetry = (preview.placements.len() > 1).then(|| preview.placements[preview.shown.min(preview.placements.len() - 1)].symmetry).flatten();
             if let Some(w) = c.through_wall {
                 // The feature runs found nothing to agree with: the wall search did.
@@ -2053,7 +2058,7 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     c.runs,
                     alignment::placement_how(symmetry, None)
                 ));
-            } else {
+            } else if c.runs > 0 {
                 kit::row(ui, "Runs", |ui| kit::value_text(ui, &format!("{} of {} agree", c.agreeing, c.runs), true));
             }
             if c.reverse.contradicted() {

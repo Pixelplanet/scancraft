@@ -51,6 +51,7 @@ mod single_instance;
 mod storage;
 mod stream_status;
 mod ui_ai;
+mod ui_detail;
 mod ui_dock;
 mod ui_history;
 mod ui_marker_maps;

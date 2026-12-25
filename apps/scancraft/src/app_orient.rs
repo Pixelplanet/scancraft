@@ -223,6 +223,7 @@ impl ScanCraftApp {
         self.record(self.snapshot(label));
         self.clear_previews();
         let placed: Vec<(u32, Transform, AlignState)> = self.passes.iter().filter(|p| p.meta.alignment.is_placed()).map(|p| (p.id, p.meta.transform, p.meta.alignment)).collect();
+        let areas = self.detail_areas.iter().map(|a| a.moved(&t)).collect();
         for (id, old, state) in placed {
             self.place_pass(id, compose(&t, &old), state);
         }
@@ -264,6 +265,7 @@ impl ScanCraftApp {
                 radius_mm: s.radius_mm,
             })
             .collect();
+        self.detail_areas = areas;
         // Picking state in the old frame no longer holds (as invalidate_results does for the
         // Isolate Object and AI Segment tools).
         self.solid_picking = None;

@@ -6920,6 +6920,7 @@ dependencies = [
  "scancraft-driver",
  "scancraft-driver-revopoint",
  "scancraft-fusion",
+ "scancraft-headset",
  "scancraft-io",
  "scancraft-laser",
  "scancraft-markers",
@@ -7054,6 +7055,17 @@ dependencies = [
  "scancraft-core",
  "scancraft-io",
  "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "scancraft-headset"
+version = "0.4.0"
+dependencies = [
+ "glam 0.29.3",
+ "rayon",
+ "scancraft-core",
+ "scancraft-io",
  "thiserror 2.0.21",
 ]
 

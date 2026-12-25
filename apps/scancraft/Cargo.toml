@@ -19,6 +19,7 @@ scancraft-markers.workspace = true
 scancraft-laser.workspace = true
 async-trait.workspace = true
 scancraft-fusion.workspace = true
+scancraft-headset.workspace = true
 scancraft-mesh.workspace = true
 scancraft-segment.workspace = true
 scancraft-io.workspace = true

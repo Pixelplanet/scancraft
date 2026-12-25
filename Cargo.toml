@@ -9,6 +9,7 @@ members = [
     "crates/scancraft-ui",
     "crates/scancraft-slam",
     "crates/scancraft-fusion",
+    "crates/scancraft-headset",
     "crates/scancraft-mesh",
     "crates/scancraft-io",
     "crates/scancraft-pipeline",
@@ -41,6 +42,7 @@ scancraft-render = { path = "crates/scancraft-render" }
 scancraft-ui = { path = "crates/scancraft-ui" }
 scancraft-slam = { path = "crates/scancraft-slam" }
 scancraft-fusion = { path = "crates/scancraft-fusion" }
+scancraft-headset = { path = "crates/scancraft-headset" }
 scancraft-mesh = { path = "crates/scancraft-mesh" }
 scancraft-io = { path = "crates/scancraft-io" }
 scancraft-pipeline = { path = "crates/scancraft-pipeline" }

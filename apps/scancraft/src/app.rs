@@ -29,6 +29,9 @@ mod orient_ops;
 pub(crate) use orient_ops::with_real_normals;
 #[path = "app_project.rs"]
 pub(crate) mod project_ops;
+#[path = "app_detail.rs"]
+mod detail_ops;
+pub use detail_ops::DETAIL_RADIUS_MM;
 #[path = "app_tabs.rs"]
 mod tab_ops;
 #[path = "app_marker_maps.rs"]
@@ -181,6 +184,8 @@ pub struct Settings {
     pub solid_sharp_top: bool,
     /// Make Solid: radius of a new kept-open marker (mm); 0 = estimated from the scan's hole.
     pub solid_keep_radius_mm: f32,
+    /// Detail Areas: radius of a new area.
+    pub detail_radius_mm: f32,
     /// Make Solid: cut and cap narrow tunnels through regions the scan never saw (the rim lip
     /// between two measured sheets). On the real Revo shell it takes the solid from genus 10 to 4
     /// in about 5-7 s. Off by default (user decision 2026-12-03): it also closes real
@@ -244,6 +249,7 @@ impl Default for Settings {
             solid_remove_markers: true,
             solid_sharp_top: false,
             solid_keep_radius_mm: 0.0,
+            detail_radius_mm: 40.0,
             solid_close_tunnels: false,
             decimate_ratio: 0.5,
             export_path: "scan.ply".to_string(),
@@ -892,6 +898,15 @@ pub struct ScanCraftApp {
     /// clicks on while its card is open.
     pub solid_keep: Vec<crate::model::SolidKeepSite>,
     pub solid_picking: Option<crate::model::SolidPicking>,
+    /// The areas marked for a detail scan, and the (pass, area) of a proposed placement there.
+    pub detail_areas: Vec<crate::model::DetailArea>,
+    pub detail_placing: Option<(u32, usize)>,
+    /// Detail Areas: the area being painted while the button is down, and whether a drag on the
+    /// scan paints (else it turns the view).
+    pub detail_stroke: Option<usize>,
+    pub detail_paint: bool,
+    /// The outlines drawn last, with the spots each was made from.
+    pub detail_outlines: Vec<(Vec<DetailSpot>, Vec<[glam::Vec3; 2]>)>,
     /// The Plane Cut tool's plane while its card is open (`None` while the table is searched).
     pub plane_cut: Option<crate::plane_cut::PlaneCutState>,
     /// The shown targets the last "Finding the table" job was started for.
@@ -1287,6 +1302,11 @@ impl ScanCraftApp {
             object_picking: None,
             solid_keep: Vec::new(),
             solid_picking: None,
+            detail_areas: Vec::new(),
+            detail_placing: None,
+            detail_stroke: None,
+            detail_paint: true,
+            detail_outlines: Vec::new(),
             plane_cut: None,
             plane_cut_started: None,
             revealed_by_undo: (false, Vec::new()),
@@ -1606,6 +1626,7 @@ impl ScanCraftApp {
         self.align_preview = None;
         self.poses_preview = None;
         self.orient_preview = None;
+        self.detail_placing = None;
     }
 
     pub fn folded(&self, key: &str, default_open: bool) -> bool {
@@ -3607,6 +3628,7 @@ impl ScanCraftApp {
                 })
                 .collect(),
             solid_keep: self.solid_keep.clone(),
+            detail_areas: self.detail_areas.clone(),
             label: label.to_string(),
             at: std::time::SystemTime::now(),
             #[cfg(test)]
@@ -3656,6 +3678,8 @@ impl ScanCraftApp {
         // The kept-open places belong to the restored state (an orientation step moves them
         // with the frame).
         self.solid_keep = s.solid_keep;
+        self.detail_areas = s.detail_areas;
+        self.detail_stroke = None;
         if matches!(self.tool, Some(Tool::IsolateObject | Tool::AiSegment | Tool::Datums | Tool::Scale(_) | Tool::PlaneCut)) {
             self.tool = None;
         }
@@ -4075,6 +4099,7 @@ impl ScanCraftApp {
         self.solid_offsets = None;
         self.solid_picking = None;
         self.solid_keep.clear();
+        self.detail_areas.clear();
         self.selection = None;
         self.framed_radius = 0.0;
         self.say(Tone::Normal, "Cleared all scan data");
@@ -4132,6 +4157,7 @@ impl ScanCraftApp {
             Tool::PointPairs(id) => self.pairs_blocked(id),
             Tool::Datums => self.datums_blocked(),
             Tool::Scale(id) => self.scale_blocked(Some(id)),
+            Tool::DetailAreas => self.detail_areas_blocked(),
             Tool::SaveProject => (!self.has_geometry()).then_some("Nothing to save yet"),
             Tool::Export(f) => {
                 if f.needs_mesh() {
@@ -4177,7 +4203,7 @@ impl ScanCraftApp {
                 return;
             }
         }
-        if tool == Tool::MakeSolid {
+        if matches!(tool, Tool::MakeSolid | Tool::DetailAreas) {
             self.start_solid_picking();
         }
         if tool != Tool::IsolateObject && !tool.is_file() {
@@ -4197,7 +4223,7 @@ impl ScanCraftApp {
         if !matches!(tool, Tool::Scale(_)) && !tool.is_file() {
             self.scale_picking = None;
         }
-        if tool != Tool::MakeSolid && !tool.is_file() {
+        if !matches!(tool, Tool::MakeSolid | Tool::DetailAreas) && !tool.is_file() {
             self.solid_picking = None;
         }
         if tool == Tool::SaveProject {
@@ -5287,6 +5313,11 @@ impl ScanCraftApp {
             }
             Tool::Scale(id) => {
                 self.apply_scale(id);
+                return;
+            }
+            // The areas are kept as they are marked: the footer only closes the card.
+            Tool::DetailAreas => {
+                self.close_tool();
                 return;
             }
             Tool::SaveProject => {
@@ -11437,6 +11468,195 @@ mod tests {
         let state = pass_state(&app, 2);
         assert!(state.quality().unwrap().weak, "Refine All keeps the weak flag: {state:?}");
         assert_eq!(state.verdict(), Some(Verdict::Fair), "a weakly held pass is never Good again: {state:?}");
+    }
+
+    /// A 240 mm table with an L-shaped block on it, a point every `pitch` mm.
+    fn table_with_l_block(pitch: f32) -> Vec<Point3D> {
+        let inside = |x: f32, y: f32| (0.0..80.0).contains(&x) && (0.0..30.0).contains(&y) || (0.0..30.0).contains(&x) && (0.0..60.0).contains(&y);
+        let point = |p: Vec3, n: Vec3| Point3D::new(p.to_array()).with_normal(n.to_array());
+        let steps = |length: f32| (0..(length / pitch) as i32).map(move |i| i as f32 * pitch);
+        let mut out = Vec::new();
+        for x in steps(240.0) {
+            for y in steps(240.0) {
+                let (x, y) = (x - 120.0, y - 120.0);
+                out.push(point(Vec3::new(x, y, if inside(x, y) { 40.0 } else { 0.0 }), Vec3::Z));
+            }
+        }
+        for (from, along, length, outward) in [
+            (Vec3::ZERO, Vec3::X, 80.0, Vec3::NEG_Y),
+            (Vec3::ZERO, Vec3::Y, 60.0, Vec3::NEG_X),
+            (Vec3::X * 80.0, Vec3::Y, 30.0, Vec3::X),
+            (Vec3::new(30.0, 30.0, 0.0), Vec3::X, 50.0, Vec3::Y),
+            (Vec3::new(30.0, 30.0, 0.0), Vec3::Y, 30.0, Vec3::X),
+            (Vec3::Y * 60.0, Vec3::X, 30.0, Vec3::Y),
+        ] {
+            for a in steps(length) {
+                for z in steps(40.0) {
+                    out.push(point(from + along * a + Vec3::Z * z, outward));
+                }
+            }
+        }
+        out
+    }
+
+    /// The whole way of a headset scan: imported as a rough pass, an area marked on it, a detail
+    /// scan placed there, merged over it, saved and opened again.
+    #[test]
+    fn a_detail_scan_is_placed_at_its_marked_area_on_a_headset_scan() {
+        let dir = temp_dir("detail-areas");
+        // As the headset app writes it: a comment in the PLY header says where it is from.
+        let rough_file = dir.join("surface-1.ply");
+        scancraft_io::save_ply_binary(&PointCloud::from_points(table_with_l_block(4.0)), &rough_file).unwrap();
+        let mut bytes = std::fs::read(&rough_file).unwrap();
+        let at = bytes.windows(8).position(|w| w == b"element ").unwrap();
+        bytes.splice(at..at, *b"comment steamframe-scanner 1\n");
+        std::fs::write(&rough_file, bytes).unwrap();
+        // The detail scan: the block's inner corner, in a frame of its own.
+        let truth = rt(glam::Quat::from_euler(glam::EulerRot::XYZ, 2.0, -0.7, 1.1), Vec3::new(310.0, -40.0, 95.0));
+        let corner = Vec3::new(30.0, 30.0, 20.0);
+        let detail: Vec<Point3D> = table_with_l_block(0.8).into_iter().filter(|p| Vec3::from(p.position).distance(corner) < 45.0).collect();
+        let detail_file = dir.join("corner.ply");
+        scancraft_io::save_ply_binary(&PointCloud::from_points(crate::project::place(detail, &truth.inverse())), &detail_file).unwrap();
+
+        let mut app = app();
+        app.settings.whole_scene = true;
+        assert!(app.tool_blocked(Tool::DetailAreas).is_some_and(|why| why.contains("headset scan")));
+        app.import_scan(rough_file);
+        finish_job(&mut app);
+        assert!(app.passes[0].meta.rough && app.passes[0].meta.weight < 1.0, "{}", app.status);
+        assert_eq!(app.passes[0].meta.alignment, AlignState::Reference);
+        app.open_tool(Tool::DetailAreas);
+        assert_eq!((app.tool, app.stage), (Some(Tool::DetailAreas), Stage::Align));
+        app.settings.detail_radius_mm = 45.0;
+        app.add_detail_area(Vec3::new(30.0, 30.0, 40.0), Vec3::Z);
+        app.add_detail_area(Vec3::new(-60.0, -60.0, 0.0), Vec3::Z);
+        assert!(app.detail_place_blocked().is_some(), "no detail scan yet");
+
+        app.import_scan(detail_file);
+        finish_job(&mut app);
+        assert!(!app.passes[1].meta.rough);
+        app.open_tool(Tool::DetailAreas);
+        app.place_in_area(app.detail_target().unwrap(), 0);
+        finish_job(&mut app);
+        let preview = app.align_preview.as_ref().unwrap_or_else(|| panic!("{}", app.status));
+        assert!(preview.placements.is_empty() && preview.check.is_none(), "one clear placement: {}", app.status);
+        assert_eq!(app.tool, None, "the proposal's card is shown");
+        assert_eq!(alignment::checked_verdict(&preview.alignment.quality, None), Verdict::Good, "{:?}", preview.alignment.quality);
+        app.accept_preview();
+        assert!(app.status.contains("at area 1 (1 left)"), "{}", app.status);
+        assert_eq!(app.detail_areas.iter().map(|a| a.done).collect::<Vec<_>>(), [true, false]);
+        let placed = app.passes[1].meta.transform;
+        let off = placed.transform_point3(truth.inverse().transform_point3(corner)).distance(corner);
+        assert!(off < 1.0, "{off} mm from the truth");
+
+        app.merge_passes();
+        finish_job(&mut app);
+        let merged = app.merged.as_ref().unwrap_or_else(|| panic!("{}", app.status));
+        assert!(app.status.contains("rough points replaced"), "{}", app.status);
+        let near = |p: Vec3, r: f32| merged.layer.cloud.points.iter().filter(|q| Vec3::from(q.position).distance(p) < r).count();
+        assert!(near(Vec3::new(20.0, 20.0, 40.0), 10.0) > 300, "the detail pass at the area");
+        assert!((10..60).contains(&near(Vec3::new(-60.0, 0.0, 0.0), 10.0)), "the rough pass elsewhere");
+
+        let project = dir.join("detail.scancraft");
+        app.save_project(project.clone());
+        finish_job(&mut app);
+        let saved = app.detail_areas.clone();
+        // Undo takes the placement and its tick back; the areas move with the project frame.
+        app.undo();
+        app.undo();
+        assert_eq!(app.detail_areas.iter().filter(|a| a.done).count(), 0);
+        assert_eq!(app.passes[1].meta.alignment, AlignState::Unaligned);
+        app.move_project_frame(rt(glam::Quat::IDENTITY, Vec3::X * 10.0), "Move");
+        assert_eq!(app.detail_areas[0].spots[0].centre, Vec3::new(40.0, 30.0, 40.0));
+        drop(app);
+        let mut reopened = self::app();
+        reopened.open_project(project);
+        finish_job(&mut reopened);
+        assert_eq!(reopened.detail_areas, saved, "{}", reopened.status);
+        assert_eq!(reopened.passes.iter().map(|p| p.meta.rough).collect::<Vec<_>>(), [true, false]);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_painted_area_has_the_shape_of_the_stroke() {
+        let mut app = app();
+        app.settings.detail_radius_mm = 10.0;
+        // An L of two strokes: the second starts inside the first and goes on with it.
+        app.start_detail_stroke(Vec3::ZERO, Vec3::Z);
+        (1..=100).for_each(|x| app.paint_detail(Vec3::X * x as f32, Vec3::Z));
+        app.start_detail_stroke(Vec3::X * 95.0, Vec3::Z);
+        (1..=60).for_each(|y| app.paint_detail(Vec3::new(95.0, y as f32, 0.0), Vec3::Z));
+        app.detail_stroke = None;
+        assert_eq!(app.detail_areas.len(), 1);
+        let area = app.detail_areas[0].clone();
+        assert!((30..45).contains(&area.spots.len()), "{} dabs", area.spots.len());
+        assert!(area.covers(Vec3::X * 50.0) && area.covers(Vec3::new(95.0, 60.0, 0.0)));
+        assert!(!area.covers(Vec3::new(40.0, 40.0, 0.0)), "the inside of the L is not marked");
+        let (centre, radius) = area.bounds();
+        assert!(area.spots.iter().all(|s| s.centre.distance(centre) + s.radius_mm <= radius + 1e-3) && radius < 75.0);
+        // The outline: closed round the L, with nothing drawn inside it.
+        let outline = area.outline();
+        assert!(outline.len() > 60 && outline.iter().all(|[a, b]| !area.spots.iter().any(|s| s.centre.distance((*a + *b) / 2.0) < 9.8)));
+        // A done area is not painted on, and a stroke elsewhere starts another one.
+        app.set_detail_area_done(0, true);
+        app.add_detail_area(Vec3::ZERO, Vec3::Z);
+        assert_eq!(app.detail_areas.iter().map(|a| a.spots.len()).collect::<Vec<_>>(), [area.spots.len(), 1]);
+    }
+
+    #[test]
+    fn areas_painted_in_the_headset_come_with_its_scan_and_move_with_it() {
+        let dir = temp_dir("headset-areas");
+        let write_scan = |name: &str| {
+            let file = dir.join(name);
+            scancraft_io::save_ply_binary(&PointCloud::from_points(table_with_l_block(4.0)), &file).unwrap();
+            let mut bytes = std::fs::read(&file).unwrap();
+            let at = bytes.windows(8).position(|w| w == b"element ").unwrap();
+            bytes.splice(at..at, *b"comment steamframe-scanner 1\n");
+            std::fs::write(&file, bytes).unwrap();
+            file
+        };
+        let scan = write_scan("surface-1.ply");
+        let spots = r#"[{"centre":[30,30,40],"normal":[0,0,1],"radius_mm":20},{"centre":[40,30,40],"normal":[0,0,2],"radius_mm":20},{"centre":[1,2],"normal":[0,0,1],"radius_mm":20}]"#;
+        let json = format!(r#"{{"format":"steamframe-areas","version":1,"units":"millimetres","axes":"Z up","areas":[{{"name":"Handle","spots":{spots}}},{{"spots":[]}}]}}"#);
+        std::fs::write(dir.join("surface-1.areas.json"), json).unwrap();
+        let mut app = app();
+        app.import_scan(scan);
+        finish_job(&mut app);
+        assert!(app.status.contains("1 detail area"), "{}", app.status);
+        assert_eq!((app.detail_areas.len(), app.detail_areas[0].name.as_str(), app.detail_areas[0].spots.len()), (1, "Handle", 2), "the broken spot and the empty area are left out");
+        assert_eq!(app.detail_areas[0].spots[1].normal, Vec3::Z);
+        // The rough scan is placed anew: its areas go with it.
+        app.place_pass(1, rt(glam::Quat::IDENTITY, Vec3::Y * 5.0), AlignState::Reference);
+        assert_eq!(app.detail_areas[0].spots[0].centre, Vec3::new(30.0, 35.0, 40.0));
+        // An areas file that cannot be read is an error, not a silent loss.
+        let other = write_scan("surface-2.ply");
+        std::fs::write(dir.join("surface-2.areas.json"), "{").unwrap();
+        app.import_scan(other);
+        finish_job(&mut app);
+        assert_eq!((app.tone, app.passes.len()), (Tone::Error, 1), "{}", app.status);
+        assert!(app.status.contains("surface-2.areas.json"), "{}", app.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_placement_at_a_flat_area_is_offered_as_a_guess() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_with_l_block(4.0), Transform::default());
+        app.passes[0].meta.rough = true;
+        let flat: Vec<Point3D> = table_with_l_block(0.8).into_iter().filter(|p| Vec3::from(p.position).distance(Vec3::new(-60.0, -60.0, 0.0)) < 35.0).collect();
+        add_fixed_pass(&mut app, 2, flat, Transform::default());
+        app.passes[1].meta.alignment = AlignState::Unaligned;
+        app.add_detail_area(Vec3::new(-60.0, -60.0, 0.0), Vec3::Z);
+        app.place_in_area(2, 0);
+        finish_job(&mut app);
+        let preview = app.align_preview.as_ref().unwrap_or_else(|| panic!("{}", app.status));
+        assert!((2..=alignment::MAX_PLACEMENTS).contains(&preview.placements.len()));
+        assert_ne!(app.tone, Tone::Success, "{}", app.status);
+        // Rejected: the area stays to be scanned, and a later alignment does not tick it off.
+        app.discard_preview();
+        assert_eq!(app.finish_detail_placing(2), "");
+        assert!(!app.detail_areas[0].done);
     }
 
     #[test]

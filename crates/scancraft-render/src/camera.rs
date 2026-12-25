@@ -51,7 +51,9 @@ impl Default for Camera {
             aspect_ratio: 16.0 / 9.0,
             fov_y_rad: 45.0f32.to_radians(),
             z_near: 5.0,
-            z_far: 5000.0,
+            // Room scans are viewed from 10 m and more. The far plane costs no depth precision:
+            // the near one decides that.
+            z_far: 100_000.0,
         }
     }
 }
@@ -115,7 +117,7 @@ impl Camera {
     pub fn zoom(&mut self, factor: f32) {
         let offset = self.eye - self.target;
         let new_offset = offset * factor;
-        if new_offset.length() > 20.0 && new_offset.length() < 5000.0 {
+        if new_offset.length() > 20.0 && new_offset.length() < 50_000.0 {
             self.eye = self.target + new_offset;
         }
     }
@@ -264,6 +266,23 @@ mod tests {
         // Default free view: identical to the plain projection.
         cam.free = FreeView::default();
         assert_eq!(cam.view_projection(), plain);
+    }
+
+    /// A room scan fits in the view, is not cut off behind, and can be zoomed.
+    #[test]
+    fn a_room_is_shown_whole_and_can_be_zoomed() {
+        let mut cam = Camera::default();
+        let bbox = BoundingBox::from_arrays([-5000.0, -4000.0, 0.0], [5000.0, 4000.0, 3000.0]);
+        cam.fit_bounding_box(&bbox);
+        let vp = cam.view_projection();
+        for i in 0..8 {
+            let corner = Vec3::new([-5000.0, 5000.0][i & 1], [-4000.0, 4000.0][i >> 1 & 1], [0.0, 3000.0][i >> 2]);
+            let n = vp.project_point3(corner);
+            assert!(n.abs().max_element() <= 1.0 && n.z >= 0.0, "{corner}: {n}");
+        }
+        let far = cam.eye.distance(cam.target);
+        cam.zoom(0.9);
+        assert!((cam.eye.distance(cam.target) / far - 0.9).abs() < 1e-3);
     }
 
     /// Fit keeps the geometry inside a free part that is narrower than tall.

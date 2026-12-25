@@ -32,6 +32,8 @@ A disabled button, ribbon button or menu entry always says why in its tooltip.
 | **Scan** | The activity and the Scan stage; the scanner; a scan *file* from outside ("Import Scan… adds a scan file as a new pass"). | |
 | **Capture** | Recording frames into a pass: the ribbon's **Start** / **Stop**, "Stop the capture first". | "scanning", "recording" |
 | **Frame** | One stored keyframe of a pass. | |
+| **Rough scan** | A pass imported from a headset recording or its exported surface: the whole thing, millimetres off. | "macro scan", "base scan" |
+| **Detail area** | A place marked on a rough scan (**Detail Areas**, Align stage) that needs a **detail scan** with a real scanner; **Align Here** places that pass at the mark ("Area 2 · 80 mm across", "Area 2 · done"). | "ROI", "bookmark", "patch" |
 | **Merged model** | The point cloud Merge makes from the included passes. | "merge result", "project model" (that is what a pass is aligned onto) |
 | **Mesh** | The triangle surface from Reconstruct or Make Solid. | "model", "surface" as a noun for the result |
 | **Flat surface** | A planar patch of the scan the plane can be put on: the table, a turntable's top, or a face of the object ("Lowest flat surface found", "A flat surface was found, but it is no table"). | "plane" for the patch itself (the plane is what Plane Cut places), "face" alone |
