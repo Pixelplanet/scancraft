@@ -1260,7 +1260,8 @@ pub fn fit_all_pairs(
     }
 
     // Rival check on at most `max_rival_checks` (60) loops: those with the fewest matches and
-    // one in five of the others.
+    // one in five of the others. If any sampled loop is rejected as a rival, check all remaining
+    // loops as well so unchecked rivals cannot leak through.
     if s.check_rival && !loops.is_empty() {
         let mut check_mask = vec![false; loops.len()];
         if loops.len() <= s.max_rival_checks {
@@ -1285,7 +1286,7 @@ pub fn fit_all_pairs(
                 }
             }
         }
-        let ratios: Vec<Result<Option<f64>, Cancelled>> = (0..loops.len())
+        let mut ratios: Vec<Option<f64>> = (0..loops.len())
             .into_par_iter()
             .map(|i| {
                 if cancel.load(Ordering::Relaxed) {
@@ -1296,10 +1297,31 @@ pub fn fit_all_pairs(
                 }
                 Ok(Some(rival_ratio_for(views, &loops[i], s)))
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
+        let any_rival = ratios
+            .iter()
+            .any(|r| r.is_some_and(|x| x > s.max_rival_ratio));
+        if any_rival && loops.len() > s.max_rival_checks {
+            let rest: Vec<Option<f64>> = (0..loops.len())
+                .into_par_iter()
+                .map(|i| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(Cancelled);
+                    }
+                    if check_mask[i] {
+                        return Ok(None);
+                    }
+                    Ok(Some(rival_ratio_for(views, &loops[i], s)))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            for (dst, src) in ratios.iter_mut().zip(rest) {
+                if src.is_some() {
+                    *dst = src;
+                }
+            }
+        }
         let mut kept_loops = Vec::with_capacity(loops.len());
-        for (mut lp, r) in loops.into_iter().zip(ratios) {
-            let ratio = r?;
+        for (mut lp, ratio) in loops.into_iter().zip(ratios) {
             lp.rival_ratio = ratio;
             if ratio.is_none_or(|x| x <= s.max_rival_ratio) {
                 kept_loops.push(lp);
