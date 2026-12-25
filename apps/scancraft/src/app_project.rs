@@ -2947,14 +2947,29 @@ impl ScanCraftApp {
             layer.visible = lp.stored.visible;
             self.passes.push(loaded_pass(lp, layer));
         }
-        // A project without a reference (e.g. edited by hand) gets the first pass.
+        // A project without a reference (e.g. edited by hand) gets a placed pass, preferring one
+        // that carries no warning: promoting a marked one would drop its marks, and a shown
+        // warning must not vanish silently (Delete Pass and Make Reference say what the new
+        // frame rests on).
         if !self.passes.iter().any(|p| p.meta.alignment == AlignState::Reference) {
-            match self.passes.iter().find(|p| p.meta.alignment.is_placed()).map(|p| p.id) {
+            match self
+                .passes
+                .iter()
+                .find(|p| p.meta.alignment.is_placed() && Self::warning_items(p.meta.alignment).is_empty())
+                .or_else(|| self.passes.iter().find(|p| p.meta.alignment.is_placed()))
+                .map(|p| p.id)
+            {
                 Some(id) => {
                     // No old reference exists here by definition, so a carried warning has no one
-                    // to move to: the new frame rests on it. Made Reference and Delete Pass say
-                    // so in the status; this path does not yet.
-                    let _ = self.rebase_project(id);
+                    // to move to: the new frame rests on it, and the status says so.
+                    let dropped = self.rebase_project(id);
+                    if !dropped.is_empty() {
+                        let notice = format!("{} is the reference now · the new frame rests on its {}", self.pass_name(id), Self::join_words(&dropped));
+                        opened.notice = Some(match opened.notice.take() {
+                            Some(n) => format!("{n} · {notice}"),
+                            None => notice,
+                        });
+                    }
                 }
                 // (The reference may be a pass that could not be read: it keeps its place.)
                 None if opened.unread.passes.iter().any(|r| r.alignment.status != "unaligned") => {}

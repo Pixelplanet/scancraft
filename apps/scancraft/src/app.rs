@@ -13023,6 +13023,47 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A project saved without a reference pass (edited by hand) gets one on open, as Delete Pass
+    /// and Make Reference do: a placed pass that carries no warning is preferred, and when every
+    /// placed pass carries one the status says what the new frame rests on, with the warning tone.
+    #[test]
+    fn opening_a_project_without_a_reference_keeps_a_carried_warning() {
+        let contested = crate::project::PlacementDoubt { ratio: None, alternative: false, weak_wall: false, by_hand: false, contested: true, uncertain_pair: false };
+        for clean_exists in [true, false] {
+            let dir = temp_dir(if clean_exists { "open-reference-clean" } else { "open-reference-marked" });
+            let project = dir.join("project");
+            {
+                let mut app = app();
+                let pts = table_and_block();
+                add_fixed_pass(&mut app, 1, pts.clone(), Transform::default());
+                add_fixed_pass(&mut app, 2, pts, Transform::default());
+                // No pass is the reference any more: Scan 1 was demoted by hand and carries a
+                // doubt; Scan 2 is placed, clean when one exists, weakly held otherwise.
+                app.passes.iter_mut().find(|p| p.id == 1).unwrap().meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(good_fit()), doubt: Some(contested), check: None, wall: None };
+                let second = if clean_exists { good_fit() } else { Quality { weak: true, ..good_fit() } };
+                app.passes.iter_mut().find(|p| p.id == 2).unwrap().meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(second), doubt: None, check: None, wall: None };
+                app.save_project(project.clone());
+                wait_for_jobs(&mut app, Duration::from_secs(60));
+                release(&mut app);
+            }
+            let mut back = self::app();
+            back.open_project(project.clone());
+            wait_for_jobs(&mut back, Duration::from_secs(60));
+            if clean_exists {
+                assert_eq!(back.reference_pass(), Some(2), "a pass that carries no warning is preferred over the marked first one: {}", back.status);
+                assert_eq!(pass_state(&back, 1).doubt(), Some(contested), "the doubt survived on Scan 1: {:?}", pass_state(&back, 1));
+                assert!(!back.status.contains("rests on"), "nothing was dropped: {}", back.status);
+            } else {
+                assert_eq!(back.reference_pass(), Some(1), "the first placed pass takes over the frame");
+                assert!(back.status.contains("Scan 1 is the reference now"), "the status names the new reference: {}", back.status);
+                assert!(back.status.contains("the new frame rests on its placement warning"), "the status names what the frame rests on: {}", back.status);
+                assert_eq!(back.tone, Tone::Warning, "{}", back.status);
+            }
+            release(&mut back);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// A direction check that a seeded reverse ICP confirmed: the unseeded runs disagree.
     fn reverse_icp_check() -> AlignCheck {
         AlignCheck {
