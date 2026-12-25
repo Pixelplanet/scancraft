@@ -1915,6 +1915,8 @@ fn boxes(frames: u64) -> SceneSpec {
 struct Verdicts {
     lost: usize,
     followed: usize,
+    /// Frames shown at a pose the motion did not lead to, waiting for the next frame to confirm.
+    tentative: usize,
     fused: usize,
     fused_wrong: usize,
     tracked_wrong: usize,
@@ -1922,14 +1924,40 @@ struct Verdicts {
     lost_at_end: usize,
     worst_fused_mm: f32,
     worst_fused_deg: f32,
+    /// Median `slam.register` ms of the lost frames (NaN without any).
+    lost_register_ms: f32,
+    /// Slowest tenth of `slam.register` ms of the lost frames (NaN without any).
+    lost_register_p90_ms: f32,
+    /// Median `slam.register` ms of the tracked frames (NaN without any).
+    tracked_register_ms: f32,
+    /// Slowest tenth of `slam.register` ms of the tracked frames (NaN without any).
+    tracked_register_p90_ms: f32,
+}
+
+fn percentile(v: &mut Vec<f32>, q: f32) -> f32 {
+    if v.is_empty() {
+        return f32::NAN;
+    }
+    v.sort_by(f32::total_cmp);
+    v[((v.len() - 1) as f32 * q).round() as usize]
 }
 
 fn verdicts(run: &SceneRun) -> Verdicts {
     let mut v = Verdicts { lost_at_end: run.recs.iter().rev().take_while(|r| r.lost).count(), ..Verdicts::default() };
     let Some(first) = run.recs.iter().find(|r| r.tracked()).copied() else { return v };
+    let mut lost_ms: Vec<f32> = Vec::new();
+    let mut tracked_ms: Vec<f32> = Vec::new();
     for r in &run.recs {
         v.lost += r.lost as usize;
+        // `followed` keeps its old meaning (Followed | Tentative) so `cg_probe` output stays
+        // comparable with earlier baselines; `tentative` breaks the Tentative ones out.
         v.followed += (matches!(r.verdict, Some(JointVerdict::Followed | JointVerdict::Tentative)) && r.tracked()) as usize;
+        v.tentative += (r.verdict == Some(JointVerdict::Tentative) && r.tracked()) as usize;
+        if r.lost {
+            lost_ms.push(r.register_ms);
+        } else if r.tracked() {
+            tracked_ms.push(r.register_ms);
+        }
         if !r.tracked() {
             continue;
         }
@@ -1945,6 +1973,10 @@ fn verdicts(run: &SceneRun) -> Verdicts {
             v.worst_fused_deg = v.worst_fused_deg.max(deg);
         }
     }
+    v.lost_register_ms = percentile(&mut lost_ms, 0.5);
+    v.lost_register_p90_ms = percentile(&mut lost_ms, 0.9);
+    v.tracked_register_ms = percentile(&mut tracked_ms, 0.5);
+    v.tracked_register_p90_ms = percentile(&mut tracked_ms, 0.9);
     v
 }
 
@@ -2013,9 +2045,10 @@ fn step_a_scene(name: &str, frames: u64, period_ms: u64) {
     let v = verdicts(&run);
     let oe = object_errors(&run.recs, &run.points);
     println!(
-        "STEP_A {full} frames={} lost={} lost_at_end={} followed={} fused={} fused_wrong={} tracked_wrong={} worst_fused_mm={:.2} worst_fused_deg={:.2} obj_p90={:.2} obj_max={:.2} register_ms={:.1}",
-        run.recs.len(), v.lost, v.lost_at_end, v.followed, v.fused, v.fused_wrong, v.tracked_wrong,
-        v.worst_fused_mm, v.worst_fused_deg, oe.p90_mm, oe.max_mm, run.metrics.median_register_ms
+        "STEP_A {full} frames={} lost={} lost_at_end={} followed={} tentative={} fused={} fused_wrong={} tracked_wrong={} worst_fused_mm={:.2} worst_fused_deg={:.2} obj_p90={:.2} obj_max={:.2} lost_reg_ms={:.1} lost_reg_p90={:.1} tracked_reg_ms={:.1} tracked_reg_p90={:.1}",
+        run.recs.len(), v.lost, v.lost_at_end, v.followed, v.tentative, v.fused, v.fused_wrong, v.tracked_wrong,
+        v.worst_fused_mm, v.worst_fused_deg, oe.p90_mm, oe.max_mm,
+        v.lost_register_ms, v.lost_register_p90_ms, v.tracked_register_ms, v.tracked_register_p90_ms
     );
 }
 
