@@ -967,3 +967,8 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   Reworked on 2026-12-24 after a review (report section 10; `hard_passes` makes the review's passes).
   `track_bench --passes / --refine / --study`; `refine_pass PASS_FOLDER` checks a saved pass. Next: run it on real passes.
 - 2026-12-24 (branch `agent/pass-check-real`) — **Pass check tested and fixed on nine private real passes** (`docs/reports/2026-12-24-pass-check-real.md`): sparse free-space coverage fallback, local quality adaptation, flat-face slide separation, honest weak-direction/unchecked summaries, exact block-sparse SSOR-PCG + caching (48.7–50.5 s for 1,182–1,206 frames on 8 threads, byte-exact 1 vs 8 threads), and pass-wide usual quality for unlinked groups. Controllers and boxes reach 0.0 % wrong with 0–1 unchecked frames; smooth jars drop to 0.0 % far with honest warnings; 0 right frames set aside across all nine passes; table-top handheld passes stay refused after an off-plane retry regressed against dot truth. All 194 tests pass (`--skip discovery`); held-out seeds 7 and 8 pass all "must" rules.
+- 2026-12-25 (branch `agent/pass-check-fix`) — **Review of the pass check** (section "Review" of
+  `docs/reports/2026-12-24-pass-check-real.md`): sparse views judged by the measured surface too, the refusal counts
+  every link again, a second try without the loosened limits, a test per rule. Nine private passes unchanged but for one
+  (6.8 -> 7.0 % wrong); simulator identical except one case worse and two better. Still open: a 10° jump half-way and a
+  half pass turned by 72° can be left wrong or worse while reported as changed. No button in the app yet.

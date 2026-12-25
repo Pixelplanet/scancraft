@@ -130,3 +130,59 @@ Right points kept were ≥ 100 % on every pass of all six seeds.
 - Seeds 0–3 were not re-run in full after `f3655199` (only the three `held` cases of seeds 1–2 were re-run, and
   `hard_passes` seeds 1–2 were not re-run after `f3655199`).
 - App integration ("Check Pass" button, undo step, preview) remains future work pending review.
+
+## Review
+
+2026-12-25 · a review of `3ef80b0c..665240a5` gave seven findings. Findings 3, 4 and 7 (wording of the summary, folding of
+groups; no pose changes) were done in `f2a176af`, `ba867786` and `3e30ff5d`. This section covers 1, 2, 5 and 6.
+"Before" is `ba867786`.
+
+**1. A pass with sparse views became worse, without a warning (fixed).** Views worn by dropped pixels judge only about a
+fifth of the covered points, so wrong frames joined by side faces and the right ones were set aside. Where the view cannot
+say, the measured surface (the coverage fallback) now also shows free space. Simulated pass (block with boss, two turns,
+1 % dropouts, the last 60 frames turned by 90°), wrong share and right frames set aside, noise seeds 11 / 12 / 13:
+before 30 → 10.3 / 26.3 / 15.3 %, 0 / 17 / 2; after 30 → 6.0 / 8.5 / 21.3 %, 0 / 0 / 0. These passes are not left as they
+were: the wrong frames that can be seen are set aside, and the summary says free space could not be checked everywhere.
+
+**2. The capped link count refused a part that could be repaired (fixed).** The refusal counts every link of a frame
+again; the count of at most about six links a frame only words the warning "frames can slide". The reviewer's placement
+of the boss was not refused by either version here; a boss on an end face, seen from 425 mm, is (43 of 200 frames with the
+capped count, limit 40). That pass now goes from 49.6 to 0 % wrong.
+
+**5. Hard passes the older code fixed were left wrong (fixed).** When the hold-out proves no gain and the loosened local
+limits admitted a link, the pass is solved again with the usual limits alone; the result is taken only if it is proven.
+All of the reviewer's cases (`hard_passes` seeds 11 and 12) end at 0 % wrong.
+
+**6. A test for each rule.** Switched off and seen failing: the second try, the coverage fallback, the measured surface
+as free space. Tests that fail by construction when their rule is removed (not run that way): local quality, small-sample
+guard in `Look::conflict`, reference pairs turning at least 2.5°, the capped count (two tests). Two rules have no case of
+their own; **proposed for removal, not removed**:
+
+- `fit_judged` in `contradicts`: since fix 1 it equals the judged count.
+- The midpoint flat-slide test: no pair found where it decides. With it off, four of the private passes (two boxes, the
+  Color controller, the Feature smooth jar) stay at the same wrong share; the Color box median goes 0.21° → 0.19°, the
+  Feature box median 0.73° → 0.76° and p95 0.9° → 1.0°.
+
+### Before and after
+
+Nine private passes: seven rows are identical. Color box: median 0.22° → 0.21°, p95 3.9 → 4.0 mm. Smooth jar A: wrong
+6.8 → **7.0 %**, median 3.7 → 3.8 mm, p95 5.0 → 5.1 mm (slightly worse, from fix 1). No right frame set aside.
+
+Simulator: `track_bench --refine` seeds 1, 2 and 9 give identical results, `hard_passes` seed 9 too (19 faults both
+times). `hard_passes` seed 1: 17 → **18 faults**. One case is worse: `block gap 140 half-way 10 half` was refused and is
+now moved (from fix 2: it was one of the cases the capped count refused) (worst 10.00° / 47.5 mm → 10.10° / 48.9 mm, wrong share unchanged). `block gap 31 drift 1.5 half`, left alone
+before, is now repaired (worst 0.96° → 0.14°).
+
+### Open
+
+- A jump of 10° half-way through a pass with a gap is still often made worse (wrong share up by as much as 6 points)
+  while reported as improved. Known before; 15 of the faults above.
+- Sparse worn views: up to a fifth of the pass can stay wrong (noise seed 13 above).
+- A pass with half its frames turned as a whole can stay about half wrong, with right frames set aside and the pass
+  reported as changed: `review_passes --parts brick --faults fifthturn` (72°), 50 → 48 % (29 right frames aside) and
+  45 % (33 aside). The same before and after this work.
+- No button in the app, no GUI test, no scanner.
+
+Tests on the final code: `cargo test --release -j 8 -p scancraft-refine -p scancraft-pipeline -- --skip discovery`,
+exit code 0, 206 passed, 0 failed, 23 ignored (`scancraft-refine`: 16 unit, 32 in `tests/checks.rs`). `track_bench`
+seed 10 gives identical results before and after, like seeds 1, 2 and 9.
