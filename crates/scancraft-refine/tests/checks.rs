@@ -1620,3 +1620,68 @@ fn thin_walls_are_not_called_free_space_through_closed_gaps() {
         report.summary()
     );
 }
+
+#[test]
+fn a_contaminated_main_group_on_a_sparse_pass_does_not_set_aside_right_frames() {
+    // Seed 101 of the sparse block pass: before checking `main` against itself, 38 wrong frames
+    // merged into `main` and 57 right frames were set aside (wrong share rose 29.7 -> 30.7 %).
+    let (truth, frames) = quarter_turned_with_sparse_views(101);
+    let report = check(&frames, &Settings::default());
+    let right_aside = report.set_aside[..140].iter().filter(|a| **a).count();
+    let (before, after) = (
+        wrong_share(&frames, &truth),
+        wrong_share(&report.apply(&frames), &truth),
+    );
+    eprintln!(
+        "sparse seed 101: wrong {:.1} -> {:.1} %, {right_aside} right aside, {}",
+        100.0 * before,
+        100.0 * after,
+        report.summary()
+    );
+    assert_eq!(right_aside, 0, "{}", report.summary());
+    assert!(after < 0.05, "{before} -> {after}: {}", report.summary());
+}
+
+#[test]
+fn a_half_turned_brick_pass_never_reports_improved_while_half_wrong() {
+    // Two turns round the brick with the second half turned by 72 degrees (seed 101): before
+    // checking `main` against itself, frames from both halves merged on flat faces, 26 right
+    // frames were set aside, and 48 % stayed wrong while the summary reported "improved".
+    use rayon::prelude::*;
+    let shape = brick();
+    let n = 200usize;
+    let truth: Vec<Pose> = (0..n)
+        .map(|i| {
+            let up = 32.0 + 8.0 * (i as f64 * 0.17).sin();
+            orbit(CENTRE, 300.0, 3.7 * i as f64, up)
+        })
+        .collect();
+    let turn72 = motion(DVec3::ZERO, 72.0, DVec3::ZERO);
+    let frames: Vec<KeyframeData> = truth
+        .par_iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let mut d = depth(&|q| shape.sdf(q), p, Camera::FULL);
+            noise::noisy_depth(&mut d, noise::seed_for(101, "brick"), i as u64);
+            let mut f = store(i as u64, &d, p, 4);
+            if i * 2 >= n {
+                put(&mut f, &turn72.then(p));
+            }
+            f
+        })
+        .collect();
+    let report = check(&frames, &Settings::default());
+    let after = wrong_share(&report.apply(&frames), &truth);
+    let right_aside = report.set_aside[..100].iter().filter(|a| **a).count();
+    eprintln!(
+        "brick fifthturn seed 101: wrong -> {:.1} %, {right_aside} right aside, {}",
+        100.0 * after,
+        report.summary()
+    );
+    // Either refused (unchanged, 0 aside), or cleanly solved (one half kept, < 2% wrong).
+    assert!(
+        matches!(report.decision, Decision::Unchanged(_)) || (after < 0.02 && right_aside == 0),
+        "must not claim improved while half wrong: {}",
+        report.summary()
+    );
+}

@@ -440,6 +440,60 @@ impl Pass<'_> {
         e
     }
 
+    /// Deterministically samples overlapping pairs inside `group` at `poses` and returns
+    /// `(judged_pairs, contradicting_pairs)` using the same `max_through` limit as `against`.
+    fn self_contradictions(
+        &self,
+        group: &[usize],
+        poses: &[Pose],
+        max_through: f64,
+    ) -> (usize, Vec<(usize, usize)>) {
+        const MAX_CHECK: usize = 600;
+        let mut cand: Vec<(usize, usize)> = Vec::new();
+        for (ia, &a) in group.iter().enumerate() {
+            for &b in &group[ia + 1..] {
+                if self.rel(poses, a, b).angle_deg() <= self.s.max_turn_deg {
+                    cand.push((a, b));
+                }
+            }
+        }
+        let cand = spread(&cand, MAX_CHECK * 4);
+        let shared: Vec<(usize, usize)> = cand
+            .par_iter()
+            .copied()
+            .filter(|&(a, b)| {
+                let rel = self.rel(poses, a, b);
+                overlap(&self.frames[a], &self.frames[b], &rel, self.s) >= self.s.min_overlap
+                    || overlap(&self.frames[b], &self.frames[a], &rel.inverse(), self.s)
+                        >= self.s.min_overlap
+            })
+            .collect();
+        let sampled = spread(&shared, MAX_CHECK);
+        let checked: Vec<((usize, usize), Look)> = sampled
+            .par_iter()
+            .map(|&(a, b)| {
+                let (l, _) = look(
+                    &self.frames[a],
+                    &self.frames[b],
+                    &self.rel(poses, a, b),
+                    &self.s.pair,
+                );
+                ((a, b), l)
+            })
+            .collect();
+        let mut judged = 0usize;
+        let mut bad = Vec::new();
+        for ((a, b), l) in checked {
+            if l.judged[0] >= 30 || l.judged[1] >= 30 {
+                judged += 1;
+                if l.conflict() > max_through {
+                    bad.push((a, b));
+                }
+            }
+        }
+        (judged, bad)
+    }
+
     /// Where the group `part` may stand when the main part stands at `poses`, the likeliest place
     /// first. The tracker placed the group by the frames it knew, and which of them counted most is
     /// not stored: the one that shares most surface, its neighbours in time, or one that stays where
@@ -909,6 +963,7 @@ fn run(pass: &Pass, trace: &mut Trace, strict: bool) -> Result<(Report, bool), C
     // Pairs that saw through each other: they speak against a common group if they still do so at
     // the solved poses.
     let mut doubted: Vec<(usize, usize)> = Vec::new();
+    let mut last_against: Vec<(usize, usize)> = Vec::new();
     for round in 0..ROUNDS {
         let near = pass.neighbours(&poses);
         let mut pairs = pass.choose(&near);
@@ -1072,6 +1127,7 @@ fn run(pass: &Pass, trace: &mut Trace, strict: bool) -> Result<(Report, bool), C
             against.len()
         ));
         parts = groups(n, &agreeing, &against);
+        last_against = against;
         trace.say(format!(
             "round {round}: {} pairs, {} links, {} agreeing, parts {:?}",
             pairs.len(),
@@ -1087,7 +1143,10 @@ fn run(pass: &Pass, trace: &mut Trace, strict: bool) -> Result<(Report, bool), C
     }
     let usual = usual.unwrap_or(Usual::NONE);
     trace.say(format!("{usual:?}"));
-    Ok((finish(pass, poses, links, parts, counts, usual, trace)?, loosened))
+    Ok((
+        finish(pass, poses, links, parts, last_against, counts, usual, trace)?,
+        loosened,
+    ))
 }
 
 /// For each frame `a`, pick its closest pair `(a, b)` with `b > a && b - a <= 8` that turns at
@@ -1209,24 +1268,168 @@ fn holds(held: f64, links: usize, max_free_mm: f64) -> (bool, bool) {
 /// A pass is good but for a few frames when at most one in this many would move.
 const FEW: usize = 8;
 
+/// True when a non-trivial share of overlapping judged pairs inside `main` still see through each
+/// other. Clean passes are at 0 %; contaminated passes show 2.8 to 19 %.
+fn is_self_contradictory(judged: usize, bad: usize) -> bool {
+    judged >= 20 && bad >= 4 && bad * 200 >= judged * 3
+}
+
+/// Splits frames into two internally agreeing sides using `agreeing` links (+1) and `conflicts`
+/// (-6), then checks whether the larger side is clearly better supported (>= 1.5x the points of
+/// the other side and at least `min_main` frames). Returns `(winner, new_parts)` when so, or
+/// `None` when no side is clearly the right one.
+fn split_contradicting(
+    n: usize,
+    agreeing: &[(usize, usize)],
+    conflicts: &[(usize, usize)],
+    frame_points: &[usize],
+    min_main: usize,
+) -> Option<(Vec<usize>, Vec<Vec<usize>>)> {
+    const CONFLICT_WEIGHT: isize = 6;
+    let mut pos: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut neg: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &(a, b) in agreeing {
+        pos[a].push(b);
+        pos[b].push(a);
+    }
+    for &(a, b) in conflicts {
+        neg[a].push(b);
+        neg[b].push(a);
+    }
+    let &(u0, v0) = conflicts.iter().max_by_key(|&&(a, b)| {
+        (
+            neg[a].len() + neg[b].len(),
+            std::cmp::Reverse((a.min(b), a.max(b))),
+        )
+    })?;
+    let mut side = vec![0i8; n];
+    side[u0] = 1;
+    side[v0] = -1;
+    let mut queue = std::collections::VecDeque::from([u0, v0]);
+    while let Some(u) = queue.pop_front() {
+        let su = side[u];
+        for &v in &neg[u] {
+            if side[v] == 0 {
+                side[v] = -su;
+                queue.push_back(v);
+            }
+        }
+        for &v in &pos[u] {
+            if side[v] == 0 && !neg[v].iter().any(|&w| side[w] == su) {
+                side[v] = su;
+                queue.push_back(v);
+            }
+        }
+    }
+    for i in 0..n {
+        if side[i] == 0 {
+            let p1 = pos[i].iter().filter(|&&j| side[j] == 1).count();
+            let pm = pos[i].iter().filter(|&&j| side[j] == -1).count();
+            if p1 > 0 || pm > 0 {
+                side[i] = if p1 >= pm { 1 } else { -1 };
+            }
+        }
+    }
+    for _ in 0..24 {
+        let mut flipped = false;
+        for i in 0..n {
+            if pos[i].is_empty() && neg[i].is_empty() {
+                continue;
+            }
+            let score = |s: i8| -> isize {
+                let p = pos[i].iter().filter(|&&j| side[j] == s).count() as isize;
+                let c = neg[i].iter().filter(|&&j| side[j] == s).count() as isize;
+                p - CONFLICT_WEIGHT * c
+            };
+            let (s1, sm) = (score(1), score(-1));
+            let want = if s1 > sm {
+                1
+            } else if sm > s1 {
+                -1
+            } else if side[i] != 0 {
+                side[i]
+            } else {
+                1
+            };
+            if side[i] != want {
+                side[i] = want;
+                flipped = true;
+            }
+        }
+        if !flipped {
+            break;
+        }
+    }
+    let side_main = |want: i8| -> Vec<usize> {
+        let sub_agree: Vec<(usize, usize)> = agreeing
+            .iter()
+            .copied()
+            .filter(|&(a, b)| side[a] == want && side[b] == want)
+            .collect();
+        let sub_conf: Vec<(usize, usize)> = conflicts
+            .iter()
+            .copied()
+            .filter(|&(a, b)| side[a] == want && side[b] == want)
+            .collect();
+        groups(n, &sub_agree, &sub_conf)
+            .into_iter()
+            .filter(|g| side[g[0]] == want)
+            .max_by_key(|g| {
+                let pts: usize = g.iter().map(|&i| frame_points[i]).sum();
+                (pts, std::cmp::Reverse(g[0]))
+            })
+            .unwrap_or_default()
+    };
+    let (a, b) = (side_main(1), side_main(-1));
+    let pts = |g: &[usize]| -> usize { g.iter().map(|&i| frame_points[i]).sum() };
+    let (winner, runner_up) = if (pts(&a), std::cmp::Reverse(a.first().copied().unwrap_or(n)))
+        >= (pts(&b), std::cmp::Reverse(b.first().copied().unwrap_or(n)))
+    {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    if winner.len() < min_main || pts(&winner) * 2 < pts(&runner_up) * 3 {
+        return None;
+    }
+    let in_winner = |i: usize| winner.binary_search(&i).is_ok();
+    let rest_agree: Vec<(usize, usize)> = agreeing
+        .iter()
+        .copied()
+        .filter(|&(a, b)| !in_winner(a) && !in_winner(b))
+        .collect();
+    let rest_conf: Vec<(usize, usize)> = conflicts
+        .iter()
+        .copied()
+        .filter(|&(a, b)| !in_winner(a) && !in_winner(b))
+        .collect();
+    let mut new_parts: Vec<Vec<usize>> = groups(n, &rest_agree, &rest_conf)
+        .into_iter()
+        .filter(|g| !in_winner(g[0]))
+        .collect();
+    new_parts.push(winner.clone());
+    new_parts.sort_by_key(|g| g[0]);
+    Some((winner, new_parts))
+}
+
 /// Decides about the groups, proves the poses on hidden links, and writes the report.
+#[allow(clippy::too_many_arguments)]
 fn finish(
     pass: &Pass,
-    solved: Vec<Pose>,
+    mut solved: Vec<Pose>,
     links: Vec<Link>,
-    parts: Vec<Vec<usize>>,
+    mut parts: Vec<Vec<usize>>,
+    against: Vec<(usize, usize)>,
     counts: LinkCounts,
     usual: Usual,
     trace: &mut Trace,
 ) -> Result<Report, Cancelled> {
     let s = pass.s;
     let n = pass.frames.len();
-    let points = |frames: &[usize]| -> usize {
-        frames
-            .iter()
-            .map(|&i| pass.stored[pass.kept[i]].data.points.len())
-            .sum()
-    };
+    let frame_points: Vec<usize> = (0..n)
+        .map(|i| pass.stored[pass.kept[i]].data.points.len())
+        .collect();
+    let points = |frames: &[usize]| -> usize { frames.iter().map(|&i| frame_points[i]).sum() };
     let all_points = points(&(0..n).collect::<Vec<_>>());
     let mut report = unchanged(pass.stored, "");
     report.links = counts;
@@ -1249,19 +1452,100 @@ fn finish(
         report.decision = Decision::Unchanged(reason.into());
         Ok(report)
     };
-    let Some(main_at) = (0..parts.len()).max_by_key(|&g| (points(&parts[g]), std::cmp::Reverse(g)))
+    let Some(mut main_at) = (0..parts.len()).max_by_key(|&g| (points(&parts[g]), std::cmp::Reverse(g)))
     else {
         return refuse(
             report,
             "The pass has too few stored frames to check them against each other.",
         );
     };
-    let main = parts[main_at].clone();
-    if main.len() < s.min_frames.min(n / 4).max(3) {
+    let min_main = s.min_frames.min(n / 4).max(3);
+    let mut main = parts[main_at].clone();
+    if main.len() < min_main {
         return refuse(
             report,
             "Too few frames fit together to check the scan: they share too little shape, or something in view did not move with the part.",
         );
+    }
+
+    // Check `main` against itself before judging any other frames against it: a contaminated main
+    // group would throw out right frames. If contradictions remain, try to split into agreeing
+    // sides; continue only if one side is clearly better supported and consistent within itself.
+    let self_max_through = usual.limits(&s.pair).max_through;
+    let middles: Vec<DVec3> = pass.frames.iter().map(|f| f.centre.as_dvec3()).collect();
+    for split_try in 0..2 {
+        pass.cancelled()?;
+        let (judged, bad) = pass.self_contradictions(&main, &solved, self_max_through);
+        if !is_self_contradictory(judged, bad.len()) {
+            break;
+        }
+        trace.say(format!(
+            "main contradicts itself (try {split_try}): {} of {judged} overlapping pairs",
+            bad.len()
+        ));
+        let mut all_conflicts = against.clone();
+        all_conflicts.extend(bad);
+        all_conflicts.sort_unstable();
+        all_conflicts.dedup();
+        let agreeing_pairs: Vec<(usize, usize)> = links
+            .iter()
+            .filter(|l| !l.firm && agrees(l, &solved, s))
+            .map(|l| (l.a, l.b))
+            .collect();
+        let Some((winner, new_parts)) =
+            split_contradicting(n, &agreeing_pairs, &all_conflicts, &frame_points, min_main)
+        else {
+            return refuse(
+                report,
+                "The kept part of the scan contradicts itself, and no side is clearly the right one.",
+            );
+        };
+        let in_winner = |i: usize| winner.binary_search(&i).is_ok();
+        let own_links: Vec<Link> = links
+            .iter()
+            .filter(|l| in_winner(l.a) && in_winner(l.b))
+            .cloned()
+            .collect();
+        let mut free = vec![false; n];
+        winner[1..].iter().for_each(|&i| free[i] = true);
+        let Some(re_solved) = solve(
+            &pass.poses,
+            &free,
+            &own_links,
+            Some((&pass.poses, &middles, s.hold)),
+            &s.cuts,
+            pass.cancel,
+        ) else {
+            pass.cancelled()?;
+            return refuse(
+                report,
+                "The kept part of the scan contradicts itself, and no side is clearly the right one.",
+            );
+        };
+        trace.say(format!(
+            "split contaminated main ({} -> {} frames) and re-solved in {} rounds",
+            main.len(),
+            winner.len(),
+            re_solved.rounds
+        ));
+        for &i in &winner {
+            solved[i] = re_solved.poses[i];
+        }
+        parts = new_parts;
+        main_at = parts
+            .iter()
+            .position(|p| p == &winner)
+            .expect("winner in new_parts");
+        main = winner;
+        if split_try == 1 {
+            let (judged2, bad2) = pass.self_contradictions(&main, &solved, self_max_through);
+            if is_self_contradictory(judged2, bad2.len()) {
+                return refuse(
+                    report,
+                    "The kept part of the scan contradicts itself, and no side is clearly the right one.",
+                );
+            }
+        }
     }
 
     // Does the shape hold the main part in every direction?
@@ -1381,7 +1665,6 @@ fn finish(
             )
         })
         .collect();
-    let middles: Vec<DVec3> = pass.frames.iter().map(|f| f.centre.as_dvec3()).collect();
     let largest = moves.iter().copied().fold(0.0, f64::max);
     let mut changed: Vec<usize> = Vec::new();
     let mut why = String::from(
@@ -1475,6 +1758,19 @@ fn finish(
     let mut poses = pass.poses.clone();
     if report.moved {
         changed.iter().for_each(|&i| poses[i] = solved[i]);
+        // Never report "improved" if the final kept poses contradict each other in free space.
+        let (judged, bad) = pass.self_contradictions(&main, &poses, self_max_through);
+        if is_self_contradictory(judged, bad.len()) {
+            trace.say(format!(
+                "final moved main contradicts itself: {} of {judged} pairs; reverting move",
+                bad.len()
+            ));
+            report.moved = false;
+            poses = pass.poses.clone();
+            why = String::from(
+                "No clear gain: new places for the frames introduced free-space contradictions.",
+            );
+        }
     }
     let mut aside: Vec<usize> = Vec::new();
     let mut verdicts: Vec<Verdict> = vec![Verdict::Main; parts.len()];
@@ -1529,6 +1825,19 @@ fn finish(
             for &i in part {
                 poses[i] = motion.then(&pass.poses[i]);
             }
+        }
+    }
+    if !report.moved && !aside.is_empty() {
+        let (judged, bad) = pass.self_contradictions(&main, &poses, self_max_through);
+        if is_self_contradictory(judged, bad.len()) {
+            trace.say(format!(
+                "stored main contradicts itself: {} of {judged} pairs; refusing set-aside",
+                bad.len()
+            ));
+            return refuse(
+                report,
+                "The kept part of the scan contradicts itself, and no side is clearly the right one.",
+            );
         }
     }
     let lost: usize = aside.iter().map(|g| points(&parts[*g])).sum();
@@ -1747,6 +2056,34 @@ mod tests {
             fits: 500.0,
         };
         assert!(e.contradicts(&Settings::default(), &usual));
+    }
+
+    #[test]
+    fn splitting_a_contradicting_main_group_keeps_a_clear_majority_and_refuses_a_tie() {
+        // 14 frames on side A (0..14), 6 frames on side B (14..20), dense internal links, a few
+        // false flat-face cross-links, and conflict edges between A and B.
+        let make_links = |from: usize, to: usize| -> Vec<(usize, usize)> {
+            (from..to)
+                .flat_map(|i| (i + 1..to.min(i + 4)).map(move |j| (i, j)))
+                .collect()
+        };
+        let mut agreeing = make_links(0, 14);
+        agreeing.extend(make_links(14, 20));
+        // Weak cross-links between A and B.
+        agreeing.extend([(2, 15), (5, 16), (8, 17)]);
+        let conflicts = vec![(0, 14), (1, 15), (3, 16), (6, 17), (9, 18), (12, 19)];
+        let pts = vec![1000usize; 20];
+        let (winner, parts) = split_contradicting(20, &agreeing, &conflicts, &pts, 4)
+            .expect("14 vs 6 has a clear majority");
+        assert_eq!(winner, (0..14).collect::<Vec<_>>());
+        assert_eq!(parts.len(), 2);
+
+        // Equal halves (10 vs 10): no clear majority -> must refuse (None).
+        let mut tie_agree = make_links(0, 10);
+        tie_agree.extend(make_links(10, 20));
+        tie_agree.extend([(2, 12), (5, 15)]);
+        let tie_conf = vec![(0, 10), (1, 11), (3, 13), (6, 16), (8, 18)];
+        assert!(split_contradicting(20, &tie_agree, &tie_conf, &pts, 4).is_none());
     }
 
     #[test]
