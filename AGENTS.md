@@ -1054,3 +1054,14 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   warning in the status line; a USB restart whose reboot write is refused is an error; the driver
   tests need no `sleep`; the light alert ends with a "Scanner Is Off" action and hides no progress
   pill. No scanner, no Windows here.
+- 2026-12-25 (agent pool, branch `agent/j-20261224-224607-124a`) — **Align All: a wrong pair in the
+  tree, and a pass Good although a Good pair contradicts it**
+  (`docs/reports/2026-12-25-align-contested.md`). The tree order now follows the confirmation
+  evidence (found in both directions > confirmed by the seeded reverse ICP only > unchecked), the
+  cycle rule blames the weaker evidence, a pass contradicted by a Good confirmed pair is `contested`
+  (never Good, "Another pair of scans says this pass lies elsewhere"), and a pass placed through a
+  pair that was not Good itself is a guess (`GraphResult::uncertain`). The thin-dome case passes on
+  Linux (pass 2: 1.27 deg / 7.12 mm Good -> 0.30 deg / 0.84 mm); the scraper `auto all` flip still
+  happens (no pair finds the right pose) but reads as a guess, not Good; on the synthetic catalogue
+  the one wrong-and-Good pass is fixed and no right placement loses its Good. Three hand-built tests,
+  each verified to fail without its rule. Measurements: report §3.
