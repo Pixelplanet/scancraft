@@ -916,26 +916,54 @@ impl ScanCraftApp {
     /// fit. (It used to rebuild the frame around the new reference at the origin, which silently
     /// undid any orientation.) Align All and refinement hold the reference at its current pose,
     /// so it does not need to sit at the origin.
-    pub(super) fn rebase_project(&mut self, id: u32) {
+    ///
+    /// Returns what the new reference's placement carried that found no old reference to move to
+    /// (the old reference was deleted, or there was none): the caller says so, because a shown
+    /// warning must not vanish silently.
+    pub(super) fn rebase_project(&mut self, id: u32) -> Vec<&'static str> {
         // The new reference's own placement fields have no meaning in the frame it defines, but
-        // the doubt, the direction check and the wall belong to the relation: they move to the old
-        // reference, which is now the pass placed through that relation (the two faces of a wall
-        // swap sides). Nothing moves geometrically.
+        // the doubt, the direction check, the wall and a weak hold belong to the relation: they
+        // move to the old reference, which is now the pass placed through that relation (the two
+        // faces of a wall swap sides). Nothing moves geometrically.
         let moved = self.passes.iter().find(|p| p.id == id).and_then(|p| match p.meta.alignment {
-            AlignState::Aligned { doubt, check, wall, .. } if doubt.is_some() || check.is_some() || wall.is_some() => Some((doubt, check, wall)),
+            AlignState::Aligned { quality, doubt, check, wall, .. } if doubt.is_some() || check.is_some() || wall.is_some() || quality.is_some_and(|q| q.weak || q.faces.is_some()) => Some((quality, doubt, check, wall)),
             _ => None,
         });
+        let mut received = false;
         for p in &mut self.passes {
             if p.id == id {
                 p.meta.alignment = AlignState::Reference;
             } else if p.meta.alignment == AlignState::Reference {
-                let (doubt, check, wall) = moved.unwrap_or((None, None, None));
+                received = true;
+                let (quality, doubt, check, wall) = moved.unwrap_or((None, None, None, None));
+                // A quality that carries a never-Good mark moves whole, like the check does: the
+                // weak hold lives in the quality and nowhere else, and the save file keeps it
+                // only inside one.
+                let quality = quality.filter(|q| q.weak || q.faces.is_some());
                 let wall = wall.map(|w| scancraft_align::ThroughWall { fraction: w.reverse_fraction, reverse_fraction: w.fraction, ..w });
-                p.meta.alignment = AlignState::Aligned { method: AlignMethod::Auto, quality: None, doubt, check, wall };
+                p.meta.alignment = AlignState::Aligned { method: AlignMethod::Auto, quality, doubt, check, wall };
+            }
+        }
+        let mut dropped = Vec::new();
+        if !received {
+            if let Some((quality, doubt, check, wall)) = moved {
+                if doubt.is_some() {
+                    dropped.push("the placement warning");
+                }
+                if check.is_some() {
+                    dropped.push("the direction check");
+                }
+                if wall.is_some() {
+                    dropped.push("the wall");
+                }
+                if quality.is_some_and(|q| q.weak || q.faces.is_some()) {
+                    dropped.push("the weak hold");
+                }
             }
         }
         // Only a label changed: the project counts as edited (saving records the reference).
         let _ = self.generation();
+        dropped
     }
 
     pub fn set_reference(&mut self, id: u32) {
@@ -948,12 +976,16 @@ impl ScanCraftApp {
         // What the new reference's placement carried moves to the old reference (rebase_project).
         let carried = self.passes.iter().find(|p| p.id == id).is_some_and(|p| {
             let a = p.meta.alignment;
-            a.doubt().is_some() || a.check().is_some() || a.wall().is_some()
+            a.doubt().is_some() || a.check().is_some() || a.wall().is_some() || a.quality().is_some_and(|q| q.weak || q.faces.is_some())
         });
         let old = self.reference_pass().filter(|r| *r != id).map(|r| self.pass_name(r));
-        self.rebase_project(id);
-        match (carried, old) {
-            (true, Some(old)) => self.say(Tone::Warning, format!("{name} is the reference; nothing moved · the placement warning moves to {old}")),
+        let dropped = self.rebase_project(id);
+        match (carried, old, dropped.is_empty()) {
+            (true, Some(old), true) => self.say(Tone::Warning, format!("{name} is the reference; nothing moved · the placement warning moves to {old}")),
+            (_, _, false) => {
+                let (what, is, it) = if dropped.len() == 1 { (dropped.join(", "), "is", "it") } else { (dropped.join(", "), "are", "them") };
+                self.say(Tone::Warning, format!("{name} is the reference; nothing moved · {what} {is} dropped: there is no old reference to carry {it} to"))
+            }
             _ => self.say(Tone::Normal, format!("{name} is the reference; nothing moved")),
         }
     }
@@ -2872,7 +2904,11 @@ impl ScanCraftApp {
         // A project without a reference (e.g. edited by hand) gets the first pass.
         if !self.passes.iter().any(|p| p.meta.alignment == AlignState::Reference) {
             match self.passes.iter().find(|p| p.meta.alignment.is_placed()).map(|p| p.id) {
-                Some(id) => self.rebase_project(id),
+                Some(id) => {
+                    // No old reference exists here by definition, so a carried warning is dropped.
+                    // Made Reference and Delete Pass name it in the status; this path does not yet.
+                    let _ = self.rebase_project(id);
+                }
                 // (The reference may be a pass that could not be read: it keeps its place.)
                 None if opened.unread.passes.iter().any(|r| r.alignment.status != "unaligned") => {}
                 None => {

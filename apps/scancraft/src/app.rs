@@ -4334,12 +4334,19 @@ impl ScanCraftApp {
         }
         // A proposal for several passes is no longer complete.
         self.poses_preview = None;
+        let mut note = String::new();
         if was_reference {
             // The first aligned pass (else the first pass) takes over the project frame.
             let next = self.passes.iter().find(|p| p.meta.alignment.is_placed()).or(self.passes.first()).map(|p| p.id);
             if let Some(next) = next {
                 if self.passes.iter().any(|p| p.id == next && p.meta.alignment.is_placed()) {
-                    self.rebase_project(next);
+                    let dropped = self.rebase_project(next);
+                    if !dropped.is_empty() {
+                        // No old reference is left to carry the warning to: say so, because a
+                        // shown warning must not vanish silently.
+                        let (what, is, it) = if dropped.len() == 1 { (dropped.join(", "), "is", "it") } else { (dropped.join(", "), "are", "them") };
+                        note = format!(" · {} is the reference now · {what} {is} dropped: there is no old reference to carry {it} to", self.pass_name(next));
+                    }
                 } else if let Some(p) = self.passes.iter_mut().find(|p| p.id == next) {
                     p.meta.alignment = AlignState::Reference;
                 }
@@ -4349,7 +4356,7 @@ impl ScanCraftApp {
             self.selection = None;
         }
         self.passes_changed(&[id], &format!("{name} was deleted"));
-        self.say(Tone::Normal, format!("Deleted {name}{recording}"));
+        self.say(if note.is_empty() { Tone::Normal } else { Tone::Warning }, format!("Deleted {name}{recording}{note}"));
         // The deleted pass may have been the only layer shown.
         self.reveal_something(false);
     }
@@ -12779,6 +12786,49 @@ pub(crate) mod tests {
         assert_eq!(pass_state(&back, 2).verdict(), Some(Verdict::Good));
         release(&mut back);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn make_reference_carries_a_weak_hold_to_the_old_reference() {
+        let (mut app, _) = app_with_placements();
+        app.align_preview = None;
+        let weak = Quality { weak: true, ..good_fit() };
+        app.passes.iter_mut().find(|p| p.id == 2).unwrap().meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(weak), doubt: None, check: None, wall: None };
+        assert_eq!(pass_state(&app, 2).verdict(), Some(Verdict::Fair), "premise: weakly held, never Good");
+        app.set_reference(2);
+        assert_eq!(pass_state(&app, 2), AlignState::Reference);
+        let old = pass_state(&app, 1);
+        assert!(old.quality().is_some_and(|q| q.weak), "the weak hold vanished instead of moving to the old reference: {old:?}");
+        assert_eq!(old.verdict(), Some(Verdict::Fair), "{old:?}");
+        assert!(app.guesses_status().is_some_and(|g| g.contains("Scan 1") && g.contains("weakly")), "the status line lost the warning: {:?}", app.guesses_status());
+        assert!(app.status.contains("Scan 1"), "the status names where the warning went: {}", app.status);
+        // Undo brings the old state back exactly, Redo moves the mark again.
+        app.undo();
+        assert_eq!(pass_state(&app, 1), AlignState::Reference);
+        assert!(pass_state(&app, 2).quality().is_some_and(|q| q.weak));
+        app.redo();
+        assert!(pass_state(&app, 1).quality().is_some_and(|q| q.weak));
+        assert_eq!(pass_state(&app, 2), AlignState::Reference);
+        release(&mut app);
+    }
+
+    #[test]
+    fn deleting_the_reference_names_the_warning_the_promoted_pass_loses() {
+        let (mut app, _) = app_with_placements();
+        app.align_preview = None;
+        let contested = crate::project::PlacementDoubt { ratio: None, alternative: false, weak_wall: false, by_hand: false, contested: true, uncertain_pair: false };
+        app.passes.iter_mut().find(|p| p.id == 2).unwrap().meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(good_fit()), doubt: Some(contested), check: None, wall: None };
+        app.delete_pass(1);
+        assert_eq!(app.reference_pass(), Some(2), "the placed pass takes over the frame");
+        assert_eq!(pass_state(&app, 2), AlignState::Reference);
+        assert!(app.status.contains("Scan 2 is the reference"), "the status names the new reference: {}", app.status);
+        assert!(app.status.contains("dropped"), "the status names what was lost: {}", app.status);
+        assert_eq!(app.tone, Tone::Warning, "{}", app.status);
+        // Undo brings the old state back exactly.
+        app.undo();
+        assert_eq!(app.reference_pass(), Some(1));
+        assert_eq!(pass_state(&app, 2).doubt(), Some(contested));
+        release(&mut app);
     }
 
     /// A direction check that a seeded reverse ICP confirmed: the unseeded runs disagree.
