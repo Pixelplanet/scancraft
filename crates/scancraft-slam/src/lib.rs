@@ -88,6 +88,10 @@ pub struct TrackingStatus {
     /// The tracker is still finding its place in a model it holds or was seeded with
     /// ([`Tracker::is_locating`]): nothing is fused until it has.
     pub locating: bool,
+    /// A joint colour+geometry pass has waited 5 s for its first usable colour picture from the
+    /// scanner without one arriving, so it cannot start (set by the pipeline; build point 1 of
+    /// the colour-s2 frame-time brief). The pass waits for the colour picture, not for motion.
+    pub no_colour_picture: bool,
 }
 
 /// A pose for the next frame from another source (marker or colour tracking).
@@ -1593,6 +1597,17 @@ impl Tracker {
         self.reject_registration(0, f32::INFINITY, 0.0)
     }
 
+    /// A frame shown while a joint pass waits for its first colour picture, before the world
+    /// exists (build point 1 of the colour-s2 frame-time brief). Like
+    /// [`skip_frame_as_lost`](Self::skip_frame_as_lost) with no model, but the state is `Lost`:
+    /// an idle status reads as tracked with the stale default pose, which misreports the pass
+    /// and poisons every relative-pose metric anchored at such a frame. Nothing is stored,
+    /// fused or counted (`lost_frames` stays; `start_world` resets it when the picture comes).
+    pub fn wait_frame_as_lost(&mut self) -> TrackingStatus {
+        self.state = TrackingState::Lost;
+        self.status(0, 0.0, 0.0, None, false)
+    }
+
     fn reject_registration(&mut self, inliers: usize, rmse: f32, conflict: f32) -> TrackingStatus {
         if let Some((pose, imu)) = self.unconfirmed.take() {
             self.current_pose = pose;
@@ -2818,6 +2833,7 @@ impl Tracker {
             room_light: false,
             too_fast_to_fuse: false,
             locating: self.is_locating(),
+            no_colour_picture: false,
         }
     }
 

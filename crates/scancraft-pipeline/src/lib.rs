@@ -28,6 +28,13 @@ fn sample_point_distances(cloud: &PointCloud) -> Vec<f32> {
     cloud.points.chunks(step).map(|p| p[p.len() / 2].position[1]).collect()
 }
 
+/// Build point 1 (colour-s2 frame-time brief): a frame carries a usable colour picture when the
+/// scanner sent one with a calibrated camera — the colour estimator cannot read a picture
+/// without one (`ColorPoseEstimator::estimate` returns nothing either way).
+fn has_usable_colour_picture(frame: &SensorFrame) -> bool {
+    frame.color.as_ref().is_some_and(|c| c.camera.is_some())
+}
+
 /// What a depth source extracts from one frame, in the sensor frame (+X right, +Y forward, +Z up).
 #[derive(Debug, Clone, Default)]
 pub struct FrameGeometry {
@@ -852,6 +859,10 @@ pub struct PassPipeline {
     /// The colour-geometry options that act on this pipeline (off() for every pass but a plain
     /// Color one; the Cross Lines + Color dots always run the legacy config).
     colour_geometry: ColourGeometryOptions,
+    /// Build point 1 (colour-s2 frame-time brief): the first frame (device ms) that arrived
+    /// without a colour picture while a joint pass waited for its first one. After 5 s the
+    /// status reports `no_colour_picture`.
+    waiting_for_colour_since: Option<u64>,
 }
 
 struct AutoMotion {
@@ -1205,6 +1216,25 @@ impl PassPipeline {
         };
         let no_volume = self.depth.turntable_object_volume().is_none();
         let joint_now = cg.joint && scope_ok && no_volume && colour_pose;
+        // Build point 1 (colour-s2 frame-time brief): a joint pass starts with its first colour
+        // picture. Only a Decided frame stores a colour keyframe, and without a keyframe no
+        // frame can be decided — so while the tracker has no model and the joint option acts on
+        // the pass, a frame without a usable colour picture is shown but starts nothing: the
+        // world would begin at a pose no colour evidence supports, and the colour tracker could
+        // never bootstrap a keyframe from it. The frame counts as lost (the pass waits for its
+        // first colour picture); after 5 s without one the status reports it.
+        let joint_waits_for_colour = joint_now && !tracker.has_model() && !has_usable_colour_picture(frame);
+        if joint_waits_for_colour {
+            let since = *self.waiting_for_colour_since.get_or_insert(frame.timestamp_ms);
+            let mut status = tracker.wait_frame_as_lost();
+            if frame.timestamp_ms.saturating_sub(since) >= 5000 {
+                status.no_colour_picture = true;
+            }
+            return Some(status);
+        }
+        if joint_now && has_usable_colour_picture(frame) {
+            self.waiting_for_colour_since = None;
+        }
         tracker.set_joint_colour(joint_now);
         if joint_now {
             tracker.set_colour_constraints(self.pose.as_ref().and_then(|p| p.colour_constraints()));
@@ -1815,6 +1845,7 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         deferred_keyframes: Vec::new(),
         distance_samples_mm: None,
         colour_geometry: pipeline_cg,
+        waiting_for_colour_since: None,
     })
 }
 

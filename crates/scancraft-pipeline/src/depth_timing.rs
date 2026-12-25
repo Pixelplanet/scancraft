@@ -266,6 +266,7 @@ mod tests {
             deferred_keyframes: Vec::new(),
             distance_samples_mm: None,
             colour_geometry: crate::ColourGeometryOptions::off(),
+            waiting_for_colour_since: None,
         }
     }
 

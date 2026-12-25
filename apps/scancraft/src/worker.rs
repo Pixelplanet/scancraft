@@ -1986,6 +1986,7 @@ mod tests {
             room_light: false,
             too_fast_to_fuse: false,
             locating: false,
+            no_colour_picture: false,
         }
     }
 
