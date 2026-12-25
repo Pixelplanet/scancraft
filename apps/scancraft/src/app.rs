@@ -17145,6 +17145,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn no_app_shortcut_fires_while_a_name_field_has_the_keys() {
+        let mut app = app();
+        assert!(!app.name_field_has_keys());
+        assert!(app.begin_tab_rename());
+        assert!(app.name_field_has_keys(), "the tab's edit holds the keys");
+        app.cancel_tab_rename();
+        assert!(!app.name_field_has_keys());
+        // A pass rename holds them too (the pre-existing rule the main loop keeps).
+        app.pass_rename = Some((1, "Pass 1".to_string(), false));
+        assert!(app.name_field_has_keys());
+        app.pass_rename = None;
+        assert!(!app.name_field_has_keys());
+        release(&mut app);
+    }
+
+    #[test]
     fn two_tabs_name_their_projects_independently_and_switching_ends_the_edit() {
         let mut app = app();
         app.rename_project("One").unwrap();

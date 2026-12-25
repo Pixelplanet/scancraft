@@ -356,6 +356,13 @@ impl ScanCraftApp {
         self.tab_rename = None;
     }
 
+    /// While a name field has the keyboard (the tab's edit, a pass rename), no app shortcut
+    /// fires: Delete, the arrows, Ctrl+Z, Esc for other cards and the view keys all belong to
+    /// the field. (The main loop also asks egui whether any field wants the keys.)
+    pub(crate) fn name_field_has_keys(&self) -> bool {
+        self.pass_rename.is_some() || self.tab_rename.is_some()
+    }
+
     /// A name for a new project that no open tab uses: "Untitled project", "Untitled project 2", …
     fn untitled_name(&self) -> String {
         let taken: Vec<String> = self.tab_labels().into_iter().map(|t| t.name).collect();
