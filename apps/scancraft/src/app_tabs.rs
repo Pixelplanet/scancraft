@@ -36,6 +36,8 @@ pub struct ProjectTab {
     hand: Option<HandPlacing>,
     /// An open Track Again card and its result belong to the project.
     track_again: Option<super::TrackAgainCard>,
+    /// The typed wall thickness belongs to the project, like the card above.
+    wall_field: crate::wall_field::WallField,
     poses_preview: Option<PosesPreview>,
     orient_preview: Option<OrientPreview>,
     picking: Option<PairPicking>,
@@ -82,6 +84,7 @@ impl ProjectTab {
             align_preview: None,
             hand: None,
             track_again: None,
+            wall_field: crate::wall_field::WallField::default(),
             poses_preview: None,
             orient_preview: None,
             picking: None,
@@ -141,6 +144,7 @@ impl ScanCraftApp {
         swap(&mut self.align_preview, &mut tab.align_preview);
         swap(&mut self.hand, &mut tab.hand);
         swap(&mut self.track_again, &mut tab.track_again);
+        swap(&mut self.wall_field, &mut tab.wall_field);
         self.track_files.take();
         swap(&mut self.poses_preview, &mut tab.poses_preview);
         swap(&mut self.orient_preview, &mut tab.orient_preview);

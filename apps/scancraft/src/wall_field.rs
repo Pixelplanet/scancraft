@@ -271,4 +271,23 @@ mod tests {
         assert_eq!((line(None), line(Some(0.4))), (None, None));
         assert_eq!(line(Some(1.84)), Some("Along the wall the place is known to about 1.8 mm".to_string()));
     }
+
+    /// Review finding 9 (2026-12-25): the typed thickness leaked into another tab, because the
+    /// field lived on the app and was keyed only on the placement. It belongs to the project, like
+    /// the other per-tab state.
+    #[test]
+    fn a_typed_thickness_stays_in_its_own_tab() {
+        let mut app = crate::app::tests::app();
+        // Tab 1: pass 2 placed through a wall, thickness still open; the user types one.
+        app.wall_field.show(WallOf::Pass(2), None);
+        app.wall_field.text = "3.5".to_string();
+        // Tab 2 shows the same key (its pass 2 through a wall, thickness open): its own field.
+        app.new_tab();
+        app.wall_field.show(WallOf::Pass(2), None);
+        assert_eq!(app.wall_field.text, "", "tab 2 starts from its own empty field");
+        // Back in tab 1 the typed thickness is still there.
+        app.switch_tab(0);
+        app.wall_field.show(WallOf::Pass(2), None);
+        assert_eq!(app.wall_field.text, "3.5", "tab 1 keeps its typed thickness");
+    }
 }
