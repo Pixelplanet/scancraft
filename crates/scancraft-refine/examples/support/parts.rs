@@ -185,6 +185,19 @@ pub fn block_with_boss() -> Shape {
     ])
 }
 
+/// A brick 80x50x50 mm with one 4 mm-radius boss on an end face: large flat faces that slide,
+/// and only the boss tells a wrong turn from a right one.
+pub fn brick() -> Shape {
+    Shape::union(vec![
+        boxed([0.0, 0.0, 25.0], [40.0, 25.0, 25.0], 2.0),
+        Shape::Cylinder {
+            a: [39.0, 0.0, 25.0],
+            b: [46.0, 0.0, 25.0],
+            radius: 4.0,
+        },
+    ])
+}
+
 /// A smooth upright cylinder: nothing tells its turn.
 pub fn cylinder() -> Shape {
     Shape::Cylinder {

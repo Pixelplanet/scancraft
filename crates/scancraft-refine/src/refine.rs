@@ -872,13 +872,26 @@ pub fn refine_pass_traced(
         s,
         cancel,
     };
-    run(&pass, trace)
+    let (report, loosened) = run(&pass, trace, false)?;
+    // The limits that follow a frame's own neighbours downwards admit links that the pass's usual
+    // ones refuse. Where the solution then predicts no hidden link better, try without them: what
+    // that finds is proven the same way.
+    if loosened && !report.moved && report.holdout.is_some() {
+        trace.say("no proven gain: again without the loosened limits".into());
+        let (again, _) = run(&pass, trace, true)?;
+        if again.moved {
+            return Ok(again);
+        }
+    }
+    Ok(report)
 }
 
 /// Rounds of looking for links at most.
 const ROUNDS: usize = 5;
 
-fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
+/// `strict`: every frame is judged by the pass's usual quality, not its neighbours'. Also says
+/// whether a link was admitted that the usual limits refuse.
+fn run(pass: &Pass, trace: &mut Trace, strict: bool) -> Result<(Report, bool), Cancelled> {
     let s = pass.s;
     let n = pass.frames.len();
     let mut counts = LinkCounts::default();
@@ -888,6 +901,7 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
     let mut parts: Vec<Vec<usize>> = Vec::new();
     let mut usual: Option<Usual> = None;
     let mut frame_q: Vec<f64> = Vec::new();
+    let mut loosened = false;
     // The second round finds the partners the first solution brings together. More follow as long as
     // frames are still being joined: behind a jump each may only be found from the one before.
     let mut done: BTreeMap<(usize, usize), Pose> = BTreeMap::new();
@@ -919,7 +933,9 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
         trace.say(format!("round {round}: registered"));
         let u = *usual.get_or_insert_with(|| {
             let u = Usual::of(&pairs, &found);
-            frame_q = local_quality(n, &pairs, &found, &u, &s.pair);
+            if !strict {
+                frame_q = local_quality(n, &pairs, &found, &u, &s.pair);
+            }
             u
         });
         let limits = u.limits(&s.pair);
@@ -942,6 +958,7 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
             counts.ambiguous += usize::from(pair.lead < s.pair.clear_lead);
             if pair.sound(&pair_limits) {
                 counts.sound += 1;
+                loosened |= !pair.sound(&limits);
                 links.push(link_of(pair, a, b));
                 if b == a + 1 {
                     links.extend(weak_link(pair, a, b, pass.rel(&pass.poses, a, b), s));
@@ -1070,7 +1087,7 @@ fn run(pass: &Pass, trace: &mut Trace) -> Result<Report, Cancelled> {
     }
     let usual = usual.unwrap_or(Usual::NONE);
     trace.say(format!("{usual:?}"));
-    finish(pass, poses, links, parts, counts, usual, trace)
+    Ok((finish(pass, poses, links, parts, counts, usual, trace)?, loosened))
 }
 
 /// For each frame `a`, pick its closest pair `(a, b)` with `b > a && b - a <= 8` that turns at
@@ -1182,6 +1199,13 @@ pub(crate) fn agrees(l: &Link, poses: &[Pose], s: &Settings) -> bool {
     (cut * cut / (cut * cut + l.chi2(poses))).powi(2) >= s.agreeing
 }
 
+/// Whether the links of one frame leave it free: counting all of them, and counting them as six
+/// links at most. `held` is what they all know about the direction they hold least.
+fn holds(held: f64, links: usize, max_free_mm: f64) -> (bool, bool) {
+    let free = |held: f64| held * max_free_mm * max_free_mm < 1.0;
+    (free(held), free(held * (6.0 / links as f64).min(1.0)))
+}
+
 /// A pass is good but for a few frames when at most one in this many would move.
 const FEW: usize = 8;
 
@@ -1245,13 +1269,18 @@ fn finish(
         .iter()
         .filter(|l| !l.firm && agrees(l, &solved, s))
         .collect();
+    // `free_frames` counts every link and decides the refusal; `few_frames` counts at most about
+    // six links a frame (the links of a dense pass repeat each other) and is only reported.
     let mut free_frames = 0;
     let mut free_turn = 0;
+    let mut few_frames = 0;
+    let mut few_turn = 0;
     let mut weak_shape_frames = 0;
     for &i in &main {
         let own: Vec<&&Link> = agreeing.iter().filter(|l| l.a == i || l.b == i).collect();
         if own.is_empty() {
             free_frames += 1;
+            few_frames += 1;
             continue;
         }
         let mut ws: Vec<f64> = own.iter().map(|l| l.weakest_share).collect();
@@ -1259,7 +1288,6 @@ fn finish(
         if ws[ws.len() / 2] < 0.025 {
             weak_shape_frames += 1;
         }
-        let corr = (6.0 / own.len() as f64).min(1.0);
         let middle = own
             .iter()
             .map(|l| solved[l.b].apply(l.pivot))
@@ -1267,6 +1295,7 @@ fn finish(
             / own.len() as f64;
         let lever = own.iter().map(|l| l.lever).sum::<f64>() / own.len() as f64;
         let mut sum: M6 = [[0.0; 6]; 6];
+        let own_len = own.len();
         for l in own {
             let m = in_world(l, &solved, middle);
             for r in 0..6 {
@@ -1277,22 +1306,26 @@ fn finish(
             }
         }
         let (values, vectors) = eigen(&sum);
-        if values[0] * corr * s.max_free_mm * s.max_free_mm < 1.0 {
+        let (free, few) = holds(values[0], own_len, s.max_free_mm);
+        let turns = DVec3::new(vectors[0][0], vectors[0][1], vectors[0][2]).length_squared() > 0.5;
+        if free {
             free_frames += 1;
-            free_turn += usize::from(
-                DVec3::new(vectors[0][0], vectors[0][1], vectors[0][2]).length_squared() > 0.5,
-            );
+            free_turn += usize::from(turns);
+        }
+        if few {
+            few_frames += 1;
+            few_turn += usize::from(turns);
         }
     }
     trace.say(format!(
-        "main {} frames, {free_frames} with a free direction ({free_turn} turning), {weak_shape_frames} weakly held",
+        "main {} frames, {free_frames} with a free direction ({free_turn} turning), {few_frames} counting about six links each, {weak_shape_frames} weakly held",
         main.len()
     ));
-    if free_frames > 0 {
+    if few_frames > 0 {
         report.free.push(format!(
-            "{free_frames} of {} frames can {} without changing their fit.",
+            "{few_frames} of {} frames can {} without changing their fit.",
             main.len(),
-            if free_turn * 2 >= free_frames {
+            if few_turn * 2 >= few_frames {
                 "turn"
             } else {
                 "slide"
@@ -1640,6 +1673,15 @@ mod tests {
 
     fn not_checked(frames: &[usize]) -> Group {
         group(frames, Verdict::NotChecked("too little shape".into()))
+    }
+
+    #[test]
+    fn many_links_of_a_frame_are_capped_in_the_warning_but_not_in_the_refusal() {
+        // Held by 24 links: enough together, too little if they count as six.
+        let held = 2.0 / (0.35 * 0.35);
+        assert_eq!(holds(held, 24, 0.35), (false, true));
+        assert_eq!(holds(held, 6, 0.35), (false, false));
+        assert_eq!(holds(held / 4.0, 24, 0.35), (true, true));
     }
 
     #[test]

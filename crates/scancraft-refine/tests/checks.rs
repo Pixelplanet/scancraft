@@ -9,7 +9,7 @@ mod parts;
 
 use glam::{DQuat, DVec3};
 use parts::{
-    ball, block_with_boss, bracket, cylinder, depth, motion, orbit, plate, put, store, stored,
+    ball, block_with_boss, bracket, brick, cylinder, depth, motion, orbit, plate, put, store, stored,
     Camera,
 };
 use scancraft_refine::frame::Frame;
@@ -1379,7 +1379,8 @@ fn quarter_turned_with_sparse_views(seed: u64) -> (Vec<Pose>, Vec<KeyframeData>)
 
 /// Share of the kept frames more than 1 degree or 5 mm off, tied by the first frame.
 fn wrong_share(frames: &[KeyframeData], truth: &[Pose]) -> f64 {
-    let tie = truth[0].then(&Pose::of(&frames[0].pose).inverse());
+    let first = frames.iter().position(|f| !f.discarded).unwrap_or(0);
+    let tie = truth[first].then(&Pose::of(&frames[first].pose).inverse());
     let (mut wrong, mut all) = (0usize, 0usize);
     for (f, t) in frames.iter().zip(truth).filter(|(f, _)| !f.discarded) {
         let off = tie.then(&Pose::of(&f.pose)).then(&t.inverse());
@@ -1393,7 +1394,8 @@ fn wrong_share(frames: &[KeyframeData], truth: &[Pose]) -> f64 {
 #[test]
 fn a_sparse_pass_whose_free_space_cannot_be_judged_is_not_made_worse() {
     let mut failed = Vec::new();
-    for seed in [11, 12, 13] {
+    // What is left wrong stays below these shares, so that the measured surface is seen to do its part.
+    for (seed, most) in [(11, 0.07), (12, 0.09), (13, 0.22)] {
         let (truth, frames) = quarter_turned_with_sparse_views(seed);
         let report = check(&frames, &Settings::default());
         let right_aside = report.set_aside[..140].iter().filter(|a| **a).count();
@@ -1408,9 +1410,153 @@ fn a_sparse_pass_whose_free_space_cannot_be_judged_is_not_made_worse() {
             100.0 * after,
             report.summary()
         );
-        if right_aside > 0 || after > before + 1e-9 {
+        if right_aside > 0 || after > before + 1e-9 || after > most {
             failed.push((seed, right_aside, after));
         }
     }
     assert!(failed.is_empty(), "{failed:?}");
+}
+
+#[test]
+fn a_brick_that_holds_only_thanks_to_all_its_links_is_repaired_and_not_called_shapeless() {
+    // Two turns round a brick seen from 425 mm, the second half drifting. Counting at most six
+    // links a frame, more than a fifth of the frames looks free; counting every link, fewer.
+    use rayon::prelude::*;
+    let shape = brick();
+    let truth: Vec<Pose> = (0..200)
+        .map(|i| {
+            let up = 32.0 + 8.0 * (i as f64 * 0.17).sin();
+            orbit(CENTRE, 425.0, 3.7 * i as f64, up)
+        })
+        .collect();
+    let frames: Vec<KeyframeData> = truth
+        .par_iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let mut d = depth(&|q| shape.sdf(q), p, Camera::FULL);
+            noise::noisy_depth(&mut d, noise::seed_for(11, "brick"), i as u64);
+            let mut f = store(i as u64, &d, p, 4);
+            let drift = 1.5 * i.saturating_sub(100) as f64;
+            put(&mut f, &motion(DVec3::ZERO, drift, DVec3::ZERO).then(p));
+            f
+        })
+        .collect();
+    let report = check(&frames, &Settings::default());
+    let (before, after) = (
+        wrong_share(&frames, &truth),
+        wrong_share(&report.apply(&frames), &truth),
+    );
+    eprintln!(
+        "brick: wrong {:.1} -> {:.1} %, {} {:?}",
+        100.0 * before,
+        100.0 * after,
+        report.summary(),
+        report.free
+    );
+    assert!(
+        report.decision == Decision::Changed && after < 0.02,
+        "{}",
+        report.summary()
+    );
+    // The capped count is still what the warning names: here more than a fifth.
+    let few: usize = report.free[0]
+        .split_whitespace()
+        .next()
+        .and_then(|n| n.parse().ok())
+        .expect("a count");
+    assert!(few * 5 > 200, "{:?}", report.free);
+}
+
+#[test]
+fn a_pass_with_worn_views_is_still_repaired() {
+    // 3 % of the depth pixels are missing, so hardly a cell of a view is left: without the
+    // measured surface standing in, hardly any two frames can be compared.
+    use rayon::prelude::*;
+    use scancraft_slam::FreeSpaceView;
+    let shape = bracket();
+    let truth: Vec<Pose> = (0..100).map(step).collect();
+    let frames: Vec<KeyframeData> = truth
+        .par_iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let mut d = depth(&|q| shape.sdf(q), p, PICTURE);
+            let mut f = store(i as u64, &d, p, 2);
+            let mut state = (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            for raw in &mut d.data {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                if state % 100 < 3 {
+                    *raw = 0;
+                }
+            }
+            f.view = FreeSpaceView::from_depth(&d, 2);
+            if i >= 70 {
+                put(&mut f, &turned(20.0).then(p));
+            }
+            f
+        })
+        .collect();
+    let report = check(&frames, &Settings::default());
+    let (before, after) = (
+        wrong_share(&frames, &truth),
+        wrong_share(&report.apply(&frames), &truth),
+    );
+    let not_checked: usize = report
+        .groups
+        .iter()
+        .filter(|g| matches!(g.verdict, Verdict::NotChecked(_)))
+        .map(|g| g.frames.len())
+        .sum();
+    eprintln!(
+        "worn views: wrong {:.1} -> {:.1} %, {}",
+        100.0 * before,
+        100.0 * after,
+        report.summary()
+    );
+    assert!(
+        report.decision == Decision::Changed && after < 0.02 && not_checked <= 10,
+        "{}",
+        report.summary()
+    );
+}
+
+#[test]
+fn links_that_only_the_loosened_limits_admit_are_dropped_when_nothing_can_be_proven_with_them() {
+    // Two sides of the block with a gap, the first drifting. The limits that follow a frame's own
+    // neighbours downwards let poor fits in, and with them the hold-out proves nothing.
+    let shape = block_with_boss();
+    let truth: Vec<Pose> = (0..26).chain(33..47).map(step).collect();
+    let frames: Vec<KeyframeData> = truth
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let mut d = depth(&|q| shape.sdf(q), p, PICTURE);
+            // The noise of this pass in `hard_passes` (seed 11), where the case was found.
+            noise::noisy_depth(&mut d, noise::seed_for(11, "block"), 108 + i as u64);
+            let mut f = store(i as u64, &d, p, 2);
+            put(&mut f, &turned(3.0 * i.min(25) as f64 / 25.0).then(p));
+            f
+        })
+        .collect();
+    let mut trace = scancraft_refine::Trace::default();
+    let report = scancraft_refine::refine_pass_traced(
+        &stored(&frames),
+        &Settings::default(),
+        &AtomicBool::new(false),
+        &mut trace,
+    )
+    .expect("not cancelled");
+    let again = trace.lines.iter().any(|l| l.contains("without the loosened limits"));
+    let (before, after) = (
+        wrong_share(&frames, &truth),
+        wrong_share(&report.apply(&frames), &truth),
+    );
+    eprintln!(
+        "loosened: again {again}, wrong {:.1} -> {:.1} %, {}",
+        100.0 * before,
+        100.0 * after,
+        report.summary()
+    );
+    assert!(again && report.moved && after < 0.02, "{}", report.summary());
 }
