@@ -399,8 +399,10 @@ fn judge(
             look.through[k] += usize::from(sight == Sight::Through);
             let fallback = sight == Sight::Unknown && use_covers && to.covers(p, n, &s.margin);
             if fallback {
-                look.judged[k] += 1;
-                look.through[k] += usize::from(to.before_surface(p, &s.margin));
+                if let Some(before) = to.before_surface(p, &s.margin) {
+                    look.judged[k] += 1;
+                    look.through[k] += usize::from(before);
+                }
             }
             let covered = sight != Sight::Unknown || fallback;
             look.covered[k] += usize::from(covered);

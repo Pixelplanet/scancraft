@@ -1560,3 +1560,63 @@ fn links_that_only_the_loosened_limits_admit_are_dropped_when_nothing_can_be_pro
     );
     assert!(again && report.moved && after < 0.02, "{}", report.summary());
 }
+
+#[test]
+fn thin_walls_are_not_called_free_space_through_closed_gaps() {
+    // Five parallel 1.6 mm thin fins on a base plate, scanned from far (360 mm, where the edge
+    // filter strips the narrow fins from `registration`) and close (220 mm, where they survive).
+    // Even with zero extra dropouts, `FreeSpaceView` erodes around the fins and activates the
+    // measured-surface fallback: a closed or stripped gap over the plate must not call the fins
+    // free space and set aside right frames.
+    use rayon::prelude::*;
+    use scancraft_synth::sdf::Shape;
+
+    let mut parts_v = vec![
+        Shape::Box {
+            center: [0.0, 0.0, 15.0],
+            half: [50.0, 40.0, 6.0],
+            round: 1.0,
+        },
+        Shape::Cylinder {
+            a: [35.0, 26.0, 20.0],
+            b: [35.0, 26.0, 38.0],
+            radius: 8.0,
+        },
+    ];
+    for k in -2..=2 {
+        parts_v.push(Shape::Box {
+            center: [k as f64 * 12.0, 0.0, 33.0],
+            half: [0.8, 32.0, 12.0],
+            round: 0.1,
+        });
+    }
+    let heatsink = Shape::union(parts_v);
+    let truth: Vec<Pose> = (0..60)
+        .map(|i| {
+            let dist = if i < 40 { 360.0 } else { 220.0 };
+            let az = if i < 40 {
+                360.0 * i as f64 / 40.0
+            } else {
+                20.0 + 180.0 * (i - 40) as f64 / 20.0
+            };
+            orbit(CENTRE, dist, az, 55.0 + 8.0 * (i as f64 * 0.2).sin())
+        })
+        .collect();
+    let frames: Vec<KeyframeData> = truth
+        .par_iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let mut d = depth(&|q| heatsink.sdf(q), p, Camera::FULL);
+            noise::noisy_depth(&mut d, noise::seed_for(320, "heatsink"), i as u64);
+            store(i as u64, &d, p, 4)
+        })
+        .collect();
+    let report = check(&frames, &Settings::default());
+    let aside = report.set_aside.iter().filter(|a| **a).count();
+    assert_eq!(aside, 0, "right frames set aside: {}", report.summary());
+    assert!(
+        !report.moved,
+        "exact-truth heatsink must not move: {}",
+        report.summary()
+    );
+}

@@ -28,8 +28,9 @@ pub struct Near {
     start: Vec<u32>,
     /// Deepest `p.y` inside the closed-then-eroded interior of the measured surface (0 if outside).
     interior_y: Vec<f32>,
-    /// Shallowest `p.y` around the same cells.
-    interior_low: Vec<f32>,
+    /// Shallowest `p.y` over the unclosed 3x3 measured neighbourhood (0 if any of the 9 cells lacks
+    /// measured points or their depth span exceeds `SMOOTH_SPAN_MM`). Never bridges a gap.
+    measured_low: Vec<f32>,
     low: [f32; 2],
     cells: [usize; 2],
     size: f32,
@@ -128,7 +129,7 @@ impl Near {
             }
         }
         let mut interior_y = vec![0.0f32; w * h];
-        let mut interior_low = vec![0.0f32; w * h];
+        let mut measured_low = vec![0.0f32; w * h];
         if w >= 3 && h >= 3 {
             for y in 1..h - 1 {
                 for x in 1..w - 1 {
@@ -139,7 +140,26 @@ impl Near {
                         let lo = n.iter().fold(f32::MAX, |acc, &k| acc.min(closed_min[k]));
                         if hi - lo <= SMOOTH_SPAN_MM {
                             interior_y[c] = closed_max[c];
-                            interior_low[c] = lo;
+                        }
+                    }
+                    // Free space requires the cell and its four direct neighbours to hold real
+                    // measured points (no morphological closing across thin walls or gaps), stay
+                    // smooth within `SMOOTH_SPAN_MM`, and have no foreground surface sticking out
+                    // in any of the 8 surrounding cells.
+                    if n.iter().all(|&k| max_y[k] > 0.0) {
+                        let cross_hi = n.iter().fold(0.0f32, |acc, &k| acc.max(max_y[k]));
+                        let mut m_lo = n.iter().fold(f32::MAX, |acc, &k| acc.min(min_y[k]));
+                        for dy in -1isize..=1 {
+                            let row = (y as isize + dy) as usize * w;
+                            for dx in -1isize..=1 {
+                                let k = row + (x as isize + dx) as usize;
+                                if max_y[k] > 0.0 {
+                                    m_lo = m_lo.min(min_y[k]);
+                                }
+                            }
+                        }
+                        if cross_hi - m_lo <= SMOOTH_SPAN_MM {
+                            measured_low[c] = m_lo;
                         }
                     }
                 }
@@ -149,7 +169,7 @@ impl Near {
             points: sorted,
             start,
             interior_y,
-            interior_low,
+            measured_low,
             low,
             cells,
             size,
@@ -158,11 +178,83 @@ impl Near {
 
     /// True when `p` projects into the closed-then-eroded interior of the measured surface.
     pub fn covers(&self, p: Vec3, behind_mm: f32) -> bool {
-        self.interior(p).is_some_and(|(_, deep)| p.y <= deep + behind_mm)
+        self.cell_of(p)
+            .is_some_and(|c| self.interior_y[c] > 0.0 && p.y <= self.interior_y[c] + behind_mm)
     }
 
-    /// Shallowest and deepest depth of the measured surface around the ray to `p`, if it is inside.
-    pub fn interior(&self, p: Vec3) -> Option<(f32, f32)> {
+    /// Shallowest depth of the unclosed 3x3 measured surface around the ray to `p`, if all 9 cells
+    /// directly hold smooth measured points.
+    pub fn measured_low(&self, p: Vec3) -> Option<f32> {
+        let c = self.cell_of(p)?;
+        let low = self.measured_low[c];
+        (low > 0.0).then_some(low)
+    }
+
+    /// True when the measured points in the 3x3 cells around `p`'s ray tightly enclose the ray
+    /// without a stripped-feature gap (left+right and down+up spans both `<= 3.5 mm`).
+    pub fn encloses_ray(&self, p: Vec3) -> bool {
+        let Some(c) = self.cell_of(p) else {
+            return false;
+        };
+        if self.measured_low[c] <= 0.0 {
+            return false;
+        }
+        let (w, h) = (self.cells[0], self.cells[1]);
+        let (cx, cy) = (c % w, c / w);
+        if cx == 0 || cy == 0 || cx + 1 >= w || cy + 1 >= h {
+            return false;
+        }
+        let r = ray(p);
+        let (mut lx, mut rx, mut lz, mut rz) = (f32::MAX, f32::MAX, f32::MAX, f32::MAX);
+        let (mut lu, mut ru, mut lv, mut rv) = (f32::MAX, f32::MAX, f32::MAX, f32::MAX);
+        const INV_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        for y in cy - 1..=cy + 1 {
+            let row = y * w;
+            for (q, _) in
+                &self.points[self.start[row + cx - 1] as usize..self.start[row + cx + 2] as usize]
+            {
+                let dx = (q.x / q.y - r[0]) * q.y;
+                let dz = (q.z / q.y - r[1]) * q.y;
+                if dz.abs() <= 2.5 {
+                    if dx <= 0.0 {
+                        lx = lx.min(-dx);
+                    }
+                    if dx >= 0.0 {
+                        rx = rx.min(dx);
+                    }
+                }
+                if dx.abs() <= 2.5 {
+                    if dz <= 0.0 {
+                        lz = lz.min(-dz);
+                    }
+                    if dz >= 0.0 {
+                        rz = rz.min(dz);
+                    }
+                }
+                let u = (dx + dz) * INV_SQRT2;
+                let v = (dx - dz) * INV_SQRT2;
+                if v.abs() <= 2.5 {
+                    if u <= 0.0 {
+                        lu = lu.min(-u);
+                    }
+                    if u >= 0.0 {
+                        ru = ru.min(u);
+                    }
+                }
+                if u.abs() <= 2.5 {
+                    if v <= 0.0 {
+                        lv = lv.min(-v);
+                    }
+                    if v >= 0.0 {
+                        rv = rv.min(v);
+                    }
+                }
+            }
+        }
+        lx + rx <= 3.5 && lz + rz <= 3.5 && lu + ru <= 3.5 && lv + rv <= 3.5
+    }
+
+    fn cell_of(&self, p: Vec3) -> Option<usize> {
         if p.y <= 1.0 || self.points.is_empty() {
             return None;
         }
@@ -172,9 +264,7 @@ impl Near {
         if cx_f < 0.0 || cy_f < 0.0 || cx_f >= self.cells[0] as f32 || cy_f >= self.cells[1] as f32 {
             return None;
         }
-        let c = cy_f as usize * self.cells[0] + cx_f as usize;
-        let deep = self.interior_y[c];
-        (deep > 0.0).then(|| (self.interior_low[c], deep))
+        Some(cy_f as usize * self.cells[0] + cx_f as usize)
     }
 
     /// (squared distance, place) of the nearest point no farther than `reach`; of equally near ones
@@ -327,11 +417,16 @@ impl<'a> Frame<'a> {
         self.near.covers(p, margin.behind_mm)
     }
 
-    /// For a point [`Frame::covers`]: whether it stands clearly before the measured surface.
-    pub fn before_surface(&self, p: Vec3, margin: &Margin) -> bool {
-        self.near
-            .interior(p)
-            .is_some_and(|(near, _)| p.y < near - 2.0 * margin.at(p.y))
+    /// For a point [`Frame::covers`]: whether the unclosed 3x3 measured surface can judge free
+    /// space here, and if so whether `p` stands clearly before it. Returns `None` over closed gaps
+    /// or stripped thin-feature bands (> 3.5 mm across) so thin walls are never called free space.
+    pub fn before_surface(&self, p: Vec3, margin: &Margin) -> Option<bool> {
+        let near = self.near.measured_low(p)?;
+        if p.y < near - 2.0 * margin.at(p.y) {
+            self.near.encloses_ray(p).then_some(true)
+        } else {
+            Some(false)
+        }
     }
 }
 
@@ -491,6 +586,44 @@ mod tests {
         assert!(
             vf.covers(Vec3::new(6.0, 300.0, 0.0), Vec3::NEG_Y, &m),
             "zero view cell still falls back to covers()"
+        );
+
+        // A 1-cell gap closed by `covers()` must never judge free space (`before_surface` == None),
+        // while an unclosed 3x3 measured interior judges points clearly in front as `Some(true)`.
+        let mut gapped = Vec::new();
+        for ix in -10..=10 {
+            for iz in -10..=10 {
+                if ix == 0 && iz == 0 {
+                    continue;
+                }
+                gapped.push(Vec3::new(ix as f32 * 3.0, 300.0, iz as f32 * 3.0));
+            }
+        }
+        let gap_data = KeyframeData {
+            points: gapped.iter().map(|p| (p.to_array(), [0, -127, 0])).collect(),
+            registration: gapped.iter().map(|p| (p.to_array(), [0, -127, 0])).collect(),
+            view: None,
+            ..step_data
+        };
+        let gf = Frame::new(&gap_data);
+        assert!(
+            gf.covers(Vec3::new(0.0, 280.0, 0.0), Vec3::NEG_Y, &m),
+            "1-cell gap still covered for surface fit"
+        );
+        assert_eq!(
+            gf.before_surface(Vec3::new(0.0, 280.0, 0.0), &m),
+            None,
+            "closed gap must not assert free space"
+        );
+        assert_eq!(
+            gf.before_surface(Vec3::new(15.0, 280.0, 15.0), &m),
+            Some(true),
+            "solid 3x3 interior sees point in front as free space"
+        );
+        assert_eq!(
+            gf.before_surface(Vec3::new(15.0, 300.0, 15.0), &m),
+            Some(false),
+            "solid 3x3 interior sees surface point as not free space"
         );
     }
 }
