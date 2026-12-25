@@ -651,6 +651,11 @@ pub struct Saving {
 /// Name, place on disk and save state of the open project.
 pub struct ProjectInfo {
     pub name: String,
+    /// Whether the user has given the project its name (typed in the tab or confirmed in the
+    /// Save card). "Untitled project", "… (read-only)" and "… (recovered)" are not given names:
+    /// a project without one is asked for a name on Save, and a direct save writes it to the
+    /// default place only once it has one.
+    pub named: bool,
     /// The project folder, or the bundle file of a bundle tab; `None` until first saved.
     pub path: Option<PathBuf>,
     /// The geometry generation when it was last saved or opened.
@@ -686,7 +691,7 @@ pub struct ProjectInfo {
 
 impl Default for ProjectInfo {
     fn default() -> Self {
-        ProjectInfo { name: "Untitled project".into(), path: None, saved_generation: 0, store: crate::storage::Store::None, proposed: None, notes: String::new(), staging: None, raw_not_in_bundle: false, seen_passes: Default::default(), saving: None, unread: Unread::default(), history_before: Vec::new() }
+        ProjectInfo { name: "Untitled project".into(), named: false, path: None, saved_generation: 0, store: crate::storage::Store::None, proposed: None, notes: String::new(), staging: None, raw_not_in_bundle: false, seen_passes: Default::default(), saving: None, unread: Unread::default(), history_before: Vec::new() }
     }
 }
 

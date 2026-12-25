@@ -55,7 +55,7 @@ pub use place_ops::{HandPlacing, HandResult, HandStart};
 pub use project_ops::MarkerUse;
 use track_again_ops::TRACK_AGAIN_FIRST;
 pub use track_again_ops::{DETAILS, TrackAgainCard, TrackAgainDone, TrackView};
-pub use tab_ops::{ClosePrompt, ProjectTab};
+pub use tab_ops::{ClosePrompt, ProjectTab, TabRename};
 
 /// Live capture state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,8 +213,13 @@ pub struct Settings {
     pub export_format_chosen: bool,
     pub export_path_chosen: bool,
     pub ip: String,
-    /// Folder for Save / Open Project.
-    pub project_path: String,
+    /// The Save card's three values for the active tab (swapped with the parked tabs, see
+    /// `app_tabs.rs`): the folder to save in (also the Open dialog's start folder), the name
+    /// under which the project folder or bundle file is created inside it, and the form
+    /// (`true`: a bundle file). The target they make is `crate::storage::save_target`.
+    pub save_folder: String,
+    pub save_name: String,
+    pub save_bundle: bool,
     /// Merge: statistical outlier removal and its threshold.
     pub merge_outliers: bool,
     pub merge_sigma: f32,
@@ -268,7 +273,9 @@ impl Default for Settings {
             export_format_chosen: false,
             export_path_chosen: false,
             ip: String::new(),
-            project_path: default_project_path(),
+            save_folder: crate::storage::documents_dir().display().to_string(),
+            save_name: String::new(),
+            save_bundle: false,
             merge_outliers: true,
             merge_sigma: 3.0,
             whole_scene: false,
@@ -309,12 +316,6 @@ impl ScanCraftApp {
         self.settings.mc_cell_mm = cell;
         self.settings.mesh_auto_smooth = smooth;
     }
-}
-
-/// A path typed or pasted into a field, without surrounding spaces and quotes (Explorer's "Copy as
-/// path" adds quotes).
-fn trim_quotes(path: &str) -> String {
-    path.trim().trim_matches('"').trim().to_string()
 }
 
 /// The feature-preserving smoother for a strength (iterations) and how much edges are kept (0 =
@@ -591,24 +592,6 @@ pub(crate) fn solid_offset_lines(r: &scancraft_mesh::SolidReport, names: &[(u8, 
     lines
 }
 
-/// `Documents/ScanCraft`, where exports and projects go unless a folder is given.
-fn documents_dir() -> std::path::PathBuf {
-    std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).map(|h| std::path::Path::new(&h).join("Documents").join("ScanCraft")).unwrap_or_else(|_| std::path::PathBuf::from("."))
-}
-
-fn default_project_path() -> String {
-    default_project_path_for(&ProjectInfo::default().name)
-}
-
-/// Where a project called `name` is saved unless the user picks another folder: a free name (what
-/// an earlier session saved there is never proposed again).
-fn default_project_path_for(name: &str) -> String {
-    std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .map(|h| crate::storage::free_path(std::path::Path::new(&h).join("Documents").join("ScanCraft").join(name)).display().to_string())
-        .unwrap_or_else(|_| name.to_string())
-}
-
 /// The Fill Holes result: "Filled 79 of 82 holes (+1,200 triangles) · 3 could not be patched ·
 /// 13 openings left, including the scan border". `failed` holes were tried and their patch
 /// was refused.
@@ -872,9 +855,6 @@ pub struct ScanCraftApp {
     pub close_prompt: Option<ClosePrompt>,
     /// Close the active tab once the save that was started for it succeeds.
     pending_close: bool,
-    /// A never-saved project has to be saved before a close or quit: the Save As… file dialog
-    /// (`PickPurpose::SaveProjectAs`) has to be opened for it (see `try_open_save_as`).
-    awaiting_save_as: bool,
     /// The user chose to quit without saving: the next close request goes through.
     pub quit_confirmed: bool,
     /// "Quit Without Saving" was chosen while a capture ran on a project that already had unsaved
@@ -886,6 +866,12 @@ pub struct ScanCraftApp {
     preview_auto: bool,
     /// Save All on quit: the tabs still to save, in order; quits when the last save worked.
     pub(crate) save_all_queue: Option<std::collections::VecDeque<usize>>,
+    /// The Save card's Name field takes the keyboard with its text selected when the card opens
+    /// for a project the user has not named yet.
+    pub(crate) save_name_focus: bool,
+    /// The running save was started from the Save card: its folder and form go into the
+    /// preferences when it succeeds.
+    pub(crate) save_from_card: bool,
     /// Set when the app should close the window (Save All finished).
     pub close_window: bool,
     /// The history timeline card is open, and whether its button was under the pointer this
@@ -999,6 +985,9 @@ pub struct ScanCraftApp {
     pub tool: Option<Tool>,
     pub selection: Option<Node>,
     pub pass_rename: Option<(u32, String, bool)>,
+    /// The project tab's name being edited in the tab strip (double-click, Rename…): the buffer,
+    /// whether it takes the keyboard with all selected, and the refusal reason while it stays open.
+    pub(crate) tab_rename: Option<TabRename>,
     pub folds: HashMap<String, bool>,
     pub camera: Camera,
     pub nav_tool: NavTool,
@@ -1329,11 +1318,12 @@ impl ScanCraftApp {
             active_tab: 0,
             close_prompt: None,
             pending_close: false,
-            awaiting_save_as: false,
             quit_confirmed: false,
             quit_after_stop: false,
             preview_auto: false,
             save_all_queue: None,
+            save_name_focus: false,
+            save_from_card: false,
             close_window: false,
             show_history: false,
             history_button_hovered: false,
@@ -1394,6 +1384,7 @@ impl ScanCraftApp {
             tool: None,
             selection: None,
             pass_rename: None,
+            tab_rename: None,
             folds: HashMap::new(),
             camera: Camera::default(),
             nav_tool: NavTool::Orbit,
@@ -4519,9 +4510,9 @@ impl ScanCraftApp {
             self.solid_picking = None;
         }
         if tool == Tool::SaveProject {
-            if let Some(path) = &self.project.path {
-                self.settings.project_path = path.display().to_string();
-            }
+            self.init_save_fields();
+            // A project the user has not named yet: the Name field takes the keyboard, selected.
+            self.save_name_focus = !self.project.named;
         }
         self.tool = Some(tool);
         if !tool.is_file() {
@@ -4531,9 +4522,17 @@ impl ScanCraftApp {
 
     /// Closes the open tool's card and whatever it was showing.
     pub fn close_tool(&mut self) {
-        // Cancelling Save Project also cancels the close it was opened for.
+        // Cancelling Save Project also cancels the close or Save All it was opened for.
         if self.tool == Some(Tool::SaveProject) {
+            let asked = self.pending_close || self.save_all_queue.is_some();
             self.pending_close = false;
+            self.save_name_focus = false;
+            if self.save_all_queue.take().is_some() {
+                self.quit_confirmed = false;
+            }
+            if asked {
+                self.say(Tone::Normal, "Not saved");
+            }
         }
         self.end_hand();
         self.tool = None;
@@ -4571,8 +4570,8 @@ impl ScanCraftApp {
     pub fn export_dir(&self) -> std::path::PathBuf {
         match &self.project.path {
             Some(p) if p.is_dir() => p.clone(),
-            Some(p) => p.parent().map(std::path::Path::to_path_buf).unwrap_or_else(documents_dir),
-            None => documents_dir(),
+            Some(p) => p.parent().map(std::path::Path::to_path_buf).unwrap_or_else(crate::storage::documents_dir),
+            None => crate::storage::documents_dir(),
         }
     }
 
@@ -5618,8 +5617,19 @@ impl ScanCraftApp {
                 return;
             }
             Tool::SaveProject => {
-                let path = trim_quotes(&self.settings.project_path);
-                self.save_project(std::path::PathBuf::from(path));
+                // The card's Save: the target its three fields make (the card validates them and
+                // keeps Save disabled; guard here too, for scripts and tests).
+                if let Some(why) = crate::storage::name_problem(&self.settings.save_name) {
+                    self.save_refused(format!("Not saved: {why}"));
+                    return;
+                }
+                if let Some(why) = crate::storage::folder_problem(&self.settings.save_folder) {
+                    self.save_refused(format!("Not saved: {why}"));
+                    return;
+                }
+                self.save_from_card = true;
+                let target = self.save_target_field();
+                self.save_project(target);
                 return;
             }
             Tool::IsolateObject => {
@@ -5818,14 +5828,7 @@ impl ScanCraftApp {
         let hint = match purpose {
             P::ImportScans => self.settings.import_path.clone(),
             P::AddProjects | P::AddProjectFolders => self.settings.add_project_path.clone(),
-            P::OpenProject | P::OpenProjectFolder | P::SaveFolder | P::SaveBundle => self.settings.project_path.clone(),
-            // A never-saved project: propose its name as one bundle file.
-            P::SaveProjectAs => {
-                let name = format!("{}.{}", self.project.name, scancraft_io::project::BUNDLE_EXTENSION);
-                let dir = std::path::Path::new(self.settings.project_path.trim().trim_matches('"'));
-                let dir = if dir.is_dir() { dir } else { dir.parent().unwrap_or(dir) };
-                dir.join(name).display().to_string()
-            }
+            P::OpenProject | P::OpenProjectFolder | P::SaveFolder => self.settings.save_folder.clone(),
             P::WorkRoot => self.prefs.work_root().display().to_string(),
             P::AiPackFolder => crate::ai_pack::effective_models_dir().parent().map(|d| d.display().to_string()).unwrap_or_default(),
             // Revo Scan keeps its projects (each with a marker_framework.mkf) under %APPDATA%.
@@ -5841,30 +5844,11 @@ impl ScanCraftApp {
         self.picker.open(ctx, purpose, &hint);
     }
 
-    /// Opens the Save As… dialog a close or quit question asked for, once no other dialog is in
-    /// the way. Called every frame: a save that ends in the job queue (`save_next_for_quit`) only
-    /// sets the wish, since it has no window to ask from.
-    pub fn try_open_save_as(&mut self, ctx: &egui::Context) {
-        if self.awaiting_save_as && !self.picker.is_open() {
-            self.pick(ctx, crate::file_picker::PickPurpose::SaveProjectAs);
-        }
-    }
-
     /// Acts on a dialog that has just closed: imports, opens, or fills in the chosen path.
     pub fn poll_picker(&mut self) {
         use crate::file_picker::PickPurpose as P;
         let Some(picked) = self.picker.poll() else { return };
         let Some(first) = picked.paths.first().cloned() else {
-            // A Save As… for a close or quit was cancelled: nothing is saved, and the close or
-            // quit it was for does not happen.
-            if picked.purpose == P::SaveProjectAs {
-                self.awaiting_save_as = false;
-                self.pending_close = false;
-                if self.save_all_queue.take().is_some() {
-                    self.quit_confirmed = false;
-                }
-                self.say(Tone::Normal, "Not saved");
-            }
             return;
         };
         match picked.purpose {
@@ -5883,7 +5867,8 @@ impl ScanCraftApp {
             }
             P::OpenProject | P::OpenProjectFolder => {
                 if crate::storage::OpenTarget::of(&first).is_some() {
-                    self.settings.project_path = first.display().to_string();
+                    // The Open dialog starts in this folder next time.
+                    self.settings.save_folder = if first.is_dir() { first.display().to_string() } else { first.parent().map(|p| p.display().to_string()).unwrap_or_default() };
                     // The dialog has no parent window, so the app may have started something
                     // meanwhile: then it opens as soon as it is free instead of dropping the choice.
                     self.request_open(crate::storage::OpenRequest::Path(first));
@@ -5894,31 +5879,7 @@ impl ScanCraftApp {
                     self.say(Tone::Warning, format!("{} is not a ScanCraft project (.scancraft) or bundle (.scancraftz)", first.display()));
                 }
             }
-            P::SaveFolder => self.settings.project_path = first.display().to_string(),
-            P::SaveBundle | P::SaveProjectAs => {
-                // An answer to a close or quit question that no longer stands (another tab was
-                // shown, or the close was cancelled meanwhile): it is not a Save As from a card.
-                if picked.purpose == P::SaveProjectAs && !self.awaiting_save_as {
-                    return;
-                }
-                let ext = scancraft_io::project::BUNDLE_EXTENSION;
-                let asked = scancraft_io::project::has_extension(&first, ext);
-                let path = if asked { first } else { std::path::PathBuf::from(format!("{}.{ext}", first.display())) };
-                self.settings.project_path = path.display().to_string();
-                if picked.purpose == P::SaveProjectAs {
-                    // The answer to a close or quit question: save there now; the save itself
-                    // carries on with the close / quit it was asked for.
-                    self.awaiting_save_as = false;
-                    // The dialog has no parent window: something (Clean, Align, a capture) may
-                    // have started meanwhile, and the save cannot run beside it.
-                    if let Some(why) = self.tool_blocked(Tool::SaveProject) {
-                        self.save_refused(format!("{why} · not saved"));
-                        return;
-                    }
-                    // (The file dialog has asked about replacing a file with this very name.)
-                    self.save_project_with(path, asked);
-                }
-            }
+            P::SaveFolder => self.settings.save_folder = first.display().to_string(),
             P::WorkRoot => {
                 // Open bundles keep their working folders under the old root, which crash
                 // recovery goes on checking.
@@ -6104,8 +6065,19 @@ impl ScanCraftApp {
                     if let Some(store) = store {
                         std::mem::replace(&mut self.project.store, store).close();
                     }
-                    self.project.path = Some(path);
+                    self.project.path = Some(path.clone());
                     self.project.name = name;
+                    // The name is the user's now (confirmed by saving), and the card's fields
+                    // follow the place saved to.
+                    self.project.named = true;
+                    self.set_save_fields_from(&path);
+                    // The folder and the form of a save from the card become the default for the
+                    // next new project.
+                    if std::mem::take(&mut self.save_from_card) {
+                        self.prefs.last_save_folder = path.parent().map(std::path::Path::to_path_buf);
+                        self.prefs.last_save_bundle = Some(scancraft_io::project::has_extension(&path, scancraft_io::project::BUNDLE_EXTENSION));
+                        self.save_prefs();
+                    }
                     // Notes typed and changes made while the save ran are not in the file.
                     // (Nor the last frames of a capture that was still being finished: those are
                     // taken first, if they are in by now.)
@@ -13321,32 +13293,35 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn save_all_on_quit_asks_where_to_save_a_never_saved_project_then_closes() {
-        use crate::file_picker::{FilePicker, PickPurpose};
+    fn save_all_on_quit_opens_the_card_for_a_project_without_a_name_then_closes() {
         let mut app = app();
         let (d1, d2) = (temp_dir("saveall-1"), temp_dir("saveall-2"));
+        app.prefs.last_save_folder = Some(d2.clone());
         add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
         app.project.path = Some(d1.clone());
         app.new_tab();
         add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
-        // Never saved: Save All asks where to put it instead of stopping.
-        assert_eq!(app.dirty_without_folder().len(), 1);
+        // Never saved and without a name: Save All opens the Save card for it.
+        assert_eq!(app.dirty_without_name().len(), 1);
         app.save_all_then_quit();
         for _ in 0..4 {
             finish_job(&mut app);
             app.poll_jobs();
         }
         assert!(scancraft_io::project::is_project(&d1), "the project with a folder is saved first");
-        assert!(app.awaiting_save_as && app.busy.is_none(), "the never-saved project asks where to save");
+        assert_eq!(app.tool, Some(Tool::SaveProject), "the card asks where to save the project without a name");
+        assert!(app.busy.is_none());
         assert!(!app.close_window, "nothing quits before it is saved");
-        // The Save As… file dialog is answered here (a dialog would open from the frame loop).
-        let bundle = d2.join("Untitled project.scancraftz");
-        app.picker = FilePicker::answered(PickPurpose::SaveProjectAs, vec![bundle.clone()]);
-        app.poll_picker();
+        // The card is answered here (a window would show it).
+        app.settings.save_folder = d2.display().to_string();
+        app.settings.save_name = "Untitled project".to_string();
+        app.settings.save_bundle = true;
+        app.run_tool(Tool::SaveProject);
         for _ in 0..4 {
             finish_job(&mut app);
             app.poll_jobs();
         }
+        let bundle = d2.join("Untitled project.scancraftz");
         assert_eq!(app.project.path.as_deref(), Some(bundle.as_path()), "{}", app.status);
         assert!(!app.any_dirty());
         assert!(app.close_window && app.quit_confirmed, "the window closes once all are saved");
@@ -13355,82 +13330,130 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn save_as_for_a_never_saved_project_carries_on_with_the_close() {
-        use crate::file_picker::{FilePicker, PickPurpose};
+    fn save_all_saves_a_named_project_to_the_default_place_without_the_card() {
+        let (d1, d2) = (temp_dir("saveall-named-1"), temp_dir("saveall-named-2"));
+        let mut app = app();
+        app.prefs.last_save_folder = Some(d2.clone());
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.project.path = Some(d1.clone());
+        app.new_tab();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.rename_project("Bracket").unwrap();
+        assert!(app.dirty_without_name().is_empty(), "a named project is not asked for");
+        app.save_all_then_quit();
+        for _ in 0..6 {
+            finish_job(&mut app);
+            app.poll_jobs();
+        }
+        assert_eq!(app.tool, None, "no card for a named project");
+        assert!(scancraft_io::project::is_project(&d2.join("Bracket")), "saved to the default place: {}", app.status);
+        assert!(app.close_window && app.quit_confirmed, "the window closes once all are saved: {}", app.status);
+        let _ = std::fs::remove_dir_all(&d1);
+        let _ = std::fs::remove_dir_all(&d2);
+    }
+
+    #[test]
+    fn the_close_question_button_says_save_for_a_named_project() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        assert_eq!(app.close_question().1, Some("Save As…"), "without a name the card asks");
+        app.rename_project("Bracket").unwrap();
+        assert_eq!(app.close_question().1, Some("Save"), "named: saved to the default place directly");
+        app.project.path = Some(temp_dir("closeq").join("Bracket"));
+        assert_eq!(app.close_question().1, Some("Save"), "saved: saved to its place");
+    }
+
+    #[test]
+    fn the_card_for_a_never_saved_project_carries_on_with_the_close() {
         let dir = temp_dir("saveas-close");
         let mut app = app();
         add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
         assert!(app.project.path.is_none() && app.dirty());
         app.close_prompt = Some(ClosePrompt::Tab);
-        // The close question's Save As…: nothing is saved yet, and the close waits.
+        // The close question's Save As…: the card opens, nothing is saved yet, the close waits.
         app.save_then_close();
-        assert!(app.awaiting_save_as && app.pending_close && app.busy.is_none());
+        assert_eq!(app.tool, Some(Tool::SaveProject));
+        assert!(app.pending_close && app.busy.is_none());
         let bundle = dir.join("Part.scancraftz");
-        app.picker = FilePicker::answered(PickPurpose::SaveProjectAs, vec![bundle.clone()]);
-        app.poll_picker();
+        app.set_save_fields_from(&bundle);
+        app.run_tool(Tool::SaveProject);
         finish_job(&mut app);
         app.poll_jobs();
         // The project was saved there and the tab closed into an empty one.
-        assert!(scancraft_io::project::is_project(&bundle) || bundle.is_file(), "{}", app.status);
+        assert!(bundle.is_file(), "{}", app.status);
         assert!(app.passes.is_empty(), "the saved tab was closed");
         assert!(app.project.path.is_none(), "a fresh project took its place");
-        assert!(!app.awaiting_save_as && !app.pending_close);
+        assert!(!app.pending_close && app.tool.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn a_cancelled_save_as_on_close_keeps_the_tab() {
-        use crate::file_picker::{FilePicker, PickPurpose};
+    fn cancelling_the_card_on_close_keeps_the_tab() {
         let mut app = app();
         add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
         app.close_prompt = Some(ClosePrompt::Tab);
         app.save_then_close();
-        assert!(app.awaiting_save_as && app.pending_close);
-        // The dialog is closed without a name: nothing is saved and the tab stays open.
-        app.picker = FilePicker::answered(PickPurpose::SaveProjectAs, Vec::new());
-        app.poll_picker();
+        assert_eq!(app.tool, Some(Tool::SaveProject));
+        assert!(app.pending_close);
+        // Cancel in the card: nothing is saved and the tab stays open.
+        app.close_tool();
         assert!(app.passes.len() == 1 && app.dirty(), "the tab is still there, unsaved");
-        assert!(!app.awaiting_save_as && !app.pending_close);
+        assert!(!app.pending_close && app.tool.is_none());
         assert!(app.status.contains("Not saved"), "{}", app.status);
     }
 
     #[test]
-    fn a_save_as_answer_while_another_job_runs_is_reported() {
-        use crate::file_picker::{FilePicker, PickPurpose};
-        // The file dialog has no parent window: a job (Clean, Align, …) may start while it is
-        // open. The save cannot run beside it; the close does not happen and that is said.
+    fn cancelling_the_card_on_save_all_stops_the_quit() {
+        // Save All opened the card for a project without a name; Cancel stops the quit, and what
+        // was saved stays saved.
+        let (d1, d2) = (temp_dir("saveall-cancel-1"), temp_dir("saveall-cancel-2"));
+        let mut app = app();
+        app.prefs.last_save_folder = Some(d2.clone());
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.project.path = Some(d1.clone());
+        app.new_tab();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.save_all_then_quit();
+        for _ in 0..4 {
+            finish_job(&mut app);
+            app.poll_jobs();
+        }
+        assert_eq!(app.tool, Some(Tool::SaveProject), "the card asks for the project without a name");
+        app.close_tool();
+        assert!(!app.close_window && !app.quit_confirmed, "the quit is stopped");
+        assert!(app.save_all_queue.is_none());
+        assert!(app.dirty(), "the project without a name is still unsaved");
+        assert!(scancraft_io::project::is_project(&d1), "the first project stays saved");
+        assert!(app.status.contains("Not saved"), "{}", app.status);
+        let _ = std::fs::remove_dir_all(&d1);
+        let _ = std::fs::remove_dir_all(&d2);
+    }
+
+    #[test]
+    fn the_card_save_waits_for_another_job_to_end() {
+        // The card is in the window, so unlike the old file dialog no answer can arrive beside a
+        // running job: its Save is disabled while one runs (run_tool guards it too), and the
+        // close still waits for a save.
         let dir = temp_dir("saveas-busy");
         let mut app = app();
         add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
         app.close_prompt = Some(ClosePrompt::Tab);
         app.save_then_close();
-        assert!(app.awaiting_save_as && app.pending_close);
+        assert_eq!(app.tool, Some(Tool::SaveProject));
         app.busy = Some("Cleaning".into());
         let bundle = dir.join("Part.scancraftz");
-        app.picker = FilePicker::answered(PickPurpose::SaveProjectAs, vec![bundle.clone()]);
-        app.poll_picker();
+        app.set_save_fields_from(&bundle);
+        app.run_tool(Tool::SaveProject);
         assert!(!bundle.exists(), "nothing was written beside the running job");
         assert!(app.passes.len() == 1 && app.dirty(), "the tab stays, unsaved");
-        assert!(!app.awaiting_save_as && !app.pending_close);
-        assert!(app.status.contains("Another operation is running") && app.status.contains("not saved"), "{}", app.status);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_save_as_answer_to_a_question_that_is_gone_is_ignored() {
-        use crate::file_picker::{FilePicker, PickPurpose};
-        // The close was cancelled (or another tab shown) while the dialog was open: its answer
-        // is not a Save As for the project now shown.
-        let dir = temp_dir("saveas-stale");
-        let mut app = app();
-        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
-        let before = app.settings.project_path.clone();
-        let bundle = dir.join("Part.scancraftz");
-        app.picker = FilePicker::answered(PickPurpose::SaveProjectAs, vec![bundle.clone()]);
-        app.poll_picker();
-        assert!(!bundle.exists(), "nothing is saved");
-        assert!(app.project.path.is_none());
-        assert_eq!(app.settings.project_path, before, "the stale answer does not even become the proposed place");
+        assert!(app.pending_close, "the close still waits for a save");
+        // Once the job has ended, Save works and the close carries on.
+        app.busy = None;
+        app.run_tool(Tool::SaveProject);
+        finish_job(&mut app);
+        app.poll_jobs();
+        assert!(bundle.is_file(), "{}", app.status);
+        assert!(app.passes.is_empty(), "the saved tab was closed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -16222,11 +16245,11 @@ pub(crate) mod tests {
         let copy = other.project.store.data_dir().expect("the unpacked copy");
         assert!(copy.starts_with(&root) && copy.join("pass-1").join("raw.bin").is_file());
         assert!(scancraft_io::workdir::leftovers(&root).iter().all(|l| matches!(l.status, scancraft_io::workdir::LeftoverStatus::InUse(_))));
-        assert!(other.settings.project_path.ends_with("Bracket (2).scancraftz"), "{}", other.settings.project_path);
+        assert!(other.save_target_field().ends_with("Bracket (2).scancraftz"), "{}", other.save_target_field().display());
         assert_eq!(holder(&LockFile::path_for(&bundle)).unwrap().host, "OTHER-PC");
         // Saved to the proposed bundle: the raw recording and the later fields come along, and
         // the copy goes once the tab has moved there.
-        let proposed = std::path::PathBuf::from(&other.settings.project_path);
+        let proposed = other.save_target_field();
         other.save_project(proposed.clone());
         finish_job(&mut other);
         assert!(other.project.store.is_bundle(), "{}", other.status);
@@ -16285,8 +16308,8 @@ pub(crate) mod tests {
         };
         let (mut first, mut second) = (open_copy(), open_copy());
         let proposal = dir.join("Bracket (2)");
-        assert_eq!(std::path::PathBuf::from(&first.settings.project_path), proposal);
-        assert_eq!(std::path::PathBuf::from(&second.settings.project_path), proposal);
+        assert_eq!(first.save_target_field(), proposal);
+        assert_eq!(second.save_target_field(), proposal);
         // The second saves there (with a pass more) and lets go.
         add_fixed_pass(&mut second, 9, table_and_block(), Transform::default());
         second.save_project(proposal.clone());
@@ -16301,7 +16324,7 @@ pub(crate) mod tests {
         assert!(!first.pending_close, "a close waiting for the save stays open");
         assert_eq!(on_disk(&proposal).passes.len(), 2, "the other save is untouched");
         let next = dir.join("Bracket (3)");
-        assert_eq!(std::path::PathBuf::from(&first.settings.project_path), next);
+        assert_eq!(first.save_target_field(), next);
         assert!(first.status.contains("Bracket (3)"), "{}", first.status);
         first.save_project(next.clone());
         finish_job(&mut first);
@@ -16510,7 +16533,7 @@ pub(crate) mod tests {
         app.save_project(folder.clone());
         app.save_conflict_as();
         assert_eq!(app.tool, Some(Tool::SaveProject));
-        let proposed = std::path::PathBuf::from(&app.settings.project_path);
+        let proposed = app.save_target_field();
         assert_eq!(proposed, dir.join("Bracket (2)"));
         app.save_project(proposed.clone());
         finish_job(&mut app);
@@ -16886,7 +16909,7 @@ pub(crate) mod tests {
         assert!(other.dirty(), "a recovered copy holds unsaved work");
         assert!(other.project.path.is_none() && other.project.name.ends_with("(recovered)"), "{:?}", other.project.name);
         assert!(other.status.contains("bundle's folder is gone: Save asks for a new place"), "{}", other.status);
-        let proposed = std::path::PathBuf::from(&other.settings.project_path);
+        let proposed = other.save_target_field();
         assert!(proposed.parent().is_some_and(|p| p.is_dir()) || !proposed.starts_with(&dir), "proposed where it can be saved: {}", proposed.display());
         let saved = dir.join("Lid (recovered).scancraftz");
         other.save_project(saved.clone());
@@ -17108,13 +17131,395 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_save_form_switches_between_folder_and_bundle_paths() {
-        use crate::ui_panels::switch_save_form;
-        assert_eq!(switch_save_form(r"C:\Scans\Bracket", true), r"C:\Scans\Bracket.scancraftz");
-        assert_eq!(switch_save_form(r"C:\Scans\Bracket\", true), r"C:\Scans\Bracket.scancraftz");
-        assert_eq!(switch_save_form(r"C:\Scans\Bracket.SCANCRAFTZ", false), r"C:\Scans\Bracket");
-        assert_eq!(switch_save_form(r"C:\Scans\Bracket.scancraftz", true), r"C:\Scans\Bracket.scancraftz");
-        assert_eq!(switch_save_form("", true), "");
+    fn the_save_form_changes_neither_name_nor_folder_and_the_target_follows_it() {
+        // Switching Save as flips only the form flag; the target is made from the three fields.
+        let mut app = app();
+        let sep = std::path::MAIN_SEPARATOR;
+        let dir = format!("C:{sep}Scans");
+        app.settings.save_folder = dir.clone();
+        app.settings.save_name = "Bracket v1.2".to_string();
+        app.settings.save_bundle = false;
+        assert_eq!(app.save_target_field().display().to_string(), format!("{dir}{sep}Bracket v1.2"));
+        app.settings.save_bundle = true;
+        assert_eq!(app.save_target_field().display().to_string(), format!("{dir}{sep}Bracket v1.2.scancraftz"), "dots stay whole as a bundle");
+        assert_eq!(app.settings.save_folder, dir);
+        assert_eq!(app.settings.save_name, "Bracket v1.2");
+        // The fields filled from a place: parent into Save in, name into Name, form into Save as.
+        app.set_save_fields_from(std::path::Path::new(&format!("{dir}{sep}Bracket v1.2.scancraftz")));
+        assert_eq!((app.settings.save_folder.as_str(), app.settings.save_name.as_str(), app.settings.save_bundle), (dir.as_str(), "Bracket v1.2", true));
+        app.set_save_fields_from(std::path::Path::new(&format!("{dir}{sep}Bracket v1.2")));
+        assert_eq!((app.settings.save_folder.as_str(), app.settings.save_name.as_str(), app.settings.save_bundle), (dir.as_str(), "Bracket v1.2", false));
+    }
+
+    #[test]
+    fn the_save_card_fields_follow_the_project_and_focus_the_name_when_unnamed() {
+        let dir = temp_dir("cardfields");
+        let mut app = app();
+        // A new project: the default folder, its untitled name, the preferences' form; the Name
+        // field takes the keyboard with its text selected.
+        app.open_tool(Tool::SaveProject);
+        assert_eq!(app.settings.save_folder, app.prefs.default_save_folder().display().to_string());
+        assert_eq!(app.settings.save_name, "Untitled project");
+        assert!(!app.settings.save_bundle);
+        assert!(app.save_name_focus, "an unnamed project: the Name field is focused");
+        app.close_tool();
+        assert!(!app.save_name_focus);
+        // A saved project: its place fills the three fields, and the name is not focused again.
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        let folder = dir.join("Bracket");
+        app.save_project(folder.clone());
+        finish_job(&mut app);
+        assert!(app.project.named, "saved: the name is the user's now");
+        app.open_tool(Tool::SaveProject);
+        assert_eq!(app.settings.save_folder, dir.display().to_string());
+        assert_eq!(app.settings.save_name, "Bracket");
+        assert!(!app.settings.save_bundle);
+        assert!(!app.save_name_focus, "a saved project has its name");
+        app.close_tool();
+        // Cancel changes nothing: the tab's name and place are as they were.
+        app.open_tool(Tool::SaveProject);
+        app.settings.save_name = "Typed but cancelled".to_string();
+        app.close_tool();
+        assert_eq!(app.project.name, "Bracket");
+        assert_eq!(app.project.path.as_deref(), Some(folder.as_path()));
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_from_the_card_writes_under_its_name_and_keeps_the_folder_and_form() {
+        let dir = temp_dir("cardsave");
+        let make_app: fn() -> ScanCraftApp = app;
+        let mut app = make_app();
+        app.prefs_path = Some(dir.join("settings.json"));
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.open_tool(Tool::SaveProject);
+        app.settings.save_folder = dir.display().to_string();
+        app.settings.save_name = "Bracket v1.2".to_string();
+        app.settings.save_bundle = true;
+        app.run_tool(Tool::SaveProject);
+        finish_job(&mut app);
+        let bundle = dir.join("Bracket v1.2.scancraftz");
+        assert_eq!(app.project.path.as_deref(), Some(bundle.as_path()), "{}", app.status);
+        assert_eq!(app.project.name, "Bracket v1.2", "dots stay whole as a bundle");
+        assert!(app.project.named);
+        assert!(bundle.is_file(), "{}", app.status);
+        assert_eq!(app.prefs.last_save_folder.as_deref(), Some(dir.as_path()), "the card's folder is kept");
+        assert_eq!(app.prefs.last_save_bundle, Some(true), "the card's form is kept");
+        let kept = crate::storage::Prefs::load(&dir.join("settings.json"));
+        assert_eq!(kept.last_save_folder.as_deref(), Some(dir.as_path()), "written to settings.json");
+        assert_eq!(kept.last_save_bundle, Some(true));
+        // The next new project defaults to that folder and form.
+        app.new_tab();
+        app.open_tool(Tool::SaveProject);
+        assert_eq!(app.settings.save_folder, dir.display().to_string());
+        assert!(app.settings.save_bundle);
+        app.close_tool();
+        // Reopened, the name comes back whole (the first app lets the bundle go first: one
+        // process cannot open the same project twice).
+        app.switch_tab(0);
+        release(&mut app);
+        let mut other = make_app();
+        other.open_project(bundle.clone());
+        finish_job(&mut other);
+        assert_eq!(other.project.name, "Bracket v1.2", "{}", other.status);
+        release(&mut other);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refused_name_or_folder_saves_nothing() {
+        let dir = temp_dir("cardrefused");
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.open_tool(Tool::SaveProject);
+        app.settings.save_folder = dir.display().to_string();
+        for bad in ["", "a/b", "CON", "Bracket.", &"x".repeat(101)] {
+            app.settings.save_name = bad.to_string();
+            app.run_tool(Tool::SaveProject);
+            assert!(app.busy.is_none() && app.project.path.is_none(), "{bad:?}: nothing saved ({})", app.status);
+            assert!(app.status.contains("Not saved"), "{bad:?}: {}", app.status);
+        }
+        app.settings.save_name = "Bracket".to_string();
+        app.settings.save_folder = "relative".to_string();
+        app.run_tool(Tool::SaveProject);
+        assert!(app.project.path.is_none(), "a relative folder saves nothing: {}", app.status);
+        // A folder that is itself a project is refused with its reason.
+        let project = dir.join("Part");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("Part.scancraft"), b"{}").unwrap();
+        app.settings.save_folder = project.display().to_string();
+        app.run_tool(Tool::SaveProject);
+        assert!(app.project.path.is_none());
+        assert!(app.status.contains("is a project itself"), "{}", app.status);
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_a_saved_project_under_another_name_moves_the_tab_and_keeps_the_old_place() {
+        let dir = temp_dir("saveasname");
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        let first = dir.join("Bracket");
+        app.save_project(first.clone());
+        finish_job(&mut app);
+        // Save As… under another name: the card's fields, then Save.
+        app.open_tool(Tool::SaveProject);
+        app.settings.save_name = "Bracket (2)".to_string();
+        app.run_tool(Tool::SaveProject);
+        finish_job(&mut app);
+        let second = dir.join("Bracket (2)");
+        assert_eq!(app.project.path.as_deref(), Some(second.as_path()), "{}", app.status);
+        assert_eq!(app.project.name, "Bracket (2)");
+        assert!(scancraft_io::project::is_project(&first), "the old place stays");
+        assert!(scancraft_io::project::is_project(&second));
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------ the project's name in the tab
+
+    #[test]
+    fn the_tab_edit_names_the_project_enter_takes_it_esc_leaves_the_old_one() {
+        let mut app = app();
+        assert!(!app.project.named, "a new project has no given name");
+        assert!(app.begin_tab_rename(), "an unsaved project is named in its tab");
+        app.tab_rename.as_mut().unwrap().name = "Bracket v1.2".to_string();
+        assert!(app.accept_tab_rename(), "Enter takes the name");
+        assert_eq!(app.project.name, "Bracket v1.2");
+        assert!(app.project.named, "a name from the user");
+        assert!(app.tab_rename.is_none());
+        assert_eq!(app.settings.save_name, "Bracket v1.2", "the Save card's Name field follows");
+        // Esc leaves the old name.
+        assert!(app.begin_tab_rename());
+        app.tab_rename.as_mut().unwrap().name = "Other".to_string();
+        app.cancel_tab_rename();
+        assert_eq!(app.project.name, "Bracket v1.2");
+        assert!(app.tab_rename.is_none());
+        // A click elsewhere takes the name (lost focus accepts, as Enter does).
+        assert!(app.begin_tab_rename());
+        app.tab_rename.as_mut().unwrap().name = "Bracket 2".to_string();
+        assert!(app.accept_tab_rename());
+        assert_eq!(app.project.name, "Bracket 2");
+        release(&mut app);
+    }
+
+    #[test]
+    fn the_window_title_follows_the_active_projects_given_name() {
+        let mut app = app();
+        let plain = crate::ui_shell::window_title();
+        assert_eq!(app.desired_window_title(), plain, "an untitled project keeps the plain title");
+        app.rename_project("Bracket").unwrap();
+        assert_eq!(app.desired_window_title(), crate::ui_shell::window_title_with_name("Bracket"), "a given name shows in the title");
+        // The title follows the active tab.
+        app.new_tab();
+        assert_eq!(app.desired_window_title(), plain, "the new tab is untitled");
+        app.switch_tab(0);
+        assert_eq!(app.desired_window_title(), crate::ui_shell::window_title_with_name("Bracket"), "switching back restores the name");
+        // A read-only copy is not a given name ("… (read-only)" stays out of the title).
+        app.project.name = "Bracket (read-only)".to_string();
+        app.project.named = false;
+        assert_eq!(app.desired_window_title(), plain);
+        release(&mut app);
+    }
+
+    #[test]
+    fn a_refused_tab_name_keeps_the_field_open_with_its_reason() {
+        let mut app = app();
+        let bad_names = [
+            "",
+            "   ",
+            "a/b",
+            "a\\b",
+            "a:b",
+            "a*b",
+            "a?b",
+            "a\"b",
+            "a<b",
+            "a>b",
+            "a|b",
+            "a\u{1}b",
+            "CON",
+            "prn.txt",
+            "Aux",
+            "NUL",
+            "COM1",
+            "com9.txt",
+            "LPT1",
+            "LPT9",
+            "Bracket.",
+        ];
+        for bad in bad_names {
+            assert!(app.rename_project(bad).is_err(), "{bad:?} is refused");
+        }
+        assert!(app.rename_project(&"x".repeat(101)).is_err(), "101 characters are refused");
+        for good in ["Bracket", "  Bracket  ", "Bracket v1.2", "COM0", "LPT0", "console", "Bracket.con"] {
+            assert!(app.rename_project(good).is_ok(), "{good:?} is allowed");
+        }
+        assert!(app.rename_project(&"x".repeat(100)).is_ok(), "100 characters are allowed");
+        app.rename_project("Bracket").unwrap();
+        // The edit stays open with the reason, the old name stands.
+        assert!(app.begin_tab_rename());
+        app.tab_rename.as_mut().unwrap().name = "NUL".to_string();
+        assert!(!app.accept_tab_rename(), "refused: the field stays open");
+        assert!(app.tab_rename.as_ref().unwrap().reason.is_some());
+        assert_eq!(app.project.name, "Bracket");
+        app.cancel_tab_rename();
+        release(&mut app);
+    }
+
+    #[test]
+    fn the_tab_edit_works_while_a_scan_runs_but_not_while_a_save_runs() {
+        let mut app = app();
+        app.capture = Capture::Running;
+        assert!(app.begin_tab_rename(), "a running scan does not block the name edit");
+        app.tab_rename.as_mut().unwrap().name = "Bracket".to_string();
+        assert!(app.accept_tab_rename());
+        assert_eq!(app.project.name, "Bracket");
+        app.capture = Capture::Idle;
+        // A save runs: refused, with the reason for the tooltip.
+        app.busy = Some("Saving the project".to_string());
+        assert!(app.save_running());
+        assert!(!app.begin_tab_rename());
+        assert_eq!(app.tab_rename_blocked().as_deref(), Some("Wait for the save to finish"));
+        app.busy = None;
+        assert!(!app.save_running());
+        assert!(app.begin_tab_rename());
+        app.cancel_tab_rename();
+        release(&mut app);
+    }
+
+    #[test]
+    fn a_saved_project_refuses_the_tab_edit_and_save_as_offers_another_name() {
+        let dir = temp_dir("tabeditsaved");
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.save_project(dir.join("Bracket"));
+        finish_job(&mut app);
+        assert!(app.project.named);
+        assert!(!app.begin_tab_rename(), "a saved project is renamed by Save As…");
+        assert_eq!(
+            app.tab_rename_blocked().as_deref(),
+            Some("Saved as Bracket. Save As… saves it under another name")
+        );
+        // Save As… opens the card with the project's place in the fields.
+        app.open_tool(Tool::SaveProject);
+        assert_eq!(app.settings.save_name, "Bracket");
+        assert_eq!(app.settings.save_folder, dir.display().to_string());
+        app.close_tool();
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn everything_that_shows_the_name_follows_the_tab_edit() {
+        // A new project has no given name: "Untitled project" is not one.
+        let mut empty = app();
+        assert!(empty.project.name == "Untitled project" && !empty.project.named);
+        release(&mut empty);
+        let mut app = app();
+        app.rename_project("Bracket v1.2").unwrap();
+        assert_eq!(app.export_default_name(ExportFormat::PlyCloud), "Bracket v1.2 points.ply");
+        let labels = app.tab_labels();
+        assert_eq!(labels[0].name, "Bracket v1.2", "the tab shows it");
+        release(&mut app);
+    }
+
+    #[test]
+    fn no_app_shortcut_fires_while_a_name_field_has_the_keys() {
+        let mut app = app();
+        assert!(!app.name_field_has_keys());
+        assert!(app.begin_tab_rename());
+        assert!(app.name_field_has_keys(), "the tab's edit holds the keys");
+        app.cancel_tab_rename();
+        assert!(!app.name_field_has_keys());
+        // A pass rename holds them too (the pre-existing rule the main loop keeps).
+        app.pass_rename = Some((1, "Pass 1".to_string(), false));
+        assert!(app.name_field_has_keys());
+        app.pass_rename = None;
+        assert!(!app.name_field_has_keys());
+        release(&mut app);
+    }
+
+    #[test]
+    fn two_tabs_name_their_projects_independently_and_switching_ends_the_edit() {
+        let mut app = app();
+        app.rename_project("One").unwrap();
+        app.new_tab();
+        assert_eq!(app.project.name, "Untitled project", "no open tab holds that name now");
+        app.rename_project("Two").unwrap();
+        app.switch_tab(0);
+        assert_eq!(app.project.name, "One");
+        assert_eq!(app.settings.save_name, "One", "each tab keeps its own Save card fields");
+        // An edit in progress ends when the tab is left.
+        assert!(app.begin_tab_rename());
+        app.new_tab();
+        assert!(app.tab_rename.is_none(), "switching tabs drops the edit");
+        release(&mut app);
+    }
+
+    // ------------------------------------------------------------ the Save button (step 3)
+
+    #[test]
+    fn the_save_button_saves_at_once_where_the_project_lives() {
+        let dir = temp_dir("savebutton");
+        let mut app = app();
+        app.prefs.last_save_folder = Some(dir.clone());
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        // A project without a name: the button opens the card, nothing is saved.
+        app.save_button();
+        assert_eq!(app.tool, Some(Tool::SaveProject), "the card opens");
+        assert!(app.busy.is_none() && app.project.path.is_none());
+        app.close_tool();
+        // A named project that was never saved: written to the default place at once.
+        app.rename_project("Bracket").unwrap();
+        app.save_button();
+        assert_eq!(app.tool, None, "no card for a named project");
+        assert!(app.busy.is_some(), "a save starts at once");
+        finish_job(&mut app);
+        assert_eq!(app.project.path.as_deref(), Some(dir.join("Bracket").as_path()), "{}", app.status);
+        assert!(app.status.contains("Saved") && app.status.contains("Bracket"), "the message says where: {}", app.status);
+        // A saved project: the button saves to its own place at once, without the card.
+        add_fixed_pass(&mut app, 2, table_and_block(), Transform::default());
+        app.save_button();
+        assert_eq!(app.tool, None);
+        assert!(app.busy.is_some());
+        finish_job(&mut app);
+        assert_eq!(app.project.path.as_deref(), Some(dir.join("Bracket").as_path()), "{}", app.status);
+        assert!(!app.dirty(), "saved: {}", app.status);
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_direct_save_onto_another_project_asks_and_writes_nothing() {
+        let dir = temp_dir("twonames");
+        let mut app = app();
+        app.prefs.last_save_folder = Some(dir.clone());
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.rename_project("Bracket").unwrap();
+        app.save_button();
+        finish_job(&mut app);
+        assert_eq!(app.project.path.as_deref(), Some(dir.join("Bracket").as_path()), "{}", app.status);
+        app.close_active_tab();
+        // The second tab, same name: the default place holds the first project, so the question
+        // asks and nothing is overwritten.
+        add_fixed_pass(&mut app, 2, table_and_block(), Transform::default());
+        app.rename_project("Bracket").unwrap();
+        app.save_button();
+        assert!(app.save_conflict.is_some(), "the question about the other project: {}", app.status);
+        assert!(app.busy.is_none() && app.project.path.is_none(), "nothing saved before the answer");
+        let on_disk = scancraft_io::project::read_project_file(&scancraft_io::project::locate(&dir.join("Bracket")).unwrap().file).unwrap();
+        assert_eq!(on_disk.passes.len(), 1, "the first project is untouched");
+        // Its Save As… opens the card with a free name beside the original.
+        app.save_conflict_as();
+        assert_eq!(app.tool, Some(Tool::SaveProject));
+        assert_eq!(app.settings.save_name, "Bracket (2)", "a free name is proposed: {}", app.settings.save_name);
+        assert_eq!(app.settings.save_folder, dir.display().to_string());
+        app.close_tool();
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ------------------------------------------------------------ capture records and replay

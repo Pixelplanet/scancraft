@@ -253,12 +253,110 @@ pub fn occupied(target: &Path) -> Option<String> {
     (has_file || has_pass()).then(|| format!("{} holds the data of another project.", target.display()))
 }
 
-/// `path` when nothing is there, else the first free name beside it ([`free_sibling`]).
-pub fn free_path(path: PathBuf) -> PathBuf {
-    if path.exists() {
-        free_sibling(&path)
+/// `Documents/ScanCraft`, where exports and projects go unless a folder is given.
+pub fn documents_dir() -> PathBuf {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map(|h| Path::new(&h).join("Documents").join("ScanCraft"))
+        .unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Why `name` cannot be a project's name (Windows' rules on every system), in plain words;
+/// `None` when the name is allowed. Spaces around the name are trimmed (here and by the
+/// callers, which store the trimmed name). A name may contain dots (`Bracket v1.2` stays whole).
+pub fn name_problem(name: &str) -> Option<&'static str> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Some("Enter a name");
+    }
+    if name.chars().count() > 100 {
+        return Some("A name may be at most 100 characters");
+    }
+    if name.chars().any(|c| "\\/:*?\"<>|".contains(c) || c.is_control()) {
+        return Some("A name may not contain \\ / : * ? \" < > | or control characters");
+    }
+    if name.ends_with('.') {
+        return Some("A name may not end with a dot");
+    }
+    // Reserved names, also with an extension (`CON.txt` is reserved too): the part before the
+    // first dot, uppercased.
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+    if reserved {
+        return Some("That name is reserved by Windows (CON, PRN, AUX, NUL, COM1-9, LPT1-9)");
+    }
+    None
+}
+
+/// Why `folder` cannot be the folder to save in, in plain words; `None` when it is allowed. The
+/// folder may not exist yet (the save creates it).
+pub fn folder_problem(folder: &str) -> Option<String> {
+    let folder = folder.trim().trim_matches('"').trim();
+    if folder.is_empty() {
+        return Some("Enter the folder to save in".into());
+    }
+    let path = Path::new(folder);
+    if !path.is_absolute() {
+        return Some("Enter the full path of the folder, from the drive up".into());
+    }
+    if path.is_file() {
+        return Some(format!("{folder} is a file: choose a folder"));
+    }
+    if scancraft_io::project::is_project(path) {
+        return Some(format!("{folder} is a project itself: choose the folder above it"));
+    }
+    None
+}
+
+/// The place a save writes: `folder/name` as a project folder, `folder/name.scancraftz` as a
+/// bundle. The one function the Save card, the direct save and close / quit all build their
+/// target with.
+pub fn save_target(folder: &str, name: &str, bundle: bool) -> PathBuf {
+    let dir = PathBuf::from(folder.trim().trim_matches('"').trim());
+    let name = name.trim();
+    if bundle {
+        dir.join(format!("{name}.{}", scancraft_io::project::BUNDLE_EXTENSION))
     } else {
-        path
+        dir.join(name)
+    }
+}
+
+/// A pasted path that ends in `.scancraftz`, split into its folder and its name (the form is a
+/// bundle). `None` when the text is not such a path.
+pub fn split_bundle_path(text: &str) -> Option<(PathBuf, String)> {
+    let text = text.trim().trim_matches('"').trim();
+    let path = Path::new(text);
+    if !scancraft_io::project::has_extension(path, scancraft_io::project::BUNDLE_EXTENSION) {
+        return None;
+    }
+    let name = path.file_stem()?.to_string_lossy().into_owned();
+    let folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    Some((folder, name))
+}
+
+/// Whether the drive `folder` is on is gone (Windows: its root does not exist; elsewhere: the
+/// first component under the root does not). A folder that may still be created is not gone.
+pub fn drive_missing(folder: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        if let Some(Component::Prefix(p)) = folder.components().next() {
+            return !Path::new(&format!("{}\\", p.as_os_str().to_string_lossy())).exists();
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        use std::path::Component;
+        let mut c = folder.components();
+        if !matches!(c.next(), Some(Component::RootDir)) {
+            return false;
+        }
+        match c.next() {
+            Some(first) => !Path::new("/").join(first.as_os_str()).exists(),
+            None => false,
+        }
     }
 }
 
@@ -309,6 +407,13 @@ pub struct Prefs {
     /// offline. On by default; several MB per second.
     #[serde(default = "yes")]
     pub record_raw: bool,
+    /// The folder the last save from the Save card wrote into; the default folder for the next
+    /// new project while its drive is there ([`Prefs::default_save_folder`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_save_folder: Option<PathBuf>,
+    /// The form of the last save from the Save card (`true`: a bundle file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_save_bundle: Option<bool>,
     /// Camera View, IR picture: also draw the grey circles for dots the marker detector saw but
     /// tracking does not use (`OverlayKind::Detected`). A diagnostics switch, off by default: on a
     /// sprayed part with laser lines they are mostly line pieces and glints, which to the user
@@ -322,7 +427,16 @@ pub struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { work_root: None, past_work_roots: Vec::new(), bundle_contents: BundleContents::default(), record_raw: true, show_marker_candidates: false, other: Default::default() }
+        Prefs {
+            work_root: None,
+            past_work_roots: Vec::new(),
+            bundle_contents: BundleContents::default(),
+            record_raw: true,
+            last_save_folder: None,
+            last_save_bundle: None,
+            show_marker_candidates: false,
+            other: Default::default(),
+        }
     }
 }
 
@@ -354,6 +468,15 @@ impl Prefs {
     /// The working-folder root in use.
     pub fn work_root(&self) -> PathBuf {
         self.work_root.clone().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(workdir::default_root)
+    }
+
+    /// The folder a new project is proposed in: the last save's folder while its drive is there,
+    /// else `Documents/ScanCraft`.
+    pub fn default_save_folder(&self) -> PathBuf {
+        self.last_save_folder
+            .clone()
+            .filter(|p| !p.as_os_str().is_empty() && !drive_missing(p))
+            .unwrap_or_else(documents_dir)
     }
 
     /// Changes the working-folder root. The one in use so far is remembered (open bundles keep
@@ -394,12 +517,12 @@ mod tests {
     fn a_place_that_is_taken_is_named_and_a_free_one_proposed() {
         let dir = temp("occupied");
         let folder = dir.join("Part");
-        assert_eq!(free_path(folder.clone()), folder);
+        assert!(!folder.exists());
         assert_eq!(occupied(&folder), None);
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("notes.txt"), b"x").unwrap();
         assert_eq!(occupied(&folder), None, "a folder without a project is free to save into");
-        assert_eq!(free_path(folder.clone()), dir.join("Part (2)"));
+        assert_eq!(free_sibling(&folder), dir.join("Part (2)"));
         std::fs::create_dir_all(folder.join("pass-3")).unwrap();
         assert_eq!(occupied(&folder), None);
         std::fs::write(folder.join("pass-3/raw.bin"), b"x").unwrap();
@@ -411,7 +534,7 @@ mod tests {
         assert_eq!(occupied(&bundle), None);
         std::fs::write(&bundle, b"zip").unwrap();
         assert!(occupied(&bundle).is_some());
-        assert_eq!(free_path(bundle), dir.join("Part (2).scancraftz"));
+        assert_eq!(free_sibling(&bundle), dir.join("Part (2).scancraftz"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -479,6 +602,107 @@ mod tests {
         assert_eq!(OpenTarget::of(&dir.join("Part.scancraftz")), Some(OpenTarget::Bundle(dir.join("Part.scancraftz"))));
         assert_eq!(OpenTarget::of(&dir.join("Missing.scancraftz")), None);
         assert!(same_path(&dir.join("a"), &dir.join("a").join("")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_names_follow_windows_rules() {
+        assert_eq!(name_problem("Bracket"), None);
+        assert_eq!(name_problem("Bracket v1.2"), None, "dots are allowed");
+        assert_eq!(name_problem("  Bracket  "), None, "spaces around are trimmed");
+        assert_eq!(name_problem(""), Some("Enter a name"));
+        assert_eq!(name_problem("   "), Some("Enter a name"));
+        for bad in ["a/b", "a\\b", "a:b", "a*b", "a?b", "a\"b", "a<b", "a>b", "a|b", "a\u{1}b"] {
+            assert!(name_problem(bad).is_some(), "{bad:?} is refused");
+        }
+        assert!(name_problem("Bracket.").is_some(), "no dot at the end");
+        assert!(name_problem("CON").is_some() && name_problem("con").is_some() && name_problem("Con.txt").is_some(), "reserved, also with an extension");
+        assert!(name_problem("PRN").is_some() && name_problem("AUX").is_some() && name_problem("NUL").is_some());
+        assert!(name_problem("COM1").is_some() && name_problem("COM9").is_some() && name_problem("LPT1").is_some() && name_problem("LPT9").is_some());
+        assert_eq!(name_problem("COM0"), None, "COM0 is not reserved");
+        assert_eq!(name_problem("COM10"), None);
+        assert_eq!(name_problem("Console"), None);
+        assert!(name_problem(&"x".repeat(101)).is_some(), "at most 100 characters");
+        assert_eq!(name_problem(&"x".repeat(100)), None);
+    }
+
+    #[test]
+    fn save_folders_are_checked() {
+        let dir = temp("folders");
+        assert!(folder_problem("").is_some(), "empty");
+        assert!(folder_problem("Scans").is_some(), "relative");
+        assert!(folder_problem("./Scans").is_some(), "relative");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(folder_problem(&file.display().to_string()).unwrap().contains("is a file"));
+        let project = dir.join("Part");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("Part.scancraft"), b"{}").unwrap();
+        assert_eq!(
+            folder_problem(&project.display().to_string()).unwrap(),
+            format!("{} is a project itself: choose the folder above it", project.display())
+        );
+        assert_eq!(folder_problem(&dir.display().to_string()), None, "an ordinary folder");
+        assert_eq!(folder_problem(&dir.join("new").display().to_string()), None, "one that does not exist yet");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_target_is_made_from_folder_name_and_form() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let dir = format!("C:{sep}Scans");
+        let at = |name: &str, bundle: bool| save_target(&dir, name, bundle).display().to_string();
+        assert_eq!(at("Bracket", false), format!("C:{sep}Scans{sep}Bracket"));
+        assert_eq!(at("Bracket", true), format!("C:{sep}Scans{sep}Bracket.scancraftz"));
+        assert_eq!(at("Bracket v1.2", true), format!("C:{sep}Scans{sep}Bracket v1.2.scancraftz"), "dots stay whole");
+        assert_eq!(at("Bracket v1.2", false), format!("C:{sep}Scans{sep}Bracket v1.2"));
+        assert_eq!(save_target("  C:/Scans  ", " Bracket ", false), PathBuf::from("C:/Scans").join("Bracket"), "trimmed");
+        assert_eq!(save_target(&format!("\"{dir}\""), "Bracket", true).display().to_string(), format!("C:{sep}Scans{sep}Bracket.scancraftz"), "Explorer's quotes");
+    }
+
+    #[test]
+    fn a_pasted_bundle_path_splits_into_folder_and_name() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let dir = format!("C:{sep}Scans");
+        let bundle = format!("{dir}{sep}Bracket v1.2.scancraftz");
+        assert_eq!(split_bundle_path(&bundle), Some((PathBuf::from(&dir), "Bracket v1.2".to_string())));
+        let upper = format!("\"{dir}{sep}Bracket.SCANCRAFTZ\"");
+        assert_eq!(split_bundle_path(&upper), Some((PathBuf::from(&dir), "Bracket".to_string())));
+        assert_eq!(split_bundle_path(&format!("{dir}{sep}Bracket")), None, "not a bundle path");
+        assert_eq!(split_bundle_path("Bracket"), None);
+    }
+
+    #[test]
+    fn a_missing_drive_falls_back_to_documents() {
+        let gone = PathBuf::from("/nonexistent-scancraft-drive-xyz/Scans");
+        assert!(drive_missing(&gone), "the first component under the root is gone");
+        assert!(!drive_missing(&std::env::temp_dir()), "an existing drive");
+        assert!(!drive_missing(Path::new("relative")), "a relative path is not a gone drive");
+        let mut prefs = Prefs::default();
+        assert_eq!(prefs.default_save_folder(), documents_dir());
+        prefs.last_save_folder = Some(gone);
+        assert_eq!(prefs.default_save_folder(), documents_dir(), "the drive is gone: Documents/ScanCraft again");
+        prefs.last_save_folder = Some(std::env::temp_dir());
+        assert_eq!(prefs.default_save_folder(), std::env::temp_dir(), "the last folder while its drive is there");
+        prefs.last_save_folder = Some(PathBuf::new());
+        assert_eq!(prefs.default_save_folder(), documents_dir(), "an empty folder is no folder");
+    }
+
+    #[test]
+    fn the_last_save_folder_and_form_are_kept_in_older_settings_files() {
+        let dir = temp("saveprefs");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, br#"{"record_raw":false}"#).unwrap();
+        let prefs = Prefs::load(&path);
+        assert!(prefs.last_save_folder.is_none() && prefs.last_save_bundle.is_none(), "a settings file from before: no last save");
+        let mut prefs = prefs;
+        prefs.last_save_folder = Some(dir.join("Scans"));
+        prefs.last_save_bundle = Some(true);
+        prefs.save(&path).unwrap();
+        let back = Prefs::load(&path);
+        assert_eq!(back.last_save_folder.as_deref(), Some(dir.join("Scans").as_path()));
+        assert_eq!(back.last_save_bundle, Some(true));
+        assert!(!back.record_raw, "the other settings are kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

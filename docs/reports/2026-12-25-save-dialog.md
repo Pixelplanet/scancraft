@@ -1,0 +1,157 @@
+# Save dialog: the project's name and place (2026-12-25)
+
+The user's request: the Save Project card's one short path line becomes a **Name** line and a
+**Save in** folder line; the name is what the tab shows, and a double-click on the tab of a project
+that has none yet edits it. Branch `agent/j-20261225-093047-d4ba`, four commits (one per step):
+`73e7f65f` (card), `9cb665f1` (tab name), `3c9fa399` (Save button), `c6cf1b84` (close/quit).
+
+## What changed
+
+- **The card** (`ui_panels.rs::save_project_form`, `storage.rs`): lines **Name**, **Save in**
+  (folder only, Browse… at the right end, a Windows folder dialog starting in the folder shown),
+  **Save as** (Project folder / Bundle (one file)); below them the full resulting place, wrapped
+  (`Creates …` / `Saves into …`), and a warning in the warning colour when something else with
+  that name is there. The window is 560 pt wide (less in a small window); a path longer than the
+  field shows its end, the tooltip shows all of it. One function, `storage::save_target(folder,
+  name, bundle)`, makes the target; the card, the direct save and close/quit all use it. The one
+  `settings.project_path` string is replaced by three values per tab (`save_folder`, `save_name`,
+  `save_bundle`, swapped in `app_tabs.rs`); the Open dialog's start folder is `save_folder`.
+- **Names** (`storage::name_problem`, Windows' rules on every system): not empty, none of
+  `\ / : * ? " < > |` or control characters, no dot at the end (spaces around are trimmed), none
+  of CON/PRN/AUX/NUL/COM1-9/LPT1-9 (also with an extension), at most 100 characters. A refused
+  name keeps Save disabled with the reason under the field. Dots stay whole: `Bracket v1.2` saves
+  as folder, as bundle and opens again whole. **Folders** (`storage::folder_problem`): may not
+  exist yet (created); refused with a reason when empty, relative, a file, or itself a project
+  ("… is a project itself: choose the folder above it"). A pasted path ending in `.scancraftz`
+  splits into folder, name and Bundle (`storage::split_bundle_path`).
+- **Defaults**: `Documents/ScanCraft`; the folder and form of the last card save are kept in
+  `settings.json` (optional fields, older files still load) and default the next new project; a
+  gone drive falls back to `Documents/ScanCraft` (`storage::drive_missing`). Free names proposed
+  after a conflict, for a read-only copy and for a recovered project go into Name with the folder
+  beside the original in Save in; a typed name is never changed to a `(2)` without a word.
+- **The tab** (`ui_shell.rs::project_tabs`, `app_tabs.rs`): double-click on a never-saved project's
+  tab turns its text into an edit field, all selected; Enter or a click elsewhere takes the name,
+  Esc leaves the old one, a refused name keeps the field open with the reason below the tab; a
+  double-click on another tab switches to it first. Works while a scan runs, refused while a save
+  runs (tooltip reason). While the field has the keyboard no app shortcut fires. Context menu:
+  **Rename…** (disabled for a saved project: "Saved as <name>. Save As… saves it under another
+  name") and **Save As…** (opens the card). `ProjectInfo.named` remembers a user-given name;
+  "Untitled project", "… (read-only)", "… (recovered)" are not given names. Export file name,
+  close question, tab list and title follow the name.
+- **The Save button** (`app_project.rs::save_button`): a saved project saves at once to its place,
+  a named never-saved one to the default place under its name (the message says where), a project
+  without a name opens the card. A direct save that finds another project there asks the existing
+  question and writes nothing; its Save As… opens the card with a free name. A narrow arrow beside
+  the button (right-click on the button opens the same menu) offers **Save As…** with the note
+  "Another name or place, bundle contents, notes, raw recording".
+- **Close and quit**: Save As… opens the same card instead of the Windows file dialog, for each
+  project without a name in turn on Save All; a named one saves to the default place directly and
+  the close question's button says Save. Cancel in the card stops the close or quit ("Not saved"),
+  a save that fails too. `PickPurpose::SaveProjectAs`, `awaiting_save_as` and `try_open_save_as`
+  are gone.
+- **`--auto` steps**: `rename:<name>` (names the project as the tab does), `edittab`, `savename:`,
+  `savein:`, `saveform:<folder|bundle>`.
+
+## The cases
+
+| Case | What happens |
+| --- | --- |
+| New project, card opened | Name focused, text selected; Enter saves; default folder and last form |
+| Name with dots (`Bracket v1.2`) | Stays whole as folder, as `Bracket v1.2.scancraftz`, and when opened again |
+| Refused name (empty, `\ / : * ? " < > \|`, control, trailing dot, CON/PRN/AUX/NUL/COM1-9/LPT1-9 + extensions, >100 chars) | Save disabled, reason under the field; nothing saved |
+| Folder empty / relative / a file / itself a project | Save disabled, reason under the field ("… is a project itself: choose the folder above it") |
+| Folder does not exist yet | Created by the save |
+| Pasted `…/Bracket.scancraftz` into Save in | Splits into folder, name `Bracket`, form Bundle |
+| Something else already at the target | Warning in the warning colour before Save; the question that asks today stays |
+| Direct save onto another project's place | "Another Project Is There" asks; nothing overwritten; Save As… proposes `Bracket (2)` in the card |
+| Two tabs with the same name | The second save asks; the first project is untouched |
+| Save As… of a saved project | Card with its place; saving under another name moves the tab, the old place stays |
+| Read-only / recovered copy | Proposed free name in Name, folder beside the original in Save in; not a "given" name |
+| Double-click tab (never saved) | In-tab edit, all selected; Enter/click elsewhere takes, Esc leaves; refused name keeps the field open with the reason |
+| Double-click tab while a scan runs | Works; while a save runs it is refused (tooltip: "Wait for the save to finish") |
+| Rename… on a saved project | Disabled: "Saved as <name>. Save As… saves it under another name" |
+| Save button: saved / named / unnamed project | Saves at once to its place / to the default place / opens the card |
+| Close question, named project without a place | Button says Save; saves to the default place, then closes |
+| Close question, project without a name | Button says Save As…; opens the card; Cancel stops the close ("Not saved") |
+| Quit Save All, mixed tabs | Saved and named tabs save directly; each unnamed one gets the card in turn; Cancel stops the quit |
+| Old `settings.json` | Loads; no last-save folder/form yet |
+| Last save's drive gone | Default folder is `Documents/ScanCraft` again |
+
+## Decisions I made myself
+
+- "Not while a save runs" is `save_running()`: the project's `saving` is set or the busy label
+  starts with "Saving". A running scan (capture state) does not block the tab edit.
+- The direct-save message keeps the app's existing wording ("Saved 2 passes to C:\…"), which
+  already says where; the brief's "Saved Bracket in C:\…" was read as an example, not a wording
+  change (changing it would rewrite many asserted messages).
+- The Save button's right-click menu and the arrow's menu are the same small menu; the arrow
+  stays clickable while Save is blocked so the disabled item can show its reason.
+- An empty project (no passes) still cannot be saved ("Nothing to save yet", pre-existing rule);
+  a name alone makes it not dirty, so close never asks for it.
+- Commit author set to `Pixelplanet <Pixelplanet@users.noreply.github.com>` per the repo rule
+  (the sandbox's git config says agent-pool; all branch history uses the noreply address).
+
+## Pictures
+
+`docs/reports/save-dialog/` (Xvfb + Mesa lavapipe, `--mock --mock-modes pop4 --open <demo
+project>`, `--auto` steps; pngquant): `card-new-project.png` (Name focused, selected),
+`card-bundle-long-path.png` (bundle, long path: field shows its end, Creates wraps),
+`card-refused-name.png` (CON: reason under the field, Save dimmed — measured (51,82,123) against
+the enabled (58,136,238)), `card-something-there.png` (occupied warning before Save),
+`card-1100x680.png` (small window: narrower card, scrolls), `tab-editing.png` (in-tab edit, all
+selected), `tab-long-name.png` (long name in the tab), `save-menu.png` (the arrow's menu: Save
+As… + its note). Nothing was cut off, overlapping or out of line; the small-window card scrolls
+instead of clipping.
+
+## Step 4: the exact lines changed in the other worker's functions
+
+Another worker is changing `close_question`, `close_prompt`, `save_then_close`,
+`save_all_then_quit`, `drop_stale_quit_prompt`, `main.rs::session_state`. I changed only the
+lines for a project without a place, moved and reformatted nothing. `save_all_then_quit`,
+`drop_stale_quit_prompt` and `main.rs::session_state` are **untouched**. The changed lines
+(commit `c6cf1b84`):
+
+- `app_tabs.rs::close_question` — the button label, one line:
+  - `Some(if self.project.path.is_some() { "Save" } else { "Save As…" })` →
+    `Some(if self.project.path.is_some() || self.project.named { "Save" } else { "Save As…" })`
+- `app_tabs.rs::save_then_close` — the doc comment's two middle lines and the match arms:
+  - doc: "A project without a place yet asks where with the Save As… file dialog (opened by
+    `try_open_save_as`), and the close waits for it." → "A named project without a place saves to
+    the default place; one without a name opens the Save card, and the close waits for it."
+  - `None => self.awaiting_save_as = true,` →
+    `None if self.project.named => { let target = self.default_save_target(); self.save_project(target); }`
+    and `None => self.open_tool(Tool::SaveProject),` (the `Some(path)` arm unchanged)
+- `app_tabs.rs::save_next_for_quit` — the match arms and their comment:
+  - `// Never saved: ask where (the queue stays as it is; the save that follows carries on with
+    it). 
+    `try_open_save_as` opens the dialog once a frame can.` + `None => self.awaiting_save_as = true,` →
+    the same `None if self.project.named => { … default_save_target … }` arm and
+    `// Never saved and without a name: the Save card asks (the queue stays as it is; the save
+    that follows carries on with it).` + `None => self.open_tool(Tool::SaveProject),`
+- `ui_shell.rs::close_prompt` — one line:
+  - `let unsaved = app.dirty_without_folder();` → `let unsaved = app.dirty_without_name();`
+    (`dirty_without_folder` renamed to `dirty_without_name` in `app_tabs.rs`, now also requiring
+    `!named`, because Save All asks only for projects without a name)
+- Field removal (same files, not the worker's functions): `self.awaiting_save_as = false;` dropped
+  from `app_tabs.rs::show_tab` and `::close_active_tab`; `self.app.try_open_save_as(&ctx);`
+  dropped from the main loop in `main.rs` (not `session_state`).
+
+## Verification
+
+- `cargo test --release -p scancraft --bin scancraft -j 4 -- --skip discovery` — the whole app
+  suite, see the result line in `result.md` / the session log. New tests go through the app's own
+  methods: target from folder/name/form for both forms, dots, every refused name, relative path
+  and project-inside-project, pasted bundle path, preferences kept and missing drive, two tabs
+  with the same name, rename during a running (simulated) scan, Esc/Enter/click elsewhere,
+  direct save, direct save onto another project, Save As… of a saved project, read-only and
+  recovered copy, close and Save All with named and unnamed projects, Cancel in between, old
+  `settings.json`. The five tests that drove the old Save As… file dialog were rewritten to drive
+  the card, not deleted.
+- Pictures taken and looked at (above); the disabled Save was verified by pixel measurement.
+
+## Open
+
+- Not clicked through on Windows with a real window or the real folder dialog (Linux Xvfb only);
+  the Browse… dialog and the tab edit's IME behaviour deserve a look on the user's PC.
+- The card's Save tooltip prefers the app-level block reason ("Nothing to save yet") over a
+  field's reason when both apply; the field's reason still stands under the field.

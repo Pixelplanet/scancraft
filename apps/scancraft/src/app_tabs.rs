@@ -52,7 +52,11 @@ pub struct ProjectTab {
     tool: Option<Tool>,
     camera: Camera,
     framed_radius: f32,
-    project_path: String,
+    /// The Save card's three values (swapped with the active tab's in `settings`): the folder to
+    /// save in, the name, and the form (`true`: a bundle).
+    save_folder: String,
+    save_name: String,
+    save_bundle: bool,
     /// Unsaved changes when it was parked (the active tab's are computed live).
     pub dirty: bool,
 }
@@ -99,7 +103,9 @@ impl ProjectTab {
             tool: None,
             camera,
             framed_radius: 0.0,
-            project_path: String::new(),
+            save_folder: String::new(),
+            save_name: String::new(),
+            save_bundle: false,
             dirty: false,
         }
     }
@@ -114,9 +120,21 @@ pub enum ClosePrompt {
     Quit,
 }
 
+/// The active tab's name being edited in the tab strip (double-click or Rename…): the buffer,
+/// whether it takes the keyboard with all selected on the next frame, and the reason a typed name
+/// is refused (the field stays open then).
+pub struct TabRename {
+    pub name: String,
+    pub focus: bool,
+    pub reason: Option<String>,
+}
+
 /// One tab as the tab strip shows it.
 pub struct TabLabel {
     pub name: String,
+    /// Whether the user gave the project its name (a tab edit or a save); "Untitled project",
+    /// "… (read-only)" and "… (recovered)" are not given names.
+    pub named: bool,
     pub dirty: bool,
     /// Its project folder or bundle file.
     pub path: Option<std::path::PathBuf>,
@@ -131,6 +149,7 @@ impl ScanCraftApp {
     /// Swaps the active project's state with `tab`'s.
     pub(crate) fn swap_project(&mut self, tab: &mut ProjectTab) {
         self.pass_rename = None;
+        self.tab_rename = None;
         use std::mem::swap;
         swap(&mut self.passes, &mut tab.passes);
         swap(&mut self.next_pass_id, &mut tab.next_pass_id);
@@ -162,7 +181,9 @@ impl ScanCraftApp {
         swap(&mut self.framed_radius, &mut tab.framed_radius);
         // An eased reframe belongs to the view it started from.
         self.view_follow = super::ViewFollow::default();
-        swap(&mut self.settings.project_path, &mut tab.project_path);
+        swap(&mut self.settings.save_folder, &mut tab.save_folder);
+        swap(&mut self.settings.save_name, &mut tab.save_name);
+        swap(&mut self.settings.save_bundle, &mut tab.save_bundle);
         // A stopped pass waiting for its worker belongs to the project it was captured in.
         swap(&mut self.pending_final, &mut tab.pending_final);
         swap(&mut self.scan_workers, &mut tab.scan_workers);
@@ -203,8 +224,8 @@ impl ScanCraftApp {
         self.project.saved_generation = if dirty { 0 } else { self.next_generation };
         // Passes whose scan worker ended while another tab was shown get their final points now.
         self.refresh_pending_final(None);
-        if self.settings.project_path.is_empty() {
-            self.settings.project_path = super::default_project_path_for(&self.project.name);
+        if self.settings.save_folder.is_empty() && self.settings.save_name.is_empty() {
+            self.init_save_fields();
         }
     }
 
@@ -229,6 +250,17 @@ impl ScanCraftApp {
         }
     }
 
+    /// What the window's title bar should say: the version, plus the active project's name when
+    /// it has a given one (`named`). "Untitled project", "… (read-only)" and "… (recovered)" are
+    /// not given names and stay out of the title.
+    pub fn desired_window_title(&self) -> String {
+        if self.project.named {
+            crate::ui_shell::window_title_with_name(&self.project.name)
+        } else {
+            crate::ui_shell::window_title()
+        }
+    }
+
     /// The tab strip's entries, in order.
     pub fn tab_labels(&self) -> Vec<TabLabel> {
         self.tabs
@@ -237,10 +269,10 @@ impl ScanCraftApp {
             .map(|(i, t)| {
                 if i == self.active_tab {
                     let copy_of = self.project.store.read_only_source().map(std::path::Path::to_path_buf);
-                    TabLabel { name: self.project.name.clone(), dirty: self.dirty(), path: self.project.path.clone(), work_dir: self.project.store.work_dir(), copy_of, active: true }
+                    TabLabel { name: self.project.name.clone(), named: self.project.named, dirty: self.dirty(), path: self.project.path.clone(), work_dir: self.project.store.work_dir(), copy_of, active: true }
                 } else {
                     let copy_of = t.project.store.read_only_source().map(std::path::Path::to_path_buf);
-                    TabLabel { name: t.project.name.clone(), dirty: t.dirty, path: t.project.path.clone(), work_dir: t.project.store.work_dir(), copy_of, active: false }
+                    TabLabel { name: t.project.name.clone(), named: t.project.named, dirty: t.dirty, path: t.project.path.clone(), work_dir: t.project.store.work_dir(), copy_of, active: false }
                 }
             })
             .collect()
@@ -266,10 +298,84 @@ impl ScanCraftApp {
         self.activate(i);
         self.close_prompt = None;
         self.pending_close = false;
-        self.awaiting_save_as = false;
         self.toast = None;
         self.say(Tone::Normal, format!("Switched to {}", self.project.name));
         true
+    }
+
+    /// Starts editing the active tab's name (a double-click on the tab, Rename…, `--auto
+    /// edittab`): only a project that has never been saved, and not while an operation (a save)
+    /// runs. Works while a scan runs. Whether the edit started.
+    pub fn begin_tab_rename(&mut self) -> bool {
+        if self.tab_rename_blocked().is_some() {
+            return false;
+        }
+        self.tab_rename = Some(TabRename { name: self.project.name.clone(), focus: true, reason: None });
+        true
+    }
+
+    /// Whether a save job runs right now (any tab: the app runs one job at a time). A running
+    /// scan does not block the tab's name edit, a save does.
+    pub fn save_running(&self) -> bool {
+        self.project.saving.is_some() || self.busy.as_deref().is_some_and(|what| what.starts_with("Saving"))
+    }
+
+    /// Why the active tab's name cannot be edited now (the tooltip's reason; `None`: it can).
+    pub fn tab_rename_blocked(&self) -> Option<String> {
+        if self.project.path.is_some() {
+            return Some(format!("Saved as {}. Save As… saves it under another name", self.project.name));
+        }
+        if self.save_running() {
+            return Some("Wait for the save to finish".to_string());
+        }
+        None
+    }
+
+    /// Gives the project the name `name` (the tab's edit, `--auto rename:`): validated by
+    /// `crate::storage::name_problem`, the trimmed name kept. The Save card's Name field follows
+    /// while the project has no place.
+    pub fn rename_project(&mut self, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if let Some(why) = crate::storage::name_problem(name) {
+            return Err(why.to_string());
+        }
+        self.project.name = name.to_string();
+        self.project.named = true;
+        if self.project.path.is_none() {
+            self.settings.save_name = name.to_string();
+        }
+        Ok(())
+    }
+
+    /// Takes the edited tab name (Enter or a click elsewhere). A refused name keeps the field open
+    /// with its reason below the tab. Whether the edit ended.
+    pub fn accept_tab_rename(&mut self) -> bool {
+        let Some(edit) = self.tab_rename.as_mut() else { return false };
+        let name = edit.name.clone();
+        match self.rename_project(&name) {
+            Ok(()) => {
+                self.tab_rename = None;
+                true
+            }
+            Err(why) => {
+                if let Some(edit) = self.tab_rename.as_mut() {
+                    edit.reason = Some(why);
+                }
+                false
+            }
+        }
+    }
+
+    /// Esc: leaves the old name.
+    pub fn cancel_tab_rename(&mut self) {
+        self.tab_rename = None;
+    }
+
+    /// While a name field has the keyboard (the tab's edit, a pass rename), no app shortcut
+    /// fires: Delete, the arrows, Ctrl+Z, Esc for other cards and the view keys all belong to
+    /// the field. (The main loop also asks egui whether any field wants the keys.)
+    pub(crate) fn name_field_has_keys(&self) -> bool {
+        self.pass_rename.is_some() || self.tab_rename.is_some()
     }
 
     /// A name for a new project that no open tab uses: "Untitled project", "Untitled project 2", …
@@ -298,7 +404,6 @@ impl ScanCraftApp {
         self.tabs.push(ProjectTab::empty(name));
         let i = self.tabs.len() - 1;
         self.activate(i);
-        self.settings.project_path = super::default_project_path_for(&self.project.name);
         self.close_prompt = None;
         self.pending_close = false;
         self.say(Tone::Normal, format!("New project: {}", self.project.name));
@@ -328,7 +433,6 @@ impl ScanCraftApp {
     pub fn close_active_tab(&mut self) {
         self.close_prompt = None;
         self.pending_close = false;
-        self.awaiting_save_as = false;
         let closing = self.project.name.clone();
         std::mem::take(&mut self.project.store).close();
         crate::app::remove_staging(self.project.staging.take());
@@ -384,7 +488,7 @@ impl ScanCraftApp {
             );
         }
         let raw = raw.map(|n| format!(", among them {n}, which Discard deletes")).unwrap_or_default();
-        (format!("{name} has unsaved changes{raw}.{again} Save them before closing?"), Some(if self.project.path.is_some() { "Save" } else { "Save As…" }))
+        (format!("{name} has unsaved changes{raw}.{again} Save them before closing?"), Some(if self.project.path.is_some() || self.project.named { "Save" } else { "Save As…" }))
     }
 
     /// How many open projects (active or parked) hold a Track Again result waiting for a decision.
@@ -402,7 +506,7 @@ impl ScanCraftApp {
     /// Waiting Track Again results are named in one sentence; Save All is offered only where
     /// there are unsaved changes to save (saving does not keep a result).
     pub fn quit_question(&self) -> (String, Option<&'static str>) {
-        let unsaved = self.dirty_without_folder();
+        let unsaved = self.dirty_without_name();
         let mut message = if self.any_dirty() {
             if unsaved.is_empty() {
                 format!("Unsaved changes in {}. Save them before quitting?", self.dirty_names().join(", "))
@@ -440,14 +544,18 @@ impl ScanCraftApp {
     }
 
     /// The close dialog's Save: saves the active project and closes the tab once saving has
-    /// worked. A project without a place yet asks where with the Save As… file dialog (opened by
-    /// `try_open_save_as`), and the close waits for it.
+    /// worked. A named project without a place saves to the default place; one without a name
+    /// opens the Save card, and the close waits for it.
     pub fn save_then_close(&mut self) {
         self.close_prompt = None;
         self.pending_close = true;
         match self.project.path.clone() {
             Some(path) => self.save_project(path),
-            None => self.awaiting_save_as = true,
+            None if self.project.named => {
+                let target = self.default_save_target();
+                self.save_project(target);
+            }
+            None => self.open_tool(Tool::SaveProject),
         }
     }
 
@@ -512,10 +620,10 @@ impl ScanCraftApp {
         });
     }
 
-    /// Projects with unsaved changes that have never been saved (no folder): Save All asks where
-    /// to save each of them (Save As…).
-    pub fn dirty_without_folder(&self) -> Vec<String> {
-        self.tab_labels().into_iter().filter(|t| t.dirty && t.path.is_none()).map(|t| t.name).collect()
+    /// Projects with unsaved changes that have no name: Save All opens the Save card for each of
+    /// them in turn (a named one saves to the default place directly).
+    pub fn dirty_without_name(&self) -> Vec<String> {
+        self.tab_labels().into_iter().filter(|t| t.dirty && t.path.is_none() && !t.named).map(|t| t.name).collect()
     }
 
     /// Why the quit dialog's Save All cannot start now (it switches between tabs).
@@ -646,9 +754,13 @@ impl ScanCraftApp {
         }
         match self.project.path.clone() {
             Some(path) => self.save_project(path),
-            // Never saved: ask where (the queue stays as it is; the save that follows carries on
-            // with it). `try_open_save_as` opens the dialog once a frame can.
-            None => self.awaiting_save_as = true,
+            None if self.project.named => {
+                let target = self.default_save_target();
+                self.save_project(target);
+            }
+            // Never saved and without a name: the Save card asks (the queue stays as it is; the
+            // save that follows carries on with it).
+            None => self.open_tool(Tool::SaveProject),
         }
     }
 

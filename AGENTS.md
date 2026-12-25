@@ -1119,3 +1119,22 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   Keyframes drops `views.bin` instead of corrupting it. Finding 8: Track Again keeps the marker map
   only on a Global Marker run. Finding 9: the wall field belongs to its tab. Finding 10: a map
   capture takes no real pass id and bumps no generation. Tests seen failing first; simulator only.
+- 2026-12-25 (agent pool, branch `agent/j-20261225-093047-d4ba`) — **How a project is named and
+  saved** (the user's request; report `docs/reports/2026-12-25-save-dialog.md`, pictures
+  `docs/reports/save-dialog/`). The Save card's one path line becomes **Name**, **Save in**
+  (folder only, Browse…) and **Save as** (project folder / bundle), with the full resulting place
+  below and a warning when something else is there; one function `storage::save_target` makes the
+  target for the card, the direct save and close/quit, and the one `project_path` string is three
+  values per tab. Names follow Windows' rules (`name_problem`), folders are checked
+  (`folder_problem`), a pasted `.scancraftz` splits; the last card save's folder and form are
+  kept in `settings.json` and default the next project (a gone drive: `Documents/ScanCraft`).
+  Double-click on a never-saved project's tab edits its name in the tab (Enter/click elsewhere
+  takes, Esc leaves, a refused name keeps the field open with the reason; works while a scan runs,
+  not while a save runs; no app shortcut fires while the field has the keyboard); the tab menu
+  gains Rename… and Save As…. The app bar's Save saves at once (a named never-saved project: the
+  default place under its name; unnamed: the card) and a narrow arrow beside it opens Save As….
+  Close and quit save through the card instead of the Windows Save As… dialog (`SaveProjectAs`,
+  `awaiting_save_as`, `try_open_save_as` removed); a named project without a place saves to the
+  default place directly and the close button says Save. New `--auto` steps `rename:`, `edittab`,
+  `savename:`, `savein:`, `saveform:`. Four commits, one per step; the step-4 lines changed in the
+  other worker's close/quit functions are listed in the report.
