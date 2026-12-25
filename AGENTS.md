@@ -1103,3 +1103,11 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   twice the cost (4 of 35 right placements lose Good against 2) and caught nothing extra. Pooled
   wrong-and-Good falls 11 to 8 (the 8 left are symmetric-scene flips whose pairs read Good); the 2 %
   right-placement budget is not met (5.7 %) and the report says so. Measurements: report §3.
+- 2026-12-25 (agent pool, branch `agent/j-20261225-090939-2037`) — **Joint-review fixes, closing /
+  saving / capturing** (report `docs/reports/2026-12-25-joint-fixes-close.md`; findings 2, 3, 5 and
+  Make Reference are another worker's). Finding 1: a waiting Track Again result counts on every way
+  out (Back / Discard Result, no Save while only it waits; a session end holds). Finding 4: a map
+  capture whose stream ends is finished and the scanner stopped. Finding 6: a bundle without
+  Keyframes drops `views.bin` instead of corrupting it. Finding 8: Track Again keeps the marker map
+  only on a Global Marker run. Finding 9: the wall field belongs to its tab. Finding 10: a map
+  capture takes no real pass id and bumps no generation. Tests seen failing first; simulator only.
