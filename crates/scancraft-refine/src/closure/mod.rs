@@ -240,6 +240,10 @@ pub struct ClosureSettings {
     pub min_disjoint_loops: usize,
     pub min_neighbour_loop_agree: f64,
     pub min_move_mm: f64,
+    /// Predicted error of consecutive same-session live steps kept as `firm` links in the pose
+    /// graph, mm. Preserves the live tracker's tight frame-to-frame precision on smooth round parts
+    /// while `graph::solve`'s `FIRM_CUT` drops any step across a tracker jump.
+    pub live_step_sigma_mm: f64,
     // Rule switches for ablation tests (all true by default).
     pub check_repeat: bool,
     pub filter_still_pixels: bool,
@@ -254,6 +258,7 @@ pub struct ClosureSettings {
     pub check_proof_weights: bool,
     pub check_proof_turn: bool,
     pub check_proof_rounds: bool,
+    pub check_proof_single_overlap: bool,
 }
 
 impl Default for ClosureSettings {
@@ -287,6 +292,7 @@ impl Default for ClosureSettings {
             min_disjoint_loops: 3,
             min_neighbour_loop_agree: 0.7,
             min_move_mm: 0.8,
+            live_step_sigma_mm: 0.1,
             check_repeat: true,
             filter_still_pixels: true,
             filter_still_surface: true,
@@ -300,6 +306,7 @@ impl Default for ClosureSettings {
             check_proof_weights: true,
             check_proof_turn: true,
             check_proof_rounds: true,
+            check_proof_single_overlap: true,
         }
     }
 }
@@ -435,14 +442,20 @@ fn neighbour_loop_agreement(
     (pairs, share)
 }
 
-/// Ensures the turn graph connects every view into one connected component by adding a soft
-/// stored-step (`firm: true`) bridge between `(i, i + 1)` whenever `i` and `i + 1` are not
-/// already connected through the fitted turn links (Union-Find connectivity).
-fn bridge_unlinked_steps(
+/// Builds `firm: true` live-step links for every consecutive same-session view pair `(i, i + 1)`
+/// (at `live_step_sigma_mm`), plus a soft bridge (`sigma_mm = 1.5`) across any cross-session step
+/// whose two ends are not already connected by fitted turn links (Union-Find connectivity).
+///
+/// Keeping consecutive same-session live steps prevents noisy refitted turn links (especially on
+/// centred smooth round parts) from degrading an accurate live trajectory, while `graph::solve`'s
+/// `FIRM_CUT` drops any live step across a tracker jump.
+fn live_step_links(
     live_poses: &[Pose],
+    sessions: &[u32],
     centres: &[DVec3],
     levers: &[f64],
     turn_links: &[Link],
+    live_step_sigma_mm: f64,
 ) -> Vec<Link> {
     let n = live_poses.len();
     let mut parent: Vec<usize> = (0..n).collect();
@@ -465,14 +478,8 @@ fn bridge_unlinked_steps(
             union(&mut parent, l.a, l.b);
         }
     }
-    let mut bridges = Vec::new();
-    for i in 0..n.saturating_sub(1) {
-        if find(&mut parent, i) == find(&mut parent, i + 1) {
-            continue;
-        }
-        union(&mut parent, i, i + 1);
+    let make_firm = |i: usize, sigma_mm: f64| -> Link {
         let lever = levers[i + 1].max(10.0);
-        let sigma_mm = 1.5f64;
         let rot_info = (lever / sigma_mm).powi(2);
         let tr_info = 1.0 / (sigma_mm * sigma_mm);
         let info: M6 = std::array::from_fn(|r| {
@@ -486,7 +493,7 @@ fn bridge_unlinked_steps(
                 }
             })
         });
-        bridges.push(Link {
+        Link {
             a: i,
             b: i + 1,
             rel: live_poses[i + 1].inverse().then(&live_poses[i]),
@@ -496,9 +503,60 @@ fn bridge_unlinked_steps(
             loose_info: info,
             weakest_share: 0.0,
             firm: true,
-        });
+        }
+    };
+    let mut steps = Vec::with_capacity(n.saturating_sub(1));
+    // First add all consecutive same-session live steps.
+    for i in 0..n.saturating_sub(1) {
+        if sessions[i] == sessions[i + 1] {
+            union(&mut parent, i, i + 1);
+            steps.push(make_firm(i, live_step_sigma_mm));
+        }
     }
-    bridges
+    // Then add a soft bridge across any remaining disconnected cross-session step.
+    for i in 0..n.saturating_sub(1) {
+        if sessions[i] != sessions[i + 1] && find(&mut parent, i) != find(&mut parent, i + 1) {
+            union(&mut parent, i, i + 1);
+            steps.push(make_firm(i, 1.5));
+        }
+    }
+    steps
+}
+
+/// Cumulative path angle (`way_deg`) along `live_poses` (same definition as `pairs::way_prefix`).
+fn pose_way_prefix(live_poses: &[Pose], centres: &[DVec3]) -> Vec<f64> {
+    let mut w = vec![0.0f64; live_poses.len()];
+    for k in 1..live_poses.len() {
+        let ang = live_poses[k - 1].inverse().then(&live_poses[k]).angle_deg();
+        let mid_a = live_poses[k - 1].apply(centres[k - 1]);
+        let mid_b = live_poses[k].apply(centres[k]);
+        let dist = (0.5 * (centres[k - 1].length() + centres[k].length())).max(1.0);
+        w[k] = w[k - 1] + ang + (180.0 / std::f64::consts::PI) * mid_a.distance(mid_b) / dist;
+    }
+    w
+}
+
+/// True when the loop set contains at least two loops in series (`l1.b <= l2.a`) spanned by a
+/// longer loop (`l3.a <= l1.a + 2 && l3.b >= l2.b - 2`), such as a 2+ turn pass where hold-out
+/// can independently detect a constant bias shared by all loops. Single-overlap passes (e.g. one
+/// turn + overlap or an out-and-back sweep) return `false`.
+fn has_multi_turn_cross_check(loop_links: &[Link]) -> bool {
+    for i in 0..loop_links.len() {
+        let (a1, b1) = (loop_links[i].a.min(loop_links[i].b), loop_links[i].a.max(loop_links[i].b));
+        for j in 0..loop_links.len() {
+            let (a2, b2) = (loop_links[j].a.min(loop_links[j].b), loop_links[j].a.max(loop_links[j].b));
+            if b1 > a2 {
+                continue;
+            }
+            for k in 0..loop_links.len() {
+                let (a3, b3) = (loop_links[k].a.min(loop_links[k].b), loop_links[k].a.max(loop_links[k].b));
+                if a3 <= a1 + 2 && b3 + 2 >= b2 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Blends two world-frame corrections (`new * live^-1`) about `part_mid`: rotation by slerp,
@@ -627,11 +685,17 @@ fn eval_correction(
     }
 }
 
-/// Core graph solver + decision + 4-fold holdout proof over abstract views and links.
+/// Core graph solver + decision + hold-out proof over abstract views and links.
 /// Shared by `close_pass` and the synthetic pose-graph unit tests.
+///
+/// Note on hold-out scope: 4-fold hold-out verifies internal consistency and catches a constant
+/// loop bias across multiple independent turns (e.g. 720 deg). Within a single overlap, all loops
+/// share any constant bias, so accuracy there relies on the per-pair checks plus the tighter
+/// `single_overlap_drift` bound.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_and_prove(
     live_poses: &[Pose],
+    sessions: &[u32],
     centres: &[DVec3],
     levers: &[f64],
     turn_links: &[Link],
@@ -660,10 +724,17 @@ pub(crate) fn solve_and_prove(
         return Ok(Err(Reason::LoopsUnclear));
     }
 
-    let bridges = bridge_unlinked_steps(live_poses, centres, levers, turn_links);
-    let mut all_links = Vec::with_capacity(turn_links.len() + bridges.len() + loop_links.len());
+    let steps = live_step_links(
+        live_poses,
+        sessions,
+        centres,
+        levers,
+        turn_links,
+        s.live_step_sigma_mm,
+    );
+    let mut all_links = Vec::with_capacity(turn_links.len() + steps.len() + loop_links.len());
     all_links.extend_from_slice(turn_links);
-    all_links.extend_from_slice(&bridges);
+    all_links.extend_from_slice(&steps);
     let loop_offset = all_links.len();
     all_links.extend_from_slice(loop_links);
 
@@ -710,10 +781,12 @@ pub(crate) fn solve_and_prove(
     proof.turn_median_before_mm = quantile(turn_before, 0.5);
     proof.turn_median_after_mm = quantile(turn_after, 0.5);
 
-    // 4-fold hold-out along the pass (loops are ordered by (a, b)).
+    // Hold-out along the pass (loops are ordered by (a, b)): `min(4, loops)` real folds so 3 loops
+    // never receive a free empty fourth round.
     let l_count = loop_links.len();
-    let block_of = |k: usize| (k * 4) / l_count.max(1);
-    let round_results: Vec<Result<(Vec<(f64, f64)>, f64), Cancelled>> = (0..4usize)
+    let folds = l_count.min(4);
+    let block_of = |k: usize| (k * folds) / l_count.max(1);
+    let round_results: Vec<Result<(Vec<(f64, f64, bool)>, f64), Cancelled>> = (0..folds)
         .into_par_iter()
         .map(|q| {
             if cancel.load(Ordering::Relaxed) {
@@ -722,7 +795,7 @@ pub(crate) fn solve_and_prove(
             let mut hidden_indices = Vec::new();
             let mut shown_links = Vec::with_capacity(all_links.len());
             shown_links.extend_from_slice(turn_links);
-            shown_links.extend_from_slice(&bridges);
+            shown_links.extend_from_slice(&steps);
             let mut covered_q = vec![false; n];
             for (k, lp) in loop_links.iter().enumerate() {
                 if block_of(k) == q {
@@ -737,7 +810,7 @@ pub(crate) fn solve_and_prove(
                 }
             }
             if hidden_indices.is_empty() {
-                return Ok((Vec::new(), 0.0));
+                return Ok((Vec::new(), f64::INFINITY));
             }
             let Some(sq) = solve(live_poses, &free, &shown_links, None, &SOLVE_CUTS, cancel) else {
                 if cancel.load(Ordering::Relaxed) {
@@ -745,13 +818,13 @@ pub(crate) fn solve_and_prove(
                 }
                 return Ok((Vec::new(), f64::INFINITY));
             };
-            let preds: Vec<(f64, f64)> = hidden_indices
+            let preds: Vec<(f64, f64, bool)> = hidden_indices
                 .iter()
-                .filter(|&&k| loop_weights[k] > 0.3)
                 .map(|&k| {
                     (
                         link_error_mm(&loop_links[k], live_poses),
                         link_error_mm(&loop_links[k], &sq.poses),
+                        loop_weights[k] > 0.3,
                     )
                 })
                 .collect();
@@ -770,21 +843,25 @@ pub(crate) fn solve_and_prove(
 
     let mut all_hidden_live = Vec::with_capacity(l_count);
     let mut all_hidden_pred = Vec::with_capacity(l_count);
+    let mut agreeing_hidden_pred = Vec::with_capacity(l_count);
     let mut round_p95 = [0.0f64; 4];
     for (q, res) in round_results.into_iter().enumerate() {
         let (preds, p95) = res?;
         round_p95[q] = p95;
-        for (lv, pr) in preds {
+        for (lv, pr, agreeing) in preds {
             all_hidden_live.push(lv);
             all_hidden_pred.push(pr);
+            if agreeing {
+                agreeing_hidden_pred.push(pr);
+            }
         }
     }
-    let has_hidden = !all_hidden_live.is_empty();
+    let has_hidden = !all_hidden_live.is_empty() && !agreeing_hidden_pred.is_empty();
     proof.round_p95_mm = round_p95;
-    proof.rounds_within_1mm = round_p95.iter().filter(|&&v| v <= 1.0).count();
+    proof.rounds_within_1mm = round_p95[..folds].iter().filter(|&&v| v <= 1.0).count();
     proof.hidden_live_median_mm = quantile(all_hidden_live, 0.5);
-    proof.hidden_pred_median_mm = quantile(all_hidden_pred.clone(), 0.5);
-    proof.hidden_pred_p95_mm = quantile(all_hidden_pred, 0.95);
+    proof.hidden_pred_median_mm = quantile(all_hidden_pred, 0.5);
+    proof.hidden_pred_p95_mm = quantile(agreeing_hidden_pred, 0.95);
 
     if s.check_proof_hidden
         && (!has_hidden
@@ -804,6 +881,27 @@ pub(crate) fn solve_and_prove(
     }
     if s.check_proof_rounds && proof.rounds_within_1mm < 3 {
         return Ok(Err(Reason::NotProven("round_stability")));
+    }
+    if s.check_proof_single_overlap && !has_multi_turn_cross_check(loop_links) {
+        let way = pose_way_prefix(live_poses, centres);
+        let ratios: Vec<f64> = loop_links
+            .iter()
+            .enumerate()
+            .filter(|&(k, _)| loop_weights[k] > 0.3)
+            .map(|(_, l)| {
+                let rel_live = live_poses[l.b].inverse().then(&live_poses[l.a]);
+                let diff = l.rel.then(&rel_live.inverse());
+                let diff_deg = diff.angle_deg();
+                let diff_mm = (diff.apply(centres[l.b]) - centres[l.b]).length();
+                let w_deg = (way[l.b] - way[l.a]).abs();
+                let max_deg = (2.5 + 0.01 * w_deg).min(6.0);
+                let max_mm = 5.0 + max_deg.to_radians() * levers[l.b];
+                (diff_deg / max_deg).max(diff_mm / max_mm)
+            })
+            .collect();
+        if !ratios.is_empty() && quantile(ratios, 0.5) > 1.0 {
+            return Ok(Err(Reason::NotProven("single_overlap_drift")));
+        }
     }
 
     Ok(Ok((final_poses, loop_weights, gap_before_mm, gap_after_mm)))
@@ -951,6 +1049,7 @@ pub fn close_pass(
     progress(0.60);
 
     let live_poses: Vec<Pose> = views.iter().map(|v| v.pose).collect();
+    let sessions: Vec<u32> = views.iter().map(|v| v.session).collect();
     let centres: Vec<DVec3> = views.iter().map(|v| v.centre).collect();
     let levers: Vec<f64> = views.iter().map(|v| v.rms_radius).collect();
     let turn_links: Vec<Link> = turn_pairs.iter().map(|p| p.link.clone()).collect();
@@ -959,6 +1058,7 @@ pub fn close_pass(
     // Steps 6-7: solve and prove
     let res = solve_and_prove(
         &live_poses,
+        &sessions,
         &centres,
         &levers,
         &turn_links,
@@ -1209,12 +1309,13 @@ mod tests {
         for wrong_frac in [0.0, 0.10] {
             let (truth, live, centres, levers, turns, loops) =
                 synthetic_chain(450.0, 5.0, 0.01, wrong_frac, 0.0);
+            let sessions = vec![0u32; live.len()];
             assert!(loops.len() >= 20, "loops {}", loops.len());
             let mut proof = Proof::default();
             let s = ClosureSettings::default();
             let cancel = AtomicBool::new(false);
             let res = solve_and_prove(
-                &live, &centres, &levers, &turns, &loops, &s, &cancel, &mut proof,
+                &live, &sessions, &centres, &levers, &turns, &loops, &s, &cancel, &mut proof,
             )
             .expect("not cancelled")
             .unwrap_or_else(|r| panic!("wrong_frac={wrong_frac}: refused with {r:?}, {proof:?}"));
@@ -1240,12 +1341,13 @@ mod tests {
         // the pose graph and the hold-out proof refuses it.
         let (_truth, live, centres, levers, turns, loops) =
             synthetic_chain(720.0, 6.0, 0.0, 0.0, 4.0);
+        let sessions = vec![0u32; live.len()];
         assert!(loops.len() >= 40, "loops {}", loops.len());
         let mut proof = Proof::default();
         let s = ClosureSettings::default();
         let cancel = AtomicBool::new(false);
         let res = solve_and_prove(
-            &live, &centres, &levers, &turns, &loops, &s, &cancel, &mut proof,
+            &live, &sessions, &centres, &levers, &turns, &loops, &s, &cancel, &mut proof,
         )
         .expect("not cancelled");
         assert!(
@@ -1262,6 +1364,7 @@ mod tests {
         // 1) Neighbouring loop disagreement -> LoopsUnclear
         let (_truth, live, centres, levers, turns, mut loops) =
             synthetic_chain(450.0, 5.0, 0.01, 0.0, 0.0);
+        let sessions = vec![0u32; live.len()];
         for (k, lp) in loops.iter_mut().enumerate() {
             let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
             let off = Pose::small(
@@ -1272,13 +1375,14 @@ mod tests {
         }
         let mut proof = Proof::default();
         let s = ClosureSettings::default();
-        let r = solve_and_prove(&live, &centres, &levers, &turns, &loops, &s, &cancel, &mut proof)
+        let r = solve_and_prove(&live, &sessions, &centres, &levers, &turns, &loops, &s, &cancel, &mut proof)
             .unwrap();
         assert_eq!(r.err(), Some(Reason::LoopsUnclear));
         let mut s_no_agree = s.clone();
         s_no_agree.check_neighbour_agree = false;
         let r2 = solve_and_prove(
             &live,
+            &sessions,
             &centres,
             &levers,
             &turns,
@@ -1294,12 +1398,15 @@ mod tests {
         //    NotProven("turn_links") when hidden_loops/weights/rounds are switched off.
         let (_truth, live0, centres, levers, turns, loops_bad) =
             synthetic_chain(420.0, 6.0, 0.0, 0.0, 2.0);
+        let sessions0 = vec![0u32; live0.len()];
         let mut s_only_turn = ClosureSettings::default();
         s_only_turn.check_proof_hidden = false;
         s_only_turn.check_proof_weights = false;
         s_only_turn.check_proof_rounds = false;
+        s_only_turn.check_proof_single_overlap = false;
         let r_turn = solve_and_prove(
             &live0,
+            &sessions0,
             &centres,
             &levers,
             &turns,
@@ -1314,15 +1421,18 @@ mod tests {
         // 3) Loop weights rule: 35% conflicting outlier loops (each 6 deg off) -> share < 0.7 ->
         //    NotProven("loop_weights") when tested alone.
         let (_t7, l7, c7, lev7, t7_links, l7_links) = synthetic_chain(720.0, 6.0, 0.0, 0.0, 4.0);
+        let s7 = vec![0u32; l7.len()];
         let (_tw, lw, cw, levw, tw_links, lw_links) =
             synthetic_chain(450.0, 5.0, 0.01, 0.40, 0.0);
+        let sw = vec![0u32; lw.len()];
         let mut s_only_w = ClosureSettings::default();
         s_only_w.check_neighbour_agree = false;
         s_only_w.check_proof_hidden = false;
         s_only_w.check_proof_turn = false;
         s_only_w.check_proof_rounds = false;
+        s_only_w.check_proof_single_overlap = false;
         let r_w = solve_and_prove(
-            &lw, &cw, &levw, &tw_links, &lw_links, &s_only_w, &cancel, &mut proof,
+            &lw, &sw, &cw, &levw, &tw_links, &lw_links, &s_only_w, &cancel, &mut proof,
         )
         .unwrap();
         assert_eq!(r_w.err(), Some(Reason::NotProven("loop_weights")));
@@ -1332,8 +1442,9 @@ mod tests {
         s_only_h.check_proof_weights = false;
         s_only_h.check_proof_turn = false;
         s_only_h.check_proof_rounds = false;
+        s_only_h.check_proof_single_overlap = false;
         let r_h = solve_and_prove(
-            &l7, &c7, &lev7, &t7_links, &l7_links, &s_only_h, &cancel, &mut proof,
+            &l7, &s7, &c7, &lev7, &t7_links, &l7_links, &s_only_h, &cancel, &mut proof,
         )
         .unwrap();
         assert_eq!(r_h.err(), Some(Reason::NotProven("hidden_loops")));
@@ -1344,11 +1455,33 @@ mod tests {
         s_only_r.check_proof_hidden = false;
         s_only_r.check_proof_weights = false;
         s_only_r.check_proof_turn = false;
+        s_only_r.check_proof_single_overlap = false;
         let r_stab = solve_and_prove(
-            &l7, &c7, &lev7, &t7_links, &l7_links, &s_only_r, &cancel, &mut proof,
+            &l7, &s7, &c7, &lev7, &t7_links, &l7_links, &s_only_r, &cancel, &mut proof,
         )
         .unwrap();
         assert_eq!(r_stab.err(), Some(Reason::NotProven("round_stability")));
+
+        // 6) Single-overlap drift bound alone on 420-deg biased loops.
+        let (_tb, lb, cb, levb, tb_links, lb_links) = synthetic_chain(420.0, 6.0, 0.01, 0.0, 4.0);
+        let sb = vec![0u32; lb.len()];
+        let mut s_only_so = ClosureSettings::default();
+        s_only_so.check_proof_hidden = false;
+        s_only_so.check_proof_weights = false;
+        s_only_so.check_proof_turn = false;
+        s_only_so.check_proof_rounds = false;
+        let r_so = solve_and_prove(
+            &lb, &sb, &cb, &levb, &tb_links, &lb_links, &s_only_so, &cancel, &mut proof,
+        )
+        .unwrap();
+        assert_eq!(r_so.err(), Some(Reason::NotProven("single_overlap_drift")));
+        let mut s_no_so = s_only_so;
+        s_no_so.check_proof_single_overlap = false;
+        let r_so_off = solve_and_prove(
+            &lb, &sb, &cb, &levb, &tb_links, &lb_links, &s_no_so, &cancel, &mut proof,
+        )
+        .unwrap();
+        assert!(r_so_off.is_ok(), "switching off single_overlap_drift must let it pass");
     }
 
     /// Blending a pure rotation correction about `part_mid` stays a pure rotation about `part_mid`.
@@ -1362,6 +1495,188 @@ mod tests {
         assert!(
             (mid.apply(part_mid) - part_mid).length() < 1e-9,
             "pure rotation about part_mid must not shift part_mid"
+        );
+    }
+
+    /// Finding 1: when refitted turn links are noisier than the stored live steps (as on a
+    /// centred round part), keeping firm live steps in the pose graph prevents the solved pass
+    /// from getting worse than live.
+    #[test]
+    fn noisy_turn_links_do_not_degrade_accurate_live_steps() {
+        let (truth, live, centres, levers, mut turns, loops) =
+            synthetic_chain(400.0, 5.0, 0.001, 0.0, 0.0);
+        let sessions = vec![0u32; live.len()];
+        // Add realistic +/-0.30 deg refit noise to turn links (smoothly correlated sign waves so
+        // they bend the chain when live steps are absent).
+        for (k, tl) in turns.iter_mut().enumerate() {
+            let phase = ((tl.a as f64) * 0.17 + (k as f64) * 0.03).sin();
+            let err_deg = 0.35 * phase;
+            let off = Pose::small(&[0.0, 0.0, err_deg.to_radians(), 0.0, 0.0, 0.0], tl.pivot);
+            tl.rel = off.then(&tl.rel);
+        }
+        let mut proof = Proof::default();
+        let s = ClosureSettings::default();
+        let cancel = AtomicBool::new(false);
+        let live_max = live
+            .iter()
+            .zip(&truth)
+            .map(|(g, t)| g.then(&t.inverse()).angle_deg())
+            .fold(0.0f64, f64::max);
+        let res = solve_and_prove(
+            &live, &sessions, &centres, &levers, &turns, &loops, &s, &cancel, &mut proof,
+        )
+        .expect("not cancelled");
+        if let Ok((solved, _, _, _)) = res {
+            let solved_max = solved
+                .iter()
+                .zip(&truth)
+                .map(|(g, t)| g.then(&t.inverse()).angle_deg())
+                .fold(0.0f64, f64::max);
+            assert!(
+                solved_max <= live_max + 0.05,
+                "solved worse than live: live_max={live_max:.3} deg, solved_max={solved_max:.3} deg"
+            );
+        }
+    }
+
+    /// Finding 1 edge cases: firm live steps (sigma 0.1 mm) still recover cleanly across a
+    /// mid-pass tracker jump (FIRM_CUT drops the jumped step) and across a two-session boundary
+    /// with a re-localisation offset.
+    #[test]
+    fn firm_live_steps_recover_across_tracker_jump_and_multi_session_boundary() {
+        let cancel = AtomicBool::new(false);
+        let s = ClosureSettings::default();
+        // Case A: single-session pass with a 4 deg tracker jump about the part middle (world
+        // origin) at view 40 (loops span 360 deg).
+        {
+            let (truth, mut live, centres, levers, turns, loops) =
+                synthetic_chain(450.0, 5.0, 0.002, 0.0, 0.0);
+            let sessions = vec![0u32; live.len()];
+            let jump = Pose::small(&[0.0, 0.0, 4.0f64.to_radians(), 0.0, 0.0, 0.0], DVec3::ZERO);
+            for p in &mut live[40..] {
+                *p = jump.then(p);
+            }
+            let mut proof = Proof::default();
+            let (solved, _, _, _) = solve_and_prove(
+                &live, &sessions, &centres, &levers, &turns, &loops, &s, &cancel, &mut proof,
+            )
+            .expect("not cancelled")
+            .unwrap_or_else(|r| panic!("tracker jump refused: {r:?}, proof={proof:?}"));
+            let max_deg = solved
+                .iter()
+                .zip(&truth)
+                .map(|(g, t)| g.then(&t.inverse()).angle_deg())
+                .fold(0.0f64, f64::max);
+            assert!(max_deg < 0.2, "tracker jump max_deg={max_deg:.3} >= 0.2");
+        }
+        // Case B: two-session pass where session 1 starts at view 45 with a 3.5 deg offset about
+        // the part middle and no turn link crosses the session boundary (only loops tie session 1
+        // back to session 0).
+        {
+            let (truth, mut live, centres, levers, mut turns, loops) =
+                synthetic_chain(450.0, 5.0, 0.002, 0.0, 0.0);
+            let mut sessions = vec![0u32; live.len()];
+            for seg in &mut sessions[45..] {
+                *seg = 1;
+            }
+            turns.retain(|t| !(t.a < 45 && t.b >= 45));
+            let jump = Pose::small(&[0.0, 0.0, 3.5f64.to_radians(), 0.0, 0.0, 0.0], DVec3::ZERO);
+            for p in &mut live[45..] {
+                *p = jump.then(p);
+            }
+            let mut proof = Proof::default();
+            let (solved, _, _, _) = solve_and_prove(
+                &live, &sessions, &centres, &levers, &turns, &loops, &s, &cancel, &mut proof,
+            )
+            .expect("not cancelled")
+            .unwrap_or_else(|r| panic!("two-session pass refused: {r:?}, proof={proof:?}"));
+            let max_deg = solved
+                .iter()
+                .zip(&truth)
+                .map(|(g, t)| g.then(&t.inverse()).angle_deg())
+                .fold(0.0f64, f64::max);
+            assert!(max_deg < 0.2, "two-session max_deg={max_deg:.3} >= 0.2");
+        }
+    }
+
+    /// Finding 2: consistently wrong loops on a single 420-deg overlap that pull far from live
+    /// must be refused (hold-out alone cannot see a constant bias shared by all loops of one
+    /// overlap).
+    #[test]
+    fn single_overlap_biased_loops_far_from_live_are_refused() {
+        let s = ClosureSettings::default();
+        let cancel = AtomicBool::new(false);
+        for (drift, off_deg) in [(0.01f64, 4.0f64), (0.02, 6.0)] {
+            let (truth, live, centres, levers, turns, loops) =
+                synthetic_chain(420.0, 6.0, drift, 0.0, off_deg);
+            let sessions = vec![0u32; live.len()];
+            let mut proof = Proof::default();
+            let res = solve_and_prove(
+                &live, &sessions, &centres, &levers, &turns, &loops, &s, &cancel, &mut proof,
+            )
+            .expect("not cancelled");
+            let live_max = live
+                .iter()
+                .zip(&truth)
+                .map(|(g, t)| g.then(&t.inverse()).angle_deg())
+                .fold(0.0f64, f64::max);
+            let solved_max = res.as_ref().ok().map(|(p, _, _, _)| {
+                p.iter()
+                    .zip(&truth)
+                    .map(|(g, t)| g.then(&t.inverse()).angle_deg())
+                    .fold(0.0f64, f64::max)
+            });
+            assert!(
+                res.is_err(),
+                "drift={drift} off={off_deg} deg must be refused: live_max={live_max:.2} solved_max={solved_max:?} proof={proof:?}"
+            );
+        }
+    }
+
+    /// Finding 6: with exactly 3 loops, there are only 3 real hold-out folds (no free 4th empty
+    /// fold returning p95 = 0). If one of the 3 real folds shifts the pass by > 1 mm, the pass
+    /// must fail `round_stability`.
+    #[test]
+    fn three_loops_have_no_free_fourth_holdout_round() {
+        let (truth, live, centres, levers, mut turns, _all_loops) =
+            synthetic_chain(450.0, 5.0, 0.01, 0.0, 0.0);
+        let sessions = vec![0u32; live.len()];
+        // Scale turn-link information down slightly so loops govern the closure, then create 3
+        // mutually vertex-disjoint loops where l0 and l1 agree with truth while l2 is stronger and
+        // shifted by 4.8 deg: hiding l0 or l1 barely moves the pass (<= 1 mm), while hiding l2
+        // shifts it by > 1 mm.
+        for t in &mut turns {
+            t.info = isotropic_info(t.lever, 1.0);
+            t.loose_info = t.info;
+        }
+        let pivot = centres[0];
+        let lever = levers[0];
+        let l0 = make_link(0, 72, truth[72].inverse().then(&truth[0]), pivot, lever, 1.0);
+        let l1 = make_link(4, 76, truth[76].inverse().then(&truth[4]), pivot, lever, 1.0);
+        let off = Pose::small(&[0.0, 0.0, 4.8f64.to_radians(), 0.0, 0.0, 0.0], pivot);
+        let l2 = make_link(16, 88, off.then(&truth[88].inverse().then(&truth[16])), pivot, lever, 0.31);
+        let loops = vec![l0, l1, l2];
+        let mut s = ClosureSettings::default();
+        s.live_step_sigma_mm = 1.5; // isolate round_stability without firm live-step dominance
+        s.check_proof_hidden = false;
+        s.check_proof_weights = false;
+        s.check_proof_turn = false;
+        s.check_proof_single_overlap = false;
+        let mut proof = Proof::default();
+        let cancel = AtomicBool::new(false);
+        let res = solve_and_prove(
+            &live, &sessions, &centres, &levers, &turns, &loops, &s, &cancel, &mut proof,
+        )
+        .expect("not cancelled");
+        assert!(
+            proof.round_p95_mm[0] <= 1.0 && proof.round_p95_mm[1] <= 1.0 && proof.round_p95_mm[2] > 1.0,
+            "test setup must have 2 stable real rounds and 1 unstable real round, got {:?}",
+            proof.round_p95_mm
+        );
+        assert_eq!(
+            res.err(),
+            Some(Reason::NotProven("round_stability")),
+            "expected round_stability refusal with 3 loops and 1 unstable fold, proof={proof:?}"
         );
     }
 }
