@@ -489,6 +489,17 @@ pub fn value_text(ui: &mut Ui, text: &str, dim: bool) -> Response {
     response
 }
 
+/// A single-line text field of a form: the form's control height, the text vertically centred,
+/// egui's default inner margin (`Margin::symmetric(4, 2)`). Every text field of a card goes
+/// through this, so two fields one above the other are the same height with the same margins
+/// (a plain `TextEdit` is only as tall as its text).
+pub fn text_edit<'t>(ui: &Ui, text: &'t mut dyn egui::TextBuffer) -> egui::TextEdit<'t> {
+    egui::TextEdit::singleline(text)
+        .font(egui::TextStyle::Body.resolve(ui.style()))
+        .min_size(vec2(0.0, Tokens::get().control_height))
+        .vertical_align(egui::Align::Center)
+}
+
 /// The kit dropdown: a control-shaped button with a chevron; options in a popup list.
 pub fn dropdown(ui: &mut Ui, id: impl egui::AsIdSalt, selected: &mut usize, options: &[&str], enabled: &[bool]) -> bool {
     dropdown_with_reasons(ui, id, selected, options, enabled, &[])

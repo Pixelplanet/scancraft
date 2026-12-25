@@ -1270,8 +1270,8 @@ fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> bool {
     kit::row(ui, "Name", |ui| {
         let id = ui.id().with("save_project_name");
         let mut name = app.settings.save_name.clone();
-        let font = egui::TextStyle::Body.resolve(ui.style());
-        let out = egui::TextEdit::singleline(&mut name).id(id).font(font).desired_width(ui.available_width()).show(ui);
+        // The same kit field as Save in below: same height, same inner margins.
+        let out = kit::text_edit(ui, &mut name).id(id).desired_width(ui.available_width()).show(ui);
         if name != app.settings.save_name {
             // A pasted path that ends in .scancraftz is split into folder, name and Bundle.
             match crate::storage::split_bundle_path(&name).filter(|_| name.contains(['/', '\\'])) {
@@ -1739,8 +1739,9 @@ fn end_field(ui: &mut egui::Ui, id: egui::Id, text: &mut String, width: f32) -> 
     let t = Tokens::get();
     let focused = ui.memory(|m| m.has_focus(id));
     if focused {
-        let font = egui::TextStyle::Body.resolve(ui.style());
-        return egui::TextEdit::singleline(text).id(id).font(font).cursor_at_end(true).desired_width(width).show(ui).response.response;
+        // The same kit field as every other text field of the card: the control height, so
+        // clicking into the field does not change its height.
+        return kit::text_edit(ui, text).id(id).cursor_at_end(true).desired_width(width).show(ui).response.response;
     }
     let (rect, response) = ui.allocate_exact_size(vec2(width, t.control_height), egui::Sense::click());
     let visuals = ui.style().visuals.widgets.inactive;
@@ -1754,7 +1755,8 @@ fn end_field(ui: &mut egui::Ui, id: egui::Id, text: &mut String, width: f32) -> 
     let x = inner.left() + (inner.width() - galley.size().x).min(0.0);
     let y = inner.center().y - galley.size().y / 2.0;
     ui.painter_at(inner).galley(pos2(x, y), galley, visuals.fg_stroke.color);
-    if response.clicked() {
+    // The Tab key reaches this stand-in too: it hands the keyboard on to the real edit.
+    if response.clicked() || response.gained_focus() {
         ui.memory_mut(|m| m.request_focus(id));
     }
     response
@@ -3021,5 +3023,29 @@ mod tests {
         assert_eq!(short, None, "a short name needs no tooltip");
         assert_eq!(narrow.as_deref(), Some(long), "a path wider than the field shows all of it on hover");
         assert_eq!(roomy, None, "a field that fits the path needs no tooltip");
+    }
+
+    /// Save in: the Tab key from the Name line has to reach the folder field like a click does,
+    /// and what is typed then lands in it.
+    #[test]
+    fn the_tab_key_starts_editing_the_folder_field() {
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        let id = egui::Id::new("folder");
+        let mut folder = "Scans".to_string();
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput { events, focused: true, ..Default::default() };
+            let _ = crate::test_frame::run_ui(&ctx, input, |ui| {
+                end_field(ui, id, &mut folder, 200.0);
+            });
+        };
+        let tab = egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        frame(vec![]);
+        frame(vec![tab]);
+        frame(vec![]);
+        frame(vec![]);
+        frame(vec![egui::Event::Text("2".into())]);
+        assert!(ctx.memory(|m| m.has_focus(id)), "the real edit has the keyboard");
+        assert_eq!(folder, "Scans2", "typed at the end");
     }
 }
