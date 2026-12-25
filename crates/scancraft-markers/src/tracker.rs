@@ -1437,25 +1437,6 @@ impl MarkerTracker {
         let world = map.positions();
         self.report.inliers = m.inliers();
         self.report.rms_mm = m.rms_mm;
-        // Phase 1 map repair: an entry contradicted several frames in a row while the other
-        // markers agree is placed again from those frames' observations. The pose hint of this
-        // frame is not changed by it - no worse fit is accepted to lose fewer frames.
-        // Not in a turntable pass (review map-code-1, 2026-12-24): with the turntable/table
-        // split still ambiguous the repair re-placed the turning group's entries onto the
-        // table's place, the fixed pose followed the table (up to ~12 deg wrong in 33 of 36
-        // slow-turn runs) and the stored map held only the table's stickers. With the repair
-        // off all 36 runs ended within 0.04 deg.
-        if self.split.is_none() {
-            repair_contradicted(
-                &self.config,
-                &mut self.contradicted,
-                &mut map,
-                &positions,
-                &world,
-                &m,
-                &self.observations,
-            );
-        }
         let off = |g: &Transform, frames: u64| {
             m.transform.translation.distance(g.translation) > self.config.matching.guess_gate_mm * frames as f32
                 || rotation_delta(&m.transform, g).to_degrees() > self.config.reloc_max_turn_deg * frames as f32
@@ -1493,6 +1474,45 @@ impl MarkerTracker {
                     .is_some_and(|alt| alt.rms_mm <= self.config.fixed_max_rms_mm && off(&alt.transform, 1))
             });
         let far = beyond || (widened && contested);
+        // Phase 1 map repair: an entry contradicted several frames in a row while the other
+        // markers agree is placed again from those frames' observations. The pose hint of this
+        // frame is not changed by it - no worse fit is accepted to lose fewer frames.
+        // Not in a turntable pass (review map-code-1, 2026-12-24): with the turntable/table
+        // split still ambiguous the repair re-placed the turning group's entries onto the
+        // table's place, the fixed pose followed the table (up to ~12 deg wrong in 33 of 36
+        // slow-turn runs) and the stored map held only the table's stickers. With the repair
+        // off all 36 runs ended within 0.04 deg.
+        // Second review, finding 2 (high, 2026-12-24): the repair ran before these pose
+        // checks, so a run of frames whose fit sat at a WRONG pose (a stale 180°-flipped
+        // guess on a near-symmetric layout) re-placed the contradicting entries onto that
+        // pose's positions; every later frame then fit the wrong pose at noise level and
+        // reported it Fixed. Now only a frame that is not contested and whose fit was found
+        // near a prediction runs the repair, and every re-placement inside is checked
+        // against the track prediction (see repair_contradicted) — that check is the load-
+        // bearing one. `far` is deliberately NOT in the gate: on a collinear sticker layout
+        // the fit's roll about the line is undetermined, so `off` trips on rotation and
+        // `far` stays true until the repair has fired — gating on it deadlocks the repair
+        // (measured: the through-the-tracker repair test never fired once).
+        if self.split.is_none() && !contested && found_nearby {
+            // The track prediction anchors the repair. Before the track exists (no own pose
+            // yet) the caller's guess and last pose are the only predictions there are; the
+            // map of a capture is built from those same poses, so they cannot vouch for a
+            // place the track has not confirmed once it exists.
+            let anchors: Vec<Transform> = match own {
+                Some((p, _)) => vec![p],
+                None => vec![guess, *last_pose],
+            };
+            repair_contradicted(
+                &self.config,
+                &mut self.contradicted,
+                &mut map,
+                &positions,
+                &world,
+                &m,
+                &anchors,
+                &self.observations,
+            );
+        }
         if let (Some(split), true) = (self.split.as_mut(), good_fit && !contested && self.mode == MapMode::Build && !self.seeded) {
             split.note_fit(&m.transform);
         }
@@ -1729,6 +1749,14 @@ const REPAIR_MAX_OBSERVATIONS: u32 = 20;
 /// poses - poses anchored by the agreeing majority, so the re-placement lands within a fraction
 /// of a millimetre of the truth instead of the millimetres the entry was off. The pose hint logic
 /// is untouched: this changes the map, never the acceptance of a fit.
+///
+/// Second review, finding 2 (high, 2026-12-24): the refit pose also anchors WHERE the entry is
+/// re-placed, so each re-placement must stay within one frame's pose gate of a track prediction
+/// (`anchors`: the tracker's own prediction for this frame), compared as positions. A stale or
+/// wrong guess that happens to fit a near-symmetric layout (a 180°-flipped pose on a rectangle)
+/// refits the agreeing majority at noise level too — without this check it re-placed the
+/// contradicting entries onto its own positions and wiped their observations. With no anchor
+/// the repair does nothing.
 fn repair_contradicted(
     config: &MarkerTrackerConfig,
     contradicted: &mut std::collections::HashMap<u32, Contradiction>,
@@ -1736,6 +1764,7 @@ fn repair_contradicted(
     positions: &[Vec3],
     world: &[Vec3],
     m: &RigidMatch,
+    anchors: &[Transform],
     observations: &SharedObservations,
 ) {
     if !config.repair_map || m.pairs.is_empty() {
@@ -1781,6 +1810,25 @@ fn repair_contradicted(
             / keep.len() as f32)
             .sqrt();
         if rms > limit {
+            continue;
+        }
+        // Second review, finding 2 (high, 2026-12-24): the refit pose anchors where each
+        // contradicted entry is re-placed, so every re-placement must stay within the pose
+        // gate of a track prediction. A wrong pose that fits the agreeing majority
+        // (near-symmetric layouts fit a 180°-flipped pose at noise level) must not re-place
+        // entries onto its own positions. Compared as POSITIONS, not transforms: a refit
+        // that differs from the prediction only by a roll about the stickers' own line
+        // re-places them identically and is harmless (collinear layouts leave that roll
+        // undetermined). The gate is one frame's translation gate (the same `guess_gate_mm`
+        // the pose checks use for one frame) — NOT widened by the frames the track has gone
+        // without a pose: that widening let a persistent wrong fit walk the gate open (measured:
+        // a 180°-flipped fit re-placed entries 41-43 mm away once the gate reached 48 mm).
+        let anchored = order[..k].iter().all(|&pi| {
+            let (s, _) = m.pairs[pi];
+            let placed = tf.transform_point3(positions[s]);
+            anchors.iter().any(|g| placed.distance(g.transform_point3(positions[s])) <= config.matching.guess_gate_mm)
+        });
+        if !anchored {
             continue;
         }
         // The worst k pairs contradict their entries; the rest are consistent.
@@ -3264,7 +3312,7 @@ pub(crate) mod tests {
             let rms = ((5.0 * 0.01f32.powi(2) + 3.0f32.powi(2)) / 6.0).sqrt();
             let m = RigidMatch { transform: truth, pairs, rms_mm: rms };
             let world_positions = map.positions();
-            repair_contradicted(&cfg, &mut contradicted, &mut map, &positions, &world_positions, &m, &obs);
+            repair_contradicted(&cfg, &mut contradicted, &mut map, &positions, &world_positions, &m, &[truth], &obs);
         }
 
         // After 3+ contradictions the entry was placed again from the observations: each frame
@@ -3325,7 +3373,7 @@ pub(crate) mod tests {
             let rms = ((5.0 * 0.01f32.powi(2) + 3.0f32.powi(2)) / 6.0).sqrt();
             let m = RigidMatch { transform: truth, pairs, rms_mm: rms };
             let world_positions = map.positions();
-            repair_contradicted(&cfg, &mut contradicted, &mut map, &positions, &world_positions, &m, &obs);
+            repair_contradicted(&cfg, &mut contradicted, &mut map, &positions, &world_positions, &m, &[truth], &obs);
         }
         // The entry was re-placed...
         let entry5 = map.get(5).expect("entry 5");
@@ -3366,7 +3414,7 @@ pub(crate) mod tests {
             let rms = ((5.0 * 0.01f32.powi(2) + 3.0f32.powi(2)) / 6.0).sqrt();
             let m = RigidMatch { transform: truth, pairs, rms_mm: rms };
             let world_positions = map.positions();
-            repair_contradicted(&cfg, &mut contradicted, &mut map, &positions, &world_positions, &m, &obs);
+            repair_contradicted(&cfg, &mut contradicted, &mut map, &positions, &world_positions, &m, &[truth], &obs);
         }
         let entry5 = map.get(5).expect("entry 5");
         assert!((entry5.pos().distance(world[5]) - 3.0).abs() < 0.01, "entry 5 moved without repair_map");
@@ -3475,7 +3523,7 @@ pub(crate) mod tests {
             let rms = ((5.0 * 0.01f32.powi(2) + 3.0f32.powi(2)) / 6.0).sqrt();
             let m = RigidMatch { transform: truth, pairs, rms_mm: rms };
             let world_positions = map.positions();
-            repair_contradicted(&cfg, &mut contradicted, &mut map, &positions, &world_positions, &m, &obs);
+            repair_contradicted(&cfg, &mut contradicted, &mut map, &positions, &world_positions, &m, &[truth], &obs);
         }
         let entry5 = map.get(5).expect("entry 5");
         assert!(
@@ -3517,7 +3565,7 @@ pub(crate) mod tests {
             };
             let m = RigidMatch { transform: truth, pairs, rms_mm: rms };
             let world_positions = map.positions();
-            repair_contradicted(&cfg, &mut contradicted, &mut map, &positions, &world_positions, &m, &obs);
+            repair_contradicted(&cfg, &mut contradicted, &mut map, &positions, &world_positions, &m, &[truth], &obs);
         }
         let entry5 = map.get(5).expect("entry 5");
         assert!(
@@ -3575,6 +3623,64 @@ pub(crate) mod tests {
             let err = Vec3::from_array(mk.position).distance(world[i]);
             assert!(err < 0.01, "good entry {i} moved {err:.2} mm");
         }
+    }
+
+    /// Second review, finding 2 (high): the map repair ran before the pose checks, so a run of
+    /// frames whose fit sits at a WRONG pose re-placed the contradicting entries onto that
+    /// pose's positions. Here the marker layout is near-symmetric (an 80x70 mm rectangle plus
+    /// two breakers 2 mm off their 180°-flipped images): five clean frames establish the track
+    /// at identity, then the caller's pose goes stale and 180°-flipped. The flipped guess pairs
+    /// the four corners exactly and the two breakers cross-wise at 2 mm, so the fit is above the
+    /// fixed limit and the repair's refit on the agreeing corners lands on the flipped pose —
+    /// and without a check against the track prediction it re-places the breakers onto the
+    /// flipped positions and wipes their observations. Every later frame then fits the flipped
+    /// pose at noise level and emits fixed poses 180° wrong. The repair must not run on a far or
+    /// contested frame, and its refit pose must stay within the track prediction's gate.
+    #[test]
+    fn a_stale_flipped_pose_run_does_not_repair_the_map() {
+        // Four corners of an 80x70 mm rectangle (symmetric under a 180° turn about the origin)
+        // plus two breakers: b2 sits 2 mm off the flipped image of b1 and vice versa.
+        let world: Vec<Vec3> = vec![
+            Vec3::new(-40.0, -35.0, 0.0),
+            Vec3::new(40.0, -35.0, 0.0),
+            Vec3::new(40.0, 35.0, 0.0),
+            Vec3::new(-40.0, 35.0, 0.0),
+            Vec3::new(12.0, 18.0, 0.0),
+            Vec3::new(-10.0, -18.0, 0.0),
+        ];
+        let mut tracker = MarkerTracker::new(MarkerTrackerConfig { repair_map: true, record_observations: true, ..Default::default() });
+        {
+            let handle = tracker.map();
+            let mut map = handle.lock().unwrap();
+            for p in &world {
+                map.add(*p, 2.0);
+            }
+        }
+        let flip = pose(0.0, 0.0, std::f32::consts::PI, Vec3::ZERO);
+        let mut fixed_wrong = 0u32;
+        for k in 0..15u64 {
+            // A static scene at identity: the sensor-frame positions are the world positions.
+            let markers: Vec<Marker3D> = world
+                .iter()
+                .map(|p| Marker3D { position: *p, left: glam::Vec2::ZERO, right: glam::Vec2::ZERO, epipolar_error: 0.0, diameter_mm: 2.0 })
+                .collect();
+            let frame = SensorFrame::new(k + 1, (k + 1) * 66);
+            // The caller's pose: clean for five frames, then stale and 180° flipped.
+            let caller = if k < 6 { Transform::default() } else { flip };
+            if let Some(h) = tracker.estimate_markers(&frame, markers, &caller) {
+                if h.kind == HintKind::Fixed && crate::constellation::rotation_delta(&h.pose, &Transform::default()).to_degrees() > 90.0 {
+                    fixed_wrong += 1;
+                }
+            }
+        }
+        let handle = tracker.map();
+        let map = handle.lock().unwrap();
+        for (i, p) in world.iter().enumerate() {
+            let mk = map.markers.iter().find(|m| m.id == i as u32).expect("entry");
+            let err = Vec3::from_array(mk.position).distance(*p);
+            assert!(err < 0.1, "entry {i} moved {err:.2} mm onto the wrong pose's place");
+        }
+        assert_eq!(fixed_wrong, 0, "no fixed pose may follow the stale flipped guess");
     }
 
 }
