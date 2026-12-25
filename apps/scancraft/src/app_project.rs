@@ -911,6 +911,41 @@ impl ScanCraftApp {
         p.tinted = None;
     }
 
+    /// The warnings a placement carries that `rebase_project` moves to the old reference or drops:
+    /// bare nouns, so a status line can say "the weak hold moves to Scan 1" or "the new frame rests
+    /// on its weak hold". A quality's numbers are not a warning; its marks (weak, faces) are.
+    pub(super) fn warning_items(a: AlignState) -> Vec<&'static str> {
+        let mut items = Vec::new();
+        if a.doubt().is_some() {
+            items.push("placement warning");
+        }
+        if a.check().is_some() {
+            items.push("direction check");
+        }
+        if a.wall().is_some() {
+            items.push("wall");
+        }
+        if let Some(q) = a.quality() {
+            if q.weak {
+                items.push("weak hold");
+            }
+            if q.faces.is_some() {
+                items.push("faces warning");
+            }
+        }
+        items
+    }
+
+    /// Join warning names for a status line: "a", "a and b", "a, b and c".
+    pub(super) fn join_words(items: &[&str]) -> String {
+        match items.len() {
+            0 => String::new(),
+            1 => items[0].to_string(),
+            2 => format!("{} and {}", items[0], items[1]),
+            _ => format!("{} and {}", items[..items.len() - 1].join(", "), items[items.len() - 1]),
+        }
+    }
+
     /// Makes pass `id` the reference without moving anything. The project frame stays where it
     /// is: an orientation from Auto Orient or Datums is kept, and the merged model and mesh still
     /// fit. (It used to rebuild the frame around the new reference at the origin, which silently
@@ -918,52 +953,45 @@ impl ScanCraftApp {
     /// so it does not need to sit at the origin.
     ///
     /// Returns what the new reference's placement carried that found no old reference to move to
-    /// (the old reference was deleted, or there was none): the caller says so, because a shown
-    /// warning must not vanish silently.
+    /// (the old reference was deleted, or there was none): the caller says the new frame rests on
+    /// it, because a shown warning must not vanish silently.
     pub(super) fn rebase_project(&mut self, id: u32) -> Vec<&'static str> {
         // The new reference's own placement fields have no meaning in the frame it defines, but
-        // the doubt, the direction check, the wall and a weak hold belong to the relation: they
-        // move to the old reference, which is now the pass placed through that relation (the two
-        // faces of a wall swap sides). Nothing moves geometrically.
-        let moved = self.passes.iter().find(|p| p.id == id).and_then(|p| match p.meta.alignment {
-            AlignState::Aligned { quality, doubt, check, wall, .. } if doubt.is_some() || check.is_some() || wall.is_some() || quality.is_some_and(|q| q.weak || q.faces.is_some()) => Some((quality, doubt, check, wall)),
-            _ => None,
+        // the doubt, the direction check, the wall and the quality's marks belong to the relation:
+        // they move to the old reference, which is now the pass placed through that relation (the
+        // two faces of a wall swap sides). Nothing moves geometrically.
+        let moved = self.passes.iter().find(|p| p.id == id).and_then(|p| {
+            let a = p.meta.alignment;
+            let AlignState::Aligned { quality, doubt, check, wall, .. } = a else { return None };
+            let items = Self::warning_items(a);
+            if items.is_empty() {
+                None
+            } else {
+                Some((items, quality, doubt, check, wall))
+            }
         });
+        let (items, quality, doubt, check, wall) = moved.unwrap_or_default();
         let mut received = false;
         for p in &mut self.passes {
             if p.id == id {
                 p.meta.alignment = AlignState::Reference;
             } else if p.meta.alignment == AlignState::Reference {
                 received = true;
-                let (quality, doubt, check, wall) = moved.unwrap_or((None, None, None, None));
                 // A quality that carries a never-Good mark moves whole, like the check does: the
-                // weak hold lives in the quality and nowhere else, and the save file keeps it
-                // only inside one.
+                // marks live in the quality and nowhere else, and the save file keeps them only
+                // inside one.
                 let quality = quality.filter(|q| q.weak || q.faces.is_some());
                 let wall = wall.map(|w| scancraft_align::ThroughWall { fraction: w.reverse_fraction, reverse_fraction: w.fraction, ..w });
                 p.meta.alignment = AlignState::Aligned { method: AlignMethod::Auto, quality, doubt, check, wall };
             }
         }
-        let mut dropped = Vec::new();
-        if !received {
-            if let Some((quality, doubt, check, wall)) = moved {
-                if doubt.is_some() {
-                    dropped.push("the placement warning");
-                }
-                if check.is_some() {
-                    dropped.push("the direction check");
-                }
-                if wall.is_some() {
-                    dropped.push("the wall");
-                }
-                if quality.is_some_and(|q| q.weak || q.faces.is_some()) {
-                    dropped.push("the weak hold");
-                }
-            }
-        }
         // Only a label changed: the project counts as edited (saving records the reference).
         let _ = self.generation();
-        dropped
+        if received {
+            Vec::new()
+        } else {
+            items
+        }
     }
 
     pub fn set_reference(&mut self, id: u32) {
@@ -974,17 +1002,17 @@ impl ScanCraftApp {
         self.record(self.snapshot(&format!("Make {name} the Reference")));
         self.clear_previews();
         // What the new reference's placement carried moves to the old reference (rebase_project).
-        let carried = self.passes.iter().find(|p| p.id == id).is_some_and(|p| {
-            let a = p.meta.alignment;
-            a.doubt().is_some() || a.check().is_some() || a.wall().is_some() || a.quality().is_some_and(|q| q.weak || q.faces.is_some())
-        });
+        let items = self.passes.iter().find(|p| p.id == id).map(|p| Self::warning_items(p.meta.alignment)).unwrap_or_default();
         let old = self.reference_pass().filter(|r| *r != id).map(|r| self.pass_name(r));
         let dropped = self.rebase_project(id);
-        match (carried, old, dropped.is_empty()) {
-            (true, Some(old), true) => self.say(Tone::Warning, format!("{name} is the reference; nothing moved · the placement warning moves to {old}")),
+        match (items.is_empty(), old, dropped.is_empty()) {
             (_, _, false) => {
-                let (what, is, it) = if dropped.len() == 1 { (dropped.join(", "), "is", "it") } else { (dropped.join(", "), "are", "them") };
-                self.say(Tone::Warning, format!("{name} is the reference; nothing moved · {what} {is} dropped: there is no old reference to carry {it} to"))
+                // No old reference is left to carry them to: the new frame rests on them instead.
+                self.say(Tone::Warning, format!("{name} is the reference; nothing moved · the new frame rests on its {}", Self::join_words(&dropped)))
+            }
+            (false, Some(old), true) => {
+                let verb = if items.len() == 1 { "moves" } else { "move" };
+                self.say(Tone::Warning, format!("{name} is the reference; nothing moved · the {} {verb} to {old}", Self::join_words(&items)))
             }
             _ => self.say(Tone::Normal, format!("{name} is the reference; nothing moved")),
         }
@@ -2905,8 +2933,9 @@ impl ScanCraftApp {
         if !self.passes.iter().any(|p| p.meta.alignment == AlignState::Reference) {
             match self.passes.iter().find(|p| p.meta.alignment.is_placed()).map(|p| p.id) {
                 Some(id) => {
-                    // No old reference exists here by definition, so a carried warning is dropped.
-                    // Made Reference and Delete Pass name it in the status; this path does not yet.
+                    // No old reference exists here by definition, so a carried warning has no one
+                    // to move to: the new frame rests on it. Made Reference and Delete Pass say
+                    // so in the status; this path does not yet.
                     let _ = self.rebase_project(id);
                 }
                 // (The reference may be a pass that could not be read: it keeps its place.)

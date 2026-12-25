@@ -248,3 +248,71 @@ output. Run started 12:21 UTC, finished 12:39 UTC on the tree that was then comm
 - Align All doubts in the app views: points 2-5 and 7 of the 2026-12-25 align-contested review
   fixed on `agent/j-20261225-122014-0b1c` (this report). Open follow-ups: the silent project-open
   rebase path, the accept_preview/card flag ordering question, and the point 7 quality trade-off.
+
+---
+
+## Run 2 addendum: the faces mark and the delete promotion (second review)
+
+A second independent review of the pre-run-1 state named one more mark lost the same way as
+`quality.weak`: `quality.faces` (the faces warning of a hand fit). Checked against the run-1 fix
+on 2026-12-25. The branch first merged `origin/agent/integ-1224` (the save-dialog name-field
+fixes); one conflict in `ui_panels.rs` (both sides appended tests at the same spot), resolved
+keeping both.
+
+**Faces mark: already covered, tests were missing.** The run-1 fix moves the quality when
+`q.weak || q.faces.is_some()` in all four places (`rebase_project`'s move condition, its quality
+filter, its dropped list, `set_reference`'s carried check), and the save format persists faces
+(`faces_differ_mm` / `faces_unseen` in `project.rs`). Added the missing tests:
+- `make_reference_carries_a_faces_warning_to_the_old_reference`: the mark moves, verdict Fair,
+  dot amber, tip words, `guesses_status`, status wording, Undo/Redo, Save and Reopen.
+- `make_reference_carries_a_weak_hold_to_the_old_reference` extended with the same view
+  assertions and Save and Reopen.
+Both pass on the run-1 code as well: they pin behavior the fix already had, they are not
+fail-first tests.
+
+**Delete promotion: the review's proposal adopted; the run-1 choice did not hold the rule.**
+Run 1 always promoted the first placed pass and said its marks "are dropped". Two faults: when a
+clean placed pass exists the loss is avoidable, and "dropped" says the warning is gone although
+the uncertainty does not go away when a marked pass becomes the frame, it attaches to the frame
+(every pass placed relative to it stands on that frame). Now `delete_pass` prefers a placed pass
+that carries no warning; when every placed pass carries one, the status says which warning the
+new frame rests on ("the new frame rests on its ..."), with the warning tone. Undo still restores
+the old state exactly.
+
+**Status wording names the actual marks.** New helpers `warning_items` / `join_words`: "placement
+warning", "direction check", "wall", "weak hold", "faces warning". Run 1 said "the weak hold"
+even for a faces-only mark, and "the placement warning moves" even when only a mark moved. Make
+Reference now says e.g. "the faces warning moves to Scan 1".
+
+**Tests** (all in `app.rs`): the two Make Reference tests above, plus
+- `deleting_the_reference_promotes_a_pass_that_carries_no_warning`: a clean placed pass is
+  promoted, the weak mark survives on the other pass (verdict, dot, `guesses_status`), Undo/Redo,
+  Save and Reopen;
+- `deleting_the_reference_says_which_warning_the_new_frame_rests_on`: the unavoidable case with a
+  doubt and a faces warning, the wording, Undo, Save and Reopen;
+- `deleting_the_reference_names_a_weak_hold_the_new_frame_rests_on`: the unavoidable weak
+  wording, Undo, Save and Reopen.
+The three delete tests fail on the run-1 code by construction (promotion order and wording);
+verified by code reading, not by an executed revert (a revert-and-rebuild cycle costs about 20
+minutes). The pre-existing `make_reference_and_deleting_the_reference_keep_an_orientation` and
+`deleting_the_reference_closes_a_preview_computed_against_it` still pass.
+
+**Verification (run 2).** Build `cargo test --release -j 4 -p scancraft --no-run`: exit 0.
+Filtered run `cargo test --release -j 4 -p scancraft --bin scancraft -- make_reference_carries
+deleting_the_reference --skip discovery`: `test result: ok. 7 passed; 0 failed; 0 ignored; 0
+measured; 987 filtered out`, exit 0 (5 new/updated + 2 pre-existing). Full suite: see below.
+
+```
+running 992 tests
+test result: ok. 956 passed; 0 failed; 36 ignored; 0 measured; 2 filtered out; finished in 632.67s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.53s
+```
+
+Exit code 0, no FAILED anywhere (the second line is the `tests/e2e_pipeline_test.rs` target; the
+2 filtered out are the discovery tests). Run 13:11 to 13:26 UTC on the tree that was then
+committed unchanged.
+
+**Still open.** The project-open rebase path still does not name a carried warning (its comment
+says so). Make Reference moves the whole quality including its numbers; the review allows
+dropping the numbers, but the marks live only inside a quality and the save file persists them
+only inside one, so a numbers-less quality would show nonsense on the card.
