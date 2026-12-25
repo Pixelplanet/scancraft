@@ -2539,6 +2539,8 @@ fn track_again_on_a_cleaned_placed_pass_keeps_its_place_and_drops_what_was_made_
         alternative: true,
         weak_wall: false,
         by_hand: false,
+        contested: false,
+        uncertain_pair: false,
     };
     let alignment = AlignState::Aligned {
         method: project::AlignMethod::AllPasses,

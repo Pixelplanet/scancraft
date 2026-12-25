@@ -585,7 +585,7 @@ mod tests {
     use super::*;
     use crate::project::PlacementDoubt;
 
-    const BY_HAND: PlacementDoubt = PlacementDoubt { ratio: None, alternative: false, weak_wall: false, by_hand: true };
+    const BY_HAND: PlacementDoubt = PlacementDoubt { ratio: None, alternative: false, weak_wall: false, by_hand: true, contested: false, uncertain_pair: false };
 
     fn at(rotation: Quat, translation: Vec3) -> Transform {
         Transform { rotation, translation, ..Transform::default() }
@@ -794,7 +794,7 @@ mod tests {
         let (mut app, truth) = sheet_app_with(7);
         let nearer = at(Quat::IDENTITY, Vec3::new(0.0, 0.0, -1.5));
         let open = scancraft_align::ThroughWall { thickness_mm: 2.2, spread_mm: 0.1, fraction: 0.99, reverse_fraction: 0.99, supporting: 3, tried: 3, range_mm: Some((0.8, 6.7)), given_mm: None, between_mm: None, sideways_mm: None };
-        let doubt = PlacementDoubt { ratio: None, alternative: false, weak_wall: true, by_hand: false };
+        let doubt = PlacementDoubt { ratio: None, alternative: false, weak_wall: true, by_hand: false, contested: false, uncertain_pair: false };
         app.passes[1].meta.alignment = AlignState::Aligned { method: AlignMethod::Auto, quality: None, doubt: Some(doubt), check: None, wall: Some(open) };
         app.passes[1].meta.transform = scancraft_align::compose(&nearer, &truth);
         app.inspector_open = true;
@@ -884,7 +884,7 @@ mod tests {
     #[test]
     fn a_pass_aligned_onto_a_guessed_wall_is_a_guess_too() {
         let guess = scancraft_align::ThroughWall { thickness_mm: 2.2, spread_mm: 0.1, fraction: 0.99, reverse_fraction: 0.99, supporting: 3, tried: 3, range_mm: Some((0.8, 6.7)), given_mm: None, between_mm: None, sideways_mm: None };
-        let doubt = PlacementDoubt { ratio: None, alternative: false, weak_wall: true, by_hand: false };
+        let doubt = PlacementDoubt { ratio: None, alternative: false, weak_wall: true, by_hand: false, contested: false, uncertain_pair: false };
         let (mut app, truth) = sheet_app_with(5);
         // Scans 2 and 3 show the back, Scan 2 on the front through a wall 1.5 mm too thin.
         let (_, again, _) = scancraft_align::synthetic::thin_sheet_passes(scancraft_align::synthetic::SheetKind::Dome, 3.7, 0.06, 4.0, 23);
@@ -1201,7 +1201,7 @@ mod tests {
         }
     }
 
-    const AMBIGUOUS: PlacementDoubt = PlacementDoubt { ratio: Some(0.95), alternative: false, weak_wall: false, by_hand: false };
+    const AMBIGUOUS: PlacementDoubt = PlacementDoubt { ratio: Some(0.95), alternative: false, weak_wall: false, by_hand: false, contested: false, uncertain_pair: false };
 
     fn set_doubt(app: &mut ScanCraftApp, d: PlacementDoubt) {
         let q = Quality { overlap: 0.6, rmse_mm: 0.2, visibility_conflict: 0.01, inliers: 5000, ..Quality::NONE };

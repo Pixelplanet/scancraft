@@ -1089,3 +1089,17 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   re-measured dev beside branch; it showed the branch leaves out one correct sticker in normal
   seeds 6/7/8 and orbit-0.02 seeds 1/4 (dev: normal 7, orbit-0.035 seeds 3/7) — open, on the
   §4.10 list. Lost frames over the review: 1641 -> 1445 over 119 captures, none worse.
+- 2026-12-25 (agent pool, branch `agent/j-20261224-224607-124a`) — **Align All: a wrong pair in the
+  tree, and a pass Good although a Good pair contradicts it**
+  (`docs/reports/2026-12-25-align-contested.md`). The tree order now follows the confirmation
+  evidence (found in both directions > confirmed by the seeded reverse ICP only > unchecked), the
+  cycle rule blames the weaker evidence, a pass contradicted by a Good confirmed pair is `contested`
+  (never Good, "Another pair of scans says this pass lies elsewhere"), and a pass placed through a
+  pair that was not Good itself is a guess (`GraphResult::uncertain`). The thin-dome case passes on
+  Linux (pass 2: 1.27 deg / 7.12 mm Good -> 0.30 deg / 0.84 mm); the scraper `auto all` flip still
+  happens (no pair finds the right pose) but reads as a guess, not Good; on the synthetic catalogue
+  the one wrong-and-Good pass is fixed and no right placement loses its Good. Three hand-built tests,
+  each verified to fail without its rule. Rule (c) ships own-edge only: the inheriting variant measured
+  twice the cost (4 of 35 right placements lose Good against 2) and caught nothing extra. Pooled
+  wrong-and-Good falls 11 to 8 (the 8 left are symmetric-scene flips whose pairs read Good); the 2 %
+  right-placement budget is not met (5.7 %) and the report says so. Measurements: report §3.

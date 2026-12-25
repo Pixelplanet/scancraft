@@ -397,6 +397,14 @@ pub struct Placement {
     /// The pass was placed as the other face of a thin wall that shares no surface with its
     /// parent ([`scancraft_align::ThroughWall`], from the pair it was placed through).
     pub through_wall: Option<scancraft_align::ThroughWall>,
+    /// Another pair of scans says this pass lies elsewhere: a Good, confirmed pair rejected as
+    /// a broken cycle contradicts where the tree put it ([`scancraft_align::GraphResult::contested`],
+    /// inherited down the tree there). Never Good.
+    pub contested: bool,
+    /// The pass was placed through a pair whose own verdict was not Good, or hangs on one that was
+    /// ([`scancraft_align::GraphResult::uncertain`]): the pair did not hold it surely, so the
+    /// placement is a guess however well the union fits it. Never Good.
+    pub through_uncertain: bool,
 }
 
 /// The rival placement of a pass against its parent, to step to ([`AlignAllOutcome::switch`]).
@@ -411,7 +419,8 @@ pub struct Rival {
 }
 
 impl Placement {
-    /// The verdict to show for the pass: its quality's, never Good when it is ambiguous.
+    /// The verdict to show for the pass: its quality's, never Good when it is ambiguous,
+    /// weakly held or contested by another pair.
     pub fn shown_verdict(&self) -> Option<Verdict> {
         if self.moved_from_measured() {
             return None;
@@ -419,7 +428,8 @@ impl Placement {
         let verdict = self.quality.map(|q| placed_verdict(&q, self.ambiguity.is_some()))?;
         // The surfaces did not hold the pass where it was (it slid along a rim-only overlap): a
         // point in a flat valley is a measured placement only as far as the other passes agree.
-        Some(if self.weak.is_some() && verdict == Verdict::Good { Verdict::Fair } else { verdict })
+        // Another pair of scans says it lies elsewhere: never a confident result either.
+        Some(if (self.weak.is_some() || self.contested || self.through_uncertain) && verdict == Verdict::Good { Verdict::Fair } else { verdict })
     }
 
     /// A rival placement of this pass or of a pass it hangs from is shown: nothing measured the
@@ -545,6 +555,27 @@ impl AlignAllOutcome {
     pub fn verdict_of(&self, p: &Placement) -> Option<Verdict> {
         p.shown_verdict().map(|v| if v == Verdict::Good && self.rests_on_wall_guess(p) { Verdict::Fair } else { v })
     }
+
+    /// The pass was placed through a pair that was not Good itself. Only the pass's own pair
+    /// counts (the library flag is own-edge only): the doubt names the pair that placed this
+    /// pass, and a pass whose own pair was Good keeps its verdict even hanging on a guess.
+    pub fn rests_on_through_uncertain(&self, p: &Placement) -> bool {
+        p.through_uncertain
+    }
+
+    /// The pass is contested by another pair of scans, or hangs on a pass that is (like an
+    /// ambiguity, the doubt is inherited down the tree).
+    pub fn rests_on_contested(&self, p: &Placement) -> bool {
+        let mut at = Some(p);
+        for _ in 0..=self.placements.len() {
+            let Some(q) = at else { break };
+            if q.contested {
+                return true;
+            }
+            at = q.parent.and_then(|id| self.placements.iter().find(|x| x.id == id));
+        }
+        false
+    }
 }
 
 /// One Align All run's weakly held placements and the placed passes' qualities after the re-fits.
@@ -591,7 +622,7 @@ pub fn align_all_passes(inputs: &[PassInput], config: &GraphConfig) -> AlignAllO
     let t0 = std::time::Instant::now();
     let Some(reference) = inputs.iter().position(|p| p.reference) else {
         log::warn!("align all: the reference pass is not among the {} inputs", inputs.len());
-        let placements = inputs.iter().map(|p| Placement { id: p.id, pose: None, quality: None, parent: None, reference: false, ambiguity: None, measured_pose: None, rival: None, weak: None, through_wall: None }).collect();
+        let placements = inputs.iter().map(|p| Placement { id: p.id, pose: None, quality: None, parent: None, reference: false, ambiguity: None, measured_pose: None, rival: None, weak: None, through_wall: None, contested: false, through_uncertain: false }).collect();
         return AlignAllOutcome { placements, edges: Vec::new(), refine: None, seconds: t0.elapsed().as_secs_f32() };
     };
     let clouds: Vec<PassCloud> = inputs.iter().map(|p| p.cloud.clone()).collect();
@@ -643,6 +674,8 @@ pub fn align_all_passes(inputs: &[PassInput], config: &GraphConfig) -> AlignAllO
             }),
             measured_pose: poses[k],
             weak: weak[k],
+            contested: graph.is_contested(k),
+            through_uncertain: graph.is_uncertain(k),
             through_wall: graph.parents[k].and_then(|parent| graph.edges.iter().find(|e| e.joins(k, parent) && e.state == EdgeState::Tree)?.through_wall),
             // The rival of the pass's own pair with its parent, as parent <- pass.
             rival: graph.parents[k].and_then(|parent| {
@@ -845,6 +878,8 @@ mod tests {
             rival: None,
             weak,
             through_wall: None,
+            contested: false,
+            through_uncertain: false,
         };
         assert_eq!(placement(None).shown_verdict(), Some(Verdict::Good));
         // The overlap let the pass slide: the union still fits it, but the surfaces did not hold it.

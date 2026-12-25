@@ -99,6 +99,13 @@ pub struct PlacementDoubt {
     /// The user put the pass there and no fit confirmed it: the fit was off, left the placement
     /// or found nothing to hold, or the other pass contradicts it.
     pub by_hand: bool,
+    /// Another pair of scans says this pass lies elsewhere: a Good, confirmed pair that the
+    /// graph rejected as a broken cycle contradicts where the pass was placed (also for a pass
+    /// that hangs on such a one). Never a confident result.
+    pub contested: bool,
+    /// The pair of scans that placed the pass was itself not sure of the pose (its verdict was
+    /// Uncertain), or the pass hangs on one that was. Never a confident result.
+    pub uncertain_pair: bool,
 }
 
 /// Why a placement through a wall is a guess ([`PlacementDoubt::weak_wall`]).
@@ -203,7 +210,11 @@ impl PlacementDoubt {
     }
 
     fn label_as(self, wall: WallDoubt) -> &'static str {
-        if self.alternative {
+        if self.contested {
+            "another pair says it lies elsewhere"
+        } else if self.uncertain_pair {
+            "the pair that placed it was not sure"
+        } else if self.alternative {
             "alternative placement"
         } else if self.weak_wall {
             match wall {
@@ -232,7 +243,11 @@ impl PlacementDoubt {
     }
 
     fn headline_as(self, wall: WallDoubt) -> String {
-        if self.alternative {
+        if self.contested {
+            "Another pair of scans says this pass lies elsewhere · not a confident result".to_string()
+        } else if self.uncertain_pair {
+            "The pair of scans that placed this pass was not sure of it · not a confident result".to_string()
+        } else if self.alternative {
             format!("Alternative placement{} · not a confident result", self.of_the_best())
         } else if self.weak_wall {
             let what = match wall {
@@ -1843,7 +1858,7 @@ fn align_check_from(record: &PassRecord) -> Option<AlignCheck> {
 fn placement_doubt_value(alignment: AlignState, pose: &Transform) -> serde_json::Value {
     let Some(d) = alignment.doubt() else { return serde_json::Value::Null };
     let (t, q) = (pose.translation, pose.rotation);
-    serde_json::json!({ "ratio": d.ratio, "alternative": d.alternative, "weak_wall": d.weak_wall, "by_hand": d.by_hand, "pose": [t.x, t.y, t.z, q.x, q.y, q.z, q.w] })
+    serde_json::json!({ "ratio": d.ratio, "alternative": d.alternative, "weak_wall": d.weak_wall, "by_hand": d.by_hand, "contested": d.contested, "uncertain_pair": d.uncertain_pair, "pose": [t.x, t.y, t.z, q.x, q.y, q.z, q.w] })
 }
 
 /// The pass field for the wall `alignment` was found through, at `pose` ([`THROUGH_WALL_FIELD`]).
@@ -1904,9 +1919,9 @@ fn with_doubt(state: AlignState, record: &PassRecord) -> AlignState {
         if !saved_at_the_pose(v, record) {
             return None;
         }
-        Some(PlacementDoubt { ratio: v.get("ratio").and_then(|r| r.as_f64()).map(|r| r as f32), alternative: v.get("alternative").and_then(|a| a.as_bool()).unwrap_or(false), weak_wall: v.get("weak_wall").and_then(|a| a.as_bool()).unwrap_or(false), by_hand: v.get("by_hand").and_then(|a| a.as_bool()).unwrap_or(false) })
+        Some(PlacementDoubt { ratio: v.get("ratio").and_then(|r| r.as_f64()).map(|r| r as f32), alternative: v.get("alternative").and_then(|a| a.as_bool()).unwrap_or(false), weak_wall: v.get("weak_wall").and_then(|a| a.as_bool()).unwrap_or(false), by_hand: v.get("by_hand").and_then(|a| a.as_bool()).unwrap_or(false), contested: v.get("contested").and_then(|a| a.as_bool()).unwrap_or(false), uncertain_pair: v.get("uncertain_pair").and_then(|a| a.as_bool()).unwrap_or(false) })
     });
-    let doubt = doubt.or_else(|| wall.is_some_and(|w| !w.settled()).then_some(PlacementDoubt { ratio: None, alternative: false, weak_wall: true, by_hand: false }));
+    let doubt = doubt.or_else(|| wall.is_some_and(|w| !w.settled()).then_some(PlacementDoubt { ratio: None, alternative: false, weak_wall: true, by_hand: false, contested: false, uncertain_pair: false }));
     let check = align_check_from(record);
     AlignState::Aligned { method, quality, doubt, check, wall }
 }
@@ -2224,7 +2239,7 @@ mod tests {
         let mut reference = PassMeta::imported("a.ply".into());
         reference.alignment = AlignState::Reference;
         let wall = scancraft_align::ThroughWall { thickness_mm: 3.7, spread_mm: 0.12, fraction: 0.97, reverse_fraction: 0.93, supporting: 2, tried: 3, range_mm: Some((3.3, 4.1)), given_mm: Some(3.6), between_mm: Some((3.0, 4.5)), sideways_mm: Some(0.4) };
-        let weak = PlacementDoubt { ratio: None, alternative: false, weak_wall: true, by_hand: false };
+        let weak = PlacementDoubt { ratio: None, alternative: false, weak_wall: true, by_hand: false, contested: false, uncertain_pair: false };
         let mut through = PassMeta::imported("b.ply".into());
         through.transform = Transform { rotation: Quat::from_rotation_x(3.0), translation: Vec3::new(10.0, 20.0, -5.0), scale: Vec3::ONE };
         through.alignment = AlignState::Aligned { method: AlignMethod::Auto, quality: None, doubt: Some(weak), check: None, wall: Some(wall) };
@@ -2294,7 +2309,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut reference = PassMeta::imported("a.ply".into());
         reference.alignment = AlignState::Reference;
-        let doubt = PlacementDoubt { ratio: Some(0.84), alternative: true, weak_wall: false, by_hand: false };
+        let doubt = PlacementDoubt { ratio: Some(0.84), alternative: true, weak_wall: false, by_hand: false, contested: false, uncertain_pair: false };
         let mut guess = PassMeta::imported("b.ply".into());
         guess.transform = Transform { rotation: Quat::from_rotation_z(2.0), translation: Vec3::new(12.5, -30.25, 4.0), scale: Vec3::ONE };
         guess.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: None, doubt: Some(doubt), check: None, wall: None };

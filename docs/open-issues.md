@@ -911,6 +911,25 @@ about a chosen axis (and lets alignment refine from there), for exactly this cas
 See also §4.14 (2026-12-15): the same request, with manual placement, a "two sides of a wall" pair
 tool, point picking and an AI fallback, grouped as help for when automatic alignment fails.
 
+**2026-12-25, Align All's tree order and verdicts** ([report](reports/2026-12-25-align-contested.md)):
+the wrong Good has two causes, both now acted on in `scancraft-align`. (a) The tree took an overlap
+confirmed only by the seeded reverse ICP before a wall pair found in both directions; the order now
+follows the confirmation evidence and the cycle rule throws out the weaker-evidence pair — the
+thin-dome case passes on Linux too (pass 2 at 0.30 deg / 0.84 mm instead of 1.27 deg / 7.12 mm Good).
+(b) A pass placed through a pair that was not itself Good is a guess, never Good
+(`GraphResult::uncertain`), and a pass contradicted by a Good confirmed pair rejected as a cycle is
+`contested`, never Good, with the sentence "Another pair of scans says this pass lies elsewhere".
+On the scraper `auto all` rows the 179 deg placement still happens (no pair finds the right pose — the
+turntable disc makes the flip fit well), but it now reads as a guess instead of Good; on the synthetic
+catalogue the one wrong-and-Good pass (a 180 deg flip) is fixed and no right placement loses its Good.
+Pooled over the catalogue, 40 new dome/tray scenes and the scraper rows, wrong-and-Good falls 11 to 8
+(the 8 that remain are symmetric-scene flips whose own pairs read Good) and 2 of 35 right placements
+lose their Good — over the 2 % the request wanted, so rule (c) ships in its own-edge form (an
+inheriting variant measured twice the cost and caught nothing extra); the report §3 states the miss.
+Open: the pair search itself still does not find the right pose on those rows, and
+`reverse_icp_may_confirm` still lets a seeded local ICP confirm a pair the unseeded reverse search
+contradicts (rim-only placements rely on it) — observed, not changed.
+
 ### 2.11 Meshing on real ScanCraft recordings (2026-12-23, reviewed 2026-12-24)
 
 Seven private recordings, the published Revo sets and the synthetic catalogue, `dev`'s mesher against

@@ -739,11 +739,20 @@ pub(crate) fn robust_config(wall_mm: Option<f32>) -> scancraft_align::RobustConf
 /// along with), not the strongest ambiguity on its way to the reference.
 pub(crate) fn align_all_doubt(o: &AlignAllOutcome, p: &crate::alignment::Placement) -> Option<PlacementDoubt> {
     let alternative = p.moved_from_measured();
+    // Another pair of scans says the pass lies elsewhere: the plainest doubt there is.
+    if o.rests_on_contested(p) {
+        return Some(PlacementDoubt { ratio: p.ambiguity.map(|a| a.ratio), alternative, weak_wall: false, by_hand: false, contested: true, uncertain_pair: false });
+    }
+    // The pair that placed the pass was itself not sure of the pose: a guess however well the
+    // union fits it.
+    if o.rests_on_through_uncertain(p) {
+        return Some(PlacementDoubt { ratio: None, alternative, weak_wall: false, by_hand: false, contested: false, uncertain_pair: true });
+    }
     if p.ambiguity.is_none() && !alternative {
-        return o.rests_on_wall_guess(p).then_some(PlacementDoubt { ratio: None, alternative: false, weak_wall: true, by_hand: false });
+        return o.rests_on_wall_guess(p).then_some(PlacementDoubt { ratio: None, alternative: false, weak_wall: true, by_hand: false, contested: false, uncertain_pair: false });
     }
     if !alternative {
-        return Some(PlacementDoubt { ratio: p.ambiguity.map(|a| a.ratio), alternative, weak_wall: false, by_hand: false });
+        return Some(PlacementDoubt { ratio: p.ambiguity.map(|a| a.ratio), alternative, weak_wall: false, by_hand: false, contested: false, uncertain_pair: false });
     }
     // Up the tree to the pass whose rival was chosen (bounded: the tree has no cycles, but a
     // malformed outcome must not hang the app).
@@ -757,7 +766,7 @@ pub(crate) fn align_all_doubt(o: &AlignAllOutcome, p: &crate::alignment::Placeme
         }
         at = q.parent.and_then(|id| o.placements.iter().find(|x| x.id == id));
     }
-    Some(PlacementDoubt { ratio, alternative, weak_wall: false, by_hand: false })
+    Some(PlacementDoubt { ratio, alternative, weak_wall: false, by_hand: false, contested: false, uncertain_pair: false })
 }
 
 /// The doubt over the placement an Align Pass preview would accept: an alternative to the best
@@ -769,14 +778,14 @@ pub(crate) fn preview_doubt(preview: &AlignPreview) -> Option<PlacementDoubt> {
     }
     if preview.shown > 0 {
         let ratio = preview.placements.get(preview.shown).map(|o| o.score_ratio);
-        return Some(PlacementDoubt { ratio, alternative: true, weak_wall: false, by_hand: false });
+        return Some(PlacementDoubt { ratio, alternative: true, weak_wall: false, by_hand: false, contested: false, uncertain_pair: false });
     }
     let contradicted = preview.check.is_some_and(|c| c.reverse.contradicted());
     if let Some(HandResult::Fitted { doubt: Some(d) }) = preview.hand.filter(|_| !contradicted) {
         return Some(d);
     }
     if let Some(a) = preview.check.and_then(|c| c.ambiguity) {
-        return Some(PlacementDoubt { ratio: Some(a.ratio), alternative: false, weak_wall: false, by_hand: false });
+        return Some(PlacementDoubt { ratio: Some(a.ratio), alternative: false, weak_wall: false, by_hand: false, contested: false, uncertain_pair: false });
     }
     let by_hand = match preview.hand {
         Some(HandResult::Placed) => true,
@@ -785,10 +794,10 @@ pub(crate) fn preview_doubt(preview: &AlignPreview) -> Option<PlacementDoubt> {
         _ => false,
     };
     if by_hand {
-        return Some(PlacementDoubt { ratio: None, alternative: false, weak_wall: false, by_hand: true });
+        return Some(PlacementDoubt { ratio: None, alternative: false, weak_wall: false, by_hand: true, contested: false, uncertain_pair: false });
     }
     if matches!(preview.hand, Some(HandResult::Wall { weak: true, .. })) {
-        return Some(PlacementDoubt { ratio: None, alternative: false, weak_wall: true, by_hand: false });
+        return Some(PlacementDoubt { ratio: None, alternative: false, weak_wall: true, by_hand: false, contested: false, uncertain_pair: false });
     }
     wall_doubt(preview)
 }
@@ -799,7 +808,7 @@ pub(crate) fn preview_doubt(preview: &AlignPreview) -> Option<PlacementDoubt> {
 fn wall_doubt(preview: &AlignPreview) -> Option<PlacementDoubt> {
     let check = preview.check?;
     let own = check.through_wall.is_some_and(|w| !w.settled() || alignment::checked_verdict(&preview.alignment.quality, Some(&check)) != scancraft_align::Verdict::Good);
-    (own || check.on_guess).then_some(PlacementDoubt { ratio: None, alternative: false, weak_wall: true, by_hand: false })
+    (own || check.on_guess).then_some(PlacementDoubt { ratio: None, alternative: false, weak_wall: true, by_hand: false, contested: false, uncertain_pair: false })
 }
 
 fn fitted_camera(points: &[(Vec3, Vec3, [u8; 3])]) -> Camera {
@@ -1191,6 +1200,8 @@ impl ScanCraftApp {
             scancraft_align::Verdict::Poor => 2,
         });
         let ambiguous: Vec<String> = outcome.ambiguous().map(|p| self.pass_name(p.id)).collect();
+        let contested: Vec<String> = outcome.moved().filter(|p| outcome.rests_on_contested(p)).map(|p| self.pass_name(p.id)).collect();
+        let uncertain: Vec<String> = outcome.moved().filter(|p| !outcome.rests_on_contested(p) && outcome.rests_on_through_uncertain(p)).map(|p| self.pass_name(p.id)).collect();
         let outcome_walls: Vec<(u32, scancraft_align::ThroughWall)> = outcome.moved().filter_map(|p| p.through_wall.map(|w| (p.id, w))).collect();
         let seconds = outcome.seconds;
         let layers = self.preview_layers(&poses);
@@ -1208,6 +1219,13 @@ impl ScanCraftApp {
         }
         if !ambiguous.is_empty() {
             message.push_str(&format!(" · another placement fits almost as well for {}", ambiguous.join(", ")));
+        }
+        if !contested.is_empty() {
+            let (says, lies) = if contested.len() == 1 { ("says", "lies") } else { ("say", "lie") };
+            message.push_str(&format!(" · another pair of scans {says} {} {lies} elsewhere", contested.join(", ")));
+        }
+        if !uncertain.is_empty() {
+            message.push_str(&format!(" · placed through a pair that was not sure of it: {}", uncertain.join(", ")));
         }
         let walls: Vec<String> = outcome_walls.iter().map(|(id, w)| format!("{} ({})", self.pass_name(*id), crate::wall_field::wall_words(w))).collect();
         if !walls.is_empty() {
@@ -1335,9 +1353,12 @@ impl ScanCraftApp {
     /// them) named apart, then "check it / them before Merge". `None` when nothing is in doubt.
     pub(super) fn guesses_status(&self) -> Option<String> {
         let names = |alternative: bool| -> Vec<String> {
-            self.passes.iter().filter(|p| p.meta.alignment.doubt().is_some_and(|d| d.alternative == alternative && !d.weak_wall && !d.by_hand)).map(|p| p.name.clone()).collect()
+            self.passes.iter().filter(|p| p.meta.alignment.doubt().is_some_and(|d| d.alternative == alternative && !d.weak_wall && !d.by_hand && !d.contested && !d.uncertain_pair)).map(|p| p.name.clone()).collect()
         };
         let (ambiguous, alternatives) = (names(false), names(true));
+        // Another pair of scans says the pass lies elsewhere: not a rival either.
+        let contested: Vec<String> = self.passes.iter().filter(|p| p.meta.alignment.doubt().is_some_and(|d| d.contested)).map(|p| p.name.clone()).collect();
+        let uncertain: Vec<String> = self.passes.iter().filter(|p| p.meta.alignment.doubt().is_some_and(|d| d.uncertain_pair && !d.contested)).map(|p| p.name.clone()).collect();
         // Placed through a wall on weak evidence, or one whose thickness is open: not a rival either.
         let wall_names = |why: WallDoubt| -> Vec<String> { self.passes.iter().filter(|p| p.meta.alignment.doubt().is_some_and(|d| d.weak_wall) && WallDoubt::of(p.meta.alignment.wall().as_ref()) == why).map(|p| p.name.clone()).collect() };
         let below_weak_walls = wall_names(WallDoubt::Inherited);
@@ -1361,6 +1382,14 @@ impl ScanCraftApp {
         if !alternatives.is_empty() {
             let is = if alternatives.len() == 1 { "is at an alternative placement" } else { "are at alternative placements" };
             parts.push(format!("{} {is}", alternatives.join(", ")));
+        }
+        if !contested.is_empty() {
+            let (says, lies) = if contested.len() == 1 { ("says", "lies") } else { ("say", "lie") };
+            parts.push(format!("another pair of scans {says} {} {lies} elsewhere", contested.join(", ")));
+        }
+        if !uncertain.is_empty() {
+            let (was, it) = if uncertain.len() == 1 { ("was", "it") } else { ("were", "them") };
+            parts.push(format!("{} {was} placed through a pair that was not sure of {it}", uncertain.join(", ")));
         }
         for (why, names) in &own_walls {
             let is = if names.len() == 1 { "is" } else { "are" };
@@ -1557,6 +1586,8 @@ impl ScanCraftApp {
                     format!("Aligned {name} at an alternative placement{}, not a confident result", d.of_the_best())
                 } else if d.by_hand {
                     format!("Placed {name} by hand")
+                } else if d.uncertain_pair {
+                    format!("Aligned {name} through a pair that was not sure of it, not a confident result")
                 } else {
                     format!("Aligned {name}; another placement {}", crate::project::rival_words(d.ratio))
                 };

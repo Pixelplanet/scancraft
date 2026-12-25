@@ -187,12 +187,40 @@ impl GraphEdge {
     pub fn joins(&self, a: usize, b: usize) -> bool {
         (self.from == a && self.to == b) || (self.from == b && self.to == a)
     }
+}
 
-    /// Tree order: Good before Uncertain, a clear edge before an ambiguous one of the same
-    /// verdict, an overlap before a placement found through a wall (it measures the pose and the
-    /// thickness together, so it is the weaker evidence), then by score.
-    fn priority(&self) -> (u8, u8, u8, f32) {
-        (u8::from(self.verdict == Verdict::Good), u8::from(self.ambiguity.is_none()), u8::from(self.through_wall.is_none()), self.score)
+/// How strongly a pair's pose is confirmed, as a rank for [`GraphEdge::evidence`]:
+/// found independently in both directions, only by the seeded reverse ICP (a local check, not
+/// an independent search), or not checked.
+fn confirmation_rank(consistency: Consistency) -> u8 {
+    match consistency {
+        Consistency::BothDirections => 2,
+        Consistency::ReverseIcp => 1,
+        _ => 0,
+    }
+}
+
+impl GraphEdge {
+    /// The evidence a pair's pose rests on, without its score: the verdict, how the pose was
+    /// confirmed ([`Consistency`]), whether a rival placement exists, and overlap or through a
+    /// wall. Orders the tree ([`GraphEdge::priority`]) and says which side of a contradiction
+    /// is the weaker one (the contested passes of [`solve_graph`]).
+    fn evidence(&self) -> (u8, u8, u8, u8) {
+        (
+            u8::from(self.verdict == Verdict::Good),
+            confirmation_rank(self.consistency),
+            u8::from(self.ambiguity.is_none()),
+            u8::from(self.through_wall.is_none()),
+        )
+    }
+
+    /// Tree order: Good before Uncertain, a pair confirmed in both directions before one
+    /// confirmed by the reverse fit only, a clear edge before an ambiguous one of the same
+    /// evidence, an overlap before a placement found through a wall (it measures the pose and
+    /// the thickness together, so it is the weaker evidence), then by score.
+    fn priority(&self) -> (u8, u8, u8, u8, f32) {
+        let (good, confirmed, clear, overlap) = self.evidence();
+        (good, confirmed, clear, overlap, self.score)
     }
 
     /// `other <- pass` along this edge, `pass` being one of its ends.
@@ -260,6 +288,17 @@ pub struct GraphResult {
     /// through an ambiguous edge inherits the flag (`None`: every edge on the way is clear, and
     /// for the reference and unconnected passes).
     pub ambiguous: Vec<Option<PathAmbiguity>>,
+    /// Per pass: its placement contradicts a pair that was itself Good and confirmed and was
+    /// rejected as [`Rejection::Cycle`]. The contradiction is blamed on the weaker side: the pass
+    /// was placed through a tree edge whose evidence is strictly weaker than that pair's, so
+    /// another pair of scans says it lies elsewhere. Such a pass is never Good, and neither is
+    /// one that hangs on it (see [`GraphResult::is_contested`]).
+    pub contested: Vec<bool>,
+    /// Per pass: placed through a tree edge whose own verdict was not Good (`accept_fair` lets
+    /// an Uncertain pair into the tree). The pair did not hold the pass surely, so the placement
+    /// is a guess however well the union of the others fits it. Only the pass's own tree edge
+    /// counts, not the edges above it (see [`GraphResult::is_uncertain`]).
+    pub uncertain: Vec<bool>,
 }
 
 impl GraphResult {
@@ -271,6 +310,18 @@ impl GraphResult {
     /// The pass's placement is a guess between rivals (see [`GraphResult::ambiguous`]).
     pub fn is_ambiguous(&self, pass: usize) -> bool {
         self.ambiguous.get(pass).is_some_and(|a| a.is_some())
+    }
+
+    /// The pass's placement is contested: a Good, confirmed pair rejected as [`Rejection::Cycle`]
+    /// says it lies elsewhere (see [`GraphResult::contested`]). Never Good.
+    pub fn is_contested(&self, pass: usize) -> bool {
+        self.contested.get(pass).copied().unwrap_or(false)
+    }
+
+    /// The pass was placed through a pair whose own verdict was not Good (see
+    /// [`GraphResult::uncertain`]). Never Good.
+    pub fn is_uncertain(&self, pass: usize) -> bool {
+        self.uncertain.get(pass).copied().unwrap_or(false)
     }
 
     /// The edge between `a` and `b`, if that pair was measured.
@@ -521,6 +572,7 @@ pub fn solve_graph(passes: &[PassCloud], reference: usize, mut edges: Vec<GraphE
     let n = passes.len();
     let probes: Vec<Vec<glam::Vec3>> = passes.iter().map(|p| probe(&p.points, PROBE_POINTS)).collect();
     let mut cycles = Vec::new();
+    let mut cycle_rejected: Vec<usize> = Vec::new();
     let tree = loop {
         for e in edges.iter_mut().filter(|e| e.accepted()) {
             e.state = EdgeState::Kept;
@@ -569,8 +621,60 @@ pub fn solve_graph(passes: &[PassCloud], reference: usize, mut edges: Vec<GraphE
             .unwrap_or(bad_edges[0][0]);
         log::debug!("align_all: edge {}-{} breaks {} cycle(s), rejected", edges[worst].from, edges[worst].to, count[worst]);
         edges[worst].state = EdgeState::Rejected(Rejection::Cycle);
+        cycle_rejected.push(worst);
         cycles.extend(checks.into_iter().filter(|c| !c.closed));
     };
+
+    // A Good, confirmed pair rejected as `Cycle` contradicts the tree's placement of its two
+    // passes. The contradiction is blamed on the weaker side: a tree edge on the path between
+    // the pair's passes whose evidence is strictly weaker than the pair's own puts the passes
+    // beyond it where the pair says they are not. Those passes are contested — another pair of
+    // scans says they lie elsewhere — and so is every pass that hangs on them. When the rejected
+    // pair itself is the weaker evidence, nothing is contested: it was right to throw it out.
+    let mut contested = vec![false; n];
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (c, link) in tree.links.iter().enumerate() {
+        if let Some((parent, _)) = link {
+            children[*parent].push(c);
+        }
+    }
+    for &k in &cycle_rejected {
+        let e = &edges[k];
+        if e.verdict != Verdict::Good || !e.consistent || e.transform.is_none() {
+            continue;
+        }
+        if tree.poses[e.from].is_none() || tree.poses[e.to].is_none() {
+            continue;
+        }
+        let predicted = tree.relative(e.from, e.to);
+        let residual = Agreement::between(&e.transform.unwrap_or_default(), &predicted, &probes[e.from]);
+        let (_, on_path) = tree.path(e.from, e.to);
+        let through_wall = e.through_wall.is_some() || on_path.iter().any(|&j| edges[j].through_wall.is_some());
+        let closed = if through_wall {
+            residual.within(config.max_wall_cycle_rotation_deg, config.max_wall_cycle_offset_mm)
+        } else {
+            residual.within(config.max_cycle_rotation_deg, config.max_cycle_offset_mm)
+        };
+        if closed {
+            continue;
+        }
+        for &j in &on_path {
+            if edges[j].evidence() >= e.evidence() {
+                continue;
+            }
+            // The child end of tree edge `j`: everything placed through it is contested.
+            let other = |c: usize| if c == edges[j].from { edges[j].to } else { edges[j].from };
+            let Some(child) = [edges[j].from, edges[j].to].into_iter().find(|&c| tree.links[c].is_some_and(|(p, kk)| kk == j && p == other(c))) else { continue };
+            let mut stack = vec![child];
+            while let Some(p) = stack.pop() {
+                if contested[p] {
+                    continue;
+                }
+                contested[p] = true;
+                stack.extend(children[p].iter().copied());
+            }
+        }
+    }
 
     // Connected pairs without a kept edge, composed through the tree.
     let pairs: Vec<(usize, usize)> = (0..n)
@@ -601,7 +705,14 @@ pub fn solve_graph(passes: &[PassCloud], reference: usize, mut edges: Vec<GraphE
             Tree::ambiguity_of(&edges, ids)
         })
         .collect();
-    GraphResult { reference, poses: tree.poses, parents, edges, composed, cycles, unconnected, ambiguous }
+    // A pass placed through a pair that was not Good itself is a guess. Only its own tree edge
+    // counts: measured on the real sets, the synthetic catalogue and 40 new scenes, inheriting the
+    // flag down the tree costs right placements their Good and catches no wrong placement that the
+    // own-edge check does not already catch (docs/reports/2026-12-25-align-contested.md, section 3).
+    let uncertain = (0..n)
+        .map(|k| tree.links[k].is_some_and(|(_, edge)| edges[edge].verdict != Verdict::Good))
+        .collect();
+    GraphResult { reference, poses: tree.poses, parents, edges, composed, cycles, unconnected, ambiguous, contested, uncertain }
 }
 
 /// The ways through a third pass: a pair on the two sides of a wall that was placed by another pair (and

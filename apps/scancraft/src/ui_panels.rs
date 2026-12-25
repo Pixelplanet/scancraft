@@ -57,6 +57,16 @@ fn verdict_colour(v: scancraft_align::Verdict, t: &Tokens) -> egui::Color32 {
 
 /// The tooltip of a selected pass's "Ambiguous" line: what it means and how to decide it.
 fn doubt_tip(d: crate::project::PlacementDoubt, wall: Option<&scancraft_align::ThroughWall>) -> String {
+    if d.contested {
+        return "Another pair of scans says this pass lies elsewhere: a pair that fitted well both ways was thrown out because it contradicts where the pass was placed. \
+                Check the pass in the view and place it again (Align Pass, Point Pairs or by hand); Refine All keeps this warning."
+            .to_string();
+    }
+    if d.uncertain_pair {
+        return "The pair of scans that placed this pass was itself not sure of the pose (its verdict was Uncertain), and the other passes fit it well either way. \
+                Check the pass in the view and place it again (Align Pass, Point Pairs or by hand); Refine All keeps this warning."
+            .to_string();
+    }
     if d.by_hand && !d.alternative {
         return "The pass is where you put it, and no fit confirms it: Fit from here was off, the fit left your placement, no surface near there holds the pass, or the other pass contradicts it. \
                 Check it in the view before Merge. Flip, Move / Turn or Point Pairs with a fit that holds, or an Align Pass result that is not ambiguous, clears this warning; Refine All keeps it."
