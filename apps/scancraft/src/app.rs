@@ -4641,8 +4641,15 @@ impl ScanCraftApp {
         self.busy = Some(label.to_string());
         self.say(Tone::Normal, format!("{label}…"));
         let tx = self.job_tx.clone();
+        let label = label.to_string();
         self.rt.spawn_blocking(move || {
-            let _ = tx.blocking_send(job());
+            // A panicking job must not wedge the app: it ends as a failure like any other, so
+            // what it held (the busy label, a save's `saving`) is let go with its result.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).unwrap_or_else(|p| {
+                let what = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown error".to_string());
+                JobResult::Failed(format!("{label} failed unexpectedly: {what}"))
+            });
+            let _ = tx.blocking_send(result);
         });
     }
 
@@ -6183,8 +6190,10 @@ impl ScanCraftApp {
                 JobResult::AddedProject { name, passes } => self.install_added(name, passes),
                 JobResult::Exported(message) => self.say(Tone::Success, message),
                 JobResult::Failed(message) => {
-                    // A failed save must not close the tab it was for, nor quit.
+                    // A failed save must not close the tab it was for, nor quit, nor stay
+                    // "saving" (that blocked the tab's name edit forever).
                     self.pending_close = false;
+                    self.project.saving = None;
                     if self.save_all_queue.take().is_some() {
                         self.quit_confirmed = false;
                     }

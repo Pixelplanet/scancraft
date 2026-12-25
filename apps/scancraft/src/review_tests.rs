@@ -71,3 +71,63 @@ fn a_bundle_folder_that_cannot_be_created_says_so_plainly() {
     assert!(!app.status.contains("os error"), "no cryptic os error: {}", app.status);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------- finding 5: `saving` only while a job runs
+
+/// A save that never runs (conflict cancelled, refused) or whose job fails leaves no `saving`
+/// behind, so the tab's name edit is not blocked forever.
+#[test]
+fn a_save_that_never_runs_leaves_nothing_saving_behind() {
+    let make_app: fn() -> ScanCraftApp = app;
+    let dir = temp_dir("review-f5");
+    // Another project already sits at the target folder.
+    let taken = dir.join("Taken");
+    let mut maker = make_app();
+    add_fixed_pass(&mut maker, 1, table_and_block(), Transform::default());
+    maker.save_project(taken.clone());
+    finish_job(&mut maker);
+    release(&mut maker);
+
+    let mut app = make_app();
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    // (a) The conflict question, cancelled: no save runs, so nothing may say one does.
+    app.save_project(taken.clone());
+    assert!(app.save_conflict.is_some(), "the question about the other project: {}", app.status);
+    app.cancel_save_conflict();
+    assert!(!app.save_running(), "after the cancel no save runs: {}", app.status);
+    assert!(app.tab_rename_blocked().is_none(), "the tab can be renamed: {:?}", app.tab_rename_blocked());
+    // (b) A refused save (into the working-folder root).
+    let root = dir.join("work");
+    app.prefs.work_root = Some(root.clone());
+    app.save_project(root.join("Proj"));
+    assert!(app.status.contains("unpacked"), "refused: {}", app.status);
+    assert!(!app.save_running(), "after the refusal no save runs: {}", app.status);
+    // (c) A save whose job fails.
+    let blocker = dir.join("blocker");
+    std::fs::write(&blocker, b"not a folder").unwrap();
+    app.settings.save_folder = blocker.join("sub").display().to_string();
+    app.settings.save_name = "Bracket".to_string();
+    app.settings.save_bundle = true;
+    app.run_tool(Tool::SaveProject);
+    finish_job(&mut app);
+    assert!(app.status.contains("Could not save"), "{}", app.status);
+    assert!(!app.save_running(), "after the failed job no save runs: {}", app.status);
+    assert!(app.tab_rename_blocked().is_none(), "the tab can be renamed: {:?}", app.tab_rename_blocked());
+    assert!(app.begin_tab_rename(), "the tab edit starts");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A panicking job ends as a failure like any other, not as a wedged app (a wedged save would
+/// hold `saving` forever).
+#[test]
+fn a_panicking_job_ends_as_a_failure_instead_of_wedging_the_app() {
+    let mut app = app();
+    app.spawn_job("Boom", || -> JobResult { panic!("the job panicked") });
+    let t0 = std::time::Instant::now();
+    while app.busy.is_some() && t0.elapsed() < Duration::from_secs(10) {
+        app.poll_jobs();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.busy.is_none(), "a panicking job wedged the app");
+    assert!(app.status.contains("panicked"), "the failure says what happened: {}", app.status);
+}

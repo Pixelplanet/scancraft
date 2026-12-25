@@ -2090,6 +2090,13 @@ impl ScanCraftApp {
         true
     }
 
+    /// Marks a save as running. [`ProjectInfo::saving`] exists only while the save job runs: it
+    /// is set here, immediately before the job starts, so every refusal and question above leaves
+    /// nothing behind (a stuck `saving` blocked the tab's name edit forever).
+    fn begin_saving(&mut self) {
+        self.project.saving = Some(project::Saving { notes: self.project.notes.clone(), generation: self.next_generation, unfinished: self.passes.iter().any(|p| self.unfinished(p.id)) });
+    }
+
     /// [`Self::save_project`]; `overwrite`: save even over a version someone else saved (the
     /// conflict question's Save Anyway).
     pub(crate) fn save_project_with(&mut self, target: PathBuf, overwrite: bool) {
@@ -2122,7 +2129,6 @@ impl ScanCraftApp {
         }
         let name = if as_bundle { target.file_stem() } else { target.file_name() }.map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| self.project.name.clone());
         let input = self.save_input();
-        self.project.saving = Some(project::Saving { notes: self.project.notes.clone(), generation: self.next_generation, unfinished: self.passes.iter().any(|p| self.unfinished(p.id)) });
         let mut contents = self.prefs.bundle_contents;
         // Saved because the tab closes or the app quits: the only copy of the raw recordings goes
         // with the staging or working folder, so the bundle takes them whatever the settings say.
@@ -2168,6 +2174,7 @@ impl ScanCraftApp {
                 if !own && !overwrite && self.ask_about_other_project(&target) {
                     return;
                 }
+                self.begin_saving();
                 self.spawn_job("Saving the bundle", move || {
                     let saved = (|| {
                         let flushed = input.wait_for_recordings(RECORDING_FLUSH);
@@ -2202,6 +2209,7 @@ impl ScanCraftApp {
                     return;
                 }
                 let root = self.prefs.work_root();
+                self.begin_saving();
                 self.spawn_job("Saving the bundle", move || {
                     let mut work = match WorkFolder::create(&target, &root) {
                         Ok(w) => w,
@@ -2335,6 +2343,7 @@ impl ScanCraftApp {
             }
         };
         let set_aside = set_aside.unwrap_or_default();
+        self.begin_saving();
         self.spawn_job("Saving the project", move || {
             let saved = (|| {
                 let flushed = input.wait_for_recordings(RECORDING_FLUSH);
