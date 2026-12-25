@@ -17437,6 +17437,9 @@ pub(crate) mod tests {
             "LPT1",
             "LPT9",
             "Bracket.",
+            "CON .txt",
+            "Bracket.scancraftz",
+            "Bracket.ScanCraft",
         ];
         for bad in bad_names {
             assert!(app.rename_project(bad).is_err(), "{bad:?} is refused");
@@ -17527,6 +17530,157 @@ pub(crate) mod tests {
         assert!(app.name_field_has_keys());
         app.pass_rename = None;
         assert!(!app.name_field_has_keys());
+        release(&mut app);
+    }
+
+    /// One frame of `draw` with `events`, in a window of an ordinary size.
+    fn key_frame(ctx: &egui::Context, app: &mut ScanCraftApp, events: Vec<egui::Event>, draw: fn(&mut ScanCraftApp, &mut egui::Ui)) {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
+        let input = egui::RawInput { screen_rect: Some(screen), events, focused: true, ..Default::default() };
+        let _ = crate::test_frame::run_ui(ctx, input, |ui| draw(app, ui));
+    }
+
+    fn press(key: egui::Key) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }
+    }
+
+    fn typed(text: &str) -> egui::Event {
+        egui::Event::Text(text.into())
+    }
+
+    /// The real field with real keys: egui takes the keyboard away on Esc and Enter, so Esc took
+    /// the name, and a refused name stood in a field that no key reached any more.
+    #[test]
+    fn esc_in_the_tab_leaves_the_old_name_and_a_refused_name_keeps_the_keyboard() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        let bar = crate::ui_shell::app_bar;
+        assert!(app.begin_tab_rename());
+        key_frame(&ctx, &mut app, vec![], bar);
+        key_frame(&ctx, &mut app, vec![], bar);
+        key_frame(&ctx, &mut app, vec![typed("Accidental")], bar);
+        assert_eq!(app.tab_rename.as_ref().unwrap().name, "Accidental", "typed over the selected old name");
+        key_frame(&ctx, &mut app, vec![press(egui::Key::Escape)], bar);
+        assert!(app.tab_rename.is_none(), "Esc ends the edit");
+        assert_eq!((app.project.name.as_str(), app.project.named), ("Untitled project", false), "and leaves the old name");
+        // A refused name: the field keeps the keyboard, the next letters mend the name.
+        assert!(app.begin_tab_rename());
+        key_frame(&ctx, &mut app, vec![], bar);
+        key_frame(&ctx, &mut app, vec![], bar);
+        key_frame(&ctx, &mut app, vec![typed("CON")], bar);
+        key_frame(&ctx, &mut app, vec![press(egui::Key::Enter)], bar);
+        assert!(app.tab_rename.as_ref().is_some_and(|e| e.reason.is_some()), "refused with its reason");
+        key_frame(&ctx, &mut app, vec![], bar);
+        assert!(ctx.egui_wants_keyboard_input(), "the field still has the keyboard");
+        key_frame(&ctx, &mut app, vec![typed("SOLE")], bar);
+        key_frame(&ctx, &mut app, vec![press(egui::Key::Enter)], bar);
+        assert_eq!((app.project.name.as_str(), app.project.named), ("CONSOLE", true));
+        assert!(app.tab_rename.is_none());
+        // Refused, then Esc: the old name, no edit left that holds back the shortcuts.
+        assert!(app.begin_tab_rename());
+        key_frame(&ctx, &mut app, vec![], bar);
+        key_frame(&ctx, &mut app, vec![], bar);
+        key_frame(&ctx, &mut app, vec![typed("NUL")], bar);
+        key_frame(&ctx, &mut app, vec![press(egui::Key::Enter)], bar);
+        key_frame(&ctx, &mut app, vec![press(egui::Key::Escape)], bar);
+        assert!(app.tab_rename.is_none() && !app.name_field_has_keys());
+        assert_eq!(app.project.name, "CONSOLE");
+        release(&mut app);
+    }
+
+    #[test]
+    fn enter_in_the_cards_name_field_saves_what_stands_there() {
+        let dir = temp_dir("cardenter");
+        let mut app = app();
+        app.prefs.last_save_folder = Some(dir.clone());
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        fn card(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
+            let ctx = ui.ctx().clone();
+            crate::ui_panels::save_project_modal(app, &ctx);
+        }
+        app.open_tool(Tool::SaveProject);
+        for _ in 0..3 {
+            key_frame(&ctx, &mut app, vec![], card);
+        }
+        // A refused name saves nothing, and the field takes the next one.
+        key_frame(&ctx, &mut app, vec![typed("CON")], card);
+        key_frame(&ctx, &mut app, vec![press(egui::Key::Enter)], card);
+        assert!(app.busy.is_none() && app.tool == Some(Tool::SaveProject), "refused: {}", app.status);
+        key_frame(&ctx, &mut app, vec![], card);
+        key_frame(&ctx, &mut app, vec![], card);
+        // Typing and Enter in one frame (a barcode reader, a slow window).
+        key_frame(&ctx, &mut app, vec![typed("Bracket"), press(egui::Key::Enter)], card);
+        assert!(app.busy.is_some(), "Enter saves: {}", app.status);
+        finish_job(&mut app);
+        assert_eq!(app.project.path.as_deref(), Some(dir.join("Bracket").as_path()), "{}", app.status);
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The file ending in the Name line chose the form behind the user's back: "Project folder"
+    /// wrote a bundle, with the contents ticked for bundles.
+    #[test]
+    fn a_bundle_ending_in_the_card_chooses_bundle_and_keeps_the_folder() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        fn card(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
+            let ctx = ui.ctx().clone();
+            crate::ui_panels::save_project_modal(app, &ctx);
+        }
+        app.open_tool(Tool::SaveProject);
+        let folder = app.settings.save_folder.clone();
+        app.settings.save_bundle = false;
+        for _ in 0..3 {
+            key_frame(&ctx, &mut app, vec![], card);
+        }
+        key_frame(&ctx, &mut app, vec![typed("Bracket.scancraftz")], card);
+        assert_eq!((app.settings.save_name.as_str(), app.settings.save_bundle), ("Bracket", true));
+        assert_eq!(app.settings.save_folder, folder, "a name alone leaves the folder");
+        release(&mut app);
+    }
+
+    /// A read-only copy proposes "Bracket (2)" beside the original. Named by the user, Save wrote
+    /// one place and Save As… offered the other.
+    #[test]
+    fn a_name_given_to_a_copy_replaces_the_proposed_one() {
+        let dir = temp_dir("copyname");
+        let mut app = app();
+        app.prefs.last_save_folder = Some(dir.clone());
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.set_proposed_place(&dir.join("old").join("Bracket"), &dir.join("old").join("Bracket (2)"));
+        app.rename_project("My copy").unwrap();
+        assert!(app.project.proposed.is_none());
+        app.open_tool(Tool::SaveProject);
+        assert_eq!(app.save_target_field(), app.default_save_target(), "Save As… offers the place Save writes");
+        assert_eq!(app.save_target_field(), dir.join("My copy"));
+        app.close_tool();
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_tab_menu_asks_the_clicked_tab_not_the_active_one() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.new_tab();
+        // The active tab is empty, the other one has a pass.
+        assert_eq!(app.tab_save_blocked_at(1), Some("Nothing to save yet"));
+        assert_eq!(app.tab_save_blocked_at(0), None);
+        assert_eq!(app.tab_rename_blocked_at(0), None);
+        app.switch_tab(0);
+        assert_eq!(app.tab_save_blocked_at(0), None);
+        assert_eq!(app.tab_save_blocked_at(1), Some("Nothing to save yet"));
+        // While the tabs are held, another tab's entries say why.
+        app.capture = Capture::Running;
+        assert_eq!(app.tab_rename_blocked_at(0), None, "the scanning tab can be named");
+        assert_eq!(app.tab_rename_blocked_at(1).as_deref(), Some("Stop the capture first"));
+        assert_eq!(app.tab_save_blocked_at(1), Some("Stop the capture first"));
+        app.capture = Capture::Idle;
         release(&mut app);
     }
 

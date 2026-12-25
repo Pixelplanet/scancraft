@@ -331,6 +331,28 @@ impl ScanCraftApp {
         None
     }
 
+    /// [`Self::tab_rename_blocked`] for tab `i`: another tab has to be switched to first.
+    pub fn tab_rename_blocked_at(&self, i: usize) -> Option<String> {
+        if i == self.active_tab {
+            return self.tab_rename_blocked();
+        }
+        let project = &self.tabs.get(i)?.project;
+        if project.path.is_some() {
+            return Some(format!("Saved as {}. Save As… saves it under another name", project.name));
+        }
+        self.tabs_blocked().map(str::to_string)
+    }
+
+    /// Why Save As… is not possible for tab `i` now (its own passes count, not the active tab's).
+    pub fn tab_save_blocked_at(&self, i: usize) -> Option<&'static str> {
+        if i == self.active_tab {
+            return self.tool_blocked(crate::model::Tool::SaveProject);
+        }
+        let tab = self.tabs.get(i)?;
+        let empty = tab.passes.is_empty() && tab.merged.is_none() && tab.mesh.is_none();
+        self.tabs_blocked().or(empty.then_some("Nothing to save yet"))
+    }
+
     /// Gives the project the name `name` (the tab's edit, `--auto rename:`): validated by
     /// `crate::storage::name_problem`, the trimmed name kept. The Save card's Name field follows
     /// while the project has no place.
@@ -342,7 +364,10 @@ impl ScanCraftApp {
         self.project.name = name.to_string();
         self.project.named = true;
         if self.project.path.is_none() {
-            self.settings.save_name = name.to_string();
+            // The user's name replaces the one proposed for a copy ("Bracket (2)"): Save, Save As…
+            // and the tab all mean the same place now.
+            self.project.proposed = None;
+            self.init_save_fields();
         }
         Ok(())
     }
@@ -376,6 +401,16 @@ impl ScanCraftApp {
     /// the field. (The main loop also asks egui whether any field wants the keys.)
     pub(crate) fn name_field_has_keys(&self) -> bool {
         self.pass_rename.is_some() || self.tab_rename.is_some()
+    }
+
+    /// Whether the Save card or a question stands over the window.
+    pub(crate) fn asks_first(&self) -> bool {
+        self.tool == Some(crate::model::Tool::SaveProject)
+            || self.close_prompt.is_some()
+            || self.save_conflict.is_some()
+            || self.lock_prompt.is_some()
+            || self.recovery.is_some()
+            || !self.orphan_captures.is_empty()
     }
 
     /// A name for a new project that no open tab uses: "Untitled project", "Untitled project 2", …

@@ -1252,6 +1252,18 @@ fn notes_and_recording(app: &mut ScanCraftApp, ui: &mut egui::Ui, as_bundle: boo
     ui.add_space(t.space_4);
 }
 
+/// Takes a text typed or pasted into Name or Save in that ends in `.scancraftz` apart: its name,
+/// its folder (only when it has one) and Bundle as the form. Whether it was one.
+fn take_bundle_path(app: &mut ScanCraftApp, text: &str) -> bool {
+    let Some((folder, stem)) = crate::storage::split_bundle_path(text) else { return false };
+    if !folder.as_os_str().is_empty() {
+        app.settings.save_folder = folder.display().to_string();
+    }
+    app.settings.save_name = stem;
+    app.settings.save_bundle = true;
+    true
+}
+
 /// The Save Project card: the name, the folder to save in and the form (a project folder or a
 /// bundle file), then the passes, notes, recording and what a bundle takes. The target is made
 /// from the three fields by `crate::storage::save_target` — the same function the direct save and
@@ -1273,14 +1285,8 @@ fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> bool {
         // The same kit field as Save in below: same height, same inner margins.
         let out = kit::text_edit(ui, &mut name).id(id).desired_width(ui.available_width()).show(ui);
         if name != app.settings.save_name {
-            // A pasted path that ends in .scancraftz is split into folder, name and Bundle.
-            match crate::storage::split_bundle_path(&name).filter(|_| name.contains(['/', '\\'])) {
-                Some((folder, stem)) => {
-                    app.settings.save_folder = folder.display().to_string();
-                    app.settings.save_name = stem;
-                    app.settings.save_bundle = true;
-                }
-                None => app.settings.save_name = name,
+            if !take_bundle_path(app, &name) {
+                app.settings.save_name = name;
             }
         }
         if app.save_name_focus {
@@ -1292,7 +1298,8 @@ fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> bool {
             state.store(ui.ctx(), id);
             app.save_name_focus = false;
         }
-        if out.response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        // (egui has taken the keyboard from the field when Enter is seen here.)
+        if out.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             save_now = true;
         }
     });
@@ -1313,14 +1320,8 @@ fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> bool {
             let tip = path_tooltip(ui.painter(), &folder, font, w);
             let response = end_field(ui, id, &mut folder, w);
             if folder != app.settings.save_folder {
-                // A pasted path that ends in .scancraftz is split into folder, name and Bundle.
-                match crate::storage::split_bundle_path(&folder) {
-                    Some((dir, stem)) => {
-                        app.settings.save_folder = dir.display().to_string();
-                        app.settings.save_name = stem;
-                        app.settings.save_bundle = true;
-                    }
-                    None => app.settings.save_folder = folder,
+                if !take_bundle_path(app, &folder) {
+                    app.settings.save_folder = folder;
                 }
             }
             let response = match tip {
@@ -1421,8 +1422,11 @@ pub fn save_project_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
     let t = Tokens::get();
     // Save stays disabled while a field breaks a rule (the reason stands under the field) or the
     // app is busy; the tooltip says why.
-    let field_reason = crate::storage::name_problem(&app.settings.save_name).map(str::to_string).or_else(|| crate::storage::folder_problem(&app.settings.save_folder));
-    let blocked = app.tool_blocked(Tool::SaveProject).map(str::to_string).or(field_reason);
+    let why_not = |app: &ScanCraftApp| {
+        let field = || crate::storage::name_problem(&app.settings.save_name).map(str::to_string).or_else(|| crate::storage::folder_problem(&app.settings.save_folder));
+        app.tool_blocked(Tool::SaveProject).map(str::to_string).or_else(field)
+    };
+    let blocked = why_not(app);
     let actions = kit::Actions { primary: Some(("Save", blocked.is_none())), primary_tip: blocked.as_deref(), cancel: Some("Cancel"), ..Default::default() };
     let mut choice = None;
     let mut save_now = false;
@@ -1449,8 +1453,15 @@ pub fn save_project_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
     match choice {
         Some(kit::Choice::Primary) => app.run_tool(Tool::SaveProject),
         Some(kit::Choice::Cancel) => app.close_tool(),
-        // Enter in the Name field saves, when Save is allowed.
-        _ if save_now && blocked.is_none() => app.run_tool(Tool::SaveProject),
+        // Enter in the Name field saves, when Save is allowed for what stands there now (this
+        // frame's typing included). A refused name gets the keyboard back.
+        _ if save_now => {
+            if why_not(app).is_none() {
+                app.run_tool(Tool::SaveProject);
+            } else {
+                app.save_name_focus = crate::storage::name_problem(&app.settings.save_name).is_some();
+            }
+        }
         _ => {}
     }
 }

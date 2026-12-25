@@ -173,3 +173,21 @@ lines for a project without a place, moved and reformatted nothing. `save_all_th
   the Browse… dialog and the tab edit's IME behaviour deserve a look on the user's PC.
 - The card's Save tooltip prefers the app-level block reason ("Nothing to save yet") over a
   field's reason when both apply; the field's reason still stands under the field.
+
+## Review fixes: the name fields
+
+An independent review of the joint branch found 11 faults. Findings 3, 4, 6, 7, 10 and 11 (names) are fixed here,
+the saving and quitting logic (1, 2, 5, 8, 9) in a separate change. Each has a test that drives the real field with
+real keys where a key was the point.
+
+- **Esc in the tab took the name (3):** egui takes the keyboard from a field on Esc and Enter before the app sees the
+  key, so "Esc while the field has the keyboard" was never true. Esc is asked for first now. A refused name gets the
+  keyboard back; before, the open field took no key and held back every shortcut.
+- **A file ending in the name (4):** `Bracket.scancraftz` under "Project folder" wrote a bundle. The Name line takes the
+  ending off and chooses Bundle; the tab refuses such a name with the reason.
+- **Enter in the Name line (6)** saves, also when typing and Enter come in one frame.
+- **A name given to a copy (7)** replaces the proposed "Bracket (2)": Save, Save As… and the tooltip mean one place.
+- **The tab menu (10)** asks the clicked tab, not the active one.
+- **Save in with a file name only (11)** keeps the folder; `CON .txt` is refused.
+- Also: no shortcut acts behind the Save card or a question. Space started or stopped a capture there.
+- The test for a missing drive used a Linux path and failed on Windows; the check itself was right.

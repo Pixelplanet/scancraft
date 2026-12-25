@@ -328,9 +328,9 @@ fn project_tabs(app: &mut ScanCraftApp, ui: &mut egui::Ui, bar: Rect, left: f32,
             // takes the name, Esc leaves the old one.
             edit_tab_left = Some(tab.left());
             let mut action = EditAction::None;
+            let id = ui.id().with(("project_tab_edit", i));
             {
                 let edit = app.tab_rename.as_mut().expect("editing");
-                let id = ui.id().with(("project_tab_edit", i));
                 let out = ui
                     .scope_builder(
                         egui::UiBuilder::new().max_rect(text_rect).layout(egui::Layout::from_main_dir_and_cross_align(
@@ -353,18 +353,21 @@ fn project_tabs(app: &mut ScanCraftApp, ui: &mut egui::Ui, bar: Rect, left: f32,
                     state.store(ui.ctx(), id);
                     edit.focus = false;
                 }
-                let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
-                if esc && out.response.has_focus() {
+                // egui takes the keyboard from the field on Esc as well as on Enter, before the key
+                // is seen here: Esc has to be asked for first, whoever has the keyboard now.
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     action = EditAction::Cancel;
-                } else if enter && out.response.has_focus() {
-                    action = EditAction::Accept;
                 } else if out.response.lost_focus() {
                     action = EditAction::Accept;
                 }
             }
             match action {
                 EditAction::Accept => {
-                    app.accept_tab_rename();
+                    // A refused name gets the keyboard back, the cursor where it was: without it
+                    // the open field would take no key while it holds back every shortcut.
+                    if !app.accept_tab_rename() {
+                        ui.memory_mut(|m| m.request_focus(id));
+                    }
                 }
                 EditAction::Cancel => app.cancel_tab_rename(),
                 EditAction::None => {}
@@ -388,7 +391,7 @@ fn project_tabs(app: &mut ScanCraftApp, ui: &mut egui::Ui, bar: Rect, left: f32,
         let state = match (&l.path, &l.work_dir) {
             (Some(p), Some(work)) => format!("Bundle {}{}\nWorking folder {}", p.display(), if l.dirty { " · unsaved changes" } else { "" }, work.display()),
             (Some(p), None) => format!("{}{}", p.display(), if l.dirty { " · unsaved changes" } else { "" }),
-            (None, _) if l.copy_of.is_some() => format!("Read-only copy of {} · Save asks for a new place{}", l.copy_of.as_deref().map(|p| p.display().to_string()).unwrap_or_default(), if l.dirty { " · unsaved changes" } else { "" }),
+            (None, _) if l.copy_of.is_some() => format!("Read-only copy of {} · {}{}", l.copy_of.as_deref().map(|p| p.display().to_string()).unwrap_or_default(), if l.named { "Save makes a new project" } else { "Save asks for a new place" }, if l.dirty { " · unsaved changes" } else { "" }),
             (None, _) if l.dirty => "Not saved yet · unsaved changes".to_string(),
             (None, _) => "Not saved yet".to_string(),
         };
@@ -412,17 +415,11 @@ fn project_tabs(app: &mut ScanCraftApp, ui: &mut egui::Ui, bar: Rect, left: f32,
         };
         let resp = resp.on_hover_text(tip);
         resp.context_menu(|ui| {
-            let rename_why = if l.path.is_some() {
-                Some(format!("Saved as {}. Save As… saves it under another name", l.name))
-            } else if app.save_running() {
-                Some("Wait for the save to finish".to_string())
-            } else {
-                None
-            };
+            let rename_why = app.tab_rename_blocked_at(i);
             if kit::menu_item(ui, "Rename…", kit::Button::Normal, rename_why.is_none(), rename_why.as_deref().unwrap_or("")) {
                 rename_from = Some(i);
             }
-            let save_why = app.tool_blocked(Tool::SaveProject);
+            let save_why = app.tab_save_blocked_at(i);
             if kit::menu_item(ui, "Save As…", kit::Button::Normal, save_why.is_none(), save_why.unwrap_or("")) {
                 save_as_from = Some(i);
             }
