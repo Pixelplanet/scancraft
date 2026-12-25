@@ -880,6 +880,7 @@ impl ScanCraftApp {
     }
 
     /// Names of the projects with unsaved changes.
+    #[cfg(test)]
     pub fn dirty_names(&self) -> Vec<String> {
         self.tab_labels().into_iter().filter(|t| t.dirty).map(|t| t.name).collect()
     }

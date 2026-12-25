@@ -191,3 +191,37 @@ real keys where a key was the point.
 - **Save in with a file name only (11)** keeps the folder; `CON .txt` is refused.
 - Also: no shortcut acts behind the Save card or a question. Space started or stopped a capture there.
 - The test for a missing drive used a Linux path and failed on Windows; the check itself was right.
+
+## Review fixes: saving and quitting
+
+An independent review of the joint state (`agent/integ-1224`, cac347a9) found five faults in the
+saving and quitting logic. Each was reproduced through the app's own methods (test seen failing
+on the unfixed head), fixed at the cause, and committed separately on
+`agent/j-20261225-093047-d4ba` (25921948, 643f0730, 800a0ac2, 62235428, 50336c8a). The tests live
+in `apps/scancraft/src/review_tests.rs`.
+
+| # | Finding | Cause | Fix |
+|---|---------|-------|-----|
+| 1 (HIGH) | A bundle save into a folder that does not exist yet always failed ("os error 2") | `WorkFolder::create`/`save_as` locked the bundle before its folder existed | The folder is created inside the save job, after the conflict and lock questions; a folder that cannot be created says so plainly (new `IoError::CannotCreateFolder`), naming it. Siblings checked: the project-folder form already creates its folder, the take-over question and crash recovery work on existing folders |
+| 2 (HIGH) | A stale `save_all_queue` quit the app on a later unrelated save, losing an unsaved tab | the queue survived opens, adds, switches and closes while the Save card waited | a waiting Save All ends silently (`end_save_all`) when the user opens, adds, switches or closes a tab or closes the card; `save_next_for_quit` checks at the queue's end that nothing unsaved is left in any tab before `confirm_quit` and asks again instead |
+| 5 | `project.saving` stuck after a conflict, refusal or failed job blocked the tab rename forever | the mark was set before every early return and cleared only on success | set immediately before the job starts (`begin_saving`, all three spawn sites), cleared in `JobResult::Failed`; a panicking job ends as a failure (`catch_unwind` in `spawn_job`) instead of wedging the app |
+| 8 | a cancelled or failed card save leaked `save_from_card`, so a later direct Save overwrote the prefs' default folder and form | the mark was cleared nowhere on cancel, card close or failure | cleared in `cancel_save_conflict`, `close_tool` and `JobResult::Failed` |
+| 9 | Quit's Save All stalled on an emptied tab (all scans undone, only staged recordings dirty) with Save disabled | every dirty tab was queued and the question offered Save All for anything dirty | tabs are labeled `savable` (what a save would write); the queue and `dirty_without_name` skip unsavable tabs, the quit question names them like the close question ("has no scans left, so there is nothing to save in it", with the way back) and offers Save All only when something is savable; `save_next_for_quit` re-checks each queued tab, and after the rest is saved the question asks again about what is left |
+
+Decisions where the review's proposal was incomplete:
+- Finding 2's rule ("a waiting Save All ends when the user does something else") also covers an
+  open that arrives while a save job runs: the open still opens (queued when busy), but the Save
+  All ends and the remaining tabs stay as they are. The old test
+  `save_all_saves_every_tab_even_when_an_open_arrives_meanwhile` encoded the previous behavior and
+  was rewritten to the rule (`an_open_arriving_during_save_all_ends_the_quit_and_leaves_the_rest`).
+- Finding 9: no early return in `save_all_then_quit` on an empty queue — the queue-end logic
+  (re-ask about what is still unsaved or waiting) must still run, as the Track Again tests rely on.
+
+Verification: every new test failed on the unfixed head with the finding's exact symptom (nine
+failures), then passed after its fix. Whole way: `quit_save_all_with_two_named_and_one_unnamed_project`
+(Quit, Save All, name typed, Save, window closes, all three on disk) and
+`quit_save_all_cancelled_in_the_card_loses_nothing_and_quits_nothing_later`. Full runs after the
+last fix: `cargo test --release -j 4 -p scancraft -- --skip discovery` →
+`test result: ok. 948 passed; 0 failed; 36 ignored; 0 measured; 2 filtered out; finished in
+715.86s` (exit 0; the 2 filtered out are the discovery tests the command skips), and
+`cargo test --release -j 4 -p scancraft-io` → 87 passed, 0 failed (exit 0).
