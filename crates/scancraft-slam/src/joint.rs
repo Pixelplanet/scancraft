@@ -512,7 +512,13 @@ impl Tracker {
         let (verdict, best) = match (thin, followed) {
             _ if sure => {
                 let alone = distinct || self.majority(&pose, &rows, &cfg);
-                (self.judge(&pose, expected.as_ref(), &resumed, stopped, alone, best.fit.misfit_mm2, pivot, &cfg), best)
+                // After a loss a far pose is decided only by the surface alone: it must hold all
+                // six directions and fit nowhere else (no rival tried fits it about as well).
+                // Unlike `distinct` this may hold while lost, and needs no challengers.
+                let surface_alone = self.joint.lost
+                    && self.surface_holds_all_six(&best.fit, &rows, &cfg)
+                    && found[1..].iter().filter(|r| apart(&r.fit.geometry.pose, &pose, pivot, cfg.same_deg, cfg.same_mm)).all(|r| points * (r.fit.misfit_mm2 - best.fit.misfit_mm2) >= DISTINCT * margin);
+                (self.judge(&pose, expected.as_ref(), &resumed, stopped, alone, surface_alone, best.fit.misfit_mm2, pivot, &cfg), best)
             }
             (Some(c), _) => ((JointVerdict::Tentative, false), c),
             (_, Some(c)) => ((JointVerdict::Followed, false), c),
@@ -611,7 +617,11 @@ impl Tracker {
         let sure = self.pinned(&fit, &rows, backed, false, &cfg) && strong.is_none_or(|n| kept as f64 >= cfg.keep_share * n as f64)
             && !self.astray(pose, &rows, expected.as_ref(), pivot) && !self.refuted(pose, rows.obs.iter().any(|o| o.is_still()), all.as_ref(), turned.as_ref(), pivot);
         let alone = self.majority(pose, &rows, &cfg);
-        let verdict = if sure { self.judge(pose, expected.as_ref(), &resumed, stopped, alone, fit.misfit_mm2, pivot, &cfg) } else { (JointVerdict::Dropped, false) };
+        // A far pose after a loss needs the surface alone; here no rival candidates were tried,
+        // so only the six-directions part can be checked (the re-location that found this pose
+        // already compared it against independent starts).
+        let surface_alone = self.joint.lost && self.surface_holds_all_six(&fit, &rows, &cfg);
+        let verdict = if sure { self.judge(pose, expected.as_ref(), &resumed, stopped, alone, surface_alone, fit.misfit_mm2, pivot, &cfg) } else { (JointVerdict::Dropped, false) };
         let weak = self.weak(pose, &rows, backed, &cfg);
         let ok = self.conclude(verdict, sure, weak, *pose, fit.misfit_mm2, all.as_ref());
         self.keep_depth(depth);
@@ -842,6 +852,21 @@ impl Tracker {
         weakest * (cfg.same_mm * cfg.same_mm) as f64 >= margin
     }
 
+    /// Whether the surface alone holds the pose in all six directions: moving the frame by
+    /// `same_mm` in the direction its surface sees least must cost more than the margin a rival
+    /// is judged by, with no colour rows counting. (A round part's spin is the direction a
+    /// surface sees least; a box seen from one side has open directions too.)
+    fn surface_holds_all_six(&self, fit: &JointResult, rows: &ColourConstraints, cfg: &JointColourConfig) -> bool {
+        if fit.misfit_mm2 > self.most_misfit(cfg) {
+            return false;
+        }
+        // A surface that fits worse than its noise is at the wrong place, or says that much less.
+        let weakest = jacobi6(&held_by(fit, cfg.trusted_surface, 0.0)).0[0]
+            * (cfg.sigma_geo_mm * cfg.sigma_geo_mm / fit.misfit_mm2.max(1e-9)).min(1.0);
+        let margin = cfg.margin_matches * cfg.terms(rows, &[]).lambda * cfg.support_gate_px * cfg.support_gate_px;
+        weakest * (cfg.same_mm * cfg.same_mm) as f64 >= margin
+    }
+
     /// Whether enough of the frame's matches support the pose for them to hold it. On a round object
     /// just the spin is open, and of a few dozen wrong matches a handful always agree on some spin: how
     /// many it takes depends on how many there are and on where the pose lies
@@ -998,13 +1023,21 @@ impl Tracker {
     /// and for the first frame after a loss. Further than [`CLOSE_DEG`] / [`CLOSE_MM`] from where the motion
     /// leads one frame decides only when its evidence stands `alone` ([`Self::majority`], or a surface that fits
     /// nowhere else).
+    ///
+    /// After a loss a pose FAR from where the motion led (more than a quarter turn, or beyond
+    /// [`reach`] over the lost time) needs evidence a repeat cannot give: two frames that agree
+    /// with each other are none, so `resumed` does not decide it; it is decided only when the
+    /// surface holds all six directions and fits nowhere else (`surface_alone`). Otherwise the
+    /// frame stays lost.
     #[allow(clippy::too_many_arguments)]
-    fn judge(&self, pose: &Transform, expected: Option<&Expected>, resumed: &[Expected], stopped: bool, alone: bool, misfit_mm2: f64, pivot: Vec3, cfg: &JointColourConfig) -> (JointVerdict, bool) {
+    fn judge(&self, pose: &Transform, expected: Option<&Expected>, resumed: &[Expected], stopped: bool, alone: bool, surface_alone: bool, misfit_mm2: f64, pivot: Vec3, cfg: &JointColourConfig) -> (JointVerdict, bool) {
         // (A few matches can fit a pose some degrees off as well as the right one. The surface shows it, but noisy
         // depth looks the same: the next frame tells.)
         let fits = misfit_mm2 <= self.most_misfit(cfg).max(cfg.misfit_factor * cfg.sigma_geo_mm * cfg.sigma_geo_mm);
         let led = self.place_led(pose, expected, pivot);
         let close = expected.is_none_or(|e| !apart(&e.pose, pose, pivot, CLOSE_DEG, CLOSE_MM));
+        // After a loss: is this pose far from where the motion led, over the whole lost time?
+        let far_after_loss = self.joint.lost && self.far_from_led(pose, pivot);
         if fits && !self.joint.lost && (led <= NEAR && close || led <= AROUND && alone) {
             return (JointVerdict::Decided, false);
         }
@@ -1013,12 +1046,30 @@ impl Tracker {
         if stopped && !self.joint.lost && self.joint.last.is_some_and(|(_, last)| here(&last)) {
             return (JointVerdict::Decided, false);
         }
+        // A far pose after a loss: only the surface alone, holding all six directions and fitting
+        // nowhere else, decides it. Two frames that agree with each other (`resumed`) are no such
+        // evidence, and the led motion is a check here, never a start taken as the answer.
+        if far_after_loss {
+            return if fits && surface_alone { (JointVerdict::Decided, false) } else { (JointVerdict::Dropped, false) };
+        }
         let far = if self.joint.lost { NEAR } else { AROUND };
         if resumed.iter().any(|e| place(pose, e, pivot, cfg) <= far) {
             return (JointVerdict::Decided, true);
         }
         let verdict = if self.joint.followed < cfg.follow_frames && self.in_reach(pose, pivot) { JointVerdict::Tentative } else { JointVerdict::Dropped };
         (verdict, false)
+    }
+
+    /// Whether a pose after a loss lies far from where the motion before it led: more than a
+    /// quarter turn from the led pose, or beyond [`reach`] over the lost time. Without a measured
+    /// motion nothing leads anywhere and every pose is far.
+    fn far_from_led(&self, pose: &Transform, pivot: Vec3) -> bool {
+        let Some(((then, last), now)) = self.joint.last.zip(self.frame_time_ms) else { return true };
+        let Some(step) = self.joint.step else { return true };
+        let Some(led) = self.moved_on_to(now, (then, last), step, u64::MAX, pivot) else { return true };
+        let (deg, mm) = self.pace(pivot);
+        let (_, reach_mm) = reach(now.saturating_sub(then), deg, mm);
+        apart(&led.pose, pose, pivot, QUARTER_TURN_DEG, reach_mm)
     }
 
     /// Where the pose lies as seen from the decided frames.
@@ -1166,6 +1217,10 @@ const DISTINCT: f64 = 4.0;
 /// A pose further than this from where the motion leads would be fused visibly wrong if its matches are.
 const CLOSE_DEG: f32 = 3.0;
 const CLOSE_MM: f32 = 5.0;
+
+/// A quarter turn: further than this from where the motion led after a loss, a pose needs
+/// evidence a repeat cannot give ([`Tracker::judge`]).
+const QUARTER_TURN_DEG: f32 = 90.0;
 
 /// See [`Tracker::majority`].
 const MAJORITY: f32 = 0.7;
@@ -1460,7 +1515,7 @@ mod tests {
     fn a_pose_far_from_the_motion_is_not_decided_by_one_frame() {
         let t = tracker();
         let cfg = t.config.joint_colour.clone();
-        let judged = |deg: f32| t.judge(&turned(deg), t.expected_pose(Vec3::ZERO).as_ref(), &[], false, true, 0.01, Vec3::ZERO, &cfg).0;
+        let judged = |deg: f32| t.judge(&turned(deg), t.expected_pose(Vec3::ZERO).as_ref(), &[], false, true, false, 0.01, Vec3::ZERO, &cfg).0;
         assert_eq!(judged(11.0), JointVerdict::Decided);
         assert_ne!(judged(30.0), JointVerdict::Decided);
         assert_ne!(judged(-20.0), JointVerdict::Decided);
@@ -1473,7 +1528,7 @@ mod tests {
         let mut t = tracker();
         let cfg = t.config.joint_colour.clone();
         let judged = |t: &Tracker, deg: f32, misfit: f64| {
-            t.judge(&turned(deg), t.expected_pose(Vec3::ZERO).as_ref(), &t.tentative_paths(Vec3::ZERO), false, true, misfit, Vec3::ZERO, &cfg).0
+            t.judge(&turned(deg), t.expected_pose(Vec3::ZERO).as_ref(), &t.tentative_paths(Vec3::ZERO), false, true, false, misfit, Vec3::ZERO, &cfg).0
         };
         assert_eq!(judged(&t, 10.0, 0.3), JointVerdict::Decided);
         assert_eq!(judged(&t, 10.0, 0.8), JointVerdict::Tentative);
@@ -1502,7 +1557,7 @@ mod tests {
         let mut t = tracker();
         let cfg = t.config.joint_colour.clone();
         t.joint.lost = true;
-        let judged = |t: &Tracker, deg: f32| t.judge(&turned(deg), None, &t.tentative_paths(Vec3::ZERO), false, true, 0.01, Vec3::ZERO, &cfg).0;
+        let judged = |t: &Tracker, deg: f32| t.judge(&turned(deg), None, &t.tentative_paths(Vec3::ZERO), false, true, false, 0.01, Vec3::ZERO, &cfg).0;
         assert_ne!(judged(&t, 12.0), JointVerdict::Decided);
         for _ in 0..2 {
             t.conclude((JointVerdict::Tentative, false), true, false, turned(12.0), 0.01, None);
