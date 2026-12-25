@@ -74,8 +74,16 @@ fn verdict_colour(v: scancraft_align::Verdict, t: &Tokens) -> egui::Color32 {
     }
 }
 
+/// The closing advice of the doubt tips that end in it.
+const DOUBT_TIP_END: &str = "Check it in the view before Merge. If it is wrong, Align Pass on this pass steps through the placements (Next Placement), or Point Pairs places it by hand. Accepting Point Pairs or an Align Pass result that is not ambiguous clears this warning; Refine All keeps it.";
+
 /// The tooltip of a selected pass's "Ambiguous" line: what it means and how to decide it.
 fn doubt_tip(d: crate::project::PlacementDoubt, wall: Option<&scancraft_align::ThroughWall>) -> String {
+    // The user moved the pass off its measured pose: that is the doubt now, whatever the measured
+    // pose was contested or placed unsurely for.
+    if d.alternative {
+        return format!("An alternative to the best placement was accepted for this pass (or for a pass it was placed through): a guess, however well it fits. {DOUBT_TIP_END}");
+    }
     if d.contested {
         return "Another pair of scans says this pass lies elsewhere: a pair that fitted well both ways was thrown out because it contradicts where the pass was placed. \
                 Check the pass in the view and place it again (Align Pass, Point Pairs or by hand); Refine All keeps this warning."
@@ -86,7 +94,7 @@ fn doubt_tip(d: crate::project::PlacementDoubt, wall: Option<&scancraft_align::T
                 Check the pass in the view and place it again (Align Pass, Point Pairs or by hand); Refine All keeps this warning."
             .to_string();
     }
-    if d.by_hand && !d.alternative {
+    if d.by_hand {
         return "The pass is where you put it, and no fit confirms it: Fit from here was off, the fit left your placement, no surface near there holds the pass, or the other pass contradicts it. \
                 Check it in the view before Merge. Flip, Move / Turn or Point Pairs with a fit that holds, or an Align Pass result that is not ambiguous, clears this warning; Refine All keeps it."
             .to_string();
@@ -110,19 +118,14 @@ fn doubt_tip(d: crate::project::PlacementDoubt, wall: Option<&scancraft_align::T
         }
         .to_string();
     }
-    let what = if d.alternative {
-        "An alternative to the best placement was accepted for this pass (or for a pass it was placed through): a guess, however well it fits."
-    } else if d.weak_wall && wall_doubt == WallDoubt::Inherited {
+    let what = if d.weak_wall && wall_doubt == WallDoubt::Inherited {
         "This pass hangs on a pass that was placed as the other side of a thin wall on weak evidence: where it is rests on that placement, a guess however well this pass itself fits."
     } else if d.weak_wall {
         "The pass was placed as the other side of a thin wall it shares no surface with, but on weak evidence: few of the wall thicknesses tried found this placement, or little of the passes lies on either side of the wall, or the scans fit another thickness than the one you gave, or the fit is not Good."
     } else {
         "The part looks the same from more than one side (a plate, a box, a repeated pattern): another placement fits almost as well, so this one is a guess."
     };
-    format!(
-        "{what} Check it in the view before Merge. If it is wrong, Align Pass on this pass steps through the placements (Next Placement), or Point Pairs places it by hand. \
-         Accepting Point Pairs or an Align Pass result that is not ambiguous clears this warning; Refine All keeps it."
-    )
+    format!("{what} {DOUBT_TIP_END}")
 }
 
 /// Quality read-outs of an alignment, under `verdict` (the quality's own, or one the caller
@@ -2077,6 +2080,19 @@ fn indented<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 
 
 /// Align All or Refine All waiting for a decision: per pass and per pair, then Accept / Reject.
+/// Whether the Align All card shows a doubt line under a pass: every doubt but a plain ambiguity
+/// (that one has its own line) and but an alternative (the pass reads "placed" then), so a
+/// contested or unsurely placed pass says why before Accept.
+fn doubt_line(d: &crate::project::PlacementDoubt) -> bool {
+    d.weak_wall || d.contested || d.uncertain_pair
+}
+
+/// The colour of a measured pair in the Pairs list: never the green of a clear one when the pair
+/// is a guess or its verdict is not Good.
+fn pair_colour(e: &alignment::EdgeReport, t: &Tokens) -> egui::Color32 {
+    if e.is_guess() || e.verdict != Some(scancraft_align::Verdict::Good) { t.warning } else { t.agent_ok }
+}
+
 pub(crate) fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     let mut field = std::mem::take(&mut app.wall_field);
@@ -2136,7 +2152,7 @@ pub(crate) fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 kit::item_heading(ui, &name);
                 indented(ui, |ui| {
                     kit::status_line(ui, &text, colour);
-                    if let Some(d) = crate::app::project_ops::align_all_doubt(o, p).filter(|d| d.weak_wall) {
+                    if let Some(d) = crate::app::project_ops::align_all_doubt(o, p).filter(doubt_line) {
                         let wall = p.shown_wall();
                         ui.scope(|ui| kit::status_line(ui, &d.headline_for(wall.as_ref()), t.warning)).response.on_hover_text(doubt_tip(d, wall.as_ref()));
                     }
@@ -2179,8 +2195,8 @@ pub(crate) fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     let fit = e.quality.map(|q| format!(" · {}", quality_summary_as(&q, e.shown_verdict().unwrap_or(q.verdict())))).unwrap_or_default();
                     let (text, colour) = match &e.kind {
                         // A pair with a rival, or through a wall of unknown thickness, is a guess: never the green of a clear one.
-                        EdgeKind::Placed => (format!("{pair}: measured, places a pass{fit}"), if e.is_guess() { t.warning } else { t.agent_ok }),
-                        EdgeKind::Confirmed => (format!("{pair}: measured, agrees{fit}"), if e.is_guess() { t.warning } else { t.agent_ok }),
+                        EdgeKind::Placed => (format!("{pair}: measured, places a pass{fit}"), pair_colour(e, &t)),
+                        EdgeKind::Confirmed => (format!("{pair}: measured, agrees{fit}"), pair_colour(e, &t)),
                         EdgeKind::Composed { via } => {
                             let via: Vec<String> = via.iter().map(|id| pass_name(app, *id)).collect();
                             (format!("{pair}: composed via {}{fit}", via.join(" → ")), e.shown_verdict().map_or(t.text_dim, |v| verdict_colour(v, &t)))
@@ -3021,5 +3037,35 @@ mod tests {
         assert_eq!(short, None, "a short name needs no tooltip");
         assert_eq!(narrow.as_deref(), Some(long), "a path wider than the field shows all of it on hover");
         assert_eq!(roomy, None, "a field that fits the path needs no tooltip");
+    }
+
+    #[test]
+    fn the_align_all_card_shows_a_doubt_line_for_a_contested_or_unsurely_placed_pass() {
+        let d = |weak_wall: bool, contested: bool, uncertain_pair: bool| crate::project::PlacementDoubt { ratio: None, alternative: false, weak_wall, by_hand: false, contested, uncertain_pair };
+        assert!(doubt_line(&d(true, false, false)), "a wall guess keeps its line");
+        assert!(doubt_line(&d(false, true, false)), "a contested pass says why before Accept");
+        assert!(doubt_line(&d(false, false, true)), "a pass placed through an unsure pair says why before Accept");
+        assert!(!doubt_line(&d(false, false, false)), "a plain ambiguity has its own line");
+    }
+
+    #[test]
+    fn a_measured_pair_that_is_not_good_is_never_green_in_the_pairs_list() {
+        let t = scancraft_ui::Tokens::get();
+        let e = |verdict: Option<scancraft_align::Verdict>, ambiguity: bool| alignment::EdgeReport {
+            from: 1,
+            to: 2,
+            kind: EdgeKind::Placed,
+            quality: None,
+            verdict,
+            agreement: None,
+            consistency: Consistency::BothDirections,
+            reverse_check: None,
+            ambiguity: ambiguity.then_some(alignment::PairAmbiguity { ratio: 0.9, agreement: None, pair: (1, 2) }),
+            through_wall: None,
+        };
+        assert_eq!(pair_colour(&e(Some(scancraft_align::Verdict::Good), false), &t), t.agent_ok, "a clear Good pair is green");
+        assert_eq!(pair_colour(&e(Some(scancraft_align::Verdict::Good), true), &t), t.warning, "a pair with a rival is a guess");
+        assert_eq!(pair_colour(&e(Some(scancraft_align::Verdict::Fair), false), &t), t.warning, "a Fair pair is not the green of a clear one");
+        assert_eq!(pair_colour(&e(Some(scancraft_align::Verdict::Poor), false), &t), t.warning, "a Poor pair is not green either");
     }
 }

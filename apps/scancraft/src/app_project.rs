@@ -739,14 +739,19 @@ pub(crate) fn robust_config(wall_mm: Option<f32>) -> scancraft_align::RobustConf
 /// along with), not the strongest ambiguity on its way to the reference.
 pub(crate) fn align_all_doubt(o: &AlignAllOutcome, p: &crate::alignment::Placement) -> Option<PlacementDoubt> {
     let alternative = p.moved_from_measured();
-    // Another pair of scans says the pass lies elsewhere: the plainest doubt there is.
-    if o.rests_on_contested(p) {
-        return Some(PlacementDoubt { ratio: p.ambiguity.map(|a| a.ratio), alternative, weak_wall: false, by_hand: false, contested: true, uncertain_pair: false });
-    }
-    // The pair that placed the pass was itself not sure of the pose: a guess however well the
-    // union fits it.
-    if o.rests_on_through_uncertain(p) {
-        return Some(PlacementDoubt { ratio: None, alternative, weak_wall: false, by_hand: false, contested: false, uncertain_pair: true });
+    // A pass the user moved off its measured pose is an alternative placement whatever the
+    // measured pose was doubted for: the doubt names what is shown now.
+    if !alternative {
+        // Another pair of scans says the pass lies elsewhere: the plainest doubt there is.
+        if o.rests_on_contested(p) {
+            return Some(PlacementDoubt { ratio: p.ambiguity.map(|a| a.ratio), alternative, weak_wall: o.rests_on_wall_guess(p), by_hand: false, contested: true, uncertain_pair: false });
+        }
+        // The pair that placed the pass was itself not sure of the pose: a guess however well the
+        // union fits it. A wall guess under it stays named, so a later fit resting on this pass
+        // sees it (guessed_walls).
+        if o.rests_on_through_uncertain(p) {
+            return Some(PlacementDoubt { ratio: None, alternative, weak_wall: o.rests_on_wall_guess(p), by_hand: false, contested: false, uncertain_pair: true });
+        }
     }
     if p.ambiguity.is_none() && !alternative {
         return o.rests_on_wall_guess(p).then_some(PlacementDoubt { ratio: None, alternative: false, weak_wall: true, by_hand: false, contested: false, uncertain_pair: false });
@@ -1246,8 +1251,9 @@ impl ScanCraftApp {
             message.push_str(&format!(" · another placement fits almost as well for {}", ambiguous.join(", ")));
         }
         if !contested.is_empty() {
-            let (says, lies) = if contested.len() == 1 { ("says", "lies") } else { ("say", "lie") };
-            message.push_str(&format!(" · another pair of scans {says} {} {lies} elsewhere", contested.join(", ")));
+            // "Another pair" is singular however many passes it names.
+            let lies = if contested.len() == 1 { "lies" } else { "lie" };
+            message.push_str(&format!(" · another pair of scans says {} {lies} elsewhere", contested.join(", ")));
         }
         if !uncertain.is_empty() {
             message.push_str(&format!(" · placed through a pair that was not sure of it: {}", uncertain.join(", ")));
@@ -1427,8 +1433,8 @@ impl ScanCraftApp {
             parts.push(format!("{} {is}", alternatives.join(", ")));
         }
         if !contested.is_empty() {
-            let (says, lies) = if contested.len() == 1 { ("says", "lies") } else { ("say", "lie") };
-            parts.push(format!("another pair of scans {says} {} {lies} elsewhere", contested.join(", ")));
+            let lies = if contested.len() == 1 { "lies" } else { "lie" };
+            parts.push(format!("another pair of scans says {} {lies} elsewhere", contested.join(", ")));
         }
         if !uncertain.is_empty() {
             let (was, it) = if uncertain.len() == 1 { ("was", "it") } else { ("were", "them") };
@@ -1655,6 +1661,8 @@ impl ScanCraftApp {
                     format!("Placed {name} by hand")
                 } else if d.uncertain_pair {
                     format!("Aligned {name} through a pair that was not sure of it, not a confident result")
+                } else if d.contested {
+                    format!("Aligned {name}; another pair of scans says it lies elsewhere, not a confident result")
                 } else {
                     format!("Aligned {name}; another placement {}", crate::project::rival_words(d.ratio))
                 };
