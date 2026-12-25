@@ -238,5 +238,12 @@ faults of medium weight, both older than the fixes, are fixed with tests in `rev
   nothing said that the other tabs were still unsaved. The Save All now waits for the answer: Save Anyway and
   Save As… carry on with the other tabs, Cancel ends it.
 
-Left as they are (low): a failed bundle save leaves the empty folder it created; a question that opens over the tab's
-edit takes the typed name, as a click elsewhere does.
+Left as they are (low) at the time: a failed bundle save leaves the empty folder it created; a question that opens over the tab's
+edit takes the typed name, as a click elsewhere does. Both are fixed later on `agent/j-20261225-164818-9f3a` — see [Leftovers](#leftovers).
+
+## Leftovers
+
+The two low items above, fixed on `agent/j-20261225-164818-9f3a` (four small fixes before a test build), each with a test that failed without it:
+
+- **A failed bundle save leaves the empty folder it created.** `create_bundle_folder` now returns the folders it created; `WorkFolder::create` and `save_as` remove exactly those on their error paths, innermost first, with `fs::remove_dir` only — a folder that was there before, or is not empty, stays. Tests in `crates/scancraft-io/src/workdir.rs`: `a_failed_bundle_save_takes_back_the_folders_it_created`, `created_folders_are_removed_innermost_first_and_only_while_empty`.
+- **A question that opens over the tab's edit takes the typed name.** egui surrenders the field's focus while the question's modal layer blocks the tab strip, and the lost focus read as a click elsewhere. The edit now waits while a question holds the window (`asks_first()`, or the modal layer blocking the strip): it keeps its text, Esc closes only the question, and once the question is closed the field takes the keyboard back so the typing goes on; a tab that goes away through the question ends the edit without the name. Enter and a click elsewhere still take the name. Test with real frames in `apps/scancraft/src/review_tests.rs`: `a_question_over_the_tab_edit_waits_and_the_typing_goes_on`.

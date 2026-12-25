@@ -316,3 +316,5 @@ committed unchanged.
 says so). Make Reference moves the whole quality including its numbers; the review allows
 dropping the numbers, but the marks live only inside a quality and the save file persists them
 only inside one, so a numbers-less quality would show nonsense on the card.
+
+**Follow-up (2026-12-25, agent pool `agent/j-20261225-164818-9f3a`).** The project-open path is fixed: as Delete Pass does, it now prefers a placed pass that carries no warning (`warning_items`), and when every placed pass carries one, `rebase_project`'s dropped list goes into the open notice — the status says "… is the reference now · the new frame rests on its …" with the warning tone instead of dropping the marks silently. Test `opening_a_project_without_a_reference_keeps_a_carried_warning` (clean-pass-preferred and all-marked cases, with save and reopen) failed without the fix and passes with it.

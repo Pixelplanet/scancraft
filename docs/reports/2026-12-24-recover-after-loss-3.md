@@ -447,4 +447,6 @@ device clock that goes back, are fixed with tests that fail without the fix:
 - **A clock that goes back into the time of a loss** also dropped the last pose and the platter's rate. On a turntable with a part whose sides look alike the next frame then took the first side that fitted, up to 180° wrong, where the
   code before had stayed lost. Now only the places found by the old clock are forgotten.
 
-Left open (low): the rule that no place is taken before every group of stored views was tried has no test of its own.
+Left open (low) at the time: the rule that no place is taken before every group of stored views was tried has no test of its own.
+
+**Follow-up (2026-12-25, agent pool `agent/j-20261225-164818-9f3a`).** The missing test now exists: `a_carried_place_waits_for_every_group_of_stored_views` in `crates/scancraft-slam/src/return_tests.rs` builds a turntable pass whose carried place reaches the frames it needs while `screened < search.groups` still holds, and asserts the return waits for the remaining groups. Checked by mutation: with `let untried = false;` in `recovery.rs::choose_return` the test fails (the carried place is returned on the first paused frame); with the rule intact it passes. `recovery.rs` itself is unchanged — the fix is the test.
