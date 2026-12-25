@@ -848,8 +848,8 @@ fn continue_pass_takes_the_better_place_beside_the_first_fit() {
 }
 
 /// The platter was stopped with the capture. Something small was put beside the part meanwhile, and
-/// the frames are a little noisier than before: on a turntable the likelier cause is still that
-/// thing, not another side of the part.
+/// the frames are a little noisier than before: the pass goes on. This passes without the wider limit
+/// for contradictions on a turntable too; no scene was found that needs it.
 #[test]
 fn a_thing_put_on_a_stopped_platter_does_not_keep_the_pass_lost() {
     let mut pass = Pass::new(true);
