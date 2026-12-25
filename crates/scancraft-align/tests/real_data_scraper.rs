@@ -609,7 +609,8 @@ fn align_all_with_each_reference() {
                     runs.push(Run { name: title, error: Agreement { rotation_deg: 180.0, offset_mm: f32::INFINITY }, settled: false, ambiguous: false, poor: true, offered: false, clean });
                     continue;
                 };
-                // The verdict the app shows: against the union of the other placed passes.
+                // The verdict the app shows: against the union of the other placed passes, never Good when the
+                // pass is a guess (ambiguous, weakly held, contested, or placed through a pair that was not Good itself).
                 let mut union = PassCloud::default();
                 for j in (0..3).filter(|&j| j != k) {
                     if let Some(p) = o.poses[j] {
@@ -617,7 +618,7 @@ fn align_all_with_each_reference() {
                     }
                 }
                 let verdict = evaluate(&scans[k].pass, &union, &pose, QualityConfig::for_sample(1.5)).verdict();
-                let guess = o.graph.ambiguous[k].is_some() || o.weak[k].is_some();
+                let guess = o.graph.ambiguous[k].is_some() || o.weak[k].is_some() || o.graph.is_contested(k) || o.graph.is_uncertain(k);
                 // The pose, or the rival of the pass's own pair with its parent.
                 let parent = o.graph.parents[k].expect("placed");
                 let rival = o.graph.edge(k, parent).and_then(|e| {
