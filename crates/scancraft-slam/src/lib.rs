@@ -726,8 +726,6 @@ pub struct Tracker {
     turn_history: Option<std::collections::VecDeque<(u64, Quat)>>,
     /// The platter's turn when it was last measured (`recovery.rs`).
     platter: Option<recovery::Platter>,
-    /// The last frames may be in a wrong place (`recovery.rs`).
-    doubt: Option<recovery::Doubt>,
     /// How long the capture has been paused since the last accepted frame, and since when it is.
     paused_ms: u64,
     pause_from: Option<u64>,
@@ -813,7 +811,6 @@ impl Tracker {
             locate_attempts: 0,
             fixed_conflict_limit: None,
             turn_history: None,
-            doubt: None,
             platter: None,
             paused_ms: 0,
             pause_from: None,
@@ -1040,7 +1037,6 @@ impl Tracker {
             self.slide_hold_ms = None;
             self.last_accepted = None;
             self.returns = recovery::Returns::default();
-            self.doubt = None;
             self.platter = None;
             (self.paused_ms, self.pause_from) = (0, None);
         }
@@ -1095,7 +1091,6 @@ impl Tracker {
     fn clear_support(&mut self) {
         self.returns = recovery::Returns::default();
         self.recent = recovery::History::default();
-        self.doubt = None;
         self.rebuilding_support = false;
         self.weak_origin = None;
         self.slide_hold_ms = None;
@@ -2065,7 +2060,7 @@ impl Tracker {
             }
         }
 
-        let Some((mut result, mut conflict, relocalized, start)) = accepted else {
+        let Some((result, conflict, relocalized, start)) = accepted else {
             let (inliers, rmse, conflict) = best.map_or((0, f32::INFINITY, 0.0), |(r, c)| (r.inliers, r.rmse_mm, c));
             return self.reject_registration(inliers, rmse, conflict);
         };
@@ -2187,24 +2182,8 @@ impl Tracker {
         if stale_gap {
             self.returns.clear_pending();
         }
-        let ordinary = settle && !gap && !confirming && !returning && !self.recovery_only;
-        if ordinary {
-            if let Some((fit, first)) = self.refuted(&source, &target, &result) {
-                log::info!("frame {:?}: the surface stored since keyframe {first} was in a wrong place", self.frame_time_ms);
-                self.take_back(first);
-                result = fit;
-                conflict = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&result.pose, d, k));
-                self.current_pose = result.pose;
-            } else {
-                let quality = self.quality(&source, &target, &result);
-                if self.returns.out_of_line(&quality) {
-                    self.doubt(target);
-                }
-                self.returns.record(quality);
-            }
-        } else if returning || confirming || stale_gap {
-            // Found again on the whole surface, by stricter rules than these.
-            self.doubt = None;
+        if settle && !gap && !confirming && !returning && !self.recovery_only {
+            self.returns.record(result.rmse_mm, result.inliers);
         }
         let step = compose(&result.pose, &self.current_pose.inverse());
         let confirming = self.unconfirmed.take().is_some() || stale_gap;

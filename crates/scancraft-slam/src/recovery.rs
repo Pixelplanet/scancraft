@@ -397,21 +397,16 @@ impl Search {
 }
 
 impl Tracker {
-    /// How much of the view at `pose` may contradict the pass. Far from the `last` pose hardly
-    /// anything: there a contradiction is what tells a wrong place from the right one. Near it as
-    /// much as for any re-lock, because the likelier cause is a thing put down or taken away.
-    fn return_conflict_limit(
-        &self,
-        elapsed: u64,
-        n: usize,
-        last: &Transform,
-        pose: &Transform,
-    ) -> f32 {
+    /// How much of the view at a place may contradict the pass, `elapsed` ms after its last pose.
+    /// Elsewhere hardly anything: there a contradiction is what tells a wrong place from the right
+    /// one. Where the pass was (`there`) as much as for any re-lock, because the likelier cause is a
+    /// thing put down or taken away.
+    fn return_conflict_limit(&self, elapsed: u64, n: usize, there: bool) -> f32 {
         let normal = self
             .config
             .relocalize_max_visibility_conflict
             .min(self.config.max_visibility_conflict);
-        if !large_pose_step(last, pose) {
+        if there {
             return normal;
         }
         // The maximum standard error of a sampled proportion is at p=1/2.
@@ -546,9 +541,11 @@ impl Tracker {
         fit.inlier_ratio >= least.max(self.config.min_inlier_ratio)
     }
 
-    /// The best fit next to `fit`. A round part resists a turn about its axis so little, and a flat
-    /// one a slide, that a fit stops several millimetres beside a better place. So start again a few
-    /// millimetres on in the direction that the surface resists least, and go on from the best.
+    /// Turntable: the best fit next to `fit`. A round part resists a turn about its axis so little
+    /// that a fit stops several millimetres beside a better place. So start again a few millimetres
+    /// on in the direction that the surface resists least, and go on from the best. Not by hand: the
+    /// side in view may be one that the pass does not know, and the best of many fits beside a wrong
+    /// place passes the limits too (a recording came back 58 degrees off).
     pub(super) fn beside(
         &self,
         source: &[(Vec3, Vec3)],
@@ -558,6 +555,9 @@ impl Tracker {
     ) -> AlignResult {
         use rayon::prelude::*;
         let _span = scancraft_core::prof::span("slam.beside");
+        if self.turn_history.is_none() {
+            return fit;
+        }
         let gates = &self.config.gates_mm;
         let fine = &gates[gates.len().saturating_sub(2)..];
         let Some(&gate) = fine.last() else {
@@ -648,107 +648,6 @@ impl Tracker {
         starts.div_ceil(SCREENED_VIEWS)
     }
 
-    /// Discards the keyframes since `first`, which were stored in a wrong place. What the pass knew
-    /// before them stays valid.
-    pub(super) fn take_back(&mut self, first: u64) {
-        let doubt = self.doubt.take();
-        let support = (
-            std::mem::take(&mut self.support_history),
-            self.support_reference,
-        );
-        self.discard_from(first);
-        (self.support_history, self.support_reference) = support;
-        self.returns.fits = doubt.map(|d| d.fits).unwrap_or_default();
-    }
-
-    /// Starts a [`Doubt`], or lets the one there is last longer. `before` is the pass's surface
-    /// without this frame.
-    pub(super) fn doubt(&mut self, before: PlaneTarget) {
-        let frames = SUPPORT_HISTORY;
-        if let Some(doubt) = &mut self.doubt {
-            doubt.frames = frames;
-            return;
-        }
-        self.doubt = Some(Doubt {
-            before,
-            fits: self.returns.fits.clone(),
-            pose: self
-                .last_accepted
-                .map_or(self.current_pose, |(_, pose)| pose),
-            from: self.next_keyframe_id,
-            frames,
-        });
-    }
-
-    /// While a [`Doubt`] lasts, for a frame that does not fit as well as those before it did: its
-    /// place on the surface from before the doubt, if that explains it as well as it did them, in
-    /// another place than `found`, and clearly better than the whole `target` does there. Also the
-    /// first keyframe that this refutes.
-    pub(super) fn refuted(
-        &mut self,
-        source: &[(Vec3, Vec3)],
-        target: &PlaneTarget,
-        found: &AlignResult,
-    ) -> Option<(AlignResult, u64)> {
-        let doubt = self.doubt.as_mut()?;
-        if doubt.frames == 0 {
-            self.doubt = None;
-            return None;
-        }
-        doubt.frames -= 1;
-        let doubt = self.doubt.as_ref()?;
-        let limit = doubt.fits.limit();
-        if !doubt.fits.known() || found.rmse_mm <= limit {
-            return None;
-        }
-        let gates = &self.config.gates_mm;
-        let gate = *gates.last()?;
-        let scale = point_to_plane::huber_scale(gate) as f32;
-        let value = |fit: &AlignResult, target: &PlaneTarget| {
-            let inlier_ratio = point_to_plane::agreement(source, target, &fit.pose, gate);
-            let judged = AlignResult {
-                inlier_ratio,
-                ..*fit
-            };
-            (inlier_ratio, evidence(&judged, 0., scale))
-        };
-        let iterations = self.config.iterations_per_gate;
-        let fit = [found.pose, doubt.pose]
-            .map(|start| point_to_plane::settled(source, &doubt.before, start, gates, iterations))
-            .into_iter()
-            .max_by(|a, b| evidence(a, 0., scale).total_cmp(&evidence(b, 0., scale)))?;
-        let fit = self.beside(source, &doubt.before, fit, scale);
-        let (agreement, before) = value(&fit, &doubt.before);
-        let better = before - value(found, target).1 > clear_margin(source.len());
-        let usual = fit.inliers >= self.registration_limit
-            && self.enough_support(&fit)
-            && self.reachable(&fit.pose)
-            && fit.rmse_mm <= limit
-            && agreement >= doubt.fits.least_agreement();
-        (usual && better && apart(source, &fit.pose, &found.pose) > gate)
-            .then_some((fit, doubt.from))
-    }
-
-    /// What [`Returns`] compares of a fit of `source`.
-    pub(super) fn quality(
-        &self,
-        source: &[(Vec3, Vec3)],
-        target: &PlaneTarget,
-        fit: &AlignResult,
-    ) -> Quality {
-        let gate = self.config.gates_mm.last().copied().unwrap_or(1.);
-        let expected = self
-            .frame_time_ms
-            .and_then(|now| self.recent.predict(now, 2))
-            .unwrap_or(self.predicted_pose());
-        Quality {
-            rmse: fit.rmse_mm,
-            inliers: fit.inliers,
-            agreement: point_to_plane::agreement(source, target, &fit.pose, gate),
-            stray: apart(source, &fit.pose, &expected),
-        }
-    }
-
     /// Searches the place of a frame that comes after missing or lost ones: many starts on a
     /// sample of the frame, then the best distinct places with the whole frame.
     pub(super) fn recover_gap(
@@ -780,7 +679,8 @@ impl Tracker {
         // On very clean surfaces the recent scatter can be smaller than the rounding of a depth
         // sample (one step, uniform: sigma = step / sqrt(12)). Do not claim more than that.
         let rounding = 3. * depth.0.scale_mm / 12_f32.sqrt();
-        let fence = self.returns.fits.limit().max(rounding) * RETURN_RESIDUAL;
+        let usual = self.returns.fits.limit().max(rounding);
+        let fence = usual * RETURN_RESIDUAL;
         let max_rmse = if stale { fence.min(noise) } else { noise };
         // Turntable places are ranked on the pass's own residual: on the 1 mm ceiling a fit at
         // twice the usual residual loses almost nothing. Handheld a slide along a flat table fits
@@ -842,8 +742,13 @@ impl Tracker {
             }
             evidence(&ranked, contradicted, scale)
         };
-        let conflict_limit =
-            |pose: &Transform| self.return_conflict_limit(elapsed, sample.len(), &last, pose);
+        // By hand, what is left of a scene where something was moved fits as well as before. A place
+        // that needs the wider residual too is another side that looks alike (a simulated part came
+        // back half a turn off).
+        let conflict_limit = |fit: &AlignResult| {
+            let there = !large_pose_step(&last, &fit.pose) && (turntable || fit.rmse_mm <= usual);
+            self.return_conflict_limit(elapsed, sample.len(), there)
+        };
         let only_flat =
             |pose: &Transform| needs_shape(pose) && !shape.explained(target, pose, gate);
 
@@ -913,8 +818,7 @@ impl Tracker {
             .map(|place| {
                 let fit = settled(&sample, place.last);
                 self.same_place(place, &fit.pose, now)
-                    && (conflict_at(&fit.pose).max(seen_through(&fit.pose))
-                        > conflict_limit(&fit.pose)
+                    && (conflict_at(&fit.pose).max(seen_through(&fit.pose)) > conflict_limit(&fit)
                         || !self.reachable(&fit.pose)
                         || (shape.enough() && only_flat(&fit.pose)))
             })
@@ -953,7 +857,7 @@ impl Tracker {
                 "flat"
             } else if fit.rmse_mm > max_rmse {
                 "residual"
-            } else if contradicted > conflict_limit(&fit.pose) {
+            } else if contradicted > conflict_limit(&fit) {
                 "conflict"
             } else if fit.inliers < floor || !self.enough_support(&fit) {
                 "support"
@@ -1058,22 +962,10 @@ pub(super) struct Place {
     weak: usize,
 }
 
-/// How well an accepted frame fitted, compared with the frames before it.
-#[derive(Clone, Copy)]
-pub(super) struct Quality {
-    pub rmse: f32,
-    pub inliers: usize,
-    /// [`point_to_plane::agreement`]
-    pub agreement: f32,
-    /// How far the frame is from where the motion so far would have put it (mm, RMS over its
-    /// points).
-    pub stray: f32,
-}
-
 #[derive(Default)]
 pub(super) struct Returns {
     places: Vec<Place>,
-    /// The last accepted frames.
+    /// How well the last accepted frames fitted (mm, inliers).
     fits: Usual,
     /// Full fits that explained the last lost frame that had any, accepted or not. The scanner is
     /// still next to them on the next frame, and the stored views may not lead back there.
@@ -1097,40 +989,29 @@ impl Returns {
         !self.places.is_empty()
     }
 
-    pub(super) fn record(&mut self, fit: Quality) {
-        if !fit.rmse.is_finite() || fit.inliers == 0 {
+    pub(super) fn record(&mut self, rmse: f32, inliers: usize) {
+        if !rmse.is_finite() || inliers == 0 {
             return;
         }
         if self.fits.0.len() == SUPPORT_HISTORY {
             self.fits.0.pop_front();
         }
-        self.fits.0.push_back(fit);
+        self.fits.0.push_back((rmse, inliers));
     }
 
     /// Whether a fit is as good as those of the pass's last frames.
     pub(super) fn usual(&self, rmse: f32) -> bool {
         self.fits.known() && rmse <= self.fits.limit()
     }
-
-    pub(super) fn out_of_line(&self, fit: &Quality) -> bool {
-        self.fits.out_of_line(fit)
-    }
 }
 
 /// How the last accepted frames of the pass fitted.
-#[derive(Clone, Default)]
-struct Usual(VecDeque<Quality>);
+#[derive(Default)]
+struct Usual(VecDeque<(f32, usize)>);
 
 impl Usual {
     fn known(&self) -> bool {
         self.0.len() >= MIN_SUPPORT_HISTORY
-    }
-
-    /// Whether a fit is rougher than these frames and does not continue their motion. A sudden fast
-    /// turn smears the depth image, and every start then ends somewhere beside the true place. One
-    /// of the two alone is common: another distance or surface is rougher, and hands are uneven.
-    fn out_of_line(&self, fit: &Quality) -> bool {
-        self.known() && fit.rmse > self.limit() && fit.stray > self.most_stray()
     }
 
     // A three-sigma upper fence using robust historical scatter.
@@ -1139,61 +1020,16 @@ impl Usual {
         if !self.known() {
             return f32::INFINITY;
         }
-        let (median, sigma) = scatter(self.0.iter().map(|x| x.rmse).collect());
-        median + 3. * sigma.max(median / (2. * self.fewest() as f32).sqrt())
+        let mut values: Vec<f32> = self.0.iter().map(|x| x.0).collect();
+        let mid = values.len() / 2;
+        let median = *values.select_nth_unstable_by(mid, f32::total_cmp).1;
+        for v in &mut values {
+            *v = (*v - median).abs();
+        }
+        let sigma = 1.4826 * *values.select_nth_unstable_by(mid, f32::total_cmp).1;
+        let fewest = self.0.iter().map(|x| x.1).min().unwrap_or(1);
+        median + 3. * sigma.max(median / (2. * fewest as f32).sqrt())
     }
-
-    /// The same fence below the usual agreement.
-    fn least_agreement(&self) -> f32 {
-        let (median, sigma) = scatter(self.0.iter().map(|x| x.agreement).collect());
-        let n = self.fewest().clamp(1, SAMPLE) as f32;
-        median - 3. * sigma.max((median * (1. - median) / n).sqrt())
-    }
-
-    /// The same fence above the usual departure from a steady motion.
-    fn most_stray(&self) -> f32 {
-        let (median, sigma) = scatter(self.0.iter().map(|x| x.stray).collect());
-        median + 3. * sigma
-    }
-
-    fn fewest(&self) -> usize {
-        self.0.iter().map(|x| x.inliers).min().unwrap_or(1)
-    }
-}
-
-/// Set by a frame that is [`Usual::out_of_line`]: it may be in a wrong place, and what it and the
-/// next ones store would hold the pass there. They are stored all the same, because the scanner may
-/// just have moved on to a new side; but the surface from before has the last word on them.
-pub(super) struct Doubt {
-    before: PlaneTarget,
-    fits: Usual,
-    pose: Transform,
-    /// The first keyframe in doubt.
-    from: u64,
-    /// How many more frames are compared with the surface from before.
-    frames: usize,
-}
-
-/// How far apart two poses put a frame (mm, RMS over its points).
-fn apart(source: &[(Vec3, Vec3)], a: &Transform, b: &Transform) -> f32 {
-    let squares = source.iter().map(|(p, _)| {
-        a.transform_point3(*p)
-            .distance_squared(b.transform_point3(*p))
-    });
-    (squares.sum::<f32>() / source.len().max(1) as f32).sqrt()
-}
-
-/// Median and robust standard deviation.
-fn scatter(mut values: Vec<f32>) -> (f32, f32) {
-    let mid = values.len() / 2;
-    let median = *values.select_nth_unstable_by(mid, f32::total_cmp).1;
-    for v in &mut values {
-        *v = (*v - median).abs();
-    }
-    (
-        median,
-        1.4826 * *values.select_nth_unstable_by(mid, f32::total_cmp).1,
-    )
 }
 
 impl Tracker {
@@ -1356,8 +1192,7 @@ mod tests {
     #[test]
     fn conflict_budget_is_continuous_and_independent_of_inlier_ratio() {
         let t = Tracker::new();
-        let far = Transform::from_translation(Vec3::X * 100.);
-        let limit = |ms| t.return_conflict_limit(ms, 400, &Transform::default(), &far);
+        let limit = |ms| t.return_conflict_limit(ms, 400, false);
         assert!((limit(STALE_POSE_MS) - limit(STALE_POSE_MS + 1)).abs() < 0.001);
         assert!((limit(2 * STALE_POSE_MS) - 0.025).abs() < 1e-6);
         assert!(limit(STALE_POSE_MS + 500) > limit(2 * STALE_POSE_MS));
@@ -1688,25 +1523,6 @@ mod tests {
         assert!(!at(&starts(&t), 20.) && !t.every_side_known());
     }
 
-    #[test]
-    fn a_frame_is_doubted_only_if_it_is_rough_and_off_course() {
-        let fit = |rmse, stray| Quality {
-            rmse,
-            stray,
-            inliers: 800,
-            agreement: 0.95,
-        };
-        let mut returns = Returns::default();
-        for i in 0..MIN_SUPPORT_HISTORY {
-            assert!(!returns.out_of_line(&fit(0.9, 9.)), "too little to compare");
-            let even = i as f32 / MIN_SUPPORT_HISTORY as f32;
-            returns.record(fit(0.2 + 0.02 * even, 0.5 + 0.2 * even));
-        }
-        assert!(returns.out_of_line(&fit(0.4, 5.)));
-        assert!(!returns.out_of_line(&fit(0.4, 0.5)), "only rougher");
-        assert!(!returns.out_of_line(&fit(0.2, 5.)), "only off course");
-    }
-
     /// 55 of 100 points lie on known surface.
     #[test]
     fn a_low_relief_must_be_explained_clearly() {
@@ -1730,86 +1546,6 @@ mod tests {
         assert!(explained(&shape));
         shape.points.truncate(40);
         assert!(!explained(&shape), "too few to say anything");
-    }
-
-    /// The frame fits at the origin on the surface from before a doubt; it was found elsewhere on
-    /// the surface with what was stored since.
-    #[test]
-    fn the_surface_from_before_decides_only_where_it_is_clearly_better() {
-        let wave = |x: f32, z: f32| {
-            let y = 4. * (0.13 * x).sin() + 3. * (0.17 * z + 0.05 * x).cos();
-            Vec3::new(x, 250. + y, z)
-        };
-        let surface = |reach: i32| -> Vec<(Vec3, Vec3)> {
-            let at = |i: i32, j: i32| (2.5 * i as f32, 2.5 * j as f32);
-            let cells = (-reach..=reach).flat_map(|i| (-20..=20).map(move |j| at(i, j)));
-            cells
-                .map(|(x, z)| {
-                    let (u, v) = (
-                        wave(x + 0.1, z) - wave(x - 0.1, z),
-                        wave(x, z + 0.1) - wave(x, z - 0.1),
-                    );
-                    (wave(x, z), u.cross(v).normalize())
-                })
-                .collect()
-        };
-        let target = |points: &[(Vec3, Vec3)]| {
-            PlaneTarget::new(
-                points.iter().map(|p| p.0).collect(),
-                points.iter().map(|p| p.1).collect(),
-            )
-        };
-        let (known, mut frame) = (surface(30), surface(14));
-        for (i, (p, _)) in frame.iter_mut().enumerate() {
-            p.y += if i % 2 == 0 { 0.2 } else { -0.2 };
-        }
-        let taken_back = |at: Vec3, rmse: f32, before: &[(Vec3, Vec3)]| {
-            let mut t = Tracker::new();
-            t.registration_limit = 50;
-            for _ in 0..MIN_SUPPORT_HISTORY {
-                t.returns.record(Quality {
-                    rmse: 0.2,
-                    inliers: 800,
-                    agreement: 0.95,
-                    stray: 0.5,
-                });
-            }
-            t.doubt(target(before));
-            t.last_accepted = Some((0, Transform::default()));
-            // What the frames in doubt stored explains the frame where it was found.
-            let mut whole = before.to_vec();
-            whole.extend(frame.iter().map(|&(p, n)| (p + at, n)));
-            let found = AlignResult {
-                pose: Transform::from_translation(at),
-                inliers: frame.len(),
-                inlier_ratio: 1.,
-                rmse_mm: rmse,
-            };
-            t.refuted(&frame, &target(&whole), &found)
-                .map(|(fit, first)| {
-                    assert_eq!(first, t.next_keyframe_id);
-                    fit.pose.translation.length()
-                })
-        };
-        let off = Vec3::new(4., 12., 3.);
-        assert!(taken_back(off, 0.6, &known).is_some_and(|mm| mm < 0.2));
-        assert!(
-            taken_back(off, 0.2, &known).is_none(),
-            "as good as the frames before"
-        );
-        assert!(
-            taken_back(off, 0.22, &known).is_none(),
-            "hardly worse there"
-        );
-        assert!(
-            taken_back(Vec3::X * 0.5, 0.6, &known).is_none(),
-            "the same place, only rough"
-        );
-        let little: Vec<_> = known.iter().copied().filter(|(p, _)| p.x > 5.).collect();
-        assert!(
-            taken_back(off, 0.6, &little).is_none(),
-            "a side that the pass did not know"
-        );
     }
 
     #[test]
