@@ -1143,6 +1143,9 @@ pub struct ScanCraftApp {
     /// takes them (real ids count up from 1), so a late worker event of a map capture cannot end
     /// a later capture, and the project's own id count is not touched.
     next_map_capture_id: u32,
+    /// Whether the running capture is a marker map capture (set when it starts, read when it
+    /// finishes): its temporary pass keeps no pass, no capture record and no project generation.
+    capture_is_map: bool,
     /// Last check of the recording drive's free space and of dropped records while capturing.
     recording_check: Option<Instant>,
     recording_dropped_seen: u64,
@@ -1453,6 +1456,7 @@ impl ScanCraftApp {
             colour_geometry_version_override: None,
             reserved_pass: None,
             next_map_capture_id: u32::MAX,
+            capture_is_map: false,
             recording_check: None,
             capture_files_written: None,
             recording_dropped_seen: 0,
@@ -3250,6 +3254,9 @@ impl ScanCraftApp {
                         self.show_toast(format!("{name}: the accepted object is taken back, because new frames are coming in. Accept it again, or isolate the object, after the scan."));
                     }
                     self.active_pass = Some(id);
+                    // A marker map capture keeps no pass: its temporary pass takes no tracker
+                    // state and bumps no project generation when the capture finishes.
+                    self.capture_is_map = self.marker_maps.capturing();
                     self.auto_start = self.passes.iter().find(|p| p.id == id && scan_config.turntable_mode == scancraft_driver::TurntableMode::Auto)
                         .map(|p| (id, p.layer.clone(), p.keyframes.len(), p.rgb_keyframes.len()));
                     self.begin_view_follow();
@@ -6462,11 +6469,6 @@ impl ScanCraftApp {
         let mut locked = false;
         let visible_gen = self.next_generation + 1;
         let Some(pass) = self.passes.iter_mut().find(|p| p.id == id) else { return true };
-        // A marker map capture's temporary pass keeps no capture record and no project
-        // generation: the capture adds nothing to the project.
-        if pass.meta.capture.is_none() {
-            return true;
-        }
         if let Ok(tracker) = pass.tracker.try_lock() {
             locked = true;
             let points = tracker.fused_points();
@@ -6593,9 +6595,9 @@ impl ScanCraftApp {
         self.tracking = None;
         let finished = self.active_pass.take();
         self.active_segment = None;
-        // A marker map capture's temporary pass keeps no capture record: the capture adds nothing
-        // to the project, so it bumps no project generation either.
-        let map_capture = finished.is_some_and(|id| self.passes.iter().any(|p| p.id == id && p.meta.capture.is_none()));
+        // A marker map capture keeps no pass: the capture adds nothing to the project, so it
+        // bumps no project generation either.
+        let map_capture = std::mem::take(&mut self.capture_is_map);
         self.end_capture_record(finished);
         // Updates still in flight were dropped with the channel: take the pass's model and frame
         // list from its tracker so the two agree. A worker that still runs logs one more frame
@@ -6604,7 +6606,11 @@ impl ScanCraftApp {
         // The worker can exit during this snapshot.
         let draining = finished.is_some_and(|id| self.scan_workers.running(id) > 0);
         if let Some(id) = finished {
-            self.take_tracker_state(id, !draining);
+            // A marker map capture's temporary pass takes no tracker state: its layer stays
+            // empty, so the pass is dropped below, and no generation is bumped for it.
+            if !map_capture {
+                self.take_tracker_state(id, !draining);
+            }
             if let Some(pass) = self.passes.iter_mut().find(|p| p.id == id) {
                 use scancraft_driver::TurntableMode;
                 if pass.meta.scan_config.turntable_mode == TurntableMode::Auto {
