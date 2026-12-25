@@ -1328,6 +1328,11 @@ mod tests {
             "stopped for the pause, or not"
         );
         assert!(refused(270., 36) && refused(-60., 36));
+        // However long the pause, it may have gone on for a while only, not to the next side.
+        t.paused_ms = 66_000;
+        let refused = |deg: f32, s: u64| t.turned_unlike_platter(&at(14.5 + deg), 2900 + s * 1000);
+        assert!(!refused(60., 72) && !refused(0., 72));
+        assert!(refused(120., 72) && refused(200., 72));
         t.set_turntable_turn_limit(false);
         assert!(
             !t.turned_unlike_platter(&at(134.5), 8900),

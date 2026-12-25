@@ -823,3 +823,41 @@ fn like_sides_stand_against_each_other_after_a_pause() {
         }
     }
 }
+
+/// Continue Pass on a turntable takes an almost round jar where it fits best, not where a frame that
+/// was started a few degrees off stops.
+#[test]
+fn continue_pass_takes_the_better_place_beside_the_first_fit() {
+    let scene = post(|a| 32. + 0.35 * (3. * a).sin() + 0.25 * (7. * a).cos());
+    let target = PlaneTarget::new(scene.iter().map(|p| p.0).collect(), scene.iter().map(|p| p.1).collect());
+    for table in [true, false] {
+        let mut left = 0f32;
+        for (side, off) in [(0f32, 6f32), (50., -6.), (130., 6.), (210., -6.), (300., 6.)] {
+            let (cloud, _) = view(&scene, &turned(side), 7, 0.15);
+            let oriented = cloud.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal)));
+            let source: Vec<_> = VoxelMap::from_points(2.5, oriented).surfels().iter().map(|s| (s.position, s.normal)).collect();
+            let mut tracker = Tracker::new();
+            tracker.set_turntable_turn_limit(table);
+            let mut step = || tracker.locate_step(&source, &target, None, vec![(turned(side + off), true)], 1);
+            assert!(matches!(step(), Located::Candidate(..)), "{side}");
+            let Located::Lock(fit, _) = step() else { panic!("{side}: not locked") };
+            left = left.max(fit.pose.rotation.angle_between(turned(side).rotation).to_degrees());
+        }
+        assert!(if table { left < 1. } else { left > 3. }, "table {table}: {left} degrees off");
+    }
+}
+
+/// The platter was stopped with the capture. Something small was put beside the part meanwhile, and
+/// the frames are a little noisier than before: on a turntable the likelier cause is still that
+/// thing, not another side of the part.
+#[test]
+fn a_thing_put_on_a_stopped_platter_does_not_keep_the_pass_lost() {
+    let mut pass = Pass::new(true);
+    pass.noise = 1.;
+    let path = |ms: u64| compose(&turned(ms.min(1950) as f32 * 0.005), &at_x(35.));
+    pass.track(&desk(0.), 0, 2000, path);
+    pass.tracker.note_pause();
+    pass.noise = 1.25;
+    let found = pass.found(&desk(20.), 7000, 50, 5, path);
+    assert!(found.is_some_and(|(_, mm, deg)| mm < 1. && deg < 1.), "{found:?} {}", pass.reason());
+}
