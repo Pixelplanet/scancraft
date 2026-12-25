@@ -855,7 +855,14 @@ impl Tracker {
             (true, true) => RETURN_PLACES.1,
         };
         // One place with the whole frame: whether it passes every check, else why not.
-        let check = |fit: AlignResult, stable: bool, any_turn: bool| {
+        let worth_a_look = |fit: &AlignResult| self.enough_support(fit) && fit.rmse_mm <= noise;
+        let judge = |start: &Transform, any_turn: bool| {
+            let mut fit = settled(source, *start);
+            // Handheld the full fit passes every check by itself, wherever the sparse one stopped.
+            let stable = anywhere || self.same_fit(start, &fit.pose);
+            if worth_a_look(&fit) {
+                fit = self.beside(source, target, fit, scale);
+            }
             let conflict = conflict_at(&fit.pose);
             let contradicted = conflict.max(seen_through(&fit.pose));
             let floor = if large_pose_step(&last, &fit.pose) {
@@ -892,18 +899,6 @@ impl Tracker {
                 score: evidence(&agreeing, contradicted, scale),
             };
             (place, contradicted, reason)
-        };
-        // Handheld the full fit passes every check by itself, wherever the sparse one stopped.
-        let stable =
-            |start: &Transform, fit: &AlignResult| anywhere || self.same_fit(start, &fit.pose);
-        let worth_a_look = |fit: &AlignResult| self.enough_support(fit) && fit.rmse_mm <= noise;
-        let judge = |start: &Transform, any_turn: bool| {
-            let mut fit = settled(source, *start);
-            let stable = stable(start, &fit);
-            if worth_a_look(&fit) {
-                fit = self.beside(source, target, fit, scale);
-            }
-            check(fit, stable, any_turn)
         };
         let mut refined: Vec<Transform> = Vec::new();
         for (_, sparse) in &fits {
@@ -944,63 +939,43 @@ impl Tracker {
                 0.2 * self.config.slow_translation_mm,
                 0.2 * self.config.slow_rotation_rad,
             );
-            let mut done: Vec<Transform> = refined
+            let done: Vec<Transform> = refined
                 .iter()
                 .zip(&judged)
                 .filter(|(_, (.., reason))| *reason != "turn")
                 .map(|(p, _)| *p)
                 .collect();
-            let mut fresh = |starts: Vec<Transform>| {
-                let from = done.len();
-                for start in starts {
-                    if !done.iter().any(|p| {
-                        p.translation.distance(start.translation) <= mm
-                            && p.rotation.angle_between(start.rotation) <= rad
-                    }) {
-                        done.push(start);
-                    }
+            search.screened = true;
+            let screened =
+                self.screen(source, target, Some(depth), &views, self.returns.screened);
+            let mut starts: Vec<Transform> = Vec::new();
+            for start in screened.into_iter().chain(known) {
+                if !done.iter().chain(&starts).any(|p| {
+                    p.translation.distance(start.translation) <= mm
+                        && p.rotation.angle_between(start.rotation) <= rad
+                }) {
+                    starts.push(start);
                 }
-                done[from..].to_vec()
-            };
-            let screen =
-                || self.screen(source, target, Some(depth), &views, self.returns.screened);
-            if search.any_turn {
-                search.screened = true;
-                let starts = fresh(screen().into_iter().chain(known).collect());
-                let judged: Vec<_> = starts.par_iter().map(|p| judge(p, true)).collect();
-                let fitting = judged.into_iter().filter(|(.., reason)| reason.is_empty());
-                search.places.extend(fitting.map(|(place, ..)| place));
-            } else {
-                // During a pause the user can turn the platter by hand. Its rate then no longer
-                // decides between places that fit alike. It decides which of them can be taken: the
-                // side in view may be one that the pass has not seen.
-                let unlike = |pose: &Transform| self.turned_unlike_platter(pose, now);
-                let rival = |start: &Transform| {
-                    let fit = settled(source, *start);
-                    if !unlike(&fit.pose) {
-                        return None;
-                    }
-                    let stable = stable(start, &fit);
-                    let against = |fit: AlignResult| {
-                        let (place, _, reason) = check(fit, stable, true);
-                        let alike = best.is_some_and(|b| b - place.score <= search.margin);
-                        (reason.is_empty() && alike && unlike(&fit.pose)).then_some(place)
-                    };
-                    against(fit).or_else(|| {
-                        let look = worth_a_look(&fit);
-                        look.then(|| against(self.beside(source, target, fit, scale)))?
-                    })
-                };
-                // The one of the last frames first: while it fits, no other one is needed.
-                let starts = fresh(known.filter(unlike).collect());
-                let mut found = starts.par_iter().find_map_first(rival);
-                let screened = found.is_none();
-                if screened {
-                    found = fresh(screen()).par_iter().find_map_first(rival);
-                }
-                search.screened = screened;
-                search.rivals.extend(found);
             }
+            let judged: Vec<_> = starts.par_iter().map(|p| judge(p, true)).collect();
+            for (place, _, reason) in judged {
+                // During a pause the user can turn the platter by hand. Its rate then no longer
+                // decides between places that fit alike. It still decides which of them can be
+                // taken: the side in view may be one that the pass has not seen.
+                let unlike = self.turned_unlike_platter(&place.result.pose, now);
+                if !reason.is_empty() {
+                    continue;
+                } else if search.any_turn || (stale && !unlike) {
+                    search.places.push(place);
+                } else if unlike {
+                    search.rivals.push(place);
+                }
+            }
+            let best = search.places.iter().map(|p| p.score).reduce(f32::max);
+            let margin = search.margin;
+            search
+                .rivals
+                .retain(|p| best.is_some_and(|b| b - p.score <= margin));
         }
         // Without a second frame to wait for, a rival decides at once.
         if let (false, Some(&rival)) = (stale, search.rivals.first()) {

@@ -749,11 +749,12 @@ fn a_clock_that_goes_back_during_a_loss_forgets_the_places() {
 
 /// A pass whose stored views are tried in three groups. During a pause the platter was turned by
 /// hand to the side that looks like the last one, or it only stood still. Only the views of one of
-/// the groups lead to that other side.
+/// the groups lead to that other side. After five seconds the platter's rate excludes it, after
+/// twelve it does not.
 #[test]
 fn a_side_that_only_some_frames_look_at_stays_in_question() {
     for (alike, scene) in [(true, post(|a| twin(a) + 0.02 * (a - 1.).cos())), (false, post(uneven))] {
-        for group in 0..3u64 {
+        for (group, paused) in [(0u64, 5000u64), (1, 5000), (2, 5000), (0, 12_000), (1, 12_000), (2, 12_000)] {
             let mut pass = Pass::new(true);
             pass.track(&scene, 0, 2000, turning);
             for deg in (0..360).step_by(10) {
@@ -774,12 +775,13 @@ fn a_side_that_only_some_frames_look_at_stays_in_question() {
             assert_eq!(Tracker::screening_frames(pass.tracker.view_starts(&[(CENTRE, Vec3::Y)]).len()), 3);
             pass.tracker.note_pause();
             let from = if alike { 199.5 } else { 19.5 };
-            let found = pass.found(&scene, 6950, 50, 12, |ms| turned(from + (ms - 6950) as f32 * 0.01));
+            let start = 1950 + paused;
+            let found = pass.found(&scene, start, 50, 12, |ms| turned(from + (ms - start) as f32 * 0.01));
+            let what = format!("group {group}, {paused} ms: {found:?} {}", pass.reason());
             if alike {
-                assert!(found.is_none(), "group {group}: {found:?}");
-                assert_eq!(pass.reason(), "ambiguous", "group {group}");
+                assert!(found.is_none() && pass.reason() == "ambiguous", "{what}");
             } else {
-                assert!(found.is_some_and(|(i, mm, deg)| i >= 2 && mm < 5. && deg < 1.), "group {group}: {found:?} {}", pass.reason());
+                assert!(found.is_some_and(|(i, mm, deg)| i >= 2 && mm < 5. && deg < 1.), "{what}");
             }
         }
     }
