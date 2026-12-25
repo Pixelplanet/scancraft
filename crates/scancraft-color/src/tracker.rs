@@ -729,7 +729,10 @@ impl ColorTracker {
         if at_found < REPEAT_LEAST || (at_found as f32) < REPEAT_FOUND_SHARE * moved.len() as f32 {
             return None;
         }
-        // Candidate other places: the led pose, and turns of the found pose about the axis.
+        // Candidate other places: the led pose, turns of the found pose about the axis, and the
+        // keyframe self-test's repeat step ([`repeat_distance`]) composed to both sides of the
+        // found pose: a print that repeats itself fits a pose one repeat away just as well, and
+        // that step can be far more than the small axis turns reach.
         let mut starts: Vec<Transform> = Vec::new();
         if let Some(led) = led.filter(|led| apart(led) >= REPEAT_MM) {
             starts.push(*led);
@@ -739,6 +742,17 @@ impl ColorTracker {
             for &mm in REPEAT_NEAR_MM.iter().filter(|&&mm| mm != 0.0) {
                 let turn = Quat::from_axis_angle(axis, mm / arm.max(10.0));
                 starts.push(Transform::from_rotation_translation(turn * found.rotation, at + turn * (found.translation - at)));
+            }
+        }
+        for step in self.keyframes.iter().filter_map(|k| k.repeat_mm) {
+            // The self-test's step is a chord length, mm: as a turn about the axis it is
+            // mm / arm, to both sides of the found pose.
+            if let Some((axis, at)) = self.turn_axis() {
+                let arm = mean(&|p| axis.cross(found.transform_point3(p) - at).length()).max(10.0);
+                for side in [1.0, -1.0] {
+                    let turn = Quat::from_axis_angle(axis, side * step / arm);
+                    starts.push(Transform::from_rotation_translation(turn * found.rotation, at + turn * (found.translation - at)));
+                }
             }
         }
         let tol = self.config.inlier_px / camera.intrinsics.fx;
