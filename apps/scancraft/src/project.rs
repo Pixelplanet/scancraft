@@ -80,9 +80,9 @@ impl AlignMethod {
 /// Why an accepted placement is a guess rather than a confident result: the search found
 /// another placement that fits almost as well, or an alternative to the best placement was
 /// accepted (for the pass, or for a pass it was placed through). The pass's verdict is then never
-/// Good, and the pass shows in the warning colour until the user decides: Point Pairs, an Align
-/// Pass result that is not ambiguous, or Make Reference. Refining keeps it (refining does not
-/// decide between symmetric placements).
+/// Good, and the pass shows in the warning colour until the user decides: Point Pairs, or an Align
+/// Pass result that is not ambiguous. Make Reference moves the doubt to the old reference, and
+/// refining keeps it (refining does not decide between symmetric placements).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlacementDoubt {
     /// With the best placement accepted: the strongest rival's score over the best's (0.7 and up
@@ -104,7 +104,8 @@ pub struct PlacementDoubt {
     /// that hangs on such a one). Never a confident result.
     pub contested: bool,
     /// The pair of scans that placed the pass was itself not sure of the pose (its verdict was
-    /// Uncertain), or the pass hangs on one that was. Never a confident result.
+    /// Uncertain; the library counts the pass's own pair only, not the edges above it). Never a
+    /// confident result.
     pub uncertain_pair: bool,
 }
 
