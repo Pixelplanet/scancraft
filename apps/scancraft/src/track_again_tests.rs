@@ -1693,6 +1693,34 @@ fn track_again_waiting_result_is_not_lost_on_any_way_out() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Seen on Windows (2026-12-25): with a result waiting, the quit question said what "Quit Without
+/// Saving" deletes while its red button was Discard Result. The recordings are named by the
+/// question that has the button that deletes them.
+#[test]
+fn a_question_names_only_the_button_it_has() {
+    let dir = temp_dir("again-raw-note");
+    let mut app = recording_app_motion(&dir, MockMotion::default());
+    let id = capture_pass(&mut app, plain(TrackingMode::Feature, TurntableMode::HandheldFreeform), 20);
+    recorded(&app, id);
+    saved(&mut app, &dir.join("Bracket"));
+    track(&mut app, id);
+    app.project.raw_not_in_bundle = true;
+    assert!(app.track_again_waits() && app.dirty());
+
+    app.close_prompt = Some(ClosePrompt::Quit);
+    let (message, _) = app.quit_question();
+    assert!(message.contains("Track Again") && !message.contains("Quit Without Saving"), "{message}");
+    assert!(!app.close_question().0.contains("Discard deletes"), "{}", app.close_question().0);
+
+    // Discard Result gives up the result only; the question asked again names the recordings.
+    app.discard_results_and_quit();
+    assert!(!app.track_again_waits() && !app.close_window);
+    assert_eq!(app.close_prompt, Some(ClosePrompt::Quit));
+    let (message, _) = app.quit_question();
+    assert!(message.contains("Quit Without Saving deletes raw scan recordings"), "{message}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// TA-6 (2026-12-24 review): a changed Near or Far used to apply to every session, so moving Near
 /// also replaced a later session's own Far. Now only the limit the user moved is overridden, per
 /// session, and the card says when the sessions were recorded at different limits.

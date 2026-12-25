@@ -519,7 +519,7 @@ impl ScanCraftApp {
             .then(|| " A Track Again result is waiting: closing drops it.")
             .unwrap_or_default();
         if self.emptied() {
-            let deletes = raw.map(|n| format!(" Discard Changes deletes its {n}.")).unwrap_or_default();
+            let deletes = raw.filter(|_| !self.track_again_waits()).map(|n| format!(" Discard Changes deletes its {n}.")).unwrap_or_default();
             return (format!("{name} has no scans left, so there is nothing to save{}.{again}{deletes}", self.way_back()), None);
         }
         if self.track_again_waits() && !self.dirty() {
@@ -530,7 +530,9 @@ impl ScanCraftApp {
                 None,
             );
         }
-        let raw = raw.map(|n| format!(", among them {n}, which Discard deletes")).unwrap_or_default();
+        // While a result waits the red button is Discard Result, which deletes no recording.
+        let deletes = if self.track_again_waits() { "" } else { ", which Discard deletes" };
+        let raw = raw.map(|n| format!(", among them {n}{deletes}")).unwrap_or_default();
         (format!("{name} has unsaved changes{raw}.{again} Save them before closing?"), Some(if self.project.path.is_some() || self.project.named { "Save" } else { "Save As…" }))
     }
 
@@ -581,7 +583,11 @@ impl ScanCraftApp {
             };
             message = if message.is_empty() { sentence } else { format!("{message} {sentence}") };
         }
-        message += self.quit_raw_note().unwrap_or_default();
+        // While a result waits the red button is Discard Result, which deletes no recording: it
+        // asks again about what is unsaved, and that question names the recordings.
+        if waiting == 0 {
+            message += self.quit_raw_note().unwrap_or_default();
+        }
         (message, (!savable.is_empty()).then_some("Save All"))
     }
 

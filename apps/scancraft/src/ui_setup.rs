@@ -1289,14 +1289,15 @@ fn setup_footer(app: &ScanCraftApp, ui: &mut egui::Ui, can_start: bool, why_not:
         }
     }
 
-    let mut y = rect.top() + t.space_8;
+    // Beside the buttons the text is centred on their line; stacked, it stands above them.
+    let mut y = if stacked { rect.top() + t.space_8 } else { rect.center().y - text_h / 2.0 };
     let gh = galley.size().y;
     ui.painter().galley(pos2(text_x, y), galley, t.form_ink);
     y += gh + t.space_2;
     if let Some(g) = status_g {
         ui.painter().galley(pos2(text_x, y), g, t.form_primary);
     }
-    let button_rect = Rect::from_min_size(pos2(rect.right() - buttons_w - t.space_12, btn_row_center_y - t.form_footer_height / 2.0), vec2(buttons_w, t.form_footer_height));
+    let button_rect = Rect::from_min_size(pos2(rect.right() - buttons_w - t.space_12, btn_row_center_y - t.form_button_height / 2.0), vec2(buttons_w, t.form_button_height));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(button_rect));
     match kit::action_row(&mut child, &actions).choice {
         Some(kit::Choice::Primary) => out = FooterAction::Start,
@@ -1616,6 +1617,36 @@ mod tests {
             before.top(),
             after.top()
         );
+        app.disconnect();
+    }
+
+    /// Seen on Windows (2026-12-25): Close and Start Capture stood 10 pt above Reset to Defaults.
+    #[test]
+    fn the_wide_footer_has_its_buttons_and_summary_on_one_line() {
+        fn texts(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()))),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let mut app = connected_pop4_app();
+        app.open_setup();
+        let ctx = ctx();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1440.0, 900.0));
+        let mut found = Vec::new();
+        for _ in 0..3 {
+            found.clear();
+            let out = crate::test_frame::run_ui(&ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                scan_setup_modal(&mut app, ui.ctx());
+            });
+            out.shapes.iter().for_each(|c| texts(&c.shape, &mut found));
+        }
+        let middle = |label: &str| found.iter().rev().find(|(t, _)| t.starts_with(label)).unwrap_or_else(|| panic!("{label} is not drawn")).1.center().y;
+        let start = middle("Start Capture");
+        for label in ["Close", "Reset to Defaults", "SETUP"] {
+            assert!((middle(label) - start).abs() <= 1.5, "{label} at {}, Start Capture at {start}", middle(label));
+        }
         app.disconnect();
     }
 

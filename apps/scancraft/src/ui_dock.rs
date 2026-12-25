@@ -198,7 +198,10 @@ fn scan_live(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         reason(ui, &format!("Capturing the marker map · {n} markers in {frames} frames · Stop refines and saves it"), t.accent);
     }
     if let Some(s) = &app.tracking {
-        line(ui, format!("Tracking {:?} · {:.2} mm RMS", s.state, s.rmse_mm), t.text_dim, false);
+        // The status bar's words; the fit only when a frame was placed.
+        let (_, state) = crate::ui_shell::tracking_status_line(app, &t);
+        let fit = if s.rmse_mm > 0.0 { format!(" · {:.2} mm RMS", s.rmse_mm) } else { String::new() };
+        line(ui, format!("{state}{fit}"), t.text_dim, false);
     }
     if let Some((text, warn)) = live_mask_state(app) {
         reason(ui, &text, if warn { t.warning } else { t.text_dim });

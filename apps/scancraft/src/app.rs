@@ -9352,6 +9352,29 @@ pub(crate) mod tests {
         shape_texts(&out).join(" | ")
     }
 
+    /// Seen on Windows (2026-12-25): the ribbon read "Tracking Tracking · 0.06 mm RMS" and, before
+    /// the first frame, "Tracking Idle · 0.00 mm RMS". It has the status bar's words now, and a fit
+    /// only when a frame was placed.
+    #[test]
+    fn the_dock_words_the_tracking_as_the_status_bar_does() {
+        use scancraft_slam::{TrackingState, TrackingStatus};
+        let (mut app, ctx) = camera_view_app();
+        app.stage = Stage::Scan;
+        app.capture = Capture::Running;
+        let mut line = |state, rmse_mm| {
+            app.tracking = Some(TrackingStatus { rmse_mm, ..tracking_status(state) });
+            let (_, bar) = crate::ui_shell::tracking_status_line(&app, &scancraft_ui::Tokens::get());
+            (bar, dock_text_in(&mut app, &ctx, 900.0, 120.0))
+        };
+        for state in [TrackingState::Tracking, TrackingState::Slow, TrackingState::Lost] {
+            let (bar, dock) = line(state, 0.06);
+            assert!(dock.contains(&format!("{bar} · 0.06 mm RMS")), "{state:?}: {bar:?} not in {dock:?}");
+        }
+        let (bar, dock) = line(TrackingState::Idle, 0.0);
+        assert!(dock.contains(&bar) && !dock.contains("mm RMS"), "{dock:?}");
+        app.capture = Capture::Idle;
+    }
+
     #[test]
     fn the_dock_keeps_every_reason_reachable_at_its_least_width() {
         // Review finding: the dock clips at its fixed height. Everything it has to say is laid
