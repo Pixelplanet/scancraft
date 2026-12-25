@@ -281,6 +281,7 @@ impl ScanCraftApp {
     /// Switches to tab `i`.
     pub fn switch_tab(&mut self, i: usize) {
         if self.tabs_blocked().is_none() {
+            self.end_save_all();
             self.show_tab(i);
         }
     }
@@ -389,6 +390,7 @@ impl ScanCraftApp {
     /// project stays as it is in its own tab.
     pub fn new_tab(&mut self) {
         if self.tabs_blocked().is_none() {
+            self.end_save_all();
             self.add_empty_tab();
         }
     }
@@ -417,6 +419,7 @@ impl ScanCraftApp {
         if i >= self.tabs.len() || self.tabs_blocked().is_some() {
             return;
         }
+        self.end_save_all();
         if i != self.active_tab {
             self.switch_tab(i);
         }
@@ -431,6 +434,7 @@ impl ScanCraftApp {
     /// Closing the last tab leaves one empty project. The project's lock is released and a
     /// bundle's working folder removed (unsaved changes in it are lost: the caller asked first).
     pub fn close_active_tab(&mut self) {
+        self.end_save_all();
         self.close_prompt = None;
         self.pending_close = false;
         let closing = self.project.name.clone();
@@ -723,6 +727,15 @@ impl ScanCraftApp {
         }
     }
 
+    /// Ends a Save All that is waiting (for the Save card or the next tab): the user did
+    /// something else — opened, added, switched or closed a tab — so the quit is off. It says
+    /// nothing and the tabs stay as they are.
+    pub(super) fn end_save_all(&mut self) {
+        if self.save_all_queue.take().is_some() {
+            self.quit_confirmed = false;
+        }
+    }
+
     /// Saves the next project of the Save All queue, or quits when none is left. A project that
     /// was asked to open meanwhile (a double-click, a drop) stops the quit: it opens instead, and
     /// the user quits again when ready.
@@ -730,6 +743,12 @@ impl ScanCraftApp {
         let Some(queue) = self.save_all_queue.as_mut() else { return };
         let Some(i) = queue.pop_front() else {
             self.save_all_queue = None;
+            // The window closes by itself only while nothing unsaved is left in any tab,
+            // whatever led here: ask again about what is still unsaved.
+            if self.any_dirty() {
+                self.close_prompt = Some(ClosePrompt::Quit);
+                return;
+            }
             if !self.pending_open.is_empty() {
                 self.quit_confirmed = false;
                 self.say(Tone::Warning, "Saved everything; not quitting, since a project was opened meanwhile");

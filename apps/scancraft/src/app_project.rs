@@ -2649,6 +2649,9 @@ impl ScanCraftApp {
 
     /// Opens (or recovers) a project now, or once the running operation has finished.
     pub fn request_open(&mut self, request: OpenRequest) {
+        // A project opened (or asked to open) while Save All waits ends the quit: the user did
+        // something else. It says nothing and the tabs stay as they are.
+        self.end_save_all();
         if self.can_edit() && self.tabs_held().is_none() && self.pending_open.is_empty() {
             match request {
                 OpenRequest::Path(p) => self.open_project(p),

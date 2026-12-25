@@ -179,3 +179,86 @@ fn a_cancelled_card_save_leaves_no_mark_on_the_next_direct_save() {
     assert_eq!(app.prefs.last_save_bundle, Some(true), "the form is kept too: {}", app.status);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------- finding 2: a waiting Save All
+
+/// The finding's case: Save All waits on the Save card, a project is opened meanwhile, and a
+/// later save of that project must not finish the abandoned quit and lose the unsaved tab.
+#[test]
+fn a_save_all_waiting_on_the_card_ends_when_a_project_is_opened() {
+    let make_app: fn() -> ScanCraftApp = app;
+    let dir = temp_dir("review-f2a");
+    let d1 = dir.join("one");
+    let d2 = dir.join("two");
+    let d3 = dir.join("three");
+    let mut app = make_app();
+    app.prefs.last_save_folder = Some(d2.clone());
+    // Tab 0: dirty, never saved, no name. Tab 1: dirty, saved at d1/B.
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    app.new_tab();
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    app.save_project(d1.join("B"));
+    finish_job(&mut app);
+    add_fixed_pass(&mut app, 2, table_and_block(), Transform::default());
+    app.switch_tab(0);
+    // Quit → Save All: the card opens for tab 0, tab 1 waits in the queue.
+    app.save_all_then_quit();
+    assert_eq!(app.tool, Some(Tool::SaveProject), "{}", app.status);
+    assert!(app.save_all_queue.is_some(), "tab 1 waits in the queue");
+    // While the card waits, another project C is opened (a drop or a double-click).
+    let mut maker = make_app();
+    add_fixed_pass(&mut maker, 1, table_and_block(), Transform::default());
+    maker.save_project(d3.join("C"));
+    finish_job(&mut maker);
+    release(&mut maker);
+    app.request_open(crate::storage::OpenRequest::Path(d3.join("C")));
+    finish_job(&mut app);
+    app.poll_jobs();
+    assert_eq!(app.tabs.len(), 3, "C opened in its own tab: {}", app.status);
+    // The user edits C and saves it.
+    add_fixed_pass(&mut app, 9, table_and_block(), Transform::default());
+    let path = app.project.path.clone().unwrap();
+    app.save_project(path);
+    finish_job(&mut app);
+    app.poll_jobs();
+    // The window must not close by itself; the waiting Save All ended when C was opened.
+    assert!(!app.close_window && !app.quit_confirmed, "no quit from a stale Save All: {}", app.status);
+    assert!(app.save_all_queue.is_none(), "the waiting Save All ended");
+    assert!(app.tab_labels()[0].dirty && app.tab_labels()[0].path.is_none(), "tab 0 keeps its unsaved work");
+    assert!(app.tab_labels()[1].dirty, "tab 1 stays as it was");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A waiting Save All also ends (silently) when the user switches or adds a tab.
+#[test]
+fn a_waiting_save_all_ends_when_the_user_switches_or_adds_a_tab() {
+    let make_app: fn() -> ScanCraftApp = app;
+    let dir = temp_dir("review-f2b");
+    // Switching tabs.
+    let mut app = make_app();
+    app.prefs.last_save_folder = Some(dir.join("default"));
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    app.new_tab();
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    app.switch_tab(0);
+    app.save_all_then_quit();
+    assert_eq!(app.tool, Some(Tool::SaveProject), "{}", app.status);
+    assert!(app.save_all_queue.is_some());
+    app.switch_tab(1);
+    assert!(app.save_all_queue.is_none(), "the switch ends the waiting Save All");
+    assert!(!app.close_window && !app.quit_confirmed, "no quit: {}", app.status);
+    // Adding a tab.
+    let mut app = make_app();
+    app.prefs.last_save_folder = Some(dir.join("default"));
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    app.new_tab();
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    app.switch_tab(0);
+    app.save_all_then_quit();
+    assert_eq!(app.tool, Some(Tool::SaveProject), "{}", app.status);
+    assert!(app.save_all_queue.is_some());
+    app.new_tab();
+    assert!(app.save_all_queue.is_none(), "the new tab ends the waiting Save All");
+    assert!(!app.close_window && !app.quit_confirmed, "no quit: {}", app.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -17165,7 +17165,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn save_all_saves_every_tab_even_when_an_open_arrives_meanwhile() {
+    fn an_open_arriving_during_save_all_ends_the_quit_and_leaves_the_rest() {
         let dir = temp_dir("save-all-open");
         let (a, b, c) = (dir.join("A"), dir.join("B"), dir.join("C"));
         let mut maker = app();
@@ -17185,17 +17185,19 @@ pub(crate) mod tests {
         }
         assert_eq!(app.dirty_names().len(), 2);
         app.save_all_then_quit();
-        // A double-click on C while the first save runs.
+        // A double-click on C while the first save runs: the user did something else, so the
+        // waiting Save All ends (silently); C still opens once the save is done.
         app.request_open(crate::storage::OpenRequest::Path(c.clone()));
+        assert!(app.save_all_queue.is_none(), "the open ends the waiting Save All");
         for _ in 0..4 {
             finish_job(&mut app);
             app.poll_jobs();
         }
         finish_job(&mut app);
-        assert!(!app.any_dirty(), "both tabs saved: {}", app.status);
-        assert_eq!(scancraft_io::project::load_project(&b).unwrap().0.passes.len(), 2);
-        assert_eq!(scancraft_io::project::load_project(&a).unwrap().0.passes.len(), 2);
-        assert!(!app.close_window && !app.quit_confirmed, "the quit stops for the project that was opened");
+        assert_eq!(scancraft_io::project::load_project(&a).unwrap().0.passes.len(), 2, "A was being saved: {}", app.status);
+        assert!(app.tab_labels()[1].dirty, "B stays as it was, unsaved");
+        assert_eq!(scancraft_io::project::load_project(&b).unwrap().0.passes.len(), 1, "B keeps its earlier save");
+        assert!(!app.close_window && !app.quit_confirmed, "no quit from the ended Save All");
         assert_eq!(app.tabs.len(), 3, "C opened: {}", app.status);
         app.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
