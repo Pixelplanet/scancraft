@@ -40,7 +40,7 @@ and pass 4 below pass 2; pass 3 is on an off-path branch. The test checks the re
 parents, the unchanged wrong pose, contested passes 1, 2 and 4, and uncontested passes 0 and 3.
 It also checks that passes 1 and 3 remain right.
 
-Failed before on pristine `graph.rs` (the test file alone was copied to the pristine worktree):
+Failed before with pristine `graph.rs` and the new test file in the pristine worktree:
 
 ```text
 cd /home/agent/workspace/scancraft-before
@@ -105,8 +105,9 @@ the two inheritance assertions pass. The temporary comment-out is not in the com
 
 ## 3. Measurements
 
-The before side is pristine base `5c2b4513` in `/home/agent/workspace/scancraft-before`; the after
-side is this branch. Both use the same `examples/align_all_scenes.rs` harness. Truth classes are
+The before side is base `5c2b4513` in `/home/agent/workspace/scancraft-before`, with pristine
+production sources and only the measurement files added; the after side is this branch. Both use
+the same `examples/align_all_scenes.rs` harness. Truth classes are
 `right` at rotation <= 0.5 deg and RMS <= 1.2 mm, `wrong` at rotation > 2 deg or RMS > 3 mm, and
 `mid` otherwise. `Good` is the harness's replica of the app's shown verdict from `pass_qualities`
 plus ambiguous, contested, uncertain and wall-guess signals. It omits the app's weak re-fit flag.
@@ -139,7 +140,23 @@ of the equal-evidence fault and fix.
 
 ### Further 24-scene sample
 
-PENDING_SAMPLE
+The final sample uses seeds 1101 through 1124, six scenes in each of the four families, reference
+0, and a deterministic maximum of 1000 points per pass. It has 72 non-reference rows, 18 per
+family. Both sides exited 0. An earlier 3000-point inside-reference attempt was stopped before it
+produced output because one probe took 89 s; it is not included in these numbers.
+
+| class | before Good | before not Good | after Good | after not Good |
+| --- | ---: | ---: | ---: | ---: |
+| right | 9 | 18 | 9 | 18 |
+| wrong | 0 | 15 | 0 | 15 |
+| not placed | 0 | 27 | 0 | 27 |
+| mid (extra class) | 0 | 3 | 0 | 3 |
+
+Every scene/reference/pass key has the same rotation, RMS, class and shown verdict on both sides.
+Three rows gain only a `contested` flag: `plate_1123` ref 0 passes 1, 2 and 3. They were already
+not Good through `ambiguous` and, for passes 1 and 2, `wall-guess`, so no shown verdict changes.
+No right placement loses its Good, and no wrong-and-Good placement is caught in this sample. The
+18 right/not-Good rows are present before the fix too; they are not new costs.
 
 ### Real test sets
 
@@ -148,12 +165,16 @@ real marker and pose output, not skipped-test placeholders. Before runs all exit
 
 | test | before result | after result |
 | --- | --- | --- |
-| `real_data` | `test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1842.24s` | PENDING_REAL_DATA |
-| `real_data_flip` | `test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1376.89s` | `test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2041.67s`, exit 0 |
-| `real_data_scraper` | `test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3003.41s` | PENDING_SCRAPER |
+| `real_data` | `test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1842.24s`, exit 0 | `test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2696.32s`, exit 0 |
+| `real_data_flip` | `test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1376.89s`, exit 0 | `test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2041.67s`, exit 0 |
+| `real_data_scraper` | `test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3003.41s`, exit 0 | `test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2848.53s`, exit 0 |
 
-`real_data_flip` has identical measurement-row multisets and identical TALLY lines before and
-after, including `0 wrong but Good` in every tally. No right placement loses its Good there.
+`real_data` has identical measurement lines before and after, removing only build and wall clock
+fields. `real_data_flip` has identical measurement-row multisets and identical TALLY lines
+before and after, including `0 wrong but Good` in every tally. All 84 `real_data_scraper` table
+lines, including its 30 Align All rows, are also identical as a multiset after removing only their
+elapsed-seconds cells. No right placement loses its Good in any of the three real sets, and no real
+row changes its shown verdict.
 
 ## 4. Test commands and module runs
 
@@ -165,8 +186,16 @@ test result: ok. 123 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fi
 LIB EXIT: 0
 ```
 
-The full `wall_thickness` test binary is PENDING_WALL. The real-data commands used the following
-form, with the stated data variable and `-- --include-ignored --nocapture --skip discovery`:
+The full `wall_thickness` test binary also passed:
+
+```text
+cargo test --release -j 4 -p scancraft-align --test wall_thickness -- --skip discovery
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2236.41s
+WT EXIT: 0
+```
+
+The real-data commands used the following form, with the stated data variable and
+`-- --include-ignored --nocapture --skip discovery`:
 
 ```text
 SCANCRAFT_ALIGN_DATA=$HOME/scancraft-testdata/revo-shell-v1/list.txt cargo test --release -j 4 -p scancraft-align --test real_data -- --include-ignored --nocapture --skip discovery
@@ -177,19 +206,27 @@ SCANCRAFT_SCRAPER_DATA=$HOME/scancraft-testdata/revo-scraper-v1/list.txt cargo t
 The scene harness commands were:
 
 ```text
-# Finding-named scenes, before and after (default seeds and all references)
-<target>/release/examples/align_all_scenes --jobs 2
+# Finding-named scenes, default seeds and all references
+/home/agent/workspace/scancraft-target-before/release/examples/align_all_scenes --jobs 2
+/home/agent/workspace/scancraft-target-main/release/examples/align_all_scenes --jobs 2
 
-# Further sample, before and after (seeds 1101..1124, four families in turn)
-<target>/release/examples/align_all_scenes --sample 24 --references inside --thin 3000 --jobs 1
+# Further sample, seeds 1101..1124, four families in turn
+/home/agent/workspace/scancraft-target-before/release/examples/align_all_scenes --sample 24 --references first --thin 1000 --jobs 2
+/home/agent/workspace/scancraft-target-main/release/examples/align_all_scenes --sample 24 --references first --thin 1000 --jobs 2
 ```
 
-PENDING_RUN_EXITS
+The finding-named harness runs both printed `finding exit: 0`. The final sample logs end in
+`SAMPLE EXIT: 0` on both sides. The before and after exit files record `real_data exit: 0`, `real_data_flip exit: 0`
+and `real_data_scraper exit: 0` for all three real sets.
 
 ## 5. What is still open
 
 - The exact review generator and its five 180-degree rows are unavailable here. Re-running those
   exact scenes remains open; the committed hand-built regression test proves the graph fault
   independently of that generator.
-- PENDING_OPEN
+- The harness is a library-signal replica, not a click-through of the app; the app's weak re-fit
+  flag is not included. The other worker owns that display side.
+- The available scene measurements show no new right-Good cost, but they do not reproduce the
+  review's wrong-and-Good rows. The cost-benefit conclusion is therefore limited to the measured
+  sets plus the direct hand-built regression, not a claim about the unavailable generator.
 - No scanner or installer was used. No app file, `AGENTS.md`, or `docs/open-issues.md` was edited.
