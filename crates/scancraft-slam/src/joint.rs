@@ -238,6 +238,12 @@ pub(crate) struct JointHistory {
     seen: Option<DepthMap>,
     /// The print was seen to repeat this far apart, mm ([`Tracker::learn_repeat`]).
     repeat_mm: Option<f32>,
+    /// Frames running with a clear majority at one pose while the two-place test found one place
+    /// only: at two the repeat mark is dropped ([`Tracker::two_place_evidence`]).
+    repeat_clear: u8,
+    /// A pose the two-place test is asked about ([`Tracker::learn_repeat`]): the moved matches of
+    /// one frame are to be tested for supporting two poses at once.
+    repeat_probe: Option<Transform>,
     /// The moved matches of this frame agree on a pose, as many as it takes to go by them.
     surely_turned: bool,
     /// Moved matches have said since the last decided frame that the object turned on: that it stands where
@@ -377,6 +383,7 @@ impl Tracker {
         let unmoved = unmoved.as_deref();
         let pivot = centre(source);
         self.learn_repeat(&mut rows, pivot);
+        self.update_repeat_mark(&mut rows, pivot);
         let expected = self.expected_pose(pivot);
         let resumed = self.tentative_paths(pivot);
 
@@ -618,6 +625,7 @@ impl Tracker {
         let strong = rows.proposal.map(|p| rows.support(&p, gate).0).filter(|&n| n >= cfg.weak_proposal_inliers);
         let pivot = centre(source);
         self.learn_repeat(&mut rows, pivot);
+        self.update_repeat_mark(&mut rows, pivot);
         let (expected, resumed) = (self.expected_pose(pivot), self.tentative_paths(pivot));
         let at = self.placed(pose, expected.as_ref(), &resumed, pivot);
         let backed = self.backed(pose, &rows, all.as_ref(), at, &cfg) && self.told_apart(pose, &rows, expected.as_ref());
@@ -944,10 +952,11 @@ impl Tracker {
         backed && (rows.support(pose, gate).0 as f32) < cfg.beyond_chance(offered(rows, pose, gate))
     }
 
-    /// A print can repeat itself too far apart to show within one keyframe. It shows when the matches
-    /// agree on a pose the object cannot have come to since the last decided frame, and either nearly
-    /// all of them do or those of the next frame go on from there by the usual step: they mean another
-    /// repeat. From then on the pass counts as one with such a print.
+    /// A print can repeat itself too far apart to show within one keyframe. Since build point 2
+    /// of the colour-s2 frame-time brief the mark is set only on direct evidence in ONE frame
+    /// ([`Tracker::two_place_evidence`]): this no longer sets it from poses of different frames
+    /// agreeing. It only asks for that test, and only when the pace before is known and not zero
+    /// (at rest there is no second place to look for).
     fn learn_repeat(&mut self, rows: &mut ColourConstraints, pivot: Vec3) {
         let cfg = &self.config.joint_colour;
         let support = rows.proposal.map_or(0, |p| rows.support(&p, cfg.support_gate_px as f32).0);
@@ -960,22 +969,20 @@ impl Tracker {
             let goes_on = self.tentative_paths(pivot).iter().any(|e| place(&pose, e, pivot, cfg) <= NEAR);
             if on || recent && !goes_on && !self.in_reach(&pose, pivot) {
                 self.joint.far = Some((now, pose));
-                let led = self.expected_pose(pivot).map(|e| e.pose).or(self.joint.last.map(|(_, last)| last));
-                if let Some(led) = led.filter(|_| on || support as f32 >= cfg.strong_share * rows.obs.len() as f32) {
-                    let moved: Vec<f32> = rows.obs.iter().filter_map(|o| o.sensor).map(|p| pose.transform_point3(p).distance(led.transform_point3(p))).collect();
-                    let mm = moved.iter().sum::<f32>() / moved.len().max(1) as f32;
-                    // (Less than any print repeats at is a jerk of a slow turn.)
-                    self.joint.repeat_mm = self.joint.repeat_mm.into_iter().chain((mm >= LEAST_REPEAT_MM).then_some(mm)).reduce(f32::min);
+                // Ask for the two-place test when the motion before is known and not zero.
+                let (deg, mm) = self.pace(pivot);
+                if self.joint.step.is_some() && (deg > 0.0 || mm > 0.0) {
+                    self.joint.repeat_probe = Some(pose);
                 }
             }
         }
         self.learn_repeat_while_lost(rows, pivot);
-        rows.repeat_mm = rows.repeat_mm.into_iter().chain(self.joint.repeat_mm).reduce(f32::min);
     }
 
     /// While the pass is lost, the matches of one frame put the object somewhere and those of another where it cannot
     /// have come to since: they mean different repeats. (One of the two can be chance on an ordinary print, but
-    /// hardly with so many matches.)
+    /// hardly with so many matches.) Since build point 2 this only asks for the one-frame
+    /// two-place test ([`Tracker::two_place_evidence`]); it no longer sets the mark itself.
     fn learn_repeat_while_lost(&mut self, rows: &ColourConstraints, pivot: Vec3) {
         let cfg = &self.config.joint_colour;
         let Some((pose, now)) = rows.proposal.zip(self.frame_time_ms).filter(|_| self.joint.lost) else {
@@ -992,11 +999,97 @@ impl Tracker {
             let (deg, mm) = self.pace(pivot);
             let (deg, mm) = reach(now - then, deg, mm);
             if apart(&before, &pose, pivot, deg, mm) {
-                let moved: Vec<f32> = rows.obs.iter().filter_map(|o| o.sensor).map(|p| pose.transform_point3(p).distance(before.transform_point3(p))).collect();
-                let mm = moved.iter().sum::<f32>() / moved.len().max(1) as f32;
-                self.joint.repeat_mm = self.joint.repeat_mm.into_iter().chain((mm >= LEAST_REPEAT_MM).then_some(mm)).reduce(f32::min);
+                // Ask for the two-place test when the motion before is known and not zero.
+                let (pace_deg, pace_mm) = self.pace(pivot);
+                if self.joint.step.is_some() && (pace_deg > 0.0 || pace_mm > 0.0) {
+                    self.joint.repeat_probe = Some(pose);
+                }
             }
         }
+    }
+
+    /// Direct evidence that the print repeats, in ONE frame: the moved matches support two poses
+    /// at least `LEAST_REPEAT_MM` apart — well over half of them at the pose that was found
+    /// (`REPEAT_FOUND_SHARE`, true repeats measured 0.63-0.82, a false one 0.49), and at least
+    /// `REPEAT_OTHER_MIN` and `REPEAT_OTHER_SHARE` of them at the other place. The other places
+    /// tried are the poses this frame and the history already offer (where the motion led, the
+    /// last decided pose, the tentative paths, the colour proposal): no new matching search.
+    /// Returns the distance of the two places, mm. Build point 2 of the colour-s2 frame-time
+    /// brief.
+    fn two_place_evidence(&self, rows: &ColourConstraints, found: &Transform, pivot: Vec3) -> Option<f32> {
+        let cfg = &self.config.joint_colour;
+        let gate = cfg.support_gate_px as f32;
+        let moved: Vec<&crate::ColourObservation> = rows.obs.iter().filter(|o| !o.is_still() && o.sensor.is_some()).collect();
+        if moved.len() < REPEAT_OTHER_MIN {
+            return None;
+        }
+        let support_at = |pose: &Transform| moved.iter().filter(|o| rows.residual_px(pose, o).is_some_and(|r| r.length() <= gate)).count();
+        let at_found = support_at(found);
+        if at_found < REPEAT_OTHER_MIN || (at_found as f32) < REPEAT_FOUND_SHARE * moved.len() as f32 {
+            return None;
+        }
+        // The other places: where the motion led, the last decided pose, the tentative paths, the
+        // colour tracker's own proposals.
+        let mut others: Vec<Transform> = Vec::new();
+        if let Some(e) = self.expected_pose(pivot) {
+            others.push(e.pose);
+        }
+        if let Some((_, last)) = self.joint.last {
+            others.push(last);
+        }
+        others.extend(self.tentative_paths(pivot).iter().map(|e| e.pose));
+        if let Some(p) = rows.proposal {
+            others.push(p);
+        }
+        if let Some(p) = rows.moving {
+            others.push(p);
+        }
+        if let Some(p) = self.joint.repeat_probe {
+            others.push(p);
+        }
+        let mut best: Option<f32> = None;
+        for other in others {
+            let (deg, mm) = pivot_diff(&other, found, pivot);
+            if deg <= cfg.same_deg && mm <= cfg.same_mm || mm < LEAST_REPEAT_MM {
+                continue;
+            }
+            let n = support_at(&other);
+            if n >= REPEAT_OTHER_MIN && (n as f32) >= REPEAT_OTHER_SHARE * moved.len() as f32 {
+                best = Some(best.map_or(mm, |b: f32| b.min(mm)));
+            }
+        }
+        best
+    }
+
+    /// Runs the two-place test the history asked for ([`Tracker::learn_repeat`]) and drops the
+    /// repeat mark when two frames running have a clear majority at one pose and the test finds
+    /// one place only (build point 2 of the colour-s2 frame-time brief). Called from
+    /// [`Tracker::joint_frame`] and [`Tracker::joint_vouches`] right after
+    /// [`Tracker::learn_repeat`], so the mark this frame sets or drops already counts in this
+    /// frame's judging (`astray`, `told_apart`). The pose the frame's matches found is the colour
+    /// proposal.
+    fn update_repeat_mark(&mut self, rows: &mut ColourConstraints, pivot: Vec3) {
+        if let Some(probe) = self.joint.repeat_probe.take() {
+            if let Some(mm) = self.two_place_evidence(rows, &probe, pivot) {
+                self.joint.repeat_mm = self.joint.repeat_mm.into_iter().chain(Some(mm)).reduce(f32::min);
+            }
+        }
+        if self.joint.repeat_mm.is_some() {
+            let cfg = self.config.joint_colour.clone();
+            if let Some(found) = rows.proposal {
+                let one_place = self.two_place_evidence(rows, &found, pivot).is_none();
+                if one_place && self.majority(&found, rows, &cfg) {
+                    self.joint.repeat_clear += 1;
+                    if self.joint.repeat_clear >= 2 {
+                        self.joint.repeat_mm = None;
+                        self.joint.repeat_clear = 0;
+                    }
+                } else {
+                    self.joint.repeat_clear = 0;
+                }
+            }
+        }
+        rows.repeat_mm = rows.repeat_mm.into_iter().chain(self.joint.repeat_mm).reduce(f32::min);
     }
 
     /// How fast the object last moved, degrees and mm a millisecond.
@@ -1255,6 +1348,13 @@ const CLEAR_CONFLICT: f32 = 2.0;
 const LEAST_REPEAT_MM: f32 = 5.0;
 /// See [`Tracker::learn_repeat_while_lost`].
 const PUT_SHARE: f32 = 0.2;
+/// Build point 2 (colour-s2 frame-time brief): the one-frame two-place test of
+/// [`Tracker::two_place_evidence`]. Well over half of the moved matches must support the pose
+/// that was found (true repeats measured 0.63-0.82, a false one 0.49)...
+const REPEAT_FOUND_SHARE: f32 = 0.6;
+/// ...and at least this many, and this share of them, the other place.
+const REPEAT_OTHER_MIN: usize = 20;
+const REPEAT_OTHER_SHARE: f32 = 0.38;
 
 /// The information that holds a fit: its colour rows, weighted by `colour`, and what its surface has
 /// above the floor.
@@ -1457,8 +1557,10 @@ mod tests {
         }
     }
 
-    /// A pose out of reach of the last decided frame that all matches agree on means a repeating print, but
-    /// not when it only goes on from a tentative pose that was within reach.
+    /// A pose out of reach of the last decided frame that all matches agree on asks for the
+    /// one-frame two-place test ([`Tracker::two_place_evidence`], build point 2), but not when it
+    /// only goes on from a tentative pose that was within reach. The ask no longer sets the mark
+    /// itself.
     #[test]
     fn what_goes_on_from_a_tentative_pose_is_no_repeating_print() {
         let mut t = tracker();
@@ -1468,7 +1570,7 @@ mod tests {
             assert!(!t.in_reach(&turned(5.0 + 2.0 * step), Vec3::ZERO));
             let mut rows = matches(5.0 + 2.0 * step, 40);
             t.learn_repeat(&mut rows, Vec3::ZERO);
-            rows.repeat_mm
+            t.joint.repeat_probe
         };
         assert!(repeat(tracker()).is_some());
         t.conclude((JointVerdict::Tentative, false), true, false, turned(5.0 + step), 0.01, None);
@@ -1496,14 +1598,18 @@ mod tests {
         assert!(still(&t));
     }
 
-    /// While the pass is lost the matches put the object where it cannot have come to since the frame before: the print
-    /// repeats itself. Then a pose the surface alone could hold (a box looks the same from four sides) is only
-    /// believed around where the motion leads.
+    /// While the pass is lost the matches put the object where it cannot have come to since the frame before:
+    /// that asks for the one-frame two-place test (build point 2; the ask no longer sets the mark
+    /// itself). Then a pose the surface alone could hold (a box looks the same from four sides) is
+    /// only believed around where the motion leads, once the mark is set.
     #[test]
     fn a_print_that_puts_the_object_here_and_there_after_a_loss_repeats_itself() {
         let put = |degs: [(u64, f32, usize); 2], lost: bool| {
             let mut t = tracker();
             t.joint.lost = lost;
+            // A measured motion before the loss: the ask needs a known, non-zero pace.
+            t.joint.step = Some((turned(3.0), 100));
+            t.joint.last = Some((4_900, turned(0.0)));
             for (ms, deg, n) in degs {
                 t.frame_time_ms = Some(ms);
                 let mut rows = matches(deg, n);
@@ -1514,13 +1620,19 @@ mod tests {
             }
             t
         };
-        let mut t = put([(5_000, 60.0, 30), (5_100, 150.0, 30)], true);
-        assert!(t.joint.repeat_mm.is_some());
+        let t = put([(5_000, 60.0, 30), (5_100, 150.0, 30)], true);
+        assert!(t.joint.repeat_probe.is_some());
+        assert_eq!(t.joint.repeat_mm, None, "the ask alone no longer sets the mark");
         // Too few matches, a turn that goes on, a pass that is not lost.
-        assert_eq!(put([(5_000, 60.0, 30), (5_100, 150.0, 20)], true).joint.repeat_mm, None);
-        assert_eq!(put([(5_000, 60.0, 30), (5_100, 65.0, 30)], true).joint.repeat_mm, None);
-        assert_eq!(put([(5_000, 60.0, 30), (5_100, 150.0, 30)], false).joint.repeat_mm, None);
+        assert_eq!(put([(5_000, 60.0, 30), (5_100, 150.0, 20)], true).joint.repeat_probe, None);
+        assert_eq!(put([(5_000, 60.0, 30), (5_100, 65.0, 30)], true).joint.repeat_probe, None);
+        assert_eq!(put([(5_000, 60.0, 30), (5_100, 150.0, 30)], false).joint.repeat_probe, None);
 
+        // The astray check needs where the motion leads: a decided pair like `tracker()` sets up
+        // (5 degrees a frame), not the step the ask needed above.
+        let mut t = tracker();
+        t.joint.lost = true;
+        t.joint.repeat_mm = Some(40.0);
         let mut rows = matches(150.0, 30);
         t.frame_time_ms = Some(200);
         let led = t.expected_pose(Vec3::ZERO);
@@ -1529,6 +1641,80 @@ mod tests {
         assert!(t.astray(&turned(150.0), &rows, led.as_ref(), Vec3::ZERO));
         assert!(!t.astray(&led.expect("a motion").pose, &rows, led.as_ref(), Vec3::ZERO));
         assert!(t.astray(&turned(10.0), &rows, None, Vec3::ZERO));
+    }
+
+    /// The one-frame two-place test itself (build point 2): the moved matches of ONE frame must
+    /// support the found pose (well over half of them) and a second pose at least 5 mm away (at
+    /// least 20 and 38 % of them). Without the rule there is no evidence and no mark.
+    #[test]
+    fn a_print_repeats_only_when_one_frame_supports_two_poses() {
+        // One observation whose match reprojects exactly under `pose`: sensor point s seen at
+        // norm (x, -z)/y (the identity colour camera of `matches`), world point pose * s.
+        let obs_at = |pose: &Transform, n: usize, moved_px: f32| -> Vec<crate::ColourObservation> {
+            (0..n)
+                .map(|i| {
+                    let sensor = Vec3::new(30.0 * (i as f32 * 2.4).cos(), 300.0 + 30.0 * (i as f32 * 2.4).sin(), (i % 7) as f32 * 8.0);
+                    crate::ColourObservation {
+                        world: pose.transform_point3(sensor),
+                        norm: glam::Vec2::new(sensor.x, -sensor.z) / sensor.y,
+                        sensor: Some(sensor),
+                        keyframe: 0,
+                        moved_px,
+                        searched: false,
+                    }
+                })
+                .collect()
+        };
+        let mut t = tracker();
+        t.joint.lost = true;
+        t.frame_time_ms = Some(200);
+        // The pivot the real code passes: the centre of the frame's surface points.
+        let pivot = Vec3::new(0.0, 300.0, 24.0);
+        let found = turned(10.0);
+        // A second place away from the found one: a turn of 7.6 degrees more moves the pivot
+        // about 40 mm at the 300 mm the points sit at.
+        let other = turned(17.6);
+        let (d, mm) = pivot_diff(&other, &found, pivot);
+        assert!(mm >= LEAST_REPEAT_MM && d > t.config.joint_colour.same_deg, "the two places must be apart: {d} deg, {mm} mm");
+        // The second place the history offers: where the measured motion leads this frame to.
+        t.joint.repeat_probe = Some(other);
+        let rows_with = |share_found: usize, share_other: usize| {
+            let mut rows = matches(10.0, 0);
+            rows.obs = obs_at(&found, share_found, 9.0);
+            rows.obs.extend(obs_at(&other, share_other, 9.0));
+            rows.proposal = Some(other);
+            rows
+        };
+        // 62 at the found pose, 38 at the other: 62/100 = 0.62 of the moved matches at the found
+        // pose (over 0.6), 38/100 = 0.38 at the other (at the limit), both over 20 matches.
+        let rows = rows_with(62, 38);
+        let mm = t.two_place_evidence(&rows, &found, pivot).expect("two places supported in one frame");
+        assert!(mm >= LEAST_REPEAT_MM, "{mm} mm");
+        // One place only: no evidence.
+        assert_eq!(t.two_place_evidence(&rows_with(100, 0), &found, pivot), None);
+        // The found pose without well over half of the moved matches (a false one measured 0.49):
+        // no evidence.
+        assert_eq!(t.two_place_evidence(&rows_with(55, 45), &found, pivot), None);
+        // The other place below 38 % of the moved matches: no evidence.
+        assert_eq!(t.two_place_evidence(&rows_with(70, 30), &found, pivot), None);
+        // Too few moved matches at the found pose: no evidence.
+        assert_eq!(t.two_place_evidence(&rows_with(12, 10), &found, pivot), None);
+        // And the mark follows the evidence: set by update_repeat_mark, dropped after two frames
+        // running with a clear majority at one pose and one place only.
+        let mut t = tracker();
+        t.joint.lost = true;
+        t.frame_time_ms = Some(200);
+        t.joint.repeat_probe = Some(found);
+        let mut rows = rows_with(62, 38);
+        t.update_repeat_mark(&mut rows, pivot);
+        assert!(t.joint.repeat_mm.is_some(), "the evidence sets the mark");
+        assert_eq!(rows.repeat_mm, t.joint.repeat_mm);
+        for _ in 0..2 {
+            let mut rows = rows_with(100, 0);
+            rows.proposal = Some(found);
+            t.update_repeat_mark(&mut rows, pivot);
+        }
+        assert_eq!(t.joint.repeat_mm, None, "two clear frames at one place drop the mark");
     }
 
     /// However many matches a pose has: far from where the motion leads one frame does not decide it.
