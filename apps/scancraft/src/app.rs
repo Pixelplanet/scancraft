@@ -3195,6 +3195,14 @@ impl ScanCraftApp {
                 DeviceEvent::Paused(paused) => {
                     if matches!(self.capture, Capture::Running | Capture::Paused) {
                         self.capture = if paused { Capture::Paused } else { Capture::Running };
+                        if !paused {
+                            // Before the first frame: the user may have stopped the platter with the
+                            // capture. Nothing holds the tracker while the capture is paused.
+                            let pass = self.active_pass.and_then(|id| self.passes.iter().find(|p| p.id == id));
+                            if let Some(mut tracker) = pass.and_then(|p| p.tracker.lock().ok()) {
+                                tracker.note_pause();
+                            }
+                        }
                         self.paused_flag.store(paused, Ordering::Relaxed);
                         self.say(Tone::Normal, if paused { "Capture paused" } else { "Capture resumed" });
                     }
@@ -8846,6 +8854,30 @@ mod tests {
         assert_eq!(app.status, format!("Capture stopped · {}", point_count(app.passes[0].layer.len())));
         release(&mut app);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The platter may have stood still for the pause; only the app knows that there was one.
+    #[test]
+    fn resuming_a_capture_tells_its_tracker_how_long_it_was_paused() {
+        let mut app = app();
+        add_pass(&mut app, 1, AlignState::Reference);
+        add_pass(&mut app, 2, AlignState::Unaligned);
+        app.active_pass = Some(2);
+        app.capture = Capture::Running;
+        for p in &app.passes {
+            p.tracker.lock().unwrap().set_frame_context(1, 5000, false);
+        }
+        for paused in [true, false] {
+            app.dev_tx.try_send(DeviceEvent::Paused(paused)).unwrap();
+            app.poll_device_events();
+        }
+        assert_eq!(app.capture, Capture::Running);
+        let paused = |p: &ScanPass| {
+            let mut tracker = p.tracker.lock().unwrap();
+            tracker.set_frame_context(2, 17_000, false);
+            tracker.paused_ms()
+        };
+        assert_eq!(app.passes.iter().map(paused).collect::<Vec<_>>(), [0, 12_000], "only the pass that is captured");
     }
 
     #[test]

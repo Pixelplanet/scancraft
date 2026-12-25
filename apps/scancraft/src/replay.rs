@@ -214,6 +214,12 @@ pub struct PassReplay {
     merged_frames: std::collections::HashSet<(u32, u64)>,
 }
 
+/// Whether the capture was paused between two frames that arrived at `from` and `to`: the live run
+/// told the tracker so when it was resumed (`Tracker::note_pause`).
+fn resumed_between(events: &[scancraft_io::capture::CaptureEvent], from: u64, to: u64) -> bool {
+    events.iter().any(|e| e.what == "resumed" && (from..=to).contains(&e.t_ms))
+}
+
 /// A recording's file, relative to the pass folder or absolute.
 fn raw_file(pass_dir: &std::path::Path, name: &str) -> PathBuf {
     let p = std::path::Path::new(name);
@@ -529,6 +535,8 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
         let mask_off_from = s.and_then(|s| s.live_mask_off_from);
         // The live frames of this session, in order, by device time stamp.
         let logged: Vec<u64> = log.rows.iter().filter(|r| r.segment as usize == seg).map(|r| r.device_ms).collect();
+        // Their arrival times, to know which of them came right after a pause.
+        let arrived: Vec<u64> = log.rows.iter().filter(|r| r.segment as usize == seg).map(|r| r.host_ms).collect();
         let Some((main, start, end)) = main_span else {
             // Not recorded: its frames cannot be replayed (it stored nothing here).
             if which == ReplayFrames::Logged {
@@ -604,6 +612,8 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
         let has_rgb = rgb_span.is_some();
         let format = s.and_then(|s| s.stream.get("format")).and_then(|f| f.as_str()).unwrap_or(scancraft_driver_revopoint::offline::STREAM_FORMAT).to_string();
         let mut next = 0usize;
+        // The last logged frame that was replayed.
+        let mut replayed: Option<usize> = None;
         let t0 = std::time::Instant::now();
         let mut history = crate::worker::PoseHistory::new();
         let mut depth_history: std::collections::VecDeque<(u64, scancraft_core::DepthMap)> = std::collections::VecDeque::with_capacity(24);
@@ -660,6 +670,10 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
                     #[cfg(test)]
                     if gaps.iter().any(|g| g.contains(&(next - 1))) {
                         return true;
+                    }
+                    let before = replayed.replace(next - 1);
+                    if before.is_some_and(|b| s.is_some_and(|s| resumed_between(&s.events, arrived[b], arrived[next - 1]))) {
+                        tracker.note_pause();
                     }
                 }
             }
@@ -1113,6 +1127,16 @@ pub(crate) fn nearest_distances(points: &[glam::Vec3], to: &[glam::Vec3], reach:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replay_knows_which_frame_came_after_a_pause() {
+        let event = |t_ms, what: &str| scancraft_io::capture::CaptureEvent { t_ms, what: what.into() };
+        let events = [event(2000, "paused"), event(9000, "resumed"), event(9500, "exposure 3")];
+        assert!(resumed_between(&events, 1980, 9040));
+        for (from, to) in [(1900, 1980), (1980, 8000), (9040, 9600)] {
+            assert!(!resumed_between(&events, from, to), "{from} to {to}");
+        }
+    }
 
     /// The two real continued passes of 2026-12-10 (Cross Lines + Marker over USB; private
     /// recordings, never in the repository): `SCANCRAFT_CONTINUE_DIR` is the folder holding
