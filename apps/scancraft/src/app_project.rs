@@ -1092,6 +1092,12 @@ impl ScanCraftApp {
     /// The same with the thickness of the wall to the other passes given, mm (`None`: found, if the pass
     /// is placed through a wall at all).
     pub(crate) fn align_auto_with(&mut self, id: u32, wall_mm: Option<f32>) {
+        if self.track_again_waits() {
+            // A result waits for a decision: no new proposal behind it (its Accept would apply to
+            // points the result replaces).
+            self.say(Tone::Warning, super::TRACK_AGAIN_FIRST);
+            return;
+        }
         if self.align_blocked(Some(id)).is_some() {
             return;
         }
@@ -1506,6 +1512,10 @@ impl ScanCraftApp {
             self.say(Tone::Warning, "Pick at least three pairs: a point on the model, then the same point on the pass");
             return;
         }
+        if self.track_again_waits() {
+            self.say(Tone::Warning, super::TRACK_AGAIN_FIRST);
+            return;
+        }
         if self.align_blocked(Some(id)).is_some() {
             return;
         }
@@ -1615,6 +1625,9 @@ impl ScanCraftApp {
         }
         if !self.can_edit() {
             self.align_preview = Some(preview);
+            if let Some(why) = self.edit_blocked() {
+                self.say(Tone::Warning, why);
+            }
             return;
         }
         let name = self.pass_name(preview.pass);
