@@ -775,6 +775,11 @@ pub struct Tracker {
     colour_constraints: Option<ColourConstraints>,
     /// Armed per frame by the pipeline: the pose comes from the joint colour + geometry fit.
     joint_colour: bool,
+    /// Build point 6 (colour-s2 frame-time brief): the turntable volume appeared while the
+    /// joint fit was armed and its pose was Followed, Tentative or lost. Set and cleared by the
+    /// pipeline ([`Tracker::set_joint_volume_wait`]); read back with
+    /// [`Tracker::joint_volume_wait`] to keep the fit armed until one frame is Decided.
+    joint_volume_wait: bool,
     /// What the joint fit remembers of earlier frames.
     joint: joint::JointHistory,
     /// Opaque payload a session leaves for the next one of the same pass (Continue Pass,
@@ -846,6 +851,7 @@ impl Tracker {
             last_fit: FitDiag::default(),
             colour_constraints: None,
             joint_colour: false,
+            joint_volume_wait: false,
             joint: Default::default(),
             session_payload: None,
         }
@@ -1032,6 +1038,18 @@ impl Tracker {
     /// Arm the joint colour+geometry fit for the frame being registered (stage S4).
     pub fn set_joint_colour(&mut self, enabled: bool) {
         self.joint_colour = enabled;
+    }
+
+    /// Build point 6 (colour-s2 frame-time brief): whether the turntable volume appeared while
+    /// the joint fit was armed and undecided, so the pipeline keeps it armed until a Decided
+    /// frame (the pipeline reads this before arming each frame).
+    pub fn joint_volume_wait(&self) -> bool {
+        self.joint_volume_wait
+    }
+
+    /// Sets [`Tracker::joint_volume_wait`] (the pipeline, after each frame's verdict).
+    pub fn set_joint_volume_wait(&mut self, waiting: bool) {
+        self.joint_volume_wait = waiting;
     }
 
     /// Leaves a session's payload for the next session of the same pass (Continue Pass, build

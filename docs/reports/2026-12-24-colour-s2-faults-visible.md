@@ -539,3 +539,54 @@ here, not loosened.
   ignored): 10 and 14 deg a frame at 100/150/330 ms — asserts 0 fused wrong, 0 tracked wrong,
   and that the second and third frames are tracked (before the rule the second frame was lost,
   so this fails on the parent commit). Numbers printed as `STEP_D5` lines.
+
+## Step D point 6: the turntable volume waits for a Decided frame
+
+Build point 6 of the brief. The joint fit was disarmed the moment a turntable capture volume
+existed (`joint_now = ... && no_volume && ...`), so a volume that appeared while the joint pose
+was Followed, Tentative or lost ended the joint tracking mid-pass — and, worse, let a pass
+start geometrically with no colour picture at all, bypassing point 1's rule. Now:
+
+- Where the volume appears (`run_with`, the `had_turntable_volume` transition): if the pass runs
+  the joint option and no frame has been Decided yet, the wait is armed
+  (`Tracker::joint_volume_wait`, state kept in the slam tracker because `dots.rs` constructs
+  `PassPipeline` too and is outside the brief's file list).
+- `joint_now` reads the wait: `cg.joint && scope_ok && colour_pose && (no_volume || wait)`.
+- The first Decided frame clears the wait — the hand-over. A volume that appears while frames
+  are Decided changes nothing.
+
+### Measured (anchor,edge,joint, 60 frames)
+
+| scene | before point 6 | point 6 |
+| --- | --- | --- |
+| SXC+nocolour=3, 100 ms | 0 lost / 60 fused / 0 wrong | **3 lost** / 57 fused / 0 wrong |
+| SXC+nocolour=5, 100 ms | 0 lost / 60 fused / 0 wrong | **5 lost** / 55 fused / 0 wrong |
+| SXC+nocolour=3, 330 ms | 0 lost / 60 fused / 0 wrong | **3 lost** / 57 fused / 0 wrong |
+| SXC plain, 100 ms | 0 lost / 60 fused / 0 wrong | 0 lost / 60 fused / 0 wrong (identical) |
+
+Without the rule the volume disarms the joint fit at frame 1 and the pass starts geometrically
+with no colour picture — 0 lost, every frame fused, which is what point 1 forbids ("a frame
+without a usable colour picture is shown but starts nothing"). With the rule only the frames
+before the first colour picture are missing — the brief's target for a late first picture — and
+the pass hands over to the volume's tracking at the first Decided frame. In the simulator the
+volume always appears at frame 1, so the mid-pass Followed/Tentative case of the brief's wording
+does not occur in any scene; the arm condition covers it (any verdict that is not Decided,
+including a lost pass).
+
+Note: supported scenes at fast turns (`H_… +support=1`, 6-14 deg a frame) fuse wrong with and
+without point 6 (identical numbers, verified by switching the rule off) — a pre-existing fault
+of the support filter at those speeds, out of this brief's scope. SCS at 100 ms fuses wrong
+identically on commit `4ad9deb9` (before this run's changes) and now — also pre-existing.
+
+### Tests
+
+- `scancraft-pipeline::colour_geometry::step_d_turntable_volume_waits_for_a_decided_frame`
+  (new, not ignored): SXC with nocolour=3/5 at 100 ms and nocolour=3 at 330 ms — asserts 0
+  fused wrong, 0 tracked wrong, lost == exactly the colour-less frames, pass ends tracked; plus
+  SXC plain unchanged (0 lost, 60 fused). Rule-off check: with the wait clause switched off
+  (`&& no_volume` again) the nocolour scenes lose 0 frames (measured), so the
+  `lost == nocolour` assertion FAILS; switched back on, it passes. Numbers printed as `STEP_D6`
+  lines.
+- A `support=1` scene key was added to the harness (runs an H_ scene with the turntable
+  filter's support enabled) for probing; the supported-fast-turn scenes it enables fuse wrong
+  pre-existing, as noted above.

@@ -1888,6 +1888,13 @@ fn scene_named(name: &str, frames: Option<u64>) -> SceneSpec {
             "printed" => m.part.printed_deg = v,
             "around" => m.part.repeats_around_only = v != 0.0,
             "desk" => m.part.desk_print = v,
+            // Step D point 6: run with the turntable filter's support enabled, so the capture
+            // volume can appear mid-pass (the H_ scenes force NoSupport). The state is then
+            // whatever the filter finds, not asserted per frame.
+            "support" => {
+                spec.force_no_support = v == 0.0;
+                spec.expect = Expect::Reaches(TurntableState::Cropped);
+            }
             other => panic!("unknown change {other}"),
         }
     }
@@ -2225,4 +2232,40 @@ fn step_d_pass_starts_while_the_object_turns() {
             assert!(!run.recs[2].lost, "{full}: the third frame does not confirm the second");
         }
     }
+}
+
+/// Step D point 6 (the turntable volume waits): on a supported turntable pass (SXC reaches
+/// Cropped) whose first frames have no colour picture, the volume appears at frame 1 while no
+/// frame is Decided yet. The joint fit stays armed until one frame is Decided, then hands over —
+/// so point 1's rule applies and only the frames before the first colour picture are missing.
+/// Without the rule the volume disarms the joint fit at frame 1 and the pass starts
+/// geometrically with no colour picture at all (0 lost — measured on the parent commit), which
+/// is what point 1 forbids. A pass whose first frame has colour hands over at once and is
+/// unchanged (SXC plain: 60 fused, 0 lost, before and after).
+#[test]
+fn step_d_turntable_volume_waits_for_a_decided_frame() {
+    for (nocolour, period) in [(3u64, 100u64), (5, 100), (3, 330)] {
+        let full = format!("SXC+nocolour={nocolour}+period={period}");
+        let spec = scene_named(&full, Some(60));
+        let run = run_scene(&spec, &joint());
+        let v = verdicts(&run);
+        println!(
+            "STEP_D6 nocolour={nocolour} period={period} frames={} lost={} lost_at_end={} fused={} fused_wrong={} tracked_wrong={}",
+            run.recs.len(), v.lost, v.lost_at_end, v.fused, v.fused_wrong, v.tracked_wrong
+        );
+        assert_eq!(v.fused_wrong, 0, "{full}: frames fused wrong");
+        assert_eq!(v.tracked_wrong, 0, "{full}: frames tracked wrong");
+        // Only the frames before the first colour picture are missing.
+        assert_eq!(v.lost, nocolour as usize, "{full}: lost frames are not exactly the colour-less ones");
+        assert_eq!(v.lost_at_end, 0, "{full}: the pass ends lost");
+    }
+    // A pass whose first frame has colour: the volume appears while frames are Decided, the
+    // hand-over is immediate and nothing changes.
+    let spec = scene_named("SXC+period=100", Some(60));
+    let run = run_scene(&spec, &joint());
+    let v = verdicts(&run);
+    println!("STEP_D6 plain frames={} lost={} fused={} fused_wrong={} tracked_wrong={}", run.recs.len(), v.lost, v.fused, v.fused_wrong, v.tracked_wrong);
+    assert_eq!(v.lost, 0, "SXC plain: frames lost");
+    assert_eq!(v.fused_wrong, 0, "SXC plain: frames fused wrong");
+    assert_eq!(v.tracked_wrong, 0, "SXC plain: frames tracked wrong");
 }

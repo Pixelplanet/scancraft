@@ -1121,6 +1121,12 @@ impl PassPipeline {
         drop(_s);
         if !had_turntable_volume && self.depth.turntable_object_volume().is_some() {
             tracker.reset_support_history();
+            // Build point 6 (colour-s2 frame-time brief): the turntable volume waits. The volume
+            // appeared this frame; if the joint fit is armed on this pass and no frame has been
+            // Decided yet, it stays armed until one is (the per-frame update below clears it).
+            if self.colour_geometry.joint && tracker.last_fit().verdict.is_none_or(|v| v != JointVerdict::Decided) {
+                tracker.set_joint_volume_wait(true);
+            }
         }
         // A Feature/Color turntable decides whether the scanner is static before registration.
         update_imu(tracker, self.depth.as_ref());
@@ -1247,7 +1253,12 @@ impl PassPipeline {
             ColourGeometryScope::All => true,
         };
         let no_volume = self.depth.turntable_object_volume().is_none();
-        let joint_now = cg.joint && scope_ok && no_volume && colour_pose;
+        // Build point 6 (colour-s2 frame-time brief): the turntable volume waits. When the
+        // volume appeared while the joint fit was armed and its pose was Followed, Tentative or
+        // lost (the tracker's `joint_volume_wait`), the fit stays armed until one frame is
+        // Decided, then hands over. A volume that appears while the pose is Decided changes
+        // nothing (bit-identical).
+        let joint_now = cg.joint && scope_ok && colour_pose && (no_volume || tracker.joint_volume_wait());
         // Build point 1 (colour-s2 frame-time brief): a joint pass starts with its first colour
         // picture. Only a Decided frame stores a colour keyframe, and without a keyframe no
         // frame can be decided — so while the tracker has no model and the joint option acts on
@@ -1320,6 +1331,11 @@ impl PassPipeline {
                 p.set_joint_decided(tracker.last_fit().verdict.filter(|_| joint_now).map(|v| v == JointVerdict::Decided));
                 p.observe(frame, &status);
             }
+        }
+        // Build point 6 (colour-s2 frame-time brief): the turntable volume waits. The wait is
+        // armed where the volume appears (above); the first Decided frame hands over.
+        if joint_now && tracker.last_fit().verdict == Some(JointVerdict::Decided) {
+            tracker.set_joint_volume_wait(false);
         }
         // A followed or tentative pose is not good enough for the final texture either.
         let placed = tracker.last_fit().verdict.filter(|_| joint_now).is_none_or(|v| v == JointVerdict::Decided);
