@@ -186,3 +186,116 @@ before, is now repaired (worst 0.96° → 0.14°).
 Tests on the final code: `cargo test --release -j 8 -p scancraft-refine -p scancraft-pipeline -- --skip discovery`,
 exit code 0, 206 passed, 0 failed, 23 ignored (`scancraft-refine`: 16 unit, 32 in `tests/checks.rs`). `track_bench`
 seed 10 gives identical results before and after, like seeds 1, 2 and 9.
+
+## Independent review fixes (2026-12-25, branch `agent/j-20261225-140804-aea0`)
+
+An independent review of `c1cc213c` found ten issues (six high/medium, two low, plus the two open cases above). Six
+focused commits (`560701cc..b561d4e7`) fix them, each with its own failing-first test in `crates/scancraft-refine`:
+
+- **B (`560701cc`) — Thin real walls are no free space:** replaced closed `Near::interior_low` with unclosed 5-cell
+  `Near::measured_low`, an asymmetric 3×3 foreground-jump guard, and O(1) 4-axis ray enclosure (`encloses_ray`).
+  `Frame::before_surface` now returns `Option<bool>` so closed or stripped gaps are not counted as free space while
+  surface fit (`covered` / `fit_judged`, which stays distinct from `judged` again) is still judged. Multi-fin heatsink
+  (5×1.6 mm), thin fin and thin rod drop from up to 8 right frames aside (2.8 % false conflict) to 0.0000 conflict and 0
+  right frames aside (`thin_walls_are_not_called_free_space_through_closed_gaps`).
+- **A (`d0e266bc`) — The kept part is checked against itself:** deterministic `Pass::self_contradictions` samples up to
+  600 overlapping pairs inside `main` with the same `max_through` measure as `against`. When contradictions remain
+  (`>= 1.5 %`, `>= 4` pairs), `split_contradicting` splits `main` into internally agreeing sides before other groups are
+  judged, continuing only if one side holds at least 1.5× the points of the runner-up and is self-consistent, otherwise
+  refusing. Final moved poses and stored `main` before set-aside are re-checked so "improved" or set-aside never runs
+  against a self-contradicting `main` (`a_contaminated_main_group_on_a_sparse_pass_does_not_set_aside_right_frames`,
+  `a_half_turned_brick_pass_never_reports_improved_while_half_wrong`).
+- **C (`61c3396d`) — No proof, no move:** when `few` (`far.len() * 8 <= main.len()`) proves 0 frames wrong individually,
+  refuse instead of clearing `changed` and moving all of `main`; the strict second try (`run(..., true)`) now requires
+  `strict_retry_proven` (single-frame proof, or doubled relative/absolute hold-out margin). `open_rim_cup(3mm)` and all
+  fault-free `good short` / `probe5` passes stay bit-identical (`a_good_open_rim_cup_pass_is_left_bit_for_bit`).
+- **D (`9f356a8e`) — No-evidence group not carried across a jump:** when a non-contradicting group shares too little
+  surface (`fit_judged < min_judged`) and two or more candidate places span a persistent step in `main`
+  (`has_jump_between > hold.cut * hold.mm`, immune to single-frame outliers), leave the group at its stored poses and
+  state in both its `NotChecked` verdict and `Report::summary()` that its place could not be determined
+  (`a_group_without_evidence_is_not_carried_across_a_jump`). Smooth drift still carries unchecked groups.
+- **E (`d77c79a0`) — Truthful summaries and flat-surface symmetry notice:** sparse views and unchecked frames are named
+  on `"No clear gain"` and `Decision::Changed` as well as `"Nothing to improve"`; aside-only `"Changed."` never prints
+  `"Nothing to improve"`; `"the places of the others improved"` is never said when any frame is unchecked (and now
+  handles 12–19 frame passes); `Verdict::SetAside` uses `Evidence::contradicts_by_free_for` (same `conflict - 2 *
+  usual.through` measure as the decision); `flat_surfaces_dominate` warns in plain wording (`docs/architecture/ui-wording.md`)
+  when flat surfaces dominate so 90- or 180-degree turns cannot be ruled out without a telling feature
+  (`summary_warns_on_flat_faced_symmetry_and_sparse_changed_passes`).
+- **F (`b561d4e7`) — Low-priority fixes:** 1–2 frame groups require stronger evidence before set-aside (`pairs >= 4`,
+  doubled free-space/fit thresholds, 0.80 carried-quality floor matching `local_quality`); kept the midpoint flat-slide
+  test and added `midpoint_flat_slide_test_marks_smooth_slide_weak_and_keeps_link_sound` (on 300 mm `brick` pairs where
+  `directions[0].1 <= surely_held_mm` and `smooth_slide` decides) plus
+  `one_or_two_frame_groups_are_not_set_aside_on_borderline_half_res_fit`.
+
+### Before (`c1cc213c`) and after (`b561d4e7`)
+
+Seeds `101..=106` plus three new unused seeds `701, 702, 703` (9 seeds total; release builds, `CARGO_INCREMENTAL=0`,
+`-j 4`). Wrong share is mean across the group (`start -> end`); right aside and good passes changed are totals across
+the group; time is mean seconds per pass.
+
+| Suite / group | Passes | Wrong % before (`c1cc213c`) | Wrong % after (`b561d4e7`) | Right aside B -> A | Good chg B -> A | Time/pass B -> A |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `review_passes` `block` `sparse 0` `good` (9 seeds) | 9 | 0.0 -> 0.0 | 0.0 -> 0.0 | 0 -> 0 | 0 -> 0 | 8.9 -> 9.9 s |
+| `review_passes` `block` `sparse 0` `sym` (9 seeds) | 9 | 29.7 -> 0.1 | 29.7 -> 0.1 | 0 -> 0 | — | 10.2 -> 11.5 s |
+| `review_passes` `block` `sparse 0` `driftturn` (9 seeds) | 9 | 49.6 -> 0.0 | 49.6 -> 0.0 | 0 -> 0 | — | 12.2 -> 13.7 s |
+| `review_passes` `block` `sparse 0` `jumpturn` (9 seeds, 50/50) | 9 | 50.0 -> 15.3 | 50.0 -> 16.9 | 312 -> 198 | — | 10.3 -> 10.7 s |
+| `review_passes` `block` `sparse 0` `fifthturn` (9 seeds, 50/50) | 9 | 50.0 -> 5.6 | 50.0 -> 16.7 | 241 -> 0 | — | 16.1 -> 16.1 s |
+| `review_passes` `block` `SPARSE=1` `sym` (9 seeds) | 9 | 29.7 -> 11.9 | 29.7 -> 0.0 | 57 -> 0 | — | 10.3 -> 10.2 s |
+| `review_passes` `block` `SPARSE=1` `driftturn` (9 seeds) | 9 | 49.6 -> 13.2 | 49.6 -> 0.0 | 0 -> 0 | — | 13.0 -> 13.2 s |
+| `review_passes` `block` `SPARSE=1` `jumpturn`/`fifthturn` (18, 50/50) | 18 | 50.0 -> 35.5 | 50.0 -> 50.0 | 793 -> 0 | — | 10.3 -> 10.0 s |
+| `review_passes` `block` `SPARSE=1 BOTH=1` `sym` (9 seeds) | 9 | 29.7 -> 16.3 | 29.7 -> 0.0 | 85 -> 0 | — | 10.4 -> 7.6 s |
+| `review_passes` `block` `SPARSE=1 BOTH=1` `driftturn` (9 seeds) | 9 | 49.6 -> 15.4 | 49.6 -> 0.0 | 44 -> 0 | — | 14.0 -> 10.7 s |
+| `review_passes` `block` `SPARSE=1 BOTH=1` `jump`/`fifth` (18, 50/50) | 18 | 50.0 -> 28.7 | 50.0 -> 50.0 | 942 -> 0 | — | 11.4 -> 8.4 s |
+| `review_passes` `brick` `sparse 0` `good`/`sym`/`jump`/`drift` (36) | 36 | 32.2 -> 0.0 | 32.2 -> 0.0 | 0 -> 0 | 0 -> 0 | 10.1 -> 9.8 s |
+| `review_passes` `brick` `sparse 0` `fifthturn` (9 seeds, 50/50) | 9 | 50.0 -> 28.7 | 50.0 -> 30.0 | 132 -> 0 | — | 11.9 -> 11.4 s |
+| `review_passes` `brick` `SPARSE=1` `sym`/`drift` (18) | 18 | 39.4 -> 0.0 | 39.4 -> 0.0 | 0 -> 0 | — | 13.3 -> 12.5 s |
+| `review_passes` `brick` `SPARSE=1` `jumpturn` (9 seeds, 50/50) | 9 | 50.0 -> 0.0 | 50.0 -> 5.6 | 0 -> 0 | — | 11.9 -> 12.0 s |
+| `review_passes` `brick` `SPARSE=1` `fifthturn` (9 seeds, 50/50) | 9 | 50.0 -> 23.2 | 50.0 -> 32.4 | 50 -> 174 | — | 15.2 -> 14.2 s |
+| `review_passes` `brick` `SPARSE=1 BOTH=1` `sym`/`drift` (18) | 18 | 39.4 -> 0.0 | 39.4 -> 0.0 | 0 -> 0 | — | 11.4 -> 12.2 s |
+| `review_passes` `brick` `SPARSE=1 BOTH=1` `jumpturn` (9, 50/50) | 9 | 50.0 -> 0.0 | 50.0 -> 5.6 | 0 -> 0 | — | 9.2 -> 10.2 s |
+| `review_passes` `brick` `SPARSE=1 BOTH=1` `fifthturn` (9, 50/50) | 9 | 50.0 -> 34.0 | 50.0 -> 35.5 | 123 -> 0 | — | 12.4 -> 13.9 s |
+| `hard_passes` full seed 101 (247 passes) | 247 | 15.1 -> 5.5 | 15.1 -> 3.5 | 13 -> 0 | 1/20 -> 0/20 | 1.20 -> 1.97 s |
+| `hard_passes` full seeds 101–104 after (988 passes) | 988 | *(seed 101 above)* | 15.1 -> 3.2 | — -> 0 | — -> 0/80 | — -> 1.82 s |
+| `hard_passes` `drift`+`good short` seeds 102–103 (184 passes) | 184 | 6.8 -> 0.0 | 6.8 -> 0.0 | 12 -> 0 | 2/40 -> 0/40 | 1.25 -> 1.52 s |
+| `hard_passes` `gap`+`good short` all 9 seeds after (1,260 passes) | 1260 | *(s101: 10.2 -> 3.6)* | 10.2 -> 0.1 | *(s101: 13)* -> 0 | *(s101: 1/20)* -> 0/180 | *(s101: 0.90)* -> 1.34 s |
+| Probe 2 (thin fins, open rim, holes, glare, plates) | 32 | 0.0 -> 0.0 | 0.0 -> 0.0 | 0 -> 0 | 1 -> 0 | — |
+| Probe 3 (90°/180° symmetric flat-faced parts) | 18 | 53.0 -> 42.0 | 53.0 -> 42.1 | 0 -> 0 | — | — |
+| Probe 4 (29 cylinders, spheres, plates, rails — all refused) | 29 | 56.5 -> 56.5 | 56.5 -> 56.5 | 0 -> 0 | — | — |
+| Probe 5 (12 diverse good passes, seeds 201–212) | 12 | 0.0 -> 0.0 | 0.0 -> 0.0 | 0 -> 0 | 0 -> 0 | — |
+| Probe 6 (24 `half-way 10` + 6 `brick fifthturn`) | 30 | 34.9 -> 25.1 | 34.9 -> 8.3 | 114 -> 0 | — | — |
+| Probe 7 (`flat_wall`, curved walls, `brick`, `Look` invariants) | 18 | — | — | — | — | — |
+| `brick425` (brick at 425 mm, seeds 101–103) | 3 | 49.6 -> 0.0 | 49.6 -> 0.0 | 0 -> 0 | — | — |
+| Extra A (18 uncertainty cases) + B (`open_rim_cup`) + D (`heatsink`) | 22 | 29.2 -> 16.4 | 29.2 -> 11.2 | 179 -> 0 | 1 -> 0 | — |
+
+In `hard_passes` full seed 101, flagged faults drop from **22 to 1**; on full seeds 102, 103 and 104 after, flagged
+faults are **1, 0, 0** respectively (0 right frames aside and 0/80 good passes changed). Across all 9 seeds of
+`hard_passes` `gap` + `good short` (1,260 passes after): `drift` (648) is `8.6 -> 0.0 %`, `first 3` (216) is `2.6 ->
+0.1 %`, `half-way 10` (216) is `31.2 -> 0.3 %`, `good short` (180) is `0/180` changed, 0 right frames aside, 0 passes
+flagged. (`hard_passes` baseline was run in full on seed 101, on the 92-pass `drift,good short` subset for seeds 102–103,
+and 122/140 of `gap,good short` seed 102 before the time limit; all 9 seeds ran in full on `review_passes` before and
+after, and all 9 seeds ran on `hard_passes` `gap,good short` after.)
+
+### Everything that got worse or stays open
+
+- **`bracket long 600 drift 3` (seeds 101 and 103):** wrong share `0.0 -> 0.2 %` (1 of 600 frames left unchecked at
+  `2.85°` / `2.50°`, vs `0.16°` before on seed 101; seed 102 stayed `0.0 %`, `0.14°`).
+- **`block gap * first 3 half` (seeds 102, 106) and `block gap78 first3` (extra A):** left unchanged at `2.3–2.6 %`
+  (`No clear gain`) instead of repaired, because only 1 frame moves (`few`) and it cannot be proven wrong on its own
+  (the intended trade-off of Fix C so fault-free passes stay bit-identical).
+- **`brick` `SPARSE=1` `fifthturn` (seeds 104 and 105, 50/50 split):** after Fix A, seeds 104 and 105 had one side win
+  above the 1.5× split bar on sparse flat faces, setting aside 96 and 78 frames from the first half (`wrong 4.2 %` and
+  `17.3 %`, vs `0` and `24` aside with `19.8 %` and `47.2 %` wrong before).
+- **`block` `sparse 0` `jumpturn` (seeds 101 and 703, 50/50 split):** two congruent 100-frame halves where 1 frame
+  crossed over; the check picked the second half (`1.1 %` wrong, 99 frames from the first half aside).
+- **`brick` `SPARSE=1` `jumpturn` (seed 703) and `SPARSE=1 BOTH=1` `jumpturn` (seed 702):** refused (`50.0 %` wrong,
+  `0` aside) where `c1cc213c` had separated the two halves (`0.0 %` wrong).
+- **`bracket sides 2x8 off 1` (seeds 101 and 102):** unchanged from `c1cc213c` (`0.88° -> 0.94°`, 1 flagged fault).
+- **Flat-faced 90°/180° symmetric parts without a telling feature (Probe 3):** still cannot be checked by geometry
+  alone (`sym_cube`, `twin_brick_pure`, `subtle_block` remain `36–50 %` wrong), and every such pass now carries the
+  flat-surface symmetry warning in its summary.
+- **Not tested in this sandbox:** the nine private real passes (files not present here), `scancraft-pipeline`
+  `track_bench` runtime (compiled cleanly via `cargo check -p scancraft-pipeline --tests`), and UI integration.
+
+Tests on the final code (`b561d4e7`): `CARGO_TARGET_DIR=/tmp/scancraft-target CARGO_INCREMENTAL=0 cargo test --release
+-j 4 -p scancraft-refine`, exit code 0, **61 passed, 0 failed** (21 unit tests + 40 tests in `tests/checks.rs`, 233 s,
++28 s over baseline).

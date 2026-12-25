@@ -972,3 +972,10 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   every link again, a second try without the loosened limits, a test per rule. Nine private passes unchanged but for one
   (6.8 -> 7.0 % wrong); simulator identical except one case worse and two better. Still open: a 10° jump half-way and a
   half pass turned by 72° can be left wrong or worse while reported as changed. No button in the app yet.
+- 2026-12-25 (agent pool, branch `agent/j-20261225-140804-aea0`) — **Pass-check independent review fixes A–F** (section
+  "Independent review fixes" of `docs/reports/2026-12-24-pass-check-real.md`): unclosed measured-surface free-space guard
+  for thin walls (0 right aside on fins/heatsink), self-contradiction check and split on `main` (sparse `sym`/`driftturn`
+  all 9 seeds to 0.0 % wrong, 0 right aside), refusal on unproved `few` moves + strict-retry margin (0/180 good short and
+  0/12 `probe5` passes changed), no carrying unchecked groups across a jump (`half-way 10` 216 passes 31.2 -> 0.3 %),
+  truthful summaries with flat-surface 90°/180° warning, and stronger evidence for 1–2 frame set-asides + midpoint
+  flat-slide test. `scancraft-refine`: 61/61 tests pass (233 s). Private real passes and UI not tested here.
