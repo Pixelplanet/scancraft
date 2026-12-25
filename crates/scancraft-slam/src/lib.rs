@@ -1213,8 +1213,13 @@ impl Tracker {
                 self.recent.push(self.last_accepted, ms, self.current_pose);
             }
             self.last_accepted = Some((ms, self.current_pose));
-            self.paused_ms = 0;
+            let paused = std::mem::take(&mut self.paused_ms) > 0;
             if let Some(history) = &mut self.turn_history {
+                // What happened during a pause is no turn of the platter. Its rate is the one from
+                // before until the new frames tell another.
+                if paused {
+                    history.clear();
+                }
                 history.retain(|&(t, _)| t <= ms && ms - t <= TURN_WINDOW_MS);
                 history.push_back((ms, self.current_pose.rotation));
                 self.platter = recovery::Platter::measured(history, self.config.keyframe_rotation_rad).or(self.platter);

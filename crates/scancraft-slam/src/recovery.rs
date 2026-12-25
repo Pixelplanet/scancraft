@@ -176,6 +176,11 @@ impl Platter {
         })
     }
 
+    #[cfg(test)]
+    pub fn rate(&self) -> f32 {
+        self.deg_per_ms
+    }
+
     /// The turn from `last` to `pose` in the direction of the platter, 0 to 360 degrees.
     fn angle(&self, pose: &Transform, last: &Transform) -> f32 {
         let step = pose.rotation * last.rotation.inverse();

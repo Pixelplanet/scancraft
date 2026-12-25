@@ -861,3 +861,22 @@ fn a_thing_put_on_a_stopped_platter_does_not_keep_the_pass_lost() {
     let found = pass.found(&desk(20.), 7000, 50, 5, path);
     assert!(found.is_some_and(|(_, mm, deg)| mm < 1. && deg < 1.), "{found:?} {}", pass.reason());
 }
+
+/// Turned by hand during a pause of two seconds: that turn does not tell how fast the platter goes on,
+/// although the frames before it are not older than those that its rate is measured on.
+#[test]
+fn a_turn_by_hand_in_a_pause_is_no_turn_of_the_platter() {
+    let scene = post(uneven);
+    let mut pass = Pass::new(true);
+    pass.track(&scene, 0, 36_500, turning);
+    pass.tracker.note_pause();
+    let path = |ms: u64| turned(150. + (ms - 38_450) as f32 * 0.01);
+    let found = pass.found(&scene, 38_450, 50, 12, path);
+    let (i, _, deg) = found.unwrap_or_else(|| panic!("lost: {}", pass.reason()));
+    assert!(deg < 1., "{deg} degrees off");
+    for ms in (38_500 + i * 50..41_500).step_by(50) {
+        assert!(pass.see(ms, &scene, &path(ms)).is_some_and(|(_, deg)| deg < 1.), "at {ms} ms");
+        let rate = 1000. * pass.tracker.platter.as_ref().map_or(0., |p| p.rate());
+        assert!((8. ..12.).contains(&rate), "at {ms} ms: {rate} degrees a second");
+    }
+}
